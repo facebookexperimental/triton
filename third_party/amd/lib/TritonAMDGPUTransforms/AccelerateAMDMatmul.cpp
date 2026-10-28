@@ -971,13 +971,15 @@ public:
 
   LogicalResult matchAndRewrite(tt::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
+    if (isa_and_nonnull<ttg::AMDWmmaEncodingAttr>(
+            dotOp.getResult().getType().getEncoding()))
+      return failure();
     // MFMA-layout FP6 dots match no blocked pattern and crash in
     // lowering; decompose to a BF16/F16 dot via scaleArg + retargeting.
-    // WMMA-layout FP6 dots are intentionally not decomposed here: the
-    // retarget below is MFMA-specific, so they fail cleanly with
-    // "fp6 decompose only supports MFMA result layouts" instead. That
-    // is the supported set stated in one place, alongside the native
-    // gate below and the guard in DotOpToLLVM/MFMA.cpp.
+    // WMMA-layout dots returned above and are never decomposed; the
+    // retarget below is MFMA-specific. That is the supported set stated
+    // in one place, alongside the native gate below and the guard in
+    // DotOpToLLVM/MFMA.cpp.
     bool isFp6 = isMXFP6ScaleType(dotOp.getAElemType()) ||
                  isMXFP6ScaleType(dotOp.getBElemType());
     if (isFp6 && !isa_and_nonnull<ttg::BlockedEncodingAttr>(
@@ -1454,11 +1456,6 @@ public:
       return rewriter.notifyMatchFailure(
           dotOp, "F8F6F4 scaled dot is only natively supported on CDNA5");
     }
-    if (llvm::is_contained(unsupportedFeatures, kWmmaRestrictedInstsFeature)) {
-      return rewriter.notifyMatchFailure(
-          dotOp, "scaled wmma instructions are not supported on this "
-                 "architecture");
-    }
 
     RankedTensorType oldRetType = dotOp.getType();
     if (!isa_and_nonnull<BlockedEncodingAttr>(oldRetType.getEncoding())) {
@@ -1505,9 +1502,12 @@ public:
     auto oldShapePerCTA =
         ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
 
-    bool useFp4Wmma = aElemType == ScaleDotElemType::E2M1 &&
-                      bElemType == ScaleDotElemType::E2M1 &&
-                      oldShapePerCTA[0] % 32 == 0;
+    // The 32x16x128 FP4 WMMA is still a restricted instruction (WmmaGroup),
+    // so gfx1250-strict keeps the 16x16x128 F8F6F4 instruction for E2M1.
+    bool useFp4Wmma =
+        aElemType == ScaleDotElemType::E2M1 &&
+        bElemType == ScaleDotElemType::E2M1 && oldShapePerCTA[0] % 32 == 0 &&
+        !llvm::is_contained(unsupportedFeatures, kWmmaRestrictedInstsFeature);
     unsigned mDim = useFp4Wmma ? 32 : 16;
     constexpr unsigned nDim = 16;
     constexpr unsigned kDim = 128;
