@@ -1781,9 +1781,8 @@ def AsyncTDMGatherOp
 //===----------------------------------------------------------------------===//
 
 def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
-  let summary = "Wait until there are less than or equal to the given number "
-                "of outstanding TDM operations";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num);
+  let summary = "Wait until there are less than or equal to the given number of outstanding TDM operations";
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, ConfinedAttr<I32Attr, [IntNonNegative]>:$num);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding async TDM operations.
@@ -1798,11 +1797,9 @@ def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
   let assemblyFormat = "$asyncToken attr-dict";
 }
 
-def AsyncTDMIntrinsicWait
-    : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpTrait]> {
-  let summary = "Wait until there are less than or equal to the given number "
-                "of outstanding TDM intrinsics";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$count);
+def AsyncTDMIntrinsicWait : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpTrait]> {
+  let summary = "Wait until there are less than or equal to the given number of outstanding TDM intrinsics";
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, ConfinedAttr<I32Attr, [IntNonNegative]>:$count);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding TDM intrinsics (assembly instructions). This is necessary to
@@ -1822,13 +1819,14 @@ def AsyncTDMIntrinsicWait
 // TDMPrefetchOp
 //===----------------------------------------------------------------------===//
 
-def TDMPrefetchOp
-    : TT_AMDGPU_Op<
-          "tdm_prefetch", [MemoryEffects<[MemWrite<L2Cache>]>,
-                           DeclareOpInterfaceMethods<InferTypeOpInterface>,
-                           DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
-  let summary =
-      "Prefetch data based on a TDM descriptor from global memory to L2.";
+def TDMPrefetchOp : TT_AMDGPU_Op<"tdm_prefetch", [
+    MemoryEffects<[MemWrite<L2Cache>]>,
+    DeclareOpInterfaceMethods<InferTypeOpInterface>,
+    DeclareOpInterfaceMethods<PredicatedOpInterface>
+  ]> {
+  let hasVerifier = 1;
+
+  let summary = "Prefetch data based on a TDM descriptor from global memory to L2.";
 
   let description = [{
     This operation prefetches data from global memory to L2. It is analogous to the AsyncTDMCopyGlobalToLocalOp,
