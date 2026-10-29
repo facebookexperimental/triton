@@ -62,7 +62,7 @@ struct PackedArithOpConversion
       packedOperands.push_back(
           packLLVector(loc, {operands[0][i], operands[1][i]}, rewriter));
     Value vr = LLVMOp::create(rewriter, loc, packedOperands[0].getType(),
-                              packedOperands);
+                              packedOperands, typename LLVMOp::Properties{});
     return unpackLLVector(loc, vr, rewriter);
   }
 };
