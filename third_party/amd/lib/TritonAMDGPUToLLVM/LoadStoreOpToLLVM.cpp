@@ -602,13 +602,8 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
 
     // Build global to shared layout and remove broadcasted registers
     auto globalLayout = triton::gpu::toLinearLayout(globalTy);
-    LinearLayout sharedLayout;
-    if (auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(
-            sharedTy.getEncoding())) {
-      sharedLayout = paddedEnc.getLinearComponent();
-    } else {
-      sharedLayout = triton::gpu::toLinearLayout(sharedTy);
-    }
+    LinearLayout sharedLayout =
+        triton::gpu::toLinearLayoutIgnoringPadding(sharedTy);
     auto maskSpanAffineOffset =
         SharedMemoryObject::getMaskSpanOffsets(sharedTy);
 
@@ -679,12 +674,13 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     unsigned slabRegs = vals.size() / slabOffsets.size();
     unsigned elemBytes = sharedTy.getElementTypeBitWidth() / 8;
     for (auto [o, slabOffset] : llvm::enumerate(slabOffsets)) {
-      Value base = smemObj.getBase();
+      SmallVector<Value> smemBases(smemObj.getBases().begin(),
+                                   smemObj.getBases().end());
       if (slabOffset != 0)
-        base = b.gep(
-            base.getType(), i8_ty, base,
-            b.i32_val(applyPadding(slabOffset * elemBytes, paddingShifts)));
-      SmallVector<Value> smemBases = {base};
+        for (Value &base : smemBases)
+          base = b.gep(base.getType(), i8_ty, base,
+                       b.i32_val(applyPadding(slabOffset * elemBytes,
+                                              paddingShifts)));
       lowerLdSt(
           loc, ctx, cvt,
           removeBroadcast.apply(ArrayRef(vals).slice(o * slabRegs, slabRegs)),
@@ -1450,8 +1446,8 @@ struct AsyncCopyLocalToGlobalOpConversion
 
     // For padded encodings restrict vec by the min interval
     auto srcEnc = srcTy.getEncoding();
-    if (auto padEnc = dyn_cast<PaddedSharedEncodingAttr>(srcEnc)) {
-      vec = std::min(vec, padEnc.getMinInterval());
+    if (triton::gpu::isPaddedEncoding(srcEnc)) {
+      vec = std::min(vec, triton::gpu::getMinInterval(srcEnc));
     }
 
     Type dstPtrTy = dstElems[0].getType();
