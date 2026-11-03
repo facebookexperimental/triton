@@ -78,11 +78,11 @@ def test_knobs_utils(fresh_knobs) -> None:
 # Beta enables expert scheduling on CDNA5 by default; upstream does not.
 @pytest.mark.parametrize(
     ("arch", "enable_fp_fusion", "disable_opt", "expected_flags", "disable_optimization", "extra_options"), [
-        ("gfx90a", True, None, [], False, {}),
-        ("gfx942", False, "1", ["amdgpu-use-amdgpu-trackers"], True, {}),
-        ("gfx950", True, "disable-lsr", ["amdgpu-use-amdgpu-trackers"], False, {}),
-        ("gfx1250", True, "0", ["amdgpu-anti-hints-for-va-vdst", "amdgpu-expert-scheduling-mode"], False, {}),
-        ("gfx1250", True, "0", ["amdgpu-expert-scheduling-mode"], False, {"va_vdst_anti_hints": False}),
+        ("gfx90a", True, None, ["instcombine-simplify-vector-elts-depth=32"], False, {}),
+        ("gfx942", False, "1", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"], True, {}),
+        ("gfx950", True, "disable-lsr", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"], False, {}),
+        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst", "amdgpu-expert-scheduling-mode"], False, {}),
+        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-expert-scheduling-mode"], False, {"va_vdst_anti_hints": False}),
     ])
 def test_amd_codegen_options(arch, enable_fp_fusion, disable_opt, expected_flags, disable_optimization, extra_options,
                              fresh_knobs, monkeypatch):
