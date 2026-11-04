@@ -245,7 +245,7 @@ def TT_AddPtrOp
 //
 def TT_LoadOp
     : TT_Op<"load",
-            [SameLoadStoreOperandsAndResultShape,
+            [FoldTruePredicate, SameLoadStoreOperandsAndResultShape,
              SameLoadStoreOperandsAndResultEncoding, AttrSizedOperandSegments,
              MixedRadixLayoutTrait,
              DeclareOpInterfaceMethods<PredicatedOpInterface>,
@@ -289,12 +289,12 @@ def TT_LoadOp
     }];
 
   let hasVerifier = 1;
-  let hasCanonicalizer = 1;
+  let hasCanonicalizeMethod = 1;
 }
 
 def TT_StoreOp
     : TT_Op<
-          "store", [SameLoadStoreOperandsShape, SameLoadStoreOperandsEncoding,
+          "store", [FoldTruePredicate, SameLoadStoreOperandsShape, SameLoadStoreOperandsEncoding,
                     MixedRadixLayoutTrait,
                     DeclareOpInterfaceMethods<PredicatedOpInterface>,
                     TypesMatchWith<"value type matches ptr type", "ptr",
@@ -327,7 +327,7 @@ def TT_StoreOp
     }];
 
   let hasVerifier = 1;
-  let hasCanonicalizer = 1;
+  let hasCanonicalizeMethod = 1;
 }
 
 def TT_SrStoreOp : TT_Op<"sr_store", [SameOperandsShape,
@@ -362,6 +362,7 @@ def TT_GridDependencyLaunchDependentsOp
 }
 
 def TT_AtomicLoadOp : TT_Op<"atomic_load", [
+  FoldTruePredicate,
   AtomicOpInterface,
   SameLoadStoreOperandsAndResultShape,
   SameLoadStoreOperandsAndResultEncoding,
@@ -395,6 +396,7 @@ def TT_AtomicLoadOp : TT_Op<"atomic_load", [
 }
 
 def TT_AtomicStoreOp : TT_Op<"atomic_store", [
+  FoldTruePredicate,
   AtomicOpInterface,
   SameLoadStoreOperandsShape,
   SameLoadStoreOperandsEncoding,
@@ -463,7 +465,7 @@ def TT_AtomicPollOp : TT_Op<"atomic_poll", [
 
 def TT_AtomicRMWOp
     : TT_Op<"atomic_rmw",
-            [AtomicOpInterface, SameOperandsAndResultShape,
+            [FoldTruePredicate, AtomicOpInterface, SameOperandsAndResultShape,
              SameOperandsAndResultEncoding,
              DeclareOpInterfaceMethods<PredicatedOpInterface>,
              DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
@@ -1036,7 +1038,7 @@ def TT_ElementwiseInlineAsmOp
 // Histogram Op
 //
 def TT_HistogramOp
-    : TT_Op<"histogram", [Pure,
+    : TT_Op<"histogram", [FoldTruePredicate, Pure,
                           TypesMatchWith<"mask type matches src type", "src",
                                          "mask", "getI1SameShape($_self)",
                                          "($_op.getOperands().size() <= 1) || "

@@ -335,7 +335,7 @@ def AssumeUniformOp : TT_AMDGPU_Op<"assume_uniform", [Pure, SameOperandsAndResul
 def BufferLoadOp
     : TT_AMDGPU_Op<
           "buffer_load",
-          [SameLoadStoreOperandsAndResultEncoding, AttrSizedOperandSegments,
+          [FoldTruePredicate, SameLoadStoreOperandsAndResultEncoding, AttrSizedOperandSegments,
            BufferOpInterface, DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"result element type matches the element type of ptr", "result", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
@@ -400,7 +400,7 @@ def BufferLoadOp
 def BufferLoadToLocalOp
     : TT_AMDGPU_Op<
           "buffer_load_to_local",
-          [GlobalToLocalCopyTrait, AttrSizedOperandSegments, BufferOpInterface,
+          [FoldTruePredicate, GlobalToLocalCopyTrait, AttrSizedOperandSegments, BufferOpInterface,
            DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"dest element type matches the element type of ptr", "dest", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
@@ -454,7 +454,7 @@ def BufferLoadToLocalOp
 def BufferAtomicRMWOp
     : TT_AMDGPU_Op<
           "buffer_atomic_rmw",
-          [AttrSizedOperandSegments, SameLoadStoreOperandsAndResultEncoding,
+          [FoldTruePredicate, AttrSizedOperandSegments, SameLoadStoreOperandsAndResultEncoding,
            BufferOpInterface, DeclareOpInterfaceMethods<PredicatedOpInterface>,
            TypesMatchWith<"result element type matches the value type",
                           "result", "value", "$_self">,
@@ -569,7 +569,7 @@ def BufferAtomicCASOp
 def BufferStoreOp
     : TT_AMDGPU_Op<
           "buffer_store",
-          [AttrSizedOperandSegments, SameLoadStoreOperandsEncoding,
+          [FoldTruePredicate, AttrSizedOperandSegments, SameLoadStoreOperandsEncoding,
            BufferOpInterface, DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"value element type matches the element type of ptr", "value", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
@@ -626,6 +626,7 @@ def BufferStoreOp
 //===----------------------------------------------------------------------===//
 
 def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
   AtomicOpInterface,
@@ -669,6 +670,7 @@ def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
 //===----------------------------------------------------------------------===//
 
 def BufferAtomicStoreOp : TT_AMDGPU_Op<"buffer_atomic_store", [
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsEncoding,
   AtomicOpInterface,
@@ -1432,7 +1434,7 @@ def ScheduledMfmaScaledOp : TT_AMDGPU_Op<"scheduled_mfma_scaled"> {
 def AsyncCopyLocalToGlobalOp
     : TT_AMDGPU_Op<
           "async_copy_local_to_global",
-          [DeclareOpInterfaceMethods<PredicatedOpInterface>,
+          [FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>,
            OptionalTypesMatchWith<"infer mask type from dst type", "dst",
                                   "mask", "getI1SameShape($_self)">,
 ]> {
