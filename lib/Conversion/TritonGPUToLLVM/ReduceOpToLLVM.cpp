@@ -35,14 +35,12 @@ using ::mlir::triton::gpu::getThreadOrder;
 using ::mlir::triton::gpu::getTotalElemsPerThread;
 
 namespace {
-struct ReduceOpConversion
-    : public ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp> {
+struct ReduceOpConversion : public ConvertOpToLLVMPattern<triton::ReduceOp> {
 public:
   ReduceOpConversion(LLVMTypeConverter &typeConverter,
                      const TargetInfoBase &targetInfo, PatternBenefit benefit,
                      bool enableTreeReduction)
-      : ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp>(typeConverter,
-                                                                  benefit),
+      : ConvertOpToLLVMPattern<triton::ReduceOp>(typeConverter, benefit),
         targetInfo(targetInfo), enableTreeReduction(enableTreeReduction) {}
 
   LogicalResult
@@ -119,7 +117,8 @@ private:
       if (i > 0) {
         sync(rewriter, loc, lastCvtCrossesCTAs, op);
       }
-      accs = convertLayoutValues(loc, rewriter, op, regLl, tmpLl, accs);
+      accs = convertLayoutValues(loc, rewriter, op, regLl, tmpLl, accs,
+                                 getTypeConverter(), targetInfo);
       lastCvtCrossesCTAs = !mlir::isCvtDimSync(regLl, tmpLl, kBlock);
 
       std::tie(regLl, accs) =
@@ -137,8 +136,8 @@ private:
       if (regLl != outputLayout) {
         // Reuse the shmem
         sync(rewriter, loc, lastCvtCrossesCTAs, op);
-        accs =
-            convertLayoutValues(loc, rewriter, op, regLl, outputLayout, accs);
+        accs = convertLayoutValues(loc, rewriter, op, regLl, outputLayout, accs,
+                                   getTypeConverter(), targetInfo);
       }
     }
 
@@ -503,30 +502,6 @@ private:
       offset += bytes;
     }
     return offsets;
-  }
-
-  SmallVector<SmallVector<Value>>
-  convertLayoutValues(Location loc, ConversionPatternRewriter &rewriter,
-                      triton::ReduceOp op, const LinearLayout &srcLayout,
-                      const LinearLayout &dstLayout,
-                      const SmallVector<SmallVector<Value>> &inVals) const {
-    SmallVector<SmallVector<Value>> outVals(op.getNumOperands());
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto base =
-        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
-    auto baseOffsets = getSmemBaseOffsets(op, srcLayout, dstLayout);
-
-    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
-      auto inputTy = cast<RankedTensorType>(op.getInputTypes()[i]);
-      auto llvmElemTy =
-          getTypeConverter()->convertType(inputTy.getElementType());
-      auto smemBase =
-          b.gep(base.getType(), i8_ty, base, b.i32_val(baseOffsets[i]));
-      outVals[i] =
-          transferSwizzlingLocalMemImpl(loc, rewriter, srcLayout, dstLayout,
-                                        inVals[i], llvmElemTy, smemBase, op);
-    }
-    return outVals;
   }
 
   void packVectorized(SmallVector<SmallVector<Value>> &accs,
