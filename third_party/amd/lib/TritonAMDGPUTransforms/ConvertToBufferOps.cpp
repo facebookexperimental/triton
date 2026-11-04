@@ -552,9 +552,9 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
                 contig, getVectorSizeIgnoringAlignment(ptr, axisAnalysisPass));
             if (mask) {
               auto ptrTy = cast<RankedTensorType>(ptr.getType());
-              contig = std::min<unsigned>(
-                  contig, axisAnalysisPass.getMaskAlignment(
-                              mask, ttg::getOrder(ptrTy)[0]));
+              contig = std::min<unsigned>(contig,
+                                          axisAnalysisPass.getMaskAlignment(
+                                              mask, ttg::getOrder(ptrTy)[0]));
             }
           } else if (mask) {
             contig = std::min<unsigned>(

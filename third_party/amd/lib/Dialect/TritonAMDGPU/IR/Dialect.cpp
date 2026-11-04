@@ -284,7 +284,8 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
   // padding here and the physical address mapping over the copied tile below;
   // that also covers gather/scatter, whose buffer has one row per index.
   auto descPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(descLayout);
-  auto allocPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(effectiveAllocLayout);
+  auto allocPad =
+      llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(effectiveAllocLayout);
   if (!compatible && descPad && allocPad)
     compatible = descPad.getIntervals() == allocPad.getIntervals() &&
                  descPad.getPaddings() == allocPad.getPaddings();

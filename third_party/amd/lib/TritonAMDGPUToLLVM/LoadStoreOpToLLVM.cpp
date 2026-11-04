@@ -678,9 +678,9 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
                                    smemObj.getBases().end());
       if (slabOffset != 0)
         for (Value &base : smemBases)
-          base = b.gep(base.getType(), i8_ty, base,
-                       b.i32_val(applyPadding(slabOffset * elemBytes,
-                                              paddingShifts)));
+          base = b.gep(
+              base.getType(), i8_ty, base,
+              b.i32_val(applyPadding(slabOffset * elemBytes, paddingShifts)));
       lowerLdSt(
           loc, ctx, cvt,
           removeBroadcast.apply(ArrayRef(vals).slice(o * slabRegs, slabRegs)),

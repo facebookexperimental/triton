@@ -80,9 +80,14 @@ def test_knobs_utils(fresh_knobs) -> None:
     ("arch", "enable_fp_fusion", "disable_opt", "expected_flags", "disable_optimization", "extra_options"), [
         ("gfx90a", True, None, ["instcombine-simplify-vector-elts-depth=32"], False, {}),
         ("gfx942", False, "1", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"], True, {}),
-        ("gfx950", True, "disable-lsr", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"], False, {}),
-        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst", "amdgpu-expert-scheduling-mode"], False, {}),
-        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-expert-scheduling-mode"], False, {"va_vdst_anti_hints": False}),
+        ("gfx950", True, "disable-lsr", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"
+                                         ], False, {}),
+        ("gfx1250", True, "0", [
+            "instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst",
+            "amdgpu-expert-scheduling-mode"
+        ], False, {}),
+        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-expert-scheduling-mode"
+                                ], False, {"va_vdst_anti_hints": False}),
     ])
 def test_amd_codegen_options(arch, enable_fp_fusion, disable_opt, expected_flags, disable_optimization, extra_options,
                              fresh_knobs, monkeypatch):

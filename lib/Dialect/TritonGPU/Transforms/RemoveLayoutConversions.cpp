@@ -3036,9 +3036,9 @@ struct PruneLocalStoreOfReshapeConvert : public OpRewritePattern<LocalStoreOp> {
         RankedTensorType::get(storeSrcType.getShape(),
                               storeSrcType.getElementType(), reshapeEncoding);
     rewriter.setInsertionPoint(store);
-    auto newReshape = ReshapeOp::create(
-        rewriter, reshape.getLoc(), reshapeType, convert.getSrc(),
-        reshape.getEfficientLayout());
+    auto newReshape =
+        ReshapeOp::create(rewriter, reshape.getLoc(), reshapeType,
+                          convert.getSrc(), reshape.getEfficientLayout());
     auto newStore = LocalStoreOp::create(
         rewriter, store.getLoc(), newReshape.getResult(), store.getDst());
     newStore->setAttrs(store->getAttrs());

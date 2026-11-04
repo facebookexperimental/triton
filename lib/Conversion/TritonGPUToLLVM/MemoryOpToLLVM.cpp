@@ -53,12 +53,15 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
   return results;
 }
 
-LogicalResult lowerLocalStore(
-    Location loc, MLIRContext *ctx, const LinearLayout &regLayout,
-    MemDescType memDescTy, SharedMemoryObject smemObj, SmallVector<Value> &inVals,
-    const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter,
-    const TargetInfoBase &targetInfo, std::optional<Value> clusterCTARank = {},
-    std::optional<Value> barrierPtr = {}) {
+LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
+                              const LinearLayout &regLayout,
+                              MemDescType memDescTy, SharedMemoryObject smemObj,
+                              SmallVector<Value> &inVals,
+                              const LLVMTypeConverter *typeConverter,
+                              ConversionPatternRewriter &rewriter,
+                              const TargetInfoBase &targetInfo,
+                              std::optional<Value> clusterCTARank = {},
+                              std::optional<Value> barrierPtr = {}) {
   auto kReg = str_attr("register");
   assert(regLayout.getFreeVariableMasks().lookup(kReg) == 0 &&
          "expected register broadcasting to be removed by the caller");
