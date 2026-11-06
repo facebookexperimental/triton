@@ -2049,8 +2049,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
   // CHECK-LABEL: linear_layout_with_multiple_iterations
   tt.func @linear_layout_with_multiple_iterations(%src: tensor<8x4xbf16, #linear>) {
     %cvt = ttg.convert_layout %src : tensor<8x4xbf16, #linear> -> tensor<8x4xbf16, #linear1>
+    // PTX88: llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
     // PTX88-COUNT-1: st.shared
-    // PTX93-COUNT-1: llvm.store {{.*}} : vector<4xi16>
+    // PTX93: %[[PACKED_HALVES:.*]] = llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
+    // PTX93-COUNT-1: llvm.store %[[PACKED_HALVES]], {{.*}} : vector<4xi16>
     // CHECK: nvvm.barrier
     // CHECK-COUNT: llvm.load{{.*}}->vector<2xi16>
     tt.return

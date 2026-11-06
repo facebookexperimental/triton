@@ -1005,6 +1005,7 @@ def TT_MakeRangeOp : TT_Op<"make_range", [Pure, MixedRadixLayoutTrait]> {
 
   let hasFolder = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 //
