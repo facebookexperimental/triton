@@ -497,6 +497,8 @@ def TT_AtomicRMWOp
       $atomic_rmw_op `,` $sem `,` $scope `,` $ptr `,` $val (`,` $mask^)?  attr-dict `:`
       functional-type(operands, $result)
     }];
+
+    let hasVerifier = 1;
 }
 
 def TT_AtomicCASOp
