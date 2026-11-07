@@ -835,6 +835,16 @@ private:
         arity == 1 && isa_and_nonnull<arith::AddFOp>(op.getSingleCombiner()) &&
         llvm::divideCeil(axisPack, linearChunkSize) > 2;
 
+    // Extra operations in the combiner region may have observable effects.
+    bool isPureBooleanCombiner =
+        isa_and_nonnull<arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                        arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp,
+                        arith::MaxUIOp>(combinerOp) &&
+        combinerOp->getResult(0).getType().isInteger(1) &&
+        llvm::hasSingleElement(combineRegion.front().without_terminator());
+    bool usePredicateChains =
+        isPureBooleanCombiner && targetInfo.preferThreePredicateChains();
+
     // Perform the in-thread reduction.
     unsigned numOperands = accs.size();
     SmallVector<SmallVector<Value>> reduced(numOperands);
@@ -845,7 +855,10 @@ private:
         SmallVector<Value> cur(numOperands);
         for (unsigned opIdx = 0; opIdx < numOperands; ++opIdx)
           cur[opIdx] = accs[opIdx][regBase + i];
-        vals.push_back(std::move(cur));
+        if (usePredicateChains && i >= 3)
+          accumulate(loc, rewriter, combineRegion, vals[i % 3], cur);
+        else
+          vals.push_back(std::move(cur));
       }
       SmallVector<Value> acc;
       if (chunkLinearFAdd) {
