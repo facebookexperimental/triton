@@ -166,16 +166,12 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // Attempt to elide captures of trivial computations by hoisting them into the
   // header or rematerializing them into each partition.
   elideTrivialCaptures(func, wsOps);
+  bool direct = canDirectDispatch(wsOps);
 
-  MLIRContext *ctx = func.getContext();
-  TritonLLVMIRRewriter b(func.getLoc(), ctx);
-  Builder rewriter(ctx);
-
-  // Generate the function header.
-  Block *entry = &func.getBody().front();
-  SmallVector<Location> argLocs = llvm::to_vector(llvm::map_range(
-      func.getArguments(), [](BlockArgument arg) { return arg.getLoc(); }));
-  Block *header = b.createBlock(entry, func.getArgumentTypes(), argLocs);
+  TritonLLVMIRRewriter b(func.getLoc(), func.getContext());
+  // Keep the kernel arguments in the header so they dominate every warp group.
+  Block *header = &func.getBody().front();
+  Block *entry = b.splitBlock(header, header->begin());
   Block *switchLoop = b.createBlock(entry);
   b.setInsertionPointToStart(header);
 
@@ -194,10 +190,11 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
         "{\n mov.u32 $0, %tid.x;\n shr.u32 $0, $0, " +
         std::to_string(llvm::Log2_32(threadsPerWarp)) + ";\n}");
     widInstr({widBuilder.newOperand("=r")}, /*onlyAttachMLIRArgs=*/true);
-    wid = widBuilder.launch(b, b.getLoc(), i32_ty, /*hasSideEffect=*/false);
+    wid = widBuilder.launch(b, b.getLoc(), b.getI32Type(),
+                               /*hasSideEffect=*/false);
   } else {
     // This is the absolute thread ID.
-    Value tid = NVVM::ThreadIdXOp::create(b, b.getLoc(), i32_ty);
+    Value tid = NVVM::ThreadIdXOp::create(b, b.getLoc(), b.getI32Type());
     wid = b.udiv(tid, b.i32_val(threadsPerWarp));
   }
   // Tell PTXAS this value is warp-uniform.
@@ -214,7 +211,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
         *ptxBuilder.create("@!$0 barrier.cluster.arrive.relaxed.aligned;");
     clusterArriveOp({ptxBuilder.newOperand(isDefault, "b")},
                     /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(ctx);
+    auto voidTy = void_ty(b.getContext());
     ptxBuilder.launch(b, func.getLoc(), voidTy);
   }
   LLVM::CondBrOp::create(
@@ -223,16 +220,20 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
           static_cast<uint32_t>(defaultNumWarps),
           static_cast<uint32_t>(totalNumWarpsAttr.getInt() - defaultNumWarps)});
 
-  // Forward arguments from the header into the old entry block.
-  for (auto [arg, oldArg] :
-       llvm::zip(header->getArguments(), entry->getArguments()))
-    oldArg.replaceAllUsesWith(arg);
-  entry->eraseArguments([](auto) { return true; });
   b.setInsertionPointToStart(entry);
   if (emitDynamicRegRealloc && maxnreg)
     createRegRealloc(b, maxnreg.getInt(), defRegs);
 
   WarpSpecializeCallbacks callbacks;
+  if (auto regs = wsOps.front().getActualRegisters();
+      direct && emitDynamicRegRealloc && regs) {
+    // AllocateWarpGroups assigns a single limit to each hardware warpgroup.
+    llvm::DenseMap<int, int> representatives;
+    representatives.try_emplace(lowRegs, -1);
+    for (auto [i, cap] : llvm::enumerate(regs->drop_front()))
+      callbacks.workerRegisterPartitions.push_back(
+          representatives.try_emplace(std::min(256, cap), i).first->second);
+  }
   callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b, unsigned barIdx) {
     assert(barIdx <= nvidia_gpu::kLastNamedBarrierId && "not enough barriers");
     NVVM::BarrierOp::create(b, b.getLoc(), b.i32_val(barIdx), Value{},
@@ -271,16 +272,10 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   };
 
-  // ^switchLoop:
-  //   barrier.sync 1
-  //   %state_ptr = getelementptr (ptr @shared), <offset>
-  //   %rel_tid = sub %tid, <default_warp_group_size>
-  //   %rel_wid = udiv %rel_tid, 32
-
-  return lowerWarpSpecializeCommon(func, wsOps, entry, header, switchLoop, wid,
-                                   ctx, defaultNumWarps,
-                                   totalNumWarpsAttr.getInt(), targetInfo,
-                                   callbacks, nvidia_gpu::kSwitchLoopBarrierId);
+  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
+                                   defaultNumWarps, totalNumWarpsAttr.getInt(),
+                                   targetInfo, callbacks,
+                                   nvidia_gpu::kSwitchLoopBarrierId);
 }
 
 //===----------------------------------------------------------------------===//
