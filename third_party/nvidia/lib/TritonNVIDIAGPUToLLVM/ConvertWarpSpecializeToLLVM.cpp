@@ -94,8 +94,10 @@ private:
 // lowerWarpSpecialize
 //===----------------------------------------------------------------------===//
 
-static void createRegRealloc(TritonLLVMIRRewriter &b, int curRegs,
-                             int adjRegs) {
+static void createRegRealloc(TritonLLVMIRRewriter &b, int curRegs, int adjRegs,
+                             bool acquire = true) {
+  if (!acquire)
+    std::swap(curRegs, adjRegs);
   // nvvm.setmaxregister requires the per-thread register count to be in the
   // range [24, 256] (a multiple of 8). Clamp both ends: below-minimum requests
   // (e.g. from a do-nothing padding partition) would otherwise emit an illegal
@@ -172,7 +174,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // Keep the kernel arguments in the header so they dominate every warp group.
   Block *header = &func.getBody().front();
   Block *entry = b.splitBlock(header, header->begin());
-  Block *switchLoop = b.createBlock(entry);
+  Block *workers = b.createBlock(entry);
   b.setInsertionPointToStart(header);
 
   // `tlx.async_tasks(no_ws_header_tid_reuse=True)` is a hacky tuning knob. By
@@ -215,67 +217,55 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     ptxBuilder.launch(b, func.getLoc(), voidTy);
   }
   LLVM::CondBrOp::create(
-      b, b.getLoc(), isDefault, entry, ValueRange{}, switchLoop, ValueRange{},
+      b, b.getLoc(), isDefault, entry, ValueRange{}, workers, ValueRange{},
       std::pair<uint32_t, uint32_t>{
           static_cast<uint32_t>(defaultNumWarps),
           static_cast<uint32_t>(totalNumWarpsAttr.getInt() - defaultNumWarps)});
 
-  b.setInsertionPointToStart(entry);
-  if (emitDynamicRegRealloc && maxnreg)
+  Block *switchLoop = workers;
+  if (emitDynamicRegRealloc && maxnreg) {
+    b.setInsertionPointToStart(entry);
     createRegRealloc(b, maxnreg.getInt(), defRegs);
+    b.setInsertionPointToStart(workers);
+    createRegRealloc(b, maxnreg.getInt(), lowRegs);
+    if (!direct) {
+      switchLoop = b.createBlock(entry);
+      b.setInsertionPointToEnd(workers);
+      LLVM::BrOp::create(b, b.getLoc(), switchLoop);
+    }
+  }
 
   WarpSpecializeCallbacks callbacks;
-  if (auto regs = wsOps.front().getActualRegisters();
-      direct && emitDynamicRegRealloc && regs) {
-    // AllocateWarpGroups assigns a single limit to each hardware warpgroup.
-    llvm::DenseMap<int, int> representatives;
-    representatives.try_emplace(lowRegs, -1);
-    for (auto [i, cap] : llvm::enumerate(regs->drop_front()))
-      callbacks.workerRegisterPartitions.push_back(
-          representatives.try_emplace(std::min(256, cap), i).first->second);
+  callbacks.warpsPerCommand = 4;
+  if (emitDynamicRegRealloc) {
+    callbacks.getWorkerRegisterCap = [lowRegs](WarpSpecializeOp ws,
+                                               unsigned p) {
+      if (auto regs = ws.getActualRegisters()) {
+        int32_t cap = std::min(256, (*regs)[p + 1]);
+        return cap == lowRegs ? -1 : cap;
+      }
+      return -1;
+    };
+    callbacks.reallocWorkerRegisters = [lowRegs](TritonLLVMIRRewriter &b,
+                                                 int32_t cap, bool acquire) {
+      createRegRealloc(b, lowRegs, cap, acquire);
+    };
+    callbacks.reallocDefaultRegisters =
+        [defRegs](TritonLLVMIRRewriter &b, WarpSpecializeOp ws, bool acquire) {
+          if (auto regs = ws.getActualRegisters())
+            createRegRealloc(b, defRegs, regs->front(), acquire);
+        };
   }
-  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b, unsigned barIdx) {
-    assert(barIdx <= nvidia_gpu::kLastNamedBarrierId && "not enough barriers");
+  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b) {
+    constexpr unsigned barIdx = LLVM::NVIDIA::kWarpSpecializeCTABarrierId;
+    static_assert(barIdx < kNumBarriers);
     NVVM::BarrierOp::create(b, b.getLoc(), b.i32_val(barIdx), Value{},
                             /*aligned=*/false);
   };
 
-  callbacks.reallocRegisters = [&](TritonLLVMIRRewriter &b, WarpSpecializeOp ws,
-                                   RegisterReallocPhase phase,
-                                   unsigned regionNumber) {
-    if (!emitDynamicRegRealloc)
-      return;
-
-    if (phase == RegisterReallocPhase::SwitchLoopStart) {
-      if (maxnreg)
-        createRegRealloc(b, maxnreg.getInt(), lowRegs);
-      return;
-    }
-
-    if (auto actRegs = ws.getActualRegisters()) {
-      switch (phase) {
-      case RegisterReallocPhase::WorkerPartitionStart:
-        createRegRealloc(b, lowRegs, (*actRegs)[regionNumber + 1]);
-        break;
-      case RegisterReallocPhase::WorkerPartitionEnd:
-        createRegRealloc(b, (*actRegs)[regionNumber + 1], lowRegs);
-        break;
-      case RegisterReallocPhase::DefaultPartitionStart:
-        createRegRealloc(b, defRegs, actRegs->front());
-        break;
-      case RegisterReallocPhase::DefaultPartitionEnd:
-        createRegRealloc(b, actRegs->front(), defRegs);
-        break;
-      default:
-        break;
-      }
-    }
-  };
-
   return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
                                    defaultNumWarps, totalNumWarpsAttr.getInt(),
-                                   targetInfo, callbacks,
-                                   nvidia_gpu::kSwitchLoopBarrierId);
+                                   targetInfo, callbacks);
 }
 
 //===----------------------------------------------------------------------===//
