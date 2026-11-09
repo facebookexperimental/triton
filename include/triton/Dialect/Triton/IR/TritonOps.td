@@ -858,6 +858,10 @@ def TT_ReduceOp
                        DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                            ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "Reduction using generic combination algorithm";
+  let description = [{
+    The combiner and its callees may contain memory-effect-free operations,
+    `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       OptionalAttr<StrAttr>:$reduction_ordering);
   let results = (outs Variadic<TT_Type>:$result);
@@ -901,6 +905,10 @@ def TT_ScanOp
                      DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                          ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "Associative scan using generic combination algorithm";
+  let description = [{
+    The combiner and its callees may contain memory-effect-free operations,
+    `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       BoolAttr:$reverse, OptionalAttr<StrAttr>:$reduction_ordering);
   let results = (outs Variadic<TT_Tensor>:$result);
@@ -937,6 +945,10 @@ def TT_MapElementwiseOp
                                 SameOperandsAndResultShape,
                                 RecursiveMemoryEffects]> {
   let summary = "Map a scalar subregion over a tensor";
+  let description = [{
+    The scalar function and its callees may contain memory-effect-free
+    operations, `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$pack);
   let results = (outs Variadic<TT_Tensor>:$result);
   let regions = (region AnyRegion:$scalarOp);
