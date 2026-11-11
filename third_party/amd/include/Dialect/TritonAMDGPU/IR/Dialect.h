@@ -45,6 +45,14 @@ namespace mlir::triton::amdgpu {
 /// 32-code segment: 24 packed bytes followed by 8 padding bytes per lane.
 constexpr llvm::StringLiteral kFp6PackedAttrName = "amdg.fp6_packed";
 
+/// Internal wait annotation computed by UpdateAsyncWaitCount and consumed by
+/// AMD Membar. "shared" rules out pending async global writes for the waited
+/// queue using target capabilities or dataflow; "all" retains conservative
+/// ordering. The annotation neither replaces the hardware wait nor proves
+/// that accesses are warp-local.
+inline constexpr llvm::StringLiteral kAsyncCompletionScopeAttrName =
+    "amdg.completion_scope";
+
 /// Returns the number of dwords for a TDM tensor descriptor based on rank.
 /// 2D tensors: group0 (4) + group1 (8) = 12 dwords
 /// 3D-5D tensors: group0 (4) + group1 (8) + group2 (4) + group3 (4) = 20 dwords
