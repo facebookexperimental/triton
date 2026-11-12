@@ -150,14 +150,17 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   LLVM::CondBrOp::create(b, b.getLoc(), isDefault, entry, switchLoop);
 
   WarpSpecializeCallbacks callbacks;
-  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b) {
+  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b, unsigned) {
     Location loc = b.getLoc();
     ROCDL::BarrierOp::create(b, loc);
   };
 
+  callbacks.reallocRegisters = [](TritonLLVMIRRewriter &, WarpSpecializeOp,
+                                  RegisterReallocPhase, unsigned) {};
+
   return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
                                    defaultNumWarps, totalNumWarpsAttr.getInt(),
-                                   targetInfo, callbacks);
+                                   targetInfo, callbacks, 0);
 }
 
 // Lower a `ttg.warp_predicate` after its body has been converted to LLVM. The

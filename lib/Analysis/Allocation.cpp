@@ -164,14 +164,6 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
   if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
     return ws.getCaptureSize();
   }
-  if (auto func = dyn_cast<FunctionOpInterface>(op)) {
-    // The default dispatcher stores one command byte per worker warp.
-    unsigned numWorkers = 0;
-    func.walk([&](gpu::WarpSpecializeOp ws) {
-      numWorkers = std::max(numWorkers, ws.getTotalPartitionWarps());
-    });
-    return numWorkers;
-  }
   return 0;
 }
 
@@ -335,14 +327,20 @@ private:
                                                           captureAlign);
       return;
     }
-    unsigned bytes = scratchSizeGetter(op);
-    if (isa<FunctionOpInterface>(op)) {
+    if (auto func = dyn_cast<FunctionOpInterface>(op)) {
+      unsigned numWarpIndices = 0;
+      // Warp specialization communicates states over shared memory to each
+      // warp. Add space for an i8 for each warpgroup warp.
+      func.walk([&](gpu::WarpSpecializeOp op) {
+        numWarpIndices = std::max(numWarpIndices, op.getTotalPartitionWarps());
+      });
       // Single-WS lowering dispatches from warp id, needs no state array.
       if (gpu::hasSingleWarpSpecialize(op->getParentOfType<ModuleOp>()))
-        bytes = 0;
-      maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, bytes);
+        numWarpIndices = 0;
+      maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, numWarpIndices);
       return;
     }
+    unsigned bytes = scratchSizeGetter(op);
     maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, bytes,
                                                         scratchAlignment);
   }
