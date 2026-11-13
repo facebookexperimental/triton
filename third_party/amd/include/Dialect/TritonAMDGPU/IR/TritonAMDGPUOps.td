@@ -454,7 +454,8 @@ def BufferLoadToLocalOp
 def BufferAtomicRMWOp
     : TT_AMDGPU_Op<
           "buffer_atomic_rmw",
-          [FoldTruePredicate, AttrSizedOperandSegments, SameLoadStoreOperandsAndResultEncoding,
+          [AtomicOpInterface, FoldTruePredicate, AttrSizedOperandSegments,
+           SameLoadStoreOperandsAndResultEncoding,
            BufferOpInterface, DeclareOpInterfaceMethods<PredicatedOpInterface>,
            TypesMatchWith<"result element type matches the value type",
                           "result", "value", "$_self">,
@@ -519,7 +520,8 @@ def BufferAtomicRMWOp
 def BufferAtomicCASOp
     : TT_AMDGPU_Op<
           "buffer_atomic_cas",
-          [SameLoadStoreOperandsAndResultEncoding, BufferOpInterface,
+          [AtomicOpInterface, SameLoadStoreOperandsAndResultEncoding,
+           BufferOpInterface,
            TypesMatchWith<"result element type matches the val type", "result",
                           "val", "$_self">,
            TypesMatchWith<"result element type matches the cmp type", "result",

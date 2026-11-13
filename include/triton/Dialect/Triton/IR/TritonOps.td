@@ -461,6 +461,7 @@ def TT_AtomicStoreOp : TT_Op<"atomic_store", [
 }
 
 def TT_AtomicPollOp : TT_Op<"atomic_poll", [
+  AtomicOpInterface,
   SameOperandsAndResultEncoding,
   TypesMatchWith<"ptr type matches expected type", "expected", "ptr",
                  "getPointerTypeSameShape($_self)">,
@@ -1483,7 +1484,7 @@ def TT_DescriptorStoreOp
 
 def TT_DescriptorReduceOp
     : TT_Op<"descriptor_reduce",
-            [TT_DescriptorStoreLikeOpInterface,
+            [AtomicOpInterface, TT_DescriptorStoreLikeOpInterface,
              DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                                        ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "performs a reducing store operation based on a descriptor";
@@ -1502,6 +1503,12 @@ def TT_DescriptorReduceOp
     attr-dict `:` qualified(type($desc)) `,` type($src)
   }];
   let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::Value getPtr() { return getDesc(); }
+    ::mlir::triton::MemSemantic getMemSemantic() {
+      return ::mlir::triton::MemSemantic::RELAXED;
+    }
+  }];
 }
 
 def TT_DescriptorGatherOp
