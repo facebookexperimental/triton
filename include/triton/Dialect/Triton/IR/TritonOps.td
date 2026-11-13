@@ -895,6 +895,7 @@ def TT_ReduceOp
   let description = [{
     The combiner and its callees may contain memory-effect-free operations,
     `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
   }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       OptionalAttr<StrAttr>:$reduction_ordering);
@@ -942,6 +943,7 @@ def TT_ScanOp
   let description = [{
     The combiner and its callees may contain memory-effect-free operations,
     `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
   }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       BoolAttr:$reverse, OptionalAttr<StrAttr>:$reduction_ordering);
@@ -982,6 +984,7 @@ def TT_MapElementwiseOp
   let description = [{
     The scalar function and its callees may contain memory-effect-free
     operations, `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
   }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$pack);
   let results = (outs Variadic<TT_Tensor>:$result);
