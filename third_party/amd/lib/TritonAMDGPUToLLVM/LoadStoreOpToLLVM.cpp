@@ -44,6 +44,48 @@ Value emitCtaMulticastMaskIfSupported(RewriterBase &rewriter, Location loc,
       rewriter, loc, ctaId, layout, targetInfo.getMaxMulticastMaskPopcount());
 }
 
+// Returns the shared memory base of a TDM access, i.e. the allocation base
+// advanced by the subview's offset. TDM lowerings pad the offsets they add to
+// this base, so the subview's offset is padded separately, which is exact
+// because the memdesc_subslice verifier keeps it bitwise disjoint from them.
+Value getTDMSharedMemoryBase(Location loc, RewriterBase &rewriter,
+                             const LLVM::SharedMemoryObject &smemObj,
+                             MemDescType memDescTy) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value offset = smemObj.getShmemOffset(loc, rewriter, memDescTy);
+  offset =
+      applyPadding(loc, rewriter, offset,
+                   getPaddedSharedShifts(memDescTy.getEncoding(),
+                                         memDescTy.getElementTypeBitWidth(),
+                                         /*offsetInBytes=*/false));
+  Value base = smemObj.getBase();
+  return b.gep(base.getType(), smemObj.getBaseElemType(), base, offset);
+}
+
+// Partitioned layouts take one base per partition; the TDM verifiers reject
+// subviews of them.
+SmallVector<Value>
+getTDMSharedMemoryBases(Location loc, RewriterBase &rewriter,
+                        const LLVM::SharedMemoryObject &smemObj,
+                        MemDescType memDescTy) {
+  if (isa<PartitionedSharedEncodingAttr>(memDescTy.getEncoding()))
+    return llvm::to_vector(smemObj.getBases());
+  return {getTDMSharedMemoryBase(loc, rewriter, smemObj, memDescTy)};
+}
+
+// TDM addresses shared memory through the layout of the whole allocation, with
+// one dimension per descriptor dimension. Restore leading unit dimensions for
+// rank-reducing accesses. The verifiers require pipeline buffers to be selected
+// before the transfer.
+triton::LinearLayout getTDMSharedLayout(MemDescType memDescTy, int rank) {
+  triton::LinearLayout layout = toLinearLayoutIgnoringPadding(memDescTy);
+  assert(layout.getNumOutDims() <= rank &&
+         "TDM verifiers reject allocations of higher rank than the descriptor");
+  SmallVector<int64_t> shape(rank - layout.getNumOutDims(), 1);
+  llvm::append_range(shape, layout.getOutDimSizes());
+  return triton::reshapeLayout(memDescTy.getContext(), layout, shape);
+}
+
 std::optional<const char *> getAMDGPUMemScopeStr(MemSyncScope scope) {
   switch (scope) {
   case MemSyncScope::GPU:
@@ -1531,34 +1573,6 @@ struct AsyncCopyLocalToGlobalOpConversion
   }
 };
 
-// TDM operates on base pointers, whereas a memdesc subslice keeps its logical
-// offsets separately. Materialize the view origin, including padding, for
-// every partition. The subslice contract requires tile-aligned origins:
-// MemDescSubsliceOp verifies static alignment; MemDescDynamicSubsliceOp
-// requires callers to guarantee runtime alignment and bounds (violations are
-// UB, with no runtime check). TDM's supported layouts preserve the disjoint
-// bits of the origin and intra-tile offsets. Thus padding can be applied
-// separately here and in TDMUtility: P(origin + tileOffset) = P(origin) +
-// P(tileOffset).
-static SmallVector<Value>
-getTDMSharedBases(Location loc, ConversionPatternRewriter &rewriter,
-                  const LLVM::SharedMemoryObject &smemObj,
-                  triton::gpu::MemDescType type) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto offset = smemObj.getShmemOffset(loc, rewriter, type);
-  if (isPaddedEncoding(type.getEncoding()))
-    offset = applyPadding(
-        loc, rewriter, offset,
-        getPaddedSharedShifts(type.getEncoding(),
-                              type.getElementType().getIntOrFloatBitWidth(),
-                              /*offsetInBytes=*/false));
-  SmallVector<Value> bases;
-  for (Value base : smemObj.getBases())
-    bases.push_back(
-        b.gep(base.getType(), smemObj.getBaseElemType(), base, offset));
-  return bases;
-}
-
 struct AsyncTDMCopyGlobalToLocalOpConversion
     : public ConvertOpToLLVMPattern<
           triton::amdgpu::AsyncTDMCopyGlobalToLocalOp>,
@@ -1581,14 +1595,12 @@ struct AsyncTDMCopyGlobalToLocalOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     auto tensorDescTy = op.getDesc().getType();
+    auto smemTy = op.getResult().getType();
     auto encoding = tensorDescTy.getSharedLayout();
     Type elementType =
         getTypeConverter()->convertType(tensorDescTy.getElementType());
-    // Use descBlockTy to query shared layout because TDM lowering logic expects
-    // the descriptor's dimensionality. For rank-reducing loads, destination
-    // shared memory may have fewer dimensions than the descriptor block type.
     triton::LinearLayout sharedLayout =
-        toLinearLayoutIgnoringPadding(tensorDescTy.getShape(), encoding);
+        getTDMSharedLayout(smemTy, tensorDescTy.getShape().size());
     // Extract padding information if present
     unsigned padInterval = 0;
     unsigned padAmount = 0;
@@ -1615,7 +1627,7 @@ struct AsyncTDMCopyGlobalToLocalOpConversion
         loc, adaptor.getResult(), elementType, rewriter);
     // Get all base pointers (multiple for partitioned encoding)
     SmallVector<Value> dstPtrs =
-        getTDMSharedBases(loc, rewriter, dstMemObj, op.getResult().getType());
+        getTDMSharedMemoryBases(loc, rewriter, dstMemObj, smemTy);
     // Positioning lives in the descriptor; the copy only does per-warp
     // distribution, so the user offset is zero.
     SmallVector<Value> offset(blockShape.size(), b.i32_val(0));
@@ -1680,13 +1692,13 @@ struct AsyncTDMFusedCopyGlobalToLocalOpConversion
     SmallVector<uint32_t, 4> memberHints;
     for (size_t i = 0; i < numMembers; ++i) {
       auto descTy = cast<triton::TensorDescType>(op.getDescs()[i].getType());
+      auto dstTy = cast<MemDescType>(op.getDests()[i].getType());
       Attribute encoding = descTy.getSharedLayout();
       auto &member = members[i];
 
       member.elementType =
           getTypeConverter()->convertType(descTy.getElementType());
-      member.sharedLayout =
-          toLinearLayoutIgnoringPadding(descTy.getShape(), encoding);
+      member.sharedLayout = getTDMSharedLayout(dstTy, descTy.getShape().size());
       if (auto padded = getPaddedEncoding(encoding)) {
         assert(padded.getIntervals().size() == 1 &&
                padded.getPaddings().size() == 1);
@@ -1723,9 +1735,7 @@ struct AsyncTDMFusedCopyGlobalToLocalOpConversion
 
       auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
           loc, adaptor.getDests()[i], member.elementType, rewriter);
-      member.dstPtrs = getTDMSharedBases(
-          loc, rewriter, dstMemObj,
-          cast<triton::gpu::MemDescType>(op.getDests()[i].getType()));
+      member.dstPtrs = getTDMSharedMemoryBases(loc, rewriter, dstMemObj, dstTy);
       memberHints.push_back(static_cast<uint32_t>(op.getWarpUsedHints()[i]));
     }
 
@@ -1771,11 +1781,11 @@ struct AsyncTDMCopyLocalToGlobalOpConversion
     assert((blockShape.size() <= 2 && desc.size() == 2) ||
            (blockShape.size() > 2 && desc.size() == 4));
 
-    auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
+    auto srcMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getSrc(), elementType, rewriter);
     // Get all base pointers (multiple for partitioned encoding)
     SmallVector<Value> srcPtrs =
-        getTDMSharedBases(loc, rewriter, dstMemObj, smemTy);
+        getTDMSharedMemoryBases(loc, rewriter, srcMemObj, smemTy);
     // Positioning lives in the descriptor; the copy only does per-warp
     // distribution, so the user offset is zero.
     SmallVector<Value> offset(blockShape.size(), b.i32_val(0));
@@ -1857,7 +1867,8 @@ struct AsyncTDMScatterOpConversion
 
     auto srcMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getSrc(), elementType, rewriter);
-    SmallVector<Value> srcPtrs = llvm::to_vector(srcMemObj.getBases());
+    SmallVector<Value> srcPtrs =
+        getTDMSharedMemoryBases(loc, rewriter, srcMemObj, smemTy);
     int numWarps = triton::gpu::lookupNumWarps(op);
 
     Value barrierPtr = nullptr;
@@ -1948,7 +1959,8 @@ struct AsyncTDMGatherOpConversion
 
     auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getDst(), elementType, rewriter);
-    SmallVector<Value> dstPtrs = llvm::to_vector(dstMemObj.getBases());
+    SmallVector<Value> dstPtrs =
+        getTDMSharedMemoryBases(loc, rewriter, dstMemObj, smemTy);
     int numWarps = triton::gpu::lookupNumWarps(op);
 
     Value barrierPtr = nullptr;
