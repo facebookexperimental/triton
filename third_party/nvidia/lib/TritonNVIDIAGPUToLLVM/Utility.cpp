@@ -164,9 +164,9 @@ Value createLeaderCTAPredicate(Location loc, OpBuilder &rewriter) {
   return b.icmp_eq(rem, b.i32_val(0));
 }
 
-Value createTMAMulticastMask(Location loc, ConversionPatternRewriter &rewriter,
-                             uint16_t broadcastBits, Value ctaId,
-                             std::optional<int> physicalNumCTAs) {
+Value createMulticastMask(Location loc, ConversionPatternRewriter &rewriter,
+                          uint16_t broadcastBits, Value ctaId,
+                          std::optional<int> physicalNumCTAs) {
   int numCTAs = physicalNumCTAs.value_or(triton::gpu::lookupNumCTAs(rewriter));
   auto encoding =
       triton::nvidia_gpu::getTMAMulticastMaskEncoding(numCTAs, broadcastBits);

@@ -469,14 +469,14 @@ void createMMACommit(ConversionPatternRewriter &rewriter, Location loc,
   if (!descs.empty()) {
     for (uint16_t broadcastBits : ttng::getCTABroadcastMasks(twoCTAs, descs)) {
       Value descMask =
-          LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter, broadcastBits);
+          LLVM::NVIDIA::createMulticastMask(loc, rewriter, broadcastBits);
       mask = mask ? b.or_(descMask, mask) : descMask;
     }
   } else if (twoCTAs) {
     // Beta encodes Blackwell 2-CTA paired MMA via the ttng.two-ctas attribute
     // while the tensors keep a 1-CTA CGA layout, so lookupNumCTAs() == 1 here.
     // Routing the completion-barrier mask through
-    // createTMAMulticastMask()/getTMAMulticastMaskEncoding() therefore does not
+    // createMulticastMask()/getTMAMulticastMaskEncoding() therefore does not
     // expand the cluster group and collapses the multicast to the issuing CTA
     // (0b01), leaving the peer CTA's mbarrier unsignalled -> cluster deadlock.
     // Build the both-CTA mask (0b11, shifted to the CTA pair) directly from the

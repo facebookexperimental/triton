@@ -473,7 +473,7 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
     // TMA load.
     if (auto copy = dyn_cast<gpu::AsyncCopyGlobalToLocalOp>(op))
       return copy.getUseBulk();
-    return isa<ttng::TMALoadLikeOpInterface, ttng::CLCTryCancelOp,
+    return isa<ttng::AsyncLoadOpInterface, ttng::CLCTryCancelOp,
                ttng::AsyncSharedStoreOp>(op);
   };
   // Accessing these live destinations requires completion, which makes their

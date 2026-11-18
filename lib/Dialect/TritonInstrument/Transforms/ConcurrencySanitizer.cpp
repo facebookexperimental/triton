@@ -494,7 +494,8 @@ Value allCTAsMask(ImplicitLocOpBuilder &b) {
 uint16_t getBlockBroadcastMask(Value alloc) {
   auto allocTy = cast<ttg::MemDescType>(alloc.getType());
   auto kBlock = StringAttr::get(alloc.getContext(), "block");
-  return toLinearLayout(allocTy).getFreeVariableMasks().lookup(kBlock);
+  return toLinearLayoutIgnoringPadding(allocTy).getFreeVariableMasks().lookup(
+      kBlock);
 }
 
 Value createCTABitset(ImplicitLocOpBuilder &b, uint32_t pattern,
@@ -791,6 +792,12 @@ Value getMemEffectCTAs(ImplicitLocOpBuilder &b, Operation *op) {
     }
     return getLocalMemoryRecipientCTAs(b, messageToShared, broadcastMask);
   }
+  if (auto bulk = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+    if (bulk.getMulticast())
+      return getRecipientCTAsForBroadcastMasks(
+          b, {getBlockBroadcastMask(bulk.getResult())});
+    return currentCTAMask(b);
+  }
   if (isa<ttng::CLCTryCancelOp>(op))
     return allCTAsMask(b);
   if (isa<ttng::MMAv5OpInterface, ttng::TMEMCopyOp, ttng::TMEMShiftOp>(op))
@@ -870,6 +877,12 @@ Value getBarrierRecipientCTAs(ImplicitLocOpBuilder &b, Operation *op) {
       return getMulticastBarrierRecipientCTAs(b, gatherOp.getResult(),
                                               gatherOp.getBarrier());
     return getLeaderCTA(b, gatherOp.getBarrier());
+  }
+  if (auto bulkOp = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+    if (bulkOp.getMulticast())
+      return getMulticastBarrierRecipientCTAs(b, bulkOp.getResult(),
+                                              bulkOp.getBarrier());
+    return getLeaderCTA(b, bulkOp.getBarrier());
   }
   if (isa<ttng::CLCTryCancelOp>(op))
     return allCTAsMask(b);
