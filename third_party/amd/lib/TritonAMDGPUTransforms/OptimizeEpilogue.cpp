@@ -147,7 +147,18 @@ static bool isProfitableBypassSource(RankedTensorType srcType,
   if (triton::gpu::getThreadOrder(srcType)[0] != contigDim)
     return false;
 
-  // Preserve vector width, but also check lane spacing when both layouts
+  // Bypassing the relayout makes the store use the src layout, so compare
+  // each thread's contiguous run, which bounds the store width. Both runs are
+  // capped at what a 128-bit store holds (4 for f32, 8 for f16), since no
+  // store can write more than that, and rejecting it would keep the LDS round
+  // trip for a penalty the hardware does not have.
+  //
+  // We must check for equality. dstContig is already the widest store the
+  // pointer alignment allows, so a longer src run would not widen the stores;
+  // it would only spread neighbouring lanes apart and hurt coalescing (e.g.
+  // 16 bytes apart instead of 2 for an unaligned bf16 row).
+  //
+  // Besides the vector width, also check lane spacing when both layouts
   // distribute a contiguous row across a full wave on gfx950. Once each lane
   // occupies its own 32-byte sector, a larger stride does not split another
   // sector. Keep this check to the rank-one blocked layouts measured here.
