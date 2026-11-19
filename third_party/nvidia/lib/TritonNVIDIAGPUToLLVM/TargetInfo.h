@@ -5,9 +5,14 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/TargetFeatures.h"
 #include <optional>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::NVIDIA {
 
 void registerTargetInfo();
+void registerNVVMDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
