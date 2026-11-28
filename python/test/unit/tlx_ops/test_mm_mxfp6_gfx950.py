@@ -68,13 +68,14 @@ def _decode_fp6(codes, ebits, bias):
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("space", ["heuristic", "full"])
+@pytest.mark.parametrize("K", [128, 256, 1024])
 @pytest.mark.parametrize("a_format", ["e2m3", "e3m2"])
 @pytest.mark.parametrize("b_format", ["e2m3", "e3m2"])
-def test_mm_mxfp6_gfx950_ones(space, a_format, b_format):
+def test_mm_mxfp6_gfx950_ones(space, K, a_format, b_format):
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
 
     device = "cuda"
-    M = N = K = 128
+    M = N = 128
     # E2M3 code 8 and E3M2 code 12 both decode to 1.0; E8M0 127 is 1.0.
     a = _packed_ones(M, K, 8 if a_format == "e2m3" else 12, device)
     b = _packed_ones(N, K, 8 if b_format == "e2m3" else 12, device)
