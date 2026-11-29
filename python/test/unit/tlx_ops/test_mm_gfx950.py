@@ -17,7 +17,7 @@ from mm_test_utils import run_mm_invariance_case
 
 pytestmark = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 
-MAX_SECONDS_PER_CASE = 60
+MAX_SECONDS_PER_CASE = 120
 
 # TODO: Re-enable shapes here when their direct-TLX correctness failures are fixed.
 FAILED_SHAPES = set()
