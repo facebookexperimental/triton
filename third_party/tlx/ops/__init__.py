@@ -1314,7 +1314,8 @@ def qk_norm_rope_kv_cache(q, k, v, k_cache, v_cache, slot_mapping, *, eps, q_sca
 
     Shapes: ``q (T, HQ * D)``, ``k`` and ``v (T, HK * D)`` BF16 with unit column stride and any row stride (column
     slices of a fused QKV projection work); ``k_cache`` and ``v_cache (num_blocks, page, HK, D)`` ``float8_e4m3fn``,
-    contiguous within a block and with one block stride; ``slot_mapping (T,)``, ``positions (T,)`` and ``slot_remap``
+    contiguous within a block and with one block stride: a token-major pool, so a flat ``(num_slots, HK * D)`` pool
+    (any slot stride) is passed as ``view(-1, 1, HK, D)``; ``slot_mapping (T,)``, ``positions (T,)`` and ``slot_remap``
     int32 or int64; ``k_scale``, ``v_scale`` and ``q_out_scale`` one-element FP32 tensors. ``HQ``, ``HK`` and ``D`` are
     powers of two with ``16 <= D <= 256`` and ``HQ * D``, ``HK * D`` at most 4096. Slots are not range checked; nothing
     is read on the host, so the call is graph-capturable. Every token is computed alike, so a token's results do not
