@@ -81,7 +81,8 @@ def test_production_shapes_bitwise(shape):
 
 
 @requires_gfx950
-@pytest.mark.parametrize("shape", [s for s in CORRECTNESS_SHAPES if s[1:4] != PRODUCTION], ids=label)
+# The FP32-RoPE shapes are the sm100 suites, tested in test_qk_norm_rope_kv_cache_sm100.py.
+@pytest.mark.parametrize("shape", [s for s in CORRECTNESS_SHAPES if s[1:4] != PRODUCTION and s.rope_bf16], ids=label)
 def test_other_head_shapes(shape):
     # The per-head sums use the compiler's order at these shapes: rstd may differ in the last bit.
     args = inputs(shape)

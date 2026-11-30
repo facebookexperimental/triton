@@ -59,6 +59,13 @@ def _linear_rowscale_accepts(d):
     return 0 < d["K"] <= 512 and d["K"] % 8 == 0 and d["N"] > 0 and d["N"] % 8 == 0
 
 
+def _qk_norm_rope_kv_cache_accepts(d):
+    # Shared by gfx950 and sm100 so the op accepts the same shapes on both. A gfx950 program holds a token's q and k
+    # heads: power-of-two tiles of at most 4096 elements each.
+    return (all(n > 0 and n & (n - 1) == 0 for n in (d["HQ"], d["HK"], d["D"])) and 16 <= d["D"] <= 256
+            and d["HQ"] * d["D"] <= 4096 and d["HK"] * d["D"] <= 4096)
+
+
 def _pow2(x):
     return 1 << (x - 1).bit_length()
 
@@ -423,9 +430,16 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="token_rows",
         impl="triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache.gfx950:qk_norm_rope_kv_cache",
         dtypes=_BF16,
-        # One program holds a token's q and k heads: power-of-two tiles of at most 4096 elements each.
-        accepts=lambda d: (all(n > 0 and n & (n - 1) == 0 for n in (d["HQ"], d["HK"], d["D"])) and 16 <= d["D"] <= 256
-                           and d["HQ"] * d["D"] <= 4096 and d["HK"] * d["D"] <= 4096),
+        accepts=_qk_norm_rope_kv_cache_accepts,
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="qk_norm_rope_kv_cache",
+        arch="sm100",
+        variant="token_rows",
+        impl="triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache.sm100:qk_norm_rope_kv_cache",
+        dtypes=_BF16,
+        accepts=_qk_norm_rope_kv_cache_accepts,
         requires=frozenset(),
     ),
     OpSpec(
