@@ -282,6 +282,16 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="mm_fp8",
+        arch="gfx950",
+        variant="rowwise_mfma",
+        impl="triton.tlx.ops.kernels.mm_fp8.gfx950:mm_fp8",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=frozenset({"float8_e4m3fn"}),
+        accepts=lambda d: d["K"] > 0 and d["K"] % 128 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="mm_mxfp",
         arch="gfx1250",
         variant="persistent_tdm",

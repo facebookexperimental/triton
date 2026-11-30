@@ -40,6 +40,7 @@ ship a bad config. Each needs its own `heuristic_config` before it can offer a
 fast first call. `mm_mxfp` defaults to "full" on sm100 because its tuned configs are measurably
 faster; gfx950 uses "heuristic". Pass `space="heuristic"` for a fast first call.
 `mm_mxfp6` also defaults to "full" because its tuned configs are measurably faster.
+`mm_fp8` (gfx950) provides only "heuristic".
 `hstu_cross_attn` on gfx950 defaults to "curated": at head dims 64 and 128 it
 tunes eight forward configs picked from its 144-config "full" grid, which come
 within a few percent of it; other head dims tune the whole grid.
@@ -121,13 +122,13 @@ from ._normalization import (
 )
 
 __all__ = [
-    "mm", "mm_bias_grad", "int4_embedding", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "moe",
-    "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce",
-    "all_reduce_workspace", "all_reduce_norm_residual_norm", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache",
-    "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen",
-    "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat",
-    "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill",
-    "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
+    "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
+    "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
+    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "rmsnorm_gate", "router_gemm",
+    "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
+    "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
+    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
+    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
     "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
     "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
     "BitwiseInvarianceSpec", "Space"
@@ -414,6 +415,61 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     check_backward(spec, *tensors, out)
     _check_enforced("mm_mxfp", spec, invariance)
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name)
+
+
+def mm_fp8(a, a_scale, b, b_scale, *, out=None, space=None):
+    """``(a @ b.T) * a_scale[:, None] * b_scale[None, :]`` over FP8 E4M3 inputs, returning BF16 ``[M, N]``.
+
+    ``a`` is E4M3 ``[M, K]`` and ``b`` is E4M3 ``[N, K]`` (K-major, as for a linear weight), both contiguous;
+    ``a_scale`` holds one FP32 scale per row of ``a`` and ``b_scale`` one per row of ``b`` (``[M]`` / ``[N]``, or
+    ``[M, 1]`` / ``[N, 1]``). Products accumulate in FP32; both scales are applied to the accumulator and the
+    result is rounded to BF16, as in aiter's ``gemm_a8w8`` and ``torch._scaled_mm`` with row-wise scales. M and N
+    may be ragged; K must be a multiple of 128. ``out``, if given, is a BF16 ``[M, N]`` tensor with unit column
+    stride (rows may be strided) and is returned by identity. Forward-only. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    tensors = (a, a_scale, b, b_scale)
+    if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_fp8 expects tensor inputs")
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
+        raise InvalidInput("tlx.ops.mm_fp8 expects a [M, K] and b [N, K]; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    M, K = a.shape
+    N = b.shape[0]
+    if min(M, N, K) <= 0:
+        raise InvalidInput(f"tlx.ops.mm_fp8 requires positive M, N and K; got M={M}, N={N}, K={K}")
+    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        raise InvalidInput(f"tlx.ops.mm_fp8 expects E4M3 a and b; got a.dtype={a.dtype}, b.dtype={b.dtype}")
+    if a_scale.dtype != torch.float32 or b_scale.dtype != torch.float32:
+        raise InvalidInput("tlx.ops.mm_fp8 expects FP32 scales; "
+                           f"got a_scale.dtype={a_scale.dtype}, b_scale.dtype={b_scale.dtype}")
+    if a_scale.shape not in ((M, ), (M, 1)) or b_scale.shape not in ((N, ), (N, 1)):
+        raise InvalidInput("tlx.ops.mm_fp8 expects a_scale [M] or [M, 1] and b_scale [N] or [N, 1]; "
+                           f"got {tuple(a_scale.shape)} and {tuple(b_scale.shape)}")
+    if not all(tensor.is_contiguous() for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_fp8 expects all inputs to be contiguous")
+    if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors[1:]):
+        raise InvalidInput("tlx.ops.mm_fp8 expects all inputs on the same CUDA device; "
+                           f"got {[tensor.device for tensor in tensors]}")
+    if out is not None:
+        if not isinstance(out, torch.Tensor):
+            raise InvalidInput("tlx.ops.mm_fp8 expects out to be a tensor or None")
+        if (out.shape != (M, N) or out.dtype != torch.bfloat16 or out.device != a.device or out.stride(1) != 1
+                or (M > 1 and out.stride(0) < N)):
+            raise InvalidInput("tlx.ops.mm_fp8 out must be BF16 [M, N] on a's device with unit column stride and "
+                               f"non-overlapping rows; got shape={tuple(out.shape)}, stride={out.stride()}, "
+                               f"dtype={out.dtype}, device={out.device}")
+        if any(torch._C._overlaps(out, tensor) for tensor in tensors):
+            raise InvalidInput("tlx.ops.mm_fp8 out must not overlap any input")
+    space_name, invariance = _normalize_space_arg("mm_fp8", space)
+    _check_single_config_space("mm_fp8", space_name)
+    fn, spec = impl_for("mm_fp8", device=a.device)
+    check_inputs(spec, dtype=a.dtype, K=K)
+    check_backward(spec, *tensors, out)
+    _check_enforced("mm_fp8", spec, invariance)
+    with torch.cuda.device(a.device):
+        return fn(a, a_scale.view(-1), b, b_scale.view(-1), out=out)
 
 
 def _check_mm_mxfp6_scales(a_scale, b_scale, *, M, N, K, sf_layout):
