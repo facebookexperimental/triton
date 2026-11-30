@@ -34,6 +34,7 @@ class OpSpec:
     invariant_vocab: frozenset = frozenset()  # canonical dim names a BitwiseInvarianceSpec may use
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
+    supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -363,6 +364,16 @@ CATALOG: tuple[OpSpec, ...] = (
         # One 8-wave program holds the row in registers as 8-element lanes over 4096-element chunks, in one
         # tl.arange, so H must be a power of two.
         accepts=lambda d: d["H"] in (4096, 8192, 16384),
+    ),
+    OpSpec(
+        op="norm_residual_norm",
+        arch="sm100",
+        variant="row_per_program_or_persistent",
+        impl="triton.tlx.ops.kernels.fused.norm_residual_norm.sm100:norm_residual_norm",
+        dtypes=_BF16,
+        # H // 512 warps hold a row as two 8-element runs per thread, in one tl.arange.
+        accepts=lambda d: d["H"] in (4096, 8192, 16384),
+        supports_router_out=True,
     ),
     OpSpec(
         op="all_reduce",
