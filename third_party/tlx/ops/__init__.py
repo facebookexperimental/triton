@@ -969,7 +969,7 @@ def moe_finalize(expert_out, topk_weights, *, row_index=None, topk_ids=None, exp
                   float(gain_center), out)
 
 
-def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream):
+def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream, router_out=None):
     """Validate a residual-stream boundary call; returns its tensors (inputs, then given outputs) and ``H``."""
     import torch
 
@@ -994,7 +994,8 @@ def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, b
                            "or (1,)")
     inputs = tuple(t for t in (stream, branch, post_weight, pre_weight, alpha, beta) if t is not None)
     outputs = []
-    for name, buf, dtype in (("out", out, torch.bfloat16), ("new_stream", new_stream, torch.float32)):
+    for name, buf, dtype in (("out", out, torch.bfloat16), ("new_stream", new_stream, torch.float32),
+                             ("router_out", router_out, torch.float32)):
         if buf is None:
             continue
         if not isinstance(buf, torch.Tensor) or buf.shape != (T, H) or buf.dtype != dtype or not buf.is_contiguous():
@@ -1011,7 +1012,7 @@ def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, b
 
 def norm_residual_norm(stream, branch, *, post_weight=None, post_norm_input_scale=False, pre_weight=None, alpha=None,
                        beta=None, post_eps=1e-6, pre_eps=1e-6, pre_norm_bf16=False, out=None, new_stream=None,
-                       space=None):
+                       router_out=None, space=None):
     """One residual-stream boundary: RMSNorm the branch, add it to the stream, RMSNorm the new stream. Forward only.
 
     With ``p = branch`` (BF16, upcast) and ``w_post = post_weight``:
@@ -1023,21 +1024,29 @@ def norm_residual_norm(stream, branch, *, post_weight=None, post_norm_input_scal
     Shapes: ``stream`` FP32 and ``branch`` BF16 ``(T, H)``, contiguous; ``post_weight``/``pre_weight`` BF16 ``(H,)``;
     ``alpha``/``beta`` FP32 ``(H,)`` or ``(1,)``, both or neither. Returns ``(out, new_stream)``, BF16 and FP32
     ``(T, H)``, filling the given buffers when passed. ``H`` must be 4096, 8192 or 16384.
+    ``router_out``, an FP32 ``(T, H)`` buffer, is filled with ``rmsnorm(q) * pre_weight`` in FP32 before its rounding
+    to BF16 (``out == router_out.to(bfloat16)``), for example as the input of an FP32 MoE router; sm100 only
+    (``UnsupportedOp`` elsewhere). The return value is ``(out, new_stream)`` either way.
     Only ``space="heuristic"`` is provided.
     """
     import torch
 
     tensors, H = _check_boundary_inputs("norm_residual_norm", stream, branch, post_weight, pre_weight, alpha, beta, out,
-                                        new_stream)
+                                        new_stream, router_out)
     space_name, invariance = _normalize_space_arg("norm_residual_norm", space)
     _check_single_config_space("norm_residual_norm", space_name)
     fn, spec = impl_for("norm_residual_norm", device=branch.device)
     check_inputs(spec, dtype=branch.dtype, H=H)
     check_backward(spec, *tensors)
     _check_enforced("norm_residual_norm", spec, invariance)
+    extra = {}
+    if router_out is not None:
+        if not spec.supports_router_out:
+            raise UnsupportedOp(f"tlx.ops.norm_residual_norm does not support router_out on {spec.arch}")
+        extra = dict(router_out=router_out)
     with torch.cuda.device(branch.device):
         return fn(stream, branch, post_weight, bool(post_norm_input_scale), pre_weight, alpha, beta, post_eps, pre_eps,
-                  bool(pre_norm_bf16), out, new_stream)
+                  bool(pre_norm_bf16), out, new_stream, **extra)
 
 
 def all_reduce_workspace(max_numel, *, group=None):
