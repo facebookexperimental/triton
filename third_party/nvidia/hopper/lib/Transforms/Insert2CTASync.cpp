@@ -582,7 +582,12 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
   // lets the leader's MMA read it.
   if (mma->hasAttr(ttng::AttrTwoCTARegisterBName)) {
     ttng::FenceAsyncSharedOp::create(builder, loc, /*bCluster=*/true);
-  } else if (mma->hasAttr(ttng::AttrTwoCTARegisterAName)) {
+  } else if (mma->hasAttr(ttng::AttrTwoCTARegisterAName) &&
+             isa<ttg::SharedMemorySpaceAttr>(
+                 cast<ttg::MemDescType>(mma.getA().getType())
+                     .getMemorySpace())) {
+    // Transform2CTALoads tags A before PromoteLHSToTMem, which can move A to
+    // tensor memory; such an A has no generic shared-memory writes to order.
     // Only the follower's register-staged A half is read across the cluster.
     // The leader's own half is ordered by the CTA-scoped fence before the MMA.
     Value two = arith::ConstantIntOp::create(builder, loc, 2, 32);
