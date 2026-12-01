@@ -36,6 +36,19 @@ def test_boundaries_and_poison(query_length, packed, window, kv_heads):
     if packed and window == 2048 and kv_heads == 16 and query_length > 1:
         # Exercise unsplit speculative windows with the five-wave register budget.
         lengths *= 9
+    _check_poisoned_boundaries(lengths, query_length, packed, window, kv_heads)
+
+
+@pytest.mark.parametrize("query_length", [7, 8])
+@pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
+@pytest.mark.parametrize("batch", [1, 3, 4])
+def test_small_batch_window_poison(query_length, packed, batch):
+    # An unaligned window can span 34 physical pages; include empty and short
+    # contexts while checking every speculative query row.
+    _check_poisoned_boundaries([4097, 0, 1, 8193][:batch], query_length, packed, 2048, 2)
+
+
+def _check_poisoned_boundaries(lengths, query_length, packed, window, kv_heads):
     inputs = make_inputs(lengths, query_length, kv_heads=kv_heads)
     q, k, v, lens, table = inputs
     expected = reference(*inputs, query_length, window)
@@ -154,6 +167,35 @@ def test_graph_updates_and_independent_streams(query_length, packed, window, bat
     torch.cuda.synchronize()
     assert_close(out, expected)
     assert_close(out2, expected)
+
+
+@pytest.mark.parametrize("query_length", [7, 8])
+@pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
+@pytest.mark.parametrize("batch,kv_heads", [(32, 16), (33, 16), (128, 4)])
+def test_graph_changes_other_sequence_lengths(query_length, packed, batch, kv_heads):
+    capacity = 4099
+    inputs = make_inputs([capacity] * batch, query_length, kv_heads=kv_heads)
+    q, k, v, lengths, table = inputs
+    out, workspace, run = _prepare(_cache(inputs, packed), query_length, max_context_len=capacity)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    original_table = table.clone()
+    # Hold the first sequence's Q/K/V and length fixed while the work in other
+    # sequences changes, then recover from an entirely empty batch.
+    for values in ([1025] + [capacity] * (batch - 1), [1025] + [0] * (batch - 1), [0] * batch,
+                   [1025] + [capacity] * (batch - 1)):
+        lengths.copy_(torch.tensor(values, dtype=torch.int32, device=q.device))
+        table.copy_(original_table)
+        expected = reference(q, k, v, lengths, table, query_length)
+        unused = torch.arange(table.shape[1], device=q.device)[None, :] >= (lengths[:, None] + 63) // 64
+        table.masked_fill_(unused, -1)
+        out.fill_(float("nan"))
+        for tensor in workspace or ():
+            tensor.fill_(float("nan"))
+        graph.replay()
+        assert_close(out, expected)
 
 
 @pytest.mark.parametrize("query_length", [1, 7, 8])

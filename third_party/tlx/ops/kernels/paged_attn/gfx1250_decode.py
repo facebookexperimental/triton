@@ -536,7 +536,14 @@ def _allocate_workspace(query, batch, query_length, splits):
 
 
 def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables, query_length, sliding_window,
-                                     max_context_len):
+                                     max_context_len, kv_layout="HND", norm_gate=False, num_splits=None):
+    if key_cache.dtype == torch.float8_e4m3fn:
+        from ..paged_attn_fp8.gfx1250_decode import paged_attention_decode_workspace as fp8_workspace
+
+        return fp8_workspace(query, key_cache, value_cache, block_tables, query_length, sliding_window, max_context_len,
+                             kv_layout, norm_gate, num_splits=num_splits)
+    if kv_layout != "HND" or norm_gate or num_splits is not None:
+        raise InvalidInput("gfx1250 BF16 decode requires HND caches, automatic splits and no output gate")
     batch, _, config = _plan(query, key_cache, value_cache, block_tables, query_length, sliding_window, max_context_len)
     return _allocate_workspace(query, batch, query_length, config[0])
 
@@ -567,7 +574,21 @@ def _check_writes(out, workspace, query, batch, query_length, splits, inputs):
 
 
 def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
-                           sliding_window, max_context_len, out, workspace):
+                           sliding_window, max_context_len, out, workspace, kv_layout="HND", *, k_descale=None,
+                           v_descale=None, q_descale=None, causal=True, num_splits=None, out_gate=None,
+                           out_norm_eps=1e-6):
+    if key_cache.dtype == torch.float8_e4m3fn:
+        from ..paged_attn_fp8.gfx1250_decode import paged_attention_decode as fp8_decode
+
+        if out_gate is not None:
+            raise InvalidInput("gfx1250 FP8 decode does not support an output gate")
+        return fp8_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
+                          sliding_window, max_context_len, out, workspace, kv_layout, k_descale=k_descale,
+                          v_descale=v_descale, q_descale=q_descale, causal=causal, num_splits=num_splits)
+    if (kv_layout != "HND" or not causal or num_splits is not None or out_gate is not None
+            or any(scale is not None for scale in (k_descale, v_descale, q_descale))):
+        raise InvalidInput("gfx1250 BF16 decode requires causal HND attention, automatic splits and no descales or "
+                           "output gate")
     batch, window, config = _plan(query, key_cache, value_cache, block_tables, query_length, sliding_window,
                                   max_context_len)
     if (context_lens.shape != (batch, ) or context_lens.dtype != torch.int32 or context_lens.device != query.device

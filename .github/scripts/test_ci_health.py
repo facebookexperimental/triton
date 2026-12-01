@@ -389,6 +389,26 @@ def test_collect_rejects_exact_pr_with_wrong_verified_repository_or_ref(tmp_path
     assert stored.get("followup_status") is None and stored.get("pr") is None and stored["tested_sha"] is None
 
 
+@pytest.mark.parametrize("workflow,event", [
+    ("gpu-tests.yml", "push"),
+    ("gpu-tests.yml", "pull_request"),
+    ("gpu-tests.yml", "schedule"),
+    ("gpu-tests-nightly.yml", "schedule"),
+    ("nightly-tlx-ops-bench.yml", "workflow_run"),
+    ("fast-gpu-tests.yml", "workflow_dispatch"),
+])
+def test_collect_completed_gpu_jobs_before_the_workflow_finishes(tmp_path, workflow, event):
+    raw = gh_run(1, "2026-10-12T01:00:00Z", status="in_progress", conclusion=None, event=event, head_branch="main")
+    finished = gh_job(10, "h100 / h100-tlx-test") | {"status": "completed"}
+    waiting = gh_job(11, "b200 / b200-tlx-test",
+                     conclusion=None) | {"status": "queued", "started_at": None, "completed_at": None, "steps": []}
+    collect(tmp_path, {workflow: [raw]}, {1: [finished, waiting]})
+    stored = ch.load_runs(str(tmp_path))[1]
+    assert stored["status"] == "in_progress"
+    assert stored["jobs"][0]["conclusion"] == "success"
+    assert [job["status"] for job in stored["jobs"]] == ["completed", "queued"]
+
+
 def test_collect_hydrates_running_fast_parent_and_preserves_source_evidence(tmp_path):
     sha = 'ab' * 20
     raw = gh_run(1, '2026-10-12T01:00:00Z', status='in_progress', conclusion=None, pull_requests=[{'number': 4855}])
@@ -532,7 +552,7 @@ def test_collect_stores_completed_runs_with_jobs_and_keeps_cursor_at_running(tmp
         "gpu-tests.yml": [gh_run(1, "2026-10-12T01:00:00Z"),
                           gh_run(2, "2026-10-12T02:00:00Z", "in_progress", None)]
     }
-    state, _, _ = collect(tmp_path, runs)
+    state, _, _ = collect(tmp_path, runs, {**JOBS, 2: []})
     stored = ch.load_runs(str(tmp_path))
     job = stored[1]["jobs"][0]
     assert job["steps"] == [{
@@ -540,7 +560,7 @@ def test_collect_stores_completed_runs_with_jobs_and_keeps_cursor_at_running(tmp
         "2026-10-12T01:04:00Z"
     }]
     assert job["created_at"] == "2026-10-12T00:59:00Z" and "runner_name" not in job
-    assert stored[2]["jobs"] is None and state["cursor"] == "2026-10-12T02:00:00Z"
+    assert stored[2]["jobs"] == [] and state["cursor"] == "2026-10-12T02:00:00Z"
     assert json.loads((tmp_path / "state.json").read_text())["collected_at"] == NOW
     assert (tmp_path / "changed.txt").read_text().split() == [str(tmp_path / "runs-2026-10.jsonl.gz")]
 
@@ -693,8 +713,8 @@ def fake_get(responses):
     return get
 
 
-def meta_file(tag, llvm_hash):
-    body = json.dumps({"llvm_hash": llvm_hash, "release_base_url": f"https://x/download/{tag}"})
+def meta_file(llvm_hash, build=1):
+    body = json.dumps({"llvm_hash": llvm_hash, "build_number": build})
     return {"content": base64.b64encode(body.encode()).decode()}
 
 
@@ -706,27 +726,26 @@ T, F = "repos/facebookexperimental/triton", "repos/facebookexperimental/llvm-pro
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
-def test_snapshot_line_reads_pin_pending_changes_issues_and_history():
+def test_snapshot_pin_reads_pin_tip_change_proposal_and_history():
     get = fake_get({
         f"{T}/contents/cmake/meta-llvm-info.json?ref=main":
-        meta_file("llvm-bbbbbbbb-1", B),
+        meta_file(B),
         f"{T}/contents/cmake/meta-llvm-info.json?ref={'2' * 40}":
-        meta_file("llvm-bbbbbbbb-1", B),
+        meta_file(B),
         f"{T}/contents/cmake/meta-llvm-info.json?ref={'1' * 40}":
-        meta_file("llvm-aaaaaaaa-1", A),
-        f"{F}/commits?sha=triton_beta": [{"sha": C, "commit": {"tree": {"sha": "t"}}}],
+        meta_file(A),
+        f"{F}/branches/triton_beta": {"commit": {"sha": C}},
         f"{F}/compare/{B}...{C}": {
-            "commits": [
+            "status":
+            "ahead", "commits": [
                 fork_commit("s" * 40, "fbshipit-source-id: 48d598b00a9b"),
                 fork_commit("d" * 40, "[triton/beta] Backport VOPD fix (#18)")
             ]
         },
-        f"{T}/pulls?head=":
-        [{"number": 4282, "title": "[Meta LLVM] Bump main", "html_url": "p", "user": {"login": "me"}}],
         f"{T}/commits?sha=main&path=cmake/meta-llvm-info.json": [
             {
                 "sha": "2" * 40, "commit": {
-                    "message": "[Meta LLVM] Bump main to llvm-bbbbbbbb-1 (#4300)", "committer":
+                    "message": "[Meta LLVM] core bundle candidate: aaaaaaaa to bbbbbbbb (#4300)", "committer":
                     {"date": "2026-10-20T00:00:00Z"}
                 }
             },
@@ -736,24 +755,22 @@ def test_snapshot_line_reads_pin_pending_changes_issues_and_history():
             },
         ],
     })
-    releases = [{"tag_name": "llvm-cccccccc-1", "target_commitish": C, "published_at": "2026-10-21T00:00:00Z"}]
-    issues = [
-        {
-            "number": 7, "title": "[Meta LLVM] Bump ready: main", "state": "open", "html_url": "i7", "created_at":
-            "2026-10-21T02:00:00Z", "body": "<!-- meta-llvm-bump main -->"
-        },
-        {
-            "number": 8, "title": "[Meta LLVM] Bump ready: release/3.8.x", "state": "open", "html_url": "i8",
-            "created_at": "2026-10-21T02:00:00Z", "body": "<!-- meta-llvm-bump release/3.8.x -->"
-        },
-    ]
-    line = ch.snapshot_line(get, "main", "triton_beta", releases, issues)
-    assert line["pinned"] == {"tag": "llvm-bbbbbbbb-1", "llvm_hash": B, "base": None}
-    assert line["newest"]["tag"] == "llvm-cccccccc-1"
-    assert line["pending"] == [{"sha": "d" * 40, "title": "[triton/beta] Backport VOPD fix", "pr": 18}]
-    assert line["pr"]["number"] == 4282 and [i["number"] for i in line["issues"]] == [7]
-    assert [(h["pr"], h["tag"]) for h in line["history"]] == [(4300, "llvm-bbbbbbbb-1"), (4122, "llvm-aaaaaaaa-1")]
-    assert [(h["prev_hash"], h["llvm_hash"]) for h in line["history"]] == [(A, B), (None, A)]
+    pulls = [{
+        "number": n, "title": "candidate", "html_url": f"p{n}", "draft": True, "created_at": "2026-10-21T01:00:00Z",
+        "base": {"ref": "main"}, "head": {"ref": ref}
+    } for n, ref in ((5, f"scratch/llvm-canary/amd-{C[:8]}-1"), (6, f"scratch/llvm-canary/core-{C[:8]}-1"))]
+    issues = [{
+        "number": n, "title": "ready", "html_url": f"i{n}", "created_at": "2026-10-21T02:00:00Z", "body":
+        f"<!-- llvm-bundle-ready beta/{kind}/{C}/1 -->"
+    } for n, kind in ((7, "amd"), (8, "core"))]
+    pin = ch.snapshot_pin(get, "main", "core", "cmake/meta-llvm-info.json", "triton_beta",
+                          [f"llvm-{C[:8]}-1.ready.json"], pulls, issues)
+    assert pin["pinned"] == {"llvm_hash": B, "build": 1} and pin["tip"] == {"sha": C, "ready": True}
+    assert pin["change"] == {
+        "status": "ahead", "commits": [{"sha": "d" * 40, "title": "[triton/beta] Backport VOPD fix", "pr": 18}]
+    }
+    assert pin["pr"]["number"] == 6 and pin["issue"]["number"] == 8
+    assert [(h["pr"], h["llvm_hash"], h["prev_hash"]) for h in pin["history"]] == [(4300, B, A), (4122, A, None)]
 
 
 def test_failed_snapshot_keeps_the_previous_bump_json(tmp_path):
