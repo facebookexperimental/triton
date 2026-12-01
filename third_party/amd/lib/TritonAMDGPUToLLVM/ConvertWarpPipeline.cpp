@@ -24,6 +24,7 @@
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -40,6 +41,8 @@
 #include "triton/Analysis/Membar.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LinearLayout.h"
 
 #define DEBUG_TYPE "convert-warp-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -154,6 +157,120 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
       existingBarrierMap.contains(numClusters))
     return forOp.emitError("pipelined_for body has both top-of-loop and "
                            "bottom-of-loop pre-existing barriers");
+  return success();
+}
+
+// An op that needs scratch shared memory (a layout conversion through shared
+// memory, a cross-warp reduce / scan / gather, a histogram, an atomic whose
+// scalar result is broadcast, ...) lowers to scratch writes, a CTA barrier, and
+// scratch reads. With two pipelined wave groups (more than one warp per SIMD)
+// they run one stage apart, so that barrier pairs with another stage's
+// barrier, and the scratch accesses are invisible to the inter-stage LDS
+// analysis: reads race the writes. A single group (num_warps <= 4) runs in
+// lockstep, so such ops are safe there. Layout propagation can leave a
+// conversion in a stage on its own: dots that share an operand but get
+// different MMA layouts, or a reshape / permute / split of a loaded tile that
+// moves elements across warps.
+//
+// A conversion that keeps every element in its wave group (warp id /
+// warps-per-group) is the exception: each group then reads only scratch its own
+// waves wrote, and it passes the barrier only once all its waves arrived, so
+// the pairing with the other group's barriers does no harm (e.g. an MFMA-to-
+// store conversion that keeps the group's warp bit on its rows).
+static bool keepsPipelineGroups(triton::gpu::ConvertLayoutOp cvt,
+                                int warpsPerGroup) {
+  auto srcTy = cvt.getSrc().getType();
+  auto dstTy = cvt.getType();
+  auto pow2 = [](RankedTensorType ty) {
+    return llvm::all_of(ty.getShape(),
+                        [](int64_t d) { return llvm::isPowerOf2_64(d); });
+  };
+  if (!pow2(srcTy) || !pow2(dstTy))
+    return false;
+  // (register, lane, warp, block) of each source element -> its location in
+  // the destination.
+  triton::LinearLayout conversion =
+      triton::gpu::toLinearLayout(dstTy).invertAndCompose(
+          triton::gpu::toLinearLayout(srcTy));
+  auto kWarp = StringAttr::get(cvt.getContext(), "warp");
+  if (!conversion.hasOutDim(kWarp))
+    return true;
+  int groupShift = llvm::Log2_32(warpsPerGroup);
+  for (StringAttr inDim : conversion.getInDimNames()) {
+    for (int i = 0; i < conversion.getInDimSizeLog2(inDim); ++i) {
+      int srcGroup = inDim == kWarp ? (1 << i) >> groupShift : 0;
+      int dstGroup = conversion.getBasis(inDim, i, kWarp) >> groupShift;
+      if (srcGroup != dstGroup)
+        return false;
+    }
+  }
+  return true;
+}
+
+static LogicalResult validateStageScratch(
+    scf::ExecuteRegionOp stage, int threadsPerPipelineGroup, int warpSize,
+    const std::function<unsigned(Operation *)> &scratchBytes,
+    SmallVectorImpl<triton::gpu::ConvertLayoutOp> &groupLocal) {
+  std::optional<int> numWarps = triton::gpu::maybeLookupNumWarps(stage);
+  if (numWarps && *numWarps * warpSize <= threadsPerPipelineGroup)
+    return success();
+  int warpsPerGroup = threadsPerPipelineGroup / warpSize;
+  WalkResult result = stage.walk([&](Operation *op) {
+    if (op == stage.getOperation() || scratchBytes(op) == 0)
+      return WalkResult::advance();
+    auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(op);
+    if (cvt && keepsPipelineGroups(cvt, warpsPerGroup)) {
+      groupLocal.push_back(cvt);
+      return WalkResult::advance();
+    }
+    if (cvt)
+      op->emitError("layout conversion through shared memory that moves "
+                    "elements between warp-pipeline groups cannot appear "
+                    "inside a warp-pipeline stage; produce the value in the "
+                    "layout its users need (e.g. load from shared memory "
+                    "directly into that layout, or give dots that share an "
+                    "operand the same MMA layout), keep each element in its "
+                    "group, or move the conversion out of the stage");
+    else
+      op->emitError() << "'" << op->getName()
+                      << "' needs scratch shared memory and a CTA barrier, "
+                         "which cannot appear inside a warp-pipeline stage "
+                         "with two wave groups; keep it within a warp or move "
+                         "it out of the stage";
+    return WalkResult::interrupt();
+  });
+  return failure(result.wasInterrupted());
+}
+
+// Group-local conversions in stages run one stage apart in the two groups, so
+// two of them with different layouts must not share scratch: one group's
+// writes could land on the other group's elements of the other conversion.
+static LogicalResult
+validateGroupLocalScratch(ArrayRef<triton::gpu::ConvertLayoutOp> groupLocal,
+                          ModuleAllocation &moduleAllocation) {
+  for (size_t i = 0; i < groupLocal.size(); ++i) {
+    triton::gpu::ConvertLayoutOp a = groupLocal[i];
+    for (triton::gpu::ConvertLayoutOp b : groupLocal.drop_front(i + 1)) {
+      if (a.getSrc().getType() == b.getSrc().getType() &&
+          a.getType() == b.getType())
+        continue;
+      auto funcA = a->getParentOfType<FunctionOpInterface>();
+      if (funcA != b->getParentOfType<FunctionOpInterface>())
+        continue;
+      Allocation *allocation = moduleAllocation.getFuncData(funcA);
+      auto idA = allocation->getBufferId(a.getOperation());
+      auto idB = allocation->getBufferId(b.getOperation());
+      if (idA == Allocation::InvalidBufferId ||
+          idB == Allocation::InvalidBufferId ||
+          !allocation->getAllocatedInterval(idA).intersects(
+              allocation->getAllocatedInterval(idB)))
+        continue;
+      b.emitError("layout conversions with different layouts in "
+                  "warp-pipeline stages share scratch shared memory; the two "
+                  "wave groups would race on it");
+      return failure();
+    }
+  }
   return success();
 }
 
@@ -1080,6 +1197,17 @@ public:
       if (failed(validatePipelinedForBody(forOp)))
         malformed = true;
     });
+    SmallVector<triton::gpu::ConvertLayoutOp> groupLocal;
+    m.walk([&](scf::ExecuteRegionOp exec) {
+      if (isPipelineStage(exec) &&
+          failed(validateStageScratch(exec, threadsPerPipelineGroup,
+                                      targetInfo.getWarpSize(), allocationFn,
+                                      groupLocal)))
+        malformed = true;
+    });
+    if (!malformed &&
+        failed(validateGroupLocalScratch(groupLocal, moduleAllocation)))
+      malformed = true;
     if (malformed)
       return signalPassFailure();
 

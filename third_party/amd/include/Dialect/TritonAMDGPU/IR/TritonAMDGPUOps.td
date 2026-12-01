@@ -738,6 +738,54 @@ def ScaledUpcastFp8Op
 }
 
 //===----------------------------------------------------------------------===//
+// ScaledUpcastFp6Op
+//===----------------------------------------------------------------------===//
+
+def ScaledUpcastFp6Op : TT_AMDGPU_Op<"scaled_upcast_fp6",
+                                     [Pure, MixedRadixLayoutTrait]> {
+  let summary = "Upcast dense-packed fp6 and then multiply scale";
+
+  let description = [{
+    Upcast fp6 (e2m3/e3m2) values densely packed as i8 (16 values per
+    12 bytes along `axis`) and multiply with the given compact E8M0 scale
+    (one scale per 32 output values along `axis`). The output extent
+    along `axis` is 4/3 of the input extent. This maps to
+    `v_cvt_scale_pk16_*_fp6` intrinsics on gfx1250 and to a register-local
+    software decode on gfx950. The `ebits` attribute selects the format:
+    2 for e2m3 (bias 1) and 3 for e3m2 (bias 3).
+  }];
+
+  let arguments = (ins RankedTensorOf<[I8]>:$input,
+      RankedTensorOf<[I8]>:$scale, I32Attr:$axis, I32Attr:$ebits);
+  let results = (outs RankedTensorOf<[AnyTypeOf<[F16, BF16]>]>:$output);
+
+  let builders = [OpBuilder<(ins "Value":$input, "Value":$scale,
+                                "Type":$elemType, "int32_t":$axis,
+                                "int32_t":$ebits),
+                            [{
+        auto inputTy = cast<RankedTensorType>(input.getType());
+        auto shape = to_vector(inputTy.getShape());
+        shape[axis] = shape[axis] * 4 / 3;
+        auto resultTy = RankedTensorType::get(shape, elemType,
+                                              inputTy.getEncoding());
+        build($_builder, $_state, resultTy, input, scale, axis, ebits);
+      }]>];
+
+  let assemblyFormat = [{
+    $input `scale` $scale attr-dict
+        `:` type($input) `,` type($scale) `->` type($output)
+  }];
+
+  let extraClassDeclaration = [{
+    static std::optional<mlir::triton::LinearLayout>
+    computeScaleLayout(const mlir::triton::LinearLayout &outputLayout,
+                       int64_t axis, int64_t elementsPerScale);
+  }];
+
+  let hasVerifier = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // ScaledDowncastFp4Op
 //===----------------------------------------------------------------------===//
 

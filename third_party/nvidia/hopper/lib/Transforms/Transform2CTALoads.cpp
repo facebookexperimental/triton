@@ -206,6 +206,17 @@ static std::optional<unsigned> mapSqueezeReshapeDim(ArrayRef<int64_t> src,
   return std::nullopt;
 }
 
+// Whether `use` is the B operand of a 2-CTA MMA. Only those uses take the
+// half-width B; any other reader of the same alloc (a local_load, a 1-CTA MMA,
+// the A operand) keeps the full-width tile.
+static bool isTwoCTAMMABOperand(OpOperand &use) {
+  if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(use.getOwner()))
+    return mma.getTwoCtas() && &use == &mma.getBMutable();
+  if (auto mma = dyn_cast<ttng::TCGen5MMAScaledOp>(use.getOwner()))
+    return mma.getTwoCtas() && &use == &mma.getBMutable();
+  return false;
+}
+
 // Trace B operand from MMA back through LocalAllocOp and cheap layout/view ops
 // to find the DescriptorLoadOp. When B is transposed, either before allocation
 // with tt.trans or after allocation with ttg.memdesc_trans, split the
@@ -799,11 +810,14 @@ struct Transform2CTALoads
           builder, memDescTrans.getLoc(), newLocalAlloc.getResult(),
           memDescTrans.getOrder());
       newMemDescTrans->setAttrs(memDescTrans->getAttrs());
-      memDescTrans.getResult().replaceAllUsesWith(newMemDescTrans.getResult());
-      memDescTrans.erase();
+      memDescTrans.getResult().replaceUsesWithIf(newMemDescTrans.getResult(),
+                                                 isTwoCTAMMABOperand);
+      if (memDescTrans.getResult().use_empty())
+        memDescTrans.erase();
       splitBOperands.insert(newMemDescTrans.getResult());
     } else {
-      localAlloc.getResult().replaceAllUsesWith(newLocalAlloc.getResult());
+      localAlloc.getResult().replaceUsesWithIf(newLocalAlloc.getResult(),
+                                               isTwoCTAMMABOperand);
       splitBOperands.insert(newLocalAlloc.getResult());
     }
     if (localAlloc.getResult().use_empty())
@@ -996,16 +1010,18 @@ struct Transform2CTALoads
           builder, memDescTrans.getLoc(), newLocalAlloc.getResult(),
           memDescTrans.getOrder());
       newMemDescTrans->setAttrs(memDescTrans->getAttrs());
-      memDescTrans.getResult().replaceAllUsesWith(newMemDescTrans.getResult());
-      memDescTrans.erase();
+      memDescTrans.getResult().replaceUsesWithIf(newMemDescTrans.getResult(),
+                                                 isTwoCTAMMABOperand);
+      if (memDescTrans.getResult().use_empty())
+        memDescTrans.erase();
       splitBOperands.insert(newMemDescTrans.getResult());
-      if (localAlloc.getResult().use_empty())
-        localAlloc.erase();
     } else {
-      localAlloc.getResult().replaceAllUsesWith(newLocalAlloc.getResult());
+      localAlloc.getResult().replaceUsesWithIf(newLocalAlloc.getResult(),
+                                               isTwoCTAMMABOperand);
       splitBOperands.insert(newLocalAlloc.getResult());
-      localAlloc.erase();
     }
+    if (localAlloc.getResult().use_empty())
+      localAlloc.erase();
 
     // Erase downstream first: a dead truncation would keep the old chain alive.
     if (trunc && trunc.getResult().use_empty())
