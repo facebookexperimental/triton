@@ -513,7 +513,7 @@ module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32,
 // CHECK: ttg.local_alloc {{.*}} -> !ttg.memdesc<128x64xf16
 // CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
 // CHECK-LABEL: @matmul_2cta_computed_a
-// CHECK: ttng.tc_gen5_mma {{.*}} {two_ctas}
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
 
 #blocked_ra = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1_ra = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -554,7 +554,7 @@ module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32,
     tt.return
   }
 
-  // An A computed in registers is not tagged.
+  // An A computed in registers and stored to shared memory is tagged too.
   tt.func public @matmul_2cta_computed_a(
       %a_desc: !tt.tensordesc<128x64xf16, #shared_ra>,
       %b_desc: !tt.tensordesc<64x64xf16, #shared_ra>) attributes {noinline = false} {
@@ -574,6 +574,149 @@ module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32,
   }
 }
 
+
+// -----
+
+// Test: an A written by local_store into a sourceless alloc, and an A carried
+// through an scf.for iter_arg from a computed alloc, are tagged
+// two_cta_register_a. A TMA-only A carried the same way is not.
+// CHECK-LABEL: @matmul_2cta_local_store_a
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
+// CHECK-LABEL: @matmul_2cta_loop_carried_computed_a
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
+// CHECK-LABEL: @matmul_2cta_loop_carried_tma_a
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_ctas}
+// CHECK-LABEL: @matmul_2cta_loop_carried_store_target_a
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
+// CHECK-LABEL: @matmul_2cta_while_arg_a
+// CHECK: ttng.tc_gen5_mma {{.*}} {two_cta_register_a, two_ctas}
+
+#blocked_lc = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1_lc = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3_lc = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#shared_lc = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared_lct = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem_lc = #ttg.shared_memory
+#tmem_lc = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+
+module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @matmul_2cta_local_store_a(
+      %a_desc: !tt.tensordesc<128x64xf16, #shared_lc>,
+      %b_desc: !tt.tensordesc<64x64xf16, #shared_lc>) attributes {noinline = false} {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked_lc>
+    %a_in = tt.descriptor_load %a_desc[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xf16, #shared_lc> -> tensor<128x64xf16, #blocked1_lc>
+    %a = arith.negf %a_in : tensor<128x64xf16, #blocked1_lc>
+    %a_smem = ttg.local_alloc : () -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>
+    ttg.local_store %a, %a_smem : tensor<128x64xf16, #blocked1_lc> -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>
+    %bt = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x64xf16, #shared_lc> -> tensor<64x64xf16, #blocked1_lc>
+    %bt_smem = ttg.local_alloc %bt : (tensor<64x64xf16, #blocked1_lc>) -> !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc>
+    %b_smem = ttg.memdesc_trans %bt_smem {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc> -> !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>
+    %acc_layout = ttg.convert_layout %cst : tensor<128x64xf32, #blocked_lc> -> tensor<128x64xf32, #blocked3_lc>
+    %acc_tmem, %token = ttng.tmem_alloc %acc_layout : (tensor<128x64xf32, #blocked3_lc>) -> (!ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %mma_token = ttng.tc_gen5_mma %a_smem, %b_smem, %acc_tmem[%token], %true, %true {two_ctas} : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>, !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>, !ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+
+  tt.func public @matmul_2cta_loop_carried_computed_a(
+      %a_desc: !tt.tensordesc<128x64xf16, #shared_lc>,
+      %b_desc: !tt.tensordesc<64x64xf16, #shared_lc>) attributes {noinline = false} {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c4_i32 = arith.constant 4 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked_lc>
+    %a_in = tt.descriptor_load %a_desc[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xf16, #shared_lc> -> tensor<128x64xf16, #blocked1_lc>
+    %a = arith.negf %a_in : tensor<128x64xf16, #blocked1_lc>
+    %a0 = ttg.local_alloc %a : (tensor<128x64xf16, #blocked1_lc>) -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    %bt = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x64xf16, #shared_lc> -> tensor<64x64xf16, #blocked1_lc>
+    %bt_smem = ttg.local_alloc %bt : (tensor<64x64xf16, #blocked1_lc>) -> !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc>
+    %b_smem = ttg.memdesc_trans %bt_smem {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc> -> !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>
+    %acc_layout = ttg.convert_layout %cst : tensor<128x64xf32, #blocked_lc> -> tensor<128x64xf32, #blocked3_lc>
+    %acc_tmem, %token = ttng.tmem_alloc %acc_layout : (tensor<128x64xf32, #blocked3_lc>) -> (!ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a_cur = %a0) -> (!ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>) : i32 {
+      %t = ttng.tc_gen5_mma %a_cur, %b_smem, %acc_tmem[%token], %true, %true {two_ctas} : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>, !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>, !ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>
+      scf.yield %a_cur : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    }
+    tt.return
+  }
+
+  tt.func public @matmul_2cta_loop_carried_tma_a(
+      %a_desc: !tt.tensordesc<128x64xf16, #shared_lc>,
+      %b_desc: !tt.tensordesc<64x64xf16, #shared_lc>) attributes {noinline = false} {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c4_i32 = arith.constant 4 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked_lc>
+    %a = tt.descriptor_load %a_desc[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xf16, #shared_lc> -> tensor<128x64xf16, #blocked1_lc>
+    %a0 = ttg.local_alloc %a : (tensor<128x64xf16, #blocked1_lc>) -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    %bt = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x64xf16, #shared_lc> -> tensor<64x64xf16, #blocked1_lc>
+    %bt_smem = ttg.local_alloc %bt : (tensor<64x64xf16, #blocked1_lc>) -> !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc>
+    %b_smem = ttg.memdesc_trans %bt_smem {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc> -> !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>
+    %acc_layout = ttg.convert_layout %cst : tensor<128x64xf32, #blocked_lc> -> tensor<128x64xf32, #blocked3_lc>
+    %acc_tmem, %token = ttng.tmem_alloc %acc_layout : (tensor<128x64xf32, #blocked3_lc>) -> (!ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a_cur = %a0) -> (!ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>) : i32 {
+      %t = ttng.tc_gen5_mma %a_cur, %b_smem, %acc_tmem[%token], %true, %true {two_ctas} : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>, !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>, !ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>
+      scf.yield %a_cur : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    }
+    tt.return
+  }
+
+  // A sourceless alloc carried into the loop and written there by local_store.
+  tt.func public @matmul_2cta_loop_carried_store_target_a(
+      %a_desc: !tt.tensordesc<128x64xf16, #shared_lc>,
+      %b_desc: !tt.tensordesc<64x64xf16, #shared_lc>) attributes {noinline = false} {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c4_i32 = arith.constant 4 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked_lc>
+    %a0 = ttg.local_alloc : () -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>
+    %bt = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x64xf16, #shared_lc> -> tensor<64x64xf16, #blocked1_lc>
+    %bt_smem = ttg.local_alloc %bt : (tensor<64x64xf16, #blocked1_lc>) -> !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc>
+    %b_smem = ttg.memdesc_trans %bt_smem {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc> -> !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>
+    %acc_layout = ttg.convert_layout %cst : tensor<128x64xf32, #blocked_lc> -> tensor<128x64xf32, #blocked3_lc>
+    %acc_tmem, %token = ttng.tmem_alloc %acc_layout : (tensor<128x64xf32, #blocked3_lc>) -> (!ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %r = scf.for %i = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%a_cur = %a0) -> (!ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>) : i32 {
+      %a_in = tt.descriptor_load %a_desc[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xf16, #shared_lc> -> tensor<128x64xf16, #blocked1_lc>
+      %a = arith.negf %a_in : tensor<128x64xf16, #blocked1_lc>
+      ttg.local_store %a, %a_cur : tensor<128x64xf16, #blocked1_lc> -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>
+      %t = ttng.tc_gen5_mma %a_cur, %b_smem, %acc_tmem[%token], %true, %true {two_ctas} : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>, !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>, !ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>
+      scf.yield %a_cur : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc, mutable>
+    }
+    tt.return
+  }
+
+  // An A reaching the MMA through an scf.while argument is not traced and
+  // counts as register-written.
+  tt.func public @matmul_2cta_while_arg_a(
+      %a_desc: !tt.tensordesc<128x64xf16, #shared_lc>,
+      %b_desc: !tt.tensordesc<64x64xf16, #shared_lc>, %n: i32) attributes {noinline = false} {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked_lc>
+    %a = tt.descriptor_load %a_desc[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xf16, #shared_lc> -> tensor<128x64xf16, #blocked1_lc>
+    %a0 = ttg.local_alloc %a : (tensor<128x64xf16, #blocked1_lc>) -> !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    %bt = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x64xf16, #shared_lc> -> tensor<64x64xf16, #blocked1_lc>
+    %bt_smem = ttg.local_alloc %bt : (tensor<64x64xf16, #blocked1_lc>) -> !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc>
+    %b_smem = ttg.memdesc_trans %bt_smem {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #shared_lc, #smem_lc> -> !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>
+    %acc_layout = ttg.convert_layout %cst : tensor<128x64xf32, #blocked_lc> -> tensor<128x64xf32, #blocked3_lc>
+    %acc_tmem, %token = ttng.tmem_alloc %acc_layout : (tensor<128x64xf32, #blocked3_lc>) -> (!ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %w:2 = scf.while (%i = %c0_i32, %a_cur = %a0) : (i32, !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>) -> (i32, !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>) {
+      %c = arith.cmpi slt, %i, %n : i32
+      scf.condition(%c) %i, %a_cur : i32, !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    } do {
+    ^bb0(%j: i32, %a_body: !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>):
+      %t = ttng.tc_gen5_mma %a_body, %b_smem, %acc_tmem[%token], %true, %true {two_ctas} : !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>, !ttg.memdesc<64x64xf16, #shared_lct, #smem_lc>, !ttg.memdesc<128x64xf32, #tmem_lc, #ttng.tensor_memory, mutable>
+      %j1 = arith.addi %j, %c1_i32 : i32
+      scf.yield %j1, %a_body : i32, !ttg.memdesc<128x64xf16, #shared_lc, #smem_lc>
+    }
+    tt.return
+  }
+}
 // -----
 
 // Scaled (MXFP8) 2-CTA MMA. The B *operand* descriptor is halved exactly like
