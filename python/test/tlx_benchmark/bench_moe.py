@@ -13,7 +13,7 @@ import sys
 
 import torch
 from triton.tlx.ops.kernels.moe._shapes import FOCUS as SHAPE_SUITES
-from triton.tlx.ops.kernels.moe._shapes import FP8_SCALES, SYNTHETIC, SYNTHETIC_FP8, MoeShape, flops, inputs, label
+from triton.tlx.ops.kernels.moe._shapes import FP8_SCALES, SYNTHETIC, MoeShape, flops, inputs, label
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
@@ -29,9 +29,7 @@ DTYPES = {"bf16": torch.bfloat16, "fp8": torch.float8_e4m3fn}
 
 
 def shapes(synthetic: bool = False, suites=None) -> list:
-    if synthetic:
-        return list(SYNTHETIC_FP8 if driver.arch() == "gfx1250" else SYNTHETIC)
-    return list(SHAPE_SUITES.shapes(driver.arch(), suites))
+    return list(SYNTHETIC if synthetic else SHAPE_SUITES.shapes(driver.arch(), suites))
 
 
 def cases(synthetic: bool = False, suites=None) -> list[Case]:

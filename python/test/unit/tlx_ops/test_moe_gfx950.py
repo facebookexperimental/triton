@@ -10,7 +10,7 @@ from triton._internal_testing import is_hip_cdna4
 from triton.tlx.ops import InvalidInput, UnsupportedBackward
 from triton.tlx.ops import moe as tlx_moe
 from triton.tlx.ops._catalog import CATALOG
-from triton.tlx.ops.kernels.moe._shapes import CORRECTNESS_SHAPES, GFX1250_1, inputs, label
+from triton.tlx.ops.kernels.moe._shapes import CORRECTNESS_SHAPES, GFX1250_FP8, inputs, label
 from triton.tlx.ops.kernels.moe import gfx950 as _gfx950
 
 requires_gfx950 = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
@@ -353,11 +353,60 @@ def _fp8_reference(x, weights, ids, w13, w2, scales=FP8_SCALES, expert_start=0, 
 
 def test_catalog_entry_fp8_gfx1250():
     spec, = [s for s in CATALOG if (s.op, s.arch) == ("moe", "gfx1250")]
-    assert spec.dtypes == frozenset({"float8_e4m3fn"})
+    assert spec.dtypes == frozenset({"bfloat16", "float8_e4m3fn"})
     assert not spec.supports_backward
     assert spec.accepts(dict(K=256, I=768, H=1024))
-    assert not spec.accepts(dict(K=128, I=256, H=256))
-    assert not spec.accepts(dict(K=256, I=256, H=8448))
+    # The shared catalog covers BF16 dimensions; FP8 applies stricter limits in its engine.
+    assert spec.accepts(dict(K=128, I=256, H=256))
+    assert not spec.accepts(dict(K=0, I=256, H=256))
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_gfx1250_catalog_dispatch_preserves_precision_arguments(monkeypatch, fp8):
+    import importlib
+    from triton.tlx.ops._catalog import impl_for
+
+    dispatch, spec = impl_for("moe", arch="gfx1250")
+    assert spec.impl == "triton.tlx.ops.kernels.moe.gfx1250_dispatch:moe"
+    engine = importlib.import_module(
+        "triton.tlx.ops.kernels.moe.gfx1250_fp8" if fp8 else "triton.tlx.ops.kernels.moe.gfx1250")
+    values = tuple(object() for _ in range(5))
+    result, out, norm = object(), object(), object()
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append((args, kwargs))
+        return result
+
+    monkeypatch.setattr(engine, "moe", capture)
+    if fp8:
+        scales = (0.5, 0.25, 0.0625, 0.125)
+        assert dispatch(*values, expert_start=8, out=out, fp8_scales=scales) is result
+        assert calls == [(values, dict(expert_start=8, out=out, fp8_scales=scales))]
+        with pytest.raises(ValueError, match="post-normalization"):
+            dispatch(*values, post_norm_weight=norm, fp8_scales=scales)
+    else:
+        assert dispatch(*values, expert_start=8, post_norm_weight=norm, post_norm_eps=0.01, post_norm_gain=0.5,
+                        out=out) is result
+        assert calls == [((*values, 8, norm, 0.01, 0.5, out), {})]
+
+
+def test_gfx1250_precision_suites_preserve_bf16_defaults():
+    from triton.tlx.ops.kernels.moe._shapes import DEFAULT_SUITES, FOCUS
+
+    assert DEFAULT_SUITES["gfx1250"] == ("gfx1250_all", )
+    assert all(s.dtype == "bf16" for s in FOCUS.shapes("gfx1250"))
+    assert [s.tokens for s in GFX1250_FP8.shapes] == [128, 512, 2048, 8192]
+    assert all(s.dtype == "fp8" for s in GFX1250_FP8.shapes)
+
+
+@pytest.mark.parametrize("d,i,h", [(128, 256, 256), (256, 128, 256), (256, 256, 8448)])
+def test_fp8_dimension_limits_before_device_dispatch(d, i, h):
+    values = (torch.empty((0, d), dtype=torch.float8_e4m3fn), torch.empty((0, 2)), torch.empty(
+        (0, 2), dtype=torch.int32), torch.empty(
+            (1, 2 * i, d), dtype=torch.float8_e4m3fn), torch.empty((1, h, i), dtype=torch.float8_e4m3fn))
+    with pytest.raises(InvalidInput, match="K/I/H multiples of 256"):
+        tlx_moe(*values, fp8_scales=FP8_SCALES)
 
 
 @requires_gfx1250
@@ -524,6 +573,9 @@ def test_fp8_public_host_only_power_of_two_helper(monkeypatch):
 
 @requires_gfx1250
 def test_fp8_public_rejects_invalid_inputs():
+    for d, i, h in [(128, 256, 256), (256, 256, 8448)]:
+        with pytest.raises(InvalidInput):
+            tlx_moe(*_fp8_inputs(1, d=d, i=i, h=h), fp8_scales=FP8_SCALES)
     values = _fp8_inputs(17)
     x, weights, ids, w13, w2 = values
     for scales in [
@@ -562,7 +614,7 @@ def test_fp8_public_expert_count_boundaries(experts):
 
 
 @requires_gfx1250
-@pytest.mark.parametrize("shape", GFX1250_1.shapes, ids=label)
+@pytest.mark.parametrize("shape", GFX1250_FP8.shapes, ids=label)
 def test_fp8_public_registered_shapes(shape):
     x, weights, ids, w13, w2, norm = inputs(shape, seed=shape.tokens)
     assert norm is None
@@ -577,7 +629,7 @@ def test_fp8_public_registered_shapes(shape):
 @pytest.mark.parametrize("pattern", ["random", "remote", "mixed", "duplicate"])
 def test_fp8_large_routing_metadata(m, topk, experts, pattern):
     """Stable grouping, full gather padding and tile maps against a CPU specification."""
-    from triton.tlx.ops.kernels.moe import gfx1250
+    from triton.tlx.ops.kernels.moe import gfx1250_fp8 as gfx1250
     gen = torch.Generator().manual_seed(31 + m + experts)
     ids = torch.randint(experts, (m, topk), generator=gen, dtype=torch.int64)
     if pattern == "remote":
