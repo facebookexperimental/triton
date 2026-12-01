@@ -455,6 +455,8 @@ def addmm_mul_add_resident_kernel(
                 tlx.barrier_arrive(tlx.local_view(h_full, cid))
                 if HAS_BIAS:
                     # The bias slot is released after the value has been used (the stored half-tile depends on it).
+                    # The slot is refilled by TMA: order these SMEM reads first.
+                    tlx.fence("async_shared")
                     tlx.barrier_arrive(tlx.local_view(bs_empty, bslot))
                 hphase = hphase ^ 1
 

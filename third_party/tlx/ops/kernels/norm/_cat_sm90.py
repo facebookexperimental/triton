@@ -293,6 +293,8 @@ def _tlx_consume(cid: tl.constexpr, pid, G, n_rows, bufA, bufB, bufCl, bufCh, sP
         tl.store(base0 + col, (v * _tlx_ldw(sWch, 0, 0, 2 * JHI)).to(dt))
         if NOUT > 1:
             tl.store(base1 + col, (v * _tlx_ldw(sWch, 1, 0, 2 * JHI)).to(dt))
+        # The slot is refilled by TMA: order these SMEM reads first.
+        tlx.fence("async_shared")
         tlx.barrier_arrive(empty[s])
 
 

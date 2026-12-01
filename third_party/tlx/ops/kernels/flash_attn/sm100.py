@@ -990,6 +990,8 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                     subslice_o = tlx.local_slice(qo_tiles[0], [0, HEAD_DIM * slice_id // O_SLICES],
                                                  [BLOCK_M, HEAD_DIM // O_SLICES])
                     tlx.local_store(subslice_o, acc.to(tlx.dtype_of(desc_o)))
+                # A TMA store reads this buffer: publish the SMEM writes to the async proxy.
+                tlx.fence("async_shared")
                 tlx.barrier_arrive(o_fulls[0])
 
                 tile_count += 1
@@ -1463,6 +1465,8 @@ def _attn_fwd_ws_kernel(sm_scale, M,  #
                             [BLOCK_M_SPLIT, HEAD_DIM // NUM_MMA_SLICES],
                         )
                         tlx.local_store(subslice_o, acc)
+                    # A TMA store reads this buffer: publish the SMEM writes to the async proxy.
+                    tlx.fence("async_shared")
                     tlx.barrier_arrive(o_fulls[cid])
 
                 phase ^= 1
@@ -3035,6 +3039,8 @@ def _bwd_compute_inner_loop(
             dpT = tlx.local_load(dp_tiles[tmem_buf_id])
         tlx.barrier_wait(d_fulls[d_buf_id], d_phase)
         Di = tlx.local_load(sD_tiles[d_buf_id])
+        # The slot is refilled by TMA: order these SMEM reads first.
+        tlx.fence("async_shared")
         tlx.barrier_arrive(m_empties[m_buf_id])
         tlx.barrier_arrive(d_empties[d_buf_id])
         dsT = pT * (dpT - Di[None, :])
@@ -4179,6 +4185,8 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                 tlx.local_store(pT_tmem[0], pT.to(dtype))
                 tlx.barrier_arrive(p_fulls[0], 1, remote_cta_rank=0)
                 # Release M/delta only after their last use: the compiler may sink the SMEM read toward its use.
+                # The slot is refilled by TMA: order these SMEM reads first.
+                tlx.fence("async_shared")
                 tlx.barrier_arrive(m_empties[0])
 
                 tlx.barrier_wait(dp_fulls[0], phase)
@@ -4192,6 +4200,7 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                 tlx.barrier_wait(ds_empties[0], phase ^ 1)
                 tlx.local_store(dsT_tmem[0], dsT.to(dtype))
                 tlx.barrier_arrive(ds_fulls[0], 1, remote_cta_rank=0)
+                tlx.fence("async_shared")
                 tlx.barrier_arrive(d_empties[0])
 
             # Q^T and dO^T are dead once the last MMA completes; stage dV and dK in them.

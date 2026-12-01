@@ -587,6 +587,8 @@ def _correction_and_final_normalization_task_tile(
                 [BLOCK_M_SPLIT, HEAD_DIM // NUM_ACC_SLICES],
             )
             tlx.local_store(subslice_o, acc)
+        # A TMA store reads this buffer: publish the SMEM writes to the async proxy.
+        tlx.fence("async_shared")
         tlx.barrier_arrive(o_fulls[cid])
         l = tlx.local_load(l_tiles[cid])
         m = tlx.local_load(m_tiles[cid])
@@ -1696,6 +1698,8 @@ def _bwd_mxf8_compute_iter_1cta(
         tlx.local_store(tlx.local_view(p_tiles, 0), p_fp8)
 
         tlx.barrier_arrive(p_fulls[0])
+    # The slot is refilled by TMA: order these SMEM reads first.
+    tlx.fence("async_shared")
     tlx.barrier_arrive(m_empties[m_buf_id])
     if NEED_DQ or NEED_DK:
         tlx.barrier_wait(d_fulls[d_buf_id], d_phase)
@@ -1759,6 +1763,8 @@ def _bwd_mxf8_compute_iter_1cta(
                     ),
                     ds_scale_dq_packed,
                 )
+        # The slot is refilled by TMA: order these SMEM reads first.
+        tlx.fence("async_shared")
         tlx.barrier_arrive(ds_fulls[ds_buf_id])
         tlx.barrier_arrive(d_empties[d_buf_id])
 
@@ -2092,6 +2098,8 @@ def _bwd_mxf8_compute_iter_2cta(
     tlx.barrier_wait(m_fulls[m_buf_id], m_phase)
     tlx.barrier_wait(d_fulls[d_buf_id], d_phase)
     m = tlx.local_load(sM_tiles[m_buf_id])
+    # The slot is refilled by TMA: order these SMEM reads first.
+    tlx.fence("async_shared")
     tlx.barrier_arrive(m_empties[m_buf_id])
 
     neg_qkT_scaled = _fma_f32x2(qkT, -qk_scale, m[None, :])
@@ -2155,8 +2163,8 @@ def _bwd_mxf8_compute_iter_2cta(
         ds_scale_dq_smem,
         ds_scale_xchg,
     )
-    tlx.barrier_arrive(d_empties[d_buf_id])
     tlx.fence("async_shared")
+    tlx.barrier_arrive(d_empties[d_buf_id])
     # Every lane's SMEM stores precede its warp's arrive.
     two_lanes = _bwd_mxf8_warp_sync_2cta(two_lanes)
     # Real peer publication: both CTAs signal the leader's dsT_fulls once the

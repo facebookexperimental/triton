@@ -522,6 +522,8 @@ def addmm_kernel_tma_ws(
                             y_hi = tlx.local_slice(y_buffer[y_buf], [0, HALF_SLICE], [BLOCK_M_SPLIT, HALF_SLICE])
                             y0 = tlx.local_load(y_lo)
                             y1 = tlx.local_load(y_hi)
+                            # The slot is refilled by TMA: order these SMEM reads first.
+                            tlx.fence("async_shared")
                             tlx.barrier_arrive(y_empty_bars[y_buf], 1)
                             y_cnt += 1
                         else:
@@ -564,6 +566,8 @@ def addmm_kernel_tma_ws(
                         c_hi = tlx.local_slice(c_smem, [0, HALF_SLICE], [BLOCK_M_SPLIT, HALF_SLICE])
                         tlx.local_store(c_lo, fused0)
                         tlx.local_store(c_hi, fused1)
+                        # A TMA store reads this buffer: publish the SMEM writes to the async proxy.
+                        tlx.fence("async_shared")
                         if PAIRED_HANDOFF:
                             if slice_id % 2 == 1:
                                 tlx.barrier_arrive(slice_full_bars[p_slot], 1)
@@ -571,6 +575,8 @@ def addmm_kernel_tma_ws(
                             tlx.barrier_arrive(slice_full_bars[c_buf], 1)
                         e_cnt += 1
                 if BROADCAST_Y:
+                    # The slot is refilled by TMA: order these SMEM reads first.
+                    tlx.fence("async_shared")
                     tlx.barrier_arrive(y_empty_bars[y_buf], 1)
                 tmem_accum_cnt += 1
                 if USE_CLC:

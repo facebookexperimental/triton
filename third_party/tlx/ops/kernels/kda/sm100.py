@@ -1138,6 +1138,8 @@ def _kda_ws_fwd_kernel(  # noqa: C901
                     # Match the residual's register layout rather than forcing
                     # a dot-operand layout that needs another SMEM conversion.
                     v = tlx.local_load(v_buf[bufidx])
+                    # The slot is refilled by TMA: order these SMEM reads first.
+                    tlx.fence("async_shared")
                     tlx.barrier_arrive(empty[bufidx], 1)
 
                     # Both state-dependent dots are queued ahead of the WY chain.

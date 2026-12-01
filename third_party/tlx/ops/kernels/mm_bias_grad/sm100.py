@@ -1157,6 +1157,8 @@ def matmul_kernel_tma_ws_blackwell(
                                 bias_acc += tl.sum(old_a.to(tl.float32), axis=1)
                             else:
                                 bias_acc += tl.sum(old_a.to(tl.float32), axis=0)
+                            # The producer refills the slot with TMA: order these reads first.
+                            tlx.fence("async_shared")
                             tlx.barrier_arrive(A_smem_empty_bars[a_buf])
                         smem_accum_cnt += local_k_tiles
                         if pid_n == 0:

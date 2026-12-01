@@ -176,6 +176,8 @@ def kernel_norm_quant_mxfp8_ws(X, W, B, NormOut, Mean, Rstd, OutFp8, ScaleK, Sca
                     _norm_quant_epilogue(yc, OutFp8, ScaleK, ScaleM, rows, ccols, row_blocks, row_stride,
                                          scale_k_stride, scale_m_stride, n_cb_k, n_cb_m, n_row_blocks, rmask,
                                          c * CHUNK_N, VEC, GROUPS_PER_TILE, AMAX_MODE, LAYOUT, DUAL, JAGGED)
+                # The slot is refilled by TMA: order these SMEM reads first.
+                tlx.fence("async_shared")
                 tlx.barrier_arrive(x_empty[slot], 1)
 
 
