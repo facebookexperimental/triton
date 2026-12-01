@@ -20,10 +20,12 @@
 // Insert2CTASync (which adds cross-CTA barriers).
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Pass/Pass.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
+#include "nvidia/hopper/lib/Transforms/WarpSpecialization/WarpSpecializationPipeline.h"
 #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -208,6 +210,94 @@ static FailureOr<BLoadTrace> traceToDescriptorLoad(Value bMemDesc) {
   return BLoadTrace{descLoad, localAlloc, memDescTrans, trans, trunc, splitDim};
 }
 
+// True unless every shared-memory buffer that `operand` can name is provably
+// filled only by TMA (or never written). Fails closed: anything it cannot
+// trace counts as register-written, which costs at most one CTA-scope fence.
+//  - local_alloc with a source: register-written unless the source is a
+//    descriptor load that TMA writes straight into the alloc
+//    (isRegisterStagedMMAOperand decides that).
+//  - sourceless local_alloc: register-written unless every writer reached
+//    through memdesc views is an async TMA copy into it.
+//  - memdesc views, scf.for iter_args/results and scf.if results are traced to
+//    every buffer they can carry. Any other block argument (e.g. scf.while) or
+//    region-op result counts as register-written. A function argument is
+//    outside the function's view (see below) and is not tagged.
+static bool isRegisterWrittenSmemOperand(Value operand,
+                                         DenseSet<Value> &visited) {
+  if (!visited.insert(operand).second)
+    return false;
+  if (auto arg = dyn_cast<BlockArgument>(operand)) {
+    // A kernel cannot take a shared-memory buffer as an argument, and device
+    // functions are inlined before this pass, so a function argument only
+    // appears in reduced test IR; its writer is outside the function.
+    // Known gap: a noinline TLX/Gluon helper that takes a memdesc A is not
+    // traced here, so such an A is left untagged.
+    if (isa<FunctionOpInterface>(arg.getOwner()->getParentOp()))
+      return false;
+    auto forOp = dyn_cast<scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!forOp || arg.getOwner() != forOp.getBody())
+      return true;
+    if (arg.getArgNumber() < forOp.getNumInductionVars())
+      return true;
+    unsigned i = arg.getArgNumber() - forOp.getNumInductionVars();
+    return isRegisterWrittenSmemOperand(forOp.getInitArgs()[i], visited) ||
+           isRegisterWrittenSmemOperand(
+               forOp.getBody()->getTerminator()->getOperand(i), visited);
+  }
+  Operation *def = operand.getDefiningOp();
+  if (def->hasTrait<OpTrait::MemDescViewTrait>())
+    return isRegisterWrittenSmemOperand(def->getOperand(0), visited);
+  unsigned resultNum = cast<OpResult>(operand).getResultNumber();
+  if (auto forOp = dyn_cast<scf::ForOp>(def))
+    return isRegisterWrittenSmemOperand(forOp.getInitArgs()[resultNum],
+                                        visited) ||
+           isRegisterWrittenSmemOperand(
+               forOp.getBody()->getTerminator()->getOperand(resultNum),
+               visited);
+  if (auto ifOp = dyn_cast<scf::IfOp>(def))
+    return isRegisterWrittenSmemOperand(ifOp.thenYield().getOperand(resultNum),
+                                        visited) ||
+           (ifOp.elseBlock() &&
+            isRegisterWrittenSmemOperand(
+                ifOp.elseYield().getOperand(resultNum), visited));
+  auto alloc = dyn_cast<ttg::LocalAllocOp>(def);
+  if (!alloc)
+    return true;
+  if (!alloc.getSrc()) {
+    SmallVector<Value> worklist{alloc.getResult()};
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
+          worklist.push_back(user->getResult(0));
+          continue;
+        }
+        // Readers, and TMA copies that write the buffer through the async
+        // proxy. Anything else (local_store, a loop-carried use, an unknown
+        // op) may write it from registers.
+        if (isa<ttg::LocalLoadOp, ttng::MMAv5OpInterface,
+                ttng::AsyncTMACopyGlobalToLocalOp, ttng::AsyncTMAGatherOp,
+                ttg::LocalDeallocOp>(user))
+          continue;
+        return true;
+      }
+    }
+    return false;
+  }
+  Value src = alloc.getSrc();
+  while (auto cvt = src.getDefiningOp<ttg::ConvertLayoutOp>())
+    src = cvt.getSrc();
+  if (!src.getDefiningOp<tt::DescriptorLoadOp>())
+    return true;
+  return isRegisterStagedMMAOperand(alloc.getResult());
+}
+
+static bool isRegisterWrittenSmemOperand(Value operand) {
+  DenseSet<Value> visited;
+  return isRegisterWrittenSmemOperand(operand, visited);
+}
+
 struct Transform2CTALoads
     : public impl::NVGPU2CTATransformLoadsBase<Transform2CTALoads> {
   DenseMap<Value, tt::TensorDescType> originalDescTypes;
@@ -283,6 +373,15 @@ struct Transform2CTALoads
       }
       if (registerSplitBAllocs.contains(b.getDefiningOp()))
         mma->setAttr(ttng::AttrTwoCTARegisterBName,
+                     UnitAttr::get(mma->getContext()));
+      // The leader also reads the peer CTA's A half. A descriptor-loaded A
+      // that is also read in registers (or that TMA cannot write in the MMA's
+      // layout) keeps a register to shared-memory copy, since the bridge fold
+      // is 1-CTA only, so each CTA writes its A half with generic stores. An A
+      // computed in registers and stored to shared memory is written the same
+      // way.
+      if (isRegisterWrittenSmemOperand(mma.getA()))
+        mma->setAttr(ttng::AttrTwoCTARegisterAName,
                      UnitAttr::get(mma->getContext()));
     }
 
