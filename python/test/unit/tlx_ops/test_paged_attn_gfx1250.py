@@ -3,11 +3,11 @@
 import pytest
 import torch
 import triton
-from triton._internal_testing import is_hip_gfx1250
+from triton._internal_testing import is_hip_cdna5
 from triton.tlx.ops import InvalidInput, UnsupportedOp, paged_attention_decode, paged_attention_decode_workspace
 from triton.tlx.ops.kernels.paged_attn._testing import assert_close, make_inputs, pack_cache, reference
 
-pytestmark = pytest.mark.skipif(not is_hip_gfx1250(), reason="Requires gfx1250")
+pytestmark = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires gfx1250")
 
 
 def _cache(inputs, packed):
