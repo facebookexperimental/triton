@@ -919,6 +919,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes",
         "triton.tlx.ops.kernels.mla_window_attn._shapes",
         "triton.tlx.ops.kernels.mm._shapes",
+        "triton.tlx.ops.kernels.mm_fp8._shapes",
         "triton.tlx.ops.kernels.moe._routing_shapes",
         "triton.tlx.ops.kernels.moe_finalize._shapes",
         "triton.tlx.ops.kernels.moe_mxfp._shapes",
@@ -975,7 +976,10 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.kda._prefill_shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.kda._decode_shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.fused.linear_rowscale._shapes": {"sm90": ("sm90_1", )},
-        "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.mla_window_attn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._cat_shapes": {"sm90": ("sm90_1", )},
@@ -990,12 +994,16 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "gfx950": ("gfx950_all", ),
             "gfx942": ("gfx942_all", ),
         },
+        "triton.tlx.ops.kernels.mm_fp8._shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.fused.moe_router_topk_align._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.moe._routing_shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.moe_finalize._shapes": {"sm100": ("sm100_all", )},
         "triton.tlx.ops.kernels.moe_mxfp._shapes": {"gfx1250": ("gfx1250_all", )},
-        "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
         "triton.tlx.ops.kernels.router_gemm._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
@@ -1088,6 +1096,7 @@ BENCH_MODULES = (
     "bench_flash_attn",
     "bench_flash_attn_mxfp8",
     "bench_flash_attn_varlen",
+    "bench_flash_attn_varlen_mxfp8",
     "bench_flash_attn_varlen_ragged",
     "bench_hstu_attn",
     "bench_hstu_cross_attn",
@@ -2022,6 +2031,16 @@ def test_run_case_uses_only_gpu_timing_and_keeps_cpu_diagnostics(monkeypatch, le
     rendered = report.table([result])
     assert "eager" not in rendered and "CPU us" in rendered
     assert "80.00" in rendered
+
+
+def test_close_enough_allows_one_subnormal_step_on_near_zero_results():
+    import torch
+    from _harness import close_enough
+
+    step = torch.finfo(torch.float16).eps * torch.finfo(torch.float16).tiny
+    reference = torch.full((8, ), 2e-6, dtype=torch.float16)
+    assert close_enough(reference + step, reference, 1e-3) == (True, "")
+    assert not close_enough(reference + 4 * step, reference, 1e-3)[0]
 
 
 @pytest.mark.parametrize("factor,expected", [(1.0, True), (2.0, False), (0.0, False), (float("nan"), False)])

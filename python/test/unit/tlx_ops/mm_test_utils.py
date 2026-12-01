@@ -27,6 +27,27 @@ def _assert_strides(tensor, wanted):
             assert got == expected, f"dim {dim}: stride {got}, recorded {expected}"
 
 
+def call_within_budget(what, fn, *args, **kwargs):
+    """Call ``fn(*args, **kwargs)`` once; fail if it used ``MAX_SECONDS_PER_CASE`` of CPU time.
+
+    The first (cold) call of an op is mostly JIT compilation, which runs in the
+    calling thread, so the budget is that thread's CPU time. Wall time also
+    counts waiting for the CPU and GPU that the other pytest-xdist workers
+    share, and process CPU time also counts the ROCm runtime thread that spins
+    whenever a GPU context exists. Launches are asynchronous; the clock stops
+    before synchronizing, because the thread spins while it waits for the GPU.
+    """
+    torch.cuda.synchronize()
+    started_cpu, started_wall = time.thread_time(), time.perf_counter()
+    out = fn(*args, **kwargs)
+    cpu = time.thread_time() - started_cpu
+    torch.cuda.synchronize()
+    wall = time.perf_counter() - started_wall
+    assert cpu < MAX_SECONDS_PER_CASE, (f"{what} used {cpu:.1f}s of CPU time ({wall:.1f}s wall), "
+                                        f"over the {MAX_SECONDS_PER_CASE}s budget")
+    return out
+
+
 def _reference_mm(a, b, arch):
     if arch != "gfx942" or a.shape[0] <= REFERENCE_ROW_CHUNK:
         return torch.matmul(a, b)
@@ -114,18 +135,12 @@ def run_mm_case(
     _assert_strides(a, a_strides)
     _assert_strides(b, b_strides)
 
-    torch.cuda.synchronize()
-    started = time.perf_counter()
     try:
-        out = tlx_mm(a, b, space="heuristic")
+        out = call_within_budget(f"mm({M}x{N}x{K}, {dtype})", tlx_mm, a, b, space="heuristic")
     except (InvalidInput, UnsupportedOp) as declined:
         if not allow_decline:
             raise
         pytest.skip(f"{arch} declines this shape: {declined}")
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter() - started
-    assert elapsed < MAX_SECONDS_PER_CASE, (f"mm({M}x{N}x{K}, {dtype}) took {elapsed:.1f}s, "
-                                            f"over the {MAX_SECONDS_PER_CASE}s budget")
 
     ref = _reference_mm(a, b, arch)
     precision = REL_PRECISION[dtype]

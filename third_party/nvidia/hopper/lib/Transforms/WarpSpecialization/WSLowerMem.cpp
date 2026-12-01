@@ -405,6 +405,36 @@ static TwoCTAPairRank buildTwoCTAPairRank(OpBuilderWithAsyncTaskIds &builder,
   return rank;
 }
 
+// True when the only readers of the buffer `load` writes (its whole
+// multi-buffered allocation, looking through memdesc views) are A or B
+// operands of 2-CTA MMAs, and there is at least one. The leader issues those
+// MMAs alone, so the follower never reads the tile itself.
+static bool onlyFeedsTwoCTAMMAs(ttnvws::DescriptorLoadOp load) {
+  Value root = load.getResult();
+  if (auto view = root.getDefiningOp<ttg::MemDescIndexOp>())
+    root = view.getSrc();
+  SmallVector<Value> worklist{root};
+  bool sawMMA = false;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (isa<ttnvws::DescriptorLoadOp, ttng::AsyncTMACopyGlobalToLocalOp,
+              ttg::LocalDeallocOp>(user))
+        continue;
+      if (isa<ttg::MemDescTransOp, ttg::MemDescReshapeOp,
+              ttg::MemDescSubsliceOp, ttg::MemDescIndexOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      auto mma = dyn_cast<ttng::MMAv5OpInterface>(user);
+      if (!mma || !mma.getTwoCtas() || (mma.getA() != v && mma.getB() != v))
+        return false;
+      sawMMA = true;
+    }
+  }
+  return sawMMA;
+}
+
 Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
                             SmallVector<ttnvws::DescriptorLoadOp> &tmaLoads,
                             Value barrierAlloc, Value bufferIdx,
@@ -494,6 +524,12 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     }
   }
 
+  // The leader's barrier already counts both CTAs' bytes, so when the leader's
+  // 2-CTA MMA is the only reader the relay below only gates the follower for
+  // Insert2CTASync's per-step rendezvous. Tag it so that pass can drop it.
+  bool mmaOnlyRelay = twoCTA && consumerWaits.size() == 1 &&
+                      llvm::all_of(tmaLoads, onlyFeedsTwoCTAMMAs);
+
   // Emit each task's wait at its own earliest consumer, with that consumer's
   // schedule and only that task's ID, so specialization does not clone a
   // wait (or the relay) into other tasks.
@@ -524,15 +560,21 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
       // A cluster barrier is not valid here: only warp-specialized consumer
       // partitions execute the handoff, while cluster barriers require
       // participation from every warp.
+      SmallVector<Operation *, 3> relay;
       if (wait.taskId == relayTaskId) {
-        builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-            loc, /*bCluster=*/false);
-        builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-            loc, peerBarrier, /*count=*/1, waitPred);
+        relay.push_back(
+            builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
+                loc, /*bCluster=*/false));
+        relay.push_back(builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
+            loc, peerBarrier, /*count=*/1, waitPred));
       }
-      builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
+      relay.push_back(builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
           loc, consBarrier, waitPhase, followerWaitPred,
-          /*deps=*/ValueRange{}, consumerWaitConstraints);
+          /*deps=*/ValueRange{}, consumerWaitConstraints));
+      if (mmaOnlyRelay)
+        for (Operation *op : relay)
+          op->setAttr(ttng::AttrTwoCTARelayName,
+                      UnitAttr::get(builder.getContext()));
     }
   }
 
