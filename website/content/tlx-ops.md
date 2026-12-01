@@ -32,8 +32,9 @@ scalar dequantization multipliers `(input, gate_up_weight, intermediate, down_we
 The example values above are synthetic. SiLU(gate) times up is divided by the
 intermediate scale and rounded to FP8; the down projection rounds to BF16
 before router weighting. The FP32 combine sums in router-slot order and writes BF16.
-Calls include GPU route grouping and gate/up weight interleaving; graph replay
-observes updated tensor contents, while scales and shapes stay fixed.
+Selected decode shapes avoid separate route grouping and read canonical weights
+directly; other shapes prepare routes on the GPU. Every graph replay observes
+updated model weights, activations and routes, while scales and shapes stay fixed.
 
 Supported inputs are contiguous `x (T,K)`, `w13 (E,2I,K)`, `w2 (E,H,I)`,
 FP32 router weights and int32/int64 IDs `(T,topk)`. `K/I/H` are multiples of

@@ -1,5 +1,7 @@
 """Public ``tlx.ops.moe`` coverage for gfx950 BF16 and gfx1250 FP8."""
 
+import math
+
 import pytest
 import torch
 import triton
@@ -420,6 +422,9 @@ def test_fp8_public_graph_changed_inputs_and_weights(sh, m):
         for dst, src in zip(values, _fp8_inputs(m, seed=seed)):
             dst.copy_(src)
         if seed == 509:
+            # Router weights need not be normalized or positive. Preserve
+            # BF16 expert rounding before this ordered FP32 weighting.
+            values[1].mul_(4).sub_(2)
             ids[::2] = -1
         elif seed == 701:
             x.view(torch.uint8).zero_()
@@ -428,6 +433,93 @@ def test_fp8_public_graph_changed_inputs_and_weights(sh, m):
         graph.replay()
         assert result is out
         assert torch.equal(out, _fp8_reference(*values, scales))
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("m,d,i,h,e,topk", [(64, 256, 256, 256, 4, 2), (128, 256, 256, 256, 4, 2),
+                                            (64, 512, 768, 512, 8, 2), (64, 1024, 2048, 1024, 8, 4),
+                                            (127, 512, 768, 512, 8, 2), (128, 512, 768, 512, 8, 2),
+                                            (129, 512, 768, 512, 8, 2), (128, 8192, 2048, 8192, 8, 2),
+                                            (2048, 8192, 2048, 8192, 8, 2), (2048, 4096, 8192, 4096, 16, 2),
+                                            (2048, 1024, 2048, 1024, 8, 4), (8192, 1024, 2048, 1024, 8, 4),
+                                            (1536, 1024, 2048, 1024, 8, 4), (2047, 1024, 2048, 1024, 8, 4),
+                                            (512, 256, 256, 256, 4, 2), (512, 512, 768, 512, 8, 2),
+                                            (512, 1024, 2048, 1024, 8, 4), (512, 4096, 8192, 4096, 16, 2),
+                                            (512, 8192, 2048, 8192, 8, 2), (16384, 256, 256, 256, 4, 2),
+                                            (2048, 512, 768, 512, 8, 2), (8192, 512, 768, 512, 8, 2),
+                                            (16384, 512, 768, 512, 8, 2), (128, 1024, 2048, 1024, 8, 4),
+                                            (128, 4096, 8192, 4096, 16, 2), (1, 256, 256, 256, 4, 2),
+                                            (33, 256, 256, 256, 4, 2), (65, 256, 256, 256, 4, 2),
+                                            (127, 256, 256, 256, 4, 2), (1, 512, 768, 512, 8, 2),
+                                            (3, 512, 768, 512, 8, 2), (4, 512, 768, 512, 8, 2),
+                                            (5, 512, 768, 512, 8, 2), (32, 512, 768, 512, 8, 2),
+                                            (33, 512, 768, 512, 8, 2), (63, 512, 768, 512, 8, 2),
+                                            (65, 512, 768, 512, 8, 2), (1, 1024, 2048, 1024, 8, 4),
+                                            (2, 1024, 2048, 1024, 8, 4), (32, 1024, 2048, 1024, 8, 4),
+                                            (33, 1024, 2048, 1024, 8, 4), (63, 1024, 2048, 1024, 8, 4),
+                                            (65, 1024, 2048, 1024, 8, 4), (1, 4096, 8192, 4096, 16, 2),
+                                            (2, 4096, 8192, 4096, 16, 2), (8, 4096, 8192, 4096, 16, 2),
+                                            (17, 4096, 8192, 4096, 16, 2), (18, 4096, 8192, 4096, 16, 2),
+                                            (95, 4096, 8192, 4096, 16, 2), (96, 4096, 8192, 4096, 16, 2),
+                                            (1, 8192, 2048, 8192, 8, 2), (2, 8192, 2048, 8192, 8, 2),
+                                            (3, 8192, 2048, 8192, 8, 2), (4, 8192, 2048, 8192, 8, 2),
+                                            (32, 8192, 2048, 8192, 8, 2), (33, 8192, 2048, 8192, 8, 2),
+                                            (96, 8192, 2048, 8192, 8, 2), (97, 8192, 2048, 8192, 8, 2),
+                                            (127, 8192, 2048, 8192, 8, 2), (3, 4096, 8192, 4096, 16, 2),
+                                            (4, 4096, 8192, 4096, 16, 2), (7, 4096, 8192, 4096, 16, 2),
+                                            (16, 4096, 8192, 4096, 16, 2), (24, 4096, 8192, 4096, 16, 2),
+                                            (25, 4096, 8192, 4096, 16, 2), (16, 512, 768, 512, 8, 2),
+                                            (17, 512, 768, 512, 8, 2), (4, 1024, 2048, 1024, 8, 4),
+                                            (5, 1024, 2048, 1024, 8, 4), (16, 1024, 2048, 1024, 8, 4),
+                                            (17, 1024, 2048, 1024, 8, 4), (6, 8192, 2048, 8192, 8, 2),
+                                            (7, 8192, 2048, 8192, 8, 2), (16, 8192, 2048, 8192, 8, 2),
+                                            (17, 8192, 2048, 8192, 8, 2)])
+@pytest.mark.parametrize("sh", [.0625, .09375])
+@pytest.mark.parametrize("expert_start", [0, (1 << 32) + 8])
+def test_fp8_public_prefill_graph_regions(m, d, i, h, e, topk, sh, expert_start):
+    """Captured decode/prefill dispatch must read updated weights, activations and routes."""
+    values = _fp8_inputs(m, d=d, i=i, h=h, e=e, topk=topk)
+    if expert_start:
+        values = (*values[:2], values[2].long() + expert_start, *values[3:])
+    scales = (.5, .125 / 2**math.ceil(math.log2(d / 256) / 2), sh, .03125 / 2**math.ceil(math.log2(i / 256) / 2))
+    out = torch.empty(m, h, device="cuda", dtype=torch.bfloat16)
+    for _ in range(3):
+        tlx_moe(*values, expert_start=expert_start, fp8_scales=scales, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = tlx_moe(*values, expert_start=expert_start, fp8_scales=scales, out=out)
+    for seed in [101, 509, 701]:
+        for dst, src in zip(values, _fp8_inputs(m, d=d, i=i, h=h, e=e, topk=topk, seed=seed)):
+            dst.copy_(src)
+        ids = values[2]
+        ids.add_(expert_start)
+        if seed == 509:
+            values[1].mul_(4).sub_(2)
+            ids[::2] = -1
+            if expert_start:
+                ids[1::4, 0] = -(1 << 63)
+                ids[3::4, 0] = (1 << 63) - 1
+        elif seed == 701:
+            ids.fill_(-1)
+            values[1].fill_(float("nan"))  # masked remote routes must not contribute
+        out.fill_(float("nan"))
+        graph.replay()
+        assert result is out
+        expected = _fp8_reference(*values, scales, expert_start=expert_start)
+        assert torch.equal(out.view(torch.uint16), expected.view(torch.uint16))
+
+
+@requires_gfx1250
+def test_fp8_public_host_only_power_of_two_helper(monkeypatch):
+    # SGLang installs a host-only replacement; kernel constants must still fold.
+    def host_power_of_two(n):
+        return 1 << (n - 1).bit_length() if n > 0 else 1
+
+    monkeypatch.setattr(triton, "next_power_of_2", host_power_of_two)
+    values = _fp8_inputs(97)
+    actual = tlx_moe(*values, fp8_scales=FP8_SCALES)
+    expected = _fp8_reference(*values)
+    assert torch.equal(actual.view(torch.uint16), expected.view(torch.uint16))
 
 
 @requires_gfx1250

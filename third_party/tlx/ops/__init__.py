@@ -741,8 +741,9 @@ def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=
     SiLU(gate)*up is divided by ``sh`` and rounded to FP8 before the second GEMM applies ``sh*sw2``.
     Each expert output rounds to BF16 before router weighting; the FP32 combine sums in route-slot order.
     This path supports top-k 2 or 4, up to 16 local experts and 32768 route slots, K/I/H multiples of 256
-    up to 8192, FP32 router weights, and no post-normalization. It includes GPU route preparation and
-    gate/up weight interleaving on every call, including graph replay. Scales are graph constants.
+    up to 8192, FP32 router weights, and no post-normalization. Selected small shapes evaluate all local
+    experts to avoid routing overhead; other shapes prepare routes on the GPU. Model weights are read on
+    every call, including graph replay. Scales are graph constants.
     Other architectures retain their existing BF16 contract; FP8 is plain scalar-scaled FP8, not MXFP8.
     """
     import torch
