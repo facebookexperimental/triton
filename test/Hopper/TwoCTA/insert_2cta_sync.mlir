@@ -1082,3 +1082,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A two_cta_register_a MMA whose A was promoted to tensor memory after tagging
+// gets no fence before the arrive.
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem_a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+
+// CHECK-LABEL: @test_2cta_sync_register_a_tmem_no_fence
+// CHECK: ttng.map_to_remote_buffer
+// CHECK-NOT: ttng.fence_async_shared
+// CHECK: ttng.arrive_barrier
+// CHECK: ttng.wait_barrier
+// CHECK-NEXT: ttng.tc_gen5_mma
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  tt.func @test_2cta_sync_register_a_tmem_no_fence(
+      %a: !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>,
+      %b: !ttg.memdesc<64x64xf16, #shared, #smem>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token) {
+    %true = arith.constant true
+    %tok = ttng.tc_gen5_mma %a, %b, %acc[%acc_tok], %true, %true {two_cta_register_a, two_ctas} :
+      !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>,
+      !ttg.memdesc<64x64xf16, #shared, #smem>,
+      !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+}
