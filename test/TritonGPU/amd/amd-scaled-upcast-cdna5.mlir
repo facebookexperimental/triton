@@ -1,5 +1,5 @@
-// RUN: triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1250" --canonicalize --cse | FileCheck %s
-// RUN: triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1250-strict" --canonicalize --cse | FileCheck %s --check-prefix=STRICT
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1250" --canonicalize --cse | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1250-strict" --canonicalize --cse | FileCheck %s --check-prefix=STRICT
 
 // -----
 
@@ -127,6 +127,44 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   tt.func public @scaled_upcast_fp8_per_element_scale(%arg0: tensor<128x16xf8E5M2, #blocked>, %arg1: tensor<128x16xi8, #blocked>, %arg2: tensor<128x16x!tt.ptr<bf16>, #blocked>) {
     %0 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 : tensor<128x16xf8E5M2, #blocked>, tensor<128x16xi8, #blocked> -> tensor<128x16xbf16, #blocked>
     tt.store %arg2, %0 : tensor<128x16x!tt.ptr<bf16>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// ebits selects the pk16 source format: fp6 is e2m3 and bf6 is e3m2. The
+// scale is not broadcast across lane^16, so the partner lane's scale goes in
+// byte 1 of Vscale.
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [32, 24]}>
+#unpacked = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @scaled_upcast_fp6_e2m3_bf16
+  // CHECK: rocdl.permlanex16
+  // CHECK: rocdl.cvt.scale.pk16.bf16.fp6 %{{.+}}, %{{.+}}[0] : vector<16xbf16>
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  // STRICT-LABEL: llvm.func @scaled_upcast_fp6_e2m3_bf16
+  // STRICT-NOT: rocdl.cvt.scale.pk16
+  // STRICT: llvm.mlir.constant(126 : i32) : i32
+  // STRICT-NOT: rocdl.cvt.scale.pk16
+  // STRICT: llvm.return
+  tt.func public @scaled_upcast_fp6_e2m3_bf16(%output: tensor<32x32x!tt.ptr<bf16>, #unpacked>, %xptr: !tt.ptr<i8>, %scale: tensor<32x1xi8, #scale>) {
+    %xptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<32x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %xptrs : tensor<32x24x!tt.ptr<i8>, #packed>
+    %up = amdg.scaled_upcast_fp6 %x scale %scale {axis = 1 : i32, ebits = 2 : i32} : tensor<32x24xi8, #packed>, tensor<32x1xi8, #scale> -> tensor<32x32xbf16, #unpacked>
+    tt.store %output, %up : tensor<32x32x!tt.ptr<bf16>, #unpacked>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func @scaled_upcast_fp6_e3m2_f16
+  // CHECK: rocdl.cvt.scale.pk16.f16.bf6 %{{.+}}, %{{.+}}[0] : vector<16xf16>
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  tt.func public @scaled_upcast_fp6_e3m2_f16(%output: tensor<32x32x!tt.ptr<f16>, #unpacked>, %xptr: !tt.ptr<i8>, %scale: tensor<32x1xi8, #scale>) {
+    %xptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<32x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %xptrs : tensor<32x24x!tt.ptr<i8>, #packed>
+    %up = amdg.scaled_upcast_fp6 %x scale %scale {axis = 1 : i32, ebits = 3 : i32} : tensor<32x24xi8, #packed>, tensor<32x1xi8, #scale> -> tensor<32x32xf16, #unpacked>
+    tt.store %output, %up : tensor<32x32x!tt.ptr<f16>, #unpacked>
     tt.return
   }
 }
