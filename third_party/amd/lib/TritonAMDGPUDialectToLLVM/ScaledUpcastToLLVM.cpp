@@ -488,6 +488,209 @@ struct ScaledUpcastFp8OpPattern
 
   const AMD::TargetInfo &targetInfo;
 };
+
+// Returns, for each 16-value group, the scale register that holds its scale,
+// or std::nullopt when the scale layout does not give every group exactly one
+// scale register.
+std::optional<SmallVector<int>>
+computeFp6GroupScaleRegisters(amdgpu::ScaledUpcastFp6Op op,
+                              int64_t numInputBytes) {
+  MLIRContext *ctx = op.getContext();
+  auto outTy = op.getType();
+  auto scaleTy = op.getScale().getType();
+  int64_t axis = op.getAxis();
+  int64_t elementsPerScale = outTy.getShape()[axis] / scaleTy.getShape()[axis];
+
+  LinearLayout outLL = triton::gpu::toLinearLayout(outTy);
+  LinearLayout scaleLL = triton::gpu::toLinearLayout(scaleTy);
+  auto kReg = StringAttr::get(ctx, "register");
+  auto kLane = StringAttr::get(ctx, "lane");
+  auto kWarp = StringAttr::get(ctx, "warp");
+  auto kBlock = StringAttr::get(ctx, "block");
+
+  outLL = outLL.removeZeroBasesAlongDim(kReg);
+  auto outToScaleLL = amdgpu::ScaledUpcastFp6Op::computeScaleLayout(
+      outLL, axis, elementsPerScale);
+  if (!outToScaleLL)
+    return std::nullopt;
+  scaleLL = scaleLL.removeZeroBasesAlongDim(kReg);
+
+  int64_t numGroups = numInputBytes / 12;
+  SmallVector<int> groupScaleReg;
+  groupScaleReg.reserve(numGroups);
+  for (int g = 0; g < numGroups; ++g) {
+    auto scaleCoord = outToScaleLL->apply({{kReg, static_cast<int32_t>(16 * g)},
+                                           {kLane, 0},
+                                           {kWarp, 0},
+                                           {kBlock, 0}});
+    auto scaleReg = AMD::getRegFromCoordinates(scaleLL, scaleCoord, ctx);
+    if (!scaleReg)
+      return std::nullopt;
+    groupScaleReg.push_back(*scaleReg);
+  }
+  return groupScaleReg;
+}
+
+// Upcasts the 16 fp6 values packed in the 12 bytes starting at
+// `inputVals[idx]` with v_cvt_scale_pk16_{f16,bf16}_{fp6,bf6}. As for FP4
+// (see upcast8xMxfp8fp4_HW), opSel=0 makes output lanes 16..31 read byte 1 of
+// Vscale, so the lane^16 partner scale goes there.
+template <typename ConvertOp>
+SmallVector<Value, 16>
+upcast16xMxfp6_HW(RewriterBase &rewriter, Location loc, Type elemType,
+                  ArrayRef<Value> inputVals, int idx, Value localScale,
+                  Value crossLaneScale) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value packedVec = b.undef(vec_ty(i8_ty, 12));
+  for (int k : llvm::seq(12))
+    packedVec = b.insert_element(packedVec, inputVals[idx + k], b.i32_val(k));
+  packedVec = b.bitcast(packedVec, vec_ty(i32_ty, 3));
+
+  Value packedScale = b.undef(vec_ty(i8_ty, 4));
+  packedScale = b.insert_element(packedScale, localScale, b.i32_val(0));
+  packedScale = b.insert_element(
+      packedScale, crossLaneScale ? crossLaneScale : localScale, b.i32_val(1));
+  Value scaleInt32 = b.bitcast(packedScale, i32_ty);
+
+  Value res = ConvertOp::create(rewriter, loc, vec_ty(elemType, 16), packedVec,
+                                scaleInt32, /*scaleSel=*/0)
+                  .getRes();
+  SmallVector<Value, 16> results;
+  for (int j : llvm::seq(16))
+    results.push_back(b.extract_element(res, b.i32_val(j)));
+  return results;
+}
+
+struct ScaledUpcastFp6OpPattern
+    : ConvertOpToLLVMPattern<amdgpu::ScaledUpcastFp6Op> {
+
+  ScaledUpcastFp6OpPattern(const LLVMTypeConverter &converter,
+                           const AMD::TargetInfo &targetInfo,
+                           PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(amdgpu::ScaledUpcastFp6Op upcastOp, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = upcastOp.getLoc();
+    auto elemType = upcastOp.getType().getElementType();
+
+    auto inputVals =
+        unpackUniqueTensorElements(loc, adaptor.getInput(), rewriter);
+    auto scaleVals =
+        unpackUniqueTensorElements(loc, adaptor.getScale(), rewriter);
+    if (inputVals.size() % 12 != 0)
+      return rewriter.notifyMatchFailure(
+          upcastOp, "expected whole 12-byte fp6 groups per thread");
+
+    auto groupScaleReg =
+        computeFp6GroupScaleRegisters(upcastOp, inputVals.size());
+    if (!groupScaleReg)
+      return rewriter.notifyMatchFailure(
+          upcastOp, "scale layout does not give each 16-value fp6 group one "
+                    "scale register");
+
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    int ebits = upcastOp.getEbits();
+    int mbits = 5 - ebits;
+    int bias = ebits == 2 ? 1 : 3;
+
+    SmallVector<Value> results;
+    results.reserve(inputVals.size() / 12 * 16);
+
+    if (targetInfo.supportsCvtPkScalePk8Upcast()) {
+      bool broadcast = isScaleLane16Broadcast(upcastOp.getScale().getType());
+      SmallVector<Value> crossScaleVals(scaleVals.size());
+      auto getCrossScale = [&](int scaleIdx) -> Value {
+        if (broadcast)
+          return Value();
+        if (!crossScaleVals[scaleIdx]) {
+          Value s32 = b.zext(i32_ty, scaleVals[scaleIdx]);
+          Value partner = targetInfo.shuffleXor(rewriter, loc, s32, 16);
+          crossScaleVals[scaleIdx] = b.trunc(i8_ty, partner);
+        }
+        return crossScaleVals[scaleIdx];
+      };
+      // ebits selects the source format: Fp6 is e2m3, Bf6 is e3m2.
+      for (size_t g = 0; g < inputVals.size() / 12; ++g) {
+        int scaleIdx = (*groupScaleReg)[g];
+        Value localScale = scaleVals[scaleIdx];
+        Value crossScale = getCrossScale(scaleIdx);
+        int idx = g * 12;
+        SmallVector<Value, 16> converted;
+        if (elemType.isF16())
+          converted = ebits == 2
+                          ? upcast16xMxfp6_HW<ROCDL::CvtPkScalePk16F16Fp6Op>(
+                                rewriter, loc, elemType, inputVals, idx,
+                                localScale, crossScale)
+                          : upcast16xMxfp6_HW<ROCDL::CvtPkScalePk16F16Bf6Op>(
+                                rewriter, loc, elemType, inputVals, idx,
+                                localScale, crossScale);
+        else
+          converted = ebits == 2
+                          ? upcast16xMxfp6_HW<ROCDL::CvtPkScalePk16Bf16Fp6Op>(
+                                rewriter, loc, elemType, inputVals, idx,
+                                localScale, crossScale)
+                          : upcast16xMxfp6_HW<ROCDL::CvtPkScalePk16Bf16Bf6Op>(
+                                rewriter, loc, elemType, inputVals, idx,
+                                localScale, crossScale);
+        results.append(converted.begin(), converted.end());
+      }
+    } else {
+      // Software decode (gfx950): exact fp6 -> f32, then scale. F16 output
+      // rounds to nearest; BF16 output truncates, like the FP4/FP8 paths.
+      static constexpr int kSLo[4] = {0, 6, 4, 2};
+      static constexpr int kMLo[4] = {63, 3, 15, 63};
+      static constexpr int kSHi[4] = {0, 2, 4, 0};
+      static constexpr int kMHi[4] = {0, 60, 48, 0};
+      for (size_t g = 0; g < inputVals.size() / 12; ++g) {
+        Value scaleF32 =
+            scaleToF32(rewriter, loc, scaleVals[(*groupScaleReg)[g]],
+                       /*preShifted=*/false);
+        for (int i = 0; i < 16; ++i) {
+          int t = i / 4, ii = i % 4;
+          int loIdx = 3 * t + (ii >= 2 ? ii - 1 : 0);
+          int hiIdx = 3 * t + std::min(ii, 2);
+          Value lo = b.zext(i32_ty, inputVals[g * 12 + loIdx]);
+          Value hi = b.zext(i32_ty, inputVals[g * 12 + hiIdx]);
+          Value code = b.or_(
+              b.and_(b.lshr(lo, b.i32_val(kSLo[ii])), b.i32_val(kMLo[ii])),
+              b.and_(b.shl(hi, b.i32_val(kSHi[ii])), b.i32_val(kMHi[ii])));
+          Value s = b.and_(b.lshr(code, b.i32_val(5)), b.i32_val(1));
+          Value e = b.and_(b.lshr(code, b.i32_val(mbits)),
+                           b.i32_val((1 << ebits) - 1));
+          Value m = b.and_(code, b.i32_val((1 << mbits) - 1));
+          Value mantFrac = LLVM::FDivOp::create(
+              rewriter, loc, f32_ty,
+              LLVM::UIToFPOp::create(rewriter, loc, f32_ty, m),
+              b.f32_val(static_cast<float>(1 << mbits)));
+          Value pow2Bits =
+              b.shl(b.add(e, b.i32_val(127 - bias)), b.i32_val(23));
+          Value normal = b.fmul(b.fadd(b.f32_val(1.0f), mantFrac),
+                                b.bitcast(pow2Bits, f32_ty));
+          Value denorm = b.fmul(mantFrac, b.f32_val(bias == 1 ? 1.0f : 0.25f));
+          Value mag = b.select(b.icmp_eq(e, b.i32_val(0)), denorm, normal);
+          Value val = b.select(b.icmp_eq(s, b.i32_val(1)), b.neg(mag), mag);
+          Value scaled = b.fmul(val, scaleF32);
+          if (elemType.isF16()) {
+            results.push_back(b.fptrunc(f16_ty, scaled));
+          } else {
+            Value bits = b.trunc(
+                i16_ty, b.lshr(b.bitcast(scaled, i32_ty), b.i32_val(16)));
+            results.push_back(b.bitcast(bits, bf16_ty));
+          }
+        }
+      }
+    }
+
+    Value result = packUniqueTensorElements(loc, getTypeConverter(), results,
+                                            rewriter, upcastOp.getType());
+    rewriter.replaceOp(upcastOp, result);
+    return success();
+  }
+
+  const AMD::TargetInfo &targetInfo;
+};
 } // anonymous namespace
 
 void mlir::triton::AMD::populateScaledUpcastOpToLLVMPatterns(
@@ -495,4 +698,5 @@ void mlir::triton::AMD::populateScaledUpcastOpToLLVMPatterns(
     const AMD::TargetInfo &targetInfo, PatternBenefit benefit) {
   patterns.add<ScaledUpcastFp4OpPattern>(typeConverter, targetInfo, benefit);
   patterns.add<ScaledUpcastFp8OpPattern>(typeConverter, targetInfo, benefit);
+  patterns.add<ScaledUpcastFp6OpPattern>(typeConverter, targetInfo, benefit);
 }
