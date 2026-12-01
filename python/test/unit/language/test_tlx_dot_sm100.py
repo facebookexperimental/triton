@@ -1898,6 +1898,77 @@ def test_async_dot_scaled_fp4(device, scale_format, vec_size):
     torch.testing.assert_close(ref_out, c, atol=atol, rtol=0)
 
 
+@pytest.mark.parametrize(("scale_format", "vec_size"), [("mxfp4", 32), ("nvfp4", 16)])
+@pytest.mark.parametrize("N", [16, 32, 64, 128])
+@pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
+def test_async_dot_scaled_fp4_small_n(device, scale_format, vec_size, N):
+    """Shared-memory scales of an RHS with N < 128 are still 128-row atoms; every K block of them must reach the
+    MMA (with N < 64 the copy to TMEM used to cover only N * 4 K elements)."""
+    from triton.tools.mxfp import MXFP4Tensor
+
+    @triton.jit
+    def kernel(a_desc, a_scale_desc, b_desc, b_scale_desc, c_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+               BLOCK_K: tl.constexpr, VEC_SIZE: tl.constexpr):
+        SCALE_REP_K: tl.constexpr = BLOCK_K // (VEC_SIZE * 4)
+        a_tile = tlx.local_alloc((BLOCK_M, BLOCK_K // 2), tl.uint8, tl.constexpr(1))
+        b_tile = tlx.local_alloc((BLOCK_N, BLOCK_K // 2), tl.uint8, tl.constexpr(1))
+        a_scale_tile = tlx.local_alloc((1, 1, SCALE_REP_K, 2, 256), tlx.dtype_of(a_scale_desc), tl.constexpr(1))
+        b_scale_tile = tlx.local_alloc((1, 1, SCALE_REP_K, 2, 256), tlx.dtype_of(b_scale_desc), tl.constexpr(1))
+        bar = tlx.alloc_barriers(tl.constexpr(1))
+        BYTES: tl.constexpr = (BLOCK_M + BLOCK_N) * BLOCK_K // 2 + 2 * SCALE_REP_K * 512
+        tlx.barrier_expect_bytes(bar[0], BYTES)
+        tlx.async_descriptor_load(a_desc, a_tile[0], [0, 0], bar)
+        tlx.async_descriptor_load(b_desc, b_tile[0], [0, 0], bar)
+        tlx.async_descriptor_load(a_scale_desc, a_scale_tile[0], [0, 0, 0, 0, 0], bar)
+        tlx.async_descriptor_load(b_scale_desc, b_scale_tile[0], [0, 0, 0, 0, 0], bar)
+        tlx.barrier_wait(bar[0], 0)
+        c_tile = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, tl.constexpr(1), tlx.storage_kind.tmem)
+        tlx.async_dot_scaled(a_tile[0], tlx.local_trans(b_tile[0]), c_tile[0], a_scale_tile[0], "e2m1", b_scale_tile[0],
+                             "e2m1", use_acc=False)
+        rows = tl.arange(0, BLOCK_M)[:, None]
+        cols = tl.arange(0, BLOCK_N)[None, :]
+        tl.store(c_ptr + rows * BLOCK_N + cols, tlx.local_load(c_tile[0]))
+
+    torch.manual_seed(0)
+    M, K = 128, 256
+    e2m1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=device)
+    signs = torch.tensor([1.0, -1.0], device=device)
+
+    def fp4(rows):
+        values = e2m1[torch.randint(0, 8,
+                                    (rows, K), device=device)] * signs[torch.randint(0, 2, (rows, K), device=device)]
+        tensor = MXFP4Tensor(data=values, device=device)
+        return tensor.to_packed_tensor(dim=1), tensor.to(torch.float32)
+
+    a_packed, a_ref = fp4(M)
+    b_packed, b_ref = fp4(N)
+
+    def scales(rows):
+        idx = torch.randint(0, 5, (rows, K // vec_size), device=device)
+        if scale_format == "mxfp4":
+            raw = (125 + idx).to(torch.uint8)
+            value = (raw.to(torch.int32) << 23).view(torch.float32)
+        else:
+            raw = (0.5 + idx.to(torch.float32) / 4).to(torch.float8_e4m3fn)
+            value = raw.to(torch.float32)
+        # pad to a 128-row atom, as the 5D TMA layout stores it
+        padded = torch.zeros(128, K // vec_size, dtype=raw.dtype, device=device)
+        padded[:rows] = raw
+        atoms = swizzle_scale_to_5d(padded.view(torch.uint8).reshape(1, 128, K // vec_size), 1,
+                                    K // vec_size // 4).view(raw.dtype)
+        return atoms, value.repeat_interleave(vec_size, dim=1)
+
+    a_scale, a_scale_ref = scales(M)
+    b_scale, b_scale_ref = scales(N)
+    block = [1, 1, K // vec_size // 4, 2, 256]
+    c = torch.empty(M, N, device=device)
+    kernel[(1, )](TensorDescriptor.from_tensor(a_packed, [M, K // 2]), TensorDescriptor.from_tensor(a_scale, block),
+                  TensorDescriptor.from_tensor(b_packed, [N, K // 2]), TensorDescriptor.from_tensor(b_scale, block), c,
+                  BLOCK_M=M, BLOCK_N=N, BLOCK_K=K, VEC_SIZE=vec_size)
+    ref = (a_ref * a_scale_ref) @ (b_ref * b_scale_ref).T
+    torch.testing.assert_close(c, ref, atol=1e-3, rtol=1e-4)
+
+
 @pytest.mark.parametrize(
     "A_format,B_format",
     [("e4m3", "e2m1"),  # A is mxfp8, B is mxfp4
