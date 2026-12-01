@@ -6,6 +6,11 @@ description: >
   backend, without the torch-bundled `triton` (the prebuilt fbtriton wheel
   replaces it) and, on ROCm, with device code for one GPU architecture instead
   of all of them. Then install the job's packages.
+  When `cache` is true (the default), uv's download cache is restored from
+  actions/cache under a key derived from the resolved torch version. Restoring
+  needs only `actions: read`. Saving needs `actions: write` and `cache-save`,
+  so it happens only in trusted jobs that never run PR code; test jobs keep
+  read-only tokens.
 inputs:
   venv:
     description: Path of the venv to reuse or create; defaults to $RUNNER_TEMP/venv
@@ -38,6 +43,18 @@ inputs:
     description: "Prepended to LD_LIBRARY_PATH on rocm; empty leaves LD_LIBRARY_PATH alone"
     required: false
     default: /opt/rocm/lib
+  cache:
+    description: "Restore uv's download cache from actions/cache (keyed by the resolved torch version); 'false' always downloads torch fresh. Restoring needs only `actions: read`"
+    required: false
+    default: "true"
+  cache-save:
+    description: "Save uv's download cache to actions/cache after a miss; enable only in trusted jobs with `actions: write` that never check out PR code or install its wheel (a fork's PR could poison the shared torch cache)"
+    required: false
+    default: "false"
+  verify-gpu:
+    description: "Assert torch sees a GPU after setup; 'false' for cache-warming jobs on runners without a GPU"
+    required: false
+    default: "true"
 runs:
   using: composite
   steps:
@@ -57,7 +74,58 @@ runs:
         fi
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc g++
+    - name: Check for reusable venv
+      id: reuse
+      shell: bash
+      env:
+        VENV: ${{ inputs.venv }}
+        REUSE: ${{ inputs.reuse-existing }}
+      run: |
+        VENV="${VENV:-${RUNNER_TEMP}/venv}"
+        echo "venv=${VENV}" >> "${GITHUB_OUTPUT}"
+        if [ "${REUSE}" = true ] && [ -x "${VENV}/bin/python" ]; then
+          echo "hit=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "hit=false" >> "${GITHUB_OUTPUT}"
+        fi
+    - name: Resolve torch version
+      id: resolve
+      if: ${{ inputs.cache == 'true' && steps.reuse.outputs.hit != 'true' }}
+      shell: bash
+      env:
+        BACKEND: ${{ inputs.backend }}
+        ARCH: ${{ inputs.arch }}
+        TORCH: ${{ inputs.torch }}
+        IDX: ${{ inputs.torch-index-url }}
+      run: |
+        set -euo pipefail
+        case "${BACKEND}" in
+          rocm)
+            [ -n "${ARCH}" ] || { echo "arch is required for backend rocm"; exit 1; }
+            IDX="${IDX:-https://download.pytorch.org/whl/nightly/rocm10.0}" ;;
+          cuda)
+            IDX="${IDX:-https://download.pytorch.org/whl/nightly/cu128}" ;;
+          *)
+            echo "unknown backend: ${BACKEND}"; exit 1 ;;
+        esac
+        PRE=""
+        case "${IDX}" in */nightly/*) PRE=--pre ;; esac
+        # shellcheck disable=SC2086
+        PIN="$(echo "${TORCH}" | uv pip compile - ${PRE} --index-url "${IDX}" --no-header --no-annotate -q | grep -iE '^torch==')"
+        echo "pin=${PIN}" >> "${GITHUB_OUTPUT}"
+        echo "cache-key=setup-test-env-v1-${BACKEND}-${ARCH}-$(echo "${PIN}" | tr -c 'A-Za-z0-9' '-')" >> "${GITHUB_OUTPUT}"
+    - name: Restore uv cache
+      id: uv-cache
+      if: ${{ inputs.cache == 'true' && steps.reuse.outputs.hit != 'true' }}
+      uses: actions/cache/restore@v4
+      with:
+        # uv's wheel cache plus its managed-Python installs.
+        path: |
+          ~/.cache/uv
+          ~/.local/share/uv/python
+        key: ${{ steps.resolve.outputs.cache-key }}
     - name: Provide the venv
+      id: venv
       shell: bash
       env:
         BACKEND: ${{ inputs.backend }}
@@ -68,6 +136,8 @@ runs:
         REUSE: ${{ inputs.reuse-existing }}
         VENV: ${{ inputs.venv }}
         IDX: ${{ inputs.torch-index-url }}
+        PIN: ${{ steps.resolve.outputs.pin }}
+        VERIFY: ${{ inputs.verify-gpu }}
       run: |
         set -eux
         VENV="${VENV:-${RUNNER_TEMP}/venv}"
@@ -101,8 +171,10 @@ runs:
             | sed "s/\$/ ; sys_platform == 'never'/" > /tmp/torch-overrides.txt
           cat /tmp/torch-overrides.txt
           T0=$(date +%s)
+          # Install the resolved pin (empty unless the cache warmed it) so the
+          # install matches the restored cache; uv serves wheels from it.
           # shellcheck disable=SC2086
-          uv pip install ${PRE} --no-cache "${TORCH}" --index-url "${IDX}" --overrides /tmp/torch-overrides.txt
+          uv pip install ${PRE} "${PIN:-${TORCH}}" --index-url "${IDX}" --overrides /tmp/torch-overrides.txt
           echo "torch install: $(( $(date +%s) - T0 ))s"
         fi
         # Activate for this step and every later step of the job.
@@ -116,10 +188,23 @@ runs:
         # shellcheck disable=SC2086
         uv pip install ${PACKAGES}
         python - <<'PY'
+        import os
+
         import torch
 
         backend = f"hip {torch.version.hip}" if torch.version.hip else f"cuda {torch.version.cuda}"
         print(f"torch -> {torch.__version__} ({backend})")
-        assert torch.cuda.is_available(), "torch sees no GPU"
-        print(f"device -> {torch.cuda.get_device_name(0)}")
+        if os.environ.get("VERIFY") == "true":
+            assert torch.cuda.is_available(), "torch sees no GPU"
+            print(f"device -> {torch.cuda.get_device_name(0)}")
         PY
+    - name: Save uv cache
+      # Best-effort: a failed save must not fail the job.
+      continue-on-error: true
+      if: ${{ inputs.cache == 'true' && inputs.cache-save == 'true' && steps.reuse.outputs.hit != 'true' && steps.uv-cache.outputs.cache-hit != 'true' && steps.venv.outcome == 'success' }}
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/.cache/uv
+          ~/.local/share/uv/python
+        key: ${{ steps.resolve.outputs.cache-key }}

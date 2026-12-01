@@ -1398,3 +1398,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 }
+
+// -----
+
+tt.func @scaled_upcast_fp6_input_rank(%input: tensor<64xi8>, %scale: tensor<64x1xi8>) {
+  // expected-error @+1 {{input, scale and output must have the same rank}}
+  %result = amdg.scaled_upcast_fp6 %input scale %scale {axis = 1 : i32, ebits = 2 : i32} : tensor<64xi8>, tensor<64x1xi8> -> tensor<64x32xbf16>
+  tt.return
+}
