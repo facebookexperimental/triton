@@ -16,7 +16,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from ..._autotune import refining_autotune
+from ..._autotune import refining_autotune, with_kwargs
 from ..._invariance import BitwiseInvarianceSpec, gemm_fixed_split_k
 from . import _sm100_core as _core
 from . import sm100_gemv as _gemv
@@ -737,7 +737,8 @@ def preprocess_configs(configs, named_args, **kwargs):
 
 @triton.jit
 def _store_acc_slices(acc_tmem, tmem_empty_bar, out_desc, c_smem_buffers, row, col0, slot0, NUM_SLICES: tl.constexpr,
-                      SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr, NUM_CTAS: tl.constexpr):
+                      SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr, NUM_CTAS: tl.constexpr,
+                      C_EVICT: tl.constexpr = "evict_first"):
     """Store NUM_SLICES SLICE-wide column slices of an accumulator through the
     two alternating epilogue SMEM buffers; ``slot0`` keeps the alternation
     continuous with the slices stored before."""
@@ -750,7 +751,7 @@ def _store_acc_slices(acc_tmem, tmem_empty_bar, out_desc, c_smem_buffers, row, c
         c_smem = c_smem_buffers[(slot0 + j) % 2]
         tlx.async_descriptor_store_wait(1)
         tlx.local_store(c_smem, result.to(tlx.dtype_of(out_desc)))
-        tlx.async_descriptor_store(out_desc, c_smem, [row, col0 + j * SLICE], eviction_policy="evict_first")
+        tlx.async_descriptor_store(out_desc, c_smem, [row, col0 + j * SLICE], eviction_policy=C_EVICT)
 
 
 @triton.jit
@@ -780,6 +781,7 @@ def _process_tile_epilogue_inner(
     tmem_buffers_tail=None,
     N_TAIL2: tl.constexpr = 0,
     tmem_buffers_tail2=None,
+    C_EVICT: tl.constexpr = "evict_first",
 ):
     """Process epilogue for a single tile.
 
@@ -829,7 +831,7 @@ def _process_tile_epilogue_inner(
             out_desc,
             c_smem,
             [row_base + offs_am_0, offs_bn + 0 * slice_size],
-            eviction_policy="evict_first",
+            eviction_policy=C_EVICT,
         )
 
         # --- Wait for group 1, store group 1 slice 0 ---
@@ -847,7 +849,7 @@ def _process_tile_epilogue_inner(
             out_desc,
             c_smem,
             [row_base + offs_am_1, offs_bn + 0 * slice_size],
-            eviction_policy="evict_first",
+            eviction_policy=C_EVICT,
         )
 
         # --- Slices 1-3: alternate group 0, group 1 ---
@@ -867,7 +869,7 @@ def _process_tile_epilogue_inner(
                 out_desc,
                 c_smem,
                 [row_base + offs_am_0, offs_bn + slice_id * slice_size],
-                eviction_policy="evict_first",
+                eviction_policy=C_EVICT,
             )
 
             # Group 1
@@ -885,7 +887,7 @@ def _process_tile_epilogue_inner(
                 out_desc,
                 c_smem,
                 [row_base + offs_am_1, offs_bn + slice_id * slice_size],
-                eviction_policy="evict_first",
+                eviction_policy=C_EVICT,
             )
     else:
         for group_id in tl.static_range(NUM_MMA_GROUPS):
@@ -916,18 +918,18 @@ def _process_tile_epilogue_inner(
                     out_desc,
                     c_smem,
                     [row_base + offs_am, offs_bn + slice_id * slice_size],
-                    eviction_policy="evict_first",
+                    eviction_policy=C_EVICT,
                 )
             if N_TAIL > 0:
                 _store_acc_slices(tmem_buffers_tail[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
                                   row_base + offs_am, offs_bn + BLOCK_SIZE_N,
                                   group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE, N_TAIL // slice_size, slice_size,
-                                  BLOCK_M_SPLIT, NUM_CTAS)
+                                  BLOCK_M_SPLIT, NUM_CTAS, C_EVICT)
             if N_TAIL2 > 0:
                 _store_acc_slices(tmem_buffers_tail2[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
                                   row_base + offs_am, offs_bn + BLOCK_SIZE_N + N_TAIL,
                                   group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE + N_TAIL // slice_size,
-                                  N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, NUM_CTAS)
+                                  N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, NUM_CTAS, C_EVICT)
 
     # Wait for all TMA stores to complete
     tlx.async_descriptor_store_wait(0)
@@ -1032,6 +1034,7 @@ def matmul_kernel_tma_ws_blackwell(
     A_ROW_MAJOR: tl.constexpr = True,
     B_ROW_MAJOR: tl.constexpr = True,
     USE_WARP_BARRIER: tl.constexpr = False,
+    C_EVICT_LAST: tl.constexpr = False,
     b_tail_desc=None,
     b_tail2_desc=None,
 ):
@@ -1145,6 +1148,10 @@ def matmul_kernel_tma_ws_blackwell(
     else:
         cluster_cta_rank = 0
 
+    # Setup above overlaps the previous kernel; its outputs (our A, B and C)
+    # are only touched past this point.
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
     with tlx.async_tasks(
             exclusive=True,
             mbarrier_try_wait_suspend_ns=50000,
@@ -1209,6 +1216,7 @@ def matmul_kernel_tma_ws_blackwell(
                         tmem_buffers_tail=tmem_buffers_tail,
                         N_TAIL2=N_TAIL2,
                         tmem_buffers_tail2=tmem_buffers_tail2,
+                        C_EVICT="evict_last" if C_EVICT_LAST else "evict_first",
                     )
                     tmem_accum_cnt += 1
                 tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
@@ -1451,6 +1459,13 @@ def _tuned(space, shape=None, *, invariance=None):
     return _tuned_for_fixed(space, shape, gemm_fixed_split_k(invariance))
 
 
+def _evict_last_variant(config):
+    # Keeping the output in L2 helps some shapes by 1-2% and costs others
+    # about 0.5%, so each finalist is re-timed with it rather than doubling
+    # the full space.
+    return [] if config.kwargs.get("C_EVICT_LAST") else [with_kwargs(config, C_EVICT_LAST=True)]
+
+
 @functools.lru_cache(maxsize=None)
 def _tuned_for_fixed(space, shape, fixed):
     if space == "heuristic":
@@ -1471,6 +1486,7 @@ def _tuned_for_fixed(space, shape, fixed):
         key=["M", "N", "K"],
         prune_configs_by={"early_config_prune": _widen_on_empty(preprocess_configs, widen_space)},
         post_hook=reduce_post_hook,
+        extra_finalists=_evict_last_variant,
     )
 
 
@@ -1543,6 +1559,7 @@ def mm(a, b, *, out=None, space="full", invariance=None, b_static=False):
         A_ROW_MAJOR=a_row_major,
         B_ROW_MAJOR=b_row_major,
         NUM_SMS=_get_num_sms(),
+        launch_pdl=True,
     )
 
     # post_hook only fires while benchmarking, so reduce here for the real launch.
