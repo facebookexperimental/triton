@@ -907,7 +907,10 @@ static std::pair<Value, int64_t> getWaitedRing(ttng::WaitBarrierOp wait,
 // conservative). If `sL - sW > R`, the load has not been issued when the wait
 // blocks, wherever it sits in the loop body, and the partitions can deadlock.
 // `sL - sW == R` can only deadlock if the load also comes after the wait in
-// the body; that case is left pipelined because FA backward relies on it.
+// the body. That case is left pipelined on purpose: FA backward (2-CTA) and
+// the subtiled bias addmm pipeline exactly that shape (a load one stage after
+// a wait on a single-slot ring, placed after it), and they do not deadlock
+// because the release of that slot does not depend on the late load.
 //
 // For example, when the K loop of a persistent GEMM folds away
 // (K <= BLOCK_K), the producer partition holds the operand loads at stage 0
@@ -923,8 +926,8 @@ static std::pair<Value, int64_t> getWaitedRing(ttng::WaitBarrierOp wait,
 // does not see skews that are each within bounds in several partitions but
 // add up along a release chain between them.
 //
-// TODO: replace this with a dependency-aware check that follows each slot's
-// release through the other partitions.
+// TODO(T301349838): replace this with a dependency-aware check that follows
+// each slot's release through the other partitions.
 static bool
 isPartitionLoadSkewWithinRingReuse(scf::ForOp forOp,
                                    const CoarseSchedule &schedule,
@@ -958,6 +961,9 @@ isPartitionLoadSkewWithinRingReuse(scf::ForOp forOp,
         LDBG("partition load stage skew " << skew << " vs ring reuse distance "
                                           << reuse << " at " << *wait
                                           << "; not pipelining partition");
+        forOp.emitRemark() << "not pipelining warp-specialized partition loop: "
+                              "load stage skew "
+                           << skew << " exceeds ring reuse distance " << reuse;
         return false;
       }
     }
