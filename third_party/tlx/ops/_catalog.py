@@ -326,7 +326,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="sm100",
         variant="ws_persistent_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -337,7 +337,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="gfx950",
         variant="persistent_warp_pipeline_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0

@@ -17,7 +17,7 @@ only); `Requires` lists hardware capabilities; `Backward` is catalog
 |---|---|---|---|---|---|---|
 | `mm` | heuristic | `mm/gfx950.py:mm` | float16, bfloat16 | — | no | GEMM dispatching over LocalSplitU, persistent, register-resident, and direct-to-LDS paths under a macro-tile cost model; 8-wave inter-wave pipelines, non-power-of-two tiles, Stream-K. |
 | `grouped_gemm` | heuristic | `grouped_gemm/gfx950.py:grouped_gemm` | float16 | — | no | One persistent kernel over all groups: 256x256 tiles as four 128x128 quadrants, double-buffered LDS half-tiles, 8-wave staged loop; fully ragged M/N/K; host cost model picks engines. |
-| `grouped_gemm_mxfp8` | persistent_warp_pipeline_mxfp8 | `grouped_gemm_mxfp8/gfx950.py:grouped_gemm_mxfp8` | float8_e4m3fn | — | no | Grouped GEMM for E4M3 + E8M0 microscales on the FP16 quadrant pipeline with CDNA4 scaled MFMA; scale slices ship direct-to-LDS; device-resident group scan. |
+| `grouped_gemm_mxfp8` | persistent_warp_pipeline_mxfp8 | `grouped_gemm_mxfp/gfx950.py:grouped_gemm_mxfp8` | float8_e4m3fn | — | no | Grouped GEMM for E4M3 + E8M0 microscales on the FP16 quadrant pipeline with CDNA4 scaled MFMA; scale slices ship direct-to-LDS; device-resident group scan. |
 | `mm_torchtlx` | inductor_gfx950_mm | `inductor/gfx950_torch:mm` | float16, bfloat16 | — | no | Inductor template entry so the gfx950 GEMM participates in PT2 template selection, autotuning, and fusion. |
 | `addmm_torchtlx` | inductor_gfx950_addmm | `addmm/gfx950_torch:addmm` | float16, bfloat16 | — | no | Inductor template entry for fused GEMM+bias on gfx950. |
 | `bmm_torchtlx` | inductor_gfx950_bmm | `bmm/gfx950_torch:bmm` | float16, bfloat16 | — | no | Inductor template entry for batched GEMM on gfx950. |
