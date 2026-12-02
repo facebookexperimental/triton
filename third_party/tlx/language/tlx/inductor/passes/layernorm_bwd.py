@@ -37,7 +37,7 @@ from torch._inductor.lowering import empty_strided, expand, full, register_lower
 from torch._inductor.select_algorithm import autotune_select_algorithm, SymbolicGridFn, TritonTemplate
 from torch._inductor.utils import load_template
 
-from . import tlx_config
+from .. import tlx_config
 
 aten = torch.ops.aten
 prims = torch.ops.prims
@@ -50,7 +50,7 @@ MAX_MMS = 4
 # The kernel keeps every GEMM term's W resident in SMEM.
 MAX_W_BYTES = 128 * 1024
 
-_TEMPLATE_DIR = Path(__file__).parent
+_TEMPLATE_DIR = Path(__file__).parent.parent
 
 
 @torch.library.custom_op("tlx::layernorm_bwd", mutates_args=())
