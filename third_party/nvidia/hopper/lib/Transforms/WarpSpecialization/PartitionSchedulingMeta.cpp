@@ -3208,22 +3208,20 @@ void PartitionSchedulingMeta::runOnOperation() {
       // ttg.warp_specialize as a tensor (8-byte slot, full register struct
       // written -> shared-memory overrun). Schedule such stores with the
       // loop's other stores so task-id propagation reaches their operands.
-      {
-        Partition *storePartition = result->layout.defaultPartition;
-        getLoopBodyRegion(loop).walk([&](StoreOp store) {
-          SetVector<int> ids = safeGetPartitionIds(store);
-          if (ids.size() != 1)
-            return WalkResult::advance();
-          storePartition = schedule.getPartition(ids.front());
-          return WalkResult::interrupt();
-        });
-        if (storePartition) {
-          // Atomics are left alone: a tile-claim atomic must keep the full
-          // partition union (or make autoWS bail out). An unscheduled store,
-          // scalar or not, is dropped.
-          getLoopBodyRegion(loop).walk(
-              [&](StoreOp store) { tryScheduleOp(storePartition, store); });
-        }
+      Partition *storePartition = result->layout.defaultPartition;
+      getLoopBodyRegion(loop).walk([&](StoreOp store) {
+        SetVector<int> ids = safeGetPartitionIds(store);
+        if (ids.size() != 1)
+          return WalkResult::advance();
+        storePartition = schedule.getPartition(ids.front());
+        return WalkResult::interrupt();
+      });
+      if (storePartition) {
+        // Atomics are left alone: a tile-claim atomic must keep the full
+        // partition union (or make autoWS bail out). An unscheduled store,
+        // scalar or not, is dropped.
+        getLoopBodyRegion(loop).walk(
+            [&](StoreOp store) { tryScheduleOp(storePartition, store); });
       }
 
       // Assign partition to TMAStoreTokenWaitOp ops that have no partition.
