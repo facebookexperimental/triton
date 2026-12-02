@@ -20,8 +20,8 @@ made to the kernel after that snapshot:
   - KV address arithmetic hoisted out of the KV loop;
   - 16-byte direct-to-LDS K/V loads for the shared-KV HEAD_DIM=128 path.
 
-The softmax rescales lazily (`_forward_softmax_lazy`) only for BF16 with
-distinct K/V outside causal attention, on the double-buffered path. On gfx950
+The softmax rescales lazily (`_forward_softmax_lazy`) only for BF16 outside
+causal attention, on the double-buffered paths. On gfx950
 a packed-FP32 subtract can read a wrong operand while another wave on the same
 SIMD runs ``v_mfma_f32_16x16x32_f16``, producing NaN/Inf rows at two waves per
 SIMD; the lazy BF16 kernels issue neither, folding the subtract into a packed
@@ -894,6 +894,12 @@ def _tlx_gfx950_cross_attn_fwd_compute(
         last_block_start_n = tl.maximum(0, (tl.cdiv(seq_len_kv, BLOCK_N) - 1) * BLOCK_N)
     if IS_SOFTMAX:
         alpha = alpha * 1.44269504
+        if SHARED_KV:
+            if LAZY_RESCALE:
+                # As on the distinct-KV pipeline: the lazy softmax takes the row max before scaling.
+                if alpha < 0:
+                    q = -q
+                    alpha = -alpha
 
     # Head- and sequence-offset the bases once; the per-block pointers below are
     # then a BLOCK_N stride off these. `tlx.async_load` takes a pointer tensor,
@@ -1061,6 +1067,8 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 # pyrefly: ignore [bad-argument-type]
                 MASKED=False,
                 HAS_CAUSAL=HAS_CAUSAL,
+                LAZY_RESCALE=LAZY_RESCALE,
+                RESCALE_THRESHOLD=RESCALE_THRESHOLD,
             )
             tl.debug_barrier()
 
@@ -1103,6 +1111,8 @@ def _tlx_gfx950_cross_attn_fwd_compute(
             # pyrefly: ignore [bad-argument-type]
             MASKED=True,
             HAS_CAUSAL=HAS_CAUSAL,
+            LAZY_RESCALE=LAZY_RESCALE,
+            RESCALE_THRESHOLD=RESCALE_THRESHOLD,
         )
     else:
         # Main loop - no masking needed for non-last kv blocks
@@ -1720,9 +1730,8 @@ def tlx_gfx950_cross_attn_fwd(
         TRUNCATE_METHOD=truncate_method,
         HAS_CAUSAL=causal,
         HAS_NUM_TARGETS=num_targets is not None,
-        # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA. Training shares K/V,
-        # so it keeps the exact rescale.
-        LAZY_RESCALE=q.dtype == torch.bfloat16 and not shared_kv and not causal,
+        # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA.
+        LAZY_RESCALE=q.dtype == torch.bfloat16 and not causal,
         RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
         MAY_SKIP_EMPTY_TILES=may_skip_empty,
     )
