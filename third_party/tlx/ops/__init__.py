@@ -2242,6 +2242,17 @@ def _check_kv_descales(name, kv_fp8, k_descale, v_descale, device, kv_heads):
     return _check_descale(name, "v_descale", v_descale, kv_heads, device) or k_per_head
 
 
+def _normalize_paged_query_length(op, query_length):
+    import operator
+    try:
+        value = operator.index(query_length)
+    except (TypeError, ValueError, RuntimeError) as error:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length") from error
+    if isinstance(query_length, bool) or value < 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length")
+    return value
+
+
 def _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout):
     import torch
     if not all(isinstance(t, torch.Tensor) for t in (query, key_cache, value_cache, context_lens, block_tables)):
@@ -2341,6 +2352,9 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     These writable tensors must not share storage with inputs or each other.
     Workspace may be reused across lengths/tables with the same tensor shapes,
     query_length, sliding_window and max_context_len.
+    Batch size, block-table width and physical cache size specialize the BF16
+    kernels. Warm each expected shape/plan before capture or latency-sensitive
+    use; changing only device lengths or page IDs reuses the compiled kernels.
 
     Callers must ensure used page IDs are in range and device context_lens are
     in [0, max_context_len]; metadata values are not checked on the host. On
@@ -2366,6 +2380,7 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     split-K reduce (the plan then has at least two splits; build the workspace with ``norm_gate=True``).
     """
     import torch
+    query_length = _normalize_paged_query_length("paged_attention_decode", query_length)
     group = _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout)
     name = "tlx.ops.paged_attention_decode"
     kv_heads = query.shape[1] // group
@@ -2516,8 +2531,7 @@ def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables
         raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects a 3-D query and 4-D or packed 5-D K/V")
     if kv_layout not in ("HND", "NHD"):
         raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects kv_layout HND or NHD")
-    if isinstance(query_length, bool) or not isinstance(query_length, int) or query_length < 1:
-        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects a positive int query_length")
+    query_length = _normalize_paged_query_length("paged_attention_decode_workspace", query_length)
     _check_sliding_window("paged_attention_decode_workspace", sliding_window)
     if key_cache.ndim == 5:
         num_kv_heads = key_cache.shape[1]

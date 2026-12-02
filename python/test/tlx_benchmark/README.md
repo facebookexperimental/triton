@@ -455,3 +455,30 @@ captured graph and workspace.
 Q and visible K/V must be finite and produce finite FP32 accumulations.
 The operator is forward-only; it accepts grad-enabled input tensors under
 `torch.no_grad()`.
+
+The BF16 kernels specialize on batch size, block-table width and physical
+cache size, as well as query length, layout and launch-plan constants. A new
+combination can therefore trigger JIT compilation even when it selects the
+same tile sizes. Warm the expected shapes and plans before graph capture or
+latency-sensitive traffic. Changing only device lengths or page IDs reuses
+the compiled kernels. This implementation retains the measured static
+specializations; reducing compilation across varying batches and cache
+capacities requires separate performance validation.
+
+A historical comparison against the fastest available matched provider from
+[AITER #8129](https://github.com/ROCm/aiter/pull/8129) at `89f89101`, using the
+pinned October 30 compiler, covered 317 cases. Speedup is AITER latency divided
+by TLX latency; the table reports geometric means. These are not measurements
+of the current-main compiler.
+
+| Query / attention | Cases | Warm speedup | Cache-flushed speedup | Losses, warm / flushed |
+| --- | ---: | ---: | ---: | ---: |
+| q1, global and window | 68 | 1.77x | 1.48x | 0 / 0 |
+| q7/q8, global | 127 | 1.58x | 1.49x | 9 / 9 |
+| q7/q8, window 2048 | 122 | 1.10x | 1.06x | 40 / 40 |
+| All | 317 | 1.41x | 1.30x | 49 / 49 |
+
+All 49 losses are speculative decode, including 40 windowed cases. The worst
+speedup is 0.74x warm and 0.71x cache-flushed; 24 warm cases are below 0.90x.
+Windowed speculative decode remains a performance gap despite the overall
+geometric-mean gain.

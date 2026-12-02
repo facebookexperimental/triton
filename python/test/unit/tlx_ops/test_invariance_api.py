@@ -417,3 +417,49 @@ def test_paged_decode_workspace_rejects_malformed_shapes(paged_decode_dispatch, 
     with pytest.raises(InvalidInput):
         ops.paged_attention_decode_workspace(query, key, value, table, query_length=7)
     mock.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize("scalar", ["python", "numpy", "tensor"])
+def test_paged_decode_accepts_integer_query_length(paged_decode_dispatch, arch, workspace, scalar):
+    import numpy as np
+    import torch
+    import triton.tlx.ops as ops
+
+    query_length = {"python": 7, "numpy": np.int64(7), "tensor": torch.tensor(7)}[scalar]
+    fp8 = arch == "sm100"
+    query, key, value, lengths, table = _paged_decode_tensors(packed=fp8, kv_fp8=fp8)
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    if workspace:
+        actual = ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length,
+                                                      max_context_len=128)
+    else:
+        scales = dict(k_descale=torch.ones(1), v_descale=torch.ones(1)) if fp8 else {}
+        actual = ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length,
+                                            max_context_len=128, **scales)
+    assert actual is mock.return_value
+    mock.assert_called_once()
+    forwarded = mock.call_args.args[4 if workspace else 6]
+    assert type(forwarded) is int and forwarded == 7
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize("query_length", [True, 0, -1, 1.5, "7"])
+def test_paged_decode_rejects_invalid_query_length(paged_decode_dispatch, arch, workspace, query_length):
+    import torch
+    import triton.tlx.ops as ops
+
+    fp8 = arch == "sm100"
+    query, key, value, lengths, table = _paged_decode_tensors(packed=fp8, kv_fp8=fp8)
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    with pytest.raises(InvalidInput, match="positive int query_length"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length)
+        else:
+            scales = dict(k_descale=torch.ones(1), v_descale=torch.ones(1)) if fp8 else {}
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length, **scales)
+    mock.assert_not_called()
