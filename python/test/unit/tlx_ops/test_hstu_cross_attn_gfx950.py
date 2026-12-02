@@ -363,8 +363,8 @@ def test_hstu_cross_attn_shared_kv_8w(dtype, num_softmax_heads, heads_kv, monkey
 @pytest.mark.parametrize(
     "mean_q,num_softmax_heads,enabled,taken",
     [
-        (130, 1, "1", True),
-        (120, 1, "1", False),
+        (200, 1, "1", True),
+        (180, 1, "1", False),
         (200, 0, "1", True),
         (180, 0, "1", False),
         (300, 1, "0", False),

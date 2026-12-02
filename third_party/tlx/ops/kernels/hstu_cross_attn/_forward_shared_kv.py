@@ -97,9 +97,10 @@ NUM_XCDS = 8
 # varlen op does past its `_RANK_MAX_BATCH`.
 RANK_MAX_GROUPS = 4096
 # Smallest mean q rows per sequence that take this kernel, by activation. Below, too much of each 256-row tile is
-# empty and the autotuned tiled kernel (64- or 128-row tiles) wins; on the training shapes the crossover is near
-# half-full tiles for softmax and two-thirds-full for SiLU, whose tiled kernel is relatively faster.
-MIN_MEAN_Q_ROWS_SOFTMAX = 128
+# empty and the autotuned tiled kernel (64- or 128-row tiles) wins: on the training shapes softmax is 5-7% slower
+# here at a mean of 160 rows and 4-5% faster at 256. SiLU, whose tiled kernel is relatively faster, is 9-11% slower
+# here at 160, level to 2% slower at 256 with q lengths spread over 2..512, and 7% faster on all-full tiles.
+MIN_MEAN_Q_ROWS_SOFTMAX = 192
 MIN_MEAN_Q_ROWS_SILU = 192
 
 # --- Softmax. ------------------------------------------------------------------------------------------------------
