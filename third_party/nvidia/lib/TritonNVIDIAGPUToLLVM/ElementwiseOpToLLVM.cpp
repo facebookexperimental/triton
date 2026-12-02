@@ -1063,6 +1063,10 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
   POPULATE_OP(arith::MulFOp, LLVM::FMulOp);
   POPULATE_OP(triton::PreciseDivFOp, LLVM::FDivOp);
   POPULATE_OP(triton::PreciseSqrtOp, LLVM::SqrtOp);
+  POPULATE_OP(math::SqrtOp, LLVM::SqrtOp, [](LLVM::SqrtOp op) {
+    op.setFastmathFlags(LLVM::FastmathFlags::afn);
+  });
+  POPULATE_OP(math::RsqrtOp, NVVM::RsqrtOp);
   POPULATE_OP(triton::ApproxDivFOp, LLVM::FDivOp, [](LLVM::FDivOp op) {
     op.setFastmathFlags(LLVM::FastmathFlags::afn);
   });
