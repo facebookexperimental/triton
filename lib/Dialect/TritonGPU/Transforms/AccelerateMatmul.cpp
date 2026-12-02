@@ -1589,6 +1589,20 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
   std::optional<std::string>
   getDotUnsupportedReason(Operation *op, const LinearLayout &, StringRef target,
                           int numWarps, int) const override {
+    // A warp-group dot already picked wgmma: exact when the shape checks
+    // below pass (BlockedToMMA separately checks warps and B tiling).
+    if (auto wg = dyn_cast<nvidia_gpu::WarpGroupDotOp>(op)) {
+      ArrayRef<int64_t> shape = wg.getType().getShape();
+      int64_t k = wg.getA().getType().getShape().back();
+      auto instr = mmaVersionToInstrShape(3, {shape[0], shape[1]},
+                                          wg.getA().getType().getElementType(),
+                                          numWarps);
+      if (isNpotMmaEncodedTensorLegal(op->getContext(), target, wg.getType()) &&
+          instr[2] != 0 && k % instr[2] == 0)
+        return std::nullopt;
+      return ("NPOT warp-group dot shape is not yet supported on " + target)
+          .str();
+    }
     // Exact only where BlockedToMMA picks wgmma or mma.sync alone; f64 takes
     // FMA on some targets.
     auto dot = dyn_cast<DotOp>(op);
