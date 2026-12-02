@@ -1,4 +1,4 @@
-"""SM103+ compile and runtime coverage for PTX 9.4 TLX packed arithmetic."""
+"""SM103+ compile and runtime coverage for PTX 9.5 TLX packed arithmetic."""
 
 import pytest
 
@@ -172,7 +172,7 @@ def test_packed_fp8_x4_lowers_on_sm103up(capability, stop_after, ptx_target, ope
         stop_after=stop_after,
     )
     assert f"ttng.packed_arith {operation}" in compiled["ttgir"]
-    assert ".version 9.4" in compiled["ptx"]
+    assert ".version 9.5" in compiled["ptx"]
     assert f".target {ptx_target}" in compiled["ptx"]
     assert ptx_instruction in compiled["ptx"]
     if stop_after is None:
@@ -211,7 +211,7 @@ def test_packed_fp4_x4_lowers_on_sm103up(capability, stop_after, ptx_target, ope
     )
     expected_operation = "mul" if operation == "pure_fp4" else operation
     assert f"ttng.packed_arith {expected_operation}" in compiled["ttgir"]
-    assert ".version 9.4" in compiled["ptx"]
+    assert ".version 9.5" in compiled["ptx"]
     assert f".target {ptx_target}" in compiled["ptx"]
     assert ptx_instruction in compiled["ptx"]
     if stop_after is None:
