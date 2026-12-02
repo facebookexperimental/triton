@@ -4,6 +4,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/MBarrierUtilities.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -50,7 +51,7 @@ public:
   bool isSameThread(Operation *lhsOp, Operation *rhsOp,
                     Allocation *allocation) {
     // Function summaries and different WS regions may have different issuers.
-    if (lhsOp->getParentRegion() != rhsOp->getParentRegion() ||
+    if (getIssuerRegion(lhsOp) != getIssuerRegion(rhsOp) ||
         lhsOp->getParentOfType<FunctionOpInterface>() !=
             allocation->getOperation())
       return false;
@@ -68,7 +69,8 @@ public:
         assert(!a.affineCTAOffset && !b.affineCTAOffset &&
                "TMEM views do not shift CTA coordinates");
         if (a.region.baseOffset == b.region.baseOffset &&
-            lhs->threads == rhs->threads)
+            lhs->threads == rhs->threads &&
+            lhs->npotThreads == rhs->npotThreads)
           continue;
         for (const auto &[cta, addresses] : a.region.ctaAddresses)
           for (const auto &[otherCTA, otherAddresses] : b.region.ctaAddresses) {
@@ -87,13 +89,28 @@ public:
   }
 
 private:
+  // The region whose threads issue `op`. A predicated region's body runs on
+  // threads of the region that contains it, which access the same words there.
+  static Region *getIssuerRegion(Operation *op) {
+    Region *region = op->getParentRegion();
+    while (isa<gpu::WarpPredicateOp>(region->getParentOp()))
+      region = region->getParentOp()->getParentRegion();
+    return region;
+  }
+
   struct Info {
     // (row, word column) -> (lane, warp).
     LinearLayout threads;
     const BufferRegionFootprint *footprint;
+    // An NPOT access's chunked plan has no single linear layout, so it keeps
+    // word -> (lane, warp) instead of `threads`.
+    DenseMap<uint32_t, SmallVector<std::pair<StringAttr, int32_t>>>
+        npotThreads = {};
 
     SmallVector<std::pair<StringAttr, int32_t>>
     getThread(uint32_t address) const {
+      if (!npotThreads.empty())
+        return npotThreads.lookup(address);
       auto dims = llvm::to_vector<2>(threads.getInDimNames());
       return threads.apply({{dims[0], int32_t(address >> 16)},
                             {dims[1], int32_t(address & 0xffff)}});
@@ -150,6 +167,31 @@ private:
     auto *footprint = regions.getFootprint(mem);
     if (!footprint)
       return nullptr;
+    // computeTMemLdStLayout has no NPOT form; take each word's thread from the
+    // plan the lowering emits. A word two threads touch is unknown, as below.
+    if (!llvm::all_of(regTy.getShape(), llvm::isPowerOf2_64)) {
+      auto addresses = getTMemLdStThreadAddresses(
+          regTy, cast<gpu::MemDescType>(mem.getType()),
+          getContextualMaxNReg(op));
+      if (failed(addresses))
+        return nullptr;
+      auto lane = StringAttr::get(op->getContext(), "lane");
+      auto warp = StringAttr::get(op->getContext(), "warp");
+      Info npot{LinearLayout::empty(), footprint};
+      for (auto [thread, words] : llvm::enumerate(*addresses)) {
+        SmallVector<std::pair<StringAttr, int32_t>> owner = {
+            {lane, int32_t(thread % 32)}, {warp, int32_t(thread / 32)}};
+        for (uint32_t word : words) {
+          auto [entry, fresh] = npot.npotThreads.try_emplace(word, owner);
+          if (!fresh && entry->second != owner)
+            return nullptr;
+        }
+      }
+      if (npot.npotThreads.empty())
+        return nullptr;
+      it->second = std::make_unique<Info>(std::move(npot));
+      return it->second.get();
+    }
     auto threads =
         getThreadLayout(regTy, cast<gpu::MemDescType>(mem.getType()));
     // A non-surjective inverse hides other threads accessing the same word.
@@ -191,12 +233,22 @@ static BlockInfo getTMemAccesses(Operation *op, BufferRegionAnalysis &regions) {
 // Publication: Wait + require a rendezvous between issuing warps if needed.
 enum class TMemBoundary { None, Wait, Publication };
 
-static TMemBoundary getTMemBoundary(Operation *op) {
+static TMemBoundary getTMemBoundary(Operation *op,
+                                    DivergentControlFlow &divergence) {
   // Assumptions do not publish pending TMEM accesses.
   if (isa<LLVM::AssumeOp>(op))
     return TMemBoundary::None;
   if (auto barrier = dyn_cast<gpu::MBarrierOpInterface>(op);
       barrier && barrier.isPerWarp())
+    return TMemBoundary::Wait;
+  // Every thread arrives for itself, and the barrier completes only after all
+  // of them do, so each thread only completes its own accesses. A named
+  // barrier that counts and is executed by every thread of the region is its
+  // own rendezvous.
+  if (arrivesFromEveryThread(op))
+    return TMemBoundary::Wait;
+  if (isa<NamedBarrierArriveOp, NamedBarrierWaitOp>(op) &&
+      countsEveryThread(op) && !divergence.isUnderDivergentBranch(op))
     return TMemBoundary::Wait;
   // An acquire does not publish earlier TMEM accesses. Keep them pending.
   if (isa<WaitBarrierOp>(op))
@@ -204,8 +256,10 @@ static TMemBoundary getTMemBoundary(Operation *op) {
   // Defer completion at CTA barriers until a hazard or boundary needs it.
   if (isa<gpu::BarrierOp>(op))
     return TMemBoundary::None;
-  // SCF has been lowered. Complete accesses before every CFG and WS edge.
-  if (isa<BranchOpInterface, gpu::WarpSpecializeOp,
+  // SCF has been lowered. Complete accesses before every CFG and WS edge,
+  // including entering or skipping a predicated region, which lowers to a
+  // conditional branch on NVIDIA. Its yield is ReturnLike.
+  if (isa<BranchOpInterface, gpu::WarpPredicateOp, gpu::WarpSpecializeOp,
           gpu::WarpSpecializePartitionsOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(
           op) ||
       op->hasTrait<OpTrait::ReturnLike>())
@@ -343,6 +397,22 @@ private:
             !pending.syncWriteSlices.empty());
   }
 
+  // A divergent branch can skip what it guards in only some threads of the
+  // region, and a rendezvous that only some of them reach deadlocks. Publish
+  // pending accesses before the branch if a guarded operation publishes.
+  bool publishesUnderBranch(Operation *branch) {
+    if (!divergence.isDivergentBranch(branch))
+      return false;
+    auto it = branchPublishes.find(branch);
+    if (it != branchPublishes.end())
+      return it->second;
+    bool publishes = false;
+    divergence.walkSkippable(branch, [&](Operation *op) {
+      publishes |= getTMemBoundary(op, divergence) == TMemBoundary::Publication;
+    });
+    return branchPublishes[branch] = publishes;
+  }
+
   void update(Operation *op, MembarInfo *info, FuncMapT *funcMap,
               OpBuilder *builder) override {
     waitsBefore.erase(op);
@@ -381,8 +451,8 @@ private:
       rememberBarrier(op, *info);
     }
 
-    auto boundary = getTMemBoundary(op);
-    if (boundary == TMemBoundary::Publication)
+    auto boundary = getTMemBoundary(op, divergence);
+    if (boundary == TMemBoundary::Publication || publishesUnderBranch(op))
       effects.threadDemands.hasDemand = true;
 
     syncBefore(effects);
@@ -413,6 +483,8 @@ private:
 
   // Planed tmem_wait insertions
   DenseMap<Operation *, SmallVector<TMEMWaitKind, 2>> waitsBefore;
+  // Whether an operation that a divergent branch guards publishes.
+  DenseMap<Operation *, bool> branchPublishes;
   Operation *lastBarrier = nullptr;
   // Incomplete TMEM accesses before `lastBarrier`
   BlockInfo beforeBarrier;

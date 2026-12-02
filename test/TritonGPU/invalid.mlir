@@ -1093,6 +1093,22 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32}
 
 // -----
 
+// NVIDIA lowering relies on the body staying a single block.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @warp_predicate_multiple_blocks(%predicate: tensor<64xi1, #blocked>) {
+    // expected-error @+1 {{region with 1 blocks}}
+    ttg.warp_predicate %predicate () {
+      cf.br ^bb1
+    ^bb1:
+      ttg.predicate_yield
+    } : (tensor<64xi1, #blocked>) -> ()
+    tt.return
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func @warp_predicate_cta_barrier(
@@ -1381,4 +1397,45 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %result = tt.broadcast %arg : tensor<4x1xi32, #src> -> tensor<4x2xi32, #dst>
     tt.return
   }
+}
+
+// -----
+
+tt.func @scaled_upcast_fp6_input_rank(%input: tensor<64xi8>, %scale: tensor<64x1xi8>) {
+  // expected-error @+1 {{input, scale and output must have the same rank}}
+  %result = amdg.scaled_upcast_fp6 %input scale %scale {axis = 1 : i32, ebits = 2 : i32} : tensor<64xi8>, tensor<64x1xi8> -> tensor<64x32xbf16>
+  tt.return
+}
+
+// -----
+
+tt.func @barrier_warp_all() {
+  // expected-error @+1 {{warp scope supports only the local address space}}
+  ttg.barrier warp all
+  tt.return
+}
+
+// -----
+
+// Shared memory is CTA-local, so GPU scope needs a global address space.
+tt.func @barrier_gpu_local() {
+  // expected-error @+1 {{gpu scope requires the global_read or global_write address space}}
+  ttg.barrier gpu local
+  tt.return
+}
+
+// -----
+
+tt.func @barrier_gpu_none() {
+  // expected-error @+1 {{gpu scope requires the global_read or global_write address space}}
+  ttg.barrier gpu none
+  tt.return
+}
+
+// -----
+
+tt.func @barrier_gpu_tensor() {
+  // expected-error @+1 {{gpu scope requires the global_read or global_write address space}}
+  ttg.barrier gpu tensor_read|tensor_write
+  tt.return
 }

@@ -121,6 +121,64 @@ getTMAWritableEncoding(tt::DescriptorLoadOp load, RankedTensorType tensorType,
   return std::nullopt;
 }
 
+// Scope: MMAv5 operands whose shared-memory copy is written by the MMA's own
+// partition from a descriptor load or gather.
+//  - An alloc with no async task is outside the warp-specialized loop: it is
+//    written once before the partitions start, so it cannot race.
+//  - Pointer-load (tt.load) sources are not checked. A persistent MMAv5 GEMM
+//    with pointer-load operands currently fails in code partitioning
+//    (handleOperandD asserts) before it could race; revisit this check once
+//    that compiles.
+//  - Hopper warp_group_dot is not affected: WGMMAPipeline keeps a dot
+//    synchronous (warp_group_dot_wait 0) unless its shared operands are
+//    multi-buffered or loop-invariant, so a register-staged operand is never
+//    overwritten while a wgmma still reads it.
+bool hasRegisterStagedMMAOperand(triton::FuncOp funcOp) {
+  bool found = false;
+  funcOp.walk([&](ttng::MMAv5OpInterface mma) {
+    SmallVector<AsyncTaskId> mmaTasks = getAsyncTaskIds(mma);
+    for (Value operand : {mma.getA(), mma.getB()}) {
+      while (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
+        operand = trans.getSrc();
+      auto alloc = operand.getDefiningOp<ttg::LocalAllocOp>();
+      if (!alloc || !alloc.getSrc())
+        continue;
+      if (!llvm::any_of(getAsyncTaskIds(alloc), [&](AsyncTaskId id) {
+            return llvm::is_contained(mmaTasks, id);
+          }))
+        continue;
+      Value src = alloc.getSrc();
+      while (auto cvt = src.getDefiningOp<ttg::ConvertLayoutOp>())
+        src = cvt.getSrc();
+      // A gather is never lowered to a TMA copy into its alloc, so the alloc
+      // is always filled from registers.
+      if (src.getDefiningOp<tt::DescriptorGatherOp>()) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+      auto load = src.getDefiningOp<tt::DescriptorLoadOp>();
+      if (!load)
+        continue;
+      // Mirror doConvertDescriptorLoadsToNVWS: the TMA copy lands in the alloc
+      // only when the alloc is the load's sole user and a legal destination.
+      auto tensorType = dyn_cast<RankedTensorType>(load.getType());
+      Attribute descEnc =
+          cast<tt::TensorDescType>(load.getDesc().getType()).getSharedLayout();
+      bool fused = tensorType && load->hasOneUse() &&
+                   *load->user_begin() == alloc.getOperation() &&
+                   getTMAWritableEncoding(
+                       load, tensorType,
+                       cast<ttg::MemDescType>(alloc.getType()), descEnc);
+      if (!fused) {
+        found = true;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
+}
+
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   // Schedule rematerialization can leave dead per-task clones attached to a
   // descriptor load. Remove only dead layout-rematerialization chains before
@@ -327,6 +385,36 @@ static TwoCTAPairRank buildTwoCTAPairRank(OpBuilderWithAsyncTaskIds &builder,
   return rank;
 }
 
+// True when the only readers of the buffer `load` writes (its whole
+// multi-buffered allocation, looking through memdesc views) are A or B
+// operands of 2-CTA MMAs, and there is at least one. The leader issues those
+// MMAs alone, so the follower never reads the tile itself.
+static bool onlyFeedsTwoCTAMMAs(ttnvws::DescriptorLoadOp load) {
+  Value root = load.getResult();
+  if (auto view = root.getDefiningOp<ttg::MemDescIndexOp>())
+    root = view.getSrc();
+  SmallVector<Value> worklist{root};
+  bool sawMMA = false;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (isa<ttnvws::DescriptorLoadOp, ttng::AsyncTMACopyGlobalToLocalOp,
+              ttg::LocalDeallocOp>(user))
+        continue;
+      if (isa<ttg::MemDescTransOp, ttg::MemDescReshapeOp,
+              ttg::MemDescSubsliceOp, ttg::MemDescIndexOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      auto mma = dyn_cast<ttng::MMAv5OpInterface>(user);
+      if (!mma || !mma.getTwoCtas() || (mma.getA() != v && mma.getB() != v))
+        return false;
+      sawMMA = true;
+    }
+  }
+  return sawMMA;
+}
+
 Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
                             SmallVector<ttnvws::DescriptorLoadOp> &tmaLoads,
                             Value barrierAlloc, Value bufferIdx,
@@ -419,6 +507,11 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
       builder.createWithAsyncTaskIds<arith::ConstantIntOp>(loc, 1, 1);
   Value followerWaitPred;
   Value peerBarrier;
+  // The leader's barrier already counts both CTAs' bytes, so when the leader's
+  // 2-CTA MMA is the only reader the relay below only gates the follower for
+  // Insert2CTASync's per-step rendezvous. Tag it so that pass can drop it.
+  bool mmaOnlyRelay = twoCTA && additionalConsumerTaskIds.empty() &&
+                      llvm::all_of(tmaLoads, onlyFeedsTwoCTAMMAs);
   if (twoCTA) {
     TwoCTAPairRank rank = buildTwoCTAPairRank(builder, loc);
     waitPred = builder.createWithAsyncTaskIds<arith::CmpIOp>(
@@ -439,13 +532,18 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     // barrier, then let the follower wait on it. A cluster barrier is not
     // valid here: only this warp-specialized consumer partition executes the
     // handoff, while cluster barriers require participation from every warp.
-    builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-        loc, /*bCluster=*/false);
-    builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-        loc, peerBarrier, /*count=*/1, waitPred);
-    builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
-        loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
-        consumerWaitConstraints);
+    Operation *relay[] = {
+        builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
+            loc, /*bCluster=*/false),
+        builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
+            loc, peerBarrier, /*count=*/1, waitPred),
+        builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
+            loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
+            consumerWaitConstraints)};
+    if (mmaOnlyRelay)
+      for (Operation *op : relay)
+        op->setAttr(ttng::AttrTwoCTARelayName,
+                    UnitAttr::get(builder.getContext()));
   }
   for (int extraTaskId : additionalConsumerTaskIds) {
     builder.setAsynTaskIdsFromArray({extraTaskId});

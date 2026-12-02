@@ -26,7 +26,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
 
   tt.func public @approx_reciprocal_tensor_f32(%ptr: tensor<256x!tt.ptr<f32>, #blocked>, %arg: tensor<256xf32, #blocked>) {
     // CHECK-LABEL: approx_reciprocal_tensor_f32(
-    // CHECK-COUNT-8: div.approx.f32
+    // CHECK-COUNT-8: rcp.approx.f32
     %one = arith.constant dense<1.0> : tensor<256xf32, #blocked>
     %result = tt.approx_divf %one, %arg : tensor<256xf32, #blocked>
     tt.store %ptr, %result : tensor<256x!tt.ptr<f32>, #blocked>
@@ -51,7 +51,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
 
   tt.func public @approx_reciprocal_f32(%ptr: !tt.ptr<f32>, %arg: f32) {
     // CHECK-LABEL: approx_reciprocal_f32(
-    // CHECK: div.approx.f32
+    // CHECK: rcp.approx.f32
     %one = arith.constant 1.0 : f32
     %result = tt.approx_divf %one, %arg : f32
     tt.store %ptr, %result : !tt.ptr<f32>
@@ -69,9 +69,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
 
   tt.func public @precise_reciprocal_f32(%ptr: !tt.ptr<f32>, %arg: f32) {
     // CHECK-LABEL: precise_reciprocal_f32(
-    // CHECK: div.rn.f32
+    // CHECK: rcp.rn.f32
     %one = arith.constant 1.0 : f32
     %result = tt.precise_divf %one, %arg : f32
+    tt.store %ptr, %result : !tt.ptr<f32>
+    tt.return
+  }
+
+  tt.func public @precise_sqrt_f32(%ptr: !tt.ptr<f32>, %arg: f32) {
+    // CHECK-LABEL: precise_sqrt_f32(
+    // CHECK: sqrt.rn.f32
+    %result = tt.precise_sqrt %arg : f32
     tt.store %ptr, %result : !tt.ptr<f32>
     tt.return
   }
@@ -176,6 +184,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     tt.return
   }
 
+  // CHECK-LABEL: .entry precise_divf(
+  // CHECK-DAG: div.rn.f32
+  // CHECK-DAG: rcp.rn.f32
+  tt.func public @precise_divf(%out: !tt.ptr<f32>, %rcp_out: !tt.ptr<f32>, %x: f32, %y: f32) {
+    %one = arith.constant 1.0 : f32
+    %div = tt.precise_divf %x, %y : f32
+    %rcp = tt.precise_divf %one, %y : f32
+    tt.store %out, %div : !tt.ptr<f32>
+    tt.store %rcp_out, %rcp : !tt.ptr<f32>
+    tt.return
+  }
+
+  // CHECK-LABEL: .entry precise_divf_f64(
+  // CHECK-DAG: div.rn.f64
+  // CHECK-DAG: rcp.rn.f64
+  tt.func public @precise_divf_f64(%out: !tt.ptr<f64>, %rcp_out: !tt.ptr<f64>, %x: f64, %y: f64) {
+    %one = arith.constant 1.0 : f64
+    %div = tt.precise_divf %x, %y : f64
+    %rcp = tt.precise_divf %one, %y : f64
+    tt.store %out, %div : !tt.ptr<f64>
+    tt.store %rcp_out, %rcp : !tt.ptr<f64>
+    tt.return
+  }
+
   // CHECK-LABEL: atomic_poll_relaxed_gpu
   // CHECK: ld.relaxed.gpu.global.b32
   // CHECK-NOT: fence.acquire
@@ -219,6 +251,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     %matched = tt.atomic_poll acquire, sys, %ptr, %expected {allocation.offset = 0 : i32} : !tt.ptr<i32>, i32 -> i1
     %result = arith.extui %matched : i1 to i32
     tt.store %out, %result : !tt.ptr<i32>
+    tt.return
+  }
+
+  // A GPU-scope barrier puts a device-scope fence on each side of bar.sync.
+  // CHECK-LABEL: gpu_scope_barrier
+  // CHECK: fence.acq_rel.gpu;
+  // CHECK-NEXT: bar.sync 0;
+  // CHECK-NEXT: fence.acq_rel.gpu;
+  tt.func public @gpu_scope_barrier() {
+    ttg.barrier gpu all
     tt.return
   }
 

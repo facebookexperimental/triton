@@ -14,11 +14,13 @@ from unittest import mock
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_utils import (
+    DeterministicGuard,
     instantiate_parametrized_tests,
     parametrize,
 )
@@ -1077,7 +1079,7 @@ class TestTorchTLXEpilogueFusion(TestCase):
             )
         self._assert_reduction_epilogue_fused(code)
         self.assertRegex("\n".join(code), r"range\(0, (?:[3-9]|[1-9][0-9]+), 2\)")
-        self.assertIn("range(0, 5120, 4096)", "\n".join(code))
+        self.assertIn("range(0, 5120, 1024)", "\n".join(code))
 
     @unittest.skipIf(not is_gfx950() or not has_tlx() or not supports_template_epilogue_fusion(),
                      "Need gfx950 template fusion")
@@ -1447,6 +1449,39 @@ def is_gfx942():
     return current_target().is_gfx942
 
 
+def _mm_gelu_bwd_two_outputs(x, w, a):
+    # GELU backward with recompute: gelu(a) feeds a wgrad, mm * gelu'(a) the dgrad.
+    mm = torch.mm(x, w).float()
+    af = a.float()
+    cdf = 0.5 * (1 + torch.erf(af * 0.7071067811865476))
+    pdf = torch.exp(af * af * -0.5) * 0.3989422804014327
+    return (af * cdf).to(a.dtype), (mm * (cdf + af * pdf)).to(a.dtype)
+
+
+@unittest.skipIf(
+    not (has_tlx() and torch.cuda.is_available() and torch.version.hip is None
+         and torch.cuda.get_device_capability() == (9, 0)), "Need TLX on H100")
+@instantiate_parametrized_tests
+class TestSm90WsGemmMultiOutputEpilogue(TestCase):
+    """A TLX WS GEMM epilogue group with two live outputs must not drop one."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        torch._dynamo.reset()
+
+    @parametrize("m,k,n", [(16384, 128, 256), (4096, 4096, 1024)])
+    def test_both_outputs_written(self, m, k, n):
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        args = (torch.randn((m, k), **bf16), torch.randn((k, n), **bf16) / k**0.5, torch.randn((m, n), **bf16))
+        expected = _mm_gelu_bwd_two_outputs(*args)
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(_mm_gelu_bwd_two_outputs, fullgraph=True), *args)
+        self.assertIn("tlx", code)
+        for a, e in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
+
+
 @instantiate_parametrized_tests
 class TestGfx942ReductionEpilogue(TestCase):
 
@@ -1558,6 +1593,86 @@ class TestGfx942ReductionEpilogue(TestCase):
         self.assertIn("triton_red_", source)
 
 
+def _layernorm_bwd_dx(grad_out, weight, grad_residual, x_hat, rstd, ln_weight):
+    g = (torch.mm(grad_out, weight) + grad_residual).float() * ln_weight.float()
+    x_hat = x_hat.float()
+    dx = rstd * (g - g.mean(-1, keepdim=True) - x_hat * (g * x_hat).mean(-1, keepdim=True))
+    return dx.to(torch.bfloat16)
+
+
+@unittest.skipIf(
+    not (has_tlx() and torch.cuda.is_available() and torch.version.hip is None
+         and torch.cuda.get_device_capability() == (9, 0)), "Need TLX on H100")
+@instantiate_parametrized_tests
+class TestSm90ReductionEpilogue(TestCase):
+    """Row-reduction epilogues fused into the sm90 small-K GEMM template."""
+
+    _CONFIG = {
+        "triton.tlx_mode": "force",
+        "force_disable_caches": True,
+        "max_autotune": True,
+        "max_autotune_gemm_backends": "TRITON",
+        "enable_caching_generated_triton_templates": False,
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        torch._dynamo.reset()
+        env = mock.patch.dict(os.environ, {"TORCHINDUCTOR_TLX_REDUCTION_EPILOGUE": "force"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _check(self, fn, inputs, overrides=None):
+        with torch.no_grad():
+            expected = fn(*inputs)
+            with config.patch({**self._CONFIG, **(overrides or {})}):
+                actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), *inputs)
+        torch.testing.assert_close(actual, expected, atol=3e-2, rtol=3e-2)
+        source = "\n".join(code)
+        # Fused: the GEMM template reduces the rows (in the tile, or through partials and a consumer).
+        self.assertIn("tlx_red0_", source)
+        self.assertNotIn("triton_per_fused", source)
+        self.assertNotIn("triton_red_fused", source)
+        return source
+
+    @parametrize("norm_kind", ("layernorm", "rmsnorm"))
+    # M == N: an [N] gamma also has a row-input shape.
+    @parametrize("m,k,n", [(16384, 128, 128), (4099, 96, 200), (128, 128, 128)])
+    def test_addmm_norm(self, norm_kind, m, k, n):
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        x, weight = torch.randn((m, k), **bf16), torch.randn((n, k), **bf16)
+        vectors = [torch.randn((n, ), **bf16) for _ in range(3)]
+        inputs = (x, weight, *vectors)
+
+        def fn(x, weight, gemm_bias, scale, norm_bias):
+            return _normalize(torch.addmm(gemm_bias, x, weight.t()), scale, norm_bias, norm_kind)
+
+        self._check(fn, inputs)
+
+    def _layernorm_bwd_dx(self, m, k, n, overrides=None):
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        grad_out, weight = torch.randn((m, k), **bf16), torch.randn((k, n), **bf16) / 16
+        grad_residual, x_hat = torch.randn((m, n), **bf16), torch.randn((m, n), **bf16)
+        rstd = torch.rand((m, 1), device=GPU_TYPE) + 0.5
+        inputs = (grad_out, weight, grad_residual, x_hat, rstd, torch.randn((n, ), **bf16))
+        source = self._check(_layernorm_bwd_dx, inputs, overrides)
+        full_row = "_row_consumer" not in source
+        # The row statistics are never materialized; a full-row tile also drops the raw GEMM output.
+        self.assertNotIn(f"empty_strided_cuda(({m}, 1), ", source)
+        self.assertEqual(source.count(f"empty_strided_cuda(({m}, {n}), "), 1 if full_row else 2)
+        return full_row
+
+    @parametrize("m,k,n", [(16384, 128, 128), (4099, 96, 200)])
+    def test_layernorm_bwd_dx(self, m, k, n):
+        self._layernorm_bwd_dx(m, k, n)
+
+    def test_layernorm_bwd_dx_full_row(self):
+        # Without max_autotune, force mode takes the heuristic tile: at M = 32768 that is 64x128, so BLOCK_N = N.
+        self.assertTrue(self._layernorm_bwd_dx(32768, 128, 128, {"max_autotune": False}))
+
+
 @instantiate_parametrized_tests
 class TestReductionEpilogueGuards(TestCase):
 
@@ -1639,6 +1754,289 @@ class TestReductionEpilogueGuards(TestCase):
                     validator._centered_square_source(source, _Context(row, column))
             else:
                 self.assertEqual(validator._centered_square_source(source, _Context(row, column)), value)
+
+
+def is_sm90():
+    return torch.cuda.is_available() and torch.version.hip is None and torch.cuda.get_device_capability() == (9, 0)
+
+
+class _QKVBlock(nn.Module):
+    """fp32 LayerNorm feeding three bf16 projections, each through its own cast."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.norm = nn.LayerNorm(n)
+        self.q, self.k, self.v = (nn.Linear(n, n) for _ in range(3))
+
+    def forward(self, x, pos):
+        y = self.norm((x + pos).float())
+        q, k, v = (F.linear(y.to(torch.bfloat16), m.weight.to(torch.bfloat16), m.bias.to(torch.bfloat16))
+                   for m in (self.q, self.k, self.v))
+        return q * k + v + y.to(torch.bfloat16)
+
+
+class _GroupedNorm(nn.Module):
+    """LayerNorm without affine over ``[B, G, S, N]``, then a per-group affine (a segment norm)."""
+
+    def __init__(self, groups, n):
+        super().__init__()
+        self.gamma = nn.Parameter(torch.randn(groups, 1, n))
+        self.beta = nn.Parameter(torch.randn(groups, 1, n))
+
+    def forward(self, x):
+        b, g, s, n = x.shape
+        y = F.layer_norm(x.float(), (n, )) * self.gamma + self.beta
+        return y.to(torch.bfloat16)
+
+
+# Only the LayerNorm-backward template declares these constexprs.
+_LAYERNORM_BWD_TEMPLATE = "NMM : tl.constexpr"
+
+
+@instantiate_parametrized_tests
+@unittest.skipIf(not is_sm90() or not has_tlx(), "requires sm90 and TLX")
+class TestSm90LayerNormBwd(TestCase):
+    """The post-grad LayerNorm-backward rewrite to the sm90 TLX template."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        torch._dynamo.reset()
+
+    def _train(self, model, inputs, tlx_mode):
+        torch._dynamo.reset()
+        model.zero_grad(set_to_none=True)
+        for t in inputs:
+            t.grad = None
+        compiled = torch.compile(model, dynamic=False,
+                                 options={"triton.tlx_mode": tlx_mode, "force_disable_caches": True})
+        with torch.no_grad():
+            out_grad = torch.randn_like(model(*inputs), generator=torch.Generator(GPU_TYPE).manual_seed(1))
+        _, codes = run_and_get_code(lambda: compiled(*inputs).backward(out_grad))
+        grads = [t.grad.clone() for t in inputs if t.requires_grad] + [p.grad.clone() for p in model.parameters()]
+        return grads, "\n".join(codes)
+
+    def _assert_close(self, actual, expected):
+        for a, e in zip(actual, expected, strict=True):
+            err = float((a.double() - e.double()).norm() / e.double().norm())
+            self.assertLess(err, 2e-2)
+
+    @parametrize("rows,n", [(65536, 128), (70001, 96)])
+    def test_qkv_dgrads_fuse(self, rows, n):
+        torch.manual_seed(0)
+        model = _QKVBlock(n).to(GPU_TYPE)
+        x = torch.randn((rows // 8, 8, n), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        pos = torch.randn((1, 8, n), device=GPU_TYPE, dtype=torch.bfloat16)
+        ref, code = self._train(model, (x, pos), None)
+        self.assertNotIn(_LAYERNORM_BWD_TEMPLATE, code)
+        out, code = self._train(model, (x, pos), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        # Lowered to the template, not called as an op (graph comments still name the op).
+        self.assertNotIn("torch.ops.tlx.layernorm_bwd.default(", code)
+        self._assert_close(out, ref)
+
+    def test_grouped_gamma_fuses(self):
+        torch.manual_seed(0)
+        model = _GroupedNorm(12, 128).to(GPU_TYPE)
+        x = torch.randn((32, 12, 200, 128), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        ref, _ = self._train(model, (x, ), None)
+        out, code = self._train(model, (x, ), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self._assert_close(out, ref)
+
+    @parametrize("rows,n", [(4096, 128), (65536, 512)])
+    def test_stays_stock(self, rows, n):
+        model = _QKVBlock(n).to(GPU_TYPE)
+        x = torch.randn((rows, 1, n), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        pos = torch.randn((1, 1, n), device=GPU_TYPE, dtype=torch.bfloat16)
+        _, code = self._train(model, (x, pos), "allow")
+        self.assertNotIn(_LAYERNORM_BWD_TEMPLATE, code)
+
+    def test_multi_dim_layernorm_stays_stock(self):
+        torch.manual_seed(0)
+        model = nn.LayerNorm((8, 64)).to(GPU_TYPE)
+        x = torch.randn((65536, 8, 64), device=GPU_TYPE, requires_grad=True)
+        ref, _ = self._train(model, (x, ), None)
+        out, code = self._train(model, (x, ), "allow")
+        self.assertNotIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self._assert_close(out, ref)
+
+    def test_mm_with_other_output_shape_is_a_tensor_term(self):
+        torch.manual_seed(0)
+        norm = nn.LayerNorm(32).to(GPU_TYPE)
+        w = torch.randn((64, 256), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+
+        class Model(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.norm, self.w = norm, nn.Parameter(w.detach())
+
+            def forward(self, x):
+                y = self.norm(x.float()).to(torch.bfloat16)
+                # The dgrad is a [rows / 8, 256] mm viewed as [rows / 8, 8, 32].
+                return F.linear(y.reshape(-1, 256), self.w)
+
+        model = Model()
+        x = torch.randn((8192, 8, 32), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        ref, _ = self._train(model, (x, ), None)
+        out, code = self._train(model, (x, ), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self._assert_close(out, ref)
+
+    def test_deterministic_stays_stock(self):
+        torch.manual_seed(0)
+        model = _QKVBlock(128).to(GPU_TYPE)
+        x = torch.randn((8192, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        pos = torch.randn((1, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16)
+        with DeterministicGuard(True):
+            _, code = self._train(model, (x, pos), "allow")
+        self.assertNotIn(_LAYERNORM_BWD_TEMPLATE, code)
+
+    @parametrize("emulate", (False, True))
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_x_sum_rounding_matches_stock(self, dtype, emulate):
+
+        class Model(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(128)
+
+            def forward(self, x, pos):
+                return self.norm((x + pos).float())
+
+        torch.manual_seed(0)
+        model = Model().to(GPU_TYPE)
+        # An offset with a 0.5 ulp makes the rounding of x + pos visible next to a unit spread.
+        offset = 64.0 if dtype == torch.bfloat16 else 512.0
+        x = (torch.randn((8192, 8, 128), device=GPU_TYPE) + offset).to(dtype).requires_grad_()
+        pos = torch.randn((1, 8, 128), device=GPU_TYPE, dtype=dtype)
+        with config.patch(emulate_precision_casts=emulate):
+            ref, _ = self._train(model, (x, pos), None)
+            out, code = self._train(model, (x, pos), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self.assertIn("arg_X1", code)
+        for a, e in zip(out, ref, strict=True):
+            self.assertLess(float((a.double() - e.double()).norm() / e.double().norm()), 5e-3)
+
+    def test_add_with_alpha_is_a_leaf(self):
+        from triton.language.extra.tlx.inductor import layernorm_bwd
+
+        graph = torch.fx.Graph()
+        a, b = graph.placeholder("a"), graph.placeholder("b")
+        add = graph.call_function(torch.ops.aten.add.Tensor, (a, b), {"alpha": 2.0})
+        self.assertEqual(layernorm_bwd._add_leaves(add), [add])
+
+        class Model(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(128)
+
+            def forward(self, x, pos):
+                return self.norm(torch.add(x, pos, alpha=2.0).float())
+
+        torch.manual_seed(0)
+        model = Model().to(GPU_TYPE)
+        x = torch.randn((8192, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        pos = torch.randn((1, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16)
+        ref, _ = self._train(model, (x, pos), None)
+        out, code = self._train(model, (x, pos), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self.assertNotIn("arg_X1", code)
+        for a, e in zip(out, ref, strict=True):
+            self.assertLess(float((a.double() - e.double()).norm() / e.double().norm()), 5e-3)
+
+    @parametrize("scale_shape", [(), (12, 1, 128)])
+    def test_unsplit_grad_scale_matches_stock(self, scale_shape):
+        # A scale that is not an [N] or group-at-dim-1 gamma stays folded into the gradient.
+
+        class Model(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.scale = nn.Parameter(torch.randn(scale_shape))
+                self.beta = nn.Parameter(torch.randn(128))
+
+            def forward(self, x):
+                return F.layer_norm(x.float(), (128, )) * self.scale + self.beta
+
+        torch.manual_seed(0)
+        model = Model().to(GPU_TYPE)
+        x = torch.randn((12, 8192, 128), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        ref, _ = self._train(model, (x, ), None)
+        out, code = self._train(model, (x, ), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self._assert_close(out, ref)
+
+    def test_w_budget_counts_padded_k(self):
+
+        class Model(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.norm = nn.LayerNorm(256)
+                self.a, self.b = nn.Linear(256, 200, bias=False), nn.Linear(256, 50, bias=False)
+
+            def forward(self, x):
+                y = self.norm(x.float())
+                return torch.cat(
+                    [F.linear(y.to(torch.bfloat16), m.weight.to(torch.bfloat16)) for m in (self.a, self.b)], -1)
+
+        torch.manual_seed(0)
+        model = Model().to(GPU_TYPE)
+        x = torch.randn((8192, 8, 256), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        ref, _ = self._train(model, (x, ), None)
+        out, code = self._train(model, (x, ), "allow")
+        # Padded to 256 and 64 rows, the two W tiles need 160 KB, over the 128 KB budget.
+        self.assertIn("NMM : tl.constexpr = 1", code)
+        self._assert_close(out, ref)
+
+    def test_eager_reference_unused_outputs_do_not_alias(self):
+        from triton.language.extra.tlx.inductor import layernorm_bwd  # noqa: F401
+
+        t, x = (torch.randn((4, 8, 128), device=GPU_TYPE) for _ in range(2))
+        mean, rstd = torch.zeros((4, 8), device=GPU_TYPE), torch.ones((4, 8), device=GPU_TYPE)
+        _, dgamma, dbeta = torch.ops.tlx.layernorm_bwd([t], [], [], [x], mean, rstd, None, torch.float32, False, False)
+        self.assertEqual((dgamma.numel(), dbeta.numel()), (0, 0))
+
+    def test_missing_meta_val_declines(self):
+        from triton.language.extra.tlx.inductor import layernorm_bwd
+
+        graph = torch.fx.Graph()
+        a, w = graph.placeholder("a"), graph.placeholder("w")
+        mm = graph.call_function(torch.ops.aten.mm.default, (a, w))
+        view = graph.call_function(torch.ops.aten.reshape.default, (mm, [8, 8, 128]))
+        leaf = graph.call_function(torch.ops.prims.convert_element_type.default, (view, torch.float32))
+        self.assertIsNone(layernorm_bwd._mm_of(leaf))
+        self.assertIsNone(layernorm_bwd._plan(leaf, None, None, None, (), ()))
+
+    def test_inserted_nodes_have_meta_val(self):
+        from torch._inductor.custom_graph_pass import CustomGraphPass
+
+        missing = []
+
+        class Check(CustomGraphPass):
+            # Runs before post-grad refreshes fake tensors, right after the rewrite.
+
+            def __call__(self, graph):
+                for node in graph.find_nodes(op="call_function", target=torch.ops.tlx.layernorm_bwd.default):
+                    near = [*node.all_input_nodes, node, *node.users, *(u for g in node.users for u in g.users)]
+                    missing.extend(n for n in near if n.op == "call_function" and "val" not in n.meta)
+
+            def uuid(self):
+                return None
+
+        torch.manual_seed(0)
+        model = _QKVBlock(128).to(GPU_TYPE)
+        x = torch.randn((8192, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        pos = torch.randn((1, 8, 128), device=GPU_TYPE, dtype=torch.bfloat16)
+        with config.patch(post_grad_custom_post_pass=Check()):
+            _, code = self._train(model, (x, pos), "allow")
+        self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

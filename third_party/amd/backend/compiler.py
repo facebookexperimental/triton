@@ -1,4 +1,5 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
+from triton.runtime.errors import attach_shared_memory_breakdown
 from triton._C.libtriton import ir, passes, llvm, amd, tlx
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
@@ -17,6 +18,9 @@ from pathlib import Path
 
 MAX_INT_32 = 2**31 - 1
 
+# Bump for local AMD LLVM changes that affect generated kernels.
+_AMD_CODEGEN_CACHE_VERSION = 1
+
 
 def get_amd_codegen_path() -> str:
     if knobs.amd.codegen_path is not None:
@@ -28,6 +32,11 @@ def get_amd_codegen_path() -> str:
     else:
         library = "libtriton_amd_codegen.so"
     return str(Path(__file__).parent / "lib" / library)
+
+
+def get_amd_bitcode_path(name: str) -> str:
+    libdir = Path(knobs.amd.bitcode_path) if knobs.amd.bitcode_path else Path(__file__).parent / "lib"
+    return str(libdir / f"{name}.bc")
 
 
 class _AMDGPUCodegenOptions(ctypes.Structure):
@@ -129,9 +138,7 @@ def _serialize_for_amd_codegen(src: str, enable_fp_fusion: bool) -> bytes:
         # whereas textual IR has no backwards-compatibility guarantee.
         # Express fusion permission in the IR because newer LLVM versions no
         # longer honor TargetOptions::AllowFPOpFusion during code generation.
-        # Adapt alias-scope domains to the format supported by the
-        # independently pinned AMD code generator.
-        return llvm.to_bitcode(src, enable_fp_fusion, legacy_alias_scopes=True)
+        return llvm.to_bitcode(src, enable_fp_fusion)
     # LLVM commit 5bf967cb132b changed named-barrier intrinsic operands from
     # address space 3 to 15. The bitcode reader rejects the legacy signature
     # before the standalone code generator can upgrade the module, so send
@@ -464,7 +471,7 @@ class HIPOptions:
     disable_packed_fp32_ops: bool = False
 
     # Experimental hint for how the AMD backend schedules a kernel's instructions. The only
-    # recognized value is "mfma-schedule" (gfx950 only): run the MFMA scheduler on the optimized
+    # recognized value is "mfma-schedule" (gfx942 and gfx950): run the MFMA scheduler on the optimized
     # LLVM IR. It interleaves the MFMAs of each hot loop with the memory operations that are
     # independent of them, keeping the matrix unit busy, and pins that order with
     # llvm.amdgcn.sched.barrier so LLVM's machine schedulers preserve it. Kernels without an
@@ -509,7 +516,7 @@ class HIPOptions:
     # This controls hardware behavior, independently of LLVM scheduling.
     enable_wmma_queuing: bool = False
 
-    # WGP/CU execution mode for gfx10, gfx11 and gfx120x; ignored on other targets.
+    # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
 
     def __post_init__(self):
@@ -557,11 +564,10 @@ class HIPOptions:
         if self.sched_group_barrier_required_region_count < 0:
             raise ValueError("sched_group_barrier_required_region_count must be non-negative")
 
-        default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         for lib in ["ocml", "ockl"]:
-            extern_libs[lib] = str(default_libdir / f"{lib}.bc")
-        object.__setattr__(self, "extern_libs", tuple(extern_libs.items()))
+            extern_libs[lib] = get_amd_bitcode_path(lib)
+        object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
     def hash(self):
         hash_dict = dict(self.__dict__)
@@ -796,7 +802,7 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
-        passes.ttgpuir.add_coalesce(pm, 128)
+        amd.passes.ttgpuir.add_coalesce(pm, options.arch, 128)
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_coalesce_buffer_ops(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm, 0)
@@ -1004,6 +1010,7 @@ class HIPBackend(BaseBackend):
             options.arch,
             __HIP_FTZ,
             options.enable_tree_reduction,
+            options.wgp_cu_mode == "cu",
         )
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
@@ -1045,7 +1052,7 @@ class HIPBackend(BaseBackend):
             # insert dbg intrinsic with several DI Attribute including source
             # var name and type info note: unknown reason for now, but this
             # pass and add_di_scope has to be run separately, otherwise if we
-            # put them into previous pipline, it trigger a segmentfault without
+            # put them into previous pipeline, it trigger a segmentfault without
             # any error message; could be due to a bug in mlir or pybind11
             pm = ir.pass_manager(mod.context)
             pm.enable_debug()
@@ -1125,12 +1132,7 @@ class HIPBackend(BaseBackend):
             amd.set_all_fn_arg_inreg(kernel_fn)
 
         if knobs.compilation.enable_asan:
-            default_libdir = Path(__file__).parent / "lib"
-            paths = [
-                str(default_libdir / "asanrtl.bc"),
-                str(default_libdir / "ocml.bc"),
-                str(default_libdir / "ockl.bc"),
-            ]
+            paths = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
             llvm.link_extern_libs(llvm_mod, paths)
         elif options.extern_libs:
             paths = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
@@ -1171,12 +1173,9 @@ class HIPBackend(BaseBackend):
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
 
-        if knobs.amd.scalarize_packed_fops:
-            amd.add_scalarize_packed_fops_llvm_pass(kernel_fn)
-
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
-        if options.schedule_hint == "mfma-schedule" and options.arch == "gfx950":
-            amd.add_mfma_schedule_pass(kernel_fn)
+        if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
+            amd.add_mfma_schedule_pass(kernel_fn, options.arch)
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num
@@ -1185,6 +1184,7 @@ class HIPBackend(BaseBackend):
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
         metadata["profile_scratch_size"] = (src.get_int_attr("ttg.profile_scratch_memory_size") or 0)
         metadata["profile_scratch_align"] = (src.get_int_attr("ttg.profile_scratch_memory_alignment") or 1)
+        attach_shared_memory_breakdown(src, metadata)
 
         amd.cleanup_bitcode_metadata(llvm_mod)
         # Add Triton and LLVM versions to the dumped IR.
@@ -1280,4 +1280,4 @@ class HIPBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        return f"{self.target}-{get_amd_codegen_revision()}"
+        return f"{self.target}-{get_amd_codegen_revision()}-v{_AMD_CODEGEN_CACHE_VERSION}"

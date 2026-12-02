@@ -7,6 +7,7 @@
 #include "mlir/IR/Value.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
+#include "triton/Tools/GenericSwizzling.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Debug.h"
 
@@ -78,6 +79,13 @@ bool canLoadDirectToLdsInPipeline(RankedTensorType srcTy,
                                   triton::gpu::SharedEncodingTrait sharedEnc,
                                   const triton::AMD::TargetInfo &targetInfo);
 
+// Returns the bank conflicts of a load or store between the register layout
+// `reg` and the padded shared layout `padded`.
+int bankConflictsMemDescPadded(const triton::LinearLayout &reg,
+                               triton::gpu::PaddedSharedEncodingAttr padded,
+                               int32_t bitwidth, int32_t numBanks = 32,
+                               triton::gpu::LocalMemOpTile laneTile = {});
+
 triton::gpu::SharedEncodingTrait
 getEncodingFromDescriptor(Operation *op, RankedTensorType tensorType,
                           Value desc);
@@ -122,4 +130,4 @@ T getDotEncoding(Value inputValue, unsigned *opIdx, unsigned *vecSize) {
   return getDotEncoding<T>(user->getResult(0), opIdx, vecSize);
 }
 
-#endif
+#endif // TRITON_THIRD_PARTY_AMD_LIB_TRITONAMDGPUTRANSFORMS_UTILITY_H_

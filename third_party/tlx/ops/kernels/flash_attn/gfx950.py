@@ -152,6 +152,16 @@ def _assume_strides(
 
 
 @triton.jit
+def _i64_strides(stride_z, stride_h, stride_n, stride_d):
+    return (
+        tl.cast(stride_z, tl.int64),
+        tl.cast(stride_h, tl.int64),
+        tl.cast(stride_n, tl.int64),
+        tl.cast(stride_d, tl.int64),
+    )
+
+
+@triton.jit
 def _split_cols(x):
     """Split a matrix into logical column halves without changing values.
 
@@ -583,6 +593,12 @@ def _attn_dot_pv_mfma(acc, p_dot, v_dot):
     return tl.dot(p_dot, v_dot, acc)
 
 
+@triton.constexpr_function
+def _split_pv_mma(num_warps):
+    # MFMA layout of the split BM256 / D64 P-by-V dots (two D64 accumulator tiles).
+    return tlx.amd_mfma_layout(version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[num_warps, 1])
+
+
 @triton.jit
 def _attn_dot_pv_mfma_split(acc, p_dot, v_dot):
     """Accumulate one D64 half of the BM256/BN64/D128 P-by-V dot."""
@@ -593,12 +609,7 @@ def _attn_dot_pv_mfma_split(acc, p_dot, v_dot):
     tl.static_assert(v_dot.shape[0] == 64)
     tl.static_assert(v_dot.shape[1] == acc.shape[1])
     tl.static_assert(tlx.num_warps() == 8)
-    mma: tl.constexpr = tlx.amd_mfma_layout(
-        version=4,
-        instr_shape=[32, 32, 16],
-        transposed=True,
-        warps_per_cta=[tlx.num_warps(), 1],
-    )
+    mma: tl.constexpr = _split_pv_mma(tlx.num_warps())
     p_layout: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=4)
     v_layout: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=4)
     p_dot = tlx.require_layout(p_dot, p_layout, pin=False)
@@ -1158,7 +1169,19 @@ def _attn_inner_pipelined(
             tlx.async_load_wait_group(1)
 
             with tlx.warp_pipeline_stage("mem1", priority=1):
-                v_dot = tlx.local_load(tlx.local_view(v_buf, cur_slot), relaxed=True)
+                if SPLIT_PV:
+                    # Load each D64 half of V straight from LDS into the split P-by-V dot layout. Splitting the
+                    # loaded tile in registers needs a cross-warp layout conversion through shared memory, whose
+                    # CTA barrier cannot pair across the pipelined wave groups.
+                    split_v_layout: tl.constexpr = tlx.dot_operand_layout(1, _split_pv_mma(tlx.num_warps()), k_width=4)
+                    HALF_D: tl.constexpr = q.shape[1] // 2
+                    v_tile = tlx.local_view(v_buf, cur_slot)
+                    v_sub0 = tlx.local_load(tlx.local_slice(v_tile, [0, 0], [BLOCK_N, HALF_D]), layout=split_v_layout,
+                                            relaxed=True)
+                    v_sub1 = tlx.local_load(tlx.local_slice(v_tile, [0, HALF_D], [BLOCK_N, HALF_D]),
+                                            layout=split_v_layout, relaxed=True)
+                else:
+                    v_dot = tlx.local_load(tlx.local_view(v_buf, cur_slot), relaxed=True)
                 if MASK_STEPS:
                     tok_k = tlx.async_load(
                         k_ptrs + ack_n * stride_kn,
@@ -1171,15 +1194,6 @@ def _attn_inner_pipelined(
 
             with tlx.warp_pipeline_stage("dot2", priority=0):
                 if SPLIT_PV:
-                    split_mma: tl.constexpr = tlx.amd_mfma_layout(
-                        version=4,
-                        instr_shape=[32, 32, 16],
-                        transposed=True,
-                        warps_per_cta=[tlx.num_warps(), 1],
-                    )
-                    split_v_layout: tl.constexpr = tlx.dot_operand_layout(1, split_mma, k_width=4)
-                    v_dot = tlx.require_layout(v_dot, split_v_layout, pin=False)
-                    v_sub0, v_sub1 = tl.split(v_dot.reshape([64, 2, 64]).permute(0, 2, 1))
                     acc_sub0 = _attn_dot_pv_mfma_split(state.acc, p_dot, v_sub0)
                     state = SoftmaxState(acc_sub0, state.l_i, state.m_i)
                     state, p_c, alpha_c = state.vec1(
@@ -1241,14 +1255,8 @@ def _attn_inner_pipelined(
                     tlx.async_load_commit_group([tok_v])
 
         if SPLIT_PV:
-            split_pv_layout: tl.constexpr = tlx.amd_mfma_layout(
-                version=4,
-                instr_shape=[32, 32, 16],
-                transposed=True,
-                warps_per_cta=[tlx.num_warps(), 1],
-            )
-            acc = tl.join(state.acc, acc_sub1).permute(0, 2, 1).reshape([state.acc.shape[0], 128])
-            acc = tlx.require_layout(acc, split_pv_layout, pin=False)
+            acc = tl.join(state.acc, acc_sub1).permute(0, 2, 1).reshape([state.acc.shape[0], q.shape[1]])
+            acc = tlx.require_layout(acc, _split_pv_mma(tlx.num_warps()), pin=False)
             state = SoftmaxState(acc, state.l_i, state.m_i)
 
     if USE_ONE_TILE_PREFIX_DRAIN:
@@ -2053,9 +2061,15 @@ def _attn_cluster_tile(
     IS_CAUSAL: tl.constexpr,
     STORE_LSE: tl.constexpr,
     ALLOW_PRESCALE_Q: tl.constexpr,
+    USE_I64_OFFSETS: tl.constexpr = False,
 ):
     CLUSTER_PIPELINE_STAGES: tl.constexpr = 4
     _LN_2: tl.constexpr = 0.6931471805599453
+    if USE_I64_OFFSETS:
+        stride_qz, stride_qh, stride_qm, stride_qk = _i64_strides(stride_qz, stride_qh, stride_qm, stride_qk)
+        stride_kz, stride_kh, stride_kn, stride_kk = _i64_strides(stride_kz, stride_kh, stride_kn, stride_kk)
+        stride_vz, stride_vh, stride_vn, stride_vk = _i64_strides(stride_vz, stride_vh, stride_vn, stride_vk)
+        stride_oz, stride_oh, stride_om, stride_ok = _i64_strides(stride_oz, stride_oh, stride_om, stride_ok)
     q_off = off_z * stride_qz + off_h * stride_qh
     k_off = off_z * stride_kz + off_h * stride_kh
     v_off = off_z * stride_vz + off_h * stride_vh
@@ -2825,6 +2839,7 @@ def _attn_fwd_cluster_pipeline(
     LSE=None,
     STORE_LSE: tl.constexpr = False,
     ALLOW_PRESCALE_Q: tl.constexpr = True,
+    USE_I64_OFFSETS: tl.constexpr = False,
 ):
     if STATIC_STRIDE_KN >= 0:
         tile_stride_kn = STATIC_STRIDE_KN
@@ -2925,7 +2940,8 @@ def _attn_fwd_cluster_pipeline(
         v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, ALLOC_BUF_DEPTH)
     QK_SCALE: tl.constexpr = sm_scale * 1.44269504089
     if STORE_LSE:
-        lse_base = LSE + (off_z * H + off_h) * N_CTX
+        lse_row = off_z * H + off_h
+        lse_base = LSE + (lse_row.to(tl.int64) if USE_I64_OFFSETS else lse_row) * N_CTX
     else:
         lse_base = Out
     _attn_cluster_tile(
@@ -2966,6 +2982,7 @@ def _attn_fwd_cluster_pipeline(
         IS_CAUSAL,
         STORE_LSE,
         ALLOW_PRESCALE_Q,
+        USE_I64_OFFSETS,
     )
 
 
@@ -3005,6 +3022,7 @@ def _attn_fwd_cluster_short_causal_pipeline(
     LSE=None,
     STORE_LSE: tl.constexpr = False,
     ALLOW_PRESCALE_Q: tl.constexpr = True,
+    USE_I64_OFFSETS: tl.constexpr = False,
 ):
     tl.static_assert(IS_CAUSAL)
     tl.static_assert(HEAD_DIM == 128)
@@ -3036,7 +3054,8 @@ def _attn_fwd_cluster_short_causal_pipeline(
     query_class = tl.program_id(1)
     off_z = tl.program_id(2)
     if STORE_LSE:
-        lse_base = LSE + (off_z * H + off_h) * N_CTX
+        lse_row = off_z * H + off_h
+        lse_base = LSE + (lse_row.to(tl.int64) if USE_I64_OFFSETS else lse_row) * N_CTX
     else:
         lse_base = Out
     k_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), K.dtype.element_ty, BUF_DEPTH)
@@ -3088,6 +3107,7 @@ def _attn_fwd_cluster_short_causal_pipeline(
                     IS_CAUSAL,
                     STORE_LSE,
                     ALLOW_PRESCALE_Q,
+                    USE_I64_OFFSETS,
                 )
     else:
         # Cloning eight N=1024 classes raises the unified register allocation
@@ -3132,6 +3152,7 @@ def _attn_fwd_cluster_short_causal_pipeline(
             IS_CAUSAL,
             STORE_LSE,
             ALLOW_PRESCALE_Q,
+            USE_I64_OFFSETS,
         )
 
 
@@ -3336,6 +3357,19 @@ def _validate_cluster_tiles(block_m, block_n):
         raise ValueError(f"cluster attention supports BLOCK_N 32 or 64, got {block_n}")
 
 
+def _needs_i64_offsets(shape, stride, block_rows):
+    """Whether a ``(B, H, N, D)`` tensor needs the cluster kernels' int64 offsets.
+
+    It does when an element offset the kernels form reaches 2**31, counting the masked rows of the last
+    ``block_rows``-row tile, or when one of its strides does not fit in int32.
+    """
+    batch, heads, seq, dim = shape
+    stride_b, stride_h, stride_n, stride_d = stride
+    rows = -(-seq // block_rows) * block_rows
+    max_offset = (batch - 1) * stride_b + (heads - 1) * stride_h + (rows - 1) * stride_n + (dim - 1) * stride_d
+    return max(stride) >= 1 << 31 or max_offset >= 1 << 31
+
+
 def flash_attn_cluster_pipeline(
     q,
     k,
@@ -3353,8 +3387,10 @@ def flash_attn_cluster_pipeline(
     use_short_causal_defaults = (causal and D == 128 and N_CTX <= 1024 and N_CTX % 128 == 0 and "BLOCK_M" not in kw
                                  and "BLOCK_N" not in kw and kw.get("num_warps", 4) == 4
                                  and kw.get("num_stages", 3) == 3)
+    use_short_ragged_defaults = (not causal and q.dtype == torch.bfloat16 and D == 128 and 0 < N_CTX <= 512
+                                 and N_CTX % 256 != 0 and not _return_lse and not kw)
     mfma_m = 32
-    block_m = kw.pop("BLOCK_M", 128 if use_short_causal_defaults else 256)
+    block_m = kw.pop("BLOCK_M", 128 if use_short_causal_defaults or use_short_ragged_defaults else 256)
     block_n = kw.pop(
         "BLOCK_N",
         64 if use_short_causal_defaults and block_m == 128 else _cluster_default_block_n(causal),
@@ -3440,27 +3476,21 @@ def flash_attn_cluster_pipeline(
             "USE_DIRECT_LOAD": False if use_direct_load is None else use_direct_load,
             "num_warps": num_warps,
         })
+    shape = (B, H, N_CTX, D)
+    q_stride, k_stride, v_stride, o_stride = q.stride(), k.stride(), v.stride(), o.stride()
+    if (_needs_i64_offsets(shape, q_stride, block_m) or _needs_i64_offsets(shape, k_stride, block_n)
+            or _needs_i64_offsets(shape, v_stride, block_n) or _needs_i64_offsets(shape, o_stride, block_m)
+            or _return_lse and _needs_i64_offsets((B, H, N_CTX, 1), (H * N_CTX, N_CTX, 1, 0), block_m)):
+        launch_meta["USE_I64_OFFSETS"] = True
     kernel[grid](
         q,
         k,
         v,
         o,
-        q.stride(0),
-        q.stride(1),
-        q.stride(2),
-        q.stride(3),
-        k.stride(0),
-        k.stride(1),
-        k.stride(2),
-        k.stride(3),
-        v.stride(0),
-        v.stride(1),
-        v.stride(2),
-        v.stride(3),
-        o.stride(0),
-        o.stride(1),
-        o.stride(2),
-        o.stride(3),
+        *q_stride,
+        *k_stride,
+        *v_stride,
+        *o_stride,
         B,
         H,
         N_CTX,
