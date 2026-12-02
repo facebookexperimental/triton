@@ -856,12 +856,11 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, opt, capability):
-        # FB Change: TRITON_USE_META_WS selects Meta AutoWS for kernels that
-        # request warp specialization. Its pipeline choices (latencies, loop
-        # schedule, early TMA-store lowering) assume the loop gets partitioned,
-        # so a module with no warp-specialization request compiles exactly as
-        # with the knob off. The modulo / LLM schedulers add partitions inside
-        # the pipeline, so their modules keep the knob as set.
+        # Meta AutoWS pipeline choices assume the loop gets partitioned, so a
+        # module with no warp-specialization request compiles as with the knob
+        # off. The modulo / LLM schedulers add partitions themselves.
+        # The decision is per module: a module that requests warp
+        # specialization still gets Meta-WS choices on its non-WS loops.
         use_meta_ws = knobs.nvidia.use_meta_ws and (nvidia.requests_warp_specialization(mod)
                                                     or knobs.nvidia.use_modulo_schedule is not None
                                                     or knobs.nvidia.use_llm_schedule)
@@ -869,9 +868,8 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def _make_ttgir(mod, metadata, opt, capability, use_meta_ws):
-        # Passes that read TRITON_USE_META_WS directly honor this per-module
-        # decision instead.
-        mod.set_attr("ttg.use_meta_ws", ir.builder(mod.context).get_bool_attr(use_meta_ws))
+        # Read by passes in place of TRITON_USE_META_WS.
+        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
