@@ -59,6 +59,13 @@ self attention:
     runtime arg for the in-kernel tile count, and
     moves the program-id decode out of `_compute_offsets`, which now takes
     `off_z` / `off_h` as arguments.
+  - **Empty tiles skipped** (`SKIP_EMPTY_TILES`). With the regroup on, the
+    workgroups number only the tiles that hold q rows: each one counts every
+    sequence's tiles from `seq_offsets_q` and finds its own by a prefix sum,
+    and the ones past the count, launched last, exit. The grid pads every
+    sequence to the longest, and its empty tiles sit in a regular pattern
+    that leaves some CUs short of work; on the training shapes (Z=1024,
+    q lengths 2..2 x targets) skipping them is up to 17% faster.
 
 The main-loop and last-block bodies, which the source repeated inline, are
 merged into one `_tlx_gfx950_cross_attn_fwd_one_block` taking a `MASKED`
@@ -298,6 +305,17 @@ SEQ_SORT_MAX_Z: tl.constexpr = tl.constexpr(64)
 SEQ_SORT_MIN_PROGRAMS: tl.constexpr = tl.constexpr(512)
 FWD_SORT_BY_KV: tl.constexpr = tl.constexpr(os.environ.get("TLX_HSTU_CROSS_ATTN_SORT_BY_KV", "1") == "1")
 
+# With the XCD regroup on, number only the tiles that hold q rows (module docstring); "0" launches every sequence
+# padded to max_q_len. Each workgroup reads all Z q offsets, so only up to SKIP_EMPTY_MAX_Z sequences.
+SKIP_EMPTY_ENV: str = "TLX_HSTU_CROSS_ATTN_SKIP_EMPTY_TILES"
+SKIP_EMPTY_MAX_Z: int = 2048
+
+
+def _skips_empty_tiles(args) -> bool:
+    """Whether a launch with `args` (config included) numbers only the nonempty tiles. Not where no tile can be
+    empty, one tile per sequence or every sequence at max_q_len: the prologue then costs up to 6% for nothing."""
+    return bool(args["MAY_SKIP_EMPTY_TILES"]) and triton.cdiv(args["MAX_Q_LEN"], args["BLOCK_M"]) > 1
+
 
 @functools.lru_cache(maxsize=None)
 def _num_cus(device_index: int) -> int:
@@ -337,6 +355,25 @@ def _seq_by_kv_rank(rank, Z, seq_offsets):
         ahead = (length_j > length) | ((length_j == length) & (j < idx))
         ranks += ahead.to(tl.int32)
     return tl.sum(tl.where(valid & (ranks == rank), idx, 0), axis=0)
+
+
+@triton.jit
+def _nonempty_tiles(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr):
+    """Per sequence, its BLOCK_M-row q tiles and the tiles of the sequences before it."""
+    idx = tl.arange(0, Z_PAD)
+    valid = idx < Z
+    start = tl.load(seq_offsets_q + idx, mask=valid, other=0)
+    end = tl.load(seq_offsets_q + idx + 1, mask=valid, other=0)
+    tiles = tl.cdiv(end - start, BLOCK_M).to(tl.int32)
+    return tiles, tl.cumsum(tiles, axis=0) - tiles
+
+
+@triton.jit
+def _nonempty_tile(tile, tiles, before, Z_PAD: tl.constexpr):
+    """The sequence of the `tile`-th nonempty tile, and the tile's index within that sequence."""
+    off_z = tl.sum((before + tiles <= tile).to(tl.int32), axis=0)
+    first = tl.sum(tl.where(tl.arange(0, Z_PAD) == off_z, before, 0), axis=0)
+    return off_z, tile - first
 
 
 @triton.jit
@@ -1376,8 +1413,13 @@ def _fwd_smoke_configs() -> List[triton.Config]:
         "AUTOTUNE_MAX_Q_LEN",
         "AUTOTUNE_MAX_SEQ_LEN",
         "num_softmax_heads",
+        "MAY_SKIP_EMPTY_TILES",
     ],
 )
+@triton.heuristics({
+    "SKIP_EMPTY_TILES": _skips_empty_tiles,
+    "Z_PAD": lambda args: next_power_of_2(args["Z"]) if _skips_empty_tiles(args) else 1,
+})
 @triton.jit
 def _tlx_gfx950_cross_attn_fwd(
     alpha,
@@ -1424,22 +1466,37 @@ def _tlx_gfx950_cross_attn_fwd(
     # Lazily rescaled softmax on the distinct-KV double-buffered path; see `_forward_softmax_lazy`.
     LAZY_RESCALE: tl.constexpr,
     RESCALE_THRESHOLD: tl.constexpr,
+    # Whether some tile can be empty, and the regroup is on; then `_skips_empty_tiles` sets the other two: number
+    # only the nonempty tiles, the Z sequences' q offsets read as one Z_PAD-wide vector.
+    MAY_SKIP_EMPTY_TILES: tl.constexpr,
+    SKIP_EMPTY_TILES: tl.constexpr,
+    Z_PAD: tl.constexpr,
 ):
     # 1-D grid so tiles can be regrouped per XCD. The 2-D (m_tile, Z*H) launch
     # this replaces hands consecutive tiles to different XCDs, which scatters
     # workgroups that share K/V across all 8 L2s.
     tpid = tl.program_id(0)
-    num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
-    if Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
-        tpid = remap_xcd(tpid, num_tiles * Z * H, NUM_XCDS)
-    off_h = tpid % H
-    off_nz = tpid // H
-    start_m = (off_nz % num_tiles) * BLOCK_M
-    off_z = off_nz // num_tiles
+    if SKIP_EMPTY_TILES:
+        tiles, before = _nonempty_tiles(seq_offsets_q, Z, BLOCK_M, Z_PAD)
+        num_programs = tl.sum(tiles, axis=0) * H
+        if tpid >= num_programs:
+            return
+        tpid = remap_xcd(tpid, num_programs, NUM_XCDS)
+        off_h = tpid % H
+        off_z, tile = _nonempty_tile(tpid // H, tiles, before, Z_PAD)
+        start_m = tile * BLOCK_M
+    else:
+        num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
+        if Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
+            tpid = remap_xcd(tpid, num_tiles * Z * H, NUM_XCDS)
+        off_h = tpid % H
+        off_nz = tpid // H
+        start_m = (off_nz % num_tiles) * BLOCK_M
+        off_z = off_nz // num_tiles
     if FWD_SORT_BY_KV:
         if Z * H < MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
             if Z <= SEQ_SORT_MAX_Z:
-                if num_tiles * Z * H >= SEQ_SORT_MIN_PROGRAMS:
+                if tl.cdiv(MAX_Q_LEN, BLOCK_M) * Z * H >= SEQ_SORT_MIN_PROGRAMS:
                     off_z = _seq_by_kv_rank(off_z, Z, seq_offsets)
     (
         off_h_kv,
@@ -1593,8 +1650,15 @@ def tlx_gfx950_cross_attn_fwd(
         M = torch.empty(0, device=q.device, dtype=torch.float32)
         return out, M
 
-    grid = lambda meta: (  # noqa E731
-        triton.cdiv(max_q_len, meta["BLOCK_M"]) * Z * H, )
+    may_skip_empty = (os.environ.get(SKIP_EMPTY_ENV, "1") == "1" and Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS
+                      and Z <= SKIP_EMPTY_MAX_Z and total_seq_len_q < Z * max_q_len)
+
+    def grid(meta):
+        tiles = triton.cdiv(max_q_len, meta["BLOCK_M"]) * Z
+        if _skips_empty_tiles(meta):
+            # A sequence of n q rows has at most n // BLOCK_M + 1 nonempty tiles.
+            tiles = min(tiles, total_seq_len_q // meta["BLOCK_M"] + Z)
+        return (tiles * H, )
 
     # Create M tensor for softmax heads if needed
     if num_softmax_heads > 0:
@@ -1649,6 +1713,7 @@ def tlx_gfx950_cross_attn_fwd(
         # so it keeps the exact rescale.
         LAZY_RESCALE=q.dtype == torch.bfloat16 and not shared_kv and not causal,
         RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
+        MAY_SKIP_EMPTY_TILES=may_skip_empty,
     )
     return out, M
 

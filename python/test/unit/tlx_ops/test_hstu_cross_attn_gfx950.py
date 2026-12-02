@@ -153,6 +153,43 @@ def test_hstu_cross_attn_gqa(heads_kv):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("batch,heads,num_softmax_heads", [(96, 1, 1), (40, 2, 0)])
+def test_hstu_cross_attn_skip_empty_tiles(batch, heads, num_softmax_heads, monkeypatch):
+    # At least 64 (sequence, head) pairs take the XCD regroup, and q lengths from 0 to 200 rows leave most of the
+    # four 64-row tiles per sequence empty: only the nonempty ones are launched, with the padded grid's output.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    monkeypatch.setenv(gfx950.STREAM_K_ENV, "0")
+    gen = torch.Generator().manual_seed(1061)
+    lengths_q = torch.randint(0, 201, (batch, ), generator=gen)
+    lengths_q[:2] = torch.tensor([200, 0])
+    lengths_kv = torch.randint(1, 301, (batch, ), generator=gen)
+    torch.manual_seed(1061)
+    _run(lengths_kv.tolist(), lengths_q.tolist(), heads=heads, num_softmax_heads=num_softmax_heads,
+         dtype=torch.bfloat16, shared_kv=True)
+
+    jit = gfx950._tlx_gfx950_cross_attn_fwd.smoke.fn.fn
+    original_run = jit.run
+    launches = []
+
+    def observe(*args, **kwargs):
+        launches.append((kwargs["SKIP_EMPTY_TILES"], kwargs["grid"](kwargs)))
+        return original_run(*args, **kwargs)
+
+    _observe_kernel_run(monkeypatch, jit, observe)
+    a = _inference_inputs(lengths_kv.tolist(), lengths_q.tolist(), heads=heads)
+    a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+    outs = []
+    for skip in ("0", "1"):
+        monkeypatch.setenv(gfx950.SKIP_EMPTY_ENV, skip)
+        outs.append(hstu_cross_attn(**a, shared_kv=True, space="smoke"))
+    assert torch.equal(outs[0], outs[1])
+    assert [skip for skip, _ in launches] == [False, True]
+    assert launches[1][1][0] < launches[0][1][0] == 4 * batch * heads
+
+
+@requires_gfx950
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("num_softmax_heads", [0, 2])
 @pytest.mark.parametrize(
