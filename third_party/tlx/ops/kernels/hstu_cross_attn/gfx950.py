@@ -1751,6 +1751,9 @@ def tlx_gfx950_cross_attn_fwd(
         LAZY_RESCALE=q.dtype == torch.bfloat16 and not causal,
         RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
         MAY_SKIP_EMPTY_TILES=may_skip_empty,
+        # Shared K/V runs three workgroups per CU, where packed fp32 ops stall behind the other waves' MFMAs: the
+        # unpacked forms are twice the instructions and still 1-3% faster on the training shapes.
+        disable_packed_fp32_ops=shared_kv,
     )
     return out, M
 
