@@ -3,10 +3,10 @@
 import pytest
 import torch
 import triton
-from triton._internal_testing import is_hip_gfx1250
+from triton._internal_testing import is_hip_cdna5
 from triton.tlx.ops import InvalidInput, Space, BitwiseInvarianceSpec, UnsupportedBackward, UnsupportedOp, paged_prefill, paged_attention_prefill
 
-pytestmark = pytest.mark.skipif(not is_hip_gfx1250(), reason="Requires gfx1250")
+pytestmark = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires gfx1250")
 
 
 def _pack_cache(k, v):
@@ -19,6 +19,39 @@ def _pack_cache(k, v):
 def _packed_call(q, k, v, out, cu_q, used_k, table, max_q, max_k, window, shuffled):
     return paged_attention_prefill(q, k, v, out, cu_q, max_q, used_k, max_k, 0.125, True, (window - 1, 0) if window else
                                    (-1, -1), table, 0, None, None, None, shuffled_kv_cache=shuffled)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_paged_prefill_int32_context_boundary(shuffled):
+    # Repeated physical pages make the logical int32 limit cheap to exercise:
+    # 128 MiB of page IDs, one physical KV page, and only a 2048-key window.
+    max_k = 2**31 - 1
+    q = torch.ones((769, 16, 64), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros((1, 64, 2, 64), device=q.device, dtype=q.dtype)
+    v = torch.arange(64, device=q.device, dtype=q.dtype)[None, :, None, None].expand_as(k).contiguous()
+    table = torch.zeros((1, triton.cdiv(max_k, 64)), device=q.device, dtype=torch.int32)
+    cu = torch.tensor([0, 1], device=q.device, dtype=torch.int32)
+    used = torch.tensor([max_k], device=q.device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    for sq, sk, recover in ((1, max_k - 63, False), (9, max_k, False), (769, max_k, False), (1, max_k, True)):
+        cu[1] = sq
+        used[0] = sk
+        # Extreme equal logits force online recovery, including a partial
+        # query tile whose second replay chunk has no valid rows.
+        q.fill_(2.0**50 if recover else 1)
+        k.fill_(-(2.0**50) if recover else 0)
+        kp, vp = _pack_cache(k, v) if shuffled else (k, v)
+        out.fill_(float("nan"))
+        _packed_call(q, kp, vp, out, cu, used, table, q.shape[0], max_k, 2048, shuffled)
+        # Any 2048 consecutive keys contain 32 complete repeats of 0..63.
+        torch.testing.assert_close(out[:sq], torch.full_like(out[:sq], 31.5), atol=0, rtol=0)
+        assert torch.isnan(out[sq:]).all()
+        if not shuffled:
+            actual = paged_prefill(q[:sq][None], k, v, table, kv_length=sk, window=2048)
+            torch.testing.assert_close(actual, torch.full_like(actual, 31.5), atol=0, rtol=0)
+    if not shuffled:
+        with pytest.raises(InvalidInput):
+            paged_prefill(q[None], k, v, table, kv_length=2**31, window=2048)
 
 
 @pytest.mark.parametrize("shuffled", [False, True])
@@ -505,7 +538,7 @@ def test_paged_prefill_uses_tensor_device():
     if torch.cuda.device_count() < 2:
         pytest.skip("Requires two gfx1250 GPUs")
     with torch.cuda.device(1):
-        if not is_hip_gfx1250():
+        if not is_hip_cdna5():
             pytest.skip("Requires gfx1250 on device 1")
         q, k, v, table, _ = _inputs(1, 65, 65)
     with torch.cuda.device(0):

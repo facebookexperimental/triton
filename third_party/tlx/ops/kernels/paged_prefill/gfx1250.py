@@ -12,7 +12,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from ..._catalog import InvalidInput
-from .gfx1250_wmma import _scale_online
+from .gfx1250_wmma import _absolute_rows, _scale_online
 
 
 @triton.jit
@@ -39,9 +39,9 @@ def _consume(
         scores = _scale_online(scores)
     if MASK:
         keys = key_start + tl.arange(0, 64)
-        valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
+        valid = (keys[None, :] <= _absolute_rows(rows, SQ, SK)[:, None]) & (keys[None, :] < SK)
         if WINDOW:
-            valid &= keys[None, :] > rows[:, None] + SK - SQ - WINDOW
+            valid &= keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW
         scores = tl.where(valid, scores, -float("inf"))
     if SK % 64:
         # Zero masked values too: an unwritten final-page slot may hold NaN,
@@ -89,9 +89,9 @@ def _scores(
         partial = not full
     if partial:
         keys = page * 64 + tl.arange(0, 64)
-        valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
+        valid = (keys[None, :] <= _absolute_rows(rows, SQ, SK)[:, None]) & (keys[None, :] < SK)
         if WINDOW:
-            valid &= keys[None, :] > rows[:, None] + SK - SQ - WINDOW
+            valid &= keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW
         scores = tl.where(valid, scores, -float("inf"))
     return scores
 
@@ -176,8 +176,11 @@ def _pass(
         block = tl.cdiv(SQ * GROUP, BM) - 1 - block
     head = tl.program_id(1) * GROUP
     kv_head = head // 8
-    row_ids = block * BM + tl.arange(0, BM)
-    rows = row_ids // GROUP
+    # Scalar bounds need headroom for the cached prefix and ceil division.
+    # Power-of-two query tiles keep even their padded rows within int32.
+    row_start = block.to(tl.int64) * (BM // GROUP)
+    row_ids = tl.arange(0, BM)
+    rows = (row_start + row_ids // GROUP).to(tl.int32)
     heads = head + row_ids % GROUP
     dims = tl.arange(0, 64)
     offsets = ((batch.to(tl.int64) * SQ + rows[:, None]) * (KH * 8) + heads[:, None]) * 64 + dims[None, :]
@@ -190,12 +193,12 @@ def _pass(
     else:
         kb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE else 1)
     vb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE else 1)
-    first_q = block * (BM // GROUP) + SK - SQ
+    first_q = row_start + (SK - SQ)
     last_q = tl.minimum(first_q + BM // GROUP, SK)
     first_page = 0
     if WINDOW:
-        first_page = tl.maximum(0, (first_q - WINDOW + 1) // 64)
-    end_page = tl.cdiv(last_q, 64)
+        first_page = tl.maximum(0, (first_q - WINDOW + 1) // 64).to(tl.int32)
+    end_page = tl.cdiv(last_q, 64).to(tl.int32)
     maximum = tl.full([BM], -float("inf"), tl.float32)
     if FIXED:
         denom = tl.zeros([BM, 4], tl.float32)
@@ -207,9 +210,9 @@ def _pass(
     else:
         use_deep: tl.constexpr = False
     if use_deep:
-        phys0 = tl.load(Tables + batch * TABLE_STRIDE + first_page)
-        phys1 = tl.load(Tables + batch * TABLE_STRIDE + first_page + 1)
-        phys2 = tl.load(Tables + batch * TABLE_STRIDE + first_page + 2)
+        phys0 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page)
+        phys1 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 1)
+        phys2 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 2)
         _put_k_id(kd, kb, 0, phys0)
         _put_k_id(kd, kb, 1, phys1)
         _put_v_id(vd, vb, 0, phys0)
@@ -234,7 +237,7 @@ def _pass(
         k = _get_k(kb, 1, 3)
         slot = 0
         for page in range(first_page, end_page - 3):
-            next_phys = tl.load(Tables + batch * TABLE_STRIDE + page + 3)
+            next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page + 3)
             next_scores = _scores(q, k, rows, page + 1, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK)
             v = _get_v(vb, slot, 2)
             _put_k_id(kd, kb, 1 - slot, next_phys)
@@ -283,12 +286,12 @@ def _pass(
             v = tl.where(((end_page - 1) * 64 + tl.arange(0, 64))[:, None] < SK, v, 0.0)
         acc = tl.dot(p, v, acc)
     elif PIPE:
-        phys = tl.load(Tables + batch * TABLE_STRIDE + first_page)
+        phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page)
         tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, 0), [phys * 64, 0], clamp_bounds=True)
         tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, 0), [phys * 64, 0], clamp_bounds=True)
         for page in range(first_page, end_page):
             slot = (page - first_page) % 2
-            next_phys = tl.load(Tables + batch * TABLE_STRIDE + page + 1, page + 1 < end_page, 0)
+            next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page + 1, page + 1 < end_page, 0)
             tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, 1 - slot), [next_phys * 64, 0], clamp_bounds=True)
             tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, 1 - slot), [next_phys * 64, 0], clamp_bounds=True)
             tlx.async_amd_descriptor_wait(2)
@@ -351,7 +354,7 @@ def _pass(
         tlx.async_amd_descriptor_wait(0)
     else:
         for page in range(first_page, end_page):
-            phys = tl.load(Tables + batch * TABLE_STRIDE + page)
+            phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page)
             tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, 0), [phys * 64, 0], clamp_bounds=True)
             tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, 0), [phys * 64, 0], clamp_bounds=True)
             tlx.async_amd_descriptor_wait(0)
@@ -583,7 +586,7 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
     if k.data_ptr() % 16 or v.data_ptr() % 16:
         raise InvalidInput("K/V bases must be 16-byte aligned for TDM")
     sk = q.shape[1] if kv_length is None else kv_length
-    if (type(sk) is not int or sk < q.shape[1] or type(window) is not int or window not in (0, 2048)
+    if (type(sk) is not int or not q.shape[1] <= sk < 2**31 or type(window) is not int or window not in (0, 2048)
             or tables.shape[0] != q.shape[0] or tables.shape[1] < triton.cdiv(sk, 64)):
         raise InvalidInput("Invalid KV length, window or page table shape")
     if tables.dtype != torch.int32:

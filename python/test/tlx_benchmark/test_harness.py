@@ -990,6 +990,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.flash_attn_varlen._shapes": {
             "gfx950": ("gfx950_1", ),
             "sm90": ("sm90_all", ),
+            "sm100": ("sm100_1", ),
         },
         "triton.tlx.ops.kernels.hstu_attn._shapes": {
             "sm100": ("sm100_1", ),
@@ -1028,7 +1029,10 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
         },
-        "triton.tlx.ops.kernels.router_gemm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.router_gemm._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
     }
@@ -1044,7 +1048,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
     assert mm.suite("gfx942_2").includes == ("gfx950_2", )
     assert mm.resolved_shapes("gfx942_2") == mm.resolved_shapes("gfx950_2")
     assert mm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2")
-    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4")
+    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4",
+                                               "gfx950_5")
 
     addmm = importlib.import_module("triton.tlx.ops.kernels.addmm._shapes").FOCUS
     assert addmm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2", "gfx942_3", "gfx942_4")

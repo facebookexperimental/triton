@@ -54,6 +54,13 @@ def _scale_online(scores):
 
 
 @triton.jit
+def _absolute_rows(rows, SQ, SK):
+    # Padding is never stored. Clamp only those rows before adding a prefix
+    # near INT32_MAX, keeping the causal/window masks in 32-bit registers.
+    return tl.minimum(rows, SQ - 1) + (SK - SQ)
+
+
+@triton.jit
 def _mask_v(v, key_start, SK):
     # An inferred tail-mask layout can propagate back to V loads and add
     # LDS conversions. Keep four-wave masking in the dot-operand layout.
@@ -90,9 +97,9 @@ def _consume(
         scores = _scale_online(scores)
     if MASK:
         keys = key_start + tl.arange(0, 64)
-        valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
+        valid = (keys[None, :] <= _absolute_rows(rows, SQ, SK)[:, None]) & (keys[None, :] < SK)
         if WINDOW:
-            valid &= keys[None, :] > rows[:, None] + SK - SQ - WINDOW
+            valid &= keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW
         scores = tl.where(valid, scores, -float("inf"))
     if SK % 64:
         # Zero masked values too: an unwritten final-page slot may hold NaN,
@@ -139,9 +146,9 @@ def _scores(
         partial = not full
     if partial:
         keys = page * 64 + tl.arange(0, 64)
-        valid = (keys[None, :] <= rows[:, None] + SK - SQ) & (keys[None, :] < SK)
+        valid = (keys[None, :] <= _absolute_rows(rows, SQ, SK)[:, None]) & (keys[None, :] < SK)
         if WINDOW:
-            valid &= keys[None, :] > rows[:, None] + SK - SQ - WINDOW
+            valid &= keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW
         scores = tl.where(valid, scores, -float("inf"))
     return scores
 
@@ -253,15 +260,18 @@ def _pass(
 ):
     batch = tl.program_id(2)
     blocks = tl.num_programs(0) if PACKED else tl.cdiv(SQ * GROUP, BM * FACTOR)
-    linear = tl.program_id(0) + blocks * tl.program_id(1)
-    block = linear // (KH * 8 // GROUP)
+    linear = tl.program_id(0).to(tl.int64) + tl.program_id(1).to(tl.int64) * blocks
+    block = (linear // (KH * 8 // GROUP)).to(tl.int32)
     if REVERSE:
         block = blocks - 1 - block
     block = block * FACTOR + CHUNK
-    head = (linear % (KH * 8 // GROUP)) * GROUP
+    head = ((linear % (KH * 8 // GROUP)) * GROUP).to(tl.int32)
     kv_head = head // 8
-    row_ids = block * BM + tl.arange(0, BM)
-    rows = row_ids // GROUP
+    # Scalar bounds need headroom for the cached prefix and ceil division.
+    # Power-of-two query tiles keep even their padded rows within int32.
+    row_start = block.to(tl.int64) * (BM // GROUP)
+    row_ids = tl.arange(0, BM)
+    rows = (row_start + row_ids // GROUP).to(tl.int32)
     heads = head + row_ids % GROUP
     dims = tl.arange(0, 64)
     q_start = Q_START.to(tl.int64) if PACKED else batch.to(tl.int64) * SQ
@@ -273,7 +283,8 @@ def _pass(
         [BM // GROUP, GROUP * 64],
     )
     qb = tlx.local_alloc((BM // GROUP, GROUP * 64), tl.bfloat16, 1)
-    tlx.async_amd_descriptor_load(qd, tlx.local_view(qb, 0), [block * (BM // GROUP), 0], clamp_bounds=True)
+    q_row = tl.minimum(row_start, SQ).to(tl.int32)
+    tlx.async_amd_descriptor_load(qd, tlx.local_view(qb, 0), [q_row, 0], clamp_bounds=True)
     if SHUFFLED:
         # K [P,H,D/8,64,8], V [P,H,64/8,D,8]: each physical
         # head occupies 4096 contiguous BF16 elements, read without a gather.
@@ -292,12 +303,12 @@ def _pass(
             kb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE or FIXED else 1)
         vb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE else 1)
         PAGE_ROWS: tl.constexpr = 64
-    first_q = block * (BM // GROUP) + SK - SQ
+    first_q = row_start + (SK - SQ)
     last_q = tl.minimum(first_q + BM // GROUP, SK)
     first_page = 0
     if WINDOW:
-        first_page = tl.maximum(0, (first_q - WINDOW + 1) // 64)
-    end_page = tl.cdiv(last_q, 64)
+        first_page = tl.maximum(0, (first_q - WINDOW + 1) // 64).to(tl.int32)
+    end_page = tl.cdiv(last_q, 64).to(tl.int32)
     maximum = tl.full([BM], 0.0 if FIXED else -float("inf"), tl.float32)
     if FIXED and DEEP:
         use_deep = end_page - first_page >= (4 if WINDOW else 3)
@@ -307,12 +318,12 @@ def _pass(
         # Sample both ends of the visible range. A fixed center avoids online
         # rescaling in the main loop while keeping ordinary large logits away
         # from the replay threshold. Unseen extremes still use stable replay.
-        reference_page = tl.maximum(first_page, (first_q + 1) // 64 - 1)
+        reference_page = tl.maximum(first_page, (first_q + 1) // 64 - 1).to(tl.int32)
         reference_first = first_page
         if WINDOW:
-            reference_first = tl.minimum(reference_page, tl.cdiv(tl.maximum(0, last_q - WINDOW), 64))
-        _put_k_id(kd, kb, 0, tl.load(Tables + batch * TABLE_STRIDE + reference_first), PAGE_ROWS)
-        _put_k_id(kd, kb, 1, tl.load(Tables + batch * TABLE_STRIDE + reference_page), PAGE_ROWS)
+            reference_first = tl.minimum(reference_page, tl.cdiv(tl.maximum(0, last_q - WINDOW), 64)).to(tl.int32)
+        _put_k_id(kd, kb, 0, tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + reference_first), PAGE_ROWS)
+        _put_k_id(kd, kb, 1, tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + reference_page), PAGE_ROWS)
         tlx.async_amd_descriptor_wait(2)
         q = tlx.local_load(tlx.local_reshape(tlx.local_view(qb, 0), [BM, 64]))
         k_first = _get_k(kb, 0, 1, SHUFFLED)
@@ -334,9 +345,9 @@ def _pass(
         denom = tl.zeros([BM], tl.float32)
     acc = tl.zeros([BM, 64], tl.float32)
     if use_deep:
-        phys0 = tl.load(Tables + batch * TABLE_STRIDE + first_page)
-        phys1 = tl.load(Tables + batch * TABLE_STRIDE + first_page + 1)
-        phys2 = tl.load(Tables + batch * TABLE_STRIDE + first_page + 2)
+        phys0 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page)
+        phys1 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 1)
+        phys2 = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 2)
         _put_k_id(kd, kb, 0, phys0, PAGE_ROWS)
         _put_k_id(kd, kb, 1, phys1, PAGE_ROWS)
         _put_v_id(vd, vb, 0, phys0, PAGE_ROWS)
@@ -349,7 +360,8 @@ def _pass(
             first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * (0.125 * 1.4426950408889634)
             if WINDOW:
                 keys = first_page * 64 + tl.arange(0, 64)
-                first_scores = tl.where(keys[None, :] > rows[:, None] + SK - SQ - WINDOW, first_scores, -float("inf"))
+                first_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW, first_scores,
+                                        -float("inf"))
         else:
             first_scores = _scores(q, k, rows, first_page, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK)
         if SAMPLED:
@@ -360,8 +372,8 @@ def _pass(
                 reference_page = first_page + 1
                 reference_k = _get_k(kb, 1, 1, SHUFFLED)
             else:
-                reference_page = tl.maximum(first_page, (first_q + 1) // 64 - 1)
-                _put_k_id(kd, kb, 0, tl.load(Tables + batch * TABLE_STRIDE + reference_page), PAGE_ROWS)
+                reference_page = tl.maximum(first_page, (first_q + 1) // 64 - 1).to(tl.int32)
+                _put_k_id(kd, kb, 0, tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + reference_page), PAGE_ROWS)
                 reference_k = _get_k(kb, 0, 0, SHUFFLED)
             if BM // GROUP <= 64:
                 reference_scores = _dot(q, reference_k, tl.zeros((BM, 64), tl.float32)) * (0.125 * 1.4426950408889634)
@@ -370,8 +382,8 @@ def _pass(
                                            True)
             if WINDOW:
                 keys = reference_page * 64 + tl.arange(0, 64)
-                reference_scores = tl.where(keys[None, :] > rows[:, None] + SK - SQ - WINDOW, reference_scores,
-                                            -float("inf"))
+                reference_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW,
+                                            reference_scores, -float("inf"))
                 next_scores = reference_scores
             maximum = tl.maximum(first_max, tl.max(reference_scores, 1))
             maximum = tl.where(maximum == -float("inf"), 0.0, maximum)
@@ -388,12 +400,13 @@ def _pass(
             # Peel the second possible lower-edge page. The steady loop
             # then has no masks or per-iteration visibility branches, even
             # when runtime lengths place a query tile across a page boundary.
-            next_phys = tl.load(Tables + batch * TABLE_STRIDE + first_page + 3)
+            next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 3)
             if not SAMPLED:
                 if BM // GROUP <= 64:
                     next_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32)) * (0.125 * 1.4426950408889634)
                     keys = (first_page + 1) * 64 + tl.arange(0, 64)
-                    next_scores = tl.where(keys[None, :] > rows[:, None] + SK - SQ - WINDOW, next_scores, -float("inf"))
+                    next_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW, next_scores,
+                                           -float("inf"))
                 else:
                     next_scores = _scores(q, k, rows, first_page + 1, first_q, last_q, SQ, SK, WINDOW, BM, True)
             v = _get_v(vb, 0, 2, SHUFFLED)
@@ -407,7 +420,7 @@ def _pass(
             slot = 1
             body_begin += 1
         for page in range(body_begin, end_page - 3):
-            next_phys = tl.load(Tables + batch * TABLE_STRIDE + page + 3)
+            next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page + 3)
             # With <=64 distinct query positions, every key in this
             # prologue-excluded iteration is strictly before the earliest query.
             # At most two pages intersect the left window boundary, even
@@ -482,7 +495,7 @@ def _pass(
         denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom)
         acc = _dot(p, v, acc)
     elif PIPE:
-        phys = tl.load(Tables + batch * TABLE_STRIDE + first_page)
+        phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page)
         tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, 0), [phys * PAGE_ROWS, 0], clamp_bounds=False)
         tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, 0), [phys * PAGE_ROWS, 0], clamp_bounds=False)
         tlx.async_amd_descriptor_wait(2)
@@ -490,7 +503,7 @@ def _pass(
         tlx.workgroup_barrier()
         for page in range(first_page, end_page):
             slot = (page - first_page) % 2
-            next_phys = tl.load(Tables + batch * TABLE_STRIDE + page + 1, page + 1 < end_page, 0)
+            next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page + 1, page + 1 < end_page, 0)
             tlx.async_amd_descriptor_load(
                 kd,
                 tlx.local_view(kb, 1 - slot),
@@ -566,7 +579,7 @@ def _pass(
         q = tlx.local_load(tlx.local_reshape(tlx.local_view(qb, 0), [BM, 64]))
         tlx.workgroup_barrier()
         for page in range(first_page, end_page):
-            phys = tl.load(Tables + batch * TABLE_STRIDE + page)
+            phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + page)
             tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, 0), [phys * PAGE_ROWS, 0], clamp_bounds=False)
             tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, 0), [phys * PAGE_ROWS, 0], clamp_bounds=False)
             tlx.async_amd_descriptor_wait(0)
@@ -707,16 +720,17 @@ def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE
     batch = tl.program_id(2)
     q_start = tl.load(CuQ + batch)
     sq = tl.load(CuQ + batch + 1) - q_start
-    linear = tl.program_id(0) + tl.num_programs(0) * tl.program_id(1)
-    block = tl.num_programs(0) - 1 - linear // KH
+    linear = tl.program_id(0).to(tl.int64) + tl.num_programs(0).to(tl.int64) * tl.program_id(1)
+    block = (tl.num_programs(0) - 1 - linear // KH).to(tl.int32)
     if block * (BM // 8) < sq:
         sk = tl.load(UsedK + batch).to(tl.int32)
         retry = _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM, 8, True, 8, True, True, True,
                       True, Q_START=q_start, PACKED=True, SHUFFLED=SHUFFLED)
         if retry:
             for chunk in tl.range(2, loop_unroll_factor=1):
-                _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM // 2, 8, True, 8, True, True,
-                      False, False, 2, chunk, q_start, True, SHUFFLED)
+                if block * (BM // 8) + chunk * (BM // 16) < sq:
+                    _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM // 2, 8, True, 8, True,
+                          True, False, False, 2, chunk, q_start, True, SHUFFLED)
 
 
 def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None):

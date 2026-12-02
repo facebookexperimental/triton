@@ -250,8 +250,8 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0, space=None):
     IDs and finite cache contents for every token through ``kv_length``;
     unused slots in the final page are ignored. All sequences share lengths.
 
-    ``kv_length`` defaults to SQ and may include a cached prefix; causal
-    alignment is bottom-right. ``window=0`` is global, and ``window=2048``
+    ``kv_length`` defaults to SQ, must fit int32, and may include a cached
+    prefix; causal alignment is bottom-right. ``window=0`` is global, and ``window=2048``
     includes self plus the preceding 2047 tokens. Scale is fixed to 1/sqrt(64).
     Returns BF16 Q-shaped output; neither appends KV nor returns LSE.
 
