@@ -354,3 +354,109 @@ def test_mm_mxfp6_gfx950_native_ones(K):
     out = mm_mxfp6(a, scales_a, b, scales_b, space="heuristic")
     assert out.dtype == torch.bfloat16
     torch.testing.assert_close(out.float(), torch.full((M, N), float(K), device=device))
+
+
+def test_mm_mxfp6_mn_major_scale_shapes():
+    from triton.tlx.ops import _check_mm_mxfp6_scales
+
+    M, N, K = 256, 512, 1024
+    natural_a, natural_b = torch.empty((M, K // 32)), torch.empty((N, K // 32))
+    _check_mm_mxfp6_scales(natural_a.T, natural_b.T, M=M, N=N, K=K, sf_layout="mn_major")
+    with pytest.raises(ValueError, match="mn_major scales must have exact shapes"):
+        _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="mn_major")
+    with pytest.raises(ValueError, match="sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'"):
+        _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="bogus")
+
+
+def _random_operands(M, N, K):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = _pack_fp6_dense(torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator))
+    b = _pack_fp6_dense(torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator))
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    return a, sa.view(torch.float8_e8m0fnu), b, sb.view(torch.float8_e8m0fnu)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,split_k", [
+    # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
+    (4096, 4096, 384, 1),
+    (4096, 2048, 1280, 2),
+    (4096, 2048, 1664, 4),
+    # Unfused split-K.
+    (4096, 2048, 2048, 8),
+    # Stream-K.
+    (2048, 4096, 8192, 1),
+    # 256x128 and native kernels read transposed (natural) scales.
+    (256, 128, 896, 2),
+    (128, 256, 640, 4),
+])
+def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space="heuristic", split_k=split_k)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), out=out, sf_layout="mn_major", space="heuristic",
+                      split_k=split_k)
+    assert result is out
+    assert torch.equal(result, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,grid", [(512, 768, 2048, 5), (512, 512, 1024, 8)])
+def test_mm_mxfp6_gfx950_stream_k_mn_major_matches_natural(M, N, K, grid):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _launch_stream_k
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, sa, b, sb, natural, "e2m3", "e3m2", grid)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, sa.T.contiguous(), b, sb.T.contiguous(), out, "e2m3", "e3m2", grid, mn_major=True)
+    assert torch.equal(out, natural)
+
+
+def _compile_interwave_256(M, N, K, mn_major):
+    from triton import knobs
+    from triton.runtime.jit import MockTensor
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _gemm_mxfp6_interwave
+
+    a, b = MockTensor(torch.uint8, (M, K)), MockTensor(torch.uint8, (N, K))
+    c = MockTensor(torch.bfloat16, (M, N))
+    sa = MockTensor(torch.uint8, (K // 32, M) if mn_major else (M, K // 32))
+    sb = MockTensor(torch.uint8, (K // 32, N) if mn_major else (N, K // 32))
+    with knobs.runtime.scope():
+        knobs.runtime.override_arch = "gfx950"
+        return _gemm_mxfp6_interwave.warmup(a, b, c, c, c, sa, sb, M, N, K, K // 128, 1, False, 4, "e2m3", "e3m2",
+                                            mn_major, grid=(M // 256 * (N // 256), ), num_warps=8, num_stages=1,
+                                            matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
+                                            reverse_local_assignment=True,
+                                            llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mn_major_scale_codegen(fresh_triton_cache):
+    import re
+
+    def count(pattern, amdgcn):
+        return len(re.findall(pattern, amdgcn, re.MULTILINE))
+
+    natural = _compile_interwave_256(8192, 8192, 8192, False).asm["amdgcn"]
+    compiled = _compile_interwave_256(8192, 8192, 8192, True)
+    amdgcn = compiled.asm["amdgcn"]
+    # Natural scales are read one byte per lane per instruction and packed for the MFMA.
+    assert count(r"^\s*ds_read_u8\b", natural) == 60
+    assert count(r"^\s*ds_read_b64_tr_b8\b", natural) == 0
+    # mn_major reads each scale pair with transposing loads (A twice, B once) in
+    # the prologue, the loop and the odd-tile tail. Each 4-byte register already
+    # holds one MFMA's scales, so no byte packing is left, and splitting the
+    # pair into per-tile pieces adds no LDS writes or permutes.
+    assert count(r"^\s*ds_read_b64_tr_b8\b", amdgcn) == 9
+    assert "ds_read_u8" not in amdgcn
+    assert "v_perm_b32" not in amdgcn
+    assert "ds_bpermute" not in amdgcn
+    assert count(r"^\s*ds_write", amdgcn) == count(r"^\s*ds_write", natural)
+    assert count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", amdgcn) == count(
+        r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", natural)
+    assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
+    assert ".vgpr_spill_count: 0" in amdgcn

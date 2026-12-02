@@ -7,7 +7,10 @@ logical values in multiples of 16). Shapes with M a multiple of 256,
 N a multiple of 128 and at least two K tiles per split use the
 LDS-pipelined interwave kernels (256x256 or 256x128 tiles); other shapes use the register-staged native kernel,
 whose launch config ``space`` selects ("heuristic" single config,
-"full" autotuned). Only the "natural" scale layout is supported.
+"full" autotuned). Scales are "natural" ([rows, K // 32]) or "mn_major"
+([K // 32, rows]). The 256x256 interwave and Stream-K kernels read
+mn_major scales with transposing LDS reads; the other kernels read
+natural scales, so mn_major scales are transposed for them first.
 
 Registered in ``tlx.ops`` for gfx950: the native scaled-MFMA path
 produces correct numerics for K=128 tiles, so MI350 callers dispatch
@@ -177,6 +180,44 @@ _SCALE_B = tlx.layout(
     shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, )),
     stride=((4, 8, 16, 32, 1, 2, 64, 128, 0), (256, )),
 )
+# mn_major scale pair buffers keep each group's 256 rows contiguous in LDS, so
+# eight consecutive rows of one group form the aligned 8-byte chunk a
+# ds_read_b64_tr_b8 lane reads. For (row, group), with row = 128 * half + r:
+#   offset = 1024 * half + 128 * group + (r ^ 16 * (group >> 2) ^ 32 * half)
+# The XOR terms give the 32 lanes of each half-wave distinct 8-byte bank slots.
+# A reads one half per instruction, so its buffer drops the half term and each
+# half stays a plain 1 KiB slice; B reads both halves in one instruction.
+_SCALE_A_MN_LDS = tlx.shared_linear_layout_encoding(
+    offset_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 1], [0, 2], [16, 4], [128, 0]],
+    block_bases=[],
+    alignment=16,
+)
+_SCALE_B_MN_LDS = tlx.shared_linear_layout_encoding(
+    offset_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 1], [0, 2], [16, 4], [160, 0]],
+    block_bases=[],
+    alignment=16,
+)
+# Each lane copies 4 consecutive rows of one group to its dword of those images.
+_COPY_SCALE_A_MN = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
+    stride=((32, 64, 128, 256, 512, 1, 2, 132, 1024), (8, 16)),
+)
+_COPY_SCALE_B_MN = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
+    stride=((32, 64, 128, 256, 512, 1, 2, 132, 1280), (8, 16)),
+)
+# One (128, 8) A half or the whole (256, 8) B pair in registers: _SCALE_A or
+# _SCALE_B plus register bits for the tile (group 4) and, for B, the half
+# (row 128), so one transposing read returns 8 bytes per lane and each
+# (half, tile) piece is a register subset.
+_SCALE_A_HALF = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+    stride=((8, 16, 32, 64, 1, 2, 0, 0, 128), (256, 512, 4)),
+)
+_SCALE_B_PAIR = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+    stride=((8, 16, 32, 64, 1, 2, 128, 256, 0), (512, 4, 1024)),
+)
 _STORE = tlx.layout(
     shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
     stride=((8, 16, 32, 64, 128, 256, 512, 1024, 2048), (1, 2, 4, 4096, 8192)),
@@ -312,35 +353,95 @@ def _scales(buf, half: tl.constexpr, tile: tl.constexpr = 0):
 
 
 @triton.jit
+def _scale_off_mn(ROWS: tl.constexpr, copy_layout: tl.constexpr):
+    """``_scale_off`` for mn_major scales with ``ROWS`` rows per group (``ROWS`` >= 256)."""
+    off = tlx.require_layout(tl.arange(0, 256)[:, None] + tl.arange(0, 8)[None, :] * ROWS, copy_layout)
+    return off, off < 4 * ROWS
+
+
+@triton.jit
+def _scale_pair_b(buf, MN_MAJOR: tl.constexpr):
+    """All four (128, 4) B scales of an mn_major pair buffer, or Nones for natural scales.
+
+    Returns (left, tile 0), (right, tile 0), (left, tile 1), (right, tile 1).
+    """
+    if MN_MAJOR:
+        pair = tlx.local_load(buf, layout=_SCALE_B_PAIR, relaxed=True)
+        # [row, group, tile, half]
+        pieces = tl.permute(tl.reshape(pair, (2, 128, 2, 4)), (1, 3, 2, 0))
+        half0, half1 = tl.split(pieces)
+        h0t0, h0t1 = tl.split(half0)
+        h1t0, h1t1 = tl.split(half1)
+        return (tlx.require_layout(h0t0, _SCALE_B), tlx.require_layout(h1t0, _SCALE_B),
+                tlx.require_layout(h0t1, _SCALE_B), tlx.require_layout(h1t1, _SCALE_B))
+    else:
+        return None, None, None, None
+
+
+@triton.jit
+def _scale_half(buf, half: tl.constexpr, MN_MAJOR: tl.constexpr):
+    """Both tiles' (128, 4) A scales of row half ``half`` of an mn_major pair buffer, or Nones for natural scales."""
+    if MN_MAJOR:
+        scales = tlx.local_load(tlx.local_slice(buf, [128 * half, 0], [128, 8]), layout=_SCALE_A_HALF, relaxed=True)
+        tile0, tile1 = tl.split(tl.permute(tl.reshape(scales, (128, 2, 4)), (0, 2, 1)))
+        return tlx.require_layout(tile0, _SCALE_A), tlx.require_layout(tile1, _SCALE_A)
+    else:
+        return None, None
+
+
+@triton.jit
+def _held_or_load(held, buf, half: tl.constexpr, tile: tl.constexpr, layout: tl.constexpr):
+    """``held`` when the pair is already in registers (mn_major), else this piece's LDS read."""
+    if held is None:
+        return tlx.local_load(_scales(buf, half, tile), layout=layout, relaxed=True)
+    else:
+        return held
+
+
+@triton.jit
 def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s, pm, pn, first_tile, n_tiles,
-                   K: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr):
+                   M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr,
+                   MN_MAJOR: tl.constexpr):
     """One 256x256 tile over K tiles ``[first_tile, first_tile + n_tiles)``; ``n_tiles`` is even and >= 2.
 
-    Scales move in K-tile pairs: one 8-byte row copy holds both 128-row halves'
-    scales for two K tiles, so a scale row costs one cache-line request per pair
+    Scales move in K-tile pairs: one copy holds both 128-row halves' scales for
+    two K tiles, so a natural scale row costs one cache-line request per pair
     instead of one per tile. Pair g lands in buffer g % 2 with the even tile's
-    B-left (B scales) or A-top (A scales) copy, and is read through tile 2g + 1.
+    B-left (B scales) or A-top (A scales) copy. Natural pairs are read one
+    (128, 4) piece at a time through tile 2g + 1; mn_major pairs are read whole,
+    with transposing loads, in the stage that reads the pair's first piece.
     """
     # K-tile byte step and per-segment byte offsets within a K tile.
     TB: tl.constexpr = 96
     rows = tl.arange(0, 128)
     slots = tl.arange(0, 128)
     data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
-    scale_off, _ = _scale_off(K)
+    if MN_MAJOR:
+        sa_off, _ = _scale_off_mn(M, _COPY_SCALE_A_MN)
+        sb_off, _ = _scale_off_mn(N, _COPY_SCALE_B_MN)
+    else:
+        sa_off, _ = _scale_off(K)
+        sb_off = sa_off
     a_base = A + pm.to(tl.int64) * 256 * K + first_tile * TB
     a_bot_base = a_base + 128 * K
     b_base = B + pn.to(tl.int64) * 256 * K + first_tile * TB
     b_right_base = b_base + 128 * K
-    sa_base = SA + pm.to(tl.int64) * 256 * (K // 32) + first_tile * 4
-    sb_base = SB + pn.to(tl.int64) * 256 * (K // 32) + first_tile * 4
+    if MN_MAJOR:
+        sa_base = SA + first_tile.to(tl.int64) * 4 * M + pm * 256
+        sb_base = SB + first_tile.to(tl.int64) * 4 * N + pn * 256
+    else:
+        sa_base = SA + pm.to(tl.int64) * 256 * (K // 32) + first_tile * 4
+        sb_base = SB + pn.to(tl.int64) * 256 * (K // 32) + first_tile * 4
+    SA_PAIR: tl.constexpr = 8 * M if MN_MAJOR else 8
+    SB_PAIR: tl.constexpr = 8 * N if MN_MAJOR else 8
 
     acc_tl = tl.zeros((128, 128), tl.float32)
     acc_bl = tl.zeros((128, 128), tl.float32)
     acc_tr = tl.zeros((128, 128), tl.float32)
     acc_br = tl.zeros((128, 128), tl.float32)
 
-    _iw_load(b_left_s[0], b_base, data_off, sb_s[0], sb_base, scale_off, None)
-    _iw_load(a_top_s[0], a_base, data_off, sa_s[0], sa_base, scale_off, None)
+    _iw_load(b_left_s[0], b_base, data_off, sb_s[0], sb_base, sb_off, None)
+    _iw_load(a_top_s[0], a_base, data_off, sa_s[0], sa_base, sa_off, None)
     _iw_load_data(a_bot_s[0], a_bot_base, data_off)
     _iw_load_data(b_right_s[0], b_right_base, data_off)
     _iw_load_data(b_left_s[1], b_base + TB, data_off)
@@ -351,14 +452,17 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
     a_bot_base += 2 * TB
     b_base += 2 * TB
     b_right_base += 2 * TB
-    sa_base += 8
-    sb_base += 8
+    sa_base += SA_PAIR
+    sb_base += SB_PAIR
 
     tlx.async_load_wait_group(6)
     b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
-    sb_l = tlx.local_load(_scales(sb_s[0], 0, 0), layout=_SCALE_B, relaxed=True)
+    # The current pair's mn_major pieces (Nones for natural scales).
+    pb_l0, pb_r0, pb_l1, pb_r1 = _scale_pair_b(sb_s[0], MN_MAJOR)
+    sb_l = _held_or_load(pb_l0, sb_s[0], 0, 0, _SCALE_B)
     a_top = tlx.local_load(a_top_s[0], relaxed=True)
-    sa_t = tlx.local_load(_scales(sa_s[0], 0, 0), layout=_SCALE_A, relaxed=True)
+    pa_t0, pa_t1 = _scale_half(sa_s[0], 0, MN_MAJOR)
+    sa_t = _held_or_load(pa_t0, sa_s[0], 0, 0, _SCALE_A)
 
     cur = 0
     for _ in tl.range(0, n_tiles - 2, 2, num_stages=1):
@@ -371,23 +475,25 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
                 acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
                 tlx.amd_sched_barrier(0)
                 if slot == 0:
-                    _iw_load(b_left_s[slot], b_base, data_off, tlx.local_view(sb_s, 1 - cur), sb_base, scale_off, None)
+                    _iw_load(b_left_s[slot], b_base, data_off, tlx.local_view(sb_s, 1 - cur), sb_base, sb_off, None)
                 else:
                     _iw_load_data(b_left_s[slot], b_base + TB, data_off)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_bot = tlx.local_load(a_bot_s[slot], relaxed=True)
-                sa_b = tlx.local_load(_scales(tlx.local_view(sa_s, cur), 1, slot), layout=_SCALE_A, relaxed=True)
+                if slot == 0:
+                    pa_b0, pa_b1 = _scale_half(tlx.local_view(sa_s, cur), 1, MN_MAJOR)
+                sa_b = _held_or_load(pa_b0 if slot == 0 else pa_b1, tlx.local_view(sa_s, cur), 1, slot, _SCALE_A)
             tlx.async_load_wait_group(5)
             with tlx.warp_pipeline_stage("mfma", priority=0):
                 acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
                 tlx.amd_sched_barrier(0)
                 if slot == 0:
-                    _iw_load(a_top_s[slot], a_base, data_off, tlx.local_view(sa_s, 1 - cur), sa_base, scale_off, None)
+                    _iw_load(a_top_s[slot], a_base, data_off, tlx.local_view(sa_s, 1 - cur), sa_base, sa_off, None)
                 else:
                     _iw_load_data(a_top_s[slot], a_base + TB, data_off)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), relaxed=True)
-                sb_r = tlx.local_load(_scales(tlx.local_view(sb_s, cur), 1, slot), layout=_SCALE_B, relaxed=True)
+                sb_r = _held_or_load(pb_r0 if slot == 0 else pb_r1, tlx.local_view(sb_s, cur), 1, slot, _SCALE_B)
             tlx.async_load_wait_group(5)
             with tlx.warp_pipeline_stage("mfma", priority=0):
                 acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
@@ -396,9 +502,11 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_left = tlx.local_load(tlx.local_trans(b_left_s[1 - slot]), relaxed=True)
                 if slot == 0:
-                    sb_l = tlx.local_load(_scales(tlx.local_view(sb_s, cur), 0, 1), layout=_SCALE_B, relaxed=True)
+                    sb_l = _held_or_load(pb_l1, tlx.local_view(sb_s, cur), 0, 1, _SCALE_B)
                 else:
-                    sb_l = tlx.local_load(_scales(tlx.local_view(sb_s, 1 - cur), 0, 0), layout=_SCALE_B, relaxed=True)
+                    if MN_MAJOR:
+                        pb_l0, pb_r0, pb_l1, pb_r1 = _scale_pair_b(tlx.local_view(sb_s, 1 - cur), MN_MAJOR)
+                    sb_l = _held_or_load(pb_l0, tlx.local_view(sb_s, 1 - cur), 0, 0, _SCALE_B)
             tlx.async_load_wait_group(5)
             with tlx.warp_pipeline_stage("mfma", priority=0):
                 acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
@@ -409,43 +517,47 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
                     a_bot_base += 2 * TB
                     b_base += 2 * TB
                     b_right_base += 2 * TB
-                    sa_base += 8
-                    sb_base += 8
+                    sa_base += SA_PAIR
+                    sb_base += SB_PAIR
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_top = tlx.local_load(a_top_s[1 - slot], relaxed=True)
                 if slot == 0:
-                    sa_t = tlx.local_load(_scales(tlx.local_view(sa_s, cur), 0, 1), layout=_SCALE_A, relaxed=True)
+                    sa_t = _held_or_load(pa_t1, tlx.local_view(sa_s, cur), 0, 1, _SCALE_A)
                 else:
-                    sa_t = tlx.local_load(_scales(tlx.local_view(sa_s, 1 - cur), 0, 0), layout=_SCALE_A, relaxed=True)
+                    if MN_MAJOR:
+                        pa_t0, pa_t1 = _scale_half(tlx.local_view(sa_s, 1 - cur), 0, MN_MAJOR)
+                    sa_t = _held_or_load(pa_t0, tlx.local_view(sa_s, 1 - cur), 0, 0, _SCALE_A)
         cur = 1 - cur
 
     # Drain: no refills, wait(5) .. wait(0) completes the remaining groups in issue order.
+    # The mn_major B pieces and A top pieces of pair ``cur`` are already in registers.
     sa_cur = tlx.local_view(sa_s, cur)
     sb_cur = tlx.local_view(sb_s, cur)
     acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
     tlx.async_load_wait_group(5)
     a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
-    sa_b = tlx.local_load(_scales(sa_cur, 1, 0), layout=_SCALE_A, relaxed=True)
+    pa_b0, pa_b1 = _scale_half(sa_cur, 1, MN_MAJOR)
+    sa_b = _held_or_load(pa_b0, sa_cur, 1, 0, _SCALE_A)
     acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
     tlx.async_load_wait_group(4)
     b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
-    sb_r = tlx.local_load(_scales(sb_cur, 1, 0), layout=_SCALE_B, relaxed=True)
+    sb_r = _held_or_load(pb_r0, sb_cur, 1, 0, _SCALE_B)
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
     tlx.async_load_wait_group(3)
     b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
-    sb_l = tlx.local_load(_scales(sb_cur, 0, 1), layout=_SCALE_B, relaxed=True)
+    sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
     acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
     tlx.async_load_wait_group(2)
     a_top = tlx.local_load(a_top_s[1], relaxed=True)
-    sa_t = tlx.local_load(_scales(sa_cur, 0, 1), layout=_SCALE_A, relaxed=True)
+    sa_t = _held_or_load(pa_t1, sa_cur, 0, 1, _SCALE_A)
     acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
     tlx.async_load_wait_group(1)
     a_bot = tlx.local_load(a_bot_s[1], relaxed=True)
-    sa_b = tlx.local_load(_scales(sa_cur, 1, 1), layout=_SCALE_A, relaxed=True)
+    sa_b = _held_or_load(pa_b1, sa_cur, 1, 1, _SCALE_A)
     acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
     tlx.async_load_wait_group(0)
     b_right = tlx.local_load(tlx.local_trans(b_right_s[1]), relaxed=True)
-    sb_r = tlx.local_load(_scales(sb_cur, 1, 1), layout=_SCALE_B, relaxed=True)
+    sb_r = _held_or_load(pb_r1, sb_cur, 1, 1, _SCALE_B)
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
     acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
 
@@ -455,7 +567,8 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
 @triton.jit
 def _gemm_mxfp6_interwave(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                           K_TILES: tl.constexpr, SPLIT_K: tl.constexpr, FUSED_SPLIT: tl.constexpr,
-                          GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr):
+                          GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr,
+                          MN_MAJOR: tl.constexpr):
     tl.static_assert(K_TILES >= 2)
     # A 16-byte pad per 1024-byte direct-to-LDS chunk spreads the 16 rows of an
     # MFMA tile over distinct 16-byte LDS bank offsets.
@@ -469,8 +582,12 @@ def _gemm_mxfp6_interwave(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.con
     a_bot_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
     b_left_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
     b_right_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
-    sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
-    sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+    if MN_MAJOR:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_A_MN_LDS)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_B_MN_LDS)
+    else:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
 
     grid_mn: tl.constexpr = M // 256 * (N // 256)
     program = tl.program_id(0)
@@ -489,12 +606,17 @@ def _gemm_mxfp6_interwave(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.con
 
     main_k_tiles: tl.constexpr = K_TILES - K_TILES % 2
     acc_tl, acc_bl, acc_tr, acc_br = _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s, pm,
-                                                    pn, first_tile, main_k_tiles, K, A_FORMAT, B_FORMAT)
+                                                    pn, first_tile, main_k_tiles, M, N, K, A_FORMAT, B_FORMAT, MN_MAJOR)
 
     rows = tl.arange(0, 128)
     slots = tl.arange(0, 128)
     data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
-    scale_off, scale_mask = _scale_off(K)
+    if MN_MAJOR:
+        sa_off, sa_mask = _scale_off_mn(M, _COPY_SCALE_A_MN)
+        sb_off, sb_mask = _scale_off_mn(N, _COPY_SCALE_B_MN)
+    else:
+        sa_off, sa_mask = _scale_off(K)
+        sb_off, sb_mask = sa_off, sa_mask
     TB: tl.constexpr = 96
     # Odd tile count, plus one extra tile for each of the first ``extra`` splits.
     tail_tiles = K_TILES % 2 + (split_id < extra).to(tl.int32)
@@ -503,21 +625,28 @@ def _gemm_mxfp6_interwave(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.con
         tile = first_tile + main_k_tiles + t
         a_t = A + pm.to(tl.int64) * 256 * K + tile * TB
         b_t = B + pn.to(tl.int64) * 256 * K + tile * TB
-        sa_tp = SA + pm.to(tl.int64) * 256 * (K // 32) + tile * 4
-        sb_tp = SB + pn.to(tl.int64) * 256 * (K // 32) + tile * 4
-        _iw_load(b_left_s[0], b_t, data_off, sb_s[0], sb_tp, scale_off, scale_mask)
-        _iw_load(a_top_s[0], a_t, data_off, sa_s[0], sa_tp, scale_off, scale_mask)
+        if MN_MAJOR:
+            sa_tp = SA + tile.to(tl.int64) * 4 * M + pm * 256
+            sb_tp = SB + tile.to(tl.int64) * 4 * N + pn * 256
+        else:
+            sa_tp = SA + pm.to(tl.int64) * 256 * (K // 32) + tile * 4
+            sb_tp = SB + pn.to(tl.int64) * 256 * (K // 32) + tile * 4
+        _iw_load(b_left_s[0], b_t, data_off, sb_s[0], sb_tp, sb_off, sb_mask)
+        _iw_load(a_top_s[0], a_t, data_off, sa_s[0], sa_tp, sa_off, sa_mask)
         _iw_load_data(a_bot_s[0], a_t + 128 * K, data_off)
         _iw_load_data(b_right_s[0], b_t + 128 * K, data_off)
         tlx.async_load_wait_group(0)
+        pb_l, pb_r, _, _ = _scale_pair_b(sb_s[0], MN_MAJOR)
+        pa_t, _ = _scale_half(sa_s[0], 0, MN_MAJOR)
+        pa_b, _ = _scale_half(sa_s[0], 1, MN_MAJOR)
         b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
-        sb_l = tlx.local_load(_scales(sb_s[0], 0), layout=_SCALE_B, relaxed=True)
+        sb_l = _held_or_load(pb_l, sb_s[0], 0, 0, _SCALE_B)
         a_top = tlx.local_load(a_top_s[0], relaxed=True)
-        sa_t = tlx.local_load(_scales(sa_s[0], 0), layout=_SCALE_A, relaxed=True)
+        sa_t = _held_or_load(pa_t, sa_s[0], 0, 0, _SCALE_A)
         a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
-        sa_b = tlx.local_load(_scales(sa_s[0], 1), layout=_SCALE_A, relaxed=True)
+        sa_b = _held_or_load(pa_b, sa_s[0], 1, 0, _SCALE_A)
         b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
-        sb_r = tlx.local_load(_scales(sb_s[0], 1), layout=_SCALE_B, relaxed=True)
+        sb_r = _held_or_load(pb_r, sb_s[0], 1, 0, _SCALE_B)
         acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
         acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
         acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
@@ -563,7 +692,8 @@ def _sk_program_of(it, UNITS: tl.constexpr, GRID: tl.constexpr):
 
 @triton.jit
 def _gemm_mxfp6_interwave_sk(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                             GRID: tl.constexpr, GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr):
+                             GRID: tl.constexpr, GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr,
+                             MN_MAJOR: tl.constexpr):
     # Stream-K over 256x256 tiles. Program p owns an equal contiguous range of
     # the (tile, K tile) iterations, in 2-iteration units, and runs it as one
     # segment per tile it touches. Tile pieces are combined by the same
@@ -578,8 +708,12 @@ def _gemm_mxfp6_interwave_sk(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.
     a_bot_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
     b_left_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
     b_right_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
-    sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
-    sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+    if MN_MAJOR:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_A_MN_LDS)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_B_MN_LDS)
+    else:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
 
     KT: tl.constexpr = K // 128
     UNITS: tl.constexpr = M // 256 * (N // 256) * KT // 2
@@ -599,7 +733,7 @@ def _gemm_mxfp6_interwave_sk(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.
         # The previous segment's last LDS reads must finish before this one refills the slots.
         tl.debug_barrier()
         acc_tl, acc_bl, acc_tr, acc_br = _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s,
-                                                        pm, pn, k0, n_tiles, K, A_FORMAT, B_FORMAT)
+                                                        pm, pn, k0, n_tiles, M, N, K, A_FORMAT, B_FORMAT, MN_MAJOR)
         pieces = _sk_program_of(tile * KT + KT - 1, UNITS, GRID) - _sk_program_of(tile * KT, UNITS, GRID) + 1
         tile_off = pm.to(tl.int64) * 256 * N + pn * 256
         cm = tlx.rematerialized_range(0, 128, 10, placement=n_tiles)
@@ -848,7 +982,7 @@ def _stream_k_grid(M, N, K, cu_count):
     return cu_count
 
 
-def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m=4):
+def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m=4, mn_major=False):
     M, K = a.shape
     N = b.shape[0]
     tiles, kt = M // 256 * (N // 256), K // 128
@@ -860,31 +994,37 @@ def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, grou
     workspace = torch.empty((triton.cdiv(kt, min_iters) + 1, M, N), device=a.device, dtype=torch.float32)
     _gemm_mxfp6_interwave_sk[(grid, )](a, b, out, workspace, _split_locks(a.device, tiles), a_scale.view(torch.uint8),
                                        b_scale.view(torch.uint8), M, N, K, grid, group_m, a_format, b_format,
-                                       num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                                       mn_major, num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
                                        disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
                                        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
 
 
-def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, group_m=4):
+def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, group_m=4, mn_major=False):
     M, K = a.shape
     N = b.shape[0]
     if split_k == 1:
         cu_count = torch.cuda.get_device_properties(a.device).multi_processor_count
         grid = _stream_k_grid(M, N, K, cu_count)
         if grid is not None:
-            _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m)
+            _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m, mn_major)
             return
+    if mn_major and block_n != 256:
+        a_scale, b_scale, mn_major = a_scale.t().contiguous(), b_scale.t().contiguous(), False
     tiles = M // 256 * (N // block_n)
     fused = 1 < split_k <= _FUSED_SPLIT_K_MAX
     locks = _split_locks(a.device, tiles) if fused else out
     workspace = out
     if split_k > 1:
         workspace = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
-    kernel = _gemm_mxfp6_interwave if block_n == 256 else _gemm_mxfp6_interwave_n128
-    kernel[(tiles * split_k, )](a, b, out, workspace, locks, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N,
-                                K, K // 128 // split_k, split_k, fused, group_m, a_format, b_format, num_warps=8,
-                                num_stages=1, matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
-                                reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+    args = (a, b, out, workspace, locks, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K,
+            K // 128 // split_k, split_k, fused, group_m, a_format, b_format)
+    if block_n == 256:
+        kernel, args = _gemm_mxfp6_interwave, (*args, mn_major)
+    else:
+        kernel = _gemm_mxfp6_interwave_n128
+    kernel[(tiles * split_k, )](*args, num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                                disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                                llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
     if split_k > 1 and not fused:
         _reduce_split_k[(triton.cdiv(M * N, 1024), )](workspace, out, M * N, split_k, 1024)
 
@@ -948,8 +1088,11 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     are validated
     by ``tlx.ops.mm_mxfp6``. ``space`` is "full" (autotune, the
     default) or "heuristic" (one shape-picked config); it applies only
-    to shapes the interwave kernel does not cover. Only the "natural"
-    scale layout is supported on this backend.
+    to shapes the interwave kernel does not cover. ``sf_layout`` is
+    "natural" ([M, K // 32] and [N, K // 32] scales) or "mn_major"
+    ([K // 32, M] and [K // 32, N]). Only the 256x256 interwave and
+    Stream-K kernels read mn_major scales directly; the others get them
+    transposed to natural first.
 
     ``split_k`` partitions whole MFMA K tiles. FP32 partials are
     reduced before the single BF16 conversion. With ``split_k=1``, an
@@ -958,8 +1101,8 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     """
     if a_format not in ("e2m3", "e3m2") or b_format not in ("e2m3", "e3m2"):
         raise InvalidInput("a_format and b_format must each be 'e2m3' or 'e3m2'")
-    if sf_layout != "natural":
-        raise InvalidInput(f"gfx950 mm_mxfp6 only supports sf_layout='natural'; got {sf_layout!r}")
+    if sf_layout not in ("natural", "mn_major"):
+        raise InvalidInput(f"gfx950 mm_mxfp6 only supports sf_layout='natural' or 'mn_major'; got {sf_layout!r}")
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"unsupported space {space!r}; expected 'heuristic' or 'full'")
     M, K = a.shape
@@ -974,8 +1117,11 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     with torch.cuda.device(a.device):
         block_n = _interwave_block_n(M, N, K, split_k)
         if block_n is not None:
-            _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n)
+            _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n,
+                              mn_major=sf_layout == "mn_major")
             return out
+        if sf_layout == "mn_major":
+            a_scale, b_scale = a_scale.t().contiguous(), b_scale.t().contiguous()
         target = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32) if split_k > 1 else out
         if space == "heuristic":
             # Default from the MI350 warp sweep: 128x128x128 at 4
