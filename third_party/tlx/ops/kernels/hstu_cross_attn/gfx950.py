@@ -1236,11 +1236,12 @@ def _tlx_gfx950_cross_attn_fwd_inner(
         offs_qk_d = tl.arange(0, HEAD_DIM)
         q_ptrs = (Q + (qo_offset_y_split + tl.arange(0, BLOCK_M)).to(tl.int64)[:, None] * stride_qm +
                   (off_h * stride_qh + offs_qk_d)[None, :])
-        q = tl.load(
-            q_ptrs,
-            mask=(offs_m < seq_len_q)[:, None],
-            other=0.0,
-        )
+        # Copied straight into LDS and read from there in the QK operand layout: a register load would reach that
+        # layout through an LDS round trip of its own (store, barrier, read).
+        lds_q = tlx.local_alloc((BLOCK_M, HEAD_DIM), tlx.dtype_of(Q), 1)
+        tok_q = tlx.async_load(q_ptrs, tlx.local_view(lds_q, 0), mask=(offs_m < seq_len_q)[:, None], other=0.0)
+        tlx.async_load_commit_group([tok_q])
+        q = tlx.local_load(tlx.local_view(lds_q, 0), token=tlx.async_load_wait_group(0))
         m_i, l_i = forward_softmax_common_preprocess(off_h, num_softmax_heads, BLOCK_M)
         acc = tl.zeros([BLOCK_M, BLOCK_D_V], dtype=tl.float32)
         # when seq_len_kv is 0, we can skip computation but still needs to write acc to out

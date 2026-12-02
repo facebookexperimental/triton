@@ -1059,7 +1059,7 @@ def test_hstu_cross_attn_gfx950_int32_offsets_widen_output_rows():
         stride_mm=heads, num_targets=None, MAX_Q_LEN=rows, AUTOTUNE_Z=4096, AUTOTUNE_MAX_Q_LEN=rows,
         AUTOTUNE_MAX_SEQ_LEN=rows, H=heads, G=1, HEAD_DIM=128, BLOCK_D_V=128, num_softmax_heads=heads,
         TRUNCATE_METHOD="none", HAS_CAUSAL=False, HAS_NUM_TARGETS=False, SHARED_KV=False, LAZY_RESCALE=False,
-        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, grid=(1, ),
+        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, MAY_SKIP_EMPTY_TILES=False, grid=(1, ),
         **xa._fwd_smoke_configs()[0].all_kwargs())
     ir = compiled.asm["ttir"]
     # The output and M stores scale the sequence start by their row strides.
