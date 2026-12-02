@@ -1,5 +1,6 @@
 add_triton_library(TritonTools
   GenericSwizzling.cpp
+  GenericSwizzlingMixedRadix.cpp
   LayoutUtils.cpp
   LinearLayout.cpp
   LinearLayoutMixedRadix.cpp

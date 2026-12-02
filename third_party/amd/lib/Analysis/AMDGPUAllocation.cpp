@@ -29,17 +29,19 @@ unsigned getConvertLayoutScratchInBytes(gpu::ConvertLayoutOp op,
                                         TargetInfoBase &targetInfo) {
   auto srcTy = op.getSrc().getType();
   auto dstTy = op.getType();
-  // A transpose moves its odd tiles one at a time on the pow2 path.
+  // Odd tiles move on the pow2 path one at a time, through the scratch layout
+  // the lowering uses.
   auto plan = getMixedRadixConversionPlan(srcTy, dstTy);
   if (plan && plan->transfer == MixedRadixConversionTransfer::Shared) {
     auto kReg = StringAttr::get(op.getContext(), "register");
-    if (auto tiles = getMixedRadixTransposeTiles(
+    if (auto tiles = getMixedRadixSwizzledTiles(
             gpu::toLinearLayout(srcTy).removeZeroBasesAlongDim(kReg),
             gpu::toLinearLayout(dstTy).removeZeroBasesAlongDim(kReg),
-            getBitwidth(srcTy)))
-      return getSwizzledCvtScratchInBytes(tiles->sourceTile,
-                                          tiles->destinationTile,
-                                          getBitwidth(srcTy), targetInfo);
+            getBitwidth(srcTy), plan->sharedTiling, targetInfo)) {
+      auto kReps = StringAttr::get(op.getContext(), "reps");
+      return tiles->scratch->getTotalOutDimSize() /
+             tiles->scratch->getInDimSize(kReps) * getBitwidth(srcTy) / 8;
+    }
   }
   if (auto bytes = getMixedRadixConversionScratchBytes(op))
     return *bytes;
