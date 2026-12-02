@@ -938,8 +938,7 @@ class CUDABackend(BaseBackend):
         # so the cloned half-width descriptor gets its encoding set properly.
         # NOT gated on use_meta_ws: the ctas_per_cga approach bypasses PlanCTA
         # (num_ctas=1), so Transform2CTALoads is the only B splitting path.
-        # Cross-CTA sync is handled separately: Insert2CTASync for Meta WS,
-        # MMAv5.cpp's inline ClusterArriveOp for non-WS.
+        # Cross-CTA sync is handled separately, by Insert2CTASync.
         if (capability // 10 >= 10 and opt.cluster_dims is not None and max(opt.cluster_dims) >= 2
                 and opt.ctas_per_cga is not None):
             nvidia.passes.hopper.add_2cta_transform_loads(pm)
@@ -1064,10 +1063,11 @@ class CUDABackend(BaseBackend):
             # get a reuse rendezvous. Runs after warp specialization.
             nvidia.passes.ttnvgpuir.add_clc_materialize(pm)
             nvidia.passes.ttnvgpuir.add_remove_tmem_tokens(pm)
-            # 2-CTA: Insert cross-CTA sync AFTER all WS passes.
-            # Only for Meta WS path — non-WS 2-CTA sync is handled by
-            # MMAv5.cpp's inline ClusterArriveOp.
-            if (opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and use_meta_ws):
+            # 2-CTA: Insert cross-CTA sync AFTER all WS passes. Not gated on
+            # use_meta_ws: a 2-CTA MMA outside warp specialization reads the
+            # peer CTA's operand tiles too, and MMAv5 lowering no longer waits
+            # for the peer, so the non-WS path needs this sync as well.
+            if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
                 nvidia.passes.hopper.add_insert_2cta_sync(pm)
         else:
             passes.ttir.add_triton_licm(pm)
