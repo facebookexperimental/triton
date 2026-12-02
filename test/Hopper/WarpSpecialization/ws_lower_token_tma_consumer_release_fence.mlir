@@ -5,13 +5,16 @@
 // The load partition refills the slot with the next TMA load (async proxy), so
 // the release must be preceded by a proxy fence; without it the TMA write can
 // land before the local_load is performed and the epilogue adds the bias of a
-// later tile.
+// later tile. Token lowering marks that release and ProxyFenceInsertion
+// places the fence (see proxy_fence_insertion.mlir); the MMA operand
+// releases are read through the async proxy and stay unmarked.
 
 // CHECK-LABEL: @kernel
+// CHECK-NOT: ttng.fence_generic_reads
 // CHECK: ttg.local_load {{.*}} -> tensor<128xbf16
 // CHECK-NEXT: ttg.memdesc_index
-// CHECK-NEXT: ttng.fence_async_shared
-// CHECK-NEXT: ttng.arrive_barrier
+// CHECK-NEXT: ttng.arrive_barrier {{.*}}ttng.fence_generic_reads
+// CHECK-NOT: ttng.fence_generic_reads
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [8, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
