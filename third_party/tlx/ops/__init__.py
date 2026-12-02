@@ -249,6 +249,8 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0, space=None):
     int32 table is ``[B, logical_pages]``. Callers provide valid physical page
     IDs and finite cache contents for every token through ``kv_length``;
     unused slots in the final page are ignored. All sequences share lengths.
+    This uniform API specializes on query/KV lengths and physical pool size.
+    Use ``paged_attention_prefill`` for runtime lengths and ragged serving batches.
 
     ``kv_length`` defaults to SQ, must fit int32, and may include a cached
     prefix; causal alignment is bottom-right. ``window=0`` is global, and ``window=2048``
@@ -2560,7 +2562,8 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
         raise InvalidInput(f"{name} does not support {[key for key, bad in unsupported.items() if bad]}")
     if q.ndim != 3 or k.ndim != (5 if shuffled_kv_cache else 4):
         layout = "5-D shuffled" if shuffled_kv_cache else "4-D (blocks, page, kv_heads, head_dim)"
-        raise InvalidInput(f"{name} expects (tokens, q_heads, head_dim) q and {layout} k/v; "
+        raise InvalidInput(f"{name} does not support these q/k/v shapes; "
+                           f"expects (tokens, q_heads, head_dim) q and {layout} k/v; "
                            f"got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
     kv_fp8 = k.dtype == torch.float8_e4m3fn
     if v.dtype != k.dtype or not (kv_fp8 or k.dtype == q.dtype):

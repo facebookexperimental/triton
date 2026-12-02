@@ -21,7 +21,7 @@ BATCHED = tuple(Shape(b, k, k, w, h) for h in (2, 4, 16) for b in (2, 4) for k i
 LONG = tuple(Shape(b, k, k, w, h) for h in (2, 4, 16) for b in (1, 2) for k in (32768, 65536) for w in (0, 2048))
 PREFIX = tuple(Shape(b, 2048, k, w, h) for h in (2, 4, 16) for b in (1, 2, 4) for k in (8192, 32768) for w in (0, 2048))
 CHUNKED = tuple(Shape(1, 16384, k, w) for k in (65536, 131072) for w in (0, 2048))
-SERVING = tuple(s._replace(shuffled=True) for s in CHUNKED)
+SERVING = tuple(Shape(1, 16384, k, w, shuffled=True) for k in (16384, 65536, 131072) for w in (0, 2048))
 FOCUS = FocusRegistry(
     "paged_prefill",
     tuple(

@@ -7891,6 +7891,58 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
     assert amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds") == 1
 
 
+@pytest.mark.parametrize("block_m,window,shuffled,length_type", [(m, w, s, "i32")
+                                                                 for m in (64, 128, 256, 512)
+                                                                 for w in (0, 2048)
+                                                                 for s in (False, True)] + [(128, 2048, True, "i64")])
+def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
+    """Exercise all packed tiles and cache layouts without a gfx1250 device."""
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
+
+    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled}
+    signature = {
+        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
+        f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
+                                                                      for name in constants}
+    }
+    compiled = triton_compile(
+        ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={
+            "num_warps": 4 if block_m >= 256 else 2, "waves_per_eu": 1, "reverse_local_assignment": True,
+            "llvm_fn_attrs": "amdgpu-sched-strategy=coexec"
+        })
+    assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
+    assert "tt.dot" in compiled.asm["ttgir"]
+    amdgcn = compiled.asm["amdgcn"]
+    assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
+    assert "v_wmma" in amdgcn
+    assert compiled.metadata.shared <= 320 * 1024
+
+
+@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,fixed", [
+    (False, 65, 129, 32, 1, 2, False),
+    (False, 256, 2304, 64, 1, 4, True),
+    (True, 769, 2817, 64, 8, 2, True),
+    (True, 512, 512, 64, 8, 2, True),
+])
+def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, fixed):
+    """Cover the direct-Q fallback and both uniform WMMA reference choices."""
+    from triton.tlx.ops.kernels.paged_prefill import gfx1250, gfx1250_wmma
+
+    kernel = (gfx1250_wmma if fast else gfx1250).paged_prefill_kernel
+    constants = {
+        "SQ": sq, "SK": sk, "NPAGES": triton.cdiv(sk, 64) + 3, "KH": 2, "TABLE_STRIDE": triton.cdiv(sk, 64), "WINDOW":
+        window, "BM": block_m, "GROUP": group, "PIPE": True, "PAD": 8, "SPLIT_MASK": fixed, "REVERSE": True, "FIXED":
+        fixed, "DEEP": fast
+    }
+    signature = {"Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16"}
+    signature.update({name: "constexpr" for name in constants})
+    compiled = triton_compile(ASTSource(kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32),
+                              options={"num_warps": warps, "waves_per_eu": 1})
+    assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
+    assert "v_wmma" in compiled.asm["amdgcn"]
+
+
 @pytest.mark.parametrize("dtype,output_dtype,block_m,block_n,fixed", [
     ("bf16", "fp32", 128, 128, False),
     ("fp16", "fp16", 256, 64, True),

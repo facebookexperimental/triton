@@ -17,23 +17,9 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-
-# Keep compatibility with validated gfx1250 builds predating amd_wmma_layout.
-class WmmaLayout(tlx.types.layout_encoding):
-
-    def __init__(self, transposed, warp_bases, reg_bases):
-        super().__init__()
-        self.transposed = transposed
-        self.warp_bases = warp_bases
-        self.reg_bases = reg_bases
-
-    def to_ir(self, builder, shape=None, element_type=None):
-        return builder.make_amd_wmma_encoding_attr(3, self.transposed, self.warp_bases, self.reg_bases, [16, 16, 32], 2)
-
-
 # Layout values include every field in the compilation cache key.
-WMMA_TWO = tl.constexpr(WmmaLayout(True, [[1, 0]], []))
-WMMA_FOUR = tl.constexpr(WmmaLayout(True, [[2, 0], [4, 0]], [[0, 1], [1, 0]]))
+WMMA_TWO = tl.constexpr(tlx.amd_wmma_layout([[1, 0]], instr_shape=(16, 16, 32)))
+WMMA_FOUR = tl.constexpr(tlx.amd_wmma_layout([[2, 0], [4, 0]], [[0, 1], [1, 0]], instr_shape=(16, 16, 32)))
 
 
 @triton.jit

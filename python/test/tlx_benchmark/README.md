@@ -115,7 +115,8 @@ window including self. The default suites include batches 1/2/4, full prefill
 through 64K, Q=2K with cached-prefix KV=8K/32K, and Q=16K after a 48K/112K
 prefix. Select `gfx1250_1`, `gfx1250_heads`, `gfx1250_batched`, `gfx1250_long`,
 `gfx1250_prefix`, `gfx1250_chunked`, or `gfx1250_serving` with `--suite` to run
-a subset. The serving suite calls `paged_attention_prefill` with GPU-resident
+a subset. The serving suite covers Q=16K with total KV=16K/64K/128K, both
+globally and with SWA2048. It calls `paged_attention_prefill` with GPU-resident
 lengths and native shuffled 5-D K/V caches; it performs no cache conversion in
 the operator. Long/prefix benchmarks check sampled query rows
 in FP64 across every batch and head, plus finiteness of the full output. Its useful

@@ -234,3 +234,22 @@ def test_paged_prefill_backend_cache_contract(monkeypatch, arch, kv_fp8, shuffle
                 call()
             tensor.requires_grad_(False)
     assert len(calls) == 1
+
+
+def test_paged_prefill_rejects_shuffled_linear_cache_before_dispatch(monkeypatch):
+    import torch
+    import triton.tlx.ops as ops
+
+    q = torch.empty((8, 16, 64), dtype=torch.bfloat16)
+    k = torch.empty((1, 64, 2, 64), dtype=q.dtype)
+    cu = torch.tensor([0, 8], dtype=torch.int32)
+    used = torch.tensor([64], dtype=torch.int32)
+    table = torch.zeros((1, 1), dtype=torch.int32)
+
+    def unexpected_dispatch(*args, **kwargs):
+        pytest.fail("Invalid shuffled-cache ranks must be rejected before device dispatch")
+
+    monkeypatch.setattr(ops, "impl_for", unexpected_dispatch)
+    with pytest.raises(InvalidInput, match="does not support.*5-D shuffled"):
+        ops.paged_attention_prefill(q, k, k, torch.empty_like(q), cu, 8, used, 64, 0.125, True, (-1, -1), table, 0,
+                                    None, None, None, shuffled_kv_cache=True)
