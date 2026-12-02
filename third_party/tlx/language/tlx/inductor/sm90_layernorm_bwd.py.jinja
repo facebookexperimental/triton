@@ -1,0 +1,86 @@
+{#- LayerNorm backward over full rows. The gradient is a sum of NT tensor terms
+    T* and NMM GEMM terms A* @ W*; x is the sum of NX terms X*. Every operand is
+    a logical [R0, R1, N] (A*: [R0, R1, K]) view, so slices and broadcasts need
+    no copies. Rows are tiled group-major (GROUPS segments of R1) and each CTA
+    owns a contiguous tile range, so its dgamma/dbeta register accumulators
+    flush with fp32 atomics only when the group changes. -#}
+{%- macro row_ptr(name, k) -%}
+{{name}} + r0[:, None] * {{stride(name, 0)}} + r1[:, None] * {{stride(name, 1)}} + {{k}}[None, :] * {{stride(name, 2)}}
+{%- endmacro -%}
+{{def_kernel(*(["T0", "T1", "T2", "T3"][:NT] + ["A0", "A1", "A2", "A3"][:NMM] + ["W0", "W1", "W2", "W3"][:NMM]
+               + ["X0", "X1"][:NX] + ["MEAN", "RSTD"] + (["GAMMA"] if HAS_GAMMA else [])
+               + (["DGAMMA"] if NEED_DGAMMA else []) + (["DBETA"] if NEED_DBETA else [])))}}
+    R0 = {{size("MEAN", 0)}}
+    GS = {{size("MEAN", 1)}} // GROUPS
+    N = {{size("X0", 2)}}
+    tiles_per_group = tl.cdiv(R0 * GS, BM)
+    num_tiles = GROUPS * tiles_per_group
+    per_prog = tl.cdiv(num_tiles, NUM_PROGS)
+    start = tl.program_id(0) * per_prog
+    end = tl.minimum(start + per_prog, num_tiles)
+    offs_n = tl.arange(0, BN)
+    mask_n = offs_n < N
+    inv_n = 1.0 / N
+{%- for i in range(NMM) %}
+    # Each CTA keeps every W resident for all its tiles.
+    offs_k{{i}} = tl.arange(0, KP{{i}})
+    mask_k{{i}} = offs_k{{i}} < {{size("A" ~ i, 2)}}
+    w{{i}} = tl.load(W{{i}} + offs_k{{i}}[:, None] * {{stride("W" ~ i, 0)}} + offs_n[None, :] * {{stride("W" ~ i, 1)}},
+                     mask=mask_k{{i}}[:, None] & mask_n[None, :], other=0.0)
+{%- endfor %}
+    for g in range(start // tiles_per_group, tl.cdiv(end, tiles_per_group)):
+        dg = tl.zeros((BN, ), dtype=tl.float32)
+        db = tl.zeros((BN, ), dtype=tl.float32)
+        lo = tl.maximum(start, g * tiles_per_group)
+        hi = tl.minimum(end, (g + 1) * tiles_per_group)
+        for tile in range(lo, hi):
+            local = (tile - g * tiles_per_group) * BM + tl.arange(0, BM).to(tl.int64)
+            mask_m = local < R0 * GS
+            r0 = local // GS
+            r1 = g * GS + local % GS
+            mask2 = mask_m[:, None] & mask_n[None, :]
+            grad = tl.zeros((BM, BN), dtype=tl.float32)
+{%- for i in range(NT) %}
+            grad += tl.load({{row_ptr("T" ~ i, "offs_n")}}, mask=mask2, other=0.0).to(tl.float32)
+{%- endfor %}
+{%- for i in range(NMM) %}
+            a{{i}} = tl.load({{row_ptr("A" ~ i, "offs_k" ~ i)}}, mask=mask_m[:, None] & mask_k{{i}}[None, :], other=0.0)
+            # The unfused mm writes its output in the activation dtype.
+            grad += tl.dot(a{{i}}, w{{i}}).to(A{{i}}.dtype.element_ty).to(tl.float32)
+{%- endfor %}
+            x = tl.load({{row_ptr("X0", "offs_n")}}, mask=mask2, other=0.0).to(tl.float32)
+{%- if NX > 1 %}
+            x += tl.load({{row_ptr("X1", "offs_n")}}, mask=mask2, other=0.0).to(tl.float32)
+{%- if ROUND_X %}
+            # Stock Inductor rounds the fused add to the activation dtype only under emulate_precision_casts.
+            x = x.to(X0.dtype.element_ty).to(tl.float32)
+{%- endif %}
+{%- endif %}
+            mean = tl.load(MEAN + r0 * {{stride("MEAN", 0)}} + r1 * {{stride("MEAN", 1)}}, mask=mask_m, other=0.0)
+            rstd = tl.load(RSTD + r0 * {{stride("RSTD", 0)}} + r1 * {{stride("RSTD", 1)}}, mask=mask_m, other=0.0)
+            x_hat = tl.where(mask2, (x - mean[:, None]) * rstd[:, None], 0.0)
+{%- if HAS_GAMMA %}
+            gamma = tl.load(GAMMA + g * N + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+            gg = grad * gamma[None, :]
+{%- else %}
+            gg = grad
+{%- endif %}
+            c1 = tl.sum(gg * x_hat, axis=1) * inv_n
+            c2 = tl.sum(gg, axis=1) * inv_n
+            dx = rstd[:, None] * (gg - c2[:, None] - x_hat * c1[:, None])
+            idx_r0 = r0[:, None]
+            idx_r1 = r1[:, None]
+            idx_n = offs_n[None, :]
+            {{store_output(("idx_r0", "idx_r1", "idx_n"), "dx", "mask2", indent_width=12, val_shape=("BM", "BN"))}}
+{%- if NEED_DGAMMA %}
+            dg += tl.sum(grad * x_hat, axis=0)
+{%- endif %}
+{%- if NEED_DBETA %}
+            db += tl.sum(grad, axis=0)
+{%- endif %}
+{%- if NEED_DGAMMA %}
+        tl.atomic_add(DGAMMA + g * N + offs_n, dg, mask=mask_n, sem="relaxed")
+{%- endif %}
+{%- if NEED_DBETA %}
+        tl.atomic_add(DBETA + g * N + offs_n, db, mask=mask_n, sem="relaxed")
+{%- endif %}

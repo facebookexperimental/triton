@@ -40,6 +40,10 @@ sdpa_to_flex: bool = os.environ.get("TORCHINDUCTOR_TLX_SDPA_TO_FLEX", "0") == "1
 # conv1d_to_mm). Read at forward and backward compile, so set it process-wide.
 conv1d_to_mm: bool = os.environ.get("TORCHINDUCTOR_TLX_CONV1D_TO_MM", "1") == "1"
 
+# On sm90, fuse a decomposed LayerNorm backward, its gradient add tree and the
+# dgrads in it into one TLX template kernel (see layernorm_bwd._plan). Only under tlx_mode.
+layernorm_bwd: bool = os.environ.get("TORCHINDUCTOR_TLX_LAYERNORM_BWD", "1") == "1"
+
 # Extends the persistent threshold of gfx942 INNER reductions under tlx_mode;
 # each such reduction is timed against its looped kernel. Set to 0 to opt out.
 gfx942_persistent_inner_reductions: bool = (
