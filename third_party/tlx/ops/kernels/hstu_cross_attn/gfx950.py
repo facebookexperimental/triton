@@ -136,6 +136,7 @@ import triton.language.extra.tlx as tlx
 from ._backward_pipeline import _tlx_gfx950_cross_attn_v3_ttgir_bwd
 from ._backward_small import coarse_softmax_backward, compact_softmax_backward, small_softmax_backward
 from ._backward_retained import retained_softmax_backward
+from ._forward_shared_kv import shared_kv_fwd, shared_kv_supported
 from ._forward_stream_k import stream_k_fwd, stream_k_supported
 from ..flash_attn.gfx950 import LAZY_RESCALE_THRESHOLD
 from ..hstu_attn._stubs import triton_autotune
@@ -293,6 +294,10 @@ SPLIT_SOFTMAX_DQ_NUM_STAGES: int = 1
 # sequences, all or no softmax heads) take the persistent stream-K kernel in `_forward_stream_k`; "0" keeps them
 # on the tiled kernel. For benchmarking and A/B tests.
 STREAM_K_ENV: str = "TLX_HSTU_CROSS_ATTN_STREAM_K"
+# Shared-K/V forwards past stream-K's sequence count whose q tiles are full enough on average
+# (`shared_kv_supported`) take the whole-tile 8-wave kernel in `_forward_shared_kv`; "0" keeps them on the tiled
+# kernel.
+SHARED_KV_8W_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_8W"
 
 # Below the XCD regroup threshold, launch the tiles of the longest-KV
 # sequences first (longest-processing-time order): with ~3 waves of tiles of
@@ -1672,6 +1677,11 @@ def tlx_gfx950_cross_attn_fwd(
                                                                        truncate_method, num_cus):
         stream_k_fwd(q, k, v, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out,
                      M if num_softmax_heads > 0 else None, num_cus)
+        return out, M
+    if os.environ.get(SHARED_KV_8W_ENV, "1") == "1" and shared_kv_supported(q, k, Z, num_softmax_heads, shared_kv,
+                                                                            causal, truncate_method):
+        shared_kv_fwd(q, k, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out, M if num_softmax_heads > 0 else None,
+                      max_q_len)
         return out, M
 
     _tlx_gfx950_cross_attn_fwd[grid](
