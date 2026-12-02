@@ -863,38 +863,27 @@ void triton::removePipeliningAttributes(ModuleOp moduleOp) {
   });
 }
 
-// FB Change: Meta AutoWS warp-specialization predicates.
-// release/3.8.x keeps these attribute names in pass-local headers
-// (hopper WarpSpecialization/Utility.h, WarpSpecialization/PartitionAttrs.h),
-// so spell them here.
-static constexpr char kMetaWSAsyncTaskIdAttrName[] = "async_task_id";
-static constexpr char kMetaWSPartitionAttrName[] = "ttg.partition";
+// Meta AutoWS warp-specialization predicates.
+// release/3.8.x keeps the async_task_id / ttg.partition attribute names in
+// pass-local headers, so spell them here.
+static constexpr char kAsyncTaskIdAttrName[] = "async_task_id";
+static constexpr char kPartitionAttrName[] = "ttg.partition";
 
 bool mlir::triton::requestsMetaWarpSpecialization(Operation *op) {
-  return op->getAttrOfType<DenseI32ArrayAttr>(kMetaWSAsyncTaskIdAttrName) ||
-         op->getAttrOfType<DenseI32ArrayAttr>(kMetaWSPartitionAttrName) ||
+  return op->getAttrOfType<DenseI32ArrayAttr>(kAsyncTaskIdAttrName) ||
+         op->getAttrOfType<DenseI32ArrayAttr>(kPartitionAttrName) ||
          (isa<scf::ForOp, scf::WhileOp>(op) &&
           op->hasAttr(kWarpSpecializeAttrName));
 }
 
-static bool containsMetaWarpSpecializationRequest(Operation *root) {
+// One walk for both the function and module predicates. With
+// `countWarpSpecializeOp`, an existing ttg.warp_specialize region (e.g. from
+// TLX) also counts as a request.
+static bool containsMetaWarpSpecializationRequest(Operation *root,
+                                                  bool countWarpSpecializeOp) {
   return root
-      ->walk([](Operation *op) {
-        return triton::requestsMetaWarpSpecialization(op)
-                   ? WalkResult::interrupt()
-                   : WalkResult::advance();
-      })
-      .wasInterrupted();
-}
-
-bool mlir::triton::isMetaWarpSpecializedFunc(triton::FuncOp funcOp) {
-  return containsMetaWarpSpecializationRequest(funcOp);
-}
-
-bool mlir::triton::requestsMetaWarpSpecialization(ModuleOp mod) {
-  return mod
-      ->walk([](Operation *op) {
-        return isa<ttg::WarpSpecializeOp>(op) ||
+      ->walk([&](Operation *op) {
+        return (countWarpSpecializeOp && isa<ttg::WarpSpecializeOp>(op)) ||
                        triton::requestsMetaWarpSpecialization(op)
                    ? WalkResult::interrupt()
                    : WalkResult::advance();
@@ -902,12 +891,22 @@ bool mlir::triton::requestsMetaWarpSpecialization(ModuleOp mod) {
       .wasInterrupted();
 }
 
+bool mlir::triton::isMetaWarpSpecializedFunc(triton::FuncOp funcOp) {
+  return containsMetaWarpSpecializationRequest(funcOp,
+                                               /*countWarpSpecializeOp=*/false);
+}
+
+bool mlir::triton::moduleRequestsMetaWarpSpecialization(ModuleOp mod) {
+  return containsMetaWarpSpecializationRequest(mod,
+                                               /*countWarpSpecializeOp=*/true);
+}
+
 bool mlir::triton::isMetaWSEnabled(Operation *op) {
   auto mod = dyn_cast<ModuleOp>(op);
   if (!mod)
     mod = op->getParentOfType<ModuleOp>();
   if (mod)
-    if (auto attr = mod->getAttrOfType<BoolAttr>("ttg.use_meta_ws"))
+    if (auto attr = mod->getAttrOfType<BoolAttr>(kUseMetaWSAttrName))
       return attr.getValue();
   return triton::tools::getBoolEnv("TRITON_USE_META_WS");
 }
