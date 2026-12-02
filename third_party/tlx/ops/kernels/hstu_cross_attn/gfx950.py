@@ -134,6 +134,7 @@ import triton.language as tl
 
 # @manual=//triton:triton
 import triton.language.extra.tlx as tlx
+from triton.language.extra.libdevice import fast_dividef
 from ._backward_pipeline import _tlx_gfx950_cross_attn_v3_ttgir_bwd
 from ._backward_small import coarse_softmax_backward, compact_softmax_backward, small_softmax_backward
 from ._backward_retained import retained_softmax_backward
@@ -489,6 +490,7 @@ def _tlx_gfx950_cross_attn_fwd_consume_kv(
     HAS_CAUSAL: tl.constexpr,
     LAZY_RESCALE: tl.constexpr = False,
     RESCALE_THRESHOLD: tl.constexpr = 0.0,
+    SILU_EXPONENT: tl.constexpr = False,
 ):
     """Both dots for one KV tile.
 
@@ -515,6 +517,14 @@ def _tlx_gfx950_cross_attn_fwd_consume_kv(
             act_qk, acc, l_i, m_i = _forward_softmax_lazy(qk, alpha, valid_mask, m_i, acc, l_i, RESCALE_THRESHOLD)
         else:
             act_qk, acc, l_i, m_i = forward_softmax_activation_scaled_alpha(qk, alpha, valid_mask, m_i, acc, l_i)
+    elif SILU_EXPONENT:
+        # `alpha` is -log2(e) times the caller's, so s is the sigmoid's base-2 exponent and
+        # silu = s * rcp(fma(exp2(s), -log2(e), -log2(e))): three VALU ops per score around the exp and the
+        # reciprocal, where scaling, negating for the exp, adding 1 and multiplying back take four.
+        s = qk * alpha
+        act_qk = s * fast_dividef(1.0, tl.fma(tl.math.exp2(s), -1.4426950408889634, -1.4426950408889634))
+        if MASKED or HAS_CAUSAL:
+            act_qk = tl.where(valid_mask, act_qk, 0.0)
     else:
         masked_alpha = tl.where(valid_mask, alpha, 0.0)
         qk = qk * masked_alpha
@@ -901,6 +911,9 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 if alpha < 0:
                     q = -q
                     alpha = -alpha
+    elif SHARED_KV:
+        # The SiLU's base-2 exponent scale (`SILU_EXPONENT` in `_tlx_gfx950_cross_attn_fwd_consume_kv`).
+        alpha = alpha * -1.4426950408889634
 
     # Head- and sequence-offset the bases once; the per-block pointers below are
     # then a BLOCK_N stride off these. `tlx.async_load` takes a pointer tensor,
@@ -1072,6 +1085,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 HAS_CAUSAL=HAS_CAUSAL,
                 LAZY_RESCALE=LAZY_RESCALE,
                 RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+                SILU_EXPONENT=not IS_SOFTMAX,
             )
 
         # Drain the unconsumed tail prefetch before reusing buffer 0, so that
@@ -1115,6 +1129,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
             HAS_CAUSAL=HAS_CAUSAL,
             LAZY_RESCALE=LAZY_RESCALE,
             RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+            SILU_EXPONENT=not IS_SOFTMAX,
         )
     else:
         # Main loop - no masking needed for non-last kv blocks
