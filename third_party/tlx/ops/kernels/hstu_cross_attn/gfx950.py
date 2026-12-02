@@ -101,11 +101,12 @@ so the tile stays live to the end of the block and `async_load_wait_group(0)`
 has to drain before the next fetch can start. The two buffers put LDS back to
 what the distinct-K/V path already used, so this is not a new occupancy cost.
 
-Double-buffering needs a workgroup barrier per iteration, and it is
-load-bearing rather than defensive: iteration i+1 fetches into the buffer
-iteration i has just finished reading, and waves within the workgroup are free
-to skew, so without the rendezvous a fast wave can overwrite a tile a slow wave
-is still consuming. The tail is drained with an explicit
+Double-buffering needs a workgroup barrier per iteration: iteration i+1
+fetches into the buffer iteration i has just finished reading, and waves within
+the workgroup are free to skew, so without the rendezvous a fast wave can
+overwrite a tile a slow wave is still consuming. The compiler inserts it in
+front of the fetch, so the loop has no `tl.debug_barrier()` of its own. The
+tail is drained with an explicit
 `async_load_wait_group(0)` before buffer 0 is reused for the masked last block,
 so the unconsumed prefetch cannot land on top of it.
 
@@ -1007,10 +1008,12 @@ def _tlx_gfx950_cross_attn_fwd_compute(
         # PV dot reads the same buffer as the QK dot, so the tile is live until
         # late in the block.
         #
-        # The barrier is load-bearing, not decorative. Iteration i+1
-        # issues into the buffer iteration i just finished reading, and waves
-        # in the workgroup are free to skew, so without the rendezvous a fast
-        # wave can overwrite a tile a slow wave is still consuming.
+        # Iteration i+1 issues into the buffer iteration i just finished
+        # reading, and waves in the workgroup are free to skew, so a fast wave
+        # must not overwrite a tile a slow wave is still consuming. The
+        # compiler puts a workgroup barrier in front of each fetch for that
+        # (and one in front of the read of the landed tile), so the loop adds
+        # none of its own.
         if last_block_start_n > 0:
             _tlx_gfx950_cross_attn_fwd_issue_kv(
                 0,
@@ -1070,7 +1073,6 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 LAZY_RESCALE=LAZY_RESCALE,
                 RESCALE_THRESHOLD=RESCALE_THRESHOLD,
             )
-            tl.debug_barrier()
 
         # Drain the unconsumed tail prefetch before reusing buffer 0, so that
         # stale copy cannot land on top of the masked tile fetched below.
