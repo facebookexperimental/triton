@@ -158,7 +158,7 @@ Run them from `fbsource/fbcode`:
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 buck2 run @mode/opt -m ovr_config//triton:beta \
-  -c fbcode.nvcc_arch=b200a -m ovr_config//third-party/cuda/constraints:12.8 \
+  -c fbcode.nvcc_arch=b200a \
   --agent-context direct_call=true --agent-context reason="Check fused weight and bias gradients" \
   fbsource//third-party/triton/beta/triton:py_tlx_ops_blackwell_test -- -s --tb=short -v
 ```
@@ -175,7 +175,7 @@ From `fbsource/fbcode`:
 ```bash
 CUDA_VISIBLE_DEVICES=1 ../third-party/triton/beta/triton/third_party/tlx/denoise.sh \
   buck2 run @mode/opt -m ovr_config//triton:beta \
-  -c fbcode.nvcc_arch=b200a -m ovr_config//third-party/cuda/constraints:12.8 \
+  -c fbcode.nvcc_arch=b200a \
   -c fbcode.enable_gpu_sections=true \
   --agent-context direct_call=true --agent-context reason="Benchmark tlx.ops linear gradients" \
   fbcode//pytorch/tritonbench:run_tlx -- \
@@ -190,7 +190,7 @@ From `fbsource/fbcode`, on an idle B200:
 ```bash
 CUDA_VISIBLE_DEVICES=1 ../third-party/triton/beta/triton/third_party/tlx/denoise.sh \
   buck2 run @mode/opt -m ovr_config//triton:beta \
-  -c fbcode.nvcc_arch=b200a -m ovr_config//third-party/cuda/constraints:12.8 \
+  -c fbcode.nvcc_arch=b200a \
   --agent-context direct_call=true --agent-context reason="Benchmark fused weight and bias gradients" \
   fbsource//third-party/triton/beta/triton:py_tlx_mm_bias_grad_perf -- \
   --space full --json /tmp/mm_bias_grad_benchmark.json
