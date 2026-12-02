@@ -79,6 +79,12 @@ PackedArithInstructionSpec getPackedArithInstructionSpec(PackedArithOp op);
 unsigned getPackedArithFp4Axis(PackedArithOp op);
 
 constexpr static char AttrTwoCTAsName[] = "ttng.two-ctas";
+// Set by autoWS code partitioning on a nvws.consumer_release whose partition
+// read the buffer through the generic proxy. Token lowering keeps it on the
+// resulting arrive only when another partition refills the buffer with TMA,
+// and ProxyFenceInsertion puts a proxy fence before every marked arrive
+// (mbarrier or named barrier), wherever the barrier passes have moved it.
+constexpr static char kFenceGenericReadsAttrName[] = "ttng.fence_generic_reads";
 
 inline bool getModuleTwoCTAs(ModuleOp mod) {
   auto attr = mod->getAttrOfType<BoolAttr>(AttrTwoCTAsName);
