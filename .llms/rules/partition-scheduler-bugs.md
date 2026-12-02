@@ -144,6 +144,12 @@
 - **Fix**: create all inline producer-acquire/commit and consumer-wait/release endpoints through `createWithAsyncTaskIds`, and attach the reverse destination task to consumer endpoints. This makes every endpoint visible to channel-graph and ordered-region injection before subtiled-region lowering.
 - **Lit test**: `ws_code_partition_subtiled_region.mlir` is no longer XFAIL and checks `channelGraph` plus `dstTask` on all four inline endpoints.
 
+### 37. Single-K-tile accumulator stays single-buffered in TMEM → WAR race across tiles (2026-09-30, fixed)
+- **Symptom**: Silent wrong answers (12.8% of elements) in a persistent autoWS addmm with a pointer-loaded bias when `K == BLOCK_K` and there are more tiles than SMs. Tiles beyond the first wave are wrong. `k_tiles > 1` and the no-bias kernel are correct.
+- **Root cause** (`WSMemoryPlanner.cpp`): `TritonCombineOps` folds `acc + bias` into the MMA, and with one K tile there is no K loop, so the MMA sits directly in the tile loop and its accumulator is initialised by a `tmem_store` every iteration. The loop scheduler puts that init at stage 0 and the epilogue `tmem_load` at stage 2. The TMEM post-processing only multi-buffers allocs with `hasLoopCarriedAccToken`, so this alloc keeps `buffer.copy = 1`, and the NS=3 prologue stores tiles t0 and t1 before loading t0.
+- **Fix**: Also treat an alloc as multi-bufferable when it is the accumulator of an MMAv5 that sits directly in the loop body and a `tmem_store` writes it before any other access in that body (its value is dead across iterations). `createBufferForAllocs` already rotates such allocs by the loop's accumCnt; the alloc now gets `buffer.copy > 1`. The first-access-is-a-store condition matters: a first version that accepted any MMAv5 user in the loop body also multi-buffered FA's per-iteration S/P allocs and its rescaled O accumulator (`test_autows_auto_tma.py::test_plain_fa_fwd_ws*`: ill-formed SMEM reuse group abort, then wrong O).
+- **Test**: `test_autows_addmm.py::test_autows_addmm_pointer_bias_single_k_tile` (`K=128` fails without the fix, `K=256` is the loop-carried control).
+
 ## Debugging Workflow
 - `t.dump` captures IR after each WarpSpec pass (doTaskIdPropagate → doBufferAllocation → doMemoryPlanner → doCodePartition → ...)
 - IR after PartitionSchedulingMeta uses `ttg.partition = array<i32: N>` attributes (not `async_task_id`)
