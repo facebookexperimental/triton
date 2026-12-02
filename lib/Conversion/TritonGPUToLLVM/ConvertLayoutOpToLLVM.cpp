@@ -99,7 +99,10 @@ struct ConvertLayoutOpConversion
   LogicalResult lowerMixedRadixConversion(
       ConvertLayoutOp op, const MixedRadixConversionPlan &plan,
       OpAdaptor adaptor, ConversionPatternRewriter &rewriter) const {
-    assert(plan.supported() && "the verifier rejects unsupported plans");
+    // A convert created after the last verification can still carry an
+    // unsupported plan.
+    if (!plan.supported())
+      return op.emitError(*plan.unsupportedReason);
     auto loc = op.getLoc();
     auto kRegister = StringAttr::get(op.getContext(), "register");
     auto dstTy = op.getType();
@@ -133,7 +136,8 @@ struct ConvertLayoutOpConversion
       ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
       Operation *sourceOp,
       std::optional<std::pair<Value, Value>> distributedCoordinates,
-      const MixedRadixConversionPlan *plan) const {
+      const MixedRadixConversionPlan *plan,
+      const LinearLayout *scratch = nullptr) const {
     auto *ctx = rewriter.getContext();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     // We handle transformations recursively as they all need a preprocessing
@@ -169,13 +173,14 @@ struct ConvertLayoutOpConversion
       return outVals;
     }
 
-    // The owner predicate handles broadcast source registers. A transpose
-    // moves its odd tiles on the swizzled pow2 path, which keeps a vector on
-    // both sides.
+    // The owner predicate handles broadcast source registers. Swizzled odd
+    // tiles use the scratch the AMD allocation sizes; NVIDIA moves odd tiles in
+    // its own pattern, so here it gets none and the linear scratch it sizes.
     if (plan) {
       bool blockScope = plan->scope == triton::MixedRadixConversionScope::Block;
-      if (auto tiles = getMixedRadixTransposeTiles(
-              srcLayout, dstLayout, llvmElemTy.getIntOrFloatBitWidth()))
+      if (auto tiles = getMixedRadixSwizzledTiles(
+              srcLayout, dstLayout, llvmElemTy.getIntOrFloatBitWidth(),
+              plan->sharedTiling, targetInfo))
         return transferMixedRadixThroughSharedMemory(
             loc, rewriter, targetInfo, srcLayout, dstLayout, inVals, llvmElemTy,
             smemBase, plan->sourceFreeVariableMasks, blockScope,
@@ -184,7 +189,7 @@ struct ConvertLayoutOpConversion
                 ArrayRef<Value> vals) {
               return transferSwizzlingLocalMemImpl(
                   loc, rewriter, src, dst, vals, llvmElemTy, smemBase, sourceOp,
-                  distributedCoordinates, /*plan=*/nullptr);
+                  distributedCoordinates, /*plan=*/nullptr, &*tiles->scratch);
             });
       return transferMixedRadixThroughSharedMemory(
           loc, rewriter, targetInfo, srcLayout, dstLayout, inVals, llvmElemTy,
@@ -196,6 +201,7 @@ struct ConvertLayoutOpConversion
     // Remove broadcasting in src
     auto removeBroadcastSrc = actionRemoveBroadcastedRegs(srcLayout);
     if (!removeBroadcastSrc.isIdentity()) {
+      assert(!scratch && "odd tiles have no broadcast registers");
       auto prmtSrc = removeBroadcastSrc.apply(srcLayout);
       auto newInVals = removeBroadcastSrc.apply(inVals);
       return transferSwizzlingLocalMemImpl(
@@ -206,6 +212,7 @@ struct ConvertLayoutOpConversion
     // Remove broadcasting in dst
     auto removeBroadcastDst = actionRemoveBroadcastedRegs(dstLayout);
     if (!removeBroadcastDst.isIdentity()) {
+      assert(!scratch && "odd tiles have no broadcast registers");
       auto prmtDst = removeBroadcastDst.apply(dstLayout);
       auto outVals = transferSwizzlingLocalMemImpl(
           loc, rewriter, srcLayout, prmtDst, inVals, llvmElemTy, smemBase,
@@ -220,8 +227,9 @@ struct ConvertLayoutOpConversion
     int32_t vecBitwidth =
         triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
     auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
-    auto smem = optimalSwizzlingLdSt(srcLayout, dstLayout, bitwidth, numBanks,
-                                     srcTile, dstTile);
+    auto smem = scratch ? *scratch
+                        : optimalSwizzlingLdSt(srcLayout, dstLayout, bitwidth,
+                                               numBanks, srcTile, dstTile);
 
     // Extract reps from smem
     auto kReg = str_attr("register");

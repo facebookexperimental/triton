@@ -1032,23 +1032,101 @@ int32_t getMixedRadixSharedRunLength(const LinearLayout &layout, int32_t dim,
   return getMixedRadixSharedRun(layout, toOffset, bitwidth);
 }
 
-std::optional<MixedRadixSharedTiling>
-getMixedRadixTransposeTiles(const LinearLayout &src, const LinearLayout &dst,
-                            unsigned bitwidth) {
+SmallVector<unsigned> getLinearScratchOrder(const LinearLayout &src,
+                                            const LinearLayout &dst,
+                                            unsigned bitwidth) {
+  auto kReg =
+      StringAttr::get(src.getInDimNames().begin()->getContext(), "register");
+  int32_t numSrc = src.getInDimSize(kReg), numDst = dst.getInDimSize(kReg);
+  int32_t fastest = 0, fewest = numSrc + numDst + 1;
+  for (int32_t dim = 0; dim < src.getNumOutDims(); ++dim) {
+    int32_t accesses =
+        numSrc / getMixedRadixSharedRunLength(src, dim, bitwidth) +
+        numDst / getMixedRadixSharedRunLength(dst, dim, bitwidth);
+    if (accesses < fewest) {
+      fewest = accesses;
+      fastest = dim;
+    }
+  }
+  SmallVector<unsigned> order{static_cast<unsigned>(fastest)};
+  for (int32_t dim = 0; dim < src.getNumOutDims(); ++dim)
+    if (dim != fastest)
+      order.push_back(dim);
+  return order;
+}
+
+// A pow2 tile's offsets in linear scratch, in getLinearScratchOrder.
+static LinearLayout getLinearScratchLayout(const LinearLayout &src,
+                                           const LinearLayout &dst,
+                                           unsigned bitwidth) {
+  auto *ctx = src.getInDimNames().begin()->getContext();
+  SmallVector<int32_t> dimStart{0};
+  for (int32_t size : src.getOutDimSizes())
+    dimStart.push_back(dimStart.back() + llvm::Log2_32(size));
+  std::vector<std::vector<int32_t>> offsets;
+  for (unsigned dim : getLinearScratchOrder(src, dst, bitwidth))
+    for (int32_t bit = dimStart[dim]; bit < dimStart[dim + 1]; ++bit)
+      offsets.push_back({1 << bit});
+  return LinearLayout({{StringAttr::get(ctx, "offset"), offsets}},
+                      src.flattenOuts().getOutDims(),
+                      /*requireSurjective=*/true)
+      .reshapeOuts(to_vector(src.getOutDims()));
+}
+
+std::optional<MixedRadixSharedTiling> getMixedRadixSwizzledTiles(
+    const LinearLayout &src, const LinearLayout &dst, unsigned bitwidth,
+    const std::optional<MixedRadixSharedTiling> &linear, int32_t numBanks,
+    LdStTilesFn ldStTiles, SharedAccessFn access) {
   auto tiles = getMixedRadixSharedTiles(src, dst);
   if (!tiles)
     return std::nullopt;
-  bool srcVector = false, dstVector = false;
+  bool srcVector = false, dstVector = false, sameDim = false;
   for (int32_t dim = 0; dim < src.getNumOutDims(); ++dim) {
     int32_t srcRun = getMixedRadixSharedRunLength(src, dim, bitwidth);
     int32_t dstRun = getMixedRadixSharedRunLength(dst, dim, bitwidth);
-    if (srcRun > 1 && dstRun > 1)
-      return std::nullopt;
+    sameDim |= srcRun > 1 && dstRun > 1;
     srcVector |= srcRun > 1;
     dstVector |= dstRun > 1;
   }
-  if (!srcVector || !dstVector)
+  bool transpose = !sameDim && srcVector && dstVector;
+  const LinearLayout &srcTile = tiles->sourceTile;
+  const LinearLayout &dstTile = tiles->destinationTile;
+  auto swizzle = [&](bool widen) {
+    auto [loadTile, storeTile] =
+        ldStTiles(getVecBitwidthLdSt(srcTile, dstTile, bitwidth));
+    return optimalSwizzlingLdSt(srcTile, dstTile, bitwidth, numBanks, storeTile,
+                                loadTile, widen ? ldStTiles : LdStTilesFn());
+  };
+  auto cycles = [&](const LinearLayout &smem, int32_t *log2Ways = nullptr) {
+    return sharedTransferCycles(srcTile, dstTile, smem, bitwidth, access,
+                                log2Ways);
+  };
+  auto kReps =
+      StringAttr::get(src.getInDimNames().begin()->getContext(), "reps");
+  int32_t linearLog2Ways = 0;
+  int64_t linearCycles = cycles(
+      getLinearScratchLayout(srcTile, dstTile, bitwidth), &linearLog2Ways);
+  std::optional<LinearLayout> unwidened;
+  if (transpose)
+    unwidened = swizzle(false);
+  // Widen only past 2-way linear scratch (a transpose else keeps the unwidened
+  // swizzle): at 2-way, the address registers a swizzle adds can cost more than
+  // the bank cycles it saves, and the model prices banks only.
+  if (linearLog2Ways > 1) {
+    LinearLayout widened = swizzle(true);
+    bool sameRounds =
+        widened.getTotalOutDimSize() / widened.getInDimSize(kReps) ==
+        product(
+            to_vector((linear ? linear->sourceTile : src).getOutDimSizes()));
+    if (sameRounds &&
+        cycles(widened) < (unwidened ? cycles(*unwidened) : linearCycles)) {
+      tiles->scratch = std::move(widened);
+      return tiles;
+    }
+  }
+  if (!unwidened)
     return std::nullopt;
+  tiles->scratch = std::move(*unwidened);
   return tiles;
 }
 
