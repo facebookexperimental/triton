@@ -324,8 +324,9 @@ void init_triton_nvidia(py::module &&m) {
   init_triton_hopper_passes(passes.def_submodule("hopper"));
 
   m.def("requests_warp_specialization", [](mlir::ModuleOp &mod) {
-    return mlir::triton::requestsMetaWarpSpecialization(mod);
+    return mlir::triton::moduleRequestsMetaWarpSpecialization(mod);
   });
+  m.attr("USE_META_WS_ATTR_NAME") = mlir::triton::kUseMetaWSAttrName.str();
 
   // load dialects
   m.def("load_dialects", [](mlir::MLIRContext &context) {
