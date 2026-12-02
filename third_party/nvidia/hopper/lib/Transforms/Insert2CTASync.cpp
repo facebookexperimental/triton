@@ -382,7 +382,7 @@ static unsigned getAllocDepth(Value v) {
 // are gated on the leader's MMA releasing a slot), and a shallower barrier
 // would let it lap the phase bit and deadlock the pair. Mirrors TLX, which
 // allocates its 2-CTA barrier with NUM_SMEM_BUFFERS slots.
-static unsigned getOperandPipelineDepth(ttng::TCGen5MMAOp mma) {
+static unsigned getOperandPipelineDepth(ttng::MMAv5OpInterface mma) {
   // Floor of 1: operands that are not multi-buffered cannot be produced ahead,
   // so the follower cannot drift and a single slot is correct.
   unsigned depth = 1;
@@ -417,7 +417,7 @@ static unsigned getOperandPipelineDepth(ttng::TCGen5MMAOp mma) {
 // MMA. The barrier must be allocated externally (before the containing loop
 // if the MMA is in a loop).
 static LogicalResult
-insertSyncBeforeMMA(ttng::TCGen5MMAOp mma, Value barrierAlloc,
+insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
                     Operation *phaseScope, unsigned baseIdx, unsigned depth,
                     const RunningIterCounts &counts, bool requireExact) {
   MLIRContext *ctx = mma->getContext();
@@ -508,7 +508,7 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    if (!ttng::is2CTA(moduleOp))
+    if (!ttg::isPhysicalCluster(moduleOp))
       return;
 
     // Skip TLX kernels — they manage their own cross-CTA sync via
@@ -517,8 +517,8 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       return;
 
     // Collect 2-CTA MMA ops that need cross-CTA sync insertion.
-    SmallVector<ttng::TCGen5MMAOp> twoCTAMMAOps;
-    moduleOp->walk([&](ttng::TCGen5MMAOp mma) {
+    SmallVector<ttng::MMAv5OpInterface> twoCTAMMAOps;
+    moduleOp->walk([&](ttng::MMAv5OpInterface mma) {
       if (mma.getTwoCtas())
         twoCTAMMAOps.push_back(mma);
     });
@@ -546,8 +546,8 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
 
     // Group MMAs by their containing scf.for loop. Allocate one cross-CTA
     // barrier slot per MMA in each loop.
-    DenseMap<Operation *, SmallVector<ttng::TCGen5MMAOp>> loopToMMAs;
-    SmallVector<ttng::TCGen5MMAOp> nonLoopMMAs;
+    DenseMap<Operation *, SmallVector<ttng::MMAv5OpInterface>> loopToMMAs;
+    SmallVector<ttng::MMAv5OpInterface> nonLoopMMAs;
 
     for (auto mma : twoCTAMMAOps) {
       auto forOp = mma->getParentOfType<scf::ForOp>();

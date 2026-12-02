@@ -459,6 +459,54 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// The pass must reach tc_gen5_mma_scaled too, not just the plain MMA. It walks
+// MMAv5OpInterface for exactly this reason: a 2-CTA scaled MMA that gets no
+// rendezvous runs the collective MMA without waiting for the peer's B half.
+#shared_s = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8}>
+#smem_s = #ttg.shared_memory
+#tmem_s = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, twoCTAs = true>
+#tmem_scales_s = #ttng.tensor_memory_scales_encoding<>
+
+// CHECK-LABEL: @test_2cta_sync_scaled_mma
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  tt.func @test_2cta_sync_scaled_mma(
+      %abuf: !ttg.memdesc<2x128x64xi8, #shared_s, #smem_s, mutable>,
+      %bbuf: !ttg.memdesc<2x64x64xi8, #shared_s, #smem_s, mutable>,
+      %sa: !ttg.memdesc<128x2xi8, #tmem_scales_s, #ttng.tensor_memory>,
+      %sb: !ttg.memdesc<128x2xi8, #tmem_scales_s, #ttng.tensor_memory>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem_s, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token) {
+    %true = arith.constant true
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c0_i32 = arith.constant 0 : i32
+    // Barrier array matches the depth-2 operand buffers, and the rendezvous is
+    // emitted before the scaled MMA.
+    // CHECK: %[[BARS:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64
+    // CHECK-COUNT-2: ttng.init_barrier %{{.*}}, 2
+    // CHECK: scf.for
+    // CHECK:   %[[BAR:.*]] = ttg.memdesc_index %[[BARS]]
+    // CHECK:   ttng.map_to_remote_buffer %[[BAR]]
+    // CHECK:   ttng.arrive_barrier
+    // CHECK:   ttng.wait_barrier %[[BAR]]
+    // CHECK:   ttng.tc_gen5_mma_scaled
+    scf.for %iv = %c0 to %c4 step %c1 {
+      %a = ttg.memdesc_index %abuf[%c0_i32] : !ttg.memdesc<2x128x64xi8, #shared_s, #smem_s, mutable> -> !ttg.memdesc<128x64xi8, #shared_s, #smem_s, mutable>
+      %b = ttg.memdesc_index %bbuf[%c0_i32] : !ttg.memdesc<2x64x64xi8, #shared_s, #smem_s, mutable> -> !ttg.memdesc<64x64xi8, #shared_s, #smem_s, mutable>
+      %tok = ttng.tc_gen5_mma_scaled %a, %b, %acc[%acc_tok], %sa, %sb, %true, %true lhs = e4m3 rhs = e4m3 {two_ctas} :
+        !ttg.memdesc<128x64xi8, #shared_s, #smem_s, mutable>,
+        !ttg.memdesc<64x64xi8, #shared_s, #smem_s, mutable>,
+        !ttg.memdesc<128x128xf32, #tmem_s, #ttng.tensor_memory, mutable>,
+        !ttg.memdesc<128x2xi8, #tmem_scales_s, #ttng.tensor_memory>,
+        !ttg.memdesc<128x2xi8, #tmem_scales_s, #ttng.tensor_memory>
+    }
+    tt.return
+  }
+}
+
+// -----
+
 // B is multi-buffered but reaches the MMA through a memdesc_trans, and A is
 // single-buffered so nothing else supplies the depth. The view walk has to
 // follow the trans or the barrier collapses to one slot and the pair can lap
