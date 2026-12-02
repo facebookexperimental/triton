@@ -350,6 +350,10 @@ def _shared_kv_8w_lengths(batch, seed):
 @pytest.mark.parametrize("num_softmax_heads", [0, 2])
 @pytest.mark.parametrize("heads_kv", [1, 2])
 def test_hstu_cross_attn_shared_kv_8w(dtype, num_softmax_heads, heads_kv, monkeypatch):
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch, which the smoke space leaves on the tiled kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
     calls = _observe_shared_kv_8w(monkeypatch)
     lengths_kv, lengths_q = _shared_kv_8w_lengths(78, 1071)
     torch.manual_seed(1071)
@@ -361,30 +365,76 @@ def test_hstu_cross_attn_shared_kv_8w(dtype, num_softmax_heads, heads_kv, monkey
 
 @requires_gfx950
 @pytest.mark.parametrize(
-    "mean_q,num_softmax_heads,enabled,taken",
+    "q_len,enabled,taken",
     [
-        (200, 1, "1", True),
-        (180, 1, "1", False),
-        (200, 0, "1", True),
-        (180, 0, "1", False),
-        (300, 1, "0", False),
+        (256, "1", True),  # every 256-row tile full
+        (250, "1", True),  # 98% full, past MIN_TILE_FILL
+        (160, "1", False),  # below MIN_MEAN_Q_ROWS
+        (200, "1", False),  # in between: timed, and the smoke space times nothing
+        (256, "0", False),
+        (160, "force", True),
     ],
 )
-def test_hstu_cross_attn_shared_kv_8w_dispatch(mean_q, num_softmax_heads, enabled, taken, monkeypatch):
-    # Shared-K/V forwards with more than 64 sequences take the 8-wave kernel when the mean q rows per sequence reach
-    # the activation's threshold (`MIN_MEAN_Q_ROWS_SOFTMAX` / `MIN_MEAN_Q_ROWS_SILU`), unless it is turned off.
+def test_hstu_cross_attn_shared_kv_8w_dispatch(q_len, enabled, taken, monkeypatch):
+    # Shared-K/V forwards with more than 64 sequences take the tiled kernel below a mean of `MIN_MEAN_Q_ROWS` q rows
+    # per sequence and the 8-wave kernel when its 256-row tiles are at least `MIN_TILE_FILL` full; the env var
+    # turns the 8-wave kernel off or forces it.
     from triton.tlx.ops import hstu_cross_attn
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
     monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, enabled)
     calls = _observe_shared_kv_8w(monkeypatch)
     batch = 80
-    lengths_q = [mean_q] * batch
-    lengths_q[0], lengths_q[1] = mean_q - 40, mean_q + 40
-    a = _inference_inputs([300] * batch, lengths_q, heads=1)
-    a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
-    hstu_cross_attn(**a, shared_kv=True, space="smoke")
-    assert bool(calls) == taken
+    for num_softmax_heads in (0, 1):
+        a = _inference_inputs([300] * batch, [q_len] * batch, heads=1)
+        a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+        calls.clear()
+        hstu_cross_attn(**a, shared_kv=True, space="smoke")
+        assert bool(calls) == taken
+
+
+@requires_gfx950
+@pytest.mark.parametrize("faster", ["8w", "tiled"])
+def test_hstu_cross_attn_shared_kv_8w_timed_route(faster, monkeypatch):
+    # Between the two untimed regions the first call of an autotune key times the 8-wave kernel against the tuned
+    # tiled kernel, and that key keeps the faster one. The benchmarker is replaced by one that launches once and
+    # reports a fixed time per kernel.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    calls = _observe_shared_kv_8w(monkeypatch)
+    tuner = gfx950._tlx_gfx950_cross_attn_fwd.curated
+    benched = []
+
+    def bench(launch, quantiles):
+        before = len(calls)
+        launch()
+        benched.append("8w" if len(calls) > before else "tiled")
+        return [1.0 if benched[-1] == faster else 2.0] * len(quantiles)
+
+    monkeypatch.setattr(tuner, "do_bench", bench)
+    monkeypatch.setattr(gfx950._SHARED_KV_ROUTES, "cache", {})
+    tuned = set(tuner.cache)
+    batch = 80
+    torch.manual_seed(1101)
+    a = _inference_inputs([300] * batch, [200] * batch, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    try:
+        with torch.inference_mode():
+            first = hstu_cross_attn(**a, shared_kv=True).clone()
+            assert benched[-2:] == ["tiled", "8w"]
+            assert list(gfx950._SHARED_KV_ROUTES.cache.values()) == [faster]
+            calls.clear()
+            benched.clear()
+            again = hstu_cross_attn(**a, shared_kv=True)
+    finally:
+        # The fake timings tuned the tiled kernel to an arbitrary config; clearing also drops the launch fast path's
+        # copy of it.
+        if set(tuner.cache) - tuned:
+            tuner.cache.clear()
+    assert not benched
+    assert len(calls) == (faster == "8w")
+    assert torch.equal(first, again)
 
 
 @requires_gfx950
@@ -424,6 +474,10 @@ def test_hstu_cross_attn_shared_kv_8w_cuda_graphs(monkeypatch):
     # capture; repeated launches are bitwise equal.
     from triton.tlx.ops import hstu_cross_attn
 
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch; the test is about the 8-wave kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
     calls = _observe_shared_kv_8w(monkeypatch)
     lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1091)
     torch.manual_seed(1091)

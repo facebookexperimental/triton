@@ -138,7 +138,7 @@ from triton.language.extra.libdevice import fast_dividef
 from ._backward_pipeline import _tlx_gfx950_cross_attn_v3_ttgir_bwd
 from ._backward_small import coarse_softmax_backward, compact_softmax_backward, small_softmax_backward
 from ._backward_retained import retained_softmax_backward
-from ._forward_shared_kv import shared_kv_fwd, shared_kv_supported
+from ._forward_shared_kv import ROUTE_8W, ROUTE_TILED, ROUTE_TIMED, shared_kv_fwd, shared_kv_route, shared_kv_supported
 from ._forward_stream_k import stream_k_fwd, stream_k_supported
 from ..flash_attn.gfx950 import LAZY_RESCALE_THRESHOLD
 from ..hstu_attn._stubs import triton_autotune
@@ -296,10 +296,39 @@ SPLIT_SOFTMAX_DQ_NUM_STAGES: int = 1
 # sequences, all or no softmax heads) take the persistent stream-K kernel in `_forward_stream_k`; "0" keeps them
 # on the tiled kernel. For benchmarking and A/B tests.
 STREAM_K_ENV: str = "TLX_HSTU_CROSS_ATTN_STREAM_K"
-# Shared-K/V forwards past stream-K's sequence count whose q tiles are full enough on average
-# (`shared_kv_supported`) take the whole-tile 8-wave kernel in `_forward_shared_kv`; "0" keeps them on the tiled
-# kernel.
+# Shared-K/V forwards past stream-K's sequence count that the whole-tile 8-wave kernel in `_forward_shared_kv` can
+# run (`shared_kv_supported`) go to it or to the tiled kernel by `shared_kv_route`: one of the two outright where it
+# is far ahead, and otherwise the faster of the two as timed on the first call (`_timed_shared_kv_route`). "0" keeps
+# them all on the tiled kernel and "force" sends them all to the 8-wave kernel, for benchmarking and tests.
 SHARED_KV_8W_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_8W"
+
+
+class _TimedRoutes:
+    """`ROUTE_TILED` or `ROUTE_8W` per key of a timed shared-K/V forward. `cache` is cleared like an autotuner's."""
+
+    def __init__(self):
+        self.cache = {}
+
+
+_SHARED_KV_ROUTES = _TimedRoutes()
+
+
+def _timed_shared_kv_route(key, tiled, eight_wave) -> str:
+    """The faster of the launches `tiled` and `eight_wave`, timed once per `key` with the tiled kernel's autotune
+    benchmarker and after its own tuning, so the 8-wave kernel meets the tiled kernel's best config. The smoke space
+    times nothing and stays on the tiled kernel."""
+    route = _SHARED_KV_ROUTES.cache.get(key)
+    if route is None:
+        if _SPACE == "smoke":
+            return ROUTE_TILED
+        tiled()
+        eight_wave()
+        bench = _tlx_gfx950_cross_attn_fwd.select().do_bench
+        tiled_ms = bench(tiled, quantiles=(0.5, 0.2, 0.8))[0]
+        eight_wave_ms = bench(eight_wave, quantiles=(0.5, 0.2, 0.8))[0]
+        route = _SHARED_KV_ROUTES.cache[key] = ROUTE_8W if eight_wave_ms < tiled_ms else ROUTE_TILED
+    return route
+
 
 # Below the XCD regroup threshold, launch the tiles of the longest-KV
 # sequences first (longest-processing-time order): with ~3 waves of tiles of
@@ -1706,55 +1735,72 @@ def tlx_gfx950_cross_attn_fwd(
         stream_k_fwd(q, k, v, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out,
                      M if num_softmax_heads > 0 else None, num_cus)
         return out, M
-    if os.environ.get(SHARED_KV_8W_ENV, "1") == "1" and shared_kv_supported(q, k, Z, num_softmax_heads, shared_kv,
-                                                                            causal, truncate_method):
+    autotune_z = next_power_of_2(Z)
+    autotune_max_q_len = triton.cdiv(max_q_len, AUTOTUNE_Q_LEN_GRANULARITY) * AUTOTUNE_Q_LEN_GRANULARITY
+    autotune_max_kv_len = autotune_max_seq_len(max_seq_len)
+
+    def eight_wave():
         shared_kv_fwd(q, k, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out, M if num_softmax_heads > 0 else None,
                       max_q_len)
-        return out, M
 
-    _tlx_gfx950_cross_attn_fwd[grid](
-        alpha=alpha,
-        Z=Z,
-        H=H,
-        G=G,
-        Q=q,
-        K=k,
-        V=v,
-        Out=out,
-        stride_qm=q.stride(0),
-        stride_qh=q.stride(1),
-        stride_kn=k.stride(0),
-        stride_kh=k.stride(1),
-        stride_vn=v.stride(0),
-        stride_vh=v.stride(1),
-        stride_om=out.stride(0),
-        stride_oh=out.stride(1),
-        seq_offsets_q=seq_offsets_q,
-        seq_offsets=seq_offsets,
-        max_seq_len=max_seq_len,
-        attn_scale=attn_scale,
-        M=M,
-        stride_mm=stride_mm,
-        num_targets=num_targets,
-        MAX_Q_LEN=max_q_len,
-        AUTOTUNE_Z=next_power_of_2(Z),
-        AUTOTUNE_MAX_Q_LEN=triton.cdiv(max_q_len, AUTOTUNE_Q_LEN_GRANULARITY) * AUTOTUNE_Q_LEN_GRANULARITY,
-        AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(max_seq_len),
-        num_softmax_heads=num_softmax_heads,
-        HEAD_DIM=DimQ,
-        BLOCK_D_V=DimV,
-        SHARED_KV=shared_kv,
-        TRUNCATE_METHOD=truncate_method,
-        HAS_CAUSAL=causal,
-        HAS_NUM_TARGETS=num_targets is not None,
-        # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA.
-        LAZY_RESCALE=q.dtype == torch.bfloat16 and not causal,
-        RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
-        MAY_SKIP_EMPTY_TILES=may_skip_empty,
-        # Shared K/V runs three workgroups per CU, where packed fp32 ops stall behind the other waves' MFMAs: the
-        # unpacked forms are twice the instructions and still 1-3% faster on the training shapes.
-        disable_packed_fp32_ops=shared_kv,
-    )
+    def tiled():
+        _tlx_gfx950_cross_attn_fwd[grid](
+            alpha=alpha,
+            Z=Z,
+            H=H,
+            G=G,
+            Q=q,
+            K=k,
+            V=v,
+            Out=out,
+            stride_qm=q.stride(0),
+            stride_qh=q.stride(1),
+            stride_kn=k.stride(0),
+            stride_kh=k.stride(1),
+            stride_vn=v.stride(0),
+            stride_vh=v.stride(1),
+            stride_om=out.stride(0),
+            stride_oh=out.stride(1),
+            seq_offsets_q=seq_offsets_q,
+            seq_offsets=seq_offsets,
+            max_seq_len=max_seq_len,
+            attn_scale=attn_scale,
+            M=M,
+            stride_mm=stride_mm,
+            num_targets=num_targets,
+            MAX_Q_LEN=max_q_len,
+            AUTOTUNE_Z=autotune_z,
+            AUTOTUNE_MAX_Q_LEN=autotune_max_q_len,
+            AUTOTUNE_MAX_SEQ_LEN=autotune_max_kv_len,
+            num_softmax_heads=num_softmax_heads,
+            HEAD_DIM=DimQ,
+            BLOCK_D_V=DimV,
+            SHARED_KV=shared_kv,
+            TRUNCATE_METHOD=truncate_method,
+            HAS_CAUSAL=causal,
+            HAS_NUM_TARGETS=num_targets is not None,
+            # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA.
+            LAZY_RESCALE=q.dtype == torch.bfloat16 and not causal,
+            RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
+            MAY_SKIP_EMPTY_TILES=may_skip_empty,
+            # Shared K/V runs three workgroups per CU, where packed fp32 ops stall behind the other waves' MFMAs: the
+            # unpacked forms are twice the instructions and still 1-3% faster on the training shapes.
+            disable_packed_fp32_ops=shared_kv,
+        )
+
+    route = ROUTE_TILED
+    shared_kv_8w = os.environ.get(SHARED_KV_8W_ENV, "1")
+    if shared_kv_8w != "0" and shared_kv_supported(q, k, Z, num_softmax_heads, shared_kv, causal, truncate_method):
+        route = ROUTE_8W if shared_kv_8w == "force" else shared_kv_route(total_seq_len_q, Z, max_q_len)
+        if route == ROUTE_TIMED:
+            # The tiled kernel's autotune key, so the route is timed where that kernel is tuned.
+            key = (_SPACE, autotune_z, H, autotune_max_q_len, autotune_max_kv_len, num_softmax_heads, str(q.dtype),
+                   may_skip_empty)
+            route = _timed_shared_kv_route(key, tiled, eight_wave)
+    if route == ROUTE_8W:
+        eight_wave()
+    else:
+        tiled()
     return out, M
 
 

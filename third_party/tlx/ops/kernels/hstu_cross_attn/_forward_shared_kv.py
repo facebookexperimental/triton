@@ -96,12 +96,22 @@ NUM_XCDS = 8
 # Largest (sequence, head) group count ranked by cost; past it the groups go to the XCDs by index, as the MXFP8
 # varlen op does past its `_RANK_MAX_BATCH`.
 RANK_MAX_GROUPS = 4096
-# Smallest mean q rows per sequence that take this kernel, by activation. Below, too much of each 256-row tile is
-# empty and the autotuned tiled kernel (64- or 128-row tiles) wins: on the training shapes softmax is 5-7% slower
-# here at a mean of 160 rows and 4-5% faster at 256. SiLU, whose tiled kernel is relatively faster, is 9-11% slower
-# here at 160, level to 2% slower at 256 with q lengths spread over 2..512, and 7% faster on all-full tiles.
-MIN_MEAN_Q_ROWS_SOFTMAX = 192
-MIN_MEAN_Q_ROWS_SILU = 192
+# Which forward a shape this kernel can run takes (`shared_kv_route`): the autotuned tiled kernel (64- or 128-row
+# tiles), this kernel, or whichever of the two a timing of both picks. Neither the mean q rows per sequence nor the
+# tile fill orders the two kernels on its own. On MI350X, as this kernel's time over the tiled kernel's best config
+# (KV 4096, 1024 sequences, softmax / SiLU):
+#
+#   q lengths spread over 2..2m, mean m:   m=129 1.05/1.10   161 1.07/1.12   192 1.10/1.13   226 1.01/1.06
+#                                          254 0.96/1.03     322 0.99/1.06   380 0.94/1.01   513 0.92/1.00
+#   all sequences of q rows:               q=128 1.39/1.40   192 0.96/1.01   256 0.88/0.94   320 1.10/1.14
+#                                          384 1.07/1.13     512 0.87/0.94
+ROUTE_TILED, ROUTE_8W, ROUTE_TIMED = "tiled", "8w", "timed"
+# Below this mean of q rows per sequence the tiled kernel is taken untimed: too much of each 256-row tile is empty.
+MIN_MEAN_Q_ROWS = 176
+# From this fill of the 256-row tiles this kernel is taken untimed. The fill is a lower bound from host sizes, the
+# q rows over the tiles of Z sequences of max_q_len rows, so it is this high only for near-equal q lengths that
+# nearly fill their tiles.
+MIN_TILE_FILL = 0.95
 
 # --- Softmax. ------------------------------------------------------------------------------------------------------
 
@@ -580,16 +590,22 @@ def _build_schedule(seq_offsets_q, seq_offsets, H, total_q, max_q_len):
 
 def shared_kv_supported(q: torch.Tensor, k: torch.Tensor, Z: int, num_softmax_heads: int, shared_kv: bool, causal: bool,
                         truncate_method: str) -> bool:
-    """Whether a forward takes this kernel: shared K/V, the stream-K tile's constraints, and q tiles that are full
-    enough on average (`MIN_MEAN_Q_ROWS_SOFTMAX` / `MIN_MEAN_Q_ROWS_SILU`). The mean is q's row count over Z, so
-    the choice needs no offsets on the host."""
+    """Whether this kernel can run a forward: shared K/V and the stream-K tile's constraints."""
     H = q.shape[1]
-    if not (shared_kv and not causal and truncate_method == "none" and Z > 0
+    return (shared_kv and not causal and truncate_method == "none" and Z > 0
             and q.dtype in (torch.float16, torch.bfloat16) and q.shape[2] == HEAD_DIM and k.shape[2] == HEAD_DIM
-            and num_softmax_heads in (0, H) and q.stride(2) == 1 and k.stride(2) == 1):
-        return False
-    min_rows = MIN_MEAN_Q_ROWS_SOFTMAX if num_softmax_heads else MIN_MEAN_Q_ROWS_SILU
-    return q.shape[0] >= min_rows * Z
+            and num_softmax_heads in (0, H) and q.stride(2) == 1 and k.stride(2) == 1)
+
+
+def shared_kv_route(total_q: int, Z: int, max_q_len: int) -> str:
+    """The route of a forward `shared_kv_supported` accepts: `ROUTE_TILED` below `MIN_MEAN_Q_ROWS`, `ROUTE_8W` from
+    `MIN_TILE_FILL`, and `ROUTE_TIMED` in between, where the caller times both kernels. Both tests use q's row
+    count, Z and max_q_len only, so the choice needs no offsets on the host."""
+    if total_q < MIN_MEAN_Q_ROWS * Z:
+        return ROUTE_TILED
+    if total_q >= MIN_TILE_FILL * Z * triton.cdiv(max_q_len, BLOCK_M) * BLOCK_M:
+        return ROUTE_8W
+    return ROUTE_TIMED
 
 
 def shared_kv_fwd(q: torch.Tensor, k: torch.Tensor, seq_offsets: torch.Tensor, seq_offsets_q: torch.Tensor,
