@@ -3,6 +3,7 @@ name: MI300 runner smoke
 # Validates the runner end to end (GPU health, ROCm env, prebuilt wheel
 # install, one gfx942-gated GEMM) before MI300 joins the GPU test matrix.
 # Runs when this file changes, plus manual dispatch; nothing else triggers it.
+# (Touched 2026-12-02 to re-run against the setup-test-env torch-resolve fix.)
 on:
   workflow_dispatch:
     inputs:
