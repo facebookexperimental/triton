@@ -27,13 +27,18 @@ env:
   # Import test files by path, not by prepending their directories to
   # sys.path, so same-named test modules in different directories do not
   # collide (the perf suite failed with ImportError without it, #4001).
-  PYTEST_ADDOPTS: --import-mode=importlib
+  # Any test still running after 10 minutes dumps every thread's stack to the log.
+  PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600
 
 jobs:
   mi300-tlx-test:
     if: ${{ !cancelled() && github.repository_owner == 'facebookexperimental' && (fromJSON(inputs.plan).core.files[0] != null || fromJSON(inputs.plan).correctness.files[0] != null || fromJSON(inputs.plan).codegen.files[0] != null) }}
     runs-on: linux-fb-triton-mi300-1
     timeout-minutes: 240
+    env:
+      # A crashed xdist worker ends the session instead of being respawned: on
+      # MI300 the respawn hung the whole step until its 90-minute timeout.
+      PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
     permissions:
       contents: read
       actions: read  # restore the torch cache saved by warm-torch-cache.yml
@@ -103,6 +108,26 @@ jobs:
           suite: ${{ toJSON(fromJSON(inputs.plan).correctness) }}
           workers: "12"
           junit: /tmp/tlx-correctness.xml
+      - name: Runner state on failure
+        # A crashed or hung GPU test leaves little in pytest's output. Snapshot
+        # the GPUs, host memory, and the surviving test processes (wchan shows
+        # where each one is blocked) before job cleanup kills them.
+        if: failure()
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          set +e
+          free -g
+          for smi in rocm-smi /opt/rocm/bin/rocm-smi; do
+            command -v "${smi}" >/dev/null && { timeout 30 "${smi}" --showuse --showmemuse --showpids 2>&1 | head -n 40; break; }
+          done
+          ps -eo pid,etimes,rss,stat,wchan:32,args --sort=-rss | grep -E '[p]ytest|[p]ython' | cut -c 1-200 | head -n 30
+          if dmesg -T > /tmp/dmesg.txt 2>&1; then
+            grep -iE 'amdgpu|kfd|oom|killed process|segfault|fault' /tmp/dmesg.txt | tail -n 40
+          else
+            echo "dmesg is not readable on this runner"
+          fi
+          exit 0
       - name: Parse test failures (TLX)
         id: parse
         if: always()
