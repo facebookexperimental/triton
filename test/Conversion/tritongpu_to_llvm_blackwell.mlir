@@ -494,6 +494,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.two-ctas" = true} {
   // CHECK-LABEL: @tc_gen5_mma_2ctas
+  // CHECK: nvvm.cluster.arrive
   tt.func @tc_gen5_mma_2ctas(%a: !ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
                        %b: !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
                        %c: !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
@@ -509,6 +510,61 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
        !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
        !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
        !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+    tt.return
+  }
+}
+
+// -----
+
+// A 2-CTA MMA under autoWS relies on the explicit cross-CTA mbarrier sync, so
+// its lowering must not emit a cluster arrive in any warp_specialize region;
+// an unmatched arrive in the default region deadlocks the kernel.
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, CGALayout = [[1, 0]]}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.two-ctas" = true} {
+  // CHECK-LABEL: @tc_gen5_mma_2ctas_ws_default_and_partition
+  // CHECK-NOT: nvvm.cluster.arrive
+  // CHECK: tcgen05.mma.cta_group::2.kind::f16
+  // CHECK-NOT: nvvm.cluster.arrive
+  // CHECK: ttg.warp_yield
+  // CHECK-NOT: nvvm.cluster.arrive
+  // CHECK: tcgen05.mma.cta_group::2.kind::f16
+  // CHECK-NOT: nvvm.cluster.arrive
+  // CHECK: ttg.warp_return
+  tt.func @tc_gen5_mma_2ctas_ws_default_and_partition(%a: !ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
+                       %b: !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
+                       %c: !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+                       %useAcc: i1, %pred: i1,
+                       %barrier: !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>,
+                       %barrierPred: i1) {
+    ttg.warp_specialize(%a, %b, %c, %useAcc, %pred, %barrier, %barrierPred)
+    default {
+      ttng.tc_gen5_mma %a, %b, %c, %useAcc, %pred, %barrier[%barrierPred] {is_async, two_ctas} :
+         !ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
+         !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
+         !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+      ttg.warp_yield
+    }
+    partition0(%pa: !ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
+               %pb: !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
+               %pc: !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+               %puse: i1, %ppred: i1,
+               %pbar: !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>,
+               %pbarPred: i1) num_warps(4) {
+      ttng.tc_gen5_mma %pa, %pb, %pc, %puse, %ppred, %pbar[%pbarPred] {is_async, two_ctas} :
+         !ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
+         !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
+         !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+      ttg.warp_return
+    } : (!ttg.memdesc<256x32xf16, #shared, #ttg.shared_memory>,
+         !ttg.memdesc<32x128xf16, #shared1, #ttg.shared_memory>,
+         !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         i1, i1, !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>, i1) -> ()
     tt.return
   }
 }
