@@ -686,10 +686,9 @@ def test_each_gpu_of_a_push_in_progress_shows_its_own_jobs():
     skipped = push(2, tlx(gpu="h100"), never_ran, conclusion="cancelled")
     skipped["select"] = {"h100": True, "b200": False, "mi350": False, "build": True}
     v = main([stuck, skipped])
-    assert [p["cells"]
-            for p in v["pushes"]] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "MI300": "running",
-                                       "CPU": "running"},
-                                      {"H100": "pass", "B200": "norunner", "MI350": "skip", "MI300": "na", "CPU": "na"}]
+    assert [p["cells"] for p in v["pushes"]
+            ] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "MI300": "running", "CPU": "running"},
+                  {"H100": "pass", "B200": "norunner", "MI350": "skip", "MI300": "na", "CPU": "na"}]
 
 
 def test_a_gpu_job_that_never_got_a_runner_keeps_its_known_failures():
