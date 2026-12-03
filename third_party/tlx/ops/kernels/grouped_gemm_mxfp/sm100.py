@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton.runtime import _allocation
-from triton.tlx.ops.kernels.grouped_gemm_mxfp8._scales import prepare_scales
+from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import prepare_scales
 
 _BLOCK_SIZE_M = 128
 _BLOCK_SIZE_N = 256

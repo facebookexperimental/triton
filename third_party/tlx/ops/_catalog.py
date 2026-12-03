@@ -150,6 +150,18 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="mm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.mm.sm107:mm",
+        invariant_vocab=_GEMM_DIMS,
+        enforces_invariance=True,
+        dtypes=_FP16,
+        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        requires=frozenset({"tma", "tmem"}),
+        default_space="full",
+    ),
+    OpSpec(
+        op="mm",
         arch="gfx942",
         variant="direct_load",
         impl="triton.tlx.ops.kernels.mm.gfx942:mm",
@@ -259,6 +271,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="grouped_gemm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.grouped_gemm.sm107:grouped_gemm",
+        invariant_vocab=_GROUPED_GEMM_DIMS,
+        dtypes=frozenset({"float16", "bfloat16"}),
+        accepts=lambda d: all(stride * d["elem_bytes"] % 16 == 0
+                              for stride in d["row_strides"]) and all(ptr % 16 == 0 for ptr in d["base_ptrs"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="mm_mxfp",
         arch="sm100",
         variant="ws_mxfp8",
@@ -326,7 +349,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="sm100",
         variant="ws_persistent_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -337,7 +360,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="gfx950",
         variant="persistent_warp_pipeline_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
