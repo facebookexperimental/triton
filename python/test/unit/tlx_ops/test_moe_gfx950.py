@@ -522,7 +522,8 @@ def test_fp8_public_graph_changed_inputs_and_weights(sh, m):
                                             (5, 1024, 2048, 1024, 8, 4), (16, 1024, 2048, 1024, 8, 4),
                                             (17, 1024, 2048, 1024, 8, 4), (6, 8192, 2048, 8192, 8, 2),
                                             (7, 8192, 2048, 8192, 8, 2), (16, 8192, 2048, 8192, 8, 2),
-                                            (17, 8192, 2048, 8192, 8, 2)])
+                                            (17, 8192, 2048, 8192, 8, 2), (8192, 4096, 8192, 4096, 16, 2),
+                                            (8192, 8192, 2048, 8192, 8, 2)])
 @pytest.mark.parametrize("sh", [.0625, .09375])
 @pytest.mark.parametrize("expert_start", [0, (1 << 32) + 8])
 def test_fp8_public_prefill_graph_regions(m, d, i, h, e, topk, sh, expert_start):
