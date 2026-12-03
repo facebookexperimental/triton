@@ -271,6 +271,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="grouped_gemm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.grouped_gemm.sm107:grouped_gemm",
+        invariant_vocab=_GROUPED_GEMM_DIMS,
+        dtypes=frozenset({"float16", "bfloat16"}),
+        accepts=lambda d: all(stride * d["elem_bytes"] % 16 == 0
+                              for stride in d["row_strides"]) and all(ptr % 16 == 0 for ptr in d["base_ptrs"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="mm_mxfp",
         arch="sm100",
         variant="ws_mxfp8",
