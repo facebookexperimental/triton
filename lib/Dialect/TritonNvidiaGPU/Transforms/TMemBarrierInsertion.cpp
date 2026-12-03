@@ -69,7 +69,8 @@ public:
         assert(!a.affineCTAOffset && !b.affineCTAOffset &&
                "TMEM views do not shift CTA coordinates");
         if (a.region.baseOffset == b.region.baseOffset &&
-            lhs->threads == rhs->threads)
+            lhs->threads == rhs->threads &&
+            lhs->npotThreads == rhs->npotThreads)
           continue;
         for (const auto &[cta, addresses] : a.region.ctaAddresses)
           for (const auto &[otherCTA, otherAddresses] : b.region.ctaAddresses) {
@@ -101,9 +102,15 @@ private:
     // (row, word column) -> (lane, warp).
     LinearLayout threads;
     const BufferRegionFootprint *footprint;
+    // An NPOT access's chunked plan has no single linear layout, so it keeps
+    // word -> (lane, warp) instead of `threads`.
+    DenseMap<uint32_t, SmallVector<std::pair<StringAttr, int32_t>>>
+        npotThreads = {};
 
     SmallVector<std::pair<StringAttr, int32_t>>
     getThread(uint32_t address) const {
+      if (!npotThreads.empty())
+        return npotThreads.lookup(address);
       auto dims = llvm::to_vector<2>(threads.getInDimNames());
       return threads.apply({{dims[0], int32_t(address >> 16)},
                             {dims[1], int32_t(address & 0xffff)}});
@@ -160,6 +167,31 @@ private:
     auto *footprint = regions.getFootprint(mem);
     if (!footprint)
       return nullptr;
+    // computeTMemLdStLayout has no NPOT form; take each word's thread from the
+    // plan the lowering emits. A word two threads touch is unknown, as below.
+    if (!llvm::all_of(regTy.getShape(), llvm::isPowerOf2_64)) {
+      auto addresses = getTMemLdStThreadAddresses(
+          regTy, cast<gpu::MemDescType>(mem.getType()),
+          getContextualMaxNReg(op));
+      if (failed(addresses))
+        return nullptr;
+      auto lane = StringAttr::get(op->getContext(), "lane");
+      auto warp = StringAttr::get(op->getContext(), "warp");
+      Info npot{LinearLayout::empty(), footprint};
+      for (auto [thread, words] : llvm::enumerate(*addresses)) {
+        SmallVector<std::pair<StringAttr, int32_t>> owner = {
+            {lane, int32_t(thread % 32)}, {warp, int32_t(thread / 32)}};
+        for (uint32_t word : words) {
+          auto [entry, fresh] = npot.npotThreads.try_emplace(word, owner);
+          if (!fresh && entry->second != owner)
+            return nullptr;
+        }
+      }
+      if (npot.npotThreads.empty())
+        return nullptr;
+      it->second = std::make_unique<Info>(std::move(npot));
+      return it->second.get();
+    }
     auto threads =
         getThreadLayout(regTy, cast<gpu::MemDescType>(mem.getType()));
     // A non-surjective inverse hides other threads accessing the same word.

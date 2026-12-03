@@ -1,7 +1,7 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103" | FileCheck %s --check-prefix=EARLY
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103 ptx-version=88" | FileCheck %s --check-prefix=EARLY
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100,SR-STORE
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=88' -cse | FileCheck %s --check-prefix=PTX88
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefix=SM103
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefixes=SM103,SR-STORE
 
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [8, 1], instrShape = [16, 256, 32]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
@@ -62,6 +62,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   }
 }
 
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+  // SR-STORE-LABEL: llvm.func internal @fp32_to_bf16_sr_store
+  // SR-STORE-DAG: %[[LO:.*]] = llvm.extractvalue %arg0[0]
+  // SR-STORE-DAG: %[[HI:.*]] = llvm.extractvalue %arg0[1]
+  // SR-STORE-DAG: %[[RLO:.*]] = llvm.extractvalue %arg1[0]
+  // SR-STORE-DAG: %[[RHI:.*]] = llvm.extractvalue %arg1[1]
+  // SR-STORE-DAG: %[[MASK:.*]] = llvm.mlir.constant(65535 : i32)
+  // SR-STORE-DAG: %[[SHIFT:.*]] = llvm.mlir.constant(16 : i32)
+  // SR-STORE-DAG: %[[BITS_LO:.*]] = llvm.and %[[RLO]], %[[MASK]]
+  // SR-STORE-DAG: %[[BITS_HI:.*]] = llvm.shl %[[RHI]], %[[SHIFT]]
+  // SR-STORE: %[[ENTROPY:.*]] = llvm.or %[[BITS_LO]], %[[BITS_HI]]
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> : vector<2xbf16>
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> sat = <satfinite> : vector<2xbf16>
+  tt.func private @fp32_to_bf16_sr_store(%src: tensor<64xf32, #blocked>, %rbits: tensor<64xi32, #blocked>) -> (tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>) {
+    %ieee = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    %sat = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee, sr_satfinite} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    tt.return %ieee, %sat : tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>
+  }
+}
 
 // -----
 
