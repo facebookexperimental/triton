@@ -759,7 +759,7 @@ _TL_DTYPES = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16}
 
 
 def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, group_size, config, dtype, desc_sources,
-                         fused):
+                         fused, num_sms=None):
     dynamic = config["DYNAMIC"]
     block_m_split = config["BLOCK_SIZE_M"] // config["NUM_MMA_GROUPS"]
     a_src, b_src, c_src = desc_sources
@@ -773,7 +773,8 @@ def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, g
     with torch.cuda.device(device):
         triton.set_allocator(_alloc_tma_descriptor_buffer)
         device_index = torch.cuda.current_device()
-        num_sms = _get_num_sms(device_index)
+        if num_sms is None:
+            num_sms = _get_num_sms(device_index)
         num_sms -= num_sms % num_ctas
         if num_sms == 0:
             raise RuntimeError(f"sm107 grouped GEMM needs at least {num_ctas} SMs")
