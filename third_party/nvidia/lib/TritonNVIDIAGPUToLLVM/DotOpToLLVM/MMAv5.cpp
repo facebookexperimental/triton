@@ -552,11 +552,14 @@ LogicalResult convertDotImpl(
     // the consumer warp group executes it while the cluster barrier expects
     // all threads.
     // - In non-TLX non-WS 2cta mode, we keep the cluster sync.
-    bool hasExplicitCTASync =
-        tlxPairedMMA ||
-        rewriter.getInsertionBlock()
-                ->getParentOp()
-                ->getParentOfType<triton::gpu::WarpSpecializeOp>() != nullptr;
+    // An MMA directly in the default region (including any MMA once SCF->CF
+    // flattens its loops) sits in a block owned by the warp_specialize op
+    // itself, which getParentOfType does not visit.
+    Operation *blockOwner = rewriter.getInsertionBlock()->getParentOp();
+    bool inWarpSpecialize =
+        isa<triton::gpu::WarpSpecializeOp>(blockOwner) ||
+        blockOwner->getParentOfType<triton::gpu::WarpSpecializeOp>() != nullptr;
+    bool hasExplicitCTASync = tlxPairedMMA || inWarpSpecialize;
     if (!hasExplicitCTASync) {
       // TODO: we have to sync the two CTAs because we currently don't use
       // remote barriers for the copies.
