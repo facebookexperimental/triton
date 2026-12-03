@@ -59,13 +59,15 @@ self attention:
     runtime arg for the in-kernel tile count, and
     moves the program-id decode out of `_compute_offsets`, which now takes
     `off_z` / `off_h` as arguments.
-  - **Empty tiles skipped** (`SKIP_EMPTY_TILES`). With the regroup on, the
-    workgroups number only the tiles that hold q rows: each one counts every
-    sequence's tiles from `seq_offsets_q` and finds its own by a prefix sum,
-    and the ones past the count, launched last, exit. The grid pads every
-    sequence to the longest, and its empty tiles sit in a regular pattern
-    that leaves some CUs short of work; on the training shapes (Z=1024,
-    q lengths 2..2 x targets) skipping them is up to 17% faster.
+  - **Empty tiles skipped** (`SKIP_EMPTY_TILES`). Without it, every sequence
+    gets as many q tiles as the longest one, so shorter sequences launch
+    workgroups with no q rows, and these empty workgroups leave some CUs
+    short of work. With it, workgroups are assigned only to tiles that hold
+    q rows: each workgroup reads `seq_offsets_q`, computes the number of
+    tiles of every sequence and their prefix sum, and from that finds its
+    sequence and tile. The grid is sized from host sizes and can be larger
+    than the number of nonempty tiles; the extra workgroups exit. Up to 17%
+    faster on the training shapes (Z=1024, q lengths 2..2 x targets).
 
 The main-loop and last-block bodies, which the source repeated inline, are
 merged into one `_tlx_gfx950_cross_attn_fwd_one_block` taking a `MASKED`
@@ -101,12 +103,13 @@ so the tile stays live to the end of the block and `async_load_wait_group(0)`
 has to drain before the next fetch can start. The two buffers put LDS back to
 what the distinct-K/V path already used, so this is not a new occupancy cost.
 
-Double-buffering needs a workgroup barrier per iteration: iteration i+1
-fetches into the buffer iteration i has just finished reading, and waves within
-the workgroup are free to skew, so without the rendezvous a fast wave can
-overwrite a tile a slow wave is still consuming. The tail is drained with an
-explicit `async_load_wait_group(0)` before buffer 0 is reused for the masked
-last block, so the unconsumed prefetch cannot land on top of it.
+Double-buffering needs a workgroup barrier per iteration, and it is
+load-bearing rather than defensive: iteration i+1 fetches into the buffer
+iteration i has just finished reading, and waves within the workgroup are free
+to skew, so without the rendezvous a fast wave can overwrite a tile a slow wave
+is still consuming. The tail is drained with an explicit
+`async_load_wait_group(0)` before buffer 0 is reused for the masked last block,
+so the unconsumed prefetch cannot land on top of it.
 
 The pin is gated on `SHARED_KV` because it is a cost on its own: forcing it
 with distinct K and V, where each buffer would otherwise get its own inferred
@@ -294,19 +297,13 @@ SPLIT_SOFTMAX_DQ_NUM_STAGES: int = 1
 # sequences, all or no softmax heads) take the persistent stream-K kernel in `_forward_stream_k`; "0" keeps them
 # on the tiled kernel. For benchmarking and A/B tests.
 STREAM_K_ENV: str = "TLX_HSTU_CROSS_ATTN_STREAM_K"
-# Route of shared-K/V forwards the 8-wave kernel supports: "1" (default) picks it by `_shared_kv_route`, "0" always
-# takes the 4-wave kernel, "force" always takes the 8-wave kernel.
+# Shared-K/V route: "1" (default) picks by `_shared_kv_route`, "0" forces the 4-wave kernel, "force" the 8-wave one.
 SHARED_KV_8W_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_8W"
-# Routes of a shared-K/V forward:
-#   - 4-wave kernel (`_tlx_gfx950_cross_attn_fwd`): mean q rows per sequence below `MIN_MEAN_Q_ROWS`.
-#   - 8-wave ping-pong kernel: 256-row tiles at least `MIN_TILE_FILL` full.
-#   - Timed: anything in between runs both kernels once and keeps the faster one.
+# 4-wave below `MIN_MEAN_Q_ROWS`, 8-wave from `MIN_TILE_FILL`, otherwise time both and keep the faster.
 ROUTE_4W, ROUTE_8W, ROUTE_TIMED = "4w", "8w", "timed"
-# Below this mean of q rows per sequence the 4-wave kernel is taken untimed: too much of each 256-row tile is empty.
+# Mean q rows per sequence.
 MIN_MEAN_Q_ROWS = 176
-# From this fill of the 256-row tiles the 8-wave kernel is taken untimed. The fill is a lower bound from host sizes,
-# the q rows over the tiles of Z sequences of max_q_len rows, so it is this high only for near-equal q lengths that
-# nearly fill their tiles.
+# Fill of the 256-row tiles: total_q / (Z * max_q_len rounded up to 256).
 MIN_TILE_FILL = 0.95
 
 
@@ -419,9 +416,8 @@ def _seq_by_kv_rank(rank, Z, seq_offsets):
 
 @triton.jit
 def _q_tile_counts(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr):
-    """Per sequence, its BLOCK_M-row q tiles and the tiles of the sequences before it, as Z_PAD-wide vectors.
-
-    Sequence z owns the nonempty tile numbers [before[z], before[z] + tiles[z])."""
+    """Compute, for each sequence, its number of q tiles (`tiles`) and the total q tiles of all sequences before it
+    (`before`, a prefix sum). Sequence z owns the nonempty tiles before[z] to before[z] + tiles[z] - 1."""
     idx = tl.arange(0, Z_PAD)
     valid = idx < Z
     start = tl.load(seq_offsets_q + idx, mask=valid, other=0)
@@ -964,7 +960,8 @@ def _tlx_gfx950_cross_attn_fwd_compute(
         alpha = alpha * 1.44269504
         if SHARED_KV:
             if LAZY_RESCALE:
-                # As on the distinct-KV pipeline: the lazy softmax takes the row max before scaling.
+                # The lazy softmax takes the row max before scaling, so it needs a non-negative scale. Negating q
+                # negates every score exactly.
                 if alpha < 0:
                     q = -q
                     alpha = -alpha
@@ -1319,8 +1316,6 @@ def _tlx_gfx950_cross_attn_fwd_inner(
         offs_qk_d = tl.arange(0, HEAD_DIM)
         q_ptrs = (Q + (qo_offset_y_split + tl.arange(0, BLOCK_M)).to(tl.int64)[:, None] * stride_qm +
                   (off_h * stride_qh + offs_qk_d)[None, :])
-        # Copied straight into LDS and read from there in the QK operand layout: a register load would reach that
-        # layout through an LDS round trip of its own (store, barrier, read).
         lds_q = tlx.local_alloc((BLOCK_M, HEAD_DIM), tlx.dtype_of(Q), 1)
         tok_q = tlx.async_load(q_ptrs, tlx.local_view(lds_q, 0), mask=(offs_m < seq_len_q)[:, None], other=0.0)
         tlx.async_load_commit_group([tok_q])
