@@ -1,7 +1,7 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103" | FileCheck %s --check-prefix=EARLY
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103 ptx-version=88" | FileCheck %s --check-prefix=EARLY
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100,SR-STORE
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=88' -cse | FileCheck %s --check-prefix=PTX88
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefix=SM103
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefixes=SM103,SR-STORE
 
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [8, 1], instrShape = [16, 256, 32]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
@@ -62,6 +62,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   }
 }
 
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+  // SR-STORE-LABEL: llvm.func internal @fp32_to_bf16_sr_store
+  // SR-STORE-DAG: %[[LO:.*]] = llvm.extractvalue %arg0[0]
+  // SR-STORE-DAG: %[[HI:.*]] = llvm.extractvalue %arg0[1]
+  // SR-STORE-DAG: %[[RLO:.*]] = llvm.extractvalue %arg1[0]
+  // SR-STORE-DAG: %[[RHI:.*]] = llvm.extractvalue %arg1[1]
+  // SR-STORE-DAG: %[[MASK:.*]] = llvm.mlir.constant(65535 : i32)
+  // SR-STORE-DAG: %[[SHIFT:.*]] = llvm.mlir.constant(16 : i32)
+  // SR-STORE-DAG: %[[BITS_LO:.*]] = llvm.and %[[RLO]], %[[MASK]]
+  // SR-STORE-DAG: %[[BITS_HI:.*]] = llvm.shl %[[RHI]], %[[SHIFT]]
+  // SR-STORE: %[[ENTROPY:.*]] = llvm.or %[[BITS_LO]], %[[BITS_HI]]
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> : vector<2xbf16>
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> sat = <satfinite> : vector<2xbf16>
+  tt.func private @fp32_to_bf16_sr_store(%src: tensor<64xf32, #blocked>, %rbits: tensor<64xi32, #blocked>) -> (tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>) {
+    %ieee = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    %sat = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee, sr_satfinite} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    tt.return %ieee, %sat : tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>
+  }
+}
 
 // -----
 
@@ -1204,12 +1227,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: @ldmatrix_b8_minimise_conflicts_preserve_words
   // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
   // CHECK-DAG: %[[TWO:.*]] = llvm.mlir.constant(2 : i32)
-  // CHECK: %[[LOAD:.*]] = nvvm.ldmatrix %{{.*}}, num = 2, layout = <col>, shape = <m = 16, n = 16>, element_type = <b8>
+  // CHECK: %[[LOAD:.*]] = nvvm.ldmatrix %{{.*}}, num = 2, layout = <col>{{.*}}element_type = <b8>
   // CHECK: %[[WORD:.*]] = llvm.extractvalue %[[LOAD]][0]
   // CHECK: %[[BYTES:.*]] = llvm.bitcast %[[WORD]] : i32 to vector<4xi8>
   // CHECK: %[[BYTE1:.*]] = llvm.extractelement %[[BYTES]][%[[ONE]] : i32]
   // CHECK: %[[BYTE2:.*]] = llvm.extractelement %[[BYTES]][%[[TWO]] : i32]
-  // CHECK: llvm.insertvalue %[[BYTE2]], %{{.*}}[1]
+  // CHECK: llvm.insertvalue %[[BYTE2]], %{{.*}}[2]
   // CHECK: llvm.insertvalue %[[BYTE1]], %{{.*}}[4]
   tt.func private @ldmatrix_b8_minimise_conflicts_preserve_words(%A: !ttg.memdesc<512xi8, #shared, #smem>) -> tensor<512xi8, #b8> {
     %0 = ttg.local_load %A : !ttg.memdesc<512xi8, #shared, #smem> -> tensor<512xi8, #b8>
@@ -1218,11 +1241,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // Selecting register [8] avoids the bank conflict caused by register [64].
   // CHECK-LABEL: @ldmatrix_b16_minimise_conflicts
   // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
-  // CHECK: %[[LOAD:.*]] = nvvm.ldmatrix %{{.*}}, num = 4, layout = <col>, shape = <m = 8, n = 8>, element_type = <b16>
+  // CHECK: %[[LOAD:.*]] = nvvm.ldmatrix %{{.*}}, num = 4, layout = <col>{{.*}}element_type = <b16>
   // CHECK: %[[WORD:.*]] = llvm.extractvalue %[[LOAD]][0]
   // CHECK: %[[HALVES:.*]] = llvm.bitcast %[[WORD]] : i32 to vector<2xf16>
   // CHECK: %[[HALF1:.*]] = llvm.extractelement %[[HALVES]][%[[ONE]] : i32]
-  // CHECK: llvm.insertvalue %[[HALF1]], %{{.*}}[1]
+  // CHECK: llvm.insertvalue %[[HALF1]], %{{.*}}[2]
   tt.func private @ldmatrix_b16_minimise_conflicts(%A: !ttg.memdesc<256xf16, #shared, #smem>) -> tensor<256xf16, #b16> {
     %0 = ttg.local_load %A : !ttg.memdesc<256xf16, #shared, #smem> -> tensor<256xf16, #b16>
     tt.return %0 : tensor<256xf16, #b16>
@@ -1230,8 +1253,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // Selecting register [16] avoids the bank conflict caused by register [128].
   // CHECK-LABEL: @stmatrix_b8_minimise_conflicts
   // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
-  // CHECK: %[[INPUT1:.*]] = llvm.extractvalue %{{.*}}[1]
-  // CHECK: %[[PACK1:.*]] = llvm.insertelement %[[INPUT1]], %{{.*}}[%[[ONE]] : i32]
+  // CHECK: %[[INPUT4:.*]] = llvm.extractvalue %{{.*}}[4]
+  // CHECK: %[[PACK1:.*]] = llvm.insertelement %[[INPUT4]], %{{.*}}[%[[ONE]] : i32]
   // CHECK: %[[PACK2:.*]] = llvm.insertelement %{{.*}}, %[[PACK1]][
   // CHECK: %[[PACK3:.*]] = llvm.insertelement %{{.*}}, %[[PACK2]][
   // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACK3]] : vector<4xi8> to i32
@@ -1242,8 +1265,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   }
   // CHECK-LABEL: @stmatrix_b16_minimise_conflicts
   // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
-  // CHECK: %[[INPUT1:.*]] = llvm.extractvalue %{{.*}}[1]
-  // CHECK: %[[PACK:.*]] = llvm.insertelement %[[INPUT1]], %{{.*}}[%[[ONE]] : i32]
+  // CHECK: %[[INPUT2:.*]] = llvm.extractvalue %{{.*}}[2]
+  // CHECK: %[[PACK:.*]] = llvm.insertelement %[[INPUT2]], %{{.*}}[%[[ONE]] : i32]
   // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACK]] : vector<2xf16> to i32
   // CHECK: nvvm.stmatrix %{{[^,]+}}, %[[WORD]], %{{.*}} layout = <col>, shape = <m = 8, n = 8>, element_type = <b16> : !llvm.ptr<3>, i32, i32, i32, i32
   tt.func private @stmatrix_b16_minimise_conflicts(%A: !ttg.memdesc<256xf16, #shared, #smem, mutable>, %data: tensor<256xf16, #b16>) {

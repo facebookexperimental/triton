@@ -158,8 +158,15 @@ struct TCGen5MMAScaleSharedToTmemConversion
           context, /*CTAsPerCGA=*/{ctasPerCGA, 1u},
           /*CTASplitNum=*/{ctaSplitNum, 1u}, /*CTAOrder=*/{0u, 1u});
     }
-    // Distribute the scales across the rows of the MMA operation.
-    SmallVector<int64_t> shape = {rows, numElems / rows};
+    // Distribute the scales across the rows of the MMA operation. Shared-memory
+    // scales come in 128-row atoms (128 x 4 per 512 bytes), which an operand
+    // with fewer rows (an RHS with N < 128) pads; spreading them over fewer
+    // rows would stretch K, and the MMA would read scale words the copy put
+    // elsewhere.
+    int scaleRows = rows;
+    if (rows < 128 && numElems % (128 * 4) == 0)
+      scaleRows = 128;
+    SmallVector<int64_t> shape = {scaleRows, numElems / scaleRows};
     Attribute scaleEncoding = TensorMemoryScalesEncodingAttr::get(
         context, CGALayout, blockRepOrder, ctaMode);
     Type scaleAType =

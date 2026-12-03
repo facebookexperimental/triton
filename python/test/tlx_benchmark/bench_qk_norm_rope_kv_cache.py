@@ -3,8 +3,8 @@
 The reference is the same computation (head RMSNorm, RoPE, FP8 cast, paged cache scatter) in eager torch compiled by
 ``torch.compile``: what a model gets without a fused kernel. The op is memory bound, so the case's ``flop_count`` is
 its compulsory traffic in bytes (q, k, v, positions, table rows and slots read once; q and the cache rows written once)
-and the ``TF/s`` columns read as TB/s of achieved bandwidth. Both sides are timed as the replay of a HIP graph holding
-one call, as in serving, where a decode call costs less GPU time than its Python launch.
+and the ``TF/s`` columns read as TB/s of achieved bandwidth. Both sides are timed as the replay of a HIP or CUDA graph
+holding one call, as in serving, where a decode call costs less GPU time than its Python launch.
 """
 
 from __future__ import annotations
@@ -80,13 +80,14 @@ def prepare(case: Case, space: str) -> Prepared:
     q_out = torch.empty(shape.tokens, shape.q_heads * shape.head_dim, device="cuda",
                         dtype=torch.float8_e4m3fn if shape.q_fp8 else torch.bfloat16)
 
-    tlx_fwd = lambda: qk_norm_rope_kv_cache(**args, q_out=q_out, space=space)  # noqa: E731
-    ref_fwd = lambda: ref_compiled(**args, inplace=True)  # noqa: E731
+    rope_bf16 = shape.rope_bf16
+    tlx_fwd = lambda: qk_norm_rope_kv_cache(**args, rope_bf16=rope_bf16, q_out=q_out, space=space)  # noqa: E731
+    ref_fwd = lambda: ref_compiled(**args, rope_bf16=rope_bf16, inplace=True)  # noqa: E731
 
     def check():
         k_cache, v_cache = args["k_cache"].clone(), args["v_cache"].clone()
-        got = qk_norm_rope_kv_cache(**dict(args, k_cache=k_cache, v_cache=v_cache))
-        ref = reference(**args)
+        got = qk_norm_rope_kv_cache(**dict(args, k_cache=k_cache, v_cache=v_cache), rope_bf16=rope_bf16)
+        ref = reference(**args, rope_bf16=rope_bf16)
         for g, r, name in ((got, ref[0], "q"), (k_cache, ref[1], "k_cache"), (v_cache, ref[2], "v_cache")):
             gb, rb = g.view(torch.uint8), r.view(torch.uint8)
             # The reference sums each head in torch's order, so an element may round one step apart.

@@ -7,6 +7,7 @@ import numbers
 import json
 
 from triton.runtime import driver
+from triton._utils import validate_fp6_box
 
 from .._C.libtriton import ir
 from . import core as tl
@@ -1147,6 +1148,8 @@ class TritonSemantic(Generic[TensorTy]):
         assert len(offsets) == ndim, f"expected {ndim} offsets, but got {len(offsets)}"
 
         offsets = self._convert_to_ir_values(offsets, require_i64=False)
+        if desc.type.fp6_format:
+            raise ValueError("packed FP6 descriptors only support stores")
         if multicast is None:
             multicast = getattr(self.builder.options, "multicast", False)
         if not isinstance(multicast, bool):
@@ -1179,6 +1182,8 @@ class TritonSemantic(Generic[TensorTy]):
 
     def descriptor_store(self, desc: tl.tensor_descriptor_base, value: tl.tensor, offsets,
                          store_reduce: str) -> tl.tensor:
+        if desc.type.fp6_format and value.dtype != tl.uint8:
+            raise ValueError("FP6 stores require one uint8 code per element")
         if store_reduce == "":
             self.validate_store_like(desc, value, offsets)
             offsets = self._convert_to_ir_values(offsets, require_i64=False)
@@ -1910,11 +1915,13 @@ class TritonSemantic(Generic[TensorTy]):
 
     def dot_scaled(self, lhs: TensorTy, lhs_scale: TensorTy, lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
-                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype, two_ctas: bool = False) -> TensorTy:
+                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype, two_ctas: bool = False,
+                   fp6_packed: bool = False) -> TensorTy:
         fast_math = tl._unwrap_if_constexpr(fast_math)
         lhs_k_pack = tl._unwrap_if_constexpr(lhs_k_pack)
         rhs_k_pack = tl._unwrap_if_constexpr(rhs_k_pack)
         two_ctas = tl._unwrap_if_constexpr(two_ctas)
+        fp6_packed = tl._unwrap_if_constexpr(fp6_packed)
         assert lhs.type.is_block() and rhs.type.is_block(), "dot_scaled operands must be block tensors (not scalars)"
         # TODO: validate types.
         lhs_rank = len(lhs.shape)
@@ -1998,6 +2005,7 @@ class TritonSemantic(Generic[TensorTy]):
                 rhs_k_pack,
                 acc_handle,
                 two_ctas,
+                fp6_packed,
             ),
             ret_ty,
         )
@@ -2167,8 +2175,16 @@ class TritonSemantic(Generic[TensorTy]):
         x.handle.set_attr("tt.constancy", ir.make_attr(values, x.handle.get_context()))
         return x
 
-    def debug_barrier(self) -> TensorTy:
-        return self.make_tensor(self.builder.create_barrier(), tl.void)
+    def debug_barrier(self, scope: str = "cta") -> TensorTy:
+        # Not _str_to_scope: that defaults to "gpu" and accepts "sys", neither
+        # of which a barrier supports.
+        if scope == "cta":
+            mem_scope = ir.MEM_SYNC_SCOPE.CTA
+        elif scope == "gpu":
+            mem_scope = ir.MEM_SYNC_SCOPE.GPU
+        else:
+            raise ValueError(f"debug_barrier scope must be 'cta' or 'gpu', got {scope!r}")
+        return self.make_tensor(self.builder.create_barrier(mem_scope), tl.void)
 
     def grid_dependency_wait(self) -> None:
         self.builder.create_grid_dependency_wait()
@@ -2265,6 +2281,7 @@ class TritonSemantic(Generic[TensorTy]):
         strides: List[TensorTy],
         block_shape: List[tl.constexpr],
         padding_option: str = "zero",
+        fp6_format=None,
     ) -> tl.tensor_descriptor:
         ndim = len(shape)
         if not (1 <= ndim <= 5):
@@ -2289,6 +2306,11 @@ class TritonSemantic(Generic[TensorTy]):
             raise ValueError(f"Tensor descriptor last dim must be 1 but got {last_stride}")
 
         self._check_tensor_descriptor_alignment_static(strides, elem_size)
+        if fp6_format is not None:
+            if fp6_format not in ("e2m3", "e3m2") or base.dtype.element_ty != tl.uint8:
+                raise ValueError("FP6 descriptors require uint8 storage and format 'e2m3' or 'e3m2'")
+            validate_fp6_box(contig_dim_size, tl._unwrap_if_constexpr(shape[-1]),
+                             [tl._unwrap_if_constexpr(s) for s in strides[:-1]], padding_option)
 
         stride_sources = strides
         shape = [self.make_scalar(x, tl.int32) for x in shape]
@@ -2301,16 +2323,13 @@ class TritonSemantic(Generic[TensorTy]):
         block_shape = tl._unwrap_shape(block_shape)
 
         assert isinstance(base.type, tl.pointer_type), f"base must be a pointer type, got {base.type}"
-        type = tl.block_type(base.type.element_ty, block_shape)
-        base_handle = base.handle
-        is_signed_int = base.type.element_ty.is_int_signed()
-
         padding = self._str_to_padding_option(padding_option)
 
         if base.type.element_ty.is_int() and padding == ir.PADDING_OPTION.PAD_NAN:
             raise ValueError("Padding option `nan` is not supported for integer blocks")
 
-        handle = self.builder.create_make_tensor_descriptor(base_handle, [s.handle for s in shape],
-                                                            [s.handle for s in strides], block_shape, is_signed_int,
-                                                            padding)
-        return tl.tensor_descriptor(handle, shape, strides, type)
+        block_type = tl.block_type(base.type.element_ty, block_shape)
+        desc_ty = tl.tensor_descriptor_base_type(block_type, fp6_format)._to_ir(self.builder)
+        handle = self.builder.create_make_tensor_descriptor(desc_ty, base.handle, [s.handle for s in shape],
+                                                            [s.handle for s in strides], padding)
+        return tl.tensor_descriptor(handle, shape, strides, block_type, fp6_format)

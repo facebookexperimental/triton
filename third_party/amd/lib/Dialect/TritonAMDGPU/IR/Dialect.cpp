@@ -427,6 +427,26 @@ LogicalResult verifyRegisterConsecutiveGroups(Operation *op,
   return success();
 }
 
+// Layout inference must not produce an output layout that splits a
+// v_cvt_scale*_pk8 group: the first `groupSize` registers must step one element
+// at a time along the scaled axis.
+bool keepsPk8GroupsAlongAxis(ArrayRef<int64_t> shape, Attribute enc, int axis,
+                             int64_t groupSize) {
+  auto layoutEnc = dyn_cast_or_null<gpu::LayoutEncodingTrait>(enc);
+  if (!layoutEnc)
+    return false;
+  LinearLayout layout = gpu::toLinearLayout(shape, layoutEnc);
+  auto kRegister = StringAttr::get(enc.getContext(), "register");
+  int32_t numBases = llvm::Log2_64(groupSize);
+  if (layout.getInDimSizeLog2(kRegister) < numBases)
+    return false;
+  for (int32_t i = 0; i < numBases; ++i)
+    for (auto [dim, v] : llvm::enumerate(layout.getBasis(kRegister, i)))
+      if (v != (static_cast<int>(dim) == axis ? (1 << i) : 0))
+        return false;
+  return true;
+}
+
 std::optional<TargetFeatures> getScaledUpcastTarget(Operation *op) {
   auto module = op->getParentOfType<ModuleOp>();
   if (!module)
@@ -1008,6 +1028,123 @@ InThreadTransposeOp::deduceOutputLayout(ArrayRef<int64_t> shape,
   return transposedLL;
 }
 
+std::optional<LinearLayout>
+ScaledUpcastFp6Op::computeScaleLayout(const LinearLayout &outputLayout,
+                                      int64_t axis, int64_t elementsPerScale) {
+  return computeScaledCastScaleLayout(outputLayout, axis, elementsPerScale);
+}
+
+static LogicalResult verifyScaledUpcastFp6Layouts(ScaledUpcastFp6Op op) {
+  auto inputTy = op.getInput().getType();
+  auto outputTy = op.getOutput().getType();
+  auto scaleTy = op.getScale().getType();
+  auto inputEnc = inputTy.getEncoding();
+  auto outputEnc = outputTy.getEncoding();
+  auto scaleEnc = scaleTy.getEncoding();
+  if (!inputEnc && !outputEnc && !scaleEnc)
+    return success();
+  if (!isa_and_nonnull<gpu::DistributedEncodingTrait>(inputEnc) ||
+      !isa_and_nonnull<gpu::DistributedEncodingTrait>(outputEnc) ||
+      !isa_and_nonnull<gpu::DistributedEncodingTrait>(scaleEnc))
+    return op.emitOpError(
+        "input, output and scale must all carry distributed encodings");
+
+  auto *ctx = op.getContext();
+  auto kReg = StringAttr::get(ctx, "register");
+  auto kAxis = standardOutDimNames(ctx, outputTy.getRank())[op.getAxis()];
+  auto outLL = gpu::toLinearLayout(outputTy).removeZeroBasesAlongDim(kReg);
+  if (!outLL.isRadix2())
+    return op.emitOpError("requires a radix-2 output layout");
+  int32_t k = outLL.getOutDimSize(kAxis);
+  auto remainder = divideLeft(outLL, LinearLayout::identity1D(k, kReg, kAxis));
+  if (!remainder)
+    return op.emitOpError(
+        "requires the full scaled axis to be register-consecutive within "
+        "each thread");
+
+  auto bases = remainder->getBases();
+  auto radices = remainder->getInputRadices();
+  std::vector<std::vector<int32_t>> regBases;
+  std::vector<int32_t> regRadices;
+  auto addAxisDigit = [&](int32_t weight, int32_t radix) {
+    std::vector<int32_t> basis(outLL.getNumOutDims(), 0);
+    basis[outLL.getOutDimIndex(kAxis)] = weight;
+    regBases.push_back(std::move(basis));
+    regRadices.push_back(radix);
+  };
+  for (int32_t weight = 1; weight < k / 4; weight *= 2)
+    addAxisDigit(weight, 2);
+  addAxisDigit(k / 4, 3);
+  llvm::append_range(regBases, bases.lookup(kReg));
+  llvm::append_range(regRadices, radices.lookup(kReg));
+  bases[kReg] = std::move(regBases);
+  radices[kReg] = std::move(regRadices);
+  auto packedDims = outLL.getOutDims();
+  for (auto &[dim, size] : packedDims)
+    if (dim == kAxis)
+      size = (k / 4) * 3;
+  auto expectedInput =
+      LinearLayout::tryCreate(std::move(bases), std::move(radices), packedDims,
+                              /*requireSurjective=*/true);
+  if (!expectedInput || gpu::toLinearLayout(inputTy).removeZeroBasesAlongDim(
+                            kReg) != *expectedInput)
+    return op.emitOpError(
+        "packed input layout is incompatible with register-consecutive "
+        "FP6 output ownership");
+
+  auto expectedScale = ScaledUpcastFp6Op::computeScaleLayout(
+      outLL, op.getAxis(), /*elementsPerScale=*/32);
+  if (!expectedScale ||
+      gpu::toLinearLayout(scaleTy).removeZeroBasesAlongDim(kReg) !=
+          expectedScale->removeZeroBasesAlongDim(kReg))
+    return op.emitOpError(
+        "scale encoding is not compatible with the inferred FP6 scale "
+        "layout");
+  return success();
+}
+
+LogicalResult ScaledUpcastFp6Op::verify() {
+  RankedTensorType inputTy = getInput().getType();
+  RankedTensorType outputTy = getOutput().getType();
+  RankedTensorType scaleTy = getScale().getType();
+  int64_t axis = getAxis();
+  int64_t rank = outputTy.getRank();
+  if (axis < 0 || axis >= rank)
+    return emitError() << "axis out of range: " << getAxis() << " for rank "
+                       << rank;
+  if (getEbits() != 2 && getEbits() != 3)
+    return emitError() << "ebits must be 2 (e2m3) or 3 (e3m2)";
+  if (inputTy.getRank() != rank || scaleTy.getRank() != rank)
+    return emitError() << "input, scale and output must have the same rank";
+  if (!inputTy.hasStaticShape() || !outputTy.hasStaticShape() ||
+      !scaleTy.hasStaticShape())
+    return emitError() << "input, scale and output must have static shapes";
+  auto hasNonPositiveDim = [](RankedTensorType ty) {
+    return llvm::any_of(ty.getShape(), [](int64_t size) { return size <= 0; });
+  };
+  if (hasNonPositiveDim(inputTy) || hasNonPositiveDim(outputTy) ||
+      hasNonPositiveDim(scaleTy))
+    return emitError()
+           << "input, scale and output must have positive dimensions";
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if (dim == axis) {
+      if (outputTy.getShape()[dim] % 16 != 0 ||
+          inputTy.getShape()[dim] != (outputTy.getShape()[dim] / 4) * 3)
+        return emitError() << "expected input.shape[axis] to be 3/4 of "
+                              "output.shape[axis] with output divisible by 16";
+      if (outputTy.getShape()[dim] % 32 != 0 ||
+          scaleTy.getShape()[dim] != outputTy.getShape()[dim] / 32)
+        return emitError() << "expected one scale per 32 output values";
+      continue;
+    }
+    if (inputTy.getShape()[dim] != outputTy.getShape()[dim] ||
+        scaleTy.getShape()[dim] != outputTy.getShape()[dim])
+      return emitError() << "input, scale and output must match on non-axis "
+                            "dimensions";
+  }
+  return verifyScaledUpcastFp6Layouts(*this);
+}
+
 LogicalResult ScaledUpcastFp4Op::verify() {
   RankedTensorType inputTy = getInput().getType();
   RankedTensorType outputTy = getOutput().getType();
@@ -1071,11 +1208,18 @@ Attribute ScaledUpcastFp4Op::inferDstEncoding(unsigned opIdx,
       iface->inferFp4ToFpOpEncoding(shape, getAxis(), srcEnc, dstEnc,
                                     /*fwdInference*/ true, std::nullopt);
   assert(succeeded(result));
+  if (getScaledUpcastTarget(*this) &&
+      !keepsPk8GroupsAlongAxis(shape, dstEnc, getAxis(), /*groupSize=*/8))
+    return {};
   return dstEnc;
 }
 
 Attribute ScaledUpcastFp4Op::inferSrcEncoding(unsigned opIdx,
                                               Attribute dstEnc) {
+  if (getScaledUpcastTarget(*this) &&
+      !keepsPk8GroupsAlongAxis(getOutput().getType().getShape(), dstEnc,
+                               getAxis(), /*groupSize=*/8))
+    return {};
   // The layout of scale is either identical to the output or a quotient along
   // the scaled axis (compact scales).
   if (opIdx == 1) {
@@ -1132,7 +1276,9 @@ Attribute ScaledDowncastFp4Op::inferDstEncoding(unsigned opIdx,
           .getRegisteredInterface<triton::DialectInferLayoutInterface>();
   if (succeeded(iface->inferFp4ToFpOpEncoding(shape, getAxis(), srcEnc, dstEnc,
                                               /*fwdInference=*/false,
-                                              std::nullopt))) {
+                                              std::nullopt)) &&
+      keepsPk8GroupsAlongAxis(getOutput().getType().getShape(), dstEnc,
+                              getAxis(), /*groupSize=*/4)) {
     return dstEnc;
   }
   return {};
@@ -1140,6 +1286,9 @@ Attribute ScaledDowncastFp4Op::inferDstEncoding(unsigned opIdx,
 
 Attribute ScaledDowncastFp4Op::inferSrcEncoding(unsigned opIdx,
                                                 Attribute dstEnc) {
+  if (!keepsPk8GroupsAlongAxis(getOutput().getType().getShape(), dstEnc,
+                               getAxis(), /*groupSize=*/4))
+    return {};
   // The scale layout is a quotient of the output along the scaled axis
   if (opIdx == 1) {
     if (auto scaleEnc = inferScaledDowncastScaleEncoding(*this, dstEnc)) {

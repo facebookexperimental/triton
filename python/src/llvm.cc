@@ -2,12 +2,9 @@
 #include "mlir/IR/BuiltinOps.h" // mlir::ModuleOp
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
-#include "third_party/amd/lib/Target/MIRDAG/DAGBuilder.h"
 #include "triton/Tools/LLVMOptions.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "triton/Version.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -78,60 +75,6 @@ void enableFPContraction(llvm::Module &module) {
           instruction.getOpcode() == llvm::Instruction::FSub ||
           instruction.getOpcode() == llvm::Instruction::FMul)
         instruction.setHasAllowContract(true);
-}
-
-// The independently pinned AMD code generator predates disjoint alias scopes.
-// Keep explicit alias/noalias relationships, but drop the additional disjoint
-// guarantee when serializing for that backend. Do this after optimization so
-// Triton's LLVM always sees its own metadata format.
-void downgradeAliasScopeDomains(llvm::Module &module) {
-  SmallPtrSet<MDNode *, 16> seen;
-  SmallVector<TrackingMDNodeRef> scopes;
-  auto collect = [&](MDNode *list) {
-    if (list)
-      for (const MDOperand &operand : list->operands()) {
-        auto *scope = dyn_cast<MDNode>(operand.get());
-        if (scope && seen.insert(scope).second)
-          scopes.emplace_back(scope);
-      }
-  };
-  for (Function &function : module)
-    for (Instruction &instruction : instructions(function)) {
-      collect(instruction.getMetadata(LLVMContext::MD_alias_scope));
-      collect(instruction.getMetadata(LLVMContext::MD_noalias));
-      if (auto *decl = dyn_cast<NoAliasScopeDeclInst>(&instruction))
-        collect(decl->getScopeList());
-    }
-
-  DenseMap<MDNode *, MDNode *> domains;
-  for (const TrackingMDNodeRef &scope : scopes) {
-    if (scope->getNumOperands() < 2)
-      continue;
-    auto *domain = dyn_cast<MDNode>(scope->getOperand(1));
-    if (!domain || domain->getNumOperands() == 0)
-      continue;
-    if (domains.contains(domain))
-      continue;
-    SmallVector<Metadata *> operands{domain->getOperand(0)};
-    if (domain->getNumOperands() == 3)
-      operands.push_back(domain->getOperand(2));
-    bool selfReference = operands[0] == domain;
-    if (selfReference)
-      operands[0] = nullptr;
-    // Do not merge domains that only differ in the removed flag.
-    MDNode *replacement = MDNode::getDistinct(module.getContext(), operands);
-    if (selfReference)
-      replacement->replaceOperandWith(0, replacement);
-    domains[domain] = replacement;
-  }
-  for (const TrackingMDNodeRef &scope : scopes) {
-    if (scope->getNumOperands() < 2)
-      continue;
-    auto *domain = dyn_cast<MDNode>(scope->getOperand(1));
-    auto replacement = domain ? domains.find(domain) : domains.end();
-    if (replacement != domains.end())
-      scope->replaceOperandWith(1, replacement->second);
-  }
 }
 
 struct ExpandMaskedDivRemPass : RequiredPassInfoMixin<ExpandMaskedDivRemPass> {
@@ -386,88 +329,6 @@ void lowerNVPTXFCopySign(llvm::Module &module) {
 }
 
 std::string
-translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
-                     const std::string &proc, const std::string &features,
-                     const std::vector<std::string> &flags,
-                     bool enable_fp_fusion, const std::string &dumpFileId) {
-  using namespace mlir;
-
-  // Check if we should dump MIR
-  std::string dumpMirBase = triton::tools::getStrEnv("TRITON_DUMP_MIR");
-  bool dumpMir = !dumpMirBase.empty();
-  if (!dumpMir) {
-    return "";
-  }
-
-  llvm::StripDebugInfo(module);
-
-  LLVMOptionSettings options;
-  options.enable(flags);
-  options.enableFlagsFromDisableLLVMOptEnv();
-  options.enablePrintAfterAllIfRequested();
-  // Stop right after the scheduling-DAG pass, which substitutes itself for the
-  // machine scheduler (see armLivePipelineDAGEmission). This truncates the
-  // pipeline at exactly the same point -stop-before=machine-scheduler did, so
-  // the MIR dumped below is unchanged.
-  options.set("stop-after", llvm::mir_dag::livePipelineDAGPassName());
-  ScopedLLVMOptions optionScope(options.settings);
-
-  // inline everything
-  for (llvm::Function &f : module.functions())
-    if (!f.hasFnAttribute(llvm::Attribute::NoInline))
-      f.addFnAttr(llvm::Attribute::AlwaysInline);
-  // verify and store llvm
-  llvm::legacy::PassManager pm;
-  pm.add(llvm::createAlwaysInlinerLegacyPass());
-  pm.add(llvm::createVerifierPass());
-
-  pm.run(module);
-
-  // create machine
-  module.setTargetTriple(Triple(triple));
-  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
-  // set data layout
-  module.setDataLayout(machine->createDataLayout());
-
-  // Emit machine code (MIR text, since the pipeline stops before regalloc) and,
-  // in the same run, the scheduling DAG built on the live MachineFunction. The
-  // DAG pass takes the machine scheduler's slot, so it sees exactly the MF
-  // whose MIR is printed here -- (bb, position) maps 1:1 onto the dumped body
-  // lines, and `bb` is the number the MIR printer puts in the `bb.N` labels.
-  std::string result;
-  std::string dagText;
-  {
-    llvm::mir_dag::armLivePipelineDAGEmission(&dagText);
-    llvm::scope_exit disarm(
-        [] { llvm::mir_dag::disarmLivePipelineDAGEmission(); });
-    llvm::raw_string_ostream stream(result);
-    llvm::buffer_ostream pstream(stream);
-    llvm::legacy::PassManager pass;
-    machine->addPassesToEmitFile(pass, pstream, nullptr,
-                                 llvm::CodeGenFileType::AssemblyFile);
-    pass.run(module);
-  }
-
-  std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
-  {
-    std::error_code EC;
-    llvm::raw_fd_ostream outFile(dumpFilename, EC, llvm::sys::fs::OF_None);
-    if (EC) {
-      llvm::errs() << "Error opening file " << dumpFilename << ": "
-                   << EC.message() << "\n";
-    } else {
-      outFile << result;
-      outFile << "---";
-      outFile << "\n========== SCHEDULING DAG ==========\n";
-      outFile << dagText;
-    }
-    llvm::errs() << "MIR dumped to: " << dumpFilename << "\n";
-  }
-
-  return result;
-}
-
-std::string
 translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
                      const std::string &proc, const std::string &features,
                      const std::vector<std::string> &flags,
@@ -686,8 +547,7 @@ void init_triton_llvm(py::module_ &m) {
 
   m.def(
       "to_bitcode",
-      [](const std::string &llvmIR, bool enable_fp_fusion,
-         bool legacy_alias_scopes) {
+      [](const std::string &llvmIR, bool enable_fp_fusion) {
         std::string bitcode;
         {
           py::gil_scoped_release release;
@@ -703,15 +563,12 @@ void init_triton_llvm(py::module_ &m) {
                 " at line " + std::to_string(error.getLineNo()));
           if (enable_fp_fusion)
             enableFPContraction(*module);
-          if (legacy_alias_scopes)
-            downgradeAliasScopeDomains(*module);
           llvm::raw_string_ostream stream(bitcode);
           llvm::WriteBitcodeToFile(*module, stream);
         }
         return py::bytes(bitcode.data(), bitcode.size());
       },
-      py::arg("llvm_ir"), py::arg("enable_fp_fusion") = false,
-      py::arg("legacy_alias_scopes") = false);
+      py::arg("llvm_ir"), py::arg("enable_fp_fusion") = false);
 
   // Add Triton and LLVM versions to the module.
   m.def("add_version_info", [](llvm::Module *mod) {

@@ -1545,16 +1545,23 @@ class slice:
 
 class tensor_descriptor_base_type(base_type):
 
-    def __init__(self, block_type: block_type):
+    def __init__(self, block_type: block_type, fp6_format=None):
         self.block_type = block_type
+        self.fp6_format = fp6_format
 
     def _unflatten_ir(self, handles: List[ir.value], cursor: int) -> Tuple[tensor_descriptor_base, int]:
-        value = tensor_descriptor_base(handles[cursor], self.block_type)
+        value = tensor_descriptor_base(handles[cursor], self.block_type, self.fp6_format)
         return value, cursor + 1
 
     def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
-        is_signed = self.block_type.element_ty.is_int_signed()
-        out.append(builder.create_tensor_descriptor_type(self.block_type.to_ir(builder), is_signed))
+        out.append(self._to_ir(builder))
+
+    def _to_ir(self, builder):
+        if self.fp6_format and (builder.options.backend_name != "cuda"
+                                or builder.options.arch not in ("sm100", "sm103")):
+            raise ValueError("FP6 TMA stores require SM100 or SM103")
+        return builder.create_tensor_descriptor_type(self.block_type.to_ir(builder),
+                                                     self.block_type.element_ty.is_int_signed(), self.fp6_format)
 
     def __str__(self) -> str:
         # ex. "tensor_descriptor<float32[16, 32]>"
@@ -1563,13 +1570,13 @@ class tensor_descriptor_base_type(base_type):
     def __eq__(self, other) -> bool:
         if type(other) is not type(self):
             return False
-        return self.block_type == other.block_type
+        return self.block_type == other.block_type and self.fp6_format == other.fp6_format
 
     def __neq__(self, other) -> bool:
         return not (self == other)
 
     def mangle(self) -> str:
-        return f"TD{self.block_type.mangle()}"
+        return f"TD{self.fp6_format or ''}{self.block_type.mangle()}"
 
 
 class tensor_descriptor_base(base_value):
@@ -1577,12 +1584,12 @@ class tensor_descriptor_base(base_value):
     A tensor descriptor with unknown shape and strides
     """
 
-    def __init__(self, handle, block_type: block_type):
+    def __init__(self, handle, block_type: block_type, fp6_format=None):
         """Not called by user code."""
         super().__init__()
 
         self.handle = handle  # IR handle
-        self.type = tensor_descriptor_base_type(block_type)  # Tensor type (block_type)
+        self.type = tensor_descriptor_base_type(block_type, fp6_format)  # Tensor type (block_type)
 
     def _set_name(self, builder: ir.builder, name: str) -> None:
         self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
@@ -1688,8 +1695,8 @@ class tensor_descriptor_base(base_value):
 
 class tensor_descriptor_type(tensor_descriptor_base_type):
 
-    def __init__(self, block_type: block_type, shape_type: tuple_type, strides_type: tuple_type):
-        self.block_type = block_type
+    def __init__(self, block_type: block_type, shape_type: tuple_type, strides_type: tuple_type, fp6_format=None):
+        super().__init__(block_type, fp6_format)
         self.shape_type = shape_type
         self.strides_type = strides_type
 
@@ -1700,7 +1707,7 @@ class tensor_descriptor_type(tensor_descriptor_base_type):
         strides, cursor = self.strides_type._unflatten_ir(handles, cursor)
         shape = shape.values
         strides = strides.values
-        value = tensor_descriptor(handle, shape, strides, self.block_type)
+        value = tensor_descriptor(handle, shape, strides, self.block_type, self.fp6_format)
         return value, cursor
 
     def _flatten_ir_types(self, builder: ir.builder, out: List[ir.type]) -> None:
@@ -1716,10 +1723,10 @@ class tensor_descriptor_type(tensor_descriptor_base_type):
 class tensor_descriptor(tensor_descriptor_base):
     """A descriptor representing a tensor in global memory."""
 
-    def __init__(self, handle, shape: List[tensor], strides: List[tensor], block_type: block_type):
+    def __init__(self, handle, shape: List[tensor], strides: List[tensor], block_type: block_type, fp6_format=None):
         """Not called by user code."""
         # IR handle
-        super().__init__(handle, block_type)
+        super().__init__(handle, block_type, fp6_format)
         # Global shape
         self.shape = tuple(shape)
         self.strides = tuple(strides)
@@ -1727,6 +1734,7 @@ class tensor_descriptor(tensor_descriptor_base):
             block_type,
             shape_type=self.shape.type,
             strides_type=self.strides.type,
+            fp6_format=fp6_format,
         )
 
     def _set_name(self, builder: ir.builder, name: str) -> None:
@@ -2716,6 +2724,7 @@ def dot_scaled(
     rhs_k_pack=True,
     out_dtype=float32,
     two_ctas=False,
+    fp6_packed=False,
     _semantic=None,
 ):
     """
@@ -2752,6 +2761,9 @@ def dot_scaled(
     :param two_ctas: If True, use a 2-CTA collective scaled matmul on Blackwell. Launch with
       ``ctas_per_cga=(2, 1, 1)`` and BLOCK_M >= 128; the compiler splits B across the pair.
     :type two_ctas: bool
+    :param fp6_packed: On AMD, FP6 operands contain per-segment native fragments:
+      24 packed bytes followed by 8 padding bytes per 32 logical values.
+    :type fp6_packed: bool
     """
     lhs_format = _unwrap_if_constexpr(lhs_format)
     rhs_format = _unwrap_if_constexpr(rhs_format)
@@ -2761,6 +2773,7 @@ def dot_scaled(
     lhs_k_pack = _unwrap_if_constexpr(lhs_k_pack)
     rhs_k_pack = _unwrap_if_constexpr(rhs_k_pack)
     two_ctas = _unwrap_if_constexpr(two_ctas)
+    fp6_packed = _unwrap_if_constexpr(fp6_packed)
     assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
     return _semantic.dot_scaled(
         lhs,
@@ -2775,6 +2788,7 @@ def dot_scaled(
         rhs_k_pack,
         out_dtype,
         two_ctas,
+        fp6_packed,
     )
 
 
@@ -3066,6 +3080,7 @@ def make_tensor_descriptor(
     strides: List[tensor],
     block_shape: List[constexpr],
     padding_option="zero",
+    fp6_format=None,
     _semantic=None,
 ) -> tensor_descriptor:
     """Make a tensor descriptor object
@@ -3075,6 +3090,8 @@ def make_tensor_descriptor(
     :param strides: A list of tensor strides. Leading dimensions must be multiples
         of 16-byte strides and the last dimension must be contiguous.
     :param block_shape: The shape of block to be loaded/stored from global memory
+    :param fp6_format: For packed FP6 TMA stores, use "e2m3" or "e3m2" with a uint8 base.
+        Shape and offsets count logical values. Outer strides count bytes. Each source uint8 holds one FP6 code.
 
     Notes
     *****
@@ -3117,7 +3134,8 @@ def make_tensor_descriptor(
     """
 
     padding_option = _unwrap_if_constexpr(padding_option)
-    return _semantic.make_tensor_descriptor(base, shape, strides, block_shape, padding_option)
+    fp6_format = _unwrap_if_constexpr(fp6_format)
+    return _semantic.make_tensor_descriptor(base, shape, strides, block_shape, padding_option, fp6_format)
 
 
 # -----------------------
@@ -3906,11 +3924,71 @@ def map_elementwise(
 
 
 @builtin
-def debug_barrier(_semantic=None):
+def debug_barrier(scope="cta", _semantic=None):
     """
     Insert a barrier to synchronize all threads in a block.
+
+    Every thread of the block (CTA) waits at the barrier until all threads of
+    the block have reached it. It never waits for other blocks: it is not a
+    grid-wide barrier, and with ``num_ctas > 1`` it does not cover the other
+    CTAs of the same program. Inside a warp-specialized partition, only the
+    warps of that partition meet at the barrier.
+
+    ``scope`` only controls how far the memory ordering reaches. In every
+    scope only this block's threads wait; nothing synchronizes with other
+    blocks or with other GPUs.
+
+    ``scope="gpu"`` is for a block that hands data to other blocks through
+    global memory. Use it before one thread publishes a flag or ticket that
+    other programs poll for data the whole block wrote, and between one thread
+    observing such a flag and the whole block reading that data. Access the
+    flag itself with atomics, for example
+    ``tl.atomic_xchg(flag, 1, sem="release", scope="gpu")`` to publish it and
+    an atomic with ``sem="acquire"`` to poll it: release and acquire flag
+    atomics give this ordering under the memory model of every target. Polling
+    with ``tl.load(flag, volatile=True)`` also works with the current
+    lowerings, but a plain ``tl.store`` of the flag is not enough: it may stay
+    in a cache that the polling program does not read. Asynchronous copies
+    (for example TMA or TDM stores) are covered only once their completion has
+    been waited for before the barrier.
+
+    ``scope="gpu"`` costs more than ``"cta"``. How much depends on the target:
+
+    - AMD CDNA3 and CDNA4 (MI300, MI350) in their default mode, where one
+      device spans several XCDs and each XCD has its own L2 cache that is not
+      coherent with the others: every wave waits for its outstanding memory
+      operations, the L2 is written back before the barrier, and it is
+      invalidated after it. This can add tens of microseconds per barrier, and
+      the invalidate also drops data that other blocks on the same XCD are
+      still reading. Avoid it in loops; in a short kernel this cost can be a
+      large fraction of the run time.
+    - AMD gfx1250: the barrier only adds a cache invalidate after it.
+    - NVIDIA: the barrier adds a ``fence.acq_rel.gpu`` before and after it.
+
+    On CDNA3 and CDNA4, a protocol that never leaves the shared data in an L2
+    needs much less. If every store of the shared data and of the flag is
+    write-through (``cache_modifier=".wt"``) and every load of them bypasses
+    the caches (``cache_modifier=".cv"``), each wave only has to wait for its
+    own stores to complete (``s_waitcnt vmcnt(0)``, for example through
+    ``tl.inline_asm_elementwise``) before a ``"cta"`` barrier. That protocol
+    depends on every access using those cache modifiers and on AMD-specific
+    code, so prefer ``"gpu"`` unless profiling shows that the barrier matters.
+
+    :param scope: The memory scope at which the barrier orders memory
+        operations. Acceptable values are:
+
+        - ``"cta"`` (default): memory operations that the block's threads
+          performed before the barrier are visible to all threads of the
+          block after it.
+        - ``"gpu"``: in addition, global memory operations that any thread of
+          the block performed before the barrier become visible to the whole
+          device before any thread of the block continues past it, and global
+          memory accesses after the barrier observe writes that were visible
+          device-wide before it.
+    :type scope: str, optional
     """
-    return _semantic.debug_barrier()
+    scope = _unwrap_if_constexpr(scope)
+    return _semantic.debug_barrier(scope)
 
 
 @builtin
@@ -4334,6 +4412,8 @@ class AutoWSLoopOptions(base_value):
                                                          metadata=_loop_attr("tt.smem_circular_reuse", "bool_opt"))
     lhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.lhs_buffer_depth", "int32"))
     rhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.rhs_buffer_depth", "int32"))
+    smem_operand_ring_first: bool | constexpr | None = field(
+        default=None, metadata=_loop_attr("tt.smem_operand_ring_first", "bool_opt"))
 
 
 @dataclass(eq=False)

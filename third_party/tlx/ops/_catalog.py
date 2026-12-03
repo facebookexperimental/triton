@@ -34,6 +34,7 @@ class OpSpec:
     invariant_vocab: frozenset = frozenset()  # canonical dim names a BitwiseInvarianceSpec may use
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
+    supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -59,6 +60,13 @@ def _linear_rowscale_accepts(d):
     return 0 < d["K"] <= 512 and d["K"] % 8 == 0 and d["N"] > 0 and d["N"] % 8 == 0
 
 
+def _qk_norm_rope_kv_cache_accepts(d):
+    # Shared by gfx950 and sm100 so the op accepts the same shapes on both. A gfx950 program holds a token's q and k
+    # heads: power-of-two tiles of at most 4096 elements each.
+    return (all(n > 0 and n & (n - 1) == 0 for n in (d["HQ"], d["HK"], d["D"])) and 16 <= d["D"] <= 256
+            and d["HQ"] * d["D"] <= 4096 and d["HK"] * d["D"] <= 4096)
+
+
 def _pow2(x):
     return 1 << (x - 1).bit_length()
 
@@ -67,8 +75,18 @@ def _paged_decode_gfx950_accepts(d):
     # The kernel pads QLEN and GROUP to powers of two (GROUP to at least 16 // QLEN) and supports at most 64 padded
     # rows; QLEN=5, GROUP=12 has 60 real rows but pads to 8 x 16.
     qlen, group = d["QLEN"], d["GROUP"]
+    # Per-tensor FP8 scales on 4-D caches only, causal rows, automatic splits, int32 block tables.
+    if (d.get("PER_HEAD_SCALES") or not d.get("CAUSAL", True) or d.get("SPLITS") is not None or d.get("BT_INT64")
+            or (d.get("KV_FP8") and d.get("KV_NDIM") == 5)):
+        return False
     return (d["HEAD_DIM"] in (64, 128) and 1 <= qlen <= 8 and group >= 1
             and _pow2(qlen) * max(16 // _pow2(qlen), _pow2(group)) <= 64)
+
+
+def _paged_decode_packed_fp8_accepts(d):
+    """Packed 5-D FP8 K/V (per-head or per-tensor scales), D 64/128, no output gate."""
+    return (d.get("KV_NDIM") == 5 and bool(d.get("KV_FP8")) and d.get("HEAD_DIM") in (64, 128)
+            and not d.get("OUT_GATE"))
 
 
 _NORM_MODULES = {
@@ -264,6 +282,16 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="mm_fp8",
+        arch="gfx950",
+        variant="rowwise_mfma",
+        impl="triton.tlx.ops.kernels.mm_fp8.gfx950:mm_fp8",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=frozenset({"float8_e4m3fn"}),
+        accepts=lambda d: d["K"] > 0 and d["K"] % 128 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="mm_mxfp",
         arch="gfx1250",
         variant="persistent_tdm",
@@ -298,7 +326,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="sm100",
         variant="ws_persistent_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -309,7 +337,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="gfx950",
         variant="persistent_warp_pipeline_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -346,6 +374,16 @@ CATALOG: tuple[OpSpec, ...] = (
         # One 8-wave program holds the row in registers as 8-element lanes over 4096-element chunks, in one
         # tl.arange, so H must be a power of two.
         accepts=lambda d: d["H"] in (4096, 8192, 16384),
+    ),
+    OpSpec(
+        op="norm_residual_norm",
+        arch="sm100",
+        variant="row_per_program_or_persistent",
+        impl="triton.tlx.ops.kernels.fused.norm_residual_norm.sm100:norm_residual_norm",
+        dtypes=_BF16,
+        # H // 512 warps hold a row as two 8-element runs per thread, in one tl.arange.
+        accepts=lambda d: d["H"] in (4096, 8192, 16384),
+        supports_router_out=True,
     ),
     OpSpec(
         op="all_reduce",
@@ -391,6 +429,25 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="moe",
+        arch="gfx1250",
+        variant="tdm_grouped",
+        impl="triton.tlx.ops.kernels.moe.gfx1250:moe",
+        dtypes=_BF16,
+        # Tiles have no K/N tail; BLOCK_K, 256-wide N tiles and the TDM ring shrink when they do not divide K, I or H.
+        accepts=lambda d: all(d[dim] > 0 and d[dim] % 128 == 0 for dim in ("K", "I", "H")),
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="moe_finalize",
+        arch="sm100",
+        variant="slot_tile",
+        impl="triton.tlx.ops.kernels.moe_finalize.sm100:moe_finalize",
+        dtypes=_BF16,
+        requires=frozenset(),
+        supports_backward=True,
+    ),
+    OpSpec(
         op="moe_routing",
         arch="gfx950",
         variant="wave_rows",
@@ -404,9 +461,16 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="token_rows",
         impl="triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache.gfx950:qk_norm_rope_kv_cache",
         dtypes=_BF16,
-        # One program holds a token's q and k heads: power-of-two tiles of at most 4096 elements each.
-        accepts=lambda d: (all(n > 0 and n & (n - 1) == 0 for n in (d["HQ"], d["HK"], d["D"])) and 16 <= d["D"] <= 256
-                           and d["HQ"] * d["D"] <= 4096 and d["HK"] * d["D"] <= 4096),
+        accepts=_qk_norm_rope_kv_cache_accepts,
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="qk_norm_rope_kv_cache",
+        arch="sm100",
+        variant="token_rows",
+        impl="triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache.sm100:qk_norm_rope_kv_cache",
+        dtypes=_BF16,
+        accepts=_qk_norm_rope_kv_cache_accepts,
         requires=frozenset(),
     ),
     OpSpec(
@@ -417,6 +481,17 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=_BF16,
         # router_gemm's GEMV loads and split-K partitions divide E and K; moe_routing holds up to 1024 experts.
         accepts=lambda d: 0 < d["E"] <= 1024 and d["E"] % 16 == 0 and d["K"] > 0 and d["K"] % 1024 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="moe_mxfp4_sort_quant",
+        arch="gfx950",
+        variant="one_launch",
+        impl="triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant.gfx950:moe_mxfp4_sort_quant",
+        dtypes=_BF16,
+        # Decode-sized calls: every program recomputes the routing layout over all T tokens (T * topk <= 512).
+        accepts=lambda d: 0 < d["T"] <= 64 and d["K"] % 256 == 0 and 0 < d["topk"] <= 8 and 0 < d["E_local"] <= 64 and
+        d["block_m"] == 32,
         requires=frozenset(),
     ),
     OpSpec(
@@ -625,6 +700,17 @@ CATALOG: tuple[OpSpec, ...] = (
         supports_backward=False,
     ),
     OpSpec(
+        op="flash_attn_varlen_mxfp8",
+        arch="gfx950",
+        variant="four_wave_packed_mfma",
+        impl="triton.tlx.ops.kernels.flash_attn_varlen_mxfp8.gfx950:flash_attn_varlen_mxfp8",
+        invariant_vocab=_VARLEN_DIMS,
+        dtypes=_BF16,
+        accepts=lambda d: d.get("HEAD_DIM") == 128 and d.get("HEADS") == 4,
+        requires=frozenset(),
+        supports_backward=False,
+    ),
+    OpSpec(
         op="flash_attn_varlen",
         arch="sm90",
         variant="ws_pingpong",
@@ -646,6 +732,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
         supports_backward=True,
         supports_window=True,
+    ),
+    OpSpec(
+        op="window_attn_varlen",
+        arch="sm90",
+        variant="ws_packed_rows",
+        impl="triton.tlx.ops.kernels.window_attn_varlen.sm90:window_attn_varlen",
+        invariant_vocab=_KDA_DIMS,
+        dtypes=_FP16,
+        accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
+        requires=frozenset({"tma"}),
+        supports_backward=False,
     ),
     OpSpec(
         op="mla_window_attn",
@@ -766,20 +863,41 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: 1 <= d.get("KEY_DIM", 0) <= 128 and 1 <= d.get("VALUE_DIM", 0) <= 128,
     ),
     OpSpec(
-        op="paged_attention_decode_fp8",
+        op="paged_attention_decode",
         arch="gfx1250",
         variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode_fp8",
-        dtypes=frozenset({"bfloat16", "float8_e4m3fn"}),
+        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode",
+        dtypes=_BF16,
         invariant_vocab=_VARLEN_DIMS,
-        accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
+        accepts=_paged_decode_packed_fp8_accepts,
     ),
     OpSpec(
-        op="paged_attention_decode_fp8_workspace",
+        op="paged_attention_decode_workspace",
         arch="gfx1250",
         variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode_fp8_workspace",
-        dtypes=frozenset({"bfloat16", "float8_e4m3fn"}),
+        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode_workspace",
+        dtypes=_BF16,
+        accepts=_paged_decode_packed_fp8_accepts,
+    ),
+    OpSpec(
+        op="paged_attention_decode",
+        arch="sm100",
+        variant="swapped_fp8_tcgen05_ws",
+        impl="triton.tlx.ops.kernels.paged_attn_fp8.sm100_decode:paged_attention_decode",
+        dtypes=_BF16,
+        invariant_vocab=_VARLEN_DIMS,
+        # A page is one 64- or 128-row tcgen05 operand (tokens are the MMA's M).
+        accepts=lambda d: _paged_decode_packed_fp8_accepts(d) and d.get("PAGE_SIZE") in (64, 128),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
+        op="paged_attention_decode_workspace",
+        arch="sm100",
+        variant="swapped_fp8_tcgen05_ws",
+        impl="triton.tlx.ops.kernels.paged_attn_fp8.sm100_decode:paged_attention_decode_workspace",
+        dtypes=_BF16,
+        accepts=lambda d: _paged_decode_packed_fp8_accepts(d) and d.get("PAGE_SIZE") in (64, 128),
+        requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
         op="paged_attention_decode",

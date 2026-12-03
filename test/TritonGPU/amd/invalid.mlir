@@ -1,4 +1,4 @@
-// RUN: triton-opt --split-input-file %s --triton-amdgpu-finalize-scheduled-mfma-operands --verify-diagnostics
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt --split-input-file %s --triton-amdgpu-finalize-scheduled-mfma-operands --verify-diagnostics
 
 // Reject truncated tile vectors before querying native MFMA ownership.
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [2, 1, 1], instrShape = [16, 16, 32], isTransposed = true, tilesPerWarp = [1, 1]}>
@@ -2935,6 +2935,81 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func @buffer_atomic_load_i1(%desc: !amdg.buffer_desc<i1>, %offsets: tensor<64xi32, #blocked>) {
     // expected-error @+1 {{only supports elements of 8 to 64 bits}}
     %0 = amdg.buffer_atomic_load relaxed, gpu, %desc[%offsets] : !amdg.buffer_desc<i1> -> tensor<64xi1, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#packed_bad = #ttg.linear<{register = [[0, 2], [0, 1], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 24]}>
+#out = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp6_bad_byte_order(%xptr: !tt.ptr<i8>, %s: tensor<64x1xi8, #scale>) {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed_bad>
+    %x = tt.load %ptrs : tensor<64x24x!tt.ptr<i8>, #packed_bad>
+    // expected-error @+1 {{packed input layout is incompatible with register-consecutive FP6 output ownership}}
+    %0 = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 2 : i32} : tensor<64x24xi8, #packed_bad>, tensor<64x1xi8, #scale> -> tensor<64x32xbf16, #out>
+    tt.return
+  }
+}
+
+// -----
+
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 24]}>
+#out_bad = #ttg.linear<{register = [[0, 2], [0, 1], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = []}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp6_bad_output_order(%xptr: !tt.ptr<i8>, %s: tensor<64x1xi8, #scale>) {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %ptrs : tensor<64x24x!tt.ptr<i8>, #packed>
+    // expected-error @+1 {{requires the full scaled axis to be register-consecutive within each thread}}
+    %0 = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 3 : i32} : tensor<64x24xi8, #packed>, tensor<64x1xi8, #scale> -> tensor<64x32xf16, #out_bad>
+    tt.return
+  }
+}
+
+// -----
+
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 24]}>
+#out = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale_bad = #ttg.linear<{register = [], lane = [[2, 0], [1, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = []}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp6_bad_scale_lane(%xptr: !tt.ptr<i8>, %s: tensor<64x1xi8, #scale_bad>) {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %ptrs : tensor<64x24x!tt.ptr<i8>, #packed>
+    // expected-error @+1 {{scale encoding is not compatible with the inferred FP6 scale layout}}
+    %0 = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 2 : i32} : tensor<64x24xi8, #packed>, tensor<64x1xi8, #scale_bad> -> tensor<64x32xbf16, #out>
+    tt.return
+  }
+}
+
+// -----
+
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [[64, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [2], block = []}, outDimSizes = [128, 24]}>
+#out = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [64, 1], warpsPerCTA = [2, 1], order = [1, 0]}>
+#scale_bad = #ttg.linear<{register = [], lane = [[64, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [[1, 0]], block = []}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp6_bad_scale_warp(%xptr: !tt.ptr<i8>, %s: tensor<128x1xi8, #scale_bad>) {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<128x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %ptrs : tensor<128x24x!tt.ptr<i8>, #packed>
+    // expected-error @+1 {{scale encoding is not compatible with the inferred FP6 scale layout}}
+    %0 = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 2 : i32} : tensor<128x24xi8, #packed>, tensor<128x1xi8, #scale_bad> -> tensor<128x32xbf16, #out>
+    tt.return
+  }
+}
+
+// -----
+
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 96]}>
+#out = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale_bad = #ttg.linear<{register = [[0, 2], [0, 1]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = []}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp6_bad_scale_register(%xptr: !tt.ptr<i8>, %s: tensor<64x4xi8, #scale_bad>) {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x96x!tt.ptr<i8>, #packed>
+    %x = tt.load %ptrs : tensor<64x96x!tt.ptr<i8>, #packed>
+    // expected-error @+1 {{scale encoding is not compatible with the inferred FP6 scale layout}}
+    %0 = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 2 : i32} : tensor<64x96xi8, #packed>, tensor<64x4xi8, #scale_bad> -> tensor<64x128xbf16, #out>
     tt.return
   }
 }

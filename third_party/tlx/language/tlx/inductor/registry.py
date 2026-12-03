@@ -70,6 +70,7 @@ from ..hw.target import current_target, is_rocm
 from . import tlx_config
 from .codegen import codegen_async_tma_store
 from .fusion import _is_tlx_choice
+from .passes.layernorm_bwd import register_layernorm_bwd
 from .mm_templates import (
     amd_bmm_shared_a_template,
     blackwell_gemm_ws_template,
@@ -102,6 +103,7 @@ from .reduction_epilogue import install as install_reduction_epilogue
 from .scheduling.local_buffer_retention import (
     create_kernel_choices as _tlx_create_kernel_choices_impl, )
 from .sdpa_to_flex import register_sdpa_to_flex
+from .passes.stacked_gelu import register_stacked_gelu
 
 try:
     from torch._inductor.utils import tma_inner_dim
@@ -931,26 +933,17 @@ def _host_tma_operands(kernel_inputs) -> dict[str, bool]:
 
     A device-built descriptor costs every CTA a descriptor write and fence before
     its first load. The Python launcher builds host descriptors from integer dims
-    and, where it supports it, from dynamic sizes the kernel takes as args (A's M
-    under a dynamic batch), read at launch. Any other operand is passed as a
-    plain pointer and its descriptor is built on the device. The C++ wrapper
-    passes every operand as a pointer unless it can build template descriptors
-    (HOST_TMA_TEMPLATE_DESCRIPTORS); a kernel compiled for a host descriptor and
-    launched with a pointer faults in cuLaunchKernel, so there both stay on the
-    device.
+    and from dynamic sizes the kernel takes as args (A's M under a dynamic batch),
+    read at launch. The C++ wrapper (AOTInductor) builds
+    them in the kernel's call wrapper, which takes those sizes as parameters, but
+    only when kernels are autotuned at compile time: the lazy-compile wrapper
+    cannot take a template's host-side descriptor. Any other operand is passed as
+    a plain pointer and its descriptor is built on the device.
     """
-    from torch._inductor.codegen import cpp_wrapper_gpu
-    from torch._inductor.runtime import triton_heuristics
-
-    if V.graph.cpp_wrapper and not getattr(cpp_wrapper_gpu, "HOST_TMA_TEMPLATE_DESCRIPTORS", False):
+    if V.graph.cpp_wrapper and config.triton.autotune_at_compile_time is False:
         return {"HOST_SIDE_TMA": False, "HOST_TMA_A": False, "HOST_TMA_B": False}
-    launch_dims = getattr(triton_heuristics, "HOST_TMA_SYMBOLIC_DIMS", False) and not V.graph.cpp_wrapper
-    dim_types = (int, sympy.Integer, sympy.Symbol) if launch_dims else (int, sympy.Integer)
-    # The prologue offsets an input with a storage offset (`B = arg_B + 96`), which a
-    # host descriptor cannot take, so build that one on the device.
-    a_host, b_host = (mat.get_layout().offset == 0
-                      and all(isinstance(dim, dim_types)
-                              for dim in (*mat.get_size(), *mat.get_stride()))
+    dim_types = (int, sympy.Integer, sympy.Symbol)
+    a_host, b_host = (all(isinstance(dim, dim_types) for dim in (*mat.get_size(), *mat.get_stride()))
                       for mat in kernel_inputs.mat1mat2())
     return {"HOST_SIDE_TMA": a_host or b_host, "HOST_TMA_A": a_host, "HOST_TMA_B": b_host}
 
@@ -1059,6 +1052,15 @@ class HopperGemmWSConfigHeuristic(TMATemplateConfigMixin, CUDAConfigHeuristic):
 @register_template_heuristic(hopper_gemm_ws_template.uid, "cuda", register=not IS_ROCM, op_name="addmm")
 class HopperGemmWSAddMMConfigHeuristic(AddMMConfigMixin, HopperGemmWSConfigHeuristic):
     """addmm on the SM90 WS template; the bias rides the template's epilogue."""
+
+    def _get_template_configs_impl(self, kernel_inputs, op_name):
+        # The bias is loaded through the same per-slice SMEM scratch as a fused
+        # epilogue input, which the deepest rings (e.g. 128x256 at 4 stages) do
+        # not leave room for: they fail to launch with OutOfResources.
+        for meta in super()._get_template_configs_impl(kernel_inputs, op_name):
+            if meta["SPLIT_K"] == 1:
+                meta["NUM_STAGES"] = _hopper_ws_fused_epilogue_stages(meta)
+            yield meta
 
 
 @register_template_heuristic(hopper_gemm_small_k_template.uid, "cuda", register=not IS_ROCM, op_name="mm")
@@ -4727,3 +4729,9 @@ register_sdpa_to_flex()
 from .conv1d_to_mm import register_conv1d_to_mm  # noqa: E402
 
 register_conv1d_to_mm()
+
+# Fuse sm90 LayerNorm backwards with their gradient terms and dgrads (post-grad pattern).
+register_layernorm_bwd()
+
+# Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
+register_stacked_gelu()

@@ -7557,6 +7557,11 @@ def _compile_gfx1250_mxgemm_persistent(dtype_b, num_buffers, block_k, c_type="*f
                   XCD_REMAP_MODE=0, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=1, CLUSTER_MULTICAST=True,
                   CLUSTER_BARRIER_INTERVAL=1, CLUSTER_LAYOUT="linear")
     config.update(constants)
+    # ASTSource does not apply parameter defaults; constexprs the caller leaves
+    # out would otherwise arrive as None.
+    for param in kernel.params:
+        if param.is_constexpr and param.has_default and param.name not in config:
+            config[param.name] = param.default
     src = ASTSource(kernel, signature=signature, attrs=attrs, constexprs=config)
     compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32),
                               options=dict(num_warps=4, waves_per_eu=1, ctas_per_cga=(config["CLUSTER_SIZE"], 1, 1)))
@@ -8111,6 +8116,78 @@ def test_amd_scaled_downcast_fp8_constant_scale(block):
     assert "fdiv" not in kernel.asm["llir"]
     assert "v_cvt_scalef32_pk_fp8_f32" in kernel.asm["amdgcn"]
     assert "s_nop" not in kernel.asm["llir"]
+
+
+@triton.jit
+def _amd_scaled_upcast_fp4_kernel(X, S, Y, M: tl.constexpr, K: tl.constexpr, SF: tl.constexpr, F16: tl.constexpr):
+    rows = tl.arange(0, M)[:, None]
+    x = tl.load(X + rows * (K // 2) + tl.arange(0, K // 2)[None, :])
+    s = tl.load(S + rows * (K // SF) + tl.arange(0, K // SF)[None, :])
+    if F16:
+        y = tlx.amd_scaled_upcast_fp4(x, s, tl.float16, axis=1)
+    else:
+        y = tlx.amd_scaled_upcast_fp4(x, s)
+    tl.store(Y + rows * K + tl.arange(0, K)[None, :], y)
+
+
+@triton.jit
+def _amd_scaled_downcast_fp4_kernel(X, S, Y, M: tl.constexpr, K: tl.constexpr, SF: tl.constexpr):
+    rows = tl.arange(0, M)[:, None]
+    v = tl.load(X + rows * K + tl.arange(0, K)[None, :])
+    s = tl.load(S + rows * (K // SF) + tl.arange(0, K // SF)[None, :])
+    q = tlx.amd_scaled_downcast_fp4(v, s, axis=1)
+    tl.store(Y + rows * (K // 2) + tl.arange(0, K // 2)[None, :], q)
+
+
+def _compile_scaled_fp4(kernel, x_ty, y_ty, sf=32, f16=None, arch="gfx1250", warp_size=32):
+    signature = {"X": x_ty, "S": "*u8", "Y": y_ty, "M": "constexpr", "K": "constexpr", "SF": "constexpr"}
+    constexprs = {"M": 32, "K": 128, "SF": sf}
+    if f16 is not None:
+        signature["F16"] = "constexpr"
+        constexprs["F16"] = f16
+    source = ASTSource(kernel, signature=signature, constexprs=constexprs)
+    return triton_compile(source, target=GPUTarget("hip", arch, warp_size), options={"num_warps": 4})
+
+
+_SCALED_FP4_TARGETS = [("gfx1250", 32), ("gfx950", 64)]
+
+
+@pytest.mark.parametrize("arch,warp_size", _SCALED_FP4_TARGETS)
+@pytest.mark.parametrize("f16", [False, True])
+@pytest.mark.parametrize("sf", [32, 8])
+def test_amd_scaled_upcast_fp4(sf, f16, arch, warp_size):
+    kernel = _compile_scaled_fp4(_amd_scaled_upcast_fp4_kernel, "*u8", "*fp16" if f16 else "*bf16", sf=sf, f16=f16,
+                                 arch=arch, warp_size=warp_size)
+    assert "amdg.scaled_upcast_fp4" in kernel.asm["ttgir"]
+    insn = "v_cvt_scale_pk8_{}_fp4" if arch == "gfx1250" else "v_cvt_scalef32_pk_{}_fp4"
+    assert insn.format("f16" if f16 else "bf16") in kernel.asm["amdgcn"]
+    assert "llvm.inline" not in kernel.asm["ttgir"]
+
+
+@pytest.mark.parametrize("arch,warp_size", _SCALED_FP4_TARGETS)
+@pytest.mark.parametrize("x_ty,suffix", [("*fp32", "f32"), ("*bf16", "bf16"), ("*fp16", "f16")])
+def test_amd_scaled_downcast_fp4(x_ty, suffix, arch, warp_size):
+    kernel = _compile_scaled_fp4(_amd_scaled_downcast_fp4_kernel, x_ty, "*u8", arch=arch, warp_size=warp_size)
+    assert "amdg.scaled_downcast_fp4" in kernel.asm["ttgir"]
+    insn = "v_cvt_scalef32_pk8_fp4_{}" if arch == "gfx1250" else "v_cvt_scalef32_pk_fp4_{}"
+    assert insn.format(suffix) in kernel.asm["amdgcn"]
+
+
+def test_amd_scaled_fp4_rejects_other_targets():
+    with pytest.raises(CompilationError, match="requires gfx950 or gfx1250"):
+        _compile_scaled_fp4(_amd_scaled_upcast_fp4_kernel, "*u8", "*bf16", f16=False, arch="gfx942", warp_size=64)
+
+
+def test_amd_scaled_downcast_fp4_rejects_short_scale_block():
+    with pytest.raises(CompilationError, match="multiple of 8"):
+        _compile_scaled_fp4(_amd_scaled_downcast_fp4_kernel, "*fp32", "*u8", sf=4)
+
+
+@pytest.mark.parametrize("sf", [1, 4])
+def test_amd_scaled_upcast_fp4_rejects_short_scale_block(sf):
+    # Both lowerings apply one scale per group of 8 converted values.
+    with pytest.raises(CompilationError, match="multiple of 8"):
+        _compile_scaled_fp4(_amd_scaled_upcast_fp4_kernel, "*u8", "*bf16", sf=sf, f16=False)
 
 
 @triton.jit
@@ -8799,17 +8876,15 @@ def test_attention_backward_occ1_assembly(shape, q_splits, packed_dq):
     assert int(re.search(r"\.vgpr_count:\s*(\d+)", assembly)[1]) <= 1024
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
-        ((1, 8, 2, 512), 3, True): 24,
+        ((1, 8, 2, 512), 3, False): 12,
         ((1, 8, 2, 4096), 1, False): 16,
-        ((1, 8, 2, 4096), 1, True): 32,
         ((1, 8, 2, 8192), 1, False): 16,
-        ((1, 8, 2, 8192), 1, True): 32,
-        ((1, 4, 4, 512), 2, True): 12,
-        ((1, 4, 4, 512), 3, True): 24,
-        ((1, 4, 4, 512), 4, True): 24,
-        ((1, 64, 8, 512), 2, True): 12,
-        ((1, 64, 8, 512), 3, True): 24,
-        ((1, 64, 8, 512), 4, True): 24,
+        ((1, 4, 4, 512), 2, False): 12,
+        ((1, 4, 4, 512), 3, False): 12,
+        ((1, 4, 4, 512), 4, False): 12,
+        ((1, 64, 8, 512), 2, False): 12,
+        ((1, 64, 8, 512), 3, False): 12,
+        ((1, 64, 8, 512), 4, False): 12,
     }.get((shape, q_splits, packed_dq), 0)
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)
@@ -8888,15 +8963,15 @@ def test_attention_backward_occ1_war_drain_assembly(shape, packed_dq):
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     assert privates == {
         ((16, 16, 16, 16384), False): [0, 16],
-        ((16, 16, 16, 16384), True): [8, 32],
-        ((8, 64, 8, 8192), False): [0, 16],
-        ((8, 64, 8, 8192), True): [8, 28],
+        ((16, 16, 16, 16384), True): [8, 0],
+        ((8, 64, 8, 8192), False): [8, 24],
+        ((8, 64, 8, 8192), True): [8, 8],
     }[(shape, packed_dq)]
     assert drains == {
-        ((16, 16, 16, 16384), False): [16, 17],
-        ((16, 16, 16, 16384), True): [16, 16],
-        ((8, 64, 8, 8192), False): [16, 17],
-        ((8, 64, 8, 8192), True): [16, 15],
+        ((16, 16, 16, 16384), False): [14, 11],
+        ((16, 16, 16, 16384), True): [14, 11],
+        ((8, 64, 8, 8192), False): [14, 11],
+        ((8, 64, 8, 8192), True): [14, 11],
     }[(shape, packed_dq)]
 
 
@@ -9026,25 +9101,25 @@ def test_attention_backward_occ1_tail_assembly(shape, packed_dq):
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
         ((16, 16, 16, 1024), False): 20,
-        ((16, 16, 16, 1024), True): 12,
-        ((8, 64, 8, 1024), False): 16,
-        ((8, 64, 8, 1024), True): 28,
-        ((16, 64, 8, 1024), False): 16,
-        ((16, 64, 8, 1024), True): 28,
-        ((8, 64, 8, 2048), False): 16,
-        ((8, 64, 8, 2048), True): 28,
-        ((16, 64, 8, 2048), False): 16,
-        ((16, 64, 8, 2048), True): 28,
-        ((8, 64, 8, 4096), False): 16,
-        ((8, 64, 8, 4096), True): 28,
-        ((1, 4, 4, 512), False): 16,
-        ((1, 4, 4, 512), True): 24,
-        ((2, 4, 4, 512), False): 16,
-        ((2, 4, 4, 512), True): 12,
-        ((1, 8, 1, 512), False): 16,
-        ((1, 8, 1, 512), True): 24,
-        ((2, 8, 1, 512), False): 16,
-        ((2, 8, 1, 512), True): 24,
+        ((16, 16, 16, 1024), True): 0,
+        ((8, 64, 8, 1024), False): 24,
+        ((8, 64, 8, 1024), True): 8,
+        ((16, 64, 8, 1024), False): 24,
+        ((16, 64, 8, 1024), True): 8,
+        ((8, 64, 8, 2048), False): 24,
+        ((8, 64, 8, 2048), True): 8,
+        ((16, 64, 8, 2048), False): 24,
+        ((16, 64, 8, 2048), True): 8,
+        ((8, 64, 8, 4096), False): 24,
+        ((8, 64, 8, 4096), True): 8,
+        ((1, 4, 4, 512), False): 20,
+        ((1, 4, 4, 512), True): 0,
+        ((2, 4, 4, 512), False): 12,
+        ((2, 4, 4, 512), True): 0,
+        ((1, 8, 1, 512), False): 20,
+        ((1, 8, 1, 512), True): 0,
+        ((2, 8, 1, 512), False): 20,
+        ((2, 8, 1, 512), True): 0,
     }[(shape, packed_dq)]
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)
