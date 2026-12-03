@@ -515,6 +515,15 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="router_gemm",
+        arch="gfx1250",
+        variant="bf16x3_tdm_split_k",
+        impl="triton.tlx.ops.kernels.router_gemm.gfx1250:router_gemm",
+        dtypes=_BF16,
+        accepts=lambda d: d["E"] > 0 and d["E"] % 16 == 0 and d["K"] > 0 and d["K"] % 1024 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="mm_torchtlx",
         arch="sm90",
         variant="inductor_hopper_gemm_ws",
