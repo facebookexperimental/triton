@@ -345,6 +345,10 @@ public:
 
     doCodePartition(funcOp, numStages);
     dumpAfter(moduleOp, "doCodePartition");
+    if (funcOp->hasAttr(kWSUnguardedStagingReuseAttr)) {
+      signalPassFailure();
+      return;
+    }
 
     if (pingpongAutoWS) {
       doPingPongSync(funcOp, numWarpGroups, capability);

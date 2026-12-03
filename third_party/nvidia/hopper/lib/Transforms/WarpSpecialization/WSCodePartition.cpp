@@ -6483,10 +6483,25 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       ++matched;
     }
 
+    // Staging reuse in a scheduled loop (a persistent tile loop whose K loop
+    // folded away) has no inner loop to order the next tile's loads after
+    // this tile's staging stores; without the token it races. Fail the
+    // compile instead of emitting that.
+    auto failUnguardedReuse = [&](StringRef why) {
+      if (!outerLoop || !outerLoop->hasAttr(tt::kScheduledMaxStageAttrName))
+        return;
+      funcOp.emitError() << "warp specialization: TMA store staging reuses "
+                            "operand shared memory, but "
+                         << why;
+      funcOp->setAttr(kWSUnguardedStagingReuseAttr,
+                      UnitAttr::get(funcOp.getContext()));
+    };
     if (matched && !consistent) {
       LDBG("Step 7.5: staging-reuse pairs span multiple outer loops / load / "
            "drained-store tasks; cross-tile WAR barrier not inserted "
            "(unhandled)");
+      failUnguardedReuse("its staging pairs span several loops or tasks, so "
+                         "no single cross-tile barrier can order them");
     } else if (matched && outerLoop && loadTask == drainedStoreTask) {
       LDBG("Step 7.5: load and drained store share task "
            << loadTask << "; cross-tile WAR barrier not needed "
@@ -6504,6 +6519,8 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       if (!outerBody || !iterIdx) {
         LDBG("Step 7.5: could not derive persistent-loop iteration; "
              "cross-tile WAR barrier not inserted (unhandled)");
+        failUnguardedReuse("the persistent loop's iteration count could not be "
+                           "derived for the cross-tile barrier");
       } else {
         // Create the synthetic reuse token at function entry.
         OpBuilder entryB(funcOp);
@@ -6553,16 +6570,18 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
                     .withGuardedBufferIds(ctx, guardedStagingIds)
                     .build(ctx));
         // A loop that is itself scheduled (no inner loop) needs a stage on
-        // every latency op; keep the token with the ops it brackets. The
-        // per-iteration token phase is only right in a single-stage loop,
-        // which the memory planner guarantees when it lets staging alias an
-        // operand in such a loop.
-        auto maxStage = outerLoop->getAttrOfType<IntegerAttr>(
-            tt::kScheduledMaxStageAttrName);
-        bool flatScheduledLoop = maxStage && maxStage.getInt() == 0;
-        for (Operation *op = firstBodyOp; flatScheduledLoop && op;
+        // every latency op. Give each token op the stage of the ops it
+        // brackets in its own task: the acquire takes the first scheduled op
+        // of the load task (the operand loads), the release the last one of
+        // the drained-store task (the staging stores and their waits).
+        bool scheduledLoop = outerLoop->hasAttr(tt::kScheduledMaxStageAttrName);
+        auto isScheduledIn = [](Operation *op, AsyncTaskId task) {
+          return op->hasAttr(tt::kLoopStageAttrName) &&
+                 llvm::is_contained(getAsyncTaskIds(op), task);
+        };
+        for (Operation *op = acquire->getNextNode(); scheduledLoop && op;
              op = op->getNextNode())
-          if (op != acquire && op->hasAttr(tt::kLoopStageAttrName)) {
+          if (isScheduledIn(op, loadTask)) {
             copyLoopScheduleInfo(acquire, op);
             break;
           }
@@ -6581,9 +6600,9 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
                 WSBarrierAttr::forDstTask(ctx, loadTask)
                     .withGuardedBufferIds(ctx, guardedStagingIds)
                     .build(ctx));
-        for (Operation *op = release->getPrevNode(); flatScheduledLoop && op;
+        for (Operation *op = release->getPrevNode(); scheduledLoop && op;
              op = op->getPrevNode())
-          if (op->hasAttr(tt::kLoopStageAttrName)) {
+          if (isScheduledIn(op, drainedStoreTask)) {
             copyLoopScheduleInfo(release, op);
             break;
           }
@@ -6668,6 +6687,10 @@ public:
         return;
       }
       doCodePartition(funcOp, numBuffers);
+      if (funcOp->hasAttr(kWSUnguardedStagingReuseAttr)) {
+        signalPassFailure();
+        return;
+      }
     }
     // Set NameLoc("accum_cnt") on ForOp block arguments whose corresponding
     // yield operand already has an "accum_cnt" NameLoc. This must be done at

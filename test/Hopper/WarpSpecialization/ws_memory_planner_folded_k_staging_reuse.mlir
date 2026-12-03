@@ -1,23 +1,19 @@
 // RUN: triton-opt %s --nvgpu-test-ws-memory-planner="num-buffers=2 smem-budget=232448" | FileCheck %s
-// RUN: triton-opt %s --nvgpu-test-ws-memory-planner="num-buffers=2 smem-budget=150000 reserve-auxiliary-smem=0 reject-over-device-limit=1" 2>&1 | FileCheck %s --check-prefix=OVER
 
 // Persistent 2CTA fp32 GEMM (BLOCK 128x256x128, EPILOGUE_SUBTILE=4) at K == BLOCK_K:
 // the K loop folded away, so the tile loop has no inner loop and is
 // software-pipelined across tiles (operand loads at stage 0, epilogue at stage 1).
 // Its operands take 64 KB + 128 KB and the fused TMA store staging 32 KB, more
 // than the budget left after the auxiliary reservation. The staging must reuse
-// the A operand's SMEM, as it does when the tile loop has an inner K loop, and
-// the tile loop then runs at one stage. Without that, the plan exceeds the
+// the A operand's SMEM, as it does when the tile loop has an inner K loop.
+// Without that, the plan exceeds the
 // device limit and fails at launch (237736 > 232448 B on B200).
 
 // CHECK-LABEL: @triton_blackwell_ws_persistent_tma
 // CHECK-COUNT-4: ttg.local_alloc {allocation.reuseTarget = 0 : i32{{.*}}128x64xf32
-// CHECK-NOT: loop.stage = 1
 
 // Buffers alone above the device limit are recorded on the module; the NVIDIA
 // backend raises OutOfResources for it at compile time.
-// OVER: warning: warp-specialized buffers need 196608 bytes of shared memory, more than the 150000 bytes available
-// OVER: module attributes {{.*}}ttg.ws_shared_memory_overflow = 196608 : i32
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>

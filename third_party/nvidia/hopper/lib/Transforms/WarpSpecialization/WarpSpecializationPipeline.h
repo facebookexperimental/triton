@@ -43,9 +43,6 @@ struct MemoryPlannerOptions {
   bool smemCircularReuse = false;
   bool smemPlanSearch = false;
   bool reserveAuxiliarySmem = true;
-  // smemBudget is the device limit: fail on a plan whose buffers alone exceed
-  // it, since it can never launch.
-  bool rejectOverDeviceLimit = true;
 };
 
 // Plans SMEM/TMEM allocation (multi-buffering, liveness). Production passes
@@ -63,6 +60,11 @@ bool hasRegisterStagedMMAOperand(triton::FuncOp funcOp);
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp);
 void doHoistLoopInvariantTMEMStore(triton::FuncOp funcOp);
 void removeRedundantTmemZeroStores(triton::FuncOp funcOp);
+// Set on a function by doCodePartition when TMA store staging reuses operand
+// shared memory in a scheduled loop but the cross-tile barrier that orders the
+// reuse could not be placed; the caller fails the pass.
+inline constexpr llvm::StringLiteral kWSUnguardedStagingReuseAttr =
+    "ttg.ws_unguarded_staging_reuse";
 void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers);
 void doTokenLowering(triton::FuncOp funcOp, unsigned numConsumerGroups);
 void doPingPongPrep(triton::FuncOp funcOp, unsigned numWarpGroups,
