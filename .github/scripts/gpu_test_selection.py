@@ -613,10 +613,12 @@ def test_plan(paths, repo, filters, suites, narrow=True):
             if kernel["correctness_mode"] != "skip":
                 plan["correctness"] = {"files": [CORRECTNESS_REL], "k": kernel["correctness_k"]}
             group = "runtime" if platform == "h100" else "gluon"
-            files = suite_files(repo, suites["platforms"][platform][group])
-            # These groups historically run their full suite when any file is affected.
-            if not kernel["kernel_only"] or any(p.startswith(files[0].rstrip("/") + "/") for p in affected):
-                plan[group]["files"] = files
+            patterns = suites["platforms"][platform].get(group)
+            if patterns:
+                files = suite_files(repo, patterns)
+                # These groups historically run their full suite when any file is affected.
+                if not kernel["kernel_only"] or any(p.startswith(files[0].rstrip("/") + "/") for p in affected):
+                    plan[group]["files"] = files
             codegen = suites["platforms"][platform].get("codegen")
             if codegen and (not kernel["kernel_only"] or codegen[0] in affected):
                 plan["codegen"]["files"] = codegen

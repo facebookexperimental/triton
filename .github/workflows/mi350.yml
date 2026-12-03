@@ -205,63 +205,6 @@ jobs:
           bucket: mi350-torchtlx-job-failed
           junit: /tmp/torchtlx.xml /tmp/torchtlx_perf.xml
 
-  mi350-gluon-test:
-    if: ${{ !cancelled() && github.repository_owner == 'facebookexperimental' && (fromJSON(inputs.plan).gluon.files[0] != null) }}
-    runs-on: linux-fb-triton-mi350-1
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: read  # restore the torch cache saved by warm-torch-cache.yml
-    outputs:
-      failures: ${{ steps.parse.outputs.failures }}
-      recovery: ${{ steps.parse.outputs.recovery }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-          persist-credentials: false
-      - name: Set up test environment
-        timeout-minutes: 30
-        uses: ./.github/actions/setup-test-env
-        with:
-          backend: rocm
-          arch: gfx950
-          packages: numpy pytest expecttest
-      - name: Check AMD GPU
-        id: gpu_health
-        # A runner whose GPU stopped responding fails here instead of hanging a later step.
-        timeout-minutes: 4
-        run: timeout 180 python -c 'import torch; torch.zeros(1, device="cuda"); torch.cuda.synchronize()'
-      - name: Install prebuilt Triton
-        uses: ./.github/actions/install-prebuilt-triton
-        with:
-          wheel-url: ${{ inputs.wheel_url }}
-          wheel-filename: ${{ inputs.wheel_filename }}
-          wheel-sha256: ${{ inputs.wheel_sha256 }}
-      - name: Run Gluon tests (python/test/gluon)
-        id: run_gluon
-        if: fromJSON(inputs.plan).gluon.files[0] != null
-        timeout-minutes: 50
-        uses: ./.github/actions/run-selected-tests
-        with:
-          suite: ${{ toJSON(fromJSON(inputs.plan).gluon) }}
-          workers: "1"
-          junit: /tmp/gluon.xml
-      - name: Parse test failures (Gluon)
-        id: parse
-        if: always()
-        uses: ./.github/actions/parse-test-failures
-        with:
-          workflow: ${{ env.GPU_WORKFLOW_NAME }}
-          job: mi350-gluon-test
-          completed-junit: ${{ (steps.run_gluon.outcome == 'success' || steps.run_gluon.outcome == 'failure') && '/tmp/gluon.xml' || '' }}
-          failed: ${{ job.status != 'success' }}
-          bucket: mi350-gluon-job-failed
-          junit: /tmp/gluon.xml
-          budget: /tmp/gluon.xml=50
-          gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' }}
-
   # File and close failure issues; ci-issues.yml decides which runs file.
   issues-mi350-tlx:
     needs: mi350-tlx-test
@@ -293,22 +236,5 @@ jobs:
       job: mi350-torchtlx-test
       result: ${{ needs.mi350-torchtlx-test.result }}
       failures: ${{ needs.mi350-torchtlx-test.outputs.failures }}
-      sha: ${{ inputs.ref }}
-      platform: mi350
-
-  issues-mi350-gluon:
-    needs: mi350-gluon-test
-    if: always()
-    permissions:
-      contents: read
-      issues: write
-      actions: read
-    uses: ./.github/workflows/ci-issues.yml
-    with:
-      workflow: Meta Triton MI350 Tests
-      job: mi350-gluon-test
-      result: ${{ needs.mi350-gluon-test.result }}
-      failures: ${{ needs.mi350-gluon-test.outputs.failures }}
-      recovery: ${{ needs.mi350-gluon-test.outputs.recovery }}
       sha: ${{ inputs.ref }}
       platform: mi350

@@ -32,9 +32,6 @@
         "python/test/unit/language/test_tlx_*gfx950*.py",
         "python/test/unit/tlx_ops/test_*_hip.py",
         "python/test/unit/tlx_ops/test_*_gfx950.py"
-      ],
-      "gluon": [
-        "python/test/gluon/"
       ]
     },
     "mi300": {

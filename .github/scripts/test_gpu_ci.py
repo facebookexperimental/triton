@@ -694,7 +694,7 @@ def test_execution_dependencies_keep_full_suites_on_the_gpu(changed):
     suites = json.loads(SUITES.read_text())
     plan = plan_tests(["lib/Analysis/Allocation.cpp", changed], ROOT, FILTERS, suites)
     assert plan["gpu"]["b200"]["gluon"]["files"] == ["python/test/gluon"]
-    assert plan["gpu"]["mi350"]["gluon"]["files"] == ["python/test/gluon"]
+    assert plan["gpu"]["mi350"]["gluon"]["files"] == []
     assert plan["gpu"]["mi300"]["gluon"]["files"] == ["python/test/gluon"]
     assert plan["gpu"]["b200"]["codegen"]["files"]
 
@@ -717,7 +717,7 @@ def test_execution_preserves_the_selected_expression():
         command({"files": [], "k": ""}, 1, "results.xml")
 
 
-@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 8), (["README.md"], 0)])
+@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 7), (["README.md"], 0)])
 def test_run_summary_explains_actual_placement(paths, gpu_jobs):
     from gpu_test_selection import SUITES, selection_summary, test_plan as plan_tests
     plan = plan_tests(paths, ROOT, FILTERS, json.loads(SUITES.read_text()))
