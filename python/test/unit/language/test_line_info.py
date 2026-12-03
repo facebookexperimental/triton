@@ -272,7 +272,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
 
     @triton.jit
     def kernel_basic(src, N, BLOCK_SIZE: tl.constexpr):
-        # CHECK: #loc = loc("{{.*}}":266:5)
+        # CHECK: #loc = loc("{{.*}}":274:5)
         # CHECK-LABEL:  tt.func public @kernel_basic(
         # CHECK-SAME:                                %src: !tt.ptr<f32> loc("src"(#loc)), %N: i32 loc("N"(#loc)))
         # CHECK:          %x_plus_1 = arith.constant dense<1.000000e+00> : tensor<16xf32> loc(#loc11)
@@ -511,7 +511,7 @@ def test_line_and_column_numbers(fresh_triton_cache):
 
     @triton.jit
     def kernel_basic(src, N, BLOCK_SIZE: tl.constexpr):
-        # CHECK: #loc = loc("{{.*}}":505:5)
+        # CHECK: #loc = loc("{{.*}}":513:5)
         # CHECK: #loc9 = loc("src"(#loc))
         # CHECK: #loc10 = loc("N"(#loc))
         # CHECK-LABEL:  tt.func public @kernel_basic(
@@ -534,14 +534,14 @@ def test_line_and_column_numbers(fresh_triton_cache):
         # CHECK:          } loc(#loc)
         # CHECK:         } loc(#loc)
 
-        # CHECK: #loc1 = loc({{.*}}:550:20)
-        # CHECK: #loc2 = loc({{.*}}:546:18)
-        # CHECK: #loc3 = loc({{.*}}:545:15)
-        # CHECK: #loc4 = loc({{.*}}:547:28)
-        # CHECK: #loc5 = loc({{.*}}:547:19)
-        # CHECK: #loc6 = loc({{.*}}:548:30)
-        # CHECK: #loc7 = loc({{.*}}:549:16)
-        # CHECK: #loc8 = loc({{.*}}:551:9)
+        # CHECK: #loc1 = loc({{.*}}:558:20)
+        # CHECK: #loc2 = loc({{.*}}:554:18)
+        # CHECK: #loc3 = loc({{.*}}:553:15)
+        # CHECK: #loc4 = loc({{.*}}:555:28)
+        # CHECK: #loc5 = loc({{.*}}:555:19)
+        # CHECK: #loc6 = loc({{.*}}:556:30)
+        # CHECK: #loc7 = loc({{.*}}:557:16)
+        # CHECK: #loc8 = loc({{.*}}:559:9)
         # CHECK: #loc11 = loc("x_plus_1"(#loc1))
         # CHECK: #loc12 = loc("offset"(#loc2))
         # CHECK: #loc13 = loc("pid"(#loc3))
