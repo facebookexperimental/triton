@@ -138,7 +138,7 @@ from triton.language.extra.libdevice import fast_dividef
 from ._backward_pipeline import _tlx_gfx950_cross_attn_v3_ttgir_bwd
 from ._backward_small import coarse_softmax_backward, compact_softmax_backward, small_softmax_backward
 from ._backward_retained import retained_softmax_backward
-from ._forward_shared_kv import ROUTE_8W, ROUTE_TILED, ROUTE_TIMED, shared_kv_fwd, shared_kv_route, shared_kv_supported
+from ._forward_shared_kv import BLOCK_M as SHARED_KV_BLOCK_M, shared_kv_fwd, shared_kv_supported
 from ._forward_stream_k import stream_k_fwd, stream_k_supported
 from ..flash_attn.gfx950 import LAZY_RESCALE_THRESHOLD
 from ..hstu_attn._stubs import triton_autotune
@@ -296,15 +296,24 @@ SPLIT_SOFTMAX_DQ_NUM_STAGES: int = 1
 # sequences, all or no softmax heads) take the persistent stream-K kernel in `_forward_stream_k`; "0" keeps them
 # on the tiled kernel. For benchmarking and A/B tests.
 STREAM_K_ENV: str = "TLX_HSTU_CROSS_ATTN_STREAM_K"
-# Shared-K/V forwards past stream-K's sequence count that the whole-tile 8-wave kernel in `_forward_shared_kv` can
-# run (`shared_kv_supported`) go to it or to the tiled kernel by `shared_kv_route`: one of the two outright where it
-# is far ahead, and otherwise the faster of the two as timed on the first call (`_timed_shared_kv_route`). "0" keeps
-# them all on the tiled kernel and "force" sends them all to the 8-wave kernel, for benchmarking and tests.
+# Route of shared-K/V forwards the 8-wave kernel supports: "1" (default) picks it by `_shared_kv_route`, "0" always
+# takes the 4-wave kernel, "force" always takes the 8-wave kernel.
 SHARED_KV_8W_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_8W"
+# Routes of a shared-K/V forward:
+#   - 4-wave kernel (`_tlx_gfx950_cross_attn_fwd`): mean q rows per sequence below `MIN_MEAN_Q_ROWS`.
+#   - 8-wave ping-pong kernel: 256-row tiles at least `MIN_TILE_FILL` full.
+#   - Timed: anything in between runs both kernels once and keeps the faster one.
+ROUTE_4W, ROUTE_8W, ROUTE_TIMED = "4w", "8w", "timed"
+# Below this mean of q rows per sequence the 4-wave kernel is taken untimed: too much of each 256-row tile is empty.
+MIN_MEAN_Q_ROWS = 176
+# From this fill of the 256-row tiles the 8-wave kernel is taken untimed. The fill is a lower bound from host sizes,
+# the q rows over the tiles of Z sequences of max_q_len rows, so it is this high only for near-equal q lengths that
+# nearly fill their tiles.
+MIN_TILE_FILL = 0.95
 
 
 class _TimedRoutes:
-    """`ROUTE_TILED` or `ROUTE_8W` per key of a timed shared-K/V forward. `cache` is cleared like an autotuner's."""
+    """`ROUTE_4W` or `ROUTE_8W` per key of a timed shared-K/V forward. `cache` is cleared like an autotuner's."""
 
     def __init__(self):
         self.cache = {}
@@ -313,20 +322,34 @@ class _TimedRoutes:
 _SHARED_KV_ROUTES = _TimedRoutes()
 
 
-def _timed_shared_kv_route(key, tiled, eight_wave) -> str:
-    """The faster of the launches `tiled` and `eight_wave`, timed once per `key` with the tiled kernel's autotune
-    benchmarker and after its own tuning, so the 8-wave kernel meets the tiled kernel's best config. The smoke space
-    times nothing and stays on the tiled kernel."""
+def _shared_kv_route(total_q: int, Z: int, max_q_len: int) -> str:
+    """Determine which kernel runs a shared-K/V forward, from host sizes only (no copy of the offsets).
+
+    - Checks whether the mean q rows per sequence (total_q / Z) is below `MIN_MEAN_Q_ROWS`: then `ROUTE_4W`.
+    - Checks whether the 256-row tiles are at least `MIN_TILE_FILL` full, with every sequence counted at max_q_len
+      tiles (total_q / (Z * tiles of max_q_len * 256)): then `ROUTE_8W`.
+    - Otherwise `ROUTE_TIMED`: the caller times both kernels."""
+    if total_q < MIN_MEAN_Q_ROWS * Z:
+        return ROUTE_4W
+    if total_q >= MIN_TILE_FILL * Z * triton.cdiv(max_q_len, SHARED_KV_BLOCK_M) * SHARED_KV_BLOCK_M:
+        return ROUTE_8W
+    return ROUTE_TIMED
+
+
+def _timed_shared_kv_route(key, four_wave, eight_wave) -> str:
+    """The faster of the launches `four_wave` and `eight_wave`, timed once per `key` with the 4-wave kernel's
+    autotune benchmarker and after its own tuning, so the 8-wave kernel meets the 4-wave kernel's best config. The
+    smoke space times nothing and stays on the 4-wave kernel."""
     route = _SHARED_KV_ROUTES.cache.get(key)
     if route is None:
         if _SPACE == "smoke":
-            return ROUTE_TILED
-        tiled()
+            return ROUTE_4W
+        four_wave()
         eight_wave()
         bench = _tlx_gfx950_cross_attn_fwd.select().do_bench
-        tiled_ms = bench(tiled, quantiles=(0.5, 0.2, 0.8))[0]
+        four_wave_ms = bench(four_wave, quantiles=(0.5, 0.2, 0.8))[0]
         eight_wave_ms = bench(eight_wave, quantiles=(0.5, 0.2, 0.8))[0]
-        route = _SHARED_KV_ROUTES.cache[key] = ROUTE_8W if eight_wave_ms < tiled_ms else ROUTE_TILED
+        route = _SHARED_KV_ROUTES.cache[key] = ROUTE_8W if eight_wave_ms < four_wave_ms else ROUTE_4W
     return route
 
 
@@ -348,8 +371,11 @@ SKIP_EMPTY_MAX_Z: int = 2048
 
 
 def _skips_empty_tiles(args) -> bool:
-    """Whether a launch with `args` (config included) numbers only the nonempty tiles. Not where no tile can be
-    empty, one tile per sequence or every sequence at max_q_len: the prologue then costs up to 6% for nothing."""
+    """Whether this launch (config included) maps workgroups to nonempty q tiles only (`_q_tile_counts`).
+
+    The host sets MAY_SKIP_EMPTY_TILES when some sequence is shorter than max_q_len. With this config's BLOCK_M,
+    a sequence must also span more than one tile for a tile to be empty; with one tile per sequence, the mapping's
+    prologue costs up to 6% for nothing."""
     return bool(args["MAY_SKIP_EMPTY_TILES"]) and triton.cdiv(args["MAX_Q_LEN"], args["BLOCK_M"]) > 1
 
 
@@ -394,8 +420,10 @@ def _seq_by_kv_rank(rank, Z, seq_offsets):
 
 
 @triton.jit
-def _nonempty_tiles(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr):
-    """Per sequence, its BLOCK_M-row q tiles and the tiles of the sequences before it."""
+def _q_tile_counts(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr):
+    """Per sequence, its BLOCK_M-row q tiles and the tiles of the sequences before it, as Z_PAD-wide vectors.
+
+    Sequence z owns the nonempty tile numbers [before[z], before[z] + tiles[z])."""
     idx = tl.arange(0, Z_PAD)
     valid = idx < Z
     start = tl.load(seq_offsets_q + idx, mask=valid, other=0)
@@ -405,8 +433,10 @@ def _nonempty_tiles(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr
 
 
 @triton.jit
-def _nonempty_tile(tile, tiles, before, Z_PAD: tl.constexpr):
-    """The sequence of the `tile`-th nonempty tile, and the tile's index within that sequence."""
+def _locate_q_tile(tile, tiles, before, Z_PAD: tl.constexpr):
+    """Find the sequence that owns nonempty tile `tile`, and the tile's index within that sequence.
+
+    The sequence index is the number of sequences whose tiles all come before `tile`."""
     off_z = tl.sum((before + tiles <= tile).to(tl.int32), axis=0)
     first = tl.sum(tl.where(tl.arange(0, Z_PAD) == off_z, before, 0), axis=0)
     return off_z, tile - first
@@ -1539,13 +1569,13 @@ def _tlx_gfx950_cross_attn_fwd(
     # workgroups that share K/V across all 8 L2s.
     tpid = tl.program_id(0)
     if SKIP_EMPTY_TILES:
-        tiles, before = _nonempty_tiles(seq_offsets_q, Z, BLOCK_M, Z_PAD)
+        tiles, before = _q_tile_counts(seq_offsets_q, Z, BLOCK_M, Z_PAD)
         num_programs = tl.sum(tiles, axis=0) * H
         if tpid >= num_programs:
             return
         tpid = remap_xcd(tpid, num_programs, NUM_XCDS)
         off_h = tpid % H
-        off_z, tile = _nonempty_tile(tpid // H, tiles, before, Z_PAD)
+        off_z, tile = _locate_q_tile(tpid // H, tiles, before, Z_PAD)
         start_m = tile * BLOCK_M
     else:
         num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
@@ -1743,7 +1773,7 @@ def tlx_gfx950_cross_attn_fwd(
         shared_kv_fwd(q, k, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out, M if num_softmax_heads > 0 else None,
                       max_q_len)
 
-    def tiled():
+    def four_wave():
         _tlx_gfx950_cross_attn_fwd[grid](
             alpha=alpha,
             Z=Z,
@@ -1788,19 +1818,19 @@ def tlx_gfx950_cross_attn_fwd(
             disable_packed_fp32_ops=shared_kv,
         )
 
-    route = ROUTE_TILED
+    route = ROUTE_4W
     shared_kv_8w = os.environ.get(SHARED_KV_8W_ENV, "1")
     if shared_kv_8w != "0" and shared_kv_supported(q, k, Z, num_softmax_heads, shared_kv, causal, truncate_method):
-        route = ROUTE_8W if shared_kv_8w == "force" else shared_kv_route(total_seq_len_q, Z, max_q_len)
+        route = ROUTE_8W if shared_kv_8w == "force" else _shared_kv_route(total_seq_len_q, Z, max_q_len)
         if route == ROUTE_TIMED:
-            # The tiled kernel's autotune key, so the route is timed where that kernel is tuned.
+            # The 4-wave kernel's autotune key, so the route is timed where that kernel is tuned.
             key = (_SPACE, autotune_z, H, autotune_max_q_len, autotune_max_kv_len, num_softmax_heads, str(q.dtype),
                    may_skip_empty)
-            route = _timed_shared_kv_route(key, tiled, eight_wave)
+            route = _timed_shared_kv_route(key, four_wave, eight_wave)
     if route == ROUTE_8W:
         eight_wave()
     else:
-        tiled()
+        four_wave()
     return out, M
 
 

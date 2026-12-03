@@ -1,52 +1,26 @@
-"""Whole-tile forward for gfx950 HSTU cross attention with shared K/V (`v is k`): training's many-sequence batches.
+"""8-wave ping-pong forward for gfx950 HSTU cross attention with shared K/V (`v is k`), for training shapes.
 
-The tile is `_forward_stream_k`'s 8-wave ping-pong (BM256 / BN64 / D128), launched as one workgroup per q tile over
-all of its sequence's KV, with no split and no merge. Stream-K's persistent split is for a few long sequences
-(at most 64); with hundreds of sequences there are already several waves of whole tiles, and the order below
-balances them.
+It runs `_forward_stream_k`'s 8-wave tile (BM256 / BN64 / D128) as one workgroup per q tile over all of its
+sequence's KV, with no split and no merge: training batches have enough q tiles to fill the GPU.
 
-KV staging. `_forward_stream_k` keeps a two-slot K ring and a two-slot V ring, so under shared K/V it copies every
-block twice. Here one four-slot ring holds each block once: it is read transposed as K^T for QK and, a step and a
-half later, as V for PV. Per steady-state step b (the stages are `_forward_stream_k`'s):
+KV ring. Each KV block is copied into LDS once, into a four-slot ring, and read as K^T for QK and, a step and a
+half later, as V for PV (stream-K's separate K and V rings would copy it twice). Per step b:
 
     dot1   QK of block b+1; finish the probabilities of block b
     mem1   read V = block b from slot b % 4; fetch block b+3 into slot (b+3) % 4
-    wait   block b+2 has landed (fetched at mem1 of step b-1)
+    wait   block b+2 has landed
     dot2   PV of block b; start the probabilities of block b+1
     mem2   read K^T = block b+2 from slot (b+2) % 4
 
-Synchronization:
+A block is live from its K^T read to its V read, so three slots are in use and the fourth takes the next fetch.
+The loop walks four steps per iteration so slot indices are static.
 
-- A block must stay from its K^T read (mem2 of step b-2) to its V read (mem1 of step b), so three blocks are live
-  at once and the ring needs a fourth slot to fetch into. Four (64, 128) slots are what the two rings took.
-- The fetch of block b+3 is where `_forward_stream_k` fetches K(b+3). The wait that covers it sits before dot2 of
-  the next step: a wave waits only for the rows it copied, and the stage barrier after the wait publishes them to
-  the other waves before the leading wave group reads them in mem2.
-- The fetch overwrites the slot of block b-1, last read (as V) at mem1 of step b-1, four stages earlier for both
-  wave groups; `_forward_stream_k`'s closest refill is two stages after the read.
-- The drain fetches nothing, so it has no refill and no barrier of its own.
+Slot layout. The K^T read (`ds_read_b128`) and the V read (`ds_read_b64_tr_b16`) need different paddings to avoid
+bank conflicts; (512, 32) + (2048, 8) satisfies both, where any single (512, P) is 5-11% slower or worse.
 
-The ring is walked four steps per loop iteration so that every slot index in the loop is static. A tile runs an
-even number of steps, so two may be left over; they run as a second loop of at most one iteration. The drain then
-starts at slot 0 or 2 and takes that as a run-time value.
-
-Layout: one slot layout serves two reads with different needs (64 LDS banks of 4 bytes, so addresses repeat every
-256 bytes; the lane groups are those of `composePaddedLayoutForAsyncCopyCDNA4`). A slot is 16 chunks of 1024 bytes,
-chunk c holding rows c, c+16, c+32, c+48, and padding only moves chunks.
-
-- K^T (`ds_read_b128`, 16 lanes at a time, one chunk each): the 16 chunk starts must be the 16 multiples of 16
-  bytes. `_forward_stream_k`'s K padding (512, 8) puts chunk c at 16c.
-- V (`ds_read_b64_tr_b16`, 32 lanes at a time, 4 chunks of 64 bytes each): chunks 4m..4m+3 must start 64 bytes
-  apart. `_forward_stream_k`'s V padding (512, 32) puts chunk c at 64c.
-- (512, 32) + (2048, 8) puts chunk c at 64 * (c % 4) + 16 * (c // 4), which is both. A single (512, P) cannot be
-  both: on `train_full`, P=8 or P=32 is 5-11% slower and P=4 or P=128 2x slower.
-
-Order (`_schedule`). Workgroups go round-robin to the 8 XCDs, so workgroup p runs on XCD p % 8. The q tiles of a
-(sequence, head) read the same KV and stay on one XCD, sharing its L2: by descending cost the (sequence, head)
-groups are dealt to the XCDs as 0..7, 7..0, 0..7, ..., and XCD x runs its tiles at slots x, x + 8, ..., longest
-KV first, so each XCD gets an equal load and ends on short tiles. As the MXFP8 varlen op's `_metadata`, the table
-is built on the GPU by two small kernels that rank by counting (each program reads every group), so the offsets
-never go to the host; the grid is an upper bound from host sizes, and workgroups past an XCD's tiles exit.
+Order (`_schedule`). Two small GPU kernels build the tile table, so no offsets go to the host: (sequence, head)
+groups are dealt to the 8 XCDs by cost in snake order, and each XCD runs its tiles longest KV first. The grid is an
+upper bound from host sizes; unused slots exit.
 """
 
 import weakref
@@ -86,7 +60,7 @@ from ._forward_stream_k import (
     _v_pieces,
 )
 
-# Slot padding of the K/V ring, as (interval, padding) pairs in elements (see "Layout" in the module docstring).
+# Slot padding of the K/V ring, as (interval, padding) pairs in elements (see "Slot layout" in the module docstring).
 KV_PADS = ((512, 32), (2048, 8))
 # int32 fields per order-table entry: first q row, q rows, first KV row, KV rows, head. Zero q rows: an empty slot.
 ITEM_FIELDS = 5
@@ -96,22 +70,6 @@ NUM_XCDS = 8
 # Largest (sequence, head) group count ranked by cost; past it the groups go to the XCDs by index, as the MXFP8
 # varlen op does past its `_RANK_MAX_BATCH`.
 RANK_MAX_GROUPS = 4096
-# Which forward a shape this kernel can run takes (`shared_kv_route`): the autotuned tiled kernel (64- or 128-row
-# tiles), this kernel, or whichever of the two a timing of both picks. Neither the mean q rows per sequence nor the
-# tile fill orders the two kernels on its own. On MI350X, as this kernel's time over the tiled kernel's best config
-# (KV 4096, 1024 sequences, softmax / SiLU):
-#
-#   q lengths spread over 2..2m, mean m:   m=129 1.05/1.10   161 1.07/1.12   192 1.10/1.13   226 1.01/1.06
-#                                          254 0.96/1.03     322 0.99/1.06   380 0.94/1.01   513 0.92/1.00
-#   all sequences of q rows:               q=128 1.39/1.40   192 0.96/1.01   256 0.88/0.94   320 1.10/1.14
-#                                          384 1.07/1.13     512 0.87/0.94
-ROUTE_TILED, ROUTE_8W, ROUTE_TIMED = "tiled", "8w", "timed"
-# Below this mean of q rows per sequence the tiled kernel is taken untimed: too much of each 256-row tile is empty.
-MIN_MEAN_Q_ROWS = 176
-# From this fill of the 256-row tiles this kernel is taken untimed. The fill is a lower bound from host sizes, the
-# q rows over the tiles of Z sequences of max_q_len rows, so it is this high only for near-equal q lengths that
-# nearly fill their tiles.
-MIN_TILE_FILL = 0.95
 
 # --- Softmax. ------------------------------------------------------------------------------------------------------
 
@@ -136,7 +94,8 @@ def _softmax_step(state, probability_carry, q, kt_dot, kv_ptrs, block_n, kv_buf,
         v_dot = tlx.local_load(tlx.local_view(kv_buf, S_V), relaxed=True)
         tok = tlx.async_load(kv_ptrs + (block_n + 3) * BLOCK_N * stride_kn, tlx.local_view(kv_buf, S_NEW))
         tlx.async_load_commit_group([tok])
-    # Block block_n + 2, which mem2 reads: waited for before the barrier into dot2 (see the module docstring).
+    # Block block_n + 2, which mem2 reads. A wave waits only for the rows it copied; the stage barrier into dot2
+    # publishes them to the other waves before mem2.
     tlx.async_load_wait_group(1)
     with tlx.warp_pipeline_stage("dot2"):
         state, probability_carry, score_delta, max_advance = _pv_and_start_probability_fragments(
@@ -399,7 +358,7 @@ def _hstu_cross_attn_fwd_shared_kv(
 
     kv_offset_bases: tl.constexpr = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [16, 0], [32, 0],
                                      [1, 0], [2, 0], [4, 0], [8, 0]]
-    # One layout for the K^T read and the V read (see "Layout" in the module docstring).
+    # One layout for the K^T read and the V read (see "Slot layout" in the module docstring).
     kv_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(KV_PADS, kv_offset_bases,
                                                                            [BLOCK_N, HEAD_DIM])
     q_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(
@@ -478,7 +437,10 @@ def _hstu_cross_attn_fwd_shared_kv(
 
 @triton.jit
 def _group_shape(CuQ, CuKV, group, valid, H, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    """(q tiles, KV blocks) of (sequence, head) groups; a tile of the group costs its KV blocks, at least one."""
+    """Compute the number of q tiles (BLOCK_M rows) and KV blocks (BLOCK_N rows) of a sequence from its offsets.
+
+    `group` is a sequence index times H plus a head, one index or a vector of them (`valid` masks the vector's
+    padding). A sequence with no KV counts one KV block, so its q tiles still have a nonzero cost."""
     sequence = group // H
     q = tl.load(CuQ + sequence + 1, valid, 0) - tl.load(CuQ + sequence, valid, 0)
     kv = tl.load(CuKV + sequence + 1, valid, 0) - tl.load(CuKV + sequence, valid, 0)
@@ -488,8 +450,11 @@ def _group_shape(CuQ, CuKV, group, valid, H, BLOCK_M: tl.constexpr, BLOCK_N: tl.
 @triton.jit
 def _xcd_of_groups(CuQ, CuKV, Xcd, G, H, RANKED: tl.constexpr, FIXED_COST: tl.constexpr, NUM_XCDS: tl.constexpr,
                    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK: tl.constexpr):
-    """XCD of every group. By descending cost (q tiles times a tile's cost), the groups go to the XCDs as 0..7,
-    7..0, 0..7, ...: each program counts the groups ahead of its own."""
+    """Step 1 of the order: assign each sequence to an XCD.
+
+    One workgroup per sequence (per head, with several heads). Each computes its sequence's cost, reads the lengths
+    of all the other sequences, and counts how many cost more. That count is the sequence's rank. The rank is turned
+    into an XCD number (snake order: 0..7, 7..0, 0..7, ...), and the XCD number goes into the `Xcd` array."""
     group = tl.program_id(0)
     rank = group
     if RANKED:
@@ -510,8 +475,11 @@ def _xcd_of_groups(CuQ, CuKV, Xcd, G, H, RANKED: tl.constexpr, FIXED_COST: tl.co
 @triton.jit
 def _place_groups(CuQ, CuKV, Xcd, Sched, G, H, CAPACITY, FIELDS: tl.constexpr, NUM_XCDS: tl.constexpr,
                   BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK: tl.constexpr):
-    """Each group's tiles in Sched. XCD x runs its groups' q tiles at slots x, x + 8, ..., longest KV first, the
-    tiles of a group adjacent: each program sums the tiles of its XCD's groups ahead of its own."""
+    """Step 2 of the order: assign each sequence its location in its XCD's queue.
+
+    Again one workgroup per sequence. It reads the `Xcd` array, finds the sequences on the same XCD with longer KV
+    than its own, and adds up their query tiles: that is its position in its XCD's queue. It then writes one
+    `Sched` entry per query tile of its sequence at slot xcd + 8 * (position + i)."""
     group = tl.program_id(0)
     tiles, blocks = _group_shape(CuQ, CuKV, group, True, H, BLOCK_M, BLOCK_N)
     if tiles == 0:
@@ -590,22 +558,18 @@ def _build_schedule(seq_offsets_q, seq_offsets, H, total_q, max_q_len):
 
 def shared_kv_supported(q: torch.Tensor, k: torch.Tensor, Z: int, num_softmax_heads: int, shared_kv: bool, causal: bool,
                         truncate_method: str) -> bool:
-    """Whether this kernel can run a forward: shared K/V and the stream-K tile's constraints."""
+    """Whether this forward can run on the 8-wave ping-pong kernel with shared K/V. All of these must hold:
+
+    - `shared_kv` (`v is k`): the four-slot ring reads each block as both K and V.
+    - Not causal, no truncation: the kernel has no causal mask or truncation.
+    - At least one sequence (Z > 0).
+    - FP16 or BF16, and head dim HEAD_DIM (128) for Q and K: the tile's MFMA shapes.
+    - All heads softmax, or none: one launch runs one activation.
+    - Unit stride along the head dim of Q and K: the async copies read contiguous rows."""
     H = q.shape[1]
     return (shared_kv and not causal and truncate_method == "none" and Z > 0
             and q.dtype in (torch.float16, torch.bfloat16) and q.shape[2] == HEAD_DIM and k.shape[2] == HEAD_DIM
             and num_softmax_heads in (0, H) and q.stride(2) == 1 and k.stride(2) == 1)
-
-
-def shared_kv_route(total_q: int, Z: int, max_q_len: int) -> str:
-    """The route of a forward `shared_kv_supported` accepts: `ROUTE_TILED` below `MIN_MEAN_Q_ROWS`, `ROUTE_8W` from
-    `MIN_TILE_FILL`, and `ROUTE_TIMED` in between, where the caller times both kernels. Both tests use q's row
-    count, Z and max_q_len only, so the choice needs no offsets on the host."""
-    if total_q < MIN_MEAN_Q_ROWS * Z:
-        return ROUTE_TILED
-    if total_q >= MIN_TILE_FILL * Z * triton.cdiv(max_q_len, BLOCK_M) * BLOCK_M:
-        return ROUTE_8W
-    return ROUTE_TIMED
 
 
 def shared_kv_fwd(q: torch.Tensor, k: torch.Tensor, seq_offsets: torch.Tensor, seq_offsets_q: torch.Tensor,
