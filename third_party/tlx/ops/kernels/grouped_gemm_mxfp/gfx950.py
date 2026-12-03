@@ -28,7 +28,7 @@ from triton.tlx.ops.kernels.grouped_gemm.gfx950 import (
     chiplet_transform_chunked,
     NUM_XCDS,
 )
-from triton.tlx.ops.kernels.grouped_gemm_mxfp8._scales import prepare_scales
+from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import prepare_scales
 from triton.tlx.ops.kernels.mm_mxfp.gfx950 import _generic_tile, _quad_tile
 
 _BLOCK_K = 128

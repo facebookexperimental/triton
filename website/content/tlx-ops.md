@@ -48,6 +48,7 @@ flash_attn_mxfp8/sm100.py
 flash_attn_mxfp8/gfx950.py
 flash_attn_mxfp8/gfx1250.py
 flash_attn_varlen/gfx950.py
+flash_attn_varlen_mxfp8/gfx950.py
 hstu_attn/sm100.py
 hstu_cross_attn/gfx950.py
 kda/sm100.py
@@ -66,14 +67,14 @@ kernels/
     flash_attn/           sm90.py  sm100.py  gfx950.py  (fwd + bwd)
     flash_attn_mxfp8/     sm100.py  gfx950.py  gfx1250.py  (fwd + bwd; gfx1250 forward only)
     flash_attn_varlen/    gfx950.py                     (forward only)
+    flash_attn_varlen_mxfp8/ gfx950.py                  (forward only; 4-wave)
     hstu_attn/            sm100.py  gfx942.py
                           _util.py  _stubs.py  _reference.py
     hstu_cross_attn/      gfx950.py                     (fwd + bwd, split-KV)
     kda/                  sm100.py
     gdpa/                 sm100.py  gfx950.py
     grouped_gemm/         sm100.py  gfx950.py  gfx1250.py
-    grouped_gemm_mxfp/    gfx1250.py
-    grouped_gemm_mxfp8/   sm100.py  gfx950.py
+    grouped_gemm_mxfp/    sm100.py  gfx950.py  gfx1250.py
     addmm_glu/            gfx950.py
     paged_decode/         gfx950.py
     ikbo_fa/              gfx950.py
