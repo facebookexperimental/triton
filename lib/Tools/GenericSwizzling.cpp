@@ -1,4 +1,5 @@
 #include "triton/Tools/GenericSwizzling.h"
+#include "triton/Tools/GenericSwizzlingMixedRadix.h"
 
 #include "third_party/f2reduce/f2reduce.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -195,7 +196,8 @@ SmallVector<int32_t> intersectionBasis(ArrayRef<int32_t> b1,
 SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
                                     ArrayRef<int32_t> bankDst,
                                     ArrayRef<int32_t> blockBases, int32_t dim,
-                                    int32_t lenSegment) {
+                                    int32_t lenSegment,
+                                    ArrayRef<int32_t> regBases = {}) {
 
   SmallVector<int32_t> srcPhase(bankSrc.begin(), bankSrc.end());
   srcPhase.append(blockBases.begin(), blockBases.end());
@@ -224,6 +226,7 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
   // A is the smaller set now
   auto logBankConflicts = std::min<int32_t>(
       std::max<int32_t>(0, lenSegment - A.size() - segment.size()), A.size());
+  gpu::keepRegisterPairs(regBases, A, B, logBankConflicts);
   // Conflict-free
   for (int i = logBankConflicts; i < A.size(); ++i)
     segment.push_back(A[i] ^ B[i]);
@@ -240,6 +243,14 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
 } // namespace
 
 namespace mlir::triton::gpu {
+
+SmallVector<int32_t> flatten(const LinearLayout &ll, StringAttr dim) {
+  return ::flatten(ll, dim);
+}
+
+SmallVector<int32_t> nullspaceBasis(ArrayRef<int32_t> vectors, int32_t dim) {
+  return ::nullspaceBasis(vectors, dim);
+}
 
 std::pair<int, int> bankConflicts(ArrayRef<int32_t> tileSrc,
                                   ArrayRef<int32_t> tileDst,
@@ -436,7 +447,8 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
                               ArrayRef<int32_t> tileDst,
                               ArrayRef<int32_t> blockBases,
                               ArrayRef<std::pair<StringAttr, int32_t>> outDims,
-                              int32_t leaveReps = 0, int32_t numBanks = 32) {
+                              int32_t leaveReps = 0, int32_t numBanks = 32,
+                              ArrayRef<int32_t> regBases = {}) {
   // We work on the flattened tensors as the tensor dimensions are not relevant
   assert(src.getNumOutDims() == 1 && dst.getNumOutDims() == 1 &&
          "src and dst must have a single output dimension");
@@ -476,8 +488,8 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
   const int32_t lenSbasis =
       dim - lenBbasis - vbasis.size() - nonZeroBlockBases.size();
 
-  auto sbasis =
-      computeSegment(bankSrc, bankDst, nonZeroBlockBases, dim, lenSbasis);
+  auto sbasis = computeSegment(bankSrc, bankDst, nonZeroBlockBases, dim,
+                               lenSbasis, regBases);
 
   // The bank is the complement of the union of the vector and the start of the
   // segments and the block bases
@@ -611,7 +623,7 @@ int32_t getVecBitwidthLdSt(const LinearLayout &src, const LinearLayout &dst,
 LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
                                   const LinearLayout &dst, int32_t bitwidth,
                                   int32_t numBanks, LocalMemOpTile srcTile,
-                                  LocalMemOpTile dstTile) {
+                                  LocalMemOpTile dstTile, LdStTilesFn widen) {
   auto *ctx = src.getInDimNames().begin()->getContext();
   auto kReg = StringAttr::get(ctx, "register");
   auto kLane = StringAttr::get(ctx, "lane");
@@ -627,12 +639,18 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
 
   auto [vbasis, srcFillsBank] = getVecBasisLdSt(srcFlat, dstFlat, bitwidth);
   auto vecSize = 1 << vbasis.size();
-  auto log2Vec = llvm::Log2_32(std::max<int32_t>(1, (vecSize * bitwidth) / 32));
   auto tileSrc = getLaneTile(srcTile, laneSrc, vecSize, bitwidth, numBanks);
   auto tileDst = getLaneTile(dstTile, laneDst, vecSize, bitwidth, numBanks);
+  if (widen)
+    widenMixedRadixVector(regSrc, regDst, laneSrc, laneDst, bitwidth, numBanks,
+                          widen, vbasis, tileSrc, tileDst);
+  auto log2Vec = llvm::Log2_32(
+      std::max<int32_t>(1, ((1 << vbasis.size()) * bitwidth) / 32));
   auto smem =
       optimalSwizzling(srcFlat, dstFlat, bitwidth, vbasis, tileSrc, tileDst,
-                       blockSrc, src.getOutDims(), 0, numBanks);
+                       blockSrc, src.getOutDims(), 0, numBanks,
+                       widen ? getMixedRadixRegisterBases(srcFlat, dstFlat)
+                             : SmallVector<int32_t>{});
 
   // We might be able to vectorise a bit more the load or the store
   // This may happen when there is broadcasting

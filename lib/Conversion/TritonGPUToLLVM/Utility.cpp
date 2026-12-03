@@ -389,23 +389,9 @@ static SmallVector<Value> transferMixedRadixTile(
   int32_t dstRun =
       getMixedRadixSharedRunLength(dstLayout, dstRank - 1, bitwidth);
   if (llvm::equal(srcLayout.getOutDimSizes(), dstLayout.getOutDimSizes())) {
-    int32_t fastest = 0;
-    int32_t fewest = numSrc + numDst + 1;
-    for (int32_t dim = 0; dim < srcRank; ++dim) {
-      int32_t src = getMixedRadixSharedRunLength(srcLayout, dim, bitwidth);
-      int32_t dst = getMixedRadixSharedRunLength(dstLayout, dim, bitwidth);
-      if (numSrc / src + numDst / dst >= fewest)
-        continue;
-      fewest = numSrc / src + numDst / dst;
-      fastest = dim;
-      srcRun = src;
-      dstRun = dst;
-    }
-    srcOrder = {static_cast<unsigned>(fastest)};
-    for (int32_t dim = 0; dim < srcRank; ++dim)
-      if (dim != fastest)
-        srcOrder.push_back(dim);
-    dstOrder = srcOrder;
+    srcOrder = dstOrder = getLinearScratchOrder(srcLayout, dstLayout, bitwidth);
+    srcRun = getMixedRadixSharedRunLength(srcLayout, srcOrder[0], bitwidth);
+    dstRun = getMixedRadixSharedRunLength(dstLayout, srcOrder[0], bitwidth);
   }
 
   auto getPtr = [&](const LinearLayout &layout, ArrayRef<unsigned> order,
