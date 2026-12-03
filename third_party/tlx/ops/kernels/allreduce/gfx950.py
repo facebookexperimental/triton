@@ -1,18 +1,16 @@
 """Single-node BF16 all-reduce over peer-mapped (IPC) memory, on gfx950.
 
-TLX ports of aiter's custom all-reduce kernels, which SGLang uses for tensor-parallel all-reduce on MI350X:
+All-reduce kernels for SGLang-style tensor-parallel all-reduce on MI350X, measured against aiter's custom all-reduce:
 
-- ``one_stage`` ports ``aiter::cross_device_reduce_1stage``: every rank reads the whole message from every peer and
-  writes the full sum. aiter uses it for small messages, where reading ``world_size`` times the message is cheap.
+- ``one_stage`` replaces ``aiter::cross_device_reduce_1stage`` for small messages. Every rank copies its input into an
+  uncached staging buffer, passes one barrier, and reads the whole message from every peer's staging buffer.
 - ``two_stage`` ports ``aiter::cross_device_reduce_2stage``: a reduce-scatter, where rank ``r`` sums its
   ``1/world_size`` slice from every peer into a scratch buffer, then an all-gather, where every rank copies each
   peer's reduced slice. Each rank moves about twice the message instead of ``world_size`` times it.
 
-Both bracket the data movement with per-program barriers, as aiter does. A barrier writes a flag into every peer's
-signal block and waits until every peer's flag has arrived in its own. The start barrier makes sure every peer's input
-is ready; the end barrier keeps a rank from overwriting its input (or, for ``two_stage``, from reading a peer's
-scratch) while a peer is still using it. Program ``i`` of every rank always covers the same elements, which is what
-lets a barrier between programs ``i`` stand in for a barrier between kernels.
+Both use per-program barriers. A barrier writes a flag into every peer's signal block and waits until every peer's
+flag has arrived in its own. Program ``i`` of every rank always covers the same elements, which is what lets a barrier
+between programs ``i`` stand in for a barrier between kernels.
 
 Note: the flag counter advances by 1 per call here (aiter's ``start_sync``/``end_sync`` each advance ``_flag`` by 1,
 i.e. 2 per call), so this signal block cannot be shared with aiter's kernels: sharing it would deadlock or pass
@@ -40,11 +38,13 @@ _START_OFF = tl.constexpr(0)
 _END_OFF = tl.constexpr(MAX_BLOCKS * MAX_RANKS)
 _FLAG_OFF = tl.constexpr(2 * MAX_BLOCKS * MAX_RANKS)
 _MAX_RANKS = tl.constexpr(MAX_RANKS)
+# one_stage's flags, one per 128-byte line: start[ONE_STAGE_PROGRAMS][MAX_RANKS] with stride _PAD words. Packing a
+# program's flags into one line, as aiter does, serializes the remote writes to it.
+ONE_STAGE_PROGRAMS = 80
+_PAD = tl.constexpr(32)
+_ONE_START_OFF = tl.constexpr(4096)
 # The signal block is followed by the two-stage scratch buffer in the same allocation, as in aiter.
-SIGNAL_BYTES = 64 * 1024
-# Tuned one-stage program count (swept at 4 and 8 ranks; see bench.py --tlx-blocks): 16 wins for large messages,
-# where fewer programs spend less time in the per-program barriers. Small messages are grid-capped by size either way.
-ONE_STAGE_BLOCKS = 16
+SIGNAL_BYTES = 256 * 1024
 # aiter's one-stage / two-stage crossover at world size 8.
 ONE_STAGE_MAX_BYTES = 80 * 1024
 PACK = 8  # bf16 elements per 16-byte access
@@ -61,43 +61,51 @@ def _select(ptrs, idx, NGPUS: tl.constexpr):
 
 
 @triton.jit
-def _signal(sigs, ARRAY_OFF: tl.constexpr, pid, rank, flag, NGPUS: tl.constexpr):
+def _signal(sigs, ARRAY_OFF: tl.constexpr, pid, rank, flag, NGPUS: tl.constexpr, STRIDE: tl.constexpr = 1):
     # One lane per peer, so the NGPUS remote writes are in flight together.
     lanes = tl.arange(0, NGPUS)
-    dst = _select(sigs, lanes, NGPUS) + ARRAY_OFF + pid * _MAX_RANKS + rank
+    dst = _select(sigs, lanes, NGPUS) + ARRAY_OFF + (pid * _MAX_RANKS + rank) * STRIDE
     tl.store(dst, tl.full([NGPUS], 0, tl.uint32) + flag)
 
 
 @triton.jit
-def _wait(self_sig, ARRAY_OFF: tl.constexpr, pid, flag, NGPUS: tl.constexpr):
+def _wait(self_sig, ARRAY_OFF: tl.constexpr, pid, flag, NGPUS: tl.constexpr, STRIDE: tl.constexpr = 1):
     # volatile: without it the load is hoisted out of the loop, and the loop out of the kernel.
-    mine = self_sig + ARRAY_OFF + pid * _MAX_RANKS + tl.arange(0, NGPUS)
+    mine = self_sig + ARRAY_OFF + (pid * _MAX_RANKS + tl.arange(0, NGPUS)) * STRIDE
     while tl.min(tl.load(mine, cache_modifier=".cv", volatile=True), axis=0) < flag:
         pass
 
 
 @triton.jit
-def _one_stage_kernel(inps, sigs, self_sig, out, rank, N, NGPUS: tl.constexpr, BLOCK: tl.constexpr):
+def _one_stage_kernel(inp, stages, sigs, self_sig, ctr, out, rank, N, STAGE: tl.constexpr, NGPUS: tl.constexpr,
+                      BLOCK: tl.constexpr):
+    """One barrier. Program b copies its tiles of the input into this rank's staging bank ``flag & 1``, publishes
+    ``flag``, waits for program b of every peer, and reads the same tiles from every peer's bank. A bank is rewritten
+    two calls later, after every peer has passed the next call's barrier and so has finished reading it, which is what
+    makes an end barrier unnecessary."""
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
-    flag = tl.load(self_sig + _FLAG_OFF + pid) + 1
-    _signal(sigs, _START_OFF, pid, rank, flag, NGPUS)
-    _wait(self_sig, _START_OFF, pid, flag, NGPUS)
-
+    flag = tl.load(ctr + pid) + 1
+    bank = (flag & 1).to(tl.int32) * STAGE
     cols = tl.arange(0, BLOCK)
+    mine = _select(stages, rank, NGPUS) + bank
     for start in range(pid * BLOCK, N, nprog * BLOCK):
         offs = start + cols
         mask = offs < N
-        acc = tl.load(inps[0] + offs, mask=mask, other=0.0).to(tl.float32)
-        for p in tl.static_range(1, NGPUS):
-            acc += tl.load(inps[p] + offs, mask=mask, other=0.0).to(tl.float32)
-        tl.store(out + offs, acc.to(tl.bfloat16), mask=mask)
-
-    # Every peer must be done reading this rank's input before this rank's next kernel can overwrite it.
+        tl.store(mine + offs, tl.load(inp + offs, mask=mask), mask=mask)
+    # The staging buffer is uncached, so once the stores complete they are visible to peers: no release fence (an
+    # L2 writeback) is needed, only the wait for completion before the flag.
     tl.debug_barrier()
-    _signal(sigs, _END_OFF, pid, rank, flag, NGPUS)
-    _wait(self_sig, _END_OFF, pid, flag, NGPUS)
-    tl.store(self_sig + _FLAG_OFF + pid, flag)
+    _signal(sigs, _ONE_START_OFF, pid, rank, flag, NGPUS, _PAD)
+    _wait(self_sig, _ONE_START_OFF, pid, flag, NGPUS, _PAD)
+    for start in range(pid * BLOCK, N, nprog * BLOCK):
+        offs = start + cols
+        mask = offs < N
+        acc = tl.load(stages[0] + bank + offs, mask=mask, other=0.0).to(tl.float32)
+        for p in tl.static_range(1, NGPUS):
+            acc += tl.load(stages[p] + bank + offs, mask=mask, other=0.0).to(tl.float32)
+        tl.store(out + offs, acc.to(tl.bfloat16), mask=mask)
+    tl.store(ctr + pid, flag)
 
 
 @triton.jit
@@ -165,6 +173,12 @@ class CustomAllReduce:
         self._inps = tuple(DevicePtr(p, torch.bfloat16) for p in self._input.ptrs)
         self._sigs = tuple(DevicePtr(p, torch.uint32) for p in self._signal.ptrs)
         self._scratches = tuple(DevicePtr(p + SIGNAL_BYTES, torch.bfloat16) for p in self._signal.ptrs)
+        # Two banks of max_bytes each.
+        self._stage = IpcBuffer(2 * max_bytes, flags=HIP_DEVICE_MALLOC_UNCACHED, **kw)
+        self._stages = tuple(DevicePtr(p, torch.bfloat16) for p in self._stage.ptrs)
+        # Per-program flag counters live in ordinary device memory, allocated up front: every program starts with
+        # this load, and from the uncached signal block it is a round trip to HBM.
+        self._one_ctr = torch.zeros(ONE_STAGE_PROGRAMS, dtype=torch.int32, device="cuda").view(torch.uint32)
         self._self_sig = self._sigs[self.rank]
 
     def close(self):
@@ -176,6 +190,7 @@ class CustomAllReduce:
         """
         self._signal.close()
         self._input.close()
+        self._stage.close()
 
     def input_buffer(self, numel: int) -> torch.Tensor:
         return self._input.local_tensor(numel, torch.bfloat16)
@@ -198,7 +213,7 @@ class CustomAllReduce:
             self.two_stage(n, out.view(-1))
         return out
 
-    def one_stage(self, n: int, out: torch.Tensor, *, max_blocks: int = ONE_STAGE_BLOCKS):
+    def one_stage(self, n: int, out: torch.Tensor, *, max_blocks: int = ONE_STAGE_PROGRAMS):
         """All-reduce the first ``n`` elements of every rank's input buffer into ``out``."""
         if n % PACK != 0 or n * 2 > self.max_bytes:
             raise ValueError("one_stage expects numel % 8 == 0 and fits max_bytes")
@@ -208,12 +223,14 @@ class CustomAllReduce:
         if out_ptr < in_ptr + n * 2 and in_ptr < out_ptr + n * 2:
             raise ValueError("one_stage cannot write into this rank's input buffer: "
                              "peers may still be reading it")
-        if not 1 <= max_blocks <= MAX_BLOCKS:
-            raise ValueError(f"one_stage supports 1 to {MAX_BLOCKS} programs; got {max_blocks}")
-        block = THREADS * PACK
-        grid = (min(max_blocks, triton.cdiv(n, block)), )
-        _one_stage_kernel[grid](self._inps, self._sigs, self._self_sig, out, self.rank, n, NGPUS=self.world_size,
-                                BLOCK=block, num_warps=THREADS // 64)
+        if not 1 <= max_blocks <= ONE_STAGE_PROGRAMS:
+            raise ValueError(f"one_stage supports 1 to {ONE_STAGE_PROGRAMS} programs; got {max_blocks}")
+        # Every launched program advances its own counter, and every rank launches the same grid on a given
+        # call, so same-pid barriers and bank alternation stay in step. Two waves per program.
+        grid = (min(max_blocks, triton.cdiv(n, 2 * 64 * PACK)), )
+        _one_stage_kernel[grid](self._input.local_tensor(n, torch.bfloat16), self._stages, self._sigs, self._self_sig,
+                                self._one_ctr, out, self.rank, n, STAGE=self.max_bytes // 2, NGPUS=self.world_size,
+                                BLOCK=2 * 64 * PACK, num_warps=2)
 
     def two_stage(self, n: int, out: torch.Tensor):
         """Same as ``one_stage``, as a reduce-scatter and an all-gather."""
