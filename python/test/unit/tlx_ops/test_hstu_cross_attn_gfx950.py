@@ -502,6 +502,28 @@ def test_hstu_cross_attn_shared_kv_8w_cuda_graphs(monkeypatch):
 
 
 @requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_schedule_per_stream():
+    # The order table is built asynchronously on the stream that first needs it, so another stream with the same
+    # offsets builds its own instead of reading one that may not have landed.
+    from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv
+
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1093)
+    seq_offsets = _offsets(torch.tensor(lengths_kv, device="cuda"))
+    seq_offsets_q = _offsets(torch.tensor(lengths_q, device="cuda"))
+    args = (seq_offsets_q, seq_offsets, 1, sum(lengths_q), max(lengths_q))
+    table, _ = _forward_shared_kv._schedule(*args)
+    assert _forward_shared_kv._schedule(*args)[0] is table
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        side_table, _ = _forward_shared_kv._schedule(*args)
+        assert _forward_shared_kv._schedule(*args)[0] is side_table
+    assert side_table is not table
+    torch.cuda.synchronize()
+    assert torch.equal(side_table, table)
+
+
+@requires_gfx950
 def test_hstu_cross_attn_bwd_split_softmax():
     torch.manual_seed(1001)
     _run([2048, 1792, 64, 0], [256, 250, 17, 33], heads=1, num_softmax_heads=1, dtype=torch.bfloat16, shared_kv=True,

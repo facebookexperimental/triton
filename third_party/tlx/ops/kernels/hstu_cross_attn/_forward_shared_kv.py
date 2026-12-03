@@ -510,7 +510,7 @@ def _place_groups(CuQ, CuKV, Xcd, Sched, G, H, CAPACITY, FIELDS: tl.constexpr, N
             tl.store(it + 4, (group % H).to(tl.int32))
 
 
-# Order tables per (seq_offsets_q, seq_offsets, sizes): a model's layers reuse the same offsets, so each table is
+# Order tables per (stream, seq_offsets_q, seq_offsets, sizes): a model's layers reuse the same offsets, so each table is
 # built once. Entries hold weak references and are checked against tensor identity and version.
 _SCHEDULES = {}
 
@@ -524,7 +524,10 @@ def _schedule(seq_offsets_q: torch.Tensor, seq_offsets: torch.Tensor, H: int, to
     as they are then; inference tensors, which keep no version counter, get a new table per call."""
     if (torch.cuda.is_current_stream_capturing() or seq_offsets_q.is_inference() or seq_offsets.is_inference()):
         return _build_schedule(seq_offsets_q, seq_offsets, H, total_q, max_q_len)
-    key = (id(seq_offsets_q), seq_offsets_q._version, id(seq_offsets), seq_offsets._version, H, total_q, max_q_len)
+    # The table is built asynchronously on the current stream, so another stream must not read it before then.
+    stream = torch.cuda.current_stream(seq_offsets.device).cuda_stream
+    key = (stream, id(seq_offsets_q), seq_offsets_q._version, id(seq_offsets), seq_offsets._version, H, total_q,
+           max_q_len)
     hit = _SCHEDULES.get(key)
     if hit is not None and hit[0]() is seq_offsets_q and hit[1]() is seq_offsets:
         return hit[2]
