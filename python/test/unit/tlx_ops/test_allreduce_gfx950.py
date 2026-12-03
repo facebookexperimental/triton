@@ -41,7 +41,7 @@ def _worker(rank, world, port, errors):
         from triton.tlx.ops.kernels.allreduce.gfx950 import CustomAllReduce
 
         comm = CustomAllReduce(group, max_bytes=4 * 1024 * 1024)
-        algos = ["one_stage"]
+        algos = ["one_stage", "two_stage"]
         for n in SIZES:
             xs = _inputs(world, n, seed=n)
             ref = xs.float().sum(0)

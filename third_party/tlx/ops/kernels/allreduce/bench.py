@@ -60,8 +60,10 @@ def _runners(comm, aiter, tlx_blocks):
         runners = {"tlx_one_stage": lambda n, out: comm.one_stage(n, out, max_blocks=tlx_blocks[0])}
     else:
         runners = {f"tlx_one_stage_{b}": (lambda n, out, b=b: comm.one_stage(n, out, max_blocks=b)) for b in tlx_blocks}
+    runners["tlx_two_stage"] = comm.two_stage
     if aiter is not None:
         runners["aiter_1stage"] = lambda n, out: aiter.run(1, n, out)
+        runners["aiter_2stage"] = lambda n, out: aiter.run(2, n, out)
     return runners
 
 
