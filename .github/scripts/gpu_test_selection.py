@@ -651,8 +651,8 @@ def manual_platforms(event_name, event):
     if not requested:
         return None
     platforms = tuple(dict.fromkeys(item.strip() for item in requested.split(",")))
-    if any(item not in ("h100", "b200", "mi350", "cpu") for item in platforms):
-        raise ValueError("platforms must be a comma-separated list of h100,b200,mi350,cpu")
+    if any(item not in ("h100", "b200", "mi350", "mi300", "cpu") for item in platforms):
+        raise ValueError("platforms must be a comma-separated list of h100,b200,mi350,mi300,cpu")
     return platforms
 
 

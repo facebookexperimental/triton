@@ -19,19 +19,21 @@ FILTERS = json.loads(PATH_FILTERS.read_text())
 
 
 @pytest.mark.parametrize("path,expected", [
-    ("lib/Dialect/Triton/Transforms/Combine.cpp", {"h100", "b200", "mi350"}),
+    ("lib/Dialect/Triton/Transforms/Combine.cpp", {"h100", "b200", "mi350", "mi300"}),
     ("third_party/nvidia/backend/compiler.py", {"h100", "b200"}),
-    ("third_party/amd/backend/compiler.py", {"mi350"}),
+    ("third_party/amd/backend/compiler.py", {"mi350", "mi300"}),
     ("third_party/tlx/ops/kernels/mm/sm100.py", {"b200"}),
     ("third_party/tlx/ops/kernels/mm/sm90.py", {"h100"}),
     ("third_party/tlx/ops/kernels/mm/gfx950.py", {"mi350"}),
-    ("python/test/unit/language/test_tlx_dot_hip_or_sm90.py", {"h100", "mi350"}),
+    ("third_party/tlx/ops/kernels/mm/gfx942.py", {"mi300"}),
+    ("python/test/unit/tlx_ops/test_mm_gfx942.py", {"mi300"}),
+    ("python/test/unit/language/test_tlx_dot_hip_or_sm90.py", {"h100", "mi350", "mi300"}),
     ("python/test/unit/language/test_tlx_codegen.py", {"b200"}),
     ("README.md", set()),
     ("docs/index.rst", set()),
     ("test/Triton/ops.mlir", set()),
     (".agents/skills/example/script.py", set()),
-    (".github/workflows/build.yml", {"h100", "b200", "mi350"}),
+    (".github/workflows/build.yml", {"h100", "b200", "mi350", "mi300"}),
 ])
 def test_platform_paths(path, expected):
     selected = select_platforms([path], FILTERS)
@@ -684,6 +686,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
     "third_party/nvidia/backend/compiler.py",
     "third_party/amd/backend/driver.py",
     "third_party/tlx/ops/kernels/flash_attn/gfx950.py",
+    "third_party/tlx/ops/kernels/flash_attn/gfx942.py",
     "unknown.py",
 ])
 def test_execution_dependencies_keep_full_suites_on_the_gpu(changed):
@@ -692,6 +695,7 @@ def test_execution_dependencies_keep_full_suites_on_the_gpu(changed):
     plan = plan_tests(["lib/Analysis/Allocation.cpp", changed], ROOT, FILTERS, suites)
     assert plan["gpu"]["b200"]["gluon"]["files"] == ["python/test/gluon"]
     assert plan["gpu"]["mi350"]["gluon"]["files"] == ["python/test/gluon"]
+    assert plan["gpu"]["mi300"]["gluon"]["files"] == ["python/test/gluon"]
     assert plan["gpu"]["b200"]["codegen"]["files"]
 
 
@@ -713,7 +717,7 @@ def test_execution_preserves_the_selected_expression():
         command({"files": [], "k": ""}, 1, "results.xml")
 
 
-@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 6), (["README.md"], 0)])
+@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 8), (["README.md"], 0)])
 def test_run_summary_explains_actual_placement(paths, gpu_jobs):
     from gpu_test_selection import SUITES, selection_summary, test_plan as plan_tests
     plan = plan_tests(paths, ROOT, FILTERS, json.loads(SUITES.read_text()))
@@ -794,13 +798,14 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
         assert workflow_condition(trace['jobs']['resolve']['if'], context) == (status == 'ok')
 
 
-@pytest.mark.parametrize('skip', ['', 'h100', 'b200', 'mi350', 'b200,mi350', 'h100, b200', 'h100,b200,mi350'])
+@pytest.mark.parametrize('skip',
+                         ['', 'h100', 'b200', 'mi350', 'mi300', 'b200,mi350', 'h100, b200', 'h100,b200,mi350,mi300'])
 def test_platform_skip_variable_stops_only_named_platforms(skip):
     # GPU_CI_SKIP_PLATFORMS stops the platforms it names and leaves every other selected platform running.
     # Realistic breaks: one shared condition, or a name check that matches another platform.
     full = yaml.load((ROOT / '.github/workflows/gpu-tests.yml').read_text(), Loader=yaml.BaseLoader)
     named = {item.strip() for item in skip.split(',') if item.strip()}
-    for platform in ('h100', 'b200', 'mi350'):
+    for platform in ('h100', 'b200', 'mi350', 'mi300'):
         context = {
             'needs.select.result': 'success', 'needs.build.result': 'success', f'needs.select.outputs.{platform}':
             'true', 'vars.GPU_CI_SKIP_PLATFORMS': skip
@@ -822,7 +827,7 @@ def test_paused_platforms_stop_runs_without_repository_variables(tmp_path):
     subprocess.run([sys.executable, str(ROOT / ".github/scripts/gpu_test_selection.py")], cwd=ROOT, env=env, check=True,
                    capture_output=True, text=True)
     selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    for platform in ("h100", "b200", "mi350"):
+    for platform in ("h100", "b200", "mi350", "mi300"):
         assert selected[platform] == ("false" if platform in PAUSED_PLATFORMS else "true")
     assert ("PAUSED_PLATFORMS in gpu_test_selection.py skips" in summary.read_text()) == bool(PAUSED_PLATFORMS)
     assert "GPU_CI_SKIP_PLATFORMS skips" not in summary.read_text()
@@ -845,12 +850,12 @@ def test_fast_runs_only_on_manual_dispatch():
     (["README.md"], set()),
     (["test/Conversion/reduce.mlir"], set()),
     (["third_party/tlx/ops/kernels/mm/sm100.py"], {"b200"}),
-    (["third_party/amd/backend/compiler.py"], {"mi350"}),
-    (["python/triton/runtime/jit.py"], {"h100", "b200", "mi350"}),
-    ([".github/fast-test-suites.json"], {"h100", "b200", "mi350"}),
-    ([".github/actions/setup-test-env/action.yml"], {"h100", "b200", "mi350"}),
-    ([".github/actions/install-torchao/action.yml"], {"h100", "b200", "mi350"}),
-    (None, {"h100", "b200", "mi350"}),
+    (["third_party/amd/backend/compiler.py"], {"mi350", "mi300"}),
+    (["python/triton/runtime/jit.py"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/fast-test-suites.json"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/actions/setup-test-env/action.yml"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/actions/install-torchao/action.yml"], {"h100", "b200", "mi350", "mi300"}),
+    (None, {"h100", "b200", "mi350", "mi300"}),
 ])
 def test_fast_suites_preserve_affected_platform_routing(paths, expected):
     from fast_tests import select
@@ -862,6 +867,8 @@ def test_fast_suites_preserve_affected_platform_routing(paths, expected):
 @pytest.mark.parametrize("path,platform,targets", [
     ("python/test/unit/tlx_ops/test_flash_attn_gfx950.py", "mi350",
      ["python/test/unit/tlx_ops/test_flash_attn_gfx950.py::test_flash_attn_gfx950_forward_and_backward"]),
+    ("python/test/unit/tlx_ops/test_mm_gfx942.py", "mi300",
+     ["python/test/unit/tlx_ops/test_mm_gfx942.py::test_stream_k_matches_reference_and_is_deterministic"]),
     ("third_party/tlx/tutorials/blackwell_gemm_clc.py", "b200",
      ["third_party/tlx/tutorials/testing/test_correctness.py::test_blackwell_gemm_clc"]),
     ("python/test/unit/tlx_ops/test_mm_sm100.py", "b200", [
@@ -943,7 +950,7 @@ def test_fast_shared_kernel_mapping_uses_its_supported_platform():
     _, plans = fast_plan(["third_party/tlx/ops/kernels/bmm/gfx950_torch.py"], ROOT, FILTERS, suites, True)
     assert all(not plans[platform]["unmapped"] for platform in FILTERS)
     assert any(group["file"].endswith("test_torchtlx_bmm_gfx950.py") for group in plans["mi350"]["touched"])
-    assert not plans["h100"]["touched"] and not plans["b200"]["touched"]
+    assert not plans["h100"]["touched"] and not plans["b200"]["touched"] and not plans["mi300"]["touched"]
 
 
 def test_fast_shared_data_deleted_and_helper_inputs_keep_baseline(tmp_path):
@@ -1116,9 +1123,10 @@ def test_touched(value):
     import sys
     needs = {
         "select": {
-            "outputs":
-            {platform: "true" if platform == "b200" else "false"
-             for platform in ("h100", "b200", "mi350", "cpu")}
+            "outputs": {
+                platform: "true" if platform == "b200" else "false"
+                for platform in ("h100", "b200", "mi350", "mi300", "cpu")
+            }
         }
     }
     verified = subprocess.run(
@@ -1170,7 +1178,7 @@ def test_fast_collection_cannot_silently_remove_a_touched_function(tmp_path, tes
 
 
 @pytest.mark.parametrize("event_name,requested,expected", [
-    ("workflow_dispatch", "h100,mi350,cpu", ("h100", "mi350", "cpu")),
+    ("workflow_dispatch", "h100,mi350,mi300,cpu", ("h100", "mi350", "mi300", "cpu")),
     ("workflow_dispatch", " b200, b200 ", ("b200", )),
     ("workflow_dispatch", "cpu", ("cpu", )),
     ("workflow_dispatch", "", None),
@@ -1193,7 +1201,7 @@ def test_manual_platform_allowlist_rejects_invalid_names(requested):
 
 
 @pytest.mark.parametrize("script", ["fast_tests.py", "gpu_test_selection.py"])
-@pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu"])
+@pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu", "mi300"])
 def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, requested):
     outputs = []
     for index, platforms in enumerate(("", requested)):
@@ -1215,7 +1223,8 @@ def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, re
             assert "Other platforms are not covered" in summary.read_text()
     normal, limited = outputs
     assert normal['b200'] == limited['b200'] == 'false'
-    workers = ("h100", "b200", "mi350", "cpu") if script == "fast_tests.py" else ("h100", "b200", "mi350")
+    workers = ("h100", "b200", "mi350", "mi300", "cpu") if script == "fast_tests.py" else ("h100", "b200", "mi350",
+                                                                                           "mi300")
     for platform in workers:
         plan = json.loads(limited[f"{platform}_plan"])
         if platform in requested.split(","):

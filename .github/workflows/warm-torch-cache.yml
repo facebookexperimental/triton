@@ -20,6 +20,12 @@ jobs:
     permissions:
       contents: read
       actions: write  # save the setup-test-env torch download cache
+    strategy:
+      fail-fast: false
+      matrix:
+        # One cache per ROCm arch: the cache key includes the arch, so each
+        # AMD platform restores the device code it installs.
+        arch: [gfx950, gfx942]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -29,7 +35,7 @@ jobs:
         uses: ./.github/actions/setup-test-env
         with:
           backend: rocm
-          arch: gfx950
+          arch: ${{ matrix.arch }}
           cache: 'true'
           cache-save: 'true'
           verify-gpu: 'false'

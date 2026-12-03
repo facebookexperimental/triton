@@ -51,6 +51,7 @@ on:
       - '.github/workflows/compiler.yml'
       - '.github/workflows/nightly-fbtriton.yml'
       - '.github/workflows/mi350.yml'
+      - '.github/workflows/mi300.yml'
       - '.github/workflows/b200.yml'
       - '.github/workflows/h100.yml'
       - '.github/workflows/_tlx-ops-bench.yml'

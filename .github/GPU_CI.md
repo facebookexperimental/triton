@@ -2,7 +2,7 @@
 
 `workflows/gpu-tests.yml` runs on pull requests, pushes to `main`, a six-hourly
 schedule and manual dispatch. It selects platforms, calls `build.yml` once, then
-passes the same wheel URL and SHA256 to `h100.yml`, `b200.yml`, and `mi350.yml`.
+passes the same wheel URL and SHA256 to `h100.yml`, `b200.yml`, `mi350.yml`, and `mi300.yml`.
 Build and test checkouts use the same exact commit, including the merge commit
 for PRs. The GPU workflows are reusable test workflows; trigger the parent to run
 them. `fast-gpu-tests.yml` (Fast correctness) runs only on manual dispatch.
@@ -19,7 +19,7 @@ Push and PR platform selection uses the ordered rules in `gpu-test-paths.json`,
 preserving the former individual workflow filters. PRs use a three-dot diff;
 pushes compare the before/after SHAs. An unavailable diff runs all platforms.
 Schedules run every six hours at minute zero. Manual runs accept a
-comma-separated `platforms` list (`h100,b200,mi350`; Fast also accepts `cpu`);
+comma-separated `platforms` list (`h100,b200,mi350,mi300`; Fast also accepts `cpu`);
 blank keeps normal selection. A list restricts existing test work to those
 platforms, and the run summary discloses the chosen list. Automatic runs ignore
 this input.
@@ -29,7 +29,7 @@ them) or agent instructions do not start the workflow: its `paths` trigger skips
 them. Every path the trigger skips is one the selector skips on every platform.
 
 To stop a platform, for example while its runners are offline, set the repository
-variable `GPU_CI_SKIP_PLATFORMS` (for example `b200` or `b200,mi350`). The
+variable `GPU_CI_SKIP_PLATFORMS` (for example `b200` or `b200,mi350,mi300`). The
 platform's jobs then show as skipped, and new runs do not queue on its runners;
 cancel runs already queued. Runs for pull requests from forks get no repository
 variables, so the variable does not stop the platform there. To stop it in every
@@ -149,7 +149,7 @@ selection (`scripts/ci_health_logs.py`). `pages.yml` then runs
 
 The dashboard depends on these properties of the GPU workflows:
 
-- GPU job check names keep the `h100 / `, `b200 / ` or `mi350 / ` prefix. The
+- GPU job check names keep the `h100 / `, `b200 / `, `mi350 / ` or `mi300 / ` prefix. The
   prefix is how a job maps to a GPU.
 - Every test step's name matches a pattern in `GROUPS` in `ci_health_rules.py`.
   Any other step counts as setup.

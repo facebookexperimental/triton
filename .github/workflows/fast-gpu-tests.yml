@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: 'Comma-separated platform list: h100,b200,mi350,cpu; blank keeps normal selection'
+        description: 'Comma-separated platform list: h100,b200,mi350,mi300,cpu; blank keeps normal selection'
         type: string
         required: false
         default: ''
@@ -24,10 +24,12 @@ jobs:
       h100: ${{ steps.select.outputs.h100 }}
       b200: ${{ steps.select.outputs.b200 }}
       mi350: ${{ steps.select.outputs.mi350 }}
+      mi300: ${{ steps.select.outputs.mi300 }}
       cpu: ${{ steps.select.outputs.cpu }}
       h100_plan: ${{ steps.select.outputs.h100_plan }}
       b200_plan: ${{ steps.select.outputs.b200_plan }}
       mi350_plan: ${{ steps.select.outputs.mi350_plan }}
+      mi300_plan: ${{ steps.select.outputs.mi300_plan }}
       cpu_plan: ${{ steps.select.outputs.cpu_plan }}
     steps:
       - uses: actions/checkout@v6
@@ -83,6 +85,17 @@ jobs:
       wheel_filename: ${{ needs.build.outputs.wheel_filename }}
       wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
 
+  mi300:
+    needs: [select, build]
+    if: needs.select.outputs.mi300 == 'true'
+    uses: ./.github/workflows/_fast-gpu-tests.yml
+    with:
+      platform: mi300
+      plan: ${{ needs.select.outputs.mi300_plan }}
+      wheel_url: ${{ needs.build.outputs.wheel_url }}
+      wheel_filename: ${{ needs.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
+
   cpu:
     name: CPU fast correctness
     needs: [select, build]
@@ -131,7 +144,7 @@ jobs:
     name: >-
       ${{ github.event_name == 'workflow_dispatch' && inputs.platforms != '' &&
       format('Fast correctness (platforms: {0})', inputs.platforms) || 'Fast correctness' }}
-    needs: [select, build, h100, b200, mi350, cpu]
+    needs: [select, build, h100, b200, mi350, mi300, cpu]
     if: always() && github.repository_owner == 'facebookexperimental'
     runs-on: ubuntu-latest
     env:
@@ -147,10 +160,10 @@ jobs:
           needs = json.loads(os.environ['NEEDS'])
           if needs['select']['result'] != 'success':
               raise SystemExit('Fast suite selection did not succeed')
-          for job in ('build', 'h100', 'b200', 'mi350', 'cpu'):
+          for job in ('build', 'h100', 'b200', 'mi350', 'mi300', 'cpu'):
               if needs['select']['outputs'][job] == 'true' and needs[job]['result'] != 'success':
                   raise SystemExit(f"{job}: {needs[job]['result']}")
-          selected = [key for key in ('h100', 'b200', 'mi350', 'cpu') if needs['select']['outputs'][key] == 'true']
+          selected = [key for key in ('h100', 'b200', 'mi350', 'mi300', 'cpu') if needs['select']['outputs'][key] == 'true']
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
               summary.write('Selected workers passed; cross-platform coverage verification follows.\n' if selected else 'No fast tests required for these paths.\n')
           PY

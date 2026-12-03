@@ -36,6 +36,18 @@
       "gluon": [
         "python/test/gluon/"
       ]
+    },
+    "mi300": {
+      "core": [
+        "python/test/unit/language/test_tlx_*_any.py",
+        "python/test/unit/language/test_tlx_*hip*.py",
+        "python/test/unit/language/test_tlx_*gfx942*.py",
+        "python/test/unit/tlx_ops/test_*_hip.py",
+        "python/test/unit/tlx_ops/test_*_gfx942.py"
+      ],
+      "gluon": [
+        "python/test/gluon/"
+      ]
     }
   }
 }

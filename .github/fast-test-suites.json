@@ -36,6 +36,13 @@
     "third_party/tlx/tutorials/testing/test_correctness.py::test_amd_fa_persistent",
     "third_party/tlx/tutorials/testing/test_correctness.py::test_amd_fa_persistent_cross_attention"
   ],
+  "mi300": [
+    "python/test/unit/tlx_ops/test_mm_gfx942.py::test_stream_k_matches_reference_and_is_deterministic",
+    "python/test/unit/tlx_ops/test_mm_gfx942.py::test_planner_uses_stream_k_only_without_invariance",
+    "python/test/unit/tlx_ops/test_mm_gfx942.py::test_gfx942_wide_heuristic_config",
+    "python/test/unit/tlx_ops/test_mm_gfx942.py::test_unaligned_row_base_vectorizes",
+    "third_party/tlx/tutorials/testing/test_correctness.py::test_amd_gemm_pipelined"
+  ],
   "cpu": [
     "python/test/gluon/test_frontend.py::test_reduce",
     "python/test/unit/language/test_tlx_codegen.py::test_clc_response_type_mangle",
