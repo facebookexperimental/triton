@@ -99,3 +99,49 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// The loop's own tt.tile_prefetch_depth overrides the global option.
+// CHECK-LABEL: @clc_loop_depth_attr
+// CHECK: ttg.local_alloc {{.*}}ttg.atomic_broadcast_copies = 4 : i32{{.*}}!ttg.memdesc<1xi64
+// DEPTH2-LABEL: @clc_loop_depth_attr
+// DEPTH2: ttg.local_alloc {{.*}}ttg.atomic_broadcast_copies = 4 : i32{{.*}}!ttg.memdesc<1xi64
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @clc_loop_depth_attr() {
+    %true = arith.constant true
+    %pid = tt.get_program_id x {async_task_id = array<i32: 0, 1, 2>} : i32
+    %r:2 = scf.while (%v = %true, %t = %pid) : (i1, i32) -> (i1, i32) {
+      scf.condition(%v) {async_task_id = array<i32: 0, 1, 2>} %v, %t : i1, i32
+    } do {
+    ^bb0(%v: i1, %t: i32):
+      %tok = ttng.clc_try_cancel_async {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token -> i1, i32, i32, i32
+      scf.yield {async_task_id = array<i32: 0, 1, 2>} %valid, %x : i1, i32
+    } attributes {async_task_id = array<i32: 0, 1, 2>, tt.tile_prefetch_depth = 4 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// A loop depth of 1 wins over a larger global depth (1 is not "unset").
+// CHECK-LABEL: @clc_loop_depth_one
+// DEPTH2-LABEL: @clc_loop_depth_one
+// DEPTH2-NOT: ttg.atomic_broadcast_copies
+// DEPTH2: ttng.clc_read
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @clc_loop_depth_one() {
+    %true = arith.constant true
+    %pid = tt.get_program_id x {async_task_id = array<i32: 0, 1, 2>} : i32
+    %r:2 = scf.while (%v = %true, %t = %pid) : (i1, i32) -> (i1, i32) {
+      scf.condition(%v) {async_task_id = array<i32: 0, 1, 2>} %v, %t : i1, i32
+    } do {
+    ^bb0(%v: i1, %t: i32):
+      %tok = ttng.clc_try_cancel_async {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token -> i1, i32, i32, i32
+      scf.yield {async_task_id = array<i32: 0, 1, 2>} %valid, %x : i1, i32
+    } attributes {async_task_id = array<i32: 0, 1, 2>, tt.tile_prefetch_depth = 1 : i32}
+    tt.return
+  }
+}
