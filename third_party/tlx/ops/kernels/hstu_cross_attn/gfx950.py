@@ -104,11 +104,9 @@ what the distinct-K/V path already used, so this is not a new occupancy cost.
 Double-buffering needs a workgroup barrier per iteration: iteration i+1
 fetches into the buffer iteration i has just finished reading, and waves within
 the workgroup are free to skew, so without the rendezvous a fast wave can
-overwrite a tile a slow wave is still consuming. The compiler inserts it in
-front of the fetch, so the loop has no `tl.debug_barrier()` of its own. The
-tail is drained with an explicit
-`async_load_wait_group(0)` before buffer 0 is reused for the masked last block,
-so the unconsumed prefetch cannot land on top of it.
+overwrite a tile a slow wave is still consuming. The tail is drained with an
+explicit `async_load_wait_group(0)` before buffer 0 is reused for the masked
+last block, so the unconsumed prefetch cannot land on top of it.
 
 The pin is gated on `SHARED_KV` because it is a cost on its own: forcing it
 with distinct K and V, where each buffer would otherwise get its own inferred
@@ -1080,12 +1078,10 @@ def _tlx_gfx950_cross_attn_fwd_compute(
         # PV dot reads the same buffer as the QK dot, so the tile is live until
         # late in the block.
         #
-        # Iteration i+1 issues into the buffer iteration i just finished
-        # reading, and waves in the workgroup are free to skew, so a fast wave
-        # must not overwrite a tile a slow wave is still consuming. The
-        # compiler puts a workgroup barrier in front of each fetch for that
-        # (and one in front of the read of the landed tile), so the loop adds
-        # none of its own.
+        # The barrier is load-bearing, not decorative. Iteration i+1
+        # issues into the buffer iteration i just finished reading, and waves
+        # in the workgroup are free to skew, so without the rendezvous a fast
+        # wave can overwrite a tile a slow wave is still consuming.
         if last_block_start_n > 0:
             _tlx_gfx950_cross_attn_fwd_issue_kv(
                 0,
@@ -1099,6 +1095,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 MASKED=False,
             )
         for start_n in tl.range(0, last_block_start_n, BLOCK_N):
+            tl.debug_barrier()
             slot = (start_n // BLOCK_N) % 2
             # The prefetch is unmasked, so it must never name the last block:
             # that tile can extend past `seq_len_kv` and the fetch would read
