@@ -282,8 +282,20 @@ tt.func @multi_buffer(%x: tensor<64xf32>) -> tensor<64xf32> {
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 tt.func @multi_buffer_npot_tile() {
-  // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported for !ttg.memdesc<2x96xf32}}
+  // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
   // expected-error @+1 {{'ttg.local_alloc' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
   %a = ttg.local_alloc : () -> !ttg.memdesc<2x96xf32, #shared, #smem, mutable>
+  tt.return
+}
+
+// -----
+
+// A lone descriptor has no priced tensor: both layout sums are
+// zero, so the cost comparison must not pad it.
+// CHECK-LABEL: @desc_only
+// CHECK: tt.make_tensor_descriptor %{{.*}} : !tt.ptr<f32>, !tt.tensordesc<128x96xf32>
+tt.func @desc_only(%ptr: !tt.ptr<f32>, %m: i32, %n: i32, %s: i64) {
+  %c1 = arith.constant 1 : i64
+  %desc = tt.make_tensor_descriptor %ptr, [%m, %n], [%s, %c1] : !tt.ptr<f32>, !tt.tensordesc<128x96xf32>
   tt.return
 }

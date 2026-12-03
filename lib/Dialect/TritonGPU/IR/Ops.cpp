@@ -1265,7 +1265,7 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
 // Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
 // addressing requires. A pow2 extent's static origin is held to the swizzle
 // vector by memdesc_subslice's verifier.
-static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
   return llvm::isPowerOf2_64(size) ||
          llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
 }
