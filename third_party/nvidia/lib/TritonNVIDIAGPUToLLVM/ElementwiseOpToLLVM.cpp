@@ -563,6 +563,11 @@ struct FpToFpOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     SmallVector<Value> result;
     constexpr unsigned packSize = 2;
+    auto elementType = getTypeConverter()->convertType(bf16_ty);
+    // Saturated stores restore input infinities in TTIR before the write.
+    auto saturation = op->hasAttr("sr_satfinite")
+                          ? NVVM::SaturationMode::SATFINITE
+                          : NVVM::SaturationMode::NONE;
     for (unsigned i = 0; i < operands.size(); i += packSize) {
       Value first = operands[i][0];
       Value second =
@@ -573,19 +578,9 @@ struct FpToFpOpConversion
       // Legacy TLX's original mixing remains unchanged.
       Value entropy = b.or_(b.and_(operands[i][1], b.i32_val(0xffff)),
                             b.shl(upper, b.i32_val(16)));
-      PTXBuilder builder;
-      // Saturated stores restore input infinities in TTIR before the write.
-      // Bit-exact tests: python/test/unit/language/test_stochastic_rounding.py.
-      auto &cvt =
-          *builder.create(op->hasAttr("sr_satfinite")
-                              ? "cvt.rs.satfinite.bf16x2.f32 $0, $1, $2, $3;"
-                              : "cvt.rs.bf16x2.f32 $0, $1, $2, $3;");
-      cvt({builder.newOperand("=r", "r"), builder.newOperand(second, "r"),
-           builder.newOperand(first, "r"), builder.newOperand(entropy, "r")},
-          /*onlyAttachMLIRArgs=*/true);
-      auto elementType = getTypeConverter()->convertType(bf16_ty);
-      auto packed =
-          builder.launch(rewriter, loc, vec_ty(elementType, packSize), false);
+      Value packed = NVVM::ConvertF32x2ToBF16x2Op::create(
+          rewriter, loc, vec_ty(elementType, packSize), second, first, entropy,
+          NVVM::FPRoundingMode::RS, saturation);
       for (unsigned lane = 0; lane < packSize && i + lane < operands.size();
            ++lane)
         result.push_back(
