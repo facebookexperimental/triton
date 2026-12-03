@@ -150,6 +150,18 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="mm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.mm.sm107:mm",
+        invariant_vocab=_GEMM_DIMS,
+        enforces_invariance=True,
+        dtypes=_FP16,
+        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        requires=frozenset({"tma", "tmem"}),
+        default_space="full",
+    ),
+    OpSpec(
+        op="mm",
         arch="gfx942",
         variant="direct_load",
         impl="triton.tlx.ops.kernels.mm.gfx942:mm",
