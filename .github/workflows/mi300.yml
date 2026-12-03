@@ -41,10 +41,23 @@ jobs:
       failures: ${{ steps.parse.outputs.failures }}
       recovery: ${{ steps.parse.outputs.recovery }}
     steps:
+      - name: Confirm the wheel commit is this run's commit
+        # Check out github.sha, never a ref from inputs, so only the commit that
+        # triggered the run executes here, even in scheduled and dispatched runs
+        # that share the default branch's cache scope. gpu-tests.yml builds the
+        # wheel from github.sha; a mismatch means a caller changed and would test
+        # code other than the wheel's.
+        env:
+          WHEEL_COMMIT: ${{ inputs.ref }}
+        run: |
+          if [ "${WHEEL_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Wheel commit ${WHEEL_COMMIT} is not this run's commit ${GITHUB_SHA}."
+            exit 1
+          fi
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set up test environment
         timeout-minutes: 30
@@ -106,10 +119,23 @@ jobs:
       failures: ${{ steps.parse.outputs.failures }}
       recovery: ${{ steps.parse.outputs.recovery }}
     steps:
+      - name: Confirm the wheel commit is this run's commit
+        # Check out github.sha, never a ref from inputs, so only the commit that
+        # triggered the run executes here, even in scheduled and dispatched runs
+        # that share the default branch's cache scope. gpu-tests.yml builds the
+        # wheel from github.sha; a mismatch means a caller changed and would test
+        # code other than the wheel's.
+        env:
+          WHEEL_COMMIT: ${{ inputs.ref }}
+        run: |
+          if [ "${WHEEL_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Wheel commit ${WHEEL_COMMIT} is not this run's commit ${GITHUB_SHA}."
+            exit 1
+          fi
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set up test environment
         timeout-minutes: 30

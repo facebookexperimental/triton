@@ -662,8 +662,15 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         for job in child["jobs"].values():
             assert job.get("uses") != "./.github/workflows/build.yml"
             for step in job.get("steps", []):
-                if step.get("name") == "Checkout":
-                    assert step["with"]["ref"] == "${{ inputs.ref }}"
+                if step.get("uses", "").startswith("actions/checkout"):
+                    # Only the commit that triggered the run executes: the checkout pins
+                    # github.sha (never a ref from inputs, CodeQL cache poisoning), and the
+                    # step before it fails unless the wheel was built from that commit.
+                    assert step["with"]["ref"] == "${{ github.sha }}"
+                    steps = job["steps"]
+                    guard = steps[steps.index(step) - 1]
+                    assert guard["env"]["WHEEL_COMMIT"] == "${{ inputs.ref }}"
+                    assert '"${WHEEL_COMMIT}" != "${GITHUB_SHA}"' in guard["run"] and "exit 1" in guard["run"]
                 if step.get("name") == "Install Triton":
                     steps = job["steps"]
                     verify = steps[steps.index(step) - 1]
