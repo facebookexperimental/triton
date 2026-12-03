@@ -70,6 +70,10 @@ jobs:
         with:
           backend: rocm
           arch: gfx942
+          # Check AMD GPU probes the GPU next, with a timeout, and reports a hung
+          # GPU as runner health; setup's own probe has none (a wedged GPU held
+          # it for the full 30 minutes on splinter-ctr-b44-01).
+          verify-gpu: "false"
       - name: Check AMD GPU
         id: gpu_health
         # A runner whose GPU stopped responding fails here instead of hanging a later step.
@@ -177,6 +181,10 @@ jobs:
         with:
           backend: rocm
           arch: gfx942
+          # Check AMD GPU probes the GPU next, with a timeout, and reports a hung
+          # GPU as runner health; setup's own probe has none (a wedged GPU held
+          # it for the full 30 minutes on splinter-ctr-b44-01).
+          verify-gpu: "false"
           packages: numpy pytest expecttest
       - name: Check AMD GPU
         id: gpu_health
@@ -207,6 +215,26 @@ jobs:
           suite: ${{ toJSON(fromJSON(inputs.plan).gluon) }}
           workers: "1"
           junit: /tmp/gluon.xml
+      - name: Runner state on failure
+        # A crashed or hung GPU test leaves little in pytest's output. Snapshot
+        # the GPUs, host memory, and the surviving test processes (wchan shows
+        # where each one is blocked) before job cleanup kills them.
+        if: failure()
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          set +e
+          free -g
+          for smi in rocm-smi /opt/rocm/bin/rocm-smi; do
+            command -v "${smi}" >/dev/null && { timeout 30 "${smi}" --showuse --showmemuse --showpids 2>&1 | head -n 40; break; }
+          done
+          ps -eo pid,etimes,rss,stat,wchan:32,args --sort=-rss | grep -E '[p]ytest|[p]ython' | cut -c 1-200 | head -n 30
+          if dmesg -T > /tmp/dmesg.txt 2>&1; then
+            grep -iE 'amdgpu|kfd|oom|killed process|segfault|fault' /tmp/dmesg.txt | tail -n 40
+          else
+            echo "dmesg is not readable on this runner"
+          fi
+          exit 0
       - name: Parse test failures (Gluon)
         id: parse
         if: always()
