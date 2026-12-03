@@ -179,9 +179,8 @@ def router_gemm(x, weight, out):
     row64 = (T - 1) * x.stride(0) + K >= _kernels.INT32_OFFSETS
     if T <= GEMV_MAX_TOKENS:
         block_n, block_k, num_warps = gemv_config(T, E, K)
-        _kernels._gemv_kernel[(E // block_n, T)](
-            x, weight, out, x.stride(0), E, K, block_n, block_k, row64, num_warps=num_warps
-        )
+        _kernels._gemv_kernel[(E // block_n, T)](x, weight, out, x.stride(0), E, K, block_n, block_k, row64,
+                                                 num_warps=num_warps)
         return out
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
@@ -223,7 +222,6 @@ def router_gemm(x, weight, out):
     )
     block = 1024
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
-    _kernels._reduce_splits_kernel[(triton.cdiv(T * E, block),)](
-        partials, out, T * E, splits, block, row64, num_warps=4
-    )
+    _kernels._reduce_splits_kernel[(triton.cdiv(T * E, block), )](partials, out, T * E, splits, block, row64,
+                                                                  num_warps=4)
     return out
