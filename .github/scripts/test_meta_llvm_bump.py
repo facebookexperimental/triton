@@ -3,16 +3,15 @@ import json
 
 import pytest
 
-from meta_llvm_bump import (bot_branch_for, commit_message, decide, failed_body, issue_body, issue_marker,
-                            issue_release, issue_result, issue_title, oai_pins, pick_tracking, pr_body,
-                            parse_sha256_file, release_for, render, same_tree_chain, variants, verdict, verify_state)
+from meta_llvm_bump import (bot_branch_for, commit_message, failed_body, issue_body, issue_marker, issue_release,
+                            issue_result, issue_title, pick_tracking, pr_body, parse_sha256_file, release_for, render,
+                            same_tree_chain, variants, verdict, verify_state)
 
 OLD = "1889ed344a2ea019320c1a49fc5b7103d0d9468d"
 NEW = "3dd0e43fed8836e77165a4f066b983efe1f13a82"
 SYNC = "aaaaaaaa00000000000000000000000000000000"
 BASE = "5f07f818b51b786b0a87b4e514882600ecba112f"
 META = {
-    "based_on_oai_llvm_hash": BASE,
     "llvm_hash": OLD,
     "llvm_repository": "https://github.com/facebookexperimental/llvm-project",
     "build_number": 1,
@@ -28,12 +27,6 @@ def _release(sha, build, suffixes):
         name = f"llvm-{sha[:8]}-{suffix}-{build}.tar.gz"
         assets += [{"name": name}, {"name": f"{name}.sha256"}]
     return {"tag_name": tag, "target_commitish": sha, "assets": assets}
-
-
-def test_oai_pins_accepts_either_manifest():
-    # main: llvm-build-info.json leads llvm-info.json; release/3.8.x: llvm-build-info.json is a stale leftover.
-    assert oai_pins({"llvm_hash": "info"}, {"llvm_hash": "build"}) == {"info", "build"}
-    assert oai_pins({"llvm_hash": "info"}, None) == {"info"}
 
 
 def test_same_tree_chain_skips_empty_sync_commits():
@@ -73,29 +66,8 @@ def test_render_keeps_key_order_and_unrelated_keys():
                  "facebookexperimental/llvm-project")
     assert list(out) == list(META)
     assert out["llvm_hash"] == NEW
-    assert out["based_on_oai_llvm_hash"] == BASE
     assert out["release_base_url"].endswith("/releases/download/llvm-3dd0e43f-1")
     assert list(out["sha256sum"]) == ["almalinux-x64", "ubuntu-x64"]
-
-
-def test_decide():
-    four = ["almalinux-arm64", "almalinux-x64", "ubuntu-arm64", "ubuntu-x64"]
-    full = _release(NEW, 1, four)
-    assert decide(META, {"f" * 40}, [NEW], full, four)[0] == "pin-moved"
-    assert decide(META, {"f" * 40, BASE}, [NEW], full, four)[0] == "bump"
-    assert decide(META, {BASE}, [NEW], None, four)[0] == "no-release"
-    assert decide(META, {BASE}, [NEW], _release(NEW, 1, four[:2]),
-                  four) == ("incomplete", "llvm-3dd0e43f-1 lacks ubuntu-arm64, ubuntu-x64")
-    assert decide(META, {BASE}, [NEW], full, four) == ("bump", "llvm-3dd0e43f-1")
-    current = {**META, "llvm_hash": NEW, "sha256sum": dict.fromkeys(four, "0" * 64)}
-    assert decide(current, {BASE}, [NEW], full, four)[0] == "current"
-
-
-def test_decide_bumps_when_release_adds_platforms():
-    # Same commit, but the release gained ubuntu variants since the last bump.
-    two = ["almalinux-arm64", "almalinux-x64"]
-    pinned = {**META, "llvm_hash": NEW}
-    assert decide(pinned, {BASE}, [NEW], _release(NEW, 1, two + ["ubuntu-x64"]), two)[0] == "bump"
 
 
 def test_commit_message_plain_wrapped_bare_labels():
@@ -364,7 +336,7 @@ def _ready_fixture(kind):
 @pytest.mark.parametrize('kind', ['core', 'amd'])
 def test_ready_issue_requires_complete_validated_publication(monkeypatch, kind):
     import meta_llvm_ready as ready
-    from select_meta_llvm_branches import branch_requests
+    from select_meta_llvm_builds import pending_builds
 
     assets, receipt, candidate = _ready_fixture(kind)
     writes = []
@@ -380,8 +352,8 @@ def test_ready_issue_requires_complete_validated_publication(monkeypatch, kind):
     monkeypatch.setattr(ready, 'read_json_asset', lambda *args: receipt)
     monkeypatch.setattr(ready.subprocess, 'run', lambda *args, **kwargs: writes.append(args))
     monkeypatch.setattr(ready, 'release_assets', lambda *args: ({'id': 1}, assets))
-    assert branch_requests({kind: _branch_tip()}, assets, BRANCH_PLATFORMS) == []
-    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS) == existing_url
+    assert pending_builds(ready.REPOSITORY, [candidate], assets, BRANCH_PLATFORMS) == []
+    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS, {'url': None}) == existing_url
 
     for missing in assets:
         partial = [a for a in assets if a is not missing]
@@ -389,13 +361,11 @@ def test_ready_issue_requires_complete_validated_publication(monkeypatch, kind):
         for digest in (None, 'sha256:' + hashlib.sha256(b'').hexdigest()):
             variants.append(partial + [dict(missing, state='starter', size=0, digest=digest)])
         for incomplete in variants:
-            expected = [] if missing['name'].endswith('.ready.json') else [{
-                'kind': kind, 'llvm_sha': NEW, 'build_number': '1'
-            }]
-            assert branch_requests({kind: _branch_tip()}, incomplete, BRANCH_PLATFORMS) == expected
+            expected = [{'kind': kind, 'llvm_sha': NEW, 'build_number': '1'}]
+            assert pending_builds(ready.REPOSITORY, [candidate], incomplete, BRANCH_PLATFORMS) == expected
             monkeypatch.setattr(ready, 'release_assets', lambda *args: ({'id': 1}, incomplete))
             with pytest.raises(ready.BundleNotReady):
-                ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS)
+                ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS, {'url': None})
     assert writes == []
 
 
@@ -415,6 +385,9 @@ def test_readiness_issue_reuses_candidate_after_timeout_or_close(monkeypatch, cl
     def api(path, **kwargs):
         if '/branches/' in path: return {'commit': _branch_tip()}
         if '/labels/' in path: return {'name': ready.LABEL}
+        if kwargs.get('method') == 'POST':
+            result = create(['gh', 'api', path], input=json.dumps(kwargs['payload']))
+            raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
         return pages
 
     def create(command, **kwargs):
@@ -428,8 +401,8 @@ def test_readiness_issue_reuses_candidate_after_timeout_or_close(monkeypatch, cl
     monkeypatch.setattr(ready, 'release_assets', lambda *args: ({'id': 1}, assets))
     monkeypatch.setattr(ready.subprocess, 'run', create)
     monkeypatch.setattr(ready, 'claim_issue_creation', lambda *args: ('request.json', {'candidate': marker}))
-    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS) == saved['html_url']
-    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS) == saved['html_url']
+    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS, {'url': None}) == saved['html_url']
+    assert ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS, {'url': None}) == saved['html_url']
     assert len(calls) == 1
 
 
@@ -453,7 +426,7 @@ def test_unresolved_issue_creation_does_not_submit_again(monkeypatch):
     monkeypatch.setattr(ready.subprocess, 'run', lambda *args, **kwargs: writes.append(args))
     for _ in range(2):
         with pytest.raises(RuntimeError, match='unresolved'):
-            ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS)
+            ready.ensure_issue(ready.REPOSITORY, candidate, BRANCH_PLATFORMS, {'url': None})
     assert writes == []
 
 
@@ -498,3 +471,56 @@ def test_failed_intent_upload_cannot_adopt_an_earlier_claim(monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         ready.claim_issue_creation(ready.REPOSITORY, 'amd', NEW, 1, marker)
     assert len(calls) == 1 and calls[0][:3] == ['gh', 'release', 'upload']
+
+
+def test_explicit_validation_is_not_skipped_for_a_complete_bundle(monkeypatch):
+    import meta_llvm_ready as ready
+    from select_meta_llvm_builds import pending_builds
+    assets, receipt, candidate = _ready_fixture('amd')
+    monkeypatch.setattr(ready, 'read_json_asset', lambda *args: receipt)
+    assert pending_builds(ready.REPOSITORY, [candidate], assets, BRANCH_PLATFORMS) == []
+    assert pending_builds(ready.REPOSITORY, [candidate], assets, BRANCH_PLATFORMS,
+                          validate_existing=True) == [{'kind': 'amd', 'llvm_sha': NEW, 'build_number': '1'}]
+
+
+def test_closed_candidate_is_not_recreated(monkeypatch):
+    import meta_llvm_ready as ready
+    assets, receipt, candidate = _ready_fixture('amd')
+    monkeypatch.setattr(ready, 'validated_candidate', lambda *args: ({a['name']: a for a in assets}, receipt))
+    monkeypatch.setattr(ready, 'read_manifest', lambda *args: dict(META))
+    calls = []
+
+    def api(path, **kwargs):
+        calls.append(kwargs)
+        if path.endswith('/commits/main'):
+            return {'sha': 'b' * 40}
+        if 'state=open' in path:
+            return [[]]
+        assert 'state=closed' in path
+        return [[{'number': 7, 'state': 'closed'}]]
+
+    monkeypatch.setattr(ready, 'github_json', api)
+    assert ready.ensure_candidate_pr(ready.REPOSITORY, candidate, BRANCH_PLATFORMS) is None
+    assert all('method' not in call for call in calls)
+
+
+def test_newer_candidate_closes_only_older_drafts(monkeypatch):
+    import meta_llvm_ready as ready
+    old, kept = '1' * 40, '2' * 40
+    pulls = [{
+        'number': n, 'draft': draft, 'head': {'ref': f'scratch/llvm-canary/amd-{sha[:8]}-1'}, 'body':
+        f'<!-- llvm-candidate beta/amd/{sha}/1/{"a" * 40} -->'
+    } for n, sha, draft in ((1, old, True), (2, kept, False))]
+    issues = [{'number': 10 + n, 'body': ready.issue_marker('amd', sha, 1)} for n, sha in ((1, old), (2, kept))]
+    closed = []
+
+    def api(path, method=None, payload=None, **kwargs):
+        if method == 'PATCH':
+            closed.append(int(path.rsplit('/', 1)[1]))
+        if method:
+            return {}
+        return [issues] if 'labels=' in path else [pulls]
+
+    monkeypatch.setattr(ready, 'github_json', api)
+    ready.close_older_drafts(ready.REPOSITORY, 'amd', f'scratch/llvm-canary/amd-{NEW[:8]}-1', 9)
+    assert closed == [1, 11]
