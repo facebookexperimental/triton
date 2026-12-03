@@ -6606,6 +6606,13 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
             copyLoopScheduleInfo(release, op);
             break;
           }
+        // Without a stage the loop scheduler would assert later; report it
+        // here instead.
+        if (scheduledLoop && (!acquire->hasAttr(tt::kLoopStageAttrName) ||
+                              !release->hasAttr(tt::kLoopStageAttrName)))
+          failUnguardedReuse(
+              "no scheduled op of the load or drained-store task "
+              "gives the cross-tile barrier a pipeline stage");
         LDBG("Step 7.5: inserted cross-tile staging-reuse WAR barrier (load "
              << loadTask << " -> drained store " << drainedStoreTask << ")");
       }
