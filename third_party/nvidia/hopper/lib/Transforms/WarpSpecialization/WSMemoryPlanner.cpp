@@ -867,6 +867,10 @@ struct WSBuffer {
   unsigned sizeBytes;
   Interval<size_t> liveness;
   bool isInnermost;
+  // Innermost only because the loop that holds its users has no inner loop,
+  // e.g. a persistent tile loop whose K loop folded to one iteration. Nothing
+  // keeps such a buffer live across an inner loop.
+  bool isInnermostWithoutInnerLoop = false;
   bool isTMA;
   bool isCrossStage;
   unsigned bufferId;
@@ -1243,6 +1247,39 @@ static bool isInnermostSmemChannel(Operation *alloc,
     });
   }
   return numD >= 1;
+}
+
+/// The one loop holding every user of an SMEM channel, or null.
+static scf::ForOp getStagingLoop(Operation *alloc,
+                                 SmallVector<Channel *> &channels) {
+  Channel *ch = findChannelForOp(alloc, channels);
+  if (!ch)
+    return nullptr;
+  DenseSet<Operation *> users;
+  (void)getAllAcutalUsersForChannel(ch, users, alloc);
+  scf::ForOp loop;
+  for (Operation *user : users) {
+    auto userLoop = user->getParentOfType<scf::ForOp>();
+    if (!userLoop || (loop && userLoop != loop))
+      return nullptr;
+    loop = userLoop;
+  }
+  return loop;
+}
+
+/// Whether an innermost SMEM channel sits in the outermost, warp-specialized
+/// loop: its users share a loop with no enclosing loop, so the channel is not
+/// live across an inner loop (e.g. a persistent tile loop whose K loop folded
+/// to one iteration).
+static bool isInnermostWithoutInnerLoop(Operation *alloc,
+                                        SmallVector<Channel *> &channels) {
+  Channel *ch = findChannelForOp(alloc, channels);
+  if (!ch)
+    return false;
+  auto parentLoop = getStagingLoop(alloc, channels);
+  return parentLoop && !parentLoop->getParentOfType<scf::ForOp>() &&
+         !parentLoop->getParentOfType<scf::WhileOp>() &&
+         parentLoop->hasAttr(tt::kWarpSpecializeAttrName);
 }
 
 /// Check if a channel's producer is a TMA operation.
@@ -2012,8 +2049,10 @@ findReuseCandidate(WSBuffer &candidate, SmallVector<WSBuffer> &wsBuffers,
                    SmallVector<Channel *> &channels, int numClusters,
                    DenseMap<unsigned, unsigned> &claimedTargets) {
   // Innermost buffers cannot be reuse candidates — they're live during
-  // the inner loop and would conflict with the reuse target.
-  if (candidate.isInnermost) {
+  // the inner loop and would conflict with the reuse target. TMA staging in a
+  // loop without an inner loop is not, and reuses like non-innermost staging.
+  if (candidate.isInnermost &&
+      !(candidate.tmaStaging > 0 && candidate.isInnermostWithoutInnerLoop)) {
     LDBG("  findReuseCandidate: candidate bufferId="
          << candidate.bufferId << " is innermost — skipping");
     return nullptr;
@@ -2080,6 +2119,18 @@ findReuseCandidate(WSBuffer &candidate, SmallVector<WSBuffer> &wsBuffers,
       LDBG("  findReuseCandidate: target bufferId="
            << buf.bufferId << " already claimed by bufferId=" << it->second
            << " (candidate=" << candidate.bufferId << ") — skip");
+      continue;
+    }
+
+    // In a loop without an inner loop nothing but data flow orders the
+    // staging write after the operand's last reader in the same iteration:
+    // require that the operand's consumers feed the staging (operand -> MMA ->
+    // accumulator -> staging).
+    if (candidate.isInnermost &&
+        !isOrderedDescriptorReuseTarget(candidate, buf, channels)) {
+      LDBG("  findReuseCandidate: target bufferId="
+           << buf.bufferId << " does not feed candidate bufferId="
+           << candidate.bufferId << " in a loop without an inner loop — skip");
       continue;
     }
 
@@ -2639,6 +2690,8 @@ static unsigned allocateSmemBuffers(
     buf.allocOp = alloc;
     buf.sizeBytes = getSmemAllocSizeBytes(alloc);
     buf.isInnermost = isInnermostSmemChannel(alloc, channels);
+    buf.isInnermostWithoutInnerLoop =
+        buf.isInnermost && isInnermostWithoutInnerLoop(alloc, channels);
     buf.isTMA = buf.isInnermost && isSmemTMAChannel(alloc, channels);
     buf.isCrossStage = isSmemCrossStage(alloc, channels);
     buf.bufferId = nextBufferId++;
@@ -2835,6 +2888,12 @@ static unsigned allocateSmemBuffers(
   // the SMEM savings.
   {
     unsigned baseTotal = computeTotalSmem(wsBuffers);
+    // Only alias staging in a loop without an inner loop when one copy of
+    // every buffer does not fit; otherwise Phase 4 trims ring depth as before.
+    SmallVector<WSBuffer> oneCopy(wsBuffers);
+    for (auto &buf : oneCopy)
+      buf.numCopies = 1;
+    bool reuseInLoopWithoutInnerLoop = computeTotalSmem(oneCopy) > smemBudget;
     if (baseTotal > smemBudget) {
       LDBG("Phase 3.6: base SMEM " << baseTotal << " > budget " << smemBudget
                                    << " — trying buffer reuse");
@@ -2846,7 +2905,9 @@ static unsigned allocateSmemBuffers(
         auto &buf = wsBuffers[i];
         if (buf.isPinned)
           continue;
-        if (buf.isInnermost)
+        if (buf.isInnermost &&
+            !(buf.tmaStaging > 0 && buf.isInnermostWithoutInnerLoop &&
+              reuseInLoopWithoutInnerLoop))
           continue;
         // Only reclaim genuinely discretionary space. Skip non-staging buffers
         // that are read across the inner loop (e.g. operand buffers like q/k/v
