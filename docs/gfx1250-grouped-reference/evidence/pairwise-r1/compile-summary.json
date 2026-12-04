@@ -1,0 +1,111 @@
+[
+  {
+    "case": "context_embed",
+    "status": "CPU compile passed",
+    "vgpr": 822,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "double_modulation",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "final_modulation",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "final_projection",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "image_embed",
+    "status": "unsupported"
+  },
+  {
+    "case": "image_ff_input",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "image_ff_output",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "image_qkvo",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "single_input",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "single_modulation",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "single_output",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "text_ff_input",
+    "status": "CPU compile passed",
+    "vgpr": 822,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "text_ff_output",
+    "status": "CPU compile passed",
+    "vgpr": 822,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "text_qkvo",
+    "status": "CPU compile passed",
+    "vgpr": 822,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "time_guidance_input",
+    "status": "CPU compile passed",
+    "vgpr": 822,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  },
+  {
+    "case": "time_guidance_output",
+    "status": "CPU compile passed",
+    "vgpr": 814,
+    "scratch_bytes": 0,
+    "lds_bytes": 320448
+  }
+]

@@ -1,0 +1,97 @@
+{
+  "shape": [
+    3600,
+    128,
+    6144
+  ],
+  "group_size": 1,
+  "cluster_size": 1,
+  "dtype": "bf16",
+  "provider": "aiter",
+  "source_sha256": "491262080a139d64d1ef49d4ffa2f35cd270cee664d30f06cb57974573d60073",
+  "compiler_sha256": "4f0ea0ae81ce4c583cfc567efab80021573db8f77788f056695a3f6d8958864d",
+  "torch": "2.12.0+rocm10.1.0",
+  "hip": "7.16.26385",
+  "triton": "3.9.0+fb",
+  "mode": "benchmark",
+  "case": {
+    "name": "final_projection",
+    "m": 3600,
+    "n": 128,
+    "k": 6144,
+    "calls_per_forward": 1,
+    "scope": "boundary",
+    "bias": false,
+    "useful_flops": 5662310400,
+    "minimum_io_bytes": 46731264,
+    "minimum_io_arithmetic_intensity": 121.16749934262424,
+    "flydsl_selected": true,
+    "a_strides": [
+      6144,
+      1
+    ],
+    "b_strides": [
+      1,
+      6144
+    ],
+    "c_strides": [
+      128,
+      1
+    ]
+  },
+  "reference_route": "aiter-tdm",
+  "direct_aiter_diagnostic": false,
+  "addresses": {
+    "a": 139500288212992,
+    "weight": 139500332449792,
+    "out": 139500422430720
+  },
+  "config": {
+    "block_m": 128,
+    "block_n": 256,
+    "block_k": 128,
+    "stages": 2,
+    "m_waves": 2,
+    "n_waves": 4,
+    "group_m": 4,
+    "interleave": true,
+    "split_k": 1,
+    "layout": "nt"
+  },
+  "correctness": {
+    "status": "passed",
+    "nrmse": 0.0016656888294324526,
+    "scaled_peak": 0.0025650019540656983,
+    "full_fp32_reference": true,
+    "cpu_fp64_spots": true
+  },
+  "bdf": "0001:01:00.0",
+  "compute_units": 256,
+  "status": "correctness and graph passed; measured",
+  "median_us": 31.311199069023132,
+  "useful_tflops": 180.8397815592393,
+  "samples_us": [
+    31.2389999628067,
+    31.407201290130615,
+    31.335198879241943,
+    31.32700026035309,
+    31.182798743247986,
+    31.279000639915466,
+    31.303000450134277,
+    31.51940107345581,
+    31.28719925880432,
+    31.471198797225952,
+    31.303000450134277,
+    31.262800097465515,
+    31.29499852657318,
+    31.206798553466797,
+    31.335198879241943,
+    31.527400016784668,
+    31.16680085659027,
+    31.311199069023132,
+    31.32700026035309,
+    31.36720061302185,
+    31.359198689460754
+  ],
+  "timing_protocol": "five calls/graph,21 GPU-event rounds; metadata allocated before timing"
+}
