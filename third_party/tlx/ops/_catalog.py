@@ -444,6 +444,15 @@ CATALOG: tuple[OpSpec, ...] = (
         (2, 4, 8) and 64 <= d["C"] <= 4096 and d["C"] & (d["C"] - 1) == 0,
     ),
     OpSpec(
+        op="moe_mxfp4_mids_all_gather",
+        arch="gfx950",
+        variant="push_uncached_views",
+        impl="triton.tlx.ops.kernels.collectives.fused.moe_mxfp4_mids_all_gather.gfx950:moe_mxfp4_mids_all_gather",
+        dtypes=frozenset({"uint8"}),
+        # tl.arange over the ranks needs a power of two.
+        accepts=lambda d: d["world"] in (2, 4, 8) and d["B"] % 16 == 0 and d["S"] % 2 == 0 and d["S"] > 0,
+    ),
+    OpSpec(
         op="rmsnorm_gate",
         arch="gfx950",
         variant="eight_heads_per_program",

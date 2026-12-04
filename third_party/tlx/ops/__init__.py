@@ -124,14 +124,14 @@ from ._normalization import (
 __all__ = [
     "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
     "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
-    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded", "rmsnorm_gate",
-    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
-    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
-    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
-    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
-    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space"
+    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
+    "moe_mxfp4_mids_all_gather", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
+    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
+    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
+    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
+    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
+    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
+    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -1105,16 +1105,20 @@ def norm_residual_norm(stream, branch, *, post_weight=None, post_norm_input_scal
                   bool(pre_norm_bf16), out, new_stream, **extra)
 
 
-def all_reduce_workspace(max_numel, *, group=None):
-    """Peer-mapped buffers for ``all_reduce`` and ``all_reduce_norm_residual_norm`` on the current device.
+def all_reduce_workspace(max_numel, *, group=None, gather_bytes=0):
+    """Peer-mapped buffers for the collectives of ``tlx.ops`` (``all_reduce``, ``all_reduce_norm_residual_norm``,
+    ``moe_finalize_sharded``, ``moe_mxfp4_mids_all_gather``) on the current device.
 
     Collective over ``group`` (default: the world group of an initialized ``torch.distributed`` with one GPU per
     rank on one node). ``workspace.input(*shape)`` returns a view of the symmetric BF16 input buffer, which holds
     ``max_numel`` elements; write the local partial into it and pass that view to the op. Calls on one workspace
     must not overlap: issue them from one stream or order the streams, and give each concurrent stream its own
     workspace. A failure during setup raises on every rank.
-    ``workspace.err`` (int32) is set on every rank when a bounded wait of ``moe_finalize_sharded`` gives up; after
-    that, ``workspace.reset()`` (collective) must run before the next call of that op.
+    ``gather_bytes`` bounds the bytes one rank contributes to a ``moe_mxfp4_mids_all_gather`` call (the default 0
+    leaves that op unavailable); the workspace holds ``2 * world * gather_bytes`` bytes of uncached receive buffer.
+    ``workspace.err`` (int32) is set on every rank when a bounded wait of ``moe_finalize_sharded`` or
+    ``moe_mxfp4_mids_all_gather`` gives up; after that, ``workspace.reset()`` (collective) must run before the next
+    call of those ops.
     ``workspace.close()``, called on every rank of the group, releases the peer mappings; later calls raise.
     """
     import torch
@@ -1122,7 +1126,7 @@ def all_reduce_workspace(max_numel, *, group=None):
     device = torch.device("cuda", torch.cuda.current_device())
     fn, spec = impl_for("all_reduce_workspace", device=device)
     with torch.cuda.device(device):
-        return fn(int(max_numel), group)
+        return fn(int(max_numel), group, int(gather_bytes))
 
 
 def _check_all_reduce_input(op, x, workspace):
@@ -1252,6 +1256,58 @@ def moe_finalize_sharded(slots, topk_weights, workspace, *, norm_weight=None, ep
     with torch.cuda.device(slots.device):
         return fn(slots, topk_weights, workspace, norm_weight, float(eps), float(gain_center), out, accumulate,
                   timeout_s, bool(trap))
+
+
+def moe_mxfp4_mids_all_gather(mids, mid_scales, num_valid_ids, workspace, *, timeout_s=30.0, trap=True, space=None):
+    """All-gather of the MXFP4 MoE intermediate over the ranks of ``workspace``'s group, into the layout of the full
+    intermediate. Forward only.
+
+    With tensor-parallel experts each rank's first expert GEMM produces its slice of every slot's intermediate:
+    ``mids`` (1-byte elements, ``(T, K, B)``, packed FP4) and ``mid_scales`` (1-byte E8M0, ``(R, S)``, ``R`` a
+    multiple of 32, in 32-row blocks of ``32 * S`` bytes as the sort orders the rows). ``num_valid_ids`` is the int32
+    tensor from ``moe_mxfp4_sort_quant`` whose first entry counts the sorted rows; only the first
+    ``ceil(num_valid_ids[0] / 32)`` scale blocks are gathered. Returns ``(out, out_scales)``: ``out`` ``(T, K, W * B)``
+    with ``out[t, k, r * B:(r + 1) * B]`` the ``mids[t, k]`` of rank ``r``, and ``out_scales`` ``(R, W * S)`` whose
+    block ``b`` (bytes ``[b * W * 32 * S, (b + 1) * W * 32 * S)``) holds block ``b`` of every rank in rank order;
+    later blocks hold stale bytes. Both are views of the workspace's uncached receive buffer, valid until the next
+    call of this op on the workspace. ``B`` is a multiple of 16 and ``S`` of 2, every rank passes the same shapes and
+    counts, and one rank's ``T * K * B + R * S`` bytes must fit the workspace's ``gather_bytes``. The waits for the
+    other ranks are bounded as ``moe_finalize_sharded``'s (``timeout_s``, ``trap``, ``workspace.err``). Tensors start
+    16-byte aligned and live on the workspace's device. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    name = "tlx.ops.moe_mxfp4_mids_all_gather"
+    tensors = (mids, mid_scales, num_valid_ids)
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise InvalidInput(f"{name} expects tensor mids, mid_scales and num_valid_ids")
+    if getattr(workspace, "closed", False) or not hasattr(workspace, "gather_ptrs"):
+        raise InvalidInput(f"{name} expects an open all_reduce_workspace")
+    if (mids.ndim != 3 or mids.element_size() != 1 or not mids.is_contiguous() or mids.shape[2] % 16
+            or mid_scales.ndim != 2 or mid_scales.element_size() != 1 or not mid_scales.is_contiguous()
+            or mid_scales.shape[0] % 32 or mid_scales.shape[1] % 2 or num_valid_ids.dtype != torch.int32
+            or num_valid_ids.numel() < 1 or len({t.device
+                                                 for t in tensors}) != 1):
+        raise InvalidInput(f"{name} expects contiguous 1-byte mids (T, K, B) with B % 16 == 0, 1-byte mid_scales "
+                           "(R, S) with R % 32 == 0 and S % 2 == 0, and int32 num_valid_ids, on one device")
+    T, K, B = mids.shape
+    R, S = mid_scales.shape
+    W = workspace.world
+    if T * K * B + R * S > workspace.gather_bytes:
+        raise InvalidInput(f"{name}: {T * K * B + R * S} bytes per rank exceed the workspace's gather_bytes "
+                           f"({workspace.gather_bytes})")
+    if timeout_s is not None and not 0 < timeout_s < math.inf:
+        raise InvalidInput(f"{name} expects a positive finite timeout_s or None; got {timeout_s!r}")
+    if any(t.device != workspace.device or t.data_ptr() % 16 for t in (mids, mid_scales, num_valid_ids)):
+        raise InvalidInput(f"{name} expects 16-byte aligned tensors on the workspace's device")
+    space_name, invariance = _normalize_space_arg("moe_mxfp4_mids_all_gather", space)
+    _check_single_config_space("moe_mxfp4_mids_all_gather", space_name)
+    fn, spec = impl_for("moe_mxfp4_mids_all_gather", device=mids.device)
+    check_inputs(spec, dtype=torch.uint8, T=T, K=K, B=B, S=S, world=W)
+    check_backward(spec, mids, mid_scales)
+    _check_enforced("moe_mxfp4_mids_all_gather", spec, invariance)
+    with torch.cuda.device(mids.device):
+        return fn(mids, mid_scales, num_valid_ids, workspace, timeout_s, bool(trap))
 
 
 def router_gemm(x, weight, *, out=None, space=None):
