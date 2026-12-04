@@ -682,12 +682,14 @@ def _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes):
     return out
 
 
-def _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, *, w_pre, s_pre, kstep_major=False, **kwargs):
+def _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, *, w_pre, s_pre, kstep_major=False, split_sizes=None,
+                      **kwargs):
     if w_pre:
         w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w, kstep_major=kstep_major)
     if s_pre:
         w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale, kstep_major=kstep_major)
-    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    if split_sizes is None:
+        split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
     return _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, w_preshuffled=w_pre,
                                                       w_scale_preshuffled=s_pre, w_kstep_major=kstep_major, **kwargs)
 
@@ -700,9 +702,9 @@ def _assert_close_bf16(actual, expected):
 @pytest.mark.parametrize(
     "group_sizes, n, k, uniform",
     [
-        # BLOCK_M=64 tile map; the last M tile and the last N tile both run past the end of X and W.
+        # BLOCK_M=32 tile map; the last M tile and the last N tile both run past the end of X and W.
         pytest.param((0, 257, 0), 640, 512, False, id="tile-map-final-tail"),
-        # BLOCK_M=32 linear scan; the final group's only tile has 7 rows.
+        # BLOCK_M=16 linear scan; the final group's only tile has 7 rows.
         pytest.param((65, 0, 129, 7, 0), 640, 512, False, id="linear-scan-final-tail"),
         pytest.param((64, ) * 8, 1024, 512, True, id="uniform"),
         # The static ring only applies with preshuffled weights and scales; raw layouts take the uniform loop.
@@ -825,6 +827,171 @@ def test_gfx1250_grouped_mxfp_swiglu_mxfp4_rejects_small_m():
     x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, 512, 512, seed=0)
     with pytest.raises(ValueError, match="swiglu_mxfp4 needs"):
         _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="swiglu_mxfp4")
+
+
+def _random_a8w4_grouped(group_sizes, n, k, seed, gm=None):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    gm, experts = gm or sum(group_sizes), len(group_sizes)
+    x = torch.randn((gm, k), device="cuda", generator=gen).to(torch.float8_e4m3fn)
+    x_scale = torch.randint(124, 131, (gm, k // 32), dtype=torch.uint8, device="cuda", generator=gen)
+    w = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device="cuda", generator=gen)
+    w_scale = torch.randint(124, 131, (experts, n, k // 32), dtype=torch.uint8, device="cuda", generator=gen)
+    return x, x_scale, w, w_scale
+
+
+def _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes):
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float64, device=x.device)
+
+    def scales(scale):
+        return torch.exp2(scale.double() - 127).repeat_interleave(32, dim=-1)
+
+    out = torch.zeros((sum(group_sizes), w.shape[1]), dtype=torch.float64, device=x.device)
+    row = 0
+    for expert, rows in enumerate(group_sizes):
+        if rows:
+            w_values = torch.stack((lut[(w[expert] & 0xF).long()], lut[(w[expert] >> 4).long()]), dim=-1).flatten(-2)
+            x_values = x[row:row + rows].double() * scales(x_scale[row:row + rows])
+            out[row:row + rows] = x_values @ (w_values * scales(w_scale[expert])).T
+        row += rows
+    return out
+
+
+def _swiglu_mxfp8_reference(acc, limit):
+    """MXFP8 quantization of silu(gate) * up for [rows, 2 I] accumulators with interleaved (gate, up) columns."""
+    gate, up = acc[:, 0::2].clamp(max=limit), acc[:, 1::2].clamp(-limit, limit)
+    y = (gate * torch.sigmoid(gate) * up).float().view(acc.shape[0], -1, 32)
+    bits = (y.abs().amax(-1).view(torch.int32) + 0x200000) & 0x7F800000
+    scale = (torch.log2(bits.view(torch.float32)).floor() - 8).clamp(-127, 127)
+    codes = (y * torch.exp2(-scale)[..., None]).view(acc.shape[0], -1).to(torch.float8_e4m3fn)
+    return codes, (scale + 127).to(torch.uint8)
+
+
+def _mxfp8_dequant(codes, scale):
+    return codes.double() * torch.exp2(scale.double() - 127).repeat_interleave(32, dim=-1)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize(
+    "group_sizes",
+    [
+        # BLOCK_M=16 with few (expert, N tile) programs: the 256x512 decode tile.
+        pytest.param((1, 0, 2, 1) + (0, ) * 28, id="bm16-narrow"),
+        # BLOCK_M=16 512x256 decode tile.
+        pytest.param((3, 0, 9, 1) * 8, id="bm16"),
+        # BLOCK_M=32 sliceMNK decode tile with partial and multi-tile groups.
+        pytest.param((20, 0, 7, 33) * 4 + (0, ) * 16, id="bm32"),
+    ],
+)
+@pytest.mark.parametrize("x_dtype", ["e4m3", "e2m1"])
+def test_gfx1250_grouped_mxfp_decode(group_sizes, x_dtype):
+    n, k = 1024, 2048
+    if x_dtype == "e4m3":
+        x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, n, k, seed=7)
+        expected = _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    else:
+        x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=7)
+        expected = _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    actual = _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, x_dtype=x_dtype)
+    assert ((actual.double() - expected).norm() / expected.norm()).item() < 1e-2
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize(
+    "group_sizes, slots, block_m",
+    [
+        pytest.param((3, 0, 9, 1) * 8, None, 16, id="bm16"),
+        pytest.param((20, 0, 7, 33) * 4 + (0, ) * 16, None, 32, id="bm32"),
+        # Slots for top-8 routing of 13 tokens with the BLOCK_M that 13 routed rows would pick.
+        pytest.param((1, 0, 2, 1, 0, 3, 1, 5) + (0, ) * 24, 104, 16, id="upper-bound"),
+    ],
+)
+def test_gfx1250_grouped_mxfp_decode_epilogues(group_sizes, slots, block_m):
+    rows, n, k, limit = sum(group_sizes), 1024, 2048, 7.0
+    gm = slots or rows
+    x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, n, k, seed=11, gm=gm)
+    acc = _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    tile_map = _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm, "e4m3", "e2m1", block_m=block_m)
+    # The tile map must come from the split_sizes tensor the op gets.
+    kwargs = dict(x_dtype="e4m3", tile_map=tile_map, rows_upper_bound=slots is not None, validate=True,
+                  split_sizes=split_sizes)
+
+    out = torch.full((gm, n // 2), 1.0, dtype=torch.float8_e4m3fn, device="cuda")
+    out_scale = torch.full((gm, n // 64), 1, dtype=torch.uint8, device="cuda")
+    _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="swiglu_mxfp8", out=out,
+                      out_scale=out_scale, swiglu_limit=limit, **kwargs)
+    expected_codes, expected_scale = _swiglu_mxfp8_reference(acc, limit)
+    assert (out_scale[:rows] == expected_scale).float().mean() > 0.999
+    ref = _mxfp8_dequant(expected_codes, expected_scale)
+    assert ((_mxfp8_dequant(out[:rows], out_scale[:rows]) - ref).norm() / ref.norm()).item() < 2e-2
+    assert (out_scale[rows:] == 1).all() and (out[rows:].float() == 1.0).all()
+
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    dst_row = torch.full((gm, ), -1, dtype=torch.int32, device="cuda")
+    dst_row[:rows] = torch.randperm(rows + 5, device="cuda", generator=gen)[:rows].to(torch.int32)
+    # Destinations outside [0, rows + 5) are dropped.
+    dst_row[0], dst_row[rows - 1] = rows + 5, -2
+    scattered = torch.full((rows + 5, n), 7.0, dtype=torch.bfloat16, device="cuda")
+    _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="scatter", out=scattered,
+                      dst_row=dst_row, **kwargs)
+    kept = torch.arange(1, rows - 1, device="cuda")
+    written = dst_row[kept].long()
+    _assert_close_bf16(scattered[written], acc[kept])
+    untouched = torch.ones(rows + 5, dtype=torch.bool, device="cuda")
+    untouched[written] = False
+    assert (scattered[untouched] == 7.0).all()
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("bad", [
+    "scatter_no_dst", "scatter_out_dtype", "upper_bound_no_map", "block_m", "swiglu_n", "persistent_map", "lean",
+    "short_k"
+])
+def test_gfx1250_grouped_mxfp_decode_rejects(bad):
+    group_sizes = (4, 4)
+    x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, 1024 if bad != "swiglu_n" else 1056,
+                                                  1024 if bad == "short_k" else 2048, seed=0)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    kwargs = dict(x_dtype="e4m3")
+    if bad == "scatter_no_dst":
+        kwargs.update(epilogue="scatter", out=torch.empty((8, 1024), dtype=torch.bfloat16, device="cuda"))
+        match = "scatter needs dst_row"
+    elif bad == "scatter_out_dtype":
+        kwargs.update(epilogue="scatter", out=torch.empty((8, 1024), dtype=torch.float16, device="cuda"),
+                      dst_row=torch.zeros(8, dtype=torch.int32, device="cuda"))
+        match = "scatter needs a contiguous BF16 out"
+    elif bad == "upper_bound_no_map":
+        kwargs.update(rows_upper_bound=True)
+        match = "rows_upper_bound needs a tile_map"
+    elif bad == "block_m":
+        with pytest.raises(ValueError, match="block_m must be one of"):
+            _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=48)
+        return
+    elif bad == "swiglu_n":
+        kwargs.update(epilogue="swiglu_mxfp8")
+        match = "swiglu_mxfp8 needs N divisible by 64"
+    elif bad == "persistent_map":
+        # A persistent-path (256-row) map on the pipelined path, which rows_upper_bound forces.
+        kwargs.update(tile_map=_gfx1250_grouped_mxfp_op._persistent_tile_map(split_sizes, 8), rows_upper_bound=True)
+        match = "tile_map has 256-row tiles"
+    elif bad == "lean":
+        x = torch.zeros((8, 1024), dtype=torch.uint8, device="cuda")
+        kwargs.update(x_dtype="e2m1", epilogue="scatter", out=torch.empty(
+            (8, 1024), dtype=torch.bfloat16, device="cuda"), dst_row=torch.zeros(8, dtype=torch.int32, device="cuda"),
+                      tile_map=_gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=128),
+                      w_preshuffled=True, w_scale_preshuffled=True)
+        w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w)
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale)
+        match = "scatter needs 16- or 32-row tiles"
+    else:
+        kwargs.update(epilogue="swiglu_mxfp8",
+                      tile_map=_gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=16),
+                      w_preshuffled=True, w_scale_preshuffled=True)
+        w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w)
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale)
+        match = "swiglu_mxfp8 needs 16- or 32-row tiles"
+    with pytest.raises(ValueError, match=match):
+        _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, **kwargs)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
