@@ -502,9 +502,10 @@ CATALOG: tuple[OpSpec, ...] = (
         op="moe",
         arch="gfx1250",
         variant="tdm_grouped",
-        impl="triton.tlx.ops.kernels.moe.gfx1250:moe",
-        dtypes=_BF16,
+        impl="triton.tlx.ops.kernels.moe.gfx1250_dispatch:moe",
+        dtypes=frozenset({"bfloat16", "float8_e4m3fn"}),
         # Tiles have no K/N tail; BLOCK_K, 256-wide N tiles and the TDM ring shrink when they do not divide K, I or H.
+        # The FP8 engine additionally checks its 256-multiple dimensions and 8192 limit.
         accepts=lambda d: all(d[dim] > 0 and d[dim] % 128 == 0 for dim in ("K", "I", "H")),
         requires=frozenset(),
     ),
