@@ -20,10 +20,10 @@ With ``HALF_TAIL`` an expert's last tile with at most BLOCK_M / 2 rows runs a ha
 With ``weights_prepared=True`` the weights come from ``prepare_moe_mxfp4_w4a4_weights``. ``_route_tiles_kernel`` ranks
 each local slot in its expert and builds the tile map in one launch (one program per local expert, no atomics or zeroed
 buffer; above ``_ROUTE_TILES_MAX_SLOTS`` slots, an atomic count on a zeroed buffer instead), the placement kernel writes
-each slot's quantized activations to its expert-sorted row, and up to 512 expected routed rows run the small-workgroup
-``grouped_gemm_mxfp_w4a4_small`` GEMMs; more rows run ``grouped_gemm_mxfp``'s 128-row W4A4 path (its ``swiglu_mxfp4``
-epilogue with ``act_quant="aiter"``, the same numerics). The down GEMM stores rows in expert order, and the finalize
-gathers each slot's row.
+each slot's quantized activations to its expert-sorted row, and up to 512 expected routed rows (and every
+``moe_mxfp4_a8w4`` call) run the small-workgroup GEMMs (``grouped_gemm_mxfp_w4a4_small`` / ``_a8w4_small``); more rows
+run ``grouped_gemm_mxfp``'s 128-row W4A4 path (its ``swiglu_mxfp4`` epilogue with ``act_quant="aiter"``, the same
+numerics). The down GEMM stores rows in expert order, and the finalize gathers each slot's row.
 
 Opt-in (``slot_layout=True``), the small-tile path takes four launches and no prefix-sum kernel: one kernel lists the
 local slots in expert order (one program per local expert, no atomics or zeroed state) and quantizes each token once,
@@ -176,12 +176,24 @@ def _route_tiles_kernel(ids_ptr, pos_ptr, counts_ptr, group_base, tile_meta0, ti
 
 
 @triton.jit
+def _fp8_scale_exp(amax, ROUND_UP: tl.constexpr):
+    # Unbiased E8M0 exponent of an MXFP8 group: floor(log2(amax rounded to 2 mantissa bits)) - 8, or serving's RoundUp
+    # ceil_pow2(amax / 448), which no value clips.
+    if ROUND_UP:
+        return small._e8m0_roundup(amax, 1.0 / 448.0) - 127
+    e = ((amax.to(tl.int32, bitcast=True) + 0x200000) & 0x7F800000) >> 23
+    return tl.minimum(tl.maximum(e - 135, -127), 127)
+
+
+@triton.jit
 def _quant_place_kernel(x_ptr, xq_ptr, xs_ptr, order_ptr, ids_ptr, pos_ptr, group_base, T, expert_start, stride_xm,
                         K: tl.constexpr, TOP_K: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_K: tl.constexpr,
-                        STORE_ORDER: tl.constexpr = True, SKIP_REMOTE: tl.constexpr = False):
-    """Each token's activations are read and quantized once, then written to the expert-sorted row of each of its
-    local slots; order[row] = slot (stage 2 stores row r at slot order[r]) if STORE_ORDER. With SKIP_REMOTE, tokens
-    with no local slot are not read."""
+                        STORE_ORDER: tl.constexpr = True, SKIP_REMOTE: tl.constexpr = False, FP8: tl.constexpr = False,
+                        ROUND_UP: tl.constexpr = False):
+    """Each token's activations are read and quantized once (MXFP4, or MXFP8 with FP8: E4M3 with scale
+    2^(floor(log2(amax rounded to 2 mantissa bits)) - 8), or with ROUND_UP ceil_pow2(amax / 448)), then written to the
+    expert-sorted row of each of its local slots; order[row] = slot (stage 2 stores row r at slot order[r]) if
+    STORE_ORDER. With SKIP_REMOTE, tokens with no local slot are not read."""
     tokens = tl.program_id(0) * BLOCK_T + tl.arange(0, BLOCK_T)
     k0 = tl.program_id(1) * BLOCK_K
     t_ok = tokens < T
@@ -201,12 +213,23 @@ def _quant_place_kernel(x_ptr, xq_ptr, xs_ptr, order_ptr, ids_ptr, pos_ptr, grou
     offs = tlx.require_layout(tokens.to(tl.int64)[:, None] * stride_xm + (k0 + tl.arange(0, BLOCK_K))[None, :], gl)
     msk = tlx.require_layout(tl.broadcast_to(t_ld[:, None], (BLOCK_T, BLOCK_K)), gl)
     v = tl.load(x_ptr + offs, mask=msk, other=0.0).to(tl.float32)
-    q, s = _quant32(v, BLOCK_T, BLOCK_K, 88)
-    qo = k0 // 8 + tl.arange(0, BLOCK_K // 8)
     so = k0 // 32 + tl.arange(0, BLOCK_K // 32)
+    if FP8:
+        vb = tl.reshape(v, (BLOCK_T, BLOCK_K // 32, 32))
+        unb = _fp8_scale_exp(tl.max(tl.abs(vb), axis=2), ROUND_UP)
+        q = tl.reshape(vb * tl.exp2((-unb).to(tl.float32))[:, :, None], (BLOCK_T, BLOCK_K)).to(tl.float8e4nv)
+        s = (unb + 127).to(tl.uint8)
+        q_ptr = xq_ptr
+        qo = k0 + tl.arange(0, BLOCK_K)
+        q_cols: tl.constexpr = K
+    else:
+        q, s = _quant32(v, BLOCK_T, BLOCK_K, 88)
+        q_ptr = xq_ptr.to(tl.pointer_type(tl.int32))
+        qo = k0 // 8 + tl.arange(0, BLOCK_K // 8)
+        q_cols: tl.constexpr = K // 8
     for j in tl.static_range(TOP_K):
         row, ok = _slot_rows(ids_ptr, pos_ptr, group_base, tokens * TOP_K + j, t_ok, expert_start)
-        tl.store(xq_ptr.to(tl.pointer_type(tl.int32)) + row[:, None] * (K // 8) + qo[None, :], q, mask=ok[:, None])
+        tl.store(q_ptr + row[:, None] * q_cols + qo[None, :], q, mask=ok[:, None])
         tl.store(xs_ptr + row[:, None] * (K // 32) + so[None, :], s, mask=ok[:, None])
 
 
@@ -240,9 +263,9 @@ def _list_slots(ids_ptr, slot_ptr, counts_ptr, e, expert_start, n, BLOCK_S: tl.c
 @triton.jit
 def _route_quant_slots_kernel(x_ptr, xq_ptr, xs_ptr, ids_ptr, slot_ptr, counts_ptr, expert_start, stride_xm, n,
                               E: tl.constexpr, K: tl.constexpr, TOP_K: tl.constexpr, BLOCK_K: tl.constexpr,
-                              BLOCK_S: tl.constexpr):
+                              BLOCK_S: tl.constexpr, FP8: tl.constexpr, ROUND_UP: tl.constexpr = False):
     """Programs 0..E-1 list local expert pid's slots (``_list_slots``); program E + t quantizes token t's activations
-    once into row t of xq / xs (MXFP4)."""
+    once into row t of xq / xs (MXFP4, or MXFP8 with FP8; scales as in ``_quant_place_kernel``)."""
     pid = tl.program_id(0)
     if pid < E:
         _list_slots(ids_ptr, slot_ptr, counts_ptr, pid, expert_start, n, BLOCK_S)
@@ -253,10 +276,17 @@ def _route_quant_slots_kernel(x_ptr, xq_ptr, xs_ptr, ids_ptr, slot_ptr, counts_p
         offs = tlx.require_layout(k0 + tl.arange(0, BLOCK_K)[None, :], gl)
         v = tl.load(x_ptr + t.to(tl.int64) * stride_xm + offs).to(tl.float32)
         so = k0 // 32 + tl.arange(0, BLOCK_K // 32)[None, :]
-        q, sc = _quant32(v, 1, BLOCK_K, 88)
-        tl.store(
-            xq_ptr.to(tl.pointer_type(tl.int32)) + t.to(tl.int64) * (K // 8) + k0 // 8 +
-            tl.arange(0, BLOCK_K // 8)[None, :], q)
+        if FP8:
+            vb = tl.reshape(v, (1, BLOCK_K // 32, 32))
+            unb = _fp8_scale_exp(tl.max(tl.abs(vb), axis=2), ROUND_UP)
+            q = tl.reshape(vb * tl.exp2((-unb).to(tl.float32))[:, :, None], (1, BLOCK_K)).to(tl.float8e4nv)
+            tl.store(xq_ptr + t.to(tl.int64) * K + offs, q)
+            sc = (unb + 127).to(tl.uint8)
+        else:
+            q, sc = _quant32(v, 1, BLOCK_K, 88)
+            tl.store(
+                xq_ptr.to(tl.pointer_type(tl.int32)) + t.to(tl.int64) * (K // 8) + k0 // 8 +
+                tl.arange(0, BLOCK_K // 8)[None, :], q)
         tl.store(xs_ptr + t.to(tl.int64) * (K // 32) + so, sc)
 
 
@@ -528,6 +558,35 @@ def _check_prepared(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, shu
                              f"{list(want[name])}; got {w.dtype} {list(w.shape)}")
 
 
+def moe_mxfp4_a8w4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start=0, post_norm_weight=None,
+                   post_norm_eps=1e-6, post_norm_gain=0.0, out=None, routed_rows=None, slot_layout=None,
+                   weight_layout="shuffle16"):
+    """``moe_mxfp4_w4a4`` with MXFP8 activations: x and the SiLU(gate) * up intermediate are quantized to E4M3 with
+    one E8M0 scale per 32, and both GEMMs run ``grouped_gemm_mxfp_a8w4_small`` (16-row tiles up to 8 expected routed
+    rows per local expert, 32-row tiles above) on ``tlx.dot_scaled(e4m3, e2m1)``.
+
+    ``weight_layout="shuffle16"`` (the default) takes the weights as shuffled in place for serving: w13 [E, 2I, K/2]
+    with gate and up rows interleaved (gate j at row 2j, up j at 2j + 1) and w2 [E, H, I/2], both 16x16-shuffled (per
+    16 rows, the rows' 16-byte K chunks in turn), and their scales [E, 2I/32, K] and [E, H/32, I] in n32k4 order (per 32
+    rows, the rows' 4 scales of each 128-wide K step in turn), as AITER's ``moe_shuffle_weight(is_guinterleave=True,
+    gate_up=True, layout=(16, 16))`` and ``moe_shuffle_scale`` lay them out. Its numerics are serving's: scales
+    ceil_pow2(amax / 448) and an FP32 SwiGLU. ``weight_layout="prepared"`` takes the fields of
+    ``prepare_moe_mxfp4_w4a4_weights``, with scales 2^(floor(log2(amax rounded to 2 mantissa bits)) - 8) and the gate
+    and up products rounded to BF16. ``slot_layout`` as in ``moe_mxfp4_w4a4``; by default (None) the shuffle16 layout
+    takes the slot-list path with 32-row tiles (above 8 expected routed rows per local expert)."""
+    if weight_layout not in ("shuffle16", "prepared"):
+        raise ValueError(f"{_OP}: weight_layout must be 'shuffle16' or 'prepared'; got {weight_layout!r}")
+    shuffle16 = weight_layout == "shuffle16"
+    if shuffle16:
+        # Serving may hold the packed E2M1 weights and E8M0 scales as one-byte dtypes other than uint8.
+        w13, w13_scale, w2, w2_scale = (w.view(torch.uint8) if w.element_size() == 1 else w
+                                        for w in (w13, w13_scale, w2, w2_scale))
+    if slot_layout is None:
+        slot_layout = shuffle16 and (topk_ids.numel() if routed_rows is None else routed_rows) > 8 * w13.shape[0]
+    return _moe(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight, post_norm_eps,
+                post_norm_gain, out, None, True, routed_rows, True, slot_layout, shuffle16)
+
+
 def moe_mxfp4_w4a4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start=0, post_norm_weight=None,
                    post_norm_eps=1e-6, post_norm_gain=0.0, out=None, cfg=None, weights_prepared=False, routed_rows=None,
                    slot_layout=False, weight_layout=None):
@@ -561,12 +620,12 @@ def moe_mxfp4_w4a4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expe
         w13, w13_scale, w2, w2_scale = (w.view(torch.uint8) if w.element_size() == 1 else w
                                         for w in (w13, w13_scale, w2, w2_scale))
     return _moe(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight, post_norm_eps,
-                post_norm_gain, out, cfg, weights_prepared or weight_layout is not None, routed_rows, slot_layout,
-                shuffle16)
+                post_norm_gain, out, cfg, weights_prepared or weight_layout is not None, routed_rows, False,
+                slot_layout, shuffle16)
 
 
 def _moe(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight, post_norm_eps,
-         post_norm_gain, out, cfg, weights_prepared, routed_rows, slot_layout, shuffle16=False):
+         post_norm_gain, out, cfg, weights_prepared, routed_rows, a8, slot_layout, shuffle16=False):
     if weights_prepared:
         _check_prepared(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, shuffle16)
     else:
@@ -604,17 +663,17 @@ def _moe(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start, 
     ids = topk_ids.contiguous()
     expected_rows = num_valid if routed_rows is None else routed_rows
     # Each slot-listing program scans every slot, so above _ROUTE_TILES_MAX_SLOTS slots the packed path runs.
-    if (slot_layout and weights_prepared and (shuffle16 or expected_rows <= 512)
+    if (slot_layout and weights_prepared and (a8 or shuffle16 or expected_rows <= 512)
             and num_valid <= _ROUTE_TILES_MAX_SLOTS):
         return _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight,
-                          post_norm_eps, post_norm_gain, out, expected_rows, shuffle16)
+                          post_norm_eps, post_norm_gain, out, expected_rows, a8, shuffle16)
     return _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight,
-                       post_norm_eps, post_norm_gain, out, cfg, cfg2, weights_prepared, routed_rows,
+                       post_norm_eps, post_norm_gain, out, cfg, cfg2, weights_prepared, routed_rows, a8=a8,
                        shuffle16=shuffle16)
 
 
 def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight, post_norm_eps,
-               post_norm_gain, out, expected_rows, shuffle16=False):
+               post_norm_gain, out, expected_rows, a8, shuffle16=False):
     """Prepared or shuffle16 weights, small tiles: one kernel lists the local slots in expert order (int32
     [T * topk], with per-expert counts) and quantizes each token once ([T, K]); FC1 gathers token rows through the list
     and writes the [T * topk, I] intermediate in list order, FC2 reads it by TDM and writes row s of y for slot s, and
@@ -626,7 +685,8 @@ def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start,
     topk = ids.shape[1]
     num_valid = T * topk
     dev = x.device
-    xq = _alloc((T, K // 2), torch.uint8, dev)
+    qdt = torch.float8_e4m3fn if a8 else torch.uint8
+    xq = _alloc((T, K if a8 else K // 2), qdt, dev)
     xs = _alloc((T, K // 32), torch.uint8, dev)
     slots = _alloc((num_valid, ), torch.int32, dev)
     counts = _alloc((E, ), torch.int32, dev)
@@ -636,17 +696,18 @@ def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start,
         block_k //= 2
     _route_quant_slots_kernel[(E + T, )](xg, xq, xs, ids, slots, counts, expert_start, xg.stride(0), num_valid, E=E,
                                          K=K, TOP_K=topk, BLOCK_K=block_k,
-                                         BLOCK_S=min(triton.next_power_of_2(num_valid), 4096), num_warps=4)
+                                         BLOCK_S=min(triton.next_power_of_2(num_valid),
+                                                     4096), FP8=a8, ROUND_UP=shuffle16, num_warps=4)
     tiles = small.SlotTiles(counts, slots, num_valid, 16 if expected_rows <= 8 * E else 32, topk, False)
-    hq = _alloc((num_valid, I // 2), torch.uint8, dev)
+    hq = _alloc((num_valid, I if a8 else I // 2), qdt, dev)
     hs = _alloc((num_valid, I // 32), torch.uint8, dev)
     y = _alloc((num_valid, H), torch.bfloat16, dev)
+    gemm = small.grouped_gemm_mxfp_a8w4_small if a8 else small.grouped_gemm_mxfp_w4a4_small
     lay = dict(weight_layout="shuffle16") if shuffle16 else {}
-    small.grouped_gemm_mxfp_w4a4_small(xq, xs, w13, w13_scale, tiles, hq,
-                                       out_scale=hs, epilogue=_fc1_epilogue(shuffle16),
-                                       **_small_cfg(1, expected_rows, E, shuffle16), **lay)
-    small.grouped_gemm_mxfp_w4a4_small(hq, hs, w2, w2_scale, tiles._replace(slot_div=0, scatter_out=True), y,
-                                       **_small_cfg(2, expected_rows, E, shuffle16), **lay)
+    gemm(xq, xs, w13, w13_scale, tiles, hq, out_scale=hs, epilogue=_fc1_epilogue(a8, shuffle16),
+         **_small_cfg(1, expected_rows, E, a8, shuffle16), **lay)
+    gemm(hq, hs, w2, w2_scale, tiles._replace(slot_div=0, scatter_out=True), y,
+         **_small_cfg(2, expected_rows, E, a8, shuffle16), **lay)
     has_norm = post_norm_weight is not None
     # ids and counts stand in for pos_ptr and group_base, which SLOT_ROWS never reads.
     _finalize_sorted_kernel[(T, )](y, post_norm_weight.contiguous() if has_norm else out,
@@ -656,18 +717,21 @@ def _run_slots(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start,
     return out
 
 
-def _fc1_epilogue(shuffle16):
+def _fc1_epilogue(a8, shuffle16):
     # The shuffle16 layout interleaves gate and up rows; the prepared one permutes them (permute_w13_for_swiglu_mxfp4).
-    return "swiglu_mxfp4_interleaved" if shuffle16 else "swiglu_mxfp4"
+    if shuffle16:
+        return "swiglu_mxfp8_interleaved" if a8 else "swiglu_mxfp4_interleaved"
+    return "swiglu_mxfp8" if a8 else "swiglu_mxfp4"
 
 
-def _small_cfg(stage, expected_rows, E, shuffle16=False):
-    """``grouped_gemm_mxfp_w4a4_small`` tiles of the small-tile paths by stage and expected routed
+def _small_cfg(stage, expected_rows, E, a8=False, shuffle16=False):
+    """``grouped_gemm_mxfp_w4a4_small`` / ``_a8w4_small`` tiles of the small-tile paths by stage and expected routed
     rows, from Tier5 EP8 sweeps (32 local experts, top-8, K = I = H = 4096): 16-row tiles up to 8 routed rows per local
     expert; above, 32-row tiles with ``mixed_m`` (a tile of at most 16 rows runs the 16-row body), so an expert's
-    weights are read once. Stage 1 runs the fused SwiGLU epilogue, which needs 256-column tiles. The weights, read once
-    per tile, stream past L2: non-temporal in stage 1, uncached in stage 2. The shuffle16 layout loads each 16-row
-    group of weights as its own run, so it takes four waves to keep enough of them in flight."""
+    weights are read once. Stage 1 runs the fused SwiGLU epilogue, which needs 256-column tiles. Gathered MXFP8 rows
+    take 128-wide K steps (256-byte rows per step leave the row copies exposed). The weights, read once per tile, stream
+    past L2: non-temporal in stage 1, uncached in stage 2. The shuffle16 layout loads each 16-row group of weights as
+    its own run, so it takes four waves to keep enough of them in flight."""
     mixed = expected_rows > 8 * E
     if shuffle16 and stage == 2:
         if 40 < expected_rows <= 48:
@@ -682,13 +746,18 @@ def _small_cfg(stage, expected_rows, E, shuffle16=False):
         cfg = (256, 256, 2, 4) if expected_rows <= 40 else (256, 128, 4, 4)
     elif stage == 2:
         if mixed:
-            cfg = (128, 256, 2, 2)
+            cfg = (256, 128, 4, 4) if a8 else (128, 256, 2, 2)
         elif expected_rows <= 40:
             cfg = (256, 128, 4, 2)
         elif expected_rows <= 96:
             cfg = (128, 256, 4, 4)
         else:
             cfg = (128, 128, 4, 4)
+    elif a8:
+        if expected_rows <= 40:
+            cfg = (256, 128, 2, 2)
+        else:
+            cfg = (256, 128, 3, 4)
     else:
         cfg = (256, 128, 3, 4) if 40 < expected_rows <= 96 else (256, 256, 2, 4)
     return dict(block_n=cfg[0], block_k=cfg[1], num_buffers=cfg[2], num_warps=cfg[3], mixed_m=mixed,
@@ -723,7 +792,7 @@ def _route(ids, expert_start, E, num_valid, block_m):
 
 
 def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start, post_norm_weight, post_norm_eps,
-                post_norm_gain, out, cfg, cfg2, weights_prepared, routed_rows, shuffle16=False):
+                post_norm_gain, out, cfg, cfg2, weights_prepared, routed_rows, a8=False, shuffle16=False):
     T, K = x.shape
     E, two_i, _ = w13.shape
     I = two_i // 2
@@ -733,10 +802,10 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
     dev = x.device
     use_grouped = weights_prepared
     expected_rows = num_valid if routed_rows is None else routed_rows
-    grouped_block_m = 128 if expected_rows > 512 and not shuffle16 else (16 if expected_rows <= 8 * E else 32)
+    grouped_block_m = 128 if expected_rows > 512 and not (a8 or shuffle16) else (16 if expected_rows <= 8 * E else 32)
     pos, split_sizes, tmap = _route(ids, expert_start, E, num_valid, grouped_block_m if use_grouped else cfg["BLOCK_M"])
     order = torch.empty(num_valid, dtype=torch.int64, device=dev)
-    xq = _alloc((num_valid, K // 2), torch.uint8, dev)
+    xq = _alloc((num_valid, K) if a8 else (num_valid, K // 2), torch.float8_e4m3fn if a8 else torch.uint8, dev)
     xs = _alloc((num_valid, K // 32), torch.uint8, dev)
     xg = x if x.stride(1) == 1 else x.contiguous()
     if T <= 512:
@@ -750,9 +819,9 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
     _quant_place_kernel[(triton.cdiv(T, block_t), K // block_k)](xg, xq, xs, order, ids, pos, tmap[4], T, expert_start,
                                                                  xg.stride(0), K=K, TOP_K=topk, BLOCK_T=block_t,
                                                                  BLOCK_K=block_k, STORE_ORDER=not use_grouped,
-                                                                 SKIP_REMOTE=T > 128, num_warps=place_warps
-                                                                 or block_k // 64)
-    hq = _alloc((num_valid, I // 2), torch.uint8, dev)
+                                                                 SKIP_REMOTE=T > 128, FP8=a8, ROUND_UP=shuffle16,
+                                                                 num_warps=place_warps or block_k // 64)
+    hq = _alloc((num_valid, I) if a8 else (num_valid, I // 2), torch.float8_e4m3fn if a8 else torch.uint8, dev)
     hs = _alloc((num_valid, I // 32), torch.uint8, dev)
     y = _alloc((num_valid, H), torch.bfloat16, dev)
     if use_grouped:
@@ -763,12 +832,18 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
             grouped.grouped_gemm_mxfp(xq, xs, w13, w13_scale, split_sizes, out=hq, out_scale=hs,
                                       epilogue="swiglu_mxfp4", act_quant="aiter", **kw)
             grouped.grouped_gemm_mxfp(hq, hs, w2, w2_scale, split_sizes, out=y, **kw)
+        elif a8:
+            small.grouped_gemm_mxfp_a8w4_small(xq, xs, w13, w13_scale, gtm, hq, out_scale=hs,
+                                               epilogue=_fc1_epilogue(True, shuffle16),
+                                               **_small_cfg(1, expected_rows, E, True, shuffle16), **lay)
+            small.grouped_gemm_mxfp_a8w4_small(hq, hs, w2, w2_scale, gtm, y,
+                                               **_small_cfg(2, expected_rows, E, True, shuffle16), **lay)
         else:
             small.grouped_gemm_mxfp_w4a4_small(xq, xs, w13, w13_scale, gtm, hq, out_scale=hs,
-                                               epilogue=_fc1_epilogue(shuffle16),
-                                               **_small_cfg(1, expected_rows, E, shuffle16), **lay)
+                                               epilogue=_fc1_epilogue(False, shuffle16),
+                                               **_small_cfg(1, expected_rows, E, False, shuffle16), **lay)
             small.grouped_gemm_mxfp_w4a4_small(hq, hs, w2, w2_scale, gtm, y,
-                                               **_small_cfg(2, expected_rows, E, shuffle16), **lay)
+                                               **_small_cfg(2, expected_rows, E, False, shuffle16), **lay)
         has_norm = post_norm_weight is not None
         _finalize_sorted_kernel[(T, )](y, post_norm_weight.contiguous() if has_norm else out,
                                        topk_weights.to(torch.float32).contiguous(),

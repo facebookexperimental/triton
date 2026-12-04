@@ -1,8 +1,8 @@
-"""Small-workgroup grouped W4A4 GEMM for MoE decode on gfx1250, modeled on FlyDSL's decode expert GEMMs: one
+"""Small-workgroup grouped W4A4 / A8W4 GEMM for MoE decode on gfx1250, modeled on FlyDSL's decode expert GEMMs: one
 (16- or 32-row M tile, N tile) per program, 2 or 4 waves, a 2-4 stage ring (weights by TDM; activations by TDM, or by
 direct-to-LDS row copies through a slot table) and a 20-90 KB LDS footprint, so many workgroups share a CU and the
 hardware scheduler balances the routed tiles and hides each workgroup's pipeline fill and epilogue (including the
-fused SwiGLU + MXFP4 epilogue). Programs past the routed tile count exit at once."""
+fused SwiGLU + MXFP4 / MXFP8 epilogues). Programs past the routed tile count exit at once."""
 
 from __future__ import annotations
 
@@ -25,6 +25,39 @@ from triton.tlx.ops.kernels.mm_mxfp.gfx1250 import (
     operand_shared_layout,
     scale_shared_layout,
 )
+
+
+@triton.jit
+def _e8m0_roundup(amax, INV_MAX: tl.constexpr):
+    """Biased E8M0 of ceil_pow2(amax * INV_MAX) (RoundUp): no value clips."""
+    bits = (amax * INV_MAX).to(tl.int32, bitcast=True)
+    e = (bits >> 23) & 0xFF
+    return e + ((e < 0xFF) & ((bits & 0x7FFFFF) != 0)).to(tl.int32)
+
+
+@triton.jit
+def _swiglu_mxfp8_interleaved_rows(c_view, c_ptr, c_scale_ptr, M, N, row0, col0, stride_cm, stride_c_scale,
+                                   TM: tl.constexpr, TN: tl.constexpr, out_rows=None):
+    # FP32 columns with gate and up interleaved (gate j at column 2j, up j at 2j + 1). Writes MXFP8 silu(gate) * up:
+    # E4M3 at c_ptr ([M, N / 2]) and one E8M0 per 32 outputs at c_scale_ptr ([M, N / 64]), ceil_pow2(amax / 448).
+    v = tlx.local_load(c_view)
+    g, u = tl.split(tl.reshape(v, (TM, TN // 2, 2)))
+    y = fast_dividef(g, 1.0 + tl.exp2(g * -1.4426950408889634)) * u
+    yb = tl.reshape(y, (TM, TN // 64, 32))
+    e = _e8m0_roundup(tl.max(tl.abs(yb), axis=2), 1.0 / 448.0)
+    q = tl.reshape(yb * tl.exp2((127 - e).to(tl.float32))[:, :, None], (TM, TN // 2)).to(tl.float8e4nv)
+    if out_rows is None:
+        offs_m = row0 + tl.arange(0, TM)
+        mask_m = offs_m < M
+    else:
+        offs_m = out_rows
+        mask_m = out_rows >= 0
+    offs_n = col0 // 2 + tl.arange(0, TN // 2)
+    tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :], q,
+             mask=mask_m[:, None] & (offs_n[None, :] < N // 2))
+    offs_s = col0 // 64 + tl.arange(0, TN // 64)
+    tl.store(c_scale_ptr + offs_m[:, None] * stride_c_scale + offs_s[None, :], e.to(tl.uint8),
+             mask=mask_m[:, None] & (offs_s[None, :] < N // 64))
 
 
 @triton.jit
@@ -53,6 +86,36 @@ def _swiglu_mxfp4_interleaved_rows(c_view, c_ptr, c_scale_ptr, M, N, row0, col0,
     tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_b[None, :], packed,
              mask=mask_m[:, None] & (offs_b[None, :] < N // 4))
     offs_s = col0 // 64 + tl.arange(0, TN // 64)
+    tl.store(c_scale_ptr + offs_m[:, None] * stride_c_scale + offs_s[None, :], (unb + 127).to(tl.uint8),
+             mask=mask_m[:, None] & (offs_s[None, :] < N // 64))
+
+
+@triton.jit
+def _swiglu_mxfp8_rows(c_view, c_ptr, c_scale_ptr, M, N, row0, col0, stride_cm, stride_c_scale, TM: tl.constexpr,
+                       TN: tl.constexpr, out_rows=None):
+    # Columns in permute_w13_for_swiglu_mxfp4 order (see _mxgemm_swiglu_mxfp4_rows), BF16-rounded. Writes MXFP8
+    # silu(gate) * up: E4M3 at c_ptr ([M, N / 2]) and one E8M0 scale per 32 outputs at c_scale_ptr ([M, N / 64]), the
+    # scale 2^(floor(log2(amax rounded to 2 mantissa bits)) - 8).
+    tl.static_assert(TN % 256 == 0, "swiglu_mxfp8 small tiles need 256-column blocks")
+    NB: tl.constexpr = TN // 256
+    v = tlx.local_load(c_view).to(tl.float32)
+    g, u = tl.split(tl.reshape(v, (TM, NB, 2, 4, 2, 2, 4, 2)))
+    y = tl.permute(fast_dividef(g, 1.0 + tl.exp2(g * -1.4426950408889634)) * u, (0, 1, 3, 5, 2, 4, 6))
+    yb = tl.reshape(y, (TM, NB * 4, 32))
+    amax = tl.max(tl.abs(yb), axis=2)
+    e = ((amax.to(tl.int32, bitcast=True) + 0x200000) & 0x7F800000) >> 23
+    unb = tl.minimum(tl.maximum(e - 135, -127), 127)
+    q = tl.reshape(yb * tl.exp2((-unb).to(tl.float32))[:, :, None], (TM, NB * 128)).to(tl.float8e4nv)
+    if out_rows is None:
+        offs_m = row0 + tl.arange(0, TM)
+        mask_m = offs_m < M
+    else:
+        offs_m = out_rows
+        mask_m = out_rows >= 0
+    offs_n = col0 // 2 + tl.arange(0, NB * 128)
+    tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :], q,
+             mask=mask_m[:, None] & (offs_n[None, :] < N // 2))
+    offs_s = col0 // 64 + tl.arange(0, NB * 4)
     tl.store(c_scale_ptr + offs_m[:, None] * stride_c_scale + offs_s[None, :], (unb + 127).to(tl.uint8),
              mask=mask_m[:, None] & (offs_s[None, :] < N // 64))
 
@@ -168,11 +231,12 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
                      stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse,
                      N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                      BLOCK_K: tl.constexpr, NUM_BUFFERS: tl.constexpr, TILES_PER_WARP: tl.constexpr,
-                     EPILOGUE: tl.constexpr, SLOT_DIV: tl.constexpr, SCATTER_OUT: tl.constexpr,
+                     EPILOGUE: tl.constexpr, DTYPE_A: tl.constexpr, SLOT_DIV: tl.constexpr, SCATTER_OUT: tl.constexpr,
                      WEIGHT_CACHE: tl.constexpr, B_SHUFFLE16: tl.constexpr = False):
     """One (rows <= BLOCK_M) x BLOCK_N output tile of ``grouped_mxgemm_w4a4_small_kernel``: allocations, K loop and
     epilogue."""
-    DIV_A: tl.constexpr = 2
+    tl.static_assert(DTYPE_A == "e2m1" or DTYPE_A == "e4m3")
+    DIV_A: tl.constexpr = 2 if DTYPE_A == "e2m1" else 1
     BLOCK_K_A: tl.constexpr = BLOCK_K // DIV_A
     BLOCK_K_PACKED: tl.constexpr = BLOCK_K // 2
     BLOCK_K_SCALE: tl.constexpr = BLOCK_K // 32
@@ -264,22 +328,31 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
         else:
             b, scale_b = mxgemm_load_b_operand(b_buf, b_scale_buf, i, 0, 0, BLOCK_N, BLOCK_K, 2, 32, BLOCK_K_SCALE,
                                                BLOCK_N // 128, 4, NUM_BUFFERS, 1, 1, True, True, B_PRESHUFFLE=True)
-        acc = tlx.dot_scaled(a, scale_a, "e2m1", b, scale_b, "e2m1", acc, tiles_per_warp=TILES_PER_WARP)
-    if EPILOGUE == "swiglu_mxfp4" or EPILOGUE == "swiglu_mxfp4_interleaved":
+        acc = tlx.dot_scaled(a, scale_a, DTYPE_A, b, scale_b, "e2m1", acc, tiles_per_warp=TILES_PER_WARP)
+    if (EPILOGUE == "swiglu_mxfp4" or EPILOGUE == "swiglu_mxfp8" or EPILOGUE == "swiglu_mxfp8_interleaved"
+            or EPILOGUE == "swiglu_mxfp4_interleaved"):
         tl.static_assert(BLOCK_N % 256 == 0, "fused SwiGLU epilogues need 256-column blocks")
         rows_out = out_rows if SCATTER_OUT else None
-        if EPILOGUE == "swiglu_mxfp4_interleaved":
+        if EPILOGUE == "swiglu_mxfp8_interleaved" or EPILOGUE == "swiglu_mxfp4_interleaved":
             e_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, 1)
             e_view = tlx.local_view(e_buf, 0)
             tlx.local_store(e_view, acc)
-            _swiglu_mxfp4_interleaved_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N,
-                                           stride_cm, stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
+            if EPILOGUE == "swiglu_mxfp8_interleaved":
+                _swiglu_mxfp8_interleaved_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N,
+                                               stride_cm, stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
+            else:
+                _swiglu_mxfp4_interleaved_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N,
+                                               stride_cm, stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
         else:
             e_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.bfloat16, 1)
             e_view = tlx.local_view(e_buf, 0)
             tlx.local_store(e_view, acc.to(tl.bfloat16))
-            _mxgemm_swiglu_mxfp4_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N, stride_cm,
-                                      stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
+            if EPILOGUE == "swiglu_mxfp4":
+                _mxgemm_swiglu_mxfp4_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N, stride_cm,
+                                          stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
+            else:
+                _swiglu_mxfp8_rows(e_view, c_ptr, c_scale_ptr, row0 + rows, N, row0, n_tile * BLOCK_N, stride_cm,
+                                   stride_c_scale, BLOCK_M, BLOCK_N, out_rows=rows_out)
     else:
         offs_m = tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
@@ -294,26 +367,29 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
 
 
 @triton.jit
-def grouped_mxgemm_w4a4_small_kernel(
-        a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, tile_meta0, tile_meta1, tile_count, GM, stride_am,
-        stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N: tl.constexpr,
-        K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, NUM_BUFFERS: tl.constexpr,
-        TILES_PER_WARP: tl.constexpr, EPILOGUE: tl.constexpr, rows_max=0, GROUPS: tl.constexpr = 0,
-        GROUPS_P2: tl.constexpr = 1, slot_table=None, SLOT_DIV: tl.constexpr = 0, SCATTER_OUT: tl.constexpr = False,
-        MIXED_M: tl.constexpr = False, WEIGHT_CACHE: tl.constexpr = "", B_SHUFFLE16: tl.constexpr = False):
-    """C[rows, N] (BF16) = A[rows, K] (E2M1, per-32 E8M0 scales) x B[expert]^T for the routed tile of this program in
-    ``grouped_gemm_mxfp``'s device tile map (tile_count = [tiles, rows]); B and its scales preshuffled. With
-    ``EPILOGUE="swiglu_mxfp4"`` (B rows in ``permute_w13_for_swiglu_mxfp4`` order, BLOCK_N a multiple of 256) the tile
-    is staged in LDS as BF16 and written as AITER-quantized MXFP4 silu(gate) * up: codes at c_ptr [GM, N / 4] and
-    E8M0 scales at c_scale_ptr [GM, N / 64]. With B_SHUFFLE16, B is 16x16-shuffled and its scales n32k4
-    (``_load_b_shuffle16``), and ``"swiglu_mxfp4_interleaved"`` takes gate/up-interleaved B rows and quantizes the
-    FP32 SwiGLU rounded to BF16 (``_swiglu_mxfp4_interleaved_rows``). With GROUPS > 0 the tiles come from per-expert
-    counts instead
-    (tile_meta0 = int32 counts [GROUPS]; see ``_count_tile``) over an expert-sorted list of slots, slot_table
-    [rows_max]: tile row r is list entry i = row0 + r, holding slot s. A row i is read by TDM, or with SLOT_DIV > 0,
-    A row s // SLOT_DIV is async-copied through a per-row pointer; C row i is written, or with SCATTER_OUT, C row s.
+def grouped_mxgemm_w4a4_small_kernel(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, tile_meta0, tile_meta1,
+                                     tile_count, GM, stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale,
+                                     stride_be, stride_bse, N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr,
+                                     BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, NUM_BUFFERS: tl.constexpr,
+                                     TILES_PER_WARP: tl.constexpr, EPILOGUE: tl.constexpr,
+                                     DTYPE_A: tl.constexpr = "e2m1", rows_max=0, GROUPS: tl.constexpr = 0,
+                                     GROUPS_P2: tl.constexpr = 1, slot_table=None, SLOT_DIV: tl.constexpr = 0,
+                                     SCATTER_OUT: tl.constexpr = False, MIXED_M: tl.constexpr = False,
+                                     WEIGHT_CACHE: tl.constexpr = "", B_SHUFFLE16: tl.constexpr = False):
+    """C[rows, N] (BF16) = A[rows, K] (E2M1 or E4M3 by DTYPE_A, per-32 E8M0 scales) x B[expert]^T (E2M1) for the routed
+    tile of this program in ``grouped_gemm_mxfp``'s device tile map (tile_count = [tiles, rows]); B and its scales
+    preshuffled. With ``EPILOGUE="swiglu_mxfp4"`` or ``"swiglu_mxfp8"`` (B rows in ``permute_w13_for_swiglu_mxfp4``
+    order, BLOCK_N a multiple of 256) the tile is staged in LDS as BF16 and written as quantized silu(gate) * up:
+    MXFP4 codes at c_ptr [GM, N / 4] or E4M3 at c_ptr [GM, N / 2], and E8M0 scales at c_scale_ptr [GM, N / 64]. With
+    B_SHUFFLE16, B is 16x16-shuffled and its scales n32k4 (``_load_b_shuffle16``). ``"swiglu_mxfp8_interleaved"``
+    takes gate/up-interleaved B rows and quantizes the FP32 SwiGLU (``_swiglu_mxfp8_interleaved_rows``). With GROUPS
+    > 0 the tiles come from per-expert counts instead (tile_meta0 = int32 counts [GROUPS]; see ``_count_tile``) over
+    an expert-sorted list of slots, slot_table [rows_max]: tile row r is list entry i = row0 + r, holding slot s. A
+    row i is read by TDM, or with SLOT_DIV > 0, A row s // SLOT_DIV is async-copied through a per-row pointer; C row
+    i is written, or with SCATTER_OUT, C row s.
     With MIXED_M, a tile of at most BLOCK_M / 2 rows runs the BLOCK_M / 2-row body (tiles stay BLOCK_M-row, so each
     expert's weights are read once per N tile)."""
+    tl.static_assert(DTYPE_A == "e2m1" or DTYPE_A == "e4m3")
     TILES_N: tl.constexpr = N // BLOCK_N
     K_ITERS: tl.constexpr = K // BLOCK_K
     tl.static_assert(N % BLOCK_N == 0 and K % BLOCK_K == 0 and K_ITERS >= NUM_BUFFERS)
@@ -338,13 +414,13 @@ def grouped_mxgemm_w4a4_small_kernel(
     if MIXED_M and rows <= BLOCK_M // 2:
         _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert, n_tile,
                          stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N,
-                         K, BLOCK_M // 2, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, SLOT_DIV,
+                         K, BLOCK_M // 2, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV,
                          SCATTER_OUT, WEIGHT_CACHE, B_SHUFFLE16)
     else:
         _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert, n_tile,
                          stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N,
-                         K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, SLOT_DIV, SCATTER_OUT,
-                         WEIGHT_CACHE, B_SHUFFLE16)
+                         K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV,
+                         SCATTER_OUT, WEIGHT_CACHE, B_SHUFFLE16)
 
 
 class SlotTiles(NamedTuple):
@@ -360,27 +436,16 @@ class SlotTiles(NamedTuple):
     scatter_out: bool
 
 
-def grouped_gemm_mxfp_w4a4_small(x, x_scale, w, w_scale, tile_map, out, block_n=128, block_k=128, num_buffers=2,
-                                 num_warps=2, tiles_per_warp=(1, 1), out_scale=None, epilogue="store", mixed_m=False,
-                                 weight_cache="", weight_layout="preshuffled"):
-    """``out[r] = x[r] @ w[expert(r)]^T`` for the routed rows of ``tile_map``, with E2M1 ``x`` [GM, K/2] and E8M0
-    scales [GM, K/32], preshuffled E2M1 ``w`` [E, N, K/2] and preshuffled scales, into BF16 ``out`` [GM, N]. With a
-    ``SlotTiles`` tile map, ``out`` has ``rows_max`` rows. ``mixed_m`` (32-row tiles) runs a tile of at most 16
-    rows with the 16-row body. With ``weight_cache`` (a load cache modifier such as ``".cs"``), each K step loads the
-    weight tile and its scales in one fused TDM op with that cache policy. ``epilogue="swiglu_mxfp4_interleaved"``
-    takes gate/up-interleaved rows (gate j at row 2j, up j at 2j + 1) and writes the FP32 silu(gate) * up, rounded to
-    BF16, as MXFP4 ``out`` [GM, N/4] (uint8) and ``out_scale`` [GM, N/64]. ``weight_layout="shuffle16"`` (with
-    ``weight_cache``) reads ``w`` 16x16-shuffled (per 16 rows, the rows' 16-byte K chunks in turn) and ``w_scale``
-    [E, N/32, K] in n32k4 order (per 32 rows, the rows' 4 scales of each 128-wide K step in turn), as AITER's
-    ``shuffle_weight(layout=(16, 16))`` and ``shuffle_scale_n32k4`` lay them out."""
+def _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, dtype_a, block_n, block_k, num_buffers,
+                  num_warps, tiles_per_warp, mixed_m=False, weight_cache="", weight_layout="preshuffled"):
     gm = x.shape[0]
     groups, n, _ = w.shape
-    k = 2 * x.shape[1]
+    k = x.shape[1] * (2 if dtype_a == "e2m1" else 1)
     block_m = tile_map.block_m
     if mixed_m and block_m < 32:
         raise ValueError(f"mixed_m needs tiles of at least 32 rows; got {block_m}")
     if n % block_n or k % block_k or k // block_k < num_buffers:
-        raise ValueError(f"small W4A4 GEMM needs N divisible by {block_n} and K by {block_k} (at least "
+        raise ValueError(f"small grouped GEMM needs N divisible by {block_n} and K by {block_k} (at least "
                          f"{num_buffers} K steps); got N={n}, K={k}")
     # With a slot list, C rows are list entries or slots ([rows_max, *]); A rows are entries or slots // slot_div.
     gm_out = tile_map.rows_max if isinstance(tile_map, SlotTiles) else gm
@@ -388,25 +453,33 @@ def grouped_gemm_mxfp_w4a4_small(x, x_scale, w, w_scale, tile_map, out, block_n=
         a_rows = triton.cdiv(gm_out, tile_map.slot_div) if tile_map.slot_div else gm_out
         if gm < a_rows:
             raise ValueError(f"SlotTiles: x needs {a_rows} rows; got {gm}")
-    if epilogue in ("swiglu_mxfp4", "swiglu_mxfp4_interleaved"):
-        if (block_n % 256 or out.dtype != torch.uint8 or tuple(out.shape) != (gm_out, n // 4) or out_scale is None
-                or tuple(out_scale.shape) != (gm_out, n // 64)):
-            raise ValueError(f"{epilogue} needs block_n % 256 == 0, uint8 out [{gm_out}, {n // 4}] and out_scale "
-                             f"[{gm_out}, {n // 64}]")
-    elif epilogue != "store" or tuple(out.shape) != (gm_out, n):
-        raise ValueError(f"small W4A4 GEMM: epilogue must be store (out [{gm_out}, {n}]), swiglu_mxfp4 or "
-                         f"swiglu_mxfp4_interleaved")
+    out_cols = {
+        "store": n, "swiglu_mxfp4": n // 4, "swiglu_mxfp8": n // 2, "swiglu_mxfp8_interleaved": n // 2,
+        "swiglu_mxfp4_interleaved": n // 4
+    }
+    out_dtype = {
+        "swiglu_mxfp4": torch.uint8, "swiglu_mxfp8": torch.float8_e4m3fn, "swiglu_mxfp8_interleaved":
+        torch.float8_e4m3fn, "swiglu_mxfp4_interleaved": torch.uint8
+    }
+    if epilogue not in out_cols or tuple(out.shape) != (gm_out, out_cols[epilogue]):
+        raise ValueError(f"small grouped GEMM: epilogue must be one of {sorted(out_cols)} with out [{gm_out}, "
+                         f"{out_cols.get(epilogue)}]; got {epilogue!r}, out {list(out.shape)}")
+    if epilogue != "store" and (block_n % 256 or out.dtype != out_dtype[epilogue] or out_scale is None
+                                or tuple(out_scale.shape) != (gm_out, n // 64)):
+        raise ValueError(f"{epilogue} needs block_n % 256 == 0, {out_dtype[epilogue]} out and out_scale "
+                         f"[{gm_out}, {n // 64}]")
     x_scale_u8 = x_scale.view(torch.uint8)
     w_scale_u8 = w_scale.view(torch.uint8)
     if weight_layout not in ("preshuffled", "shuffle16"):
-        raise ValueError(f"small W4A4 GEMM: weight_layout must be 'preshuffled' or 'shuffle16'; got {weight_layout!r}")
+        raise ValueError(f"small grouped GEMM: weight_layout must be 'preshuffled' or 'shuffle16'; got "
+                         f"{weight_layout!r}")
     shuffle16 = weight_layout == "shuffle16"
     rows_per_scale_row = 32 if shuffle16 else 128
     if tuple(w_scale_u8.shape) != (groups, n // rows_per_scale_row, k // 32 * rows_per_scale_row):
-        raise ValueError(f"small W4A4 GEMM: {weight_layout} w_scale must be [{groups}, {n // rows_per_scale_row}, "
+        raise ValueError(f"small grouped GEMM: {weight_layout} w_scale must be [{groups}, {n // rows_per_scale_row}, "
                          f"{k // 32 * rows_per_scale_row}]; got {list(w_scale_u8.shape)}")
     if shuffle16 and not weight_cache:
-        raise ValueError("small W4A4 GEMM: the shuffle16 weight layout needs a weight_cache policy")
+        raise ValueError("small grouped GEMM: the shuffle16 weight layout needs a weight_cache policy")
     if isinstance(tile_map, SlotTiles):
         if tile_map.counts.numel() != groups or tile_map.slot_table.numel() < tile_map.rows_max:
             raise ValueError(f"SlotTiles needs {groups} counts and a slot list of {tile_map.rows_max} entries")
@@ -425,6 +498,37 @@ def grouped_gemm_mxfp_w4a4_small(x, x_scale, w, w_scale, tile_map, out, block_n=
         x, w, out, out if out_scale is None else out_scale, x_scale_u8, w_scale_u8, *meta, gm, x.stride(0),
         out.stride(0), 0 if out_scale is None else out_scale.stride(0), x_scale_u8.stride(0), w_scale_u8.stride(1),
         w.stride(0), w_scale_u8.stride(0), N=n, K=k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-        NUM_BUFFERS=num_buffers, TILES_PER_WARP=tiles_per_warp, EPILOGUE=epilogue, MIXED_M=mixed_m, num_warps=num_warps,
-        WEIGHT_CACHE=weight_cache, B_SHUFFLE16=shuffle16, **tiles_kw, **PIPELINED_COMPILE_OPTIONS)
+        NUM_BUFFERS=num_buffers, TILES_PER_WARP=tiles_per_warp, EPILOGUE=epilogue, DTYPE_A=dtype_a, MIXED_M=mixed_m,
+        num_warps=num_warps, WEIGHT_CACHE=weight_cache, B_SHUFFLE16=shuffle16, **tiles_kw, **PIPELINED_COMPILE_OPTIONS)
     return out if epilogue == "store" else (out, out_scale)
+
+
+def grouped_gemm_mxfp_w4a4_small(x, x_scale, w, w_scale, tile_map, out, block_n=128, block_k=128, num_buffers=2,
+                                 num_warps=2, tiles_per_warp=(1, 1), out_scale=None, epilogue="store", mixed_m=False,
+                                 weight_cache="", weight_layout="preshuffled"):
+    """``out[r] = x[r] @ w[expert(r)]^T`` for the routed rows of ``tile_map``, with E2M1 ``x`` [GM, K/2] and E8M0
+    scales [GM, K/32], preshuffled E2M1 ``w`` [E, N, K/2] and preshuffled scales, into BF16 ``out`` [GM, N]. With a
+    ``SlotTiles`` tile map, ``out`` has ``rows_max`` rows. ``mixed_m`` (32-row tiles) runs a tile of at
+    most 16 rows with the 16-row body. With ``weight_cache`` (a load cache modifier such as ``".cs"``), each K step loads
+    the weight tile and its scales in one fused TDM op with that cache policy. ``epilogue="swiglu_mxfp4_interleaved"``
+    takes gate/up-interleaved rows (gate j at row 2j, up j at 2j + 1) and writes the FP32 silu(gate) * up, rounded to
+    BF16, as MXFP4 ``out`` [GM, N/4] (uint8) and ``out_scale`` [GM, N/64]. ``weight_layout`` as in
+    ``grouped_gemm_mxfp_a8w4_small``."""
+    return _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, "e2m1", block_n, block_k,
+                         num_buffers, num_warps, tiles_per_warp, mixed_m, weight_cache, weight_layout)
+
+
+def grouped_gemm_mxfp_a8w4_small(x, x_scale, w, w_scale, tile_map, out, block_n=128, block_k=128, num_buffers=2,
+                                 num_warps=2, tiles_per_warp=(1, 1), out_scale=None, epilogue="store", mixed_m=False,
+                                 weight_cache="", weight_layout="preshuffled"):
+    """``grouped_gemm_mxfp_w4a4_small`` with MXFP8 activations: float8_e4m3fn ``x`` [GM, K] and E8M0 scales
+    [GM, K/32]. ``epilogue="swiglu_mxfp8"`` writes float8_e4m3fn ``out`` [GM, N/2] and ``out_scale`` [GM, N/64].
+    ``epilogue="swiglu_mxfp8_interleaved"`` does the same for gate/up-interleaved rows (gate j at row 2j, up j at
+    2j + 1) from the FP32 accumulators, with scales ceil_pow2(amax / 448). ``weight_layout="shuffle16"`` (with
+    ``weight_cache``) reads ``w`` 16x16-shuffled (per 16 rows, the rows' 16-byte K chunks in turn) and ``w_scale``
+    [E, N/32, K] in n32k4 order (per 32 rows, the rows' 4 scales of each 128-wide K step in turn), as AITER's
+    ``shuffle_weight(layout=(16, 16))`` and ``shuffle_scale_n32k4`` lay them out."""
+    if x.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"grouped_gemm_mxfp_a8w4_small: x must be float8_e4m3fn; got {x.dtype}")
+    return _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, "e4m3", block_n, block_k,
+                         num_buffers, num_warps, tiles_per_warp, mixed_m, weight_cache, weight_layout)
