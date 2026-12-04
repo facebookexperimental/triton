@@ -23,7 +23,7 @@ from triton.tlx.ops import InvalidInput
 from triton.tlx.ops._catalog import CATALOG
 import triton.language.extra.tlx as tlx
 from triton.tlx.ops.kernels.collectives.all_reduce.gfx950 import clock
-from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950 import (_mids_quant, _peek, _respin, _routing)
+from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950 import (ROW_CAP, _mids_quant, _peek, _respin, _routing)
 
 _SPAWN_TIMEOUT_SECONDS = 1800
 H = 4096
@@ -191,20 +191,27 @@ def test_mids_quant_matches_reference(rule):
 
 
 @triton.jit
-def _routing_kernel(IDS, TAB_OUT, N_ACT, S, E: tl.constexpr, S_PAD: tl.constexpr, TAB: tl.constexpr):
+def _routing_kernel(IDS, TAB_OUT, N_ACT, S, E: tl.constexpr, S_PAD: tl.constexpr, TAB: tl.constexpr,
+                    ORDER: tl.constexpr, COUNT: tl.constexpr):
     s = tl.arange(0, S_PAD)
     ids = tl.load(IDS + s, mask=s < S, other=E)
     tab = tlx.local_alloc((TAB, ), tl.int32, 1)[0]
-    n = _routing(ids, tab, E, S_PAD)
+    n_act, n_long, n_hot, over = _routing(ids, tab, E, S_PAD, ORDER, COUNT)
     tl.store(TAB_OUT + tl.arange(0, TAB), tlx.local_load(tab))
-    tl.store(N_ACT, n)
+    tl.store(N_ACT, n_act)
+    tl.store(N_ACT + 1, n_long)
+    tl.store(N_ACT + 2, n_hot)
+    tl.store(N_ACT + 3, over)
 
 
 @pytest.mark.skipif(_gpus() < 1, reason="Requires a gfx950 GPU")
-@pytest.mark.parametrize("T", [1, 3, 8, 16, 64])
-def test_routing_tables(T):
-    """The routing tables (slots sorted by (expert, slot), each active expert's sorted range, the active experts in
-    ascending order) against torch, for uniform and concentrated routing."""
+@pytest.mark.parametrize("T", [1, 3, 8, 16, 24, 64])
+@pytest.mark.parametrize("order", [False, True, "count"])
+def test_routing_tables(T, order):
+    """The routing tables (slots sorted by (expert, slot), each active expert's sorted range, the order of the experts'
+    unit sets: ascending, or with ``order`` the experts with more than 16 rows, those with more than ``ROW_CAP`` again,
+    then the others; with ``"count"`` the experts by descending row count, ties by id) against torch, for uniform and
+    concentrated routing."""
     E = 256
     S_PAD = max(triton.next_power_of_2(T * TOPK), 64)
     TAB = triton.next_power_of_2(S_PAD + 6 * E)
@@ -212,17 +219,40 @@ def test_routing_tables(T):
     for pool in (E, 12, 9):
         ids = torch.stack([torch.randperm(pool, generator=g)[:TOPK] for _ in range(T)]).to(torch.int32).flatten()
         tab = torch.empty(TAB, dtype=torch.int32, device="cuda")
-        n_act = torch.empty(1, dtype=torch.int32, device="cuda")
-        _routing_kernel[(1, )](ids.cuda(), tab, n_act, T * TOPK, E=E, S_PAD=S_PAD, TAB=TAB, num_warps=4)
+        n_act = torch.empty(4, dtype=torch.int32, device="cuda")
+        count = order == "count"
+        launch = ids.clone()
+        if count:
+            # The count order also takes negative ids as padding.
+            launch[torch.randperm(T * TOPK, generator=g)[:max(1, T * TOPK // 8)]] = -1
+            ids = torch.where(launch < 0, E, launch)
+        _routing_kernel[(1, )](launch.cuda(), tab, n_act, T * TOPK, E=E, S_PAD=S_PAD, TAB=TAB, ORDER=bool(order),
+                               COUNT=count, num_warps=4)
         tab = tab.cpu()
-        order = torch.argsort(ids.long() * S_PAD + torch.arange(T * TOPK))
-        act, counts = torch.unique(ids, return_counts=True)
+        act, counts = torch.unique(ids[ids < E], return_counts=True)
+        if count:
+            # Experts by (descending count, id); the tables follow that expert order, padding last.
+            rank = torch.argsort(-counts * E + act, stable=True)
+            act, counts = act[rank], counts[rank]
+            pos = torch.full((E + 1, ), E, dtype=torch.long)
+            pos[act.long()] = torch.arange(act.numel())
+            sorted_slots = torch.argsort(pos[ids.long()] * S_PAD + torch.arange(T * TOPK))
+        else:
+            sorted_slots = torch.argsort(ids.long() * S_PAD + torch.arange(T * TOPK))
         first = torch.cumsum(counts, 0) - counts
-        assert int(n_act) == act.numel()
-        assert torch.equal(tab[:T * TOPK], order.to(torch.int32))
+        assert torch.equal(tab[:T * TOPK], sorted_slots.to(torch.int32))
         assert torch.equal(tab[S_PAD + act.long()], first.to(torch.int32))
         assert torch.equal(tab[S_PAD + 2 * E + act.long()], (first + counts).to(torch.int32))
-        assert torch.equal(tab[S_PAD + 4 * E:S_PAD + 4 * E + act.numel()], act)
+        # The last count flags an expert with more rows than its units cover (only the order covers 2 ROW_CAP).
+        over = int(int(counts.max()) > (2 * ROW_CAP if order else ROW_CAP))
+        if order:
+            lng, hot, short = act[counts > 16], act[counts > ROW_CAP], act[counts <= 16]
+            want = torch.cat([lng, hot, short])
+            assert n_act.tolist() == [act.numel(), lng.numel(), hot.numel(), over]
+        else:
+            want = act
+            assert n_act.tolist() == [act.numel(), 0, 0, over]
+        assert torch.equal(tab[S_PAD + 4 * E:S_PAD + 4 * E + want.numel()], want)
 
 
 def _free_port():
@@ -277,10 +307,16 @@ def _rank_weights(rank, world, E=EXPERTS):
     return ops.tpmoe_mxfp4_prepare_weights(*(torch.stack(p) for p in parts))
 
 
-def _inputs(T, seed, E=EXPERTS):
+def _inputs(T, seed, hot=False, E=EXPERTS):
+    """With ``hot``, expert 3 in every token and expert 5 in every other one (more than 32 and 16 rows)."""
     g = torch.Generator().manual_seed(31 + 1000 * T + seed)
     x = torch.randn(T, H, generator=g).to(torch.bfloat16)
     ids = torch.stack([torch.randperm(E, generator=g)[:TOPK] for _ in range(T)]).to(torch.int32)
+    if hot:
+        for t in range(T):
+            row = ([3, 5] if t % 2 == 0 else [3]) + [e for e in ids[t].tolist() if e not in (3, 5)]
+            row += [e for e in range(E) if e not in row][:TOPK - len(row)]
+            ids[t] = torch.tensor(row[:TOPK], dtype=torch.int32)
     wts = torch.rand(T, TOPK, generator=g)
     pen = (torch.randn(H, generator=g) * 0.1 + 1.0).to(torch.bfloat16)
     return x.cuda(), ids.cuda(), wts.cuda(), pen.cuda()
@@ -354,15 +390,20 @@ def _worker(rank, world, port):
 
         # Against the separate-op chain under each mids rule and finalize contract, and with the defaults against
         # moe_mxfp4's stage kernels plus moe_finalize_sharded.
-        # T = 1 and 2 run one CTA per CU with the activation operand read ahead, larger T two CTAs per CU.
-        for T in (1, 2, 5, 16, 64):
-            x, ids, wts, pen = _inputs(T, 0)
+        # T = 1 and 2 run one CTA per CU with the activation operand read ahead, larger T two CTAs per CU. Skewed
+        # routing: an expert with more than ROW_CAP rows (two sets of units) and one with more than 16.
+        for T, hot in ((1, False), (2, False), (5, False), (16, False), (64, False), (48, True), (64, True)):
+            x, ids, wts, pen = _inputs(T, 0, hot)
             got = {}
             for mq, acc in (("aiter", "bf16"), ("flydsl", "bf16"), ("flydsl", "fp32")):
                 got[mq, acc] = block(x, ids, wts, pen, mids_quant=mq, accumulate=acc)
                 want, y = _chain(x, ids, wts, pen, weights, ar, world, mids_quant=mq, accumulate=acc)
                 assert torch.equal(got[mq, acc], want), (T, mq, acc)
-                if (mq, acc) == ("aiter", "bf16") and T in (5, 16):
+                # The units in descending row-count order: only the order of independent units changes.
+                got_c = tb.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS, mids_quant=mq,
+                                       accumulate=acc, unit_order="count")
+                assert torch.equal(got_c, want), (T, mq, acc, "count")
+                if (mq, acc) == ("aiter", "bf16") and (T in (5, 16) or hot and T == 64):
                     ref = _reference_slots(x, ids)[:, rank * cols:(rank + 1) * cols].contiguous()
                     assert torch.equal(y, ref), T
                     fin = ops.moe_finalize_sharded(ref, wts, ar, norm_weight=pen, eps=EPS)
@@ -478,17 +519,20 @@ def _more_checks(ws, weights, block, chain, unsplit, rank, world):
     ws.reset()
 
 
-def _fault_checks(ws, weights, block, chain, **kw):
+def _fault_checks(ws, weights, block, chain, marks=(), **kw):
     """A dropped signal (rank 0 never sends one stage-1 group) and routing ids outside [0, E): every rank's error word
-    is set within the bound instead of a hang; while it is set, calls skip their waits; after reset() a call (with new
-    inputs, so a word left over from the faulted calls would show) matches the chain. Each case runs twice, timed the
-    second time (the first compiles its variants)."""
+    is set within the bound instead of a hang; while it is set, calls skip their waits and write no output; after
+    reset() a call (with new inputs, so a word left over from the faulted calls would show) matches the chain. Each case
+    runs twice, timed the second time (the first compiles its variants)."""
     import torch.distributed as dist
 
     from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4 import gfx950 as tb
 
     def call(x, ids, wts, pen, **more):
         return tb.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS, trap=False, **more, **kw)
+
+    def same(a, b):
+        return all(torch.equal(u, v) for u, v in zip(a, b)) if isinstance(a, tuple) else torch.equal(a, b)
 
     x, ids, wts, pen = _inputs(4, 2)
     E = weights[0].shape[0]
@@ -503,15 +547,17 @@ def _fault_checks(ws, weights, block, chain, **kw):
             # Calls with the error word set return at once, without waiting and without writing out.
             start = time.monotonic()
             mark = torch.full((x.shape[0], weights[2].shape[1]), -1, dtype=torch.int16, device="cuda")
+            for m in marks:
+                m.fill_(-1)
             for _ in range(3):
                 call(x, ids, wts, pen, out=mark.view(torch.bfloat16), **bound)
             torch.cuda.synchronize()
             assert int(ws.err.item()) == 1 and (not timed or time.monotonic() - start < 5), bound
-            assert bool((mark == -1).all()), bound
+            assert all(bool((m == -1).all()) for m in (mark, ) + tuple(marks)), bound
             dist.barrier()
             ws.reset()
             x2, ids2, wts2, pen2 = _inputs(4, 7 + timed)
-            assert torch.equal(block(x2, ids2, wts2, pen2), chain(x2, ids2, wts2, pen2)), bound
+            assert same(block(x2, ids2, wts2, pen2), chain(x2, ids2, wts2, pen2)), bound
             assert int(ws.err.item()) == 0
     for bad in (-1, E, -1):
         ids_bad = ids.clone()
@@ -522,8 +568,16 @@ def _fault_checks(ws, weights, block, chain, **kw):
         assert int(ws.err.item()) == 2 and time.monotonic() - start < 5, bad
         dist.barrier()
         ws.reset()
-    assert torch.equal(block(x, ids, wts, pen), chain(x, ids, wts, pen))
-    assert int(ws.err.item()) == 0
+    assert same(block(x, ids, wts, pen), chain(x, ids, wts, pen))
+    if not kw:
+        # Repeated ids give an expert more rows than its units cover (64 rows > ROW_CAP at T = 8): rejected too.
+        x, ids, wts, pen = _inputs(8, 2)
+        start = time.monotonic()
+        call(x, torch.full_like(ids, 7), wts, pen, timeout_s=0.5)
+        torch.cuda.synchronize()
+        assert int(ws.err.item()) == 2 and time.monotonic() - start < 5
+        dist.barrier()
+        ws.reset()
 
 
 @pytest.mark.skipif(_gpus() < 8, reason="Requires 8 gfx950 GPUs")
@@ -585,7 +639,7 @@ def _experts_worker(rank, world, port, E):
         dist.barrier()
         # Bitwise against moe_finalize_sharded of this rank's columns of moe_mxfp4's slot rows on the unsplit experts.
         for T in (1, 5, 16, 64):
-            x, ids, wts, pen = _inputs(T, 40, E)
+            x, ids, wts, pen = _inputs(T, 40, E=E)
             got = ops.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS)
             ref = _reference_slots(x, ids, E)[:, rank * cols:(rank + 1) * cols].contiguous()
             assert torch.equal(got, ops.moe_finalize_sharded(ref, wts, ar, norm_weight=pen, eps=EPS)), T
@@ -666,6 +720,303 @@ def test_launcher_validates():
         tb.tpmoe_mxfp4(x.clone().requires_grad_(), *good[1:])
     with pytest.raises(UnsupportedBackward):
         tb.tpmoe_mxfp4(*good, out=torch.empty(3, H // 8, dtype=torch.bfloat16, device="cuda", requires_grad=True))
+
+
+def _boundary_worker(rank, world, port):
+    import torch.distributed as dist
+
+    from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4 import gfx950 as tb
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank),
+                            timeout=timedelta(minutes=10))
+    HO = 8192
+    try:
+        weights = _rank_weights(rank, world)
+        cols = H // world
+        ws = tb.TpExpertsWorkspace(H, cols, boundary_cols=HO)
+        ar = ops.all_reduce_workspace(64 * HO, gather_bytes=64 * TOPK * (H // 2 // world) + 512 * (H // 32 // world))
+        g = torch.Generator(device="cuda").manual_seed(500 + rank)
+        unpool = (torch.randn(HO, cols, generator=g, device="cuda") * 0.03).to(torch.bfloat16)
+        g = torch.Generator(device="cuda").manual_seed(900)
+        post_w = (torch.randn(HO, generator=g, device="cuda") * 0.1 + 1).to(torch.bfloat16)
+        pre_w = (torch.randn(HO, generator=g, device="cuda") * 0.1 + 1).to(torch.bfloat16)
+        gates = {
+            "none": (None, None), "scalar": (torch.full((1, ), 0.9, device="cuda"), torch.full(
+                (1, ), 1.1, device="cuda")), "channel": (torch.rand(HO, generator=g, device="cuda") * 0.5 + 0.7,
+                                                         torch.rand(HO, generator=g, device="cuda") * 0.5 + 0.9)
+        }
+
+        def stream(T, seed):
+            return torch.randn(T, HO, generator=torch.Generator(device="cuda").manual_seed(4000 + seed),
+                               device="cuda") * 3
+
+        def fused(x, ids, wts, pen, st, gate, pre_bf16=False, out=None, new=None, **kw):
+            a, b = gates[gate]
+            bnd = tb.TpBoundary(unpool, st, post_w, pre_w, a, b, 1e-8, 1e-5, True, pre_bf16, out, new)
+            return tb.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS, boundary=bnd,
+                                  mids_quant="flydsl", accumulate="fp32", **kw)
+
+        def chain(x, ids, wts, pen, st, gate, pre_bf16=False):
+            # SGLang's FFN tail: the block, the K-sharded unpooler (tlx.ops.mm), the all-reduce, the boundary.
+            xs = tb.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS, mids_quant="flydsl",
+                                accumulate="fp32")
+            part = ar.input(x.shape[0], HO)
+            part.copy_(ops.mm(xs, unpool.t()))
+            a, b = gates[gate]
+            return ops.norm_residual_norm(st, ops.all_reduce(part, ar), post_weight=post_w, post_norm_input_scale=True,
+                                          pre_weight=pre_w, alpha=a, beta=b, post_eps=1e-8, pre_eps=1e-5,
+                                          pre_norm_bf16=pre_bf16)
+
+        dist.barrier()
+        # Token counts that change from call to call on one workspace (the sentinel buffers are restored after each),
+        # and skewed routing (an expert above ROW_CAP rows: the last unit is in the second unit set or after it).
+        for T, hot in ((1, False), (2, False), (5, False), (16, False), (17, False), (24, False), (47, False),
+                       (48, False), (64, False), (24, False), (64, False), (17, True), (48, True), (64, True)):
+            x, ids, wts, pen = _inputs(T, 0, hot)
+            st = stream(T, T)
+            for gate in ("none", "scalar", "channel"):
+                for pre_bf16 in (False, True):
+                    got = fused(x, ids, wts, pen, st, gate, pre_bf16)
+                    want = chain(x, ids, wts, pen, st, gate, pre_bf16)
+                    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (T, hot, gate, pre_bf16)
+            got = fused(x, ids, wts, pen, st, "channel", unit_order="count")
+            want = chain(x, ids, wts, pen, st, "channel")
+            assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (T, hot, "count")
+            assert int(ws.err.item()) == 0, (T, hot)
+        # A compiled variant's eager calls do not barrier the group (the first-launch key holds no tensor: it once
+        # held the per-call boundary outputs, a host barrier on every call and a reference kept to each).
+        calls = []
+        real = dist.barrier
+        dist.barrier = lambda *a, **k: calls.append(1) or real(*a, **k)
+        before = len(tb._barriered)
+        try:
+            for seed in range(5):
+                x, ids, wts, pen = _inputs(24, 50 + seed)
+                fused(x, ids, wts, pen, stream(24, 50 + seed), "channel")
+        finally:
+            dist.barrier = real
+        assert not calls and len(tb._barriered) == before, (len(calls), len(tb._barriered), before)
+        # Graphs replayed with new inputs and one rank late each time.
+        for T, order in ((32, None), (64, None), (24, "count"), (64, "count")):
+            sx, sids, swts, spen = _inputs(T, 1)
+            sst = stream(T, 1)
+            sout = torch.empty(T, HO, dtype=torch.bfloat16, device="cuda")
+            snew = torch.empty(T, HO, dtype=torch.float32, device="cuda")
+            fused(sx, sids, swts, spen, sst, "channel", out=sout, new=snew, unit_order=order)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused(sx, sids, swts, spen, sst, "channel", out=sout, new=snew, unit_order=order)
+            for seed in range(20):
+                new = _inputs(T, 100 + seed, hot=seed % 2 == 1)
+                for dst, src in zip((sx, sids, swts, spen), new):
+                    dst.copy_(src)
+                sst.copy_(stream(T, 100 + seed))
+                if rank == seed % world:
+                    torch.cuda._sleep(2_000_000)
+                graph.replay()
+                got = (sout.clone(), snew.clone())
+                want = chain(*new, sst, "channel")
+                assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), (T, order, seed)
+            assert int(ws.err.item()) == 0
+            del graph
+        # A dropped signal and invalid ids with the tail: as without it, and reset() refills the sentinel buffers.
+        st4 = stream(4, 9)
+        out4 = torch.empty(4, HO, dtype=torch.bfloat16, device="cuda")
+        new4 = torch.empty(4, HO, dtype=torch.float32, device="cuda")
+        bnd4 = tb.TpBoundary(unpool, st4, post_w, pre_w, *gates["scalar"], 1e-8, 1e-5, True, False, out4, new4)
+        _fault_checks(ws, weights, lambda *a: fused(*a, st4, "scalar"), lambda *a: chain(*a, st4, "scalar"),
+                      marks=(out4.view(torch.int16), new4.view(torch.int32)), boundary=bnd4, mids_quant="flydsl",
+                      accumulate="fp32")
+        for T in (24, 64):
+            x, ids, wts, pen = _inputs(T, 5)
+            st = stream(T, 5)
+            got = fused(x, ids, wts, pen, st, "scalar")
+            want = chain(x, ids, wts, pen, st, "scalar")
+            assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1]), T
+        assert int(ws.err.item()) == 0
+        ws.close()
+        ar.close()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(_gpus() < 8, reason="Requires 8 gfx950 GPUs")
+def test_boundary_matches_chain():
+    # The boundary tail holds an unpooler tile of 64 x C in registers: C = 512 (H = 4096 over 8 ranks) only.
+    _spawn(_boundary_worker, 8)
+
+
+def _boundary_stress_worker(rank, world, port, replays):
+    import random
+
+    import torch.distributed as dist
+
+    from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4 import gfx950 as tb
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank),
+                            timeout=timedelta(minutes=10))
+    HO, LAYERS = 8192, 8
+    try:
+        weights = _rank_weights(rank, world)
+        cols = H // world
+        ws = tb.TpExpertsWorkspace(H, cols, boundary_cols=HO)
+        g = torch.Generator(device="cuda").manual_seed(500 + rank)
+        unpool = (torch.randn(HO, cols, generator=g, device="cuda") * 0.03).to(torch.bfloat16)
+        g = torch.Generator(device="cuda").manual_seed(900)
+        post_w = (torch.randn(HO, generator=g, device="cuda") * 0.1 + 1).to(torch.bfloat16)
+        pre_w = (torch.randn(HO, generator=g, device="cuda") * 0.1 + 1).to(torch.bfloat16)
+        alpha = torch.rand(HO, generator=g, device="cuda") * 0.5 + 0.7
+        beta = torch.rand(HO, generator=g, device="cuda") * 0.5 + 0.9
+
+        def layers(inputs, st, kw, sync=False):
+            # Layers back to back on one workspace, each block's new stream the next one's stream (as in a decoder).
+            outs = []
+            for x, ids, wts, pen in inputs:
+                bnd = tb.TpBoundary(unpool, st, post_w, pre_w, alpha, beta, 1e-8, 1e-5, True, False)
+                out, st = tb.tpmoe_mxfp4(x, ids, wts, *weights, ws, norm_weight=pen, eps=EPS, boundary=bnd,
+                                         mids_quant="flydsl", accumulate="fp32", **kw)
+                if sync:
+                    torch.cuda.synchronize()
+                outs += [out, st]
+            return outs
+
+        # Each graph replays one of three input sets (each layer's rows and the first layer's stream), copied into its
+        # inputs before the replay, so a word or pair read from an earlier call of the same layer gives a wrong row.
+        dist.barrier()
+        sets = []
+        for T in (24, 64):
+            for s in range(2):
+                variants = []
+                for v in range(3):
+                    inputs = [_inputs(T, 200 + 10 * s + 100 * v + i, hot=i % 2 == 1) for i in range(LAYERS)]
+                    st = torch.randn(T, HO, generator=torch.Generator(device="cuda").manual_seed(7000 + s + 10 * v),
+                                     device="cuda") * 3
+                    variants.append((inputs, st))
+                # The second set of each width as SGLang calls it: count order and a 60 s bound.
+                kw = dict(unit_order="count", timeout_s=60) if s else {}
+                sets.append((variants, kw))
+        cases = []
+        for variants, kw in sets:
+            wants = [[o.clone() for o in layers(inputs, st, kw, sync=True)] for inputs, st in variants]
+            static = [tuple(t.clone() for t in layer) for layer in variants[0][0]]
+            sst = variants[0][1].clone()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                got = layers(static, sst, kw)
+            cases.append((graph, static, sst, variants, got, wants))
+        torch.cuda.synchronize()
+        assert int(ws.err.item()) == 0
+        dist.barrier()
+        # The replays start just below the int32 wrap of the call counters and cross it (and, at half the replays, the
+        # skip over tag 0 at 2^32).
+        ws.epoch.fill_(2**31 - 200)
+        torch.cuda.synchronize()
+        dist.barrier()
+        # Replays back to back without a host barrier; random ranks start each replay late (a device-side delay),
+        # so ranks are early and late in both directions. Every output row of every layer is compared bitwise.
+        rng = random.Random(4242)
+        bad = torch.zeros((), dtype=torch.int64, device="cuda")
+
+        def bits(t):
+            return t.view(torch.int16 if t.dtype == torch.bfloat16 else torch.int32)
+
+        for r in range(replays):
+            if r == replays // 2:
+                torch.cuda.synchronize()
+                dist.barrier()
+                ws.epoch.fill_(-200)
+                torch.cuda.synchronize()
+                dist.barrier()
+            graph, static, sst, variants, got, wants = cases[rng.randrange(len(cases))]
+            v = rng.randrange(len(variants))
+            for dst, src in zip(static, variants[v][0]):
+                for d, s_ in zip(dst, src):
+                    d.copy_(s_)
+            sst.copy_(variants[v][1])
+            delays = [rng.randrange(200_000) if rng.random() < 0.3 else 0 for _ in range(world)]
+            if delays[rank]:
+                torch.cuda._sleep(delays[rank])
+            graph.replay()
+            for a, b in zip(got, wants[v]):
+                bad += (bits(a) != bits(b)).any(1).sum()
+        torch.cuda.synchronize()
+        assert int(bad.item()) == 0, f"{int(bad.item())} wrong rows in {replays * LAYERS} calls on rank {rank}"
+        assert int(ws.err.item()) == 0
+        del cases
+        ws.close()
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(_gpus() < 8, reason="Requires 8 gfx950 GPUs")
+def test_boundary_replay_stress():
+    # A rare cross-CTA race shows up only over many calls: 104,000 block calls in graph replays with inputs that change
+    # from replay to replay, across the int32 wrap of the call counters and the skip over tag 0 (a poll that returned
+    # words read before they carried the call's tag gave about one wrong row per 6,000 calls).
+    _spawn(_boundary_stress_worker, 8, 13000)
+
+
+@pytest.mark.skipif(_gpus() < 1, reason="Requires a gfx950 GPU")
+def test_boundary_validates():
+    from triton.tlx.ops import UnsupportedBackward
+    from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4 import gfx950 as tb
+
+    HO = 8192
+
+    class _Ws:
+        world, rank, K, C, closed, boundary_cols = 8, 0, H, H // 8, False, HO
+        mid_ptrs = torch.zeros(8, dtype=torch.int64, device="cuda")
+        epoch = torch.zeros(1024, dtype=torch.int32, device="cuda")
+        device = torch.device("cuda", 0)
+
+    T = 24
+    x, ids, wts, pen = _inputs(T, 0)
+    w13 = torch.zeros(32, 2 * H // 8, H // 2, dtype=torch.uint8, device="cuda")
+    s13 = torch.zeros(32, H // 512, 2 * H // 8, 16, dtype=torch.uint8, device="cuda")
+    w2 = torch.zeros(32, H // 8, H // 2, dtype=torch.uint8, device="cuda")
+    s2 = torch.zeros(32, H // 512, H // 8, 16, dtype=torch.uint8, device="cuda")
+    args = (x, ids % 32, wts, w13, s13, w2, s2, _Ws())
+    unp = torch.zeros(HO, H // 8, dtype=torch.bfloat16, device="cuda")
+    st = torch.zeros(T, HO, device="cuda")
+    wv = torch.ones(HO, dtype=torch.bfloat16, device="cuda")
+    g = torch.ones(HO, device="cuda")
+    good = dict(unpool_weight=unp, stream=st, post_weight=wv, pre_weight=wv, alpha=g, beta=g, post_eps=1e-6,
+                pre_eps=1e-6)
+    for kw, more in ((dict(unpool_weight=unp[:4096]), {}), (dict(stream=st.to(torch.bfloat16)), {}),
+                     (dict(stream=st[:, ::2]), {}), (dict(alpha=g[:HO - 1]), {}), (dict(beta=None), {}),
+                     (dict(alpha=g.double()), {}), (dict(post_weight=wv[:100]), {}),
+                     (dict(out=torch.empty(T, HO, device="cuda")), {}), (dict(stream=st.t().contiguous().t()), {})):
+        with pytest.raises(InvalidInput):
+            tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**dict(good, **kw)), **more)
+    # Views that start off a 16-byte boundary, as for the block's own tensors.
+    for kw in (dict(stream=torch.zeros(T * HO + 1, device="cuda")[1:].view(T, HO)),
+               dict(out=torch.zeros(T * HO + 1, dtype=torch.bfloat16, device="cuda")[1:].view(T, HO)),
+               dict(new_stream=torch.zeros(T * HO + 1, device="cuda")[1:].view(T, HO))):
+        with pytest.raises(InvalidInput, match="aligned"):
+            tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**dict(good, **kw)))
+    # The tail's CTAs after the units: T finalize, HO / 64 unpooler tiles, HO / 64 / W reduction units per 16 rows.
+    with pytest.raises(InvalidInput, match="rows need more"):
+        tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**good), grid=T + HO // 64 + HO // 64 // 8 * 2 - 1)
+    with pytest.raises(InvalidInput):
+        tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**good), unit_order="fast")
+    # Only the boundary widths the tests cover bitwise, in the workspace and in the call.
+    with pytest.raises(InvalidInput, match="boundary_cols"):
+        tb.TpExpertsWorkspace(H, H // 8, boundary_cols=4096)
+    with pytest.raises(UnsupportedBackward):
+        out = torch.empty(T, HO, dtype=torch.bfloat16, device="cuda", requires_grad=True)
+        tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**dict(good, out=out)))
+    _Ws.boundary_cols = 4096
+    small = dict(good, unpool_weight=unp[:4096], stream=st[:, :4096], post_weight=wv[:4096], pre_weight=wv[:4096],
+                 alpha=g[:4096], beta=g[:4096])
+    with pytest.raises(InvalidInput, match="HO in"):
+        tb.tpmoe_mxfp4(*args, boundary=tb.TpBoundary(**small))
 
 
 @triton.jit

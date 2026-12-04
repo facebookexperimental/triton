@@ -6,32 +6,44 @@ routing, and returns this rank's ``C`` finalized columns. All CTAs are resident 
 VGPRs each above T = 2, one per CU with up to 512 registers at T <= 2):
 
 1. every CTA builds the routing tables in LDS from ``topk_ids`` (the slots sorted by expert, each expert's range, the
-   active experts in ascending order), and issues the weights of its first work unit;
+   order of the experts' units), and issues the weights of its first work unit;
 2. CTAs ``0 .. 8 T - 1`` quantize one 512-value chunk of ``x`` each to MXFP4 (``moe_mxfp._mxfp4_quant``);
 3. the expert work is cut into units of 64 weight rows x K: a stage-1 unit (expert, 32 gate + 32 up rows) makes 32
    MXFP4 mid columns of the expert's rows (by the ``mids_quant`` rule) and pushes them to every rank; a stage-2 unit
-   (expert, 64 output columns) reads the expert's gathered mids and writes BF16 slot rows. Units are dealt
-   round-robin over the CTAs, stage 1 first. A CTA issues unit ``i + 1``'s K-step ``s`` right after unit ``i``'s
-   K-step ``s`` is consumed, across the stage-1 / stage-2 boundary; the CU's other CTA computes while one waits;
+   (expert, 64 output columns) reads the expert's gathered mids and writes BF16 slot rows. A unit covers up to
+   ``ROW_CAP`` of its expert's rows in 16-row blocks that all use the unit's weights from registers; an expert with
+   more rows gets a second set of units for the rest. Units are dealt round-robin over the CTAs, stage 1 first, and
+   within a stage the experts with more than 16 rows first (their units take longest). A CTA issues unit ``i + 1``'s
+   K-step ``s`` right after unit ``i``'s K-step ``s`` is consumed, across the stage-1 / stage-2 boundary; the CU's
+   other CTA computes while one waits;
 4. token ``t`` is finalized by one CTA with ``moe_finalize_sharded``'s math and summation order (its row and word
    layouts), so the result is bit-identical to it: the per-slot partial sums of squares over the rank's columns are
    exchanged with the other ranks, then the slots are normalized and summed in slot order.
 
-Every handoff is a 64-bit word holding a 32-bit payload over the call's tag, so a consumer polls the data itself and
-no fence or flag round trip is needed: the quantized rows (local), the mids (every rank's receive buffer, two halves
-by call parity), the slot rows (local) and the sums of squares (two halves). A quantized or gathered row is 128
+With ``boundary=`` the same launch also runs the FFN boundary that follows the block in the decoder layer (TP8,
+``C`` = 512): CTAs after the finalize CTAs compute the K-sharded unpooler partials of 64-column tiles from the finalized
+rows and push them to each tile's owner rank, other CTAs sum the 8 partials of an owned tile in rank order (as
+``all_reduce``) and push the reduced tile to every rank, and each finalize CTA then runs ``norm_residual_norm`` on its
+token's reduced row, with the same results as those three ops. These two exchanges move plain BF16 pairs into
+receive buffers filled with a sentinel (0xFFFF in every BF16; a NaN of that pattern is sent as 0x7FFF, as aiter's
+Lamport all-reduce does); the receiver polls the data and writes the sentinel back once it has read it.
+
+Every other handoff is a 64-bit word holding a 32-bit payload over the call's tag, so a consumer polls the data itself
+and no fence or flag round trip is needed: the quantized rows (local), the mids (every rank's receive buffer, two
+halves by call parity), the slot rows (local) and the sums of squares (two halves). A quantized or gathered row is 128
 groups of 5 words (four words of FP4 values and the group's E8M0 scale), so a stage-1 unit sends a row's group to a
-rank in one store. All of these buffers are uncached, so CTAs on different XCDs see each other's stores. The tag is
-the call count, kept per CTA on the device (skipping 0, the tag of a cleared word), so CUDA graph replays need no host
+rank in one store. All of these buffers are uncached, so CTAs on different XCDs see each other's stores. The tag is the
+call count, kept per CTA on the device (skipping 0, the tag of a cleared word), so CUDA graph replays need no host
 state.
 
 Every wait is bounded by a poll count and by ``timeout_s`` of the real-time counter. A CTA whose wait gives up skips its
-later waits and stores no more words, so the CTAs that wait for them give up too instead of taking words built from
-stale inputs; at its end it sets the error word of every rank (``workspace.err``, uncached) and, with ``trap`` (the
+later waits and stores no more words or pairs, so the CTAs that wait for them give up too instead of taking data built
+from stale inputs; at its end it sets the error word of every rank (``workspace.err``, uncached) and, with ``trap`` (the
 default), traps, so a stalled peer aborts the processes. Every 64th poll also checks the error word. A CTA whose wait
-gave up does not write its output row either, and a call that starts with the error word set skips every wait and
-store (no output; it traps at its end), until ``workspace.reset()`` (collective) clears the buffers, so words that a
-late peer stores after a timeout cannot reach a later call. Routing ids outside ``[0, E)`` set the error word to 2
+gave up does not write its output rows either, and a call that starts with the error word set skips every wait and
+store (no output; it traps at its end), until ``workspace.reset()`` (collective) clears the buffers and refills the
+sentinels, so data that a late peer stores after a timeout cannot reach a later call. Routing ids outside ``[0, E)``,
+or more rows of one expert than the units cover (only possible with repeated ids in a token), set the error word to 2
 (and trap) instead of hanging. As every CTA waits for others, another kernel that holds CUs at the same time (on
 another stream, an RCCL collective say) can keep CTAs of the launch from starting until the waits time out.
 """
@@ -41,6 +53,7 @@ from __future__ import annotations
 import ctypes
 import math
 import re
+from typing import NamedTuple
 
 import torch
 import triton
@@ -59,6 +72,10 @@ MAX_TOKENS = 64
 MAX_TOPK = 8
 MAX_SLOTS = MAX_TOKENS * MAX_TOPK
 UNIT_ROWS = 64
+# At most this many of an expert's rows per unit (each 16-row block reuses the unit's weights from registers); the
+# rows above it form a second set of units dealt after the first, so no CTA computes more than ROW_CAP rows per unit.
+ROW_CAP = 32
+_ROW_CAP_C = tl.constexpr(ROW_CAP)
 _WORD_TOPK = 16  # word slots per token of the sum-of-squares exchange (as ``moe_finalize_sharded``)
 # The kernels' copies: a jitted function may read only constexpr globals (fbcode's Triton allows others).
 _MAX_TOKENS_C = tl.constexpr(MAX_TOKENS)
@@ -70,8 +87,16 @@ _WORD_TOPK_C = tl.constexpr(_WORD_TOPK)
 CPC1_MAX_TOKENS = 2
 _NW_C = tl.constexpr(4)  # warps per CTA
 A_AHEAD_CPC1 = 2
+# Contiguous columns a lane in the finalized row's stores (``_out_layout``, C < 2048): 2 (C = 512) spreads the row
+# over the four waves, one 4-byte store per lane.
+OUT_VEC = 2
 # Rules for quantizing the stage-1 intermediate ``silu(gate) * up`` to MXFP4 (``mids_quant``).
 MIDS_QUANT = ("aiter", "flydsl")
+# Orders of the experts' units within a stage (``unit_order``): None = the experts with more than 16 rows first, then
+# by id; "count" = by descending row count of the call (ties by id), so the busiest experts' units go first.
+UNIT_ORDER = (None, "count")
+# Widths of the FFN boundary (``boundary=``) that the tail's row layouts and its tests cover.
+BOUNDARY_COLS = (8192, )
 
 
 @triton.jit
@@ -80,25 +105,67 @@ def _or(a, b):
 
 
 @triton.jit
-def _routing(ids, tab, E: tl.constexpr, S_PAD: tl.constexpr):
+def _routing(ids, tab, E: tl.constexpr, S_PAD: tl.constexpr, ORDER: tl.constexpr = False, COUNT: tl.constexpr = False):
     """Routing tables in LDS (one int32 buffer ``tab``): the slots sorted by (expert, slot) at [0, S_PAD), each
-    active expert's first and past-the-end sorted position at [S_PAD + e] and [S_PAD + 2 E + e], and the active
-    experts in ascending order at [S_PAD + 4 E + j]. Returns the number of active experts."""
+    active expert's first and past-the-end sorted position at [S_PAD + e] and [S_PAD + 2 E + e], and the order of the
+    experts' unit sets at [S_PAD + 4 E + j]: the active experts in ascending order, or with ``ORDER`` the experts with
+    more than 16 slots (more than one 16-row block per unit), then those with more than ``ROW_CAP`` (their rows
+    ``ROW_CAP`` ..), then the others, each in ascending order. With ``COUNT`` (needs ``ORDER`` and E a power of two)
+    the experts are sorted by descending row count (ties by ascending id) instead of ascending id, in the tables too;
+    the groups stay the same. Returns the number of active experts, the sizes of the first two groups (0 without
+    ``ORDER``), and 1 if an expert has more rows than its units cover (2 ``ROW_CAP`` with ``ORDER``, else ``ROW_CAP``;
+    distinct ids per token never exceed it). The ids are in ``[0, E]``, E marking padding, as ``_bad_ids`` leaves
+    them."""
     s = tl.arange(0, S_PAD)
-    keys = tl.sort(ids * S_PAD + s)
-    e_s = keys // S_PAD
+    if COUNT:
+        valid = (ids >= 0) & (ids < E)
+        cnt = tl.gather(tl.histogram(ids, E, mask=valid), tl.where(valid, ids, 0), 0)
+        # (S_PAD - count, expert): at most S_PAD * E - 1 for a valid slot, S_PAD * E for padding.
+        keys = tl.sort(tl.where(valid, (S_PAD - cnt) * E + ids, S_PAD * E) * S_PAD + s)
+        kh = keys // S_PAD
+        e_s = tl.where(kh < S_PAD * E, kh % E, E)
+    else:
+        keys = tl.sort(ids * S_PAD + s)
+        e_s = keys // S_PAD
     prev = tl.gather(e_s, tl.maximum(s - 1, 0), 0)
     nxt = tl.gather(e_s, tl.minimum(s + 1, S_PAD - 1), 0)
     first = (e_s < E) & ((s == 0) | (prev != e_s))
     last = (e_s < E) & ((s == S_PAD - 1) | (nxt != e_s))
-    rank = tl.cumsum(first.to(tl.int32), 0) - 1
+    CAP: tl.constexpr = 2 * _ROW_CAP_C if ORDER else _ROW_CAP_C
+    over = 0
+    if S_PAD > CAP:
+        over = tl.max(
+            (first & (tl.gather(e_s, tl.minimum(s + CAP, S_PAD - 1), 0) == e_s) & (s + CAP < S_PAD)).to(tl.int32), 0)
     # Entries that are not written go to the unused slot E of each table.
     tlx.local_scatter(tab, keys % S_PAD, s, 0)
     tlx.local_scatter(tab, s, S_PAD + tl.where(first, e_s, E), 0)
     tlx.local_scatter(tab, s + 1, S_PAD + 2 * E + tl.where(last, e_s, E), 0)
-    tlx.local_scatter(tab, e_s, S_PAD + 4 * E + tl.where(first, rank, E), 0)
-    tlx.workgroup_barrier()
-    return tl.sum(first.to(tl.int32), 0)
+    if ORDER:
+        # An expert's slots are contiguous in sorted order: it has more than n slots iff slot s + n is still its own.
+        lng = first & (tl.gather(e_s, tl.minimum(s + 16, S_PAD - 1), 0) == e_s) & (s + 16 < S_PAD)
+        hot = first & (tl.gather(e_s, tl.minimum(s + _ROW_CAP_C, S_PAD - 1), 0) == e_s) & (s + _ROW_CAP_C < S_PAD)
+        # The three counts in one scan and one sum (10 bits each: at most S_PAD <= 512).
+        packed = first.to(tl.int32) | (lng.to(tl.int32) << 10) | (hot.to(tl.int32) << 20)
+        ranks = tl.cumsum(packed, 0) - packed
+        tot = tl.sum(packed, 0)
+        n_act = tot & 1023
+        n_long = (tot >> 10) & 1023
+        n_hot = tot >> 20
+        r_all = ranks & 1023
+        r_lng = (ranks >> 10) & 1023
+        pos = tl.where(lng, r_lng, n_long + n_hot + r_all - r_lng)
+        dump = S_PAD + 6 * E - 1
+        tlx.local_scatter(tab, e_s, tl.where(first, S_PAD + 4 * E + pos, dump), 0)
+        tlx.local_scatter(tab, e_s, tl.where(hot, S_PAD + 4 * E + n_long + (ranks >> 20), dump), 0)
+        tlx.workgroup_barrier()
+    else:
+        rank = tl.cumsum(first.to(tl.int32), 0) - 1
+        tlx.local_scatter(tab, e_s, S_PAD + 4 * E + tl.where(first, rank, E), 0)
+        tlx.workgroup_barrier()
+        n_act = tl.sum(first.to(tl.int32), 0)
+        n_long = 0
+        n_hot = 0
+    return n_act, n_long, n_hot, over
 
 
 @triton.jit
@@ -108,15 +175,21 @@ def _lds1(tab, idx):
 
 
 @triton.jit
-def _decode(u, n_act, tab, E: tl.constexpr, NT1: tl.constexpr, NT2: tl.constexpr, S_PAD: tl.constexpr):
-    """Unit u -> (stage 0/1, expert, column tile)."""
-    u1 = n_act * NT1
+def _decode(u, n_act, n_long, n_hot, tab, E: tl.constexpr, NT1: tl.constexpr, NT2: tl.constexpr, S_PAD: tl.constexpr,
+            ORDER: tl.constexpr):
+    """Unit u -> (stage 0/1, expert, column tile, first row). Per stage, the experts' unit sets in ``_routing``'s
+    order."""
+    u1 = (n_act + n_hot) * NT1
     st = (u >= u1).to(tl.int32)
     v = tl.where(st == 0, u, u - u1)
     nt = tl.where(st == 0, NT1, NT2)
-    j = tl.minimum(v // nt, E - 1)
+    j = tl.minimum(v // nt, n_act + n_hot - 1)
     e = _lds1(tab, S_PAD + 4 * E + j)
-    return st, tlx.assume_uniform(e), v % nt
+    if ORDER:
+        rb = tl.where((j >= n_long) & (j < n_long + n_hot), _ROW_CAP_C, 0)
+    else:
+        rb = 0
+    return st, tlx.assume_uniform(e), v % nt, rb
 
 
 @triton.jit
@@ -179,14 +252,36 @@ def _pos_group(q):
 
 
 @triton.jit
-def _fin_row(ybuf, kk: tl.constexpr, nw, HAS_NORM_W: tl.constexpr, C: tl.constexpr):
-    """Slot row ``kk`` of the token (BF16 bits in LDS), times the norm weight, in FP32, in the finalize's row
-    layout."""
-    bits = tlx.local_load(tlx.local_slice(ybuf, [kk * C], [C]), layout=row_layout(C))
+def _fin_row(ybuf, kk: tl.constexpr, nw, HAS_NORM_W: tl.constexpr, C: tl.constexpr, L: tl.constexpr):
+    """Slot row ``kk`` of the token (BF16 bits in LDS), times the norm weight (in layout ``L``), in FP32, in layout
+    ``L``."""
+    bits = tlx.local_load(tlx.local_slice(ybuf, [kk * C], [C]), layout=L)
     x = bits.to(tl.bfloat16, bitcast=True).to(tl.float32)
     if HAS_NORM_W:
         x = (x * nw).to(tl.bfloat16).to(tl.float32)
     return x
+
+
+@triton.constexpr_function
+def _out_layout(C, VEC):
+    """A [C] finalized row of a 4-wave program: VEC contiguous columns a lane (one vector store per row and lane), the
+    lanes then the waves over the next columns, registers over the rest. The finalized row is elementwise in the slot
+    rows, so its layout does not change its bits; only the sums of squares need ``row_layout``. VEC = 0 keeps
+    ``row_layout(C)`` (for C >= 2048, where the final loop applies the norm weight read in that layout)."""
+    if VEC == 0:
+        return row_layout(C)
+    assert C >= 64 * VEC
+    span = 64 * VEC
+    warps = []
+    for _ in range(2):
+        warps.append(span if span < C else 0)
+        span = span * 2 if span < C else span
+    regs = [1 << i for i in range(VEC.bit_length() - 1)]
+    while span < C:
+        regs.append(span)
+        span *= 2
+    return tlx.layout(shape=(tuple([2] * 8), tuple([2] * len(regs))),
+                      stride=(tuple([VEC << i for i in range(6)] + warps), tuple(regs)))
 
 
 @triton.constexpr_function
@@ -286,6 +381,12 @@ def _unit_mma(Bt, BS, a_data, a_sc, nwb, nsb, nps, has_n, b_off, bsp_off, K: tl.
             if ISSUE:
                 NB += tl.tuple([tlx.buffer_load(nwb + s * 2048, b_off, mask=has_n, cache=".cg", contiguity=16)])
             acc = tl.dot_scaled(a, a_pair[s % 2], "e2m1", Bt[s], b_pair[s % 2], "e2m1", acc)
+            if ISSUE:
+                # Step s's two MFMAs, then the next unit's step-s loads (two weight dwordx4 and, every other step, the
+                # scale loads). Left free, the scheduler can sink the loads past half of the MFMAs, which delays the
+                # next unit's weights.
+                tlx.amd_sched_group_barrier(0x8, 2, 0)
+                tlx.amd_sched_group_barrier(0x20, 4 if s % 2 == 0 else 2, 0)
     else:
         ASC = tl.tuple([])
         A = tl.tuple([])
@@ -474,6 +575,365 @@ def _epilogue(st, acc, ids, e, nn, base, MID_PTRS, YS, tag, half, rank, drop, eb
                  mask=valid[:, None] & (drop == 0))
 
 
+# ---- The FFN-boundary tail: unpooler partial, two-shot reduction over the ranks, boundary norms ----
+
+
+@triton.jit
+def _pairs(x, R: tl.constexpr, N: tl.constexpr):
+    """BF16 [R, N] -> int32 [R, N / 2] (column 2 j in the low half, 2 j + 1 in the high half)."""
+    a, b = tl.split(tl.reshape(x, (R, N // 2, 2)))
+    return (a.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (b.to(tl.int16, bitcast=True).to(tl.int32) << 16)
+
+
+@triton.jit
+def _unpairs32(p, SHAPE: tl.constexpr):
+    """BF16 pairs (int32) -> BF16 of shape ``SHAPE`` (the pairs' shape, last dimension doubled; inverse of
+    ``_pairs``)."""
+    return tl.reshape(tl.join((p & 0xFFFF).to(tl.int16), ((p >> 16) & 0xFFFF).to(tl.int16)),
+                      SHAPE).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _stores_done(x):
+    """Wait until this thread's memory operations have completed (``s_waitcnt vmcnt(0)``). ``tl.debug_barrier()``
+    alone does not wait for them on gfx950, so a flag stored after the barrier could become visible before the other
+    threads' data stores."""
+    return tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=v,0,~{memory}", [x], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _nap(n):
+    """A short sleep; its memory clobber keeps the rereads after it inside the polling loop."""
+    return tl.inline_asm_elementwise("s_sleep 1", "=v,0,~{memory}", [n], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _probe(base, poffs, tag, failed, ERR, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr):
+    """Wait until a few probe words carry ``tag`` (light polling traffic while the data is far from ready). Every
+    reread is a branch-free uncached load (a volatile load waits for each element in turn). Bounded and returns the
+    failed flag as ``_respin``; the probe words are few, so the state is reduced over the program's warps."""
+    w = tlx.buffer_load(base, poffs, cache=".cv")
+    n = 0
+    late = failed * 2
+    st = 1
+    t0 = tl.to_tensor(0).to(tl.int64)
+    while (st == 1) & (n < MAX_SPINS):
+        st = comm.program_max(tl.max((w.to(tl.int32) != tag).to(tl.int32) | late), _NW_C)
+        if st == 1:
+            n = _nap(n)
+            w = tlx.buffer_load(base, poffs, cache=".cv")
+            n += 1
+            late, t0 = comm.poll_late(t0, n, ERR, TIMEOUT, _NW_C)
+    return failed | (st != 0).to(tl.int32)
+
+
+@triton.jit
+def _no_sentinel(p):
+    """1 where neither BF16 of a pair is the receive buffers' sentinel 0xFFFF."""
+    return (((p & 0xFFFF) != 0xFFFF) & (((p >> 16) & 0xFFFF) != 0xFFFF)).to(tl.int32)
+
+
+@triton.jit
+def _probe_sentinel(base, poffs, failed, ERR, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr):
+    """Wait until a few probe pairs of a sentinel-filled buffer hold data. Bounded and returns the failed flag as
+    ``_respin``; the state is reduced over the program's warps, as in ``_probe``."""
+    w = tlx.buffer_load(base, poffs, cache=".cv")
+    n = 0
+    late = failed * 2
+    st = 1
+    t0 = tl.to_tensor(0).to(tl.int64)
+    while (st == 1) & (n < MAX_SPINS):
+        st = comm.program_max(tl.max((1 - _no_sentinel(w)) | late), _NW_C)
+        if st == 1:
+            n = _nap(n)
+            w = tlx.buffer_load(base, poffs, cache=".cv")
+            n += 1
+            late, t0 = comm.poll_late(t0, n, ERR, TIMEOUT, _NW_C)
+    return failed | (st != 0).to(tl.int32)
+
+
+@triton.jit
+def _spin_sentinel(w, base, offs, failed, ERR, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr, VEC: tl.constexpr = 2):
+    """Reread pairs of a sentinel-filled buffer (read once into ``w``; ``base`` wave-uniform) with one branch-free
+    uncached load each time until none holds the sentinel. Bounded and returns the failed flag as ``_respin``; as
+    there, ``w`` stays the loop's only consumer."""
+    n = 0
+    late = failed * 2
+    st = 1
+    t0 = tl.to_tensor(0).to(tl.int64)
+    while (st == 1) & (n < MAX_SPINS):
+        st = tl.max((1 - _no_sentinel(w)) | late)
+        if st == 1:
+            n = _nap(n)
+            w = tlx.buffer_load(base, offs, cache=".cv", contiguity=VEC)
+            n += 1
+            late, t0 = comm.poll_late(t0, n, ERR, TIMEOUT, _NW_C)
+    return w, failed | (st != 0).to(tl.int32)
+
+
+@triton.constexpr_function
+def _unp_mma_layout():
+    """``unpool``'s BF16 16x16x32 MFMA layout (as the standalone [16, C] x [C, 64] dot picks it)."""
+    return tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[1, 4])
+
+
+@triton.constexpr_function
+def _bnd_half_layout(H):
+    """Half ``h`` of a boundary row as [4, H / 8]: element (w, a) is ``norm_residual_norm``'s 8-wave row element of
+    wave ``w + 4 h``, lane ``a / 8 % 64``, registers ``a % 8`` and ``a / 512``, so every thread holds the same elements
+    in the same register order as the 8-wave kernel."""
+    regs = [1, 2, 4] + [512 << i for i in range((H // 4096).bit_length() - 1)]
+    return tlx.layout(shape=(tuple([2] * 8), tuple([2] * len(regs))),
+                      stride=((8, 16, 32, 64, 128, 256, H // 8, H // 4), tuple(regs)))
+
+
+@triton.constexpr_function
+def _bnd_word_half_layout(H):
+    """The BF16-pair words of ``_bnd_half_layout``: [4, H / 16], four words (eight elements) per lane."""
+    regs = [1, 2] + [256 << i for i in range((H // 4096).bit_length() - 1)]
+    return tlx.layout(shape=(tuple([2] * 8), tuple([2] * len(regs))),
+                      stride=((4, 8, 16, 32, 64, 128, H // 16, H // 8), tuple(regs)))
+
+
+@triton.jit
+def _bnd_offsets(H: tl.constexpr, h: tl.constexpr, WORDS: tl.constexpr):
+    """Row offsets of half h in ``_bnd_half_layout`` (elements) or ``_bnd_word_half_layout`` (words)."""
+    if WORDS:
+        w = tl.arange(0, 4)[:, None]
+        a = tl.arange(0, H // 16)[None, :]
+        o = (a % 256) + 256 * (w + 4 * h) + 2048 * (a // 256)
+        return tlx.require_layout(o, _bnd_word_half_layout(H), pin=True)
+    else:
+        w = tl.arange(0, 4)[:, None]
+        a = tl.arange(0, H // 8)[None, :]
+        o = (a % 512) + 512 * (w + 4 * h) + 4096 * (a // 512)
+        return tlx.require_layout(o, _bnd_half_layout(H), pin=True)
+
+
+@triton.jit
+def _bnd_sum(y0, y1):
+    """The sum of a row held as two ``_bnd_half_layout`` halves, in the order of ``norm_residual_norm``'s 8-wave
+    ``tl.sum``: each wave's sum (in-thread, then the 64-lane reduction), then the 8 wave sums by the count-down
+    shuffle tree (waves w, w + 4 first, then w, w + 2, then w, w + 1)."""
+    p = tl.sum(y0, axis=1) + tl.sum(y1, axis=1)
+    return tl.sum(tl.sum(tl.reshape(p, (2, 2)), axis=0))
+
+
+@triton.jit
+def _bnd_half_load(base, o, layout: tl.constexpr):
+    return tlx.require_layout(tlx.buffer_load(base, o, contiguity=4), layout, pin=True)
+
+
+@triton.constexpr_function
+def _xs_rows_layout(C):
+    """[16, C] finalized rows (C >= 512): eight consecutive columns per lane, the waves over rows, each element held
+    once (the dot operand layout would replicate the block in every wave)."""
+    regs = [1, 2, 4] + [512 << i for i in range((C // 512).bit_length() - 1)] + [4 * C, 8 * C]
+    return tlx.layout(shape=(tuple([2] * 8), tuple([2] * len(regs))),
+                      stride=((8, 16, 32, 64, 128, 256, C, 2 * C), tuple(regs)))
+
+
+@triton.constexpr_function
+def _rs_word_layout(W):
+    """Partial-tile words [W, 512] (16 rows x 32 words from each source): two consecutive words per lane and the W
+    sources in registers, so the unpaired [W, 1024] is ``all_reduce``'s lane layout (VEC 4, NW 4)."""
+    regs = [1] + [512 << i for i in range(W.bit_length() - 1)]
+    return tlx.layout(shape=(tuple([2] * 8), tuple([2] * len(regs))),
+                      stride=((2, 4, 8, 16, 32, 64, 128, 256), tuple(regs)))
+
+
+@triton.jit
+def _sentinel_free(x):
+    """BF16 -> BF16 with the receive buffers' sentinel 0xFFFF (a NaN) replaced by the NaN 0x7FFF, as aiter's
+    Lamport all-reduce sends it."""
+    b = x.to(tl.int16, bitcast=True)
+    return tl.where(b == -1, 0x7FFF, b).to(tl.int16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _tail_unpool(q, XS, UNP_W, RS_PTRS, YS, y_last, T, rank, tag, par, failed, ERR, C: tl.constexpr, HO: tl.constexpr,
+                 W: tl.constexpr, M_PAD: tl.constexpr, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr):
+    """Unpooler tile q (64 output columns): the partial [T, 64] of this rank's finalized columns (``XS``) times its
+    K slice of the unpooler, as the standalone K-sharded unpooler rounds it, pushed as BF16 pairs into the tile
+    owner's sentinel-filled receive buffer."""
+    mma: tl.constexpr = _unp_mma_layout()
+    b_op: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    a_op: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    boff = tlx.require_layout((q * 64 + tl.arange(0, 64))[None, :] * C + tl.arange(0, C)[:, None], b_op, pin=True)
+    # The weights wait for the last unit's slot row: issued earlier they take memory bandwidth from the last expert
+    # units, and they still land before the finalized rows do.
+    failed = _probe(YS, y_last + tl.zeros((1, ), tl.int32), tag, failed, ERR, MAX_SPINS, TIMEOUT)
+    # Loaded straight into the MFMA operand layout (eight consecutive K per lane): a coalesced load would go through
+    # a 64 KB LDS layout conversion, above the block's own LDS.
+    wt = tlx.require_layout(tlx.buffer_load(UNP_W, boff, contiguity=8), b_op, pin=True)
+    tlx.amd_sched_barrier(0)
+    QW: tl.constexpr = HO // 64 // W
+    RSH: tl.constexpr = W * QW * _MAX_TOKENS_C * 32
+    owner = q // QW
+    ql = q % QW
+    # Loaded pointers are wave-uniform: without the hint every buffer access on them is a waterfall loop.
+    rs_dst = tlx.assume_uniform(tl.load(RS_PTRS + owner)).to(tl.pointer_type(tl.int32)) + par * RSH
+    NMB: tl.constexpr = M_PAD // 16
+    r0 = 0
+    xr = tl.arange(0, 16)[:, None]
+    xc = tl.arange(0, C)[None, :]
+    j = tl.arange(0, 32)
+    # The finalized rows are plain BF16 behind one tagged flag word per row (written after the row's stores
+    # completed): wait for the flags, read every row block, then compute and push (a read issued after a push would
+    # wait for it). Rows past T read row T - 1 and are dropped at the stores.
+    XSD = XS.to(tl.pointer_type(tl.bfloat16))
+    XSF = XS + _MAX_TOKENS_C * C // 4
+    failed = _probe(XSF, tl.minimum(r0 + tl.arange(0, NMB * 16), T - 1), tag, failed, ERR, MAX_SPINS, TIMEOUT)
+    # Block mb + 1's rows are read before block mb's dot; every push waits until all blocks are computed.
+    XR = tl.tuple([
+        tlx.buffer_load(XSD, tlx.require_layout(tl.minimum(r0 + xr, T - 1) * C + xc, _xs_rows_layout(C), pin=True),
+                        cache=".cv", contiguity=8)
+    ])
+    PW = tl.tuple([])
+    for mb in tl.static_range(NMB):
+        if mb + 1 < NMB:
+            xo = tlx.require_layout(tl.minimum(r0 + (mb + 1) * 16 + xr, T - 1) * C + xc, _xs_rows_layout(C), pin=True)
+            XR += tl.tuple([tlx.buffer_load(XSD, xo, cache=".cv", contiguity=8)])
+        tlx.amd_sched_barrier(0)
+        xs = tlx.require_layout(XR[mb], a_op)
+        p = tl.dot(xs, wt, tlx.zeros((16, 64), tl.float32, layout=mma), out_dtype=tl.float32).to(tl.bfloat16)
+        PW += tl.tuple([_pairs(_sentinel_free(tlx.require_layout(p, _row_layout())), 16, 64)])
+    for mb in tl.static_range(NMB):
+        m = r0 + mb * 16 + tl.arange(0, 16)
+        dst = ((rank * QW + ql) * _MAX_TOKENS_C + m)[:, None] * 32 + j[None, :]
+        tl.store(rs_dst + dst, PW[mb], mask=(m < T)[:, None] & (failed == 0))
+    return failed
+
+
+@triton.jit
+def _tail_reduce(u, RS_PTRS, BR_PTRS, T, rank, par, failed, ERR, HO: tl.constexpr, W: tl.constexpr, M_PAD: tl.constexpr,
+                 MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr):
+    """Reduction unit u = (owned tile, 16-row block) of this rank: the W sources' partials summed in rank order as
+    ``all_reduce`` does, pushed as BF16 pairs into every rank's sentinel-filled row buffer. Runs on a CTA with no
+    other tail role, so no store of its own is in flight when it polls (a load issued after a store waits for that
+    store)."""
+    NMB: tl.constexpr = M_PAD // 16
+    QW: tl.constexpr = HO // 64 // W
+    RSH: tl.constexpr = W * QW * _MAX_TOKENS_C * 32
+    BRH: tl.constexpr = _MAX_TOKENS_C * (HO // 2)
+    ql = u // NMB
+    mb = u % NMB
+    if mb * 16 < T:
+        BRP = tl.tuple([])
+        for r in tl.static_range(W):
+            BRP += tl.tuple([tlx.assume_uniform(tl.load(BR_PTRS + r)).to(tl.pointer_type(tl.int32)) + par * BRH])
+        rs_own = tlx.assume_uniform(tl.load(RS_PTRS + rank)).to(tl.pointer_type(tl.int32)) + par * RSH
+        red_l: tl.constexpr = comm._lane_layout(W, 1024, 4, 4)
+        src = tl.arange(0, W)[:, None]
+        e = tl.arange(0, 512)[None, :]
+        # Rows past T read row T - 1 (every source writes it) and are dropped at the stores.
+        off = ((src * QW + ql) * _MAX_TOKENS_C + tl.minimum(mb * 16 + e // 32, T - 1)) * 32 + e % 32
+        off = tlx.require_layout(off, _rs_word_layout(W), pin=True)
+        # One pair of the last source first (light traffic), then all the pairs until none holds the sentinel; then
+        # the sentinel back for the call after next, which uses this half again.
+        last = (((rank + W - 1) % W * QW + ql) * _MAX_TOKENS_C + tl.minimum(mb * 16 + 15, T - 1)) * 32 + 31
+        failed = _probe_sentinel(rs_own, last + tl.zeros((1, ), tl.int32), failed, ERR, MAX_SPINS, TIMEOUT)
+        pairs, failed = _spin_sentinel(tlx.buffer_load(rs_own, off, cache=".cv", contiguity=2), rs_own, off, failed,
+                                       ERR, MAX_SPINS, TIMEOUT)
+        tlx.buffer_store(tlx.require_layout(off * 0 - 1, _rs_word_layout(W), pin=True), rs_own, off, contiguity=2)
+        vals = tlx.require_layout(_unpairs32(pairs, (W, 1024)), red_l)
+        red = tl.reshape(tl.sum(vals.to(tl.float32), axis=0).to(tl.bfloat16), (16, 64))
+        rp = _pairs(_sentinel_free(tlx.require_layout(red, _row_layout())), 16, 64)
+        m = mb * 16 + tl.arange(0, 16)
+        dstb = m[:, None] * (HO // 2) + (rank * QW + ql) * 32 + tl.arange(0, 32)[None, :]
+        for r in tl.static_range(W):
+            tl.store(BRP[r] + dstb, rp, mask=(m < T)[:, None] & (failed == 0))
+    return failed
+
+
+@triton.jit
+def _tail_boundary(t, BR_PTRS, BSTREAM, BOUT, BNEW, POST_W, PRE_W, ALPHA, BETA, post_eps, pre_eps, rank, par, failed,
+                   ERR, HO: tl.constexpr, POST_INPUT_SCALE: tl.constexpr, HAS_POST_WEIGHT: tl.constexpr,
+                   HAS_PRE_WEIGHT: tl.constexpr, GATE: tl.constexpr, GATE_PER_CHANNEL: tl.constexpr,
+                   PRE_NORM_BF16: tl.constexpr, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr):
+    """``norm_residual_norm`` of token t's reduced unpooler row (polled from ``BR``), bit for bit: the row is held
+    as two halves of the 8-wave kernel's per-thread elements and reduced in its order (``_bnd_sum``)."""
+    L: tl.constexpr = _bnd_half_layout(HO)
+    row = t.to(tl.int64)
+    o0 = _bnd_offsets(HO, 0, False)
+    o1 = _bnd_offsets(HO, 1, False)
+    # The other operands first: loads return in order, so issued after the poll they would return after it.
+    s0 = _bnd_half_load(BSTREAM + row * HO, o0, L)
+    s1 = _bnd_half_load(BSTREAM + row * HO, o1, L)
+    if GATE_PER_CHANNEL:
+        al0 = _bnd_half_load(ALPHA, o0, L)
+        al1 = _bnd_half_load(ALPHA, o1, L)
+        be0 = _bnd_half_load(BETA, o0, L)
+        be1 = _bnd_half_load(BETA, o1, L)
+    elif GATE:
+        al0 = tl.load(ALPHA)
+        al1 = al0
+        be0 = tl.load(BETA)
+        be1 = be0
+    if HAS_PRE_WEIGHT:
+        pw0 = tlx.buffer_load(PRE_W, o0, contiguity=8).to(tl.float32)
+        pw1 = tlx.buffer_load(PRE_W, o1, contiguity=8).to(tl.float32)
+    if HAS_POST_WEIGHT:
+        qw0 = tlx.buffer_load(POST_W, o0, contiguity=8).to(tl.float32)
+        qw1 = tlx.buffer_load(POST_W, o1, contiguity=8).to(tl.float32)
+    BRH: tl.constexpr = _MAX_TOKENS_C * (HO // 2)
+    # Row t of this rank's sentinel-filled row buffer: HO / 2 BF16 pairs.
+    br = tlx.assume_uniform(tl.load(BR_PTRS + rank)).to(tl.pointer_type(tl.int32)) + par * BRH + row * (HO // 2)
+    wo0 = _bnd_offsets(HO, 0, True)
+    wo1 = _bnd_offsets(HO, 1, True)
+    failed = _probe_sentinel(br, HO // 2 - 1 + tl.zeros((1, ), tl.int32), failed, ERR, MAX_SPINS, TIMEOUT)
+    p0, failed = _spin_sentinel(tlx.buffer_load(br, wo0, cache=".cv", contiguity=4), br, wo0, failed, ERR, MAX_SPINS,
+                                TIMEOUT, 4)
+    p1, failed = _spin_sentinel(tlx.buffer_load(br, wo1, cache=".cv", contiguity=4), br, wo1, failed, ERR, MAX_SPINS,
+                                TIMEOUT, 4)
+    # The sentinel back for the call after next, which uses this half again.
+    WL: tl.constexpr = _bnd_word_half_layout(HO)
+    tlx.buffer_store(tlx.require_layout(wo0 * 0 - 1, WL, pin=True), br, wo0, contiguity=4)
+    tlx.buffer_store(tlx.require_layout(wo1 * 0 - 1, WL, pin=True), br, wo1, contiguity=4)
+    x0 = tlx.require_layout(_unpairs32(p0, (4, HO // 8)), L, pin=True).to(tl.float32)
+    x1 = tlx.require_layout(_unpairs32(p1, (4, HO // 8)), L, pin=True).to(tl.float32)
+    if HAS_POST_WEIGHT and POST_INPUT_SCALE:
+        x0 = (x0 * qw0).to(tl.bfloat16).to(tl.float32)
+        x1 = (x1 * qw1).to(tl.bfloat16).to(tl.float32)
+    # The squares and the gate pinned to what norm_residual_norm compiles to (its 8-wave kernel rounds each square and
+    # fuses the gate's first product into an FMA): left free, the squares of the two halves can be contracted into the
+    # reduction's adds.
+    r = tl.rsqrt(_bnd_sum(sq(x0), sq(x1)) / HO + post_eps)
+    n0 = x0 * r
+    n1 = x1 * r
+    if HAS_POST_WEIGHT and not POST_INPUT_SCALE:
+        n0 = n0 * qw0
+        n1 = n1 * qw1
+    n0 = n0.to(tl.bfloat16).to(tl.float32)
+    n1 = n1.to(tl.bfloat16).to(tl.float32)
+    if GATE:
+        ns0 = tl.fma(al0, s0, be0 * n0)
+        ns1 = tl.fma(al1, s1, be1 * n1)
+    else:
+        ns0 = s0 + n0
+        ns1 = s1 + n1
+    ns0 = tlx.require_layout(ns0, L, pin=True)
+    ns1 = tlx.require_layout(ns1, L, pin=True)
+    if failed == 0:
+        tlx.buffer_store(ns0, BNEW + row * HO, o0, contiguity=4)
+        tlx.buffer_store(ns1, BNEW + row * HO, o1, contiguity=4)
+    p0 = ns0
+    p1 = ns1
+    if PRE_NORM_BF16:
+        p0 = p0.to(tl.bfloat16).to(tl.float32)
+        p1 = p1.to(tl.bfloat16).to(tl.float32)
+    r2 = tl.rsqrt(_bnd_sum(sq(p0), sq(p1)) / HO + pre_eps)
+    m0 = p0 * r2
+    m1 = p1 * r2
+    if HAS_PRE_WEIGHT:
+        m0 = m0 * pw0
+        m1 = m1 * pw1
+    if failed == 0:
+        tlx.buffer_store(tlx.require_layout(m0.to(tl.bfloat16), L, pin=True), BOUT + row * HO, o0, contiguity=8)
+        tlx.buffer_store(tlx.require_layout(m1.to(tl.bfloat16), L, pin=True), BOUT + row * HO, o1, contiguity=8)
+    return failed
+
+
 @triton.jit
 def _bad_ids(ids_v, S, E: tl.constexpr, S_PAD: tl.constexpr):
     """1 if a routing id is outside [0, E); the ids with out-of-range ones replaced by the padding id E."""
@@ -485,12 +945,18 @@ def _bad_ids(ids_v, S, E: tl.constexpr, S_PAD: tl.constexpr):
 # T and the rank stay runtime values (no specialization on 1 or multiples of 16): every rank, and every token count
 # that selects the same variant (S_PAD, the unit order, CTAs per CU), runs one binary.
 @triton.jit(do_not_specialize=["T", "rank"])
-def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_PTRS, WORD_PTRS, EPOCH, ERR, ERR_PTRS, T,
-                       rank, eps, gain, E: tl.constexpr, K: tl.constexpr, I_R: tl.constexpr, C: tl.constexpr,
-                       TOP_K: tl.constexpr, TOP_K_PAD: tl.constexpr, W: tl.constexpr, S_PAD: tl.constexpr,
-                       HAS_NORM_W: tl.constexpr, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr, TRAP: tl.constexpr,
-                       FAULT: tl.constexpr, TAB: tl.constexpr, MIDS_FLYDSL: tl.constexpr, FP32_ACC: tl.constexpr,
-                       ROWS2D: tl.constexpr, A_AHEAD: tl.constexpr, EPOCH_COPIES: tl.constexpr, EPOCHS: tl.constexpr):
+def _tp_experts_kernel(
+        X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_PTRS, WORD_PTRS, EPOCH, ERR, ERR_PTRS, T, rank, eps,
+        gain, E: tl.constexpr, K: tl.constexpr, I_R: tl.constexpr, C: tl.constexpr, TOP_K: tl.constexpr,
+        TOP_K_PAD: tl.constexpr, W: tl.constexpr, S_PAD: tl.constexpr, HAS_NORM_W: tl.constexpr,
+        MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr, TRAP: tl.constexpr, FAULT: tl.constexpr, TAB: tl.constexpr,
+        MIDS_FLYDSL: tl.constexpr, FP32_ACC: tl.constexpr, ROWS2D: tl.constexpr, A_AHEAD: tl.constexpr,
+        EPOCH_COPIES: tl.constexpr, EPOCHS: tl.constexpr, ORDER: tl.constexpr, XS=None, RS_PTRS=None, BR_PTRS=None,
+        UNP_W=None, BSTREAM=None, BOUT=None, BNEW=None, POST_W=None, PRE_W=None, ALPHA=None, BETA=None, post_eps=None,
+        pre_eps=None, TAIL: tl.constexpr = False, HO: tl.constexpr = 0, M_PAD: tl.constexpr = 16,
+        POST_INPUT_SCALE: tl.constexpr = True, HAS_POST_WEIGHT: tl.constexpr = False,
+        HAS_PRE_WEIGHT: tl.constexpr = False, GATE: tl.constexpr = False, GATE_PER_CHANNEL: tl.constexpr = False,
+        PRE_NORM_BF16: tl.constexpr = False, COUNT: tl.constexpr = False, OUT_VEC: tl.constexpr = 2):
     failed = comm.entry_failed(ERR, _NW_C)
     pid = tl.program_id(0)
     G = tl.num_programs(0)
@@ -517,13 +983,13 @@ def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_P
 
     # 2. Routing layout, and the first unit's weights.
     ids = tlx.local_alloc((TAB * 1, ), tl.int32, 1)[0]
-    n_act = _routing(ids_v, ids, E, S_PAD)
-    if bad != 0:
+    n_act, n_long, n_hot, over = _routing(ids_v, ids, E, S_PAD, ORDER, COUNT)
+    if (bad | over) != 0:
         # Every CTA of every rank sees the same ids: all skip their waits and stores, and raise code 2 at the end.
         failed = failed | 2
-    U = n_act * (NT1 + NT2)
+    U = (n_act + n_hot) * (NT1 + NT2)
     b_off, bsp_off = _b_offsets(K)
-    st0, e0, nn0 = _decode(pid, n_act, ids, E, NT1, NT2, S_PAD)
+    st0, e0, nn0, _rb0 = _decode(pid, n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD, ORDER)
     wb, sb, ps = _unit_bases(st0, e0, nn0, W13, S13, W2, S2, K, I_R, C)
     Bt, BS = _load_unit(wb, sb, ps, pid < U, b_off, bsp_off, K)
     tlx.amd_sched_barrier(0)
@@ -550,19 +1016,30 @@ def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_P
     n_my = tl.where(pid < U, (U - pid + G - 1) // G, 0)
     for i in range(n_my):
         u = pid + i * G
-        st, e, nn = _decode(u, n_act, ids, E, NT1, NT2, S_PAD)
+        st, e, nn, rb = _decode(u, n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD, ORDER)
         count = _lds1(ids, S_PAD + 2 * E + e) - _lds1(ids, S_PAD + e)
         if st == 0:
             rows_ptr = XQ
         else:
             rows_ptr = mids_own
+        # An expert with more than 16 slots: its 16-row blocks but the last reuse the unit's weights, held in
+        # registers (one weight read per unit); the last block issues the next unit's weights as it consumes them.
+        nb = (tl.minimum(count - rb, _ROW_CAP_C) + 15) // 16
+        for mb in range(nb - 1):
+            failed = _load_a(rows_ptr, ids, e, st, a_data, a_sc, tag, failed, ERR, ROWW, K, TOP_K, S_PAD, MAX_SPINS,
+                             TIMEOUT, rb + mb * 16, count, E)
+            acc_h, _, _ = _unit_mma(Bt, BS, a_data, a_sc, W13, S13, 0, False, b_off, bsp_off, K, False, A_AHEAD)
+            _epilogue(st, acc_h, ids, e, nn, rb + mb * 16, MID_PTRS, YS, tag, half, rank, failed, ebuf, K, I_R, C, W,
+                      ROWW, S_PAD, E, MIDS_FLYDSL)
+            tlx.workgroup_barrier()
+        lb = rb + (nb - 1) * 16
         wtag = tag
         if FAULT == 2:
-            wtag = tag + ((u == n_act * NT1) & (rank == 0)).to(tl.int32)
+            wtag = tag + ((u == (n_act + n_hot) * NT1) & (rank == 0)).to(tl.int32)
         failed = _load_a(rows_ptr, ids, e, st, a_data, a_sc, wtag, failed, ERR, ROWW, K, TOP_K, S_PAD, MAX_SPINS,
-                         TIMEOUT, 0, count, E)
+                         TIMEOUT, lb, count, E)
         nu = u + G
-        stn, en, nnn = _decode(nu, n_act, ids, E, NT1, NT2, S_PAD)
+        stn, en, nnn, _rbn = _decode(nu, n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD, ORDER)
         nwb, nsb, nps = _unit_bases(stn, en, nnn, W13, S13, W2, S2, K, I_R, C)
         acc, NB, NBS = _unit_mma(Bt, BS, a_data, a_sc, nwb, nsb, nps, nu < U, b_off, bsp_off, K, True, A_AHEAD)
         fault_hit = 0
@@ -570,24 +1047,8 @@ def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_P
             fault_hit = ((st == 0) & (nn == 0) & (u == 0) & (rank == 0)).to(tl.int32)
         # A CTA whose wait gave up stores no words (its consumers then give up too, instead of taking words built
         # from stale inputs).
-        _epilogue(st, acc, ids, e, nn, 0, MID_PTRS, YS, tag, half, rank, fault_hit | failed, ebuf, K, I_R, C, W, ROWW,
+        _epilogue(st, acc, ids, e, nn, lb, MID_PTRS, YS, tag, half, rank, fault_hit | failed, ebuf, K, I_R, C, W, ROWW,
                   S_PAD, E, MIDS_FLYDSL)
-        # An expert with more than 16 slots: further 16-row blocks re-read the unit's weights (from L2 if it held).
-        if count > 16:
-            cur_wb, cur_sb, cur_ps = _unit_bases(st, e, nn, W13, S13, W2, S2, K, I_R, C)
-            for mb in range(1, (count + 15) // 16):
-                tlx.workgroup_barrier()
-                if st == 0:
-                    failed = _load_a(XQ, ids, e, st, a_data, a_sc, tag, failed, ERR, ROWW, K, TOP_K, S_PAD, MAX_SPINS,
-                                     TIMEOUT, mb * 16, count, E)
-                else:
-                    failed = _load_a(mids_own, ids, e, st, a_data, a_sc, tag, failed, ERR, ROWW, K, TOP_K, S_PAD,
-                                     MAX_SPINS, TIMEOUT, mb * 16, count, E)
-                Bc, BSc = _load_unit(cur_wb, cur_sb, cur_ps, True, b_off, bsp_off, K)
-                acc2, _, _ = _unit_mma(Bc, BSc, a_data, a_sc, cur_wb, cur_sb, cur_ps, False, b_off, bsp_off, K, False,
-                                       A_AHEAD)
-                _epilogue(st, acc2, ids, e, nn, mb * 16, MID_PTRS, YS, tag, half, rank, failed, ebuf, K, I_R, C, W,
-                          ROWW, S_PAD, E, MIDS_FLYDSL)
         Bt = NB
         BS = NBS
         tlx.workgroup_barrier()
@@ -641,7 +1102,7 @@ def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_P
         else:
             partial = tl.zeros((TOP_K_PAD, ), tl.float32)
             for kk in tl.static_range(TOP_K):
-                n = _fin_row(ybuf, kk, nw, HAS_NORM_W, C)
+                n = _fin_row(ybuf, kk, nw, HAS_NORM_W, C, row_layout(C))
                 partial = tl.where(k == kk, _sum_sq(n, C, True), partial)
         word = _word(partial.to(tl.int32, bitcast=True), tag)
         slot_off = (rank * _MAX_TOKENS_C + t) * _WORD_TOPK_C + k
@@ -654,13 +1115,45 @@ def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_P
             tlx.require_layout((words >> 32).to(tl.int32).to(tl.float32, bitcast=True), word_layout(W, TOP_K_PAD),
                                pin=True), axis=0)
         scale = tl.rsqrt(total / (C * W) + eps)
-        acc_o = tl.zeros((C, ), tl.float32)
+        # The finalized row in ``_out_layout``: its stores are a few wide ones instead of 2-byte ones, so the wait
+        # before the row's flag drains less.
+        OL: tl.constexpr = _out_layout(C, OUT_VEC)
+        co = tlx.require_layout(tl.arange(0, C), OL)
+        acc_o = tlx.zeros((C, ), tl.float32, layout=OL)
         for kk in tl.static_range(TOP_K):
-            n = _fin_row(ybuf, kk, nw, HAS_NORM_W and not ROWS2D, C)
+            n = _fin_row(ybuf, kk, nw, HAS_NORM_W and not ROWS2D, C, OL)
             acc_o = _weighted_add(acc_o, n, tl.sum(tl.where(k == kk, scale, 0.0)), tl.sum(tl.where(k == kk, sw, 0.0)),
                                   FP32_ACC)
+        o = acc_o.to(tl.bfloat16)
+        if TAIL:
+            # The finalized row (plain BF16), then its flag once the row's stores completed; ``OUT`` after the flag,
+            # so the wait does not include its stores.
+            tl.store(XS.to(tl.pointer_type(tl.bfloat16)) + t.to(tl.int64) * C + co, o, mask=failed == 0)
+            _stores_done(t)
+            tl.debug_barrier()
+            tl.store(XS + _MAX_TOKENS_C * C // 4 + t, _word(t * 0, tag), mask=failed == 0)
         if failed == 0:
-            tl.store(OUT + t.to(tl.int64) * C + c, acc_o.to(tl.bfloat16))
+            tl.store(OUT + t.to(tl.int64) * C + co, o)
+    if TAIL:
+        # 6. The FFN boundary: CTAs T .. T + HO / 64 - 1 after the last unit's CTA run the unpooler tiles and their
+        # reduction; the finalize CTAs then run the boundary of their token.
+        q = t - T
+        if (q >= 0) & (q < HO // 64):
+            # A slot row word of the last unit (the last unit set's last column tile, its first row).
+            # (No unit at all only with every id invalid: then the call has failed and the probe is skipped.)
+            _st_l, e_last, _nn_l, rb_last = _decode(tl.maximum(U - 1, 0), n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD,
+                                                    ORDER)
+            y_last = _lds1(ids, _lds1(ids, S_PAD + e_last) + rb_last) * (C // 2) + (NT2 - 1) * 32 + 31
+            y_last = tl.where(U > 0, tl.minimum(tl.maximum(y_last, 0), _MAX_SLOTS_C * (C // 2) - 1), 0)
+            failed = _tail_unpool(q, XS, UNP_W, RS_PTRS, YS, y_last, T, rank, tag, par, failed, ERR, C, HO, W, M_PAD,
+                                  MAX_SPINS, TIMEOUT)
+        ur = q - HO // 64
+        if (ur >= 0) & (ur < (HO // 64 // W) * (M_PAD // 16)):
+            failed = _tail_reduce(ur, RS_PTRS, BR_PTRS, T, rank, par, failed, ERR, HO, W, M_PAD, MAX_SPINS, TIMEOUT)
+        if t < T:
+            failed = _tail_boundary(t, BR_PTRS, BSTREAM, BOUT, BNEW, POST_W, PRE_W, ALPHA, BETA, post_eps, pre_eps,
+                                    rank, par, failed, ERR, HO, POST_INPUT_SCALE, HAS_POST_WEIGHT, HAS_PRE_WEIGHT, GATE,
+                                    GATE_PER_CHANNEL, PRE_NORM_BF16, MAX_SPINS, TIMEOUT)
     # Every counter of the workspace (the slots of a larger grid too) advances, so calls with different grids can
     # follow each other.
     for j in tl.static_range(EPOCH_COPIES):
@@ -777,11 +1270,14 @@ class TpExpertsWorkspace:
     """Buffers of ``tpmoe_mxfp4`` for one process group: uncached local rows (the quantized input and the
     slot rows), uncached peer-mapped receive buffers (the mids and the sums of squares, two halves each), the per-CTA
     call counters, an uncached peer-mapped error word (``err``, int32: 1 after a wait gave up, 2 after routing ids
-    outside ``[0, E)``; set on every rank). Calls must not overlap. Setup is collective."""
+    that the units cannot cover; set on every rank). Calls must not overlap. Setup is
+    collective."""
 
-    def __init__(self, K: int = 4096, C: int = 512, group=None):
+    def __init__(self, K: int = 4096, C: int = 512, group=None, boundary_cols: int = 0):
         import torch.distributed as dist
 
+        if boundary_cols not in (0, ) + BOUNDARY_COLS:
+            raise InvalidInput(f"TpExpertsWorkspace: boundary_cols must be one of {BOUNDARY_COLS} (or 0)")
         self.group = group or dist.group.WORLD
         self.world = dist.get_world_size(self.group)
         self.rank = dist.get_rank(self.group)
@@ -792,12 +1288,12 @@ class TpExpertsWorkspace:
         self._owned, self._opened, self._sizes = [], [], []
         self.closed = False
         try:
-            self._setup(C)
+            self._setup(C, boundary_cols)
         except BaseException:
             self._free()
             raise
 
-    def _setup(self, C):
+    def _setup(self, C, boundary_cols):
         # Every rank learns whether every other rank's allocations and mappings succeeded: a rank that raised alone
         # would leave the others waiting in the next collective.
         local = error = None
@@ -813,7 +1309,22 @@ class TpExpertsWorkspace:
             self.epoch = torch.zeros(grid_max, dtype=torch.int32, device=self.device)
             self.err = comm._device_bytes(errs, 4, self.device).view(torch.int32)
             comm._check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
-            local = (self._ipc(mids), self._ipc(words), self._ipc(errs))
+            # The FFN-boundary tail (``boundary=``): finalized rows (local), the unpooler partials each tile owner
+            # receives, and the reduced rows every rank receives; the peer buffers in two halves.
+            self.boundary_cols = boundary_cols
+            peer = [mids, words, errs]
+            if boundary_cols:
+                xs = self._alloc(MAX_TOKENS * (C // 2) * 8)
+                self.xs = comm._device_bytes(xs, MAX_TOKENS * (C // 2) * 8, self.device).view(torch.int64)
+                # Receive buffers of BF16 pairs, two halves each, filled with the sentinel: the unpooler partials of
+                # the tiles this rank owns, and the reduced rows.
+                rs_bytes = 2 * (boundary_cols // 64) * MAX_TOKENS * 32 * 4
+                br_bytes = 2 * MAX_TOKENS * (boundary_cols // 2) * 4
+                rs, br = self._alloc(rs_bytes), self._alloc(br_bytes)
+                self._sentinel = [(rs, rs_bytes), (br, br_bytes)]
+                peer += [rs, br]
+            self._fill_sentinel()
+            local = tuple(self._ipc(p) for p in peer)
         except Exception as exc:
             error = exc
         handles = self._agree(local, error)
@@ -821,6 +1332,9 @@ class TpExpertsWorkspace:
             self.mid_ptrs = self._open(mids, [h[0] for h in handles])
             self.word_ptrs = self._open(words, [h[1] for h in handles])
             self.err_ptrs = self._open(errs, [h[2] for h in handles])
+            if boundary_cols:
+                self.rs_ptrs = self._open(peer[3], [h[3] for h in handles])
+                self.br_ptrs = self._open(peer[4], [h[4] for h in handles])
             torch.cuda.synchronize(self.device)
         except Exception as exc:
             error = exc
@@ -838,6 +1352,10 @@ class TpExpertsWorkspace:
                 raise error
             raise RuntimeError(f"tpmoe_mxfp4_workspace: setup failed on rank(s) {failed}")
         return gathered
+
+    def _fill_sentinel(self):
+        for ptr, nbytes in getattr(self, "_sentinel", []):
+            comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0xFF, ctypes.c_size_t(nbytes)), "hipMemset")
 
     def _alloc(self, nbytes):
         ptr = ctypes.c_void_p()
@@ -870,8 +1388,9 @@ class TpExpertsWorkspace:
         return torch.tensor(ptrs, device=self.device, dtype=torch.int64)
 
     def reset(self):
-        """After a timeout (``err`` set): clear every buffer, counter and the error word on every rank. Collective:
-        every rank's calls have finished (and a late peer's stores landed) before any rank clears."""
+        """After a timeout (``err`` set): clear every buffer, counter and the error word and refill the sentinels on
+        every rank. Collective: every rank's calls have finished (and a late peer's stores landed) before any rank
+        clears."""
         import torch.distributed as dist
 
         if self.closed:
@@ -880,6 +1399,7 @@ class TpExpertsWorkspace:
         dist.barrier(self.group)
         for ptr, nbytes in self._sizes:
             comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0, ctypes.c_size_t(nbytes)), "hipMemset")
+        self._fill_sentinel()
         self.epoch.zero_()
         self.err.zero_()
         torch.cuda.synchronize(self.device)
@@ -998,13 +1518,69 @@ def _validate(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace
         raise UnsupportedBackward(f"{name} does not support backward")
 
 
+class TpBoundary(NamedTuple):
+    """The FFN boundary after the block (``tpmoe_mxfp4(boundary=...)``): this rank's K slice of the
+    unpooler (BF16 [HO, C], the columns of its finalized slice), then ``norm_residual_norm`` on the all-reduced unpooler
+    rows with these operands (as ``norm_residual_norm``: per-channel or scalar gate, optional weights)."""
+    unpool_weight: torch.Tensor
+    stream: torch.Tensor
+    post_weight: torch.Tensor | None
+    pre_weight: torch.Tensor | None
+    alpha: torch.Tensor | None
+    beta: torch.Tensor | None
+    post_eps: float
+    pre_eps: float
+    post_norm_input_scale: bool = True
+    pre_norm_bf16: bool = False
+    out: torch.Tensor | None = None
+    new_stream: torch.Tensor | None = None
+
+
+def _validate_boundary(bnd, T, C, workspace, G, device):
+    """The preconditions of ``boundary=``, as InvalidInput / UnsupportedBackward."""
+    name = "tpmoe_mxfp4(boundary=)"
+    if not isinstance(bnd, TpBoundary) or not _tensor(bnd.unpool_weight) or not _tensor(bnd.stream):
+        raise InvalidInput(f"{name} expects a TpBoundary")
+    HO = bnd.unpool_weight.shape[0] if bnd.unpool_weight.ndim == 2 else -1
+    dev = device
+    # An unpooler tile holds 64 columns x C of weights in registers: C = 512 (TP8 of a 4096 expert dimension). The
+    # boundary row's layouts take HO = 8192, the width the tests cover bitwise.
+    if C != 512 or HO not in BOUNDARY_COLS or HO != workspace.boundary_cols:
+        raise InvalidInput(
+            f"{name} needs C == 512, HO in {BOUNDARY_COLS} and a workspace made with boundary_cols == HO")
+    if (bnd.unpool_weight.shape != (HO, C) or bnd.unpool_weight.dtype != torch.bfloat16 or bnd.stream.shape != (T, HO)
+            or bnd.stream.dtype != torch.float32):
+        raise InvalidInput(f"{name} expects a BF16 unpool_weight ({HO}, {C}) and an FP32 stream ({T}, {HO})")
+    for t, shape, dtypes in ((bnd.post_weight, (HO, ), (torch.bfloat16, )), (bnd.pre_weight, (HO, ),
+                                                                             (torch.bfloat16, )),
+                             (bnd.out, (T, HO), (torch.bfloat16, )), (bnd.new_stream, (T, HO), (torch.float32, ))):
+        if t is not None and (not _tensor(t) or t.shape != shape or t.dtype not in dtypes):
+            raise InvalidInput(f"{name} expects BF16 weights ({HO},), a BF16 out and an FP32 new_stream ({T}, {HO})")
+    gate = (bnd.alpha, bnd.beta)
+    if (gate[0] is None) != (gate[1] is None) or (gate[0] is not None and not all(
+            _tensor(g) and g.dtype == torch.float32 and g.shape in ((1, ), (HO, )) and g.shape == gate[0].shape
+            for g in gate)):
+        raise InvalidInput(f"{name} expects alpha and beta both None, or both FP32 of shape (1,) or ({HO},)")
+    tensors = [
+        t for t in (bnd.unpool_weight, bnd.stream, bnd.post_weight, bnd.pre_weight, bnd.alpha, bnd.beta, bnd.out,
+                    bnd.new_stream) if t is not None
+    ]
+    if any(t.device != dev or not t.is_contiguous() or t.data_ptr() % 16 for t in tensors):
+        raise InvalidInput(f"{name} expects contiguous, 16-byte aligned tensors on the device of x")
+    # Roles after the last unit's CTA: T finalize (and boundary) CTAs, one per unpooler tile, one per reduction unit.
+    if T + HO // 64 + HO // 64 // workspace.world * (max(16, triton.next_power_of_2(T)) // 16) > G:
+        raise InvalidInput(f"{name}: {T} rows need more than the grid's {G} CTAs")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in tensors):
+        raise UnsupportedBackward(f"{name} does not support backward")
+
+
 def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, norm_weight=None, eps=1e-6,
                 gain=0.0, out=None, max_spins=None, fault=0, grid=None, ctas_per_cu=None, mids_quant="aiter",
-                accumulate="bf16", a_ahead=None, timeout_s=comm.TIMEOUT_S, trap=True):
-    """One call of the block (see the module docstring); the arguments of the public ``tlx.ops`` op plus launch
-    controls. ``timeout_s`` (seconds, or None) bounds every wait, counted from its 64th poll, so calls that start more
-    than ``timeout_s`` apart on two ranks (a host stall) also give up; ``max_spins`` bounds the polls of a wait
-    (default: 2^22 with ``timeout_s=None``, else 2^30); with ``trap`` a wait that gives up traps (every process
+                accumulate="bf16", a_ahead=None, boundary=None, unit_order=None, timeout_s=comm.TIMEOUT_S, trap=True):
+    """One call of the block (see the module docstring); the arguments of the public ``tlx.ops`` op plus launch controls
+    and the FFN ``boundary``. ``timeout_s`` (seconds, or None) bounds every wait, counted from its 64th poll, so calls
+    that start more than ``timeout_s`` apart on two ranks (a host stall) also give up; ``max_spins`` bounds the polls of
+    a wait (default: 2^22 with ``timeout_s=None``, else 2^30); with ``trap`` a wait that gives up traps (every process
     aborts), else the caller checks ``workspace.err`` and calls ``workspace.reset()``. Tensors start 16-byte aligned.
     ``fault`` is a test hook: 1 drops rank 0's first stage-1 store, 2 makes rank 0's first stage-2 unit wait for a tag
     no word carries while every input exists."""
@@ -1012,6 +1588,8 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
         max_spins = comm.max_spins(timeout_s)
     _validate(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, norm_weight, out, max_spins, grid,
               ctas_per_cu, mids_quant, accumulate, timeout_s, gain)
+    if unit_order not in UNIT_ORDER:
+        raise InvalidInput(f"tpmoe_mxfp4 expects unit_order in {UNIT_ORDER}")
     T, H = x.shape
     topk = topk_ids.shape[1]
     E, two_ir, kp = w13.shape
@@ -1026,6 +1604,8 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
     if a_ahead is None:
         a_ahead = A_AHEAD_CPC1 if ctas_per_cu == 1 else 0
     G = grid or ctas_per_cu * num_cus
+    if boundary is not None:
+        _validate_boundary(boundary, T, C, workspace, G, x.device)
     args = (x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, norm_weight if norm_weight is not None else x, out,
             workspace.xq, workspace.ys, workspace.mid_ptrs, workspace.word_ptrs, workspace.epoch, workspace.err,
             workspace.err_ptrs, T, workspace.rank, float(eps), float(gain))
@@ -1034,6 +1614,14 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
                 MAX_SPINS=max_spins, TIMEOUT=comm.timeout_ticks(timeout_s), TRAP=bool(trap), FAULT=int(fault),
                 MIDS_FLYDSL=mids_quant == "flydsl", FP32_ACC=accumulate == "fp32", A_AHEAD=a_ahead, num_warps=4,
                 num_stages=1, matrix_instr_nonkdim=16)
+    # The finalized row's store layout (``_out_layout``); C >= 2048 keeps ``row_layout``.
+    meta["OUT_VEC"] = OUT_VEC if C < 2048 else 0
+    # An expert has more than 16 rows (more than one block per unit) only if T does.
+    meta["ORDER"] = T > 16 or unit_order == "count"
+    if unit_order == "count":
+        if E & (E - 1):
+            raise InvalidInput("tpmoe_mxfp4: unit_order='count' needs a power-of-two expert count")
+        meta["COUNT"] = True
     meta["TAB"] = triton.next_power_of_2(meta["S_PAD"] + 6 * E)
     # CTA pid keeps counters pid, pid + G, ... current: every counter of the workspace, whatever the grid.
     meta["EPOCHS"] = workspace.epoch.numel()
@@ -1042,7 +1630,26 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
     meta["ROWS2D"] = C < 2048
     # Two CTAs a CU (at most 256 VGPRs each): while one waits for its weights the other computes.
     meta["waves_per_eu"] = ctas_per_cu
-    key = (x.device, G, tuple(a.data_ptr() % 16 == 0 for a in args if _tensor(a)), tuple(sorted(meta.items())))
+    if boundary is not None:
+        bnd = boundary
+        HO = bnd.unpool_weight.shape[0]
+        b_out = bnd.out if bnd.out is not None else torch.empty((T, HO), dtype=torch.bfloat16, device=x.device)
+        b_new = bnd.new_stream if bnd.new_stream is not None else torch.empty(
+            (T, HO), dtype=torch.float32, device=x.device)
+        meta.update(XS=workspace.xs, RS_PTRS=workspace.rs_ptrs, BR_PTRS=workspace.br_ptrs, UNP_W=bnd.unpool_weight,
+                    BSTREAM=bnd.stream, BOUT=b_out, BNEW=b_new,
+                    POST_W=bnd.post_weight if bnd.post_weight is not None else bnd.unpool_weight,
+                    PRE_W=bnd.pre_weight if bnd.pre_weight is not None else bnd.unpool_weight,
+                    ALPHA=bnd.alpha if bnd.alpha is not None else bnd.stream,
+                    BETA=bnd.beta if bnd.beta is not None else bnd.stream, post_eps=float(bnd.post_eps),
+                    pre_eps=float(bnd.pre_eps))
+        meta.update(TAIL=True, HO=HO, M_PAD=max(16, triton.next_power_of_2(T)),
+                    POST_INPUT_SCALE=bnd.post_norm_input_scale, HAS_POST_WEIGHT=bnd.post_weight is not None,
+                    HAS_PRE_WEIGHT=bnd.pre_weight is not None, GATE=bnd.alpha is not None,
+                    GATE_PER_CHANNEL=bnd.alpha is not None and bnd.alpha.numel() == HO, PRE_NORM_BF16=bnd.pre_norm_bf16)
+    ptrs = [a for a in list(args) + list(meta.values()) if _tensor(a)]
+    key = (x.device, G, tuple(a.data_ptr() % 16 == 0 for a in ptrs),
+           tuple(sorted((k, v) for k, v in meta.items() if not isinstance(v, (torch.Tensor, float)))))
     if key not in _checked:
         # Every CTA spins on others: a grid the device cannot hold at once would deadlock, so refuse it.
         ck = _tp_experts_kernel.warmup(*args, grid=(G, ), **meta)
@@ -1062,6 +1669,8 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
             dist.barrier(workspace.group)
         _barriered.add(bkey)
     _tp_experts_kernel[(G, )](*args, **meta)
+    if boundary is not None:
+        return b_out, b_new
     return out
 
 
