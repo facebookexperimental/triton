@@ -7922,18 +7922,20 @@ def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
 @pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,fixed", [
     (False, 65, 129, 32, 1, 2, False),
     (False, 256, 2304, 64, 1, 4, True),
+    (False, 8193, 8210, 256, 8, 4, True),
     (True, 769, 2817, 64, 8, 2, True),
     (True, 512, 512, 64, 8, 2, True),
+    (True, 16384, 65536, 512, 8, 4, True),
 ])
 def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, fixed):
-    """Cover the direct-Q fallback and both uniform WMMA reference choices."""
+    """Cover inferred/explicit layouts, deep pipelines and uniform references."""
     from triton.tlx.ops.kernels.paged_prefill import gfx1250, gfx1250_wmma
 
     kernel = (gfx1250_wmma if fast else gfx1250).paged_prefill_kernel
     constants = {
         "SQ": sq, "SK": sk, "NPAGES": triton.cdiv(sk, 64) + 3, "KH": 2, "TABLE_STRIDE": triton.cdiv(sk, 64), "WINDOW":
         window, "BM": block_m, "GROUP": group, "PIPE": True, "PAD": 8, "SPLIT_MASK": fixed, "REVERSE": True, "FIXED":
-        fixed, "DEEP": fast
+        fixed, "DEEP": fast or sq > 768
     }
     signature = {"Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16"}
     signature.update({name: "constexpr" for name in constants})

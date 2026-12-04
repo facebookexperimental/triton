@@ -291,6 +291,58 @@ def test_paged_prefill_packed_large_values_cancellation(shuffled, sk):
 
 
 @pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("bm", [64, 128, 256, 512])
+@pytest.mark.parametrize("sk,window", [(128, 0), (4096, 0), (4096, 2048)])
+def test_paged_prefill_small_probabilities_large_values(shuffled, bm, sk, window):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import launch_packed
+
+    max_q = 65
+    q, k, v, table, _ = _inputs(1, max_q, sk)
+    q.zero_()
+    q[..., 0] = 8
+    k.zero_()
+    v.zero_()
+    # Both keys are visible to every query, including the window's last row.
+    position = max(0, sk - window) if window else 0
+    page = table[0, position // 64].long()
+    key = position % 64
+    values = torch.tensor([2.0**120, -(2.0**119), 0, 2.0**115], device=q.device, dtype=q.dtype).repeat(16)
+    v[page, key + 1] = values
+    cu = torch.tensor([0, max_q], device=q.device, dtype=torch.int32)
+    used = torch.tensor([sk], device=q.device, dtype=torch.int32)
+    kp, vp = _pack_cache(k, v) if shuffled else (k, v)
+    out = torch.empty_like(q)
+
+    def run():
+        launch_packed(q[0], kp, vp, table, out[0], cu, used, max_q, window=window, bm=bm, shuffled=shuffled)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for sq in (17, 33, max_q):
+        cu[1] = sq
+        for shift in (0, -64, 0):
+            k[..., 0] = shift - 256
+            k[page, key, :, 0] = shift
+            k[page, key + 1, :, 0] = shift - 83
+            if shuffled:
+                kk, _ = _pack_cache(k, v)
+                kp.copy_(kk)
+            out.fill_(float("nan"))
+            graph.replay()
+            # exp(-83) is a normal BF16 number. Scaling it by an extra 2**-16
+            # before PV rounds it to zero, silently losing an order-one output.
+            # A low sampled center must request recovery too, for every tile size.
+            # Other keys carry zero V; exp(-256) does not affect this FP64 sum.
+            weight = torch.exp(torch.tensor(-83.0, device=q.device, dtype=torch.float64))
+            expected = (values.double() * weight / (1.0 + weight)).expand_as(out[:, :sq])
+            torch.testing.assert_close(out[:, :sq].double(), expected, atol=1.0e-5, rtol=0.005)
+
+            assert torch.isnan(out[:, sq:]).all()
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
 def test_paged_prefill_wide_runtime_tail_and_recovery(shuffled):
     max_q, sk = 16385, 65537
     q, k, v, table, _ = _inputs(1, max_q, sk)
