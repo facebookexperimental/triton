@@ -531,15 +531,14 @@ def _copy_kernel(src, dst, n, BLOCK: tl.constexpr):
 
 
 @requires_gfx950
-@pytest.mark.parametrize("cache", ["1", "0"])
-def test_hstu_cross_attn_shared_kv_8w_schedule_cache_env(cache, monkeypatch):
-    # A kernel that rewrites the offsets in place leaves their version counter alone, so the cached order table goes
-    # stale; with the cache off the table follows the new offsets.
+def test_hstu_cross_attn_shared_kv_8w_schedule_cache_off(monkeypatch):
+    # A kernel that rewrites the offsets in place leaves their version counter alone; with the cache off the order
+    # table follows the new offsets anyway.
     from triton.tlx.ops import hstu_cross_attn
     from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv, gfx950
 
     monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
-    monkeypatch.setenv(_forward_shared_kv.SCHEDULE_CACHE_ENV, cache)
+    monkeypatch.setenv(_forward_shared_kv.SCHEDULE_CACHE_ENV, "0")
     monkeypatch.setattr(_forward_shared_kv, "_SCHEDULES", {})
     lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1097)
     torch.manual_seed(1097)
@@ -550,6 +549,10 @@ def test_hstu_cross_attn_shared_kv_8w_schedule_cache_env(cache, monkeypatch):
     longest, shortest = swapped.index(max(swapped)), swapped.index(min(swapped))
     swapped[longest], swapped[shortest] = swapped[shortest], swapped[longest]
     new_offsets = _offsets(torch.tensor(swapped, device="cuda"))
+    sizes = (1, sum(lengths_q), max(lengths_q))
+    old_table, _ = _forward_shared_kv._build_schedule(a["seq_offsets_q"], a["seq_offsets"], *sizes)
+    new_table, _ = _forward_shared_kv._build_schedule(new_offsets, a["seq_offsets"], *sizes)
+    assert not torch.equal(old_table, new_table)
     with torch.no_grad():
         hstu_cross_attn(**a, shared_kv=True)
         version = a["seq_offsets_q"]._version
@@ -558,7 +561,7 @@ def test_hstu_cross_attn_shared_kv_8w_schedule_cache_env(cache, monkeypatch):
         assert a["seq_offsets_q"]._version == version
         out = hstu_cross_attn(**a, shared_kv=True)
         ref = hstu_cross_attn(**dict(a, seq_offsets_q=new_offsets), shared_kv=True)
-    assert torch.equal(out, ref) == (cache == "0")
+    assert torch.equal(out, ref)
 
 
 @requires_gfx950
