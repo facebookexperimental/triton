@@ -863,6 +863,7 @@ def grouped_gemm_mxfp(
         epilogue="store",
         out_scale=None,
         swiglu_limit=float("inf"),
+        act_quant="flydsl",
         dst_row=None,
         rows_upper_bound=False,
         validate=False,
@@ -879,9 +880,12 @@ def grouped_gemm_mxfp(
     ``epilogue="swiglu_mxfp4"`` fuses the MoE activation into the up projection: ``w`` holds the gate and up rows
     reordered by ``permute_w13_for_swiglu_mxfp4``, and the op returns ``(out, out_scale)``, the MXFP4 quantization of
     ``silu(min(gate, swiglu_limit)) * clamp(up, -swiglu_limit, swiglu_limit)``: packed E2M1 uint8 ``[GM, N // 4]``
-    and E8M0 uint8 ``[GM, N // 64]``, ready to be the next GEMM's ``x`` and ``x_scale``. Each scale is
-    ``127 + ceil(log2(amax / 6))``, FlyDSL's fused-MoE rule, so no value clips. It needs W4A4 with preshuffled
-    weights and weight scales, GM > 4096, N divisible by 256 and K by 256 (K >= 512).
+    and E8M0 uint8 ``[GM, N // 64]``, ready to be the next GEMM's ``x`` and ``x_scale``. It needs W4A4 with
+    preshuffled weights and weight scales, GM > 4096, N divisible by 256 and K by 256 (K >= 512). ``act_quant`` picks
+    the numerics: ``"flydsl"`` (the default; FlyDSL's fused MoE: FP32 activation, E8M0 = ``ceil(log2(amax / 6))``, so
+    no value clips) or ``"aiter"`` (AITER ``dynamic_mxfp4_quant`` of the BF16 GEMM output, as the checkpoint's
+    activations: BF16-rounded gate and up, no limit, E8M0 = the exponent of ``amax`` rounded to the nearest power of
+    two, minus 2).
 
     The decode MoE epilogues match AITER's Gluon ``moe_gemm_a8w4``. ``epilogue="swiglu_mxfp8"`` takes ``w`` rows as
     interleaved (gate, up) pairs and returns ``(out, out_scale)``, the MXFP8 quantization of the same activation:
@@ -996,6 +1000,8 @@ def grouped_gemm_mxfp(
                          f"prepare_grouped_gemm_mxfp(split_sizes, {gm}, block_m=...)")
     lean = (x_dtype == "e2m1" and block_m == 128 and w_preshuffled and w_scale_preshuffled and n % 256 == 0
             and k % 256 == 0 and k >= 512)
+    if act_quant not in ("flydsl", "aiter") or (act_quant == "aiter" and epilogue != "swiglu_mxfp4"):
+        raise ValueError(f"act_quant must be 'flydsl' or 'aiter' ('aiter' only with swiglu_mxfp4); got {act_quant!r}")
     if epilogue == "swiglu_mxfp4" and not lean:
         raise ValueError("swiglu_mxfp4 needs x_dtype='e2m1', GM > 4096, preshuffled weights and weight scales, N "
                          f"divisible by 256 and K divisible by 256 (at least 512); got GM={gm}, N={n}, K={k}")
@@ -1106,6 +1112,7 @@ def grouped_gemm_mxfp(
         c_scale_ptr=out_scale,
         stride_c_scale=0 if out_scale is None else out_scale.stride(0),
         swiglu_limit=float(swiglu_limit),
+        AITER_QUANT=act_quant == "aiter",
         ROWS_UPPER_BOUND=rows_upper_bound,
         dst_row_ptr=dst_row,
         scatter_rows=out.shape[0] if epilogue == "scatter" else 0,

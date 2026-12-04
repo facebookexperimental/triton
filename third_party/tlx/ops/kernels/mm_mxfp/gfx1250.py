@@ -2417,10 +2417,22 @@ def _mxgemm_swiglu(c, swiglu_limit):
 
 
 @triton.jit
-def _mxgemm_pack_fp4(y, e8):
-    """[64, W, h, 8] values and [64, W] E8M0 scales -> [64, W, h] words of eight E2M1 codes."""
+def _mxgemm_silu_mul_aiter(c):
+    """``_mxgemm_swiglu``'s column mapping with AITER's numerics: BF16-rounded gate and up (the BF16 GEMM output
+    ``dynamic_mxfp4_quant`` reads), ``silu(g) = g / (1 + exp(-g))`` in FP32, no limit."""
+    gate, up = tl.split(tl.reshape(c, (64, 4, 2, 2, 4, 2)))
+    gate = gate.to(tl.bfloat16).to(tl.float32)
+    up = up.to(tl.bfloat16).to(tl.float32)
+    y = gate / (1.0 + tl.exp2(gate * -1.4426950408889634)) * up
+    return tl.reshape(tl.permute(y, (0, 1, 3, 2, 4)), (64, 4, 2, 8))
+
+
+@triton.jit
+def _mxgemm_pack_fp4(y, e8, FP32_SOURCE: tl.constexpr = False):
+    """[64, W, h, 8] values and [64, W] E8M0 scales -> [64, W, h] words of eight E2M1 codes. The values are rounded
+    to BF16 first unless ``FP32_SOURCE``."""
     # [row // 16, W, h, row % 16, k]: this shape's default blocked layout is y's accumulator-derived layout.
-    y5 = tl.permute(tl.reshape(y.to(tl.bfloat16), (4, 16, 4, 2, 8)), (0, 2, 3, 1, 4))
+    y5 = tl.permute(tl.reshape(y if FP32_SOURCE else y.to(tl.bfloat16), (4, 16, 4, 2, 8)), (0, 2, 3, 1, 4))
     e5 = tl.permute(tl.reshape(e8.to(tl.uint8), (4, 16, 4)), (0, 2, 1))
     s5 = tl.broadcast_to(e5[:, :, None, :, None], (4, 4, 2, 16, 1))
     q5 = tlx.amd_scaled_downcast_fp4(y5, s5, axis=4)
@@ -2433,7 +2445,7 @@ def _mxgemm_pack_fp4(y, e8):
 
 @triton.jit
 def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm, stride_c_scale,
-                               swiglu_limit, BLOCK_M: tl.constexpr):
+                               swiglu_limit, BLOCK_M: tl.constexpr, AITER_QUANT: tl.constexpr = False):
     """Store silu(gate) * up of a 128x256 tile as MXFP4: 128 rows x 128 packed outputs and their 4 E8M0 scales.
 
     Expects w13 rows permuted by ``permute_w13_for_swiglu_mxfp4``, so each wave's accumulator columns hold whole
@@ -2448,18 +2460,26 @@ def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n,
     # A row's four scales come from four waves: gather them in LDS, then store one word per row.
     s_view = tlx.local_view(tlx.local_alloc((BLOCK_M, 4), tl.int32, 1), 0)
     for half in tl.static_range(2):
-        if half == 0:
+        if AITER_QUANT:
+            ya = _mxgemm_silu_mul_aiter(c00 if half == 0 else c10)
+            yb = _mxgemm_silu_mul_aiter(c01 if half == 0 else c11)
+        elif half == 0:
             ya = _mxgemm_swiglu(c00, swiglu_limit)
             yb = _mxgemm_swiglu(c01, swiglu_limit)
         else:
             ya = _mxgemm_swiglu(c10, swiglu_limit)
             yb = _mxgemm_swiglu(c11, swiglu_limit)
         amax = tl.max(tl.max(tl.maximum(tl.abs(ya), tl.abs(yb)), axis=3), axis=2)
-        # E8M0 = 127 + ceil(log2(amax / 6)): the smallest power-of-two scale that keeps every value within +-6.
-        bits = (amax * 0.16666666666666666).to(tl.int32, bitcast=True)
-        e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-        e8 = tl.minimum(tl.maximum(e8, 1), 254)
-        words = tl.join(_mxgemm_pack_fp4(ya, e8), _mxgemm_pack_fp4(yb, e8))
+        if AITER_QUANT:
+            # AITER dynamic_mxfp4_quant: E8M0 = 127 + (exponent of amax rounded to the nearest power of two) - 2.
+            e8 = ((amax.to(tl.int32, bitcast=True) + 0x200000) & 0x7F800000) >> 23
+            e8 = tl.minimum(tl.maximum(e8 - 2, 0), 254)
+        else:
+            # E8M0 = 127 + ceil(log2(amax / 6)): the smallest power-of-two scale that keeps every value within +-6.
+            bits = (amax * 0.16666666666666666).to(tl.int32, bitcast=True)
+            e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            e8 = tl.minimum(tl.maximum(e8, 1), 254)
+        words = tl.join(_mxgemm_pack_fp4(ya, e8, AITER_QUANT), _mxgemm_pack_fp4(yb, e8, AITER_QUANT))
         tlx.local_store(tlx.local_slice(w_view, [half * 64, 0], [64, 16]), tl.reshape(words, (64, 16)))
         tlx.local_store(tlx.local_slice(s_view, [half * 64, 0], [64, 4]), e8)
     tlx.async_amd_descriptor_store(w_desc, w_view, [c_off_m, pid_n * 16], clamp_bounds=True)
@@ -2625,6 +2645,7 @@ def mxgemm_tdm_pipelined_kernel(
     c_scale_ptr=None,
     stride_c_scale=0,
     swiglu_limit=0.0,
+    AITER_QUANT: tl.constexpr = False,
     ROWS_UPPER_BOUND: tl.constexpr = False,
     dst_row_ptr=None,
     scatter_rows=0,
@@ -3300,7 +3321,7 @@ def mxgemm_tdm_pipelined_kernel(
                 scale_b00 = tlx.require_layout(scale_b00, SCALE_B_LOOP_LAYOUT)
         if EPILOGUE == "swiglu_mxfp4":
             _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm,
-                                       stride_c_scale, swiglu_limit, BLOCK_M)
+                                       stride_c_scale, swiglu_limit, BLOCK_M, AITER_QUANT)
         elif DECODE_EPILOGUE:
             EPI_DTYPE: tl.constexpr = tl.float32 if EPILOGUE == "swiglu_mxfp8" else tl.bfloat16
             e_view = _mxgemm_decode_stage(BLOCK_M, BLOCK_N, EPILOGUE)
