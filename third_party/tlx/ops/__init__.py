@@ -2407,6 +2407,13 @@ def hstu_cross_attn(q, k, v, seq_offsets, max_seq_len, attn_scale, alpha=None, s
     sequence). The first `num_softmax_heads` heads use softmax, the rest SiLU
     scaled by the scalar `attn_scale`. `alpha` defaults to `HEAD_DIM ** -0.5`.
     `shared_kv=True` requires `v is k`.
+
+    On gfx950 the shared-K/V forward builds a schedule from the offsets and
+    caches it, reusing it while the offsets keep their tensor identity and
+    version counter. Writes by a custom kernel do not bump that counter, so
+    callers that rewrite the offsets that way must set
+    `TLX_HSTU_CROSS_ATTN_SHARED_KV_SCHEDULE_CACHE=0`; otherwise a stale
+    schedule might be reused.
     """
     if (seq_offsets_q is None) != (max_q_len is None):
         raise InvalidInput("tlx.ops.hstu_cross_attn takes seq_offsets_q and max_q_len together")

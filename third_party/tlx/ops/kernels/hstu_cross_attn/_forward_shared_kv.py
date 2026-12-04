@@ -23,6 +23,7 @@ groups are dealt to the 8 XCDs by cost in snake order, and each XCD runs its til
 upper bound from host sizes; unused slots exit.
 """
 
+import os
 import weakref
 from typing import Optional
 
@@ -70,6 +71,9 @@ NUM_XCDS = 8
 # Largest (sequence, head) group count ranked by cost; past it the groups go to the XCDs by index, as the MXFP8
 # varlen op does past its `_RANK_MAX_BATCH`.
 RANK_MAX_GROUPS = 4096
+# "0" builds the order table on every call instead of reusing it (see `_schedule`), for offsets written in place by
+# something other than PyTorch.
+SCHEDULE_CACHE_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_SCHEDULE_CACHE"
 
 # --- Softmax. ------------------------------------------------------------------------------------------------------
 
@@ -549,8 +553,13 @@ def _schedule(seq_offsets_q: torch.Tensor, seq_offsets: torch.Tensor, H: int, to
     The slot count is an upper bound from host sizes: an XCD gets at most ceil(groups / 8) groups of at most
     cdiv(max_q_len, BLOCK_M) tiles, and at most total_q // BLOCK_M + Z tiles per head in all. Unfilled slots keep
     zero q rows. Under graph capture the table is built in the graph, so each replay rebuilds it from the offsets
-    as they are then; inference tensors, which keep no version counter, get a new table per call."""
-    if (torch.cuda.is_current_stream_capturing() or seq_offsets_q.is_inference() or seq_offsets.is_inference()):
+    as they are then; inference tensors, which keep no version counter, get a new table per call.
+
+    A cached table is reused while the offsets are the same tensors with the same version counters, so it goes stale
+    if their values change without the counters moving: PyTorch bumps them for its own in-place ops, but not for
+    writes by a custom kernel. Callers that write the offsets that way set `SCHEDULE_CACHE_ENV` to "0"."""
+    if (os.environ.get(SCHEDULE_CACHE_ENV, "1") == "0" or torch.cuda.is_current_stream_capturing()
+            or seq_offsets_q.is_inference() or seq_offsets.is_inference()):
         return _build_schedule(seq_offsets_q, seq_offsets, H, total_q, max_q_len)
     # The table is built asynchronously on the current stream, so another stream must not read it before then.
     stream = torch.cuda.current_stream(seq_offsets.device).cuda_stream
