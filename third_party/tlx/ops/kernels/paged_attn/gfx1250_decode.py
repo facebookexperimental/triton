@@ -638,12 +638,14 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     ring = packed and query_length > 1 and cap_tiles >= 4 * splits
     deep = (packed and query_length == 1 and batch * kv_heads <= 16 and window == 0 and splits > 1
             and table_width > 7 * splits and batch * kv_heads * splits <= 1024)
-    # Bound register use so the prefetch ring can retain five resident waves.
+    # Split rings need room for live operands: a five-wave target spills with
+    # the current compiler. Retain that target for unsplit/fallback schedules.
     _partition[grid](query, key_cache, value_cache, block_tables, context_lens, partial, stats,
                      out, query_length, block_tables.shape[1], splits, 64,
                      max(16, triton.next_power_of_2(query_length * 8)), window, key_cache.ndim == 5, layout, sm_scale,
                      key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep,
-                     num_warps=warps, waves_per_eu=5 if query_length > 1 and key_cache.ndim == 5 else 0)
+                     num_warps=warps,
+                     waves_per_eu=(4 if ring and splits > 1 else 5) if query_length > 1 and packed else 0)
     if splits > 1:
         reduce_columns = 32 if query_length == 1 and splits <= 128 else 64
         _reduce[(triton.cdiv(query_length * 8, reduce_rows), batch * kv_heads,

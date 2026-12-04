@@ -503,7 +503,7 @@ using disjoint warp pairs; its waits count fused copies. Short partitions
 and one-warp q1 retain separate copies because broad fusion regressed the
 short-partition measurements.
 
-The final review changes were compared with PR head `4fa7696d5` on gfx1250
+The review changes were compared with PR head `4fa7696d5` on gfx1250
 using the `c67b03ad` compiler (native compiler sources are unchanged at the
 merged main `0ce9e359`). Both variants shared input/output/workspace addresses.
 The 96-case sweep covered q1/7/8, both cache layouts, 2/4/16 KV heads,
@@ -513,6 +513,27 @@ Old/new latency geomeans were 1.002x warm and 1.002x after a 1GiB cache flush:
 effectively parity. The largest latency increases were 1.8% warm and 4.5%
 flushed. At batch 1, q1 with a 128K bound and actual lengths 64/1025/8193
 took 4.43/4.84/5.93 us versus 4.41/4.82/5.93 us before the changes.
+
+A follow-up against PR head `4fff5cad6`, on the same `c67b03ad` compiler,
+relaxes the occupancy target from five to four waves for packed speculative
+split rings. The kernel bodies and split plans are unchanged. In a fresh ATT
+capture of B64/q8/SWA2048, scratch loads/stores disappear while peak observed
+occupancy remains two waves per SIMD. The 140-case paired sweep passes the
+FP64 and poisoned-workspace replay checks. Across the 69 affected cases,
+old/new latency geomeans are 1.211x warm and 1.141x cache-flushed; the other
+71 cases remain at parity. The worst affected warm result is 0.2% slower;
+the worst affected flushed result is 2.9% slower. Repeating the three short
+graph-capacity cases with 64 flushed samples did not reproduce those losses
+(the largest slowdown was 0.6%). Representative warm kernel
+latencies, with 16Q/2KV and actual lengths equal to the context bound:
+
+| Batch / query / context / attention | Before (us) | After (us) |
+| --- | ---: | ---: |
+| 16 / q8 / 8K / global | 13.97 | 9.62 |
+| 32 / q8 / 8K / global | 19.48 | 14.39 |
+| 64 / q8 / 8K / global | 27.67 | 22.37 |
+| 64 / q8 / 8K / SWA2048 | 13.62 | 10.86 |
+| 8 / q8 / 128K / global | 43.22 | 38.70 |
 
 A historical comparison against the fastest available matched provider from
 [AITER #8129](https://github.com/ROCm/aiter/pull/8129) at `89f89101`, using the
