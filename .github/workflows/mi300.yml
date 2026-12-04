@@ -38,7 +38,12 @@ jobs:
     env:
       # A crashed xdist worker ends the session instead of being respawned: on
       # MI300 the respawn hung the whole step until its 90-minute timeout.
-      PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
+      # test_torchtlx_addmm_row_panel_tail is held out on MI300 until it is
+      # diagnosed: the first full run on a working MI300 hung the GPU right after
+      # it started, and the runner stayed down until AMD reset it.
+      PYTEST_ADDOPTS: >-
+        --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
+        --deselect python/test/unit/tlx_ops/test_addmm_gfx942.py::test_torchtlx_addmm_row_panel_tail
     permissions:
       contents: read
       actions: read  # restore the torch cache saved by warm-torch-cache.yml
