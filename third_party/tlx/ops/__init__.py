@@ -124,14 +124,14 @@ from ._normalization import (
 __all__ = [
     "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
     "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
-    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "rmsnorm_gate", "router_gemm",
-    "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
-    "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
-    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
-    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
-    "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
-    "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
-    "BitwiseInvarianceSpec", "Space"
+    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded", "rmsnorm_gate",
+    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
+    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
+    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
+    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
+    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
+    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
+    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -1113,6 +1113,8 @@ def all_reduce_workspace(max_numel, *, group=None):
     ``max_numel`` elements; write the local partial into it and pass that view to the op. Calls on one workspace
     must not overlap: issue them from one stream or order the streams, and give each concurrent stream its own
     workspace. A failure during setup raises on every rank.
+    ``workspace.err`` (int32) is set on every rank when a bounded wait of ``moe_finalize_sharded`` gives up; after
+    that, ``workspace.reset()`` (collective) must run before the next call of that op.
     ``workspace.close()``, called on every rank of the group, releases the peer mappings; later calls raise.
     """
     import torch
@@ -1183,6 +1185,73 @@ def all_reduce_norm_residual_norm(stream, branch, workspace, *, post_weight=None
     with torch.cuda.device(branch.device):
         return fn(stream, branch, workspace, post_weight, bool(post_norm_input_scale), pre_weight, alpha, beta,
                   post_eps, pre_eps, bool(pre_norm_bf16), out, new_stream)
+
+
+def moe_finalize_sharded(slots, topk_weights, workspace, *, norm_weight=None, eps=1e-6, gain_center=0.0,
+                         accumulate="bf16", out=None, timeout_s=30.0, trap=True, space=None):
+    """MoE finalize of slot rows whose columns are sharded over the ranks of ``workspace``'s group. Forward only.
+
+    With tensor-parallel experts each rank computes its ``C = H / W`` output columns of every routed slot. ``slots``
+    (BF16 ``(T * K, C)``, row ``t * K + k`` for slot ``k`` of token ``t``) holds columns ``[rank * C, (rank + 1) * C)``
+    of each slot row, and ``topk_weights`` is fp32 ``(T, K)``. The op returns this rank's ``C`` columns of
+    ``moe_finalize`` (``input_scale=True``) of the full slot rows, with every slot contributing: for ``x`` a slot row,
+    ``w = bf16(norm_weight + gain_center)`` (BF16 or FP32 ``(H,)``, the whole weight; ``w = 1`` without one),
+    ``n = bf16(x * w)``, ``y = bf16(n * rsqrt(sum(n * n) / H + eps))`` and ``out[t] = bf16(sum_k bf16(y * s))`` in slot
+    order. With ``accumulate="fp32"`` the weighted sum stays in FP32 and is rounded once,
+    ``out[t] = bf16(sum_k n * (rsqrt(sum(n * n) / H + eps) * s))`` in slot order, one fused multiply-add per slot
+    (the contract of SGLang's HIP TP-expert finalize). Only the per-slot sums of squares cross the links: each rank
+    sums its columns in FP32, and the ``W`` partials are added in FP32. ``T`` is at most 64, ``K`` at most 16, the
+    group 2, 4 or 8 GPUs, and ``C`` a power of two from 64 to 4096. Every rank must make the same sequence of calls.
+    The wait for the other ranks' partials gives up after ``timeout_s`` seconds (None: after 2^22 polls), sets
+    ``workspace.err`` on every rank and, with ``trap`` (the default), traps, so a stalled rank aborts the processes
+    instead of the call returning rows built from stale words. The timeout counts from the wait's 64th poll, so ranks
+    whose calls start more than ``timeout_s`` apart (a host stall on one rank) also give up, and with ``trap`` abort
+    every process: set ``timeout_s`` above the host skew the caller can have. With ``trap=False`` the caller checks
+    ``workspace.err``; a call whose wait gave up does not write ``out``, and calls fail fast (no wait, no ``out``)
+    while it is set, until ``workspace.reset()`` (collective). Tensors are contiguous, start 16-byte aligned and
+    live on the workspace's device. Returns ``out`` (BF16 ``(T, C)``), filling it when passed. Only
+    ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    name = "tlx.ops.moe_finalize_sharded"
+    if not isinstance(slots, torch.Tensor) or not isinstance(topk_weights, torch.Tensor):
+        raise InvalidInput(f"{name} expects tensor slots and topk_weights")
+    if getattr(workspace, "closed", False) or not hasattr(workspace, "word_ptrs"):
+        raise InvalidInput(f"{name} expects an open all_reduce_workspace")
+    if topk_weights.ndim != 2 or topk_weights.dtype != torch.float32 or not topk_weights.is_contiguous():
+        raise InvalidInput(f"{name} expects contiguous fp32 topk_weights (T, K)")
+    T, K = topk_weights.shape
+    if (slots.ndim != 2 or slots.dtype != torch.bfloat16 or not slots.is_contiguous() or slots.shape[0] != T * K
+            or slots.device != topk_weights.device):
+        raise InvalidInput(f"{name} expects contiguous BF16 slots (T * K, C) on the device of topk_weights")
+    C = slots.shape[1]
+    W = workspace.world
+    if norm_weight is not None and (not isinstance(norm_weight, torch.Tensor) or norm_weight.shape != (C * W, )
+                                    or norm_weight.dtype not in (torch.bfloat16, torch.float32)
+                                    or not norm_weight.is_contiguous() or norm_weight.device != slots.device):
+        raise InvalidInput(f"{name} expects a contiguous BF16 or FP32 norm_weight of shape ({C * W},)")
+    if norm_weight is None and gain_center != 0.0:
+        raise InvalidInput(f"{name}: gain_center needs norm_weight")
+    if accumulate not in ("bf16", "fp32"):
+        raise InvalidInput(f"{name} expects accumulate 'bf16' or 'fp32'; got {accumulate!r}")
+    if out is not None and (not isinstance(out, torch.Tensor) or out.shape != (T, C) or out.dtype != torch.bfloat16
+                            or not out.is_contiguous() or out.device != slots.device):
+        raise InvalidInput(f"{name} expects a contiguous BF16 out of shape ({T}, {C})")
+    if timeout_s is not None and not 0 < timeout_s < math.inf:
+        raise InvalidInput(f"{name} expects a positive finite timeout_s or None; got {timeout_s!r}")
+    tensors = [t for t in (slots, topk_weights, norm_weight, out) if t is not None]
+    if any(t.device != workspace.device or t.data_ptr() % 16 for t in tensors):
+        raise InvalidInput(f"{name} expects 16-byte aligned tensors on the workspace's device")
+    space_name, invariance = _normalize_space_arg("moe_finalize_sharded", space)
+    _check_single_config_space("moe_finalize_sharded", space_name)
+    fn, spec = impl_for("moe_finalize_sharded", device=slots.device)
+    check_inputs(spec, dtype=slots.dtype, T=T, K=K, C=C, world=W)
+    check_backward(spec, slots, topk_weights, norm_weight, out)
+    _check_enforced("moe_finalize_sharded", spec, invariance)
+    with torch.cuda.device(slots.device):
+        return fn(slots, topk_weights, workspace, norm_weight, float(eps), float(gain_center), out, accumulate,
+                  timeout_s, bool(trap))
 
 
 def router_gemm(x, weight, *, out=None, space=None):

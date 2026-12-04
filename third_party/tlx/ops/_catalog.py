@@ -158,6 +158,18 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="mm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.mm.sm107:mm",
+        invariant_vocab=_GEMM_DIMS,
+        enforces_invariance=True,
+        dtypes=_FP16,
+        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        requires=frozenset({"tma", "tmem"}),
+        default_space="full",
+    ),
+    OpSpec(
+        op="mm",
         arch="gfx942",
         variant="direct_load",
         impl="triton.tlx.ops.kernels.mm.gfx942:mm",
@@ -267,6 +279,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="grouped_gemm",
+        arch="sm107",
+        variant="ws",
+        impl="triton.tlx.ops.kernels.grouped_gemm.sm107:grouped_gemm",
+        invariant_vocab=_GROUPED_GEMM_DIMS,
+        dtypes=frozenset({"float16", "bfloat16"}),
+        accepts=lambda d: all(stride * d["elem_bytes"] % 16 == 0
+                              for stride in d["row_strides"]) and all(ptr % 16 == 0 for ptr in d["base_ptrs"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="mm_mxfp",
         arch="sm100",
         variant="ws_mxfp8",
@@ -334,7 +357,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="sm100",
         variant="ws_persistent_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -345,7 +368,7 @@ CATALOG: tuple[OpSpec, ...] = (
         op="grouped_gemm_mxfp8",
         arch="gfx950",
         variant="persistent_warp_pipeline_mxfp8",
-        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950:grouped_gemm_mxfp8",
+        impl="triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950:grouped_gemm_mxfp8",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         accepts=lambda d: all(row_bytes % 16 == 0 for row_bytes in d["row_bytes"]) and all(ptr % 16 == 0
@@ -416,6 +439,17 @@ CATALOG: tuple[OpSpec, ...] = (
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm.gfx950:all_reduce_norm_residual_norm",
         dtypes=_BF16,
         accepts=lambda d: d["world"] in (2, 4, 8) and d["H"] in (4096, 8192, 16384),
+    ),
+    OpSpec(
+        op="moe_finalize_sharded",
+        arch="gfx950",
+        variant="token_rows_word_exchange",
+        impl="triton.tlx.ops.kernels.collectives.fused.moe_finalize_sharded.gfx950:moe_finalize_sharded",
+        dtypes=_BF16,
+        # The word buffer holds 64 tokens x 16 slots per source rank; tl.arange over ranks and columns needs powers of
+        # two, and the launcher's warp counts cover rows of up to 4096 columns.
+        accepts=lambda d: 0 <= d["T"] <= 64 and 0 < d["K"] <= 16 and d["world"] in
+        (2, 4, 8) and 64 <= d["C"] <= 4096 and d["C"] & (d["C"] - 1) == 0,
     ),
     OpSpec(
         op="rmsnorm_gate",

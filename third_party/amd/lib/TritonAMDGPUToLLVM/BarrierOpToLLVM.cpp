@@ -4,6 +4,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -212,6 +213,25 @@ struct WorkgroupBarrierWaitOpConversion
     return success();
   }
 };
+
+// tlx.fence("gpu" / "sys"): an acq_rel fence at agent or system scope. On
+// gfx9 this drains the wave's outstanding memory operations and writes back
+// (and invalidates) the caches that scope requires.
+struct ThreadFenceOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    // No syncscope is the system scope.
+    StringAttr syncscope =
+        op.getScope() == "gpu" ? rewriter.getStringAttr("agent") : StringAttr();
+    rewriter.replaceOpWithNewOp<LLVM::FenceOp>(
+        op, LLVM::AtomicOrdering::acq_rel, syncscope);
+    return success();
+  }
+};
 } // namespace
 
 void mlir::triton::AMD::populateBarrierOpToLLVMPatterns(
@@ -224,4 +244,5 @@ void mlir::triton::AMD::populateBarrierOpToLLVMPatterns(
   patterns.add<ClusterBarrierWaitOpConversion>(typeConverter, benefit);
   patterns.add<WorkgroupBarrierSignalOpConversion>(typeConverter, benefit);
   patterns.add<WorkgroupBarrierWaitOpConversion>(typeConverter, benefit);
+  patterns.add<ThreadFenceOpConversion>(typeConverter, benefit);
 }

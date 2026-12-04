@@ -44,6 +44,10 @@ conv1d_to_mm: bool = os.environ.get("TORCHINDUCTOR_TLX_CONV1D_TO_MM", "1") == "1
 # dgrads in it into one TLX template kernel (see layernorm_bwd._plan). Only under tlx_mode.
 layernorm_bwd: bool = os.environ.get("TORCHINDUCTOR_TLX_LAYERNORM_BWD", "1") == "1"
 
+# Rewrite cat([gelu(h_i)]) as gelu(cat([h_i])) so a stacked bmm operand runs one GELU
+# per element (see stacked_gelu). Only under tlx_mode.
+stacked_gelu: bool = os.environ.get("TORCHINDUCTOR_TLX_STACKED_GELU", "1") == "1"
+
 # Extends the persistent threshold of gfx942 INNER reductions under tlx_mode;
 # each such reduction is timed against its looped kernel. Set to 0 to opt out.
 gfx942_persistent_inner_reductions: bool = (

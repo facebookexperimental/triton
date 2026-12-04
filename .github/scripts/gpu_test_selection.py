@@ -17,6 +17,9 @@ PATH_FILTERS = REPO_ROOT / ".github/gpu-test-paths.json"
 SUITES = REPO_ROOT / ".github/gpu-test-suites.json"
 BUMP_PREFIX = "scratch/meta-llvm-bump/"
 WORKFLOW = ".github/workflows/gpu-tests.yml"
+# Skipped in every run. Runs for fork PRs get no repository variables, so GPU_CI_SKIP_PLATFORMS cannot stop a
+# platform there.
+PAUSED_PLATFORMS = ("b200", )
 
 KERNEL_PREFIXES = ("third_party/tlx/tutorials/", "third_party/tlx/ops/")
 
@@ -708,14 +711,20 @@ def main():
                     suite["files"] = []
         selection_note = f"Manual platform list: {','.join(platforms)}. Other platforms are not covered by this run."
     skipped = [platform for platform in plan["gpu"] if platform in os.environ.get("GPU_CI_SKIP_PLATFORMS", "")]
-    for platform in skipped:
+    paused = [platform for platform in plan["gpu"] if platform in PAUSED_PLATFORMS and platform not in skipped]
+    for platform in skipped + paused:
         for suite in plan["gpu"][platform].values():
             suite["files"] = []
     plan["build"] = any(suite["files"] for groups in plan["gpu"].values() for suite in groups.values())
+    notes = []
     if skipped:
-        skip_note = f"GPU_CI_SKIP_PLATFORMS skips {','.join(skipped)}; this run does not cover them."
-        selection_note = (selection_note + "\n\n" if selection_note else "") + skip_note
-        print(f"::warning::{skip_note}")
+        notes.append(f"GPU_CI_SKIP_PLATFORMS skips {','.join(skipped)}; this run does not cover them.")
+    if paused:
+        notes.append(f"PAUSED_PLATFORMS in gpu_test_selection.py skips {','.join(paused)}; "
+                     "this run does not cover them.")
+    for note in notes:
+        selection_note = (selection_note + "\n\n" if selection_note else "") + note
+        print(f"::warning::{note}")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     print(json.dumps(plan, indent=2))
     selection = {platform: any(step["files"] for step in steps.values()) for platform, steps in plan["gpu"].items()}

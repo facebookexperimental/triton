@@ -1922,7 +1922,7 @@ class TestSm90LayerNormBwd(TestCase):
             self.assertLess(float((a.double() - e.double()).norm() / e.double().norm()), 5e-3)
 
     def test_add_with_alpha_is_a_leaf(self):
-        from triton.language.extra.tlx.inductor import layernorm_bwd
+        from triton.language.extra.tlx.inductor.passes import layernorm_bwd
 
         graph = torch.fx.Graph()
         a, b = graph.placeholder("a"), graph.placeholder("b")
@@ -1995,7 +1995,7 @@ class TestSm90LayerNormBwd(TestCase):
         self._assert_close(out, ref)
 
     def test_eager_reference_unused_outputs_do_not_alias(self):
-        from triton.language.extra.tlx.inductor import layernorm_bwd  # noqa: F401
+        from triton.language.extra.tlx.inductor.passes import layernorm_bwd  # noqa: F401
 
         t, x = (torch.randn((4, 8, 128), device=GPU_TYPE) for _ in range(2))
         mean, rstd = torch.zeros((4, 8), device=GPU_TYPE), torch.ones((4, 8), device=GPU_TYPE)
@@ -2003,7 +2003,7 @@ class TestSm90LayerNormBwd(TestCase):
         self.assertEqual((dgamma.numel(), dbeta.numel()), (0, 0))
 
     def test_missing_meta_val_declines(self):
-        from triton.language.extra.tlx.inductor import layernorm_bwd
+        from triton.language.extra.tlx.inductor.passes import layernorm_bwd
 
         graph = torch.fx.Graph()
         a, w = graph.placeholder("a"), graph.placeholder("w")
@@ -2036,6 +2036,179 @@ class TestSm90LayerNormBwd(TestCase):
         with config.patch(post_grad_custom_post_pass=Check()):
             _, code = self._train(model, (x, pos), "allow")
         self.assertIn(_LAYERNORM_BWD_TEMPLATE, code)
+        self.assertEqual(missing, [])
+
+
+class _StackedGeluBmm(nn.Module):
+    """The batch-linear form: per-sequence linear + GELU, stacked into one bmm."""
+
+    def __init__(self, nseq, d, h, out):
+        super().__init__()
+        self.up = nn.ModuleList(nn.Linear(d, h) for _ in range(nseq))
+        self.down = nn.Parameter(torch.randn(nseq, h, out) / h**0.5)
+
+    def forward(self, *xs):
+        return torch.bmm(torch.stack([F.gelu(up(x)) for up, x in zip(self.up, xs)]), self.down)
+
+
+class TestStackedGelu(TestCase):
+    """The post-grad cat([gelu(h_i)]) -> gelu(cat([h_i])) rewrite."""
+
+    def _run(self, model, xs, tlx_mode):
+        torch._dynamo.reset()
+        compiled = torch.compile(model, dynamic=False,
+                                 options={"triton.tlx_mode": tlx_mode, "force_disable_caches": True})
+        out, codes = run_and_get_code(lambda: compiled(*xs))
+        return out, "\n".join(codes)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_one_gelu_per_element(self):
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        torch.manual_seed(0)
+        model = _StackedGeluBmm(4, 64, 256, 128).to(GPU_TYPE, torch.bfloat16)
+        xs = [torch.randn(4096, 64, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(4)]
+        with torch.no_grad():
+            ref, code = self._run(model, xs, None)
+            self.assertEqual(code.count("libdevice.erf("), 4)
+            out, code = self._run(model, xs, "allow")
+        self.assertEqual(code.count("libdevice.erf("), 1)
+        # The GELU rewrite is exact; the two arms may still pick different GEMM kernels.
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_mixed_inputs_stay_stock(self):
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        def f(a, b):
+            return torch.stack([F.gelu(a), b]) * 2
+
+        a, b = (torch.randn(1024, 256, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(2))
+        torch._dynamo.reset()
+        compiled = torch.compile(f, options={"triton.tlx_mode": "allow", "force_disable_caches": True})
+        out, codes = run_and_get_code(compiled, a, b)
+        self.assertTrue(torch.equal(out, f(a, b)))
+        self.assertEqual("\n".join(codes).count("libdevice.erf("), 1)
+
+    def _post_grad_erfs(self, f, xs):
+        """``aten.erf`` nodes left after the post-grad passes in the ``allow`` compile of ``f``."""
+        from torch._inductor.custom_graph_pass import CustomGraphPass
+
+        erfs = []
+
+        class Count(CustomGraphPass):
+
+            def __call__(self, graph):
+                erfs.append(len(graph.find_nodes(op="call_function", target=torch.ops.aten.erf.default)))
+
+            def uuid(self):
+                return None
+
+        torch._dynamo.reset()
+        compiled = torch.compile(f, options={"triton.tlx_mode": "allow", "force_disable_caches": True})
+        with config.patch(post_grad_custom_post_pass=Count()):
+            out = compiled(*xs)
+        for a, e in zip(out, f(*xs), strict=True):
+            torch.testing.assert_close(a, e)
+        return erfs
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_gelu_with_other_user_stays_stock(self):
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        def f(*xs):
+            gs = [F.gelu(x) for x in xs]
+            return torch.stack(gs) * 2, gs[0] + 1
+
+        xs = [torch.randn(1024, 256, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(3)]
+        self.assertEqual(self._post_grad_erfs(f, xs), [3])
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_more_inputs_than_pointwise_cat_stay_stock(self):
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+
+        def f(*xs):
+            return torch.stack([F.gelu(x) for x in xs]) * 2,
+
+        n = config.max_complex_pointwise_cat_inputs + 1
+        xs = [torch.randn(1024, 256, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(n)]
+        self.assertEqual(self._post_grad_erfs(f, xs), [n])
+
+    @staticmethod
+    def _gelu_graph(scale=0.5**0.5, view=False):
+        """``(h, out)`` of a hand-built bf16 GELU; ``scale=None`` makes the erf scale a placeholder."""
+        aten, prims = torch.ops.aten, torch.ops.prims
+        graph = torch.fx.Graph()
+        h = graph.placeholder("h")
+        h.meta["val"] = torch.empty(4, 8, dtype=torch.bfloat16)
+        if scale is None:
+            scale = graph.placeholder("scale")
+        x = graph.call_function(prims.convert_element_type.default, (h, torch.float32))
+        erf = graph.call_function(aten.erf.default, (graph.call_function(aten.mul.Tensor, (x, scale)), ))
+        one_plus = graph.call_function(aten.add.Tensor, (erf, 1))
+        gelu = graph.call_function(aten.mul.Tensor, (graph.call_function(aten.mul.Tensor, (x, 0.5)), one_plus))
+        out = graph.call_function(prims.convert_element_type.default, (gelu, torch.bfloat16))
+        out.meta["val"] = torch.empty(4, 8, dtype=torch.bfloat16)
+        if view:
+            out = graph.call_function(aten.view.default, (out, [32]))
+        graph.output(out)
+        return h, out
+
+    def test_tensor_erf_scale_declines(self):
+        from triton.language.extra.tlx.inductor.passes import stacked_gelu
+
+        h, out = self._gelu_graph()
+        self.assertIs(stacked_gelu._gelu_input(out), h)
+        _, out = self._gelu_graph(scale=None)
+        self.assertIsNone(stacked_gelu._gelu_input(out))
+
+    def test_inexact_erf_scale_declines(self):
+        from triton.language.extra.tlx.inductor.passes import stacked_gelu
+
+        _, out = self._gelu_graph(scale=0.5**0.5 + 1e-14)
+        self.assertIsNone(stacked_gelu._gelu_input(out))
+
+    def test_view_without_meta_val_declines(self):
+        from triton.language.extra.tlx.inductor.passes import stacked_gelu
+
+        h, view = self._gelu_graph(view=True)
+        self.assertIsNone(stacked_gelu._cat_part(view))
+        view.meta["val"] = torch.empty(32, dtype=torch.bfloat16)
+        self.assertEqual(stacked_gelu._cat_part(view), (h, [32], None))
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
+    def test_inserted_nodes_have_meta_val(self):
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+        from torch._inductor.custom_graph_pass import CustomGraphPass
+
+        seen, missing = [], []
+
+        class Check(CustomGraphPass):
+            # Runs before post-grad refreshes fake tensors, right after the rewrite.
+
+            def __call__(self, graph):
+                for erf in graph.find_nodes(op="call_function", target=torch.ops.aten.erf.default):
+                    near, frontier = [], [erf]
+                    for _ in range(5):
+                        frontier = [n for f in frontier for n in f.all_input_nodes if n.op == "call_function"]
+                        near += frontier
+                    near += [erf, *erf.users]
+                    seen.append(erf)
+                    missing.extend(n for n in near if "val" not in n.meta)
+
+            def uuid(self):
+                return None
+
+        def f(*xs):
+            return torch.stack([F.gelu(x) for x in xs]) * 2
+
+        xs = [torch.randn(1024, 256, device=GPU_TYPE, dtype=torch.bfloat16) for _ in range(3)]
+        torch._dynamo.reset()
+        compiled = torch.compile(f, options={"triton.tlx_mode": "allow", "force_disable_caches": True})
+        with config.patch(post_grad_custom_post_pass=Check()):
+            _, codes = run_and_get_code(compiled, *xs)
+        self.assertEqual("\n".join(codes).count("libdevice.erf("), 1)
+        self.assertEqual(len(seen), 1)
         self.assertEqual(missing, [])
 
 

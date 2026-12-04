@@ -69,4 +69,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttg.barrier gpu global_read|global_write
     tt.return
   }
+
+  // COMMON-LABEL: llvm.func @lower_thread_fence
+  tt.func @lower_thread_fence() {
+    // COMMON: llvm.fence syncscope("agent") acq_rel
+    // COMMON-NEXT: llvm.fence acq_rel
+    ttng.fence {scope = "gpu"}
+    ttng.fence {scope = "sys"}
+    tt.return
+  }
 }

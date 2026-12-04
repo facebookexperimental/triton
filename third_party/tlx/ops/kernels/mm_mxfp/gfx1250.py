@@ -40,6 +40,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
+from triton.language.extra.libdevice import fast_tanhf
 
 from triton.tools.mxfp import MXFP4Tensor
 
@@ -328,8 +329,10 @@ def mxgemm_issue_loads(
     CLAMP_BOUNDS: tl.constexpr = False,
     B_SCALE_PRESHUFFLE: tl.constexpr = None,
     B_PRESHUFFLE: tl.constexpr = False,
+    SCALE_CLAMP_BOUNDS: tl.constexpr = None,
 ):
     B_SCALE_PRESHUFFLED: tl.constexpr = SCALE_PRESHUFFLE if B_SCALE_PRESHUFFLE is None else B_SCALE_PRESHUFFLE
+    SCALE_CLAMP: tl.constexpr = CLAMP_BOUNDS if SCALE_CLAMP_BOUNDS is None else SCALE_CLAMP_BOUNDS
     slot = load_idx % NUM_BUFFERS if load_slot is None else load_slot
     if CLUSTER_SIZE > 1 and CLUSTER_MULTICAST:
         tl.static_assert(WITH_A_SCALE and TDM_FUSION != "none")
@@ -395,9 +398,9 @@ def mxgemm_issue_loads(
             (mxgemm_position_load_descriptor(a_desc, a_offsets, pred, CLAMP_BOUNDS), a_view, 1 * WAVE_MASK_REPEAT),
             (mxgemm_position_load_descriptor(b_desc, b_offsets, pred, CLAMP_BOUNDS), b_view, 2 * WAVE_MASK_REPEAT),
             (mxgemm_position_load_descriptor(a_scale_desc, a_scale_offsets, pred,
-                                             CLAMP_BOUNDS), tlx.local_view(a_scale_buf, slot), 4 * WAVE_MASK_REPEAT),
+                                             SCALE_CLAMP), tlx.local_view(a_scale_buf, slot), 4 * WAVE_MASK_REPEAT),
             (mxgemm_position_load_descriptor(b_scale_desc, b_scale_offsets, pred,
-                                             CLAMP_BOUNDS), tlx.local_view(b_scale_buf, slot), 8 * WAVE_MASK_REPEAT),
+                                             SCALE_CLAMP), tlx.local_view(b_scale_buf, slot), 8 * WAVE_MASK_REPEAT),
         ], multicast_masks=all_masks)
     elif TDM_FUSION == "2way":
         tlx.async_amd_descriptor_load_fused([
@@ -406,9 +409,9 @@ def mxgemm_issue_loads(
         ], multicast_masks=data_masks)
         if WITH_A_SCALE:
             tlx.async_amd_descriptor_load_fused([
-                (mxgemm_position_load_descriptor(a_scale_desc, a_scale_offsets, pred, CLAMP_BOUNDS),
-                 tlx.local_view(a_scale_buf, slot), 3 * WAVE_MASK_REPEAT),
-                (mxgemm_position_load_descriptor(b_scale_desc, b_scale_offsets, pred, CLAMP_BOUNDS),
+                (mxgemm_position_load_descriptor(a_scale_desc, a_scale_offsets, pred,
+                                                 SCALE_CLAMP), tlx.local_view(a_scale_buf, slot), 3 * WAVE_MASK_REPEAT),
+                (mxgemm_position_load_descriptor(b_scale_desc, b_scale_offsets, pred, SCALE_CLAMP),
                  tlx.local_view(b_scale_buf, slot), 12 * WAVE_MASK_REPEAT),
             ], multicast_masks=data_masks)
         else:
@@ -421,9 +424,9 @@ def mxgemm_issue_loads(
             # transfers before the larger payload copies.
             tlx.async_amd_descriptor_load_fused([
                 (mxgemm_position_load_descriptor(a_scale_desc, a_scale_offsets, pred,
-                                                 CLAMP_BOUNDS), tlx.local_view(a_scale_buf, slot), A_WAVES),
+                                                 SCALE_CLAMP), tlx.local_view(a_scale_buf, slot), A_WAVES),
                 (mxgemm_position_load_descriptor(b_scale_desc, b_scale_offsets, pred,
-                                                 CLAMP_BOUNDS), tlx.local_view(b_scale_buf, slot), B_WAVES),
+                                                 SCALE_CLAMP), tlx.local_view(b_scale_buf, slot), B_WAVES),
             ], multicast_masks=data_masks)
         tlx.async_amd_descriptor_load_fused([
             (mxgemm_position_load_descriptor(a_desc, a_offsets, pred, CLAMP_BOUNDS), a_view, A_WAVES),
@@ -432,9 +435,9 @@ def mxgemm_issue_loads(
         if not SCALES_FIRST:
             tlx.async_amd_descriptor_load_fused([
                 (mxgemm_position_load_descriptor(a_scale_desc, a_scale_offsets, pred,
-                                                 CLAMP_BOUNDS), tlx.local_view(a_scale_buf, slot), A_WAVES),
+                                                 SCALE_CLAMP), tlx.local_view(a_scale_buf, slot), A_WAVES),
                 (mxgemm_position_load_descriptor(b_scale_desc, b_scale_offsets, pred,
-                                                 CLAMP_BOUNDS), tlx.local_view(b_scale_buf, slot), B_WAVES),
+                                                 SCALE_CLAMP), tlx.local_view(b_scale_buf, slot), B_WAVES),
             ], multicast_masks=data_masks)
     else:
         tl.static_assert(TDM_FUSION == "none", "TDM_FUSION must be one of: none, 2way, 4way, partial")
@@ -473,6 +476,7 @@ def mxgemm_load_a_operand(
     BOTH: tl.constexpr = False,
     W4A4_NATIVE: tl.constexpr = False,
     A8W4_NATIVE: tl.constexpr = False,
+    WMMA_SCALE_LAYOUT: tl.constexpr = False,
 ):
     # LOAD bit 0 reads the payload and bit 1 the scale; a skipped part returns
     # the other part as a placeholder. BOTH reads a wave256 scale slot whole
@@ -524,6 +528,12 @@ def mxgemm_load_a_operand(
         elif A8W4_NATIVE:
             SCALE_A_LAYOUT: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 0), (1, )))
             scale_a = tlx.local_load(scale_a_view, layout=SCALE_A_LAYOUT, relaxed=RELAXED)
+        elif WMMA_SCALE_LAYOUT:
+            # The 64x128 E2M1 subtile's WMMA scale layout with tiles_per_warp (2, 1): reading straight into it
+            # keeps loop-carried scales out of an LDS round trip.
+            tl.static_assert(subtile_m == 64 and subtile_k == 128 and DIV_FACTOR_A == 2)
+            SCALE_A_LAYOUT: tl.constexpr = tlx.layout(shape=((16, 2, 4), (4, 2, 2)), stride=((4, 0, 0), (1, 64, 128)))
+            scale_a = tlx.local_load(scale_a_view, layout=SCALE_A_LAYOUT, relaxed=RELAXED)
         else:
             scale_a = tlx.local_load(scale_a_view, relaxed=RELAXED)
     else:
@@ -565,6 +575,7 @@ def mxgemm_load_b_operand(
     W4A4_NATIVE: tl.constexpr = False,
     A8W4_NATIVE: tl.constexpr = False,
     B_WMMA_ORDER: tl.constexpr = False,
+    WMMA_SCALE_LAYOUT: tl.constexpr = False,
 ):
     slot = wmma_idx % NUM_BUFFERS
     BLOCK_K_PACKED_B: tl.constexpr = BLOCK_K // DIV_FACTOR_B
@@ -622,6 +633,10 @@ def mxgemm_load_b_operand(
             scale_b = tlx.local_load(scale_b_view, layout=SCALE_B_LAYOUT, relaxed=RELAXED)
         elif A8W4_NATIVE:
             SCALE_B_LAYOUT: tl.constexpr = tlx.layout(shape=((128, ), (4, 2)), stride=((4, ), (1, 512)))
+            scale_b = tlx.local_load(scale_b_view, layout=SCALE_B_LAYOUT, relaxed=RELAXED)
+        elif WMMA_SCALE_LAYOUT:
+            tl.static_assert(subtile_n == 128 and subtile_k == 128 and DIV_FACTOR_B == 2)
+            SCALE_B_LAYOUT: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 128), (1, )))
             scale_b = tlx.local_load(scale_b_view, layout=SCALE_B_LAYOUT, relaxed=RELAXED)
         else:
             scale_b = tlx.local_load(scale_b_view, relaxed=RELAXED)
@@ -2317,6 +2332,147 @@ def _mxgemm_load_b_operand_split(
 
 
 @triton.jit
+def _mxgemm_w4a4_lean_step(c00, c01, c10, c11, a_buf, a_scale_buf, b_buf, b_scale_buf, wmma_idx, FULL: tl.constexpr):
+    """One K step of the 128x256x256 W4A4 tile: read the stage's operands, then its 8 WMMAs (4 when only the upper
+    64 rows are valid)."""
+    fa00, fsa00 = mxgemm_load_a_operand(a_buf, a_scale_buf, wmma_idx, 0, 0, 128, 256, 2, 32, 8, 1, 4, 2, 2, 2, False,
+                                        True, RELAXED=True, WMMA_SCALE_LAYOUT=True)
+    fb00, fsb00 = mxgemm_load_b_operand(b_buf, b_scale_buf, wmma_idx, 0, 0, 256, 256, 2, 32, 8, 2, 4, 2, 2, 2, True,
+                                        True, RELAXED=True, B_PRESHUFFLE=True, WMMA_SCALE_LAYOUT=True)
+    fb01, fsb01 = mxgemm_load_b_operand(b_buf, b_scale_buf, wmma_idx, 0, 1, 256, 256, 2, 32, 8, 2, 4, 2, 2, 2, True,
+                                        True, RELAXED=True, B_PRESHUFFLE=True, WMMA_SCALE_LAYOUT=True)
+    if FULL:
+        fa10, fsa10 = mxgemm_load_a_operand(a_buf, a_scale_buf, wmma_idx, 1, 0, 128, 256, 2, 32, 8, 1, 4, 2, 2, 2,
+                                            False, True, RELAXED=True, WMMA_SCALE_LAYOUT=True)
+    fa01, fsa01 = mxgemm_load_a_operand(a_buf, a_scale_buf, wmma_idx, 0, 1, 128, 256, 2, 32, 8, 1, 4, 2, 2, 2, False,
+                                        True, RELAXED=True, WMMA_SCALE_LAYOUT=True)
+    fb10, fsb10 = mxgemm_load_b_operand(b_buf, b_scale_buf, wmma_idx, 1, 0, 256, 256, 2, 32, 8, 2, 4, 2, 2, 2, True,
+                                        True, RELAXED=True, B_PRESHUFFLE=True, WMMA_SCALE_LAYOUT=True)
+    fb11, fsb11 = mxgemm_load_b_operand(b_buf, b_scale_buf, wmma_idx, 1, 1, 256, 256, 2, 32, 8, 2, 4, 2, 2, 2, True,
+                                        True, RELAXED=True, B_PRESHUFFLE=True, WMMA_SCALE_LAYOUT=True)
+    if FULL:
+        fa11, fsa11 = mxgemm_load_a_operand(a_buf, a_scale_buf, wmma_idx, 1, 1, 128, 256, 2, 32, 8, 1, 4, 2, 2, 2,
+                                            False, True, RELAXED=True, WMMA_SCALE_LAYOUT=True)
+    c00 = tlx.dot_scaled(fa00, fsa00, "e2m1", fb00, fsb00, "e2m1", c00, tiles_per_warp=(2, 1))
+    c01 = tlx.dot_scaled(fa00, fsa00, "e2m1", fb01, fsb01, "e2m1", c01, tiles_per_warp=(2, 1))
+    if FULL:
+        c10 = tlx.dot_scaled(fa10, fsa10, "e2m1", fb00, fsb00, "e2m1", c10, tiles_per_warp=(2, 1))
+        c11 = tlx.dot_scaled(fa10, fsa10, "e2m1", fb01, fsb01, "e2m1", c11, tiles_per_warp=(2, 1))
+    c00 = tlx.dot_scaled(fa01, fsa01, "e2m1", fb10, fsb10, "e2m1", c00, tiles_per_warp=(2, 1))
+    c01 = tlx.dot_scaled(fa01, fsa01, "e2m1", fb11, fsb11, "e2m1", c01, tiles_per_warp=(2, 1))
+    if FULL:
+        c10 = tlx.dot_scaled(fa11, fsa11, "e2m1", fb10, fsb10, "e2m1", c10, tiles_per_warp=(2, 1))
+        c11 = tlx.dot_scaled(fa11, fsa11, "e2m1", fb11, fsb11, "e2m1", c11, tiles_per_warp=(2, 1))
+    return c00, c01, c10, c11
+
+
+@triton.jit
+def _mxgemm_w4a4_lean_k_loop(c00, c01, c10, c11, a_desc, b_desc, a_scale_desc, b_scale_desc, a_buf, b_buf, a_scale_buf,
+                             b_scale_buf, load_idx, wmma_idx, K_ITERS, FULL: tl.constexpr):
+    """The two-buffer 128x256x256 W4A4 K loop after the prologue has issued stages 0 and 1.
+
+    Each step waits for its stage, runs it, then refills the freed slot, so the loop needs only the stage wait and
+    the slot's reuse barrier. The load descriptors are carried and advanced by one K step per refill. Only the A
+    scales keep clamped bounds: their 16-column box over-reads 8 columns at the last K step, while the A and B
+    payloads and the B scales tile K exactly.
+    """
+    la = mxgemm_position_load_descriptor(a_desc, [0, load_idx * 128], None, False)
+    lb = mxgemm_position_load_descriptor(b_desc, [0, load_idx * 128 * 128], None, False)
+    lsa = mxgemm_position_load_descriptor(a_scale_desc, [0, load_idx * 8], None, True)
+    lsb = mxgemm_position_load_descriptor(b_scale_desc, [0, load_idx * 1024], None, False)
+    for _ in tl.range(0, K_ITERS - 2):
+        tlx.async_amd_descriptor_wait(2)
+        c00, c01, c10, c11 = _mxgemm_w4a4_lean_step(c00, c01, c10, c11, a_buf, a_scale_buf, b_buf, b_scale_buf,
+                                                    wmma_idx, FULL)
+        wmma_idx += 1
+        slot = load_idx % 2
+        tlx.async_amd_descriptor_load_fused([(la, tlx.local_view(a_buf, slot), 3), (lb, tlx.local_view(b_buf,
+                                                                                                       slot), 12)])
+        tlx.async_amd_descriptor_load_fused([(lsa, tlx.local_view(a_scale_buf, slot), 3),
+                                             (lsb, tlx.local_view(b_scale_buf, slot), 12)])
+        load_idx += 1
+        la = mxgemm_position_load_descriptor(la, [0, 128], None, False)
+        lb = mxgemm_position_load_descriptor(lb, [0, 128 * 128], None, False)
+        lsa = mxgemm_position_load_descriptor(lsa, [0, 8], None, True)
+        lsb = mxgemm_position_load_descriptor(lsb, [0, 1024], None, False)
+    for t in tl.static_range(2):
+        # No refills: each tail step waits for one fewer outstanding stage.
+        tlx.async_amd_descriptor_wait((1 - t) * 2)
+        c00, c01, c10, c11 = _mxgemm_w4a4_lean_step(c00, c01, c10, c11, a_buf, a_scale_buf, b_buf, b_scale_buf,
+                                                    wmma_idx, FULL)
+        wmma_idx += 1
+    return c00, c01, c10, c11
+
+
+@triton.jit
+def _mxgemm_swiglu(c, swiglu_limit):
+    """[64, 128] accumulator quadrant, column 32 W + 16 t + 8 h + 2 k + gu (gu 0 = gate, 1 = up) -> silu(gate) * up
+    as [64, W, h, 4 t + k]."""
+    gate, up = tl.split(tl.reshape(c, (64, 4, 2, 2, 4, 2)))
+    gate = tl.minimum(gate, swiglu_limit)
+    up = tl.maximum(tl.minimum(up, swiglu_limit), -swiglu_limit)
+    # silu(g) = g * (0.5 + 0.5 * tanh(g / 2)): one transcendental per output.
+    y = gate * (0.5 + 0.5 * fast_tanhf(gate * 0.5)) * up
+    return tl.reshape(tl.permute(y, (0, 1, 3, 2, 4)), (64, 4, 2, 8))
+
+
+@triton.jit
+def _mxgemm_pack_fp4(y, e8):
+    """[64, W, h, 8] values and [64, W] E8M0 scales -> [64, W, h] words of eight E2M1 codes."""
+    # [row // 16, W, h, row % 16, k]: this shape's default blocked layout is y's accumulator-derived layout.
+    y5 = tl.permute(tl.reshape(y.to(tl.bfloat16), (4, 16, 4, 2, 8)), (0, 2, 3, 1, 4))
+    e5 = tl.permute(tl.reshape(e8.to(tl.uint8), (4, 16, 4)), (0, 2, 1))
+    s5 = tl.broadcast_to(e5[:, :, None, :, None], (4, 4, 2, 16, 1))
+    q5 = tlx.amd_scaled_downcast_fp4(y5, s5, axis=4)
+    # The convert's own result layout: bytes and row // 16 in registers, 16 rows and h on lanes, W on waves.
+    Q5_LAYOUT: tl.constexpr = tlx.layout(shape=((16, 2, 4), (4, 4)), stride=((4, 64, 128), (1, 512)))
+    q5 = tlx.require_layout(q5, Q5_LAYOUT)
+    w5 = tl.sum(q5.to(tl.int32) << (tl.arange(0, 4) * 8)[None, None, None, None, :], axis=4)
+    return tl.reshape(tl.permute(w5, (0, 3, 1, 2)), (64, 4, 2))
+
+
+@triton.jit
+def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm, stride_c_scale,
+                               swiglu_limit, BLOCK_M: tl.constexpr):
+    """Store silu(gate) * up of a 128x256 tile as MXFP4: 128 rows x 128 packed outputs and their 4 E8M0 scales.
+
+    Expects w13 rows permuted by ``permute_w13_for_swiglu_mxfp4``, so each wave's accumulator columns hold whole
+    32-output quantization groups and each 8-output run sits in one thread's consecutive registers.
+    """
+    tl.static_assert(BLOCK_M == 128 and tlx.num_warps() == 4, "swiglu_mxfp4 is written for 128x256 tiles and 4 waves")
+    c_words = c_ptr.to(tl.pointer_type(tl.int32), bitcast=True)
+    w_desc = tl.make_tensor_descriptor(c_words, shape=[M, stride_cm // 4], strides=[stride_cm // 4,
+                                                                                    tl.constexpr(1)],
+                                       block_shape=[BLOCK_M, 16])
+    w_view = tlx.local_view(tlx.local_alloc((BLOCK_M, 16), tl.int32, 1), 0)
+    # A row's four scales come from four waves: gather them in LDS, then store one word per row.
+    s_view = tlx.local_view(tlx.local_alloc((BLOCK_M, 4), tl.int32, 1), 0)
+    for half in tl.static_range(2):
+        if half == 0:
+            ya = _mxgemm_swiglu(c00, swiglu_limit)
+            yb = _mxgemm_swiglu(c01, swiglu_limit)
+        else:
+            ya = _mxgemm_swiglu(c10, swiglu_limit)
+            yb = _mxgemm_swiglu(c11, swiglu_limit)
+        amax = tl.max(tl.max(tl.maximum(tl.abs(ya), tl.abs(yb)), axis=3), axis=2)
+        # E8M0 = 127 + ceil(log2(amax / 6)): the smallest power-of-two scale that keeps every value within +-6.
+        bits = (amax * 0.16666666666666666).to(tl.int32, bitcast=True)
+        e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+        e8 = tl.minimum(tl.maximum(e8, 1), 254)
+        words = tl.join(_mxgemm_pack_fp4(ya, e8), _mxgemm_pack_fp4(yb, e8))
+        tlx.local_store(tlx.local_slice(w_view, [half * 64, 0], [64, 16]), tl.reshape(words, (64, 16)))
+        tlx.local_store(tlx.local_slice(s_view, [half * 64, 0], [64, 4]), e8)
+    tlx.async_amd_descriptor_store(w_desc, w_view, [c_off_m, pid_n * 16], clamp_bounds=True)
+    ROW_LAYOUT: tl.constexpr = tlx.layout(shape=((32, 4), (4, )), stride=((4, 128), (1, )))
+    e4 = tlx.local_load(s_view, layout=ROW_LAYOUT)
+    scale_word = tl.sum(e4 << (tl.arange(0, 4) * 8)[None, :], axis=1)
+    rows = c_off_m + tl.arange(0, BLOCK_M)
+    tlx.buffer_store(scale_word, c_scale_ptr.to(tl.pointer_type(tl.int32), bitcast=True),
+                     (rows * (stride_c_scale // 4) + pid_n).to(tl.int32), mask=rows < M)
+    tlx.async_amd_descriptor_wait(0)
+
+
+@triton.jit
 def mxgemm_tdm_pipelined_kernel(
     a_ptr,
     b_ptr,
@@ -2369,6 +2525,13 @@ def mxgemm_tdm_pipelined_kernel(
     W4A4_INTRAWAVE: tl.constexpr = False,
     W4A4_RELAXED_INTRAWAVE: tl.constexpr = False,
     W4A4_STATIC_RING: tl.constexpr = False,
+    W4A4_LEAN: tl.constexpr = False,
+    M_SWIZZLE: tl.constexpr = 0,
+    grid_m_tiles=0,
+    EPILOGUE: tl.constexpr = "store",
+    c_scale_ptr=None,
+    stride_c_scale=0,
+    swiglu_limit=0.0,
 ):
     B_SCALE_PRESHUFFLED: tl.constexpr = SCALE_PRESHUFFLE if B_SCALE_PRESHUFFLE is None else B_SCALE_PRESHUFFLE
     DIV_FACTOR_A: tl.constexpr = 2 if DTYPE_A == "e2m1" else 1
@@ -2442,11 +2605,30 @@ def mxgemm_tdm_pipelined_kernel(
             tl.static_assert(TDM_FUSION == "none", "TDM_SPLIT supports TDM_FUSION values: none, partial")
             SPLIT_LOADS_IN_BATCH: tl.constexpr = 6 if WITH_A_SCALE else 5
 
+    if W4A4_LEAN:
+        tl.static_assert(
+            GROUPED and DTYPE_A == "e2m1" and DTYPE_B == "e2m1" and BLOCK_M == 128 and BLOCK_N == 256 and BLOCK_K == 256
+            and NUM_BUFFERS == 2 and SCHEDULE == "sliceMNK" and TDM_FUSION == "2way" and WITH_A_SCALE and B_PRESHUFFLE
+            and B_SCALE_PRESHUFFLED and not SCALE_PRESHUFFLE and not TDM_SPLIT and tlx.num_warps() == 4,
+            "W4A4_LEAN is the grouped 128x256x256 two-buffer E2M1 tile with preshuffled weights")
+    tl.static_assert(EPILOGUE == "store" or (EPILOGUE == "swiglu_mxfp4" and W4A4_LEAN),
+                     "EPILOGUE must be store, or swiglu_mxfp4 with W4A4_LEAN")
+
     pid = tl.program_id(axis=0)
     num_pid_n = tl.cdiv(N_BOUND, BLOCK_N)
     if GROUPED:
-        m_tile = pid // num_pid_n
-        pid_n = pid % num_pid_n
+        if M_SWIZZLE > 0:
+            # Each run of M_SWIZZLE M tiles sweeps every N tile before the next run starts, so neighboring programs
+            # share weight tiles in L2.
+            tiles_in_run = M_SWIZZLE * num_pid_n
+            first_m = (pid // tiles_in_run) * M_SWIZZLE
+            run_m = tl.minimum(grid_m_tiles - first_m, M_SWIZZLE)
+            in_run = pid % tiles_in_run
+            m_tile = first_m + in_run % run_m
+            pid_n = in_run // run_m
+        else:
+            m_tile = pid // num_pid_n
+            pid_n = pid % num_pid_n
         if UNIFORM_GROUPED:
             expert = m_tile
             pid_m = tl.full((), 0, tl.int32)
@@ -2485,6 +2667,8 @@ def mxgemm_tdm_pipelined_kernel(
         a_ptr += row_base * stride_am
         b_ptr += expert * stride_be
         c_ptr += row_base * stride_cm
+        if EPILOGUE == "swiglu_mxfp4":
+            c_scale_ptr += row_base * stride_c_scale
         a_scale += row_base * stride_scale
         b_scale += expert * stride_bse
         M = group_rows
@@ -2573,7 +2757,12 @@ def mxgemm_tdm_pipelined_kernel(
             )
         if B_PRESHUFFLE:
             b_shape: tl.constexpr = (BLOCK_N // 128, BLOCK_K_PACKED_B * 128)
-            b_layout: tl.constexpr = scale_shared_layout(b_shape)
+            if W4A4_LEAN:
+                # 16 bytes per 256 rather than scale_shared_layout's 8 keeps every 128-bit LDS read aligned.
+                b_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], b_shape,
+                                                                                             [1, 0])
+            else:
+                b_layout: tl.constexpr = scale_shared_layout(b_shape)
             b_buf = tlx.local_alloc(b_shape, tlx.dtype_of(b_ptr), NUM_BUFFERS, layout=b_layout)
         elif TRANSPOSE_B:
             b_desc = tl.make_tensor_descriptor(
@@ -2635,12 +2824,13 @@ def mxgemm_tdm_pipelined_kernel(
     c_offsets = (stride_cm * offs_m[:, None] + stride_cn * offs_n[None, :]).to(tl.int32)
     c_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N_BOUND)
     if SCHEDULE == "sliceMNK":
-        c_desc = tl.make_tensor_descriptor(
-            c_ptr,
-            shape=[M, N_BOUND],
-            strides=[stride_cm, tl.constexpr(1)],
-            block_shape=[BLOCK_M, BLOCK_N],
-        )
+        if EPILOGUE == "store":
+            c_desc = tl.make_tensor_descriptor(
+                c_ptr,
+                shape=[M, N_BOUND],
+                strides=[stride_cm, tl.constexpr(1)],
+                block_shape=[BLOCK_M, BLOCK_N],
+            )
         c_off_m = pid_m * BLOCK_M
         c_off_n = pid_n * BLOCK_N
 
@@ -2689,9 +2879,10 @@ def mxgemm_tdm_pipelined_kernel(
                 SCALE_PRESHUFFLE,
                 WITH_A_SCALE,
                 TDM_FUSION,
-                CLAMP_BOUNDS=GROUPED,
+                CLAMP_BOUNDS=GROUPED and not W4A4_LEAN,
                 B_SCALE_PRESHUFFLE=B_SCALE_PRESHUFFLED,
                 B_PRESHUFFLE=B_PRESHUFFLE,
+                SCALE_CLAMP_BOUNDS=GROUPED,
             )
 
     tl.assume(K_ITERS > 0)
@@ -2717,12 +2908,14 @@ def mxgemm_tdm_pipelined_kernel(
             a00, scale_a00 = mxgemm_load_a_operand(a_buf, a_scale_buf, wmma_idx, 0, 0, BLOCK_M, BLOCK_K, DIV_FACTOR_A,
                                                    SCALE_BLOCK, BLOCK_K_SCALE, BLOCK_M_PRESHUFFLED, SCALE_KWIDTH,
                                                    NUM_BUFFERS, NUM_SUBTILES_M, NUM_SUBTILES_K, SCALE_PRESHUFFLE,
-                                                   WITH_A_SCALE, W4A4_NATIVE=W4A4_NATIVE, A8W4_NATIVE=A8W4_NATIVE)
+                                                   WITH_A_SCALE, W4A4_NATIVE=W4A4_NATIVE, A8W4_NATIVE=A8W4_NATIVE,
+                                                   RELAXED=W4A4_LEAN, WMMA_SCALE_LAYOUT=W4A4_LEAN)
             b00, scale_b00 = mxgemm_load_b_operand(b_buf, b_scale_buf, wmma_idx, 0, 0, BLOCK_N, BLOCK_K, DIV_FACTOR_B,
                                                    SCALE_BLOCK, BLOCK_K_SCALE, BLOCK_N_PRESHUFFLED, SCALE_KWIDTH,
                                                    NUM_BUFFERS, NUM_SUBTILES_N, NUM_SUBTILES_K, TRANSPOSE_B,
                                                    B_SCALE_PRESHUFFLED, B_PRESHUFFLE=B_PRESHUFFLE,
-                                                   W4A4_NATIVE=W4A4_NATIVE, A8W4_NATIVE=A8W4_NATIVE)
+                                                   W4A4_NATIVE=W4A4_NATIVE, A8W4_NATIVE=A8W4_NATIVE, RELAXED=W4A4_LEAN,
+                                                   WMMA_SCALE_LAYOUT=W4A4_LEAN)
             load_idx = mxgemm_issue_loads(
                 a_desc,
                 b_desc,
@@ -2742,9 +2935,10 @@ def mxgemm_tdm_pipelined_kernel(
                 SCALE_PRESHUFFLE,
                 WITH_A_SCALE,
                 TDM_FUSION,
-                CLAMP_BOUNDS=GROUPED,
+                CLAMP_BOUNDS=GROUPED and not W4A4_LEAN,
                 B_SCALE_PRESHUFFLE=B_SCALE_PRESHUFFLED,
                 B_PRESHUFFLE=B_PRESHUFFLE,
+                SCALE_CLAMP_BOUNDS=GROUPED,
             )
         # Keep the first subtile's scales in the WMMA distribution across the
         # loop edge. Converting blocked loop-carried scales adds LDS exchanges
@@ -2795,7 +2989,17 @@ def mxgemm_tdm_pipelined_kernel(
                                                                           a_scale_desc, b_scale_desc, a_buf, b_buf,
                                                                           a_scale_buf, b_scale_buf, load_idx, pred_load,
                                                                           1)
-        GENERIC_K_ITERS: tl.constexpr = 0 if W4A4_STATIC_RING else K_ITERS
+        if W4A4_LEAN:
+            # A tile with at most 64 valid rows (an expert's last) skips its lower half's reads and WMMAs.
+            if M - c_off_m > BLOCK_M // 2:
+                c00, c01, c10, c11 = _mxgemm_w4a4_lean_k_loop(c00, c01, c10, c11, a_desc, b_desc, a_scale_desc,
+                                                              b_scale_desc, a_buf, b_buf, a_scale_buf, b_scale_buf,
+                                                              load_idx, wmma_idx, K_ITERS, True)
+            else:
+                c00, c01, c10, c11 = _mxgemm_w4a4_lean_k_loop(c00, c01, c10, c11, a_desc, b_desc, a_scale_desc,
+                                                              b_scale_desc, a_buf, b_buf, a_scale_buf, b_scale_buf,
+                                                              load_idx, wmma_idx, K_ITERS, False)
+        GENERIC_K_ITERS: tl.constexpr = 0 if W4A4_STATIC_RING or W4A4_LEAN else K_ITERS
         for i in tl.range(0, GENERIC_K_ITERS):
             if NUM_SUBTILES_K == 1:
                 # Make the short stage's refill predicate available before its math.
@@ -2989,17 +3193,23 @@ def mxgemm_tdm_pipelined_kernel(
             if PIN_LOOP_SCALES:
                 scale_a00 = tlx.require_layout(scale_a00, SCALE_A_LOOP_LAYOUT)
                 scale_b00 = tlx.require_layout(scale_b00, SCALE_B_LOOP_LAYOUT)
-        # Stage each quadrant in its native WMMA register order. Joining them
-        # puts the quadrant selectors first and defeats b128 LDS vectorization.
-        c_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tlx.dtype_of(c_ptr), 1)
-        c_view = tlx.local_view(c_buf, 0)
-        tlx.local_store(tlx.local_slice(c_view, [0, 0], [SUBTILE_M, SUBTILE_N]), c00.to(tlx.dtype_of(c_ptr)))
-        tlx.local_store(tlx.local_slice(c_view, [0, SUBTILE_N], [SUBTILE_M, SUBTILE_N]), c01.to(tlx.dtype_of(c_ptr)))
-        tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, 0], [SUBTILE_M, SUBTILE_N]), c10.to(tlx.dtype_of(c_ptr)))
-        tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, SUBTILE_N], [SUBTILE_M, SUBTILE_N]),
-                        c11.to(tlx.dtype_of(c_ptr)))
-        tlx.async_amd_descriptor_store(c_desc, c_view, [c_off_m, c_off_n], clamp_bounds=True)
-        tlx.async_amd_descriptor_wait(0)
+        if EPILOGUE == "swiglu_mxfp4":
+            _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm,
+                                       stride_c_scale, swiglu_limit, BLOCK_M)
+        else:
+            # Stage each quadrant in its native WMMA register order. Joining them
+            # puts the quadrant selectors first and defeats b128 LDS vectorization.
+            c_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tlx.dtype_of(c_ptr), 1)
+            c_view = tlx.local_view(c_buf, 0)
+            tlx.local_store(tlx.local_slice(c_view, [0, 0], [SUBTILE_M, SUBTILE_N]), c00.to(tlx.dtype_of(c_ptr)))
+            tlx.local_store(tlx.local_slice(c_view, [0, SUBTILE_N], [SUBTILE_M, SUBTILE_N]),
+                            c01.to(tlx.dtype_of(c_ptr)))
+            tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, 0], [SUBTILE_M, SUBTILE_N]),
+                            c10.to(tlx.dtype_of(c_ptr)))
+            tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, SUBTILE_N], [SUBTILE_M, SUBTILE_N]),
+                            c11.to(tlx.dtype_of(c_ptr)))
+            tlx.async_amd_descriptor_store(c_desc, c_view, [c_off_m, c_off_n], clamp_bounds=True)
+            tlx.async_amd_descriptor_wait(0)
     elif SCHEDULE == "sliceNK":
         SUBTILE_N: tl.constexpr = BLOCK_N // 2
         c0 = tl.zeros((BLOCK_M, SUBTILE_N), dtype=tl.float32)

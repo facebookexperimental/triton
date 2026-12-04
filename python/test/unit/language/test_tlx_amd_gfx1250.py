@@ -761,6 +761,74 @@ def test_gfx1250_grouped_mxfp_w4a4_persistent_graph_replay():
         _assert_close_bf16(out, _w4a4_grouped_reference(x, x_scale, w_raw, w_scale, group_sizes))
 
 
+# GM > 4096 selects the 128x256x256 W4A4 tile. Groups 2000 and 1500 end in 80- and 92-row tiles (full), 37, 64 and
+# 700 in 37-, 64- and 60-row tiles (upper half only); one group is empty.
+_LARGE_M_GROUPS = (2000, 37, 0, 1500, 700, 64)
+
+
+def _large_m_tile_map(group_sizes, use_tile_map):
+    if not use_tile_map:
+        return None
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    return _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, sum(group_sizes))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("use_tile_map", [False, True])
+def test_gfx1250_grouped_mxfp_w4a4_large_m(k, use_tile_map):
+    group_sizes, n = _LARGE_M_GROUPS, 768
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=k)
+    expected = _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    actual = _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True,
+                               tile_map=_large_m_tile_map(group_sizes, use_tile_map))
+    _assert_close_bf16(actual, expected)
+
+
+def _swiglu_mxfp4_reference(acc, limit):
+    """MXFP4 quantization of silu(gate) * up for [rows, 2 I] accumulators with the gate columns first."""
+    inter = acc.shape[1] // 2
+    gate, up = acc[:, :inter].clamp(max=limit), acc[:, inter:].clamp(-limit, limit)
+    y = (gate * torch.sigmoid(gate) * up).float().view(acc.shape[0], -1, 32)
+    bits = (y.abs().amax(-1) / 6).view(torch.int32)
+    e8 = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()).clamp(1, 254)
+    v = y.bfloat16().float() / torch.exp2(e8.float() - 127)[..., None]
+    a = v.abs()
+    code = sum((a > t).int() for t in (0.25, 1.25, 2.5, 5.0)) + sum((a >= t).int() for t in (0.75, 1.75, 3.5))
+    code = code | (((v < 0) & (code > 0)).int() << 3)
+    return code.view(acc.shape[0], inter), e8
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("use_tile_map", [False, True])
+def test_gfx1250_grouped_mxfp_swiglu_mxfp4(k, use_tile_map):
+    group_sizes, n, limit = _LARGE_M_GROUPS, 512, 7.0
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=k + 1)
+    expected_codes, expected_scale = _swiglu_mxfp4_reference(
+        _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes), limit)
+    out, out_scale = _run_grouped_w4a4(x, x_scale, _gfx1250_grouped_mxfp_op.permute_w13_for_swiglu_mxfp4(w),
+                                       _gfx1250_grouped_mxfp_op.permute_w13_for_swiglu_mxfp4(w_scale), group_sizes,
+                                       w_pre=True, s_pre=True, epilogue="swiglu_mxfp4", swiglu_limit=limit,
+                                       tile_map=_large_m_tile_map(group_sizes, use_tile_map))
+    assert out.shape == (sum(group_sizes), n // 4) and out_scale.shape == (sum(group_sizes), n // 64)
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float64, device="cuda")
+    codes = torch.stack((out & 0xF, out >> 4), dim=-1).flatten(-2).long()
+    # tanh-based silu can move an amax across a power of two, so allow a few scale and code differences.
+    assert (out_scale.int() == expected_scale).float().mean() > 0.999
+    actual = lut[codes] * torch.exp2(out_scale.double() - 127).repeat_interleave(32, dim=-1)
+    ref = lut[expected_codes.long()] * torch.exp2(expected_scale.double() - 127).repeat_interleave(32, dim=-1)
+    assert ((actual - ref).norm() / ref.norm()).item() < 5e-3
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+def test_gfx1250_grouped_mxfp_swiglu_mxfp4_rejects_small_m():
+    group_sizes = (64, 64)
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, 512, 512, seed=0)
+    with pytest.raises(ValueError, match="swiglu_mxfp4 needs"):
+        _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="swiglu_mxfp4")
+
+
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
 @pytest.mark.parametrize(
     "group_sizes, uniform, match",
