@@ -2313,6 +2313,11 @@ def _check_kv_descales(name, kv_fp8, k_descale, v_descale, device, kv_heads):
 
 def _normalize_paged_query_length(op, query_length):
     import operator
+    import torch
+    # Query length determines launch geometry. Read tensor values only on the
+    # CPU: Tensor.__index__ on a GPU scalar synchronizes and breaks capture.
+    if isinstance(query_length, torch.Tensor) and query_length.device.type != "cpu":
+        raise InvalidInput(f"tlx.ops.{op} expects query_length as a host integer or CPU integer tensor")
     try:
         value = operator.index(query_length)
     except (TypeError, ValueError, RuntimeError) as error:
@@ -2421,9 +2426,12 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     These writable tensors must not share storage with inputs or each other.
     Workspace may be reused across lengths/tables with the same tensor shapes,
     query_length, sliding_window and max_context_len.
-    Batch size, block-table width and physical cache size specialize the BF16
-    kernels. Warm each expected shape/plan before capture or latency-sensitive
-    use; changing only device lengths or page IDs reuses the compiled kernels.
+    ``query_length`` must be a host integer or CPU integer tensor; GPU tensor
+    values are rejected without reading them, including during graph capture.
+    BF16 kernels read batch size from the launch grid and take table width and
+    physical cache size at runtime. Tile/layout choices and split policies
+    remain specialized. Warm each expected plan before graph capture;
+    changing only device lengths or page IDs reuses the compiled kernels.
 
     Callers must ensure used page IDs are in range and device context_lens are
     in [0, max_context_len]; metadata values are not checked on the host. On

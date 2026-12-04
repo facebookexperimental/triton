@@ -456,20 +456,50 @@ Q and visible K/V must be finite and produce finite FP32 accumulations.
 The operator is forward-only; it accepts grad-enabled input tensors under
 `torch.no_grad()`.
 
-The BF16 kernels specialize on batch size, block-table width and physical
-cache size, as well as query length, layout and launch-plan constants. A new
-combination can therefore trigger JIT compilation even when it selects the
-same tile sizes. Warm the expected shapes and plans before graph capture or
+The BF16 kernels read batch size from the launch grid and take block-table
+width and physical cache size as runtime arguments. Query length, layout,
+tile sizes, pipeline choices and split policies remain specialized. Shapes
+that select the same plan can reuse a binary. The adaptive split policy for
+global q7/q8 still depends on batch size, so varying batches can select
+different specializations. Warm the expected plans before graph capture or
 latency-sensitive traffic. Changing only device lengths or page IDs reuses
-the compiled kernels. This implementation retains the measured static
-specializations; reducing compilation across varying batches and cache
-capacities requires separate performance validation.
+the compiled kernels. `query_length` accepts host integers and CPU integer
+tensors; device tensors are rejected before reading their value, including
+during graph capture.
+
+A host-dispatch sweep of batches 1–128 with 16Q/2KV, packed caches and a 128K
+context bound selects 11 q1/global, 4 q1/window, 47 q8/global and 7 q8/window
+constexpr plans, versus 128 each before this change. Varying physical cache
+size alone from 64 to 128 pages selects one plan instead of 65. These are
+dispatch-key counts; a GPU regression also checks that three different
+batch/table/cache shapes actually reuse one compiled kernel.
+
+For large global graph capacities, inactive speculative splits exit before
+loading Q or initializing attention accumulators. q1 retains its overlapped Q
+load and neutral stores: exiting beyond its merge tile added up to 0.25 us
+(4.5%) in repeated short-request measurements with a 128K graph bound.
+The packed speculative prefetch ring fuses each K/V pair into one TDM copy
+using disjoint warp pairs; its waits count fused copies. Short partitions
+and one-warp q1 retain separate copies because broad fusion regressed the
+short-partition measurements.
+
+The final review changes were compared with PR head `4fa7696d5` on gfx1250
+using the `c67b03ad` compiler (native compiler sources are unchanged at the
+merged main `0ce9e359`). Both variants shared input/output/workspace addresses.
+The 96-case sweep covered q1/7/8, both cache layouts, 2/4/16 KV heads,
+global/window attention and 128K graph capacities with short/mixed lengths.
+All outputs passed the FP64 check, including poisoned-workspace replay.
+Old/new latency geomeans were 1.002x warm and 1.002x after a 1GiB cache flush:
+effectively parity. The largest latency increases were 1.8% warm and 4.5%
+flushed. At batch 1, q1 with a 128K bound and actual lengths 64/1025/8193
+took 4.43/4.84/5.93 us versus 4.41/4.82/5.93 us before the changes.
 
 A historical comparison against the fastest available matched provider from
 [AITER #8129](https://github.com/ROCm/aiter/pull/8129) at `89f89101`, using the
 pinned October 30 compiler, covered 317 cases. Speedup is AITER latency divided
-by TLX latency; the table reports geometric means. These are not measurements
-of the current-main compiler.
+by TLX latency; the table reports geometric means. These describe the kernel
+before the review changes (PR head `4fa7696d5`); they do not measure the
+current compiler or revised pipeline.
 
 | Query / attention | Cases | Warm speedup | Cache-flushed speedup | Losses, warm / flushed |
 | --- | ---: | ---: | ---: | ---: |

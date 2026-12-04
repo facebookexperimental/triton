@@ -143,7 +143,7 @@ def test_mm_enforced_per_arch():
     spec = BitwiseInvarianceSpec.dims("M")
     assert any_enforces_invariance("mm")
     enforced = {entry.arch for entry in CATALOG if entry.op == "mm" and entry.enforces_invariance}
-    assert enforced == {"sm90", "sm100", "gfx942", "gfx950"}
+    assert enforced == {"sm90", "sm100", "sm107", "gfx942", "gfx950"}
     for entry in [entry for entry in CATALOG if entry.op == "mm"]:
         if entry.arch in enforced:
             tlx_ops._check_enforced("mm", entry, spec)
@@ -462,4 +462,32 @@ def test_paged_decode_rejects_invalid_query_length(paged_decode_dispatch, arch, 
         else:
             scales = dict(k_descale=torch.ones(1), v_descale=torch.ones(1)) if fp8 else {}
             ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length, **scales)
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+def test_paged_decode_rejects_device_query_length_without_reading(paged_decode_dispatch, arch, workspace):
+    import torch
+    import triton.tlx.ops as ops
+
+    class DeviceScalar(torch.Tensor):
+
+        @property
+        def device(self):
+            return torch.device("cuda")
+
+        def __index__(self):
+            raise AssertionError("device query_length was read on the host")
+
+    # CPU storage with device metadata exercises validation without a GPU.
+    query_length = torch.tensor(7).as_subclass(DeviceScalar)
+    query, key, value, lengths, table = _paged_decode_tensors(packed=arch == "sm100", kv_fp8=arch == "sm100")
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    with pytest.raises(InvalidInput, match="host integer or CPU integer tensor"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length)
+        else:
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length)
     mock.assert_not_called()

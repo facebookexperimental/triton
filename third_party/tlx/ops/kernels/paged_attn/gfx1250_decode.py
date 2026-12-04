@@ -119,6 +119,14 @@ def _partition_step(length, tiles, NS: tl.constexpr, CAPS: tl.constexpr):
 
 
 @triton.jit
+def _load_kv_fused(kd, vd, k_dest, v_dest, offsets):
+    # Four-warp speculative decode gives each load a disjoint pair of warps.
+    k_tile = tlx.update_tensor_descriptor(kd, offsets, clamp_bounds=False)
+    v_tile = tlx.update_tensor_descriptor(vd, offsets, clamp_bounds=False)
+    tlx.async_amd_descriptor_load_fused(((k_tile, k_dest, 3), (v_tile, v_dest, 12)), cache_modifier=".cs")
+
+
+@triton.jit
 def _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr,
                   BM: tl.constexpr, BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr):
     tl.static_assert(QLEN > 1)
@@ -130,21 +138,20 @@ def _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN
     return acc, new_max, denom
 
 
-@triton.jit
-def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS: tl.constexpr, NS: tl.constexpr,
-               BN: tl.constexpr, BM: tl.constexpr, WINDOW: tl.constexpr, PACKED: tl.constexpr, LAYOUT: tl.constexpr,
-               SCALE: tl.constexpr, NP: tl.constexpr, REG: tl.constexpr, KH: tl.constexpr, ROTATE: tl.constexpr,
-               BATCH: tl.constexpr, HEAD_FIRST: tl.constexpr, CAPS: tl.constexpr, LIVE: tl.constexpr):
+@triton.jit(do_not_specialize=["TS", "NP"])
+def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS, NS: tl.constexpr, BN: tl.constexpr,
+               BM: tl.constexpr, WINDOW: tl.constexpr, PACKED: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr,
+               NP, REG: tl.constexpr, KH: tl.constexpr, ROTATE: tl.constexpr, HEAD_FIRST: tl.constexpr,
+               CAPS: tl.constexpr, LIVE: tl.constexpr, HINT: tl.constexpr, RING: tl.constexpr, DEEP: tl.constexpr):
     b = tl.program_id(1) if HEAD_FIRST else tl.program_id(0)
     h = tl.program_id(0) if HEAD_FIRST else tl.program_id(1)
     s = tl.program_id(2)
     # Each (head, split) rotates a complete permutation of the batch.
     # Output/workspace addresses always use the resulting logical sequence.
     if ROTATE:
-        b = (b + 17 * h + 3 * s) % BATCH
+        b = (b + 17 * h + 3 * s) % tl.num_programs(1 if HEAD_FIRST else 0)
     # One-page partitions can use Table[b, s]. Issue that address read
     # beside Lengths; consume it only after the actual step is known.
-    HINT: tl.constexpr = QLEN == 1 and LIVE and WINDOW == 0 and NS <= TS
     if HINT:
         hinted_phys = tl.load(Table + b.to(tl.int64) * TS + s)
     length = tl.load(Lengths + b)
@@ -153,6 +160,11 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
     step = _partition_step(length, tiles, NS, CAPS)
     first = start + s * step * BN
     end = tl.minimum(length, first + step * BN)
+    if LIVE and QLEN > 1 and not WINDOW and NS > 1 and first >= end:
+        # Speculative decode masks inactive splits in its merge. Exit before
+        # loading Q or initializing attention state. Keep q1's overlapped Q
+        # load: an early exit delayed short requests despite fewer stores.
+        return
     m = tl.arange(0, BM)
     d = tl.arange(0, 64)
     n = tl.arange(0, BN)
@@ -161,49 +173,41 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
     maximum = tl.full((BM, ), -float('inf'), tl.float32)
     denom = tl.zeros((BM, ), tl.float32)
     acc = tl.zeros((BM, 64), tl.float32)
-    CAP_TILES: tl.constexpr = min(TS, triton.cdiv(WINDOW + QLEN + 62, 64)) if WINDOW else TS
-    RING: tl.constexpr = PACKED and QLEN > 1 and CAP_TILES >= 4 * NS
     STAGES: tl.constexpr = 3 if RING else 2
     if PACKED:
-        kd = tl.make_tensor_descriptor(K, [NP * KH * 8, 512], [512, 1], [8, 512])
-        vd = tl.make_tensor_descriptor(V, [NP * KH * 8, 512], [512, 1], [8, 512])
+        kd = tl.make_tensor_descriptor(K, [NP.to(tl.int64) * KH * 8, 512], [512, 1], [8, 512])
+        vd = tl.make_tensor_descriptor(V, [NP.to(tl.int64) * KH * 8, 512], [512, 1], [8, 512])
         kb = tlx.local_alloc((8, 512), tl.bfloat16, STAGES)
         vb = tlx.local_alloc((8, 512), tl.bfloat16, STAGES)
     else:
-        kd = tl.make_tensor_descriptor(K, [NP * KH * 64, 64], [64, 1], [64, 64])
-        vd = tl.make_tensor_descriptor(V, [NP * KH * 64, 64], [64, 1], [64, 64])
+        kd = tl.make_tensor_descriptor(K, [NP.to(tl.int64) * KH * 64, 64], [64, 1], [64, 64])
+        vd = tl.make_tensor_descriptor(V, [NP.to(tl.int64) * KH * 64, 64], [64, 1], [64, 64])
         kb = tlx.local_alloc((64, 64), tl.bfloat16, STAGES)
         vb = tlx.local_alloc((64, 64), tl.bfloat16, STAGES)
     # Deeper prefetch helps long q1 partitions when the grid is underfilled.
     # Keep the lower-register schedule above four CTAs per gfx1250 CU.
     # Capacity can rule it out; the actual sequence length chooses the path.
-    DEEP: tl.constexpr = PACKED and QLEN == 1 and BATCH * KH <= 16 and WINDOW == 0 and NS > 1 and TS > 7 * NS and BATCH * KH * NS <= 1024
     if RING and tl.cdiv(end - first, BN) >= 4:
         # All startup copies dominate the steady loop; no conditional fill.
         for j in tl.static_range(0, 2):
             phys = tl.load(Table + b.to(tl.int64) * TS + (first + j * BN) // 64)
-            tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, j), [(phys * KH + h) * 8, 0], clamp_bounds=False,
-                                          cache_modifier=".cs")
-            tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, j), [(phys * KH + h) * 8, 0], clamp_bounds=False,
-                                          cache_modifier=".cs")
+            _load_kv_fused(kd, vd, tlx.local_view(kb, j), tlx.local_view(vb, j), [(phys * KH + h) * 8, 0])
         for base in range(first, end - 2 * BN, BN):
             slot = ((base - first) // BN) % 3
             next_slot = (slot + 2) % 3
             phys = tl.load(Table + b.to(tl.int64) * TS + (base + 2 * BN) // 64)
-            tlx.async_amd_descriptor_wait(2)
+            tlx.async_amd_descriptor_wait(1)
             # The free stage held the preceding iteration, whose readers must finish.
             tlx.workgroup_barrier()
-            tlx.async_amd_descriptor_load(kd, tlx.local_view(kb, next_slot), [(phys * KH + h) * 8, 0],
-                                          clamp_bounds=False, cache_modifier=".cs")
-            tlx.async_amd_descriptor_load(vd, tlx.local_view(vb, next_slot), [(phys * KH + h) * 8, 0],
-                                          clamp_bounds=False, cache_modifier=".cs")
+            _load_kv_fused(kd, vd, tlx.local_view(kb, next_slot), tlx.local_view(vb, next_slot),
+                           [(phys * KH + h) * 8, 0])
             acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN, WINDOW,
                                                 BM, BN, LAYOUT, SCALE)
         tail = first + (tl.cdiv(end - first, BN) - 2) * BN
         for j in tl.static_range(0, 2):
             base = tail + j * BN
             slot = ((base - first) // BN) % 3
-            tlx.async_amd_descriptor_wait(2 * (2 - 1 - j))
+            tlx.async_amd_descriptor_wait(2 - 1 - j)
             acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN, WINDOW,
                                                 BM, BN, LAYOUT, SCALE)
     elif DEEP and step >= 8 and first + 2 * BN < end:
@@ -626,12 +630,20 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     rotate = (reorder and kv_heads < 16 and batch * kv_heads >= 128
               and (query_length > 1 or (window == 0 and batch % 16 == 0)))
     grid = (kv_heads, batch, splits) if head_first else (batch, kv_heads, splits)
+    # Specialize scheduling choices, not the tensor dimensions that selected them.
+    packed = key_cache.ndim == 5
+    table_width = block_tables.shape[1]
+    cap_tiles = min(table_width, triton.cdiv(window + query_length + 62, 64)) if window else table_width
+    hint = query_length == 1 and live and window == 0 and splits <= table_width
+    ring = packed and query_length > 1 and cap_tiles >= 4 * splits
+    deep = (packed and query_length == 1 and batch * kv_heads <= 16 and window == 0 and splits > 1
+            and table_width > 7 * splits and batch * kv_heads * splits <= 1024)
     # Bound register use so the prefetch ring can retain five resident waves.
     _partition[grid](query, key_cache, value_cache, block_tables, context_lens, partial, stats,
                      out, query_length, block_tables.shape[1], splits, 64,
                      max(16, triton.next_power_of_2(query_length * 8)), window, key_cache.ndim == 5, layout, sm_scale,
-                     key_cache.shape[0], registers, kv_heads, rotate, batch, head_first, caps, live, num_warps=warps,
-                     waves_per_eu=5 if query_length > 1 and key_cache.ndim == 5 else 0)
+                     key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep,
+                     num_warps=warps, waves_per_eu=5 if query_length > 1 and key_cache.ndim == 5 else 0)
     if splits > 1:
         reduce_columns = 32 if query_length == 1 and splits <= 128 else 64
         _reduce[(triton.cdiv(query_length * 8, reduce_rows), batch * kv_heads,

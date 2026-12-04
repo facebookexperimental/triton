@@ -6943,12 +6943,16 @@ def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_
                 signature[name] = "constexpr"
                 constants[name] = value
             else:
-                signature[name] = pointer_types[value.dtype]
+                signature[name] = pointer_types[value.dtype] if isinstance(value, torch.Tensor) else "i32"
         compiled = triton_compile(ASTSource(kernel, signature, constants), target=GFX1250, options=options)
         assert "s_endpgm" in compiled.asm["amdgcn"]
         if kernel.__name__ == "_partition":
             assert "v_wmma_" in compiled.asm["amdgcn"]
             assert re.search(r"tensor_load_to_lds|tensor\.load\.to\.lds", compiled.asm["amdgcn"])
+            fused = "amdg.async_tdm_fused_copy_global_to_local" in compiled.asm["ttgir"]
+            assert fused == constants["RING"]
+            if fused:
+                assert "warp_used_hints = array<i32: 3, 12>" in compiled.asm["ttgir"]
 
 
 @pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])

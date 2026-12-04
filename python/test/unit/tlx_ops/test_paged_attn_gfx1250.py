@@ -27,6 +27,73 @@ def _prepare(inputs, query_length=1, window=0, max_context_len=None, out=None):
     return out, workspace, lambda: paged_attention_decode(*inputs, **kwargs)
 
 
+@pytest.mark.parametrize("workspace", [False, True])
+def test_device_query_length_rejected_during_capture(workspace):
+    query, key, value, lengths, table = make_inputs([64], 1)
+    query_length = torch.tensor(1, device=query.device)
+    out = torch.empty_like(query)
+    out.copy_(query)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        with pytest.raises(InvalidInput, match="host integer or CPU integer tensor"):
+            if workspace:
+                paged_attention_decode_workspace(query, key, value, table, query_length=query_length)
+            else:
+                paged_attention_decode(query, key, value, lengths, table, query_length=query_length)
+        # Rejection must not invalidate the capturing stream.
+        out.copy_(query)
+    out.zero_()
+    graph.replay()
+    torch.testing.assert_close(out, query, atol=0, rtol=0)
+
+
+def test_kernel_reuse_across_batch_and_cache_dimensions(monkeypatch):
+    from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode
+
+    original = decode._partition
+    binaries = []
+
+    class RecordLaunch:
+
+        def __getitem__(self, grid):
+
+            def launch(*args, **kwargs):
+                kernel = original[grid](*args, **kwargs)
+                binaries.append(kernel.hash)
+                return kernel
+
+            return launch
+
+    monkeypatch.setattr(decode, "_partition", RecordLaunch())
+    for batch, width in ((1, 64), (8, 65), (32, 128)):
+        query, key, value, lengths, table = make_inputs([64] * batch, 1)
+        table = torch.nn.functional.pad(table, (0, width - table.shape[1]), value=-1)
+        expected = reference(query, key, value, lengths, table, 1)
+        key, value = pack_cache(key, value)
+        result = paged_attention_decode(query, key, value, lengths, table, max_context_len=64)
+        assert_close(result, expected)
+    assert len(binaries) == 3 and len(set(binaries)) == 1
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
+def test_empty_splits_across_q1_merge_tile_boundaries(packed):
+    inputs = make_inputs([131072], 1)
+    query, key, value, lengths, table = inputs
+    out, workspace, run = _prepare(_cache(inputs, packed), max_context_len=131072)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for length in (0, 1, 64, 1024, 1025, 2048, 2049, 4096, 4097, 8192, 8193, 16384, 16385, 65537, 131072):
+        lengths.fill_(length)
+        expected = reference(query, key, value, lengths, table, 1)
+        out.fill_(float("nan"))
+        for tensor in workspace:
+            tensor.fill_(float("nan"))
+        graph.replay()
+        assert_close(out, expected)
+
+
 @pytest.mark.parametrize("query_length", [1, 7, 8])
 @pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
 @pytest.mark.parametrize("window", [0, 1, 63, 2048])
