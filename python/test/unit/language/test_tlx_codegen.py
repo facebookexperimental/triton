@@ -5807,6 +5807,8 @@ def test_mxgemm_tdm_pipelined_compiles_gfx1250(device):
             "L2_PREFETCH_DISTANCE": -1,
             "TDM_SPLIT": False,
             "TILES_PER_WARP": (1, 2),
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     ttgir = compiled.asm["ttgir"]
@@ -7422,6 +7424,8 @@ def test_gfx1250_mxgemm_tdm_pipelined_compiles(TDM_FUSION):
             "TDM_FUSION": TDM_FUSION,
             "L2_PREFETCH_DISTANCE": 2,
             "TDM_SPLIT": False,
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32))
@@ -7847,6 +7851,8 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
             "L2_PREFETCH_DISTANCE": -1,
             "TDM_SPLIT": TDM_SPLIT,
             "TILES_PER_WARP": (2, 2),
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32),

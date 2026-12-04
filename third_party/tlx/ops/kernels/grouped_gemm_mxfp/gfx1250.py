@@ -754,6 +754,23 @@ def _grouped_persistent(x, x_scale, w, w_scale, out, tile_map, num_programs=None
     return out
 
 
+def permute_w13_for_swiglu_mxfp4(w13):
+    """Reorder the rows of fused gate/up weights, or of their scales, for ``epilogue="swiglu_mxfp4"``.
+
+    ``w13`` is ``[G, 2 * I, C]`` with the I gate rows first, then the I up rows (C is K // 2 for packed weights or
+    K // 32 for scales). Within each 256-row block, row 128 q + 32 W + 16 t + 8 h + 2 k + gu of the result holds the
+    gate (gu = 0) or up row of output 128 b + 32 W + 16 h + 8 q + 4 t + k, so each wave's accumulators hold whole
+    32-output quantization groups. Permute before preshuffling.
+    """
+    groups, n, _ = w13.shape
+    if n % 256:
+        raise ValueError(f"swiglu_mxfp4 needs 2 * I divisible by 256; got {n}")
+    p = torch.arange(n, device=w13.device)
+    block, q, wave, t, h, k, gu = p // 256, p // 128 % 2, p // 32 % 4, p // 16 % 2, p // 8 % 2, p // 2 % 4, p % 2
+    output = block * 128 + 32 * wave + 16 * h + 8 * q + 4 * t + k
+    return w13[:, output + gu * (n // 2)]
+
+
 _SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 _X_STORAGE_DTYPES = {"e4m3": torch.float8_e4m3fn, "e2m1": torch.uint8}
 
@@ -768,7 +785,7 @@ def _check_split_sizes(split_sizes, gm, uniform_rows):
         raise ValueError(f"uniform_grouped needs every group to have {uniform_rows} rows")
 
 
-def _check_inputs(x, x_scale, w, w_scale, split_sizes, out, w_scale_preshuffled, x_dtype, w_dtype):
+def _check_inputs(x, x_scale, w, w_scale, split_sizes, w_scale_preshuffled, x_dtype, w_dtype):
     tensors = (x, x_scale, w, w_scale, split_sizes)
     if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
         raise ValueError("grouped_gemm_mxfp expects tensor inputs")
@@ -806,28 +823,35 @@ def _check_inputs(x, x_scale, w, w_scale, split_sizes, out, w_scale_preshuffled,
     if (w_scale_preshuffled and n % 128) or tuple(w_scale.shape) != w_scale_shape:
         raise ValueError(f"grouped_gemm_mxfp expects {'preshuffled ' if w_scale_preshuffled else ''}w_scale shape "
                          f"{w_scale_shape}; got {tuple(w_scale.shape)}")
-    if out is not None and (not isinstance(out, torch.Tensor) or out.dtype != torch.bfloat16
-                            or tuple(out.shape) != (gm, n) or out.device != x.device or not out.is_contiguous()):
-        raise ValueError(f"grouped_gemm_mxfp out must be a contiguous BF16 {(gm, n)} tensor on {x.device}")
     return gm, groups, n, k
 
 
+def _check_output(out, shape, dtype, device, name, align=1):
+    if out is not None and (not isinstance(out, torch.Tensor) or out.dtype != dtype or tuple(out.shape) != shape
+                            or out.device != device or not out.is_contiguous() or out.data_ptr() % align):
+        raise ValueError(f"grouped_gemm_mxfp {name} must be a contiguous {dtype} {shape} tensor on {device}" +
+                         (f", {align}-byte aligned" if align > 1 else ""))
+
+
 def grouped_gemm_mxfp(
-    x,
-    x_scale,
-    w,
-    w_scale,
-    split_sizes,
-    *,
-    x_dtype="e2m1",
-    w_dtype="e2m1",
-    out=None,
-    tile_map=None,
-    w_preshuffled=False,
-    w_scale_preshuffled=False,
-    uniform_grouped=False,
-    w_kstep_major=False,
-    validate=False,
+        x,
+        x_scale,
+        w,
+        w_scale,
+        split_sizes,
+        *,
+        x_dtype="e2m1",
+        w_dtype="e2m1",
+        out=None,
+        tile_map=None,
+        w_preshuffled=False,
+        w_scale_preshuffled=False,
+        uniform_grouped=False,
+        w_kstep_major=False,
+        epilogue="store",
+        out_scale=None,
+        swiglu_limit=float("inf"),
+        validate=False,
 ):
     """Grouped MX GEMM on gfx1250: ``out[rows of group g] = x[rows of group g] @ w[g].T``.
 
@@ -836,7 +860,14 @@ def grouped_gemm_mxfp(
     ``[G, N, K]`` float8_e4m3fn for ``"e4m3"`` (with ``x_dtype="e4m3"`` only). Scales are per-32 E8M0: ``x_scale [GM, K // 32]`` and ``w_scale [G, N, K // 32]``, or the
     ``preshuffle_grouped_weight_scale`` layout with ``w_scale_preshuffled=True``. Groups are contiguous along M;
     ``split_sizes`` is a device int32 ``[G]`` tensor and is not read on the host unless ``validate=True``, so the
-    call is graph-capturable. Returns BF16 ``[GM, N]`` (``out`` if given).
+    call is graph-capturable. Returns BF16 ``[GM, N]`` (``out`` if given) with the default ``epilogue="store"``.
+
+    ``epilogue="swiglu_mxfp4"`` fuses the MoE activation into the up projection: ``w`` holds the gate and up rows
+    reordered by ``permute_w13_for_swiglu_mxfp4``, and the op returns ``(out, out_scale)``, the MXFP4 quantization of
+    ``silu(min(gate, swiglu_limit)) * clamp(up, -swiglu_limit, swiglu_limit)``: packed E2M1 uint8 ``[GM, N // 4]``
+    and E8M0 uint8 ``[GM, N // 64]``, ready to be the next GEMM's ``x`` and ``x_scale``. Each scale is
+    ``127 + ceil(log2(amax / 6))``, FlyDSL's fused-MoE rule, so no value clips. It needs W4A4 with preshuffled
+    weights and weight scales, GM > 4096, N divisible by 256 and K by 256 (K >= 512).
 
     A8W8 and A8W4 groups that average more than 128 rows run 256x256 tiles on the persistent ``mm_mxfp`` kernel
     when N is divisible by 256 and K by 128 (K >= 256; A8W4: by 256, K >= 768); the A scales of each tile are
@@ -852,17 +883,28 @@ def grouped_gemm_mxfp(
     has 64 rows; ``validate=True`` checks ``split_sizes`` and a given ``tile_map`` on the host at the cost of a device
     sync.
     """
-    gm, groups, n, k = _check_inputs(x, x_scale, w, w_scale, split_sizes, out, w_scale_preshuffled, x_dtype, w_dtype)
-    if out is None:
-        out = torch.empty((gm, n), dtype=torch.bfloat16, device=x.device)
+    gm, groups, n, k = _check_inputs(x, x_scale, w, w_scale, split_sizes, w_scale_preshuffled, x_dtype, w_dtype)
+    if epilogue == "store":
+        _check_output(out, (gm, n), torch.bfloat16, x.device, "out")
+        if out is None:
+            out = torch.empty((gm, n), dtype=torch.bfloat16, device=x.device)
+    elif epilogue == "swiglu_mxfp4":
+        _check_output(out, (gm, n // 4), torch.uint8, x.device, "out", align=16)
+        _check_output(out_scale, (gm, n // 64), torch.uint8, x.device, "out_scale", align=16)
+        if out is None:
+            out = torch.empty((gm, n // 4), dtype=torch.uint8, device=x.device)
+        if out_scale is None:
+            out_scale = torch.empty((gm, n // 64), dtype=torch.uint8, device=x.device)
+    else:
+        raise ValueError(f"grouped_gemm_mxfp epilogue must be 'store' or 'swiglu_mxfp4'; got {epilogue!r}")
     if gm == 0:
-        return out
+        return out if epilogue == "store" else (out, out_scale)
     if tile_map is not None:
         _check_tile_map(tile_map, split_sizes, gm, validate)
     x_scale_u8 = x_scale.view(torch.uint8)
     w_scale_u8 = w_scale.view(torch.uint8)
     stream_config = stream_block_m = None
-    if _streams(x_dtype, w_dtype) and not w_preshuffled and not w_kstep_major:
+    if epilogue == "store" and _streams(x_dtype, w_dtype) and not w_preshuffled and not w_kstep_major:
         uniform_rows = 64 if uniform_grouped and gm == groups * 64 else 0
         if uniform_rows:
             stream_block_m = uniform_rows
@@ -901,9 +943,14 @@ def grouped_gemm_mxfp(
                          f"(256 and 128 with 256-row tiles); got N={n}, K={k}, w_preshuffled={w_preshuffled}, "
                          f"tile rows {stream_block_m}")
     block_m = _pick_block_m(gm)
-    block_n = _BLOCK_N
+    lean = (x_dtype == "e2m1" and block_m == 128 and w_preshuffled and w_scale_preshuffled and n % 256 == 0
+            and k % 256 == 0 and k >= 512)
+    if epilogue == "swiglu_mxfp4" and not lean:
+        raise ValueError("swiglu_mxfp4 needs x_dtype='e2m1', GM > 4096, preshuffled weights and weight scales, N "
+                         f"divisible by 256 and K divisible by 256 (at least 512); got GM={gm}, N={n}, K={k}")
+    block_n = 256 if lean else _BLOCK_N
     schedule = "baseline" if gm <= 4 else "sliceMNK"
-    tiles_per_warp = (1, 2) if gm <= 256 or x_dtype == "e2m1" else (2, 2)
+    tiles_per_warp = (2, 1) if lean else ((1, 2) if gm <= 256 or x_dtype == "e2m1" else (2, 2))
     uniform_grouped = (uniform_grouped and x_dtype == "e2m1" and block_m == 64 and gm == groups * block_m)
     if validate:
         _check_split_sizes(split_sizes, gm, block_m if uniform_grouped else 0)
@@ -935,6 +982,8 @@ def grouped_gemm_mxfp(
                                                     NUM_TILES=tiles, TILES_N=n // block_n, M_TOTAL=gm, N=n, K=k,
                                                     num_warps=4, waves_per_eu=2, **PIPELINED_COMPILE_OPTIONS)
         return out
+    # Runs of M tiles that share weight tiles cover about 128 tiles: 4 M tiles at N = 8192, 8 at N = 4096.
+    m_swizzle = max(1, 128 // (n // block_n)) if lean else 0
     mxgemm_tdm_pipelined_kernel[grid](
         x,
         w,
@@ -965,10 +1014,10 @@ def grouped_gemm_mxfp(
         SCALE_BLOCK=32,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        BLOCK_K=_BLOCK_K,
+        BLOCK_K=256 if lean else _BLOCK_K,
         GROUP_SIZE_M=4,
         TRANSPOSE_B=True,
-        NUM_BUFFERS=3,
+        NUM_BUFFERS=2 if lean else 3,
         SCALE_PRESHUFFLE=False,
         B_SCALE_PRESHUFFLE=w_scale_preshuffled,
         B_PRESHUFFLE=w_preshuffled,
@@ -987,16 +1036,24 @@ def grouped_gemm_mxfp(
         W4A4_INTRAWAVE=uniform_grouped,
         W4A4_RELAXED_INTRAWAVE=uniform_grouped,
         W4A4_STATIC_RING=static_ring,
+        W4A4_LEAN=lean,
+        M_SWIZZLE=m_swizzle,
+        grid_m_tiles=max_m_tiles,
+        EPILOGUE=epilogue,
+        c_scale_ptr=out_scale,
+        stride_c_scale=0 if out_scale is None else out_scale.stride(0),
+        swiglu_limit=float(swiglu_limit),
         num_warps=4,
-        waves_per_eu=2 if block_m == 64 else 1,
+        waves_per_eu=2 if block_m == 64 or lean else 1,
         **PIPELINED_COMPILE_OPTIONS,
     )
-    return out
+    return out if epilogue == "store" else (out, out_scale)
 
 
 __all__ = [
     "GroupedTileMap",
     "grouped_gemm_mxfp",
+    "permute_w13_for_swiglu_mxfp4",
     "prepare_grouped_gemm_mxfp",
     "preshuffle_grouped_weight",
     "preshuffle_grouped_weight_scale",
