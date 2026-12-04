@@ -304,8 +304,8 @@ private:
     return unfenced;
   }
 
-  // Erase `fence` if a matching FenceAsyncSharedOp already exists earlier
-  // in the same block, with only pure (memory-effect-free) ops in between.
+  // TMA stores and reductions access shared memory only via the async proxy,
+  // so they do not introduce a generic access that needs another fence.
   void eraseIfDuplicateFence(FenceAsyncSharedOp fence) {
     Operation *prev = fence->getPrevNode();
     while (prev) {
@@ -314,7 +314,8 @@ private:
           fence.erase();
         break;
       }
-      if (!isMemoryEffectFree(prev))
+      if (!isMemoryEffectFree(prev) &&
+          !isa<AsyncTMACopyLocalToGlobalOp, AsyncTMAReduceOp>(prev))
         break;
       prev = prev->getPrevNode();
     }

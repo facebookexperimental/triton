@@ -198,8 +198,7 @@ tt.func @mma_inside_warp_specialize(%src: tensor<64x64xf16, #blocked>) {
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // Test that a fence inserted for a TMA store is elided when one already
-  // exists earlier in the block, separated only by pure arithmetic.
+  // One fence covers consecutive TMA stores until the next generic write.
   // CHECK-LABEL: no_duplicate_fence_tma_store
   tt.func public @no_duplicate_fence_tma_store(
       %desc: !tt.tensordesc<128x32xf16, #shared>,
@@ -215,6 +214,14 @@ module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num
     // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttng.async_tma_copy_local_to_global
     ttng.async_tma_copy_local_to_global %desc[%offs_am, %offs_bn_1] %smem : !tt.tensordesc<128x32xf16, #shared>, !ttg.memdesc<128x32xf16, #shared, #smem, mutable>
+    // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttng.async_tma_copy_local_to_global %desc[%offs_am, %offs_bn] %smem : !tt.tensordesc<128x32xf16, #shared>, !ttg.memdesc<128x32xf16, #shared, #smem, mutable>
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    // CHECK: ttg.local_store
+    ttg.local_store %data, %smem : tensor<128x32xf16, #linear> -> !ttg.memdesc<128x32xf16, #shared, #smem, mutable>
+    // CHECK-NEXT: ttng.fence_async_shared
+    // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttng.async_tma_copy_local_to_global %desc[%offs_am, %offs_bn] %smem : !tt.tensordesc<128x32xf16, #shared>, !ttg.memdesc<128x32xf16, #shared, #smem, mutable>
     tt.return
   }
 }
