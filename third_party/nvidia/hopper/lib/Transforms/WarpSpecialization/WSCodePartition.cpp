@@ -6516,12 +6516,19 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       ++matched;
     }
 
-    // Staging reuse in a scheduled loop (a persistent tile loop whose K loop
-    // folded away) has no inner loop to order the next tile's loads after
-    // this tile's staging stores; without the token it races. Fail the
-    // compile instead of emitting that.
+    // Staging reuse in a loop without an inner loop (a persistent tile loop
+    // whose K loop folded away) has no inner loop to order the next tile's
+    // loads after this tile's staging stores; without the token it races,
+    // whether or not the loop is software-pipelined. Fail the compile instead
+    // of emitting that.
     auto failUnguardedReuse = [&](StringRef why) {
-      if (!outerLoop || !outerLoop->hasAttr(tt::kScheduledMaxStageAttrName))
+      if (!outerLoop)
+        return;
+      bool hasInnerLoop = false;
+      outerLoop->walk([&](LoopLikeOpInterface loop) {
+        hasInnerLoop |= loop.getOperation() != outerLoop.getOperation();
+      });
+      if (hasInnerLoop)
         return;
       funcOp.emitError() << "warp specialization: TMA store staging reuses "
                             "operand shared memory, but "
