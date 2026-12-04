@@ -73,3 +73,62 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#acc = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#lp = #ttg.linear<{register = [[0, 1], [0, 2], [0, 512]], lane = [[0, 4], [0, 8], [0, 16], [0, 32], [0, 64]], warp = [[0, 128], [0, 256]], block = [], inputRadices = {register = [2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [1, 1536]}>
+#la = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 128]], lane = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], warp = [[0, 32], [0, 64]], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [128, 384]}>
+#lb = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [128, 0]], lane = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], warp = [[0, 32], [0, 64]], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [384, 128]}>
+#l5 = #ttg.linear<{register = [[0, 0, 0, 0, 1], [0, 0, 0, 0, 2], [0, 1, 0, 0, 0]], lane = [[0, 0, 0, 1, 0], [0, 0, 0, 2, 0], [0, 0, 1, 0, 0], [0, 0, 2, 0, 0], [0, 0, 4, 0, 0]], warp = [[0, 0, 8, 0, 0], [0, 0, 16, 0, 0]], block = [], inputRadices = {register = [2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [1, 3, 32, 4, 4]}>
+#l6 = #ttg.linear<{register = [[0, 0, 0, 0, 1], [0, 0, 0, 0, 2], [0, 0, 0, 1, 0]], lane = [[0, 1, 0, 0, 0], [0, 2, 0, 0, 0], [0, 0, 1, 0, 0], [0, 0, 2, 0, 0], [0, 0, 4, 0, 0]], warp = [[0, 0, 8, 0, 0], [0, 0, 16, 0, 0]], block = [], inputRadices = {register = [2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [1, 4, 32, 3, 4]}>
+#l7 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4]], lane = [[32, 0], [64, 0], [1, 0], [2, 0], [4, 0]], warp = [[8, 0], [16, 0]], block = [], inputRadices = {register = [2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [128, 12]}>
+#l8 = #ttg.linear<{register = [[32, 0], [64, 0], [0, 4]], lane = [[0, 1], [0, 2], [1, 0], [2, 0], [4, 0]], warp = [[8, 0], [16, 0]], block = [], inputRadices = {register = [2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [128, 12]}>
+// A 12-scale tile would sink to a mixed-radix shared_linear layout, so it is
+// stored to tensor memory from registers.
+// CHECK-LABEL: @npot_scale_sink
+// CHECK-NOT: ttg.local_alloc %{{.*}} : (tensor<128x12xi8
+// CHECK: ttng.tmem_alloc %{{.*}} : (tensor<128x12xi8, #{{.*}}>) -> !ttg.memdesc<128x12xi8, #{{.*}}, #ttng.tensor_memory, 128x16>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @npot_scale_sink(%pa: !tt.ptr<f8E5M2>, %pb: !tt.ptr<f8E5M2>, %ps: !tt.ptr<i8>) -> tensor<128x128xf32, #acc> {
+    %0 = tt.splat %pa : !tt.ptr<f8E5M2> -> tensor<128x384x!tt.ptr<f8E5M2>, #la>
+    %a = tt.load %0 : tensor<128x384x!tt.ptr<f8E5M2>, #la>
+    %1 = tt.splat %pb : !tt.ptr<f8E5M2> -> tensor<384x128x!tt.ptr<f8E5M2>, #lb>
+    %b = tt.load %1 : tensor<384x128x!tt.ptr<f8E5M2>, #lb>
+    %2 = tt.splat %ps : !tt.ptr<i8> -> tensor<1x1536x!tt.ptr<i8>, #lp>
+    %s = tt.load %2 : tensor<1x1536x!tt.ptr<i8>, #lp>
+    %s5 = tt.reshape %s : tensor<1x1536xi8, #lp> -> tensor<1x3x32x4x4xi8, #l5>
+    %st = tt.trans %s5 {order = array<i32: 0, 3, 2, 1, 4>} : tensor<1x3x32x4x4xi8, #l5> -> tensor<1x4x32x3x4xi8, #l6>
+    %s2 = tt.reshape %st : tensor<1x4x32x3x4xi8, #l6> -> tensor<128x12xi8, #l7>
+    %sc = ttg.convert_layout %s2 : tensor<128x12xi8, #l7> -> tensor<128x12xi8, #l8>
+    %c = arith.constant dense<0.0> : tensor<128x128xf32, #acc>
+    %d = tt.dot_scaled %a scale %sc, %b scale %sc, %c lhs = e5m2 rhs = e5m2 {fastMath = false} : tensor<128x384xf8E5M2, #la>, tensor<128x12xi8, #l8> * tensor<384x128xf8E5M2, #lb>, tensor<128x12xi8, #l8> -> tensor<128x128xf32, #acc>
+    tt.return %d : tensor<128x128xf32, #acc>
+  }
+}
+
+// -----
+
+#acc = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#lp = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#l5 = #ttg.blocked<{sizePerThread = [1, 1, 1, 4, 4], threadsPerWarp = [1, 1, 32, 1, 1], warpsPerCTA = [1, 4, 1, 1, 1], order = [4, 3, 2, 1, 0]}>
+#l6 = #ttg.blocked<{sizePerThread = [1, 4, 1, 1, 4], threadsPerWarp = [1, 1, 32, 1, 1], warpsPerCTA = [1, 1, 1, 4, 1], order = [4, 1, 2, 3, 0]}>
+#l7 = #ttg.linear<{register = [[0, 1], [0, 2], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[0, 4], [0, 8]], block = []}>
+#l8 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+// Control: a 16-scale tile sinks to shared memory for the TMEM copy.
+// CHECK-LABEL: @pow2_scale_sink
+// CHECK: ttg.local_alloc %{{.*}} : (tensor<128x16xi8, #{{.*}}>) -> !ttg.memdesc<128x16xi8
+// CHECK-NOT: ttng.tmem_alloc %{{.*}} : (tensor<128x16xi8
+// CHECK: ttng.tc_gen5_mma_scaled
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @pow2_scale_sink(%a: tensor<128x512xf8E5M2, #acc>, %b: tensor<512x128xf8E5M2, #acc>, %p: tensor<1x2048x!tt.ptr<i8>, #lp>) -> tensor<128x128xf32, #acc> {
+    %s = tt.load %p : tensor<1x2048x!tt.ptr<i8>, #lp>
+    %s5 = tt.reshape %s : tensor<1x2048xi8, #lp> -> tensor<1x4x32x4x4xi8, #l5>
+    %st = tt.trans %s5 {order = array<i32: 0, 3, 2, 1, 4>} : tensor<1x4x32x4x4xi8, #l5> -> tensor<1x4x32x4x4xi8, #l6>
+    %s2 = tt.reshape %st : tensor<1x4x32x4x4xi8, #l6> -> tensor<128x16xi8, #l7>
+    %sc = ttg.convert_layout %s2 : tensor<128x16xi8, #l7> -> tensor<128x16xi8, #l8>
+    %c = arith.constant dense<0.0> : tensor<128x128xf32, #acc>
+    %d = tt.dot_scaled %a scale %sc, %b scale %sc, %c lhs = e5m2 rhs = e5m2 {fastMath = false} : tensor<128x512xf8E5M2, #acc>, tensor<128x16xi8, #l8> * tensor<512x128xf8E5M2, #acc>, tensor<128x16xi8, #l8> -> tensor<128x128xf32, #acc>
+    tt.return %d : tensor<128x128xf32, #acc>
+  }
+}

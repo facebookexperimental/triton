@@ -36,7 +36,9 @@ bool isEligible(TCGen5MMAOp op) {
   if (aTy.getElementTypeBitWidth() != 16 || bTy.getElementTypeBitWidth() != 16)
     return false;
   int64_t k = aTy.getDimSize(1);
-  if (k % kInstK != 0)
+  // A slice of an NPOT K is a pow2 view of an NPOT allocation, which
+  // verifyNpotMMAv5Tile rejects.
+  if (k % kInstK != 0 || !llvm::isPowerOf2_64(k))
     return false;
   // Collector reuse is per instruction, so each op must lower to a single
   // M x N instruction per K slice.

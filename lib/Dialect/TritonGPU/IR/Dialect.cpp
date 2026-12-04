@@ -773,10 +773,17 @@ bool isNpotPow2AllocView(MemDescType memDescTy) {
   return isNpotPow2AllocView(memDescTy.getEncoding(), memDescTy.getShape());
 }
 
+bool isPow2ViewOfNpotAlloc(MemDescType memDescTy) {
+  return isa<SharedEncodingTrait>(memDescTy.getEncoding()) &&
+         !isNpotPow2AllocView(memDescTy) &&
+         isNpotPow2AllocView(memDescTy.getEncoding(),
+                             memDescTy.getAllocShape());
+}
+
 LogicalResult verifyNpotPow2AllocViewOperands(Operation *op) {
   for (Value operand : op->getOperands())
     if (auto type = dyn_cast<MemDescType>(operand.getType());
-        type && isNpotPow2AllocView(type))
+        type && (isNpotPow2AllocView(type) || isPow2ViewOfNpotAlloc(type)))
       return op->emitOpError("NPOT memdesc pow2 alloc view on this "
                              "consumer is not yet supported");
   return success();
@@ -825,6 +832,50 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
     return reject("NPOT memdesc allocation that does not match the encoding's "
                   "pow2 alloc shape is not yet supported");
   return success();
+}
+
+// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
+// it must have no padding or partitions. A local_load XORs in a view's origin,
+// which adds only on pow2 subslice extents; an async copy runs from the base.
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                     ArrayRef<int64_t> allocShape,
+                                     bool pow2Views) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(layout) ||
+      (shape != allocShape && !pow2Views))
+    return std::string("NPOT mixed-radix access to a padded, partitioned or "
+                       "partial buffer is not yet supported");
+  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
+    if (size != allocSize && !llvm::isPowerOf2_64(size))
+      return std::string(
+          "NPOT mixed-radix access to a view with an NPOT subslice "
+          "extent is not yet supported");
+  return getMixedRadixViewUnsupportedReason(layout, shape, allocShape);
+}
+
+// A view's origin is XORed into its offsets, and XOR is ADD only on a radix-2
+// buffer layout (as isNpotDenseAllocation judges it): a dense layout's odd row
+// and panel digits carry.
+std::optional<std::string>
+getMixedRadixViewUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                   ArrayRef<int64_t> allocShape) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (shape == allocShape || llvm::all_of(allocShape, llvm::isPowerOf2_64))
+    return std::nullopt;
+  FailureOr<LinearLayout> dense = getNpotDenseSharedLayout(layout, allocShape);
+  if (succeeded(dense) && !dense->isRadix2())
+    return std::string("NPOT mixed-radix access to a view of a buffer with "
+                       "a mixed-radix layout is not yet supported");
+  return std::nullopt;
+}
+
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool pow2Views) {
+  return getMixedRadixBufferUnsupportedReason(
+      type.getEncoding(), type.getShape(), type.getAllocShape(), pow2Views);
 }
 
 int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,

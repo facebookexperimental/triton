@@ -26,6 +26,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -313,6 +314,11 @@ tryCreateTmemCopyCompatibleScaleOperand(Value scale,
   auto blockMN = scale2DShape[0];
   auto numScales = scale2DShape[1];
   if (blockMN % 128 != 0 || numScales % 4 != 0)
+    return Value();
+  // The sink is a shared-linear layout, which needs power-of-two dimensions;
+  // an NPOT scale tile is stored to tensor memory from registers.
+  if (triton::tools::isNpotAllowed() &&
+      !llvm::all_of(scale2DShape, llvm::isPowerOf2_64))
     return Value();
 
   // Permute to expose the 32x4x4 interleaving used by scale blocks in TMEM.

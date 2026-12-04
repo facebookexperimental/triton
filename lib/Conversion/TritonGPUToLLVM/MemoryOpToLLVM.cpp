@@ -226,7 +226,8 @@ public:
       int32_t run = getMixedRadixSharedRun(regLayout, toOffset,
                                            llvmElemTy.getIntOrFloatBitWidth());
       auto ptrTy = ptr_ty(ctx, targetInfo.getSharedAddressSpace());
-      // The verifier allows views on pow2 subslice extents only, so XOR is ADD.
+      // The verifier allows views of radix-2 buffers on pow2 subslice extents
+      // only, so XOR is ADD.
       Value origin = smemObj.getShmemOffset(loc, rewriter, memDescTy);
       SmallVector<Value> outVals;
       forEachMixedRadixSharedRun(
