@@ -433,6 +433,17 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d["world"] in (2, 4, 8) and d["H"] in (4096, 8192, 16384),
     ),
     OpSpec(
+        op="moe_finalize_sharded",
+        arch="gfx950",
+        variant="token_rows_word_exchange",
+        impl="triton.tlx.ops.kernels.collectives.fused.moe_finalize_sharded.gfx950:moe_finalize_sharded",
+        dtypes=_BF16,
+        # The word buffer holds 64 tokens x 16 slots per source rank; tl.arange over ranks and columns needs powers of
+        # two, and the launcher's warp counts cover rows of up to 4096 columns.
+        accepts=lambda d: 0 <= d["T"] <= 64 and 0 < d["K"] <= 16 and d["world"] in
+        (2, 4, 8) and 64 <= d["C"] <= 4096 and d["C"] & (d["C"] - 1) == 0,
+    ),
+    OpSpec(
         op="rmsnorm_gate",
         arch="gfx950",
         variant="eight_heads_per_program",
