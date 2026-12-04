@@ -1,6 +1,7 @@
 """sm90 L1 correctness for ``tlx.ops.mm``."""
 
 import contextlib
+import os
 
 import pytest
 import torch
@@ -782,3 +783,25 @@ def test_wide_swap_not_used_under_fixed_schedule(monkeypatch):
     calls.clear()
     sm90._run(a, b, c, 264, 6144, 4096, "heuristic")
     assert calls[0].get("wide_swap")
+def test_npot_candidates(monkeypatch):
+    monkeypatch.setattr("triton.knobs.language.allow_npot", True)
+    assert 104 in sm90._npot_candidates(104)
+    assert 104 in sm90._npot_candidates(600)
+    assert all(sm90._n_piece(w, 3) == 0 for w in sm90._npot_candidates(600))
+    assert sm90._npot_candidates(2560) == []
+    assert sm90._npot_candidates(8192) == []
+
+
+def test_heuristic_npot_candidate_costed(monkeypatch):
+    monkeypatch.setattr("triton.knobs.language.allow_npot", True)
+    # K-major B only: the NPOT width is among the costed candidates and the
+    # pick never costs more than the best power-of-two tile.
+    num_sms = sm90._get_num_sms()
+    cfg = sm90.heuristic_config(600, 104, 512, b_row_major=False)[0]
+    assert sm90._n_piece(cfg.kwargs["BN"], 3) == 0
+    cost = sm90._heuristic_cost(600, 104, 512, cfg.kwargs["BM"], cfg.kwargs["BN"], cfg.kwargs["SPLIT_K"], num_sms)
+    pow2 = sm90._heuristic_cost(600, 104, 512, 128, 128, 1, num_sms)
+    assert cost <= pow2
+    assert sm90._n_piece(cfg.kwargs["BN"], 3) == 0
+
+

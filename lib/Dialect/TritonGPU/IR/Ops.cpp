@@ -11,6 +11,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
@@ -1136,6 +1137,9 @@ static LogicalResult verifySharedMemoryRank(Operation *op,
   return success();
 }
 
+static std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews);
+
 LogicalResult LocalAllocOp::verify() {
   if (getSrc() &&
       NVMMASharedEncodingAttr::isPackedFp6(getType().getEncoding())) {
@@ -1151,6 +1155,11 @@ LogicalResult LocalAllocOp::verify() {
   if (getSrc() && failed(verifySharedMemoryRank(*this, getSrc().getType(),
                                                 getType(), "source")))
     return failure();
+  if (getSrc() && hasExactNpotLayout(getSrc().getType()))
+    if (std::optional<std::string> reason =
+            getMixedRadixBufferUnsupportedReason(getType(),
+                                                 /*allowViews=*/true))
+      return emitError(*reason);
   return verifyAllocOp(*this, getSrc(), getType());
 }
 
@@ -1164,6 +1173,11 @@ LogicalResult LocalStoreOp::verify() {
   if (failed(verifySharedMemoryRank(*this, getSrc().getType(),
                                     getDst().getType(), "source")))
     return failure();
+  if (hasExactNpotLayout(getSrc().getType()))
+    if (std::optional<std::string> reason =
+            getMixedRadixBufferUnsupportedReason(getDst().getType(),
+                                                 /*allowViews=*/true))
+      return emitError(*reason);
   return verifyMemoryOpTypes(*this, getSrc().getType(), getDst().getType());
 }
 
@@ -1249,20 +1263,28 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
   return success();
 }
 
+// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
+// addressing requires. A pow2 extent's static origin is held to the swizzle
+// vector by memdesc_subslice's verifier.
+static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+  return llvm::isPowerOf2_64(size) ||
+         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
+}
+
 // Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
-// it must have no padding or partitions. A local_load XORs in a view's origin,
-// which adds only on pow2 subslice extents; an async copy runs from the base.
+// it must have no padding or partitions. A run is vetted only up to each
+// extent's pow2 cover, so the cover must reach the alloc extent.
 static std::optional<std::string>
-getMixedRadixBufferUnsupportedReason(MemDescType type, bool pow2Views) {
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
   Attribute enc = type.getEncoding();
   auto shape = dropPipeliningDim(type.getShape(), enc);
   auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
   if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
-      (shape != allocShape && !pow2Views))
+      (shape != allocShape && !allowViews))
     return std::string("NPOT mixed-radix access to a padded, partitioned or "
                        "partial buffer is not yet supported");
   for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
-    if (size != allocSize && !llvm::isPowerOf2_64(size))
+    if (!npotExtentSpansAlloc(size, allocSize))
       return std::string(
           "NPOT mixed-radix access to a view with an NPOT subslice "
           "extent is not yet supported");
@@ -1280,7 +1302,7 @@ LogicalResult LocalLoadOp::verify() {
   if (hasExactNpotLayout(getType()))
     if (std::optional<std::string> reason =
             getMixedRadixBufferUnsupportedReason(getSrc().getType(),
-                                                 /*pow2Views=*/true))
+                                                 /*allowViews=*/true))
       return emitError(*reason);
   return verifyMemoryOpTypes(*this, getSrc().getType(), getType());
 }
@@ -1485,7 +1507,7 @@ LogicalResult AsyncCopyGlobalToLocalOp::verify() {
   if (succeeded(getExactNpotOperandLayout(*this)))
     if (std::optional<std::string> reason =
             getMixedRadixBufferUnsupportedReason(getResult().getType(),
-                                                 /*pow2Views=*/false))
+                                                 /*allowViews=*/false))
       return emitError(*reason);
   return success();
 }
@@ -1678,7 +1700,15 @@ LogicalResult MemDescSubsliceOp::verify() {
       namedOffsets[layoutDim].second = dimSize;
       auto offsetAndBlock = llInv.apply(namedOffsets);
       auto offset = offsetAndBlock[0];
-      if (!llvm::isPowerOf2_32(offset.second) && offset.second != 0) {
+      // An NPOT-extent view at the start of its alloc (the logical tile
+      // of a pow2-cover buffer) keeps the pattern by construction when
+      // its pow2 cover spans the alloc; other splits must land on digits.
+      bool npotPrefix =
+          triton::tools::isNpotAllowed() && offsets[dim] == 0 &&
+          !llvm::isPowerOf2_32(dstTy.getDimSize(dim)) &&
+          npotExtentSpansAlloc(dstTy.getDimSize(dim), allocShape[layoutDim]);
+      if (!npotPrefix && !llvm::isPowerOf2_32(offset.second) &&
+          offset.second != 0) {
         return emitError(
             "We don't support splitting along the swizzling pattern");
       }

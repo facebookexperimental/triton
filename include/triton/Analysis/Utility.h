@@ -7,6 +7,7 @@
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/GenericSwizzlingMixedRadix.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 
@@ -254,6 +255,9 @@ struct MixedRadixSharedTiling {
   SmallVector<int32_t> destinationDigits;
   triton::LinearLayout sourceTile;
   triton::LinearLayout destinationTile;
+  // One tile's swizzled scratch, when the tiles take the swizzled pow2 path;
+  // the AMD scratch size and the lowering both use it.
+  std::optional<triton::LinearLayout> scratch;
 };
 
 // The odd tiles of a Shared transfer: each NPOT out dim's odd part peeled off
@@ -266,11 +270,21 @@ getMixedRadixSharedTiles(const triton::LinearLayout &src,
 int32_t getMixedRadixSharedRunLength(const triton::LinearLayout &layout,
                                      int32_t dim, unsigned bitwidth);
 
-// The odd tiles of a Shared transfer that transposes: each side has a vector
-// but no dim keeps one on both, so a single shared order leaves a side scalar.
+// The dim order of linear scratch for a conversion: the dim with the fewest
+// accesses first, ties to the lower dim.
+SmallVector<unsigned> getLinearScratchOrder(const triton::LinearLayout &src,
+                                            const triton::LinearLayout &dst,
+                                            unsigned bitwidth);
+
+// The odd tiles a Shared transfer moves swizzled: widened if linear scratch is
+// past 2-way and that costs fewer LDS cycles than the unwidened swizzle (a
+// transpose) or linear, in as many rounds; else a transpose unwidened or none.
 std::optional<MixedRadixSharedTiling>
-getMixedRadixTransposeTiles(const triton::LinearLayout &src,
-                            const triton::LinearLayout &dst, unsigned bitwidth);
+getMixedRadixSwizzledTiles(const triton::LinearLayout &src,
+                           const triton::LinearLayout &dst, unsigned bitwidth,
+                           const std::optional<MixedRadixSharedTiling> &linear,
+                           int32_t numBanks, triton::gpu::LdStTilesFn ldStTiles,
+                           triton::gpu::SharedAccessFn access);
 
 // The pow2 padding of a mixed-radix `layout`: each digit of odd radix r becomes
 // ceil(log2 r) binary digits, so each out dim pads to its next power of two.

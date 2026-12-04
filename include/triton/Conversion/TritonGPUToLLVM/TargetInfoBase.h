@@ -1,6 +1,7 @@
 #ifndef TRITON_CONVERSION_TRITONGPU_TO_LLVM_TARGETINFOBASE_H
 #define TRITON_CONVERSION_TRITONGPU_TO_LLVM_TARGETINFOBASE_H
 
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/MLIRTypes.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -154,6 +155,12 @@ public:
 
   virtual int getSharedMemoryBanks() const { return 32; }
 
+  // Banks that serve one shared-memory load or store of `vecBitwidth` bits per
+  // lane.
+  virtual int getSharedMemoryAccessBanks(bool isLoad, int vecBitwidth) const {
+    return getSharedMemoryBanks();
+  }
+
   virtual int getSharedAddressSpace() const = 0;
 
   virtual int getAddressSpace(Attribute addressSpace) const = 0;
@@ -200,4 +207,25 @@ public:
   }
 };
 } // namespace mlir::triton
+
+namespace mlir {
+// getMixedRadixSwizzledTiles with `targetInfo`'s banks and access tiles; the
+// allocation and the lowering both call this, so their scratch can't drift.
+inline std::optional<MixedRadixSharedTiling>
+getMixedRadixSwizzledTiles(const triton::LinearLayout &src,
+                           const triton::LinearLayout &dst, unsigned bitwidth,
+                           const std::optional<MixedRadixSharedTiling> &linear,
+                           const triton::TargetInfoBase &targetInfo) {
+  auto ldStTiles = [&](int32_t bits) {
+    return targetInfo.getSharedLdStTiles(bits);
+  };
+  return getMixedRadixSwizzledTiles(
+      src, dst, bitwidth, linear, targetInfo.getSharedMemoryBanks(), ldStTiles,
+      [&](bool isLoad, int32_t bits) {
+        auto [loadTile, storeTile] = ldStTiles(bits);
+        return std::pair(targetInfo.getSharedMemoryAccessBanks(isLoad, bits),
+                         isLoad ? loadTile : storeTile);
+      });
+}
+} // namespace mlir
 #endif // TRITON_CONVERSION_TRITONGPU_TO_LLVM_TARGETINFOBASE_H

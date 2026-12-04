@@ -3,6 +3,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/GenericSwizzling.h"
+#include "triton/Tools/GenericSwizzlingMixedRadix.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 
@@ -21,9 +22,11 @@ using namespace mlir::triton;
 using mlir::triton::actionAdditiveStrides;
 using mlir::triton::gpu::bankConflictsLdSt;
 using mlir::triton::gpu::getVecBitwidthLdSt;
+using mlir::triton::gpu::keepRegisterPairs;
 using mlir::triton::gpu::LocalMemOpTile;
 using mlir::triton::gpu::optimalSwizzling;
 using mlir::triton::gpu::optimalSwizzlingLdSt;
+using mlir::triton::gpu::sharedTransferCycles;
 
 namespace {
 
@@ -783,6 +786,83 @@ TEST_F(BankConflictTest, LowVectorF32MmaConvertKeeps64BankRegisterBasisHigh) {
   auto dstToSmem = dstLL.invertAndCompose(smem);
   EXPECT_EQ(dstToSmem.getBasis(S("register"), /*pos=*/0, S("bank")), 32);
   EXPECT_EQ(dstToSmem.getBasis(S("register"), /*pos=*/0, S("segment")), 0);
+}
+
+// 32 banks for every access, phases of sequential lanes.
+static std::pair<int32_t, LocalMemOpTile> banks32(bool, int32_t) {
+  return {32, {}};
+}
+
+TEST_F(SwizzleTest, SharedTransferCyclesTwoWay) {
+  LinearLayout conflictFree(
+      {{S("register"), {{32}}}, {S("lane"), {{1}, {2}, {4}, {8}, {16}}}},
+      {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  // Lane 16 holds element 32, in lane 0's bank.
+  LinearLayout twoWay(
+      {{S("register"), {{16}}}, {S("lane"), {{1}, {2}, {4}, {8}, {32}}}},
+      {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  LinearLayout smem({{S("offset"), {{1}, {2}, {4}, {8}, {16}, {32}}}},
+                    {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  // Two f32 accesses per side, 1 cycle each; the 2-way load takes 2.
+  int32_t log2Ways = -1;
+  EXPECT_EQ(sharedTransferCycles(conflictFree, conflictFree, smem,
+                                 /*bitwidth=*/32, banks32, &log2Ways),
+            4);
+  EXPECT_EQ(log2Ways, 0);
+  EXPECT_EQ(sharedTransferCycles(conflictFree, twoWay, smem, /*bitwidth=*/32,
+                                 banks32, &log2Ways),
+            6);
+  EXPECT_EQ(log2Ways, 1);
+}
+
+TEST_F(SwizzleTest, SharedTransferCyclesTileSmallerThanDword) {
+  // Two i8 elements: fewer offsets than a dword's four.
+  LinearLayout tile(
+      {{S("register"), {{1}}}, {S("lane"), {{0}, {0}, {0}, {0}, {0}}}},
+      {{S("dim0"), 2}}, /*requireSurjective=*/true);
+  LinearLayout smem({{S("offset"), {{1}}}}, {{S("dim0"), 2}},
+                    /*requireSurjective=*/true);
+  EXPECT_EQ(sharedTransferCycles(tile, tile, smem, /*bitwidth=*/8, banks32), 2);
+}
+
+// gfx950: b128 loads take 64 banks and phase lanes {1, 2, 12, 20}.
+static std::pair<int32_t, LocalMemOpTile> cdna4Banks(bool isLoad,
+                                                     int32_t bits) {
+  if (isLoad && bits == 128)
+    return {64, {{}, {}, {1, 2, 12, 20}}};
+  return {32, {}};
+}
+
+TEST_F(SwizzleTest, SharedTransferCyclesNonPrefixPhase) {
+  // Model assumption: a dword is served once, however many lanes read it.
+  // The load phase {1, 2, 12, 20} reaches every lane's dword in both tiles, so
+  // the load takes 1 phase; the store takes 2 phases of 8 lanes.
+  LinearLayout tile({{S("register"), {{1}, {2}}},
+                     {S("lane"), {{4}, {8}, {16}, {32}, {0}, {0}}}},
+                    {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  // Lane 3 repeats lane 0's dword, so the first four lanes reach only 3 dims.
+  LinearLayout laneThreeRepeats({{S("register"), {{1}, {2}}},
+                                 {S("lane"), {{4}, {8}, {16}, {0}, {32}, {0}}}},
+                                {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  LinearLayout smem({{S("offset"), {{1}, {2}, {4}, {8}, {16}, {32}}}},
+                    {{S("dim0"), 64}}, /*requireSurjective=*/true);
+  EXPECT_EQ(sharedTransferCycles(tile, tile, smem, /*bitwidth=*/32, cdna4Banks),
+            3);
+  EXPECT_EQ(sharedTransferCycles(laneThreeRepeats, laneThreeRepeats, smem,
+                                 /*bitwidth=*/32, cdna4Banks),
+            3);
+}
+
+TEST_F(SwizzleTest, KeepRegisterPairsKeepsEveryPair) {
+  // (2, 4) touches register 4, so (1, 8) stays a conflict pair too.
+  SmallVector<int32_t> A = {1, 2}, B = {8, 4};
+  int32_t logBankConflicts = 0;
+  keepRegisterPairs({4}, A, B, logBankConflicts);
+  EXPECT_EQ(logBankConflicts, 2);
+  // Control: no pair touches a register, so both still XOR.
+  logBankConflicts = 0;
+  keepRegisterPairs({16}, A, B, logBankConflicts);
+  EXPECT_EQ(logBankConflicts, 0);
 }
 
 } // namespace

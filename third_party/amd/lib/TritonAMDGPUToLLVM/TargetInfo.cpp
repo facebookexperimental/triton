@@ -139,6 +139,19 @@ int TargetInfo::getSharedMemoryBanks() const {
   }
 }
 
+int TargetInfo::getSharedMemoryAccessBanks(bool isLoad, int vecBitwidth) const {
+  switch (getISAFamily()) {
+  // CDNA4 ISA, Data Share Operations: ds_read_b64/b128 use 64 banks of 4 bytes;
+  // writes and b32 reads use 32.
+  case ISAFamily::CDNA4:
+    return isLoad && vecBitwidth >= 64 ? 64 : 32;
+  // One count for every access elsewhere: CDNA3 ISA, Data Share Operations,
+  // 32 banks of 4 bytes, RDNA likewise; gfx1250 64 (FeatureLDSBankCount64).
+  default:
+    return getSharedMemoryBanks();
+  }
+}
+
 Value TargetInfo::getClusterCTAId(RewriterBase &rewriter, Location loc) const {
   if (triton::gpu::lookupNumCTAs(&rewriter.getInsertionBlock()->front()) == 1)
     return arith::ConstantIntOp::create(rewriter, loc, 0, 32);
