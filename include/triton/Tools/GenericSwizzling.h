@@ -2,6 +2,7 @@
 #define TRITON_GENERIC_SWIZZLING_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include <cstdint>
 #include <utility>
@@ -49,11 +50,16 @@ optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
 int32_t getVecBitwidthLdSt(const LinearLayout &src, const LinearLayout &dst,
                            int32_t bitwidth);
 
+// (load tile, store tile) of a `bits`-wide access, as getSharedLdStTiles.
+using LdStTilesFn =
+    llvm::function_ref<std::pair<LocalMemOpTile, LocalMemOpTile>(int32_t)>;
+// `widen` is for odd-digit tiles: see widenMixedRadixVector.
 LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
                                   const LinearLayout &dst, int32_t bitwidth,
                                   int32_t numBanks = 32,
                                   LocalMemOpTile srcTile = {},
-                                  LocalMemOpTile dstTile = {});
+                                  LocalMemOpTile dstTile = {},
+                                  LdStTilesFn widen = {});
 
 std::pair<int, int> bankConflictsLdSt(const LinearLayout &src,
                                       const LinearLayout &dst,
