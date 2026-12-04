@@ -1628,6 +1628,39 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
                                 StringRef) const override {
     return std::nullopt;
   }
+  // Judged by the instruction-shape producer with the encoding's
+  // own warp count, so admission and
+  // production cannot disagree: it returns a zero instruction for
+  // shapes it cannot tile. Its v3 path asserts on shapes failing
+  // its own row/column gates, so only ask it about shapes that
+  // pass them.
+  std::optional<bool>
+  isMmaEncodedNpotTensorLegal(RankedTensorType type) const override {
+    auto mma = dyn_cast<gpu::NvidiaMmaEncodingAttr>(type.getEncoding());
+    if (!mma)
+      return std::nullopt;
+    ArrayRef<int64_t> shape = type.getShape();
+    if (shape.size() != 2)
+      return false;
+    int version = mma.getVersionMajor();
+    if (version != 2 && version != 3)
+      return false;
+    if (version == 3 && (shape[0] % 64 != 0 || shape[1] % 8 != 0))
+      return false;
+    // The producer asserts on element types it does not tile
+    // (an i32 accumulator, say); those are simply not legal.
+    Type elt = type.getElementType();
+    if (!elt.isInteger(8) &&
+        !isa<Float8E5M2Type, Float8E4M3FNType, Float8E4M3FNUZType>(elt) &&
+        !elt.isF16() && !elt.isBF16() && !elt.isF32())
+      return false;
+    int numWarps = 1;
+    for (unsigned w : mma.getWarpsPerCTA())
+      numWarps *= static_cast<int>(w);
+    auto instr = mmaVersionToInstrShape(version, shape, elt, numWarps);
+    return instr[0] != 0 && instr[1] != 0 && shape[0] % instr[0] == 0 &&
+           shape[1] % instr[1] == 0;
+  }
   // TMA moves the tile through shared memory on the descriptor's layout, the
   // default NVMMA one until OptimizeDescriptorEncoding sets it.
   std::optional<std::string>

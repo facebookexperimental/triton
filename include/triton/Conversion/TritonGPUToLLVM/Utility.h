@@ -397,10 +397,10 @@ Value emitCanonicalLayoutOwnerPredicate(
 
 // Calls `access` per `run` registers of a mixed-radix `regLayout` with the
 // first register, its offset through `toOffset` (the shared layout's
-// pseudoinverse) and the hardware indices that reach it.
+// pseudoinverse) after adding a view's `origin`, and its hardware indices.
 void forEachMixedRadixSharedRun(
     Location loc, RewriterBase &rewriter, const LinearLayout &regLayout,
-    const LinearLayout &toOffset, int32_t run,
+    const LinearLayout &toOffset, int32_t run, ArrayRef<Value> origin,
     function_ref<void(int32_t, Value, ArrayRef<std::pair<StringAttr, Value>>)>
         access);
 
@@ -697,6 +697,27 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
     RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+
+// A view's logical offsets, which mixed-radix runs add to their coordinates;
+// empty for a whole buffer.
+SmallVector<Value> getMixedRadixViewOrigin(const SharedMemoryObject &smemObj,
+                                           triton::gpu::MemDescType memDescTy);
+
+// local_load into a mixed-radix `regLayout`: each run that is contiguous in
+// the buffer is one load.
+SmallVector<Value> lowerMixedRadixLocalLoad(
+    Location loc, const LinearLayout &regLayout,
+    triton::gpu::MemDescType memDescTy, const SharedMemoryObject &smemObj,
+    Type llvmElemTy, RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+
+// local_store of a mixed-radix `regLayout`: each run that is contiguous in the
+// buffer is one store.
+LogicalResult lowerMixedRadixLocalStore(
+    Location loc, const LinearLayout &regLayout,
+    triton::gpu::MemDescType memDescTy, const SharedMemoryObject &smemObj,
+    ArrayRef<Value> inVals, Type llvmElemTy, RewriterBase &rewriter,
+    const TargetInfoBase &targetInfo, std::optional<Value> clusterCTARank,
+    std::optional<Value> barrierPtr);
 
 SmallVector<LocalSharedMemoryAddress>
 materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,

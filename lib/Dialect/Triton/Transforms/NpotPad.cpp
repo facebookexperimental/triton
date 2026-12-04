@@ -28,15 +28,26 @@ bool isNpot(ArrayRef<int64_t> shape) {
   return llvm::any_of(shape, [](int64_t d) { return !llvm::isPowerOf2_64(d); });
 }
 
+// How many leading dims of a memdesc shape count buffers rather
+// than tile extents: one when the shape has a dim beyond the
+// layout's rank (the pipelining dim memdesc_index peels), and one
+// for a rank-1 descriptor, which is an array of buffers or barriers
+// with no tile dim. Otherwise the first dim is a tile dim.
+static size_t leadingBufferDims(ArrayRef<int64_t> shape, Attribute encoding) {
+  auto enc = dyn_cast<gpu::LayoutEncodingTrait>(encoding);
+  if (!enc)
+    return 0;
+  return shape.size() > enc.getRank() || shape.size() == 1 ? 1 : 0;
+}
+
 bool touchesNpot(Type type) {
   if (auto ptr = dyn_cast<PointerType>(type))
     return touchesNpot(ptr.getPointeeType());
   if (auto desc = dyn_cast<TensorDescInterface>(type))
     return isNpot(desc.getShape());
-  // A memdesc's first dim counts buffers: memdesc_index peels it, and a TLX
-  // barrier array is [N]. Only the rest is the tile.
   if (auto memDesc = dyn_cast<gpu::MemDescType>(type))
-    return isNpot(memDesc.getShape().drop_front());
+    return isNpot(memDesc.getShape().drop_front(
+        leadingBufferDims(memDesc.getShape(), memDesc.getEncoding())));
   auto shaped = dyn_cast<ShapedType>(type);
   return shaped && shaped.hasRank() && isNpot(shaped.getShape());
 }
@@ -45,6 +56,18 @@ RankedTensorType padded(RankedTensorType type) {
   return type.clone(llvm::map_to_vector(type.getShape(), [](int64_t d) {
     return static_cast<int64_t>(llvm::PowerOf2Ceil(d));
   }));
+}
+
+// Pads each extent to its pow2 cover, except a leading buffer-count
+// dim, which is a count, not an extent.
+SmallVector<int64_t> paddedMemDescShape(ArrayRef<int64_t> shape,
+                                        gpu::MemDescType type) {
+  size_t skip = leadingBufferDims(shape, type.getEncoding());
+  SmallVector<int64_t> out;
+  for (auto [i, d] : llvm::enumerate(shape))
+    out.push_back(skip && i == 0 ? d
+                                 : static_cast<int64_t>(llvm::PowerOf2Ceil(d)));
+  return out;
 }
 
 // Split src and dst into groups of dims with equal element counts. Only a
@@ -143,8 +166,112 @@ static bool hasPaddedLowering(Operation *op) {
          !isa<DescriptorStoreLikeOpInterface>(op);
 }
 
+// An exact shared shape is legal iff its rows tile whole swizzle
+// atoms: the contiguous row bytes are a multiple of the span.
+static bool hasExactSharedShape(gpu::MemDescType type) {
+  // Non-NVMMA shared encodings (AMD) pad: no exact rule yet.
+  auto nvmma = dyn_cast<gpu::NVMMASharedEncodingAttr>(type.getEncoding());
+  if (!nvmma)
+    return false;
+  // The core matrix is 8 rows x 16B: rows are the non-contiguous tile dim.
+  unsigned contig = gpu::getOrder(type).front();
+  unsigned rank = type.getShape().size();
+  unsigned rows = contig == rank - 1 ? rank - 2 : rank - 1;
+  int64_t rowBytes = type.getShape()[contig] *
+                     type.getElementType().getIntOrFloatBitWidth() / 8;
+  unsigned swizzle = nvmma.getSwizzlingByteWidth();
+  if (type.getShape()[rows] % 8 != 0)
+    return false;
+  if (swizzle == 0)
+    return rowBytes % 16 == 0;
+  return rowBytes % swizzle == 0;
+}
+
 static bool hasFileLoc(Operation *op) {
   return bool(op->getLoc()->findInstanceOf<FileLineColLoc>());
+}
+
+// Whether an encoded tensor's encoding is legal at its NPOT shape,
+// judged by the encoding's own rules: an MMA encoding by the
+// target's producer, any other encoding by exactness.
+static bool isLegalEncodedNpotTensor(RankedTensorType type, MLIRContext *ctx,
+                                     StringRef target) {
+  if (!touchesNpot(type) || !type.getEncoding())
+    return true;
+  if (isa<gpu::NvidiaMmaEncodingAttr>(type.getEncoding()))
+    return isNpotMmaEncodedTensorLegal(ctx, target, type);
+  return gpu::hasExactNpotLayout(type);
+}
+
+// Whether an NPOT type's shape is decided by an encoding rather than
+// chosen by this pass: an encoded tensor, a memory descriptor, or a
+// descriptor with a shared layout. Unencoded tensors and descriptors
+// over them are retyped freely and never gated here.
+static bool hasGatedEncoding(Type type) {
+  if (!touchesNpot(type))
+    return false;
+  if (auto tensor = dyn_cast<RankedTensorType>(type))
+    return tensor.getEncoding() != nullptr;
+  if (auto desc = dyn_cast<TensorDescType>(type))
+    return desc.getSharedLayout() || desc.getBlockType().getEncoding();
+  return true;
+}
+
+// Whether a gated NPOT type is legal at its shape, judged by its
+// encoding's own rules: an MMA encoding by the producer's instr-shape
+// rules, a shared encoding by whole-swizzle-atom tiling. A linear
+// encoding is the layout this pass prices itself, so a tensor
+// carrying one is never admitted on legality.
+static bool isLegalGatedNpotType(Type type, MLIRContext *ctx,
+                                 StringRef target) {
+  auto legalTensor = [&](RankedTensorType tensor) {
+    return !isa<gpu::LinearEncodingAttr>(tensor.getEncoding()) &&
+           isLegalEncodedNpotTensor(tensor, ctx, target);
+  };
+  if (auto tensor = dyn_cast<RankedTensorType>(type))
+    return legalTensor(tensor);
+  if (auto memdesc = dyn_cast<gpu::MemDescType>(type))
+    return hasExactSharedShape(memdesc);
+  if (auto desc = dyn_cast<TensorDescType>(type))
+    return !desc.getSharedLayout() && legalTensor(desc.getBlockType());
+  return false;
+}
+
+// Whether a memory descriptor is a legal view of its allocation: an
+// extent whose power-of-two cover spans the allocation in every dim,
+// so consumers addressing through the alloc layout (which adds the
+// view's origin) stay inside the buffer. This is the subslice
+// verifier's own rule; a descriptor that is its own allocation has
+// no cover to span and is judged by hasExactSharedShape instead.
+static bool isLegalMemdescView(gpu::MemDescType type) {
+  auto shape = gpu::dropPipeliningDim(type.getShape(), type.getEncoding());
+  auto alloc = gpu::dropPipeliningDim(type.getAllocShape(), type.getEncoding());
+  if (shape == alloc)
+    return false;
+  return llvm::all_of(llvm::zip_equal(shape, alloc), [](auto pair) {
+    auto [size, allocSize] = pair;
+    return gpu::npotExtentSpansAlloc(size, allocSize);
+  });
+}
+
+// A shared tile is legal at its shape when its rows tile whole
+// swizzle atoms or it is a view whose cover spans its allocation.
+static bool isLegalSharedTile(gpu::MemDescType type) {
+  return hasExactSharedShape(type) || isLegalMemdescView(type);
+}
+
+// Whether `op` is a metadata-only memdesc view whose result is
+// legal: a trans tiles whole atoms, any other view is a legal
+// shared tile or a legal view of its allocation.
+static bool isLegalMemdescViewOp(Operation *op) {
+  if (!op->hasTrait<OpTrait::MemDescViewTrait>() || op->getNumResults() != 1)
+    return false;
+  auto type = dyn_cast<gpu::MemDescType>(op->getResult(0).getType());
+  if (!type)
+    return false;
+  if (isa<gpu::MemDescTransOp>(op))
+    return hasExactSharedShape(type);
+  return isLegalSharedTile(type);
 }
 
 // Groups the NPOT tensors connected through their ops (a connected component
@@ -238,11 +365,26 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
   // mixed-radix and Blocked layouts to sum; false if v cannot take a
   // mixed-radix layout.
   auto addTotalInDimSizes = [&](Value v, std::pair<int64_t, int64_t> &sum) {
+    if (auto alloc = v.getDefiningOp<gpu::LocalAllocOp>();
+        alloc && alloc.getSrc())
+      return true;
     if (auto desc = dyn_cast<TensorDescType>(v.getType()))
       return !desc.getSharedLayout();
+    // A memdesc value whose rows tile whole swizzle atoms, or whose
+    // extent's cover spans its allocation, is a legal view; it takes
+    // no part in the register-cost comparison.
+    if (auto memdesc = dyn_cast<gpu::MemDescType>(v.getType()))
+      return isLegalSharedTile(memdesc);
     auto type = dyn_cast<RankedTensorType>(v.getType());
-    if (!type || type.getEncoding())
+    if (!type)
       return false;
+    // A value in a non-linear encoding (an MMA accumulator, an
+    // anchor's result) has its layout fixed by the encoding, not
+    // chosen here: a legal encoding takes no part in the
+    // register-cost comparison and cannot force a pad on its account.
+    if (type.getEncoding())
+      return !isa<gpu::LinearEncodingAttr>(type.getEncoding()) &&
+             isLegalEncodedNpotTensor(type, mod.getContext(), target);
     FailureOr<gpu::LinearEncodingAttr> exact = gpu::getMixedRadixEncoding(
         ctx, type.getShape(), numWarps, threadsPerWarp, numCTAs);
     if (failed(exact))
@@ -296,7 +438,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       return std::nullopt;
     SmallVector<NpotDotOperandAccess, 2> operands;
     for (Value operand : {dot.getA(), dot.getB()}) {
-      auto type = cast<RankedTensorType>(operand.getType());
+      // A dot on shared-memory operands has no tensor cost model
+      // here, so it takes no part in the slow-dot comparison.
+      auto type = dyn_cast<RankedTensorType>(operand.getType());
+      if (!type)
+        return std::nullopt;
       NpotDotOperandAccess &access = operands.emplace_back();
       access.order =
           llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(type.getRank())));
@@ -370,6 +516,21 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
   llvm::MapVector<Value, Accesses> accesses;
   DenseMap<Value, Operation *> firstOps;
   DenseSet<Value> seen, remarked, unpaddable;
+  // A tensor in a non-linear encoding legal at its shape has its
+  // layout fixed by its producer, so its component takes no chosen
+  // pad; a producer-rejected shape still pads through rejects().
+  auto hasFixedLayout = [&](Value v) {
+    auto type = dyn_cast<RankedTensorType>(v.getType());
+    return type && type.getEncoding() &&
+           !isa<gpu::LinearEncodingAttr>(type.getEncoding()) &&
+           isLegalEncodedNpotTensor(type, ctx, target);
+  };
+  DenseSet<Value> fixedLeaders;
+  mod.walk([&](Operation *op) {
+    SmallVector<Value> values = npotValues(op);
+    if (!values.empty() && llvm::any_of(values, hasFixedLayout))
+      fixedLeaders.insert(components.getLeaderValue(values.front()));
+  });
   mod.walk([&](Operation *op) {
     SmallVector<Value> values = npotValues(op);
     if (values.empty())
@@ -380,7 +541,46 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     auto [first, inserted] = firstOps.try_emplace(leader, op);
     if (!inserted && !hasFileLoc(first->second) && hasFileLoc(op))
       first->second = op;
-    if (!gpu::isMixedRadixLayoutOp(op->getName())) {
+    // The accept-every-layout trait covers tensor anchors only; a
+    // memdesc-only anchor goes through the shared-shape rule instead.
+    bool memdescOnly = llvm::all_of(
+        values, [](Value v) { return isa<gpu::MemDescType>(v.getType()); });
+    // A function whose NPOT values are all legal descriptors or
+    // shared tiles chooses no layout; its tensor values pad below.
+    // A descriptor's box is checked by its users, not here.
+    bool legalFunc =
+        isa<FunctionOpInterface>(op) && llvm::all_of(values, [&](Value v) {
+          Type type = v.getType();
+          return !isa<RankedTensorType>(type) &&
+                 (!hasGatedEncoding(type) ||
+                  isLegalGatedNpotType(type, mod.getContext(), target));
+        });
+    auto alloc = dyn_cast<gpu::LocalAllocOp>(op);
+    // A metadata-only memdesc view whose result is a legal shared
+    // tile or a legal view of its allocation is layout-fixed.
+    bool legalView = isLegalMemdescViewOp(op);
+    // A buffer allocation in a legal shared layout is layout-fixed
+    // like an anchor: it does not pad its component on its account.
+    bool legalAlloc = alloc && isLegalSharedTile(alloc.getType());
+    // An async TMA copy into a legal shared tile is data movement
+    // into a layout-fixed destination, like the views above.
+    bool legalAsyncCopy = false;
+    if (auto copy = dyn_cast<nvidia_gpu::AsyncTMACopyGlobalToLocalOp>(op)) {
+      auto dest = dyn_cast<gpu::MemDescType>(copy.getResult().getType());
+      legalAsyncCopy = dest && isLegalSharedTile(dest);
+    }
+    if (alloc && alloc.getSrc() && !hasExactSharedShape(alloc.getType()) &&
+        !fixedLeaders.contains(leader)) {
+      pad(leader, op,
+          "NPOT shared allocation rows do not tile whole swizzle atoms");
+    } else if (alloc && alloc.getSrc()) {
+      // Exact shared shape is legal: the alloc keeps its dense shape.
+    } else if ( // Dots skip the generic pad: judged by rejects()
+                // (tensor dots) and their op verifiers (TLX dots).
+        (!gpu::isMixedRadixLayoutOp(op->getName()) ||
+         (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() && memdescOnly)) &&
+        !isa<DotOpInterface>(op) && !legalView && !legalAlloc &&
+        !legalAsyncCopy && !legalFunc) {
       pad(leader, op,
           llvm::formatv("NPOT mixed-radix layout is not yet supported on {0}",
                         op->getName()));
@@ -419,14 +619,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
   // total in-dim size than its padded layout while the tile it addresses takes
   // less.
   for (auto &[leader, sum] : totalInDimSizes)
-    if (sum.first >= sum.second)
+    if (sum.first >= sum.second && sum.second > 0)
       slowReasons.try_emplace(
           leader, firstOps.lookup(leader),
           llvm::formatv("NPOT tensors pad: their mixed-radix layouts take {0} "
                         "registers x lanes x warps, their pow2 layouts {1}",
                         sum.first, sum.second));
   for (auto &[leader, reason] : slowReasons)
-    if (!unpaddable.contains(leader))
+    if (!unpaddable.contains(leader) && !fixedLeaders.contains(leader))
       pad(leader, reason.first, reason.second);
   for (auto &[leader, reason] : padReasons)
     if (!remarked.contains(leader))
@@ -686,12 +886,58 @@ LogicalResult Padder::accept(Operation *op) {
     llvm::append_range(types, region.getArgumentTypes());
   if (!llvm::any_of(types, touchesNpot))
     return success();
-  if (llvm::any_of(types, [](Type type) {
-        auto desc = dyn_cast<TensorDescType>(type);
-        auto tensor = desc && !desc.getSharedLayout()
-                          ? desc.getBlockType()
-                          : dyn_cast<RankedTensorType>(type);
-        return touchesNpot(type) && !(tensor && !tensor.getEncoding());
+  // A metadata-only memdesc view whose result is a legal shared
+  // tile or a legal view of its allocation is admitted here.
+  if (isLegalMemdescViewOp(op))
+    return success();
+  // An async TMA copy into a legal shared tile is data movement
+  // into a layout-fixed destination, like the views above.
+  if (auto copy = dyn_cast<nvidia_gpu::AsyncTMACopyGlobalToLocalOp>(op)) {
+    auto dest = dyn_cast<gpu::MemDescType>(copy.getResult().getType());
+    if (dest && isLegalSharedTile(dest))
+      return success();
+  }
+  // A legal encoded tensor in a component that pads cannot be
+  // admitted: apply() would retype it for the NPOT shape.
+  if (llvm::any_of(types, [&](Type type) {
+        auto tensor = dyn_cast<RankedTensorType>(type);
+        return tensor && tensor.getEncoding() &&
+               !isa<gpu::LinearEncodingAttr>(tensor.getEncoding()) &&
+               isLegalEncodedNpotTensor(tensor, op->getContext(),
+                                        getModuleTarget(op));
+      }))
+    return op->emitOpError(
+        "with a legal encoded NPOT tensor in a padded component is "
+        "unsupported");
+  // An alloc in a padded component is retyped to the padded shape below.
+  if (auto alloc = dyn_cast<gpu::LocalAllocOp>(op); alloc && alloc.getSrc())
+    return success();
+  // A load of an alloc retyped above: its result tensor takes the generic
+  // exact/padded retype and layout checks like any other op's result.
+  if (auto load = dyn_cast<gpu::LocalLoadOp>(op);
+      load && load.getSrc().getDefiningOp<gpu::LocalAllocOp>())
+    return success();
+  // A store in a padded component: its source tensor and
+  // destination descriptor are retyped alike.
+  if (auto store = dyn_cast<gpu::LocalStoreOp>(op);
+      store && isLegalSharedTile(store.getDst().getType()))
+    return success();
+  // A padded view of a loop-carried source cannot be admitted:
+  // its tied loop operands are not retyped with it.
+  if (op->hasTrait<OpTrait::MemDescViewTrait>() && op->getNumOperands() != 0 &&
+      llvm::any_of(op->getResultTypes(), touchesNpot))
+    if (auto arg = dyn_cast<BlockArgument>(op->getOperand(0));
+        arg && arg.getOwner()->getParentOp() &&
+        isa<RegionBranchOpInterface>(arg.getOwner()->getParentOp()))
+      return op->emitOpError(
+          "on an NPOT view of a block-argument source is unsupported");
+  // A gated NPOT type that is illegal at its shape admits no op on
+  // it. Legal gated types are admitted at the end, once the ops with
+  // a padded form below have had their say.
+  if (llvm::any_of(types, [&](Type type) {
+        return hasGatedEncoding(type) &&
+               !isLegalGatedNpotType(type, op->getContext(),
+                                     getModuleTarget(op));
       }))
     return op->emitOpError("on an NPOT pointer-to-tensor, descriptor, memory "
                            "descriptor or encoded tensor is unsupported");
@@ -836,19 +1082,50 @@ LogicalResult Padder::accept(Operation *op) {
     }
     return success();
   }
+  // An op with no padded form above is admitted when its gated
+  // NPOT types are all legal at their shapes.
+  if (llvm::any_of(types, hasGatedEncoding) &&
+      llvm::all_of(types, [&](Type type) {
+        return !hasGatedEncoding(type) ||
+               isLegalGatedNpotType(type, op->getContext(),
+                                    getModuleTarget(op));
+      }))
+    return success();
+  // What reaches here with the every-layout trait and
+  // same-typed results only forwards its operands (a wait's
+  // outputs are its inputs, an identity anchor): it imposes
+  // no layout, so it is only retyped. Padded forms above
+  // claim their ops first.
+  if (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
+      op->getNumOperands() == op->getNumResults() &&
+      llvm::equal(op->getOperandTypes(), op->getResultTypes()))
+    return success();
   return op->emitOpError("on an NPOT tensor is unsupported");
 }
 
 void Padder::apply(ModuleOp mod, const ExactComponents &exact) {
+  DenseSet<Value> retyped;
   auto retype = [&](Value value) {
     if (!touchesNpot(value.getType()) || exact.contains(value))
       return;
+    Type before = value.getType();
     if (auto type = dyn_cast<RankedTensorType>(value.getType()))
       value.setType(padded(type));
-    else if (auto desc = dyn_cast<TensorDescType>(value.getType()))
+    else if (auto mem = dyn_cast<gpu::MemDescType>(value.getType())) {
+      auto shape = paddedMemDescShape(mem.getShape(), mem);
+      // A view's allocation is the parent buffer: pad its extent
+      // the same way, so the view keeps addressing the padded
+      // allocation instead of dropping to its own shape.
+      auto allocShape = paddedMemDescShape(mem.getAllocShape(), mem);
+      value.setType(gpu::MemDescType::get(
+          shape, mem.getElementType(), mem.getEncoding(), mem.getMemorySpace(),
+          mem.getMutableMemory(), allocShape));
+    } else if (auto desc = dyn_cast<TensorDescType>(value.getType()))
       value.setType(TensorDescType::get(padded(desc.getBlockType()).getShape(),
                                         desc.getElementType(),
                                         desc.getSharedLayout()));
+    if (value.getType() != before)
+      retyped.insert(value);
   };
   mod.walk([&](Operation *op) {
     llvm::for_each(op->getResults(), retype);
@@ -856,6 +1133,79 @@ void Padder::apply(ModuleOp mod, const ExactComponents &exact) {
       for (Block &block : region)
         llvm::for_each(block.getArguments(), retype);
   });
+  // A view whose result needs no pad still names the source's
+  // allocation, which may have padded: re-derive its allocShape,
+  // following views of views.
+  SmallVector<Value> derive(retyped.begin(), retyped.end());
+  while (!derive.empty()) {
+    Value value = derive.pop_back_val();
+    auto source = dyn_cast<gpu::MemDescType>(value.getType());
+    if (!source)
+      continue;
+    for (Operation *user : value.getUsers()) {
+      if (!user->hasTrait<OpTrait::MemDescViewTrait>())
+        continue;
+      for (Value result : user->getResults()) {
+        auto view = dyn_cast<gpu::MemDescType>(result.getType());
+        if (!view || view.getAllocShape() == source.getAllocShape())
+          continue;
+        auto allocShape = source.getAllocShape();
+        if (isa<gpu::MemDescIndexOp>(user))
+          allocShape = allocShape.drop_front();
+        result.setType(gpu::MemDescType::get(
+            view.getShape(), view.getElementType(), view.getEncoding(),
+            view.getMemorySpace(), view.getMutableMemory(), allocShape));
+        retyped.insert(result);
+        derive.push_back(result);
+      }
+    }
+  }
+  // A view result can pad while its source is invisible to the
+  // component walk; pad such a source alike.
+  SmallVector<Value> worklist(retyped.begin(), retyped.end());
+  while (!worklist.empty()) {
+    Value value = worklist.pop_back_val();
+    Operation *def = value.getDefiningOp();
+    if (!def || !def->hasTrait<OpTrait::MemDescViewTrait>() ||
+        def->getNumOperands() == 0)
+      continue;
+    Value src = def->getOperand(0);
+    auto mem = dyn_cast<gpu::MemDescType>(src.getType());
+    // A source in an exact component keeps its type; one that
+    // touches no NPOT dim is in no component, so it is safe to pad.
+    if (!mem || (touchesNpot(src.getType()) && exact.contains(src)))
+      continue;
+    auto shape = paddedMemDescShape(mem.getShape(), mem);
+    auto allocShape = paddedMemDescShape(mem.getAllocShape(), mem);
+    Type type = gpu::MemDescType::get(shape, mem.getElementType(),
+                                      mem.getEncoding(), mem.getMemorySpace(),
+                                      mem.getMutableMemory(), allocShape);
+    if (type == src.getType())
+      continue;
+    src.setType(type);
+    worklist.push_back(src);
+    // A second view of the same source keeps the allocShape it
+    // was typed with; re-derive it from the padded source.
+    for (Operation *user : src.getUsers()) {
+      if (user == def || !user->hasTrait<OpTrait::MemDescViewTrait>())
+        continue;
+      for (Value result : user->getResults()) {
+        auto view = dyn_cast<gpu::MemDescType>(result.getType());
+        if (!view)
+          continue;
+        auto allocShape = cast<gpu::MemDescType>(type).getAllocShape();
+        if (isa<gpu::MemDescIndexOp>(user))
+          allocShape = allocShape.drop_front();
+        Type viewType = gpu::MemDescType::get(
+            view.getShape(), view.getElementType(), view.getEncoding(),
+            view.getMemorySpace(), view.getMutableMemory(), allocShape);
+        if (viewType != result.getType()) {
+          result.setType(viewType);
+          worklist.push_back(result);
+        }
+      }
+    }
+  }
   for (auto &fixup : fixups)
     fixup();
 }

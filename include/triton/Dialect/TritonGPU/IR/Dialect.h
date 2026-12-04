@@ -421,6 +421,10 @@ ArrayRef<T> dropPipeliningDim(ArrayRef<T> shape, Attribute layout) {
   return shape.take_back(cast<LayoutEncodingTrait>(layout).getRank());
 }
 
+// Whether an NPOT extent's pow2 cover spans its alloc extent, as
+// mixed-radix addressing requires.
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize);
+
 // Returns the number of elements per CTA in the allocation's linear address
 // space. This does not include padding introduced by padded shared layouts.
 // Leading pipelining dimensions count full allocation stages, including any

@@ -328,7 +328,7 @@ Value emitCanonicalLayoutOwnerPredicate(
 
 void forEachMixedRadixSharedRun(
     Location loc, RewriterBase &rewriter, const LinearLayout &regLayout,
-    const LinearLayout &toOffset, int32_t run,
+    const LinearLayout &toOffset, int32_t run, ArrayRef<Value> origin,
     function_ref<void(int32_t, Value, ArrayRef<std::pair<StringAttr, Value>>)>
         access) {
   MLIRContext *ctx = rewriter.getContext();
@@ -342,10 +342,12 @@ void forEachMixedRadixSharedRun(
                               : dim == str_attr("lane") ? laneId
                               : dim == str_attr("warp") ? warpId
                                                         : b.i32_val(0)});
-    Value offset = applyLinearLayout(
-                       loc, rewriter, toOffset,
-                       applyLinearLayout(loc, rewriter, regLayout, indices))[0]
-                       .second;
+    auto coords = applyLinearLayout(loc, rewriter, regLayout, indices);
+    assert((origin.empty() || origin.size() == coords.size()) &&
+           "origin must have one offset per coordinate");
+    for (auto [i, start] : llvm::enumerate(origin))
+      coords[i].second = b.add(coords[i].second, start);
+    Value offset = applyLinearLayout(loc, rewriter, toOffset, coords)[0].second;
     access(reg, offset, indices);
   }
 }
@@ -387,23 +389,9 @@ static SmallVector<Value> transferMixedRadixTile(
   int32_t dstRun =
       getMixedRadixSharedRunLength(dstLayout, dstRank - 1, bitwidth);
   if (llvm::equal(srcLayout.getOutDimSizes(), dstLayout.getOutDimSizes())) {
-    int32_t fastest = 0;
-    int32_t fewest = numSrc + numDst + 1;
-    for (int32_t dim = 0; dim < srcRank; ++dim) {
-      int32_t src = getMixedRadixSharedRunLength(srcLayout, dim, bitwidth);
-      int32_t dst = getMixedRadixSharedRunLength(dstLayout, dim, bitwidth);
-      if (numSrc / src + numDst / dst >= fewest)
-        continue;
-      fewest = numSrc / src + numDst / dst;
-      fastest = dim;
-      srcRun = src;
-      dstRun = dst;
-    }
-    srcOrder = {static_cast<unsigned>(fastest)};
-    for (int32_t dim = 0; dim < srcRank; ++dim)
-      if (dim != fastest)
-        srcOrder.push_back(dim);
-    dstOrder = srcOrder;
+    srcOrder = dstOrder = getLinearScratchOrder(srcLayout, dstLayout, bitwidth);
+    srcRun = getMixedRadixSharedRunLength(srcLayout, srcOrder[0], bitwidth);
+    dstRun = getMixedRadixSharedRunLength(dstLayout, srcOrder[0], bitwidth);
   }
 
   auto getPtr = [&](const LinearLayout &layout, ArrayRef<unsigned> order,
