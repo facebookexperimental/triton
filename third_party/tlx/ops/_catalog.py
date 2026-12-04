@@ -20,6 +20,14 @@ class InvalidInput(ValueError):
     """An entry exists but cannot handle these inputs."""
 
 
+def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
+    """The envelope of ``tpmoe_mxfp4`` that its tests cover (the catalog and the kernel-level entry point
+    both check it): H = 4096 (rows of 4096 / world columns a rank, reduced in ``moe_finalize_sharded``'s pinned
+    layouts), world 2, 4 or 8, top 1-8 of 32 to 256 experts (a power of two), 1-64 tokens."""
+    return (1 <= T <= 64 and H == 4096 and world in (2, 4, 8) and 1 <= topk <= 8 and 32 <= experts <= 256
+            and experts & (experts - 1) == 0)
+
+
 @dataclasses.dataclass(frozen=True)
 class OpSpec:
     op: str
@@ -125,6 +133,14 @@ _NORM_AUTOGRAD = frozenset([
 # `import triton.tlx` never imports a kernel module or builds autotune configs.
 # A missing (op, arch) is deferred, not an error -- the op raises on that arch.
 CATALOG: tuple[OpSpec, ...] = (
+    OpSpec(
+        op="paged_prefill",
+        arch="gfx1250",
+        variant="tdm_wmma",
+        impl="triton.tlx.ops.kernels.paged_prefill.gfx1250:paged_prefill",
+        invariant_vocab=_ATTN_DIMS,
+        dtypes=_BF16,
+    ),
     OpSpec(
         op="mm",
         arch="sm90",
@@ -452,6 +468,26 @@ CATALOG: tuple[OpSpec, ...] = (
         (2, 4, 8) and 64 <= d["C"] <= 4096 and d["C"] & (d["C"] - 1) == 0,
     ),
     OpSpec(
+        op="moe_mxfp4_mids_all_gather",
+        arch="gfx950",
+        variant="push_uncached_views",
+        impl="triton.tlx.ops.kernels.collectives.fused.moe_mxfp4_mids_all_gather.gfx950:moe_mxfp4_mids_all_gather",
+        dtypes=frozenset({"uint8"}),
+        # tl.arange over the ranks needs a power of two.
+        accepts=lambda d: d["world"] in (2, 4, 8) and d["B"] % 16 == 0 and d["S"] % 2 == 0 and d["S"] > 0,
+    ),
+    OpSpec(
+        op="tpmoe_mxfp4",
+        arch="gfx950",
+        variant="persistent_units_tagged_words",
+        impl="triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950:tpmoe_mxfp4",
+        dtypes=_BF16,
+        # Buffers hold 64 tokens x 8 slots; tl.arange over the experts, the ranks and a row's words needs powers of
+        # two; a unit is 64 weight rows, a stage-1 unit makes one 32-wide scale group; up to 2048 columns a rank the
+        # finalize reduces in moe_finalize_sharded's layouts (bit-identical).
+        accepts=lambda d: tpmoe_mxfp4_accepts(d["T"], d["H"], d["topk"], d["experts"], d["world"]),
+    ),
+    OpSpec(
         op="rmsnorm_gate",
         arch="gfx950",
         variant="eight_heads_per_program",
@@ -553,6 +589,15 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.router_gemm.sm100:router_gemm",
         dtypes=_BF16,
         # The gfx950 kernels with sm100 configs: the same powers of two divide E and K.
+        accepts=lambda d: d["E"] > 0 and d["E"] % 16 == 0 and d["K"] > 0 and d["K"] % 1024 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="router_gemm",
+        arch="gfx1250",
+        variant="bf16x3_tdm_split_k",
+        impl="triton.tlx.ops.kernels.router_gemm.gfx1250:router_gemm",
+        dtypes=_BF16,
         accepts=lambda d: d["E"] > 0 and d["E"] % 16 == 0 and d["K"] > 0 and d["K"] % 1024 == 0,
         requires=frozenset(),
     ),
@@ -956,6 +1001,14 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.paged_attn.gfx950_prefill:paged_attention_prefill",
         dtypes=_FP16,
         accepts=lambda d: d["HEAD_DIM"] == 64 and d["GROUP"] <= 256 and d["GROUP"] & (d["GROUP"] - 1) == 0,
+    ),
+    OpSpec(
+        op="paged_attention_prefill",
+        arch="gfx1250",
+        variant="tlx_wmma",
+        impl="triton.tlx.ops.kernels.paged_prefill.gfx1250:paged_attention_prefill",
+        dtypes=_BF16,
+        accepts=lambda d: d["HEAD_DIM"] == 64 and d["GROUP"] == 8,
     ),
     OpSpec(
         op="paged_attention_decode_workspace",

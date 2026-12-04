@@ -40,7 +40,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
-from triton.language.extra.libdevice import fast_tanhf
+from triton.language.extra.libdevice import fast_dividef, fast_tanhf
 
 from triton.tools.mxfp import MXFP4Tensor
 
@@ -2417,10 +2417,22 @@ def _mxgemm_swiglu(c, swiglu_limit):
 
 
 @triton.jit
-def _mxgemm_pack_fp4(y, e8):
-    """[64, W, h, 8] values and [64, W] E8M0 scales -> [64, W, h] words of eight E2M1 codes."""
+def _mxgemm_silu_mul_aiter(c):
+    """``_mxgemm_swiglu``'s column mapping with AITER's numerics: BF16-rounded gate and up (the BF16 GEMM output
+    ``dynamic_mxfp4_quant`` reads), ``silu(g) = g / (1 + exp(-g))`` in FP32, no limit."""
+    gate, up = tl.split(tl.reshape(c, (64, 4, 2, 2, 4, 2)))
+    gate = gate.to(tl.bfloat16).to(tl.float32)
+    up = up.to(tl.bfloat16).to(tl.float32)
+    y = gate / (1.0 + tl.exp2(gate * -1.4426950408889634)) * up
+    return tl.reshape(tl.permute(y, (0, 1, 3, 2, 4)), (64, 4, 2, 8))
+
+
+@triton.jit
+def _mxgemm_pack_fp4(y, e8, FP32_SOURCE: tl.constexpr = False):
+    """[64, W, h, 8] values and [64, W] E8M0 scales -> [64, W, h] words of eight E2M1 codes. The values are rounded
+    to BF16 first unless ``FP32_SOURCE``."""
     # [row // 16, W, h, row % 16, k]: this shape's default blocked layout is y's accumulator-derived layout.
-    y5 = tl.permute(tl.reshape(y.to(tl.bfloat16), (4, 16, 4, 2, 8)), (0, 2, 3, 1, 4))
+    y5 = tl.permute(tl.reshape(y if FP32_SOURCE else y.to(tl.bfloat16), (4, 16, 4, 2, 8)), (0, 2, 3, 1, 4))
     e5 = tl.permute(tl.reshape(e8.to(tl.uint8), (4, 16, 4)), (0, 2, 1))
     s5 = tl.broadcast_to(e5[:, :, None, :, None], (4, 4, 2, 16, 1))
     q5 = tlx.amd_scaled_downcast_fp4(y5, s5, axis=4)
@@ -2433,7 +2445,7 @@ def _mxgemm_pack_fp4(y, e8):
 
 @triton.jit
 def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm, stride_c_scale,
-                               swiglu_limit, BLOCK_M: tl.constexpr):
+                               swiglu_limit, BLOCK_M: tl.constexpr, AITER_QUANT: tl.constexpr = False):
     """Store silu(gate) * up of a 128x256 tile as MXFP4: 128 rows x 128 packed outputs and their 4 E8M0 scales.
 
     Expects w13 rows permuted by ``permute_w13_for_swiglu_mxfp4``, so each wave's accumulator columns hold whole
@@ -2448,18 +2460,26 @@ def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n,
     # A row's four scales come from four waves: gather them in LDS, then store one word per row.
     s_view = tlx.local_view(tlx.local_alloc((BLOCK_M, 4), tl.int32, 1), 0)
     for half in tl.static_range(2):
-        if half == 0:
+        if AITER_QUANT:
+            ya = _mxgemm_silu_mul_aiter(c00 if half == 0 else c10)
+            yb = _mxgemm_silu_mul_aiter(c01 if half == 0 else c11)
+        elif half == 0:
             ya = _mxgemm_swiglu(c00, swiglu_limit)
             yb = _mxgemm_swiglu(c01, swiglu_limit)
         else:
             ya = _mxgemm_swiglu(c10, swiglu_limit)
             yb = _mxgemm_swiglu(c11, swiglu_limit)
         amax = tl.max(tl.max(tl.maximum(tl.abs(ya), tl.abs(yb)), axis=3), axis=2)
-        # E8M0 = 127 + ceil(log2(amax / 6)): the smallest power-of-two scale that keeps every value within +-6.
-        bits = (amax * 0.16666666666666666).to(tl.int32, bitcast=True)
-        e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
-        e8 = tl.minimum(tl.maximum(e8, 1), 254)
-        words = tl.join(_mxgemm_pack_fp4(ya, e8), _mxgemm_pack_fp4(yb, e8))
+        if AITER_QUANT:
+            # AITER dynamic_mxfp4_quant: E8M0 = 127 + (exponent of amax rounded to the nearest power of two) - 2.
+            e8 = ((amax.to(tl.int32, bitcast=True) + 0x200000) & 0x7F800000) >> 23
+            e8 = tl.minimum(tl.maximum(e8 - 2, 0), 254)
+        else:
+            # E8M0 = 127 + ceil(log2(amax / 6)): the smallest power-of-two scale that keeps every value within +-6.
+            bits = (amax * 0.16666666666666666).to(tl.int32, bitcast=True)
+            e8 = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).to(tl.int32)
+            e8 = tl.minimum(tl.maximum(e8, 1), 254)
+        words = tl.join(_mxgemm_pack_fp4(ya, e8, AITER_QUANT), _mxgemm_pack_fp4(yb, e8, AITER_QUANT))
         tlx.local_store(tlx.local_slice(w_view, [half * 64, 0], [64, 16]), tl.reshape(words, (64, 16)))
         tlx.local_store(tlx.local_slice(s_view, [half * 64, 0], [64, 4]), e8)
     tlx.async_amd_descriptor_store(w_desc, w_view, [c_off_m, pid_n * 16], clamp_bounds=True)
@@ -2470,6 +2490,99 @@ def _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n,
     tlx.buffer_store(scale_word, c_scale_ptr.to(tl.pointer_type(tl.int32), bitcast=True),
                      (rows * (stride_c_scale // 4) + pid_n).to(tl.int32), mask=rows < M)
     tlx.async_amd_descriptor_wait(0)
+
+
+@triton.jit
+def _mxgemm_swiglu_mxfp8_rows(c_view, c_ptr, c_scale_ptr, swiglu_limit, M, N, row0, col0, stride_cm, stride_c_scale,
+                              TM: tl.constexpr, TN: tl.constexpr):
+    # One thread owns a 64-column run (32 interleaved gate/up pairs, one quantization group), so the activation, the
+    # group amax and the E4M3 conversion stay in registers.
+    RUNS: tl.constexpr = TN // 64
+    LROWS: tl.constexpr = 32 // RUNS
+    tl.static_assert(TN % 64 == 0 and 32 % RUNS == 0 and TM % (4 * LROWS) == 0,
+                     "swiglu_mxfp8 needs every thread to own whole 64-column runs")
+    REG_ROWS: tl.constexpr = TM // (4 * LROWS)
+    if REG_ROWS == 1:
+        RUN_LAYOUT: tl.constexpr = tlx.layout(shape=((RUNS, LROWS, 4), (64, )), stride=((64, TN, LROWS * TN), (1, )))
+    else:
+        RUN_LAYOUT: tl.constexpr = tlx.layout(shape=((RUNS, LROWS, 4), (64, REG_ROWS)),
+                                              stride=((64, TN, LROWS * TN), (1, 4 * LROWS * TN)))
+    acc = tlx.local_load(c_view, layout=RUN_LAYOUT)
+    OUT_N: tl.constexpr = TN // 2
+    NUM_QB: tl.constexpr = OUT_N // 32
+    gate, up = tl.split(tl.reshape(acc, (TM, OUT_N, 2)))
+    gate = tl.minimum(gate, swiglu_limit)
+    up = tl.maximum(tl.minimum(up, swiglu_limit), -swiglu_limit)
+    y = fast_dividef(gate, 1 + tl.exp2(-1.44269504089 * gate)) * up
+    y3 = tl.reshape(y, (TM, NUM_QB, 32))
+    amax = tl.max(tl.abs(y3), axis=2, keep_dims=True)
+    amax_i32 = amax.to(tl.int32, bitcast=True)
+    amax_i32 = (amax_i32 + 0x200000).to(tl.uint32, bitcast=True) & 0xFF800000
+    scale_unbiased = tl.log2(amax_i32.to(tl.float32, bitcast=True)).floor() - 8
+    scale_unbiased = tl.clamp(scale_unbiased, min=-127, max=127)
+    scale_e8m0 = tl.reshape((scale_unbiased.to(tl.int32) + 127).to(tl.uint8), (TM, NUM_QB))
+    q = tl.reshape(y3 * tl.exp2(-scale_unbiased), (TM, OUT_N)).to(tl.float8e4nv)
+    offs_m = row0 + tl.arange(0, TM)
+    mask_m = offs_m < M
+    offs_n = col0 // 2 + tl.arange(0, OUT_N)
+    tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :], q,
+             mask=mask_m[:, None] & (offs_n[None, :] < N // 2))
+    offs_s = col0 // 64 + tl.arange(0, NUM_QB)
+    tl.store(c_scale_ptr + offs_m[:, None] * stride_c_scale + offs_s[None, :], scale_e8m0,
+             mask=mask_m[:, None] & (offs_s[None, :] < N // 64))
+
+
+@triton.jit
+def _mxgemm_scatter_rows(c_view, c_ptr, dst_row_ptr, scatter_rows, M, N, row0, col0, stride_cm, TM: tl.constexpr,
+                         TN: tl.constexpr):
+    CG: tl.constexpr = TN // 256
+    tl.static_assert(TN % 256 == 0 and TM % 4 == 0, "scatter needs 256-column chunks")
+    if CG == 1:
+        ROW_LAYOUT: tl.constexpr = tlx.layout(shape=((32, 4), (8, TM // 4)), stride=((8, TN), (1, 4 * TN)))
+    else:
+        ROW_LAYOUT: tl.constexpr = tlx.layout(shape=((32, 4), (8, CG, TM // 4)), stride=((8, TN), (1, 256, 4 * TN)))
+    vals = tlx.local_load(c_view, layout=ROW_LAYOUT)
+    offs_m = row0 + tl.arange(0, TM)
+    dst = tl.load(dst_row_ptr + offs_m, mask=offs_m < M, other=-1).to(tl.int64)
+    offs_n = col0 + tl.arange(0, TN)
+    tl.store(c_ptr + dst[:, None] * stride_cm + offs_n[None, :], vals,
+             mask=(dst[:, None] >= 0) & (dst[:, None] < scatter_rows) & (offs_n[None, :] < N))
+
+
+@triton.jit
+def _mxgemm_decode_epilogue(c_view, c_ptr, c_scale_ptr, dst_row_ptr, scatter_rows, swiglu_limit, M, N, row0, col0,
+                            stride_cm, stride_c_scale, TM: tl.constexpr, TN: tl.constexpr, CHUNK_M: tl.constexpr,
+                            EPILOGUE: tl.constexpr):
+    """Decode MoE epilogues of the [TM, TN] tile at (row0, col0), staged in LDS (FP32 for swiglu_mxfp8, BF16 for
+    scatter), matching AITER's Gluon moe_gemm_a8w4.
+
+    swiglu_mxfp8: accumulator columns are interleaved (gate, up) pairs; writes MXFP8 silu(gate) * up as [M, N / 2]
+    E4M3 at c_ptr and one E8M0 scale per 32 outputs at c_scale_ptr. scatter: BF16 row r goes to row dst_row_ptr[r]
+    of c_ptr; rows whose destination is outside [0, scatter_rows) are dropped. CHUNK_M-row chunks past the group's
+    last row are skipped.
+    """
+    tl.static_assert(tlx.num_warps() == 4 and TM % CHUNK_M == 0)
+    for h in tl.static_range(TM // CHUNK_M):
+        if h == 0 or row0 + h * CHUNK_M < M:
+            view = tlx.local_slice(c_view, [h * CHUNK_M, 0], [CHUNK_M, TN]) if TM != CHUNK_M else c_view
+            if EPILOGUE == "swiglu_mxfp8":
+                _mxgemm_swiglu_mxfp8_rows(view, c_ptr, c_scale_ptr, swiglu_limit, M, N, row0 + h * CHUNK_M, col0,
+                                          stride_cm, stride_c_scale, CHUNK_M, TN)
+            else:
+                tl.static_assert(EPILOGUE == "scatter")
+                _mxgemm_scatter_rows(view, c_ptr, dst_row_ptr, scatter_rows, M, N, row0 + h * CHUNK_M, col0, stride_cm,
+                                     CHUNK_M, TN)
+
+
+@triton.jit
+def _mxgemm_decode_stage(BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, EPILOGUE: tl.constexpr):
+    if EPILOGUE == "swiglu_mxfp8":
+        layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[64, 4]], [BLOCK_M, BLOCK_N],
+                                                                                   [1, 0])
+        e_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, 1, layout=layout)
+    else:
+        e_buf = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.bfloat16, 1)
+    return tlx.local_view(e_buf, 0)
 
 
 @triton.jit
@@ -2532,6 +2645,10 @@ def mxgemm_tdm_pipelined_kernel(
     c_scale_ptr=None,
     stride_c_scale=0,
     swiglu_limit=0.0,
+    AITER_QUANT: tl.constexpr = False,
+    ROWS_UPPER_BOUND: tl.constexpr = False,
+    dst_row_ptr=None,
+    scatter_rows=0,
 ):
     B_SCALE_PRESHUFFLED: tl.constexpr = SCALE_PRESHUFFLE if B_SCALE_PRESHUFFLE is None else B_SCALE_PRESHUFFLE
     DIV_FACTOR_A: tl.constexpr = 2 if DTYPE_A == "e2m1" else 1
@@ -2611,8 +2728,14 @@ def mxgemm_tdm_pipelined_kernel(
             and NUM_BUFFERS == 2 and SCHEDULE == "sliceMNK" and TDM_FUSION == "2way" and WITH_A_SCALE and B_PRESHUFFLE
             and B_SCALE_PRESHUFFLED and not SCALE_PRESHUFFLE and not TDM_SPLIT and tlx.num_warps() == 4,
             "W4A4_LEAN is the grouped 128x256x256 two-buffer E2M1 tile with preshuffled weights")
-    tl.static_assert(EPILOGUE == "store" or (EPILOGUE == "swiglu_mxfp4" and W4A4_LEAN),
-                     "EPILOGUE must be store, or swiglu_mxfp4 with W4A4_LEAN")
+    DECODE_EPILOGUE: tl.constexpr = EPILOGUE == "swiglu_mxfp8" or EPILOGUE == "scatter"
+    DECODE_CHUNK_M: tl.constexpr = 16 if BLOCK_M > 16 else BLOCK_M
+    tl.static_assert(
+        EPILOGUE == "store" or (EPILOGUE == "swiglu_mxfp4" and W4A4_LEAN)
+        or (DECODE_EPILOGUE and GROUPED and not W4A4_LEAN and not TDM_SPLIT and
+            (SCHEDULE == "baseline" or SCHEDULE == "sliceMNK")),
+        "EPILOGUE must be store, swiglu_mxfp4 with W4A4_LEAN, or swiglu_mxfp8 / scatter on the grouped "
+        "baseline or sliceMNK schedule")
 
     pid = tl.program_id(axis=0)
     num_pid_n = tl.cdiv(N_BOUND, BLOCK_N)
@@ -2637,7 +2760,7 @@ def mxgemm_tdm_pipelined_kernel(
         elif GROUPED_TILE_MAP:
             running_tiles = tl.load(grouped_tile_count)
             running_rows = tl.load(grouped_tile_count + 1)
-            if m_tile >= running_tiles or running_rows != GROUPED_M:
+            if m_tile >= running_tiles or (running_rows > GROUPED_M if ROWS_UPPER_BOUND else running_rows != GROUPED_M):
                 return
             meta0 = tl.load(grouped_tile_meta0 + m_tile)
             meta1 = tl.load(grouped_tile_meta1 + m_tile)
@@ -2662,12 +2785,15 @@ def mxgemm_tdm_pipelined_kernel(
                 row_base = tl.where(inside, running_rows, row_base)
                 running_rows += rows
                 running_tiles += tiles
-            if m_tile >= running_tiles or running_rows != GROUPED_M:
+            if m_tile >= running_tiles or (running_rows > GROUPED_M if ROWS_UPPER_BOUND else running_rows != GROUPED_M):
                 return
         a_ptr += row_base * stride_am
         b_ptr += expert * stride_be
-        c_ptr += row_base * stride_cm
-        if EPILOGUE == "swiglu_mxfp4":
+        if EPILOGUE == "scatter":
+            dst_row_ptr += row_base
+        else:
+            c_ptr += row_base * stride_cm
+        if EPILOGUE == "swiglu_mxfp4" or EPILOGUE == "swiglu_mxfp8":
             c_scale_ptr += row_base * stride_c_scale
         a_scale += row_base * stride_scale
         b_scale += expert * stride_bse
@@ -3195,7 +3321,17 @@ def mxgemm_tdm_pipelined_kernel(
                 scale_b00 = tlx.require_layout(scale_b00, SCALE_B_LOOP_LAYOUT)
         if EPILOGUE == "swiglu_mxfp4":
             _mxgemm_swiglu_mxfp4_store(c00, c01, c10, c11, c_ptr, c_scale_ptr, M, pid_n, c_off_m, stride_cm,
-                                       stride_c_scale, swiglu_limit, BLOCK_M)
+                                       stride_c_scale, swiglu_limit, BLOCK_M, AITER_QUANT)
+        elif DECODE_EPILOGUE:
+            EPI_DTYPE: tl.constexpr = tl.float32 if EPILOGUE == "swiglu_mxfp8" else tl.bfloat16
+            e_view = _mxgemm_decode_stage(BLOCK_M, BLOCK_N, EPILOGUE)
+            tlx.local_store(tlx.local_slice(e_view, [0, 0], [SUBTILE_M, SUBTILE_N]), c00.to(EPI_DTYPE))
+            tlx.local_store(tlx.local_slice(e_view, [0, SUBTILE_N], [SUBTILE_M, SUBTILE_N]), c01.to(EPI_DTYPE))
+            tlx.local_store(tlx.local_slice(e_view, [SUBTILE_M, 0], [SUBTILE_M, SUBTILE_N]), c10.to(EPI_DTYPE))
+            tlx.local_store(tlx.local_slice(e_view, [SUBTILE_M, SUBTILE_N], [SUBTILE_M, SUBTILE_N]), c11.to(EPI_DTYPE))
+            _mxgemm_decode_epilogue(e_view, c_ptr, c_scale_ptr, dst_row_ptr, scatter_rows, swiglu_limit, M, N_BOUND,
+                                    c_off_m, c_off_n, stride_cm, stride_c_scale, BLOCK_M, BLOCK_N, DECODE_CHUNK_M,
+                                    EPILOGUE)
         else:
             # Stage each quadrant in its native WMMA register order. Joining them
             # puts the quadrant selectors first and defeats b128 LDS vectorization.
@@ -3283,7 +3419,15 @@ def mxgemm_tdm_pipelined_kernel(
                                                       instr_shape=STORE_INSTR_SHAPE)
         c_mask_store = tlx.require_amd_wmma_layout(c_mask, warp_bases=STORE_WARP_BASES, reg_bases=STORE_REG_BASES,
                                                    instr_shape=STORE_INSTR_SHAPE)
-        tlx.buffer_store(acc.to(tlx.dtype_of(c_ptr)), c_ptr, c_offsets_store, mask=c_mask_store)
+        if DECODE_EPILOGUE:
+            EPI_DTYPE: tl.constexpr = tl.float32 if EPILOGUE == "swiglu_mxfp8" else tl.bfloat16
+            e_view = _mxgemm_decode_stage(BLOCK_M, BLOCK_N, EPILOGUE)
+            tlx.local_store(e_view, acc.to(EPI_DTYPE))
+            _mxgemm_decode_epilogue(e_view, c_ptr, c_scale_ptr, dst_row_ptr, scatter_rows, swiglu_limit, M, N_BOUND,
+                                    pid_m * BLOCK_M, pid_n * BLOCK_N, stride_cm, stride_c_scale, BLOCK_M, BLOCK_N,
+                                    DECODE_CHUNK_M, EPILOGUE)
+        else:
+            tlx.buffer_store(acc.to(tlx.dtype_of(c_ptr)), c_ptr, c_offsets_store, mask=c_mask_store)
 
 
 DTYPE_TO_TRITON = {
