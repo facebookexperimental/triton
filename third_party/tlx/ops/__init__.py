@@ -519,8 +519,15 @@ def _check_mm_mxfp6_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={expected_a}, b_scale={expected_b}; got "
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
+    if sf_layout == "mn_major":
+        expected_a, expected_b = (K // 32, M), (K // 32, N)
+        if a_scale.shape != expected_a or b_scale.shape != expected_b:
+            raise InvalidInput("tlx.ops.mm_mxfp6 mn_major scales must have exact shapes "
+                               f"a_scale={expected_a}, b_scale={expected_b}; got "
+                               f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
+        return
     if sf_layout != "cublas_blocked":
-        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural' or 'cublas_blocked'; "
+        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'; "
                            f"got {sf_layout!r}")
     # M, N and K are 128-aligned, so the 128x4 atoms need no padding.
     if a_scale.numel() != M * K // 32 or b_scale.numel() != N * K // 32:
@@ -540,8 +547,10 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     or "e3m2", defaulting to E2M3 A x E3M2 B. They specialize the kernel
     as constexpr arguments. Each run of 32 values along K
     has one E8M0 scale. ``sf_layout="natural"`` takes ``[M, K // 32]`` and
-    ``[N, K // 32]`` scales; ``"cublas_blocked"`` takes the swizzled byte
-    layout returned by torchao's ``MXTensor.to_mx(..., is_swizzled_scales=True)``.
+    ``[N, K // 32]`` scales; ``"mn_major"`` (gfx950 only) takes their
+    transposes, ``[K // 32, M]`` and ``[K // 32, N]``; ``"cublas_blocked"``
+    (sm100 only) takes the swizzled byte layout returned by torchao's
+    ``MXTensor.to_mx(..., is_swizzled_scales=True)``.
     Quantize with torchao (``elem_dtype="fp6_e2m3"`` / ``"fp6_e3m2"``), shift
     its unpacked codes down (``qdata >> 2``), and dense-pack. A supplied
     ``out`` is returned by identity. Forward-only.
