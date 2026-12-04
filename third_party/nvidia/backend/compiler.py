@@ -235,6 +235,13 @@ def _check_reg_auto_ws_alignment(name: str, value: Optional[int]) -> None:
         raise ValueError(f"{name} must be divisible by 8, got {value}")
 
 
+@functools.cache
+def _warn_disable_nv_fence_insertion_deprecated():
+    warnings.warn(
+        "disable_nv_fence_insertion is deprecated: use disable_all_nv_fence_insertion, which skips ProxyFenceInsertion "
+        "as well, and fence the handoffs within a task by hand", DeprecationWarning, stacklevel=4)
+
+
 @dataclass(frozen=True)
 class CUDAOptions:
     sr_launch: tuple = ()
@@ -312,15 +319,22 @@ class CUDAOptions:
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
     sched4reg: bool = False
-    # Skip the FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that
-    # read shared memory written through the generic proxy. The kernel is then responsible for those fences. The
-    # post-allocation ProxyFenceInsertion pass still runs.
+    # Deprecated: use disable_all_nv_fence_insertion. Kept with its meaning for kernels that already set it: skip the
+    # FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that read shared
+    # memory written through the generic proxy, and before TMA or bulk copies into shared memory accessed through the
+    # generic proxy. The post-allocation ProxyFenceInsertion pass still runs.
     disable_nv_fence_insertion: bool = False
+    # Skip both passes that add fence.proxy.async between generic-proxy and async-proxy shared-memory accesses:
+    # FenceInsertion and the post-allocation ProxyFenceInsertion, which fences such hazards within one partition. The
+    # kernel is then responsible for every such fence.
+    disable_all_nv_fence_insertion: bool = False
     disable_lsr: bool = False
 
     def __post_init__(self):
         if self.max_occupancy is not None and (type(self.max_occupancy) is not int or self.max_occupancy <= 0):
             raise ValueError("max_occupancy must be a positive integer or None")
+        if self.disable_nv_fence_insertion:
+            _warn_disable_nv_fence_insertion_deprecated()
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get("libdevice", None):
@@ -1253,7 +1267,7 @@ class CUDABackend(BaseBackend):
             nvidia.passes.ttnvgpuir.add_report_tlx_barrier_hotspots(pm)
         if knobs.nvidia.promote_mbarrier_to_named_barrier:
             nvidia.passes.ttnvgpuir.add_promote_mbarrier_to_named_barrier(pm)
-        if not opt.disable_nv_fence_insertion:
+        if not (opt.disable_nv_fence_insertion or opt.disable_all_nv_fence_insertion):
             nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
         nvidia.passes.ttnvgpuir.add_lower_mma(pm)
         nvidia.passes.ttnvgpuir.add_hoist_mbarrier_lifecycle(pm, capability)
@@ -1381,7 +1395,8 @@ class CUDABackend(BaseBackend):
             tlx.tlx_passes.add_tlx_print_ttgir_to_tlx(pm)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
+        if not options.disable_all_nv_fence_insertion:
+            nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
         nvidia.passes.hopper.add_tma_store_token_wait_lowering(pm)
         nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
         nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
