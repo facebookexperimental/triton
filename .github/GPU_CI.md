@@ -40,9 +40,10 @@ is paused both ways while its runner is offline (#5032).
 
 Use **GPU tests** as the aggregate required check: it fails when any job in the
 run failed or was cancelled. Skipped jobs (unselected or turned-off platforms) do
-not fail it. On pull requests each test step stops at its first failure, so a red
-PR reports sooner and shows only its first failures; pushes, schedules and manual
-runs run every selected test, which issue filing needs. Reusable workflows
+not fail it. On pull requests each test step stops at its first failure and skips
+cases marked `slow` (such as the full autotune space in `test_mm_gfx950.py`), so a
+red PR reports sooner and shows only its first failures; pushes, schedules and
+manual runs run every selected test, which issue filing needs. Reusable workflows
 prefix individual check names, for example `h100 / h100-tlx-test`; branch rules
 that require the old bare job names need to use the new names or the aggregate.
 The nightly publisher accepts both old and new TLX check names during migration.
