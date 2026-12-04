@@ -93,6 +93,8 @@ from .types import (
     CLCPipelineContext,
     DummyRegisterLayoutEncoding,
     layout_encoding,
+    make_tensor_memory_layout,
+    make_tensor_memory_scales_layout,
     mbarrier,
     mbarrier_type,
     nv_mma_shared_layout_encoding,
@@ -114,6 +116,7 @@ from .types import (
     tensor_descriptor_ptr,
     tensor_descriptor_ptr_type,
     tensor_memory_layout_encoding,
+    tensor_memory_scales_layout_encoding,
     TMemCTAMode,
 )
 from .utility import (
@@ -139,6 +142,8 @@ __all__ = [
     "async_task",
     # types
     "layout_encoding",
+    "make_tensor_memory_layout",
+    "make_tensor_memory_scales_layout",
     "shared_layout_encoding",
     "swizzled_layout",
     "swizzled_shared_layout_encoding",
@@ -148,6 +153,7 @@ __all__ = [
     "slice_layout",
     "dot_operand_layout",
     "tensor_memory_layout_encoding",
+    "tensor_memory_scales_layout_encoding",
     "TMemCTAMode",
     "nv_mma_shared_layout_encoding",
     "storage_kind",
