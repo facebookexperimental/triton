@@ -271,7 +271,7 @@ struct AllocateWarpGroups
     int launchMaxnreg = -1;
 
     // Compute register allocation for each warp specialize op.
-    mod.walk([&](WarpSpecializeOp op) {
+    WalkResult result = mod.walk([&](WarpSpecializeOp op) {
       ArrayRef<int32_t> arr = op.getPartitionNumWarps();
       auto startIds = *op.getWarpGroupStartIds();
 
@@ -280,7 +280,7 @@ struct AllocateWarpGroups
       auto defaultRegsAttr = op.getDefaultRequestedRegisters();
       if ((!regsAttr && !defaultRegsAttr) ||
           op.getTotalPartitionWarps() % 4 != 0)
-        return;
+        return WalkResult::advance();
 
       SmallVector<int32_t> requestedRegisters(arr.size(), -1);
       if (regsAttr)
@@ -360,7 +360,8 @@ struct AllocateWarpGroups
       int maxnreg = userMaxnreg
                         ? *userMaxnreg
                         : (allExplicit ? computedMaxnreg : fallbackMaxnreg);
-      int remainingRegs = maxnreg * totalThreads;
+      int registerBudget = maxnreg * totalThreads;
+      int remainingRegs = registerBudget;
       int sharingThreads = 0;
       if (defaultRegsAttr) {
         remainingRegs -= defaultRegs * baseNumWarps * threadsPerWarp;
@@ -375,8 +376,15 @@ struct AllocateWarpGroups
         else
           sharingThreads += wg.numWarps * threadsPerWarp;
       }
-      if (remainingRegs < 0)
-        return;
+      if (remainingRegs < 0) {
+        op.emitError()
+            << "cannot allocate registers for warp-specialized partitions: "
+               "explicit requests need "
+            << registerBudget - remainingRegs
+            << " registers, exceeding the launch budget of " << registerBudget
+            << " (" << maxnreg << " registers per thread)";
+        return WalkResult::interrupt();
+      }
 
       int sharedRegs = -1;
       if (sharingThreads > 0) {
@@ -386,8 +394,17 @@ struct AllocateWarpGroups
         if (defaultRegs < 0)
           minSharedRegs = minRegistersForRegion(
               op.getDefaultRegion(), laterInstrumentation, minSharedRegs);
-        if (sharedRegs < minSharedRegs)
-          return;
+        if (sharedRegs < minSharedRegs) {
+          op.emitError()
+              << "cannot allocate registers for warp-specialized partitions: "
+                 "the "
+                 "launch budget of "
+              << maxnreg << " registers per thread leaves " << sharedRegs
+              << " registers per thread for unspecified partitions, which "
+                 "require at least "
+              << minSharedRegs;
+          return WalkResult::interrupt();
+        }
       }
 
       maxnregsPerPartition.front() = defaultRegs > 0 ? defaultRegs : sharedRegs;
@@ -399,7 +416,10 @@ struct AllocateWarpGroups
 
       op.setActualRegisters(maxnregsPerPartition);
       launchMaxnreg = std::max(launchMaxnreg, maxnreg);
+      return WalkResult::advance();
     });
+    if (result.wasInterrupted())
+      return signalPassFailure();
 
     // Set the initial max number of registers. This is needed for PTXAS to
     // cooperate.
