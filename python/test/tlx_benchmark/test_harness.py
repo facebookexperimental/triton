@@ -487,6 +487,30 @@ def test_clock_trace_unknown_without_samples():
     assert ClockTrace(samples=0).to_dict()["stable"] is None
 
 
+def test_amd_sysfs_gfx1250_identity(tmp_path, monkeypatch):
+    from _harness import denoise
+
+    nodes = tmp_path / "nodes"
+    node = nodes / "2"
+    node.mkdir(parents=True)
+    (node / "properties"
+     ).write_text("simd_count 1024\nvendor_id 4098\ndevice_id 30145\nunique_id 1234\nlocation_id 256\ndomain 1\n")
+    pci = tmp_path / "pci"
+    device = pci / "0001:01:00.0"
+    device.mkdir(parents=True)
+    (device / "mem_info_vram_used").write_text(str(3 * 1024**2))
+    monkeypatch.setattr(denoise, "_KFD_NODES", str(nodes))
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(pci))
+    found = denoise._amd_sysfs_devices()
+    assert len(found) == 1
+    assert found[0].arch == "gfx1250"
+    assert found[0].uuid == "GPU-00000000000004d2"
+    assert found[0].pci_bus == "0001:01:00.0"
+    assert found[0].memory_used_mib == 3
+    # Architecture identity does not imply a product-specific power setting.
+    assert found[0].power_target_w is None
+
+
 def test_power_target_matches_the_part():
     from _harness.denoise import AMD, NVIDIA, Device
 
@@ -966,6 +990,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.flash_attn_varlen._shapes": {
             "gfx950": ("gfx950_1", ),
             "sm90": ("sm90_all", ),
+            "sm100": ("sm100_1", ),
         },
         "triton.tlx.ops.kernels.hstu_attn._shapes": {
             "sm100": ("sm100_1", ),
@@ -1004,7 +1029,10 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
         },
-        "triton.tlx.ops.kernels.router_gemm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.router_gemm._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
     }
@@ -1020,7 +1048,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
     assert mm.suite("gfx942_2").includes == ("gfx950_2", )
     assert mm.resolved_shapes("gfx942_2") == mm.resolved_shapes("gfx950_2")
     assert mm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2")
-    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4")
+    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4",
+                                               "gfx950_5")
 
     addmm = importlib.import_module("triton.tlx.ops.kernels.addmm._shapes").FOCUS
     assert addmm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2", "gfx942_3", "gfx942_4")
@@ -1113,6 +1142,7 @@ BENCH_MODULES = (
     "bench_moe_finalize",
     "bench_norm_residual_norm",
     "bench_norm",
+    "bench_paged_prefill",
     "bench_qk_norm_rope_kv_cache",
     "bench_router_gemm",
     "bench_rmsnorm_cat",

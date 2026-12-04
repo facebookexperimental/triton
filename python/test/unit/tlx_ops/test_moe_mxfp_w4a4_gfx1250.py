@@ -5,7 +5,7 @@ import torch
 
 from triton._internal_testing import is_hip_cdna5
 from triton.tlx.ops.kernels.moe_mxfp._shapes import FOCUS, label
-from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4 import moe_mxfp4_w4a4, pick_config
+from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4 import moe_mxfp4_w4a4, pick_config, prepare_moe_mxfp4_w4a4_weights
 
 requires_gfx1250 = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 
@@ -176,3 +176,17 @@ def test_moe_mxfp4_w4a4_gfx1250_one_hot_expert(weights):
     wts = torch.softmax(torch.randn(T, _TOPK, device="cuda", generator=gen), -1)
     got = moe_mxfp4_w4a4(x, wts, ids, w13, s13, w2, s2, post_norm_weight=norm, post_norm_eps=1e-8, post_norm_gain=1.0)
     _assert_close(got, _reference(x, wts, ids, w13, s13, w2, s2, 0, norm, 1e-8, 1.0))
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("T, start, use_norm", [(40, 64, True), (1024, 0, False), (3001, 64, True), (8192, 0, False)])
+def test_moe_mxfp4_w4a4_gfx1250_prepared_weights(weights, T, start, use_norm):
+    """With prepared weights the GEMMs run on grouped_gemm_mxfp and the output matches the natural-layout path bit for
+    bit."""
+    w13, s13, w2, s2, norm = weights
+    gen = torch.Generator(device="cuda").manual_seed(T)
+    x, wts, ids = _routing(T, gen)
+    kw = dict(expert_start=start, post_norm_weight=norm if use_norm else None, post_norm_eps=1e-8, post_norm_gain=1.0)
+    want = moe_mxfp4_w4a4(x, wts, ids, w13, s13, w2, s2, **kw)
+    got = moe_mxfp4_w4a4(x, wts, ids, *prepare_moe_mxfp4_w4a4_weights(w13, s13, w2, s2), weights_prepared=True, **kw)
+    assert torch.equal(got, want)
