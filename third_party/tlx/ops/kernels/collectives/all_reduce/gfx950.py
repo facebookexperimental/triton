@@ -45,6 +45,9 @@ ROW_SYNC_BYTES = ROW_SYNC_ROWS * 2 * ROW_SYNC_PARTS * 8
 # another, so two parities keep a fast rank's next words from overwriting words that a slow rank still waits for.
 WORD_TOKENS = 64
 WORD_TOPK = 16
+# Most programs of ``moe_mxfp4_mids_all_gather``. Its flags, in uncached peer-mapped memory, hold a done and a started
+# region of one slot per source rank and program; its receive buffer holds two halves of ``world * gather_bytes``.
+GATHER_PROGRAMS = 64
 # Bounded waits of the ops that poll words written by other ranks (``moe_finalize_sharded`` and the ops built on it):
 # a wait gives up after ``timeout_s`` seconds of the real-time counter (or ``NO_TIMEOUT_SPINS`` polls without one),
 # sets the error word of every rank (``Workspace.err``) and, with ``trap``, traps. A call that starts with the error
@@ -324,9 +327,10 @@ def _check(status, what):
 
 class Workspace:
     """Peer-mapped buffers for one process group: a symmetric BF16 input of ``max_numel`` elements that callers
-    write the local partial into, plus uncached scratch, signal and word buffers, and an error word (``err``, int32)
-    in uncached memory that a timed-out wait of any rank sets on every rank. After a timeout, ``reset()``
-    (collective) clears the buffers the timed-out ops use and the error word.
+    write the local partial into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
+    ``moe_mxfp4_mids_all_gather`` (``2 * world * gather_bytes`` bytes), and an error word (``err``, int32) in uncached
+    memory that a timed-out wait of any rank sets on every rank. After a timeout, ``reset()`` (collective) clears the
+    buffers the timed-out ops use and the error word.
 
     Calls must not overlap: issue them from one stream, or order the streams (graph capture on a side stream is
     fine). Two calls in flight at once race on the input buffer, the flags and the signal slots, so give each
@@ -337,7 +341,7 @@ class Workspace:
     A failure inside the symmetric-memory rendezvous itself is not covered.
     """
 
-    def __init__(self, max_numel: int, group=None):
+    def __init__(self, max_numel: int, group=None, gather_bytes: int = 0):
         import torch.distributed as dist
         import torch.distributed._symmetric_memory as symm_mem
 
@@ -345,6 +349,7 @@ class Workspace:
         self.world = dist.get_world_size(self.group)
         self.rank = dist.get_rank(self.group)
         self.max_numel = max_numel
+        self.gather_bytes = (gather_bytes + 255) // 256 * 256
         self.device = torch.device("cuda", torch.cuda.current_device())
         self._hip = _hip()
         self._owned, self._opened = [], []
@@ -357,11 +362,17 @@ class Workspace:
             words = self._uncached_alloc(2 * self.world * WORD_TOKENS * WORD_TOPK * 8)
             errs = self._uncached_alloc(256)
             self.err = _device_bytes(errs, 4, self.device).view(torch.int32)
+            recv = self._uncached_alloc(max(2 * self.world * self.gather_bytes, 64))
+            gflags = self._uncached_alloc(2 * self.world * GATHER_PROGRAMS * 4)
             self.row_sync_ptr = self._uncached_local(ROW_SYNC_BYTES)
             self.flags = torch.zeros(MAX_PROGRAMS, device=self.device, dtype=torch.int32)
             self.word_tags = torch.zeros(WORD_TOKENS, device=self.device, dtype=torch.int32)
+            # Per program slot (all slots equal): calls so far, and the last call that used each half.
+            self.gather_state = torch.zeros(GATHER_PROGRAMS * 3, device=self.device, dtype=torch.int32)
+            self.gather_calls = 0
+            self.gather_recv = _device_bytes(recv, max(2 * self.world * self.gather_bytes, 64), self.device)
             _check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
-            local = tuple(self._ipc_handle(ptr) for ptr in (tmp, sig, words, errs))
+            local = tuple(self._ipc_handle(ptr) for ptr in (tmp, sig, words, errs, recv, gflags))
         except Exception as exc:
             error = exc
         handles = self._agree(local, error)
@@ -373,6 +384,9 @@ class Workspace:
             self.word_ptrs = self._open_peers(words, [h[2] for h in handles])
             self.err_ptrs = self._open_peers(errs, [h[3] for h in handles])
             self._words = _device_bytes(words, 2 * self.world * WORD_TOKENS * WORD_TOPK * 8, self.device)
+            self.gather_ptrs = self._open_peers(recv, [h[4] for h in handles])
+            self.gather_flag_ptrs = self._open_peers(gflags, [h[5] for h in handles])
+            self._gflags = _device_bytes(gflags, 2 * self.world * GATHER_PROGRAMS * 4, self.device)
             torch.cuda.synchronize(self.device)
         except Exception as exc:
             error = exc
@@ -443,8 +457,9 @@ class Workspace:
         return not self._closed and x.data_ptr() == self._input.data_ptr() and x.numel() <= self.max_numel
 
     def reset(self):
-        """After a timeout (``err`` set): clear the word buffers, the per-token tags and the error word on every rank.
-        Collective: every rank's calls have finished (and their late stores landed) before any rank clears."""
+        """After a timeout (``err`` set): clear the word buffers, the per-token tags, the gather flags and call counts,
+        and the error word on every rank. Collective: every rank's calls have finished (and their late stores landed)
+        before any rank clears."""
         import torch.distributed as dist
 
         if self._closed:
@@ -453,6 +468,9 @@ class Workspace:
         dist.barrier(self.group)
         self._words.zero_()
         self.word_tags.zero_()
+        self._gflags.zero_()
+        self.gather_state.zero_()
+        self.gather_calls = 0
         self.err.zero_()
         torch.cuda.synchronize(self.device)
         dist.barrier(self.group)
