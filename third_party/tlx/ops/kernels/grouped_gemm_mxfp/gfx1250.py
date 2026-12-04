@@ -378,8 +378,11 @@ def mxgemm_grouped_stream_kernel(
     tlx.async_amd_descriptor_wait(0)
 
 
+_BLOCK_MS = (16, 32, 64, 128)
+
+
 def _pick_block_m(gm):
-    return 16 if gm <= 4 else (32 if gm <= 256 else (64 if gm <= 4096 else 128))
+    return 16 if gm <= 128 else (32 if gm <= 512 else (64 if gm <= 4096 else 128))
 
 
 def _streams(x_dtype, w_dtype):
@@ -415,7 +418,7 @@ class GroupedTileMap(NamedTuple):
     split_sizes_key: tuple | None = None
 
 
-def prepare_grouped_gemm_mxfp(split_sizes, gm, x_dtype="e2m1", w_dtype="e2m1"):
+def prepare_grouped_gemm_mxfp(split_sizes, gm, x_dtype="e2m1", w_dtype="e2m1", *, block_m=None):
     """Build a tile map for ``gm`` total rows from device ``split_sizes``, with no host readback.
 
     The map holds each tile's group and rows for the values ``split_sizes`` has when the map is built. It stays
@@ -424,9 +427,16 @@ def prepare_grouped_gemm_mxfp(split_sizes, gm, x_dtype="e2m1", w_dtype="e2m1"):
     ``w_dtype``. It records ``gm``, BLOCK_M and which ``split_sizes`` tensor it came from, so the op rejects a map
     built for another row count or from another tensor; ``validate=True`` also compares its entries with the
     current ``split_sizes`` values.
+
+    With ``rows_upper_bound=True``, pass ``block_m`` for the expected routed row count, e.g.
+    ``block_m=16`` for decode with ``gm = tokens * top_k`` reserved slots. A given ``block_m`` overrides the choice,
+    so ``x_dtype`` and ``w_dtype`` are then unused.
     """
     groups = split_sizes.numel()
-    block_m = _block_m(gm, groups, x_dtype, w_dtype)
+    if block_m is None:
+        block_m = _block_m(gm, groups, x_dtype, w_dtype)
+    elif block_m not in _BLOCK_MS:
+        raise ValueError(f"block_m must be one of {_BLOCK_MS}; got {block_m}")
     if block_m == _PERSISTENT_BLOCK_M:
         return _persistent_tile_map(split_sizes, gm)
     return _tile_map(split_sizes, gm, block_m)
@@ -472,7 +482,7 @@ def _expected_tile_map(sizes, block_m, group_align, total_align):
     return meta0 + [0] * pad, meta1 + [0] * pad, count, row
 
 
-def _check_tile_map(tile_map, split_sizes, gm, validate):
+def _check_tile_map(tile_map, split_sizes, gm, validate, rows_upper_bound=False):
     """Reject a tile map built from another split_sizes tensor; with validate, also one built from other values."""
     if tile_map.split_sizes_key is not None and tile_map.split_sizes_key != _split_sizes_key(split_sizes):
         raise ValueError("tile_map was built from a different split_sizes tensor; build it with "
@@ -482,7 +492,8 @@ def _check_tile_map(tile_map, split_sizes, gm, validate):
     if split_sizes.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError("validate=True reads split_sizes on the host and cannot run under graph capture")
     sizes = split_sizes.tolist()
-    if tile_map.gm != gm or sum(sizes) != gm or min(sizes, default=0) < 0:
+    bad_sum = sum(sizes) > gm if rows_upper_bound else sum(sizes) != gm
+    if tile_map.gm != gm or bad_sum or min(sizes, default=0) < 0:
         # The row-count and split_sizes checks report these.
         return
     meta0, meta1, count, rows = _expected_tile_map(sizes, tile_map.block_m, tile_map.group_align, tile_map.total_align)
@@ -775,12 +786,13 @@ _SCALE_DTYPES = (torch.uint8, torch.float8_e8m0fnu)
 _X_STORAGE_DTYPES = {"e4m3": torch.float8_e4m3fn, "e2m1": torch.uint8}
 
 
-def _check_split_sizes(split_sizes, gm, uniform_rows):
+def _check_split_sizes(split_sizes, gm, uniform_rows, rows_upper_bound=False):
     if split_sizes.is_cuda and torch.cuda.is_current_stream_capturing():
         raise ValueError("validate=True reads split_sizes on the host and cannot run under graph capture")
     sizes = split_sizes.tolist()
-    if any(rows < 0 for rows in sizes) or sum(sizes) != gm:
-        raise ValueError(f"split_sizes must be nonnegative and sum to the {gm} rows of X; got sum {sum(sizes)}")
+    if any(rows < 0 for rows in sizes) or (sum(sizes) > gm if rows_upper_bound else sum(sizes) != gm):
+        bound = "at most" if rows_upper_bound else "to"
+        raise ValueError(f"split_sizes must be nonnegative and sum {bound} the {gm} rows of X; got sum {sum(sizes)}")
     if uniform_rows and any(rows != uniform_rows for rows in sizes):
         raise ValueError(f"uniform_grouped needs every group to have {uniform_rows} rows")
 
@@ -851,6 +863,8 @@ def grouped_gemm_mxfp(
         epilogue="store",
         out_scale=None,
         swiglu_limit=float("inf"),
+        dst_row=None,
+        rows_upper_bound=False,
         validate=False,
 ):
     """Grouped MX GEMM on gfx1250: ``out[rows of group g] = x[rows of group g] @ w[g].T``.
@@ -868,6 +882,17 @@ def grouped_gemm_mxfp(
     and E8M0 uint8 ``[GM, N // 64]``, ready to be the next GEMM's ``x`` and ``x_scale``. Each scale is
     ``127 + ceil(log2(amax / 6))``, FlyDSL's fused-MoE rule, so no value clips. It needs W4A4 with preshuffled
     weights and weight scales, GM > 4096, N divisible by 256 and K by 256 (K >= 512).
+
+    The decode MoE epilogues match AITER's Gluon ``moe_gemm_a8w4``. ``epilogue="swiglu_mxfp8"`` takes ``w`` rows as
+    interleaved (gate, up) pairs and returns ``(out, out_scale)``, the MXFP8 quantization of the same activation:
+    float8_e4m3fn ``[GM, N // 2]`` and E8M0 uint8 ``[GM, N // 64]``. ``epilogue="scatter"`` writes BF16 row ``r`` to
+    row ``dst_row[r]`` of the caller's contiguous ``out [R, N]``, dropping rows whose ``dst_row`` (int32 ``[GM]``) is
+    outside ``[0, R)``. Both need 16- or 32-row tiles (a ``tile_map`` with ``block_m=16`` or ``32``), preshuffled
+    weights and weight scales, N and K divisible by 512 and K >= 2048.
+
+    ``rows_upper_bound=True`` lets ``split_sizes`` sum to at most GM (decode slots reserved for every token's top-k
+    experts); rows past the routed ones are neither read nor written, so with ``out=None`` they hold uninitialized
+    values that callers must ignore. It needs a ``tile_map``.
 
     A8W8 and A8W4 groups that average more than 128 rows run 256x256 tiles on the persistent ``mm_mxfp`` kernel
     when N is divisible by 256 and K by 128 (K >= 256; A8W4: by 256, K >= 768); the A scales of each tile are
@@ -895,16 +920,36 @@ def grouped_gemm_mxfp(
             out = torch.empty((gm, n // 4), dtype=torch.uint8, device=x.device)
         if out_scale is None:
             out_scale = torch.empty((gm, n // 64), dtype=torch.uint8, device=x.device)
+    elif epilogue == "swiglu_mxfp8":
+        if n % 64:
+            raise ValueError(f"swiglu_mxfp8 needs N divisible by 64; got {n}")
+        _check_output(out, (gm, n // 2), torch.float8_e4m3fn, x.device, "out")
+        _check_output(out_scale, (gm, n // 64), torch.uint8, x.device, "out_scale")
+        if out is None:
+            out = torch.empty((gm, n // 2), dtype=torch.float8_e4m3fn, device=x.device)
+        if out_scale is None:
+            out_scale = torch.empty((gm, n // 64), dtype=torch.uint8, device=x.device)
+    elif epilogue == "scatter":
+        if (not isinstance(out, torch.Tensor) or out.dtype != torch.bfloat16 or out.ndim != 2 or out.shape[1] != n
+                or not out.is_contiguous() or out.device != x.device):
+            raise ValueError(f"scatter needs a contiguous BF16 out [rows, {n}] on {x.device}")
+        if dst_row is None:
+            raise ValueError("scatter needs dst_row")
+        _check_output(dst_row, (gm, ), torch.int32, x.device, "dst_row")
     else:
-        raise ValueError(f"grouped_gemm_mxfp epilogue must be 'store' or 'swiglu_mxfp4'; got {epilogue!r}")
+        raise ValueError("grouped_gemm_mxfp epilogue must be 'store', 'swiglu_mxfp4', 'swiglu_mxfp8' or 'scatter'; "
+                         f"got {epilogue!r}")
+    if rows_upper_bound and tile_map is None:
+        raise ValueError("rows_upper_bound needs a tile_map")
     if gm == 0:
-        return out if epilogue == "store" else (out, out_scale)
+        return (out, out_scale) if epilogue.startswith("swiglu") else out
     if tile_map is not None:
-        _check_tile_map(tile_map, split_sizes, gm, validate)
+        _check_tile_map(tile_map, split_sizes, gm, validate, rows_upper_bound)
     x_scale_u8 = x_scale.view(torch.uint8)
     w_scale_u8 = w_scale.view(torch.uint8)
     stream_config = stream_block_m = None
-    if epilogue == "store" and _streams(x_dtype, w_dtype) and not w_preshuffled and not w_kstep_major:
+    if epilogue == "store" and not rows_upper_bound and _streams(x_dtype,
+                                                                 w_dtype) and not w_preshuffled and not w_kstep_major:
         uniform_rows = 64 if uniform_grouped and gm == groups * 64 else 0
         if uniform_rows:
             stream_block_m = uniform_rows
@@ -942,21 +987,39 @@ def grouped_gemm_mxfp(
         raise ValueError("grouped_gemm_mxfp A8W8 needs unshuffled weights and N divisible by 128 and K by 512 "
                          f"(256 and 128 with 256-row tiles); got N={n}, K={k}, w_preshuffled={w_preshuffled}, "
                          f"tile rows {stream_block_m}")
-    block_m = _pick_block_m(gm)
+    if tile_map is not None and tile_map.gm != gm:
+        raise ValueError(f"tile_map was built for {tile_map.gm} rows; x has {gm} rows. Rebuild it with "
+                         f"prepare_grouped_gemm_mxfp(split_sizes, {gm})")
+    block_m = _pick_block_m(gm) if tile_map is None else tile_map.block_m
+    if block_m not in _BLOCK_MS:
+        raise ValueError(f"this path runs {_BLOCK_MS}-row tiles; tile_map has {block_m}-row tiles. Rebuild it with "
+                         f"prepare_grouped_gemm_mxfp(split_sizes, {gm}, block_m=...)")
     lean = (x_dtype == "e2m1" and block_m == 128 and w_preshuffled and w_scale_preshuffled and n % 256 == 0
             and k % 256 == 0 and k >= 512)
     if epilogue == "swiglu_mxfp4" and not lean:
         raise ValueError("swiglu_mxfp4 needs x_dtype='e2m1', GM > 4096, preshuffled weights and weight scales, N "
                          f"divisible by 256 and K divisible by 256 (at least 512); got GM={gm}, N={n}, K={k}")
     block_n = 256 if lean else _BLOCK_N
-    schedule = "baseline" if gm <= 4 else "sliceMNK"
-    tiles_per_warp = (2, 1) if lean else ((1, 2) if gm <= 256 or x_dtype == "e2m1" else (2, 2))
+    block_k = 256 if lean else _BLOCK_K
+    num_buffers = 2 if lean else 3
+    tdm_fusion = "2way"
+    # Decode streams each active expert's weights once: one wide tile with four buffers keeps the most weight bytes
+    # in flight per CU. With too few (expert, N tile) programs to fill the GPU, narrower N tiles win.
+    wide = block_m <= 32 and w_preshuffled and w_scale_preshuffled and n % 512 == 0 and k % 512 == 0 and k >= 2048
+    if epilogue in ("swiglu_mxfp8", "scatter") and not wide:
+        raise ValueError(f"{epilogue} needs 16- or 32-row tiles, preshuffled weights and weight scales, N and K "
+                         f"divisible by 512 and K >= 2048; got BLOCK_M={block_m}, N={n}, K={k}, "
+                         f"w_preshuffled={w_preshuffled}, w_scale_preshuffled={w_scale_preshuffled}")
+    if wide:
+        narrow = block_m == 16 and gm * (n // 512) < 64 and epilogue != "swiglu_mxfp8"
+        block_n, block_k = (256, 512) if narrow else (512, 256)
+        num_buffers = 4
+        tdm_fusion = "none"
+    schedule = "baseline" if block_m == 16 else "sliceMNK"
+    tiles_per_warp = (2, 1) if lean else ((1, 2) if block_m <= 32 or x_dtype == "e2m1" else (2, 2))
     uniform_grouped = (uniform_grouped and x_dtype == "e2m1" and block_m == 64 and gm == groups * block_m)
     if validate:
-        _check_split_sizes(split_sizes, gm, block_m if uniform_grouped else 0)
-    if tile_map is not None and (tile_map.gm != gm or tile_map.block_m != block_m):
-        raise ValueError(f"tile_map was built for {tile_map.gm} rows (BLOCK_M={tile_map.block_m}); x has {gm} rows "
-                         f"(BLOCK_M={block_m}). Rebuild it with prepare_grouped_gemm_mxfp(split_sizes, {gm})")
+        _check_split_sizes(split_sizes, gm, block_m if uniform_grouped else 0, rows_upper_bound)
     max_m_tiles = groups if uniform_grouped else triton.cdiv(gm, block_m) + min(groups, gm) - 1
     use_tile_map = not uniform_grouped and (tile_map is not None or 256 < gm <= 4096)
     if use_tile_map:
@@ -1014,16 +1077,16 @@ def grouped_gemm_mxfp(
         SCALE_BLOCK=32,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
-        BLOCK_K=256 if lean else _BLOCK_K,
+        BLOCK_K=block_k,
         GROUP_SIZE_M=4,
         TRANSPOSE_B=True,
-        NUM_BUFFERS=2 if lean else 3,
+        NUM_BUFFERS=num_buffers,
         SCALE_PRESHUFFLE=False,
         B_SCALE_PRESHUFFLE=w_scale_preshuffled,
         B_PRESHUFFLE=w_preshuffled,
         WITH_A_SCALE=True,
         SCHEDULE=schedule,
-        TDM_FUSION="2way",
+        TDM_FUSION=tdm_fusion,
         L2_PREFETCH_DISTANCE=-1,
         TDM_SPLIT=False,
         TILES_PER_WARP=tiles_per_warp,
@@ -1043,11 +1106,14 @@ def grouped_gemm_mxfp(
         c_scale_ptr=out_scale,
         stride_c_scale=0 if out_scale is None else out_scale.stride(0),
         swiglu_limit=float(swiglu_limit),
+        ROWS_UPPER_BOUND=rows_upper_bound,
+        dst_row_ptr=dst_row,
+        scatter_rows=out.shape[0] if epilogue == "scatter" else 0,
         num_warps=4,
         waves_per_eu=2 if block_m == 64 or lean else 1,
         **PIPELINED_COMPILE_OPTIONS,
     )
-    return out if epilogue == "store" else (out, out_scale)
+    return (out, out_scale) if epilogue.startswith("swiglu") else out
 
 
 __all__ = [
