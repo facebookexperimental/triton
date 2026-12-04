@@ -91,7 +91,7 @@ def _tdm_load_fused(a_desc, b_desc, a_view, b_view, CLUSTER_SIZE: tl.constexpr, 
             # ranks with equal (r & 2) share B.
             a_mask = 5 << (rank & 1)
             b_mask = 3 << (rank & 2)
-        else:
+        elif CLUSTER_SIZE == 16:
             # Under the chunk-2 XCD remap a 16-workgroup cluster covers a
             # four-by-four tile block: rank r runs tile
             # (m, n) = (2 * (r & 1) + (r >> 3), (r >> 1) & 3), so A is shared
