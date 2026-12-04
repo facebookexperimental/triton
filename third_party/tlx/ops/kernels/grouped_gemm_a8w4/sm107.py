@@ -56,11 +56,11 @@ _CONFIG_SPEC = {
     "SWAP_AB": False,
     "CLUSTER_DYNAMIC": False,
 }
-# 5 stages measured 1-4% faster than 6 for K >= 2048; below that 6 stages win by up to 3%.
+# Packed E2M1 leaves room for 8 stages; 8 measured fastest for K >= 2048 and 7 below that.
 _CONFIG_2CTA_SPEC = dict(
     _CONFIG_SPEC,
-    NUM_DATA_BUFFERS=5,
-    NUM_SCALE_BUFFERS=5,
+    NUM_DATA_BUFFERS=8,
+    NUM_SCALE_BUFFERS=8,
     NUM_CTAS=2,
 )
 # Tiles over K >= 8192 run long enough that claiming each one from a global counter (dynamic)
@@ -68,16 +68,16 @@ _CONFIG_2CTA_SPEC = dict(
 _CONFIG_2CTA_LONG_K_SPEC = dict(_CONFIG_2CTA_SPEC, CLUSTER_DYNAMIC=True)
 _CONFIG_2CTA_SHORT_K_SPEC = dict(
     _CONFIG_2CTA_SPEC,
-    NUM_DATA_BUFFERS=6,
-    NUM_SCALE_BUFFERS=6,
+    NUM_DATA_BUFFERS=7,
+    NUM_SCALE_BUFFERS=7,
 )
 # Groups under 256 rows: weights as MMA operand A in a 256 x 128 2-CTA tile
-# (128 weight rows per CTA, 128 tokens), with two separate accumulators.
+# (128 weight rows per CTA, 128 tokens), with two separate accumulators and 12 stages.
 _CONFIG_2CTA_SWAP_SPEC = dict(
     _CONFIG_2CTA_SPEC,
     BLOCK_SIZE_N=128,
-    NUM_DATA_BUFFERS=8,
-    NUM_SCALE_BUFFERS=8,
+    NUM_DATA_BUFFERS=12,
+    NUM_SCALE_BUFFERS=12,
     NUM_TMEM_BUFFERS=2,
     EPILOGUE_SUBTILE=4,
     OVERLAP_ACC=False,
@@ -110,11 +110,11 @@ def _select_config(*, gm: int, g: int, n: int, k: int, launch_sms: int) -> dict:
     return config if min_logical_tiles >= num_clusters else _CONFIG_SPEC
 
 
-# Mixed-precision tcgen05 MMAs read E2M1 from SMEM in the padded layout, one
-# byte per value, so B occupies as much SMEM as an FP8 operand.
+# Rubin's mixed-precision tcgen05 MMA reads the K-major E2M1 operand packed, two values per byte.
 def _estimate_operand_smem_bytes(config: dict[str, int]) -> int:
-    return (config["NUM_DATA_BUFFERS"] * (config["BLOCK_SIZE_M"] + config["BLOCK_SIZE_N"] // config["NUM_CTAS"]) *
-            config["BLOCK_SIZE_K"] * _FP8_BYTES)
+    rows_a, rows_b = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"] // config["NUM_CTAS"]
+    fp4_rows, fp8_rows = (rows_a, rows_b) if config["SWAP_AB"] else (rows_b, rows_a)
+    return config["NUM_DATA_BUFFERS"] * config["BLOCK_SIZE_K"] * (fp8_rows * _FP8_BYTES + fp4_rows // 2)
 
 
 def _estimate_scale_smem_bytes(config: dict[str, int]) -> int:
@@ -188,12 +188,10 @@ def _config_error(config: dict[str, int]) -> str | None:
     num_ctas = config.get("NUM_CTAS")
     if num_ctas not in (1, 2):
         return "NUM_CTAS must be 1 or 2"
-    stages = (4, ) if num_ctas == 1 else (8, ) if config.get("SWAP_AB") else (5, 6)
     if config.get("BLOCK_SIZE_K") != 128:
         return "BLOCK_SIZE_K must be 128"
-    if config.get("NUM_DATA_BUFFERS") not in stages or config.get("NUM_SCALE_BUFFERS") != config.get(
-            "NUM_DATA_BUFFERS"):
-        return f"NUM_DATA_BUFFERS and NUM_SCALE_BUFFERS must both be one of {stages}"
+    if config.get("NUM_DATA_BUFFERS", 0) < 2 or config.get("NUM_SCALE_BUFFERS") != config.get("NUM_DATA_BUFFERS"):
+        return "NUM_DATA_BUFFERS and NUM_SCALE_BUFFERS must be equal and at least 2"
     if _estimate_smem_bytes(config) + _SMEM_SAFETY_MARGIN_BYTES > _SM100_SMEM_BYTES:
         return "configuration exceeds the SM100 shared-memory budget"
     if _estimate_tmem_columns(config) > _SM100_TMEM_COLUMNS:
