@@ -35,6 +35,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierInsertion.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/IR/Value.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
@@ -543,9 +544,91 @@ static LogicalResult validateWarpPredicates(ModuleOp mod) {
   return failure(result.wasInterrupted());
 }
 
+// True if the barrier (through memdesc views) has a user other than
+// init/inval. Barriers that are only initialized and invalidated keep their
+// inval: there is nothing to gain and lowering tests rely on it.
+static bool hasRealMBarrierUse(Value barrier) {
+  Value root = barrier;
+  while (Operation *def = root.getDefiningOp()) {
+    if (def->getNumOperands() == 0 || !isPure(def))
+      break;
+    root = def->getOperand(0);
+  }
+  SmallVector<Value> stack{root};
+  while (!stack.empty()) {
+    Value v = stack.pop_back_val();
+    for (Operation *user : v.getUsers()) {
+      if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(user))
+        continue;
+      if (isPure(user) && user->getNumResults() == 1) {
+        stack.push_back(user->getResult(0));
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+// Invalidations of mbarriers just before a kernel returns are dead: the CTA's
+// shared memory is never reused by the kernel after it returns, and only a
+// repurposed barrier location needs to be invalidated first. Warp-specialized
+// kernels otherwise end with one elected thread invalidating every barrier
+// serially (~15 ns each, 0.35-0.6 us per CTA on the exit path). Only public
+// (kernel) functions are touched; device functions return to a caller that may
+// reuse the memory. Allocation already treats barriers as live until the end of
+// the kernel, so no offsets change. Skipped for ConSan-instrumented modules.
+// TRITON_KEEP_EXIT_MBARRIER_INVAL=1 restores the old behavior.
+static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
+  if (triton::tools::getBoolEnv("TRITON_KEEP_EXIT_MBARRIER_INVAL"))
+    return;
+  bool instrumented = false;
+  mod.walk([&](Operation *op) {
+    if (isa_and_nonnull<triton::instrument::TritonInstrumentDialect>(
+            op->getDialect())) {
+      instrumented = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (instrumented)
+    return;
+  auto isMemDescView = [](Operation *op) {
+    return isPure(op) && op->getNumResults() == 1 &&
+           isa<triton::gpu::MemDescType>(op->getResult(0).getType());
+  };
+  mod.walk([&](triton::ReturnOp ret) {
+    auto func = dyn_cast<triton::FuncOp>(ret->getParentOp());
+    if (!func || !func.isPublic())
+      return;
+    // Teardown is `memdesc_index; inval; memdesc_index; inval; ...`, sometimes
+    // with local_dealloc or a final TMA store drain in between.
+    SmallVector<Operation *> deadViews;
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (auto inval = dyn_cast<ttng::InvalBarrierOp>(op)) {
+        if (hasRealMBarrierUse(inval.getAlloc())) {
+          if (Operation *def = inval.getAlloc().getDefiningOp();
+              def && isMemDescView(def))
+            deadViews.push_back(def);
+          op->erase();
+        }
+      } else if (!isMemDescView(op) &&
+                 !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
+        break;
+      }
+      op = prev;
+    }
+    for (Operation *view : deadViews)
+      if (view->use_empty())
+        view->erase();
+  });
+}
+
 void ConvertTritonGPUToLLVM::runOnOperation() {
   MLIRContext *context = &getContext();
   ModuleOp mod = getOperation();
+  eraseKernelExitMBarrierInvals(mod);
   triton::encodeSharedMemoryBreakdown(mod);
   TargetInfo targetInfo(computeCapability, ptxVersion);
 
