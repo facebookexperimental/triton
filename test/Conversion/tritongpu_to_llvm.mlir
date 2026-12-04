@@ -3634,7 +3634,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   tt.func private @precise_math(%arg0 : tensor<256xf32, #blocked>, %arg1 : tensor<256xf32, #blocked>) -> (tensor<256xf32, #blocked>, tensor<256xf32, #blocked>) {
     // CHECK: llvm.fdiv {{.*}} : f32
     %0 = tt.precise_divf %arg0, %arg1 : tensor<256xf32, #blocked>
-    // CHECK: llvm.intr.sqrt
+    // CHECK: llvm.intr.sqrt(%{{.*}}) : (f32) -> f32
     %1 = tt.precise_sqrt %arg0 : tensor<256xf32, #blocked>
     tt.return %0, %1 : tensor<256xf32, #blocked>, tensor<256xf32, #blocked>
   }
@@ -3644,6 +3644,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     // CHECK: llvm.fdiv %{{.*}}, %{{.*}} fastmath<afn> : f32
     %0 = tt.approx_divf %arg0, %arg1 : tensor<256xf32, #blocked>
     tt.return %0 : tensor<256xf32, #blocked>
+  }
+
+  // CHECK-LABEL: approx_sqrt_f32
+  tt.func private @approx_sqrt_f32(%arg0 : tensor<256xf32, #blocked>) -> (tensor<256xf32, #blocked>, tensor<256xf32, #blocked>) {
+    // CHECK: llvm.intr.sqrt(%{{.*}}) fastmath<afn> : (f32) -> f32
+    %0 = math.sqrt %arg0 : tensor<256xf32, #blocked>
+    // CHECK: nvvm.rsqrt %{{.*}} : f32
+    %1 = math.rsqrt %arg0 : tensor<256xf32, #blocked>
+    tt.return %0, %1 : tensor<256xf32, #blocked>, tensor<256xf32, #blocked>
+  }
+
+  // CHECK-LABEL: approx_sqrt_f64
+  tt.func private @approx_sqrt_f64(%arg0 : tensor<256xf64, #blocked>) -> (tensor<256xf64, #blocked>, tensor<256xf64, #blocked>) {
+    // CHECK: llvm.intr.sqrt(%{{.*}}) fastmath<afn> : (f64) -> f64
+    %0 = math.sqrt %arg0 : tensor<256xf64, #blocked>
+    // CHECK: nvvm.rsqrt %{{.*}} : f64
+    %1 = math.rsqrt %arg0 : tensor<256xf64, #blocked>
+    tt.return %0, %1 : tensor<256xf64, #blocked>, tensor<256xf64, #blocked>
   }
 }
 
