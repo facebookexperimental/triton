@@ -796,9 +796,10 @@ void init_triton_tlx_ir(py::module &&m) {
              return outputs;
            })
       // Barrier Ops
-      .def("create_alloc_barriers",
-           [](TritonOpBuilder &self, int numBarriers, int arriveCount,
-              Attribute barrierEncoding) -> mlir::Value {
+      .def(
+          "create_alloc_barriers",
+          [](TritonOpBuilder &self, int numBarriers, int arriveCount,
+             Attribute barrierEncoding, bool bCluster) -> mlir::Value {
              auto context = self.getBuilder().getContext();
              auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
              auto barriersMemDescType = ttg::MemDescType::get(
@@ -824,12 +825,14 @@ void init_triton_tlx_ir(py::module &&m) {
                // Initialize mbarrier at buf view
                self.create<ttng::InitBarrierOp>(buf,
                                                 /*number of arrives*/
-                                                arriveCount);
+                                                arriveCount, bCluster);
              }
 
              // Return mlir::Value
              return bufferViews;
-           })
+           },
+          py::arg("num_barriers"), py::arg("arrive_count"),
+          py::arg("barrier_encoding"), py::arg("bCluster") = false)
       .def("create_barrier_wait",
            [](TritonOpBuilder &self, Value mbarrerLoc, Value phase,
               Value pred) -> void {
