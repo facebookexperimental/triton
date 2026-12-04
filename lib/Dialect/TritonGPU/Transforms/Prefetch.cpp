@@ -484,8 +484,9 @@ LogicalResult Prefetcher::initialize() {
     prefetchWidth =
         getPrefetchWidth(dotEncoding, aType.getElementType(), aKWidth);
 
-    // Skip prefetching if kSize is less than prefetchWidth
-    if (kSize < prefetchWidth)
+    // K is sliced in whole prefetchWidth steps with no remainder slice, so
+    // skip a K they don't tile (this includes kSize < prefetchWidth).
+    if (kSize % prefetchWidth != 0)
       continue;
     auto aVals = getPrefetchSrc(dot.getA());
     auto bVals = getPrefetchSrc(dot.getB());
@@ -494,6 +495,21 @@ LogicalResult Prefetcher::initialize() {
       Value aSmem = aVals.front();
       Value bSmem = bVals.front();
       if (isBroadcasted(aSmem) || isBroadcasted(bSmem))
+        continue;
+      // A dot whose k-slices the mixed-radix view rule rejects can't load
+      // them, so it stays whole (e.g. B rows of an 80x192 buffer).
+      auto rejectsSlices = [&](Value smem, unsigned opIdx) {
+        auto type = cast<triton::gpu::MemDescType>(smem.getType());
+        SmallVector<int64_t> shape(type.getShape());
+        shape[shape.size() - (opIdx == 0 ? 1 : 2)] = prefetchWidth;
+        return !llvm::all_of(triton::gpu::dropPipeliningDim(
+                                 type.getAllocShape(), type.getEncoding()),
+                             llvm::isPowerOf2_64) &&
+               triton::gpu::getMixedRadixBufferUnsupportedReason(
+                   type.getEncoding(), shape, type.getAllocShape(),
+                   /*pow2Views=*/true);
+      };
+      if (rejectsSlices(aSmem, 0) || rejectsSlices(bSmem, 1))
         continue;
       dot2aVals[dot] = aVals;
       dot2bVals[dot] = bVals;

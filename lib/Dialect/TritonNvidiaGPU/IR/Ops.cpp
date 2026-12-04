@@ -1173,6 +1173,9 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
 // those cuTensorMapEncodeTiled boxDim rules (cuda.h) hold by construction.
 std::optional<std::string> getNpotTMAUnsupportedReason(MemDescType ty,
                                                        TMAMode mode) {
+  // The box rules below judge the view, but its layout is the allocation's.
+  if (gpu::isPow2ViewOfNpotAlloc(ty))
+    return "NPOT TMA to a pow2 view of an NPOT allocation is not yet supported";
   SmallVector<int64_t> shape = getShapePerCTA(ty);
   if (llvm::all_of(shape, llvm::isPowerOf2_64))
     return std::nullopt;
@@ -1873,6 +1876,11 @@ static LogicalResult verifyNpotMMAv5Tile(Operation *op, Tcgen05Kind kind,
                                          MemDescType d, int64_t k,
                                          unsigned bitwidth,
                                          bool supportsK96 = false) {
+  // The tile checks judge the instruction, but a pow2 operand view of an NPOT
+  // allocation is described by the allocation's layout.
+  if (gpu::isPow2ViewOfNpotAlloc(a) || gpu::isPow2ViewOfNpotAlloc(b))
+    return op->emitOpError("NPOT MMAv5 operand that is a pow2 view of an NPOT "
+                           "allocation is not yet supported");
   auto dEnc = cast<TensorMemoryEncodingAttr>(d.getEncoding());
   auto ctaShape =
       getShapePerCTA(dEnc.getCGALayout().getCTASplitNum(), d.getShape());

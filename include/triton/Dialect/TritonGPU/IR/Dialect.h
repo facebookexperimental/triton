@@ -440,12 +440,16 @@ bool holdsNpotPow2AllocShape(Attribute layout, ArrayRef<int64_t> allocShape);
 // pipeline dimension and a shared buffer's first dimension is a power of 2.
 bool hasPow2MemDescLayoutShape(Attribute layout, ArrayRef<int64_t> shape);
 
-// Returns whether the memdesc (flag on) has a shape that MemDescType::verify's
-// power-of-two test would reject, i.e. a view inside its pow2 alloc shape.
+// Returns whether the memdesc (flag on) has a shape MemDescType::verify's pow2
+// test rejects, judging the view's shape only (see isPow2ViewOfNpotAlloc).
 // The component overload is for MemDescType::verify, before the type exists.
 bool isNpotPow2AllocView(MemDescType memDescTy);
 bool isNpotPow2AllocView(Attribute layout, ArrayRef<int64_t> shape);
-// Rejects an op that reads a pow2 alloc view through a memdesc operand.
+// Returns whether a shared memdesc is a pow2 view (e.g. a k-slice) of an
+// allocation whose shape isNpotPow2AllocView flags: it has the NPOT layout.
+bool isPow2ViewOfNpotAlloc(MemDescType memDescTy);
+// Rejects an op that reads an NPOT layout through a memdesc operand: an NPOT
+// view, or a pow2 view of an NPOT allocation.
 LogicalResult verifyNpotPow2AllocViewOperands(Operation *op);
 
 // Verifies a pow2 alloc view once MemDescType::verify accepts its allocation.
@@ -453,6 +457,22 @@ LogicalResult
 verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
                         Attribute layout, ArrayRef<int64_t> shape,
                         ArrayRef<int64_t> allocShape);
+
+// Returns why a mixed-radix access can't use the buffer, or std::nullopt. The
+// component overload is for MemDescType::verify, before the type exists, and
+// for Prefetch, which judges a slice before creating it.
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                     ArrayRef<int64_t> allocShape,
+                                     bool pow2Views);
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool pow2Views);
+// Returns why a view of an NPOT buffer can't be taken, or std::nullopt: the
+// buffer layout must be radix-2. MemDescType::verify applies this to every
+// flag-on view, and getMixedRadixBufferUnsupportedReason to its views.
+std::optional<std::string>
+getMixedRadixViewUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                   ArrayRef<int64_t> allocShape);
 
 unsigned getNumCTAs(Attribute layout);
 

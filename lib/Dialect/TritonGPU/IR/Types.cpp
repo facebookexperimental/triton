@@ -148,6 +148,16 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
       return emitError()
              << "shape must have power-of-2 and non-zero dimensions; got "
              << shape;
+    // A pow2 view of an NPOT shared allocation (a k-slice) is admitted by the
+    // mixed-radix access rule; its allocation is verified like an NPOT view's.
+    else if (isa<SharedEncodingTrait>(encoding) &&
+             isNpotPow2AllocView(encoding, allocShape)) {
+      if (std::optional<std::string> reason =
+              getMixedRadixBufferUnsupportedReason(encoding, shape, allocShape,
+                                                   /*pow2Views=*/true))
+        return emitError() << *reason;
+      npotPow2AllocShape = allocShape;
+    }
     // A shared allocation with an NPOT tile is laid out on its pow2 alloc
     // shape, whose footprint verifyNpotPow2AllocView checks it holds.
     if (!(npotPow2AllocShape && isa<SharedEncodingTrait>(encoding)) &&
@@ -202,11 +212,16 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
     // Its layout is cut to the cover shape, which keeps whole digits only at
     // power-of-two extents.
     if (isa<SharedLinearEncodingAttr>(encoding) &&
-        !llvm::all_of(getNpotPow2AllocShape(dropPipeliningDim(allocShape, enc)),
-                      llvm::isPowerOf2_64))
+        !llvm::all_of(dropPipeliningDim(allocShape, enc), llvm::isPowerOf2_64))
       return emitError() << "shared linear encoding needs power-of-two layout "
                             "dimensions; got "
                          << allocShape;
+    // A view's origin XORs into the buffer's offsets whichever dims are NPOT,
+    // so a view of a first-dim-NPOT buffer is judged too, not only k-slices.
+    if (triton::tools::isNpotAllowed())
+      if (std::optional<std::string> reason =
+              getMixedRadixViewUnsupportedReason(encoding, shape, allocShape))
+        return emitError() << *reason;
   } else if (auto enc = dyn_cast<nvidia_gpu::TensorMemoryScalesEncodingAttr>(
                  encoding)) {
     if (memorySpace != nvidia_gpu::TensorMemorySpaceAttr::get(ctx)) {

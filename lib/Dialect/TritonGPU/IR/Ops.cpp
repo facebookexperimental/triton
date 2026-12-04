@@ -1249,26 +1249,6 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
   return success();
 }
 
-// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
-// it must have no padding or partitions. A local_load XORs in a view's origin,
-// which adds only on pow2 subslice extents; an async copy runs from the base.
-static std::optional<std::string>
-getMixedRadixBufferUnsupportedReason(MemDescType type, bool pow2Views) {
-  Attribute enc = type.getEncoding();
-  auto shape = dropPipeliningDim(type.getShape(), enc);
-  auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
-  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
-      (shape != allocShape && !pow2Views))
-    return std::string("NPOT mixed-radix access to a padded, partitioned or "
-                       "partial buffer is not yet supported");
-  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
-    if (size != allocSize && !llvm::isPowerOf2_64(size))
-      return std::string(
-          "NPOT mixed-radix access to a view with an NPOT subslice "
-          "extent is not yet supported");
-  return std::nullopt;
-}
-
 // LocalLoadOp
 LogicalResult LocalLoadOp::verify() {
   if (NVMMASharedEncodingAttr::isPackedFp6(getSrc().getType().getEncoding()))
