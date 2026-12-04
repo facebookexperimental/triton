@@ -20,6 +20,14 @@ class InvalidInput(ValueError):
     """An entry exists but cannot handle these inputs."""
 
 
+def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
+    """The envelope of ``tpmoe_mxfp4`` that its tests cover (the catalog and the kernel-level entry point
+    both check it): H = 4096 (rows of 4096 / world columns a rank, reduced in ``moe_finalize_sharded``'s pinned
+    layouts), world 2, 4 or 8, top 1-8 of 32 to 256 experts (a power of two), 1-64 tokens."""
+    return (1 <= T <= 64 and H == 4096 and world in (2, 4, 8) and 1 <= topk <= 8 and 32 <= experts <= 256
+            and experts & (experts - 1) == 0)
+
+
 @dataclasses.dataclass(frozen=True)
 class OpSpec:
     op: str
@@ -451,6 +459,17 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=frozenset({"uint8"}),
         # tl.arange over the ranks needs a power of two.
         accepts=lambda d: d["world"] in (2, 4, 8) and d["B"] % 16 == 0 and d["S"] % 2 == 0 and d["S"] > 0,
+    ),
+    OpSpec(
+        op="tpmoe_mxfp4",
+        arch="gfx950",
+        variant="persistent_units_tagged_words",
+        impl="triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950:tpmoe_mxfp4",
+        dtypes=_BF16,
+        # Buffers hold 64 tokens x 8 slots; tl.arange over the experts, the ranks and a row's words needs powers of
+        # two; a unit is 64 weight rows, a stage-1 unit makes one 32-wide scale group; up to 2048 columns a rank the
+        # finalize reduces in moe_finalize_sharded's layouts (bit-identical).
+        accepts=lambda d: tpmoe_mxfp4_accepts(d["T"], d["H"], d["topk"], d["experts"], d["world"]),
     ),
     OpSpec(
         op="rmsnorm_gate",
