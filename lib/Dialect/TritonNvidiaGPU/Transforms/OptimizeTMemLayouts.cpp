@@ -149,6 +149,8 @@ public:
       // Generate the load and convert_layout back to the original layout.
       auto load = TMEMLoadOp::create(rewriter, tmemLoad.getLoc(), newLoadType,
                                      subSlice);
+      if (auto noSink = tmemLoad->getAttrOfType<UnitAttr>(kTMemNoSinkAttrName))
+        load->setAttr(kTMemNoSinkAttrName, noSink);
       auto cvt = ttg::ConvertLayoutOp::create(
           rewriter, tmemLoad.getLoc(), splitOp.getOutLHS().getType(), load);
 
