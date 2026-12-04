@@ -125,13 +125,14 @@ __all__ = [
     "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
     "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
     "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
-    "moe_mxfp4_mids_all_gather", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
-    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
-    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
-    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
-    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
-    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
-    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space"
+    "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate",
+    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
+    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
+    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
+    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
+    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
+    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
+    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -1308,6 +1309,118 @@ def moe_mxfp4_mids_all_gather(mids, mid_scales, num_valid_ids, workspace, *, tim
     _check_enforced("moe_mxfp4_mids_all_gather", spec, invariance)
     with torch.cuda.device(mids.device):
         return fn(mids, mid_scales, num_valid_ids, workspace, timeout_s, bool(trap))
+
+
+def tpmoe_mxfp4_workspace(H=4096, *, group=None):
+    """Buffers of ``tpmoe_mxfp4`` on the current device for the ranks of ``group`` (default: the world
+    group of an initialized ``torch.distributed``, one GPU per rank on one node), for rows of width ``H``. Collective.
+    Calls on one workspace must not overlap; ``workspace.err`` (int32, set on every rank) is 1 after a wait gave up and
+    2 after routing ids outside ``[0, E)``, after which ``workspace.reset()`` (collective) must run before the next
+    call."""
+    import torch
+    import torch.distributed as dist
+
+    from .kernels.collectives.fused.tpmoe_mxfp4.gfx950 import TpExpertsWorkspace
+
+    world = dist.get_world_size(group or dist.group.WORLD)
+    with torch.cuda.device(torch.cuda.current_device()):
+        return TpExpertsWorkspace(int(H), int(H) // world, group)
+
+
+def tpmoe_mxfp4_prepare_weights(w13, w13_scale, w2, w2_scale):
+    """This rank's slices of every expert in the natural (Quark) layout -> the layout of ``tpmoe_mxfp4``.
+
+    ``w13`` uint8 ``(E, 2 I_R, H / 2)``: the gate rows ``[r I_R, (r + 1) I_R)`` then the up rows of the same range for
+    rank ``r`` (``I_R = I / world``), even element in the low nibble; ``w13_scale`` uint8 E8M0 ``(E, 2 I_R, H / 32)``;
+    ``w2`` uint8 ``(E, C, I / 2)``: the down rows of this rank's output columns ``[r C, (r + 1) C)``, ``C = H / world``;
+    ``w2_scale`` uint8 ``(E, C, I / 32)``. Returns ``(w13, w13_scale, w2, w2_scale)`` reordered once at load time."""
+    from .kernels.collectives.fused.tpmoe_mxfp4.gfx950 import prepare_tp_w2, prepare_tp_w13
+
+    return prepare_tp_w13(w13, w13_scale) + prepare_tp_w2(w2, w2_scale)
+
+
+def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, *, norm_weight=None, eps=1e-6,
+                gain_center=0.0, mids_quant="aiter", accumulate="bf16", out=None, timeout_s=30.0, trap=True,
+                space=None):
+    """The decode MoE block of tensor-parallel MXFP4 experts in one launch: this rank's ``C = H / world`` columns of
+    the finalized expert output. Forward only.
+
+    ``x`` is BF16 ``(T, H)`` (the same on every rank), ``topk_ids`` int32 and ``topk_weights`` fp32 ``(T, topk)``,
+    a token's ids distinct; the weights come from ``tpmoe_mxfp4_prepare_weights`` with intermediate
+    ``I = H``. The result is bit-identical to the chain of separate ops on the same rows: ``x`` quantized to MXFP4
+    (AITER's ``dynamic_mxfp4_quant``), the gate / up GEMM on the scaled E2M1 MFMA with the intermediate
+    ``h = silu(gate) * up`` (fp32) requantized to MXFP4 by the ``mids_quant`` rule, the intermediate gathered over the
+    ranks (``moe_mxfp4_mids_all_gather``), the down GEMM into BF16 slot rows of this rank's columns, and
+    ``moe_finalize_sharded`` with ``norm_weight`` (BF16 or FP32 ``(H,)``, the whole weight), ``eps``, ``gain_center``
+    and ``accumulate``. ``mids_quant="aiter"`` rounds ``h`` to BF16 and quantizes it with the rule of AITER
+    ``dynamic_mxfp4_quant`` (E8M0 from the amax rounded up at 0x200000, a group whose scale overflows is zeroed), as
+    ``moe_mxfp4``'s stage 1; ``mids_quant="flydsl"`` quantizes the fp32 ``h`` as AITER FlyDSL's fused stage 1 does (E8M0
+    = ``max(exponent(bits(amax) + 0x400000) - 2, 0)``, no zeroing), so the intermediate matches the FlyDSL EP MoE byte
+    for byte given the same accumulators. ``H`` is 4096, ``T`` 1 to 64, ``topk`` 1 to 8 of 32 to 256 experts (a power of
+    two), the group 2, 4 or 8 GPUs; one CTA per CU
+    at T <= 2 and two above, all co-resident, so nothing else may hold a CU during the call. Every rank must make the
+    same sequence of calls. Graph-capturable: the call count lives on the device. Every wait for another CTA or rank
+    gives up after ``timeout_s`` seconds, sets ``workspace.err`` on every rank and, with ``trap`` (the default), traps,
+    so a stalled rank aborts the processes instead of the call returning rows built from stale words (with
+    ``timeout_s=None`` a wait gives up after 2^22 polls). The timeout counts from a wait's 64th poll, so ranks whose
+    calls start more than ``timeout_s`` apart (a host stall) give up too: set ``timeout_s`` above the host skew the
+    caller can have. With ``trap=False`` the caller checks ``workspace.err``: rows whose CTA gave up are not written,
+    and calls skip their waits and write no output while it is set, until ``workspace.reset()`` (collective). Routing
+    ids outside ``[0, E)`` set ``workspace.err`` to 2 (and trap). Tensors start 16-byte aligned and live on the
+    workspace's device. Returns ``out`` (BF16 ``(T, C)``), filling it when passed. Only ``space="heuristic"`` is
+    provided.
+    """
+    import torch
+
+    name = "tlx.ops.tpmoe_mxfp4"
+    tensors = (x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale)
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise InvalidInput(f"{name} expects tensors")
+    if getattr(workspace, "closed", True) or not hasattr(workspace, "mid_ptrs"):
+        raise InvalidInput(f"{name} expects an open tpmoe_mxfp4_workspace")
+    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        raise InvalidInput(f"{name} expects contiguous BF16 x (T, H)")
+    T, H = x.shape
+    if (topk_ids.ndim != 2 or topk_ids.shape[0] != T or topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous()
+            or topk_weights.shape != topk_ids.shape or topk_weights.dtype != torch.float32
+            or not topk_weights.is_contiguous()):
+        raise InvalidInput(f"{name} expects contiguous int32 topk_ids and fp32 topk_weights (T, topk)")
+    W = workspace.world
+    if (H != workspace.K or w13.dtype != torch.uint8 or w13.ndim != 3 or w13.shape[1:] != (2 * H // W, H // 2)
+            or w2.dtype != torch.uint8 or w2.ndim != 3 or w2.shape[1:] != (H // W, H // 2)
+            or w2.shape[0] != w13.shape[0] or w13_scale.shape != (w13.shape[0], H // 512, 2 * H // W, 16)
+            or w2_scale.shape != (w2.shape[0], H // 512, H // W, 16) or w13_scale.dtype != torch.uint8
+            or w2_scale.dtype != torch.uint8 or not all(t.is_contiguous() for t in tensors[3:])):
+        raise InvalidInput(f"{name} expects weights from tpmoe_mxfp4_prepare_weights for H = {workspace.K}")
+    if len({t.device for t in tensors}) != 1 or x.device != workspace.device:
+        raise InvalidInput(f"{name} expects every tensor on the workspace's device")
+    if norm_weight is not None and (not isinstance(norm_weight, torch.Tensor) or norm_weight.shape != (H, )
+                                    or norm_weight.dtype not in (torch.bfloat16, torch.float32)
+                                    or not norm_weight.is_contiguous() or norm_weight.device != x.device):
+        raise InvalidInput(f"{name} expects a contiguous BF16 or FP32 norm_weight of shape ({H},)")
+    if norm_weight is None and gain_center != 0.0:
+        raise InvalidInput(f"{name}: gain_center needs norm_weight")
+    if mids_quant not in ("aiter", "flydsl"):
+        raise InvalidInput(f"{name} expects mids_quant 'aiter' or 'flydsl'; got {mids_quant!r}")
+    if accumulate not in ("bf16", "fp32"):
+        raise InvalidInput(f"{name} expects accumulate 'bf16' or 'fp32'; got {accumulate!r}")
+    if out is not None and (not isinstance(out, torch.Tensor) or out.shape != (T, H // W) or out.dtype != torch.bfloat16
+                            or not out.is_contiguous() or out.device != x.device):
+        raise InvalidInput(f"{name} expects a contiguous BF16 out of shape ({T}, {H // W})")
+    if timeout_s is not None and not 0 < timeout_s < math.inf:
+        raise InvalidInput(f"{name} expects a positive finite timeout_s or None; got {timeout_s!r}")
+    if any(t is not None and t.data_ptr() % 16 for t in tensors + (norm_weight, out)):
+        raise InvalidInput(f"{name} expects 16-byte aligned tensors")
+    space_name, invariance = _normalize_space_arg("tpmoe_mxfp4", space)
+    _check_single_config_space("tpmoe_mxfp4", space_name)
+    fn, spec = impl_for("tpmoe_mxfp4", device=x.device)
+    check_inputs(spec, dtype=x.dtype, T=T, H=H, topk=topk_ids.shape[1], experts=w13.shape[0], world=W)
+    check_backward(spec, x, topk_weights, norm_weight, out)
+    _check_enforced("tpmoe_mxfp4", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, norm_weight=norm_weight,
+                  eps=float(eps), gain=float(gain_center), out=out, mids_quant=mids_quant, accumulate=accumulate,
+                  timeout_s=timeout_s, trap=bool(trap))
 
 
 def router_gemm(x, weight, *, out=None, space=None):
