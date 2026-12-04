@@ -322,6 +322,77 @@ def _silu_block_masked(acc, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, BLOC
 
 
 @triton.jit
+def _load_q_tile(q_base, q_buf, q_rows, local_m, offs_d, stride_qm, BLOCK_M: tl.constexpr):
+    """Start the copy of the q tile at `q_base` into `q_buf`, zero-filling the rows past `q_rows`."""
+    row_ok = local_m < q_rows
+    q_ptrs = q_base + (local_m[:, None] * stride_qm + offs_d[None, :])
+    if q_rows == BLOCK_M:
+        tok_q = tlx.async_load(q_ptrs, tlx.local_view(q_buf, 0), cache_modifier=".cg")
+        tlx.async_load_commit_group([tok_q])
+    else:
+        tok_q = tlx.async_load(q_ptrs, tlx.local_view(q_buf, 0), mask=row_ok[:, None], other=0.0, cache_modifier=".cg")
+        tlx.async_load_commit_group([tok_q])
+
+
+@triton.jit
+def _softmax_attend(q_buf, kv_ptrs, kv_len, kv_buf, stride_kn, QK_SCALE: tl.constexpr, BLOCK_M: tl.constexpr,
+                    BLOCK_N: tl.constexpr, HEAD_DIM: tl.constexpr, PIPE_STAGES: tl.constexpr,
+                    RESCALE_THRESHOLD: tl.constexpr):
+    """Compute the normalized softmax output of the q tile in `q_buf` over `kv_len` KV rows, and its base-2 LSE."""
+    state = SoftmaxState.create(BLOCK_M, HEAD_DIM)
+    n_full = kv_len // BLOCK_N
+    # One masked tail per branch: a single tail after the branch, as in `_silu_attend`, takes 2 more VGPRs.
+    if n_full >= PIPE_STAGES:
+        # The pipeline takes an odd block count; an extra block joins the masked tail.
+        n_pipe = n_full - (n_full - 3) % 2
+        state, q = _softmax_pipelined(state, q_buf, kv_ptrs, n_pipe, kv_buf, stride_kn, QK_SCALE, BLOCK_M, BLOCK_N,
+                                      RESCALE_THRESHOLD)
+        for start_n in tl.range(n_pipe * BLOCK_N, kv_len, BLOCK_N, num_stages=1):
+            state = _softmax_block_masked(state, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, QK_SCALE, BLOCK_N)
+    else:
+        q = tlx.local_load(tlx.local_view(q_buf, 0), token=tlx.async_load_wait_group(0))
+        for start_n in tl.range(0, kv_len, BLOCK_N, num_stages=1):
+            state = _softmax_block_masked(state, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, QK_SCALE, BLOCK_N)
+    mma: tl.constexpr = _mma()
+    l_recip = tlx.require_layout(1.0 / state.l_i, tlx.slice_layout(mma, 1))
+    return state.acc * l_recip[:, None], state.m_i + tl.math.log2(state.l_i)
+
+
+@triton.jit
+def _silu_attend(q_buf, kv_ptrs, kv_len, kv_buf, stride_kn, attn_scale, ALPHA: tl.constexpr, BLOCK_M: tl.constexpr,
+                 BLOCK_N: tl.constexpr, HEAD_DIM: tl.constexpr, PIPE_STAGES: tl.constexpr):
+    """Compute the scaled SiLU output of the q tile in `q_buf` over `kv_len` KV rows, and a zero LSE."""
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+    n_full = kv_len // BLOCK_N
+    if n_full >= PIPE_STAGES:
+        n_pipe = n_full - (n_full - 3) % 2
+        acc, q = _silu_pipelined(acc, q_buf, kv_ptrs, n_pipe, kv_buf, stride_kn, ALPHA, BLOCK_N)
+    else:
+        q = _silu_q(tlx.local_load(tlx.local_view(q_buf, 0), token=tlx.async_load_wait_group(0)), ALPHA)
+        n_pipe = 0
+    for start_n in tl.range(n_pipe * BLOCK_N, kv_len, BLOCK_N, num_stages=1):
+        acc = _silu_block_masked(acc, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, BLOCK_N)
+    return acc * tl.load(attn_scale).to(tl.float32), tl.zeros([BLOCK_M], dtype=tl.float32)
+
+
+@triton.jit
+def _store_tile(o_base, m_base, acc, lse, q_rows, stride_om, stride_mm, IS_SOFTMAX: tl.constexpr, BLOCK_M: tl.constexpr,
+                HEAD_DIM: tl.constexpr):
+    """Store the first `q_rows` rows of `acc` at `o_base` and, for softmax, of `lse` at `m_base`."""
+    local_m = _lanes(BLOCK_M)
+    row_ok = local_m < q_rows
+    offs_d = _lanes(HEAD_DIM)
+    # Register-local store layout (as stream-K's epilogue): no LDS staging, no staging addresses.
+    out_layout: tl.constexpr = tlx.layout(shape=((32, 2, 8), (8, 8)), stride=((128, 8, 4096), (1, 16)))
+    o_ptrs = o_base + (local_m[:, None] * stride_om + offs_d[None, :])
+    o_mask = row_ok[:, None] & (offs_d[None, :] < HEAD_DIM)
+    tl.store(tlx.require_layout(o_ptrs, out_layout), tlx.require_layout(acc.to(o_base.dtype.element_ty), out_layout),
+             mask=tlx.require_layout(o_mask, out_layout))
+    if IS_SOFTMAX:
+        tl.store(m_base + local_m * stride_mm, lse, mask=row_ok)
+
+
+@triton.jit
 def _hstu_cross_attn_fwd_shared_kv(
     Q,
     K,
@@ -376,60 +447,17 @@ def _hstu_cross_attn_fwd_shared_kv(
     kv_base = tlx.assume_uniform(tl.load(it + 2).to(tl.int64))
     kv_len = tlx.assume_uniform(tl.load(it + 3))
     off_h = tlx.assume_uniform(tl.load(it + 4))
-    off_h_kv = off_h // G
 
-    row_ok = local_m < q_rows
-    q_ptrs = Q + row0 * stride_qm + off_h * stride_qh + (local_m[:, None] * stride_qm + offs_d[None, :])
-    if q_rows == BLOCK_M:
-        tok_q = tlx.async_load(q_ptrs, tlx.local_view(q_buf, 0), cache_modifier=".cg")
-        tlx.async_load_commit_group([tok_q])
-    else:
-        tok_q = tlx.async_load(q_ptrs, tlx.local_view(q_buf, 0), mask=row_ok[:, None], other=0.0, cache_modifier=".cg")
-        tlx.async_load_commit_group([tok_q])
-    kv_ptrs = K + kv_base * stride_kn + off_h_kv * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :]
-    n_full = kv_len // BLOCK_N
+    _load_q_tile(Q + row0 * stride_qm + off_h * stride_qh, q_buf, q_rows, local_m, offs_d, stride_qm, BLOCK_M)
+    kv_ptrs = K + kv_base * stride_kn + (off_h // G) * stride_kh + offs_n[:, None] * stride_kn + offs_d[None, :]
     if IS_SOFTMAX:
-        state = SoftmaxState.create(BLOCK_M, HEAD_DIM)
-        if n_full >= PIPE_STAGES:
-            # The pipeline takes an odd block count; an extra block joins the masked tail.
-            n_pipe = n_full - (n_full - 3) % 2
-            state, q = _softmax_pipelined(state, q_buf, kv_ptrs, n_pipe, kv_buf, stride_kn, QK_SCALE, BLOCK_M, BLOCK_N,
-                                          RESCALE_THRESHOLD)
-            for start_n in tl.range(n_pipe * BLOCK_N, kv_len, BLOCK_N, num_stages=1):
-                state = _softmax_block_masked(state, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, QK_SCALE, BLOCK_N)
-        else:
-            q = tlx.local_load(tlx.local_view(q_buf, 0), token=tlx.async_load_wait_group(0))
-            for start_n in tl.range(0, kv_len, BLOCK_N, num_stages=1):
-                state = _softmax_block_masked(state, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, QK_SCALE, BLOCK_N)
-        mma: tl.constexpr = _mma()
-        l_recip = tlx.require_layout(1.0 / state.l_i, tlx.slice_layout(mma, 1))
-        acc = state.acc * l_recip[:, None]
-        lse = state.m_i + tl.math.log2(state.l_i)
+        acc, lse = _softmax_attend(q_buf, kv_ptrs, kv_len, kv_buf, stride_kn, QK_SCALE, BLOCK_M, BLOCK_N, HEAD_DIM,
+                                   PIPE_STAGES, RESCALE_THRESHOLD)
     else:
-        acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
-        if n_full >= PIPE_STAGES:
-            n_pipe = n_full - (n_full - 3) % 2
-            acc, q = _silu_pipelined(acc, q_buf, kv_ptrs, n_pipe, kv_buf, stride_kn, QK_SCALE, BLOCK_N)
-            n_done = n_pipe
-        else:
-            q = _silu_q(tlx.local_load(tlx.local_view(q_buf, 0), token=tlx.async_load_wait_group(0)), QK_SCALE)
-            n_done = 0
-        for start_n in tl.range(n_done * BLOCK_N, kv_len, BLOCK_N, num_stages=1):
-            acc = _silu_block_masked(acc, q, kv_ptrs, start_n, kv_len, kv_buf, stride_kn, BLOCK_N)
-        acc = acc * tl.load(attn_scale).to(tl.float32)
-        lse = tl.zeros([BLOCK_M], dtype=tl.float32)
-
-    local_m = _lanes(BLOCK_M)
-    row_ok = local_m < q_rows
-    offs_d = _lanes(HEAD_DIM)
-    # Register-local store layout (as stream-K's epilogue): no LDS staging, no staging addresses.
-    out_layout: tl.constexpr = tlx.layout(shape=((32, 2, 8), (8, 8)), stride=((128, 8, 4096), (1, 16)))
-    o_ptrs = Out + row0 * stride_om + off_h * stride_oh + (local_m[:, None] * stride_om + offs_d[None, :])
-    o_mask = row_ok[:, None] & (offs_d[None, :] < HEAD_DIM)
-    tl.store(tlx.require_layout(o_ptrs, out_layout), tlx.require_layout(acc.to(Out.dtype.element_ty), out_layout),
-             mask=tlx.require_layout(o_mask, out_layout))
-    if IS_SOFTMAX:
-        tl.store(M + row0 * stride_mm + off_h + local_m * stride_mm, lse, mask=row_ok)
+        acc, lse = _silu_attend(q_buf, kv_ptrs, kv_len, kv_buf, stride_kn, attn_scale, QK_SCALE, BLOCK_M, BLOCK_N,
+                                HEAD_DIM, PIPE_STAGES)
+    _store_tile(Out + row0 * stride_om + off_h * stride_oh, M + row0 * stride_mm + off_h, acc, lse, q_rows, stride_om,
+                stride_mm, IS_SOFTMAX, BLOCK_M, HEAD_DIM)
 
 
 # --- Order. --------------------------------------------------------------------------------------------------------
