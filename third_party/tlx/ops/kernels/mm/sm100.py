@@ -16,6 +16,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton.tools.tensor_descriptor import TensorDescriptor
 
+from ..._autotune import refining_autotune
 from ..._invariance import BitwiseInvarianceSpec, gemm_fixed_split_k
 from . import _sm100_core as _core
 from . import sm100_gemv as _gemv
@@ -437,7 +438,7 @@ def get_cuda_autotune_config():
         for num_ctas in [1, 2]
         for split_k in [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 19, 24]  # pruning selects one optimal SPLIT_K per tile group
         for interleave in [0, 1]
-        for g in [1, 2, 8, 64]
+        for g in [1, 2, 4, 8, 16, 64]
         for uwb in [False, True]
         if BN & (BN - 1) == 0 or not interleave
     ]
@@ -685,8 +686,10 @@ def preprocess_configs(configs, named_args, **kwargs):
             # N >> M: keep only large GROUP_SIZE_M to sweep N
             pruned_configs = [c for c in pruned_configs if c.kwargs["GROUP_SIZE_M"] >= 32]
         else:
-            # Balanced M ≈ N: keep moderate GROUP_SIZE_M for L2 locality
-            pruned_configs = [c for c in pruned_configs if c.kwargs["GROUP_SIZE_M"] == 8]
+            # Balanced M ≈ N: keep moderate GROUP_SIZE_M for L2 locality; which
+            # one wins depends on the shape (8192 x 2048 x 8354 prefers 4,
+            # 8192 x 4096 x 8354 prefers 16).
+            pruned_configs = [c for c in pruned_configs if c.kwargs["GROUP_SIZE_M"] in (4, 8, 16)]
 
     # Pareto-optimal filtering on (NUM_SMEM_BUFFERS, NUM_TMEM_BUFFERS,
     # NUM_MMA_GROUPS): these are independent resource dimensions where more
@@ -1462,12 +1465,13 @@ def _tuned_for_fixed(space, shape, fixed):
             # A reduced space may hold no fixed-schedule candidate; widen now
             # rather than handing an empty space to the autotuner.
             configs = widen_space()
-    return triton.autotune(
-        configs=configs,
+    return refining_autotune(
+        matmul_kernel_tma_ws_blackwell,
+        configs,
         key=["M", "N", "K"],
         prune_configs_by={"early_config_prune": _widen_on_empty(preprocess_configs, widen_space)},
         post_hook=reduce_post_hook,
-    )(matmul_kernel_tma_ws_blackwell)
+    )
 
 
 _tuned.cache_clear = _tuned_for_fixed.cache_clear
