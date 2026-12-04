@@ -6575,11 +6575,12 @@ def _async_amd_desc_load_kernel(
     output_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
+    CACHE: tl.constexpr = "",
 ):
     desc = tl.make_tensor_descriptor(x_ptr, [M, N], [N, 1], [M, N])
     buf = tlx.local_alloc((M, N), tl.float16, 1)
     buf0 = tlx.local_view(buf, 0)
-    tlx.async_amd_descriptor_load(desc, buf0, [0, 0])
+    tlx.async_amd_descriptor_load(desc, buf0, [0, 0], cache_modifier=CACHE)
     tlx.async_amd_descriptor_wait(pendings=0)
     x = tlx.local_load(buf0)
     tl.store(output_ptr + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], x)
@@ -6884,20 +6885,107 @@ def test_loop_carried_dot_layout_cleanup_compiles_gfx950(device):
     assert len(compiled.asm["amdgcn"]) > 0
 
 
-def test_async_amd_desc_load_compiles_gfx1250(device):
+@pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
+@pytest.mark.parametrize("batch,query_length,context,window,kv_heads", [
+    (128, 1, 64, 0, 2),
+    (1, 1, 8192, 0, 2),
+    (8, 1, 131072, 0, 2),
+    (64, 1, 8192, 0, 2),
+    (128, 1, 131072, 0, 2),
+    (1, 7, 8192, 0, 2),
+    (64, 8, 8192, 0, 2),
+    (8, 8, 131072, 0, 2),
+    (16, 7, 131072, 0, 2),
+    (1, 8, 131072, 2048, 2),
+    (64, 8, 8192, 2048, 2),
+    (33, 7, 131072, 2048, 16),
+    (32, 8, 131072, 0, 16),
+    (128, 1, 8192, 2048, 4),
+])
+def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_length, context, window, kv_heads):
+    from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode
+
+    # Record the real host dispatch, including its layouts, split plan and
+    # launch options. CPU storage keeps this test runnable without any GPU.
+    class PlanningTensor(torch.Tensor):
+
+        @property
+        def is_cuda(self):
+            return True
+
+    launches = []
+
+    class RecordLaunch:
+
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            return lambda *args, **options: launches.append((self.kernel, args, options))
+
+    monkeypatch.setattr(decode, "_partition", RecordLaunch(decode._partition))
+    monkeypatch.setattr(decode, "_reduce", RecordLaunch(decode._reduce))
+    make = lambda shape, dtype: torch.empty(shape, dtype=dtype, device="cpu").as_subclass(PlanningTensor)
+    query = make((batch * query_length, kv_heads * 8, 64), torch.bfloat16)
+    # One physical page may be referenced by multiple logical pages; values
+    # are irrelevant because the recorded launches are compiled, never run.
+    shape = (1, kv_heads, 8, 64, 8) if packed else (1, kv_heads, 64, 64)
+    key, value = (make(shape, torch.bfloat16) for _ in range(2))
+    lengths = make((batch, ), torch.int32)
+    table = make((batch, triton.cdiv(context, 64)), torch.int32)
+    decode.paged_attention_decode(query, key, value, lengths, table, 0.125, query_length, window, context, None, None)
+    assert launches and launches[0][0].__name__ == "_partition"
+    pointer_types = {torch.bfloat16: "*bf16", torch.float32: "*fp32", torch.int32: "*i32"}
+    for kernel, args, options in launches:
+        signature, constants = {}, {}
+        for index, (name, value) in enumerate(zip(kernel.arg_names, args)):
+            if index in kernel.constexprs or value is None:
+                signature[name] = "constexpr"
+                constants[name] = value
+            else:
+                signature[name] = pointer_types[value.dtype] if isinstance(value, torch.Tensor) else "i32"
+        compiled = triton_compile(ASTSource(kernel, signature, constants), target=GFX1250, options=options)
+        assert "s_endpgm" in compiled.asm["amdgcn"]
+        if kernel.__name__ == "_partition":
+            assert "v_wmma_" in compiled.asm["amdgcn"]
+            assert re.search(r"tensor_load_to_lds|tensor\.load\.to\.lds", compiled.asm["amdgcn"])
+            fused = "amdg.async_tdm_fused_copy_global_to_local" in compiled.asm["ttgir"]
+            assert fused == constants["RING"]
+            if fused:
+                assert "warp_used_hints = array<i32: 3, 12>" in compiled.asm["ttgir"]
+
+
+@pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])
+def test_async_amd_desc_load_compiles_gfx1250(device, cache):
     """async_amd_descriptor_load should produce TDM ops in TTGIR."""
     compiled = compile_for_gfx1250(
         _async_amd_desc_load_kernel,
         signature={"x_ptr": "*fp16", "output_ptr": "*fp16"},
-        constexprs={"M": 32, "N": 32},
+        constexprs={"M": 32, "N": 32, "CACHE": cache},
     )
     ttgir = compiled.asm["ttgir"]
     assert "async_tdm_copy_global_to_local" in ttgir
     assert "clamp_bounds" in ttgir
     assert "async_tdm_wait" in ttgir
     assert "local_load" in ttgir
+    if cache:
+        value = getattr(ir.CACHE_MODIFIER, cache[1:].upper()).value
+        assert f"cache = {value} : i32" in ttgir
+    else:
+        assert "cache =" not in ttgir
     assert "amdgcn" in compiled.asm
     assert len(compiled.asm["amdgcn"]) > 0
+    if cache == ".cs":
+        assert "th:TH_LOAD_NT" in compiled.asm["amdgcn"]
+
+
+def test_async_amd_desc_load_rejects_invalid_cache_gfx1250(device):
+    with pytest.raises(CompilationError, match=r"Cache modifier.*\.wb.*not supported"):
+        compile_for_gfx1250(
+            _async_amd_desc_load_kernel,
+            signature={"x_ptr": "*fp16", "output_ptr": "*fp16"},
+            constexprs={"M": 32, "N": 32, "CACHE": ".wb"},
+        )
 
 
 def test_async_amd_desc_load_fused_compiles_gfx1250(device):

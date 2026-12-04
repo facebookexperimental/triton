@@ -97,6 +97,14 @@ def _paged_decode_packed_fp8_accepts(d):
             and not d.get("OUT_GATE"))
 
 
+def _paged_decode_gfx1250_accepts(d):
+    if d.get("KV_FP8"):
+        return _paged_decode_packed_fp8_accepts(d)
+    return (d.get("HEAD_DIM") == 64 and d.get("PAGE_SIZE") == 64 and d.get("QLEN") in (1, 7, 8) and d.get("GROUP") == 8
+            and d.get("KV_LAYOUT", "HND") == "HND" and d.get("CAUSAL", True) and d.get("SPLITS") is None
+            and not d.get("OUT_GATE") and not d.get("BT_INT64"))
+
+
 _NORM_MODULES = {
     'sm100': ['layernorm', 'layernorm_add', 'rmsnorm', 'norm_fwd', 'norm_bwd', 'norm_backward_from_normalized'],
     '_softmax': ['softmax', 'softmax_fwd', 'softmax_bwd'], '_fp4': [
@@ -944,19 +952,19 @@ CATALOG: tuple[OpSpec, ...] = (
     OpSpec(
         op="paged_attention_decode",
         arch="gfx1250",
-        variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode",
+        variant="bf16_or_packed_fp8_wmma_tdm",
+        impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:paged_attention_decode",
         dtypes=_BF16,
         invariant_vocab=_VARLEN_DIMS,
-        accepts=_paged_decode_packed_fp8_accepts,
+        accepts=_paged_decode_gfx1250_accepts,
     ),
     OpSpec(
         op="paged_attention_decode_workspace",
         arch="gfx1250",
-        variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode_workspace",
+        variant="bf16_or_packed_fp8_wmma_tdm",
+        impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:paged_attention_decode_workspace",
         dtypes=_BF16,
-        accepts=_paged_decode_packed_fp8_accepts,
+        accepts=_paged_decode_gfx1250_accepts,
     ),
     OpSpec(
         op="paged_attention_decode",

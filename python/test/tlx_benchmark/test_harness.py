@@ -1032,6 +1032,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.router_gemm._shapes": {
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
+            "gfx1250": ("gfx1250_all", ),
         },
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
@@ -1142,6 +1143,7 @@ BENCH_MODULES = (
     "bench_moe_finalize",
     "bench_norm_residual_norm",
     "bench_norm",
+    "bench_paged_decode",
     "bench_paged_prefill",
     "bench_qk_norm_rope_kv_cache",
     "bench_router_gemm",

@@ -2525,8 +2525,28 @@ def _check_kv_descales(name, kv_fp8, k_descale, v_descale, device, kv_heads):
     return _check_descale(name, "v_descale", v_descale, kv_heads, device) or k_per_head
 
 
+def _normalize_paged_query_length(op, query_length):
+    import operator
+    import torch
+    # Query length determines launch geometry. Read tensor values only on the
+    # CPU: Tensor.__index__ on a GPU scalar synchronizes and breaks capture.
+    if isinstance(query_length, torch.Tensor) and query_length.device.type != "cpu":
+        raise InvalidInput(f"tlx.ops.{op} expects query_length as a host integer or CPU integer tensor")
+    try:
+        value = operator.index(query_length)
+    except (TypeError, ValueError, RuntimeError) as error:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length") from error
+    if isinstance(query_length, bool) or value < 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length")
+    return value
+
+
 def _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout):
     import torch
+    if not all(isinstance(t, torch.Tensor) for t in (query, key_cache, value_cache, context_lens, block_tables)):
+        raise InvalidInput("tlx.ops.paged_attention_decode expects tensor inputs")
+    if isinstance(query_length, bool) or not isinstance(query_length, int) or query_length < 1:
+        raise InvalidInput("tlx.ops.paged_attention_decode expects a positive int query_length")
     if query.ndim != 3 or key_cache.ndim != value_cache.ndim or key_cache.ndim not in (4, 5):
         raise InvalidInput("tlx.ops.paged_attention_decode expects (tokens, q_heads, head_dim) query and 4-D or "
                            f"packed 5-D K/V caches; got q={tuple(query.shape)}, k={tuple(key_cache.shape)}, "
@@ -2550,8 +2570,8 @@ def _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, q
             raise InvalidInput("tlx.ops.paged_attention_decode expects packed FP8 caches K (blocks, kv_heads, "
                                "head_dim / 16, page, 16) and V (blocks, kv_heads, page / 16, head_dim, 16), "
                                f"contiguous; got k={tuple(key_cache.shape)}, v={tuple(value_cache.shape)}")
-    if context_lens.dtype not in (torch.int32, torch.int64):
-        raise InvalidInput("tlx.ops.paged_attention_decode expects int32 or int64 context_lens")
+    if context_lens.ndim != 1 or context_lens.dtype not in (torch.int32, torch.int64):
+        raise InvalidInput("tlx.ops.paged_attention_decode expects 1-D int32 or int64 context_lens")
     if block_tables.dtype not in (torch.int32, torch.int64) or block_tables.ndim != 2 or block_tables.stride(1) != 1:
         raise InvalidInput("tlx.ops.paged_attention_decode expects 2-D int32 or int64 block_tables with contiguous "
                            "rows")
@@ -2611,6 +2631,28 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     ``paged_attention_decode_workspace``, to keep launches graph-capturable.
     ``num_splits`` overrides the automatic split count.
 
+    On gfx1250, BF16 decode supports GQA8, head_dim=64, page=64,
+    query_length in {1, 7, 8}, causal=True and kv_layout="HND", with int32
+    metadata. Inputs/output must be contiguous and caches 16-byte aligned.
+    The default max_context_len is block_tables.shape[1] * 64 (no device read).
+    Supply out and workspace to avoid allocations during graph capture/replay;
+    each concurrent stream/graph needs its own output and workspace storage.
+    These writable tensors must not share storage with inputs or each other.
+    Workspace may be reused across lengths/tables with the same tensor shapes,
+    query_length, sliding_window and max_context_len.
+    ``query_length`` must be a host integer or CPU integer tensor; GPU tensor
+    values are rejected without reading them, including during graph capture.
+    BF16 kernels read batch size from the launch grid and take table width and
+    physical cache size at runtime. Tile/layout choices and split policies
+    remain specialized. Warm each expected plan before graph capture;
+    changing only device lengths or page IDs reuses the compiled kernels.
+
+    Callers must ensure used page IDs are in range and device context_lens are
+    in [0, max_context_len]; metadata values are not checked on the host. On
+    gfx1250, BF16 zero-length sequences and query rows preceding key zero return
+    zero. Q and visible K/V must be finite, with finite FP32 dot products and
+    accumulations. Unused table entries and cache slots may be uninitialized.
+
     FP8: ``float8_e4m3fn`` K/V caches take float32 ``k_descale`` / ``v_descale``
     (K/V = stored value * descale), each one element (per tensor) or one per KV
     head. The query may then be BF16/FP16, or ``float8_e4m3fn`` with
@@ -2629,6 +2671,7 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     split-K reduce (the plan then has at least two splits; build the workspace with ``norm_gate=True``).
     """
     import torch
+    query_length = _normalize_paged_query_length("paged_attention_decode", query_length)
     group = _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout)
     name = "tlx.ops.paged_attention_decode"
     kv_heads = query.shape[1] // group
@@ -2813,13 +2856,22 @@ def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables
     """Reusable FP32 split-K workspace for ``paged_attention_decode`` with the same
     arguments (``norm_gate=True`` for calls with ``out_gate``), or None when the plan needs none."""
     import torch
+    if not all(isinstance(t, torch.Tensor) for t in (query, key_cache, value_cache, block_tables)):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects tensor inputs")
+    if query.ndim != 3 or key_cache.ndim != value_cache.ndim or key_cache.ndim not in (4, 5):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects a 3-D query and 4-D or packed 5-D K/V")
+    if kv_layout not in ("HND", "NHD"):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects kv_layout HND or NHD")
+    query_length = _normalize_paged_query_length("paged_attention_decode_workspace", query_length)
     _check_sliding_window("paged_attention_decode_workspace", sliding_window)
-    fn, spec = impl_for("paged_attention_decode_workspace", device=query.device)
     if key_cache.ndim == 5:
         num_kv_heads = key_cache.shape[1]
     else:
         num_kv_heads = key_cache.shape[2 if kv_layout == "NHD" else 1]
+    if num_kv_heads == 0 or query.shape[1] % num_kv_heads:
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects KV heads to divide query heads")
     group = query.shape[1] // num_kv_heads
+    fn, spec = impl_for("paged_attention_decode_workspace", device=query.device)
     check_inputs(
         spec, dtype=_decode_compute_dtype(query, None),
         **_paged_decode_dims(query, key_cache, kv_layout, query_length, group, block_tables, num_splits=num_splits,
