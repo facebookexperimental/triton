@@ -596,7 +596,8 @@ class language_knobs(base_knobs):
     fp32_default: env_opt_str = env_opt_str("TRITON_F32_DEFAULT")
     default_fp_fusion: env_bool = env_bool("TRITON_DEFAULT_FP_FUSION", True)
     force_disable_fp_fusion: env_bool = env_bool("TRITON_FORCE_DISABLE_FP_FUSION")
-    allow_fp_fusion: env_bool = env_bool("TRITON_ALLOW_FP_FUSION")
+    # FBTriton keeps upstream #12479's opt-in on by default; see .claude/rules/fp-fusion-fork-rules.md.
+    allow_fp_fusion: env_bool = env_bool("TRITON_ALLOW_FP_FUSION", True)
     strict_reduction_ordering: env_bool = env_bool("TRITON_STRICT_REDUCTION_ORDERING")
     allow_npot: env_bool = env_bool("TRITON_ALLOW_NPOT")
 
