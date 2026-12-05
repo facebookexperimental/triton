@@ -1,0 +1,290 @@
+name: Meta Triton MI300 Tests
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit used to build the wheel
+        required: true
+        type: string
+      plan:
+        description: Explicit test work selected by the CPU planner
+        required: true
+        type: string
+      wheel_url:
+        required: true
+        type: string
+      wheel_filename:
+        required: true
+        type: string
+      wheel_sha256:
+        required: true
+        type: string
+
+env:
+  # Scopes the issue titles. Off main it names the branch, as ci-issues.yml does.
+  GPU_WORKFLOW_NAME: Meta Triton MI300 Tests${{ github.ref_name != 'main' && format(' ({0})', github.ref_name) || '' }}
+  TORCHINDUCTOR_TLX_MODE: "off"
+  # Import test files by path, not by prepending their directories to
+  # sys.path, so same-named test modules in different directories do not
+  # collide (the perf suite failed with ImportError without it, #4001).
+  # Any test still running after 10 minutes dumps every thread's stack to the log.
+  PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600
+
+jobs:
+  mi300-tlx-test:
+    if: ${{ !cancelled() && github.repository_owner == 'facebookexperimental' && (fromJSON(inputs.plan).core.files[0] != null || fromJSON(inputs.plan).correctness.files[0] != null || fromJSON(inputs.plan).codegen.files[0] != null) }}
+    runs-on: linux-fb-triton-mi300-1
+    timeout-minutes: 240
+    env:
+      # A crashed xdist worker ends the session instead of being respawned: on
+      # MI300 the respawn hung the whole step until its 90-minute timeout.
+      # test_torchtlx_addmm_row_panel_tail is held out on MI300 until it is
+      # diagnosed: the first full run on a working MI300 hung the GPU right after
+      # it started, and the runner stayed down until AMD reset it.
+      PYTEST_ADDOPTS: >-
+        --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
+        --deselect python/test/unit/tlx_ops/test_addmm_gfx942.py::test_torchtlx_addmm_row_panel_tail
+    permissions:
+      contents: read
+      actions: read  # restore the torch cache saved by warm-torch-cache.yml
+    outputs:
+      failures: ${{ steps.parse.outputs.failures }}
+      recovery: ${{ steps.parse.outputs.recovery }}
+    steps:
+      - name: Confirm the wheel commit is this run's commit
+        # Check out github.sha, never a ref from inputs, so only the commit that
+        # triggered the run executes here, even in scheduled and dispatched runs
+        # that share the default branch's cache scope. gpu-tests.yml builds the
+        # wheel from github.sha; a mismatch means a caller changed and would test
+        # code other than the wheel's.
+        env:
+          WHEEL_COMMIT: ${{ inputs.ref }}
+        run: |
+          if [ "${WHEEL_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Wheel commit ${WHEEL_COMMIT} is not this run's commit ${GITHUB_SHA}."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up test environment
+        timeout-minutes: 30
+        uses: ./.github/actions/setup-test-env
+        with:
+          backend: rocm
+          arch: gfx942
+          # Check AMD GPU probes the GPU next, with a timeout, and reports a hung
+          # GPU as runner health; setup's own probe has none (a wedged GPU held
+          # it for the full 30 minutes on splinter-ctr-b44-01).
+          verify-gpu: "false"
+      - name: Check AMD GPU
+        id: gpu_health
+        # A runner whose GPU stopped responding fails here instead of hanging a later step.
+        timeout-minutes: 4
+        run: timeout 180 python -c 'import torch; torch.zeros(1, device="cuda"); torch.cuda.synchronize()'
+      - name: Install prebuilt Triton
+        uses: ./.github/actions/install-prebuilt-triton
+        with:
+          wheel-url: ${{ inputs.wheel_url }}
+          wheel-filename: ${{ inputs.wheel_filename }}
+          wheel-sha256: ${{ inputs.wheel_sha256 }}
+      - name: Check the wheel loads on this runner
+        id: wheel_loads
+        # The MI300 pool mixes OS images, and the wheel needs glibc >= 2.38 and
+        # GLIBCXX_3.4.32 (e.g. Ubuntu 24.04). Fail an older host here, reported
+        # as runner health, not as an ImportError in every test module.
+        run: |
+          python -c 'import triton._C.libtriton' && exit 0
+          echo "::error::$(hostname) cannot load the CI wheel (host glibc $(ldd --version | head -n 1 | awk '{print $NF}')); it needs glibc >= 2.38 and GLIBCXX_3.4.32, e.g. Ubuntu 24.04."
+          exit 1
+      - name: Run TLX core tests
+        id: run_core_tests
+        if: fromJSON(inputs.plan).core.files[0] != null
+        timeout-minutes: 90
+        uses: ./.github/actions/run-selected-tests
+        with:
+          suite: ${{ toJSON(fromJSON(inputs.plan).core) }}
+          workers: "12"
+          junit: /tmp/tlx-core.xml
+      - name: Run TLX tutorial correctness tests
+        id: run_correctness_tests
+        if: fromJSON(inputs.plan).correctness.files[0] != null
+        timeout-minutes: 30
+        uses: ./.github/actions/run-selected-tests
+        with:
+          suite: ${{ toJSON(fromJSON(inputs.plan).correctness) }}
+          workers: "12"
+          junit: /tmp/tlx-correctness.xml
+      - name: Runner state on failure
+        # A crashed or hung GPU test leaves little in pytest's output. Snapshot
+        # the GPUs, host memory, and the surviving test processes (wchan shows
+        # where each one is blocked) before job cleanup kills them.
+        if: failure()
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          set +e
+          free -g
+          for smi in rocm-smi /opt/rocm/bin/rocm-smi; do
+            command -v "${smi}" >/dev/null && { timeout 30 "${smi}" --showuse --showmemuse --showpids 2>&1 | head -n 40; break; }
+          done
+          ps -eo pid,etimes,rss,stat,wchan:32,args --sort=-rss | grep -E '[p]ytest|[p]ython' | cut -c 1-200 | head -n 30
+          if dmesg -T > /tmp/dmesg.txt 2>&1; then
+            grep -iE 'amdgpu|kfd|oom|killed process|segfault|fault' /tmp/dmesg.txt | tail -n 40
+          else
+            echo "dmesg is not readable on this runner"
+          fi
+          exit 0
+      - name: Parse test failures (TLX)
+        id: parse
+        if: always()
+        uses: ./.github/actions/parse-test-failures
+        with:
+          workflow: ${{ env.GPU_WORKFLOW_NAME }}
+          job: mi300-tlx-test
+          completed-junit: ${{ (steps.run_core_tests.outcome == 'success' || steps.run_core_tests.outcome == 'failure') && '/tmp/tlx-core.xml' || '' }} ${{ (steps.run_correctness_tests.outcome == 'success' || steps.run_correctness_tests.outcome == 'failure') && '/tmp/tlx-correctness.xml' || '' }}
+          failed: ${{ job.status != 'success' }}
+          bucket: mi300-tlx-job-failed
+          junit: ${{ fromJSON(inputs.plan).core.files[0] != null && '/tmp/tlx-core.xml' || '' }} ${{ fromJSON(inputs.plan).correctness.files[0] != null && '/tmp/tlx-correctness.xml' || '' }}
+          budget: /tmp/tlx-core.xml=90 /tmp/tlx-correctness.xml=30
+          gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' || steps.wheel_loads.outcome == 'failure' }}
+
+  mi300-gluon-test:
+    if: ${{ !cancelled() && github.repository_owner == 'facebookexperimental' && (fromJSON(inputs.plan).gluon.files[0] != null) }}
+    runs-on: linux-fb-triton-mi300-1
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read  # restore the torch cache saved by warm-torch-cache.yml
+    outputs:
+      failures: ${{ steps.parse.outputs.failures }}
+      recovery: ${{ steps.parse.outputs.recovery }}
+    steps:
+      - name: Confirm the wheel commit is this run's commit
+        # Check out github.sha, never a ref from inputs, so only the commit that
+        # triggered the run executes here, even in scheduled and dispatched runs
+        # that share the default branch's cache scope. gpu-tests.yml builds the
+        # wheel from github.sha; a mismatch means a caller changed and would test
+        # code other than the wheel's.
+        env:
+          WHEEL_COMMIT: ${{ inputs.ref }}
+        run: |
+          if [ "${WHEEL_COMMIT}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Wheel commit ${WHEEL_COMMIT} is not this run's commit ${GITHUB_SHA}."
+            exit 1
+          fi
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up test environment
+        timeout-minutes: 30
+        uses: ./.github/actions/setup-test-env
+        with:
+          backend: rocm
+          arch: gfx942
+          # Check AMD GPU probes the GPU next, with a timeout, and reports a hung
+          # GPU as runner health; setup's own probe has none (a wedged GPU held
+          # it for the full 30 minutes on splinter-ctr-b44-01).
+          verify-gpu: "false"
+          packages: numpy pytest expecttest
+      - name: Check AMD GPU
+        id: gpu_health
+        # A runner whose GPU stopped responding fails here instead of hanging a later step.
+        timeout-minutes: 4
+        run: timeout 180 python -c 'import torch; torch.zeros(1, device="cuda"); torch.cuda.synchronize()'
+      - name: Install prebuilt Triton
+        uses: ./.github/actions/install-prebuilt-triton
+        with:
+          wheel-url: ${{ inputs.wheel_url }}
+          wheel-filename: ${{ inputs.wheel_filename }}
+          wheel-sha256: ${{ inputs.wheel_sha256 }}
+      - name: Check the wheel loads on this runner
+        id: wheel_loads
+        # The MI300 pool mixes OS images, and the wheel needs glibc >= 2.38 and
+        # GLIBCXX_3.4.32 (e.g. Ubuntu 24.04). Fail an older host here, reported
+        # as runner health, not as an ImportError in every test module.
+        run: |
+          python -c 'import triton._C.libtriton' && exit 0
+          echo "::error::$(hostname) cannot load the CI wheel (host glibc $(ldd --version | head -n 1 | awk '{print $NF}')); it needs glibc >= 2.38 and GLIBCXX_3.4.32, e.g. Ubuntu 24.04."
+          exit 1
+      - name: Run Gluon tests (python/test/gluon)
+        id: run_gluon
+        if: fromJSON(inputs.plan).gluon.files[0] != null
+        timeout-minutes: 50
+        uses: ./.github/actions/run-selected-tests
+        with:
+          suite: ${{ toJSON(fromJSON(inputs.plan).gluon) }}
+          workers: "1"
+          junit: /tmp/gluon.xml
+      - name: Runner state on failure
+        # A crashed or hung GPU test leaves little in pytest's output. Snapshot
+        # the GPUs, host memory, and the surviving test processes (wchan shows
+        # where each one is blocked) before job cleanup kills them.
+        if: failure()
+        timeout-minutes: 3
+        continue-on-error: true
+        run: |
+          set +e
+          free -g
+          for smi in rocm-smi /opt/rocm/bin/rocm-smi; do
+            command -v "${smi}" >/dev/null && { timeout 30 "${smi}" --showuse --showmemuse --showpids 2>&1 | head -n 40; break; }
+          done
+          ps -eo pid,etimes,rss,stat,wchan:32,args --sort=-rss | grep -E '[p]ytest|[p]ython' | cut -c 1-200 | head -n 30
+          if dmesg -T > /tmp/dmesg.txt 2>&1; then
+            grep -iE 'amdgpu|kfd|oom|killed process|segfault|fault' /tmp/dmesg.txt | tail -n 40
+          else
+            echo "dmesg is not readable on this runner"
+          fi
+          exit 0
+      - name: Parse test failures (Gluon)
+        id: parse
+        if: always()
+        uses: ./.github/actions/parse-test-failures
+        with:
+          workflow: ${{ env.GPU_WORKFLOW_NAME }}
+          job: mi300-gluon-test
+          completed-junit: ${{ (steps.run_gluon.outcome == 'success' || steps.run_gluon.outcome == 'failure') && '/tmp/gluon.xml' || '' }}
+          failed: ${{ job.status != 'success' }}
+          bucket: mi300-gluon-job-failed
+          junit: /tmp/gluon.xml
+          budget: /tmp/gluon.xml=50
+          gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' || steps.wheel_loads.outcome == 'failure' }}
+
+  # File and close failure issues; ci-issues.yml decides which runs file.
+  issues-mi300-tlx:
+    needs: mi300-tlx-test
+    if: always()
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    uses: ./.github/workflows/ci-issues.yml
+    with:
+      workflow: Meta Triton MI300 Tests
+      job: mi300-tlx-test
+      result: ${{ needs.mi300-tlx-test.result }}
+      failures: ${{ needs.mi300-tlx-test.outputs.failures }}
+      recovery: ${{ needs.mi300-tlx-test.outputs.recovery }}
+      sha: ${{ inputs.ref }}
+      platform: mi300
+
+  issues-mi300-gluon:
+    needs: mi300-gluon-test
+    if: always()
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    uses: ./.github/workflows/ci-issues.yml
+    with:
+      workflow: Meta Triton MI300 Tests
+      job: mi300-gluon-test
+      result: ${{ needs.mi300-gluon-test.result }}
+      failures: ${{ needs.mi300-gluon-test.outputs.failures }}
+      recovery: ${{ needs.mi300-gluon-test.outputs.recovery }}
+      sha: ${{ inputs.ref }}
+      platform: mi300
