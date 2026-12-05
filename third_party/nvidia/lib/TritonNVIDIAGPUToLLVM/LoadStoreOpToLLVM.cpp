@@ -1651,36 +1651,15 @@ struct AsyncTMAPrefetchOpConversion
     // Only one thread per warp issues the prefetch.
     pred = b.and_(pred, LLVM::NVIDIA::createElectPredicate(loc, rewriter));
 
-    auto voidTy = void_ty(op->getContext());
-    ::mlir::triton::PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *> operands = {
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l")};
-
-    std::string inst = "@$0 cp.async.bulk.prefetch.tensor." +
-                       std::to_string(rank) + "d.L2.global";
-    if (l2PolicyReg)
-      inst += ".L2::cache_hint";
-    inst += " [$1, {";
-
-    int operandIdx = 2;
-    for (int i = 0; i < rank; i++) {
-      Value coord = adaptor.getCoord()[rank - i - 1];
-      operands.push_back(ptxBuilder.newOperand(coord, "r"));
-      inst += "$" + std::to_string(operandIdx++);
-      if (i != rank - 1)
-        inst += ", ";
-    }
-    inst += "}]";
-    if (l2PolicyReg) {
-      operands.push_back(ptxBuilder.newOperand(l2PolicyReg, "l"));
-      inst += ", $" + std::to_string(operandIdx++);
-    }
-    inst += ";";
-
-    auto &prefetch = *ptxBuilder.create<>(inst);
-    prefetch(operands, /*onlyAttachMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    SmallVector<Value> coords(llvm::reverse(adaptor.getCoord()));
+    emitPredicated(rewriter, loc, pred, {}, [&] {
+      NVVM::CpAsyncBulkTensorPrefetchOp::create(
+          rewriter, loc, adaptor.getDesc(), coords, /*im2colOffsets=*/{},
+          NVVM::TMALoadModeAttr::get(rewriter.getContext(),
+                                     NVVM::TMALoadMode::TILE),
+          l2PolicyReg);
+      return SmallVector<Value>{};
+    });
 
     rewriter.eraseOp(op);
     return success();
@@ -1712,25 +1691,19 @@ struct PrefetchOpConversion
     if (llMask)
       maskElems = unpackLLElements(loc, llMask, rewriter);
 
-    auto cache = op.getCache();
-    std::string cacheLevel = (cache == triton::CacheModifier::CA) ? "L1" : "L2";
+    auto cacheLevel = NVVM::PrefetchCacheLevelAttr::get(
+        rewriter.getContext(), op.getCache() == triton::CacheModifier::CA
+                                   ? NVVM::PrefetchCacheLevel::L1
+                                   : NVVM::PrefetchCacheLevel::L2);
 
     for (size_t i = 0; i < ptrElems.size(); ++i) {
-      ::mlir::triton::PTXBuilder ptxBuilder;
-      std::string inst = "@$0 prefetch.global." + cacheLevel + " [$1];";
-
-      Value mask;
-      if (!maskElems.empty()) {
-        mask = maskElems[i];
-      } else {
-        mask = b.int_val(1, 1);
-      }
-
-      auto &prefetch = *ptxBuilder.create<>(inst);
-      prefetch({ptxBuilder.newOperand(mask, "b"),
-                ptxBuilder.newOperand(ptrElems[i], "l")},
-               /*onlyAttachMLIRArgs=*/true);
-      ptxBuilder.launch(rewriter, loc, voidTy);
+      Value mask = maskElems.empty() ? Value() : maskElems[i];
+      emitPredicated(rewriter, loc, mask, {}, [&] {
+        NVVM::PrefetchOp::create(rewriter, loc, cacheLevel,
+                                 /*evictPriority=*/nullptr, ptrElems[i],
+                                 /*predicate=*/Value(), /*tensormap=*/nullptr);
+        return SmallVector<Value>{};
+      });
     }
 
     rewriter.eraseOp(op);
