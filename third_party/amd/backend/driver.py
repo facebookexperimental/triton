@@ -386,7 +386,12 @@ class HIPDriver(GPUDriver):
 
         # It's the same as the Nvidia backend.
         cache_size = 256 * 1024 * 1024
-        return torch.empty(int(cache_size // 4), dtype=torch.int, device='cuda')
+        # Zeroed so the read flush never reads uninitialized memory; one flush here
+        # compiles the kernel outside do_bench's runtime estimate and any graph capture.
+        cache = torch.zeros(int(cache_size // 4), dtype=torch.int, device='cuda')
+        self.clear_cache(cache)
+        return cache
 
     def clear_cache(self, cache):
-        cache.zero_()
+        from triton.testing import _flush_l2
+        _flush_l2(cache)
