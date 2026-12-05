@@ -50,13 +50,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func private @fp32_to_fp8_stochastic_rounding(%arg0: tensor<128xf32, #blocked>,
                                            %rbits: tensor<128xi32, #blocked>) -> (tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>) {
     // Test stochastic rounding with rbits parameter on Blackwell
-    // CHECK: cvt.rs.satfinite.e5m2x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E5M2)
     %0 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E5M2, #blocked>
-    // CHECK: cvt.rs.satfinite.e4m3x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E4M3FN)
     %1 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E4M3FN, #blocked>
-    // CHECK: cvt.rs.satfinite.bf16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.bf16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xbf16>
     %2 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xbf16, #blocked>
-    // CHECK: cvt.rs.satfinite.f16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.f16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xf16>
     %3 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf16, #blocked>
     tt.return %0, %1, %2, %3 : tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>
   }
