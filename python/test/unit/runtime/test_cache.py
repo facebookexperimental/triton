@@ -495,7 +495,7 @@ def test_annotation(device):
 
     x = torch.empty(1, dtype=torch.int32, device=device)
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     kernel[(1, )](x, 1)
     kernel[(1, )](x, 8)
     kernel[(1, )](x, 16)
@@ -523,7 +523,7 @@ def test_kernel_default_arg(device):
     kernel[(1, )](x)
     assert x == torch.ones_like(x)
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     assert len(kernel.device_caches[device][0]) == 1
 
 
@@ -781,7 +781,7 @@ def test_jit_warmup_cache(device) -> None:
         torch.randn(32, dtype=torch.float32, device=device),
         32,
     ]
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     assert len(kernel_add.device_caches[device][0]) == 0
     kernel_add.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
     assert len(kernel_add.device_caches[device][0]) == 1
@@ -797,7 +797,7 @@ def test_jit_debug(device) -> None:
     def kernel(tmp):
         tl.device_assert(tl.load(tmp) == 1, "tmp == 1")
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     tmp = torch.tensor([1], dtype=torch.int32, device=device)
     assert len(kernel.device_caches[device][0]) == 0
     kernel[(1, )](tmp, debug=False)
@@ -820,7 +820,7 @@ def test_jit_noinline(device) -> None:
     def kernel_add_device(a, b, o, N: tl.constexpr):
         add_fn(a, b, o, N)
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     assert len(kernel_add_device.device_caches[device][0]) == 0
     kernel_add_device.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
     assert len(kernel_add_device.device_caches[device][0]) == 1
@@ -989,7 +989,7 @@ def test_preload(device, fresh_triton_cache) -> None:
         tl.device_assert(idx < 32, "idx < 32")
         tl.store(o + idx, tl.load(a + idx) - tl.load(b + idx))
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
 
     # get the serialized specialization data
     specialization_data = None
@@ -1052,7 +1052,7 @@ def tuple_call_kernel(out_ptr, offsets: tl.constexpr):
 
 
 def test_preload_constexpr_tuple_arg(device, fresh_triton_cache, fresh_knobs) -> None:
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     offsets = ((2, 3), (5, ))
     specialization_data = None
 
@@ -1121,7 +1121,8 @@ def test_hooks(device, fresh_triton_cache) -> None:
     kernel_add.warmup(torch.float32, torch.float32, torch.float32, 32, tl.float32, grid=(1, ))
     assert specialization_data is not None and specialization_data_compiled == specialization_data
     assert is_warmup is True
-    assert key in kernel_add.device_caches[getattr(torch, device).current_device()][0]
+    assert key in kernel_add.device_caches[triton.runtime.jit.get_device_key(
+        triton.runtime.driver.active.get_current_device(), is_cpu())][0]
     assert name == "test_hooks.<locals>.kernel_add"
 
 
@@ -1170,7 +1171,7 @@ def test_within_2gb(device, fresh_triton_cache) -> None:
             launch = kernel_add_with_c_cache[(1, 0)]
             launch(torch.empty(2**31 - 1, dtype=torch.int8, device=device))
             assert kernel_add_with_c_cache.c_cache is True
-            device_id = getattr(torch, device).current_device()
+            device_id = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
             kernel_cache = kernel_add_with_c_cache.device_caches[device_id][0]
             assert len(kernel_cache) == 1
 
@@ -1207,7 +1208,7 @@ def test_function_arguments(device):
     kernel[(1, )](y[3], func4, (3, 4))
     kernel[(1, )](y[4], func1, tuple())
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
     assert len(kernel.device_caches[device][0]) == 4
     assert y.tolist() == [1, 2, 3, 7, 1]
 
@@ -1262,7 +1263,7 @@ def test_async_compile_mock(device, fresh_triton_cache):
         kernel.warmup(b, 0, grid=(1, ))
         kernel.warmup(b, 1, grid=(1, ))
 
-        device = getattr(torch, device).current_device()
+        device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
 
         # Nothing has actually compiled yet
         assert len(kernel.device_caches[device][0]) == 4
@@ -1299,7 +1300,7 @@ def test_async_compile(device, fresh_triton_cache):
         kernel.warmup(b, 0, grid=(1, ))
         kernel.warmup(b, 1, grid=(1, ))
 
-        device = getattr(torch, device).current_device()
+        device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
         assert len(kernel.device_caches[device][0]) == 4
 
         kernel[(1, )](b, 1)
@@ -1327,7 +1328,7 @@ def test_async_compile_error(fresh_triton_cache):
         assert triton.runtime._async_compile.active_mode.get() is not None
         fn.warmup(1, grid=(1, ))
 
-        assert len(fn.device_caches[0][0]) == 1
+        assert len(fn.device_caches[triton.runtime.jit.get_device_key(0, is_cpu())][0]) == 1
         # Resolving the queued kernel reports the compilation failure. The
         # mode must not resolve the failed FutureKernel again on exit.
         with pytest.raises(triton.compiler.errors.CompileTimeAssertionFailure):
@@ -1338,7 +1339,7 @@ def test_async_compile_error(fresh_triton_cache):
     assert triton.runtime._async_compile.active_mode.get() is None
     # A failed Future would otherwise retain its exception traceback and the
     # compiler objects reachable through it.
-    assert len(fn.device_caches[0][0]) == 0
+    assert len(fn.device_caches[triton.runtime.jit.get_device_key(0, is_cpu())][0]) == 0
 
 
 def test_higher_order_kernel(device, fresh_triton_cache, capsys):
@@ -1494,7 +1495,7 @@ def test_preload_higher_order_kernels(device, fresh_triton_cache) -> None:
         val = FUNC()
         tl.store(out_ptr, val)
 
-    device = getattr(torch, device).current_device()
+    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
 
     # get the serialized specialization data
     specialization_data = None
