@@ -33,7 +33,7 @@ accumulates tens of GB of autotune workspaces; at "heuristic" the same call is
 under a second. Pass `space="heuristic"` explicitly for a fast first call. The
 gfx950 implementation currently provides only `"heuristic"`.
 
-Ops with no heuristic yet -- flash_attn on sm90/sm100/gfx950, flash_attn_mxfp8, hstu_attn,
+Ops with no heuristic yet -- flash_attn on sm90/sm100/gfx950 (sm80 has one), flash_attn_mxfp8, hstu_attn,
 kimi_delta_attention -- still default to "full". Their remaining space is "smoke", which selects for
 lowering-path coverage rather than speed, so defaulting to it would quietly
 ship a bad config. Each needs its own `heuristic_config` before it can offer a
@@ -1855,7 +1855,9 @@ def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
     """Fused BHSD attention with architecture-specific dtype and shape support.
 
     gfx1250 supports noncausal D128 FP16/BF16 inference, including cross attention.
-    Its default space is "heuristic"; "smoke" selects the same configuration.
+    sm80 supports D64/D128 FP16/BF16 inference, causal or not; noncausal calls may
+    use a KV length different from the query length.
+    On both, the default space is "heuristic"; "smoke" selects the same configuration.
     sm90, sm100, and gfx950 support backward and retain the "full" default.
     `sm_scale` defaults to `HEAD_DIM ** -0.5`.
     """
