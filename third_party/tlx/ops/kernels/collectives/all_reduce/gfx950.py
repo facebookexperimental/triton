@@ -23,12 +23,12 @@ with cached memory a peer's flag can stay invisible for milliseconds.
 
 from __future__ import annotations
 
-import ctypes
-
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
+
+from .._hip_ipc import HipIpcWorkspace, _check, _hip
 
 PROGRAMS = 128
 MAX_PROGRAMS = 256
@@ -56,8 +56,6 @@ GATHER_PROGRAMS = 64
 TIMEOUT_S = 30.0
 NO_TIMEOUT_SPINS = 1 << 22
 TICKS_PER_SECOND = 100_000_000  # s_memrealtime
-_HIP_DEVICE_MALLOC_UNCACHED = 3
-_HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1
 
 
 def pick_all_reduce(numel: int, world: int) -> str:
@@ -299,14 +297,6 @@ def barrier_first_launch(kernel, args, grid, meta, group):
     _first_launches.add(key)
 
 
-def _hip():
-    with open("/proc/self/maps") as maps:
-        path = next((line.split()[-1] for line in maps if "libamdhip64.so" in line), None)
-    if path is None:
-        raise RuntimeError("tlx.ops all_reduce needs the HIP runtime loaded")
-    return ctypes.CDLL(path)
-
-
 def _device_bytes(ptr, nbytes, device):
     """A uint8 tensor over nbytes of device memory at ptr that the caller owns."""
 
@@ -316,16 +306,7 @@ def _device_bytes(ptr, nbytes, device):
     return torch.as_tensor(_Raw(), device=device)
 
 
-class _IpcHandle(ctypes.Structure):
-    _fields_ = [("reserved", ctypes.c_byte * 64)]
-
-
-def _check(status, what):
-    if status != 0:
-        raise RuntimeError(f"tlx.ops all_reduce: {what} failed with HIP error {status}")
-
-
-class Workspace:
+class Workspace(HipIpcWorkspace):
     """Peer-mapped buffers for one process group: a symmetric BF16 input of ``max_numel`` elements that callers
     write the local partial into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
     ``moe_mxfp4_mids_all_gather`` (``2 * world * gather_bytes`` bytes), and an error word (``err``, int32) in uncached
@@ -351,9 +332,7 @@ class Workspace:
         self.max_numel = max_numel
         self.gather_bytes = (gather_bytes + 255) // 256 * 256
         self.device = torch.device("cuda", torch.cuda.current_device())
-        self._hip = _hip()
-        self._owned, self._opened = [], []
-        self._closed = False
+        super().__init__(self.device, self.rank, hip=_hip())
         local = error = None
         try:
             self._input = symm_mem.empty(max_numel, dtype=torch.bfloat16, device=self.device)
@@ -406,39 +385,6 @@ class Workspace:
             raise RuntimeError(f"tlx.ops all_reduce_workspace: setup failed on rank(s) {failed}")
         return gathered
 
-    def _uncached_alloc(self, nbytes):
-        hip = self._hip
-        ptr = ctypes.c_void_p()
-        _check(
-            hip.hipExtMallocWithFlags(ctypes.byref(ptr), ctypes.c_size_t(nbytes),
-                                      ctypes.c_uint(_HIP_DEVICE_MALLOC_UNCACHED)), "hipExtMallocWithFlags")
-        self._owned.append(ptr.value)
-        _check(hip.hipMemset(ptr, 0, ctypes.c_size_t(nbytes)), "hipMemset")
-        return ptr.value
-
-    def _uncached_local(self, nbytes):
-        return torch.tensor([self._uncached_alloc(nbytes)], device=self.device, dtype=torch.int64)
-
-    def _ipc_handle(self, ptr):
-        handle = _IpcHandle()
-        _check(self._hip.hipIpcGetMemHandle(ctypes.byref(handle), ctypes.c_void_p(ptr)), "hipIpcGetMemHandle")
-        return bytes(handle)
-
-    def _open_peers(self, ptr, handles):
-        ptrs = []
-        for peer, raw in enumerate(handles):
-            if peer == self.rank:
-                ptrs.append(ptr)
-                continue
-            mapped = ctypes.c_void_p()
-            _check(
-                self._hip.hipIpcOpenMemHandle(ctypes.byref(mapped), _IpcHandle.from_buffer_copy(raw),
-                                              ctypes.c_uint(_HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)),
-                "hipIpcOpenMemHandle")
-            self._opened.append(mapped.value)
-            ptrs.append(mapped.value)
-        return torch.tensor(ptrs, device=self.device, dtype=torch.int64)
-
     @property
     def closed(self) -> bool:
         return self._closed
@@ -483,15 +429,6 @@ class Workspace:
         torch.cuda.synchronize(self.device)
         dist.barrier(self.group)
         self._free()
-
-    def _free(self):
-        torch.cuda.synchronize(self.device)
-        for ptr in self._opened:
-            self._hip.hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
-        for ptr in self._owned:
-            self._hip.hipFree(ctypes.c_void_p(ptr))
-        self._opened, self._owned = [], []
-        self._closed = True
 
 
 def all_reduce(x, workspace, out):
