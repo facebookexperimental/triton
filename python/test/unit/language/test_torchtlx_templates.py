@@ -6102,10 +6102,12 @@ class TestTargetDetection(TestCase):
             Gfx942,
             Gfx950,
             Gfx1250,
+            Sm80,
             Sm90,
             Sm100,
         )
 
+        self.assertTrue(issubclass(Sm90, Sm80))
         self.assertTrue(issubclass(Sm100, Sm90))
         self.assertTrue(issubclass(Gfx950, Gfx942))
         # gfx1250 is a separate lineage, so it cannot inherit CDNA4's facts.
@@ -6118,7 +6120,7 @@ class TestTargetDetection(TestCase):
         from triton.language.extra.tlx.hw.resources import has_tmem
 
         self.assertTrue(has_tmem(Sm100))
-        for spec in (Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
+        for spec in (Sm80, Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
             self.assertFalse(has_tmem(spec), spec.__name__)
             with self.assertRaises(AttributeError):
                 spec.tmem_columns()
