@@ -584,6 +584,19 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        # The per_token=True mode of the public rmsnorm_nvfp4_quantize: its own numerics contract (per-row scale,
+        # linear E4M3 scales, rcp.approx), inputs and outputs, so its own entry; it has no public function of its own.
+        op="rmsnorm_nvfp4_quantize_per_token",
+        arch="sm100",
+        variant="row_per_cta",
+        impl="triton.tlx.ops.kernels.norm._fp4_per_token:rmsnorm_nvfp4_quantize_per_token",
+        dtypes=_BF16,
+        # A CTA of H / 16 threads holds a row (8 warps at H = 4096); x, weight and fp4 move as 32-bit words.
+        accepts=lambda d: d["H"] == 4096 and all(ptr % 4 == 0 for ptr in d["base_ptrs"]),
+        requires=frozenset(),
+        supports_backward=False,
+    ),
+    OpSpec(
         op="router_gemm",
         arch="gfx950",
         variant="bf16x3_split_k",
