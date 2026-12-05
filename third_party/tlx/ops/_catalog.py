@@ -526,6 +526,17 @@ CATALOG: tuple[OpSpec, ...] = (
         supports_backward=True,
     ),
     OpSpec(
+        op="moe_nvfp4",
+        arch="sm100",
+        variant="persistent_claims",
+        impl="triton.tlx.ops.kernels.moe_nvfp4.sm100:moe_nvfp4",
+        # Packed NVFP4 activations.
+        dtypes=frozenset({"uint8"}),
+        # One routing program over all slots; 512-wide K steps in both GEMMs.
+        accepts=lambda d: 0 < d["slots"] <= 2048 and min(d["K"], d["I"]) > 0 and d["K"] % 512 == d["I"] % 512 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="moe_routing",
         arch="gfx950",
         variant="wave_rows",

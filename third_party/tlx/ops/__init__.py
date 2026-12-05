@@ -132,7 +132,7 @@ __all__ = [
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill"
+    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -885,6 +885,144 @@ def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=
     with torch.cuda.device(x.device):
         return fn(x, topk_weights, topk_ids, w13, w2, expert_start, post_norm_weight, post_norm_eps, post_norm_gain,
                   out)
+
+
+def moe_nvfp4(*, topk_ids, hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights,
+              gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar, num_experts,
+              top_k, intermediate_size, local_expert_offset, local_num_experts, per_token_scale=None, routing_bias=None,
+              gemm1_bias=None, gemm1_alpha=None, gemm1_beta=None, gemm1_clamp_limit=None, gemm2_bias=None, n_group=None,
+              topk_group=None, routed_scaling_factor=None, routing_method_type=0, do_finalize=True, enable_pdl=None,
+              activation_type=3, output=None, tune_max_num_tokens=8192, space=None):
+    """The routed NVFP4 MoE of FlashInfer's ``trtllm_fp4_block_scale_routed_moe`` (TensorRT-LLM's FP4 block-scale MoE
+    with pre-computed routing) for its decode configuration with per-token activation scales: SwiGLU, no biases,
+    ``do_finalize=False``. Forward only.
+
+    The keyword arguments have FlashInfer 0.7.4's names, meaning and dtypes, so a FlashInfer call with these options
+    can be redirected here unchanged:
+
+    - ``hidden_states`` uint8 ``(T, K/2)``: the caller's NVFP4 activations, two E2M1 codes per byte;
+      ``hidden_states_scale`` float8_e4m3fn ``(T, K/16)`` (or flat ``(T * K/16,)``), linear layout;
+      ``per_token_scale`` float32 ``(T,)``, each row's dequantization scale (required).
+    - ``topk_ids`` int32 ``(T, top_k)`` in FlashInfer's packed format, ``(expert_id << 16) | weight`` with a BF16
+      weight in the low 16 bits; ids are global, and slots whose id falls outside ``[local_expert_offset,
+      local_expert_offset + local_num_experts)`` belong to other expert-parallel ranks.
+    - ``gemm1_weights`` uint8 ``(E, 2 * intermediate_size, K/2)``, ``gemm1_weights_scale`` float8_e4m3fn
+      ``(E, 2 * intermediate_size, K/16)``, ``gemm2_weights`` uint8 ``(E, K, intermediate_size/2)``,
+      ``gemm2_weights_scale`` float8_e4m3fn ``(E, K, intermediate_size/16)``, with ``E = local_num_experts``, in the
+      layout FlashInfer's TensorRT-LLM MoE reads (``[w3, w1]`` rows with gate and up rows interleaved and shuffled in
+      32-row blocks, scales 128x4-interleaved), read in place.
+    - ``output1_scale_gate_scalar``, ``output1_scale_scalar`` and ``output2_scale_scalar`` float32 ``(E,)``: the
+      per-expert scales of the gate and up GEMM outputs and of the down GEMM output.
+    - ``num_experts`` (all ranks), ``top_k``, ``intermediate_size``, ``local_expert_offset`` and
+      ``local_num_experts`` as in FlashInfer; ``enable_pdl`` (default: on) launches the kernels with programmatic
+      dependent launch. ``routing_method_type``, ``n_group``, ``topk_group`` and ``routed_scaling_factor`` select or
+      scale a routing step that pre-computed routing skips, and FlashInfer's results do not depend on them with
+      ``do_finalize=False``; they are accepted and unused, like ``tune_max_num_tokens`` (there is no autotuning).
+      ``routing_method_type=3`` (Llama4), which FlashInfer rejects for ``top_k > 1``, is rejected.
+
+    The intermediate ``bf16(silu(gate) * up)`` is requantized per row as TensorRT-LLM does (row amax / (448 * 6),
+    approximate-reciprocal encode scales, no 4over6): FlashInfer's default recipe. The environment variables that
+    select another recipe in FlashInfer (``FLASHINFER_NVFP4_4OVER6``, ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` or
+    ``TRTLLM_DISABLE_FP4_QUANT_FAST_MATH`` set to 1) raise ``InvalidInput``. Returns ``[gemm2_out, expert_weights,
+    expanded_idx_to_permuted_idx]`` as FlashInfer does with ``do_finalize=False``: BF16 ``(rows, K)`` expert outputs,
+    BF16 ``(T, top_k)`` routing weights (the low halves of ``topk_ids``) and int32 ``(T * top_k,)`` row of each
+    (token, slot) in ``gemm2_out``, -1 for slots of other ranks. Rows of ``gemm2_out`` that no slot maps to hold
+    unspecified values, and the row order is not FlashInfer's: address rows only through
+    ``expanded_idx_to_permuted_idx``. The rows a slot maps to are bitwise equal to FlashInfer 0.7.4's.
+
+    Supported: ``1 <= T * top_k <= 2048``, ``K`` and ``intermediate_size`` multiples of 512. Any other option value --
+    biases, ``gemm1_alpha`` / ``gemm1_beta`` / ``gemm1_clamp_limit``, ``routing_bias``, an activation other than
+    SwiGLU (3), ``do_finalize=True``, ``output``, ``per_token_scale=None``, unpacked ``(ids, weights)`` routing --
+    raises ``InvalidInput``. Nothing is read on the host, so the call is graph-capturable. Calls on one device must be
+    stream-ordered (as decode steps and CUDA-graph replays are): the kernels claim work from a counter that persists
+    per device and that each call's last claim resets. The first call on a device creates and zeroes that counter;
+    make it outside CUDA-graph capture (a warm-up call), since a zero-fill captured in a graph runs only when the
+    graph is replayed. Under ``torch.compile`` the op runs eagerly (a graph break).
+    Only ``space="heuristic"`` is provided.
+    """
+    import os
+
+    import torch
+
+    name = "tlx.ops.moe_nvfp4"
+    if isinstance(topk_ids, (tuple, list)):
+        raise InvalidInput(f"{name} takes packed routing only: topk_ids int32 (T, top_k) holding "
+                           "(expert_id << 16) | bf16 weight, not an (ids, weights) tuple")
+    unsupported = {
+        "routing_bias": routing_bias, "gemm1_bias": gemm1_bias, "gemm1_alpha": gemm1_alpha, "gemm1_beta": gemm1_beta,
+        "gemm1_clamp_limit": gemm1_clamp_limit, "gemm2_bias": gemm2_bias, "output": output
+    }
+    for arg, value in unsupported.items():
+        if value is not None:
+            raise InvalidInput(f"{name} does not support {arg}; pass None")
+    if do_finalize is not False:
+        raise InvalidInput(f"{name} implements do_finalize=False only (the caller finalizes the expert rows); got "
+                           f"{do_finalize!r}")
+    if activation_type != 3:
+        raise InvalidInput(f"{name} implements SwiGLU (activation_type=3) only; got {activation_type!r}")
+    if routing_method_type not in (0, 1, 2, 4, 5, 6, 7, 8, 9):
+        raise InvalidInput(f"{name} expects a routing_method_type that pre-computed routing ignores (0-9 but 3); got "
+                           f"{routing_method_type!r}")
+    if per_token_scale is None:
+        raise InvalidInput(f"{name} implements per-token activation scales only; pass per_token_scale")
+    for env in ("FLASHINFER_NVFP4_4OVER6", "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+                "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH"):
+        if os.environ.get(env) == "1":
+            raise InvalidInput(f"{name} implements FlashInfer's default NVFP4 requantization (fast math, no 4over6); "
+                               f"{env}=1 selects another one")
+    if enable_pdl is not None and not isinstance(enable_pdl, bool):
+        raise InvalidInput(f"{name} expects enable_pdl None or a bool; got {enable_pdl!r}")
+    tensors = (topk_ids, hidden_states, hidden_states_scale, per_token_scale, gemm1_weights, gemm1_weights_scale,
+               gemm2_weights, gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar,
+               output2_scale_scalar)
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise InvalidInput(f"{name} expects tensor inputs")
+    for arg, value in (("num_experts", num_experts), ("top_k", top_k), ("intermediate_size", intermediate_size),
+                       ("local_expert_offset", local_expert_offset), ("local_num_experts", local_num_experts)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidInput(f"{name} expects an int {arg}; got {value!r}")
+    if hidden_states.ndim != 2 or topk_ids.ndim != 2 or gemm1_weights.ndim != 3 or gemm2_weights.ndim != 3:
+        raise InvalidInput(f"{name} expects hidden_states (T, K/2), topk_ids (T, top_k) and 3D expert weights; got "
+                           f"{[tuple(t.shape) for t in (hidden_states, topk_ids, gemm1_weights, gemm2_weights)]}")
+    T, K = hidden_states.shape[0], hidden_states.shape[1] * 2
+    E, I = local_num_experts, intermediate_size
+    if hidden_states_scale.ndim == 1 and hidden_states_scale.numel() == T * (K // 16):
+        hidden_states_scale = hidden_states_scale.view(T, K // 16)
+    shapes = ((topk_ids, (T, top_k)), (hidden_states_scale, (T, K // 16)), (per_token_scale, (T, )),
+              (gemm1_weights, (E, 2 * I, K // 2)), (gemm1_weights_scale, (E, 2 * I, K // 16)),
+              (gemm2_weights, (E, K, I // 2)), (gemm2_weights_scale, (E, K, I // 16)), (output1_scale_scalar, (E, )),
+              (output1_scale_gate_scalar, (E, )), (output2_scale_scalar, (E, )))
+    if E < 1 or top_k < 1 or K % 32 or I % 32 or any(t.shape != shape for t, shape in shapes):
+        raise InvalidInput(f"{name} shape mismatch (expected, got): " +
+                           str([(shape, tuple(t.shape)) for t, shape in shapes if t.shape != shape]))
+    if not 0 <= local_expert_offset <= num_experts - E or num_experts > 1 << 15:
+        raise InvalidInput(f"{name} expects 0 <= local_expert_offset <= num_experts - local_num_experts and "
+                           f"num_experts <= 32768 (16-bit packed ids); got {local_expert_offset}, {num_experts}")
+    dtypes = ((topk_ids, torch.int32), (hidden_states, torch.uint8), (hidden_states_scale, torch.float8_e4m3fn),
+              (per_token_scale, torch.float32), (gemm1_weights, torch.uint8),
+              (gemm1_weights_scale, torch.float8_e4m3fn), (gemm2_weights, torch.uint8),
+              (gemm2_weights_scale, torch.float8_e4m3fn), (output1_scale_scalar, torch.float32),
+              (output1_scale_gate_scalar, torch.float32), (output2_scale_scalar, torch.float32))
+    if any(t.dtype != dtype for t, dtype in dtypes):
+        raise InvalidInput(f"{name} dtype mismatch (expected, got): " +
+                           str([(dtype, t.dtype) for t, dtype in dtypes if t.dtype != dtype]))
+    if not all(t.is_contiguous() for t in tensors[:8]):
+        raise InvalidInput(f"{name} expects contiguous activations, routing, weights and scales")
+    if any(t.device != hidden_states.device for t in tensors):
+        raise InvalidInput(f"{name} expects all tensors on one device")
+
+    space_name, invariance = _normalize_space_arg("moe_nvfp4", space)
+    _check_single_config_space("moe_nvfp4", space_name)
+    fn, spec = impl_for("moe_nvfp4", device=hidden_states.device)
+    check_inputs(spec, dtype=hidden_states.dtype, slots=T * top_k, K=K, I=I)
+    check_backward(spec, *tensors, output)
+    _check_enforced("moe_nvfp4", spec, invariance)
+    with torch.cuda.device(hidden_states.device):
+        return list(
+            fn(hidden_states, hidden_states_scale, per_token_scale, topk_ids, gemm1_weights, gemm1_weights_scale,
+               gemm2_weights, gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar,
+               output2_scale_scalar, local_expert_offset=local_expert_offset, num_experts=num_experts,
+               enable_pdl=True if enable_pdl is None else enable_pdl))
 
 
 _MOE_ROUTING_MAX_EXPERTS = 1024
