@@ -1,4 +1,5 @@
-"""gfx1250 MXFP4 W4A4 routed MoE coverage (MXFP4 activations, MXFP4 weights) at the ``moe_mxfp`` focus shapes."""
+"""gfx1250 MXFP4 W4A4 and A8W4 routed MoE coverage (MXFP4 or MXFP8 activations, MXFP4 weights) at the ``moe_mxfp``
+focus shapes."""
 
 import pytest
 import torch
@@ -8,7 +9,8 @@ import triton.language as tl
 from triton._internal_testing import is_hip_cdna5
 from triton.tlx.ops.kernels.moe_mxfp._shapes import FOCUS, label
 from triton.tlx.ops.kernels.moe_mxfp import gfx1250_w4a4
-from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4 import moe_mxfp4_w4a4, pick_config, prepare_moe_mxfp4_w4a4_weights
+from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4 import (moe_mxfp4_a8w4, moe_mxfp4_w4a4, pick_config,
+                                                          prepare_moe_mxfp4_w4a4_weights)
 
 requires_gfx1250 = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 
@@ -44,6 +46,31 @@ def _fake_quant(v):
     return (torch.where(q < 0, -mag, mag) * torch.exp2(unb)[..., None]).reshape(v.shape)
 
 
+def _fake_quant8(v):
+    """MXFP8 quantize-dequantize of fp32 v [..., n] along the last dim: E8M0 scale 2^(floor(log2(amax rounded to two
+    mantissa bits)) - 8), E4M3 round to nearest even."""
+    vb = v.float().reshape(*v.shape[:-1], -1, 32)
+    e = ((vb.abs().amax(-1).view(torch.int32) + 0x200000) & 0x7F800000) >> 23
+    unb = (e - 135).clamp(-127, 127).float()
+    q = (vb * torch.exp2(-unb)[..., None]).to(torch.float8_e4m3fn).float()
+    return (q * torch.exp2(unb)[..., None]).reshape(v.shape)
+
+
+def _fake_quant8_roundup(v):
+    """MXFP8 quantize-dequantize as serving's A8W4 MoE: E8M0 scale ceil_pow2(amax / 448) (AITER's RoundUp, so no value
+    clips), E4M3 round to nearest even."""
+    vb = v.float().reshape(*v.shape[:-1], -1, 32)
+    bits = (vb.abs().amax(-1) * torch.tensor(1.0 / 448.0, device=v.device)).view(torch.int32)
+    e = (bits >> 23) & 0xFF
+    unb = (e + ((e < 0xFF) & ((bits & 0x7FFFFF) != 0)).to(torch.int32) - 127).float()
+    q = (vb * torch.exp2(-unb)[..., None]).to(torch.float8_e4m3fn).float()
+    return (q * torch.exp2(unb)[..., None]).reshape(v.shape)
+
+
+def _dequant8(q, s):
+    return q.float() * torch.exp2(s.float() - 127).repeat_interleave(32, -1)
+
+
 def _shuffle16_weight(w):
     """16x16 shuffle of packed E2M1 [E, N, K/2], as AITER's ``shuffle_weight(layout=(16, 16))``: per 16 rows, the rows'
     16-byte K chunks in turn."""
@@ -77,26 +104,29 @@ def _random_weights(E, N, K, gen):
     return q, s
 
 
-def _reference(x, wts, ids, w13, s13, w2, s2, start, norm, eps, gain, serving=False, serving_a4w4=False):
-    """Op rounding points: MXFP4 x, fp32 GEMM, BF16 gate / up, fp32 SiLU * up, MXFP4, fp32 GEMM, BF16 expert output.
-    With ``serving``, the finalize rounds as serving's FusedPostExpertNormWeightedSum (the prepared-weights paths):
-    BF16 normalized rows and BF16 routing-weighted terms. With ``serving_a4w4`` (AITER's Gluon moe_gemm_a4w4), gate /
-    up stay fp32 and SiLU * up is rounded to BF16 before the MXFP4 quantization."""
+def _reference(x, wts, ids, w13, s13, w2, s2, start, norm, eps, gain, a8=False, serving=False, serving_a8w4=False,
+               serving_a4w4=False):
+    """Op rounding points: MXFP4 (MXFP8 with a8) x, fp32 GEMM, BF16 gate / up, fp32 SiLU * up, MXFP4 (MXFP8), fp32
+    GEMM, BF16 expert output. With ``serving``, the finalize rounds as serving's FusedPostExpertNormWeightedSum (the
+    prepared-weights paths): BF16 normalized rows and BF16 routing-weighted terms. With ``serving_a8w4`` (serving's A8W4
+    numerics), the MXFP8 scales are ceil_pow2(amax / 448) and gate / up stay fp32. With ``serving_a4w4`` (AITER's Gluon
+    moe_gemm_a4w4), gate / up stay fp32 and SiLU * up is rounded to BF16 before the MXFP4 quantization."""
     T = x.shape[0]
     E, two_i, _ = w13.shape
     I = two_i // 2
-    xq = _fake_quant(x.float())
+    fake_quant = _fake_quant8_roundup if serving_a8w4 else _fake_quant8 if a8 else _fake_quant
+    xq = fake_quant(x.float())
     out = torch.zeros(T, w2.shape[1], device=x.device)
     for e in range(E):
         tt, jj = torch.nonzero(ids == e + start, as_tuple=True)
         if not len(tt):
             continue
         gu = xq[tt] @ _dequant(w13[e], s13[e]).T
-        if not serving_a4w4:
+        if not (serving_a8w4 or serving_a4w4):
             gu = gu.to(torch.bfloat16).float()
         g, u = gu[:, :I], gu[:, I:]
         h = g / (1.0 + torch.exp2(g * -1.4426950408889634)) * u
-        h = _fake_quant(h.to(torch.bfloat16).float() if serving_a4w4 else h)
+        h = fake_quant(h.to(torch.bfloat16).float() if serving_a4w4 else h)
         y = (h @ _dequant(w2[e], s2[e]).T).to(torch.bfloat16).float()
         if norm is not None:
             y = (y * (norm.float() + gain).to(norm.dtype).float()).to(torch.bfloat16).float()
@@ -148,6 +178,16 @@ def test_fake_quant_rounding():
     assert torch.equal(_fake_quant(v)[:12], want)
     # amax 7.0 rounds up to 8 -> scale 2, so 7.0 / 2 = 3.5 rounds (to even) to 4 -> 8.
     assert _fake_quant(torch.full((32, ), 7.0))[0] == 8.0
+
+
+def test_fake_quant8_rounding():
+    """The MXFP8 reference quantizer: amax 448 (1.75 * 2^8) rounds up to 512, so the scale is 2 and 448 stays exact;
+    amax 400 keeps scale 1, where E4M3 steps are 32 apart above 256 and the smallest subnormal is 2^-9."""
+    v = torch.zeros(32)
+    v[:4] = torch.tensor([448.0, 1.0, 3.0, -0.75])
+    assert torch.equal(_fake_quant8(v)[:4], v[:4])
+    v[:4] = torch.tensor([400.0, 300.0, 1.0625, -0.001])
+    assert torch.equal(_fake_quant8(v)[:4], torch.tensor([384.0, 288.0, 1.0, -0.001953125]))
 
 
 @pytest.mark.parametrize("K, I, out_shape, norm_shape, routed_rows, match", [
@@ -455,10 +495,11 @@ def _weights_beyond_2gib(n, k, gen):
 
 
 @requires_gfx1250
-@pytest.mark.parametrize("path", ["small_slot_table", "grouped_device_loop"])
+@pytest.mark.parametrize("path", ["small_slot_table", "small_slot_table_a8w4", "grouped_device_loop"])
 def test_grouped_gemm_mxfp_w4a4_weights_beyond_2gib(path):
     """Rows routed to an expert whose weights start past 2 GiB (the expert offset needs 64 bits), through the
-    small-workgroup GEMM's slot-table tiles and the 128-row GEMM's device-side group loop (no tile map)."""
+    small-workgroup GEMM's slot-table tiles (MXFP4 or MXFP8 activations) and the 128-row GEMM's device-side group loop
+    (no tile map)."""
     from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
     from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250_small as small
 
@@ -472,6 +513,11 @@ def test_grouped_gemm_mxfp_w4a4_weights_beyond_2gib(path):
     counts[-1] = rows
     out = torch.zeros(rows, n, dtype=torch.bfloat16, device="cuda")
     tiles = small.SlotTiles(counts, torch.arange(rows, dtype=torch.int32, device="cuda"), rows, 32, 1, True)
+    if path == "small_slot_table_a8w4":
+        x8 = torch.randn(rows, k, device="cuda", generator=gen).mul(64).to(torch.float8_e4m3fn)
+        small.grouped_gemm_mxfp_a8w4_small(x8, xs, w, ws, tiles, out)
+        _assert_close(out, _dequant8(x8, xs) @ _dequant(wn, wsn).T)
+        return
     if path == "small_slot_table":
         small.grouped_gemm_mxfp_w4a4_small(x, xs, w, ws, tiles, out)
     else:
@@ -479,15 +525,174 @@ def test_grouped_gemm_mxfp_w4a4_weights_beyond_2gib(path):
     _assert_close(out, _dequant(x, xs) @ _dequant(wn, wsn).T)
 
 
+def _grouped_a8_inputs(splits, n, k, gen, swiglu=False):
+    """``_grouped_inputs`` with MXFP8 activations; also returns the natural weights for the reference."""
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
+
+    gm = sum(splits) + 24
+    x = torch.randn(gm, k, device="cuda", generator=gen).mul(64).to(torch.float8_e4m3fn)
+    xs = torch.randint(118, 122, (gm, k // 32), dtype=torch.uint8, device="cuda", generator=gen)
+    w, ws = _random_weights(len(splits), n, k, gen)
+    wp, wsp = (grouped.permute_w13_for_swiglu_mxfp4(w), grouped.permute_w13_for_swiglu_mxfp4(ws)) if swiglu else (w, ws)
+    split_sizes = torch.tensor(splits, dtype=torch.int32, device="cuda")
+    return (x, xs, grouped.preshuffle_grouped_weight(wp), grouped.preshuffle_grouped_weight_scale(wsp), split_sizes, gm,
+            w, ws)
+
+
+def _grouped_a8_reference(x, xs, w, ws, splits):
+    rows = sum(splits)
+    xd = _dequant8(x[:rows], xs[:rows])
+    expert = torch.repeat_interleave(torch.arange(len(splits), device="cuda"),
+                                     torch.tensor(splits, device="cuda").long())
+    return torch.cat([xd[expert == e] @ _dequant(w[e], ws[e]).T for e in range(len(splits))])
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("splits", _SPLITS, ids=["mixed", "empty", "full"])
+@pytest.mark.parametrize("block_m", [16, 32])
+@pytest.mark.parametrize("block_n, block_k, num_buffers, num_warps", [(128, 128, 2, 2), (128, 128, 3, 2),
+                                                                      (256, 256, 2, 4), (128, 256, 2, 2)])
+def test_grouped_gemm_mxfp_a8w4_small_matches_reference(splits, block_m, block_n, block_k, num_buffers, num_warps):
+    """The small-workgroup decode GEMM with MXFP8 activations: every product is exact in fp32, so only the summation
+    order separates it from the fp32 reference."""
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx1250_small import grouped_gemm_mxfp_a8w4_small
+
+    n, k = 1024, 2048
+    x, xs, w, ws, split_sizes, gm, wn, wsn = _grouped_a8_inputs(splits, n, k,
+                                                                torch.Generator(device="cuda").manual_seed(1))
+    got = grouped_gemm_mxfp_a8w4_small(x, xs, w, ws,
+                                       grouped.prepare_grouped_gemm_mxfp(split_sizes, gm, block_m=block_m),
+                                       torch.zeros(gm, n, dtype=torch.bfloat16, device="cuda"), block_n=block_n,
+                                       block_k=block_k, num_buffers=num_buffers, num_warps=num_warps)
+    rows = sum(splits)
+    if rows:
+        ref = _grouped_a8_reference(x, xs, wn, wsn, splits).to(torch.bfloat16)
+        assert (got[:rows].float() - ref.float()).abs().max() <= 1e-2 * ref.float().abs().max()
+        _assert_close(got[:rows], ref)
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("block_m, num_warps, block_k, num_buffers", [(16, 4, 256, 2), (32, 4, 256, 2), (16, 2, 256, 2),
+                                                                      (16, 4, 128, 3)])
+def test_grouped_gemm_mxfp_a8w4_small_swiglu_epilogue(block_m, num_warps, block_k, num_buffers):
+    """The fused SwiGLU + MXFP8 epilogue matches the unfused reference: BF16 gate / up, fp32 SiLU * up, MXFP8."""
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx1250_small import grouped_gemm_mxfp_a8w4_small
+
+    n, k, splits = 1024, 2048, _SPLITS[0]
+    x, xs, w, ws, split_sizes, gm, wn, wsn = _grouped_a8_inputs(splits, n, k,
+                                                                torch.Generator(device="cuda").manual_seed(2),
+                                                                swiglu=True)
+    q, s = grouped_gemm_mxfp_a8w4_small(x, xs, w, ws,
+                                        grouped.prepare_grouped_gemm_mxfp(split_sizes, gm, block_m=block_m),
+                                        torch.zeros(gm, n // 2, dtype=torch.float8_e4m3fn, device="cuda"), block_n=256,
+                                        block_k=block_k, num_buffers=num_buffers, num_warps=num_warps,
+                                        out_scale=torch.zeros(gm, n // 64, dtype=torch.uint8,
+                                                              device="cuda"), epilogue="swiglu_mxfp8")
+    rows = sum(splits)
+    gu = _grouped_a8_reference(x, xs, wn, wsn, splits).to(torch.bfloat16).float()
+    g, u = gu[:, :n // 2], gu[:, n // 2:]
+    ref = _fake_quant8(g / (1.0 + torch.exp2(g * -1.4426950408889634)) * u)
+    _assert_close(_dequant8(q[:rows], s[:rows]), ref)
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("T, start, use_norm, routed_rows", [(16, 0, False, None), (40, 64, True, None),
+                                                             (300, 64, True, 300), (300, 0, False, 100),
+                                                             (1024, 0, True, None)])
+@pytest.mark.parametrize("slot_layout", [False, True], ids=["packed", "slots"])
+def test_moe_mxfp4_a8w4_gfx1250_matches_reference(weights, T, start, use_norm, routed_rows, slot_layout):
+    w13, s13, w2, s2, norm = weights
+    gen = torch.Generator(device="cuda").manual_seed(T)
+    x, wts, ids = _routing(T, gen)
+    norm = norm if use_norm else None
+    got = moe_mxfp4_a8w4(x, wts, ids, *prepare_moe_mxfp4_w4a4_weights(w13, s13, w2, s2), expert_start=start,
+                         post_norm_weight=norm, post_norm_eps=1e-8, post_norm_gain=1.0, routed_rows=routed_rows,
+                         slot_layout=slot_layout, weight_layout="prepared")
+    _assert_close(got, _reference(x, wts, ids, w13, s13, w2, s2, start, norm, 1e-8, 1.0, a8=True, serving=True))
+
+
 @requires_gfx1250
 @pytest.mark.parametrize("slot_layout", [False, True], ids=["packed", "slots"])
-def test_moe_mxfp4_prepared_concurrent_streams(weights, slot_layout):
-    """Calls share no state across streams: two routings (small-tile and 128-row paths) run concurrently on
+def test_moe_mxfp4_a8w4_gfx1250_no_local_routes(weights, slot_layout):
+    ids = (torch.arange(9 * _TOPK, device="cuda", dtype=torch.int32).reshape(9, _TOPK) % 8) + 100
+    x = torch.randn(9, _K, device="cuda").to(torch.bfloat16)
+    wts = torch.full((9, _TOPK), 1.0 / _TOPK, device="cuda")
+    got = moe_mxfp4_a8w4(x, wts, ids, *prepare_moe_mxfp4_w4a4_weights(*weights[:4]), expert_start=0,
+                         slot_layout=slot_layout, weight_layout="prepared")
+    assert torch.equal(got, torch.zeros_like(got))
+    got = moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(*weights[:4]), expert_start=0, slot_layout=slot_layout)
+    assert torch.equal(got, torch.zeros_like(got))
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("T, start, use_norm, routed_rows", [(40, 0, False, 40), (64, 64, True, 64),
+                                                             (16, 0, False, None), (40, 64, True, None),
+                                                             (300, 0, False, 100), (1024, 0, True, None)])
+@pytest.mark.parametrize("slot_layout", [False, True, None], ids=["packed", "slots", "auto"])
+def test_moe_mxfp4_a8w4_gfx1250_shuffle16_layout(weights, T, start, use_norm, routed_rows, slot_layout):
+    """The default A8W4 op reads serving's shuffle16 weights in place and matches serving's numerics (RoundUp MXFP8
+    scales, fp32 SwiGLU, serving's finalize rounding); the cases cover each shuffle16 tile config."""
+    w13, s13, w2, s2, norm = weights
+    gen = torch.Generator(device="cuda").manual_seed(T)
+    x, wts, ids = _routing(T, gen)
+    norm = norm if use_norm else None
+    got = moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(w13, s13, w2, s2), expert_start=start, post_norm_weight=norm,
+                         post_norm_eps=1e-8, post_norm_gain=1.0, routed_rows=routed_rows, slot_layout=slot_layout)
+    _assert_close(
+        got, _reference(x, wts, ids, w13, s13, w2, s2, start, norm, 1e-8, 1.0, a8=True, serving=True,
+                        serving_a8w4=True))
+
+
+@requires_gfx1250
+def test_moe_mxfp4_a8w4_rejects_mismatched_layout(weights):
+    x, wts, ids = _routing(8, torch.Generator(device="cuda").manual_seed(0))
+    with pytest.raises(ValueError, match="shuffle16 w13_scale"):
+        moe_mxfp4_a8w4(x, wts, ids, *prepare_moe_mxfp4_w4a4_weights(*weights[:4]))
+    with pytest.raises(ValueError, match="prepared w13_scale"):
+        moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(*weights[:4]), weight_layout="prepared")
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("block_m", [16, 32])
+@pytest.mark.parametrize("block_n, block_k, num_buffers", [(128, 128, 4), (256, 128, 2), (256, 256, 2)])
+def test_grouped_gemm_mxfp_a8w4_small_shuffle16_layout(block_m, block_n, block_k, num_buffers):
+    """16x16-shuffled weights and n32k4 scales give the preshuffled layouts' result bit for bit: the same products
+    in the same order."""
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import gfx1250 as grouped
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx1250_small import grouped_gemm_mxfp_a8w4_small
+
+    n, k = 1024, 2048
+    x, xs, w, ws, split_sizes, gm, wn, wsn = _grouped_a8_inputs(_SPLITS[0], n, k,
+                                                                torch.Generator(device="cuda").manual_seed(3))
+    tm = grouped.prepare_grouped_gemm_mxfp(split_sizes, gm, block_m=block_m)
+    kw = dict(block_n=block_n, block_k=block_k, num_buffers=num_buffers, num_warps=4, weight_cache=".cv")
+    want = grouped_gemm_mxfp_a8w4_small(x, xs, w, ws, tm, torch.zeros(gm, n, dtype=torch.bfloat16, device="cuda"), **kw)
+    got = grouped_gemm_mxfp_a8w4_small(x, xs, _shuffle16_weight(wn), _n32k4_scale(wsn), tm,
+                                       torch.zeros(gm, n, dtype=torch.bfloat16, device="cuda"),
+                                       weight_layout="shuffle16", **kw)
+    rows = sum(_SPLITS[0])
+    assert torch.equal(got[:rows], want[:rows])
+    with pytest.raises(ValueError, match="needs a weight_cache policy"):
+        grouped_gemm_mxfp_a8w4_small(x, xs, _shuffle16_weight(wn), _n32k4_scale(wsn), tm,
+                                     torch.zeros(gm, n, dtype=torch.bfloat16, device="cuda"), weight_layout="shuffle16",
+                                     **dict(kw, weight_cache=""))
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("a8", [False, True], ids=["w4a4", "a8w4"])
+@pytest.mark.parametrize("slot_layout", [False, True], ids=["packed", "slots"])
+def test_moe_mxfp4_prepared_concurrent_streams(weights, a8, slot_layout):
+    """Calls share no state across streams: two routings (small-tile and, for W4A4, 128-row paths) run concurrently on
     two streams, each bit for bit equal to its call alone."""
     w13, s13, w2, s2, norm = weights
     prepared = prepare_moe_mxfp4_w4a4_weights(w13, s13, w2, s2)
 
     def run(x, wts, ids, out=None):
+        if a8:
+            return moe_mxfp4_a8w4(x, wts, ids, *prepared, post_norm_weight=norm, out=out, slot_layout=slot_layout,
+                                  weight_layout="prepared")
         return moe_mxfp4_w4a4(x, wts, ids, *prepared, weights_prepared=True, post_norm_weight=norm, out=out,
                               slot_layout=slot_layout)
 
