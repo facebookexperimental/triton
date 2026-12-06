@@ -832,6 +832,16 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="flash_attn_varlen",
+        arch="sm80",
+        variant="cp_async_split_kv",
+        impl="triton.tlx.ops.kernels.flash_attn_varlen.sm80:flash_attn_varlen",
+        invariant_vocab=_VARLEN_DIMS,
+        dtypes=_FP16,
+        accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
+        supports_window=True,
+    ),
+    OpSpec(
+        op="flash_attn_varlen",
         arch="sm90",
         variant="ws_pingpong",
         impl="triton.tlx.ops.kernels.flash_attn_varlen.sm90:flash_attn_varlen",
