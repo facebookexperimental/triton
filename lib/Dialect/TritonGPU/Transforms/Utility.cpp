@@ -1588,7 +1588,17 @@ swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
   // 2, ...]
   auto repOrder = to_vector(llvm::seq<unsigned>(rank));
   auto tile = ttg::nvidiaMmaTile(ctx, microtileShape, kWidth, order, repOrder);
-  if (!divideLeft(ttg::toLinearLayout(type), tile).has_value()) {
+  // divideLeft is radix-2 only. A mixed-radix (NPOT) layout can still be an
+  // MMA microtile on its radix-2 factor, odd digits as outer repeats: peel
+  // them and ask the same question of the radix-2 tile.
+  LinearLayout layout = ttg::toLinearLayout(type);
+  if (!layout.isRadix2()) {
+    auto tiles = getMixedRadixSharedTiles(layout, layout);
+    if (!tiles)
+      return {};
+    layout = tiles->destinationTile;
+  }
+  if (!divideLeft(layout, tile).has_value()) {
     return {};
   }
   return ttg::SwizzledSharedEncodingAttr::get(
