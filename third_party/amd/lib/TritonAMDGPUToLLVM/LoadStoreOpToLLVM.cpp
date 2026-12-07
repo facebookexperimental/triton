@@ -246,8 +246,8 @@ FailureOr<int32_t> getTDMCtrlBits(Operation *op, triton::CacheModifier cache,
                                   bool isLoad, const TargetInfo &targetInfo) {
   // The verifier keeps cache modifier apart from the cache policy and scope.
   if (cache != triton::CacheModifier::NONE)
-    return LLVM::AMD::getCtrlBitsForCacheModifierOnTarget(cache, isLoad,
-                                                          targetInfo);
+    return LLVM::AMD::getCtrlBitsForCacheModifierOnTarget(
+        cache, triton::EvictionPolicy::NORMAL, isLoad, targetInfo);
   return LLVM::AMD::getBufferLoadStoreCtrlBits(op, cachePolicy, scope, isLoad,
                                                targetInfo);
 }
