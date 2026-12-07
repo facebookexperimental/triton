@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import re
 import unittest
 from unittest import mock
 
@@ -763,9 +764,7 @@ class TestWarpPipeLDSBudget(TestCase):
             _warppipe_tile_lds_estimate, )
 
         self.assertEqual(
-            _warppipe_tile_lds_estimate(
-                128, 256, 64, 3, elem_bytes=2, use_async=False
-            ),
+            _warppipe_tile_lds_estimate(128, 256, 64, 3, elem_bytes=2, use_async=False),
             0,
         )
 
@@ -807,11 +806,10 @@ class TestWarpPipeLDSBudget(TestCase):
         from triton.language.extra.tlx.inductor.registry import _warppipe_tile_fits
 
         with mock.patch.object(registry, "_amd_lds_budget_bytes", return_value=65536):
-            for block_m, block_n, block_k, num_buffers in (
-                (128, 256, 32, 3),  # 72KB
-                (128, 256, 64, 2),  # 96KB
-                (128, 256, 64, 3),  # 144KB
-            ):
+            for block_m, block_n, block_k, num_buffers in ((128, 256, 32, 3),  # 72KB
+                                                           (128, 256, 64, 2),  # 96KB
+                                                           (128, 256, 64, 3),  # 144KB
+                                                           ):
                 self.assertFalse(
                     _warppipe_tile_fits(
                         block_m,

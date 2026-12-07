@@ -527,6 +527,7 @@ def test_amd_iglp_opt_rejects_cuda_backend():
             target=GPUTarget("cuda", 90, 32),
         )
 
+
 @triton.jit
 def _explicit_mfma_reduce_add(a, b):
     return a + b
@@ -835,22 +836,6 @@ def _amd_scheduled_mfma_short_first_split_commit_kernel(
     tl.store(long_offsets, long_result)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 @triton.jit
 def _amd_scheduled_mfma_zero_batch_warps_kernel():
     mma: tl.constexpr = tlx.amd_mfma_layout(
@@ -874,12 +859,6 @@ def test_amd_scheduled_mfma_zero_batch_warps_rejected():
     source = ASTSource(fn=_amd_scheduled_mfma_zero_batch_warps_kernel, signature={}, constexprs={})
     with pytest.raises(RuntimeError, match="MFMA warpsPerCTA entries must be positive"):
         triton_compile(source, target=GFX950, options={"num_warps": 1})
-
-
-
-
-
-
 
 
 def test_amd_scheduled_mfma_vgpr_results_only_commit_is_conservative_gfx950():
@@ -1063,8 +1042,6 @@ def _amd_scheduled_mfma_persistent_acc_kernel(
     tl.store(output_offsets, acc)
 
 
-
-
 @triton.jit
 def _buffer_store_mfma_layout_kernel(
     out_ptr,
@@ -1194,8 +1171,6 @@ def test_buffer_store_caps_overwide_hint_to_128_bits_gfx950():
     assert "contiguity = 16" in compiled.asm["ttgir"]
     assert "buffer_store_dwordx4" in compiled.asm["amdgcn"]
     assert "buffer_store_dwordx8" not in compiled.asm["amdgcn"]
-
-
 
 
 def compile_for_gfx942(fn, signature, constexprs):
@@ -2070,4 +2045,3 @@ def test_amd_scheduled_mfma_lds_loop_is_native_gfx950(operand_origin):
     assert "ttg.amdg.scheduled_mfma_operand_pin" not in llir
     # CDNA4 16x16x32 has 8 passes, so its result-read drain is 8 + 3 + 1.
     assert llir.count('asm sideeffect "s_nop 11"') == 1
-
