@@ -368,8 +368,9 @@ public:
       // slice and any following column slices retain the original stride.
       auto layoutShape = ttg::dropPipeliningDim(baseInfo->tensorType.getShape(),
                                                 baseTy.getEncoding());
-      int64_t stride =
-          subslice.getSliceDim() == baseTy.getRank() - 1 ? layoutShape.front() : 1;
+      int64_t stride = subslice.getSliceDim() == baseTy.getRank() - 1
+                           ? layoutShape.front()
+                           : 1;
       if (baseTy.getRank() == 3 && subslice.getSliceDim() == 0)
         stride = product(layoutShape);
       int64_t offset = subslice.getOffset();

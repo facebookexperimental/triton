@@ -342,14 +342,14 @@ static void materializeIntraWaveMachinePair(OpBuilder &builder, Location loc,
                                             int32_t memoryMask,
                                             unsigned computeCount,
                                             int64_t window, unsigned syncId) {
-  auto memoryGroup = ROCDL::SchedGroupBarrier::create(
-      builder, loc, memoryMask, 1, syncId);
+  auto memoryGroup =
+      ROCDL::SchedGroupBarrier::create(builder, loc, memoryMask, 1, syncId);
   memoryGroup->setAttr(triton::AMD::kIntraWavePipelineWindowAttr,
                        builder.getI32IntegerAttr(window));
   if (!computeCount)
     return;
-  auto computeGroup = ROCDL::SchedGroupBarrier::create(
-      builder, loc, kMaskMFMA, computeCount, syncId);
+  auto computeGroup = ROCDL::SchedGroupBarrier::create(builder, loc, kMaskMFMA,
+                                                       computeCount, syncId);
   computeGroup->setAttr(triton::AMD::kIntraWavePipelineWindowAttr,
                         builder.getI32IntegerAttr(window));
 }
