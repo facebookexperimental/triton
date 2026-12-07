@@ -363,7 +363,6 @@ getGfx12CachePolicy(std::optional<Attribute> cachePolicy) {
   check(policy, "expected a gfx12 cache policy");
   return policy;
 }
-}
 
 } // namespace
 
