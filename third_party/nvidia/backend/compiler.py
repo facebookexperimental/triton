@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional, Tuple
 from triton import knobs
 from triton._C.libtriton import ir, llvm, nvidia, passes, tlx
 from triton._instrumentation import instrument as _instrument, is_enabled
+from triton._utils import is_power_of_two
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton.magnon.flags import apply_enabled as _compile_iq_apply_enabled
 from triton.runtime.errors import PTXASError, attach_shared_memory_breakdown
@@ -235,6 +236,13 @@ def _check_reg_auto_ws_alignment(name: str, value: Optional[int]) -> None:
         raise ValueError(f"{name} must be divisible by 8, got {value}")
 
 
+@functools.cache
+def _warn_disable_nv_fence_insertion_deprecated():
+    warnings.warn(
+        "disable_nv_fence_insertion is deprecated: use disable_all_nv_fence_insertion, which skips ProxyFenceInsertion "
+        "as well, and fence the handoffs within a task by hand", DeprecationWarning, stacklevel=4)
+
+
 @dataclass(frozen=True)
 class CUDAOptions:
     sr_launch: tuple = ()
@@ -270,6 +278,8 @@ class CUDAOptions:
     )
     enable_fp_fusion: bool = True
     sched4reg: bool = False
+    # Run LLVM SLP instead of the target-aware NVPTX vectorizer for this kernel.
+    use_slp_vectorizer: bool = False
     # Disable LLVM loop strength reduction for this kernel's code generation.
     disable_lsr: bool = False
     enable_reflect_ftz: bool = True  # ftz in libdevice
@@ -310,28 +320,38 @@ class CUDAOptions:
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
     sched4reg: bool = False
-    # Skip the FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that
-    # read shared memory written through the generic proxy. The kernel is then responsible for those fences. The
-    # post-allocation ProxyFenceInsertion pass still runs.
+    # Deprecated: use disable_all_nv_fence_insertion. Kept with its meaning for kernels that already set it: skip the
+    # FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that read shared
+    # memory written through the generic proxy, and before TMA or bulk copies into shared memory accessed through the
+    # generic proxy. The post-allocation ProxyFenceInsertion pass still runs.
     disable_nv_fence_insertion: bool = False
+    # Skip both passes that add fence.proxy.async between generic-proxy and async-proxy shared-memory accesses:
+    # FenceInsertion and the post-allocation ProxyFenceInsertion, which fences such hazards within one partition. The
+    # kernel is then responsible for every such fence.
+    disable_all_nv_fence_insertion: bool = False
     disable_lsr: bool = False
 
     def __post_init__(self):
         if self.max_occupancy is not None and (type(self.max_occupancy) is not int or self.max_occupancy <= 0):
             raise ValueError("max_occupancy must be a positive integer or None")
+        if self.disable_nv_fence_insertion:
+            _warn_disable_nv_fence_insertion_deprecated()
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         if not extern_libs.get("libdevice", None):
             extern_libs["libdevice"] = knobs.nvidia.libdevice_path or str(default_libdir / "libdevice.10.bc")
-        if is_enabled(self, "gsan"):
-            gsan_lib = default_libdir / "gsan.ll"
+        profiling = is_enabled(self, "gsan-profile")
+        if profiling and self.instrumentation_mode.strip() != "gsan-profile":
+            raise ValueError("gsan-profile must run separately from other instrumentation")
+        if is_enabled(self, "gsan") or profiling:
+            gsan_lib = default_libdir / ("gsan-profile.ll" if profiling else "gsan.ll")
             if not gsan_lib.exists():
                 raise FileNotFoundError(f"GSan runtime is missing at {gsan_lib}. "
                                         "Rebuild Triton to generate it.")
             extern_libs["gsan"] = str(gsan_lib)
 
         object.__setattr__(self, "extern_libs", tuple(extern_libs.items()))
-        assert (self.num_warps > 0 and (self.num_warps & (self.num_warps - 1)) == 0), "num_warps must be a power of 2"
+        assert is_power_of_two(self.num_warps), "num_warps must be a power of 2"
         _check_reg_auto_ws_alignment("minRegAutoWS", self.minRegAutoWS)
         _check_reg_auto_ws_alignment("maxRegAutoWS", self.maxRegAutoWS)
 
@@ -357,6 +377,9 @@ class CUDAOptions:
             raise ValueError("a cluster must be requested exactly one way: either num_ctas, or ctas_per_cga "
                              f"(optionally mirrored in cluster_dims). Got num_ctas={self.num_ctas}, "
                              f"ctas_per_cga={self.ctas_per_cga}, cluster_dims={self.cluster_dims}")
+
+        # Validate raw num_ctas: the mirroring below normalizes it to 1.
+        assert is_power_of_two(self.num_ctas), "num_ctas must be a power of 2"
 
         # ctas_per_cga regroups grid CTAs rather than spawning them, so it is
         # incompatible with the multiplicative semantics of num_ctas. Mirror it
@@ -440,8 +463,8 @@ class CUDABackend(BaseBackend):
         if args.get("clc", False) and capability < 100:
             raise ValueError(f"clc=True requires NVIDIA SM100+ (Blackwell); current target is sm_{capability}; "
                              "use tl.clc_tile_scheduler() for the fbtriton CLC path")
-        if args.get("clc", False) and knobs.nvidia.use_meta_ws:
-            raise ValueError("clc=True does not support Meta AutoWS; use tl.clc_tile_scheduler()")
+        # clc=True with Meta AutoWS is rejected in make_ttgir, once the module
+        # is known to request warp specialization.
 
         if args.get("num_ctas", 1) > 1 and capability < 90:
             raise ValueError((f"num_ctas > 1 requires NVIDIA SM90+ (Hopper). "
@@ -464,7 +487,7 @@ class CUDABackend(BaseBackend):
 
         args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args.get("enable_fp_fusion"))
 
-        args["max_num_imprecise_acc_default"] = 2**30 if capability == 90 else 0
+        args["max_num_imprecise_acc_default"] = 2**30 if capability in (89, 90) else 0
 
         return CUDAOptions(**args)
 
@@ -941,10 +964,24 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def make_ttgir(mod, metadata, opt, capability):
+        # Meta AutoWS pipeline choices assume the loop gets partitioned, so a
+        # module with no warp-specialization request compiles as with the knob
+        # off. The modulo / joint / LLM schedulers add partitions themselves.
+        # The decision is per module: a module that requests warp
+        # specialization still gets Meta-WS choices on its non-WS loops.
+        use_meta_ws = knobs.nvidia.use_meta_ws and (nvidia.requests_warp_specialization(mod)
+                                                    or knobs.nvidia.use_modulo_schedule is not None
+                                                    or knobs.nvidia.use_joint_schedule or knobs.nvidia.use_llm_schedule)
+        return CUDABackend._make_ttgir(mod, metadata, opt, capability, use_meta_ws)
+
+    @staticmethod
+    def _make_ttgir(mod, metadata, opt, capability, use_meta_ws):
+        # Read by passes in place of TRITON_USE_META_WS.
+        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
         if opt.clc and capability < 100:
             raise ValueError("clc=True requires NVIDIA SM100+ (Blackwell); "
                              "use tl.clc_tile_scheduler() for the fbtriton CLC path")
-        if opt.clc and knobs.nvidia.use_meta_ws:
+        if opt.clc and use_meta_ws:
             raise ValueError("clc=True does not support Meta AutoWS; use tl.clc_tile_scheduler()")
 
         # Set maxnreg on all kernels, if it was provided.
@@ -990,7 +1027,7 @@ class CUDABackend(BaseBackend):
             passes.ttir.add_npot_pad(pm, opt.num_warps, 32, opt.num_ctas, f"cuda:{capability}", 0, opt.num_stages,
                                      False)
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
-        nvidia.passes.hopper.add_form_multi_cta_collectives(pm, capability, knobs.nvidia.use_meta_ws)
+        nvidia.passes.hopper.add_form_multi_cta_collectives(pm, capability, use_meta_ws)
         nvidia.passes.hopper.add_lower_cluster_reduce_to_ttgir(pm)
         # Check user-visible tt.dot 2-CTA legality before lowering rewrites
         # dot dependencies into TMEM alloc/load/store chains.
@@ -1048,16 +1085,16 @@ class CUDABackend(BaseBackend):
             passes.ttir.add_triton_licm(pm)
             passes.common.add_canonicalizer(pm)
             passes.ttgpuir.add_combine_tensor_select_and_if(pm)
-            if knobs.nvidia.use_meta_ws:
+            if use_meta_ws:
                 nvidia.passes.hopper.add_data_partitioning(pm, 1)
             # Support simplify trip while after data partitioning to
             # enable using this loop to data partition.
             passes.ttir.add_simplify_single_trip_while(pm)
-            if knobs.nvidia.use_meta_ws:
-                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
-                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
+            if use_meta_ws:
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
+                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
             nvidia.passes.hopper.add_tma_store_lowering(pm)
-            if knobs.nvidia.use_meta_ws:
+            if use_meta_ws:
                 nvidia.passes.hopper.add_sink_broadcast(pm)
                 nvidia.passes.hopper.add_partition_scheduling_meta(pm)
             smem_budget = _max_shared_mem_for_capability(capability)
@@ -1074,9 +1111,9 @@ class CUDABackend(BaseBackend):
                 knobs.nvidia.ws_tile_prefetch_depth,
                 tma_store_pipelining,
             )
-            if not knobs.nvidia.use_meta_ws:
-                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
-                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
+            if not use_meta_ws:
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
+                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
             passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
         elif capability // 10 >= 10:
             # FPSan emulates floating-point MMA with integer arithmetic. Flattened
@@ -1128,8 +1165,8 @@ class CUDABackend(BaseBackend):
             uses_custom_schedule = (knobs.nvidia.use_llm_schedule or knobs.nvidia.use_modulo_schedule is not None
                                     or knobs.nvidia.use_list_schedule or knobs.nvidia.use_joint_schedule)
             if not uses_custom_schedule:
-                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
-                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
+                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
             # The elif chain above gives the llm/joint/modulo schedulers
             # priority over the list scheduler, so gate the WS skip on the arm
             # that actually RAN, not on the raw knob — with e.g. joint+list both
@@ -1149,7 +1186,7 @@ class CUDABackend(BaseBackend):
                 # as a modulo schedule and demands partition attrs the list
                 # scheduler never emits). So skip WS entirely.
                 pass
-            elif not knobs.nvidia.use_meta_ws:
+            elif not use_meta_ws:
                 # clc=True can use upstream WS for a single CTA on SM100+.
                 # Meta AutoWS and physical clusters remain unsupported.
                 if opt.cluster_dims is None or max(opt.cluster_dims) < 2:
@@ -1182,7 +1219,7 @@ class CUDABackend(BaseBackend):
                 # overwrites it, which silently miscompiles kernels that have a
                 # separate epilogue-store partition.
                 if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
-                    passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, knobs.nvidia.use_meta_ws)
+                    passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
             passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
             passes.ttgpuir.add_optimize_partition_warps(pm)
             if (opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and opt.allowDependentTwoCTA):
@@ -1198,7 +1235,7 @@ class CUDABackend(BaseBackend):
             # 2-CTA: Insert cross-CTA sync AFTER all WS passes.
             # Only for Meta WS path — non-WS 2-CTA sync is handled by
             # MMAv5.cpp's inline ClusterArriveOp.
-            if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and knobs.nvidia.use_meta_ws:
+            if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and use_meta_ws:
                 nvidia.passes.hopper.add_insert_2cta_sync(pm)
         else:
             passes.ttir.add_triton_licm(pm)
@@ -1229,7 +1266,7 @@ class CUDABackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         # Optimize the number of warps and registers after TMA lowering, so
         # that any local loads eliminated by TMA lowering do not inflate them.
-        if capability // 10 >= 9 and knobs.nvidia.use_meta_ws:
+        if capability // 10 >= 9 and use_meta_ws:
             passes.ttgpuir.add_optimize_partition_warps(pm)
         # Promote only after partition warps are final: the baked count is
         # derived from task sizes, which optimize-partition-warps shrinks.
@@ -1237,7 +1274,7 @@ class CUDABackend(BaseBackend):
             nvidia.passes.ttnvgpuir.add_report_tlx_barrier_hotspots(pm)
         if knobs.nvidia.promote_mbarrier_to_named_barrier:
             nvidia.passes.ttnvgpuir.add_promote_mbarrier_to_named_barrier(pm)
-        if not opt.disable_nv_fence_insertion:
+        if not (opt.disable_nv_fence_insertion or opt.disable_all_nv_fence_insertion):
             nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
         nvidia.passes.ttnvgpuir.add_lower_mma(pm)
         nvidia.passes.ttnvgpuir.add_hoist_mbarrier_lifecycle(pm, capability)
@@ -1335,12 +1372,14 @@ class CUDABackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
-        if is_enabled(options, "gsan"):
+        if is_enabled(options, "gsan") or is_enabled(options, "gsan-profile"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
             passes.ttgpuir.add_global_sanitizer(pm)
 
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
         passes.ttgpuir.add_allocate_warp_groups(pm, is_enabled(options, "consan"))
+        if not any(is_enabled(options, mode) for mode in ("gsan", "consan")):
+            passes.ttgpuir.add_optimize_thread_regions(pm)
         passes.convert.add_scf_to_cf(pm)
         passes.gluon.add_inliner(pm)
         if is_enabled(options, "consan"):
@@ -1365,11 +1404,12 @@ class CUDABackend(BaseBackend):
             tlx.tlx_passes.add_tlx_print_ttgir_to_tlx(pm)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
+        if not options.disable_all_nv_fence_insertion:
+            nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
         nvidia.passes.hopper.add_tma_store_token_wait_lowering(pm)
         nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
         nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
-        nvidia.passes.ttnvgpuir.add_optimize_mbarrier_arrivals(pm)
+        nvidia.passes.ttnvgpuir.add_optimize_mbarrier_arrivals(pm, is_enabled(options, "consan"))
         if is_enabled(options, "consan"):
             passes.ttgpuir.add_concurrency_sanitizer(pm)
             passes.gluon.add_canonicalizer(pm)
@@ -1459,7 +1499,7 @@ class CUDABackend(BaseBackend):
             llvm.link_extern_libs(llvm_mod, paths)
 
         # Opt in to LLVM SLP instead of the target-aware NVPTX vectorizer.
-        use_slp_vectorizer = knobs.nvidia.use_slp_vectorizer
+        use_slp_vectorizer = knobs.nvidia.use_slp_vectorizer or options.use_slp_vectorizer
         llvm.optimize_module(
             llvm_mod,
             llvm.OPTIMIZE_O3,
@@ -1469,6 +1509,7 @@ class CUDABackend(BaseBackend):
             disable_slp_vectorizer=(capability == 80) or (not use_slp_vectorizer),
             expand_masked_div_rem=True,
             nvptx_compute_capability=0 if use_slp_vectorizer else capability,
+            enable_nvptx_tti=True,
         )
 
         # Get some metadata

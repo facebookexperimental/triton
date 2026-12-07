@@ -199,7 +199,7 @@ def test_grouped_gemm_mxfp8_catalog_entry():
     assert len(specs) == 1
     spec = specs[0]
     assert spec.variant == "ws_persistent_mxfp8"
-    assert spec.impl == "triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100:grouped_gemm_mxfp8"
+    assert spec.impl == "triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100:grouped_gemm_mxfp8"
     assert spec.dtypes == frozenset({"float8_e4m3fn"})
     assert spec.requires == frozenset({"tma", "tmem"})
     assert not spec.supports_backward
@@ -234,7 +234,7 @@ def test_grouped_gemm_mxfp8_public_signature_export_and_lazy_import():
 import inspect
 import sys
 from triton.tlx import ops
-assert 'triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100' not in sys.modules
+assert 'triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100' not in sys.modules
 assert str(inspect.signature(ops.grouped_gemm_mxfp8)) == "(x, x_scale, w, w_scale, split_sizes, *, out=None, num_sms=None, sf_layout='natural', space=None)"
 assert 'grouped_gemm_mxfp8' in ops.__all__
 """
@@ -243,7 +243,7 @@ assert 'grouped_gemm_mxfp8' in ops.__all__
 
 def test_grouped_gemm_mxfp8_catalog_resolves_fixed_implementation():
     from triton.tlx.ops._catalog import impl_for
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8.sm100 import grouped_gemm_mxfp8
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.sm100 import grouped_gemm_mxfp8
 
     implementation, spec = impl_for("grouped_gemm_mxfp8", arch="sm100")
     assert implementation is grouped_gemm_mxfp8
@@ -256,7 +256,7 @@ def test_grouped_gemm_mxfp8_catalog_resolves_fixed_implementation():
 
 
 def test_grouped_gemm_mxfp8_fixed_config_resources_are_legal():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     assert sm100._CONFIG_SPEC == {
         "BLOCK_SIZE_M": 128,
@@ -319,7 +319,7 @@ def test_grouped_gemm_mxfp8_fixed_config_resources_are_legal():
     ],
 )
 def test_grouped_gemm_mxfp8_config_rejects_unsupported_variants(override, message):
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     assert sm100._config_error(dict(sm100._CONFIG_SPEC, **override)) == message
 
@@ -468,7 +468,7 @@ def test_grouped_gemm_mxfp8_historical_g2_m128_n256_k256():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_native_2cta_selected_path():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     assert sm100._select_num_ctas(gm=512, n=4096, k=2048, launch_sms=2) == 2
     inputs, reference = _make_numerical_inputs((256, 256), n=4096, k=2048)
@@ -477,7 +477,7 @@ def test_grouped_gemm_mxfp8_native_2cta_selected_path():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_native_2cta_n3072():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     assert sm100._select_num_ctas(gm=512, n=3072, k=2048, launch_sms=2) == 2
     assert sm100._select_num_ctas(gm=512, n=2048, k=2048, launch_sms=2) == 1
@@ -487,7 +487,7 @@ def test_grouped_gemm_mxfp8_native_2cta_n3072():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_native_2cta_odd_partner():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     assert sm100._select_num_ctas(gm=384, n=4096, k=2048, launch_sms=2) == 2
     inputs, reference = _make_numerical_inputs((128, 256), n=4096, k=2048)
@@ -496,7 +496,7 @@ def test_grouped_gemm_mxfp8_native_2cta_odd_partner():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_static_2cta_crosses_groups_and_tile_orders():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     split_sizes = (4096, 128)
     assert sm100._select_num_ctas(gm=sum(split_sizes), n=4096, k=2048, launch_sms=2) == 2
@@ -506,7 +506,7 @@ def test_grouped_gemm_mxfp8_static_2cta_crosses_groups_and_tile_orders():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_static_2cta_zero_and_uneven_splits():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     split_sizes = (0, 128, 0, 256, 0)
     assert sm100._select_num_ctas(gm=sum(split_sizes), n=4096, k=2048, launch_sms=2) == 2
@@ -516,7 +516,7 @@ def test_grouped_gemm_mxfp8_static_2cta_zero_and_uneven_splits():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_static_2cta_multiple_waves_are_deterministic():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     split_sizes = (512, 384, 256)
     assert sm100._select_num_ctas(gm=sum(split_sizes), n=4096, k=2048, launch_sms=2) == 2
@@ -534,7 +534,7 @@ def test_grouped_gemm_mxfp8_static_2cta_multiple_waves_are_deterministic():
 
 @requires_sm100
 def test_grouped_gemm_mxfp8_static_2cta_cuda_graph_replay():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8 import sm100
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm100
 
     split_sizes = (256, 256)
     assert sm100._select_num_ctas(gm=sum(split_sizes), n=4096, k=2048, launch_sms=2) == 2

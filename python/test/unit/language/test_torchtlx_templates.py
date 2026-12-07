@@ -8,6 +8,7 @@ from unittest import mock
 
 import sympy
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config
 from torch._inductor.codegen.simd_kernel_features import (
     DisableReduction,
@@ -64,6 +65,29 @@ def is_gfx950() -> bool:
 def is_gfx942() -> bool:
     """True on AMD MI300X (gfx942), where direct-load TorchTLX GEMM runs."""
     return current_target().is_gfx942
+
+
+def is_gfx1250() -> bool:
+    """True on AMD MI450X (gfx1250), where the TDM TorchTLX GEMM runs."""
+    return current_target().is_gfx1250
+
+
+def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16):
+    """mm/addmm operands for the gfx1250 TDM template.
+
+    TDM needs 128-byte aligned rows, so ragged K (and ragged N for row-major B)
+    are views into an allocation padded to 64 columns. The padding holds random
+    data, so a load that does not zero-fill the tail changes the result.
+    """
+
+    def padded(rows, cols):
+        return torch.randn((rows, -(-cols // 64) * 64), device=GPU_TYPE, dtype=dtype)[:, :cols]
+
+    a = padded(m, k)
+    b = padded(n, k).t() if col_major_b else padded(k, n)
+    if op_name == "mm":
+        return a, b
+    return torch.randn((n, ), device=GPU_TYPE, dtype=dtype), a, b
 
 
 def is_hopper() -> bool:
@@ -1037,6 +1061,127 @@ class TestTLXTemplates(TestCase):
         torch.testing.assert_close(actual, fn(*args), atol=0.05, rtol=0.05)
         # Inductor names a kernel lowered from a TLX template triton_tem_fused_tlx_<op>.
         self.assertIn(f"tem_fused_tlx_{op_name}", "\n".join(code))
+
+    @contextlib.contextmanager
+    def _gfx1250_tdm_compile(self, mode="force"):
+        torch._dynamo.reset()
+        with config.patch({
+                "triton.tlx_mode": mode,
+                "max_autotune": True,
+                "fx_graph_cache": False,
+                "fx_graph_remote_cache": False,
+        }):
+            yield
+
+    def _check_gfx1250_tdm(self, op_name, m, n, k, col_major_b, dtype=torch.float16, atol=0.05):
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype)
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        actual, code = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, fn(*args), atol=atol, rtol=0.05)
+        self.assertIn(f"tlx_gfx1250_{op_name}_tdm", "\n".join(code))
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize("col_major_b", (False, True))
+    @parametrize(
+        "shape",
+        ((1024, 1024, 512),  # no tails
+         (1000, 1024, 512),  # M tail
+         (1024, 1000, 512),  # N tail
+         (1024, 1024, 4160),  # K tail on the BLOCK_K=128 tile, contiguous rows
+         (1024, 1024, 520),  # K tail on every tile, padded rows
+         (1000, 1000, 520),  # M, N and K tails together
+         (100, 72, 4160),  # M and N smaller than one tile
+         (256, 256, 128),  # K_ITERS == NUM_BUFFERS: steady-state loop never runs
+         ),
+    )
+    def test_tlx_gfx1250_tdm_template(self, op_name, col_major_b, shape) -> None:
+        with self._gfx1250_tdm_compile():
+            self._check_gfx1250_tdm(op_name, *shape, col_major_b)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize("col_major_b", (False, True))
+    def test_tlx_gfx1250_tdm_template_bf16(self, op_name, col_major_b) -> None:
+        # bf16 output rounding: |C| reaches ~100 at K=4160.
+        with self._gfx1250_tdm_compile():
+            self._check_gfx1250_tdm(op_name, 1000, 1000, 4160, col_major_b, torch.bfloat16, atol=1.0)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("col_major_b", (False, True))
+    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b) -> None:
+        # Autotune only proves the winner. Compile each config alone so a config
+        # that reads past a tail cannot hide behind a faster correct one.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic
+        get_configs = _tlx_registry._Gfx1250MMTDMTemplateConfigHeuristic._get_template_configs_impl
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b)
+        expected = torch.mm(*args)
+        idx = 0
+        while True:
+
+            def _only_idx(instance, kernel_inputs, op_name, idx=idx):
+                for i, kwargs in enumerate(get_configs(instance, kernel_inputs, op_name)):
+                    if i == idx:
+                        yield kwargs
+
+            with self._gfx1250_tdm_compile(), mock.patch.object(heuristic, "_get_template_configs_impl", _only_idx):
+                actual, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), *args)
+            # Past the last config the template is no longer offered and force
+            # mode falls back to the non-TLX choice.
+            if "tlx_gfx1250_mm_tdm" not in "\n".join(code):
+                break
+            with self.subTest(config=idx):
+                torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+            idx += 1
+        # Column-major B: 3 BLOCK_K=64 tiles x 2 paddings + 1 BLOCK_K=128 tile, each
+        # with and without WMMA queuing. Row-major B: 4 tiles x 2.
+        self.assertEqual(idx, 14 if col_major_b else 8)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    def test_tlx_gfx1250_tdm_dynamic_m_does_not_recompile(self, op_name) -> None:
+        from torch._dynamo.utils import counters
+
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        compiled = torch.compile(fn, fullgraph=True, dynamic=None)
+        with self._gfx1250_tdm_compile():
+            counters.clear()
+            for i, m in enumerate((1000, 1536, 333)):
+                args = _gfx1250_tdm_args(op_name, m, 1024, 512, col_major_b=True)
+                torch._dynamo.mark_dynamic(args[-2], 0)
+                # run_and_get_code resets dynamo, so only the first call may use it.
+                if i == 0:
+                    actual, code = run_and_get_code(compiled, *args)
+                    self.assertIn(f"tlx_gfx1250_{op_name}_tdm", "\n".join(code))
+                else:
+                    actual = compiled(*args)
+                torch.testing.assert_close(actual, fn(*args), atol=0.05, rtol=0.05)
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    def test_tlx_gfx1250_tdm_not_offered(self) -> None:
+
+        def code_for(a, b):
+            torch._dynamo.reset()
+            _, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), a, b)
+            return "\n".join(code)
+
+        def randn(*shape):
+            return torch.randn(shape, device=GPU_TYPE, dtype=torch.float16)
+
+        with self._gfx1250_tdm_compile(mode="allow"):
+            with self.subTest("contiguous K=1894: rows not 128-byte aligned"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 1894), randn(1024, 1894).t()))
+            with self.subTest("K=100: below NUM_BUFFERS * BLOCK_K"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm",
+                                 code_for(*_gfx1250_tdm_args("mm", 1024, 1024, 100, col_major_b=True)))
+            with self.subTest("fp32"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 512).float(), randn(512, 1024).float()))
 
     @unittest.skipIf(not is_gfx942(), "Need AMD MI300X (gfx942)")
     @parametrize("shape", ((440, 4096, 1093), (902, 4096, 1091), (440, 4096, 2048), (2020, 4096, 1091),
@@ -3128,12 +3273,10 @@ class TestHopperMMTemplate(TestCase):
     ))
     @parametrize("op", ("mm", "addmm"))
     def test_dynamic_m(self, template, marker, k, op):
-        """A dynamic M leaves A's TMA descriptor with a symbolic shape. A launcher
-        that reads dynamic sizes at launch builds it on the host; otherwise it is
-        built on the device. B's, all static, stays on the host either way. A
-        second M reuses the compiled kernel and must not reuse A's descriptor."""
-        from torch._inductor.runtime import triton_heuristics
-
+        """A dynamic M leaves A's TMA descriptor with a symbolic shape; the launcher
+        builds it on the host from the dynamic size it reads at launch. B's, all
+        static, stays on the host too. A second M reuses the compiled kernel and
+        must not reuse A's descriptor."""
         bias = torch.randn(256, device=GPU_TYPE, dtype=torch.float16)
         fn = torch.mm if op == "mm" else functools.partial(torch.addmm, bias)
         with config.patch({**_HOPPER_ADDMM_PATCH, "test_configs.autotune_choice_name_regex": template}):
@@ -3148,11 +3291,79 @@ class TestHopperMMTemplate(TestCase):
                     generated = "\n".join(code)
         self.assertIn(marker, generated)
         self.assertNotIn("desc_b = tl.make_tensor_descriptor(", generated)
-        if getattr(triton_heuristics, "HOST_TMA_SYMBOLIC_DIMS", False):
-            self.assertNotIn("tl.make_tensor_descriptor(base=arg_A", generated)
-            self.assertRegex(generated, r"'arg_A': \{'block_shape': \[[0-9, ]+\], 'shape': \['ks0'")
+        self.assertNotIn("tl.make_tensor_descriptor(base=A", generated)
+        self.assertRegex(generated, r"'arg_A': \{'block_shape': \[[0-9, ]+\], 'shape': \['ks0'")
+
+    @parametrize("template,marker,k", (
+        ("tlx_hopper_gemm_ws", _HOPPER_WS, 1096),
+        ("tlx_hopper_gemm_small_k", _HOPPER_SMALL_K, 256),
+    ))
+    @parametrize("op", ("mm", "addmm"))
+    @parametrize("compile_time_autotune", (True, False))
+    def test_dynamic_m_cpp_wrapper(self, template, marker, k, op, compile_time_autotune):
+        """Under the C++ wrapper with compile-time autotuning (AOTInductor's
+        default), the kernel's call wrapper builds both host-side TMA descriptors,
+        A's from the dynamic size ks0 it takes as a parameter, so neither is built
+        on the device. A second M reuses the compiled kernel with a descriptor of
+        the new shape. The lazy-compile wrapper cannot take a template's host-side
+        descriptor, so there both stay on the device."""
+        bias = torch.randn(256, device=GPU_TYPE, dtype=torch.float16)
+        fn = torch.mm if op == "mm" else functools.partial(torch.addmm, bias)
+        with config.patch({
+                **_HOPPER_ADDMM_PATCH,
+                "cpp_wrapper": True,
+                "triton.autotune_at_compile_time": compile_time_autotune,
+                "test_configs.autotune_choice_name_regex": template,
+        }):
+            counter = CompileCounterWithBackend("inductor")
+            compiled = torch.compile(fn, backend=counter)
+            for m in (706, 300):
+                a, b = _operands((m, 256, k), "nt", torch.float16)
+                torch._dynamo.mark_dynamic(a, 0)
+                expected = (a.float() @ b.float() + (bias.float() if op == "addmm" else 0)).half()
+                if m == 706:
+                    # run_and_get_code resets dynamo, so only the first M goes through it.
+                    actual, code = run_and_get_code(compiled, a, b)
+                    generated = "\n".join(code)
+                else:
+                    actual = compiled(a, b)
+                torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+        self.assertEqual(counter.frame_count, 1, "a second M must reuse the compiled code")
+        self.assertIn(marker, generated)
+        if compile_time_autotune:
+            self.assertNotIn("tl.make_tensor_descriptor(base=A", generated)
+            self.assertNotIn("tl.make_tensor_descriptor(base=B", generated)
+            self.assertIn("arg_A_tma_tensor_", generated)
+            self.assertRegex(generated, r"arg_A\.global_shape\[0\] = static_cast<uint64_t>\(ks0\);")
         else:
-            self.assertIn("desc_a = tl.make_tensor_descriptor(", generated)
+            self.assertIn("tl.make_tensor_descriptor(base=A", generated)
+            self.assertNotIn("_tma_tensor_", generated)
+
+    @parametrize("cpp_wrapper", (False, True))
+    def test_host_tma_offset_operand(self, cpp_wrapper):
+        """A view with a storage offset (here a column slice taken inside the
+        graph) keeps a device-side descriptor: the template moves its pointer by
+        the offset in the kernel, which a host-side descriptor cannot carry. The
+        other operand keeps its host descriptor."""
+        m, k, n, skip = 706, 1096, 256, 16
+        x = torch.randn(m, k + skip, device=GPU_TYPE, dtype=torch.float16)
+        b = torch.randn(n, k, device=GPU_TYPE, dtype=torch.float16).t()
+
+        def fn(x, b):
+            return x[:, skip:] @ b
+
+        patch = {**_HOPPER_ADDMM_PATCH, "test_configs.autotune_choice_name_regex": "tlx_hopper_gemm_ws"}
+        if cpp_wrapper:
+            patch.update({"cpp_wrapper": True, "triton.autotune_at_compile_time": True})
+        with config.patch(patch):
+            torch._dynamo.mark_dynamic(x, 0)
+            actual, code = run_and_get_code(torch.compile(fn), x, b)
+        torch.testing.assert_close(actual, (x[:, skip:].float() @ b.float()).half(), atol=2e-2, rtol=2e-2)
+        generated = "\n".join(code)
+        self.assertIn(_HOPPER_WS, generated)
+        self.assertIn(f"A = arg_A + {skip}", generated)
+        self.assertIn("tl.make_tensor_descriptor(base=A", generated)
+        self.assertNotIn("tl.make_tensor_descriptor(base=B", generated)
 
     @parametrize("block_n", (192, 96))
     @parametrize("bias_shape", ("n", "mn"))
@@ -5891,10 +6102,12 @@ class TestTargetDetection(TestCase):
             Gfx942,
             Gfx950,
             Gfx1250,
+            Sm80,
             Sm90,
             Sm100,
         )
 
+        self.assertTrue(issubclass(Sm90, Sm80))
         self.assertTrue(issubclass(Sm100, Sm90))
         self.assertTrue(issubclass(Gfx950, Gfx942))
         # gfx1250 is a separate lineage, so it cannot inherit CDNA4's facts.
@@ -5907,7 +6120,7 @@ class TestTargetDetection(TestCase):
         from triton.language.extra.tlx.hw.resources import has_tmem
 
         self.assertTrue(has_tmem(Sm100))
-        for spec in (Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
+        for spec in (Sm80, Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
             self.assertFalse(has_tmem(spec), spec.__name__)
             with self.assertRaises(AttributeError):
                 spec.tmem_columns()
@@ -6419,6 +6632,116 @@ class TestSm90FlexBackward(TestCase):
         # GQA and Q_LEN > 64.
         self._check(*self._inputs(4, 4, 32, 300, 80, False, Hkv=1), eligible=False, enable_gqa=True)
         self._check(*self._inputs(4, 2, 96, 300, 80, False), eligible=False)
+
+
+@unittest.skipIf(not has_tlx(), "TLX not available")
+class TestGfx1250TDMHeuristic(TestCase):
+    """Config selection for the gfx1250 TDM template. Needs no MI450X."""
+
+    def _configs(self, a, b, dtype=torch.float16, sizevars=None):
+        """Configs for mm(a, b); a and b are (size, stride[, offset]) tuples."""
+        from torch._inductor.kernel_inputs import MMKernelInputs
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        device = torch.device("cuda")
+        inputs = MMKernelInputs(
+            [ir.Buffer(name=name, layout=ir.FixedLayout(device, dtype, *spec)) for name, spec in (("a", a), ("b", b))])
+        graph = mock.Mock(sizevars=sizevars or SizeVarAllocator(), unaligned_buffers=set())
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic()
+        with (
+                V.set_graph_handler(graph),
+                mock.patch.object(_tlx_registry, "current_target") as target,
+                mock.patch.object(_tlx_registry, "_gfx1250_tdm_device", return_value=True),
+        ):
+            target.return_value.is_gfx1250 = True
+            return list(heuristic._get_template_configs_impl(inputs, "mm"))
+
+    @staticmethod
+    def _tiles(configs):
+        return [(c["BLOCK_K"], c["B_PAD"]) for c in configs]
+
+    def test_column_major_b_skips_duplicate_padding(self) -> None:
+        # [128:+8] and [BLOCK_K:+8] are the same layout when BLOCK_K == 128.
+        configs = self._configs(((1024, 4096), (4096, 1)), ((4096, 1024), (1, 4096)))
+        tiles = self._tiles(configs)
+        self.assertEqual(sorted(set(p for bk, p in tiles if bk == 128)), [1])
+        self.assertEqual(sorted(set(p for bk, p in tiles if bk == 64)), [1, 2])
+        self.assertEqual(len(tiles), len(set(map(str, configs))))
+        self.assertEqual(len(configs), 14)
+
+    def test_row_major_b_has_no_padding_variants(self) -> None:
+        configs = self._configs(((1024, 4096), (4096, 1)), ((4096, 1024), (1024, 1)))
+        self.assertEqual({p for _, p in self._tiles(configs)}, {0})
+        self.assertEqual(len(configs), 8)
+
+    def test_k_tail_is_offered(self) -> None:
+        # K=520 in rows padded to 576: every tile has a K tail; the template
+        # zero-fills it, so the heuristic must still offer all tiles.
+        configs = self._configs(((1000, 520), (576, 1)), ((520, 1000), (1, 576)))
+        self.assertEqual(len(configs), 14)
+
+    def test_small_k_drops_tiles_that_cannot_fill_the_ring(self) -> None:
+        configs = self._configs(((1024, 192), (192, 1)), ((192, 1024), (1024, 1)))
+        self.assertEqual({bk for bk, _ in self._tiles(configs)}, {64})
+        self.assertEqual(self._configs(((1024, 64), (64, 1)), ((64, 1024), (1024, 1))), [])
+
+    def test_rejects_unsupported_operands(self) -> None:
+        for name, a, b, dtype in (
+            ("fp32", ((1024, 512), (512, 1)), ((512, 1024), (1024, 1)), torch.float32),
+            ("unaligned rows", ((1024, 1894), (1894, 1)), ((1894, 1024), (1, 1894)), torch.float16),
+            ("column-major A", ((1024, 512), (1, 1024)), ((512, 1024), (1024, 1)), torch.float16),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._configs(a, b, dtype), [])
+
+    def test_dynamic_m_is_not_pinned(self) -> None:
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        m = shape_env.create_symbol(1000, source=ConstantSource("m"), dynamic_dim=DimDynamic.DYNAMIC)
+        configs = self._configs(((m, 512), (512, 1)), ((512, 1024), (1, 512)), sizevars=SizeVarAllocator(shape_env))
+        self.assertEqual(len(configs), 14)
+        # guard_int would pin m to its hint and recompile for every new M.
+        self.assertNotIn(m, shape_env.replacements)
+        value_range = shape_env.var_to_range[m]
+        self.assertNotEqual(value_range.lower, value_range.upper)
+
+    def test_rejects_symbolic_stride_or_offset(self) -> None:
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        s = shape_env.create_symbol(512, source=ConstantSource("s"), dynamic_dim=DimDynamic.DYNAMIC)
+        b = ((512, 1024), (1, 512))
+        for name, a in (("stride", ((1024, 512), (s, 1))), ("offset", ((1024, 512), (512, 1), s))):
+            with self.subTest(name):
+                self.assertEqual(self._configs(a, b, sizevars=SizeVarAllocator(shape_env)), [])
+                self.assertNotIn(s, shape_env.replacements)
+
+    def test_should_run_requires_gfx1250(self) -> None:
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic()
+        for mode in ("allow", "force"):
+            for is_gfx1250 in (True, False):
+                with (
+                        self.subTest(mode=mode, is_gfx1250=is_gfx1250),
+                        config.patch({"triton.tlx_mode": mode}),
+                        mock.patch.object(_tlx_registry, "current_target") as target,
+                ):
+                    target.return_value.is_gfx1250 = is_gfx1250
+                    self.assertIs(heuristic.should_run(mock.sentinel.inputs), is_gfx1250)
+
+    def test_device_probe_failure_skips_template(self) -> None:
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        for error in (RuntimeError, AssertionError):
+            with self.subTest(error=error.__name__), mock.patch("torch.cuda.get_device_properties",
+                                                                side_effect=error("not initialized")):
+                self.assertFalse(_tlx_registry._gfx1250_tdm_device(torch.device("cuda")))
+        self.assertFalse(_tlx_registry._gfx1250_tdm_device(None))
+        self.assertFalse(_tlx_registry._gfx1250_tdm_device(torch.device("cpu")))
 
 
 class TestWarppipeInt32Gate(TestCase):

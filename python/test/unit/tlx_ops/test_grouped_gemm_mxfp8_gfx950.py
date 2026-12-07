@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton._internal_testing import is_hip_cdna4, run_in_process, swizzle_scale_to_5d
-from triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950 import _quad_tile
+from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950 import _quad_tile
 
 pytestmark = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 
@@ -44,7 +44,7 @@ def _call(inputs, *, out=None, num_sms=None, sf_layout="natural"):
 
 
 def _call_backend(inputs, config, *, out=None, num_sms=None, sf_layout="natural"):
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950 import grouped_gemm_mxfp8
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950 import grouped_gemm_mxfp8
 
     return grouped_gemm_mxfp8(*inputs, out=out, num_sms=num_sms, sf_layout=sf_layout, config=config)
 
@@ -135,7 +135,7 @@ def _run_invalid_split_values(split_sizes):
 
 def test_grouped_gemm_mxfp8_gfx950_catalog_entry():
     from triton.tlx.ops._catalog import CATALOG, impl_for
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950 import grouped_gemm_mxfp8
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950 import grouped_gemm_mxfp8
 
     specs = [spec for spec in CATALOG if spec.op == "grouped_gemm_mxfp8" and spec.arch == "gfx950"]
     assert len(specs) == 1
@@ -169,8 +169,8 @@ def test_grouped_gemm_mxfp8_gfx950_numerics(config, split_sizes, n, k):
 
 @pytest.mark.parametrize("operand", ["a", "b"])
 def test_grouped_gemm_mxfp8_gfx950_generic_large_row_offsets(operand):
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8._scales import prepare_scales
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950 import _generic_tile
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import prepare_scales
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950 import _generic_tile
 
     block = 128
     # Only the final tile executes. Its first row*K offset is exactly 2**31.
@@ -248,7 +248,7 @@ def _mxfp8_quadrant_test_tile(x, w, out, xs, ws, m, n, k, pid_m, pid_n, N_ALIGNE
 
 @pytest.mark.parametrize("operand", ["a", "b"])
 def test_grouped_gemm_mxfp8_gfx950_quadrant_large_input_offsets(operand):
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8._scales import prepare_scales
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import prepare_scales
 
     # Both halves exceed signed i32. B also has a ragged final half, and the
     # odd K tile covers scalar tail loads in addition to direct-to-LDS loads.
@@ -276,7 +276,7 @@ def test_grouped_gemm_mxfp8_gfx950_quadrant_large_input_offsets(operand):
 
 
 def test_grouped_gemm_mxfp8_gfx950_quadrant_large_output_offsets():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8._scales import prepare_scales
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import prepare_scales
 
     m, n, k = 33024, 65536, 128
     x = torch.full((m, k), 0x38, device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -292,7 +292,7 @@ def test_grouped_gemm_mxfp8_gfx950_quadrant_large_output_offsets():
 
 
 def test_grouped_gemm_mxfp8_gfx950_quadrant_buffer_span_falls_back():
-    from triton.tlx.ops.kernels.grouped_gemm_mxfp8.gfx950 import _pick_config
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp.gfx950 import _pick_config
 
     # At K=2**24, one 128-row FP8 half exceeds the descriptor byte range.
     assert _pick_config(65536, 512, 256, k=(1 << 24) - 128)["TILE_MODE"] == 0
