@@ -45,7 +45,6 @@ def amd_fa_cluster_vector_combine_codegen_gfx950(fresh_triton_cache, gfx950_beta
     return baseline, disabled
 
 
-
 @pytest.mark.skip(reason="Broken on 3.8; fails in mi350-tlx-test CI")
 def test_amd_fa_cluster_vector_combine_opt_out_reduces_transfers_gfx950(amd_fa_cluster_vector_combine_codegen_gfx950):
     baseline, disabled = amd_fa_cluster_vector_combine_codegen_gfx950
@@ -61,4 +60,3 @@ def test_amd_fa_cluster_vector_combine_opt_out_reduces_transfers_gfx950(amd_fa_c
     assert transfer_count(baseline_asm) == 0
     assert baseline.metadata.disable_vector_combine is False
     assert disabled.metadata.disable_vector_combine is True
-
