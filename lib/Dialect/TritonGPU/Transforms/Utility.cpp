@@ -2066,9 +2066,9 @@ std::optional<bool> getBoolFromConstant(Value cst) {
 }
 
 bool placesLdsByHand(ModuleOp mod) {
-  for (StringRef name : {tlx::AttrHasTLXOpsName,
-                         tlx::AttrHasExplicitLocalMemAccessName,
-                         tlx::AttrHasWarpSpecOpsName}) {
+  for (StringRef name :
+       {tlx::AttrHasTLXOpsName, tlx::AttrHasExplicitLocalMemAccessName,
+        tlx::AttrHasWarpSpecOpsName}) {
     if (auto attr = mod->getAttrOfType<BoolAttr>(name); attr && attr.getValue())
       return true;
   }
