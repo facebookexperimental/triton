@@ -1146,6 +1146,8 @@ def local_load(
     rematerialize_coordinates: tl.constexpr = False,
     rematerialize_coordinates_group: tl.constexpr = None,
     _semantic=None,
+    *,
+    tmem_no_sink: tl.constexpr = False,
 ) -> tl.tensor:
     """
     Loads buffer from local or tensor memory into a distributed tensor.
@@ -1177,6 +1179,10 @@ def local_load(
     among local loads with the same integer group in a basic block. Use it for
     adjacent independent loads that should reuse address arithmetic without
     extending the coordinate lifetime outside that region.
+
+    ``tmem_no_sink=True`` keeps this Blackwell tensor-memory load at its
+    current position during TMEM interleaving. Use it to issue a load early
+    when overlapping its latency outweighs extending the value's live range.
     """
     block_type = tl.block_type(src.type.element_ty, src.type.shape)
     storage = src.type.storage
@@ -1194,6 +1200,9 @@ def local_load(
     assert not (rematerialize_coordinates and rematerialize_coordinates_group is not None), (
         "rematerialize_coordinates and rematerialize_coordinates_group "
         "are mutually exclusive")
+    tmem_no_sink = tl._unwrap_if_constexpr(tmem_no_sink)
+    assert isinstance(tmem_no_sink, bool), "tmem_no_sink must be a constexpr bool"
+    assert not tmem_no_sink or storage == tlx.storage_kind.tmem, "tmem_no_sink requires a tensor-memory load"
     if storage == tlx.storage_kind.tmem:
         _assert_blackwell_for_tmem(_semantic.builder.options.arch)
         if layout is not None:
@@ -1202,11 +1211,11 @@ def local_load(
             # it as a hard anchor instead of rewriting it to a preferred layout.
             enc = layout.to_ir(_semantic.builder, src.type.shape, src.type.element_ty)
             load_handle = _semantic.builder.create_tmem_load(src.handle, enc, token.handle if token else None,
-                                                             userLayout=True)
+                                                             userLayout=True, noSink=tmem_no_sink)
             return tl.tensor(load_handle, block_type)
         tmem_compatible_layout_encoding = _create_tmem_compatible_tensor_layout_encoding(_semantic.builder, src)
         load_handle = _semantic.builder.create_tmem_load(src.handle, tmem_compatible_layout_encoding,
-                                                         token.handle if token else None)
+                                                         token.handle if token else None, noSink=tmem_no_sink)
         output = _semantic.builder.create_release_layout(load_handle, relaxed=True)
         return tl.tensor(output, block_type)
     else:
