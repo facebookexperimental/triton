@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 from triton._filecheck import filecheck_test, run_filecheck_test, run_parser
 from triton._C.libtriton import ir
 from triton.backends.compiler import GPUTarget
@@ -128,6 +129,18 @@ def test_store_int_to_bool():
         tl.store(output_ptr, value)
 
     run_filecheck_test(kernel, args=(MockTensor(tl.int1), 256))
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_bool_parameter_annotation(flag):
+
+    @triton.jit
+    def kernel(out, flag: bool):
+        # CHECK: arith.select %arg1,
+        tl.store(out, tl.where(flag, 7.0, 9.0))
+        tl.static_assert(flag.dtype == tl.int1)
+
+    run_filecheck_test(kernel, args=(MockTensor(tl.float32), flag))
 
 
 @pytest.mark.parametrize("dtype",
@@ -1361,6 +1374,36 @@ def test_for_loop_iv_modification():
         anchor(i)
 
 
+@pytest.mark.parametrize("jit", [triton.jit, gluon.jit])
+@pytest.mark.parametrize("operand", ["lower", "upper", "step"])
+@pytest.mark.parametrize("src_dtype", [tl.int1, tl.int8, tl.uint8, tl.int16, tl.uint16], ids=str)
+@pytest.mark.parametrize("iv_dtype", [tl.int32, tl.uint32, tl.int64, tl.uint64], ids=str)
+def test_for_loop_operand_extension(jit, operand, src_dtype, iv_dtype):
+    language = tl if jit is triton.jit else gl
+
+    @jit
+    def kernel(X, IV_DTYPE: tl.constexpr, OPERAND: tl.constexpr):
+        value = language.load(X)
+        lower = language.full((), 0, IV_DTYPE)
+        upper = language.full((), 10, IV_DTYPE)
+        step = language.full((), 1, IV_DTYPE)
+        if OPERAND == "lower":
+            lower = value
+        elif OPERAND == "upper":
+            upper = value
+        else:
+            step = value
+        for i in range(lower, upper, step):
+            language.store(X, i)
+
+    module = run_parser(kernel, args=(MockTensor(src_dtype), iv_dtype, operand))
+    widths = f"i{src_dtype.int_bitwidth} to i{iv_dtype.int_bitwidth}"
+    extensions = [line for line in module.str_nodebug().splitlines() if "arith.ext" in line and widths in line]
+    assert len(extensions) == 1
+    expected_op = "arith.extsi" if src_dtype in (tl.int8, tl.int16) else "arith.extui"
+    assert expected_op in extensions[0]
+
+
 @pytest.mark.interpreter
 def test_constexpr_return():
 
@@ -2194,6 +2237,34 @@ def test_cache_policy_ir_attrs():
         tl.store(Out + offsets, value, cache_modifier=".wt", eviction_policy="evict_last")
 
     run_filecheck_test(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 128))
+
+
+@filecheck_test
+@triton.jit
+def test_debug_barrier_scope():
+    # CHECK-LABEL: test_debug_barrier_scope
+    # CHECK: ttg.barrier all
+    tl.debug_barrier()
+    # CHECK-NEXT: ttg.barrier all
+    tl.debug_barrier(scope="cta")
+    # CHECK-NEXT: ttg.barrier gpu all
+    tl.debug_barrier(scope="gpu")
+
+
+@pytest.mark.parametrize("scope", ["sys", "warp", "block"])
+def test_debug_barrier_invalid_scope(scope):
+
+    @triton.jit
+    def kernel(SCOPE: tl.constexpr):
+        tl.debug_barrier(scope=SCOPE)
+
+    with pytest.raises(CompilationError) as exc_info:
+        run_parser(kernel, args=(scope, ))
+    error = exc_info.value
+    while error.__cause__ is not None:
+        error = error.__cause__
+    assert isinstance(error, ValueError)
+    assert str(error) == f"debug_barrier scope must be 'cta' or 'gpu', got {scope!r}"
 
 
 def test_amd_partitioned_layout_constexpr_cache_identity():
