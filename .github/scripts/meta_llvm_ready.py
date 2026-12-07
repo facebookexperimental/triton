@@ -238,6 +238,27 @@ def describe_candidate(repo, kind, old, receipt, assets, base):
                           assets[ready_name(kind, sha, build)]['browser_download_url'], base, compare)
 
 
+def warn_if_candidate_pin_changed(repo, path, base, current_pin, pull):
+    url = pull['html_url']
+    head = pull['head']['sha']
+    try:
+        compare = github_json(f'repos/{repo}/compare/{base}...{head}?per_page=1')
+        merge_base = compare['merge_base_commit']['sha']
+        if merge_base == base:
+            return
+        candidate_base_pin = read_manifest(repo, path, merge_base)
+    except subprocess.CalledProcessError:
+        print(f'::warning::Could not check the LLVM baseline for {url}.', flush=True)
+        return
+    before = (candidate_base_pin['llvm_hash'], candidate_base_pin['build_number'])
+    after = (current_pin['llvm_hash'], current_pin['build_number'])
+    if before != after:
+        print(
+            f'::warning::{url}: The LLVM pin on main changed from {before[0][:8]} build {before[1]} '
+            f'to {after[0][:8]} build {after[1]}. Refresh the existing candidate and rerun GPU tests '
+            'and perf smoke before landing.', flush=True)
+
+
 def ensure_candidate_pr(repo, candidate, platforms):
     """Create the candidate's draft PR; return {'url', 'old'}, or None when there is nothing to hand off."""
     validated = validated_candidate(repo, candidate, platforms)
@@ -257,6 +278,7 @@ def ensure_candidate_pr(repo, candidate, platforms):
     pages = github_json(f'repos/{repo}/pulls?state=open&per_page=100', paginate=True)
     for pull in (pull for page in pages for pull in page):
         if pull['head']['ref'] == branch or pull['head']['ref'].startswith(branch + '-'):
+            warn_if_candidate_pin_changed(repo, path, base, old, pull)
             return {'url': pull['html_url'], 'old': old['llvm_hash']}
     pages = github_json(f'repos/{repo}/pulls?state=closed&head=facebookexperimental:{quote(branch, safe="")}',
                         paginate=True)
