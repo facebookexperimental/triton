@@ -2140,6 +2140,7 @@ def test_mm_invariance_focus_shapes_have_small_m_dispatch(shape):
 
 
 def test_mm_focus_shapes_do_not_use_small_m_invariance_fallback(monkeypatch):
+
     def fail(*_args):
         raise AssertionError("normal dispatch reached the invariance-only fallback")
 
