@@ -2719,8 +2719,10 @@ def generic_linear_layout_kernel():
 @pytest.mark.parametrize("target", ALL_TARGETS)
 def test_generic_linear_layout(target, capfd):
     if target.backend != "hip":
-        with pytest.raises(RuntimeError, match="error encountered during parsing"):
-            run_parser(generic_linear_layout_kernel, target=target)
+        # FBTriton skips the verifier after parsing (see ast_to_ttir), so verify
+        # the parsed module explicitly.
+        mod = run_parser(generic_linear_layout_kernel, target=target)
+        assert not mod.verify()
         assert "should be permutation matrices with zero columns" in "".join(capfd.readouterr())
     else:
         mod = run_parser(generic_linear_layout_kernel, target=target)
