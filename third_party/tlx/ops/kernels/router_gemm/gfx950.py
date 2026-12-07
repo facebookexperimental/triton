@@ -119,7 +119,7 @@ def _gemv_kernel(X, W, OUT, stride_x, N: tl.constexpr, K: tl.constexpr, BLOCK_N:
 @triton.jit
 def _mfma_kernel(X, W, P, M, stride_x, N: tl.constexpr, K: tl.constexpr, K_PER_SPLIT: tl.constexpr,
                  BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, ROW64: tl.constexpr,
-                 ACCUM_K: tl.constexpr = 0):
+                 ACCUM_K: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_k = tl.program_id(1)
     pid_m = tl.program_id(2)
@@ -163,12 +163,12 @@ def router_gemm_partials(x, weight, out=None):
     if splits == 1:
         if out is None:
             out = torch.empty(T, E, device=x.device, dtype=torch.float32)
-        _mfma_kernel[grid](x, weight, out, T, x.stride(0), E, K, K, block_m, block_n, block_k, row64,
+        _mfma_kernel[grid](x, weight, out, T, x.stride(0), E, K, K, block_m, block_n, block_k, row64, 0,
                            num_warps=num_warps, num_stages=num_stages)
         return out, 1
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= INT32_OFFSETS
-    _mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, K // splits, block_m, block_n, block_k, row64,
+    _mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, K // splits, block_m, block_n, block_k, row64, 0,
                        num_warps=num_warps, num_stages=num_stages)
     return partials, splits
 
