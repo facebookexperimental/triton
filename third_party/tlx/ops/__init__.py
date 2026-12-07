@@ -2158,14 +2158,15 @@ def flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seq
     key/value rows ``cu_seqlens_k[b]:cu_seqlens_k[b + 1]``; both offset tensors
     are int32 ``(batch + 1,)``. ``max_seqlen_q`` must bound every query length
     (it sizes the grid); ``max_seqlen_k`` must bound every key length on sm100
-    (it sizes the backward grid) and is otherwise accepted for flash-attn API
-    parity. K/V may have fewer heads than Q (GQA) if they divide its head count.
+    (it sizes the backward grid), sizes the KV split on sm80, and is otherwise
+    accepted for flash-attn API parity. K/V may have fewer heads than Q (GQA) if
+    they divide its head count.
     Causal masking is bottom-right aligned: query ``i`` sees keys
     ``j <= i + k_len - q_len``, and a query row that sees no key returns zeros.
-    ``window_size=(left, right)`` (sm100 only) further limits query ``i`` to keys
+    ``window_size=(left, right)`` (sm100 and sm80 only) further limits query ``i`` to keys
     ``i + k_len - q_len - left <= j <= i + k_len - q_len + right``, as in
     flash-attn; ``-1`` leaves a side unbounded and ``causal`` sets ``right`` to 0.
-    sm100 is differentiable; sm90 and gfx950 are forward-only.
+    sm100 is differentiable; sm90, sm80 and gfx950 are forward-only.
     `sm_scale` defaults to `HEAD_DIM ** -0.5` and must be positive and finite.
     Returns the output only (no log-sum-exp). Output rows not covered by ``cu_seqlens_q`` are left
     uninitialized.

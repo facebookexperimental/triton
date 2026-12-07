@@ -441,27 +441,28 @@ struct FpToFpOpConversion
       auto outElementType = getTypeConverter()->convertType(dstElementType);
       auto outType = vec_ty(outElementType, packSize);
       Value result;
+      // The conversions store their first source in the most significant
+      // lane of the result, so pass the pack in reverse to keep element j in
+      // lane j.
       if (packSize == 4) {
         Value src = b.undef(vec_ty(f32Ty, 4));
-        for (auto [j, v] : llvm::enumerate(srcPack))
+        for (auto [j, v] : llvm::enumerate(llvm::reverse(srcPack)))
           src = b.insert_element(src, v, b.i32_val(j));
         result = NVVM::ConvertF32x4ToF8x4Op::create(
             rewriter, loc, outType, src, rbits,
             /*relu=*/rewriter.getBoolAttr(false),
             TypeAttr::get(dstElementType));
       } else {
-        // The first element goes to the upper half, as in the PTX operand
-        // order this lowering has always used.
         auto rnd = NVVM::FPRoundingMode::RS;
         auto sat = NVVM::SaturationMode::SATFINITE;
         result =
             dstElementType.isBF16()
                 ? NVVM::ConvertF32x2ToBF16x2Op::create(rewriter, loc, outType,
-                                                       srcPack[0], srcPack[1],
+                                                       srcPack[1], srcPack[0],
                                                        rbits, rnd, sat)
                       .getResult()
                 : NVVM::ConvertF32x2ToF16x2Op::create(rewriter, loc, outType,
-                                                      srcPack[0], srcPack[1],
+                                                      srcPack[1], srcPack[0],
                                                       rbits, rnd, sat)
                       .getResult();
       }
