@@ -221,3 +221,41 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
     tt.return %value : tensor<16x64xf16, #ptr>
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+                   ttg.target = "hip:gfx950",
+                   "ttg.threads-per-warp" = 64 : i32} {
+  // An aligned i8 store selects 16 elements per thread. A related load that
+  // is as wide without the unaligned capability does not hold a masked load
+  // at its own 8-element width: both loads take the store's layout, as on
+  // other targets.
+  // CHECK: #[[$WIDE16:.*]] = #ttg.blocked<{sizePerThread = [16]
+  // CHECK-LABEL: @masked_load_with_aligned_load
+  // CHECK: tt.load {{.*}} : tensor<4096x!tt.ptr<f16>, #[[$WIDE16]]>
+  // CHECK: tt.load {{.*}} : tensor<4096x!tt.ptr<f16>, #[[$WIDE16]]>
+  // CHECK: tt.store {{.*}} : tensor<4096x!tt.ptr<i8>, #[[$WIDE16]]>
+  tt.func @masked_load_with_aligned_load(
+      %a: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %b: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %out: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+      %mask: tensor<4096xi1, #blocked>) {
+    %range = tt.make_range {end = 4096 : i32, start = 0 : i32} : tensor<4096xi32, #blocked>
+    %aBases = tt.splat %a : !tt.ptr<f16> -> tensor<4096x!tt.ptr<f16>, #blocked>
+    %aPtrs = tt.addptr %aBases, %range : tensor<4096x!tt.ptr<f16>, #blocked>, tensor<4096xi32, #blocked>
+    %bBases = tt.splat %b : !tt.ptr<f16> -> tensor<4096x!tt.ptr<f16>, #blocked>
+    %bPtrs = tt.addptr %bBases, %range : tensor<4096x!tt.ptr<f16>, #blocked>, tensor<4096xi32, #blocked>
+    %other = arith.constant dense<0.0> : tensor<4096xf16, #blocked>
+    %aligned = tt.load %aPtrs : tensor<4096x!tt.ptr<f16>, #blocked>
+    %masked = tt.load %bPtrs, %mask, %other : tensor<4096x!tt.ptr<f16>, #blocked>
+    %sum = arith.addf %aligned, %masked : tensor<4096xf16, #blocked>
+    %bytes = arith.fptosi %sum : tensor<4096xf16, #blocked> to tensor<4096xi8, #blocked>
+    %outBases = tt.splat %out : !tt.ptr<i8> -> tensor<4096x!tt.ptr<i8>, #blocked>
+    %outPtrs = tt.addptr %outBases, %range : tensor<4096x!tt.ptr<i8>, #blocked>, tensor<4096xi32, #blocked>
+    tt.store %outPtrs, %bytes : tensor<4096x!tt.ptr<i8>, #blocked>
+    tt.return
+  }
+}

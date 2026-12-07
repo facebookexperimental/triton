@@ -82,11 +82,13 @@ unsigned getElementBitWidth(RankedTensorType type);
 bool containsPinnedEncoding(Attribute encoding);
 
 // Calculate the optimal number of elements per thread for a given operation
-// along an axis with greatest continuity.
+// along an axis with greatest continuity. `allowUnalignedLoad = false` ignores
+// the target's unaligned vector load capability.
 unsigned
 getNumElementsPerThread(Operation *op, SmallVector<unsigned> order,
                         triton::ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                        ArrayRef<int64_t> shape, unsigned maxVecBits = 128);
+                        ArrayRef<int64_t> shape, unsigned maxVecBits = 128,
+                        bool allowUnalignedLoad = true);
 
 inline bool hasNpotShape(RankedTensorType ty) {
   return llvm::any_of(ty.getShape(), [](int64_t d) {

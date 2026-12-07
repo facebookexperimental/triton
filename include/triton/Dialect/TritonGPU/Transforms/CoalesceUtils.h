@@ -23,9 +23,9 @@ public:
 
 private:
   // Whether another op with the same shape and contiguity order in op's slice
-  // can use unaligned vectorized loads. Kept as a direct slice walk (see the
-  // .cpp) so masked and volatile loads preserve their exact pre-refactor
-  // predicate; the cached per-key summary cannot exclude the queried op.
+  // is a load widened by the unaligned vector capability. Kept as a direct
+  // slice walk (see the .cpp); the cached per-key summary cannot exclude the
+  // queried op.
   bool hasRelatedUnalignedVectorizedLoad(Operation *op,
                                          const SmallVector<unsigned> &order,
                                          RankedTensorType refTensorType);
