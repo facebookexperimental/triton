@@ -1,4 +1,4 @@
-// RUN:  triton-opt %s -split-input-file --allocate-amdgpu-shared-memory="arch=gfx1250" --convert-triton-amdgpu-to-llvm=gfx-arch="gfx1250" | FileCheck %s --check-prefix=COMMON
+// RUN:  triton-opt %s -split-input-file --allocate-amdgpu-shared-memory="arch=gfx1250" --convert-triton-amdgpu-to-llvm=gfx-arch="gfx1250" | FileCheck %s --check-prefixes=COMMON,GFX1250
 // RUN:  triton-opt %s -split-input-file --allocate-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch="gfx1250-strict" | FileCheck %s --check-prefix=COMMON
 #linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 4]], warp = [[16, 0]], block = []}>
 #mma = #ttg.amd_wmma<{version = 3, ctaLayout = {warp = [[1, 0]]}, isTranspose = true, instrShape = [16, 16, 32]}>
@@ -47,9 +47,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // COMMON-LABEL: reduce_16x16
   tt.func @reduce_16x16(%input: tensor<128x128xf32, #mma>) {
-    // COMMON-NOT: llvm.vector.reduce
+    // GFX1250-NOT: llvm.vector.reduce
     // COMMON-COUNT-2: rocdl.permlanex16
-    // COMMON-NOT: llvm.vector.reduce
+    // GFX1250-NOT: llvm.vector.reduce
     %0 = "tt.reduce"(%input) <{axis = 1 : i32}> ({
       ^bb0(%arg1: f32 , %arg2: f32):
       %2 = "arith.maxnumf"(%arg1, %arg2) : (f32, f32) -> f32
@@ -57,11 +57,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
    tt.return
   }
 
-  // COMMON-LABEL: reduce_sum_16x16
+  // GFX1250-LABEL: reduce_sum_16x16
   tt.func @reduce_sum_16x16(%input: tensor<128x128xf32, #mma>) {
-    // COMMON-NOT: llvm.vector.reduce
-    // COMMON-COUNT-2: rocdl.permlanex16
-    // COMMON-NOT: llvm.vector.reduce
+    // GFX1250-NOT: llvm.vector.reduce
+    // GFX1250-COUNT-2: rocdl.permlanex16
+    // GFX1250-NOT: llvm.vector.reduce
     %0 = "tt.reduce"(%input) <{axis = 1 : i32}> ({
       ^bb0(%arg1: f32, %arg2: f32):
       %2 = arith.addf %arg1, %arg2 : f32
@@ -245,11 +245,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
   // COMMON: llvm.and [[REL]], [[MASK]] : i32
   // Its thread ID folds by the helper's own eight warps, not the module's
   // twelve, so the thread and warp IDs agree.
-  // COMMON: [[TID:%.*]] = rocdl.workitem.id.x : i32
-  // COMMON: [[TOFFSET:%.*]] = llvm.mlir.constant(128 : i32) : i32
-  // COMMON: [[TREL:%.*]] = llvm.sub [[TID]], [[TOFFSET]] : i32
-  // COMMON: [[TMASK:%.*]] = llvm.mlir.constant(255 : i32) : i32
-  // COMMON: llvm.and [[TREL]], [[TMASK]] : i32
+  // GFX1250: [[TID:%.*]] = rocdl.workitem.id.x : i32
+  // GFX1250: [[TOFFSET:%.*]] = llvm.mlir.constant(128 : i32) : i32
+  // GFX1250: [[TREL:%.*]] = llvm.sub [[TID]], [[TOFFSET]] : i32
+  // GFX1250: [[TMASK:%.*]] = llvm.mlir.constant(255 : i32) : i32
+  // GFX1250: llvm.and [[TREL]], [[TMASK]] : i32
   tt.func private @outlined_indices_8() -> tensor<256xi32, #blocked8> attributes {noinline = true, "ttg.num-warps" = 8 : i32, "ttg.warp-id-offset" = 4 : i32} {
     %range = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32, #blocked8>
     tt.return %range : tensor<256xi32, #blocked8>
@@ -263,16 +263,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
 #partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // COMMON-LABEL: @dynamic_subslice_partitioned_load
+  // GFX1250-LABEL: @dynamic_subslice_partitioned_load
   tt.func @dynamic_subslice_partitioned_load(%x: tensor<64x128xf16, #blocked>, %row: i32) -> tensor<32x128xf16, #blocked> {
     %zero = arith.constant 0 : i32
     %buffer = ttg.local_alloc %x : (tensor<64x128xf16, #blocked>) -> !ttg.memdesc<64x128xf16, #partitioned, #smem, mutable>
     // The two pieces have distinct 64 KiB physical partitions. Runtime
     // logical offsets rotate these bases before the local load selects one.
-    // COMMON: llvm.mlir.constant(65536 : i32)
-    // COMMON: llvm.insertelement {{.*}} vector<2x!llvm.ptr<3>>
-    // COMMON: llvm.extractelement {{.*}} vector<2x!llvm.ptr<3>>
-    // COMMON-NOT: ttg.memdesc_dynamic_subslice
+    // GFX1250: llvm.mlir.constant(65536 : i32)
+    // GFX1250: llvm.insertelement {{.*}} vector<2x!llvm.ptr<3>>
+    // GFX1250: llvm.extractelement {{.*}} vector<2x!llvm.ptr<3>>
+    // GFX1250-NOT: ttg.memdesc_dynamic_subslice
     %view = ttg.memdesc_dynamic_subslice %buffer[%row, %zero] : !ttg.memdesc<64x128xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<32x128xf16, #partitioned, #smem, mutable, 64x128>
     %value = ttg.local_load %view : !ttg.memdesc<32x128xf16, #partitioned, #smem, mutable, 64x128> -> tensor<32x128xf16, #blocked>
     tt.return %value : tensor<32x128xf16, #blocked>
@@ -287,15 +287,15 @@ module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.
 module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // A runtime stage advances each partition by one padded piece: 8192
   // elements plus 8 padding elements per 128.
-  // COMMON-LABEL: @dynamic_subslice_partitioned_padded_stage
-  // COMMON: [[STRIDE:%.*]] = llvm.mlir.constant(8192 : i32)
-  // COMMON: [[OFF:%.*]] = llvm.mul %arg0, [[STRIDE]]
-  // COMMON: [[SHR:%.*]] = llvm.lshr [[OFF]]
-  // COMMON: [[PAD:%.*]] = llvm.shl [[SHR]]
-  // COMMON: [[PADS:%.*]] = llvm.add {{.*}}, [[PAD]]
-  // COMMON: [[PADDED:%.*]] = llvm.add [[OFF]], [[PADS]]
-  // COMMON: llvm.getelementptr {{.*}}{{\[}}[[PADDED]]{{\]}}
-  // COMMON: llvm.getelementptr {{.*}}{{\[}}[[PADDED]]{{\]}}
+  // GFX1250-LABEL: @dynamic_subslice_partitioned_padded_stage
+  // GFX1250: [[STRIDE:%.*]] = llvm.mlir.constant(8192 : i32)
+  // GFX1250: [[OFF:%.*]] = llvm.mul %arg0, [[STRIDE]]
+  // GFX1250: [[SHR:%.*]] = llvm.lshr [[OFF]]
+  // GFX1250: [[PAD:%.*]] = llvm.shl [[SHR]]
+  // GFX1250: [[PADS:%.*]] = llvm.add {{.*}}, [[PAD]]
+  // GFX1250: [[PADDED:%.*]] = llvm.add [[OFF]], [[PADS]]
+  // GFX1250: llvm.getelementptr {{.*}}{{\[}}[[PADDED]]{{\]}}
+  // GFX1250: llvm.getelementptr {{.*}}{{\[}}[[PADDED]]{{\]}}
   tt.func @dynamic_subslice_partitioned_padded_stage(%stage: i32) -> !ttg.memdesc<1x128x128xf16, #partitioned, #smem, mutable, 2x128x128> {
     %zero = arith.constant 0 : i32
     %buffer = ttg.local_alloc : () -> !ttg.memdesc<2x128x128xf16, #partitioned, #smem, mutable>
@@ -312,12 +312,12 @@ module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // A broadcast CTA basis makes the layout non-square. The runtime row still
   // selects a 2-row piece per CTA, whose partition rotates the bases.
-  // COMMON-LABEL: dynamic_subslice_partitioned_clustered
-  // COMMON: [[PIECE:%.*]] = llvm.mlir.constant(2 : i32)
-  // COMMON: [[INDEX:%.*]] = llvm.udiv %arg0, [[PIECE]]
-  // COMMON: [[NPART:%.*]] = llvm.mlir.constant(2 : i32)
-  // COMMON: llvm.urem [[INDEX]], [[NPART]]
-  // COMMON-COUNT-2: llvm.extractelement {{.*}} vector<2x!llvm.ptr<3>>
+  // GFX1250-LABEL: dynamic_subslice_partitioned_clustered
+  // GFX1250: [[PIECE:%.*]] = llvm.mlir.constant(2 : i32)
+  // GFX1250: [[INDEX:%.*]] = llvm.udiv %arg0, [[PIECE]]
+  // GFX1250: [[NPART:%.*]] = llvm.mlir.constant(2 : i32)
+  // GFX1250: llvm.urem [[INDEX]], [[NPART]]
+  // GFX1250-COUNT-2: llvm.extractelement {{.*}} vector<2x!llvm.ptr<3>>
   tt.func private @dynamic_subslice_partitioned_clustered(%row: i32) -> !ttg.memdesc<2x16xf16, #partitioned, #smem, mutable, 16x16> {
     %zero = arith.constant 0 : i32
     %parent = ttg.local_alloc : () -> !ttg.memdesc<16x16xf16, #partitioned, #smem, mutable>

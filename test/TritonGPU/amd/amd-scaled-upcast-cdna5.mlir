@@ -140,8 +140,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // CHECK: rocdl.cvt.scale.pk16.bf16.fp6 %{{.+}}, %{{.+}}[0] : vector<16xbf16>
   // CHECK-NOT: rocdl.cvt.scale.pk16
   // STRICT-LABEL: llvm.func @scaled_upcast_fp6_e2m3_bf16
-  // STRICT-NOT: rocdl.cvt.scale.pk16
-  // STRICT: llvm.mlir.constant(126 : i32) : i32
+  // STRICT: rocdl.permlanex16
+  // STRICT: rocdl.cvt.scale.pk16.bf16.fp6 %{{.+}}, %{{.+}}[0] : vector<16xbf16>
   // STRICT-NOT: rocdl.cvt.scale.pk16
   // STRICT: llvm.return
   tt.func public @scaled_upcast_fp6_e2m3_bf16(%output: tensor<32x32x!tt.ptr<bf16>, #unpacked>, %xptr: !tt.ptr<i8>, %scale: tensor<32x1xi8, #scale>) {
