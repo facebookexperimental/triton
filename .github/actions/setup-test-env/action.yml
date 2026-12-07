@@ -110,8 +110,10 @@ runs:
         esac
         PRE=""
         case "${IDX}" in */nightly/*) PRE=--pre ;; esac
+        # Resolve for the venv's interpreter, not the runner's system python:
+        # a 3.10 host (this MI300 runner) has no torch wheels to resolve to.
         # shellcheck disable=SC2086
-        PIN="$(echo "${TORCH}" | uv pip compile - ${PRE} --index-url "${IDX}" --no-header --no-annotate -q | grep -iE '^torch==')"
+        PIN="$(echo "${TORCH}" | uv pip compile - ${PRE} --python 3.12 --index-url "${IDX}" --no-header --no-annotate -q | grep -iE '^torch==')"
         echo "pin=${PIN}" >> "${GITHUB_OUTPUT}"
         echo "cache-key=setup-test-env-v1-${BACKEND}-${ARCH}-$(echo "${PIN}" | tr -c 'A-Za-z0-9' '-')" >> "${GITHUB_OUTPUT}"
     - name: Restore uv cache

@@ -6,8 +6,10 @@ output tiles of the whole group in a persistent loop. Tensor data mover (TDM)
 loads fill a two-stage LDS ring per 256x256x128 tile; with an even number of
 K blocks the next tile's first stages are prefetched during the current
 tile's tail (cross-tile prefetch). Groups whose shapes allow it run in
-clusters of four workgroups that share their A/B loads through TDM
-multicast; other shapes use single workgroups with the same schedule.
+clusters of sixteen workgroups covering a four-by-four tile block that share
+their A/B loads through TDM multicast (four workgroups over a two-by-two block
+when N allows only that); other shapes use single workgroups with the same
+schedule.
 
 Storage:
   A[i]: row-major FP16 ``[M_i, K]``.
@@ -67,15 +69,36 @@ def _tdm_load_subtile(
 
 
 @triton.jit
-def _tdm_load_fused(a_desc, b_desc, a_view, b_view, CLUSTER_SIZE: tl.constexpr, CLUSTER_MULTICAST: tl.constexpr):
+def _tdm_load_fused(a_desc, b_desc, a_view, b_view, CLUSTER_SIZE: tl.constexpr, CLUSTER_MULTICAST: tl.constexpr,
+                    CLUSTER_RENDEZVOUS: tl.constexpr = True):
     if CLUSTER_SIZE > 1:
-        # Every wave must finish reading a slot before any workgroup can
-        # refill that slot through multicast into a neighbor's LDS.
-        tlx.cluster_barrier()
+        if CLUSTER_RENDEZVOUS:
+            # Align the cluster so the members' multicast requests for this
+            # block match; this also orders the local slot reuse.
+            tlx.cluster_barrier()
+        else:
+            # A workgroup's LDS is written only by loads it issues itself
+            # (late multicast requests are serviced separately), so slot
+            # reuse needs only the local barrier.
+            tlx.workgroup_barrier()
     if CLUSTER_SIZE > 1 and CLUSTER_MULTICAST:
         rank = tlx.cluster_cta_rank()
-        a_mask = 0 if CLUSTER_SIZE == 2 else 5 << (rank & 1)
-        b_mask = 3 if CLUSTER_SIZE == 2 else 3 << (rank & 2)
+        if CLUSTER_SIZE == 2:
+            a_mask = 0
+            b_mask = 3
+        elif CLUSTER_SIZE == 4:
+            # Two-by-two tile block: ranks with equal (r & 1) share A and
+            # ranks with equal (r & 2) share B.
+            a_mask = 5 << (rank & 1)
+            b_mask = 3 << (rank & 2)
+        elif CLUSTER_SIZE == 16:
+            # Under the chunk-2 XCD remap a 16-workgroup cluster covers a
+            # four-by-four tile block: rank r runs tile
+            # (m, n) = (2 * (r & 1) + (r >> 3), (r >> 1) & 3), so A is shared
+            # by the four ranks with equal (r & 1, r & 8) and B by the four
+            # with equal (r & 6).
+            a_mask = 0x55 << ((rank & 1) | (rank & 8))
+            b_mask = 0x303 << (rank & 6)
         masks = [a_mask, b_mask]
     else:
         masks = None
@@ -119,11 +142,12 @@ def _tdm_issue_loads_unpredicated(
     NUM_BUFFERS: tl.constexpr,
     CLUSTER_SIZE: tl.constexpr = 1,
     CLUSTER_MULTICAST: tl.constexpr = True,
+    CLUSTER_RENDEZVOUS: tl.constexpr = True,
 ):
     slot = producer % NUM_BUFFERS
     a_desc = tlx.update_tensor_descriptor(a_desc, add_offsets=[off_m, producer * BLOCK_K], clamp_bounds=False)
     b_desc = tlx.update_tensor_descriptor(b_desc, add_offsets=[off_n, producer * BLOCK_K], clamp_bounds=False)
-    _tdm_load_fused(a_desc, b_desc, a_buf[slot], b_buf[slot], CLUSTER_SIZE, CLUSTER_MULTICAST)
+    _tdm_load_fused(a_desc, b_desc, a_buf[slot], b_buf[slot], CLUSTER_SIZE, CLUSTER_MULTICAST, CLUSTER_RENDEZVOUS)
     return producer + 1
 
 
@@ -320,7 +344,8 @@ def grouped_gemm_tdm_impl(
     # Limit operand lifetimes and K-loop scope to keep it free of scratch spills.
     OPTIMIZE_CROSS_TILE: tl.constexpr = CROSS_TILE_PREFETCH and BLOCK_M == 256 and BLOCK_N == 256
     HYBRID_TILE_PREFETCH: tl.constexpr = OPTIMIZE_CROSS_TILE and C_STAGING_MODE == 0
-    tl.static_assert(CLUSTER_SIZE == 1 or CLUSTER_SIZE == 2 or CLUSTER_SIZE == 4, "cluster size must be 1, 2, or 4")
+    tl.static_assert(CLUSTER_SIZE == 1 or CLUSTER_SIZE == 2 or CLUSTER_SIZE == 4 or CLUSTER_SIZE == 16,
+                     "cluster size must be 1, 2, 4, or 16")
     tl.static_assert(CLUSTER_SIZE == 1 or HYBRID_TILE_PREFETCH, "clustering requires the square within-group hybrid")
     CROSS_GROUP_PREFETCH: tl.constexpr = OPTIMIZE_CROSS_TILE and not HYBRID_TILE_PREFETCH
     OPTIMIZE_ALIAS_C: tl.constexpr = C_STAGING_MODE == 0 and BLOCK_M == 256 and BLOCK_N == 256 and NUM_BUFFERS == 2
@@ -604,6 +629,9 @@ def grouped_gemm_tdm_impl(
                         acc, a3, b3 = _tdm_accumulate_subtiles(acc, a0, b0, a_desc, b_desc, a_buf, b_buf, i, producer_i,
                                                                L2_PREFETCH_DISTANCE, BLOCK_K, NUM_BUFFERS, BLOCK_M,
                                                                BLOCK_N, SUBTILE_LEN, LIMIT_DOT_LIFETIME)
+                        # One cluster rendezvous per ring rotation keeps the
+                        # members' multicast requests matching; the other
+                        # refills need only the local slot-reuse barrier.
                         _tdm_issue_loads_unpredicated(
                             a_desc,
                             b_desc,
@@ -616,6 +644,7 @@ def grouped_gemm_tdm_impl(
                             NUM_BUFFERS,
                             CLUSTER_SIZE,
                             CLUSTER_MULTICAST,
+                            CLUSTER_RENDEZVOUS=phase == 0,
                         )
                         acc, a0, b0 = _tdm_wait_and_finish_k_block(acc, a3, b3, a_buf, b_buf, i + 1, NUM_BUFFERS,
                                                                    BLOCK_M, BLOCK_N, SUBTILE_LEN, LIMIT_DOT_LIFETIME)
@@ -925,16 +954,25 @@ def grouped_gemm_tdm_list_kernel(
 
 def validate_grouped_gemm_cluster_config(m_list, n, num_programs, *, block_m, block_n, block_k, group_m,
                                          tdm_pipeline_depth, l2_prefetch_distance, c_staging_mode, cross_tile_prefetch,
-                                         auto_config, xcd_remap_mode, num_xcds, xcd_chunk):
-    """Require identical cluster control flow and the tested operand-sharing map."""
+                                         auto_config, xcd_remap_mode, num_xcds, xcd_chunk, cluster_size):
+    """Require identical cluster control flow and the tested operand-sharing map.
+
+    Sixteen-workgroup clusters cover four N tiles per block; pairs and
+    four-workgroup clusters cover two.
+    """
+    if cluster_size not in (2, 4, 16):
+        raise InvalidInput("cluster_size must be 2, 4, or 16")
     if (block_m, block_n, block_k, group_m, tdm_pipeline_depth, l2_prefetch_distance,
             c_staging_mode) != (256, 256, 128, 4, 2, 0, 0) or not cross_tile_prefetch or auto_config:
         raise InvalidInput("clustering requires the 256x256x128 depth-2 hybrid, group_m=4, "
                            "no L2 prefetch, and auto_config=False")
     if (xcd_remap_mode, num_xcds, xcd_chunk) != ("chunked", 8, 2):
         raise InvalidInput("clustering requires chunked XCD remapping with num_xcds=8 and xcd_chunk=2")
-    if not m_list or min(m_list) <= 0 or len(set(m_list)) != 1 or m_list[0] % (4 * block_m) or n % (2 * block_n):
-        raise InvalidInput("clustering requires equal nonempty groups, M divisible by 1024, and N divisible by 512")
+    n_tiles_per_block = 4 if cluster_size == 16 else 2
+    if (not m_list or min(m_list) <= 0 or len(set(m_list)) != 1 or m_list[0] % (4 * block_m)
+            or n % (n_tiles_per_block * block_n)):
+        raise InvalidInput("clustering requires equal nonempty groups, M divisible by 1024, and N divisible by "
+                           f"{n_tiles_per_block * block_n}")
     tiles_per_group = (m_list[0] // block_m) * (n // block_n)
     if num_programs % 16 or tiles_per_group % num_programs:
         raise InvalidInput("clustering requires num_programs divisible by 16 and each group's tile count "
@@ -1007,8 +1045,8 @@ def make_grouped_gemm_tdm_list_args(group_a, group_b, group_c=None):
 
 _GROUPED_GEMM_INTERFACE_CONFIG = dict(BLOCK_SIZE_M=256, BLOCK_SIZE_N=256, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
                                       NUM_BUFFERS=2, C_STAGING_MODE=0, CROSS_TILE_PREFETCH=True, L2_PREFETCH_DISTANCE=0,
-                                      XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=4, CLUSTER_MULTICAST=True,
-                                      num_warps=4, waves_per_eu=1)
+                                      XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=16,
+                                      CLUSTER_MULTICAST=True, num_warps=4, waves_per_eu=1)
 
 # Validated (BM, BN, depth, C staging, cross-tile prefetch) schedules. In
 # particular, larger rings/full dedicated C tiles can exceed the LDS budget.
@@ -1047,7 +1085,7 @@ def _grouped_gemm_interface_config(config, k):
             "NUM_BUFFERS": (2, 3, 4),
             "C_STAGING_MODE": (0, 1),
             "XCD_REMAP_MODE": (0, 1, 2),
-            "CLUSTER_SIZE": (1, 2, 4),
+            "CLUSTER_SIZE": (1, 2, 4, 16),
             "num_warps": (4, ),
             "waves_per_eu": (1, ),
     }.items():
@@ -1090,13 +1128,14 @@ def _require_grouped_gemm_gfx1250(device):
 
 
 def _grouped_gemm_interface_launch_config(cfg, m_list, n, k, num_sms, *, auto_cluster):
-    """Use four-workgroup multicast whenever the cluster contract allows it."""
+    """Use the widest multicast cluster the cluster contract allows."""
     cfg = dict(cfg)
     total_tiles = sum(_cdiv_int(m, cfg["BLOCK_SIZE_M"]) * _cdiv_int(n, cfg["BLOCK_SIZE_N"]) for m in m_list)
     num_sm = min(num_sms, total_tiles)
     if total_tiles + num_sm >= 1 << 31:
         raise InvalidInput("gfx1250 grouped GEMM tile count plus NUM_SM must fit in int32")
-    if cfg["CLUSTER_SIZE"] > 1:
+    cluster_size = cfg["CLUSTER_SIZE"]
+    while cluster_size > 1:
         try:
             validate_grouped_gemm_cluster_config(
                 m_list, n, num_sm, block_m=cfg["BLOCK_SIZE_M"], block_n=cfg["BLOCK_SIZE_N"],
@@ -1104,11 +1143,14 @@ def _grouped_gemm_interface_launch_config(cfg, m_list, n, k, num_sms, *, auto_cl
                 l2_prefetch_distance=cfg["L2_PREFETCH_DISTANCE"], c_staging_mode=cfg["C_STAGING_MODE"],
                 cross_tile_prefetch=cfg["CROSS_TILE_PREFETCH"], auto_config=False,
                 xcd_remap_mode=next(name for name, value in XCD_REMAP_MODES.items() if value == cfg["XCD_REMAP_MODE"]),
-                num_xcds=cfg["NUM_XCDS"], xcd_chunk=cfg["XCD_CHUNK"])
+                num_xcds=cfg["NUM_XCDS"], xcd_chunk=cfg["XCD_CHUNK"], cluster_size=cluster_size)
+            break
         except InvalidInput:
             if not auto_cluster:
                 raise
-            cfg["CLUSTER_SIZE"] = 1
+            # Fall back to the next narrower sharing map.
+            cluster_size = 4 if cluster_size == 16 else 1
+    cfg["CLUSTER_SIZE"] = cluster_size
     cfg.update(K=k, NUM_SM=num_sm, ALLOW_MN_TAILS=bool(n % cfg["BLOCK_SIZE_N"]
                                                        or any(m % cfg["BLOCK_SIZE_M"] for m in m_list)))
     return cfg
