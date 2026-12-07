@@ -20,11 +20,12 @@ def _async_amd_desc_load_kernel(
     output_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
+    CACHE: tl.constexpr = "",
 ):
     desc = tl.make_tensor_descriptor(x_ptr, [M, N], [N, 1], [M, N])
     buf = tlx.local_alloc((M, N), tl.float16, 1)
     buf0 = tlx.local_view(buf, 0)
-    tlx.async_amd_descriptor_load(desc, buf0, [0, 0])
+    tlx.async_amd_descriptor_load(desc, buf0, [0, 0], cache_modifier=CACHE)
     tlx.async_amd_descriptor_wait(pendings=0)
     x = tlx.local_load(buf0)
     tl.store(output_ptr + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], x)
@@ -177,11 +178,12 @@ def _local_reshape_kernel(
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
 @pytest.mark.parametrize("M, N", [(32, 32), (64, 128)])
-def test_async_amd_desc_load_correctness_gfx1250(device, M, N):
+@pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])
+def test_async_amd_desc_load_correctness_gfx1250(device, M, N, cache):
     """async_amd_descriptor_load produces correct results on gfx1250."""
     x = torch.randn(M, N, dtype=torch.float16, device=device)
     output = torch.empty_like(x)
-    _async_amd_desc_load_kernel[(1, )](x, output, M=M, N=N)
+    _async_amd_desc_load_kernel[(1, )](x, output, M=M, N=N, CACHE=cache)
     torch.testing.assert_close(x, output)
 
 
@@ -682,12 +684,14 @@ def _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes):
     return out
 
 
-def _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, *, w_pre, s_pre, kstep_major=False, **kwargs):
+def _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, *, w_pre, s_pre, kstep_major=False, split_sizes=None,
+                      **kwargs):
     if w_pre:
         w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w, kstep_major=kstep_major)
     if s_pre:
         w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale, kstep_major=kstep_major)
-    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    if split_sizes is None:
+        split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
     return _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, w_preshuffled=w_pre,
                                                       w_scale_preshuffled=s_pre, w_kstep_major=kstep_major, **kwargs)
 
@@ -700,9 +704,9 @@ def _assert_close_bf16(actual, expected):
 @pytest.mark.parametrize(
     "group_sizes, n, k, uniform",
     [
-        # BLOCK_M=64 tile map; the last M tile and the last N tile both run past the end of X and W.
+        # BLOCK_M=32 tile map; the last M tile and the last N tile both run past the end of X and W.
         pytest.param((0, 257, 0), 640, 512, False, id="tile-map-final-tail"),
-        # BLOCK_M=32 linear scan; the final group's only tile has 7 rows.
+        # BLOCK_M=16 linear scan; the final group's only tile has 7 rows.
         pytest.param((65, 0, 129, 7, 0), 640, 512, False, id="linear-scan-final-tail"),
         pytest.param((64, ) * 8, 1024, 512, True, id="uniform"),
         # The static ring only applies with preshuffled weights and scales; raw layouts take the uniform loop.
@@ -757,6 +761,239 @@ def test_gfx1250_grouped_mxfp_w4a4_persistent_graph_replay():
         graph.replay()
         torch.cuda.synchronize()
         _assert_close_bf16(out, _w4a4_grouped_reference(x, x_scale, w_raw, w_scale, group_sizes))
+
+
+# GM > 4096 selects the 128x256x256 W4A4 tile. Groups 2000 and 1500 end in 80- and 92-row tiles (full), 37, 64 and
+# 700 in 37-, 64- and 60-row tiles (upper half only); one group is empty.
+_LARGE_M_GROUPS = (2000, 37, 0, 1500, 700, 64)
+
+
+def _large_m_tile_map(group_sizes, use_tile_map):
+    if not use_tile_map:
+        return None
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    return _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, sum(group_sizes))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("use_tile_map", [False, True])
+def test_gfx1250_grouped_mxfp_w4a4_large_m(k, use_tile_map):
+    group_sizes, n = _LARGE_M_GROUPS, 768
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=k)
+    expected = _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    actual = _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True,
+                               tile_map=_large_m_tile_map(group_sizes, use_tile_map))
+    _assert_close_bf16(actual, expected)
+
+
+def _swiglu_mxfp4_reference(acc, limit):
+    """MXFP4 quantization of silu(gate) * up for [rows, 2 I] accumulators with the gate columns first."""
+    inter = acc.shape[1] // 2
+    gate, up = acc[:, :inter].clamp(max=limit), acc[:, inter:].clamp(-limit, limit)
+    y = (gate * torch.sigmoid(gate) * up).float().view(acc.shape[0], -1, 32)
+    bits = (y.abs().amax(-1) / 6).view(torch.int32)
+    e8 = (((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()).clamp(1, 254)
+    v = y.bfloat16().float() / torch.exp2(e8.float() - 127)[..., None]
+    a = v.abs()
+    code = sum((a > t).int() for t in (0.25, 1.25, 2.5, 5.0)) + sum((a >= t).int() for t in (0.75, 1.75, 3.5))
+    code = code | (((v < 0) & (code > 0)).int() << 3)
+    return code.view(acc.shape[0], inter), e8
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("k", [512, 1024])
+@pytest.mark.parametrize("use_tile_map", [False, True])
+def test_gfx1250_grouped_mxfp_swiglu_mxfp4(k, use_tile_map):
+    group_sizes, n, limit = _LARGE_M_GROUPS, 512, 7.0
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=k + 1)
+    expected_codes, expected_scale = _swiglu_mxfp4_reference(
+        _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes), limit)
+    out, out_scale = _run_grouped_w4a4(x, x_scale, _gfx1250_grouped_mxfp_op.permute_w13_for_swiglu_mxfp4(w),
+                                       _gfx1250_grouped_mxfp_op.permute_w13_for_swiglu_mxfp4(w_scale), group_sizes,
+                                       w_pre=True, s_pre=True, epilogue="swiglu_mxfp4", swiglu_limit=limit,
+                                       tile_map=_large_m_tile_map(group_sizes, use_tile_map))
+    assert out.shape == (sum(group_sizes), n // 4) and out_scale.shape == (sum(group_sizes), n // 64)
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float64, device="cuda")
+    codes = torch.stack((out & 0xF, out >> 4), dim=-1).flatten(-2).long()
+    # tanh-based silu can move an amax across a power of two, so allow a few scale and code differences.
+    assert (out_scale.int() == expected_scale).float().mean() > 0.999
+    actual = lut[codes] * torch.exp2(out_scale.double() - 127).repeat_interleave(32, dim=-1)
+    ref = lut[expected_codes.long()] * torch.exp2(expected_scale.double() - 127).repeat_interleave(32, dim=-1)
+    assert ((actual - ref).norm() / ref.norm()).item() < 5e-3
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+def test_gfx1250_grouped_mxfp_swiglu_mxfp4_rejects_small_m():
+    group_sizes = (64, 64)
+    x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, 512, 512, seed=0)
+    with pytest.raises(ValueError, match="swiglu_mxfp4 needs"):
+        _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="swiglu_mxfp4")
+
+
+def _random_a8w4_grouped(group_sizes, n, k, seed, gm=None):
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    gm, experts = gm or sum(group_sizes), len(group_sizes)
+    x = torch.randn((gm, k), device="cuda", generator=gen).to(torch.float8_e4m3fn)
+    x_scale = torch.randint(124, 131, (gm, k // 32), dtype=torch.uint8, device="cuda", generator=gen)
+    w = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device="cuda", generator=gen)
+    w_scale = torch.randint(124, 131, (experts, n, k // 32), dtype=torch.uint8, device="cuda", generator=gen)
+    return x, x_scale, w, w_scale
+
+
+def _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes):
+    lut = torch.tensor(_E2M1_VALUES, dtype=torch.float64, device=x.device)
+
+    def scales(scale):
+        return torch.exp2(scale.double() - 127).repeat_interleave(32, dim=-1)
+
+    out = torch.zeros((sum(group_sizes), w.shape[1]), dtype=torch.float64, device=x.device)
+    row = 0
+    for expert, rows in enumerate(group_sizes):
+        if rows:
+            w_values = torch.stack((lut[(w[expert] & 0xF).long()], lut[(w[expert] >> 4).long()]), dim=-1).flatten(-2)
+            x_values = x[row:row + rows].double() * scales(x_scale[row:row + rows])
+            out[row:row + rows] = x_values @ (w_values * scales(w_scale[expert])).T
+        row += rows
+    return out
+
+
+def _swiglu_mxfp8_reference(acc, limit):
+    """MXFP8 quantization of silu(gate) * up for [rows, 2 I] accumulators with interleaved (gate, up) columns."""
+    gate, up = acc[:, 0::2].clamp(max=limit), acc[:, 1::2].clamp(-limit, limit)
+    y = (gate * torch.sigmoid(gate) * up).float().view(acc.shape[0], -1, 32)
+    bits = (y.abs().amax(-1).view(torch.int32) + 0x200000) & 0x7F800000
+    scale = (torch.log2(bits.view(torch.float32)).floor() - 8).clamp(-127, 127)
+    codes = (y * torch.exp2(-scale)[..., None]).view(acc.shape[0], -1).to(torch.float8_e4m3fn)
+    return codes, (scale + 127).to(torch.uint8)
+
+
+def _mxfp8_dequant(codes, scale):
+    return codes.double() * torch.exp2(scale.double() - 127).repeat_interleave(32, dim=-1)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize(
+    "group_sizes",
+    [
+        # BLOCK_M=16 with few (expert, N tile) programs: the 256x512 decode tile.
+        pytest.param((1, 0, 2, 1) + (0, ) * 28, id="bm16-narrow"),
+        # BLOCK_M=16 512x256 decode tile.
+        pytest.param((3, 0, 9, 1) * 8, id="bm16"),
+        # BLOCK_M=32 sliceMNK decode tile with partial and multi-tile groups.
+        pytest.param((20, 0, 7, 33) * 4 + (0, ) * 16, id="bm32"),
+    ],
+)
+@pytest.mark.parametrize("x_dtype", ["e4m3", "e2m1"])
+def test_gfx1250_grouped_mxfp_decode(group_sizes, x_dtype):
+    n, k = 1024, 2048
+    if x_dtype == "e4m3":
+        x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, n, k, seed=7)
+        expected = _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    else:
+        x, x_scale, w, w_scale = _random_w4a4_grouped(group_sizes, n, k, seed=7)
+        expected = _w4a4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    actual = _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, x_dtype=x_dtype)
+    assert ((actual.double() - expected).norm() / expected.norm()).item() < 1e-2
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize(
+    "group_sizes, slots, block_m",
+    [
+        pytest.param((3, 0, 9, 1) * 8, None, 16, id="bm16"),
+        pytest.param((20, 0, 7, 33) * 4 + (0, ) * 16, None, 32, id="bm32"),
+        # Slots for top-8 routing of 13 tokens with the BLOCK_M that 13 routed rows would pick.
+        pytest.param((1, 0, 2, 1, 0, 3, 1, 5) + (0, ) * 24, 104, 16, id="upper-bound"),
+    ],
+)
+def test_gfx1250_grouped_mxfp_decode_epilogues(group_sizes, slots, block_m):
+    rows, n, k, limit = sum(group_sizes), 1024, 2048, 7.0
+    gm = slots or rows
+    x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, n, k, seed=11, gm=gm)
+    acc = _a8w4_grouped_reference(x, x_scale, w, w_scale, group_sizes)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    tile_map = _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm, "e4m3", "e2m1", block_m=block_m)
+    # The tile map must come from the split_sizes tensor the op gets.
+    kwargs = dict(x_dtype="e4m3", tile_map=tile_map, rows_upper_bound=slots is not None, validate=True,
+                  split_sizes=split_sizes)
+
+    out = torch.full((gm, n // 2), 1.0, dtype=torch.float8_e4m3fn, device="cuda")
+    out_scale = torch.full((gm, n // 64), 1, dtype=torch.uint8, device="cuda")
+    _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="swiglu_mxfp8", out=out,
+                      out_scale=out_scale, swiglu_limit=limit, **kwargs)
+    expected_codes, expected_scale = _swiglu_mxfp8_reference(acc, limit)
+    assert (out_scale[:rows] == expected_scale).float().mean() > 0.999
+    ref = _mxfp8_dequant(expected_codes, expected_scale)
+    assert ((_mxfp8_dequant(out[:rows], out_scale[:rows]) - ref).norm() / ref.norm()).item() < 2e-2
+    assert (out_scale[rows:] == 1).all() and (out[rows:].float() == 1.0).all()
+
+    gen = torch.Generator(device="cuda").manual_seed(3)
+    dst_row = torch.full((gm, ), -1, dtype=torch.int32, device="cuda")
+    dst_row[:rows] = torch.randperm(rows + 5, device="cuda", generator=gen)[:rows].to(torch.int32)
+    # Destinations outside [0, rows + 5) are dropped.
+    dst_row[0], dst_row[rows - 1] = rows + 5, -2
+    scattered = torch.full((rows + 5, n), 7.0, dtype=torch.bfloat16, device="cuda")
+    _run_grouped_w4a4(x, x_scale, w, w_scale, group_sizes, w_pre=True, s_pre=True, epilogue="scatter", out=scattered,
+                      dst_row=dst_row, **kwargs)
+    kept = torch.arange(1, rows - 1, device="cuda")
+    written = dst_row[kept].long()
+    _assert_close_bf16(scattered[written], acc[kept])
+    untouched = torch.ones(rows + 5, dtype=torch.bool, device="cuda")
+    untouched[written] = False
+    assert (scattered[untouched] == 7.0).all()
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("bad", [
+    "scatter_no_dst", "scatter_out_dtype", "upper_bound_no_map", "block_m", "swiglu_n", "persistent_map", "lean",
+    "short_k"
+])
+def test_gfx1250_grouped_mxfp_decode_rejects(bad):
+    group_sizes = (4, 4)
+    x, x_scale, w, w_scale = _random_a8w4_grouped(group_sizes, 1024 if bad != "swiglu_n" else 1056,
+                                                  1024 if bad == "short_k" else 2048, seed=0)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    kwargs = dict(x_dtype="e4m3")
+    if bad == "scatter_no_dst":
+        kwargs.update(epilogue="scatter", out=torch.empty((8, 1024), dtype=torch.bfloat16, device="cuda"))
+        match = "scatter needs dst_row"
+    elif bad == "scatter_out_dtype":
+        kwargs.update(epilogue="scatter", out=torch.empty((8, 1024), dtype=torch.float16, device="cuda"),
+                      dst_row=torch.zeros(8, dtype=torch.int32, device="cuda"))
+        match = "scatter needs a contiguous BF16 out"
+    elif bad == "upper_bound_no_map":
+        kwargs.update(rows_upper_bound=True)
+        match = "rows_upper_bound needs a tile_map"
+    elif bad == "block_m":
+        with pytest.raises(ValueError, match="block_m must be one of"):
+            _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=48)
+        return
+    elif bad == "swiglu_n":
+        kwargs.update(epilogue="swiglu_mxfp8")
+        match = "swiglu_mxfp8 needs N divisible by 64"
+    elif bad == "persistent_map":
+        # A persistent-path (256-row) map on the pipelined path, which rows_upper_bound forces.
+        kwargs.update(tile_map=_gfx1250_grouped_mxfp_op._persistent_tile_map(split_sizes, 8), rows_upper_bound=True)
+        match = "tile_map has 256-row tiles"
+    elif bad == "lean":
+        x = torch.zeros((8, 1024), dtype=torch.uint8, device="cuda")
+        kwargs.update(x_dtype="e2m1", epilogue="scatter", out=torch.empty(
+            (8, 1024), dtype=torch.bfloat16, device="cuda"), dst_row=torch.zeros(8, dtype=torch.int32, device="cuda"),
+                      tile_map=_gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=128),
+                      w_preshuffled=True, w_scale_preshuffled=True)
+        w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w)
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale)
+        match = "scatter needs 16- or 32-row tiles"
+    else:
+        kwargs.update(epilogue="swiglu_mxfp8",
+                      tile_map=_gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 8, block_m=16),
+                      w_preshuffled=True, w_scale_preshuffled=True)
+        w = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight(w)
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale)
+        match = "swiglu_mxfp8 needs 16- or 32-row tiles"
+    with pytest.raises(ValueError, match=match):
+        _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, **kwargs)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
@@ -834,6 +1071,189 @@ def test_gfx1250_grouped_mxfp_persistent_rejects_too_many_tiles():
                                                    w_scale_preshuffled=True, uniform_grouped=True, w_kstep_major=True)
 
 
+def _grouped_a8_inputs(group_sizes, n, k, w_dtype, seed=1250):
+    torch.manual_seed(seed)
+    groups, gm = len(group_sizes), sum(group_sizes)
+    x = torch.randint(20, 40, (gm, k), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    if w_dtype == "e4m3":
+        w = torch.randint(20, 40, (groups, n, k), dtype=torch.uint8).view(torch.float8_e4m3fn)
+        w_values = w.float()
+    else:
+        w_mxfp4 = MXFP4Tensor(size=(groups, n, k)).random()
+        w_values = w_mxfp4.to(torch.float32)
+        w = w_mxfp4.to_packed_tensor(dim=2).data
+    x_scale = torch.randint(124, 130, (gm, k // 32), dtype=torch.uint8)
+    w_scale = torch.randint(124, 130, (groups, n, k // 32), dtype=torch.uint8)
+    x_values = x.float() * torch.exp2(x_scale.float() - 127).repeat_interleave(32, 1)
+    w_values = w_values * torch.exp2(w_scale.float() - 127).repeat_interleave(32, 2)
+    starts = [sum(group_sizes[:g]) for g in range(groups)]
+    ref = torch.cat(
+        [x_values[start:start + rows] @ w_values[g].T for g, (start, rows) in enumerate(zip(starts, group_sizes))])
+    return x, x_scale, w, w_scale, ref
+
+
+def _assert_close_grouped(out, ref):
+    # FP32 accumulation rounded once to BF16; mixed-sign FP4 products can sum near zero.
+    err = ((out.cpu().float() - ref).abs() / ref.abs().clamp_min(1.0)).max().item()
+    assert err < 1e-2, err
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("w_dtype", ["e4m3", "e2m1"])
+@pytest.mark.parametrize("w_scale_preshuffled", [False, True])
+@pytest.mark.parametrize(
+    "group_sizes,n,k",
+    [
+        pytest.param((65, 0, 129, 7), 256, 512, id="ragged"),
+        pytest.param((300, 5), 384, 1024, id="tall-bn128"),
+        pytest.param((8, ) * 6, 128, 512, id="small"),
+    ],
+)
+def test_gfx1250_grouped_mxfp_stream(w_dtype, w_scale_preshuffled, group_sizes, n, k):
+    # E4M3 activations stream the weights through mxgemm_grouped_stream_kernel:
+    # empty, short and multi-tile groups, BLOCK_N 128 and 256, and the per-call
+    # weight-scale preshuffle.
+    x, x_scale, w, w_scale, ref = _grouped_a8_inputs(group_sizes, n, k, w_dtype)
+    w_scale = w_scale.cuda()
+    if w_scale_preshuffled:
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    out = _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x.cuda(), x_scale.cuda(), w.cuda(), w_scale, split_sizes,
+                                                     x_dtype="e4m3", w_dtype=w_dtype,
+                                                     w_scale_preshuffled=w_scale_preshuffled, validate=True)
+    assert out.dtype == torch.bfloat16
+    _assert_close_grouped(out, ref)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("tile_map", ["uniform", "prepared", "default-map"])
+def test_gfx1250_grouped_mxfp_stream_tile_maps(tile_map):
+    # Uniform 64-row groups skip the tile map; any prepared map works, the
+    # one built for the dtypes picks the streaming tile height.
+    group_sizes, n, k = (64, ) * 4, 512, 1024
+    x, x_scale, w, w_scale, ref = _grouped_a8_inputs(group_sizes, n, k, "e4m3")
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    gm = sum(group_sizes)
+    kwargs = dict(uniform_grouped=True) if tile_map == "uniform" else dict(
+        tile_map=_gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm, "e4m3", "e4m3") if tile_map ==
+        "prepared" else _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm))
+    out = _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x.cuda(), x_scale.cuda(), w.cuda(), w_scale.cuda(), split_sizes,
+                                                     x_dtype="e4m3", w_dtype="e4m3", validate=True, **kwargs)
+    _assert_close_grouped(out, ref)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("w_dtype", ["e4m3", "e2m1"])
+def test_gfx1250_grouped_mxfp_rejects_tile_map_for_other_split_sizes(w_dtype):
+    # (64, 192) and (192, 64) have the same total rows but different maps.
+    # A map from another tensor is always rejected; after an in-place update
+    # of the map's own tensor, only validate=True detects the change.
+    x, x_scale, w, w_scale, _ = _grouped_a8_inputs((64, 192), 512, 1024, w_dtype)
+    x, x_scale, w, w_scale = x.cuda(), x_scale.cuda(), w.cuda(), w_scale.cuda()
+    split_sizes = torch.tensor([64, 192], dtype=torch.int32, device="cuda")
+    tile_map = _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, 256, "e4m3", w_dtype)
+    kwargs = dict(x_dtype="e4m3", w_dtype=w_dtype, tile_map=tile_map)
+    with pytest.raises(ValueError, match="different split_sizes tensor"):
+        _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes.clone(), **kwargs)
+    _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, validate=True, **kwargs)
+    split_sizes.copy_(torch.tensor([192, 64], dtype=torch.int32))
+    with pytest.raises(ValueError, match="does not match the current split_sizes"):
+        _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, x_scale, w, w_scale, split_sizes, validate=True, **kwargs)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("w_dtype", ["e4m3", "e2m1"])
+@pytest.mark.parametrize("config", [(256, 256, 3), (128, 128, 6)])
+@pytest.mark.parametrize("num_programs", [3, 5])
+def test_gfx1250_grouped_mxfp_stream_ring_phase(w_dtype, config, num_programs):
+    # 3 groups x (512 // BLOCK_N) N tiles over 3 or 5 persistent programs:
+    # programs run several tiles, and the ring carries loads across tile
+    # boundaries and into the next group.
+    group_sizes, n, k = (64, 40, 64), 512, 1024
+    x, x_scale, w, w_scale, ref = _grouped_a8_inputs(group_sizes, n, k, w_dtype)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    out = torch.empty((sum(group_sizes), n), dtype=torch.bfloat16, device="cuda")
+    w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale.cuda())
+    _gfx1250_grouped_mxfp_op._grouped_stream(x.cuda(), x_scale.cuda(), w.cuda(), w_scale, split_sizes, out, None,
+                                             w_dtype, 0, 64, config, num_programs=num_programs)
+    _assert_close_grouped(out, ref)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("w_dtype,k", [("e4m3", 256), ("e4m3", 384), ("e4m3", 512), ("e4m3", 1024), ("e2m1", 768),
+                                       ("e2m1", 1024)])
+@pytest.mark.parametrize("num_programs", [None, 3])
+def test_gfx1250_grouped_mxfp_persistent(w_dtype, k, num_programs):
+    # A8W8 and A8W4 groups averaging more than 128 rows run 256x256 tiles on the
+    # persistent mm_mxfp kernel: an empty group, groups ending in either half of
+    # a tile, A rows past the last group, programs without a tile or with
+    # several tiles across groups, the A8W8 dynamic two- to four-stage and
+    # static rings, and the A8W4 three-stage BK256 ring.
+    group_sizes, n = (300, 0, 700, 100, 257), 512
+    x, x_scale, w, w_scale, ref = _grouped_a8_inputs(group_sizes, n, k, w_dtype)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    gm = sum(group_sizes)
+    if num_programs is None:
+        out = _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x.cuda(), x_scale.cuda(), w.cuda(), w_scale.cuda(),
+                                                         split_sizes, x_dtype="e4m3", w_dtype=w_dtype, validate=True)
+    else:
+        tile_map = _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm, "e4m3", w_dtype)
+        assert tile_map.block_m == 256
+        out = torch.empty((gm, n), dtype=torch.bfloat16, device="cuda")
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale.cuda())
+        _gfx1250_grouped_mxfp_op._grouped_persistent(x.cuda(), x_scale.cuda(), w.cuda(), w_scale, out, tile_map,
+                                                     num_programs=num_programs)
+    _assert_close_grouped(out, ref)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("w_dtype,k", [("e4m3", 512), ("e4m3", 1024), ("e2m1", 1024)])
+@pytest.mark.parametrize("num_programs", [16, 48, None])
+def test_gfx1250_grouped_mxfp_persistent_clusters(w_dtype, k, num_programs):
+    # 4x4 clusters on a map padded to whole cluster rows per group and whole
+    # M groups: padding tiles in partial groups and an empty group. 64 tiles
+    # over 16 or 48 programs, so clusters run different numbers of tiles; the
+    # op picks the padded map for groups averaging 576 rows or more.
+    group_sizes, n = ((1500, 0, 2700) if num_programs is None else (300, 0, 700, 100, 257)), 1024
+    x, x_scale, w, w_scale, ref = _grouped_a8_inputs(group_sizes, n, k, w_dtype)
+    split_sizes = torch.tensor(group_sizes, dtype=torch.int32, device="cuda")
+    gm = sum(group_sizes)
+    if num_programs is None:
+        tile_map = _gfx1250_grouped_mxfp_op.prepare_grouped_gemm_mxfp(split_sizes, gm, "e4m3", w_dtype)
+        assert (tile_map.block_m, tile_map.group_align, tile_map.tile_count[0].item()) == (256, 4, 24)
+        out = _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x.cuda(), x_scale.cuda(), w.cuda(), w_scale.cuda(),
+                                                         split_sizes, x_dtype="e4m3", w_dtype=w_dtype,
+                                                         tile_map=tile_map, validate=True)
+    else:
+        tile_map = _gfx1250_grouped_mxfp_op._tile_map(split_sizes, gm, 256, 4, 8)
+        assert tile_map.tile_count[0].item() == 16
+        out = torch.empty((gm, n), dtype=torch.bfloat16, device="cuda")
+        w_scale = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale.cuda())
+        _gfx1250_grouped_mxfp_op._grouped_persistent(x.cuda(), x_scale.cuda(), w.cuda(), w_scale, out, tile_map,
+                                                     num_programs=num_programs)
+    _assert_close_grouped(out, ref)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
+@pytest.mark.parametrize("k_scale", [36, 256])
+def test_gfx1250_grouped_mxfp_weight_scale_preshuffle(k_scale):
+    # The device preshuffle copies four-scale words into block128 order; the
+    # host path is the reference permutation.
+    w_scale = torch.randint(0, 256, (3, 384, k_scale), dtype=torch.uint8)
+    out = _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale.cuda())
+    assert torch.equal(out.cpu(), _gfx1250_grouped_mxfp_op.preshuffle_grouped_weight_scale(w_scale))
+
+
+def test_gfx1250_grouped_mxfp_a8w8_rejects_unsupported_shapes():
+    x = torch.empty((64, 768), dtype=torch.float8_e4m3fn, device="cuda")
+    w = torch.empty((1, 256, 768), dtype=torch.float8_e4m3fn, device="cuda")
+    with pytest.raises(ValueError, match="K by 512"):
+        _gfx1250_grouped_mxfp_op.grouped_gemm_mxfp(x, torch.empty((64, 24), dtype=torch.uint8, device="cuda"), w,
+                                                   torch.empty((1, 256, 24), dtype=torch.uint8, device="cuda"),
+                                                   torch.tensor([64], dtype=torch.int32, device="cuda"), x_dtype="e4m3",
+                                                   w_dtype="e4m3")
+
+
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
 @pytest.mark.parametrize("DTYPE_B", ["float8_e4m3", "float4"])
 @pytest.mark.parametrize("TILES_PER_WARP", [(1, 1), (2, 1), (1, 2), (2, 2)])
@@ -886,7 +1306,8 @@ def test_mxgemm_persistent_ring_phase(K_ITERS, NUM_BUFFERS, CROSS_TILE_PREFETCH,
                                       CLUSTER_LAYOUT="linear", SPLIT_CLUSTER_BARRIER=False, EARLY_C_STORES=False,
                                       CLUSTER_BARRIER_INTERVAL=4, STATIC_SLOT_UNROLL=False, OUTPUT_C_SLOTS=None,
                                       OVERLAP_PEEL=False, OUT_DTYPE="fp32", MERGED_HANDOFF_BARRIER=False,
-                                      STATIC_CLUSTER_STEPS=False, SCALE_LAYOUT="block128"):
+                                      STATIC_CLUSTER_STEPS=False, SCALE_LAYOUT="block128", A_ROW_PAIRS=False,
+                                      B_ROW_PAIRS=False):
     # Ten tiles over three programs exercise uneven tile counts, changes in
     # both M and N, the zero-length steady loop, and input/output slot reuse
     # across ring wrap. Cluster cases give each program two tiles; K5/K9 also
@@ -902,20 +1323,22 @@ def test_mxgemm_persistent_ring_phase(K_ITERS, NUM_BUFFERS, CROSS_TILE_PREFETCH,
     b_scale = torch.randint(125, 130, (N, K // 32), dtype=torch.uint8)
     ref = _gfx1250_mxfp.torch_gemm_mxfp(a, b, a_scale, b_scale, 32, M, N, K)
     b_data = b.to_packed_tensor(dim=0) if DTYPE_B == "float4" else b
+    a_in = _gfx1250_mxfp.pack_row_pairs(a, BLOCK_K) if A_ROW_PAIRS else a
+    b_in = b_data.T.contiguous()
+    b_in = _gfx1250_mxfp.pack_row_pairs(b_in, BLOCK_K) if B_ROW_PAIRS else b_in
     out = _gfx1250_mxfp.matmul(
-        a.cuda(),
-        b_data.T.contiguous().cuda(),
+        a_in.cuda(), b_in.cuda(),
         _gfx1250_mxfp.pack_scale(a_scale, layout=SCALE_LAYOUT).cuda(),
-        _gfx1250_mxfp.pack_scale(b_scale, layout=SCALE_LAYOUT).cuda(),
-        config=dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=BLOCK_K, NUM_BUFFERS=NUM_BUFFERS, DTYPE_A="e4m3",
-                    DTYPE_B=_gfx1250_mxfp.DTYPE_TO_TRITON[DTYPE_B], TRANSPOSE_B=True, SCHEDULE="sliceMNK",
-                    TDM_FUSION="partial", PERSISTENT=True, NUM_PROGRAMS=programs,
-                    CROSS_TILE_PREFETCH=CROSS_TILE_PREFETCH, CLUSTER_SIZE=CLUSTER_SIZE,
-                    CLUSTER_BARRIER_INTERVAL=CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT=CLUSTER_LAYOUT,
-                    SPLIT_CLUSTER_BARRIER=SPLIT_CLUSTER_BARRIER, EARLY_C_STORES=EARLY_C_STORES,
-                    STATIC_SLOT_UNROLL=STATIC_SLOT_UNROLL, OUTPUT_C_SLOTS=OUTPUT_C_SLOTS, OVERLAP_PEEL=OVERLAP_PEEL,
-                    OUT_DTYPE=OUT_DTYPE, MERGED_HANDOFF_BARRIER=MERGED_HANDOFF_BARRIER,
-                    STATIC_CLUSTER_STEPS=STATIC_CLUSTER_STEPS, SCALE_LAYOUT=SCALE_LAYOUT))
+        _gfx1250_mxfp.pack_scale(b_scale, layout=SCALE_LAYOUT).cuda(), config=dict(
+            BLOCK_M=256, BLOCK_N=256, BLOCK_K=BLOCK_K, NUM_BUFFERS=NUM_BUFFERS, DTYPE_A="e4m3",
+            DTYPE_B=_gfx1250_mxfp.DTYPE_TO_TRITON[DTYPE_B], TRANSPOSE_B=True, SCHEDULE="sliceMNK", TDM_FUSION="partial",
+            PERSISTENT=True, NUM_PROGRAMS=programs, CROSS_TILE_PREFETCH=CROSS_TILE_PREFETCH, CLUSTER_SIZE=CLUSTER_SIZE,
+            CLUSTER_BARRIER_INTERVAL=CLUSTER_BARRIER_INTERVAL, CLUSTER_LAYOUT=CLUSTER_LAYOUT,
+            SPLIT_CLUSTER_BARRIER=SPLIT_CLUSTER_BARRIER, EARLY_C_STORES=EARLY_C_STORES,
+            STATIC_SLOT_UNROLL=STATIC_SLOT_UNROLL, OUTPUT_C_SLOTS=OUTPUT_C_SLOTS, OVERLAP_PEEL=OVERLAP_PEEL,
+            OUT_DTYPE=OUT_DTYPE, MERGED_HANDOFF_BARRIER=MERGED_HANDOFF_BARRIER,
+            STATIC_CLUSTER_STEPS=STATIC_CLUSTER_STEPS, SCALE_LAYOUT=SCALE_LAYOUT, A_ROW_PAIRS=A_ROW_PAIRS,
+            B_ROW_PAIRS=B_ROW_PAIRS))
     if OUT_DTYPE == "fp32":
         torch.testing.assert_close(out.cpu(), ref, atol=2e-3, rtol=1e-4)
     else:
@@ -987,6 +1410,32 @@ def test_mxgemm_wave256_scales_ring_phase(k_iters, cluster_size, schedule):
                                       OUTPUT_C_SLOTS=3 if buffers == 3 else 2, OVERLAP_PEEL=schedule != "dynamic4",
                                       OUT_DTYPE="fp16" if merged else "fp32", MERGED_HANDOFF_BARRIER=merged,
                                       STATIC_CLUSTER_STEPS=merged and cluster_size > 1, SCALE_LAYOUT="wave256")
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("k_iters", [5, 9])
+@pytest.mark.parametrize("schedule", ["merged-4x4", "merged-2x2", "static3", "dynamic4", "unclustered"])
+@pytest.mark.parametrize("operands", ["a", "b", "ab"])
+def test_mxgemm_row_pairs_ring_phase(k_iters, schedule, operands):
+    # Row-pair operands (pack_row_pairs) load one 256-byte TDM piece per row
+    # pair into the unchanged LDS image: the partitioned static-slot slots of
+    # the merged four-stage and three-stage loops, and the plain slots of the
+    # dynamic four-stage ring, with and without multicast clusters.
+    pairs = dict(A_ROW_PAIRS="a" in operands, B_ROW_PAIRS="b" in operands)
+    if schedule.startswith("merged"):
+        layout = schedule.split("-")[1]
+        test_mxgemm_persistent_ring_phase(k_iters, 4, True, "float8_e4m3", 128, 16 if layout == "4x4" else 4,
+                                          CLUSTER_LAYOUT=layout, CLUSTER_BARRIER_INTERVAL=8, STATIC_SLOT_UNROLL=True,
+                                          OUTPUT_C_SLOTS=2, OVERLAP_PEEL=True, OUT_DTYPE="fp16",
+                                          MERGED_HANDOFF_BARRIER=True, STATIC_CLUSTER_STEPS=True, **pairs)
+    elif schedule == "static3":
+        test_mxgemm_persistent_ring_phase(k_iters, 3, True, "float8_e4m3", 128, 4, CLUSTER_LAYOUT="2x2",
+                                          STATIC_SLOT_UNROLL=True, OUTPUT_C_SLOTS=3, OVERLAP_PEEL=True, **pairs)
+    elif schedule == "dynamic4":
+        test_mxgemm_persistent_ring_phase(k_iters, 4, True, "float8_e4m3", 128, 16, CLUSTER_LAYOUT="4x4",
+                                          CLUSTER_BARRIER_INTERVAL=8, OUT_DTYPE="fp16", **pairs)
+    else:
+        test_mxgemm_persistent_ring_phase(k_iters, 3, True, "float8_e4m3", 128, 1, **pairs)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
@@ -1210,7 +1659,8 @@ def test_mxgemm_bench_defaults_and_overrides():
     # four-stage static loop with the merged handoff barrier, static cluster
     # steps, two C slots, and the overlap peel. FP32 at K=4096 keeps three
     # stages with the overlap peel, and K=32768 uses a four-stage ring with two
-    # C slots. MX8xMX4 splits cluster barriers and starts C stores early.
+    # C slots. MX8xMX4 splits cluster barriers, starts C stores early, and
+    # queues WMMAs (SCHED_MODE[2]).
     _, shapes, variants = bench.parse_benchmark_args(["--dry-run"])
     assert [(variant, args.out_dtype) for variant, _, args in variants] == [("mx8xmx8", "fp32"), ("mx8xmx8", "fp16"),
                                                                             ("mx8xmx4", "fp32"), ("mx8xmx4", "fp16")]
@@ -1233,7 +1683,8 @@ def test_mxgemm_bench_defaults_and_overrides():
             assert ("--overlap_peel" in cmd) == (merged or (a8w8 and not four_stage))
             assert "--scale_layout" not in cmd
             assert ("--no-cross_tile_prefetch" in cmd) == (not a8w8)
-            assert ("--split_cluster_barrier" in cmd) == ("--early_c_stores" in cmd) == (not a8w8)
+            assert ("--split_cluster_barrier" in cmd) == ("--early_c_stores" in cmd) == ("--enable_wmma_queuing"
+                                                                                         in cmd) == (not a8w8)
             assert (cmd[cmd.index("--out_dtype") + 1] if "--out_dtype" in cmd else "fp32") == args.out_dtype
 
     _, shapes, variants = bench.parse_benchmark_args(
@@ -1243,6 +1694,11 @@ def test_mxgemm_bench_defaults_and_overrides():
         cmd = bench._command(bench._case_args(args, shapes[0]), shapes[0], dtype_b)
         assert cmd[cmd.index("--cluster_layout") + 1] == "2x2"
         assert cmd[cmd.index("--xcd_remap") + 1] == "none"
+
+    # --no-enable-wmma-queuing turns off MX8xMX4's WMMA queuing.
+    _, shapes, variants = bench.parse_benchmark_args(["--variant", "mx8xmx4", "--no-enable-wmma-queuing", "--dry-run"])
+    for _, dtype_b, args in variants:
+        assert "--enable_wmma_queuing" not in bench._command(bench._case_args(args, shapes[0]), shapes[0], dtype_b)
 
     # wave256 scales apply to MX8xMX8 only; opting out of the merged barrier
     # restores the three-stage FP16 schedule with six C slots.
@@ -1265,6 +1721,12 @@ def test_mxgemm_bench_defaults_and_overrides():
         for shape, want in zip((shapes[0], shapes[2]), expected):
             cmd = bench._command(bench._case_args(args, shape), shape, dtype_b)
             assert ("--overlap_peel" in cmd) == want
+
+    # Row pairs apply to MX8xMX8 only; MX8xMX4's BK256 tile keeps plain operands.
+    _, shapes, variants = bench.parse_benchmark_args(["--a-row-pairs", "--b-row-pairs", "--dry-run"])
+    for variant, dtype_b, args in variants:
+        cmd = bench._command(bench._case_args(args, shapes[0]), shapes[0], dtype_b)
+        assert ("--a_row_pairs" in cmd and "--b_row_pairs" in cmd) == (variant == "mx8xmx8")
 
 
 test_gfx1250_grouped_gemm_phase0_ragged = _gfx1250_grouped.test_grouped_gemm_phase0_ragged_gfx1250
