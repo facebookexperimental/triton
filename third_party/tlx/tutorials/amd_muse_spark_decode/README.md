@@ -43,7 +43,9 @@ output, intermediate, and reference tensors.
 - `reference.py` implements the staged equations used by the checks and the
   benchmark.
 
-The benchmark reports median and range of max-rank microseconds per layer.
+The benchmark reports the median, p10 and p90 of max-rank microseconds per
+layer and can save the samples with `--samples-csv`. It interleaves graph
+replay of the fused layer and eager execution of the staged reference.
 The staged path materializes dequantized tensors for the experts it uses and
 incurs PyTorch dispatch overhead, so the comparison measures the complete
 implementations. Fixture construction, initial compilation and mailbox

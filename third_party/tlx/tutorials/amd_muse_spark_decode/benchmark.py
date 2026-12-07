@@ -6,9 +6,11 @@ From the repository root:
 """
 
 import argparse
+import csv
 import math
 import os
 import statistics
+import time
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -332,6 +334,10 @@ def measure(fn, step, group):
 
 
 def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
+    records = []
+    if rank == 0:
+        print(f"environment torch={torch.__version__} hip={torch.version.hip} "
+              f"gpu={torch.cuda.get_device_name(device)} ranks={WORLD}", flush=True)
     for full in args.kinds:
         for width in args.widths:
             for context in args.contexts:
@@ -345,19 +351,36 @@ def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
                     layer_reference(logical, batch.h, batch.a, batch.lengths, batch.slots, batch.page_table,
                                     batch.k_cache, batch.v_cache, rank=rank, full=full)
 
-                methods = {"fused": fused, "staged": staged}
+                cell = f"d{width} {'full' if full else 'sliding'} ctx={context}"
+                warm_start = time.monotonic()
+                advance(step, group)
+                fused()
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    fused()
+                methods = {"fused": graph.replay, "staged": staged}
                 for fn in methods.values():
                     for _ in range(args.warmup):
                         measure(fn, step, group)
+                if rank == 0:
+                    print(f"{cell} untimed setup and warm-up: {time.monotonic() - warm_start:.3f} s", flush=True)
                 samples = {name: [] for name in methods}
                 for _ in range(args.samples):
                     for name in ("staged", "fused", "fused", "staged"):
                         samples[name].append(measure(methods[name], step, group))
                 if rank == 0:
-                    cell = f"d{width} {'full' if full else 'sliding'} ctx={context}"
                     for name, times in samples.items():
+                        deciles = statistics.quantiles(times, n=10, method="inclusive")
                         print(f"{cell} {name}: {statistics.median(times):.3f} us/layer "
-                              f"[{min(times):.3f}, {max(times):.3f}]", flush=True)
+                              f"[{deciles[0]:.3f}, {deciles[-1]:.3f}] n={len(times)}", flush=True)
+                        records.extend((width, "full" if full else "sliding", context, name, i, elapsed)
+                                       for i, elapsed in enumerate(times, 1))
+    if rank == 0 and args.samples_csv is not None:
+        with args.samples_csv.open("w", newline="") as output:
+            writer = csv.writer(output)
+            writer.writerow(("width", "attention", "context", "implementation", "sample", "max_rank_us"))
+            writer.writerows(records)
 
 
 def args_for_cli():
@@ -366,8 +389,9 @@ def args_for_cli():
     parser.add_argument("--widths", type=int, choices=WIDTHS, nargs="+", default=WIDTHS)
     parser.add_argument("--layer", choices=("full", "sliding", "both"), default="both")
     parser.add_argument("--contexts", type=int, nargs="+", default=(8192, 32768))
-    parser.add_argument("--warmup", type=int, default=2)
-    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--warmup", type=int, default=10)
+    parser.add_argument("--samples", type=int, default=25, help="interleaved rounds with two samples per implementation")
+    parser.add_argument("--samples-csv", type=Path, help="write the max-rank timings for each sample")
     parser.add_argument("--seed", type=int, default=67)
     parser.add_argument("--diagnostics-dir", type=Path, help="save per-cell correctness tensors")
     args = parser.parse_args()
