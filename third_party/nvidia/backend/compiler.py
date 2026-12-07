@@ -1309,10 +1309,8 @@ class CUDABackend(BaseBackend):
             paths = [path for (name, path) in options.extern_libs]
             llvm.link_extern_libs(llvm_mod, paths)
 
-        llvm.optimize_module(
-            llvm_mod, llvm.OPTIMIZE_O3, flags=flags,
-            disable_slp_vectorizer=disable_slp_vectorizer,
-            scalarize_packed_fops=True)
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, flags=flags, disable_slp_vectorizer=disable_slp_vectorizer,
+                             scalarize_packed_fops=True)
 
         # Get some metadata
         # warp-specialization mutates num_warps
