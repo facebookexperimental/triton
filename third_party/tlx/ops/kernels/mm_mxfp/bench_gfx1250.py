@@ -47,7 +47,7 @@ from triton.tools.mxfp import MXScaleTensor
 
 DEFAULT_CASES = ((8192, 8192, 4096), (8192, 8192, 8192), (16384, 16384, 16384), (32768, 32768, 32768))
 VARIANT_DTYPES_B = {"mx8xmx8": "float8_e4m3", "mx8xmx4": "float4"}
-OUT_DTYPES = ("fp32", "fp16")
+OUT_DTYPES = ("fp32", "fp16", "bf16")
 GRID_CLUSTER_LAYOUTS = {"2x2": (2, 2), "4x2": (4, 2), "2x4": (2, 4), "4x4": (4, 4), "8x2": (8, 2), "2x8": (2, 8)}
 # MX8xMX8 defaults by K: static slot unroll from STATIC_SLOT_UNROLL_MIN_K,
 # and a four-stage ring with two C slots from FOUR_BUFFER_MIN_K. Up to
@@ -57,7 +57,7 @@ GRID_CLUSTER_LAYOUTS = {"2x2": (2, 2), "4x2": (4, 2), "2x4": (2, 4), "4x4": (4, 
 STATIC_SLOT_UNROLL_MIN_K = 8192
 FOUR_BUFFER_MIN_K = 16384
 MERGED_MAX_K = 16384
-DEFAULT_OUTPUT_C_SLOTS = {"fp32": 3, "fp16": 6}
+DEFAULT_OUTPUT_C_SLOTS = {"fp32": 3, "fp16": 6, "bf16": 6}
 RESULT_RE = re.compile(r"execution time:\s*([0-9.eE+-]+)\s*ms,\s*([0-9.eE+-]+)\s*TFLOPS")
 
 
@@ -106,7 +106,7 @@ def _case_args(args, case):
         resolved.static_slot_unroll = bool(args.static_slot_unroll)
         resolved.overlap_peel = bool(args.overlap_peel)
         return resolved
-    merged_min_k = args.block_k * 5 if args.out_dtype == "fp16" else STATIC_SLOT_UNROLL_MIN_K
+    merged_min_k = args.block_k * 5 if args.out_dtype in ("fp16", "bf16") else STATIC_SLOT_UNROLL_MIN_K
     if (args.num_buffers is None and args.output_c_slots is None and args.static_slot_unroll is None
             and args.merged_handoff_barrier is not False and merged_min_k <= k <= MERGED_MAX_K):
         resolved.num_buffers = 4
@@ -227,7 +227,7 @@ def parse_benchmark_args(argv=None):
     parser.add_argument("-N", type=int)
     parser.add_argument("-K", type=int)
     parser.add_argument("--out-dtype", choices=OUT_DTYPES, action="append",
-                        help="repeatable C element type; default: fp32 and fp16")
+                        help="repeatable C element type; default: fp32, fp16 and bf16")
     parser.add_argument("--num-buffers", type=int, choices=(2, 3, 4), default=None,
                         help="input ring depth (default: MX8xMX8 3, or 4 for K >= 16384; MX8xMX4 3)")
     parser.add_argument("--output-c-slots", type=int, default=None,

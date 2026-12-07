@@ -3588,7 +3588,7 @@ def _validate_tiles_per_warp(tiles_per_warp):
     return tiles_per_warp
 
 
-_OUT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
+_OUT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 # Compile options for every mxgemm_tdm_pipelined_kernel launch. gfx1250's
 # va_vdst anti-hints raise VGPR pressure; with BK256 FP8 B tiles they push the
@@ -3649,8 +3649,8 @@ def mxgemm_tdm_pipelined(
 ) -> torch.Tensor:
     """Run MXFP GEMM, optionally with the persistent sliceMNK kernel.
 
-    ``OUT_DTYPE`` selects the C element type, ``"fp32"`` (default) or
-    ``"fp16"``. Accumulation stays FP32; FP16 output converts in registers.
+    ``OUT_DTYPE`` selects the C element type, ``"fp32"`` (default), ``"fp16"``
+    or ``"bf16"``. Accumulation stays FP32; 16-bit output converts in registers.
 
     ``BENCHMARK`` selects ``"eager"`` or ``"graph"`` timing, or accepts a
     callback receiving the allocation-free launch function.
@@ -3908,8 +3908,8 @@ def matmul(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: tor
     options (``NUM_PROGRAMS``, ``CROSS_TILE_PREFETCH``, ``XCD_REMAP``, cluster
     options, ``STATIC_SLOT_UNROLL``, ``OUTPUT_C_SLOTS``, ``OVERLAP_PEEL``,
     ``MERGED_HANDOFF_BARRIER``, ``STATIC_CLUSTER_STEPS``, ``SCALE_LAYOUT``,
-    ``ENABLE_WMMA_QUEUING``, ``A_ROW_PAIRS``, ``B_ROW_PAIRS``) are described in :func:`mxgemm_tdm_pipelined`. ``OUT_DTYPE`` selects FP32 or
-    FP16 output.
+    ``ENABLE_WMMA_QUEUING``, ``A_ROW_PAIRS``, ``B_ROW_PAIRS``) are described in
+    :func:`mxgemm_tdm_pipelined`. ``OUT_DTYPE`` selects FP32, FP16 or BF16 output.
     """
     cfg = dict(_DEFAULT_CONFIG)
     if config is not None:
