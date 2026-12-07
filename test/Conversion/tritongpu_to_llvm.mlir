@@ -3163,9 +3163,12 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: local_store_populates_both_ctas
   // CHECK: nvg.cluster_id
-  // CHECK: llvm.store
+  // The fork's cluster-scope store emitter lowers both CTA stores to
+  // st.shared::cluster inline asm (identical on ptx88 and ptx93); upstream
+  // checks plain llvm.store here.
+  // CHECK: st.shared::cluster
   // CHECK: %[[PEER:.*]] = nvvm.mapa
-  // CHECK: llvm.store {{.*}}, %[[PEER]]{{.*}} : vector<1xi32>, !llvm.ptr<7>
+  // CHECK: st.shared::cluster{{.*}}%[[PEER]]
   tt.func public @local_store_populates_both_ctas(%arg0: tensor<2xf32, #reg>, %arg1: !ttg.memdesc<2xf32, #shared, #smem, mutable>) {
     ttg.local_store %arg0, %arg1 : tensor<2xf32, #reg> -> !ttg.memdesc<2xf32, #shared, #smem, mutable>
     tt.return
