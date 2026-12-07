@@ -107,8 +107,7 @@ public:
 private:
   /// Updates the BlockInfo operation based on the operation.
   virtual void update(Operation *operation, BlockInfo *blockInfo,
-                      FuncMapT *funcMap,
-                      OpBuilder *builder) override;
+                      FuncMapT *funcMap, OpBuilder *builder) override;
 
   void insertFence(Operation *operation, OpBuilder *builder);
 };
@@ -119,8 +118,7 @@ void ProxyFenceAnalysis::insertFence(Operation *op, OpBuilder *builder) {
 }
 
 void ProxyFenceAnalysis::update(Operation *op, BlockInfo *blockInfo,
-                                FuncMapT *funcMap,
-                                OpBuilder *builder) {
+                                FuncMapT *funcMap, OpBuilder *builder) {
   if (isa<triton::nvidia_gpu::FenceAsyncSharedOp>(op)) {
     // If the current op is a fence, we clear previous reads and writes
     blockInfo->sync();
