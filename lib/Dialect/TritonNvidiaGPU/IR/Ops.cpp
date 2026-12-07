@@ -790,11 +790,6 @@ static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
     return op->emitOpError("result tensor element type must match block (")
            << blockType.getElementType() << "), but got " << memDescType;
 
-  ArrayRef<int64_t> allocShape = memDescType.getAllocShape();
-  if (allocShape.size() < 2 ||
-      memDescType.getShape() != allocShape.take_back(2))
-    return op->emitOpError("memdesc shape must match alloc shape");
-
   auto xOffsetsType = cast<RankedTensorType>(indicesType);
   if (xOffsetsType.getEncoding()) {
     auto xCoordsLayout = triton::gpu::toLinearLayout(xOffsetsType);
@@ -1880,8 +1875,13 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
   // getTmemLoadLayoutSplitLongM layouts. Fall back to checking if the current
   // layout matches any of the compatible layouts enumerated by
   // getTmemCompatibleLayouts.
-  SmallVector<DistributedEncodingTrait> layouts =
-      getTmemCompatibleLayouts(op, type, memdesc);
+  SmallVector<DistributedEncodingTrait> layouts;
+  // Compatible layouts only exist for a power-of-two warp count >= 4;
+  // with anything else there is nothing to enumerate, so go straight to
+  // the error below instead of crashing.
+  if (int numWarps = lookupNumWarps(op);
+      numWarps >= 4 && llvm::isPowerOf2_32(numWarps))
+    layouts = getTmemCompatibleLayouts(op, type, memdesc);
   auto encoding =
       dyn_cast<triton::gpu::LayoutEncodingTrait>(type.getEncoding());
   if (encoding) {
@@ -2208,6 +2208,21 @@ LogicalResult TMEMSubSliceOp::verify() {
   srcShape = dropPipeliningDim(srcShape, srcTy.getEncoding());
   dstShape = dropPipeliningDim(dstShape, dstTy.getEncoding());
   dim = sliceDim - (srcTy.getRank() - srcShape.size());
+  // A row slice within one block holds the rows in the TMEM lanes of a group
+  // of whole warps (slices of whole blocks select columns instead).
+  auto tmemEncoding = dyn_cast<TensorMemoryEncodingAttr>(srcEncoding);
+  if (dim == 0 && tmemEncoding && dstShape[0] < tmemEncoding.getBlockM()) {
+    int64_t blockM = tmemEncoding.getBlockM();
+    int64_t minRows = blockM == 128 ? 32 : 16;
+    int64_t rows = dstShape[0];
+    bool twoCTAs = tmemEncoding.getTwoCTAs() ||
+                   tmemEncoding.getCtaMode() != TensorMemoryCTAMode::DEFAULT;
+    if (srcShape[0] > blockM || twoCTAs || !llvm::isPowerOf2_64(rows) ||
+        rows < minRows || offset % rows != 0)
+      return emitOpError("A row slice must cover a power of two of at least ")
+             << minRows << " rows of a single-CTA " << blockM
+             << "-row block, at a multiple of its size";
+  }
   auto srcLL = toLinearLayout(srcTy);
   if (offset & (dstShape[dim] - 1)) {
     // An unaligned slice can carry through the logical bits between its
