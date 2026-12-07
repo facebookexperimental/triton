@@ -78,7 +78,6 @@ from .mma_ops import (
     async_dot_scaled,
     async_dot_wait,
     extract_slice,
-    release_layout,
     rematerialized_range,
     require_layout,
     release_layout,
