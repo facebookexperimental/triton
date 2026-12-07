@@ -54,4 +54,3 @@ def test_ws_kernel_keeps_meta_ws(monkeypatch):
     # module attribute and a Meta partition type.
     assert "ttg.use_meta_ws = true" in ttgir
     assert '"gemm"' in ttgir
-
