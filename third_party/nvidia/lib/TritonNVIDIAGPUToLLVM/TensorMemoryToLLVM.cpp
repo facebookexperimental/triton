@@ -973,7 +973,8 @@ struct TMEMSubSliceOpConversion
     // subslice indexes into; upstream #7777 can pass the result type only
     // because it preserves the source encoding.
     auto srcTy = cast<MemDescType>(op.getSrc().getType());
-    uint32_t offset = getTMemSubSliceOffset(srcTy, op.getOffset(), op.getSliceDim());
+    uint32_t offset =
+        getTMemSubSliceOffset(srcTy, op.getOffset(), op.getSliceDim());
 
     Value tmemBase = adaptor.getSrc();
     Value offsetVal = b.i32_val(offset);
