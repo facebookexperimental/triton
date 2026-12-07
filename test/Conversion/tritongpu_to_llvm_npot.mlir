@@ -113,18 +113,18 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
   // CHECK: %[[V10:.*]] = llvm.add %{{.+}}, %[[ZERO]] : i32
   // CHECK: %[[V11:.*]] = llvm.add %{{.+}}, %[[ZERO]] : i32
   // CHECK-NOT: {{ptr<3>|nvvm.shfl}}
-  // CHECK: llvm.insertelement %[[V0]],
-  // CHECK: llvm.insertelement %[[V2]],
-  // CHECK: llvm.insertelement %[[V4]],
-  // CHECK: llvm.insertelement %[[V6]],
-  // CHECK: llvm.insertelement %[[V8]],
-  // CHECK: llvm.insertelement %[[V10]],
-  // CHECK: llvm.insertelement %[[V1]],
-  // CHECK: llvm.insertelement %[[V3]],
-  // CHECK: llvm.insertelement %[[V5]],
-  // CHECK: llvm.insertelement %[[V7]],
-  // CHECK: llvm.insertelement %[[V9]],
-  // CHECK: llvm.insertelement %[[V11]],
+  // CHECK: llvm.store %[[V0]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V2]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V4]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V6]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V8]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V10]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V1]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V3]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V5]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V7]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V9]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[V11]], %{{.*}} : i32, !llvm.ptr<1>
   tt.func public @registers(%p: !tt.ptr<i32>) {
     %r = tt.make_range {end = 384 : i32, start = 0 : i32} : tensor<384xi32, #src>
     %c = ttg.convert_layout %r : tensor<384xi32, #src> -> tensor<384xi32, #dst>
@@ -148,10 +148,10 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
   // CHECK: nvvm.shfl.sync idx
   // CHECK: %[[W4:.*]] = nvvm.shfl.sync idx
   // CHECK-NOT: ptr<3>
-  // CHECK: llvm.insertelement %[[W0]],
-  // CHECK: llvm.insertelement %[[W2]],
-  // CHECK: llvm.insertelement %[[W4]],
-  // CHECK: llvm.insertelement %[[W1]],
+  // CHECK: llvm.store %[[W0]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[W2]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[W4]], %{{.*}} : i32, !llvm.ptr<1>
+  // CHECK: llvm.store %[[W1]], %{{.*}} : i32, !llvm.ptr<1>
   tt.func public @warp_reorder(%p: !tt.ptr<i32>) {
     %r = tt.make_range {end = 192 : i32, start = 0 : i32} : tensor<192xi32, #src>
     %c = ttg.convert_layout %r {force_warp_shuffle} : tensor<192xi32, #src> -> tensor<192xi32, #dst>

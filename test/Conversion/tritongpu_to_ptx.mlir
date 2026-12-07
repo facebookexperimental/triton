@@ -499,14 +499,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
   // CHECK: prmt.b32
   // CHECK: st.global
   // VEC80-LABEL: llvm.func @fp4_to_bf16
-  // VEC80: llvm.inline_asm
-  // VEC80-SAME: prmt.b32
+  // VEC80-COUNT-10: nvvm.prmt
   // VEC90-LABEL: llvm.func @fp4_to_bf16
-  // VEC90: llvm.inline_asm
-  // VEC90-SAME: prmt.b32
+  // VEC90-COUNT-10: nvvm.prmt
   // VEC100-LABEL: llvm.func @fp4_to_bf16
-  // VEC100: llvm.inline_asm
-  // VEC100-SAME: prmt.b32
+  // VEC100-COUNT-10: nvvm.prmt
   tt.func public @fp4_to_bf16(%ptr: tensor<512x!tt.ptr<bf16>, #blocked>, %arg: tensor<256xi8, #packed_fp4>) {
     %result = ttg.fp4_to_fp %arg {axis = 0 : i32} : tensor<256xi8, #packed_fp4> -> tensor<512xbf16, #blocked>
     tt.store %ptr, %result : tensor<512x!tt.ptr<bf16>, #blocked>
