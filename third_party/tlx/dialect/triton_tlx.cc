@@ -13,6 +13,7 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "llvm/Support/Casting.h"
@@ -58,6 +59,15 @@ createPinnedProducerLayoutBoundary(TritonOpBuilder &builder, Value src,
   auto pinnedType = srcType.cloneWithEncoding(
       tlx::wrapNoVerifyLayout(tlx::getEffectiveEncoding(encoding)));
   return builder.create<ttg::RequireLayoutOp>(pinnedType, src);
+}
+
+// Element type of a CLC (Cluster Launch Control) response buffer. A CLC
+// response is a 16-byte opaque hardware object, so each stage is stored as one
+// `ui128`. Single source of truth: both `create_alloc_clc_responses` and the
+// `get_clc_response_element_ty` binding used by `tlx.clc_response_type.to_ir()`
+// go through here so the allocation and the frontend type can never diverge.
+static mlir::Type getCLCResponseElementType(mlir::OpBuilder &builder) {
+  return builder.getIntegerType(128, /*signed=*/false);
 }
 
 // Construct a CGAEncodingAttr from legacy (CTAsPerCGA, CTASplitNum, CTAOrder)
@@ -587,8 +597,8 @@ void init_triton_tlx_ir(py::module &&m) {
               std::vector<unsigned> order, Type &elemType,
               std::vector<unsigned> CTAsPerCGA,
               std::vector<unsigned> CTASplitNum, std::vector<unsigned> CTAOrder,
-              bool fp4Padded, bool swizzled,
-              std::vector<int64_t> tileShape, unsigned alignment) {
+              bool fp4Padded, bool swizzled, std::vector<int64_t> tileShape,
+              unsigned alignment) {
              assert(atomShape.size() == order.size());
              assert(order.size() == CTAsPerCGA.size());
              assert(CTAsPerCGA.size() == CTASplitNum.size());
@@ -600,10 +610,10 @@ void init_triton_tlx_ir(py::module &&m) {
                  makeCGALayout(context, CTAsPerCGA, CTASplitNum, CTAOrder);
              ttg::NVMMASharedEncodingAttr atomLayout;
              // swizzlingByteWidth is not passed through: for the swizzled
-             // path the (shape, order) builder overload derives it (0/32/64/128)
-             // from the contiguous dim size in bytes, so it is implied by
-             // atomShape; the explicit-width overload is only needed for the
-             // unswizzled path where width is definitionally 0.
+             // path the (shape, order) builder overload derives it
+             // (0/32/64/128) from the contiguous dim size in bytes, so it is
+             // implied by atomShape; the explicit-width overload is only needed
+             // for the unswizzled path where width is definitionally 0.
              if (swizzled) {
                atomLayout = ttg::NVMMASharedEncodingAttr::get(
                    context, atomShape, order, CTALayout, elemType, fp4Padded);
@@ -795,40 +805,43 @@ void init_triton_tlx_ir(py::module &&m) {
              return outputs;
            })
       // Barrier Ops
-      .def("create_alloc_barriers",
-           [](TritonOpBuilder &self, int numBarriers, int arriveCount,
-              Attribute barrierEncoding) -> mlir::Value {
-             auto context = self.getBuilder().getContext();
-             auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
-             auto barriersMemDescType = ttg::MemDescType::get(
-                 {numBarriers}, self.getBuilder().getI64Type(), barrierEncoding,
-                 memorySpace, /*mutableMemory=*/true);
+      .def(
+          "create_alloc_barriers",
+          [](TritonOpBuilder &self, int numBarriers, int arriveCount,
+             Attribute barrierEncoding, bool bCluster) -> mlir::Value {
+            auto context = self.getBuilder().getContext();
+            auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
+            auto barriersMemDescType = ttg::MemDescType::get(
+                {numBarriers}, self.getBuilder().getI64Type(), barrierEncoding,
+                memorySpace, /*mutableMemory=*/true);
 
-             auto singleBarrierMemDescType = ttg::MemDescType::get(
-                 {1}, self.getBuilder().getI64Type(), barrierEncoding,
-                 barriersMemDescType.getMemorySpace(), /*mutableMemory=*/true);
+            auto singleBarrierMemDescType = ttg::MemDescType::get(
+                {1}, self.getBuilder().getI64Type(), barrierEncoding,
+                barriersMemDescType.getMemorySpace(), /*mutableMemory=*/true);
 
-             // Allocate buffer in shared memory
-             mlir::Value bufferViews =
-                 self.create<ttg::LocalAllocOp>(barriersMemDescType);
+            // Allocate buffer in shared memory
+            mlir::Value bufferViews =
+                self.create<ttg::LocalAllocOp>(barriersMemDescType);
 
-             //  Init barrier in each slot
-             for (auto i = 0; i < numBarriers; i++) {
-               // Obtain the single buffer view
-               Value idx = arith::ConstantIntOp::create(
-                   self.getBuilder(), bufferViews.getLoc(), i, 32);
-               mlir::Value buf = self.create<ttg::MemDescIndexOp>(
-                   singleBarrierMemDescType, bufferViews, idx);
+            //  Init barrier in each slot
+            for (auto i = 0; i < numBarriers; i++) {
+              // Obtain the single buffer view
+              Value idx = arith::ConstantIntOp::create(
+                  self.getBuilder(), bufferViews.getLoc(), i, 32);
+              mlir::Value buf = self.create<ttg::MemDescIndexOp>(
+                  singleBarrierMemDescType, bufferViews, idx);
 
-               // Initialize mbarrier at buf view
-               self.create<ttng::InitBarrierOp>(buf,
-                                                /*number of arrives*/
-                                                arriveCount);
-             }
+              // Initialize mbarrier at buf view
+              self.create<ttng::InitBarrierOp>(buf,
+                                               /*number of arrives*/
+                                               arriveCount, bCluster);
+            }
 
-             // Return mlir::Value
-             return bufferViews;
-           })
+            // Return mlir::Value
+            return bufferViews;
+          },
+          py::arg("num_barriers"), py::arg("arrive_count"),
+          py::arg("barrier_encoding"), py::arg("bCluster") = false)
       .def("create_barrier_wait",
            [](TritonOpBuilder &self, Value mbarrerLoc, Value phase,
               Value pred) -> void {
@@ -949,20 +962,31 @@ void init_triton_tlx_ir(py::module &&m) {
              Value pred = self.create<arith::ConstantIntOp>(1, 1);
              self.create<ttng::TMEMStoreOp>(dst, src, pred);
            })
-      .def("create_tmem_subslice",
-           [](TritonOpBuilder &self, Value &src, int offset,
-              int size) -> mlir::Value {
-             // TMEMSubSliceOp::verify() already checks src/dst layouts. Keep
-             // these lightweight frontend shape checks close to construction.
-             auto srcTy = dyn_cast<triton::gpu::MemDescType>(src.getType());
-             assert(srcTy != nullptr && "Expect MemDescType for src");
-             auto shape = srcTy.getShape();
-             assert(!shape.empty() && "Expect non-empty shape for src");
-             auto dimN = shape.back();
-             assert(offset >= 0 && offset < dimN && "Invalid offset");
-             assert(size > 0 && size <= dimN - offset && "Invalid size");
-             return self.create<ttng::TMEMSubSliceOp>(src, offset, size);
-           })
+      .def(
+          "create_tmem_subslice",
+          [](TritonOpBuilder &self, Value &src, int offset, int size,
+             int dim) -> mlir::Value {
+            // TMEMSubSliceOp::verify() already checks src/dst layouts. Keep
+            // these lightweight frontend shape checks close to construction.
+            auto srcTy = dyn_cast<triton::gpu::MemDescType>(src.getType());
+            assert(srcTy != nullptr && "Expect MemDescType for src");
+            auto shape = srcTy.getShape();
+            assert(!shape.empty() && "Expect non-empty shape for src");
+            int rank = shape.size();
+            if (dim < 0)
+              dim += rank;
+            assert(dim >= 0 && dim < rank && "Invalid dim");
+            auto extent = shape[dim];
+            assert(offset >= 0 && offset < extent && "Invalid offset");
+            assert(size > 0 && size <= extent - offset && "Invalid size");
+            if (dim == rank - 1)
+              return self.create<ttng::TMEMSubSliceOp>(src, offset, size);
+            // Rows of a 2D descriptor (TMEM lanes).
+            assert(rank == 2 && "Only 2D descriptors can be sliced by rows");
+            return self.create<ttng::TMEMSubSliceOp>(src, offset, size, dim);
+          },
+          py::arg("src"), py::arg("offset"), py::arg("size"),
+          py::arg("dim") = -1)
       .def("create_tcgen5_dot",
            [](TritonOpBuilder &self, mlir::Value &a, mlir::Value &b,
               mlir::Value &d, std::optional<Value> useD,
@@ -1203,14 +1227,25 @@ void init_triton_tlx_ir(py::module &&m) {
              // This links the storage_alias_spec to the reuse_group tree
              self.create<tlx::SetBufferOverlapOp>(storageAliasSpec, overlapDef);
            })
+      // The element type of a CLC response buffer. A CLC response is a 16-byte
+      // opaque hardware object, so it is stored as one `ui128` per stage. This
+      // is exposed to Python so that `tlx.clc_response_type.to_ir()` rebuilds
+      // the exact same memdesc type as `create_alloc_clc_responses` below --
+      // any divergence only shows up when a CLC context crosses a `tt.call`
+      // (a CLC context passed into a @triton.jit helper), where the callee's
+      // parameter type is rebuilt from the frontend type and TTIR verification
+      // then fails with a `tt.call` operand type mismatch.
+      .def("get_clc_response_element_ty",
+           [](TritonOpBuilder &self) -> Type {
+             return getCLCResponseElementType(self.getBuilder());
+           })
       .def("create_alloc_clc_responses",
            [](TritonOpBuilder &self, int numResponses,
               Attribute clcResEncoding) -> mlir::Value {
              auto context = self.getBuilder().getContext();
              auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
              auto memDescType = ttg::MemDescType::get(
-                 {numResponses},
-                 self.getBuilder().getIntegerType(128, /*signed=*/false),
+                 {numResponses}, getCLCResponseElementType(self.getBuilder()),
                  clcResEncoding, memorySpace, /*mutableMemory=*/true);
 
              mlir::Value bufferViews =
@@ -1296,6 +1331,15 @@ void init_triton_tlx_ir(py::module &&m) {
                  /*offsets=*/std::vector<Value>{}, mbarrier, result, pred,
                  multicast, cacheModifier, evictionPolicy, isVolatile, twoCta);
            })
+      .def(
+          "create_async_TMA_gather",
+          [](TritonOpBuilder &self, Value desc, Value xOffsets, Value yOffset,
+             Value mbarrier, Value result, Value pred, bool multicast) -> void {
+            multicast &=
+                ttng::hasCGABroadcast(cast<ttg::MemDescType>(result.getType()));
+            self.create<ttng::AsyncTMAGatherOp>(
+                desc, xOffsets, yOffset, mbarrier, result, pred, multicast);
+          })
       .def("create_async_TMA_prefetch",
            [](TritonOpBuilder &self, Value desc, std::vector<Value> &coord,
               Value pred, EvictionPolicy evictionPolicy) -> void {
