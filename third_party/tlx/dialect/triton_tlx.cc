@@ -1196,7 +1196,8 @@ void init_triton_tlx_ir(py::module_ &m) {
       .def(
           "create_tmem_load",
           [](TritonOpBuilder &self, Value subView, Attribute &layoutEncoding,
-             std::optional<Value> asyncToken, bool userLayout) -> mlir::Value {
+             std::optional<Value> asyncToken, bool userLayout,
+             bool noSink) -> mlir::Value {
             auto subViewType = cast<ttg::MemDescType>(subView.getType());
 
             Attribute physicalEncoding =
@@ -1212,13 +1213,17 @@ void init_triton_tlx_ir(py::module_ &m) {
                     : ttng::TMEMLoadOp::create(self.getBuilder(),
                                                self.getLastLoc(), newType,
                                                subView);
+            if (noSink)
+              loadOp->setAttr(ttng::kTMemNoSinkAttrName,
+                              UnitAttr::get(loadOp.getContext()));
             if (!userLayout)
               return loadOp;
             return createPinnedProducerLayoutBoundary(self, loadOp,
                                                       physicalEncoding);
           },
           py::arg("subView"), py::arg("layoutEncoding"),
-          py::arg("asyncToken").none(), py::arg("userLayout") = false)
+          py::arg("asyncToken").none(), py::arg("userLayout") = false,
+          py::arg("noSink") = false)
       .def("create_tmem_store",
            [](TritonOpBuilder &self, Value &dst, Value &src) -> void {
              Value pred = self.create<arith::ConstantIntOp>(1, 1);
