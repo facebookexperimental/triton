@@ -902,8 +902,8 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
         Value curBufIdx = getCurrBufIdx(store);
         Value newBufIdx = curBufIdx;
         if (!hasPriorAdvance(store)) {
-          newBufIdx = createIncrementModulo(
-              builder, forOp.getLoc(), curBufIdx, numStagesVal, zero, one);
+          newBufIdx = createIncrementModulo(builder, forOp.getLoc(), curBufIdx,
+                                            numStagesVal, zero, one);
           if (Value pred = store.getPred()) {
             newBufIdx = arith::SelectOp::create(builder, newBufIdx.getType(),
                                                 pred, newBufIdx, curBufIdx);
@@ -951,8 +951,8 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
       Value curBufIdx = getCurrBufIdx(mma.getOperation());
       Value newBufIdx = curBufIdx;
       if (!hasPriorAdvance(mma.getOperation())) {
-        newBufIdx = createIncrementModulo(
-            builder, forOp.getLoc(), curBufIdx, numStagesVal, zero, one);
+        newBufIdx = createIncrementModulo(builder, forOp.getLoc(), curBufIdx,
+                                          numStagesVal, zero, one);
         newBufIdx =
             arith::SelectOp::create(builder, newBufIdx.getType(),
                                     mma.useAccumulator(), curBufIdx, newBufIdx);

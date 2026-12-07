@@ -179,8 +179,7 @@ static void privatizeHelperForCall(::mlir::triton::CallOp call,
 }
 
 // Frontend helper signatures omit encodings that TLX tensor values carry.
-static LogicalResult synchronizeConcreteHelperABI(ModuleOp mod,
-                                                   bool &changed) {
+static LogicalResult synchronizeConcreteHelperABI(ModuleOp mod, bool &changed) {
   // A frontend-monomorphized helper can be shared by call sites carrying
   // different concrete layouts. Privatize every concrete call while the
   // original ABI is still encoding-free; otherwise the first call would

@@ -482,22 +482,22 @@ def _workgroup_barrier_sum_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
     # the LDS fence + rendezvous; without it the sum races and drops cross-warp
     # stores.
     off = tl.arange(0, BLOCK)
-    smem = tlx.local_alloc((BLOCK,), tl.int32, 1)
+    smem = tlx.local_alloc((BLOCK, ), tl.int32, 1)
     buf = tlx.local_view(smem, 0)
     tlx.local_store(buf, tl.load(x_ptr + off))
     tlx.workgroup_barrier()
     total = tl.sum(tlx.local_load(buf))
-    tl.store(out_ptr + off, total + tl.zeros((BLOCK,), tl.int32))
+    tl.store(out_ptr + off, total + tl.zeros((BLOCK, ), tl.int32))
 
 
 @pytest.mark.skipif(not is_hip(), reason="Requires AMD (HIP)")
 def test_amd_workgroup_barrier(device):
     BLOCK = 256  # 4 warps x 64 lanes -> exercises cross-warp LDS visibility
-    x = torch.randint(-(2**20), 2**20, (BLOCK,), device=device, dtype=torch.int32)
+    x = torch.randint(-(2**20), 2**20, (BLOCK, ), device=device, dtype=torch.int32)
     out = torch.empty_like(x)
-    compiled = _workgroup_barrier_sum_kernel[(1,)](x, out, BLOCK=BLOCK, num_warps=4)
+    compiled = _workgroup_barrier_sum_kernel[(1, )](x, out, BLOCK=BLOCK, num_warps=4)
     torch.cuda.synchronize()
-    expected = torch.full((BLOCK,), int(x.sum().item()), device=device, dtype=torch.int32)
+    expected = torch.full((BLOCK, ), int(x.sum().item()), device=device, dtype=torch.int32)
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
     # Lowers to a fenced ttg.barrier bracketed by rocdl.sched.barrier fences.
     ttgir = compiled.asm["ttgir"]
@@ -525,9 +525,9 @@ def _cond_barrier_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
 @pytest.mark.skipif(not is_hip(), reason="Requires AMD (HIP)")
 def test_amd_cond_barrier(device):
     BLOCK = 512  # 8 warps -> two 256-lane warp-groups for the cond_barrier phase shift
-    x = torch.randint(-(2**20), 2**20, (BLOCK,), device=device, dtype=torch.int32)
+    x = torch.randint(-(2**20), 2**20, (BLOCK, ), device=device, dtype=torch.int32)
     out = torch.empty_like(x)
-    compiled = _cond_barrier_kernel[(1,)](x, out, BLOCK=BLOCK, num_warps=8)
+    compiled = _cond_barrier_kernel[(1, )](x, out, BLOCK=BLOCK, num_warps=8)
     torch.cuda.synchronize()
     torch.testing.assert_close(out, x, atol=0, rtol=0)
     # The paired bracket lowers to two amdg.cond_barrier ops.
