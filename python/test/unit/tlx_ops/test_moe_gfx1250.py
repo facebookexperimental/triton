@@ -70,8 +70,8 @@ def test_moe_gfx1250_catalog_entry():
     from triton.tlx.ops._catalog import CATALOG, has_impl
 
     spec, = [spec for spec in CATALOG if (spec.op, spec.arch) == ("moe", "gfx1250")]
-    assert spec.impl == "triton.tlx.ops.kernels.moe.gfx1250:moe"
-    assert spec.dtypes == frozenset({"bfloat16"})
+    assert spec.impl == "triton.tlx.ops.kernels.moe.gfx1250_dispatch:moe"
+    assert spec.dtypes == frozenset({"bfloat16", "float8_e4m3fn"})
     assert not spec.supports_backward
     assert has_impl("moe", "gfx1250")
     assert spec.accepts(dict(K=_K, I=_I, H=_H)) and spec.accepts(dict(K=128, I=384, H=640))
