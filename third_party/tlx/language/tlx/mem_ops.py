@@ -434,7 +434,7 @@ def local_alloc(
     num: tl.constexpr,
     storage: tlx.storage_kind = tlx.storage_kind.smem,
     reuse: Optional[tlx.buffered_tensor | tlx.storage_alias_spec] = None,
-    layout: Optional[tlx.shared_layout_encoding] = None,
+    layout: Optional[tlx.layout_encoding] = None,
     _semantic=None,
 ) -> tlx.buffered_tensor:
     """
@@ -528,22 +528,33 @@ To bypass, rewrite it to `local_alloc(..., num=tl.constexpr(2))` or `local_alloc
                 layout = tlx.tensor_memory_layout_encoding.make_default(shape)
             layout_handle = layout.to_ir(_semantic.builder)
     else:
-        if storage != tlx.storage_kind.smem:
-            raise NotImplementedError("User-specified layout encoding is only supported for shared memory (smem)")
         layout = tl._unwrap_if_constexpr(layout)
-        # A CuTe swizzled_layout (Swizzle<B,M,S>) needs the buffer shape to resolve
-        # its perPhase; do it now that shape is known.
-        if isinstance(layout, tlx.swizzled_layout):
-            layout = layout._to_encoding(unwrapped_shape)
-        if not isinstance(layout, tlx.shared_layout_encoding):
-            raise TypeError(f"`layout` must be a tlx.shared_layout_encoding, got {type(layout).__name__}")
-        layout_handle = layout.to_ir(_semantic.builder)
-        # This is an explicit, user-pinned layout: wrap it so layout propagation
-        # respects it (does not retag the buffer to satisfy a consumer). The
-        # wrapper is unwrapped back to `layout_handle` by tlx-resolve-placeholder-layouts.
-        if not getattr(layout, "_tlx_default", False):
-            layout._tlx_user_pinned = True
-            layout_handle = _semantic.builder.make_user_layout_attr(layout_handle)
+        if storage == tlx.storage_kind.smem:
+            # A CuTe swizzled_layout (Swizzle<B,M,S>) needs the buffer shape to resolve
+            # its perPhase; do it now that shape is known.
+            if isinstance(layout, tlx.swizzled_layout):
+                layout = layout._to_encoding(unwrapped_shape)
+            if not isinstance(layout, tlx.shared_layout_encoding):
+                raise TypeError(f"`layout` must be a tlx.shared_layout_encoding, got {type(layout).__name__}")
+            layout_handle = layout.to_ir(_semantic.builder)
+            # This is an explicit, user-pinned layout: wrap it so layout propagation
+            # respects it (does not retag the buffer to satisfy a consumer). The
+            # wrapper is unwrapped back to `layout_handle` by tlx-resolve-placeholder-layouts.
+            if not getattr(layout, "_tlx_default", False):
+                layout._tlx_user_pinned = True
+                layout_handle = _semantic.builder.make_user_layout_attr(layout_handle)
+        elif isinstance(
+                layout,
+            (
+                tlx.tensor_memory_layout_encoding,
+                tlx.tensor_memory_scales_layout_encoding,
+            ),
+        ):
+            layout_handle = layout.to_ir(_semantic.builder)
+        else:
+            raise TypeError("`layout` for tensor memory must be a tlx.tensor_memory_layout_encoding "
+                            "or tlx.tensor_memory_scales_layout_encoding, "
+                            f"got {type(layout).__name__}")
 
     alias_handle = None
     shared_buffer_handle = None
@@ -830,22 +841,36 @@ def subslice(
     local_allocated_buffer: tlx.buffered_tensor,
     offset: int,
     size: int,
+    dim: int = -1,
     _semantic=None,
 ) -> tlx.buffered_tensor:
     """
-    Returns a subslice of the buffer (in TMEM). The source has to be 128xN and the slicing is
-    along the innermost dimension.
+    Returns a subslice of the buffer (in TMEM). The source has to be 128xN or 64xN. The slicing is
+    along the innermost dimension by default; dim=0 slices the rows (TMEM lanes) of a 2D buffer.
+
+    A row slice is how a task of fewer than 4 warps addresses TMEM: warp w of a warpgroup can only
+    access lanes [32 * (w % 4), 32 * (w % 4) + 32), so such a task may only load or store the rows
+    held in the lanes of its own warps (for example, a 2-warp task starting at warp 4k + 2 owns rows
+    64-127 of a 128xN buffer, or rows 32-63 of a 64xN buffer). Warp i of the task accesses the
+    rows of lane quadrant i of the slice; pin the task with `warp_group_start_id` so that this is
+    its own quadrant, and pass the register layout to `local_load` or `local_store` explicitly (`layout=`).
 
     :param local_allocated_buffer: the source buffer
     :param offset: the start offset of the subslice, in terms of number of elements
     :param size: the size of the subslice, in terms of number of elements
+    :param dim: the sliced dimension: -1 (innermost, default) or 0 (rows of a 2D buffer)
     """
     # this is for TMEM subslice
+    dim = tl._unwrap_if_constexpr(dim)
+    offset = tl._unwrap_if_constexpr(offset)
+    size = tl._unwrap_if_constexpr(size)
     assert local_allocated_buffer.type.storage == tlx.storage_kind.tmem, "subslice is only supported for tmem"
     assert isinstance(local_allocated_buffer.type, tl.block_type), "subslice src is not block type"
-    subslice_shape = [dim for dim in local_allocated_buffer.type.shape[:-1]] + [size]
+    shape = list(local_allocated_buffer.type.shape)
+    assert dim in (-1, len(shape) - 1) or (dim == 0 and len(shape) == 2), "subslice dim must be -1 or 0 (2D rows)"
+    subslice_shape = shape[:-1] + [size] if dim in (-1, len(shape) - 1) else [size] + shape[1:]
     return tlx.buffered_tensor(
-        _semantic.builder.create_tmem_subslice(local_allocated_buffer.handle, offset, size),
+        _semantic.builder.create_tmem_subslice(local_allocated_buffer.handle, offset, size, dim),
         local_allocated_buffer.type.element_ty,
         subslice_shape,
         local_allocated_buffer.type.num,
@@ -1182,18 +1207,29 @@ def local_scatter(
 def local_store(
     dst: tlx.buffered_tensor,
     src: tl.tensor,
+    layout=None,
     _semantic=None,
 ) -> tl.tensor:
     """
     Store a distributed tensor into a buffer in local or tensor memory.
+
+    ``layout`` (optional, tensor memory only) pins the register layout the value
+    is stored from, written as a ``tlx.layout(...)`` (Shape:Stride) as for
+    ``local_load``. A task of 1 or 2 warps storing into a row slice must pass it.
     """
     storage = dst.type.storage
+    layout = tl._unwrap_if_constexpr(layout)
     if storage == tlx.storage_kind.tmem:
         _assert_blackwell_for_tmem(_semantic.builder.options.arch)
-        tmem_compatible_layout_encoding = _create_tmem_compatible_tensor_layout_encoding(_semantic.builder, dst)
-        src_handle = _semantic.builder.create_require_layout(src.handle, tmem_compatible_layout_encoding)
+        if layout is not None:
+            enc = layout.to_ir(_semantic.builder, dst.type.shape, dst.type.element_ty)
+            src_handle = _semantic.builder.create_require_layout(src.handle, enc, pin=True)
+        else:
+            tmem_compatible_layout_encoding = _create_tmem_compatible_tensor_layout_encoding(_semantic.builder, dst)
+            src_handle = _semantic.builder.create_require_layout(src.handle, tmem_compatible_layout_encoding)
         return tl.tensor(_semantic.builder.create_tmem_store(dst.handle, src_handle), tl.void)
 
+    assert layout is None, "local_store only takes a layout for tensor memory"
     return tl.tensor(_semantic.builder.create_local_store(dst.handle, src.handle), tl.void)
 
 
@@ -1381,12 +1417,12 @@ def local_reinterpret(
     Reinterpret the dtype and shape of a buffered tensor.
 
     When ``layout`` is supplied, the descriptor is also viewed through that
-    explicit shared-memory layout. This is a zero-copy descriptor change used
-    by the Gluon CDNA4 transpose-read path: a row-major rank-3 physical image
-    is loaded by direct-to-LDS and then reinterpreted as a bank-aware rank-2 K
-    tile. With ``pin=False``, the view remains optimizer-flexible instead of
-    becoming a hard ``#tlx.user_layout`` anchor. Without ``layout`` the source
-    layout is preserved for compatibility.
+    explicit memory layout. Shared-memory layouts support the Gluon CDNA4
+    transpose-read path. Tensor memory additionally supports the scales layout
+    for byte transport into typed scaled-MMA operands. With ``pin=False``, an
+    SMEM view remains optimizer-flexible instead of becoming a hard
+    ``#tlx.user_layout`` anchor. Without ``layout`` the source layout is
+    preserved for compatibility.
     """
     layout = tl._unwrap_if_constexpr(layout)
     pin = tl._unwrap_if_constexpr(pin)
@@ -1399,15 +1435,17 @@ def local_reinterpret(
 
     encoding = None
     if layout is not None:
-        assert isinstance(src, tlx.buffered_tensor) and src.type.storage == tlx.storage_kind.smem, (
-            "TLX local_reinterpret with an explicit layout only supports SMEM")
+        assert isinstance(src, tlx.buffered_tensor)
+        is_smem_layout = src.type.storage == tlx.storage_kind.smem and isinstance(layout, tlx.shared_layout_encoding)
+        is_tmem_scales_layout = (src.type.storage == tlx.storage_kind.tmem
+                                 and isinstance(layout, tlx.tensor_memory_scales_layout_encoding))
+        assert is_smem_layout or is_tmem_scales_layout, (
+            "TLX local_reinterpret only supports explicit shared-memory layouts "
+            "or the tensor-memory scales layout")
         encoding = layout.to_ir(_semantic.builder)
-        # Match local_alloc's explicit-layout contract.  Leaving the result
-        # unwrapped lets layout propagation treat a user-specified
-        # reinterpret view as inferred, and padded sources then fail the
-        # MemDescReinterpret verifier before placeholder layouts are
-        # finalized (user-wrapped padded source versus raw padded result).
-        if pin and not getattr(layout, "_tlx_default", False):
+        # Match local_alloc's explicit-layout contract for SMEM. TMEM scales
+        # already use a concrete hardware encoding and need no user wrapper.
+        if is_smem_layout and pin and not getattr(layout, "_tlx_default", False):
             layout._tlx_user_pinned = True
             encoding = _semantic.builder.make_user_layout_attr(encoding)
     reinterpreted_value_handle = _semantic.builder.create_memdesc_reinterpret(src.handle,
@@ -1494,6 +1532,86 @@ def async_descriptor_load(
         eviction,
         False,
         two_ctas,
+    )
+
+
+@tl.builtin
+def async_descriptor_gather(
+    desc: tl.tensor_descriptor_base,
+    result: tlx.buffered_tensor,
+    x_offsets: tl.tensor,
+    y_offset: tl.tensor,
+    barrier: tlx.mbarrier,
+    pred: tl.tensor = None,
+    multicast: bool = False,
+    _semantic=None,
+) -> None:
+    """Asynchronously gather rows from global memory into shared memory.
+
+    ``desc`` must describe a 2D tensor with a one-row block. ``x_offsets``
+    selects the source row for each row of ``result``, while ``y_offset`` is
+    the common column offset. The TMA transaction signals ``barrier`` when all
+    bytes have arrived.
+    """
+    assert isinstance(desc, tl.tensor_descriptor_base), "desc must be a tensor descriptor"
+    arch = _semantic.builder.options.arch
+    try:
+        capability = int(cuda_parse_arch(arch))
+    except (TypeError, ValueError):
+        raise NotImplementedError(
+            f"tlx.async_descriptor_gather is only available on Blackwell; got arch {arch!r}") from None
+    if capability < 100:
+        raise NotImplementedError(f"tlx.async_descriptor_gather is only available on Blackwell; got arch {arch!r}")
+
+    assert isinstance(result, tlx.buffered_tensor) and result.type.storage == tlx.storage_kind.smem, (
+        "result must be a buffered tensor in SMEM")
+    assert isinstance(barrier, tlx.mbarrier), "barrier must be an mbarrier"
+    assert len(desc.block_shape) == 2, f"descriptor must be 2D, but got block shape {desc.block_shape}"
+    assert int(desc.block_shape[0]) == 1, f"descriptor block must have 1 row, but got {desc.block_shape}"
+
+    assert isinstance(x_offsets, tl.tensor) and x_offsets.type.is_block(), "x_offsets must be a tensor"
+    assert len(x_offsets.shape) == 1, f"x_offsets must be 1D, but got shape {x_offsets.shape}"
+    assert x_offsets.dtype in (tl.int16,
+                               tl.int32), (f"x_offsets must have dtype int16 or int32, but got {x_offsets.dtype}")
+
+    result_shape = [int(tl._unwrap_if_constexpr(dim)) for dim in result.shape]
+    block_shape = [int(tl._unwrap_if_constexpr(dim)) for dim in desc.block_shape]
+    num_rows = int(tl._unwrap_if_constexpr(x_offsets.shape[0]))
+    assert result_shape == [num_rows, block_shape[1]
+                            ], (f"result shape must be [{num_rows}, {block_shape[1]}], but got {result_shape}")
+    assert result.dtype == desc.dtype, f"result dtype must match descriptor dtype {desc.dtype}, but got {result.dtype}"
+    assert num_rows >= 8, f"descriptor gather must have at least 8 rows, but got {num_rows}"
+    assert num_rows % 4 == 0, f"descriptor gather row count must be a multiple of 4, but got {num_rows}"
+    assert result.dtype.primitive_bitwidth <= 32, (
+        f"descriptor gather dtype cannot be greater than 32 bits, but got {result.dtype}")
+    min_cols = 32 // result.dtype.primitive_bitwidth * 8
+    assert block_shape[1] >= min_cols, (
+        f"descriptor gather of {result.dtype} must have at least {min_cols} columns, but got {block_shape[1]}")
+
+    if x_offsets.dtype == tl.int16:
+        x_offsets = _semantic.cast(x_offsets, tl.int32)
+    y_offset = _semantic.to_tensor(y_offset)
+    assert not y_offset.type.is_block() and y_offset.dtype.is_int(), "y_offset must be a scalar integer"
+    y_offset = _semantic.cast(y_offset, tl.int32)
+
+    if pred is None:
+        pred_handle = _semantic.builder.get_int1(True)
+    else:
+        pred = _semantic.to_tensor(pred)
+        assert not pred.type.is_block(), "pred must be a scalar"
+        pred_handle = _semantic.cast(pred, tl.int1).handle
+
+    multicast = tl._unwrap_if_constexpr(multicast)
+    assert isinstance(multicast, bool), f"multicast must be a constexpr bool, got {type(multicast).__name__}"
+    result_handle = require_nv_mma_shared_layout(result, True, _semantic.builder)
+    _semantic.builder.create_async_TMA_gather(
+        desc.handle,
+        x_offsets.handle,
+        y_offset.handle,
+        barrier.handle,
+        result_handle,
+        pred_handle,
+        multicast,
     )
 
 
