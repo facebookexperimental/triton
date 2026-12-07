@@ -5,7 +5,9 @@ need no device. Enforcement coverage lives in the per-arch suites.
 """
 
 import dataclasses
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 
 import pytest
 from triton.tlx.ops import BitwiseInvarianceSpec, InvalidInput, Space, UnsupportedOp
@@ -174,6 +176,321 @@ def test_grouped_gemm_rejects_invalid_space_name():
         tlx_grouped_gemm([a], [b], space="typo")
     with pytest.raises(InvalidInput, match="does not provide"):
         tlx_grouped_gemm([a], [b], space=Space("full"))
+
+
+def _paged_decode_tensors(kv_layout="HND", packed=False, q_fp8=False, kv_fp8=False):
+    import torch
+
+    query = torch.empty((14, 16, 64), dtype=torch.float8_e4m3fn if q_fp8 else torch.bfloat16, device="cpu")
+    x = 16 if kv_fp8 else 8
+    shape = (4, 2, 64 // x, 64, x) if packed else ((4, 2, 64, 64) if kv_layout == "HND" else (4, 64, 2, 64))
+    key = torch.empty(shape, dtype=torch.float8_e4m3fn if kv_fp8 else torch.bfloat16, device="cpu")
+    return (query, key, torch.empty_like(key), torch.tensor([64, 65],
+                                                            dtype=torch.int32), torch.zeros((2, 2), dtype=torch.int32))
+
+
+@pytest.fixture
+def paged_decode_dispatch(monkeypatch):
+    import torch
+    import triton.tlx.ops as ops
+    from triton.tlx.ops._catalog import impl_for
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+    def bind(arch, op="paged_attention_decode"):
+        implementation, spec = impl_for(op, arch=arch)
+        mock = create_autospec(implementation, return_value=object())
+        monkeypatch.setattr(ops, "impl_for", lambda name, **kwargs: (mock, spec))
+        return mock
+
+    return bind
+
+
+@pytest.mark.parametrize("arch,kv_layout,packed,q_fp8,kv_fp8", [
+    ("gfx1250", "HND", False, False, False),
+    ("gfx1250", "HND", True, False, False),
+    ("gfx1250", "HND", True, False, True),
+    ("gfx1250", "HND", True, True, True),
+    ("gfx950", "HND", False, False, False),
+    ("gfx950", "NHD", False, False, False),
+    ("gfx950", "HND", True, False, False),
+    ("gfx950", "NHD", False, False, True),
+    ("gfx950", "HND", False, True, True),
+])
+def test_paged_decode_forwards_supported_options(paged_decode_dispatch, arch, kv_layout, packed, q_fp8, kv_fp8):
+    import torch
+    import triton.tlx.ops as ops
+
+    tensors = _paged_decode_tensors(kv_layout, packed, q_fp8, kv_fp8)
+    scales = {name: torch.ones(1, dtype=torch.float32) for name in ("k_descale", "v_descale")} if kv_fp8 else {}
+    if q_fp8:
+        scales["q_descale"] = torch.ones(1, dtype=torch.float32)
+    mock = paged_decode_dispatch(arch)
+    result = ops.paged_attention_decode(*tensors, query_length=7, sliding_window=2048, max_context_len=8192,
+                                        kv_layout=kv_layout, **scales)
+    assert result is mock.return_value
+    mock.assert_called_once()
+    args, kwargs = mock.call_args
+    assert all(actual is expected for actual, expected in zip(args[:5], tensors))
+    assert args[5:] == (0.125, 7, 2048, 8192, None, None, kv_layout)
+    assert kwargs["causal"] is True
+    assert kwargs["num_splits"] is None
+    assert all(kwargs[name] is scales.get(name) for name in ("k_descale", "v_descale", "q_descale"))
+
+
+@pytest.mark.parametrize("arch,kv_layout", [("gfx1250", "HND"), ("gfx950", "HND"), ("gfx950", "NHD")])
+def test_paged_decode_workspace_forwards_layout(paged_decode_dispatch, arch, kv_layout):
+    import triton.tlx.ops as ops
+
+    query, key, value, _, table = _paged_decode_tensors(kv_layout)
+    mock = paged_decode_dispatch(arch, "paged_attention_decode_workspace")
+    result = ops.paged_attention_decode_workspace(query, key, value, table, query_length=7, sliding_window=2048,
+                                                  max_context_len=8192, kv_layout=kv_layout)
+    assert result is mock.return_value
+    mock.assert_called_once()
+    args, kwargs = mock.call_args
+    assert all(actual is expected for actual, expected in zip(args[:4], (query, key, value, table)))
+    assert args[4:] == (7, 2048, 8192, kv_layout, False)
+    assert kwargs == {"num_splits": None}
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize("kv_layout,q_fp8,kv_fp8", [("NHD", False, False), ("HND", False, True), ("HND", True, True)])
+def test_paged_decode_gfx1250_rejects_unsupported_options(paged_decode_dispatch, workspace, kv_layout, q_fp8, kv_fp8):
+    import torch
+    import triton.tlx.ops as ops
+
+    query, key, value, lengths, table = _paged_decode_tensors(kv_layout, q_fp8=q_fp8, kv_fp8=kv_fp8)
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch("gfx1250", op)
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=7, kv_layout=kv_layout)
+        else:
+            scales = {name: torch.ones(1) for name in ("k_descale", "v_descale")} if kv_fp8 else {}
+            if q_fp8:
+                scales["q_descale"] = torch.ones(1)
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=7, kv_layout=kv_layout, **scales)
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["k_descale", "v_descale", "q_descale"])
+def test_paged_decode_gfx1250_rejects_bf16_descales(paged_decode_dispatch, name):
+    import torch
+    import triton.tlx.ops as ops
+
+    mock = paged_decode_dispatch("gfx1250")
+    with pytest.raises(InvalidInput, match="descale"):
+        ops.paged_attention_decode(*_paged_decode_tensors(), query_length=7, **{name: torch.ones(1)})
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("shape", [(), (2, 1)])
+def test_paged_decode_rejects_nonvector_lengths(shape):
+    import torch
+    import triton.tlx.ops as ops
+
+    query, key, value, _, table = _paged_decode_tensors()
+    with pytest.raises(InvalidInput, match="1-D int32 or int64 context_lens"):
+        ops.paged_attention_decode(query, key, value, torch.zeros(shape, dtype=torch.int32), table, query_length=7)
+
+
+@pytest.mark.parametrize("q_fp8", [False, True])
+@pytest.mark.parametrize("per_head", [False, True])
+def test_paged_decode_gfx1250_preserves_fp8_backend(monkeypatch, q_fp8, per_head):
+    import torch
+    import triton.tlx.ops as ops
+    from triton.tlx.ops._catalog import impl_for
+    from triton.tlx.ops.kernels.paged_attn_fp8 import gfx1250_decode as fp8
+
+    # These upstream FP8 geometries and metadata are outside the BF16 subset.
+    query = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn if q_fp8 else torch.bfloat16)
+    key = torch.empty((4, 8, 8, 32, 16), dtype=torch.float8_e4m3fn)
+    value = torch.empty((4, 8, 2, 128, 16), dtype=key.dtype)
+    lengths = torch.tensor([32, 33], dtype=torch.int64)
+    table = torch.zeros((2, 4), dtype=torch.int64)[:, :2]
+    scales = {name: torch.ones(8 if per_head else 1) for name in ("k_descale", "v_descale")}
+    if q_fp8:
+        scales["q_descale"] = torch.ones(32 if per_head else 1)
+    implementation, spec = impl_for("paged_attention_decode", arch="gfx1250")
+    monkeypatch.setattr(ops, "impl_for", lambda *args, **kwargs: (implementation, spec))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    mock = create_autospec(fp8.paged_attention_decode, return_value=object())
+    monkeypatch.setattr(fp8, "paged_attention_decode", mock)
+    out = torch.empty(query.shape, dtype=torch.bfloat16)
+    workspace = (torch.empty(0), torch.empty(0))
+    result = ops.paged_attention_decode(query, key, value, lengths, table, query_length=3, max_context_len=64,
+                                        causal=False, num_splits=3, out=out, workspace=workspace, **scales)
+    assert result is mock.return_value
+    mock.assert_called_once()
+    args, kwargs = mock.call_args
+    assert all(actual is expected for actual, expected in zip(args[:5], (query, key, value, lengths, table)))
+    assert args[5:9] == (128**-.5, 3, 0, 64)
+    assert args[9] is out and args[10] is workspace and args[11] == "HND"
+    assert kwargs["causal"] is False and kwargs["num_splits"] == 3
+    assert all(kwargs[name] is scales.get(name) for name in ("k_descale", "v_descale", "q_descale"))
+
+
+@pytest.mark.parametrize("q_fp8", [False, True])
+def test_paged_decode_gfx1250_preserves_fp8_workspace(monkeypatch, q_fp8):
+    import torch
+    import triton.tlx.ops as ops
+    from triton.tlx.ops._catalog import impl_for
+    from triton.tlx.ops.kernels.paged_attn_fp8 import gfx1250_decode as fp8
+
+    query, key, value, _, table = _paged_decode_tensors(packed=True, q_fp8=q_fp8, kv_fp8=True)
+    implementation, spec = impl_for("paged_attention_decode_workspace", arch="gfx1250")
+    monkeypatch.setattr(ops, "impl_for", lambda *args, **kwargs: (implementation, spec))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    mock = create_autospec(fp8.paged_attention_decode_workspace, return_value=object())
+    monkeypatch.setattr(fp8, "paged_attention_decode_workspace", mock)
+    result = ops.paged_attention_decode_workspace(query, key, value, table, query_length=7, max_context_len=128,
+                                                  num_splits=3)
+    assert result is mock.return_value
+    mock.assert_called_once()
+    args, kwargs = mock.call_args
+    assert all(actual is expected for actual, expected in zip(args[:4], (query, key, value, table)))
+    assert args[4:] == (7, 0, 128, "HND", False)
+    assert kwargs == {"num_splits": 3}
+
+
+@pytest.mark.parametrize("workspace", [False, True])
+def test_paged_decode_gfx1250_fp8_requires_context_bound(monkeypatch, workspace):
+    import torch
+    import triton.tlx.ops as ops
+    from triton.tlx.ops._catalog import impl_for
+
+    query, key, value, lengths, table = _paged_decode_tensors(packed=True, kv_fp8=True)
+    name = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    implementation, spec = impl_for(name, arch="gfx1250")
+    monkeypatch.setattr(ops, "impl_for", lambda *args, **kwargs: (implementation, spec))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    with pytest.raises(InvalidInput, match="max_context_len"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=7)
+        else:
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=7, k_descale=torch.ones(1),
+                                       v_descale=torch.ones(1))
+
+
+@pytest.mark.parametrize("option", ["causal", "num_splits", "out_gate"])
+def test_paged_decode_gfx1250_rejects_bf16_fp8_only_options(paged_decode_dispatch, option):
+    import torch
+    import triton.tlx.ops as ops
+
+    tensors = _paged_decode_tensors()
+    options = {"causal": False, "num_splits": 3, "out_gate": torch.empty((14, 16 * 64), dtype=torch.bfloat16)}
+    mock = paged_decode_dispatch("gfx1250")
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        ops.paged_attention_decode(*tensors, query_length=7, **{option: options[option]})
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("options", [{"norm_gate": True}, {"num_splits": 3}])
+def test_paged_decode_workspace_rejects_unsupported_bf16_options(paged_decode_dispatch, options):
+    import triton.tlx.ops as ops
+
+    query, key, value, _, table = _paged_decode_tensors()
+    mock = paged_decode_dispatch("gfx1250", "paged_attention_decode_workspace")
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        ops.paged_attention_decode_workspace(query, key, value, table, query_length=7, **options)
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", ["query_rank", "cache_rank", "zero_kv_heads", "nondividing_heads", "nontensor"])
+def test_paged_decode_workspace_rejects_malformed_shapes(paged_decode_dispatch, invalid):
+    import torch
+    import triton.tlx.ops as ops
+
+    query, key, value, _, table = _paged_decode_tensors()
+    if invalid == "query_rank":
+        query = torch.empty(1, dtype=query.dtype)
+    elif invalid == "cache_rank":
+        key = value = torch.empty(1, dtype=key.dtype)
+    elif invalid == "zero_kv_heads":
+        key = value = torch.empty((1, 0, 64, 64), dtype=key.dtype)
+    elif invalid == "nondividing_heads":
+        query = torch.empty((14, 15, 64), dtype=query.dtype)
+    else:
+        query = None
+    mock = paged_decode_dispatch("gfx1250", "paged_attention_decode_workspace")
+    with pytest.raises(InvalidInput):
+        ops.paged_attention_decode_workspace(query, key, value, table, query_length=7)
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize("scalar", ["python", "numpy", "tensor"])
+def test_paged_decode_accepts_integer_query_length(paged_decode_dispatch, arch, workspace, scalar):
+    import numpy as np
+    import torch
+    import triton.tlx.ops as ops
+
+    query_length = {"python": 7, "numpy": np.int64(7), "tensor": torch.tensor(7)}[scalar]
+    fp8 = arch == "sm100"
+    query, key, value, lengths, table = _paged_decode_tensors(packed=fp8, kv_fp8=fp8)
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    if workspace:
+        actual = ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length,
+                                                      max_context_len=128)
+    else:
+        scales = dict(k_descale=torch.ones(1), v_descale=torch.ones(1)) if fp8 else {}
+        actual = ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length,
+                                            max_context_len=128, **scales)
+    assert actual is mock.return_value
+    mock.assert_called_once()
+    forwarded = mock.call_args.args[4 if workspace else 6]
+    assert type(forwarded) is int and forwarded == 7
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+@pytest.mark.parametrize("query_length", [True, 0, -1, 1.5, "7"])
+def test_paged_decode_rejects_invalid_query_length(paged_decode_dispatch, arch, workspace, query_length):
+    import torch
+    import triton.tlx.ops as ops
+
+    fp8 = arch == "sm100"
+    query, key, value, lengths, table = _paged_decode_tensors(packed=fp8, kv_fp8=fp8)
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    with pytest.raises(InvalidInput, match="positive int query_length"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length)
+        else:
+            scales = dict(k_descale=torch.ones(1), v_descale=torch.ones(1)) if fp8 else {}
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length, **scales)
+    mock.assert_not_called()
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx950", "sm100"])
+@pytest.mark.parametrize("workspace", [False, True])
+def test_paged_decode_rejects_device_query_length_without_reading(paged_decode_dispatch, arch, workspace):
+    import torch
+    import triton.tlx.ops as ops
+
+    class DeviceScalar(torch.Tensor):
+
+        @property
+        def device(self):
+            return torch.device("cuda")
+
+        def __index__(self):
+            raise AssertionError("device query_length was read on the host")
+
+    # CPU storage with device metadata exercises validation without a GPU.
+    query_length = torch.tensor(7).as_subclass(DeviceScalar)
+    query, key, value, lengths, table = _paged_decode_tensors(packed=arch == "sm100", kv_fp8=arch == "sm100")
+    op = "paged_attention_decode_workspace" if workspace else "paged_attention_decode"
+    mock = paged_decode_dispatch(arch, op)
+    with pytest.raises(InvalidInput, match="host integer or CPU integer tensor"):
+        if workspace:
+            ops.paged_attention_decode_workspace(query, key, value, table, query_length=query_length)
+        else:
+            ops.paged_attention_decode(query, key, value, lengths, table, query_length=query_length)
+    mock.assert_not_called()
 
 
 @pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])

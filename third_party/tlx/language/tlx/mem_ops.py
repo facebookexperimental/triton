@@ -524,9 +524,9 @@ To bypass, rewrite it to `local_alloc(..., num=tl.constexpr(2))` or `local_alloc
         else:
             # For sub-16-bit element types:
             # - FP8 data tiles get a proper TMEM layout (used as MMA operands)
-            # - Integer scales (uint8/int8) use a dummy layout resolved during propagation
+            # - Scales (uint8/int8/E8M0) use a dummy layout resolved during propagation
             if dtype.primitive_bitwidth < 16:
-                if dtype.is_fp8():
+                if dtype.is_fp8() and dtype != tl.float8e8m0fnu:
                     layout = tlx.tensor_memory_layout_encoding.make_default(shape)
                 else:
                     layout = tlx.DummyTMEMLayoutEncoding()
@@ -1358,10 +1358,13 @@ def _shape_as_ints(shape):
     return [int(tl._unwrap_if_constexpr(dim)) for dim in shape]
 
 
+_SCALE_TMEM_COPY_DTYPES = (tl.int8, tl.uint8, tl.float8e8m0fnu)
+
+
 def _is_scale_tmem_copy_candidate(dst: tlx.buffered_tensor) -> bool:
     if dst.type.storage != tlx.storage_kind.tmem:
         return False
-    if dst.type.scalar not in (tl.int8, tl.uint8):
+    if dst.type.scalar not in _SCALE_TMEM_COPY_DTYPES:
         return False
     return isinstance(dst.type.layout, (tlx.DummyTMEMLayoutEncoding, tlx.tensor_memory_scales_layout_encoding))
 
@@ -1375,7 +1378,7 @@ def _verify_scale_tmem_copy_shape(src: tlx.buffered_tensor, dst: tlx.buffered_te
                  "[rows / 128, (cols / 4) * 512], or [32 * num_blocks, 16] for a "
                  "[128, 16 * num_blocks] destination")
 
-    assert src.type.scalar in (tl.int8, tl.uint8) and dst.type.scalar in (tl.int8, tl.uint8), error_msg
+    assert src.type.scalar in _SCALE_TMEM_COPY_DTYPES and dst.type.scalar in _SCALE_TMEM_COPY_DTYPES, error_msg
     assert len(dst_shape) == 2, error_msg
 
     rows, cols = dst_shape
@@ -1888,6 +1891,7 @@ def async_amd_descriptor_load(
     offsets: Optional[list[tl.tensor]] = None,
     pred: tl.tensor = None,
     clamp_bounds: tl.constexpr = True,
+    cache_modifier: str = "",
     _semantic=None,
 ) -> tlx.async_token:
     """Asynchronous descriptor load from global to a local buffer (AMD).
@@ -1899,6 +1903,9 @@ def async_amd_descriptor_load(
     ``offsets=None`` to avoid a redundant update. Supplying ``offsets`` is a
     convenience that advances the descriptor and clamps its remaining bounds
     by default; set ``clamp_bounds=False`` for position-only advancement.
+
+    ``cache_modifier`` accepts the same load cache hints as ``tl.load``;
+    ``".cs"`` requests streaming access. The default preserves normal caching.
 
     Available only on AMD TDM-capable targets (gfx1250+).
     """
@@ -1949,6 +1956,9 @@ def async_amd_descriptor_load(
         result.handle,
         None,
     )
+    if cache_modifier:
+        cache = _semantic._str_to_load_cache_modifier(cache_modifier)
+        token_handle.set_attr("cache", _semantic.builder.get_int32_attr(cache.value))
     return tlx.async_token(token_handle)
 
 
