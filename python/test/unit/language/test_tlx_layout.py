@@ -1610,4 +1610,3 @@ def test_convert_layout_wave_local_scratch_reuse(valid_rows, iterations):
     # only the runtime loop backedge may require a CTA barrier.
     assert compiled.metadata.shared == 64 * 128 * inp.element_size()
     assert len(re.findall(r"\bs_barrier\b", asm)) <= 1
-
