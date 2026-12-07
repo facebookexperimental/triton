@@ -597,8 +597,8 @@ void init_triton_tlx_ir(py::module &&m) {
               std::vector<unsigned> order, Type &elemType,
               std::vector<unsigned> CTAsPerCGA,
               std::vector<unsigned> CTASplitNum, std::vector<unsigned> CTAOrder,
-              bool fp4Padded, bool swizzled,
-              std::vector<int64_t> tileShape, unsigned alignment) {
+              bool fp4Padded, bool swizzled, std::vector<int64_t> tileShape,
+              unsigned alignment) {
              assert(atomShape.size() == order.size());
              assert(order.size() == CTAsPerCGA.size());
              assert(CTAsPerCGA.size() == CTASplitNum.size());
@@ -610,10 +610,10 @@ void init_triton_tlx_ir(py::module &&m) {
                  makeCGALayout(context, CTAsPerCGA, CTASplitNum, CTAOrder);
              ttg::NVMMASharedEncodingAttr atomLayout;
              // swizzlingByteWidth is not passed through: for the swizzled
-             // path the (shape, order) builder overload derives it (0/32/64/128)
-             // from the contiguous dim size in bytes, so it is implied by
-             // atomShape; the explicit-width overload is only needed for the
-             // unswizzled path where width is definitionally 0.
+             // path the (shape, order) builder overload derives it
+             // (0/32/64/128) from the contiguous dim size in bytes, so it is
+             // implied by atomShape; the explicit-width overload is only needed
+             // for the unswizzled path where width is definitionally 0.
              if (swizzled) {
                atomLayout = ttg::NVMMASharedEncodingAttr::get(
                    context, atomShape, order, CTALayout, elemType, fp4Padded);
@@ -809,37 +809,37 @@ void init_triton_tlx_ir(py::module &&m) {
           "create_alloc_barriers",
           [](TritonOpBuilder &self, int numBarriers, int arriveCount,
              Attribute barrierEncoding, bool bCluster) -> mlir::Value {
-             auto context = self.getBuilder().getContext();
-             auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
-             auto barriersMemDescType = ttg::MemDescType::get(
-                 {numBarriers}, self.getBuilder().getI64Type(), barrierEncoding,
-                 memorySpace, /*mutableMemory=*/true);
+            auto context = self.getBuilder().getContext();
+            auto memorySpace = ttg::SharedMemorySpaceAttr::get(context);
+            auto barriersMemDescType = ttg::MemDescType::get(
+                {numBarriers}, self.getBuilder().getI64Type(), barrierEncoding,
+                memorySpace, /*mutableMemory=*/true);
 
-             auto singleBarrierMemDescType = ttg::MemDescType::get(
-                 {1}, self.getBuilder().getI64Type(), barrierEncoding,
-                 barriersMemDescType.getMemorySpace(), /*mutableMemory=*/true);
+            auto singleBarrierMemDescType = ttg::MemDescType::get(
+                {1}, self.getBuilder().getI64Type(), barrierEncoding,
+                barriersMemDescType.getMemorySpace(), /*mutableMemory=*/true);
 
-             // Allocate buffer in shared memory
-             mlir::Value bufferViews =
-                 self.create<ttg::LocalAllocOp>(barriersMemDescType);
+            // Allocate buffer in shared memory
+            mlir::Value bufferViews =
+                self.create<ttg::LocalAllocOp>(barriersMemDescType);
 
-             //  Init barrier in each slot
-             for (auto i = 0; i < numBarriers; i++) {
-               // Obtain the single buffer view
-               Value idx = arith::ConstantIntOp::create(
-                   self.getBuilder(), bufferViews.getLoc(), i, 32);
-               mlir::Value buf = self.create<ttg::MemDescIndexOp>(
-                   singleBarrierMemDescType, bufferViews, idx);
+            //  Init barrier in each slot
+            for (auto i = 0; i < numBarriers; i++) {
+              // Obtain the single buffer view
+              Value idx = arith::ConstantIntOp::create(
+                  self.getBuilder(), bufferViews.getLoc(), i, 32);
+              mlir::Value buf = self.create<ttg::MemDescIndexOp>(
+                  singleBarrierMemDescType, bufferViews, idx);
 
-               // Initialize mbarrier at buf view
-               self.create<ttng::InitBarrierOp>(buf,
-                                                /*number of arrives*/
-                                                arriveCount, bCluster);
-             }
+              // Initialize mbarrier at buf view
+              self.create<ttng::InitBarrierOp>(buf,
+                                               /*number of arrives*/
+                                               arriveCount, bCluster);
+            }
 
-             // Return mlir::Value
-             return bufferViews;
-           },
+            // Return mlir::Value
+            return bufferViews;
+          },
           py::arg("num_barriers"), py::arg("arrive_count"),
           py::arg("barrier_encoding"), py::arg("bCluster") = false)
       .def("create_barrier_wait",
