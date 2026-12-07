@@ -1045,8 +1045,8 @@ def make_grouped_gemm_tdm_list_args(group_a, group_b, group_c=None):
 
 _GROUPED_GEMM_INTERFACE_CONFIG = dict(BLOCK_SIZE_M=256, BLOCK_SIZE_N=256, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
                                       NUM_BUFFERS=2, C_STAGING_MODE=0, CROSS_TILE_PREFETCH=True, L2_PREFETCH_DISTANCE=0,
-                                      XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=16, CLUSTER_MULTICAST=True,
-                                      num_warps=4, waves_per_eu=1)
+                                      XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=16,
+                                      CLUSTER_MULTICAST=True, num_warps=4, waves_per_eu=1)
 
 # Validated (BM, BN, depth, C staging, cross-tile prefetch) schedules. In
 # particular, larger rings/full dedicated C tiles can exceed the LDS budget.
