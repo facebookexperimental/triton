@@ -1409,7 +1409,7 @@ class CUDABackend(BaseBackend):
         nvidia.passes.hopper.add_tma_store_token_wait_lowering(pm)
         nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
         nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
-        nvidia.passes.ttnvgpuir.add_optimize_mbarrier_arrivals(pm)
+        nvidia.passes.ttnvgpuir.add_optimize_mbarrier_arrivals(pm, is_enabled(options, "consan"))
         if is_enabled(options, "consan"):
             passes.ttgpuir.add_concurrency_sanitizer(pm)
             passes.gluon.add_canonicalizer(pm)
