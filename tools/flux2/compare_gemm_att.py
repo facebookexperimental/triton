@@ -24,6 +24,8 @@ def analyze(directory, panel_wmma, k_panels):
         raise ValueError("Expected exactly one decoded dispatch")
     ui = ui_dirs[0]
     code = json.loads((ui / "code.json").read_text())["code"]
+    if not code or not list(ui.glob("se*_sm*_sl*_wv*.json")):
+        raise ValueError("ATT has occupancy but no instruction samples; check the selected WGP/shader-array coverage")
     instructions = {row[2]: row[0] for row in code}
     tile_wmma = panel_wmma * k_panels
     hits, stalls, gaps = Counter(), Counter(), []

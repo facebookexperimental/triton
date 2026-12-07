@@ -10,6 +10,8 @@ from pathlib import Path
 import statistics
 import sys
 
+from grouped_gemm_plans import PLANS, runtime_kernel
+
 
 def load_reference(path, dtype):
     name = "triton.tlx.ops.kernels.grouped_gemm.flux2_reference_" + dtype
@@ -39,14 +41,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--dtype", choices=["fp16", "bf16"], required=True)
-    parser.add_argument("--provider", choices=["grouped", "aiter", "tlx", "torch-fallback"], default="grouped")
+    parser.add_argument("--provider", choices=["grouped", "aiter", "torch-fallback"], default="grouped")
     selection = parser.add_mutually_exclusive_group(required=True)
-    selection.add_argument("--shape", choices=["smoke", "input", "output"])
+    selection.add_argument("--shape", choices=["smoke", "smoke_short", "smoke_long", "input", "output"])
     selection.add_argument("--case", help="Named projection from the source-derived FLUX.2 inventory")
-    parser.add_argument("--mode", choices=["compile", "correctness", "benchmark", "capture"], required=True)
+    parser.add_argument("--mode", choices=["compile", "correctness", "graph-check", "benchmark", "capture"], required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--programs", type=int, default=256)
+    parser.add_argument("--plan", choices=PLANS, default="baseline_256")
+    parser.add_argument("--capture-dispatch", type=int, default=7,
+                        help="Warmed matching dispatch for ATT; does not affect benchmark mode")
     args = parser.parse_args()
+    if not 6 <= args.capture_dispatch <= 12:
+        parser.error("--capture-dispatch must be between 6 and 12")
     import torch
     import triton
     module = load_reference(args.source, args.dtype)
@@ -58,14 +65,18 @@ def main():
             parser.error(f"Unknown FLUX.2 case: {args.case}")
         shape = (projection.m, projection.n, projection.k)
     else:
-        shape = dict(smoke=(257, 513, 512), input=(4112, 55296, 6144), output=(4112, 6144, 24576))[args.shape]
+        shape = dict(smoke=(257, 513, 512), smoke_short=(129, 257, 256),
+                     smoke_long=(257, 513, 768), input=(4112, 55296, 6144),
+                     output=(4112, 6144, 24576))[args.shape]
     m, n, k = shape
+    plan = PLANS[args.plan]
     args.output.parent.mkdir(parents=True, exist_ok=True)
     native_hash = hashlib.sha256((Path(triton.__file__).parent / "_C/libtriton.so").read_bytes()).hexdigest()
     record = dict(shape=shape, group_size=1, cluster_size=1, dtype=args.dtype, provider=args.provider,
                   source_sha256=hashlib.sha256(args.source.read_bytes()).hexdigest(),
                   compiler_sha256=native_hash, torch=torch.__version__, hip=torch.version.hip,
                   triton=triton.__version__, mode=args.mode)
+    record["plan"] = plan.name if args.provider == "grouped" else None
     if projection:
         record.update(case=projection.record(),
                       reference_route="aiter-tdm" if projection.flydsl_selected else "existing-fallback",
@@ -75,11 +86,7 @@ def main():
         args.output.write_text(json.dumps(record, indent=2) + "\n")
         print(args.output, record["status"], flush=True)
         return
-    num_programs = min(args.programs, ((m + 255) // 256) * ((n + 255) // 256))
-    options = dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=128, GROUP_M=4, NUM_BUFFERS=2,
-                   L2_PREFETCH_DISTANCE=0, C_STAGING_MODE=0, CROSS_TILE_PREFETCH=True,
-                   XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=1,
-                   CLUSTER_MULTICAST=False, ALLOW_MN_TAILS=bool(m % 256 or n % 256))
+    options = plan.kernel_constants(m, n, k, args.programs)
     if args.mode == "compile":
         from triton.compiler import ASTSource
         from triton.backends.compiler import GPUTarget
@@ -88,11 +95,15 @@ def main():
                          group_gemm_sizes="*i32", g_lds="*i32")
         if args.provider != "grouped":
             parser.error("CPU compile mode is for the grouped kernel")
-        constants = dict(options, K=k, NUM_PROGRAMS=num_programs, group_size=1)
+        constants = dict(options)
+        if plan.specializes_groups():
+            constants["group_size"] = 1
+        else:
+            signature["group_size"] = "i32"
         source = ASTSource(fn, signature, constants,
                            attrs={(i,): [["tt.divisibility", 16]] for i in range(5)})
         kernel = triton.compile(source, target=GPUTarget("hip", "gfx1250", 32),
-                                options=dict(num_warps=4, waves_per_eu=1, enable_wmma_queuing=True))
+                                options=plan.compiler_options(module))
         for ext in ["ttir", "ttgir", "llir", "amdgcn", "hsaco"]:
             value = kernel.asm[ext]
             p = args.output.with_suffix("." + ext)
@@ -112,14 +123,18 @@ def main():
         dtype = torch.float16 if args.dtype == "fp16" else torch.bfloat16
         a = torch.randn((m, k), device="cuda", dtype=dtype)
         weight = torch.randn((n, k), device="cuda", dtype=dtype)
-        cfg = dict(BLOCK_SIZE_M=256, BLOCK_SIZE_N=256, BLOCK_SIZE_K=128, GROUP_SIZE_M=4,
-                   NUM_BUFFERS=2, C_STAGING_MODE=0, CROSS_TILE_PREFETCH=True, CLUSTER_SIZE=1,
-                   CLUSTER_MULTICAST=False, XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2,
-                   L2_PREFETCH_DISTANCE=0, NUM_SM=args.programs, num_warps=4, waves_per_eu=1)
+        cfg = plan.launch_config(args.programs)
         if args.provider == "grouped":
             prepared = module._make_grouped_gemm_args([a], [weight.T], config=cfg)
             out = prepared[-1][0]
             cfg = prepared[-2]
+            kernel = runtime_kernel(module, prepared)
+            record["runtime_kernel_metadata"] = kernel.metadata._asdict()
+            if kernel.metadata.shared > 327680 or kernel.metadata.global_scratch_size:
+                raise RuntimeError("Compiled launch exceeds the experiment LDS/scratch budget")
+            if args.mode in ("correctness", "graph-check", "capture"):
+                args.output.with_suffix(".amdgcn").write_text(kernel.asm["amdgcn"])
+                args.output.with_suffix(".hsaco").write_bytes(kernel.asm["hsaco"])
 
             def launch():
                 module._perf_fn(*prepared[:-1])
@@ -145,14 +160,6 @@ def main():
                     nonlocal out
                     out = torch.nn.functional.linear(a, weight, bias=None)
                     return out
-            else:
-                from triton.tlx.ops.kernels.mm import gfx1250
-                from dataclasses import asdict
-                cfg = asdict(gfx1250.XCD_TDM_PLAN)
-
-                def launch():
-                    return gfx1250.launch_tdm(a, weight.T, out=out, plan=gfx1250.XCD_TDM_PLAN,
-                                             allow_fallback=False)
         record["addresses"] = dict(a=a.data_ptr(), weight=weight.data_ptr(), out=out.data_ptr())
         record["config"] = cfg
         args.output.write_text(json.dumps(record, indent=2, default=str) + "\n")
@@ -169,11 +176,11 @@ def main():
                       compute_units=props.multi_processor_count, status="correctness passed")
         args.output.write_text(json.dumps(record, indent=2, default=str) + "\n")
         if args.mode == "capture":
-            # Three correctness dispatches above + three warmups + one capture.
-            # The profiler selects matching dispatch 7. Reference GEMMs never
+            # Three correctness dispatches + warmups + one capture.
+            # The profiler selects the same numbered matching dispatch. Reference GEMMs never
             # match the provider-specific include regex.
             eager = out.clone()
-            for repetition in range(3):
+            for repetition in range(args.capture_dispatch - 4):
                 launch()
                 torch.cuda.synchronize()
                 print("ATT-WARMUP-COMPLETED", repetition, flush=True)
@@ -184,22 +191,30 @@ def main():
             print("ATT-TARGET-COMPLETED", flush=True)
             torch.testing.assert_close(out, eager, atol=0, rtol=0)
             record.update(status="capture dispatch correctness passed",
-                          matching_dispatches=7, captured_dispatch=7,
+                          matching_dispatches=args.capture_dispatch,
+                          captured_dispatch=args.capture_dispatch,
                           capture_correctness=validate(torch, a, weight, out))
-        if args.mode == "benchmark":
+        if args.mode in ("benchmark", "graph-check"):
             from graph_timing import capture_graph, measure_graphs
             eager = out.clone()
             print("GRAPH-CAPTURE-BEGIN", flush=True)
             graph = capture_graph(torch, launch, eager, 5)
             print("GRAPH-CAPTURE-COMPLETED", flush=True)
-            samples, _ = measure_graphs(torch, {"grouped": graph}, ["grouped"], 5, 21)
+            out.fill_(float("nan"))
+            graph.replay()
             torch.cuda.synchronize()
             torch.testing.assert_close(out, eager, atol=0, rtol=0)
             validate(torch, a, weight, out)
-            us = statistics.median(samples["grouped"])
-            record.update(status="correctness and graph passed; measured", median_us=us,
-                          useful_tflops=2*m*n*k/us/1e6, samples_us=samples["grouped"],
-                          timing_protocol="five calls/graph,21 GPU-event rounds; metadata allocated before timing")
+            record.update(status="correctness and graph passed; no timing")
+            if args.mode == "benchmark":
+                samples, _ = measure_graphs(torch, {"grouped": graph}, ["grouped"], 5, 21)
+                torch.cuda.synchronize()
+                torch.testing.assert_close(out, eager, atol=0, rtol=0)
+                validate(torch, a, weight, out)
+                us = statistics.median(samples["grouped"])
+                record.update(status="correctness and graph passed; measured", median_us=us,
+                              useful_tflops=2*m*n*k/us/1e6, samples_us=samples["grouped"],
+                              timing_protocol="five calls/graph,21 GPU-event rounds; metadata allocated before timing")
     args.output.write_text(json.dumps(record, indent=2, default=str) + "\n")
     print(args.output, record["status"], flush=True)
 

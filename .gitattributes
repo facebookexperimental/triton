@@ -1,5 +1,0 @@
-# Generated measurement artifacts are retained for reproducibility.
-docs/gfx1250-grouped-reference/evidence/** linguist-generated=true
-docs/gfx1250-grouped-reference/plots/** linguist-generated=true
-# Unified diff context lines intentionally contain their leading space.
-tools/flux2/references/*.patch whitespace=-blank-at-eol
