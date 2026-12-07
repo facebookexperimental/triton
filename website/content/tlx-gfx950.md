@@ -17,7 +17,7 @@ only); `Requires` lists hardware capabilities; `Backward` is catalog
 |---|---|---|---|---|---|---|
 | `mm` | heuristic | `mm/gfx950.py:mm` | float16, bfloat16 | — | no | GEMM dispatching over LocalSplitU, persistent, register-resident, and direct-to-LDS paths under a macro-tile cost model; 8-wave inter-wave pipelines, non-power-of-two tiles, Stream-K. |
 | `grouped_gemm` | heuristic | `grouped_gemm/gfx950.py:grouped_gemm` | float16 | — | no | One persistent kernel over all groups: 256x256 tiles as four 128x128 quadrants, double-buffered LDS half-tiles, 8-wave staged loop; fully ragged M/N/K; host cost model picks engines. |
-| `grouped_gemm_mxfp8` | persistent_warp_pipeline_mxfp8 | `grouped_gemm_mxfp8/gfx950.py:grouped_gemm_mxfp8` | float8_e4m3fn | — | no | Grouped GEMM for E4M3 + E8M0 microscales on the FP16 quadrant pipeline with CDNA4 scaled MFMA; scale slices ship direct-to-LDS; device-resident group scan. |
+| `grouped_gemm_mxfp8` | persistent_warp_pipeline_mxfp8 | `grouped_gemm_mxfp/gfx950.py:grouped_gemm_mxfp8` | float8_e4m3fn | — | no | Grouped GEMM for E4M3 + E8M0 microscales on the FP16 quadrant pipeline with CDNA4 scaled MFMA; scale slices ship direct-to-LDS; device-resident group scan. |
 | `mm_torchtlx` | inductor_gfx950_mm | `inductor/gfx950_torch:mm` | float16, bfloat16 | — | no | Inductor template entry so the gfx950 GEMM participates in PT2 template selection, autotuning, and fusion. |
 | `addmm_torchtlx` | inductor_gfx950_addmm | `addmm/gfx950_torch:addmm` | float16, bfloat16 | — | no | Inductor template entry for fused GEMM+bias on gfx950. |
 | `bmm_torchtlx` | inductor_gfx950_bmm | `bmm/gfx950_torch:bmm` | float16, bfloat16 | — | no | Inductor template entry for batched GEMM on gfx950. |
@@ -42,6 +42,8 @@ only); `Requires` lists hardware capabilities; `Backward` is catalog
 | `dtype_of` / `size_of` | Element type / byte size (host-side) |
 | `get_fp8_format_name` | `e5m2`/`e4m3` for scaled-MMA format args |
 | `amd_scaled_downcast_fp8` | FP32 × power-of-two scale to E4M3FN or E5M2 in one scaled conversion instruction |
+| `amd_scaled_upcast_fp4` | Packed E2M1 (FP4) × E8M0 scales to BF16/F16, exact, with the scale applied in the conversion instruction |
+| `amd_scaled_downcast_fp4` | FP32/BF16/F16 ÷ E8M0 scales packed to E2M1 (FP4), round to nearest even, saturating at 6 |
 | `clock64` | 64-bit hardware timer read |
 | `assert_same_layout` | Compile-time assert two final layouts match |
 | `dump_layout` | Compile-time log of resolved layout |

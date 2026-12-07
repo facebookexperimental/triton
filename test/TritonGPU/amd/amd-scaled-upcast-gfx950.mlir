@@ -1,5 +1,5 @@
-// RUN: triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx950" --canonicalize --cse | FileCheck %s
-// RUN: triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx942" --canonicalize --cse | FileCheck %s --check-prefix=SW
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx950" --canonicalize --cse | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm="gfx-arch=gfx942" --canonicalize --cse | FileCheck %s --check-prefix=SW
 
 #packed = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 #unpacked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
@@ -106,5 +106,60 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %up = amdg.scaled_upcast_fp4 %x scale %scale {axis = 1 : i32} : tensor<8x128xi8, #packed>, tensor<8x8xi8, #scale> -> tensor<8x256xbf16, #unpacked>
     tt.store %output, %up : tensor<8x256x!tt.ptr<bf16>, #unpacked>
     tt.return
+  }
+}
+
+// -----
+
+// FP6 has no gfx950 conversion instruction, so it decodes in software. ebits
+// selects the exponent bias: 127 - 1 for e2m3 and 127 - 3 for e3m2.
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 24]}>
+#unpacked = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: llvm.func @scaled_upcast_fp6_e2m3_bf16
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  // CHECK: llvm.mlir.constant(126 : i32) : i32
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  // CHECK: llvm.return
+  tt.func public @scaled_upcast_fp6_e2m3_bf16(%output: tensor<64x32x!tt.ptr<bf16>, #unpacked>, %xptr: !tt.ptr<i8>, %scale: tensor<64x1xi8, #scale>) {
+    %xptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %xptrs : tensor<64x24x!tt.ptr<i8>, #packed>
+    %up = amdg.scaled_upcast_fp6 %x scale %scale {axis = 1 : i32, ebits = 2 : i32} : tensor<64x24xi8, #packed>, tensor<64x1xi8, #scale> -> tensor<64x32xbf16, #unpacked>
+    tt.store %output, %up : tensor<64x32x!tt.ptr<bf16>, #unpacked>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func @scaled_upcast_fp6_e3m2_f16
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  // CHECK: llvm.mlir.constant(124 : i32) : i32
+  // CHECK-NOT: rocdl.cvt.scale.pk16
+  // CHECK: llvm.fptrunc %{{.+}} : f32 to f16
+  tt.func public @scaled_upcast_fp6_e3m2_f16(%output: tensor<64x32x!tt.ptr<f16>, #unpacked>, %xptr: !tt.ptr<i8>, %scale: tensor<64x1xi8, #scale>) {
+    %xptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %xptrs : tensor<64x24x!tt.ptr<i8>, #packed>
+    %up = amdg.scaled_upcast_fp6 %x scale %scale {axis = 1 : i32, ebits = 3 : i32} : tensor<64x24xi8, #packed>, tensor<64x1xi8, #scale> -> tensor<64x32xf16, #unpacked>
+    tt.store %output, %up : tensor<64x32x!tt.ptr<f16>, #unpacked>
+    tt.return
+  }
+}
+
+// -----
+
+#packed = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [64, 24]}>
+#out = #ttg.linear<{register = [[0, 0], [0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]], warp = [], block = []}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [64, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: llvm.func @scaled_upcast_fp6_redundant_registers
+  // CHECK: llvm.mlir.constant(126 : i32) : i32
+  // CHECK: llvm.return
+  // SW-LABEL: llvm.func @scaled_upcast_fp6_redundant_registers
+  // SW: llvm.mlir.constant(126 : i32) : i32
+  // SW: llvm.return
+  tt.func public @scaled_upcast_fp6_redundant_registers(%xptr: !tt.ptr<i8>, %s: tensor<64x1xi8, #scale>) -> tensor<64x32xbf16, #out> {
+    %ptrs = tt.splat %xptr : !tt.ptr<i8> -> tensor<64x24x!tt.ptr<i8>, #packed>
+    %x = tt.load %ptrs : tensor<64x24x!tt.ptr<i8>, #packed>
+    %up = amdg.scaled_upcast_fp6 %x scale %s {axis = 1 : i32, ebits = 2 : i32} : tensor<64x24xi8, #packed>, tensor<64x1xi8, #scale> -> tensor<64x32xbf16, #out>
+    tt.return %up : tensor<64x32xbf16, #out>
   }
 }
