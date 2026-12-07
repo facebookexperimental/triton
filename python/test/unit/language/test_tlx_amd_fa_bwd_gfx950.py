@@ -1,3 +1,5 @@
+"""TLX AMD tests -- CDNA4 (gfx950)."""
+
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -8,7 +10,6 @@ import os
 import struct
 import subprocess
 import sys
-"""TLX AMD tests -- CDNA4 (gfx950)."""
 
 from dataclasses import replace
 import inspect
