@@ -90,6 +90,15 @@ def case_mm_mxfp(space):
             lambda: _dequant_mxfp8(a, a_scale) @ _dequant_mxfp8(b, b_scale).T)
 
 
+def case_mm_fp8(space):
+    m, n, k = 2048, 18432, 8192
+    a, b = _e4m3(m, k), _e4m3(n, k)
+    a_scale = torch.rand(m, device=DEVICE) * 0.02 + 0.01
+    b_scale = torch.rand(n, device=DEVICE) * 0.02 + 0.01
+    return (lambda: ops.mm_fp8(a, a_scale, b, b_scale, space=space), lambda:
+            (a.float() @ b.float().T) * a_scale[:, None] * b_scale[None, :])
+
+
 def case_grouped_gemm(space):
     shapes = ((4096, 4096, 4096), (2048, 4096, 4096), (1000, 4096, 4096), (333, 4096, 4096))
     group_a = [_randn(m, k, dtype=torch.float16) for m, _, k in shapes]
@@ -236,6 +245,7 @@ CASES = {
     "mm": case_mm,
     "addmm": case_addmm,
     "mm_mxfp": case_mm_mxfp,
+    "mm_fp8": case_mm_fp8,
     "grouped_gemm": case_grouped_gemm,
     "grouped_gemm_mxfp8": case_grouped_gemm_mxfp8,
     "moe": case_moe,

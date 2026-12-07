@@ -289,6 +289,13 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
     localStoreCluster = 4;
   }
 
+  // Place synchronous LDS writes after the tail wait so Membar can rendezvous
+  // before issuing them. Preserve same-stage store-to-load ordering.
+  if (waitAtTail && stages[SCHED_LOCAL_STORE] < stages[SCHED_LOCAL_LOAD]) {
+    asyncWaitCluster = 3;
+    localStoreCluster = 4;
+  }
+
   // Create a hash map to associate cluster hash in old schedule with its
   // clusterID
   ClusterMap clusterMap = createClusterMap(schedule);
@@ -614,14 +621,12 @@ static void lowerLoop(scf::ForOp forOp,
                                   load, axisInfoAnalysis, targetFeatures,
                                   targetInfo, useAsyncCopy)
                                   .value_or(nullptr);
-        // local_store can't take a mixed-radix layout, so only an async copy
-        // can fill an NPOT stage; otherwise the load stays in registers.
+        // Only an async copy fills an NPOT stage. A mixed-radix load stays in
+        // registers otherwise, as before.
         auto loadOp = dyn_cast<tt::LoadOp>(load);
-        if (sharedEncoding && loadOp &&
-            ttg::getNpotLayoutUnsupportedReason(
-                OperationName(ttg::LocalStoreOp::getOperationName(),
-                              load->getContext()),
-                load->getResultTypes()) &&
+        auto loadTy =
+            loadOp ? dyn_cast<RankedTensorType>(loadOp.getType()) : nullptr;
+        if (sharedEncoding && loadTy && ttg::hasExactNpotLayout(loadTy) &&
             !(useAsyncCopy &&
               canBeConvertedToAsyncLoad(2, loadOp, sharedEncoding,
                                         axisInfoAnalysis, targetInfo)))
