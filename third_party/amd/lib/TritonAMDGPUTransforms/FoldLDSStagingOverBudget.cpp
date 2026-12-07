@@ -78,9 +78,8 @@ public:
       for (Operation *user : llvm::make_early_inc_range(allocOp->getUsers())) {
         auto load = cast<ttg::LocalLoadOp>(user);
         builder.setInsertionPoint(load);
-        Value cvt = ttg::ConvertLayoutOp::create(builder, load.getLoc(),
-                                                 load.getType(),
-                                                 allocOp.getSrc());
+        Value cvt = ttg::ConvertLayoutOp::create(
+            builder, load.getLoc(), load.getType(), allocOp.getSrc());
         load.replaceAllUsesWith(cvt);
         load.erase();
       }
