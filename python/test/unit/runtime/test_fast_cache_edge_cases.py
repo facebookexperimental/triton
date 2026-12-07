@@ -16,13 +16,17 @@ from triton.runtime.jit import _hash_fc_opts
 def is_cuda():
     return torch.cuda.is_available() and triton.runtime.driver.active.get_current_target().backend == "cuda"
 
+
 def is_hopper_or_newer():
     return is_cuda() and triton.runtime.driver.active.get_current_target().arch >= 90
+
 
 def _get_device():
     return triton.runtime.driver.active.get_active_torch_device()
 
+
 _CLUSTER_SCALE = tl.constexpr(1.0)
+
 
 class TestCtasPerCgaAutotunerSteadyState(TestCase):
     """Autotuner steady-state path must preserve ctas_per_cga.
