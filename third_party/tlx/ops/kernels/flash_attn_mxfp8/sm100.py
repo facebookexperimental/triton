@@ -315,7 +315,7 @@ def _softmax_inner_loop(
 
             tlx.barrier_wait(tlx.local_view(p_empties, cid), qk_phase ^ 1)
             tlx.local_store(tlx.local_view(p_tiles, cid), tl.reshape(p_fp8_3d, [BLOCK_M_SPLIT, BLOCK_N]))
-            tlx.local_store(tlx.local_view(p_scale_tiles, cid), p_scale)
+            tlx.local_store(tlx.local_view(p_scale_tiles, cid), p_scale.to(tl.float8e8m0fnu, bitcast=True))
             tlx.barrier_arrive(tlx.local_view(p_fulls, cid))
         else:
             qk = _fma_f32x2(qk, qk_scale, -m_scaled[:, None])
@@ -338,7 +338,7 @@ def _softmax_inner_loop(
                 out_dtype,
             )
             tlx.local_store(tlx.local_view(p_tiles, cid), p_fp8)
-            tlx.local_store(tlx.local_view(p_scale_tiles, cid), p_scale)
+            tlx.local_store(tlx.local_view(p_scale_tiles, cid), p_scale.to(tl.float8e8m0fnu, bitcast=True))
             tlx.barrier_arrive(tlx.local_view(p_fulls, cid))
 
         l_i = l_i * alpha + l_ij
@@ -686,8 +686,9 @@ def _attn_fwd_mxf8_ws(sm_scale, desc_m,  #
     # 5D scale buffers: [1, REP_M/N, REP_HEAD, 2, 256]
     # For FP8, scales are stored in TMEM
     # Single allocation with NUM_MMA_GROUPS * NUM_BUFFERS_Q buffers for q_scale
-    q_scale_tiles = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tl.uint8, NUM_MMA_GROUPS * NUM_BUFFERS_Q)
-    kv_scale_tiles = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tl.uint8, NUM_BUFFERS_KV)
+    q_scale_tiles = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tlx.dtype_of(desc_q_scale),
+                                    NUM_MMA_GROUPS * NUM_BUFFERS_Q)
+    kv_scale_tiles = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tlx.dtype_of(desc_k_scale), NUM_BUFFERS_KV)
 
     # Calculate scale bytes for barrier expect
     Q_SCALE_BYTES: tl.constexpr = REP_M * REP_HEAD * 2 * 256
@@ -729,21 +730,21 @@ def _attn_fwd_mxf8_ws(sm_scale, desc_m,  #
         )
         q_scale_tmem = tlx.local_alloc(
             (BLOCK_M_SPLIT, Q_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_q_scale),
             2 * NUM_Q_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
             reuse=qk_storage_alias,
         )
         k_scale_tmem = tlx.local_alloc(
             (BLOCK_N, K_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_k_scale),
             NUM_KV_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
             reuse=qk_storage_alias,
         )
         v_scale_tmem = tlx.local_alloc(
             (V_SCALE_TMEM_ROWS, V_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_v_scale),
             NUM_KV_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
             reuse=qk_storage_alias,
@@ -757,7 +758,7 @@ def _attn_fwd_mxf8_ws(sm_scale, desc_m,  #
         )
         p_scale_tiles = tlx.local_alloc(
             (BLOCK_M_SPLIT, BLOCK_N // VEC_SIZE),
-            tl.uint8,
+            tl.float8e8m0fnu,
             NUM_MMA_GROUPS,
             tlx.storage_kind.tmem,
             reuse=qk_storage_alias,
@@ -806,19 +807,19 @@ def _attn_fwd_mxf8_ws(sm_scale, desc_m,  #
         )
         q_scale_tmem = tlx.local_alloc(
             (BLOCK_M_SPLIT, Q_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_q_scale),
             2 * NUM_Q_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
         )
         k_scale_tmem = tlx.local_alloc(
             (BLOCK_N, K_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_k_scale),
             NUM_KV_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
         )
         v_scale_tmem = tlx.local_alloc(
             (V_SCALE_TMEM_ROWS, V_SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_v_scale),
             NUM_KV_SCALE_TMEM_BUFFERS,
             tlx.storage_kind.tmem,
         )
@@ -830,7 +831,7 @@ def _attn_fwd_mxf8_ws(sm_scale, desc_m,  #
         )
         p_scale_tiles = tlx.local_alloc(
             (BLOCK_M_SPLIT, BLOCK_N // VEC_SIZE),
-            tl.uint8,
+            tl.float8e8m0fnu,
             NUM_MMA_GROUPS,
             tlx.storage_kind.tmem,
         )
@@ -1731,6 +1732,7 @@ def _bwd_mxf8_compute_iter_1cta(
                 VEC_SIZE,
                 p_dtype,
             )
+            ds_scale = ds_scale.to(tl.float8e8m0fnu, bitcast=True)
             tlx.local_store(
                 tlx.local_slice(
                     tlx.local_view(ds_tiles_smem, ds_buf_id),
@@ -2120,6 +2122,7 @@ def _bwd_mxf8_compute_iter_2cta(
     tlx.barrier_arrive(dpr_bars[0], 1, remote_cta_rank=0, pred=two_lanes)
     dsT0 = _mul_f32x2(pT_slices[0], _sub_f32x2(dpT0, Di0[None, :]))
     ds_fp8_0, ds_scale_0 = _to_mxfp8_32x32_block(dsT0, VEC_SIZE, p_dtype)
+    ds_scale_0 = ds_scale_0.to(tl.float8e8m0fnu, bitcast=True)
     tlx.local_store(tlx.subslice(tlx.local_view(dsT_tmem, 0), 0, DS_M_SUB), ds_fp8_0)
     # The previous block's dQ products have read ds_x of both CTAs and its
     # dK product the dS scales.
@@ -2143,6 +2146,7 @@ def _bwd_mxf8_compute_iter_2cta(
     )
     dsT1 = _mul_f32x2(pT_slices[1], _sub_f32x2(dpT1, Di1[None, :]))
     ds_fp8_1, ds_scale_1 = _to_mxfp8_32x32_block(dsT1, VEC_SIZE, p_dtype)
+    ds_scale_1 = ds_scale_1.to(tl.float8e8m0fnu, bitcast=True)
     tlx.local_store(tlx.subslice(tlx.local_view(dsT_tmem, 0), DS_M_SUB, DS_M_SUB), ds_fp8_1)
     _bwd_mxf8_publish_ds_subtile_2cta(
         1,
@@ -3782,17 +3786,20 @@ def _attn_bwd_mxf8_ws(
         dq_tiles = tlx.local_alloc((M_SPLIT, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
         # The two-CTA M64 accumulator occupies 128 lanes x 64 columns.
         dq_phys = tlx.local_alloc((BLOCK_M1, HD_SPLIT), tl.float32, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        v_scale_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        do_scale_dp_tmem = tlx.local_alloc((BLOCK_M1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        p_scale_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        do_scale_dv_tmem = tlx.local_alloc((HEAD_DIM, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        a_scale_tmem0 = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        a_scale_tmem1 = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
+        v_scale_tmem = tlx.local_alloc((BLOCK_N1, 4), tlx.dtype_of(desc_v_scale), 1, tlx.storage_kind.tmem,
+                                       reuse=tmem_alias)
+        do_scale_dp_tmem = tlx.local_alloc((BLOCK_M1, 4), tlx.dtype_of(desc_do_scale), 1, tlx.storage_kind.tmem,
+                                           reuse=tmem_alias)
+        p_scale_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.float8e8m0fnu, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
+        do_scale_dv_tmem = tlx.local_alloc((HEAD_DIM, 4), tlx.dtype_of(desc_do_dv_scale), 1, tlx.storage_kind.tmem,
+                                           reuse=tmem_alias)
+        a_scale_tmem0 = tlx.local_alloc((BLOCK_N1, 4), tl.float8e8m0fnu, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
+        a_scale_tmem1 = tlx.local_alloc((BLOCK_N1, 4), tl.float8e8m0fnu, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
         # Full-N B scales of the M64 dQ products: staged by both CTAs' Compute
         # warps, so the two-CTA RHS layout is fixed here for every partition.
         b_scale_tmem0 = tlx.local_alloc(
             (HEAD_DIM, 4),
-            tl.uint8,
+            tlx.dtype_of(desc_k_dq_scale),
             1,
             tlx.storage_kind.tmem,
             reuse=tmem_alias,
@@ -3800,7 +3807,7 @@ def _attn_bwd_mxf8_ws(
         )
         b_scale_tmem1 = tlx.local_alloc(
             (HEAD_DIM, 4),
-            tl.uint8,
+            tlx.dtype_of(desc_k_dq_scale),
             1,
             tlx.storage_kind.tmem,
             reuse=tmem_alias,
@@ -3809,7 +3816,7 @@ def _attn_bwd_mxf8_ws(
         # 4-column slots for the B scales (their two-CTA layout counts 2).
         b_pad0 = tlx.local_alloc(
             (HEAD_DIM, 4),
-            tl.uint8,
+            tlx.dtype_of(desc_k_dq_scale),
             1,
             tlx.storage_kind.tmem,
             reuse=tmem_alias,
@@ -3817,7 +3824,7 @@ def _attn_bwd_mxf8_ws(
         )
         b_pad1 = tlx.local_alloc(
             (HEAD_DIM, 4),
-            tl.uint8,
+            tlx.dtype_of(desc_k_dq_scale),
             1,
             tlx.storage_kind.tmem,
             reuse=tmem_alias,
@@ -3825,10 +3832,13 @@ def _attn_bwd_mxf8_ws(
         )
         dp_tiles = tlx.local_alloc((BLOCK_N1, BLOCK_M1), tl.float32, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
         dsT_tmem = tlx.local_alloc((BLOCK_N1, BLOCK_M1), p_dtype, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        k_scale_qk_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        q_scale_qk_tmem = tlx.local_alloc((BLOCK_M1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        ds_scale_dk_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
-        q_scale_dk_tmem = tlx.local_alloc((HEAD_DIM, 4), tl.uint8, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
+        k_scale_qk_tmem = tlx.local_alloc((BLOCK_N1, 4), tlx.dtype_of(desc_k_scale), 1, tlx.storage_kind.tmem,
+                                          reuse=tmem_alias)
+        q_scale_qk_tmem = tlx.local_alloc((BLOCK_M1, 4), tlx.dtype_of(desc_q_scale), 1, tlx.storage_kind.tmem,
+                                          reuse=tmem_alias)
+        ds_scale_dk_tmem = tlx.local_alloc((BLOCK_N1, 4), tl.float8e8m0fnu, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
+        q_scale_dk_tmem = tlx.local_alloc((HEAD_DIM, 4), tlx.dtype_of(desc_q_dk_scale), 1, tlx.storage_kind.tmem,
+                                          reuse=tmem_alias)
         dv_tiles = tlx.local_alloc((BLOCK_N1, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
         dk_tiles = tlx.local_alloc((BLOCK_N1, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem, reuse=tmem_alias)
         tmem_alias.set_buffer_overlap(
@@ -3926,19 +3936,19 @@ def _attn_bwd_mxf8_ws(
         # dS^T halves owned by this CTA's queries (MMA 5 A, one per key tile).
         ds_x = tlx.local_alloc((BLOCK_N1, M_SPLIT), p_dtype, 2)
         ds_xchg = tlx.local_alloc((BLOCK_N1, M_SPLIT), p_dtype, 1)
-        k_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 1)
-        v_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 1)
-        kt_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 4)
-        q_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 2)
-        q_dk_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 2)
-        do_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 2)
-        do_scale_dv_smem = tlx.local_alloc((1, 1, 1, 2, 256), tl.uint8, 2)
+        k_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_k_scale), 1)
+        v_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_v_scale), 1)
+        kt_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_k_dq_scale), 4)
+        q_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_q_scale), 2)
+        q_dk_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_q_dk_scale), 2)
+        do_scale_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_do_scale), 2)
+        do_scale_dv_smem = tlx.local_alloc((1, 1, 1, 2, 256), tlx.dtype_of(desc_do_dv_scale), 2)
         sM_tiles = tlx.local_alloc((BLOCK_M1, ), tl.float32, M_STAGE)
         sD_tiles = tlx.local_alloc((BLOCK_M1, ), tl.float32, D_STAGE)
-        p_scale_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.uint8, 1)
-        ds_scale_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.uint8, 1)
-        ds_scale_dq_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.uint8, 2)
-        ds_scale_xchg = tlx.local_alloc((1, 1, 32, 4, 4), tl.uint8, 1)
+        p_scale_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.float8e8m0fnu, 1)
+        ds_scale_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.float8e8m0fnu, 1)
+        ds_scale_dq_smem = tlx.local_alloc((1, 1, 32, 4, 4), tl.float8e8m0fnu, 2)
+        ds_scale_xchg = tlx.local_alloc((1, 1, 32, 4, 4), tl.float8e8m0fnu, 1)
         dkv_store_buf = tlx.local_alloc((BLOCK_N1, HEAD_DIM // 2), tl.bfloat16, 1)
         # One [128, 32] staging buffer per 32-column half of the dQ drain.
         dq_store_buf = tlx.local_alloc((2 * M_SPLIT, HEAD_DIM // 4), tlx.dtype_of(desc_dq), 2)
@@ -3949,10 +3959,11 @@ def _attn_bwd_mxf8_ws(
             # ----- Compute warps: P and dS -----
             with tlx.async_task("default"):
                 P_FIXED_E8M0: tl.constexpr = 119
-                p_scale_const = tl.full([1, 1, 32, 4, 4], P_FIXED_E8M0, dtype=tl.uint8)
+                p_scale_const = tl.full([1, 1, 32, 4, 4], P_FIXED_E8M0,
+                                        dtype=tl.uint8).to(tl.float8e8m0fnu, bitcast=True)
                 tlx.local_store(tlx.local_view(p_scale_smem, 0), p_scale_const)
                 E8M0_NEUTRAL_C: tl.constexpr = 127
-                neutral = tl.full([1, 1, 32, 4, 4], E8M0_NEUTRAL_C, dtype=tl.uint8)
+                neutral = tl.full([1, 1, 32, 4, 4], E8M0_NEUTRAL_C, dtype=tl.uint8).to(tl.float8e8m0fnu, bitcast=True)
                 tlx.local_store(tlx.local_view(ds_scale_dq_smem, 0), neutral)
                 tlx.local_store(tlx.local_view(ds_scale_dq_smem, 1), neutral)
                 tlx.local_store(tlx.local_view(ds_scale_xchg, 0), neutral)
@@ -4601,14 +4612,14 @@ def _attn_bwd_mxf8_ws(
         # This simplifies the scale check
         k_scale_tmem_prologue = tlx.local_alloc(
             (BLOCK_N1, SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_k_scale),
             NUM_BUFFERS_TMEM,
             tlx.storage_kind.tmem,
             reuse=tmem_storage_alias,
         )
         q_scale_tmem_prologue = tlx.local_alloc(
             (BLOCK_M1, SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_q_scale),
             NUM_BUFFERS_TMEM,
             tlx.storage_kind.tmem,
             reuse=tmem_storage_alias,
@@ -4617,7 +4628,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ or NEED_DK:
             v_scale_tmem_prologue = tlx.local_alloc(
                 (BLOCK_N1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_v_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4626,7 +4637,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ or NEED_DK:
             do_scale_dp_tmem_prologue = tlx.local_alloc(
                 (BLOCK_N1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_do_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4635,7 +4646,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DV:
             do_scale_dv_tmem_prologue = tlx.local_alloc(
                 (HEAD_DIM, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_do_dv_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4644,7 +4655,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DV:
             p_scale_tmem_prologue = tlx.local_alloc(
                 (BLOCK_N1, BLOCK_M1 // VEC_SIZE),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4655,7 +4666,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DV:
             p_scale_tmem = tlx.local_alloc(
                 (BLOCK_N1, BLOCK_M1 // VEC_SIZE),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4664,7 +4675,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DK:
             ds_scale_dk_tmem = tlx.local_alloc(
                 (BLOCK_N1, BLOCK_M1 // VEC_SIZE),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4673,14 +4684,14 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ:
             ds_scale_dq_tmem = tlx.local_alloc(
                 (BLOCK_N1, BLOCK_M1 // VEC_SIZE),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
             )
         k_scale_qk_tmem = tlx.local_alloc(
             (BLOCK_N1, SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_k_scale),
             NUM_BUFFERS_TMEM,
             tlx.storage_kind.tmem,
             reuse=tmem_storage_alias,
@@ -4689,7 +4700,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ:
             k_scale_dq_tmem = tlx.local_alloc(
                 (BLOCK_N1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_k_dq_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4698,7 +4709,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ or NEED_DK:
             v_scale_tmem = tlx.local_alloc(
                 (BLOCK_N1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_v_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4707,7 +4718,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ or NEED_DK:
             do_scale_dp_tmem = tlx.local_alloc(
                 (BLOCK_M1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_do_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4716,14 +4727,14 @@ def _attn_bwd_mxf8_ws(
         if NEED_DV:
             do_scale_dv_tmem = tlx.local_alloc(
                 (BLOCK_M1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_do_dv_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
             )
         q_scale_qk_tmem = tlx.local_alloc(
             (BLOCK_M1, SCALE_TMEM_COLS),
-            tl.uint8,
+            tlx.dtype_of(desc_q_scale),
             NUM_BUFFERS_TMEM,
             tlx.storage_kind.tmem,
             reuse=tmem_storage_alias,
@@ -4732,7 +4743,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DK:
             q_scale_dk_tmem = tlx.local_alloc(
                 (BLOCK_M1, SCALE_TMEM_COLS),
-                tl.uint8,
+                tlx.dtype_of(desc_q_dk_scale),
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.tmem,
                 reuse=tmem_storage_alias,
@@ -4822,7 +4833,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DK:
             ds_scale_smem = tlx.local_alloc(
                 (REP_N, REP_M, 32, 4, 4),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.smem,
             )
@@ -4830,7 +4841,7 @@ def _attn_bwd_mxf8_ws(
         if NEED_DV:
             p_scale_smem = tlx.local_alloc(
                 (REP_N, REP_M, 32, 4, 4),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM,
                 tlx.storage_kind.smem,
             )
@@ -4838,28 +4849,31 @@ def _attn_bwd_mxf8_ws(
         if NEED_DQ:
             ds_scale_dq_smem = tlx.local_alloc(
                 (REP_M, REP_N, 32, 4, 4),
-                tl.uint8,
+                tl.float8e8m0fnu,
                 NUM_BUFFERS_TMEM * DS_NUM_SUBS,
                 tlx.storage_kind.smem,
             )
 
-        k_scale_smem = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tl.uint8, NUM_BUFFERS_KV)
+        k_scale_smem = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tlx.dtype_of(desc_k_scale), NUM_BUFFERS_KV)
         k_scale_dq_smem = None
         if NEED_DQ:
-            k_scale_dq_smem = tlx.local_alloc((1, REP_HEAD, REP_N, 2, 256), tl.uint8, NUM_BUFFERS_KV)
+            k_scale_dq_smem = tlx.local_alloc((1, REP_HEAD, REP_N, 2, 256), tlx.dtype_of(desc_k_dq_scale),
+                                              NUM_BUFFERS_KV)
         v_scale_smem = None
         if NEED_DQ or NEED_DK:
-            v_scale_smem = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tl.uint8, NUM_BUFFERS_KV)
-        q_scale_smem = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tl.uint8, NUM_BUFFERS_Q)
+            v_scale_smem = tlx.local_alloc((1, REP_N, REP_HEAD, 2, 256), tlx.dtype_of(desc_v_scale), NUM_BUFFERS_KV)
+        q_scale_smem = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tlx.dtype_of(desc_q_scale), NUM_BUFFERS_Q)
         q_dk_scale_smem = None
         if NEED_DK:
-            q_dk_scale_smem = tlx.local_alloc((1, REP_HEAD, REP_M, 2, 256), tl.uint8, NUM_BUFFERS_Q)
+            q_dk_scale_smem = tlx.local_alloc((1, REP_HEAD, REP_M, 2, 256), tlx.dtype_of(desc_q_dk_scale),
+                                              NUM_BUFFERS_Q)
         do_scale_smem = None
         if NEED_DQ or NEED_DK:
-            do_scale_smem = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tl.uint8, NUM_BUFFERS_DO)
+            do_scale_smem = tlx.local_alloc((1, REP_M, REP_HEAD, 2, 256), tlx.dtype_of(desc_do_scale), NUM_BUFFERS_DO)
         do_scale_dv_smem = None
         if NEED_DV:
-            do_scale_dv_smem = tlx.local_alloc((1, REP_HEAD, REP_M, 2, 256), tl.uint8, NUM_BUFFERS_DO)
+            do_scale_dv_smem = tlx.local_alloc((1, REP_HEAD, REP_M, 2, 256), tlx.dtype_of(desc_do_dv_scale),
+                                               NUM_BUFFERS_DO)
 
         slice_size_alloc: tl.constexpr = HEAD_DIM // EPILOGUE_SUBTILE
         # TODO: Expose. This is set to 1 because its not on the critical path.
@@ -4923,7 +4937,8 @@ def _attn_bwd_mxf8_ws(
                 if NEED_DV:
                     # Pre-fill P scale SMEM once (constant E8M0=119 for all tiles).
                     P_FIXED_E8M0: tl.constexpr = 119
-                    p_scale_const = tl.full([REP_N, REP_M, 32, 4, 4], P_FIXED_E8M0, dtype=tl.uint8)
+                    p_scale_const = tl.full([REP_N, REP_M, 32, 4, 4], P_FIXED_E8M0,
+                                            dtype=tl.uint8).to(tl.float8e8m0fnu, bitcast=True)
                     tlx.local_store(p_scale_smem[0], p_scale_const)
 
                 tile_idx = tile_idx_start
