@@ -63,8 +63,6 @@ def test_kernel_choice():
 @pytest.mark.parametrize("shape", CORRECTNESS_SHAPES, ids=label)
 def test_registered_shapes(shape):
     x, weight = inputs(shape)
-    # The tensor cores truncate as they accumulate, so the error grows with the K each program covers; the configs cap
-    # it at 2048, which stays within 16 steps.
     _check(router_gemm(x, weight), x, weight, steps=16)
 
 
