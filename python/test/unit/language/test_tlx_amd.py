@@ -1438,7 +1438,7 @@ def test_placeholder_mixed_and_constant_helper_results_compile_gfx950():
 
 
 @triton.jit
-def _buffer_load_contiguity_kernel(x_ptr, y_ptr):
+def _buffer_load_fixed_contiguity_kernel(x_ptr, y_ptr):
     load_layout: tl.constexpr = tlx.layout(
         shape=((64, 4), (4, )),
         stride=((4, 256), (1, )),
@@ -1449,9 +1449,9 @@ def _buffer_load_contiguity_kernel(x_ptr, y_ptr):
     tl.store(y_ptr + offsets, values)
 
 
-def test_buffer_load_contiguity_vectorizes_gfx950():
+def test_buffer_load_fixed_contiguity_vectorizes_gfx950():
     compiled = compile_for_gfx950(
-        _buffer_load_contiguity_kernel,
+        _buffer_load_fixed_contiguity_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={},
     )
@@ -1897,7 +1897,7 @@ def test_release_layout_correctness_gfx950(device):
 
 
 @triton.jit
-def _rematerialized_range_kernel(x_ptr, y_ptr):
+def _rematerialized_range_load_store_kernel(x_ptr, y_ptr):
     load_rows = tlx.rematerialized_range(0, 64, identity=0)
     load_cols = tlx.rematerialized_range(0, 64, identity=1)
     values = tl.load(x_ptr + load_rows[:, None] * 64 + load_cols[None, :])
@@ -1906,9 +1906,9 @@ def _rematerialized_range_kernel(x_ptr, y_ptr):
     tl.store(y_ptr + store_rows[:, None] * 64 + store_cols[None, :], values)
 
 
-def test_rematerialized_range_compiles_gfx950():
+def test_rematerialized_range_load_store_compiles_gfx950():
     compiled = compile_for_gfx950(
-        _rematerialized_range_kernel,
+        _rematerialized_range_load_store_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={},
     )
@@ -4864,7 +4864,7 @@ def _local_slice_runtime_offset_kernel(x_ptr, output_ptr, row):
     tl.store(output_ptr + cols, selected)
 
 
-def test_local_slice_runtime_offset_compiles_gfx950():
+def test_local_slice_runtime_row_offset_compiles_gfx950():
     compiled = compile_for_gfx950(
         _local_slice_runtime_offset_kernel,
         signature={"x_ptr": "*fp32", "output_ptr": "*fp32", "row": "i32"},
