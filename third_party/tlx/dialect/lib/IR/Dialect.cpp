@@ -222,14 +222,13 @@ struct TLXInferLayoutInterface : public triton::DialectInferLayoutInterface {
   LogicalResult
   inferReshapeOpEncoding(ArrayRef<int64_t> srcShape, Attribute srcEnc,
                          ArrayRef<int64_t> dstShape, Attribute &dstEnc,
-                         bool allowReorder,
                          std::optional<Location> loc) const override {
     return delegateInferredLayout(
         srcEnc, dstEnc, /*preserveUserPin=*/false,
         [&](const triton::DialectInferLayoutInterface *delegate, Attribute enc,
             Attribute &result) {
           return delegate->inferReshapeOpEncoding(srcShape, enc, dstShape,
-                                                  result, allowReorder, loc);
+                                                  result, loc);
         });
   }
 

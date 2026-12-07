@@ -752,7 +752,7 @@ TEST_F(LinearEncodingTest, NpotReshapeKeepsRegisters) {
                          LinearLayout::identity1D(32, S("lane"), S("dim1")));
   Attribute inferred;
   ASSERT_TRUE(succeeded(inferLayout->inferReshapeOpEncoding(
-      {3, 32}, src, {96}, inferred, /*allowReorder=*/false, std::nullopt)));
+      {3, 32}, src, {96}, inferred, std::nullopt)));
   Attribute flat = flatLayout({{32}}, {3}, {{1}, {2}, {4}, {8}, {16}});
   EXPECT_EQ(inferred, flat);
   EXPECT_FALSE(isExpensiveView({3, 32}, src, {96}, flat));
@@ -769,7 +769,7 @@ TEST_F(LinearEncodingTest, NpotReshapeKeepsRegisters) {
   // result is kept and inference without one fails.
   Attribute given = swapped;
   ASSERT_TRUE(succeeded(inferLayout->inferReshapeOpEncoding(
-      {3, 32}, src, {96}, given, /*allowReorder=*/false, std::nullopt)));
+      {3, 32}, src, {96}, given, std::nullopt)));
   EXPECT_EQ(given, flat);
   LinearLayout::BasesT bases;
   bases[S("register")] = {{0, 1}};
@@ -782,15 +782,14 @@ TEST_F(LinearEncodingTest, NpotReshapeKeepsRegisters) {
                                         /*requireSurjective=*/true));
   given = moved;
   ASSERT_TRUE(succeeded(inferLayout->inferReshapeOpEncoding(
-      {3, 32}, src, {32, 3}, given, /*allowReorder=*/false, std::nullopt)));
+      {3, 32}, src, {32, 3}, given, std::nullopt)));
   EXPECT_EQ(given, moved);
   std::string error;
   ScopedDiagnosticHandler handler(
       &ctx, [&](Diagnostic &diag) { error = diag.str(); });
   Attribute none;
   EXPECT_TRUE(failed(inferLayout->inferReshapeOpEncoding(
-      {3, 32}, src, {32, 3}, none, /*allowReorder=*/false,
-      UnknownLoc::get(&ctx))));
+      {3, 32}, src, {32, 3}, none, UnknownLoc::get(&ctx))));
   EXPECT_EQ(error, "inferring a result layout for an NPOT reshape that "
                    "moves elements between threads is not yet supported");
 }

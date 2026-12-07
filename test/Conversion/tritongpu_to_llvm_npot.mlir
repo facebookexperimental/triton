@@ -639,23 +639,3 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     tt.return
   }
 }
-
-// -----
-
-#src = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-#dst = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // A pow2 reorder reshape to a layout other than the regroup stays in registers.
-  // CHECK: module attributes {{.*}}ttg.shared = 0 : i32
-  // CHECK-LABEL: llvm.func @pow2_reorder_reshape
-  // CHECK-NOT: nvvm.barrier
-  // CHECK: llvm.return
-  tt.func public @pow2_reorder_reshape(%p: !tt.ptr<f32>) {
-    %s = tt.splat %p : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>, #src>
-    %v = tt.load %s : tensor<256x!tt.ptr<f32>, #src>
-    %r = tt.reshape %v allow_reorder : tensor<256xf32, #src> -> tensor<128x2xf32, #dst>
-    %d = tt.splat %p : !tt.ptr<f32> -> tensor<128x2x!tt.ptr<f32>, #dst>
-    tt.store %d, %r : tensor<128x2x!tt.ptr<f32>, #dst>
-    tt.return
-  }
-}

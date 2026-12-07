@@ -3006,9 +3006,7 @@ struct PruneLocalStoreOfReshapeConvert : public OpRewritePattern<LocalStoreOp> {
   LogicalResult matchAndRewrite(LocalStoreOp store,
                                 PatternRewriter &rewriter) const override {
     auto reshape = store.getSrc().getDefiningOp<ReshapeOp>();
-    if (!reshape || reshape.getAllowReorder())
-      return failure();
-    if (!reshape.getResult().hasOneUse())
+    if (!reshape || !reshape.getResult().hasOneUse())
       return failure();
 
     auto convert = reshape.getSrc().getDefiningOp<ConvertLayoutOp>();
@@ -3031,7 +3029,7 @@ struct PruneLocalStoreOfReshapeConvert : public OpRewritePattern<LocalStoreOp> {
       return failure();
     if (failed(layoutInterface->inferReshapeOpEncoding(
             srcType.getShape(), srcType.getEncoding(), storeSrcType.getShape(),
-            reshapeEncoding, /*allowReorder=*/false, /*loc=*/std::nullopt)))
+            reshapeEncoding, /*loc=*/std::nullopt)))
       return failure();
 
     auto reshapeType =
@@ -3040,7 +3038,7 @@ struct PruneLocalStoreOfReshapeConvert : public OpRewritePattern<LocalStoreOp> {
     rewriter.setInsertionPoint(store);
     auto newReshape = ReshapeOp::create(
         rewriter, reshape.getLoc(), reshapeType, convert.getSrc(),
-        reshape.getAllowReorder(), reshape.getEfficientLayout());
+        reshape.getEfficientLayout());
     auto newStore = LocalStoreOp::create(
         rewriter, store.getLoc(), newReshape.getResult(), store.getDst());
     newStore->setAttrs(store->getAttrs());

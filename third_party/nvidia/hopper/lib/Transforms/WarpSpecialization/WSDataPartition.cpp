@@ -2789,8 +2789,7 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
           }
         }
 
-        auto reshapeOp = ReshapeOp::create(builder, loc, reshapedShape, src,
-                                           /*allowReorder=*/false);
+        auto reshapeOp = ReshapeOp::create(builder, loc, reshapedShape, src);
 
         // Build trans order: move dim (the size-2 position) to last.
         int rank = reshapedShape.size();
@@ -2911,8 +2910,7 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
       // reshape: merge the partition dim back.
       // e.g. tensor<2x128x128> → tensor<256x128>
       auto reshapeOp =
-          ReshapeOp::create(builder, loc, resultShape, transOp.getResult(),
-                            /*allowReorder=*/false);
+          ReshapeOp::create(builder, loc, resultShape, transOp.getResult());
 
       // TODO: Patch with open PR?
       // The reshape may produce a different encoding (e.g. #linear) than

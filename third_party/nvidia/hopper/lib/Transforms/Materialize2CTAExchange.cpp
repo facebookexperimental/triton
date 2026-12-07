@@ -255,8 +255,8 @@ static std::pair<Value, Value> splitTensor(OpBuilder &builder, Location loc,
       reshapedShape.push_back(size);
     }
   }
-  Value reshaped = tt::ReshapeOp::create(builder, loc, reshapedShape, source,
-                                         /*allowReorder=*/false);
+  Value reshaped =
+      tt::ReshapeOp::create(builder, loc, reshapedShape, source);
 
   SmallVector<int32_t> order;
   for (unsigned dim = 0; dim < reshapedShape.size(); ++dim)

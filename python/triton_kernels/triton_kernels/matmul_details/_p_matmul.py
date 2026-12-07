@@ -277,7 +277,12 @@ def _p_matmul(
     USE_LOCAL_ABSMAX: tl.constexpr = (YActualScale is not None) and (not PER_BATCH_OUT_SCALE) and (not is_out_microscaled) and (pYPtrs is None)
     if USE_LOCAL_ABSMAX:
         THREADS_PER_BLOCK: tl.constexpr = tl.extra.cuda.num_threads()
-        local_absmax = tl.full([THREADS_PER_BLOCK], 0.0, tl.uint32)
+        if MAXABS_PERMUTE_SEQUENCE is not None:
+            local_absmax = tl.full([THREADS_PER_BLOCK], 0.0, tl.uint32)
+        elif SWAP_XW:
+            local_absmax = tl.full([OUT_BLOCK_N], 0.0, tl.uint32)
+        else:
+            local_absmax = tl.full([BLOCK_M], 0.0, tl.uint32)
 
     # A widened FP8 lhs needs tensor memory alongside the accumulator.
     dot_lhs_type: tl.constexpr = w_type if SWAP_XW else x_type
@@ -790,21 +795,22 @@ def _p_matmul(
             else:
                 # Flexpoint
                 if USE_LOCAL_ABSMAX:
-                    out_view = out
                     if MAXABS_PERMUTE_SEQUENCE is not None:
                         NDIMS: tl.constexpr = len(MAXABS_PERMUTE_SEQUENCE)
                         tl.static_assert(NDIMS > 0)
                         NBITS: tl.constexpr = out.numel.value.bit_length() - 1
                         tl.static_assert(NBITS % NDIMS == 0, "Permutation requires equally sized dimensions")
                         CHUNK_SIZE: tl.constexpr = 1 << (NBITS // NDIMS)
-                        out_view = out_view.reshape((CHUNK_SIZE,) * NDIMS).permute(MAXABS_PERMUTE_SEQUENCE)
+                        out_view = out.reshape((CHUNK_SIZE,) * NDIMS).permute(MAXABS_PERMUTE_SEQUENCE)
                         out_view = tl.reshape(out_view, [out.numel // THREADS_PER_BLOCK, THREADS_PER_BLOCK])
+                        local_absmax = tl.maximum(local_absmax, nan_propagating_absmax_reduce(out_view, axis=0))
                     else:
-                        # No explicit permutation requested: keep the historical
-                        # reorder-freedom so the absmax reshape stays layout-free
-                        # and needs no shared-memory scratch (regression fix).
-                        out_view = tl.reshape(out_view, [out.numel // THREADS_PER_BLOCK, THREADS_PER_BLOCK], can_reorder=True)
-                    local_absmax = tl.maximum(local_absmax, nan_propagating_absmax_reduce(out_view, axis=0))
+                        # Element order does not matter for the absmax, so reduce along
+                        # the dim each thread holds in registers (M for a swapped dot,
+                        # N otherwise) instead of an ordered reshape, which moves the
+                        # tile through shared memory and overflows it on B200.
+                        local_absmax = tl.maximum(local_absmax,
+                                                  nan_propagating_absmax_reduce(out, axis=0 if SWAP_XW else 1))
 
                 if PER_BATCH_OUT_SCALE:
                     ExpectedScale = YExpectedScale + start_z1

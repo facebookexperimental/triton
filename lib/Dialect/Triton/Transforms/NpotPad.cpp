@@ -753,13 +753,10 @@ LogicalResult Padder::accept(Operation *op) {
     fixups.push_back([this, store, type] { andLive(store, type); });
     return success();
   }
-  // Any element order is legal under allow_reorder, so it pads as ordered.
   if (auto reshape = dyn_cast<ReshapeOp>(op)) {
     RankedTensorType src = reshape.getSrc().getType(), dst = reshape.getType();
     if (!padsOnlyGroupLeads(src.getShape(), dst.getShape()))
       fixups.push_back([reshape, src, dst] { relayout(reshape, src, dst); });
-    else if (reshape.getAllowReorder())
-      fixups.push_back([reshape]() mutable { reshape.setAllowReorder(false); });
     return success();
   }
   // A forward scan needs no pad value, since pad lanes come last.

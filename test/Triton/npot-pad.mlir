@@ -144,7 +144,7 @@ tt.func @reshape_trailing_exact() {
 
 // -----
 
-// allow_reorder pads as an ordered reshape.
+// A reshape of a padded dim pads with its source group.
 // CHECK-LABEL: @reshape_reorder
 tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
@@ -152,7 +152,7 @@ tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // CHECK: %[[V:.*]] = tt.load
   %v = tt.load %s : tensor<3x32x!tt.ptr<f32>>
   // CHECK: tt.reshape %[[V]] : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<3x32xf32> -> tensor<96xf32>
+  %r = tt.reshape %v : tensor<3x32xf32> -> tensor<96xf32>
   tt.return
 }
 
@@ -179,17 +179,17 @@ tt.func @reshape_reorder_trailing(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
   %s = tt.splat %x : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
   %v = tt.load %s : tensor<96x!tt.ptr<f32>>
-  %r = tt.reshape %v allow_reorder : tensor<96xf32> -> tensor<32x3xf32>
+  %r = tt.reshape %v : tensor<96xf32> -> tensor<32x3xf32>
   tt.return
 }
 
 // -----
 
-// A pow2 allow_reorder reshape is unchanged.
+// A pow2 reshape is unchanged.
 // CHECK-LABEL: @reshape_reorder_pow2
 tt.func @reshape_reorder_pow2(%v: tensor<4x32xf32>) {
-  // CHECK: tt.reshape %{{.*}} allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
+  // CHECK: tt.reshape %{{.*}} : tensor<4x32xf32> -> tensor<128xf32>
+  %r = tt.reshape %v : tensor<4x32xf32> -> tensor<128xf32>
   tt.return
 }
 
