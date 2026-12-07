@@ -1,3 +1,4 @@
+#include "MemoryOpToLLVMMixedRadix.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
@@ -61,6 +62,10 @@ LogicalResult lowerLocalStore(
   assert(regLayout.getFreeVariableMasks().lookup(str_attr("register")) == 0 &&
          "expected register broadcasting to be removed by the caller");
   auto llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
+  if (!regLayout.isRadix2())
+    return lowerMixedRadixLocalStore(loc, regLayout, memDescTy, smemObj, inVals,
+                                     llvmElemTy, rewriter, targetInfo,
+                                     clusterCTARank, barrierPtr);
   auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
   auto kBlock = str_attr("block");
   auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
@@ -137,34 +142,9 @@ struct LocalAllocOpConversion
       auto regLayout =
           toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
       auto inVals = unpackUniqueTensorElements(loc, adaptor.getSrc(), rewriter);
-      if (!regLayout.isRadix2()) {
-        // A mixed-radix layout's odd digits add rather than XOR, so it doesn't
-        // compose with the shared layout: store each run contiguous there.
-        auto b = TritonLLVMOpBuilder(loc, rewriter);
-        LinearLayout toOffset =
-            toLinearLayoutIgnoringPadding(memDescTy).pseudoinvert();
-        int32_t run = getMixedRadixSharedRun(
-            regLayout, toOffset, llvmElemTy.getIntOrFloatBitWidth());
-        auto masks = regLayout.getFreeVariableMasks();
-        auto ptrTy = ptr_ty(ctx, targetInfo.getSharedAddressSpace());
-        forEachMixedRadixSharedRun(
-            loc, rewriter, regLayout, toOffset, run,
-            [&](int32_t reg, Value offset, auto indices) {
-              Value value =
-                  run == 1 ? inVals[reg]
-                           : packLLVector(loc, ArrayRef(inVals).slice(reg, run),
-                                          rewriter);
-              targetInfo.storeShared(
-                  rewriter, loc,
-                  b.gep(ptrTy, llvmElemTy, smemObj.getBase(), offset), value,
-                  emitCanonicalLayoutOwnerPredicate(loc, rewriter, regLayout,
-                                                    indices, masks));
-            });
-      } else if (failed(lowerLocalStore(loc, ctx, regLayout, memDescTy, smemObj,
-                                        inVals, typeConverter, rewriter,
-                                        targetInfo))) {
+      if (failed(lowerLocalStore(loc, ctx, regLayout, memDescTy, smemObj,
+                                 inVals, typeConverter, rewriter, targetInfo)))
         return failure();
-      }
     }
     auto retVal = getStructFromSharedMemoryObject(loc, smemObj, rewriter);
     rewriter.replaceOp(op, retVal);
@@ -218,25 +198,9 @@ public:
     auto regLayout =
         toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
     auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
-    // A mixed-radix layout's odd digits add rather than XOR, so it doesn't
-    // compose with the shared layout: load each run that is contiguous there.
     if (!regLayout.isRadix2()) {
-      auto b = TritonLLVMOpBuilder(loc, rewriter);
-      LinearLayout toOffset = sharedLayout.pseudoinvert();
-      int32_t run = getMixedRadixSharedRun(regLayout, toOffset,
-                                           llvmElemTy.getIntOrFloatBitWidth());
-      auto ptrTy = ptr_ty(ctx, targetInfo.getSharedAddressSpace());
-      // The verifier allows views on pow2 subslice extents only, so XOR is ADD.
-      Value origin = smemObj.getShmemOffset(loc, rewriter, memDescTy);
-      SmallVector<Value> outVals;
-      forEachMixedRadixSharedRun(
-          loc, rewriter, regLayout, toOffset, run,
-          [&](int32_t, Value offset, auto) {
-            offset = b.xor_(offset, origin);
-            Value ptr = b.gep(ptrTy, llvmElemTy, smemObj.getBase(), offset);
-            Value vec = b.load(vec_ty(llvmElemTy, run), ptr);
-            llvm::append_range(outVals, unpackLLVector(loc, vec, rewriter));
-          });
+      auto outVals = lowerMixedRadixLocalLoad(
+          loc, regLayout, memDescTy, smemObj, llvmElemTy, rewriter, targetInfo);
       rewriter.replaceOp(op, packUniqueTensorElements(
                                  loc, typeConverter, outVals, rewriter, regTy));
       return success();
@@ -361,6 +325,77 @@ private:
   const TargetInfoBase &targetInfo;
 };
 
+struct ThreadPredicateOpConversion
+    : public ConvertOpToLLVMPattern<ThreadPredicateOp> {
+  ThreadPredicateOpConversion(LLVMTypeConverter &converter,
+                              const TargetInfoBase &targetInfo,
+                              PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(ThreadPredicateOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value predicate =
+        emitThreadPredicate(op.getDomain(), rewriter, op.getLoc(), targetInfo);
+    rewriter.replaceOp(op, predicate);
+    return success();
+  }
+
+private:
+  const TargetInfoBase &targetInfo;
+};
+
+struct ThreadHandoffOpConversion
+    : public ConvertOpToLLVMPattern<ThreadHandoffOp> {
+  ThreadHandoffOpConversion(LLVMTypeConverter &converter,
+                            const TargetInfoBase &targetInfo,
+                            PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(ThreadHandoffOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Value result = adaptor.getSrc();
+    auto source = op.getSource();
+    auto destination = op.getDestination();
+    if (source == destination) {
+      rewriter.replaceOp(op, result);
+      return success();
+    }
+
+    auto loc = op.getLoc();
+    // Work around https://github.com/llvm/llvm-project/issues/224146:
+    // peeling can split convergent handoffs into owner/non-owner loops.
+    // noduplicate also blocks valid unrolling. Revisit this workaround once
+    // LLVM preserves convergence through peeling.
+    auto boundary = appendOrGetExternFuncOp(
+        rewriter, op, "llvm.sideeffect",
+        LLVM::LLVMFunctionType::get(LLVM::LLVMVoidType::get(op.getContext()),
+                                    {}));
+    auto call = LLVM::CallOp::create(rewriter, loc, boundary, ValueRange{});
+    call.setNoduplicate(true);
+    call.setConvergent(true);
+    if (source.hasSameWarpAndBlock(destination)) {
+      shuffleFromCanonicalLane(loc, MutableArrayRef<Value>(result),
+                               source.getLane(), rewriter, targetInfo);
+    } else {
+      // Publish from lane zero of warp zero in each source CTA.
+      auto publisher = ThreadDomainAttr::get(
+          op.getContext(), lookupThreadsPerWarp(rewriter) - 1,
+          lookupNumWarps(op) - 1, source.getBlock());
+      Value predicate =
+          emitThreadPredicate(publisher, rewriter, loc, targetInfo);
+      result =
+          broadcastScalarResult(op, result, rewriter, predicate, targetInfo);
+    }
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+
+private:
+  const TargetInfoBase &targetInfo;
+};
+
 class BarrierOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::BarrierOp> {
 public:
@@ -375,6 +410,23 @@ public:
                   ConversionPatternRewriter &rewriter) const override {
     if (op.isWarp()) {
       targetInfo.warpSync(op.getLoc(), rewriter);
+      rewriter.eraseOp(op);
+      return success();
+    }
+    if (op.isGPU()) {
+      // Both fences are needed. With one thread publishing a flag after the
+      // barrier, the fence after it orders every thread's earlier writes
+      // before the flag. With one thread observing a flag before the barrier,
+      // the fence before it orders the flag before every thread's later
+      // reads.
+      Location loc = op.getLoc();
+      StringRef syncScope =
+          targetInfo.getAtomicSyncScope(triton::MemSyncScope::GPU);
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acq_rel,
+                            syncScope);
+      mlir::gpu::BarrierOp::create(rewriter, loc);
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acq_rel,
+                            syncScope);
       rewriter.eraseOp(op);
       return success();
     }
@@ -646,27 +698,18 @@ struct AtomicPollOpConversion
       results.assign(ptrs.size(), b.true_val());
     } else if (op->hasAttr("allocation.offset")) {
       // Reuse the existing atomic result transport for physical replicas.
-      if (auto tensorTy = dyn_cast<RankedTensorType>(op.getType())) {
-        SmallVector<Value> bytes;
-        for (Value result : results)
-          bytes.push_back(b.zext(i8_ty, result));
-        bytes = broadcastTensorResult(op, tensorTy, rewriter, bytes, i8_ty, b,
-                                      threadPred, targetInfo);
-        for (auto [result, byte] : llvm::zip_equal(results, bytes))
-          result = b.trunc(i1_ty, byte, LLVM::IntegerOverflowFlags::nuw);
+      if (isa<RankedTensorType>(op.getType())) {
+        for (Value &result : results)
+          result = b.zext(i8_ty, result);
+        results = broadcastTensorResult(op, rewriter, results, threadPred,
+                                        targetInfo);
+        for (Value &result : results)
+          result = b.trunc(i1_ty, result, LLVM::IntegerOverflowFlags::nuw);
         if (numCTAs != 1 && !atomicResultHasCTABroadcast(op))
           rendezvous();
       } else {
-        Value scratch =
-            LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
-        targetInfo.storeShared(rewriter, loc, scratch, results.front(),
-                               threadPred);
-        rendezvous();
-        results.front() =
-            numCTAs == 1
-                ? b.load(i1_ty, scratch)
-                : targetInfo.loadDShared(rewriter, loc, scratch, b.i32_val(0),
-                                         i1_ty, b.true_val());
+        results.front() = broadcastScalarResult(op, results.front(), rewriter,
+                                                threadPred, targetInfo);
       }
     } else {
       rendezvous();
@@ -750,10 +793,8 @@ struct AtomicLoadOpConversion
   matchAndRewrite(triton::AtomicLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto sem = op.getSem();
-    insertAtomicOrderingBarriers(op, sem, !atomicResultHasOrderingBarrier(op),
-                                 rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, sem, rewriter, targetInfo);
 
     StringRef syncScope = targetInfo.getAtomicSyncScope(op.getScope());
     auto ptrElements =
@@ -766,8 +807,8 @@ struct AtomicLoadOpConversion
     Type valueElemTy =
         getTypeConverter()->convertType(getElementTypeOrSelf(resultTy));
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
-    Value threadPred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter,
-                                                         loc, targetInfo);
+    Value threadPred =
+        ttg::emitMemoryThreadPredicate(op, freeVarMasks, rewriter, targetInfo);
     SmallVector<Value> resultVals;
     resultVals.reserve(ptrElements.size());
 
@@ -788,8 +829,8 @@ struct AtomicLoadOpConversion
     if (sem == MemSemantic::ACQUIRE)
       LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
                             syncScope);
-    finalizeAtomicResults(op, rewriter, resultVals, valueElemTy, b, threadPred,
-                          targetInfo, getTypeConverter());
+    finalizeAtomicResults(op, rewriter, resultVals, threadPred, targetInfo,
+                          getTypeConverter());
     return success();
   }
 
@@ -811,9 +852,7 @@ struct AtomicStoreOpConversion
   matchAndRewrite(triton::AtomicStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(),
-                                 /*emitBarrierAfter=*/true, rewriter,
-                                 targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
     StringRef syncScope = targetInfo.getAtomicSyncScope(op.getScope());
     auto ptrElements =
         unpackUniqueTensorElements(loc, adaptor.getPtr(), rewriter);
@@ -824,8 +863,8 @@ struct AtomicStoreOpConversion
       maskElements =
           unpackUniqueTensorElements(loc, adaptor.getMask(), rewriter);
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
-    Value threadPred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter,
-                                                         loc, targetInfo);
+    Value threadPred =
+        ttg::emitMemoryThreadPredicate(op, freeVarMasks, rewriter, targetInfo);
     if (op.getSem() == MemSemantic::RELEASE)
       LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
                             syncScope);
@@ -876,6 +915,8 @@ void mlir::triton::populateMemoryOpToLLVMPatterns(
   patterns.add<AsyncRemoteShmemCopyOpConversion>(typeConverter, targetInfo,
                                                  benefit);
   patterns.add<BarrierOpConversion>(typeConverter, targetInfo, benefit);
+  patterns.add<ThreadPredicateOpConversion, ThreadHandoffOpConversion>(
+      typeConverter, targetInfo, benefit);
   patterns.add<AtomicLoadOpConversion>(typeConverter, targetInfo,
                                        axisInfoAnalysis, benefit);
   patterns.add<AtomicPollOpConversion>(typeConverter, targetInfo, benefit);
