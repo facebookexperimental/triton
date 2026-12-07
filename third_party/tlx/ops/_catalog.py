@@ -97,6 +97,14 @@ def _paged_decode_packed_fp8_accepts(d):
             and not d.get("OUT_GATE"))
 
 
+def _paged_decode_gfx1250_accepts(d):
+    if d.get("KV_FP8"):
+        return _paged_decode_packed_fp8_accepts(d)
+    return (d.get("HEAD_DIM") == 64 and d.get("PAGE_SIZE") == 64 and d.get("QLEN") in (1, 7, 8) and d.get("GROUP") == 8
+            and d.get("KV_LAYOUT", "HND") == "HND" and d.get("CAUSAL", True) and d.get("SPLITS") is None
+            and not d.get("OUT_GATE") and not d.get("BT_INT64"))
+
+
 _NORM_MODULES = {
     'sm100': ['layernorm', 'layernorm_add', 'rmsnorm', 'norm_fwd', 'norm_bwd', 'norm_backward_from_normalized'],
     '_softmax': ['softmax', 'softmax_fwd', 'softmax_bwd'], '_fp4': [
@@ -518,6 +526,17 @@ CATALOG: tuple[OpSpec, ...] = (
         supports_backward=True,
     ),
     OpSpec(
+        op="moe_nvfp4",
+        arch="sm100",
+        variant="persistent_claims",
+        impl="triton.tlx.ops.kernels.moe_nvfp4.sm100:moe_nvfp4",
+        # Packed NVFP4 activations.
+        dtypes=frozenset({"uint8"}),
+        # One routing program over all slots; 512-wide K steps in both GEMMs.
+        accepts=lambda d: 0 < d["slots"] <= 2048 and min(d["K"], d["I"]) > 0 and d["K"] % 512 == d["I"] % 512 == 0,
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="moe_routing",
         arch="gfx950",
         variant="wave_rows",
@@ -563,6 +582,19 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: 0 < d["T"] <= 64 and d["K"] % 256 == 0 and 0 < d["topk"] <= 8 and 0 < d["E_local"] <= 64 and
         d["block_m"] == 32,
         requires=frozenset(),
+    ),
+    OpSpec(
+        # The per_token=True mode of the public rmsnorm_nvfp4_quantize: its own numerics contract (per-row scale,
+        # linear E4M3 scales, rcp.approx), inputs and outputs, so its own entry; it has no public function of its own.
+        op="rmsnorm_nvfp4_quantize_per_token",
+        arch="sm100",
+        variant="row_per_cta",
+        impl="triton.tlx.ops.kernels.norm._fp4_per_token:rmsnorm_nvfp4_quantize_per_token",
+        dtypes=_BF16,
+        # A CTA of H / 16 threads holds a row (8 warps at H = 4096); x, weight and fp4 move as 32-bit words.
+        accepts=lambda d: d["H"] == 4096 and all(ptr % 4 == 0 for ptr in d["base_ptrs"]),
+        requires=frozenset(),
+        supports_backward=False,
     ),
     OpSpec(
         op="router_gemm",
@@ -667,6 +699,15 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.bmm.gfx950_torch:bmm",
         dtypes=_FP16,
         requires=frozenset(),
+    ),
+    OpSpec(
+        op="flash_attn",
+        arch="sm80",
+        variant="cp_async_pipelined",
+        impl="triton.tlx.ops.kernels.flash_attn.sm80:flash_attn",
+        invariant_vocab=_ATTN_DIMS,
+        dtypes=_FP16,
+        accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
     ),
     OpSpec(
         op="flash_attn",
@@ -788,6 +829,16 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d.get("HEAD_DIM") == 128 and d.get("HEADS") == 4,
         requires=frozenset(),
         supports_backward=False,
+    ),
+    OpSpec(
+        op="flash_attn_varlen",
+        arch="sm80",
+        variant="cp_async_split_kv",
+        impl="triton.tlx.ops.kernels.flash_attn_varlen.sm80:flash_attn_varlen",
+        invariant_vocab=_VARLEN_DIMS,
+        dtypes=_FP16,
+        accepts=lambda d: d.get("HEAD_DIM") in (64, 128),
+        supports_window=True,
     ),
     OpSpec(
         op="flash_attn_varlen",
@@ -944,19 +995,19 @@ CATALOG: tuple[OpSpec, ...] = (
     OpSpec(
         op="paged_attention_decode",
         arch="gfx1250",
-        variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode",
+        variant="bf16_or_packed_fp8_wmma_tdm",
+        impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:paged_attention_decode",
         dtypes=_BF16,
         invariant_vocab=_VARLEN_DIMS,
-        accepts=_paged_decode_packed_fp8_accepts,
+        accepts=_paged_decode_gfx1250_accepts,
     ),
     OpSpec(
         op="paged_attention_decode_workspace",
         arch="gfx1250",
-        variant="per_head_wmma_tdm",
-        impl="triton.tlx.ops.kernels.paged_attn_fp8.gfx1250_decode:paged_attention_decode_workspace",
+        variant="bf16_or_packed_fp8_wmma_tdm",
+        impl="triton.tlx.ops.kernels.paged_attn.gfx1250_decode:paged_attention_decode_workspace",
         dtypes=_BF16,
-        accepts=_paged_decode_packed_fp8_accepts,
+        accepts=_paged_decode_gfx1250_accepts,
     ),
     OpSpec(
         op="paged_attention_decode",

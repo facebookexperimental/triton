@@ -20,11 +20,12 @@ def _async_amd_desc_load_kernel(
     output_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
+    CACHE: tl.constexpr = "",
 ):
     desc = tl.make_tensor_descriptor(x_ptr, [M, N], [N, 1], [M, N])
     buf = tlx.local_alloc((M, N), tl.float16, 1)
     buf0 = tlx.local_view(buf, 0)
-    tlx.async_amd_descriptor_load(desc, buf0, [0, 0])
+    tlx.async_amd_descriptor_load(desc, buf0, [0, 0], cache_modifier=CACHE)
     tlx.async_amd_descriptor_wait(pendings=0)
     x = tlx.local_load(buf0)
     tl.store(output_ptr + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], x)
@@ -177,11 +178,12 @@ def _local_reshape_kernel(
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
 @pytest.mark.parametrize("M, N", [(32, 32), (64, 128)])
-def test_async_amd_desc_load_correctness_gfx1250(device, M, N):
+@pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])
+def test_async_amd_desc_load_correctness_gfx1250(device, M, N, cache):
     """async_amd_descriptor_load produces correct results on gfx1250."""
     x = torch.randn(M, N, dtype=torch.float16, device=device)
     output = torch.empty_like(x)
-    _async_amd_desc_load_kernel[(1, )](x, output, M=M, N=N)
+    _async_amd_desc_load_kernel[(1, )](x, output, M=M, N=N, CACHE=cache)
     torch.testing.assert_close(x, output)
 
 
@@ -1928,7 +1930,8 @@ def test_tdm_fused_multicast_distributed_correctness(device, num_ctas, split_m, 
     torch.testing.assert_close(output.cpu(), inputs, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("cluster_size,multicast", [(1, False), (2, True), (4, True), (4, False)])
+@pytest.mark.parametrize("cluster_size,multicast", [(1, False), (2, True), (4, True), (4, False), (16, True),
+                                                    (16, False)])
 @pytest.mark.parametrize("group_size", [1, 2])
 @pytest.mark.parametrize("interface", ["packed", "list"])
 @pytest.mark.parametrize("enable_wmma_queuing", [False, True])
@@ -1986,23 +1989,27 @@ def test_amd_independent_cluster_invalid_options(dims, num_ctas, arch):
         HIPOptions(arch=arch, num_ctas=num_ctas, ctas_per_cga=dims)
 
 
-@pytest.mark.parametrize("m_list,n,num_programs,valid", [
-    ([4096, 4096], 4096, 32, True),
-    ([4096, 4096], 4096, 256, True),
-    ([4096, 2048], 4096, 32, False),
-    ([0, 4096], 4096, 32, False),
-    ([4096, 4096], 768, 32, False),
-    ([4096, 4096], 4096, 24, False),
-    ([4096, 4096], 4096, 48, False),
+@pytest.mark.parametrize("m_list,n,num_programs,cluster_size,valid", [
+    ([4096, 4096], 4096, 32, 4, True),
+    ([4096, 4096], 4096, 256, 4, True),
+    ([4096, 4096], 4096, 32, 16, True),
+    ([2048, 2048], 512, 16, 4, True),
+    ([2048, 2048], 512, 16, 16, False),
+    ([4096, 2048], 4096, 32, 4, False),
+    ([0, 4096], 4096, 32, 4, False),
+    ([4096, 4096], 768, 32, 4, False),
+    ([4096, 4096], 4096, 24, 4, False),
+    ([4096, 4096], 4096, 48, 4, False),
 ])
-def test_grouped_gemm_multicast_config_validation(m_list, n, num_programs, valid):
+def test_grouped_gemm_multicast_config_validation(m_list, n, num_programs, cluster_size, valid):
 
     def validate():
         _gfx1250_grouped.validate_grouped_gemm_cluster_config(m_list, n, num_programs, block_m=256, block_n=256,
                                                               block_k=128, group_m=4, tdm_pipeline_depth=2,
                                                               l2_prefetch_distance=0, c_staging_mode=0,
                                                               cross_tile_prefetch=True, auto_config=False,
-                                                              xcd_remap_mode="chunked", num_xcds=8, xcd_chunk=2)
+                                                              xcd_remap_mode="chunked", num_xcds=8, xcd_chunk=2,
+                                                              cluster_size=cluster_size)
 
     if valid:
         validate()
@@ -2065,7 +2072,8 @@ def test_amd_independent_cluster_launch_grid_and_cache():
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
-@pytest.mark.parametrize("cluster_size,multicast", [(1, False), (2, True), (4, True), (4, False)])
+@pytest.mark.parametrize("cluster_size,multicast", [(1, False), (2, True), (4, True), (4, False), (16, True),
+                                                    (16, False)])
 @pytest.mark.parametrize("group_size", [1, 2])
 @pytest.mark.parametrize("interface", ["packed", "list"])
 def test_grouped_gemm_multicast_correctness(cluster_size, multicast, group_size, interface):
@@ -2453,7 +2461,9 @@ def test_grouped_gemm_interface_defaults_match_bench(monkeypatch):
 
 
 @pytest.mark.parametrize("ms,n,num_sm,config,expected", [
-    ([2048, 2048], 1024, 16, {}, 4),
+    ([2048, 2048], 1024, 16, {}, 16),
+    ([2048, 2048], 512, 16, {}, 4),
+    ([2048, 2048], 1024, 16, {"CLUSTER_SIZE": 16}, 16),
     ([2048, 2048], 1024, 16, {"CLUSTER_SIZE": 1}, 1),
     ([2048, 2048], 1024, 16, {"CLUSTER_SIZE": 2}, 2),
     ([2048, 2048], 1024, 16, {"CLUSTER_SIZE": 4}, 4),
@@ -2482,7 +2492,7 @@ def test_grouped_gemm_interface_selects_cluster(ms, n, num_sm, config, expected)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
-@pytest.mark.parametrize("cluster_size", [None, 2, 1])
+@pytest.mark.parametrize("cluster_size", [None, 4, 2, 1])
 def test_grouped_gemm_interface_multicast_launch(cluster_size, monkeypatch):
     torch.manual_seed(1250)
     m, n, k = 2048, 1024, 256
@@ -2495,7 +2505,7 @@ def test_grouped_gemm_interface_multicast_launch(cluster_size, monkeypatch):
     # not depend on the machine.
     monkeypatch.setattr(_gfx1250_grouped_ops, "_active_num_cus", lambda device: 16)
     *launch_args, outputs = _gfx1250_grouped_ops._make_grouped_gemm_args(a, b, config)
-    assert launch_args[-1]["CLUSTER_SIZE"] == (4 if cluster_size is None else cluster_size)
+    assert launch_args[-1]["CLUSTER_SIZE"] == (16 if cluster_size is None else cluster_size)
     assert launch_args[-1]["NUM_SM"] == 16
     assert launch_args[-1]["ALLOW_MN_TAILS"] is False
     _gfx1250_grouped_ops._perf_fn(*launch_args)

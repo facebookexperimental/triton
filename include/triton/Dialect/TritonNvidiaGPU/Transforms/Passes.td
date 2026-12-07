@@ -170,14 +170,19 @@ def TritonNvidiaGPUOptimizeMBarrierArrivalsPass : Pass<"triton-nvidia-gpu-optimi
 
   let description = [{
     Analyze the completed shared-memory and tensor-memory synchronization to
-    remove redundant warp barriers and clear unnecessary per-warp flags, then
-    scale closed barrier groups once.
+    remove redundant warp and CTA barriers and clear unnecessary per-warp
+    flags, then scale closed barrier groups once.
     Run after both synchronization passes and before sanitizer insertion.
   }];
 
   let dependentDialects = [
     "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"
+  ];
+
+  let options = [
+    Option<"preserveCTABarriers", "preserve-cta-barriers", "bool", "false",
+           "Keep CTA barriers visible to concurrency instrumentation">
   ];
 }
 

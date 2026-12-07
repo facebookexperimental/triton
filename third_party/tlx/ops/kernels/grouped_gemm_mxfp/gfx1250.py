@@ -881,11 +881,12 @@ def grouped_gemm_mxfp(
     reordered by ``permute_w13_for_swiglu_mxfp4``, and the op returns ``(out, out_scale)``, the MXFP4 quantization of
     ``silu(min(gate, swiglu_limit)) * clamp(up, -swiglu_limit, swiglu_limit)``: packed E2M1 uint8 ``[GM, N // 4]``
     and E8M0 uint8 ``[GM, N // 64]``, ready to be the next GEMM's ``x`` and ``x_scale``. It needs W4A4 with
-    preshuffled weights and weight scales, GM > 4096, N divisible by 256 and K by 256 (K >= 512). ``act_quant`` picks
-    the numerics: ``"flydsl"`` (the default; FlyDSL's fused MoE: FP32 activation, E8M0 = ``ceil(log2(amax / 6))``, so
-    no value clips) or ``"aiter"`` (AITER ``dynamic_mxfp4_quant`` of the BF16 GEMM output, as the checkpoint's
-    activations: BF16-rounded gate and up, no limit, E8M0 = the exponent of ``amax`` rounded to the nearest power of
-    two, minus 2).
+    preshuffled weights and weight scales, and either 128-row tiles with N and K divisible by 256 (K >= 512), or a
+    ``tile_map`` with 16- or 32-row tiles, N and K divisible by 512, K >= 2048 and ``act_quant="aiter"``.
+    ``act_quant`` picks the numerics: ``"flydsl"`` (the default; FlyDSL's fused MoE: FP32 activation, E8M0 =
+    ``ceil(log2(amax / 6))``, so no value clips) or ``"aiter"`` (AITER ``dynamic_mxfp4_quant`` of the BF16 GEMM
+    output, as the checkpoint's activations: BF16-rounded gate and up, no limit, E8M0 = the exponent of ``amax``
+    rounded to the nearest power of two, minus 2).
 
     The decode MoE epilogues match AITER's Gluon ``moe_gemm_a8w4``. ``epilogue="swiglu_mxfp8"`` takes ``w`` rows as
     interleaved (gate, up) pairs and returns ``(out, out_scale)``, the MXFP8 quantization of the same activation:
@@ -1002,21 +1003,24 @@ def grouped_gemm_mxfp(
             and k % 256 == 0 and k >= 512)
     if act_quant not in ("flydsl", "aiter") or (act_quant == "aiter" and epilogue != "swiglu_mxfp4"):
         raise ValueError(f"act_quant must be 'flydsl' or 'aiter' ('aiter' only with swiglu_mxfp4); got {act_quant!r}")
-    if epilogue == "swiglu_mxfp4" and not lean:
-        raise ValueError("swiglu_mxfp4 needs x_dtype='e2m1', GM > 4096, preshuffled weights and weight scales, N "
-                         f"divisible by 256 and K divisible by 256 (at least 512); got GM={gm}, N={n}, K={k}")
+    decode_tile = (block_m <= 32 and w_preshuffled and w_scale_preshuffled and n % 512 == 0 and k % 512 == 0
+                   and k >= 2048)
+    if epilogue == "swiglu_mxfp4" and not lean and not (decode_tile and x_dtype == "e2m1" and act_quant == "aiter"):
+        raise ValueError("swiglu_mxfp4 needs x_dtype='e2m1', preshuffled weights and weight scales, and either "
+                         "128-row tiles with N and K divisible by 256 (K at least 512), or 16- or 32-row tiles with N "
+                         f"and K divisible by 512 (K at least 2048) and act_quant='aiter'; got GM={gm}, N={n}, K={k}, "
+                         f"BLOCK_M={block_m}, act_quant={act_quant!r}")
     block_n = 256 if lean else _BLOCK_N
     block_k = 256 if lean else _BLOCK_K
     num_buffers = 2 if lean else 3
     tdm_fusion = "2way"
     # Decode streams each active expert's weights once: one wide tile with four buffers keeps the most weight bytes
     # in flight per CU. With too few (expert, N tile) programs to fill the GPU, narrower N tiles win.
-    wide = block_m <= 32 and w_preshuffled and w_scale_preshuffled and n % 512 == 0 and k % 512 == 0 and k >= 2048
-    if epilogue in ("swiglu_mxfp8", "scatter") and not wide:
+    if epilogue in ("swiglu_mxfp8", "scatter") and not decode_tile:
         raise ValueError(f"{epilogue} needs 16- or 32-row tiles, preshuffled weights and weight scales, N and K "
                          f"divisible by 512 and K >= 2048; got BLOCK_M={block_m}, N={n}, K={k}, "
                          f"w_preshuffled={w_preshuffled}, w_scale_preshuffled={w_scale_preshuffled}")
-    if wide:
+    if decode_tile:
         narrow = block_m == 16 and gm * (n // 512) < 64 and epilogue != "swiglu_mxfp8"
         block_n, block_k = (256, 512) if narrow else (512, 256)
         num_buffers = 4
