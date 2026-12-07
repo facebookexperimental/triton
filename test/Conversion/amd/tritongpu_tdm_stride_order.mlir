@@ -152,7 +152,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %one = arith.constant 1 : i64
     // expected-error @+2 {{TDM supports 1D to 5D descriptors}}
     // expected-error @+1 {{failed to legalize operation}}
-    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape, %shape, %shape, %shape, %shape], [%stride, %stride, %stride, %stride, %stride, %one] : <f16>, <2x2x2x2x2x2xf16, #shared>
+    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape, %shape, %shape, %shape, %shape], [%stride, %stride, %stride, %stride, %stride, %one] : !tt.ptr<f16>, !tt.tensordesc<2x2x2x2x2x2xf16, #shared>
     tt.return
   }
 }
@@ -167,7 +167,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %one = arith.constant 1 : i64
     // expected-error @+2 {{TDM requires 8-, 16-, 32-, or 64-bit elements}}
     // expected-error @+1 {{failed to legalize operation}}
-    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : <i1>, <32x64xi1, #shared>
+    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : !tt.ptr<i1>, !tt.tensordesc<32x64xi1, #shared>
     tt.return
   }
 }
@@ -182,7 +182,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %one = arith.constant 1 : i64
     // expected-error @+2 {{TDM padding must use a dword-aligned interval}}
     // expected-error @+1 {{failed to legalize operation}}
-    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : <f16>, <32x64xf16, #shared>
+    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #shared>
     tt.return
   }
 }

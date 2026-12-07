@@ -234,22 +234,6 @@ LogicalResult verifyTDMBuffer(Operation *op, triton::TensorDescType descTy,
   return success();
 }
 
-// Require the standard row-major mapping from offsets to coordinates.
-bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
-  auto ll = layout.getLinearComponent();
-  auto dims = llvm::to_vector(ll.getOutDimNames());
-  auto shape = llvm::to_vector_of<int64_t>(ll.getOutDimSizes());
-  auto perCTA = gpu::getShapePerCTA(layout, shape);
-  auto order =
-      llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(shape.size())));
-  auto offset = StringAttr::get(layout.getContext(), "offset");
-  return ll.sublayout({offset}, dims)
-      .equalIgnoringOutDimSizes(
-          triton::identityStandardND(
-              offset, llvm::to_vector_of<unsigned>(perCTA), order)
-              .transposeOuts(dims));
-}
-
 // Verify the descriptor and allocation carry a consistent TDM shared layout
 LogicalResult verifyTDMLayoutConsistency(Operation *op,
                                          triton::TensorDescType descTy,
@@ -286,31 +270,16 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
     compatible =
         descLL == gpu::toLinearLayout(smemTy.getShape(), effectiveAllocLayout);
   }
-  // Padded layouts must match in both padding and coordinate mapping, after
-  // projecting away leading unit dimensions checked by verifyTDMBuffer.
+  // Padded encodings include the allocation shape, so a TLX descriptor that
+  // keeps its tile-shaped padded layout while copying into a subview of a
+  // larger padded allocation has a different coordinate mapping. Compare the
+  // padding here and the physical address mapping over the copied tile below;
+  // that also covers gather/scatter, whose buffer has one row per index.
   auto descPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(descLayout);
   auto allocPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(effectiveAllocLayout);
-  if (!compatible && descPad && allocPad &&
-      descPad.getIntervals() == allocPad.getIntervals() &&
-      descPad.getPaddings() == allocPad.getPaddings()) {
-    auto descLL = descPad.getLinearComponent();
-    for (int i = 0; i < descRank - allocRank; ++i)
-      descLL = triton::removeStandardDim(descLL, 0);
-    compatible = descLL == allocPad.getLinearComponent();
-    if (!compatible && isa<AsyncTDMGatherOp, AsyncTDMScatterOp>(op)) {
-      // Gather/scatter use one buffer row per index, independently of the
-      // descriptor's row count. This is allowed for canonical row-major
-      // mappings with matching columns, padding and CTA distribution.
-      auto descShape = llvm::to_vector_of<int64_t>(descLL.getOutDimSizes());
-      auto allocShape = llvm::to_vector_of<int64_t>(
-          allocPad.getLinearComponent().getOutDimSizes());
-      bool sameColumns =
-          ArrayRef(descShape).drop_front() == ArrayRef(allocShape).drop_front();
-      compatible = sameColumns && isCanonicalRowMajor(descPad) &&
-                   isCanonicalRowMajor(allocPad) &&
-                   descPad.getCGALayout() == allocPad.getCGALayout();
-    }
-  }
+  if (!compatible && descPad && allocPad)
+    compatible = descPad.getIntervals() == allocPad.getIntervals() &&
+                 descPad.getPaddings() == allocPad.getPaddings();
 
   if (!compatible && descRank <= allocRank &&
       descTy.getShape() != smemTy.getShape() &&
