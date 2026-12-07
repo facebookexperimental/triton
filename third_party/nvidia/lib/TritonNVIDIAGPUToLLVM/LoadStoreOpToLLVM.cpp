@@ -1383,8 +1383,8 @@ struct AsyncTMACopyGlobalToLocalOpConversion
       // layout (not the SMEM layout), matching #9510.
       // Explicit recipients (TLX) or the broadcast group of the destination
       // layout (Gluon `multicast=True`).
-      Value targets = op.getMulticastTargets() ? op.getMulticastTargets()
-                                               : multicastMask;
+      Value targets =
+          op.getMulticastTargets() ? op.getMulticastTargets() : multicastMask;
       // The current Hopper toolchain emits PTX < 8.6, where shared::cta TMA
       // loads are not accepted. Conservatively use cluster scope on Hopper;
       // keep CTA scope on Blackwell.
@@ -1896,9 +1896,9 @@ static LogicalResult iterateGatherScatterIndices(
       assert(result.size() == 2 && result.front().first == "offset" &&
              result.back().first == "block");
       Value shMemPtr =
-          materializeLocalAddrs(
-              loc, smemType, smemObj, llvmElemTy,
-              {{result.front().second, result.back().second}}, rewriter)[0]
+          materializeLocalAddrs(loc, smemType, smemObj, llvmElemTy,
+                                {{result.front().second, result.back().second}},
+                                rewriter)[0]
               .ptr;
       Value yOffset = b.add(yOffsetValue, b.i32_val(msgId * msgSize));
 
