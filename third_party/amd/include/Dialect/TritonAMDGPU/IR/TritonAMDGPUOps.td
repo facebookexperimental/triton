@@ -1590,7 +1590,7 @@ def AsyncTDMCopyGlobalToLocalOp
                    /*warp_used_hint=*/IntegerAttr(),
                    /*cachePolicy=*/CachePolicyGfx12Attr(),
                    /*scope=*/triton::MemSyncScopeAttr());
-    }]
+    }]>
   ];
 
   let assemblyFormat = [{
