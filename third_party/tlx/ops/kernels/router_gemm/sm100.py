@@ -74,6 +74,9 @@ def router_gemm(x, weight, out):
                                                  num_warps=num_warps)
         return out
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
+    tuned_router = (E, K) == (256, 8192)
+    if tuned_router and 256 < T <= 512:
+        num_stages = 2
     k_per_split = K // splits
     accum_k = math.gcd(k_per_split, 256)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
@@ -85,7 +88,7 @@ def router_gemm(x, weight, out):
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
     _kernels._mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, k_per_split, block_m, block_n, block_k,
                                 row64, accum_k, num_warps=num_warps, num_stages=num_stages)
-    block = 1024
+    block = 256 if tuned_router and splits == 16 else 1024
     _kernels._reduce_splits_kernel[(triton.cdiv(T * E, block), )](partials, out, T * E, splits, block, row64,
                                                                   num_warps=4)
     return out
