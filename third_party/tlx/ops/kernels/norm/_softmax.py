@@ -47,7 +47,7 @@ def _softmax(X, D, Y, M, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY
 
 
 @triton.jit
-def _wide(X, D, Y, PMax, PSum, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY: tl.constexpr,
+def _wide(X, D, Y, Stats, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY: tl.constexpr,
           SPLITS: tl.constexpr, BS: tl.constexpr, BLOCK: tl.constexpr):
     row, part = (tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64))
     c = part * BLOCK + tl.arange(0, BLOCK)
@@ -55,25 +55,27 @@ def _wide(X, D, Y, PMax, PSum, N: tl.constexpr, SX: tl.constexpr, SD: tl.constex
     if D is not None:
         d = _stage_load(D, row * SD[0] + c[None, :] * SD[1], c[None, :] < N, 1, BLOCK, DIRECT=True,
                         TPR=128).to(tl.float32)
+    sums_ptr = Stats + row * (SPLITS if D is not None else 2 * SPLITS)
     if Y is None:
         if D is not None:
             total = tl.sum(x * d, 1)
         else:
             x = tl.where(c[None, :] < N, x, -float('inf'))
             maximum = tl.max(x, 1)
-            total = tl.sum(tl.exp(x - maximum[:, None]), 1)
-            tl.store(PMax + row * SPLITS + part, tl.sum(maximum, 0))
-        tl.store(PSum + row * SPLITS + part, tl.sum(total, 0))
+            center = tl.where(maximum == -float('inf'), 0., maximum)
+            total = tl.sum(tl.exp(x - center[:, None]), 1)
+            tl.store(sums_ptr + SPLITS + part, tl.sum(maximum, 0))
+        tl.store(sums_ptr + part, tl.sum(total, 0))
     else:
         b = tl.arange(0, BS)
-        sums = tl.load(PSum + row * SPLITS + b, b < SPLITS, 0)
+        sums = tl.load(sums_ptr + b, b < SPLITS, 0)
         if D is not None:
             value = x * (d - tl.sum(sums, 0))
         else:
-            maxima = tl.load(PMax + row * SPLITS + b, b < SPLITS, -float('inf'))
+            maxima = tl.load(sums_ptr + SPLITS + b, b < SPLITS, -float('inf'))
             maximum = tl.max(maxima, 0)
             denominator = tl.sum(sums * tl.exp(maxima - maximum), 0)
-            value = tl.exp(x - maximum) / denominator
+            value = tl.exp(x - maximum) * (1. / denominator)
         tl.store(Y + row * SY[0] + c[None, :] * SY[1], value, c[None, :] < N)
 
 
@@ -116,10 +118,9 @@ def _run(x, dy=None, out=None):
         else:
             block = 4096
             splits = triton.cdiv(n, block)
-            ps = torch.empty((m, splits), device=x.device, dtype=torch.float32)
-            pm = None if backward else torch.empty_like(ps)
+            stats = torch.empty((m, splits if backward else 2 * splits), device=x.device, dtype=torch.float32)
             for target in (None, out):
-                _wide[m, splits](x, dy, target, pm, ps, n, x.stride(), sd, out.stride(), splits,
+                _wide[m, splits](x, dy, target, stats, n, x.stride(), sd, out.stride(), splits,
                                  triton.next_power_of_2(splits), block, num_warps=4, enable_fp_fusion=False)
     return out
 
