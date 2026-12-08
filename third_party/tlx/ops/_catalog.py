@@ -143,6 +143,19 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="mm",
+        arch="sm80",
+        variant="pipelined_split_k",
+        impl="triton.tlx.ops.kernels.mm.sm80:mm",
+        invariant_vocab=_GEMM_DIMS,
+        enforces_invariance=True,
+        dtypes=_FP16,
+        # No `accepts`: operands are read through explicit strides, so any layout and alignment works.
+        requires=frozenset(),
+        # Measures the cost model's four best configs on the first call per shape (a few seconds).
+        default_space="curated",
+    ),
+    OpSpec(
+        op="mm",
         arch="sm90",
         variant="ws_cooperative",
         impl="triton.tlx.ops.kernels.mm.sm90:mm",
