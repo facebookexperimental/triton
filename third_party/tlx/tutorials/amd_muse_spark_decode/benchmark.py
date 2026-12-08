@@ -23,7 +23,7 @@ from .kernels.muse_spark import layer
 from .kernels.plan import launch_tag
 from .peer import WORLD, PeerScratch, topology_issue
 from .reference import attention, attention_residual, cache_reference, expert_reference, ffn_tail, layer_reference
-from .reference import pool_reference, rank_gather, route_reference
+from .reference import moe_input_reference, pool_accumulation_reference, pool_reference, rank_gather, route_reference
 from .runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
 
 
@@ -78,9 +78,12 @@ def mailbox_snapshot(scratch, step, full, rows):
             bad_tags.append(region)
         return words.to(torch.int32).contiguous().view(dtype)
 
-    def plain(region, count):
-        start = 2 * (row_offsets + plan.offset(region))
-        return scratch.view(torch.float32)[start + torch.arange(count, device=scratch.device)]
+    def plain(region, count, dtype=torch.float32):
+        start = plan.offset(region)
+        if plan.is_peer(region):
+            start += plan.peer_copy(region)
+        words = scratch.view(torch.int32)[2 * (row_offsets + start) + torch.arange(count, device=scratch.device)]
+        return words.contiguous().view(dtype)
 
     splits = layer.attn_splits(full, rows, layer.served_multi_req(full, rows, 1))
     flags = pairs("pflag", 2 * splits).reshape(rows, 2, splits).transpose(1, 2)
@@ -91,6 +94,7 @@ def mailbox_snapshot(scratch, step, full, rows):
     partial = plain("part", splits * 1024).reshape(rows, splits, 16, 64).masked_fill(~live[..., None], 0)
     attention = ((lse * math.log(2.0)).softmax(dim=1)[..., None] * partial).sum(dim=1).bfloat16()
     route = read("route", 16, torch.int32)
+    read("xflag", WORLD * 8, torch.int32)
     parts = read("rr", WORLD * 8 * 256, torch.bfloat16).reshape(rows, WORLD, 8, 512)
     experts = torch.zeros_like(parts[:, 0], dtype=torch.float32)
     for part in parts.unbind(1):
@@ -99,6 +103,7 @@ def mailbox_snapshot(scratch, step, full, rows):
         "attention": attention,
         "z": read("z", 512, torch.bfloat16),
         "hp": read("hp", 1024, torch.float32),
+        "xin": plain("xin", 8192 // 2, torch.bfloat16),
         "pooled": read("cg", 4096 // 2, torch.bfloat16),
         "ids": route[:, :8].long(),
         "weights": route[:, 8:].contiguous().view(torch.float32),
@@ -140,6 +145,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
     slots = batch.slots.long()
     width = len(batch.lengths)
     cell = "tie" if exact else f"d{width}-{'full' if full else 'sliding'}"
+    cell_cosines = []
 
     def call():
         launch_decode(peer, step, 1, packed, batch, h_out, a_out, rank=rank, full=full)
@@ -168,8 +174,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
         valid_ids = ((actual["ids"] >= 0) & (actual["ids"] < logical["w13"].shape[0])).all().item()
         usable = torch.tensor(int(valid_ids), dtype=torch.int32)
         dist.all_reduce(usable, op=dist.ReduceOp.MIN, group=group)
-        end_to_end = max(error_stats(got, wanted, 1024)["relative_l2"]
-                         for got, wanted in ((h_out, exp_h), (a_out, exp_a)))
+        output_stats = [error_stats(got, wanted, 1024) for got, wanted in ((h_out, exp_h), (a_out, exp_a))]
         expected = {"hp": attention_residual(logical, actual["z"], batch.h, rank=rank)}
         # The independent attention equations use the launch's Q/K norm
         # and RoPE rounding points for the per-head bound.
@@ -178,7 +183,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             full=full, window=WINDOW, trace=expected, stock_rounding=False,
         )
         diagnostics = {
-            "end_to_end_relative_l2": end_to_end,
+            "end_to_end_cosine": min(stats.get("cosine", -1.0) for stats in output_stats),
             "attention": error_stats(actual["attention"], expected["attention"], 64),
             "z": error_stats(actual["z"].reshape(width, 16, 64), expected["z"].reshape(width, 16, 64), 64),
             "z_stock": error_stats(actual["z"], trace["z"], 64),
@@ -196,17 +201,26 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             if diagnostics["route_weights"].get("max_abs", float("inf")) > 1e-6 * weights.abs().amax().item():
                 failures.append("route weights exceeded the unrounded-router bound")
 
-            expected["pooled"] = pool_reference(logical, residual, rank=rank)
-            pooled_steps = bf16_distance(actual["pooled"], expected["pooled"])
-            max_steps = pooled_steps.amax().item()
-            diagnostics["pooled"] = {
-                "nonidentical": pooled_steps.count_nonzero().item(), "max_bf16_ulp": max_steps,
-            }
-            if not torch.isfinite(actual["pooled"]).all().item() or max_steps > 1:
-                failures.append("pooled exceeded 1 BF16 ULP or contained nonfinite values")
-
+            expected["xin"] = moe_input_reference(logical, residual, rank=rank)
+            xin_steps = bf16_distance(actual["xin"], expected["xin"])
+            diagnostics["xin"] = {"max_bf16_ulp": xin_steps.amax().item()}
+            if diagnostics["xin"]["max_bf16_ulp"] > 1 or not torch.isfinite(actual["xin"]).all().item():
+                failures.append("xin exceeded 1 BF16 ULP or contained nonfinite values")
             owned = slice(rank * 512, (rank + 1) * 512)
-            raw = expert_reference(logical, expected["pooled"], actual["ids"])[..., owned]
+            observed_pooled = actual["pooled"][..., owned]
+            expected["pooled"], expected["pool_limit"] = pool_accumulation_reference(
+                actual["xin"], logical["pool"], observed_pooled,
+            )
+            pool_error = (observed_pooled.double() - expected["pooled"]).abs()
+            diagnostics["pooled"] = {
+                "max_abs": pool_error.amax().item(),
+                "max_fraction_of_bound": (pool_error / expected["pool_limit"]).amax().item(),
+            }
+            if not (pool_error <= expected["pool_limit"]).all().item():
+                failures.append("pooled exceeded the FP32 dot and BF16 rounding bound")
+
+            unconditioned_pool = pool_reference(logical, expected["xin"])
+            raw = expert_reference(logical, unconditioned_pool, actual["ids"])[..., owned]
             expected["experts"] = expert_reference(logical, actual["pooled"], actual["ids"])[..., owned].contiguous()
             diff = actual["experts"] - expected["experts"]
             diagnostics["experts"] = error_stats(actual["experts"], expected["experts"].bfloat16(), 512)
@@ -277,16 +291,22 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
         outcomes = [None] * WORLD
         dist.all_gather_object(outcomes, (diagnostics, failures), group=group)
         passed = all(not failed for _, failed in outcomes)
+        cell_cosines.append(min(stats["end_to_end_cosine"] for stats, _ in outcomes))
         if rank == 0:
             for source_rank, (stats, failed) in enumerate(outcomes):
                 print(f"diagnostics {cell} {mode} rank{source_rank} {stats} failures={failed}", flush=True)
             print(f"correctness {cell} {mode}: {'PASS' if passed else 'FAIL'}", flush=True)
         return passed
 
+    def report_end_to_end():
+        if rank == 0:
+            print(f"end-to-end {cell} minimum cosine: {min(cell_cosines):.9f}", flush=True)
+
     advance(step, group)
     call()
     eager_pass = verify("eager")
     if not replay:
+        report_end_to_end()
         return eager_pass
 
     graph = torch.cuda.CUDAGraph()
@@ -308,6 +328,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
     advance(step, group)
     graph.replay()
     changed_pass = verify("graph-changed", changed_eager)
+    report_end_to_end()
     return eager_pass and replay_pass and changed_eager_pass and changed_pass
 
 

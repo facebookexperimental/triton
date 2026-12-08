@@ -141,12 +141,30 @@ def expert_paths(weights, x, ids):
     return partial
 
 
-def pool_reference(weights, h1, *, rank):
+def moe_input_reference(weights, h1, *, rank):
     width = h1.shape[-1] // dist.get_world_size()
     owned = slice(rank * width, (rank + 1) * width)
-    pre_moe = torch.cat(rank_gather((rms(h1, 1e-5)[:, owned] * weights["pre_gain"]).bfloat16()), dim=-1)
+    local = (rms(h1, 1e-5)[:, owned] * weights["pre_gain"]).bfloat16()
+    return torch.cat(rank_gather(local), dim=-1)
+
+
+def pool_reference(weights, pre_moe):
     pool_local = (pre_moe.float() @ weights["pool"].float().T).bfloat16()
     return torch.cat(rank_gather(pool_local), dim=-1)
+
+
+def pool_accumulation_reference(pre_moe, weight, observed):
+    """Return the FP64 pool result and a per-element rounding allowance."""
+    a, b = pre_moe.double(), weight.double()
+    exact = a @ b.T
+    # FP32 dot error is gamma_K * sum_i |a_i * b_i|, where
+    # gamma_K = K*u/(1-K*u) and u = 2^-24. Add half of one BF16
+    # spacing at the stored output to allow its final round-to-nearest.
+    ku = a.shape[-1] * 2.0**-24
+    accumulation = (ku / (1 - ku)) * (a.abs() @ b.abs().T)
+    magnitude = observed.double().abs().clamp_min(torch.finfo(torch.bfloat16).tiny)
+    bf16_half_step = torch.exp2(magnitude.log2().floor() - 8)
+    return exact, accumulation + bf16_half_step
 
 
 def expert_reference(weights, pooled, ids):
@@ -156,7 +174,7 @@ def expert_reference(weights, pooled, ids):
 
 def ffn_half(weights, h1, ids, route_weights, *, rank, trace=None):
     """Run the FFN from an independently supplied post-attention residual."""
-    pooled = pool_reference(weights, h1, rank=rank)
+    pooled = pool_reference(weights, moe_input_reference(weights, h1, rank=rank))
     experts = expert_reference(weights, pooled, ids)
     if trace is not None:
         trace.update(pooled=pooled, experts=experts)

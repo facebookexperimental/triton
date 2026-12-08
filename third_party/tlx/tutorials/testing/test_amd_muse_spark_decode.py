@@ -16,6 +16,7 @@ from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.plan import launch_
 from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.weights import bf16_tiles, dequantize_mxfp4
 from third_party.tlx.tutorials.amd_muse_spark_decode.peer import WORLD, topology_issue
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import cache_reference, mxfp4_roundtrip
+from third_party.tlx.tutorials.amd_muse_spark_decode.reference import pool_accumulation_reference
 from third_party.tlx.tutorials.amd_muse_spark_decode.runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
 
 
@@ -87,6 +88,17 @@ def test_paged_batch_addresses():
         assert batch.slots[row] == batch.page_table[row, page] * 16 + offset
 
 
+def test_pool_checks_cancellation_in_absolute_units():
+    x = torch.tensor([[1, 1, 1]], dtype=torch.bfloat16)
+    w = torch.tensor([[1, -1, 2.0**-24], [1, 1, 0]], dtype=torch.bfloat16)
+    observed = torch.tensor([[0, 2]], dtype=torch.bfloat16)
+    exact, bound = pool_accumulation_reference(x, w, observed)
+    assert exact.tolist() == [[2.0**-24, 2]]
+    assert ((observed.double() - exact).abs() <= bound).all()
+    wrong = torch.tensor([[0.01, 2.125]], dtype=torch.bfloat16)
+    assert ((wrong.double() - exact).abs() > bound).all()
+
+
 def test_sliding_window_edges_follow_page_table():
     batch = make_batch(torch.device("cpu"), 3, (WINDOW + 16, WINDOW), 17)
     stale = batch.page_table[0, 0].item() * 16 + 15
@@ -129,6 +141,10 @@ def test_snapshot_reads_tagged_peer_parity():
     fill("pflag", torch.ones(32, dtype=torch.int32))
     fill("z", torch.ones(1024, dtype=torch.bfloat16).view(torch.int32))
     fill("hp", torch.ones(1024, dtype=torch.float32).view(torch.int32))
+    fill("xflag", torch.ones(WORLD * 8, dtype=torch.int32))
+    xin = torch.arange(8192, dtype=torch.float32).bfloat16()[None]
+    xin_index = 2 * (plan.offset("xin") + plan.peer_copy("xin"))
+    scratch.view(torch.int32)[xin_index:xin_index + 8192 // 2] = xin.flatten().view(torch.int32)
     pooled = torch.arange(4096, dtype=torch.float32).bfloat16()[None]
     fill("cg", pooled.flatten().view(torch.int32))
     fill("rr", torch.ones(WORLD * 8 * 512, dtype=torch.bfloat16).view(torch.int32))
@@ -143,12 +159,13 @@ def test_snapshot_reads_tagged_peer_parity():
     torch.testing.assert_close(observed["attention"], torch.full((1, 16, 64), 3.0, dtype=torch.bfloat16))
     torch.testing.assert_close(observed["z"], torch.ones(1, 1024, dtype=torch.bfloat16))
     torch.testing.assert_close(observed["hp"], torch.ones(1, 1024))
+    torch.testing.assert_close(observed["xin"], xin, rtol=0, atol=0)
     torch.testing.assert_close(observed["pooled"], pooled, rtol=0, atol=0)
     torch.testing.assert_close(observed["experts"], torch.full((1, 8, 512), 8.0))
     torch.testing.assert_close(observed["ids"], torch.arange(8)[None, :])
 
     _, bad_tags = mailbox_snapshot(scratch, step + 1, False, 1)
-    assert set(bad_tags) == {"pflag", "route", "rr", "z", "hp", "cg"}
+    assert set(bad_tags) == {"pflag", "route", "rr", "z", "hp", "xflag", "cg"}
 
 
 @pytest.mark.parametrize("full", (False, True))
