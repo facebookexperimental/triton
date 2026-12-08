@@ -8,12 +8,14 @@ scheduler; the 2CTA specialization follows a static cluster-stride schedule.
 
 from __future__ import annotations
 
+import functools
 import weakref
 
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
+from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
 from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import _swizzle_scale_to_5d, prepare_scales, VEC_SIZE
 from triton.tools.tensor_descriptor import TensorDescriptor
 
@@ -367,6 +369,61 @@ def _publish_cluster_tile(accum_cnt, NUM_BUFFERS: tl.constexpr, full_bars, empty
 
 
 @triton.jit
+def _claim_tile(counter_ptr, LOCALITY: tl.constexpr, die0_tiles, total_tiles):
+    """Claim the next cluster tile. With LOCALITY a cluster first claims tiles of the groups on its own
+    locality domain ([0, die0_tiles) on domain 0, the rest on domain 1), then the other domain's, so
+    every tile is computed even if no cluster runs on one domain."""
+    if LOCALITY:
+        domain = tlx.locality_domain_id()
+        first = tl.where(domain == 0, 0, die0_tiles)
+        end = tl.where(domain == 0, die0_tiles, total_tiles)
+        tile = first + tl.atomic_add(counter_ptr + domain, 1, sem="relaxed")
+        if tile >= end:
+            other_first = tl.where(domain == 0, die0_tiles, 0)
+            other_end = tl.where(domain == 0, total_tiles, die0_tiles)
+            tile = other_first + tl.atomic_add(counter_ptr + 1 - domain, 1, sem="relaxed")
+            tile = tl.where(tile < other_end, tile, total_tiles)
+    else:
+        tile = tl.atomic_add(counter_ptr, 1, sem="relaxed")
+    return tile
+
+
+@triton.jit
+def _locality_first_tile(counter_ptr, die0_tiles, total_tiles, CLUSTERS_PER_DIE: tl.constexpr):
+    """First tile of this cluster under static locality: the next slot on its domain from a per-domain
+    counter, then tiles first + slot, first + slot + CLUSTERS_PER_DIE, ... If domain d gets e clusters
+    too many, the other gets e too few, so the cluster with slot CLUSTERS_PER_DIE + k takes the other
+    domain's slot CLUSTERS_PER_DIE - 1 - k: every slot is covered for any placement."""
+    domain = tlx.locality_domain_id()
+    slot = tl.atomic_add(counter_ptr + 2 + domain, 1, sem="relaxed")
+    moved = slot >= CLUSTERS_PER_DIE
+    domain = tl.where(moved, 1 - domain, domain)
+    slot = tl.where(moved, 2 * CLUSTERS_PER_DIE - 1 - slot, slot)
+    first = tl.where(domain == 0, 0, die0_tiles)
+    end = tl.where(domain == 0, die0_tiles, total_tiles)
+    return tl.where(first + slot < end, first + slot, total_tiles)
+
+
+@triton.jit
+def _locality_split(tile_ends, total_tiles, G: tl.constexpr, G_PAD: tl.constexpr, CLUSTER_DYNAMIC: tl.constexpr):
+    """First tile of domain 1's range; the caller placed groups [0, G / 2) on domain 0 and the rest
+    on domain 1. Dynamic claims move on to the other domain's range once their own is done, so the
+    split is where domain 1's groups start. Static walks never leave their range, so they split at
+    the middle: with balanced halves that is the same tile, and with skewed routing the busier
+    domain's excess tiles go to the other domain's clusters instead of leaving them idle."""
+    if CLUSTER_DYNAMIC:
+        return _pick(tile_ends, G // 2 - 1, G_PAD)
+    return total_tiles - total_tiles // 2
+
+
+@triton.jit
+def _locality_next_tile(tile_idx, die0_tiles, total_tiles, CLUSTERS_PER_DIE: tl.constexpr):
+    end = tl.where(tile_idx < die0_tiles, die0_tiles, total_tiles)
+    next_tile = tile_idx + CLUSTERS_PER_DIE
+    return tl.where(next_tile < end, next_tile, total_tiles)
+
+
+@triton.jit
 def _a8w4_grouped_gemm_kernel(  # noqa: C901
     x_desc,
     w_desc,
@@ -395,6 +452,7 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
     NUM_CTAS: tl.constexpr,
     SWAP_AB: tl.constexpr,
     CLUSTER_DYNAMIC: tl.constexpr,
+    LOCALITY: tl.constexpr,
 ):
     """Persistent E4M3 x packed-E2M1 grouped GEMM with E8M0 microscaling.
 
@@ -520,9 +578,9 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
     SLICE_N: tl.constexpr = BLOCK_SIZE_N // EPILOGUE_SUBTILE
     if NUM_CTAS == 1:
         tile_id_smem = tlx.local_alloc((1, ), tl.int32, NUM_TILE_BUFFERS)
-    if CLUSTER_DYNAMIC:
-        # CTA 0's load task claims cluster tiles one ahead and publishes them to both CTAs;
-        # both epilogues release a slot on CTA 0's barrier.
+    if CLUSTER_DYNAMIC or LOCALITY:
+        # CTA 0's load task claims cluster tiles (dynamic: one ahead; static locality: only the first)
+        # and publishes them to both CTAs; both epilogues release a slot on CTA 0's barrier.
         tl.static_assert(NUM_CTAS == 2)
         tile_id_smem = tlx.local_alloc((1, ), tl.int32, NUM_TILE_BUFFERS)
         cluster_tile_full_bars = tlx.alloc_barriers(NUM_TILE_BUFFERS, arrive_count=1)
@@ -567,9 +625,22 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
     ):
         with tlx.async_task("default"):
             accum_cnt_tmem = 0
+            # Each task looks up a tile's group from these tables instead of walking the groups: with
+            # small groups consecutive tiles of a CTA lie many groups apart.
+            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
+            _validate_split_sizes(split_sizes, G, G_PAD, M)
+            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
+            tile_ends = tl.cumsum(group_tiles, 0)
+            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
+            total_tiles = tl.sum(group_tiles, 0)
+            if LOCALITY:
+                die0_tiles = _locality_split(tile_ends, total_tiles, G, G_PAD, CLUSTER_DYNAMIC)
+            else:
+                die0_tiles = 0
+
             if NUM_CTAS == 2:
                 tile_stride: tl.constexpr = NUM_SM // NUM_CTAS
-                if CLUSTER_DYNAMIC:
+                if CLUSTER_DYNAMIC or LOCALITY:
                     accum_cnt_tile = 0
                     tile_idx = _read_cluster_tile(accum_cnt_tile, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                                   tile_id_smem)
@@ -584,14 +655,6 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                     tile_id_smem,
                 )
 
-            # Each task looks up a tile's group from these tables instead of walking the groups: with
-            # small groups consecutive tiles of a CTA lie many groups apart.
-            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
-            _validate_split_sizes(split_sizes, G, G_PAD, M)
-            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
-            tile_ends = tl.cumsum(group_tiles, 0)
-            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
-            total_tiles = tl.sum(group_tiles, 0)
             while tile_idx < total_tiles:
                 g = tl.sum((tile_ends <= tile_idx).to(tl.int32))
                 m_size = _pick(split_sizes, g, G_PAD)
@@ -660,6 +723,8 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                         accum_cnt_tile += 1
                         tile_idx = _read_cluster_tile(accum_cnt_tile, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                                       tile_id_smem)
+                    elif LOCALITY:
+                        tile_idx = _locality_next_tile(tile_idx, die0_tiles, total_tiles, NUM_SM // NUM_CTAS // 2)
                     else:
                         tile_idx += tile_stride
                 else:
@@ -682,9 +747,22 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
         with tlx.async_task(num_warps=1, num_regs=48):
             accum_cnt_smem = 0
             accum_cnt_tmem = 0
+            # Each task looks up a tile's group from these tables instead of walking the groups: with
+            # small groups consecutive tiles of a CTA lie many groups apart.
+            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
+            _validate_split_sizes(split_sizes, G, G_PAD, M)
+            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
+            tile_ends = tl.cumsum(group_tiles, 0)
+            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
+            total_tiles = tl.sum(group_tiles, 0)
+            if LOCALITY:
+                die0_tiles = _locality_split(tile_ends, total_tiles, G, G_PAD, CLUSTER_DYNAMIC)
+            else:
+                die0_tiles = 0
+
             if NUM_CTAS == 2:
                 tile_stride: tl.constexpr = NUM_SM // NUM_CTAS
-                if CLUSTER_DYNAMIC:
+                if CLUSTER_DYNAMIC or LOCALITY:
                     accum_cnt_tile = 0
                     tile_idx = 0
                     if cluster_cta_rank == 0:
@@ -701,14 +779,6 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                     tile_id_smem,
                 )
 
-            # Each task looks up a tile's group from these tables instead of walking the groups: with
-            # small groups consecutive tiles of a CTA lie many groups apart.
-            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
-            _validate_split_sizes(split_sizes, G, G_PAD, M)
-            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
-            tile_ends = tl.cumsum(group_tiles, 0)
-            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
-            total_tiles = tl.sum(group_tiles, 0)
             if NUM_CTAS == 2:
                 # CTA 0 issues the MMAs of both CTAs, so CTA 1's MMA task skips the loop. It must not
                 # read the cluster tile ring either: the ring's empty barriers count only the
@@ -810,6 +880,8 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                         accum_cnt_tile += 1
                         tile_idx = _read_cluster_tile(accum_cnt_tile, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                                       tile_id_smem)
+                    elif LOCALITY:
+                        tile_idx = _locality_next_tile(tile_idx, die0_tiles, total_tiles, NUM_SM // NUM_CTAS // 2)
                     else:
                         tile_idx += tile_stride
                 else:
@@ -832,14 +904,32 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
             smem_bytes: tl.constexpr = data_bytes + a_scale_bytes + b_scale_bytes
             # Multicast completion counts bytes once per destination CTA.
             cooperative_smem_bytes: tl.constexpr = smem_bytes * NUM_CTAS
+            # Each task looks up a tile's group from these tables instead of walking the groups: with
+            # small groups consecutive tiles of a CTA lie many groups apart.
+            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
+            _validate_split_sizes(split_sizes, G, G_PAD, M)
+            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
+            tile_ends = tl.cumsum(group_tiles, 0)
+            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
+            total_tiles = tl.sum(group_tiles, 0)
+            if LOCALITY:
+                die0_tiles = _locality_split(tile_ends, total_tiles, G, G_PAD, CLUSTER_DYNAMIC)
+            else:
+                die0_tiles = 0
+
             if NUM_CTAS == 2:
                 tile_stride: tl.constexpr = NUM_SM // NUM_CTAS
-                if CLUSTER_DYNAMIC:
+                if CLUSTER_DYNAMIC or LOCALITY:
                     accum_cnt_tile = 0
                     accum_cnt_pub = 1
                     if cluster_cta_rank == 0:
+                        if CLUSTER_DYNAMIC:
+                            first_tile = _claim_tile(counter_ptr, LOCALITY, die0_tiles, total_tiles)
+                        else:
+                            first_tile = _locality_first_tile(counter_ptr, die0_tiles, total_tiles,
+                                                              NUM_SM // NUM_CTAS // 2)
                         _publish_cluster_tile(0, NUM_TILE_BUFFERS, cluster_tile_full_bars, cluster_tile_empty_bars,
-                                              tile_id_smem, tl.atomic_add(counter_ptr, 1, sem="relaxed"))
+                                              tile_id_smem, first_tile)
                     tile_idx = _read_cluster_tile(accum_cnt_tile, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                                   tile_id_smem)
                 else:
@@ -865,14 +955,6 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                 A_K_DIV: tl.constexpr = 1
                 B_K_DIV: tl.constexpr = 2
 
-            # Each task looks up a tile's group from these tables instead of walking the groups: with
-            # small groups consecutive tiles of a CTA lie many groups apart.
-            split_sizes = _load_split_sizes(split_sizes_ptr, G, G_PAD)
-            _validate_split_sizes(split_sizes, G, G_PAD, M)
-            group_tiles = _group_tile_counts(split_sizes, G, G_PAD, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, SWAP_AB)
-            tile_ends = tl.cumsum(group_tiles, 0)
-            row_starts = tl.cumsum(split_sizes, 0) - split_sizes
-            total_tiles = tl.sum(group_tiles, 0)
             while tile_idx < total_tiles:
                 g = tl.sum((tile_ends <= tile_idx).to(tl.int32))
                 m_size = _pick(split_sizes, g, G_PAD)
@@ -886,7 +968,7 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                         # past the last tile ends every task's loop.
                         _publish_cluster_tile(accum_cnt_pub, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                               cluster_tile_empty_bars, tile_id_smem,
-                                              tl.atomic_add(counter_ptr, 1, sem="relaxed"))
+                                              _claim_tile(counter_ptr, LOCALITY, die0_tiles, total_tiles))
                     accum_cnt_pub += 1
                 # Global blocked x scales pack 128-row atoms. The running
                 # group prefix is validated before this truncating divide.
@@ -1006,6 +1088,8 @@ def _a8w4_grouped_gemm_kernel(  # noqa: C901
                         accum_cnt_tile += 1
                         tile_idx = _read_cluster_tile(accum_cnt_tile, NUM_TILE_BUFFERS, cluster_tile_full_bars,
                                                       tile_id_smem)
+                    elif LOCALITY:
+                        tile_idx = _locality_next_tile(tile_idx, die0_tiles, total_tiles, NUM_SM // NUM_CTAS // 2)
                     else:
                         tile_idx += tile_stride
                 else:
@@ -1138,6 +1222,16 @@ def _prepare_scales_cached(x_scale, w_scale, *, gm, g, n, k, sf_layout):
     return x_scale_5d, w_scale_5d
 
 
+@functools.cache
+def _check_locality_ptxas(device: torch.device) -> None:
+    major, minor = torch.cuda.get_device_capability(device)
+    ptxas = get_ptxas(major * 10 + minor)
+    if ptx_get_version(ptxas.version) < 95:
+        raise ValueError(f"locality=True reads %locality_domain_id, which needs a PTX 9.5 ptxas (CUDA 13.5); "
+                         f"{ptxas.path} supports PTX {ptx_get_version(ptxas.version) / 10}. Point "
+                         "TRITON_PTXAS_PATH at a newer ptxas or pass locality=False.")
+
+
 def _host_descriptors(x, w_2d, x_scale_5d, w_scale_5d, out, config, g):
     """TMA descriptors for x, w, their blocked scales and C, with the block shapes of the
     operands they feed under ``config`` (SWAP_AB exchanges MMA operands A and B). Building them
@@ -1172,6 +1266,7 @@ def grouped_gemm_a8w4(
     out: torch.Tensor | None = None,
     num_sms: int | None = None,
     sf_layout: str = "natural",
+    locality: bool = False,
 ) -> torch.Tensor:
     """Launch the forward-only SM107 grouped GEMM: E4M3 ``x`` times packed-E2M1 ``w``.
 
@@ -1188,6 +1283,12 @@ def grouped_gemm_a8w4(
     ``clear_weight_scale_cache``. To capture a CUDA graph, run one eager call first
     so that the capture reuses the cached swizzle instead of re-running it on every
     replay.
+
+    ``locality=True`` states that groups ``[0, G // 2)`` of ``x``, ``w`` and ``out`` live on locality
+    domain 0 and the rest on domain 1 (Rubin's two dies): 2-CTA clusters then compute the tiles of
+    their own domain's groups first. With skewed routing the busier domain's excess tiles still go to
+    the other domain's clusters. It needs a PTX 9.5 ptxas for ``%locality_domain_id`` (``ValueError``
+    otherwise) and, except on the dynamic long-K path, an even cluster count; 1-CTA configs ignore it.
     """
     if x.ndim != 2 or w.ndim not in (2, 3) or split_sizes.ndim != 1:
         raise ValueError("expected rank-2 x, rank-2/rank-3 w, and rank-1 split_sizes")
@@ -1249,15 +1350,22 @@ def grouped_gemm_a8w4(
 
         config = _select_config(gm=gm, g=g, n=n, k=k, launch_sms=launch_sms)
         num_ctas = config["NUM_CTAS"]
+        locality = locality and num_ctas == 2 and g >= 2
+        if locality:
+            _check_locality_ptxas(device)
+            # Static locality gives each domain half of the clusters; dynamic claims cover every tile.
+            if not config["CLUSTER_DYNAMIC"] and launch_sms // 2 % 2:
+                raise ValueError("static locality scheduling needs an even number of clusters")
         # The full-domain B-scale descriptor views all groups as one blocked
         # tensor, which requires the per-group scale blocks to be contiguous.
         if w_scale_5d.stride(0) != w_scale_5d[0].numel():
             raise ValueError("w_scale blocks must be contiguous across groups")
 
-        if num_ctas == 1 or config["CLUSTER_DYNAMIC"]:
+        if num_ctas == 1 or config["CLUSTER_DYNAMIC"] or locality:
             # The explicit zero is captured and replayed with the kernel, so every
-            # CUDA graph replay starts dynamic dispatch from tile zero.
-            counter = torch.empty(1, dtype=torch.int32, device=device)
+            # CUDA graph replay starts dynamic dispatch from tile zero. With locality:
+            # [claim counter per domain, static slot counter per domain].
+            counter = torch.empty(4 if locality else 1, dtype=torch.int32, device=device)
             counter.zero_()
         else:
             # The static 2CTA specialization compiles out every counter access.
@@ -1293,6 +1401,7 @@ def grouped_gemm_a8w4(
             NUM_CTAS=num_ctas,
             SWAP_AB=config["SWAP_AB"],
             CLUSTER_DYNAMIC=config["CLUSTER_DYNAMIC"],
+            LOCALITY=locality,
             num_warps=_NUM_WARPS,
             num_stages=_NUM_STAGES,
             ctas_per_cga=(num_ctas, 1, 1) if num_ctas == 2 else None,
