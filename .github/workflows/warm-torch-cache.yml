@@ -1,0 +1,35 @@
+name: Warm torch download cache
+# Saves setup-test-env's uv download cache for the current torch nightly so GPU
+# test jobs restore it with read-only tokens. This workflow runs only trusted
+# main code, never a PR's commit or wheel, so it may hold `actions: write`.
+# PR-code jobs must stay read-only; see test_gpu_ci.py's
+# test_followups_never_run_pr_code_with_write_or_oidc_tokens.
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warm-torch-cache:
+    if: github.repository == 'facebookexperimental/triton'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write  # save the setup-test-env torch download cache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Warm torch cache
+        uses: ./.github/actions/setup-test-env
+        with:
+          backend: rocm
+          arch: gfx950
+          cache: 'true'
+          cache-save: 'true'
+          verify-gpu: 'false'
