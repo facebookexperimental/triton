@@ -22,8 +22,8 @@ from .fixtures import logical_weights, make_batch, mark_sliding_window_edges, pa
 from .kernels.muse_spark import layer
 from .kernels.plan import launch_tag
 from .peer import WORLD, PeerScratch, topology_issue
-from .reference import attention, attention_residual, cache_reference, ffn_half, ffn_tail, layer_reference
-from .reference import rank_gather, route_reference
+from .reference import attention, attention_residual, cache_reference, expert_reference, ffn_tail, layer_reference
+from .reference import pool_reference, rank_gather, route_reference
 from .runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
 
 
@@ -32,6 +32,16 @@ def fp8_distance(actual, expected):
     def ordered(bits):
         magnitude = (bits & 127).to(torch.int16)
         return torch.where(bits < 128, magnitude, -magnitude)
+
+    return (ordered(actual) - ordered(expected)).abs()
+
+
+def bf16_distance(actual, expected):
+    """Count representable BF16 steps, treating both signed zeros as zero."""
+    def ordered(tensor):
+        bits = tensor.view(torch.int16).int()
+        magnitude = bits & 0x7FFF
+        return torch.where(bits < 0, -magnitude, magnitude)
 
     return (ordered(actual) - ordered(expected)).abs()
 
@@ -89,6 +99,7 @@ def mailbox_snapshot(scratch, step, full, rows):
         "attention": attention,
         "z": read("z", 512, torch.bfloat16),
         "hp": read("hp", 1024, torch.float32),
+        "pooled": read("cg", 4096 // 2, torch.bfloat16),
         "ids": route[:, :8].long(),
         "weights": route[:, 8:].contiguous().view(torch.float32),
         "experts": experts.bfloat16().float(),
@@ -185,11 +196,21 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             if diagnostics["route_weights"].get("max_abs", float("inf")) > 1e-6 * weights.abs().amax().item():
                 failures.append("route weights exceeded the unrounded-router bound")
 
-            ffn_half(logical, residual, actual["ids"], actual["weights"], rank=rank, trace=expected)
-            lo = rank * 512
-            expected["experts"] = expected["experts"][..., lo:lo + 512].contiguous()
+            expected["pooled"] = pool_reference(logical, residual, rank=rank)
+            pooled_steps = bf16_distance(actual["pooled"], expected["pooled"])
+            max_steps = pooled_steps.amax().item()
+            diagnostics["pooled"] = {
+                "nonidentical": pooled_steps.count_nonzero().item(), "max_bf16_ulp": max_steps,
+            }
+            if not torch.isfinite(actual["pooled"]).all().item() or max_steps > 1:
+                failures.append("pooled exceeded 1 BF16 ULP or contained nonfinite values")
+
+            owned = slice(rank * 512, (rank + 1) * 512)
+            raw = expert_reference(logical, expected["pooled"], actual["ids"])[..., owned]
+            expected["experts"] = expert_reference(logical, actual["pooled"], actual["ids"])[..., owned].contiguous()
             diff = actual["experts"] - expected["experts"]
             diagnostics["experts"] = error_stats(actual["experts"], expected["experts"].bfloat16(), 512)
+            diagnostics["experts_unconditioned"] = error_stats(actual["experts"], raw.bfloat16(), 512)
             diagnostics["expert_sq_error_by_pick"] = diff.square().sum(dim=-1).tolist()
 
             experts = torch.cat(rank_gather(actual["experts"]), dim=-1)

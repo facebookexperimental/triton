@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from third_party.tlx.tutorials.amd_muse_spark_decode.benchmark import error_stats, fp8_distance, mailbox_snapshot
+from third_party.tlx.tutorials.amd_muse_spark_decode.benchmark import bf16_distance, error_stats, fp8_distance, mailbox_snapshot
 from third_party.tlx.tutorials.amd_muse_spark_decode.experts import interleave_gate_up, shuffle_gdot, swizzle_scales
 from third_party.tlx.tutorials.amd_muse_spark_decode.fixtures import make_batch, mark_sliding_window_edges
 from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.muse_spark import layer
@@ -72,6 +72,9 @@ def test_cache_reference_rotates_and_quantizes_once():
     actual = torch.tensor([0, 2, 129], dtype=torch.uint8)
     expected = torch.tensor([128, 0, 1], dtype=torch.uint8)
     assert fp8_distance(actual, expected).tolist() == [0, 2, 2]
+    actual_bf16 = torch.tensor([-32768, 0x2C01, -32767], dtype=torch.int16).view(torch.bfloat16)
+    expected_bf16 = torch.tensor([0, 0x2C00, 1], dtype=torch.int16).view(torch.bfloat16)
+    assert bf16_distance(actual_bf16, expected_bf16).tolist() == [0, 1, 2]
 
 
 def test_paged_batch_addresses():
@@ -126,6 +129,8 @@ def test_snapshot_reads_tagged_peer_parity():
     fill("pflag", torch.ones(32, dtype=torch.int32))
     fill("z", torch.ones(1024, dtype=torch.bfloat16).view(torch.int32))
     fill("hp", torch.ones(1024, dtype=torch.float32).view(torch.int32))
+    pooled = torch.arange(4096, dtype=torch.float32).bfloat16()[None]
+    fill("cg", pooled.flatten().view(torch.int32))
     fill("rr", torch.ones(WORLD * 8 * 512, dtype=torch.bfloat16).view(torch.int32))
     words = scratch.view(torch.float32)
     lse = words[2 * plan.offset("lse"):2 * plan.offset("lse") + 16 * 16].reshape(16, 16)
@@ -138,11 +143,12 @@ def test_snapshot_reads_tagged_peer_parity():
     torch.testing.assert_close(observed["attention"], torch.full((1, 16, 64), 3.0, dtype=torch.bfloat16))
     torch.testing.assert_close(observed["z"], torch.ones(1, 1024, dtype=torch.bfloat16))
     torch.testing.assert_close(observed["hp"], torch.ones(1, 1024))
+    torch.testing.assert_close(observed["pooled"], pooled, rtol=0, atol=0)
     torch.testing.assert_close(observed["experts"], torch.full((1, 8, 512), 8.0))
     torch.testing.assert_close(observed["ids"], torch.arange(8)[None, :])
 
     _, bad_tags = mailbox_snapshot(scratch, step + 1, False, 1)
-    assert set(bad_tags) == {"pflag", "route", "rr", "z", "hp"}
+    assert set(bad_tags) == {"pflag", "route", "rr", "z", "hp", "cg"}
 
 
 @pytest.mark.parametrize("full", (False, True))

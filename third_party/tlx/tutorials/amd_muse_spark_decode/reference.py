@@ -141,17 +141,25 @@ def expert_paths(weights, x, ids):
     return partial
 
 
-def ffn_half(weights, h1, ids, route_weights, *, rank, trace=None):
-    """Run the FFN from an independently supplied post-attention residual."""
+def pool_reference(weights, h1, *, rank):
     width = h1.shape[-1] // dist.get_world_size()
     owned = slice(rank * width, (rank + 1) * width)
     pre_moe = torch.cat(rank_gather((rms(h1, 1e-5)[:, owned] * weights["pre_gain"]).bfloat16()), dim=-1)
     pool_local = (pre_moe.float() @ weights["pool"].float().T).bfloat16()
-    pooled = torch.cat(rank_gather(pool_local), dim=-1).float()
-    x = mxfp4_roundtrip(rms(pooled, 1e-5) * weights["pre_exp_gain"])
-    experts = rank_sum(expert_paths(weights, x, ids)).bfloat16().float()
+    return torch.cat(rank_gather(pool_local), dim=-1)
+
+
+def expert_reference(weights, pooled, ids):
+    x = mxfp4_roundtrip(rms(pooled.float(), 1e-5) * weights["pre_exp_gain"])
+    return rank_sum(expert_paths(weights, x, ids)).bfloat16().float()
+
+
+def ffn_half(weights, h1, ids, route_weights, *, rank, trace=None):
+    """Run the FFN from an independently supplied post-attention residual."""
+    pooled = pool_reference(weights, h1, rank=rank)
+    experts = expert_reference(weights, pooled, ids)
     if trace is not None:
-        trace["experts"] = experts
+        trace.update(pooled=pooled, experts=experts)
     return ffn_tail(weights, h1, experts, route_weights)
 
 
