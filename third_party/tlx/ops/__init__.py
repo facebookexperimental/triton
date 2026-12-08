@@ -1657,7 +1657,7 @@ def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0,
     Before graph capture on gfx950, call ``workspace.prepare(layers, caches=..., max_pages=..., shapes=...)``
     outside capture on every rank. ``layers`` maps layer indices to prepared weights, ``caches`` maps the same
     indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and ``shapes``
-    gives the (rows, q_len) pairs to compile. This reserves aligned page-table staging and warms the
+    gives the decode widths to compile. This reserves aligned page-table staging and warms the
     actual KV specializations. Call the prepared layers in increasing index order on each rank. The last
     layer advances the shared mailbox generation. A wrong host-side order raises ``InvalidInput`` and a
     device wait that reaches its retry limit traps."""
@@ -1728,7 +1728,7 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
 
 
 def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
-                           v_cache, cos_sin, out=None, new_stream=None, q_len=1, keep_residual_cols=False):
+                           v_cache, cos_sin, out=None, new_stream=None, keep_residual_cols=False):
     """Run one Muse Spark Open decode layer with one persistent fused kernel launch per rank per call. Forward only.
 
     The gfx950 wrapper can also enqueue PyTorch operations for metadata staging and the mailbox generation.
@@ -1754,21 +1754,20 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     complete quickly): the caller polls ``workspace.error()`` (for example once per decode step) and, when it is
     non-zero, stops using the outputs and runs ``workspace.reset()`` on every rank; calls raise ``InvalidInput`` after
     ``error()`` returned non-zero, until ``reset()``.
-    On gfx950, the launch uses TP8 and supports decode at T in {1, 2, 4, 8, 16} and DFlash2 verify at
-    T in {8, 16} with ``q_len=8``. Lengths and page tables have one row per request, and lengths include the
-    entire query block. Cache locations have one entry per token. K/V caches are contiguous (slots, 2, 64).
+    On gfx950, the launch uses TP8 and supports T in {1, 2, 4, 8, 16} one-token requests. Lengths include the new
+    token. Lengths, page tables and cache locations each have one entry per request. K/V caches are contiguous
+    (slots, 2, 64).
     gfx950 derives positions from the lengths. Set ``keep_residual_cols=True`` on intermediate prepared
     layers to retain rank-local residual columns (T, 1024) in the workspace. This ignores ``new_stream``.
     The default returns whole residual rows. gfx950 accepts an explicit ``new_stream=stream`` for whole
-    rows because the launch stages the local input columns first. sm100 rejects retained columns and
-    multi-token queries.
+    rows because the launch stages the local input columns first. sm100 requires whole residual rows.
     """
     import torch
 
     if not isinstance(x, torch.Tensor) or x.dim() != 2:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a BF16 (T, H) x")
     fn, spec = _muse_decode_monokernel_impl(x.device)
-    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None), q_len=q_len)
+    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
     check_backward(spec, x, stream, out, new_stream)
     out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
     if not keep_residual_cols and new_stream is None:
@@ -1777,11 +1776,10 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
                 cos_sin=cos_sin)
     with torch.cuda.device(x.device):
         if spec.arch == "gfx950":
-            return fn(x, stream, out, new_stream, meta, weights, workspace, layer, q_len=q_len,
+            return fn(x, stream, out, new_stream, meta, weights, workspace, layer,
                       keep_residual_cols=keep_residual_cols)
-        if q_len != 1 or keep_residual_cols:
-            raise InvalidInput(
-                "tlx.ops.muse_decode_monokernel on sm100 expects single-token requests and whole residual rows")
+        if keep_residual_cols:
+            raise InvalidInput("tlx.ops.muse_decode_monokernel on sm100 expects whole residual rows")
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)
     return out, new_stream
 

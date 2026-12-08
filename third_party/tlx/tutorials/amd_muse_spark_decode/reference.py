@@ -103,7 +103,7 @@ def attention(weights, a, lengths, slots, page_table, k_cache, v_cache, *, full,
         queries.append(q_heads.bfloat16().float().reshape(2, 8, 64))
         keys.append(k_heads.bfloat16().float().clamp(-448, 448).to(k_cache.dtype).view(torch.uint8))
         values.append(v[row].reshape(2, 64).clamp(-448, 448).to(v_cache.dtype).view(torch.uint8))
-    # Write the step's keys first: a verify row also attends to the earlier rows of its request.
+    # Include each request's new key and value in the reference attention.
     slots = slots.long()
     k_cache.view(torch.uint8)[slots] = torch.stack(keys)
     v_cache.view(torch.uint8)[slots] = torch.stack(values)

@@ -90,7 +90,7 @@ class Workspace(_runner.Runner):
         if len(kv) != 1:
             raise InvalidInput("all layers in a Muse decode workspace must use the same KV format")
         shapes = sorted(set(shapes))
-        if not shapes or any(not supports(*shape) for shape in shapes):
+        if not shapes or any(rows not in _runner.WIDTHS for rows in shapes):
             raise InvalidInput(f"unsupported gfx950 Muse decode shapes {shapes}")
         for idx, weights in layers.items():
             if (not isinstance(idx, int) or not 0 <= idx < _runner.LAYER_SLOTS - 1 or not isinstance(weights, _Weights)
@@ -105,25 +105,21 @@ class Workspace(_runner.Runner):
             self.add_layer(idx, weights.packed, full=weights.full)
         self._op_weights = dict(layers)
         self._layer_order = tuple(sorted(layers))
-        for rows, q_len in shapes:
-            self.precompile(rows, q_len)
+        for rows in shapes:
+            self.precompile(rows)
         self.bind(caches=caches, max_pages=max_pages)
         # A first launch must not wait on a rank that is still compiling.
         dist.barrier(group=self.cpu_group)
 
 
-def supports(rows, q_len):
-    return (q_len == 1 and rows in _runner.WIDTHS) or (q_len == 8 and rows in (8, 16))
-
-
-def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len, keep_residual_cols):
+def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols):
     if not isinstance(workspace, Workspace) or workspace.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 workspace on x's device")
     if not isinstance(weights, _Weights) or weights.packed.qkvg.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects gfx950 weights on x's device")
     rows, _ = x.shape
-    if not supports(rows, q_len):
-        raise InvalidInput(f"unsupported gfx950 Muse decode shape {(rows, q_len)}")
+    if rows not in _runner.WIDTHS:
+        raise InvalidInput(f"unsupported gfx950 Muse decode width {rows}")
     if not isinstance(layer, int) or not 0 <= layer < _runner.LAYER_SLOTS - 1:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 layer index in [0, 62]")
 
@@ -145,7 +141,6 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len
                 and (not aligned or t.data_ptr() % 16 == 0))
 
     lengths, slots, pages = (meta[k] for k in ("seq", "loc", "pt"))
-    requests = rows // q_len
     if (not check(x, torch.bfloat16,
                   (rows, HIDDEN)) or not any(check(stream, torch.float32, (rows, n)) for n in (HIDDEN, OWNED))
             or not check(out, torch.bfloat16,
@@ -155,7 +150,7 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len
             or not any(check(slots, dtype, (None, ), aligned=False) for dtype in (torch.int32, torch.int64))
             or not check(pages, torch.int32,
                          (None, None), contiguous=False) or not check(meta["cos_sin"], torch.float32, (None, 64))
-            or len(lengths) < requests or len(slots) < rows or len(pages) < requests):
+            or len(lengths) < rows or len(slots) < rows or len(pages) < rows):
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects request lengths and page tables, and per-row slots")
     kv = workspace._select_kv(meta["k_cache"], meta["v_cache"])
     if order and kv != workspace.kv:
@@ -170,12 +165,12 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len
             raise InvalidInput("the gfx950 Muse decode weights differ from the prepared layer")
         workspace.add_layer(layer, weights.packed, full=weights.full)
         workspace._op_weights[layer] = weights
-    if rows // q_len > 1 and pages.stride(0) % 16:
+    if rows > 1 and pages.stride(0) % 16:
         if workspace._tables is None or workspace._tables.shape[-1] < pages.shape[1]:
             raise InvalidInput("prepare the Muse decode workspace with enough pages for the page table")
     residual, activation = workspace.launch(layer, stream, x, seq_lens=lengths, k_cache=meta["k_cache"],
                                             v_cache=meta["v_cache"], page_table=pages, write_slots=slots, rows=rows,
-                                            q_len=q_len, whole_rows=whole_rows, out=new_stream, attn_out=out,
+                                            whole_rows=whole_rows, out=new_stream, attn_out=out,
                                             cos_sin=meta["cos_sin"])
     if finish_step:
         workspace.end_step()

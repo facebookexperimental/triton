@@ -11,7 +11,6 @@ import math
 import os
 import statistics
 import time
-from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
@@ -23,14 +22,13 @@ from triton.tlx.ops import muse_decode_monokernel, muse_decode_monokernel_worksp
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950 import _Weights
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.packing import LayerWeights
 
-from .fixtures import logical_weights, make_batch, make_verify_batch, mark_sliding_window_edges
+from .fixtures import logical_weights, make_batch, mark_sliding_window_edges
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.plan import launch_tag
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.peer import WORLD, topology_issue
 from .reference import attention, attention_residual, cache_reference, expert_reference, ffn_tail, layer_reference
 from .reference import moe_input_reference, pool_accumulation_reference, pool_reference, rank_gather, route_reference
 from .runtime import WINDOW
-from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950._runner import MAX_Q_LEN as VERIFY_ROWS
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950._runner import WIDTHS
 
 
@@ -68,9 +66,9 @@ def compare_cache(actual, expected, previous, slots, exact):
     assert distance.amax().item() <= bound, f"{(distance > bound).sum().item()} bytes exceeded {bound} FP8 ULP"
 
 
-def mailbox_snapshot(scratch, step, full, rows, chain=1):
-    multi = layer.served_multi_req(full, rows, chain)
-    plan = layer.layer_plan(full, rows, chain, True, False, False, multi)
+def mailbox_snapshot(scratch, step, full, rows):
+    multi = layer.served_multi_req(full, rows)
+    plan = layer.layer_plan(full, rows, True, False, False, multi)
     tag = launch_tag(step.item(), 1)
     bad_tags = []
 
@@ -96,9 +94,7 @@ def mailbox_snapshot(scratch, step, full, rows, chain=1):
         return words.contiguous().view(dtype)
 
     splits = layer.attn_splits(full, rows, multi)
-    request_flags = pairs("pflag", 2 * splits)[::chain]
-    # Each attention task publishes its flag on the first row of the request.
-    flags = request_flags.repeat_interleave(chain, dim=0).reshape(rows, 2, splits).transpose(1, 2)
+    flags = pairs("pflag", 2 * splits).reshape(rows, 2, splits).transpose(1, 2)
     live = (((flags >> 32) & 0xFFFFFFFF) == tag).repeat_interleave(8, dim=-1)
     if not live.any(dim=1).all().item():
         bad_tags.append("pflag")
@@ -154,12 +150,12 @@ def error_stats(actual, expected, group_width):
     }
 
 
-def prepare_case(workspace, packed, batch, *, q_len):
+def prepare_case(workspace, packed, batch):
     workspace.prepare({1: packed}, caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1],
-                      shapes=((len(batch.lengths), q_len), ))
+                      shapes=(len(batch.lengths), ))
 
 
-def launch(workspace, packed, batch, h_out, a_out, *, q_len=1, cos_sin):
+def launch(workspace, packed, batch, h_out, a_out, *, cos_sin):
     """One public op launch and its automatic mailbox generation advance."""
     muse_decode_monokernel(
         batch.a,
@@ -168,31 +164,29 @@ def launch(workspace, packed, batch, h_out, a_out, *, q_len=1, cos_sin):
         workspace,
         1,
         positions=None,
-        seq_lens=batch.seq_len[q_len - 1::q_len].contiguous(),
+        seq_lens=batch.seq_len,
         k_cache=batch.k_cache,
         v_cache=batch.v_cache,
-        page_table=batch.page_table[::q_len],
+        page_table=batch.page_table,
         cache_loc=batch.slots,
-        q_len=q_len,
         cos_sin=cos_sin,
         out=a_out,
         new_stream=h_out,
     )
 
 
-def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False, replay=True, diagnostics_dir=None,
-               q_len=1):
+def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False, replay=True, diagnostics_dir=None):
     h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
     before_k, before_v = (t.view(torch.uint8).clone() for t in (batch.k_cache, batch.v_cache))
     slots = batch.slots.long()
     width = len(batch.lengths)
     kind = "full" if full else "sliding"
-    cell = "tie" if exact else f"d{width}-{kind}" if q_len == 1 else f"v{width // q_len}x{q_len}-{kind}"
+    cell = "tie" if exact else f"d{width}-{kind}"
     cell_cosines = []
-    prepare_case(runner, packed, batch, q_len=q_len)
+    prepare_case(runner, packed, batch)
 
     def call():
-        launch(runner, packed, batch, h_out, a_out, q_len=q_len, cos_sin=logical["cos_sin"])
+        launch(runner, packed, batch, h_out, a_out, cos_sin=logical["cos_sin"])
 
     def compare_close(label, check, failures):
         try:
@@ -221,7 +215,7 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
             full=full,
             trace=trace,
         )
-        actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step - 1, full, width, q_len)
+        actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step - 1, full, width)
         failures = []
         if triton_launches is not None and triton_launches != [layer.tlx_muse_spark_layer_gfx950.__name__]:
             failures.append(f"expected exactly one fused layer launch, saw {triton_launches}")
@@ -450,16 +444,6 @@ def run_correctness(runner, device, rank, group, logical, args):
                 mark_sliding_window_edges(batch)
             passes.append(
                 check_case(runner, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir))
-        for requests in args.verify_requests:
-            # DFlash2 verify: rows of one request attend causally to the request's earlier draft rows.
-            batch = make_verify_batch(device, rank, (2055, 24)[:requests], VERIFY_ROWS, args.seed)
-            if not full:
-                # The first row's window edges: its stale key is outside every row's window.
-                mark_sliding_window_edges(
-                    replace(batch, lengths=batch.lengths[::VERIFY_ROWS], page_table=batch.page_table[::VERIFY_ROWS]))
-            passes.append(
-                check_case(runner, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir,
-                           q_len=VERIFY_ROWS))
     # Equal router logits exercise the lowest-ID rule and deterministic cache rounding.
     zero = dict(logical, qkvg=torch.zeros_like(logical["qkvg"]), router=torch.zeros_like(logical["router"]),
                 router_bias=torch.zeros_like(logical["router_bias"]))
@@ -508,7 +492,7 @@ def run_benchmarks(runner, device, rank, group, logical, args):
 
                 cell = f"d{width} {'full' if full else 'sliding'} ctx={context}"
                 warm_start = time.monotonic()
-                prepare_case(runner, packed, batch, q_len=1)
+                prepare_case(runner, packed, batch)
                 advance(runner, group)
                 fused()
                 torch.cuda.synchronize()
@@ -551,8 +535,6 @@ def args_for_cli():
                         help="interleaved rounds with two samples per implementation")
     parser.add_argument("--samples-csv", type=Path, help="write the max-rank timings for each sample")
     parser.add_argument("--seed", type=int, default=67)
-    parser.add_argument("--verify-requests", type=int, choices=(1, 2), nargs="*", default=(1, 2),
-                        help="correctness: DFlash2 verify cells of 8 rows a request (none to skip)")
     parser.add_argument("--diagnostics-dir", type=Path, help="save per-cell correctness tensors")
     args = parser.parse_args()
     if min(args.contexts) < 1 or args.warmup < 1 or args.samples < 1:

@@ -6,32 +6,19 @@ import pytest
 import torch
 
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner as serving
-from third_party.tlx.tutorials.amd_muse_spark_decode.fixtures import make_verify_batch
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles
-from third_party.tlx.tutorials.amd_muse_spark_decode.reference import attention
 
 HIDDEN, OWNED, POOLED, EXPERTS = 8192, 1024, 4096, 256
 
 
-def test_admission():
-    assert [serving.max_requests(q) for q in (1, 2, 8, 9)] == [16, 2, 2, 0]
-    assert all(serving.supports(rows, 1) for rows in range(1, 17))
-    assert not serving.supports(17, 1)
-    assert serving.supports(8, 8) and serving.supports(16, 8)
-    assert not serving.supports(24, 8) and not serving.supports(12, 8)
-
-
 def test_row_lengths_and_slots():
     seq_lens = torch.tensor([5, 9, 3], dtype=torch.int32)
-    decode = serving.row_lengths(seq_lens, 2, 1)
+    decode = serving.row_lengths(seq_lens, 2)
     assert decode.tolist() == [5, 9] and decode.data_ptr() == seq_lens.data_ptr()
     sliced = torch.arange(8, dtype=torch.int32)[7:]
     assert sliced.storage_offset() * sliced.element_size() == 28
-    aligned = serving.row_lengths(sliced, 1, 1)
+    aligned = serving.row_lengths(sliced, 1)
     assert aligned.tolist() == [7] and aligned.data_ptr() % 16 == 0
-    verify = serving.row_lengths(torch.tensor([20, 9]), 16, 8)
-    assert verify.dtype == torch.int32
-    assert verify.tolist() == list(range(13, 21)) + list(range(2, 10))
     loc = torch.tensor([7, 3, 0, 99], dtype=torch.int64)
     swa = torch.arange(100, dtype=torch.int64) * 10
     assert serving.map_slots(loc, 3).tolist() == [7, 3, 0]
@@ -159,43 +146,10 @@ def test_runner_residual_hand_off(runner):
     # Layer 3 is the last: whole rows into the caller's stream.
     out, _ = runner.launch(3, h2, a2, out=stream, **common)
     assert runner.calls[-1]["whole_rows"] and out is stream
+    assert runner.variants(16) == {(full, 16, whole) for full in (False, True) for whole in (False, True)}
+    assert not runner.variants(17)
     with pytest.raises(ValueError):
         runner.launch(1, stream, a, **{**common, "rows": 17})
-
-
-def test_runner_verify_rows(runner):
-    rows, q = 16, 8
-    cache = torch.zeros(1, 2, 64, dtype=serving.FP8)
-    runner.launch(2, torch.zeros(rows, HIDDEN), torch.zeros(rows, HIDDEN,
-                                                            dtype=torch.bfloat16), seq_lens=torch.tensor([40, 9]),
-                  k_cache=cache, v_cache=cache, page_table=torch.zeros(2, 16, dtype=torch.int32),
-                  write_slots=torch.arange(rows), rows=rows, q_len=q, whole_rows=True)
-    call = runner.calls[-1]
-    assert call["q_len"] == q and call["full"]
-    assert call["seq_len"].tolist() == list(range(33, 41)) + list(range(2, 10))
-    assert runner.variants(16, 8) == {(f, 16, 8, w) for f in (False, True) for w in (False, True)}
-    assert runner.variants(24, 8) == set()
-
-
-def test_verify_reference_is_causal():
-    """A verify row attends to its request's earlier draft rows and to no later one."""
-    batch = make_verify_batch(torch.device("cpu"), 0, (40, ), 8, 5)
-    assert torch.equal(batch.page_table[0], batch.page_table[7])
-    assert batch.lengths == tuple(range(33, 41)) and batch.slots.unique().numel() == 8
-    g = torch.Generator().manual_seed(1)
-    weights = {"qkvg": (torch.randn(2304, HIDDEN, generator=g) / 90).bfloat16()}
-
-    def run(rows, k, v):
-        return attention(weights, batch.a[rows], batch.lengths[rows], batch.slots[rows], batch.page_table[rows], k, v,
-                         full=True, window=2047)
-
-    together = run(slice(0, 8), batch.k_cache.clone(), batch.v_cache.clone())
-    k, v = batch.k_cache.clone(), batch.v_cache.clone()
-    run(slice(0, 7), k, v)  # the earlier rows write their keys first
-    torch.testing.assert_close(together[7], run(slice(7, 8), k, v)[0])
-    # Without the earlier draft rows' keys the last row's attention differs.
-    alone = run(slice(7, 8), batch.k_cache.clone(), batch.v_cache.clone())[0]
-    assert (together[7].float() - alone.float()).abs().amax() > 1e-2
 
 
 def test_public_muse_catalog():
@@ -212,9 +166,9 @@ def test_public_muse_catalog():
     fn, gfx950 = impl_for("muse_decode_monokernel", "gfx950")
     assert gfx950.op == "muse_decode_monokernel"
     assert fn.__module__.endswith(".gfx950")
-    check_inputs(gfx950, dtype=torch.bfloat16, T=16, H=8192, world=8, q_len=8)
+    check_inputs(gfx950, dtype=torch.bfloat16, T=16, H=8192, world=8)
     with pytest.raises(ops.InvalidInput):
-        check_inputs(gfx950, dtype=torch.bfloat16, T=4, H=8192, world=8, q_len=8)
+        check_inputs(gfx950, dtype=torch.bfloat16, T=3, H=8192, world=8)
     fn, sm100 = impl_for("muse_decode_monokernel", "sm100")
     assert fn.__module__.endswith(".sm100")
     check_inputs(sm100, dtype=torch.bfloat16, T=8, H=8192, world=4)

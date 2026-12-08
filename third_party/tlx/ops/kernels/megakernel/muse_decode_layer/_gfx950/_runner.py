@@ -15,9 +15,6 @@ logger = logging.getLogger(__name__)
 
 WIDTHS = (1, 2, 4, 8, 16)  # the rows a served step pads to; any rows up to MAX_ROWS also launch
 MAX_ROWS = 16
-MAX_REQUESTS = 16  # one-token decode requests a launch takes
-MAX_VERIFY_REQUESTS = 2  # DFlash2 verify requests a launch takes
-MAX_Q_LEN = 8  # rows a verify request (DFlash2's draft block)
 PAGE_SIZE = 16
 WINDOW = 2047  # keys a sliding-window layer attends to, its own included (SGLang's sliding_window - 1)
 LAYER_SLOTS = 64  # the mailbox tag of a launch is step * LAYER_SLOTS + layer + 1
@@ -34,18 +31,6 @@ RETRY_S = 0.12e-6  # a mailbox poll's retry takes at least this long on MI350X
 DEFAULT_RETRIES = 1 << 26  # about 8 s
 
 
-def max_requests(q_len: int) -> int:
-    """Requests a launch takes: ``MAX_REQUESTS`` one-token requests, or verify requests of ``q_len`` rows."""
-    if q_len == 1:
-        return MAX_REQUESTS
-    return min(MAX_VERIFY_REQUESTS, MAX_ROWS // q_len) if q_len <= MAX_Q_LEN else 0
-
-
-def supports(rows: int, q_len: int) -> bool:
-    """Whether one launch takes ``rows`` rows of requests of ``q_len`` rows each."""
-    return 1 <= q_len and 1 <= rows <= MAX_ROWS and rows % q_len == 0 and rows // q_len <= max_requests(q_len)
-
-
 def kv_format(dtype, page_size: int) -> tuple[torch.dtype, int]:
     """Validate a KV cache format ``(dtype, tokens per page)``."""
     if (dtype, int(page_size)) not in KV_FORMATS:
@@ -60,16 +45,10 @@ def retries_for(seconds) -> int:
     return max(1, min(DEFAULT_RETRIES, int(seconds / RETRY_S)))
 
 
-def row_lengths(seq_lens: torch.Tensor, rows: int, q_len: int) -> torch.Tensor:
-    """Each row's key count, its own key included (int32 ``[rows]``). ``seq_lens`` counts each request's keys
-    including all ``q_len`` rows of this step; row ``j`` of a request has ``seq_len - q_len + 1 + j`` keys.
-    Device ops only (graph safe); a view for one-token requests in int32."""
-    lens = seq_lens[:rows // q_len]
-    if q_len == 1:
-        lens = lens.to(torch.int32)
-        return lens.clone() if lens.data_ptr() % 16 else lens
-    steps = torch.arange(1 - q_len, 1, dtype=lens.dtype, device=lens.device)
-    return (lens[:, None] + steps[None, :]).reshape(-1).to(torch.int32)
+def row_lengths(seq_lens: torch.Tensor, rows: int) -> torch.Tensor:
+    """Each row's key count, its own key included, as a 16-byte-aligned int32 vector."""
+    lens = seq_lens[:rows].to(torch.int32)
+    return lens.clone() if lens.data_ptr() % 16 else lens
 
 
 def map_slots(slots: torch.Tensor, rows: int, index_map: torch.Tensor | None = None) -> torch.Tensor:
@@ -150,8 +129,8 @@ def _kernels():
 
 
 def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights, *, rank: int, full: bool, rows: int,
-                q_len: int, whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int,
-                k_cache, v_cache, kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False):
+                whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
+                kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False):
     """One layer launch on the current stream: the operands as the kernel reads them (``Runner.launch`` derives
     them from per-request inputs). ``h`` is this rank's FP32 ``[rows, 1024]`` residual columns, ``a`` the BF16
     ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32)."""
@@ -160,7 +139,7 @@ def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights,
                                             table_stride=table_stride, k_cache=k_cache, v_cache=v_cache, h_out=h_out,
                                             a_out=a_out)
     return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, None, None, None,
-                              rank=rank, full=full, rows=rows, chain=q_len, whole_rows=whole_rows, bf16_experts=False,
+                              rank=rank, full=full, rows=rows, whole_rows=whole_rows, bf16_experts=False,
                               compile_only=compile_only, kv_page=kv_page, window=window)
 
 
@@ -168,11 +147,9 @@ def scratch_pairs(max_rows: int = MAX_ROWS) -> int:
     """Int64 mailbox entries for every launch of up to ``max_rows`` rows (both kinds of layer)."""
     layer, _ = _kernels()
     return max(
-        layer.layer_plan(full, rows, q, True, False, False, layer.served_multi_req(full, rows, q)).scratch_pairs
+        layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
-        for rows in range(1, max_rows + 1)
-        for q in range(1, rows + 1)
-        if supports(rows, q))
+        for rows in range(1, max_rows + 1))
 
 
 def _capturing() -> bool:
@@ -220,7 +197,7 @@ class Runner:
         # Residual hand-off by layer parity: a launch's outputs never alias its inputs.
         self._own = torch.zeros(2, MAX_ROWS, OWNED, dtype=torch.float32, device=self.device)
         self._attn = torch.zeros(2, MAX_ROWS, HIDDEN, dtype=torch.bfloat16, device=self.device)
-        self._tables = None  # [2, MAX_REQUESTS, pages]: several requests' tables at a fixed row stride
+        self._tables = None  # [2, MAX_ROWS, pages]: several requests' tables at a fixed row stride
         self._memo: dict = {}  # this step's derived inputs, made at their first launch
         self._compiled: set = set()
         self._caches: dict = {}
@@ -246,15 +223,15 @@ class Runner:
         entry.weights = dataclasses.replace(entry.weights, experts=tuple(experts))
 
     # ------------------------------------------------------------------ compiles
-    def variants(self, rows: int, q_len: int = 1) -> set:
-        """Launch variants a step of ``rows`` rows can run: ``(full, rows, q_len, whole rows)``."""
-        if not supports(rows, q_len):
+    def variants(self, rows: int) -> set:
+        """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``."""
+        if not 1 <= rows <= MAX_ROWS:
             return set()
         kinds = {entry.full for entry in self.layers.values()}
-        return {(full, rows, q_len, whole) for full in kinds for whole in (True, False)}
+        return {(full, rows, whole) for full in kinds for whole in (True, False)}
 
     def _compile(self, key: tuple, layer_idx: int | None = None, bound: bool = False) -> None:
-        full, rows, q_len, whole = key
+        full, rows, whole = key
         if layer_idx is None:
             layer_idx = next(i for i, e in sorted(self.layers.items()) if e.full == full)
         w, dev = self.layers[layer_idx].weights, self.device
@@ -268,17 +245,17 @@ class Runner:
         k_cache, v_cache = self._caches.get(layer_idx) if bound and layer_idx in self._caches else (stand_in(
             self.kv[0]), stand_in(self.kv[0]))
         launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, dataclasses.replace(w, experts=experts),
-                    rank=self.rank, full=full, rows=rows, q_len=q_len, whole_rows=whole, h=stand_in(torch.float32),
+                    rank=self.rank, full=full, rows=rows, whole_rows=whole, h=stand_in(torch.float32),
                     a=stand_in(torch.bfloat16), h_out=stand_in(torch.float32), a_out=stand_in(torch.bfloat16),
                     seq_len=stand_in(torch.int32), slots=stand_in(torch.int32), page_table=stand_in(torch.int32),
                     table_stride=TABLE_STRIDE, k_cache=k_cache, v_cache=v_cache, kv_page=self.kv[1], window=self.window,
                     compile_only=True)
 
-    def precompile(self, rows: int, q_len: int = 1) -> None:
+    def precompile(self, rows: int) -> None:
         """Compile every launch variant of a width. Startup only, before the ranks' first launch."""
         if _capturing():
             raise RuntimeError("Runner.precompile inside a graph capture")
-        for key in sorted(self.variants(rows, q_len) - self._compiled):
+        for key in sorted(self.variants(rows) - self._compiled):
             self._compile(key)
             self._compiled.add(key)
 
@@ -299,7 +276,7 @@ class Runner:
             raise RuntimeError("Runner.bind inside a graph capture")
         if max_pages is not None:
             pages = -(-int(max_pages) // 16) * 16
-            self._tables = torch.zeros(2, MAX_REQUESTS, pages, dtype=torch.int32, device=self.device)
+            self._tables = torch.zeros(2, MAX_ROWS, pages, dtype=torch.int32, device=self.device)
         self._caches = dict(caches or {})
         before = self.jit_entries()
         for key in sorted(self._compiled):
@@ -344,16 +321,16 @@ class Runner:
 
     def launch(self, layer_idx: int, residual: torch.Tensor, attn_input: torch.Tensor, *, seq_lens: torch.Tensor,
                k_cache: torch.Tensor, v_cache: torch.Tensor, page_table: torch.Tensor, write_slots: torch.Tensor,
-               rows: int, q_len: int = 1, positions: torch.Tensor | None = None, whole_rows: bool | None = None,
+               rows: int, positions: torch.Tensor | None = None, whole_rows: bool | None = None,
                out: torch.Tensor | None = None, cos_sin: torch.Tensor | None = None,
                attn_out: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run layer ``layer_idx`` on ``rows`` rows (``q_len`` rows a request) on the current stream.
+        """Run layer ``layer_idx`` on ``rows`` one-token requests on the current stream.
 
         Args:
             residual: FP32 ``[rows, 8192]`` whole rows, or ``[rows, 1024]`` this rank's columns as a previous
                 launch with ``whole_rows=False`` returned them.
             attn_input: BF16 ``[rows, 8192]``, this layer's normalized attention input.
-            seq_lens: each request's key count including this step's rows (int32 or int64 ``[requests]``).
+            seq_lens: each request's key count including the new token (int32 or int64 ``[requests]``).
             k_cache, v_cache: the layer's caches ``[slots, 2, 64]`` in ``kv``'s format.
             page_table: int32 ``[requests, pages]`` page ids of the layer's cache, by absolute position.
             write_slots: this step's rows' cache slots (``[rows]``, see ``map_slots``).
@@ -369,9 +346,8 @@ class Runner:
         del positions
         if layer_idx not in self.layers:
             raise KeyError(f"layer {layer_idx} is not registered")
-        if not supports(rows, q_len):
-            raise ValueError(f"{rows} rows of {q_len}: a launch takes {MAX_ROWS} rows, "
-                             f"{MAX_REQUESTS} one-token or {MAX_VERIFY_REQUESTS} verify requests of {MAX_Q_LEN}")
+        if not 1 <= rows <= MAX_ROWS:
+            raise ValueError(f"{rows} rows: a launch takes 1 to {MAX_ROWS} one-token requests")
         entry = self.layers[layer_idx]
         if entry.weights.experts is None:
             raise RuntimeError(f"layer {layer_idx} has no expert slices (Runner.set_experts)")
@@ -393,17 +369,16 @@ class Runner:
         a_out = self._attn[parity, :rows] if attn_out is None else attn_out
         if h_out.data_ptr() == h.data_ptr() or a_out.data_ptr() == attn_input.data_ptr():
             raise RuntimeError(f"layer {layer_idx}: outputs alias inputs (launch consecutive layers between hand-offs)")
-        requests = rows // q_len
-        seq_len = self._memoized(("lens", seq_lens.data_ptr(), rows, q_len), lambda: row_lengths(seq_lens, rows, q_len))
+        seq_len = self._memoized(("lens", seq_lens.data_ptr(), rows), lambda: row_lengths(seq_lens, rows))
         slots = self._memoized(("slots", write_slots.data_ptr(), rows), lambda: map_slots(write_slots, rows))
-        table, stride = self._table(page_table, requests)
+        table, stride = self._table(page_table, rows)
         weights = entry.weights
         if cos_sin is not None and cos_sin is not weights.cos_sin:
             weights = dataclasses.replace(weights, cos_sin=cos_sin)
         launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, weights, rank=self.rank, full=entry.full,
-                    rows=rows, q_len=q_len, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out,
-                    seq_len=seq_len, slots=slots, page_table=table, table_stride=stride, k_cache=k_cache,
-                    v_cache=v_cache, kv_page=self.kv[1], window=self.window)
+                    rows=rows, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out, seq_len=seq_len,
+                    slots=slots, page_table=table, table_stride=stride, k_cache=k_cache, v_cache=v_cache,
+                    kv_page=self.kv[1], window=self.window)
         return h_out, a_out
 
     def end_step(self) -> None:

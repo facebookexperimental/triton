@@ -25,12 +25,6 @@ def rows(plan):
 
 
 @triton.constexpr_function
-def chain(plan):
-    """Consecutive rows that are one request's tokens (``Plan.chain``)."""
-    return plan.plan.chain
-
-
-@triton.constexpr_function
 def row_pairs(plan):
     """Mailbox pairs between two rows' copies of a region."""
     return plan.plan.row_pairs
@@ -106,11 +100,9 @@ def stage_rounds(plan: tl.constexpr, name: tl.constexpr):
 
 
 @triton.jit
-def row_task(plan: tl.constexpr, task, PER_ROW: tl.constexpr):
-    """``(row, task, tok)`` of task ``task`` of a stage that runs ``PER_ROW`` tasks per row: the row, the task within
-    it, and the row's token index in its request."""
-    row = task // PER_ROW
-    return row, task % PER_ROW, row % chain(plan)
+def row_task(task, PER_ROW: tl.constexpr):
+    """The row and task within it for a stage that runs ``PER_ROW`` tasks per row."""
+    return task // PER_ROW, task % PER_ROW
 
 
 @triton.constexpr_function

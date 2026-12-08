@@ -109,7 +109,7 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     Args:
         pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, owned columns.
     """
-    row, task, _ = schedule.row_task(mb.plan, task, COMB_TASKS)
+    row, task = schedule.row_task(task, COMB_TASKS)
     mb = mb.row(row)
     nw: tl.constexpr = tlx.num_warps()
     L3: tl.constexpr = _comb_layout(nw)
@@ -358,7 +358,7 @@ def out_stage(
             tap_row + tap_col``.
         PUBLISH: Also publish the words in ``anx`` and raise ``anxf`` (the fused next-layer QKV projection).
     """
-    row, task, _ = schedule.row_task(mb.plan, task, PER_ROW)
+    row, task = schedule.row_task(task, PER_ROW)
     mb = mb.row(row)
     a_out = a_out + row * HIDDEN
     LANES: tl.constexpr = blocked([1], [64], [tlx.num_warps()], [0])

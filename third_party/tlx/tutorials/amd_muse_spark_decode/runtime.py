@@ -11,8 +11,8 @@ WINDOW = serving.WINDOW  # The published Muse Spark Open runner includes the cur
 def scratch_pairs(rows, full):
     if rows not in WIDTHS:
         raise ValueError(f"Expected plain-decode width in {WIDTHS}, got {rows}")
-    multi = layer.served_multi_req(full, rows, 1)
-    return layer.layer_plan(full, rows, 1, True, False, False, multi).scratch_pairs
+    multi = layer.served_multi_req(full, rows)
+    return layer.layer_plan(full, rows, True, False, False, multi).scratch_pairs
 
 
 def launch_decode(peer, step, parity_slot, weights, batch, h_out, a_out, *, rank, full, compile_only=False):
@@ -34,7 +34,6 @@ def launch_decode(peer, step, parity_slot, weights, batch, h_out, a_out, *, rank
         rank=rank,
         full=full,
         rows=rows,
-        q_len=1,
         whole_rows=True,
         h=batch.h_owned,
         a=batch.a,

@@ -35,9 +35,6 @@ class Mode:
     def is_decode(self):
         return self.name == "decode"
 
-    def is_target_verify(self):
-        return self.name == "verify"
-
 
 def fake_layer(i, n, tensors, window):
     norm = SimpleNamespace
@@ -117,17 +114,16 @@ def test_adapter_cache_reasons():
     assert adapter.cache_reasons(backend, pool, layers, [1], 2047) == []
     assert adapter.cache_reasons(backend, pool, layers, [0], 1023)
     parallel = SimpleNamespace(tp_size=8, attn_tp_size=8, moe_ep_size=8)
-    assert adapter.config_reasons(parallel, "fp8_e4m3", 16, 8) == []
-    assert adapter.config_reasons(parallel, "auto", 16, 1)
-    assert adapter.config_reasons(SimpleNamespace(tp_size=8, attn_tp_size=8, moe_ep_size=1), "fp8_e4m3", 16, 1)
-    assert adapter.config_reasons(parallel, "fp8_e4m3", 16, 4)
+    assert adapter.config_reasons(parallel, "fp8_e4m3", 16) == []
+    assert adapter.config_reasons(parallel, "auto", 16)
+    assert adapter.config_reasons(SimpleNamespace(tp_size=8, attn_tp_size=8, moe_ep_size=1), "fp8_e4m3", 16)
 
 
-def bound_adapter(q_len=8):
+def bound_adapter():
     mono = object.__new__(adapter.TlxMonokernel)
     backend, pool = fake_backend()
-    mono.api, mono.q_len, mono.layers = serving, q_len, frozenset({1, 2})
-    mono.shapes = {(r, 1) for r in adapter.WIDTHS} | {(8, 8), (16, 8)}
+    mono.layers = frozenset({1, 2})
+    mono.shapes = adapter.WIDTHS
     mono.bound, mono.disabled, mono._ops, mono._owned = True, None, None, None
     mono.backend, mono.swa_map = backend, pool.full_to_swa_index_mapping
     k = torch.zeros(64, 2, 64, dtype=serving.FP8)
@@ -149,10 +145,10 @@ def test_adapter_step_shape(monkeypatch):
     mono = bound_adapter()
     monkeypatch.setattr(adapter, "current_backend", lambda: mono.backend)
     batch = SimpleNamespace(forward_mode=Mode("decode"))
-    assert [mono.step_shape(batch, r) for r in (1, 3, 4, 16, 17)] == [(1, 1), None, (4, 1), (16, 1), None]
+    assert [mono.step_shape(batch, r) for r in (1, 3, 4, 16, 17)] == [1, None, 4, 16, None]
     assert mono.step_shape(SimpleNamespace(forward_mode=Mode("extend")), 4) is None
     verify = SimpleNamespace(forward_mode=Mode("verify"))
-    assert [mono.step_shape(verify, r) for r in (8, 16, 24)] == [(8, 8), (16, 8), None]
+    assert [mono.step_shape(verify, r) for r in (8, 16, 24)] == [None, None, None]
     mono.disabled = ["reason"]
     assert mono.step_shape(batch, 4) is None
 
@@ -160,18 +156,18 @@ def test_adapter_step_shape(monkeypatch):
 def test_adapter_launch_maps_the_batch(monkeypatch):
     mono = bound_adapter()
     monkeypatch.setattr(adapter, "current_backend", lambda: mono.backend)
-    rows, q = 16, 8
-    batch = SimpleNamespace(forward_mode=Mode("verify"), seq_lens=torch.tensor([30, 9, 7]),
+    rows = 16
+    batch = SimpleNamespace(forward_mode=Mode("decode"), seq_lens=torch.arange(2, rows + 2),
                             out_cache_loc=torch.arange(rows) + 3)
     stream = torch.zeros(rows, HIDDEN)
     a = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
-    out, _ = mono.launch(1, stream, a, batch, (rows, q))
+    out, _ = mono.launch(1, stream, a, batch, rows)
     i, residual, kw = mono.workspace.calls[-1]
     assert residual is stream and out is stream and mono._owned is not None
-    assert kw["seq_lens"].tolist() == [38, 17]  # SGLang's verify lengths exclude the draft rows
+    assert kw["seq_lens"].tolist() == list(range(2, 18))
     assert kw["cache_loc"].tolist() == list(range(3, 19))
-    assert kw["page_table"] is mono.backend.forward_metadata.kv_indices and kw["q_len"] == q
-    mono.launch(2, stream, a, batch, (rows, q))
+    assert kw["page_table"] is mono.backend.forward_metadata.kv_indices
+    mono.launch(2, stream, a, batch, rows)
     i, residual, kw = mono.workspace.calls[-1]
     assert residual is not stream  # the columns the previous launch kept
     assert kw["cache_loc"].tolist() == list(range(103, 119))  # through the full-to-SWA table
@@ -180,8 +176,7 @@ def test_adapter_launch_maps_the_batch(monkeypatch):
     mono.end_step()
     assert mono._ops is None
     decode = SimpleNamespace(forward_mode=Mode("decode"), seq_lens=torch.tensor([5, 6]), out_cache_loc=torch.arange(2))
-    mono.launch(1, torch.zeros(2, HIDDEN), torch.zeros(2, HIDDEN, dtype=torch.bfloat16), decode, (2, 1),
-                whole_rows=True)
+    mono.launch(1, torch.zeros(2, HIDDEN), torch.zeros(2, HIDDEN, dtype=torch.bfloat16), decode, 2, whole_rows=True)
     assert mono.workspace.calls[-1][2]["seq_lens"].tolist() == [
         5, 6
     ] and not mono.workspace.calls[-1][2]["keep_residual_cols"]
@@ -193,7 +188,7 @@ def test_adapter_uses_current_graph_backend(monkeypatch):
     monkeypatch.setattr(adapter, "current_backend", lambda: graph_backend)
     batch = SimpleNamespace(forward_mode=Mode("decode"), seq_lens=torch.tensor([5, 6]), out_cache_loc=torch.arange(2))
     shape = mono.step_shape(batch, 2)
-    assert shape == (2, 1)
+    assert shape == 2
     stream = torch.zeros(2, HIDDEN)
     a = torch.zeros(2, HIDDEN, dtype=torch.bfloat16)
     mono.launch(1, stream, a, batch, shape)
@@ -292,7 +287,7 @@ def test_adapter_keeps_stored_experts_until_bind(monkeypatch, keep, preshuffled)
         api = StubApi()
         monkeypatch.setattr(adapter, "serving", lambda api=api: api)
         model, pool = stub_model(windows)
-        mono = adapter.TlxMonokernel(model, parallel, 8)
+        mono = adapter.TlxMonokernel(model, parallel)
         assert sorted(mono.layers) == [1, 2, 3]
         assert api.calls == [("workspace", None)]
         stored = [layer.mlp.experts for layer in model.layers]
@@ -308,7 +303,7 @@ def test_adapter_keeps_stored_experts_until_bind(monkeypatch, keep, preshuffled)
             assert mono.step_shape(SimpleNamespace(forward_mode=Mode("decode")), 4) is None
             continue
         assert mono.disabled is None and built == [("weights", False), ("weights", True), ("weights", False)]
-        assert api.calls[-1] == ("prepare", [1, 2, 3], [1, 2, 3], 32, mono.shapes)
+        assert api.calls[-1] == ("prepare", [1, 2, 3], [1, 2, 3], 32, set(mono.shapes))
         for i, e in enumerate(stored):
             dropped = i in (1, 2, 3) and preshuffled and not keep
             assert e.native_dropped == dropped and (e.w13_weight.numel() == 0) == dropped

@@ -2,11 +2,9 @@
 
 The Muse Spark Open layer was designed and implemented in TLX. One persistent
 launch per rank runs the full MXFP4 decoder layer on eight xGMI-connected MI350X
-GPUs. It runs decode steps of 1, 2, 4, 8 and 16 requests and DFlash2 verify
-steps of one or two requests with 8 draft tokens each, with full or
-sliding-window (2047) attention and FP8 E4M3 KV in 16-token pages. The kernels
-are the ones served from sgl-amd-mono commit b1ac0c9; two-request verify
-admission follows sgl-amd-mono 791c216.
+GPUs. It runs one-token decode steps of 1, 2, 4, 8, and 16 requests with full
+or sliding-window (2047) attention. The SGLang adapter uses FP8 E4M3 KV in
+16-token pages.
 
 ## Run
 
@@ -104,14 +102,10 @@ SGLANG_TLX_MONOKERNEL=1 python -m sglang.launch_server \
   --page-size 16 --kv-cache-dtype fp8_e4m3
 ```
 
-The kernels run layers 1-60 of decode steps of up to 16 requests and of DFlash2
-verify steps of one or two requests. Layers 0 and 61 (BF16 experts), prefill and
-mixed batches, larger batches, and other KV formats run SGLang's own code. The
+The kernels run layers 1–60 of eligible plain-decode steps. SGLang handles
+layers 0 and 61 (BF16 experts), speculative verify, prefill, mixed batches,
+unsupported widths, and other KV formats. The
 adapter keeps SGLang's stored experts until its first eligible step has checked
 the KV pool and free memory on every rank; if a check fails it stays off.
 Leave SGLang's fused FFN boundaries enabled (`MUSE_FUSE_FFN_BOUNDARY=1`, the
 default).
-For DFlash2, add `--speculative-algorithm DFLASH`,
-`--speculative-draft-model-path RadixArk/Muse-Spark-Open-DFlash2`, and
-`--speculative-num-draft-tokens 8` to the same command. The verify launch uses
-AITER's unified page tables.

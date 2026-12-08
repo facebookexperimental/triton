@@ -87,10 +87,6 @@ class Plan:
         regions: ``(name, pairs)`` of every mailbox region, per row.
         rows: Token rows the launch serves. Row ``r`` of a region sits
             ``r * row_pairs`` pairs after row 0.
-        chain: Consecutive rows that are one request's consecutive tokens
-            (1 for decode, ``k + 1`` for a speculative verify of ``k`` draft
-            tokens). Row ``r`` is token ``r % chain`` of request
-            ``r // chain``. A request's state carries from token to token.
         external: Regions the host fills before the launch (for example in a
             test that runs a suffix of a layer's stages).
         world: Ranks that run the plan together (a tensor-parallel group).
@@ -108,7 +104,6 @@ class Plan:
     stages: tuple[Stage, ...]
     regions: tuple[tuple[str, int], ...]
     rows: int
-    chain: int
     external: tuple[str, ...] = ()
     world: int = 1
     peers: tuple[str, ...] = ()
@@ -132,8 +127,6 @@ class Plan:
     def _check(self) -> None:
         if self.rows < 1:
             raise ValueError("a plan serves one row at least")
-        if self.chain < 1 or self.rows % self.chain:
-            raise ValueError(f"{self.rows} rows are not requests of {self.chain} tokens")
         if self.world < 1:
             raise ValueError("a plan runs on one rank at least")
         unknown = [r for r in self.peers if r not in self._offsets]
@@ -177,7 +170,6 @@ class Plan:
             stages=stages,
             regions=self.regions,
             rows=self.rows,
-            chain=self.chain,
             external=tuple(dict.fromkeys(external)),
             world=self.world,
             peers=self.peers,
@@ -219,7 +211,6 @@ class Plan:
             "stages": [asdict(stage) for stage in self.stages],
             "regions": self.regions,
             "rows": self.rows,
-            "chain": self.chain,
             "external": self.external,
             "world": self.world,
             "peers": self.peers,

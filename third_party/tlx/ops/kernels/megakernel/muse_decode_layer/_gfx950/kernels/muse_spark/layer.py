@@ -69,13 +69,13 @@ def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
 MAX_ROWS = 16  # past 8 rows: the slot table of 128 picks, ex2 in two batches, the WIDE placement
 
 
-def served_multi_req(full: bool, rows: int, chain: int) -> bool:
-    """The per-kind mode of a launch of one-token requests (``chain`` 1, ``rows`` > 1): a full
+def served_multi_req(full: bool, rows: int) -> bool:
+    """The per-kind mode of a launch of one-token requests (``rows`` > 1): a full
     layer shares its attn tasks out over the rows by their keys (``multi_req``: 128 tasks a KV head in all, where
     the request loop runs 128 a request, 8 rounds at 8 rows); a sliding layer keeps the request loop (16 tasks a
     request fit the grid: attention, K / V and expert ids bit-exact per request with the single-request launch; route
     weights within 3 FP32 ULP, the router reducing 1 row and more rows in different orders)."""
-    return full and chain == 1 and rows > 1
+    return full and rows > 1
 
 
 def attn_splits(full: bool, rows: int, multi_req: bool) -> int:
@@ -106,14 +106,14 @@ def _exr_parts(rows: int, next_qkvg: bool) -> int:
     return int(moe_experts.EXR_PARTS)
 
 
-def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
+def layer_plan(full: bool, rows: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
                multi_req: bool = False) -> Plan:
-    """The plan of one layer's launch: ``rows`` rows of requests of ``chain`` tokens. ``own_qkvg``: the launch
+    """The plan of one layer's launch: ``rows`` one-token requests. ``own_qkvg``: the launch
     computes its own projection (else it reads one, ``proj_in``); ``next_qkvg``: it also runs the next layer's
-    (qnext). ``multi_req`` (``chain`` 1): the rows are one-token requests whose attn tasks are shared out over the
+    (qnext). ``multi_req``: the rows are one-token requests whose attn tasks are shared out over the
     rows by their keys (``attention.stages(..., multi_req=True)``, :func:`attn_splits`)."""
-    if not 1 <= rows <= MAX_ROWS or rows % chain:
-        raise ValueError(f"a launch serves 1 to {MAX_ROWS} rows of requests of {chain}, got {rows}")
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"a launch serves 1 to {MAX_ROWS} one-token requests, got {rows}")
     if next_qkvg and rows == 1:
         raise ValueError("qnext needs more than one row")
     if bf16_experts:
@@ -127,7 +127,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
     if full and not nq:
         qg["gate"] = GATE_BASE_FULL
     stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + qkvg.stages(qg, own_qkvg) +
-              attention.stages(_bases(rows, nq, "head", "attn", "merge"), splits, rows, chain, own_qkvg, multi_req) +
+              attention.stages(_bases(rows, nq, "head", "attn", "merge"), splits, rows, own_qkvg, multi_req) +
               attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
               moe_route.stages(_bases(rows, nq, "router", "topk"), rows) +
               moe_pool.stages(_bases(rows, nq, "pool"), rows) + moe_experts.stages(
@@ -135,7 +135,7 @@ def layer_plan(full: bool, rows: int, chain: int, own_qkvg: bool, next_qkvg: boo
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
-    return Plan(grid=256, stages=stages, regions=regions, rows=rows, chain=chain, world=int(WORLD), peers=peers)
+    return Plan(grid=256, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers)
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])
@@ -235,19 +235,19 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
 
 
 def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg, rank: int,
-                 full: bool, rows: int, chain: int, whole_rows: bool, bf16_experts: bool, compile_only: bool,
+                 full: bool, rows: int, whole_rows: bool, bf16_experts: bool, compile_only: bool,
                  multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW):
     """Compile layer ``layer``'s launch (``warmup``), then, unless ``compile_only``, launch it with the binary's code
     range. ``proj_in``, ``proj_out`` and ``next_qkvg``: the fused next-layer QKV projection, ``None`` without it.
 
-    ``multi_req``: ``rows`` one-token requests, ``chain`` 1 (see :func:`layer_plan`; ``None``: the per-kind mode,
+    ``multi_req``: ``rows`` one-token requests (see :func:`layer_plan`; ``None``: the per-kind mode,
     :func:`served_multi_req`). ``kv_page``: tokens a KV page, 64 (BF16 cache) or 16 (SGLang's FP8 e4m3 serving
     cache). ``window``: a sliding layer's attended keys, its own included (SGLang's ``sliding_window - 1``, 2047)."""
     if multi_req is None:
-        multi_req = served_multi_req(full, rows, chain)
+        multi_req = served_multi_req(full, rows)
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
-    plan = layer_plan(full, rows, chain, proj_in is None, proj_out is not None, bf16_experts, multi_req)
+    plan = layer_plan(full, rows, proj_in is None, proj_out is not None, bf16_experts, multi_req)
     if tap is None:
         tap_args = (attn_ops[0], 0, 0)
     else:

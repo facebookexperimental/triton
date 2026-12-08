@@ -168,7 +168,7 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
         alpha, beta: FP32 residual-gate coefficients of the owned columns.
         pre_gain: FP32 ``bf16(w + 1)`` of the pre-FFN norm, owned columns.
     """
-    row, task, _ = schedule.row_task(mb.plan, task, TAIL_TASKS)
+    row, task = schedule.row_task(task, TAIL_TASKS)
     mb = mb.row(row)
     h = h + row * OWNED
     nw: tl.constexpr = tlx.num_warps()

@@ -35,10 +35,9 @@ Three edits in ``rocm_muse_spark/model.py``:
        if shape is not None:
            mono.end_step()
 
-Eligibility: the kernels run layers 1-60 (MXFP4 experts) of a decode step of 1, 2, 4, 8 or 16 requests, or of a
-DFlash2 verify of one or two requests of 8 draft tokens. These fall back to SGLang's own code: layers 0 and 61
-(BF16 experts), prefill, extend and mixed batches, more than 16 requests, widths that were not precompiled, sequence
-parallelism, and any KV format other than FP8 E4M3 in 16-token pages on the aiter backend's sliding-window pool.
+The kernels run layers 1–60 (MXFP4 experts) for plain decode widths 1, 2, 4, 8, or 16 with the AITER
+sliding-window pool and 16-token FP8 E4M3 pages. SGLang handles layers 0 and 61 (BF16 experts), speculative verify,
+prefill, extend, mixed batches, sequence parallelism, and other widths or KV formats.
 
 Expert memory: SGLang's stored MXFP4 experts stay as they are until ``bind`` (the first eligible eager step) has
 checked the caches and the free memory on every rank. Only then are the kernels' expert slices built, one layer at
@@ -136,7 +135,7 @@ def layer_tensors(layers, i: int, rank: int, cos_sin) -> dict:
                 s13=s13, w2=w2, s2=s2)
 
 
-def config_reasons(parallel, kv_cache_dtype, page_size, q_len) -> list[str]:
+def config_reasons(parallel, kv_cache_dtype, page_size) -> list[str]:
     """Why the server's configuration cannot run the kernels (empty: it can)."""
     why = []
     if parallel.tp_size != 8 or parallel.attn_tp_size != 8 or parallel.moe_ep_size != 8:
@@ -144,8 +143,6 @@ def config_reasons(parallel, kv_cache_dtype, page_size, q_len) -> list[str]:
                    "the kernels run TP8 EP8")
     if (kv_cache_dtype, int(page_size)) != ("fp8_e4m3", 16):
         why.append(f"KV cache {kv_cache_dtype} in {page_size}-token pages: the kernels read fp8_e4m3 in 16")
-    if q_len not in (1, 8):
-        why.append(f"{q_len} draft tokens: a verify launch takes 8")
     return why
 
 
@@ -191,30 +188,27 @@ def keeps_stored_experts(experts) -> bool:
 
 def build(model):
     """The monokernel of a loaded ``MuseSpark1xModel`` on this rank, or None (logged). Collective over TP."""
-    from sglang.srt.runtime_context import get_model, get_parallel, get_schedule, get_spec
+    from sglang.srt.runtime_context import get_model, get_parallel, get_schedule
 
-    p, spec = get_parallel(), get_spec()
-    q_len = int(spec.speculative_num_draft_tokens or 1) if spec.speculative_algorithm == "DFLASH" else 1
-    why = config_reasons(p, get_model().kv_cache_dtype, get_schedule().page_size, q_len)
-    if spec.speculative_algorithm not in (None, "DFLASH"):
-        why.append(f"speculative algorithm {spec.speculative_algorithm}")
+    p = get_parallel()
+    why = config_reasons(p, get_model().kv_cache_dtype, get_schedule().page_size)
     if why:
         logger.warning("TLX monokernel off: %s", "; ".join(why))
         return None
     if not kernel_layers(list(model.layers)):
         logger.warning("TLX monokernel off: no layer kept its stored MXFP4 experts")
         return None
-    return TlxMonokernel(model, p, q_len)
+    return TlxMonokernel(model, p)
 
 
 class TlxMonokernel:
     """One rank's monokernel layers and the per-step mapping from SGLang's batch."""
 
-    def __init__(self, model, parallel, q_len: int):
+    def __init__(self, model, parallel):
         import time
 
         api, t0 = serving(), time.time()
-        self.api, self.q_len, self.rank = api, q_len, parallel.tp_rank
+        self.api, self.rank = api, parallel.tp_rank
         self.cpu_group, self.device_group = parallel.tp_group.cpu_group, parallel.tp_group.device_group
         layers = self.modules = list(model.layers)
         self.layers = frozenset(kernel_layers(layers))
@@ -227,9 +221,7 @@ class TlxMonokernel:
             experts = layers[i].mlp.experts
             if int(layers[i].mlp.local_expert_start) != self.rank * experts.w13_weight.shape[0]:
                 raise ValueError(f"layer {i}: the slices take EP's contiguous experts a rank")
-        self.shapes = {(rows, 1) for rows in WIDTHS}
-        if q_len == 8:
-            self.shapes.update(((8, 8), (16, 8)))
+        self.shapes = WIDTHS
         self.weights = {}
         self.bound, self.disabled, self._ops, self._owned = False, None, None, None
         logger.info("TLX monokernel: rank %d, layers %d-%d, shapes %s, built in %.1f s", self.rank, min(self.layers),
@@ -298,10 +290,8 @@ class TlxMonokernel:
                                shapes=self.shapes)
 
     def step_shape(self, forward_batch, rows: int):
-        """``(rows, q_len)`` when the kernels run this step, else None (SGLang's own layers)."""
-        mode = forward_batch.forward_mode
-        q_len = 1 if mode.is_decode() else self.q_len if mode.is_target_verify() else 0
-        if self.disabled or (rows, q_len) not in self.shapes:
+        """Return the decode width for an eligible step, otherwise None."""
+        if self.disabled or not forward_batch.forward_mode.is_decode() or rows not in self.shapes:
             return None
         backend = current_backend()
         meta = getattr(backend, "forward_metadata", None)
@@ -318,24 +308,21 @@ class TlxMonokernel:
         elif (type(backend) is not type(self.backend) or backend.token_to_kv_pool is not self.backend.token_to_kv_pool
               or backend.max_num_pages > self.backend.max_num_pages):
             return None
-        return rows, q_len
+        return rows
 
-    def _step_ops(self, forward_batch, rows: int, q_len: int) -> tuple:
+    def _step_ops(self, forward_batch, rows: int) -> tuple:
         """This step's key counts, (full, SWA) write slots and page tables, made at its first launch."""
         if self._ops is None:
             meta = current_backend().forward_metadata
-            seq_lens = forward_batch.seq_lens[:rows // q_len]
-            if forward_batch.forward_mode.is_target_verify():  # SGLang's verify lengths exclude the draft rows
-                seq_lens = seq_lens + q_len
+            seq_lens = forward_batch.seq_lens[:rows]
             loc = forward_batch.out_cache_loc
             self._ops = (seq_lens, loc[:rows], self.swa_map[loc[:rows].clamp_min(0)], meta.kv_indices,
                          meta.swa_page_table)
         return self._ops
 
-    def launch(self, i: int, stream, attn_input, forward_batch, shape, whole_rows: bool = False):
+    def launch(self, i: int, stream, attn_input, forward_batch, rows, whole_rows: bool = False):
         """Layer ``i``: (stream, next attention input). Between two kernel layers the stream is not updated."""
-        rows, q_len = shape
-        seq_lens, slot_full, slot_swa, table_full, table_swa = self._step_ops(forward_batch, rows, q_len)
+        seq_lens, slot_full, slot_swa, table_full, table_swa = self._step_ops(forward_batch, rows)
         k_cache, v_cache, is_swa = self.caches[i]
         residual = self._owned if self._owned is not None else stream
         whole_rows = whole_rows or i + 1 not in self.layers
@@ -353,7 +340,6 @@ class TlxMonokernel:
             v_cache=v_cache,
             cos_sin=self.cos_sin,
             new_stream=stream,
-            q_len=q_len,
             keep_residual_cols=not whole_rows,
         )
         self._owned = None if out is stream else out
