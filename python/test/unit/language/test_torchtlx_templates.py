@@ -6261,9 +6261,9 @@ def _rel_l2(out, ref):
 class TestSdpaToFlex(TestCase):
     """tlx_config.sdpa_to_flex: SDPA flash attention lowered through flex on sm90.
 
-    Eligible calls (sm90, tlx_mode, bf16/fp16, D in {80, 96}, Lq <= 32, no dropout, not
-    causal) must reach the flex template in fwd and bwd and match stock PT2; others keep
-    the aten fallback.
+    Eligible calls (sm90, tlx_mode, bf16/fp16, D in {80, 96, 128}, Lq <= 64, no dropout,
+    not causal) must reach the flex template in fwd and bwd and match stock PT2; others
+    keep the aten fallback.
     The flag is set process-wide because the lazy backward compile reads it.
     """
 
@@ -6300,6 +6300,10 @@ class TestSdpaToFlex(TestCase):
         (32, 200, 96, True),
         (16, 100, 80, True),
         (32, 1536, 80, False),
+        (8, 200, 128, True),
+        (24, 24, 128, False),
+        (40, 200, 96, False),
+        (64, 2000, 128, False),
     ))
     @parametrize("backend", ("flash", "cudnn"))
     def test_routes_eligible(self, Lq, Lkv, D, shared_kv, backend):
@@ -6341,7 +6345,7 @@ class TestSdpaToFlex(TestCase):
     def test_ineligible_keeps_fallback(self):
         import triton.language.extra.tlx.inductor.registry  # noqa: F401
 
-        q, kv = self._inputs(8, 32, 200, 128)
+        q, kv = self._inputs(8, 32, 200, 64)
         _, _, code = self._compile_fw_bw(self._sdpa_shared_kv, q, kv, routed=True)
         self.assertRegex(code, _SDPA_FWD_CALL)
 
@@ -6360,7 +6364,7 @@ class TestSdpaToFlex(TestCase):
         )
         self.assertRegex(code, _SDPA_FWD_CALL)
 
-        q, kv = self._inputs(8, 64, 1536, 80)
+        q, kv = self._inputs(8, 65, 1536, 80)
         _, _, code = self._compile_fw_bw(self._sdpa_shared_kv, q, kv, routed=True)
         self.assertRegex(code, _SDPA_FWD_CALL)
 
@@ -6401,7 +6405,7 @@ class TestSdpaToFlex(TestCase):
 
     @unittest.skipIf(not is_hopper(), "Need H100 (sm90)")
     @unittest.skipIf(not has_tlx(), "TLX not available")
-    @parametrize("Lq,Lkv,D", ((32, 1920, 80), (32, 200, 96), (16, 100, 80)))
+    @parametrize("Lq,Lkv,D", ((32, 1920, 80), (32, 200, 96), (16, 100, 80), (8, 200, 128)))
     def test_kv_sum_writes_dk_plus_dv_once(self, Lq, Lkv, D):
         import triton.language.extra.tlx.inductor.registry  # noqa: F401
 

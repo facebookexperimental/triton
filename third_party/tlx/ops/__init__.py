@@ -134,7 +134,8 @@ __all__ = [
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4"
+    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4",
+    "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -1216,18 +1217,25 @@ def moe_finalize(expert_out, topk_weights, *, row_index=None, topk_ids=None, exp
                   float(gain_center), out)
 
 
-def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream, router_out=None):
-    """Validate a residual-stream boundary call; returns its tensors (inputs, then given outputs) and ``H``."""
+def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream, router_out=None,
+                           computes_branch=False):
+    """Validate a residual-stream boundary call; returns its tensors (inputs, then given outputs) and ``H``. With
+    ``computes_branch`` the op computes the branch and ``branch`` is None."""
     import torch
 
-    if not isinstance(stream, torch.Tensor) or not isinstance(branch, torch.Tensor):
+    if not isinstance(stream, torch.Tensor) or not isinstance(branch,
+                                                              (type(None) if computes_branch else torch.Tensor)):
         raise InvalidInput(f"tlx.ops.{op} expects tensor stream and branch")
-    if (stream.ndim != 2 or stream.shape != branch.shape or stream.dtype != torch.float32
-            or branch.dtype != torch.bfloat16 or not stream.is_contiguous() or not branch.is_contiguous()):
+    if computes_branch:
+        if stream.ndim != 2 or stream.dtype != torch.float32 or not stream.is_contiguous():
+            raise InvalidInput(f"tlx.ops.{op} expects a contiguous FP32 stream (T, H); got {tuple(stream.shape)} "
+                               f"{stream.dtype}")
+    elif (stream.ndim != 2 or stream.shape != branch.shape or stream.dtype != torch.float32
+          or branch.dtype != torch.bfloat16 or not stream.is_contiguous() or not branch.is_contiguous()):
         raise InvalidInput(f"tlx.ops.{op} expects contiguous FP32 stream and BF16 branch of one "
                            f"(T, H) shape; got {tuple(stream.shape)} {stream.dtype} and {tuple(branch.shape)} "
                            f"{branch.dtype}")
-    T, H = branch.shape
+    T, H = stream.shape
     for name, w in (("post_weight", post_weight), ("pre_weight", pre_weight)):
         if w is not None and (not isinstance(w, torch.Tensor) or w.shape != (H, ) or w.dtype != torch.bfloat16
                               or not w.is_contiguous()):
@@ -1251,7 +1259,7 @@ def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, b
         if any(torch._C._overlaps(buf, t) for t in (*inputs, *outputs)):
             raise InvalidInput(f"tlx.ops.{op} {name} must not alias an input or output")
         outputs.append(buf)
-    if any(t.device != branch.device for t in (*inputs, *outputs)):
+    if any(t.device != stream.device for t in (*inputs, *outputs)):
         raise InvalidInput(f"tlx.ops.{op} expects all tensors on one device")
 
     return (*inputs, *outputs), H
@@ -1710,6 +1718,127 @@ def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_le
     with torch.cuda.device(x.device):
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)
     return out, new_stream
+
+
+def mm_all_reduce_norm_residual_norm_workspace(H=8192, *, group=None, route=False):
+    """Buffers of ``mm_all_reduce_norm_residual_norm`` on the current device for the ranks of ``group`` (default: the
+    world group of an initialized ``torch.distributed``, one GPU per rank on one node), for outputs of width ``H``;
+    with ``route``, also those of its ``route=`` calls. Collective. ``H`` is 4096 or 8192 (8192 with ``route``) and the
+    group 2, 4 or 8 GPUs; otherwise setup raises InvalidInput on every rank. Calls on one workspace must not overlap.
+    A call whose wait gives up sets ``workspace.err`` (int32) on every rank; later calls then skip their waits and
+    stores until ``workspace.reset()`` (collective). ``workspace.close()``, called on every rank, releases the
+    buffers."""
+    import torch
+
+    from .kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950 import Workspace
+
+    with torch.cuda.device(torch.cuda.current_device()):
+        return Workspace(int(H), group, route=bool(route))
+
+
+def mm_all_reduce_norm_residual_norm(x, weight, stream, workspace, *, post_weight=None, post_norm_input_scale=False,
+                                     pre_weight=None, alpha=None, beta=None, post_eps=1e-6, pre_eps=1e-6,
+                                     pre_norm_bf16=False, fp8_out=False, out=None, new_stream=None, out_fp8=None,
+                                     out_scale=None, timeout_s=30.0, trap=True, route=None, space=None):
+    """``norm_residual_norm`` of ``stream`` and the all-reduce over the ranks of ``workspace``'s group of
+    ``x @ weight.T``, in one launch. Forward only.
+
+    ``x`` is this rank's BF16 ``(T, K)`` input slice and ``weight`` its BF16 ``(H, K)`` slice of a row-parallel
+    projection (the attention output projection of tensor-parallel attention); ``stream`` and the boundary arguments
+    are those of ``norm_residual_norm`` and the same on every rank. With ``fp8_out`` the op also returns the per-row FP8
+    e4m3 copy ``y / s`` of the FP32 pre-norm output ``y`` (before its BF16 rounding into ``out``) and the FP32 scales
+    ``s = max(max(|y|), 1e-20) / 448``. Returns ``(out, new_stream, out_fp8, out_scale)`` on every rank (the last
+    two None without ``fp8_out``), filling the given buffers.
+
+    The result is bitwise equal to this reference chain: each rank's partial ``mm(x, weight.T)`` rounded to BF16, the
+    FP32 sum of the ranks' partials in rank order rounded to BF16 (``all_reduce``), and the boundary of a
+    one-program-per-row Triton kernel over ``tl.arange(0, H)`` with 8 warps (each row sum in the order of ``H / 512``
+    contiguous elements a lane; ``norm_residual_norm`` itself sums in another order), with each square rounded on its
+    own and the gate ``fma(alpha, stream, beta * normed)``. ``T`` is 1 to 64, ``(H, K)`` is ``(4096, 512)``,
+    ``(4096, 1024)`` or ``(8192, 1024)``, the group 2, 4 or 8 GPUs; one CTA per 32 output columns, all co-resident,
+    which at one CTA per CU is the whole GPU: a kernel running concurrently on another stream delays the call, and one
+    that waits on another rank can make it time out.
+    Every rank must make the same sequence of calls. Graph-capturable: the call count lives on the device. Every wait
+    for another CTA or rank gives up after ``timeout_s`` seconds (or None: a poll bound alone), sets ``workspace.err``
+    on every rank and, with ``trap`` (the default), traps, so a stalled rank aborts the processes instead of the call
+    returning rows built from missing words. The timeout counts from a wait's 64th poll, so ranks whose calls start
+    more than ``timeout_s`` apart (a host stall) give up too: set ``timeout_s`` above the host skew the caller can have.
+    With ``trap=False`` the caller checks ``workspace.err``; calls skip their waits and stores while it is set, until
+    ``workspace.reset()`` (collective). Every tensor is contiguous and 16-byte aligned, and no output overlaps another
+    tensor. Only ``space="heuristic"`` is provided.
+
+    ``route`` (needs ``fp8_out``, ``(H, K) = (8192, 1024)`` and a workspace made with ``route=True``) also runs the
+    routing of the MoE layer that follows the boundary, on every rank, in the same launch: a dict of
+    ``pooler_fp8 = (w (4096, H) float8_e4m3fn, channel scales (4096,) FP32)``, ``router`` BF16 ``(512, H)`` (the high
+    BF16 rows of the 256 experts' FP32 router weights, then the low rows), ``bias`` FP32 ``(256,)``, ``norm_weight``
+    ``(4096,)``, and the numbers ``multiplier``, ``scale``, ``eps``. Each rank computes ``1 / W`` of the pooler and of
+    the router and the results are exchanged. The call then returns ``(out, new_stream, out_fp8, out_scale,
+    expert_input, scores, ids)``: ``expert_input`` BF16 ``(T, 4096)`` is the RMSNorm (``eps``, ``norm_weight``) of
+    the BF16 pooled rows ``bf16((out_fp8 @ w.T) * out_scale * channel scales)``, and ``ids`` int32 / ``scores`` FP32
+    ``(T, 8)`` the 8 experts of largest ``sigmoid(multiplier * logits) + bias`` (lowest id on ties) with their
+    ``sigmoid`` scores times ``scale / sum``, ``logits = bf16(out) @ router_high.T + bf16(out) @ router_low.T``. The
+    bits are those of the FP8 joint router / pooler kernel (K in 4 splits of 2048, the pooled splits summed in order,
+    each logit's high and low parts as ``(s0 + s2) + (s1 + s3)``) and its epilogue (the norm's row sum in the order of a
+    4-wave program with 8 contiguous elements a lane). The route tensors are the full tensors, the same on every rank
+    (each rank takes its slices itself).
+    """
+    import torch
+
+    from .kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950 import route_tensors
+
+    name = "tlx.ops.mm_all_reduce_norm_residual_norm"
+    if getattr(workspace, "closed", True) or not hasattr(workspace, "err_ptrs"):
+        raise InvalidInput(f"{name} expects an open mm_all_reduce_norm_residual_norm_workspace")
+    if (not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor) or x.ndim != 2 or weight.ndim != 2
+            or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous()
+            or not weight.is_contiguous() or weight.shape[1] != x.shape[1]):
+        raise InvalidInput(f"{name} expects contiguous BF16 x (T, K) and weight (H, K)")
+    T, K = x.shape
+    H = weight.shape[0]
+    tensors, _ = _check_boundary_inputs("mm_all_reduce_norm_residual_norm", stream, None, post_weight, pre_weight,
+                                        alpha, beta, out, new_stream, computes_branch=True)
+    if stream.shape != (T, H) or H != workspace.H:
+        raise InvalidInput(f"{name} expects stream ({T}, {H}) for a workspace of width {workspace.H}; got "
+                           f"{tuple(stream.shape)}")
+    if any(buf is not None and (torch._C._overlaps(buf, x) or torch._C._overlaps(buf, weight))
+           for buf in (out, new_stream)):
+        raise InvalidInput(f"{name} out and new_stream must not alias x or weight")
+    if not fp8_out and (out_fp8 is not None or out_scale is not None):
+        raise InvalidInput(f"{name}: out_fp8 and out_scale need fp8_out=True")
+    for buf_name, buf, shape, dtype in (("out_fp8", out_fp8, (T, H), torch.float8_e4m3fn), ("out_scale", out_scale,
+                                                                                            (T, ), torch.float32)):
+        if buf is None:
+            continue
+        if not isinstance(buf, torch.Tensor) or buf.shape != shape or buf.dtype != dtype or not buf.is_contiguous():
+            raise InvalidInput(f"{name} expects a contiguous {dtype} {buf_name} of shape {shape}")
+        if any(torch._C._overlaps(buf, t) for t in (*tensors, x, weight)):
+            raise InvalidInput(f"{name} {buf_name} must not alias another tensor")
+        tensors = (*tensors, buf)
+    if any(t.device != stream.device for t in (x, weight, *tensors)):
+        raise InvalidInput(f"{name} expects all tensors on one device")
+    if timeout_s is not None and not 0 < timeout_s < math.inf:
+        raise InvalidInput(f"{name} expects a positive finite timeout_s or None; got {timeout_s!r}")
+    if route is not None:
+        if not fp8_out or not getattr(workspace, "route", False):
+            raise InvalidInput(f"{name}: route needs fp8_out=True and a workspace made with route=True")
+        rts = route_tensors(name, route, H, stream.device)
+        if any(
+                torch._C._overlaps(buf, t) for buf in (out, new_stream, out_fp8, out_scale) if buf is not None
+                for t in rts):
+            raise InvalidInput(f"{name} outputs must not alias a route tensor")
+        tensors = (*tensors, *rts)
+    space_name, invariance = _normalize_space_arg("mm_all_reduce_norm_residual_norm", space)
+    _check_single_config_space("mm_all_reduce_norm_residual_norm", space_name)
+    fn, spec = impl_for("mm_all_reduce_norm_residual_norm", device=x.device)
+    check_inputs(spec, dtype=x.dtype, T=T, H=H, K=K, world=workspace.world, route=route is not None)
+    check_backward(spec, x, weight, *tensors)
+    _check_enforced("mm_all_reduce_norm_residual_norm", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, weight, stream, workspace, post_weight=post_weight,
+                  post_norm_input_scale=bool(post_norm_input_scale), pre_weight=pre_weight, alpha=alpha, beta=beta,
+                  post_eps=float(post_eps), pre_eps=float(pre_eps), pre_norm_bf16=bool(pre_norm_bf16),
+                  fp8_out=bool(fp8_out), out=out, new_stream=new_stream, out_fp8=out_fp8, out_scale=out_scale,
+                  timeout_s=timeout_s, trap=bool(trap), route=route)
 
 
 def router_gemm(x, weight, *, out=None, space=None):
