@@ -1,16 +1,18 @@
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
 
-from ._common import _stage_load
+from ._common import _read_load, _stage_load
 
 
 @triton.jit
 def _softmax(X, D, Y, M, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY: tl.constexpr, BM: tl.constexpr,
              BN: tl.constexpr, NW: tl.constexpr, TPR: tl.constexpr, V: tl.constexpr, CHUNKS: tl.constexpr,
-             BACKWARD: tl.constexpr):
+             BACKWARD: tl.constexpr, USE_LAYOUT: tl.constexpr):
     rows = tl.program_id(0).to(tl.int64) * BM + tl.arange(0, BM)
     cols = tl.arange(0, BN).to(tl.int64)
     xs = ()
@@ -19,11 +21,11 @@ def _softmax(X, D, Y, M, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY
     for i in tl.static_range(CHUNKS):
         c = i * BN + cols
         mask = (rows[:, None] < M) & (c[None, :] < N)
-        x = _stage_load(X, rows[:, None] * SX[0] + c[None, :] * SX[1], mask, BM, BN, DIRECT=True, NW=NW, TPR=TPR,
-                        V=V).to(tl.float32)
+        x = _read_load(X, rows[:, None] * SX[0] + c[None, :] * SX[1], mask, BM, BN, N, N, True, NW, TPR, V,
+                       USE_LAYOUT).to(tl.float32)
         if BACKWARD:
-            d = _stage_load(D, rows[:, None] * SD[0] + c[None, :] * SD[1], mask, BM, BN, DIRECT=True, NW=NW, TPR=TPR,
-                            V=V).to(tl.float32)
+            d = _read_load(D, rows[:, None] * SD[0] + c[None, :] * SD[1], mask, BM, BN, N, N, True, NW, TPR, V,
+                           USE_LAYOUT).to(tl.float32)
             total += tl.sum(x * d, 1)
             ds += (d, )
         else:
@@ -42,7 +44,7 @@ def _softmax(X, D, Y, M, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, SY
         if BACKWARD:
             value = xs[i] * (ds[i] - total[:, None])
         else:
-            value = es[i] / denominator[:, None]
+            value = es[i] * (1. / denominator)[:, None]
         tl.store(Y + rows[:, None] * SY[0] + c[None, :] * SY[1], value, (rows[:, None] < M) & (c[None, :] < N))
 
 
@@ -79,6 +81,11 @@ def _wide(X, D, Y, Stats, N: tl.constexpr, SX: tl.constexpr, SD: tl.constexpr, S
         tl.store(Y + row * SY[0] + c[None, :] * SY[1], value, c[None, :] < N)
 
 
+@lru_cache(maxsize=16)
+def _is_hopper(device):
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
 def _run(x, dy=None, out=None):
     if out is None:
         out = torch.empty_like(x)
@@ -90,7 +97,13 @@ def _run(x, dy=None, out=None):
     with torch.cuda.device(x.device):
         if n <= 32768:
             bn, chunks, warps = (triton.next_power_of_2(n), 1, 4)
-            if n == 384 and x.is_contiguous() and out.is_contiguous() and (dy is None or dy.is_contiguous()):
+            hopper = _is_hopper(x.device)
+            contiguous = x.is_contiguous() and out.is_contiguous() and (dy is None or dy.is_contiguous())
+            use_layout = hopper or not contiguous
+            if not use_layout:
+                bm, tpr, vec = min(8, max(1, 2048 // bn)), 32, 1
+                warps = min(16, max(4, bn // 1024))
+            elif n == 384 and contiguous:
                 bn, chunks = (128, 3)
                 if m <= 4096 or (backward and m <= 65536):
                     bm, tpr, vec = (4, 32, 2 if backward else 4)
@@ -110,11 +123,11 @@ def _run(x, dy=None, out=None):
             _softmax[
                 triton.cdiv(m, bm),
             ](
-                x, dy, out, m, n, x.stride(), sd, out.stride(), bm, bn, warps, tpr, vec, chunks, backward,
+                x, dy, out, m, n, x.stride(), sd, out.stride(), bm, bn, warps, tpr, vec, chunks, backward, use_layout,
                 num_warps=warps, enable_fp_fusion=False,
                 # On Hopper, upstream #11478's NVPTX vectorizer raises this kernel's
                 # register use (128 -> 136); SLP keeps the previous order.
-                use_slp_vectorizer=torch.cuda.get_device_capability(x.device)[0] == 9)
+                use_slp_vectorizer=hopper)
         else:
             block = 4096
             splits = triton.cdiv(n, block)
