@@ -3190,6 +3190,15 @@ void printSimplifiedOp(
     }
   }
 
+  // tl.atomic_* default to sem="acq_rel", scope="gpu"; anything else has to be
+  // passed or the recompiled atomic is silently stronger or wider.
+  auto printAtomicOrdering = [&](tt::MemSemantic sem, tt::MemSyncScope scope) {
+    if (sem != tt::MemSemantic::ACQUIRE_RELEASE)
+      os << ", sem=\"" << tt::stringifyMemSemantic(sem) << "\"";
+    if (scope != tt::MemSyncScope::GPU)
+      os << ", scope=\"" << tt::stringifyMemSyncScope(scope) << "\"";
+  };
+
   // tt.atomic_rmw selects its operation with an enum attribute; each maps to a
   // distinct tl.atomic_* builtin. The switch is exhaustive on purpose: a new
   // RMWOp then fails the build rather than silently losing which atomic it was.
@@ -3226,12 +3235,27 @@ void printSimplifiedOp(
         os << getValueName(op->getResult(0), argSubstitutionMap) << " = ";
       os << fn << "(" << getValueName(op->getOperand(0), argSubstitutionMap)
          << ", " << getValueName(op->getOperand(1), argSubstitutionMap);
-      if (op->getNumOperands() > 2)
+      // An all-true mask is left implicit: the frontend rebuilds the same one,
+      // and on a scalar atomic it would print as a Python bool, which
+      // tl.atomic_* rejects.
+      if (op->getNumOperands() > 2 && !matchPattern(op->getOperand(2), m_One()))
         os << ", mask=" << getValueName(op->getOperand(2), argSubstitutionMap);
+      printAtomicOrdering(rmw.getSem(), rmw.getScope());
       os << ")";
       printLocComment(op, os);
       return;
     }
+  }
+
+  if (auto cas = dyn_cast<tt::AtomicCASOp>(op)) {
+    os << getValueName(cas.getResult(), argSubstitutionMap)
+       << " = tl.atomic_cas(" << getValueName(cas.getPtr(), argSubstitutionMap)
+       << ", " << getValueName(cas.getCmp(), argSubstitutionMap) << ", "
+       << getValueName(cas.getVal(), argSubstitutionMap);
+    printAtomicOrdering(cas.getSem(), cas.getScope());
+    os << ")";
+    printLocComment(op, os);
+    return;
   }
 
   // tt.scan carries its combiner in a region. An add combiner is a cumulative
