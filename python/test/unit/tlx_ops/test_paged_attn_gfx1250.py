@@ -174,6 +174,37 @@ def test_split_numerics(query_length, packed, context_length, case):
         torch.testing.assert_close(actual[-1].double(), expected[-1], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("query_length", [7, 8])
+@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("case", ["peaky", "negative", "offset", "late_spike"])
+def test_dense_ring_numerics(query_length, window, case):
+    # Enough sequence/head groups for unsplit and deeper fixed-reference rings,
+    # with lengths on both sides of every ring and tile threshold.
+    lengths = [4099, 3000, 2113, 2112, 449, 448, 385, 129, 65, 64, 9] * 3
+    inputs = make_inputs(lengths, query_length, kv_heads=16)
+    q, k, v, lens, table = inputs
+    if case == "peaky":
+        q.mul_(16)
+        k.mul_(16)
+    elif case == "negative":
+        q.fill_(1)
+        k.fill_(-1e30)
+    elif case == "offset":
+        q.fill_(16)
+        k.add_(32)
+    else:
+        # The reference tile sees ordinary logits; a later visible key
+        # overflows every fixed weight and forces the online replay.
+        q.fill_(1)
+        k.zero_()
+        for batch, length in enumerate(lengths):
+            position = max(0, length - query_length - 300)
+            k[table[batch, position // 64], :, position % 64] = 48
+    expected = reference(*inputs, query_length, window)
+    actual = paged_attention_decode(*_cache(inputs, True), query_length=query_length, sliding_window=window)
+    assert_close(actual, expected)
+
+
 @pytest.mark.parametrize("query_length", [1, 7, 8])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("window", [0, 63, 2048, 4099])

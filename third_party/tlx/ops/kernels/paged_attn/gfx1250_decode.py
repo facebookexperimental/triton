@@ -138,11 +138,97 @@ def _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN
     return acc, new_max, denom
 
 
+@triton.jit
+def _visible(base, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr):
+    pos = base + n
+    qpos = length - QLEN + m // 8
+    valid = (pos[None, :] <= qpos[:, None]) & (pos[None, :] < length)
+    if WINDOW:
+        valid &= pos[None, :] > qpos[:, None] - WINDOW
+    return valid
+
+
+@triton.jit
+def _visible_value(v, base, length, n, QLEN: tl.constexpr, WINDOW: tl.constexpr, BN: tl.constexpr,
+                   LAYOUT: tl.constexpr):
+    # Zero poisoned page padding; masked scores alone do not prevent 0 * NaN.
+    needs_v_mask = base + BN > length
+    if WINDOW:
+        needs_v_mask |= base < tl.maximum(length - QLEN - WINDOW + 1, 0)
+    if needs_v_mask:
+        pos = base + n
+        valid_v = pos < length
+        if WINDOW:
+            valid_v &= pos >= tl.maximum(length - QLEN - WINDOW + 1, 0)
+        mask_v = tlx.require_layout(-valid_v.to(tl.int16),
+                                    tlx.slice_layout(tlx.dot_operand_layout(1, LAYOUT, k_width=8), 1))
+        mask_v = tl.broadcast_to(mask_v[:, None], (BN, 64))
+        v = (v.to(tl.int16, bitcast=True) & mask_v).to(tl.bfloat16, bitcast=True)
+    return v
+
+
+@triton.jit
+def _reference_tile(q, kb, vb, slot, base, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr, BM: tl.constexpr,
+                    BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr):
+    # The first consumed tile fixes each row's softmax reference. Later tiles
+    # then need no running maximum or accumulator rescaling.
+    k = _load_packed_operand(kb, slot, LAYOUT)
+    scores = _dot(q, k, tl.zeros((BM, BN), tl.float32), LAYOUT) * (SCALE * 1.4426950408889634)
+    full = base + BN <= length - QLEN + 1
+    if WINDOW:
+        full &= base >= length - WINDOW
+    if not full:
+        scores = tl.where(_visible(base, length, m, n, QLEN, WINDOW), scores, -float('inf'))
+    reference = tl.max(scores, 1)
+    center = tl.where(reference == -float('inf'), 0., reference)
+    p = tl.exp2(scores - center[:, None]).to(tl.bfloat16)
+    v = _visible_value(_load_packed_operand(vb, slot, LAYOUT), base, length, n, QLEN, WINDOW, BN, LAYOUT)
+    weight = _dot(p, tl.full((BN, 16), 1.0, tl.bfloat16), tl.zeros((BM, 16), tl.float32), LAYOUT)
+    acc = _dot(p, v, tl.zeros((BM, 64), tl.float32), LAYOUT)
+    return acc, weight, reference, center
+
+
+@triton.jit
+def _fixed_tile(q, kb, vb, slot, acc, weight, center, base, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr,
+                BM: tl.constexpr, BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr):
+    k = _load_packed_operand(kb, slot, LAYOUT)
+    x = _dot(q, k, tl.zeros((BM, BN), tl.float32), LAYOUT) * (SCALE * 1.4426950408889634) - center[:, None]
+    full = base + BN <= length - QLEN + 1
+    if WINDOW:
+        full &= base >= length - WINDOW
+    if not full:
+        x = tl.where(_visible(base, length, m, n, QLEN, WINDOW), x, -float('inf'))
+    p = tl.exp2(x).to(tl.bfloat16)
+    v = _visible_value(_load_packed_operand(vb, slot, LAYOUT), base, length, n, QLEN, WINDOW, BN, LAYOUT)
+    # Normalize the same BF16 probabilities that weight V, through the matrix engine.
+    weight = _dot(p, tl.full((BN, 16), 1.0, tl.bfloat16), weight, LAYOUT)
+    acc = _dot(p, v, acc, LAYOUT)
+    return acc, weight
+
+
+@triton.jit
+def _online_replay(q, kd, vd, kb, vb, Table, row, h, first, end, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr,
+                   BM: tl.constexpr, BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr, KH: tl.constexpr):
+    # Stable online softmax for score ranges the fixed reference cannot hold.
+    maximum = tl.full((BM, ), -float('inf'), tl.float32)
+    denom = tl.zeros((BM, ), tl.float32)
+    acc = tl.zeros((BM, 64), tl.float32)
+    for base in range(first, end, BN):
+        phys = tl.load(Table + row + base // 64)
+        tlx.workgroup_barrier()
+        _load_kv_fused(kd, vd, tlx.local_view(kb, 0), tlx.local_view(vb, 0), [(phys * KH + h) * 8, 0])
+        tlx.async_amd_descriptor_wait(0)
+        acc, maximum, denom = _ring_compute(q, kb, vb, 0, acc, maximum, denom, base, length, m, n, QLEN, WINDOW, BM, BN,
+                                            LAYOUT, SCALE)
+    return acc, maximum, denom
+
+
 @triton.jit(do_not_specialize=["TS", "NP"])
 def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS, NS: tl.constexpr, BN: tl.constexpr,
                BM: tl.constexpr, WINDOW: tl.constexpr, PACKED: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr,
                NP, REG: tl.constexpr, KH: tl.constexpr, ROTATE: tl.constexpr, HEAD_FIRST: tl.constexpr,
-               CAPS: tl.constexpr, LIVE: tl.constexpr, HINT: tl.constexpr, RING: tl.constexpr, DEEP: tl.constexpr):
+               CAPS: tl.constexpr, LIVE: tl.constexpr, HINT: tl.constexpr, RING: tl.constexpr, DEEP: tl.constexpr,
+               DEPTH: tl.constexpr, RING_MIN: tl.constexpr, FIXED: tl.constexpr):
     b = tl.program_id(1) if HEAD_FIRST else tl.program_id(0)
     h = tl.program_id(0) if HEAD_FIRST else tl.program_id(1)
     s = tl.program_id(2)
@@ -173,7 +259,7 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
     maximum = tl.full((BM, ), -float('inf'), tl.float32)
     denom = tl.zeros((BM, ), tl.float32)
     acc = tl.zeros((BM, 64), tl.float32)
-    STAGES: tl.constexpr = 3 if RING else 2
+    STAGES: tl.constexpr = DEPTH if RING else 2
     if PACKED:
         kd = tl.make_tensor_descriptor(K, [NP.to(tl.int64) * KH * 8, 512], [512, 1], [8, 512])
         vd = tl.make_tensor_descriptor(V, [NP.to(tl.int64) * KH * 8, 512], [512, 1], [8, 512])
@@ -187,29 +273,76 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
     # Deeper prefetch helps long q1 partitions when the grid is underfilled.
     # Keep the lower-register schedule above four CTAs per gfx1250 CU.
     # Capacity can rule it out; the actual sequence length chooses the path.
-    if RING and tl.cdiv(end - first, BN) >= 4:
+    if RING and tl.cdiv(end - first, BN) >= RING_MIN:
+        row = b.to(tl.int64) * TS
         # All startup copies dominate the steady loop; no conditional fill.
-        for j in tl.static_range(0, 2):
-            phys = tl.load(Table + b.to(tl.int64) * TS + (first + j * BN) // 64)
+        for j in tl.static_range(0, DEPTH - 1):
+            phys = tl.load(Table + row + (first + j * BN) // 64)
             _load_kv_fused(kd, vd, tlx.local_view(kb, j), tlx.local_view(vb, j), [(phys * KH + h) * 8, 0])
-        for base in range(first, end - 2 * BN, BN):
-            slot = ((base - first) // BN) % 3
-            next_slot = (slot + 2) % 3
-            phys = tl.load(Table + b.to(tl.int64) * TS + (base + 2 * BN) // 64)
-            tlx.async_amd_descriptor_wait(1)
-            # The free stage held the preceding iteration, whose readers must finish.
-            tlx.workgroup_barrier()
-            _load_kv_fused(kd, vd, tlx.local_view(kb, next_slot), tlx.local_view(vb, next_slot),
+        if FIXED:
+            # A window can hide every key of its first tile from the later
+            # query rows; its second tile is visible to all of them.
+            REF: tl.constexpr = 1 if WINDOW else 0
+            START: tl.constexpr = REF + 1
+            phys = tl.load(Table + row + (first + (DEPTH - 1) * BN) // 64)
+            _load_kv_fused(kd, vd, tlx.local_view(kb, DEPTH - 1), tlx.local_view(vb, DEPTH - 1),
                            [(phys * KH + h) * 8, 0])
-            acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN, WINDOW,
-                                                BM, BN, LAYOUT, SCALE)
-        tail = first + (tl.cdiv(end - first, BN) - 2) * BN
-        for j in tl.static_range(0, 2):
-            base = tail + j * BN
-            slot = ((base - first) // BN) % 3
-            tlx.async_amd_descriptor_wait(2 - 1 - j)
-            acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN, WINDOW,
-                                                BM, BN, LAYOUT, SCALE)
+            tlx.async_amd_descriptor_wait(DEPTH - 1 - REF)
+            acc, weight, reference, center = _reference_tile(q, kb, vb, REF, first + REF * BN, length, m, n, QLEN,
+                                                             WINDOW, BM, BN, LAYOUT, SCALE)
+            if WINDOW:
+                acc, weight = _fixed_tile(q, kb, vb, 0, acc, weight, center, first, length, m, n, QLEN, WINDOW, BM, BN,
+                                          LAYOUT, SCALE)
+                phys = tl.load(Table + row + (first + DEPTH * BN) // 64)
+                # Both consumed stages are free once every wave has read them.
+                tlx.workgroup_barrier()
+                _load_kv_fused(kd, vd, tlx.local_view(kb, 0), tlx.local_view(vb, 0), [(phys * KH + h) * 8, 0])
+            slot = START % DEPTH
+            for base in range(first + START * BN, end - (DEPTH - 1) * BN, BN):
+                next_slot = tl.where(slot == 0, DEPTH - 1, slot - 1)
+                phys = tl.load(Table + row + (base + (DEPTH - 1) * BN) // 64)
+                tlx.async_amd_descriptor_wait(DEPTH - 2)
+                # The free stage held the preceding iteration, whose readers must finish.
+                tlx.workgroup_barrier()
+                _load_kv_fused(kd, vd, tlx.local_view(kb, next_slot), tlx.local_view(vb, next_slot),
+                               [(phys * KH + h) * 8, 0])
+                acc, weight = _fixed_tile(q, kb, vb, slot, acc, weight, center, base, length, m, n, QLEN, WINDOW, BM,
+                                          BN, LAYOUT, SCALE)
+                slot = tl.where(slot == DEPTH - 1, 0, slot + 1)
+            tail = first + (tl.cdiv(end - first, BN) - (DEPTH - 1)) * BN
+            for j in tl.static_range(0, DEPTH - 1):
+                tlx.async_amd_descriptor_wait(DEPTH - 2 - j)
+                acc, weight = _fixed_tile(q, kb, vb, slot, acc, weight, center, tail + j * BN, length, m, n, QLEN,
+                                          WINDOW, BM, BN, LAYOUT, SCALE)
+                slot = tl.where(slot == DEPTH - 1, 0, slot + 1)
+            denom = tl.sum(weight, 1) * 0.0625
+            # Overflowed weights or sums, and rows whose reference tile was
+            # fully masked, replay the partition with online softmax.
+            abnormal = (reference == -float('inf')) | ~(denom < 1.0e18) | ~(tl.sum(tl.abs(acc), 1) < 3.0e38)
+            if tl.sum((abnormal & (m < QLEN * 8)).to(tl.int32), 0) > 0:
+                acc, maximum, denom = _online_replay(q, kd, vd, kb, vb, Table, row, h, first, end, length, m, n, QLEN,
+                                                     WINDOW, BM, BN, LAYOUT, SCALE, KH)
+            else:
+                maximum = center
+        else:
+            for base in range(first, end - (DEPTH - 1) * BN, BN):
+                slot = ((base - first) // BN) % DEPTH
+                next_slot = (slot + DEPTH - 1) % DEPTH
+                phys = tl.load(Table + row + (base + (DEPTH - 1) * BN) // 64)
+                tlx.async_amd_descriptor_wait(DEPTH - 2)
+                # The free stage held the preceding iteration, whose readers must finish.
+                tlx.workgroup_barrier()
+                _load_kv_fused(kd, vd, tlx.local_view(kb, next_slot), tlx.local_view(vb, next_slot),
+                               [(phys * KH + h) * 8, 0])
+                acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN,
+                                                    WINDOW, BM, BN, LAYOUT, SCALE)
+            tail = first + (tl.cdiv(end - first, BN) - (DEPTH - 1)) * BN
+            for j in tl.static_range(0, DEPTH - 1):
+                base = tail + j * BN
+                slot = ((base - first) // BN) % DEPTH
+                tlx.async_amd_descriptor_wait(DEPTH - 2 - j)
+                acc, maximum, denom = _ring_compute(q, kb, vb, slot, acc, maximum, denom, base, length, m, n, QLEN,
+                                                    WINDOW, BM, BN, LAYOUT, SCALE)
     elif DEEP and step >= 8 and first + 2 * BN < end:
         # These four copies dominate the steady loop, so wait(2) keeps the
         # next tile in flight. Conditional startup copies force full waits.
@@ -325,7 +458,7 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
         # Store only real query rows, including for the padded q_len=1 tile.
         # Raw FP32 numerators avoid a divide/multiply pair across the merge.
         offset = ((b.to(tl.int64) * KH + h) * NS + s) * (QLEN * 8) + m
-        if RING and tl.cdiv(end - first, BN) >= 4:
+        if RING and tl.cdiv(end - first, BN) >= RING_MIN:
             # Amortize the store conversion only on partitions that use the ring.
             stored_acc = tlx.require_layout(tlx.release_layout(acc),
                                             tlx.layout(shape=((8, 4, 4), (8, 4)), stride=((8, 64, 256), (1, 1024))))
@@ -407,7 +540,7 @@ def _reduce(Part, Stats, Out, Lengths, WINDOW: tl.constexpr, QLEN: tl.constexpr,
                 _reduce_impl(Part, Stats, Out, QLEN, BM, NS, BS, RM, KH, RD, True, used)
 
 
-def _select_config(batch, qlen, max_context_len, window=0, kv_heads=2):
+def _select_config(batch, qlen, max_context_len, window=0, kv_heads=2, packed=False):
     """Frozen dispatch rules; no on-device tuning or data-dependent host reads."""
     active = min(max_context_len, window + qlen + 62) if window else max_context_len
     short = active <= 2176
@@ -463,12 +596,32 @@ def _select_config(batch, qlen, max_context_len, window=0, kv_heads=2):
             splits = triton.cdiv(1024, groups)
         elif groups > 160:
             splits = triton.cdiv(2048, groups)
+    if packed and qlen > 1 and window and short and groups >= 512:
+        # A dense window finishes sooner in one fixed-reference ring partition
+        # than in split partials that a second launch must merge.
+        splits = 1
     reduce_rows = min(8, max(1, 128 // triton.next_power_of_2(splits))) if groups >= 64 and qlen > 1 else 1
     # Pair q1 head rows; each reduction CTA covers 32 output channels.
     if qlen == 1 and 1 < splits <= 128:
         reduce_rows = 2
     reduce_warps = 4 if splits >= 256 else 1
     return splits, warps, reduce_rows, reduce_warps
+
+
+def _ring_plan(groups, splits, window, tiles):
+    """(K/V stages, fixed softmax reference) of the speculative-decode ring.
+
+    A fixed reference drops the running maximum and its accumulator rescaling
+    from every tile, at the price of a reference tile per partition: it needs
+    partitions of eight or more tiles. Deeper staging hides copy latency once
+    partitions outnumber the wave slots; it costs LDS, hence residency, below
+    that.
+    """
+    if window:
+        if splits == 1 and groups >= 512:
+            return (4 if groups >= 1024 else 5), True
+        return 3, False
+    return (4 if groups >= 512 else 3), tiles >= 8 * splits
 
 
 @lru_cache(maxsize=256)
@@ -524,7 +677,8 @@ def _plan(query, key_cache, value_cache, block_tables, query_length, sliding_win
         raise InvalidInput("cache exceeds the tensor descriptor coordinate range")
     if sliding_window >= max_context_len:
         sliding_window = 0
-    return batch, sliding_window, _select_config(batch, query_length, max_context_len, sliding_window, kv_heads)
+    return batch, sliding_window, _select_config(batch, query_length, max_context_len, sliding_window, kv_heads,
+                                                 key_cache.ndim == 5)
 
 
 def _workspace_shapes(batch, query_length, splits, kv_heads):
@@ -635,15 +789,20 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     table_width = block_tables.shape[1]
     cap_tiles = min(table_width, triton.cdiv(window + query_length + 62, 64)) if window else table_width
     hint = query_length == 1 and live and window == 0 and splits <= table_width
-    ring = packed and query_length > 1 and cap_tiles >= 4 * splits
+    depth, fixed = _ring_plan(batch * kv_heads, splits, window, cap_tiles)
+    # The fixed-reference prologue peels one tile, or two under a window.
+    ring_min = max(4, (depth + 1 if window else depth) if fixed else depth - 1)
+    ring = packed and query_length > 1 and cap_tiles >= ring_min * splits
     deep = (packed and query_length == 1 and batch * kv_heads <= 16 and window == 0 and splits > 1
             and table_width > 7 * splits and batch * kv_heads * splits <= 1024)
-    # Bound register use so the prefetch ring can retain five resident waves.
+    # Split rings need room for live operands: a five-wave target spills with
+    # the current compiler. Retain that target for unsplit/fallback schedules.
     _partition[grid](query, key_cache, value_cache, block_tables, context_lens, partial, stats,
                      out, query_length, block_tables.shape[1], splits, 64,
                      max(16, triton.next_power_of_2(query_length * 8)), window, key_cache.ndim == 5, layout, sm_scale,
-                     key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep,
-                     num_warps=warps, waves_per_eu=5 if query_length > 1 and key_cache.ndim == 5 else 0)
+                     key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep, depth,
+                     ring_min, fixed and ring, num_warps=warps,
+                     waves_per_eu=(4 if ring and splits > 1 else 5) if query_length > 1 and packed else 0)
     if splits > 1:
         reduce_columns = 32 if query_length == 1 and splits <= 128 else 64
         _reduce[(triton.cdiv(query_length * 8, reduce_rows), batch * kv_heads,
