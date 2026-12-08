@@ -9,12 +9,12 @@ import pytest
 import torch
 
 from third_party.tlx.tutorials.amd_muse_spark_decode.benchmark import bf16_distance, error_stats, fp8_distance, mailbox_snapshot
-from third_party.tlx.tutorials.amd_muse_spark_decode.experts import interleave_gate_up, shuffle_gdot, swizzle_scales
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.experts import interleave_gate_up, shuffle_gdot, swizzle_scales
 from third_party.tlx.tutorials.amd_muse_spark_decode.fixtures import make_batch, mark_sliding_window_edges
-from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.muse_spark import layer
-from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.plan import launch_tag
-from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.weights import bf16_tiles, dequantize_mxfp4
-from third_party.tlx.tutorials.amd_muse_spark_decode.peer import WORLD, topology_issue
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.plan import launch_tag
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles, dequantize_mxfp4
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.peer import WORLD, topology_issue
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import cache_reference, mxfp4_roundtrip
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import pool_accumulation_reference
 from third_party.tlx.tutorials.amd_muse_spark_decode.runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs

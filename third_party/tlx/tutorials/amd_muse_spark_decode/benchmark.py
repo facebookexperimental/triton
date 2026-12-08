@@ -18,15 +18,19 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .fixtures import logical_weights, make_batch, make_verify_batch, mark_sliding_window_edges, pack
-from .kernels.muse_spark import layer
-from .kernels.plan import launch_tag
-from .peer import WORLD, topology_issue
+from triton.tlx.ops import muse_decode_layer, muse_decode_layer_workspace
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950 import _Weights
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.packing import LayerWeights
+
+from .fixtures import logical_weights, make_batch, make_verify_batch, mark_sliding_window_edges
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.plan import launch_tag
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.peer import WORLD, topology_issue
 from .reference import attention, attention_residual, cache_reference, expert_reference, ffn_tail, layer_reference
 from .reference import moe_input_reference, pool_accumulation_reference, pool_reference, rank_gather, route_reference
 from .runtime import WINDOW
-from .serving import MAX_Q_LEN as VERIFY_ROWS
-from .serving import WIDTHS, Runner
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950._runner import MAX_Q_LEN as VERIFY_ROWS
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950._runner import WIDTHS
 
 
 def fp8_distance(actual, expected):
@@ -149,18 +153,30 @@ def error_stats(actual, expected, group_width):
     }
 
 
-def prepare_case(runner, packed, batch, *, full, q_len):
-    runner.add_layer(1, packed, full=full)
-    runner.precompile(len(batch.lengths), q_len)
-    runner.bind(caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1])
+def prepare_case(workspace, packed, batch, *, q_len):
+    workspace.prepare({1: packed}, caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1],
+                      shapes=((len(batch.lengths), q_len), ))
 
 
-def launch(runner, batch, h_out, a_out, *, q_len=1):
-    """One layer through the serving API; the tutorial uses layer slot 1 for both kinds of layer."""
-    rows = len(batch.lengths)
-    runner.launch(1, batch.h_owned, batch.a, seq_lens=batch.seq_len[q_len - 1::q_len], k_cache=batch.k_cache,
-                  v_cache=batch.v_cache, page_table=batch.page_table[::q_len], write_slots=batch.slots, rows=rows,
-                  q_len=q_len, whole_rows=True, out=h_out, attn_out=a_out)
+def launch(workspace, packed, batch, h_out, a_out, *, q_len=1, cos_sin):
+    """One public op launch and its automatic mailbox generation advance."""
+    muse_decode_layer(
+        batch.a,
+        batch.h_owned,
+        packed,
+        workspace,
+        1,
+        positions=None,
+        seq_lens=batch.seq_len[q_len - 1::q_len].contiguous(),
+        k_cache=batch.k_cache,
+        v_cache=batch.v_cache,
+        page_table=batch.page_table[::q_len],
+        cache_loc=batch.slots,
+        q_len=q_len,
+        cos_sin=cos_sin,
+        out=a_out,
+        new_stream=h_out,
+    )
 
 
 def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False, replay=True, diagnostics_dir=None,
@@ -172,10 +188,10 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
     kind = "full" if full else "sliding"
     cell = "tie" if exact else f"d{width}-{kind}" if q_len == 1 else f"v{width // q_len}x{q_len}-{kind}"
     cell_cosines = []
-    prepare_case(runner, packed, batch, full=full, q_len=q_len)
+    prepare_case(runner, packed, batch, q_len=q_len)
 
     def call():
-        launch(runner, batch, h_out, a_out, q_len=q_len)
+        launch(runner, packed, batch, h_out, a_out, q_len=q_len, cos_sin=logical["cos_sin"])
 
     def compare_close(label, check, failures):
         try:
@@ -204,7 +220,7 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
             full=full,
             trace=trace,
         )
-        actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step, full, width, q_len)
+        actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step - 1, full, width, q_len)
         failures = []
         if bad_tags:
             failures.append(f"unexpected mailbox tags: {bad_tags}")
@@ -406,14 +422,14 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
 def advance(runner, group):
     torch.cuda.synchronize()
     dist.barrier(group=group)
-    runner.end_step()
 
 
-def run_correctness(runner, device, rank, group, logical, packed, args):
+def run_correctness(runner, device, rank, group, logical, args):
     passes = []
     if args.diagnostics_dir is not None:
         args.diagnostics_dir.mkdir(parents=True, exist_ok=True)
     for full in args.kinds:
+        packed = _Weights(LayerWeights.prepare(**logical), full)
         for width in args.widths:
             lengths = (2049, 16, 2047, 17, 1, 2048, 15, 2046, 4100, 33, 2050, 64, 2, 3000, 31, 2045)[:width]
             batch = make_batch(device, rank, lengths, args.seed)
@@ -434,7 +450,7 @@ def run_correctness(runner, device, rank, group, logical, packed, args):
     # Equal router logits exercise the lowest-ID rule and deterministic cache rounding.
     zero = dict(logical, qkvg=torch.zeros_like(logical["qkvg"]), router=torch.zeros_like(logical["router"]),
                 router_bias=torch.zeros_like(logical["router_bias"]))
-    tie = replace(packed, qkvg=torch.zeros_like(packed.qkvg), router=zero["router"], router_bias=zero["router_bias"])
+    tie = _Weights(LayerWeights.prepare(**zero), False)
     batch = make_batch(device, rank, (1, ), args.seed + 1)
     passes.append(
         check_case(runner, rank, False, batch, zero, tie, group, exact=True, replay=False,
@@ -457,20 +473,21 @@ def measure(fn, runner, group):
     return elapsed.item()
 
 
-def run_benchmarks(runner, device, rank, group, logical, packed, args):
+def run_benchmarks(runner, device, rank, group, logical, args):
     records = []
     if rank == 0:
         print(
             f"environment torch={torch.__version__} hip={torch.version.hip} "
             f"gpu={torch.cuda.get_device_name(device)} ranks={WORLD}", flush=True)
     for full in args.kinds:
+        packed = _Weights(LayerWeights.prepare(**logical), full)
         for width in args.widths:
             for context in args.contexts:
                 batch = make_batch(device, rank, (context, ) * width, args.seed)
                 h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
 
                 def fused():
-                    launch(runner, batch, h_out, a_out)
+                    launch(runner, packed, batch, h_out, a_out, cos_sin=logical["cos_sin"])
 
                 def staged():
                     layer_reference(logical, batch.h, batch.a, batch.lengths, batch.slots, batch.page_table,
@@ -478,7 +495,7 @@ def run_benchmarks(runner, device, rank, group, logical, packed, args):
 
                 cell = f"d{width} {'full' if full else 'sliding'} ctx={context}"
                 warm_start = time.monotonic()
-                prepare_case(runner, packed, batch, full=full, q_len=1)
+                prepare_case(runner, packed, batch, q_len=1)
                 advance(runner, group)
                 fused()
                 torch.cuda.synchronize()
@@ -545,14 +562,13 @@ def main():
     timeout = timedelta(minutes=5)
     dist.init_process_group("nccl", timeout=timeout)
     group = dist.new_group(backend="gloo", timeout=timeout)
-    runner = Runner(rank=rank, cpu_group=group, device=device)
+    runner = muse_decode_layer_workspace(device, cpu_group=group)
     logical = logical_weights(device, rank, args.seed, max(4100, *args.contexts))
-    packed = pack(logical)
     passed = True
     if args.mode == "correctness":
-        passed = run_correctness(runner, device, rank, group, logical, packed, args)
+        passed = run_correctness(runner, device, rank, group, logical, args)
     else:
-        run_benchmarks(runner, device, rank, group, logical, packed, args)
+        run_benchmarks(runner, device, rank, group, logical, args)
     runner.close()
     dist.destroy_process_group(group)
     dist.destroy_process_group()

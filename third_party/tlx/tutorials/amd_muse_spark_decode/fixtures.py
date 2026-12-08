@@ -5,8 +5,7 @@ from dataclasses import dataclass, replace
 
 import torch
 
-from .experts import slice_shapes
-from .packing import LayerWeights
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.experts import slice_shapes
 from .runtime import PAGE_SIZE, WINDOW
 
 WORLD = 8
@@ -126,7 +125,3 @@ def mark_sliding_window_edges(batch):
         k[stale_slot] = expired
         v[stale_slot] = expired
         v[first_slot] = edge
-
-
-def pack(weights):
-    return LayerWeights.prepare(**weights)

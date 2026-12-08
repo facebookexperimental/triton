@@ -1,33 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Framework-neutral serving interface for the Muse Spark Open decode layer.
-
-A serving framework drives the layer launch through three steps, using plain
-PyTorch tensors only:
-
-1. ``pack_layer`` packs one decoder layer's checkpoint tensors on one TP8 rank
-   (BF16 projections in N16 tiles, this rank's router columns, FP32 norm gains
-   and residual-gate coefficients). ``build_experts`` gathers this rank's
-   slices of every MXFP4 expert from the EP8 layout a checkpoint loader keeps
-   (32 whole experts a rank). It is collective over the TP device group.
-2. ``Runner`` owns the peer mailboxes, the residual hand-off buffers and the
-   compiled launch variants. ``precompile`` compiles every variant of a width
-   at startup. ``bind`` recompiles on the real caches and expert slices and
-   reserves fixed-stride page tables. ``launch`` then only launches, and is
-   CUDA-graph capturable.
-3. After a step's last launch, ``end_step`` advances the mailbox tag.
-
-A launch runs a whole MXFP4 layer: q | k | v | gate, the KV write and the
-attention, o_proj and its TP reduction, the residual gate, the router and
-top-8, the pooler, the experts, the unpooler and the FFN boundary. It takes up
-to 16 one-token decode requests, or up to two DFlash2 verify requests of up
-to 8 rows (16 rows in all). The KV cache is FP8 E4M3 in 16-token pages (or
-BF16 in 64-token pages). Sliding-window layers attend to ``WINDOW`` keys
-including their own.
-
-Between two consecutive launches each rank keeps only its 1024 residual
-columns (``whole_rows=False``). A launch whose output the framework reads
-writes whole rows instead.
-"""
+"""Private gfx950 host-side packing, mailbox state, and launch helpers."""
 
 from __future__ import annotations
 
@@ -36,9 +8,8 @@ import logging
 
 import torch
 
-from .experts import EXPERTS, prepare, prepared_layout, slice_shapes
-from .kernels.weights import bf16_tiles
-from .packing import HIDDEN, OWNED, POOL_OWNED, WORLD, LayerWeights
+from .experts import prepare, prepared_layout, slice_shapes
+from .packing import HIDDEN, OWNED, WORLD, LayerWeights
 
 logger = logging.getLogger(__name__)
 
@@ -109,61 +80,10 @@ def map_slots(slots: torch.Tensor, rows: int, index_map: torch.Tensor | None = N
     return slots.to(torch.int32)
 
 
-def _flat_f32(t: torch.Tensor) -> torch.Tensor:
-    return t.reshape(-1).float().contiguous()
-
-
 def _check(t: torch.Tensor, name: str, dtype, shape) -> torch.Tensor:
     if t.dtype != dtype or tuple(t.shape) != tuple(shape):
         raise ValueError(f"{name}: {t.dtype} {tuple(t.shape)}, expected {dtype} {tuple(shape)}")
     return t
-
-
-@torch.no_grad()
-def pack_layer(*, rank: int, qkvg, o, attn_gate, pre_ffn_norm, router, router_bias, pre_expert_proj, pre_expert_norm,
-               post_expert_norm, post_expert_proj, post_ffn_norm, ffn_gate, next_attn_norm, cos_sin,
-               experts=None) -> LayerWeights:
-    """Pack one decoder layer for rank ``rank`` of TP8 from checkpoint tensors.
-
-    Args:
-        qkvg: BF16 ``[2304, 8192]``, this rank's q | k | v | output-gate rows (attention TP shard).
-        o: BF16 ``[8192, 1024]``, this rank's o_proj input columns.
-        attn_gate, ffn_gate: ``(alpha, beta)`` of the post-attention and post-FFN residual gates, ``[8192]`` each
-            (any float dtype; flattened to FP32).
-        pre_ffn_norm, post_ffn_norm, next_attn_norm: effective RMSNorm gains ``weight + gain_center``, ``[8192]``.
-            ``next_attn_norm`` is the next layer's input norm, folded into this launch's output.
-        router: FP32 ``[8192, 256]`` (the checkpoint's ``[hidden, experts]``). router_bias: FP32 ``[256]``.
-        pre_expert_proj: BF16 ``[4096, 8192]`` pooler. post_expert_proj: BF16 ``[8192, 4096]`` unpooler.
-        pre_expert_norm, post_expert_norm: effective gains, ``[4096]``.
-        cos_sin: FP32 ``[positions, 64]`` rotary table (any table on a NoPE layer).
-        experts: ``build_experts``'s output, or None to add it later with ``dataclasses.replace``.
-    """
-    own = slice(rank * OWNED, (rank + 1) * OWNED)
-    pool_own = slice(rank * POOL_OWNED, (rank + 1) * POOL_OWNED)
-    _check(qkvg, "qkvg", torch.bfloat16, (QKVG_ROWS, HIDDEN))
-    _check(o, "o", torch.bfloat16, (HIDDEN, OWNED))
-    _check(router, "router", torch.float32, (HIDDEN, EXPERTS))
-    alpha1, beta1 = (_flat_f32(t) for t in attn_gate)
-    alpha2, beta2 = (_flat_f32(t) for t in ffn_gate)
-    return LayerWeights(
-        qkvg=bf16_tiles(qkvg),
-        o=bf16_tiles(o),
-        alpha1=alpha1[own],
-        beta1=beta1[own],
-        pre_gain=pre_ffn_norm.float()[own].contiguous(),
-        router=router[own].t().contiguous(),
-        router_bias=router_bias.contiguous(),
-        pool=bf16_tiles(pre_expert_proj[pool_own]),
-        pre_exp_gain=pre_expert_norm.float().contiguous(),
-        pen_gain=post_expert_norm.float()[pool_own].contiguous(),
-        post=bf16_tiles(post_expert_proj[own]),
-        post_gain=post_ffn_norm.float().contiguous(),
-        alpha2=alpha2[own],
-        beta2=beta2,
-        in_gain=next_attn_norm.float().contiguous(),
-        cos_sin=cos_sin,
-        experts=experts,
-    )
 
 
 def w13_part(t: torch.Tensor, dest: int, world: int = WORLD) -> torch.Tensor:
@@ -186,11 +106,6 @@ def expert_parts(w13, s13, w2, s2, world: int = WORLD) -> tuple:
         torch.stack([part(t, d, world)
                      for d in range(world)]).contiguous()
         for part, t in ((w13_part, w13), (w13_part, s13), (w2_part, w2), (w2_part, s2)))
-
-
-def layer_bytes(world: int = WORLD) -> int:
-    """One layer's prepared expert slices on one rank, in bytes."""
-    return sum(shape[0] * stride[0] for shape, stride in prepared_layout(world).values())
 
 
 @torch.no_grad()
@@ -428,7 +343,7 @@ class Runner:
     def launch(self, layer_idx: int, residual: torch.Tensor, attn_input: torch.Tensor, *, seq_lens: torch.Tensor,
                k_cache: torch.Tensor, v_cache: torch.Tensor, page_table: torch.Tensor, write_slots: torch.Tensor,
                rows: int, q_len: int = 1, positions: torch.Tensor | None = None, whole_rows: bool | None = None,
-               out: torch.Tensor | None = None,
+               out: torch.Tensor | None = None, cos_sin: torch.Tensor | None = None,
                attn_out: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Run layer ``layer_idx`` on ``rows`` rows (``q_len`` rows a request) on the current stream.
 
@@ -480,9 +395,12 @@ class Runner:
         seq_len = self._memoized(("lens", seq_lens.data_ptr(), rows, q_len), lambda: row_lengths(seq_lens, rows, q_len))
         slots = self._memoized(("slots", write_slots.data_ptr(), rows), lambda: map_slots(write_slots, rows))
         table, stride = self._table(page_table, requests)
-        launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, entry.weights, rank=self.rank,
-                    full=entry.full, rows=rows, q_len=q_len, whole_rows=whole, h=h, a=attn_input, h_out=h_out,
-                    a_out=a_out, seq_len=seq_len, slots=slots, page_table=table, table_stride=stride, k_cache=k_cache,
+        weights = entry.weights
+        if cos_sin is not None and cos_sin is not weights.cos_sin:
+            weights = dataclasses.replace(weights, cos_sin=cos_sin)
+        launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, weights, rank=self.rank, full=entry.full,
+                    rows=rows, q_len=q_len, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out,
+                    seq_len=seq_len, slots=slots, page_table=table, table_stride=stride, k_cache=k_cache,
                     v_cache=v_cache, kv_page=self.kv[1], window=self.window)
         return h_out, a_out
 

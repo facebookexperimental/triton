@@ -1,7 +1,7 @@
-"""Public launch interface for a single plain-decode layer on TP8 (``serving.py`` has the serving API)."""
+"""Private plain-decode test helper for the original layer launch."""
 
-from . import serving
-from .kernels.muse_spark import layer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner as serving
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer
 
 WIDTHS = serving.WIDTHS
 PAGE_SIZE = serving.PAGE_SIZE

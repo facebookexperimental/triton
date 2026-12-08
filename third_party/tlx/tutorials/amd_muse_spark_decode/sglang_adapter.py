@@ -3,7 +3,7 @@
 
 The tutorial does not import this file. Copy it to ``python/sglang/srt/rocm_muse_spark/tlx_monokernel.py`` in
 SGLang (``zztbit/sglang`` branch ``muse-fbtriton-tlx``), next to ``tlx_ops.py``. It launches the layer from the
-installed fbtriton (``triton.language.extra.tlx.tutorials.amd_muse_spark_decode.serving``) and maps SGLang's ROCm
+installed fbtriton (``triton.tlx.ops.muse_decode_layer``) and maps SGLang's ROCm
 Muse Spark modules, ``forward_batch`` and the aiter sliding-window KV pool onto that API.
 
 Switch: ``SGLANG_TLX_MONOKERNEL=1`` (off by default; when it is off, nothing here runs).
@@ -58,12 +58,16 @@ logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_TLX_MONOKERNEL", "0") == "1"
 WIDTHS = (1, 2, 4, 8, 16)
+WINDOW = 2047
+HIDDEN = 8192
+POOLED = 4096
+WORLD = 8
 FP8 = torch.float8_e4m3fn
 
 
 def serving():
     """The framework-neutral layer API shipped with fbtriton."""
-    from triton.language.extra.tlx.tutorials.amd_muse_spark_decode import serving as api
+    from triton.tlx import ops as api
 
     return api
 
@@ -107,19 +111,29 @@ def kernel_layers(layers) -> list[int]:
     return out
 
 
-def pack(api, layers, i: int, rank: int, cos_sin) -> object:
-    """Layer ``i`` packed for rank ``rank`` (``serving.pack_layer``) from SGLang's modules."""
-    layer, attn, moe = layers[i], layers[i].self_attn, layers[i].mlp
-    return api.pack_layer(rank=rank, qkvg=attn.qkv_proj.weight.data, o=attn.o_proj.weight.data,
-                          attn_gate=gate_coefficients(layer.post_attention_residual_gate),
-                          pre_ffn_norm=effective_gain(layer.pre_feedforward_layernorm), router=moe.router.weight.data,
-                          router_bias=moe.expert_bias.data, pre_expert_proj=moe.pre_expert_proj.weight.data,
-                          pre_expert_norm=effective_gain(moe.pre_expert_norm), post_expert_norm=effective_gain(
-                              moe.post_expert_norm), post_expert_proj=moe.post_expert_proj.weight.data,
-                          post_ffn_norm=effective_gain(layer.post_feedforward_layernorm),
-                          ffn_gate=gate_coefficients(layer.post_feedforward_residual_gate),
-                          next_attn_norm=effective_gain(layers[i + 1].self_attn.pre_attn_norm),
-                          cos_sin=attn.rotary_emb.cos_sin_cache.data if attn.rotary_emb is not None else cos_sin)
+def expert_tensors(experts):
+    return (experts.w13_weight, experts.w13_weight_scale, experts.w2_weight, experts.w2_weight_scale)
+
+
+def layer_tensors(layers, i: int, rank: int, cos_sin) -> dict:
+    """Extract rank-local dense tensors and the stored EP-local experts."""
+    layer = layers[i]
+    attn, moe = layer.self_attn, layer.mlp
+    own = slice(rank * (HIDDEN // WORLD), (rank + 1) * (HIDDEN // WORLD))
+    pooled = slice(rank * (POOLED // WORLD), (rank + 1) * (POOLED // WORLD))
+    a1, b1 = (t.reshape(-1).float() for t in gate_coefficients(layer.post_attention_residual_gate))
+    a2, b2 = (t.reshape(-1).float() for t in gate_coefficients(layer.post_feedforward_residual_gate))
+    w13, s13, w2, s2 = (t.data for t in expert_tensors(moe.experts))
+    return dict(qkvg=attn.qkv_proj.weight.data, o=attn.o_proj.weight.data, alpha1=a1[own], beta1=b1[own],
+                pre_gain=effective_gain(layer.pre_feedforward_layernorm).float()[own],
+                router=moe.router.weight.data[own].T.contiguous(), router_bias=moe.expert_bias.data,
+                pool=moe.pre_expert_proj.weight.data[pooled], pre_exp_gain=effective_gain(moe.pre_expert_norm).float(),
+                pen_gain=effective_gain(moe.post_expert_norm).float()[pooled],
+                post=moe.post_expert_proj.weight.data[own],
+                post_gain=effective_gain(layer.post_feedforward_layernorm).float(), alpha2=a2[own], beta2=b2,
+                in_gain=effective_gain(layers[i + 1].self_attn.pre_attn_norm).float(),
+                cos_sin=attn.rotary_emb.cos_sin_cache.data if attn.rotary_emb is not None else cos_sin, w13=w13,
+                s13=s13, w2=w2, s2=s2)
 
 
 def config_reasons(parallel, kv_cache_dtype, page_size, q_len) -> list[str]:
@@ -177,8 +191,6 @@ def keeps_stored_experts(experts) -> bool:
 
 def build(model):
     """The monokernel of a loaded ``MuseSpark1xModel`` on this rank, or None (logged). Collective over TP."""
-    import torch.distributed as dist
-
     from sglang.srt.runtime_context import get_model, get_parallel, get_schedule, get_spec
 
     p, spec = get_parallel(), get_spec()
@@ -192,9 +204,7 @@ def build(model):
     if not kernel_layers(list(model.layers)):
         logger.warning("TLX monokernel off: no layer kept its stored MXFP4 experts")
         return None
-    mono = TlxMonokernel(model, p, q_len)
-    dist.barrier(group=p.tp_group.cpu_group)  # a first launch must not wait on a rank still compiling
-    return mono
+    return TlxMonokernel(model, p, q_len)
 
 
 class TlxMonokernel:
@@ -209,20 +219,18 @@ class TlxMonokernel:
         layers = self.modules = list(model.layers)
         self.layers = frozenset(kernel_layers(layers))
         device = layers[0].self_attn.qkv_proj.weight.device
-        self.runner = api.Runner(rank=self.rank, world=parallel.tp_size, cpu_group=self.cpu_group,
-                                 device_group=self.device_group, device=device, kv=(FP8, 16))
-        cos_sin = next(m.self_attn.rotary_emb.cos_sin_cache.data for m in layers if m.self_attn.rotary_emb is not None)
-        for i in sorted(self.layers):
+        self.workspace = api.muse_decode_layer_workspace(device, group=self.device_group, cpu_group=self.cpu_group)
+        self.cos_sin = next(m.self_attn.rotary_emb.cos_sin_cache.data
+                            for m in layers
+                            if m.self_attn.rotary_emb is not None)
+        for i in self.layers:
             experts = layers[i].mlp.experts
             if int(layers[i].mlp.local_expert_start) != self.rank * experts.w13_weight.shape[0]:
                 raise ValueError(f"layer {i}: the slices take EP's contiguous experts a rank")
-            self.runner.add_layer(i, pack(api, layers, i, self.rank, cos_sin), full=is_full(layers[i]))
-        # The launches compile on stand-in experts; the slices are built at bind, once the caches are known.
         self.shapes = {(rows, 1) for rows in WIDTHS}
-        if q_len > 1:
-            self.shapes |= {(n * q_len, q_len) for n in (1, 2) if api.supports(n * q_len, q_len)}
-        for rows, q in sorted(self.shapes):
-            self.runner.precompile(rows, q)
+        if q_len == 8:
+            self.shapes.update(((8, 8), (16, 8)))
+        self.weights = {}
         self.bound, self.disabled, self._ops, self._owned = False, None, None, None
         logger.info("TLX monokernel: rank %d, layers %d-%d, shapes %s, built in %.1f s", self.rank, min(self.layers),
                     max(self.layers), sorted(self.shapes),
@@ -243,22 +251,25 @@ class TlxMonokernel:
         device = self.modules[min(self.layers)].self_attn.qkv_proj.weight.device
         if device.type != "cuda":
             return []
-        per_layer = self.api.layer_bytes()
+        per_layer = sum(t.numel() * t.element_size()
+                        for t in expert_tensors(self.modules[min(self.layers)].mlp.experts))
         retained = sum(keeps_stored_experts(self.modules[i].mlp.experts) for i in self.layers)
         need = (4 + retained) * per_layer
         free = torch.cuda.mem_get_info(device)[0] + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(
             device)
         return [] if free >= need else [f"expert slices need {need / 2**30:.1f} GiB free, {free / 2**30:.1f} GiB"]
 
-    def _build_experts(self) -> None:
-        """Every kernel layer's expert slices (collective, eager), each layer's stored copy dropped after it."""
+    def _prepare_weights(self) -> None:
+        """Pack one layer at a time so its stored expert copy can be reclaimed."""
         for i in sorted(self.layers):
+            tensors = layer_tensors(self.modules, i, self.rank, self.cos_sin)
+            self.weights[i] = self.api.muse_decode_layer_weights(tensors, full=is_full(self.modules[i]),
+                                                                 group=self.device_group)
             experts = self.modules[i].mlp.experts
-            stored = (experts.w13_weight, experts.w13_weight_scale, experts.w2_weight, experts.w2_weight_scale)
-            self.runner.set_experts(i, self.api.build_experts(*(t.data for t in stored), group=self.device_group))
-            if not keeps_stored_experts(experts):  # SGLang's own MoE reads its a4w4 copy from now on
-                for t in stored:
-                    t.data = t.data.new_empty(0)
+            if not keeps_stored_experts(experts):
+                del tensors
+                for tensor in expert_tensors(experts):
+                    tensor.data = tensor.data.new_empty(0)
                 experts.native_dropped = True
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -269,7 +280,7 @@ class TlxMonokernel:
         if backend is None:
             backend = current_backend()
         pool = backend.token_to_kv_pool
-        why = cache_reasons(backend, pool, self.modules, sorted(self.layers), self.api.WINDOW)
+        why = cache_reasons(backend, pool, self.modules, sorted(self.layers), WINDOW)
         why = why or self._memory_reasons()
         self.bound = True
         if not self._agree(not why):
@@ -281,8 +292,10 @@ class TlxMonokernel:
         for i in self.layers:
             attn = self.modules[i].self_attn.attn
             self.caches[i] = (*pool.get_kv_buffer(attn.layer_id), bool(pool.layers_mapping[attn.layer_id][1]))
-        self._build_experts()
-        self.runner.bind(caches={i: c[:2] for i, c in self.caches.items()}, max_pages=backend.max_num_pages)
+        self._prepare_weights()
+        self.workspace.prepare(self.weights, caches={i: c[:2]
+                                                     for i, c in self.caches.items()}, max_pages=backend.max_num_pages,
+                               shapes=self.shapes)
 
     def step_shape(self, forward_batch, rows: int):
         """``(rows, q_len)`` when the kernels run this step, else None (SGLang's own layers)."""
@@ -310,12 +323,12 @@ class TlxMonokernel:
     def _step_ops(self, forward_batch, rows: int, q_len: int) -> tuple:
         """This step's key counts, (full, SWA) write slots and page tables, made at its first launch."""
         if self._ops is None:
-            api, meta = self.api, current_backend().forward_metadata
+            meta = current_backend().forward_metadata
             seq_lens = forward_batch.seq_lens[:rows // q_len]
             if forward_batch.forward_mode.is_target_verify():  # SGLang's verify lengths exclude the draft rows
                 seq_lens = seq_lens + q_len
             loc = forward_batch.out_cache_loc
-            self._ops = (seq_lens, api.map_slots(loc, rows), api.map_slots(loc, rows, self.swa_map), meta.kv_indices,
+            self._ops = (seq_lens, loc[:rows], self.swa_map[loc[:rows].clamp_min(0)], meta.kv_indices,
                          meta.swa_page_table)
         return self._ops
 
@@ -325,15 +338,28 @@ class TlxMonokernel:
         seq_lens, slot_full, slot_swa, table_full, table_swa = self._step_ops(forward_batch, rows, q_len)
         k_cache, v_cache, is_swa = self.caches[i]
         residual = self._owned if self._owned is not None else stream
-        out, attn_out = self.runner.launch(i, residual, attn_input, seq_lens=seq_lens, k_cache=k_cache, v_cache=v_cache,
-                                           page_table=table_swa if is_swa else table_full,
-                                           write_slots=slot_swa if is_swa else slot_full, rows=rows, q_len=q_len,
-                                           whole_rows=True if whole_rows else None, out=stream)
+        whole_rows = whole_rows or i + 1 not in self.layers
+        attn_out, out = self.api.muse_decode_layer(
+            attn_input,
+            residual,
+            self.weights[i],
+            self.workspace,
+            i,
+            positions=None,
+            seq_lens=seq_lens,
+            cache_loc=slot_swa if is_swa else slot_full,
+            page_table=table_swa if is_swa else table_full,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            cos_sin=self.cos_sin,
+            new_stream=stream,
+            q_len=q_len,
+            keep_residual_cols=not whole_rows,
+        )
         self._owned = None if out is stream else out
         return stream, attn_out
 
     def end_step(self) -> None:
         """After the step's layers (in the graph when capturing)."""
         assert self._owned is None, "TLX monokernel: the last kernel layer kept its residual columns"
-        self.runner.end_step()
         self._ops = None

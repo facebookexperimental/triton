@@ -63,6 +63,7 @@ class LayerWeights:
         s13,
         w2,
         s2,
+        experts=None,
     ):
         """Pack logical BF16 matrices and rank-local E2M1 weights and E8M0 scales.
 
@@ -87,7 +88,7 @@ class LayerWeights:
             beta2=beta2,
             in_gain=in_gain,
             cos_sin=cos_sin,
-            experts=prepare_experts(w13, s13, w2, s2),
+            experts=prepare_experts(w13, s13, w2, s2) if experts is None else experts,
         )
 
     def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out,

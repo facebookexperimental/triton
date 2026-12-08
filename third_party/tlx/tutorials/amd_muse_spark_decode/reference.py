@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
-from .kernels.weights import dequantize_mxfp4
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import dequantize_mxfp4
 
 from .runtime import PAGE_SIZE, WINDOW
 

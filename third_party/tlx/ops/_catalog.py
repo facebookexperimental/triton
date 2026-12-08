@@ -520,6 +520,15 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
     ),
     OpSpec(
+        op="muse_decode_layer",
+        arch="gfx950",
+        variant="persistent_layer_tagged_words",
+        impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950:launch",
+        dtypes=_BF16,
+        accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and (
+            (d.get("q_len", 1) == 1 and d["T"] in (1, 2, 4, 8, 16)) or (d.get("q_len", 1) == 8 and d["T"] in (8, 16))),
+    ),
+    OpSpec(
         op="mm_all_reduce_norm_residual_norm",
         arch="gfx950",
         variant="persistent_sentinel_exchange",

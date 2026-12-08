@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from third_party.tlx.tutorials.amd_muse_spark_decode import serving
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner as serving
 from third_party.tlx.tutorials.amd_muse_spark_decode import sglang_adapter as adapter
 from third_party.tlx.tutorials.testing.test_amd_muse_spark_serving import (HIDDEN, OWNED, assert_bits, logical_layer)
 
@@ -71,17 +71,22 @@ def test_adapter_layers_and_pack():
     layers[2].mlp.experts.native_dropped = True
     assert adapter.kernel_layers(layers) == [1, 3]
     assert [adapter.is_full(layer) for layer in layers] == [False, False, True, False, True]
-    packed = adapter.pack(serving, layers, 1, rank, tensors["cos_sin"])
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        setattr(layers[1].mlp.experts, name, torch.empty(0))
+        setattr(layers[2].mlp.experts, name, torch.empty(0))
+    packed = adapter.layer_tensors(layers, 1, rank, tensors["cos_sin"])
+    for name in ("qkvg", "o", "pool", "post"):
+        packed[name] = serving.bf16_tiles(packed[name])
     beta2 = torch.full((HIDDEN, ), 2.0)
     want = {
         **expected, "alpha2": torch.full((OWNED, ), 0.5), "beta2": beta2, "post_gain":
         tensors["post_ffn_norm"].bfloat16().float()
     }
     for name, value in want.items():
-        assert_bits(getattr(packed, name), value, name)
+        assert_bits(packed[name], value, name)
     # A NoPE layer takes the model's rotary table.
     other = torch.zeros(3, 64)
-    assert adapter.pack(serving, layers, 2, rank, other).cos_sin is other
+    assert adapter.layer_tensors(layers, 2, rank, other)["cos_sin"] is other
 
 
 def fake_backend(**kw):
@@ -126,15 +131,16 @@ def bound_adapter(q_len=8):
     mono.backend, mono.swa_map = backend, pool.full_to_swa_index_mapping
     k = torch.zeros(64, 2, 64, dtype=serving.FP8)
     mono.caches = {1: (k, k, False), 2: (k, k, True)}
-    mono.runner = SimpleNamespace(calls=[])
+    mono.workspace = SimpleNamespace(calls=[])
+    mono.cos_sin = torch.empty(1, 64)
+    mono.weights = {1: object(), 2: object()}
 
-    def launch(i, residual, attn_input, **kw):
-        mono.runner.calls.append((i, residual, kw))
-        whole = kw["whole_rows"] or i == 2
-        return (kw["out"] if whole else torch.zeros(kw["rows"], OWNED)), attn_input
+    def launch(attn_input, residual, weights, workspace, i, **kw):
+        workspace.calls.append((i, residual, kw))
+        whole = not kw["keep_residual_cols"]
+        return attn_input, (kw["new_stream"] if whole else torch.zeros(attn_input.shape[0], OWNED))
 
-    mono.runner.launch = launch
-    mono.runner.end_step = lambda: None
+    mono.api = SimpleNamespace(muse_decode_layer=launch)
     return mono
 
 
@@ -159,15 +165,15 @@ def test_adapter_launch_maps_the_batch(monkeypatch):
     stream = torch.zeros(rows, HIDDEN)
     a = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
     out, _ = mono.launch(1, stream, a, batch, (rows, q))
-    i, residual, kw = mono.runner.calls[-1]
+    i, residual, kw = mono.workspace.calls[-1]
     assert residual is stream and out is stream and mono._owned is not None
     assert kw["seq_lens"].tolist() == [38, 17]  # SGLang's verify lengths exclude the draft rows
-    assert kw["write_slots"].tolist() == list(range(3, 19))
+    assert kw["cache_loc"].tolist() == list(range(3, 19))
     assert kw["page_table"] is mono.backend.forward_metadata.kv_indices and kw["q_len"] == q
     mono.launch(2, stream, a, batch, (rows, q))
-    i, residual, kw = mono.runner.calls[-1]
+    i, residual, kw = mono.workspace.calls[-1]
     assert residual is not stream  # the columns the previous launch kept
-    assert kw["write_slots"].tolist() == list(range(103, 119))  # through the full-to-SWA table
+    assert kw["cache_loc"].tolist() == list(range(103, 119))  # through the full-to-SWA table
     assert kw["page_table"] is mono.backend.forward_metadata.swa_page_table
     assert mono._owned is None
     mono.end_step()
@@ -175,7 +181,9 @@ def test_adapter_launch_maps_the_batch(monkeypatch):
     decode = SimpleNamespace(forward_mode=Mode("decode"), seq_lens=torch.tensor([5, 6]), out_cache_loc=torch.arange(2))
     mono.launch(1, torch.zeros(2, HIDDEN), torch.zeros(2, HIDDEN, dtype=torch.bfloat16), decode, (2, 1),
                 whole_rows=True)
-    assert mono.runner.calls[-1][2]["seq_lens"].tolist() == [5, 6] and mono.runner.calls[-1][2]["whole_rows"]
+    assert mono.workspace.calls[-1][2]["seq_lens"].tolist() == [
+        5, 6
+    ] and not mono.workspace.calls[-1][2]["keep_residual_cols"]
 
 
 def test_adapter_uses_current_graph_backend(monkeypatch):
@@ -189,8 +197,8 @@ def test_adapter_uses_current_graph_backend(monkeypatch):
     a = torch.zeros(2, HIDDEN, dtype=torch.bfloat16)
     mono.launch(1, stream, a, batch, shape)
     mono.launch(2, stream, a, batch, shape)
-    assert mono.runner.calls[0][2]["page_table"] is graph_backend.forward_metadata.kv_indices
-    assert mono.runner.calls[1][2]["page_table"] is graph_backend.forward_metadata.swa_page_table
+    assert mono.workspace.calls[0][2]["page_table"] is graph_backend.forward_metadata.kv_indices
+    assert mono.workspace.calls[1][2]["page_table"] is graph_backend.forward_metadata.swa_page_table
     mono.end_step()
     graph_backend.token_to_kv_pool = object()
     assert mono.step_shape(batch, 2) is None
@@ -237,25 +245,19 @@ class StubApi(SimpleNamespace):
     def __init__(self):
         calls = []
 
-        class Runner:
+        def pack(weights, *, full, group):
+            calls.append(("weights", full))
+            return weights["cos_sin"]
 
-            def __init__(self, **kw):
-                calls.append(("runner", kw["kv"]))
+        class Workspace:
 
-            def add_layer(self, i, weights, *, full):
-                calls.append(("add", i, full))
+            def __init__(self, device, **kw):
+                calls.append(("workspace", kw["cpu_group"]))
 
-            def precompile(self, rows, q_len):
-                calls.append(("precompile", rows, q_len))
+            def prepare(self, layers, *, caches, max_pages, shapes):
+                calls.append(("prepare", sorted(layers), sorted(caches), max_pages, set(shapes)))
 
-            def set_experts(self, i, experts):
-                calls.append(("experts", i))
-
-            def bind(self, *, caches, max_pages):
-                calls.append(("bind", sorted(caches), max_pages))
-
-        super().__init__(calls=calls, Runner=Runner, supports=serving.supports, WINDOW=2047, layer_bytes=lambda: 1,
-                         pack_layer=lambda **kw: "packed", build_experts=lambda *stored, group: stored)
+        super().__init__(calls=calls, muse_decode_layer_workspace=Workspace, muse_decode_layer_weights=pack)
 
 
 def stub_model(windows):
@@ -264,6 +266,7 @@ def stub_model(windows):
         for name in ("qkvg", "o", "pre_ffn_norm", "router", "router_bias", "pre_expert_proj", "pre_expert_norm",
                      "post_expert_norm", "post_expert_proj", "post_ffn_norm", "next_attn_norm", "cos_sin")
     }
+    small["router"] = torch.zeros(2, 2)
     small["attn_gate"] = (torch.zeros(2), torch.zeros(2))
     layers = [fake_layer(i, len(windows), small, w) for i, w in enumerate(windows)]
     for layer in layers:
@@ -290,21 +293,21 @@ def test_adapter_keeps_stored_experts_until_bind(monkeypatch, keep, preshuffled)
         model, pool = stub_model(windows)
         mono = adapter.TlxMonokernel(model, parallel, 8)
         assert sorted(mono.layers) == [1, 2, 3]
-        assert ("add", 2, True) in api.calls and ("precompile", 16, 8) in api.calls
+        assert api.calls == [("workspace", None)]
         stored = [layer.mlp.experts for layer in model.layers]
         for experts in stored:
             experts.a4w4_weights = object() if preshuffled else None
         assert all(e.w13_weight.numel() and not e.native_dropped for e in stored)
         backend, _ = fake_backend(token_to_kv_pool=pool, **({} if good else {"kv_cache_dtype": torch.bfloat16}))
         mono.bind(backend)
-        built = [c for c in api.calls if c[0] == "experts"]
+        built = [c for c in api.calls if c[0] == "weights"]
         if not good:
             # A failed check leaves SGLang's experts alone and the monokernel off.
             assert mono.disabled and not built and all(e.w13_weight.numel() for e in stored)
             assert mono.step_shape(SimpleNamespace(forward_mode=Mode("decode")), 4) is None
             continue
-        assert mono.disabled is None and built == [("experts", 1), ("experts", 2), ("experts", 3)]
-        assert api.calls[-1] == ("bind", [1, 2, 3], 32)
+        assert mono.disabled is None and built == [("weights", False), ("weights", True), ("weights", False)]
+        assert api.calls[-1] == ("prepare", [1, 2, 3], [1, 2, 3], 32, mono.shapes)
         for i, e in enumerate(stored):
             dropped = i in (1, 2, 3) and preshuffled and not keep
             assert e.native_dropped == dropped and (e.w13_weight.numel() == 0) == dropped

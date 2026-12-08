@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from third_party.tlx.tutorials.amd_muse_spark_decode import serving
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner as serving
 from third_party.tlx.tutorials.amd_muse_spark_decode.fixtures import make_verify_batch
-from third_party.tlx.tutorials.amd_muse_spark_decode.kernels.weights import bf16_tiles
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import attention
 
 HIDDEN, OWNED, POOLED, EXPERTS = 8192, 1024, 4096, 256
@@ -66,18 +66,6 @@ def assert_bits(actual, expected, name):
     assert torch.equal(actual.view(torch.uint8), expected.contiguous().view(torch.uint8)), name
 
 
-def test_pack_layer_shapes_and_order():
-    rank = 3
-    tensors, expected = logical_layer(rank=rank)
-    packed = serving.pack_layer(rank=rank, **tensors)
-    for name, want in expected.items():
-        assert_bits(getattr(packed, name), want, name)
-    assert packed.router.shape == (EXPERTS, OWNED) and packed.pool.shape == (512, HIDDEN)
-    assert packed.experts is None
-    with pytest.raises(ValueError):
-        serving.pack_layer(rank=rank, **{**tensors, "router": tensors["router"].T.contiguous()})
-
-
 def test_expert_exchange_matches_rank_slices():
     world, local, inter, k = 4, 2, 16, 6
     full = torch.randint(0, 256, (world * local, 2 * inter, k), dtype=torch.uint8)
@@ -94,7 +82,6 @@ def test_expert_exchange_matches_rank_slices():
         rows = slice(dest * inter // world, (dest + 1) * inter // world)
         torch.testing.assert_close(w13, torch.cat((full[:, rows], full[:, inter:][:, rows]), dim=1), rtol=0, atol=0)
         torch.testing.assert_close(w2, down[:, :, rows], rtol=0, atol=0)
-    assert serving.layer_bytes() == sum(s[0] * st[0] for s, st in serving.prepared_layout(8).values())
 
 
 class FakeRunner(serving.Runner):
@@ -205,3 +192,60 @@ def test_verify_reference_is_causal():
     # Without the earlier draft rows' keys the last row's attention differs.
     alone = run(slice(7, 8), batch.k_cache.clone(), batch.v_cache.clone())[0]
     assert (together[7].float() - alone.float()).abs().amax() > 1e-2
+
+
+def test_public_muse_catalog():
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops._catalog import check_inputs, impl_for
+
+    fn, gfx950 = impl_for("muse_decode_layer", "gfx950")
+    assert fn.__module__.endswith(".gfx950")
+    check_inputs(gfx950, dtype=torch.bfloat16, T=16, H=8192, world=8, q_len=8)
+    with pytest.raises(InvalidInput):
+        check_inputs(gfx950, dtype=torch.bfloat16, T=4, H=8192, world=8, q_len=8)
+    fn, sm100 = impl_for("muse_decode_layer", "sm100")
+    assert fn.__module__.endswith(".sm100")
+    check_inputs(sm100, dtype=torch.bfloat16, T=8, H=8192, world=4)
+
+
+def test_public_muse_prepared_step(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from triton.tlx import ops
+    from triton.tlx.ops._catalog import impl_for
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
+
+    monkeypatch.setattr(ops, "_muse_decode_layer_impl", lambda device: impl_for("muse_decode_layer", "gfx950"))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    workspace = object.__new__(gfx950.Workspace)
+    workspace.device, workspace.world = torch.device("cpu"), 8
+    workspace.kv = (serving.FP8, 16)
+    workspace._layer_order, workspace._next_layer = (1, 2), 0
+    workspace._tables = None
+    packed = gfx950._Weights(SimpleNamespace(qkvg=torch.empty(0)), full=True)
+    workspace._op_weights = {1: packed, 2: packed}
+    events = []
+
+    def launch(layer, residual, x, *, whole_rows, out, attn_out, **kwargs):
+        events.append(layer)
+        return (out if whole_rows else residual[:, :1024]), attn_out
+
+    workspace.launch = launch
+    workspace.end_step = lambda: events.append("end")
+    x = torch.zeros((1, 8192), dtype=torch.bfloat16)
+    stream = torch.zeros((1, 8192), dtype=torch.float32)
+    cache = torch.zeros((16, 2, 64), dtype=serving.FP8)
+    meta = dict(positions=None, seq_lens=torch.ones(1, dtype=torch.int32), cache_loc=torch.zeros(1, dtype=torch.int32),
+                page_table=torch.zeros((1, 1), dtype=torch.int32), k_cache=cache, v_cache=cache, cos_sin=torch.zeros(
+                    (1, 64)))
+
+    with pytest.raises(ops.InvalidInput, match="expected layer 1"):
+        ops.muse_decode_layer(x, stream, packed, workspace, 2, **meta)
+    x, owned = ops.muse_decode_layer(x, stream, packed, workspace, 1, keep_residual_cols=True, **meta)
+    assert owned.shape == (1, 1024)
+    with pytest.raises(ops.InvalidInput, match="last.*whole residual"):
+        ops.muse_decode_layer(x, owned.contiguous(), packed, workspace, 2, keep_residual_cols=True, **meta)
+    x, residual = ops.muse_decode_layer(x, owned.contiguous(), packed, workspace, 2, **meta)
+    assert residual.shape == (1, 8192)
+    assert events == [1, 2, "end"]

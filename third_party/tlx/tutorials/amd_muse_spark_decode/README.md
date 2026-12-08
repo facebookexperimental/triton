@@ -37,17 +37,10 @@ output, intermediate, and reference tensors.
 
 ## Code map
 
-- `kernels/muse_spark/layer.py` defines the launch and its static work plan.
-  Nearby modules implement projections, attention and the MoE stages.
-- `kernels/mailbox.py` defines the tagged mailbox protocol for the device
-  hand-offs. `peer.py` allocates uncached scratch and exchanges HIP IPC
-  handles between ranks.
-- `serving.py` is the framework-neutral serving API: `pack_layer` packs one
-  rank's slice of a checkpoint layer, `build_experts` builds the MXFP4 expert
-  slices, and `Runner` precompiles the variants and makes graph-capturable
-  launches.
-- `packing.py` packs the tutorial's logical layer weights. `runtime.py` binds
-  the plain-decode specialization and launches it through `serving.py`.
+- [gfx950.py](../../ops/kernels/megakernel/muse_decode_layer/gfx950.py) implements
+  the public TLX op on AMD. The private `_gfx950` package contains the layer
+  launch, work plan, tagged mailboxes, and HIP IPC setup.
+- `benchmark.py` exercises the public op with seeded weights and paged inputs.
 - `sglang_adapter.py` is a reference SGLang integration. The tutorial does not
   import it.
 - `reference.py` implements the staged equations used by the checks and the
@@ -63,13 +56,13 @@ setup are outside the measured interval. Use `--widths`, `--layer` and
 `--contexts` to restrict the sweep.
 
 The layer and expert layout incorporate MIT-licensed TokenSpeed code. See
-`kernels/LICENSE-tokenspeed` and the notices in the files.
+[the TokenSpeed license](../../ops/kernels/megakernel/muse_decode_layer/_gfx950/kernels/LICENSE-tokenspeed) and the notices in the files.
 
 ## Use from SGLang
 
-`serving.py` ships with fbtriton as
-`triton.language.extra.tlx.tutorials.amd_muse_spark_decode.serving`. The adapter
-below targets `zztbit/sglang` at `0e47a121dd31488d362bec8eb73fe8125ae48d22`
+Build and install fbtriton from this checkout. The adapter imports the op
+library exported by the wheel. Dispatch follows the tensors' device.
+The adapter targets `zztbit/sglang` at `0e47a121dd31488d362bec8eb73fe8125ae48d22`
 on `muse-fbtriton-tlx`.
 
 1. Copy `sglang_adapter.py` to
@@ -85,7 +78,7 @@ on `muse-fbtriton-tlx`.
    `SGLANG_TLX_MONOKERNEL=1`.
 
 ```sh
-python -c 'from triton.language.extra.tlx.tutorials.amd_muse_spark_decode.serving import Runner'
+python -c 'from triton.tlx.ops import muse_decode_layer, muse_decode_layer_weights, muse_decode_layer_workspace'
 ```
 
 ```sh
