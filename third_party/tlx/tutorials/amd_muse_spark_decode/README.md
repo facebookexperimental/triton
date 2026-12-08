@@ -65,6 +65,22 @@ library exported by the wheel. Dispatch follows the tensors' device.
 The adapter targets `zztbit/sglang` at `0e47a121dd31488d362bec8eb73fe8125ae48d22`
 on `muse-fbtriton-tlx`.
 
+Each call launches one persistent fused layer kernel per rank. The gfx950
+wrapper can also enqueue PyTorch operations for metadata and the mailbox generation.
+
+```python
+from triton.tlx.ops import (
+    muse_decode_monokernel,
+    muse_decode_monokernel_weights,
+    muse_decode_monokernel_workspace,
+)
+```
+
+During startup, prepare each layer’s weights with `muse_decode_monokernel_weights`
+and create one workspace per rank with `muse_decode_monokernel_workspace`. Serving
+then calls `muse_decode_monokernel(...)` once per eligible layer. Existing
+callers can still import the three `muse_decode_layer` spellings.
+
 1. Copy `sglang_adapter.py` to
    `python/sglang/srt/rocm_muse_spark/tlx_monokernel.py` in SGLang's
    `muse-fbtriton-tlx` branch. Add `tlx_monokernel` alongside `tlx_ops` in the
@@ -78,7 +94,7 @@ on `muse-fbtriton-tlx`.
    `SGLANG_TLX_MONOKERNEL=1`.
 
 ```sh
-python -c 'from triton.tlx.ops import muse_decode_layer, muse_decode_layer_weights, muse_decode_layer_workspace'
+python -c 'from triton.tlx.ops import muse_decode_monokernel, muse_decode_monokernel_weights, muse_decode_monokernel_workspace'
 ```
 
 ```sh

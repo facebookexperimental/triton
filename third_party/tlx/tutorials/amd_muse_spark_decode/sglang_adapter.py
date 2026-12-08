@@ -3,7 +3,7 @@
 
 The tutorial does not import this file. Copy it to ``python/sglang/srt/rocm_muse_spark/tlx_monokernel.py`` in
 SGLang (``zztbit/sglang`` branch ``muse-fbtriton-tlx``), next to ``tlx_ops.py``. It launches the layer from the
-installed fbtriton (``triton.tlx.ops.muse_decode_layer``) and maps SGLang's ROCm
+installed fbtriton (``triton.tlx.ops.muse_decode_monokernel``) and maps SGLang's ROCm
 Muse Spark modules, ``forward_batch`` and the aiter sliding-window KV pool onto that API.
 
 Switch: ``SGLANG_TLX_MONOKERNEL=1`` (off by default; when it is off, nothing here runs).
@@ -219,7 +219,7 @@ class TlxMonokernel:
         layers = self.modules = list(model.layers)
         self.layers = frozenset(kernel_layers(layers))
         device = layers[0].self_attn.qkv_proj.weight.device
-        self.workspace = api.muse_decode_layer_workspace(device, group=self.device_group, cpu_group=self.cpu_group)
+        self.workspace = api.muse_decode_monokernel_workspace(device, group=self.device_group, cpu_group=self.cpu_group)
         self.cos_sin = next(m.self_attn.rotary_emb.cos_sin_cache.data
                             for m in layers
                             if m.self_attn.rotary_emb is not None)
@@ -263,8 +263,8 @@ class TlxMonokernel:
         """Pack one layer at a time so its stored expert copy can be reclaimed."""
         for i in sorted(self.layers):
             tensors = layer_tensors(self.modules, i, self.rank, self.cos_sin)
-            self.weights[i] = self.api.muse_decode_layer_weights(tensors, full=is_full(self.modules[i]),
-                                                                 group=self.device_group)
+            self.weights[i] = self.api.muse_decode_monokernel_weights(tensors, full=is_full(self.modules[i]),
+                                                                      group=self.device_group)
             experts = self.modules[i].mlp.experts
             if not keeps_stored_experts(experts):
                 del tensors
@@ -339,7 +339,7 @@ class TlxMonokernel:
         k_cache, v_cache, is_swa = self.caches[i]
         residual = self._owned if self._owned is not None else stream
         whole_rows = whole_rows or i + 1 not in self.layers
-        attn_out, out = self.api.muse_decode_layer(
+        attn_out, out = self.api.muse_decode_monokernel(
             attn_input,
             residual,
             self.weights[i],

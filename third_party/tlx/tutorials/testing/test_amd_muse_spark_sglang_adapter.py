@@ -141,7 +141,7 @@ def bound_adapter(q_len=8):
         whole = not kw["keep_residual_cols"]
         return attn_input, (kw["new_stream"] if whole else torch.zeros(attn_input.shape[0], OWNED))
 
-    mono.api = SimpleNamespace(muse_decode_layer=launch)
+    mono.api = SimpleNamespace(muse_decode_monokernel=launch)
     return mono
 
 
@@ -258,7 +258,7 @@ class StubApi(SimpleNamespace):
             def prepare(self, layers, *, caches, max_pages, shapes):
                 calls.append(("prepare", sorted(layers), sorted(caches), max_pages, set(shapes)))
 
-        super().__init__(calls=calls, muse_decode_layer_workspace=Workspace, muse_decode_layer_weights=pack)
+        super().__init__(calls=calls, muse_decode_monokernel_workspace=Workspace, muse_decode_monokernel_weights=pack)
 
 
 def stub_model(windows):

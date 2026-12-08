@@ -151,7 +151,14 @@ __all__ += [
     'rmsnorm_backward_quantize_dx_mxfp8_precomputed', 'rmsnorm_mxfp4', 'rmsnorm_mxfp8_quantize',
     'rmsnorm_mxfp8_quantize_3232_2pass', 'rmsnorm_nvfp4_quantize', 'softmax', 'softmax_bwd', 'softmax_fwd'
 ]
-__all__ += ["muse_decode_layer", "muse_decode_layer_workspace", "muse_decode_layer_weights"]
+__all__ += [
+    "muse_decode_monokernel",
+    "muse_decode_monokernel_workspace",
+    "muse_decode_monokernel_weights",
+    "muse_decode_layer",
+    "muse_decode_layer_workspace",
+    "muse_decode_layer_weights",
+]
 
 
 def _normalize_space_arg(op, space):
@@ -1621,18 +1628,18 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
                   timeout_s=timeout_s, trap=bool(trap))
 
 
-# The weight names of muse_decode_layer_weights.
+# The weight names of muse_decode_monokernel_weights.
 _MUSE_DECODE_LAYER_WEIGHTS = ("wqkv", "wo", "wp", "wr", "rbias", "wu", "a1", "b1", "a2", "b2", "pre1", "postw2",
                               "nextw", "pew", "postw", "w13", "s13", "w2", "s2", "g1a", "g1c", "g2a")
 
 
-def _muse_decode_layer_impl(device):
-    fn, spec = impl_for("muse_decode_layer", device=device)
+def _muse_decode_monokernel_impl(device):
+    fn, spec = impl_for("muse_decode_monokernel", device=device)
     return fn, spec
 
 
-def muse_decode_layer_workspace(device=None, *, group=None, timeout_s=20.0, cpu_group=None):
-    """Per-rank state of ``muse_decode_layer`` on ``device`` (default: the current device): scratch, flags, counters and
+def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0, cpu_group=None):
+    """Per-rank state of ``muse_decode_monokernel`` on ``device`` (default: the current device): scratch, flags, counters and
     the push plane through which the ranks exchange partial sums.
 
     ``group``: a ``torch.distributed`` process group of 4 ranks, one GPU each, on one node. Collective: the plane is a
@@ -1641,7 +1648,7 @@ def muse_decode_layer_workspace(device=None, *, group=None, timeout_s=20.0, cpu_
     every rank. On sm100, ``group=None`` gives a single-GPU workspace for tests: this rank's pushes fill every rank's
     slot of its own plane. Calls on one workspace must not overlap (one stream, or ordered streams). ``timeout_s``: the
     deadline of every wait of a call (the same on every rank). ``workspace.error()`` is non-zero after a wait of a call
-    gave up, and ``workspace.reset()`` (collective) clears that state; see ``muse_decode_layer``.
+    gave up, and ``workspace.reset()`` (collective) clears that state; see ``muse_decode_monokernel``.
 
     On gfx950, use eight xGMI-connected GPUs, a TP device group, and the same ranks in a Gloo ``cpu_group``
     to exchange HIP IPC handles on the CPU. The workspace derives the page size from the cache dtype:
@@ -1657,24 +1664,24 @@ def muse_decode_layer_workspace(device=None, *, group=None, timeout_s=20.0, cpu_
     import torch
 
     device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
-    _, spec = _muse_decode_layer_impl(device)
+    _, spec = _muse_decode_monokernel_impl(device)
     if spec.arch == "gfx950":
         from .kernels.megakernel.muse_decode_layer import gfx950
 
         if not 0 < timeout_s < math.inf:
-            raise InvalidInput("tlx.ops.muse_decode_layer_workspace expects a positive finite timeout_s")
+            raise InvalidInput("tlx.ops.muse_decode_monokernel_workspace expects a positive finite timeout_s")
         with torch.cuda.device(device):
             return gfx950.Workspace(device, group=group, cpu_group=cpu_group, timeout_s=timeout_s)
     if cpu_group is not None:
-        raise InvalidInput("tlx.ops.muse_decode_layer_workspace accepts cpu_group on gfx950")
+        raise InvalidInput("tlx.ops.muse_decode_monokernel_workspace accepts cpu_group on gfx950")
     from .kernels.megakernel.muse_decode_layer import sm100
 
     with torch.cuda.device(device):
         return sm100.Workspace(device, group=group, timeout_s=float(timeout_s))
 
 
-def muse_decode_layer_weights(weights, *, full, consts=None, device=None, group=None):
-    """One layer's weights for ``muse_decode_layer``, validated once, with their TMA descriptors.
+def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, group=None):
+    """One layer's weights for ``muse_decode_monokernel``, validated once, with their TMA descriptors.
 
     ``weights``: name -> tensor of this rank's slice, every tensor contiguous, 16-byte aligned and on ``device``
     (default: the device of ``weights["wqkv"]``). Dense (H = 8192): ``wqkv`` BF16 (4608, H) (q, k, v and output-gate
@@ -1701,43 +1708,45 @@ def muse_decode_layer_weights(weights, *, full, consts=None, device=None, group=
     if device is None:
         anchor = weights.get("wqkv", weights.get("qkvg"))
         if not isinstance(anchor, torch.Tensor):
-            raise InvalidInput("tlx.ops.muse_decode_layer_weights expects a wqkv or qkvg tensor")
+            raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects a wqkv or qkvg tensor")
         device = anchor.device
     else:
         device = torch.device(device)
-    _, spec = _muse_decode_layer_impl(device)
+    _, spec = _muse_decode_monokernel_impl(device)
     if spec.arch == "gfx950":
         from .kernels.megakernel.muse_decode_layer import gfx950
 
         return gfx950.prepare_weights(weights, consts, full, device, group=group)
     missing = [k for k in _MUSE_DECODE_LAYER_WEIGHTS if k not in weights]
     if missing:
-        raise InvalidInput(f"tlx.ops.muse_decode_layer_weights: weights {missing} are missing")
+        raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights: weights {missing} are missing")
     if consts is None:
-        raise InvalidInput("tlx.ops.muse_decode_layer_weights requires consts on sm100")
+        raise InvalidInput("tlx.ops.muse_decode_monokernel_weights requires consts on sm100")
     from .kernels.megakernel.muse_decode_layer import sm100
 
     return sm100.prepare_weights(weights, consts, full, device)
 
 
-def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
-                      v_cache, cos_sin, out=None, new_stream=None, q_len=1, keep_residual_cols=False):
-    """One Muse Spark Open decode layer of one tensor-parallel rank (TP4, NVFP4 experts held as expert-TP slices) in
-    one persistent launch on Blackwell. Forward only.
+def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
+                           v_cache, cos_sin, out=None, new_stream=None, q_len=1, keep_residual_cols=False):
+    """Run one Muse Spark Open decode layer with one persistent fused kernel launch per rank per call. Forward only.
+
+    The gfx950 wrapper can also enqueue PyTorch operations for metadata staging and the mailbox generation.
+    Blackwell uses TP4 with NVFP4 experts held as expert-TP slices.
 
     ``x`` BF16 (T, 8192): this layer's normalized attention input; ``stream`` fp32 (T, 8192): the residual stream,
     T in {1, 2, 4, 8} decode rows, the same on every rank. Returns ``(out, new_stream)``: the next layer's normalized
     attention input (BF16) and the new residual stream (fp32), the same bits on every rank, filling ``out`` and
     ``new_stream`` when passed (they must not overlap the inputs). Writes this step's FP8 K / V rows into the caches.
-    ``weights``: ``muse_decode_layer_weights`` of this layer; ``workspace``: ``muse_decode_layer_workspace``; ``layer``:
-    the layer index (it selects the parity of the push plane). Attention metadata of the T rows: ``positions`` int64
+    ``weights`` and ``workspace`` come from ``muse_decode_monokernel_weights`` and ``muse_decode_monokernel_workspace``.
+    ``layer`` selects the parity of the push plane. Attention metadata of the T rows: ``positions`` int64
     (RoPE row), ``seq_lens`` int32 (context length including the new token), ``cache_loc`` int64 (cache slot of the new
     token), ``page_table`` int32 (rows, pages) with unit stride, ``k_cache`` / ``v_cache`` FP8 E4M3 (slots, 256) in
     64-token pages, ``cos_sin`` fp32 (positions, 64). Every tensor is contiguous (the page table: unit inner stride),
     16-byte aligned and on the workspace's device.
 
-    The launch keeps one CTA on every SM (the device must have at least 144) for its whole duration, so nothing else
-    may run on the device meanwhile. Every rank must make the same sequence of calls. The call tags its flags with a
+    On Blackwell, the launch keeps one CTA on every SM (the device must have at least 144) for its whole duration, so
+    nothing else may run on the device meanwhile. Every rank must make the same sequence of calls. The call tags its flags with a
     launch counter that lives on the device and that the call advances itself, so the op is CUDA-graph capturable and
     replays need no host action. Every wait for another CTA or rank gives up after the workspace's ``timeout_s`` and
     sets a bit in ``workspace.err``; a cross-rank wait that gives up sets the error word of every rank, and the waits
@@ -1757,8 +1766,8 @@ def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_le
     import torch
 
     if not isinstance(x, torch.Tensor) or x.dim() != 2:
-        raise InvalidInput("tlx.ops.muse_decode_layer expects a BF16 (T, H) x")
-    fn, spec = _muse_decode_layer_impl(x.device)
+        raise InvalidInput("tlx.ops.muse_decode_monokernel expects a BF16 (T, H) x")
+    fn, spec = _muse_decode_monokernel_impl(x.device)
     check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None), q_len=q_len)
     check_backward(spec, x, stream, out, new_stream)
     out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
@@ -1772,9 +1781,15 @@ def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_le
                       keep_residual_cols=keep_residual_cols)
         if q_len != 1 or keep_residual_cols:
             raise InvalidInput(
-                "tlx.ops.muse_decode_layer on sm100 expects single-token requests and whole residual rows")
+                "tlx.ops.muse_decode_monokernel on sm100 expects single-token requests and whole residual rows")
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)
     return out, new_stream
+
+
+# Preserve existing imports of the decode-layer API.
+muse_decode_layer = muse_decode_monokernel
+muse_decode_layer_workspace = muse_decode_monokernel_workspace
+muse_decode_layer_weights = muse_decode_monokernel_weights
 
 
 def mm_all_reduce_norm_residual_norm_workspace(H=8192, *, group=None, route=False):

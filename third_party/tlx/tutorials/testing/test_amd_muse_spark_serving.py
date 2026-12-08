@@ -199,15 +199,23 @@ def test_verify_reference_is_causal():
 
 
 def test_public_muse_catalog():
-    from triton.tlx.ops import InvalidInput
-    from triton.tlx.ops._catalog import check_inputs, impl_for
+    from triton.tlx import ops
+    from triton.tlx.ops._catalog import check_inputs, has_impl, impl_for, spec_for
 
-    fn, gfx950 = impl_for("muse_decode_layer", "gfx950")
+    assert ops.muse_decode_monokernel is ops.muse_decode_layer
+    assert ops.muse_decode_monokernel_weights is ops.muse_decode_layer_weights
+    assert ops.muse_decode_monokernel_workspace is ops.muse_decode_layer_workspace
+    for arch in ("gfx950", "sm100"):
+        assert has_impl("muse_decode_layer", arch)
+        assert spec_for("muse_decode_layer", arch) is spec_for("muse_decode_monokernel", arch)
+        assert impl_for("muse_decode_layer", arch) is impl_for("muse_decode_monokernel", arch)
+    fn, gfx950 = impl_for("muse_decode_monokernel", "gfx950")
+    assert gfx950.op == "muse_decode_monokernel"
     assert fn.__module__.endswith(".gfx950")
     check_inputs(gfx950, dtype=torch.bfloat16, T=16, H=8192, world=8, q_len=8)
-    with pytest.raises(InvalidInput):
+    with pytest.raises(ops.InvalidInput):
         check_inputs(gfx950, dtype=torch.bfloat16, T=4, H=8192, world=8, q_len=8)
-    fn, sm100 = impl_for("muse_decode_layer", "sm100")
+    fn, sm100 = impl_for("muse_decode_monokernel", "sm100")
     assert fn.__module__.endswith(".sm100")
     check_inputs(sm100, dtype=torch.bfloat16, T=8, H=8192, world=4)
 
@@ -220,7 +228,8 @@ def test_public_muse_prepared_step(monkeypatch):
     from triton.tlx.ops._catalog import impl_for
     from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
 
-    monkeypatch.setattr(ops, "_muse_decode_layer_impl", lambda device: impl_for("muse_decode_layer", "gfx950"))
+    monkeypatch.setattr(ops, "_muse_decode_monokernel_impl",
+                        lambda device: impl_for("muse_decode_monokernel", "gfx950"))
     monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
     workspace = object.__new__(gfx950.Workspace)
     workspace.device, workspace.world = torch.device("cpu"), 8
@@ -245,12 +254,12 @@ def test_public_muse_prepared_step(monkeypatch):
                     (1, 1), dtype=torch.int32), k_cache=cache, v_cache=cache, cos_sin=torch.zeros((1, 64)))
 
     with pytest.raises(ops.InvalidInput, match="expected layer 1"):
-        ops.muse_decode_layer(x, stream, packed, workspace, 2, **meta)
-    x, owned = ops.muse_decode_layer(x, stream, packed, workspace, 1, keep_residual_cols=True, **meta)
+        ops.muse_decode_monokernel(x, stream, packed, workspace, 2, **meta)
+    x, owned = ops.muse_decode_monokernel(x, stream, packed, workspace, 1, keep_residual_cols=True, **meta)
     assert owned.shape == (1, 1024)
     with pytest.raises(ops.InvalidInput, match="last.*whole residual"):
-        ops.muse_decode_layer(x, owned.contiguous(), packed, workspace, 2, keep_residual_cols=True, **meta)
-    x, residual = ops.muse_decode_layer(x, owned.contiguous(), packed, workspace, 2, **meta)
+        ops.muse_decode_monokernel(x, owned.contiguous(), packed, workspace, 2, keep_residual_cols=True, **meta)
+    x, residual = ops.muse_decode_monokernel(x, owned.contiguous(), packed, workspace, 2, **meta)
     assert residual.shape == (1, 8192)
     assert events == [1, 2, "end"]
 
@@ -260,7 +269,8 @@ def test_public_muse_packs_ep_local_experts(monkeypatch):
     from triton.tlx.ops._catalog import impl_for
     from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
 
-    monkeypatch.setattr(ops, "_muse_decode_layer_impl", lambda device: impl_for("muse_decode_layer", "gfx950"))
+    monkeypatch.setattr(ops, "_muse_decode_monokernel_impl",
+                        lambda device: impl_for("muse_decode_monokernel", "gfx950"))
     monkeypatch.setattr(
         gfx950, "dist",
         SimpleNamespace(is_initialized=lambda: True, get_world_size=lambda group: 8, get_rank=lambda group: 0))
@@ -282,9 +292,9 @@ def test_public_muse_packs_ep_local_experts(monkeypatch):
     weights["router"] = torch.empty((256, 1024), device="meta")
     weights["cos_sin"] = torch.empty((16, 64), device="meta")
     group = object()
-    prepared = ops.muse_decode_layer_weights(weights, full=False, group=group)
+    prepared = ops.muse_decode_monokernel_weights(weights, full=False, group=group)
     assert not prepared.full and prepared.packed.experts is expert_slices
     assert received == [(tuple(weights[k] for k in experts), group)]
     with pytest.raises(ops.InvalidInput, match="expects w13"):
-        ops.muse_decode_layer_weights({**weights, "w13": weights["w13"][:16]}, full=False, group=group)
+        ops.muse_decode_monokernel_weights({**weights, "w13": weights["w13"][:16]}, full=False, group=group)
     assert len(received) == 1

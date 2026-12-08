@@ -18,7 +18,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from triton.tlx.ops import muse_decode_layer, muse_decode_layer_workspace
+from triton import knobs
+from triton.tlx.ops import muse_decode_monokernel, muse_decode_monokernel_workspace
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950 import _Weights
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.packing import LayerWeights
 
@@ -160,7 +161,7 @@ def prepare_case(workspace, packed, batch, *, q_len):
 
 def launch(workspace, packed, batch, h_out, a_out, *, q_len=1, cos_sin):
     """One public op launch and its automatic mailbox generation advance."""
-    muse_decode_layer(
+    muse_decode_monokernel(
         batch.a,
         batch.h_owned,
         packed,
@@ -203,7 +204,7 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
         return h_out.clone(), a_out.clone(), batch.k_cache.view(torch.uint8)[slots], batch.v_cache.view(
             torch.uint8)[slots]
 
-    def verify(mode, eager=None):
+    def verify(mode, eager=None, *, triton_launches=None):
         ref_k = before_k.clone().view(batch.k_cache.dtype)
         ref_v = before_v.clone().view(batch.v_cache.dtype)
         trace = {}
@@ -222,6 +223,8 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
         )
         actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step - 1, full, width, q_len)
         failures = []
+        if triton_launches is not None and triton_launches != [layer.tlx_muse_spark_layer_gfx950.__name__]:
+            failures.append(f"expected exactly one fused layer launch, saw {triton_launches}")
         if bad_tags:
             failures.append(f"unexpected mailbox tags: {bad_tags}")
         valid_ids = ((actual["ids"] >= 0) & (actual["ids"] < logical["w13"].shape[0])).all().item()
@@ -390,8 +393,18 @@ def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False
             print(f"end-to-end {cell} minimum cosine: {min(cell_cosines):.9f}", flush=True)
 
     advance(runner, group)
-    call()
-    eager_pass = verify("eager")
+    triton_launches = []
+
+    def record_launch(metadata):
+        triton_launches.append(metadata.get()["name"])
+
+    launch_hook = knobs.runtime.launch_enter_hook
+    launch_hook.add(record_launch)
+    try:
+        call()
+    finally:
+        launch_hook.remove(record_launch)
+    eager_pass = verify("eager", triton_launches=triton_launches)
     if not replay:
         report_end_to_end()
         return eager_pass
@@ -562,7 +575,7 @@ def main():
     timeout = timedelta(minutes=5)
     dist.init_process_group("nccl", timeout=timeout)
     group = dist.new_group(backend="gloo", timeout=timeout)
-    runner = muse_decode_layer_workspace(device, cpu_group=group)
+    runner = muse_decode_monokernel_workspace(device, cpu_group=group)
     logical = logical_weights(device, rank, args.seed, max(4100, *args.contexts))
     passed = True
     if args.mode == "correctness":
