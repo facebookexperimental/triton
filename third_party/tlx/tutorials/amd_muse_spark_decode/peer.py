@@ -30,8 +30,8 @@ def hip_library():
         "hipMemset": (C.c_void_p, C.c_int, C.c_size_t),
         "hipIpcGetMemHandle": (C.POINTER(IpcHandle), C.c_void_p),
         "hipIpcOpenMemHandle": (C.POINTER(C.c_void_p), IpcHandle, C.c_uint),
-        "hipIpcCloseMemHandle": (C.c_void_p,),
-        "hipFree": (C.c_void_p,),
+        "hipIpcCloseMemHandle": (C.c_void_p, ),
+        "hipFree": (C.c_void_p, ),
     }
     for name, types in signatures.items():
         function = getattr(library, name)
@@ -65,9 +65,13 @@ def topology_issue():
 
 
 class DeviceBytes:
+
     def __init__(self, ptr, size):
         self.__cuda_array_interface__ = {
-            "shape": (size,), "typestr": "|u1", "data": (ptr, False), "version": 3,
+            "shape": (size, ),
+            "typestr": "|u1",
+            "data": (ptr, False),
+            "version": 3,
         }
 
 

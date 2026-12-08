@@ -29,6 +29,7 @@ from .runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
 
 def fp8_distance(actual, expected):
     """Count e4m3fn steps between finite encodings, treating both signed zeros as zero."""
+
     def ordered(bits):
         magnitude = (bits & 127).to(torch.int16)
         return torch.where(bits < 128, magnitude, -magnitude)
@@ -38,6 +39,7 @@ def fp8_distance(actual, expected):
 
 def bf16_distance(actual, expected):
     """Count representable BF16 steps, treating both signed zeros as zero."""
+
     def ordered(tensor):
         bits = tensor.view(torch.int16).int()
         magnitude = bits & 0x7FFF
@@ -125,16 +127,20 @@ def error_stats(actual, expected, group_width):
     cosines = torch.nn.functional.cosine_similarity(actual, expected, dim=-1)
     both_zero = (actual.norm(dim=-1) == 0) & (expected.norm(dim=-1) == 0)
     return {
-        "finite": True,
-        "relative_l2": rel.max().item(),
-        "cosine": torch.where(both_zero, 1.0, cosines).min().item(),
-        "max_abs": diff.abs().amax().item(),
-        "top16_sq_share": (diff.square().topk(min(16, diff.shape[-1]), dim=-1).values.sum(-1)
-                           / diff.square().sum(-1).clamp_min(1e-30)).amax().item(),
-        "largest_group_sq_share": (diff.square().reshape(-1, diff.shape[-1] // group_width, group_width).sum(-1).amax(-1)
-                                   / diff.square().sum(-1).reshape(-1).clamp_min(1e-30)).amax().item(),
-        "max_ulp": (diff.abs() / torch.exp2(magnitude.log2().floor()
-                                           - mantissa)).amax().item(),
+        "finite":
+        True,
+        "relative_l2":
+        rel.max().item(),
+        "cosine":
+        torch.where(both_zero, 1.0, cosines).min().item(),
+        "max_abs":
+        diff.abs().amax().item(),
+        "top16_sq_share": (diff.square().topk(min(16, diff.shape[-1]), dim=-1).values.sum(-1) /
+                           diff.square().sum(-1).clamp_min(1e-30)).amax().item(),
+        "largest_group_sq_share":
+        (diff.square().reshape(-1, diff.shape[-1] // group_width, group_width).sum(-1).amax(-1) /
+         diff.square().sum(-1).reshape(-1).clamp_min(1e-30)).amax().item(),
+        "max_ulp": (diff.abs() / torch.exp2(magnitude.log2().floor() - mantissa)).amax().item(),
     }
 
 
@@ -157,15 +163,25 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             failures.append(f"{label}: {exc}")
 
     def outputs():
-        return h_out.clone(), a_out.clone(), batch.k_cache.view(torch.uint8)[slots], batch.v_cache.view(torch.uint8)[slots]
+        return h_out.clone(), a_out.clone(), batch.k_cache.view(torch.uint8)[slots], batch.v_cache.view(
+            torch.uint8)[slots]
 
     def verify(mode, eager=None):
         ref_k = before_k.clone().view(batch.k_cache.dtype)
         ref_v = before_v.clone().view(batch.v_cache.dtype)
         trace = {}
         exp_h, exp_a, exp_ids = layer_reference(
-            logical, batch.h, batch.a, batch.lengths, batch.slots, batch.page_table, ref_k, ref_v,
-            rank=rank, full=full, trace=trace,
+            logical,
+            batch.h,
+            batch.a,
+            batch.lengths,
+            batch.slots,
+            batch.page_table,
+            ref_k,
+            ref_v,
+            rank=rank,
+            full=full,
+            trace=trace,
         )
         actual, bad_tags = mailbox_snapshot(peer.scratch, step, full, width)
         failures = []
@@ -179,8 +195,17 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
         # The independent attention equations use the launch's Q/K norm
         # and RoPE rounding points for the per-head bound.
         expected["z"] = attention(
-            logical, batch.a, batch.lengths, slots, batch.page_table, ref_k, ref_v,
-            full=full, window=WINDOW, trace=expected, stock_rounding=False,
+            logical,
+            batch.a,
+            batch.lengths,
+            slots,
+            batch.page_table,
+            ref_k,
+            ref_v,
+            full=full,
+            window=WINDOW,
+            trace=expected,
+            stock_rounding=False,
         )
         diagnostics = {
             "end_to_end_cosine": min(stats.get("cosine", -1.0) for stats in output_stats),
@@ -209,7 +234,9 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             owned = slice(rank * 512, (rank + 1) * 512)
             observed_pooled = actual["pooled"][..., owned]
             expected["pooled"], expected["pool_limit"] = pool_accumulation_reference(
-                actual["xin"], logical["pool"], observed_pooled,
+                actual["xin"],
+                logical["pool"],
+                observed_pooled,
             )
             pool_error = (observed_pooled.double() - expected["pooled"]).abs()
             diagnostics["pooled"] = {
@@ -237,15 +264,20 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
 
         # Start with the source check_layer's rounding envelope. Attention
         # and expert diagnostics also expose the actual error per head/pick.
-        for name, cosine in (("attention", 0.998), ("z", 0.998), ("hp", 0.99995),
-                             ("experts", 0.999), ("tail_h", 0.999), ("tail_a", 0.999)):
+        for name, cosine in (("attention", 0.998), ("z", 0.998), ("hp", 0.99995), ("experts", 0.999), ("tail_h", 0.999),
+                             ("tail_a", 0.999)):
             stats = diagnostics.get(name, {})
             if name in diagnostics and stats.get("cosine", -1.0) < cosine:
                 failures.append(f"{name} cosine below {cosine}")
         got = outputs()
         cache_trace = {}
         expected_k, expected_v = cache_reference(
-            logical, batch.a, batch.seq_len.long() - 1, full=full, dtype=batch.k_cache.dtype, trace=cache_trace,
+            logical,
+            batch.a,
+            batch.seq_len.long() - 1,
+            full=full,
+            dtype=batch.k_cache.dtype,
+            trace=cache_trace,
         )
         for name, cache, old, written, target in (
             ("K", batch.k_cache, before_k, got[2], expected_k),
@@ -262,31 +294,49 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
                 assert actual_output.is_contiguous()
                 actual_bits = actual_output.view(torch.uint8)
                 expected_bits = expected_output.view(torch.uint8)
-                compare_close(f"replay {name}", lambda: torch.testing.assert_close(
-                    actual_bits, expected_bits, rtol=0, atol=0), failures)
+                compare_close(f"replay {name}",
+                              lambda: torch.testing.assert_close(actual_bits, expected_bits, rtol=0, atol=0), failures)
         if diagnostics_dir is not None:
             alternate_windows = {}
             if cell == "d1-sliding" and mode == "eager":
                 for window in (WINDOW - 1, WINDOW + 1):
                     alt_h, alt_a, alt_ids = layer_reference(
-                        logical, batch.h, batch.a, batch.lengths, batch.slots, batch.page_table,
-                        before_k.clone().view(batch.k_cache.dtype), before_v.clone().view(batch.v_cache.dtype),
-                        rank=rank, full=full, window=window,
+                        logical,
+                        batch.h,
+                        batch.a,
+                        batch.lengths,
+                        batch.slots,
+                        batch.page_table,
+                        before_k.clone().view(batch.k_cache.dtype),
+                        before_v.clone().view(batch.v_cache.dtype),
+                        rank=rank,
+                        full=full,
+                        window=window,
                     )
                     diagnostics[f"window_{window}_h"] = error_stats(h_out, alt_h, 1024)
                     diagnostics[f"window_{window}_a"] = error_stats(a_out, alt_a, 1024)
                     alternate_windows[window] = (alt_h.cpu(), alt_a.cpu(), alt_ids.cpu())
             path = diagnostics_dir / f"{cell}-{mode}-rank{rank}.pt"
-            torch.save({
-                "h": h_out.cpu(), "a": a_out.cpu(), "expected_h": exp_h.cpu(), "expected_a": exp_a.cpu(),
-                "expected_ids": exp_ids.cpu(), "reference": {key: val.cpu() for key, val in trace.items()},
-                "observed": {key: val.cpu() for key, val in actual.items()},
-                "conditioned": {key: val.cpu() for key, val in expected.items()},
-                "cache": {"k": got[2].cpu(), "v": got[3].cpu(),
-                          "expected_k": expected_k.cpu(), "expected_v": expected_v.cpu(),
-                          **{key: val.cpu() for key, val in cache_trace.items()}},
-                "alternate_windows": alternate_windows,
-            }, path)
+            torch.save(
+                {
+                    "h": h_out.cpu(),
+                    "a": a_out.cpu(),
+                    "expected_h": exp_h.cpu(),
+                    "expected_a": exp_a.cpu(),
+                    "expected_ids": exp_ids.cpu(),
+                    "reference": {key: val.cpu()
+                                  for key, val in trace.items()},
+                    "observed": {key: val.cpu()
+                                 for key, val in actual.items()},
+                    "conditioned": {key: val.cpu()
+                                    for key, val in expected.items()},
+                    "cache": {
+                        "k": got[2].cpu(), "v": got[3].cpu(), "expected_k": expected_k.cpu(), "expected_v":
+                        expected_v.cpu(), **{key: val.cpu()
+                                             for key, val in cache_trace.items()}
+                    },
+                    "alternate_windows": alternate_windows,
+                }, path)
 
         outcomes = [None] * WORLD
         dist.all_gather_object(outcomes, (diagnostics, failures), group=group)
@@ -348,15 +398,16 @@ def run_correctness(peer, step, device, rank, group, logical, packed, args):
             batch = make_batch(device, rank, lengths, args.seed)
             if not full:
                 mark_sliding_window_edges(batch)
-            passes.append(check_case(peer, step, rank, full, batch, logical, packed, group,
-                                     diagnostics_dir=args.diagnostics_dir))
+            passes.append(
+                check_case(peer, step, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir))
     # Equal router logits exercise the lowest-ID rule and deterministic cache rounding.
     zero = dict(logical, qkvg=torch.zeros_like(logical["qkvg"]), router=torch.zeros_like(logical["router"]),
                 router_bias=torch.zeros_like(logical["router_bias"]))
     tie = replace(packed, qkvg=torch.zeros_like(packed.qkvg), router=zero["router"], router_bias=zero["router_bias"])
-    batch = make_batch(device, rank, (1,), args.seed + 1)
-    passes.append(check_case(peer, step, rank, False, batch, zero, tie, group, exact=True, replay=False,
-                             diagnostics_dir=args.diagnostics_dir))
+    batch = make_batch(device, rank, (1, ), args.seed + 1)
+    passes.append(
+        check_case(peer, step, rank, False, batch, zero, tie, group, exact=True, replay=False,
+                   diagnostics_dir=args.diagnostics_dir))
     passed = all(passes)
     if rank == 0:
         print(f"correctness {'PASS' if passed else 'FAIL'}: ranks={WORLD}", flush=True)
@@ -378,12 +429,13 @@ def measure(fn, step, group):
 def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
     records = []
     if rank == 0:
-        print(f"environment torch={torch.__version__} hip={torch.version.hip} "
-              f"gpu={torch.cuda.get_device_name(device)} ranks={WORLD}", flush=True)
+        print(
+            f"environment torch={torch.__version__} hip={torch.version.hip} "
+            f"gpu={torch.cuda.get_device_name(device)} ranks={WORLD}", flush=True)
     for full in args.kinds:
         for width in args.widths:
             for context in args.contexts:
-                batch = make_batch(device, rank, (context,) * width, args.seed)
+                batch = make_batch(device, rank, (context, ) * width, args.seed)
                 h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
 
                 def fused():
@@ -414,8 +466,9 @@ def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
                 if rank == 0:
                     for name, times in samples.items():
                         deciles = statistics.quantiles(times, n=10, method="inclusive")
-                        print(f"{cell} {name}: {statistics.median(times):.3f} us/layer "
-                              f"[{deciles[0]:.3f}, {deciles[-1]:.3f}] n={len(times)}", flush=True)
+                        print(
+                            f"{cell} {name}: {statistics.median(times):.3f} us/layer "
+                            f"[{deciles[0]:.3f}, {deciles[-1]:.3f}] n={len(times)}", flush=True)
                         records.extend((width, "full" if full else "sliding", context, name, i, elapsed)
                                        for i, elapsed in enumerate(times, 1))
     if rank == 0 and args.samples_csv is not None:
@@ -432,14 +485,15 @@ def args_for_cli():
     parser.add_argument("--layer", choices=("full", "sliding", "both"), default="both")
     parser.add_argument("--contexts", type=int, nargs="+", default=(8192, 32768))
     parser.add_argument("--warmup", type=int, default=10)
-    parser.add_argument("--samples", type=int, default=25, help="interleaved rounds with two samples per implementation")
+    parser.add_argument("--samples", type=int, default=25,
+                        help="interleaved rounds with two samples per implementation")
     parser.add_argument("--samples-csv", type=Path, help="write the max-rank timings for each sample")
     parser.add_argument("--seed", type=int, default=67)
     parser.add_argument("--diagnostics-dir", type=Path, help="save per-cell correctness tensors")
     args = parser.parse_args()
     if min(args.contexts) < 1 or args.warmup < 1 or args.samples < 1:
         parser.error("contexts, warmup and samples must be positive")
-    args.kinds = (False, True) if args.layer == "both" else (args.layer == "full",)
+    args.kinds = (False, True) if args.layer == "both" else (args.layer == "full", )
     return args
 
 

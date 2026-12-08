@@ -221,7 +221,8 @@ def route_reference(weights, h1, *, rank, round_input):
 
 
 @torch.no_grad()
-def layer_reference(weights, h, a, lengths, slots, page_table, k_cache, v_cache, *, rank, full, trace=None, window=WINDOW):
+def layer_reference(weights, h, a, lengths, slots, page_table, k_cache, v_cache, *, rank, full, trace=None,
+                    window=WINDOW):
     """Return output rows and routing IDs, writing the expected FP8 cache rows."""
     z = attention(weights, a, lengths, slots, page_table, k_cache, v_cache, full=full, window=window, trace=trace)
     h1_local = attention_residual(weights, z, h, rank=rank)

@@ -170,6 +170,7 @@ def test_snapshot_reads_tagged_peer_parity():
 
 @pytest.mark.parametrize("full", (False, True))
 def test_launch_uses_source_window(monkeypatch, full):
+
     def check(*args, **kwargs):
         assert kwargs["window"] == 2047
         assert kwargs["full"] is full
@@ -178,8 +179,14 @@ def test_launch_uses_source_window(monkeypatch, full):
     for rows in WIDTHS:
         peer = SimpleNamespace(scratch=torch.empty(scratch_pairs(rows, full), dtype=torch.int64), addresses=None)
         batch = SimpleNamespace(
-            h=torch.empty(rows, 8192), h_owned=None, a=None, seq_len=None, slots=None,
-            page_table=torch.empty(rows, 16), k_cache=None, v_cache=None,
+            h=torch.empty(rows, 8192),
+            h_owned=None,
+            a=None,
+            seq_len=None,
+            slots=None,
+            page_table=torch.empty(rows, 16),
+            k_cache=None,
+            v_cache=None,
         )
         weights = SimpleNamespace(kernel_args=lambda **kwargs: (None, None))
         launch_decode(peer, None, 1, weights, batch, None, None, rank=0, full=full)
@@ -190,9 +197,15 @@ def test_muse_spark_decode_tp8():
         pytest.skip(reason)
     root = Path(__file__).resolve().parents[4]
     result = subprocess.run(
-        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=8", "--module",
-         "third_party.tlx.tutorials.amd_muse_spark_decode.benchmark", "--mode", "correctness"],
-        cwd=root, capture_output=True, text=True, timeout=480, check=False,
+        [
+            sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=8", "--module",
+            "third_party.tlx.tutorials.amd_muse_spark_decode.benchmark", "--mode", "correctness"
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=480,
+        check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"correctness PASS: ranks={WORLD}" in result.stdout

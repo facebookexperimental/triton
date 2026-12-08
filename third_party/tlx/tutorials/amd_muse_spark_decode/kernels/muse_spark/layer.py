@@ -11,7 +11,6 @@ not enable them yet.
 
 from __future__ import annotations
 
-
 import torch
 import triton
 import triton.language as tl
@@ -216,9 +215,9 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             qkvg.qnext_stage(mb, task, w_next, proj_out, schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN))
 
 
-def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg,
-                 rank: int, full: bool, rows: int, chain: int, whole_rows: bool, bf16_experts: bool,
-                 compile_only: bool, multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW):
+def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg, rank: int,
+                 full: bool, rows: int, chain: int, whole_rows: bool, bf16_experts: bool, compile_only: bool,
+                 multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW):
     """Compile layer ``layer``'s launch (``warmup``), then, unless ``compile_only``, launch it with the binary's code
     range. ``proj_in``, ``proj_out`` and ``next_qkvg``: the fused next-layer QKV projection, ``None`` without it.
 
@@ -240,8 +239,8 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
 
     def kernel_args(code):
         return (scratch, step, layer, bases, attn_ops, moe_ops, *tap_args, *code, *proj_args, plan.key, rank,
-                attn_splits(full, rows, multi_req), 0 if full else window, not full, tap is not None, whole_rows,
-                bf16_experts, kv_page, multi_req)
+                attn_splits(full, rows, multi_req), 0 if full else window, not full, tap
+                is not None, whole_rows, bf16_experts, kv_page, multi_req)
 
     kernel = tlx_muse_spark_layer_gfx950.warmup(*kernel_args((0, 0)), num_warps=8, grid=(plan.grid, ),
                                                 **sched_compile_options())

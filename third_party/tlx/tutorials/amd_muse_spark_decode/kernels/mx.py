@@ -4,7 +4,6 @@ and attention merge's ``sigmoid`` and ``put_bf16``.
 
 from __future__ import annotations
 
-
 import triton
 import triton.language as tl
 import triton.experimental.gluon.language as gl  # layout specs only (glayout)
@@ -26,7 +25,8 @@ def result_layout(RP):
 
     return linear_layout(
         [split(0, 1), split(0, 2)],
-        [split(1, 0), split(2, 0), split(4, 0), split(8, 0), split(0, 4), split(0, 8)],
+        [split(1, 0), split(2, 0), split(4, 0),
+         split(8, 0), split(0, 4), split(0, 8)],
         [[0, 0, 0]] * 3,
         [16 // RP, RP, 16],
     )
@@ -38,7 +38,8 @@ def _acc_bases(split, nw):
     registers hold columns 1, 2; lanes rows 1 .. 8 then columns 4, 8; the waves the N waves, then the K-split index."""
     reg = [[0, 0, 1], [0, 0, 2]]
     lane = [[0, 1, 0], [0, 2, 0], [0, 4, 0], [0, 8, 0], [0, 0, 4], [0, 0, 8]]
-    warp = [[0, 0, 16 << i] for i in range(nw.bit_length() - 1)] + [[1 << i, 0, 0] for i in range(split.bit_length() - 1)]
+    warp = [[0, 0, 16 << i] for i in range(nw.bit_length() - 1)] + [[1 << i, 0, 0]
+                                                                    for i in range(split.bit_length() - 1)]
     return reg, lane, warp
 
 
@@ -60,8 +61,8 @@ def sum_layout(split, nw):
     """``SliceLayout(0, mfma)`` of the accumulator, ``[16, 16 nw]`` (the K-split waves hold copies)."""
     reg, lane, warp = _acc_bases(2, nw)
     drop = lambda b: [b[1], b[2]]  # noqa: E731
-    return linear_layout([drop(b) for b in reg], [drop(b) for b in lane], [drop(b) for b in warp[:-1]] + [[0, 0]] * (split.bit_length() - 1),
-                         [16, 16 * nw])
+    return linear_layout([drop(b) for b in reg], [drop(b) for b in lane],
+                         [drop(b) for b in warp[:-1]] + [[0, 0]] * (split.bit_length() - 1), [16, 16 * nw])
 
 
 @triton.jit

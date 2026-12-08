@@ -51,7 +51,8 @@ def regions():
 def stages(bases, rows):
     router, topk = placement(bases, ("router", "topk"))
     return (
-        Stage("router", int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR))), router, reads=("red", ),
+        Stage("router",
+              int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR))), router, reads=("red", ),
               writes=("lg", "lg2")),
         Stage("topk", rows, topk, reads=("lg", "lg2", "ss1"), writes=("route", )),
     )
@@ -172,7 +173,9 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     lg2 = pin(tl.zeros([ROUTER_ROWS, RP], tl.float32), wl)
     for r in tl.static_range(RP):
         ahg = pin(ag * _ld(h, tl.minimum(first + r, R - 1) * OWNED + k, S), S)
-        lg2 = pin(tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl), pin(tl.sum(pin(weights * ahg[None, :], wl), axis=1)[:, None], wl), lg2), wl)
+        lg2 = pin(
+            tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl),
+                     pin(tl.sum(pin(weights * ahg[None, :], wl), axis=1)[:, None], wl), lg2), wl)
     cl: tl.constexpr = blocked([1, 1], [32, 2], [nw, 1], [1, 0])
     at_c = pin(tlx.release_layout(at), cl)
     put_c = pin(tlx.release_layout(put), cl)
@@ -192,7 +195,9 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     lg = pin(tl.zeros([ROUTER_ROWS, RP], tl.float32), wl)
     for r in tl.static_range(RP):
         v = pin(pin(tlx.local_load(tlx.local_slice(b_smem, [r * OWNED], [OWNED])), S) * bg, S)
-        lg = pin(tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl), pin(tl.sum(pin(weights * v[None, :], wl), axis=1)[:, None], wl), lg), wl)
+        lg = pin(
+            tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl),
+                     pin(tl.sum(pin(weights * v[None, :], wl), axis=1)[:, None], wl), lg), wl)
     word = pin(tlx.release_layout(lg.to(tl.int32, bitcast=True)), cl)
     for p in tl.static_range(WORLD):
         mb.put_peer("lg", p, at_c, word, mask=put_c)

@@ -41,9 +41,28 @@ class LayerWeights:
 
     @classmethod
     def prepare(
-        cls, *, qkvg, o, alpha1, beta1, pre_gain, router, router_bias, pool,
-        pre_exp_gain, pen_gain, post, post_gain, alpha2, beta2, in_gain, cos_sin,
-        w13, s13, w2, s2,
+        cls,
+        *,
+        qkvg,
+        o,
+        alpha1,
+        beta1,
+        pre_gain,
+        router,
+        router_bias,
+        pool,
+        pre_exp_gain,
+        pen_gain,
+        post,
+        post_gain,
+        alpha2,
+        beta2,
+        in_gain,
+        cos_sin,
+        w13,
+        s13,
+        w2,
+        s2,
     ):
         """Pack logical BF16 matrices and rank-local E2M1 weights and E8M0 scales.
 
@@ -71,16 +90,46 @@ class LayerWeights:
             experts=prepare_experts(w13, s13, w2, s2),
         )
 
-    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out, a_out):  # fmt: skip
+    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out,
+                    a_out):  # fmt: skip
         """The launch's attention and MoE operand tuples."""
         w13, w13s, w2, w2s = self.experts
         attn_ops = (
-            self.qkvg, a, seq_len, slot, page_table, table_stride, k_cache, v_cache,
-            self.cos_sin, self.o, h, self.alpha1, self.beta1, self.pre_gain,
+            self.qkvg,
+            a,
+            seq_len,
+            slot,
+            page_table,
+            table_stride,
+            k_cache,
+            v_cache,
+            self.cos_sin,
+            self.o,
+            h,
+            self.alpha1,
+            self.beta1,
+            self.pre_gain,
         )  # fmt: skip
         moe_ops = (
-            self.router, self.router_bias, self.pool, w13, w13s, w13.stride(0), *w13s.stride(),
-            w2, w2s, w2.stride(0), *w2s.stride(), self.pre_exp_gain, self.pen_gain, self.post,
-            self.post_gain, self.alpha2, self.beta2, self.in_gain, h_out, a_out,
+            self.router,
+            self.router_bias,
+            self.pool,
+            w13,
+            w13s,
+            w13.stride(0),
+            *w13s.stride(),
+            w2,
+            w2s,
+            w2.stride(0),
+            *w2s.stride(),
+            self.pre_exp_gain,
+            self.pen_gain,
+            self.post,
+            self.post_gain,
+            self.alpha2,
+            self.beta2,
+            self.in_gain,
+            h_out,
+            a_out,
         )  # fmt: skip
         return attn_ops, moe_ops

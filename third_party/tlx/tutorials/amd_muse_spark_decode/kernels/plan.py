@@ -17,7 +17,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
 """Static work plan of a persistent decode monokernel.
 
 A monokernel launch keeps ``grid`` CTAs resident (one per CU) and runs a
@@ -134,9 +133,7 @@ class Plan:
         if self.rows < 1:
             raise ValueError("a plan serves one row at least")
         if self.chain < 1 or self.rows % self.chain:
-            raise ValueError(
-                f"{self.rows} rows are not requests of {self.chain} tokens"
-            )
+            raise ValueError(f"{self.rows} rows are not requests of {self.chain} tokens")
         if self.world < 1:
             raise ValueError("a plan runs on one rank at least")
         unknown = [r for r in self.peers if r not in self._offsets]
@@ -151,20 +148,16 @@ class Plan:
                 raise ValueError(f"duplicate stage {stage.name!r}")
             names.add(stage.name)
             if stage.tasks < 1 or not 0 <= stage.base < self.grid:
-                raise ValueError(
-                    f"stage {stage.name!r}: {stage.tasks} tasks at base "
-                    f"{stage.base} do not fit a grid of {self.grid}"
-                )
+                raise ValueError(f"stage {stage.name!r}: {stage.tasks} tasks at base "
+                                 f"{stage.base} do not fit a grid of {self.grid}")
             for region in stage.reads + stage.writes:
                 if region not in self._offsets:
                     raise ValueError(f"stage {stage.name!r}: unknown region {region!r}")
             # The deadlock-freedom rule: inputs come from earlier stages.
             late = [r for r in stage.reads if r not in written]
             if late:
-                raise ValueError(
-                    f"stage {stage.name!r} reads {late} before any earlier stage "
-                    "writes them"
-                )
+                raise ValueError(f"stage {stage.name!r} reads {late} before any earlier stage "
+                                 "writes them")
             written.update(stage.writes)
 
     def only(self, names: tuple[str, ...]) -> Plan:

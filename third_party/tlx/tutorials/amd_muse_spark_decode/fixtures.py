@@ -44,10 +44,10 @@ def logical_weights(device, rank, seed, max_context):
         return normal((n, k), 1 / math.sqrt(k), dtype=torch.bfloat16)
 
     def gain(size, base=1.0, generator=shard):
-        return base + normal((size,), 0.04, generator=generator)
+        return base + normal((size, ), 0.04, generator=generator)
 
     position = torch.arange(max_context, device=device, dtype=torch.float32)
-    inverse_frequency = 10000.0 ** (-torch.arange(32, device=device, dtype=torch.float32) / 32)
+    inverse_frequency = 10000.0**(-torch.arange(32, device=device, dtype=torch.float32) / 32)
     angle = position[:, None] * inverse_frequency
     weights = dict(
         qkvg=matrix(2304, HIDDEN),
@@ -56,7 +56,7 @@ def logical_weights(device, rank, seed, max_context):
         beta1=gain(OWNED, 0.5),
         pre_gain=gain(OWNED),
         router=normal((256, OWNED), 1 / math.sqrt(HIDDEN)),
-        router_bias=normal((256,), 0.045, generator=shared),
+        router_bias=normal((256, ), 0.045, generator=shared),
         pool=matrix(POOLED // WORLD, HIDDEN),
         pre_exp_gain=gain(POOLED, generator=shared),
         pen_gain=gain(POOLED // WORLD),

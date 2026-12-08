@@ -17,7 +17,6 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
-
 """Host-side weight layouts that the monokernel GEMVs read."""
 
 from __future__ import annotations
@@ -40,16 +39,9 @@ def bf16_tiles(weight: torch.Tensor) -> torch.Tensor:
     """
     n, k = weight.shape
     if weight.dtype != torch.bfloat16 or n % 16 or k % 32:
-        raise ValueError(
-            f"BF16 tiles need BF16 [N, K] with N % 16 == 0 and K % 32 == 0, "
-            f"got {weight.dtype} {tuple(weight.shape)}"
-        )
-    return (
-        weight.reshape(n // 16, 16, k // 32, 4, 8)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-        .view(n, k)
-    )
+        raise ValueError(f"BF16 tiles need BF16 [N, K] with N % 16 == 0 and K % 32 == 0, "
+                         f"got {weight.dtype} {tuple(weight.shape)}")
+    return (weight.reshape(n // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4).contiguous().view(n, k))
 
 
 def mxfp4_tiles(packed: torch.Tensor, k: int) -> torch.Tensor:
@@ -62,17 +54,10 @@ def mxfp4_tiles(packed: torch.Tensor, k: int) -> torch.Tensor:
     """
     n, kp = packed.shape
     if packed.dtype != torch.uint8 or n % 16 or k % 128 or 2 * kp > k:
-        raise ValueError(
-            f"MXFP4 tiles need uint8 [N, K/2] with N % 16 == 0 and K <= {k}, "
-            f"got {packed.dtype} {tuple(packed.shape)}"
-        )
+        raise ValueError(f"MXFP4 tiles need uint8 [N, K/2] with N % 16 == 0 and K <= {k}, "
+                         f"got {packed.dtype} {tuple(packed.shape)}")
     padded = torch.nn.functional.pad(packed, (0, k // 2 - kp))
-    return (
-        padded.view(n // 16, 16, k // 128, 4, 16)
-        .permute(0, 2, 3, 1, 4)
-        .contiguous()
-        .view(n, k // 2)
-    )
+    return (padded.view(n // 16, 16, k // 128, 4, 16).permute(0, 2, 3, 1, 4).contiguous().view(n, k // 2))
 
 
 def mxfp4_scales(scales: torch.Tensor, k: int) -> torch.Tensor:

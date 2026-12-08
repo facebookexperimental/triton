@@ -37,7 +37,6 @@ operands natively. Constraints of the TLX lowering that shape the code:
 
 from __future__ import annotations
 
-
 import triton
 import triton.experimental.gluon.language as gl  # layout specs only (glayout)
 import triton.language as tl
@@ -73,12 +72,11 @@ MERGE_TASKS = Q_HEADS
 
 def regions(splits: int) -> tuple[tuple[str, int], ...]:
     heads, kv, group, head = int(Q_HEADS), int(KV_HEADS), int(GROUP), int(HEAD)
-    return (
-        ("part", splits * kv * group * head),  # FP32 words (half the region)
-        ("lse", splits * heads),  # FP32 words (half the region)
-        ("pflag", splits * kv),  # a flag per attn task, in its request's first row
-        ("z", heads * head // 2),  # BF16 pairs
-    )
+    return (("part", splits * kv * group * head),  # FP32 words (half the region)
+            ("lse", splits * heads),  # FP32 words (half the region)
+            ("pflag", splits * kv),  # a flag per attn task, in its request's first row
+            ("z", heads * head // 2),  # BF16 pairs
+            )
 
 
 def multi_splits(rows: int, window: int) -> int:
@@ -103,9 +101,11 @@ def stages(bases: dict[str, int], splits: int, rows: int, chain: int, own: bool,
             raise ValueError(f"{splits} splits a KV head cannot give each of {rows} rows one")
     attn_tasks = int(KV_HEADS) * splits if multi_req else rows // chain * int(KV_HEADS) * splits
     return (
-        Stage("head", int(HEAD_TASKS) * rows, head, reads=proj),
+        Stage("head",
+              int(HEAD_TASKS) * rows, head, reads=proj),
         Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse", "pflag")),
-        Stage("merge", int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "pflag", "gate"), writes=("z", )),
+        Stage("merge",
+              int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "pflag", "gate"), writes=("z", )),
     )
 
 
@@ -335,8 +335,7 @@ def _load_pages(table, c0, hi, cl: tl.constexpr, KV_PAGE: tl.constexpr = PAGE):
 
 
 @triton.jit
-def _issue_kv(k_ring, v_ring, slot, page, k_cache, v_cache, g, c0, hi, cl: tl.constexpr,
-              KV_PAGE: tl.constexpr = PAGE):
+def _issue_kv(k_ring, v_ring, slot, page, k_cache, v_cache, g, c0, hi, cl: tl.constexpr, KV_PAGE: tl.constexpr = PAGE):
     """Copy chunk ``c0 ..``'s keys and values ``[BN, 64]`` at ``page`` into ring slot ``slot``, as one commit group,
     straight to LDS. A chunk past the split's end copies the split's last key again (its scores are masked)."""
     j = _chunk_keys(c0, hi, cl)
@@ -375,8 +374,8 @@ def _softmax_step(q, keys, values, valid, m, l, acc, qk: tl.constexpr, pv: tl.co
 
 
 @triton.jit
-def _group_softmax_step(q, keys, values, valid, m, l, acc, qk3: tl.constexpr, pv3: tl.constexpr,
-                        p_layout: tl.constexpr, MASK: tl.constexpr, P2: tl.constexpr = False):
+def _group_softmax_step(q, keys, values, valid, m, l, acc, qk3: tl.constexpr, pv3: tl.constexpr, p_layout: tl.constexpr,
+                        MASK: tl.constexpr, P2: tl.constexpr = False):
     """:func:`_softmax_step` of every key group's own keys: ``q [G, QM, 64]``, ``keys [G, 64, KW]``, ``values [G, KW,
     64]``, ``valid [G, QM, KW]`` (used only when ``MASK``)."""
     scores = tlx.require_layout(tl.zeros([q.shape[0], q.shape[1], keys.shape[2]], tl.float32), qk3)
@@ -490,8 +489,8 @@ def _group_pv(p, alpha, v_slot, acc, pv3: tl.constexpr, p_layout: tl.constexpr):
 
 
 @triton.jit
-def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, offs, pages, cl: tl.constexpr, m, l,
-                acc, PAGES: tl.constexpr, qk: tl.constexpr, pv: tl.constexpr, KV_PAGE: tl.constexpr = PAGE,
+def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, offs, pages, cl: tl.constexpr, m, l, acc,
+                PAGES: tl.constexpr, qk: tl.constexpr, pv: tl.constexpr, KV_PAGE: tl.constexpr = PAGE,
                 G: tl.constexpr = 2, P2: tl.constexpr = False, LDS_MERGE: tl.constexpr = False,
                 PIPE: tl.constexpr = False):
     """A full layer's cached keys ``lo .. hi`` from ``LONG_KEYS`` (the ring holds chunks 0 and 1; ``pa``, ``pb``
@@ -559,8 +558,8 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
                 tlx.async_load_wait_group(1)
                 barrier()
                 scores = _group_qk(q_w, tlx.local_view(k_ring, (i + 1) % NBUF), qk3, k3)
-            acc_w = _group_pv(p, alpha, tlx.local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), acc_w,
-                              pv3, p3)
+            acc_w = _group_pv(p, alpha, tlx.local_reshape(tlx.local_view(v_ring, i % NBUF), [G, KW, HEAD]), acc_w, pv3,
+                              p3)
             i += 1
     else:
         i = 0
@@ -588,7 +587,8 @@ def _group_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pa, pb, o
             if c0 + BN > hi:
                 m_w, l_w, acc_w = _group_softmax_step(q_w, keys, values, valid, m_w, l_w, acc_w, qk3, pv3, p3, True, P2)
             else:
-                m_w, l_w, acc_w = _group_softmax_step(q_w, keys, values, valid, m_w, l_w, acc_w, qk3, pv3, p3, False, P2)
+                m_w, l_w, acc_w = _group_softmax_step(q_w, keys, values, valid, m_w, l_w, acc_w, qk3, pv3, p3, False,
+                                                      P2)
             i += 1
     tlx.async_load_wait_group(0)
     if LDS_MERGE:
@@ -661,8 +661,8 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
 
 @triton.jit
 def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr,
-               OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr,
-               KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False):
+               OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr, KV_PAGE: tl.constexpr = PAGE,
+               MULTI: tl.constexpr = False):
     """Attn task ``task`` = (request ``task // (2 SPLITS)``, KV head, split) of every row of the request; with
     ``MULTI`` (a ``multi_req`` plan: one-token requests) (KV head, ``k``-th of its ``SPLITS`` tasks) = (row, head,
     split) by :func:`_multi_task`, the row's splits as many as its share.
@@ -875,9 +875,9 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
                    tlx.require_layout(out, pv), mask=tlx.require_layout((r < C * GROUP)[:, None] & (c >= 0)[None, :],
                                                                         pv))
     ql1: tl.constexpr = tlx.slice_layout(qk, 1)
-    mb.store_words("lse",
-                   tlx.require_layout(2 * mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP,
-                                      ql1), tlx.require_layout(lse, ql1), mask=tlx.require_layout(qi < C * GROUP, ql1))
+    mb.store_words(
+        "lse", tlx.require_layout(2 * mb.row_offset(base + qi // GROUP) + s * Q_HEADS + g * GROUP + qi % GROUP, ql1),
+        tlx.require_layout(lse, ql1), mask=tlx.require_layout(qi < C * GROUP, ql1))
     mb.raise_flag("pflag", mb.row_offset(base) + g * SPLITS + s)
 
 
@@ -885,8 +885,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
 
 
 @triton.jit
-def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constexpr = 0,
-                MULTI: tl.constexpr = False):
+def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constexpr = 0, MULTI: tl.constexpr = False):
     """Merge task ``task`` = q head ``h = task % 16`` of row ``task // 16``: the LSE merge, then the gated head norm of
     the regular path's output projection. ``MULTI``: the row's splits are its share of :func:`_row_splits` (from
     ``seq_len`` and ``WINDOW``, as attn_stage takes them); the slots past them weigh 0."""
@@ -901,18 +900,17 @@ def merge_stage(mb, task, SPLITS: tl.constexpr, seq_len=None, WINDOW: tl.constex
     sl: tl.constexpr = tlx.slice_layout(ml, 1)
     cl: tl.constexpr = tlx.slice_layout(ml, 0)
     s = tlx.require_layout(tl.arange(0, SPLITS), sl)
-    c = tlx.require_layout(tl.arange(0, HEAD), cl)
     if MULTI:
         _, n = _row_splits(seq_len, schedule.rows(mb.plan), SPLITS, WINDOW)
         nr = tl.sum(tl.where(tl.arange(0, n.shape[0]) == row, n, 0), axis=0)
         # The flags of slots past the row's splits: its last split's again; their words do not load (0, weight 0).
         s_at = tl.minimum(s, nr - 1)
-        part = tlx.require_layout(((tl.arange(0, SPLITS)[:, None] * KV_HEADS + g) * GROUP + hh) * HEAD +
-                                  tl.arange(0, HEAD)[None, :], ml)
+        part = tlx.require_layout(
+            ((tl.arange(0, SPLITS)[:, None] * KV_HEADS + g) * GROUP + hh) * HEAD + tl.arange(0, HEAD)[None, :], ml)
         live = tlx.require_layout((tl.arange(0, SPLITS) < nr)[:, None] & (tl.arange(0, HEAD) >= 0)[None, :], ml)
     else:
-        part = tlx.require_layout(((tl.arange(0, SPLITS)[:, None] * KV_HEADS + g) * GROUP + hh) * HEAD +
-                                  tl.arange(0, HEAD)[None, :], ml)
+        part = tlx.require_layout(
+            ((tl.arange(0, SPLITS)[:, None] * KV_HEADS + g) * GROUP + hh) * HEAD + tl.arange(0, HEAD)[None, :], ml)
     gl2: tl.constexpr = _gate_layout(NW)
     gate_at = tlx.require_layout(
         tl.arange(0, 2)[None, :] * (QKVG - GATE_ROW) + h * HEAD + tl.arange(0, HEAD)[:, None], gl2)

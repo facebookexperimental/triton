@@ -22,7 +22,6 @@ trips.
 
 from __future__ import annotations
 
-
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
@@ -84,8 +83,8 @@ def _elems_per_thread(layout):
 def _contiguous_run(layout):
     """Whether a 1-D layout's registers hold consecutive elements (register bases 1, 2, 4, ..): a thread's ``P`` pairs
     are then one run of ``8 P`` bytes, stored from one address with immediate offsets."""
-    return len(layout.shape) == 1 and [list(b) for b in layout.reg_bases] == [[1 << i] for i in range(len(
-        layout.reg_bases))]
+    return len(layout.shape) == 1 and [list(b) for b in layout.reg_bases] == [[1 << i]
+                                                                              for i in range(len(layout.reg_bases))]
 
 
 @triton.constexpr_function
@@ -96,8 +95,10 @@ def _put_asm(P, SCOPE, RUN):
     P = int(P)
     lines = [f"v_cmp_ne_u32 vcc, 0, ${3 * P}", "s_and_saveexec_b64 $0, vcc", "s_cbranch_execz 1f"]
     if RUN:
-        lines += [f"global_store_dwordx2 ${P}, ${2 * P + k}, off" + (f" offset:{8 * k}" if k else "") +
-                  f" {_STORE_BITS[SCOPE]}" for k in range(P)]
+        lines += [
+            f"global_store_dwordx2 ${P}, ${2 * P + k}, off" + (f" offset:{8 * k}" if k else "") +
+            f" {_STORE_BITS[SCOPE]}" for k in range(P)
+        ]
     else:
         lines += [f"global_store_dwordx2 ${P + k}, ${2 * P + k}, off {_STORE_BITS[SCOPE]}" for k in range(P)]
     lines += ["1:", "s_or_b64 exec, exec, $0"]
@@ -133,8 +134,8 @@ def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.conste
     if RUN:
         # Every register of a thread's run carries the run's first address.
         ptrs = ptrs - tl.arange(0, ptrs.shape[0]) % P
-    tl.inline_asm_elementwise(_put_asm(P, SCOPE, RUN), _put_constraints(P),
-                              [pin(ptrs, LAYOUT), pair, pred], dtype=tl.int64, is_pure=False, pack=P)
+    tl.inline_asm_elementwise(_put_asm(P, SCOPE, RUN), _put_constraints(P), [pin(ptrs, LAYOUT), pair, pred],
+                              dtype=tl.int64, is_pure=False, pack=P)
 
 
 # Load modifiers of a poll by scope: agent scope bypasses the vL1D; system scope also bypasses the L2.
@@ -162,8 +163,8 @@ def _poll_operands(G, P):
     i += P
     ptrs = [[f"${i + k * P + j}" for j in range(P)] for k in range(G)]
     i += G * P
-    return dict(pairs=sum(pairs, []), ptrs=sum(ptrs, []), tmp=tmp, acc=acc, save=save, retries=retries,
-                tag=f"${i}", spin=f"${i + P}")
+    return dict(pairs=sum(pairs, []), ptrs=sum(ptrs, []), tmp=tmp, acc=acc, save=save, retries=retries, tag=f"${i}",
+                spin=f"${i + P}")
 
 
 @triton.constexpr_function
@@ -176,8 +177,8 @@ def _poll_asm(G, P, SCOPE):
     """
     o = _poll_operands(G, P)
     cache = _POLL_CACHE[SCOPE]
-    pairs, ptrs, tmp, acc, retries, save, tag, spin = (o[k] for k in ("pairs", "ptrs", "tmp", "acc", "retries",
-                                                                      "save", "tag", "spin"))
+    pairs, ptrs, tmp, acc, retries, save, tag, spin = (o[k] for k in ("pairs", "ptrs", "tmp", "acc", "retries", "save",
+                                                                      "tag", "spin"))
     lines = [
         f"v_cmp_ne_u32 vcc, 0, {spin}",
         "s_cmp_eq_u64 vcc, 0",
@@ -526,8 +527,7 @@ class Mailbox:
         asm_void("s_waitcnt vmcnt(0)")
         barrier()
         i = lanes()
-        _put(self.scratch + self._base(region) + index + i * 0, tl.full(i.shape, 1, tl.int32), self.tag, i == 0,
-             "gpu")
+        _put(self.scratch + self._base(region) + index + i * 0, tl.full(i.shape, 1, tl.int32), self.tag, i == 0, "gpu")
 
     @triton.jit
     def store_words_peer(self, region: tl.constexpr, peer, index, values):
@@ -572,13 +572,12 @@ class Mailbox:
     def poll_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
         """:meth:`poll` of ``index`` in layout ``LAYOUT`` (see ``_poll_n``): a poll of a replicated index tensor,
         every thread polling the pairs its registers hold."""
-        return _payload(_poll_n(self.scratch + self._base(region) + index, self.tag, 1, _scope(self.plan, region),
-                                LAYOUT))
+        return _payload(
+            _poll_n(self.scratch + self._base(region) + index, self.tag, 1, _scope(self.plan, region), LAYOUT))
 
     @triton.jit
     def poll_waves(self, region: tl.constexpr, index, spin):
-        return _payload(_poll_n(self.scratch + self._base(region) + index, self.tag, spin, _scope(self.plan,
-                                                                                                    region)))
+        return _payload(_poll_n(self.scratch + self._base(region) + index, self.tag, spin, _scope(self.plan, region)))
 
     @triton.jit
     def poll_many(self, regions: tl.constexpr, indices, PACKS: tl.constexpr = None):

@@ -98,9 +98,7 @@ def shuffle_gdot(w_nk: torch.Tensor) -> torch.Tensor:
     ``[E, N, K_pk]`` (K_pk a multiple of 128, N of 128, as for every Muse slice)."""
     e, n, kp = w_nk.shape
     if kp % _BLOCK_K_PK or n % _BLOCK_N:
-        raise ValueError(
-            f"gdot128 shuffle: [*, {n}, {kp}] is not in whole 128 x 128 tiles"
-        )
+        raise ValueError(f"gdot128 shuffle: [*, {n}, {kp}] is not in whole 128 x 128 tiles")
     dev = w_nk.device
     k = torch.arange(_BLOCK_K_PK, dtype=torch.int64).view(-1, 1)
     nn = torch.arange(_BLOCK_N, dtype=torch.int64).view(1, -1)
@@ -108,13 +106,8 @@ def shuffle_gdot(w_nk: torch.Tensor) -> torch.Tensor:
     stride_k_quad = _N_LANE * _K_WIDTH
     stride_k_block = _K_QUAD * stride_k_quad
     stride_n_block = (_BLOCK_K_PK // _SUB_TILE_K) * stride_k_block
-    in_tile = (
-        (nn // _N_LANE) * stride_n_block
-        + (k // _SUB_TILE_K) * stride_k_block
-        + ((k // _K_WIDTH) % _K_QUAD) * stride_k_quad
-        + (nn % _N_LANE) * stride_n_in_sub
-        + k % _K_WIDTH
-    )
+    in_tile = ((nn // _N_LANE) * stride_n_block + (k // _SUB_TILE_K) * stride_k_block +
+               ((k // _K_WIDTH) % _K_QUAD) * stride_k_quad + (nn % _N_LANE) * stride_n_in_sub + k % _K_WIDTH)
     kg = torch.arange(kp, dtype=torch.int64).view(-1, 1)
     ng = torch.arange(n, dtype=torch.int64).view(1, -1)
     tiles_n = n // _BLOCK_N
@@ -125,8 +118,8 @@ def shuffle_gdot(w_nk: torch.Tensor) -> torch.Tensor:
     out = torch.empty(e, kp * n, dtype=w_nk.dtype, device=dev)
     flat = w_nk.reshape(e, n * kp)
     for e0 in range(0, e, _CHUNK):
-        part = flat[e0 : e0 + _CHUNK].index_select(-1, src)
-        out[e0 : e0 + _CHUNK].scatter_(-1, dest.unsqueeze(0).expand_as(part), part)
+        part = flat[e0:e0 + _CHUNK].index_select(-1, src)
+        out[e0:e0 + _CHUNK].scatter_(-1, dest.unsqueeze(0).expand_as(part), part)
     return out.view(e, kp, n)
 
 

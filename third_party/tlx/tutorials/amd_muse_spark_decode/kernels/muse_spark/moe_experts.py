@@ -96,17 +96,19 @@ def stages(bases, rows, exr_parts, bf16_experts):
         Stage("ex1", int(EX1_TASKS), ex1, reads=("slt", "sltf", "xq", "xqf", "route"), writes=("p1", )),
     )
     return ((Stage("slt", 1, slt, reads=("route", ), writes=("slt", "sltf")), ) + head + (
-        Stage("exr", int(EXR_LANE_TASKS) * exr_parts, exr, reads=("route", "p1"), writes=("h1", )),
+        Stage("exr",
+              int(EXR_LANE_TASKS) * exr_parts, exr, reads=("route", "p1"), writes=("h1", )),
         Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", )),
     ))
+
 
 NW = 8  # num_warps of every stage (the layer's)
 
 
 @triton.constexpr_function
 def _b(spt, tpw, wpc, order):
-    return G(gl.BlockedLayout([int(v) for v in spt], [int(v) for v in tpw], [int(v) for v in wpc],
-                              [int(v) for v in order]))
+    return G(
+        gl.BlockedLayout([int(v) for v in spt], [int(v) for v in tpw], [int(v) for v in wpc], [int(v) for v in order]))
 
 
 # The direct MXFP4 MFMA layouts: M_DUP rows, BLOCK_N columns, 8 warps along N.
@@ -152,9 +154,9 @@ L_PAIRS4 = tl.constexpr(G(gl.BlockedLayout([1, 1, 2, 2], [1, 64, 1, 1], [NW, 1, 
 # layer, so the layer never takes it.
 EX1_PREFETCH_ROWS = tl.constexpr(16)
 L_B_LD = tl.constexpr(G(gl.BlockedLayout([16, 1], [4, 16], [1, 8], [0, 1])))
-B_SMEM = tl.constexpr(tlx.swizzled_shared_layout_encoding(vectorSize=16, perPhase=1, maxPhase=1, order=[0, 1],
-                                                          numCTAs=[1, 1], numCTAsPerCGA=[1, 1], numCTASplit=[1, 1],
-                                                          numCTAOrder=[0, 1]))
+B_SMEM = tl.constexpr(
+    tlx.swizzled_shared_layout_encoding(vectorSize=16, perPhase=1, maxPhase=1, order=[0, 1], numCTAs=[1, 1],
+                                        numCTAsPerCGA=[1, 1], numCTASplit=[1, 1], numCTAOrder=[0, 1]))
 # A slot's 16 row picks in LDS (ex2, past one row): a row a wave.
 L_PICKS_ROW = tl.constexpr(G(gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])))
 
@@ -484,8 +486,12 @@ def _downcast_fp4(vals, scale_byte):
     lo, hi = tl.split(tl.reshape(vals, (rows, cols // 32, 16, 2)))
     scale = (scale_byte.to(tl.int32) << 23).to(tl.float32, bitcast=True)[:, :, None]
     word = tl.inline_asm_elementwise(
-        "v_cvt_scalef32_pk_fp4_f32 $0, $1, $2, $3", "=v,v,v,v", [lo, hi, scale],
-        dtype=tl.int32, is_pure=True, pack=1,
+        "v_cvt_scalef32_pk_fp4_f32 $0, $1, $2, $3",
+        "=v,v,v,v",
+        [lo, hi, scale],
+        dtype=tl.int32,
+        is_pure=True,
+        pack=1,
     )
     return tl.reshape((word & 0xFF).to(tl.uint8), (rows, cols // 2))
 
@@ -527,7 +533,6 @@ def _xq_quantize(got, ks, pre_gain):
 @triton.jit
 def xq_stage(mb, task, pre_gain):
     R: tl.constexpr = schedule.rows(mb.plan)
-    RP: tl.constexpr = _next_pow2(R)
     G_: tl.constexpr = xq_rows(R)
     ks = task % KSPLIT
     grp = task // KSPLIT
@@ -541,8 +546,8 @@ def xq_stage(mb, task, pre_gain):
     scales = cvt(scales, L_XQ_W)
     pr = grp * G_ + ar(G_, _sl(1, L_XQ_W))[:, None]
     pw = ar(K_SLICE // 8, _sl(0, L_XQ_W))[None, :]
-    mb.store_words("xq", pin(2 * mb.row_offset(pr) + ks * XQ_QUARTER_WORDS + pw, L_XQ_W), words,
-                   mask=pin((pr < R) & (pw >= 0), L_XQ_W))
+    mb.store_words("xq", pin(2 * mb.row_offset(pr) + ks * XQ_QUARTER_WORDS + pw, L_XQ_W), words, mask=pin(
+        (pr < R) & (pw >= 0), L_XQ_W))
     sr = grp * G_ + ar(G_, _sl(1, L_XQ_W))[:, None]
     sw = ar(K_SLICE // 128, _sl(0, L_XQ_W))[None, :]
     mb.store_words("xq", pin(2 * mb.row_offset(sr) + ks * XQ_QUARTER_WORDS + K_SLICE // 8 + sw, L_XQ_W), scales,
@@ -637,8 +642,7 @@ def ex1_prefetch(mb, task, active, union, w13, stride_we):
         pre = tlx.local_alloc((64, BLOCK_N), tl.uint8, KT, layout=B_SMEM)
         for t in tl.static_range(KT):
             offs = pin(_w_offset(w_off, (ks * KT + t) * 64 + bk, bn, W13_N).to(tl.int32), L_B_LD)
-            tlx.buffer_load_to_local(tlx.local_view(pre, t), w13, offs, mask=mask, cache_modifier=".cg",
-                                     contiguity=16)
+            tlx.buffer_load_to_local(tlx.local_view(pre, t), w13, offs, mask=mask, cache_modifier=".cg", contiguity=16)
         tlx.async_load_commit_group()
         out = pre
     return out
@@ -779,7 +783,8 @@ def exr_stage(mb, task, union, BF16: tl.constexpr, STAGE: tl.constexpr):
         words = _words(packed)
         row, pick, routed = _slot_rows(picks, RP, R)
         w = tl.arange(0, BLOCK_N // 16)[None, :]
-        mb.put("h1", mb.row_offset(row[:, None]) + pick[:, None] * H1_WORDS + blk * (BLOCK_N // 16) + w, words,
+        mb.put("h1",
+               mb.row_offset(row[:, None]) + pick[:, None] * H1_WORDS + blk * (BLOCK_N // 16) + w, words,
                mask=routed[:, None] & (w >= 0))
         lo, hi = tl.split(cvt(scales.to(tl.int32), L_PAIRS2))
         mb.put("h1", mb.row_offset(row) + pick * H1_WORDS + INTER // 8 + blk, lo | (hi << 8), mask=routed)
@@ -911,8 +916,8 @@ def _ex2_compute(mb, task, loads, a, picks, RANK: tl.constexpr, ROW0: tl.constex
     for b in tl.static_range(EX2_BLOCKS):
         acc = _mma_rows(p_smem, s_smem, loads[b], ROW0)
         lo, hi = tl.split(pin(tl.reshape(acc.to(tl.bfloat16), [M_DUP, BLOCK_N // 2, 2]), L_PAIRS3))
-        word = (lo.to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (hi.to(tl.int16, bitcast=True).to(tl.int32)
-                                                                         << 16)
+        word = (lo.to(tl.int16, bitcast=True).to(tl.int32)
+                & 0xFFFF) | (hi.to(tl.int16, bitcast=True).to(tl.int32) << 16)
         mm = tl.arange(0, M_DUP)[:, None]
         p = tl.arange(0, BLOCK_N // 2)[None, :]
         row_of = tl.zeros([M_DUP, 1], tl.int32)

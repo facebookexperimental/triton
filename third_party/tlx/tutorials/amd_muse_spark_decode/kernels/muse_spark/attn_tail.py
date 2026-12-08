@@ -116,8 +116,7 @@ def oproj_stage(mb, task, w, RANK: tl.constexpr):
     RP: tl.constexpr = out.shape[0]
     values = convert(out.to(tl.bfloat16), _pairs_layout(tlx.num_warps()))
     WL: tl.constexpr = _word_layout(tlx.num_warps(), RP)
-    word = pin(tl.reshape(mx.pack_bf16_pairs(tl.reshape(values, [RP, OPROJ_COLS // 2, 2])), [RP, OPROJ_COLS // 2]),
-               WL)
+    word = pin(tl.reshape(mx.pack_bf16_pairs(tl.reshape(values, [RP, OPROJ_COLS // 2, 2])), [RP, OPROJ_COLS // 2]), WL)
     r = pin(tl.arange(0, RP)[:, None] + tl.zeros([RP, OPROJ_COLS // 2], tl.int32), WL)
     p = pin(tl.arange(0, OPROJ_COLS // 2)[None, :] + tl.zeros([RP, OPROJ_COLS // 2], tl.int32), WL)
     cols_per_rank: tl.constexpr = OWNED // OPROJ_COLS
@@ -228,8 +227,8 @@ def tail_stages(mb, task, h, alpha, beta, pre_gain, RANK: tl.constexpr):
     mb.put_pinned("hp", c + 1, hp_hi.to(tl.int32, bitcast=True), cl)
     u_lo = hp_lo * inv2 * gain_lo
     u_hi = hp_hi * inv2 * gain_hi
-    word = (u_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
-        u_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
+    word = (u_lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
+            & 0xFFFF) | (u_hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
     for p in tl.static_range(WORLD):
         mb.store_words_peer("xin", p, RANK * (OWNED // 2) + c // 2, word)
     mb.raise_flag_peers("xflag", RANK * TAIL_TASKS + task)

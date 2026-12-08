@@ -23,6 +23,7 @@ from triton._C.libtriton import gluon_ir, ir
 
 from ._tlx import linear_layout
 
+
 class _Builders:
     """Gluon op builders by MLIR context, and the linear bases of Gluon layouts. A class, not module globals: the JIT
     dependency scanner of the constexpr functions below rejects plain functions and deep-copies global values."""
@@ -51,8 +52,9 @@ class _Builders:
         if key not in cls.bases:
             b = cls.host()
             ll = b.to_linear_layout(layout._to_ir(b), list(shape))
-            cls.bases[key] = (tuple(map(tuple, ll.reg_bases)), tuple(map(tuple, ll.lane_bases)),
-                              tuple(map(tuple, ll.warp_bases)))
+            cls.bases[key] = (tuple(map(tuple,
+                                        ll.reg_bases)), tuple(map(tuple,
+                                                                  ll.lane_bases)), tuple(map(tuple, ll.warp_bases)))
         return cls.bases[key]
 
 

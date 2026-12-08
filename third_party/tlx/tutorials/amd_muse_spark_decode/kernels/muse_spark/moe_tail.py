@@ -34,7 +34,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import bf16, schedule
-from .._tlx import barrier, lanes, next_pow2
+from .._tlx import lanes, next_pow2
 from ..glayouts import blocked, convert, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import OWNED
@@ -90,8 +90,8 @@ def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool) ->
 
 @triton.jit
 def _bf16_word(lo, hi):
-    return (lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) & 0xFFFF) | (
-        hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
+    return (lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
+            & 0xFFFF) | (hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
 
 
 @triton.constexpr_function
@@ -311,8 +311,8 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
         tl.where(
             k == 1,
             pin(tl.broadcast_to(ah_lo[:, None, :], SH3), L3),
-            tl.where(k == 2, pin(tl.broadcast_to(ah_hi[:, None, :], SH3), L3), pin(tl.broadcast_to(sr[:, None, :],
-                                                                                                    SH3), L3)),
+            tl.where(k == 2, pin(tl.broadcast_to(ah_hi[:, None, :], SH3), L3),
+                     pin(tl.broadcast_to(sr[:, None, :], SH3), L3)),
         ),
     )
     col = RANK * OWNED + task * UNPOOL_COLS + 2 * j3
