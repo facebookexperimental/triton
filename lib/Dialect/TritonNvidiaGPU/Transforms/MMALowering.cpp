@@ -120,7 +120,7 @@ struct TCGen5MMAScaleSharedToTmemConversion
   // N of the MMA operation (for LHS or RHS respectively).
   FailureOr<bool> lowerScaleToTmem(
       OpOperand &operand, PatternRewriter &rewriter, int rows,
-      TensorMemoryScalesBlockRepOrder blockRepOrder,
+      TensorMemoryScalesBlockRepOrder blockRepOrder, Value pred,
       TensorMemoryCTAMode ctaMode = TensorMemoryCTAMode::DEFAULT) const {
     Location loc = operand.getOwner()->getLoc();
     MLIRContext *context = operand.getOwner()->getContext();
@@ -158,8 +158,15 @@ struct TCGen5MMAScaleSharedToTmemConversion
           context, /*CTAsPerCGA=*/{ctasPerCGA, 1u},
           /*CTASplitNum=*/{ctaSplitNum, 1u}, /*CTAOrder=*/{0u, 1u});
     }
-    // Distribute the scales across the rows of the MMA operation.
-    SmallVector<int64_t> shape = {rows, numElems / rows};
+    // Distribute the scales across the rows of the MMA operation. Shared-memory
+    // scales come in 128-row atoms (128 x 4 per 512 bytes), which an operand
+    // with fewer rows (an RHS with N < 128) pads; spreading them over fewer
+    // rows would stretch K, and the MMA would read scale words the copy put
+    // elsewhere.
+    int scaleRows = rows;
+    if (rows < 128 && numElems % (128 * 4) == 0)
+      scaleRows = 128;
+    SmallVector<int64_t> shape = {scaleRows, numElems / scaleRows};
     Attribute scaleEncoding = TensorMemoryScalesEncodingAttr::get(
         context, CGALayout, blockRepOrder, ctaMode);
     Type scaleAType =
@@ -175,7 +182,7 @@ struct TCGen5MMAScaleSharedToTmemConversion
                                          operand.getOwner(), rewriter)))
         return failure();
     } else {
-      TMEMCopyOp::create(rewriter, loc, operand.get(), tmemAlloc);
+      TMEMCopyOp::create(rewriter, loc, operand.get(), tmemAlloc, pred);
     }
     operand.set(tmemAlloc);
     return true;
@@ -288,8 +295,9 @@ struct TCGen5MMAScaleSharedToTmemConversion
       // reads stale peer SMEM.
       if (rhsPublicationWait)
         rewriter.setInsertionPointAfter(rhsPublicationWait);
-      FailureOr<bool> changed = lowerScaleToTmem(
-          op.getAScaleMutable(), rewriter, blockM, aScaleBlockRepOrder);
+      FailureOr<bool> changed =
+          lowerScaleToTmem(op.getAScaleMutable(), rewriter, blockM,
+                           aScaleBlockRepOrder, op.getPred());
       rewriter.setInsertionPoint(op);
       if (failed(changed))
         return failure();
@@ -304,7 +312,7 @@ struct TCGen5MMAScaleSharedToTmemConversion
         rewriter.setInsertionPoint(rhsPublicationBarrier);
       FailureOr<bool> changed =
           lowerScaleToTmem(op.getBScaleMutable(), rewriter, blockN,
-                           bScaleBlockRepOrder, bScaleCTAMode);
+                           bScaleBlockRepOrder, op.getPred(), bScaleCTAMode);
       rewriter.setInsertionPoint(op);
       if (failed(changed))
         return failure();

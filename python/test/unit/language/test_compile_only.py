@@ -133,6 +133,30 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     assert k.asm["cubin"] != b""
 
 
+@pytest.mark.parametrize("arch", ["gfx942", "gfx950"])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_compile_only_amd_static_lds_metadata(arch, transpose):
+
+    @triton.jit
+    def kernel(src, dst, TRANSPOSE: tl.constexpr):
+        if TRANSPOSE:
+            rows = tl.arange(0, 128)[:, None]
+            cols = tl.arange(0, 128)[None, :]
+            values = tl.load(src + rows * 128 + cols)
+            tl.store(dst + cols * 128 + rows, values)
+        else:
+            offsets = tl.arange(0, 128)
+            tl.store(dst + offsets, tl.load(src + offsets))
+
+    source = ASTSource(fn=kernel, signature={"src": "*fp32", "dst": "*fp32", "TRANSPOSE": "constexpr"},
+                       constexprs={"TRANSPOSE": transpose})
+    target = GPUTarget("hip", arch, 64)
+    compiled = triton.compile(source, target=target, options={"num_warps": 8})
+    shared = compiled.metadata.shared
+    assert (shared > 0) == transpose
+    assert f".amdhsa_group_segment_fixed_size {shared}" in compiled.asm["amdgcn"]
+
+
 @pytest.mark.parametrize("seed_type, dtype", [("u32", tl.uint32), ("u64", tl.uint32), ("u64", tl.uint64)])
 def test_umulhi_truncated_input(seed_type, dtype):
     from triton._C.libtriton import ir
@@ -199,6 +223,41 @@ define ptx_kernel void @abs_kernel(ptr addrspace(1) %input, ptr addrspace(1) %ou
     else:
         assert len(re.findall(r"\babs\.f32\b", ptx)) == 4
         assert "and.b32" not in ptx
+
+
+@pytest.mark.parametrize("dtype, suffix", [("half", "f16"), ("bfloat", "bf16")])
+@pytest.mark.parametrize("lanes", [1, 4])
+@pytest.mark.parametrize("instrumentation_mode", ["", "fpsan"])
+def test_compile_only_nvptx_copysign_preserves_nan_payload(dtype, suffix, lanes, instrumentation_mode):
+    from triton._C.libtriton import llvm
+    from triton.backends.nvidia.compiler import CUDABackend
+
+    llvm.init_targets()
+    backend = CUDABackend(GPUTarget("cuda", 100, 32))
+    options = backend.parse_options({"ptx_version": 93, "instrumentation_mode": instrumentation_mode})
+    ty = dtype if lanes == 1 else f"<{lanes} x {dtype}>"
+    intrinsic = suffix if lanes == 1 else f"v{lanes}{suffix}"
+    source = f'''
+target triple = "nvptx64-nvidia-cuda"
+declare {ty} @llvm.copysign.{intrinsic}({ty}, {ty})
+define ptx_kernel void @copysign_kernel(ptr addrspace(1) %input,
+                                      ptr addrspace(1) %signs,
+                                      ptr addrspace(1) %output) {{
+  %value = load {ty}, ptr addrspace(1) %input, align 8
+  %sign = load {ty}, ptr addrspace(1) %signs, align 8
+  %signed = call {ty} @llvm.copysign.{intrinsic}({ty} %value, {ty} %sign)
+  store {ty} %signed, ptr addrspace(1) %output, align 8
+  ret void
+}}
+'''
+    ptx = backend.make_ptx(source, {}, options, 100)
+    if instrumentation_mode == "fpsan":
+        assert not re.search(r"\b(?:abs|neg)\.(?:f16|bf16)(?:x2)?\b", ptx)
+        assert ptx.count("xor.b16 diff,") == lanes
+        assert ptx.count("and.b16 diff, diff, 0x8000;") == lanes
+        assert len(re.findall(r"xor\.b16 [^,]+, [^,]+, diff;", ptx)) == lanes
+    else:
+        assert "xor.b16 diff," not in ptx
 
 
 @pytest.mark.parametrize("element_type", ["f32", "f16", "bf16"])
@@ -339,6 +398,15 @@ def test_max_occupancy_invalid(max_occupancy):
     backend = CUDABackend(GPUTarget("cuda", 90, 32))
     with pytest.raises(ValueError, match="max_occupancy must be a positive integer or None"):
         backend.parse_options({"max_occupancy": max_occupancy})
+
+
+@pytest.mark.parametrize("num_ctas", [0, -2, 3])
+def test_num_ctas_invalid(num_ctas):
+    from triton.backends.nvidia.compiler import CUDABackend
+
+    backend = CUDABackend(GPUTarget("cuda", 90, 32))
+    with pytest.raises(AssertionError, match="num_ctas must be a power of 2"):
+        backend.parse_options({"num_ctas": num_ctas})
 
 
 def test_compile_only_expect_zero() -> None:
@@ -619,12 +687,11 @@ def test_compile_only_dot_mxfp6_sm100(block_k: int, monkeypatch) -> None:
 
 @pytest.mark.parametrize("nonkdim", [16, 32])
 def test_compile_only_dot_mxfp6_gfx950(nonkdim: int) -> None:
-    # MXFP6 stays native on gfx950 for blocked K=128 tiles: the kernel
-    # unpacks its dense factor-3-packed K in-register and feeds the
-    # unpacked codes to `tl.dot_scaled`, which lowers to native
-    # v_mfma_scale_*_f8f6f4 instead of decomposing to a plain bf16 dot.
-    # Storage is dense (4 values per 3 bytes); BLOCK_K is the logical
-    # width.
+    # Dense MXFP6 without `fp6_packed` decomposes to a plain bf16 dot on
+    # gfx950: only the TLX native kernel (which passes `fp6_packed=True`
+    # for per-segment packed fragments) lowers to native
+    # v_mfma_scale_*_f8f6f4. Storage is dense (4 values per 3 bytes);
+    # BLOCK_K is the logical width.
 
     k = triton.compile(
         triton.compiler.ASTSource(
@@ -645,8 +712,8 @@ def test_compile_only_dot_mxfp6_gfx950(nonkdim: int) -> None:
         options={"matrix_instr_nonkdim": nonkdim},
     )
     amdgcn = k.asm["amdgcn"]
-    assert re.search(r"v_mfma_scale_f32_", amdgcn), "The AMDGCN does not contain scaled v_mfma_scale_f32 instructions."
-    assert not re.search(r"v_mfma_f32_", amdgcn), "The AMDGCN unexpectedly contains plain v_mfma_f32 instructions."
+    assert re.search(r"v_mfma_f32_", amdgcn), "The AMDGCN does not contain plain v_mfma_f32 instructions."
+    assert "f8f6f4" not in amdgcn, "The AMDGCN unexpectedly uses the native f8f6f4 instruction."
 
 
 def test_compile_only_dot_mxfp6_gfx1250(monkeypatch) -> None:
@@ -739,3 +806,25 @@ def test_fp8_compiles_for_multiple_architectures_cuda():
     src = ASTSource(fn=fp8_convert, signature={"src": "*fp32", "dst": "*fp8e5"}, constexprs={})
     triton.compile(src, target=GPUTarget("cuda", 90, 32))
     triton.compile(src, target=GPUTarget("cuda", 80, 32))
+
+
+def test_compile_only_use_slp_vectorizer_option(monkeypatch) -> None:
+    # The per-kernel option must select the same LLVM vectorizer as the
+    # TRITON_USE_SLP_VECTORIZER knob, and differ from the default
+    # target-aware NVPTX vectorizer on a kernel where the two disagree.
+
+    @triton.jit
+    def bf16_mad_kernel(x_ptr, y_ptr):
+        offsets = tl.arange(0, 512)
+        x = tl.load(x_ptr + offsets).to(tl.float32)
+        tl.store(y_ptr + offsets, (x * 1.5 + x).to(tl.bfloat16))
+
+    monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
+    src = ASTSource(fn=bf16_mad_kernel, signature={"x_ptr": "*bf16", "y_ptr": "*bf16"})
+    target = GPUTarget("cuda", 90, 32)
+    default = triton.compile(src, target=target).asm["llir"]
+    option = triton.compile(src, target=target, options={"use_slp_vectorizer": True}).asm["llir"]
+    monkeypatch.setenv("TRITON_USE_SLP_VECTORIZER", "1")
+    knob = triton.compile(src, target=target).asm["llir"]
+    assert option == knob
+    assert option != default

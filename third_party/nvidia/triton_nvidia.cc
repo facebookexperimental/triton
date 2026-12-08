@@ -10,6 +10,7 @@
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
 #include "passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
@@ -214,8 +215,15 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
                      ttng::createTritonNvidiaGPUFuseTMEMLoadReducePass);
   ADD_PASS_WRAPPER_0("add_tmem_barrier_insertion",
                      ttng::createTritonNvidiaGPUTMemBarrierInsertionPass);
-  ADD_PASS_WRAPPER_0("add_optimize_mbarrier_arrivals",
-                     ttng::createTritonNvidiaGPUOptimizeMBarrierArrivalsPass);
+  m.def(
+      "add_optimize_mbarrier_arrivals",
+      [](mlir::PassManager &pm, bool preserveCTABarriers) {
+        ttng::TritonNvidiaGPUOptimizeMBarrierArrivalsPassOptions options;
+        options.preserveCTABarriers = preserveCTABarriers;
+        pm.addPass(
+            ttng::createTritonNvidiaGPUOptimizeMBarrierArrivalsPass(options));
+      },
+      py::arg("pm"), py::arg("preserve_cta_barriers") = false);
   ADD_PASS_WRAPPER_0(
       "add_cluster_barrier_mbar_allocator",
       ttng::createTritonNvidiaGPUClusterBarrierMbarAllocatorPass);
@@ -390,6 +398,11 @@ void init_triton_nvidia(py::module_ &m) {
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });
+
+  m.def("requests_warp_specialization", [](mlir::ModuleOp &mod) {
+    return mlir::triton::moduleRequestsMetaWarpSpecialization(mod);
+  });
+  m.attr("USE_META_WS_ATTR_NAME") = mlir::triton::kUseMetaWSAttrName.str();
 
   // TODO: could be done in python if we had a generic interface to set metadata
   m.def("set_nvvm_reflect_ftz", [](llvm::Module *mod) {

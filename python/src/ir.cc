@@ -240,8 +240,7 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
     auto encoding = descTy.getSharedLayout();
 
     py::dict metadata;
-    if (isa<ttg::NVMMASharedEncodingAttr>(encoding)) {
-      auto mmaEncoding = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding);
+    if (auto mmaEncoding = dyn_cast<ttg::NVMMASharedEncodingAttr>(encoding)) {
       auto swizzle = ttng::getTMASwizzleMode(arg.getLoc(), descTy);
       auto elemType = ttng::getTMAElementType(arg.getLoc(), descTy);
       if (failed(swizzle) || failed(elemType))
@@ -249,13 +248,17 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
       auto tmaMode = isIm2Col ? ttg::TMAMode::Im2Col : ttg::TMAMode::Tiled;
       auto blockSize =
           ttng::getTMABlockShape(descTy, /*packedSize=*/false, tmaMode);
+      // CUDA assigns the same element type to both FP6 packing modes.
+      if (!isIm2Col && blockSize.back() == 64 &&
+          mmaEncoding.getPadding() == ttg::NVMmaPadding::B6x16P32)
+        throw py::type_error("64-value FP6 host maps require store packing");
       metadata["swizzle"] = *swizzle;
       metadata["elem_size"] =
           getIntOrFloatOrPtrBitWidth(descTy.getElementType()) / 8;
       metadata["elem_type"] = *elemType;
       metadata["block_size"] =
           std::vector<int>(blockSize.begin(), blockSize.end());
-      metadata["fp4_padded"] = mmaEncoding && mmaEncoding.isPaddedFp4();
+      metadata["fp4_padded"] = mmaEncoding.isPaddedFp4();
       metadata["is_im2col"] = isIm2Col;
     } else {
       auto blockShape = descTy.getShape();
@@ -589,9 +592,18 @@ void init_triton_ir(py::module_ &m) {
       .def(py::init<>())
       .def("set_attr",
            [](Value &self, std::string &name, Attribute &attr) -> void {
-             if (Operation *definingOp = self.getDefiningOp())
+             if (Operation *definingOp = self.getDefiningOp()) {
+               if (definingOp->getNumResults() != 1) {
+                 OpBuilder builder(definingOp);
+                 builder.setInsertionPointAfter(definingOp);
+                 auto annotate =
+                     AnnotateOp::create(builder, self.getLoc(), self);
+                 self.replaceAllUsesExcept(annotate.getResult(), annotate);
+                 self = annotate.getResult();
+                 definingOp = annotate;
+               }
                definingOp->setAttr(name, attr);
-             else {
+             } else {
                auto arg = mlir::cast<BlockArgument>(self);
                int id = arg.getArgNumber();
                std::string attrName = name + "_arg" + std::to_string(id);
@@ -1496,6 +1508,34 @@ void init_triton_ir(py::module_ &m) {
              return self.create<triton::amdgpu::ScaledDowncastFp8Op>(
                  src, elemType, scaleConst);
            })
+      // Packed E2M1 <-> BF16/F16/F32 with E8M0 scales. In TTIR the operands
+      // carry no encoding, so the result type is built from the shape alone;
+      // TritonToTritonGPU assigns the encodings.
+      .def("create_amd_scaled_upcast_fp4",
+           [](TritonOpBuilder &self, Value src, Value scale, Type elemType,
+              int axis) -> Value {
+             auto srcTy = cast<RankedTensorType>(src.getType());
+             if (srcTy.getEncoding())
+               return self.create<triton::amdgpu::ScaledUpcastFp4Op>(
+                   src, scale, elemType, axis);
+             SmallVector<int64_t> shape(srcTy.getShape());
+             shape[axis] *= 2;
+             return self.create<triton::amdgpu::ScaledUpcastFp4Op>(
+                 RankedTensorType::get(shape, elemType), src, scale, axis);
+           })
+      .def(
+          "create_amd_scaled_downcast_fp4",
+          [](TritonOpBuilder &self, Value src, Value scale, int axis) -> Value {
+            auto srcTy = cast<RankedTensorType>(src.getType());
+            if (srcTy.getEncoding())
+              return self.create<triton::amdgpu::ScaledDowncastFp4Op>(
+                  src, scale, axis);
+            SmallVector<int64_t> shape(srcTy.getShape());
+            shape[axis] /= 2;
+            return self.create<triton::amdgpu::ScaledDowncastFp4Op>(
+                RankedTensorType::get(shape, self.getBuilder().getI8Type()),
+                src, scale, axis);
+          })
       // Conversions for custom FP types (FP8 and non-standard rounding
       // modes)
       .def(
@@ -2064,16 +2104,21 @@ void init_triton_ir(py::module_ &m) {
              std::optional<mlir::Value> &lhs_scale, ScaleDotElemType lhs_format,
              mlir::Value &rhs, std::optional<mlir::Value> &rhs_scale,
              ScaleDotElemType rhs_format, bool fast_math, bool lhs_k_pack,
-             bool rhs_k_pack, mlir::Value &c, bool two_ctas) -> mlir::Value {
-            return self.create<DotScaledOp>(
+             bool rhs_k_pack, mlir::Value &c, bool two_ctas,
+             bool fp6_packed) -> mlir::Value {
+            mlir::Value result = self.create<DotScaledOp>(
                 c.getType(), lhs, rhs, c, lhs_scale.value_or(Value()),
                 rhs_scale.value_or(Value()), lhs_format, rhs_format, fast_math,
                 lhs_k_pack, rhs_k_pack, two_ctas);
+            if (fp6_packed)
+              result.getDefiningOp()->setAttr(
+                  "amdg.fp6_packed", mlir::UnitAttr::get(lhs.getContext()));
+            return result;
           },
           py::arg("lhs"), py::arg("lhs_scale").none(), py::arg("lhs_format"),
           py::arg("rhs"), py::arg("rhs_scale").none(), py::arg("rhs_format"),
           py::arg("fast_math"), py::arg("lhs_k_pack"), py::arg("rhs_k_pack"),
-          py::arg("c"), py::arg("two_ctas"))
+          py::arg("c"), py::arg("two_ctas"), py::arg("fp6_packed") = false)
       .def("create_floor",
            [](TritonOpBuilder &self, Value &val) -> Value {
              return self.create<math::FloorOp>(val);
@@ -2250,10 +2295,25 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self) {
              self.create<GridDependencyLaunchDependentsOp>();
            })
-      .def("create_barrier",
-           [](TritonOpBuilder &self) {
-             self.create<triton::gpu::BarrierOp>(triton::gpu::AddrSpace::All);
-           })
+      .def(
+          "create_barrier",
+          [](TritonOpBuilder &self, MemSyncScope scope) {
+            triton::gpu::BarrierScope barrierScope;
+            switch (scope) {
+            case MemSyncScope::CTA:
+              barrierScope = triton::gpu::BarrierScope::CTA;
+              break;
+            case MemSyncScope::GPU:
+              barrierScope = triton::gpu::BarrierScope::GPU;
+              break;
+            default:
+              throw py::value_error(
+                  "create_barrier supports only the CTA and GPU scopes");
+            }
+            self.create<triton::gpu::BarrierOp>(triton::gpu::AddrSpace::All,
+                                                barrierScope);
+          },
+          py::arg("scope") = MemSyncScope::CTA)
       // Warp pipeline border marker (AMD)
       .def("create_warp_pipeline_begin",
            [](TritonOpBuilder &self, const std::string &label) {
