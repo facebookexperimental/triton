@@ -1,7 +1,7 @@
 """Seeded logical weight shards and paged one-token batches."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -97,6 +97,16 @@ def make_batch(device, rank, lengths, seed):
     shape = (rows * max_pages * PAGE_SIZE, 2, 64)
     k, v = (torch.randn(shape, device=device, generator=shard).to(torch.float8_e4m3fn) for _ in range(2))
     return Batch(h, h_owned, a, seq_len, lengths, slots, table, k, v)
+
+
+def make_verify_batch(device, rank, request_lengths, q_len, seed):
+    """Rows of DFlash2 verify requests: each request's ``q_len`` rows end at its length and share its pages."""
+    lengths = tuple(n - q_len + 1 + j for n in request_lengths for j in range(q_len))
+    batch = make_batch(device, rank, lengths, seed)
+    table = batch.page_table[::q_len].repeat_interleave(q_len, dim=0)
+    pos = batch.seq_len - 1
+    slots = table[torch.arange(len(lengths), device=device), pos.long() // PAGE_SIZE] * PAGE_SIZE + pos % PAGE_SIZE
+    return replace(batch, page_table=table, slots=slots)
 
 
 def mark_sliding_window_edges(batch):

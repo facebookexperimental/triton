@@ -1,10 +1,11 @@
-"""Public launch interface for a single plain-decode layer on TP8."""
+"""Public launch interface for a single plain-decode layer on TP8 (``serving.py`` has the serving API)."""
 
+from . import serving
 from .kernels.muse_spark import layer
 
-WIDTHS = (1, 2, 4, 8)
-PAGE_SIZE = 16
-WINDOW = 2047  # The published Muse Spark Open runner includes the current token.
+WIDTHS = serving.WIDTHS
+PAGE_SIZE = serving.PAGE_SIZE
+WINDOW = serving.WINDOW  # The published Muse Spark Open runner includes the current token.
 
 
 def scratch_pairs(rows, full):
@@ -24,37 +25,28 @@ def launch_decode(peer, step, parity_slot, weights, batch, h_out, a_out, *, rank
     pairs = scratch_pairs(rows, full)
     if peer.scratch.numel() < pairs:
         raise ValueError(f"Need {pairs} int64 scratch entries for d{rows}")
-    attn, moe = weights.kernel_args(
-        h=batch.h_owned,
-        a=batch.a,
-        seq_len=batch.seq_len,
-        slot=batch.slots,
-        page_table=batch.page_table,
-        table_stride=batch.page_table.stride(0),
-        k_cache=batch.k_cache,
-        v_cache=batch.v_cache,
-        h_out=h_out,
-        a_out=a_out,
-    )
-    return layer.launch_layer(
+    return serving.launch_rows(
         peer.scratch,
         step,
         parity_slot,
         peer.addresses,
-        attn,
-        moe,
-        None,
-        None,
-        None,
-        None,
-        None,
+        weights,
         rank=rank,
         full=full,
         rows=rows,
-        chain=1,
+        q_len=1,
         whole_rows=True,
-        bf16_experts=False,
-        compile_only=compile_only,
+        h=batch.h_owned,
+        a=batch.a,
+        h_out=h_out,
+        a_out=a_out,
+        seq_len=batch.seq_len,
+        slots=batch.slots,
+        page_table=batch.page_table,
+        table_stride=batch.page_table.stride(0),
+        k_cache=batch.k_cache,
+        v_cache=batch.v_cache,
         kv_page=PAGE_SIZE,
         window=WINDOW,
+        compile_only=compile_only,
     )

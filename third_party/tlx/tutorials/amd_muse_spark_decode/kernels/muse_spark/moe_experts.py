@@ -8,8 +8,10 @@
 * exr: the K sums of ``p1``, SiLU(gate) * up, and its MXFP4 quantization to ``h1``.
 * ex2, ``EX2_TASKS``: w2 products of every slot from one gather of ``h1``; BF16 outputs to the owning rank's ``rr``.
 
-Covers up to 8 rows (``NP <= 64`` picks: the ballot slot table; ``RP <= EX2_GATHER``: ex2 runs every slot from one
-gather) and MXFP4 experts only.
+Covers up to 16 rows and MXFP4 experts only. Up to 8 rows (``NP <= 64`` picks) the slot table is a ballot
+(:func:`_ballot_slots`) and ex2 runs every slot from one gather; past 8 rows the slot table of 128 picks is built by
+compares (:func:`_wide_slots`) and ex2 gathers a lane's slots in two batches (:func:`_ex2_tail_batch`); ex1 and exr
+look the slots up in the union as up to 8 rows.
 
 Layouts are pinned (``glayouts.G``): ``cvt(x, L)`` re-lays out ``x`` (``pin(tlx.release_layout(x), L)``) and
 ``ar(n, L)`` is an ``arange`` in ``L``. ``tl.inline_asm_elementwise`` needs one shape for all of its operands, so the
@@ -331,18 +333,60 @@ def _ballot_slots(ids, RP: tl.constexpr):
     return ids, owner, slot, count, table
 
 
+# [pick p, row r, pick k of row r] of the slot table past 64 picks (16 rows): the picks over 4 lanes and the 8 waves,
+# the rows over 16 lanes, a row's 8 picks in a thread.
+@triton.constexpr_function
+def _wide_l3(RP):
+    return _b([1, 1, 8], [64 // int(RP), int(RP), 1], [NW, 1, 1], [2, 1, 0])
+
+
+# [pick p, pick q] for the slots' prefix count past 64 picks.
+L_WIDE_PQ = tl.constexpr(G(gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])))
+
+
+@triton.jit
+def _wide_slots(ids, RP: tl.constexpr):
+    """The slot table past 64 picks (16 rows of 8 picks), by compares of every pick
+    with every pick instead of wave ballots: ``table[p, r]`` is row ``r``'s pick (``k`` of 8) of pick ``p``'s expert,
+    or -1; a pick owns its expert unless an earlier row picked it; its slot counts the owner picks below it; ``count``
+    all owner picks. Returns the same ``(ids, owner, slot, count, table)`` as :func:`_ballot_slots`."""
+    NP: tl.constexpr = ids.shape[0]
+    L3: tl.constexpr = _wide_l3(RP)
+    SH: tl.constexpr = [NP, RP, 8]
+    mine = pin(tl.broadcast_to(cvt(ids, _sl(1, _sl(2, L3)))[:, None, None], SH), L3)
+    theirs = pin(tl.broadcast_to(tl.reshape(cvt(ids, _sl(0, _sl(2, L3))), [1, RP, 8]), SH), L3)
+    k = pin(tl.broadcast_to(ar(8, _sl(0, _sl(1, L3)))[None, None, :], SH), L3)
+    table = pin(tl.max(pin(tl.where(mine == theirs, k, -1), L3), axis=2), _sl(2, L3))  # [NP, RP]
+    T2: tl.constexpr = _sl(2, L3)
+    p2 = pin(tl.broadcast_to(ar(NP, _sl(1, T2))[:, None], [NP, RP]), T2)
+    r2 = pin(tl.broadcast_to(ar(RP, _sl(0, T2))[None, :], [NP, RP]), T2)
+    seen = tl.max(pin(tl.where((r2 < p2 // TOP_K) & (table >= 0), 1, 0), T2), axis=1)
+    owner = cvt(1 - seen, L_LANES)
+    PQ: tl.constexpr = L_WIDE_PQ
+    pp = pin(tl.broadcast_to(ar(NP, _sl(1, PQ))[:, None], [NP, NP]), PQ)
+    qq = pin(tl.broadcast_to(ar(NP, _sl(0, PQ))[None, :], [NP, NP]), PQ)
+    oq = pin(tl.broadcast_to(cvt(owner, _sl(0, PQ))[None, :], [NP, NP]), PQ)
+    slot = cvt(tl.sum(pin(tl.where(qq < pp, oq, 0), PQ), axis=1), L_LANES)
+    count = tl.sum(owner, axis=0)
+    return ids, owner, slot, count, cvt(table, _table_layout(RP))
+
+
 @triton.jit
 def slot_table_stage(mb):
-    """The slot table: polls every row's picks (``route``), builds the union of their experts (:func:`_ballot_slots`)
-    and publishes a word a pick (``id | slot << 8 | owner << 15 | count << 16``) and the ``[pick, row]`` table in
-    ``slt``, then the ``sltf`` flag."""
+    """The slot table: polls every row's picks (``route``), builds the union of their experts (:func:`_ballot_slots`
+    up to 64 picks, 8 rows; :func:`_wide_slots` past them, up to 16 rows) and publishes a word a pick
+    (``id | slot << 8 | owner << 15 | count << 16``) and the ``[pick, row]`` table in ``slt``, then the ``sltf``
+    flag."""
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     NP: tl.constexpr = RP * TOP_K
-    tl.static_assert(NP <= 64, "the ballot slot table covers up to 8 rows")
+    tl.static_assert(NP <= 128, "the slot table covers up to 16 rows")
     pk = ar(NP, L_LANES)
     ids = mb.poll_pinned("route", mb.row_offset(tl.minimum(pk // TOP_K, R - 1)) + pk % TOP_K, L_LANES)
-    ids, owner, slot, count, table = _ballot_slots(ids, RP)
+    if NP <= 64:
+        ids, owner, slot, count, table = _ballot_slots(ids, RP)
+    else:
+        ids, owner, slot, count, table = _wide_slots(ids, RP)
     p = ar(NP, L_LANES)
     word = pin(ids | (slot << 8) | (owner << 15) | (count << 16), L_LANES)
     mb.store_words("slt", p, word)
@@ -808,10 +852,11 @@ def ex2_issue(mb, task, active, expert, w2, w2s, stride_we, stride_se, stride_sl
 
 
 @triton.jit
-def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr):
+def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr, K0: tl.constexpr = 0):
     """The A operand of the lane's ``S`` slots: their ``h1`` rows polled and stored to LDS, ``M_DUP`` MFMA rows a
     slot. With ``KEEP_PICKS`` (past one row) it also returns the slots' row picks in LDS, ``int32 [S, 16]``: row ``k``
-    slot ``lane + 8 k``, column ``r`` row ``r``'s pick of its expert or -1."""
+    slot ``lane + 8 (K0 + k)``, column ``r`` row ``r``'s pick of its expert or -1. ``K0``: the first slot is the
+    lane's ``K0``-th (past 8 rows, the second batch's ``S``)."""
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     ids, owner, slot, count, table = union
@@ -822,7 +867,7 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr)
     # implicit [1, ...] broadcasts.
     SH: tl.constexpr = [S, NP, RP]
     j = ar(S, _sl(1, _sl(2, L3)))[:, None, None]
-    want = pin(tl.broadcast_to(lane + j * LANES, SH), L3)
+    want = pin(tl.broadcast_to(lane + (K0 + j) * LANES, SH), L3)
     want = pin(tl.where(want < count, want, lane), L3)
     own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
     mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
@@ -833,7 +878,7 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr)
     if KEEP_PICKS:
         picks_smem = tlx.local_view(tlx.local_alloc((S, M_DUP), tl.int32, 1), 0)
         ks = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
-        valid = pin(lane + ks * LANES < count, TP)
+        valid = pin(lane + (K0 + ks) * LANES < count, TP)
         tlx.local_store(tlx.local_slice(picks_smem, [0, 0], [S, RP]), pin(tl.where(valid, picks, -1), TP))
         # MFMA rows past the launch's rows: no pick, in power-of-two blocks [RP, 2 RP), [2 RP, 4 RP), ..
         for k in tl.static_range(4):
@@ -932,15 +977,34 @@ def _ex2_compute(mb, task, loads, a, picks, RANK: tl.constexpr, ROW0: tl.constex
 
 
 @triton.jit
+def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr):
+    """:func:`ex2_finish`'s second batch past 8 rows: the lane's slots ``S .. 2S - 1``, their first ``A`` slots'
+    weights before one gather of their intermediates, each later slot's ``A`` slots ahead of its product."""
+    tiles = ()
+    for k in tl.static_range(A):
+        tiles += (_ex2_loads(task, True, _slot_expert(union, lane + (S + k) * LANES), w2, w2s, stride_we, stride_se,
+                             stride_slin, stride_snb), )
+    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, S)
+    for k in tl.static_range(S):
+        i = lane + (S + k) * LANES
+        if k + A < S:
+            tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
+                                 stride_slin, stride_snb), )
+        if i < count:
+            _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
+
+
+@triton.jit
 def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
                RANK: tl.constexpr):
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     S: tl.constexpr = _cmin(RP, EX2_GATHER)
-    tl.static_assert(S == RP, "ex2 covers up to EX2_GATHER rows (one gather)")
-    # The first A = max(2, min(S, EX2_AHEAD)) slots' weights before the gather, then each slot's A slots ahead. Only
-    # the slots that exist (S): the compiler would keep an unused buffer load.
-    A: tl.constexpr = _ex2_ahead(S)
+    tl.static_assert(S == RP or RP == 2 * S, "ex2 gathers the lane's slots in one batch, or two past 8 rows")
+    # The first A = max(2, min(S, EX2_AHEAD)) slots' weights before the gather, then each slot's A slots ahead (one
+    # past 8 rows). Only the slots that exist (S): the compiler would keep an unused buffer load.
+    A: tl.constexpr = (1 if R > 8 else _ex2_ahead(S))
     lane = task // (NB2 // EX2_BLOCKS)
     count = union[3]
     tiles = (loads, )
@@ -962,3 +1026,9 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
             else:
                 picks = _row_picks(union, _slot_expert(union, i), R)
                 _ex2_compute(mb, task, tiles[k], (p_smem, s_smem), picks, RANK, k * M_DUP)
+    if S < RP:
+        # Past 64 distinct experts (more than S slots a lane, so past 8 rows): the lane's slots S .. 2S - 1 in a
+        # second batch of the same form (:func:`_ex2_tail_batch`). A lane has at most 2 S slots.
+        if count > lane + S * LANES:
+            _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, 1,
+                            RANK)

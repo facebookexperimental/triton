@@ -83,8 +83,7 @@ def attention(weights, a, lengths, slots, page_table, k_cache, v_cache, *, full,
               stock_rounding=True):
     projection = (a.float() @ weights["qkvg"].float().T).bfloat16().float()
     q, k, v, gate = projection.split((1024, 128, 128, 1024), dim=-1)
-    rows = []
-    raw = []
+    queries = []
     keys = []
     values = []
     for row, length in enumerate(lengths):
@@ -98,27 +97,27 @@ def attention(weights, a, lengths, slots, page_table, k_cache, v_cache, *, full,
             cos_sin = weights["cos_sin"][position]
             q_heads = rotary(q_heads, cos_sin, stock_rounding=stock_rounding)
             k_heads = rotary(k_heads, cos_sin, stock_rounding=stock_rounding)
-        q_heads = q_heads.bfloat16().float().reshape(2, 8, 64)
-        k_fp8 = k_heads.bfloat16().float().clamp(-448, 448).to(k_cache.dtype)
-        v_fp8 = v[row].reshape(2, 64).clamp(-448, 448).to(v_cache.dtype)
-        keys.append(k_fp8.view(torch.uint8))
-        values.append(v_fp8.view(torch.uint8))
+        queries.append(q_heads.bfloat16().float().reshape(2, 8, 64))
+        keys.append(k_heads.bfloat16().float().clamp(-448, 448).to(k_cache.dtype).view(torch.uint8))
+        values.append(v[row].reshape(2, 64).clamp(-448, 448).to(v_cache.dtype).view(torch.uint8))
+    # Write the step's keys first: a verify row also attends to the earlier rows of its request.
+    slots = slots.long()
+    k_cache.view(torch.uint8)[slots] = torch.stack(keys)
+    v_cache.view(torch.uint8)[slots] = torch.stack(values)
+    rows = []
+    raw = []
+    for row, length in enumerate(lengths):
         first = 0 if full else max(0, length - window)
-        index = torch.arange(first, position, device=a.device)
+        index = torch.arange(first, length, device=a.device)
         cached_slots = page_table[row, index // PAGE_SIZE].long() * PAGE_SIZE + index % PAGE_SIZE
         # Index through bytes because GPU advanced indexing support for FP8 varies by PyTorch build.
-        old_k = k_cache.view(torch.uint8)[cached_slots].view(k_cache.dtype).float()
-        old_v = v_cache.view(torch.uint8)[cached_slots].view(v_cache.dtype).float()
-        all_k = torch.cat((old_k, k_fp8.float()[None])).transpose(0, 1)
-        all_v = torch.cat((old_v, v_fp8.float()[None])).transpose(0, 1)
-        probabilities = (q_heads @ all_k.transpose(1, 2) * 0.125).softmax(dim=-1).bfloat16().float()
+        all_k = k_cache.view(torch.uint8)[cached_slots].view(k_cache.dtype).float().transpose(0, 1)
+        all_v = v_cache.view(torch.uint8)[cached_slots].view(v_cache.dtype).float().transpose(0, 1)
+        probabilities = (queries[row] @ all_k.transpose(1, 2) * 0.125).softmax(dim=-1).bfloat16().float()
         out = (probabilities @ all_v).reshape(16, 64).bfloat16().float()
         raw.append(out.bfloat16())
         gate_heads = gate[row].reshape(16, 64).sigmoid()
         rows.append((rms(out, 1e-5) * gate_heads).flatten().bfloat16())
-    slots = slots.long()
-    k_cache.view(torch.uint8)[slots] = torch.stack(keys)
-    v_cache.view(torch.uint8)[slots] = torch.stack(values)
     if trace is not None:
         trace["attention"] = torch.stack(raw)
     return torch.stack(rows)

@@ -502,6 +502,22 @@ def get_packages():
     for pkg in _tlx_ops_packages():
         yield pkg
 
+    yield from _tlx_library_tutorial_packages()
+
+
+# Tutorials that serving frameworks import as libraries, under triton.language.extra.tlx.tutorials (a symlink to
+# third_party/tlx/tutorials). The other tutorials are scripts.
+TLX_LIBRARY_TUTORIALS = ("amd_muse_spark_decode", )
+
+
+def _tlx_library_tutorial_packages():
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "third_party", "tlx", "tutorials"))
+    for name in TLX_LIBRARY_TUTORIALS:
+        for dirpath, dirnames, filenames in os.walk(os.path.join(root, name)):
+            dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+            if "__init__.py" in filenames:
+                yield "triton.language.extra.tlx.tutorials." + os.path.relpath(dirpath, root).replace(os.sep, ".")
+
 
 def _tlx_ops_dir():
     return os.path.abspath(os.path.join(os.path.dirname(__file__), "third_party", "tlx", "ops"))
@@ -715,6 +731,9 @@ setup(
             "include/**/*.h.inc",
             "include/**/*.td",
         ],
+        # The Muse Spark decode layer's LLVM library and the TokenSpeed license its kernels carry.
+        "triton.language.extra.tlx.tutorials.amd_muse_spark_decode": ["README.md"],
+        "triton.language.extra.tlx.tutorials.amd_muse_spark_decode.kernels": ["sched_barrier.ll", "LICENSE-tokenspeed"],
     },
     ext_modules=[CMakeExtension("triton", "triton/_C/")],
     cmdclass={

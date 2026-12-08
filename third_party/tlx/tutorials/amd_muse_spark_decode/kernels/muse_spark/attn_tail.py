@@ -86,9 +86,10 @@ def _word_layout(num_warps, RP):
 def _split_pairs(L, RP):
     """``L`` over ``[RP, 64]`` with column ``c`` taken as (word ``c // 2``, half ``c % 2``), the half dropped."""
     lin = as_linear(L, [RP, 64])
-    assert lin.reg_bases == [[0, 1]], lin.reg_bases
-    return linear_layout([], [[b[0], b[1] // 2] for b in lin.lane_bases], [[b[0], b[1] // 2] for b in lin.warp_bases],
-                         [RP, 32])
+    # Register 0 is the pair's half (split off); past 8 rows (8 waves), rows 8.. take a register too.
+    assert lin.reg_bases[:1] == [[0, 1]] and all(b[1] == 0 for b in lin.reg_bases[1:]), lin.reg_bases
+    return linear_layout([[b[0], 0] for b in lin.reg_bases[1:]], [[b[0], b[1] // 2] for b in lin.lane_bases],
+                         [[b[0], b[1] // 2] for b in lin.warp_bases], [RP, 32])
 
 
 @triton.jit

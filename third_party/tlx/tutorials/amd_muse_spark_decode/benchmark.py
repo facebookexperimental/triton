@@ -18,13 +18,15 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .fixtures import logical_weights, make_batch, mark_sliding_window_edges, pack
+from .fixtures import logical_weights, make_batch, make_verify_batch, mark_sliding_window_edges, pack
 from .kernels.muse_spark import layer
 from .kernels.plan import launch_tag
-from .peer import WORLD, PeerScratch, topology_issue
+from .peer import WORLD, topology_issue
 from .reference import attention, attention_residual, cache_reference, expert_reference, ffn_tail, layer_reference
 from .reference import moe_input_reference, pool_accumulation_reference, pool_reference, rank_gather, route_reference
-from .runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
+from .runtime import WINDOW
+from .serving import MAX_Q_LEN as VERIFY_ROWS
+from .serving import WIDTHS, Runner
 
 
 def fp8_distance(actual, expected):
@@ -61,8 +63,9 @@ def compare_cache(actual, expected, previous, slots, exact):
     assert distance.amax().item() <= bound, f"{(distance > bound).sum().item()} bytes exceeded {bound} FP8 ULP"
 
 
-def mailbox_snapshot(scratch, step, full, rows):
-    plan = layer.layer_plan(full, rows, 1, True, False, False, layer.served_multi_req(full, rows, 1))
+def mailbox_snapshot(scratch, step, full, rows, chain=1):
+    multi = layer.served_multi_req(full, rows, chain)
+    plan = layer.layer_plan(full, rows, chain, True, False, False, multi)
     tag = launch_tag(step.item(), 1)
     bad_tags = []
 
@@ -87,8 +90,10 @@ def mailbox_snapshot(scratch, step, full, rows):
         words = scratch.view(torch.int32)[2 * (row_offsets + start) + torch.arange(count, device=scratch.device)]
         return words.contiguous().view(dtype)
 
-    splits = layer.attn_splits(full, rows, layer.served_multi_req(full, rows, 1))
-    flags = pairs("pflag", 2 * splits).reshape(rows, 2, splits).transpose(1, 2)
+    splits = layer.attn_splits(full, rows, multi)
+    request_flags = pairs("pflag", 2 * splits)[::chain]
+    # Each attention task publishes its flag on the first row of the request.
+    flags = request_flags.repeat_interleave(chain, dim=0).reshape(rows, 2, splits).transpose(1, 2)
     live = (((flags >> 32) & 0xFFFFFFFF) == tag).repeat_interleave(8, dim=-1)
     if not live.any(dim=1).all().item():
         bad_tags.append("pflag")
@@ -144,17 +149,33 @@ def error_stats(actual, expected, group_width):
     }
 
 
-def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=False, replay=True,
-               diagnostics_dir=None):
+def prepare_case(runner, packed, batch, *, full, q_len):
+    runner.add_layer(1, packed, full=full)
+    runner.precompile(len(batch.lengths), q_len)
+    runner.bind(caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1])
+
+
+def launch(runner, batch, h_out, a_out, *, q_len=1):
+    """One layer through the serving API; the tutorial uses layer slot 1 for both kinds of layer."""
+    rows = len(batch.lengths)
+    runner.launch(1, batch.h_owned, batch.a, seq_lens=batch.seq_len[q_len - 1::q_len], k_cache=batch.k_cache,
+                  v_cache=batch.v_cache, page_table=batch.page_table[::q_len], write_slots=batch.slots, rows=rows,
+                  q_len=q_len, whole_rows=True, out=h_out, attn_out=a_out)
+
+
+def check_case(runner, rank, full, batch, logical, packed, group, *, exact=False, replay=True, diagnostics_dir=None,
+               q_len=1):
     h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
     before_k, before_v = (t.view(torch.uint8).clone() for t in (batch.k_cache, batch.v_cache))
     slots = batch.slots.long()
     width = len(batch.lengths)
-    cell = "tie" if exact else f"d{width}-{'full' if full else 'sliding'}"
+    kind = "full" if full else "sliding"
+    cell = "tie" if exact else f"d{width}-{kind}" if q_len == 1 else f"v{width // q_len}x{q_len}-{kind}"
     cell_cosines = []
+    prepare_case(runner, packed, batch, full=full, q_len=q_len)
 
     def call():
-        launch_decode(peer, step, 1, packed, batch, h_out, a_out, rank=rank, full=full)
+        launch(runner, batch, h_out, a_out, q_len=q_len)
 
     def compare_close(label, check, failures):
         try:
@@ -183,7 +204,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
             full=full,
             trace=trace,
         )
-        actual, bad_tags = mailbox_snapshot(peer.scratch, step, full, width)
+        actual, bad_tags = mailbox_snapshot(runner.scratch, runner.step, full, width, q_len)
         failures = []
         if bad_tags:
             failures.append(f"unexpected mailbox tags: {bad_tags}")
@@ -352,7 +373,7 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
         if rank == 0:
             print(f"end-to-end {cell} minimum cosine: {min(cell_cosines):.9f}", flush=True)
 
-    advance(step, group)
+    advance(runner, group)
     call()
     eager_pass = verify("eager")
     if not replay:
@@ -364,49 +385,59 @@ def check_case(peer, step, rank, full, batch, logical, packed, group, *, exact=F
     with torch.cuda.graph(graph):
         call()
     eager = outputs()
-    advance(step, group)
+    advance(runner, group)
     graph.replay()
     replay_pass = verify("graph", eager)
 
     batch.h.mul_(0.75)
     batch.h_owned.mul_(0.75)
     batch.a.mul_(0.75)
-    advance(step, group)
+    advance(runner, group)
     call()
     changed_eager = outputs()
     changed_eager_pass = verify("eager-changed")
-    advance(step, group)
+    advance(runner, group)
     graph.replay()
     changed_pass = verify("graph-changed", changed_eager)
     report_end_to_end()
     return eager_pass and replay_pass and changed_eager_pass and changed_pass
 
 
-def advance(step, group):
+def advance(runner, group):
     torch.cuda.synchronize()
     dist.barrier(group=group)
-    step.add_(1)
+    runner.end_step()
 
 
-def run_correctness(peer, step, device, rank, group, logical, packed, args):
+def run_correctness(runner, device, rank, group, logical, packed, args):
     passes = []
     if args.diagnostics_dir is not None:
         args.diagnostics_dir.mkdir(parents=True, exist_ok=True)
     for full in args.kinds:
         for width in args.widths:
-            lengths = (2049, 16, 2047, 17, 1, 2048, 15, 2046)[:width]
+            lengths = (2049, 16, 2047, 17, 1, 2048, 15, 2046, 4100, 33, 2050, 64, 2, 3000, 31, 2045)[:width]
             batch = make_batch(device, rank, lengths, args.seed)
             if not full:
                 mark_sliding_window_edges(batch)
             passes.append(
-                check_case(peer, step, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir))
+                check_case(runner, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir))
+        for requests in args.verify_requests:
+            # DFlash2 verify: rows of one request attend causally to the request's earlier draft rows.
+            batch = make_verify_batch(device, rank, (2055, 24)[:requests], VERIFY_ROWS, args.seed)
+            if not full:
+                # The first row's window edges: its stale key is outside every row's window.
+                mark_sliding_window_edges(
+                    replace(batch, lengths=batch.lengths[::VERIFY_ROWS], page_table=batch.page_table[::VERIFY_ROWS]))
+            passes.append(
+                check_case(runner, rank, full, batch, logical, packed, group, diagnostics_dir=args.diagnostics_dir,
+                           q_len=VERIFY_ROWS))
     # Equal router logits exercise the lowest-ID rule and deterministic cache rounding.
     zero = dict(logical, qkvg=torch.zeros_like(logical["qkvg"]), router=torch.zeros_like(logical["router"]),
                 router_bias=torch.zeros_like(logical["router_bias"]))
     tie = replace(packed, qkvg=torch.zeros_like(packed.qkvg), router=zero["router"], router_bias=zero["router_bias"])
     batch = make_batch(device, rank, (1, ), args.seed + 1)
     passes.append(
-        check_case(peer, step, rank, False, batch, zero, tie, group, exact=True, replay=False,
+        check_case(runner, rank, False, batch, zero, tie, group, exact=True, replay=False,
                    diagnostics_dir=args.diagnostics_dir))
     passed = all(passes)
     if rank == 0:
@@ -414,8 +445,8 @@ def run_correctness(peer, step, device, rank, group, logical, packed, args):
     return passed
 
 
-def measure(fn, step, group):
-    advance(step, group)
+def measure(fn, runner, group):
+    advance(runner, group)
     start, stop = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     start.record()
     fn()
@@ -426,7 +457,7 @@ def measure(fn, step, group):
     return elapsed.item()
 
 
-def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
+def run_benchmarks(runner, device, rank, group, logical, packed, args):
     records = []
     if rank == 0:
         print(
@@ -439,7 +470,7 @@ def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
                 h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
 
                 def fused():
-                    launch_decode(peer, step, 1, packed, batch, h_out, a_out, rank=rank, full=full)
+                    launch(runner, batch, h_out, a_out)
 
                 def staged():
                     layer_reference(logical, batch.h, batch.a, batch.lengths, batch.slots, batch.page_table,
@@ -447,7 +478,8 @@ def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
 
                 cell = f"d{width} {'full' if full else 'sliding'} ctx={context}"
                 warm_start = time.monotonic()
-                advance(step, group)
+                prepare_case(runner, packed, batch, full=full, q_len=1)
+                advance(runner, group)
                 fused()
                 torch.cuda.synchronize()
                 graph = torch.cuda.CUDAGraph()
@@ -456,13 +488,13 @@ def run_benchmarks(peer, step, device, rank, group, logical, packed, args):
                 methods = {"fused": graph.replay, "staged": staged}
                 for fn in methods.values():
                     for _ in range(args.warmup):
-                        measure(fn, step, group)
+                        measure(fn, runner, group)
                 if rank == 0:
                     print(f"{cell} untimed setup and warm-up: {time.monotonic() - warm_start:.3f} s", flush=True)
                 samples = {name: [] for name in methods}
                 for _ in range(args.samples):
                     for name in ("staged", "fused", "fused", "staged"):
-                        samples[name].append(measure(methods[name], step, group))
+                        samples[name].append(measure(methods[name], runner, group))
                 if rank == 0:
                     for name, times in samples.items():
                         deciles = statistics.quantiles(times, n=10, method="inclusive")
@@ -489,6 +521,8 @@ def args_for_cli():
                         help="interleaved rounds with two samples per implementation")
     parser.add_argument("--samples-csv", type=Path, help="write the max-rank timings for each sample")
     parser.add_argument("--seed", type=int, default=67)
+    parser.add_argument("--verify-requests", type=int, choices=(1, 2), nargs="*", default=(1, 2),
+                        help="correctness: DFlash2 verify cells of 8 rows a request (none to skip)")
     parser.add_argument("--diagnostics-dir", type=Path, help="save per-cell correctness tensors")
     args = parser.parse_args()
     if min(args.contexts) < 1 or args.warmup < 1 or args.samples < 1:
@@ -511,18 +545,15 @@ def main():
     timeout = timedelta(minutes=5)
     dist.init_process_group("nccl", timeout=timeout)
     group = dist.new_group(backend="gloo", timeout=timeout)
-    pairs = max(scratch_pairs(width, full) for width in args.widths for full in args.kinds)
-    pairs = max(pairs, scratch_pairs(1, False))
-    peer = PeerScratch(pairs, rank, group, device)
-    step = torch.zeros(1, dtype=torch.int32, device=device)
-    logical = logical_weights(device, rank, args.seed, max(2049, *args.contexts))
+    runner = Runner(rank=rank, cpu_group=group, device=device)
+    logical = logical_weights(device, rank, args.seed, max(4100, *args.contexts))
     packed = pack(logical)
     passed = True
     if args.mode == "correctness":
-        passed = run_correctness(peer, step, device, rank, group, logical, packed, args)
+        passed = run_correctness(runner, device, rank, group, logical, packed, args)
     else:
-        run_benchmarks(peer, step, device, rank, group, logical, packed, args)
-    peer.close()
+        run_benchmarks(runner, device, rank, group, logical, packed, args)
+    runner.close()
     dist.destroy_process_group(group)
     dist.destroy_process_group()
     return 0 if passed else 1

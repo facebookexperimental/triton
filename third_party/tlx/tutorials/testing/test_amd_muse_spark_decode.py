@@ -169,6 +169,29 @@ def test_snapshot_reads_tagged_peer_parity():
 
 
 @pytest.mark.parametrize("full", (False, True))
+def test_verify_attention_flags_live_on_request_first_row(full):
+    rows, chain = 16, 8
+    multi = layer.served_multi_req(full, rows, chain)
+    plan = layer.layer_plan(full, rows, chain, True, False, False, multi)
+    splits = layer.attn_splits(full, rows, multi)
+    scratch = torch.zeros(plan.scratch_pairs, dtype=torch.int64)
+    step = torch.tensor(5, dtype=torch.int32)
+    tag = launch_tag(step.item(), 1) << 32
+    start = plan.offset("pflag")
+    for base in range(0, rows, chain):
+        offset = base * plan.row_pairs + start
+        scratch[offset:offset + 2 * splits] = tag
+
+    observed, bad_tags = mailbox_snapshot(scratch, step, full, rows, chain)
+    assert "pflag" not in bad_tags
+    assert torch.isfinite(observed["attention"]).all()
+
+    scratch[chain * plan.row_pairs + start:chain * plan.row_pairs + start + 2 * splits] = 0
+    _, bad_tags = mailbox_snapshot(scratch, step, full, rows, chain)
+    assert "pflag" in bad_tags
+
+
+@pytest.mark.parametrize("full", (False, True))
 def test_launch_uses_source_window(monkeypatch, full):
 
     def check(*args, **kwargs):
