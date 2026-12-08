@@ -501,6 +501,15 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: tpmoe_mxfp4_accepts(d["T"], d["H"], d["topk"], d["experts"], d["world"]),
     ),
     OpSpec(
+        op="muse_decode_layer",
+        arch="sm100",
+        variant="persistent_layer_tagged_words",
+        impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
+        dtypes=_BF16,
+        # The model dimensions and the per-width stage plans of _plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
+        accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
+    ),
+    OpSpec(
         op="rmsnorm_gate",
         arch="gfx950",
         variant="eight_heads_per_program",

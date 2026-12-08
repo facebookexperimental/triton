@@ -941,6 +941,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant._shapes",
         "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes",
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes",
         "triton.tlx.ops.kernels.mla_window_attn._shapes",
         "triton.tlx.ops.kernels.mm._shapes",
         "triton.tlx.ops.kernels.mm_fp8._shapes",
@@ -1006,6 +1007,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "sm100": ("sm100_all", ),
         },
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes": {"sm100": ("sm100_all", )},
         "triton.tlx.ops.kernels.mla_window_attn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._cat_shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._shapes": {

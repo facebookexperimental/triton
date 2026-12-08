@@ -150,6 +150,7 @@ __all__ += [
     'rmsnorm_backward_quantize_dx_mxfp8_precomputed', 'rmsnorm_mxfp4', 'rmsnorm_mxfp8_quantize',
     'rmsnorm_mxfp8_quantize_3232_2pass', 'rmsnorm_nvfp4_quantize', 'softmax', 'softmax_bwd', 'softmax_fwd'
 ]
+__all__ += ["muse_decode_layer", "muse_decode_layer_workspace", "muse_decode_layer_weights"]
 
 
 def _normalize_space_arg(op, space):
@@ -1610,6 +1611,105 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
         return fn(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, norm_weight=norm_weight,
                   eps=float(eps), gain=float(gain_center), out=out, mids_quant=mids_quant, accumulate=accumulate,
                   timeout_s=timeout_s, trap=bool(trap))
+
+
+# The weight names of muse_decode_layer_weights.
+_MUSE_DECODE_LAYER_WEIGHTS = ("wqkv", "wo", "wp", "wr", "rbias", "wu", "a1", "b1", "a2", "b2", "pre1", "postw2",
+                              "nextw", "pew", "postw", "w13", "s13", "w2", "s2", "g1a", "g1c", "g2a")
+
+
+def _muse_decode_layer_impl(device):
+    fn, spec = impl_for("muse_decode_layer", device=device)
+    return fn, spec
+
+
+def muse_decode_layer_workspace(device=None, *, group=None, timeout_s=20.0):
+    """Per-rank state of ``muse_decode_layer`` on ``device`` (default: the current device): scratch, flags, counters and
+    the push plane through which the ranks exchange partial sums.
+
+    ``group``: a ``torch.distributed`` process group of 4 ranks, one GPU each, on one node. Collective: the plane is a
+    symmetric-memory allocation peer-mapped over the group, and every rank checks that all ranks run the same build
+    (model dimensions, per-width stage plans, plane layout and kernel source); a difference raises ``InvalidInput`` on
+    every rank. ``group=None`` gives a single-GPU workspace for tests: this rank's pushes fill every rank's
+    slot of its own plane. Calls on one workspace must not overlap (one stream, or ordered streams). ``timeout_s``: the
+    deadline of every wait of a call (the same on every rank). ``workspace.error()`` is non-zero after a wait of a call
+    gave up, and ``workspace.reset()`` (collective) clears that state; see ``muse_decode_layer``."""
+    import torch
+
+    device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    _muse_decode_layer_impl(device)
+    from .kernels.megakernel.muse_decode_layer import sm100
+
+    with torch.cuda.device(device):
+        return sm100.Workspace(device, group=group, timeout_s=float(timeout_s))
+
+
+def muse_decode_layer_weights(weights, *, full, consts, device=None):
+    """One layer's weights for ``muse_decode_layer``, validated once, with their TMA descriptors.
+
+    ``weights``: name -> tensor of this rank's slice, every tensor contiguous, 16-byte aligned and on ``device``
+    (default: the device of ``weights["wqkv"]``). Dense (H = 8192): ``wqkv`` BF16 (4608, H) (q, k, v and output-gate
+    rows of the rank's 32 q / 4 KV heads, head dim 64), ``wo`` BF16 (H, 2048), ``wp`` BF16 (1024, H) (the rank's pooler
+    rows), ``wr`` fp32 (256, H) and ``rbias`` fp32 (256,) (router), ``wu`` BF16 (2048, 4096) (the rank's unpooler rows).
+    Norms: ``a1``, ``b1``, ``a2``, ``b2`` fp32 (H,) (the two residual gates), ``pre1``, ``postw2``, ``nextw`` BF16 (H,),
+    ``pew``, ``postw`` BF16 (4096,) (pre- and post-expert norm weights). Experts: this rank's 1024-column intermediate
+    slice of all 256 experts in the TensorRT-LLM NVFP4 layout, ``w13`` uint8 (256, 2048, 2048), ``s13`` E4M3 (256, 2048,
+    256), ``w2`` uint8 (256, 4096, 512), ``s2`` E4M3 (256, 4096, 64), and the global scales ``g1a``, ``g1c``, ``g2a``
+    fp32 (256,). ``full``: a whole-context layer without RoPE (else a 2048-token sliding-window layer with RoPE).
+    ``consts``: ``qk_eps``, ``qk_scale`` (softmax scale times log2(e)), ``post_eps``, ``pre_eps``, ``fin_eps``,
+    ``router_mult``, ``route_eps``."""
+    import torch
+
+    missing = [k for k in _MUSE_DECODE_LAYER_WEIGHTS if k not in weights]
+    if missing:
+        raise InvalidInput(f"tlx.ops.muse_decode_layer_weights: weights {missing} are missing")
+    device = weights["wqkv"].device if device is None else torch.device(device)
+    _muse_decode_layer_impl(device)
+    from .kernels.megakernel.muse_decode_layer import sm100
+
+    return sm100.prepare_weights(weights, consts, full, device)
+
+
+def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
+                      v_cache, cos_sin, out=None, new_stream=None):
+    """One Muse Spark Open decode layer of one tensor-parallel rank (TP4, NVFP4 experts held as expert-TP slices) in
+    one persistent launch on Blackwell. Forward only.
+
+    ``x`` BF16 (T, 8192): this layer's normalized attention input; ``stream`` fp32 (T, 8192): the residual stream,
+    T in {1, 2, 4, 8} decode rows, the same on every rank. Returns ``(out, new_stream)``: the next layer's normalized
+    attention input (BF16) and the new residual stream (fp32), the same bits on every rank, filling ``out`` and
+    ``new_stream`` when passed (they must not overlap the inputs). Writes this step's FP8 K / V rows into the caches.
+    ``weights``: ``muse_decode_layer_weights`` of this layer; ``workspace``: ``muse_decode_layer_workspace``; ``layer``:
+    the layer index (it selects the parity of the push plane). Attention metadata of the T rows: ``positions`` int64
+    (RoPE row), ``seq_lens`` int32 (context length including the new token), ``cache_loc`` int64 (cache slot of the new
+    token), ``page_table`` int32 (rows, pages) with unit stride, ``k_cache`` / ``v_cache`` FP8 E4M3 (slots, 256) in
+    64-token pages, ``cos_sin`` fp32 (positions, 64). Every tensor is contiguous (the page table: unit inner stride),
+    16-byte aligned and on the workspace's device.
+
+    The launch keeps one CTA on every SM (the device must have at least 144) for its whole duration, so nothing else
+    may run on the device meanwhile. Every rank must make the same sequence of calls. The call tags its flags with a
+    launch counter that lives on the device and that the call advances itself, so the op is CUDA-graph capturable and
+    replays need no host action. Every wait for another CTA or rank gives up after the workspace's ``timeout_s`` and
+    sets a bit in ``workspace.err``; a cross-rank wait that gives up sets the error word of every rank, and the waits
+    of every rank then stop at their next check. From then on the outputs of every call are undefined (calls still
+    complete quickly): the caller polls ``workspace.error()`` (for example once per decode step) and, when it is
+    non-zero, stops using the outputs and runs ``workspace.reset()`` on every rank; calls raise ``InvalidInput`` after
+    ``error()`` returned non-zero, until ``reset()``.
+    """
+    import torch
+
+    if not isinstance(x, torch.Tensor) or x.dim() != 2:
+        raise InvalidInput("tlx.ops.muse_decode_layer expects a BF16 (T, H) x")
+    fn, spec = _muse_decode_layer_impl(x.device)
+    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
+    check_backward(spec, x, stream, out, new_stream)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
+    new_stream = torch.empty(x.shape, dtype=torch.float32, device=x.device) if new_stream is None else new_stream
+    meta = dict(pos=positions, seq=seq_lens, loc=cache_loc, pt=page_table, k_cache=k_cache, v_cache=v_cache,
+                cos_sin=cos_sin)
+    with torch.cuda.device(x.device):
+        fn(x, stream, out, new_stream, meta, weights, workspace, layer)
+    return out, new_stream
 
 
 def router_gemm(x, weight, *, out=None, space=None):
