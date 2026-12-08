@@ -926,6 +926,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.addmm._shapes",
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes",
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes",
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes",
         "triton.tlx.ops.kernels.bmm._shapes",
         "triton.tlx.ops.kernels.flash_attn._shapes",
@@ -975,6 +976,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         },
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes":
+        {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.bmm._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.flash_attn._shapes": {
@@ -1138,6 +1141,7 @@ BENCH_MODULES = (
     "bench_linear_rowscale",
     "bench_mla_window_attn",
     "bench_mm",
+    "bench_mm_all_reduce_norm_residual_norm",
     "bench_mm_mxfp",
     "bench_moe_router_topk_align",
     "bench_moe_mxfp4_sort_quant",

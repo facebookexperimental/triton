@@ -28,6 +28,16 @@ def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
             and experts & (experts - 1) == 0)
 
 
+def mm_all_reduce_norm_residual_norm_accepts(T, H, K, world, route=False):
+    """The envelope of ``mm_all_reduce_norm_residual_norm`` that its tests cover (the catalog and the kernel-level entry
+    point both check it): 1-64 rows (the receive buffers hold 64), world 2, 4 or 8, and (H, K) of (4096, 512),
+    (4096, 1024) or (8192, 1024) (one CTA per 32 output columns, a boundary row per CTA past the reducers; tl.arange
+    over the ranks and the input columns needs powers of two, and the boundary's row layout H / 512 elements a lane);
+    with ``route``, (8192, 1024) (the route's roles need 256 CTAs and a 4096-wide pooler over H = 8192)."""
+    shapes = ((8192, 1024), ) if route else ((4096, 512), (4096, 1024), (8192, 1024))
+    return 1 <= T <= 64 and world in (2, 4, 8) and (H, K) in shapes
+
+
 @dataclasses.dataclass(frozen=True)
 class OpSpec:
     op: str
@@ -508,6 +518,16 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=_BF16,
         # The model dimensions and the per-width stage plans of _plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
         accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
+    ),
+    OpSpec(
+        op="mm_all_reduce_norm_residual_norm",
+        arch="gfx950",
+        variant="persistent_sentinel_exchange",
+        impl="triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950:"
+        "mm_all_reduce_norm_residual_norm",
+        dtypes=_BF16,
+        accepts=lambda d: mm_all_reduce_norm_residual_norm_accepts(d["T"], d["H"], d["K"], d["world"],
+                                                                   d.get("route", False)),
     ),
     OpSpec(
         op="rmsnorm_gate",
