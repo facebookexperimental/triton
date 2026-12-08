@@ -164,18 +164,20 @@ tt.func @arrive_barrier(%arg0: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutab
   %true = arith.constant true
   %cst = arith.constant dense<0.0> : tensor<128x128xf32, #linear128>
 
-  // CHECK-COUNT-2: ttng.tmem_alloc
   %alloc = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
   %noalias_alloc = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
-  // The load sinks past the store because the two allocations do not alias, but
-  // stops at the unconstrained arrive.
-  // CHECK-NEXT: tmem_store
-  // CHECK-NEXT: tmem_load
+  // The unmarked load sinks past the store because the allocations do not
+  // alias, and stops at the unconstrained arrive. The marked load stays early.
+  // CHECK: [[EARLY:%.+]] = ttng.tmem_load {{.*}} {ttng.tmem_no_sink}
+  // CHECK: tmem_store
+  // CHECK-NEXT: [[LATE:%.+]] = ttng.tmem_load
+  %early = ttng.tmem_load %alloc {ttng.tmem_no_sink} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #linear128>
   %0 = ttng.tmem_load %alloc : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #linear128>
   ttng.tmem_store %cst, %noalias_alloc, %true : tensor<128x128xf32, #linear128> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
   // CHECK-NEXT: arrive_barrier
   ttng.arrive_barrier %arg0, 1 : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
-  "user"(%0) : (tensor<128x128xf32, #linear128>) -> ()
+  // CHECK-NEXT: "user"([[EARLY]], [[LATE]])
+  "user"(%early, %0) : (tensor<128x128xf32, #linear128>, tensor<128x128xf32, #linear128>) -> ()
   tt.return
 }
 

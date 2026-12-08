@@ -22,6 +22,12 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     MAX_SM_CLOCK=$(nvidia-smi --query-gpu=clocks.max.graphics --format=csv,noheader,nounits  -i "$CUDA_VISIBLE_DEVICES")
 
     GPU_MODEL=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1 | awk '{print $2}')
+    # Early Rubin boards report the generic name "NVIDIA Graphics Device", so
+    # identify them by compute capability instead.
+    COMPUTE_CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader -i "$CUDA_VISIBLE_DEVICES")
+    if [[ "$COMPUTE_CAP" == "10.7" ]]; then
+        GPU_MODEL="Rubin"
+    fi
 
     if [[ -z "${DESIRED_POWER:-}" ]]; then
         if [[ "$GPU_MODEL" == "H100" ]]; then
@@ -32,6 +38,8 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
             DESIRED_POWER=1400
         elif [[ "$GPU_MODEL" == "B200" ]]; then
             DESIRED_POWER=750
+        elif [[ "$GPU_MODEL" == "Rubin" ]]; then
+            DESIRED_POWER=1800
         else
             # Unknown GPU: use the card's rated power (power.default_limit) so the
             # locked max clock runs at the power it is designed to sustain, rather

@@ -133,7 +133,7 @@ def _compile_descriptor_scatter(capability):
 def test_descriptor_scatter_compiles_on_sm103up(capability, ptx_target):
     compiled = _compile_descriptor_scatter(capability)
     assert compiled["ttgir"].count("ttng.async_tma_scatter") == 1
-    assert ".version 9.4" in compiled["ptx"]
+    assert ".version 9.5" in compiled["ptx"]
     assert f".target {ptx_target}" in compiled["ptx"]
     assert "cp.async.bulk.tensor.2d.tile::scatter4" in compiled["ptx"]
 

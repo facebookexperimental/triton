@@ -1,14 +1,17 @@
 """GPU CI orchestration tests; no GPU, AWS account, or compiler build needed."""
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 
 from botocore.exceptions import ClientError
 import pytest
 import yaml
 
-from gpu_test_selection import PATH_FILTERS, bump_ref, changed_paths, passed_push_run, select_platforms
+from gpu_test_selection import (PATH_FILTERS, PAUSED_PLATFORMS, bump_ref, changed_paths, passed_push_run,
+                                select_platforms)
 from wheel_cache import BUCKET, LEASE_SECONDS, RETENTION_SECONDS, WheelCache, supplied_wheel
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -807,6 +810,32 @@ def test_platform_skip_variable_stops_only_named_platforms(skip):
         assert not workflow_condition(full['jobs'][platform]['if'], unselected)
 
 
+def test_paused_platforms_stop_runs_without_repository_variables(tmp_path):
+    # Fork PR runs get no repository variables, so only PAUSED_PLATFORMS keeps them off a paused platform.
+    event, output, summary = (tmp_path / name for name in ("event", "output", "summary"))
+    event.write_text(json.dumps({"inputs": {"platforms": ""}}))
+    env = {key: value for key, value in os.environ.items() if key != "GPU_CI_SKIP_PLATFORMS"}
+    env |= {
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": "facebookexperimental/triton"
+    }
+    subprocess.run([sys.executable, str(ROOT / ".github/scripts/gpu_test_selection.py")], cwd=ROOT, env=env, check=True,
+                   capture_output=True, text=True)
+    selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    for platform in ("h100", "b200", "mi350"):
+        assert selected[platform] == ("false" if platform in PAUSED_PLATFORMS else "true")
+    assert ("PAUSED_PLATFORMS in gpu_test_selection.py skips" in summary.read_text()) == bool(PAUSED_PLATFORMS)
+    assert "GPU_CI_SKIP_PLATFORMS skips" not in summary.read_text()
+
+
+@pytest.mark.parametrize('skip', ['', 'b200', 'b200,mi350'])
+def test_nightly_tritonbench_skips_platforms_named_by_the_variable(skip):
+    workflow = yaml.load((ROOT / '.github/workflows/tritonbench.yml').read_text(), Loader=yaml.BaseLoader)
+    for platform in ('h100', 'b200', 'mi350'):
+        condition = workflow['jobs']['test']['if'].replace('inputs.platform', repr(platform))
+        assert workflow_condition(condition, {'vars.GPU_CI_SKIP_PLATFORMS': skip}) == (platform not in skip)
+
+
 def test_fast_runs_only_on_manual_dispatch():
     workflow = yaml.load((ROOT / ".github/workflows/fast-gpu-tests.yml").read_text(), Loader=yaml.BaseLoader)
     assert set(workflow["on"]) == {"workflow_dispatch"}
@@ -1166,9 +1195,6 @@ def test_manual_platform_allowlist_rejects_invalid_names(requested):
 @pytest.mark.parametrize("script", ["fast_tests.py", "gpu_test_selection.py"])
 @pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu"])
 def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, requested):
-    import os
-    import sys
-
     outputs = []
     for index, platforms in enumerate(("", requested)):
         event, output, summary = (tmp_path / f"{name}-{index}" for name in ("event", "output", "summary"))

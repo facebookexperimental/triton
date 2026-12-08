@@ -57,9 +57,70 @@ def TTG_InlineAsmOp : TTG_Op<"inline_asm", [
   let hasVerifier = 1;
 }
 
-def TTG_ConvertLayoutOp
-    : TTG_Op<"convert_layout", [SameOperandsAndResultShape,
-                                SameOperandsAndResultElementType, Pure]> {
+// These operations are introduced after logical control flow has been assigned
+// a physical execution domain. They do not change tensor placement layouts.
+def TTG_ThreadPredicateOp : TTG_Op<"thread_predicate"> {
+  let summary = "select the threads in a compiler-generated execution domain";
+  let description = [{
+    This operation marks entry into a restricted thread region and executes in
+    the enclosing domain before its branch. Its conservative effects let
+    synchronization analysis finish pending waits before entering the region.
+    It must not be speculated, merged, or eliminated before that analysis.
+  }];
+  let arguments = (ins ThreadDomainAttr:$domain);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$domain attr-dict";
+  let hasVerifier = 1;
+}
+
+def TTG_ThreadScopeOp : TTG_Op<"thread_scope", [
+  RecursiveMemoryEffects,
+  DeclareOpInterfaceMethods<RegionBranchOpInterface, ["getSuccessorInputs"]>
+]> {
+  let summary = "preserve a compiler-generated single-thread scope during lowering";
+  let description = [{
+    The body executes unconditionally within an enclosing guard that selects
+    the canonical thread of each participating CTA. Entry/exit synchronization
+    remains outside the guard.
+    This wrapper survives control-flow lowering so memory operations can query
+    their enclosing scope, and is inlined after memory operations are lowered.
+  }];
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region MinSizedRegion<1>:$body);
+  let assemblyFormat = "(`->` `(` type($results)^ `)`)? $body attr-dict";
+}
+
+def TTG_ThreadYieldOp : TTG_Op<"thread_yield", [
+  Pure, Terminator, ReturnLike, HasParent<"ThreadScopeOp">
+]> {
+  let summary = "yield results from a single-thread scope";
+  let arguments = (ins Variadic<AnyType>:$values);
+  let assemblyFormat = "($values^)? attr-dict (`:` type($values)^)?";
+}
+
+def TTG_ThreadHandoffOp : TTG_Op<"thread_handoff", [SameOperandsAndResultType]> {
+  let summary = "distribute a scalar at the boundary of a thread region";
+  let description = [{
+    The source scalar is available in `source` and is copied to `destination`.
+    Lane and warp coordinates are relative to the enclosing warp-specialized
+    partition; CTA coordinates are relative to the cluster.
+    The destination may only widen the source domain. Lane transfers execute
+    with every lane of the destination warps participating. Cross-warp transfers
+    execute with all lanes and warps in each participating CTA. Cross-CTA
+    transfers broadcast from CTA zero to the full enclosing domain.
+    This operation may synchronize and must not be speculated or eliminated.
+  }];
+  let arguments = (ins AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$src, ThreadDomainAttr:$source,
+                       ThreadDomainAttr:$destination);
+  let results = (outs AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$result);
+  let assemblyFormat = "$src $source `->` $destination attr-dict `:` type($src)";
+  let hasVerifier = 1;
+}
+
+def TTG_ConvertLayoutOp : TTG_Op<"convert_layout",
+                                 [SameOperandsAndResultShape,
+                                  SameOperandsAndResultElementType,
+                                  Pure]> {
   let summary = "convert layout";
 
   let arguments = (ins TT_Tensor:$src, UnitAttr:$force_warp_shuffle);
@@ -167,7 +228,7 @@ def TTG_AsyncCopyGlobalToLocalOp
               OptionalTypesMatchWith<"infer mask type from src type", "src",
                                      "mask", "getI1SameShape($_self)">,
               OptionalTypesMatchWith<"infer other type from src type", "src",
-                                     "other", "getPointeeType($_self)">,
+                                     "other", "getPointeeType($_self)">
 ]> {
   let summary = "Copy data from global memory to local memory asynchronously";
 
@@ -497,7 +558,7 @@ def TTG_LocalLoadOp
   let hasVerifier = 1;
 }
 
-def TTG_LocalStoreOp : TTG_Op<"local_store"> {
+def TTG_LocalStoreOp : TTG_Op<"local_store", [MixedRadixLayoutTrait]> {
   let summary = "Store a distributed tensor into a buffer in local memory";
 
   let description = [{
@@ -987,7 +1048,7 @@ def TTG_Clock64Op
 }
 
 def TTG_BarrierOp : TTG_Op<"barrier"> {
-  let summary = "Synchronizes execution and memory accesses within a CTA or warp.";
+  let summary = "Synchronizes execution and memory accesses within a CTA or warp, optionally ordering global memory at GPU scope.";
   let description = [{
     At the default CTA scope, the `barrier` op synchronises the execution and all operations between the selected address spaces for all
     threads in the CTA. It is used to coordinate communication between threads in the CTA.
@@ -1003,12 +1064,26 @@ def TTG_BarrierOp : TTG_Op<"barrier"> {
     Warp scope currently supports only the `local` address space. It synchronizes
     all lanes of each participating warp and orders their shared memory accesses.
 
+    GPU scope is the same CTA-wide rendezvous, but it orders the selected global address spaces at
+    GPU (device, or agent on AMD) scope. Compared with CTA scope, it only extends how far the memory
+    ordering reaches. In every scope only this CTA's threads wait; nothing synchronizes with other CTAs
+    or with other GPUs. Global memory operations that any thread of the CTA performed
+    before the barrier become visible to the whole device before any thread of the CTA performs a memory
+    operation after it. Memory operations after the barrier observe writes that were visible device-wide
+    before it. Use it when the CTA communicates with other CTAs through global memory, for example before
+    one thread publishes a flag that other CTAs poll for data the whole CTA wrote. The flag accesses
+    should be atomic: a release store to publish and an acquire load to observe give this ordering under
+    the memory model of every target. Asynchronous copies (for example TMA or TDM stores) are covered only
+    once their completion has been waited for before the barrier. GPU scope requires the
+    `global_read` or `global_write` address space. Shared memory and tensor memory are CTA-local, so
+    `local`, `tensor_read` and `tensor_write` keep their CTA-scope meaning when combined with it.
+
     The mandatory `addrspace` attribute is a bitmask describing which address spaces will be visible when the `barrier` completes:
 
     * `none`         control-only synchronization (no memory ordering).
     * `local`        shared-memory operations are complete and visible within the selected scope.
-    * `global_read`  global memory reads are complete and visible CTA-wide.
-    * `global_write` global memory writes are complete and visible CTA-wide.
+    * `global_read`  global memory reads are complete and visible CTA-wide (device-wide at GPU scope).
+    * `global_write` global memory writes are complete and visible CTA-wide (device-wide at GPU scope).
     * `tensor_read`  tensor memory read operations are complete and visible CTA-wide.
     * `tensor_write` tensor memory write operations are complete and visible CTA-wide.
     * `all`          convenience alias for `["local", "global_read", "global_write", "tensor_read", "tensor_write"]`.
@@ -1021,6 +1096,7 @@ def TTG_BarrierOp : TTG_Op<"barrier"> {
     ttg.barrier local
     ttg.barrier local|global_read|global_write
     ttg.barrier warp local
+    ttg.barrier gpu all
     ```
   }];
 
@@ -1031,6 +1107,7 @@ def TTG_BarrierOp : TTG_Op<"barrier"> {
 
   let extraClassDeclaration = [{
     bool isWarp() { return getScope() == BarrierScope::Warp; }
+    bool isGPU() { return getScope() == BarrierScope::GPU; }
 
     /// Returns true if the barrier includes all of the given address spaces.
     /// For example, hasAddrSpaces(Local | GlobalRead) returns true only if
