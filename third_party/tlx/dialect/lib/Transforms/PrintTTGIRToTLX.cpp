@@ -1540,8 +1540,11 @@ void printWarpPipelineStage(
   }
 }
 
-// Print scf.while as a Python loop while preserving both SCF regions:
-// the before region computes the condition and the after region is the body.
+// Print scf.while in a form the Triton frontend accepts, which has no `break`:
+// the before region is evaluated once ahead of the loop and again at the end of
+// every iteration, and the loop tests the condition it computes. The values
+// scf.condition forwards are rebound by each evaluation, so they hold the exit
+// values once the loop ends.
 void printWhileOp(Operation *op, llvm::raw_ostream &os,
                   const llvm::StringMap<StringRef> &opNameMap,
                   const DenseMap<Operation *, LocalAllocInfo> &allocInfoMap,
@@ -1560,30 +1563,14 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
        << getValueName(init, argSubstitutionMap) << "\n";
   }
 
-  for (unsigned i = 0; i < indent; ++i)
-    os << "  ";
-  os << "while True:\n";
-
-  // The before region executes at the start of every iteration. Its terminator
-  // is rendered below as the loop exit rather than as a generic operation.
+  // The terminator is rendered as the loop test rather than as an operation.
   skippedOps.insert(conditionOp);
   printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
-              indent + 1, argSubstitutionMap);
-
-  for (unsigned i = 0; i < indent + 1; ++i)
+              indent, argSubstitutionMap);
+  for (unsigned i = 0; i < indent; ++i)
     os << "  ";
-  os << "if not "
-     << getValueName(conditionOp.getCondition(), argSubstitutionMap) << ":\n";
-  for (auto [result, forwarded] :
-       llvm::zip(op->getResults(), conditionOp.getArgs())) {
-    for (unsigned i = 0; i < indent + 2; ++i)
-      os << "  ";
-    os << getValueName(result, argSubstitutionMap) << " = "
-       << getValueName(forwarded, argSubstitutionMap) << "\n";
-  }
-  for (unsigned i = 0; i < indent + 2; ++i)
-    os << "  ";
-  os << "break\n";
+  os << "while " << getValueName(conditionOp.getCondition(), argSubstitutionMap)
+     << ":\n";
 
   // scf.condition forwards values into the after-region arguments. Substitute
   // them while printing the body instead of emitting misleading no-op
@@ -1599,6 +1586,16 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
   SmallVector<Value> yieldTargets(before.getArguments());
   printRegion(whileOp.getAfter(), os, opNameMap, allocInfoMap, skippedOps,
               indent + 1, &whileSubstitutions, yieldTargets);
+  printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
+              indent + 1, argSubstitutionMap);
+
+  for (auto [result, forwarded] :
+       llvm::zip(op->getResults(), conditionOp.getArgs())) {
+    for (unsigned i = 0; i < indent; ++i)
+      os << "  ";
+    os << getValueName(result, argSubstitutionMap) << " = "
+       << getValueName(forwarded, argSubstitutionMap) << "\n";
+  }
 }
 
 // Helper to check if a region has meaningful operations (not just skipped ops)

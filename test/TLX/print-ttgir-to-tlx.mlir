@@ -1116,14 +1116,16 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
 module {
   // CHECK-LABEL: def clc_while(
   // CHECK: tlx.async_descriptor_store_wait(1)
+  // Triton has no `break`, so the condition is evaluated ahead of the loop and
+  // again at the end of each iteration.
   // CHECK: arg2 = arg0
-  // CHECK: while True:
-  // CHECK-NEXT:   var_{{[0-9_]+}} = arg2 < arg1
-  // CHECK-NEXT:   if not var_{{[0-9_]+}}:
-  // CHECK-NEXT:     var_{{[0-9_]+}} = arg2
-  // CHECK-NEXT:     break
-  // CHECK-NEXT:   var_{{[0-9_]+}} = arg2 + arg1
-  // CHECK-NEXT:   arg2 = var_{{[0-9_]+}}
+  // CHECK-NEXT: [[C:var_[0-9_]+]] = arg2 < arg1
+  // CHECK-NEXT: while [[C]]:
+  // CHECK-NEXT:   [[N:var_[0-9_]+]] = arg2 + arg1
+  // CHECK-NEXT:   arg2 = [[N]]
+  // CHECK-NEXT:   [[C]] = arg2 < arg1
+  // CHECK-NEXT: var_{{[0-9_]+}} = arg2
+  // CHECK-NOT: break
   tt.func public @clc_while(%start: i32, %limit: i32) -> i32 {
     %token = ub.poison : !ttg.async.token
     ttng.async_tma_store_token_wait %token {planned_pending_count = 1 : i32} : !ttg.async.token
