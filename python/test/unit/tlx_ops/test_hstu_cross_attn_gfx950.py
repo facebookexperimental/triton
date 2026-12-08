@@ -9,6 +9,7 @@ import re
 import pytest
 import torch
 import triton
+import triton.language as tl
 from triton._internal_testing import is_hip_cdna4
 
 # The backward reduces dK/dV over q tiles and dQ through memory across KV
@@ -153,6 +154,44 @@ def test_hstu_cross_attn_gqa(heads_kv):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("batch,heads,num_softmax_heads", [(96, 1, 1), (40, 2, 0)])
+def test_hstu_cross_attn_skip_empty_tiles(batch, heads, num_softmax_heads, monkeypatch):
+    # At least 64 (sequence, head) pairs take the XCD regroup, and q lengths from 0 to 200 rows leave most of the
+    # four 64-row tiles per sequence empty: only the nonempty ones are launched, with the padded grid's output.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    monkeypatch.setenv(gfx950.STREAM_K_ENV, "0")
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "0")
+    gen = torch.Generator().manual_seed(1061)
+    lengths_q = torch.randint(0, 201, (batch, ), generator=gen)
+    lengths_q[:2] = torch.tensor([200, 0])
+    lengths_kv = torch.randint(1, 301, (batch, ), generator=gen)
+    torch.manual_seed(1061)
+    _run(lengths_kv.tolist(), lengths_q.tolist(), heads=heads, num_softmax_heads=num_softmax_heads,
+         dtype=torch.bfloat16, shared_kv=True)
+
+    jit = gfx950._tlx_gfx950_cross_attn_fwd.smoke.fn.fn
+    original_run = jit.run
+    launches = []
+
+    def observe(*args, **kwargs):
+        launches.append((kwargs["SKIP_EMPTY_TILES"], kwargs["grid"](kwargs)))
+        return original_run(*args, **kwargs)
+
+    _observe_kernel_run(monkeypatch, jit, observe)
+    a = _inference_inputs(lengths_kv.tolist(), lengths_q.tolist(), heads=heads)
+    a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+    outs = []
+    for skip in ("0", "1"):
+        monkeypatch.setenv(gfx950.SKIP_EMPTY_ENV, skip)
+        outs.append(hstu_cross_attn(**a, shared_kv=True, space="smoke"))
+    assert torch.equal(outs[0], outs[1])
+    assert [skip for skip, _ in launches] == [False, True]
+    assert launches[1][1][0] < launches[0][1][0] == 4 * batch * heads
+
+
+@requires_gfx950
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("num_softmax_heads", [0, 2])
 @pytest.mark.parametrize(
@@ -200,7 +239,46 @@ def test_hstu_cross_attn_stream_k_shared_kv_short_kv(dtype, monkeypatch):
     a["v"] = a["k"]
     first = hstu_cross_attn(**a, shared_kv=True)
     for _ in range(3):
-        torch.testing.assert_close(hstu_cross_attn(**a, shared_kv=True), first, atol=_fwd_atol(1), rtol=FWD_RTOL)
+        # Split tiles merge in a fixed order, so repeated calls are bitwise equal; a difference means a race.
+        assert torch.equal(hstu_cross_attn(**a, shared_kv=True), first)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_stream_k_long_kv_reads_landed_keys(monkeypatch):
+    # Long KV runs the stream-K softmax pipeline, where all eight waves copy each K tile into LDS and the leading
+    # ping-pong group reads it one stage ahead of the lagging group. Peaked attention makes a read of a key whose copy
+    # has not landed visible: K and V rows are random +-1 and q row r is 1.5 * K[t(r)], so out[r] is about V[t(r)] and
+    # a stale key at t(r) moves it by about 1 (the uniform inputs of the other tests move it by about 1e-5).
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn._reference import pytorch_hstu_cross_mha
+
+    calls = []
+    stream_k_fwd = gfx950.stream_k_fwd
+    monkeypatch.setattr(gfx950, "stream_k_fwd", lambda *args: calls.append(args) or stream_k_fwd(*args))
+    device = torch.device("cuda")
+    batch, heads, dim, kv_len, q_len = 32, 2, 128, 8192, 256
+    alpha = dim**-0.5
+    seq_offsets = torch.arange(batch + 1, device=device) * kv_len
+    seq_offsets_q = torch.arange(batch + 1, device=device) * q_len
+    attn_scale = torch.tensor(1.0 / (kv_len + q_len), device=device)
+    b = torch.arange(batch, device=device)[:, None, None]
+    h = torch.arange(heads, device=device)[None, :, None]
+    torch.manual_seed(1051)
+    for _ in range(3):
+        k = torch.randint(0, 2, (batch * kv_len, heads, dim), device=device).to(torch.bfloat16) * 2 - 1
+        v = torch.randint(0, 2, (batch * kv_len, heads, dim), device=device).to(torch.bfloat16) * 2 - 1
+        # One target key per q row; every 64 consecutive rows cover all 64 offsets within a KV block.
+        offset = (torch.arange(q_len, device=device) + torch.randint(0, 64, (batch, heads, 1), device=device)) % 64
+        target = torch.randint(0, kv_len // 64, (batch, heads, q_len), device=device) * 64 + offset
+        keys = k.view(batch, kv_len, heads, dim)[b, target, h]
+        q = (1.5 * keys).transpose(1, 2).reshape(batch * q_len, heads, dim)
+        out = hstu_cross_attn(q, k, v, seq_offsets, kv_len, attn_scale, alpha=alpha, seq_offsets_q=seq_offsets_q,
+                              max_q_len=q_len, num_softmax_heads=heads)
+        ref = pytorch_hstu_cross_mha(q_len, kv_len, alpha, q, k, v, attn_scale, seq_offsets_q, seq_offsets,
+                                     num_softmax_heads=heads)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=0)
+    assert calls
 
 
 def _inference_inputs(lengths_kv, lengths_q, heads=2, dim=128, dtype=torch.bfloat16):
@@ -242,6 +320,248 @@ def test_hstu_cross_attn_stream_k_cuda_graphs():
         torch.cuda.synchronize()
     for out, ref in zip(outs, eager):
         assert torch.equal(out, ref)
+
+
+def _observe_shared_kv_8w(monkeypatch):
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    calls = []
+    shared_kv_fwd = gfx950.shared_kv_fwd
+    monkeypatch.setattr(gfx950, "shared_kv_fwd", lambda *args: calls.append(args) or shared_kv_fwd(*args))
+    return calls
+
+
+def _shared_kv_8w_lengths(batch, seed):
+    # More than stream-K's 64 sequences. KV lengths give 0 to 16 full 64-row blocks with and without a partial one,
+    # so the four-step ring loop ends on every slot and the pipeline's odd block count both fits and drops a block;
+    # q lengths include empty, one-row, exactly-full and just-over 256-row tiles.
+    kv_cycle = [
+        0, 1, 63, 64, 65, 191, 192, 193, 255, 256, 257, 319, 320, 383, 384, 448, 449, 512, 575, 576, 640, 700, 704, 768,
+        1023, 1088
+    ]
+    lengths_kv = [kv_cycle[i % len(kv_cycle)] for i in range(batch)]
+    gen = torch.Generator().manual_seed(seed)
+    lengths_q = torch.randint(150, 600, (batch, ), generator=gen).tolist()
+    lengths_q[:6] = [0, 1, 256, 257, 512, 513]
+    return lengths_kv, lengths_q
+
+
+@requires_gfx950
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_softmax_heads", [0, 2])
+@pytest.mark.parametrize("heads_kv", [1, 2])
+def test_hstu_cross_attn_shared_kv_8w(dtype, num_softmax_heads, heads_kv, monkeypatch):
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch, which the smoke space leaves on the 4-wave kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    calls = _observe_shared_kv_8w(monkeypatch)
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(78, 1071)
+    torch.manual_seed(1071)
+    # The backward reads the forward's LSE.
+    _run(lengths_kv, lengths_q, heads=2, heads_kv=heads_kv, num_softmax_heads=num_softmax_heads, dtype=dtype,
+         shared_kv=True, check_backward=num_softmax_heads > 0 and heads_kv == 2)
+    assert calls
+
+
+@requires_gfx950
+@pytest.mark.parametrize(
+    "q_len,enabled,taken",
+    [
+        (256, "1", True),  # every 256-row tile full
+        (250, "1", True),  # 98% full, past MIN_TILE_FILL
+        (160, "1", False),  # below MIN_MEAN_Q_ROWS
+        (200, "1", False),  # in between: timed, and the smoke space times nothing
+        (256, "0", False),
+        (160, "force", True),
+    ],
+)
+def test_hstu_cross_attn_shared_kv_8w_dispatch(q_len, enabled, taken, monkeypatch):
+    # Shared-K/V forwards with more than 64 sequences take the 4-wave kernel below a mean of `MIN_MEAN_Q_ROWS` q rows
+    # per sequence and the 8-wave kernel when its 256-row tiles are at least `MIN_TILE_FILL` full; the env var
+    # turns the 8-wave kernel off or forces it.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, enabled)
+    calls = _observe_shared_kv_8w(monkeypatch)
+    batch = 80
+    for num_softmax_heads in (0, 1):
+        a = _inference_inputs([300] * batch, [q_len] * batch, heads=1)
+        a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+        calls.clear()
+        hstu_cross_attn(**a, shared_kv=True, space="smoke")
+        assert bool(calls) == taken
+
+
+@requires_gfx950
+@pytest.mark.parametrize("faster", ["8w", "4w"])
+def test_hstu_cross_attn_shared_kv_8w_timed_route(faster, monkeypatch):
+    # Between the two untimed regions the first call of an autotune key times the 8-wave kernel against the tuned
+    # 4-wave kernel, and that key keeps the faster one. The benchmarker is replaced by one that launches once and
+    # reports a fixed time per kernel.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    calls = _observe_shared_kv_8w(monkeypatch)
+    tuner = gfx950._tlx_gfx950_cross_attn_fwd.curated
+    benched = []
+
+    def bench(launch, quantiles):
+        before = len(calls)
+        launch()
+        benched.append("8w" if len(calls) > before else "4w")
+        return [1.0 if benched[-1] == faster else 2.0] * len(quantiles)
+
+    monkeypatch.setattr(tuner, "do_bench", bench)
+    monkeypatch.setattr(gfx950._SHARED_KV_ROUTES, "cache", {})
+    tuned = set(tuner.cache)
+    batch = 80
+    torch.manual_seed(1101)
+    a = _inference_inputs([300] * batch, [200] * batch, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    try:
+        with torch.inference_mode():
+            first = hstu_cross_attn(**a, shared_kv=True).clone()
+            assert benched[-2:] == ["4w", "8w"]
+            assert list(gfx950._SHARED_KV_ROUTES.cache.values()) == [faster]
+            calls.clear()
+            benched.clear()
+            again = hstu_cross_attn(**a, shared_kv=True)
+    finally:
+        # The fake timings tuned the tiled kernel to an arbitrary config; clearing also drops the launch fast path's
+        # copy of it.
+        if set(tuner.cache) - tuned:
+            tuner.cache.clear()
+    assert not benched
+    assert len(calls) == (faster == "8w")
+    assert torch.equal(first, again)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_reads_landed_keys(monkeypatch):
+    # The 8-wave kernel stages each KV block once and reads it as K^T and, a step and a half later, as V, while the
+    # next blocks land in the other ring slots. Peaked attention makes a read of a stale slot visible: K rows are
+    # random +-1 and q row r is 1.5 * K[t(r)], so out[r] is about K[t(r)] and a stale key or value moves it by about 1.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn._reference import pytorch_hstu_cross_mha
+
+    calls = _observe_shared_kv_8w(monkeypatch)
+    device = torch.device("cuda")
+    batch, dim, kv_len, q_len = 72, 128, 2048, 256
+    alpha = dim**-0.5
+    seq_offsets = torch.arange(batch + 1, device=device) * kv_len
+    seq_offsets_q = torch.arange(batch + 1, device=device) * q_len
+    attn_scale = torch.tensor(1.0 / (kv_len + q_len), device=device)
+    torch.manual_seed(1081)
+    for _ in range(3):
+        k = torch.randint(0, 2, (batch * kv_len, 1, dim), device=device).to(torch.bfloat16) * 2 - 1
+        # One target key per q row; every 64 consecutive rows cover all 64 offsets within a KV block.
+        offset = (torch.arange(q_len, device=device) + torch.randint(0, 64, (batch, 1), device=device)) % 64
+        target = torch.randint(0, kv_len // 64, (batch, q_len), device=device) * 64 + offset
+        target = target + torch.arange(batch, device=device)[:, None] * kv_len
+        q = (1.5 * k[target.reshape(-1)]).to(torch.bfloat16)
+        out = hstu_cross_attn(q, k, k, seq_offsets, kv_len, attn_scale, alpha=alpha, seq_offsets_q=seq_offsets_q,
+                              max_q_len=q_len, num_softmax_heads=1, shared_kv=True)
+        ref = pytorch_hstu_cross_mha(q_len, kv_len, alpha, q, k, k, attn_scale, seq_offsets_q, seq_offsets,
+                                     num_softmax_heads=1)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=0)
+    assert calls
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_cuda_graphs(monkeypatch):
+    # The order table is built on the GPU from the offsets, so a replay follows offsets changed in place since the
+    # capture; repeated launches are bitwise equal.
+    from triton.tlx.ops import hstu_cross_attn
+
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch; the test is about the 8-wave kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    calls = _observe_shared_kv_8w(monkeypatch)
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1091)
+    torch.manual_seed(1091)
+    a = _inference_inputs(lengths_kv, lengths_q, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    swapped = list(lengths_q)
+    longest, shortest = swapped.index(max(swapped)), swapped.index(min(swapped))
+    swapped[longest], swapped[shortest] = swapped[shortest], swapped[longest]
+    with torch.inference_mode():
+        first = hstu_cross_attn(**a, shared_kv=True).clone()
+        for _ in range(3):
+            assert torch.equal(hstu_cross_attn(**a, shared_kv=True), first)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = hstu_cross_attn(**a, shared_kv=True)
+        a["seq_offsets_q"].copy_(_offsets(torch.tensor(swapped, device="cuda")))
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = hstu_cross_attn(**dict(a, seq_offsets_q=a["seq_offsets_q"].clone()), shared_kv=True)
+    assert calls
+    assert torch.equal(out, eager)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_schedule_per_stream():
+    # The order table is built asynchronously on the stream that first needs it, so another stream with the same
+    # offsets builds its own instead of reading one that may not have landed.
+    from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv
+
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1093)
+    seq_offsets = _offsets(torch.tensor(lengths_kv, device="cuda"))
+    seq_offsets_q = _offsets(torch.tensor(lengths_q, device="cuda"))
+    args = (seq_offsets_q, seq_offsets, 1, sum(lengths_q), max(lengths_q))
+    table, _ = _forward_shared_kv._schedule(*args)
+    assert _forward_shared_kv._schedule(*args)[0] is table
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        side_table, _ = _forward_shared_kv._schedule(*args)
+        assert _forward_shared_kv._schedule(*args)[0] is side_table
+    assert side_table is not table
+    torch.cuda.synchronize()
+    assert torch.equal(side_table, table)
+
+
+@triton.jit
+def _copy_kernel(src, dst, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(dst + offs, tl.load(src + offs, mask=offs < n), mask=offs < n)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_schedule_cache_off(monkeypatch):
+    # A kernel that rewrites the offsets in place leaves their version counter alone; with the cache off the order
+    # table follows the new offsets anyway.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv, gfx950
+
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    monkeypatch.setenv(_forward_shared_kv.SCHEDULE_CACHE_ENV, "0")
+    monkeypatch.setattr(_forward_shared_kv, "_SCHEDULES", {})
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1097)
+    torch.manual_seed(1097)
+    a = _inference_inputs(lengths_kv, lengths_q, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    # Same total and longest q length, so only the order table changes.
+    swapped = list(lengths_q)
+    longest, shortest = swapped.index(max(swapped)), swapped.index(min(swapped))
+    swapped[longest], swapped[shortest] = swapped[shortest], swapped[longest]
+    new_offsets = _offsets(torch.tensor(swapped, device="cuda"))
+    sizes = (1, sum(lengths_q), max(lengths_q))
+    old_table, _ = _forward_shared_kv._build_schedule(a["seq_offsets_q"], a["seq_offsets"], *sizes)
+    new_table, _ = _forward_shared_kv._build_schedule(new_offsets, a["seq_offsets"], *sizes)
+    assert not torch.equal(old_table, new_table)
+    with torch.no_grad():
+        hstu_cross_attn(**a, shared_kv=True)
+        version = a["seq_offsets_q"]._version
+        n = new_offsets.numel()
+        _copy_kernel[(1, )](new_offsets, a["seq_offsets_q"], n, BLOCK=triton.next_power_of_2(n))
+        assert a["seq_offsets_q"]._version == version
+        out = hstu_cross_attn(**a, shared_kv=True)
+        ref = hstu_cross_attn(**dict(a, seq_offsets_q=new_offsets), shared_kv=True)
+    assert torch.equal(out, ref)
 
 
 @requires_gfx950
@@ -856,7 +1176,7 @@ def test_hstu_cross_attn_gfx950_int32_offsets_widen_output_rows():
         stride_mm=heads, num_targets=None, MAX_Q_LEN=rows, AUTOTUNE_Z=4096, AUTOTUNE_MAX_Q_LEN=rows,
         AUTOTUNE_MAX_SEQ_LEN=rows, H=heads, G=1, HEAD_DIM=128, BLOCK_D_V=128, num_softmax_heads=heads,
         TRUNCATE_METHOD="none", HAS_CAUSAL=False, HAS_NUM_TARGETS=False, SHARED_KV=False, LAZY_RESCALE=False,
-        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, grid=(1, ),
+        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, MAY_SKIP_EMPTY_TILES=False, grid=(1, ),
         **xa._fwd_smoke_configs()[0].all_kwargs())
     ir = compiled.asm["ttir"]
     # The output and M stores scale the sequence start by their row strides.

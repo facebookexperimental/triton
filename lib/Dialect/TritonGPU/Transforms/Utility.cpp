@@ -11,6 +11,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -2319,6 +2320,23 @@ DescriptorLoadOp getTwoCTADescriptorLoad(Value value) {
     value = op->getOperand(0);
   }
   return {};
+}
+
+bool placesLdsByHand(ModuleOp mod) {
+  for (StringRef name :
+       {tlx::AttrHasTLXOpsName, tlx::AttrHasExplicitLocalMemAccessName,
+        tlx::AttrHasWarpSpecOpsName}) {
+    if (auto attr = mod->getAttrOfType<BoolAttr>(name); attr && attr.getValue())
+      return true;
+  }
+  return mod
+      .walk([](Operation *op) {
+        return op->hasAttr("triton.warp_pipeline.border") ||
+                       op->hasAttr("triton.intra_wave_pipeline.marker")
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
 }
 
 } // namespace mlir::triton
