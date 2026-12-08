@@ -81,7 +81,10 @@ def mxfp4_roundtrip(x):
 
 def attention(weights, a, lengths, slots, page_table, k_cache, v_cache, *, full, window, trace=None,
               stock_rounding=True):
-    projection = (a.float() @ weights["qkvg"].float().T).bfloat16().float()
+    # The independent check uses the same projection precision as cache_reference.
+    # FP32 accumulation can move the BF16 projection across an FP8 cache rounding boundary.
+    projection_dtype = torch.float32 if stock_rounding else torch.float64
+    projection = (a.to(projection_dtype) @ weights["qkvg"].to(projection_dtype).T).bfloat16().float()
     q, k, v, gate = projection.split((1024, 128, 128, 1024), dim=-1)
     queries = []
     keys = []
