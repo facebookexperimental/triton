@@ -26,10 +26,12 @@ slot sort, MXFP4 activation quantization and scale sort in front of an A4W4 MoE.
 
 Collectives (`tlx/ops/kernels/collectives/`) are multi-GPU ops. `collectives/all_reduce/` holds `all_reduce`, and
 `collectives/fused/` holds the collectives fused with the op that consumes their result: `all_reduce_norm_residual_norm`
-feeds the all-reduced branch into the `norm_residual_norm` boundary. The single-process harness cannot drive a
-collective, so their benchmarks fork one rank per GPU when run directly:
-`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL, and
-`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`.
+feeds the all-reduced branch into the `norm_residual_norm` boundary, and `mm_all_reduce_norm_residual_norm` also runs
+the row-parallel projection that produces the branch. The single-process harness cannot drive a collective, so their
+benchmarks fork one rank per GPU when run directly:
+`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL,
+`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`, and
+`bench_mm_all_reduce_norm_residual_norm.py` times its op against `mm` followed by `all_reduce_norm_residual_norm`.
 
 Megakernels (`tlx/ops/kernels/megakernel/`) run a whole model layer as one persistent launch. `muse_decode_layer` is one
 decode layer of a TP4 rank of Muse Spark Open (attention, MoE and the four all-reduces of the layer). It has no
@@ -114,6 +116,7 @@ options:
 |----|-----------|------|---------------|
 | `all_reduce` | RCCL all-reduce (multi-rank main) | reports only | heuristic |
 | `all_reduce_norm_residual_norm` | `all_reduce` + `norm_residual_norm` (multi-rank main) | reports only | heuristic |
+| `mm_all_reduce_norm_residual_norm` | `mm` + `all_reduce_norm_residual_norm` (multi-rank main) | reports only | heuristic |
 
 ### Megakernels (`kernels/megakernel/`)
 
