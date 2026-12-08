@@ -31,7 +31,9 @@ shape: on B200, `mm` at `space="full"` takes 221-285s on a cold Triton cache
 (348 configs compiled and benchmarked for a 1024x1024x1024 product) and also
 accumulates tens of GB of autotune workspaces; at "heuristic" the same call is
 under a second. Pass `space="heuristic"` explicitly for a fast first call. The
-gfx950 implementation currently provides only `"heuristic"`.
+gfx950 implementation currently provides only `"heuristic"`. `mm` on sm80
+defaults to "curated": its cost model ranks every candidate and the four best
+are measured on the first call per shape, a few seconds.
 
 Ops with no heuristic yet -- flash_attn on sm90/sm100/gfx950 (sm80 has one), flash_attn_mxfp8, hstu_attn,
 kimi_delta_attention -- still default to "full". Their remaining space is "smoke", which selects for
@@ -164,6 +166,12 @@ def _normalize_space_arg(op, space):
     return name, resolved
 
 
+@functools.lru_cache(maxsize=None)
+def _normalize_named_space(op, space):
+    """`_normalize_space_arg` for `None` or a search-space name, whose result never changes; cached for hot paths."""
+    return _normalize_space_arg(op, space)
+
+
 def _check_enforced(op, entry, invariance):
     """Refuse an invariance request the dispatched entry does not enforce."""
     if invariance.needs_bitwise() and not entry.enforces_invariance:
@@ -200,8 +208,10 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     This op is currently forward-only.
 
     `space=None` uses the implementation's default: "full" on sm90 and sm100,
-    otherwise a single analytically chosen config so the first call stays
-    interactive. Pass `space="heuristic"` for a fast first call on sm100.
+    "curated" on sm80 (its cost model's four best configs, measured on the first
+    call per shape), otherwise a single analytically chosen config so the first
+    call stays interactive. Pass `space="heuristic"` for a fast first call on
+    sm80 and sm100.
     Pass `space="full"` to implementations that expose a full autotune space;
     unsupported spaces raise `InvalidInput`. See the module docstring.
     `space=` also accepts a `Space` carrying a `BitwiseInvarianceSpec` over
@@ -221,7 +231,10 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     if a.dtype != b.dtype or a.device != b.device:
         raise InvalidInput("tlx.ops.mm operands must have the same dtype and device; "
                            f"got a=({a.dtype}, {a.device}), b=({b.dtype}, {b.device})")
-    space_name, invariance = _normalize_space_arg("mm", space)
+    if space is None or isinstance(space, str):
+        space_name, invariance = _normalize_named_space("mm", space)
+    else:
+        space_name, invariance = _normalize_space_arg("mm", space)
     fn, spec = _mm_impl_for_device(a.device)
     if spec.accepts is None:
         check_inputs(spec, dtype=a.dtype)
