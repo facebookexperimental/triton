@@ -41,7 +41,7 @@ def compile_kernel(anchor):
 
 
 LARGE_GEP = re.compile(r"(%[\w.]+) = getelementptr inbounds(?: nuw)? i8, ptr addrspace\(3\) "
-                       r"getelementptr \(i8, ptr addrspace\(3\) @global_smem, i32 (\d+)\), i32 %")
+                       r"getelementptr (?:inbounds )?(?:nuw )?\(i8, ptr addrspace\(3\) @global_smem, i32 (\d+)\), i32 %")
 
 
 def large_offset_geps(llir):
