@@ -385,6 +385,26 @@ def test_paged_prefill_wide_runtime_tail_and_recovery(shuffled):
         assert torch.isnan(out[:, sq:]).all()
 
 
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("sq,sk,window", [(513, 2561, 0), (2049, 6146, 2048), (4097, 4137, 0), (4097, 8194, 0)])
+def test_paged_prefill_packed_recovery_keeps_rows_distinct(shuffled, sq, sk, window):
+    """Equal extreme logits replay every tile; each row still averages only its own visible values."""
+    q, k, v, table, _ = _inputs(1, sq, sk)
+    q.fill_(1)
+    k.fill_(16)
+    if sk % 64:
+        k[table[:, -1].long(), sk % 64:] = float("nan")
+    kp, vp = _pack_cache(k, v) if shuffled else (k, v)
+    cu = torch.tensor([0, sq], device=q.device, dtype=torch.int32)
+    used = torch.tensor([sk], device=q.device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    # Repeat: a provisional row landing after its replayed value is a race.
+    for _ in range(3):
+        out.fill_(float("nan"))
+        _packed_call(q[0], kp, vp, out[0], cu, used, table, sq, sk, window, shuffled)
+        _check(q, k, v, table, sk, window, out)
+
+
 def _inputs(batch, sq, sk, q_offset=0, kv_heads=2):
     torch.manual_seed(41)
     q_storage = torch.full((batch * sq * kv_heads * 8 * 64 + q_offset + 1, ), 13, dtype=torch.bfloat16, device="cuda")
