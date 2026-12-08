@@ -82,6 +82,11 @@ def router_gemm(x, weight, out):
                                     accum_k, num_warps=num_warps, num_stages=num_stages)
         return out
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
+    if (T, E, K) == (16384, 256, 8192) and torch.cuda.get_device_name(x.device) == "NVIDIA B200":
+        from ._sm100_packed import router_gemm_packed
+
+        packed = torch.empty((3, E, K), device=x.device, dtype=torch.bfloat16)
+        return router_gemm_packed(x, weight, packed=packed, partials=partials, out=out)
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
     _kernels._mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, k_per_split, block_m, block_n, block_k,
                                 row64, accum_k, num_warps=num_warps, num_stages=num_stages)
