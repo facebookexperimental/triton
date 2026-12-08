@@ -7,11 +7,15 @@ import math
 
 import pytest
 import torch
-from triton._internal_testing import is_cuda
+from triton._internal_testing import is_cuda, is_rubin
+from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
 
 # The kernel targets Rubin but runs on any SM10x device, so CI covers it on B200.
 requires_sm10x = pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 10,
                                     reason="Requires an SM10x device")
+requires_rubin = pytest.mark.skipif(not is_rubin(), reason="Requires Rubin (SM107)")
+requires_ptx95 = pytest.mark.skipif(is_rubin() and ptx_get_version(get_ptxas(107).version) < 95,
+                                    reason="Need a PTX 9.5 ptxas for %locality_domain_id")
 
 _FP4_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 
@@ -89,6 +93,38 @@ def test_grouped_gemm_a8w4_matches_dequantized_reference(split_sizes, n, k, num_
     assert sm107._select_config(gm=sum(split_sizes), g=len(split_sizes), n=n, k=k,
                                 launch_sms=launch_sms) is expected[config]
     _assert_correct(sm107.grouped_gemm_a8w4(*inputs, num_sms=num_sms), reference)
+
+
+@requires_rubin
+@requires_ptx95
+@pytest.mark.parametrize(
+    ("split_sizes", "n", "k", "num_sms"),
+    [((256, 512, 256, 512), 768, 1024, 4),  # few clusters: domains rarely get equal shares
+     ((256, 512, 256, 512), 768, 1024, 8), ((256, 512, 256, 512), 768, 1024, 12),
+     ((128, 128, 128, 128), 640, 1024, 4),  # swapped tiles
+     ((256, 512, 256, 512), 768, 8192, 4),  # dynamic long-K claims
+     ((768, 512, 256, 0), 768, 1024, 8),  # skewed: most tiles on domain 0
+     ((256, 256, 0, 0), 640, 1024, 4),  # swapped, domain 1's groups empty
+     ((256, 512, 256, 512), 768, 8192, 6),  # dynamic claims with an odd cluster count
+     ],
+)
+def test_grouped_gemm_a8w4_locality_covers_every_tile(split_sizes, n, k, num_sms):
+    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+
+    inputs, reference = _make_inputs(split_sizes, n=n, k=k)
+    _assert_correct(sm107.grouped_gemm_a8w4(*inputs, num_sms=num_sms, locality=True), reference)
+
+
+@requires_rubin
+def test_grouped_gemm_a8w4_locality_needs_ptx95(monkeypatch):
+    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+
+    sm107._check_locality_ptxas.cache_clear()
+    monkeypatch.setattr(sm107, "ptx_get_version", lambda version: 90)
+    inputs, _ = _make_inputs((256, 512, 256, 512), n=768, k=1024)
+    with pytest.raises(ValueError, match="PTX 9.5"):
+        sm107.grouped_gemm_a8w4(*inputs, num_sms=8, locality=True)
+    sm107._check_locality_ptxas.cache_clear()
 
 
 @requires_sm10x
