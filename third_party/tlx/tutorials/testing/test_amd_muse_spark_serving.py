@@ -249,3 +249,38 @@ def test_public_muse_prepared_step(monkeypatch):
     x, residual = ops.muse_decode_layer(x, owned.contiguous(), packed, workspace, 2, **meta)
     assert residual.shape == (1, 8192)
     assert events == [1, 2, "end"]
+
+
+def test_public_muse_packs_ep_local_experts(monkeypatch):
+    from triton.tlx import ops
+    from triton.tlx.ops._catalog import impl_for
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
+
+    monkeypatch.setattr(ops, "_muse_decode_layer_impl", lambda device: impl_for("muse_decode_layer", "gfx950"))
+    monkeypatch.setattr(
+        gfx950, "dist",
+        SimpleNamespace(is_initialized=lambda: True, get_world_size=lambda group: 8, get_rank=lambda group: 0))
+    received = []
+    expert_slices = (None, ) * 4
+
+    def exchange(*args, group):
+        received.append((args, group))
+        return expert_slices
+
+    monkeypatch.setattr(serving, "build_experts", exchange)
+    dense = dict(qkvg=(2304, 8192), o=(8192, 1024), pool=(512, 8192), post=(1024, 4096))
+    gains = dict(alpha1=1024, beta1=1024, pre_gain=1024, alpha2=1024, router_bias=256, pre_exp_gain=4096, pen_gain=512,
+                 post_gain=8192, beta2=8192, in_gain=8192)
+    experts = dict(w13=(32, 8192, 2048), s13=(32, 8192, 128), w2=(32, 4096, 2048), s2=(32, 4096, 128))
+    weights = {k: torch.empty(s, dtype=torch.bfloat16, device="meta") for k, s in dense.items()}
+    weights.update({k: torch.empty(s, dtype=torch.float32, device="meta") for k, s in gains.items()})
+    weights.update({k: torch.empty(s, dtype=torch.uint8, device="meta") for k, s in experts.items()})
+    weights["router"] = torch.empty((256, 1024), device="meta")
+    weights["cos_sin"] = torch.empty((16, 64), device="meta")
+    group = object()
+    prepared = ops.muse_decode_layer_weights(weights, full=False, group=group)
+    assert not prepared.full and prepared.packed.experts is expert_slices
+    assert received == [(tuple(weights[k] for k in experts), group)]
+    with pytest.raises(ops.InvalidInput, match="expects w13"):
+        ops.muse_decode_layer_weights({**weights, "w13": weights["w13"][:16]}, full=False, group=group)
+    assert len(received) == 1

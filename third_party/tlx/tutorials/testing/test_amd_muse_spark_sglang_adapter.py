@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner as serving
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles
 from third_party.tlx.tutorials.amd_muse_spark_decode import sglang_adapter as adapter
 from third_party.tlx.tutorials.testing.test_amd_muse_spark_serving import (HIDDEN, OWNED, assert_bits, logical_layer)
 
@@ -76,7 +77,7 @@ def test_adapter_layers_and_pack():
         setattr(layers[2].mlp.experts, name, torch.empty(0))
     packed = adapter.layer_tensors(layers, 1, rank, tensors["cos_sin"])
     for name in ("qkvg", "o", "pool", "post"):
-        packed[name] = serving.bf16_tiles(packed[name])
+        packed[name] = bf16_tiles(packed[name])
     beta2 = torch.full((HIDDEN, ), 2.0)
     want = {
         **expected, "alpha2": torch.full((OWNED, ), 0.5), "beta2": beta2, "post_gain":
