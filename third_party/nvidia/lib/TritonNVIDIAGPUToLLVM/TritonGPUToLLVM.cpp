@@ -9,6 +9,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -35,6 +36,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierInsertion.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Value.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
@@ -88,8 +90,39 @@ public:
     // TCGen5GlobalAllocOp survives until NVGPUToLLVM, despite its dialect
     // otherwise being illegal at this stage.
     addLegalOp<triton::nvidia_gpu::TCGen5GlobalAllocOp>();
+    // Preserve scope ancestry until memory lowering has finished.
+    addLegalOp<triton::gpu::ThreadScopeOp, triton::gpu::ThreadYieldOp>();
   }
 };
+
+// Memory lowering no longer needs scope ownership. Inline the CFG directly,
+// forwarding yields through continuation block arguments.
+void inlineThreadScopes(ModuleOp mod) {
+  llvm::SmallVector<triton::gpu::ThreadScopeOp> scopes;
+  mod.walk<WalkOrder::PostOrder>(
+      [&](triton::gpu::ThreadScopeOp scope) { scopes.push_back(scope); });
+
+  // Splitting blocks invalidates the walk's sibling iterators.
+  IRRewriter rewriter(mod.getContext());
+  for (auto scope : scopes) {
+    Block *before = scope->getBlock();
+    Block *after = rewriter.splitBlock(before, Block::iterator(scope));
+    for (Type type : scope.getResultTypes())
+      after->addArgument(type, scope.getLoc());
+
+    for (Block &block : scope.getBody()) {
+      if (auto yield =
+              dyn_cast<triton::gpu::ThreadYieldOp>(block.getTerminator())) {
+        rewriter.setInsertionPoint(yield);
+        rewriter.replaceOpWithNewOp<cf::BranchOp>(yield, after,
+                                                  yield.getValues());
+      }
+    }
+    rewriter.mergeBlocks(&scope.getBody().front(), before);
+    rewriter.inlineRegionBefore(scope.getBody(), after);
+    rewriter.replaceOp(scope, after->getArguments());
+  }
+}
 
 void createSharedMemoryGlobal(ModuleOp mod, LLVMTypeConverter &typeConverter) {
   OpBuilder builder(mod.getBodyRegion());
@@ -285,6 +318,19 @@ private:
       // mapa to map mbarrier addr explicitly
       llvm::SetVector<Value> bars;
       bars.insert(mapaOp.getResult());
+      return bars;
+    } else if (auto remoteStore =
+                   llvm::dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(op)) {
+      // st.async / red.async into a peer CTA complete bytes on the peer's
+      // mbarrier, which the lowering maps from the local barrier operand.
+      llvm::SetVector<Value> bars;
+      bars.insert(remoteStore.getBarrier());
+      return bars;
+    } else if (auto remoteCopy =
+                   llvm::dyn_cast<triton::gpu::AsyncRemoteShmemCopyOp>(op)) {
+      // cp.async.bulk into a peer CTA likewise completes on its mbarrier.
+      llvm::SetVector<Value> bars;
+      bars.insert(remoteCopy.getBarrier());
       return bars;
     } else if (auto tmaLoadOp =
                    llvm::dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(op)) {
@@ -662,6 +708,7 @@ LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(
 LogicalResult
 ConvertTritonGPUToLLVM::lowerControlFlow(ModuleOp mod,
                                          LLVMTypeConverter &typeConverter) {
+  inlineThreadScopes(mod);
   MLIRContext *context = mod.getContext();
   NvidiaLLVMConversionTarget target(*context);
   target.addIllegalDialect<cf::ControlFlowDialect>();

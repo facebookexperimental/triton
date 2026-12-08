@@ -1,3 +1,5 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -62,21 +64,36 @@ public:
       });
     };
     mod.walk([&](DotOpInterface dotOp) {
+      auto mmaV5 = dyn_cast<MMAv5OpInterface>(dotOp.getOperation());
+      bool twoCtas = mmaV5 && mmaV5.getTwoCtas();
+      bool registerWrittenB = false;
       SmallVector<Operation *> copyRegToSharedOps;
       SmallVector<Value> operands;
       for (const auto &access : getMemoryAccesses(
                dotOp.getOperation(), ttg::SharedKind::Async, RW::Read)) {
         operands.push_back(access.value);
+        size_t numCopies = copyRegToSharedOps.size();
         llvm::append_range(copyRegToSharedOps,
                            findCopyRegToSharedOps(access.value));
+        if (twoCtas && access.value == mmaV5.getB() &&
+            copyRegToSharedOps.size() > numCopies)
+          registerWrittenB = true;
       }
+      // The peer CTA writes its half of a split register-built B, so those
+      // generic writes need a cluster-scoped proxy fence. Other
+      // register-written operands of 2-CTA MMAs keep the CTA-scoped fence for
+      // now.
+      bool cluster =
+          registerWrittenB && dotOp->hasAttr(AttrTwoCTARegisterBName);
+      // A producer-side fence may be CTA-scoped, so it does not replace the
+      // cluster-scoped one.
       if (copyRegToSharedOps.empty() ||
-          producerFenced(dotOp, operands, copyRegToSharedOps))
+          (!cluster && producerFenced(dotOp, operands, copyRegToSharedOps)))
         return WalkResult::advance();
 
       OpBuilder builder(dotOp);
       auto fence = FenceAsyncSharedOp::create(builder, dotOp.getLoc(),
-                                              /*bCluster=*/false);
+                                              /*bCluster=*/cluster);
       // If there is all the dependencies are outside of the loop try to hoist
       // the fence.
       while (auto loopOp = fence->getParentOfType<LoopLikeOpInterface>()) {
@@ -143,9 +160,130 @@ public:
 
       return WalkResult::advance();
     });
+
+    // A TMA or bulk copy writes shared memory through the async proxy. If the
+    // buffer is also accessed through the generic proxy, possibly by another
+    // partition that hands it over with an mbarrier, the generic access must
+    // be ordered before the copy. The mbarrier orders only the generic proxy,
+    // so the copy needs a fence after the wait that acquired the buffer: right
+    // before the copy, never hoisted. The fence is skipped if every generic
+    // access is already fenced before it is published. A multicast copy also
+    // writes other CTAs' shared memory, so a fence in the issuing CTA must be
+    // cluster-scoped; a reader's CTA-scope fence covers its own CTA's memory.
+    DenseMap<Operation *, bool> genericAccessed;
+    mod.walk([&](Operation *op) {
+      Value dst = getAsyncSharedWriteDst(op);
+      auto load = dyn_cast<TMALoadLikeOpInterface>(op);
+      bool cluster = load && load.getMulticast();
+      if (!dst || isFencedSinceAcquire(op, cluster))
+        return;
+      Operation *root = getRootAlloc(dst);
+      if (!root)
+        return;
+      auto [it, inserted] = genericAccessed.try_emplace(root, false);
+      if (inserted)
+        it->second = hasUnfencedGenericAccess(root);
+      if (!it->second)
+        return;
+      OpBuilder builder(op);
+      FenceAsyncSharedOp::create(builder, op->getLoc(), cluster);
+    });
   }
 
 private:
+  // The shared memory `op` writes through the async proxy, or null.
+  static Value getAsyncSharedWriteDst(Operation *op) {
+    if (auto copy = dyn_cast<AsyncTMACopyGlobalToLocalOp>(op))
+      return copy.getResult();
+    if (auto gather = dyn_cast<AsyncTMAGatherOp>(op))
+      return gather.getResult();
+    if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
+      return copy.getUseBulk() ? copy.getResult() : Value();
+    return Value();
+  }
+
+  // True if a fence_async_shared, cluster-scoped if `cluster`, precedes `op`
+  // in its block with nothing in between that could acquire a buffer (e.g. a
+  // barrier wait) or access shared memory through the generic proxy.
+  static bool isFencedSinceAcquire(Operation *op, bool cluster) {
+    for (Operation *prev = op->getPrevNode(); prev;
+         prev = prev->getPrevNode()) {
+      if (auto fence = dyn_cast<FenceAsyncSharedOp>(prev)) {
+        if (!cluster || fence.getBCluster())
+          return true;
+        continue;
+      }
+      if (!isMemoryEffectFree(prev) && !isa<BarrierExpectOp>(prev) &&
+          !getAsyncSharedWriteDst(prev))
+        return false;
+    }
+    return false;
+  }
+
+  // True if some generic-proxy access to `root`, in any partition, is not
+  // followed by a fence before it is published. Follows memdesc views,
+  // warp_specialize captures and scf.for/scf.while/scf.if carried values. A
+  // use it cannot see through counts as an unfenced access.
+  static bool hasUnfencedGenericAccess(Operation *root) {
+    if (!getGenericDataWrites(root).empty() && !isFencedBeforeUse(root))
+      return true;
+    SmallVector<Value> worklist = {root->getResult(0)};
+    DenseSet<Value> seen;
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        unsigned i = use.getOperandNumber();
+        if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
+          llvm::append_range(worklist, user->getResults());
+        } else if (auto partitions =
+                       dyn_cast<ttg::WarpSpecializePartitionsOp>(user)) {
+          auto wsOp = cast<ttg::WarpSpecializeOp>(partitions->getParentOp());
+          for (Region *region : wsOp.getPartitionRegions())
+            worklist.push_back(region->getArgument(i));
+        } else if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+          worklist.push_back(forOp.getTiedLoopRegionIterArg(&use));
+          worklist.push_back(forOp.getTiedLoopResult(&use));
+        } else if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+          worklist.push_back(whileOp.getBeforeArguments()[i]);
+        } else if (auto condition = dyn_cast<scf::ConditionOp>(user)) {
+          // Operand 0 is the condition; the others forward to the after
+          // region and to the results.
+          auto whileOp = cast<scf::WhileOp>(condition->getParentOp());
+          worklist.push_back(whileOp.getAfterArguments()[i - 1]);
+          worklist.push_back(whileOp.getResult(i - 1));
+        } else if (isa<scf::YieldOp>(user)) {
+          Operation *parent = user->getParentOp();
+          if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+            worklist.push_back(forOp.getRegionIterArgs()[i]);
+            worklist.push_back(forOp.getResult(i));
+          } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+            worklist.push_back(whileOp.getBeforeArguments()[i]);
+          } else if (isa<scf::IfOp>(parent)) {
+            worklist.push_back(parent->getResult(i));
+          } else {
+            return true;
+          }
+        } else if (getAsyncSharedWriteDst(user)) {
+          continue;
+        } else if (user->getNumRegions() != 0 ||
+                   !isa<MemoryEffectOpInterface>(user)) {
+          return true;
+        } else if (llvm::any_of(
+                       getMemoryAccesses(user, ttg::SharedKind::Generic),
+                       [&](const MemoryAccess &access) {
+                         return access.isShared() && access.value == v;
+                       }) &&
+                   !isFencedBeforeUse(user)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // True if `op` may sit between a generic-proxy write and its fence: it
   // neither publishes the write to another thread (barrier arrive, atomic,
   // global store) nor reads shared memory through the async proxy.
@@ -431,10 +569,39 @@ private:
           }
         }
       }
-      // if it is not an alloc, iterate over the operands.
-      for (auto v : op->getOperands()) {
-        findCopyRegToSharedOps(v, visited, result);
+      if (isa<ttg::LocalAllocOp>(op) ||
+          op->hasTrait<OpTrait::MemDescViewTrait>()) {
+        for (auto v : op->getOperands()) {
+          findCopyRegToSharedOps(v, visited, result);
+        }
+        return;
       }
+      // An undefined buffer is never written.
+      if (isa<ub::PoisonOp>(op))
+        return;
+      if (auto selectOp = dyn_cast<arith::SelectOp>(op)) {
+        findCopyRegToSharedOps(selectOp.getTrueValue(), visited, result);
+        findCopyRegToSharedOps(selectOp.getFalseValue(), visited, result);
+        return;
+      }
+      unsigned resultNum = cast<OpResult>(operand).getResultNumber();
+      if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
+        findCopyRegToSharedOps(ifOp.thenYield().getOperand(resultNum), visited,
+                               result);
+        if (ifOp.elseBlock())
+          findCopyRegToSharedOps(ifOp.elseYield().getOperand(resultNum),
+                                 visited, result);
+        return;
+      }
+      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+        findCopyRegToSharedOps(forOp.getInitArgs()[resultNum], visited, result);
+        findCopyRegToSharedOps(
+            forOp.getBody()->getTerminator()->getOperand(resultNum), visited,
+            result);
+        return;
+      }
+      // Conservatively assume a register write for other producers.
+      result.insert(op);
       return;
     }
 
