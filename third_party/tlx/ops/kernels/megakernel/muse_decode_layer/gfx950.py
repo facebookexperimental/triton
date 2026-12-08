@@ -138,10 +138,11 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len
     whole_rows = not keep_residual_cols
     device = x.device
 
-    def check(t, dtype, shape, *, contiguous=True):
+    def check(t, dtype, shape, *, contiguous=True, aligned=True):
         return (isinstance(t, torch.Tensor) and t.device == device and t.dtype == dtype and t.ndim == len(shape)
                 and all(dim is None or dim == actual for dim, actual in zip(shape, t.shape))
-                and (t.is_contiguous() if contiguous else t.stride(-1) == 1) and t.data_ptr() % 16 == 0)
+                and (t.is_contiguous() if contiguous else t.stride(-1) == 1)
+                and (not aligned or t.data_ptr() % 16 == 0))
 
     lengths, slots, pages = (meta[k] for k in ("seq", "loc", "pt"))
     requests = rows // q_len
@@ -150,8 +151,8 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, q_len
             or not check(out, torch.bfloat16,
                          (rows, HIDDEN)) or (whole_rows and not check(new_stream, torch.float32, (rows, HIDDEN)))):
         raise InvalidInput("tlx.ops.muse_decode_layer expects contiguous BF16 activations and FP32 residuals")
-    if (not any(check(lengths, dtype, (None, )) for dtype in (torch.int32, torch.int64))
-            or not any(check(slots, dtype, (None, )) for dtype in (torch.int32, torch.int64))
+    if (not any(check(lengths, dtype, (None, ), aligned=False) for dtype in (torch.int32, torch.int64))
+            or not any(check(slots, dtype, (None, ), aligned=False) for dtype in (torch.int32, torch.int64))
             or not check(pages, torch.int32,
                          (None, None), contiguous=False) or not check(meta["cos_sin"], torch.float32, (None, 64))
             or len(lengths) < requests or len(slots) < rows or len(pages) < requests):

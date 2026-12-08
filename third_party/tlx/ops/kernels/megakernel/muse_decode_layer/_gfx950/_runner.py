@@ -66,7 +66,8 @@ def row_lengths(seq_lens: torch.Tensor, rows: int, q_len: int) -> torch.Tensor:
     Device ops only (graph safe); a view for one-token requests in int32."""
     lens = seq_lens[:rows // q_len]
     if q_len == 1:
-        return lens.to(torch.int32)
+        lens = lens.to(torch.int32)
+        return lens.clone() if lens.data_ptr() % 16 else lens
     steps = torch.arange(1 - q_len, 1, dtype=lens.dtype, device=lens.device)
     return (lens[:, None] + steps[None, :]).reshape(-1).to(torch.int32)
 
@@ -77,7 +78,8 @@ def map_slots(slots: torch.Tensor, rows: int, index_map: torch.Tensor | None = N
     slots = slots[:rows]
     if index_map is not None:
         slots = index_map[slots.clamp_min(0)]
-    return slots.to(torch.int32)
+    slots = slots.to(torch.int32)
+    return slots.clone() if slots.data_ptr() % 16 else slots
 
 
 def _check(t: torch.Tensor, name: str, dtype, shape) -> torch.Tensor:

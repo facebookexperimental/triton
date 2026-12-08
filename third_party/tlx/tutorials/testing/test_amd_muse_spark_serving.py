@@ -25,6 +25,10 @@ def test_row_lengths_and_slots():
     seq_lens = torch.tensor([5, 9, 3], dtype=torch.int32)
     decode = serving.row_lengths(seq_lens, 2, 1)
     assert decode.tolist() == [5, 9] and decode.data_ptr() == seq_lens.data_ptr()
+    sliced = torch.arange(8, dtype=torch.int32)[7:]
+    assert sliced.storage_offset() * sliced.element_size() == 28
+    aligned = serving.row_lengths(sliced, 1, 1)
+    assert aligned.tolist() == [7] and aligned.data_ptr() % 16 == 0
     verify = serving.row_lengths(torch.tensor([20, 9]), 16, 8)
     assert verify.dtype == torch.int32
     assert verify.tolist() == list(range(13, 21)) + list(range(2, 10))
@@ -236,9 +240,9 @@ def test_public_muse_prepared_step(monkeypatch):
     x = torch.zeros((1, 8192), dtype=torch.bfloat16)
     stream = torch.zeros((1, 8192), dtype=torch.float32)
     cache = torch.zeros((16, 2, 64), dtype=serving.FP8)
-    meta = dict(positions=None, seq_lens=torch.ones(1, dtype=torch.int32), cache_loc=torch.zeros(1, dtype=torch.int32),
-                page_table=torch.zeros((1, 1), dtype=torch.int32), k_cache=cache, v_cache=cache, cos_sin=torch.zeros(
-                    (1, 64)))
+    meta = dict(positions=None, seq_lens=torch.ones(8, dtype=torch.int32)[7:],
+                cache_loc=torch.zeros(1, dtype=torch.int32), page_table=torch.zeros(
+                    (1, 1), dtype=torch.int32), k_cache=cache, v_cache=cache, cos_sin=torch.zeros((1, 64)))
 
     with pytest.raises(ops.InvalidInput, match="expected layer 1"):
         ops.muse_decode_layer(x, stream, packed, workspace, 2, **meta)
