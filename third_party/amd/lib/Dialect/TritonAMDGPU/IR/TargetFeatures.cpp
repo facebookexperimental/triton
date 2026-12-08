@@ -143,6 +143,11 @@ int TargetFeatures::getWarpSize() const {
   }
 }
 
+unsigned TargetFeatures::getCoalescingSectorBytes() const {
+  // TODO: Extend sector scoring to other GPU architectures.
+  return isCDNA4() ? 32 : 0;
+}
+
 bool TargetFeatures::supportsWaveId() const {
   return getISAFamily() == ISAFamily::RDNA4 ||
          getISAFamily() == ISAFamily::CDNA5;
@@ -315,6 +320,7 @@ int32_t TargetFeatures::getBufferAtomicCachePolicy(bool hasUsers,
 bool TargetFeatures::supportMaximumMinimum() const {
   return getISAFamily() == ISAFamily::CDNA4 ||
          getISAFamily() == ISAFamily::RDNA4m ||
+         getISAFamily() == ISAFamily::RDNA4 ||
          getISAFamily() == ISAFamily::CDNA5;
 }
 

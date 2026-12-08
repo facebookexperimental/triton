@@ -215,8 +215,15 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
                      ttng::createTritonNvidiaGPUFuseTMEMLoadReducePass);
   ADD_PASS_WRAPPER_0("add_tmem_barrier_insertion",
                      ttng::createTritonNvidiaGPUTMemBarrierInsertionPass);
-  ADD_PASS_WRAPPER_0("add_optimize_mbarrier_arrivals",
-                     ttng::createTritonNvidiaGPUOptimizeMBarrierArrivalsPass);
+  m.def(
+      "add_optimize_mbarrier_arrivals",
+      [](mlir::PassManager &pm, bool preserveCTABarriers) {
+        ttng::TritonNvidiaGPUOptimizeMBarrierArrivalsPassOptions options;
+        options.preserveCTABarriers = preserveCTABarriers;
+        pm.addPass(
+            ttng::createTritonNvidiaGPUOptimizeMBarrierArrivalsPass(options));
+      },
+      py::arg("pm"), py::arg("preserve_cta_barriers") = false);
   ADD_PASS_WRAPPER_0(
       "add_cluster_barrier_mbar_allocator",
       ttng::createTritonNvidiaGPUClusterBarrierMbarAllocatorPass);
