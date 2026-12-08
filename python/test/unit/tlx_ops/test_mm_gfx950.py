@@ -1,7 +1,6 @@
 """gfx950 correctness coverage for ``tlx.ops.mm``."""
 
 import re
-import time
 
 import pytest
 import torch
@@ -13,11 +12,9 @@ from triton.tlx.ops import BitwiseInvarianceSpec, InvalidInput, Space, Unsupport
 from triton.tlx.ops.kernels.mm._shapes import CORRECTNESS_SHAPES, FOCUS, operand
 from triton.tlx.ops.kernels.mm import gfx950 as _gfx950
 
-from mm_test_utils import run_mm_invariance_case
+from mm_test_utils import call_within_budget, run_mm_invariance_case
 
 pytestmark = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
-
-MAX_SECONDS_PER_CASE = 60
 
 # TODO: Re-enable shapes here when their direct-TLX correctness failures are fixed.
 FAILED_SHAPES = set()
@@ -1971,16 +1968,10 @@ def test_mm(m, n, k, a_strides, b_strides, dtype_name):
     _assert_strides(a, a_strides)
     _assert_strides(b, b_strides)
 
-    torch.cuda.synchronize()
-    started = time.perf_counter()
     try:
-        out = tlx_mm(a, b, space="heuristic")
+        out = call_within_budget(f"mm({m}x{n}x{k}, {dtype})", tlx_mm, a, b, space="heuristic")
     except (InvalidInput, UnsupportedOp) as declined:
         pytest.skip(f"gfx950 does not support this shape: {declined}")
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter() - started
-    assert elapsed < MAX_SECONDS_PER_CASE, (f"mm({m}x{n}x{k}, {dtype}) took {elapsed:.1f}s, "
-                                            f"over the {MAX_SECONDS_PER_CASE}s budget")
 
     expected = torch.matmul(a, b)
     _assert_range_result(out, expected)

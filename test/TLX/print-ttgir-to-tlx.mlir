@@ -1381,6 +1381,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+  // Integer widening is otherwise left implicit, but a bool stays a bool in
+  // Python: seeding a loop-carried i32 with it fails the loop's type check
+  // (the flattened persistent matmul's K-tile counter starts as `k_tiles != 1`).
+  // CHECK-LABEL: def widened_bool(
+  // CHECK: [[B:[a-zA-Z_0-9]+]] = {{.*}} != 0
+  // CHECK: [[B]].to(tl.int32) * 64
+  // CHECK: tl.cast(True, tl.int32) + 1
+  tt.func public @widened_bool(%n: i32) attributes {noinline = false} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c64 = arith.constant 64 : i32
+    %true = arith.constant true
+    %b = arith.cmpi ne, %n, %c0 : i32
+    %w = arith.extui %b : i1 to i32
+    %m = arith.muli %w, %c64 : i32
+    %t = arith.extui %true : i1 to i32
+    %a = arith.addi %t, %c1 : i32
+    tt.return
+  }
+
   // A float type TLX cannot name still falls back to erasing the cast, rather
   // than emitting a dtype that will not compile.
   // CHECK-LABEL: def cast_to_unnameable_dtype(
@@ -1558,6 +1578,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: tl.debug_barrier()
   tt.func public @barrier_is_not_mapped_off_amd(%x: tensor<256xf32, #blocked>) attributes {noinline = false} {
     ttg.barrier local
+    %m = arith.mulf %x, %x : tensor<256xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// A GPU-scope barrier keeps its scope on every target. tl.debug_barrier fences
+// every address space, so it covers any subset the barrier selects.
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: def gpu_barrier_on_amd(
+  // CHECK-NOT: tlx.workgroup_barrier()
+  // CHECK: tl.debug_barrier(scope="gpu")
+  tt.func public @gpu_barrier_on_amd(%x: tensor<256xf32, #blocked>) attributes {noinline = false} {
+    ttg.barrier gpu all
+    %m = arith.mulf %x, %x : tensor<256xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: def gpu_barrier_off_amd(
+  // CHECK: tl.debug_barrier(scope="gpu")
+  tt.func public @gpu_barrier_off_amd(%x: tensor<256xf32, #blocked>) attributes {noinline = false} {
+    ttg.barrier gpu global_read|global_write
     %m = arith.mulf %x, %x : tensor<256xf32, #blocked>
     tt.return
   }

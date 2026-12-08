@@ -300,6 +300,11 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # ptr - offset
         if scalar_ty.is_ptr():
+            # Negate unsigned offsets in a signed type to avoid unsigned wraparound.
+            if other.dtype.is_int_unsigned() and other.dtype.int_bitwidth < 64:
+                other_type = other.type.with_element_ty(tl.int64)
+                other_handle = self.builder.create_int_cast(other.handle, other_type.to_ir(self.builder), False)
+                other = self.make_tensor(other_handle, other_type)
             return self.add(input, self.minus(other), sanitize_overflow=False)
         # float - float
         if scalar_ty.is_floating():
@@ -1502,6 +1507,9 @@ class TritonSemantic(Generic[TensorTy]):
         return self.make_tensor(handle, expected.type.with_element_ty(tl.int1))
 
     def atomic_cas(self, ptr: TensorTy, cmp: TensorTy, val: TensorTy, sem: str, scope: str) -> TensorTy:
+        is_hip = self.builder.options.backend_name == "hip"
+        if (is_hip and self.builder.options.num_ctas > 1 and not ptr.type.is_block()):
+            raise ValueError("scalar atomic CAS is not supported in multi-CTA kernels on AMD")
         ptr, cmp, _ = self._atomic_typechecking_impl(ptr, cmp, None, "cas")
         ptr, val, _ = self._atomic_typechecking_impl(ptr, val, None, "cas")
         sem = self._str_to_sem(sem)
@@ -1514,6 +1522,9 @@ class TritonSemantic(Generic[TensorTy]):
 
     def atom_red_typechecking_impl(self, ptr: TensorTy, val: TensorTy, mask: TensorTy,
                                    op: str) -> Tuple[TensorTy, TensorTy, TensorTy]:
+        is_hip = self.builder.options.backend_name == "hip"
+        if (is_hip and self.builder.options.num_ctas > 1 and not ptr.type.is_block()):
+            raise ValueError("scalar atomic RMW is not supported in multi-CTA kernels on AMD")
         ptr, val, mask = self._atomic_typechecking_impl(ptr, val, mask, op)
         self._validate_atomic_rmw_element_type(ptr.type.scalar.element_ty, op)
         return ptr, val, mask
@@ -2034,7 +2045,7 @@ class TritonSemantic(Generic[TensorTy]):
     def reduction(self, inputs: Sequence[TensorTy], axis: int, region_builder_fn, reduction_ordering=None,
                   multi_cta: bool = False) -> Tuple[TensorTy, ...]:
         if axis is None:
-            inputs = tuple(self.reshape(t, [t.numel.value], can_reorder=True) for t in inputs)
+            inputs = tuple(self.reshape(t, [t.numel.value], can_reorder=False) for t in inputs)
             axis = 0
         # get result shape
         shape = inputs[0].type.shape
@@ -2164,8 +2175,16 @@ class TritonSemantic(Generic[TensorTy]):
         x.handle.set_attr("tt.constancy", ir.make_attr(values, x.handle.get_context()))
         return x
 
-    def debug_barrier(self) -> TensorTy:
-        return self.make_tensor(self.builder.create_barrier(), tl.void)
+    def debug_barrier(self, scope: str = "cta") -> TensorTy:
+        # Not _str_to_scope: that defaults to "gpu" and accepts "sys", neither
+        # of which a barrier supports.
+        if scope == "cta":
+            mem_scope = ir.MEM_SYNC_SCOPE.CTA
+        elif scope == "gpu":
+            mem_scope = ir.MEM_SYNC_SCOPE.GPU
+        else:
+            raise ValueError(f"debug_barrier scope must be 'cta' or 'gpu', got {scope!r}")
+        return self.make_tensor(self.builder.create_barrier(mem_scope), tl.void)
 
     def grid_dependency_wait(self) -> None:
         self.builder.create_grid_dependency_wait()

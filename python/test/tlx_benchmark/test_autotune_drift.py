@@ -7,10 +7,10 @@ best config outside that list. The test tunes every gfx950 focus shape that
 the tiled kernel runs over the full grid and fails when the best curated config
 is more than `MAX_LOSS` slower than the grid's best.
 
-The focus shapes that the persistent stream-K forward takes instead have no
-configs to tune. A second test tunes the tiled grid on them and fails when
-stream-K is slower than the grid's best, since the dispatch would then pick the
-slower kernel.
+The focus shapes that the persistent stream-K forward or the shared-K/V 8-wave
+forward takes instead have no configs to tune. A second test tunes the tiled
+grid on them and fails when that kernel is slower than the grid's best, since
+the dispatch would then pick the slower kernel.
 
 A failure is a lead, not a verdict: the best of 144 noisy timings is biased low
 against the best of a short list. Re-time the two configs it names before
@@ -42,19 +42,24 @@ def _label(shape):
     return f"{shape.model} z={shape.batch} sm={shape.num_softmax_heads}"
 
 
-def _stream_k_labels(monkeypatch):
-    """Labels of the gfx950 focus shapes that the forward dispatch sends to stream-K."""
+#: Forward kernels the dispatch picks without tuning, by the gfx950 launcher name and the env var that turns each off.
+_FIXED_FORWARDS = {"stream_k_fwd": "STREAM_K_ENV", "shared_kv_fwd": "SHARED_KV_8W_ENV"}
+
+
+def _fixed_forward_labels(monkeypatch):
+    """{label: launcher} of the gfx950 focus shapes that the forward dispatch sends to a kernel in `_FIXED_FORWARDS`."""
     import torch
     from triton.tlx.ops import hstu_cross_attn
     from triton.tlx.ops.kernels.hstu_cross_attn._shapes import FOCUS, inputs
 
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    stream_k_fwd = xa.stream_k_fwd
     calls = []
     with monkeypatch.context() as m:
-        m.setenv(xa.STREAM_K_ENV, "1")
-        m.setattr(xa, "stream_k_fwd", lambda *a: calls.append(1) or stream_k_fwd(*a))
-        labels = set()
+        for launcher, env in _FIXED_FORWARDS.items():
+            m.setenv(getattr(xa, env), "1")
+            fwd = getattr(xa, launcher)
+            m.setattr(xa, launcher, lambda *a, fwd=fwd, launcher=launcher: calls.append(launcher) or fwd(*a))
+        labels = {}
         for shape in FOCUS.shapes("gfx950"):
             args = inputs(shape)
             args.pop("lengths_q"), args.pop("lengths_kv")
@@ -63,7 +68,7 @@ def _stream_k_labels(monkeypatch):
                 # A shape the tiled kernel takes tunes a single config here.
                 hstu_cross_attn(space="smoke", **args)
             if calls:
-                labels.add(_label(shape))
+                labels[_label(shape)] = calls[0]
     return labels
 
 
@@ -137,16 +142,17 @@ def test_hstu_cross_attn_curated_forward_space_tracks_the_full_grid(governor, mo
     _check_curated(
         monkeypatch,
         {"_tlx_gfx950_cross_attn_fwd": "fwd"},
-        [xa._tlx_gfx950_cross_attn_fwd.full],
+        # The timed shared-K/V routes too: a shape whose key kept the 8-wave kernel would not tune the tiled one.
+        [xa._tlx_gfx950_cross_attn_fwd.full, xa._SHARED_KV_ROUTES],
         lambda args: hstu_cross_attn(space="full", **args),
         xa._fwd_config_key,
         lambda shape: xa._FWD_CURATED_BY_HEAD_DIM.get(shape.head_dim),
         "_FWD_CURATED_BY_HEAD_DIM",
-        skip=_stream_k_labels(monkeypatch),
+        skip=set(_fixed_forward_labels(monkeypatch)),
     )
 
 
-def test_hstu_cross_attn_stream_k_beats_the_tiled_grid(governor, monkeypatch):
+def test_hstu_cross_attn_fixed_forwards_beat_the_tiled_grid(governor, monkeypatch):
     import torch
     from triton import knobs
     from triton.tlx.ops import hstu_cross_attn
@@ -154,8 +160,9 @@ def test_hstu_cross_attn_stream_k_beats_the_tiled_grid(governor, monkeypatch):
 
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     full = xa._tlx_gfx950_cross_attn_fwd.full
-    labels = _stream_k_labels(monkeypatch)
-    assert labels, "no gfx950 focus shape takes stream-K"
+    labels = _fixed_forward_labels(monkeypatch)
+    missing = set(_FIXED_FORWARDS) - set(labels.values())
+    assert not missing, f"no gfx950 focus shape takes {sorted(missing)}"
     passes = []
 
     def listener(fn, key, best_config, configs_timings, duration, cache_hit):
@@ -169,10 +176,12 @@ def test_hstu_cross_attn_stream_k_beats_the_tiled_grid(governor, monkeypatch):
         args = inputs(shape)
         args.pop("lengths_q"), args.pop("lengths_kv")
         with torch.inference_mode():
-            monkeypatch.setenv(xa.STREAM_K_ENV, "1")
-            # The grid's own benchmarker, on the whole op: stream-K's host work counts against it.
-            stream_k_ms = full.do_bench(lambda: hstu_cross_attn(**args), quantiles=(0.5, 0.2, 0.8))[0]
-            monkeypatch.setenv(xa.STREAM_K_ENV, "0")
+            for env in _FIXED_FORWARDS.values():
+                monkeypatch.setenv(getattr(xa, env), "1")
+            # The grid's own benchmarker, on the whole op: the fixed kernel's host work counts against it.
+            fixed_ms = full.do_bench(lambda: hstu_cross_attn(**args), quantiles=(0.5, 0.2, 0.8))[0]
+            for env in _FIXED_FORWARDS.values():
+                monkeypatch.setenv(getattr(xa, env), "0")
             full.cache.clear()
             passes.clear()
             hstu_cross_attn(space="full", **args)
@@ -180,11 +189,11 @@ def test_hstu_cross_attn_stream_k_beats_the_tiled_grid(governor, monkeypatch):
         assert len(passes) == 1 and not passes[0][1], f"{_label(shape)}: expected one fresh tuning pass, {passes}"
         valid = {xa._fwd_config_key(c): t[0] for c, t in passes[0][0].items() if math.isfinite(t[0]) and t[0] > 0}
         best_key = min(valid, key=valid.get)
-        loss = stream_k_ms / valid[best_key] - 1
-        rows.append(f"{_label(shape)}: stream-K {stream_k_ms:.4f} ms, grid best {best_key} {valid[best_key]:.4f} ms "
-                    f"({100 * loss:+.1f}%)")
+        loss = fixed_ms / valid[best_key] - 1
+        rows.append(f"{_label(shape)}: {labels[_label(shape)]} {fixed_ms:.4f} ms, grid best {best_key} "
+                    f"{valid[best_key]:.4f} ms ({100 * loss:+.1f}%)")
         if loss > 0:
             slower.append(rows[-1])
     print("\n" + "\n".join(rows))
-    assert not slower, "stream-K is slower than the tiled grid's best, so the dispatch picks the slower kernel:\n" + \
-        "\n".join(slower)
+    assert not slower, ("a fixed forward is slower than the tiled grid's best, so the dispatch picks the slower "
+                        "kernel:\n" + "\n".join(slower))

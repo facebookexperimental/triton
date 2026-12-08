@@ -20,8 +20,8 @@ made to the kernel after that snapshot:
   - KV address arithmetic hoisted out of the KV loop;
   - 16-byte direct-to-LDS K/V loads for the shared-KV HEAD_DIM=128 path.
 
-The softmax rescales lazily (`_forward_softmax_lazy`) only for BF16 with
-distinct K/V outside causal attention, on the double-buffered path. On gfx950
+The softmax rescales lazily (`_forward_softmax_lazy`) only for BF16 outside
+causal attention, on the double-buffered paths. On gfx950
 a packed-FP32 subtract can read a wrong operand while another wave on the same
 SIMD runs ``v_mfma_f32_16x16x32_f16``, producing NaN/Inf rows at two waves per
 SIMD; the lazy BF16 kernels issue neither, folding the subtract into a packed
@@ -59,6 +59,15 @@ self attention:
     runtime arg for the in-kernel tile count, and
     moves the program-id decode out of `_compute_offsets`, which now takes
     `off_z` / `off_h` as arguments.
+  - **Empty tiles skipped** (`SKIP_EMPTY_TILES`). Without it, every sequence
+    gets as many q tiles as the longest one, so shorter sequences launch
+    workgroups with no q rows, and these empty workgroups leave some CUs
+    short of work. With it, workgroups are assigned only to tiles that hold
+    q rows: each workgroup reads `seq_offsets_q`, computes the number of
+    tiles of every sequence and their prefix sum, and from that finds its
+    sequence and tile. The grid is sized from host sizes and can be larger
+    than the number of nonempty tiles; the extra workgroups exit. Up to 17%
+    faster on the training shapes (Z=1024, q lengths 2..2 x targets).
 
 The main-loop and last-block bodies, which the source repeated inline, are
 merged into one `_tlx_gfx950_cross_attn_fwd_one_block` taking a `MASKED`
@@ -126,9 +135,11 @@ import triton.language as tl
 
 # @manual=//triton:triton
 import triton.language.extra.tlx as tlx
+from triton.language.extra.libdevice import fast_dividef
 from ._backward_pipeline import _tlx_gfx950_cross_attn_v3_ttgir_bwd
 from ._backward_small import coarse_softmax_backward, compact_softmax_backward, small_softmax_backward
 from ._backward_retained import retained_softmax_backward
+from ._forward_shared_kv import BLOCK_M as SHARED_KV_BLOCK_M, shared_kv_fwd, shared_kv_supported
 from ._forward_stream_k import stream_k_fwd, stream_k_supported
 from ..flash_attn.gfx950 import LAZY_RESCALE_THRESHOLD
 from ..hstu_attn._stubs import triton_autotune
@@ -286,6 +297,56 @@ SPLIT_SOFTMAX_DQ_NUM_STAGES: int = 1
 # sequences, all or no softmax heads) take the persistent stream-K kernel in `_forward_stream_k`; "0" keeps them
 # on the tiled kernel. For benchmarking and A/B tests.
 STREAM_K_ENV: str = "TLX_HSTU_CROSS_ATTN_STREAM_K"
+# Shared-K/V route: "1" (default) picks by `_shared_kv_route`, "0" forces the 4-wave kernel, "force" the 8-wave one.
+SHARED_KV_8W_ENV: str = "TLX_HSTU_CROSS_ATTN_SHARED_KV_8W"
+# 4-wave below `MIN_MEAN_Q_ROWS`, 8-wave from `MIN_TILE_FILL`, otherwise time both and keep the faster.
+ROUTE_4W, ROUTE_8W, ROUTE_TIMED = "4w", "8w", "timed"
+# Mean q rows per sequence.
+MIN_MEAN_Q_ROWS = 176
+# Fill of the 256-row tiles: total_q / (Z * max_q_len rounded up to 256).
+MIN_TILE_FILL = 0.95
+
+
+class _TimedRoutes:
+    """`ROUTE_4W` or `ROUTE_8W` per key of a timed shared-K/V forward. `cache` is cleared like an autotuner's."""
+
+    def __init__(self):
+        self.cache = {}
+
+
+_SHARED_KV_ROUTES = _TimedRoutes()
+
+
+def _shared_kv_route(total_q: int, Z: int, max_q_len: int) -> str:
+    """Determine which kernel runs a shared-K/V forward, from host sizes only (no copy of the offsets).
+
+    - Checks whether the mean q rows per sequence (total_q / Z) is below `MIN_MEAN_Q_ROWS`: then `ROUTE_4W`.
+    - Checks whether the 256-row tiles are at least `MIN_TILE_FILL` full, with every sequence counted at max_q_len
+      tiles (total_q / (Z * tiles of max_q_len * 256)): then `ROUTE_8W`.
+    - Otherwise `ROUTE_TIMED`: the caller times both kernels."""
+    if total_q < MIN_MEAN_Q_ROWS * Z:
+        return ROUTE_4W
+    if total_q >= MIN_TILE_FILL * Z * triton.cdiv(max_q_len, SHARED_KV_BLOCK_M) * SHARED_KV_BLOCK_M:
+        return ROUTE_8W
+    return ROUTE_TIMED
+
+
+def _timed_shared_kv_route(key, four_wave, eight_wave) -> str:
+    """The faster of the launches `four_wave` and `eight_wave`, timed once per `key` with the 4-wave kernel's
+    autotune benchmarker and after its own tuning, so the 8-wave kernel meets the 4-wave kernel's best config. The
+    smoke space times nothing and stays on the 4-wave kernel."""
+    route = _SHARED_KV_ROUTES.cache.get(key)
+    if route is None:
+        if _SPACE == "smoke":
+            return ROUTE_4W
+        four_wave()
+        eight_wave()
+        bench = _tlx_gfx950_cross_attn_fwd.select().do_bench
+        four_wave_ms = bench(four_wave, quantiles=(0.5, 0.2, 0.8))[0]
+        eight_wave_ms = bench(eight_wave, quantiles=(0.5, 0.2, 0.8))[0]
+        route = _SHARED_KV_ROUTES.cache[key] = ROUTE_8W if eight_wave_ms < four_wave_ms else ROUTE_4W
+    return route
+
 
 # Below the XCD regroup threshold, launch the tiles of the longest-KV
 # sequences first (longest-processing-time order): with ~3 waves of tiles of
@@ -297,6 +358,20 @@ SEQ_SORT_MAX_Z: tl.constexpr = tl.constexpr(64)
 # small launches the ranking is pure overhead (~2% on the production shape).
 SEQ_SORT_MIN_PROGRAMS: tl.constexpr = tl.constexpr(512)
 FWD_SORT_BY_KV: tl.constexpr = tl.constexpr(os.environ.get("TLX_HSTU_CROSS_ATTN_SORT_BY_KV", "1") == "1")
+
+# With the XCD regroup on, number only the tiles that hold q rows (module docstring); "0" launches every sequence
+# padded to max_q_len. Each workgroup reads all Z q offsets, so only up to SKIP_EMPTY_MAX_Z sequences.
+SKIP_EMPTY_ENV: str = "TLX_HSTU_CROSS_ATTN_SKIP_EMPTY_TILES"
+SKIP_EMPTY_MAX_Z: int = 2048
+
+
+def _skips_empty_tiles(args) -> bool:
+    """Whether this launch (config included) maps workgroups to nonempty q tiles only (`_q_tile_counts`).
+
+    The host sets MAY_SKIP_EMPTY_TILES when some sequence is shorter than max_q_len. With this config's BLOCK_M,
+    a sequence must also span more than one tile for a tile to be empty; with one tile per sequence, the mapping's
+    prologue costs up to 6% for nothing."""
+    return bool(args["MAY_SKIP_EMPTY_TILES"]) and triton.cdiv(args["MAX_Q_LEN"], args["BLOCK_M"]) > 1
 
 
 @functools.lru_cache(maxsize=None)
@@ -337,6 +412,28 @@ def _seq_by_kv_rank(rank, Z, seq_offsets):
         ahead = (length_j > length) | ((length_j == length) & (j < idx))
         ranks += ahead.to(tl.int32)
     return tl.sum(tl.where(valid & (ranks == rank), idx, 0), axis=0)
+
+
+@triton.jit
+def _q_tile_counts(seq_offsets_q, Z, BLOCK_M: tl.constexpr, Z_PAD: tl.constexpr):
+    """Compute, for each sequence, its number of q tiles (`tiles`) and the total q tiles of all sequences before it
+    (`before`, a prefix sum). Sequence z owns the nonempty tiles before[z] to before[z] + tiles[z] - 1."""
+    idx = tl.arange(0, Z_PAD)
+    valid = idx < Z
+    start = tl.load(seq_offsets_q + idx, mask=valid, other=0)
+    end = tl.load(seq_offsets_q + idx + 1, mask=valid, other=0)
+    tiles = tl.cdiv(end - start, BLOCK_M).to(tl.int32)
+    return tiles, tl.cumsum(tiles, axis=0) - tiles
+
+
+@triton.jit
+def _locate_q_tile(tile, tiles, before, Z_PAD: tl.constexpr):
+    """Find the sequence that owns nonempty tile `tile`, and the tile's index within that sequence.
+
+    The sequence index is the number of sequences whose tiles all come before `tile`."""
+    off_z = tl.sum((before + tiles <= tile).to(tl.int32), axis=0)
+    first = tl.sum(tl.where(tl.arange(0, Z_PAD) == off_z, before, 0), axis=0)
+    return off_z, tile - first
 
 
 @triton.jit
@@ -446,6 +543,7 @@ def _tlx_gfx950_cross_attn_fwd_consume_kv(
     HAS_CAUSAL: tl.constexpr,
     LAZY_RESCALE: tl.constexpr = False,
     RESCALE_THRESHOLD: tl.constexpr = 0.0,
+    SILU_EXPONENT: tl.constexpr = False,
 ):
     """Both dots for one KV tile.
 
@@ -472,6 +570,14 @@ def _tlx_gfx950_cross_attn_fwd_consume_kv(
             act_qk, acc, l_i, m_i = _forward_softmax_lazy(qk, alpha, valid_mask, m_i, acc, l_i, RESCALE_THRESHOLD)
         else:
             act_qk, acc, l_i, m_i = forward_softmax_activation_scaled_alpha(qk, alpha, valid_mask, m_i, acc, l_i)
+    elif SILU_EXPONENT:
+        # `alpha` is -log2(e) times the caller's, so s is the sigmoid's base-2 exponent and
+        # silu = s * rcp(fma(exp2(s), -log2(e), -log2(e))): three VALU ops per score around the exp and the
+        # reciprocal, where scaling, negating for the exp, adding 1 and multiplying back take four.
+        s = qk * alpha
+        act_qk = s * fast_dividef(1.0, tl.fma(tl.math.exp2(s), -1.4426950408889634, -1.4426950408889634))
+        if MASKED or HAS_CAUSAL:
+            act_qk = tl.where(valid_mask, act_qk, 0.0)
     else:
         masked_alpha = tl.where(valid_mask, alpha, 0.0)
         qk = qk * masked_alpha
@@ -852,6 +958,16 @@ def _tlx_gfx950_cross_attn_fwd_compute(
         last_block_start_n = tl.maximum(0, (tl.cdiv(seq_len_kv, BLOCK_N) - 1) * BLOCK_N)
     if IS_SOFTMAX:
         alpha = alpha * 1.44269504
+        if SHARED_KV:
+            if LAZY_RESCALE:
+                # The lazy softmax takes the row max before scaling, so it needs a non-negative scale. Negating q
+                # negates every score exactly.
+                if alpha < 0:
+                    q = -q
+                    alpha = -alpha
+    elif SHARED_KV:
+        # The SiLU's base-2 exponent scale (`SILU_EXPONENT` in `_tlx_gfx950_cross_attn_fwd_consume_kv`).
+        alpha = alpha * -1.4426950408889634
 
     # Head- and sequence-offset the bases once; the per-block pointers below are
     # then a BLOCK_N stride off these. `tlx.async_load` takes a pointer tensor,
@@ -976,6 +1092,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 MASKED=False,
             )
         for start_n in tl.range(0, last_block_start_n, BLOCK_N):
+            tl.debug_barrier()
             slot = (start_n // BLOCK_N) % 2
             # The prefetch is unmasked, so it must never name the last block:
             # that tile can extend past `seq_len_kv` and the fetch would read
@@ -1019,8 +1136,10 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 # pyrefly: ignore [bad-argument-type]
                 MASKED=False,
                 HAS_CAUSAL=HAS_CAUSAL,
+                LAZY_RESCALE=LAZY_RESCALE,
+                RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+                SILU_EXPONENT=not IS_SOFTMAX,
             )
-            tl.debug_barrier()
 
         # Drain the unconsumed tail prefetch before reusing buffer 0, so that
         # stale copy cannot land on top of the masked tile fetched below.
@@ -1061,6 +1180,9 @@ def _tlx_gfx950_cross_attn_fwd_compute(
             # pyrefly: ignore [bad-argument-type]
             MASKED=True,
             HAS_CAUSAL=HAS_CAUSAL,
+            LAZY_RESCALE=LAZY_RESCALE,
+            RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+            SILU_EXPONENT=not IS_SOFTMAX,
         )
     else:
         # Main loop - no masking needed for non-last kv blocks
@@ -1194,11 +1316,10 @@ def _tlx_gfx950_cross_attn_fwd_inner(
         offs_qk_d = tl.arange(0, HEAD_DIM)
         q_ptrs = (Q + (qo_offset_y_split + tl.arange(0, BLOCK_M)).to(tl.int64)[:, None] * stride_qm +
                   (off_h * stride_qh + offs_qk_d)[None, :])
-        q = tl.load(
-            q_ptrs,
-            mask=(offs_m < seq_len_q)[:, None],
-            other=0.0,
-        )
+        lds_q = tlx.local_alloc((BLOCK_M, HEAD_DIM), tlx.dtype_of(Q), 1)
+        tok_q = tlx.async_load(q_ptrs, tlx.local_view(lds_q, 0), mask=(offs_m < seq_len_q)[:, None], other=0.0)
+        tlx.async_load_commit_group([tok_q])
+        q = tlx.local_load(tlx.local_view(lds_q, 0), token=tlx.async_load_wait_group(0))
         m_i, l_i = forward_softmax_common_preprocess(off_h, num_softmax_heads, BLOCK_M)
         acc = tl.zeros([BLOCK_M, BLOCK_D_V], dtype=tl.float32)
         # when seq_len_kv is 0, we can skip computation but still needs to write acc to out
@@ -1376,8 +1497,13 @@ def _fwd_smoke_configs() -> List[triton.Config]:
         "AUTOTUNE_MAX_Q_LEN",
         "AUTOTUNE_MAX_SEQ_LEN",
         "num_softmax_heads",
+        "MAY_SKIP_EMPTY_TILES",
     ],
 )
+@triton.heuristics({
+    "SKIP_EMPTY_TILES": _skips_empty_tiles,
+    "Z_PAD": lambda args: next_power_of_2(args["Z"]) if _skips_empty_tiles(args) else 1,
+})
 @triton.jit
 def _tlx_gfx950_cross_attn_fwd(
     alpha,
@@ -1424,22 +1550,37 @@ def _tlx_gfx950_cross_attn_fwd(
     # Lazily rescaled softmax on the distinct-KV double-buffered path; see `_forward_softmax_lazy`.
     LAZY_RESCALE: tl.constexpr,
     RESCALE_THRESHOLD: tl.constexpr,
+    # Whether some tile can be empty, and the regroup is on; then `_skips_empty_tiles` sets the other two: number
+    # only the nonempty tiles, the Z sequences' q offsets read as one Z_PAD-wide vector.
+    MAY_SKIP_EMPTY_TILES: tl.constexpr,
+    SKIP_EMPTY_TILES: tl.constexpr,
+    Z_PAD: tl.constexpr,
 ):
     # 1-D grid so tiles can be regrouped per XCD. The 2-D (m_tile, Z*H) launch
     # this replaces hands consecutive tiles to different XCDs, which scatters
     # workgroups that share K/V across all 8 L2s.
     tpid = tl.program_id(0)
-    num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
-    if Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
-        tpid = remap_xcd(tpid, num_tiles * Z * H, NUM_XCDS)
-    off_h = tpid % H
-    off_nz = tpid // H
-    start_m = (off_nz % num_tiles) * BLOCK_M
-    off_z = off_nz // num_tiles
+    if SKIP_EMPTY_TILES:
+        tiles, before = _q_tile_counts(seq_offsets_q, Z, BLOCK_M, Z_PAD)
+        num_programs = tl.sum(tiles, axis=0) * H
+        if tpid >= num_programs:
+            return
+        tpid = remap_xcd(tpid, num_programs, NUM_XCDS)
+        off_h = tpid % H
+        off_z, tile = _locate_q_tile(tpid // H, tiles, before, Z_PAD)
+        start_m = tile * BLOCK_M
+    else:
+        num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
+        if Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
+            tpid = remap_xcd(tpid, num_tiles * Z * H, NUM_XCDS)
+        off_h = tpid % H
+        off_nz = tpid // H
+        start_m = (off_nz % num_tiles) * BLOCK_M
+        off_z = off_nz // num_tiles
     if FWD_SORT_BY_KV:
         if Z * H < MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
             if Z <= SEQ_SORT_MAX_Z:
-                if num_tiles * Z * H >= SEQ_SORT_MIN_PROGRAMS:
+                if tl.cdiv(MAX_Q_LEN, BLOCK_M) * Z * H >= SEQ_SORT_MIN_PROGRAMS:
                     off_z = _seq_by_kv_rank(off_z, Z, seq_offsets)
     (
         off_h_kv,
@@ -1593,8 +1734,15 @@ def tlx_gfx950_cross_attn_fwd(
         M = torch.empty(0, device=q.device, dtype=torch.float32)
         return out, M
 
-    grid = lambda meta: (  # noqa E731
-        triton.cdiv(max_q_len, meta["BLOCK_M"]) * Z * H, )
+    may_skip_empty = (os.environ.get(SKIP_EMPTY_ENV, "1") == "1" and Z * H >= MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS
+                      and Z <= SKIP_EMPTY_MAX_Z and total_seq_len_q < Z * max_q_len)
+
+    def grid(meta):
+        tiles = triton.cdiv(max_q_len, meta["BLOCK_M"]) * Z
+        if _skips_empty_tiles(meta):
+            # A sequence of n q rows has at most n // BLOCK_M + 1 nonempty tiles.
+            tiles = min(tiles, total_seq_len_q // meta["BLOCK_M"] + Z)
+        return (tiles * H, )
 
     # Create M tensor for softmax heads if needed
     if num_softmax_heads > 0:
@@ -1609,47 +1757,72 @@ def tlx_gfx950_cross_attn_fwd(
         stream_k_fwd(q, k, v, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out,
                      M if num_softmax_heads > 0 else None, num_cus)
         return out, M
+    autotune_z = next_power_of_2(Z)
+    autotune_max_q_len = triton.cdiv(max_q_len, AUTOTUNE_Q_LEN_GRANULARITY) * AUTOTUNE_Q_LEN_GRANULARITY
+    autotune_max_kv_len = autotune_max_seq_len(max_seq_len)
 
-    _tlx_gfx950_cross_attn_fwd[grid](
-        alpha=alpha,
-        Z=Z,
-        H=H,
-        G=G,
-        Q=q,
-        K=k,
-        V=v,
-        Out=out,
-        stride_qm=q.stride(0),
-        stride_qh=q.stride(1),
-        stride_kn=k.stride(0),
-        stride_kh=k.stride(1),
-        stride_vn=v.stride(0),
-        stride_vh=v.stride(1),
-        stride_om=out.stride(0),
-        stride_oh=out.stride(1),
-        seq_offsets_q=seq_offsets_q,
-        seq_offsets=seq_offsets,
-        max_seq_len=max_seq_len,
-        attn_scale=attn_scale,
-        M=M,
-        stride_mm=stride_mm,
-        num_targets=num_targets,
-        MAX_Q_LEN=max_q_len,
-        AUTOTUNE_Z=next_power_of_2(Z),
-        AUTOTUNE_MAX_Q_LEN=triton.cdiv(max_q_len, AUTOTUNE_Q_LEN_GRANULARITY) * AUTOTUNE_Q_LEN_GRANULARITY,
-        AUTOTUNE_MAX_SEQ_LEN=autotune_max_seq_len(max_seq_len),
-        num_softmax_heads=num_softmax_heads,
-        HEAD_DIM=DimQ,
-        BLOCK_D_V=DimV,
-        SHARED_KV=shared_kv,
-        TRUNCATE_METHOD=truncate_method,
-        HAS_CAUSAL=causal,
-        HAS_NUM_TARGETS=num_targets is not None,
-        # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA. Training shares K/V,
-        # so it keeps the exact rescale.
-        LAZY_RESCALE=q.dtype == torch.bfloat16 and not shared_kv and not causal,
-        RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
-    )
+    def eight_wave():
+        shared_kv_fwd(q, k, seq_offsets, seq_offsets_q, alpha, attn_scale, G, out, M if num_softmax_heads > 0 else None,
+                      max_q_len)
+
+    def four_wave():
+        _tlx_gfx950_cross_attn_fwd[grid](
+            alpha=alpha,
+            Z=Z,
+            H=H,
+            G=G,
+            Q=q,
+            K=k,
+            V=v,
+            Out=out,
+            stride_qm=q.stride(0),
+            stride_qh=q.stride(1),
+            stride_kn=k.stride(0),
+            stride_kh=k.stride(1),
+            stride_vn=v.stride(0),
+            stride_vh=v.stride(1),
+            stride_om=out.stride(0),
+            stride_oh=out.stride(1),
+            seq_offsets_q=seq_offsets_q,
+            seq_offsets=seq_offsets,
+            max_seq_len=max_seq_len,
+            attn_scale=attn_scale,
+            M=M,
+            stride_mm=stride_mm,
+            num_targets=num_targets,
+            MAX_Q_LEN=max_q_len,
+            AUTOTUNE_Z=autotune_z,
+            AUTOTUNE_MAX_Q_LEN=autotune_max_q_len,
+            AUTOTUNE_MAX_SEQ_LEN=autotune_max_kv_len,
+            num_softmax_heads=num_softmax_heads,
+            HEAD_DIM=DimQ,
+            BLOCK_D_V=DimV,
+            SHARED_KV=shared_kv,
+            TRUNCATE_METHOD=truncate_method,
+            HAS_CAUSAL=causal,
+            HAS_NUM_TARGETS=num_targets is not None,
+            # BF16 only: the packed-FP32 subtract hazard (module docstring) involves the FP16 MFMA.
+            LAZY_RESCALE=q.dtype == torch.bfloat16 and not causal,
+            RESCALE_THRESHOLD=LAZY_RESCALE_THRESHOLD.value,
+            MAY_SKIP_EMPTY_TILES=may_skip_empty,
+            # Shared K/V runs three workgroups per CU, where packed fp32 ops stall behind the other waves' MFMAs: the
+            # unpacked forms are twice the instructions and still 1-3% faster on the training shapes.
+            disable_packed_fp32_ops=shared_kv,
+        )
+
+    route = ROUTE_4W
+    shared_kv_8w = os.environ.get(SHARED_KV_8W_ENV, "1")
+    if shared_kv_8w != "0" and shared_kv_supported(q, k, Z, num_softmax_heads, shared_kv, causal, truncate_method):
+        route = ROUTE_8W if shared_kv_8w == "force" else _shared_kv_route(total_seq_len_q, Z, max_q_len)
+        if route == ROUTE_TIMED:
+            # The 4-wave kernel's autotune key, so the route is timed where that kernel is tuned.
+            key = (_SPACE, autotune_z, H, autotune_max_q_len, autotune_max_kv_len, num_softmax_heads, str(q.dtype),
+                   may_skip_empty)
+            route = _timed_shared_kv_route(key, four_wave, eight_wave)
+    if route == ROUTE_8W:
+        eight_wave()
+    else:
+        four_wave()
     return out, M
 
 
