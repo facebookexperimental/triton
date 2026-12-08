@@ -58,11 +58,11 @@ _CONFIG_SPEC = {
     "SWAP_AB": False,
     "CLUSTER_DYNAMIC": False,
 }
-# 5 stages measured 1-4% faster than 6 for K >= 2048; below that 6 stages win by up to 3%.
+# Packed E2M1 leaves room for 8 stages; 8 measured fastest for K >= 2048 and 7 below that.
 _CONFIG_2CTA_SPEC = dict(
     _CONFIG_SPEC,
-    NUM_DATA_BUFFERS=5,
-    NUM_SCALE_BUFFERS=5,
+    NUM_DATA_BUFFERS=8,
+    NUM_SCALE_BUFFERS=8,
     NUM_CTAS=2,
 )
 # Tiles over K >= 8192 run long enough that claiming each one from a global counter (dynamic)
@@ -70,28 +70,39 @@ _CONFIG_2CTA_SPEC = dict(
 _CONFIG_2CTA_LONG_K_SPEC = dict(_CONFIG_2CTA_SPEC, CLUSTER_DYNAMIC=True)
 _CONFIG_2CTA_SHORT_K_SPEC = dict(
     _CONFIG_2CTA_SPEC,
-    NUM_DATA_BUFFERS=6,
-    NUM_SCALE_BUFFERS=6,
+    NUM_DATA_BUFFERS=7,
+    NUM_SCALE_BUFFERS=7,
 )
 # Groups under 256 rows: weights as MMA operand A in a 256 x 128 2-CTA tile
-# (128 weight rows per CTA, 128 tokens), with two separate accumulators.
+# (128 weight rows per CTA, 128 tokens), with two separate accumulators and 12 stages.
 _CONFIG_2CTA_SWAP_SPEC = dict(
     _CONFIG_2CTA_SPEC,
     BLOCK_SIZE_N=128,
-    NUM_DATA_BUFFERS=8,
-    NUM_SCALE_BUFFERS=8,
+    NUM_DATA_BUFFERS=12,
+    NUM_SCALE_BUFFERS=12,
     NUM_TMEM_BUFFERS=2,
     EPILOGUE_SUBTILE=4,
     OVERLAP_ACC=False,
     SWAP_AB=True,
 )
+# Other SM10x devices read the E2M1 operand padded, one byte per value, so fewer stages fit there.
+_PADDED_CONFIGS = {
+    id(spec): dict(spec, NUM_DATA_BUFFERS=stages, NUM_SCALE_BUFFERS=stages)
+    for spec, stages in ((_CONFIG_2CTA_SPEC, 5), (_CONFIG_2CTA_LONG_K_SPEC, 5), (_CONFIG_2CTA_SHORT_K_SPEC, 6),
+                         (_CONFIG_2CTA_SWAP_SPEC, 8))
+}
 
 
 def _cdiv(value: int, divisor: int) -> int:
     return (value + divisor - 1) // divisor
 
 
-def _select_config(*, gm: int, g: int, n: int, k: int, launch_sms: int) -> dict:
+def _device_config(spec: dict, packed_fp4: bool) -> dict:
+    """``spec`` with the stage count that fits when E2M1 is packed (Rubin) or padded."""
+    return spec if packed_fp4 else _PADDED_CONFIGS.get(id(spec), spec)
+
+
+def _select_config(*, gm: int, g: int, n: int, k: int, launch_sms: int, packed_fp4: bool) -> dict:
     """2-CTA wins on Rubin at every N and K measured (down to 2304 and 1408). A
     2-CTA tile covers 256 rows of one group, so groups under 256 rows swap A and B
     and spread the 256 rows over weights instead."""
@@ -109,14 +120,16 @@ def _select_config(*, gm: int, g: int, n: int, k: int, launch_sms: int) -> dict:
         else:
             config = _CONFIG_2CTA_SHORT_K_SPEC
         min_logical_tiles = _cdiv(gm, 2 * config["BLOCK_SIZE_M"]) * _cdiv(n, config["BLOCK_SIZE_N"])
-    return config if min_logical_tiles >= num_clusters else _CONFIG_SPEC
+    return _device_config(config, packed_fp4) if min_logical_tiles >= num_clusters else _CONFIG_SPEC
 
 
-# Mixed-precision tcgen05 MMAs read E2M1 from SMEM in the padded layout, one
-# byte per value, so B occupies as much SMEM as an FP8 operand.
-def _estimate_operand_smem_bytes(config: dict[str, int]) -> int:
-    return (config["NUM_DATA_BUFFERS"] * (config["BLOCK_SIZE_M"] + config["BLOCK_SIZE_N"] // config["NUM_CTAS"]) *
-            config["BLOCK_SIZE_K"] * _FP8_BYTES)
+# Rubin's mixed-precision tcgen05 MMA reads the K-major E2M1 operand packed, two values per byte;
+# other SM10x devices read it padded to one byte per value.
+def _estimate_operand_smem_bytes(config: dict[str, int], packed_fp4: bool) -> int:
+    rows_a, rows_b = config["BLOCK_SIZE_M"], config["BLOCK_SIZE_N"] // config["NUM_CTAS"]
+    fp4_rows, fp8_rows = (rows_a, rows_b) if config["SWAP_AB"] else (rows_b, rows_a)
+    fp4_bytes = fp4_rows // 2 if packed_fp4 else fp4_rows
+    return config["NUM_DATA_BUFFERS"] * config["BLOCK_SIZE_K"] * (fp8_rows * _FP8_BYTES + fp4_bytes)
 
 
 def _estimate_scale_smem_bytes(config: dict[str, int]) -> int:
@@ -143,8 +156,8 @@ def _estimate_barrier_smem_bytes(config: dict[str, int]) -> int:
     return barrier_count * _MBARRIER_BYTES
 
 
-def _estimate_smem_bytes(config: dict[str, int]) -> int:
-    return (_estimate_operand_smem_bytes(config) + _estimate_scale_smem_bytes(config) +
+def _estimate_smem_bytes(config: dict[str, int], packed_fp4: bool) -> int:
+    return (_estimate_operand_smem_bytes(config, packed_fp4) + _estimate_scale_smem_bytes(config) +
             _estimate_epilogue_smem_bytes(config) + _estimate_tile_id_smem_bytes(config) +
             _estimate_barrier_smem_bytes(config))
 
@@ -164,7 +177,7 @@ def _estimate_tmem_columns(config: dict[str, int]) -> int:
     return config["BLOCK_SIZE_N"] * config["NUM_TMEM_BUFFERS"]
 
 
-def _config_error(config: dict[str, int]) -> str | None:
+def _config_error(config: dict[str, int], packed_fp4: bool) -> str | None:
     if config.get("SWAP_AB"):
         expected = {
             "BLOCK_SIZE_M": 128,
@@ -190,13 +203,11 @@ def _config_error(config: dict[str, int]) -> str | None:
     num_ctas = config.get("NUM_CTAS")
     if num_ctas not in (1, 2):
         return "NUM_CTAS must be 1 or 2"
-    stages = (4, ) if num_ctas == 1 else (8, ) if config.get("SWAP_AB") else (5, 6)
     if config.get("BLOCK_SIZE_K") != 128:
         return "BLOCK_SIZE_K must be 128"
-    if config.get("NUM_DATA_BUFFERS") not in stages or config.get("NUM_SCALE_BUFFERS") != config.get(
-            "NUM_DATA_BUFFERS"):
-        return f"NUM_DATA_BUFFERS and NUM_SCALE_BUFFERS must both be one of {stages}"
-    if _estimate_smem_bytes(config) + _SMEM_SAFETY_MARGIN_BYTES > _SM100_SMEM_BYTES:
+    if config.get("NUM_DATA_BUFFERS", 0) < 2 or config.get("NUM_SCALE_BUFFERS") != config.get("NUM_DATA_BUFFERS"):
+        return "NUM_DATA_BUFFERS and NUM_SCALE_BUFFERS must be equal and at least 2"
+    if _estimate_smem_bytes(config, packed_fp4) + _SMEM_SAFETY_MARGIN_BYTES > _SM100_SMEM_BYTES:
         return "configuration exceeds the SM100 shared-memory budget"
     if _estimate_tmem_columns(config) > _SM100_TMEM_COLUMNS:
         return "configuration exceeds the SM100 tensor-memory budget"
@@ -210,8 +221,10 @@ for _CONFIG_NAME, _CANDIDATE_CONFIG in (
     ("2cta_long_k", _CONFIG_2CTA_LONG_K_SPEC),
     ("2cta_swap", _CONFIG_2CTA_SWAP_SPEC),
 ):
-    if _CONFIG_ERROR := _config_error(_CANDIDATE_CONFIG):
-        raise RuntimeError(f"invalid SM107 A8W4 grouped GEMM {_CONFIG_NAME} config: {_CONFIG_ERROR}")
+    for _PACKED_FP4 in (True, False):
+        if _CONFIG_ERROR := _config_error(_device_config(_CANDIDATE_CONFIG, _PACKED_FP4), _PACKED_FP4):
+            raise RuntimeError(f"invalid SM107 A8W4 grouped GEMM {_CONFIG_NAME} config "
+                               f"(packed_fp4={_PACKED_FP4}): {_CONFIG_ERROR}")
 
 
 @triton.jit
@@ -1348,7 +1361,9 @@ def grouped_gemm_a8w4(
         if launch_sms <= 0:
             raise ValueError("num_sms must be positive")
 
-        config = _select_config(gm=gm, g=g, n=n, k=k, launch_sms=launch_sms)
+        # The MMA lowering packs E2M1 only on Rubin.
+        packed_fp4 = torch.cuda.get_device_capability(device) == (10, 7)
+        config = _select_config(gm=gm, g=g, n=n, k=k, launch_sms=launch_sms, packed_fp4=packed_fp4)
         num_ctas = config["NUM_CTAS"]
         locality = locality and num_ctas == 2 and g >= 2
         if locality:

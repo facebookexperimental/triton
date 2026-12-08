@@ -90,8 +90,9 @@ def test_grouped_gemm_a8w4_matches_dequantized_reference(split_sizes, n, k, num_
         "1cta": sm107._CONFIG_SPEC, "2cta": sm107._CONFIG_2CTA_SPEC, "2cta_short_k": sm107._CONFIG_2CTA_SHORT_K_SPEC,
         "2cta_long_k": sm107._CONFIG_2CTA_LONG_K_SPEC, "swap": sm107._CONFIG_2CTA_SWAP_SPEC
     }
-    assert sm107._select_config(gm=sum(split_sizes), g=len(split_sizes), n=n, k=k,
-                                launch_sms=launch_sms) is expected[config]
+    packed_fp4 = is_rubin()
+    assert sm107._select_config(gm=sum(split_sizes), g=len(split_sizes), n=n, k=k, launch_sms=launch_sms,
+                                packed_fp4=packed_fp4) is sm107._device_config(expected[config], packed_fp4)
     _assert_correct(sm107.grouped_gemm_a8w4(*inputs, num_sms=num_sms), reference)
 
 
