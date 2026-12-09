@@ -3429,7 +3429,10 @@ void PartitionSchedulingMeta::runOnOperation() {
             << " partitions, default partition " << defaultNumWarps
             << " warps), above the limit of " << kMaxWarps
             << "; the kernel is compiled without warp specialization";
+        bool multipleLoops = hasMultipleWarpSpecializedLoops(funcOp);
         removeWarpSpecMetadata(funcOp);
+        if (multipleLoops)
+          dropWarpSpecLoopSchedule(funcOp);
         return;
       }
 

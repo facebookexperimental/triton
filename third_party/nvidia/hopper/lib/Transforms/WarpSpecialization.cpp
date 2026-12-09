@@ -130,7 +130,14 @@ public:
   // single reject epilogue shared by the early-exit paths in runOnFuncOp; use
   // it as `return bailOut(funcOp);`. The canonical WS-metadata set lives in the
   // shared `removeWarpSpecMetadata` (CodePartitionUtility.h).
-  void bailOut(triton::FuncOp funcOp) { removeWarpSpecMetadata(funcOp); }
+  // `dropSchedule` also drops the loop schedule (see
+  // dropWarpSpecLoopSchedule); use it for functions with several
+  // warp-specialized loops.
+  void bailOut(triton::FuncOp funcOp, bool dropSchedule = false) {
+    removeWarpSpecMetadata(funcOp);
+    if (dropSchedule)
+      dropWarpSpecLoopSchedule(funcOp);
+  }
 
   // Dump the whole module to llvm::dbgs() after a pipeline step, gated on the
   // `dump-intermediate-steps` pass option. Collapses the identical dump blocks
@@ -147,6 +154,31 @@ public:
   void runOnFuncOp(triton::FuncOp funcOp) {
     if (!triton::isMetaWarpSpecializedFunc(funcOp))
       return;
+
+    // Partitioning, memory planning and specialization handle warp-specialized
+    // loops in one block of the function body. A function with such loops in
+    // several blocks (e.g. one per runtime tile shape, with an early return
+    // after the first, which the frontend lowers to cf.cond_br) is compiled
+    // without warp specialization. An early return elsewhere is fine.
+    {
+      DenseSet<Block *> wsBlocks;
+      funcOp->walk([&](Operation *op) {
+        if (!isa<scf::ForOp, scf::WhileOp>(op) ||
+            !op->hasAttr(mlir::triton::kWarpSpecializeAttrName))
+          return;
+        Operation *top = op;
+        while (top->getParentOp() != funcOp.getOperation())
+          top = top->getParentOp();
+        wsBlocks.insert(top->getBlock());
+      });
+      if (wsBlocks.size() > 1) {
+        funcOp.emitWarning("meta autoWS does not support warp-specialized "
+                           "loops in more than one block of a function (e.g. "
+                           "separated by an early return); compiling without "
+                           "warp specialization");
+        return bailOut(funcOp, /*dropSchedule=*/true);
+      }
+    }
 
     int numWarps = mlir::triton::gpu::lookupNumWarps(funcOp);
     if (numWarps < 4) {
@@ -263,7 +295,7 @@ public:
     if (hasUnsupportedElse) {
       LDBG("Warp specialization only supports else blocks contained in one "
            "task. Skipping.");
-      return bailOut(funcOp);
+      return bailOut(funcOp, /*dropSchedule=*/true);
     }
 
     if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {
