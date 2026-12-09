@@ -1604,6 +1604,10 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   // Phase 2: Create partition layout using tuning knobs
   //===--------------------------------------------------------------------===//
   PartitionSet schedule;
+  // Earlier warp-specialized loops in this function have already annotated
+  // their ops; keep partition swaps for this loop away from them.
+  schedule.recordForeignAnnotations(
+      mainLoop->getParentOfType<triton::FuncOp>());
   PartitionLayout layout = createPartitionLayout(
       schedule, categorizer, localSchedOpts, useHopperDpSchedule);
 

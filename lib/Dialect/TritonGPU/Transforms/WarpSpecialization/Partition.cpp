@@ -352,10 +352,26 @@ void PartitionSet::swapPartitions(unsigned idxA, unsigned idxB,
   };
 
   // Walk the containing function to update annotations both inside and
-  // outside the loop (post-loop ops also carry partition annotations).
+  // outside the loop (post-loop ops also carry partition annotations). Skip
+  // annotations that another loop's schedule wrote and this schedule has not
+  // changed: the partition indices of each schedule are independent, so
+  // relabeling them would move that loop's ops into the wrong partitions.
   loop->getParentOfType<FuncOp>().walk([&](Operation *op) {
-    if (auto attr = op->getAttrOfType<DenseI32ArrayAttr>(kPartitionAttrName))
-      op->setAttr(kPartitionAttrName, remapIds(attr));
+    auto attr = op->getAttrOfType<DenseI32ArrayAttr>(kPartitionAttrName);
+    if (!attr)
+      return;
+    auto it = foreignAnnotations.find(op);
+    if (it != foreignAnnotations.end() && it->second == attr)
+      return;
+    op->setAttr(kPartitionAttrName, remapIds(attr));
+  });
+}
+
+void PartitionSet::recordForeignAnnotations(Operation *root) {
+  foreignAnnotations.clear();
+  root->walk([&](Operation *op) {
+    if (Attribute attr = op->getAttr(kPartitionAttrName))
+      foreignAnnotations[op] = attr;
   });
 }
 
