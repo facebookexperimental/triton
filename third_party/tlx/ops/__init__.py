@@ -216,6 +216,12 @@ def mm(a, b, *, out=None, space=None, b_static=False):
 
     This op is currently forward-only.
 
+    gfx1250 supports BF16 row-major A and column-major B with canonical
+    strides, positive M/N and K divisible by 256. The persistent TDM path
+    handles M/N tails and contiguous ``out=`` tensors. It provides only
+    ``space="heuristic"``; schedule selection includes the measured FLUX.2
+    projections. Output and pointer metadata preparation are graph capturable.
+
     `space=None` uses the implementation's default: "full" on sm90 and sm100,
     "curated" on sm80 (its cost model's four best configs, measured on the first
     call per shape), otherwise a single analytically chosen config so the first
