@@ -97,7 +97,6 @@ constexpr static char kPlannedPendingCount[] = "planned_pending_count";
 // set by the MMA collector reuse pass on single-instruction MMAs.
 constexpr static char kCollectorAAttrName[] = "ttng.collector_a";
 constexpr static char kCollectorBAttrName[] = "ttng.collector_b";
-constexpr static char kTMemNoSinkAttrName[] = "ttng.tmem_no_sink";
 // Set by autoWS code partitioning on a nvws.consumer_release whose partition
 // read the buffer through the generic proxy. Token lowering keeps it on the
 // resulting arrive only when another partition refills the buffer with TMA,

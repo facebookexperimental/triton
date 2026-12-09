@@ -75,7 +75,7 @@ def test_grouped_gemm_gfx1250_multicast_cluster():
 
     group_a, group_b = _make_groups([2048, 2048], 1024, 256)
     *args, cfg, outputs = _make_grouped_gemm_args(group_a, group_b, config={"NUM_SM": 16})
-    assert cfg["CLUSTER_SIZE"] == 16 and not cfg["ALLOW_MN_TAILS"]
+    assert cfg["CLUSTER_SIZE"] == 4 and not cfg["ALLOW_MN_TAILS"]
     _perf_fn(*args, cfg)
     _check(outputs, group_a, group_b)
 

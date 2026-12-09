@@ -583,14 +583,12 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
           return triton::amdgpu::BufferLoadOp::create(
               rewriter, op->getLoc(), op.getType(), basePtr, tensorOffset,
               blockStride, op.getCachePolicyAttr(), maybeMask, maybeOther,
-              contig, /*soffset=*/Value(),
-              /*scope=*/triton::MemSyncScopeAttr());
+              contig);
         } else {
           return triton::amdgpu::BufferLoadToLocalOp::create(
               rewriter, op->getLoc(), op.getType(), op.getResult(), basePtr,
               tensorOffset, maybeMask, maybeOther, blockStride,
-              op.getCachePolicyAttr(), op.getContiguity(),
-              /*soffset=*/Value(), /*scope=*/triton::MemSyncScopeAttr());
+              op.getCachePolicyAttr(), op.getContiguity());
         }
       }();
 
@@ -654,8 +652,7 @@ struct ConvertTritonStoreToBufferStore
 
       rewriter.replaceOpWithNewOp<triton::amdgpu::BufferStoreOp>(
           op, op.getValue(), basePtr, tensorOffset, blockStride,
-          op.getCachePolicyAttr(), maybeMask, contig, /*soffset=*/Value(),
-          /*scope=*/triton::MemSyncScopeAttr());
+          op.getCachePolicyAttr(), maybeMask, contig);
       return success();
     }
     LDBG("Failed to convert: " << op);

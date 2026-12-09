@@ -70,22 +70,6 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
-module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:103", "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-LABEL: @unused_unresolved_tmem_alias
-  tt.func @unused_unresolved_tmem_alias() {
-    // CHECK: ttng.tmem_alloc
-    // CHECK-NOT: tlx.local_alias
-    // CHECK-NOT: tlx.dummy_tmem_layout
-    // CHECK: tt.return
-    %alloc = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
-    %pad = tlx.local_alias %alloc : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<6x128x32xi8, #tlx.dummy_tmem_layout, #ttng.tensor_memory, mutable>
-    tt.return
-  }
-}
-
-// -----
-
 // Explicit storage aliases may map a larger padded allocation through a
 // smaller, differently padded multi-stage view. This models the V -> dS
 // lifetime overlay used by the gfx950 Flash Attention backward bridge.

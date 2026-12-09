@@ -2781,8 +2781,7 @@ bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
   if (result.failed())
     return false;
 
-  SmallVector<std::pair<Operation *, Attribute>> extOrBroadcastOps;
-  int64_t newCvtCost = 0;
+  Operation *extOrBroadcastOp = nullptr;
   unsigned sliceSize = slice.size();
   for (unsigned i = 0; i < sliceSize; i++) {
     Value v = slice[i];
@@ -2800,34 +2799,45 @@ bool LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
                                            slice, layout, existingRemats)))
       continue;
 
-    extOrBroadcastOps.emplace_back(op, srcEncoding);
-    newCvtCost += getConvertCost(op->getOperand(0), srcEncoding);
+    // Only apply it if there is a single ext op otherwise we would have to
+    // duplicate the convert.
+    if (extOrBroadcastOp != nullptr)
+      return false;
+    extOrBroadcastOp = op;
   }
 
-  if (extOrBroadcastOps.empty())
+  if (extOrBroadcastOp == nullptr)
+    return false;
+  Attribute dstEncoding = layout[extOrBroadcastOp->getResult(0)];
+  Attribute srcEncoding = inferSrcEncoding(extOrBroadcastOp, dstEncoding);
+  if (!srcEncoding)
     return false;
   // Eliminating an over-budget convert-layout scratch allocation takes
   // priority over the upstream perf-cost heuristic (#9194).
   if (!forceHoist) {
+    int64_t newCvtCost =
+        getConvertCost(extOrBroadcastOp->getOperand(0), srcEncoding);
     if (!isRematBeneficial(convertOp, slice, layout, newCvtCost,
-                           /*disableRematSplitting=*/disableRematSplitting))
+                           disableRematSplitting))
       return false;
   }
+  // Move the convert before the ext op and rewrite the slice.
+  OpBuilder builder(extOrBroadcastOp);
+  auto tensorType =
+      cast<RankedTensorType>(extOrBroadcastOp->getOperand(0).getType());
+  auto newType = tensorType.cloneWithEncoding(srcEncoding);
+  auto newConvertOp = ConvertLayoutOp::create(
+      builder, convertOp.getLoc(), newType, extOrBroadcastOp->getOperand(0));
+  Operation *newExtOrBroadcast = builder.clone(*extOrBroadcastOp);
+  newExtOrBroadcast->setOperand(0, newConvertOp.getResult());
+  auto oldExtOrBroadcastType =
+      cast<RankedTensorType>(extOrBroadcastOp->getResult(0).getType());
+  Type newExtOrBroadcastType =
+      oldExtOrBroadcastType.cloneWithEncoding(dstEncoding);
+  newExtOrBroadcast->getResult(0).setType(newExtOrBroadcastType);
   IRMapping mapping;
-  for (auto [op, srcEncoding] : extOrBroadcastOps) {
-    OpBuilder builder(op);
-    auto tensorType = cast<RankedTensorType>(op->getOperand(0).getType());
-    auto newType = tensorType.cloneWithEncoding(srcEncoding);
-    auto newConvertOp = ConvertLayoutOp::create(builder, convertOp.getLoc(),
-                                                newType, op->getOperand(0));
-    Operation *newOp = builder.clone(*op);
-    newOp->setOperand(0, newConvertOp.getResult());
-    auto oldType = cast<RankedTensorType>(op->getResult(0).getType());
-    newOp->getResult(0).setType(
-        oldType.cloneWithEncoding(layout[op->getResult(0)]));
-    mapping.map(op->getResult(0), newOp->getResult(0));
-    slice.remove(op->getResult(0));
-  }
+  mapping.map(extOrBroadcastOp->getResult(0), newExtOrBroadcast->getResult(0));
+  slice.remove(extOrBroadcastOp->getResult(0));
   // 3. Rewrite the slice.
   rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
   return true;
@@ -3102,7 +3112,6 @@ public:
     cleanupConvertOps();
 
     bool changed = false;
-    int numIterations = 0;
     do {
       changed = false;
       // 2. For remaining convert ops, try to rematerialize the slice of
@@ -3115,7 +3124,7 @@ public:
 
       // Cleanup dummy converts created during backward remat.
       cleanupConvertOps();
-    } while (changed && ++numIterations < 20);
+    } while (changed);
 
     // 3. For remaining converts, try to hoist them above cast generating
     // larger size types in order to reduce the cost of the convert op.

@@ -934,14 +934,8 @@ def async_dot_scaled(
     is_A_fp4 = A_format == "e2m1"
     is_B_fp4 = B_format == "e2m1"
     is_mixed_precision = A_format != B_format
-    # A mixed-precision (kind::mxf8f6f4) MMA reads an fp4 operand padded to one byte per value on Blackwell.
-    # Rubin reads a K-major fp4 operand packed and then issues MMA_K = 64 instead of 32; it still needs the
-    # padded layout for an MN-major operand, BLOCK_M = 64 or BLOCK_K = 32 (as AccelerateMatmul for tt.dot_scaled).
-    logical_k = K * 2 if is_A_fp4 else K
-    rubin_packed_fp4 = cuda_compute_capability == 107 and M == 128 and logical_k >= 64
     if A.type.storage == tlx.storage_kind.smem:
-        A_k_major = getattr(A.type.layout, "order", (None, ))[0] == 1
-        A_fp4Padded = is_A_fp4 and is_mixed_precision and not (rubin_packed_fp4 and A_k_major)
+        A_fp4Padded = is_A_fp4 and is_mixed_precision
         A_handle = require_nv_mma_shared_layout(A, True, _semantic.builder, fp4Padded=A_fp4Padded, fp6Padded=A_format
                                                 in ("e2m3", "e3m2"))
     else:
@@ -949,8 +943,7 @@ def async_dot_scaled(
         A_handle = require_tmem_layout(A, 1, a_cta_mode, _semantic.builder)
 
     # Require layout for B (always SMEM)
-    B_k_major = getattr(B.type.layout, "order", (None, ))[0] == 0
-    B_fp4Padded = is_B_fp4 and is_mixed_precision and not (rubin_packed_fp4 and B_k_major)
+    B_fp4Padded = is_B_fp4 and is_mixed_precision
     B_handle = require_nv_mma_shared_layout(B, True, _semantic.builder, fp4Padded=B_fp4Padded, fp6Padded=B_format
                                             in ("e2m3", "e3m2"))
 

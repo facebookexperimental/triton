@@ -7,7 +7,7 @@ run starts. Subprocesses use the current Python interpreter and inherit its
 environment.
 
 The standard sweep uses the within-group hybrid with cross-tile prefetch enabled
-and chunked XCD remapping with sixteen-workgroup input multicast. With
+and chunked XCD remapping with four-workgroup input multicast. With
 --cluster-size 1, --no-cross-tile-prefetch selects alias-C and --auto-config
 selects the kernel's general cost model instead.
 """
@@ -238,8 +238,8 @@ def main() -> int:
                         help="persistent program remapping (default: chunked)")
     parser.add_argument("--num-xcds", type=int, default=8)
     parser.add_argument("--xcd-chunk", type=int, default=2)
-    parser.add_argument("--cluster-size", type=int, choices=(1, 2, 4, 16), default=16,
-                        help="workgroups per multicast cluster (default: 16); use 1 to disable clustering")
+    parser.add_argument("--cluster-size", type=int, choices=(1, 2, 4), default=4,
+                        help="workgroups per multicast cluster (default: 4); use 1 to disable clustering")
     parser.add_argument("--cluster-multicast", action=argparse.BooleanOptionalAction, default=True,
                         help="share inputs within a cluster; disable for a synchronization-only control")
     parser.add_argument("--benchmark-mode", choices=("eager", "graph"), default="eager")

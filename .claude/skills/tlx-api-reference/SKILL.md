@@ -151,7 +151,7 @@ Used for PingPong scheduling to prevent tensor core contention between consumer 
 | `tlx.remote_shmem_store(val, buf)` | Store to remote CTA's shared memory | Both |
 | `tlx.async_remote_shmem_store(val, buf)` | Async store to remote CTA's shared memory | Both |
 | `tlx.tmem_copy(src, dst)` | Copy between TMEM buffers | Blackwell |
-| `tlx.fence("async_shared")` | Proxy fence between generic (`local_load`/`local_store`) and async (TMA, `async_dot`) shared-memory accesses. Required by hand for a cross-task refill, and for every handoff when the kernel is launched with `disable_nv_fence_insertion=True`; see the `proxy-fence-insertion` skill. `tlx.fence_async_shared()` is a deprecated alias. | Both |
+| `tlx.fence_async_shared()` | Memory fence for async shared memory operations | Both |
 
 **Storage kinds:** `tlx.storage_kind.smem`, `tlx.storage_kind.tmem` (Blackwell), `tlx.storage_kind.smemCluster`
 

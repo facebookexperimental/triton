@@ -1,21 +1,17 @@
-"""Rubin (SM107) TLX tests: PTX checks that launch nothing, plus runtime checks that need an SM107 GPU."""
-import ctypes
+"""Rubin (SM107) TLX compile-only tests: PTX is checked, nothing is launched."""
 import re
 
 import pytest
-import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 from triton._C.libtriton import ir
-from triton._internal_testing import is_rubin
 from triton.backends.compiler import GPUTarget
-from triton.backends.nvidia.compiler import get_ptxas, ptx_get_version
 from triton.compiler import ASTSource
 from triton.compiler.compiler import make_backend
 
 
-def _compile_to_ptx(kernel, signature, constexprs, capability, ptx_version=None):
+def _compile_to_ptx(kernel, signature, constexprs, capability):
     # Stop at PTX: Rubin-only PTX needs a PTX 9.4 assembler for sm_107a.
     target = GPUTarget("cuda", capability, 32)
     src = ASTSource(
@@ -26,7 +22,7 @@ def _compile_to_ptx(kernel, signature, constexprs, capability, ptx_version=None)
                for i in range(len(signature))},
     )
     backend = make_backend(target)
-    options = backend.parse_options({"num_warps": 4, "ptx_version": ptx_version, **src.parse_options()})
+    options = backend.parse_options({"num_warps": 4, **src.parse_options()})
     context = ir.context()
     ir.load_dialects(context)
     backend.load_dialects(context)
@@ -101,42 +97,3 @@ def test_shared_b_dots_skip_b_collector_before_sm107(capability):
     ptx = _compile_shared_b_dots(capability)
     assert ".collector::b" not in ptx
     assert _collectors(ptx) == [("", "")] * 4
-
-
-@triton.jit
-def _locality_domain_id_kernel(out_ptr):
-    tl.store(out_ptr + tl.program_id(0), tlx.locality_domain_id())
-
-
-@pytest.mark.parametrize("capability", [100, 103, 107])
-def test_locality_domain_id_reads_special_register(capability):
-    ptx = _compile_to_ptx(_locality_domain_id_kernel, {"out_ptr": "*i32"}, {}, capability, ptx_version=95)
-    assert len(re.findall(r"mov\.u32\s+%r\d+, %locality_domain_id;", ptx)) == 1
-
-
-@pytest.mark.parametrize("capability,ptx_version,message", [
-    (90, 95, "requires an NVIDIA SM100\\+ target"),
-    (107, 94, "requires PTX ISA 9.5"),
-])
-def test_locality_domain_id_rejects_unsupported_target(capability, ptx_version, message):
-    with pytest.raises(triton.CompilationError, match=message):
-        _compile_to_ptx(_locality_domain_id_kernel, {"out_ptr": "*i32"}, {}, capability, ptx_version=ptx_version)
-
-
-def _num_locality_domains(device):
-    # Ask the driver: torch.cuda.green_contexts reports 1 when cuda.bindings predates 13.4.
-    cuda = ctypes.CDLL("libcuda.so.1")
-    dev, count = ctypes.c_int(), ctypes.c_int()
-    assert cuda.cuDeviceGet(ctypes.byref(dev), torch.device(device).index or 0) == 0
-    assert cuda.cuDeviceGetAttribute(ctypes.byref(count), 149, dev) == 0  # CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT
-    return count.value
-
-
-@pytest.mark.skipif(not is_rubin(), reason="Need Rubin")
-@pytest.mark.skipif(is_rubin() and ptx_get_version(get_ptxas(107).version) < 95, reason="Need a PTX 9.5 ptxas")
-def test_locality_domain_id_executes_on_sm107(device):
-    # Enough CTAs that every SM, and so every locality domain, runs at least one.
-    num_ctas = 8 * torch.cuda.get_device_properties(device).multi_processor_count
-    out = torch.full((num_ctas, ), -1, dtype=torch.int32, device=device)
-    _locality_domain_id_kernel[(num_ctas, )](out)
-    assert set(out.tolist()) == set(range(_num_locality_domains(device)))

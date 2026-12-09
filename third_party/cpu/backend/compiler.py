@@ -33,7 +33,7 @@ class CPUOptions:
     num_warps: int = 0
     num_stages: int = 0
     num_ctas: int = 0
-    multicast: bool = False
+    warp_size: int = 1
     # Max number of threads to be used for a kernel call.
     # Zero value is used to utilize all available CPU cores.
     num_cpu_threads: int = 0
@@ -69,7 +69,7 @@ class CPUOptions:
     # GPU-only knobs do not affect the generated x86 code. num_cpu_threads is
     # launch metadata, so it must remain in the key until launch options are
     # stored separately from cached compiler metadata.
-    _RUNTIME_ONLY_FIELDS = frozenset({"num_warps", "num_stages", "num_ctas", "multicast"})
+    _RUNTIME_ONLY_FIELDS = frozenset({"num_warps", "num_stages", "num_ctas", "warp_size"})
 
     def hash(self):
         hash_dict = {k: v for k, v in self.__dict__.items() if k not in self._RUNTIME_ONLY_FIELDS}
@@ -143,7 +143,6 @@ class CPUBackend(BaseBackend):
 
     def parse_options(self, opts) -> Any:
         args = {k: opts[k] for k in CPUOptions.__dataclass_fields__.keys() if k in opts}
-        args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args.get("enable_fp_fusion"))
         if "enable_fast_math" not in args:
             args["enable_fast_math"] = os.getenv("TRITON_CPU_FAST_MATH", "1") != "0"
         if "supported_fp8_dtypes" not in args:
@@ -237,11 +236,8 @@ class CPUBackend(BaseBackend):
         if 'avx512f' in self.cpu_features:
             cpu.passes.ttcpuir.add_convert_dot_to_fma(pm)
         cpu.passes.ttcpuir.add_convert_dot_generic(pm)
-        if self.cpu_arch in ("aarch64", "arm64") and {"neon", "bf16"} <= self.cpu_features:
-            # Normalize eligible contracts to MMT and lower them to BFMMLA.
-            cpu.passes.ttcpuir.add_convert_vector_contract_to_arm_neon_bfmmla(pm)
         promote_bf16_to_fp32 = self.cpu_arch == "x86_64" and "avx512bf16" not in self.cpu_features
-        # Always legalize mixed-precision matmuls left by specialized passes.
+        # We don't have any lowering for mixed precision matmuls, so always use casts for now
         convert_mixed_precision_matmul = True
         # We don't have math lib functions for FP8, FP16, BF16. Promote such operations to FP32.
         promote_lib_math_to_fp32 = True
@@ -250,6 +246,8 @@ class CPUBackend(BaseBackend):
         decompose_bf16_conv = self.cpu_arch == "x86_64" and "avx512bf16" not in self.cpu_features and "avxneconvert" not in self.cpu_features
         decompose_fp8_conv = True
         cpu.passes.ttcpuir.add_decompose_fp_conversions(pm, decompose_bf16_conv, decompose_fp8_conv)
+        if os.getenv("TRITON_CPU_UNROLL_AND_REORDER_ELEMENTWISE_OPS", "0") == "1":
+            cpu.passes.ttcpuir.add_unroll_and_reorder_elementwise_ops(pm, ",".join(self.cpu_features))
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         passes.common.add_canonicalizer(pm)
@@ -261,7 +259,7 @@ class CPUBackend(BaseBackend):
         num_warp_groups = src.get_int_attr("triton_gpu.num-warp-groups-per-cta")
         if num_warp_groups is not None:
             metadata["num_warps"] *= num_warp_groups
-        metadata["warp_size"] = self.target.warp_size
+        metadata["threads_per_warp"] = 1
         mod = src
         # TritonCPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
@@ -270,8 +268,6 @@ class CPUBackend(BaseBackend):
             cpu.passes.ttcpuir.add_ukernels_to_onednn_llvmir(pm)
         if options.get_ukernels() == Ukernels.XSMM:
             cpu.passes.ttcpuir.add_ukernels_to_xsmm_llvmir(pm)
-        if {"sve", "sve2"} & self.cpu_features:
-            cpu.passes.ttcpuir.add_lower_sve(pm)
         cpu.passes.ttcpuir.add_lower_vector_multi_dim(pm)
         cpu.passes.ttcpuir.add_expand_strided_metadata(pm)
         cpu.passes.ttcpuir.add_vector_to_scf(pm, True, 1, False)
@@ -285,13 +281,11 @@ class CPUBackend(BaseBackend):
         cpu.passes.ttcpuir.add_debug_ops_to_llvmir(pm)
 
         vec_lib_requirements = {
-            VecLib.libsleef: {"neon", "sve", "sve2", "sse", "avx"},
+            VecLib.libsleef: {"neon", "sse", "avx"},
             VecLib.libmvec: {"avx512f"},
         }
         if (vec_lib := options.get_vec_lib()) and vec_lib_requirements[vec_lib] & self.cpu_features:
             cpu.passes.ttcpuir.add_math_to_vec_lib(pm, vec_lib, self.cpu_features)
-            # Scalable SLEEF calls introduce loops after the earlier SCF lowering.
-            passes.convert.add_scf_to_cf(pm)
 
         cpu.passes.ttcpuir.add_math_to_llvmir(pm)
         cpu.passes.ttcpuir.add_math_to_libm(pm)
@@ -299,7 +293,7 @@ class CPUBackend(BaseBackend):
         cpu.passes.ttcpuir.add_memref_to_llvmir(pm)
         passes.convert.add_reconcile_unrealized_casts(pm)
         passes.convert.add_arith_to_llvmir(pm)
-        passes.convert.add_cf_to_llvmir(pm)
+        # passes.convert.add_cf_to_llvmir(pm)
         cpu.passes.ttcpuir.add_func_to_llvmir(pm)
         cpu.passes.ttcpuir.add_ub_to_llvmir(pm)
         passes.common.add_canonicalizer(pm)
@@ -337,7 +331,7 @@ class CPUBackend(BaseBackend):
 
     @staticmethod
     def make_asm(src, metadata, options):
-        return cpu.llvm.translate_to_asm(src, options.enable_fp_fusion)
+        return cpu.llvm.translate_to_asm(src, options.enable_fp_fusion, options.enable_fast_math)
 
     @staticmethod
     def make_so(src, metadata, options):

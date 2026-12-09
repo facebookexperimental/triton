@@ -284,9 +284,8 @@ struct LoadOpConversion : public MemoryOpConversion<triton::LoadOp> {
     auto loadOne = [=, &rewriter](ArrayRef<int64_t> indices, Value dst) {
       Value ptr = vector::ExtractOp::create(rewriter, loc, ptrs, indices);
       ptr = IntToPtrOp::create(rewriter, loc, ptrTy, ptr);
-      Value val =
-          triton::LoadOp::create(rewriter, loc, ptr, /*mask=*/Value{},
-                                 /*other=*/Value{}, cachePolicy, isVolatile);
+      Value val = triton::LoadOp::create(rewriter, loc, ptr, Value(), Value(),
+                                         cachePolicy, isVolatile);
       return vector::InsertOp::create(rewriter, loc, val, dst, indices);
     };
 
@@ -420,10 +419,8 @@ struct StoreOpConversion : public MemoryOpConversion<triton::StoreOp> {
       }
 
       auto scatterBase = triton::cpu::PtrToMemRefOp::create(
-          rewriter, loc,
-          MemRefType::get(vecTy.getShape(), vecTy.getElementType()), basePtr);
-      auto scatterIndices = SmallVector<Value>(
-          vecTy.getRank(), arith::ConstantIndexOp::create(rewriter, loc, 0));
+          rewriter, loc, MemRefType::get({}, vecTy.getElementType()), basePtr);
+      auto scatterIndices = SmallVector<Value>();
 
       vector::ScatterOp::create(rewriter, loc, TypeRange{}, scatterBase,
                                 scatterIndices, indexVec, scatterMask, val,
@@ -453,8 +450,8 @@ struct StoreOpConversion : public MemoryOpConversion<triton::StoreOp> {
       Value ptr = vector::ExtractOp::create(rewriter, loc, ptrs, indices);
       ptr = IntToPtrOp::create(rewriter, loc, ptrTy, ptr);
       Value val = vector::ExtractOp::create(rewriter, loc, vals, indices);
-      triton::StoreOp::create(rewriter, loc, ptr, val, /*mask=*/Value{},
-                              cachePolicy, UnitAttr());
+      triton::StoreOp::create(rewriter, loc, ptr, val, Value(), cachePolicy,
+                              UnitAttr());
     };
 
     int64_t numElems = tensorTy.getNumElements();

@@ -287,19 +287,3 @@ tt.func @multi_buffer_npot_tile() {
   %a = ttg.local_alloc : () -> !ttg.memdesc<2x96xf32, #shared, #smem, mutable>
   tt.return
 }
-
-// -----
-
-// A local_store into an exact swizzled alloc keeps the stored tensor exact:
-// mixed-radix runs lower it.
-#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
-#smem = #ttg.shared_memory
-// CHECK-LABEL: @local_store_exact
-tt.func @local_store_exact() {
-  %x = arith.constant dense<1.0> : tensor<96x128xf16>
-  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<96x128xf16
-  %a = ttg.local_alloc : () -> !ttg.memdesc<96x128xf16, #shared, #smem, mutable>
-  // CHECK: ttg.local_store %{{.*}} : tensor<96x128xf16> -> !ttg.memdesc<96x128xf16
-  ttg.local_store %x, %a : tensor<96x128xf16> -> !ttg.memdesc<96x128xf16, #shared, #smem, mutable>
-  tt.return
-}

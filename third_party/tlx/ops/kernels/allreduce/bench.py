@@ -21,7 +21,6 @@ import statistics
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from triton.tlx.ops.kernels.allreduce._ipc import HIP_DEVICE_MALLOC_UNCACHED, IpcBuffer
 
 DEFAULT_SHAPES = "1x4096,2x4096,4x4096,9x4096,1x8192,8x8192,14x4096,14x8192,36x4096,64x4096,128x4096"
 
@@ -30,6 +29,8 @@ class _Aiter:
     """aiter's kernels, launched through the shim on this group's registered input buffers."""
 
     def __init__(self, lib_path, comm, max_bytes):
+        from triton.tlx.ops.kernels.allreduce._ipc import HIP_DEVICE_MALLOC_UNCACHED, IpcBuffer
+
         self.lib = ctypes.CDLL(lib_path)
         self.lib.aiter_signal_bytes.restype = ctypes.c_size_t
         self.lib.aiter_allreduce.argtypes = [
@@ -54,19 +55,12 @@ class _Aiter:
         self.meta.close()
 
 
-def _runners(comm, aiter, tlx_blocks, two_stage_programs, two_stage_block):
+def _runners(comm, aiter, tlx_blocks):
     if len(tlx_blocks) == 1:
         runners = {"tlx_one_stage": lambda n, out: comm.one_stage(n, out, max_blocks=tlx_blocks[0])}
     else:
         runners = {f"tlx_one_stage_{b}": (lambda n, out, b=b: comm.one_stage(n, out, max_blocks=b)) for b in tlx_blocks}
-    if len(two_stage_programs) == 1:
-        runners["tlx_two_stage"] = (
-            lambda n, out: comm.two_stage(n, out, max_programs=two_stage_programs[0], block=two_stage_block))
-    else:
-        runners.update({
-            f"tlx_two_stage_{p}": (lambda n, out, p=p: comm.two_stage(n, out, max_programs=p, block=two_stage_block))
-            for p in two_stage_programs
-        })
+    runners["tlx_two_stage"] = comm.two_stage
     if aiter is not None:
         runners["aiter_1stage"] = lambda n, out: aiter.run(1, n, out)
         runners["aiter_2stage"] = lambda n, out: aiter.run(2, n, out)
@@ -174,9 +168,9 @@ def _worker(rank, world, port, args):
     from triton.tlx.ops.kernels.allreduce.gfx950 import CustomAllReduce
 
     max_bytes = 8 * 1024 * 1024
-    comm = CustomAllReduce(group, max_bytes=max_bytes, one_stage_max_bytes=int(args.crossover_kib * 1024))
+    comm = CustomAllReduce(group, max_bytes=max_bytes)
     aiter = _Aiter(args.aiter_lib, comm, max_bytes) if args.aiter_lib else None
-    runners = _runners(comm, aiter, args.tlx_blocks, args.two_stage_programs, args.two_stage_block)
+    runners = _runners(comm, aiter, args.tlx_blocks)
     algos = [a for a in args.algos.split(",") if a in runners] if args.algos else list(runners)
     shapes = [tuple(int(v) for v in s.split("x")) for s in args.shapes.split(",")]
     shapes = [(t, h) for t, h in shapes if t * h * 2 <= max_bytes]
@@ -200,14 +194,9 @@ def _free_port():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--aiter-lib", default=os.environ.get("AITER_AR_SHIM"), help="path to libaiter_ar_shim.so")
-    p.add_argument("--tlx-blocks", type=lambda s: tuple(int(v) for v in s.split(",")), default=(16, ),
+    p.add_argument("--tlx-blocks", type=lambda s: tuple(int(v) for v in s.split(",")),
+                   default=(16, ),  # == gfx950.ONE_STAGE_BLOCKS (kept literal: no triton import in the parent process)
                    help="comma-separated TLX one-stage program counts to time")
-    p.add_argument("--two-stage-programs", type=lambda s: tuple(int(v) for v in s.split(",")), default=(512, ),
-                   help="comma-separated TLX two-stage program counts to time")
-    p.add_argument("--two-stage-block", type=int, default=128,
-                   help="TLX two-stage elements per program step (one wave of 4 bytes per lane)")
-    p.add_argument("--crossover-kib", type=float, default=64,
-                   help="one-stage/two-stage crossover in KiB used by all_reduce")
     p.add_argument("--algos", default="", help="comma-separated subset of the available algorithms")
     p.add_argument("--shapes", default=DEFAULT_SHAPES, help="comma-separated TOKENSxHIDDEN list")
     p.add_argument("--iters", type=int, default=100)

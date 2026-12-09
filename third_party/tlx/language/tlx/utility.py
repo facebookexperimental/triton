@@ -369,32 +369,6 @@ def clock64(_semantic=None):
 
 
 @tl.builtin
-def locality_domain_id(_semantic=None):
-    """
-    Returns the locality domain of the SM running the current CTA, read from
-    PTX ``%locality_domain_id``.
-
-    A locality domain is a group of SMs with the same memory locality (one die
-    of a multi-die GPU such as Rubin); it matches the domain ids used by CUDA
-    green contexts and ``torch.cuda.LocalizedAllocator``. Requires an NVIDIA
-    SM100+ target and PTX ISA 9.5.
-
-    Returns:
-        tl.tensor: The domain id as an int32 scalar.
-    """
-    options = _semantic.builder.options
-    arch = options.arch
-    if not (isinstance(arch, str) and arch.startswith("sm")) or cuda_parse_arch(arch) < 100:
-        raise NotImplementedError(f"tlx.locality_domain_id requires an NVIDIA SM100+ target, got {arch}")
-    ptx_version = _semantic.builder.codegen_fns["get_ptx_version"]()
-    if ptx_version < 95:
-        raise NotImplementedError(f"tlx.locality_domain_id requires PTX ISA 9.5, got {ptx_version // 10}."
-                                  f"{ptx_version % 10}")
-    return tl.inline_asm_elementwise("mov.u32 $0, %locality_domain_id;", "=r", [], dtype=tl.int32, is_pure=True, pack=1,
-                                     _semantic=_semantic)
-
-
-@tl.builtin
 def stoch_round(
     src: tl.tensor,
     dst_ty: tl.dtype,

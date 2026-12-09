@@ -550,15 +550,14 @@ struct DotConversion {
   GetInstOperandsFn getInstOperands;
 };
 
-LogicalResult
-convertDotImpl(const LLVMTypeConverter &typeConverter,
-               ConversionPatternRewriter &rewriter, Location loc, Value a,
-               Value b, Value loadedA, Value loadedB, MemDescType dTensorTy,
-               Value loadedD, Value useDFlag, Value pred, ValueRange barriers,
-               ValueRange barrierPreds, bool twoCTAs, ValueRange commitDescs,
-               bool lessRegMMA, const ttng::TargetFeatures &targetFeatures,
-               const DotConversion &op, StringAttr collectorA = {},
-               StringAttr collectorB = {}) {
+LogicalResult convertDotImpl(
+    const LLVMTypeConverter &typeConverter, ConversionPatternRewriter &rewriter,
+    Location loc, Value a, Value b, Value loadedA, Value loadedB,
+    MemDescType dTensorTy, Value loadedD, Value useDFlag, Value pred,
+    ValueRange barriers, ValueRange barrierPreds, bool twoCTAs,
+    bool tlxPairedMMA, ValueRange commitDescs, bool lessRegMMA,
+    const ttng::TargetFeatures &targetFeatures, const DotConversion &op,
+    StringAttr collectorA = {}, StringAttr collectorB = {}) {
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto dLoader = DotOpMmaV5TmemLoader::build(
       loc, rewriter, dTensorTy, loadedD, dTensorTy.getElementTypeBitWidth());
@@ -568,8 +567,23 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
   Value isWarp0 = tb.icmp_eq(warpId, tb.i32_val(0));
   if (twoCTAs) {
-    // The cross-CTA sync before the MMA is explicit: TLX kernels emit their
-    // own, and Insert2CTASync adds it for everything else.
+    // - In TLX 2cta mode, we'll have explicit remote barrier arrival in kernel,
+    // and implicit cluster sync inserted earlier than this.
+    // - In WarpSpec mode (autoWS), the Insert2CTASync pass provides explicit
+    // cross-CTA mbarrier sync. ClusterArrive/Wait will deadlock because only
+    // the consumer warp group executes it while the cluster barrier expects
+    // all threads.
+    // - In non-TLX non-WS 2cta mode, we keep the cluster sync.
+    bool hasExplicitCTASync =
+        tlxPairedMMA ||
+        rewriter.getInsertionBlock()
+                ->getParentOp()
+                ->getParentOfType<triton::gpu::WarpSpecializeOp>() != nullptr;
+    if (!hasExplicitCTASync) {
+      // TODO: we have to sync the two CTAs because we currently don't use
+      // remote barriers for the copies.
+      ttng::ClusterArriveOp::create(rewriter, loc, false);
+    }
     Value leftClusterId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
     leftClusterId = tb.and_(leftClusterId, tb.i32_val(1));
     Value cluster0 = tb.icmp_eq(leftClusterId, tb.i32_val(0));
@@ -865,7 +879,8 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
       typeConverter, rewriter, loc, op.getA(), op.getB(), adaptor.getA(),
       adaptor.getB(), dTensorTy, adaptor.getD(), adaptor.getUseD(),
       adaptor.getPred(), adaptor.getBarriers(), adaptor.getBarrierPreds(),
-      twoCTAs, commitDescs, hasLessRegMMA(op), targetFeatures, dot,
+      twoCTAs, tlx::tlxEnablePairedMMA(op), commitDescs, hasLessRegMMA(op),
+      targetFeatures, dot,
       op->getAttrOfType<StringAttr>(ttng::kCollectorAAttrName),
       op->getAttrOfType<StringAttr>(ttng::kCollectorBAttrName));
 }
@@ -1089,11 +1104,12 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     return {instDescriptor, scaleA, scaleB};
   };
 
-  return convertDotImpl(
-      typeConverter, rewriter, loc, op.getA(), op.getB(), adaptor.getA(),
-      adaptor.getB(), dTensorTy, adaptor.getD(), adaptor.getUseD(),
-      adaptor.getPred(), adaptor.getBarriers(), adaptor.getBarrierPreds(),
-      twoCTAs, commitDescs, hasLessRegMMA(op), targetFeatures, dot);
+  return convertDotImpl(typeConverter, rewriter, loc, op.getA(), op.getB(),
+                        adaptor.getA(), adaptor.getB(), dTensorTy,
+                        adaptor.getD(), adaptor.getUseD(), adaptor.getPred(),
+                        adaptor.getBarriers(), adaptor.getBarrierPreds(),
+                        twoCTAs, tlx::tlxEnablePairedMMA(op), commitDescs,
+                        hasLessRegMMA(op), targetFeatures, dot);
 }
 
 //===----------------------------------------------------------------------===//

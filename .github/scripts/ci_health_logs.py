@@ -24,7 +24,6 @@ def normalize(node_id):
 
 def _iso(ts):
     """GitHub log timestamps carry 7 fractional digits; datetime takes 6."""
-    ts = ts.removeprefix("\ufeff")
     head, _, frac = ts.rstrip("Z").partition(".")
     return f"{head}.{(frac + '000000')[:6]}Z" if frac else ts
 

@@ -397,10 +397,10 @@ Value emitCanonicalLayoutOwnerPredicate(
 
 // Calls `access` per `run` registers of a mixed-radix `regLayout` with the
 // first register, its offset through `toOffset` (the shared layout's
-// pseudoinverse) after adding a view's `origin`, and its hardware indices.
+// pseudoinverse) and the hardware indices that reach it.
 void forEachMixedRadixSharedRun(
     Location loc, RewriterBase &rewriter, const LinearLayout &regLayout,
-    const LinearLayout &toOffset, int32_t run, ArrayRef<Value> origin,
+    const LinearLayout &toOffset, int32_t run,
     function_ref<void(int32_t, Value, ArrayRef<std::pair<StringAttr, Value>>)>
         access);
 
@@ -428,14 +428,6 @@ SmallVector<Value> transferMixedRadixThroughSharedMemory(
 FailureOr<LinearLayout>
 splitOddOuterDigits(const LinearLayout &layout, StringAttr inDim,
                     SmallVectorImpl<SmallVector<int32_t>> &slabs);
-Value emitThreadPredicate(ThreadDomainAttr domain,
-                          ConversionPatternRewriter &rewriter, Location loc,
-                          const TargetInfoBase &targetInfo);
-
-// Thread-local memory operations already execute in their owner's branch.
-Value emitMemoryThreadPredicate(
-    Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
-    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo);
 
 // Takes two values that may be boolean, or null to represent constant True.
 Value maybeAnd(OpBuilder &builder, Location loc, Value a, Value b);
@@ -865,20 +857,21 @@ emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
                llvm::function_ref<SmallVector<Value>()> bodyBuilder);
 
 /// Insert CTA or cluster barriers around an atomic operation according to its
-/// acquire/release semantics and any ordering already provided by result
-/// staging.
+/// acquire/release semantics. `emitBarrierAfter` may be false when result
+/// staging already emits the required barrier after the atomic instruction.
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  RewriterBase &rewriter,
+                                  bool emitBarrierAfter, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
-void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
-                              uint32_t laneMask,
-                              ConversionPatternRewriter &rewriter,
-                              const TargetInfoBase &targetInfo);
+/// Whether atomic result broadcast barrier is sufficient for acquire ordering.
+/// Must run after scratch allocation.
+bool atomicResultHasOrderingBarrier(Operation *op);
 
-Value broadcastScalarResult(Operation *op, Value resultVal,
-                            ConversionPatternRewriter &rewriter,
-                            Value threadPred, const TargetInfoBase &targetInfo);
+Value broadcastScalarAtomicResult(Operation *op, Type valueElemTy,
+                                  Value resultVal,
+                                  ConversionPatternRewriter &rewriter,
+                                  TritonLLVMOpBuilder &b, Value threadPred,
+                                  const TargetInfoBase &targetInfo);
 
 llvm::MapVector<StringAttr, int32_t> getAllFreeVarMasks(MLIRContext *ctx);
 
@@ -922,15 +915,17 @@ createIfBlock(RewriterBase &b, Location loc, Value cnd);
 
 // Broadcast canonical owners' results to redundant threads and CTAs. Both the
 // input and returned values contain only unique registers.
-SmallVector<Value> broadcastTensorResult(Operation *op,
-                                         ConversionPatternRewriter &rewriter,
-                                         ArrayRef<Value> uniqueResultVals,
-                                         Value threadPred,
-                                         const TargetInfoBase &targetInfo);
+SmallVector<Value>
+broadcastTensorResult(Operation *op, RankedTensorType tensorTy,
+                      ConversionPatternRewriter &rewriter,
+                      ArrayRef<Value> uniqueResultVals, Type valueElemTy,
+                      TritonLLVMOpBuilder &b, Value threadPred,
+                      const TargetInfoBase &targetInfo);
 
 /// Synchronize an atomic result, then replace the op.
 void finalizeAtomicResults(Operation *op, ConversionPatternRewriter &rewriter,
-                           SmallVector<Value> &resultVals, Value threadPred,
+                           SmallVector<Value> &resultVals, Type valueElemTy,
+                           TritonLLVMOpBuilder &b, Value threadPred,
                            const TargetInfoBase &targetInfo,
                            const LLVMTypeConverter *typeConverter);
 

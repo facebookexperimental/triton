@@ -2,7 +2,7 @@
 #
 # What GPU are we generating for, and does a given kernel config fit on it?
 #
-#   resources.py  the hardware facts. One arch class per part (Sm80, Sm90, Sm100,
+#   resources.py  the hardware facts. One arch class per part (Sm90, Sm100,
 #                 Sm107, Gfx942, Gfx950, Gfx1250) collected in ARCH_SPECS, plus
 #                 one resource model per template answering "does this tile
 #                 fit?" against on-chip bytes and TMEM columns. Add a part

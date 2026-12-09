@@ -139,26 +139,19 @@ struct FpToFpOpConversion : public OpConversionPattern<triton::FpToFpOp> {
                          ? cast<VectorType>(resTy).getElementType()
                          : resTy;
 
-    unsigned srcElemWidth = srcElemTy.getIntOrFloatBitWidth();
-    unsigned resElemWidth = resElemTy.getIntOrFloatBitWidth();
-    if (srcElemWidth >= resElemWidth) {
+    if (srcElemTy.getIntOrFloatBitWidth() > resElemTy.getIntOrFloatBitWidth()) {
       std::optional<RoundingMode> rounding = op.getRounding();
       assert(rounding && "Rounding mode expected for truncate conversions");
       auto roundingAttr = arith::RoundingModeAttr::get(
           getContext(), *rounding == RoundingMode::RTZ
                             ? arith::RoundingMode::toward_zero
                             : arith::RoundingMode::to_nearest_even);
-      if (srcElemWidth > resElemWidth)
-        rewriter.replaceOpWithNewOp<arith::TruncFOp>(
-            op, resTy, src, roundingAttr, arith::FastMathFlagsAttr{});
-      else
-        rewriter.replaceOpWithNewOp<arith::ConvertFOp>(
-            op, resTy, src, roundingAttr, arith::FastMathFlagsAttr{});
-
+      rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, resTy, src, roundingAttr,
+                                                   nullptr);
       return success();
     }
 
-    if (srcElemWidth < resElemWidth) {
+    if (srcElemTy.getIntOrFloatBitWidth() < resElemTy.getIntOrFloatBitWidth()) {
       rewriter.replaceOpWithNewOp<arith::ExtFOp>(op, resTy, src);
       return success();
     }

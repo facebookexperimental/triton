@@ -460,6 +460,22 @@ struct FpToFpOpConversion
 
     SmallVector<Value> outVals;
 
+    // Helper to generate PTX instruction string for stochastic rounding
+    auto getPTXInstructionForStochRounding =
+        [](Type dstElementType) -> std::string {
+      if (llvm::isa<Float8E4M3FNType>(dstElementType))
+        return "cvt.rs.satfinite.e4m3x4.f32 $0, {$1, $2, $3, $4}, $5;";
+      if (llvm::isa<Float8E5M2Type>(dstElementType))
+        return "cvt.rs.satfinite.e5m2x4.f32 $0, {$1, $2, $3, $4}, $5;";
+      if (dstElementType.isBF16())
+        return "cvt.rs.satfinite.bf16x2.f32 $0, $1, $2, $3;";
+      if (dstElementType.isF16())
+        return "cvt.rs.satfinite.f16x2.f32 $0, $1, $2, $3;";
+      llvm_unreachable("Unsupported destination type for stochastic rounding");
+    };
+
+    std::string ptxAsm = getPTXInstructionForStochRounding(dstElementType);
+
     // Process elements in packs
     for (unsigned i = 0; i < srcOperands.size(); i += packSize) {
       SmallVector<Value> srcPack;
@@ -508,34 +524,22 @@ struct FpToFpOpConversion
         rbits = LLVM::XOrOp::create(rewriter, loc, i32Ty, rbits, shifted);
       }
 
+      // Emit PTX inline assembly for stochastic rounding
+      PTXBuilder builder;
+      auto &ptxOp = *builder.create(ptxAsm);
+      auto res = builder.newOperand("=r", "r");
+      SmallVector<PTXBuilder::Operand *> operands;
+      operands.push_back(res);
+      for (Value v : srcPack) {
+        operands.push_back(builder.newOperand(v, "r"));
+      }
+      operands.push_back(builder.newOperand(rbits, "r"));
+      ptxOp(operands, /*onlyAttachMLIRArgs=*/true);
+
+      // Extract and unpack result
       auto outElementType = getTypeConverter()->convertType(dstElementType);
       auto outType = vec_ty(outElementType, packSize);
-      Value result;
-      // The conversions store their first source in the most significant
-      // lane of the result, so pass the pack in reverse to keep element j in
-      // lane j.
-      if (packSize == 4) {
-        Value src = b.undef(vec_ty(f32Ty, 4));
-        for (auto [j, v] : llvm::enumerate(llvm::reverse(srcPack)))
-          src = b.insert_element(src, v, b.i32_val(j));
-        result = NVVM::ConvertF32x4ToF8x4Op::create(
-            rewriter, loc, outType, src, rbits,
-            /*relu=*/rewriter.getBoolAttr(false),
-            TypeAttr::get(dstElementType));
-      } else {
-        auto rnd = NVVM::FPRoundingMode::RS;
-        auto sat = NVVM::SaturationMode::SATFINITE;
-        result =
-            dstElementType.isBF16()
-                ? NVVM::ConvertF32x2ToBF16x2Op::create(rewriter, loc, outType,
-                                                       srcPack[1], srcPack[0],
-                                                       rbits, rnd, sat)
-                      .getResult()
-                : NVVM::ConvertF32x2ToF16x2Op::create(rewriter, loc, outType,
-                                                      srcPack[1], srcPack[0],
-                                                      rbits, rnd, sat)
-                      .getResult();
-      }
+      Value result = builder.launch(rewriter, loc, outType, false);
 
       // Only extract the real (non-padded) elements
       for (unsigned j = 0; j < numRealElements; ++j) {

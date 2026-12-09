@@ -2,7 +2,6 @@ add_triton_library(TritonNvidiaGPUIR
   Dialect.cpp
   NamedBarrier.cpp
   TensorMemoryUtils.cpp
-  TMAUtils.cpp
   NvmmaSmemAttrs.cpp
   Ops.cpp
 

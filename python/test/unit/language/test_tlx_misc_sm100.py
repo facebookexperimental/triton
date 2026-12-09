@@ -96,46 +96,6 @@ def test_stoch_round(src_dtype, dst_dtype, device):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
-@pytest.mark.parametrize("dst_dtype, mantissa_bits", [
-    ("float8_e5m2", 2),
-    ("float8_e4m3fn", 3),
-    ("float16", 10),
-    ("bfloat16", 7),
-])
-@pytest.mark.parametrize("SIZE", [256, 130])
-def test_stoch_round_keeps_element_order(dst_dtype, mantissa_bits, SIZE, device):
-    """Each output must round its own input, not a neighbor's from the same packed cvt.rs."""
-
-    @triton.jit
-    def stoch_round_order_kernel(x_ptr, y_ptr, SIZE: tl.constexpr, BLOCK_SIZE: tl.constexpr):
-        offsets = tl.arange(0, BLOCK_SIZE)
-        mask = offsets < SIZE
-        x = tl.load(x_ptr + offsets, mask=mask, other=1.0)
-        rbits = tl.randint(7, offsets).to(tl.uint32, bitcast=True)
-        tl.store(y_ptr + offsets, tlx.stoch_round(x, tlx.dtype_of(y_ptr), rbits), mask=mask)
-
-    dtype_map = {
-        "float16": torch.float16,
-        "bfloat16": torch.bfloat16,
-        "float8_e5m2": torch.float8_e5m2,
-        "float8_e4m3fn": torch.float8_e4m3fn,
-    }
-    # Adjacent inputs differ by at least a factor of 1.5, more than one ulp in every
-    # destination format, and all stay within e4m3's normal range.
-    i = torch.arange(SIZE, device=device)
-    sign = torch.where((i // 12) % 2 == 0, 1.0, -1.0)
-    x = sign * 1.5**(i % 12).float()
-    y = torch.empty([SIZE], dtype=dtype_map[dst_dtype], device=device)
-    stoch_round_order_kernel[(1, )](x, y, SIZE=SIZE, BLOCK_SIZE=triton.next_power_of_2(SIZE), num_warps=1)
-
-    err = (y.float() - x).abs()
-    bound = x.abs() * 2.0**-mantissa_bits
-    bad = (err > bound).nonzero().flatten()
-    assert bad.numel() == 0, (f"{bad.numel()} of {SIZE} outputs are not within one {dst_dtype} ulp of their "
-                              f"own input; first: x[{bad[0].item()}]={x[bad[0]].item()} y={y[bad[0]].float().item()}")
-
-
-@pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
 @pytest.mark.parametrize("dst_dtype", ["float8_e5m2", "float8_e4m3fn", "float16", "bfloat16"])
 def test_stoch_round_partial_pack(dst_dtype, device):
     """Test stochastic rounding with block sizes not evenly divisible by pack size."""

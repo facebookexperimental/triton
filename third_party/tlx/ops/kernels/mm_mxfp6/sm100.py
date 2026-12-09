@@ -1158,12 +1158,12 @@ def _gemm_mxfp6_ws_kernel(  # noqa: TR001
     )
     a_scale_tiles = tlx.local_alloc(
         (1, REP_M, REP_K, 2, 256),
-        tlx.dtype_of(a_scale_desc),
+        tl.uint8,
         NUM_SMEM_BUFFERS,
     )
     b_scale_tiles = tlx.local_alloc(
         (1, REP_N, REP_K, 2, 256),
-        tlx.dtype_of(b_scale_desc),
+        tl.uint8,
         NUM_B_BUFFERS,
     )
     # One-shot barrier: every resident B tile and scale has landed.
@@ -1191,10 +1191,10 @@ def _gemm_mxfp6_ws_kernel(  # noqa: TR001
                                        reuse=acc_alias)
         acc_pad_quarter = tlx.local_alloc((BLOCK_SIZE_M, BLOCK_SIZE_N // 4), tl.float32, 1, tlx.storage_kind.tmem,
                                           reuse=acc_alias)
-        a_scale_tmem = tlx.local_alloc((BLOCK_SIZE_M, A_SCALE_TMEM_COLS), tlx.dtype_of(a_scale_desc), 1,
-                                       tlx.storage_kind.tmem, reuse=acc_alias)
-        b_scale_tmem = tlx.local_alloc((BLOCK_N_PER_CTA, B_SCALE_TMEM_COLS), tlx.dtype_of(b_scale_desc), 1,
-                                       tlx.storage_kind.tmem, reuse=acc_alias)
+        a_scale_tmem = tlx.local_alloc((BLOCK_SIZE_M, A_SCALE_TMEM_COLS), tl.uint8, 1, tlx.storage_kind.tmem,
+                                       reuse=acc_alias)
+        b_scale_tmem = tlx.local_alloc((BLOCK_N_PER_CTA, B_SCALE_TMEM_COLS), tl.uint8, 1, tlx.storage_kind.tmem,
+                                       reuse=acc_alias)
         acc_alias.set_buffer_overlap(
             tlx.reuse_group(
                 accumulators,

@@ -384,7 +384,7 @@ def _tile_map(split_sizes, rows_max, block_m):
     max_tiles = triton.cdiv(rows_max, block_m) + groups
     meta0 = torch.empty(max_tiles, dtype=torch.int64, device=split_sizes.device)
     meta1 = torch.empty_like(meta0)
-    count = torch.empty(2, dtype=torch.int64, device=split_sizes.device)
+    count = torch.zeros(2, dtype=torch.int64, device=split_sizes.device)
     group_base = torch.empty(groups, dtype=torch.int32, device=split_sizes.device)
     _tile_map_kernel[(groups, )](split_sizes, group_base, meta0, meta1, count, NUM_GROUPS=groups,
                                  GROUP_BLOCK=triton.next_power_of_2(groups), BLOCK_M=block_m,
