@@ -709,11 +709,21 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       auto wsOp = forOp->getParentOfType<ttg::WarpSpecializeOp>();
       // When every MMA in the K loop is an unscaled MMA reading only
       // cooperative TMA tiles, the operand handoff needs no rendezvous. One per
-      // K loop entry (tile) of a K loop nested in an scf.for still orders the
+      // K loop entry (tile) of a K loop nested in a tile loop (an scf.for, or
+      // the scf.while of a dynamic persistent / CLC schedule) still orders the
       // leader's MMAs after the follower's accumulator is free, so the
       // accumulator must be selected outside the K loop.
-      bool perTile = wsOp &&
-                     isa_and_nonnull<scf::ForOp>(forOp->getParentOp()) &&
+      // Under an scf.while tile loop the per-tile index comes from the
+      // while's zero-based +1 iteration counter (the accumulator counter
+      // AutoWS threads through a persistent loop); without one, every tile
+      // would reuse slot 0 and phase 0, so keep the per-step rendezvous.
+      auto whileTileLoop = dyn_cast_or_null<scf::WhileOp>(forOp->getParentOp());
+      bool tileLoopOk =
+          isa_and_nonnull<scf::ForOp>(forOp->getParentOp()) ||
+          (whileTileLoop &&
+           forOp->getParentRegion() == &whileTileLoop.getAfter() &&
+           findWhileIterationCounter(whileTileLoop, /*requireZeroInit=*/true));
+      bool perTile = wsOp && tileLoopOk &&
                      llvm::all_of(mmas, [&](ttng::MMAv5OpInterface mma) {
                        return isa<ttng::TCGen5MMAOp>(mma.getOperation()) &&
                               mma->getParentOp() == forOp &&
