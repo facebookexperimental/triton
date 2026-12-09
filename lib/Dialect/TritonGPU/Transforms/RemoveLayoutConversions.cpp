@@ -234,6 +234,8 @@ private:
   DenseMap<Value, Attribute> originalEncodings;
   FuncOp funcOp;
   unsigned smemBudget;
+  // Whether the function has a TMEM accumulator (set by resolveConflicts).
+  bool tmemKernel = false;
 };
 
 class LayoutRematerialization {
@@ -934,8 +936,8 @@ static int64_t relayoutBytes(Value v) {
 // Neighbour types still carry the anchor layout mid-propagation, and the live
 // map collapses to a singleton as each value is resolved, so reading either
 // would make the result depend on iteration order. `resolved` holds the
-// encodings already chosen for earlier values; conflicts are resolved in
-// program order, so this does not depend on iteration order either.
+// encodings already chosen for values resolved earlier in the (deterministic)
+// propagation order of the layout map.
 //
 // A user is judged to accept `encoding` when one of its results can supply it.
 // That is exact for elementwise chains and approximate elsewhere -- notably a
@@ -1019,6 +1021,52 @@ static std::pair<int64_t, int64_t> estimateRelayout(
     if (isa<ReduceOp>(user))
       continue;
     if (llvm::any_of(user->getResults(), userCanSupply))
+      continue;
+    account(value);
+    break;
+  }
+  return {peak, total};
+}
+
+// The cost model used for kernels without a TMEM accumulator.
+static std::pair<int64_t, int64_t> estimateRelayoutLegacy(
+    Value value, Attribute encoding,
+    const llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>>
+        &candidates) {
+  auto canSupply = [&](Value v) {
+    auto it = candidates.find(v);
+    if (it != candidates.end()) {
+      if (llvm::any_of(it->second, [&](Attribute candidate) {
+            return hasSameEffectiveLayout(candidate, encoding);
+          }))
+        return true;
+      // A single-candidate neighbour holds one encoding only because
+      // propagation reached it once, not because it needs that one. If it is
+      // layout-transparent it will follow whatever its neighbours settle on, so
+      // charging it is a convert that never materializes -- and, worse, it
+      // walls the chain off at an arbitrary point. An anchor (a load, a
+      // tmem_load, a dot) genuinely is fixed and must still be charged.
+      return it->second.size() == 1 && isLayoutTransparent(v.getDefiningOp());
+    }
+    auto ty = dyn_cast<RankedTensorType>(v.getType());
+    return ty && hasSameEffectiveLayout(ty.getEncoding(), encoding);
+  };
+
+  int64_t peak = 0, total = 0;
+  auto account = [&](Value v) {
+    int64_t b = tensorBytes(v);
+    peak = std::max(peak, b);
+    total += b;
+  };
+
+  if (Operation *def = value.getDefiningOp())
+    for (Value operand : def->getOperands())
+      if (isa<RankedTensorType>(operand.getType()) && !canSupply(operand))
+        account(operand);
+
+  // One convert of `value` serves every user that wants a different layout.
+  for (Operation *user : value.getUsers()) {
+    if (llvm::any_of(user->getResults(), [&](Value r) { return canSupply(r); }))
       continue;
     account(value);
     break;
@@ -1707,34 +1755,20 @@ void LayoutPropagation::resolveConflicts() {
   llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>> candidates;
   for (auto &it : layouts)
     candidates[it.first] = it.second.encodings;
-  // Resolve conflicts in program order, so a value is decided after the
-  // operands that feed it and its relayout cost reads the encodings those
-  // operands were actually given. Ranking every value against the candidate
-  // snapshot alone lets one value of an elementwise chain pick the layout of
-  // a broadcast row while its operand picks the accumulator's, which puts a
-  // full-tile convert_layout in the middle of the chain.
-  llvm::DenseMap<Operation *, unsigned> opOrder;
-  funcOp->walk<WalkOrder::PreOrder>(
-      [&](Operation *op) { opOrder.try_emplace(op, opOrder.size()); });
-  // A block argument (a loop-carried value) is decided after its block, so it
-  // follows the layout its body settled on instead of steering the body.
-  auto orderKey = [&](Value v) -> unsigned {
-    if (Operation *def = v.getDefiningOp())
-      return opOrder.lookup(def);
-    Block *owner = cast<BlockArgument>(v).getOwner();
-    if (!owner->empty() && owner->back().hasTrait<OpTrait::IsTerminator>())
-      return opOrder.lookup(&owner->back());
-    return opOrder.lookup(owner->getParentOp());
-  };
-  SmallVector<std::pair<Value, LayoutInfo> *> ordered;
-  for (auto &it : layouts)
-    ordered.push_back(&it);
-  llvm::stable_sort(ordered, [&](auto *a, auto *b) {
-    return orderKey(a->first) < orderKey(b->first);
+  // Kernels with a TMEM accumulator use the epilogue cost model
+  // (estimateRelayout): in it, a value whose operands were already resolved is
+  // ranked against the encodings they were given, not against their candidate
+  // sets. Otherwise one value of an epilogue chain can pick the layout of a
+  // broadcast row while its operand picks the accumulator's, which converts the
+  // whole accumulator tile in the middle of the chain. Other kernels keep the
+  // original cost model (estimateRelayoutLegacy).
+  tmemKernel = false;
+  funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
+    tmemKernel = true;
+    return WalkResult::interrupt();
   });
   llvm::DenseMap<Value, Attribute> resolved;
-  for (auto *itPtr : ordered) {
-    auto &it = *itPtr;
+  for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
     auto originalType = cast<RankedTensorType>(it.first.getType());
@@ -1742,7 +1776,8 @@ void LayoutPropagation::resolveConflicts() {
         forced != forcedWarpPredicateEncodings.end()) {
       info.encodings.clear();
       info.encodings.insert(forced->second);
-      resolved[it.first] = forced->second;
+      if (tmemKernel)
+        resolved[it.first] = forced->second;
       continue;
     }
     if (info.encodings.size() <= 1)
@@ -1755,7 +1790,8 @@ void LayoutPropagation::resolveConflicts() {
       // their frontend lowers them to a require-layout boundary.
       info.encodings.clear();
       info.encodings.insert(originalType.getEncoding());
-      resolved[it.first] = originalType.getEncoding();
+      if (tmemKernel)
+        resolved[it.first] = originalType.getEncoding();
       continue;
     }
     Attribute encoding = *info.encodings.begin();
@@ -1784,7 +1820,9 @@ void LayoutPropagation::resolveConflicts() {
       if (!costRankable)
         return std::make_tuple(int64_t{0}, int64_t{0}, -score.first,
                                -score.second);
-      auto [peak, total] = estimateRelayout(it.first, e, candidates, resolved);
+      auto [peak, total] =
+          tmemKernel ? estimateRelayout(it.first, e, candidates, resolved)
+                     : estimateRelayoutLegacy(it.first, e, candidates);
       return std::make_tuple(peak, total, -score.first, -score.second);
     };
     const std::pair<int64_t, int64_t> unvectorized{0, 0};
@@ -1851,7 +1889,8 @@ void LayoutPropagation::resolveConflicts() {
 
     info.encodings.clear();
     info.encodings.insert(encoding);
-    resolved[it.first] = encoding;
+    if (tmemKernel)
+      resolved[it.first] = encoding;
   }
 }
 

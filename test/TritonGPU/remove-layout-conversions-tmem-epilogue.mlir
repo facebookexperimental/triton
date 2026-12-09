@@ -103,10 +103,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A looped reduction carries a [2, 1024] f32 accumulator across the loop. It
-// is decided after the loop body, so it takes the layout the body computes in
-// and the body does not convert the 2x1024 f32 tile on every iteration
-// (reduced from an Inductor reduction kernel).
+// A looped reduction (no TMEM accumulator) carries a [2, 1024] f32
+// accumulator across the loop. The body must not convert the 2x1024 f32 tile on
+// every iteration (reduced from an Inductor reduction kernel).
 // CHECK-LABEL: @looped_reduction_carried_acc
 // CHECK: scf.for
 // CHECK-NOT: ttg.convert_layout {{.*}} : tensor<2x1024xf32
