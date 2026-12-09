@@ -543,9 +543,36 @@ static LogicalResult validateWarpPredicates(ModuleOp mod) {
   return failure(result.wasInterrupted());
 }
 
+static bool isMemDescView(Operation *op) {
+  return isPure(op) && op->getNumOperands() > 0 && op->getNumResults() == 1 &&
+         isa<triton::gpu::MemDescType>(op->getResult(0).getType());
+}
+
+// A kernel never reuses its shared memory after returning, so invalidating
+// mbarriers right before the return is unnecessary. Warp-specialized kernels
+// otherwise end with one thread invalidating every barrier serially.
+static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
+  mod.walk([](triton::ReturnOp ret) {
+    auto func = dyn_cast<triton::FuncOp>(ret->getParentOp());
+    if (!func || !triton::isKernel(func))
+      return;
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (isa<ttng::InvalBarrierOp>(op)) {
+        op->erase();
+      } else if (!isMemDescView(op) &&
+                 !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
+        break;
+      }
+      op = prev;
+    }
+  });
+}
+
 void ConvertTritonGPUToLLVM::runOnOperation() {
   MLIRContext *context = &getContext();
   ModuleOp mod = getOperation();
+  eraseKernelExitMBarrierInvals(mod);
   triton::encodeSharedMemoryBreakdown(mod);
   TargetInfo targetInfo(computeCapability, ptxVersion);
 
