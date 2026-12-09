@@ -2079,47 +2079,71 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
   // Callback to generate the gather4 instruction.
   auto callback = [&](Value pred, Value shMemPtr, Value targetCTA,
                       Value yOffset, ArrayRef<Value> xOffsets) {
-    std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::gather4";
-    tmaInst += ctaGroup;
-    tmaInst += ".shared::";
     bool clusterScope =
         multicast || crossCTA || (crossCTABarrier && !getModuleTwoCTAs(op));
-    tmaInst += clusterScope ? "cluster" : "cta";
-    tmaInst += ".global.mbarrier::complete_tx::bytes";
-    if (multicast)
-      tmaInst += ".multicast::cluster";
-    if (*l2Policy)
-      tmaInst += ".L2::cache_hint";
-    tmaInst += " [$1], [$2, {$3, $4, $5, $6, $7}], [$8]";
-    if (multicast)
-      tmaInst += ", $9";
-    if (*l2Policy)
-      tmaInst += multicast ? ", $10" : ", $9";
-    tmaInst += ";";
-
-    PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *, 9> operands{
-        // clang-format off
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(shMemPtr, "r"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l"),
-        ptxBuilder.newOperand(yOffset, "r")
-        // clang-format on
-    };
-    for (Value xOffset : xOffsets)
-      operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
-    operands.push_back(ptxBuilder.newOperand(barrierPtr, "r"));
-    if (multicast) {
-      auto multicastMask = LLVM::NVIDIA::createTMAMulticastMask(
-          loc, rewriter, maskCGABroadcast, targetCTA);
-      operands.push_back(ptxBuilder.newOperand(multicastMask, "h"));
+    // NVVM's shared::cta form has no cta_group operand.
+    if (!clusterScope && !ctaGroup.empty()) {
+      std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::gather4" +
+                            ctaGroup +
+                            ".shared::cta.global.mbarrier::complete_tx::bytes";
+      if (*l2Policy)
+        tmaInst += ".L2::cache_hint";
+      tmaInst += " [$1], [$2, {$3, $4, $5, $6, $7}], [$8]";
+      if (*l2Policy)
+        tmaInst += ", $9";
+      tmaInst += ";";
+      PTXBuilder ptxBuilder;
+      SmallVector<PTXBuilder::Operand *, 9> operands{
+          ptxBuilder.newOperand(pred, "b"),
+          ptxBuilder.newOperand(shMemPtr, "r"),
+          ptxBuilder.newOperand(adaptor.getDesc(), "l"),
+          ptxBuilder.newOperand(yOffset, "r")};
+      for (Value xOffset : xOffsets)
+        operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
+      operands.push_back(ptxBuilder.newOperand(barrierPtr, "r"));
+      if (*l2Policy)
+        operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
+      auto &tma = *ptxBuilder.create(tmaInst);
+      tma(operands, /*attachOnlyMLIRArgs=*/true);
+      ptxBuilder.launch(rewriter, loc, voidTy);
+      return;
     }
-    if (*l2Policy)
-      operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
-
-    auto &tma = *ptxBuilder.create(tmaInst);
-    tma(operands, /*attachOnlyMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value dst = shMemPtr;
+    if (clusterScope &&
+        cast<LLVM::LLVMPointerType>(dst.getType()).getAddressSpace() != 7)
+      dst = b.inttoptr(ptr_ty(rewriter.getContext(), 7),
+                       Value(b.ptrtoint(i32_ty, dst)));
+    // The intrinsic takes the barrier as a shared::cta pointer; a barrier
+    // mapped into the cluster window keeps the same 32-bit address.
+    Value mbar = barrierPtr;
+    if (cast<LLVM::LLVMPointerType>(mbar.getType()).getAddressSpace() != 3)
+      mbar = b.inttoptr(ptr_ty(rewriter.getContext(), 3),
+                        Value(b.ptrtoint(i32_ty, mbar)));
+    SmallVector<Value> coords{yOffset};
+    llvm::append_range(coords, xOffsets);
+    Value mask;
+    if (multicast) {
+      mask = LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter,
+                                                  maskCGABroadcast, targetCTA);
+      // The PTX operand is a 16-bit CTA mask.
+      if (!mask.getType().isInteger(16))
+        mask = b.trunc(i16_ty, mask);
+    }
+    NVVM::CTAGroupKindAttr group;
+    if (!ctaGroup.empty())
+      group = NVVM::CTAGroupKindAttr::get(rewriter.getContext(),
+                                          ctaGroup == ".cta_group::1"
+                                              ? NVVM::CTAGroupKind::CTA_1
+                                              : NVVM::CTAGroupKind::CTA_2);
+    Value policy = *l2Policy;
+    emitPredicated(rewriter, loc, pred, {}, [&]() -> SmallVector<Value> {
+      NVVM::CpAsyncBulkTensorGlobalToSharedClusterOp::create(
+          rewriter, loc, dst, adaptor.getDesc(), coords, mbar,
+          /*im2colOffsets=*/{}, mask, policy, NVVM::TMALoadMode::TILE_GATHER4,
+          /*isCTAOnly=*/!clusterScope, group, /*predicate=*/Value());
+      return {};
+    });
   };
 
   iterateGatherScatterIndices(op, rewriter, *getTypeConverter(),
@@ -2154,7 +2178,6 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
     return failure();
   Location loc = op.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  LLVM::LLVMVoidType voidTy = void_ty(op->getContext());
   auto kBlock = StringAttr::get(op.getContext(), "block");
   Value pred = b.true_val();
   uint32_t maskCGABroadcast = ttg::toLinearLayout(op.getSrc().getType())
@@ -2171,32 +2194,17 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
   // Callback to generate the scatter4 instruction.
   auto callback = [&](Value pred, Value shMemPtr, Value, Value yOffset,
                       ArrayRef<Value> xOffsets) {
-    std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::scatter4.global"
-                          ".shared::cta.bulk_group";
-    if (*l2Policy)
-      tmaInst += ".L2::cache_hint";
-    tmaInst += " [$1, {$2, $3, $4, $5, $6}], [$7]";
-    if (*l2Policy)
-      tmaInst += ", $8";
-    tmaInst += ";";
-
-    PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *, 8> operands{
-        // clang-format off
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l"),
-        ptxBuilder.newOperand(yOffset, "r")
-        // clang-format on
-    };
-    for (Value xOffset : xOffsets)
-      operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
-    operands.push_back(ptxBuilder.newOperand(shMemPtr, "r"));
-    if (*l2Policy)
-      operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
-
-    auto &tma = *ptxBuilder.create(tmaInst);
-    tma(operands, /*attachOnlyMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    SmallVector<Value> coords{yOffset};
+    llvm::append_range(coords, xOffsets);
+    Value policy = *l2Policy;
+    emitPredicated(rewriter, loc, pred, {}, [&]() -> SmallVector<Value> {
+      NVVM::CpAsyncBulkTensorSharedCTAToGlobalOp::create(
+          rewriter, loc, adaptor.getDesc(), shMemPtr, coords, policy,
+          NVVM::TMAStoreModeAttr::get(rewriter.getContext(),
+                                      NVVM::TMAStoreMode::TILE_SCATTER4),
+          /*predicate=*/Value());
+      return {};
+    });
   };
 
   iterateGatherScatterIndices(op, rewriter, *getTypeConverter(),
