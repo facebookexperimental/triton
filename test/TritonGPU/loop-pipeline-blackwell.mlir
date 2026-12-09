@@ -461,3 +461,44 @@ tt.func public @load_into_async_mma(
 }
 
 }
+
+// -----
+
+// 2-CTA MMA with `ctas_per_cga`: each CTA is its own CGA (`ttg.num-ctas` = 1)
+// in a two-CTA cluster. The TMA loads keep per-CTA barriers; a pair-shared
+// barrier needs two CTAs in the CGA.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, twoCTAs = true>
+module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttng.two-ctas" = true} {
+  // CHECK-LABEL: @two_cta_ctas_per_cga_tma_loads
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x1xi64
+  // CHECK: ttng.barrier_expect
+  // CHECK: ttng.async_tma_copy_global_to_local
+  // CHECK: scf.for
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.tc_gen5_mma {{.*}}two_ctas
+  tt.func public @two_cta_ctas_per_cga_tma_loads(%a_desc: !tt.tensordesc<128x64xbf16, #shared>, %b_desc: !tt.tensordesc<64x64xbf16, #shared>, %k_tiles: i32, %off_m: i32, %off_n: i32) -> tensor<128x128xf32, #linear> {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #linear>
+    %acc, %acc_tok = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %init_tok = ttng.tmem_store %cst, %acc[%acc_tok], %true : tensor<128x128xf32, #linear> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %last = scf.for %k = %c0_i32 to %k_tiles step %c1_i32 iter_args(%tok = %init_tok) -> (!ttg.async.token) : i32 {
+      %off_k = arith.muli %k, %c64_i32 : i32
+      %a = tt.descriptor_load %a_desc[%off_m, %off_k] {two_cta_load} : !tt.tensordesc<128x64xbf16, #shared> -> tensor<128x64xbf16, #blocked>
+      %a_sh = ttg.local_alloc %a : (tensor<128x64xbf16, #blocked>) -> !ttg.memdesc<128x64xbf16, #shared, #smem>
+      %b = tt.descriptor_load %b_desc[%off_k, %off_n] {two_cta_b, two_cta_load} : !tt.tensordesc<64x64xbf16, #shared> -> tensor<64x64xbf16, #blocked>
+      %b_sh = ttg.local_alloc %b : (tensor<64x64xbf16, #blocked>) -> !ttg.memdesc<64x64xbf16, #shared, #smem>
+      %mma_tok = ttng.tc_gen5_mma %a_sh, %b_sh, %acc[%tok], %true, %true {two_ctas} : !ttg.memdesc<128x64xbf16, #shared, #smem>, !ttg.memdesc<64x64xbf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      scf.yield %mma_tok : !ttg.async.token
+    }
+    %res, %res_tok = ttng.tmem_load %acc[%last] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #linear>
+    tt.return %res : tensor<128x128xf32, #linear>
+  }
+}
