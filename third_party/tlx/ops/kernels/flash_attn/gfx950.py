@@ -593,6 +593,12 @@ def _attn_dot_pv_mfma(acc, p_dot, v_dot):
     return tl.dot(p_dot, v_dot, acc)
 
 
+@triton.constexpr_function
+def _split_pv_mma(num_warps):
+    # MFMA layout of the split BM256 / D64 P-by-V dots (two D64 accumulator tiles).
+    return tlx.amd_mfma_layout(version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[num_warps, 1])
+
+
 @triton.jit
 def _attn_dot_pv_mfma_split(acc, p_dot, v_dot):
     """Accumulate one D64 half of the BM256/BN64/D128 P-by-V dot."""
@@ -603,12 +609,7 @@ def _attn_dot_pv_mfma_split(acc, p_dot, v_dot):
     tl.static_assert(v_dot.shape[0] == 64)
     tl.static_assert(v_dot.shape[1] == acc.shape[1])
     tl.static_assert(tlx.num_warps() == 8)
-    mma: tl.constexpr = tlx.amd_mfma_layout(
-        version=4,
-        instr_shape=[32, 32, 16],
-        transposed=True,
-        warps_per_cta=[tlx.num_warps(), 1],
-    )
+    mma: tl.constexpr = _split_pv_mma(tlx.num_warps())
     p_layout: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=4)
     v_layout: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=4)
     p_dot = tlx.require_layout(p_dot, p_layout, pin=False)
@@ -1168,7 +1169,19 @@ def _attn_inner_pipelined(
             tlx.async_load_wait_group(1)
 
             with tlx.warp_pipeline_stage("mem1", priority=1):
-                v_dot = tlx.local_load(tlx.local_view(v_buf, cur_slot), relaxed=True)
+                if SPLIT_PV:
+                    # Load each D64 half of V straight from LDS into the split P-by-V dot layout. Splitting the
+                    # loaded tile in registers needs a cross-warp layout conversion through shared memory, whose
+                    # CTA barrier cannot pair across the pipelined wave groups.
+                    split_v_layout: tl.constexpr = tlx.dot_operand_layout(1, _split_pv_mma(tlx.num_warps()), k_width=4)
+                    HALF_D: tl.constexpr = q.shape[1] // 2
+                    v_tile = tlx.local_view(v_buf, cur_slot)
+                    v_sub0 = tlx.local_load(tlx.local_slice(v_tile, [0, 0], [BLOCK_N, HALF_D]), layout=split_v_layout,
+                                            relaxed=True)
+                    v_sub1 = tlx.local_load(tlx.local_slice(v_tile, [0, HALF_D], [BLOCK_N, HALF_D]),
+                                            layout=split_v_layout, relaxed=True)
+                else:
+                    v_dot = tlx.local_load(tlx.local_view(v_buf, cur_slot), relaxed=True)
                 if MASK_STEPS:
                     tok_k = tlx.async_load(
                         k_ptrs + ack_n * stride_kn,
@@ -1181,15 +1194,6 @@ def _attn_inner_pipelined(
 
             with tlx.warp_pipeline_stage("dot2", priority=0):
                 if SPLIT_PV:
-                    split_mma: tl.constexpr = tlx.amd_mfma_layout(
-                        version=4,
-                        instr_shape=[32, 32, 16],
-                        transposed=True,
-                        warps_per_cta=[tlx.num_warps(), 1],
-                    )
-                    split_v_layout: tl.constexpr = tlx.dot_operand_layout(1, split_mma, k_width=4)
-                    v_dot = tlx.require_layout(v_dot, split_v_layout, pin=False)
-                    v_sub0, v_sub1 = tl.split(v_dot.reshape([64, 2, 64]).permute(0, 2, 1))
                     acc_sub0 = _attn_dot_pv_mfma_split(state.acc, p_dot, v_sub0)
                     state = SoftmaxState(acc_sub0, state.l_i, state.m_i)
                     state, p_c, alpha_c = state.vec1(
@@ -1251,14 +1255,8 @@ def _attn_inner_pipelined(
                     tlx.async_load_commit_group([tok_v])
 
         if SPLIT_PV:
-            split_pv_layout: tl.constexpr = tlx.amd_mfma_layout(
-                version=4,
-                instr_shape=[32, 32, 16],
-                transposed=True,
-                warps_per_cta=[tlx.num_warps(), 1],
-            )
-            acc = tl.join(state.acc, acc_sub1).permute(0, 2, 1).reshape([state.acc.shape[0], 128])
-            acc = tlx.require_layout(acc, split_pv_layout, pin=False)
+            acc = tl.join(state.acc, acc_sub1).permute(0, 2, 1).reshape([state.acc.shape[0], q.shape[1]])
+            acc = tlx.require_layout(acc, _split_pv_mma(tlx.num_warps()), pin=False)
             state = SoftmaxState(acc, state.l_i, state.m_i)
 
     if USE_ONE_TILE_PREFIX_DRAIN:
