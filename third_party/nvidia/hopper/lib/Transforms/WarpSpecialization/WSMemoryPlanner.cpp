@@ -4,6 +4,7 @@
 #include "WarpSpecializationPipeline.h"
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -22,6 +23,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/CheckedArithmetic.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/JSON.h"
@@ -1613,12 +1615,65 @@ static unsigned getTmaReduceStagingCopies() {
   return n < 1 ? 0u : static_cast<unsigned>(n);
 }
 
-static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
-                                        SmallVector<Channel *> &channels,
-                                        triton::FuncOp funcOp,
-                                        unsigned numBuffers,
-                                        unsigned smemBudget,
-                                        unsigned outerSmemBudget) {
+// Whether `forOp` runs at most once per program: a signed-compare
+// `for i = lb to ub step s` with constant `ub` and `s > 0`, and `lb` a constant
+// or the program id (which is non-negative), such that `ub - lb <= s`. A
+// persistent tile loop has this form when the launch has a program per tile.
+static bool runsAtMostOncePerProgram(scf::ForOp forOp) {
+  if (forOp.getUnsignedCmp())
+    return false;
+  std::optional<int64_t> ub = getConstantIntValue(forOp.getUpperBound());
+  std::optional<int64_t> step = getConstantIntValue(forOp.getStep());
+  if (!ub || !step || *step <= 0)
+    return false;
+  int64_t minLb = 0;
+  if (std::optional<int64_t> lb = getConstantIntValue(forOp.getLowerBound()))
+    minLb = *lb;
+  else if (!forOp.getLowerBound().getDefiningOp<triton::GetProgramIdOp>())
+    return false;
+  std::optional<int64_t> span = llvm::checkedSub(*ub, minLb);
+  return span && *span <= *step;
+}
+
+// Whether every loop around `op` runs at most once per program. An op outside
+// any loop (a non-persistent kernel) qualifies.
+static bool executesAtMostOncePerProgram(Operation *op) {
+  for (Operation *p = op->getParentOp(); p && !isa<triton::FuncOp>(p);
+       p = p->getParentOp()) {
+    if (auto forOp = dyn_cast<scf::ForOp>(p)) {
+      if (!runsAtMostOncePerProgram(forOp))
+        return false;
+    } else if (isa<LoopLikeOpInterface>(p)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Whether each staging buffer of a fused TMA store group is written and stored
+// at most once per program, so that its slots are never reused across tiles.
+static bool isSingleTileStagingGroup(ArrayRef<unsigned> indices,
+                                     SmallVector<WSBuffer> &wsBuffers,
+                                     SmallVector<Channel *> &channels) {
+  for (unsigned idx : indices) {
+    Channel *ch = findChannelForOp(wsBuffers[idx].allocOp, channels);
+    if (!ch || !ch->getSrcOp())
+      return false;
+    SmallVector<Operation *> ops;
+    ch->getDstOps(ops);
+    if (Operation *dst = ch->getDstOp())
+      ops.push_back(dst);
+    ops.push_back(ch->getSrcOp());
+    if (!llvm::all_of(ops, executesAtMostOncePerProgram))
+      return false;
+  }
+  return true;
+}
+
+static void increaseFusedEpilogueCopies(
+    SmallVector<WSBuffer> &wsBuffers, SmallVector<Channel *> &channels,
+    triton::FuncOp funcOp, unsigned numBuffers, unsigned smemBudget,
+    unsigned outerSmemBudget, unsigned singleTileSmemBudget) {
   // Staging-depth search axis: cap the bump target (K|S/budget still enforced).
   if (unsigned cap = getStagingCopiesCap())
     numBuffers = std::min(numBuffers, cap);
@@ -1692,7 +1747,20 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       // Ordinary 2CTA TMA stores have one completion phase per paired-CTA
       // tile, not one cluster-aware phase per circular staging slot. Restrict
       // every such group, including a single-subtile group, to one copy.
-      if (twoCTAs && wsBuffers[indices.front()].tmaStaging == 1) {
+      // Exception: when every staging write and store runs at most once per
+      // program (at most one tile per CTA), each subtile's store must drain
+      // before the next subtile can be staged, and with no other tile to
+      // overlap that serialized drain it is on the kernel's critical path.
+      // Such a group gets up to one slot per subtile from the SMEM left after
+      // the TMA-fed operand rings reach their depth. Slots reused within the
+      // tile (fewer slots than subtiles) rotate through the same per-slot
+      // barriers and store waits as 1-CTA staging. Kernels with several tiles
+      // per CTA keep one copy: there, extra slots slowed store-bound kernels.
+      bool twoCTAStaging =
+          twoCTAs && wsBuffers[indices.front()].tmaStaging == 1;
+      bool singleTile = twoCTAStaging &&
+                        isSingleTileStagingGroup(indices, wsBuffers, channels);
+      if (twoCTAStaging && !singleTile) {
         unsigned requiredCopies = 1;
         for (unsigned idx : indices) {
           requiredCopies = std::max(requiredCopies, wsBuffers[idx].numCopies);
@@ -1746,6 +1814,9 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       unsigned firstTmaStaging = wsBuffers[indices[0]].tmaStaging;
       unsigned targetNumBuffers =
           firstTmaStaging == 2 ? tmaReduceNumBuffers : numBuffers;
+      // A single-tile 2CTA group has no use for more slots than subtiles.
+      if (singleTile)
+        targetNumBuffers = std::min<unsigned>(targetNumBuffers, indices.size());
 
       // Defensive K | S cap for same-partition (wait_group-drained) TMA
       // staging. Such staging rotates S = indices.size() subtiles through K =
@@ -1839,6 +1910,8 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
         unsigned tierBudget = pri == WSBufferPriority::P3_InnerTMAStaging
                                   ? smemBudget
                                   : outerSmemBudget;
+        if (singleTile)
+          tierBudget = std::min(tierBudget, singleTileSmemBudget);
         if (totalSmem <= tierBudget) {
           LDBG("Phase 3.7:     bufferId=" << bufferId << " copies=" << tryCopies
                                           << " totalSmem=" << totalSmem
@@ -2995,7 +3068,8 @@ static unsigned allocateSmemBuffers(
   };
   auto runCopyPhases = [&](unsigned outerStagingBudget) {
     increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
-                                epilogueBudget, outerStagingBudget);
+                                epilogueBudget, outerStagingBudget,
+                                outerEpilogueBudget);
 
     LDBG("Phase 3.7 epilogue copies complete: totalSmem="
          << computeTotalSmem(wsBuffers));
@@ -3220,8 +3294,10 @@ static unsigned allocateSmemBuffers(
     nextBufferId = preCopyNextBufferId;
     runCopyPhases(outerEpilogueBudget);
     // Give outer-loop staging whatever the operand ring could not use.
+    // The operand rings are already planned here, so single-tile 2CTA staging
+    // may take whatever they left.
     increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
-                                epilogueBudget, smemBudget);
+                                epilogueBudget, smemBudget, smemBudget);
     unsigned operandFirstMin = minMMAOperandCopies();
     LDBG("Phase 4: min MMA operand copies default="
          << defaultMin << " operand-first=" << operandFirstMin);
