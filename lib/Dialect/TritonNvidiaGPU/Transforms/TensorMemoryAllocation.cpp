@@ -121,23 +121,33 @@ private:
 
 static Interval<int> getLiveIntervals(Value value, Liveness &liveness,
                                       DenseMap<Operation *, int> &operationId) {
-  auto liveOperations = liveness.resolveLiveness(value);
-  // Views and selects keep their possible source allocations live.
-  SmallVector<Operation *> users(value.getUsers());
-  // Select/view paths can converge on shared users.
-  DenseSet<Operation *> seen;
-  while (!users.empty()) {
-    Operation *user = users.pop_back_val();
-    if (!user->hasTrait<OpTrait::MemDescViewTrait>() &&
-        !isa<arith::SelectOp>(user))
+  // Views, selects and branch operands keep their possible source allocations
+  // live, so walk every value that may alias `value`. A branch forwards the
+  // allocation to a successor block argument, which happens after control flow
+  // is lowered to cf, e.g. when region simplification merges two blocks that
+  // differ only in which allocation they use.
+  SmallVector<Operation *> liveOperations;
+  SmallVector<Value> worklist{value};
+  DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!seen.insert(v).second)
       continue;
-    if (!seen.insert(user).second)
-      continue;
-    auto usersLivness = liveness.resolveLiveness(user->getResult(0));
-    liveOperations.insert(liveOperations.end(), usersLivness.begin(),
-                          usersLivness.end());
-    users.append(user->getResult(0).getUsers().begin(),
-                 user->getResult(0).getUsers().end());
+    auto live = liveness.resolveLiveness(v);
+    liveOperations.append(live.begin(), live.end());
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user->hasTrait<OpTrait::MemDescViewTrait>() ||
+          isa<arith::SelectOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      if (auto br = dyn_cast<BranchOpInterface>(user)) {
+        if (std::optional<BlockArgument> arg =
+                br.getSuccessorBlockArgument(use.getOperandNumber()))
+          worklist.push_back(*arg);
+      }
+    }
   }
   auto minId = std::numeric_limits<int>::max();
   auto maxId = std::numeric_limits<int>::min();
@@ -347,6 +357,16 @@ allocateTMem(Operation *parentOp,
   Liveness liveness(parentOp);
   std::multimap<int, TMemChunk> intervalLiverangeEnd;
   DenseMap<TMEMAllocOp, TMemChunk> allocChunks;
+  // Linear scan needs the allocations in order of live-range start. An
+  // allocation forwarded to a block argument can be live before its definition
+  // in program order, so sort by the computed start.
+  DenseMap<TMEMAllocOp, Interval<int>> liveIntervals;
+  for (TMEMAllocOp alloc : allocs)
+    liveIntervals.try_emplace(alloc,
+                              getLiveIntervals(alloc, liveness, operationId));
+  llvm::stable_sort(allocs, [&](TMEMAllocOp a, TMEMAllocOp b) {
+    return liveIntervals.at(a).start() < liveIntervals.at(b).start();
+  });
   // Implement a linear scan first fit algorithm. We expect that fragmentation
   // won't be a problem, if it is this should be revisited.
   for (auto it = allocs.begin(), e = allocs.end(); it != e; ++it) {
@@ -366,7 +386,7 @@ allocateTMem(Operation *parentOp,
       }
     }
 
-    Interval<int> liveInterval = getLiveIntervals(alloc, liveness, operationId);
+    Interval<int> liveInterval = liveIntervals.at(alloc);
     auto memDescType = alloc.getType();
     TMemAllocation allocSize = getTmemAllocSizes(memDescType);
     updateMap(memoryMap, liveInterval, intervalLiverangeEnd);
