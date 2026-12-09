@@ -2204,30 +2204,9 @@ replaceUsesWithLocalLoad(OpBuilder &builder, OpResult old,
                          TypedValue<ttg::AsyncTokenType> token) {
   //  Remove redundant local_load -> local_alloc
   auto allocTy = alloc.getType();
-  // The fold retypes the local_alloc's users to `alloc`'s type, which may be
-  // mutable where the local_alloc is not. That is fine for ops, but a value
-  // that crosses a region boundary (e.g. the buffer a software-pipelined loop
-  // carries to its next iteration: a loop init operand or a yield operand)
-  // would no longer match the type of the block argument / result it flows
-  // into. Keep such local_allocs.
-  std::function<bool(Value)> crossesRegionBoundary = [&](Value v) {
-    for (Operation *u : v.getUsers()) {
-      if (u->hasTrait<OpTrait::IsTerminator>() ||
-          isa<RegionBranchOpInterface>(u))
-        return true;
-      if (u->hasTrait<OpTrait::MemDescViewTrait>() &&
-          llvm::any_of(u->getResults(), crossesRegionBoundary))
-        return true;
-    }
-    return false;
-  };
   SmallVector<ttg::LocalAllocOp> allocsToErase;
   for (Operation *user : old.getUsers()) {
     if (auto userAlloc = dyn_cast<ttg::LocalAllocOp>(user)) {
-      if (userAlloc.getType().getMutableMemory() !=
-              allocTy.getMutableMemory() &&
-          crossesRegionBoundary(userAlloc.getResult()))
-        continue;
       auto userAllocTy = userAlloc.getType();
 
       auto allocEnc = dyn_cast<ttg::LayoutEncodingTrait>(allocTy.getEncoding());
