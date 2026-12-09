@@ -24,7 +24,7 @@
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // BCAST-LABEL: @while_atomic_broadcast
   // A single function-scope SMEM slot carries the broadcast tile id.
-  // BCAST: ttg.local_alloc : () -> !ttg.memdesc<1xi32
+  // BCAST: ttg.local_alloc {ttg.tile_broadcast_slot} : () -> !ttg.memdesc<1xi32
   // The nested TMA loads pin the owner partition.
   // BCAST: tt.descriptor_load {{.*}}async_task_id = array<i32: [[LOAD:[0-9]+]]>
   // The run-once atomic executes in exactly one (the TMA-load) partition...
@@ -44,7 +44,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // DEPTH2-LABEL: @while_atomic_broadcast
   // tile-prefetch-depth=2 tags the slot for 2-deep multi-buffering (consumed by
   // the memory planner later in the full pipeline).
-  // DEPTH2: ttg.local_alloc {ttg.atomic_broadcast_copies = 2 : i32}
+  // DEPTH2: ttg.local_alloc {ttg.atomic_broadcast_copies = 2 : i32, ttg.tile_broadcast_slot}
   // DEPTH2: tt.atomic_rmw
   // DEPTH2-NOT: tt.atomic_rmw
   // DEPTH2: tt.unsplat

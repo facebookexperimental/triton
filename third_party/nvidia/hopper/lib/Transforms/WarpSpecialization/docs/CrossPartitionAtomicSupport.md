@@ -75,7 +75,12 @@ The producer→consumer synchronization is **not** hand-synthesized. Because the
 cross-partition SMEM dependency, `doCodePartition` turns it into (N) SMEM
 channels with the correct full/empty mbarriers and phase — i.e. the broadcast is
 expressed in terms of an existing, tested AutoWS channel rather than a bespoke
-handshake.
+handshake. The slot `local_alloc` carries `ttg.tile_broadcast_slot`: since every
+consumer reads each slot use exactly once at the same point of the loop,
+`createToken` gives all consumers one shared token, i.e. one full/empty mbarrier
+pair per slot whose empty barrier counts one arrival per consumer partition
+(`ttg.token_num_consumers`), and the owner publishes each tile id with one empty
+wait and one full arrive.
 
 ### Case 3 — graceful reject
 
