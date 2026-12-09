@@ -146,6 +146,7 @@ tt.func @tma_gather(%arg0: !tt.tensordesc<1x128xbf16, #nvmma_128>, %arg1: tensor
 
 // CHECK-LABEL: @tma_scatter
 tt.func @tma_scatter(%arg0: !tt.tensordesc<1x128xbf16, #nvmma_128>, %arg1: tensor<32xi32, #offsets>, %arg2: i32, %arg3: tensor<32x128xbf16, #blocked1>) {
+  // CHECK-NEXT: ttng.prefetch_tensormap %arg0
   // CHECK-NEXT: [[SRC:%.*]] = ttg.local_alloc %arg3
   // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
   // CHECK-NEXT: ttng.async_tma_scatter %arg0[%arg1, %arg2] [[SRC]]
@@ -342,5 +343,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @tma_cache_fractional(%desc: !tma_cache_desc, %coord: i32) -> tensor<16x64xf16, #cache_blocked> {
     %v = tt.descriptor_load %desc[%coord, %coord] {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tma_cache_desc -> tensor<16x64xf16, #cache_blocked>
     tt.return %v : tensor<16x64xf16, #cache_blocked>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#nvmma_32 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // Host-side descriptors (kernel params) are prefetched at kernel entry;
+  // unused ones and private functions are left alone.
+  // CHECK-LABEL: prefetch_host_descriptors
+  tt.func public @prefetch_host_descriptors(%arg0: !tt.tensordesc<8x32xi8, #nvmma_32>, %arg1: !tt.tensordesc<8x32xi8, #nvmma_32>, %arg2: i32) -> tensor<8x32xi8, #blocked> {
+    // CHECK-NEXT: ttng.prefetch_tensormap %arg0
+    // CHECK-NOT: ttng.prefetch_tensormap
+    %l = tt.descriptor_load %arg0[%arg2, %arg2] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+    tt.return %l : tensor<8x32xi8, #blocked>
+  }
+  // CHECK-LABEL: keep_existing_prefetch
+  tt.func public @keep_existing_prefetch(%arg0: !tt.tensordesc<8x32xi8, #nvmma_32>, %arg2: i32) -> tensor<8x32xi8, #blocked> {
+    // CHECK: ttng.prefetch_tensormap %arg0
+    // CHECK-NOT: ttng.prefetch_tensormap
+    ttng.prefetch_tensormap %arg0 : !tt.tensordesc<8x32xi8, #nvmma_32>
+    %l = tt.descriptor_load %arg0[%arg2, %arg2] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+    tt.return %l : tensor<8x32xi8, #blocked>
+  }
+  // CHECK-LABEL: no_prefetch_private
+  // CHECK-NOT: ttng.prefetch_tensormap
+  tt.func private @no_prefetch_private(%arg0: !tt.tensordesc<8x32xi8, #nvmma_32>, %arg2: i32) -> tensor<8x32xi8, #blocked> {
+    %l = tt.descriptor_load %arg0[%arg2, %arg2] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+    tt.return %l : tensor<8x32xi8, #blocked>
   }
 }
