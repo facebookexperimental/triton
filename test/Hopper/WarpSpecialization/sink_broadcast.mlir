@@ -110,3 +110,60 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %add : tensor<64x256xf32, #linear>
   }
 }
+
+// -----
+
+// A per-row statistic load (one distinct value per thread; the register bases
+// along the size-1 dimension only replicate it) stays above the accumulator
+// read so it is issued early. Only its broadcast sinks to the user. A
+// full-row load still sinks with its broadcast.
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0], [0, 64]], block = []}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: @keep_small_load_early
+  tt.func @keep_small_load_early(%row_ptrs: tensor<128x1x!tt.ptr<f32>, #linear>,
+                                 %col_ptrs: tensor<1x128x!tt.ptr<f32>, #linear>,
+                                 %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>)
+                                 -> tensor<128x128xf32, #linear> {
+    // CHECK: %[[ROW:.*]] = tt.load %{{.*}} : tensor<128x1x!tt.ptr<f32>, #linear>
+    // CHECK-NEXT: %[[TMEM:.*]] = ttng.tmem_load
+    // CHECK-NEXT: %[[RBCAST:.*]] = tt.broadcast %[[ROW]]
+    // CHECK-NEXT: %[[MUL:.*]] = arith.mulf %[[TMEM]], %[[RBCAST]]
+    // CHECK-NEXT: %[[COL:.*]] = tt.load %{{.*}} : tensor<1x128x!tt.ptr<f32>, #linear>
+    // CHECK-NEXT: %[[CBCAST:.*]] = tt.broadcast %[[COL]]
+    // CHECK-NEXT: arith.addf %[[MUL]], %[[CBCAST]]
+    %row = tt.load %row_ptrs : tensor<128x1x!tt.ptr<f32>, #linear>
+    %col = tt.load %col_ptrs : tensor<1x128x!tt.ptr<f32>, #linear>
+    %row_bcast = tt.broadcast %row : tensor<128x1xf32, #linear> -> tensor<128x128xf32, #linear>
+    %col_bcast = tt.broadcast %col : tensor<1x128xf32, #linear> -> tensor<128x128xf32, #linear>
+    %load = ttng.tmem_load %acc : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #linear>
+    %mul = arith.mulf %load, %row_bcast : tensor<128x128xf32, #linear>
+    %add = arith.addf %mul, %col_bcast : tensor<128x128xf32, #linear>
+    tt.return %add : tensor<128x128xf32, #linear>
+  }
+}
+
+// -----
+
+// The same rule on a Hopper wgmma accumulator layout, where a [128, 1] row
+// statistic holds 4 distinct values per thread (replicated across the
+// columns each thread owns).
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 128, 16]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: @keep_small_load_early_wgmma
+  tt.func @keep_small_load_early_wgmma(%row_ptrs: tensor<128x1x!tt.ptr<f32>, #mma>,
+                                       %x: tensor<128x128xf32, #mma>)
+                                       -> tensor<128x128xf32, #mma> {
+    // CHECK: %[[ROW:.*]] = tt.load %{{.*}} : tensor<128x1x!tt.ptr<f32>, #mma>
+    // CHECK-NEXT: %[[SQ:.*]] = arith.mulf
+    // CHECK-NEXT: %[[BCAST:.*]] = tt.broadcast %[[ROW]]
+    // CHECK-NEXT: arith.mulf %[[SQ]], %[[BCAST]]
+    %row = tt.load %row_ptrs : tensor<128x1x!tt.ptr<f32>, #mma>
+    %bcast = tt.broadcast %row : tensor<128x1xf32, #mma> -> tensor<128x128xf32, #mma>
+    %sq = arith.mulf %x, %x : tensor<128x128xf32, #mma>
+    %r = arith.mulf %sq, %bcast : tensor<128x128xf32, #mma>
+    tt.return %r : tensor<128x128xf32, #mma>
+  }
+}
