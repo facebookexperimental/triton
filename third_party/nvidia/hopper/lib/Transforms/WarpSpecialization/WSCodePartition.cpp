@@ -1155,6 +1155,18 @@ void createToken(
                                        group->channels.end());
     }
 
+    // Every consumer of a tile-id broadcast slot reads each slot use exactly
+    // once, at the same point of the loop, so all consumers can share one token
+    // (one full/empty barrier pair per slot). Only for a channel of its own: in
+    // a reuse group the other channels' consumers release on their own uses.
+    bool sharedBroadcastToken =
+        reuseGrp < 0 && llvm::all_of(channelsForComm, [](Channel *c) {
+          Operation *alloc = c->getAllocOp();
+          return alloc && alloc->hasAttr(kTileBroadcastSlotAttrName);
+        });
+    Value sharedToken;
+    DenseSet<int> sharedTokenConsumers;
+
     // Check if the channel group needs token-based synchronization.
     // Reuse groups share one CommChannel, so this must consider every channel
     // in the group. Otherwise the representative channel can drop consumer task
@@ -1216,6 +1228,11 @@ void createToken(
           consumerOp->dump();
         });
         // Need token only when we are not using inline barriers
+        if (sharedBroadcastToken && sharedToken && !useGen5Barrier &&
+            !commChannel.tokens.count(consumerAsyncTaskId)) {
+          commChannel.tokens[consumerAsyncTaskId] = sharedToken;
+          sharedTokenConsumers.insert(consumerAsyncTaskId);
+        }
         if ((!hasProdBar || !useGen5Barrier) &&
             !commChannel.tokens.count(consumerAsyncTaskId)) {
           ttnvws::TokenLoadType tokenLoadType;
@@ -1249,6 +1266,10 @@ void createToken(
                                             commSourceChannel->getNumBuffers(),
                                             tokenLoadType);
           commChannel.tokens[consumerAsyncTaskId] = v;
+          if (sharedBroadcastToken && !useGen5Barrier) {
+            sharedToken = v;
+            sharedTokenConsumers.insert(consumerAsyncTaskId);
+          }
         }
 
         if (useGen5Barrier &&
@@ -1260,6 +1281,11 @@ void createToken(
         }
       }
     }
+
+    if (sharedToken && sharedTokenConsumers.size() > 1)
+      sharedToken.getDefiningOp()->setAttr(
+          kTokenNumConsumersAttrName,
+          builder.getI32IntegerAttr(sharedTokenConsumers.size()));
 
     // Channels in the group share the same set of tokens.
     for (auto &c : it->second) {
@@ -1947,6 +1973,10 @@ DenseMap<Channel *, Value> createBufferForAllocs(
     if (oldAllocOp->getAttr("buffer.tmaStaging"))
       buffer.getDefiningOp()->setAttr("buffer.tmaStaging",
                                       oldAllocOp->getAttr("buffer.tmaStaging"));
+    if (oldAllocOp->hasAttr(kTileBroadcastSlotAttrName))
+      buffer.getDefiningOp()->setAttr(
+          kTileBroadcastSlotAttrName,
+          oldAllocOp->getAttr(kTileBroadcastSlotAttrName));
     if (oldAllocOp->getAttr("allocation.reuseTarget"))
       buffer.getDefiningOp()->setAttr(
           "allocation.reuseTarget",
@@ -4332,7 +4362,12 @@ void insertAsyncComm(
       }
     }
 
+    // Consumers sharing one token (tile-id broadcast) get one producer
+    // acquire/commit pair, not one per consumer.
+    DenseSet<Value> producerTokensEmitted;
     for (const auto &token : commChannel.tokens) {
+      if (!producerTokensEmitted.insert(token.second).second)
+        continue;
       // If the producer lives inside a tile body, only the first sibling that
       // shares this (tile region, token) emits the producer-side ops; later
       // siblings skip them (see emittedSubtiledProducerTokens above).
@@ -6424,6 +6459,10 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   DenseMap<Channel *, CommChannel> tokenMap;
   createToken(channelsGroupedByConsumers, orderedChannels, funcOp, copyOpMap,
               tokenMap, &config);
+  // The tile-broadcast marker is only needed to share the broadcast token.
+  funcOp.walk([](ttg::LocalAllocOp alloc) {
+    alloc->removeAttr(kTileBroadcastSlotAttrName);
+  });
   LLVM_DEBUG({
     LDBG("\n\nafter createToken");
     funcOp.dump();

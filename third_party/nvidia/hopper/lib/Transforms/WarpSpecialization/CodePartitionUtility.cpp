@@ -38,6 +38,7 @@ void removeWarpSpecMetadata(triton::FuncOp funcOp) {
       kPartitionTypesAttrName,
       kAsyncTaskIdAttrName,
       kAtomicBroadcastCopiesAttrName,
+      kTileBroadcastSlotAttrName,
   };
   funcOp->walk([&](Operation *op) {
     for (StringRef name : kWSMetadataAttrs)

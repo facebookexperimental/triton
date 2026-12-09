@@ -189,6 +189,12 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
     // containing ProducerCommit and ConsumerRelease. What if a token has
     // multiple producers or consumers? Check if num_warps agree.
     unsigned producerWarps = 0, consumerWarps = 0;
+    // Consumer partitions sharing this token (tile-id broadcast): each one
+    // arrives once on the empty barrier.
+    unsigned numConsumers = 1;
+    if (auto attr = createTokenOp->getAttrOfType<IntegerAttr>(
+            kTokenNumConsumersAttrName))
+      numConsumers = attr.getInt();
     SmallVector<Operation *> usersForToken;
     for (OpOperand &use : createTokenOp.getResult().getUses()) {
       Operation *user = use.getOwner();
@@ -247,8 +253,27 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
                  dyn_cast<ttnvws::ConsumerWaitOp>(user) ||
                  dyn_cast<ttng::TMAStoreTokenWaitOp>(user)) {
         auto nWarps = mlir::triton::gpu::lookupNumWarps(user);
-        assert(consumerWarps == 0 || consumerWarps == nWarps);
+        // A token shared by several consumer partitions may span partitions
+        // with different warp counts.
+        assert(numConsumers > 1 || consumerWarps == 0 ||
+               consumerWarps == nWarps);
         consumerWarps = nWarps;
+      }
+    }
+
+    // A shared token's empty barrier counts one arrival per consumer partition,
+    // so exactly that many partitions must release it.
+    if (numConsumers > 1) {
+      DenseSet<int> releasingTasks;
+      for (Operation *user : usersForToken)
+        if (isa<ttnvws::ConsumerReleaseOp>(user))
+          for (AsyncTaskId id : getAsyncTaskIds(user))
+            releasingTasks.insert(id);
+      if (releasingTasks.size() != numConsumers) {
+        createTokenOp.emitError("shared token expects ")
+            << numConsumers << " releasing partitions, found "
+            << releasingTasks.size();
+        llvm::report_fatal_error("shared WS token consumer count mismatch");
       }
     }
 
@@ -269,7 +294,7 @@ void lowerTokenOperations(Operation *parentOp, int numCTAs,
       Value barrierEmptyView = ttg::MemDescIndexOp::create(
           builder, loc, singleBarrierMemDescType, bufferEmptyArray, idx);
       ttng::InitBarrierOp::create(builder, loc, barrierEmptyView,
-                                  1); // bufferEmptyCount);
+                                  numConsumers);
     }
 
     assert(numCTAs == 1 && "remote CTA is not supported yet");

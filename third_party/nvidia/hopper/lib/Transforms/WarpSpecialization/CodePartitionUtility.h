@@ -29,6 +29,20 @@ namespace tt = mlir::triton;
 constexpr llvm::StringLiteral kAtomicBroadcastCopiesAttrName =
     "ttg.atomic_broadcast_copies";
 
+// Unit attribute stamped by WSAtomicBroadcast on every dynamic-persistent
+// tile-id broadcast slot's `local_alloc` (atomic tile counter or CLC fetch).
+// Every consumer partition reads each slot use exactly once, at the same point
+// of the loop, so createToken gives all consumers one shared full/empty barrier
+// pair per slot (empty counts one arrival per consumer) instead of a pair per
+// consumer.
+constexpr llvm::StringLiteral kTileBroadcastSlotAttrName =
+    "ttg.tile_broadcast_slot";
+
+// Discardable i32 attribute on an `nvws.create_token` shared by this many
+// consumer partitions: its empty barriers expect one arrival per consumer.
+constexpr llvm::StringLiteral kTokenNumConsumersAttrName =
+    "ttg.token_num_consumers";
+
 // Strip every warp-specialization metadata attribute that AutoWS stamps on
 // ops/loops. Every graceful-reject path must call this so the downstream
 // tritongpu-pipeline pass sees a plain, compilable non-WS kernel; a leftover WS
