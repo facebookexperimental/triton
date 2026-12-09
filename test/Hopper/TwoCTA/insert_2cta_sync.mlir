@@ -1048,3 +1048,112 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A bound computed in the tile loop from values that do not change across tiles
+// keeps the trip count fixed, so the nest is accepted.
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  // CHECK-LABEL: @test_invariant_bound_computed_in_outer_loop
+  // CHECK: ttng.map_to_remote_buffer
+  // CHECK: ttng.arrive_barrier
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.tc_gen5_mma
+  tt.func @test_invariant_bound_computed_in_outer_loop(
+      %a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+      %b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token, %k_tiles: i32, %num_tiles: i32) {
+    ttg.warp_specialize(%a, %b, %acc, %acc_tok, %k_tiles, %num_tiles)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%part_a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+               %part_b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+               %part_acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+               %part_acc_tok: !ttg.async.token, %part_k_tiles: i32, %part_num_tiles: i32) num_warps(4) {
+      %true = arith.constant true
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %c2_i32 = arith.constant 2 : i32
+      scf.for %tile = %c0_i32 to %part_num_tiles step %c1_i32 : i32 {
+        %k_hi = arith.subi %part_k_tiles, %c1_i32 : i32
+        scf.for %sub = %c0_i32 to %c2_i32 step %c1_i32 : i32 {
+          scf.for %k = %c0_i32 to %k_hi step %c1_i32 : i32 {
+            %tok = ttng.tc_gen5_mma %part_a, %part_b, %part_acc[%part_acc_tok], %true, %true {two_ctas} :
+              !ttg.memdesc<128x64xf16, #shared, #smem>,
+              !ttg.memdesc<64x128xf16, #shared1, #smem>,
+              !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+          }
+        }
+      }
+      ttg.warp_return
+    } : (!ttg.memdesc<128x64xf16, #shared, #smem>,
+         !ttg.memdesc<64x128xf16, #shared1, #smem>,
+         !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         !ttg.async.token, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// A warp_specialize inside a loop with the 2-CTA MMA in a loop of its own inside
+// the partition: the barrier lives for one warp_specialize, so only the inner
+// loop sets the phase and nothing from outside the partition is needed.
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  // CHECK-LABEL: @test_ws_in_loop_mma_in_partition_loop
+  // CHECK: scf.for
+  // CHECK: ttng.init_barrier
+  // CHECK: ttg.warp_specialize
+  // CHECK: partition0
+  // CHECK: scf.for
+  // CHECK: ttng.map_to_remote_buffer
+  // CHECK: ttng.arrive_barrier
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.tc_gen5_mma
+  tt.func @test_ws_in_loop_mma_in_partition_loop(%a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+      %b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token, %k_tiles: i32, %num_tiles: i32) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    scf.for %tile = %c0_i32 to %num_tiles step %c1_i32 : i32 {
+      ttg.warp_specialize(%a, %b, %acc, %acc_tok, %k_tiles)
+      default {
+        ttg.warp_yield
+      }
+      partition0(%part_a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+               %part_b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+               %part_acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+               %part_acc_tok: !ttg.async.token, %part_k_tiles: i32) num_warps(4) {
+        %true = arith.constant true
+        %c0 = arith.constant 0 : i32
+        %c1 = arith.constant 1 : i32
+        scf.for %k = %c0 to %part_k_tiles step %c1 : i32 {
+          %tok = ttng.tc_gen5_mma %part_a, %part_b, %part_acc[%part_acc_tok], %true, %true {two_ctas} :
+            !ttg.memdesc<128x64xf16, #shared, #smem>,
+              !ttg.memdesc<64x128xf16, #shared1, #smem>,
+              !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+        }
+        ttg.warp_return
+      } : (!ttg.memdesc<128x64xf16, #shared, #smem>,
+         !ttg.memdesc<64x128xf16, #shared1, #smem>,
+         !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         !ttg.async.token, i32) -> ()
+    }
+    tt.return
+  }
+}
