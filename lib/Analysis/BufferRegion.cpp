@@ -654,14 +654,27 @@ std::optional<BufferRegionView>
 BufferRegionAnalysis::getWholeAllocView(Value allocationValue,
                                         ArrayRef<uint32_t> offsets) {
   Operation *op = allocationValue.getDefiningOp();
-  Allocation *allocation = getAllocation(op);
-  if (!allocation || offsets.size() != 1)
+  if (offsets.size() != 1)
     return std::nullopt;
-  SmallVector<Allocation::BufferId> ids =
-      allocation->getBufferIds(allocationValue);
-  if (ids.size() != 1)
-    return std::nullopt;
-  size_t size = allocation->getAllocatedSize(ids.front());
+  uint64_t size;
+  if (Allocation *allocation = getAllocation(op)) {
+    SmallVector<Allocation::BufferId> ids =
+        allocation->getBufferIds(allocationValue);
+    if (ids.size() != 1)
+      return std::nullopt;
+    size = allocation->getAllocatedSize(ids.front());
+  } else {
+    // Without a module allocation the offset comes from `allocation.offset`;
+    // size the buffer the way the allocator does.
+    auto ty = cast<ttg::MemDescType>(allocationValue.getType());
+    if (isa<ttg::PartitionedSharedEncodingAttr>(ty.getEncoding()))
+      return std::nullopt;
+    int64_t numElems =
+        ttg::getAllocationElems(ty.getEncoding(), ty.getAllocShape());
+    if (auto padded = ttg::getPaddedEncoding(ty.getEncoding()))
+      numElems = padded.getPaddedSize({numElems});
+    size = numElems * getIntOrFloatOrPtrBitWidth(ty.getElementType()) / 8;
+  }
   assert(size <= std::numeric_limits<uint32_t>::max());
   uint32_t length = static_cast<uint32_t>(size);
   BufferRegion region;
