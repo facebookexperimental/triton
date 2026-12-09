@@ -462,6 +462,72 @@ tt.func @mma_lhs_tmem(
 
 // -----
 
+// An allocation forwarded to a block argument stays live wherever that
+// argument is used: %b must not take %acc's columns.
+#blocked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#blocked32 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+#tmem32 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65536 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @alloc_live_through_block_arg
+  // CHECK: ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32
+  // CHECK: ^bb1
+  // CHECK: ttng.tmem_alloc {tensor_memory_col_offset = 64 : i32
+  tt.func @alloc_live_through_block_arg(%pred: i1) {
+    %true = arith.constant true
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked>
+    %acc = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %cst, %acc, %true : tensor<128x64xf32, #blocked> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    cf.cond_br %pred, ^bb1(%acc : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>), ^bb2
+  ^bb1(%arg: !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>):
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %cst, %b, %true : tensor<128x64xf32, #blocked> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    %x = ttng.tmem_load %b : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #blocked>
+    %y = ttng.tmem_load %arg : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #blocked>
+    "use"(%x, %y) : (tensor<128x64xf32, #blocked>, tensor<128x64xf32, #blocked>) -> ()
+    cf.br ^bb2
+  ^bb2:
+    tt.return
+  }
+
+  // %q reaches the join block ^bb1 through a block argument, so it is live
+  // there, before its definition in program order, and overlaps %y. %p is
+  // allocated between them and frees %y's columns first, so the allocations
+  // have to be processed in order of live-range start.
+  // CHECK-LABEL: @alloc_live_before_def
+  // CHECK: ^bb1
+  // CHECK: ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32
+  // CHECK: ^bb2
+  // CHECK: ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32
+  // CHECK: ttng.tmem_alloc {tensor_memory_col_offset = 64 : i32
+  tt.func @alloc_live_before_def(%pred: i1) {
+    %true = arith.constant true
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked>
+    %cst32 = arith.constant dense<0.000000e+00> : tensor<128x32xf32, #blocked32>
+    cf.cond_br %pred, ^bb2, ^bb3
+  ^bb1(%arg: !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>):
+    %y = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %cst, %y, %true : tensor<128x64xf32, #blocked> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    %v = ttng.tmem_load %y : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #blocked>
+    %w = ttng.tmem_load %arg : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #blocked>
+    "use"(%v, %w) : (tensor<128x64xf32, #blocked>, tensor<128x64xf32, #blocked>) -> ()
+    tt.return
+  ^bb2:
+    %p = ttng.tmem_alloc : () -> !ttg.memdesc<128x32xf32, #tmem32, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %cst32, %p, %true : tensor<128x32xf32, #blocked32> -> !ttg.memdesc<128x32xf32, #tmem32, #ttng.tensor_memory, mutable>
+    %pv = ttng.tmem_load %p : !ttg.memdesc<128x32xf32, #tmem32, #ttng.tensor_memory, mutable> -> tensor<128x32xf32, #blocked32>
+    "use"(%pv) : (tensor<128x32xf32, #blocked32>) -> ()
+    %q = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    ttng.tmem_store %cst, %q, %true : tensor<128x64xf32, #blocked> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    cf.br ^bb1(%q : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>)
+  ^bb3:
+    %r = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+    cf.br ^bb1(%r : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>)
+  }
+}
+
+// -----
+
 // Test that TCGen5GlobalAllocOp is created before the first tmem_alloc for paired MMA.
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {tlx.enable_paired_cta_mma = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65536 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32} {
