@@ -1314,9 +1314,12 @@ static Value hoistLocalAlloc(
 
   auto allocDescType = cast<triton::gpu::MemDescType>(oldAllocType);
   SmallVector<int64_t> shape(allocDescType.getShape());
+  // Keep the alloc shape: under TRITON_ALLOW_NPOT an NPOT tile is held by a
+  // pow2 alloc shape that differs from its shape.
   Type memdescType = ttg::MemDescType::get(
       shape, allocDescType.getElementType(), allocDescType.getEncoding(),
-      allocDescType.getMemorySpace(), /*mutableMemory*/ true);
+      allocDescType.getMemorySpace(), /*mutableMemory*/ true,
+      allocDescType.getAllocShape());
   Operation *newAlloc;
   if (auto localAlloc = dyn_cast<ttg::LocalAllocOp>(oldAlloc)) {
     newAlloc =
@@ -1535,13 +1538,17 @@ static ttg::LocalAllocOp hoistLocalAllocMultiBuffer(OpBuilder &builder,
   auto allocDescType = cast<triton::gpu::MemDescType>(oldRetType);
   SmallVector<int64_t> shape = {oldRetType.getShape().begin(),
                                 oldRetType.getShape().end()};
+  SmallVector<int64_t> allocShape(
+      allocDescType.getAllocShape().take_back(shape.size()));
   if (numBuffers >= 1) {
     shape.insert(shape.begin(), numBuffers);
+    allocShape.insert(allocShape.begin(), numBuffers);
   }
 
   Type memdescType = ttg::MemDescType::get(
       shape, allocDescType.getElementType(), allocDescType.getEncoding(),
-      allocDescType.getMemorySpace(), allocDescType.getMutableMemory());
+      allocDescType.getMemorySpace(), allocDescType.getMutableMemory(),
+      allocShape);
   return ttg::LocalAllocOp::create(builder, oldAlloc.getLoc(), memdescType);
 }
 
@@ -1551,13 +1558,18 @@ ttng::TMEMAllocOp createTMemAllocMultiBuffer(OpBuilder &builder,
   auto oldRetType = oldTMemAllocOp.getType();
   SmallVector<int64_t> shape = {oldRetType.getShape().begin(),
                                 oldRetType.getShape().end()};
+  // Keep the alloc shape: under TRITON_ALLOW_NPOT an NPOT accumulator is held
+  // by a pow2 alloc shape.
+  SmallVector<int64_t> allocShape(
+      oldRetType.getAllocShape().take_back(shape.size()));
   // We can still use subView in createTMEMCopy even if numBuffers is 1.
   if (numBuffers >= 1) {
     shape.insert(shape.begin(), numBuffers);
+    allocShape.insert(allocShape.begin(), numBuffers);
   }
   Type accMemDescType = triton::gpu::MemDescType::get(
       shape, oldRetType.getElementType(), oldRetType.getEncoding(),
-      oldRetType.getMemorySpace(), /*mutableMemory=*/true);
+      oldRetType.getMemorySpace(), /*mutableMemory=*/true, allocShape);
   return ttng::TMEMAllocOp::create(
       builder, oldTMemAllocOp.getLoc(), accMemDescType,
       builder.getType<ttg::AsyncTokenType>(), /*src=*/Value());

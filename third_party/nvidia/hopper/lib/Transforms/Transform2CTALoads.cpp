@@ -90,6 +90,29 @@ getCompatibleEncoding(ttg::BlockedEncodingAttr origEncoding,
   return ttg::BlockedEncodingAttr::get(ctx, spt, tpw, wpc, order, ctaLayout);
 }
 
+// The register encoding of a half-width B load. A Blocked load keeps its
+// encoding where it still tiles the half shape. Under TRITON_ALLOW_NPOT an NPOT
+// load carries a mixed-radix linear encoding instead; give the half shape its
+// own default (mixed-radix if NPOT, else Blocked) encoding. The value only
+// feeds the shared-memory alloc, so the register layout is not load-bearing.
+static Attribute getHalfLoadEncoding(Operation *load, Attribute origEncoding,
+                                     ArrayRef<int64_t> shape,
+                                     unsigned splitDim) {
+  MLIRContext *ctx = load->getContext();
+  if (auto blocked = dyn_cast<ttg::BlockedEncodingAttr>(origEncoding))
+    return getCompatibleEncoding(blocked, shape, splitDim, ctx);
+  int numWarps = ttg::lookupNumWarps(load);
+  int threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(
+      load->getParentOfType<ModuleOp>());
+  int numCTAs = ttg::lookupNumCTAs(load);
+  if (auto mixedRadix = ttg::getMixedRadixEncoding(ctx, shape, numWarps,
+                                                   threadsPerWarp, numCTAs);
+      succeeded(mixedRadix))
+    return *mixedRadix;
+  return ttg::getDefaultBlockedEncoding(ctx, shape, numWarps, threadsPerWarp,
+                                        numCTAs);
+}
+
 // Halving the block along the contiguous dimension can leave the original
 // swizzle byte width illegal: an NVMMASharedLayout requires the contiguous
 // dimension to hold at least 8 * swizzleByteWidth / elementBitWidth elements.
@@ -108,8 +131,13 @@ static Attribute shrinkSwizzleForShape(Attribute layout,
   int64_t contigBytes =
       newBlockShape[contigDim] * packingFactor * eltBitWidth / 8;
 
+  // The swizzle span must also divide the contiguous extent: a TMA box spans
+  // one swizzle row, and the boxes must tile the tile. This only matters for an
+  // NPOT half (e.g. 96 of 192 under TRITON_ALLOW_NPOT); for a power-of-two
+  // extent at least as wide as the swizzle it always holds.
   unsigned swizzle = nvmma.getSwizzlingByteWidth();
-  while (swizzle >= 32 && contigBytes < static_cast<int64_t>(swizzle))
+  while (swizzle >= 32 && (contigBytes < static_cast<int64_t>(swizzle) ||
+                           contigBytes % swizzle != 0))
     swizzle /= 2;
   if (swizzle < 32)
     swizzle = 0;
@@ -515,9 +543,8 @@ struct Transform2CTALoads
     newIndices[splitDim] =
         arith::AddIOp::create(builder, loc, newIndices[splitDim], offset);
 
-    auto origEncoding = cast<ttg::BlockedEncodingAttr>(loadType.getEncoding());
-    auto newEncoding =
-        getCompatibleEncoding(origEncoding, newBlockShape, splitDim, ctx);
+    auto newEncoding = getHalfLoadEncoding(descLoad, loadType.getEncoding(),
+                                           newBlockShape, splitDim);
     auto halfResultType =
         RankedTensorType::get(newBlockShape, elemType, newEncoding);
     auto newDescLoad =
@@ -949,13 +976,11 @@ struct Transform2CTALoads
         builder, loc, newIndices[*descriptorSplitDim], offset);
 
     // --- Step 3: Create new DescriptorLoadOp with half-width result ---
-    auto origEncoding =
-        cast<ttg::BlockedEncodingAttr>(origResultType.getEncoding());
     SmallVector<int64_t> newResultShape(origResultType.getShape().begin(),
                                         origResultType.getShape().end());
     newResultShape[splitDim] = halfN;
-    auto newEncoding =
-        getCompatibleEncoding(origEncoding, newResultShape, splitDim, ctx);
+    auto newEncoding = getHalfLoadEncoding(
+        descLoad, origResultType.getEncoding(), newResultShape, splitDim);
     auto halfResultType =
         RankedTensorType::get(newResultShape, elemType, newEncoding);
 
