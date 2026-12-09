@@ -197,6 +197,7 @@ static LogicalResult transformAtomic(triton::FuncOp funcOp,
   if (depth > 1)
     slotOp->setAttr(kAtomicBroadcastCopiesAttrName,
                     fb.getI32IntegerAttr(depth));
+  slotOp->setAttr(kTileBroadcastSlotAttrName, fb.getUnitAttr());
   Value slot = slotOp;
 
   // Single-element tensor for the scalar round-trip: splat -> local_store ->
@@ -322,6 +323,7 @@ broadcastScalarThroughSmem(triton::FuncOp funcOp, OpBuilderWithAsyncTaskIds &b,
   if (depth > 1)
     slotAlloc->setAttr(kAtomicBroadcastCopiesAttrName,
                        fb.getI32IntegerAttr(depth));
+  slotAlloc->setAttr(kTileBroadcastSlotAttrName, fb.getUnitAttr());
   Value slot = slotAlloc;
 
   int numWarps = ttg::lookupNumWarps(funcOp);

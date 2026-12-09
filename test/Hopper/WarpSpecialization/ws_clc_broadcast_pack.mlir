@@ -7,7 +7,7 @@
 // partition decodes them, instead of one SMEM handshake per value.
 // CHECK-LABEL: @clc_pack_valid_and_x
 // CHECK-NOT: !ttg.memdesc<1xi32
-// CHECK: %[[SLOT:.*]] = ttg.local_alloc : () -> !ttg.memdesc<1xi64
+// CHECK: %[[SLOT:.*]] = ttg.local_alloc {ttg.tile_broadcast_slot} : () -> !ttg.memdesc<1xi64
 // CHECK-NOT: ttg.local_alloc
 // CHECK: %[[V:.*]], %[[X:.*]], %{{.*}}, %{{.*}} = ttng.clc_read {{.*}}{async_task_id = array<i32: 0>}
 // CHECK: %[[VE:.*]] = arith.extui %[[V]] {async_task_id = array<i32: 0>} : i1 to i64
@@ -50,7 +50,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // shift.
 // CHECK-LABEL: @clc_pack_valid_x_y
 // CHECK-NOT: !ttg.memdesc<1xi32
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<1xi64
+// CHECK: ttg.local_alloc {ttg.tile_broadcast_slot} : () -> !ttg.memdesc<1xi64
 // CHECK-NOT: ttg.local_alloc
 // CHECK: ttng.clc_read
 // CHECK: %[[C31:.*]] = arith.constant {async_task_id = array<i32: 0>} 31 : i64
@@ -81,7 +81,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // Only the valid flag carried: nothing to pack, it keeps its own (widened)
 // slot; with depth 2 the slot still gets 2 copies.
 // CHECK-LABEL: @clc_single_carried
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<1xi32
+// CHECK: ttg.local_alloc {ttg.tile_broadcast_slot} : () -> !ttg.memdesc<1xi32
 // CHECK-NOT: !ttg.memdesc<1xi64
 // DEPTH2-LABEL: @clc_single_carried
 // DEPTH2: ttg.local_alloc {{.*}}ttg.atomic_broadcast_copies = 2 : i32{{.*}}!ttg.memdesc<1xi32
