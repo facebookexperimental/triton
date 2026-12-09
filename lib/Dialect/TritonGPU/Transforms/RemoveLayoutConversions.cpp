@@ -213,6 +213,7 @@ public:
   void rewriteConditionOp(scf::ConditionOp conditionOp);
   void rewriteReduceToScalar(Operation *reduceOp);
   void rewriteAssertOp(AssertOp assertOp);
+  bool storeFollowsValue(StoreOp store);
   Attribute getEncodingBeforeRewrite(Value value) const;
   void setEncodingInPlace(Value value, Attribute encoding);
   void rewriteGenericOpInPlace(Operation *op, Attribute encoding);
@@ -234,6 +235,9 @@ private:
   DenseMap<Value, Attribute> originalEncodings;
   FuncOp funcOp;
   unsigned smemBudget;
+  // Whether the function has a TMEM accumulator (set by resolveConflicts).
+  bool tmemKernel = false;
+  std::unique_ptr<ModuleAxisInfoAnalysis> storeAxisInfo;
 };
 
 class LayoutRematerialization {
@@ -775,22 +779,28 @@ static int64_t getLayoutScore(Attribute encoding) {
 // AxisInfo is multidimensional, so evaluate it along the candidate layout's
 // register-contiguous dimension instead of treating sizePerThread as a scalar.
 static int64_t
+getAccessContiguousWidth(Value ptr, Value mask, Attribute encoding,
+                         ModuleAxisInfoAnalysis &axisInfoAnalysis);
+
+static int64_t
 getAtomicContiguousWidth(Value value, Attribute encoding,
                          ModuleAxisInfoAnalysis &axisInfoAnalysis) {
-  encoding = getEffectiveLayoutEncoding(encoding);
   Operation *op = value.getDefiningOp();
   if (!op || !isa<AtomicRMWOp, AtomicCASOp>(op))
     return 0;
+  if (auto atomicRmw = dyn_cast<AtomicRMWOp>(op))
+    return getAccessContiguousWidth(atomicRmw.getPtr(), atomicRmw.getMask(),
+                                    encoding, axisInfoAnalysis);
+  return getAccessContiguousWidth(cast<AtomicCASOp>(op).getPtr(), Value(),
+                                  encoding, axisInfoAnalysis);
+}
 
-  Value ptr;
-  Value mask;
-  if (auto atomicRmw = dyn_cast<AtomicRMWOp>(op)) {
-    ptr = atomicRmw.getPtr();
-    mask = atomicRmw.getMask();
-  } else {
-    ptr = cast<AtomicCASOp>(op).getPtr();
-  }
-
+// The vector width, in elements, of a memory access through `ptr` (and
+// `mask`) if the access is made in `encoding`.
+static int64_t
+getAccessContiguousWidth(Value ptr, Value mask, Attribute encoding,
+                         ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  encoding = getEffectiveLayoutEncoding(encoding);
   auto ptrTy = dyn_cast<RankedTensorType>(ptr.getType());
   auto *ptrAxisInfo = axisInfoAnalysis.getAxisInfo(ptr);
   if (!ptrTy || !ptrAxisInfo)
@@ -868,6 +878,61 @@ static bool isLayoutTransparent(Operation *op) {
              arith::BitcastOp>(op);
 }
 
+// A descriptor load lowers to a TMA copy into shared memory followed by a
+// local_load, and that local_load can read the buffer into any distributed
+// layout. A convert_layout of the load's result therefore folds into the
+// local_load and costs no relayout. The same holds through the ext / broadcast
+// / expand_dims ops that hoistConvertOnTopOfExtOrBroadcast moves a convert
+// above. Backward rematerialization cannot rebuild a descriptor load in a new
+// layout, so the convert does not reach the load through any other op.
+static bool isHoistableExtOrBroadcast(Operation *op) {
+  if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::ExtFOp, BroadcastOp,
+          ExpandDimsOp>(op))
+    return true;
+  if (auto fpToFp = dyn_cast<FpToFpOp>(op))
+    return getElementBitWidth(
+               cast<RankedTensorType>(fpToFp.getSrc().getType())) <
+           getElementBitWidth(cast<RankedTensorType>(fpToFp.getType()));
+  return false;
+}
+
+static bool isRelayoutFreeDescriptorLoad(Value v, Attribute encoding) {
+  if (!isa<DistributedEncodingTrait>(getEffectiveLayoutEncoding(encoding)))
+    return false;
+  while (Operation *def = v.getDefiningOp()) {
+    if (isa<DescriptorLoadOp>(def))
+      return true;
+    if (auto cvt = dyn_cast<ConvertLayoutOp>(def)) {
+      if (isPinnedConvertLayout(cvt))
+        return false;
+      v = cvt.getSrc();
+      continue;
+    }
+    if (!isHoistableExtOrBroadcast(def))
+      return false;
+    v = def->getOperand(0);
+  }
+  return false;
+}
+
+// Bytes a convert of `v` moves once hoistConvertOnTopOfExtOrBroadcast has moved
+// it above the ext / broadcast / expand_dims that produced `v`: a broadcast row
+// or column is charged its own size, and a widened value its narrow source.
+// Splats of a scalar or a constant are rematerialized where they are needed.
+static int64_t relayoutBytes(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (isa<SplatOp>(def))
+      return 0;
+    if (auto cst = dyn_cast<arith::ConstantOp>(def))
+      if (isa<SplatElementsAttr>(cst.getValue()))
+        return 0;
+    if (!isHoistableExtOrBroadcast(def))
+      break;
+    v = def->getOperand(0);
+  }
+  return tensorBytes(v);
+}
+
 // Estimate the relayout traffic from committing `value` to `encoding`: every
 // neighbour that cannot supply `encoding` needs a convert_layout.
 //
@@ -878,17 +943,104 @@ static bool isLayoutTransparent(Operation *op) {
 // `candidates` must be a snapshot taken before any conflict is resolved.
 // Neighbour types still carry the anchor layout mid-propagation, and the live
 // map collapses to a singleton as each value is resolved, so reading either
-// would make the result depend on iteration order.
+// would make the result depend on iteration order. `resolved` holds the
+// encodings already chosen for values resolved earlier in the (deterministic)
+// propagation order of the layout map.
 //
 // A user is judged to accept `encoding` when one of its results can supply it.
 // That is exact for elementwise chains and approximate elsewhere -- notably a
 // user with no tensor results always charges `value`. That charge does not vary
 // with `encoding`, so it can push a peak comparison into a tie but cannot
 // reorder candidates.
-static std::pair<int64_t, int64_t>
-estimateRelayout(Value value, Attribute encoding,
-                 const llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>>
-                     &candidates) {
+static std::pair<int64_t, int64_t> estimateRelayout(
+    Value value, Attribute encoding,
+    const llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>> &candidates,
+    const llvm::DenseMap<Value, Attribute> &resolved) {
+  llvm::DenseMap<Value, bool> memo;
+  bool depthCut = false;
+  std::function<bool(Value, unsigned)> canSupply = [&](Value v,
+                                                       unsigned depth) {
+    // Only a direct neighbour's convert can be folded into a descriptor load:
+    // a chain computed from the load is rematerialized from the load, which
+    // backward rematerialization cannot do.
+    if (depth == 0 && isRelayoutFreeDescriptorLoad(v, encoding))
+      return true;
+    // A neighbour whose conflict is already resolved supplies only the
+    // encoding it was resolved to.
+    if (auto r = resolved.find(v); r != resolved.end())
+      return hasSameEffectiveLayout(r->second, encoding);
+    auto it = candidates.find(v);
+    if (it == candidates.end()) {
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      return ty && hasSameEffectiveLayout(ty.getEncoding(), encoding);
+    }
+    if (llvm::any_of(it->second, [&](Attribute candidate) {
+          return hasSameEffectiveLayout(candidate, encoding);
+        }))
+      return true;
+    // A single-candidate neighbour holds one encoding only because
+    // propagation reached it once, not because it needs that one. If it is
+    // layout-transparent, the convert next to it can be rematerialized up the
+    // chain, so it is not a wall. That only works if every operand of the
+    // chain can be rematerialized too: a chain rooted at an anchor (a
+    // tmem_load, a load, a descriptor load) still needs a convert, just
+    // further up. Operands propagation never reached (index math, constants)
+    // carry no anchored layout and are rematerialized.
+    Operation *def = v.getDefiningOp();
+    if (it->second.size() != 1 || !isLayoutTransparent(def))
+      return false;
+    if (depth >= 16) {
+      depthCut = true;
+      return false;
+    }
+    if (auto m = memo.find(v); m != memo.end())
+      return m->second;
+    bool ok = llvm::all_of(def->getOperands(), [&](Value operand) {
+      if (!isa<RankedTensorType>(operand.getType()) ||
+          !candidates.count(operand))
+        return true;
+      return canSupply(operand, depth + 1);
+    });
+    if (ok || !depthCut)
+      memo[v] = ok;
+    return ok;
+  };
+
+  int64_t peak = 0, total = 0;
+  auto account = [&](Value v) {
+    int64_t b = relayoutBytes(v);
+    peak = std::max(peak, b);
+    total += b;
+  };
+
+  if (Operation *def = value.getDefiningOp())
+    for (Value operand : def->getOperands())
+      if (isa<RankedTensorType>(operand.getType()) && !canSupply(operand, 0))
+        account(operand);
+
+  // One convert of `value` serves every user that wants a different layout.
+  auto userCanSupply = [&](Value r) {
+    if (resolved.count(r))
+      return hasSameEffectiveLayout(resolved.lookup(r), encoding);
+    return canSupply(r, 0);
+  };
+  for (Operation *user : value.getUsers()) {
+    // A reduction takes its operand's layout: its result is the slice of it.
+    if (isa<ReduceOp>(user))
+      continue;
+    if (llvm::any_of(user->getResults(), userCanSupply))
+      continue;
+    account(value);
+    break;
+  }
+  return {peak, total};
+}
+
+// The cost model used for kernels without a TMEM accumulator.
+static std::pair<int64_t, int64_t> estimateRelayoutLegacy(
+    Value value, Attribute encoding,
+    const llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>>
+        &candidates) {
   auto canSupply = [&](Value v) {
     auto it = candidates.find(v);
     if (it != candidates.end()) {
@@ -1611,6 +1763,19 @@ void LayoutPropagation::resolveConflicts() {
   llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>> candidates;
   for (auto &it : layouts)
     candidates[it.first] = it.second.encodings;
+  // Kernels with a TMEM accumulator use the epilogue cost model
+  // (estimateRelayout): in it, a value whose operands were already resolved is
+  // ranked against the encodings they were given, not against their candidate
+  // sets. Otherwise one value of an epilogue chain can pick the layout of a
+  // broadcast row while its operand picks the accumulator's, which converts the
+  // whole accumulator tile in the middle of the chain. Other kernels keep the
+  // original cost model (estimateRelayoutLegacy).
+  tmemKernel = false;
+  funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
+    tmemKernel = true;
+    return WalkResult::interrupt();
+  });
+  llvm::DenseMap<Value, Attribute> resolved;
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
@@ -1619,6 +1784,8 @@ void LayoutPropagation::resolveConflicts() {
         forced != forcedWarpPredicateEncodings.end()) {
       info.encodings.clear();
       info.encodings.insert(forced->second);
+      if (tmemKernel)
+        resolved[it.first] = forced->second;
       continue;
     }
     if (info.encodings.size() <= 1)
@@ -1631,6 +1798,8 @@ void LayoutPropagation::resolveConflicts() {
       // their frontend lowers them to a require-layout boundary.
       info.encodings.clear();
       info.encodings.insert(originalType.getEncoding());
+      if (tmemKernel)
+        resolved[it.first] = originalType.getEncoding();
       continue;
     }
     Attribute encoding = *info.encodings.begin();
@@ -1659,13 +1828,23 @@ void LayoutPropagation::resolveConflicts() {
       if (!costRankable)
         return std::make_tuple(int64_t{0}, int64_t{0}, -score.first,
                                -score.second);
-      auto [peak, total] = estimateRelayout(it.first, e, candidates);
+      auto [peak, total] =
+          tmemKernel ? estimateRelayout(it.first, e, candidates, resolved)
+                     : estimateRelayoutLegacy(it.first, e, candidates);
       return std::make_tuple(peak, total, -score.first, -score.second);
     };
     const std::pair<int64_t, int64_t> unvectorized{0, 0};
     auto score = getLayoutScore(it.first, encoding, axisInfoAnalysis.get());
     auto bestRank = rank(encoding, score);
     bool anyVectorized = score != unvectorized;
+    LLVM_DEBUG({
+      DBGS() << "resolveConflicts " << it.first << "\n";
+      for (Attribute e : info.encodings) {
+        auto r = rank(e, getLayoutScore(it.first, e, axisInfoAnalysis.get()));
+        DBGS() << "  rank(" << std::get<0>(r) << ", " << std::get<1>(r) << ", "
+               << std::get<2>(r) << ") " << e << "\n";
+      }
+    });
     for (Attribute e : llvm::drop_begin(info.encodings)) {
       score = getLayoutScore(it.first, e, axisInfoAnalysis.get());
       anyVectorized |= score != unvectorized;
@@ -1718,6 +1897,8 @@ void LayoutPropagation::resolveConflicts() {
 
     info.encodings.clear();
     info.encodings.insert(encoding);
+    if (tmemKernel)
+      resolved[it.first] = encoding;
   }
 }
 
@@ -1788,6 +1969,15 @@ void LayoutPropagation::rewriteRegion(Region &region) {
         rewriteReduceToScalar(&op);
       } else if (auto assertOp = dyn_cast<AssertOp>(&op)) {
         rewriteAssertOp(assertOp);
+      } else if (auto store = dyn_cast<StoreOp>(&op);
+                 store && storeFollowsValue(store)) {
+        // Store in the layout the value was given; the pointer and mask are
+        // index math and rematerialize, the value would move through SMEM.
+        Attribute enc = *layouts[store.getValue()].encodings.begin();
+        store.getPtrMutable().assign(getValueAs(store.getPtr(), enc));
+        if (store.getMask())
+          store.getMaskMutable().assign(getValueAs(store.getMask(), enc));
+        store.getValueMutable().assign(getValueAs(store.getValue(), enc));
       } else {
         // If we don't need to rewrite the op we still need to remap the
         // operands.
@@ -1803,6 +1993,71 @@ void LayoutPropagation::rewriteRegion(Region &region) {
       }
     }
   }
+}
+
+// Whether `root` is computed only from scalars, splats, ranges and constants,
+// so a convert of it is rematerialized away instead of moving data. Each value
+// is visited once; the walk gives up past a fixed number of values.
+static bool isRematerializableIndexMath(Value root) {
+  SmallVector<Value> worklist{root};
+  DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!isa<RankedTensorType>(v.getType()) || !seen.insert(v).second)
+      continue;
+    if (seen.size() > 256)
+      return false;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return false;
+    if (isa<SplatOp, MakeRangeOp, arith::ConstantOp>(def))
+      continue;
+    if (!isa<ExpandDimsOp, BroadcastOp, AddPtrOp, ConvertLayoutOp>(def) &&
+        !(isMemoryEffectFree(def) && def->getNumRegions() == 0 &&
+          def->getDialect()->getNamespace() == "arith"))
+      return false;
+    llvm::append_range(worklist, def->getOperands());
+  }
+  return true;
+}
+
+// A store of a loop-carried tensor (a persistent epilogue's batch-sum
+// accumulator) whose value was given a linear layout -- the tmem_load layout of
+// a GEMM accumulator -- stores in that layout instead of converting the value
+// through shared memory on every iteration. Only when the pointer and mask are
+// index math that rematerializes away and the store stays at least as
+// vectorized; other stores keep their coalesced layout.
+bool LayoutPropagation::storeFollowsValue(StoreOp store) {
+  if (!tmemKernel)
+    return false;
+  Value value = store.getValue();
+  auto it = layouts.find(value);
+  if (it == layouts.end() || tensorBytes(value) < 16384)
+    return false;
+  Attribute enc = *it->second.encodings.begin();
+  if (!isa<LinearEncodingAttr>(getEffectiveLayoutEncoding(enc)))
+    return false;
+  Value carried = value;
+  while (auto cvt = carried.getDefiningOp<ConvertLayoutOp>())
+    carried = cvt.getSrc();
+  auto forOp = store->getParentOfType<scf::ForOp>();
+  if (!forOp || !llvm::is_contained(
+                    forOp.getBody()->getTerminator()->getOperands(), carried))
+    return false;
+  auto ptrTy = dyn_cast<RankedTensorType>(store.getPtr().getType());
+  if (!ptrTy || hasSameEffectiveLayout(ptrTy.getEncoding(), enc))
+    return false;
+  if (!isRematerializableIndexMath(store.getPtr()) ||
+      (store.getMask() && !isRematerializableIndexMath(store.getMask())))
+    return false;
+  if (!storeAxisInfo)
+    storeAxisInfo = std::make_unique<ModuleAxisInfoAnalysis>(
+        funcOp->getParentOfType<ModuleOp>());
+  int64_t newWidth = getAccessContiguousWidth(store.getPtr(), store.getMask(),
+                                              enc, *storeAxisInfo);
+  int64_t oldWidth = getAccessContiguousWidth(
+      store.getPtr(), store.getMask(), ptrTy.getEncoding(), *storeAxisInfo);
+  return newWidth > 0 && newWidth >= oldWidth;
 }
 
 Value LayoutPropagation::getValueAs(Value value, Attribute encoding) {
