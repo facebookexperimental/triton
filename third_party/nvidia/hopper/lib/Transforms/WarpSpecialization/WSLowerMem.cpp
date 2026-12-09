@@ -237,7 +237,8 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
       auto oldType = cast<ttg::MemDescType>(soleAlloc.getType());
       auto bufferType = ttg::MemDescType::get(
           oldType.getShape(), oldType.getElementType(), fusedEncoding,
-          oldType.getMemorySpace(), /*mutableMemory=*/true);
+          oldType.getMemorySpace(), /*mutableMemory=*/true,
+          oldType.getAllocShape());
       auto newAlloc = builder.createWithAsyncTaskIds<ttg::LocalAllocOp>(
           soleAlloc.getLoc(), bufferType);
       newAlloc->setAttrs(soleAlloc->getAttrs());
@@ -311,9 +312,16 @@ Value createBufferView(OpBuilderWithAsyncTaskIds &builder, Value alloc,
          "Expected multi-dimensional memdesc (e.g., Nx...) for subview");
   shape.insert(shape.end(), allocDescType.getShape().begin() + 1,
                allocDescType.getShape().end());
+  // Under TRITON_ALLOW_NPOT an NPOT tile is held by a pow2 alloc shape, and a
+  // view of one buffer keeps that buffer's alloc shape.
+  SmallVector<int64_t> allocShape(shape);
+  if (triton::gpu::isNpotPow2AllocView(allocDescType))
+    allocShape.assign(allocDescType.getAllocShape().begin() + 1,
+                      allocDescType.getAllocShape().end());
   auto viewDescType = triton::gpu::MemDescType::get(
       shape, allocDescType.getElementType(), allocDescType.getEncoding(),
-      allocDescType.getMemorySpace(), allocDescType.getMutableMemory());
+      allocDescType.getMemorySpace(), allocDescType.getMutableMemory(),
+      allocShape);
   return triton::gpu::MemDescIndexOp::create(builder, alloc.getLoc(),
                                              viewDescType, alloc, idx);
 }

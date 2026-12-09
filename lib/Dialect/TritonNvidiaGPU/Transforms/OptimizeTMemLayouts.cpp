@@ -405,6 +405,10 @@ public:
         tmemLoadOp.getSrc().getType().getEncoding());
     if (!tmemEnc)
       return failure();
+    // The vectorization check below aborts on an NPOT tile held by a pow2
+    // TMEM allocation (TRITON_ALLOW_NPOT); keep its default layout.
+    if (gpu::isNpotPow2AllocView(tmemLoadOp.getSrc().getType()))
+      return failure();
     int numWarps = ttg::lookupNumWarps(tmemLoadOp);
     // The TMEM load-layout helper needs a power-of-two warp count >= 4.
     if (numWarps < 4 || !llvm::isPowerOf2_32(numWarps))
