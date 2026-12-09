@@ -35,10 +35,14 @@ void tensormap_cp_fenceproxy(Location loc, MLIRContext *ctx,
   auto &cp = *ptxBuilder.create("tensormap.cp_fenceproxy.global.shared::cta."
                                 "tensormap::generic.release.gpu.sync.aligned");
 
-  // Execute collectively on first warp in block
-  constexpr int kWarpSize = 32;
-  Value threadId = getThreadId(rewriter, loc);
-  Value pred = b.icmp_slt(threadId, b.i32_val(kWarpSize));
+  // Execute collectively on the first warp. Predicate on `ttg.warp_id`, which
+  // lowers with a uniform-hint shuffle, rather than `threadId < 32`: ptxas can
+  // then prove the predicate warp-uniform and keep the code after this
+  // `.sync.aligned` copy (e.g. the TMA loads of a warp-specialized load
+  // partition) on the uniform datapath. Keep the hint; `getLaneAndWarpId`
+  // omits it.
+  Value pred = b.icmp_eq(mlir::triton::gpu::WarpIdOp::create(rewriter, loc),
+                         b.i32_val(0));
   cp(outAddrOpr, inAddrOpr, sizeOpr).predicate(pred);
 
   ptxBuilder.launch(rewriter, loc, void_ty(ctx));
@@ -106,9 +110,10 @@ struct TensormapFenceproxyAcquireOpConversion
     auto *sizeOpr = ptxBuilder.newConstantOperand(TMA_SIZE_BYTES);
 
     // Running the fence on one warp is faster than running it on every warp.
-    constexpr int kWarpSize = 32;
-    Value threadId = getThreadId(rewriter, loc);
-    Value pred = b.icmp_slt(threadId, b.i32_val(kWarpSize));
+    // Predicate on `ttg.warp_id` as for the tensormap copy; its shuffle needs
+    // every lane of the warp to reach this fence.
+    Value pred = b.icmp_eq(mlir::triton::gpu::WarpIdOp::create(rewriter, loc),
+                           b.i32_val(0));
     auto &fence =
         *ptxBuilder.create("fence.proxy.tensormap::generic.acquire.gpu");
     fence(descAddrOpr, sizeOpr).predicate(pred);
