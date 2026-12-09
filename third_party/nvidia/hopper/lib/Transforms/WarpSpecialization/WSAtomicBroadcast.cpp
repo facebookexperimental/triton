@@ -466,6 +466,23 @@ static LogicalResult transformCLC(triton::FuncOp funcOp, ttng::CLCReadOp readOp,
 // of truth for the reject teardown shared with the other AutoWS bail-outs.
 LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
                                      int tilePrefetchDepth) {
+  // A persistent while's own `tt.tile_prefetch_depth` (`tl.condition(...,
+  // tile_prefetch_depth=)`) overrides the global option for that loop.
+  bool badDepth = false;
+  auto loopTilePrefetchDepth = [&](scf::WhileOp whileOp) {
+    if (auto attr =
+            whileOp->getAttrOfType<IntegerAttr>("tt.tile_prefetch_depth")) {
+      int64_t v = attr.getInt();
+      if (v < 1 || v > 64) {
+        whileOp.emitError("tt.tile_prefetch_depth must be in [1, 64], got ")
+            << v;
+        badDepth = true;
+        return 1;
+      }
+      return (int)v;
+    }
+    return tilePrefetchDepth;
+  };
   // Atomic global tile counter.
   SmallVector<tt::AtomicRMWOp> atomics;
   funcOp.walk([&](tt::AtomicRMWOp op) { atomics.push_back(op); });
@@ -478,8 +495,8 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this atomic shape. Skipping.");
       return failure();
     case AtomicWSCase::Transform:
-      if (failed(
-              transformAtomic(funcOp, atomicOp, whileOp, tilePrefetchDepth))) {
+      if (failed(transformAtomic(funcOp, atomicOp, whileOp,
+                                 loopTilePrefetchDepth(whileOp)))) {
         LDBG("atomic broadcast transform failed; skipping WS.");
         return failure();
       }
@@ -499,13 +516,16 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this CLC fetch. Skipping.");
       return failure();
     case CLCWSCase::Transform:
-      if (failed(transformCLC(funcOp, readOp, whileOp, tilePrefetchDepth))) {
+      if (failed(transformCLC(funcOp, readOp, whileOp,
+                              loopTilePrefetchDepth(whileOp)))) {
         LDBG("CLC broadcast transform failed; skipping WS.");
         return failure();
       }
       break;
     }
   }
+  if (badDepth)
+    return failure();
   return success();
 }
 
