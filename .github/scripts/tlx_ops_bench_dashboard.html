@@ -1782,7 +1782,7 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
   }
 
   function trendAnnotation(svg, x, date, rows, height, margin) {
-    const label = rows.length === 1 ? `#${rows[0].pr}` : `${rows.length} PRs`;
+    const label = rows.length === 1 ? `#${rows[0].pr}` : rows.length > 9 ? "9+" : `${rows.length} PRs`;
     const title = `${fmtDate(date)}: ${rows.map((a) => a.title).join("; ")}`;
     const cx = Math.max(x, margin.l + 21);
     svg.append(s("line", {class: "trend-annotation-line", x1: x, x2: x, y1: 25, y2: height - margin.b,

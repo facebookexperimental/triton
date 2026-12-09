@@ -760,8 +760,14 @@ def report(args):
 def render(args):
     runs = read_summaries(args.source) if args.source else load_summaries()
     payload = page_data(runs)
-    with open(ANNOTATIONS, encoding="utf-8") as fh:
-        payload["annotations"] = json.load(fh)
+    try:
+        with open(ANNOTATIONS, encoding="utf-8") as fh:
+            annotations = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read benchmark annotations from {ANNOTATIONS}: {exc}") from None
+    if not isinstance(annotations, list):
+        raise SystemExit(f"Invalid benchmark annotations in {ANNOTATIONS}: expected a JSON array")
+    payload["annotations"] = annotations
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     with open(TEMPLATE) as fh:
         page = fh.read()
