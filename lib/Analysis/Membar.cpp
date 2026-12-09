@@ -817,12 +817,11 @@ bool carriesNoPayload(Operation *op) {
 // Whether a store writes each address from a single thread. The lowering
 // stores the copies that one thread holds once, but every thread that holds a
 // copy of an element writes it.
-bool storesEachAddressFromOneThread(triton::gpu::LocalStoreOp store) {
-  auto srcTy = cast<RankedTensorType>(store.getSrc().getType());
+bool storesEachAddressFromOneThread(RankedTensorType srcTy) {
   if (!isa_and_nonnull<triton::gpu::DistributedEncodingTrait>(
           srcTy.getEncoding()))
     return false;
-  MLIRContext *ctx = store.getContext();
+  MLIRContext *ctx = srcTy.getContext();
   auto kReg = StringAttr::get(ctx, "register");
   auto kLane = StringAttr::get(ctx, "lane");
   auto kWarp = StringAttr::get(ctx, "warp");
@@ -846,7 +845,7 @@ bool isRepeatedLocalStore(Operation *before, Operation *after,
   if (before != after || beforeIsRead || afterIsRead)
     return false;
   auto store = dyn_cast<triton::gpu::LocalStoreOp>(before);
-  if (!store || !storesEachAddressFromOneThread(store))
+  if (!store || !storesEachAddressFromOneThread(store.getSrc().getType()))
     return false;
   // The view must be computed once, before any control flow of a kernel or
   // warp-specialized region, so every execution writes the same addresses.
@@ -860,6 +859,60 @@ bool isRepeatedLocalStore(Operation *before, Operation *after,
     return triton::isKernel(func);
   return isa<triton::gpu::WarpSpecializeOp,
              triton::gpu::WarpSpecializePartitionsOp>(parent);
+}
+
+// Whether `view` is computed once, in the entry block of a kernel or
+// warp-specialized region that contains `user`, so every execution of `user`
+// addresses the same memory through it.
+bool isViewFixedForRegionOf(Value view, Operation *user) {
+  Operation *def = view.getDefiningOp();
+  if (!def)
+    return false;
+  Region *region = def->getParentRegion();
+  if (def->getBlock() != &region->front() ||
+      !region->isAncestor(user->getParentRegion()))
+    return false;
+  Operation *parent = region->getParentOp();
+  if (auto func = dyn_cast<FunctionOpInterface>(parent))
+    return triton::isKernel(func);
+  return isa<triton::gpu::WarpSpecializeOp,
+             triton::gpu::WarpSpecializePartitionsOp>(parent);
+}
+
+// Whether `after` is a remote store (st.async) of the value that a local or
+// remote store `before` wrote into the same fixed view. Into another CTA the
+// remote store writes other memory. Into the executing CTA every write to an
+// address carries the same bits, so their order does not matter, and each
+// thread fences its own generic writes before its async ones (proxy-fence
+// insertion). Across loop iterations the value can differ: two remote stores
+// then come from the one owner thread a layout's remote stores use, and a CTA
+// barrier would not order their async writes anyway, while a later execution
+// of a local store waits for the earlier one first (the pair is not exempt
+// unless one thread writes each element, which then also issues its remote
+// store).
+bool isRemoteStoreFromSameThreads(Operation *before, Operation *after,
+                                  bool beforeIsRead, bool afterIsRead) {
+  if (beforeIsRead || afterIsRead)
+    return false;
+  auto remote = dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(after);
+  if (!remote || remote.getStoreReduce() != triton::DescriptorReduceKind::NONE)
+    return false;
+  Value dst, src;
+  if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(before)) {
+    dst = store.getDst();
+    src = store.getSrc();
+  } else if (auto prior =
+                 dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(before);
+             prior &&
+             prior.getStoreReduce() == triton::DescriptorReduceKind::NONE) {
+    dst = prior.getDst();
+    src = prior.getSrc();
+  } else {
+    return false;
+  }
+  return dst == remote.getDst() && src == remote.getSrc() &&
+         isViewFixedForRegionOf(dst, before) &&
+         isViewFixedForRegionOf(dst, after);
 }
 
 bool hasIssuedEffects(const BlockInfo::ThreadSyncState &sync) {
@@ -1207,6 +1260,10 @@ Operation *MembarAnalysis::syncIfNeeded(Operation *op, const BlockInfo &effects,
             hasIssuedEffects(effects.threadSync) &&
             haveSameThreadSyncIssuer(before, after)) ||
            isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
+           (beforeSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
+            afterSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
+            isRemoteStoreFromSameThreads(before, after, beforeIsRead,
+                                         afterIsRead)) ||
            (filter && filter(before, after, beforeIsRead, afterIsRead,
                              allocation, beforeSlice, afterSlice));
   };
