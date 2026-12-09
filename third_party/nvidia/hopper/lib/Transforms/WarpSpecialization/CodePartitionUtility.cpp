@@ -45,6 +45,24 @@ void removeWarpSpecMetadata(triton::FuncOp funcOp) {
   });
 }
 
+bool hasMultipleWarpSpecializedLoops(triton::FuncOp funcOp) {
+  int numLoops = 0;
+  funcOp->walk([&](Operation *op) {
+    if (isa<scf::ForOp, scf::WhileOp>(op) &&
+        op->hasAttr(tt::kWarpSpecializeAttrName))
+      ++numLoops;
+  });
+  return numLoops > 1;
+}
+
+void dropWarpSpecLoopSchedule(triton::FuncOp funcOp) {
+  funcOp->walk([&](Operation *op) {
+    op->removeAttr(tt::kLoopStageAttrName);
+    op->removeAttr(tt::kLoopClusterAttrName);
+    op->removeAttr(tt::kScheduledMaxStageAttrName);
+  });
+}
+
 // Check whether two channels belong to the same consumer group.
 // Mirrors the merge conditions in insertAsyncComm (WSCodePartition.cpp):
 //   same getDstOp(), same consumer task IDs, same full consumer set.

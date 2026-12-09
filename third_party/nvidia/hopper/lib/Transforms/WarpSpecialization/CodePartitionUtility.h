@@ -36,6 +36,17 @@ constexpr llvm::StringLiteral kAtomicBroadcastCopiesAttrName =
 // the single canonical set consumed by all reject paths.
 void removeWarpSpecMetadata(triton::FuncOp funcOp);
 
+// Whether more than one loop in the function requests warp specialization.
+bool hasMultipleWarpSpecializedLoops(triton::FuncOp funcOp);
+
+// Drop the loop schedule (loop.stage / loop.cluster / tt.scheduled_max_stage)
+// of a function that is compiled without warp specialization although it has
+// several warp-specialized loops. Their schedule was built for partitions that
+// are never created, and pipelining the unspecialized loops with it fails to
+// compile (TMA lowering cannot retype a loop-carried register-staged buffer),
+// so they are compiled unpipelined instead.
+void dropWarpSpecLoopSchedule(triton::FuncOp funcOp);
+
 enum class DataChannelKind : int {
   SMEM = 0,
   TMEM = 1,

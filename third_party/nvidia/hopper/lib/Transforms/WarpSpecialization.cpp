@@ -130,18 +130,13 @@ public:
   // single reject epilogue shared by the early-exit paths in runOnFuncOp; use
   // it as `return bailOut(funcOp);`. The canonical WS-metadata set lives in the
   // shared `removeWarpSpecMetadata` (CodePartitionUtility.h).
-  void bailOut(triton::FuncOp funcOp) {
+  // `dropSchedule` also drops the loop schedule (see
+  // dropWarpSpecLoopSchedule); use it for functions with several
+  // warp-specialized loops.
+  void bailOut(triton::FuncOp funcOp, bool dropSchedule = false) {
     removeWarpSpecMetadata(funcOp);
-    // The loop schedule was built for warp specialization, where each
-    // partition later gets its own copy of the loop. Pipelining the
-    // unspecialized loop with it is not supported: it has produced wrong
-    // results, and a loop-carried register-staged buffer that TMA lowering
-    // cannot retype. Drop it and compile the loops unpipelined.
-    funcOp->walk([&](Operation *op) {
-      op->removeAttr(triton::kLoopStageAttrName);
-      op->removeAttr(triton::kLoopClusterAttrName);
-      op->removeAttr(triton::kScheduledMaxStageAttrName);
-    });
+    if (dropSchedule)
+      dropWarpSpecLoopSchedule(funcOp);
   }
 
   // Dump the whole module to llvm::dbgs() after a pipeline step, gated on the
@@ -181,7 +176,7 @@ public:
                            "loops in more than one block of a function (e.g. "
                            "separated by an early return); compiling without "
                            "warp specialization");
-        return bailOut(funcOp);
+        return bailOut(funcOp, /*dropSchedule=*/true);
       }
     }
 
@@ -300,7 +295,7 @@ public:
     if (hasUnsupportedElse) {
       LDBG("Warp specialization only supports else blocks contained in one "
            "task. Skipping.");
-      return bailOut(funcOp);
+      return bailOut(funcOp, /*dropSchedule=*/true);
     }
 
     if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {

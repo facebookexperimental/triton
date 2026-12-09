@@ -1,9 +1,9 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-warp-specialization="num-stages=2 capability=100 smem-budget=232448" --mlir-print-op-on-diagnostic=false 2>&1 | FileCheck %s
 
-// When autoWS skips a function it must also drop the loop schedule that was
-// built for warp specialization (loop.stage / loop.cluster /
-// tt.scheduled_max_stage): pipelining the unspecialized loop with it is not
-// supported.
+// When autoWS skips a function with several warp-specialized loops it must
+// also drop the loop schedule that was built for them (loop.stage /
+// loop.cluster / tt.scheduled_max_stage): pipelining the unspecialized loops
+// with it does not compile.
 
 // Warp-specialized loops in more than one block of the function, e.g. a
 // kernel that picks a tile shape at runtime and returns early after the first
@@ -127,4 +127,53 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     }
     tt.return
   }
+}
+
+
+// -----
+
+// Other skips (here: no partitions, i.e. the scheduler did not partition the
+// loop) keep the loop schedule; the unspecialized loop is pipelined with it as
+// before.
+
+// CHECK-LABEL: @skipped_no_partitions
+// CHECK-NOT: ttg.warp_specialize
+// CHECK: loop.stage
+// CHECK: tt.scheduled_max_stage = 1
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+tt.func public @skipped_no_partitions(
+  %a_desc: !tt.tensordesc<128x64xf16, #shared>,
+  %b_desc: !tt.tensordesc<128x64xf16, #shared>,
+  %c_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+  %K: i32 {tt.divisibility = 16 : i32}
+) {
+  %false = arith.constant false
+  %true = arith.constant true
+  %c64_i32 = arith.constant 64 : i32
+  %c0_i32 = arith.constant 0 : i32
+  %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+  %c_ptrs = tt.splat %c_ptr : !tt.ptr<f32> -> tensor<128x128x!tt.ptr<f32>, #blocked>
+    %acc, %acc_tok = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %init_tok = ttng.tmem_store %cst, %acc[%acc_tok], %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %out:2 = scf.for %k = %c0_i32 to %K step %c64_i32 iter_args(%use_acc = %false, %tok = %init_tok) -> (i1, !ttg.async.token) : i32 {
+      %a = tt.descriptor_load %a_desc[%c0_i32, %k] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !tt.tensordesc<128x64xf16, #shared> -> tensor<128x64xf16, #blocked1>
+      %a_smem = ttg.local_alloc %a {loop.cluster = 0 : i32, loop.stage = 1 : i32} : (tensor<128x64xf16, #blocked1>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
+      %b = tt.descriptor_load %b_desc[%c0_i32, %k] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !tt.tensordesc<128x64xf16, #shared> -> tensor<128x64xf16, #blocked1>
+      %b_smem = ttg.local_alloc %b {loop.cluster = 0 : i32, loop.stage = 1 : i32} : (tensor<128x64xf16, #blocked1>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
+      %b_trans = ttg.memdesc_trans %b_smem {loop.cluster = 0 : i32, loop.stage = 1 : i32, order = array<i32: 1, 0>} : !ttg.memdesc<128x64xf16, #shared, #smem> -> !ttg.memdesc<64x128xf16, #shared1, #smem>
+      %mma_tok = ttng.tc_gen5_mma %a_smem, %b_trans, %acc[%tok], %use_acc, %true {loop.cluster = 0 : i32, loop.stage = 1 : i32, tt.self_latency = 1 : i32} : !ttg.memdesc<128x64xf16, #shared, #smem>, !ttg.memdesc<64x128xf16, #shared1, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      scf.yield %true, %mma_tok : i1, !ttg.async.token
+    } {tt.scheduled_max_stage = 1 : i32, tt.warp_specialize}
+    %res, %res_tok = ttng.tmem_load %acc[%out#1] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+    tt.store %c_ptrs, %res : tensor<128x128x!tt.ptr<f32>, #blocked>
+  tt.return
+}
 }
