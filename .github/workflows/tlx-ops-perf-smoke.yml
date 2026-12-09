@@ -106,9 +106,8 @@ jobs:
               exit 0
             fi
             # An older head force-pushed away is unreachable from any ref, so fetch it by SHA.
-            # LLVM candidates can have a new A/B baseline even when their pin is unchanged.
-            if [[ "${GITHUB_REF_NAME}" != scratch/llvm-canary/* && "${LAST}" =~ ^[0-9a-f]{40}$ ]] && \
-                { git cat-file -e "${LAST}^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "${LAST}"; } && \
+            if [[ "${LAST}" =~ ^[0-9a-f]{40}$ ]] && { git cat-file -e "${LAST}^{commit}" 2>/dev/null || \
+                git fetch --no-tags --quiet origin "${LAST}"; } && \
                 [[ $(python3 .github/scripts/tlx_ops_perf_smoke_ab.py relevant --base "${LAST}" --head "${HEAD}") \
                 == false ]]; then
               echo "Only tests, CI or docs changed since ${LAST}; keeping its results."

@@ -211,15 +211,14 @@ LogicalResult ScalarizeOpConversion<triton::StoreOp>::scalarizeWithLoop(
 
   if (!mask) {
     // Regular store case.
-    auto store_op =
-        triton::StoreOp::create(rewriter, loc, scalarPtr, scalarVal,
-                                /*mask=*/Value{}, cachePolicy, UnitAttr());
+    auto store_op = triton::StoreOp::create(rewriter, loc, scalarPtr, scalarVal,
+                                            Value(), cachePolicy, UnitAttr());
   } else {
     // Conditional store case
     scf::IfOp::create(
         rewriter, loc, scalarMask, [&](OpBuilder &builder, Location loc) {
-          triton::StoreOp::create(builder, loc, scalarPtr, scalarVal,
-                                  /*mask=*/Value{}, cachePolicy, UnitAttr());
+          triton::StoreOp::create(builder, loc, scalarPtr, scalarVal, Value(),
+                                  cachePolicy, UnitAttr());
           scf::YieldOp::create(builder, loc);
         });
   }
@@ -312,18 +311,16 @@ LogicalResult ScalarizeOpConversion<triton::LoadOp>::scalarizeWithLoop(
 
   if (!mask) {
     // Regular load case.
-    Value val =
-        triton::LoadOp::create(rewriter, loc, scalarPtr, /*mask=*/Value{},
-                               /*other=*/Value{}, cachePolicy, isVolatile);
+    Value val = triton::LoadOp::create(rewriter, loc, scalarPtr, Value(),
+                                       Value(), cachePolicy, isVolatile);
     memref::StoreOp::create(rewriter, loc, val, resMemRef, ivs);
   } else {
     // Conditional load case
     scf::IfOp::create(
         rewriter, loc, scalarMask,
         [&](OpBuilder &builder, Location loc) {
-          Value val = triton::LoadOp::create(
-              builder, loc, scalarPtr, /*mask=*/Value{},
-              /*other=*/Value{}, cachePolicy, isVolatile);
+          Value val = triton::LoadOp::create(builder, loc, scalarPtr, Value(),
+                                             Value(), cachePolicy, isVolatile);
           memref::StoreOp::create(builder, loc, val, resMemRef, ivs);
           scf::YieldOp::create(builder, loc);
         },

@@ -6,14 +6,6 @@ AMD CDNA 3
 .. autosummary::
     :toctree: generated
     :nosignatures:
-    :template: autosummary/gluon-module.rst
-
-    buffer
-
-
-.. autosummary::
-    :toctree: generated
-    :nosignatures:
 
     buffer_load
     buffer_store

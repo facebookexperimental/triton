@@ -33,12 +33,9 @@ GFX950_ALL = FocusSuite(name="gfx950_all", op="router_gemm", includes=("gfx950_1
 SM100_1 = FocusSuite(name="sm100_1", op="router_gemm", shapes=GFX950_1.shapes)
 SM100_2 = FocusSuite(name="sm100_2", op="router_gemm", shapes=GFX950_2.shapes)
 SM100_ALL = FocusSuite(name="sm100_all", op="router_gemm", includes=("sm100_1", "sm100_2"))
-GFX1250_1 = FocusSuite(name="gfx1250_1", op="router_gemm", shapes=GFX950_1.shapes)
-GFX1250_2 = FocusSuite(name="gfx1250_2", op="router_gemm", shapes=GFX950_2.shapes)
-GFX1250_ALL = FocusSuite(name="gfx1250_all", op="router_gemm", includes=("gfx1250_1", "gfx1250_2"))
 
-FOCUS_SUITES = (GFX950_1, GFX950_2, GFX950_ALL, SM100_1, SM100_2, SM100_ALL, GFX1250_1, GFX1250_2, GFX1250_ALL)
-DEFAULT_SUITES = {"gfx950": ("gfx950_all", ), "sm100": ("sm100_all", ), "gfx1250": ("gfx1250_all", )}
+FOCUS_SUITES = (GFX950_1, GFX950_2, GFX950_ALL, SM100_1, SM100_2, SM100_ALL)
+DEFAULT_SUITES = {"gfx950": ("gfx950_all", ), "sm100": ("sm100_all", )}
 FOCUS = FocusRegistry("router_gemm", FOCUS_SUITES, DEFAULT_SUITES)
 CORRECTNESS_SHAPES = tuple(dict.fromkeys((*SYNTHETIC, *FOCUS.all_shapes())))
 

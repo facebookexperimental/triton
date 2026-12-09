@@ -12,7 +12,6 @@ import functools
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import gdc_wait
 import triton.language.extra.tlx as tlx
 from triton.tools.tensor_descriptor import TensorDescriptor
 
@@ -563,7 +562,7 @@ def _add_bias(acc, bias_vec, ADD_BIAS: tl.constexpr, ALONG_ROWS: tl.constexpr):
 def _wait_for_prior_grid():
     """Under programmatic dependent launch, block until the previous kernel on
     the stream has finished and its writes are visible; a no-op otherwise."""
-    gdc_wait()
+    tl.inline_asm_elementwise("griddepcontrol.wait; mov.u32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
 
 
 @triton.jit

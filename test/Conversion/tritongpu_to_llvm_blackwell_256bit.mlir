@@ -147,7 +147,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // PACKED-SAME: cvt.rn.bf16x2.e2m1x2 $2, b2;
   // PACKED-SAME: cvt.rn.bf16x2.e2m1x2 $3, b3;
   // LEGACY-NOT: cvt.rn.bf16x2.e2m1x2
-  // LEGACY: nvvm.prmt <default>
+  // LEGACY: prmt.b32
   // LEGACY-NOT: cvt.rn.bf16x2.e2m1x2
   tt.func private @fp4_to_bf16(%in: tensor<128xi8, #packed_fp4>) -> tensor<256xbf16, #unpacked_fp4> {
     %out = ttg.fp4_to_fp %in {axis = 0 : i32} : tensor<128xi8, #packed_fp4> -> tensor<256xbf16, #unpacked_fp4>
@@ -158,7 +158,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // FP4-NOT: cvt.rn.bf16x2.e2m1x2
   // FP16-NATIVE-COUNT-4: nvvm.convert.f4x2.to.f16x2 {{.*}} : i8(f4E2M1FN) -> vector<2xf16>
   // FP16-LEGACY-NOT: nvvm.convert.f4x2.to.f16x2
-  // FP16-LEGACY-COUNT-4: nvvm.convert.f8x2.to.f16x2 {{.*}} : vector<2xi8>(f8E4M3FN) -> vector<2xf16>
+  // FP16-LEGACY: cvt.rn.f16x2.e4m3x2
   // FP16-LEGACY-NOT: nvvm.convert.f4x2.to.f16x2
   // FP4-NOT: cvt.rn.bf16x2.e2m1x2
   tt.func private @fp4_to_fp16(%in: tensor<128xi8, #packed_fp4>) -> tensor<256xf16, #unpacked_fp4> {

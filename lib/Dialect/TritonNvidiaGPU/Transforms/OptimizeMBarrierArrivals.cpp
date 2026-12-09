@@ -1,6 +1,4 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Membar.h"
@@ -180,95 +178,6 @@ static bool isPerWarp(Operation *op) {
   return barrier && barrier.isPerWarp();
 }
 
-static Region *getWarpSpecializeRegion(Operation *op) {
-  for (Region *region = op->getParentRegion(); region;
-       region = region->getParentRegion()) {
-    Operation *parent = region->getParentOp();
-    if (isa<gpu::WarpSpecializeOp, gpu::WarpSpecializePartitionsOp>(parent))
-      return region;
-    if (isa<FunctionOpInterface, gpu::WarpPredicateOp>(parent))
-      break;
-  }
-  return nullptr;
-}
-
-static void foldBarriersByNamedWait(triton::FuncOp func) {
-  if (llvm::any_of(func.getFunctionType().getInputs(),
-                   [](Type type) { return isa<NamedBarrierIdType>(type); }))
-    return;
-  DivergentControlFlow divergence(func);
-  int64_t threadsPerWarp = gpu::TritonGPUDialect::getThreadsPerWarp(
-      func->getParentOfType<ModuleOp>());
-  DenseMap<int64_t, Region *> owners;
-  SmallVector<std::pair<NamedBarrierWaitOp, int64_t>> waits;
-  // Reject IDs that may have an arrive, an escape, or a waiter in a different
-  // partition. Calls and opaque assembly could also access these IDs.
-  if (func.walk([&](Operation *op) {
-            auto assembly = dyn_cast<triton::ElementwiseInlineAsmOp>(op);
-            auto external = dyn_cast<triton::ExternElementwiseOp>(op);
-            if (isa<CallOpInterface, LLVM::InlineAsmOp>(op) ||
-                (assembly && !assembly.getPure()) ||
-                (external && !external.getPure()))
-              return WalkResult::interrupt();
-            auto userId = dyn_cast<UserNamedBarrierIdOp>(op);
-            auto compilerId = dyn_cast<CompilerNamedBarrierIdOp>(op);
-            if (!userId && !compilerId)
-              return WalkResult::advance();
-            APInt value;
-            if (!matchPattern(userId ? userId.getValue()
-                                     : compilerId.getValue(),
-                              m_ConstantInt(&value)))
-              return WalkResult::interrupt();
-            int64_t id = value.getSExtValue();
-            for (Operation *user : op->getUsers()) {
-              auto wait = dyn_cast<NamedBarrierWaitOp>(user);
-              Region *region =
-                  wait && userId ? getWarpSpecializeRegion(wait) : nullptr;
-              APInt count;
-              if (region &&
-                  (!matchPattern(wait.getNumThreads(), m_ConstantInt(&count)) ||
-                   count.getSExtValue() !=
-                       gpu::lookupNumWarps(wait) * threadsPerWarp ||
-                   divergence.isUnderDivergentBranch(wait)))
-                region = nullptr;
-              auto [owner, inserted] = owners.try_emplace(id, region);
-              if (!inserted && owner->second != region)
-                owner->second = nullptr;
-              if (region)
-                waits.emplace_back(wait, id);
-            }
-            return WalkResult::advance();
-          })
-          .wasInterrupted())
-    return;
-
-  // A private, full-partition named wait orders shared memory for the same
-  // threads as the local CTA barrier. Only skip address setup between them.
-  for (auto [wait, id] : waits) {
-    if (!owners.lookup(id))
-      continue;
-    for (bool forward : {false, true}) {
-      auto step = [forward](Operation *op) {
-        return forward ? op->getNextNode() : op->getPrevNode();
-      };
-      for (Operation *op = step(wait); op; op = step(op)) {
-        if (auto barrier = dyn_cast<gpu::BarrierOp>(op);
-            barrier && barrier.getScope() == gpu::BarrierScope::CTA &&
-            barrier.getAddrSpace() == gpu::AddrSpace::Local) {
-          barrier.erase();
-          break;
-        }
-        if (!op->hasTrait<OpTrait::MemDescViewTrait>() &&
-            !isa<UserNamedBarrierIdOp>(op) &&
-            !(isa<arith::ConstantOp, arith::AddIOp, arith::SubIOp,
-                  arith::MulIOp>(op) &&
-              op->getResult(0).getType().isIntOrIndex()))
-          break;
-      }
-    }
-  }
-}
-
 // Find scalar arrivals and redundant warp barriers using Membar's state.
 //   ttg.barrier local; ttg.barrier warp local -> ttg.barrier local
 //   ttg.barrier warp local; ttg.barrier local -> ttg.barrier local
@@ -335,8 +244,6 @@ struct OptimizeMBarrierArrivalsPass
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    if (!preserveCTABarriers)
-      mod.walk(foldBarriersByNamedWait);
     if (!mod.walk([](Operation *op) {
               return isPerWarp(op) || isSynchronizationCandidate(op)
                          ? WalkResult::interrupt()

@@ -1,6 +1,5 @@
 """Correctness for the gfx950 ``tlx.ops`` paged-attention decode operators."""
 
-import dataclasses
 import math
 
 import pytest
@@ -437,8 +436,8 @@ def test_fp8_kv_cache_rejects_invalid_inputs():
 @pytest.mark.parametrize("window", [0, 37, 2047], ids=lambda w: f"w{w}")
 @pytest.mark.parametrize("num_seqs", [1, 8, 16, 32, 64], ids=lambda n: f"bs{n}")
 def test_fp8_two_kv_head_decode(num_seqs, window):
-    """16 Q / 2 KV heads (TP8) FP8 decode with an FP8 query: page-major pool, a 32K plan bound, mixed context lengths.
-    Window layers and full layers from 16 programs take the direct-load plans."""
+    """16 Q / 2 KV heads (TP8) FP8 decode as SGLang's CUDA graph calls it: page-major pool, a 32K plan bound, mixed
+    context lengths. Window layers and full layers from 16 programs take the direct-load plans."""
     ctx_lens = [[3, 40, 2055, 9000, 700, 4097, 31000, 16][i % 8] for i in range(num_seqs)]
     inputs, descales = _fp8_inputs(ctx_lens, 2, 8, 1, "nhd", True)
     query, key_cache, value_cache, context_lens, block_tables = inputs
@@ -477,55 +476,6 @@ def test_fp8_two_kv_head_plans():
         c = pa.get_pa_decode_config(query, cache.to(dtype), cache.to(dtype), block_tables, max_context_len=32768,
                                     sliding_window=window, kv_layout="NHD")
         assert (c.direct_kv, c.block_n, c.kv_stages, c.num_splits) == plan, (dtype, window, num_seqs)
-        assert not c.head_prefetch and not c.k_operand, (dtype, window, num_seqs)
-        if dtype == fp8:  # a BF16 query on the FP8 cache, as SGLang calls it
-            c = pa.get_pa_decode_config(query.to(torch.bfloat16), cache, cache, block_tables, max_context_len=32768,
-                                        sliding_window=window, kv_layout="NHD")
-            assert c.head_prefetch == c.k_operand == (window > 0), (window, num_seqs)
-
-
-@pytest.mark.parametrize("gate", [False, True], ids=["plain", "gate"])
-@pytest.mark.parametrize("window", [37, 2047], ids=lambda w: f"w{w}")
-@pytest.mark.parametrize("num_seqs", [1, 9, 16, 17, 32, 33, 64], ids=lambda n: f"bs{n}")
-def test_fp8_window_head_prefetch_is_bitwise(num_seqs, window, gate):
-    """The sliding-window FP8 schedule (first tile issued before Q's prescale, K relaid to the QK operand on its FP8
-    bytes) writes the same bits as the original schedule, with int32 and int64 context lengths. The query is BF16, as
-    SGLang passes it; an FP8 query keeps the original schedule."""
-    ctx_lens = [[3, 40, 2055, 9000, 700, 4097, 9216, 16][i % 8] for i in range(num_seqs)]
-    inputs, descales = _fp8_inputs(ctx_lens, 2, 8, 1, "nhd", False)
-    query, key_cache, value_cache, context_lens, block_tables = inputs
-    kwargs = dict(sliding_window=window, max_context_len=32768, kv_layout="NHD")
-    config = pa.get_pa_decode_config(query, key_cache, value_cache, block_tables, norm_gate=gate, **kwargs)
-    assert config.head_prefetch and config.k_operand
-    plain = dataclasses.replace(config, head_prefetch=False, k_operand=False)
-    out_gate = _projection_gate(num_seqs, 16) if gate else None
-    for lens in (context_lens, context_lens.long()):
-        outs = []
-        for cfg in (config, plain):
-            out = torch.empty(query.shape, dtype=torch.bfloat16, device=DEVICE)
-            pa.pa_decode_tlx(out, query, key_cache, value_cache, lens, block_tables, 64**-0.5, config=cfg,
-                             out_gate=out_gate, **kwargs, **descales)
-            outs.append(out)
-        assert torch.equal(outs[0].view(torch.int16), outs[1].view(torch.int16))
-
-
-def test_head_prefetch_needs_the_fp8_direct_plan():
-    """``head_prefetch`` defers Q's prescale to the FP8 direct-load loop, so ``pa_decode_tlx`` refuses a config that
-    sets it on another plan (here the LDS plan of a BF16 window layer) or with an FP8 query."""
-    ctx_lens = [3, 40, 2055, 9000] * 4
-    kwargs = dict(sliding_window=2047, max_context_len=32768, kv_layout="NHD")
-    for kv_fp8, q_fp8 in ((False, False), (True, True)):
-        if kv_fp8:
-            inputs, descales = _fp8_inputs(ctx_lens, 2, 8, 1, "nhd", q_fp8)
-        else:
-            inputs, descales = _inputs(ctx_lens, 2, 8, 64, 16, 1, "nhd"), {}
-        query, key_cache, value_cache, context_lens, block_tables = inputs
-        config = pa.get_pa_decode_config(query, key_cache, value_cache, block_tables, **kwargs)
-        assert not config.head_prefetch and config.direct_kv == kv_fp8
-        out = torch.empty(query.shape, dtype=torch.bfloat16, device=DEVICE)
-        with pytest.raises(AssertionError, match="head_prefetch"):
-            pa.pa_decode_tlx(out, query, key_cache, value_cache, context_lens, block_tables, 64**-0.5,
-                             config=dataclasses.replace(config, head_prefetch=True), **kwargs, **descales)
 
 
 @pytest.mark.parametrize("window", [0, 2047], ids=lambda w: f"w{w}")

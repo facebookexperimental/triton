@@ -864,12 +864,10 @@ def _delayed_bwd_kernel(
                                                 [1, 32])), (32, ))
                         delta = tl.reshape(
                             tlx.local_load(tlx.local_slice(tlx.local_view(db, slot), [0, phase * 32], [1, 32])), (32, ))
-                        # Negate the scale and the result, not lse, so the FMA needs no extra sign flips.
                         if LOG2_LSE:
-                            exponent = -tl.fma(scores, -(SM_SCALE * 1.4426950408889634), lse[None, :])
+                            exponent = scores * (SM_SCALE * 1.4426950408889634) - lse[None, :]
                         else:
-                            exponent = -tl.fma(scores, -(SM_SCALE * 1.4426950408889634),
-                                               lse[None, :] * 1.4426950408889634)
+                            exponent = scores * (SM_SCALE * 1.4426950408889634) - lse[None, :] * 1.4426950408889634
                         if CAUSAL and region == 0:
                             # Only diagonal outers hide KV rows past the query row.
                             q_offset = (outer % OUTERS) * OUTER_M + phase * 32 - kv_tile * BN
@@ -1312,12 +1310,10 @@ def _delayed_bwd_kernel(
                     else:
                         lse = tl.load(LSE + rows)
                         delta = tl.load(Delta + rows)
-                    # Negate the scale and the result, not lse, so the FMA needs no extra sign flips.
                     if LOG2_LSE:
-                        p = tl.exp2(-tl.fma(scores, -(SM_SCALE * 1.4426950408889634), lse[None, :]))
+                        p = tl.exp2(scores * (SM_SCALE * 1.4426950408889634) - lse[None, :])
                     else:
-                        p = tl.exp2(-tl.fma(scores, -(SM_SCALE * 1.4426950408889634), lse[None, :] *
-                                            1.4426950408889634))
+                        p = tl.exp2(scores * (SM_SCALE * 1.4426950408889634) - lse[None, :] * 1.4426950408889634)
                     ds = (p * (dp - delta[None, :])).to(tl.bfloat16)
                     tlx.local_store(tlx.local_view(dsb, step % DS_SLOTS), tl.trans(ds))
                     p = tlx.require_layout(p.to(tl.bfloat16), lhs, pin=False)

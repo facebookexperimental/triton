@@ -5,6 +5,7 @@ This module provides GPU warp-level synchronization and voting primitives.
 """
 
 import triton
+import triton.language as tl_module
 import triton.language.core as tl
 
 
@@ -52,31 +53,52 @@ def warp_redux(x, op: tl.constexpr):
         return _warp_redux_min(x)
 
 
-def _redux_sync_f32(x, intrinsic, _semantic):
-    # Full-warp member mask; the intrinsic is convergent, so LLVM keeps it in place.
-    return tl.extern_elementwise("", "", [x, -1], {
-        (tl.float32, tl.int32): (intrinsic, tl.float32),
-    }, is_pure=True, _semantic=_semantic)
+@triton.jit
+def _warp_redux_max(x):
+    return tl_module.inline_asm_elementwise(
+        "{ .reg .b32 t; mov.b32 t, $1; redux.sync.max.f32 t, t, 0xFFFFFFFF; mov.b32 $0, t; }",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
-@tl.builtin
-def _warp_redux_max(x, _semantic=None):
-    return _redux_sync_f32(x, "llvm.nvvm.redux.sync.fmax", _semantic)
+@triton.jit
+def _warp_redux_min(x):
+    return tl_module.inline_asm_elementwise(
+        "{ .reg .b32 t; mov.b32 t, $1; redux.sync.min.f32 t, t, 0xFFFFFFFF; mov.b32 $0, t; }",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
-@tl.builtin
-def _warp_redux_min(x, _semantic=None):
-    return _redux_sync_f32(x, "llvm.nvvm.redux.sync.fmin", _semantic)
+@triton.jit
+def _warp_redux_abs_max(x):
+    return tl_module.inline_asm_elementwise(
+        "{ .reg .b32 t; mov.b32 t, $1; and.b32 t, t, 0x7FFFFFFF; redux.sync.max.f32 t, t, 0xFFFFFFFF; mov.b32 $0, t; }",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
-@tl.builtin
-def _warp_redux_abs_max(x, _semantic=None):
-    return _redux_sync_f32(x, "llvm.nvvm.redux.sync.fmax.abs", _semantic)
-
-
-@tl.builtin
-def _warp_redux_abs_min(x, _semantic=None):
-    return _redux_sync_f32(x, "llvm.nvvm.redux.sync.fmin.abs", _semantic)
+@triton.jit
+def _warp_redux_abs_min(x):
+    return tl_module.inline_asm_elementwise(
+        "{ .reg .b32 t; mov.b32 t, $1; and.b32 t, t, 0x7FFFFFFF; redux.sync.min.f32 t, t, 0xFFFFFFFF; mov.b32 $0, t; }",
+        "=f,f",
+        [x],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
 
 
 @tl.builtin

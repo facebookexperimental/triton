@@ -6,9 +6,7 @@ its predecessor plus what changed::
 
     NVIDIA                  AMD
     ------                  ---
-    Sm80  (A100)            _AmdArch (accessors only, no facts)
-      |                       |
-    Sm90  (H100)              |
+    Sm90  (H100)            _AmdArch (accessors only, no facts)
       |                       |
     Sm100 (B200)              +-- Gfx942 (MI300X) --- Gfx950 (MI350X)
       |                       |
@@ -41,23 +39,23 @@ SPLIT_K_PARTIAL_BYTES = 4
 # supplies it and a stale constant cannot masquerade as a measurement.
 
 
-class Sm80:
-    """A100 (Ampere)."""
+class Sm90:
+    """H100 (Hopper)."""
 
-    key = "sm80"
+    key = "sm90"
     vendor = "nvidia"
-    product = "A100 (Ampere)"
+    product = "H100 (Hopper)"
     #: Compute-capability majors this class covers, and an exact minor when the
     #: class is pinned to one. Resolution walks ARCH_SPECS in order and takes
     #: the first match, so a pinned entry must precede the broader one it
     #: overlaps (Sm107 before Sm100).
-    cuda_majors: tuple[int, ...] = (8, )
-    #: sm86/sm89 have a different SMEM budget and are not characterized.
-    cuda_minor: int | None = 0
-    #: Verified on an A100: shared_memory_per_block_optin == 166912.
-    smem_bytes: int = 166912
-    #: A100 SXM4; the driver value always wins.
-    num_sms: int = 108
+    cuda_majors: tuple[int, ...] = (9, )
+    cuda_minor: int | None = None
+    #: 228KB SMEM per SM; 227KB is the max opt-in per block.
+    smem_bytes: int = 232448
+    #: H100 SXM5. The PCIe part has 114 SMs, so this is only a fallback for a
+    #: host with no visible device; the driver value always wins.
+    num_sms: int = 132
 
     #: NVIDIA parts have no chiplets, so ``num_xcds`` is deliberately absent --
     #: reaching for it is an AttributeError at the buggy call site.
@@ -77,20 +75,6 @@ class Sm80:
     def processor_count(cls) -> int:
         """SMs. Fallback only -- ``multi_processor_count`` wins when present."""
         return cls.num_sms
-
-
-class Sm90(Sm80):
-    """H100 (Hopper)."""
-
-    key = "sm90"
-    product = "H100 (Hopper)"
-    cuda_majors = (9, )
-    cuda_minor = None
-    #: 228KB SMEM per SM; 227KB is the max opt-in per block.
-    smem_bytes = 232448
-    #: H100 SXM5. The PCIe part has 114 SMs, so this is only a fallback for a
-    #: host with no visible device; the driver value always wins.
-    num_sms = 132
 
 
 class Sm100(Sm90):
@@ -227,7 +211,6 @@ class Gfx1250(_AmdArch):
 #: must come first: Sm107 before Sm100 (both accept major 10), and a longer gfx
 #: name before any shorter one it contains.
 ARCH_SPECS: dict[str, type] = {
-    "sm80": Sm80,
     "sm90": Sm90,
     "sm107": Sm107,
     "sm100": Sm100,

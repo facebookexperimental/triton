@@ -145,7 +145,6 @@ from .utility import (
     cluster_size_1d,
     dtype_of,
     get_fp8_format_name,
-    locality_domain_id,
     num_warps,
     size_of,
     stoch_round,
@@ -301,7 +300,6 @@ __all__ = [
     "get_fp8_format_name",
     "size_of",
     "clock64",
-    "locality_domain_id",
     "stoch_round",
     # dynamic launcher ops
     "_alloc_clc_responses",

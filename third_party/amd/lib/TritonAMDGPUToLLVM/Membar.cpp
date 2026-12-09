@@ -1,7 +1,6 @@
 #include "TritonAMDGPUToLLVM/Passes.h"
 
 #include "AsyncUtility.h"
-#include "ScheduleMembar.h"
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "third_party/amd/include/Analysis/AMDGPUAllocation.h"
@@ -42,9 +41,6 @@ struct TritonAMDGPUMembar
     ModuleMembarAnalysis membarPass(allocation, AMD::membarFilter,
                                     AMD::getWarpLocalScratchSync());
     membarPass.run<AMD::AMDMembarAnalysis>();
-    // Reschedule local rendezvous while waits and memory effects are explicit,
-    // before ConSan and LLVM lowering.
-    AMD::scheduleMembarBarriers(mod);
   }
 };
 

@@ -348,21 +348,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: tma_prefetch
   // CHECK: elect.sync
-  // CHECK: llvm.cond_br
-  // CHECK: nvvm.cp.async.bulk.tensor.prefetch %arg0, box[%arg2, %arg1] : !llvm.ptr
+  // CHECK: "@$0 cp.async.bulk.prefetch.tensor.2d.L2.global [$1, {$2, $3}];", "b,l,r,r"
   // CHECK: return
   tt.func @tma_prefetch(%tma: !tt.tensordesc<128x128xf32>, %x: i32, %y: i32, %pred: i1) {
     ttng.async_tma_prefetch %tma[%x, %y], %pred : !tt.tensordesc<128x128xf32>
-    tt.return
-  }
-
-  // CHECK-LABEL: global_prefetch
-  // CHECK: nvvm.prefetch level = L2, %{{.*}} : !llvm.ptr<1>
-  // CHECK: llvm.cond_br %arg2
-  // CHECK: nvvm.prefetch level = L1, %{{.*}} : !llvm.ptr<1>
-  tt.func @global_prefetch(%ptr: !tt.ptr<f32>, %ptr1: !tt.ptr<f32>, %mask: i1) {
-    ttng.prefetch %ptr : !tt.ptr<f32>
-    ttng.prefetch %ptr1, %mask cacheModifier = ca : !tt.ptr<f32>, i1
     tt.return
   }
 }

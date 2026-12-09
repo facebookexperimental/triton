@@ -1,7 +1,6 @@
 import expecttest
 import importlib.util
 import itertools
-import json
 import multiprocessing
 import os
 import re
@@ -12,7 +11,6 @@ import subprocess
 import sys
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -495,7 +493,7 @@ def test_annotation(device):
 
     x = torch.empty(1, dtype=torch.int32, device=device)
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     kernel[(1, )](x, 1)
     kernel[(1, )](x, 8)
     kernel[(1, )](x, 16)
@@ -523,7 +521,7 @@ def test_kernel_default_arg(device):
     kernel[(1, )](x)
     assert x == torch.ones_like(x)
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     assert len(kernel.device_caches[device][0]) == 1
 
 
@@ -781,7 +779,7 @@ def test_jit_warmup_cache(device) -> None:
         torch.randn(32, dtype=torch.float32, device=device),
         32,
     ]
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     assert len(kernel_add.device_caches[device][0]) == 0
     kernel_add.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
     assert len(kernel_add.device_caches[device][0]) == 1
@@ -797,7 +795,7 @@ def test_jit_debug(device) -> None:
     def kernel(tmp):
         tl.device_assert(tl.load(tmp) == 1, "tmp == 1")
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     tmp = torch.tensor([1], dtype=torch.int32, device=device)
     assert len(kernel.device_caches[device][0]) == 0
     kernel[(1, )](tmp, debug=False)
@@ -820,7 +818,7 @@ def test_jit_noinline(device) -> None:
     def kernel_add_device(a, b, o, N: tl.constexpr):
         add_fn(a, b, o, N)
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     assert len(kernel_add_device.device_caches[device][0]) == 0
     kernel_add_device.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
     assert len(kernel_add_device.device_caches[device][0]) == 1
@@ -837,144 +835,6 @@ def test_jit_noinline(device) -> None:
     assert inline_ttir != noinline_ttir
 
 
-class _PreloadClass:
-
-    def __init__(self, offset):
-        self.offset = offset
-
-    class Nested:
-
-        def __init__(self, offset):
-            self.offset = offset
-
-
-@triton.aggregate
-class _PreloadAggregate:
-    offset: tl.constexpr
-
-
-@triton.jit
-def _preload_function():
-    return 17
-
-
-def _serialize_constants(constants):
-    from triton.runtime.jit import serialize_specialization_data
-    return serialize_specialization_data("reference_kernel", {}, constants, {}, SimpleNamespace(), "reference-key",
-                                         SimpleNamespace(backend="cuda", arch=90, warp_size=32))
-
-
-def _preload_constants(specialization_data, monkeypatch):
-    jit = importlib.import_module("triton.runtime.jit")
-    target = SimpleNamespace(backend="cuda", arch=90, warp_size=32)
-    backend = SimpleNamespace(parse_options=lambda options: options)
-    kernel = SimpleNamespace(
-        _fn_name="reference_kernel",
-        device_caches={0: (None, None, target, backend, None)},
-        _do_compile=lambda key, signature, device, device_key, constexprs, options, attrs, warmup: constexprs,
-    )
-    monkeypatch.setattr(jit, "driver", SimpleNamespace(active=SimpleNamespace(get_current_device=lambda: 0)))
-    return jit.JITFunction.preload(kernel, specialization_data)
-
-
-@pytest.mark.parametrize("constant", [int, _PreloadClass, _PreloadClass.Nested, _PreloadAggregate, _preload_function])
-def test_preload_reference_constants(constant, monkeypatch):
-    specialization_data = _serialize_constants({(0, ): constant})
-    constants = _preload_constants(specialization_data, monkeypatch)
-    assert constants[(0, )] is constant
-
-
-def test_preload_dtype_constant(monkeypatch):
-    specialization_data = _serialize_constants({(0, ): tl.float32})
-    assert _preload_constants(specialization_data, monkeypatch)[(0, )] == tl.float32
-
-
-def test_preload_registered_local_function(monkeypatch):
-
-    @triton.jit
-    def local_function():
-        return 17
-
-    specialization_data = _serialize_constants({(0, ): local_function})
-    assert _preload_constants(specialization_data, monkeypatch)[(0, )] is local_function
-
-
-def test_preload_class_import_in_fresh_process(tmp_path, monkeypatch):
-    module_name = "preload_class_module"
-    (tmp_path / f"{module_name}.py").write_text("class Outer:\n    class Inner:\n        pass\n")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    module = importlib.import_module(module_name)
-    try:
-        specialization_data = _serialize_constants({(0, ): module.Outer.Inner})
-        code = """
-import sys
-import pytest
-from test_cache import _preload_constants
-
-assert 'preload_class_module' not in sys.modules
-with pytest.MonkeyPatch.context() as patch:
-    constants = _preload_constants(sys.stdin.read(), patch)
-import preload_class_module
-assert constants[(0,)] is preload_class_module.Outer.Inner
-"""
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(pathlib.Path(__file__).parent), *sys.path]))
-        subprocess.run([sys.executable, "-c", code], input=specialization_data, text=True, env=env, check=True,
-                       timeout=60)
-    finally:
-        sys.modules.pop(module_name, None)
-
-
-@pytest.mark.parametrize("class_key, message", [
-    ("builtins:MissingClass", "Unable to resolve class"),
-    ("builtins:len", "Expected class"),
-])
-def test_preload_invalid_class_reference(class_key, message, monkeypatch):
-    specialization_data = json.loads(_serialize_constants({(0, ): int}))
-    specialization_data["constant_vals"][0]["class"] = class_key
-    with pytest.raises(RuntimeError, match=message):
-        _preload_constants(json.dumps(specialization_data), monkeypatch)
-
-
-def test_preload_local_class_reference(monkeypatch):
-
-    class Local:
-        pass
-
-    specialization_data = _serialize_constants({(0, ): Local})
-    with pytest.raises(RuntimeError, match="Unable to resolve class.*<locals>.Local"):
-        _preload_constants(specialization_data, monkeypatch)
-
-
-@pytest.mark.parametrize("cls", [_PreloadClass, _PreloadClass.Nested, _PreloadAggregate])
-def test_preload_class_kernel(cls, device, fresh_triton_cache, fresh_knobs):
-
-    @triton.jit
-    def kernel(out, cls: tl.constexpr):
-        tl.store(out, cls(17).offset)
-
-    specializations = []
-
-    def cache_hook(**kwargs):
-        specializations.append(kwargs["compile"]["specialization_data"])
-
-    fresh_knobs.runtime.jit_cache_hook = cache_hook
-    fresh_knobs.runtime.jit_post_compile_hook = cache_hook
-    output = torch.empty((), device=device, dtype=torch.int32)
-    compiled = kernel[(1, )](output, cls)
-    assert output.item() == 17
-    assert len(specializations) == 2
-    assert specializations[0] == specializations[1]
-
-    shutil.rmtree(fresh_triton_cache)
-    kernel.device_caches.clear()
-    preloaded = kernel.preload(specializations[0])
-    assert preloaded.hash == compiled.hash
-    output.zero_()
-    assert kernel[(1, )](output, cls) is preloaded
-    assert output.item() == 17
-    assert len(specializations) == 4
-
-
 def test_preload(device, fresh_triton_cache) -> None:
 
     @triton.jit
@@ -989,7 +849,7 @@ def test_preload(device, fresh_triton_cache) -> None:
         tl.device_assert(idx < 32, "idx < 32")
         tl.store(o + idx, tl.load(a + idx) - tl.load(b + idx))
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
 
     # get the serialized specialization data
     specialization_data = None
@@ -1052,7 +912,7 @@ def tuple_call_kernel(out_ptr, offsets: tl.constexpr):
 
 
 def test_preload_constexpr_tuple_arg(device, fresh_triton_cache, fresh_knobs) -> None:
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     offsets = ((2, 3), (5, ))
     specialization_data = None
 
@@ -1121,8 +981,7 @@ def test_hooks(device, fresh_triton_cache) -> None:
     kernel_add.warmup(torch.float32, torch.float32, torch.float32, 32, tl.float32, grid=(1, ))
     assert specialization_data is not None and specialization_data_compiled == specialization_data
     assert is_warmup is True
-    assert key in kernel_add.device_caches[triton.runtime.jit.get_device_key(
-        triton.runtime.driver.active.get_current_device(), is_cpu())][0]
+    assert key in kernel_add.device_caches[getattr(torch, device).current_device()][0]
     assert name == "test_hooks.<locals>.kernel_add"
 
 
@@ -1171,7 +1030,7 @@ def test_within_2gb(device, fresh_triton_cache) -> None:
             launch = kernel_add_with_c_cache[(1, 0)]
             launch(torch.empty(2**31 - 1, dtype=torch.int8, device=device))
             assert kernel_add_with_c_cache.c_cache is True
-            device_id = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+            device_id = getattr(torch, device).current_device()
             kernel_cache = kernel_add_with_c_cache.device_caches[device_id][0]
             assert len(kernel_cache) == 1
 
@@ -1208,7 +1067,7 @@ def test_function_arguments(device):
     kernel[(1, )](y[3], func4, (3, 4))
     kernel[(1, )](y[4], func1, tuple())
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
     assert len(kernel.device_caches[device][0]) == 4
     assert y.tolist() == [1, 2, 3, 7, 1]
 
@@ -1263,7 +1122,7 @@ def test_async_compile_mock(device, fresh_triton_cache):
         kernel.warmup(b, 0, grid=(1, ))
         kernel.warmup(b, 1, grid=(1, ))
 
-        device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+        device = getattr(torch, device).current_device()
 
         # Nothing has actually compiled yet
         assert len(kernel.device_caches[device][0]) == 4
@@ -1300,7 +1159,7 @@ def test_async_compile(device, fresh_triton_cache):
         kernel.warmup(b, 0, grid=(1, ))
         kernel.warmup(b, 1, grid=(1, ))
 
-        device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+        device = getattr(torch, device).current_device()
         assert len(kernel.device_caches[device][0]) == 4
 
         kernel[(1, )](b, 1)
@@ -1328,7 +1187,7 @@ def test_async_compile_error(fresh_triton_cache):
         assert triton.runtime._async_compile.active_mode.get() is not None
         fn.warmup(1, grid=(1, ))
 
-        assert len(fn.device_caches[triton.runtime.jit.get_device_key(0, is_cpu())][0]) == 1
+        assert len(fn.device_caches[0][0]) == 1
         # Resolving the queued kernel reports the compilation failure. The
         # mode must not resolve the failed FutureKernel again on exit.
         with pytest.raises(triton.compiler.errors.CompileTimeAssertionFailure):
@@ -1339,7 +1198,7 @@ def test_async_compile_error(fresh_triton_cache):
     assert triton.runtime._async_compile.active_mode.get() is None
     # A failed Future would otherwise retain its exception traceback and the
     # compiler objects reachable through it.
-    assert len(fn.device_caches[triton.runtime.jit.get_device_key(0, is_cpu())][0]) == 0
+    assert len(fn.device_caches[0][0]) == 0
 
 
 def test_higher_order_kernel(device, fresh_triton_cache, capsys):
@@ -1495,7 +1354,7 @@ def test_preload_higher_order_kernels(device, fresh_triton_cache) -> None:
         val = FUNC()
         tl.store(out_ptr, val)
 
-    device = triton.runtime.jit.get_device_key(triton.runtime.driver.active.get_current_device(), is_cpu())
+    device = getattr(torch, device).current_device()
 
     # get the serialized specialization data
     specialization_data = None

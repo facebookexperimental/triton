@@ -4,7 +4,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import is_blackwell, is_rubin, swizzle_scale_to_5d
+from triton._internal_testing import is_blackwell, swizzle_scale_to_5d
 import triton.language.extra.tlx as tlx
 from typing import Optional
 from triton.tools.tensor_descriptor import TensorDescriptor
@@ -1980,8 +1980,9 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     """
     Test D = (A * A_scale) * (B * B_scale) with mixed mxfp8 (e4m3) and mxfp4 (e2m1) formats.
 
-    This test exercises the fp4Padded logic in TLX's async_dot_scaled: on Blackwell the fp4 operand is padded
-    to one byte per value; on Rubin a K-major fp4 operand stays packed and the MMA uses MMA_K = 64.
+    This test exercises the fp4Padded logic in TLX's async_dot_scaled:
+    - When A is mxfp4 and B is mxfp8: A_fp4Padded=True, B_fp4Padded=False
+    - When A is mxfp8 and B is mxfp4: A_fp4Padded=False, B_fp4Padded=True
 
     For mxfp4 format:
     - Two fp4 (e2m1) elements are packed into a single uint8
@@ -2081,7 +2082,7 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     # Create input tensors based on format
     if A_IS_FP4:
         # mxfp4: Create packed tensor (M, K//2)
-        a_mxfp4 = MXFP4Tensor(size=(M, K), device=device).random()
+        a_mxfp4 = MXFP4Tensor(data=torch.full((M, K), 2, dtype=torch.float32, device=device), device=device)
         a = a_mxfp4.to_packed_tensor(dim=1)  # Pack along K -> (M, K//2)
         a_ref = a_mxfp4.to(torch.float32)
         a_desc = TensorDescriptor.from_tensor(a, [BLOCK_M, BLOCK_K // 2])
@@ -2093,7 +2094,7 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
 
     if B_IS_FP4:
         # mxfp4: Create packed tensor stored as (N, K//2), will be transposed in SMEM
-        b_mxfp4 = MXFP4Tensor(size=(N, K), device=device).random()
+        b_mxfp4 = MXFP4Tensor(data=torch.full((N, K), 2, dtype=torch.float32, device=device), device=device)
         b = b_mxfp4.to_packed_tensor(dim=1)  # Pack along K -> (N, K//2)
         b_ref = b_mxfp4.to(torch.float32).T  # Transpose for reference matmul -> (K, N)
         b_desc = TensorDescriptor.from_tensor(b, [BLOCK_N, BLOCK_K // 2])
@@ -2141,8 +2142,15 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     assert ttgir.count("ttng.async_tma_copy_global_to_local") == 4
     assert ttgir.count("ttng.tc_gen5_mma_scaled") == 1
 
-    # The K-major fp4 operand is padded on Blackwell and packed on Rubin.
-    assert ("fp4Padded = true" in ttgir) != is_rubin()
+    # Check that fp4Padded is set correctly in the IR
+    # When A is FP4 (mixed precision), A should have fp4Padded = true
+    # When B is FP4 (mixed precision), B should have fp4Padded = true
+    if A_IS_FP4:
+        # First nvmma_shared (for A) should have fp4Padded = true
+        assert "fp4Padded = true" in ttgir, "A should have fp4Padded=true when A is mxfp4 in mixed precision"
+    if B_IS_FP4:
+        # B's nvmma_shared should have fp4Padded = true
+        assert "fp4Padded = true" in ttgir, "B should have fp4Padded=true when B is mxfp4 in mixed precision"
 
     # Converts E8M0 format scale values to float32
     def fp8e8m0_to_float32(scale):
@@ -2320,49 +2328,6 @@ def test_async_dot_disable_nv_fence_insertion(device, kernel_fence, disable_nv_f
 
     assert compiled.asm["ttgir"].count("ttng.fence_async_shared") == 1
     torch.testing.assert_close(c, torch.matmul(a, b))
-
-
-@pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
-@pytest.mark.parametrize("options, ttgir_fences, ptx_fences", [
-    ({}, 1, 1),
-    ({"disable_nv_fence_insertion": True}, 0, 1),
-    ({"disable_all_nv_fence_insertion": True}, 0, 0),
-])
-def test_async_dot_disable_all_nv_fence_insertion(device, options, ttgir_fences, ptx_fences):
-    """disable_nv_fence_insertion skips only FenceInsertion, so ProxyFenceInsertion still fences the shared-memory
-    write before the MMA; disable_all_nv_fence_insertion skips both passes."""
-
-    @triton.jit
-    def kernel(a_ptr, b_ptr, c_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-        offs_m = tl.arange(0, BLOCK_M)
-        offs_n = tl.arange(0, BLOCK_N)
-        offs_k = tl.arange(0, BLOCK_K)
-        a_smem = tlx.local_alloc((BLOCK_M, BLOCK_K), tl.float16, 1)[0]
-        b_smem = tlx.local_alloc((BLOCK_K, BLOCK_N), tl.float16, 1)[0]
-        tlx.local_store(a_smem, tl.load(a_ptr + offs_m[:, None] * BLOCK_K + offs_k[None, :]))
-        tlx.local_store(b_smem, tl.load(b_ptr + offs_k[:, None] * BLOCK_N + offs_n[None, :]))
-        acc_tmem = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, 1, tlx.storage_kind.tmem)[0]
-        tlx.local_store(acc_tmem, tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32))
-        tlx.async_dot(a_smem, b_smem, acc_tmem, mBarriers=[], out_dtype=tl.float32)
-        c = tlx.local_load(acc_tmem).to(tl.float16)
-        tl.store(c_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], c)
-
-    M, N, K = 64, 64, 32
-    a = torch.randn((M, K), device=device, dtype=torch.float16)
-    b = torch.randn((K, N), device=device, dtype=torch.float16)
-    c = torch.zeros((M, N), device=device, dtype=torch.float16)
-    compiled = kernel[(1, )](a, b, c, BLOCK_M=M, BLOCK_N=N, BLOCK_K=K, **options)
-
-    assert compiled.asm["ttgir"].count("ttng.fence_async_shared") == ttgir_fences
-    assert compiled.asm["ptx"].count("fence.proxy.async") == ptx_fences
-
-
-def test_disable_nv_fence_insertion_is_deprecated():
-    from triton.backends.nvidia.compiler import CUDAOptions, _warn_disable_nv_fence_insertion_deprecated
-
-    _warn_disable_nv_fence_insertion_deprecated.cache_clear()
-    with pytest.warns(DeprecationWarning, match="disable_all_nv_fence_insertion"):
-        CUDAOptions(disable_nv_fence_insertion=True)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")

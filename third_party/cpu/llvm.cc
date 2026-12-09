@@ -39,13 +39,6 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__) && defined(__aarch64__)
-#include <asm/hwcap.h>
-#include <sys/auxv.h>
-#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-#include <sys/sysctl.h>
-#endif
-
 namespace py = nanobind;
 
 namespace {
@@ -72,70 +65,6 @@ void initializeHostTarget() {
   llvm::parallel::strategy = llvm::hardware_concurrency(1);
 }
 
-// Return true if the CPU triple is AArch64.  Used by the NEON fallback below.
-static bool isAArch64() {
-  std::string triple = llvm::sys::getProcessTriple();
-  std::size_t separator = triple.find('-');
-  if (separator == std::string::npos)
-    return false;
-  std::string arch = triple.substr(0, separator);
-  return arch == "aarch64" || arch == "arm64";
-}
-
-namespace arm {
-
-bool osSupportsBF16() {
-#if defined(__linux__) && defined(__aarch64__)
-  return (getauxval(AT_HWCAP2) & HWCAP2_BF16) != 0;
-#elif defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
-  int value = 0;
-  size_t size = sizeof(value);
-  return sysctlbyname("hw.optional.arm.FEAT_BF16", &value, &size, nullptr, 0) ==
-             0 &&
-         size == sizeof(value) && value == 1;
-#else
-  return false;
-#endif
-}
-
-} // namespace arm
-
-// Share Arm feature fallbacks between the Python backend and LLVM target
-// machines. LLVM may omit BF16 even when the operating system reports it.
-std::set<std::string> getCPUFeatures() {
-  auto features = llvm::sys::getHostCPUFeatures();
-
-  std::set<std::string> result;
-  for (const auto &feature : features)
-    if (feature.second)
-      result.insert(feature.first().str());
-
-  if (isAArch64()) {
-    // Apply this before BF16 so an empty LLVM result still gets mandatory NEON.
-    if (result.empty())
-      result.insert("neon");
-    // Only query the OS when LLVM has not already reported BF16.
-    if (!result.count("bf16") && arm::osSupportsBF16())
-      result.insert("bf16");
-  }
-
-  return result;
-}
-
-// Build a comma-separated feature string (e.g. "+sve,+sve2,+neon") suitable
-// for passing to TargetMachine::createTargetMachine, derived from
-// getCPUFeatures() so both share the same NEON fallback logic.
-static std::string getCPUFeaturesString() {
-  std::string result;
-  for (const auto &feature : getCPUFeatures()) {
-    if (!result.empty())
-      result += ",";
-    result += "+";
-    result += feature;
-  }
-  return result;
-}
-
 void enableFPContraction(llvm::Module &module) {
   for (llvm::Function &function : module)
     for (llvm::Instruction &instruction : llvm::instructions(function))
@@ -146,49 +75,35 @@ void enableFPContraction(llvm::Module &module) {
 }
 
 std::unique_ptr<llvm::TargetMachine>
-createHostTargetMachine(llvm::Module &module, const std::string &cpuFeatures,
-                        bool enableFpFusion) {
+createHostTargetMachine(llvm::Module &module, bool enableFpFusion,
+                        bool enableFastMath) {
   std::string error;
   auto target =
       llvm::TargetRegistry::lookupTarget(module.getTargetTriple(), error);
   if (!target)
     throw std::runtime_error("target lookup error: " + error);
 
-  llvm::TargetOptions options;
+  // Newer LLVM versions no longer honor TargetOptions FP fusion or
+  // trapping-math settings during code generation; both are expressed
+  // through instruction fast-math flags instead.
   if (enableFpFusion)
     enableFPContraction(module);
+  (void)enableFastMath;
+  llvm::TargetOptions options;
   options.TrapUnreachable = true;
   options.MCOptions.AsmVerbose = true;
   options.MCOptions.PreserveAsmComments = true;
 
   bool disableLLVMOpt = mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT");
   return std::unique_ptr<llvm::TargetMachine>{target->createTargetMachine(
-      module.getTargetTriple(), llvm::sys::getHostCPUName(), cpuFeatures,
-      options, llvm::Reloc::PIC_, std::nullopt,
+      module.getTargetTriple(), llvm::sys::getHostCPUName(), "", options,
+      llvm::Reloc::PIC_, std::nullopt,
       disableLLVMOpt ? llvm::CodeGenOptLevel::None
                      : llvm::CodeGenOptLevel::Aggressive)};
 }
 
-// Set the vscale_range function attribute on all functions in the module when
-// SVE is available.  This tells LLVM that the function may use scalable
-// vectors and that the runtime vscale value is within the given range.
-// For SVE, the vector length is vscale * 128 bits, and on common AArch64
-// implementations vscale is 1 (128-bit) or 2 (256-bit).  We use a conservative
-// range of [1, 16] to cover all SVE implementations (up to 2048-bit).
-void setVscaleRangeForSVE(llvm::Module &module, llvm::StringRef cpuFeatures) {
-  if (cpuFeatures.find("+sve") == std::string::npos)
-    return;
-
-  for (llvm::Function &function : module.functions()) {
-    if (function.isIntrinsic())
-      continue;
-    function.addFnAttr(llvm::Attribute::getWithVScaleRangeArgs(
-        function.getContext(), /*Min=*/1, /*Max=*/16));
-  }
-}
-
-std::string translateHostLLVMIRToASM(llvm::Module &module,
-                                     bool enableFpFusion) {
+std::string translateHostLLVMIRToASM(llvm::Module &module, bool enableFpFusion,
+                                     bool enableFastMath) {
   using Setting = mlir::triton::tools::ScopedLLVMOptions::Setting;
   std::vector<Setting> settings;
   if (mlir::triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP"))
@@ -204,7 +119,6 @@ std::string translateHostLLVMIRToASM(llvm::Module &module,
         settings.emplace_back(flag.str(), "true");
     }
   }
-
   mlir::triton::tools::ScopedLLVMOptions optionScope(settings);
 
   for (llvm::Function &function : module.functions())
@@ -233,12 +147,8 @@ std::string translateHostLLVMIRToASM(llvm::Module &module,
   }
 
   module.setTargetTriple(llvm::Triple(getHostTargetTriple()));
-  // Propagate host CPU features to the target machine and set vscale_range
-  // attribute on functions when SVE is available so that scalable vector
-  // code generation is enabled.
-  const std::string cpuFeatures = getCPUFeaturesString();
-  setVscaleRangeForSVE(module, cpuFeatures);
-  auto machine = createHostTargetMachine(module, cpuFeatures, enableFpFusion);
+  auto machine =
+      createHostTargetMachine(module, enableFpFusion, enableFastMath);
   module.setDataLayout(machine->createDataLayout());
 
   std::string result;
@@ -263,12 +173,6 @@ void setHostTarget(llvm::Module &module) {
   initializeHostTarget();
   module.setTargetTriple(llvm::Triple(getHostTargetTriple()));
 
-  // Propagate host CPU features to the target machine and set vscale_range
-  // attribute on functions when SVE is available so that scalable vector
-  // code generation is enabled.
-  const std::string cpuFeatures = getCPUFeaturesString();
-  setVscaleRangeForSVE(module, cpuFeatures);
-
   std::string error;
   auto target =
       llvm::TargetRegistry::lookupTarget(module.getTargetTriple(), error);
@@ -276,21 +180,45 @@ void setHostTarget(llvm::Module &module) {
     throw std::runtime_error("target lookup error: " + error);
 
   std::unique_ptr<llvm::TargetMachine> machine{target->createTargetMachine(
-      module.getTargetTriple(), llvm::sys::getHostCPUName(), cpuFeatures, {},
+      module.getTargetTriple(), llvm::sys::getHostCPUName(), "", {},
       llvm::Reloc::PIC_)};
   module.setDataLayout(machine->createDataLayout());
+}
+
+std::set<std::string> getCPUFeatures() {
+  auto features = llvm::sys::getHostCPUFeatures();
+
+  std::set<std::string> result;
+  for (const auto &feature : features)
+    if (feature.second)
+      result.insert(feature.first().str());
+
+  // NEON is mandatory on AArch64. Use it as a safe fallback if LLVM feature
+  // detection unexpectedly returns an empty set.
+  if (result.empty()) {
+    std::string triple = llvm::sys::getProcessTriple();
+    std::size_t separator = triple.find('-');
+    if (separator != std::string::npos) {
+      std::string arch = triple.substr(0, separator);
+      if (arch == "aarch64" || arch == "arm64")
+        result.insert("neon");
+    }
+  }
+
+  return result;
 }
 
 } // namespace
 
 void init_triton_cpu_llvm(py::module_ &m) {
-  m.def("get_cpu_triple", &llvm::sys::getProcessTriple);
+  m.def("get_cpu_triple", []() { return llvm::sys::getProcessTriple(); });
   m.def("get_cpu_name", []() { return llvm::sys::getHostCPUName().str(); });
   m.def("get_cpu_features", &getCPUFeatures);
   m.def("set_host_target",
         [](llvm::Module *module) { setHostTarget(*module); });
   m.def("translate_to_asm",
-        [](std::string llvmIR, bool enableFpFusion) -> py::object {
+        [](std::string llvmIR, bool enableFpFusion,
+           bool enableFastMath) -> py::object {
           std::string result;
           {
             py::gil_scoped_release release;
@@ -307,7 +235,8 @@ void init_triton_cpu_llvm(py::module_ &m) {
                   "failed to parse IR: " + error.getMessage() +
                   "lineno: " + std::to_string(error.getLineNo()));
             }
-            result = translateHostLLVMIRToASM(*module, enableFpFusion);
+            result = translateHostLLVMIRToASM(*module, enableFpFusion,
+                                              enableFastMath);
           }
           return py::str(result.c_str(), result.size());
         });
