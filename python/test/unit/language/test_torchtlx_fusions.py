@@ -152,6 +152,38 @@ class TestTorchTLXEpilogueFusion(TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_non_tlx_choices_keep_inductor_reduction_epilogue_tile_check(self):
+        """A non-TLX choice hosts a reduction epilogue only when Inductor's own
+        tile check passes for that choice's tile, also when another choice of
+        the template emits row partials and the TLX hook passes the template."""
+        from torch._inductor import ir
+        from triton.language.extra.tlx.inductor import reduction_epilogue
+
+        if not hasattr(ir.TritonTemplateCallerBase, "supports_reduction_epilogue"):
+            self.skipTest("torch lacks Inductor's template reduction epilogue")
+
+        def choice(tile, row_partials=False):
+            c = ir.TritonTemplateCallerBase("choice", [], mock.Mock(), "")
+            c.output_tile = tile
+            c.output_two_ctas = False
+            if row_partials:
+                c._tlx_row_partials = True
+            return c
+
+        def fits(tile, template, nodes, two_ctas):
+            return tile[1] * tile[2] >= 128
+
+        epilogue = SimpleNamespace(triton_supported=True, template=object(), nodes=())
+        hosts = reduction_epilogue._inductor_choice_hosts
+        self.assertTrue(hosts(choice((128, 128, 1)), epilogue, fits))
+        self.assertFalse(hosts(choice((128, 64, 1)), epilogue, fits))
+        self.assertFalse(hosts(choice(None), epilogue, fits))
+        epilogue.triton_supported = False
+        self.assertFalse(hosts(choice((128, 128, 1)), epilogue, fits))
+        # Inductor's tile check gained a two_ctas argument; both forms are called.
+        self.assertTrue(reduction_epilogue._fits_takes_two_ctas(fits))
+        self.assertFalse(reduction_epilogue._fits_takes_two_ctas(lambda tile, template, nodes: True))
+
     def test_manual_output_templates_veto_epilogue_fusion(self):
         from torch._inductor import ir
         from triton.language.extra.tlx.inductor import choices, mm_templates
