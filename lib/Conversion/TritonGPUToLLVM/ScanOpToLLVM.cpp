@@ -345,7 +345,7 @@ static void warpScan(SmallVector<SmallVector<Value>> &srcValues,
     for (unsigned i = 1; i <= scanDim / 2; i <<= 1) {
       SmallVector<Value> shfl(acc.size());
       for (unsigned j = 0; j < acc.size(); ++j) {
-        shfl[j] = targetInfo.shuffleUp(rewriter, loc, acc[j], i * threadStride);
+        shfl[j] = targetInfo.shuffleUp(rewriter, loc, acc[j], i * threadStride).first;
       }
       Value mask = b.icmp_sge(laneIdAxis, b.i32_val(i));
       SmallVector<Value> tempAcc =
@@ -493,7 +493,7 @@ static void AddPartialReduce(SmallVector<SmallVector<Value>> &srcValues,
     // Update the rest of the contiguous elements.
     SmallVector<Value> lastElement(helper.getNumOperands());
     for (unsigned i = 0; i < helper.getNumOperands(); ++i) {
-      auto elem = targetInfo.shuffleUp(rewriter, loc, temp[i], threadStride);
+      auto elem = targetInfo.shuffleUp(rewriter, loc, temp[i], threadStride).first;
       lastElement[i] =
           b.select(maskNotFirstLane, elem, accumulator.maskedAcc[i]);
     }
@@ -565,7 +565,7 @@ static void AddPartialReduceOneWarp(SmallVector<SmallVector<Value>> &srcValues,
     if (scanDim > 1) {
       for (unsigned i = 0; i < helper.getNumOperands(); ++i) {
         lastElement[i] = targetInfo.shuffleUp(
-            rewriter, loc, srcValues[srcIndex][i], threadStride);
+            rewriter, loc, srcValues[srcIndex][i], threadStride).first;
         lastElement[i] =
             b.select(maskFirstLane, accumulator[i], lastElement[i]);
         if (numScanBlocks > 1)
