@@ -231,11 +231,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 11 : i32, 
 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
-// AMD-LABEL: @rewrite_barriers
 // AMD-DAG: llvm.mlir.global internal @nbar1() {addr_space = 15 : i32}
 // AMD-DAG: llvm.mlir.global internal @nbar2() {addr_space = 15 : i32}
 // AMD-DAG: llvm.mlir.global internal @nbar3() {addr_space = 15 : i32}
 // AMD-DAG: llvm.mlir.global internal @nbar4() {addr_space = 15 : i32}
+// AMD-LABEL: @rewrite_barriers
 
 llvm.func @rewrite_barriers() attributes {allocation.offset = 32 : i32} {
   // AMD-DAG: [[NBAR1:%.*]] = llvm.mlir.addressof @nbar1 : !llvm.ptr<15>
