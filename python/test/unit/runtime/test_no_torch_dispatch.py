@@ -39,6 +39,8 @@ sys.meta_path.insert(0, _ForbidTorch())
 from triton.backends import backends
 
 active = sorted(name for name, backend in backends.items() if backend.driver.is_active())
+# The fork's vendored CPU backend is always active; driver selection prefers GPU backends.
+active = [name for name in active if name != "cpu"]
 if active != ["amd"]:
     raise RuntimeError(f"Expected only the amd backend to be active, got {active!r}")
 if "torch" in sys.modules:
