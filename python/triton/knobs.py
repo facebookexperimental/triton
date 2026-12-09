@@ -461,7 +461,8 @@ class autotuning_knobs(base_knobs):
     dump_best_config_ir: env_bool = env_bool("TRITON_KERNEL_DUMP_BEST_CONFIG")
     warmup: env_int = env_int("TRITON_AUTOTUNE_WARMUP_MS", 25)
     rep: env_int = env_int("TRITON_AUTOTUNE_REP_MS", 100)
-    use_entropy: env_bool = env_bool("TRITON_AUTOTUNE_USE_ENTROPY", True)
+    # Disabled by default due to increased compilation/autotuning time.
+    use_entropy: env_bool = env_bool("TRITON_AUTOTUNE_USE_ENTROPY", False)
     listener: Union[AutotuneListener, None] = None
 
 
@@ -587,9 +588,12 @@ class runtime_knobs(base_knobs):
 
     # Shared C dispatcher and FastCache controls apply to all supported backends.
     # Keep the environment names stable for existing users.
-    use_triton_dispatcher: env_bool = env_bool("TRITON_USE_C_DISPATCHER", True)
-    use_autotune_c_cache: env_bool = env_bool("TRITON_AUTOTUNE_USE_C_CACHE", True)
-    enable_c_cache: env_bool = env_bool("TRITON_ENABLE_C_CACHE", True)
+    # Default OFF; opt in with TRITON_USE_C_DISPATCHER=1.
+    use_triton_dispatcher: env_bool = env_bool("TRITON_USE_C_DISPATCHER", False)
+    # Default OFF; opt in with TRITON_AUTOTUNE_USE_C_CACHE=1.
+    use_autotune_c_cache: env_bool = env_bool("TRITON_AUTOTUNE_USE_C_CACHE", False)
+    # Default OFF; opt in with TRITON_ENABLE_C_CACHE=1.
+    enable_c_cache: env_bool = env_bool("TRITON_ENABLE_C_CACHE", False)
 
 
 class language_knobs(base_knobs):
