@@ -220,6 +220,28 @@ public:
   }
 };
 
+// Host-side TMA descriptors arrive as kernel params. Prefetch them into the
+// descriptor cache at kernel entry so the first TMA op does not wait for the
+// fetch; the kernel prologue (barrier init, TMEM alloc) hides it.
+static void prefetchHostTensormaps(ModuleOp m) {
+  m.walk([](triton::FuncOp func) {
+    if (!func.isPublic() || func.getBody().empty())
+      return;
+    Block &entry = func.getBody().front();
+    OpBuilder b = OpBuilder::atBlockBegin(&entry);
+    for (BlockArgument arg : entry.getArguments()) {
+      if (!isa<TensorDescType>(arg.getType()) || arg.use_empty())
+        continue;
+      // Kernels that already prefetch a descriptor keep their own prefetch.
+      if (llvm::any_of(arg.getUsers(), [](Operation *user) {
+            return isa<PrefetchTensormapOp>(user);
+          }))
+        continue;
+      PrefetchTensormapOp::create(b, func.getLoc(), arg);
+    }
+  });
+}
+
 } // anonymous namespace
 
 class TritonNvidiaGPUTMALoweringPass
@@ -236,6 +258,7 @@ public:
         context);
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
       signalPassFailure();
+    prefetchHostTensormaps(m);
   }
 };
 

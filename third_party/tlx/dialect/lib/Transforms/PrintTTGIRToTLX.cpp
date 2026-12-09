@@ -187,6 +187,8 @@ static const TTGIRToTLXMapping opMappings[] = {
     {"ttng.tensormap_fenceproxy_acquire",
      "tl.extra.cuda.experimental_tensormap_fenceproxy_acquire",
      "Fence proxy acquire for TMA descriptor"},
+    {"ttng.prefetch_tensormap", "tlx.prefetch(desc, tensormap=True)",
+     "Prefetch a TMA descriptor into the descriptor cache"},
 
     // MMA operations
     {"ttng.warp_group_dot", "tlx.async_dot",
@@ -2786,6 +2788,15 @@ void printSimplifiedOp(
   // ttng.fence_async_shared: emit tlx.fence("async_shared")
   if (opName == "ttng.fence_async_shared") {
     os << "tlx.fence(\"async_shared\")";
+    printLocComment(op, os);
+    return;
+  }
+
+  // ttng.prefetch_tensormap: emit tlx.prefetch(desc, tensormap=True)
+  if (opName == "ttng.prefetch_tensormap") {
+    os << "tlx.prefetch("
+       << getValueName(op->getOperand(0), argSubstitutionMap)
+       << ", tensormap=True)";
     printLocComment(op, os);
     return;
   }
