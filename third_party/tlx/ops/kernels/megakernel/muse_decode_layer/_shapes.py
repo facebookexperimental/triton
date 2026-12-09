@@ -20,13 +20,13 @@ SYNTHETIC: tuple[MuseDecodeLayerShape, ...] = (MuseDecodeLayerShape(1, 1024,
                                                                     False), MuseDecodeLayerShape(4, 1024, True))
 
 # The served decode widths at an 8K context, both layer kinds.
-SM100_1 = FocusSuite(name="sm100_1", op="muse_decode_layer",
+SM100_1 = FocusSuite(name="sm100_1", op="muse_decode_monokernel",
                      shapes=tuple(MuseDecodeLayerShape(t, 8192, full) for t in (1, 2, 4, 8) for full in (False, True)))
-SM100_ALL = FocusSuite(name="sm100_all", op="muse_decode_layer", includes=("sm100_1", ))
+SM100_ALL = FocusSuite(name="sm100_all", op="muse_decode_monokernel", includes=("sm100_1", ))
 
 FOCUS_SUITES = (SM100_1, SM100_ALL)
 DEFAULT_SUITES = {"sm100": ("sm100_all", )}
-FOCUS = FocusRegistry("muse_decode_layer", FOCUS_SUITES, DEFAULT_SUITES)
+FOCUS = FocusRegistry("muse_decode_monokernel", FOCUS_SUITES, DEFAULT_SUITES)
 CORRECTNESS_SHAPES = tuple(dict.fromkeys((*SYNTHETIC, *FOCUS.all_shapes())))
 
 CONSTS = dict(qk_eps=1e-6, qk_scale=DIMS.head_dim**-0.5 * 1.4426950408889634, post_eps=1e-6, pre_eps=1e-6, fin_eps=1e-6,
@@ -39,7 +39,7 @@ def label(shape: MuseDecodeLayerShape) -> str:
 
 
 def weights(seed=0, device="cuda"):
-    """Random weights of one rank's layer (``tlx.ops.muse_decode_layer_weights`` names): dense weights scaled to unit
+    """Random weights of one rank's layer (``tlx.ops.muse_decode_monokernel_weights`` names): dense weights scaled to unit
     output variance, norm parameters near 1, valid NVFP4 bytes with E4M3 block scales in [0.5, 2]."""
     import torch
 
@@ -71,7 +71,7 @@ def weights(seed=0, device="cuda"):
 
 def inputs(shape: MuseDecodeLayerShape, seed=0, device="cuda"):
     """Activations and attention metadata of ``shape``: ``(x, stream, meta)`` with shuffled pages, every row at the
-    full context (``meta`` keys as ``tlx.ops.muse_decode_layer``'s keyword arguments)."""
+    full context (``meta`` keys as ``tlx.ops.muse_decode_monokernel``'s keyword arguments)."""
     import torch
 
     g = torch.Generator(device=device).manual_seed(seed + 1)

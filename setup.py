@@ -715,6 +715,9 @@ setup(
             "include/**/*.h.inc",
             "include/**/*.td",
         ],
+        # The Muse Spark decode layer's LLVM library and the TokenSpeed license its kernels carry.
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels":
+        ["sched_barrier.ll", "LICENSE-tokenspeed"],
     },
     ext_modules=[CMakeExtension("triton", "triton/_C/")],
     cmdclass={
