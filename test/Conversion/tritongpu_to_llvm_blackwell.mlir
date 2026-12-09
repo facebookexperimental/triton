@@ -50,13 +50,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func private @fp32_to_fp8_stochastic_rounding(%arg0: tensor<128xf32, #blocked>,
                                            %rbits: tensor<128xi32, #blocked>) -> (tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>) {
     // Test stochastic rounding with rbits parameter on Blackwell
-    // CHECK: cvt.rs.satfinite.e5m2x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E5M2)
     %0 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E5M2, #blocked>
-    // CHECK: cvt.rs.satfinite.e4m3x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E4M3FN)
     %1 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E4M3FN, #blocked>
-    // CHECK: cvt.rs.satfinite.bf16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.bf16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xbf16>
     %2 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xbf16, #blocked>
-    // CHECK: cvt.rs.satfinite.f16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.f16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xf16>
     %3 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf16, #blocked>
     tt.return %0, %1, %2, %3 : tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>
   }
@@ -561,13 +561,14 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 // CHECK-LABEL: @tmem_copy_2d
 // CHECK-DAG: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
 tt.func public @tmem_copy_2d(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>,
-                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>) {
+                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %pred: i1) {
   // CHECK: [[IS_WARP_0:%.*]] = llvm.icmp "eq" {{.*}}, [[ZERO]] : i32
   // CHECK: [[ELECT:%.*]] = nvvm.elect.sync
   // CHECK: [[WARP_PRED:%.*]] = llvm.and [[IS_WARP_0]], [[ELECT]]
-  // CHECK-COUNT-8: tcgen05.cp.cta_group::1.warpx4.32x128b
+  // CHECK: [[COPY_PRED:%.*]] = llvm.and [[WARP_PRED]], %arg2
+  // CHECK-COUNT-8: tcgen05.cp.cta_group::1.warpx4.32x128b {{.*}} "r,l,b" {{.*}}, {{.*}}, [[COPY_PRED]]
   // CHECK-NOT: tcgen05.commit
-  ttng.tmem_copy %src, %dst : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+  ttng.tmem_copy %src, %dst, %pred : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
   tt.return
 }
 
@@ -660,7 +661,7 @@ module attributes {tlx.enable_paired_cta_mma = true, "ttg.num-warps" = 4 : i32, 
 
 // CHECK-LABEL: @tmem_copy_2d_2cta
 tt.func public @tmem_copy_2d_2cta(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>,
-                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>) {
+                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %pred: i1) {
   %c0_i32 = arith.constant 0 : i32
   %bar_alloc = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
   %barrier = ttg.memdesc_index %bar_alloc[%c0_i32] : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable> -> !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
@@ -668,9 +669,10 @@ tt.func public @tmem_copy_2d_2cta(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #t
   // CHECK-DAG: %[[TWO:.+]] = llvm.mlir.constant(2 : i32) : i32
   // CHECK: %[[CTAID:.+]] = nvg.cluster_id
   // CHECK: llvm.urem %[[CTAID]], %[[TWO]]
-  // CHECK-COUNT-8: tcgen05.cp.cta_group::2.warpx4.32x128b
+  // CHECK: [[COPY_PRED:%.*]] = llvm.and {{.*}}, %arg2
+  // CHECK-COUNT-8: tcgen05.cp.cta_group::2.warpx4.32x128b {{.*}} "r,l,b" {{.*}}, {{.*}}, [[COPY_PRED]]
   // CHECK-NOT: tcgen05.commit
-  ttng.tmem_copy %src, %dst : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+  ttng.tmem_copy %src, %dst, %pred : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
   tt.return
   }
 }

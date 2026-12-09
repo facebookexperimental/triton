@@ -67,6 +67,61 @@ LogicalResult InlineAsmOp::verify() {
   return verifyInlineAsmOperands(*this, getPure());
 }
 
+static LogicalResult verifyThreadDomain(Operation *op,
+                                        ThreadDomainAttr domain) {
+  auto module = op->getParentOfType<ModuleOp>();
+  uint32_t laneMask = TritonGPUDialect::getThreadsPerWarp(module) - 1;
+  uint32_t warpMask = lookupNumWarps(op) - 1;
+  uint32_t blockMask = lookupNumCTAs(op) - 1;
+  if (!domain.hasMasksWithin(laneMask, warpMask, blockMask))
+    return op->emitOpError(
+        "thread domain exceeds the enclosing execution domain");
+  return success();
+}
+
+LogicalResult ThreadPredicateOp::verify() {
+  return verifyThreadDomain(*this, getDomain());
+}
+
+void ThreadScopeOp::getSuccessorRegions(
+    RegionBranchPoint src, SmallVectorImpl<RegionSuccessor> &successors) {
+  if (src.isParent())
+    successors.emplace_back(&getBody());
+  else
+    successors.emplace_back(getOperation());
+}
+
+ValueRange ThreadScopeOp::getSuccessorInputs(RegionSuccessor successor) {
+  return successor.isOperation() ? ValueRange(getResults())
+                                 : ValueRange(getBody().getArguments());
+}
+
+LogicalResult ThreadHandoffOp::verify() {
+  auto source = getSource();
+  auto destination = getDestination();
+  if (failed(verifyThreadDomain(*this, source)) ||
+      failed(verifyThreadDomain(*this, destination)))
+    return failure();
+  if (!destination.hasMasksWithin(source.getLane(), source.getWarp(),
+                                  source.getBlock()))
+    return emitOpError("destination must widen the source thread domain");
+  if (source != destination && source.hasSameWarpAndBlock(destination) &&
+      destination.getLane())
+    return emitOpError("lane handoff requires every destination warp lane");
+  if (source.getWarp() != destination.getWarp() &&
+      (destination.getLane() || destination.getWarp()))
+    return emitOpError(
+        "cross-warp handoff requires the full destination domain");
+  if (source.getBlock() != destination.getBlock()) {
+    if (!destination.isFull())
+      return emitOpError(
+          "cross-CTA handoff requires the full destination domain");
+    if (source.getBlock() != lookupNumCTAs(*this) - 1)
+      return emitOpError("cross-CTA handoff requires CTA zero as its source");
+  }
+  return success();
+}
+
 namespace {
 
 template <typename T> bool hasEncoding(Value value) {
@@ -1136,6 +1191,35 @@ static LogicalResult verifySharedMemoryRank(Operation *op,
   return success();
 }
 
+// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
+// addressing requires. memdesc_subslice holds static origins to a multiple of
+// the extent's pow2 part, and each coordinate step from the extent up to the
+// source size to one offset bit.
+static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+  return llvm::isPowerOf2_64(size) ||
+         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
+}
+
+// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
+// it must have no padding or partitions. A run is vetted only up to each
+// extent's pow2 cover, so the cover must reach the alloc extent.
+static std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
+  Attribute enc = type.getEncoding();
+  auto shape = dropPipeliningDim(type.getShape(), enc);
+  auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
+  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
+      (shape != allocShape && !allowViews))
+    return std::string("NPOT mixed-radix access to a padded, partitioned or "
+                       "partial buffer is not yet supported");
+  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
+    if (!npotExtentSpansAlloc(size, allocSize))
+      return std::string(
+          "NPOT mixed-radix access to a view with an NPOT subslice "
+          "extent is not yet supported");
+  return std::nullopt;
+}
+
 LogicalResult LocalAllocOp::verify() {
   if (getSrc() &&
       NVMMASharedEncodingAttr::isPackedFp6(getType().getEncoding())) {
@@ -1151,6 +1235,11 @@ LogicalResult LocalAllocOp::verify() {
   if (getSrc() && failed(verifySharedMemoryRank(*this, getSrc().getType(),
                                                 getType(), "source")))
     return failure();
+  if (getSrc() && hasExactNpotLayout(getSrc().getType()))
+    if (std::optional<std::string> reason =
+            getMixedRadixBufferUnsupportedReason(getType(),
+                                                 /*allowViews=*/true))
+      return emitError(*reason);
   return verifyAllocOp(*this, getSrc(), getType());
 }
 
@@ -1164,6 +1253,11 @@ LogicalResult LocalStoreOp::verify() {
   if (failed(verifySharedMemoryRank(*this, getSrc().getType(),
                                     getDst().getType(), "source")))
     return failure();
+  if (hasExactNpotLayout(getSrc().getType()))
+    if (std::optional<std::string> reason =
+            getMixedRadixBufferUnsupportedReason(getDst().getType(),
+                                                 /*allowViews=*/true))
+      return emitError(*reason);
   return verifyMemoryOpTypes(*this, getSrc().getType(), getDst().getType());
 }
 
@@ -1249,26 +1343,6 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
   return success();
 }
 
-// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
-// it must have no padding or partitions. A local_load XORs in a view's origin,
-// which adds only on pow2 subslice extents; an async copy runs from the base.
-static std::optional<std::string>
-getMixedRadixBufferUnsupportedReason(MemDescType type, bool pow2Views) {
-  Attribute enc = type.getEncoding();
-  auto shape = dropPipeliningDim(type.getShape(), enc);
-  auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
-  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
-      (shape != allocShape && !pow2Views))
-    return std::string("NPOT mixed-radix access to a padded, partitioned or "
-                       "partial buffer is not yet supported");
-  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
-    if (size != allocSize && !llvm::isPowerOf2_64(size))
-      return std::string(
-          "NPOT mixed-radix access to a view with an NPOT subslice "
-          "extent is not yet supported");
-  return std::nullopt;
-}
-
 // LocalLoadOp
 LogicalResult LocalLoadOp::verify() {
   if (NVMMASharedEncodingAttr::isPackedFp6(getSrc().getType().getEncoding()))
@@ -1280,7 +1354,7 @@ LogicalResult LocalLoadOp::verify() {
   if (hasExactNpotLayout(getType()))
     if (std::optional<std::string> reason =
             getMixedRadixBufferUnsupportedReason(getSrc().getType(),
-                                                 /*pow2Views=*/true))
+                                                 /*allowViews=*/true))
       return emitError(*reason);
   return verifyMemoryOpTypes(*this, getSrc().getType(), getType());
 }
@@ -1482,10 +1556,22 @@ LogicalResult AsyncCopyGlobalToLocalOp::verify() {
       return emitOpError("non-bulk mode requires src to be a ranked tensor of "
                          "pointers");
   }
+  // #12341, moved from a TableGen trait that unconditionally cast src to a
+  // ranked tensor and crashed on bulk scalar-pointer sources: when src is a
+  // ranked tensor of pointers, its pointee type must match the result element
+  // type. Bulk mode passes a scalar !tt.ptr and copies explicit bytes, so it
+  // keeps the pre-pick behavior (no type check).
+  if (auto srcTensor = dyn_cast<RankedTensorType>(getSrc().getType())) {
+    if (auto ptrTy = dyn_cast<PointerType>(srcTensor.getElementType())) {
+      if (ptrTy.getPointeeType() != getResult().getType().getElementType())
+        return emitOpError(
+            "source pointee type must match the result element type");
+    }
+  }
   if (succeeded(getExactNpotOperandLayout(*this)))
     if (std::optional<std::string> reason =
             getMixedRadixBufferUnsupportedReason(getResult().getType(),
-                                                 /*pow2Views=*/false))
+                                                 /*allowViews=*/false))
       return emitError(*reason);
   return success();
 }

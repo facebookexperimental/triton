@@ -926,6 +926,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.addmm._shapes",
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes",
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes",
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes",
         "triton.tlx.ops.kernels.bmm._shapes",
         "triton.tlx.ops.kernels.flash_attn._shapes",
@@ -941,6 +942,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant._shapes",
         "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes",
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes",
         "triton.tlx.ops.kernels.mla_window_attn._shapes",
         "triton.tlx.ops.kernels.mm._shapes",
         "triton.tlx.ops.kernels.mm_fp8._shapes",
@@ -974,6 +976,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         },
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes":
+        {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.bmm._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.flash_attn._shapes": {
@@ -1006,6 +1010,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "sm100": ("sm100_all", ),
         },
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes": {"sm100": ("sm100_all", )},
         "triton.tlx.ops.kernels.mla_window_attn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._cat_shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._shapes": {
@@ -1032,6 +1037,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.router_gemm._shapes": {
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
+            "gfx1250": ("gfx1250_all", ),
         },
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
@@ -1135,6 +1141,7 @@ BENCH_MODULES = (
     "bench_linear_rowscale",
     "bench_mla_window_attn",
     "bench_mm",
+    "bench_mm_all_reduce_norm_residual_norm",
     "bench_mm_mxfp",
     "bench_moe_router_topk_align",
     "bench_moe_mxfp4_sort_quant",
@@ -1142,6 +1149,7 @@ BENCH_MODULES = (
     "bench_moe_finalize",
     "bench_norm_residual_norm",
     "bench_norm",
+    "bench_paged_decode",
     "bench_paged_prefill",
     "bench_qk_norm_rope_kv_cache",
     "bench_router_gemm",

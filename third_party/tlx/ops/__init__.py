@@ -31,9 +31,11 @@ shape: on B200, `mm` at `space="full"` takes 221-285s on a cold Triton cache
 (348 configs compiled and benchmarked for a 1024x1024x1024 product) and also
 accumulates tens of GB of autotune workspaces; at "heuristic" the same call is
 under a second. Pass `space="heuristic"` explicitly for a fast first call. The
-gfx950 implementation currently provides only `"heuristic"`.
+gfx950 implementation currently provides only `"heuristic"`. `mm` on sm80
+defaults to "curated": its cost model ranks every candidate and the four best
+are measured on the first call per shape, a few seconds.
 
-Ops with no heuristic yet -- flash_attn on sm90/sm100/gfx950, flash_attn_mxfp8, hstu_attn,
+Ops with no heuristic yet -- flash_attn on sm90/sm100/gfx950 (sm80 has one), flash_attn_mxfp8, hstu_attn,
 kimi_delta_attention -- still default to "full". Their remaining space is "smoke", which selects for
 lowering-path coverage rather than speed, so defaulting to it would quietly
 ship a bad config. Each needs its own `heuristic_config` before it can offer a
@@ -132,7 +134,8 @@ __all__ = [
     "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
     "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
     "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill"
+    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4",
+    "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -148,6 +151,7 @@ __all__ += [
     'rmsnorm_backward_quantize_dx_mxfp8_precomputed', 'rmsnorm_mxfp4', 'rmsnorm_mxfp8_quantize',
     'rmsnorm_mxfp8_quantize_3232_2pass', 'rmsnorm_nvfp4_quantize', 'softmax', 'softmax_bwd', 'softmax_fwd'
 ]
+__all__ += ["muse_decode_layer", "muse_decode_layer_workspace", "muse_decode_layer_weights"]
 
 
 def _normalize_space_arg(op, space):
@@ -162,6 +166,12 @@ def _normalize_space_arg(op, space):
     if resolved.needs_bitwise() and not any_enforces_invariance(op):
         raise UnsupportedOp(f"tlx.ops.{op} does not enforce bitwise_invariance_spec yet")
     return name, resolved
+
+
+@functools.lru_cache(maxsize=None)
+def _normalize_named_space(op, space):
+    """`_normalize_space_arg` for `None` or a search-space name, whose result never changes; cached for hot paths."""
+    return _normalize_space_arg(op, space)
 
 
 def _check_enforced(op, entry, invariance):
@@ -200,8 +210,10 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     This op is currently forward-only.
 
     `space=None` uses the implementation's default: "full" on sm90 and sm100,
-    otherwise a single analytically chosen config so the first call stays
-    interactive. Pass `space="heuristic"` for a fast first call on sm100.
+    "curated" on sm80 (its cost model's four best configs, measured on the first
+    call per shape), otherwise a single analytically chosen config so the first
+    call stays interactive. Pass `space="heuristic"` for a fast first call on
+    sm80 and sm100.
     Pass `space="full"` to implementations that expose a full autotune space;
     unsupported spaces raise `InvalidInput`. See the module docstring.
     `space=` also accepts a `Space` carrying a `BitwiseInvarianceSpec` over
@@ -221,7 +233,10 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     if a.dtype != b.dtype or a.device != b.device:
         raise InvalidInput("tlx.ops.mm operands must have the same dtype and device; "
                            f"got a=({a.dtype}, {a.device}), b=({b.dtype}, {b.device})")
-    space_name, invariance = _normalize_space_arg("mm", space)
+    if space is None or isinstance(space, str):
+        space_name, invariance = _normalize_named_space("mm", space)
+    else:
+        space_name, invariance = _normalize_space_arg("mm", space)
     fn, spec = _mm_impl_for_device(a.device)
     if spec.accepts is None:
         check_inputs(spec, dtype=a.dtype)
@@ -887,6 +902,144 @@ def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=
                   out)
 
 
+def moe_nvfp4(*, topk_ids, hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights,
+              gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar, output2_scale_scalar, num_experts,
+              top_k, intermediate_size, local_expert_offset, local_num_experts, per_token_scale=None, routing_bias=None,
+              gemm1_bias=None, gemm1_alpha=None, gemm1_beta=None, gemm1_clamp_limit=None, gemm2_bias=None, n_group=None,
+              topk_group=None, routed_scaling_factor=None, routing_method_type=0, do_finalize=True, enable_pdl=None,
+              activation_type=3, output=None, tune_max_num_tokens=8192, space=None):
+    """The routed NVFP4 MoE of FlashInfer's ``trtllm_fp4_block_scale_routed_moe`` (TensorRT-LLM's FP4 block-scale MoE
+    with pre-computed routing) for its decode configuration with per-token activation scales: SwiGLU, no biases,
+    ``do_finalize=False``. Forward only.
+
+    The keyword arguments have FlashInfer 0.7.4's names, meaning and dtypes, so a FlashInfer call with these options
+    can be redirected here unchanged:
+
+    - ``hidden_states`` uint8 ``(T, K/2)``: the caller's NVFP4 activations, two E2M1 codes per byte;
+      ``hidden_states_scale`` float8_e4m3fn ``(T, K/16)`` (or flat ``(T * K/16,)``), linear layout;
+      ``per_token_scale`` float32 ``(T,)``, each row's dequantization scale (required).
+    - ``topk_ids`` int32 ``(T, top_k)`` in FlashInfer's packed format, ``(expert_id << 16) | weight`` with a BF16
+      weight in the low 16 bits; ids are global, and slots whose id falls outside ``[local_expert_offset,
+      local_expert_offset + local_num_experts)`` belong to other expert-parallel ranks.
+    - ``gemm1_weights`` uint8 ``(E, 2 * intermediate_size, K/2)``, ``gemm1_weights_scale`` float8_e4m3fn
+      ``(E, 2 * intermediate_size, K/16)``, ``gemm2_weights`` uint8 ``(E, K, intermediate_size/2)``,
+      ``gemm2_weights_scale`` float8_e4m3fn ``(E, K, intermediate_size/16)``, with ``E = local_num_experts``, in the
+      layout FlashInfer's TensorRT-LLM MoE reads (``[w3, w1]`` rows with gate and up rows interleaved and shuffled in
+      32-row blocks, scales 128x4-interleaved), read in place.
+    - ``output1_scale_gate_scalar``, ``output1_scale_scalar`` and ``output2_scale_scalar`` float32 ``(E,)``: the
+      per-expert scales of the gate and up GEMM outputs and of the down GEMM output.
+    - ``num_experts`` (all ranks), ``top_k``, ``intermediate_size``, ``local_expert_offset`` and
+      ``local_num_experts`` as in FlashInfer; ``enable_pdl`` (default: on) launches the kernels with programmatic
+      dependent launch. ``routing_method_type``, ``n_group``, ``topk_group`` and ``routed_scaling_factor`` select or
+      scale a routing step that pre-computed routing skips, and FlashInfer's results do not depend on them with
+      ``do_finalize=False``; they are accepted and unused, like ``tune_max_num_tokens`` (there is no autotuning).
+      ``routing_method_type=3`` (Llama4), which FlashInfer rejects for ``top_k > 1``, is rejected.
+
+    The intermediate ``bf16(silu(gate) * up)`` is requantized per row as TensorRT-LLM does (row amax / (448 * 6),
+    approximate-reciprocal encode scales, no 4over6): FlashInfer's default recipe. The environment variables that
+    select another recipe in FlashInfer (``FLASHINFER_NVFP4_4OVER6``, ``FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`` or
+    ``TRTLLM_DISABLE_FP4_QUANT_FAST_MATH`` set to 1) raise ``InvalidInput``. Returns ``[gemm2_out, expert_weights,
+    expanded_idx_to_permuted_idx]`` as FlashInfer does with ``do_finalize=False``: BF16 ``(rows, K)`` expert outputs,
+    BF16 ``(T, top_k)`` routing weights (the low halves of ``topk_ids``) and int32 ``(T * top_k,)`` row of each
+    (token, slot) in ``gemm2_out``, -1 for slots of other ranks. Rows of ``gemm2_out`` that no slot maps to hold
+    unspecified values, and the row order is not FlashInfer's: address rows only through
+    ``expanded_idx_to_permuted_idx``. The rows a slot maps to are bitwise equal to FlashInfer 0.7.4's.
+
+    Supported: ``1 <= T * top_k <= 2048``, ``K`` and ``intermediate_size`` multiples of 512. Any other option value --
+    biases, ``gemm1_alpha`` / ``gemm1_beta`` / ``gemm1_clamp_limit``, ``routing_bias``, an activation other than
+    SwiGLU (3), ``do_finalize=True``, ``output``, ``per_token_scale=None``, unpacked ``(ids, weights)`` routing --
+    raises ``InvalidInput``. Nothing is read on the host, so the call is graph-capturable. Calls on one device must be
+    stream-ordered (as decode steps and CUDA-graph replays are): the kernels claim work from a counter that persists
+    per device and that each call's last claim resets. The first call on a device creates and zeroes that counter;
+    make it outside CUDA-graph capture (a warm-up call), since a zero-fill captured in a graph runs only when the
+    graph is replayed. Under ``torch.compile`` the op runs eagerly (a graph break).
+    Only ``space="heuristic"`` is provided.
+    """
+    import os
+
+    import torch
+
+    name = "tlx.ops.moe_nvfp4"
+    if isinstance(topk_ids, (tuple, list)):
+        raise InvalidInput(f"{name} takes packed routing only: topk_ids int32 (T, top_k) holding "
+                           "(expert_id << 16) | bf16 weight, not an (ids, weights) tuple")
+    unsupported = {
+        "routing_bias": routing_bias, "gemm1_bias": gemm1_bias, "gemm1_alpha": gemm1_alpha, "gemm1_beta": gemm1_beta,
+        "gemm1_clamp_limit": gemm1_clamp_limit, "gemm2_bias": gemm2_bias, "output": output
+    }
+    for arg, value in unsupported.items():
+        if value is not None:
+            raise InvalidInput(f"{name} does not support {arg}; pass None")
+    if do_finalize is not False:
+        raise InvalidInput(f"{name} implements do_finalize=False only (the caller finalizes the expert rows); got "
+                           f"{do_finalize!r}")
+    if activation_type != 3:
+        raise InvalidInput(f"{name} implements SwiGLU (activation_type=3) only; got {activation_type!r}")
+    if routing_method_type not in (0, 1, 2, 4, 5, 6, 7, 8, 9):
+        raise InvalidInput(f"{name} expects a routing_method_type that pre-computed routing ignores (0-9 but 3); got "
+                           f"{routing_method_type!r}")
+    if per_token_scale is None:
+        raise InvalidInput(f"{name} implements per-token activation scales only; pass per_token_scale")
+    for env in ("FLASHINFER_NVFP4_4OVER6", "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
+                "TRTLLM_DISABLE_FP4_QUANT_FAST_MATH"):
+        if os.environ.get(env) == "1":
+            raise InvalidInput(f"{name} implements FlashInfer's default NVFP4 requantization (fast math, no 4over6); "
+                               f"{env}=1 selects another one")
+    if enable_pdl is not None and not isinstance(enable_pdl, bool):
+        raise InvalidInput(f"{name} expects enable_pdl None or a bool; got {enable_pdl!r}")
+    tensors = (topk_ids, hidden_states, hidden_states_scale, per_token_scale, gemm1_weights, gemm1_weights_scale,
+               gemm2_weights, gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar,
+               output2_scale_scalar)
+    if not all(isinstance(t, torch.Tensor) for t in tensors):
+        raise InvalidInput(f"{name} expects tensor inputs")
+    for arg, value in (("num_experts", num_experts), ("top_k", top_k), ("intermediate_size", intermediate_size),
+                       ("local_expert_offset", local_expert_offset), ("local_num_experts", local_num_experts)):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidInput(f"{name} expects an int {arg}; got {value!r}")
+    if hidden_states.ndim != 2 or topk_ids.ndim != 2 or gemm1_weights.ndim != 3 or gemm2_weights.ndim != 3:
+        raise InvalidInput(f"{name} expects hidden_states (T, K/2), topk_ids (T, top_k) and 3D expert weights; got "
+                           f"{[tuple(t.shape) for t in (hidden_states, topk_ids, gemm1_weights, gemm2_weights)]}")
+    T, K = hidden_states.shape[0], hidden_states.shape[1] * 2
+    E, I = local_num_experts, intermediate_size
+    if hidden_states_scale.ndim == 1 and hidden_states_scale.numel() == T * (K // 16):
+        hidden_states_scale = hidden_states_scale.view(T, K // 16)
+    shapes = ((topk_ids, (T, top_k)), (hidden_states_scale, (T, K // 16)), (per_token_scale, (T, )),
+              (gemm1_weights, (E, 2 * I, K // 2)), (gemm1_weights_scale, (E, 2 * I, K // 16)),
+              (gemm2_weights, (E, K, I // 2)), (gemm2_weights_scale, (E, K, I // 16)), (output1_scale_scalar, (E, )),
+              (output1_scale_gate_scalar, (E, )), (output2_scale_scalar, (E, )))
+    if E < 1 or top_k < 1 or K % 32 or I % 32 or any(t.shape != shape for t, shape in shapes):
+        raise InvalidInput(f"{name} shape mismatch (expected, got): " +
+                           str([(shape, tuple(t.shape)) for t, shape in shapes if t.shape != shape]))
+    if not 0 <= local_expert_offset <= num_experts - E or num_experts > 1 << 15:
+        raise InvalidInput(f"{name} expects 0 <= local_expert_offset <= num_experts - local_num_experts and "
+                           f"num_experts <= 32768 (16-bit packed ids); got {local_expert_offset}, {num_experts}")
+    dtypes = ((topk_ids, torch.int32), (hidden_states, torch.uint8), (hidden_states_scale, torch.float8_e4m3fn),
+              (per_token_scale, torch.float32), (gemm1_weights, torch.uint8),
+              (gemm1_weights_scale, torch.float8_e4m3fn), (gemm2_weights, torch.uint8),
+              (gemm2_weights_scale, torch.float8_e4m3fn), (output1_scale_scalar, torch.float32),
+              (output1_scale_gate_scalar, torch.float32), (output2_scale_scalar, torch.float32))
+    if any(t.dtype != dtype for t, dtype in dtypes):
+        raise InvalidInput(f"{name} dtype mismatch (expected, got): " +
+                           str([(dtype, t.dtype) for t, dtype in dtypes if t.dtype != dtype]))
+    if not all(t.is_contiguous() for t in tensors[:8]):
+        raise InvalidInput(f"{name} expects contiguous activations, routing, weights and scales")
+    if any(t.device != hidden_states.device for t in tensors):
+        raise InvalidInput(f"{name} expects all tensors on one device")
+
+    space_name, invariance = _normalize_space_arg("moe_nvfp4", space)
+    _check_single_config_space("moe_nvfp4", space_name)
+    fn, spec = impl_for("moe_nvfp4", device=hidden_states.device)
+    check_inputs(spec, dtype=hidden_states.dtype, slots=T * top_k, K=K, I=I)
+    check_backward(spec, *tensors, output)
+    _check_enforced("moe_nvfp4", spec, invariance)
+    with torch.cuda.device(hidden_states.device):
+        return list(
+            fn(hidden_states, hidden_states_scale, per_token_scale, topk_ids, gemm1_weights, gemm1_weights_scale,
+               gemm2_weights, gemm2_weights_scale, output1_scale_scalar, output1_scale_gate_scalar,
+               output2_scale_scalar, local_expert_offset=local_expert_offset, num_experts=num_experts,
+               enable_pdl=True if enable_pdl is None else enable_pdl))
+
+
 _MOE_ROUTING_MAX_EXPERTS = 1024
 _MOE_ROUTING_MAX_TOPK = 32
 
@@ -1064,18 +1217,25 @@ def moe_finalize(expert_out, topk_weights, *, row_index=None, topk_ids=None, exp
                   float(gain_center), out)
 
 
-def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream, router_out=None):
-    """Validate a residual-stream boundary call; returns its tensors (inputs, then given outputs) and ``H``."""
+def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, beta, out, new_stream, router_out=None,
+                           computes_branch=False):
+    """Validate a residual-stream boundary call; returns its tensors (inputs, then given outputs) and ``H``. With
+    ``computes_branch`` the op computes the branch and ``branch`` is None."""
     import torch
 
-    if not isinstance(stream, torch.Tensor) or not isinstance(branch, torch.Tensor):
+    if not isinstance(stream, torch.Tensor) or not isinstance(branch,
+                                                              (type(None) if computes_branch else torch.Tensor)):
         raise InvalidInput(f"tlx.ops.{op} expects tensor stream and branch")
-    if (stream.ndim != 2 or stream.shape != branch.shape or stream.dtype != torch.float32
-            or branch.dtype != torch.bfloat16 or not stream.is_contiguous() or not branch.is_contiguous()):
+    if computes_branch:
+        if stream.ndim != 2 or stream.dtype != torch.float32 or not stream.is_contiguous():
+            raise InvalidInput(f"tlx.ops.{op} expects a contiguous FP32 stream (T, H); got {tuple(stream.shape)} "
+                               f"{stream.dtype}")
+    elif (stream.ndim != 2 or stream.shape != branch.shape or stream.dtype != torch.float32
+          or branch.dtype != torch.bfloat16 or not stream.is_contiguous() or not branch.is_contiguous()):
         raise InvalidInput(f"tlx.ops.{op} expects contiguous FP32 stream and BF16 branch of one "
                            f"(T, H) shape; got {tuple(stream.shape)} {stream.dtype} and {tuple(branch.shape)} "
                            f"{branch.dtype}")
-    T, H = branch.shape
+    T, H = stream.shape
     for name, w in (("post_weight", post_weight), ("pre_weight", pre_weight)):
         if w is not None and (not isinstance(w, torch.Tensor) or w.shape != (H, ) or w.dtype != torch.bfloat16
                               or not w.is_contiguous()):
@@ -1099,7 +1259,7 @@ def _check_boundary_inputs(op, stream, branch, post_weight, pre_weight, alpha, b
         if any(torch._C._overlaps(buf, t) for t in (*inputs, *outputs)):
             raise InvalidInput(f"tlx.ops.{op} {name} must not alias an input or output")
         outputs.append(buf)
-    if any(t.device != branch.device for t in (*inputs, *outputs)):
+    if any(t.device != stream.device for t in (*inputs, *outputs)):
         raise InvalidInput(f"tlx.ops.{op} expects all tensors on one device")
 
     return (*inputs, *outputs), H
@@ -1459,6 +1619,226 @@ def tpmoe_mxfp4(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspa
         return fn(x, topk_ids, topk_weights, w13, w13_scale, w2, w2_scale, workspace, norm_weight=norm_weight,
                   eps=float(eps), gain=float(gain_center), out=out, mids_quant=mids_quant, accumulate=accumulate,
                   timeout_s=timeout_s, trap=bool(trap))
+
+
+# The weight names of muse_decode_layer_weights.
+_MUSE_DECODE_LAYER_WEIGHTS = ("wqkv", "wo", "wp", "wr", "rbias", "wu", "a1", "b1", "a2", "b2", "pre1", "postw2",
+                              "nextw", "pew", "postw", "w13", "s13", "w2", "s2", "g1a", "g1c", "g2a")
+
+
+def _muse_decode_layer_impl(device):
+    fn, spec = impl_for("muse_decode_layer", device=device)
+    return fn, spec
+
+
+def muse_decode_layer_workspace(device=None, *, group=None, timeout_s=20.0):
+    """Per-rank state of ``muse_decode_layer`` on ``device`` (default: the current device): scratch, flags, counters and
+    the push plane through which the ranks exchange partial sums.
+
+    ``group``: a ``torch.distributed`` process group of 4 ranks, one GPU each, on one node. Collective: the plane is a
+    symmetric-memory allocation peer-mapped over the group, and every rank checks that all ranks run the same build
+    (model dimensions, per-width stage plans, plane layout and kernel source); a difference raises ``InvalidInput`` on
+    every rank. ``group=None`` gives a single-GPU workspace for tests: this rank's pushes fill every rank's
+    slot of its own plane. Calls on one workspace must not overlap (one stream, or ordered streams). ``timeout_s``: the
+    deadline of every wait of a call (the same on every rank). ``workspace.error()`` is non-zero after a wait of a call
+    gave up, and ``workspace.reset()`` (collective) clears that state; see ``muse_decode_layer``."""
+    import torch
+
+    device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
+    _muse_decode_layer_impl(device)
+    from .kernels.megakernel.muse_decode_layer import sm100
+
+    with torch.cuda.device(device):
+        return sm100.Workspace(device, group=group, timeout_s=float(timeout_s))
+
+
+def muse_decode_layer_weights(weights, *, full, consts, device=None):
+    """One layer's weights for ``muse_decode_layer``, validated once, with their TMA descriptors.
+
+    ``weights``: name -> tensor of this rank's slice, every tensor contiguous, 16-byte aligned and on ``device``
+    (default: the device of ``weights["wqkv"]``). Dense (H = 8192): ``wqkv`` BF16 (4608, H) (q, k, v and output-gate
+    rows of the rank's 32 q / 4 KV heads, head dim 64), ``wo`` BF16 (H, 2048), ``wp`` BF16 (1024, H) (the rank's pooler
+    rows), ``wr`` fp32 (256, H) and ``rbias`` fp32 (256,) (router), ``wu`` BF16 (2048, 4096) (the rank's unpooler rows).
+    Norms: ``a1``, ``b1``, ``a2``, ``b2`` fp32 (H,) (the two residual gates), ``pre1``, ``postw2``, ``nextw`` BF16 (H,),
+    ``pew``, ``postw`` BF16 (4096,) (pre- and post-expert norm weights). Experts: this rank's 1024-column intermediate
+    slice of all 256 experts in the TensorRT-LLM NVFP4 layout, ``w13`` uint8 (256, 2048, 2048), ``s13`` E4M3 (256, 2048,
+    256), ``w2`` uint8 (256, 4096, 512), ``s2`` E4M3 (256, 4096, 64), and the global scales ``g1a``, ``g1c``, ``g2a``
+    fp32 (256,). ``full``: a whole-context layer without RoPE (else a 2048-token sliding-window layer with RoPE).
+    ``consts``: ``qk_eps``, ``qk_scale`` (softmax scale times log2(e)), ``post_eps``, ``pre_eps``, ``fin_eps``,
+    ``router_mult``, ``route_eps``."""
+    import torch
+
+    missing = [k for k in _MUSE_DECODE_LAYER_WEIGHTS if k not in weights]
+    if missing:
+        raise InvalidInput(f"tlx.ops.muse_decode_layer_weights: weights {missing} are missing")
+    device = weights["wqkv"].device if device is None else torch.device(device)
+    _muse_decode_layer_impl(device)
+    from .kernels.megakernel.muse_decode_layer import sm100
+
+    return sm100.prepare_weights(weights, consts, full, device)
+
+
+def muse_decode_layer(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
+                      v_cache, cos_sin, out=None, new_stream=None):
+    """One Muse Spark Open decode layer of one tensor-parallel rank (TP4, NVFP4 experts held as expert-TP slices) in
+    one persistent launch on Blackwell. Forward only.
+
+    ``x`` BF16 (T, 8192): this layer's normalized attention input; ``stream`` fp32 (T, 8192): the residual stream,
+    T in {1, 2, 4, 8} decode rows, the same on every rank. Returns ``(out, new_stream)``: the next layer's normalized
+    attention input (BF16) and the new residual stream (fp32), the same bits on every rank, filling ``out`` and
+    ``new_stream`` when passed (they must not overlap the inputs). Writes this step's FP8 K / V rows into the caches.
+    ``weights``: ``muse_decode_layer_weights`` of this layer; ``workspace``: ``muse_decode_layer_workspace``; ``layer``:
+    the layer index (it selects the parity of the push plane). Attention metadata of the T rows: ``positions`` int64
+    (RoPE row), ``seq_lens`` int32 (context length including the new token), ``cache_loc`` int64 (cache slot of the new
+    token), ``page_table`` int32 (rows, pages) with unit stride, ``k_cache`` / ``v_cache`` FP8 E4M3 (slots, 256) in
+    64-token pages, ``cos_sin`` fp32 (positions, 64). Every tensor is contiguous (the page table: unit inner stride),
+    16-byte aligned and on the workspace's device.
+
+    The launch keeps one CTA on every SM (the device must have at least 144) for its whole duration, so nothing else
+    may run on the device meanwhile. Every rank must make the same sequence of calls. The call tags its flags with a
+    launch counter that lives on the device and that the call advances itself, so the op is CUDA-graph capturable and
+    replays need no host action. Every wait for another CTA or rank gives up after the workspace's ``timeout_s`` and
+    sets a bit in ``workspace.err``; a cross-rank wait that gives up sets the error word of every rank, and the waits
+    of every rank then stop at their next check. From then on the outputs of every call are undefined (calls still
+    complete quickly): the caller polls ``workspace.error()`` (for example once per decode step) and, when it is
+    non-zero, stops using the outputs and runs ``workspace.reset()`` on every rank; calls raise ``InvalidInput`` after
+    ``error()`` returned non-zero, until ``reset()``.
+    """
+    import torch
+
+    if not isinstance(x, torch.Tensor) or x.dim() != 2:
+        raise InvalidInput("tlx.ops.muse_decode_layer expects a BF16 (T, H) x")
+    fn, spec = _muse_decode_layer_impl(x.device)
+    check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
+    check_backward(spec, x, stream, out, new_stream)
+    out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
+    new_stream = torch.empty(x.shape, dtype=torch.float32, device=x.device) if new_stream is None else new_stream
+    meta = dict(pos=positions, seq=seq_lens, loc=cache_loc, pt=page_table, k_cache=k_cache, v_cache=v_cache,
+                cos_sin=cos_sin)
+    with torch.cuda.device(x.device):
+        fn(x, stream, out, new_stream, meta, weights, workspace, layer)
+    return out, new_stream
+
+
+def mm_all_reduce_norm_residual_norm_workspace(H=8192, *, group=None, route=False):
+    """Buffers of ``mm_all_reduce_norm_residual_norm`` on the current device for the ranks of ``group`` (default: the
+    world group of an initialized ``torch.distributed``, one GPU per rank on one node), for outputs of width ``H``;
+    with ``route``, also those of its ``route=`` calls. Collective. ``H`` is 4096 or 8192 (8192 with ``route``) and the
+    group 2, 4 or 8 GPUs; otherwise setup raises InvalidInput on every rank. Calls on one workspace must not overlap.
+    A call whose wait gives up sets ``workspace.err`` (int32) on every rank; later calls then skip their waits and
+    stores until ``workspace.reset()`` (collective). ``workspace.close()``, called on every rank, releases the
+    buffers."""
+    import torch
+
+    from .kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950 import Workspace
+
+    with torch.cuda.device(torch.cuda.current_device()):
+        return Workspace(int(H), group, route=bool(route))
+
+
+def mm_all_reduce_norm_residual_norm(x, weight, stream, workspace, *, post_weight=None, post_norm_input_scale=False,
+                                     pre_weight=None, alpha=None, beta=None, post_eps=1e-6, pre_eps=1e-6,
+                                     pre_norm_bf16=False, fp8_out=False, out=None, new_stream=None, out_fp8=None,
+                                     out_scale=None, timeout_s=30.0, trap=True, route=None, space=None):
+    """``norm_residual_norm`` of ``stream`` and the all-reduce over the ranks of ``workspace``'s group of
+    ``x @ weight.T``, in one launch. Forward only.
+
+    ``x`` is this rank's BF16 ``(T, K)`` input slice and ``weight`` its BF16 ``(H, K)`` slice of a row-parallel
+    projection (the attention output projection of tensor-parallel attention); ``stream`` and the boundary arguments
+    are those of ``norm_residual_norm`` and the same on every rank. With ``fp8_out`` the op also returns the per-row FP8
+    e4m3 copy ``y / s`` of the FP32 pre-norm output ``y`` (before its BF16 rounding into ``out``) and the FP32 scales
+    ``s = max(max(|y|), 1e-20) / 448``. Returns ``(out, new_stream, out_fp8, out_scale)`` on every rank (the last
+    two None without ``fp8_out``), filling the given buffers.
+
+    The result is bitwise equal to this reference chain: each rank's partial ``mm(x, weight.T)`` rounded to BF16, the
+    FP32 sum of the ranks' partials in rank order rounded to BF16 (``all_reduce``), and the boundary of a
+    one-program-per-row Triton kernel over ``tl.arange(0, H)`` with 8 warps (each row sum in the order of ``H / 512``
+    contiguous elements a lane; ``norm_residual_norm`` itself sums in another order), with each square rounded on its
+    own and the gate ``fma(alpha, stream, beta * normed)``. ``T`` is 1 to 64, ``(H, K)`` is ``(4096, 512)``,
+    ``(4096, 1024)`` or ``(8192, 1024)``, the group 2, 4 or 8 GPUs; one CTA per 32 output columns, all co-resident,
+    which at one CTA per CU is the whole GPU: a kernel running concurrently on another stream delays the call, and one
+    that waits on another rank can make it time out.
+    Every rank must make the same sequence of calls. Graph-capturable: the call count lives on the device. Every wait
+    for another CTA or rank gives up after ``timeout_s`` seconds (or None: a poll bound alone), sets ``workspace.err``
+    on every rank and, with ``trap`` (the default), traps, so a stalled rank aborts the processes instead of the call
+    returning rows built from missing words. The timeout counts from a wait's 64th poll, so ranks whose calls start
+    more than ``timeout_s`` apart (a host stall) give up too: set ``timeout_s`` above the host skew the caller can have.
+    With ``trap=False`` the caller checks ``workspace.err``; calls skip their waits and stores while it is set, until
+    ``workspace.reset()`` (collective). Every tensor is contiguous and 16-byte aligned, and no output overlaps another
+    tensor. Only ``space="heuristic"`` is provided.
+
+    ``route`` (needs ``fp8_out``, ``(H, K) = (8192, 1024)`` and a workspace made with ``route=True``) also runs the
+    routing of the MoE layer that follows the boundary, on every rank, in the same launch: a dict of
+    ``pooler_fp8 = (w (4096, H) float8_e4m3fn, channel scales (4096,) FP32)``, ``router`` BF16 ``(512, H)`` (the high
+    BF16 rows of the 256 experts' FP32 router weights, then the low rows), ``bias`` FP32 ``(256,)``, ``norm_weight``
+    ``(4096,)``, and the numbers ``multiplier``, ``scale``, ``eps``. Each rank computes ``1 / W`` of the pooler and of
+    the router and the results are exchanged. The call then returns ``(out, new_stream, out_fp8, out_scale,
+    expert_input, scores, ids)``: ``expert_input`` BF16 ``(T, 4096)`` is the RMSNorm (``eps``, ``norm_weight``) of
+    the BF16 pooled rows ``bf16((out_fp8 @ w.T) * out_scale * channel scales)``, and ``ids`` int32 / ``scores`` FP32
+    ``(T, 8)`` the 8 experts of largest ``sigmoid(multiplier * logits) + bias`` (lowest id on ties) with their
+    ``sigmoid`` scores times ``scale / sum``, ``logits = bf16(out) @ router_high.T + bf16(out) @ router_low.T``. The
+    bits are those of the FP8 joint router / pooler kernel (K in 4 splits of 2048, the pooled splits summed in order,
+    each logit's high and low parts as ``(s0 + s2) + (s1 + s3)``) and its epilogue (the norm's row sum in the order of a
+    4-wave program with 8 contiguous elements a lane). The route tensors are the full tensors, the same on every rank
+    (each rank takes its slices itself).
+    """
+    import torch
+
+    from .kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950 import route_tensors
+
+    name = "tlx.ops.mm_all_reduce_norm_residual_norm"
+    if getattr(workspace, "closed", True) or not hasattr(workspace, "err_ptrs"):
+        raise InvalidInput(f"{name} expects an open mm_all_reduce_norm_residual_norm_workspace")
+    if (not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor) or x.ndim != 2 or weight.ndim != 2
+            or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16 or not x.is_contiguous()
+            or not weight.is_contiguous() or weight.shape[1] != x.shape[1]):
+        raise InvalidInput(f"{name} expects contiguous BF16 x (T, K) and weight (H, K)")
+    T, K = x.shape
+    H = weight.shape[0]
+    tensors, _ = _check_boundary_inputs("mm_all_reduce_norm_residual_norm", stream, None, post_weight, pre_weight,
+                                        alpha, beta, out, new_stream, computes_branch=True)
+    if stream.shape != (T, H) or H != workspace.H:
+        raise InvalidInput(f"{name} expects stream ({T}, {H}) for a workspace of width {workspace.H}; got "
+                           f"{tuple(stream.shape)}")
+    if any(buf is not None and (torch._C._overlaps(buf, x) or torch._C._overlaps(buf, weight))
+           for buf in (out, new_stream)):
+        raise InvalidInput(f"{name} out and new_stream must not alias x or weight")
+    if not fp8_out and (out_fp8 is not None or out_scale is not None):
+        raise InvalidInput(f"{name}: out_fp8 and out_scale need fp8_out=True")
+    for buf_name, buf, shape, dtype in (("out_fp8", out_fp8, (T, H), torch.float8_e4m3fn), ("out_scale", out_scale,
+                                                                                            (T, ), torch.float32)):
+        if buf is None:
+            continue
+        if not isinstance(buf, torch.Tensor) or buf.shape != shape or buf.dtype != dtype or not buf.is_contiguous():
+            raise InvalidInput(f"{name} expects a contiguous {dtype} {buf_name} of shape {shape}")
+        if any(torch._C._overlaps(buf, t) for t in (*tensors, x, weight)):
+            raise InvalidInput(f"{name} {buf_name} must not alias another tensor")
+        tensors = (*tensors, buf)
+    if any(t.device != stream.device for t in (x, weight, *tensors)):
+        raise InvalidInput(f"{name} expects all tensors on one device")
+    if timeout_s is not None and not 0 < timeout_s < math.inf:
+        raise InvalidInput(f"{name} expects a positive finite timeout_s or None; got {timeout_s!r}")
+    if route is not None:
+        if not fp8_out or not getattr(workspace, "route", False):
+            raise InvalidInput(f"{name}: route needs fp8_out=True and a workspace made with route=True")
+        rts = route_tensors(name, route, H, stream.device)
+        if any(
+                torch._C._overlaps(buf, t) for buf in (out, new_stream, out_fp8, out_scale) if buf is not None
+                for t in rts):
+            raise InvalidInput(f"{name} outputs must not alias a route tensor")
+        tensors = (*tensors, *rts)
+    space_name, invariance = _normalize_space_arg("mm_all_reduce_norm_residual_norm", space)
+    _check_single_config_space("mm_all_reduce_norm_residual_norm", space_name)
+    fn, spec = impl_for("mm_all_reduce_norm_residual_norm", device=x.device)
+    check_inputs(spec, dtype=x.dtype, T=T, H=H, K=K, world=workspace.world, route=route is not None)
+    check_backward(spec, x, weight, *tensors)
+    _check_enforced("mm_all_reduce_norm_residual_norm", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, weight, stream, workspace, post_weight=post_weight,
+                  post_norm_input_scale=bool(post_norm_input_scale), pre_weight=pre_weight, alpha=alpha, beta=beta,
+                  post_eps=float(post_eps), pre_eps=float(pre_eps), pre_norm_bf16=bool(pre_norm_bf16),
+                  fp8_out=bool(fp8_out), out=out, new_stream=new_stream, out_fp8=out_fp8, out_scale=out_scale,
+                  timeout_s=timeout_s, trap=bool(trap), route=route)
 
 
 def router_gemm(x, weight, *, out=None, space=None):
@@ -1855,7 +2235,9 @@ def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
     """Fused BHSD attention with architecture-specific dtype and shape support.
 
     gfx1250 supports noncausal D128 FP16/BF16 inference, including cross attention.
-    Its default space is "heuristic"; "smoke" selects the same configuration.
+    sm80 supports D64/D128 FP16/BF16 inference, causal or not; noncausal calls may
+    use a KV length different from the query length.
+    On both, the default space is "heuristic"; "smoke" selects the same configuration.
     sm90, sm100, and gfx950 support backward and retain the "full" default.
     `sm_scale` defaults to `HEAD_DIM ** -0.5`.
     """
@@ -2018,14 +2400,15 @@ def flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seq
     key/value rows ``cu_seqlens_k[b]:cu_seqlens_k[b + 1]``; both offset tensors
     are int32 ``(batch + 1,)``. ``max_seqlen_q`` must bound every query length
     (it sizes the grid); ``max_seqlen_k`` must bound every key length on sm100
-    (it sizes the backward grid) and is otherwise accepted for flash-attn API
-    parity. K/V may have fewer heads than Q (GQA) if they divide its head count.
+    (it sizes the backward grid), sizes the KV split on sm80, and is otherwise
+    accepted for flash-attn API parity. K/V may have fewer heads than Q (GQA) if
+    they divide its head count.
     Causal masking is bottom-right aligned: query ``i`` sees keys
     ``j <= i + k_len - q_len``, and a query row that sees no key returns zeros.
-    ``window_size=(left, right)`` (sm100 only) further limits query ``i`` to keys
+    ``window_size=(left, right)`` (sm100 and sm80 only) further limits query ``i`` to keys
     ``i + k_len - q_len - left <= j <= i + k_len - q_len + right``, as in
     flash-attn; ``-1`` leaves a side unbounded and ``causal`` sets ``right`` to 0.
-    sm100 is differentiable; sm90 and gfx950 are forward-only.
+    sm100 is differentiable; sm90, sm80 and gfx950 are forward-only.
     `sm_scale` defaults to `HEAD_DIM ** -0.5` and must be positive and finite.
     Returns the output only (no log-sum-exp). Output rows not covered by ``cu_seqlens_q`` are left
     uninitialized.
@@ -2525,8 +2908,28 @@ def _check_kv_descales(name, kv_fp8, k_descale, v_descale, device, kv_heads):
     return _check_descale(name, "v_descale", v_descale, kv_heads, device) or k_per_head
 
 
+def _normalize_paged_query_length(op, query_length):
+    import operator
+    import torch
+    # Query length determines launch geometry. Read tensor values only on the
+    # CPU: Tensor.__index__ on a GPU scalar synchronizes and breaks capture.
+    if isinstance(query_length, torch.Tensor) and query_length.device.type != "cpu":
+        raise InvalidInput(f"tlx.ops.{op} expects query_length as a host integer or CPU integer tensor")
+    try:
+        value = operator.index(query_length)
+    except (TypeError, ValueError, RuntimeError) as error:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length") from error
+    if isinstance(query_length, bool) or value < 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a positive int query_length")
+    return value
+
+
 def _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout):
     import torch
+    if not all(isinstance(t, torch.Tensor) for t in (query, key_cache, value_cache, context_lens, block_tables)):
+        raise InvalidInput("tlx.ops.paged_attention_decode expects tensor inputs")
+    if isinstance(query_length, bool) or not isinstance(query_length, int) or query_length < 1:
+        raise InvalidInput("tlx.ops.paged_attention_decode expects a positive int query_length")
     if query.ndim != 3 or key_cache.ndim != value_cache.ndim or key_cache.ndim not in (4, 5):
         raise InvalidInput("tlx.ops.paged_attention_decode expects (tokens, q_heads, head_dim) query and 4-D or "
                            f"packed 5-D K/V caches; got q={tuple(query.shape)}, k={tuple(key_cache.shape)}, "
@@ -2550,8 +2953,8 @@ def _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, q
             raise InvalidInput("tlx.ops.paged_attention_decode expects packed FP8 caches K (blocks, kv_heads, "
                                "head_dim / 16, page, 16) and V (blocks, kv_heads, page / 16, head_dim, 16), "
                                f"contiguous; got k={tuple(key_cache.shape)}, v={tuple(value_cache.shape)}")
-    if context_lens.dtype not in (torch.int32, torch.int64):
-        raise InvalidInput("tlx.ops.paged_attention_decode expects int32 or int64 context_lens")
+    if context_lens.ndim != 1 or context_lens.dtype not in (torch.int32, torch.int64):
+        raise InvalidInput("tlx.ops.paged_attention_decode expects 1-D int32 or int64 context_lens")
     if block_tables.dtype not in (torch.int32, torch.int64) or block_tables.ndim != 2 or block_tables.stride(1) != 1:
         raise InvalidInput("tlx.ops.paged_attention_decode expects 2-D int32 or int64 block_tables with contiguous "
                            "rows")
@@ -2611,6 +3014,28 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     ``paged_attention_decode_workspace``, to keep launches graph-capturable.
     ``num_splits`` overrides the automatic split count.
 
+    On gfx1250, BF16 decode supports GQA8, head_dim=64, page=64,
+    query_length in {1, 7, 8}, causal=True and kv_layout="HND", with int32
+    metadata. Inputs/output must be contiguous and caches 16-byte aligned.
+    The default max_context_len is block_tables.shape[1] * 64 (no device read).
+    Supply out and workspace to avoid allocations during graph capture/replay;
+    each concurrent stream/graph needs its own output and workspace storage.
+    These writable tensors must not share storage with inputs or each other.
+    Workspace may be reused across lengths/tables with the same tensor shapes,
+    query_length, sliding_window and max_context_len.
+    ``query_length`` must be a host integer or CPU integer tensor; GPU tensor
+    values are rejected without reading them, including during graph capture.
+    BF16 kernels read batch size from the launch grid and take table width and
+    physical cache size at runtime. Tile/layout choices and split policies
+    remain specialized. Warm each expected plan before graph capture;
+    changing only device lengths or page IDs reuses the compiled kernels.
+
+    Callers must ensure used page IDs are in range and device context_lens are
+    in [0, max_context_len]; metadata values are not checked on the host. On
+    gfx1250, BF16 zero-length sequences and query rows preceding key zero return
+    zero. Q and visible K/V must be finite, with finite FP32 dot products and
+    accumulations. Unused table entries and cache slots may be uninitialized.
+
     FP8: ``float8_e4m3fn`` K/V caches take float32 ``k_descale`` / ``v_descale``
     (K/V = stored value * descale), each one element (per tensor) or one per KV
     head. The query may then be BF16/FP16, or ``float8_e4m3fn`` with
@@ -2629,6 +3054,7 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     split-K reduce (the plan then has at least two splits; build the workspace with ``norm_gate=True``).
     """
     import torch
+    query_length = _normalize_paged_query_length("paged_attention_decode", query_length)
     group = _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout)
     name = "tlx.ops.paged_attention_decode"
     kv_heads = query.shape[1] // group
@@ -2813,13 +3239,22 @@ def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables
     """Reusable FP32 split-K workspace for ``paged_attention_decode`` with the same
     arguments (``norm_gate=True`` for calls with ``out_gate``), or None when the plan needs none."""
     import torch
+    if not all(isinstance(t, torch.Tensor) for t in (query, key_cache, value_cache, block_tables)):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects tensor inputs")
+    if query.ndim != 3 or key_cache.ndim != value_cache.ndim or key_cache.ndim not in (4, 5):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects a 3-D query and 4-D or packed 5-D K/V")
+    if kv_layout not in ("HND", "NHD"):
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects kv_layout HND or NHD")
+    query_length = _normalize_paged_query_length("paged_attention_decode_workspace", query_length)
     _check_sliding_window("paged_attention_decode_workspace", sliding_window)
-    fn, spec = impl_for("paged_attention_decode_workspace", device=query.device)
     if key_cache.ndim == 5:
         num_kv_heads = key_cache.shape[1]
     else:
         num_kv_heads = key_cache.shape[2 if kv_layout == "NHD" else 1]
+    if num_kv_heads == 0 or query.shape[1] % num_kv_heads:
+        raise InvalidInput("tlx.ops.paged_attention_decode_workspace expects KV heads to divide query heads")
     group = query.shape[1] // num_kv_heads
+    fn, spec = impl_for("paged_attention_decode_workspace", device=query.device)
     check_inputs(
         spec, dtype=_decode_compute_dtype(query, None),
         **_paged_decode_dims(query, key_cache, kv_layout, query_length, group, block_tables, num_splits=num_splits,
