@@ -1,6 +1,9 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/PatternMatch.h"
+#include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -220,6 +223,106 @@ public:
   }
 };
 
+// Each lowered descriptor is `tensormap_create; tensormap_fenceproxy_acquire;
+// reinterpret_tensor_descriptor`, and each create's `tensormap.cp_fenceproxy`
+// blocks the warp for a GPU-scope round trip (~0.3 us on B200). When one warp
+// builds several descriptors in a row (e.g. A and B in a warp-specialized load
+// partition), sink every acquire below the later creates of the same block, so
+// the creates run back to back: all but the last create of such a run copy
+// their descriptor with plain stores (`ttng.defer_release`), and the last one
+// issues a single release fence for the run (`ttng.batched_release`).
+//
+// Only creates outside loops are batched. A create in a loop rewrites its
+// descriptor slot every iteration, and the acquire's TMA flush is what orders
+// that rewrite after earlier TMA reads of the old descriptor.
+static bool isMovableAcrossForAcquire(Operation *op) {
+  if (isa<TensormapCreateOp, TensormapFenceproxyAcquireOp,
+          ReinterpretTensorDescOp, triton::gpu::GlobalScratchAllocOp>(op))
+    return true;
+  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
+}
+
+static bool isInLoop(Operation *op) {
+  for (Operation *p = op->getParentOp(); p && !isa<FunctionOpInterface>(p);
+       p = p->getParentOp())
+    if (isa<LoopLikeOpInterface>(p))
+      return true;
+  return false;
+}
+
+static void batchTensormapReleases(ModuleOp m) {
+  SmallVector<TensormapFenceproxyAcquireOp> acquires;
+  m.walk([&](TensormapFenceproxyAcquireOp op) {
+    if (!isInLoop(op))
+      acquires.push_back(op);
+  });
+  // Acquires sunk below the same create keep their original order.
+  DenseMap<Operation *, Operation *> lastSunk;
+  for (TensormapFenceproxyAcquireOp acquire : acquires) {
+    Value descPtr = acquire.getDescPtr();
+    // The reinterpret that follows the acquire moves with it.
+    Operation *reinterpret = nullptr;
+    if (auto next =
+            dyn_cast_or_null<ReinterpretTensorDescOp>(acquire->getNextNode());
+        next && next.getRawDesc() == descPtr)
+      reinterpret = next;
+    Operation *lastCreate = nullptr;
+    for (Operation *it = acquire->getNextNode(); it; it = it->getNextNode()) {
+      if (it == reinterpret)
+        continue;
+      if (!isMovableAcrossForAcquire(it))
+        break;
+      bool usesDesc = llvm::any_of(it->getOperands(), [&](Value v) {
+        return v == descPtr ||
+               (reinterpret && v.getDefiningOp() == reinterpret);
+      });
+      if (usesDesc)
+        break;
+      if (isa<TensormapCreateOp>(it))
+        lastCreate = it;
+    }
+    if (!lastCreate)
+      continue;
+    Operation *&insertAfter = lastSunk[lastCreate];
+    acquire->moveAfter(insertAfter ? insertAfter : lastCreate);
+    insertAfter = acquire;
+    if (reinterpret) {
+      reinterpret->moveAfter(acquire);
+      insertAfter = reinterpret;
+    }
+  }
+
+  // Mark runs of consecutive creates (only movable ops in between, no acquire).
+  m.walk([&](TensormapCreateOp create) {
+    create->removeAttr(kTMADeferReleaseAttr);
+    create->removeAttr(kTMABatchedReleaseAttr);
+  });
+  m.walk([&](Block *block) {
+    if (block->empty() || isInLoop(&block->front()))
+      return;
+    SmallVector<TensormapCreateOp> run;
+    auto flush = [&]() {
+      if (run.size() > 1) {
+        MLIRContext *ctx = run.front()->getContext();
+        for (TensormapCreateOp create : ArrayRef(run).drop_back())
+          create->setAttr(kTMADeferReleaseAttr, UnitAttr::get(ctx));
+        run.back()->setAttr(kTMABatchedReleaseAttr, UnitAttr::get(ctx));
+      }
+      run.clear();
+    };
+    for (Operation &op : *block) {
+      if (auto create = dyn_cast<TensormapCreateOp>(op)) {
+        run.push_back(create);
+        continue;
+      }
+      if (!isMovableAcrossForAcquire(&op) ||
+          isa<TensormapFenceproxyAcquireOp>(op))
+        flush();
+    }
+    flush();
+  });
+}
+
 } // anonymous namespace
 
 class TritonNvidiaGPUTMALoweringPass
@@ -236,6 +339,7 @@ public:
         context);
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
       signalPassFailure();
+    batchTensormapReleases(m);
   }
 };
 

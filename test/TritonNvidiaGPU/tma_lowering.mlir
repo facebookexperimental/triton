@@ -197,10 +197,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Both operations write to different locations (arg3 vs arg4), so both must be preserved
     %1 = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%0, %c1_i64], descPtr = %arg3 : !tt.ptr<i8> : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
     %2 = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%0, %c1_i64], descPtr = %arg4 : !tt.ptr<i8> : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
-    // CHECK: ttng.tensormap_create %arg3
+    // The two creates are batched: the acquires sink below the second create,
+    // which issues the one release fence for both.
+    // CHECK: ttng.tensormap_create %arg3{{.*}}ttng.defer_release
+    // CHECK: ttng.tensormap_create %arg4{{.*}}ttng.batched_release
     // CHECK: ttng.tensormap_fenceproxy_acquire %arg3
     // CHECK: %[[DESC1:.*]] = ttng.reinterpret_tensor_descriptor %arg3
-    // CHECK: ttng.tensormap_create %arg4
     // CHECK: ttng.tensormap_fenceproxy_acquire %arg4
     // CHECK: %[[DESC2:.*]] = ttng.reinterpret_tensor_descriptor %arg4
     // Both operations must be preserved (no CSE) due to impurity
@@ -342,5 +344,99 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @tma_cache_fractional(%desc: !tma_cache_desc, %coord: i32) -> tensor<16x64xf16, #cache_blocked> {
     %v = tt.descriptor_load %desc[%coord, %coord] {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tma_cache_desc -> tensor<16x64xf16, #cache_blocked>
     tt.return %v : tensor<16x64xf16, #cache_blocked>
+  }
+}
+
+// -----
+
+#nvmma_32 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // Consecutive device-side descriptors share one release fence.
+  // CHECK-LABEL: make_tensor_descriptor_batched_release
+  tt.func public @make_tensor_descriptor_batched_release(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}) -> (!tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>) {
+    %c1_i64 = arith.constant 1 : i64
+    %0 = arith.extsi %arg4 : i32 to i64
+    // CHECK: %[[S0:.*]] = ttg.global_scratch_alloc
+    // CHECK: ttng.tensormap_create %[[S0]], %arg0{{.*}}ttng.defer_release
+    // CHECK: %[[S1:.*]] = ttg.global_scratch_alloc
+    // CHECK: ttng.tensormap_create %[[S1]], %arg1{{.*}}ttng.defer_release
+    // CHECK: %[[S2:.*]] = ttg.global_scratch_alloc
+    // CHECK: ttng.tensormap_create %[[S2]], %arg2{{.*}}ttng.batched_release
+    // CHECK-NOT: ttng.tensormap_create
+    // CHECK: ttng.tensormap_fenceproxy_acquire %[[S0]]
+    // CHECK: ttng.tensormap_fenceproxy_acquire %[[S1]]
+    // CHECK: ttng.tensormap_fenceproxy_acquire %[[S2]]
+    %1 = tt.make_tensor_descriptor %arg0, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    %2 = tt.make_tensor_descriptor %arg1, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    %3 = tt.make_tensor_descriptor %arg2, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    tt.return %1, %2, %3 : !tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#nvmma_32 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A use of the first descriptor before the second create keeps its acquire
+  // in place, and a lone create keeps its own fused copy + release.
+  // CHECK-LABEL: make_tensor_descriptor_used_before_next
+  tt.func public @make_tensor_descriptor_used_before_next(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}) -> (tensor<8x32xi8, #blocked>, !tt.tensordesc<8x32xi8, #nvmma_32>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %0 = arith.extsi %arg4 : i32 to i64
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    // CHECK: ttng.async_tma_copy_global_to_local
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    %1 = tt.make_tensor_descriptor %arg0, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    %l = tt.descriptor_load %1[%c0_i32, %c0_i32] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+    %2 = tt.make_tensor_descriptor %arg1, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    tt.return %l, %2 : tensor<8x32xi8, #blocked>, !tt.tensordesc<8x32xi8, #nvmma_32>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#nvmma_32 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // Creates inside a loop rewrite their descriptor slot every iteration and
+  // keep their own release and acquire.
+  // CHECK-LABEL: make_tensor_descriptor_in_loop
+  tt.func public @make_tensor_descriptor_in_loop(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}, %init: tensor<8x32xi8, #blocked>) -> tensor<8x32xi8, #blocked> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %0 = arith.extsi %arg4 : i32 to i64
+    // CHECK: scf.for
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    %r = scf.for %i = %c0 to %c4 step %c1 iter_args(%acc = %init) -> (tensor<8x32xi8, #blocked>) {
+      %1 = tt.make_tensor_descriptor %arg0, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+      %2 = tt.make_tensor_descriptor %arg1, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+      %l1 = tt.descriptor_load %1[%c0_i32, %c0_i32] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+      %l2 = tt.descriptor_load %2[%c0_i32, %c0_i32] : !tt.tensordesc<8x32xi8, #nvmma_32> -> tensor<8x32xi8, #blocked>
+      %s = arith.addi %l1, %l2 : tensor<8x32xi8, #blocked>
+      %t = arith.addi %acc, %s : tensor<8x32xi8, #blocked>
+      scf.yield %t : tensor<8x32xi8, #blocked>
+    }
+    tt.return %r : tensor<8x32xi8, #blocked>
   }
 }

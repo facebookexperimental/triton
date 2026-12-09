@@ -44,6 +44,44 @@ void tensormap_cp_fenceproxy(Location loc, MLIRContext *ctx,
   ptxBuilder.launch(rewriter, loc, void_ty(ctx));
 };
 
+// Copies the 128-byte descriptor from shared to global memory with plain
+// stores (one 4-byte word per lane of the first warp) and no fence. Used for
+// the creates of a run whose release is issued once by the run's last create
+// (see batchTensormapReleases in TMALowering.cpp).
+void tensormap_copy_no_fence(Location loc, MLIRContext *ctx,
+                             ConversionPatternRewriter &rewriter, Value outPtr,
+                             Value inPtr) {
+  PTXBuilder ptxBuilder;
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  constexpr int kWarpSize = 32;
+  static_assert(TMA_SIZE_BYTES == kWarpSize * 4,
+                "one 4-byte word per lane of the first warp");
+  Value threadId = getThreadId(rewriter, loc);
+  Value pred = b.icmp_slt(threadId, b.i32_val(kWarpSize));
+  Value src = b.gep(inPtr.getType(), i32_ty, inPtr, threadId);
+  Value dst = b.gep(outPtr.getType(), i32_ty, outPtr, threadId);
+  auto &copy = *ptxBuilder.create(
+      "{\n.reg .b32 %tmaword;\n@$0 ld.shared.b32 %tmaword, [$1];\n"
+      "@$0 st.global.b32 [$2], %tmaword;\n}");
+  copy({ptxBuilder.newOperand(pred, "b"), ptxBuilder.newOperand(src, "r"),
+        ptxBuilder.newOperand(dst, "l")},
+       /*onlyAttachMLIRArgs=*/true);
+  ptxBuilder.launch(rewriter, loc, void_ty(ctx));
+}
+
+void tensormap_fence_release(Location loc, MLIRContext *ctx,
+                             ConversionPatternRewriter &rewriter) {
+  PTXBuilder ptxBuilder;
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  constexpr int kWarpSize = 32;
+  Value threadId = getThreadId(rewriter, loc);
+  Value pred = b.icmp_slt(threadId, b.i32_val(kWarpSize));
+  auto &fence =
+      *ptxBuilder.create("@$0 fence.proxy.tensormap::generic.release.gpu;");
+  fence({ptxBuilder.newOperand(pred, "b")}, /*onlyAttachMLIRArgs=*/true);
+  ptxBuilder.launch(rewriter, loc, void_ty(ctx));
+}
+
 void tensormap_replace_generic(Location loc, MLIRContext *ctx,
                                ConversionPatternRewriter &rewriter,
                                NVVM::TensormapField field, Value descPtr,
@@ -143,6 +181,25 @@ void zero_fill_tma(Location loc, MLIRContext *ctx,
   LLVM::NVIDIA::createSyncWarp(loc, rewriter);
 }
 
+// A deferred create relies on a later create of its run to release it. Check
+// that the run is still intact (no acquire before the releasing create), else
+// lower it with its own fused copy and release.
+static bool releasedLaterInRun(Operation *op) {
+  for (Operation *it = op->getNextNode(); it; it = it->getNextNode()) {
+    if (auto create = dyn_cast<ttng::TensormapCreateOp>(it)) {
+      if (create->hasAttr(kTMABatchedReleaseAttr))
+        return true;
+      if (!create->hasAttr(kTMADeferReleaseAttr))
+        return false;
+      continue;
+    }
+    if (isa<ttng::TensormapFenceproxyAcquireOp>(it) ||
+        it->hasTrait<OpTrait::IsTerminator>())
+      return false;
+  }
+  return false;
+}
+
 struct TensormapCreateOpConversion
     : public ConvertOpToLLVMPattern<ttng::TensormapCreateOp> {
   const NVIDIA::TargetInfo &targetInfo;
@@ -159,6 +216,9 @@ struct TensormapCreateOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto ctx = getContext();
 
+    bool batchedRelease = op->hasAttr(kTMABatchedReleaseAttr);
+    bool deferRelease =
+        op->hasAttr(kTMADeferReleaseAttr) && releasedLaterInRun(op);
     bool needsStrideWorkaround = targetInfo.getPtxVersion() <= 85;
     auto smemBase = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
 
@@ -220,7 +280,18 @@ struct TensormapCreateOpConversion
     rewriter.setInsertionPointToStart(continuationBlock);
     // Make thread zero's field updates visible to the collective copy.
     LLVM::NVIDIA::createSyncWarp(loc, rewriter);
-    tensormap_cp_fenceproxy(loc, ctx, rewriter, adaptor.getDescPtr(), smemBase);
+    if (deferRelease || batchedRelease) {
+      tensormap_copy_no_fence(loc, ctx, rewriter, adaptor.getDescPtr(),
+                              smemBase);
+      if (batchedRelease) {
+        // Every lane's release must cover all lanes' stores of the run.
+        LLVM::NVIDIA::createSyncWarp(loc, rewriter);
+        tensormap_fence_release(loc, ctx, rewriter);
+      }
+    } else {
+      tensormap_cp_fenceproxy(loc, ctx, rewriter, adaptor.getDescPtr(),
+                              smemBase);
+    }
     rewriter.eraseOp(op);
     return success();
   }
