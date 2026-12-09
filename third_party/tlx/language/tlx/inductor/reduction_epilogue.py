@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import re
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -408,6 +409,58 @@ def _template_supports_row_partials(template: object) -> bool:
             return getattr(caller, "_tlx_row_partials", False)
         return any(getattr(choice, "_tlx_row_partials", False) for choice in template.choices)
     return _finalized_template_has_row_partials(template)
+
+
+# Set while judging a non-TLX choice, so the patched tile check below applies Inductor's own
+# check to it rather than passing every choice of a template with a row-partial choice.
+_JUDGING_OWN_TILE = threading.local()
+
+
+def _inductor_choice_hosts(choice: object, epilogue: Any, fits: Any = None) -> bool:
+    """Whether a non-TLX template choice hosts the epilogue through Inductor's own
+    reduction epilogue, which needs whole rows in one output tile. fits defaults to
+    Inductor's tile_fits_reduction_epilogue, looked up when called."""
+    from torch._inductor import ir
+    from torch._inductor.codegen import simd
+
+    tile = getattr(choice, "output_tile", None)
+    if not isinstance(choice, ir.TritonTemplateCallerBase) or tile is None:
+        return False
+    if not epilogue.triton_supported:
+        return False
+    fits = fits or simd.tile_fits_reduction_epilogue
+    extra = (getattr(choice, "output_two_ctas", False), ) if _fits_takes_two_ctas(fits) else ()
+    _JUDGING_OWN_TILE.on = True
+    try:
+        return bool(fits(tile, epilogue.template, epilogue.nodes, *extra))
+    finally:
+        _JUDGING_OWN_TILE.on = False
+
+
+def _fits_takes_two_ctas(fits: Any) -> bool:
+    import inspect
+
+    return len(inspect.signature(fits).parameters) >= 4
+
+
+def _inductor_hosts_reduction_epilogue(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    """Whether some non-TLX choice of node1's template hosts node2's reductions itself."""
+    from torch._inductor import ir
+    from torch._inductor.codegen import simd
+
+    if getattr(simd, "tile_fits_reduction_epilogue", None) is None:
+        return False
+    template = node1.get_template_node()
+    if isinstance(template, MultiTemplateBuffer):
+        caller = getattr(template, "_render_caller", None)
+        choices = [caller] if caller is not None else template.choices
+    else:
+        choices = []
+    choices = [c for c in choices if not getattr(c, "_tlx_row_partials", False)]
+    if not choices:
+        return False
+    epilogue = ir.ReductionEpilogue(node1, node2)
+    return any(_inductor_choice_hosts(c, epilogue) for c in choices)
 
 
 def _full_row_supported() -> bool:
@@ -861,13 +914,21 @@ def install() -> None:
     from torch._inductor.codegen.cuda_combined_scheduling import CUDACombinedScheduling
     from torch._inductor.codegen.triton import TritonScheduling
 
+    # Inductor's own reduction epilogue needs whole rows in one tile; row partials reduce across tiles.
+    from torch._inductor import ir
+    from torch._inductor.codegen import simd
+
+    original_fits = getattr(simd, "tile_fits_reduction_epilogue", None)
+
     def install_can_fuse_hook(scheduling_cls: type[Any]) -> None:
         original_can_fuse = getattr(scheduling_cls, "can_fuse_reduction_epilogue", None)
 
         def patched_can_fuse(self, node1, node2):  # type: ignore[no-untyped-def]
-            return can_fuse_reduction_epilogue(node1, node2) or (
-                original_can_fuse is not None and original_can_fuse(self, node1, node2)
-            )
+            # Claim the pair only when no other choice hosts it through Inductor's own
+            # reduction epilogue; otherwise Inductor benchmarks every choice that can.
+            return (can_fuse_reduction_epilogue(node1, node2)
+                    and not _inductor_hosts_reduction_epilogue(node1, node2)) or (
+                        original_can_fuse is not None and original_can_fuse(self, node1, node2))
 
         scheduling_cls.can_fuse_reduction_epilogue = patched_can_fuse
 
@@ -875,17 +936,12 @@ def install() -> None:
     install_can_fuse_hook(CUDACombinedScheduling)
     install_can_fuse_hook(TritonScheduling)
 
-    # Inductor's own reduction epilogue needs whole rows in one tile; row partials reduce across tiles.
-    from torch._inductor import ir
-    from torch._inductor.codegen import simd
-
-    original_fits = getattr(simd, "tile_fits_reduction_epilogue", None)
     if original_fits is not None:
 
-        def patched_fits(tile, template, epilogue_nodes):  # type: ignore[no-untyped-def]
-            return (_template_supports_row_partials(template)
+        def patched_fits(tile, template, epilogue_nodes, *args, **kwargs):  # type: ignore[no-untyped-def]
+            return (not getattr(_JUDGING_OWN_TILE, "on", False) and _template_supports_row_partials(template)
                     and plan_reduction_epilogue(template, epilogue_nodes) is not None) or original_fits(
-                        tile, template, epilogue_nodes)
+                        tile, template, epilogue_nodes, *args, **kwargs)
 
         simd.tile_fits_reduction_epilogue = patched_fits
 
@@ -893,8 +949,13 @@ def install() -> None:
     if original_supports is not None:
 
         def patched_supports(self, epilogue):  # type: ignore[no-untyped-def]
-            return (getattr(self, "_tlx_row_partials", False)
-                    and can_fuse_reduction_epilogue(epilogue.node1, epilogue.node2)) or original_supports(self, epilogue)
+            if getattr(self, "_tlx_row_partials", False):
+                return can_fuse_reduction_epilogue(epilogue.node1, epilogue.node2) or original_supports(self, epilogue)
+            # patched_fits judges the whole template, so it passes any choice of a template with
+            # a row-partial choice; judge other choices by their own tile.
+            if original_fits is not None:
+                return _inductor_choice_hosts(self, epilogue)
+            return original_supports(self, epilogue)
 
         ir.TritonTemplateCallerBase.supports_reduction_epilogue = patched_supports
 
@@ -957,12 +1018,16 @@ def install() -> None:
         render,
     ):
         plan = plan_reduction_epilogue(self.output_node, epilogue_nodes) if epilogue_nodes else None
-        self._tlx_reduction_epilogue_plan = plan
         self._tlx_row_partials_emitted = False
         self._tlx_full_row = False
-        if plan is not None:
-            if not _selected_caller_supports_row_partials(template_node):
+        if plan is not None and not _selected_caller_supports_row_partials(template_node):
+            if original_fits is None:
                 raise RowPartialsUnsupported("selected template does not emit row partials")
+            # Another template, which hosts the reductions through Inductor's own reduction
+            # epilogue: Inductor checked its output tile before calling here.
+            plan = None
+        self._tlx_reduction_epilogue_plan = plan
+        if plan is not None:
             self.must_keep_buffers.add(plan.raw_output)
             self.must_keep_buffers.add(plan.final_output)
 
