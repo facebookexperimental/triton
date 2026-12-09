@@ -1709,14 +1709,47 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // generic path drops; each case has its own tl.atomic_* builtin.
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // An all-true mask is left implicit: `mask=True` is a Python bool, which
+  // tl.atomic_* rejects on a scalar pointer.
   // CHECK-LABEL: def atomic_rmw_kinds(
-  // CHECK-DAG: tl.atomic_add(arg0, {{.*}}, mask=True)
-  // CHECK-DAG: tl.atomic_max(arg0, {{.*}}, mask=True)
+  // CHECK-NOT: mask=
+  // CHECK-DAG: tl.atomic_add(arg0, {{[^,]*}})
+  // CHECK-DAG: tl.atomic_max(arg0, {{[^,]*}})
   tt.func public @atomic_rmw_kinds(%p: !tt.ptr<f32>) attributes {noinline = false} {
     %v = arith.constant 1.000000e+00 : f32
     %t = arith.constant true
     %a = tt.atomic_rmw fadd, acq_rel, gpu, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
     %b = tt.atomic_rmw max, acq_rel, gpu, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // A mask that is not a constant true is still passed through.
+  // CHECK-LABEL: def atomic_rmw_real_mask(
+  // CHECK: tl.atomic_add(arg0, {{.*}}, mask=arg1)
+  tt.func public @atomic_rmw_real_mask(%p: !tt.ptr<f32>, %m: i1) attributes {noinline = false} {
+    %v = arith.constant 1.000000e+00 : f32
+    %a = tt.atomic_rmw fadd, acq_rel, gpu, %p, %v, %m : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // tl.atomic_* default to acq_rel/gpu, so only other orderings are spelled.
+  // CHECK-LABEL: def atomic_rmw_ordering(
+  // CHECK: tl.atomic_add(arg0, {{.*}}, sem="relaxed", scope="cta")
+  tt.func public @atomic_rmw_ordering(%p: !tt.ptr<f32>) attributes {noinline = false} {
+    %v = arith.constant 1.000000e+00 : f32
+    %t = arith.constant true
+    %a = tt.atomic_rmw fadd, relaxed, cta, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // CHECK-LABEL: def atomic_cas(
+  // CHECK: {{[a-z0-9_]+}} = tl.atomic_cas(arg0, 0, 1)
+  // CHECK: {{[a-z0-9_]+}} = tl.atomic_cas(arg0, 0, 1, sem="acquire", scope="sys")
+  tt.func public @atomic_cas(%p: !tt.ptr<i32>) attributes {noinline = false} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = tt.atomic_cas acq_rel, gpu, %p, %c0, %c1 : (!tt.ptr<i32>, i32, i32) -> i32
+    %b = tt.atomic_cas acquire, sys, %p, %c0, %c1 : (!tt.ptr<i32>, i32, i32) -> i32
     tt.return
   }
 
