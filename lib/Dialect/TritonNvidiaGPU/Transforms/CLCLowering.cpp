@@ -7,6 +7,7 @@
 //                               (-> !ttg.async.token) + ttng.clc_read
 //   Stage 2 (clc-hoist):        promote ttng.clc_try_cancel_async to the top of
 //                               its block so the CLC latency overlaps compute
+//                               (or to just after a long K loop)
 //   Stage 4 (clc-materialize):  token form -> response buffer + completion
 //                               mbarrier + low-level try_cancel/expect (issue)
 //                               and wait/load/decode (read), with a
@@ -25,6 +26,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
@@ -36,6 +38,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "triton/Tools/Sys/GetEnv.h"
 
 namespace mlir {
 namespace triton {
@@ -131,15 +134,63 @@ struct CLCSplitPass
 // front is a safe issue point -- an arbitrary block's front may hold required
 // setup. TODO: cross-basic-block hoisting / unification (e.g. clc_advance in
 // both arms of an if/else) is a follow-up; see the design doc.
+//
+// A tile whose K loop is long gets the issue right after that loop instead. A
+// claim fails while a higher-priority kernel (e.g. NCCL) is pending, and the
+// CTA then exits after its current tile. Issued at the top of a long tile, the
+// claim commits every CTA that starts a tile in that window to exiting a whole
+// tile later, and a CTA launched onto a freed SM claims a second tile at once,
+// before the other freed SMs get one. Issued after the K loop, the claim
+// overlaps the epilogue (and, under AutoWS, the MMAs the loads run ahead of).
+// TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 16; 0
+// always issues at the top).
 //===--------------------------------------------------------------------===//
+static int64_t getLateIssueMinKSteps() {
+  std::string env =
+      triton::tools::getStrEnv("TRITON_CLC_LATE_ISSUE_MIN_K_STEPS");
+  int64_t steps = 16;
+  if (!env.empty() && StringRef(env).getAsInteger(10, steps))
+    return 16;
+  return steps;
+}
+
+// The last scf.for before `issue` in its block that contains an MMA and runs at
+// least `minSteps` iterations (constant bounds only), or null.
+static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
+  if (minSteps <= 0)
+    return nullptr;
+  for (Operation *op = issue->getPrevNode(); op; op = op->getPrevNode()) {
+    auto forOp = dyn_cast<scf::ForOp>(op);
+    if (!forOp)
+      continue;
+    auto lb = getConstantIntValue(forOp.getLowerBound());
+    auto ub = getConstantIntValue(forOp.getUpperBound());
+    auto step = getConstantIntValue(forOp.getStep());
+    if (!lb || !ub || !step || *step <= 0 ||
+        (*ub - *lb + *step - 1) / *step < minSteps)
+      continue;
+    bool hasMMA =
+        forOp->walk([](DotOpInterface) { return WalkResult::interrupt(); })
+            .wasInterrupted();
+    if (hasMMA)
+      return forOp;
+  }
+  return nullptr;
+}
+
 struct CLCHoistPass
     : public impl::TritonNvidiaGPUCLCHoistPassBase<CLCHoistPass> {
   void runOnOperation() override {
+    int64_t minSteps = getLateIssueMinKSteps();
     getOperation().walk([&](CLCTryCancelAsyncOp issue) {
       Block *blk = issue->getBlock();
       auto whileOp = dyn_cast<scf::WhileOp>(blk->getParentOp());
       if (!whileOp || blk != &whileOp.getAfter().front())
         return;
+      if (scf::ForOp kLoop = findLongKLoop(issue, minSteps)) {
+        issue->moveAfter(kLoop);
+        return;
+      }
       if (&blk->front() != issue.getOperation())
         issue->moveBefore(&blk->front());
     });
