@@ -372,6 +372,15 @@ queue-wide `wait_group(K-1)` operations before the next iteration's staging
 writers, followed by one `wait_group(0)` drain after the loop. Ordinary
 software-pipelined loops retain their loop-carried token schedule.
 
+An outermost loop that reaches the pass with a single-stage schedule (the
+epilogue partition's persistent tile loop) gets the same materialization for
+rings with K > 1, using `wait_group(min(K-1, n))` (n as below), rather than
+being promoted to two stages. Promotion would make the 1-CTA pipeliner peel
+the first tile and add loop-carried token waits that repeat the writer's
+queue-wide wait; 2-CTA epilogue loops are not expanded at all. One-slot rings
+(K == 1) stay schedule-only: materializing them measured slower on store-bound
+2-CTA GEMMs.
+
 When a planned-count wait (K > 1) moves to a later iteration of an ordinary
 pipelined loop, it sits a stage after the staging writer, so the pipeliner's
 prologue has no copy of it: the first iterations of the next run of the loop
