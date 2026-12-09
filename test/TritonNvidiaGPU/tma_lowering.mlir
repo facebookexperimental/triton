@@ -344,3 +344,33 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %v : tensor<16x64xf16, #cache_blocked>
   }
 }
+
+// -----
+// A software-pipelined loop can carry the local_alloc of a descriptor load
+// to the next iteration. Folding that local_alloc into the (mutable) TMA
+// destination buffer would change the type of the yielded value but not of
+// the loop's iter_arg / result; keep the local_alloc instead.
+#nvmma_128 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @tma_load_loop_carried_alloc
+  // CHECK: scf.for {{.*}} -> (!ttg.memdesc<128x64xf16, #{{.*}}, #smem>)
+  // CHECK: ttng.async_tma_copy_global_to_local
+  // CHECK: %[[VAL:.*]] = ttg.local_load
+  // CHECK: %[[NEXT:.*]] = ttg.local_alloc %[[VAL]] : (tensor<128x64xf16, #{{.*}}>) -> !ttg.memdesc<128x64xf16, #{{.*}}, #smem>
+  // CHECK: scf.yield %[[NEXT]]
+  tt.func public @tma_load_loop_carried_alloc(%desc: !tt.tensordesc<128x64xf16, #nvmma_128>, %n: i32) -> tensor<128x64xf16, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %first = tt.descriptor_load %desc[%c0, %c0] : !tt.tensordesc<128x64xf16, #nvmma_128> -> tensor<128x64xf16, #blocked>
+    %first_smem = ttg.local_alloc %first : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #nvmma_128, #smem>
+    %last = scf.for %i = %c0 to %n step %c1 iter_args(%buf = %first_smem) -> (!ttg.memdesc<128x64xf16, #nvmma_128, #smem>) : i32 {
+      %next = tt.descriptor_load %desc[%i, %c0] : !tt.tensordesc<128x64xf16, #nvmma_128> -> tensor<128x64xf16, #blocked>
+      %next_smem = ttg.local_alloc %next : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #nvmma_128, #smem>
+      scf.yield %next_smem : !ttg.memdesc<128x64xf16, #nvmma_128, #smem>
+    }
+    %r = ttg.local_load %last : !ttg.memdesc<128x64xf16, #nvmma_128, #smem> -> tensor<128x64xf16, #blocked>
+    tt.return %r : tensor<128x64xf16, #blocked>
+  }
+}

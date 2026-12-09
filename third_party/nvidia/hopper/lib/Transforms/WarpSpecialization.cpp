@@ -148,6 +148,31 @@ public:
     if (!triton::isMetaWarpSpecializedFunc(funcOp))
       return;
 
+    // Partitioning, memory planning and specialization handle warp-specialized
+    // loops in one block of the function body. A function with such loops in
+    // several blocks (e.g. one per runtime tile shape, with an early return
+    // after the first, which the frontend lowers to cf.cond_br) is compiled
+    // without warp specialization. An early return elsewhere is fine.
+    {
+      DenseSet<Block *> wsBlocks;
+      funcOp->walk([&](Operation *op) {
+        if (!isa<scf::ForOp, scf::WhileOp>(op) ||
+            !op->hasAttr(mlir::triton::kWarpSpecializeAttrName))
+          return;
+        Operation *top = op;
+        while (top->getParentOp() != funcOp.getOperation())
+          top = top->getParentOp();
+        wsBlocks.insert(top->getBlock());
+      });
+      if (wsBlocks.size() > 1) {
+        funcOp.emitWarning("meta autoWS does not support warp-specialized "
+                           "loops in more than one block of a function (e.g. "
+                           "separated by an early return); compiling without "
+                           "warp specialization");
+        return bailOut(funcOp);
+      }
+    }
+
     int numWarps = mlir::triton::gpu::lookupNumWarps(funcOp);
     if (numWarps < 4) {
       LDBG("Warp specialization requires at least 4 warps. Skipping.");
