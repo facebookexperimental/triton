@@ -2794,8 +2794,7 @@ void printSimplifiedOp(
 
   // ttng.prefetch_tensormap: emit tlx.prefetch(desc, tensormap=True)
   if (opName == "ttng.prefetch_tensormap") {
-    os << "tlx.prefetch("
-       << getValueName(op->getOperand(0), argSubstitutionMap)
+    os << "tlx.prefetch(" << getValueName(op->getOperand(0), argSubstitutionMap)
        << ", tensormap=True)";
     printLocComment(op, os);
     return;
