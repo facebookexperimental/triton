@@ -412,6 +412,39 @@ def test_num_ctas_invalid(num_ctas):
         backend.parse_options({"num_ctas": num_ctas})
 
 
+@triton.jit
+def row_stats_kernel(x_ptr, w_ptr, out0_ptr, out1_ptr, out2_ptr, n_rows, XBLOCK: tl.constexpr, RBLOCK: tl.constexpr):
+    rows = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:, None]
+    cols = tl.arange(0, RBLOCK)[None, :]
+    mask = rows < n_rows
+    x = tl.load(x_ptr + cols + RBLOCK * rows, mask, other=0.0)
+    w = tl.load(w_ptr + cols)
+    inv = tl.rsqrt(tl.sum(tl.where(mask, x * x, 0.0), 1)[:, None] / RBLOCK + 1e-5)
+    y = x * inv * w
+    s = tl.sum(tl.where(mask, y, 0.0), 1)[:, None]
+    q = tl.sum(tl.where(mask, y * y, 0.0), 1)[:, None]
+    tl.store(out0_ptr + rows, inv, mask)
+    tl.store(out1_ptr + rows, (s / RBLOCK).to(tl.bfloat16), mask)
+    tl.store(out2_ptr + rows, tl.rsqrt(q / RBLOCK + 1e-5), mask)
+
+
+@pytest.mark.parametrize("capability", [90, 100])
+def test_compile_only_single_cta_converts_broadcast_operand(capability) -> None:
+    # The 32x128 tile and the 1x128 weight load with different layouts.
+    # RemoveLayoutConversions converts the weight; running it a second time in
+    # a row used to convert the whole tile instead.
+    signature = {"x_ptr": "*fp32", "w_ptr": "*fp32", "out0_ptr": "*fp32", "out1_ptr": "*bf16", "out2_ptr": "*fp32"}
+    signature.update(n_rows="i32", XBLOCK="constexpr", RBLOCK="constexpr")
+    attrs = {(i, ): [["tt.divisibility", 16]] for i in range(6)}
+    src = ASTSource(fn=row_stats_kernel, signature=signature, constexprs={"XBLOCK": 32, "RBLOCK": 128}, attrs=attrs)
+    kernel = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 2})
+    tile_converts = [
+        line for line in kernel.asm["ttgir"].splitlines()
+        if "ttg.convert_layout" in line and "tensor<32x128xf32" in line
+    ]
+    assert not tile_converts
+
+
 def test_compile_only_expect_zero() -> None:
 
     @triton.jit
