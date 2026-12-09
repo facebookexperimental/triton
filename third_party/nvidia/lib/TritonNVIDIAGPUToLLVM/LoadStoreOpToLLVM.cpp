@@ -1750,7 +1750,12 @@ struct AsyncTMAPrefetchOpConversion
 
     int rank = op.getCoord().size();
     Value pred = adaptor.getPred();
-    // Only one thread per warp issues the prefetch.
+    // One elected thread of warp 0 of the CTA, or of the warp-specialized
+    // partition, issues the prefetch.
+    int warpSize = ttg::TritonGPUDialect::getThreadsPerWarp(
+        op->getParentOfType<ModuleOp>());
+    Value id = getThreadId(rewriter, loc);
+    pred = b.and_(pred, b.icmp_ult(id, b.i32_val(warpSize)));
     pred = b.and_(pred, LLVM::NVIDIA::createElectPredicate(loc, rewriter));
 
     SmallVector<Value> coords(llvm::reverse(adaptor.getCoord()));

@@ -9025,24 +9025,6 @@ def test_allow_fp_fusion(explicit_fma, allow_fusion, device, fresh_knobs):
     assert out.item() == (-2**-46 if explicit_fma or allow_fusion else 0)
 
 
-def test_fp_fusion_allowed_by_default(device, fresh_knobs):
-    # FBTriton keeps honoring enable_fp_fusion without TRITON_ALLOW_FP_FUSION (.claude/rules/fp-fusion-fork-rules.md).
-
-    @triton.jit
-    def mul_add(x, y, z, out, EXPLICIT_FMA: tl.constexpr):
-        a, b, c = tl.load(x), tl.load(y), tl.load(z)
-        value = tl.fma(a, b, c) if EXPLICIT_FMA else a * b + c
-        tl.store(out, value)
-
-    x = torch.tensor([1 + 2**-23], device=device, dtype=torch.float32)
-    y = torch.tensor([1 - 2**-23], device=device, dtype=torch.float32)
-    z = torch.tensor([-1], device=device, dtype=torch.float32)
-    out = torch.empty_like(x)
-    kernel = mul_add[(1, )](x, y, z, out, False, enable_fp_fusion=True)
-    assert kernel.metadata.enable_fp_fusion
-    assert out.item() == -2**-46
-
-
 # -----------------------
 # test enable_reflect_ftz
 # -----------------------

@@ -4835,6 +4835,12 @@ getExactNpotLayout(RankedTensorType type,
         llvm::all_of(shape, llvm::isPowerOf2_64) ||
         !distributed.hasMixedRadixLayout())
       return failure();
+    // An MMAv3 accumulator's warps form whole warpgroups along M,
+    // so a partial warpgroup there has no layout the producer makes.
+    if (auto mma = dyn_cast<NvidiaMmaEncodingAttr>(layout);
+        mma && mma.getVersionMajor() == 3 && mma.getWarpsPerCTA().size() == 2 &&
+        mma.getWarpsPerCTA()[0] % 4 != 0)
+      return failure();
     encoded = distributed.toLinearLayout(shape);
   }
   if (!encoded.hasNonPow2OutDim())
@@ -5480,10 +5486,10 @@ triton::gpu::getNpotLayoutUnsupportedReason(OperationName name,
 // Checks every exact mixed-radix value `op` uses or defines. A convert is
 // accepted iff its plan is supported.
 static LogicalResult verifyExactNpotLayouts(Operation *op) {
-  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
-    RankedTensorType srcTy = cvt.getSrc().getType(), dstTy = cvt.getType();
-    // Planning builds both layouts, and toLinearLayout can assert at an NPOT
-    // shape on anything but an exact mixed-radix layout.
+  // Planning builds both layouts, and toLinearLayout can assert at an NPOT
+  // shape on anything but an exact mixed-radix layout.
+  auto checkConversion = [&](RankedTensorType srcTy,
+                             RankedTensorType dstTy) -> LogicalResult {
     if ((hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
         (!hasExactNpotLayout(srcTy) || !hasExactNpotLayout(dstTy)))
       return op->emitError(
@@ -5492,6 +5498,25 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
     auto plan = getMixedRadixConversionPlan(srcTy, dstTy);
     if (plan && !plan->supported())
       return op->emitError(*plan->unsupportedReason);
+    return success();
+  };
+  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
+    if (failed(checkConversion(cvt.getSrc().getType(), cvt.getType())))
+      return failure();
+  } else if (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
+             op->hasTrait<OpTrait::SameOperandsAndResultShape>() &&
+             op->getNumOperands() == 1 && op->getNumResults() == 1) {
+    // A layout anchor forwarding one tensor to another with only its
+    // layout changed is a conversion: same plan check.
+    auto srcTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto dstTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (srcTy && dstTy && srcTy.getShape() == dstTy.getShape() &&
+        srcTy.getElementType() == dstTy.getElementType() &&
+        srcTy.getEncoding() && dstTy.getEncoding() &&
+        srcTy.getEncoding() != dstTy.getEncoding() &&
+        (hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
+        failed(checkConversion(srcTy, dstTy)))
+      return failure();
   }
   SmallVector<Type> types(op->getOperandTypes());
   llvm::append_range(types, op->getResultTypes());
@@ -5499,6 +5524,9 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
   for (Region &region : op->getRegions())
     if (!region.empty())
       llvm::append_range(types, region.front().getArgumentTypes());
+  // This check stays: the tensor verifier runs before nested op
+  // verification, so it is the first rejection an NPOT tensor on
+  // an ordinary op meets.
   if (!isa<ConvertLayoutOp>(op))
     if (std::optional<std::string> reason =
             getNpotLayoutUnsupportedReason(op->getName(), types))

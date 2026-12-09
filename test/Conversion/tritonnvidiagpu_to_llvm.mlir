@@ -349,9 +349,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: tma_prefetch
-  // CHECK: elect.sync
-  // CHECK: llvm.cond_br
+  // CHECK-DAG: %[[WARP_SIZE:.*]] = llvm.mlir.constant(32 : i32) : i32
+  // CHECK-DAG: %[[TID:.*]] = nvvm.read.ptx.sreg.tid.x
+  // CHECK: %[[ID:.*]] = llvm.and %[[TID]]
+  // CHECK: %[[WARP0:.*]] = llvm.icmp "ult" %[[ID]], %[[WARP_SIZE]]
+  // CHECK: %[[PRED:.*]] = llvm.and %arg3, %[[WARP0]]
+  // CHECK: %[[ELECT:.*]] = nvvm.elect.sync
+  // CHECK: %[[ISSUE:.*]] = llvm.and %[[PRED]], %[[ELECT]]
+  // CHECK: llvm.cond_br %[[ISSUE]]
   // CHECK: nvvm.cp.async.bulk.tensor.prefetch %arg0, box[%arg2, %arg1] : !llvm.ptr
+  // CHECK-NOT: nvvm.cp.async.bulk.tensor.prefetch
   // CHECK: return
   tt.func @tma_prefetch(%tma: !tt.tensordesc<128x128xf32>, %x: i32, %y: i32, %pred: i1) {
     ttng.async_tma_prefetch %tma[%x, %y], %pred : !tt.tensordesc<128x128xf32>
@@ -365,6 +372,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @global_prefetch(%ptr: !tt.ptr<f32>, %ptr1: !tt.ptr<f32>, %mask: i1) {
     ttng.prefetch %ptr : !tt.ptr<f32>
     ttng.prefetch %ptr1, %mask cacheModifier = ca : !tt.ptr<f32>, i1
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // CHECK-LABEL: tma_prefetch_warp_specialize
+  // CHECK: partition0
+  // CHECK-DAG: %[[WARP_SIZE:.*]] = llvm.mlir.constant(32 : i32) : i32
+  // CHECK-DAG: %[[START:.*]] = llvm.mlir.constant(128 : i32) : i32
+  // CHECK-DAG: %[[TID:.*]] = nvvm.read.ptx.sreg.tid.x
+  // CHECK: %[[REL:.*]] = llvm.sub %[[TID]], %[[START]]
+  // CHECK: %[[ID:.*]] = llvm.and %[[REL]]
+  // CHECK: llvm.icmp "ult" %[[ID]], %[[WARP_SIZE]]
+  // CHECK: nvvm.elect.sync
+  // CHECK: nvvm.cp.async.bulk.tensor.prefetch
+  tt.func @tma_prefetch_warp_specialize(%tma: !tt.tensordesc<128x128xf32>, %x: i32, %pred: i1) {
+    ttg.warp_specialize(%tma, %x, %pred) attributes {warpGroupStartIds = array<i32: 4>}
+    default {
+      ttg.warp_yield
+    }
+    partition0(%desc: !tt.tensordesc<128x128xf32>, %c: i32, %p: i1) num_warps(4) {
+      ttng.async_tma_prefetch %desc[%c, %c], %p : !tt.tensordesc<128x128xf32>
+      ttg.warp_return
+    } : (!tt.tensordesc<128x128xf32>, i32, i1) -> ()
     tt.return
   }
 }

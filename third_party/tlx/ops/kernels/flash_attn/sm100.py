@@ -1863,18 +1863,24 @@ def _attn_bwd_preprocess(O, DO,  #
                          ZERO_DQ: tl.constexpr = True):
     off_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     off_hz = tl.program_id(1)
-    off_n = tl.arange(0, HEAD_DIM)
-    offs = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM + off_n[None, :]
-    # load
-    o = tl.load(O + offs)
-    do = tl.load(DO + offs).to(tl.float32)
-    delta = tl.sum(o * do, axis=1)
+    rows = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM
+    # Sum o * dO with explicit FMAs, since implicit FP fusion is off by default. A chunk of
+    # 1024 // BLOCK_M columns is one 16-byte load of O and of dO per thread with 4 warps.
+    CHUNK: tl.constexpr = 1024 // BLOCK_M
+    tl.static_assert(HEAD_DIM % CHUNK == 0)
+    acc = tl.zeros([BLOCK_M, CHUNK], tl.float32)
+    for c in tl.static_range(0, HEAD_DIM, CHUNK):
+        cols = c + tl.arange(0, CHUNK)[None, :]
+        o = tl.load(O + rows + cols).to(tl.float32)
+        do = tl.load(DO + rows + cols).to(tl.float32)
+        acc = tl.fma(o, do, acc)
+    delta = tl.sum(acc, axis=1)
     # write-back
     tl.store(Delta + off_hz * N_CTX + off_m, delta)
     # The packed dQ layout permutes rows only within BLOCK_M-aligned tiles, so
     # this block's region of the accumulator is the same contiguous range.
     if ZERO_DQ:
-        tl.store(DQ_ACCUM + offs, tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
+        tl.store(DQ_ACCUM + rows + tl.arange(0, HEAD_DIM)[None, :], tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
 
 
 @triton.jit
