@@ -997,6 +997,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c1_i32 = arith.constant 1 : i32
     %c0_i32 = arith.constant 0 : i32
     %c1024_i64 = arith.constant 1024 : i64
+    // CHECK: [[C0:%.*]] = llvm.mlir.constant(0 : i32) : i32
     // CHECK: llvm.cond_br {{.*}}, ^{{bb[0-9]+}}, ^[[COPY:bb[0-9]+]]
     // CHECK: [[ADDR:%.*]] = llvm.inline_asm asm_dialect = att operand_attrs = [] "mov.b64 $0, $1;", "=l,l"
     // CHECK-NEXT: [[DESC:%.*]] = llvm.inttoptr [[ADDR]] : i64 to !llvm.ptr<3>
@@ -1015,7 +1016,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: nvvm.tensormap.replace field = fill_mode, {{.*}} in [[DESC]]
     // CHECK: ^[[COPY]]:
     // CHECK: bar.warp.sync
-    // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
+    // The `.sync.aligned` copy is predicated on the warp ID (with its uniform
+    // hint), not the thread ID, so the predicate is warp-uniform.
+    // CHECK: [[WARP:%.*]] = ttg.warp_id{{$}}
+    // CHECK: [[FIRST_WARP:%.*]] = llvm.icmp "eq" [[WARP]], [[C0]] : i32
+    // CHECK: "@$2 tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;", "l,l,b" {{%.*}}, {{%.*}}, [[FIRST_WARP]]
     ttng.tensormap_create %arg1, %arg0, [%c256_i32, %c256_i32], [%arg2, %arg2], [%c1024_i64], [%c1_i32, %c1_i32] {elem_type = 3 : i32, fill_mode = 1 : i32, interleave_layout = 1 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32, i32, i64, i32, i32) -> ()
     tt.return
   }
@@ -1026,10 +1031,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // CHECK-LABEL: tensormap_fenceproxy_acquire
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @tensormap_fenceproxy_acquire(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
-    // CHECK: fence.proxy.tensormap::generic.acquire.gpu [ $0 + 0 ], 0x80;
+    // CHECK: [[C0:%.*]] = llvm.mlir.constant(0 : i32) : i32
+    // CHECK: [[WARP:%.*]] = ttg.warp_id{{$}}
+    // CHECK: [[FIRST_WARP:%.*]] = llvm.icmp "eq" [[WARP]], [[C0]] : i32
+    // CHECK: "@$1 fence.proxy.tensormap::generic.acquire.gpu [ $0 + 0 ], 0x80;
     // ptxas missing fence workaround:
-    // CHECK: cp.async.bulk.commit_group
-    // CHECK: cp.async.bulk.wait_group.read 0
+    // CHECK-SAME: @$2 cp.async.bulk.commit_group
+    // CHECK-SAME: @$3 cp.async.bulk.wait_group.read 0
+    // CHECK-SAME: "l,b,b,b" %{{.*}}, [[FIRST_WARP]], [[FIRST_WARP]], [[FIRST_WARP]] :
     ttng.tensormap_fenceproxy_acquire %arg0 : !tt.ptr<i8>
     tt.return
   }
