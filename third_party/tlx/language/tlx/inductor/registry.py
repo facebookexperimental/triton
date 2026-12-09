@@ -70,6 +70,7 @@ from ..hw.target import current_target, is_rocm
 from . import tlx_config
 from .codegen import codegen_async_tma_store
 from .fusion import _is_tlx_choice
+from .passes.layernorm_bwd import register_layernorm_bwd
 from .mm_templates import (
     amd_bmm_shared_a_template,
     blackwell_gemm_ws_template,
@@ -102,6 +103,7 @@ from .reduction_epilogue import install as install_reduction_epilogue
 from .scheduling.local_buffer_retention import (
     create_kernel_choices as _tlx_create_kernel_choices_impl, )
 from .sdpa_to_flex import register_sdpa_to_flex
+from .passes.stacked_gelu import register_stacked_gelu
 
 try:
     from torch._inductor.utils import tma_inner_dim
@@ -4727,3 +4729,9 @@ register_sdpa_to_flex()
 from .conv1d_to_mm import register_conv1d_to_mm  # noqa: E402
 
 register_conv1d_to_mm()
+
+# Fuse sm90 LayerNorm backwards with their gradient terms and dgrads (post-grad pattern).
+register_layernorm_bwd()
+
+# Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
+register_stacked_gelu()
