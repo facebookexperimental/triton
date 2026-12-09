@@ -1400,9 +1400,25 @@ schedulePostLoopOps(LoopLikeOpInterface loop, PartitionSet &schedule,
       uses.push_back(&use);
 
   DenseSet<Operation *> visited;
+  DenseSet<Value> followedIfResults;
   while (!uses.empty()) {
     OpOperand *use = uses.pop_back_val();
     Operation *user = use->getOwner();
+    // A value yielded out of a post-loop scf.if (e.g. the accumulator of a
+    // peeled last iteration) continues through the if's result. Without
+    // this, the ops consuming the result (the final store) keep no partition
+    // and code partitioning drops them. Follow each yielded operand, not just
+    // the first one that reaches the yield.
+    if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+      if (auto ifOp = dyn_cast<scf::IfOp>(yield->getParentOp())) {
+        if (use->getOperandNumber() < ifOp->getNumResults()) {
+          Value result = ifOp->getResult(use->getOperandNumber());
+          if (followedIfResults.insert(result).second)
+            for (OpOperand &nextUse : result.getUses())
+              uses.push_back(&nextUse);
+        }
+      }
+    }
     if (!visited.insert(user).second)
       continue;
     // Skip ops inside loops nested deeper than `loop`. Ops directly in
@@ -1447,6 +1463,36 @@ schedulePostLoopOps(LoopLikeOpInterface loop, PartitionSet &schedule,
     for (OpResult result : user->getResults())
       for (OpOperand &nextUse : result.getUses())
         uses.push_back(&nextUse);
+  }
+
+  // Post-loop stores that do not depend on the loop's results (e.g. a peeled
+  // last iteration that scatters its own partial result with an atomic) are
+  // not reached from the loop results above. Left without a partition,
+  // task-id propagation never tags them or their operand chains, and code
+  // partitioning drops them from every partition. Schedule them with the
+  // other post-loop stores; propagation then pulls their operands along.
+  // Leave atomics whose result is used alone (e.g. the tile-claim atomic of a
+  // dynamic persistent kernel must keep the union of its users' partitions so
+  // that it runs once and is broadcast). Like the walk above, only ops whose
+  // nearest enclosing loop is the one enclosing `loop` (or none) are
+  // post-loop ops of `loop`.
+  auto outerLoop = loop->getParentOfType<LoopLikeOpInterface>();
+  for (Operation *op = loop->getNextNode(); op; op = op->getNextNode()) {
+    op->walk([&](Operation *nested) {
+      if (hasPartition(nested) ||
+          !isa<StoreOp, AtomicRMWOp, AtomicCASOp, DescriptorStoreOp,
+               DescriptorReduceOp, ttng::AsyncTMACopyLocalToGlobalOp,
+               ttng::AsyncTMAReduceOp>(nested))
+        return;
+      if (isa<AtomicRMWOp, AtomicCASOp>(nested) && !nested->use_empty())
+        return;
+      if (nested->getParentOfType<LoopLikeOpInterface>() != outerLoop)
+        return;
+      Partition *target = isEpilogueStoreOp(nested) ? getStoreTarget(nested)
+                                                    : getEpilogueTarget(nested);
+      if (target)
+        scheduleOp(target, nested);
+    });
   }
 }
 // Result of getInitialSchedule.
