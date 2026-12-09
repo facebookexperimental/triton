@@ -255,3 +255,44 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// The inner K loop's bound comes from the tile loop, outside the constant middle
+// loop, so the K trip count changes from tile to tile and the barrier phase
+// cannot be derived. Use a cluster barrier instead of a wrong phase.
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  // CHECK-LABEL: @non_ws_varying_trip_bound_in_outer_loop
+  // CHECK-NOT: ttng.map_to_remote_buffer
+  // CHECK: ttng.cluster_arrive
+  // CHECK-NEXT: ttng.cluster_wait
+  // CHECK-NEXT: ttng.tc_gen5_mma
+  tt.func @non_ws_varying_trip_bound_in_outer_loop(
+      %a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+      %b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token, %k_tiles: i32, %num_tiles: i32) {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c2_i32 = arith.constant 2 : i32
+    scf.for %tile = %c0_i32 to %num_tiles step %c1_i32 : i32 {
+      %k_lo = arith.remui %tile, %c2_i32 : i32
+      scf.for %sub = %c0_i32 to %c2_i32 step %c1_i32 : i32 {
+        scf.for %k = %k_lo to %k_tiles step %c1_i32 : i32 {
+          %tok = ttng.tc_gen5_mma %a, %b, %acc[%acc_tok], %true, %true {two_ctas} :
+            !ttg.memdesc<128x64xf16, #shared, #smem>,
+            !ttg.memdesc<64x128xf16, #shared1, #smem>,
+            !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+        }
+      }
+    }
+    tt.return
+  }
+}
