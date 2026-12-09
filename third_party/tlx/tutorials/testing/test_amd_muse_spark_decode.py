@@ -7,10 +7,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 from third_party.tlx.tutorials.amd_muse_spark_decode.benchmark import bf16_distance, error_stats, fp8_distance, mailbox_snapshot
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.experts import interleave_gate_up, shuffle_gdot, swizzle_scales
 from third_party.tlx.tutorials.amd_muse_spark_decode.fixtures import make_batch, mark_sliding_window_edges
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels._tlx import linear_layout
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.plan import launch_tag
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles, dequantize_mxfp4
@@ -18,6 +22,26 @@ from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.peer import WOR
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import cache_reference, mxfp4_roundtrip
 from third_party.tlx.tutorials.amd_muse_spark_decode.reference import pool_accumulation_reference
 from third_party.tlx.tutorials.amd_muse_spark_decode.runtime import WIDTHS, WINDOW, launch_decode, scratch_pairs
+
+# Each thread holds both elements, and all lanes and warps replicate them.
+_MASKED_MAILBOX_LAYOUT = tl.constexpr(linear_layout([[1]], [[0]] * 6, [[0]] * 3, [2]))
+
+
+@triton.jit
+def _masked_mailbox_store(out):
+    index = tl.arange(0, 2)
+    tag = tl.full((), 13, tl.int32)
+    mailbox._put_pinned(out + index, index + 7, tag, index == 1, "sys", _MASKED_MAILBOX_LAYOUT)
+
+
+def test_packed_mailbox_store_masks_each_element():
+    if not torch.cuda.is_available() or getattr(torch.cuda.get_device_properties(0), "gcnArchName",
+                                                "").split(":")[0] != "gfx950":
+        pytest.skip("requires a gfx950 GPU")
+    out = torch.full((2, ), -1, dtype=torch.int64, device="cuda:0")
+    with torch.cuda.device(out.device):
+        _masked_mailbox_store[(1, )](out, num_warps=8)
+    assert out.tolist() == [-1, (13 << 32) | 8]
 
 
 def test_pack_bf16():

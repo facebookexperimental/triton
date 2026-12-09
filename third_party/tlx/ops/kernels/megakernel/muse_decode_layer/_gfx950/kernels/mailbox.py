@@ -27,7 +27,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_void, barrier, lanes
+from ._tlx import aggregate, asm_void, barrier, lanes, linear_layout
 from .glayouts import as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
@@ -61,17 +61,33 @@ def _put(ptrs, payload, tag, mask, SCOPE: tl.constexpr):
 # The Coalesce pass re-lays out every tt.atomic_store to its own blocked layout. It honours a pinned
 # (tlx.require_layout) layout on a tt.store value only, not on an atomic store, so a put of a value that a reduction
 # left in a replicated layout would cost an LDS layout conversion with two CTA barriers per operand. put_pinned stores
-# in place instead: the duplicates of each value are masked off by lane and warp id (the layout's broadcast bits),
-# then each remaining element is one global_store_dwordx2 with the scope bits of tl.atomic_store(sem="relaxed")
-# ("gpu": sc1, "sys": sc0 sc1).
+# in place instead. An explicit replica dimension exposes the layout's broadcast copies so the store can keep only
+# replica zero. Each remaining element is one global_store_dwordx2 with the scope bits of
+# tl.atomic_store(sem="relaxed") ("gpu": sc1, "sys": sc0 sc1).
 
 _STORE_BITS = {"gpu": "sc1", "sys": "sc0 sc1"}
 
 
 @triton.constexpr_function
-def _broadcast_mask(bases):
-    """The bits of a lane or warp id whose basis maps to no element (copies of the same values)."""
-    return sum(1 << i for i, b in enumerate(bases) if all(int(x) == 0 for x in b))
+def _replica_layout(layout):
+    """Turn zero lane and warp bases into indices along a new replica dimension."""
+    copies = 1
+
+    def expand(bases):
+        nonlocal copies
+        expanded = []
+        for basis in bases:
+            replica = 0
+            if not any(basis):
+                replica = copies
+                copies *= 2
+            expanded.append([*basis, replica])
+        return expanded
+
+    lane = expand(layout.lane_bases)
+    warp = expand(layout.warp_bases)
+    reg = [[*basis, 0] for basis in layout.reg_bases]
+    return linear_layout(reg, lane, warp, [*layout.shape, copies]), [*layout.shape, 1]
 
 
 @triton.constexpr_function
@@ -88,11 +104,26 @@ def _contiguous_run(layout):
 
 
 @triton.constexpr_function
-def _put_asm(P, SCOPE, RUN):
-    """Store ``P`` pairs per thread under the thread's predicate. Operands (pack = P): outputs $0.. (=&s i64; $0 holds
-    the saved EXEC); inputs ptrs $P.. (with ``RUN`` all equal to the run's first address: $P + offset 8 k), pairs
-    $2P.., predicate $3P.. (all equal; $3P is used)."""
+def _put_asm(P, SCOPE, RUN, MASKED):
+    """Store ``P`` pairs per thread. $0 saves EXEC, $P.. holds pointers, $2P.. holds pairs, and $3P.. holds masks.
+
+    For an unmasked pack, every register has the same replica owner. A masked pack can have a different predicate
+    per register. ``RUN`` uses one base pointer and immediate byte offsets for contiguous unmasked stores.
+    """
     P = int(P)
+    if MASKED and P > 1:
+        lines = []
+        for k in range(P):
+            label = k + 1
+            lines += [
+                f"v_cmp_ne_u32 vcc, 0, ${3 * P + k}",
+                "s_and_saveexec_b64 $0, vcc",
+                f"s_cbranch_execz {label}f",
+                f"global_store_dwordx2 ${P + k}, ${2 * P + k}, off {_STORE_BITS[SCOPE]}",
+                f"{label}:",
+                "s_or_b64 exec, exec, $0",
+            ]
+        return "\n".join(lines)
     lines = [f"v_cmp_ne_u32 vcc, 0, ${3 * P}", "s_and_saveexec_b64 $0, vcc", "s_cbranch_execz 1f"]
     if RUN:
         lines += [
@@ -114,27 +145,33 @@ def _put_constraints(P):
 @triton.jit
 def _put_pinned(ptrs, payload, tag, mask, SCOPE: tl.constexpr, LAYOUT: tl.constexpr):
     """:func:`_put` of ``ptrs`` / ``payload`` in layout ``LAYOUT`` (a ``_tlx.linear_layout`` or a Gluon layout
-    ``glayouts.G``), stored in that layout: one EXEC mask that keeps the first copy of each value (and ``mask``),
-    then the thread's stores."""
+    ``glayouts.G``). Store the first replica of each value whose element mask is set."""
     LIN: tl.constexpr = as_linear(LAYOUT, ptrs.shape)
     P: tl.constexpr = _elems_per_thread(LIN)
-    RUN: tl.constexpr = _contiguous_run(LIN)
-    LANE_DUP: tl.constexpr = _broadcast_mask(LIN.lane_bases)
-    WARP_DUP: tl.constexpr = _broadcast_mask(LIN.warp_bases)
+    RUN: tl.constexpr = mask is None and _contiguous_run(LIN)
+    REPLICA_INFO: tl.constexpr = _replica_layout(LIN)
+    REPLICAS: tl.constexpr = REPLICA_INFO[0]
+    COPIES: tl.constexpr = REPLICAS.shape[-1]
     bits = payload.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
-    pair = pin((tag.to(tl.int64) << 32) | bits, LAYOUT)
-    tid = tlx.thread_id(0)
-    owner = (((tid % 64) & LANE_DUP) | ((tid // 64) & WARP_DUP)) == 0
-    if mask is None:
-        # One per-thread value: the asm's P predicate operands are one register.
-        pred = owner.to(tl.int32)
-    else:
-        tl.static_assert(not RUN, "a masked put stores element by element")
-        pred = pin((owner & mask).to(tl.int32), LAYOUT)
+    pair = (tag.to(tl.int64) << 32) | bits
     if RUN:
         # Every register of a thread's run carries the run's first address.
         ptrs = ptrs - tl.arange(0, ptrs.shape[0]) % P
-    tl.inline_asm_elementwise(_put_asm(P, SCOPE, RUN), _put_constraints(P), [pin(ptrs, LAYOUT), pair, pred],
+    if COPIES == 1:
+        owner = tl.full(ptrs.shape, True, tl.int1) if mask is None else mask
+        pred = pin(owner.to(tl.int32), LAYOUT)
+        ptrs, pair = pin(ptrs, LAYOUT), pin(pair, LAYOUT)
+    else:
+        # The slice maps logical elements as LIN did. Expanding the slice gives each copy its own tensor element.
+        SLICED: tl.constexpr = tlx.slice_layout(REPLICAS, len(ptrs.shape))
+        replica = tl.zeros(REPLICA_INFO[1], tl.int32) + tl.arange(0, COPIES)
+        owner = replica == 0
+        if mask is not None:
+            owner &= tl.expand_dims(pin(tlx.release_layout(mask), SLICED), -1)
+        pred = pin(owner.to(tl.int32), REPLICAS)
+        ptrs = pin(tl.broadcast_to(tl.expand_dims(pin(tlx.release_layout(ptrs), SLICED), -1), REPLICAS.shape), REPLICAS)
+        pair = pin(tl.broadcast_to(tl.expand_dims(pin(tlx.release_layout(pair), SLICED), -1), REPLICAS.shape), REPLICAS)
+    tl.inline_asm_elementwise(_put_asm(P, SCOPE, RUN, mask is not None), _put_constraints(P), [ptrs, pair, pred],
                               dtype=tl.int64, is_pure=False, pack=P)
 
 
