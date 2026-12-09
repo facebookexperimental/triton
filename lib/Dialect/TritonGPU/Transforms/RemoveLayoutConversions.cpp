@@ -1951,23 +1951,30 @@ void LayoutPropagation::rewriteRegion(Region &region) {
   }
 }
 
-// Whether `v` is computed only from scalars, splats, ranges and constants, so
-// a convert of it is rematerialized away instead of moving data.
-static bool isRematerializableIndexMath(Value v, unsigned depth = 0) {
-  if (!isa<RankedTensorType>(v.getType()))
-    return true;
-  Operation *def = v.getDefiningOp();
-  if (!def || depth > 32)
-    return false;
-  if (isa<SplatOp, MakeRangeOp, arith::ConstantOp>(def))
-    return true;
-  if (!isa<ExpandDimsOp, BroadcastOp, AddPtrOp, ConvertLayoutOp>(def) &&
-      !(isMemoryEffectFree(def) && def->getNumRegions() == 0 &&
-        def->getDialect()->getNamespace() == "arith"))
-    return false;
-  return llvm::all_of(def->getOperands(), [&](Value operand) {
-    return isRematerializableIndexMath(operand, depth + 1);
-  });
+// Whether `root` is computed only from scalars, splats, ranges and constants,
+// so a convert of it is rematerialized away instead of moving data. Each value
+// is visited once; the walk gives up past a fixed number of values.
+static bool isRematerializableIndexMath(Value root) {
+  SmallVector<Value> worklist{root};
+  DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!isa<RankedTensorType>(v.getType()) || !seen.insert(v).second)
+      continue;
+    if (seen.size() > 256)
+      return false;
+    Operation *def = v.getDefiningOp();
+    if (!def)
+      return false;
+    if (isa<SplatOp, MakeRangeOp, arith::ConstantOp>(def))
+      continue;
+    if (!isa<ExpandDimsOp, BroadcastOp, AddPtrOp, ConvertLayoutOp>(def) &&
+        !(isMemoryEffectFree(def) && def->getNumRegions() == 0 &&
+          def->getDialect()->getNamespace() == "arith"))
+      return false;
+    llvm::append_range(worklist, def->getOperands());
+  }
+  return true;
 }
 
 // A store of a loop-carried tensor (a persistent epilogue's batch-sum
