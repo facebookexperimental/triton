@@ -6,6 +6,13 @@ GPUs. It runs one-token decode steps of 1, 2, 4, 8, and 16 requests with full
 or sliding-window (2047) attention. The SGLang adapter uses FP8 E4M3 KV in
 16-token pages.
 
+The persistent schedule assumes all 256 CTAs can be resident together, with
+one CTA per compute unit on MI350X. Keep other kernels off the device during
+the launch. CTAs wait on earlier stages through tagged mailboxes.
+Peer GPUs push across xGMI into the receiving GPU's mailbox, which its CTAs
+read locally. Local-only regions use agent-scope accesses and peer-written
+regions use system-scope accesses. The current allocation is uncached for both.
+
 ## Run
 
 From the Triton checkout with ROCm PyTorch and fbtriton installed, set GPU

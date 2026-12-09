@@ -153,6 +153,19 @@ def test_adapter_step_shape(monkeypatch):
     assert mono.step_shape(batch, 4) is None
 
 
+def test_missing_page_table_participates_in_first_bind_check(monkeypatch):
+    mono = bound_adapter()
+    mono.bound = False
+    mono.backend.forward_metadata.swa_page_table = None
+    decisions = []
+    mono._agree = lambda ok: decisions.append(ok) or ok
+    monkeypatch.setattr(adapter, "current_backend", lambda: mono.backend)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    assert mono.step_shape(SimpleNamespace(forward_mode=Mode("decode")), 1) is None
+    assert mono.bound and mono.disabled and decisions == [False]
+
+
 def test_adapter_launch_maps_the_batch(monkeypatch):
     mono = bound_adapter()
     monkeypatch.setattr(adapter, "current_backend", lambda: mono.backend)

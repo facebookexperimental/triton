@@ -190,6 +190,7 @@ def test_public_muse_prepared_step(monkeypatch):
     workspace.kv = (serving.FP8, 16)
     workspace._layer_order, workspace._next_layer = (1, 2), 0
     workspace._tables = None
+    workspace._prepare_failed = False
     packed = gfx950._Weights(SimpleNamespace(qkvg=torch.empty(0)), full=True)
     workspace._op_weights = {1: packed, 2: packed}
     events = []
@@ -216,6 +217,87 @@ def test_public_muse_prepared_step(monkeypatch):
     x, residual = ops.muse_decode_monokernel(x, owned.contiguous(), packed, workspace, 2, **meta)
     assert residual.shape == (1, 8192)
     assert events == [1, 2, "end"]
+
+
+@pytest.mark.parametrize("error", (None, "invalid cache pair"))
+def test_prepare_reports_rank_disagreement_before_compiling(monkeypatch, error):
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
+
+    workspace = object.__new__(gfx950.Workspace)
+    workspace.device, workspace.world, workspace.cpu_group = torch.device("cpu"), 8, object()
+    workspace.window, workspace._next_layer = serving.WINDOW, 0
+    workspace.precompile = lambda rows: pytest.fail(f"compiled width {rows} before checking agreement")
+    weights = gfx950._Weights(SimpleNamespace(qkvg=torch.empty(0)), full=True)
+    cache = torch.zeros((16, 2, 64), dtype=serving.FP8)
+
+    def gather(reports, report, *, group):
+        assert group is workspace.cpu_group and report[1] is None
+        reports[:] = [report] * workspace.world
+        reports[6] = (None, error) if error else ({**report[0], "decode widths": (1, )}, None)
+
+    monkeypatch.setattr(gfx950, "dist", SimpleNamespace(all_gather_object=gather))
+    with pytest.raises(InvalidInput, match=f"TP rank 6.*{error or 'decode widths'}"):
+        workspace.prepare({1: weights}, caches={1: (cache, cache)}, max_pages=16, shapes=(1, 16))
+
+
+def test_occupancy_checks_grid_and_compiled_binary(monkeypatch):
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import peer
+
+    class Kernel:
+        metadata = SimpleNamespace(num_warps=8, warp_size=64)
+        function = 123
+
+        def _init_handles(self):
+            pass
+
+    calls = []
+
+    def hip(name, blocks, function, threads, shared):
+        calls.append((name, function, threads, shared))
+        blocks._obj.value = 1
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(multi_processor_count=256))
+    monkeypatch.setattr(peer, "hip", hip)
+    kernel = Kernel()
+    with pytest.raises(RuntimeError, match="needs 257 CUs"):
+        peer.check_residency(kernel, torch.device("cuda:0"), 257)
+    for _ in range(2):
+        peer.check_residency(kernel, torch.device("cuda:0"), 256)
+    assert calls == [("hipModuleOccupancyMaxActiveBlocksPerMultiprocessor", 123, 512, 0)]
+
+
+def test_prepare_disables_launch_after_peer_compile_failure(monkeypatch):
+    from contextlib import nullcontext
+
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
+
+    workspace = object.__new__(gfx950.Workspace)
+    workspace.device, workspace.world, workspace.cpu_group = torch.device("cpu"), 8, object()
+    workspace.window, workspace._next_layer, workspace._prepare_failed = serving.WINDOW, 0, False
+    workspace._compiled, workspace.layers = set(), {}
+    workspace.kv = serving.FP8, 16
+    workspace.precompile = workspace._compiled.add
+    workspace.bind = lambda **kwargs: None
+    weights = gfx950._Weights(SimpleNamespace(qkvg=torch.empty(0)), full=True)
+    cache = torch.zeros((16, 2, 64), dtype=serving.FP8)
+
+    def gather(reports, report, *, group):
+        reports[:] = [report] * workspace.world
+
+    outcomes = iter((["rank 5: occupancy check failed"], []))
+    monkeypatch.setattr(gfx950, "dist", SimpleNamespace(all_gather_object=gather))
+    monkeypatch.setattr(gfx950, "agree_on_errors", lambda group, error: next(outcomes))
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+
+    with pytest.raises(InvalidInput, match="occupancy check failed"):
+        workspace.prepare({1: weights}, caches={1: (cache, cache)}, max_pages=16, shapes=(1, ))
+    x = torch.empty((1, 8192), dtype=torch.bfloat16)
+    with pytest.raises(InvalidInput, match="prepare.*successfully"):
+        gfx950.launch(x, None, None, None, {}, weights, workspace, 1, keep_residual_cols=False)
+    workspace.prepare({1: weights}, caches={1: (cache, cache)}, max_pages=16, shapes=(1, ))
+    assert workspace._layer_order == (1, ) and not workspace._prepare_failed
 
 
 def test_public_muse_packs_ep_local_experts(monkeypatch):

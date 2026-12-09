@@ -271,8 +271,12 @@ class TlxMonokernel:
         the expert slices and bind the caches. On any failure the monokernel stays off and nothing is dropped."""
         if backend is None:
             backend = current_backend()
-        pool = backend.token_to_kv_pool
-        why = cache_reasons(backend, pool, self.modules, sorted(self.layers), WINDOW)
+        pool = getattr(backend, "token_to_kv_pool", None)
+        meta = getattr(backend, "forward_metadata", None)
+        if getattr(meta, "kv_indices", None) is None or getattr(meta, "swa_page_table", None) is None:
+            why = ["the full and sliding page tables are required at bind"]
+        else:
+            why = cache_reasons(backend, pool, self.modules, sorted(self.layers), WINDOW)
         why = why or self._memory_reasons()
         self.bound = True
         if not self._agree(not why):
@@ -290,13 +294,15 @@ class TlxMonokernel:
                                shapes=self.shapes)
 
     def step_shape(self, forward_batch, rows: int):
-        """Return the decode width for an eligible step, otherwise None."""
+        """Return the decode width for an eligible step, otherwise None.
+
+        All TP ranks must enter with the same forward mode, padded width, and graph/backend selection.
+        Validate the local cache and page tables collectively at the first bind.
+        """
         if self.disabled or not forward_batch.forward_mode.is_decode() or rows not in self.shapes:
             return None
         backend = current_backend()
         meta = getattr(backend, "forward_metadata", None)
-        if getattr(meta, "kv_indices", None) is None or getattr(meta, "swa_page_table", None) is None:
-            return None
         if not self.bound:
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("TLX monokernel: bind before the first capture (an eager decode step)")
@@ -305,7 +311,9 @@ class TlxMonokernel:
                 return None
         # Alternate decode graph runners can share the KV pool but own their
         # page tables. The bound cache tensors only apply to that same pool.
-        elif (type(backend) is not type(self.backend) or backend.token_to_kv_pool is not self.backend.token_to_kv_pool
+        elif (getattr(meta, "kv_indices", None) is None or getattr(meta, "swa_page_table", None) is None
+              or type(backend) is not type(self.backend)
+              or backend.token_to_kv_pool is not self.backend.token_to_kv_pool
               or backend.max_num_pages > self.backend.max_num_pages):
             return None
         return rows

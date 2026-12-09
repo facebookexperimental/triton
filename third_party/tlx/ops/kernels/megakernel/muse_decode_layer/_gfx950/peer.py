@@ -32,6 +32,7 @@ def hip_library():
         "hipIpcOpenMemHandle": (C.POINTER(C.c_void_p), IpcHandle, C.c_uint),
         "hipIpcCloseMemHandle": (C.c_void_p, ),
         "hipFree": (C.c_void_p, ),
+        "hipModuleOccupancyMaxActiveBlocksPerMultiprocessor": (C.POINTER(C.c_int), C.c_void_p, C.c_int, C.c_size_t),
     }
     for name, types in signatures.items():
         function = getattr(library, name)
@@ -44,6 +45,21 @@ def hip(name, *args):
     status = getattr(hip_library(), name)(*args)
     if status:
         raise RuntimeError(f"{name} failed with HIP status {status}")
+
+
+@lru_cache(maxsize=256)
+def check_residency(kernel, device, grid):
+    """Check the ordinary launch can fit one CTA per CU on an otherwise idle device."""
+    units = torch.cuda.get_device_properties(device).multi_processor_count
+    if grid > units:
+        raise RuntimeError(f"persistent Muse decode grid needs {grid} CUs, device has {units}")
+    kernel._init_handles()
+    blocks = C.c_int()
+    threads = kernel.metadata.num_warps * kernel.metadata.warp_size
+    # The AMD module launcher passes zero dynamic shared memory. Static LDS is in the loaded binary.
+    hip("hipModuleOccupancyMaxActiveBlocksPerMultiprocessor", C.byref(blocks), kernel.function, threads, 0)
+    if blocks.value < 1:
+        raise RuntimeError(f"persistent Muse decode kernel with {threads} threads cannot reside on a CU")
 
 
 def topology_issue():

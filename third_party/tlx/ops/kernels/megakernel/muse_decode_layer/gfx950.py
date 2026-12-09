@@ -1,6 +1,7 @@
 """gfx950 backend for the Muse Spark Open decode layer."""
 
 import dataclasses
+import hashlib
 
 import torch
 import torch.distributed as dist
@@ -8,6 +9,7 @@ import torch.distributed as dist
 from ...._catalog import InvalidInput
 from ._gfx950 import _runner
 from ._gfx950.packing import HIDDEN, OWNED, POOL_OWNED, POOLED, WORLD, LayerWeights
+from ._gfx950.peer import agree_on_errors
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +70,7 @@ class Workspace(_runner.Runner):
         self._op_weights = {}
         self._layer_order = ()
         self._next_layer = 0
+        self._prepare_failed = False
 
     def _select_kv(self, k, v):
         if (not isinstance(k, torch.Tensor) or not isinstance(v, torch.Tensor) or k.shape != v.shape or k.ndim != 3
@@ -79,9 +82,51 @@ class Workspace(_runner.Runner):
         return k.dtype, 16 if k.dtype == _runner.FP8 else 64
 
     def prepare(self, layers, *, caches, max_pages, shapes):
-        """Register layer weights and compile for the actual KV tensors before using graph capture."""
+        """Collectively agree on the launch protocol, then prepare the actual KV tensors for graph capture."""
         if _runner._capturing():
             raise InvalidInput("prepare the Muse decode workspace before entering a graph capture")
+        try:
+            config, error = self._prepare_config(layers, caches, max_pages, shapes), None
+        except (TypeError, ValueError) as exc:
+            config, error = None, str(exc)
+        reports = [None] * self.world
+        dist.all_gather_object(reports, (config, error), group=self.cpu_group)
+        errors = [f"TP rank {rank}: {message}" for rank, (_, message) in enumerate(reports) if message is not None]
+        if errors:
+            raise InvalidInput("Muse decode workspace preparation failed\n" + "\n".join(errors))
+        expected = reports[0][0]
+        for rank, (actual, _) in enumerate(reports[1:], start=1):
+            differences = [
+                field for field in sorted(expected.keys() | actual.keys()) if actual.get(field) != expected.get(field)
+            ]
+            if differences:
+                raise InvalidInput(f"Muse decode TP rank {rank} differs from TP rank 0 in {', '.join(differences)}")
+
+        selected_kv = config["KV format"]
+        if self.kv != selected_kv or self._prepare_failed:
+            self._compiled.clear()
+        self.kv = selected_kv
+        self._prepare_failed = True
+        error = None
+        try:
+            with torch.cuda.device(self.device):
+                self.layers.clear()
+                for idx, weights in layers.items():
+                    self.add_layer(idx, weights.packed, full=weights.full)
+                for rows in config["decode widths"]:
+                    self.precompile(rows)
+                self.bind(caches=caches, max_pages=max_pages)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        # Wait for every rank to finish compilation and surface failures collectively.
+        errors = agree_on_errors(self.cpu_group, error)
+        if errors:
+            raise InvalidInput("Muse decode workspace compilation failed\n" + "\n".join(errors))
+        self._op_weights = dict(layers)
+        self._layer_order = tuple(idx for idx, _ in config["layer order and kinds"])
+        self._prepare_failed = False
+
+    def _prepare_config(self, layers, caches, max_pages, shapes):
         if len(layers) == 0 or set(layers) != set(caches) or max_pages <= 0:
             raise InvalidInput("prepare expects a cache pair per layer and a positive maximum page count")
         if self._next_layer:
@@ -89,32 +134,39 @@ class Workspace(_runner.Runner):
         kv = {self._select_kv(*pair) for pair in caches.values()}
         if len(kv) != 1:
             raise InvalidInput("all layers in a Muse decode workspace must use the same KV format")
-        shapes = sorted(set(shapes))
-        if not shapes or any(rows not in _runner.WIDTHS for rows in shapes):
+        shapes = tuple(shapes)
+        if not shapes or any(not isinstance(rows, int) or rows not in _runner.WIDTHS for rows in shapes):
             raise InvalidInput(f"unsupported gfx950 Muse decode shapes {shapes}")
         for idx, weights in layers.items():
             if (not isinstance(idx, int) or not 0 <= idx < _runner.LAYER_SLOTS - 1 or not isinstance(weights, _Weights)
                     or weights.packed.qkvg.device != self.device):
                 raise InvalidInput("prepare expects valid layer indices and gfx950 weights on the workspace device")
-        selected_kv, = kv
-        if self.kv != selected_kv:
-            self._compiled.clear()
-        self.kv = selected_kv
-        self.layers.clear()
-        for idx, weights in layers.items():
-            self.add_layer(idx, weights.packed, full=weights.full)
-        self._op_weights = dict(layers)
-        self._layer_order = tuple(sorted(layers))
-        for rows in shapes:
-            self.precompile(rows)
-        self.bind(caches=caches, max_pages=max_pages)
-        # A first launch must not wait on a rank that is still compiling.
-        dist.barrier(group=self.cpu_group)
+        widths = tuple(sorted(set(shapes)))
+        order = tuple((idx, layers[idx].full) for idx in sorted(layers))
+        (selected_kv, ) = kv
+        layer, mailbox = _runner._kernels()
+        plans = "\n".join(
+            str(layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).key)
+            for full in sorted({full
+                                for _, full in order})
+            for rows in widths)
+        return {
+            "layer order and kinds": order,
+            "decode widths": widths,
+            "KV format": selected_kv,
+            "maximum page-table width": max_pages,
+            "sliding window": self.window,
+            "poll retry limit": mailbox.MAX_RETRIES,
+            "kernel source": layer.tlx_muse_spark_layer_gfx950.cache_key,
+            "mailbox protocol": (_runner.LAYER_SLOTS, hashlib.sha256(plans.encode()).hexdigest()),
+        }
 
 
 def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols):
     if not isinstance(workspace, Workspace) or workspace.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 workspace on x's device")
+    if workspace._prepare_failed:
+        raise InvalidInput("prepare the gfx950 Muse decode workspace successfully before launching again")
     if not isinstance(weights, _Weights) or weights.packed.qkvg.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects gfx950 weights on x's device")
     rows, _ = x.shape

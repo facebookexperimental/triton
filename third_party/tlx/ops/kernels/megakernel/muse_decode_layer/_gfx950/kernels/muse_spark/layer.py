@@ -24,6 +24,7 @@ from .dims import HIDDEN, WORLD
 SLIDING_SPLITS = 16
 FULL_SPLITS = 128
 WINDOW = attention.WINDOW
+GRID = 256
 
 # Each stage's first CTA: BASES for one row, CHAINED_BASES for more, NEXT_BASES for a launch that also runs qnext.
 BASES = {
@@ -135,7 +136,9 @@ def layer_plan(full: bool, rows: int, own_qkvg: bool, next_qkvg: bool, bf16_expe
               moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
               (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
-    return Plan(grid=256, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers)
+    # CTA stages poll mailboxes owned by other CTAs. The 256-CTA grid assumes co-residency on
+    # MI350X with one CTA per compute unit. Concurrent kernels can prevent progress by occupying CUs.
+    return Plan(grid=GRID, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers)
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])

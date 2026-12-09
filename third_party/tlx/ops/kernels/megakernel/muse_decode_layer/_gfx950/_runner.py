@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 WIDTHS = (1, 2, 4, 8, 16)  # the rows a served step pads to; any rows up to MAX_ROWS also launch
 MAX_ROWS = 16
 PAGE_SIZE = 16
-WINDOW = 2047  # keys a sliding-window layer attends to, its own included (SGLang's sliding_window - 1)
+# SGLang passes the model's 2048 span as 2047 to AITER decode, which includes the new key in that span.
+WINDOW = 2047
 LAYER_SLOTS = 64  # the mailbox tag of a launch is step * LAYER_SLOTS + layer + 1
 FP8 = torch.float8_e4m3fn
 KV_FORMATS = frozenset({(FP8, 16), (torch.bfloat16, 64)})
@@ -244,12 +245,18 @@ class Runner:
             experts = tuple(stand_in(torch.uint8, stride) for _, stride in prepared_layout(self.world).values())
         k_cache, v_cache = self._caches.get(layer_idx) if bound and layer_idx in self._caches else (stand_in(
             self.kv[0]), stand_in(self.kv[0]))
-        launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, dataclasses.replace(w, experts=experts),
-                    rank=self.rank, full=full, rows=rows, whole_rows=whole, h=stand_in(torch.float32),
-                    a=stand_in(torch.bfloat16), h_out=stand_in(torch.float32), a_out=stand_in(torch.bfloat16),
-                    seq_len=stand_in(torch.int32), slots=stand_in(torch.int32), page_table=stand_in(torch.int32),
-                    table_stride=TABLE_STRIDE, k_cache=k_cache, v_cache=v_cache, kv_page=self.kv[1], window=self.window,
-                    compile_only=True)
+        kernel = launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses,
+                             dataclasses.replace(w, experts=experts), rank=self.rank, full=full, rows=rows,
+                             whole_rows=whole, h=stand_in(torch.float32), a=stand_in(torch.bfloat16),
+                             h_out=stand_in(torch.float32), a_out=stand_in(torch.bfloat16),
+                             seq_len=stand_in(torch.int32), slots=stand_in(torch.int32),
+                             page_table=stand_in(torch.int32), table_stride=TABLE_STRIDE, k_cache=k_cache,
+                             v_cache=v_cache, kv_page=self.kv[1], window=self.window, compile_only=True)
+        if dev.type == "cuda":
+            from .peer import check_residency
+
+            layer, _ = _kernels()
+            check_residency(kernel, dev, layer.GRID)
 
     def precompile(self, rows: int) -> None:
         """Compile every launch variant of a width. Startup only, before the ranks' first launch."""

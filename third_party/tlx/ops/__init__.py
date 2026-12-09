@@ -1657,10 +1657,14 @@ def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0,
     Before graph capture on gfx950, call ``workspace.prepare(layers, caches=..., max_pages=..., shapes=...)``
     outside capture on every rank. ``layers`` maps layer indices to prepared weights, ``caches`` maps the same
     indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and ``shapes``
-    gives the decode widths to compile. This reserves aligned page-table staging and warms the
-    actual KV specializations. Call the prepared layers in increasing index order on each rank. The last
-    layer advances the shared mailbox generation. A wrong host-side order raises ``InvalidInput`` and a
-    device wait that reaches its retry limit traps."""
+    gives the decode widths to compile. Every rank must pass the same layer order, layer kinds, cache format,
+    maximum page-table width, and decode widths. The workspace checks agreement before compiling and reserves
+    aligned page-table staging for the actual KV specializations. Preparation also checks that each compiled
+    grid can fit on an otherwise idle device. Call the prepared layers in increasing index order on each rank.
+    The last layer advances the shared mailbox generation. A host validation failure leaves the cursor at the
+    attempted layer. Retry it only if all ranks can still launch that layer together. If a step is abandoned
+    after a launch, stop using that workspace and its captured graphs on every rank. A device wait that reaches
+    its retry limit traps and may require restarting the workers."""
     import torch
 
     device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
@@ -1757,6 +1761,8 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     On gfx950, the launch uses TP8 and supports T in {1, 2, 4, 8, 16} one-token requests. Lengths include the new
     token. Lengths, page tables and cache locations each have one entry per request. K/V caches are contiguous
     (slots, 2, 64).
+    Sliding layers on gfx950 attend up to 2,047 keys including the current token, matching the reference SGLang
+    AITER decode path. Sliding layers on sm100 attend up to 2,048 keys including the current token.
     gfx950 derives positions from the lengths. Set ``keep_residual_cols=True`` on intermediate prepared
     layers to retain rank-local residual columns (T, 1024) in the workspace. This ignores ``new_stream``.
     The default returns whole residual rows. gfx950 accepts an explicit ``new_stream=stream`` for whole
