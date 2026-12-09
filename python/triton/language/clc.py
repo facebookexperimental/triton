@@ -27,7 +27,15 @@ import triton.language.core as tl
 from triton.language.core import builtin
 from triton.language.schedule import ClcTileScheduler
 
-__all__ = ["clc_tile_scheduler", "ClcTileScheduler"]
+__all__ = ["clc_tile_scheduler", "ClcTileScheduler", "AUTOWS_CLC_REVISION"]
+
+# Revision of AutoWS support for CLC persistent loops, for frameworks that
+# enable the CLC schedule by default. Revision 1: the tile-id broadcast uses one
+# packed slot and honors a per-loop tile_prefetch_depth, 2-CTA loops use the
+# per-tile rendezvous, and InterleaveTMem keeps TMEM loads ahead of their
+# accumulator release (facebookexperimental/triton#5549, #5550, #5514, #5691).
+# Bump this when a later fix becomes a requirement.
+AUTOWS_CLC_REVISION = 1
 
 
 @builtin
