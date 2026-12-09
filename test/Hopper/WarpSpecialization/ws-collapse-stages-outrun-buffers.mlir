@@ -9,9 +9,14 @@
 // 2 copies and the staging buffer 1, so the producer either waits on a buffer
 // that the MMA releases only after the epilogue consumed the input it has not
 // sent yet (deadlock), or overwrites the staging buffer before reading it.
-// The load partition's loop is given a single stage instead.
+// The load partition's loop is given a single stage instead. The
+// computation partition only reads channels filled by other partitions (each
+// synchronized by its own barrier), so its schedule is kept.
 
 // CHECK-LABEL: @k1_epi
+// CHECK: default {
+// CHECK: scf.for
+// CHECK: } {{.*}}tt.scheduled_max_stage = 5
 // CHECK: partition0(
 // CHECK: scf.for
 // CHECK-NOT: loop.stage = {{[1-9]}}
