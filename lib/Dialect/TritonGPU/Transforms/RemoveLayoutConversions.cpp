@@ -952,6 +952,33 @@ static int64_t relayoutBytes(Value v) {
 // user with no tensor results always charges `value`. That charge does not vary
 // with `encoding`, so it can push a peak comparison into a tie but cannot
 // reorder candidates.
+// Does `value` combine a tile with a broadcast operand at least 4x smaller,
+// e.g. a [M, N] tile scaled by a broadcast [1, N] row? The original cost model
+// treats the tile's elementwise chain as free to move, so it converts the
+// whole tile to the row's layout instead of converting the row.
+static bool combinesTileWithSmallBroadcast(Value value) {
+  Operation *def = value.getDefiningOp();
+  auto type = dyn_cast<RankedTensorType>(value.getType());
+  if (!def || !type)
+    return false;
+  for (Value operand : def->getOperands()) {
+    Value v = operand;
+    while (Operation *producer = v.getDefiningOp()) {
+      if (auto broadcast = dyn_cast<BroadcastOp>(producer)) {
+        if (broadcast.getSrc().getType().getNumElements() * 4 <=
+            type.getNumElements())
+          return true;
+        break;
+      }
+      if (!isa<ConvertLayoutOp>(producer) &&
+          !isHoistableExtOrBroadcast(producer))
+        break;
+      v = producer->getOperand(0);
+    }
+  }
+  return false;
+}
+
 static std::pair<int64_t, int64_t> estimateRelayout(
     Value value, Attribute encoding,
     const llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>> &candidates,
@@ -1769,7 +1796,9 @@ void LayoutPropagation::resolveConflicts() {
   // sets. Otherwise one value of an epilogue chain can pick the layout of a
   // broadcast row while its operand picks the accumulator's, which converts the
   // whole accumulator tile in the middle of the chain. Other kernels keep the
-  // original cost model (estimateRelayoutLegacy).
+  // original cost model (estimateRelayoutLegacy), except for values that
+  // combine a tile with a much smaller broadcast operand (see
+  // combinesTileWithSmallBroadcast).
   tmemKernel = false;
   funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
     tmemKernel = true;
@@ -1829,8 +1858,9 @@ void LayoutPropagation::resolveConflicts() {
         return std::make_tuple(int64_t{0}, int64_t{0}, -score.first,
                                -score.second);
       auto [peak, total] =
-          tmemKernel ? estimateRelayout(it.first, e, candidates, resolved)
-                     : estimateRelayoutLegacy(it.first, e, candidates);
+          tmemKernel || combinesTileWithSmallBroadcast(it.first)
+              ? estimateRelayout(it.first, e, candidates, resolved)
+              : estimateRelayoutLegacy(it.first, e, candidates);
       return std::make_tuple(peak, total, -score.first, -score.second);
     };
     const std::pair<int64_t, int64_t> unvectorized{0, 0};
