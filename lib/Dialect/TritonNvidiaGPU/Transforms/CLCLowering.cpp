@@ -169,9 +169,9 @@ static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
     if (!lb || !ub || !step || *step <= 0 ||
         (*ub - *lb + *step - 1) / *step < minSteps)
       continue;
-    bool hasMMA = forOp
-                      ->walk([](DotOpInterface) { return WalkResult::interrupt(); })
-                      .wasInterrupted();
+    bool hasMMA =
+        forOp->walk([](DotOpInterface) { return WalkResult::interrupt(); })
+            .wasInterrupted();
     if (hasMMA)
       return forOp;
   }
