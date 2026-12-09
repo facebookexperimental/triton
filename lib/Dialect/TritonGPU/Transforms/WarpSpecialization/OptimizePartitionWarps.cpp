@@ -1,4 +1,7 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Verifier.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
@@ -9,6 +12,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/ScopeExit.h"
 
 using namespace mlir;
@@ -393,11 +397,150 @@ struct OptimizePartitionWarps
 };
 } // namespace
 
+// Facebook begin
+// Warp-specialized partitions index their multi-buffered channels with
+// `slot = cnt % N` and `phase = (cnt / N) & 1`, where `cnt` is a loop-carried
+// counter advanced by a constant every iteration. Dividing a 64-bit counter by
+// an N that is not a power of two is a long multiply sequence, which the
+// 24-register producer partitions spill. Carry `cnt / N` and `cnt % N` instead:
+// each iteration updates them with an add, a compare and a select.
+
+// Is `v` the remainder `cnt - quot * n`?
+static bool isCounterRemainder(Value v, Value cnt, Value quot, uint64_t n) {
+  auto sub = v.getDefiningOp<arith::SubIOp>();
+  if (!sub || sub.getLhs() != cnt)
+    return false;
+  auto mul = sub.getRhs().getDefiningOp<arith::MulIOp>();
+  if (!mul)
+    return false;
+  Value a = mul.getLhs(), b = mul.getRhs();
+  APInt c;
+  if (matchPattern(a, m_ConstantInt(&c)))
+    std::swap(a, b);
+  return a == quot && matchPattern(b, m_ConstantInt(&c)) &&
+         c.getZExtValue() == n;
+}
+
+// The divisor if `op` is `divui`/`remui` of `cnt` by a constant > 1 that is not
+// a power of two.
+static std::optional<uint64_t> counterDivisor(Operation *op, Value cnt) {
+  if (!isa<arith::DivUIOp, arith::RemUIOp>(op) || op->getOperand(0) != cnt)
+    return std::nullopt;
+  APInt n;
+  if (!matchPattern(op->getOperand(1), m_ConstantInt(&n)) ||
+      n.getZExtValue() <= 1 || n.isPowerOf2())
+    return std::nullopt;
+  return n.getZExtValue();
+}
+
+static scf::ForOp strengthReduceCounterDivRem(scf::ForOp forOp) {
+  for (unsigned i = 0; i < forOp.getNumRegionIterArgs(); ++i) {
+    BlockArgument cnt = forOp.getRegionIterArg(i);
+    // autoWS accumulation counters are i64 and never wrap; a narrower counter
+    // could, and the carried quotient would then diverge from cnt / N.
+    auto intTy = dyn_cast<IntegerType>(cnt.getType());
+    if (!intTy || intTy.getWidth() != 64)
+      continue;
+    // The counter must advance by a non-negative constant.
+    auto yield = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
+    auto add = yield.getOperand(i).getDefiningOp<arith::AddIOp>();
+    if (!add)
+      continue;
+    Value step = add.getLhs() == cnt   ? add.getRhs()
+                 : add.getRhs() == cnt ? add.getLhs()
+                                       : Value();
+    APInt stepC;
+    if (!step || !matchPattern(step, m_ConstantInt(&stepC)) ||
+        stepC.isNegative())
+      continue;
+    llvm::SetVector<uint64_t> divisors;
+    for (Operation *user : cnt.getUsers())
+      if (auto n = counterDivisor(user, cnt))
+        divisors.insert(*n);
+    for (uint64_t n : divisors) {
+      IRRewriter rewriter(forOp.getContext());
+      rewriter.setInsertionPoint(forOp);
+      Location loc = forOp.getLoc();
+      Value init = forOp.getInitArgs()[i];
+      Value nV = arith::ConstantIntOp::create(rewriter, loc, intTy, n);
+      Value q0 = arith::DivUIOp::create(rewriter, loc, init, nV);
+      Value r0 = arith::RemUIOp::create(rewriter, loc, init, nV);
+      unsigned quotIdx = forOp.getNumRegionIterArgs();
+      uint64_t s = stepC.getZExtValue();
+      forOp = cast<scf::ForOp>(*forOp.replaceWithAdditionalYields(
+          rewriter, ValueRange{q0, r0}, /*replaceInitOperandUsesInLoop=*/false,
+          [&](OpBuilder &b, Location l, ArrayRef<BlockArgument> args) {
+            Value quot = args[0], rem = args[1];
+            auto cst = [&](uint64_t v) {
+              return arith::ConstantIntOp::create(b, l, intTy, v);
+            };
+            Value next = arith::AddIOp::create(b, l, rem, cst(s % n));
+            Value wrap = arith::CmpIOp::create(b, l, arith::CmpIPredicate::uge,
+                                               next, cst(n));
+            Value nextRem = arith::SelectOp::create(
+                b, l, wrap, arith::SubIOp::create(b, l, next, cst(n)), next);
+            if (s / n)
+              quot = arith::AddIOp::create(b, l, quot, cst(s / n));
+            Value nextQuot = arith::AddIOp::create(
+                b, l, quot, arith::ExtUIOp::create(b, l, intTy, wrap));
+            return SmallVector<Value>{nextQuot, nextRem};
+          }));
+      Value quot = forOp.getRegionIterArg(quotIdx);
+      Value rem = forOp.getRegionIterArg(quotIdx + 1);
+      cnt = forOp.getRegionIterArg(i);
+      // Collect first: rewriting a division erases other users of `cnt` (the
+      // subi of `cnt - (cnt / N) * N`).
+      SmallVector<Operation *> users;
+      for (Operation *user : cnt.getUsers())
+        if (counterDivisor(user, cnt) == n)
+          users.push_back(user);
+      for (Operation *user : users) {
+        if (isa<arith::RemUIOp>(user)) {
+          user->getResult(0).replaceAllUsesWith(rem);
+        } else {
+          Value q = user->getResult(0);
+          for (Operation *mul : llvm::make_early_inc_range(q.getUsers())) {
+            if (!isa<arith::MulIOp>(mul))
+              continue;
+            for (Operation *sub :
+                 llvm::make_early_inc_range(mul->getResult(0).getUsers()))
+              if (isCounterRemainder(sub->getResult(0), cnt, q, n)) {
+                sub->getResult(0).replaceAllUsesWith(rem);
+                sub->erase();
+              }
+            if (mul->use_empty())
+              mul->erase();
+          }
+          q.replaceAllUsesWith(quot);
+        }
+        user->erase();
+      }
+    }
+  }
+  return forOp;
+}
+
+static void strengthReducePartitionCounters(ModuleOp m) {
+  // PromoteMBarrierToNamedBarrier recognizes slots and phases by their
+  // divui/remui of the counter.
+  if (tools::getBoolEnv("TRITON_PROMOTE_MBAR_TO_NAMED_BARRIER"))
+    return;
+  SmallVector<scf::ForOp> loops;
+  m.walk([&](WarpSpecializeOp ws) {
+    for (Region *region : ws.getPartitionRegions())
+      region->walk([&](scf::ForOp forOp) { loops.push_back(forOp); });
+  });
+  for (scf::ForOp forOp : loops)
+    strengthReduceCounterDivRem(forOp);
+}
+// Facebook end
+
 void OptimizePartitionWarps::runOnOperation() {
   ModuleOp m = getOperation();
   if (shouldBail(m))
     return;
 
+  strengthReducePartitionCounters(m);
   SmallVector<WarpSpecializeOp> wsOps;
   getOperation().walk([&](WarpSpecializeOp wsOp) { wsOps.push_back(wsOp); });
 
