@@ -1447,6 +1447,43 @@ schedulePostLoopOps(LoopLikeOpInterface loop, PartitionSet &schedule,
     for (OpResult result : user->getResults())
       for (OpOperand &nextUse : result.getUses())
         uses.push_back(&nextUse);
+    // A value yielded out of a post-loop scf.if (e.g. the accumulator of a
+    // peeled last iteration) continues through the if's result. Without
+    // this, the ops consuming the result (the final store) keep no partition
+    // and code partitioning drops them.
+    if (auto yield = dyn_cast<scf::YieldOp>(user)) {
+      if (auto ifOp = dyn_cast<scf::IfOp>(yield->getParentOp())) {
+        if (use->getOperandNumber() < ifOp->getNumResults())
+          for (OpOperand &nextUse :
+               ifOp->getResult(use->getOperandNumber()).getUses())
+            uses.push_back(&nextUse);
+      }
+    }
+  }
+
+  // Post-loop ops with side effects that do not depend on the loop's results
+  // (e.g. a peeled last iteration that scatters its own partial result with an
+  // atomic) are not reached from the loop results above. Left without a
+  // partition, task-id propagation never tags them or their operand chains,
+  // and code partitioning drops them from every partition. Schedule them with
+  // the other post-loop stores; propagation then pulls their operands along.
+  // Like the walk above, leave ops in other loops alone: only ops whose
+  // nearest enclosing loop is the one enclosing `loop` (or none) are
+  // post-loop ops of `loop`.
+  auto outerLoop = loop->getParentOfType<LoopLikeOpInterface>();
+  for (Operation *op = loop->getNextNode(); op; op = op->getNextNode()) {
+    op->walk([&](Operation *nested) {
+      if (hasPartition(nested) ||
+          !isa<StoreOp, AtomicRMWOp, AtomicCASOp, DescriptorStoreOp,
+               DescriptorReduceOp>(nested))
+        return;
+      if (nested->getParentOfType<LoopLikeOpInterface>() != outerLoop)
+        return;
+      Partition *target = isEpilogueStoreOp(nested) ? getStoreTarget(nested)
+                                                    : getEpilogueTarget(nested);
+      if (target)
+        scheduleOp(target, nested);
+    });
   }
 }
 // Result of getInitialSchedule.
