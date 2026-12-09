@@ -1716,10 +1716,15 @@ void LayoutPropagation::resolveConflicts() {
   llvm::DenseMap<Operation *, unsigned> opOrder;
   funcOp->walk<WalkOrder::PreOrder>(
       [&](Operation *op) { opOrder.try_emplace(op, opOrder.size()); });
+  // A block argument (a loop-carried value) is decided after its block, so it
+  // follows the layout its body settled on instead of steering the body.
   auto orderKey = [&](Value v) -> unsigned {
     if (Operation *def = v.getDefiningOp())
       return opOrder.lookup(def);
-    return opOrder.lookup(cast<BlockArgument>(v).getOwner()->getParentOp());
+    Block *owner = cast<BlockArgument>(v).getOwner();
+    if (!owner->empty() && owner->back().hasTrait<OpTrait::IsTerminator>())
+      return opOrder.lookup(&owner->back());
+    return opOrder.lookup(owner->getParentOp());
   };
   SmallVector<std::pair<Value, LayoutInfo> *> ordered;
   for (auto &it : layouts)
