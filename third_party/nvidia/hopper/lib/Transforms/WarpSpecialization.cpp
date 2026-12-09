@@ -79,6 +79,111 @@ static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
   return applyPatternsGreedily(op, std::move(patterns));
 }
 
+// The allocation a shared-memory buffer value refers to and its number of
+// copies: the leading dim of the multi-buffered allocation it indexes, or 1.
+static std::pair<Value, int64_t> getBufferAndCopies(Value buffer) {
+  if (auto index = buffer.getDefiningOp<triton::gpu::MemDescIndexOp>()) {
+    auto srcTy = cast<triton::gpu::MemDescType>(index.getSrc().getType());
+    return {index.getSrc(), srcTy.getShape().front()};
+  }
+  return {buffer, 1};
+}
+
+// After code partitioning, a partition's loop keeps the loop.stage that each of
+// its ops had in the original loop schedule. A producer partition can then hold
+// shared-memory writes in different stages: e.g. a persistent GEMM with a
+// single K tile, whose operand loads were in stage 0 and whose epilogue-input
+// loads were in the last stage, with the epilogue. Expanding that loop runs a
+// write W of tile i + d before a later-stage access A of tile i, where d is
+// the stage distance, plus one when W comes first within an iteration. W needs
+// a free copy of its buffer, i.e. the copy of tile i + d - copies. If d >
+// copies that copy is released only after work for a tile whose A has not run
+// yet: a consumer partition may be waiting for A's output (a cross-partition
+// deadlock), or A reads that very copy (an overwrite before the read). Channel
+// buffers already let a producer run ahead of its consumers, so give such a
+// loop a single stage and keep its accesses in program order. Only writes, and
+// reads of buffers written in the same loop, are considered: reads of channels
+// filled by another partition are synchronized by their own barriers.
+static void collapseStagesThatOutrunBuffers(triton::FuncOp funcOp) {
+  struct Access {
+    int64_t stage, cluster;
+    unsigned order;
+    Value alloc;
+    int64_t copies;
+    bool isWrite;
+  };
+  funcOp.walk([&](scf::ForOp forOp) {
+    SmallVector<Access> accesses;
+    DenseSet<Value> writtenAllocs;
+    unsigned order = 0;
+    for (Operation &top : forOp.getBody()->without_terminator()) {
+      auto stage = top.getAttrOfType<IntegerAttr>(triton::kLoopStageAttrName);
+      auto cluster =
+          top.getAttrOfType<IntegerAttr>(triton::kLoopClusterAttrName);
+      ++order;
+      if (!stage || !cluster)
+        continue;
+      top.walk([&](Operation *op) {
+        if (op != &top && isa<LoopLikeOpInterface>(op))
+          return WalkResult::skip();
+        Value buffer;
+        bool isWrite = true;
+        if (auto copy =
+                dyn_cast<triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp>(op))
+          buffer = copy.getResult();
+        else if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(op))
+          buffer = store.getDst();
+        else if (auto load = dyn_cast<triton::gpu::LocalLoadOp>(op)) {
+          buffer = load.getSrc();
+          isWrite = false;
+        }
+        if (!buffer)
+          return WalkResult::advance();
+        auto [alloc, copies] = getBufferAndCopies(buffer);
+        accesses.push_back(
+            {stage.getInt(), cluster.getInt(), order, alloc, copies, isWrite});
+        if (isWrite)
+          writtenAllocs.insert(alloc);
+        return WalkResult::advance();
+      });
+    }
+    auto runsBefore = [](const Access &a, const Access &b) {
+      return a.cluster != b.cluster ? a.cluster < b.cluster : a.order < b.order;
+    };
+    bool outruns = false;
+    for (const Access &w : accesses) {
+      if (!w.isWrite)
+        continue;
+      for (const Access &a : accesses) {
+        if (a.stage <= w.stage ||
+            (!a.isWrite && !writtenAllocs.contains(a.alloc)))
+          continue;
+        int64_t runAhead = a.stage - w.stage + (runsBefore(w, a) ? 1 : 0);
+        if (runAhead > w.copies) {
+          outruns = true;
+          break;
+        }
+      }
+      if (outruns)
+        break;
+    }
+    if (!outruns)
+      return;
+    LDBG("Collapsing the loop stages of a partition loop whose buffer writes "
+         "would outrun their copies");
+    auto i32 = IntegerType::get(forOp.getContext(), 32);
+    for (Operation &op : forOp.getBody()->without_terminator()) {
+      if (op.hasAttr(triton::kLoopStageAttrName))
+        op.setAttr(triton::kLoopStageAttrName, IntegerAttr::get(i32, 0));
+      if (op.hasAttr(triton::kLoopClusterAttrName))
+        op.setAttr(triton::kLoopClusterAttrName, IntegerAttr::get(i32, 0));
+    }
+    if (forOp->hasAttr(triton::kScheduledMaxStageAttrName))
+      forOp->setAttr(triton::kScheduledMaxStageAttrName,
+                     IntegerAttr::get(i32, 0));
+  });
+}
+
 void doLowerSubtiledRegionsWithNVWSOps(triton::FuncOp funcOp) {
   namespace ttng = triton::nvidia_gpu;
   namespace nvws = triton::nvws;
@@ -367,6 +472,8 @@ public:
     doTokenLowering(funcOp, numConsumerGroups);
     invalidateWarpSpecializeBarriers(funcOp);
     dumpAfter(moduleOp, "doTokenLowering");
+
+    collapseStagesThatOutrunBuffers(funcOp);
 
     triton::gpu::doLoopSchedulePreprocessing(moduleOp, builder);
     dumpAfter(moduleOp, "doLoopSchedulePreprocessing");
