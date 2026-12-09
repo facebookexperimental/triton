@@ -2626,3 +2626,174 @@ tt.func @loop_varying_subslice_origin(%n: i32, %initial: tensor<512xi32, #blocke
   tt.return %result#1 : tensor<128xi32, #blocked>
 }
 }
+
+// -----
+
+// ---- Layout conversion through shared memory inside a stage, one wave group ----
+// With num_warps = 4 (one warp per SIMD) all warps form a single group that
+// runs in lockstep, so the conversion's scratch barrier stays paired and the
+// stage is lowered as usual. Eight warps are rejected (see
+// amd-convert-warp-pipeline-invalid.mlir).
+
+#cvt_src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#cvt_dst = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @shared_memory_conversion_single_group(%n: index, %input: tensor<512xf32, #cvt_src>, %ptrs: tensor<512x!tt.ptr<f32>, #cvt_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<512xf32, #cvt_src> -> tensor<512xf32, #cvt_dst>
+        tt.store %ptrs, %converted : tensor<512x!tt.ptr<f32>, #cvt_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @shared_memory_conversion_single_group(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Register-only layout conversion inside a stage, eight warps ----
+// The two layouts give every thread the same elements and differ only in
+// register order, so the conversion needs no shared memory and no barrier:
+// it is allowed with two pipelined wave groups.
+
+#reg_src = #ttg.linear<{register = [[1], [2]], lane = [[4], [8], [16], [32], [64], [128]], warp = [[256], [512], [1024]], block = []}>
+#reg_dst = #ttg.linear<{register = [[2], [1]], lane = [[4], [8], [16], [32], [64], [128]], warp = [[256], [512], [1024]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @register_only_conversion_two_groups(%n: index, %input: tensor<2048xf32, #reg_src>, %ptrs: tensor<2048x!tt.ptr<f32>, #reg_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<2048xf32, #reg_src> -> tensor<2048xf32, #reg_dst>
+        tt.store %ptrs, %converted : tensor<2048x!tt.ptr<f32>, #reg_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @register_only_conversion_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Warp-local reduce inside a stage, eight warps ----
+// Each row lives in one warp, so the reduce needs no scratch and no barrier:
+// it is allowed with two pipelined wave groups.
+
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @warp_local_reduce_two_groups(%n: index, %input: tensor<8x64xf32, #rows>, %ptrs: tensor<8x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #rows}>>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %sum = "tt.reduce"(%input) <{axis = 1 : i32}> ({
+        ^bb0(%a: f32, %b: f32):
+          %s = arith.addf %a, %b : f32
+          tt.reduce.return %s : f32
+        }) : (tensor<8x64xf32, #rows>) -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #rows}>>
+        tt.store %ptrs, %sum : tensor<8x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #rows}>>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @warp_local_reduce_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: tt.reduce
+// CHECK: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Group-preserving conversion through shared memory, eight warps ----
+// The conversion moves elements between the warps of a group (it swaps warp
+// bits 0 and 1) but keeps warp bit 2, which selects the wave group, so each
+// group reads only scratch its own waves wrote: allowed with two groups.
+
+#gp_src = #ttg.linear<{register = [[512]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[64], [128], [256]], block = []}>
+#gp_dst = #ttg.linear<{register = [[512]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[128], [64], [256]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @group_preserving_conversion_two_groups(%n: index, %input: tensor<1024xf32, #gp_src>, %ptrs: tensor<1024x!tt.ptr<f32>, #gp_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<1024xf32, #gp_src> -> tensor<1024xf32, #gp_dst>
+        tt.store %ptrs, %converted : tensor<1024x!tt.ptr<f32>, #gp_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @group_preserving_conversion_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
