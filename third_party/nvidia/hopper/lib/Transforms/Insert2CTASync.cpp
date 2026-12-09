@@ -177,6 +177,19 @@ static bool isDefinedInside(Value v, Operation *loop) {
   return loop->isAncestor(def);
 }
 
+// True when `v` has the same value in every iteration of `loop`: it is defined
+// outside, or computed inside only by pure ops from such values.
+static bool isLoopInvariant(Value v, Operation *loop) {
+  if (!isDefinedInside(v, loop))
+    return true;
+  Operation *def = v.getDefiningOp();
+  if (!def || def->getNumRegions() != 0 || !isMemoryEffectFree(def))
+    return false;
+  return llvm::all_of(def->getOperands(), [&](Value operand) {
+    return isLoopInvariant(operand, loop);
+  });
+}
+
 // Persistent split-K tiles run different numbers of MMA-loop iterations, so
 // the linearized index drifts from the barrier phase and the CTA pair
 // deadlocks. Carry a running i64 count of MMA-loop iterations through the
@@ -278,8 +291,8 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
   }
   Value linearIter;
   Value stride = arith::ConstantIntOp::create(builder, loc, 1, 64);
-  // The scf.for whose trip count is the current stride.
-  scf::ForOp strideLoop;
+  // The scf.for loops whose trip counts make up the current stride.
+  SmallVector<scf::ForOp> strideLoops;
   for (Operation *parent = mma->getParentOp(); parent && parent != phaseScope;
        parent = parent->getParentOp()) {
     Value iter;
@@ -313,15 +326,17 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       continue;
     }
 
-    // iter * stride counts the earlier rendezvous only if the inner loop runs
-    // the same number of iterations in every iteration of this loop. A
-    // varying count gives a wrong phase and a deadlocked CTA pair, so refuse
-    // the nests addRunningIterCount does not handle.
-    if (strideLoop &&
-        llvm::any_of(ValueRange{strideLoop.getLowerBound(),
-                                strideLoop.getUpperBound(),
-                                strideLoop.getStep()},
-                     [&](Value v) { return isDefinedInside(v, parent); }))
+    // iter * stride counts the earlier rendezvous only if every inner loop
+    // folded into stride runs the same number of iterations in every iteration
+    // of this loop, not just the nearest one. A varying count gives a wrong
+    // phase and a deadlocked CTA pair, so refuse the nests addRunningIterCount
+    // does not handle.
+    if (llvm::any_of(strideLoops, [&](scf::ForOp inner) {
+          return llvm::any_of(
+              ValueRange{inner.getLowerBound(), inner.getUpperBound(),
+                         inner.getStep()},
+              [&](Value v) { return !isLoopInvariant(v, parent); });
+        }))
       return refuse(
           "2-CTA MMA sync: the trip count of an enclosing loop changes "
           "between iterations of an outer loop in an unsupported loop nest; "
@@ -344,7 +359,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       break;
     }
     stride = arith::MulIOp::create(builder, loc, stride, tripCount);
-    strideLoop = cast<scf::ForOp>(parent);
+    strideLoops.push_back(cast<scf::ForOp>(parent));
   }
 
   return linearIter;
@@ -511,19 +526,6 @@ static bool fedOnlyByCooperativeTMA(Value operand) {
   return sawWriter;
 }
 
-// True when `v` has the same value in every iteration of `loop`: it is defined
-// outside, or computed inside only by pure ops from such values.
-static bool isLoopInvariant(Value v, scf::ForOp loop) {
-  if (!isDefinedInside(v, loop))
-    return true;
-  Operation *def = v.getDefiningOp();
-  if (!def || def->getNumRegions() != 0 || !isMemoryEffectFree(def))
-    return false;
-  return llvm::all_of(def->getOperands(), [&](Value operand) {
-    return isLoopInvariant(operand, loop);
-  });
-}
-
 // True when the MMA's accumulator buffer is the same for the whole `loop`, so
 // the wait that frees it comes before the loop.
 static bool accumulatorChosenOutside(ttng::MMAv5OpInterface mma,
@@ -647,6 +649,20 @@ static Value createEntryBarrierAlloc(Operation *anyOp, unsigned numBarriers) {
   return barrierAlloc;
 }
 
+// The innermost scf.for around `op` inside the same warp_specialize region as
+// `op`. A loop outside the warp_specialize is not the MMA's loop, so an MMA
+// directly in a warp_specialize region is handled like an MMA outside any loop.
+static scf::ForOp getEnclosingLoopInRegion(Operation *op) {
+  for (Operation *parent = op->getParentOp();
+       parent && !isa<triton::FuncOp>(parent); parent = parent->getParentOp()) {
+    if (auto forOp = dyn_cast<scf::ForOp>(parent))
+      return forOp;
+    if (isa<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp>(parent))
+      return {};
+  }
+  return {};
+}
+
 struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
 
   void runOnOperation() override {
@@ -699,7 +715,7 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
     SmallVector<ttng::MMAv5OpInterface> nonLoopMMAs;
 
     for (auto mma : twoCTAMMAOps) {
-      auto forOp = mma->getParentOfType<scf::ForOp>();
+      scf::ForOp forOp = getEnclosingLoopInRegion(mma);
       if (forOp)
         loopToMMAs[forOp.getOperation()].push_back(mma);
       else
@@ -885,6 +901,19 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       Value barrierAlloc;
       Operation *phaseScope;
       auto wsOp = mma->getParentOfType<ttg::WarpSpecializeOp>();
+      // An MMA directly in a warp_specialize region nested in a loop would need
+      // that loop's iteration for its phase. A partition cannot use a value
+      // from outside, and a while loop or a conditional inside the region would
+      // break the count, so refuse instead of deriving a wrong phase.
+      if (wsOp)
+        for (Operation *above = wsOp->getParentOp();
+             above && !isa<triton::FuncOp>(above); above = above->getParentOp())
+          if (isa<scf::ForOp, scf::WhileOp>(above)) {
+            mma->emitError("2-CTA MMA sync: an MMA outside any loop of a "
+                           "warp_specialize nested in a loop; the cross-CTA "
+                           "barrier phase cannot be derived");
+            return signalPassFailure();
+          }
       if (wsOp) {
         // A software-pipelined loop can leave prologue/epilogue MMA copies
         // directly in a partition region.  They still need a barrier created
