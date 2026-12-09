@@ -96,6 +96,23 @@ static bool isScalarAtomic(tt::AtomicRMWOp atomicOp) {
   return true;
 }
 
+// True if a scalar atomic tagged with at most one task would still run in more
+// than one task: specialization clones an op into every task that uses its
+// result, directly or through other ops, so each such task repeats the atomic
+// (e.g. a split-K arrival counter would count once per task).
+static bool runsInMoreThanOneTask(Operation *atomicOp,
+                                  ArrayRef<AsyncTaskId> allTasks) {
+  SmallVector<AsyncTaskId> taskIds = getAsyncTaskIds(atomicOp);
+  if (taskIds.size() > 1)
+    return false;
+  unsigned numTasks = taskIds.size();
+  for (AsyncTaskId task : allTasks)
+    if (!llvm::is_contained(taskIds, task) &&
+        isNeededByAsyncTask(atomicOp, task))
+      ++numTasks;
+  return numTasks > 1;
+}
+
 static AtomicWSCase classifyAtomic(tt::AtomicRMWOp atomicOp,
                                    scf::WhileOp &carryingWhileOut) {
   SmallVector<AsyncTaskId> taskIds = getAsyncTaskIds(atomicOp.getOperation());
@@ -485,6 +502,27 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
                                      int tilePrefetchDepth) {
   SmallVector<tt::AtomicRMWOp> outsideHandled;
   if (failed(untagPreLoopAtomics(funcOp, outsideHandled)))
+    return failure();
+
+  // An atomic left in one task must stay there. Case 2 below handles the
+  // all-task tile counter; a multi-task atomic of any other shape is rejected
+  // by classifyAtomic.
+  SmallVector<AsyncTaskId> allTasks = getNestedAsyncTaskIds(funcOp);
+  WalkResult replicated = funcOp.walk([&](Operation *op) {
+    // Untagged function-level ops stay outside the partitions.
+    if (!isa<tt::AtomicRMWOp, tt::AtomicCASOp>(op) ||
+        isa<triton::FuncOp>(op->getParentOp()) ||
+        llvm::any_of(outsideHandled, [&](tt::AtomicRMWOp handled) {
+          return handled.getOperation() == op;
+        }))
+      return WalkResult::advance();
+    if (runsInMoreThanOneTask(op, allTasks)) {
+      LDBG("reject: single-task atomic is needed by another task");
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  if (replicated.wasInterrupted())
     return failure();
 
   // Atomic global tile counter.
