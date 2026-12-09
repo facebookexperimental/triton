@@ -335,6 +335,10 @@ optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
                  ArrayRef<int> additionalConsumerTaskIds = {},
                  DictionaryAttr consumerWaitConstraints = {});
 void specializeRegion(triton::FuncOp funcOp, unsigned requestedRegisters);
+
+// True if a result of `op` is used, directly or through a chain of users, by
+// an op of task `asyncTaskId`. specializeRegion clones `op` into such a task.
+bool isNeededByAsyncTask(Operation *op, AsyncTaskId asyncTaskId);
 Value createBufferView(OpBuilderWithAsyncTaskIds &builder, Value alloc,
                        Value idx);
 // Same-task SMEM records are useful for memory-planner bookkeeping, but code

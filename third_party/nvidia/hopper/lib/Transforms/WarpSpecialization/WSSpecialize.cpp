@@ -732,6 +732,10 @@ static SmallVector<Operation *> topologicalSort(ArrayRef<Operation *> opList) {
 
 } // namespace
 
+bool isNeededByAsyncTask(Operation *op, AsyncTaskId asyncTaskId) {
+  return isNeededByTask(op, asyncTaskId);
+}
+
 void specializeRegion(triton::FuncOp funcOp, unsigned requestedRegisters) {
 
   LLVM_DEBUG({

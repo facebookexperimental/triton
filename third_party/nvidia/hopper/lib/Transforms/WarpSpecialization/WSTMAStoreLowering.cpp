@@ -434,6 +434,46 @@ struct NVGPUTestAnnotateTMAStoreWaitsPass
   }
 };
 
+// True if `op` is or contains a release (or acq_rel) atomic. A kernel can use
+// one to publish a TMA store's completion to other CTAs, e.g. a split-K arrival
+// counter after a TMA reduce-add whose last arriver reads the reduced tile, so
+// the store's wait must not move past it or leave the store in flight there.
+static bool containsPublishingAtomic(Operation *op) {
+  WalkResult result = op->walk([](Operation *nested) {
+    std::optional<tt::MemSemantic> sem;
+    if (auto rmw = dyn_cast<tt::AtomicRMWOp>(nested))
+      sem = rmw.getSem();
+    else if (auto cas = dyn_cast<tt::AtomicCASOp>(nested))
+      sem = cas.getSem();
+    if (sem == tt::MemSemantic::RELEASE ||
+        sem == tt::MemSemantic::ACQUIRE_RELEASE)
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
+static bool publishingAtomicFollows(Operation *op) {
+  for (Operation *next = op->getNextNode(); next; next = next->getNextNode())
+    if (containsPublishingAtomic(next))
+      return true;
+  return false;
+}
+
+// True if moving the wait of `tmaStore` to `target` in the linearized schedule
+// crosses a publishing atomic.
+static bool waitMovesPastAtomic(scf::ForOp forOp,
+                                const tt::CoarseSchedule &schedule,
+                                Operation *tmaStore, Operation *target,
+                                int maxStages) {
+  auto it = schedule.linearized(forOp, tmaStore);
+  it.setMaxStages(maxStages);
+  for (++it; !it.isEnd() && *it != target; ++it)
+    if (containsPublishingAtomic(*it))
+      return true;
+  return false;
+}
+
 static bool isInMergedEpilogueLoop(scf::ForOp forOp) {
   for (Operation *op = forOp; op; op = op->getParentOp()) {
     if (op->hasAttr("tt.merge_epilogue_to_computation"))
@@ -548,6 +588,8 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
     if (!rotateBy || rotateBy.getInt() <= 0)
       return;
+    if (publishingAtomicFollows(waitOp))
+      return;
     waitOp.trySetPlannedPendingCount(rotateBy.getInt() - 1);
     if (rotateBy.getInt() == 1)
       return;
@@ -569,6 +611,8 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     for (auto it = std::next(waitOp->getIterator()),
               end = waitOp->getBlock()->end();
          it != end; ++it) {
+      if (containsPublishingAtomic(&*it))
+        break;
       auto localStore = dyn_cast<ttg::LocalStoreOp>(&*it);
       if (!localStore) {
         if (isa<ttg::LocalAllocOp>(&*it))
@@ -687,6 +731,12 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     if (!insertBefore || insertBefore->isBeforeInBlock(waitOp))
       continue;
     if (!operandsDominate(waitOp, insertBefore))
+      continue;
+    bool crossesAtomic = false;
+    for (Operation *op = waitOp->getNextNode(); op != insertBefore;
+         op = op->getNextNode())
+      crossesAtomic |= containsPublishingAtomic(op);
+    if (crossesAtomic)
       continue;
     if (!target)
       lastTailWait[body] = waitOp;
@@ -851,6 +901,13 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
             !operandsDominate(waitOp, targetWriter)) {
           LDBG("TMA store wait operands do not dominate the target writer for "
                "loop at "
+               << forOp.getLoc() << "; leaving TMA store wait unchanged");
+          continue;
+        }
+
+        if (waitMovesPastAtomic(forOp, schedule, tmaStore, insertionTarget,
+                                schedule.getNumStages() + k)) {
+          LDBG("TMA store wait would move past an atomic in loop at "
                << forOp.getLoc() << "; leaving TMA store wait unchanged");
           continue;
         }

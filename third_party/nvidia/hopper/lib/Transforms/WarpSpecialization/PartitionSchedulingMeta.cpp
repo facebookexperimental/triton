@@ -3,6 +3,7 @@
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Iterators.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/CodePartitionUtility.h"
@@ -2404,6 +2405,87 @@ static bool isRematerializablePrimitiveScalarOp(Operation *op) {
   });
 }
 
+// A scalar atomic. Its result is a scalar like any other, but cloning it into
+// a second task repeats the atomic.
+static bool isScalarAtomicOp(Operation *op) {
+  return isa<AtomicRMWOp, AtomicCASOp>(op) &&
+         isRematerializablePrimitiveScalarOp(op);
+}
+
+// Schedule a conditional whose condition depends on a scalar atomic into the
+// partition of the side effects it guards, e.g. a split-K arrival counter:
+//
+//   old = atomic_add(counter + tile, 1)
+//   if (old == S - 1) { reload the reduced tile; store it }
+//
+// Left alone, the conditional forms a cluster with several def partitions and
+// gets its own partition, while its store stays in the epilogue partition.
+// Code partitioning then clones the condition chain into every task that runs
+// the conditional, and the atomic runs once per task. Only conditionals whose
+// already-scheduled body ops all sit in one partition are moved; the condition
+// chain's pure scalars keep their other partitions, the atomics get exactly
+// this one.
+static void colocateAtomicGuardedIfs(LoopLikeOpInterface loop,
+                                     PartitionSet &schedule) {
+  Region &body = getLoopBodyRegion(loop);
+  body.walk([&](scf::IfOp ifOp) {
+    // Results would flow to other partitions, which would then need the
+    // condition too.
+    if (ifOp.getNumResults() != 0)
+      return;
+    SetVector<Operation *> condChain;
+    bool hasAtomic = false;
+    SmallVector<Value> worklist{ifOp.getCondition()};
+    while (!worklist.empty()) {
+      Operation *def = worklist.pop_back_val().getDefiningOp();
+      if (!def || !body.isAncestor(def->getParentRegion()) ||
+          !isRematerializablePrimitiveScalarOp(def) || !condChain.insert(def))
+        continue;
+      hasAtomic |= isScalarAtomicOp(def);
+      llvm::append_range(worklist, def->getOperands());
+    }
+    if (!hasAtomic)
+      return;
+
+    SetVector<int> guarded, scheduled;
+    ifOp->walk([&](Operation *nested) {
+      if (nested == ifOp.getOperation())
+        return;
+      SetVector<int> ids = safeGetPartitionIds(nested);
+      scheduled.insert(ids.begin(), ids.end());
+      if (hasEffect<MemoryEffects::Write>(nested))
+        guarded.insert(ids.begin(), ids.end());
+    });
+    if (guarded.size() != 1 || scheduled.size() != 1) {
+      LDBG("atomic-guarded scf.if spans " << scheduled.size()
+                                          << " partitions; not moved");
+      return;
+    }
+    Partition *owner = schedule.getPartition(guarded.front());
+    ifOp->walk([&](Operation *nested) {
+      if (!hasPartition(nested))
+        setPartition(nested, owner);
+    });
+    for (Operation *op : condChain) {
+      SetVector<int> ids = safeGetPartitionIds(op);
+      if (isScalarAtomicOp(op)) {
+        if (ids.size() != 1 || ids.front() != owner->getIndex())
+          setPartition(op, owner);
+        continue;
+      }
+      if (ids.contains(owner->getIndex()))
+        continue;
+      if (ids.empty()) {
+        setPartition(op, owner);
+        continue;
+      }
+      ids.insert(owner->getIndex());
+      setPartition(op, ids);
+      owner->addOp(op);
+    }
+  });
+}
+
 void propagatePartitions(LoopLikeOpInterface loop, PartitionSet &schedule,
                          bool createComputePartitions,
                          Partition *defaultPartition) {
@@ -3137,6 +3219,8 @@ void PartitionSchedulingMeta::runOnOperation() {
         }
       };
       fixupScalarPartitions();
+
+      colocateAtomicGuardedIfs(loop, schedule);
 
       currentPhase = "propagate";
       propagatePartitions(loop, schedule, result->createComputePartitions,
