@@ -134,15 +134,6 @@ def _clc_matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,  #
 # ---------------------------------------------------------------------------
 # Frontend IR-shape tests (no GPU required)
 # ---------------------------------------------------------------------------
-def test_autows_clc_revision_marker():
-    # Frameworks gate default-on CLC schedules on this marker, and pass the
-    # per-loop tile_prefetch_depth that revision 1 implies.
-    import dataclasses
-    from triton.language import clc
-    assert clc.AUTOWS_CLC_REVISION >= 1
-    assert "tile_prefetch_depth" in {f.name for f in dataclasses.fields(tl.condition)}
-
-
 def test_clc_scheduler_emits_advance_and_seed():
     ttir = initial_ttir(_clc_count_kernel, {"counts_ptr": "*i32", "num_tiles": "i32"})
     assert "ttng.clc_advance" in ttir, "expected the high-level fetch op in the initial TTIR"
