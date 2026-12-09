@@ -225,7 +225,14 @@ stores.
 Cases where the variable has no effect:
 
 - **2-CTA modules** (`ttng.two-ctas`): ordinary TMA store staging
-  (`tmaStaging == 1`) is held at one copy before the cap is consulted.
+  (`tmaStaging == 1`) is held at one copy before the cap is consulted. The
+  exception is a group whose staging writes and stores each run at most once
+  per program: no enclosing loop, or only loops like a persistent tile loop
+  `for t = pid to T step S` with constant `T <= S`. Such a kernel has at most
+  one tile per CTA, so the serialized drain of a one-copy ring is exposed. The
+  group takes up to one copy per subtile from the SMEM left after the TMA-fed
+  operand rings reach their depth; the cap and, for same-partition staging,
+  the `K | S` rule still apply.
 - **Groups with fewer than two members**, for example a single unsubtiled
   store. Phase 3.7 skips these entirely.
 - **`TRITON_WS_SMEM_PLAN_SEARCH`**, when `allocateSmemBuffersViaSearch` does not
