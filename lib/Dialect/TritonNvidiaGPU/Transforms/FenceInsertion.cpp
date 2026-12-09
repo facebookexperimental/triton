@@ -160,9 +160,130 @@ public:
 
       return WalkResult::advance();
     });
+
+    // A TMA or bulk copy writes shared memory through the async proxy. If the
+    // buffer is also accessed through the generic proxy, possibly by another
+    // partition that hands it over with an mbarrier, the generic access must
+    // be ordered before the copy. The mbarrier orders only the generic proxy,
+    // so the copy needs a fence after the wait that acquired the buffer: right
+    // before the copy, never hoisted. The fence is skipped if every generic
+    // access is already fenced before it is published. A multicast copy also
+    // writes other CTAs' shared memory, so a fence in the issuing CTA must be
+    // cluster-scoped; a reader's CTA-scope fence covers its own CTA's memory.
+    DenseMap<Operation *, bool> genericAccessed;
+    mod.walk([&](Operation *op) {
+      Value dst = getAsyncSharedWriteDst(op);
+      auto load = dyn_cast<TMALoadLikeOpInterface>(op);
+      bool cluster = load && load.getMulticast();
+      if (!dst || isFencedSinceAcquire(op, cluster))
+        return;
+      Operation *root = getRootAlloc(dst);
+      if (!root)
+        return;
+      auto [it, inserted] = genericAccessed.try_emplace(root, false);
+      if (inserted)
+        it->second = hasUnfencedGenericAccess(root);
+      if (!it->second)
+        return;
+      OpBuilder builder(op);
+      FenceAsyncSharedOp::create(builder, op->getLoc(), cluster);
+    });
   }
 
 private:
+  // The shared memory `op` writes through the async proxy, or null.
+  static Value getAsyncSharedWriteDst(Operation *op) {
+    if (auto copy = dyn_cast<AsyncTMACopyGlobalToLocalOp>(op))
+      return copy.getResult();
+    if (auto gather = dyn_cast<AsyncTMAGatherOp>(op))
+      return gather.getResult();
+    if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op))
+      return copy.getUseBulk() ? copy.getResult() : Value();
+    return Value();
+  }
+
+  // True if a fence_async_shared, cluster-scoped if `cluster`, precedes `op`
+  // in its block with nothing in between that could acquire a buffer (e.g. a
+  // barrier wait) or access shared memory through the generic proxy.
+  static bool isFencedSinceAcquire(Operation *op, bool cluster) {
+    for (Operation *prev = op->getPrevNode(); prev;
+         prev = prev->getPrevNode()) {
+      if (auto fence = dyn_cast<FenceAsyncSharedOp>(prev)) {
+        if (!cluster || fence.getBCluster())
+          return true;
+        continue;
+      }
+      if (!isMemoryEffectFree(prev) && !isa<BarrierExpectOp>(prev) &&
+          !getAsyncSharedWriteDst(prev))
+        return false;
+    }
+    return false;
+  }
+
+  // True if some generic-proxy access to `root`, in any partition, is not
+  // followed by a fence before it is published. Follows memdesc views,
+  // warp_specialize captures and scf.for/scf.while/scf.if carried values. A
+  // use it cannot see through counts as an unfenced access.
+  static bool hasUnfencedGenericAccess(Operation *root) {
+    if (!getGenericDataWrites(root).empty() && !isFencedBeforeUse(root))
+      return true;
+    SmallVector<Value> worklist = {root->getResult(0)};
+    DenseSet<Value> seen;
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        unsigned i = use.getOperandNumber();
+        if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
+          llvm::append_range(worklist, user->getResults());
+        } else if (auto partitions =
+                       dyn_cast<ttg::WarpSpecializePartitionsOp>(user)) {
+          auto wsOp = cast<ttg::WarpSpecializeOp>(partitions->getParentOp());
+          for (Region *region : wsOp.getPartitionRegions())
+            worklist.push_back(region->getArgument(i));
+        } else if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+          worklist.push_back(forOp.getTiedLoopRegionIterArg(&use));
+          worklist.push_back(forOp.getTiedLoopResult(&use));
+        } else if (auto whileOp = dyn_cast<scf::WhileOp>(user)) {
+          worklist.push_back(whileOp.getBeforeArguments()[i]);
+        } else if (auto condition = dyn_cast<scf::ConditionOp>(user)) {
+          // Operand 0 is the condition; the others forward to the after
+          // region and to the results.
+          auto whileOp = cast<scf::WhileOp>(condition->getParentOp());
+          worklist.push_back(whileOp.getAfterArguments()[i - 1]);
+          worklist.push_back(whileOp.getResult(i - 1));
+        } else if (isa<scf::YieldOp>(user)) {
+          Operation *parent = user->getParentOp();
+          if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+            worklist.push_back(forOp.getRegionIterArgs()[i]);
+            worklist.push_back(forOp.getResult(i));
+          } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
+            worklist.push_back(whileOp.getBeforeArguments()[i]);
+          } else if (isa<scf::IfOp>(parent)) {
+            worklist.push_back(parent->getResult(i));
+          } else {
+            return true;
+          }
+        } else if (getAsyncSharedWriteDst(user)) {
+          continue;
+        } else if (user->getNumRegions() != 0 ||
+                   !isa<MemoryEffectOpInterface>(user)) {
+          return true;
+        } else if (llvm::any_of(
+                       getMemoryAccesses(user, ttg::SharedKind::Generic),
+                       [&](const MemoryAccess &access) {
+                         return access.isShared() && access.value == v;
+                       }) &&
+                   !isFencedBeforeUse(user)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // True if `op` may sit between a generic-proxy write and its fence: it
   // neither publishes the write to another thread (barrier arrive, atomic,
   // global store) nor reads shared memory through the async proxy.
@@ -304,8 +425,8 @@ private:
     return unfenced;
   }
 
-  // Erase `fence` if a matching FenceAsyncSharedOp already exists earlier
-  // in the same block, with only pure (memory-effect-free) ops in between.
+  // TMA stores and reductions access shared memory only via the async proxy,
+  // so they do not introduce a generic access that needs another fence.
   void eraseIfDuplicateFence(FenceAsyncSharedOp fence) {
     Operation *prev = fence->getPrevNode();
     while (prev) {
@@ -314,7 +435,8 @@ private:
           fence.erase();
         break;
       }
-      if (!isMemoryEffectFree(prev))
+      if (!isMemoryEffectFree(prev) &&
+          !isa<AsyncTMACopyLocalToGlobalOp, AsyncTMAReduceOp>(prev))
         break;
       prev = prev->getPrevNode();
     }
