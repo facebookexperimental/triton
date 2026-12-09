@@ -1,8 +1,10 @@
 #ifndef TRITON_TRITONGPU_TRANSFORM_PIPELINE_PARTITION_H_
 #define TRITON_TRITONGPU_TRANSFORM_PIPELINE_PARTITION_H_
 
+#include "mlir/IR/Attributes.h"
 #include "mlir/Support/LLVM.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 
@@ -120,9 +122,18 @@ public:
   // Swap two partitions' indices and update all op annotations in the loop.
   void swapPartitions(unsigned idxA, unsigned idxB, LoopLikeOpInterface loop);
 
+  // Record the partition annotations that already exist under `root` before
+  // this schedule is built. In a function with several warp-specialized
+  // loops, they belong to the schedules of the loops scheduled earlier, so
+  // swapPartitions must not relabel them.
+  void recordForeignAnnotations(Operation *root);
+
 private:
   // WarpSpecialization tag
   int tag;
+  // Partition annotations written by other schedules (see
+  // recordForeignAnnotations), keyed by op.
+  llvm::DenseMap<Operation *, Attribute> foreignAnnotations;
   // Partitions are numbered [0, N).
   SmallVector<std::unique_ptr<Partition>> partitions;
 };
