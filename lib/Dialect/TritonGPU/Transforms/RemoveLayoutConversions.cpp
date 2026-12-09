@@ -213,6 +213,7 @@ public:
   void rewriteConditionOp(scf::ConditionOp conditionOp);
   void rewriteReduceToScalar(Operation *reduceOp);
   void rewriteAssertOp(AssertOp assertOp);
+  bool storeFollowsValue(StoreOp store);
   Attribute getEncodingBeforeRewrite(Value value) const;
   void setEncodingInPlace(Value value, Attribute encoding);
   void rewriteGenericOpInPlace(Operation *op, Attribute encoding);
@@ -234,6 +235,7 @@ private:
   DenseMap<Value, Attribute> originalEncodings;
   FuncOp funcOp;
   unsigned smemBudget;
+  std::unique_ptr<ModuleAxisInfoAnalysis> storeAxisInfo;
 };
 
 class LayoutRematerialization {
@@ -775,22 +777,28 @@ static int64_t getLayoutScore(Attribute encoding) {
 // AxisInfo is multidimensional, so evaluate it along the candidate layout's
 // register-contiguous dimension instead of treating sizePerThread as a scalar.
 static int64_t
+getAccessContiguousWidth(Value ptr, Value mask, Attribute encoding,
+                         ModuleAxisInfoAnalysis &axisInfoAnalysis);
+
+static int64_t
 getAtomicContiguousWidth(Value value, Attribute encoding,
                          ModuleAxisInfoAnalysis &axisInfoAnalysis) {
-  encoding = getEffectiveLayoutEncoding(encoding);
   Operation *op = value.getDefiningOp();
   if (!op || !isa<AtomicRMWOp, AtomicCASOp>(op))
     return 0;
+  if (auto atomicRmw = dyn_cast<AtomicRMWOp>(op))
+    return getAccessContiguousWidth(atomicRmw.getPtr(), atomicRmw.getMask(),
+                                    encoding, axisInfoAnalysis);
+  return getAccessContiguousWidth(cast<AtomicCASOp>(op).getPtr(), Value(),
+                                  encoding, axisInfoAnalysis);
+}
 
-  Value ptr;
-  Value mask;
-  if (auto atomicRmw = dyn_cast<AtomicRMWOp>(op)) {
-    ptr = atomicRmw.getPtr();
-    mask = atomicRmw.getMask();
-  } else {
-    ptr = cast<AtomicCASOp>(op).getPtr();
-  }
-
+// The vector width, in elements, of a memory access through `ptr` (and
+// `mask`) if the access is made in `encoding`.
+static int64_t
+getAccessContiguousWidth(Value ptr, Value mask, Attribute encoding,
+                         ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  encoding = getEffectiveLayoutEncoding(encoding);
   auto ptrTy = dyn_cast<RankedTensorType>(ptr.getType());
   auto *ptrAxisInfo = axisInfoAnalysis.getAxisInfo(ptr);
   if (!ptrTy || !ptrAxisInfo)
@@ -1917,6 +1925,15 @@ void LayoutPropagation::rewriteRegion(Region &region) {
         rewriteReduceToScalar(&op);
       } else if (auto assertOp = dyn_cast<AssertOp>(&op)) {
         rewriteAssertOp(assertOp);
+      } else if (auto store = dyn_cast<StoreOp>(&op);
+                 store && storeFollowsValue(store)) {
+        // Store in the layout the value was given; the pointer and mask are
+        // index math and rematerialize, the value would move through SMEM.
+        Attribute enc = *layouts[store.getValue()].encodings.begin();
+        store.getPtrMutable().assign(getValueAs(store.getPtr(), enc));
+        if (store.getMask())
+          store.getMaskMutable().assign(getValueAs(store.getMask(), enc));
+        store.getValueMutable().assign(getValueAs(store.getValue(), enc));
       } else {
         // If we don't need to rewrite the op we still need to remap the
         // operands.
@@ -1932,6 +1949,62 @@ void LayoutPropagation::rewriteRegion(Region &region) {
       }
     }
   }
+}
+
+// Whether `v` is computed only from scalars, splats, ranges and constants, so
+// a convert of it is rematerialized away instead of moving data.
+static bool isRematerializableIndexMath(Value v, unsigned depth = 0) {
+  if (!isa<RankedTensorType>(v.getType()))
+    return true;
+  Operation *def = v.getDefiningOp();
+  if (!def || depth > 32)
+    return false;
+  if (isa<SplatOp, MakeRangeOp, arith::ConstantOp>(def))
+    return true;
+  if (!isa<ExpandDimsOp, BroadcastOp, AddPtrOp, ConvertLayoutOp>(def) &&
+      !(isMemoryEffectFree(def) && def->getNumRegions() == 0 &&
+        def->getDialect()->getNamespace() == "arith"))
+    return false;
+  return llvm::all_of(def->getOperands(), [&](Value operand) {
+    return isRematerializableIndexMath(operand, depth + 1);
+  });
+}
+
+// A store of a loop-carried tensor (a persistent epilogue's batch-sum
+// accumulator) whose value was given a linear layout -- the tmem_load layout of
+// a GEMM accumulator -- stores in that layout instead of converting the value
+// through shared memory on every iteration. Only when the pointer and mask are
+// index math that rematerializes away and the store stays at least as
+// vectorized; other stores keep their coalesced layout.
+bool LayoutPropagation::storeFollowsValue(StoreOp store) {
+  Value value = store.getValue();
+  auto it = layouts.find(value);
+  if (it == layouts.end() || tensorBytes(value) < 16384)
+    return false;
+  Attribute enc = *it->second.encodings.begin();
+  if (!isa<LinearEncodingAttr>(getEffectiveLayoutEncoding(enc)))
+    return false;
+  Value carried = value;
+  while (auto cvt = carried.getDefiningOp<ConvertLayoutOp>())
+    carried = cvt.getSrc();
+  auto forOp = store->getParentOfType<scf::ForOp>();
+  if (!forOp || !llvm::is_contained(
+                    forOp.getBody()->getTerminator()->getOperands(), carried))
+    return false;
+  auto ptrTy = dyn_cast<RankedTensorType>(store.getPtr().getType());
+  if (!ptrTy || hasSameEffectiveLayout(ptrTy.getEncoding(), enc))
+    return false;
+  if (!isRematerializableIndexMath(store.getPtr()) ||
+      (store.getMask() && !isRematerializableIndexMath(store.getMask())))
+    return false;
+  if (!storeAxisInfo)
+    storeAxisInfo = std::make_unique<ModuleAxisInfoAnalysis>(
+        funcOp->getParentOfType<ModuleOp>());
+  int64_t newWidth = getAccessContiguousWidth(store.getPtr(), store.getMask(),
+                                              enc, *storeAxisInfo);
+  int64_t oldWidth = getAccessContiguousWidth(
+      store.getPtr(), store.getMask(), ptrTy.getEncoding(), *storeAxisInfo);
+  return newWidth > 0 && newWidth >= oldWidth;
 }
 
 Value LayoutPropagation::getValueAs(Value value, Attribute encoding) {
