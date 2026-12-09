@@ -384,8 +384,12 @@ requires drain-on-exit because the CLC claim is destructive.
 
 ## Design decisions & rationale
 
-- **`advance`-only (no user `try_cancel`).** The optimal issue point for the
-  async request is invariant — the top of the loop body — so a user-placed
+- **`advance`-only (no user `try_cancel`).** The compiler picks the issue point
+  for the async request: the top of the loop body, or just after the tile's K
+  loop when that loop is long (a constant trip count of at least
+  `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default 16). A claim fails while a
+  higher-priority kernel is pending, so a claim made at the top of a long tile
+  holds the SM for a whole tile before it is released. A user-placed
   `try_cancel` could only reproduce what the compiler already picks, while adding
   a footgun (the issue must fire exactly once per iteration and pair with exactly
   one wait). Collapsing to one op makes mis-pairing unrepresentable. If manual
