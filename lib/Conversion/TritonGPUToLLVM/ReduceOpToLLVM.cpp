@@ -151,8 +151,7 @@ private:
       if (i > 0) {
         sync(rewriter, loc, lastCvtCrossesCTAs, op);
       }
-      accs = convertLayoutValues(loc, rewriter, op, regLl, tmpLl, accs,
-                                 getTypeConverter(), targetInfo);
+      accs = convertLayoutValues(loc, rewriter, op, regLl, tmpLl, accs);
       lastCvtCrossesCTAs = !mlir::isCvtDimSync(regLl, tmpLl, kBlock);
 
       std::tie(regLl, accs) =
@@ -170,8 +169,8 @@ private:
       if (regLl != outputLayout) {
         // Reuse the shmem
         sync(rewriter, loc, lastCvtCrossesCTAs, op);
-        accs = convertLayoutValues(loc, rewriter, op, regLl, outputLayout, accs,
-                                   getTypeConverter(), targetInfo);
+        accs =
+            convertLayoutValues(loc, rewriter, op, regLl, outputLayout, accs);
       }
     }
 
@@ -536,6 +535,30 @@ private:
       offset += bytes;
     }
     return offsets;
+  }
+
+  SmallVector<SmallVector<Value>>
+  convertLayoutValues(Location loc, ConversionPatternRewriter &rewriter,
+                      triton::ReduceOp op, const LinearLayout &srcLayout,
+                      const LinearLayout &dstLayout,
+                      const SmallVector<SmallVector<Value>> &inVals) const {
+    SmallVector<SmallVector<Value>> outVals(op.getNumOperands());
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto base =
+        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
+    auto baseOffsets = getSmemBaseOffsets(op, srcLayout, dstLayout);
+
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      auto inputTy = cast<RankedTensorType>(op.getInputTypes()[i]);
+      auto llvmElemTy =
+          getTypeConverter()->convertType(inputTy.getElementType());
+      auto smemBase =
+          b.gep(base.getType(), i8_ty, base, b.i32_val(baseOffsets[i]));
+      outVals[i] =
+          transferSwizzlingLocalMemImpl(loc, rewriter, srcLayout, dstLayout,
+                                        inVals[i], llvmElemTy, smemBase, op);
+    }
+    return outVals;
   }
 
   void packVectorized(SmallVector<SmallVector<Value>> &accs,

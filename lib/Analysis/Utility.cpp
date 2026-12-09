@@ -159,17 +159,18 @@ unsigned ReduceOpHelper::getScratchSizeInBytes(
   auto kLane = StringAttr::get(op.getContext(), "lane");
   auto regLl = reducedRegLaneLayout(srcTy, axis);
   auto kAxis = *(regLl.getOutDimNames().begin() + axis);
+  if (regLl.getOutDimSize(kAxis) != 1)
+    return getLegacyScratchSize();
 
   // Successive reduction stages reuse the scratch allocation.
   unsigned bytes = 0;
   while (regLl.getOutDimSize(kAxis) != 1) {
     auto tmpLl = getInterWarpReductionLayout(regLl, axis);
-    auto config = getLayoutConversionScratchConfig(
-        regLl, tmpLl, op.getElementTypes(), numScratchElemsGetter);
+    auto config = getScratchConfig(regLl, tmpLl, numScratchElemsGetter);
     bytes = std::max(bytes, config.sizeInBytes);
     regLl = zeroBasesAlongDimAndReorder(tmpLl, axis, kLane);
   }
-  return std::max(getLegacyScratchSize(), bytes);
+  return bytes;
 }
 
 bool ReduceOpHelper::isReduceWithinCTA() {

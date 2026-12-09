@@ -54,7 +54,8 @@ tt.func private @test_1d_grouped(%arg0: tensor<8xi32, #layout_adj>) -> tensor<8x
 // CHECK-LABEL: @test_2d_grouped
 tt.func private @test_2d_grouped(%arg0: tensor<16x1xi32, #layout_2d>) -> tensor<16x1xi32, #layout_2d> {
   // CHECK: tail call i32 @llvm.nvvm.shfl.sync.idx.i32
-  // CHECK: asm sideeffect "@{{.*}} st.shared::cta.
+  // Fork's NVIDIA TargetInfo emits st.shared.b32 (PTX-identical).
+  // CHECK: asm sideeffect "@{{.*}} st.shared{{(::cta)?}}.
   // CHECK: @llvm.nvvm.barrier
   // CHECK: load i32, ptr addrspace(3)
   // CHECK: ret
