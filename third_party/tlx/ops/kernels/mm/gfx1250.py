@@ -22,6 +22,44 @@ _SMALL_TILE_SHAPES = frozenset({
 })
 
 
+def _tail_reduces_rounds(m, n, block_m, processors):
+    """A small remainder is eligible only if padding adds a persistent round.
+
+    This is a geometry gate, not a performance guarantee on unmeasured shapes.
+    Use the selected main tile, not the smaller tail tile, to count work.
+    """
+    if m <= block_m or not 0 < m % block_m <= 16:
+        return False
+    workers = min(256, processors)
+    n_tiles = triton.cdiv(n, 256)
+    padded_tiles = triton.cdiv(m, block_m) * n_tiles
+    aligned_tiles = (m // block_m) * n_tiles
+    return triton.cdiv(aligned_tiles, workers) < triton.cdiv(padded_tiles, workers)
+
+
+@triton.jit
+def _small_tail_kernel(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr,
+                       BLOCK_K: tl.constexpr):
+    """One 16-row output tile per program, with an unsplit FP32 K reduction.
+
+    Regular loads let the compiler manage the operand pipeline. This tail has
+    no cluster synchronization, manual async ring, or intermediate rounding.
+    A/B/C already point at the tail and retain their canonical strides.
+    """
+    rows = tl.arange(0, 16)
+    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    ks = tl.arange(0, BLOCK_K)
+    acc = tl.full((16, BLOCK_N), 0, tl.float32)
+    for start in range(tl.cdiv(K, BLOCK_K)):
+        offsets_k = start * BLOCK_K + ks
+        a = tl.load(A + rows[:, None] * K + offsets_k[None, :], mask=(rows[:, None] < M) & (offsets_k[None, :] < K),
+                    other=0)
+        b = tl.load(B + offsets_k[:, None] + cols[None, :] * K, mask=(offsets_k[:, None] < K) & (cols[None, :] < N),
+                    other=0)
+        acc = tl.dot(a, b, acc)
+    tl.store(C + rows[:, None] * N + cols[None, :], acc.to(tl.bfloat16), mask=(rows[:, None] < M) & (cols[None, :] < N))
+
+
 @triton.jit
 def _initialize_metadata(storage, a, b, c, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
     # Each table starts at a 16-byte-aligned offset in one 128-byte allocation.
@@ -38,7 +76,8 @@ def _initialize_metadata(storage, a, b, c, M: tl.constexpr, N: tl.constexpr, K: 
     tl.store(strides + 2, N)
 
 
-def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
+def _mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False, split_tail=False, tail_block_n=128,
+        tail_block_k=128, tail_num_stages=3):
     """Run ``a @ b`` with the measured hybrid schedule; no input repacking.
 
     Only the heuristic space is supported. ``b_static`` is accepted without
@@ -70,8 +109,13 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             raise InvalidInput("gfx1250 mm out must not share storage with an input")
 
     block_m = 128 if (m, n, k) in _SMALL_TILE_SHAPES else 256
-    tile_count = triton.cdiv(m, block_m) * triton.cdiv(n, 256)
-    num_programs = min(256, torch.cuda.get_device_properties(a.device).multi_processor_count, tile_count)
+    processors = torch.cuda.get_device_properties(a.device).multi_processor_count
+    if split_tail == "round_reduction":
+        split_tail = _tail_reduces_rounds(m, n, block_m, processors)
+    tail_rows = m % block_m if split_tail and m > block_m and 0 < m % block_m <= 16 else 0
+    main_rows = m - tail_rows
+    tile_count = triton.cdiv(main_rows, block_m) * triton.cdiv(n, 256)
+    num_programs = min(256, processors, tile_count)
     if tile_count + num_programs >= 1 << 31:
         raise InvalidInput("gfx1250 mm tile count plus program count must fit in int32")
     with torch.cuda.device(a.device):
@@ -79,12 +123,21 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             out = torch.empty((m, n), device=a.device, dtype=a.dtype)
         storage = torch.empty(16, device=a.device, dtype=torch.int64)
         ints = storage.view(torch.int32)
-        _initialize_metadata[(1, )](storage, a, b, out, m, n, k, num_warps=4)
+        _initialize_metadata[(1, )](storage, a, b, out, main_rows, n, k, num_warps=4)
         grouped_gemm_tdm_list_kernel[(num_programs, )](
             storage[:1], storage[2:3], storage[4:5], ints[16:19], ints[20:23], tl.constexpr(1) if block_m == 256 else 1,
             K=k, NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=256, BLOCK_K=128, GROUP_M=4, NUM_BUFFERS=2,
             L2_PREFETCH_DISTANCE=0, C_STAGING_MODE=0 if block_m == 256 else 1, CROSS_TILE_PREFETCH=True,
             XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=1, CLUSTER_MULTICAST=False,
-            ALLOW_MN_TAILS=bool(m % block_m or n % 256), TABLE_DTYPE=tl.bfloat16, num_warps=4, waves_per_eu=1,
+            ALLOW_MN_TAILS=bool(main_rows % block_m or n % 256), TABLE_DTYPE=tl.bfloat16, num_warps=4, waves_per_eu=1,
             enable_wmma_queuing=block_m == 256, ctas_per_cga=(1, 1, 1))
+        if tail_rows:
+            _small_tail_kernel[(triton.cdiv(n, tail_block_n), )](a[main_rows:], b, out[main_rows:], tail_rows, n, k,
+                                                                 BLOCK_N=tail_block_n, BLOCK_K=tail_block_k,
+                                                                 num_warps=4, num_stages=tail_num_stages)
     return out
+
+
+def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
+    """Run BF16 GEMM with a small tail when it removes a main-grid round."""
+    return _mm(a, b, out=out, space=space, invariance=invariance, b_static=b_static, split_tail="round_reduction")

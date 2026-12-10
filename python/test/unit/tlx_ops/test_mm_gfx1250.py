@@ -95,6 +95,42 @@ def test_mm_gfx1250_graph_replay(m, n, k):
 
 
 @requires_gfx1250
+@pytest.mark.parametrize("tail_rows", [1, 7, 16])
+@pytest.mark.parametrize("block_n,block_k,stages", [(128, 128, 2), (128, 128, 3)])
+@torch.no_grad()
+def test_mm_gfx1250_small_tail_graph_and_bounds(tail_rows, block_n, block_k, stages):
+    from triton.tlx.ops.kernels.mm.gfx1250 import _mm
+
+    m, n, k = 256 + tail_rows, 513, 768
+    a, b = _operands(m, n, k, offset=8)
+    storage = torch.full((m * n + 16, ), float("nan"), device="cuda", dtype=a.dtype)
+    out = storage[8:-8].view(m, n)
+    baseline = _mm(a, b)
+
+    def run():
+        return _mm(a, b, out=out, split_tail=True, tail_block_n=block_n, tail_block_k=block_k, tail_num_stages=stages)
+
+    assert run() is out
+    _check(out, a, b)
+    torch.testing.assert_close(out[:256], baseline[:256], atol=0, rtol=0)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    out.fill_(float("nan"))
+    a.mul_(0.5)
+    b.mul_(0.5)
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(out, a, b)
+    assert torch.isnan(storage[:8]).all() and torch.isnan(storage[-8:]).all()
+
+
+@requires_gfx1250
 @torch.no_grad()
 def test_mm_gfx1250_rejects_unsupported_inputs():
     from triton.tlx.ops import BitwiseInvarianceSpec, InvalidInput, Space, UnsupportedOp, mm
@@ -126,3 +162,20 @@ def test_mm_gfx1250_backward_policy():
         mm(a, b)
     with torch.no_grad():
         _check(mm(a, b), a, b)
+
+
+@pytest.mark.parametrize("m,n,bm,processors,expected", [
+    (4112, 55296, 256, 256, True),
+    (3600, 36864, 256, 256, True),
+    (4112, 6144, 256, 256, False),
+    (3600, 6144, 256, 256, False),
+    (3600, 128, 128, 256, False),
+    (512, 36864, 256, 256, False),
+    (257, 256, 256, 1, True),
+    (257, 256, 256, 256, False),
+    (273, 55296, 256, 256, False),
+    (16, 55296, 256, 256, False),
+])
+def test_mm_gfx1250_tail_round_eligibility(m, n, bm, processors, expected):
+    from triton.tlx.ops.kernels.mm.gfx1250 import _tail_reduces_rounds
+    assert _tail_reduces_rounds(m, n, bm, processors) is expected
