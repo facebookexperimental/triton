@@ -1,17 +1,17 @@
 // RUN: triton-opt %s --split-input-file --allocate-shared-memory-nv="compute-capability=90 ptx-version=80" --triton-nvidia-gpu-cluster-barrier-mbar-allocator | FileCheck %s
 // RUN: triton-opt %s --split-input-file --triton-nvidia-gpu-cluster-barrier-mbar-allocator | FileCheck %s --check-prefix=LEGACY
 
-// Report the allocator's 1-byte WS state array, alignment, and two distinct
+// Report the allocator's 4-byte WS state array, alignment, and two distinct
 // region barriers. Two barriers in the same region share one reservation.
 // CHECK: ttg.shared = 72 : i32
 // CHECK-SAME: \22kind\22:\22scratch\22
 // CHECK-SAME: \22operation\22:\22tt.func\22
-// CHECK-SAME: \22size\22:1
+// CHECK-SAME: \22size\22:4
 // CHECK-SAME: \22name\22:\22late_reservations\22
-// CHECK-SAME: \22reserved_bytes\22:1
+// CHECK-SAME: \22reserved_bytes\22:4
 // CHECK-SAME: \22kind\22:\22alignment\22
-// CHECK-SAME: \22offset\22:1
-// CHECK-SAME: \22size\22:7
+// CHECK-SAME: \22offset\22:4
+// CHECK-SAME: \22size\22:4
 // CHECK-SAME: \22kind\22:\22cluster_barrier\22
 // CHECK-SAME: \22offset\22:8
 // CHECK-SAME: \22size\22:32

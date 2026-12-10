@@ -659,6 +659,8 @@ static LogicalResult lowerSingleWarpSpecialize(
   LLVM::LLVMPointerType ptrTy = ptr_ty(ctx, targetInfo.getSharedAddressSpace());
 
   b.setInsertionPointToStart(switchLoop);
+  callbacks.reallocRegisters(b, wsOps[0], RegisterReallocPhase::SwitchLoopStart,
+                             0);
   callbacks.createAllBarrier(b, barrierId);
 
   // Pull the partition regions out. Switch based on the state ID to the right
