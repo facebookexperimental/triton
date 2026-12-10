@@ -7979,15 +7979,21 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
     assert amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds") == 1
 
 
-@pytest.mark.parametrize("block_m,window,shuffled,length_type", [(m, w, s, "i32")
-                                                                 for m in (64, 128, 256, 512)
-                                                                 for w in (0, 2048)
-                                                                 for s in (False, True)] + [(128, 2048, True, "i64")])
-def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
-    """Exercise all packed tiles and cache layouts without a gfx1250 device."""
+@pytest.mark.parametrize("block_m,warps,waves,window,shuffled,length_type",
+                         [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
+                          for m in (64, 128, 256, 512)
+                          for w in (0, 2048)
+                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
+                         # The 32-row waves that serving selects for windows and short contexts.
+                         [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
+def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type):
+    """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
-    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled}
+    # Staged output, as serving selects it: wide tiles, and 128-row tiles at
+    # two waves per SIMD (windows, or many heads with window 0).
+    staged = block_m >= 256 or (waves == 2 and block_m == 128)
+    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged}
     signature = {
         "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
         f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
@@ -7995,8 +8001,8 @@ def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
     }
     compiled = triton_compile(
         ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={
-            "num_warps": 4 if block_m >= 256 else 2, "waves_per_eu": 1, "reverse_local_assignment": True,
-            "llvm_fn_attrs": "amdgpu-sched-strategy=coexec"
+            "num_warps": warps, "waves_per_eu": waves, "reverse_local_assignment": True, "llvm_fn_attrs":
+            "amdgpu-sched-strategy=coexec"
         })
     assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
     assert "tt.dot" in compiled.asm["ttgir"]
@@ -8004,19 +8010,25 @@ def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
     assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
     assert "v_wmma" in amdgcn
     assert compiled.metadata.shared <= 320 * 1024
+    assert ("tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn) == staged
+    if waves == 2:
+        # Two resident waves per SIMD must not be bought with spills.
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
 
 
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,fixed", [
-    (False, 65, 129, 32, 1, 2, False),
-    (False, 256, 2304, 64, 1, 4, True),
-    (False, 8193, 8210, 256, 8, 4, True),
-    (True, 769, 2817, 64, 8, 2, True),
-    (True, 512, 512, 64, 8, 2, True),
-    (True, 16384, 65536, 512, 8, 4, True),
+@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,waves,fixed", [
+    (False, 65, 129, 32, 1, 2, 1, False),
+    (False, 256, 2304, 64, 1, 4, 1, True),
+    (False, 8193, 8210, 256, 8, 4, 1, True),
+    (True, 769, 2817, 64, 8, 2, 2, True),
+    (True, 512, 512, 64, 8, 2, 2, True),
+    (True, 8192, 8192, 128, 8, 4, 2, True),
+    (True, 2048, 8192, 256, 8, 4, 1, True),
+    (True, 16384, 65536, 512, 8, 4, 1, True),
 ])
-def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, fixed):
-    """Cover inferred/explicit layouts, deep pipelines and uniform references."""
+def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, waves, fixed):
+    """Cover inferred/explicit layouts, deep pipelines, wave shapes and uniform references."""
     from triton.tlx.ops.kernels.paged_prefill import gfx1250, gfx1250_wmma
 
     kernel = (gfx1250_wmma if fast else gfx1250).paged_prefill_kernel
@@ -8025,12 +8037,16 @@ def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, g
         window, "BM": block_m, "GROUP": group, "PIPE": True, "PAD": 8, "SPLIT_MASK": fixed, "REVERSE": True, "FIXED":
         fixed, "DEEP": fast or sq > 768
     }
+    if fast:
+        constants["STAGED"] = waves == 2 or block_m >= 256
     signature = {"Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16"}
     signature.update({name: "constexpr" for name in constants})
     compiled = triton_compile(ASTSource(kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32),
-                              options={"num_warps": warps, "waves_per_eu": 1})
+                              options={"num_warps": warps, "waves_per_eu": waves})
     assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
     assert "v_wmma" in compiled.asm["amdgcn"]
+    if waves == 2:
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", compiled.asm["amdgcn"], re.MULTILINE)
 
 
 @pytest.mark.parametrize("dtype,output_dtype,block_m,block_n,fixed", [

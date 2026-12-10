@@ -54,6 +54,18 @@ def test_paged_prefill_int32_context_boundary(shuffled):
             paged_prefill(q[None], k, v, table, kv_length=2**31, window=2048)
 
 
+@pytest.mark.parametrize("query,keys,batch,kv_heads", [(4096, 32768, 16, 2), (2048, 32768, 8, 4), (1024, 16384, 64, 2),
+                                                       (2048, 8192, 16, 2)])
+def test_packed_rule_keeps_longest_sequence_parallel(query, keys, batch, kv_heads):
+    # The packed entry sees only the longest query; however many short
+    # sequences share the batch, a 512-row tile must leave that one sequence
+    # at least one CTA per compute unit.
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250 import _select_packed
+
+    bm = _select_packed(query, keys, 0, batch=batch, kv_heads=kv_heads)[0]
+    assert bm < 512 or triton.cdiv(query * 8, bm) * kv_heads >= 256
+
+
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
 def test_paged_prefill_packed_runtime_graph(shuffled, window):
@@ -385,6 +397,26 @@ def test_paged_prefill_wide_runtime_tail_and_recovery(shuffled):
         assert torch.isnan(out[:, sq:]).all()
 
 
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("sq,sk,window", [(513, 2561, 0), (2049, 6146, 2048), (4097, 4137, 0), (4097, 8194, 0)])
+def test_paged_prefill_packed_recovery_keeps_rows_distinct(shuffled, sq, sk, window):
+    """Equal extreme logits replay every tile; each row still averages only its own visible values."""
+    q, k, v, table, _ = _inputs(1, sq, sk)
+    q.fill_(1)
+    k.fill_(16)
+    if sk % 64:
+        k[table[:, -1].long(), sk % 64:] = float("nan")
+    kp, vp = _pack_cache(k, v) if shuffled else (k, v)
+    cu = torch.tensor([0, sq], device=q.device, dtype=torch.int32)
+    used = torch.tensor([sk], device=q.device, dtype=torch.int32)
+    out = torch.empty_like(q)
+    # Repeat: a provisional row landing after its replayed value is a race.
+    for _ in range(3):
+        out.fill_(float("nan"))
+        _packed_call(q[0], kp, vp, out[0], cu, used, table, sq, sk, window, shuffled)
+        _check(q, k, v, table, sk, window, out)
+
+
 def _inputs(batch, sq, sk, q_offset=0, kv_heads=2):
     torch.manual_seed(41)
     q_storage = torch.full((batch * sq * kv_heads * 8 * 64 + q_offset + 1, ), 13, dtype=torch.bfloat16, device="cuda")
@@ -502,6 +534,8 @@ def test_paged_prefill_full_rows_and_graph_replay(sq, window):
     (4097, 4097, 2048, 0),
     (8193, 17, 0, 0),
     (8193, 17, 2048, 1),
+    # A staged wide tile whose second replay chunk has no valid rows.
+    (16385, 0, 0, 0),
 ])
 @pytest.mark.parametrize("mode", ["negative_extreme", "positive", "late_spike"])
 def test_paged_prefill_recovery_recomputes_each_replay(sq, prefix, window, offset, mode):
