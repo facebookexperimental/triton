@@ -6901,10 +6901,12 @@ def test_loop_carried_dot_layout_cleanup_compiles_gfx950(device):
     (33, 7, 131072, 2048, 16),
     (32, 8, 131072, 0, 16),
     (128, 1, 8192, 2048, 4),
-    # Fixed-reference rings: an unsplit dense window and deeper global staging.
+    # Fixed-reference rings: an unsplit dense window and deeper global staging;
+    # a short dense global context keeps the online ring.
     (128, 8, 8192, 2048, 4),
     (64, 8, 8192, 2048, 16),
     (64, 8, 8192, 0, 16),
+    (32, 8, 960, 0, 16),
 ])
 def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_length, context, window, kv_heads):
     from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode

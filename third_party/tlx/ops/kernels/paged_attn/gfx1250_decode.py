@@ -5,6 +5,7 @@ stages feed explicitly laid out WMMA operands. Large-capacity plans bound
 split work and merging by live lengths while retaining FP32 partial results.
 """
 
+import os
 from functools import lru_cache
 
 import torch
@@ -172,6 +173,7 @@ def _reference_tile(q, kb, vb, slot, base, length, m, n, QLEN: tl.constexpr, WIN
                     BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr):
     # The first consumed tile fixes each row's softmax reference. Later tiles
     # then need no running maximum or accumulator rescaling.
+    tl.static_assert(QLEN > 1)
     k = _load_packed_operand(kb, slot, LAYOUT)
     scores = _dot(q, k, tl.zeros((BM, BN), tl.float32), LAYOUT) * (SCALE * 1.4426950408889634)
     full = base + BN <= length - QLEN + 1
@@ -191,6 +193,7 @@ def _reference_tile(q, kb, vb, slot, base, length, m, n, QLEN: tl.constexpr, WIN
 @triton.jit
 def _fixed_tile(q, kb, vb, slot, acc, weight, center, base, length, m, n, QLEN: tl.constexpr, WINDOW: tl.constexpr,
                 BM: tl.constexpr, BN: tl.constexpr, LAYOUT: tl.constexpr, SCALE: tl.constexpr):
+    tl.static_assert(QLEN > 1)
     k = _load_packed_operand(kb, slot, LAYOUT)
     x = _dot(q, k, tl.zeros((BM, BN), tl.float32), LAYOUT) * (SCALE * 1.4426950408889634) - center[:, None]
     full = base + BN <= length - QLEN + 1
@@ -315,10 +318,19 @@ def _partition(Q, K, V, Table, Lengths, Part, Stats, Out, QLEN: tl.constexpr, TS
                 acc, weight = _fixed_tile(q, kb, vb, slot, acc, weight, center, tail + j * BN, length, m, n, QLEN,
                                           WINDOW, BM, BN, LAYOUT, SCALE)
                 slot = tl.where(slot == DEPTH - 1, 0, slot + 1)
-            denom = tl.sum(weight, 1) * 0.0625
-            # Overflowed weights or sums, and rows whose reference tile was
-            # fully masked, replay the partition with online softmax.
-            abnormal = (reference == -float('inf')) | ~(denom < 1.0e18) | ~(tl.sum(tl.abs(acc), 1) < 3.0e38)
+            # Every column of the WMMA-ones product holds the same sum.
+            denom = tl.max(weight, 1)
+            # Overflowed weights or sums, and rows whose reference is fully
+            # masked or too large, replay the partition with online softmax.
+            # Fixed tiles fuse the score scale into exp2's argument, so the
+            # reference key's exponent is the rounding error of the stored
+            # reference: below 2^16 it is at most 2^-9, while a larger one
+            # can underflow every weight of the row to zero. The sum bound
+            # leaves two decades below FP32 overflow for a later key up to
+            # 2^60 above its row's reference; the magnitude bounds also catch
+            # NaN, and an overflowing sum of finite values only requests a
+            # harmless replay.
+            abnormal = ~(tl.abs(reference) < 65536.0) | ~(denom < 1.0e18) | ~(tl.sum(tl.abs(acc), 1) < 3.0e38)
             if tl.sum((abnormal & (m < QLEN * 8)).to(tl.int32), 0) > 0:
                 acc, maximum, denom = _online_replay(q, kd, vd, kb, vb, Table, row, h, first, end, length, m, n, QLEN,
                                                      WINDOW, BM, BN, LAYOUT, SCALE, KH)
@@ -612,20 +624,28 @@ def _ring_plan(groups, splits, window, tiles):
     """(K/V stages, fixed softmax reference) of the speculative-decode ring.
 
     A fixed reference drops the running maximum and its accumulator rescaling
-    from every tile, at the price of a reference tile per partition: it needs
-    partitions of eight or more tiles. Deeper staging hides copy latency once
-    partitions outnumber the wave slots; it costs LDS, hence residency, below
-    that.
+    from every tile, at the price of a reference tile per partition. Global
+    partitions take it from eight tiles; a windowed ring takes it when it runs
+    unsplit, which the plan reserves for dense batches. Deeper staging hides
+    copy latency once partitions outnumber the wave slots; it costs LDS, hence
+    residency, below that, and it is only used with the fixed reference.
     """
+    # TLX_PAGED_DECODE_FIXED_REFERENCE=0 keeps online softmax in every ring,
+    # for numerical comparison and tuning; partitioning does not change.
+    if os.environ.get("TLX_PAGED_DECODE_FIXED_REFERENCE", "1") == "0":
+        return 3, False
     if window:
         if splits == 1 and groups >= 512:
             return (4 if groups >= 1024 else 5), True
         return 3, False
-    return (4 if groups >= 512 else 3), tiles >= 8 * splits
+    fixed = tiles >= 8 * splits
+    return (4 if groups >= 512 and fixed else 3), fixed
 
 
 @lru_cache(maxsize=256)
 def _runtime_caps(batch, qlen, capacity, window, heads, reserved):
+    # Windows take no runtime caps, so the packed window rule in
+    # _select_config cannot make these alternatives diverge from the plan.
     if qlen == 1 or window or reserved <= 1 or capacity < 32768:
         return ()
     bounds = sorted({448, 960, 2176, 4096, 8192, 16384, 32768, 65535, 98303, 524288 // (batch * heads)})
@@ -793,16 +813,23 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     # The fixed-reference prologue peels one tile, or two under a window.
     ring_min = max(4, (depth + 1 if window else depth) if fixed else depth - 1)
     ring = packed and query_length > 1 and cap_tiles >= ring_min * splits
+    if not ring:
+        # Ring parameters are dead without a ring; do not specialize on them.
+        depth, ring_min, fixed = 3, 4, False
+    # Split rings need room for live operands: a five-wave target spills with
+    # the current compiler. A deep ring's LDS already caps the resident CTAs
+    # (320 KB per compute unit), so its register target follows that cap.
+    if query_length > 1 and packed:
+        waves = min(4 if ring and splits > 1 else 5, 320 // (16 * depth + 2)) if ring else 5
+    else:
+        waves = 0
     deep = (packed and query_length == 1 and batch * kv_heads <= 16 and window == 0 and splits > 1
             and table_width > 7 * splits and batch * kv_heads * splits <= 1024)
-    # Split rings need room for live operands: a five-wave target spills with
-    # the current compiler. Retain that target for unsplit/fallback schedules.
     _partition[grid](query, key_cache, value_cache, block_tables, context_lens, partial, stats,
                      out, query_length, block_tables.shape[1], splits, 64,
                      max(16, triton.next_power_of_2(query_length * 8)), window, key_cache.ndim == 5, layout, sm_scale,
                      key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep, depth,
-                     ring_min, fixed and ring, num_warps=warps,
-                     waves_per_eu=(4 if ring and splits > 1 else 5) if query_length > 1 and packed else 0)
+                     ring_min, fixed, num_warps=warps, waves_per_eu=waves)
     if splits > 1:
         reduce_columns = 32 if query_length == 1 and splits <= 128 else 64
         _reduce[(triton.cdiv(query_length * 8, reduce_rows), batch * kv_heads,

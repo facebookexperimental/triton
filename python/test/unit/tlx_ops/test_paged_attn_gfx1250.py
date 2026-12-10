@@ -176,7 +176,7 @@ def test_split_numerics(query_length, packed, context_length, case):
 
 @pytest.mark.parametrize("query_length", [7, 8])
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize("case", ["peaky", "negative", "offset", "late_spike"])
+@pytest.mark.parametrize("case", ["peaky", "negative", "offset", "late_spike", "late_large"])
 def test_dense_ring_numerics(query_length, window, case):
     # Enough sequence/head groups for unsplit and deeper fixed-reference rings,
     # with lengths on both sides of every ring and tile threshold.
@@ -193,15 +193,76 @@ def test_dense_ring_numerics(query_length, window, case):
         q.fill_(16)
         k.add_(32)
     else:
-        # The reference tile sees ordinary logits; a later visible key
-        # overflows every fixed weight and forces the online replay.
+        # The reference tile sees ordinary logits. A later visible key at 48
+        # overflows every fixed weight and forces the online replay; at 4 it
+        # dominates the fixed accumulation (2^46 against 2^0) without one.
         q.fill_(1)
         k.zero_()
         for batch, length in enumerate(lengths):
             position = max(0, length - query_length - 300)
-            k[table[batch, position // 64], :, position % 64] = 48
+            k[table[batch, position // 64], :, position % 64] = 48 if case == "late_spike" else 4
     expected = reference(*inputs, query_length, window)
     actual = paged_attention_decode(*_cache(inputs, True), query_length=query_length, sliding_window=window)
+    assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("query_length", [7, 8])
+@pytest.mark.parametrize("plan", ["dense", "dense_window", "split"])
+@pytest.mark.parametrize("key", [-3e9, 1e12])
+def test_ring_reference_magnitude(query_length, plan, key):
+    # Equal finite logits whose stored reference rounds by more than exp2's
+    # FP32 range: fixed tiles would weight every key of the row by zero.
+    lengths, kv_heads = ([4099] * 64, 2) if plan == "split" else ([4099, 3000, 2113, 2112, 449, 448] * 6, 16)
+    window = 2048 if plan == "dense_window" else 0
+    inputs = make_inputs(lengths, query_length, kv_heads=kv_heads)
+    q, k, v, lens, table = inputs
+    q.fill_(1)
+    k.fill_(key)
+    expected = reference(*inputs, query_length, window)
+    actual = paged_attention_decode(*_cache(inputs, True), query_length=query_length, sliding_window=window)
+    assert_close(actual, expected)
+
+
+def test_fixed_reference_switch(monkeypatch):
+    from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode
+
+    original = decode._partition
+    fixed = []
+
+    class RecordLaunch:
+
+        def __getitem__(self, grid):
+
+            def launch(*args, **kwargs):
+                fixed.append(args[-1])
+                return original[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(decode, "_partition", RecordLaunch())
+    inputs = make_inputs([4099] * 64, 8)
+    expected = reference(*inputs, 8)
+    for setting in ("1", "0"):
+        monkeypatch.setenv("TLX_PAGED_DECODE_FIXED_REFERENCE", setting)
+        assert_close(paged_attention_decode(*_cache(inputs, True), query_length=8), expected)
+    assert fixed == [True, False]
+
+
+@pytest.mark.parametrize("query_length", [7, 8])
+@pytest.mark.parametrize("value", [4, 48])
+def test_split_ring_numerics(query_length, value):
+    # Eight fixed-reference split partitions per group; one partition holds a
+    # key that dominates (4) or overflows (48) its fixed weights, and its stats
+    # merge with the fixed centers of the other partitions.
+    inputs = make_inputs([4099] * 64, query_length)
+    q, k, v, lens, table = inputs
+    q.fill_(1)
+    k.zero_()
+    for batch in range(64):
+        position = 64 * 20 + 7 * batch % 64 + 1500
+        k[table[batch, position // 64], :, position % 64] = value
+    expected = reference(*inputs, query_length)
+    actual = paged_attention_decode(*_cache(inputs, True), query_length=query_length)
     assert_close(actual, expected)
 
 
