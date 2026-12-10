@@ -263,6 +263,25 @@ Value getResourceDescriptor(LLVM::AMD::BufferEmitter &bufferEmitter, Value base,
                                                 /*numRecords=*/Value());
 }
 
+// A contiguity hint says that each group of `hint` consecutive registers
+// addresses contiguous elements. A kernel that chooses its register layout
+// (a linear layout, e.g. over swizzled physical offsets) can guarantee that
+// for registers that are not neighbours in the tensor. A blocked layout is the
+// compiler's choice, and the hint describes the tensor, not that layout: there
+// consecutive registers hold contiguous elements only up to the layout's
+// contiguity along its fastest dimension, so use the hint only that far.
+static unsigned applyContiguityHint(unsigned vec, unsigned hint,
+                                    Type tensorType) {
+  auto tensorTy = cast<RankedTensorType>(tensorType);
+  if (isa<triton::gpu::BlockedEncodingAttr>(tensorTy.getEncoding())) {
+    auto order = triton::gpu::getOrder(tensorTy);
+    auto contigPerThread = triton::gpu::getContigPerThread(tensorTy);
+    assert(!order.empty() && order.front() < contigPerThread.size());
+    hint = std::min(hint, contigPerThread[order.front()]);
+  }
+  return std::max(vec, hint);
+}
+
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const AMD::TargetInfo &targetInfo,
                                    ModuleAxisInfoAnalysis &axisAnalysisPass)
@@ -875,7 +894,7 @@ struct BufferLoadOpConversion
     unsigned numElems = getTotalElemsPerThread(ptrType);
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
     // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    vec = applyContiguityHint(vec, op.getContiguity(), ptrType);
 
     // Get the offset
     SmallVector<Value> offsetElems =
@@ -1024,7 +1043,7 @@ struct BufferLoadToLocalOpConversion
     auto dstEnc = dstTy.getEncoding();
 
     // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    vec = applyContiguityHint(vec, op.getContiguity(), ptrType);
 
     if (failed(checkCanLoadDirectToLDS(op, ptrType, dstEnc,
                                        dstTy.getAllocShape(), vec, vecInfo)))
@@ -1233,7 +1252,7 @@ struct AsyncCopyGlobalToLocalOpConversion
                                         op.getOther().getType());
 
     // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    vec = applyContiguityHint(vec, op.getContiguity(), srcTy);
 
     if (failed(checkCanLoadDirectToLDS(op, srcTy, dstEnc, dstTy.getAllocShape(),
                                        vec, vecInfo)))
@@ -1442,7 +1461,7 @@ struct AsyncCopyLocalToGlobalOpConversion
                                          op.getDst().getType());
 
     // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    vec = applyContiguityHint(vec, op.getContiguity(), op.getDst().getType());
 
     // For padded encodings restrict vec by the min interval
     auto srcEnc = srcTy.getEncoding();
