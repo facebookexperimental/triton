@@ -101,7 +101,7 @@ def _tdm_tile_kernel(
         block_shape=[BLOCK_N, BLOCK_K],
     )
 
-    NUM_BUFFERS_: tl.constexpr = 1
+    NUM_BUFFERS_: tl.constexpr = 2
     x_buf = tlx.local_alloc((BLOCK_M, BLOCK_K), tl.bfloat16, NUM_BUFFERS_)
     w_buf = tlx.local_alloc((BLOCK_N, BLOCK_K), tl.float32, NUM_BUFFERS_)
 
@@ -109,17 +109,27 @@ def _tdm_tile_kernel(
 
     K_ITERS = K_PER_SPLIT // BLOCK_K
 
+    # Prologue: kick off the first tile.
+    # clamp_bounds=True so out-of-bounds M-tail rows read the last valid row
+    # instead of faulting; they are zeroed in registers after local_load.
+    tlx.async_amd_descriptor_load(x_desc, tlx.local_view(x_buf, 0), [off_m, k_base], clamp_bounds=True)
+    tlx.async_amd_descriptor_load(w_desc, tlx.local_view(w_buf, 0), [off_n, k_base], clamp_bounds=False)
+
     acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for kk in tl.range(0, K_ITERS):
-        k_off = k_base + kk * BLOCK_K
-        tlx.async_amd_descriptor_load(x_desc, tlx.local_view(x_buf, 0), [off_m, k_off], clamp_bounds=True)
-        tlx.async_amd_descriptor_load(w_desc, tlx.local_view(w_buf, 0), [off_n, k_off], clamp_bounds=False)
 
-        tlx.async_amd_descriptor_wait(0)
+    for kk in tl.range(0, K_ITERS - 1):
+        next_kk = kk + 1
+        next_slot = next_kk % NUM_BUFFERS_
+        k_off = k_base + next_kk * BLOCK_K
+        tlx.async_amd_descriptor_load(x_desc, tlx.local_view(x_buf, next_slot), [off_m, k_off], clamp_bounds=True)
+        tlx.async_amd_descriptor_load(w_desc, tlx.local_view(w_buf, next_slot), [off_n, k_off], clamp_bounds=False)
 
-        a = tlx.local_load(tlx.local_view(x_buf, 0))
+        tlx.async_amd_descriptor_wait(2)
+
+        cur_slot = kk % NUM_BUFFERS_
+        a = tlx.local_load(tlx.local_view(x_buf, cur_slot))
         a = tl.where(m_mask[:, None], a, 0.0)
-        w = tlx.local_load(tlx.local_view(w_buf, 0))
+        w = tlx.local_load(tlx.local_view(w_buf, cur_slot))
 
         hi = w.to(tl.bfloat16)
         rest = w - hi.to(tl.float32)
@@ -128,6 +138,21 @@ def _tdm_tile_kernel(
         acc = tl.dot(a, tl.trans(hi), acc)
         acc = tl.dot(a, tl.trans(mid), acc)
         acc = tl.dot(a, tl.trans(lo), acc)
+
+    # Epilogue: drain and consume last tile.
+    tlx.async_amd_descriptor_wait(0)
+    last_slot = (K_ITERS - 1) % NUM_BUFFERS_
+    a = tlx.local_load(tlx.local_view(x_buf, last_slot))
+    a = tl.where(m_mask[:, None], a, 0.0)
+    w = tlx.local_load(tlx.local_view(w_buf, last_slot))
+
+    hi = w.to(tl.bfloat16)
+    rest = w - hi.to(tl.float32)
+    mid = rest.to(tl.bfloat16)
+    lo = (rest - mid.to(tl.float32)).to(tl.bfloat16)
+    acc = tl.dot(a, tl.trans(hi), acc)
+    acc = tl.dot(a, tl.trans(mid), acc)
+    acc = tl.dot(a, tl.trans(lo), acc)
 
     # Masked pointer store: avoids writing past T into adjacent split partitions.
     offs_m = off_m + tl.arange(0, BLOCK_M)
