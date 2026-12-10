@@ -15,7 +15,7 @@ They return a new `MemDescType` pointing to the same underlying memory.
 | `ttg.memdesc_trans` | Transpose (permute dimensions) | SMEM | — |
 | `ttg.memdesc_reshape` | Reshape (contiguous only) | SMEM | — |
 | `ttg.memdesc_reinterpret` | Reinterpret shape + element type (bitcast) | SMEM | — |
-| `ttng.tmem_subslice` | Subslice along inner (column) dim only | TMEM | SM100 |
+| `ttng.tmem_subslice` | Subslice along either physical-layout dim; `dim=0` slices rows | TMEM | SM100 |
 
 ## Cluster Buffer Mapping
 
