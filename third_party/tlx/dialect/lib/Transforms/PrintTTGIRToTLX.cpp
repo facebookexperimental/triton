@@ -1540,8 +1540,11 @@ void printWarpPipelineStage(
   }
 }
 
-// Print scf.while as a Python loop while preserving both SCF regions:
-// the before region computes the condition and the after region is the body.
+// Print scf.while in a form the Triton frontend accepts, which has no `break`:
+// the before region is evaluated once ahead of the loop and again at the end of
+// every iteration, and the loop tests the condition it computes. The values
+// scf.condition forwards are rebound by each evaluation, so they hold the exit
+// values once the loop ends.
 void printWhileOp(Operation *op, llvm::raw_ostream &os,
                   const llvm::StringMap<StringRef> &opNameMap,
                   const DenseMap<Operation *, LocalAllocInfo> &allocInfoMap,
@@ -1560,30 +1563,14 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
        << getValueName(init, argSubstitutionMap) << "\n";
   }
 
-  for (unsigned i = 0; i < indent; ++i)
-    os << "  ";
-  os << "while True:\n";
-
-  // The before region executes at the start of every iteration. Its terminator
-  // is rendered below as the loop exit rather than as a generic operation.
+  // The terminator is rendered as the loop test rather than as an operation.
   skippedOps.insert(conditionOp);
   printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
-              indent + 1, argSubstitutionMap);
-
-  for (unsigned i = 0; i < indent + 1; ++i)
+              indent, argSubstitutionMap);
+  for (unsigned i = 0; i < indent; ++i)
     os << "  ";
-  os << "if not "
-     << getValueName(conditionOp.getCondition(), argSubstitutionMap) << ":\n";
-  for (auto [result, forwarded] :
-       llvm::zip(op->getResults(), conditionOp.getArgs())) {
-    for (unsigned i = 0; i < indent + 2; ++i)
-      os << "  ";
-    os << getValueName(result, argSubstitutionMap) << " = "
-       << getValueName(forwarded, argSubstitutionMap) << "\n";
-  }
-  for (unsigned i = 0; i < indent + 2; ++i)
-    os << "  ";
-  os << "break\n";
+  os << "while " << getValueName(conditionOp.getCondition(), argSubstitutionMap)
+     << ":\n";
 
   // scf.condition forwards values into the after-region arguments. Substitute
   // them while printing the body instead of emitting misleading no-op
@@ -1599,6 +1586,16 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
   SmallVector<Value> yieldTargets(before.getArguments());
   printRegion(whileOp.getAfter(), os, opNameMap, allocInfoMap, skippedOps,
               indent + 1, &whileSubstitutions, yieldTargets);
+  printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
+              indent + 1, argSubstitutionMap);
+
+  for (auto [result, forwarded] :
+       llvm::zip(op->getResults(), conditionOp.getArgs())) {
+    for (unsigned i = 0; i < indent; ++i)
+      os << "  ";
+    os << getValueName(result, argSubstitutionMap) << " = "
+       << getValueName(forwarded, argSubstitutionMap) << "\n";
+  }
 }
 
 // Helper to check if a region has meaningful operations (not just skipped ops)
@@ -3190,6 +3187,15 @@ void printSimplifiedOp(
     }
   }
 
+  // tl.atomic_* default to sem="acq_rel", scope="gpu"; anything else has to be
+  // passed or the recompiled atomic is silently stronger or wider.
+  auto printAtomicOrdering = [&](tt::MemSemantic sem, tt::MemSyncScope scope) {
+    if (sem != tt::MemSemantic::ACQUIRE_RELEASE)
+      os << ", sem=\"" << tt::stringifyMemSemantic(sem) << "\"";
+    if (scope != tt::MemSyncScope::GPU)
+      os << ", scope=\"" << tt::stringifyMemSyncScope(scope) << "\"";
+  };
+
   // tt.atomic_rmw selects its operation with an enum attribute; each maps to a
   // distinct tl.atomic_* builtin. The switch is exhaustive on purpose: a new
   // RMWOp then fails the build rather than silently losing which atomic it was.
@@ -3226,12 +3232,27 @@ void printSimplifiedOp(
         os << getValueName(op->getResult(0), argSubstitutionMap) << " = ";
       os << fn << "(" << getValueName(op->getOperand(0), argSubstitutionMap)
          << ", " << getValueName(op->getOperand(1), argSubstitutionMap);
-      if (op->getNumOperands() > 2)
+      // An all-true mask is left implicit: the frontend rebuilds the same one,
+      // and on a scalar atomic it would print as a Python bool, which
+      // tl.atomic_* rejects.
+      if (op->getNumOperands() > 2 && !matchPattern(op->getOperand(2), m_One()))
         os << ", mask=" << getValueName(op->getOperand(2), argSubstitutionMap);
+      printAtomicOrdering(rmw.getSem(), rmw.getScope());
       os << ")";
       printLocComment(op, os);
       return;
     }
+  }
+
+  if (auto cas = dyn_cast<tt::AtomicCASOp>(op)) {
+    os << getValueName(cas.getResult(), argSubstitutionMap)
+       << " = tl.atomic_cas(" << getValueName(cas.getPtr(), argSubstitutionMap)
+       << ", " << getValueName(cas.getCmp(), argSubstitutionMap) << ", "
+       << getValueName(cas.getVal(), argSubstitutionMap);
+    printAtomicOrdering(cas.getSem(), cas.getScope());
+    os << ")";
+    printLocComment(op, os);
+    return;
   }
 
   // tt.scan carries its combiner in a region. An add combiner is a cumulative

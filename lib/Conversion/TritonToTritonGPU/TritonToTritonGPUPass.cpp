@@ -79,7 +79,9 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
       return failure();
     SmallVector<Value> operands(adaptor.getOperands());
     unifyOperandEncodingsForSameEncoding(op, retTypes, operands, rewriter);
-    rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
+    rewriter.replaceOpWithNewOp<Op>(
+        op, retTypes, operands, op.getProperties(),
+        op->getDiscardableAttrDictionary().getValue());
 
     return success();
   }

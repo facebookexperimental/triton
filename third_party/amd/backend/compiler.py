@@ -370,6 +370,11 @@ def get_llvm_flags(options):
     per-function LLVM attributes (see make_llir) whenever LLVM offers one.
     """
     flags = []
+    # InstCombine folds an extractelement/insertelement chain into a single
+    # shufflevector only if SimplifyDemandedVectorElts can walk the whole
+    # chain, and its depth limit defaults to 10. 32 covers the chain without
+    # deepening the recursion further than needed.
+    flags.append("instcombine-simplify-vector-elts-depth=32")
     # LLVM has no per-function attribute for the AMDGPU register pressure
     # trackers yet.
     if options.arch in ["gfx942", "gfx950"]:

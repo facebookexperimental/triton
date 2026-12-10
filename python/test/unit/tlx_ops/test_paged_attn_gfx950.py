@@ -444,7 +444,8 @@ def test_fp8_two_kv_head_decode(num_seqs, window):
     query, key_cache, value_cache, context_lens, block_tables = inputs
     kwargs = dict(sliding_window=window, max_context_len=32768, kv_layout="NHD")
     config = pa.get_pa_decode_config(query, key_cache, value_cache, block_tables, **kwargs)
-    assert config.direct_kv and config.block_n == (256 if num_seqs >= (8 if window == 0 else 16) else 128)
+    expected_block_n = 128 if (window and num_seqs >= 48) else (256 if num_seqs >= (8 if window == 0 else 16) else 128)
+    assert config.direct_kv and config.block_n == expected_block_n
     workspace = paged_attention_decode_workspace(query, key_cache, value_cache, block_tables, **kwargs)
     out = paged_attention_decode(*inputs, workspace=workspace, **kwargs, **descales)
     expected = pa.ref_decode(query, key_cache, value_cache, context_lens, block_tables, 64**-0.5, 16, 2, 1, window,
@@ -454,7 +455,8 @@ def test_fp8_two_kv_head_decode(num_seqs, window):
 
 def test_fp8_two_kv_head_plans():
     """Plans for FP8 single-token page-major decode with 2 KV heads under a 32K bound (tuned on MI350X): direct loads
-    on window layers, and a 256-key tile at ~512 programs on full layers from 16 programs; BF16 keeps its plans."""
+    on window layers (one split per 256-key span from 32 to 192 programs for windows of up to 33 spans, 128-key tiles
+    from 96), and a 256-key tile at ~512 programs on full layers from 16 programs; BF16 keeps its plans."""
     fp8 = torch.float8_e4m3fn
     expected = {  # (dtype, window, num_seqs) -> (direct_kv, block_n, kv_stages, num_splits)
         (fp8, 0, 4): (True, 64, 3, 64),
@@ -465,8 +467,14 @@ def test_fp8_two_kv_head_plans():
         (fp8, 2047, 1): (True, 128, 2, 17),
         (fp8, 2047, 8): (True, 128, 2, 17),
         (fp8, 2047, 16): (True, 256, 1, 9),
-        (fp8, 2047, 32): (True, 256, 1, 8),
-        (fp8, 2047, 64): (True, 256, 1, 4),
+        (fp8, 2047, 32): (True, 256, 1, 9),
+        (fp8, 2047, 48): (True, 128, 1, 9),
+        (fp8, 2047, 64): (True, 128, 1, 9),
+        (fp8, 2047, 96): (True, 128, 1, 9),
+        (fp8, 2047, 128): (True, 256, 1, 2),
+        (fp8, 4095, 32): (True, 256, 1, 17),
+        (fp8, 8191, 64): (True, 128, 1, 33),
+        (fp8, 16383, 32): (True, 256, 1, 8),
         (torch.bfloat16, 0, 16): (True, 64, 3, 16),
         (torch.bfloat16, 2047, 16): (False, 128, 1, 8),
     }

@@ -27,22 +27,21 @@ tt.func @tma_gather_simple(%arg0: !tt.tensordesc<1x128xbf16, #shared1>, %arg1: !
   // CHECK: [[WIDX:%.*]] = lshr i32 [[TIDX]], 5
   // CHECK: [[WARP_ID:%.*]] = tail call i32 @llvm.nvvm.shfl.sync.idx.i32(i32 -1, i32 [[WIDX]],
 
-  // CHECK: [[BAR:%.*]] = extractvalue {{.*}} %1, 0
-  // CHECK: [[BASE_PTR:%.*]] = extractvalue {{.*}} %4, 0
-
   // CHECK: [[ELECT:%.*]] = tail call { i32, i1 } @llvm.nvvm.elect.sync
   // CHECK: [[ELECT_PRED:%.*]] = extractvalue { i32, i1 } [[ELECT]], 1
   // CHECK: [[PRED:%.*]] = and i1 %5, [[ELECT_PRED]]
+  // CHECK: br i1 [[PRED]],
 
-  // CHECK: [[IDX0:%.*]] = extractvalue {{.*}} %2, 0
-  // CHECK: [[IDX1:%.*]] = extractvalue {{.*}} %2, 1
-  // CHECK: [[IDX2:%.*]] = extractvalue {{.*}} %2, 2
-  // CHECK: [[IDX3:%.*]] = extractvalue {{.*}} %2, 3
-
-  // CHECK: [[IDX4:%.*]] = extractvalue {{.*}} %2, 4
-  // CHECK: [[IDX5:%.*]] = extractvalue {{.*}} %2, 5
-  // CHECK: [[IDX6:%.*]] = extractvalue {{.*}} %2, 6
-  // CHECK: [[IDX7:%.*]] = extractvalue {{.*}} %2, 7
+  // CHECK-DAG: [[BAR:%.*]] = extractvalue {{.*}} %1, 0
+  // CHECK-DAG: [[BASE_PTR:%.*]] = extractvalue {{.*}} %4, 0
+  // CHECK-DAG: [[IDX0:%.*]] = extractvalue {{.*}} %2, 0
+  // CHECK-DAG: [[IDX1:%.*]] = extractvalue {{.*}} %2, 1
+  // CHECK-DAG: [[IDX2:%.*]] = extractvalue {{.*}} %2, 2
+  // CHECK-DAG: [[IDX3:%.*]] = extractvalue {{.*}} %2, 3
+  // CHECK-DAG: [[IDX4:%.*]] = extractvalue {{.*}} %2, 4
+  // CHECK-DAG: [[IDX5:%.*]] = extractvalue {{.*}} %2, 5
+  // CHECK-DAG: [[IDX6:%.*]] = extractvalue {{.*}} %2, 6
+  // CHECK-DAG: [[IDX7:%.*]] = extractvalue {{.*}} %2, 7
 
   // There are 32x128 = 4096 elements. Each gather4 will read 4*128/2 = 256
   // elements into smem. We need to issue 16 gather4 messages. Each warp will
@@ -68,29 +67,29 @@ tt.func @tma_gather_simple(%arg0: !tt.tensordesc<1x128xbf16, #shared1>, %arg1: !
   // segments land in the middle of a swizzle tile, where the 0th logical column
   // element may not be at the start of the tile.
 
-  // CHECK: [[WARP_STRIDE_TMP:%.*]] = shl i32 [[WARP_ID]], 8
-  // CHECK: [[WARP_STRIDE:%.*]] = and i32 [[WARP_STRIDE_TMP]], 768
+  // CHECK-DAG: [[WARP_STRIDE_TMP:%.*]] = shl i32 [[WARP_ID]], 8
+  // CHECK-DAG: [[WARP_STRIDE:%.*]] = and i32 [[WARP_STRIDE_TMP]], 768
 
-  // CHECK: [[OFFSET0:%.*]] = zext nneg i32 [[WARP_STRIDE]] to i64
-  // CHECK: [[BASEPTR0:%.*]] = getelementptr [2 x i8], ptr addrspace(3) [[BASE_PTR]], i64 [[OFFSET0]]
-  // CHECK: "@$0 cp.async.bulk.tensor.2d.tile::gather4.shared::cta.global.mbarrier::complete_tx::bytes [$1], [$2, {$3, $4, $5, $6, $7}], [$8];", "b,r,l,r,r,r,r,r,r"
-  // CHECK-SAME: (i1 [[PRED]], ptr addrspace(3) [[BASEPTR0]], ptr nonnull %0, i32 [[Y0]], i32 [[IDX0]], i32 [[IDX1]], i32 [[IDX2]], i32 [[IDX3]], ptr addrspace(3) [[BAR]])
+  // CHECK-DAG: [[OFFSET0:%.*]] = zext nneg i32 [[WARP_STRIDE]] to i64
+  // CHECK-DAG: [[BASEPTR0:%.*]] = getelementptr [2 x i8], ptr addrspace(3) [[BASE_PTR]], i64 [[OFFSET0]]
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
+  // CHECK-SAME: (ptr addrspace(3) [[BASEPTR0]], ptr addrspace(3) [[BAR]], ptr nonnull %0, i32 [[Y0]], i32 [[IDX0]], i32 [[IDX1]], i32 [[IDX2]], i32 [[IDX3]],
 
   // CHECK: [[BASEPTR1:%.*]] = getelementptr i8, ptr addrspace(3) [[BASEPTR0]], i64 4096
   // CHECK: [[Y1:%.*]] = add i32 [[Y0]], 64
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4
-  // CHECK-SAME: (i1 [[PRED]], ptr addrspace(3) [[BASEPTR1]], ptr nonnull %0, i32 [[Y1]], i32 [[IDX0]], i32 [[IDX1]], i32 [[IDX2]], i32 [[IDX3]], ptr addrspace(3) [[BAR]])
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
+  // CHECK-SAME: (ptr addrspace(3) [[BASEPTR1]], ptr addrspace(3) [[BAR]], ptr nonnull %0, i32 [[Y1]], i32 [[IDX0]], i32 [[IDX1]], i32 [[IDX2]], i32 [[IDX3]],
 
   // CHECK: [[BASEPTR2:%.*]] = getelementptr i8, ptr addrspace(3) [[BASEPTR0]], i64 2048
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4
-  // CHECK-SAME: (i1 [[PRED]], ptr addrspace(3) [[BASEPTR2]], ptr nonnull %0, i32 [[Y0]], i32 [[IDX4]], i32 [[IDX5]], i32 [[IDX6]], i32 [[IDX7]], ptr addrspace(3) [[BAR]])
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
+  // CHECK-SAME: (ptr addrspace(3) [[BASEPTR2]], ptr addrspace(3) [[BAR]], ptr nonnull %0, i32 [[Y0]], i32 [[IDX4]], i32 [[IDX5]], i32 [[IDX6]], i32 [[IDX7]],
 
   // CHECK: [[BASEPTR3:%.*]] = getelementptr i8, ptr addrspace(3) [[BASEPTR0]], i64 6144
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4
-  // CHECK-SAME: (i1 [[PRED]], ptr addrspace(3) [[BASEPTR3]], ptr nonnull %0, i32 [[Y1]], i32 [[IDX4]], i32 [[IDX5]], i32 [[IDX6]], i32 [[IDX7]], ptr addrspace(3) [[BAR]])
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
+  // CHECK-SAME: (ptr addrspace(3) [[BASEPTR3]], ptr addrspace(3) [[BAR]], ptr nonnull %0, i32 [[Y1]], i32 [[IDX4]], i32 [[IDX5]], i32 [[IDX6]], i32 [[IDX7]],
   ttng.async_tma_gather %arg0[%arg2, %arg3] %arg4, %arg1, %arg5 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, i1
 
-  // CHECK-NEXT: ret void
+  // CHECK: ret void
   tt.return
 }
 
@@ -121,7 +120,7 @@ tt.func @tma_gather_8_consecutive_indices(%arg0: !tt.tensordesc<1x128xbf16, #sha
   // CHECK: cp.async.bulk.tensor
   ttng.async_tma_gather %arg0[%arg2, %arg3] %arg4, %arg1, %arg5 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked1}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, i1
 
-  // CHECK-NEXT: ret void
+  // CHECK: ret void
   tt.return
 }
 
@@ -133,7 +132,7 @@ tt.func @tma_gather_redundant_indices(%arg0: !tt.tensordesc<1x128xbf16, #shared1
 
   // CHECK-COUNT-4: cp.async.bulk.tensor
   ttng.async_tma_gather %arg0[%arg2, %arg3] %arg4, %arg1, %arg5 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #linear>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, i1
-  // CHECK-NEXT: ret void
+  // CHECK: ret void
   tt.return
 }
 
@@ -147,10 +146,11 @@ tt.func @tma_gather_redundant_warps(%arg0: !tt.tensordesc<1x128xbf16, #shared1>,
   // CHECK: [[ELECT_PRED:%.*]] = extractvalue { i32, i1 } [[ELECT]], 1
   // CHECK: [[PRED:%.*]] = and i1 [[ELECT_PRED]], [[PRED_TMP]]
 
-  // CHECK-COUNT-8: cp.async.bulk.tensor{{.*}}(i1 [[PRED]],
+  // CHECK: br i1 [[PRED]],
+  // CHECK-COUNT-8: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
   ttng.async_tma_gather %arg0[%arg2, %arg3] %arg4, %arg1, %arg5 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked2}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, i1
 
-  // CHECK-NEXT: ret void
+  // CHECK: ret void
   tt.return
 }
 
@@ -159,18 +159,18 @@ tt.func @tma_scatter(%arg0: !tt.tensordesc<1x128xbf16, #shared1>, %arg1: tensor<
   // The lowering for `async_tma_scatter` shares practically all of its logic
   // with `async_tma_gather`, so we don't need to re-test the indexing logic.
 
-  // CHECK: [[BASE_PTR:%.*]] = extractvalue {{.*}} %3, 0
   // CHECK: [[ELECT:%.*]] = tail call { i32, i1 } @llvm.nvvm.elect.sync
   // CHECK: [[PRED:%.*]] = extractvalue { i32, i1 } [[ELECT]], 1
+  // CHECK: br i1 [[PRED]],
+  // CHECK: [[BASE_PTR:%.*]] = extractvalue {{.*}} %3, 0
 
   // CHECK: [[PTR:%.*]] = getelementptr {{.*}} [[BASE_PTR]]
-  // CHECK-NEXT: "@$0 cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta.bulk_group [$1, {$2, $3, $4, $5, $6}], [$7];"
-  // CHECK-SAME: (i1 [[PRED]], ptr nonnull %0, i32 %2, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, ptr addrspace(3) [[PTR]])
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.scatter4.2d(ptr addrspace(3) [[PTR]], ptr nonnull %0, i32 %2, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i64 0, i1 false)
   ttng.async_tma_scatter %arg0[%arg1, %arg2] %arg3 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
 
   // CHECK: nvvm.cp.async.bulk.commit.group()
 
-  // CHECK-NEXT: ret void
+  // CHECK: ret void
   tt.return
 }
 
@@ -196,8 +196,8 @@ tt.func @tma_multicast(%desc: !tt.tensordesc<64x64xf16, #shared1>,
 tt.func @tma_gather_scatter_column_subslice(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %indices: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y: i32, %parent: !ttg.memdesc<32x256xbf16, #shared1, #smem, mutable>, %barrier: !ttg.memdesc<1xi64, #shared, #smem, mutable>, %pred: i1) {
   // CHECK: add i32 {{.*}}, 4096
   // CHECK: getelementptr
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4.shared::cta.global
-  // CHECK: cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d
+  // CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.scatter4.2d
   %view = ttg.memdesc_subslice %parent [0, 128] : !ttg.memdesc<32x256xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>
   ttng.async_tma_gather %desc[%indices, %y] %view, %barrier, %pred : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>, i1
   ttng.async_tma_scatter %desc[%indices, %y] %view : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>
@@ -257,8 +257,8 @@ tt.func @tma_cache_normal(%desc: !tma_cache_desc, %dst: !tma_cache_dst, %bar: !t
 
 // CHECK-LABEL: @tma_cache_gather
 // CHECK: [[POLICY:%.*]] = {{.*}}call i64 asm "{{.*}}createpolicy.fractional.L2::evict_last.L2::evict_first.b64{{.*}}", "=l"()
-// CHECK: "@$0 cp.async.bulk.tensor.2d.tile::gather4.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [$1], [$2, {$3, $4, $5, $6, $7}], [$8], $9;", "b,r,l,r,r,r,r,r,r,l"
-// CHECK-SAME: i64 [[POLICY]])
+// CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.g2s.cta.tile.gather4.2d(
+// CHECK-SAME: i64 [[POLICY]], i1 true
 // CHECK: ret void
 tt.func @tma_cache_gather(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, %bar: !ttg.memdesc<1xi64, #shared, #smem, mutable>, %indices: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %coord: i32, %pred: i1) {
   ttng.async_tma_gather %desc[%indices, %coord] %dst, %bar, %pred {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, i1
@@ -267,8 +267,8 @@ tt.func @tma_cache_gather(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !tt
 
 // CHECK-LABEL: @tma_cache_scatter
 // CHECK: [[POLICY:%.*]] = {{.*}}call i64 asm "{{.*}}createpolicy.fractional.L2::evict_last.L2::evict_first.b64{{.*}}", "=l"()
-// CHECK: "@$0 cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta.bulk_group.L2::cache_hint [$1, {$2, $3, $4, $5, $6}], [$7], $8;", "b,l,r,r,r,r,r,r,l"
-// CHECK-SAME: i64 [[POLICY]])
+// CHECK: call void @llvm.nvvm.cp.async.bulk.tensor.s2g.tile.scatter4.2d(
+// CHECK-SAME: i64 [[POLICY]], i1 true)
 // CHECK: ret void
 tt.func @tma_cache_scatter(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, %indices: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %coord: i32) {
   ttng.async_tma_scatter %desc[%indices, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>

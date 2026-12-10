@@ -136,35 +136,12 @@ LogicalResult LoadOp::verify() {
                            CachePolicyOperation::Load);
 }
 
-// load(ptr, splat(1), ...)        -> load(ptr, ...)
-// load(ptr, splat(0), other, ...) -> other
-struct CanonicalizeMaskedLoadPattern : public OpRewritePattern<LoadOp> {
-  CanonicalizeMaskedLoadPattern(MLIRContext *context)
-      : OpRewritePattern<LoadOp>(context, 1) {}
-
-  LogicalResult matchAndRewrite(LoadOp loadOp,
-                                PatternRewriter &rewriter) const override {
-    auto mask = loadOp.getMask();
-    if (!mask)
-      return failure();
-
-    if (matchPattern(mask, m_One())) {
-      rewriter.replaceOpWithNewOp<LoadOp>(
-          loadOp, loadOp.getType(), loadOp.getPtr(), Value(), Value(),
-          loadOp.getCachePolicyAttr(), loadOp.getIsVolatile());
-      return success();
-    }
-    // Without "other", a false-masked load produces an undefined value.
-    if (!matchPattern(mask, m_Zero()) || !loadOp.getOther())
-      return failure();
-    rewriter.replaceOp(loadOp, loadOp.getOther());
-    return success();
-  }
-};
-
-void LoadOp::getCanonicalizationPatterns(RewritePatternSet &results,
-                                         MLIRContext *context) {
-  results.add<CanonicalizeMaskedLoadPattern>(context);
+LogicalResult LoadOp::canonicalize(LoadOp op, PatternRewriter &rewriter) {
+  // Without "other", a false-masked load produces an undefined value.
+  if (!op.getOther() || !op.getMask() || !matchPattern(op.getMask(), m_Zero()))
+    return failure();
+  rewriter.replaceOp(op, op.getOther());
+  return success();
 }
 
 //-- StoreOp --
@@ -191,25 +168,9 @@ LogicalResult StoreOp::verify() {
                            CachePolicyOperation::Store);
 }
 
-// store(ptr, value, splat(1), ...) -> store(ptr, value, ...)
-// store(ptr, value, splat(0), ...) -> [none]
-struct CanonicalizeMaskedStorePattern : public OpRewritePattern<StoreOp> {
-  CanonicalizeMaskedStorePattern(MLIRContext *context)
-      : OpRewritePattern<StoreOp>(context, 1) {}
-
-  LogicalResult matchAndRewrite(StoreOp storeOp,
-                                PatternRewriter &rewriter) const override {
-    if (succeeded(eraseIfPredicateIsFalse(storeOp, rewriter)))
-      return success();
-    auto mask = storeOp.getMask();
-    if (!mask || !matchPattern(mask, m_One()))
-      return failure();
-    rewriter.replaceOpWithNewOp<StoreOp>(
-        storeOp, storeOp.getPtr(), storeOp.getValue(), Value(),
-        storeOp.getCachePolicyAttr(), storeOp.getIgnoreCta());
-    return success();
-  }
-};
+LogicalResult StoreOp::canonicalize(StoreOp op, PatternRewriter &rewriter) {
+  return eraseIfPredicateIsFalse(op, rewriter);
+}
 
 Value AtomicRMWOp::getPredicateOperand() { return getMask(); }
 
@@ -294,11 +255,6 @@ LogicalResult AtomicPollOp::verify() {
     return emitOpError(
         "only supports integer elements with width {16, 32, 64}");
   return success();
-}
-
-void StoreOp::getCanonicalizationPatterns(RewritePatternSet &results,
-                                          MLIRContext *context) {
-  results.add<CanonicalizeMaskedStorePattern>(context);
 }
 
 //-- TransOp --
@@ -1344,25 +1300,23 @@ std::optional<unsigned> ReshapeOp::getExpandDimsAxis() {
 }
 
 void ReshapeOp::build(OpBuilder &builder, OperationState &state,
-                      ArrayRef<int64_t> shape, Value src, bool allowReorder) {
+                      ArrayRef<int64_t> shape, Value src) {
   auto srcTy = cast<RankedTensorType>(src.getType());
   auto srcEnc = srcTy.getEncoding();
   Attribute dstEnc;
   if (srcEnc) {
-    auto result =
-        cast<DialectInferLayoutInterface>(&srcEnc.getDialect())
-            ->inferReshapeOpEncoding(srcTy.getShape(), srcEnc, shape, dstEnc,
-                                     allowReorder, state.location);
+    auto result = cast<DialectInferLayoutInterface>(&srcEnc.getDialect())
+                      ->inferReshapeOpEncoding(srcTy.getShape(), srcEnc, shape,
+                                               dstEnc, state.location);
     assert(succeeded(result));
   }
   auto dstTy = RankedTensorType::get(shape, srcTy.getElementType(), dstEnc);
-  build(builder, state, dstTy, src, allowReorder);
+  build(builder, state, dstTy, src, false);
 }
 
 // The reshape verifier's layout rule; the reshape(reshape) fold asks it too.
 static LogicalResult verifyReshapeEncoding(RankedTensorType srcTy,
                                            RankedTensorType dstTy,
-                                           bool allowReorder,
                                            std::optional<Location> loc) {
   Attribute srcEnc = srcTy.getEncoding();
   Attribute dstEnc = dstTy.getEncoding();
@@ -1373,8 +1327,7 @@ static LogicalResult verifyReshapeEncoding(RankedTensorType srcTy,
   auto layoutInterface =
       cast<DialectInferLayoutInterface>(&srcEnc.getDialect());
   auto result = layoutInterface->inferReshapeOpEncoding(
-      srcTy.getShape(), srcEnc, dstTy.getShape(), inferredDstEnc, allowReorder,
-      loc);
+      srcTy.getShape(), srcEnc, dstTy.getShape(), inferredDstEnc, loc);
   if (failed(result))
     return failure();
   return layoutInterface->verifyLayoutsAreEqual(dstTy.getShape(),
@@ -1392,8 +1345,7 @@ LogicalResult ReshapeOp::canonicalize(ReshapeOp op, PatternRewriter &rewriter) {
 
   // reshape(expand_dims(x)) -> x
   if (auto expandDims = dyn_cast<ExpandDimsOp>(definingOp)) {
-    if (!op.getAllowReorder() &&
-        op.getType() == expandDims.getSrc().getType()) {
+    if (op.getType() == expandDims.getSrc().getType()) {
       rewriter.replaceOp(op, expandDims.getSrc());
       return success();
     }
@@ -1401,17 +1353,12 @@ LogicalResult ReshapeOp::canonicalize(ReshapeOp op, PatternRewriter &rewriter) {
 
   // reshape(reshape) -> reshape
   if (auto parentReshape = dyn_cast<ReshapeOp>(definingOp)) {
-    // Allow reorder if either reshape allowed it
-    const bool allowReorder =
-        (op.getAllowReorder() || parentReshape.getAllowReorder());
     // Keep both reshapes when the merged one would fail the verifier.
     if (failed(verifyReshapeEncoding(parentReshape.getSrc().getType(),
-                                     op.getType(), allowReorder,
-                                     /*loc=*/std::nullopt)))
+                                     op.getType(), /*loc=*/std::nullopt)))
       return failure();
-    rewriter.replaceOpWithNewOp<ReshapeOp>(op, op.getType(),
-                                           parentReshape.getSrc(), allowReorder,
-                                           op.getEfficientLayout());
+    rewriter.replaceOpWithNewOp<ReshapeOp>(
+        op, op.getType(), parentReshape.getSrc(), op.getEfficientLayout());
     return success();
   }
 
@@ -1425,7 +1372,7 @@ LogicalResult ReshapeOp::canonicalize(ReshapeOp op, PatternRewriter &rewriter) {
 }
 
 OpFoldResult ReshapeOp::fold(FoldAdaptor adaptor) {
-  if (getType() == getSrc().getType() && !getAllowReorder()) {
+  if (getType() == getSrc().getType()) {
     // no-op
     return getSrc();
   }
@@ -1462,9 +1409,9 @@ LogicalResult ReshapeOp::verify() {
 
   // Check that we can infer the dst encoding from the src encoding and that the
   // inferred dst encoding is the same as the given dst encoding. We pass the
-  // current dst encoding as a hint so that allowReorder reshapes are guaranteed
-  // to produce the current encoding iff it is valid.
-  return verifyReshapeEncoding(srcTy, dstTy, getAllowReorder(), getLoc());
+  // current dst encoding as a hint so that an NPOT reshape that moves
+  // elements between threads keeps its given destination.
+  return verifyReshapeEncoding(srcTy, dstTy, getLoc());
 }
 
 //-- FpToFpOp --

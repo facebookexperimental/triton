@@ -4,8 +4,8 @@
 // A mixed-radix load takes its power-of-two control's vector: the [96, 64] tile
 // at four warps and 384 at one warp both load v4, as [128, 64] and 512 do.
 // W4-LABEL: @copy_96x64
-// W4-COUNT-12: llvm.inline_asm {{.*}}ld.global.v4.b32
-// W4-NOT: llvm.load {{.*}} !llvm.ptr<1>
+// W4-COUNT-12: llvm.load {{.*}} -> vector<4xf32>
+// W4-NOT: llvm.inline_asm
 // W4: llvm.return
 tt.func @copy_96x64(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
   %r = tt.make_range {end = 6144 : i32, start = 0 : i32} : tensor<6144xi32>
@@ -22,8 +22,8 @@ tt.func @copy_96x64(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.p
 // -----
 
 // W4-LABEL: @copy_128x64
-// W4-COUNT-16: llvm.inline_asm {{.*}}ld.global.v4.b32
-// W4-NOT: llvm.load {{.*}} !llvm.ptr<1>
+// W4-COUNT-16: llvm.load {{.*}} -> vector<4xf32>
+// W4-NOT: llvm.inline_asm
 // W4: llvm.return
 tt.func @copy_128x64(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
   %r = tt.make_range {end = 8192 : i32, start = 0 : i32} : tensor<8192xi32>
@@ -40,13 +40,13 @@ tt.func @copy_128x64(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.
 // -----
 
 // W1-LABEL: @copy_384
-// W1-COUNT-3: llvm.inline_asm {{.*}}ld.global.v4.b32
-// W1-NOT: llvm.load {{.*}} !llvm.ptr<1>
+// W1-COUNT-3: llvm.load {{.*}} -> vector<4xf32>
+// W1-NOT: llvm.inline_asm
 // W1: llvm.return
 // A loaded value stores in its load's layout, through no shared memory.
 // W4-LABEL: @copy_384
 // W4-NOT: !llvm.ptr<3>
-// W4-COUNT-3: llvm.inline_asm {{.*}}"st.global.b32
+// W4-COUNT-3: llvm.store {{.*}} : f32, !llvm.ptr<1>
 // W4: llvm.return
 tt.func @copy_384(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
   %r = tt.make_range {end = 384 : i32, start = 0 : i32} : tensor<384xi32>
@@ -62,8 +62,8 @@ tt.func @copy_384(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.ptr
 // -----
 
 // W1-LABEL: @copy_512
-// W1-COUNT-4: llvm.inline_asm {{.*}}ld.global.v4.b32
-// W1-NOT: llvm.load {{.*}} !llvm.ptr<1>
+// W1-COUNT-4: llvm.load {{.*}} -> vector<4xf32>
+// W1-NOT: llvm.inline_asm
 // W1: llvm.return
 tt.func @copy_512(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
   %r = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32>
@@ -96,7 +96,7 @@ tt.func @store_384_iota(%dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
 
 // Pow2 control: 512 at four warps stores v4 by the unchanged rule.
 // W4-LABEL: @store_512_iota
-// W4-COUNT-1: llvm.inline_asm {{.*}}st.global.v4.b32
+// W4-COUNT-1: llvm.store {{.*}} : vector<4xf32>, !llvm.ptr<1>
 // W4-NOT: st.global
 // W4: llvm.return
 tt.func @store_512_iota(%dst: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {

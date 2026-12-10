@@ -72,9 +72,9 @@
 //   "tt.func"() <{function_type = (!tt.ptr<f8E4M3FN>, tensor<4x256xi32, #tlx.no_verify_layout<#shared>>) -> tensor<128x8xf8E4M3FN>, sym_name = "load_then_restructure", sym_visibility = "private"}> ({
 //   ^bb0(%arg2: !tt.ptr<f8E4M3FN>, %arg3: tensor<4x256xi32, #tlx.no_verify_layout<#shared>>):
 //     %3 = "amdg.buffer_load"(%arg2, %arg3) <{cache = 1 : i32, contiguity = 1 : i32, operandSegmentSizes = array<i32: 1, 1, 0, 0, 0>}> : (!tt.ptr<f8E4M3FN>, tensor<4x256xi32, #tlx.no_verify_layout<#shared>>) -> tensor<4x256xf8E4M3FN, #tlx.no_verify_layout<#shared>>
-//     %4 = "tt.reshape"(%3) <{allow_reorder}> : (tensor<4x256xf8E4M3FN, #tlx.no_verify_layout<#shared>>) -> tensor<4x4x16x2x2xf8E4M3FN>
+//     %4 = "tt.reshape"(%3) : (tensor<4x256xf8E4M3FN, #tlx.no_verify_layout<#shared>>) -> tensor<4x4x16x2x2xf8E4M3FN>
 //     %5 = "tt.trans"(%4) <{order = array<i32: 0, 4, 2, 3, 1>}> : (tensor<4x4x16x2x2xf8E4M3FN>) -> tensor<4x2x16x2x4xf8E4M3FN>
-//     %6 = "tt.reshape"(%5) <{allow_reorder}> : (tensor<4x2x16x2x4xf8E4M3FN>) -> tensor<128x8xf8E4M3FN>
+//     %6 = "tt.reshape"(%5) : (tensor<4x2x16x2x4xf8E4M3FN>) -> tensor<128x8xf8E4M3FN>
 //     "tt.return"(%6) : (tensor<128x8xf8E4M3FN>) -> ()
 //   }) : () -> ()
 //   "tt.func"() <{function_type = (!tt.ptr<f8E4M3FN>, tensor<4x256xi32>) -> (), sym_name = "kernel", sym_visibility = "public"}> ({
@@ -97,12 +97,12 @@
 //       -> tensor<128x8xf8E4M3FN> {
 //     %loaded = amdg.buffer_load %base[%pinned_offsets]
 //         : tensor<4x256xf8E4M3FN, #tlx.no_verify_layout<#shared>>
-//     %reshaped = tt.reshape %loaded allow_reorder
+//     %reshaped = tt.reshape %loaded
 //         : tensor<4x256xf8E4M3FN, #tlx.no_verify_layout<#shared>>
 //           -> tensor<4x4x16x2x2xf8E4M3FN>
 //     %transposed = tt.trans %reshaped {order = array<i32: 0, 4, 2, 3, 1>}
 //         : tensor<4x4x16x2x2xf8E4M3FN> -> tensor<4x2x16x2x4xf8E4M3FN>
-//     %result = tt.reshape %transposed allow_reorder
+//     %result = tt.reshape %transposed
 //         : tensor<4x2x16x2x4xf8E4M3FN> -> tensor<128x8xf8E4M3FN>
 //     tt.return %result : tensor<128x8xf8E4M3FN>
 //   }
@@ -154,9 +154,9 @@ module {
       %base: !tt.ptr<f8E4M3FN>,
       %offsets: tensor<4x256xi32, #pin>) -> tensor<128x8xf8E4M3FN> {
     %loaded = amdg.buffer_load %base[%offsets] : !tt.ptr<f8E4M3FN> -> tensor<4x256xf8E4M3FN, #pin>
-    %reshaped = tt.reshape %loaded allow_reorder : tensor<4x256xf8E4M3FN, #pin> -> tensor<4x4x16x2x2xf8E4M3FN>
+    %reshaped = tt.reshape %loaded : tensor<4x256xf8E4M3FN, #pin> -> tensor<4x4x16x2x2xf8E4M3FN>
     %transposed = tt.trans %reshaped {order = array<i32: 0, 4, 2, 3, 1>} : tensor<4x4x16x2x2xf8E4M3FN> -> tensor<4x2x16x2x4xf8E4M3FN>
-    %result = tt.reshape %transposed allow_reorder : tensor<4x2x16x2x4xf8E4M3FN> -> tensor<128x8xf8E4M3FN>
+    %result = tt.reshape %transposed : tensor<4x2x16x2x4xf8E4M3FN> -> tensor<128x8xf8E4M3FN>
     tt.return %result : tensor<128x8xf8E4M3FN>
   }
 
@@ -205,9 +205,9 @@ module {
       // Keep the input module verifiable: the placeholder-aware reshape
       // verifier permits an encoding-free result. Fixup infers both reshape
       // results first, then repairs the while edges on its next iteration.
-      %reshaped = tt.reshape %pinned allow_reorder
+      %reshaped = tt.reshape %pinned
           : tensor<4x256xi32, #pin> -> tensor<2x2x256xi32>
-      %restored = tt.reshape %reshaped allow_reorder
+      %restored = tt.reshape %reshaped
           : tensor<2x2x256xi32> -> tensor<4x256xi32>
       scf.yield %restored : tensor<4x256xi32>
     }

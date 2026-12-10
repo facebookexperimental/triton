@@ -1332,7 +1332,8 @@ void init_triton_tlx_ir(py::module_ &m) {
             auto tokenType = self.getBuilder().getType<ttg::AsyncTokenType>();
             auto hints = self.getBuilder().getDenseI32ArrayAttr(warpUsedHints);
             return self.create<amdgpu::AsyncTDMFusedCopyGlobalToLocalOp>(
-                tokenType, descs, dests, multicastMasks, hints, cacheModifier);
+                tokenType, descs, dests, multicastMasks, hints, cacheModifier,
+                amdgpu::CachePolicyGfx12Attr(), tt::MemSyncScopeAttr());
           },
           py::arg("descs"), py::arg("dests"), py::arg("warpUsedHints"),
           py::arg("cacheModifier") = tt::CacheModifier::NONE,
