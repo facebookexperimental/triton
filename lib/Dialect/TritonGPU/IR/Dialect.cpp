@@ -743,12 +743,39 @@ SmallVector<int64_t> getAllocationShapePerCTA(Type type) {
                                   tensorType.getShape());
 }
 
+// Declared CTA splits without building a linear layout. The free shape-aware
+// getCTASplitNum linearizes the layout and fatals on shapes with no valid
+// linearization, so a verifier guard running on unverified types must not
+// call it. Declared splits are also exactly what this guard needs: whether
+// the layout splits an extent across CTAs at all.
+static SmallVector<unsigned>
+getDeclaredCTASplitNum(Attribute layout) {
+  auto kBlock = StringAttr::get(layout.getContext(), "block");
+  if (auto linearEnc = dyn_cast<LinearEncodingTrait>(layout)) {
+    return linearEnc.basesPerDim(kBlock, /*skipBroadcast=*/true);
+  } else if (auto sharedLinearLayout =
+                 dyn_cast<SharedLinearEncodingAttr>(layout)) {
+    return sharedLinearLayout.basesPerDim(kBlock);
+  } else if (auto sliceLayout = dyn_cast<SliceEncodingAttr>(layout)) {
+    if (auto slicedLinear = getSlicedLinearEncoding(sliceLayout))
+      return slicedLinear.basesPerDim(kBlock, /*skipBroadcast=*/true);
+    return cast<LayoutEncodingTrait>(sliceLayout)
+        .getCGALayout()
+        .getCTASplitNum();
+  } else if (auto ttgLayout = dyn_cast<LayoutEncodingTrait>(layout)) {
+    return ttgLayout.getCGALayout().getCTASplitNum();
+  }
+  llvm_unreachable("Unimplemented usage of getDeclaredCTASplitNum");
+}
+
 // The layout of an NPOT extent is built on its pow2 alloc shape, so a CTA
 // split of that extent would not give each CTA getShapePerCTA rows. After
 // MemDescType::verify only a shared first dimension can be NPOT.
 static bool hasNpotSharedCtaSplit(Attribute layout,
                                   ArrayRef<int64_t> allocShape) {
-  SmallVector<unsigned> ctaSplit = getCTASplitNum(layout, allocShape);
+  // Declared splits only: the shape-aware free function would fatal here on
+  // unverified layouts with no valid linearization (see above).
+  SmallVector<unsigned> ctaSplit = getDeclaredCTASplitNum(layout);
   return llvm::any_of(llvm::zip(ctaSplit, allocShape), [](auto splitAndExtent) {
     auto [split, extent] = splitAndExtent;
     return split > 1 && !llvm::isPowerOf2_64(extent);
