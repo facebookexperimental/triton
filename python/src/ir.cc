@@ -1548,7 +1548,7 @@ void init_triton_ir(py::module_ &m) {
                   RoundingModeAttr::get(self.getBuilder().getContext(),
                                         roundingMode.value()));
             else
-              return self.create<FpToFpOp>(dstType, src);
+              return self.create<FpToFpOp>(dstType, src, RoundingModeAttr{});
           },
           py::arg("src"), py::arg("dstType"), py::arg("roundingMode").none())
       // Conversions for standard LLVM builtin types
@@ -1575,7 +1575,8 @@ void init_triton_ir(py::module_ &m) {
       .def("create_fp_ext",
            [](TritonOpBuilder &self, Value &src, Type &dstType) -> Value {
              return self.create<arith::ExtFOp>(
-                 inheritTensorEncoding(src, dstType), src);
+                 inheritTensorEncoding(src, dstType), src,
+                 arith::FastMathFlagsAttr{});
            })
       .def("create_fp_trunc",
            [](TritonOpBuilder &self, Value &src, Type &dstType) -> Value {
@@ -1989,10 +1990,8 @@ void init_triton_ir(py::module_ &m) {
              self.create<ttng::TensormapFenceproxyAcquireOp>(desc_ptr);
            })
       .def("create_reshape",
-           [](TritonOpBuilder &self, Value &arg, std::vector<int64_t> &shape,
-              bool allowReorder) -> Value {
-             return self.create<ReshapeOp>(shape, arg, allowReorder);
-           })
+           [](TritonOpBuilder &self, Value &arg, std::vector<int64_t> &shape)
+               -> Value { return self.create<ReshapeOp>(shape, arg); })
       .def("create_expand_dims",
            [](TritonOpBuilder &self, Value &arg, int axis) -> Value {
              return self.create<ExpandDimsOp>(arg, axis);

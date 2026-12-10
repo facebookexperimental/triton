@@ -13,8 +13,9 @@ below):
    shapes today);
 2. reduce-scatter: the partial goes to the rank that owns those columns (rank ``c // (G / W)``), whose CTA ``c`` sums
    the W partials in FP32 in rank order and rounds to BF16 (the sum of ``tlx.ops.all_reduce``; a custom all-reduce
-   that rotates the order by rank gives other bits);
-3. all-gather: that CTA pushes the reduced columns to every rank; one CTA per row then runs the boundary (post-norm,
+   that rotates the order by rank gives other bits); with 64-row tiles CTA ``c`` sums the first 32 rows and CTA
+   ``(c + G / W) % G`` the other 32;
+3. all-gather: those CTAs push the reduced columns to every rank; one CTA per row then runs the boundary (post-norm,
    gated residual, pre-norm, FP8 copy) on its full row, with each row sum reduced in the order of an 8-wave program
    that holds ``H / 512`` contiguous elements a lane (a one-program-per-row Triton kernel over ``tl.arange(0, H)``).
    The floating-point contraction is explicit: every square of a sum of squares is its own rounded product and the
@@ -105,6 +106,13 @@ def _lane_layout(W, BLOCK, NW):
     if reps <= 1:
         return tlx.layout(shape=((64, NW), (vec, W)), stride=((vec, 64 * vec), (1, BLOCK)))
     return tlx.layout(shape=((64, NW), (vec, W, reps)), stride=((vec, 64 * vec), (1, BLOCK, 64 * vec * NW)))
+
+
+@triton.constexpr_function
+def _reduce_groups(BM, W):
+    """Owner CTAs per column block in the cross-rank reduce: 2 at BM = 64 (rows split in halves) when the rank has a
+    second CTA ``G / W`` past the block's own, that is from world 2; else 1."""
+    return 2 if BM == 64 and W >= 2 else 1
 
 
 @triton.jit
@@ -578,13 +586,27 @@ def _kernel(X, WO, STREAM, POST_W, PRE_W, ALPHA, BETA, OUT_X, OUT_STREAM, OUT_FP
         tl.store(dst + buf * RSB + rank * (_MAX_TOKENS_C * HR2) + m[:, None] * HR2 + lc[None, :], part,
                  mask=live_rows[:, None])
 
-        # 2b. The owner's CTA pid: the W partials of its columns, summed in rank order, pushed to every rank.
-        if owner == rank:
-            BMN: tl.constexpr = BM * BN // 2
+        # 2b. Row group g of column block jb of this rank (RG groups of BM / RG rows): the W partials summed in rank
+        # order, pushed to every rank. Group 0 runs on the block's own CTA, group g on the CTA g * PER past it (a
+        # boundary or route CTA, which reduces before its own waits). With one group the owner's CTA pid reduces.
+        RG: tl.constexpr = _reduce_groups(BM, W)
+        BMR: tl.constexpr = BM // RG
+        if RG == 1:
+            rg = 0
+            jb = pid
+            reduces = owner == rank
+        else:
+            rpos = (pid - rank * PER + G) % G
+            rg = rpos // PER
+            jb = rank * PER + rpos % PER
+            reduces = (rg < RG) & (rg * BMR < T)
+            c0 = (jb % PER) * (BN // 2)
+        if reduces:
+            BMN: tl.constexpr = BMR * BN // 2
             lay: tl.constexpr = _lane_layout(W, BMN, NW)
             VW: tl.constexpr = _lane_vec(BMN, NW)
             f = tl.arange(0, BMN)
-            fr = f // (BN // 2)
+            fr = rg * BMR + f // (BN // 2)
             frc = tl.minimum(fr, T - 1)
             src = tl.arange(0, W)
             rbuf = buf
@@ -599,7 +621,7 @@ def _kernel(X, WO, STREAM, POST_W, PRE_W, ALPHA, BETA, OUT_X, OUT_STREAM, OUT_FP
             live = tlx.require_layout((fr < T)[None, :] & (src[:, None] >= 0) & (failed == 0), lay)
             peers = tl.multiple_of(tl.load(AG_PTRS + src).to(tl.pointer_type(tl.int32)), [16])
             gofs = tlx.require_layout(
-                buf * AGB + (fr * H2 + pid * (BN // 2) + f % (BN // 2))[None, :] + src[:, None] * 0, lay)
+                buf * AGB + (fr * H2 + jb * (BN // 2) + f % (BN // 2))[None, :] + src[:, None] * 0, lay)
             tl.store(peers[:, None] + gofs, tl.broadcast_to(red[None, :], (W, BMN)), mask=live)
             tl.store(own + offs, tl.full((W, BMN), -1, tl.int32), mask=live)
 
