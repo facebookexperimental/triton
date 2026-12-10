@@ -593,8 +593,8 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, Block *switchLoop,
     b.setInsertionPointToStart(&partition->front());
 
     callbacks.reallocRegisters(b, ws,
-                                 RegisterReallocPhase::WorkerPartitionStart,
-                                 partition->getRegionNumber());
+                               RegisterReallocPhase::WorkerPartitionStart,
+                               partition->getRegionNumber());
 
     if (partition->getNumArguments()) {
       auto captureType = LLVM::LLVMStructType::getLiteral(
@@ -681,8 +681,8 @@ static LogicalResult lowerSingleWarpSpecialize(
     WarpSpecializeOp op = wsOps[i];
     auto &stateMap = warpToState[i];
     auto &targetBlockMap = startWarpToBlock[i];
-    rewritePartitionRegions(op, switchLoop, targetInfo, callbacks,
-                            switchExit, barrierId);
+    rewritePartitionRegions(op, switchLoop, targetInfo, callbacks, switchExit,
+                            barrierId);
     for (auto [partition, partitionNumWarps, startId] :
          llvm::zip(op.getPartitionRegions(), op.getPartitionNumWarps(),
                    *op.getWarpGroupStartIds())) {
@@ -791,8 +791,8 @@ static LogicalResult lowerSingleWarpSpecialize(
     // First barrier releases the waiting warpgroups. The second barrier ensures
     // they have read the captures before the memory is released upon entry.
     callbacks.createAllBarrier(b, barrierId);
-    callbacks.reallocRegisters(b, ws, RegisterReallocPhase::DefaultPartitionStart,
-                               0);
+    callbacks.reallocRegisters(b, ws,
+                               RegisterReallocPhase::DefaultPartitionStart, 0);
     callbacks.createAllBarrier(b, barrierId);
     LLVM::BrOp::create(b, b.getLoc(), &ws.getDefaultRegion().front());
 
@@ -829,10 +829,9 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
 
   auto mod = func->getParentOfType<ModuleOp>();
   if (hasSingleWarpSpecialize(mod))
-    return lowerSingleWarpSpecialize(func, wsOps, switchLoop, wid,
-                                     func.getContext(), defaultNumWarps,
-                                     totalNumWarps, targetInfo, callbacks,
-                                     switchLoopBarrierIdx);
+    return lowerSingleWarpSpecialize(
+        func, wsOps, switchLoop, wid, func.getContext(), defaultNumWarps,
+        totalNumWarps, targetInfo, callbacks, switchLoopBarrierIdx);
 
   int32_t numWorkers = totalNumWarps - defaultNumWarps;
   if (direct) {

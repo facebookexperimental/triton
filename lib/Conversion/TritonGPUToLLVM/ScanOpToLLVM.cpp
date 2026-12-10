@@ -1,10 +1,10 @@
 #include "ReduceScanCommon.h"
+#include "mlir/Support/LLVM.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Tools/LayoutUtils.h"
-#include "mlir/Support/LLVM.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include <map>
@@ -25,9 +25,9 @@ using namespace mlir::triton;
 // The scan indexes registers as a blocked layout does: elements, then blocks,
 // each in `order`. Map each blocked index to its mixed-radix source register,
 // or return empty if ScanOp::getBlockedTile rejects the layout.
-static SmallVector<unsigned> computeBlockedToSrc(triton::gpu::LinearEncodingAttr encoding,
-                                                 ArrayRef<int64_t> shape,
-                                                 ArrayRef<unsigned> order) {
+static SmallVector<unsigned>
+computeBlockedToSrc(triton::gpu::LinearEncodingAttr encoding,
+                    ArrayRef<int64_t> shape, ArrayRef<unsigned> order) {
   const LinearLayout &ll = encoding.getLinearLayout();
   std::optional<SmallVector<unsigned>> tile = ScanOp::getBlockedTile(ll);
   if (!tile)
@@ -345,7 +345,8 @@ static void warpScan(SmallVector<SmallVector<Value>> &srcValues,
     for (unsigned i = 1; i <= scanDim / 2; i <<= 1) {
       SmallVector<Value> shfl(acc.size());
       for (unsigned j = 0; j < acc.size(); ++j) {
-        shfl[j] = targetInfo.shuffleUp(rewriter, loc, acc[j], i * threadStride).first;
+        shfl[j] =
+            targetInfo.shuffleUp(rewriter, loc, acc[j], i * threadStride).first;
       }
       Value mask = b.icmp_sge(laneIdAxis, b.i32_val(i));
       SmallVector<Value> tempAcc =
@@ -493,7 +494,8 @@ static void AddPartialReduce(SmallVector<SmallVector<Value>> &srcValues,
     // Update the rest of the contiguous elements.
     SmallVector<Value> lastElement(helper.getNumOperands());
     for (unsigned i = 0; i < helper.getNumOperands(); ++i) {
-      auto elem = targetInfo.shuffleUp(rewriter, loc, temp[i], threadStride).first;
+      auto elem =
+          targetInfo.shuffleUp(rewriter, loc, temp[i], threadStride).first;
       lastElement[i] =
           b.select(maskNotFirstLane, elem, accumulator.maskedAcc[i]);
     }
@@ -564,8 +566,10 @@ static void AddPartialReduceOneWarp(SmallVector<SmallVector<Value>> &srcValues,
     auto lastElement = srcValues[srcIndex];
     if (scanDim > 1) {
       for (unsigned i = 0; i < helper.getNumOperands(); ++i) {
-        lastElement[i] = targetInfo.shuffleUp(
-            rewriter, loc, srcValues[srcIndex][i], threadStride).first;
+        lastElement[i] =
+            targetInfo
+                .shuffleUp(rewriter, loc, srcValues[srcIndex][i], threadStride)
+                .first;
         lastElement[i] =
             b.select(maskFirstLane, accumulator[i], lastElement[i]);
         if (numScanBlocks > 1)
@@ -610,8 +614,7 @@ namespace legacy {
 using namespace mlir;
 using namespace mlir::triton;
 
-struct LegacyScanOpConversion
-    : public ConvertOpToLLVMPattern<triton::ScanOp> {
+struct LegacyScanOpConversion : public ConvertOpToLLVMPattern<triton::ScanOp> {
 public:
   explicit LegacyScanOpConversion(const LLVMTypeConverter &typeConverter,
                                   const TargetInfoBase &targetInfo,
@@ -711,8 +714,7 @@ LegacyScanOpConversion::getMultiDimWarpId(ConversionPatternRewriter &rewriter,
 std::tuple<Value, Value, Value, Value>
 LegacyScanOpConversion::getDelinearizedIds(ConversionPatternRewriter &rewriter,
                                            ScanLoweringHelper &helper,
-                                           Value laneId,
-                                           Value warpId) const {
+                                           Value laneId, Value warpId) const {
   auto loc = helper.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   unsigned axis = helper.getAxis();
@@ -789,7 +791,8 @@ LogicalResult LegacyScanOpConversion::emitInnerTreeScan(
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto type = op.getInputTypes().front();
   unsigned axis = op.getAxis();
-  if (triton::gpu::getCTASplitNum(type.getEncoding(), type.getShape())[axis] > 1)
+  if (triton::gpu::getCTASplitNum(type.getEncoding(), type.getShape())[axis] >
+      1)
     return op.emitError(
         "inner_tree scan does not support splitting the scan axis across CTAs");
 
@@ -1141,8 +1144,7 @@ struct ScanOpConversion : public ConvertOpToLLVMPattern<triton::ScanOp> {
       if (!useLegacy) {
         if (auto resultTy =
                 dyn_cast<RankedTensorType>(op.getResult()[0].getType()))
-          useLegacy =
-              triton::gpu::toLinearLayout(resultTy).hasNonPow2OutDim();
+          useLegacy = triton::gpu::toLinearLayout(resultTy).hasNonPow2OutDim();
       }
       if (useLegacy) {
         legacy::LegacyScanOpConversion legacyCvt(*getTypeConverter(),

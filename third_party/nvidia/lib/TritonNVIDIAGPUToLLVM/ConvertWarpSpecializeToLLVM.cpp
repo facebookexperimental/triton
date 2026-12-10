@@ -191,7 +191,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
         std::to_string(llvm::Log2_32(threadsPerWarp)) + ";\n}");
     widInstr({widBuilder.newOperand("=r")}, /*onlyAttachMLIRArgs=*/true);
     wid = widBuilder.launch(b, b.getLoc(), b.getI32Type(),
-                               /*hasSideEffect=*/false);
+                            /*hasSideEffect=*/false);
   } else {
     // This is the absolute thread ID.
     Value tid = NVVM::ThreadIdXOp::create(b, b.getLoc(), b.getI32Type());

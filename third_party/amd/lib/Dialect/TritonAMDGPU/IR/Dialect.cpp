@@ -317,8 +317,7 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
   if (!compatible && descPad && allocPad &&
       descPad.getIntervals() == allocPad.getIntervals() &&
       descPad.getPaddings() == allocPad.getPaddings() &&
-      (descRank != allocRank ||
-       descPad.getOrder() == allocPad.getOrder())) {
+      (descRank != allocRank || descPad.getOrder() == allocPad.getOrder())) {
     compatible = true;
     // Defer precise subview/contiguity judgment to
     // verifyTDMSharedMemorySubview and verifyTDMBlockFitsSharedMemory,
@@ -334,8 +333,8 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
           descPad.getLinearComponent().getOutDimSizes());
       auto allocShape = llvm::to_vector_of<int64_t>(
           allocPad.getLinearComponent().getOutDimSizes());
-      bool sameColumns = ArrayRef(descShape).drop_front() ==
-                         ArrayRef(allocShape).drop_front();
+      bool sameColumns =
+          ArrayRef(descShape).drop_front() == ArrayRef(allocShape).drop_front();
       tdmSubviewLeniency = sameColumns && isCanonicalRowMajor(descPad) &&
                            isCanonicalRowMajor(allocPad) &&
                            descPad.getCGALayout() == allocPad.getCGALayout();

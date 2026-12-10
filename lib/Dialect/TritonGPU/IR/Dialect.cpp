@@ -748,8 +748,7 @@ SmallVector<int64_t> getAllocationShapePerCTA(Type type) {
 // linearization, so a verifier guard running on unverified types must not
 // call it. Declared splits are also exactly what this guard needs: whether
 // the layout splits an extent across CTAs at all.
-static SmallVector<unsigned>
-getDeclaredCTASplitNum(Attribute layout) {
+static SmallVector<unsigned> getDeclaredCTASplitNum(Attribute layout) {
   auto kBlock = StringAttr::get(layout.getContext(), "block");
   if (auto linearEnc = dyn_cast<LinearEncodingTrait>(layout)) {
     return linearEnc.basesPerDim(kBlock, /*skipBroadcast=*/true);

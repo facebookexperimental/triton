@@ -490,6 +490,10 @@ void mlir::triton::NVIDIA::populateTMAToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     ModuleAxisInfoAnalysis &axisInfo, RewritePatternSet &patterns,
     PatternBenefit benefit) {
-  patterns.add<TensormapCreateOpConversion>(typeConverter, targetInfo, axisInfo, benefit);
-  patterns.add<TensormapFenceproxyAcquireOpConversion, PrefetchTensormapOpConversion, ReinterpretTensorDescOpConversion>(typeConverter, benefit);
+  patterns.add<TensormapCreateOpConversion>(typeConverter, targetInfo, axisInfo,
+                                            benefit);
+  patterns
+      .add<TensormapFenceproxyAcquireOpConversion,
+           PrefetchTensormapOpConversion, ReinterpretTensorDescOpConversion>(
+          typeConverter, benefit);
 }

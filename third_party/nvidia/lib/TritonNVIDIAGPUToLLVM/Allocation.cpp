@@ -77,7 +77,9 @@ static unsigned getNumScratchElemsSwizzledCvt(RankedTensorType srcTy,
   return getNumScratchElemsSwizzledCvt(
       triton::gpu::toLinearLayout(srcTy), triton::gpu::toLinearLayout(dstTy),
       getBitwidth(srcTy),
-      product(triton::gpu::getCTASplitNum(srcTy.getEncoding(), srcTy.getShape())), targetInfo);
+      product(
+          triton::gpu::getCTASplitNum(srcTy.getEncoding(), srcTy.getShape())),
+      targetInfo);
 }
 
 std::optional<MixedRadixTileTransfer>
@@ -95,7 +97,8 @@ getMixedRadixTileTransfer(RankedTensorType srcTy, RankedTensorType dstTy,
   int32_t numTiles =
       src.getInDimSize(kReg) / tiles->sourceTile.getInDimSize(kReg);
   auto bitwidth = getBitwidth(srcTy);
-  int32_t nBlocks = product(triton::gpu::getCTASplitNum(srcTy.getEncoding(), srcTy.getShape()));
+  int32_t nBlocks = product(
+      triton::gpu::getCTASplitNum(srcTy.getEncoding(), srcTy.getShape()));
   unsigned elems = getNumScratchElemsSwizzledCvt(
       tiles->sourceTile, tiles->destinationTile, bitwidth, nBlocks, targetInfo);
   unsigned paddedElems = getNumScratchElemsSwizzledCvt(

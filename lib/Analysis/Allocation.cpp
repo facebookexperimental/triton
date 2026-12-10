@@ -93,6 +93,12 @@ static unsigned getResultBroadcastScratchSize(Value result) {
 
   unsigned elems = getNumScratchElements(smemShape);
   Type elemTy = getElementTypeOrSelf(result.getType());
+  // Results without a bitwidth (e.g. the async token of ttng.async_tma_reduce,
+  // an AtomicOpInterface member since #12744) are thread-local handles, not
+  // broadcast values; they need no smem scratch.
+  if (!elemTy.isIntOrFloat() && !isa<triton::PointerType>(elemTy) &&
+      !isa<LLVM::LLVMPointerType>(elemTy))
+    return 0;
   unsigned bitWidth = getIntOrFloatOrPtrBitWidth(elemTy);
   return elems * std::max(8u, bitWidth) / 8;
 }
@@ -181,6 +187,11 @@ std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
     auto block = StringAttr::get(op->getContext(), "block");
     return gpu::toLinearLayout(tensorTy).getFreeVariableMasks().lookup(block);
   }
+  // Results without a bitwidth (e.g. async tokens) are thread-local handles;
+  // they are never broadcast across CTAs.
+  if (!resultTy.isIntOrFloat() && !isa<triton::PointerType>(resultTy) &&
+      !isa<LLVM::LLVMPointerType>(resultTy))
+    return 0;
   return static_cast<uint16_t>(gpu::lookupNumCTAs(op) - 1);
 }
 
