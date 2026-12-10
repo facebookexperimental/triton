@@ -20,10 +20,6 @@ on:
         type: string
         required: false
         default: ''
-      nightly_version:
-        description: Optional dated release version for a main nightly wheel
-        type: string
-        default: ''
       build_id:
         description: Unique identifier for multiple wheel builds in one workflow run
         type: string
@@ -84,7 +80,6 @@ jobs:
       IS_FORK_PR: ${{ inputs.read_only_cache || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) }}
       WHEEL_CACHE_ENABLED: ${{ !inputs.skip_cache_save && !inputs.read_only_cache && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
       TRITON_BUILD_REPOSITORY: ${{ inputs.repository || github.repository }}
-      TRITON_NIGHTLY_VERSION: ${{ inputs.nightly_version }}
     steps:
       - name: Require build tooling revision
         shell: bash
@@ -219,18 +214,6 @@ jobs:
           uv pip install -r python/requirements.txt
           echo "VIRTUAL_ENV=${VIRTUAL_ENV}" >> "$GITHUB_ENV"
           echo "${VIRTUAL_ENV}/bin" >> "$GITHUB_PATH"
-
-      - name: Stamp main nightly version
-        if: steps.cache.outputs.hit != 'true' && env.TRITON_NIGHTLY_VERSION != ''
-        shell: bash
-        run: |
-          if [[ ! "$TRITON_NIGHTLY_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]{8}$ ]]; then
-            echo '::error::Expected a dated nightly version, such as 3.10.0.dev20261210'
-            exit 1
-          fi
-          short=$(git rev-parse --short=8 HEAD)
-          sed -i "s:^TRITON_VERSION = .*:TRITON_VERSION = '${TRITON_NIGHTLY_VERSION}':" setup.py
-          sed -i "s:^__version__ = .*:__version__ = '${TRITON_NIGHTLY_VERSION}+fb.git${short}':" python/triton/__init__.py
 
       - name: Build wheel
         if: steps.cache.outputs.hit != 'true'

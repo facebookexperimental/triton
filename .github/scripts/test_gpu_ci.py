@@ -561,22 +561,6 @@ def test_cache_identity_uses_workflow_tooling_for_old_source_refs(tmp_path, monk
     assert wheel_cache.build_identity()["recipe"] != before["recipe"]
 
 
-def test_nightly_wheel_version_has_its_own_cache_record(monkeypatch):
-    from wheel_cache import build_identity
-
-    for key, value in {"GITHUB_REPOSITORY": "owner/repo", "RUNNER_OS": "Linux", "RUNNER_ARCH": "X64"}.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.delenv("TRITON_NIGHTLY_VERSION", raising=False)
-    sha = "a" * 40
-    ci = build_identity(sha)
-    assert "version" not in ci
-    for version in ("3.10.0.dev20261210", "3.10.0.dev20261211"):
-        monkeypatch.setenv("TRITON_NIGHTLY_VERSION", version)
-        nightly = build_identity(sha)
-        assert nightly == {**ci, "version": version}
-        assert WheelCache(None, nightly).key != WheelCache(None, ci).key
-
-
 @pytest.mark.parametrize(("repository", "sha", "valid"), [
     ("facebookexperimental/triton", "a" * 40, True),
     ("", "a" * 40, False),
