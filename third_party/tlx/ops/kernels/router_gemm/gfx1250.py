@@ -19,6 +19,7 @@ As on gfx950, the accumulation order depends on the token count's bucket.
 from __future__ import annotations
 
 import torch
+
 import triton
 import triton.language as tl
 from triton.language.extra import tlx
@@ -127,9 +128,9 @@ def _tdm_tile_kernel(
         tlx.async_amd_descriptor_wait(2)
 
         cur_slot = kk % NUM_BUFFERS_
-        a = tlx.local_load(tlx.local_view(x_buf, cur_slot))
+        a = tlx.local_load(tlx.local_view(x_buf, cur_slot), relaxed=True)
         a = tl.where(m_mask[:, None], a, 0.0)
-        w = tlx.local_load(tlx.local_view(w_buf, cur_slot))
+        w = tlx.local_load(tlx.local_view(w_buf, cur_slot), relaxed=True)
 
         hi = w.to(tl.bfloat16)
         rest = w - hi.to(tl.float32)
@@ -142,9 +143,9 @@ def _tdm_tile_kernel(
     # Epilogue: drain and consume last tile.
     tlx.async_amd_descriptor_wait(0)
     last_slot = (K_ITERS - 1) % NUM_BUFFERS_
-    a = tlx.local_load(tlx.local_view(x_buf, last_slot))
+    a = tlx.local_load(tlx.local_view(x_buf, last_slot), relaxed=True)
     a = tl.where(m_mask[:, None], a, 0.0)
-    w = tlx.local_load(tlx.local_view(w_buf, last_slot))
+    w = tlx.local_load(tlx.local_view(w_buf, last_slot), relaxed=True)
 
     hi = w.to(tl.bfloat16)
     rest = w - hi.to(tl.float32)
@@ -174,44 +175,40 @@ def router_gemm(x, weight, out):
         _kernels._gemv_kernel[(E // block_n, T)](x, weight, out, x.stride(0), E, K, block_n, block_k, row64,
                                                  num_warps=num_warps)
         return out
+    # TDM descriptors require 16-byte-aligned bases and strides; fall back to
+    # pointer loads (the gfx950 kernel) when that is not satisfied.
+    use_tdm = (x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0
+               and weight.stride(1) == 1 and weight.data_ptr() % 16 == 0 and weight.stride(0) % 4 == 0)
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
     if splits == 1:
-        _tdm_tile_kernel[grid](
-            x,
-            weight,
-            out,
-            T,
-            x.stride(0),
-            E,
-            K,
-            K,
-            block_m,
-            block_n,
-            block_k,
-            row64,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        if use_tdm:
+            _tdm_tile_kernel[grid](
+                x, weight, out, T, x.stride(0), E, K, K,
+                block_m, block_n, block_k, row64,
+                num_warps=num_warps, num_stages=num_stages,
+            )
+        else:
+            _kernels._mfma_kernel[grid](
+                x, weight, out, T, x.stride(0), E, K, K,
+                block_m, block_n, block_k, row64, 0,
+                num_warps=num_warps, num_stages=num_stages,
+            )
         return out
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
-    _tdm_tile_kernel[grid](
-        x,
-        weight,
-        partials,
-        T,
-        x.stride(0),
-        E,
-        K,
-        K // splits,
-        block_m,
-        block_n,
-        block_k,
-        row64,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    if use_tdm:
+        _tdm_tile_kernel[grid](
+            x, weight, partials, T, x.stride(0), E, K, K // splits,
+            block_m, block_n, block_k, row64,
+            num_warps=num_warps, num_stages=num_stages,
+        )
+    else:
+        _kernels._mfma_kernel[grid](
+            x, weight, partials, T, x.stride(0), E, K, K // splits,
+            block_m, block_n, block_k, row64, 0,
+            num_warps=num_warps, num_stages=num_stages,
+        )
     block = 1024
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
     _kernels._reduce_splits_kernel[(triton.cdiv(T * E, block), )](partials, out, T * E, splits, block, row64,
