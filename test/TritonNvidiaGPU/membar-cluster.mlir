@@ -899,6 +899,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
   // CHECK: ttng.init_barrier
   // CHECK: ttng.fence_mbarrier_init_release_cluster
   // CHECK-NEXT: ttng.cluster_barrier {relaxed = true}
+  // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.tc_gen5_mma
   // CHECK-NEXT: ttng.tc_gen5_commit
   // CHECK: ttng.wait_barrier
@@ -1202,6 +1203,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NEXT: ttng.cluster_arrive {relaxed = true, tlx.cluster_sync_bootstrap}
   // CHECK-NEXT: ttng.cluster_wait {tlx.cluster_sync_bootstrap}
   // CHECK: ttng.clc_try_cancel
+  // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.tc_gen5_commit
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.barrier_expect
