@@ -221,7 +221,7 @@ bool ScanLoweringHelper::isSupported() {
   if (!isa<BlockedEncodingAttr>(legacyEncoding) && blockedToSrc.empty())
     return false;
   // Partial results are only combined within each CTA.
-  return getCTASplitNum(srcEncoding)[getAxis()] == 1;
+  return getCTASplitNum(srcEncoding, srcShape)[getAxis()] == 1;
 }
 
 unsigned ScanLoweringHelper::getScratchSizeInElems() {
@@ -789,7 +789,7 @@ LogicalResult LegacyScanOpConversion::emitInnerTreeScan(
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto type = op.getInputTypes().front();
   unsigned axis = op.getAxis();
-  if (triton::gpu::getCTASplitNum(type.getEncoding())[axis] > 1)
+  if (triton::gpu::getCTASplitNum(type.getEncoding(), type.getShape())[axis] > 1)
     return op.emitError(
         "inner_tree scan does not support splitting the scan axis across CTAs");
 

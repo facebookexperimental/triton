@@ -748,7 +748,7 @@ SmallVector<int64_t> getAllocationShapePerCTA(Type type) {
 // MemDescType::verify only a shared first dimension can be NPOT.
 static bool hasNpotSharedCtaSplit(Attribute layout,
                                   ArrayRef<int64_t> allocShape) {
-  SmallVector<unsigned> ctaSplit = getCTASplitNum(layout);
+  SmallVector<unsigned> ctaSplit = getCTASplitNum(layout, allocShape);
   return llvm::any_of(llvm::zip(ctaSplit, allocShape), [](auto splitAndExtent) {
     auto [split, extent] = splitAndExtent;
     return split > 1 && !llvm::isPowerOf2_64(extent);

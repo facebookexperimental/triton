@@ -151,7 +151,7 @@ struct TCGen5MMAScaleSharedToTmemConversion
       CGALayout = ttg::CGAEncodingAttr::get1CTALayout(context, /*rank=*/2);
     } else {
       SmallVector<unsigned> srcCTASplitNum =
-          ttg::getCTASplitNum(oldType.getEncoding());
+          ttg::getCTASplitNum(oldType.getEncoding(), oldType.getShape());
       unsigned ctasPerCGA = product<unsigned>(srcCTAsPerCGA);
       unsigned ctaSplitNum = product<unsigned>(srcCTASplitNum);
       CGALayout = ttg::CGAEncodingAttr::fromSplitParams(
