@@ -1495,6 +1495,10 @@ def heuristic_config(M, N, K, *, enable_global_split_k=True, enable_short_m_tuni
     if M <= 4096:
         return [_config(128, 256, 32, 16, 4, waves_per_eu=2)]
     # Tall deep-reduction workloads need output-width-specific choices because the measured 256-square default has substantial regret.
+    # Odd K leaves every other row 2 B aligned and such 16 B loads cost 4x TA cycles (MB131); 256-square tiles move a
+    # third fewer L2->CU operand bytes per MFMA than the 128x256 rule below.
+    if K > 2048 and K % 2 == 1 and 1024 <= N < K and M >= 65536:
+        return [_config(256, 256, 64, 4, 8)]
     if K > 256:
         # Outputs wider than 256 with K-dominant reductions use the measured rectangular winner.
         if N > 256 and K > N:
