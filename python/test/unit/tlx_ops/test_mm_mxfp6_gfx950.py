@@ -401,17 +401,26 @@ def _random_operands(M, N, K):
     (4096, 2048, 2048, 8),
     # Stream-K.
     (2048, 4096, 8192, 1),
-    # 256x128 and native kernels read transposed (natural) scales.
+    # 256x128 kernel: the main loop alone, an odd tail tile plus an extra one,
+    # an extra tile under fused split-K, and unfused split-K.
+    (2048, 512, 6144, 1),
     (256, 128, 896, 2),
+    (512, 384, 3200, 4),
+    (1024, 640, 4224, 8),
+    # Native kernel, with 128- and 64-deep K tiles.
     (128, 256, 640, 4),
+    (192, 320, 704, 1),
 ])
-def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k):
-    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k, space):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _interwave_block_n, mm_mxfp6
 
+    if space == "full" and (K % 128 or _interwave_block_n(M, N, K, split_k) is not None):
+        pytest.skip("space only selects the native kernel's config, and 'full' needs K % 128 == 0")
     a, sa, b, sb = _random_operands(M, N, K)
-    natural = mm_mxfp6(a, sa, b, sb, space="heuristic", split_k=split_k)
+    natural = mm_mxfp6(a, sa, b, sb, space=space, split_k=split_k)
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
-    result = mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), out=out, sf_layout="mn_major", space="heuristic",
+    result = mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), out=out, sf_layout="mn_major", space=space,
                       split_k=split_k)
     assert result is out
     assert torch.equal(result, natural)
@@ -430,22 +439,22 @@ def test_mm_mxfp6_gfx950_stream_k_mn_major_matches_natural(M, N, K, grid):
     assert torch.equal(out, natural)
 
 
-def _compile_interwave_256(M, N, K, mn_major):
+def _compile_interwave(M, N, K, mn_major, block_n=256):
     from triton import knobs
     from triton.runtime.jit import MockTensor
-    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _gemm_mxfp6_interwave
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _gemm_mxfp6_interwave, _gemm_mxfp6_interwave_n128
 
+    kernel = _gemm_mxfp6_interwave if block_n == 256 else _gemm_mxfp6_interwave_n128
     a, b = MockTensor(torch.uint8, (M, K)), MockTensor(torch.uint8, (N, K))
     c = MockTensor(torch.bfloat16, (M, N))
     sa = MockTensor(torch.uint8, (K // 32, M) if mn_major else (M, K // 32))
     sb = MockTensor(torch.uint8, (K // 32, N) if mn_major else (N, K // 32))
     with knobs.runtime.scope():
         knobs.runtime.override_arch = "gfx950"
-        return _gemm_mxfp6_interwave.warmup(a, b, c, c, c, sa, sb, M, N, K, K // 128, 1, False, 4, "e2m3", "e3m2",
-                                            mn_major, grid=(M // 256 * (N // 256), ), num_warps=8, num_stages=1,
-                                            matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
-                                            reverse_local_assignment=True,
-                                            llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+        return kernel.warmup(a, b, c, c, c, sa, sb, M, N, K, K // 128, 1, False, 4, "e2m3", "e3m2", mn_major,
+                             grid=(M // 256 * (N // block_n), ), num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                             disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                             llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
@@ -455,8 +464,8 @@ def test_mm_mxfp6_gfx950_mn_major_scale_codegen(fresh_triton_cache):
     def count(pattern, amdgcn):
         return len(re.findall(pattern, amdgcn, re.MULTILINE))
 
-    natural = _compile_interwave_256(8192, 8192, 8192, False).asm["amdgcn"]
-    compiled = _compile_interwave_256(8192, 8192, 8192, True)
+    natural = _compile_interwave(8192, 8192, 8192, False).asm["amdgcn"]
+    compiled = _compile_interwave(8192, 8192, 8192, True)
     amdgcn = compiled.asm["amdgcn"]
     # Natural scales are read one byte per lane per instruction and packed for the MFMA.
     assert count(r"^\s*ds_read_u8\b", natural) == 60
@@ -474,3 +483,53 @@ def test_mm_mxfp6_gfx950_mn_major_scale_codegen(fresh_triton_cache):
                  amdgcn) == count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", natural)
     assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
     assert ".vgpr_spill_count: 0" in amdgcn
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_n128_mn_major_scale_codegen(fresh_triton_cache):
+    import re
+
+    def count(pattern, amdgcn):
+        return len(re.findall(pattern, amdgcn, re.MULTILINE))
+
+    natural = _compile_interwave(2048, 512, 6144, False, block_n=128).asm["amdgcn"]
+    amdgcn = _compile_interwave(2048, 512, 6144, True, block_n=128).asm["amdgcn"]
+    assert count(r"^\s*ds_read_u8\b", natural) == 50
+    # The (256, 8) A pair is read like the 256x256 kernel's, one half per
+    # transposing load. The (128, 8) B pair holds only 4 bytes per lane, so B
+    # keeps its 10 byte reads.
+    assert count(r"^\s*ds_read_b64_tr_b8\b", amdgcn) == 6
+    assert count(r"^\s*ds_read_u8\b", amdgcn) == 10
+    assert "ds_bpermute" not in amdgcn
+    assert count(r"^\s*ds_write", amdgcn) == count(r"^\s*ds_write", natural)
+    assert count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b",
+                 amdgcn) == count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", natural)
+    assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
+    assert ".vgpr_spill_count: 0" in amdgcn
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_stream_k_mn_major_spills(fresh_triton_cache):
+    import re
+
+    from triton import knobs
+    from triton.runtime.jit import MockTensor
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _gemm_mxfp6_interwave_sk
+
+    M, N, K = 2048, 4096, 8192
+    a, b = MockTensor(torch.uint8, (M, K)), MockTensor(torch.uint8, (N, K))
+    with knobs.runtime.scope():
+        knobs.runtime.override_arch = "gfx950"
+        compiled = _gemm_mxfp6_interwave_sk.warmup(a, b, MockTensor(torch.bfloat16, (M, N)),
+                                                   MockTensor(torch.float32, (3, M, N)),
+                                                   MockTensor(torch.int32, (1024, )),
+                                                   MockTensor(torch.uint8, (K // 32, M)),
+                                                   MockTensor(torch.uint8, (K // 32, N)), M, N, K, 256, 4, "e2m3",
+                                                   "e3m2", True, grid=(256, ), num_warps=8, num_stages=1,
+                                                   matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
+                                                   reverse_local_assignment=True,
+                                                   llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+    amdgcn = compiled.asm["amdgcn"]
+    # The segment loop runs at the 256-VGPR limit. Spilled segment invariants are
+    # reloaded behind the segment's in-flight tile copies and stall on all of them.
+    assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn).group(1)) <= 2
