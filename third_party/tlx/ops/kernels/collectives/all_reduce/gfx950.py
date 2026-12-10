@@ -402,6 +402,17 @@ class Workspace(HipIpcWorkspace):
             raise ValueError(f"workspace holds {2 * self.max_numel} bytes, asked for {nbytes}")
         return self._input.view(torch.uint8)[:nbytes].view(dtype).view(*shape)
 
+    def offset(self, x):
+        """Byte offset of ``x`` inside the symmetric input buffer, or None when ``x`` does not lie in it. The byte
+        collectives read the peers' buffers at the same offset, so every rank must pass the same view."""
+        if self._closed or x.numel() == 0:
+            return None
+        start = x.data_ptr() - self._input.data_ptr()
+        span = sum((size - 1) * stride for size, stride in zip(x.shape, x.stride())) + 1
+        if start < 0 or start + span * x.element_size() > 2 * self.max_numel:
+            return None
+        return start
+
     def holds(self, x) -> bool:
         return (not self._closed and x.data_ptr() == self._input.data_ptr()
                 and x.numel() * x.element_size() <= 2 * self.max_numel)

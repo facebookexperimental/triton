@@ -69,11 +69,17 @@ class _OtherWorkspace:
     def holds(self, x):
         return False
 
+    def offset(self, x):
+        return None
+
 
 class _HoldingWorkspace(_OtherWorkspace):
 
     def holds(self, x):
         return True
+
+    def offset(self, x):
+        return 0
 
 
 def test_rejects_invalid_inputs():
@@ -91,6 +97,8 @@ def test_rejects_invalid_inputs():
         ops.reduce_scatter(torch.zeros(12, 16, dtype=torch.bfloat16), _HoldingWorkspace())
     with pytest.raises(InvalidInput, match="BF16"):
         ops.reduce_scatter(x.float(), _HoldingWorkspace())
+    with pytest.raises(InvalidInput, match="contiguous input"):
+        ops.all_gather(torch.zeros(16, 16, dtype=torch.bfloat16)[:, :8], _HoldingWorkspace())
     with pytest.raises(InvalidInput, match="out of shape"):
         ops.all_gather(x, _HoldingWorkspace(), out=torch.zeros(8, 16, dtype=torch.bfloat16))
     # Each out[p] must be contiguous: a column slice is not.
@@ -183,6 +191,24 @@ def _collectives_worker(rank, world, port):
                 assert _same_bits(recv[:, 1:rows + 1], want), f"strided all_to_all rank {rank} {dtype}"
                 untouched = torch.cat([recv[:, :1], recv[:, rows + 1:]], dim=1)
                 assert bool((untouched.view(torch.uint8) == 7).all()), f"all_to_all wrote outside out, rank {rank}"
+        # Inputs at an offset inside the workspace (the same view on every rank), and all_to_all input blocks that
+        # are a row range of a larger symmetric tensor.
+        rows, width = 64, 1280
+        big = workspace.input(world, rows + 5, width)
+        big.copy_(_block((world, rows + 5, width), rank, 7, torch.bfloat16))
+        want = torch.stack(
+            [_block((world, rows + 5, width), p, 7, torch.bfloat16)[rank, 2:rows + 2] for p in range(world)])
+        assert torch.equal(ops.all_to_all(big[:, 2:rows + 2], workspace), want), f"strided input rank {rank}"
+        buf = workspace.input(2 * rows, width)
+        buf[rows:].copy_(_block((rows, width), rank, 8, torch.bfloat16))
+        want = torch.cat([_block((rows, width), r, 8, torch.bfloat16) for r in range(world)])
+        assert torch.equal(ops.all_gather(buf[rows:], workspace), want), f"offset all_gather rank {rank}"
+        buf = workspace.input(2 * world * rows, width)
+        parts = [_block((world * rows, width), r, 9, torch.bfloat16) for r in range(world)]
+        buf[world * rows:].copy_(parts[rank])
+        got = ops.reduce_scatter(buf[world * rows:], workspace)
+        buf[:world * rows].copy_(parts[rank])
+        assert torch.equal(got, ops.reduce_scatter(buf[:world * rows], workspace)), f"offset reduce_scatter rank {rank}"
         for seed, (rows, width) in enumerate(RS_SHAPES):
             x = workspace.input(world * rows, width)
             parts = [_block((world * rows, width), r, seed, torch.bfloat16) for r in range(world)]

@@ -15,14 +15,14 @@ from ..all_reduce.gfx950 import _barrier, _peer_bases, _reduce, _signals, two_sh
 
 
 @triton.jit
-def _reduce_scatter_kernel(BUF_PTRS, SIG_PTRS, FLAGS, OUT, part, rank, W: tl.constexpr, BLOCK: tl.constexpr,
+def _reduce_scatter_kernel(BUF_PTRS, SIG_PTRS, FLAGS, OUT, part, src, rank, W: tl.constexpr, BLOCK: tl.constexpr,
                            NW: tl.constexpr, VEC: tl.constexpr):
     pid = tl.program_id(0)
     count = tl.load(FLAGS + pid)
     peers = _peer_bases(BUF_PTRS, W)
     peer_sig, own = _signals(SIG_PTRS, rank, W)
     _barrier(peer_sig, own, rank, 0, count + 1, W, False)
-    base = rank * part
+    base = src + rank * part
     for start in range(pid * BLOCK, part, tl.num_programs(0) * BLOCK):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < part
@@ -41,6 +41,6 @@ def reduce_scatter(x, workspace, out):
         return out
     chunk, programs = two_shot_config(numel, W)
     _reduce_scatter_kernel[(programs, )](workspace.buf_ptrs, workspace.sig_ptrs, workspace.flags, out, numel // W,
-                                         workspace.rank, W=W, BLOCK=chunk, NW=1, VEC=chunk // 64, num_warps=1,
-                                         num_stages=1)
+                                         workspace.offset(x) // 2, workspace.rank, W=W, BLOCK=chunk, NW=1,
+                                         VEC=chunk // 64, num_warps=1, num_stages=1)
     return out

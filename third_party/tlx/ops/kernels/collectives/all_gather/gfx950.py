@@ -12,5 +12,5 @@ def all_gather(x, workspace, out):
         out = x.new_empty((workspace.world * x.shape[0], *x.shape[1:]))
     words = x.numel() * x.element_size() // 4
     if words:
-        pull(workspace, out.view(-1).view(torch.int32), words, 0, words)
+        pull(workspace, out.view(-1).view(torch.int32), words, workspace.offset(x) // 4, words)
     return out

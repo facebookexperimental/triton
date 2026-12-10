@@ -1374,15 +1374,27 @@ def all_reduce(x, workspace, *, out=None, space=None):
         return fn(x, workspace, out)
 
 
-def _check_byte_collective_input(op, x, workspace):
+def _check_symmetric_input(op, x, workspace, strided_blocks=False):
+    """``x`` lies in ``workspace``'s symmetric input at a 16-byte aligned offset; contiguous, or with
+    ``strided_blocks`` contiguous dim-0 blocks any 16-byte multiple apart."""
     import torch
 
-    if not isinstance(x, torch.Tensor) or not x.is_contiguous() or x.dim() < 1:
-        raise InvalidInput(f"tlx.ops.{op} expects a contiguous tensor of at least one dimension")
+    if not isinstance(x, torch.Tensor) or x.dim() < 1 or x.numel() == 0:
+        raise InvalidInput(f"tlx.ops.{op} expects a non-empty tensor of at least one dimension")
     if getattr(workspace, "closed", False):
         raise InvalidInput(f"tlx.ops.{op} got a closed workspace")
-    if not hasattr(workspace, "holds") or not workspace.holds(x):
-        raise InvalidInput(f"tlx.ops.{op} expects the input to be workspace.input(...) of its workspace")
+    offset = workspace.offset(x) if hasattr(workspace, "offset") else None
+    if offset is None or offset % 16:
+        raise InvalidInput(f"tlx.ops.{op} expects the input in its workspace's symmetric input (workspace.input(...) "
+                           f"or a view of it) at a 16-byte aligned offset")
+    if strided_blocks:
+        stride_bytes = x.stride(0) * x.element_size()
+        ok = x[0].is_contiguous() and stride_bytes % 16 == 0 and stride_bytes >= x[0].numel() * x.element_size()
+    else:
+        ok = x.is_contiguous()
+    if not ok:
+        layout = "contiguous dim-0 blocks that are 16-byte multiples apart" if strided_blocks else "a contiguous input"
+        raise InvalidInput(f"tlx.ops.{op} expects {layout}")
 
 
 def _check_collective_out(op, out, shape, x, block_bytes, strided_blocks=False):
@@ -1408,14 +1420,16 @@ def _check_collective_out(op, out, shape, x, block_bytes, strided_blocks=False):
 def all_gather(x, workspace, *, out=None, space=None):
     """Concatenation along dim 0 of every rank's ``x``, in rank order, returned on every rank. Forward only.
 
-    ``x`` must be ``workspace.input(*x.shape, dtype=x.dtype)``; any dtype, as long as ``x`` is a whole number of
+    ``x`` is contiguous and lies in ``workspace``'s symmetric input (``workspace.input(*shape, dtype=...)`` or a view of
+    it) at a 16-byte aligned offset, the same view on every rank; any dtype, as long as ``x`` is a whole number of
     16-byte slices. The data is copied bit for bit, so the result is deterministic and the same on every rank.
+    Pulled reads are link-bound from about 8 MB per rank; RCCL's all-gather is faster there.
     Returns ``out`` (shape ``(world * x.shape[0], *x.shape[1:])``, contiguous, 16-byte aligned), filling it when
     passed. Only ``space="heuristic"`` is provided.
     """
     import torch
 
-    _check_byte_collective_input("all_gather", x, workspace)
+    _check_symmetric_input("all_gather", x, workspace)
     if x.numel() * x.element_size() % 16:
         raise InvalidInput("tlx.ops.all_gather expects a whole number of 16-byte slices per rank")
     _check_collective_out("all_gather", out, (workspace.world * x.shape[0], *x.shape[1:]), x, 0)
@@ -1432,15 +1446,16 @@ def all_gather(x, workspace, *, out=None, space=None):
 def all_to_all(x, workspace, *, out=None, space=None):
     """Equal-split all-to-all: ``out[p]`` on rank ``r`` is ``x[r]`` of rank ``p``. Forward only.
 
-    ``x`` has ``world`` blocks along dim 0 and must be ``workspace.input(*x.shape, dtype=x.dtype)``; any dtype, as
-    long as a block is a whole number of 16-byte slices. ``out`` has ``x``'s shape; each ``out[p]`` must be
-    contiguous, but the blocks may be any 16-byte multiple apart, so a caller can receive into a row range of a larger
-    tensor (``recv[:, lo:hi]``). The data is copied bit for bit, so the result is deterministic. Returns ``out``,
+    ``x`` has ``world`` blocks along dim 0 and lies in ``workspace``'s symmetric input (``workspace.input(...)`` or a
+    view of it) at a 16-byte aligned offset, the same view on every rank; any dtype, as long as a block is a whole
+    number of 16-byte slices. ``out`` has ``x``'s shape. Each block of ``x`` and of ``out`` must be contiguous, but the
+    blocks may be any 16-byte multiple apart, so a caller can send a row range of a larger symmetric tensor and
+    receive into a row range of another (``recv[:, lo:hi]``). The data is copied bit for bit, so the result is deterministic. Returns ``out``,
     filling it when passed. Only ``space="heuristic"`` is provided.
     """
     import torch
 
-    _check_byte_collective_input("all_to_all", x, workspace)
+    _check_symmetric_input("all_to_all", x, workspace, strided_blocks=True)
     if x.shape[0] != workspace.world:
         raise InvalidInput(f"tlx.ops.all_to_all expects {workspace.world} blocks along dim 0, got {x.shape[0]}")
     block_bytes = x[0].numel() * x.element_size()
@@ -1461,7 +1476,8 @@ def reduce_scatter(x, workspace, *, out=None, space=None):
     """Sum of ``x`` over the ranks, scattered along dim 0: rank ``r`` gets rows ``[r * m, (r + 1) * m)`` of the sum,
     ``m = x.shape[0] // world``. Forward only.
 
-    ``x`` is BF16 and must be ``workspace.input(*x.shape)``; dim 0 is a multiple of ``world`` and a partition is a
+    ``x`` is contiguous BF16 and lies in ``workspace``'s symmetric input (``workspace.input(*shape)`` or a view of it)
+    at a 16-byte aligned offset, the same view on every rank; dim 0 is a multiple of ``world`` and a partition is a
     whole number of 16-byte slices. Each element is ``all_reduce``'s FP32 sum of the ranks' values, rounded to BF16:
     bitwise equal to the matching rows of ``all_reduce`` of the same inputs and the same on every rank, for every
     token count. Returns ``out``
@@ -1470,7 +1486,9 @@ def reduce_scatter(x, workspace, *, out=None, space=None):
     """
     import torch
 
-    _check_all_reduce_input("reduce_scatter", x, workspace)
+    if not isinstance(x, torch.Tensor) or x.dtype != torch.bfloat16:
+        raise InvalidInput("tlx.ops.reduce_scatter expects a contiguous BF16 tensor")
+    _check_symmetric_input("reduce_scatter", x, workspace)
     W = workspace.world
     if x.dim() < 1 or x.shape[0] % W or (x.numel() // W) % 8:
         raise InvalidInput(f"tlx.ops.reduce_scatter expects dim 0 a multiple of {W} and partitions of a whole number "
