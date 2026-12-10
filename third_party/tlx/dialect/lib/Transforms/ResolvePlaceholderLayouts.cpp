@@ -526,7 +526,7 @@ repairUnwrappedReshapes(ArrayRef<::mlir::triton::ReshapeOp> reshapes) {
     Attribute inferredDstEnc = oldDstEnc;
     if (failed(layout->inferReshapeOpEncoding(
             srcTy.getShape(), srcEnc, oldDstTy.getShape(), inferredDstEnc,
-            reshape.getAllowReorder(), reshape.getLoc())))
+            reshape.getLoc())))
       return failure();
     if (succeeded(layout->verifyLayoutsAreEqual(oldDstTy.getShape(),
                                                 inferredDstEnc, oldDstEnc,

@@ -745,7 +745,8 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
     k_tiles=1 hangs without the fix, with M constexpr or runtime (as in
     Inductor's dynamic-batch addmm); k_tiles=2 keeps a K loop and is a
     no-regression control. Runs in a subprocess so a hang fails the test
-    instead of stalling the suite."""
+    instead of stalling the suite. With k_tiles=1 the producer partition drops
+    the stages it does not use and stays pipelined (checked by its remark)."""
     import os
     import subprocess
     import sys
@@ -753,9 +754,13 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
         f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); "
         f"from test_autows_addmm import _run_2cta_tma_bias_few_k_tiles as run; run({k_tiles}, {runtime_m}); print('OK')"
     )
+    env = {**os.environ, "MLIR_ENABLE_DIAGNOSTICS": "remarks", "TRITON_ALWAYS_COMPILE": "1"}
     try:
-        proc = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, timeout=300)
+        proc = subprocess.run([sys.executable, "-c", driver], capture_output=True, text=True, timeout=300, env=env)
     except subprocess.TimeoutExpired:
         pytest.fail(f"2-CTA addmm with k_tiles={k_tiles} runtime_m={runtime_m} hung (no result in 300 s)")
     assert proc.returncode == 0 and "OK" in proc.stdout, (f"rc={proc.returncode}\n--- stdout ---\n{proc.stdout}\n"
                                                           f"--- stderr ---\n{proc.stderr}")
+    # With one K tile the producer partition drops its empty stages and stays pipelined.
+    assert ("removed unused stages of warp-specialized partition loop" in proc.stderr) == (k_tiles == 1), proc.stderr
+    assert "not pipelining warp-specialized partition loop" not in proc.stderr, proc.stderr
