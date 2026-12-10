@@ -812,6 +812,8 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     ScaleDotElemType aElemType = scaledElemType(op, true);
     ScaleDotElemType bElemType = scaledElemType(op, false);
 
+    int64_t kDimOperandSize = aTensorTy.getShape().back();
+
     auto ctx = op.getContext();
     constexpr bool allowXF32 = false;
     FailureOr<MfmaIntrinsic> maybeMfmaIntrinsic =
@@ -863,6 +865,8 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
                                               : static_cast<int>(aKBase);
     int bKWidth = isMXFP6ScaleType(bElemType) ? static_cast<int>(kBase)
                                               : static_cast<int>(bKBase);
+
+    const auto kDimInstrSize = mfmaLayout.getInstrShapeForOperand(aKBase, 0)[1];
 
     auto repA = mfmaLayout.getRepForOperand(aTensorTy.getShape(), aKWidth, 0);
     auto repB = mfmaLayout.getRepForOperand(bTensorTy.getShape(), bKWidth, 1);
