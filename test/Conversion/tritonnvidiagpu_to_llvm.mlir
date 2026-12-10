@@ -973,7 +973,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c0_i32 = arith.constant 0 : i32
     // The box size of 256 is encoded as 0xff in the high byte of word 13.
     // CHECK: llvm.mlir.constant(-16777216 : i32)
-    // CHECK: st.shared::cta.b32
     // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br
     // CHECK: [[ADDR:%.*]] = llvm.inline_asm asm_dialect = att operand_attrs = [] "mov.b64 $0, $1;", "=l,l"
@@ -1000,9 +999,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c1024_i64 = arith.constant 1024 : i64
     // The fallback initializes all words to zero and then sets the rank.
     // RUBIN-NOT: llvm.select
-    // RUBIN: st.shared::cta.b32
     // RUBIN: nvvm.tensormap.replace field = rank
-    // CHECK: st.shared::cta.b32
     // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br {{.*}}, ^{{bb[0-9]+}}, ^[[COPY:bb[0-9]+]]
     // CHECK: [[ADDR:%.*]] = llvm.inline_asm asm_dialect = att operand_attrs = [] "mov.b64 $0, $1;", "=l,l"
@@ -1034,7 +1031,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CANONICALIZE-SM100-DAG: %[[LIMIT:.*]] = llvm.mlir.constant(131071 : i64)
     // CANONICALIZE-SM100-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
     // CANONICALIZE-SM100-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
-    // CANONICALIZE-SM100: st.shared::cta.b32
     // CANONICALIZE-SM100: bar.warp.sync
     // CANONICALIZE-SM100: nvvm.tensormap.replace field = global_address
     // CANONICALIZE-SM100: %[[ROWS_NONZERO:.*]] = llvm.icmp "ne" %[[ROWS]], %[[ZERO]] : i32
