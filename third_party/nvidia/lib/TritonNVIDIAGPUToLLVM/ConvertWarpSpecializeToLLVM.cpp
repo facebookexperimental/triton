@@ -258,7 +258,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   }
   callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b) {
     constexpr unsigned barIdx = LLVM::NVIDIA::kWarpSpecializeCTABarrierId;
-    static_assert(barIdx < kNumBarriers);
+    static_assert(barIdx <= nvidia_gpu::kLastNamedBarrierId);
     NVVM::BarrierOp::create(b, b.getLoc(), b.i32_val(barIdx), Value{},
                             /*aligned=*/false);
   };
