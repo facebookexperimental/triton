@@ -385,6 +385,10 @@ void createTMABarrierAndWait(
   // For each group calculate the size and insert the barrier after the last
   // load.
   bool twoCTAs = ttng::getModuleTwoCTAs(forOp);
+  // A pair-shared barrier spans the two CTAs of one CGA (`ttg.num-ctas` >= 2).
+  // With `ctas_per_cga` each CTA is its own CGA (`ttg.num-ctas` = 1), and
+  // Insert2CTASync synchronizes the pair, so keep per-CTA barriers there.
+  bool pairBarriers = twoCTAs && lookupNumCTAs(forOp) >= 2;
   for (SmallVector<Operation *> &group : commonWaitGroups) {
     int sizeInBytes = 0;
     int numBuffers = asyncLoads[group[0]].stageDiff;
@@ -401,7 +405,7 @@ void createTMABarrierAndWait(
       // mustLoadToRegisters established a single LocalAllocOp user.
       return allUsersAreMMAv5(*load->getUsers().begin());
     });
-    bool usePairBarrier = twoCTAs && mmaOnly;
+    bool usePairBarrier = pairBarriers && mmaOnly;
     Value barrierAlloc = triton::createBarrierAlloc(
         forOp, numBuffers, /*arriveCount=*/1, usePairBarrier);
     OpBuilderForStage builder(forOp.getLoc(), group[0], schedule);
@@ -1216,7 +1220,9 @@ scf::ForOp lowerMMA(ttng::MMAv5OpInterface mma, scf::ForOp forOp,
   createBarrierAndWaitOps(forOp, schedule, mma, mmaSelfLatency, alloc,
                           phaseArgIdx, barrierIdxArgIdx);
 
-  if (mma.getTwoCtas())
+  // The protection uses a pair-shared barrier; with `ctas_per_cga` the
+  // Insert2CTASync rendezvous before each MMA already orders the peer's reads.
+  if (mma.getTwoCtas() && lookupNumCTAs(forOp) >= 2)
     forOp = protectTwoCTAAccumulatorReuse(forOp, schedule, mma, alloc,
                                           tmemUseNumStages);
 
