@@ -590,15 +590,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Scatter with 128xi16 indices: 256/16 = 16 instructions
     amdg.async_tdm_scatter %tensorDesc[%row_indices_i16] from %memDesc : tensor<256xi16>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 0
     amdg.async_tdm_wait {num = 0 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 16
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 16
     amdg.async_tdm_wait {num = 1 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 32
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 32
     amdg.async_tdm_wait {num = 2 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 40
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 40
     amdg.async_tdm_wait {num = 3 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {count = 48
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 48
     amdg.async_tdm_wait {num = 4 : i32}
 
     tt.return
