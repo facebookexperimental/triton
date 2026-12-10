@@ -44,13 +44,16 @@ def build_identity(sha=None, tooling=None):
     tooling = Path(tooling) if tooling else Path(__file__).resolve().parents[1]
     for path in (tooling / "workflows/build.yml", tooling / "scripts/wheel_cache.py"):
         recipe.update(path.read_bytes())
-    return {
+    identity = {
         "repository": os.environ.get("TRITON_BUILD_REPOSITORY") or os.environ["GITHUB_REPOSITORY"],
         "sha": sha,
         "abi": "cp312",
         "platform": f"{os.environ['RUNNER_OS']}-{os.environ['RUNNER_ARCH']}",
         "recipe": recipe.hexdigest(),
     }
+    if version := os.environ.get("TRITON_NIGHTLY_VERSION"):
+        identity["version"] = version
+    return identity
 
 
 class WheelCache:

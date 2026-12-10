@@ -384,7 +384,8 @@ def _tested_revision(run, jobs, text):
         ]
         required = [
             job for job in view["jobs"]
-            if job["name"] in ("select", "build", "build / build") and job["conclusion"] in ("success", "failure")
+            if job["name"] in ("select", "build", "build / build", "build / candidate / build",
+                               "build / release / build") and job["conclusion"] in ("success", "failure")
         ]
         for job in [*required, *restarted]:
             try:
