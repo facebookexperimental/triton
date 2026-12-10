@@ -1220,9 +1220,10 @@ LogicalResult LocalStoreOp::verify() {
 void AsyncRemoteShmemStoreOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  // st.async and red.async are non-bulk: both access shared memory through the
+  // generic proxy (their mbarrier completion included).
   bool isReduce = getStoreReduce() != DescriptorReduceKind::NONE;
-  auto dstKind = SharedKindAttr::get(
-      getContext(), isReduce ? SharedKind::Generic : SharedKind::Async);
+  auto dstKind = SharedKindAttr::get(getContext(), SharedKind::Generic);
   if (isReduce)
     effects.emplace_back(MemoryEffects::Read::get(), &getDstMutable(), dstKind,
                          SharedMemory::get());
