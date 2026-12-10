@@ -21,6 +21,7 @@ on:
       - '.github/scripts/nightly_gen_simple_index.py'
       - '.github/scripts/tlx_ops_bench_dashboard.py'
       - '.github/scripts/tlx_ops_bench_dashboard.html'
+      - '.github/scripts/tlx_ops_bench_annotations.json'
       - '.github/scripts/ci_health.py'
       - '.github/scripts/ci_health_rules.py'
       - '.github/scripts/ci_health_dashboard.html'

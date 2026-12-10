@@ -14,7 +14,10 @@
   render OUTDIR [--from DIR]
       Write OUTDIR/index.html from every summary on the release (or in DIR,
       for a local preview), for pages.yml to mount at /bench/. The page is
-      tlx_ops_bench_dashboard.html with the data inlined.
+      tlx_ops_bench_dashboard.html with the data and the editable
+      tlx_ops_bench_annotations.json catalog inlined.
+      Date annotations by the first benchmark night that includes the
+      change, not by the PR or issue date.
 """
 import argparse
 import ast
@@ -36,6 +39,7 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 TAG = "tlx-ops-bench"
 ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.json$")
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlx_ops_bench_dashboard.html")
+ANNOTATIONS = os.path.join(os.path.dirname(TEMPLATE), "tlx_ops_bench_annotations.json")
 REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 DTYPES = {
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "float8_e4m3fn": "fp8e4m3", "float8_e5m2": "fp8e5m2"
@@ -756,6 +760,14 @@ def report(args):
 def render(args):
     runs = read_summaries(args.source) if args.source else load_summaries()
     payload = page_data(runs)
+    try:
+        with open(ANNOTATIONS, encoding="utf-8") as fh:
+            annotations = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read benchmark annotations from {ANNOTATIONS}: {exc}") from None
+    if not isinstance(annotations, list):
+        raise SystemExit(f"Invalid benchmark annotations in {ANNOTATIONS}: expected a JSON array")
+    payload["annotations"] = annotations
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     with open(TEMPLATE) as fh:
         page = fh.read()
