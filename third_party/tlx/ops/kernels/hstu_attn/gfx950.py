@@ -2387,8 +2387,9 @@ def hstu_attn(
 ) -> torch.Tensor:
     """HSTU ragged attention over ``(total_tokens, H, HEAD_DIM)``.
 
-    The fully interleaved gfx950 backward is selected for the production-shaped
-    target-causal D=128 path. Other supported shapes use the general backward.
+    The fully interleaved gfx950 backward is selected for causal D=128
+    attention, with or without targets and with a scalar or default attention
+    scale. Other supported shapes use the general backward.
     ``space="full"`` uses the complete forward autotune space, while
     ``space="smoke"`` uses one representative configuration for correctness.
     """
@@ -2398,8 +2399,10 @@ def hstu_attn(
         raise ValueError(f"hstu_attn does not provide space={space!r}")
     global _SPACE
     _SPACE = space
-    use_fa_schedule = (num_targets is not None and attn_scale is None and max_attn_len == 0 and contextual_seq_len == 0
-                       and q.shape[-1] == 128 and v.shape[-1] == 128)
+    # Without targets, N <= 128 is a single FA-schedule KV block: the general backward's one launch is as fast as
+    # the FA schedule's three (dQ scratch zeroing, backward, dQ conversion).
+    use_fa_schedule = ((attn_scale is None or attn_scale.ndim == 0) and max_attn_len == 0 and contextual_seq_len == 0
+                       and q.shape[-1] == 128 and v.shape[-1] == 128 and (num_targets is not None or max_seq_len > 128))
     bwd_variant = DEFAULT_BWD_VARIANT if use_fa_schedule else "default"
     return tlx_gfx950_hstu_mha(
         max_seq_len=max_seq_len,
