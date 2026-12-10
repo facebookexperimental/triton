@@ -292,6 +292,88 @@ def _publish_tile_idx(accum_cnt, NUM_BUFFERS: tl.constexpr, full_bars, empty_bar
 
 
 @triton.jit
+def _claim_cluster_tile(counter_ptr, LOCALITY: tl.constexpr, die0_tiles, total_tiles):
+    """Claim the next cluster tile. With LOCALITY, a CTA first claims tiles of the groups whose
+    operands live on its own locality domain: [0, die0_tiles) on domain 0, the rest on domain 1.
+    Once those run out it claims the other domain's, so every tile is computed even if no CTA runs
+    on one domain (few SMs, or a green context holding one domain's SMs)."""
+    if LOCALITY:
+        domain = tlx.locality_domain_id()
+        first = tl.where(domain == 0, 0, die0_tiles)
+        end = tl.where(domain == 0, die0_tiles, total_tiles)
+        tile = first + tl.atomic_add(counter_ptr + domain, 1, sem="relaxed")
+        if tile >= end:
+            other_first = tl.where(domain == 0, die0_tiles, 0)
+            other_end = tl.where(domain == 0, total_tiles, die0_tiles)
+            tile = other_first + tl.atomic_add(counter_ptr + 1 - domain, 1, sem="relaxed")
+            # A claim past both ranges ends every task's loop.
+            tile = tl.where(tile < other_end, tile, total_tiles)
+        return tile
+    else:
+        return tl.atomic_add(counter_ptr, 1, sem="relaxed")
+
+
+@triton.jit
+def _static_locality_slot(counter_ptr, die0_tiles, total_tiles, clusters_per_die):
+    """Return (first tile, end tile, slot) of this cluster under static locality scheduling.
+
+    A cluster takes the next slot on its domain from a per-domain counter (one atomic per
+    cluster) and then walks tiles first + slot, first + slot + clusters_per_die, ... The grid
+    has exactly 2 * clusters_per_die clusters, so if domain d gets e clusters too many, the other
+    domain gets e too few: the one with slot clusters_per_die + k takes the other domain's slot
+    clusters_per_die - 1 - k, which no cluster there can hold. Every slot is covered for any
+    placement; only the moved clusters lose locality.
+    """
+    domain = tlx.locality_domain_id()
+    slot = tl.atomic_add(counter_ptr + 2 + domain, 1, sem="relaxed")
+    moved = slot >= clusters_per_die
+    domain = tl.where(moved, 1 - domain, domain)
+    slot = tl.where(moved, 2 * clusters_per_die - 1 - slot, slot)
+    first = tl.where(domain == 0, 0, die0_tiles)
+    end = tl.where(domain == 0, die0_tiles, total_tiles)
+    return first, end, slot
+
+
+@triton.jit
+def _group_walk_start(tile_idx, NUM_CTAS: tl.constexpr, LOCALITY: tl.constexpr, die0_tiles, die0_groups, die0_rows,
+                      group_size):
+    """Return (first group, end group, tiles before the first group, rows before the first group).
+    With locality the tasks walk only the groups of the tile's domain, and walk again from the other
+    domain's first group when a tile of that domain arrives."""
+    if LOCALITY:
+        on_die1 = tile_idx // NUM_CTAS >= die0_tiles
+        g_start = tl.where(on_die1, die0_groups, 0)
+        g_end = tl.where(on_die1, group_size, die0_groups)
+        tiles_before = tl.where(on_die1, die0_tiles * NUM_CTAS, 0)
+        rows_before = tl.where(on_die1, die0_rows, 0)
+    else:
+        g_start = 0
+        g_end = group_size
+        tiles_before = 0
+        rows_before = 0
+    return g_start, g_end, tiles_before, rows_before
+
+
+@triton.jit
+def _next_tile(tile_idx, NUM_SM: tl.constexpr, NUM_CTAS: tl.constexpr, RING_FREE_LOCALITY: tl.constexpr, loc_end,
+               clusters_per_die, total_tiles):
+    """Advance a static schedule. Ring-free locality strides through the cluster's domain and
+    returns a tile past every group once the domain's range is done."""
+    if RING_FREE_LOCALITY:
+        nxt = tile_idx + clusters_per_die * NUM_CTAS
+        nxt = tl.where(nxt // NUM_CTAS < loc_end, nxt, total_tiles * NUM_CTAS)
+    else:
+        nxt = tile_idx + NUM_SM
+    return nxt
+
+
+@triton.jit
+def _static_locality_tile(k, first, end, slot, clusters_per_die, total_tiles):
+    tile = first + slot + k * clusters_per_die
+    return tl.where(tile < end, tile, total_tiles)
+
+
+@triton.jit
 def grouped_gemm_kernel(
     group_a_ptrs,
     group_b_ptrs,
@@ -303,6 +385,11 @@ def grouped_gemm_kernel(
     a_full_desc,
     b_full_desc,
     c_full_desc,
+    die0_tiles,
+    total_tiles,
+    clusters_per_die,
+    die0_groups,
+    die0_rows,
     NUM_SM: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
@@ -320,6 +407,8 @@ def grouped_gemm_kernel(
     DYNAMIC: tl.constexpr,
     NUM_TILE_BUFFERS: tl.constexpr,
     FUSED: tl.constexpr,
+    LOCALITY: tl.constexpr,
+    STATIC_LOCALITY: tl.constexpr,
 ):
     dtype = DTYPE
     # Each CTA tile stacks NUM_MMA_GROUPS sub-tiles of BLOCK_M_SPLIT rows that
@@ -356,7 +445,11 @@ def grouped_gemm_kernel(
     if NUM_C_STAGES > 0:
         c_smem_buffers = tlx.local_alloc((BLOCK_M_SPLIT, BLOCK_SIZE_N // EPILOGUE_SUBTILE), dtype, NUM_C_STAGES)
 
-    if DYNAMIC:
+    # Ring-free static locality: the claiming CTA takes the cluster's slot and publishes only its
+    # first tile through the tile ring; every task then strides through the domain on its own.
+    RING_FREE_LOCALITY: tl.constexpr = STATIC_LOCALITY and not DYNAMIC
+
+    if DYNAMIC or RING_FREE_LOCALITY:
         # CTA 0's load task claims cluster tiles from a global counter, one tile
         # ahead, and publishes them to every task of every CTA in the cluster
         # through this ring. All epilogues release a slot on CTA 0's barrier.
@@ -367,324 +460,381 @@ def grouped_gemm_kernel(
     with tlx.async_tasks():
         with tlx.async_task("default"):
             accum_cnt_tile = 0
-            if DYNAMIC:
+            if DYNAMIC or RING_FREE_LOCALITY:
                 tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem, NUM_CTAS,
                                           cluster_cta_rank)
             else:
                 tile_idx = tl.program_id(0)
-            last_problem_end = 0
+            # Ring-free locality: the end of the domain this cluster strides through.
+            stride_end = tl.where(tile_idx // NUM_CTAS < die0_tiles, die0_tiles, total_tiles)
             accum_cnt_tmem = 0
             c_store_cnt = 0
-            row_base = 0
-            for g in range(group_size):
-                gm = tl.load(group_gemm_sizes + g * 3)
-                gn = tl.load(group_gemm_sizes + g * 3 + 1)
-                num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
-                if NUM_CTAS == 2:
-                    num_m_tiles = (num_m_tiles + 1) & ~1
-                num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
-                num_tiles = num_m_tiles * num_n_tiles
+            walking = tile_idx >= 0
+            while walking:
+                g_start, g_end, last_problem_end, row_base = _group_walk_start(tile_idx, NUM_CTAS, LOCALITY, die0_tiles,
+                                                                               die0_groups, die0_rows, group_size)
+                for g in range(g_start, g_end):
+                    gm = tl.load(group_gemm_sizes + g * 3)
+                    gn = tl.load(group_gemm_sizes + g * 3 + 1)
+                    num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
+                    if NUM_CTAS == 2:
+                        num_m_tiles = (num_m_tiles + 1) & ~1
+                    num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
+                    num_tiles = num_m_tiles * num_n_tiles
 
-                if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                    if FUSED:
-                        # One host descriptor over all groups' rows.
-                        c_desc = c_full_desc
-                        c_row_base = row_base
-                    else:
-                        if NUM_C_STAGES > 0:
-                            # In-flight stores still read the previous group's descriptor.
-                            tlx.async_descriptor_store_wait(0)
-                        ldc = tl.load(group_lds + g * 3 + 2)
-                        c_ptr = tl.load(group_c_ptrs + g).to(tl.pointer_type(dtype))
-                        c_desc = tl.make_tensor_descriptor(
-                            c_ptr,
-                            shape=[gm, gn],
-                            strides=[ldc, 1],
-                            block_shape=[BLOCK_M_SPLIT, BLOCK_SIZE_N // EPILOGUE_SUBTILE],
-                        )
-                        c_row_base = 0
-
-                    while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                        tile_idx_in_gemm = tile_idx - last_problem_end
-                        if N_FIRST:
-                            pair_idx = tile_idx_in_gemm // NUM_CTAS
-                            tile_n_idx = pair_idx % num_n_tiles
-                            tile_m_idx = (pair_idx // num_n_tiles) * NUM_CTAS + tile_idx_in_gemm % NUM_CTAS
+                    if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                        if FUSED:
+                            # One host descriptor over all groups' rows.
+                            c_desc = c_full_desc
+                            c_row_base = row_base
                         else:
-                            tile_m_idx = tile_idx_in_gemm % num_m_tiles
-                            tile_n_idx = tile_idx_in_gemm // num_m_tiles
+                            if NUM_C_STAGES > 0:
+                                # In-flight stores still read the previous group's descriptor.
+                                tlx.async_descriptor_store_wait(0)
+                            ldc = tl.load(group_lds + g * 3 + 2)
+                            c_ptr = tl.load(group_c_ptrs + g).to(tl.pointer_type(dtype))
+                            c_desc = tl.make_tensor_descriptor(
+                                c_ptr,
+                                shape=[gm, gn],
+                                strides=[ldc, 1],
+                                block_shape=[BLOCK_M_SPLIT, BLOCK_SIZE_N // EPILOGUE_SUBTILE],
+                            )
+                            c_row_base = 0
 
-                        tmem_buf, tmem_phase = get_bufidx_phase(accum_cnt_tmem, NUM_TMEM_BUFFERS)
-                        offs_cn = tile_n_idx * BLOCK_SIZE_N
-                        slice_size: tl.constexpr = BLOCK_SIZE_N // EPILOGUE_SUBTILE
-                        for group_id in tl.static_range(NUM_MMA_GROUPS):
-                            acc_buf = group_id * NUM_TMEM_BUFFERS + tmem_buf
-                            tlx.barrier_wait(tmem_full_bars[acc_buf], tmem_phase)
-                            local_m = tile_m_idx * BLOCK_SIZE_M + group_id * BLOCK_M_SPLIT
-                            offs_cm = c_row_base + local_m
-                            # Group rows are 128-aligned in the fused layout, so a sub-tile is
-                            # either inside the group or wholly past it (the next group's rows).
-                            if FUSED:
-                                store_rows = local_m < gm
+                        while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                            tile_idx_in_gemm = tile_idx - last_problem_end
+                            if N_FIRST:
+                                pair_idx = tile_idx_in_gemm // NUM_CTAS
+                                tile_n_idx = pair_idx % num_n_tiles
+                                tile_m_idx = (pair_idx // num_n_tiles) * NUM_CTAS + tile_idx_in_gemm % NUM_CTAS
                             else:
-                                store_rows = True
-                            for slice_id in tl.static_range(EPILOGUE_SUBTILE):
-                                acc_slice = tlx.local_slice(
-                                    tmem_buffers[acc_buf],
-                                    [0, slice_id * slice_size],
-                                    [BLOCK_M_SPLIT, slice_size],
-                                )
-                                if NUM_C_STAGES > 0:
-                                    result = tlx.local_load(acc_slice)
+                                tile_m_idx = tile_idx_in_gemm % num_m_tiles
+                                tile_n_idx = tile_idx_in_gemm // num_m_tiles
+
+                            tmem_buf, tmem_phase = get_bufidx_phase(accum_cnt_tmem, NUM_TMEM_BUFFERS)
+                            offs_cn = tile_n_idx * BLOCK_SIZE_N
+                            slice_size: tl.constexpr = BLOCK_SIZE_N // EPILOGUE_SUBTILE
+                            for group_id in tl.static_range(NUM_MMA_GROUPS):
+                                acc_buf = group_id * NUM_TMEM_BUFFERS + tmem_buf
+                                tlx.barrier_wait(tmem_full_bars[acc_buf], tmem_phase)
+                                local_m = tile_m_idx * BLOCK_SIZE_M + group_id * BLOCK_M_SPLIT
+                                offs_cm = c_row_base + local_m
+                                # Group rows are 128-aligned in the fused layout, so a sub-tile is
+                                # either inside the group or wholly past it (the next group's rows).
+                                if FUSED:
+                                    store_rows = local_m < gm
+                                else:
+                                    store_rows = True
+                                for slice_id in tl.static_range(EPILOGUE_SUBTILE):
+                                    acc_slice = tlx.local_slice(
+                                        tmem_buffers[acc_buf],
+                                        [0, slice_id * slice_size],
+                                        [BLOCK_M_SPLIT, slice_size],
+                                    )
+                                    if NUM_C_STAGES > 0:
+                                        result = tlx.local_load(acc_slice)
+                                        if NUM_CTAS == 2:
+                                            tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1, remote_cta_rank=0)
+                                        else:
+                                            tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1)
+                                        if store_rows:
+                                            c_smem = c_smem_buffers[c_store_cnt % NUM_C_STAGES]
+                                            tlx.async_descriptor_store_wait(NUM_C_STAGES - 1)
+                                            tlx.local_store(c_smem, result.to(dtype))
+                                            tlx.async_descriptor_store(c_desc, c_smem,
+                                                                       [offs_cm, offs_cn + slice_id * slice_size])
+                                            c_store_cnt += 1
+                                    else:
+                                        result = tlx.local_load(acc_slice).to(dtype)
+                                        if store_rows:
+                                            c_desc.store([offs_cm, offs_cn + slice_id * slice_size], result)
+                                if NUM_C_STAGES == 0:
+                                    # Free this sub-tile's accumulator so the next tile's MMAs
+                                    # can start while later sub-tiles drain.
                                     if NUM_CTAS == 2:
                                         tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1, remote_cta_rank=0)
                                     else:
                                         tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1)
-                                    if store_rows:
-                                        c_smem = c_smem_buffers[c_store_cnt % NUM_C_STAGES]
-                                        tlx.async_descriptor_store_wait(NUM_C_STAGES - 1)
-                                        tlx.local_store(c_smem, result.to(dtype))
-                                        tlx.async_descriptor_store(c_desc, c_smem,
-                                                                   [offs_cm, offs_cn + slice_id * slice_size])
-                                        c_store_cnt += 1
-                                else:
-                                    result = tlx.local_load(acc_slice).to(dtype)
-                                    if store_rows:
-                                        c_desc.store([offs_cm, offs_cn + slice_id * slice_size], result)
-                            if NUM_C_STAGES == 0:
-                                # Free this sub-tile's accumulator so the next tile's MMAs
-                                # can start while later sub-tiles drain.
+
+                            accum_cnt_tmem += 1
+                            if DYNAMIC:
+                                tile_buf, _ = get_bufidx_phase(accum_cnt_tile, NUM_TILE_BUFFERS)
                                 if NUM_CTAS == 2:
-                                    tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1, remote_cta_rank=0)
+                                    tlx.barrier_arrive(tile_empty_bars[tile_buf], 1, remote_cta_rank=0)
                                 else:
-                                    tlx.barrier_arrive(tmem_empty_bars[acc_buf], 1)
-
-                        accum_cnt_tmem += 1
-                        if DYNAMIC:
-                            tile_buf, _ = get_bufidx_phase(accum_cnt_tile, NUM_TILE_BUFFERS)
-                            if NUM_CTAS == 2:
-                                tlx.barrier_arrive(tile_empty_bars[tile_buf], 1, remote_cta_rank=0)
+                                    tlx.barrier_arrive(tile_empty_bars[tile_buf], 1)
+                                accum_cnt_tile += 1
+                                tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars,
+                                                          tile_id_smem, NUM_CTAS, cluster_cta_rank)
                             else:
-                                tlx.barrier_arrive(tile_empty_bars[tile_buf], 1)
-                            accum_cnt_tile += 1
-                            tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem,
-                                                      NUM_CTAS, cluster_cta_rank)
-                        else:
-                            tile_idx += NUM_SM
+                                tile_idx = _next_tile(tile_idx, NUM_SM, NUM_CTAS, RING_FREE_LOCALITY, stride_end,
+                                                      clusters_per_die, total_tiles)
 
-                last_problem_end += num_tiles
-                row_base += gm
+                    last_problem_end += num_tiles
+                    row_base += gm
+                # A locality CTA that ran out of its own domain's tiles continues with the other domain's.
+                if LOCALITY:
+                    walking = tile_idx // NUM_CTAS < total_tiles
+                else:
+                    walking = tile_idx < 0
             if NUM_C_STAGES > 0:
                 tlx.async_descriptor_store_wait(0)
 
         with tlx.async_task(num_warps=1, num_regs=48):
             accum_cnt_tile = 0
-            if DYNAMIC:
+            if DYNAMIC or RING_FREE_LOCALITY:
                 tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem, NUM_CTAS,
                                           cluster_cta_rank)
             else:
                 tile_idx = tl.program_id(0)
-            last_problem_end = 0
+            # Ring-free locality: the end of the domain this cluster strides through.
+            stride_end = tl.where(tile_idx // NUM_CTAS < die0_tiles, die0_tiles, total_tiles)
             accum_cnt_smem = 0
             accum_cnt_tmem = 0
-            for g in range(group_size):
-                gm = tl.load(group_gemm_sizes + g * 3)
-                gn = tl.load(group_gemm_sizes + g * 3 + 1)
-                gk = tl.load(group_gemm_sizes + g * 3 + 2)
-                num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
-                if NUM_CTAS == 2:
-                    num_m_tiles = (num_m_tiles + 1) & ~1
-                num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
-                num_tiles = num_m_tiles * num_n_tiles
+            walking = tile_idx >= 0
+            while walking:
+                g_start, g_end, last_problem_end, _ = _group_walk_start(tile_idx, NUM_CTAS, LOCALITY, die0_tiles,
+                                                                        die0_groups, die0_rows, group_size)
+                for g in range(g_start, g_end):
+                    gm = tl.load(group_gemm_sizes + g * 3)
+                    gn = tl.load(group_gemm_sizes + g * 3 + 1)
+                    gk = tl.load(group_gemm_sizes + g * 3 + 2)
+                    num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
+                    if NUM_CTAS == 2:
+                        num_m_tiles = (num_m_tiles + 1) & ~1
+                    num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
+                    num_tiles = num_m_tiles * num_n_tiles
 
-                if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                    while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                        tmem_buf, tmem_phase = get_bufidx_phase(accum_cnt_tmem, NUM_TMEM_BUFFERS)
+                    if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                        while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                            tmem_buf, tmem_phase = get_bufidx_phase(accum_cnt_tmem, NUM_TMEM_BUFFERS)
 
-                        for kk in range(0, tl.cdiv(gk, BLOCK_SIZE_K)):
-                            smem_buf, smem_phase = get_bufidx_phase(accum_cnt_smem, NUM_SMEM_BUFFERS)
-                            tlx.barrier_wait(smem_full_bars[smem_buf], smem_phase)
-                            if NUM_CTAS == 2:
-                                tlx.barrier_arrive(cta_bars[smem_buf], 1, remote_cta_rank=0)
-                                tlx.barrier_wait(cta_bars[smem_buf], phase=smem_phase, pred=pred_cta0)
+                            for kk in range(0, tl.cdiv(gk, BLOCK_SIZE_K)):
+                                smem_buf, smem_phase = get_bufidx_phase(accum_cnt_smem, NUM_SMEM_BUFFERS)
+                                tlx.barrier_wait(smem_full_bars[smem_buf], smem_phase)
+                                if NUM_CTAS == 2:
+                                    tlx.barrier_arrive(cta_bars[smem_buf], 1, remote_cta_rank=0)
+                                    tlx.barrier_wait(cta_bars[smem_buf], phase=smem_phase, pred=pred_cta0)
+
+                                for group_id in tl.static_range(NUM_MMA_GROUPS):
+                                    acc_buf = group_id * NUM_TMEM_BUFFERS + tmem_buf
+                                    if kk == 0:
+                                        if NUM_CTAS == 2:
+                                            tlx.barrier_wait(tmem_empty_bars[acc_buf], tmem_phase ^ 1, pred=pred_cta0)
+                                        else:
+                                            tlx.barrier_wait(tmem_empty_bars[acc_buf], tmem_phase ^ 1)
+                                    if group_id == NUM_MMA_GROUPS - 1:
+                                        # tcgen05.commit covers every earlier MMA of this
+                                        # thread, so the last group releases the stage.
+                                        tlx.async_dot(
+                                            buffers_a[group_id * NUM_SMEM_BUFFERS + smem_buf],
+                                            tlx.local_trans(buffers_b[smem_buf]),
+                                            tmem_buffers[acc_buf],
+                                            use_acc=kk > 0,
+                                            mBarriers=[smem_empty_bars[smem_buf]],
+                                            two_ctas=NUM_CTAS == 2,
+                                            out_dtype=tl.float32,
+                                        )
+                                    else:
+                                        tlx.async_dot(
+                                            buffers_a[group_id * NUM_SMEM_BUFFERS + smem_buf],
+                                            tlx.local_trans(buffers_b[smem_buf]),
+                                            tmem_buffers[acc_buf],
+                                            use_acc=kk > 0,
+                                            two_ctas=NUM_CTAS == 2,
+                                            force_async=True,
+                                            out_dtype=tl.float32,
+                                        )
+                                accum_cnt_smem += 1
 
                             for group_id in tl.static_range(NUM_MMA_GROUPS):
-                                acc_buf = group_id * NUM_TMEM_BUFFERS + tmem_buf
-                                if kk == 0:
-                                    if NUM_CTAS == 2:
-                                        tlx.barrier_wait(tmem_empty_bars[acc_buf], tmem_phase ^ 1, pred=pred_cta0)
-                                    else:
-                                        tlx.barrier_wait(tmem_empty_bars[acc_buf], tmem_phase ^ 1)
-                                if group_id == NUM_MMA_GROUPS - 1:
-                                    # tcgen05.commit covers every earlier MMA of this
-                                    # thread, so the last group releases the stage.
-                                    tlx.async_dot(
-                                        buffers_a[group_id * NUM_SMEM_BUFFERS + smem_buf],
-                                        tlx.local_trans(buffers_b[smem_buf]),
-                                        tmem_buffers[acc_buf],
-                                        use_acc=kk > 0,
-                                        mBarriers=[smem_empty_bars[smem_buf]],
-                                        two_ctas=NUM_CTAS == 2,
-                                        out_dtype=tl.float32,
-                                    )
-                                else:
-                                    tlx.async_dot(
-                                        buffers_a[group_id * NUM_SMEM_BUFFERS + smem_buf],
-                                        tlx.local_trans(buffers_b[smem_buf]),
-                                        tmem_buffers[acc_buf],
-                                        use_acc=kk > 0,
-                                        two_ctas=NUM_CTAS == 2,
-                                        force_async=True,
-                                        out_dtype=tl.float32,
-                                    )
-                            accum_cnt_smem += 1
+                                tlx.tcgen05_commit(
+                                    tmem_full_bars[group_id * NUM_TMEM_BUFFERS + tmem_buf],
+                                    two_ctas=NUM_CTAS == 2,
+                                )
+                            accum_cnt_tmem += 1
+                            if DYNAMIC:
+                                accum_cnt_tile += 1
+                                tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars,
+                                                          tile_id_smem, NUM_CTAS, cluster_cta_rank)
+                            else:
+                                tile_idx = _next_tile(tile_idx, NUM_SM, NUM_CTAS, RING_FREE_LOCALITY, stride_end,
+                                                      clusters_per_die, total_tiles)
 
-                        for group_id in tl.static_range(NUM_MMA_GROUPS):
-                            tlx.tcgen05_commit(
-                                tmem_full_bars[group_id * NUM_TMEM_BUFFERS + tmem_buf],
-                                two_ctas=NUM_CTAS == 2,
-                            )
-                        accum_cnt_tmem += 1
-                        if DYNAMIC:
-                            accum_cnt_tile += 1
-                            tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem,
-                                                      NUM_CTAS, cluster_cta_rank)
-                        else:
-                            tile_idx += NUM_SM
-
-                last_problem_end += num_tiles
+                    last_problem_end += num_tiles
+                # A locality CTA that ran out of its own domain's tiles continues with the other domain's.
+                if LOCALITY:
+                    walking = tile_idx // NUM_CTAS < total_tiles
+                else:
+                    walking = tile_idx < 0
 
         with tlx.async_task(num_warps=1, num_regs=48):
             accum_cnt_tile = 0
             accum_cnt_pub = 1
             is_claimer = cluster_cta_rank == 0
             if DYNAMIC:
+                loc_first = 0
+                loc_end = 0
+                loc_slot = 0
                 if is_claimer:
-                    _publish_tile_idx(0, NUM_TILE_BUFFERS, tile_full_bars, tile_empty_bars, tile_id_smem,
-                                      tl.atomic_add(counter_ptr, 1, sem="relaxed"), NUM_CTAS)
+                    if STATIC_LOCALITY:
+                        # Only the claiming CTA takes a slot, once per cluster.
+                        loc_first, loc_end, loc_slot = _static_locality_slot(counter_ptr, die0_tiles, total_tiles,
+                                                                             clusters_per_die)
+                        first_tile = _static_locality_tile(0, loc_first, loc_end, loc_slot, clusters_per_die,
+                                                           total_tiles)
+                    else:
+                        first_tile = _claim_cluster_tile(counter_ptr, LOCALITY, die0_tiles, total_tiles)
+                    _publish_tile_idx(0, NUM_TILE_BUFFERS, tile_full_bars, tile_empty_bars, tile_id_smem, first_tile,
+                                      NUM_CTAS)
+                tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem, NUM_CTAS,
+                                          cluster_cta_rank)
+            elif RING_FREE_LOCALITY:
+                if is_claimer:
+                    loc_first, loc_end_c, loc_slot = _static_locality_slot(counter_ptr, die0_tiles, total_tiles,
+                                                                           clusters_per_die)
+                    _publish_tile_idx(
+                        0, NUM_TILE_BUFFERS, tile_full_bars, tile_empty_bars, tile_id_smem,
+                        _static_locality_tile(0, loc_first, loc_end_c, loc_slot, clusters_per_die, total_tiles),
+                        NUM_CTAS)
                 tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem, NUM_CTAS,
                                           cluster_cta_rank)
             else:
                 tile_idx = tl.program_id(0)
-            last_problem_end = 0
+            # Ring-free locality: the end of the domain this cluster strides through.
+            stride_end = tl.where(tile_idx // NUM_CTAS < die0_tiles, die0_tiles, total_tiles)
             accum_cnt = 0
             accum_cnt_outer = 0
-            row_base = 0
             if not FUSED:
                 desc_a_ptrs = tlx.allocate_tensor_descriptor(num=NUM_SMEM_BUFFERS + 1)
                 desc_b_ptrs = tlx.allocate_tensor_descriptor(num=NUM_SMEM_BUFFERS + 1)
 
-            for g in range(group_size):
-                gm = tl.load(group_gemm_sizes + g * 3)
-                gn = tl.load(group_gemm_sizes + g * 3 + 1)
-                gk = tl.load(group_gemm_sizes + g * 3 + 2)
-                num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
-                if NUM_CTAS == 2:
-                    num_m_tiles = (num_m_tiles + 1) & ~1
-                num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
-                num_k_tiles = tl.cdiv(gk, BLOCK_SIZE_K)
-                num_tiles = num_m_tiles * num_n_tiles
+            walking = tile_idx >= 0
+            while walking:
+                g_start, g_end, last_problem_end, row_base = _group_walk_start(tile_idx, NUM_CTAS, LOCALITY, die0_tiles,
+                                                                               die0_groups, die0_rows, group_size)
+                for g in range(g_start, g_end):
+                    gm = tl.load(group_gemm_sizes + g * 3)
+                    gn = tl.load(group_gemm_sizes + g * 3 + 1)
+                    gk = tl.load(group_gemm_sizes + g * 3 + 2)
+                    num_m_tiles = tl.cdiv(gm, BLOCK_SIZE_M)
+                    if NUM_CTAS == 2:
+                        num_m_tiles = (num_m_tiles + 1) & ~1
+                    num_n_tiles = tl.cdiv(gn, BLOCK_SIZE_N)
+                    num_k_tiles = tl.cdiv(gk, BLOCK_SIZE_K)
+                    num_tiles = num_m_tiles * num_n_tiles
 
-                if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                    if FUSED:
-                        # Host descriptors span all groups: A is [sum(M), K], B is [G * N, K].
-                        a_row_base = row_base
-                        b_row_base = g * gn
-                    else:
-                        lda = tl.load(group_lds + g * 3)
-                        ldb = tl.load(group_lds + g * 3 + 1)
-                        a_ptr = tl.load(group_a_ptrs + g).to(tl.pointer_type(dtype))
-                        b_ptr = tl.load(group_b_ptrs + g).to(tl.pointer_type(dtype))
-                        desc_buf, _ = get_bufidx_phase(accum_cnt_outer, NUM_SMEM_BUFFERS + 1)
-
-                        tlx.make_tensor_descriptor(
-                            desc_ptr=desc_a_ptrs[desc_buf],
-                            base=a_ptr,
-                            shape=[gm, gk],
-                            strides=[lda, 1],
-                            block_shape=[BLOCK_M_SPLIT, BLOCK_SIZE_K],
-                        )
-                        tlx.make_tensor_descriptor(
-                            desc_ptr=desc_b_ptrs[desc_buf],
-                            base=b_ptr,
-                            shape=[gn, gk],
-                            strides=[ldb, 1],
-                            block_shape=[BLOCK_SIZE_N // NUM_CTAS, BLOCK_SIZE_K],
-                        )
-                        a_row_base = 0
-                        b_row_base = 0
-
-                    while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
-                        if DYNAMIC:
-                            # Claim the next tile now so the atomic overlaps this tile's loads. The
-                            # claim past the last tile ends every task's loop.
-                            if is_claimer:
-                                _publish_tile_idx(accum_cnt_pub, NUM_TILE_BUFFERS, tile_full_bars, tile_empty_bars,
-                                                  tile_id_smem, tl.atomic_add(counter_ptr, 1, sem="relaxed"), NUM_CTAS)
-                            accum_cnt_pub += 1
-                        tile_idx_in_gemm = tile_idx - last_problem_end
-                        if N_FIRST:
-                            pair_idx = tile_idx_in_gemm // NUM_CTAS
-                            tile_n_idx = pair_idx % num_n_tiles
-                            tile_m_idx = (pair_idx // num_n_tiles) * NUM_CTAS + tile_idx_in_gemm % NUM_CTAS
-                        else:
-                            tile_m_idx = tile_idx_in_gemm % num_m_tiles
-                            tile_n_idx = tile_idx_in_gemm // num_m_tiles
-
+                    if tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
                         if FUSED:
-                            a_desc = a_full_desc
-                            b_desc = b_full_desc
+                            # Host descriptors span all groups: A is [sum(M), K], B is [G * N, K].
+                            a_row_base = row_base
+                            b_row_base = g * gn
                         else:
-                            a_desc = tlx.reinterpret_tensor_descriptor(
+                            lda = tl.load(group_lds + g * 3)
+                            ldb = tl.load(group_lds + g * 3 + 1)
+                            a_ptr = tl.load(group_a_ptrs + g).to(tl.pointer_type(dtype))
+                            b_ptr = tl.load(group_b_ptrs + g).to(tl.pointer_type(dtype))
+                            desc_buf, _ = get_bufidx_phase(accum_cnt_outer, NUM_SMEM_BUFFERS + 1)
+
+                            tlx.make_tensor_descriptor(
                                 desc_ptr=desc_a_ptrs[desc_buf],
+                                base=a_ptr,
+                                shape=[gm, gk],
+                                strides=[lda, 1],
                                 block_shape=[BLOCK_M_SPLIT, BLOCK_SIZE_K],
-                                dtype=dtype,
                             )
-                            b_desc = tlx.reinterpret_tensor_descriptor(
+                            tlx.make_tensor_descriptor(
                                 desc_ptr=desc_b_ptrs[desc_buf],
+                                base=b_ptr,
+                                shape=[gn, gk],
+                                strides=[ldb, 1],
                                 block_shape=[BLOCK_SIZE_N // NUM_CTAS, BLOCK_SIZE_K],
-                                dtype=dtype,
                             )
+                            a_row_base = 0
+                            b_row_base = 0
 
-                        offs_am = a_row_base + tile_m_idx * BLOCK_SIZE_M
-                        offs_bn = b_row_base + tile_n_idx * BLOCK_SIZE_N
-                        if NUM_CTAS == 2:
-                            offs_bn += cluster_cta_rank * (BLOCK_SIZE_N // 2)
+                        while tile_idx >= last_problem_end and tile_idx < last_problem_end + num_tiles:
+                            if DYNAMIC:
+                                # Claim the next tile now so the atomic overlaps this tile's loads. The
+                                # claim past the last tile ends every task's loop.
+                                if is_claimer:
+                                    if STATIC_LOCALITY:
+                                        next_tile = _static_locality_tile(accum_cnt_pub, loc_first, loc_end, loc_slot,
+                                                                          clusters_per_die, total_tiles)
+                                    else:
+                                        next_tile = _claim_cluster_tile(counter_ptr, LOCALITY, die0_tiles, total_tiles)
+                                    _publish_tile_idx(accum_cnt_pub, NUM_TILE_BUFFERS, tile_full_bars, tile_empty_bars,
+                                                      tile_id_smem, next_tile, NUM_CTAS)
+                                accum_cnt_pub += 1
+                            tile_idx_in_gemm = tile_idx - last_problem_end
+                            if N_FIRST:
+                                pair_idx = tile_idx_in_gemm // NUM_CTAS
+                                tile_n_idx = pair_idx % num_n_tiles
+                                tile_m_idx = (pair_idx // num_n_tiles) * NUM_CTAS + tile_idx_in_gemm % NUM_CTAS
+                            else:
+                                tile_m_idx = tile_idx_in_gemm % num_m_tiles
+                                tile_n_idx = tile_idx_in_gemm // num_m_tiles
 
-                        for kk in range(0, num_k_tiles):
-                            buf, phase = get_bufidx_phase(accum_cnt, NUM_SMEM_BUFFERS)
-                            tlx.barrier_wait(smem_empty_bars[buf], phase ^ 1)
-                            tlx.barrier_expect_bytes(
-                                smem_full_bars[buf],
-                                tlx.size_of(dtype) * (BLOCK_SIZE_M + BLOCK_SIZE_N // NUM_CTAS) * BLOCK_SIZE_K,
-                            )
-                            for group_id in tl.static_range(NUM_MMA_GROUPS):
-                                tlx.async_descriptor_load(
-                                    a_desc,
-                                    buffers_a[group_id * NUM_SMEM_BUFFERS + buf],
-                                    [offs_am + group_id * BLOCK_M_SPLIT, kk * BLOCK_SIZE_K],
-                                    smem_full_bars[buf],
-                                    eviction_policy=A_EVICT,
+                            if FUSED:
+                                a_desc = a_full_desc
+                                b_desc = b_full_desc
+                            else:
+                                a_desc = tlx.reinterpret_tensor_descriptor(
+                                    desc_ptr=desc_a_ptrs[desc_buf],
+                                    block_shape=[BLOCK_M_SPLIT, BLOCK_SIZE_K],
+                                    dtype=dtype,
                                 )
-                            tlx.async_descriptor_load(
-                                b_desc,
-                                buffers_b[buf],
-                                [offs_bn, kk * BLOCK_SIZE_K],
-                                smem_full_bars[buf],
-                                eviction_policy=B_EVICT,
-                            )
-                            accum_cnt += 1
+                                b_desc = tlx.reinterpret_tensor_descriptor(
+                                    desc_ptr=desc_b_ptrs[desc_buf],
+                                    block_shape=[BLOCK_SIZE_N // NUM_CTAS, BLOCK_SIZE_K],
+                                    dtype=dtype,
+                                )
 
-                        if DYNAMIC:
-                            accum_cnt_tile += 1
-                            tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars, tile_id_smem,
-                                                      NUM_CTAS, cluster_cta_rank)
-                        else:
-                            tile_idx += NUM_SM
+                            offs_am = a_row_base + tile_m_idx * BLOCK_SIZE_M
+                            offs_bn = b_row_base + tile_n_idx * BLOCK_SIZE_N
+                            if NUM_CTAS == 2:
+                                offs_bn += cluster_cta_rank * (BLOCK_SIZE_N // 2)
 
-                    accum_cnt_outer += 1
-                last_problem_end += num_tiles
-                row_base += gm
+                            for kk in range(0, num_k_tiles):
+                                buf, phase = get_bufidx_phase(accum_cnt, NUM_SMEM_BUFFERS)
+                                tlx.barrier_wait(smem_empty_bars[buf], phase ^ 1)
+                                tlx.barrier_expect_bytes(
+                                    smem_full_bars[buf],
+                                    tlx.size_of(dtype) * (BLOCK_SIZE_M + BLOCK_SIZE_N // NUM_CTAS) * BLOCK_SIZE_K,
+                                )
+                                for group_id in tl.static_range(NUM_MMA_GROUPS):
+                                    tlx.async_descriptor_load(
+                                        a_desc,
+                                        buffers_a[group_id * NUM_SMEM_BUFFERS + buf],
+                                        [offs_am + group_id * BLOCK_M_SPLIT, kk * BLOCK_SIZE_K],
+                                        smem_full_bars[buf],
+                                        eviction_policy=A_EVICT,
+                                    )
+                                tlx.async_descriptor_load(
+                                    b_desc,
+                                    buffers_b[buf],
+                                    [offs_bn, kk * BLOCK_SIZE_K],
+                                    smem_full_bars[buf],
+                                    eviction_policy=B_EVICT,
+                                )
+                                accum_cnt += 1
+
+                            if DYNAMIC:
+                                accum_cnt_tile += 1
+                                tile_idx = _read_tile_idx(accum_cnt_tile, NUM_TILE_BUFFERS, tile_full_bars,
+                                                          tile_id_smem, NUM_CTAS, cluster_cta_rank)
+                            else:
+                                tile_idx = _next_tile(tile_idx, NUM_SM, NUM_CTAS, RING_FREE_LOCALITY, stride_end,
+                                                      clusters_per_die, total_tiles)
+
+                        accum_cnt_outer += 1
+                    last_problem_end += num_tiles
+                    row_base += gm
+                # A locality CTA that ran out of its own domain's tiles continues with the other domain's.
+                if LOCALITY:
+                    walking = tile_idx // NUM_CTAS < total_tiles
+                else:
+                    walking = tile_idx < 0
 
 
 def _fused_layout(group_a, group_b):
@@ -758,9 +908,30 @@ def _make_grouped_gemm_args(group_a, group_b):
 _TL_DTYPES = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16}
 
 
+def _locality_split(shapes, config, die0_groups):
+    """(cluster tiles of the first ``die0_groups`` groups, cluster tiles of all groups, ``die0_groups``,
+    rows of the first ``die0_groups`` groups), with tiles numbered as the kernel numbers them."""
+    tiles = []
+    for m, n, _ in shapes:
+        m_tiles = _cdiv(m, config["BLOCK_SIZE_M"])
+        if config["NUM_CTAS"] == 2:
+            m_tiles = (m_tiles + 1) & ~1
+        tiles.append(m_tiles * _cdiv(n, config["BLOCK_SIZE_N"]) // config["NUM_CTAS"])
+    return sum(tiles[:die0_groups]), sum(tiles), die0_groups, sum(m for m, _, _ in shapes[:die0_groups])
+
+
 def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, group_size, config, dtype, desc_sources,
-                         fused):
+                         fused, num_sms=None, locality_split=None, static_locality=False):
+    """``locality_split=(die0_tiles, total_tiles)`` from ``_locality_split`` makes each CTA claim the
+    tiles of groups on its own locality domain first: the first groups on domain 0, the rest on domain 1.
+    ``static_locality`` assigns each cluster a fixed stride through its domain's tiles instead of
+    claiming every tile from a per-domain counter."""
     dynamic = config["DYNAMIC"]
+    if locality_split is not None and not dynamic and not static_locality:
+        raise ValueError("dynamic locality scheduling needs a DYNAMIC config")
+    die0_tiles, total_tiles, die0_groups, die0_rows = locality_split or (0, 0, 0, 0)
+    if static_locality and (num_sms or _get_num_sms(d_a_ptrs.device.index)) // config["NUM_CTAS"] % 2:
+        raise ValueError("static locality scheduling needs an even number of clusters")
     block_m_split = config["BLOCK_SIZE_M"] // config["NUM_MMA_GROUPS"]
     a_src, b_src, c_src = desc_sources
     a_full_desc = TensorDescriptor.from_tensor(a_src, [block_m_split, config["BLOCK_SIZE_K"]])
@@ -773,14 +944,16 @@ def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, g
     with torch.cuda.device(device):
         triton.set_allocator(_alloc_tma_descriptor_buffer)
         device_index = torch.cuda.current_device()
-        num_sms = _get_num_sms(device_index)
+        if num_sms is None:
+            num_sms = _get_num_sms(device_index)
         num_sms -= num_sms % num_ctas
         if num_sms == 0:
             raise RuntimeError(f"sm107 grouped GEMM needs at least {num_ctas} SMs")
 
-        if dynamic:
+        if dynamic or locality_split is not None:
             # Zeroed on the launch stream, so graph replays restart from tile 0.
-            counter = torch.zeros(1, dtype=torch.int32, device=device)
+            # [dynamic claim counter per domain, static slot counter per domain]
+            counter = torch.zeros(4 if locality_split else 1, dtype=torch.int32, device=device)
         else:
             counter = group_sizes
         grouped_gemm_kernel[(num_sms, )](
@@ -794,6 +967,11 @@ def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, g
             a_full_desc,
             b_full_desc,
             c_full_desc,
+            die0_tiles,
+            total_tiles,
+            num_sms // num_ctas // 2,
+            die0_groups,
+            die0_rows,
             NUM_SM=num_sms,
             BLOCK_SIZE_M=config["BLOCK_SIZE_M"],
             BLOCK_SIZE_N=config["BLOCK_SIZE_N"],
@@ -811,6 +989,8 @@ def _launch_grouped_gemm(d_a_ptrs, d_b_ptrs, d_c_ptrs, group_sizes, group_lds, g
             DYNAMIC=dynamic,
             NUM_TILE_BUFFERS=_NUM_TILE_BUFFERS,
             FUSED=fused,
+            LOCALITY=locality_split is not None,
+            STATIC_LOCALITY=static_locality and locality_split is not None,
             num_warps=config["num_warps"],
             num_stages=1,
             ctas_per_cga=(num_ctas, 1, 1) if num_ctas > 1 else None,

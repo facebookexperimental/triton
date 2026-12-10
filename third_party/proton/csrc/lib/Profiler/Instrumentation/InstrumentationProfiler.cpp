@@ -209,7 +209,9 @@ void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
 void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                                                  uint64_t functionId,
                                                  uint8_t *buffer, size_t size) {
-  if (!buffer || !hostBuffer)
+  // A kernel without profiling scratch may see the previous launch's buffer.
+  if (!buffer || !hostBuffer ||
+      functionMetadata.at(functionId).getScratchMemorySize() == 0)
     return;
 
   void *device = runtime->getDevice();

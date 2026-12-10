@@ -1,0 +1,111 @@
+[
+  {
+    "date": "20261107",
+    "platform": "h100",
+    "op": "flash_attn_varlen",
+    "direction": "fwd",
+    "title": "Varlen attention throughput recovered",
+    "detail": "The affected BF16 case recovered in the 11/07 nightly. A paired H100 retest measured 250.60 to 327.22 TFLOP/s across the bundle; it did not isolate one upstream patch.",
+    "pr": 4639,
+    "issues": [
+      4887
+    ]
+  },
+  {
+    "date": "20261114",
+    "platform": "b200",
+    "op": "norm_fwd",
+    "direction": "fwd",
+    "title": "MXFP8 LayerNorm division restored",
+    "detail": "The fix keeps the per-row division instead of replacing it with a reciprocal multiply. A same-GPU retest on main restored the 4096 × 256 case to its pre-regression speed.",
+    "pr": 4997,
+    "issues": [
+      4923
+    ]
+  },
+  {
+    "date": "20261114",
+    "platform": "b200",
+    "op": "norm_fwd",
+    "direction": "fwd",
+    "title": "NVFP4 LayerNorm occupancy restored",
+    "detail": "Capping registers for the affected 16-row LayerNorm tiles lets five CTAs fit per SM again. The 131072 × 384 case went from 4.276 to 4.681 TFLOP/s in the PR benchmark.",
+    "pr": 5039,
+    "issues": [
+      4992
+    ]
+  },
+  {
+    "date": "20261114",
+    "platform": "b200",
+    "op": "norm_fwd",
+    "direction": "bwd",
+    "title": "RMSNorm backward division restored",
+    "detail": "Keeping the runtime divisor for multi-row blocks restores the earlier reduction schedule. A same-GPU retest on main confirmed recovery for the 1048576 × 384 case.",
+    "pr": 4986,
+    "issues": [
+      4922
+    ]
+  },
+  {
+    "date": "20261117",
+    "platform": "b200",
+    "op": "mm",
+    "direction": "fwd",
+    "title": "Unnecessary split-K removed",
+    "detail": "The heuristic stops splitting K when the output tiles already fill the GPU. The BF16 2048 × 4096 × 1152 case went from 275 to 895 TFLOP/s in the PR benchmark.",
+    "pr": 5018,
+    "issues": [
+      4994
+    ]
+  },
+  {
+    "date": "20261117",
+    "platform": "mi350",
+    "op": "flash_attn",
+    "direction": "bwd",
+    "title": "Register pressure trackers disabled for D64 backward",
+    "detail": "The non-causal D64 case went from 476–481 to 543–544 TFLOP/s in the PR benchmark. The published nightly does not show that recovery.",
+    "pr": 5027,
+    "issues": [
+      4993
+    ]
+  },
+  {
+    "date": "20261120",
+    "platform": "mi350",
+    "op": "norm_residual_norm",
+    "direction": "fwd",
+    "title": "Compiled reference fixed",
+    "detail": "Dynamo no longer falls back to a slower eager reference after reaching its recompile limit. The faster reference accounts for most of the drop from 2.95× to 1.19×. The five slower TLX cases are a separate signal.",
+    "pr": 5240,
+    "issues": [
+      5238,
+      5239
+    ]
+  },
+  {
+    "date": "20261125",
+    "platform": "h100",
+    "op": "norm_fwd",
+    "direction": "bwd",
+    "title": "Hopper normalization backward recovered",
+    "detail": "The fix keeps LLVM SLP vectorization on the affected kernels. The BF16 softmax 1048576 × 384 and LayerNorm 1024 × 16384 cases both regained their previous throughput in the 11/25 nightly.",
+    "pr": 5378,
+    "issues": [
+      5349
+    ]
+  },
+  {
+    "date": "20261125",
+    "platform": "mi350",
+    "op": "flash_attn",
+    "direction": "fwd",
+    "title": "Short ragged attention recovered",
+    "detail": "A smaller query tile restored both affected BF16 forward shapes in the 11/25 nightly: 22 × 1 × 150 × 128 and 16 × 1 × 400 × 128.",
+    "pr": 5417,
+    "issues": [
+      5226
+    ]
+  }
+]
