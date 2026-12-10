@@ -143,6 +143,30 @@ matching while result and after-region argument, and the after-region
 After rewriting, runs dead code elimination and removes orphaned operations
 that are no longer referenced after partitioning.
 
+### Step 6b: Partition-major order (`serializeDataPartitionedOps`) and shared epilogue loads
+
+After cleanup, each straight-line segment is rebuilt in partition-major order
+(all of partition 0, then all of partition 1), so independent partitions do not
+interleave op by op. Ops that belong to no partition sort first, and
+`reorderLoadsToFirstUse` afterwards groups the block's loads after its first
+load. For a small load that no partition owns but both use, typically an addmm
+bias row (`[1, BLOCK_N / EPILOGUE_SUBTILE]`, no row dimension, so it is not
+sliced), that kept every subtile's bias vector live through both partitions'
+epilogues: 256 fp32 registers per thread at `EPILOGUE_SUBTILE=8`, and ptxas
+(-O1 and above) then miscompiled the packed `add.f32x2` that adds it.
+`rematerializeSharedChains` therefore gives each partition its own copy of
+such a chain: a pointer or descriptor load of at most 256 elements that is
+rank 1 or has a size-1 dimension, followed only by `extf`/`truncf`/
+`convert_layout`/`broadcast`/`expand_dims`/`trans`/`reshape`, each copy sorted
+right before its first use in its partition. The copies are tagged
+`tt.data_partition_remat` so `reorderLoadsToFirstUse` leaves them in place.
+Blocks that issue MMAs directly are skipped, so a shared mainloop operand
+stays one load. That includes a persistent tile-loop body whose K loop folded
+away (K == BLOCK_K); those kernels keep the old order (correct in testing, but
+still spilling). The second partition's copy reads after the
+first partition's epilogue stores; like the rest of the partition-major order,
+this assumes epilogue input loads do not alias the output tile.
+
 ### Step 7: Conditional TMEM rescale materialization
 
 FA forward represents its optional accumulator rescale as an eager SSA select
@@ -316,6 +340,12 @@ leaves `PV1` in the epilogue. The rewrite is opt-in and only applies when there
 are exactly two data partitions.
 
 ## Regression Tests
+
+- `test/Hopper/WarpSpecialization/ws_data_partition_remat_shared_bias.mlir`
+  uses the real pre-partition IR of a 2-CTA `256x256x64`, `EPILOGUE_SUBTILE=8`,
+  DP=2 addmm, with a pointer bias and with a TMA bias. It checks 16 bias loads
+  (one per subtile per partition), each right before its add, with partition 1
+  reloading partition 0's addresses.
 
 - `test/Hopper/WarpSpecialization/ws_data_partition_inplace_acc_token.mlir`
   covers an HSTU self-attention forward accumulator initialized before its

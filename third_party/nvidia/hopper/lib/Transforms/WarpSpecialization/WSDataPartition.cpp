@@ -11,6 +11,7 @@
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <map>
 #include <optional>
 
 using namespace mlir::triton;
@@ -25,6 +26,10 @@ namespace mlir {
 
 static const char *kDataPartitionAttrName = "tt.data_partition_factor";
 static const char *kDataPartitionIdAttrName = "tt.data_partition_id";
+// Marks a load rematerialized per data partition by
+// rematerializeSharedChains, so reorderLoadsToFirstUse keeps it next to its
+// use. Removed at the end of doDataPartition.
+static const char *kRematerializedLoadAttrName = "tt.data_partition_remat";
 
 static void remapAutoWSAnnotations(Operation *op, unsigned partition,
                                    unsigned numPartitions) {
@@ -2567,7 +2572,8 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
     // Collect load ops in block order.
     SmallVector<Operation *> loads;
     for (auto &op : block->getOperations()) {
-      if (isa<DescriptorLoadOp, LoadOp>(&op))
+      if (isa<DescriptorLoadOp, LoadOp>(&op) &&
+          !op.hasAttr(kRematerializedLoadAttrName))
         loads.push_back(&op);
     }
 
@@ -2629,6 +2635,125 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
   });
 }
 
+// A small broadcast-vector load, pointer or TMA (e.g. an addmm bias row, which
+// has no row dimension and so is not sliced), and the pure register ops that
+// turn it into an operand of the sliced epilogue.
+static bool isRematerializableSharedLoad(Operation *op) {
+  if (!isa<triton::LoadOp, DescriptorLoadOp>(op) || op->getNumResults() != 1)
+    return false;
+  if (auto load = dyn_cast<triton::LoadOp>(op); load && load.getIsVolatile())
+    return false;
+  auto ty = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  return ty && ty.getNumElements() <= 256 &&
+         (ty.getRank() == 1 || llvm::is_contained(ty.getShape(), 1));
+}
+
+static bool isRematerializableSharedOp(Operation *op) {
+  if (op->getNumRegions() != 0 || op->getNumResults() != 1)
+    return false;
+  return isRematerializableSharedLoad(op) ||
+         isa<arith::ExtFOp, arith::TruncFOp, ConvertLayoutOp, BroadcastOp,
+             ExpandDimsOp, TransOp, ReshapeOp>(op);
+}
+
+// serializeDataPartitionedOps orders a segment by data partition and emits
+// ops that belong to no partition first. A small load shared by every data
+// partition (a bias subtile) then becomes live across all partitions'
+// epilogues: with 8 epilogue subtiles and 2 data partitions that is 8
+// [1, BLOCK_N / 8] vectors broadcast to every row, i.e. 256 fp32 registers per
+// thread held through the whole epilogue. Under that pressure ptxas (-O1 and
+// above) miscompiles the packed add.f32x2 that combines them with the
+// accumulator (odd lanes take another pair's value). Give each data partition
+// its own copy of such a chain, placed right before its first use there, so a
+// copy lives only for one subtile. Returns the new ops, which the caller adds
+// to the segment.
+static SmallVector<Operation *>
+rematerializeSharedChains(SmallVectorImpl<Operation *> &candidates,
+                          DenseMap<Operation *, int64_t> &partitionId,
+                          DenseMap<Operation *, unsigned> &order) {
+  SmallVector<Operation *> created;
+  DenseSet<Operation *> candidateSet(candidates.begin(), candidates.end());
+  DenseSet<Operation *> visited;
+  // Epilogue only: a block that issues MMAs directly is a K-loop body, where
+  // a shared operand (e.g. a block scale) must stay a single load.
+  Block *block = candidates.front()->getBlock();
+  if (llvm::any_of(*block, [](Operation &op) {
+        return isa<ttng::MMAv5OpInterface, ttng::WarpGroupDotOp, DotOp>(&op);
+      }))
+    return created;
+  for (Operation *root : candidates) {
+    if (!isRematerializableSharedLoad(root) || partitionId.count(root) ||
+        visited.contains(root))
+      continue;
+    // Forward closure through unpartitioned rematerializable ops.
+    SetVector<Operation *> chain;
+    chain.insert(root);
+    bool ok = true;
+    for (unsigned i = 0; i < chain.size() && ok; ++i)
+      for (Operation *user : chain[i]->getUsers()) {
+        if (!candidateSet.contains(user)) {
+          ok = false;
+          break;
+        }
+        if (partitionId.count(user))
+          continue;
+        if (!isRematerializableSharedOp(user)) {
+          ok = false;
+          break;
+        }
+        chain.insert(user);
+      }
+    visited.insert(chain.begin(), chain.end());
+    if (!ok)
+      continue;
+    // The partitioned users of the chain, and the first of them per partition.
+    std::map<int64_t, unsigned> firstUse;
+    for (Operation *op : chain)
+      for (Operation *user : op->getUsers())
+        if (auto it = partitionId.find(user); it != partitionId.end()) {
+          unsigned o = order.lookup(user);
+          auto [pos, inserted] = firstUse.try_emplace(it->second, o);
+          if (!inserted)
+            pos->second = std::min(pos->second, o);
+        }
+    if (firstUse.size() < 2)
+      continue;
+    SmallVector<Operation *> chainOps(chain.begin(), chain.end());
+    // The original chain serves the first partition; it moves next to that
+    // partition's first use (order - 1 sorts it just before that user).
+    auto firstIt = firstUse.begin();
+    for (Operation *op : chainOps) {
+      partitionId[op] = firstIt->first;
+      order[op] = firstIt->second - 1;
+    }
+    root->setAttr(kRematerializedLoadAttrName,
+                  UnitAttr::get(root->getContext()));
+    for (auto it = std::next(firstUse.begin()); it != firstUse.end(); ++it) {
+      int64_t id = it->first;
+      IRMapping mapping;
+      OpBuilder builder(chainOps.back());
+      builder.setInsertionPointAfter(chainOps.back());
+      for (Operation *op : chainOps) {
+        Operation *clone = builder.clone(*op, mapping);
+        clone->setAttr(kDataPartitionIdAttrName,
+                       builder.getI32IntegerAttr(static_cast<int32_t>(id)));
+        partitionId[clone] = id;
+        order[clone] = it->second - 1;
+        created.push_back(clone);
+      }
+      for (Operation *op : chainOps) {
+        Value newResult = mapping.lookup(op->getResult(0));
+        op->getResult(0).replaceUsesWithIf(newResult, [&](OpOperand &use) {
+          auto pid = partitionId.find(use.getOwner());
+          return pid != partitionId.end() && pid->second == id &&
+                 !chain.contains(use.getOwner());
+        });
+      }
+    }
+  }
+  return created;
+}
+
 // Recursive slicing inserts each clone beside its source operation.  With two
 // data partitions this leaves independent chains interleaved operation by
 // operation, extending the live ranges of both partitions.  In FA forward the
@@ -2641,11 +2766,15 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
     auto serializeSegment = [&](SmallVector<Operation *> &candidates) {
       if (candidates.empty())
         return;
+      // Rematerialized chains are appended to `candidates` below; the segment
+      // still ends where it ended on entry.
+      Operation *anchor = candidates.back()->getNextNode();
 
       DenseMap<Operation *, unsigned> originalOrder;
       DenseMap<Operation *, int64_t> partitionId;
       for (auto [index, op] : llvm::enumerate(candidates)) {
-        originalOrder[op] = index;
+        // Even slots, so a rematerialized chain can sort just before a user.
+        originalOrder[op] = 2 * index + 2;
         if (auto id = op->getAttrOfType<IntegerAttr>(kDataPartitionIdAttrName))
           partitionId[op] = id.getInt();
       }
@@ -2685,6 +2814,10 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
         }
       }
 
+      for (Operation *op :
+           rematerializeSharedChains(candidates, partitionId, originalOrder))
+        candidates.push_back(op);
+
       // Rebuild the straight-line segment, not just marked operations.
       // Region-bearing dataflow operations such as tt.reduce can be
       // definitions or users of a marked value. Keeping them in the
@@ -2717,7 +2850,6 @@ static void serializeDataPartitionedOps(triton::FuncOp &funcOp) {
         ordered.push_back(best);
       }
 
-      Operation *anchor = candidates.back()->getNextNode();
       for (Operation *op : ordered) {
         if (anchor)
           op->moveBefore(anchor);
@@ -3088,6 +3220,8 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
   // Reorder loads so they are closer to their first use. After data
   // partitioning, duplicated loads may end up far from their consumers.
   reorderLoadsToFirstUse(funcOp);
+  funcOp.walk(
+      [](Operation *op) { op->removeAttr(kRematerializedLoadAttrName); });
 
   return true;
 }
