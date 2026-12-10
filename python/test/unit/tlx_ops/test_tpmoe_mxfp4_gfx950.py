@@ -670,7 +670,7 @@ def _setup_failure_worker(rank, world, port):
     try:
         # One rank fails in its allocations, then in its peer mappings: every rank raises at once (a rank that raised
         # alone would leave the others in the next collective until the process-group timeout).
-        for stage in ("_alloc", "_open"):
+        for stage in ("_alloc", "_open_peers"):
             real = getattr(tb.TpExpertsWorkspace, stage)
             if rank == 1:
 
