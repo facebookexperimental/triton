@@ -934,7 +934,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %c_shape = arith.constant 256 : i32
     %c_stride0 = arith.constant 64 : i64
     %c_stride1 = arith.constant 1 : i64
-    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <bf16>, <64x64xbf16, #shared>
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : !tt.ptr<bf16>, !tt.tensordesc<64x64xbf16, #shared>
     // CHECK-DAG: %[[WARP_SHIFT:.*]] = llvm.mlir.constant(10 : i32) : i32
     // CHECK-DAG: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
     %1 = ttg.local_alloc : () -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
@@ -1001,7 +1001,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %c_shape = arith.constant 256 : i32
     %c_stride0 = arith.constant 64 : i64
     %c_stride1 = arith.constant 1 : i64
-    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <128x64xf16, #padded_desc>
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : !tt.ptr<f16>, !tt.tensordesc<128x64xf16, #padded_desc>
     // CHECK: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
     // CHECK-DAG: %[[INTERVAL:.*]] = llvm.mlir.constant(6 : i32) : i32
     // CHECK-DAG: %[[PADDING:.*]] = llvm.mlir.constant(2 : i32) : i32
@@ -1073,7 +1073,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %c_shape = arith.constant 256 : i32
     %c_stride0 = arith.constant 64 : i64
     %c_stride1 = arith.constant 1 : i64
-    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <bf16>, <128x64xbf16, #shared>
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : !tt.ptr<bf16>, !tt.tensordesc<128x64xbf16, #shared>
     // CHECK: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
     %1 = ttg.local_alloc : () -> !ttg.memdesc<256x64xbf16, #shared, #smem, mutable>
     %2 = ttg.memdesc_subslice %1[128, 0] : !ttg.memdesc<256x64xbf16, #shared, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable, 256x64>

@@ -257,8 +257,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %c_cols = arith.constant 64 : i32
     %c_stride0 = arith.constant 64 : i64
     %c_stride1 = arith.constant 1 : i64
-    %desc0 = tt.make_tensor_descriptor %arg0, [%c_rows, %c_cols], [%c_stride0, %c_stride1] : <f16>, <32x64xf16, #desc>
-    %desc1 = tt.make_tensor_descriptor %arg1, [%c_rows, %c_cols], [%c_stride0, %c_stride1] : <f16>, <32x64xf16, #desc>
+    %desc0 = tt.make_tensor_descriptor %arg0, [%c_rows, %c_cols], [%c_stride0, %c_stride1] : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #desc>
+    %desc1 = tt.make_tensor_descriptor %arg1, [%c_rows, %c_cols], [%c_stride0, %c_stride1] : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #desc>
     // [64:+8] pads each subview origin before adding the per-warp offset:
     // rows 64 and 160 start at elements 4608 and 11520, respectively.
     // LLVM: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem

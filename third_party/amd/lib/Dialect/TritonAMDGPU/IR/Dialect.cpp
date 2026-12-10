@@ -250,6 +250,22 @@ LogicalResult verifyTDMBuffer(Operation *op, triton::TensorDescType descTy,
   return success();
 }
 
+// Require the standard row-major mapping from offsets to coordinates.
+bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
+  auto ll = layout.getLinearComponent();
+  auto dims = llvm::to_vector(ll.getOutDimNames());
+  auto shape = llvm::to_vector_of<int64_t>(ll.getOutDimSizes());
+  auto perCTA = gpu::getShapePerCTA(layout, shape);
+  auto order =
+      llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(shape.size())));
+  auto offset = StringAttr::get(layout.getContext(), "offset");
+  return ll.sublayout({offset}, dims)
+      .equalIgnoringOutDimSizes(
+          triton::identityStandardND(
+              offset, llvm::to_vector_of<unsigned>(perCTA), order)
+              .transposeOuts(dims));
+}
+
 // Verify the descriptor and allocation carry a consistent TDM shared layout
 LogicalResult verifyTDMLayoutConsistency(Operation *op,
                                          triton::TensorDescType descTy,
@@ -294,9 +310,37 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
   auto descPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(descLayout);
   auto allocPad =
       llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(effectiveAllocLayout);
-  if (!compatible && descPad && allocPad)
-    compatible = descPad.getIntervals() == allocPad.getIntervals() &&
-                 descPad.getPaddings() == allocPad.getPaddings();
+  // Padded pairs must agree on order as well as padding: a transposed
+  // descriptor does not describe the allocation's physical layout even when
+  // the coordinate mappings coincide over the copied tile.
+  bool tdmSubviewLeniency = false;
+  if (!compatible && descPad && allocPad &&
+      descPad.getIntervals() == allocPad.getIntervals() &&
+      descPad.getPaddings() == allocPad.getPaddings() &&
+      (descRank != allocRank ||
+       descPad.getOrder() == allocPad.getOrder())) {
+    compatible = true;
+    // Defer precise subview/contiguity judgment to
+    // verifyTDMSharedMemorySubview and verifyTDMBlockFitsSharedMemory,
+    // mirroring upstream #12596: loads always defer; gathers, scatters and
+    // stores defer only for full-column subviews with canonical row-major
+    // mappings and matching CTA distribution.
+    if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(
+            op)) {
+      tdmSubviewLeniency = true;
+    } else if (isa<AsyncTDMGatherOp, AsyncTDMScatterOp,
+                   AsyncTDMCopyLocalToGlobalOp>(op)) {
+      auto descShape = llvm::to_vector_of<int64_t>(
+          descPad.getLinearComponent().getOutDimSizes());
+      auto allocShape = llvm::to_vector_of<int64_t>(
+          allocPad.getLinearComponent().getOutDimSizes());
+      bool sameColumns = ArrayRef(descShape).drop_front() ==
+                         ArrayRef(allocShape).drop_front();
+      tdmSubviewLeniency = sameColumns && isCanonicalRowMajor(descPad) &&
+                           isCanonicalRowMajor(allocPad) &&
+                           descPad.getCGALayout() == allocPad.getCGALayout();
+    }
+  }
 
   if (!compatible && descRank <= allocRank &&
       descTy.getShape() != smemTy.getShape() &&
@@ -308,7 +352,13 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
                  effectiveAllocLayout;
   }
 
-  if (compatible && !descPartitioned && !allocPartitioned) {
+  // Same-layout swizzled pairs defer subview/contiguity judgment to
+  // verifyTDMSharedMemorySubview (upstream #12596); padded pairs do so only
+  // under the leniency granted above.
+  if (compatible && !descPartitioned && !allocPartitioned &&
+      !tdmSubviewLeniency &&
+      !(llvm::isa<gpu::SwizzledSharedEncodingAttr>(descLayout) &&
+        descLayout == allocLayout)) {
     auto tensorTy = RankedTensorType::get(smemTy.getShape(),
                                           smemTy.getElementType(), descLayout);
     auto expectedEncoding = gpu::updateEncodingForShape(
@@ -468,9 +518,6 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
       unwrapPinnedTDMLayout(smemTy.getEncoding()));
   if (swizzledEnc && swizzledEnc.getMaxPhase() != 1)
     return op->emitOpError("TDM does not support swizzling");
-
-  if (failed(verifyTDMSharedMemorySubview(op, smemTy)))
-    return failure();
 
   return success();
 }
@@ -2873,7 +2920,9 @@ LogicalResult AsyncTDMCopyGlobalToLocalOp::verify() {
       return failure();
   }
 
-  return verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy);
+  if (failed(verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+  return verifyTDMSharedMemorySubview(getOperation(), smemTy);
 }
 
 // -- AsyncCopyLocalToGlobalOp --
@@ -2942,6 +2991,8 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
       return failure();
     if (failed(
             verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy)))
+      return failure();
+    if (failed(verifyTDMSharedMemorySubview(getOperation(), smemTy)))
       return failure();
 
     if (tensorDescTy.getShape().size() != rank)
@@ -3025,7 +3076,9 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
              << ")";
   }
 
-  return verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy);
+  if (failed(verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+  return verifyTDMSharedMemorySubview(getOperation(), smemTy);
 }
 
 LogicalResult AsyncTDMScatterOp::verify() {
@@ -3098,7 +3151,9 @@ LogicalResult AsyncTDMScatterOp::verify() {
                                           smemTy, "scatter", "source")))
     return failure();
 
-  return verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy);
+  if (failed(verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+  return verifyTDMSharedMemorySubview(getOperation(), smemTy);
 }
 
 LogicalResult AsyncTDMGatherOp::verify() {
@@ -3171,7 +3226,9 @@ LogicalResult AsyncTDMGatherOp::verify() {
                                           smemTy, "gather", "destination")))
     return failure();
 
-  return verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy);
+  if (failed(verifyTDMLayoutConsistency(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+  return verifyTDMSharedMemorySubview(getOperation(), smemTy);
 }
 
 // -- UpdateTensorDescriptorOp --
