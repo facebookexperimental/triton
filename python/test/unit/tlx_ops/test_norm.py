@@ -285,6 +285,29 @@ def test_softmax(n, transpose):
     torch.testing.assert_close(dx.float(), expected, atol=1e-6, rtol=0.03)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_softmax_training(dtype):
+    torch.manual_seed(8)
+    x = torch.randn((9, 32769), device="cuda", dtype=dtype)
+    x[0, :4096] = -torch.inf
+    x[1, 4096:] = -torch.inf
+    x[2] = -torch.inf
+    x[3, :4096] = -torch.inf
+    x[3, 0] = torch.nan
+    x[4, 0] = torch.inf
+    x.requires_grad_()
+    dy = torch.randn_like(x)
+    for rows in (x, x[:, :384].contiguous()):
+        y = ops.softmax(rows)
+        ref = torch.softmax(rows.float(), -1).to(dtype)
+        g = dy[:, :rows.shape[1]].contiguous()
+        dx, = torch.autograd.grad(y, rows, g)
+        saved = y.detach().float()
+        expected = saved * (g.float() - (g.float() * saved).sum(-1, keepdim=True))
+        torch.testing.assert_close(y, ref, equal_nan=True)
+        torch.testing.assert_close(dx, expected.to(dtype), equal_nan=True)
+
+
 GEO_CASES = tuple(dict.fromkeys(s._replace(m=min(s.m, 128)) for s in GEO if s.family not in ("plain", "softmax")))
 
 
