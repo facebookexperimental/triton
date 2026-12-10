@@ -126,16 +126,16 @@ from ._normalization import (
 __all__ = [
     "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
     "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
-    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
-    "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate",
-    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
-    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
-    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
-    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
-    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4",
-    "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
+    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "all_gather", "all_to_all", "reduce_scatter",
+    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
+    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
+    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
+    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
+    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
+    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
+    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
+    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill",
+    "moe_nvfp4", "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -1313,11 +1313,14 @@ def norm_residual_norm(stream, branch, *, post_weight=None, post_norm_input_scal
 
 def all_reduce_workspace(max_numel, *, group=None, gather_bytes=0):
     """Peer-mapped buffers for the collectives of ``tlx.ops`` (``all_reduce``, ``all_reduce_norm_residual_norm``,
-    ``moe_finalize_sharded``, ``moe_mxfp4_mids_all_gather``) on the current device.
+    ``all_gather``, ``all_to_all``, ``reduce_scatter``, ``moe_finalize_sharded``, ``moe_mxfp4_mids_all_gather``) on
+    the current device.
 
     Collective over ``group`` (default: the world group of an initialized ``torch.distributed`` with one GPU per
     rank on one node). ``workspace.input(*shape)`` returns a view of the symmetric BF16 input buffer, which holds
-    ``max_numel`` elements; write the local partial into it and pass that view to the op. Calls on one workspace
+    ``max_numel`` elements; write the local partial into it and pass that view to the op. ``all_gather`` and
+    ``all_to_all`` move bytes and take any dtype: ``workspace.input(*shape, dtype=...)`` views the same
+    ``2 * max_numel`` bytes. Calls on one workspace
     must not overlap: issue them from one stream or order the streams, and give each concurrent stream its own
     workspace. A failure during setup raises on every rank.
     ``gather_bytes`` bounds the bytes one rank contributes to a ``moe_mxfp4_mids_all_gather`` call (the default 0
@@ -1367,6 +1370,118 @@ def all_reduce(x, workspace, *, out=None, space=None):
     check_inputs(spec, dtype=x.dtype, world=workspace.world)
     check_backward(spec, x, out)
     _check_enforced("all_reduce", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def _check_byte_collective_input(op, x, workspace):
+    import torch
+
+    if not isinstance(x, torch.Tensor) or not x.is_contiguous() or x.dim() < 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a contiguous tensor of at least one dimension")
+    if getattr(workspace, "closed", False):
+        raise InvalidInput(f"tlx.ops.{op} got a closed workspace")
+    if not hasattr(workspace, "holds") or not workspace.holds(x):
+        raise InvalidInput(f"tlx.ops.{op} expects the input to be workspace.input(...) of its workspace")
+
+
+def _check_collective_out(op, out, shape, x, block_bytes, strided_blocks=False):
+    """``out`` of ``shape`` and ``x``'s dtype and device, 16-byte aligned, not aliasing ``x``. With ``strided_blocks``
+    each dim-0 block must be contiguous and the blocks may sit at any 16-byte multiple apart without overlapping."""
+    import torch
+
+    if out is None:
+        return
+    ok = (isinstance(out, torch.Tensor) and tuple(out.shape) == tuple(shape) and out.dtype == x.dtype
+          and out.device == x.device and out.data_ptr() % 16 == 0 and not torch._C._overlaps(out, x))
+    if ok and strided_blocks:
+        ok = (out[0].is_contiguous() and out.stride(0) * out.element_size() % 16 == 0
+              and out.stride(0) * out.element_size() >= block_bytes)
+    elif ok:
+        ok = out.is_contiguous()
+    if not ok:
+        layout = "dim-0 blocks that are contiguous and 16-byte multiples apart" if strided_blocks else "contiguous"
+        raise InvalidInput(f"tlx.ops.{op} expects a 16-byte aligned out of shape {tuple(shape)} and dtype {x.dtype}, "
+                           f"{layout}, that does not alias the input")
+
+
+def all_gather(x, workspace, *, out=None, space=None):
+    """Concatenation along dim 0 of every rank's ``x``, in rank order, returned on every rank. Forward only.
+
+    ``x`` must be ``workspace.input(*x.shape, dtype=x.dtype)``; any dtype, as long as ``x`` is a whole number of
+    16-byte slices. The data is copied bit for bit, so the result is deterministic and the same on every rank.
+    Returns ``out`` (shape ``(world * x.shape[0], *x.shape[1:])``, contiguous, 16-byte aligned), filling it when
+    passed. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    _check_byte_collective_input("all_gather", x, workspace)
+    if x.numel() * x.element_size() % 16:
+        raise InvalidInput("tlx.ops.all_gather expects a whole number of 16-byte slices per rank")
+    _check_collective_out("all_gather", out, (workspace.world * x.shape[0], *x.shape[1:]), x, 0)
+    space_name, invariance = _normalize_space_arg("all_gather", space)
+    _check_single_config_space("all_gather", space_name)
+    fn, spec = impl_for("all_gather", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=workspace.world)
+    check_backward(spec, x, out)
+    _check_enforced("all_gather", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def all_to_all(x, workspace, *, out=None, space=None):
+    """Equal-split all-to-all: ``out[p]`` on rank ``r`` is ``x[r]`` of rank ``p``. Forward only.
+
+    ``x`` has ``world`` blocks along dim 0 and must be ``workspace.input(*x.shape, dtype=x.dtype)``; any dtype, as
+    long as a block is a whole number of 16-byte slices. ``out`` has ``x``'s shape; each ``out[p]`` must be
+    contiguous, but the blocks may be any 16-byte multiple apart, so a caller can receive into a row range of a larger
+    tensor (``recv[:, lo:hi]``). The data is copied bit for bit, so the result is deterministic. Returns ``out``,
+    filling it when passed. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    _check_byte_collective_input("all_to_all", x, workspace)
+    if x.shape[0] != workspace.world:
+        raise InvalidInput(f"tlx.ops.all_to_all expects {workspace.world} blocks along dim 0, got {x.shape[0]}")
+    block_bytes = x[0].numel() * x.element_size()
+    if block_bytes % 16:
+        raise InvalidInput("tlx.ops.all_to_all expects blocks of a whole number of 16-byte slices")
+    _check_collective_out("all_to_all", out, x.shape, x, block_bytes, strided_blocks=True)
+    space_name, invariance = _normalize_space_arg("all_to_all", space)
+    _check_single_config_space("all_to_all", space_name)
+    fn, spec = impl_for("all_to_all", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=workspace.world)
+    check_backward(spec, x, out)
+    _check_enforced("all_to_all", spec, invariance)
+    with torch.cuda.device(x.device):
+        return fn(x, workspace, out)
+
+
+def reduce_scatter(x, workspace, *, out=None, space=None):
+    """Sum of ``x`` over the ranks, scattered along dim 0: rank ``r`` gets rows ``[r * m, (r + 1) * m)`` of the sum,
+    ``m = x.shape[0] // world``. Forward only.
+
+    ``x`` is BF16 and must be ``workspace.input(*x.shape)``; dim 0 is a multiple of ``world`` and a partition is a
+    whole number of 16-byte slices. Each element is ``all_reduce``'s FP32 sum of the ranks' values, rounded to BF16:
+    bitwise equal to the matching rows of ``all_reduce`` of the same inputs and the same on every rank, for every
+    token count. Returns ``out``
+    (BF16, shape ``(m, *x.shape[1:])``, contiguous, 16-byte aligned), filling it when passed. Only
+    ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    _check_all_reduce_input("reduce_scatter", x, workspace)
+    W = workspace.world
+    if x.dim() < 1 or x.shape[0] % W or (x.numel() // W) % 8:
+        raise InvalidInput(f"tlx.ops.reduce_scatter expects dim 0 a multiple of {W} and partitions of a whole number "
+                           f"of 16-byte slices")
+    _check_collective_out("reduce_scatter", out, (x.shape[0] // W, *x.shape[1:]), x, 0)
+    space_name, invariance = _normalize_space_arg("reduce_scatter", space)
+    _check_single_config_space("reduce_scatter", space_name)
+    fn, spec = impl_for("reduce_scatter", device=x.device)
+    check_inputs(spec, dtype=x.dtype, world=W)
+    check_backward(spec, x, out)
+    _check_enforced("reduce_scatter", spec, invariance)
     with torch.cuda.device(x.device):
         return fn(x, workspace, out)
 
