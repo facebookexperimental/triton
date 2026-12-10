@@ -54,6 +54,18 @@ def test_paged_prefill_int32_context_boundary(shuffled):
             paged_prefill(q[None], k, v, table, kv_length=2**31, window=2048)
 
 
+@pytest.mark.parametrize("query,keys,batch,kv_heads", [(4096, 32768, 16, 2), (2048, 32768, 8, 4), (1024, 16384, 64, 2),
+                                                       (2048, 8192, 16, 2)])
+def test_packed_rule_keeps_longest_sequence_parallel(query, keys, batch, kv_heads):
+    # The packed entry sees only the longest query; however many short
+    # sequences share the batch, a 512-row tile must leave that one sequence
+    # at least one CTA per compute unit.
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250 import _select_packed
+
+    bm = _select_packed(query, keys, 0, batch=batch, kv_heads=kv_heads)[0]
+    assert bm < 512 or triton.cdiv(query * 8, bm) * kv_heads >= 256
+
+
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
 def test_paged_prefill_packed_runtime_graph(shuffled, window):
@@ -522,6 +534,8 @@ def test_paged_prefill_full_rows_and_graph_replay(sq, window):
     (4097, 4097, 2048, 0),
     (8193, 17, 0, 0),
     (8193, 17, 2048, 1),
+    # A staged wide tile whose second replay chunk has no valid rows.
+    (16385, 0, 0, 0),
 ])
 @pytest.mark.parametrize("mode", ["negative_extreme", "positive", "late_spike"])
 def test_paged_prefill_recovery_recomputes_each_replay(sq, prefix, window, offset, mode):

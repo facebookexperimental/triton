@@ -265,11 +265,12 @@ def _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH: tl.co
             [KH * 8 * 64, 1],
             [BM // GROUP, GROUP * 64],
         )
-        ob = tlx.local_alloc((BM // GROUP, GROUP * 64), tl.bfloat16, 1)
+        ob = tlx.local_alloc((BM // GROUP, GROUP * 64), Out.dtype.element_ty, 1)
         tlx.local_store(tlx.local_reshape(tlx.local_view(ob, 0), [BM, 64]), result.to(Out.dtype.element_ty))
-        tlx.async_amd_descriptor_store(od, tlx.local_view(ob, 0), [tl.minimum(row_start, SQ).to(tl.int32), 0],
-                                       clamp_bounds=True)
-        tlx.async_amd_descriptor_wait(0)
+        # A replay chunk entirely past the last row has nothing to store.
+        if row_start < SQ:
+            tlx.async_amd_descriptor_store(od, tlx.local_view(ob, 0), [row_start.to(tl.int32), 0], clamp_bounds=True)
+            tlx.async_amd_descriptor_wait(0)
     else:
         tl.store(Out + offsets, result.to(Out.dtype.element_ty), rows[:, None] < SQ)
 
@@ -595,8 +596,9 @@ def _pass(
         # overflowing sum of finite values only requests a harmless replay.
         bad |= ~(tl.sum(tl.abs(acc), 1) < 3.402823466e38)
         retry = tl.sum(((rows < SQ) & bad).to(tl.int32), 0) > 0
-        # A tile that will be replayed is not stored: with two waves per SIMD
-        # its provisional rows were seen to land after the replayed ones.
+        # A tile that will be replayed is not stored: the replay chunks assign
+        # its rows to other waves, and stores from different waves to the same
+        # addresses are not ordered, so provisional rows could land last.
         if not retry:
             _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH, BM, GROUP, EXPLICIT and STAGED)
         return retry
@@ -621,7 +623,6 @@ def _replay(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     GROUP: tl.constexpr,
-    PIPE: tl.constexpr,
     PAD: tl.constexpr,
     SPLIT_MASK: tl.constexpr,
     REVERSE: tl.constexpr,
@@ -722,7 +723,6 @@ def paged_prefill_kernel(
                 WINDOW,
                 BM,
                 GROUP,
-                PIPE,
                 PAD,
                 SPLIT_MASK,
                 REVERSE,
@@ -757,6 +757,8 @@ def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128
                   staged=False):
     kh = q.shape[1] // 8
     warps = (4 if bm >= 256 else 2) if warps is None else warps
+    if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
+        raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
     return packed_prefill_kernel[(triton.cdiv(max_q * 8,
                                               bm), kh, used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0],
                                                                         tables.stride(0), kh, window, bm, shuffled,
@@ -789,8 +791,8 @@ def launch(
     llvm_fn_attrs="",
     staged=False,
 ):
-    if warps not in (2, 4):
-        raise ValueError("The explicit WMMA pipeline supports two or four waves")
+    if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
+        raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
     b, sq, q_heads, _ = q.shape
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.

@@ -179,6 +179,9 @@ def _launch(
             llvm_fn_attrs=llvm_fn_attrs,
             staged=staged,
         )
+    if fast:
+        # The inferred-layout fallback keeps its original wave shape.
+        warps, waves = (4 if bm >= 256 else 2), 1
     b, sq, q_heads, _ = q.shape
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.
@@ -271,34 +274,45 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
     return out
 
 
-def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2):
-    """Frozen (query rows per CTA, waves, waves per SIMD, staged output) for the packed serving entry.
+def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False):
+    """Frozen (query rows x heads per CTA, waves, waves per SIMD, staged output) for the packed entry.
 
     Every wave reads complete K/V pages, so more rows per wave amortize that
     traffic over more work, while fewer rows per wave leave room for a second
     resident wave. Long contexts favor the former; windows and short contexts
-    the latter. No choice may leave the device short of CTAs. Staging the
-    output for the data mover pays wherever tiles are long or heads are many.
+    the latter. A tile never exceeds the longest sequence's rows, and no choice
+    may leave the device short of CTAs. Staging the output for the data mover
+    pays wherever tiles are wide or heads are many. `uniform` batches have
+    equal lengths; otherwise query_length is the longest sequence.
     """
     rows = query_length * 8 * batch * kv_heads
-    if rows <= 32768:
-        return 64, 2, 2, False
-    if window and kv_length > window:
-        return 128, 4, 2, True
-    if kv_length < 8192:
-        return 128, 4, 2, kv_heads >= 16 and kv_length <= 2048
     groups = batch * kv_heads
-    if kv_length >= 32768 or (kv_length >= 16384 and groups >= 16):
+    windowed = bool(window) and kv_length > window
+    if rows <= 32768:
+        bm = 64
+    elif windowed or kv_length < 8192:
+        bm = 128
+    elif kv_length >= 32768 or (kv_length >= 16384 and groups >= 16):
         bm = 512
     elif kv_length > query_length or kv_length >= 16384:
         # A cached prefix or a long prompt: 64 rows per wave unless the device is oversubscribed.
         bm = 256 if groups < 32 else 512
     else:
-        return 128, 4, 2, False
+        bm = 128
+    bm = min(bm, max(64, triton.next_power_of_2(query_length * 8)))
+    # 512-row tiles also need the longest sequence alone to fill the device:
+    # in a ragged batch with one long and many short sequences, the batch
+    # total overstates the parallelism of the tiles that set the run time.
+    if bm == 512 and not uniform and query_length * 8 * kv_heads < 256 * 512:
+        bm = 256
     # Keep at least one CTA per compute unit.
     while bm > 128 and rows < 256 * bm:
         bm //= 2
-    return (bm, 4, 1, True) if bm > 128 else (128, 4, 2, False)
+    if bm > 128:
+        return bm, 4, 1, True
+    if bm == 128:
+        return 128, 4, 2, windowed or (kv_heads >= 16 and kv_length <= 2048)
+    return 64, 2, 2, False
 
 
 def _select_config(query_length, kv_length, window, *, batch=1, kv_heads=2):
@@ -311,7 +325,8 @@ def _select_config(query_length, kv_length, window, *, batch=1, kv_heads=2):
                 or (full and (kv_heads >= 16 or (query_length <= 2048 and groups >= 8)))):
             # Windows, long prompts and wide short prompts share the packed
             # entry's wave shapes. Elsewhere they lose on unshuffled caches.
-            bm, warps, waves, staged = _select_packed(query_length, kv_length, window, batch=batch, kv_heads=kv_heads)
+            bm, warps, waves, staged = _select_packed(query_length, kv_length, window, batch=batch, kv_heads=kv_heads,
+                                                      uniform=True)
         else:
             if query_length <= 4096:
                 # Keep enough CTAs for small grids; wider tiles reuse K/V when
