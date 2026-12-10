@@ -144,7 +144,7 @@ tt.func @reshape_trailing_exact() {
 
 // -----
 
-// allow_reorder pads as an ordered reshape.
+// A reshape of a padded dim pads with its source group.
 // CHECK-LABEL: @reshape_reorder
 tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
@@ -152,7 +152,7 @@ tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // CHECK: %[[V:.*]] = tt.load
   %v = tt.load %s : tensor<3x32x!tt.ptr<f32>>
   // CHECK: tt.reshape %[[V]] : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<3x32xf32> -> tensor<96xf32>
+  %r = tt.reshape %v : tensor<3x32xf32> -> tensor<96xf32>
   tt.return
 }
 
@@ -179,17 +179,17 @@ tt.func @reshape_reorder_trailing(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
   %s = tt.splat %x : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
   %v = tt.load %s : tensor<96x!tt.ptr<f32>>
-  %r = tt.reshape %v allow_reorder : tensor<96xf32> -> tensor<32x3xf32>
+  %r = tt.reshape %v : tensor<96xf32> -> tensor<32x3xf32>
   tt.return
 }
 
 // -----
 
-// A pow2 allow_reorder reshape is unchanged.
+// A pow2 reshape is unchanged.
 // CHECK-LABEL: @reshape_reorder_pow2
 tt.func @reshape_reorder_pow2(%v: tensor<4x32xf32>) {
-  // CHECK: tt.reshape %{{.*}} allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
+  // CHECK: tt.reshape %{{.*}} : tensor<4x32xf32> -> tensor<128xf32>
+  %r = tt.reshape %v : tensor<4x32xf32> -> tensor<128xf32>
   tt.return
 }
 
@@ -282,8 +282,209 @@ tt.func @multi_buffer(%x: tensor<64xf32>) -> tensor<64xf32> {
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 tt.func @multi_buffer_npot_tile() {
-  // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported for !ttg.memdesc<2x96xf32}}
-  // expected-error @+1 {{'ttg.local_alloc' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<2x96xf32
   %a = ttg.local_alloc : () -> !ttg.memdesc<2x96xf32, #shared, #smem, mutable>
   tt.return
+}
+
+// -----
+
+// A local_store into an exact swizzled alloc keeps the stored tensor exact:
+// mixed-radix runs lower it.
+#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#smem = #ttg.shared_memory
+// CHECK-LABEL: @local_store_exact
+tt.func @local_store_exact() {
+  %x = arith.constant dense<1.0> : tensor<96x128xf16>
+  // CHECK: ttg.local_alloc : () -> !ttg.memdesc<96x128xf16
+  %a = ttg.local_alloc : () -> !ttg.memdesc<96x128xf16, #shared, #smem, mutable>
+  // CHECK: ttg.local_store %{{.*}} : tensor<96x128xf16> -> !ttg.memdesc<96x128xf16
+  ttg.local_store %x, %a : tensor<96x128xf16> -> !ttg.memdesc<96x128xf16, #shared, #smem, mutable>
+  tt.return
+}
+
+// -----
+
+// A lone descriptor has no priced tensor: both layout sums are
+// zero, so the cost comparison must not pad it.
+// CHECK-LABEL: @desc_only
+// CHECK: tt.make_tensor_descriptor %{{.*}} : !tt.ptr<f32>, !tt.tensordesc<128x96xf32>
+tt.func @desc_only(%ptr: !tt.ptr<f32>, %m: i32, %n: i32, %s: i64) {
+  %c1 = arith.constant 1 : i64
+  %desc = tt.make_tensor_descriptor %ptr, [%m, %n], [%s, %c1] : !tt.ptr<f32>, !tt.tensordesc<128x96xf32>
+  tt.return
+}
+
+// -----
+
+// Pin: a swizzle-0 NVMMA tile is dense at any row count under
+// the encoding's own rule, so 100 rows stay exact. The parent
+// keeps this exact too; it pins the rule, not this diff.
+// CHECK-LABEL: @alloc_swizzle0_rows100
+// CHECK: ttg.local_alloc {{.*}} -> !ttg.memdesc<100x64xf16
+// CHECK: ttg.local_load {{.*}} -> tensor<100x64xf16>
+#smem100 = #ttg.shared_memory
+#unswz100 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
+tt.func @alloc_swizzle0_rows100(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
+  %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<100x64x!tt.ptr<f16>>
+  %a = tt.load %sa : tensor<100x64x!tt.ptr<f16>>
+  %m = ttg.local_alloc %a : (tensor<100x64xf16>) -> !ttg.memdesc<100x64xf16, #unswz100, #smem100, mutable>
+  %v = ttg.local_load %m : !ttg.memdesc<100x64xf16, #unswz100, #smem100, mutable> -> tensor<100x64xf16>
+  %so = tt.splat %po : !tt.ptr<f16> -> tensor<100x64x!tt.ptr<f16>>
+  tt.store %so, %v : tensor<100x64x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
+// The swizzled span is judged on the tile (buffer dim dropped):
+// the span of 8 divides 96, so the buffered shape stays exact.
+// CHECK-LABEL: @swz_span_dividing
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x100x96xf16
+#swz8 = #ttg.swizzled_shared<{vec = 2, perPhase = 1, maxPhase = 4, order = [1, 0]}>
+#smem8 = #ttg.shared_memory
+tt.func @swz_span_dividing() {
+  %a = ttg.local_alloc : () -> !ttg.memdesc<3x100x96xf16, #swz8, #smem8, mutable>
+  tt.return
+}
+
+// -----
+
+// The span of 8 does not divide 100, so the tile is not exact.
+#swz9 = #ttg.swizzled_shared<{vec = 2, perPhase = 1, maxPhase = 4, order = [1, 0]}>
+#smem9 = #ttg.shared_memory
+tt.func @swz_span_nondividing() {
+  // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
+  // expected-error @+1 {{'ttg.local_alloc' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
+  %a = ttg.local_alloc : () -> !ttg.memdesc<3x96x100xf16, #swz9, #smem9, mutable>
+  tt.return
+}
+
+// -----
+
+// A shared_linear allocation that does not match its layout pads
+// with a layout message, not a swizzle one.
+#sl12 = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]]}, alignment = 16>
+#smem12 = #ttg.shared_memory
+tt.func @shared_linear_alloc_message(%po: !tt.ptr<f32>) {
+  %c = arith.constant dense<0.0> : tensor<64x104xf32>
+  // expected-remark @+2 {{NPOT shared allocation does not match its exact layout}}
+  // expected-error @+1 {{'ttg.local_alloc' op on an NPOT tensor is unsupported}}
+  %buf = ttg.local_alloc %c : (tensor<64x104xf32>) -> !ttg.memdesc<64x104xf32, #sl12, #smem12, mutable, 64x128>
+  %v = ttg.local_load %buf : !ttg.memdesc<64x104xf32, #sl12, #smem12, mutable, 64x128> -> tensor<64x104xf32>
+  %so = tt.splat %po : !tt.ptr<f32> -> tensor<64x104x!tt.ptr<f32>>
+  tt.store %so, %v : tensor<64x104x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// A TMEM memdesc has no exact-shape rule: it is judged by the
+// shared-tile rule without asking its layout for an order.
+#tmem13 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+tt.func @tmem_npot_alloc() {
+  // CHECK: ttng.tmem_alloc {{.*}} -> !ttg.memdesc<128x96xf32
+  %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x96xf32, #tmem13, #ttng.tensor_memory, mutable, 128x128>
+  tt.return
+}
+
+// -----
+
+// A pow2 dummy-TMEM ring: the leading 3 is a stage count, so the
+// ring stays exact and keeps its shape.
+// Pin: a dummy-TMEM ring buffer argument stays exact.
+// CHECK-LABEL: @dummy_tmem_ring
+// CHECK: ttng.tmem_alloc {{.*}} -> !ttg.memdesc<3x128x64xf32
+#dummy13 = #tlx.dummy_tmem_layout<>
+tt.func @dummy_tmem_ring() {
+  %a = ttng.tmem_alloc : () -> !ttg.memdesc<3x128x64xf32, #dummy13, #ttng.tensor_memory, mutable>
+  tt.return
+}
+
+// -----
+
+// Pin: a barrier array has no tensor to lay out: its component
+// stays exact, so the array keeps its shape.
+// CHECK-LABEL: @barrier_array_exact
+// CHECK: ttg.local_alloc {{.*}} -> !ttg.memdesc<3xi64
+#b22 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem22 = #ttg.shared_memory
+tt.func @barrier_array_exact() {
+  %c0 = arith.constant 0 : i32
+  %bars = ttg.local_alloc : () -> !ttg.memdesc<3xi64, #b22, #smem22, mutable>
+  %bar = ttg.memdesc_index %bars[%c0] : !ttg.memdesc<3xi64, #b22, #smem22, mutable> -> !ttg.memdesc<1xi64, #b22, #smem22, mutable>
+  %v = ttg.local_load %bar : !ttg.memdesc<1xi64, #b22, #smem22, mutable> -> tensor<1xi64>
+  tt.return
+}
+
+// -----
+
+// Pin: a view whose pow2 cover spans its allocation is legal,
+// so a tensorless component holding only it stays exact.
+// CHECK-LABEL: @legal_view_tensorless
+// CHECK: !ttg.memdesc<100x64xf16, #{{.*}}, #{{.*}}, mutable, 128x64>
+#nvmma14 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem14 = #ttg.shared_memory
+tt.func @legal_view_tensorless(%v: !ttg.memdesc<100x64xf16, #nvmma14, #smem14, mutable, 128x64>) {
+  tt.return
+}
+
+// -----
+
+// An i32 MMAv3 accumulator takes the same exact-layout
+// judgment as any other element type; it must not crash the
+// legality check.
+// CHECK-LABEL: @mma_i32_acc
+// CHECK: arith.constant {{.*}} : tensor<64x96xi32, #{{.*}}>
+#mma15 = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 96, 32]}>
+tt.func @mma_i32_acc() {
+  %c = arith.constant dense<0> : tensor<64x96xi32, #mma15>
+  tt.return
+}
+
+// -----
+
+// Pin: a memdesc-only require_layout on an NPOT legal tile is
+// layout-fixed like an allocation: it does not pad its
+// component, so the load and store keep their shapes.
+// CHECK-LABEL: @require_layout_memdesc_legal
+// CHECK: tlx.require_layout {{.*}} : !ttg.memdesc<104x128xf16
+// CHECK: ttg.local_load {{.*}} -> tensor<104x128xf16>
+// CHECK: tt.store {{.*}} : tensor<104x128x!tt.ptr<f16>>
+#s31 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem31 = #ttg.shared_memory
+tt.func @require_layout_memdesc_legal(%v: !ttg.memdesc<104x128xf16, #s31, #smem31, mutable>, %po: !tt.ptr<f16>) {
+  %r = tlx.require_layout %v : !ttg.memdesc<104x128xf16, #s31, #smem31, mutable> -> !ttg.memdesc<104x128xf16, #s31, #smem31, mutable>
+  %x = ttg.local_load %r : !ttg.memdesc<104x128xf16, #s31, #smem31, mutable> -> tensor<104x128xf16>
+  %so = tt.splat %po : !tt.ptr<f16> -> tensor<104x128x!tt.ptr<f16>>
+  tt.store %so, %x : tensor<104x128x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
+// Pin: a dummy-TMEM view is judged on its tile against the
+// allocation's trailing dims of the same rank; it must not
+// abort the legality check.
+// CHECK-LABEL: @dummy_tmem_view_arg
+// CHECK: !ttg.memdesc<96xi8, #{{.*}}, #{{.*}}, mutable, 128x128>
+#dummy31 = #tlx.dummy_tmem_layout<>
+tt.func @dummy_tmem_view_arg(%v: !ttg.memdesc<96xi8, #dummy31, #ttng.tensor_memory, mutable, 128x128>) {
+  tt.return
+}
+
+// -----
+
+// A tensorless TMA copy's pad is a legality judgment, not the
+// generic missing-trait one: the component fails closed instead
+// of pruning the pad silently.
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tma_desc_only(%desc: !tt.tensordesc<96x128xf16>, %alloc: !ttg.memdesc<96x128xf16, #nvmma, #smem, mutable>, %barrier: !ttg.memdesc<1xi64, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>, #smem>, %x: i32, %pred: i1) {
+    // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on ttng.async_tma_copy_global_to_local}}
+    // expected-error @+1 {{'ttng.async_tma_copy_global_to_local' op on an NPOT tensor is unsupported}}
+    ttng.async_tma_copy_global_to_local %desc[%x, %x] %alloc, %barrier, %pred : !tt.tensordesc<96x128xf16>, !ttg.memdesc<1xi64, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>, #smem> -> !ttg.memdesc<96x128xf16, #nvmma, #smem, mutable>
+    tt.return
+  }
 }

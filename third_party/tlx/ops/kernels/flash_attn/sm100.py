@@ -1863,18 +1863,24 @@ def _attn_bwd_preprocess(O, DO,  #
                          ZERO_DQ: tl.constexpr = True):
     off_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     off_hz = tl.program_id(1)
-    off_n = tl.arange(0, HEAD_DIM)
-    offs = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM + off_n[None, :]
-    # load
-    o = tl.load(O + offs)
-    do = tl.load(DO + offs).to(tl.float32)
-    delta = tl.sum(o * do, axis=1)
+    rows = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM
+    # Sum o * dO with explicit FMAs, since implicit FP fusion is off by default. A chunk of
+    # 1024 // BLOCK_M columns is one 16-byte load of O and of dO per thread with 4 warps.
+    CHUNK: tl.constexpr = 1024 // BLOCK_M
+    tl.static_assert(HEAD_DIM % CHUNK == 0)
+    acc = tl.zeros([BLOCK_M, CHUNK], tl.float32)
+    for c in tl.static_range(0, HEAD_DIM, CHUNK):
+        cols = c + tl.arange(0, CHUNK)[None, :]
+        o = tl.load(O + rows + cols).to(tl.float32)
+        do = tl.load(DO + rows + cols).to(tl.float32)
+        acc = tl.fma(o, do, acc)
+    delta = tl.sum(acc, axis=1)
     # write-back
     tl.store(Delta + off_hz * N_CTX + off_m, delta)
     # The packed dQ layout permutes rows only within BLOCK_M-aligned tiles, so
     # this block's region of the accumulator is the same contiguous range.
     if ZERO_DQ:
-        tl.store(DQ_ACCUM + offs, tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
+        tl.store(DQ_ACCUM + rows + tl.arange(0, HEAD_DIM)[None, :], tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
 
 
 @triton.jit
@@ -2605,6 +2611,8 @@ def _bwd_load_1cta(
     # Load M (raw bulk copy — no TMA descriptor needed)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2630,6 +2638,8 @@ def _bwd_load_1cta(
     # Load D (raw bulk copy — no TMA descriptor needed)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2652,6 +2662,8 @@ def _bwd_load_1cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2668,6 +2680,8 @@ def _bwd_load_1cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2787,6 +2801,8 @@ def _bwd_load_2cta(
     # Load M (raw bulk copy)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2817,6 +2833,8 @@ def _bwd_load_2cta(
     # Load D (raw bulk copy)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2877,6 +2895,8 @@ def _bwd_load_2cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2895,6 +2915,8 @@ def _bwd_load_2cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -3659,6 +3681,7 @@ def _attn_bwd_ws(
                     dv = tlx.local_load(dv_slice)
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdv_store_buf[kv_buf_id], dv.to(tlx.dtype_of(desc_dv)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dv,
                         sdv_store_buf[kv_buf_id],
@@ -3683,6 +3706,7 @@ def _attn_bwd_ws(
                     dk *= sm_scale
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdk_store_buf[kv_buf_id], dk.to(tlx.dtype_of(desc_dk)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dk,
                         sdk_store_buf[kv_buf_id],
@@ -3758,6 +3782,7 @@ def _attn_bwd_ws(
                                 dq_chunk = dq_chunks[chunk_id].to(tlx.dtype_of(desc_dq))
                                 dq_chunk = dq_chunk.reshape([BLOCK_M1, DQ_BULK_NCOL // 4, 4]).permute(1, 0, 2)
                                 tlx.local_store(dq_smem, dq_chunk)
+                                tlx.fence("async_shared")
                                 tlx.async_store(dq_region + chunk_id * DQ_CHUNK_ELEMS, dq_smem, DQ_CHUNK_ELEMS * 4,
                                                 store_reduce="add")
                         else:
@@ -3767,6 +3792,7 @@ def _attn_bwd_ws(
                                 # Only the staging buffer's SMEM reads must finish before reuse.
                                 tlx.async_descriptor_store_wait(DQ_STORE_STAGES - 1, read_only=True)
                                 tlx.local_store(dq_smem, dq_slices[slice_id].to(tlx.dtype_of(desc_dq)))
+                                tlx.fence("async_shared")
                                 tlx.async_descriptor_store(
                                     desc_dq,
                                     dq_smem,
@@ -3795,6 +3821,7 @@ def _attn_bwd_ws(
                                 dq_store_buf[dq_smem_idx],
                                 dq.to(tlx.dtype_of(desc_dq)),
                             )
+                            tlx.fence("async_shared")
                             packed_half = slice_id // SLICES_PER_HALF
                             packed_col = (slice_id % SLICES_PER_HALF) * DQ_REDUCE_NCOL
                             tlx.async_descriptor_store(
@@ -4804,7 +4831,7 @@ class _attention(torch.autograd.Function):
             # the consumer-side fences Triton would add before each MMA. Those
             # land on the K/V operands of Dot 1/Dot 2 (K/V alias the dK/dV
             # staging) and stall the single MMA-issuing warp every iteration.
-            disable_nv_fence_insertion=True,  #
+            disable_all_nv_fence_insertion=True,  #
         )
 
         _blk = _bwd_selected_meta["BLOCK_M1"] // _bwd_selected_meta["NUM_CTAS"]

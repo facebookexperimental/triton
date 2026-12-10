@@ -2089,6 +2089,13 @@ _THREADS_LSR_NK = frozenset((
 ))
 
 
+def _split_fill_fits_one_wave(M, N, config):
+    """Whether a split-K fill plan's slices fit one wave (304 CUs, two workgroups for tiles of at most 8192 outputs)."""
+    bm, bn = config.kwargs["BLOCK_M"], config.kwargs["BLOCK_N"]
+    slots = 2 if bm * bn <= 8192 else 1
+    return triton.cdiv(M, bm) * triton.cdiv(N, bn) * config.kwargs.get("SPLIT_K", 1) <= 304 * slots
+
+
 def _template_config(tile, **extra):
     config = _config(*tile)
     config.kwargs.update(extra)
@@ -2185,14 +2192,14 @@ def torchtlx_heuristic_config(M, N, K, *, dtype, out_dtype, a_strides, b_strides
     if bf16 and (M, N, K) in _TORCHTLX_BF16_TILES:
         tile, extra = _TORCHTLX_BF16_TILES[M, N, K]
         return [_template_config(tile, **extra)]
-    # Underfilled grids take the occupancy-aware tile, but only where the
-    # planner itself prefers a direct tile: the template has no stream-K, and
-    # the measured split-K and odd-K rules beat a forced direct tile.
+    # Underfilled grids take the occupancy-aware plan, direct or split-K (the
+    # template runs the tlx.ops partial-sum kernel). The template has no stream-K.
     if (enable or bf16) and K % 8 == 0 and not _global_split_k_shape(M, N, K):
         fill = _fill_plan(M, N, K, allow_split=True)
         # 32-row tiles measured slower in the template than in tlx.ops
-        # (279x8192x2048: 0.72 vs 0.85 of hipBLASLt for the incumbent).
-        if (fill is not None and fill.kwargs.get("SPLIT_K", 1) == 1 and not fill.kwargs.get("STREAM_K", False)
-                and fill.kwargs["BLOCK_M"] >= 64):
+        # (279x8192x2048: 0.72 vs 0.85 of hipBLASLt for the incumbent), and
+        # split-K past one wave lost to the fallback (677x4096x8192: 230 vs 334 TFLOPS).
+        if (fill is not None and not fill.kwargs.get("STREAM_K", False) and (fill.kwargs["BLOCK_M"] >= 64 or M <= 128)
+                and _split_fill_fits_one_wave(M, N, fill)):
             return [fill]
     return heuristic_config(M, N, K, enable_global_split_k=enable, enable_short_m_tuning=False)

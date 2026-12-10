@@ -11,14 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Cross-attention mask, activation and epilogue helpers for ``gfx950.py``.
+"""Cross-attention helpers shared by ``gfx950.py`` and ``gfx950_bwd.py``.
 
-Copied from ``tutorials/hstu_cross_attn/triton_hstu_cross_attention.py``, which
-stays in place for the Blackwell tutorial kernels.
+The mask, activation and epilogue helpers are copied from
+``tutorials/hstu_cross_attn/triton_hstu_cross_attention.py``, which stays in
+place for the Blackwell tutorial kernels. The host helpers after them cover
+input contiguity, autotune keys, the autotune space and custom-op registration.
 """
 
 # pyre-unsafe
 
+import functools
+import os
 from typing import List, Tuple
 
 import torch
@@ -31,6 +35,8 @@ import triton.language as tl
 from triton.language.extra.libdevice import (  # @manual=//triton:triton
     fast_dividef, fast_expf,
 )
+
+from ..hstu_attn._stubs import triton_autotune
 
 HAS_FAST_TANH_INSTRUCTION = (
     torch.version.cuda is not None and torch.cuda.is_available()
@@ -236,3 +242,98 @@ def uih_common_preprocess(n_targets, seq_len_q, HAS_NUM_TARGETS: tl.constexpr):
     else:
         uih_len_q = seq_len_q
     return uih_len_q
+
+
+def switch_to_contiguous_if_needed(x: torch.Tensor) -> torch.Tensor:
+    if not torch.jit.is_scripting() and torch.compiler.is_compiling():
+        # Tell Dynamo this data-dependent value is in the range (0, 10**9)
+        torch._check(x.size(0) > 0)
+        torch._check(x.size(0) < 10**9)
+    if x.stride(-1) == 1:
+        return x
+    return x.contiguous()
+
+
+def next_power_of_2(n: int) -> int:
+    """Return the smallest power of 2 greater than or equal to n"""
+    n -= 1
+    n |= n >> 1
+    n |= n >> 2
+    n |= n >> 4
+    n |= n >> 8
+    n |= n >> 16
+    n |= n >> 32
+    n += 1
+    return n
+
+
+def autotune_max_seq_len(runtime_max_seq_len: int) -> int:
+    # Largest power of 2 <= runtime_max_seq_len (0 stays 0).
+    out = next_power_of_2(runtime_max_seq_len)
+    return out // 2 if out > runtime_max_seq_len else out
+
+
+class _PlainFuncWrapper:
+    """Stand-in for a custom op under AOTI_LOWER, so export traces through it."""
+
+    def __init__(self, func):
+        self._func = func
+        functools.update_wrapper(self, func)
+
+    def __call__(self, *args, **kwargs):
+        return self._func(*args, **kwargs)
+
+    def register_fake(self, fn):
+        return fn
+
+    def register_kernel(self, *args, **kwargs):
+        return lambda fn: fn
+
+
+def maybe_register_custom_op(op_name, mutates_args):
+
+    def decorator(func):
+        if os.environ.get("AOTI_LOWER"):
+            return _PlainFuncWrapper(func)
+        return torch.library.custom_op(op_name, func, mutates_args=mutates_args)
+
+    return decorator
+
+
+# "curated" autotunes over the kernel's curated config list for the call's
+# regime; "full" over the whole grid; "smoke" runs one config per kernel, for
+# correctness tests. Set by `gfx950.hstu_cross_attn` before each launch.
+_SPACE: str = "curated"
+
+
+class _SpaceAutotuner:
+    """Launches the curated-, full- or smoke-space autotuner of one JIT kernel."""
+
+    def __init__(self, full, smoke, curated=None):
+        self.full = full
+        self.smoke = smoke
+        self.curated = curated if curated is not None else full
+
+    def select(self):
+        return {"curated": self.curated, "full": self.full, "smoke": self.smoke}[_SPACE]
+
+    def __getitem__(self, grid):
+        return self.select()[grid]
+
+
+def _space_autotune(configs, smoke_configs, key, curated_prune=None):
+    """`curated_prune(configs, named_args, **kwargs)` narrows `configs` per call for the curated space."""
+    assert len(smoke_configs) == 1, smoke_configs
+
+    def decorator(fn):
+        curated = None
+        if curated_prune is not None:
+            curated = triton_autotune(configs=configs, key=key, prune_configs_by={"early_config_prune":
+                                                                                  curated_prune})(fn)
+        return _SpaceAutotuner(
+            triton_autotune(configs=configs, key=key)(fn),
+            triton_autotune(configs=smoke_configs, key=key)(fn),
+            curated,
+        )
+
+    return decorator
