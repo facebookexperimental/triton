@@ -30,8 +30,8 @@ bool isBarrierBookkeepingOp(Operation *op) {
           ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
           ttg::MemDescReshapeOp>(op))
     return true;
-  if (!isa<arith::ConstantOp, arith::ExtUIOp, arith::TruncIOp,
-           arith::XOrIOp, arith::AndIOp>(op) ||
+  if (!isa<arith::ConstantOp, arith::ExtUIOp, arith::TruncIOp, arith::XOrIOp,
+           arith::AndIOp>(op) ||
       op->getNumResults() != 1)
     return false;
   return isa<IntegerType, IndexType>(op->getResult(0).getType());

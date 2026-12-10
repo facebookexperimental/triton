@@ -48,6 +48,7 @@ def test_config_backend_options():
 
 
 def test_c_cache_fallback_forwards_autotune_config_options():
+
     class Param:
         is_constexpr = False
 
