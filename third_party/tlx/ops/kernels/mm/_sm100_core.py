@@ -210,10 +210,15 @@ def _process_tile_mma_inner(
             tmem_buffers_tail2[acc_buf] if N_TAIL2 > 0 else None,
             N_TAIL2,
         )
+        if not EXPLICIT_CTA_SYNC:
+            if local_k_tiles == 1:
+                tlx.tcgen05_commit(tmem_full_bars[acc_buf], two_ctas=NUM_CTAS == 2)
 
     smem_accum_cnt += 1
 
-    for _ in range(1, local_k_tiles):
+    # The CLC shell peels the last K step to signal each group's accumulator right after the group's last MMA.
+    LAST_PEELED: tl.constexpr = 0 if EXPLICIT_CTA_SYNC else 1
+    for _ in range(1, local_k_tiles - LAST_PEELED):
         if EXPLICIT_CTA_SYNC:
             buf, phase = get_bufidx_phase(smem_accum_cnt, NUM_SMEM_BUFFERS)
         else:
@@ -263,12 +268,44 @@ def _process_tile_mma_inner(
             tlx.barrier_wait(A_smem_empty_bars[a_buf], last_phase)
             acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
             tlx.barrier_arrive(tmem_full_bars[acc_buf], 1)
-    else:
-        # Track completion asynchronously so the MMA task can begin its next
-        # tile while this tile's final MMAs drain.
+    elif local_k_tiles > 1:
+        buf += 1
+        if buf == NUM_SMEM_BUFFERS:
+            buf = 0
+            phase ^= 1
+
+        tlx.barrier_wait(B_smem_full_bars[buf], phase)
+
         for group_id in tl.static_range(NUM_MMA_GROUPS):
+            a_buf = group_id * NUM_SMEM_BUFFERS + buf
             acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+
+            if NUM_MMA_GROUPS > 1:
+                tlx.barrier_wait(A_smem_full_bars[a_buf], phase)
+
+            a_operand = tlx.local_trans(buffers_A[a_buf]) if not A_ROW_MAJOR else buffers_A[a_buf]
+            _issue_k_step_mmas(
+                a_operand,
+                buffers_B,
+                buf,
+                tmem_buffers[acc_buf],
+                A_smem_empty_bars[a_buf],
+                True,
+                NUM_CTAS == 2,
+                B_ROW_MAJOR,
+                buffers_B_tail,
+                tmem_buffers_tail[acc_buf] if N_TAIL > 0 else None,
+                N_TAIL,
+                buffers_B_tail2,
+                tmem_buffers_tail2[acc_buf] if N_TAIL2 > 0 else None,
+                N_TAIL2,
+            )
+            # Track completion asynchronously, per group: the epilogue can
+            # start on this group while the later groups' last MMAs run, and
+            # the MMA task can begin its next tile while they drain.
             tlx.tcgen05_commit(tmem_full_bars[acc_buf], two_ctas=NUM_CTAS == 2)
+
+        smem_accum_cnt += 1
 
     return smem_accum_cnt
 
