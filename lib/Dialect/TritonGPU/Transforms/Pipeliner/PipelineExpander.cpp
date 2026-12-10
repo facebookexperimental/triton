@@ -643,9 +643,11 @@ LogicalResult LoopPipelinerInternal::createKernel(
     if (defStage == stages.end()) {
       // Version 1 feeds the first last-stage epilogue ops; it must be the
       // kernel's carried value, which is the init value when the kernel loop
-      // runs zero times (trip count <= maxStage).
-      setValueMapping(forOp.getRegionIterArgs()[retVal.index()],
-                      newForOp->getResult(retVal.index()), 1);
+      // runs zero times (trip count <= maxStage). A one-stage schedule has
+      // no version 1.
+      if (maxStage >= 1)
+        setValueMapping(forOp.getRegionIterArgs()[retVal.index()],
+                        newForOp->getResult(retVal.index()), 1);
       for (unsigned int stage = 2; stage <= maxStage; stage++)
         setValueMapping(forOp.getRegionIterArgs()[retVal.index()],
                         retVal.value(), stage);
