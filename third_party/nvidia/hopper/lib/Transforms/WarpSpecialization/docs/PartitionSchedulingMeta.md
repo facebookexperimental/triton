@@ -341,6 +341,27 @@ those ops go to the next available partition in the fallback chain.
    Phase 5 (computation) and later `optimizeSchedule` (cloning).
 3. **TMA reduction ops** → reduction partition (+ backward slice producers).
 
+### Pointer-loaded MMA operands (after propagation)
+
+A pointer `tt.load` whose (converted) result reaches an MMAv5 A/B operand
+through a `tmem_alloc`/`local_alloc` with a source is not a TMA load, so no
+phase schedules it. Left alone, task-id propagation puts the load and the
+operand alloc in the MMA's partition: a same-partition buffer that the async
+MMA reads with no barrier before the next iteration's write, and no channel
+for the TMEM planner. `schedulePtrLoadOperandChains` runs right after
+`propagatePartitions` and moves such a chain (the loads, the register ops
+between them and the alloc, and the alloc; not the address computation) to
+the partition of a `tmem_load` of the MMA's accumulator, or to the default
+partition if there is none. It only fires when the chain is fed by pointer
+loads alone (no MMA, `tmem_load`, descriptor load or `local_load` in it), no
+chain op is already scheduled or used outside the chain, and the chain is
+not nested in a region. That keeps attention kernels, whose P operand comes
+from the QK MMA, untouched.
+
+This covers SMEM operands too (a pointer-loaded B through `local_alloc`):
+left in the MMA partition, the `local_store` into the next ring slot was not
+ordered after the async MMA that still reads it.
+
 ### Phase 5: Computation Partitions
 
 Pre-creates computation partitions for each dpId that has `DataPartition`-
