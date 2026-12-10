@@ -479,9 +479,11 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
     auto signalsCompletion = [&](Operation *op) {
       if (auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op))
         return arrive.getNoIncrement();
+      // A remote store completes its bytes on the target CTA's mbarrier.
       return completesTransactions(op) ||
              isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp,
-                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface>(op);
+                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface,
+                 triton::gpu::AsyncRemoteShmemStoreOp>(op);
     };
     // Signaling completion via incrementing or decrementing
     // expect / arrive counters commutes with each other
