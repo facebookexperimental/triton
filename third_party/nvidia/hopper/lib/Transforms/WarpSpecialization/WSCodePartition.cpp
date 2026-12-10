@@ -6153,6 +6153,14 @@ static void lowerMultiTaskSubtiledRegions(triton::FuncOp funcOp) {
 
 } // namespace
 
+static bool hasInnerLoop(LoopLikeOpInterface loop) {
+  bool found = false;
+  loop->walk([&](LoopLikeOpInterface inner) {
+    found |= inner.getOperation() != loop.getOperation();
+  });
+  return found;
+}
+
 void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // Step 1: collect all communications between producers and consumers.
   SmallVector<std::unique_ptr<Channel>> channelsOrigin;
@@ -6452,6 +6460,7 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
   // MUST run BEFORE Step 8 (insertAsyncComm), whose removeTokenfNotUsed cleanup
   // sweep would otherwise free the freshly-created token (it only has uses once
   // the acquire/release below are inserted).
+  DenseSet<int> tokenGuardedIds;
   if (!stagingReuseInfos.empty()) {
     DenseMap<unsigned, Channel *> bufferIdToChannel;
     for (auto *ch : orderedChannels) {
@@ -6516,32 +6525,10 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       ++matched;
     }
 
-    // Staging reuse in a loop without an inner loop (a persistent tile loop
-    // whose K loop folded away) has no inner loop to order the next tile's
-    // loads after this tile's staging stores; without the token it races,
-    // whether or not the loop is software-pipelined. Fail the compile instead
-    // of emitting that.
-    auto failUnguardedReuse = [&](StringRef why) {
-      if (!outerLoop)
-        return;
-      bool hasInnerLoop = false;
-      outerLoop->walk([&](LoopLikeOpInterface loop) {
-        hasInnerLoop |= loop.getOperation() != outerLoop.getOperation();
-      });
-      if (hasInnerLoop)
-        return;
-      funcOp.emitError() << "warp specialization: TMA store staging reuses "
-                            "operand shared memory, but "
-                         << why;
-      funcOp->setAttr(kWSUnguardedStagingReuseAttr,
-                      UnitAttr::get(funcOp.getContext()));
-    };
     if (matched && !consistent) {
       LDBG("Step 7.5: staging-reuse pairs span multiple outer loops / load / "
            "drained-store tasks; cross-tile WAR barrier not inserted "
            "(unhandled)");
-      failUnguardedReuse("its staging pairs span several loops or tasks, so "
-                         "no single cross-tile barrier can order them");
     } else if (matched && outerLoop && loadTask == drainedStoreTask) {
       LDBG("Step 7.5: load and drained store share task "
            << loadTask << "; cross-tile WAR barrier not needed "
@@ -6556,11 +6543,38 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       Value iterIdx = outerLoop.getSingleInductionVar().value_or(Value());
       if (auto whileOp = dyn_cast<scf::WhileOp>(outerLoop.getOperation()))
         iterIdx = getWhileIterationCounter(whileOp);
-      if (!outerBody || !iterIdx) {
-        LDBG("Step 7.5: could not derive persistent-loop iteration; "
+      // A persistent tile loop whose K loop folded away has no inner loop and
+      // is software-pipelined, so the token ops take the schedule of the ops
+      // they bracket in their own task: the acquire the earliest (stage,
+      // cluster) of the load task, the release the latest of the drained-store
+      // task. Inserted first and last in the body, they precede and follow
+      // every op of that task.
+      bool noInnerLoop = !hasInnerLoop(outerLoop);
+      Operation *acquireStageOp = nullptr, *releaseStageOp = nullptr;
+      bool scheduledLoop = outerBody && noInnerLoop &&
+                           outerLoop->hasAttr(tt::kScheduledMaxStageAttrName);
+      auto schedOf = [](Operation *op) {
+        auto stage = op->getAttrOfType<IntegerAttr>(tt::kLoopStageAttrName);
+        auto cluster = op->getAttrOfType<IntegerAttr>(tt::kLoopClusterAttrName);
+        return std::make_pair(stage.getInt(), cluster ? cluster.getInt() : 0);
+      };
+      if (scheduledLoop) {
+        for (Operation &op : *outerBody) {
+          if (!op.hasAttr(tt::kLoopStageAttrName))
+            continue;
+          auto tasks = getAsyncTaskIds(&op);
+          if (llvm::is_contained(tasks, loadTask) &&
+              (!acquireStageOp || schedOf(&op) < schedOf(acquireStageOp)))
+            acquireStageOp = &op;
+          if (llvm::is_contained(tasks, drainedStoreTask) &&
+              (!releaseStageOp || !(schedOf(&op) < schedOf(releaseStageOp))))
+            releaseStageOp = &op;
+        }
+      }
+      if (!outerBody || !iterIdx ||
+          (scheduledLoop && (!acquireStageOp || !releaseStageOp))) {
+        LDBG("Step 7.5: could not derive persistent-loop iteration or stage; "
              "cross-tile WAR barrier not inserted (unhandled)");
-        failUnguardedReuse("the persistent loop's iteration count could not be "
-                           "derived for the cross-tile barrier");
       } else {
         // Create the synthetic reuse token at function entry.
         OpBuilder entryB(funcOp);
@@ -6581,6 +6595,8 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         OpBuilderWithAsyncTaskIds acqBuilder(firstBodyOp);
         acqBuilder.setInsertionPoint(firstBodyOp);
         acqBuilder.setAsynTaskIdsFromArray({loadTask});
+        if (acquireStageOp)
+          acqBuilder.setLoopScheduleInfoFromOp(acquireStageOp);
         Location acqLoc = firstBodyOp->getLoc();
         if (auto forOp = dyn_cast<scf::ForOp>(outerLoop.getOperation())) {
           APInt lbVal, stepVal;
@@ -6603,28 +6619,11 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
               acqLoc, acqBuilder.getIntegerType(64), iterIdx);
         auto idxPhase =
             getBufferIdxAndPhase(acqBuilder, acqLoc, ivExt, /*numBuffers=*/1);
-        auto acquire =
-            acqBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
-                acqLoc, reuseToken, idxPhase.first, idxPhase.second,
-                WSBarrierAttr::forDstTask(ctx, drainedStoreTask)
-                    .withGuardedBufferIds(ctx, guardedStagingIds)
-                    .build(ctx));
-        // A loop that is itself scheduled (no inner loop) needs a stage on
-        // every latency op. Give each token op the stage of the ops it
-        // brackets in its own task: the acquire takes the first scheduled op
-        // of the load task (the operand loads), the release the last one of
-        // the drained-store task (the staging stores and their waits).
-        bool scheduledLoop = outerLoop->hasAttr(tt::kScheduledMaxStageAttrName);
-        auto isScheduledIn = [](Operation *op, AsyncTaskId task) {
-          return op->hasAttr(tt::kLoopStageAttrName) &&
-                 llvm::is_contained(getAsyncTaskIds(op), task);
-        };
-        for (Operation *op = acquire->getNextNode(); scheduledLoop && op;
-             op = op->getNextNode())
-          if (isScheduledIn(op, loadTask)) {
-            copyLoopScheduleInfo(acquire, op);
-            break;
-          }
+        acqBuilder.createWithAsyncTaskIds<ttnvws::ProducerAcquireOp>(
+            acqLoc, reuseToken, idxPhase.first, idxPhase.second,
+            WSBarrierAttr::forDstTask(ctx, drainedStoreTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
 
         // consumer_release at the bottom of the drained-store task, after its
         // TMA store waits have completed.
@@ -6632,32 +6631,48 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
         OpBuilderWithAsyncTaskIds relBuilder(term);
         relBuilder.setInsertionPoint(term);
         relBuilder.setAsynTaskIdsFromArray({drainedStoreTask});
+        if (releaseStageOp)
+          relBuilder.setLoopScheduleInfoFromOp(releaseStageOp);
         Value bufIdx = relBuilder.createWithAsyncTaskIds<arith::ConstantIntOp>(
             term->getLoc(), 0, 32);
-        auto release =
-            relBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
-                term->getLoc(), reuseToken, bufIdx,
-                WSBarrierAttr::forDstTask(ctx, loadTask)
-                    .withGuardedBufferIds(ctx, guardedStagingIds)
-                    .build(ctx));
-        for (Operation *op = release->getPrevNode(); scheduledLoop && op;
-             op = op->getPrevNode())
-          if (isScheduledIn(op, drainedStoreTask)) {
-            copyLoopScheduleInfo(release, op);
-            break;
-          }
-        // Without a stage the loop scheduler would assert later; report it
-        // here instead.
-        if (scheduledLoop && (!acquire->hasAttr(tt::kLoopStageAttrName) ||
-                              !release->hasAttr(tt::kLoopStageAttrName)))
-          failUnguardedReuse(
-              "no scheduled op of the load or drained-store task "
-              "gives the cross-tile barrier a pipeline stage");
+        // With no inner loop, the store-wait reorder can move the last
+        // stores' waits into the next iteration, past this release, so drain
+        // the stores' reads here.
+        if (noInnerLoop)
+          relBuilder.createWithAsyncTaskIds<ttng::TMAStoreWaitOp>(
+              term->getLoc(), /*pendings=*/0, /*read_only=*/true);
+        relBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
+            term->getLoc(), reuseToken, bufIdx,
+            WSBarrierAttr::forDstTask(ctx, loadTask)
+                .withGuardedBufferIds(ctx, guardedStagingIds)
+                .build(ctx));
+        tokenGuardedIds.insert(guardedStagingIds.begin(),
+                               guardedStagingIds.end());
         LDBG("Step 7.5: inserted cross-tile staging-reuse WAR barrier (load "
              << loadTask << " -> drained store " << drainedStoreTask << ")");
       }
     }
   }
+  // Staging reuse in a loop without an inner loop that no token guards keeps
+  // its own SMEM: mergeStagingReuseIntoHost skips staging without
+  // allocation.reuseTarget. (Loops with an inner loop keep their behavior.)
+  funcOp.walk([&](ttg::LocalAllocOp allocOp) {
+    auto idAttr = allocOp->getAttrOfType<IntegerAttr>("buffer.id");
+    if (!idAttr || !allocOp->hasAttr("allocation.reuseTarget") ||
+        !allocOp->hasAttr("buffer.tmaStaging") ||
+        tokenGuardedIds.contains(idAttr.getInt()))
+      return;
+    for (Operation *user : allocOp.getResult().getUsers()) {
+      if (LoopLikeOpInterface loop = getParentPersistentLoop(user)) {
+        if (!hasInnerLoop(loop)) {
+          LDBG("Step 7.5: dropping unguarded staging reuse of buffer.id="
+               << idAttr.getInt());
+          allocOp->removeAttr("allocation.reuseTarget");
+        }
+        return;
+      }
+    }
+  });
 
   // Step 8: add async communication ops (ProducerAcquire etc). Also lower
   // TMA loads.
@@ -6734,10 +6749,6 @@ public:
         return;
       }
       doCodePartition(funcOp, numBuffers);
-      if (funcOp->hasAttr(kWSUnguardedStagingReuseAttr)) {
-        signalPassFailure();
-        return;
-      }
     }
     // Set NameLoc("accum_cnt") on ForOp block arguments whose corresponding
     // yield operand already has an "accum_cnt" NameLoc. This must be done at

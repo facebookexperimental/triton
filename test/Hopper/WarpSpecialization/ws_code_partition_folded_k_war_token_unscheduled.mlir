@@ -1,13 +1,17 @@
-// RUN: not triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' 2>&1 | FileCheck %s
+// RUN: triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' | FileCheck %s
 
 // ws_code_partition_folded_k_war_token_stage.mlir without its schedule (no
 // loop.stage, no tt.scheduled_max_stage) and with the last staging subtile
 // drained by the load task, so the staging pairs span two drained-store tasks
 // and no single cross-tile WAR token can order them. The tile loop still has
-// no inner loop, so the staging reuse of A would race; code partitioning must
-// report it whether or not the loop is software-pipelined.
+// no inner loop, so the staging reuse of A would race; code partitioning drops
+// it, whether or not the loop is software-pipelined.
 
-// CHECK: error: warp specialization: TMA store staging reuses operand shared memory, but its staging pairs span several loops or tasks, so no single cross-tile barrier can order them
+// CHECK-LABEL: tt.func public @triton_blackwell_ws_persistent_tma
+// CHECK-NOT: ttg.memdesc_reinterpret
+// CHECK: ttg.local_alloc {{.*}}buffer.tmaStaging = 1
+// CHECK-NOT: ttg.memdesc_reinterpret
+// CHECK-NOT: guardedBufferIds = array<i32: 0, 2>
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>

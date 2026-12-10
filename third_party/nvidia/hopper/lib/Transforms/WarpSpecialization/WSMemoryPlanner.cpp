@@ -867,10 +867,6 @@ struct WSBuffer {
   unsigned sizeBytes;
   Interval<size_t> liveness;
   bool isInnermost;
-  // Innermost only because the loop that holds its users has no inner loop,
-  // e.g. a persistent tile loop whose K loop folded to one iteration. Nothing
-  // keeps such a buffer live across an inner loop.
-  bool isInnermostWithoutInnerLoop = false;
   bool isTMA;
   bool isCrossStage;
   unsigned bufferId;
@@ -1249,37 +1245,32 @@ static bool isInnermostSmemChannel(Operation *alloc,
   return numD >= 1;
 }
 
-/// The one loop holding every user of an SMEM channel, or null.
-static scf::ForOp getStagingLoop(Operation *alloc,
-                                 SmallVector<Channel *> &channels) {
+/// Whether every user of an SMEM channel sits in one top-level,
+/// warp-specialized loop that has no inner loop, e.g. a persistent tile loop
+/// whose K loop folded away.
+static bool isInLoopWithoutInnerLoop(Operation *alloc,
+                                     SmallVector<Channel *> &channels) {
   Channel *ch = findChannelForOp(alloc, channels);
   if (!ch)
-    return nullptr;
+    return false;
   DenseSet<Operation *> users;
   (void)getAllAcutalUsersForChannel(ch, users, alloc);
   scf::ForOp loop;
   for (Operation *user : users) {
     auto userLoop = user->getParentOfType<scf::ForOp>();
     if (!userLoop || (loop && userLoop != loop))
-      return nullptr;
+      return false;
     loop = userLoop;
   }
-  return loop;
-}
-
-/// Whether an innermost SMEM channel sits in the outermost, warp-specialized
-/// loop: its users share a loop with no enclosing loop, so the channel is not
-/// live across an inner loop (e.g. a persistent tile loop whose K loop folded
-/// to one iteration).
-static bool isInnermostWithoutInnerLoop(Operation *alloc,
-                                        SmallVector<Channel *> &channels) {
-  Channel *ch = findChannelForOp(alloc, channels);
-  if (!ch)
+  if (!loop || loop->getParentOfType<scf::ForOp>() ||
+      loop->getParentOfType<scf::WhileOp>() ||
+      !loop->hasAttr(tt::kWarpSpecializeAttrName))
     return false;
-  auto parentLoop = getStagingLoop(alloc, channels);
-  return parentLoop && !parentLoop->getParentOfType<scf::ForOp>() &&
-         !parentLoop->getParentOfType<scf::WhileOp>() &&
-         parentLoop->hasAttr(tt::kWarpSpecializeAttrName);
+  bool hasInnerLoop = false;
+  loop->walk([&](LoopLikeOpInterface inner) {
+    hasInnerLoop |= inner.getOperation() != loop.getOperation();
+  });
+  return !hasInnerLoop;
 }
 
 /// Check if a channel's producer is a TMA operation.
@@ -2035,6 +2026,101 @@ static bool isOrderedDescriptorReuseTarget(const WSBuffer &candidate,
   return false;
 }
 
+/// Whether TMA store staging in a loop without an inner loop may alias
+/// \p target. Only data flow orders the staging write after the target's last
+/// read in the same iteration, so the target must be loaded in that loop and
+/// every reader of it must feed the staging (operand -> MMA -> accumulator ->
+/// staging); the other data partition's MMA, for one, does not. Across tiles,
+/// code partitioning orders the reuse with one WAR token that the load task
+/// acquires before a tile's loads and the drained-store task releases after
+/// its stores. In a software-pipelined loop that deadlocks if another task
+/// waits on a different task's data at a stage below its last one (e.g. an
+/// epilogue reading a TMA-loaded bias a stage ahead of its stores), so refuse
+/// that here, before this plan spends the freed SMEM.
+static bool
+canStagingReuseInLoopWithoutInnerLoop(const WSBuffer &candidate,
+                                      const WSBuffer &target,
+                                      SmallVector<Channel *> &channels) {
+  Channel *targetChannel = findChannelForOp(target.allocOp, channels);
+  Channel *candidateChannel = findChannelForOp(candidate.allocOp, channels);
+  if (!targetChannel || !candidateChannel ||
+      !isa<tt::DescriptorLoadOp, ttnvws::DescriptorLoadOp>(
+          targetChannel->getSrcOp()))
+    return false;
+  Operation *candidateProducer = getLogicalProducerOp(candidateChannel);
+  if (!candidateProducer)
+    return false;
+  auto loop = candidateProducer->getParentOfType<scf::ForOp>();
+  if (!loop || targetChannel->getSrcOp()->getParentOfType<scf::ForOp>() != loop)
+    return false;
+
+  auto readersOf = [](Channel *ch) {
+    // getDstOps asserts on operand-D TMEM channels, which have one consumer.
+    SmallVector<Operation *> dstOps;
+    if (ch->channelKind == DataChannelKind::SMEMAlloc)
+      ch->getDstOps(dstOps);
+    if (dstOps.empty() && ch->getDstOp())
+      dstOps.push_back(ch->getDstOp());
+    return dstOps;
+  };
+  bool anyReader = false;
+  for (Operation *consumer : readersOf(targetChannel)) {
+    for (Operation *actualConsumer : getActualConsumers(consumer)) {
+      if (!isDataDependent(actualConsumer, candidateProducer))
+        return false;
+      anyReader = true;
+    }
+  }
+
+  // One token covers all the loop's staging, so one task must drain every
+  // TMA store in the loop (not, e.g., one per data partition).
+  auto loadTasks = getAsyncTaskIds(targetChannel->getSrcOp());
+  SmallVector<AsyncTaskId> storeTasks;
+  loop->walk([&](ttng::AsyncTMACopyLocalToGlobalOp store) {
+    llvm::append_range(storeTasks, getAsyncTaskIds(store));
+  });
+  if (!anyReader || loadTasks.size() != 1 || storeTasks.empty() ||
+      !llvm::all_equal(storeTasks) || storeTasks.front() == loadTasks.front())
+    return false;
+  if (!loop->hasAttr(tt::kScheduledMaxStageAttrName))
+    return true;
+
+  // The acquire takes the load task's stage, so that task must not be skewed
+  // itself: a later-stage load would be for an older tile and come after the
+  // next tile's acquire, which waits for that older tile's release.
+  Block *body = loop.getBody();
+  DenseMap<AsyncTaskId, int> maxStage;
+  int minLoadStage = INT_MAX;
+  for (Operation &op : body->without_terminator()) {
+    int stage = getLoopStage(&op);
+    if (stage < 0)
+      continue;
+    for (AsyncTaskId task : getAsyncTaskIds(&op)) {
+      maxStage[task] = std::max(maxStage.lookup(task), stage);
+      if (task == loadTasks.front())
+        minLoadStage = std::min(minLoadStage, stage);
+    }
+  }
+  if (minLoadStage != maxStage.lookup(loadTasks.front()))
+    return false;
+  for (Channel *ch : channels) {
+    if (!ch->getSrcOp())
+      continue;
+    auto srcTasks = getAsyncTaskIds(ch->getSrcOp());
+    for (Operation *dst : readersOf(ch)) {
+      // A nested reader runs at the stage of its top-level ancestor.
+      Operation *top = body->findAncestorOpInBlock(*dst);
+      if (!top)
+        continue;
+      for (AsyncTaskId task : getAsyncTaskIds(dst))
+        if (task != loadTasks.front() && !llvm::is_contained(srcTasks, task) &&
+            getLoopStage(top) < maxStage.lookup(task))
+          return false;
+    }
+  }
+  return true;
+}
+
 /// Find an allocated buffer that a non-innermost candidate can reuse.
 /// The candidate must NOT be innermost (partition-unaware liveness is
 /// inaccurate within the inner loop). Can scan allocated innermost buffers
@@ -2049,14 +2135,16 @@ findReuseCandidate(WSBuffer &candidate, SmallVector<WSBuffer> &wsBuffers,
                    SmallVector<Channel *> &channels, int numClusters,
                    DenseMap<unsigned, unsigned> &claimedTargets) {
   // Innermost buffers cannot be reuse candidates — they're live during
-  // the inner loop and would conflict with the reuse target. TMA staging in a
-  // loop without an inner loop is not, and reuses like non-innermost staging.
-  if (candidate.isInnermost &&
-      !(candidate.tmaStaging > 0 && candidate.isInnermostWithoutInnerLoop)) {
+  // the inner loop and would conflict with the reuse target.
+  if (candidate.isInnermost) {
     LDBG("  findReuseCandidate: candidate bufferId="
          << candidate.bufferId << " is innermost — skipping");
     return nullptr;
   }
+
+  bool inLoopWithoutInnerLoop =
+      candidate.tmaStaging == 1 &&
+      isInLoopWithoutInnerLoop(candidate.allocOp, channels);
 
   WSBuffer *best = nullptr;
   ConsumerOrder bestOrder;
@@ -2122,14 +2210,10 @@ findReuseCandidate(WSBuffer &candidate, SmallVector<WSBuffer> &wsBuffers,
       continue;
     }
 
-    // In a loop without an inner loop nothing but data flow orders the
-    // staging write after the operand's last reader in the same iteration:
-    // require that the operand's consumers feed the staging (operand -> MMA ->
-    // accumulator -> staging).
-    if (candidate.isInnermost &&
-        !isOrderedDescriptorReuseTarget(candidate, buf, channels)) {
+    if (inLoopWithoutInnerLoop &&
+        !canStagingReuseInLoopWithoutInnerLoop(candidate, buf, channels)) {
       LDBG("  findReuseCandidate: target bufferId="
-           << buf.bufferId << " does not feed candidate bufferId="
+           << buf.bufferId << " cannot be ordered with candidate bufferId="
            << candidate.bufferId << " in a loop without an inner loop — skip");
       continue;
     }
@@ -2690,8 +2774,6 @@ static unsigned allocateSmemBuffers(
     buf.allocOp = alloc;
     buf.sizeBytes = getSmemAllocSizeBytes(alloc);
     buf.isInnermost = isInnermostSmemChannel(alloc, channels);
-    buf.isInnermostWithoutInnerLoop =
-        buf.isInnermost && isInnermostWithoutInnerLoop(alloc, channels);
     buf.isTMA = buf.isInnermost && isSmemTMAChannel(alloc, channels);
     buf.isCrossStage = isSmemCrossStage(alloc, channels);
     buf.bufferId = nextBufferId++;
@@ -2742,6 +2824,13 @@ static unsigned allocateSmemBuffers(
         break;
       }
     }
+    // TMA store staging in a loop without an inner loop (a persistent tile
+    // loop whose K loop folded away) is classified as it would be with a K
+    // loop: outside the innermost loop. Operands stay innermost and keep their
+    // multi-buffering.
+    if (buf.tmaStaging == 1 && buf.isInnermost &&
+        isInLoopWithoutInnerLoop(alloc, channels))
+      buf.isInnermost = false;
 
     wsBuffers.push_back(buf);
 
@@ -2888,12 +2977,6 @@ static unsigned allocateSmemBuffers(
   // the SMEM savings.
   {
     unsigned baseTotal = computeTotalSmem(wsBuffers);
-    // Only alias staging in a loop without an inner loop when one copy of
-    // every buffer does not fit; otherwise Phase 4 trims ring depth as before.
-    SmallVector<WSBuffer> oneCopy(wsBuffers);
-    for (auto &buf : oneCopy)
-      buf.numCopies = 1;
-    bool reuseInLoopWithoutInnerLoop = computeTotalSmem(oneCopy) > smemBudget;
     if (baseTotal > smemBudget) {
       LDBG("Phase 3.6: base SMEM " << baseTotal << " > budget " << smemBudget
                                    << " — trying buffer reuse");
@@ -2905,9 +2988,7 @@ static unsigned allocateSmemBuffers(
         auto &buf = wsBuffers[i];
         if (buf.isPinned)
           continue;
-        if (buf.isInnermost &&
-            !(buf.tmaStaging > 0 && buf.isInnermostWithoutInnerLoop &&
-              reuseInLoopWithoutInnerLoop))
+        if (buf.isInnermost)
           continue;
         // Only reclaim genuinely discretionary space. Skip non-staging buffers
         // that are read across the inner loop (e.g. operand buffers like q/k/v

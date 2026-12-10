@@ -4,16 +4,13 @@
 // the K loop folded away, so the tile loop has no inner loop and is
 // software-pipelined across tiles (operand loads at stage 0, epilogue at stage 1).
 // Its operands take 64 KB + 128 KB and the fused TMA store staging 32 KB, more
-// than the budget left after the auxiliary reservation. The staging must reuse
-// the A operand's SMEM, as it does when the tile loop has an inner K loop.
-// Without that, the plan exceeds the
-// device limit and fails at launch (237736 > 232448 B on B200).
+// than the budget left after the auxiliary reservation. The staging is
+// classified outside the innermost loop, as it would be with a K loop, so it
+// reuses the A operand's SMEM. Without that, the plan exceeds the device limit
+// and fails at launch (237736 > 232448 B on B200).
 
 // CHECK-LABEL: @triton_blackwell_ws_persistent_tma
 // CHECK-COUNT-4: ttg.local_alloc {allocation.reuseTarget = 0 : i32{{.*}}128x64xf32
-
-// Buffers alone above the device limit are recorded on the module; the NVIDIA
-// backend raises OutOfResources for it at compile time.
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>

@@ -1,4 +1,5 @@
 // RUN: triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' | FileCheck %s
+// RUN: triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' | FileCheck %s --check-prefix=DRAIN
 
 // Memory-planner output for the persistent 2CTA fp32 GEMM of
 // ws_memory_planner_folded_k_staging_reuse.mlir: K == BLOCK_K, so the tile
@@ -9,6 +10,12 @@
 
 // CHECK-DAG: nvws.producer_acquire {{.*}}async_task_id = array<i32: 1>{{.*}}guardedBufferIds = array<i32: 0, 2>{{.*}}loop.stage = 0
 // CHECK-DAG: nvws.consumer_release {{.*}}async_task_id = array<i32: 0>{{.*}}guardedBufferIds = array<i32: 0, 2>{{.*}}loop.stage = 1
+
+// The store-wait reorder can move the last stores' waits into the next
+// iteration, past the release, so the release follows a drain of the stores'
+// shared-memory reads.
+// DRAIN: ttng.async_tma_store_wait {async_task_id = array<i32: 0>{{.*}}pendings = 0 : i32, read_only}
+// DRAIN-NEXT: nvws.consumer_release {{.*}}guardedBufferIds = array<i32: 0, 2>
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>

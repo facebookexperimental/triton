@@ -1,11 +1,15 @@
-// RUN: not triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' 2>&1 | FileCheck %s
+// RUN: triton-opt %s '--nvgpu-test-ws-code-partition=num-buffers=2' | FileCheck %s
 
 // ws_code_partition_folded_k_war_token_stage.mlir with the stages of the load
-// task removed: no op can stage the cross-tile WAR token's acquire, so code
-// partitioning reports it instead of leaving it unstaged for the loop
-// scheduler to assert on.
+// task removed: no op can give the cross-tile WAR token's acquire a stage, so
+// code partitioning drops the staging reuse and the staging keeps its own SMEM,
+// instead of leaving the token unstaged for the loop scheduler to assert on.
 
-// CHECK: error: warp specialization: TMA store staging reuses operand shared memory, but no scheduled op of the load or drained-store task gives the cross-tile barrier a pipeline stage
+// CHECK-LABEL: tt.func public @triton_blackwell_ws_persistent_tma
+// CHECK-NOT: ttg.memdesc_reinterpret
+// CHECK: ttg.local_alloc {{.*}}buffer.tmaStaging = 1
+// CHECK-NOT: ttg.memdesc_reinterpret
+// CHECK-NOT: guardedBufferIds = array<i32: 0, 2>
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
