@@ -138,15 +138,15 @@ __all__ = [
     "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += [
-    'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
-    'layernorm', 'layernorm_add', 'layernorm_backward', 'layernorm_backward_from_x_norm', 'layernorm_mxfp4',
-    'layernorm_mxfp8_gdpa_precomputed_no_normalized', 'layernorm_mxfp8_gdpa_with_backward', 'layernorm_mxfp8_quantize',
-    'layernorm_mxfp8_quantize_numerics_preserving', 'layernorm_mxfp8_with_backward',
-    'layernorm_nvfp4_backward_from_x_norm_padded_dy', 'layernorm_nvfp4_quantize', 'layernorm_nvfp4_quantize_inplace',
-    'layernorm_nvfp4_quantize_q0_jagged_transpose', 'layernorm_nvfp4_quantize_q0_jagged_transpose_inplace',
-    'norm_backward_from_normalized', 'norm_bwd', 'norm_fwd', 'norm_quant_mxfp8_fwd', 'nvfp4_quantize_normalized',
-    'rmsnorm', 'rmsnorm_backward', 'rmsnorm_backward_from_x_norm', 'rmsnorm_backward_quantize_dx_mxfp8',
-    'rmsnorm_backward_quantize_dx_mxfp8_bf16_precomputed',
+    'multi_stream_boundary_norm', 'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace',
+    'compute_norm_nvfp4_global_scale', 'layernorm', 'layernorm_add', 'layernorm_backward',
+    'layernorm_backward_from_x_norm', 'layernorm_mxfp4', 'layernorm_mxfp8_gdpa_precomputed_no_normalized',
+    'layernorm_mxfp8_gdpa_with_backward', 'layernorm_mxfp8_quantize', 'layernorm_mxfp8_quantize_numerics_preserving',
+    'layernorm_mxfp8_with_backward', 'layernorm_nvfp4_backward_from_x_norm_padded_dy', 'layernorm_nvfp4_quantize',
+    'layernorm_nvfp4_quantize_inplace', 'layernorm_nvfp4_quantize_q0_jagged_transpose',
+    'layernorm_nvfp4_quantize_q0_jagged_transpose_inplace', 'norm_backward_from_normalized', 'norm_bwd', 'norm_fwd',
+    'norm_quant_mxfp8_fwd', 'nvfp4_quantize_normalized', 'rmsnorm', 'rmsnorm_backward', 'rmsnorm_backward_from_x_norm',
+    'rmsnorm_backward_quantize_dx_mxfp8', 'rmsnorm_backward_quantize_dx_mxfp8_bf16_precomputed',
     'rmsnorm_backward_quantize_dx_mxfp8_from_output_recompute_q_precomputed',
     'rmsnorm_backward_quantize_dx_mxfp8_precomputed', 'rmsnorm_mxfp4', 'rmsnorm_mxfp8_quantize',
     'rmsnorm_mxfp8_quantize_3232_2pass', 'rmsnorm_nvfp4_quantize', 'softmax', 'softmax_bwd', 'softmax_fwd'
@@ -1119,6 +1119,79 @@ def moe_routing(router_logits, correction_bias, topk=8, *, router_multiplier=1.0
     _check_enforced("moe_routing", spec, invariance)
     with torch.cuda.device(router_logits.device):
         return fn(router_logits, correction_bias, topk, router_multiplier, route_scale, eps, num_valid_tokens, out)
+
+
+def multi_stream_boundary_norm(streams, branch, write_gain, pool_weight, gain_a, gain_b, *, pool_scale=1.0,
+                               write_eps=1e-6, eps=1e-6, out=None, space=None):
+    """One boundary of a residual stream of ``S`` parallel streams: write a normed branch into every stream, pool the
+    streams into one, and RMSNorm the pool for two consumers. Forward only, FP32 math.
+
+    Per token, with ``a = branch`` and ``s_k`` the ``k``-th stream (columns ``[k * D, (k + 1) * D)`` of ``streams``):
+    ``y = a * rsqrt(sum(a * a) / D + write_eps)``; ``s'_k = fma(y, write_gain[k], s_k)`` (written to ``new_streams``);
+    ``p = sum_k s'_k * (pool_weight[:, k] * pool_scale)`` (each product and sum rounded, in stream order); then a
+    scale-invariant RMSNorm of ``p``: ``x = p / max(sqrt(eps), max |p|)``,
+    ``rstd = rsqrt(sum(x * x) / D + (sqrt(eps) / max(sqrt(eps), max |p|)) ** 2)``, ``out_a = x * rstd * gain_a``
+    (FP32) and ``out_b = bf16(x * rstd * gain_b)``. The sums over ``D`` are FP32 in an order of the implementation's
+    choosing, and ``rsqrt`` is the hardware's approximate one, so results are close to, not equal to, the exact ones.
+
+    Shapes: ``streams`` FP32 ``(T, S * D)`` and ``branch`` BF16 ``(T, D)``, contiguous; ``write_gain`` FP32 ``(S, D)``,
+    ``pool_weight`` FP32 ``(D, S)``, ``gain_a``/``gain_b`` FP32 ``(D,)``, contiguous. ``1 <= S <= 8`` and ``D`` a
+    multiple of 8 up to 16384. Returns or fills ``out = (new_streams, out_a, out_b)``: FP32 ``(T, S * D)``, FP32
+    ``(T, D)`` and BF16 ``(T, D)``, contiguous; ``new_streams`` may be ``streams`` itself (in place). Nothing is read on
+    the host, so the call is graph-capturable. Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    tensors = dict(streams=streams, branch=branch, write_gain=write_gain, pool_weight=pool_weight, gain_a=gain_a,
+                   gain_b=gain_b)
+    if not all(isinstance(t, torch.Tensor) for t in tensors.values()):
+        raise InvalidInput("tlx.ops.multi_stream_boundary_norm expects tensor inputs")
+    if branch.ndim != 2 or write_gain.ndim != 2:
+        raise InvalidInput("tlx.ops.multi_stream_boundary_norm expects branch (T, D) and write_gain (S, D)")
+    T, D = branch.shape
+    S = write_gain.shape[0]
+    shapes = dict(streams=(T, S * D), write_gain=(S, D), pool_weight=(D, S), gain_a=(D, ), gain_b=(D, ))
+    for name, shape in shapes.items():
+        t = tensors[name]
+        if t.shape != shape or t.dtype != torch.float32 or not t.is_contiguous():
+            raise InvalidInput(
+                f"tlx.ops.multi_stream_boundary_norm expects {name} as a contiguous fp32 {shape} tensor; "
+                f"got {t.dtype} {tuple(t.shape)}")
+    if branch.dtype != torch.bfloat16 or not branch.is_contiguous():
+        raise InvalidInput("tlx.ops.multi_stream_boundary_norm expects a contiguous bfloat16 branch")
+    if not 1 <= S <= 8 or D == 0 or D % 8 or D > 16384:
+        raise InvalidInput(f"tlx.ops.multi_stream_boundary_norm supports 1 <= S <= 8 and D a multiple of 8 up to "
+                           f"16384; got S={S}, D={D}")
+    for name, value in dict(pool_scale=pool_scale, write_eps=write_eps, eps=eps).items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise InvalidInput(f"tlx.ops.multi_stream_boundary_norm expects a Python number for {name}; got {value!r}")
+    if out is not None:
+        if not isinstance(out, (tuple, list)) or len(out) != 3:
+            raise InvalidInput("tlx.ops.multi_stream_boundary_norm expects out=(new_streams, out_a, out_b)")
+        for t, shape, dtype in zip(out, ((T, S * D), (T, D), (T, D)), (torch.float32, torch.float32, torch.bfloat16)):
+            if not isinstance(t, torch.Tensor) or t.shape != shape or t.dtype != dtype or not t.is_contiguous():
+                raise InvalidInput(f"tlx.ops.multi_stream_boundary_norm expects a contiguous {dtype} {shape} output")
+        if not torch.compiler.is_compiling():
+            ins = [t for name, t in tensors.items() if name != "streams"]
+            if out[0].data_ptr() != streams.data_ptr() and torch._C._overlaps(out[0], streams):
+                raise InvalidInput("tlx.ops.multi_stream_boundary_norm new_streams must be streams or not overlap it")
+            if any(torch._C._overlaps(o, t)
+                   for o in out
+                   for t in ins) or any(torch._C._overlaps(o, streams)
+                                        for o in out[1:]) or torch._C._overlaps(out[1], out[2]):
+                raise InvalidInput("tlx.ops.multi_stream_boundary_norm outputs must not alias the inputs or each other")
+        tensors.update(new_streams=out[0], out_a=out[1], out_b=out[2])
+    if any(t.device != branch.device for t in tensors.values()):
+        raise InvalidInput("tlx.ops.multi_stream_boundary_norm expects all tensors on one device")
+
+    space_name, invariance = _normalize_space_arg("multi_stream_boundary_norm", space)
+    _check_single_config_space("multi_stream_boundary_norm", space_name)
+    fn, spec = impl_for("multi_stream_boundary_norm", device=branch.device)
+    check_inputs(spec, dtype=branch.dtype, S=S, D=D)
+    check_backward(spec, *tensors.values())
+    _check_enforced("multi_stream_boundary_norm", spec, invariance)
+    with torch.cuda.device(branch.device):
+        return fn(streams, branch, write_gain, pool_weight, gain_a, gain_b, pool_scale, write_eps, eps, out)
 
 
 _MOE_FINALIZE_MAX_H = 8192

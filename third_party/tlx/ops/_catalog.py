@@ -595,6 +595,16 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="multi_stream_boundary_norm",
+        arch="sm107",
+        variant="cluster_rows",
+        impl="triton.tlx.ops.kernels.fused.multi_stream_norm.sm107:multi_stream_boundary_norm",
+        dtypes=_BF16,
+        # A cluster of at most 8 CTAs holds a row's D columns in power-of-two blocks of at most 2048.
+        accepts=lambda d: 1 <= d["S"] <= 8 and 0 < d["D"] <= 16384 and d["D"] % 8 == 0,
+        requires=frozenset({"cluster"}),
+    ),
+    OpSpec(
         op="qk_norm_rope_kv_cache",
         arch="gfx950",
         variant="token_rows",

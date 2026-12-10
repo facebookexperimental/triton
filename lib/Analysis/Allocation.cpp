@@ -33,6 +33,17 @@ static size_t getPartitionIndex(size_t offset, size_t partitionSize) {
 namespace ttng = mlir::triton::nvidia_gpu;
 namespace ttg = mlir::triton::gpu;
 
+// The replicas of a replicated `ttg.warp_specialize` partition run the same
+// ops at the same time, so the buffers of those ops hold one copy per replica,
+// each `alignTo(bytes, alignment)` bytes apart.
+static int64_t getReplicatedSize(mlir::Operation *op, int64_t bytes,
+                                 size_t alignment) {
+  int numReplicas = ttg::lookupNumReplicas(op);
+  if (numReplicas == 1)
+    return bytes;
+  return llvm::alignTo(bytes, alignment) * numReplicas;
+}
+
 namespace mlir {
 
 //===----------------------------------------------------------------------===//
@@ -255,6 +266,10 @@ private:
     // 4 concatenated pieces.
     if (auto partitionedEnc = dyn_cast<gpu::PartitionedSharedEncodingAttr>(
             allocType.getEncoding())) {
+      // The `ttg.warp_specialize` verifier rejects these in a replicated
+      // partition.
+      assert(gpu::lookupNumReplicas(op) == 1 &&
+             "partitioned shared memory in a replicated partition");
       unsigned numPartitions = partitionedEnc.getNumPartitions();
       unsigned numGroups = partitionedEnc.getNumGroups();
       unsigned numLogicalPieces = partitionedEnc.getNumLogicalPieces();
@@ -288,15 +303,16 @@ private:
     int64_t bytes =
         numElems * getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
 
-    allocation->addBuffer<BufferT::BufferKind::Explicit>(alloc, bytes,
-                                                         alignment);
+    allocation->addBuffer<BufferT::BufferKind::Explicit>(
+        alloc, getReplicatedSize(op, bytes, alignment), alignment);
   }
 
   template <BufferT::BufferKind T>
   void maybeAddScratchBuffer(Operation *op, unsigned bytes,
                              unsigned alignment) {
     if (bytes > 0)
-      allocation->addBuffer<T>(op, bytes, alignment);
+      allocation->addBuffer<T>(op, getReplicatedSize(op, bytes, alignment),
+                               alignment);
   }
 
   template <BufferT::BufferKind T>
