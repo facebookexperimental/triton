@@ -12,6 +12,7 @@
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/JSON.h"
+#include <set>
 
 #define DEBUG_TYPE "triton-loop-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -892,6 +893,28 @@ static std::pair<Value, int64_t> getWaitedRing(ttng::WaitBarrierOp wait,
   return {wait.getAlloc(), 1};
 }
 
+// The ops whose stage decides whether a partition loop can be pipelined.
+static bool isPartitionLatencyOp(Operation &op,
+                                 const DenseMap<Operation *, int> &opLatency) {
+  return opLatency.contains(&op) ||
+         isa<LoadOp, DescriptorLoadLikeOpInterface, LocalStoreOp, LocalLoadOp,
+             ttng::TMEMLoadOp, ttng::TMEMStoreOp, AsyncCopyGlobalToLocalOp,
+             ttng::TMAOpInterface, ttng::MMAv5OpInterface, ttng::WaitBarrierOp,
+             ttng::ArriveBarrierOp>(op);
+}
+
+static bool isPartitionLoad(Operation *op) {
+  return isa<LoadOp, DescriptorLoadLikeOpInterface, AsyncCopyGlobalToLocalOp,
+             ttng::TMALoadLikeOpInterface>(op);
+}
+
+struct PartitionSkewViolation {
+  ttng::WaitBarrierOp wait;
+  Operation *producer;
+  int skew;
+  int64_t reuse;
+};
+
 // A loop partitioned out of a warp-specialized loop keeps the stages its ops
 // had in the original loop, and pipelining it skews them: in one iteration of
 // the pipelined loop, a load at stage `sL` fetches data for the tile `sL - sW`
@@ -907,67 +930,156 @@ static std::pair<Value, int64_t> getWaitedRing(ttng::WaitBarrierOp wait,
 // conservative). If `sL - sW > R`, the load has not been issued when the wait
 // blocks, wherever it sits in the loop body, and the partitions can deadlock.
 // `sL - sW == R` can only deadlock if the load also comes after the wait in
-// the body. That case is left pipelined on purpose: FA backward (2-CTA) and
-// the subtiled bias addmm pipeline exactly that shape (a load one stage after
-// a wait on a single-slot ring, placed after it), and they do not deadlock
-// because the release of that slot does not depend on the late load.
+// the body (cluster order, then block order). Without `strict` that case is
+// accepted: FA backward (2-CTA) and the subtiled bias addmm pipeline exactly
+// that shape (a load one stage after a wait on a single-slot ring, placed
+// after it), and they do not deadlock because the release of that slot does
+// not depend on the late load.
 //
-// For example, when the K loop of a persistent GEMM folds away
-// (K <= BLOCK_K), the producer partition holds the operand loads at stage 0
-// and the epilogue (bias) loads at the last stage, and the operand rings have
-// fewer slots than that skew.
+// `strict` is used on a schedule whose stages were renumbered
+// (removeUnusedStages), a shape the scheduler never produced. It accepts
+// `sL - sW == R` only when the load comes first, and it checks every op that
+// can signal another partition (loads, arrives, barrier expects, commits),
+// including ops nested in regions, against every wait, so that the renumbered
+// loop is never less constrained than the unpipelined loop it replaces.
 //
-// Limitations: only late loads are checked, not late MMAs or stores. Only ops
-// directly in the loop body are checked, not ops nested in its regions. Slots
-// are told apart by the barrier Value waited on: one slot reached through two
-// memdesc_index ops counts twice (the check fires more often), while a slot
-// counter that advances several slots through one Value per iteration counts
-// once (the check can miss a hang). The check is local to one partition: it
-// does not see skews that are each within bounds in several partitions but
-// add up along a release chain between them.
+// Limitations (non-strict): only late loads directly in the loop body are
+// checked, not late arrives, MMAs or stores. Slots are told apart by the
+// barrier Value waited on: one slot reached through two memdesc_index ops
+// counts twice (the check fires more often), while a slot counter that advances
+// several slots through one Value per iteration counts once (the check can miss
+// a hang). The check is local to one partition: it does not see skews that are
+// each within bounds in several partitions but add up along a release chain
+// between them.
 //
 // TODO(T301349838): replace this with a dependency-aware check that follows
 // each slot's release through the other partitions.
-static bool
-isPartitionLoadSkewWithinRingReuse(scf::ForOp forOp,
-                                   const CoarseSchedule &schedule,
-                                   ArrayRef<Operation *> latencyOps) {
-  SmallVector<Operation *> loads;
-  SmallVector<std::pair<ttng::WaitBarrierOp, std::pair<Value, int64_t>>> waits;
-  for (Operation *op : latencyOps) {
-    if (!schedule.contains(op))
-      continue;
-    if (isa<LoadOp, DescriptorLoadLikeOpInterface, AsyncCopyGlobalToLocalOp,
-            ttng::TMALoadLikeOpInterface>(op))
-      loads.push_back(op);
-    else if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
-      waits.push_back({wait, getWaitedRing(wait, forOp)});
+static std::optional<PartitionSkewViolation>
+findPartitionLoadSkewViolation(scf::ForOp forOp, const CoarseSchedule &schedule,
+                               ArrayRef<Operation *> latencyOps, bool strict) {
+  // (op, the top-level op of the loop body that carries its stage)
+  SmallVector<std::pair<Operation *, Operation *>> producers;
+  SmallVector<
+      std::tuple<ttng::WaitBarrierOp, Operation *, std::pair<Value, int64_t>>>
+      waits;
+  if (!strict) {
+    for (Operation *op : latencyOps) {
+      if (!schedule.contains(op))
+        continue;
+      if (isPartitionLoad(op))
+        producers.push_back({op, op});
+      else if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
+        waits.push_back({wait, op, getWaitedRing(wait, forOp)});
+    }
+  } else {
+    forOp.getBody()->walk([&](Operation *op) {
+      Operation *top = forOp.getBody()->findAncestorOpInBlock(*op);
+      if (!top || !schedule.contains(top))
+        return;
+      if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
+        waits.push_back({wait, top, getWaitedRing(wait, forOp)});
+      else if (isPartitionLoad(op) ||
+               isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp,
+                   ttng::TCGen5CommitOp, ttng::AsyncCopyMbarrierArriveOp>(op))
+        producers.push_back({op, top});
+    });
   }
-  if (loads.empty())
-    return true;
+  if (producers.empty())
+    return std::nullopt;
 
   // Slots taken from each ring per iteration: the distinct slots waited on.
   DenseMap<Value, DenseSet<Value>> slotsPerRing;
-  for (auto &[wait, ring] : waits)
+  for (auto &[wait, top, ring] : waits)
     slotsPerRing[ring.first].insert(wait.getAlloc());
 
-  for (auto &[wait, ring] : waits) {
+  for (auto &[wait, waitTop, ring] : waits) {
     int64_t reuse =
         ring.second / static_cast<int64_t>(slotsPerRing[ring.first].size());
-    int waitStage = schedule.find(wait)->second.first;
-    for (Operation *load : loads) {
-      int skew = schedule.find(load)->second.first - waitStage;
-      if (skew > reuse) {
-        LDBG("partition load stage skew " << skew << " vs ring reuse distance "
-                                          << reuse << " at " << *wait
-                                          << "; not pipelining partition");
-        forOp.emitRemark() << "not pipelining warp-specialized partition loop: "
-                              "load stage skew "
-                           << skew << " exceeds ring reuse distance " << reuse;
-        return false;
-      }
+    int waitStage = schedule.find(waitTop)->second.first;
+    for (auto &[producer, top] : producers) {
+      int skew = schedule.find(top)->second.first - waitStage;
+      bool producerFirst =
+          top != waitTop && (schedule.isOpInEarlierCluster(top, waitTop) ||
+                             (schedule.isOpInSameCluster(top, waitTop) &&
+                              top->isBeforeInBlock(waitTop)));
+      if (skew > reuse || (strict && skew == reuse && !producerFirst))
+        return PartitionSkewViolation{wait, producer, skew, reuse};
     }
   }
+  return std::nullopt;
+}
+
+// Whether any loop of another partition of the same warp_specialize op has
+// latency ops in more than one stage, i.e. will be pipelined itself.
+// Renumbering stages runs this loop's late ops sooner relative to its early
+// ones; that is only safe to assume against partitions that handle each tile
+// within one iteration, so that every release they issue depends on data of
+// older tiles only.
+static bool
+hasPipelinedSiblingLoop(scf::ForOp forOp,
+                        const DenseMap<Operation *, int> &opLatency) {
+  auto ws = forOp->getParentOfType<WarpSpecializeOp>();
+  if (!ws)
+    return false;
+  WalkResult result = ws->walk([&](scf::ForOp loop) {
+    if (loop == forOp)
+      return WalkResult::advance();
+    DenseSet<int> stages;
+    for (Operation &op : loop.getBody()->without_terminator())
+      if (auto stage = op.getAttrOfType<IntegerAttr>(kLoopStageAttrName))
+        if (isPartitionLatencyOp(op, opLatency))
+          stages.insert(stage.getInt());
+    return stages.size() > 1 ? WalkResult::interrupt() : WalkResult::advance();
+  });
+  return result.wasInterrupted();
+}
+
+// Whether the stages of this partition loop may be renumbered. Not when the
+// loop has an op whose correctness depends on how many async operations it has
+// issued rather than on a barrier: waits that drain all but N outstanding
+// groups (`async_wait`, TMA store waits, wgmma waits) and the ops they count
+// (cp.async groups, TMA and bulk stores); moving those between stages changes
+// what the wait covers. Not when it has an MMAv5, whose waits the pipeliner
+// moves to the MMA's stage after this check. Not when a sibling partition loop
+// is pipelined itself (see hasPipelinedSiblingLoop).
+static bool canRemoveUnusedStages(scf::ForOp forOp,
+                                  const DenseMap<Operation *, int> &opLatency) {
+  WalkResult result = forOp.getBody()->walk([](Operation *op) {
+    if (op->hasTrait<OpTrait::MemWaitOpTrait>() ||
+        isa<AsyncCommitGroupOp, ttng::TMAStoreLikeOpInterface,
+            ttng::AsyncStoreOp, ttng::TMAStoreTokenWaitOp,
+            ttng::WarpGroupDotWaitOp, DescriptorStoreLikeOpInterface,
+            ttng::MMAv5OpInterface>(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return !result.wasInterrupted() && !hasPipelinedSiblingLoop(forOp, opLatency);
+}
+
+// A partition loop can have empty stages between the ones its ops use: when
+// the K loop of a persistent GEMM folds away (K <= BLOCK_K), the producer holds
+// the operand loads at stage 0 and the epilogue (bias) loads at the last stage,
+// while the MMA and epilogue stages between them went to other partitions. The
+// empty stages do no work here; they only make the late loads lag the early
+// ones by that many tiles, past the operand rings. Renumber the used stages
+// 0, 1, ...: every pair of ops keeps its order (same stage stays same stage,
+// earlier stays earlier) and no distance between two stages grows, so every
+// SSA and loop-carried dependence the schedule met is still met. Ordering
+// against other partitions is re-checked by the caller. Return whether a stage
+// was removed.
+static bool removeUnusedStages(CoarseSchedule &schedule) {
+  std::set<int> used;
+  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster)
+    used.insert(stageAndCluster.first);
+  if (used.empty() || static_cast<int>(used.size()) == schedule.getNumStages())
+    return false;
+  DenseMap<int, int> newStage;
+  int next = 0;
+  for (int stage : used)
+    newStage[stage] = next++;
+  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster)
+    stageAndCluster.first = newStage[stageAndCluster.first];
+  schedule.setNumStages(used.size());
   return true;
 }
 
@@ -994,12 +1106,7 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
     // have a partial view of the original loop stages. Re-schedule the loop
     // root at the stages of the latency ops to prune unnecessary stages.
     auto isLatencyOp = [&](Operation &op) {
-      return opLatency.contains(&op) ||
-             isa<LoadOp, DescriptorLoadLikeOpInterface, LocalStoreOp,
-                 LocalLoadOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp,
-                 AsyncCopyGlobalToLocalOp, ttng::TMAOpInterface,
-                 ttng::MMAv5OpInterface, ttng::WaitBarrierOp,
-                 ttng::ArriveBarrierOp>(op);
+      return isPartitionLatencyOp(op, opLatency);
     };
 
     // If there are no latency ops or all latency ops are in the same stage, we
@@ -1016,9 +1123,56 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
       else if (useMetaWS)
         assert(false);
     }
-    if (latencyStages.size() <= 1 ||
-        (useMetaWS &&
-         !isPartitionLoadSkewWithinRingReuse(forOp, schedule, latencyOps))) {
+    bool pipeline = latencyStages.size() > 1;
+    if (pipeline && useMetaWS) {
+      if (auto violation = findPartitionLoadSkewViolation(
+              forOp, schedule, latencyOps, /*strict=*/false)) {
+        // Drop the stages the loop does not use and keep it pipelined if it
+        // then passes the strict check; otherwise leave it unpipelined.
+        int oldNumStages = schedule.getNumStages();
+        int oldSkew = violation->skew;
+        bool removed = canRemoveUnusedStages(forOp, opLatency) &&
+                       removeUnusedStages(schedule);
+        if (removed)
+          violation =
+              findPartitionLoadSkewViolation(forOp, schedule, latencyOps,
+                                             /*strict=*/true);
+        if (violation) {
+          LDBG("partition load stage skew "
+               << violation->skew << " vs ring reuse distance "
+               << violation->reuse << " at " << *violation->wait
+               << "; not pipelining partition");
+          InFlightDiagnostic remark = forOp.emitRemark();
+          remark << "not pipelining warp-specialized partition loop: ";
+          if (isPartitionLoad(violation->producer))
+            remark << "load stage skew " << violation->skew;
+          else
+            remark << "stage skew " << violation->skew << " of "
+                   << violation->producer->getName();
+          if (violation->skew > violation->reuse)
+            remark << " exceeds ring reuse distance " << violation->reuse;
+          else
+            remark << " equals ring reuse distance " << violation->reuse
+                   << " and follows the wait";
+          if (removed)
+            remark << " (after removing unused stages, " << oldNumStages
+                   << " -> " << schedule.getNumStages() << ")";
+          pipeline = false;
+        } else {
+          LDBG("partition load stage skew " << oldSkew
+                                            << " exceeded its ring; removed "
+                                               "unused stages "
+                                            << oldNumStages << " -> "
+                                            << schedule.getNumStages());
+          forOp.emitRemark()
+              << "removed unused stages of warp-specialized partition loop ("
+              << oldNumStages << " -> " << schedule.getNumStages()
+              << " stages): load stage skew " << oldSkew
+              << " exceeded its ring reuse distance";
+        }
+      }
+    }
+    if (!pipeline) {
       CoarseSchedule normalized(/*numStages=*/1);
       auto cluster = normalized.clusters.newAtFront();
       for (Operation &op : ops)

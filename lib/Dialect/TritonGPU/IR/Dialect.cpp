@@ -3197,6 +3197,10 @@ LogicalResult PaddedSharedEncodingAttr::verify(
     }
   }
 
+  auto kBlock = StringAttr::get(ctx, "block");
+  if (!ll.removeZeroBasesAlongDim(kBlock).isInjective())
+    return emitError() << "Broadcasting across CTAs requires zero block bases.";
+
   return success();
 }
 
@@ -4092,13 +4096,29 @@ struct TritonGPUInferLayoutInterface
     if (aEncoding.getKWidth() != bEncoding.getKWidth())
       return op->emitError("mismatching kWidth between A and B operands");
 
+    auto dotOp = cast<DotOpInterface>(op);
+
+    // With WMMA v2+, each instruction takes K from 2 lanes per row. If a lane's
+    // kWidth contiguous K elements exceed its share of one instruction, the
+    // chunk is split across consecutive instructions, so K must cover it.
+    if (auto wmmaEnc = dyn_cast<AMDWmmaEncodingAttr>(aEncoding.getParent());
+        wmmaEnc && wmmaEnc.getVersion() >= 2) {
+      constexpr int64_t kLanesPerInstrK = 2;
+      int64_t chunkK = aEncoding.getKWidth() * kLanesPerInstrK;
+      int64_t kDim =
+          cast<RankedTensorType>(dotOp.getA().getType()).getShape().back();
+      if (chunkK > wmmaEnc.getInstrShape()[2] && kDim < chunkK)
+        return op->emitError("WMMA dot operand kWidth = ")
+               << aEncoding.getKWidth() << " requires K >= " << chunkK
+               << ", but K = " << kDim;
+    }
+
     // Check if we have already selected an MMA version for Nvidia. If so,
     // validate that the encodings are correct and compatible.
     auto mmaAEncoding =
         dyn_cast_or_null<NvidiaMmaEncodingAttr>(aEncoding.getParent());
     auto mmaBEncoding =
         dyn_cast_or_null<NvidiaMmaEncodingAttr>(bEncoding.getParent());
-    auto dotOp = cast<DotOpInterface>(op);
     auto resEnc = cast<RankedTensorType>(dotOp.getD().getType()).getEncoding();
     auto mmaResEncoding = dyn_cast<NvidiaMmaEncodingAttr>(resEnc);
     if (mmaAEncoding || mmaBEncoding || mmaResEncoding) {
@@ -4508,17 +4528,11 @@ struct TritonGPUInferLayoutInterface
   LogicalResult
   inferReshapeOpEncoding(ArrayRef<int64_t> srcShape, Attribute srcEnc,
                          ArrayRef<int64_t> dstShape, Attribute &dstEnc,
-                         bool allowReorder,
                          std::optional<Location> loc) const override {
     if (product(srcShape) != product(dstShape)) {
       return emitOptionalError(loc, "numel of dst shape does not match "
                                     "numel of src shape");
     }
-    // If allowReorder is true, there are multiple valid encodings. Prefer the
-    // hint if it is set and valid.
-    if (allowReorder && dstEnc)
-      if (!isExpensiveView(srcShape, srcEnc, dstShape, dstEnc))
-        return success();
     auto result =
         inferReshapeOpLegacyEncoding(srcShape, srcEnc, dstShape, dstEnc);
     if (succeeded(result)) {
@@ -4821,6 +4835,12 @@ getExactNpotLayout(RankedTensorType type,
         llvm::all_of(shape, llvm::isPowerOf2_64) ||
         !distributed.hasMixedRadixLayout())
       return failure();
+    // An MMAv3 accumulator's warps form whole warpgroups along M,
+    // so a partial warpgroup there has no layout the producer makes.
+    if (auto mma = dyn_cast<NvidiaMmaEncodingAttr>(layout);
+        mma && mma.getVersionMajor() == 3 && mma.getWarpsPerCTA().size() == 2 &&
+        mma.getWarpsPerCTA()[0] % 4 != 0)
+      return failure();
     encoded = distributed.toLinearLayout(shape);
   }
   if (!encoded.hasNonPow2OutDim())
@@ -4956,6 +4976,14 @@ struct TritonGPUVerifyTensorLayoutInterface
       return makeErr() << "Encoding not compatible with LinearEncodingAttr "
                        << "(e.g., swizzled warp bases or non-injective layout) "
                        << "is not supported on " << op->getName() << ".";
+    }
+    // Only the AMD backend supports generic linear encodings.
+    if (isGenericLinearEncoding(layout)) {
+      auto target = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+          AttrTargetName);
+      if (target && !target.getValue().starts_with("hip:"))
+        return makeErr() << "Distributed layouts on non AMD targets should be "
+                         << "permutation matrices with zero columns.";
     }
     if (!hasExactNpotLayout(rankedTy) &&
         llvm::any_of(rankedTy.getShape(),
@@ -5458,10 +5486,10 @@ triton::gpu::getNpotLayoutUnsupportedReason(OperationName name,
 // Checks every exact mixed-radix value `op` uses or defines. A convert is
 // accepted iff its plan is supported.
 static LogicalResult verifyExactNpotLayouts(Operation *op) {
-  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
-    RankedTensorType srcTy = cvt.getSrc().getType(), dstTy = cvt.getType();
-    // Planning builds both layouts, and toLinearLayout can assert at an NPOT
-    // shape on anything but an exact mixed-radix layout.
+  // Planning builds both layouts, and toLinearLayout can assert at an NPOT
+  // shape on anything but an exact mixed-radix layout.
+  auto checkConversion = [&](RankedTensorType srcTy,
+                             RankedTensorType dstTy) -> LogicalResult {
     if ((hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
         (!hasExactNpotLayout(srcTy) || !hasExactNpotLayout(dstTy)))
       return op->emitError(
@@ -5470,6 +5498,25 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
     auto plan = getMixedRadixConversionPlan(srcTy, dstTy);
     if (plan && !plan->supported())
       return op->emitError(*plan->unsupportedReason);
+    return success();
+  };
+  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
+    if (failed(checkConversion(cvt.getSrc().getType(), cvt.getType())))
+      return failure();
+  } else if (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
+             op->hasTrait<OpTrait::SameOperandsAndResultShape>() &&
+             op->getNumOperands() == 1 && op->getNumResults() == 1) {
+    // A layout anchor forwarding one tensor to another with only its
+    // layout changed is a conversion: same plan check.
+    auto srcTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto dstTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (srcTy && dstTy && srcTy.getShape() == dstTy.getShape() &&
+        srcTy.getElementType() == dstTy.getElementType() &&
+        srcTy.getEncoding() && dstTy.getEncoding() &&
+        srcTy.getEncoding() != dstTy.getEncoding() &&
+        (hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
+        failed(checkConversion(srcTy, dstTy)))
+      return failure();
   }
   SmallVector<Type> types(op->getOperandTypes());
   llvm::append_range(types, op->getResultTypes());
@@ -5477,6 +5524,9 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
   for (Region &region : op->getRegions())
     if (!region.empty())
       llvm::append_range(types, region.front().getArgumentTypes());
+  // This check stays: the tensor verifier runs before nested op
+  // verification, so it is the first rejection an NPOT tensor on
+  // an ordinary op meets.
   if (!isa<ConvertLayoutOp>(op))
     if (std::optional<std::string> reason =
             getNpotLayoutUnsupportedReason(op->getName(), types))
@@ -5575,9 +5625,20 @@ LogicalResult TritonGPUDialect::verifyOperationAttribute(Operation *op,
            << attr.getName()
            << " which is expected only on `module` or `tt.func` ops";
   }
+  // NPOT inputs report tensor-size errors first: with TRITON_ALLOW_NPOT the
+  // warp/CTA counts on a fixture may be intentionally non-pow2 while the
+  // layout error is the diagnostic under test.
   if (attr.getName() == AttrNumWarpsName && isa<ModuleOp, FuncOp>(op) &&
       mlir::triton::tools::isNpotAllowed())
-    return verifyEncodedTensorSizes(op);
+    if (failed(verifyEncodedTensorSizes(op)))
+      return failure();
+  if (attr.getName() == AttrNumWarpsName || attr.getName() == AttrNumCTAsName) {
+    auto count = dyn_cast<IntegerAttr>(attr.getValue());
+    if (!count || !count.getValue().isStrictlyPositive() ||
+        !count.getValue().isPowerOf2())
+      return op->emitOpError("requires ")
+             << attr.getName() << " to be a positive power of two";
+  }
 
   return success();
 }
