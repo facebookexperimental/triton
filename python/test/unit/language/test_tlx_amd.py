@@ -1791,7 +1791,7 @@ def test_pinned_buffer_load_layout_correctness_gfx950(device):
 
 
 @triton.jit
-def _buffer_load_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
+def _buffer_load_constexpr_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
     load_layout: tl.constexpr = tlx.layout(
         shape=((64, 4), (4, )),
         stride=((4, 256), (1, )),
@@ -1802,9 +1802,9 @@ def _buffer_load_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
     tl.store(y_ptr + offsets, values)
 
 
-def test_buffer_load_contiguity_vectorizes_gfx950():
+def test_buffer_load_constexpr_contiguity_vectorizes_gfx950():
     compiled = compile_for_gfx950(
-        _buffer_load_contiguity_kernel,
+        _buffer_load_constexpr_contiguity_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={"CONTIGUITY": 4},
     )
@@ -1818,7 +1818,7 @@ def test_buffer_load_contiguity_vectorizes_gfx950():
 def test_buffer_load_rejects_invalid_contiguity_gfx950(contiguity):
     with pytest.raises(CompilationError, match="contiguity must be a positive power of two"):
         compile_for_gfx950(
-            _buffer_load_contiguity_kernel,
+            _buffer_load_constexpr_contiguity_kernel,
             signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
             constexprs={"CONTIGUITY": contiguity},
         )
@@ -1897,7 +1897,7 @@ def test_release_layout_correctness_gfx950(device):
 
 
 @triton.jit
-def _rematerialized_range_kernel(x_ptr, y_ptr):
+def _rematerialized_range_load_store_kernel(x_ptr, y_ptr):
     load_rows = tlx.rematerialized_range(0, 64, identity=0)
     load_cols = tlx.rematerialized_range(0, 64, identity=1)
     values = tl.load(x_ptr + load_rows[:, None] * 64 + load_cols[None, :])
@@ -1906,9 +1906,9 @@ def _rematerialized_range_kernel(x_ptr, y_ptr):
     tl.store(y_ptr + store_rows[:, None] * 64 + store_cols[None, :], values)
 
 
-def test_rematerialized_range_compiles_gfx950():
+def test_rematerialized_range_load_store_compiles_gfx950():
     compiled = compile_for_gfx950(
-        _rematerialized_range_kernel,
+        _rematerialized_range_load_store_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={},
     )
@@ -4994,7 +4994,7 @@ def _local_slice_stats_kernel(x_ptr, output_ptr, step, BLOCK: tl.constexpr):
     tl.store(output_ptr + tl.arange(0, BLOCK), values)
 
 
-def test_local_slice_runtime_offset_compiles_gfx950():
+def test_local_slice_stats_runtime_offset_compiles_gfx950():
     compiled = compile_for_gfx950(
         _local_slice_stats_kernel,
         signature={"x_ptr": "*fp32", "output_ptr": "*fp32", "step": "i32"},
