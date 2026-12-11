@@ -404,6 +404,12 @@ bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
         dep = true;
         break;
       }
+      // A wait's TMEM effect stands for the writes it makes visible, which
+      // keeps CSE from merging loads across it. The chain's buffer is held
+      // until its own arrive, which the checks above keep the chain ahead of,
+      // so the wait does not write it.
+      if (isa<TensorMemory>(effect.getResource()) && isa<WaitBarrierOp>(next))
+        continue;
       if (isa<TensorMemory>(effect.getResource()) &&
           (!effect.getValue() || tmemMayAlias(effect.getValue(), buffer))) {
         dep = true;
