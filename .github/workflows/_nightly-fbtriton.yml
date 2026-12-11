@@ -56,15 +56,14 @@ jobs:
         if: steps.pick.outputs.status == 'ship'
         with:
           python-version: '3.12'
-      - if: steps.pick.outputs.status == 'ship'
-        run: python3 -m pip install 'boto3>=1.36.0'
-      - name: Look up the validated CI wheel
+      - name: Find the wheel from passing GPU CI
         id: lookup
         if: steps.pick.outputs.status == 'ship'
         env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_BRANCH: ${{ inputs.branch }}
           SELECTED_SHA: ${{ steps.pick.outputs.sha }}
-        run: |
-          python3 .github/scripts/wheel_cache.py lookup --sha "$SELECTED_SHA" --output wheel
+        run: python3 .github/scripts/nightly_ci_wheel.py
 
   publish:
     needs: select
