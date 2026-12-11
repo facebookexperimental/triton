@@ -809,6 +809,10 @@ def _interwave_block_n(M, N, K, split_k):
 # Largest split_k whose partials the last-arriving split reduces in-kernel; wider
 # splits reduce in ``_reduce_split_k``, as one CTA summing them all is slower.
 _FUSED_SPLIT_K_MAX = 4
+# split_k=1 calls on the 256x128 kernel split K automatically when the grid
+# leaves CUs idle: up to this many splits, each with at least this many K tiles.
+_AUTO_SPLIT_K_MAX = 8
+_AUTO_SPLIT_MIN_K_TILES = 6
 # Fewest K-tile iterations per program for which split_k=1 uses Stream-K.
 _STREAM_K_MIN_ITERS = 32
 # Per-(device, stream) tile arrival counters. The reducing split zeroes its
@@ -865,6 +869,22 @@ def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, grou
                                        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
 
 
+def _auto_split_k(tiles, k_tiles, cu_count):
+    """Split-K factor for a split_k=1 call whose 256x128 grid leaves CUs idle.
+
+    The largest split that still fits one CTA per CU and keeps at least
+    ``_AUTO_SPLIT_MIN_K_TILES`` K tiles per split, so the fixup stays small next
+    to the main loop; 1 when no split qualifies.
+    """
+    best = 1
+    if tiles * 2 > cu_count:
+        return best
+    for split in range(2, _AUTO_SPLIT_K_MAX + 1):
+        if tiles * split <= cu_count and k_tiles // split >= _AUTO_SPLIT_MIN_K_TILES:
+            best = split
+    return best
+
+
 def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, group_m=4):
     M, K = a.shape
     N = b.shape[0]
@@ -874,6 +894,8 @@ def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, 
         if grid is not None:
             _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m)
             return
+        if block_n == 128:
+            split_k = _auto_split_k(M // 256 * (N // 128), K // 128, cu_count)
     tiles = M // 256 * (N // block_n)
     fused = 1 < split_k <= _FUSED_SPLIT_K_MAX
     locks = _split_locks(a.device, tiles) if fused else out
@@ -954,7 +976,8 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     ``split_k`` partitions whole MFMA K tiles. FP32 partials are
     reduced before the single BF16 conversion. With ``split_k=1``, an
     interwave grid that would leave CUs idle may instead be balanced
-    with Stream-K, which splits K at iteration granularity internally.
+    with Stream-K, which splits K at iteration granularity internally,
+    or, on the 256x128 kernel, with an automatic split-K.
     """
     if a_format not in ("e2m3", "e3m2") or b_format not in ("e2m3", "e3m2"):
         raise InvalidInput("a_format and b_format must each be 'e2m3' or 'e3m2'")
