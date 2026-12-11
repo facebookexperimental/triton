@@ -481,10 +481,11 @@ def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constex
         acc = acc * tl.load(AS + tl.minimum(rows, M - 1))[:, None] * tl.load(BS + cols)[None, :]
         keep = tlx.require_layout((rows[:, None] < M) & (cols[None, :] >= 0), layout)
         tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
-                         mask=keep)
+                         mask=keep, cache=".cs")
     else:
         acc = acc * tl.load(AS + rows)[:, None] * tl.load(BS + cols)[None, :]
-        tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :])
+        tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
+                         cache=".cs")
 
 
 @triton.jit
