@@ -937,7 +937,7 @@ def _tlx_gfx950_hstu_fa_store_dq_native(
     tlx.buffer_atomic_add(
         DQ_ACC,
         swizzled,
-        dq.to(tl.bfloat16),
+        dq.to(tlx.dtype_of(DQ_ACC)),
         mask=mask,
         sem="relaxed",
         contiguity=2,
@@ -958,7 +958,7 @@ def _tlx_gfx950_hstu_fa_front(
     seq_len,
     history_end,
     alpha,
-    MAX_SEQ_LEN: tl.constexpr,
+    scale_value,
     MMA_NM: tl.constexpr,
     MMA_ND: tl.constexpr,
     K_NM_LAYOUT: tl.constexpr,
@@ -1015,11 +1015,7 @@ def _tlx_gfx950_hstu_fa_front(
     r = scores * alpha_full
     one = tlx.require_layout(tl.full((BLOCK_N, 16), 1.0, tl.float32), MMA_NM, pin=False)
     sig = fast_dividef(one, one + fast_expf(-r))
-    scale = tlx.require_layout(
-        tl.full((BLOCK_N, 16), 1.0 / MAX_SEQ_LEN, tl.float32),
-        MMA_NM,
-        pin=False,
-    )
+    scale = tlx.require_layout(tl.broadcast_to(scale_value, (BLOCK_N, 16)), MMA_NM, pin=False)
     zero = tlx.zeros((BLOCK_N, 16), tl.float32, layout=MMA_NM)
     scaled_sig = sig * scale
     if IS_MASKLESS:
@@ -1069,7 +1065,7 @@ def _tlx_gfx950_hstu_fa_front(
             registers_per_group=8,
         )
 
-    a_nd = tl.reshape(a.to(tl.bfloat16), (BLOCK_N // 128, 2, 2, 2, 16, 16))
+    a_nd = tl.reshape(a.to(v_operand.dtype), (BLOCK_N // 128, 2, 2, 2, 16, 16))
     a_nd = tl.permute(a_nd, (0, 2, 3, 1, 4, 5))
     a_nd = tl.reshape(a_nd, (BLOCK_N, 16))
     a_nd = tlx.require_layout(a_nd, P_ND_LAYOUT, pin=False)
@@ -1084,7 +1080,7 @@ def _tlx_gfx950_hstu_fa_front(
         BLOCK_N,
     )
 
-    dr_bf16 = dr.to(tl.bfloat16)
+    dr_bf16 = dr.to(v_operand.dtype)
     tlx.local_store(dr_stage, tl.trans(dr_bf16))
     dr_nd = tl.reshape(dr_bf16, (BLOCK_N // 128, 2, 2, 2, 16, 16))
     dr_nd = tl.permute(dr_nd, (0, 2, 3, 1, 4, 5))
@@ -1120,7 +1116,7 @@ def _tlx_gfx950_hstu_fa_phase(
     stride_qm,
     stride_dom,
     alpha,
-    MAX_SEQ_LEN: tl.constexpr,
+    scale_value,
     MMA_NM: tl.constexpr,
     MMA_ND: tl.constexpr,
     MMA_MD: tl.constexpr,
@@ -1156,7 +1152,7 @@ def _tlx_gfx950_hstu_fa_phase(
         seq_len,
         history_end,
         alpha,
-        MAX_SEQ_LEN,
+        scale_value,
         MMA_NM,
         MMA_ND,
         K_NM_LAYOUT,
@@ -1296,7 +1292,7 @@ def _tlx_gfx950_hstu_fa_outer_block(
     stride_qm,
     stride_dom,
     alpha,
-    MAX_SEQ_LEN: tl.constexpr,
+    scale_value,
     MMA_NM: tl.constexpr,
     MMA_ND: tl.constexpr,
     MMA_MD: tl.constexpr,
@@ -1321,13 +1317,13 @@ def _tlx_gfx950_hstu_fa_outer_block(
     do_outer = tlx.local_view(do_buffers, outer_stage)
     q_tiles = tlx.local_reinterpret(
         q_outer,
-        tl.bfloat16,
+        q_buffers.dtype,
         [4, 16, 128],
         layout=QDO_SLICE_SMEM_LAYOUT,
     )
     do_tiles = tlx.local_reinterpret(
         do_outer,
-        tl.bfloat16,
+        do_buffers.dtype,
         [4, 16, 128],
         layout=QDO_SLICE_SMEM_LAYOUT,
     )
@@ -1358,7 +1354,7 @@ def _tlx_gfx950_hstu_fa_outer_block(
             stride_qm,
             stride_dom,
             alpha,
-            MAX_SEQ_LEN,
+            scale_value,
             MMA_NM,
             MMA_ND,
             MMA_MD,
@@ -1403,7 +1399,7 @@ def _tlx_gfx950_hstu_fa_outer_block(
         stride_qm,
         stride_dom,
         alpha,
-        MAX_SEQ_LEN,
+        scale_value,
         MMA_NM,
         MMA_ND,
         MMA_MD,
@@ -1467,6 +1463,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
     DV,
     seq_offsets,
     num_targets,
+    attn_scale,
     stride_qm,
     stride_qh,
     stride_kn,
@@ -1486,6 +1483,8 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
     MAX_SEQ_LEN: tl.constexpr,
     BLOCK_N: tl.constexpr,
     NUM_XCDS: tl.constexpr,
+    HAS_TARGETS: tl.constexpr,
+    HAS_ATTN_SCALE: tl.constexpr,
     USE_SEQUENCE_XCD: tl.constexpr,
     HAS_SEQUENCE_PADDING: tl.constexpr,
     DIRECT_QDO_G2L: tl.constexpr,
@@ -1525,8 +1524,14 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
     start_n = pid_n * BLOCK_N
     if start_n >= seq_len:
         return
-    n_targets = tl.load(num_targets + off_z).to(tl.int32)
-    history_end = seq_len - n_targets
+    if HAS_TARGETS:
+        history_end = seq_len - tl.load(num_targets + off_z).to(tl.int32)
+    else:
+        history_end = seq_len
+    if HAS_ATTN_SCALE:
+        scale_value = tl.load(attn_scale).to(tl.float32)
+    else:
+        scale_value = 1.0 / MAX_SEQ_LEN
 
     Q = Q + seq_start * stride_qm + off_h.to(tl.int64) * stride_qh
     K = K + seq_start * stride_kn + off_h.to(tl.int64) * stride_kh
@@ -1744,16 +1749,16 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
             ),
         )
 
-    k_raw_buffer = tlx.local_alloc((BLOCK_N, D // 8, 8), tl.bfloat16, 1, layout=k_raw_smem_layout)
+    k_raw_buffer = tlx.local_alloc((BLOCK_N, D // 8, 8), tlx.dtype_of(Q), 1, layout=k_raw_smem_layout)
     k_buffer = tlx.local_reinterpret(
         tlx.local_view(k_raw_buffer, 0),
-        tl.bfloat16,
+        tlx.dtype_of(Q),
         [BLOCK_N, D],
         layout=k_smem_layout,
     )
-    q_buffers = tlx.local_alloc((4, BLOCK_M, D), tl.bfloat16, 2, layout=qdo_smem_layout)
-    do_buffers = tlx.local_alloc((4, BLOCK_M, D), tl.bfloat16, 2, layout=qdo_smem_layout)
-    dr_buffers = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.bfloat16, 2, layout=dr_smem_layout)
+    q_buffers = tlx.local_alloc((4, BLOCK_M, D), tlx.dtype_of(Q), 2, layout=qdo_smem_layout)
+    do_buffers = tlx.local_alloc((4, BLOCK_M, D), tlx.dtype_of(Q), 2, layout=qdo_smem_layout)
+    dr_buffers = tlx.local_alloc((BLOCK_M, BLOCK_N), tlx.dtype_of(Q), 2, layout=dr_smem_layout)
 
     offs_n = start_n + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, D)
@@ -1839,7 +1844,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
     dv = tlx.zeros((BLOCK_N, D), tl.float32, layout=mma_nd)
     tlx.local_store(
         tlx.local_view(dr_buffers, 1),
-        tl.zeros((BLOCK_M, BLOCK_N), tl.bfloat16),
+        tl.zeros((BLOCK_M, BLOCK_N), tlx.dtype_of(Q)),
     )
     tl.debug_barrier()
 
@@ -1887,7 +1892,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
                 stride_qm,
                 stride_dom,
                 alpha,
-                MAX_SEQ_LEN,
+                scale_value,
                 mma_nm,
                 mma_nd,
                 mma_md,
@@ -1930,7 +1935,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
                 stride_qm,
                 stride_dom,
                 alpha,
-                MAX_SEQ_LEN,
+                scale_value,
                 mma_nm,
                 mma_nd,
                 mma_md,
@@ -1973,7 +1978,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
                 stride_qm,
                 stride_dom,
                 alpha,
-                MAX_SEQ_LEN,
+                scale_value,
                 mma_nm,
                 mma_nd,
                 mma_md,
@@ -2017,7 +2022,7 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
                 stride_qm,
                 stride_dom,
                 alpha,
-                MAX_SEQ_LEN,
+                scale_value,
                 mma_nm,
                 mma_nd,
                 mma_md,
@@ -2080,8 +2085,8 @@ def _tlx_gfx950_hstu_fa_schedule_bwd_kernel(  # noqa: TR001
         kv_native_layout,
         pin=False,
     )
-    tlx.buffer_store((dk * alpha).to(tl.bfloat16), DK, dk_store_offsets, mask=store_mask)
-    tlx.buffer_store(dv.to(tl.bfloat16), DV, dv_store_offsets, mask=store_mask)
+    tlx.buffer_store((dk * alpha).to(tlx.dtype_of(DK)), DK, dk_store_offsets, mask=store_mask)
+    tlx.buffer_store(dv.to(tlx.dtype_of(DV)), DV, dv_store_offsets, mask=store_mask)
 
 
 @triton.jit
@@ -3655,10 +3660,12 @@ def _validate_hstu_fa_schedule(
         raise ValueError("fa_schedule_block_n must be 128 or 256")
     if not kv_parallel or native_mfma_dq_warps != 4:
         raise ValueError("fa_schedule requires four-wave kv_parallel backward")
-    if invalid_attn_mask_type != "lower_triangular" or num_targets is None:
-        raise ValueError("fa_schedule requires target-aware lower-triangular attention")
-    if (attn_scale is not None or contextual_seq_len != 0 or max_attn_len != 0 or full_attn_size != 0
-            or sort_by_length_indices is not None or num_softmax_heads != 0):
+    if invalid_attn_mask_type != "lower_triangular":
+        raise ValueError("fa_schedule requires lower-triangular attention")
+    if attn_scale is not None and attn_scale.ndim != 0:
+        raise ValueError("fa_schedule supports only a scalar attn_scale")
+    if (contextual_seq_len != 0 or max_attn_len != 0 or full_attn_size != 0 or sort_by_length_indices is not None
+            or num_softmax_heads != 0):
         raise ValueError("fa_schedule only supports the plain causal HSTU path")
     if dim_q != 128 or dim_v != 128:
         raise ValueError("fa_schedule requires Dq=Dv=128")
@@ -3802,6 +3809,7 @@ def tlx_gfx950_ragged_attention_bwd(
             DV=dv,
             seq_offsets=seq_offsets,
             num_targets=num_targets,
+            attn_scale=attn_scale,
             stride_qm=q.stride(0),
             stride_qh=q.stride(1),
             stride_kn=k.stride(0),
@@ -3821,6 +3829,8 @@ def tlx_gfx950_ragged_attention_bwd(
             MAX_SEQ_LEN=N,
             BLOCK_N=fa_schedule_block_n,
             NUM_XCDS=num_xcds,
+            HAS_TARGETS=num_targets is not None,
+            HAS_ATTN_SCALE=attn_scale is not None,
             USE_SEQUENCE_XCD=use_sequence_xcd,
             HAS_SEQUENCE_PADDING=has_sequence_padding,
             DIRECT_QDO_G2L=fa_schedule_direct_qdo_g2l,
