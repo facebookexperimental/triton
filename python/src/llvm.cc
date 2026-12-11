@@ -590,7 +590,8 @@ void init_triton_llvm(py::module &&m) {
       [](llvm::Module *mod, const llvm::OptimizationLevel &opt,
          std::string arch, std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool disable_slp_vectorizer,
-         bool disable_vector_combine, bool scalarize_packed_fops) {
+         bool disable_vector_combine, bool scalarize_packed_fops,
+         bool scalarize_packed_i16_adds) {
         if (mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
           return;
         // Declare the same flags as codegen even though IR optimization does
@@ -712,9 +713,12 @@ void init_triton_llvm(py::module &&m) {
           mpm.addPass(AddressSanitizerPass(Opts));
         }
         mpm.addPass(pb.buildPerModuleDefaultPipeline(opt));
-        if (scalarize_packed_fops) {
+        if (scalarize_packed_fops || scalarize_packed_i16_adds) {
           FunctionPassManager fpm;
-          fpm.addPass(ScalarizePackedFOpsPass());
+          if (scalarize_packed_fops)
+            fpm.addPass(ScalarizePackedFOpsPass());
+          if (scalarize_packed_i16_adds)
+            fpm.addPass(ScalarizePackedI16AddsPass());
           fpm.addPass(InstSimplifyPass());
           mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
         }
@@ -730,6 +734,7 @@ void init_triton_llvm(py::module &&m) {
       py::arg("disable_slp_vectorizer") = false,
       py::arg("disable_vector_combine") = false,
       py::arg("scalarize_packed_fops") = false,
+      py::arg("scalarize_packed_i16_adds") = false,
       py::call_guard<py::gil_scoped_release>());
 
   m.def(

@@ -152,6 +152,14 @@ def get_ptx_version_from_options(options, arch: int):
     return ptx_version
 
 
+def ptxas_drops_i16x2_add_constant(arch: int) -> bool:
+    """ptxas before 13.2 computes `add.s16x2 d, x, C` as `x` when only one lane of `d` is used."""
+    if arch < 90:
+        return False
+    major, minor = map(int, get_ptxas(arch).version.split(".")[:2])
+    return (major, minor) < (13, 2)
+
+
 def get_llvm_flags():
     """LLVM command line flags used throughout NVIDIA LLVM lowering."""
     return ["nvptx-mad-wide-opt", "nvptx-short-ptr"]
@@ -1329,7 +1337,7 @@ class CUDABackend(BaseBackend):
             flags=flags,
             disable_slp_vectorizer=disable_slp_vectorizer,
             scalarize_packed_fops=True,
-        )
+            scalarize_packed_i16_adds=ptxas_drops_i16x2_add_constant(capability))
 
         # Get some metadata
         # warp-specialization mutates num_warps
