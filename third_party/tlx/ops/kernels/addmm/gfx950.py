@@ -642,6 +642,102 @@ def _launch_shallow_k607_padded(a, b, bias, out):
     return _mm._launch_dispatch(a_padded, b_padded, out, dispatch, bias=bias)
 
 
+@triton.jit
+def _pack_padded_k_rows(
+    source,
+    destination,
+    program,
+    ROW_COUNT: tl.constexpr,
+    ROWS_PER_PROGRAM: tl.constexpr,
+    K: tl.constexpr,
+    PADDED_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    rows = program * ROWS_PER_PROGRAM + tl.arange(0, ROWS_PER_PROGRAM)
+    row_mask = rows[:, None] < ROW_COUNT
+    for k0 in tl.static_range(0, PADDED_K, BLOCK_K):
+        cols = k0 + tl.arange(0, BLOCK_K)
+        values = tl.load(
+            source + rows[:, None] * K + cols[None, :],
+            mask=row_mask & (cols[None, :] < K),
+            other=0.0,
+            eviction_policy="evict_first",
+        )
+        tl.store(
+            destination + rows[:, None] * PADDED_K + cols[None, :],
+            values,
+            mask=row_mask & (cols[None, :] < PADDED_K),
+        )
+
+
+@triton.jit
+def _pack_padded_k_kernel(
+    a_src,
+    b_src,
+    a_dst,
+    b_dst,
+    A_ROWS: tl.constexpr,
+    B_ROWS: tl.constexpr,
+    A_PROGRAMS: tl.constexpr,
+    ROWS_PER_PROGRAM: tl.constexpr,
+    K: tl.constexpr,
+    PADDED_K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Copy K-contiguous A rows and B columns into zero-padded PADDED_K rows."""
+    program = tl.program_id(0)
+    if program < A_PROGRAMS:
+        _pack_padded_k_rows(a_src, a_dst, program, A_ROWS, ROWS_PER_PROGRAM, K, PADDED_K, BLOCK_K)
+    else:
+        _pack_padded_k_rows(b_src, b_dst, program - A_PROGRAMS, B_ROWS, ROWS_PER_PROGRAM, K, PADDED_K, BLOCK_K)
+
+
+def _pack_padded_k(a, b, padded_k):
+    m, k = a.shape
+    n = b.shape[1]
+    a_padded = torch.empty((m, padded_k), device=a.device, dtype=a.dtype)
+    b_storage = torch.empty((n, padded_k), device=b.device, dtype=b.dtype)
+    rows_per_program = 8
+    a_programs = triton.cdiv(m, rows_per_program)
+    b_programs = triton.cdiv(n, rows_per_program)
+    _pack_padded_k_kernel[(a_programs + b_programs, )](
+        a,
+        b,
+        a_padded,
+        b_storage,
+        A_ROWS=m,
+        B_ROWS=n,
+        A_PROGRAMS=a_programs,
+        ROWS_PER_PROGRAM=rows_per_program,
+        K=k,
+        PADDED_K=padded_k,
+        BLOCK_K=512,
+        num_warps=4,
+    )
+    return a_padded, b_storage.T
+
+
+def _launch_k1894_padded(a, b, bias, out):
+    # Also serves the 3072x242176x1892 shape: both pad to 1920 = 30 x K64.
+    a_padded, b_padded = _pack_padded_k(a, b, 1_920)
+    return _mm._launch_dispatch(
+        a_padded,
+        b_padded,
+        out,
+        (
+            "inter_wave",
+            {
+                "TILE": (256, 256),
+                "SPLIT_K": 1,
+                "STORE_CACHE": ".cs",
+                "OUTPUT_PRECISION_BIAS": True,
+                "WORKGROUP_MAPPING": 4,
+            },
+        ),
+        bias=bias,
+    )
+
+
 def _validate_operands(a, b, out):
     if a.ndim != 2 or b.ndim != 2:
         raise ValueError(f"Expected A[M, K] and B[K, N], got {tuple(a.shape)} and {tuple(b.shape)}")
@@ -724,6 +820,9 @@ def _launch(a, b, bias, out):
     if (a.dtype == torch.float16 and shape == (3_072, 38_848, 607) and a.stride() == (607, 1) and b.stride() == (1, 607)
             and bias.stride() == (0, 1)):
         return _launch_shallow_k607_padded(a, b, bias, out)
+    if (a.dtype == torch.float16 and shape in ((4_096, 242_432, 1_894), (3_072, 242_176, 1_892))
+            and a.stride() == (shape[2], 1) and b.stride() == (1, shape[2]) and bias.stride() == (0, 1)):
+        return _launch_k1894_padded(a, b, bias, out)
     if a.dtype == torch.float16 and shape == (61_440, 5_120, 7_744):
         return _mm._launch_dispatch(
             a,
