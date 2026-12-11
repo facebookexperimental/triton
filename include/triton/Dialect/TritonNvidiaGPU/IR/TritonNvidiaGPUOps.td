@@ -589,6 +589,8 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
 
 def TTNG_WaitBarrierOp
     : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
+                               MemoryEffects<[MemRead<TensorMemory>,
+                                              MemWrite<TensorMemory>]>,
                                FoldTruePredicate,
                                DeclareOpInterfaceMethods<PredicatedOpInterface>,
                                DeclareOpInterfaceMethods<
