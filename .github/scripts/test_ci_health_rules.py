@@ -539,6 +539,19 @@ def test_nightly_release_and_perf_events():
     }]
 
 
+def test_release_ci_callback_cannot_hide_the_main_nightly():
+    nightly = run(5, [
+        job("main / build / build", step("Build wheel", "success")),
+        job("main / publish", step("Upload", "success")),
+        job("release/3.9.x / build / build", step("Build wheel", "failure")),
+    ], event="schedule", wf="nightly-fbtriton.yml", conclusion="failure")
+    callback = run(6, [job("release/3.9.x / publish", step("Upload", "success"))], event="workflow_run",
+                   wf="nightly-fbtriton.yml")
+    release = r.nightly_view([nightly, callback], stamp(23), {})["release"]
+    assert release["conclusion"] == release["build"] == release["publish"] == "success"
+    assert release["published_7"] == release["nights_7"] == 1
+
+
 def test_records_from_before_gpu_tests_are_ignored():
     old = run(2, [job("b200 / b200-tlx-test", step(CORE, "failure", ["t1"]))], wf="b200.yml")
     v = r.page_data([push(1, tlx()), old], stamp(23), {})["branches"]["main"]
@@ -623,12 +636,14 @@ def test_step_grid_has_no_rows_for_a_gpu_without_results():
     assert v["steps"]["MI350"] == []
 
 
-def test_bump_status_compares_the_pin_with_the_newest_release():
-    line = {"pinned": {"tag": "llvm-aaaaaaaa-1"}, "newest": {"tag": "llvm-bbbbbbbb-1"}}
-    assert r.bump_view(line)["status"] == "new"
-    assert r.bump_view({**line, "newest": {"tag": "llvm-aaaaaaaa-1"}})["status"] == "current"
+def test_bump_status_is_new_while_any_pin_is_behind_its_tip():
+    current = {"pinned": {"llvm_hash": "a"}, "change": None}
+    behind = {"pinned": {"llvm_hash": "a"}, "change": {"status": "ahead", "commits": []}}
+    assert r.bump_view({"pins": [current, current]})["status"] == "current"
+    assert r.bump_view({"pins": [current, behind]})["status"] == "new"
     assert r.bump_view(None)["status"] == "unknown"
-    assert r.page_data([], stamp(23), {}, {"lines": {"main": line}})["branches"]["main"]["bump"]["status"] == "new"
+    assert r.page_data([], stamp(23), {},
+                       {"lines": {"main": {"pins": [behind]}}})["branches"]["main"]["bump"]["status"] == "new"
 
 
 def lit(h, *failing, build=False, conclusion=None, branch="main"):

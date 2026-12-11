@@ -14,6 +14,7 @@ def run(sha, **jobs):
 
 def test_red_or_untested_platform_never_blocks_the_bench():
     runs = [run("untested", h100="success"), run("red", h100="failure", mi350="success")]
+    runs[1]["jobs"]["build / candidate / build"] = runs[1]["jobs"].pop("build / build")
     chosen, ci = pick(runs, lambda r: r["jobs"], ["h100", "mi350"])
     assert chosen["head_sha"] == "red" and ci == {"h100": "failure", "mi350": "success"}
     chosen, ci = pick(runs[:1], lambda r: r["jobs"], ["h100", "mi350"])

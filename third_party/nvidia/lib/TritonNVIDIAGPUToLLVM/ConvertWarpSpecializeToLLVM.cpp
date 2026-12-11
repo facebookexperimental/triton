@@ -78,10 +78,12 @@ public:
     if (numThreads == 32) {
       LLVM::NVIDIA::createSyncWarp(b.getLoc(), b);
     } else {
-      // Only this warp partition participates, so the barrier is not
-      // CTA-aligned.
-      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads),
-                              /*aligned=*/false);
+      // Only this partition's warps reach the barrier, and all lanes of each
+      // of them do, so it is warp-uniform and the aligned `bar.sync` is legal.
+      // A ptxas bug in 13.0-13.5 miscompiles the non-aligned
+      // `barrier.sync id, count` form here into wrong results. Revisit once a
+      // fixed ptxas ships.
+      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads));
     }
   }
 
@@ -111,21 +113,6 @@ static void createRegRealloc(TritonLLVMIRRewriter &b, int curRegs,
   auto action = adjRegs < curRegs ? NVVM::SetMaxRegisterAction::decrease
                                   : NVVM::SetMaxRegisterAction::increase;
   NVVM::SetMaxRegisterOp::create(b, b.getLoc(), adjRegs, action);
-}
-
-static void foldSingleWarpPartitionWarpIds(ModuleOp mod) {
-  SmallVector<WarpIdOp> warpIds;
-  mod.walk([&](WarpIdOp op) {
-    if (getWarpGroupStartWarpId(op->getBlock()))
-      warpIds.push_back(op);
-  });
-  for (WarpIdOp op : warpIds) {
-    // If the partition has only one warp, the relative warp ID is always 0.
-    if (lookupNumWarps(op) == 1) {
-      TritonLLVMIRRewriter b(op.getLoc(), op);
-      b.replaceOp(op, b.i32_val(0));
-    }
-  }
 }
 
 static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
@@ -387,8 +374,6 @@ struct ConvertWarpSpecializeToLLVM
     pm.addPass(createReconcileUnrealizedCastsPass());
     if (failed(runPipeline(pm, mod)))
       return signalPassFailure();
-
-    foldSingleWarpPartitionWarpIds(mod);
 
     unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
     SmallVector<int32_t> partitionBarrierIds =

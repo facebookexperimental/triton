@@ -1,7 +1,7 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103" | FileCheck %s --check-prefix=EARLY
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar="compute-capability=103" --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="compute-capability=103 ptx-version=88" | FileCheck %s --check-prefix=EARLY
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' -cse | FileCheck %s --check-prefixes=CHECK,SM100,SR-STORE
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=88' -cse | FileCheck %s --check-prefix=PTX88
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefix=SM103
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=103' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=88' -cse | FileCheck %s --check-prefixes=SM103,SR-STORE
 
 #mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [8, 1], instrShape = [16, 256, 32]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
@@ -50,18 +50,41 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func private @fp32_to_fp8_stochastic_rounding(%arg0: tensor<128xf32, #blocked>,
                                            %rbits: tensor<128xi32, #blocked>) -> (tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>) {
     // Test stochastic rounding with rbits parameter on Blackwell
-    // CHECK: cvt.rs.satfinite.e5m2x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E5M2)
     %0 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E5M2, #blocked>
-    // CHECK: cvt.rs.satfinite.e4m3x4.f32
+    // CHECK: nvvm.convert.f32x4.to.f8x4 {{.*}} : vector<4xf32> -> vector<4xi8>(f8E4M3FN)
     %1 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf8E4M3FN, #blocked>
-    // CHECK: cvt.rs.satfinite.bf16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.bf16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xbf16>
     %2 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xbf16, #blocked>
-    // CHECK: cvt.rs.satfinite.f16x2.f32
+    // CHECK: nvvm.convert.f32x2.to.f16x2 {{.*}} rnd = <rs> sat = <satfinite> : vector<2xf16>
     %3 = tt.fp_to_fp %arg0, rbits = %rbits : tensor<128xi32, #blocked>, rounding = rs : tensor<128xf32, #blocked> -> tensor<128xf16, #blocked>
     tt.return %0, %1, %2, %3 : tensor<128xf8E5M2, #blocked>, tensor<128xf8E4M3FN, #blocked>, tensor<128xbf16, #blocked>, tensor<128xf16, #blocked>
   }
 }
 
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+  // SR-STORE-LABEL: llvm.func internal @fp32_to_bf16_sr_store
+  // SR-STORE-DAG: %[[LO:.*]] = llvm.extractvalue %arg0[0]
+  // SR-STORE-DAG: %[[HI:.*]] = llvm.extractvalue %arg0[1]
+  // SR-STORE-DAG: %[[RLO:.*]] = llvm.extractvalue %arg1[0]
+  // SR-STORE-DAG: %[[RHI:.*]] = llvm.extractvalue %arg1[1]
+  // SR-STORE-DAG: %[[MASK:.*]] = llvm.mlir.constant(65535 : i32)
+  // SR-STORE-DAG: %[[SHIFT:.*]] = llvm.mlir.constant(16 : i32)
+  // SR-STORE-DAG: %[[BITS_LO:.*]] = llvm.and %[[RLO]], %[[MASK]]
+  // SR-STORE-DAG: %[[BITS_HI:.*]] = llvm.shl %[[RHI]], %[[SHIFT]]
+  // SR-STORE: %[[ENTROPY:.*]] = llvm.or %[[BITS_LO]], %[[BITS_HI]]
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> : vector<2xbf16>
+  // SR-STORE: nvvm.convert.f32x2.to.bf16x2 %[[HI]], %[[LO]] random_bits = %[[ENTROPY]] rnd = <rs> sat = <satfinite> : vector<2xbf16>
+  tt.func private @fp32_to_bf16_sr_store(%src: tensor<64xf32, #blocked>, %rbits: tensor<64xi32, #blocked>) -> (tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>) {
+    %ieee = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    %sat = tt.fp_to_fp %src, rbits = %rbits : tensor<64xi32, #blocked>, rounding = rs {sr_ieee, sr_satfinite} : tensor<64xf32, #blocked> -> tensor<64xbf16, #blocked>
+    tt.return %ieee, %sat : tensor<64xbf16, #blocked>, tensor<64xbf16, #blocked>
+  }
+}
 
 // -----
 
@@ -538,13 +561,14 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 // CHECK-LABEL: @tmem_copy_2d
 // CHECK-DAG: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
 tt.func public @tmem_copy_2d(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>,
-                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>) {
+                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %pred: i1) {
   // CHECK: [[IS_WARP_0:%.*]] = llvm.icmp "eq" {{.*}}, [[ZERO]] : i32
   // CHECK: [[ELECT:%.*]] = nvvm.elect.sync
   // CHECK: [[WARP_PRED:%.*]] = llvm.and [[IS_WARP_0]], [[ELECT]]
-  // CHECK-COUNT-8: tcgen05.cp.cta_group::1.warpx4.32x128b
+  // CHECK: [[COPY_PRED:%.*]] = llvm.and [[WARP_PRED]], %arg2
+  // CHECK-COUNT-8: tcgen05.cp.cta_group::1.warpx4.32x128b {{.*}} "r,l,b" {{.*}}, {{.*}}, [[COPY_PRED]]
   // CHECK-NOT: tcgen05.commit
-  ttng.tmem_copy %src, %dst : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+  ttng.tmem_copy %src, %dst, %pred : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
   tt.return
 }
 
@@ -637,7 +661,7 @@ module attributes {tlx.enable_paired_cta_mma = true, "ttg.num-warps" = 4 : i32, 
 
 // CHECK-LABEL: @tmem_copy_2d_2cta
 tt.func public @tmem_copy_2d_2cta(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>,
-                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>) {
+                             %dst: !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %pred: i1) {
   %c0_i32 = arith.constant 0 : i32
   %bar_alloc = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
   %barrier = ttg.memdesc_index %bar_alloc[%c0_i32] : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable> -> !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
@@ -645,9 +669,10 @@ tt.func public @tmem_copy_2d_2cta(%src: !ttg.memdesc<1x1x8x2x256xi8, #shared, #t
   // CHECK-DAG: %[[TWO:.+]] = llvm.mlir.constant(2 : i32) : i32
   // CHECK: %[[CTAID:.+]] = nvg.cluster_id
   // CHECK: llvm.urem %[[CTAID]], %[[TWO]]
-  // CHECK-COUNT-8: tcgen05.cp.cta_group::2.warpx4.32x128b
+  // CHECK: [[COPY_PRED:%.*]] = llvm.and {{.*}}, %arg2
+  // CHECK-COUNT-8: tcgen05.cp.cta_group::2.warpx4.32x128b {{.*}} "r,l,b" {{.*}}, {{.*}}, [[COPY_PRED]]
   // CHECK-NOT: tcgen05.commit
-  ttng.tmem_copy %src, %dst : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+  ttng.tmem_copy %src, %dst, %pred : !ttg.memdesc<1x1x8x2x256xi8, #shared, #ttg.shared_memory>, !ttg.memdesc<128x32xi8, #tmem_scales, #ttng.tensor_memory, mutable>
   tt.return
   }
 }
@@ -667,8 +692,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttng.tw
   // CHECK: %[[LEADER_WARP_PRED:.+]] = llvm.and %[[IS_LEADER]], %[[WARP_PRED]] : i1
   // CHECK: %[[ELECT:.+]] = nvvm.elect.sync -> i1
   // CHECK: %[[PRED:.+]] = llvm.and %[[LEADER_WARP_PRED]], %[[ELECT]] : i1
-  // CHECK: @$0 cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta.bulk_group
-  // CHECK-SAME: "b,l,r,r,r,r,r,r" %[[PRED]],
+  // CHECK: llvm.cond_br %[[PRED]]
+  // CHECK: nvvm.cp.async.bulk.tensor.global.shared.cta {{.*}} mode = tile_scatter4
   tt.func @tma_scatter_broadcast_two_ctas(%desc: !tt.tensordesc<1x128xbf16, #shared>, %x_offsets: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y_offset: i32, %src: !ttg.memdesc<32x128xbf16, #shared, #ttg.shared_memory, mutable>) {
     ttng.async_tma_scatter %desc[%x_offsets, %y_offset] %src : !tt.tensordesc<1x128xbf16, #shared>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared, #ttg.shared_memory, mutable>
     tt.return
@@ -1841,7 +1866,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 
   // CHECK-LABEL: @tma_gather_remote_cta
   // CHECK: nvvm.mapa
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4.cta_group::2.shared::cluster.global
+  // CHECK: nvvm.cp.async.bulk.tensor.shared.cluster.global {{.*}} mode = tile_gather4 group = cta_2 : !llvm.ptr<7>
   tt.func @tma_gather_remote_cta(%desc: !tt.tensordesc<1x64xi32, #shared>, %parent: !ttg.memdesc<256x64xi32, #shared, #smem, mutable>, %bar: !ttg.memdesc<2xi64, #barrier, #smem>, %indices: tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, %y: i32, %pred: i1) {
     %view = ttg.memdesc_subslice %parent [128, 0] : !ttg.memdesc<256x64xi32, #shared, #smem, mutable> -> !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
     ttng.async_tma_gather %desc[%indices, %y] %view, %bar, %pred : !tt.tensordesc<1x64xi32, #shared>, tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, i32, !ttg.memdesc<2xi64, #barrier, #smem>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>, i1
