@@ -297,6 +297,70 @@ private:
   InterWarpScanType interWarpScanType = InterWarpScanType::Registers;
 };
 
+// Legacy blocked-scan helper (fb): base implementation plus the blockedToSrc
+// extension. ScanOpToLLVM's legacy island lowers with it, and the allocator
+// sizes that island's scratch with it; intentionally distinct from
+// ScanLoweringHelper, which sizes and lowers the default path.
+class LegacyScanLoweringHelper {
+public:
+  explicit LegacyScanLoweringHelper(triton::ScanOp op);
+  // Return true if the lowering of the scan op is supported.
+  bool isSupported();
+  // Return the number of elements per thread along axis dim.
+  unsigned getAxisNumElementsPerThread();
+  // Return the number of elements per thread along non-axis dims.
+  unsigned getNonAxisNumElementsPerThread();
+  // Return the number of threads per warp along non-axis dims.
+  unsigned getNonAxisNumThreadsPerWarp();
+  // Return the flat numbers of threads computing independent scan results.
+  unsigned getNonAxisNumThreadsPerCTA();
+  // Return the number of warps per CTA along axis dim with unique data.
+  unsigned getAxisNumWarpsWithUniqueData();
+  // Return the number of threads per warp along axis dim with unique data.
+  unsigned getAxisNumThreadsPerWarpWithUniqueData();
+  // Return the number of blocks along axis dim.
+  unsigned getAxisNumBlocks();
+  // Return the number of blocks along non axis dim.
+  unsigned getNonAxisNumBlocks();
+  // Return the size of the scratch space needed for scan lowering.
+  unsigned getScratchSizeInBytes();
+  // Return the number of elements of the scratch space needed for scan
+  // lowering.
+  unsigned getScratchSizeInElems();
+
+  // Stride between contiguous element along axis dim.
+  unsigned getAxisElementStride();
+  // Stride between contiguous threads along axis dim.
+  unsigned getAxisThreadStride();
+  // Stride between contiguous blocks along axis dim.
+  unsigned getAxisBlockStride();
+
+  Location getLoc() { return scanOp.getLoc(); }
+  unsigned getAxis() { return scanOp.getAxis(); }
+  bool getReverse() { return scanOp.getReverse(); }
+  triton::gpu::LinearEncodingAttr getEncoding() { return srcEncoding; }
+  llvm::ArrayRef<int64_t> getShape() { return srcShape; }
+  unsigned getNumOperands() { return scanOp.getNumOperands(); }
+  SmallVector<Type> getElementTypes() { return srcElementTypes; }
+  SmallVector<unsigned> getOrder() { return order; }
+  // The source register of each blocked index; empty for a Blocked source.
+  ArrayRef<unsigned> getBlockedToSrc() { return blockedToSrc; }
+  Region &getCombineOp();
+
+private:
+  triton::ScanOp scanOp;
+  triton::gpu::LinearEncodingAttr srcEncoding;
+  Attribute legacyEncoding;
+  llvm::ArrayRef<int64_t> srcShape;
+  SmallVector<Type> srcElementTypes;
+  SmallVector<unsigned> order;
+  SmallVector<unsigned> blockedToSrc;
+};
+
+// True when ScanOpToLLVM lowers OP with the legacy blocked scan (inner_tree
+// ordering, or a non-power-of-2 result layout) instead of ScanLoweringHelper.
+bool usesLegacyScanLowering(triton::ScanOp op);
+
 // Helper class for lowering `tt.gather` operations. This class shares lowering
 // logic between shared memory allocation and LLVM codegen.
 class GatherLoweringHelper {

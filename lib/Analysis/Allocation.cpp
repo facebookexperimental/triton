@@ -124,6 +124,9 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
     return ReduceOpHelper(reduceOp).getScratchSizeInBytes();
   }
   if (auto scanOp = dyn_cast<ScanOp>(op)) {
+    // Size the scratch of the lowering ScanOpToLLVM picks for this scan.
+    if (usesLegacyScanLowering(scanOp))
+      return LegacyScanLoweringHelper(scanOp).getScratchSizeInBytes();
     ScanLoweringHelper helper(scanOp);
     return helper.getScratchSizeInBytes();
   }
