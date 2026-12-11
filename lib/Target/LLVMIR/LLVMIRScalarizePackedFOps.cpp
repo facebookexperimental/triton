@@ -1,5 +1,6 @@
 //===----------------------------------------------------------------------===//
-// Remove unused lanes of packed FP32 arithmetic before NVPTX code generation.
+// Split packed arithmetic before NVPTX code generation: half-used FP32 pairs,
+// and i8/i16 vector adds of a constant and div/rem.
 //===----------------------------------------------------------------------===//
 #include "LLVMPasses.h"
 #include "llvm/ADT/APInt.h"
@@ -57,11 +58,12 @@ static APInt getDemandedElts(Instruction &I) {
 // to the scalar add/sub operations, preserving opportunities for contraction.
 static Value *extractLane(IRBuilder<NoFolder> &Builder, Value *V,
                           unsigned Lane) {
+  Type *ElemTy = cast<VectorType>(V->getType())->getElementType();
   while (true) {
     if (auto *Shuffle = dyn_cast<ShuffleVectorInst>(V)) {
       int Index = Shuffle->getMaskValue(Lane);
       if (Index < 0)
-        return PoisonValue::get(Builder.getFloatTy());
+        return PoisonValue::get(ElemTy);
       unsigned Width = cast<FixedVectorType>(Shuffle->getOperand(0)->getType())
                            ->getNumElements();
       V = Shuffle->getOperand(Index / Width);
@@ -72,10 +74,14 @@ static Value *extractLane(IRBuilder<NoFolder> &Builder, Value *V,
         break;
       unsigned Width = cast<FixedVectorType>(V->getType())->getNumElements();
       if (Index->getValue().uge(Width))
-        return PoisonValue::get(Builder.getFloatTy());
+        return PoisonValue::get(ElemTy);
       if (Index->equalsInt(Lane))
         return Insert->getOperand(1);
       V = Insert->getOperand(0);
+    } else if (auto *C = dyn_cast<Constant>(V)) {
+      if (Constant *Elt = C->getAggregateElement(Lane))
+        return Elt;
+      break;
     } else {
       break;
     }
@@ -212,4 +218,60 @@ PreservedAnalyses ScalarizePackedFOpsPass::run(Function &F,
   for (Instruction *I : Worklist)
     scalarizePackedFOp(*I, ScalarAddSubs, /*ScalarizeAll=*/true);
   return PreservedAnalyses::none();
+}
+
+// ptxas before 13.2 miscompiles `add.{s,u}16x2 %d, %x, C` when only one 16-bit
+// lane of %d is used: it narrows the add to that lane and drops the constant,
+// computing x instead of x + C. NVPTX selects add.s16x2 for v2i16 adds (and
+// v2i8 adds, which are promoted to v2i16) on sm_90+, and ptxas may later use
+// only one lane of an add whose lanes are both live in the IR, so split every
+// such add with a constant operand. Also split i8/i16 vector div/rem: their
+// expansion for constant divisors adds a constant to a v2i16 during codegen.
+static bool scalarizePackedI16Add(Instruction &I) {
+  auto *Ty = dyn_cast<FixedVectorType>(I.getType());
+  if (!Ty || !Ty->getElementType()->isIntegerTy() ||
+      (Ty->getScalarSizeInBits() != 8 && Ty->getScalarSizeInBits() != 16))
+    return false;
+  switch (I.getOpcode()) {
+  case Instruction::Add:
+  case Instruction::Sub:
+    if (!isa<Constant>(I.getOperand(0)) && !isa<Constant>(I.getOperand(1)))
+      return false;
+    break;
+  case Instruction::UDiv:
+  case Instruction::SDiv:
+  case Instruction::URem:
+  case Instruction::SRem:
+    break;
+  default:
+    return false;
+  }
+
+  IRBuilder<NoFolder> Builder(&I);
+  Value *Result = PoisonValue::get(Ty);
+  for (unsigned Lane = 0, E = Ty->getNumElements(); Lane < E; ++Lane) {
+    Value *Part = Builder.CreateBinOp(
+        Instruction::BinaryOps(I.getOpcode()),
+        extractLane(Builder, I.getOperand(0), Lane),
+        extractLane(Builder, I.getOperand(1), Lane));
+    if (auto *NewI = dyn_cast<Instruction>(Part)) {
+      NewI->copyIRFlags(&I);
+      NewI->copyMetadata(I);
+    }
+    Result = Builder.CreateInsertElement(Result, Part, Builder.getInt64(Lane));
+  }
+  I.replaceAllUsesWith(Result);
+  I.eraseFromParent();
+  return true;
+}
+
+PreservedAnalyses ScalarizePackedI16AddsPass::run(Function &F,
+                                                  FunctionAnalysisManager &AM) {
+  SmallVector<Instruction *> Worklist;
+  for (Instruction &I : instructions(F))
+    Worklist.push_back(&I);
+  bool Changed = false;
+  for (Instruction *I : Worklist)
+    Changed |= scalarizePackedI16Add(*I);
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
