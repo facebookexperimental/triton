@@ -530,7 +530,10 @@ struct FpToFpOpConversion
       auto res = builder.newOperand("=r", "r");
       SmallVector<PTXBuilder::Operand *> operands;
       operands.push_back(res);
-      for (Value v : srcPack) {
+      // PTX cvt.rs places its first source in the most significant lane of
+      // the packed result, so pass srcPack in reverse to keep element j in
+      // lane j.
+      for (Value v : llvm::reverse(srcPack)) {
         operands.push_back(builder.newOperand(v, "r"));
       }
       operands.push_back(builder.newOperand(rbits, "r"));
