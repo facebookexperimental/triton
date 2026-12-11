@@ -2,7 +2,7 @@
 
 // Test 1: 1D buffer_load f32 with suboptimal sizePerThread=1 is upgraded to 4.
 // ptr divisibility = 16 bytes → ptrAlign = 16 / 4 = 4
-// offset divisibility = 16 bytes → offsetAlign = 16 / 4 = 4
+// offset divisibility = 16 → offsetAlign = 16 (offsets count elements)
 // maxVec = 128 / 32 = 4; perThread = min(4, 4, 4) = 4
 // fair-share cap = 1024 / (4 warps * 64 threads) = 4 → final perThread = 4
 
@@ -24,7 +24,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // Test 2: 1D buffer_load f16 capped by fair-share, not by maxVec.
 // ptr divisibility = 16 bytes → ptrAlign = 16 / 2 = 8
-// offset divisibility = 16 bytes → offsetAlign = 16 / 2 = 8
+// offset divisibility = 16 → offsetAlign = 16 (offsets count elements)
 // maxVec = 128 / 16 = 8; perThread = min(8, 8, 8) = 8
 // fair-share cap = 1024 / (4 * 64) = 4 → final perThread = 4
 
@@ -46,7 +46,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // Test 3: 1D buffer_load f16 reaches the 128-bit max vector width (8 elements).
 // ptr divisibility = 16 bytes → ptrAlign = 16 / 2 = 8
-// offset divisibility = 16 bytes → offsetAlign = 16 / 2 = 8
+// offset divisibility = 16 → offsetAlign = 16 (offsets count elements)
 // maxVec = 128 / 16 = 8; perThread = min(8, 8, 8) = 8
 // fair-share cap = 16384 / (4 * 64) = 64 → final perThread = 8
 
@@ -68,7 +68,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // Test 4: 1D buffer_store f32 — value, offsets, and mask all get convert_layout.
 // ptr divisibility = 16 bytes → ptrAlign = 4
-// offset divisibility = 16 bytes → offsetAlign = 4
+// offset divisibility = 16 → offsetAlign = 16 (offsets count elements)
 // perThread = 4; fair-share cap = 1024 / 256 = 4 → final perThread = 4
 
 // CHECK: #[[$BLOCKED4_ST:.*]] = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
@@ -93,7 +93,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // Test 5: 2D buffer_load f32, inner dimension is fast-varying (order = [1, 0]).
 // ptr divisibility = 16 bytes → ptrAlign = 16 / 4 = 4
-// offset divisibility (innermost dim 1) = 16 bytes → offsetAlign = 16 / 4 = 4
+// offset divisibility (innermost dim 1) = 16 → offsetAlign = 16
 // maxVec = 4; fair-share cap = (128 * 64) / 256 = 32 → final perThread = 4
 // New: sizePerThread = [1, 4], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1]
 // (BlockedEncodingAttr::get distributes warp threads along order[0]=dim1 first:
@@ -116,7 +116,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // -----
 
 // Test 6: Encoding is already optimal — no convert_layout inserted.
-// ptr divisibility = 16 bytes → ptrAlign = 4; offset div = 16 → offsetAlign = 4
+// ptr divisibility = 16 bytes → ptrAlign = 4; offset div = 16 → offsetAlign = 16
 // perThread = 4; cap = 4 → new encoding matches existing sizePerThread = [4]; no rewrite.
 
 // CHECK-LABEL: buffer_load_already_optimal
@@ -136,7 +136,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // Test 7: Low pointer alignment limits vectorization to 1 element — no rewrite.
 // ptr divisibility = 4 bytes → ptrAlign = 4 / 4 = 1
-// offset divisibility = 16 bytes → offsetAlign = 4
+// offset divisibility = 16 → offsetAlign = 16 (offsets count elements)
 // perThread = min(1, 4, 4) = 1; encoding already has sizePerThread = [1] → no rewrite.
 
 // CHECK-LABEL: buffer_load_low_ptr_align
@@ -175,6 +175,43 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: %[[OFF:.*]] = ttg.convert_layout %{{.*}} : tensor<1024xi32, #blocked{{.*}}> -> tensor<1024xi32, #[[$BL2L]]>
     // CHECK: amdg.buffer_load_to_local %{{.*}}[%[[OFF]]] into %{{.*}} : !tt.ptr<f32>[tensor<1024xi32, #[[$BL2L]]>] -> <1024xf32, #shared{{.*}}, #smem, mutable>
     %token = amdg.buffer_load_to_local %ptr[%offsets] into %dst : !tt.ptr<f32>[tensor<1024xi32, #blocked8>] -> <1024xf32, #shared8, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// Offsets count elements, so their divisibility is not divided by the element
+// size: f16 offsets divisible by 2 give 4-byte alignment and 2 elements per
+// thread.
+
+// CHECK: #[[$BLOCKED2:.*]] = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+// CHECK-LABEL: buffer_load_f16_offset_divisibility_in_elements
+#blocked_ed = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @buffer_load_f16_offset_divisibility_in_elements(
+      %ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %offsets: tensor<1024xi32, #blocked_ed> {tt.divisibility = 2 : i32, tt.contiguity = 1024 : i32}) {
+    // CHECK: amdg.buffer_load %{{.*}}[%{{.*}}] : !tt.ptr<f16> -> tensor<1024xf16, #[[$BLOCKED2]]>
+    %result = amdg.buffer_load %ptr[%offsets] : !tt.ptr<f16> -> tensor<1024xf16, #blocked_ed>
+    tt.return
+  }
+}
+
+// -----
+
+// The trusted contiguity hint sets the elements per thread when the axis info
+// cannot prove them, so the layout lets the lowering use the hinted width.
+
+// CHECK: #[[$BLOCKED8H:.*]] = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+// CHECK-LABEL: buffer_load_f16_contiguity_hint
+#blocked_h = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @buffer_load_f16_contiguity_hint(
+      %ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %offsets: tensor<4096xi32, #blocked_h>) {
+    // CHECK: amdg.buffer_load %{{.*}}[%{{.*}}] {contiguity = 8 : i32} : !tt.ptr<f16> -> tensor<4096xf16, #[[$BLOCKED8H]]>
+    %result = amdg.buffer_load %ptr[%offsets] {contiguity = 8 : i32} : !tt.ptr<f16> -> tensor<4096xf16, #blocked_h>
     tt.return
   }
 }
