@@ -320,3 +320,17 @@ def test_mm_mxfp_gfx950_production_scale_contracts(shape, sf_layout):
     for cols in (slice(0, 128), slice(-128, None)):
         reference = _reference_slice(inputs, scale_bytes, slice(None), cols)
         torch.testing.assert_close(out[:, cols].float(), reference, rtol=0.03, atol=0.5)
+
+
+@pytest.mark.parametrize("shape", [(16384, 1024, 1024), (16384, 1024, 4096)])
+def test_mm_mxfp_gfx950_tall_blocked_route(shape):
+    from triton.tlx.ops import mm_mxfp
+
+    blocked, scale_bytes = _inputs(*shape, sf_layout="cublas_blocked")
+    natural, _ = _inputs(*shape, sf_layout="natural")
+    blocked_out = mm_mxfp(*blocked, sf_layout="cublas_blocked")
+    _check_sample(blocked_out, blocked, scale_bytes)
+    for rows in (slice(0, 256), slice(-256, None)):
+        reference = _reference_slice(blocked, scale_bytes, rows, slice(-128, None))
+        torch.testing.assert_close(blocked_out[rows, -128:].float(), reference, rtol=0.03, atol=0.5)
+    assert torch.equal(blocked_out, mm_mxfp(*natural, sf_layout="natural"))

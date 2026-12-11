@@ -2138,7 +2138,8 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 _reduce_split_k[(m // 32, n // 128)](workspace, out, m, n, split_k, 32, 128, num_warps=8)
             return out
         interwave_shape = ((n <= 8192 and m <= 8192 and 2048 <= k <= 8192) or model_linear
-                           or (sf_layout == "natural" and m >= 16384 and n >= 1024 and 512 <= k <= 4096))
+                           or (sf_layout in {"natural", "cublas_blocked"} and m >= 16384 and n >= 1024
+                               and 512 <= k <= 4096))
         interwave = (m % 256 == 0 and n % 256 == 0 and k % 128 == 0 and interwave_shape
                      and ((m // 256) * (n // 256) >= cu_count or model_linear)
                      and all(tensor.data_ptr() % 16 == 0 for tensor in (a, a_scale, b, b_scale, out)))
