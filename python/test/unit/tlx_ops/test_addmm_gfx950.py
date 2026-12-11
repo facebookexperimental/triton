@@ -759,6 +759,42 @@ def test_addmm_matrix_bias_register_store_policy(monkeypatch, n, k, expected_sto
     assert captured["dispatch"][1].get("STORE_CACHE") == expected_store_cache
 
 
+@pytest.mark.parametrize("k", [1536, 2304])
+def test_addmm_n5888_matrix_bias_uses_prefetching_wave_grid(monkeypatch, k):
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    class FakeTensor:
+
+        def __init__(self, shape, strides):
+            self.shape = shape
+            self.dtype = torch.float16
+            self._strides = strides
+
+        def stride(self, dim=None):
+            return self._strides if dim is None else self._strides[dim]
+
+    a = FakeTensor((3_072, k), (k, 1))
+    b = FakeTensor((k, 5_888), (1, k))
+    bias = FakeTensor((3_072, 5_888), (5_888, 1))
+    out = FakeTensor((3_072, 5_888), (5_888, 1))
+    captured = {}
+
+    def spy(actual_a, actual_b, actual_out, dispatch, bias):
+        captured["dispatch"] = dispatch
+        return actual_out
+
+    monkeypatch.setattr(addmm_gfx950._mm, "_launch_dispatch", spy)
+    assert addmm_gfx950._launch(a, b, bias, out) is out
+    path, plan = captured["dispatch"]
+    assert path == "wave_grid"
+    assert (plan["mi_wave_tile_m"], plan["mi_wave_tile_n"]) == (5, 8)
+    assert plan["direct_to_lds"]
+    assert plan["wide_epilogue"]
+    assert plan["prefetch_matrix_bias"]
+    assert plan["matrix_bias_prefetch_rows"] == 4
+    assert plan["output_precision_bias"]
+
+
 def test_addmm_k797_matrix_bias_prefetches_six_rows(monkeypatch):
     from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
 
