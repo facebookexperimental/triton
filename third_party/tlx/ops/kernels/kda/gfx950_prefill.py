@@ -937,12 +937,13 @@ def _launch_state_scan(t, num_sequences, heads, num_chunks, key_dim, value_dim):
     # A summary walks the value rows and the transfer rows. It halves its row
     # block while that still fits on the CUs.
     summary_block = value_dim + key_dim
-    if 2 * planes * (groups - 1) <= cus:
+    while summary_block > 64 and 2 * planes * (groups - 1) * ((value_dim + key_dim) // summary_block) <= cus:
         summary_block //= 2
     summary_args = [t[n] for n in ("w", "u", "gated_key", "decay", "initial_state", "cu_seqlens")] + state_args
     grid = ((value_dim + key_dim) // summary_block, planes, groups - 1)
-    _group_summary_kernel[grid](*summary_args, group_entry, group_b, group_m, groups, BV=summary_block, NW=4,
-                                PAGED=paged, num_warps=4, **common)
+    summary_warps = min(summary_block // 16, 8)
+    _group_summary_kernel[grid](*summary_args, group_entry, group_b, group_m, groups, BV=summary_block,
+                                NW=summary_warps, PAGED=paged, num_warps=summary_warps, **common)
     if groups > 2:
         _chain_groups_kernel[(value_dim // 16, planes)](
             group_entry,
