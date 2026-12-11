@@ -34,7 +34,7 @@ on:
       - '!third_party/tlx/tools/agents/skills/**'
       - '.github/**'
   push:
-    branches: [main]
+    branches: [main, 'release/[0-9]+.[0-9]+.x']
     paths: *trigger
   schedule:
     - cron: '0 */6 * * *'
@@ -89,13 +89,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/_gpu-ci-build.yml
+    uses: ./.github/workflows/build.yml
     with:
       ref: ${{ needs.select.outputs.sha }}
-      canonical: >-
-        ${{ github.repository == 'facebookexperimental/triton' &&
-            startsWith(github.ref, 'refs/heads/release/') &&
-            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
 
   # Each platform runs when select picked it and GPU_CI_SKIP_PLATFORMS does not name it.
   # Test jobs run the change's code with read-only tokens; only the issue reporters inside write.
@@ -174,4 +170,33 @@ jobs:
         with:
           name: ${{ steps.followup.outputs.name }}
           path: ${{ runner.temp }}/followup/fast-followup.json
+          if-no-files-found: error
+
+      - name: Record wheel for Nightly
+        id: nightly-wheel
+        if: >-
+          github.repository == 'facebookexperimental/triton' &&
+          (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          needs.build.result == 'success'
+        env:
+          SELECTED_SHA: ${{ needs.select.outputs.sha }}
+          BUILD_SHA: ${{ needs.build.outputs.commit }}
+          WHEEL_URL: ${{ needs.build.outputs.wheel_url }}
+          WHEEL_FILENAME: ${{ needs.build.outputs.wheel_filename }}
+          WHEEL_SHA256: ${{ needs.build.outputs.wheel_sha256 }}
+        run: |
+          test "$BUILD_SHA" = "$SELECTED_SHA"
+          test "$BUILD_SHA" = "$GITHUB_SHA"
+          test -n "$WHEEL_URL" && test -n "$WHEEL_FILENAME" && test -n "$WHEEL_SHA256"
+          mkdir -p "$RUNNER_TEMP/nightly-ci-wheel"
+          jq -n --arg sha "$BUILD_SHA" --arg url "$WHEEL_URL" --arg filename "$WHEEL_FILENAME" \
+            --arg sha256 "$WHEEL_SHA256" --argjson run_id "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            '{$sha,$url,$filename,$sha256,$run_id,$attempt}' > "$RUNNER_TEMP/nightly-ci-wheel/wheel.json"
+      - name: Upload wheel metadata for Nightly
+        if: steps.nightly-wheel.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-ci-wheel-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/nightly-ci-wheel/wheel.json
+          retention-days: 14
           if-no-files-found: error

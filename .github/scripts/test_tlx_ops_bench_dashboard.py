@@ -204,16 +204,24 @@ def test_render_publishes_the_measured_overview_diagram(tmp_path):
     assert "B200 · 2026-11-09" in list(svg.getroot().itertext())
 
 
-def test_render_includes_edited_annotations_without_changing_measurements(tmp_path, monkeypatch):
-    catalog = tmp_path / "annotations.json"
-    monkeypatch.setattr(dash, "ANNOTATIONS", catalog)
+@pytest.mark.parametrize("source_kind", ["local", "release"])
+def test_render_includes_edited_annotations_without_changing_measurements(tmp_path, monkeypatch, source_kind):
     source = tmp_path / "summaries"
     source.mkdir()
+    catalog = source / "annotations.json"
     night = bench_night("20261109", "a" * 40)
     night["schema"] = 2
     (source / "20261109.b200.json").write_text(json.dumps(night))
     output = tmp_path / "site"
-    args = SimpleNamespace(source=str(source), outdir=str(output))
+    args = SimpleNamespace(source=str(source) if source_kind == "local" else None, outdir=str(output))
+
+    def download(*command):
+        target = command[command.index("--dir") + 1]
+        for path in source.iterdir():
+            shutil.copy(path, target)
+        return ""
+
+    monkeypatch.setattr(dash, "sh", download)
 
     def render_with(annotations):
         catalog.write_text(json.dumps(annotations))

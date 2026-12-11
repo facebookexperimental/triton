@@ -251,7 +251,7 @@ def _is_gfx950() -> bool:
     if not torch.version.hip:
         return False
     try:
-        return "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+        return current_target().is_gfx950
     except (AssertionError, AttributeError, RuntimeError):
         return False
 
@@ -4824,6 +4824,11 @@ def _unfused_min_choice(self, hint_override=None):
     if not externs:
         return choice, ms
     extern = min(externs, key=timings.__getitem__)
+    # Autotune favors TLX, so a near-tie there never clears the steady bar: skip the re-time.
+    if _valid_ms(ms) and _valid_ms(timings[extern]) and timings[extern] < ms * _GFX942_STEADY_MIN_SPEEDUP:
+        log.info("gfx942 unfused GEMM %s: autotune near-tie tlx=%.4f extern=%.4f ms -> extern", self.get_name(), ms,
+                 timings[extern])
+        return extern, timings[extern]
     start = time.perf_counter()
     try:
         steady = _steady_state_ms((choice, extern), self, hint_override)

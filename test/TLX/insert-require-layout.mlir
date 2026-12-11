@@ -76,6 +76,74 @@ module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 
 }
 
 // -----
+// A dot operand constrained with `require_layout(..., pin=False)` reaches the
+// dot through tlx.require_layout to a #tlx.no_verify_layout-wrapped dot
+// encoding. Its allocation gets the same padded layout as a plain dot operand.
+
+#blocked_nv = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma_nv = #ttg.amd_mfma<{version = 4, warpsPerCTA = [4, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#shared_nv = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem_nv = #ttg.shared_memory
+// CHECK-DAG: #{{.*}} = #ttg.padded_shared<[512:+32] {{.*}}>
+module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @no_verify_dot_operand_uses_padded
+  tt.func public @no_verify_dot_operand_uses_padded(
+      %ptrs: tensor<64x64x!tt.ptr<bf16>, #blocked_nv>,
+      %lhs: tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nv, kWidth = 4}>>>,
+      %acc: tensor<256x64xf32, #tlx.no_verify_layout<#mma_nv>>) -> tensor<256x64xf32, #tlx.no_verify_layout<#mma_nv>> {
+    %c0_i32 = arith.constant 0 : i32
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #shared_nv, #smem_nv, mutable>
+    // CHECK: %[[BUF:.*]] = ttg.memdesc_index
+    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #shared_nv, #smem_nv, mutable> -> !ttg.memdesc<64x64xbf16, #shared_nv, #smem_nv, mutable>
+    %tok = ttg.async_copy_global_to_local %ptrs, %buf {contiguity = 8 : i32} : tensor<64x64x!tt.ptr<bf16>, #blocked_nv> -> <64x64xbf16, #shared_nv, #smem_nv, mutable>
+    // CHECK: %[[REQ:.*]] = tlx.require_layout %[[BUF]] {{.*}} -> !ttg.memdesc<64x64xbf16, #{{.*}}, #smem, mutable>
+    // CHECK-NEXT: ttg.local_load %[[REQ]]
+    %rhs = ttg.local_load %buf : !ttg.memdesc<64x64xbf16, #shared_nv, #smem_nv, mutable> -> tensor<64x64xbf16, #blocked_nv>
+    %rhs_dot = tlx.require_layout %rhs : tensor<64x64xbf16, #blocked_nv> -> tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nv, kWidth = 4}>>>
+    %dot = tt.dot %lhs, %rhs_dot, %acc : tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nv, kWidth = 4}>>> * tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nv, kWidth = 4}>>> -> tensor<256x64xf32, #tlx.no_verify_layout<#mma_nv>>
+    tt.return %dot : tensor<256x64xf32, #tlx.no_verify_layout<#mma_nv>>
+  }
+}
+
+// -----
+// Two loads of one allocation that need different shared layouts (kWidth 4
+// transposed reads and kWidth 2 reads) each get their constraint;
+// tlx-propagate-layout reports the conflict.
+
+#blocked_nc = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma_nc = #ttg.amd_mfma<{version = 4, warpsPerCTA = [4, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#shared_nc = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem_nc = #ttg.shared_memory
+// CHECK-DAG: #[[$PADDED_NC:.*]] = #ttg.padded_shared<[512:+32] {{.*}}>
+// CHECK-DAG: #[[$SWIZZLED_NC:.*]] = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 8, order = [1, 0]}>
+module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @conflicting_shared_layouts_insert_both
+  tt.func public @conflicting_shared_layouts_insert_both(
+      %ptrs: tensor<64x64x!tt.ptr<bf16>, #blocked_nc>,
+      %lhs4: tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nc, kWidth = 4}>>>,
+      %lhs2: tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nc, kWidth = 2}>>>,
+      %acc4: tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>>,
+      %acc2: tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>>) -> tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>> {
+    %c0_i32 = arith.constant 0 : i32
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #shared_nc, #smem_nc, mutable>
+    // CHECK: %[[BUF:.*]] = ttg.memdesc_index
+    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #shared_nc, #smem_nc, mutable> -> !ttg.memdesc<64x64xbf16, #shared_nc, #smem_nc, mutable>
+    %tok = ttg.async_copy_global_to_local %ptrs, %buf {contiguity = 8 : i32} : tensor<64x64x!tt.ptr<bf16>, #blocked_nc> -> <64x64xbf16, #shared_nc, #smem_nc, mutable>
+    // CHECK: %[[REQ4:.*]] = tlx.require_layout %[[BUF]] {{.*}} -> !ttg.memdesc<64x64xbf16, #[[$PADDED_NC]], #smem, mutable>
+    // CHECK-NEXT: ttg.local_load %[[REQ4]]
+    %a = ttg.local_load %buf : !ttg.memdesc<64x64xbf16, #shared_nc, #smem_nc, mutable> -> tensor<64x64xbf16, #blocked_nc>
+    %a_dot = tlx.require_layout %a : tensor<64x64xbf16, #blocked_nc> -> tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nc, kWidth = 4}>>>
+    %dot4 = tt.dot %lhs4, %a_dot, %acc4 : tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nc, kWidth = 4}>>> * tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nc, kWidth = 4}>>> -> tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>>
+    // CHECK: %[[REQ2:.*]] = tlx.require_layout %[[BUF]] {{.*}} -> !ttg.memdesc<64x64xbf16, #[[$SWIZZLED_NC]], #smem, mutable>
+    // CHECK-NEXT: ttg.local_load %[[REQ2]]
+    %b = ttg.local_load %buf : !ttg.memdesc<64x64xbf16, #shared_nc, #smem_nc, mutable> -> tensor<64x64xbf16, #blocked_nc>
+    %b_dot = tlx.require_layout %b : tensor<64x64xbf16, #blocked_nc> -> tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nc, kWidth = 2}>>>
+    %dot2 = tt.dot %lhs2, %b_dot, %acc2 : tensor<256x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 0, parent = #mma_nc, kWidth = 2}>>> * tensor<64x64xbf16, #tlx.no_verify_layout<#ttg.dot_op<{opIdx = 1, parent = #mma_nc, kWidth = 2}>>> -> tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>>
+    tt.return %dot2 : tensor<256x64xf32, #tlx.no_verify_layout<#mma_nc>>
+  }
+}
+
+// -----
 // Test 2: local_load feeds scf.for iter_args that eventually reach a dot.
 // InsertRequireLayout keeps the loop-carried values in their original type and
 // materializes tensor constraints at the dot use.

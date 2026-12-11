@@ -683,14 +683,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
 
     parent = workflow("gpu-tests")
-    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/_gpu-ci-build.yml"
-    builds = workflow("_gpu-ci-build")["jobs"]
-    for canonical, expected in ((False, "candidate"), (True, "release")):
-        chosen = [
-            name for name, job in builds.items()
-            if workflow_condition(job["if"].replace("inputs.canonical", str(canonical)), {})
-        ]
-        assert chosen == [expected]
+    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/build.yml"
     for platform in FILTERS:
         caller = parent["jobs"][platform]
         assert caller["needs"] == ["select", "build"]
@@ -814,7 +807,7 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
 
     full, trace, followup = (workflow(name) for name in ('gpu-tests', 'tlx-codegen-trace', '_fast-followup'))
     assert set(full['on']) == {'pull_request', 'push', 'schedule', 'workflow_dispatch'}
-    assert full['on']['push']['branches'] == ['main']
+    assert full['on']['push']['branches'] == ['main', 'release/[0-9]+.[0-9]+.x']
     assert trace['on']['workflow_run'] == {'workflows': [full['name']], 'types': ['completed']}
     # The run the trace follows must publish the manifest the trace looks for, without adding a PR check.
     manifest = [

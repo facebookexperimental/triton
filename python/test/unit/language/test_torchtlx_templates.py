@@ -3,6 +3,7 @@ import contextlib
 import functools
 import inspect
 import re
+import types
 import unittest
 from unittest import mock
 
@@ -679,18 +680,44 @@ class TestLocalBufferRetention(TestCase):
 @instantiate_parametrized_tests
 class TestTLXTemplates(TestCase):
 
+    @staticmethod
+    def _amd_target(arch=None):
+        return types.SimpleNamespace(**{f"is_{a}": a == arch for a in ("gfx942", "gfx950", "gfx1250")})
+
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_tlx_amd_arch_predicates(self):
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
 
-        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(
-                torch.cuda,
-                "get_device_properties",
-                return_value=mock.Mock(gcnArchName="gfx950:sramecc+:xnack-"),
-        ), mock.patch.object(_tlx_registry, "current_target") as target:
-            target.return_value.is_gfx942 = True
-            self.assertIs(_tlx_registry._is_gfx950(), True)
-            self.assertIs(_tlx_registry._is_gfx942(), True)
+        for arch, hip in (("gfx942", "6.0"), ("gfx950", "6.0"), (None, "6.0"), ("gfx950", None)):
+            with mock.patch.object(torch.version, "hip", hip), mock.patch.object(_tlx_registry, "current_target",
+                                                                                 return_value=self._amd_target(arch)):
+                self.assertIs(_tlx_registry._is_gfx942(), hip is not None and arch == "gfx942")
+                self.assertIs(_tlx_registry._is_gfx950(), hip is not None and arch == "gfx950")
+        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(_tlx_registry, "current_target",
+                                                                               return_value=types.SimpleNamespace()):
+            self.assertIs(_tlx_registry._is_gfx950(), False)
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_gfx950_only_templates_offered_only_on_gfx950(self):
+        from torch._inductor.kernel.bmm import bmm_template
+        from torch._inductor.kernel.mm import mm_template
+        from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
+
+        gfx950_only = {
+            "mm": {_tlx_mm.gfx950_mm_extern, _tlx_mm.gfx950_mm_persistent_template},
+            "addmm": {_tlx_mm.gfx950_addmm_warppipe_template, _tlx_mm.gfx950_addmm_interwave_template},
+            "bmm": {_tlx_mm.gfx950_bmm_warppipe_template, _tlx_mm.amd_bmm_shared_a_template},
+        }
+        for arch in ("gfx942", "gfx950", None):
+            for op_name, expected in gfx950_only.items():
+                stock = bmm_template if op_name == "bmm" else mm_template
+                with self.subTest(arch=arch, op=op_name), mock.patch.object(_tlx_mm, "current_target",
+                                                                            return_value=self._amd_target(arch)):
+                    offered = set(_tlx_mm._append_tlx_amd([stock], op_name))
+                    if arch == "gfx950":
+                        self.assertLessEqual(expected, offered)
+                    else:
+                        self.assertFalse(expected & offered)
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_blackwell_gemm_ws_grid_pads_m_tiles_to_cluster(self):
@@ -1524,7 +1551,8 @@ class TestTLXTemplates(TestCase):
     @unittest.skipIf(not has_tlx(), "TLX not available")
     @parametrize("epilogue", ("plain", "smem_tight_1cta"))
     def test_tlx_matmul_ws_tma_epilogue_stores_output_dtype(self, epilogue):
-        # bf16 GEMM + fused .float(): the TMA epilogue must stage fp32 and still fit in SMEM.
+        # bf16 GEMM + .float(): a widening cast is not fused into the TMA epilogue, which would skip the
+        # template's bf16 rounding; the bf16 TMA epilogue must still fit in SMEM and match eager.
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
 
         heuristic_config = {
@@ -1553,13 +1581,10 @@ class TestTLXTemplates(TestCase):
             actual, code = run_and_get_code(torch.compile(mm_to_fp32), a, b)
 
         self.assertEqual(actual.dtype, torch.float32)
-        torch.testing.assert_close(actual, a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(actual, (a @ b).float(), atol=2e-5, rtol=2e-5)
         generated = "\n".join(code)
         self.assertIn("async_descriptor_store(desc_c", generated)
-        self.assertNotIn("triton_poi_", generated)
-        if epilogue == "smem_tight_1cta":
-            subtile = int(re.search(r"EPILOGUE_SUBTILE : tl.constexpr = (\d+)", generated).group(1))
-            self.assertGreater(subtile, heuristic_config["EPILOGUE_SUBTILE"])
+        self.assertIn("triton_poi_", generated)
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
@@ -4129,8 +4154,30 @@ class TestMaybeOverrideBestChoice(TestCase):
         # Autotune ranked TLX first; warm back-to-back timing shows hipBLASLt faster.
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
         extern_choice = self._make_choice("addmm", is_extern=True)
-        pick = self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
+        pick = self._unfused_pick({tlx_choice: 0.0350, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
         self.assertIs(pick, extern_choice)
+
+    def test_unfused_autotune_near_tie_skips_retime(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 0.0367, extern_choice: 0.0371}
+        with mock.patch.object(registry, "_steady_state_ms") as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], extern_choice)
+        retime.assert_not_called()
+
+    def test_unfused_autotune_speedup_at_bar_still_retimes(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 1.0, extern_choice: registry._GFX942_STEADY_MIN_SPEEDUP}
+        with mock.patch.object(registry, "_steady_state_ms", return_value=(1.0, 1.1)) as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], tlx_choice)
+        retime.assert_called_once()
 
     def test_unfused_steady_retime_keeps_tlx(self):
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
@@ -4151,7 +4198,7 @@ class TestMaybeOverrideBestChoice(TestCase):
         extern_choice = self._make_choice("addmm", is_extern=True)
         counters.clear()
         for steady in ((0.0, 0.0293), (float("nan"), 0.0293), (0.0350, float("inf"))):
-            self.assertIs(self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=steady), extern_choice)
+            self.assertIs(self._unfused_pick({tlx_choice: 0.0360, extern_choice: 0.0371}, steady=steady), extern_choice)
         self.assertEqual(counters["inductor"]["tlx_gfx942_steady_retime_failed"], 3)
         self.assertIs(self._unfused_pick({tlx_choice: 0.0, extern_choice: 0.0371}, steady=(0.0, 0.0293)), extern_choice)
 

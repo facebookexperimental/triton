@@ -216,7 +216,7 @@ def _validate_geo(c, q, inputs):
 @pytest.mark.parametrize("norm", ["layer", "rms"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("m,n", [(0, 384), (1, 1), (33, 127), (128, 384), (4096, 384), (16384, 384), (32768, 256),
-                                 (3, 32768), (2, 65536)])
+                                 (3, 16383), (3, 16384), (3, 32768), (2, 65536)])
 def test_plain(norm, dtype, m, n):
     torch.manual_seed(7)
     x = torch.randn((m, n + 8), device="cuda", dtype=dtype)[:, :n]
@@ -268,18 +268,19 @@ def test_autograd_residuals(norm):
         torch.testing.assert_close(actual.grad.float(), expected.grad, atol=0.05, rtol=0.03)
 
 
-@pytest.mark.parametrize("n", [0, 1, 8, 31, 128, 129, 384, 513, 2048, 16384, 32769, 65536])
+@pytest.mark.parametrize("n", [0, 1, 8, 31, 128, 129, 384, 513, 2048, 2049, 16384, 16385, 32769, 65536])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("transpose", [False, True])
-def test_softmax(n, transpose):
+def test_softmax(n, dtype, transpose):
     torch.manual_seed(8)
-    x = torch.randn((n, 3) if transpose else (3, n), device="cuda", dtype=torch.bfloat16)
+    x = torch.randn((n, 3) if transpose else (3, n), device="cuda", dtype=dtype)
     if transpose:
         x = x.T
     out = torch.empty_like(x)
     y = ops.softmax_fwd(x, out=out)
     assert y is out
     torch.testing.assert_close(y.float(), torch.softmax(x.float(), -1), atol=0.002, rtol=0.02)
-    dy = torch.ones((1, n), device=x.device, dtype=x.dtype).expand_as(x)
+    dy = torch.randn((1, n), device=x.device, dtype=x.dtype).expand_as(x)
     dx = ops.softmax_bwd(dy, y)
     expected = y.float() * (dy.float() - (dy.float() * y.float()).sum(1, keepdim=True))
     torch.testing.assert_close(dx.float(), expected, atol=1e-6, rtol=0.03)
