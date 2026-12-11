@@ -1496,9 +1496,7 @@ def _masked_unaligned_vector_load_kernel(
         ("*i8", 4096, "buffer_load_dwordx4"),
     ],
 )
-def test_plain_unaligned_vector_load_is_automatic_gfx950(
-    pointer_type, block_size, expected_load
-):
+def test_plain_unaligned_vector_load_is_automatic_gfx950(pointer_type, block_size, expected_load):
     """A plain gfx950 load vectorizes without a per-kernel opt-in."""
     compiled = compile_for_gfx950(
         _plain_unaligned_vector_load_kernel,
@@ -1519,9 +1517,7 @@ def test_plain_unaligned_vector_load_is_automatic_gfx950(
     ],
 )
 @pytest.mark.parametrize("offset", [1, 2, 3, 7])
-def test_plain_unaligned_vector_load_correctness_gfx950(
-    device, offset, dtype, block_size
-):
+def test_plain_unaligned_vector_load_correctness_gfx950(device, offset, dtype, block_size):
     """Exercise several naturally aligned but non-vector-aligned addresses."""
     x = torch.arange(block_size + 8, device=device, dtype=dtype)
     actual = torch.empty(block_size, device=device, dtype=dtype)
@@ -1532,9 +1528,7 @@ def test_plain_unaligned_vector_load_correctness_gfx950(
         BLOCK_SIZE=block_size,
         num_warps=4,
     )
-    torch.testing.assert_close(
-        actual, x[offset:offset + block_size], atol=0.0, rtol=0.0
-    )
+    torch.testing.assert_close(actual, x[offset:offset + block_size], atol=0.0, rtol=0.0)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
@@ -1797,7 +1791,7 @@ def test_pinned_buffer_load_layout_correctness_gfx950(device):
 
 
 @triton.jit
-def _buffer_load_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
+def _buffer_load_constexpr_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
     load_layout: tl.constexpr = tlx.layout(
         shape=((64, 4), (4, )),
         stride=((4, 256), (1, )),
@@ -1808,9 +1802,9 @@ def _buffer_load_contiguity_kernel(x_ptr, y_ptr, CONTIGUITY: tl.constexpr):
     tl.store(y_ptr + offsets, values)
 
 
-def test_buffer_load_contiguity_vectorizes_gfx950():
+def test_buffer_load_constexpr_contiguity_vectorizes_gfx950():
     compiled = compile_for_gfx950(
-        _buffer_load_contiguity_kernel,
+        _buffer_load_constexpr_contiguity_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={"CONTIGUITY": 4},
     )
@@ -1824,7 +1818,7 @@ def test_buffer_load_contiguity_vectorizes_gfx950():
 def test_buffer_load_rejects_invalid_contiguity_gfx950(contiguity):
     with pytest.raises(CompilationError, match="contiguity must be a positive power of two"):
         compile_for_gfx950(
-            _buffer_load_contiguity_kernel,
+            _buffer_load_constexpr_contiguity_kernel,
             signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
             constexprs={"CONTIGUITY": contiguity},
         )
@@ -1903,7 +1897,7 @@ def test_release_layout_correctness_gfx950(device):
 
 
 @triton.jit
-def _rematerialized_range_kernel(x_ptr, y_ptr):
+def _rematerialized_range_load_store_kernel(x_ptr, y_ptr):
     load_rows = tlx.rematerialized_range(0, 64, identity=0)
     load_cols = tlx.rematerialized_range(0, 64, identity=1)
     values = tl.load(x_ptr + load_rows[:, None] * 64 + load_cols[None, :])
@@ -1912,9 +1906,9 @@ def _rematerialized_range_kernel(x_ptr, y_ptr):
     tl.store(y_ptr + store_rows[:, None] * 64 + store_cols[None, :], values)
 
 
-def test_rematerialized_range_compiles_gfx950():
+def test_rematerialized_range_load_store_compiles_gfx950():
     compiled = compile_for_gfx950(
-        _rematerialized_range_kernel,
+        _rematerialized_range_load_store_kernel,
         signature={"x_ptr": "*bf16", "y_ptr": "*bf16"},
         constexprs={},
     )
@@ -5000,7 +4994,7 @@ def _local_slice_stats_kernel(x_ptr, output_ptr, step, BLOCK: tl.constexpr):
     tl.store(output_ptr + tl.arange(0, BLOCK), values)
 
 
-def test_local_slice_runtime_offset_compiles_gfx950():
+def test_local_slice_stats_runtime_offset_compiles_gfx950():
     compiled = compile_for_gfx950(
         _local_slice_stats_kernel,
         signature={"x_ptr": "*fp32", "output_ptr": "*fp32", "step": "i32"},
@@ -6176,28 +6170,6 @@ def test_amd_sched_barrier_compiles_gfx950():
     assert "llvm.amdgcn.sched.barrier" in compiled.asm["llir"]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_amd_scheduled_mfma_persistent_acc_native_commit_gfx950():
     compiled = compile_for_gfx950(
         _amd_scheduled_mfma_persistent_acc_kernel,
@@ -6764,7 +6736,7 @@ def _compile_register_staged_bmm_gfx950(m, n, k, kernel_spec):
             BATCH_GROUP=8,
             GMN=tiles_per_batch,
             NT=tiles_per_batch,
-            grid=(tiles_per_batch,),
+            grid=(tiles_per_batch, ),
             num_warps=warps_per_cta[0] * warps_per_cta[1],
             num_stages=1,
             matrix_instr_nonkdim=instr_shape[0],
@@ -6773,15 +6745,9 @@ def _compile_register_staged_bmm_gfx950(m, n, k, kernel_spec):
 
 def test_shared_a_bmm_tuned_dispatches_keep_wide_unaligned_loads_gfx950():
     compiled = [
-        _compile_register_staged_bmm_gfx950(
-            40, 256, 1956, _MT64X256_MI32_KERNEL_SPEC
-        ),
-        _compile_register_staged_bmm_gfx950(
-            262, 256, 294, _MT144X256_MI16_KERNEL_SPEC
-        ),
-        _compile_register_staged_bmm_gfx950(
-            448, 160, 931, _MT224X160_MI16_KERNEL_SPEC
-        ),
+        _compile_register_staged_bmm_gfx950(40, 256, 1956, _MT64X256_MI32_KERNEL_SPEC),
+        _compile_register_staged_bmm_gfx950(262, 256, 294, _MT144X256_MI16_KERNEL_SPEC),
+        _compile_register_staged_bmm_gfx950(448, 160, 931, _MT224X160_MI16_KERNEL_SPEC),
     ]
     amdgcn = "\n".join(kernel.asm["amdgcn"] for kernel in compiled)
 
@@ -7054,7 +7020,6 @@ def test_amd_scheduled_mfma_single_subtile_mapping_gfx950(initialize):
     torch.testing.assert_close(actual, expected, atol=2e-4, rtol=2e-4)
 
 
-
 @triton.jit
 def _amd_scheduled_mfma_opaque_consumer_kernel(
     a_ptr,
@@ -7240,4 +7205,3 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.ta
         actual = torch.full((64, ), float("nan"), device="cuda", dtype=torch.float32)
         compiled[(1, 1, 1)](actual)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-
