@@ -3382,6 +3382,419 @@ def _needs_i64_offsets(shape, stride, block_rows):
     return max(stride) >= 1 << 31 or max_offset >= 1 << 31
 
 
+_PP_KV_BASES = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [16, 0], [32, 0], [1, 0], [2, 0], [4, 0],
+                [8, 0]]
+
+
+@triton.jit
+def _pp_rescale(acc0, acc1, acc2, acc3, l_i, alpha, alpha_2d):
+    return acc0 * alpha_2d, acc1 * alpha_2d, acc2 * alpha_2d, acc3 * alpha_2d, l_i * alpha
+
+
+@triton.jit
+def _pp_softmax(s0, s1, m_i, l_i, acc0, acc1, acc2, acc3, QK_SCALE: tl.constexpr, FIRST: tl.constexpr):
+    """Lazy base-2 softmax of one 64-key block given as two 32-key halves.
+
+    m_i only moves when a row's max grows by more than 2**8 (then acc and l_i are rescaled for the rows of the
+    waves that need it). P = exp2(s * scale - m_i) with one FMA per score.
+    """
+    mma: tl.constexpr = tlx.amd_mfma_layout(version=4, instr_shape=[32, 32, 16], transposed=True,
+                                            warps_per_cta=[tlx.num_warps(), 1])
+    row: tl.constexpr = tlx.slice_layout(mma, 1)
+    if QK_SCALE > 0:
+        m_ij = tl.maximum(tl.max(s0, 1), tl.max(s1, 1)) * QK_SCALE
+    else:
+        m_ij = tl.maximum(tl.max(s0 * QK_SCALE, 1), tl.max(s1 * QK_SCALE, 1))
+    m_ij = tlx.require_layout(m_ij, row, pin=False)
+    if FIRST:
+        m_i = m_ij
+    else:
+        delta = m_ij - m_i
+        advance = delta > 8.0
+        m_new = tl.where(advance, m_ij, m_i)
+        alpha = tl.math.exp2(m_i - m_new)
+        alpha_2d = tlx.require_layout(alpha[:, None], mma, pin=False)
+        acc0, acc1, acc2, acc3, l_i = tlx.warp_predicate(advance, (acc0, acc1, acc2, acc3, l_i), _pp_rescale,
+                                                         args=(alpha, alpha_2d))
+        m_i = m_new
+    nm = -m_i[:, None]
+    p0 = tl.math.exp2(tl.fma(s0, QK_SCALE, nm))
+    p1 = tl.math.exp2(tl.fma(s1, QK_SCALE, nm))
+    l_ij = tl.sum(p0, 1) + tl.sum(p1, 1)
+    if FIRST:
+        l_i = l_ij
+    else:
+        l_i = l_i + l_ij
+    return p0, p1, m_i, l_i, acc0, acc1, acc2, acc3
+
+
+@triton.jit
+def _pp_qk(q, kbuf, kt_layout: tl.constexpr, mma: tl.constexpr):
+    k0 = tlx.local_load(tlx.local_trans(tlx.local_slice(kbuf, [0, 0], [32, 128])), layout=kt_layout, relaxed=True)
+    s0 = tl.dot(q, k0, tlx.zeros((q.shape[0], 32), tl.float32, layout=mma))
+    k1 = tlx.local_load(tlx.local_trans(tlx.local_slice(kbuf, [32, 0], [32, 128])), layout=kt_layout, relaxed=True)
+    s1 = tl.dot(q, k1, tlx.zeros((q.shape[0], 32), tl.float32, layout=mma))
+    return s0, s1
+
+
+@triton.jit
+def _pp_pv(p0, p1, vbuf, acc0, acc1, acc2, acc3, v_layout: tl.constexpr):
+    v = tlx.local_load(tlx.local_slice(vbuf, [0, 0], [32, 32]), layout=v_layout, relaxed=True)
+    acc0 = tl.dot(p0, v, acc0)
+    v = tlx.local_load(tlx.local_slice(vbuf, [32, 0], [32, 32]), layout=v_layout, relaxed=True)
+    acc0 = tl.dot(p1, v, acc0)
+    v = tlx.local_load(tlx.local_slice(vbuf, [0, 32], [32, 32]), layout=v_layout, relaxed=True)
+    acc1 = tl.dot(p0, v, acc1)
+    v = tlx.local_load(tlx.local_slice(vbuf, [32, 32], [32, 32]), layout=v_layout, relaxed=True)
+    acc1 = tl.dot(p1, v, acc1)
+    v = tlx.local_load(tlx.local_slice(vbuf, [0, 64], [32, 32]), layout=v_layout, relaxed=True)
+    acc2 = tl.dot(p0, v, acc2)
+    v = tlx.local_load(tlx.local_slice(vbuf, [32, 64], [32, 32]), layout=v_layout, relaxed=True)
+    acc2 = tl.dot(p1, v, acc2)
+    v = tlx.local_load(tlx.local_slice(vbuf, [0, 96], [32, 32]), layout=v_layout, relaxed=True)
+    acc3 = tl.dot(p0, v, acc3)
+    v = tlx.local_load(tlx.local_slice(vbuf, [32, 96], [32, 32]), layout=v_layout, relaxed=True)
+    acc3 = tl.dot(p1, v, acc3)
+    return acc0, acc1, acc2, acc3
+
+
+@triton.jit
+def _pp_ldv(vbuf, r: tl.constexpr, c: tl.constexpr, v_layout: tl.constexpr):
+    return tlx.local_load(tlx.local_slice(vbuf, [32 * r, 32 * c], [32, 32]), layout=v_layout, relaxed=True)
+
+
+@triton.jit
+def _pp_store(Out, o_off, offs_m, stride_om, stride_ok, acc0, acc1, acc2, acc3, l_i, mma: tl.constexpr):
+    inv = tlx.require_layout((1.0 / l_i)[:, None], mma, pin=False)
+    o_ptrs = Out + o_off + offs_m[:, None] * stride_om
+    offs_c = tl.arange(0, 32)
+    out_ty = Out.dtype.element_ty
+    tl.store(o_ptrs + offs_c[None, :] * stride_ok, (acc0 * inv).to(out_ty))
+    tl.store(o_ptrs + (offs_c[None, :] + 32) * stride_ok, (acc1 * inv).to(out_ty))
+    tl.store(o_ptrs + (offs_c[None, :] + 64) * stride_ok, (acc2 * inv).to(out_ty))
+    tl.store(o_ptrs + (offs_c[None, :] + 96) * stride_ok, (acc3 * inv).to(out_ty))
+
+
+@triton.jit
+def _pp_cblk(base, g, stride_item, N_M: tl.constexpr, H: tl.constexpr, CAUSAL: tl.constexpr, NB: tl.constexpr,
+             RATIO: tl.constexpr):
+    """(local item index w, query tile m, z, h, key block b, blocks in this item) of the workgroup's global block g.
+
+    Causal work comes in units of two tiles of one head, N_M - 1 - i then i (long first), which together walk
+    RATIO * (N_M + 1) key blocks; noncausal units are single tiles of NB blocks.
+    """
+    if CAUSAL:
+        PB: tl.constexpr = RATIO * (N_M + 1)
+        u = g // PB
+        r = g % PB
+        unit = base + u * stride_item
+        i = unit % (N_M // 2)
+        zh = unit // (N_M // 2)
+        nb_hi = RATIO * (N_M - i)
+        hi = r < nb_hi
+        m = tl.where(hi, N_M - 1 - i, i)
+        b = tl.where(hi, r, r - nb_hi)
+        nb = tl.where(hi, nb_hi, RATIO * (i + 1))
+        w = 2 * u + tl.where(hi, 0, 1)
+    else:
+        w = g // NB
+        item = base + w * stride_item
+        m = item % N_M
+        zh = item // N_M
+        b = g % NB
+        nb = NB
+    return w, m, zh // H, zh % H, b, nb
+
+
+@triton.jit
+def _pp_diag_mask(s0, s1, d, mma: tl.constexpr):
+    """-inf where key 64d + c (tile-relative; c < 32 in s0, 32 + c in s1) is past row r of the 256-row tile."""
+    rows = tlx.require_layout(tl.arange(0, 256)[:, None], mma, pin=False)
+    cols = tlx.require_layout(tl.arange(0, 32)[None, :], mma, pin=False)
+    lim = rows - 64 * d
+    s0 = tl.where(cols <= lim, s0, float("-inf"))
+    s1 = tl.where(cols + 32 <= lim, s1, float("-inf"))
+    return s0, s1
+
+
+@triton.jit
+def _attn_fwd_pingpong(
+    Q,
+    K,
+    V,
+    Out,
+    stride_qz: tl.constexpr,
+    stride_qh: tl.constexpr,
+    stride_qm,
+    stride_qk,
+    stride_kz: tl.constexpr,
+    stride_kh: tl.constexpr,
+    stride_kn,
+    stride_kk,
+    stride_vz: tl.constexpr,
+    stride_vh: tl.constexpr,
+    stride_vn,
+    stride_vk,
+    stride_oz: tl.constexpr,
+    stride_oh: tl.constexpr,
+    stride_om,
+    stride_ok,
+    Z,
+    H: tl.constexpr,
+    N_CTX: tl.constexpr,
+    sm_scale: tl.constexpr,
+    IS_CAUSAL: tl.constexpr,
+    BLOCK_M: tl.constexpr = 256,
+    BLOCK_N: tl.constexpr = 64,
+    HEAD_DIM: tl.constexpr = 128,
+    RING: tl.constexpr = 4,
+    MFMA_PRIO: tl.constexpr = 1,
+    SOFTMAX_PRIO: tl.constexpr = 0,
+):
+    """Persistent D128 forward: two warp groups one stage apart over one stream of all the workgroup's key blocks.
+
+    The 8 warps form two groups of four (one wave per SIMD each) that the warp pipeline keeps one stage apart:
+    while one group runs an MFMA stage (PV(g) and QK(g + 1), MFMA chains interleaved with their LDS operand
+    reads), the other runs the softmax stage of its block on the vector ALUs, so the matrix cores and the VALU
+    work at the same time (MFMA and VALU from different waves overlap; one wave saturates a SIMD's matrix core).
+
+    The workgroup walks the key blocks of all its query tiles as one sequence g, so a tile boundary is another
+    step: K/V for any tile come through one RING-slot LDS ring with copies issued RING - 1 steps ahead; the next
+    tile's Q is pulled into L2 by throwaway copies over the four steps before its reload, reloaded into the same
+    registers right after this tile's last QK and resolved at the end of that stage; a tile's output is stored
+    from the softmax stage. A cluster-kernel tile pays its Q/K/V latency, pipeline fill and drain and its
+    workgroup launch on its own (about 10 us); here they are paid once per workgroup.
+
+    Causal: tiles come in pairs N_M - 1 - i, i of one head (equal total length, long first); a tile's last
+    RATIO blocks are its diagonal and get masked. Requires sm_scale > 0 (masked scores are -inf before the
+    scale).
+    """
+    tl.static_assert(BLOCK_M == 256 and BLOCK_N == 64 and HEAD_DIM == 128)
+    tl.static_assert(N_CTX % BLOCK_M == 0)
+    tl.static_assert(RING >= 4)
+    tl.static_assert(sm_scale > 0)
+    QK_SCALE: tl.constexpr = sm_scale * 1.44269504089
+    NB: tl.constexpr = N_CTX // BLOCK_N
+    N_M: tl.constexpr = N_CTX // BLOCK_M
+    RATIO: tl.constexpr = BLOCK_M // BLOCK_N
+    pid = tl.program_id(0)
+    n_ctas = tlx.assume_uniform(tl.num_programs(0))
+    if IS_CAUSAL:
+        tl.static_assert(N_M % 2 == 0)
+        n_units = (N_M // 2) * H * Z
+        PB: tl.constexpr = RATIO * (N_M + 1)
+    else:
+        n_units = N_M * H * Z
+        PB: tl.constexpr = NB
+    # WG i runs on XCD i % 8: each XCD gets a contiguous run of units, so the query tiles that read one K/V
+    # stream at the same time sit in one XCD's L2.
+    per_xcd = n_units // 8
+    stride_item = n_ctas // 8
+    base = (pid % 8) * per_xcd + pid // 8
+    n_mine = (per_xcd - pid // 8 + stride_item - 1) // stride_item
+    total = n_mine * PB
+    mma: tl.constexpr = tlx.amd_mfma_layout(version=4, instr_shape=[32, 32, 16], transposed=True,
+                                            warps_per_cta=[tlx.num_warps(), 1])
+    q_layout: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    kt_layout: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    p_layout: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=4)
+    v_layout: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=4)
+    k_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([(512, 8)], _PP_KV_BASES,
+                                                                          [BLOCK_N, HEAD_DIM])
+    v_slayout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([(512, 32)], _PP_KV_BASES,
+                                                                           [BLOCK_N, HEAD_DIM])
+    k_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), K.dtype.element_ty, RING, layout=k_layout)
+    v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, RING, layout=v_slayout)
+
+    offs_mm = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_d = tl.arange(0, HEAD_DIM)
+    k_off = (offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kk).to(tl.int32)
+    v_off = (offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vk).to(tl.int32)
+    qc_off = (offs_n[:, None] * stride_qm + offs_d[None, :] * stride_qk).to(tl.int32)
+    k_step = BLOCK_N * stride_kn
+    v_step = BLOCK_N * stride_vn
+    # Q goes straight into its MFMA A-operand registers (16-byte loads, no LDS round trip).
+    q_offs = tlx.require_layout((offs_mm[:, None] * stride_qm + offs_d[None, :] * stride_qk).to(tl.int32), q_layout,
+                                pin=False)
+
+    # Ring fill, RING commit groups: K(0), then V(b - 1) and K(b) (global block order).
+    for b in tl.static_range(RING):
+        _, _, kz_, kh_, kb_, _ = _pp_cblk(base, tl.minimum(b, total - 1), stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+        kp = K + kz_ * stride_kz + kh_ * stride_kh + kb_ * k_step
+        if b == 0:
+            tlx.async_load_commit_group([tlx.async_load(kp + k_off, tlx.local_view(k_buf, 0))])
+        else:
+            _, _, vz_, vh_, vb_, _ = _pp_cblk(base, tl.minimum(b - 1, total - 1), stride_item, N_M, H, IS_CAUSAL, NB,
+                                              RATIO)
+            vp = V + vz_ * stride_vz + vh_ * stride_vh + vb_ * v_step
+            tlx.async_load_commit_group([
+                tlx.async_load(vp + v_off, tlx.local_view(v_buf, b - 1)),
+                tlx.async_load(kp + k_off, tlx.local_view(k_buf, b))
+            ])
+    _, cm, oz, oh, _, nbi = _pp_cblk(base, 0, stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+    q = tlx.buffer_load(Q + oz * stride_qz + oh * stride_qh + cm * BLOCK_M * stride_qm, q_offs)
+    q = tlx.require_layout(q, q_layout, pin=False)
+    tlx.async_load_wait_group(RING - 1)
+    tl.debug_barrier()
+    s0, s1 = _pp_qk(q, tlx.local_view(k_buf, 0), kt_layout, mma)
+    if IS_CAUSAL:
+        if cm == 0:
+            s0, s1 = _pp_diag_mask(s0, s1, 0, mma)
+    acc0 = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+    acc1 = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+    acc2 = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+    acc3 = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+    m_i = tl.zeros([BLOCK_M], tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    f0, f1, m_i, l_i, acc0, acc1, acc2, acc3 = _pp_softmax(s0, s1, m_i, l_i, acc0, acc1, acc2, acc3, QK_SCALE, True)
+    p0 = tlx.require_layout(f0.to(Q.dtype.element_ty), p_layout, pin=False)
+    p1 = tlx.require_layout(f1.to(Q.dtype.element_ty), p_layout, pin=False)
+    tlx.async_load_wait_group(RING - 2)
+    tl.debug_barrier()
+    o_off = oz * stride_oz + oh * stride_oh + cm * BLOCK_M * stride_om
+    q_cur = (oz * stride_qz + oh * stride_qh + cm * BLOCK_M * stride_qm).to(tl.int32)
+    # Copy streams: K runs RING blocks ahead of the step, V RING - 1. Each keeps its position within its tile and
+    # advances one block per step, recomputing its tile only when it crosses into the next one.
+    _, _, kz_, kh_, kj, knb = _pp_cblk(base, tl.minimum(RING, total - 1), stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+    _, _, vz_, vh_, vj, vnb = _pp_cblk(base, tl.minimum(RING - 1, total - 1), stride_item, N_M, H, IS_CAUSAL, NB,
+                                       RATIO)
+    k_src = (kz_ * stride_kz + kh_ * stride_kh + kj * k_step).to(tl.int32)
+    v_src = (vz_ * stride_vz + vh_ * stride_vh + vj * v_step).to(tl.int32)
+    j = 0
+    for g in tl.range(0, total - 1, num_stages=1):
+        with tlx.warp_pipeline_stage("mfma", priority=MFMA_PRIO):
+            vbuf = tlx.local_view(v_buf, g % RING)
+            kbuf = tlx.local_view(k_buf, (g + 1) % RING)
+            zq = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+            # PV(g)'s first V pieces (small), then QK(g + 1) as two interleaved 32-key chains while the
+            # rest of V is read; every read is issued one MFMA group ahead of its use.
+            v00 = _pp_ldv(vbuf, 0, 0, v_layout)
+            v10 = _pp_ldv(vbuf, 1, 0, v_layout)
+            tlx.amd_sched_barrier(0)
+            ka = tlx.local_load(tlx.local_trans(tlx.local_slice(kbuf, [0, 0], [32, 128])), layout=kt_layout,
+                                relaxed=True)
+            kb = tlx.local_load(tlx.local_trans(tlx.local_slice(kbuf, [32, 0], [32, 128])), layout=kt_layout,
+                                relaxed=True)
+            acc0 = tl.dot(p0, v00, acc0)
+            acc0 = tl.dot(p1, v10, acc0)
+            tlx.amd_sched_barrier(0)
+            v01 = _pp_ldv(vbuf, 0, 1, v_layout)
+            v11 = _pp_ldv(vbuf, 1, 1, v_layout)
+            v02 = _pp_ldv(vbuf, 0, 2, v_layout)
+            v12 = _pp_ldv(vbuf, 1, 2, v_layout)
+            s0 = tl.dot(q, ka, zq)
+            s1 = tl.dot(q, kb, zq)
+            tlx.amd_sched_barrier(0)
+            nxt = g + nbi - j
+            if (j == nbi - 2) & (nxt < total):
+                # QK(g + 1) was this tile's last: the next tile's Q (already in L2) replaces it in the same
+                # registers. Issued before this step's copies, so resolving it waits for nothing younger.
+                _, qm, qz, qh, _, _ = _pp_cblk(base, nxt, stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+                q = tlx.buffer_load(Q + qz * stride_qz + qh * stride_qh + qm * BLOCK_M * stride_qm, q_offs)
+                q = tlx.require_layout(q, q_layout, pin=False)
+            # Throwaway copy into the K slot about to be refilled: one 64-row chunk of the next tile's Q per
+            # step over the four steps before its reload (elsewhere this tile's first chunk again) goes to L2;
+            # the K copy right behind it overwrites the slot.
+            pf = q_cur
+            c = 6 - (nbi - j)
+            if (c >= 0) & (c < 4) & (nxt < total):
+                _, pm_, pz_, ph_, _, _ = _pp_cblk(base, nxt, stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+                pf = (pz_ * stride_qz + ph_ * stride_qh + (pm_ * BLOCK_M + 64 * c) * stride_qm).to(tl.int32)
+            # Refill K(g)'s slot with K(g + RING) and V(g - 1)'s with V(g + RING - 1).
+            tlx.async_load_commit_group([
+                tlx.async_load(Q + (qc_off + pf), tlx.local_view(k_buf, g % RING)),
+                tlx.async_load(K + (k_off + k_src), tlx.local_view(k_buf, g % RING)),
+                tlx.async_load(V + (v_off + v_src), tlx.local_view(v_buf, (g + RING - 1) % RING))
+            ])
+            tlx.amd_sched_barrier(0)
+            v03 = _pp_ldv(vbuf, 0, 3, v_layout)
+            v13 = _pp_ldv(vbuf, 1, 3, v_layout)
+            acc1 = tl.dot(p0, v01, acc1)
+            acc2 = tl.dot(p0, v02, acc2)
+            acc1 = tl.dot(p1, v11, acc1)
+            acc2 = tl.dot(p1, v12, acc2)
+            tlx.amd_sched_barrier(0)
+            acc3 = tl.dot(p0, v03, acc3)
+            acc3 = tl.dot(p1, v13, acc3)
+        with tlx.warp_pipeline_stage("softmax", priority=SOFTMAX_PRIO):
+            # The scores are those of block g + 1, the next tile's first when this tile's blocks are done.
+            if j == nbi - 1:
+                _pp_store(Out, o_off, offs_mm, stride_om, stride_ok, acc0, acc1, acc2, acc3, l_i, mma)
+                _, cm, nz, nh, _, nbi = _pp_cblk(base, g + 1, stride_item, N_M, H, IS_CAUSAL, NB, RATIO)
+                o_off = nz * stride_oz + nh * stride_oh + cm * BLOCK_M * stride_om
+                q_cur = (nz * stride_qz + nh * stride_qh + cm * BLOCK_M * stride_qm).to(tl.int32)
+                j = 0
+                if IS_CAUSAL:
+                    if cm == 0:
+                        s0, s1 = _pp_diag_mask(s0, s1, 0, mma)
+                zt = tlx.zeros((BLOCK_M, 32), tl.float32, layout=mma)
+                f0, f1, m_i, l_i, acc0, acc1, acc2, acc3 = _pp_softmax(s0, s1, m_i, l_i, zt, zt, zt, zt, QK_SCALE,
+                                                                       True)
+            else:
+                j = j + 1
+                if IS_CAUSAL:
+                    d = j - cm * RATIO
+                    if d >= 0:
+                        s0, s1 = _pp_diag_mask(s0, s1, d, mma)
+                f0, f1, m_i, l_i, acc0, acc1, acc2, acc3 = _pp_softmax(s0, s1, m_i, l_i, acc0, acc1, acc2, acc3,
+                                                                       QK_SCALE, False)
+            p0 = tlx.require_layout(f0.to(Q.dtype.element_ty), p_layout, pin=False)
+            p1 = tlx.require_layout(f1.to(Q.dtype.element_ty), p_layout, pin=False)
+            kj = kj + 1
+            if kj == knb:
+                _, _, kz_, kh_, kj, knb = _pp_cblk(base, tl.minimum(g + 1 + RING, total - 1), stride_item, N_M, H,
+                                                   IS_CAUSAL, NB, RATIO)
+                k_src = (kz_ * stride_kz + kh_ * stride_kh + kj * k_step).to(tl.int32)
+            elif g + 1 + RING < total:
+                k_src = k_src + k_step
+            vj = vj + 1
+            if vj == vnb:
+                _, _, vz_, vh_, vj, vnb = _pp_cblk(base, tl.minimum(g + RING, total - 1), stride_item, N_M, H,
+                                                   IS_CAUSAL, NB, RATIO)
+                v_src = (vz_ * stride_vz + vh_ * stride_vh + vj * v_step).to(tl.int32)
+            elif g + RING < total:
+                v_src = v_src + v_step
+            # Resolve a Q reload from this step's MFMA stage on every path (an empty asm that reads Q), here at
+            # the stage's end: the waitcnt pass cannot tell which steps reload Q, and a use in the next MFMA
+            # stage would wait behind that stage's copies; the wait this implies is the one for this step's
+            # copies that follows anyway.
+            q = tl.inline_asm_elementwise("", "=v,0", [q], dtype=q.dtype, is_pure=True, pack=2)
+            q = tlx.require_layout(q, q_layout, pin=False)
+        tlx.async_load_wait_group(RING - 3)
+    tlx.async_load_wait_group(0)
+    tl.debug_barrier()
+    acc0, acc1, acc2, acc3 = _pp_pv(p0, p1, tlx.local_view(v_buf, (total - 1) % RING), acc0, acc1, acc2, acc3,
+                                    v_layout)
+    _pp_store(Out, o_off, offs_mm, stride_om, stride_ok, acc0, acc1, acc2, acc3, l_i, mma)
+
+
+# The persistent ping-pong forward serves causal inference at N = 1024 (D128), where the cluster kernel's
+# per-tile start-up (about 10 us of a 128-row tile's time) is largest; noncausal stays on the cluster kernel,
+# whose steady-state loop is faster.
+_PP_NUM_CTAS = 256
+
+
+def _pingpong_eligible(q, k, v, sm_scale, causal, kw, return_lse):
+    B, H, N, D = q.shape
+    if return_lse or kw or not causal or D != 128 or N != 1024 or q.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if not sm_scale > 0 or q.stride(3) != 1 or k.stride(3) != 1 or v.stride(3) != 1:
+        return False
+    units = N // 512 * H * B
+    if units % 8 != 0 or units < _PP_NUM_CTAS:
+        return False
+    return not any(_needs_i64_offsets((B, H, N, D), t.stride(), 256) for t in (q, k, v))
+
+
+def _flash_attn_pingpong(q, k, v, sm_scale, causal):
+    B, H, N, D = q.shape
+    o = torch.empty_like(q)
+    _attn_fwd_pingpong[(_PP_NUM_CTAS, )](q, k, v, o, *q.stride(), *k.stride(), *v.stride(), *o.stride(), B, H, N,
+                                         sm_scale, causal, num_warps=8, waves_per_eu=2, num_stages=1)
+    return o
+
+
 def flash_attn_cluster_pipeline(
     q,
     k,
@@ -3395,6 +3808,8 @@ def flash_attn_cluster_pipeline(
     **kw,
 ):
     _validate_cluster_inputs(q, k, v)
+    if _pingpong_eligible(q, k, v, sm_scale, causal, kw, _return_lse):
+        return _flash_attn_pingpong(q, k, v, sm_scale, causal)
     B, H, N_CTX, D = q.shape
     use_short_causal_defaults = (causal and D == 128 and N_CTX <= 1024 and N_CTX % 128 == 0 and "BLOCK_M" not in kw
                                  and "BLOCK_N" not in kw and kw.get("num_warps", 4) == 4
