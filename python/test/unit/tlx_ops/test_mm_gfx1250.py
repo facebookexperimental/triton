@@ -179,3 +179,36 @@ def test_mm_gfx1250_backward_policy():
 def test_mm_gfx1250_tail_round_eligibility(m, n, bm, processors, expected):
     from triton.tlx.ops.kernels.mm.gfx1250 import _tail_reduces_rounds
     assert _tail_reduces_rounds(m, n, bm, processors) is expected
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("m,n,k", [(256, 25600, 768), (769, 33025, 768)])
+@torch.no_grad()
+def test_mm_gfx1250_streamk_boundary_reduction(m, n, k):
+    """Exercise workers spanning tiles, partial N, full rounds and a row tail."""
+    from triton.tlx.ops.kernels.mm.gfx1250 import _mm
+
+    a, b = _operands(m, n, k, offset=8)
+    storage = torch.full((m * n + 16, ), float("nan"), device=a.device, dtype=a.dtype)
+    out = storage[8:-8].view(m, n)
+
+    def run():
+        return _mm(a, b, out=out, split_tail="round_reduction", stream_k=True)
+
+    assert run() is out
+    _check(out, a, b)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    a.mul_(0.5)
+    b.mul_(0.5)
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    _check(out, a, b)
+    assert torch.isnan(storage[:8]).all() and torch.isnan(storage[-8:]).all()

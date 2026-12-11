@@ -5,6 +5,8 @@ C canonical row-major [M, N]. K must be a positive multiple of 256;
 M/N tails are supported. The two measured schedules use four waves,
 two TDM stages, and no clustering. Pointer metadata is initialized on
 the GPU so fresh outputs and updated operands work during graph replay.
+Measured shapes use Stream-K to complete an underfilled work round, with
+FP32 partials and a separate reduction kernel.
 """
 
 import torch
@@ -13,10 +15,24 @@ import triton.language as tl
 
 from ..._catalog import InvalidInput
 from ..grouped_gemm.gfx1250 import grouped_gemm_tdm_list_kernel
+from .gfx1250_streamk import launch_stream_k, stream_k_plan
 
 _SMALL_TILE_SHAPES = frozenset({
     (512, 6144, 6144),
     (512, 6144, 18432),
+    (512, 6144, 15360),
+    (3600, 128, 6144),
+})
+
+# Repeatable Stream-K wins measured on the 256-WGP device.
+_STREAM_K_SHAPES = frozenset({
+    (4112, 55296, 6144),
+    (4112, 6144, 24576),
+    (3600, 6144, 6144),
+    (3600, 6144, 18432),
+    (512, 6144, 6144),
+    (512, 6144, 18432),
+    (512, 36864, 6144),
     (512, 6144, 15360),
     (3600, 128, 6144),
 })
@@ -77,11 +93,11 @@ def _initialize_metadata(storage, a, b, c, M: tl.constexpr, N: tl.constexpr, K: 
 
 
 def _mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False, split_tail=False, tail_block_n=128,
-        tail_block_k=128, tail_num_stages=3):
+        tail_block_k=128, tail_num_stages=3, stream_k=False):
     """Run ``a @ b`` with the measured hybrid schedule; no input repacking.
 
     Only the heuristic space is supported. ``b_static`` is accepted without
-    changing synchronization: both launches always use the current stream.
+    changing synchronization: all launches use the current stream.
     """
     if space != "heuristic":
         raise InvalidInput(f"gfx1250 mm does not provide space={space!r}")
@@ -110,27 +126,36 @@ def _mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False, s
 
     block_m = 128 if (m, n, k) in _SMALL_TILE_SHAPES else 256
     processors = torch.cuda.get_device_properties(a.device).multi_processor_count
+    if stream_k == "heuristic":
+        stream_k = processors == 256 and (m, n, k) in _STREAM_K_SHAPES
     if split_tail == "round_reduction":
         split_tail = _tail_reduces_rounds(m, n, block_m, processors)
     tail_rows = m % block_m if split_tail and m > block_m and 0 < m % block_m <= 16 else 0
     main_rows = m - tail_rows
     tile_count = triton.cdiv(main_rows, block_m) * triton.cdiv(n, 256)
-    num_programs = min(256, processors, tile_count)
+    workers = min(256, processors)
+    full_tiles, stream_tiles, stream_workers = stream_k_plan(tile_count, k, workers) if stream_k else (tile_count, 0, 0)
+    num_programs = min(workers, full_tiles)
     if tile_count + num_programs >= 1 << 31:
         raise InvalidInput("gfx1250 mm tile count plus program count must fit in int32")
     with torch.cuda.device(a.device):
         if out is None:
             out = torch.empty((m, n), device=a.device, dtype=a.dtype)
-        storage = torch.empty(16, device=a.device, dtype=torch.int64)
-        ints = storage.view(torch.int32)
-        _initialize_metadata[(1, )](storage, a, b, out, main_rows, n, k, num_warps=4)
-        grouped_gemm_tdm_list_kernel[(num_programs, )](
-            storage[:1], storage[2:3], storage[4:5], ints[16:19], ints[20:23], tl.constexpr(1) if block_m == 256 else 1,
-            K=k, NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=256, BLOCK_K=128, GROUP_M=4, NUM_BUFFERS=2,
-            L2_PREFETCH_DISTANCE=0, C_STAGING_MODE=0 if block_m == 256 else 1, CROSS_TILE_PREFETCH=True,
-            XCD_REMAP_MODE=2, NUM_XCDS=8, XCD_CHUNK=2, CLUSTER_SIZE=1, CLUSTER_MULTICAST=False,
-            ALLOW_MN_TAILS=bool(main_rows % block_m or n % 256), TABLE_DTYPE=tl.bfloat16, num_warps=4, waves_per_eu=1,
-            enable_wmma_queuing=block_m == 256, ctas_per_cga=(1, 1, 1))
+        if full_tiles:
+            storage = torch.empty(16, device=a.device, dtype=torch.int64)
+            ints = storage.view(torch.int32)
+            _initialize_metadata[(1, )](storage, a, b, out, main_rows, n, k, num_warps=4)
+            grouped_gemm_tdm_list_kernel[(num_programs, )](
+                storage[:1], storage[2:3], storage[4:5], ints[16:19], ints[20:23],
+                tl.constexpr(1) if block_m == 256 else 1, K=k, NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=256,
+                BLOCK_K=128, GROUP_M=4, NUM_BUFFERS=2, L2_PREFETCH_DISTANCE=0,
+                C_STAGING_MODE=0 if block_m == 256 else 1, CROSS_TILE_PREFETCH=True, XCD_REMAP_MODE=2, NUM_XCDS=8,
+                XCD_CHUNK=2, CLUSTER_SIZE=1, CLUSTER_MULTICAST=False, ALLOW_MN_TAILS=bool(main_rows % block_m
+                                                                                          or n % 256),
+                TABLE_DTYPE=tl.bfloat16, TILE_LIMIT=full_tiles if stream_tiles else 0, num_warps=4, waves_per_eu=1,
+                enable_wmma_queuing=block_m == 256, ctas_per_cga=(1, 1, 1))
+        if stream_tiles:
+            launch_stream_k(a, b, out, main_rows, n, k, block_m, full_tiles, stream_tiles, stream_workers)
         if tail_rows:
             _small_tail_kernel[(triton.cdiv(n, tail_block_n), )](a[main_rows:], b, out[main_rows:], tail_rows, n, k,
                                                                  BLOCK_N=tail_block_n, BLOCK_K=tail_block_k,
@@ -139,5 +164,6 @@ def _mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False, s
 
 
 def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
-    """Run BF16 GEMM with a small tail when it removes a main-grid round."""
-    return _mm(a, b, out=out, space=space, invariance=invariance, b_static=b_static, split_tail="round_reduction")
+    """Run BF16 GEMM with measured Stream-K and small-row-tail selection."""
+    return _mm(a, b, out=out, space=space, invariance=invariance, b_static=b_static, split_tail="round_reduction",
+               stream_k="heuristic")

@@ -325,6 +325,7 @@ def grouped_gemm_tdm_impl(
     group_lds=None,
     ALLOW_MN_TAILS: tl.constexpr = False,
     TABLE_DTYPE: tl.constexpr = tl.float16,
+    TILE_LIMIT: tl.constexpr = 0,
 ):
     """Shared packed/list ragged-M scheduler and TDM compute pipeline.
 
@@ -333,8 +334,11 @@ def grouped_gemm_tdm_impl(
     holds [lda, ldb, ldc] rows. Otherwise inputs are packed tensors and
     group_offsets holds cumulative M offsets. Both paths load B as
     [BLOCK_N, BLOCK_K] and transpose locally before ``tl.dot``.
+    TILE_LIMIT selects an initial tile prefix per matrix for Stream-K completion.
+    Its default of zero executes every tile.
     """
     tl.static_assert(NUM_BUFFERS >= 2, "NUM_BUFFERS must be at least 2")
+    tl.static_assert(TILE_LIMIT >= 0, "TILE_LIMIT must be nonnegative")
     tl.static_assert(C_STAGING_MODE == 0 or C_STAGING_MODE == 1, "C_STAGING_MODE must be 0 or 1")
     tl.static_assert(not CROSS_TILE_PREFETCH or C_STAGING_MODE == 1 or (BLOCK_M == 256 and BLOCK_N == 256),
                      "alias-C cross-tile prefetch requires a 256x256 tile")
@@ -441,6 +445,8 @@ def grouped_gemm_tdm_impl(
 
         num_m_tiles = tl.cdiv(gm, BLOCK_M)
         num_tiles = num_m_tiles * num_n_tiles
+        if TILE_LIMIT > 0:
+            num_tiles = tl.minimum(num_tiles, TILE_LIMIT)
         group_base_m = m_start.to(tl.int64) * group_stride_am
         group_base_c = m_start.to(tl.int64) * group_stride_cm
         group_base_b = g.to(tl.int64) * stride_bg
@@ -909,6 +915,7 @@ def grouped_gemm_tdm_list_kernel(
     CLUSTER_MULTICAST: tl.constexpr = True,
     ALLOW_MN_TAILS: tl.constexpr = True,
     TABLE_DTYPE: tl.constexpr = tl.float16,
+    TILE_LIMIT: tl.constexpr = 0,
 ):
     """Ragged-M GEMM over independently allocated A/B/C matrices.
 
@@ -954,6 +961,7 @@ def grouped_gemm_tdm_list_kernel(
         group_lds=g_lds,
         ALLOW_MN_TAILS=ALLOW_MN_TAILS,
         TABLE_DTYPE=TABLE_DTYPE,
+        TILE_LIMIT=TILE_LIMIT,
     )
 
 
