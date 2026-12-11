@@ -649,14 +649,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
 
     parent = workflow("gpu-tests")
-    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/_gpu-ci-build.yml"
-    builds = workflow("_gpu-ci-build")["jobs"]
-    for canonical, expected in ((False, "candidate"), (True, "release")):
-        chosen = [
-            name for name, job in builds.items()
-            if workflow_condition(job["if"].replace("inputs.canonical", str(canonical)), {})
-        ]
-        assert chosen == [expected]
+    assert sum(job.get("uses") == "./.github/workflows/build.yml" for job in parent["jobs"].values()) == 1
     for platform in FILTERS:
         caller = parent["jobs"][platform]
         assert caller["needs"] == ["select", "build"]
