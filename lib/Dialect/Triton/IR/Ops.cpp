@@ -222,14 +222,17 @@ LogicalResult AtomicStoreOp::verify() {
   return verifyAtomicLoadStoreType(getOperation(), getPtr().getType());
 }
 
-// A used result with duplicates is broadcast back through pow2-only
-// shared-memory algebra.
+// A used result with warp or block duplicates is broadcast back through
+// pow2-only shared-memory algebra. Lane duplicates return by shuffle, as in
+// getAtomicResultShuffleMask.
 static std::optional<std::string>
 getAtomicMixedRadixUnsupportedReason(Operation *op,
                                      const LinearLayout &layout) {
+  auto masks = layout.getFreeVariableMasks();
+  auto *ctx = op->getContext();
   if (!op->getResult(0).use_empty() &&
-      llvm::any_of(layout.getFreeVariableMasks(),
-                   [](auto mask) { return mask.second != 0; }))
+      (masks.lookup(StringAttr::get(ctx, "warp")) ||
+       masks.lookup(StringAttr::get(ctx, "block"))))
     return "NPOT mixed-radix layout with broadcast elements is not yet "
            "supported on an atomic whose result is used";
   return std::nullopt;
