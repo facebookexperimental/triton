@@ -66,6 +66,7 @@ from ._stubs import (
     prev_power_of_2,
     triton_autotune,
 )
+from ..hstu_cross_attn.gfx950 import _tlx_gfx950_cross_attn_fwd_impl
 from .gfx950_bwd import tlx_gfx950_ragged_attention_bwd
 
 
@@ -1593,6 +1594,16 @@ def tlx_gfx950_ragged_attention_fwd(
         assert full_attn_size == 0
         if invalid_attn_mask_type != "none":
             assert max_attn_len == 0
+    # Plain causal SiLU attention is `hstu_cross_attn` with q and KV offsets equal and causal=True; that kernel is
+    # double-buffered with a three-VALU SiLU, masks only diagonal blocks and launches the longest causal tiles first.
+    if (invalid_attn_mask_type == "lower_triangular" and num_targets is None and not contextual_seq_len
+            and not max_attn_len and not full_attn_size and num_softmax_heads == 0
+            and (attn_scale is None or attn_scale.ndim == 0) and q.shape[2] == v.shape[2] and q.shape[2] in (64, 128)):
+        if attn_scale is None:
+            attn_scale = torch.full((), 1.0 / N, dtype=torch.float32, device=q.device)
+        out, _ = _tlx_gfx950_cross_attn_fwd_impl(N, alpha, q, k, v, seq_offsets, seq_offsets, N, attn_scale, 1,
+                                                 causal=True)
+        return out, torch.empty(1, dtype=torch.float32, device=v.device)
     Z = seq_offsets.numel() - 1
     AUTOTUNE_Z = prev_power_of_2(Z)
     L, H, DimQ = q.shape
