@@ -3,8 +3,15 @@
 ; RUN: triton-llvm-opt -scalarize-packed-i16-adds %s | llc -mtriple=nvptx64 -mcpu=sm_90 -mattr=+ptx80 | FileCheck %s --check-prefix=PTX
 
 ; Split i8/i16 vector add/sub with a constant operand, which NVPTX would
-; otherwise select as add.s16x2 with an immediate, and i8/i16 vector div/rem,
-; whose lowering for a constant divisor adds a v2i16 constant.
+; otherwise select as add.s16x2 with an immediate, saturating add/sub of a
+; constant (which lower to min/max plus such an add), truncs of an i32
+; add/sub of a constant (which SelectionDAG narrows to such an add), and
+; i8/i16 vector div/rem, whose lowering for a constant divisor adds a v2i16
+; constant.
+
+declare <2 x i16> @llvm.uadd.sat.v2i16(<2 x i16>, <2 x i16>)
+declare <2 x i16> @llvm.sadd.sat.v2i16(<2 x i16>, <2 x i16>)
+declare <2 x i8> @llvm.usub.sat.v2i8(<2 x i8>, <2 x i8>)
 
 ; PTX-LABEL: add_v2i8_splat(
 ; PTX-NOT:     add.s16x2
@@ -144,4 +151,90 @@ define <2 x i16> @udiv_v2i16(<2 x i16> %x, <2 x i16> %y) {
 ;
   %r = udiv <2 x i16> %x, %y
   ret <2 x i16> %r
+}
+
+; Saturating adds of a constant lower to min/max plus an add.s16x2 of that
+; constant, so split them too.
+; PTX-LABEL: uadd_sat_v2i16(
+; PTX-NOT:     add.s16x2
+define <2 x i16> @uadd_sat_v2i16(<2 x i16> %x) {
+; CHECK-LABEL: define <2 x i16> @uadd_sat_v2i16(
+; CHECK-SAME: <2 x i16> [[X:%.*]]) {
+; CHECK-NEXT:    [[TMP1:%.*]] = extractelement <2 x i16> [[X]], i64 0
+; CHECK-NEXT:    [[TMP2:%.*]] = call i16 @llvm.uadd.sat.i16(i16 [[TMP1]], i16 5)
+; CHECK-NEXT:    [[TMP3:%.*]] = insertelement <2 x i16> poison, i16 [[TMP2]], i64 0
+; CHECK-NEXT:    [[TMP4:%.*]] = extractelement <2 x i16> [[X]], i64 1
+; CHECK-NEXT:    [[TMP5:%.*]] = call i16 @llvm.uadd.sat.i16(i16 [[TMP4]], i16 5)
+; CHECK-NEXT:    [[TMP6:%.*]] = insertelement <2 x i16> [[TMP3]], i16 [[TMP5]], i64 1
+; CHECK-NEXT:    ret <2 x i16> [[TMP6]]
+;
+  %r = call <2 x i16> @llvm.uadd.sat.v2i16(<2 x i16> %x, <2 x i16> splat (i16 5))
+  ret <2 x i16> %r
+}
+
+; PTX-LABEL: sadd_sat_v2i16_hi_lane(
+; PTX-NOT:     add.s16x2
+define i16 @sadd_sat_v2i16_hi_lane(<2 x i16> %x) {
+; CHECK-LABEL: define i16 @sadd_sat_v2i16_hi_lane(
+; CHECK-SAME: <2 x i16> [[X:%.*]]) {
+; CHECK-NEXT:    [[TMP1:%.*]] = extractelement <2 x i16> [[X]], i64 1
+; CHECK-NEXT:    [[TMP2:%.*]] = call i16 @llvm.sadd.sat.i16(i16 [[TMP1]], i16 5)
+; CHECK-NEXT:    ret i16 [[TMP2]]
+;
+  %v = call <2 x i16> @llvm.sadd.sat.v2i16(<2 x i16> %x, <2 x i16> splat (i16 5))
+  %r = extractelement <2 x i16> %v, i32 1
+  ret i16 %r
+}
+
+; Saturating operations on two register operands stay vectorized.
+define <2 x i8> @usub_sat_v2i8_reg(<2 x i8> %x, <2 x i8> %y) {
+; CHECK-LABEL: define <2 x i8> @usub_sat_v2i8_reg(
+; CHECK-SAME: <2 x i8> [[X:%.*]], <2 x i8> [[Y:%.*]]) {
+; CHECK-NEXT:    [[R:%.*]] = call <2 x i8> @llvm.usub.sat.v2i8(<2 x i8> [[X]], <2 x i8> [[Y]])
+; CHECK-NEXT:    ret <2 x i8> [[R]]
+;
+  %r = call <2 x i8> @llvm.usub.sat.v2i8(<2 x i8> %x, <2 x i8> %y)
+  ret <2 x i8> %r
+}
+
+; SelectionDAG narrows a truncated i32 add of a constant to a v2i16 add of
+; that constant. Splitting the trunc leaves the wider add feeding scalar
+; extracts, which combine into scalar adds instead.
+; PTX-LABEL: trunc_add_v2i32(
+; PTX-NOT:     add.s16x2
+define <2 x i16> @trunc_add_v2i32(<2 x i16> %x) {
+; CHECK-LABEL: define <2 x i16> @trunc_add_v2i32(
+; CHECK-SAME: <2 x i16> [[X:%.*]]) {
+; CHECK-NEXT:    [[Z:%.*]] = zext <2 x i16> [[X]] to <2 x i32>
+; CHECK-NEXT:    [[A:%.*]] = add <2 x i32> [[Z]], splat (i32 7)
+; CHECK-NEXT:    [[TMP1:%.*]] = extractelement <2 x i32> [[A]], i64 0
+; CHECK-NEXT:    [[TMP2:%.*]] = trunc i32 [[TMP1]] to i16
+; CHECK-NEXT:    [[TMP3:%.*]] = insertelement <2 x i16> poison, i16 [[TMP2]], i64 0
+; CHECK-NEXT:    [[TMP4:%.*]] = extractelement <2 x i32> [[A]], i64 1
+; CHECK-NEXT:    [[TMP5:%.*]] = trunc i32 [[TMP4]] to i16
+; CHECK-NEXT:    [[TMP6:%.*]] = insertelement <2 x i16> [[TMP3]], i16 [[TMP5]], i64 1
+; CHECK-NEXT:    ret <2 x i16> [[TMP6]]
+;
+  %z = zext <2 x i16> %x to <2 x i32>
+  %a = add <2 x i32> %z, splat (i32 7)
+  %tr = trunc <2 x i32> %a to <2 x i16>
+  ret <2 x i16> %tr
+}
+
+; PTX-LABEL: trunc_add_v2i32_hi_lane(
+; PTX-NOT:     add.s16x2
+define i16 @trunc_add_v2i32_hi_lane(<2 x i16> %x) {
+; CHECK-LABEL: define i16 @trunc_add_v2i32_hi_lane(
+; CHECK-SAME: <2 x i16> [[X:%.*]]) {
+; CHECK-NEXT:    [[Z:%.*]] = zext <2 x i16> [[X]] to <2 x i32>
+; CHECK-NEXT:    [[A:%.*]] = add <2 x i32> [[Z]], splat (i32 7)
+; CHECK-NEXT:    [[TMP1:%.*]] = extractelement <2 x i32> [[A]], i64 1
+; CHECK-NEXT:    [[TMP2:%.*]] = trunc i32 [[TMP1]] to i16
+; CHECK-NEXT:    ret i16 [[TMP2]]
+;
+  %z = zext <2 x i16> %x to <2 x i32>
+  %a = add <2 x i32> %z, splat (i32 7)
+  %tr = trunc <2 x i32> %a to <2 x i16>
+  %r = extractelement <2 x i16> %tr, i32 1
+  ret i16 %r
 }
