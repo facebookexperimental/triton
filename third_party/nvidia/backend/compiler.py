@@ -284,6 +284,10 @@ class CUDAOptions:
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
     sched4reg: bool = False
+    # Skip the FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that
+    # read shared memory written through the generic proxy. The kernel is then responsible for those fences. The
+    # post-allocation ProxyFenceInsertion pass still runs.
+    disable_nv_fence_insertion: bool = False
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / "lib"
@@ -1099,7 +1103,8 @@ class CUDABackend(BaseBackend):
         # that any local loads eliminated by TMA lowering do not inflate them.
         if capability // 10 >= 9 and use_meta_ws:
             passes.ttgpuir.add_optimize_partition_warps(pm)
-        nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
+        if not opt.disable_nv_fence_insertion:
+            nvidia.passes.ttnvgpuir.add_fence_insertion(pm, capability)
         nvidia.passes.ttnvgpuir.add_lower_mma(pm)
         passes.common.add_sccp(pm)
         passes.common.add_cse(pm)
@@ -1319,9 +1324,12 @@ class CUDABackend(BaseBackend):
             llvm.link_extern_libs(llvm_mod, paths)
 
         llvm.optimize_module(
-            llvm_mod, llvm.OPTIMIZE_O3, flags=flags,
+            llvm_mod,
+            llvm.OPTIMIZE_O3,
+            flags=flags,
             disable_slp_vectorizer=disable_slp_vectorizer,
-            scalarize_packed_fops=True)
+            scalarize_packed_fops=True,
+        )
 
         # Get some metadata
         # warp-specialization mutates num_warps
