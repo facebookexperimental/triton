@@ -454,6 +454,7 @@ def grouped_gemm_kernel(
     HAS_K_TAIL: tl.constexpr,
     INPUT_CONTIGUITY: tl.constexpr = 8,
     WIDE_SCHEDULER: tl.constexpr = False,
+    OUTPUT_CONTIGUITY: tl.constexpr = 1,
     REBASE_INPUTS: tl.constexpr = True,
     WIDE_OUTPUT: tl.constexpr = True,
 ):
@@ -515,17 +516,22 @@ def grouped_gemm_kernel(
                                INPUT_CONTIGUITY * 2)
         b_ptr = tl.multiple_of(tlx.assume_uniform(tl.load(group_b_ptrs + g).to(tl.pointer_type(tl.float16))),
                                INPUT_CONTIGUITY * 2)
-        c_ptr = tlx.assume_uniform(tl.load(group_c_ptrs + g).to(tl.pointer_type(tl.float16)))
+        # C buffers are allocated by _make_grouped_gemm_args (torch allocations are >= 256 B aligned).
+        c_ptr = tl.multiple_of(tlx.assume_uniform(tl.load(group_c_ptrs + g).to(tl.pointer_type(tl.float16))), 16)
 
         # Load gemm sizes
         gm = tl.load(group_gemm_sizes + size_index)
         gn = tl.load(group_gemm_sizes + size_index + 1)
         gk = tl.load(group_gemm_sizes + size_index + 2)
+        # Host-proven divisibility: lets the C store mask keep its vector width
+        # (otherwise the store scalarizes to 2-byte accesses).
+        gn = tl.multiple_of(gn, OUTPUT_CONTIGUITY)
 
         # Load strides
         stride_am = tl.load(g_lds + size_index)  # A row stride
         stride_bn = tl.load(g_lds + size_index + 1)  # B N-stride
         stride_cm = tl.load(g_lds + size_index + 2)  # C row stride
+        stride_cm = tl.multiple_of(stride_cm, OUTPUT_CONTIGUITY)
 
         # How many tiles are necessary to compute this specific gemm
         num_m_tiles = gm // BLOCK_SIZE_M + (gm % BLOCK_SIZE_M != 0)
@@ -762,6 +768,7 @@ def _make_grouped_gemm_args(group_A, group_B, config=None):
             and _quadrant_input_span_fits(B.shape[1], B.shape[0], B.stride(1)) for A, B in zip(group_A, group_B))):
         cfg = _pick_config(shapes, device, allow_quadrant=False)
     cfg["INPUT_CONTIGUITY"] = input_contiguity
+    cfg["OUTPUT_CONTIGUITY"] = next(w for w in (8, 4, 2, 1) if all(N % w == 0 for _, N, _ in shapes))
     cfg["REBASE_INPUTS"] = any(
         ((A.shape[0] - 1) * A.stride(0) + A.shape[1]) *
         2 > _MAX_BUFFER_BYTES or ((B.shape[1] - 1) * B.stride(1) + B.shape[0]) * 2 > _MAX_BUFFER_BYTES
@@ -832,6 +839,7 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
                     WIDE_SCHEDULER=cfg.get("WIDE_SCHEDULER", False),
                     REBASE_INPUTS=cfg.get("REBASE_INPUTS", True),
                     WIDE_OUTPUT=cfg.get("WIDE_OUTPUT", True),
+                    OUTPUT_CONTIGUITY=cfg.get("OUTPUT_CONTIGUITY", 1),
                     num_warps=cfg["num_warps"],
                     num_stages=1,
                     matrix_instr_nonkdim=16,
