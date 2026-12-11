@@ -1,0 +1,1 @@
+../../.claude/rules/tlx-kernel-proxy-fences.md
