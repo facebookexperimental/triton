@@ -1353,6 +1353,9 @@ def matmul_kernel_tma_ws_blackwell(
                 tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
                 clc_phase_consumer ^= 1
 
+            if NUM_CTAS == 2:
+                _core._producer_tail(A_smem_empty_bars, smem_accum_cnt, NUM_SMEM_BUFFERS, NUM_MMA_GROUPS)
+
 
 #: Full autotune search space. Used by the perf caller (``space="full"``).
 CONFIGS = get_cuda_autotune_config
