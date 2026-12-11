@@ -2199,7 +2199,10 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 dtype=torch.int32,
                 device=a.device,
             ) if fused_split_reduce else out)
-            use_mfma_schedule = k == 1024 and (m, n) not in {
+            # 65536 x 1024 x 1024 natural: interleave each K step's copies with its MFMAs through sched group
+            # barriers instead of the mfma-schedule hint.
+            tall_k1024_sgb = sf_layout == "natural" and (m, n, k) == (65536, 1024, 1024)
+            use_mfma_schedule = k == 1024 and not tall_k1024_sgb and (m, n) not in {
                 (1024, 36864),
                 (1024, 64512),
                 (2048, 64512),
@@ -2250,13 +2253,14 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     (2048, 32768, 6144),
                     (2048, 6144, 22656),
                 }), sink_insts_to_avoid_spills=(m, n, k) == (2048, 1024, 24576),
-                enable_sched_group_barrier_scheduler=((k == 6144 and (m, n, k) != (2048, 24576, 6144)) or (m, n, k) in {
-                    (1024, 64512, 1024),
-                    (1024, 153600, 1024),
-                    (2048, 8192, 3072),
-                    (2048, 159744, 1024),
-                }), sched_group_barrier_mfma_per_dwordx4=2 if (m, n, k) == (2048, 159744, 1024) else 4,
-                schedule_hint="mfma-schedule" if use_mfma_schedule else "",
+                enable_sched_group_barrier_scheduler=(tall_k1024_sgb or (k == 6144 and (m, n, k) != (2048, 24576, 6144))
+                                                      or (m, n, k) in {
+                                                          (1024, 64512, 1024),
+                                                          (1024, 153600, 1024),
+                                                          (2048, 8192, 3072),
+                                                          (2048, 159744, 1024),
+                                                      }), sched_group_barrier_mfma_per_dwordx4=2 if
+                (m, n, k) == (2048, 159744, 1024) else 4, schedule_hint="mfma-schedule" if use_mfma_schedule else "",
                 regclass_priority_trumps_globalness=(m, n, k) in {
                     (1024, 153600, 1024),
                     (2048, 1024, 24576),
