@@ -10,24 +10,26 @@ using namespace mlir::triton::gpu;
 // Compute a histogram within a warp. This uses an algorithm by @apgoucher
 // that does the following:
 // Create a ballot for each bit of the bin index (there
-// are only log2(num_bins) of these) and then apply bitwise operations to get
-// the indicator functions for the bins owned by this particular thread, and
-// only popcount those.
+// are only ceil(log2(num_bins)) of these) and then apply bitwise
+// operations to get the indicator functions for the bins owned by this
+// particular thread, and only popcount those.
 static SmallVector<Value> computeWarpLevelHistogram(
     Location loc, RankedTensorType srcType, SmallVector<Value> &srcValues,
     SmallVector<Value> &maskValues, int numBins, int numThreadPerWarp,
     Value threadId, ConversionPatternRewriter &rewriter,
     const TargetInfoBase &targetInfo) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  assert(numBins % numThreadPerWarp == 0 &&
-         "numBins must be divisible by numThreadPerWarp");
   Value zero = b.i32_val(0);
-  int numBits = llvm::Log2_64(numBins);
+  // Bins are named by their index bits, so a non-power-of-two count
+  // takes the next power of two. The extra bins are owned by the high
+  // lanes.
+  int numBits = llvm::Log2_64_Ceil(numBins);
   int numBitsLaneId = llvm::Log2_64(numThreadPerWarp);
   unsigned numElementsPerThreads = getUniqueElemsPerThread(srcType);
-  // The histogram is distributed across threads, each thread owns `numBins /
-  // numThreadPerWarp` bins.
-  SmallVector<Value> warpLevelHistogram(numBins / numThreadPerWarp, zero);
+  // The histogram is distributed across threads, each thread owns
+  // `2^numBits / numThreadPerWarp` bins of the next power of two.
+  SmallVector<Value> warpLevelHistogram((1 << numBits) / numThreadPerWarp,
+                                        zero);
   for (int i = 0; i < numElementsPerThreads; ++i) {
     Value value = srcValues[i];
     SmallVector<Value> ballotBits;
@@ -49,14 +51,13 @@ static SmallVector<Value> computeWarpLevelHistogram(
       mask = b.and_(
           mask, b.xor_(ballotBits[i + numBits - numBitsLaneId], updateMask));
     }
-    // save a ballot bit to capture the input mask
-    Value inputMaskBit = fullMask;
-    if (maskValues.size() > 0) {
-      inputMaskBit = targetInfo.ballot(rewriter, loc, int_ty(numThreadPerWarp),
-                                       maskValues[i]);
-    }
-    // mask out the values for which input mask is invalid
-    mask = b.and_(mask, inputMaskBit);
+    // The ballots above only see the low numBits bits, so a value outside
+    // [0, numBins) would alias an in-range bin; drop it with the input mask.
+    Value valid = b.icmp_ult(value, b.i32_val(numBins));
+    if (maskValues.size() > 0)
+      valid = b.and_(valid, maskValues[i]);
+    mask = b.and_(mask, targetInfo.ballot(rewriter, loc,
+                                          int_ty(numThreadPerWarp), valid));
     // at this point, 'mask' tells you which elements are in a bin owned by this
     // thread.
     for (int k = 0; k < warpLevelHistogram.size(); k++) {
@@ -104,11 +105,17 @@ static SmallVector<Value> computeCrossWarpHistogram(
     b.store(b.i32_val(0), sharedMemPtr);
   }
   b.barrier(triton::gpu::AddrSpace::Local);
-  // Apply atomic add to update the histogram in shared memory.
+  // Apply atomic add to update the histogram in shared memory. Clamp
+  // non-power-of-two offsets past numBins onto the last bin; in-range
+  // values never land there, so those counts are zero.
   for (int i = 0; i < warpLevelHistogram.size(); ++i) {
     Value warpLevelHistogramValue = warpLevelHistogram[i];
     Value offset = b.add(b.mul(laneId, b.i32_val(warpLevelHistogram.size())),
                          b.i32_val(i));
+    if (!llvm::isPowerOf2_32(numBins)) {
+      Value live = b.icmp_ult(offset, b.i32_val(numBins));
+      offset = b.select(live, offset, b.i32_val(numBins - 1));
+    }
     Value sharedMemPtr =
         b.gep(baseSharedMemPtr.getType(), i32_ty, baseSharedMemPtr, offset);
     atomicAdd(sharedMemPtr, warpLevelHistogramValue, loc, rewriter);

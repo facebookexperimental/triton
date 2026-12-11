@@ -1227,3 +1227,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#histInput = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // Values outside [0, 64) must not be counted into the bin of their low bits.
+  // COMMON-LABEL: @histogram_out_of_range_masked
+  // COMMON: %[[NUM_BINS:.*]] = llvm.mlir.constant(64 : i32) : i32
+  // COMMON: %[[IN_RANGE:.*]] = llvm.icmp "ult" %{{.*}}, %[[NUM_BINS]] : i32
+  // COMMON: %[[VALID:.*]] = llvm.and %[[IN_RANGE]], %{{.*}} : i1
+  // COMMON: rocdl.ballot %[[VALID]] : i64
+  tt.func private @histogram_out_of_range_masked(%src: tensor<64xi32, #histInput>, %mask: tensor<64xi1, #histInput>) -> tensor<64xi32, #histInput> {
+    %hist = tt.histogram %src, %mask : tensor<64xi32, #histInput> -> tensor<64xi32, #histInput>
+    tt.return %hist : tensor<64xi32, #histInput>
+  }
+}
+
+// -----
+
+#histInput2 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // Unmasked: the in-range compare feeds the ballot directly.
+  // COMMON-LABEL: @histogram_out_of_range_unmasked
+  // COMMON: %[[NUM_BINS:.*]] = llvm.mlir.constant(64 : i32) : i32
+  // COMMON: %[[IN_RANGE:.*]] = llvm.icmp "ult" %{{.*}}, %[[NUM_BINS]] : i32
+  // COMMON: rocdl.ballot %[[IN_RANGE]] : i64
+  tt.func private @histogram_out_of_range_unmasked(%src: tensor<64xi32, #histInput2>) -> tensor<64xi32, #histInput2> {
+    %hist = tt.histogram %src : tensor<64xi32, #histInput2> -> tensor<64xi32, #histInput2>
+    tt.return %hist : tensor<64xi32, #histInput2>
+  }
+}
