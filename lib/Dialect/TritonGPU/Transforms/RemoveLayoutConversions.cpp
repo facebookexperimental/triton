@@ -235,7 +235,8 @@ private:
   DenseMap<Value, Attribute> originalEncodings;
   FuncOp funcOp;
   unsigned smemBudget;
-  // Whether the function has a TMEM accumulator (set by resolveConflicts).
+  // Whether the function has, or will get, a TMEM accumulator (set by
+  // resolveConflicts).
   bool tmemKernel = false;
   std::unique_ptr<ModuleAxisInfoAnalysis> storeAxisInfo;
 };
@@ -1750,6 +1751,40 @@ LogicalResult LayoutPropagation::resolveWarpPredicateIslands() {
   return failure(walkResult.wasInterrupted());
 }
 
+// Whether `funcOp` has a TMEM accumulator, or will get one: a tt.dot on a target
+// where AccelerateMatmul lowers dots to tcgen05 MMAs (compute capability 100 up
+// to, not including, 120).
+static bool isTmemAccumulatorKernel(Operation *funcOp) {
+  bool hasTmemLoad = false;
+  funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
+    hasTmemLoad = true;
+    return WalkResult::interrupt();
+  });
+  if (hasTmemLoad)
+    return true;
+  auto module = funcOp->getParentOfType<ModuleOp>();
+  auto target =
+      module ? module->getAttrOfType<StringAttr>(AttrTargetName) : StringAttr();
+  if (!target)
+    return false;
+  StringRef targetName = target.getValue();
+  int computeCapability = 0;
+  if (!targetName.consume_front("cuda:") ||
+      targetName.getAsInteger(10, computeCapability))
+    return false;
+  if (computeCapability < 100 || computeCapability >= 120)
+    return false;
+  bool hasDot = false;
+  funcOp->walk([&](Operation *op) {
+    if (isa<DotOp, DotScaledOp>(op)) {
+      hasDot = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return hasDot;
+}
+
 void LayoutPropagation::resolveConflicts() {
   for (auto [value, encoding] : forcedWarpPredicateEncodings) {
     (void)encoding;
@@ -1770,13 +1805,33 @@ void LayoutPropagation::resolveConflicts() {
   // broadcast row while its operand picks the accumulator's, which converts the
   // whole accumulator tile in the middle of the chain. Other kernels keep the
   // original cost model (estimateRelayoutLegacy).
-  tmemKernel = false;
-  funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
-    tmemKernel = true;
-    return WalkResult::interrupt();
-  });
+  //
+  // The first run of this pass comes before AccelerateMatmul, so a kernel whose
+  // dot will become a tcgen05 MMA has no tmem_load yet. The layouts chosen
+  // there persist, so such a kernel uses the epilogue cost model too.
+  tmemKernel = isTmemAccumulatorKernel(funcOp.getOperation());
+  // In those kernels, resolve conflicts in program order (a loop-carried value
+  // at its loop), so a value is decided after the operands that feed it. Other
+  // kernels keep the propagation order of the layout map.
+  SmallVector<std::pair<Value, LayoutInfo> *> ordered;
+  for (auto &it : layouts)
+    ordered.push_back(&it);
+  if (tmemKernel) {
+    llvm::DenseMap<Operation *, unsigned> opOrder;
+    funcOp->walk<WalkOrder::PreOrder>(
+        [&](Operation *op) { opOrder.try_emplace(op, opOrder.size()); });
+    auto orderKey = [&](Value v) -> unsigned {
+      if (Operation *def = v.getDefiningOp())
+        return opOrder.lookup(def);
+      return opOrder.lookup(cast<BlockArgument>(v).getOwner()->getParentOp());
+    };
+    llvm::stable_sort(ordered, [&](auto *a, auto *b) {
+      return orderKey(a->first) < orderKey(b->first);
+    });
+  }
   llvm::DenseMap<Value, Attribute> resolved;
-  for (auto &it : layouts) {
+  for (auto *itPtr : ordered) {
+    auto &it = *itPtr;
     Operation *op = it.first.getDefiningOp();
     LayoutInfo &info = it.second;
     auto originalType = cast<RankedTensorType>(it.first.getType());
