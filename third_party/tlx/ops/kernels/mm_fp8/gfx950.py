@@ -541,28 +541,23 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
         if XC:
             tlx.buffer_load_to_local(b_x_s[slot], bx_base + slot * 128, bx_off)
         tlx.async_load_commit_group()
-    a_base += 256
-    a_bot_base += 256
-    b_base += 256
-    b_right_base += 256
-    if XC:
-        bx_base += 256
-    if XR:
-        ax_base += 256
     # 2 slots x 4 operands = 8 groups; wait(6) completes slot 0's B-left and A-top.
     tlx.async_load_wait_group(6)
     b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), layout=dot_b, relaxed=True)
     a_top = tlx.local_load(a_top_s[0], layout=dot_a, relaxed=True)
 
-    # Each refill adds one group; wait(5) completes the next operand's group before its LDS read.
-    for _ in tl.range(0, K // 128 - 2, 2, num_stages=1):
+    # Each refill adds one group; wait(5) completes the next operand's group before its LDS read. Every K128 pair
+    # runs through the loop body: the last pair's refills re-copy the last K128 step (L2 hits nothing reads) instead
+    # of a separately scheduled drain, where LLVM moved the accumulators between AGPRs (~240 v_accvgpr_mov).
+    for k_next in tl.range(256, K + 256, 256, num_stages=1):
         for slot in tl.static_range(2):
+            k_copy = tl.minimum(k_next + slot * 128, K - 128)
             acc_tl = _dot_e4m3(a_top, b_left, acc_tl, "a")
             tlx.async_load_wait_group(5)
             a_bot = tlx.local_load(a_bot_s[slot], layout=dot_a, relaxed=True)
             if XR:
                 a_x = tlx.local_load(a_x_s[slot], layout=dot_a, relaxed=True)
-            tlx.buffer_load_to_local(b_left_s[slot], b_base + slot * 128, data_off)
+            tlx.buffer_load_to_local(b_left_s[slot], b_base + k_copy, data_off)
             tlx.async_load_commit_group()
             acc_bl = _dot_e4m3(a_bot, b_left, acc_bl, "a")
             if XR:
@@ -571,16 +566,16 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
             b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), layout=dot_b, relaxed=True)
             if XC:
                 b_x = tlx.local_load(tlx.local_trans(b_x_s[slot]), layout=dot_b, relaxed=True)
-            tlx.buffer_load_to_local(a_top_s[slot], a_base + slot * 128, data_off)
+            tlx.buffer_load_to_local(a_top_s[slot], a_base + k_copy, data_off)
             tlx.async_load_commit_group()
             acc_tr = _dot_e4m3(a_top, b_right, acc_tr, "a")
             if XC:
                 acc_tx = _dot_e4m3(a_top, b_x, acc_tx)
             tlx.async_load_wait_group(5)
             b_left = tlx.local_load(tlx.local_trans(b_left_s[1 - slot]), layout=dot_b, relaxed=True)
-            tlx.buffer_load_to_local(a_bot_s[slot], a_bot_base + slot * 128, data_off)
+            tlx.buffer_load_to_local(a_bot_s[slot], a_bot_base + k_copy, data_off)
             if XR:
-                tlx.buffer_load_to_local(a_x_s[slot], ax_base + slot * 128, ax_off)
+                tlx.buffer_load_to_local(a_x_s[slot], ax_base + k_copy, ax_off)
             tlx.async_load_commit_group()
             acc_br = _dot_e4m3(a_bot, b_right, acc_br, "a")
             if XC:
@@ -591,50 +586,12 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
                     acc_xx = _dot_e4m3(a_x, b_x, acc_xx)
             tlx.async_load_wait_group(5)
             a_top = tlx.local_load(a_top_s[1 - slot], layout=dot_a, relaxed=True)
-            tlx.buffer_load_to_local(b_right_s[slot], b_right_base + slot * 128, data_off)
+            tlx.buffer_load_to_local(b_right_s[slot], b_right_base + k_copy, data_off)
             if XC:
-                tlx.buffer_load_to_local(b_x_s[slot], bx_base + slot * 128, bx_off)
+                tlx.buffer_load_to_local(b_x_s[slot], bx_base + k_copy, bx_off)
             tlx.async_load_commit_group()
-            if slot == 1:
-                a_base += 256
-                a_bot_base += 256
-                b_base += 256
-                b_right_base += 256
-                if XC:
-                    bx_base += 256
-                if XR:
-                    ax_base += 256
-
-    # Without refills, wait(5), ..., wait(0) drains the remaining groups in issue order.
-    for slot in tl.static_range(2):
-        acc_tl = _dot_e4m3(a_top, b_left, acc_tl, "a")
-        tlx.async_load_wait_group(5 - 4 * slot)
-        a_bot = tlx.local_load(a_bot_s[slot], layout=dot_a, relaxed=True)
-        if XR:
-            a_x = tlx.local_load(a_x_s[slot], layout=dot_a, relaxed=True)
-        acc_bl = _dot_e4m3(a_bot, b_left, acc_bl, "a")
-        if XR:
-            acc_xl = _dot_e4m3(a_x, b_left, acc_xl)
-        tlx.async_load_wait_group(4 - 4 * slot)
-        b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), layout=dot_b, relaxed=True)
-        if XC:
-            b_x = tlx.local_load(tlx.local_trans(b_x_s[slot]), layout=dot_b, relaxed=True)
-        acc_tr = _dot_e4m3(a_top, b_right, acc_tr, "a")
-        if XC:
-            acc_tx = _dot_e4m3(a_top, b_x, acc_tx)
-        if slot == 0:
-            tlx.async_load_wait_group(3)
-            b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), layout=dot_b, relaxed=True)
-        acc_br = _dot_e4m3(a_bot, b_right, acc_br, "a")
-        if XC:
-            acc_bx = _dot_e4m3(a_bot, b_x, acc_bx)
-        if XR:
-            acc_xr = _dot_e4m3(a_x, b_right, acc_xr)
-            if XC:
-                acc_xx = _dot_e4m3(a_x, b_x, acc_xx)
-        if slot == 0:
-            tlx.async_load_wait_group(2)
-            a_top = tlx.local_load(a_top_s[1], layout=dot_a, relaxed=True)
+    # The re-copies must land before the epilogue's layout conversions reuse their LDS.
+    tlx.async_load_wait_group(0)
 
     cm = row0 + tl.arange(0, 128)
     cn = col0 + tl.arange(0, 128)
