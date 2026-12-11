@@ -679,6 +679,73 @@ class TestTLXTemplates(TestCase):
         code_str = "\n".join(code)
         self.assertIn("triton_tem", code_str)
 
+    @unittest.skipIf(
+        not is_gfx950(),
+        "Need AMD MI350X (gfx950) for the TLX persistent warp-pipe addmm template",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_tlx_addmm_persistent_warppipe_single_steady_iteration(self):
+        """A single-trip warp-pipe K loop keeps the persistent candidate compilable.
+
+        K=256 (from a production merge graph) yields configs whose steady-state K loop runs once
+        (e.g. BLOCK_K=64, NUM_BUFFERS=3). Canonicalization folds that loop into the persistent tile
+        loop; without owner preservation the warp-pipeline pass rejected the flattened stages with
+        "barrier or wait op cannot appear inside a warp_pipeline_stage region".
+        """
+        from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.ROCmAddMMPersistentWarpPipeTemplateConfigHeuristic
+        get_configs = heuristic._get_template_configs_impl
+        yielded = []
+
+        M, K, N = 2048, 256, 612
+
+        # Offer only single-steady-iteration configs so autotune cannot fall back to a
+        # candidate that compiles when the single-trip ones fail.
+        def _single_steady(instance, kernel_inputs, op_name):
+            for template_kwargs in get_configs(instance, kernel_inputs, op_name):
+                bk, nb = template_kwargs["BLOCK_K"], template_kwargs["NUM_BUFFERS"]
+                if (K + bk - 1) // bk - nb == 1:
+                    yielded.append(template_kwargs)
+                    yield template_kwargs
+
+        dtype = torch.bfloat16
+        a = torch.randn(M, K, device=GPU_TYPE, dtype=dtype)
+        w = torch.randn(N, K, device=GPU_TYPE, dtype=dtype)
+        bias = torch.randn(N, device=GPU_TYPE, dtype=dtype)
+
+        def addmm(bias, a, w):
+            return torch.addmm(bias, a, w.t())
+
+        def _only_persistent(templates, op_name="mm"):
+            from torch._inductor.kernel.mm import mm_template
+
+            uids = {getattr(t, "uid", None) for t in templates}
+            if op_name == "addmm" and mm_template.uid in uids:
+                if _tlx_mm.amd_addmm_persistent_warppipe_template.uid not in uids:
+                    templates.append(_tlx_mm.amd_addmm_persistent_warppipe_template)
+            return templates
+
+        with (
+                mock.patch.object(_tlx_mm, "append_tlx", _only_persistent),
+                mock.patch.object(heuristic, "_get_template_configs_impl", _single_steady),
+                config.patch({
+                    "triton.tlx_mode": "force",
+                    "force_disable_caches": True,
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "TRITON",
+                    "enable_caching_generated_triton_templates": False,
+                }),
+        ):
+            actual, code = run_and_get_code(torch.compile(addmm), bias, a, w)
+
+        expected = (a.float() @ w.t().float() + bias.float()).to(dtype)
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+        self.assertIn("triton_tem", "\n".join(code))
+        self.assertTrue(yielded, "heuristic offered no single-steady-iteration config")
+
+
 
 class TestWarpPipeSplitKCodegen(TestCase):
     """Deterministic codegen check for the AMD warp-pipe split-K template.
