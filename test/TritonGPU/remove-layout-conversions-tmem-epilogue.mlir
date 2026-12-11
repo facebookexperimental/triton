@@ -242,3 +242,57 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
     tt.return
   }
 }
+
+// -----
+
+// A persistent epilogue keeps a loop-carried sum of the accumulator in the
+// tmem_load layout and stores it under a mask that only holds on the last
+// iteration. The store is made in that layout: its pointer and mask are index
+// math and rematerialize, while converting the 64x128 f32 sum would go through
+// shared memory on every iteration. A store of a value that is not loop-carried
+// (the per-tile output) keeps its coalesced layout.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 64]], warp = [[16, 0], [32, 0]], block = []}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @loop_carried_sum_store
+  // CHECK: scf.for
+  // CHECK: %[[OUT:.*]] = ttg.convert_layout %{{.*}} : tensor<64x128xf32, #linear> -> tensor<64x128xf32, #blocked>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.store {{.*}} : tensor<64x128x!tt.ptr<f32>, #linear>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.store {{.*}}, %[[OUT]] : tensor<64x128x!tt.ptr<f32>, #blocked>
+  // CHECK: scf.yield
+  tt.func public @loop_carried_sum_store(%acc_mem: !ttg.memdesc<64x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %ws: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c128 = arith.constant dense<128> : tensor<64x1xi32, #blocked>
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x128xf32, #blocked>
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %c = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %re = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi32, #blocked>
+    %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x128xi32, #blocked>
+    %rm = arith.muli %re, %c128 : tensor<64x1xi32, #blocked>
+    %rb = tt.broadcast %rm : tensor<64x1xi32, #blocked> -> tensor<64x128xi32, #blocked>
+    %cb = tt.broadcast %ce : tensor<1x128xi32, #blocked> -> tensor<64x128xi32, #blocked>
+    %off = arith.addi %rb, %cb : tensor<64x128xi32, #blocked>
+    %wsb = tt.splat %ws : !tt.ptr<f32> -> tensor<64x128x!tt.ptr<f32>, #blocked>
+    %wsp = tt.addptr %wsb, %off : tensor<64x128x!tt.ptr<f32>, #blocked>, tensor<64x128xi32, #blocked>
+    %ob = tt.splat %out : !tt.ptr<f32> -> tensor<64x128x!tt.ptr<f32>, #blocked>
+    %op = tt.addptr %ob, %off : tensor<64x128x!tt.ptr<f32>, #blocked>, tensor<64x128xi32, #blocked>
+    %nm1 = arith.subi %n, %c1 : i32
+    %sum = scf.for %i = %c0 to %n step %c1 iter_args(%s = %zero) -> (tensor<64x128xf32, #blocked>) : i32 {
+      %acc = ttng.tmem_load %acc_mem : !ttg.memdesc<64x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<64x128xf32, #linear>
+      %acc_b = ttg.convert_layout %acc : tensor<64x128xf32, #linear> -> tensor<64x128xf32, #blocked>
+      %s2 = arith.addf %s, %acc_b : tensor<64x128xf32, #blocked>
+      %last = arith.cmpi eq, %i, %nm1 : i32
+      %lastm = tt.splat %last : i1 -> tensor<64x128xi1, #blocked>
+      tt.store %wsp, %s2, %lastm : tensor<64x128x!tt.ptr<f32>, #blocked>
+      tt.store %op, %acc_b : tensor<64x128x!tt.ptr<f32>, #blocked>
+      scf.yield %s2 : tensor<64x128xf32, #blocked>
+    }
+    tt.return
+  }
+}
