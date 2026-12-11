@@ -1127,6 +1127,13 @@ private:
       return false;
     if (isInnerTree(op) || !op.isCommutative())
       return why("inner_tree or non-commutative");
+    // Only where the warp reduction would otherwise be a shuffle butterfly:
+    // NVIDIA lowers integer and (on sm100) float min/max warp reductions to
+    // redux.sync, and AMD uses DPP, which groups the additions differently.
+    Operation *combiner = op.getSingleCombiner();
+    if (!targetInfo.isCuda() || !combiner ||
+        !isa<arith::AddFOp, arith::MulFOp>(combiner))
+      return why("not a CUDA float add/mul reduction");
     if (helper.getNumRegGroupsOnAxis() != 1)
       return why("several register groups on the axis");
     unsigned laneMask = getReduceLaneIdMask(helper);
@@ -1139,7 +1146,7 @@ private:
       return why("lane count/offset mismatch");
     unsigned axis = op.getAxis();
 
-    // Plan. Number the outputs by their sorted key (register order). Step s
+    // Plan. Number the outputs by their sorted (lexicographic) key. Step s
     // pairs output i with i | (1 << s), so the pairs of a step must differ by
     // one uniform offset off the axis. Scattering on the low index bits first
     // makes each surviving output reduce a contiguous run of inputs; emitted
@@ -1530,9 +1537,13 @@ private:
           *op.getResult()[0].getUsers().begin());
       auto resultTy = dyn_cast<RankedTensorType>(op.getResult()[0].getType());
       auto cvtTy = cvt ? dyn_cast<RankedTensorType>(cvt.getType()) : nullptr;
+      // The scratch holds only this CTA's outputs, so the convert must not
+      // move data between CTAs.
       if (cvt && resultTy && cvtTy &&
           isa<DistributedEncodingTrait>(cvtTy.getEncoding()) &&
-          cvtTy.getShape() == resultTy.getShape()) {
+          cvtTy.getShape() == resultTy.getShape() &&
+          mlir::isCvtDimSync(resultTy, cvtTy,
+                             rewriter.getStringAttr("block"))) {
         auto elemTy = getElementType(op, 0);
         auto cvtIndices = emitIndices(loc, rewriter, targetInfo,
                                       cvtTy.getEncoding(), cvtTy, true);
