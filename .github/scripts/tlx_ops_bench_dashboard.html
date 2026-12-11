@@ -72,10 +72,18 @@ button { cursor: pointer; }
 svg { display: block; width: 100%; overflow: visible; }
 svg text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 svg .direct { fill: var(--text-secondary); font-size: 12px; }
+.trend-annotation { cursor: pointer; }
+.trend-annotation rect { fill: var(--surface-1); stroke: var(--series-7); }
+.trend-annotation text { fill: var(--series-7); font-weight: 600; pointer-events: none; }
+.trend-annotation:hover rect, .trend-annotation:focus-visible rect { stroke-width: 2; }
+#trend-annotation-details p { margin: 4px 0; }
 .chart { position: relative; }
 /* The trend keeps a fixed width per night and scrolls sideways past that, with its y axis pinned over the left edge. */
 .chart .scroll { overflow-x: auto; overflow-y: hidden; }
 .chart .yaxis { position: absolute; left: 0; top: 0; pointer-events: none; }
+.trend-overview { margin: 8px 0 0; color: var(--text-secondary); font-size: 12px; }
+.trend-overview svg { display: block; cursor: ew-resize; touch-action: pan-y; }
+.trend-overview svg:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
 .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--ring);
   border-radius: 6px; padding: 8px 10px; box-shadow: 0 4px 16px rgba(0,0,0,0.12); font-size: 12px; display: none; min-width: 180px; z-index: 5; }
 .tip .h { color: var(--text-secondary); margin-bottom: 4px; }
@@ -134,6 +142,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 .chart svg :focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
 .ev-legend { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-secondary); margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--grid); }
 .ev-legend span { display: inline-flex; gap: 5px; align-items: center; }
+#annotation-legend[hidden] { display: none; }
 #ev-card { padding: 0; overflow: hidden; }
 #ev-card > h2, #ev-card > p { padding: 0 16px; } #ev-card > h2 { padding-top: 14px; } #ev-card > p { padding-bottom: 12px; }
 .ev-ch { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--grid); }
@@ -251,13 +260,16 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     <div class="inputs-slot"></div>
     <div class="legend" id="trend-legend"></div>
     <div class="chart" id="trend"><div class="tip"></div></div>
+    <div class="trend-overview" id="trend-overview" hidden></div>
     <div class="ev-legend" id="ev-legend">
       <span><i class="ev-g ev-bad">▼3</i> slower</span><span><i class="ev-g ev-good">▲2</i> faster</span>
       <span><i class="ev-g ev-bad ev-unc">▼3</i> unconfirmed · awaits next night</span>
       <span><i class="ev-g ev-env">◆</i> environment</span><span><i class="ev-g ev-suite">▦</i> suite changed</span>
-      <span><svg width="22" height="6" style="display:inline;width:22px"><line x1="0" x2="22" y1="3" y2="3" stroke="var(--text-secondary)" stroke-width="2" stroke-dasharray="5 4"/></svg> step across a suite change</span></div>
+      <span><svg width="22" height="6" style="display:inline;width:22px"><line x1="0" x2="22" y1="3" y2="3" stroke="var(--text-secondary)" stroke-width="2" stroke-dasharray="5 4"/></svg> step across a suite change</span>
+      <span id="annotation-legend" hidden><i class="ev-g ev-suite">PR</i> annotated change</span></div>
   </section>
 
+  <section class="card" id="trend-annotation-details" tabindex="-1" hidden></section>
   <section class="card" id="ev-card"></section>
 
   <section class="card">
@@ -356,7 +368,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       if (!date || last.date > date) date = last.date;
     }
     return {platforms, date, repo: (raw && raw.repo) || "facebookexperimental/triton", tag: (raw && raw.tag) || "tlx-ops-bench",
-            threshold: raw && raw.threshold};
+            threshold: raw && raw.threshold, annotations: raw?.annotations || []};
   }
   const DATA = decode(RAW);
   const BENCH = {
@@ -405,7 +417,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   const hasReference = (cases) => cases.some((c) => matches(c) && c.s !== "error" && c.x > 0);
   const sliceName = () => [state.dir !== "all" ? state.dir : "", state.dtype !== "all" ? state.dtype : "",
     ...(state.op === "all" ? [] : Object.entries(state.inputs).map(([k, v]) => `${k}=${v}`))].filter(Boolean).join(" · ");
-  const colorOf = (op) => `var(--series-${Math.max(0, speedupOps().indexOf(op)) + 1})`;
+  const colorOf = (op) => `var(--series-${Math.max(0, speedupOps().indexOf(op)) % 8 + 1})`;
 
   // ---- group by: the trend, the latest-night bars and the summary table split the slice by one key.
   const OTHER = "other", MAX_GROUPS = 8;
@@ -591,10 +603,21 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   }
 
   // ---- trend: one line per op, crosshair tooltip listing every series at the hovered night.
+  let trendOverviewObserver;
   function trend() {
+    trendOverviewObserver?.disconnect();
+    const overview = $("trend-overview");
+    overview.hidden = true;
+    overview.replaceChildren();
     const box = $("trend"), tip = box.querySelector(".tip");
     box.querySelectorAll(".scroll, .yaxis, .note").forEach((n) => n.remove());
     const H = plat().history.slice(-state.range);
+    const annotations = new Map();
+    H.forEach((night, i) => {
+      const rows = annotationsFor(night.date);
+      if (rows.length) annotations.set(i, rows);
+    });
+    $("annotation-legend").hidden = true;
     const single = state.op !== "all";
     const byTflops = single && !H.some((n) => hasReference(n.ops[state.op].cases));
     const metric = byTflops ? "tflops" : "speedup";
@@ -626,7 +649,9 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     }
     // Past ~20 nights the plot widens instead of squeezing, at the same scale as W0: each night gets at least 44
     // viewBox units, or more when its event badges need it, so neighbouring nights' badges never overlap.
-    const W0 = 1040, NIGHT_W = Math.max(44, evWidest(H) + 12), Hh = 260, m = {l: 48, r: 150, t: 12, b: 28};
+    $("annotation-legend").hidden = !annotations.size;
+    const W0 = 1040, NIGHT_W = Math.max(44, evWidest(H) + 12), Hh = 260;
+    const m = {l: 48, r: 150, t: annotations.size ? 34 : 12, b: 28};
     const W = Math.max(W0, m.l + m.r + NIGHT_W * (H.length - 1));
     const vals = shown.flatMap((o) => H.map((n) => val(n, o))).filter((v) => v);
     let lo = Math.min(...vals), hi = Math.max(...vals);
@@ -654,9 +679,10 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     const every = Math.ceil(H.length / Math.max(8, Math.floor((W - m.l - m.r) / 105)));
     H.forEach((n, i) => { if ((H.length - 1 - i) % every === 0)
       svg.append(el("text", {svg: 1, x: x(i), y: Hh - 8, "text-anchor": "middle"}, fmtDate(n.date))); });
-    const ends = [];
+    const ends = [], overviewSeries = [];
     for (const op of shown) {
       const pts = H.map((n, i) => [i, val(n, op)]).filter(([, v]) => v);
+      const color = colorOfGroup(op, groups);
       // A step into a night whose suite changed for this op compares different case sets: draw it dashed.
       const changed = (i) => state.group === "op" && !!(evNight(H[i].date) || {suite: {}}).suite[op];
       const runs = [];
@@ -667,8 +693,9 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       });
       for (const r of runs) if (r.pts.length > 1)
         svg.append(s("polyline", {points: r.pts.map(([i, v]) => `${x(i)},${y(v)}`).join(" "), fill: "none",
-                                  stroke: colorOfGroup(op, groups), "stroke-width": 2, "stroke-linejoin": "round",
+                                  stroke: color, "stroke-width": 2, "stroke-linejoin": "round",
                                   ...(r.dashed ? {"stroke-dasharray": "5 4", opacity: 0.8} : {})}));
+      overviewSeries.push({color, runs});
       const [li, lv] = pts[pts.length - 1];
       svg.append(s("circle", {cx: x(li), cy: y(lv), r: 4, fill: colorOfGroup(op, groups),
                               stroke: "var(--surface-1)", "stroke-width": 2}));
@@ -723,6 +750,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     hit.addEventListener("pointerleave", hide); hit.addEventListener("blur", hide);
     hit.addEventListener("click", () => evOpenNight(H[cur].date, false));
     svg.setAttribute("viewBox", `0 0 ${W} ${evLane(svg, H, x, W, Hh, m, hit)}`);
+    for (const [i, rows] of annotations) trendAnnotation(svg, x(i), H[i].date, rows, Hh, m);
     const scroll = el("div", {class: "scroll"});
     scroll.append(svg);
     box.prepend(scroll, yaxis);
@@ -733,6 +761,79 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     scroll.addEventListener("scroll", () => {
       state.trendScroll = scroll.scrollLeft + scroll.clientWidth >= scroll.scrollWidth - 2 ? null : scroll.scrollLeft;
     });
+    if (H.length > 1) trendOverview(overview, scroll, svg, H, annotations, overviewSeries, [lo, hi], W, m);
+  }
+
+  function trendOverview(box, scroll, main, nights, annotations, series, [lo, hi], width, margin) {
+    const left = 42, right = 998, top = 4, bottom = 44, last = nights.length - 1;
+    const x = (i) => left + i / last * (right - left);
+    const y = (v) => bottom - (v - lo) / (hi - lo) * (bottom - top);
+    const mini = s("svg", {viewBox: "0 0 1040 64", role: "slider", tabindex: 0, "aria-label": "Visible nights",
+                          "aria-valuemin": 1, "aria-valuemax": nights.length});
+    mini.append(s("rect", {x: left, y: top, width: right - left, height: bottom - top, rx: 3,
+                          fill: "var(--page)", stroke: "var(--grid)"}));
+    for (const {color, runs} of series) for (const {pts, dashed} of runs) {
+      if (pts.length < 2) continue;
+      mini.append(s("polyline", {points: pts.map(([i, v]) => `${x(i)},${y(v)}`).join(" "), fill: "none", stroke: color,
+                                "stroke-width": 1.5, ...(dashed ? {"stroke-dasharray": "4 3"} : {})}));
+    }
+    for (const [i, rows] of annotations) {
+      const line = s("line", {x1: x(i), x2: x(i), y1: top, y2: bottom, stroke: "var(--series-7)", "stroke-dasharray": "3 2"});
+      line.append(el("title", {svg: 1}, `${fmtDate(nights[i].date)}: ${rows.map((a) => a.title).join("; ")}`));
+      mini.append(line);
+    }
+    const window = s("rect", {y: top, height: bottom - top, rx: 3, fill: "var(--series-1)", "fill-opacity": 0.14,
+                              stroke: "var(--series-1)", "pointer-events": "none"});
+    mini.append(window, el("text", {svg: 1, x: left, y: 59}, fmtDate(nights[0].date)),
+                el("text", {svg: 1, x: right, y: 59, "text-anchor": "end"}, fmtDate(nights[last].date)));
+    box.append(el("span", {}, "Date overview · click or drag to move"), mini);
+    const clamp = (v) => Math.max(0, Math.min(1, v));
+    const geometry = () => {
+      const scale = main.getBoundingClientRect().width / width;
+      return {start: margin.l * scale, length: (width - margin.l - margin.r) * scale};
+    };
+    const visible = () => {
+      const {start, length} = geometry();
+      return [clamp(scroll.scrollLeft / length), clamp((scroll.scrollLeft + scroll.clientWidth - start) / length)];
+    };
+    const sync = () => {
+      box.hidden = scroll.scrollWidth <= scroll.clientWidth + 2;
+      if (box.hidden) return;
+      const [a, b] = visible();
+      window.setAttribute("x", x(a * last)); window.setAttribute("width", (b - a) * (right - left));
+      mini.setAttribute("aria-valuenow", Math.round((a + b) / 2 * last) + 1);
+      mini.setAttribute("aria-valuetext", `${fmtDate(nights[Math.ceil(a * last)].date)} to ${fmtDate(nights[Math.floor(b * last)].date)}`);
+    };
+    const point = (ev) => {
+      const bounds = mini.getBoundingClientRect();
+      return clamp(((ev.clientX - bounds.left) / bounds.width * 1040 - left) / (right - left));
+    };
+    let grab = 0, pointer = null;
+    mini.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || !ev.isPrimary) return;
+      pointer = ev.pointerId;
+      mini.setPointerCapture(pointer);
+      const p = point(ev), [a, b] = visible(), {start, length} = geometry();
+      grab = p < a || p > b ? (scroll.clientWidth - start) / 2 : p * length - scroll.scrollLeft;
+      scroll.scrollLeft = p * length - grab;
+    });
+    mini.addEventListener("pointermove", (ev) => {
+      if (pointer === ev.pointerId && ev.buttons & 1) scroll.scrollLeft = point(ev) * geometry().length - grab;
+    });
+    const release = (ev) => { if (ev.pointerId === pointer) pointer = null; };
+    mini.addEventListener("pointerup", release);
+    mini.addEventListener("pointercancel", release);
+    mini.addEventListener("keydown", (ev) => {
+      const stride = geometry().length / last;
+      const to = {ArrowLeft: scroll.scrollLeft - stride, ArrowRight: scroll.scrollLeft + stride,
+                  Home: 0, End: scroll.scrollWidth}[ev.key];
+      if (to === undefined) return;
+      scroll.scrollLeft = to; ev.preventDefault();
+    });
+    scroll.addEventListener("scroll", sync);
+    trendOverviewObserver = new ResizeObserver(sync);
+    trendOverviewObserver.observe(scroll);
+    sync();
   }
 
   // ---- latest night: per-op bars (all ops) or per-case dots sorted by speedup (one op).
@@ -1675,6 +1776,48 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
   const evText = (g) => g.kind === "bad" ? "▼" + g.n : g.kind === "good" ? "▲" + g.n : g.kind === "env" ? "◆" : "▦";
   const evChip = (g) => `<i class="ev-g ev-${g.kind}${g.unconfirmed ? " ev-unc" : ""}">${evText(g)}</i>`;
 
+  function annotationsFor(date) {
+    return (DATA.annotations || []).filter((a) => a.date === date && a.platform === state.platform
+      && (state.op === "all" || a.op === state.op) && (state.dir === "all" || state.dir === a.direction));
+  }
+
+  function trendAnnotation(svg, x, date, rows, height, margin) {
+    const label = rows.length === 1 ? `#${rows[0].pr}` : rows.length > 9 ? "9+" : `${rows.length} PRs`;
+    const title = `${fmtDate(date)}: ${rows.map((a) => a.title).join("; ")}`;
+    const cx = Math.max(x, margin.l + 21);
+    svg.append(s("line", {class: "trend-annotation-line", x1: x, x2: x, y1: 25, y2: height - margin.b,
+                          stroke: "var(--series-7)", "stroke-dasharray": "4 3", "pointer-events": "none"}));
+    const marker = s("g", {class: "trend-annotation", role: "button", tabindex: 0, "aria-label": title});
+    marker.append(el("title", {svg: 1}, title), s("rect", {x: cx - 20, y: 5, width: 40, height: 20, rx: 4}),
+                  el("text", {svg: 1, x: cx, y: 19, "text-anchor": "middle"}, label));
+    const open = () => {
+      evOpenNight(date, false);
+      const box = $("trend-annotation-details");
+      box.focus({preventScroll: true});
+      box.scrollIntoView({block: "nearest"});
+    };
+    marker.addEventListener("click", open);
+    marker.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+    svg.append(marker);
+  }
+
+  function annotationDetails() {
+    const box = $("trend-annotation-details");
+    const inRange = plat().history.slice(-state.range).some((night) => night.date === state.ev);
+    const rows = inRange ? annotationsFor(state.ev) : [];
+    box.hidden = !rows.length;
+    box.replaceChildren();
+    if (box.hidden) return;
+    box.append(el("h2", {}, `Annotated changes · ${fmtDate(state.ev)}`));
+    const link = (kind, n) => el("a", {href: `${REPO}/${kind}/${n}`}, `${kind === "pull" ? "PR" : "Issue"} #${n}`);
+    for (const a of rows) {
+      const sources = el("p", {}, `${a.op} ${a.direction} · `);
+      sources.append(link("pull", a.pr));
+      for (const n of a.issues) sources.append(" · ", link("issues", n));
+      box.append(el("h3", {}, a.title), el("p", {}, a.detail), sources);
+    }
+  }
+
   function evOpenNight(date, scroll) {
     state.ev = date;
     render();
@@ -1824,7 +1967,7 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
     if (state.tab === "trending") {
       $("trending-content").hidden = !state.platform;
       if (state.platform) {
-        controls(); banner(); inputs(); tiles(); trend(); evCard(); dist(); cases(); table(); versions(); howto();
+        controls(); banner(); inputs(); tiles(); trend(); annotationDetails(); evCard(); dist(); cases(); table(); versions(); howto();
       } else $("banner").textContent = "No nightly results published yet.";
     } else if (state.tab === "episodes") episodes();
     saveHash();
