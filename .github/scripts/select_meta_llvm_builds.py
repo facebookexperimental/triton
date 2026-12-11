@@ -10,7 +10,7 @@ def pending_builds(repo, candidates, raw_assets, platforms, validate_existing=Fa
     from meta_llvm_ready import ready_receipt
 
     assets = published_assets(raw_assets)
-    requests = []
+    requests = {}
     for candidate in candidates:
         kind, sha, tree, build = candidate['kind'], candidate['llvm_sha'], candidate['llvm_tree'], int(
             candidate['build_number'])
@@ -18,19 +18,25 @@ def pending_builds(repo, candidates, raw_assets, platforms, validate_existing=Fa
             raise ValueError(f'{kind}: expected a full immutable LLVM SHA')
         if (validate_existing or not bundle_complete(kind, sha, tree, assets, platforms, build)
                 or ready_receipt(repo, kind, sha, tree, build, assets, platforms) is None):
-            requests.append({key: candidate[key] for key in ('kind', 'llvm_sha', 'build_number')})
-    return requests
+            requests[kind, sha, build] = {key: candidate[key] for key in ('kind', 'llvm_sha', 'build_number')}
+    return list(requests.values())
+
+
+def branch_candidates(kind):
+    for target, branches in BRANCHES.items():
+        for sdk, branch in branches.items():
+            if kind != 'all' and sdk != kind:
+                continue
+            tip = github_json(f'repos/{FORK}/branches/{branch}')['commit']
+            yield {
+                'target': target, 'kind': sdk, 'llvm_sha': tip['sha'], 'llvm_tree': tip['commit']['tree']['sha'],
+                'build_number': str(BUILD_NUMBER)
+            }
 
 
 def main():
-
     event = os.environ.get('EVENT_NAME', 'workflow_dispatch')
-    kind = os.environ.get('KIND') or 'all'
-    kinds = BRANCHES if kind == 'all' else {kind: BRANCHES[kind]}
-    tips = {k: github_json(f'repos/{FORK}/branches/{branch}')['commit'] for k, branch in kinds.items()}
-    candidates = [{
-        'kind': k, 'llvm_sha': tip['sha'], 'llvm_tree': tip['commit']['tree']['sha'], 'build_number': str(BUILD_NUMBER)
-    } for k, tip in tips.items()]
+    candidates = list(branch_candidates(os.environ.get('KIND') or 'all'))
     platforms = required_platforms()
     repo = os.environ['GITHUB_REPOSITORY']
     _, raw = release_assets(repo, 'meta-llvm')

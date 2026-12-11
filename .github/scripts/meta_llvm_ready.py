@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from meta_llvm_assets import (BRANCHES, FORK, bundle_complete, github_json, published_assets, read_json_asset,
                               recover_starters, release_assets, required_platforms, source_record)
-from meta_llvm_bump import candidate_text, readiness_text
+from meta_llvm_bump import candidate_line, candidate_text, readiness_text
 
 REPOSITORY = 'facebookexperimental/triton'
 LABEL = 'llvm-bundle-ready'
@@ -100,7 +100,8 @@ def publish_receipt(repo, source, platforms, validated_dir, run, attempt, workfl
 def validated_candidate(repo, candidate, platforms):
     kind, sha, tree, build = candidate['kind'], candidate['llvm_sha'], candidate['llvm_tree'], int(
         candidate['build_number'])
-    tip = github_json(f'repos/{FORK}/branches/{BRANCHES[kind]}')['commit']
+    branch = BRANCHES[candidate['target']][kind]
+    tip = github_json(f'repos/{FORK}/branches/{branch}')['commit']
     if tip['sha'] != sha:
         return None
     if tip['commit']['tree']['sha'] != tree:
@@ -115,8 +116,8 @@ def validated_candidate(repo, candidate, platforms):
     return assets, receipt
 
 
-def issue_marker(kind, sha, build):
-    return f'<!-- llvm-bundle-ready beta/{kind}/{sha}/{build} -->'
+def issue_marker(kind, sha, build, target='main'):
+    return f'<!-- llvm-bundle-ready {candidate_line(target)}/{kind}/{sha}/{build} -->'
 
 
 def existing_issue(repo, marker):
@@ -127,9 +128,10 @@ def existing_issue(repo, marker):
                  if 'pull_request' not in issue and marker in (issue.get('body') or '')), None)
 
 
-def claim_issue_creation(repo, kind, sha, build, marker):
+def claim_issue_creation(repo, kind, sha, build, marker, target='main'):
     # INVARIANT: the caller holds the candidate handoff workflow lock.
-    name = ready_name(kind, sha, build).replace('.ready.json', '.issue-request.json')
+    suffix = '' if target == 'main' else f'-{candidate_line(target)}'
+    name = ready_name(kind, sha, build).replace('.ready.json', f'{suffix}.issue-request.json')
     intent = {'schema_version': 1, 'candidate': marker}
     _, raw = release_assets(repo, 'meta-llvm')
     assets = {asset['name']: asset for asset in raw}
@@ -159,7 +161,8 @@ def ensure_issue(repo, candidate, platforms, pr):
         return 'Candidate superseded before readiness notification'
     assets, _ = validated
     kind, sha, build = candidate['kind'], candidate['llvm_sha'], int(candidate['build_number'])
-    marker = issue_marker(kind, sha, build)
+    target = candidate['target']
+    marker = issue_marker(kind, sha, build, target)
     existing = existing_issue(repo, marker)
     if existing:
         return existing
@@ -169,16 +172,17 @@ def ensure_issue(repo, candidate, platforms, pr):
                 'name': LABEL, 'color': '5319e7', 'description': 'Validated LLVM bundle with a draft candidate PR'
             })
     prefix = 'llvm' if kind == 'core' else 'amd-llvm'
-    body = readiness_text(kind, sha, candidate['llvm_tree'], build, BRANCHES[kind],
+    body = readiness_text(kind, sha, candidate['llvm_tree'], build, BRANCHES[target][kind],
                           assets[f'{prefix}-{sha[:8]}-{build}.source.json']['browser_download_url'],
                           assets[ready_name(kind, sha, build)]['browser_download_url'], marker, pr,
-                          os.environ.get('RUN_URL', ''))
-    name, intent = claim_issue_creation(repo, kind, sha, build, marker)
+                          os.environ.get('RUN_URL', ''), target)
+    name, intent = claim_issue_creation(repo, kind, sha, build, marker, target)
     try:
         return github_json(
-            f'repos/{repo}/issues', method='POST',
-            payload={'title': f'[LLVM bundle ready] beta {kind} {sha} build {build}', 'body': body, 'labels':
-                     [LABEL]})['html_url']
+            f'repos/{repo}/issues', method='POST', payload={
+                'title': f'[LLVM bundle ready] {candidate_line(target)} {kind} {sha} build {build}', 'body': body,
+                'labels': [LABEL]
+            })['html_url']
     except subprocess.CalledProcessError as error:
         existing = existing_issue(repo, marker)
         if existing:
@@ -196,20 +200,19 @@ def read_manifest(repo, path, ref):
     return manifest
 
 
-def dispatch_consumer_tests(repo, kind, branch, pr):
+def dispatch_consumer_tests(repo, kind, branch, pr, target):
     # The AMD SDK only builds the AMD codegen library, so NVIDIA GPUs cannot observe it.
     platforms = {'platforms': 'mi350'} if kind == 'amd' else {}
-    workflows = {'gpu-tests.yml': platforms, 'tlx-ops-perf-smoke.yml': {'pr': str(pr), **platforms}}
+    workflows = {'gpu-tests.yml': platforms}
+    if target == 'main':
+        workflows['tlx-ops-perf-smoke.yml'] = {'pr': str(pr), **platforms}
     for workflow, inputs in workflows.items():
         github_json(f'repos/{repo}/actions/workflows/{workflow}/dispatches', method='POST',
                     payload={'ref': branch, 'inputs': inputs})
         print(f'Dispatched {workflow} on {branch}', flush=True)
 
 
-CANDIDATE = re.compile(r'<!-- llvm-candidate beta/(core|amd)/([0-9a-f]{40})/([0-9]+)/')
-
-
-def close_older_drafts(repo, kind, branch, replacement):
+def close_older_drafts(repo, kind, branch, replacement, target='main'):
     """Close the kind's other draft candidates and their readiness issues; a PR marked ready for review stays."""
     pages = github_json(f'repos/{repo}/pulls?state=open&per_page=100', paginate=True)
     pulls = [pull for page in pages for pull in page]
@@ -218,24 +221,26 @@ def close_older_drafts(repo, kind, branch, replacement):
         for issue in page
     ]
     note = {'body': f'Superseded by #{replacement}, which proposes a newer bundle.'}
+    scope = re.escape(candidate_line(target))
+    candidate_marker = re.compile(rf'<!-- llvm-candidate {scope}/(core|amd)/([0-9a-f]{{40}})/([0-9]+)/')
     for pull in pulls:
-        match = CANDIDATE.search(pull.get('body') or '')
-        if (not pull['draft'] or match is None or match.group(1) != kind or pull['head']['ref'] == branch
-                or not pull['head']['ref'].startswith('scratch/llvm-canary/')):
+        match = candidate_marker.search(pull.get('body') or '')
+        if (not pull['draft'] or pull['base']['ref'] != target or match is None or match.group(1) != kind
+                or pull['head']['ref'] == branch or not pull['head']['ref'].startswith('scratch/llvm-canary/')):
             continue
-        marker = issue_marker(*match.groups())
+        marker = issue_marker(*match.groups(), target)
         for item in [pull] + [issue for issue in issues if marker in (issue.get('body') or '')]:
             github_json(f"repos/{repo}/issues/{item['number']}/comments", method='POST', payload=note)
             github_json(f"repos/{repo}/issues/{item['number']}", method='PATCH', payload={'state': 'closed'})
         print(f"Closed superseded candidate #{pull['number']}", flush=True)
 
 
-def describe_candidate(repo, kind, old, receipt, assets, base):
+def describe_candidate(kind, old, receipt, assets, base, target):
     sha, build = receipt['source']['llvm_sha'], receipt['source']['build_number']
     # One compare call lists only the newest 250 commits, which still holds every Meta change after a base move.
     compare = github_json(f"repos/{FORK}/compare/{old['llvm_hash']}...{sha}")
-    return candidate_text(kind, BRANCHES[kind], old, receipt['source'],
-                          assets[ready_name(kind, sha, build)]['browser_download_url'], base, compare)
+    return candidate_text(kind, BRANCHES[target][kind], old, receipt['source'],
+                          assets[ready_name(kind, sha, build)]['browser_download_url'], base, compare, target)
 
 
 def candidate_manifest(repo, pin, receipt):
@@ -260,30 +265,30 @@ def write_candidate_commit(repo, path, manifest, base, parents, message):
                        payload={'message': message, 'tree': tree['sha'], 'parents': parents})['sha']
 
 
-def update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets):
+def update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets, target):
     head, branch = pull['head']['sha'], pull['head']['ref']
-    if (pull['user']['login'] != 'github-actions[bot]' or pull['base']['ref'] != 'main'
+    if (pull['user']['login'] != 'github-actions[bot]' or pull['base']['ref'] != target
             or (pull['head'].get('repo') or {}).get('full_name') != repo
             or [file['filename'] for file in compare['files']] != [path]
             or read_manifest(repo, path, head) != candidate_manifest(repo, candidate_base_pin, receipt)):
         return None
     merge_base = compare['merge_base_commit']['sha']
-    old_title, _, old_body = describe_candidate(repo, kind, candidate_base_pin, receipt, assets, merge_base)
+    old_title, _, old_body = describe_candidate(kind, candidate_base_pin, receipt, assets, merge_base, target)
     number = pull['number']
     latest = github_json(f'repos/{repo}/pulls/{number}')
-    if latest['state'] != 'open' or latest['base']['ref'] != 'main' or latest['head']['sha'] != head:
+    if latest['state'] != 'open' or latest['base']['ref'] != target or latest['head']['sha'] != head:
         return None
     manifest = candidate_manifest(repo, current_pin, receipt)
-    commit = write_candidate_commit(repo, path, manifest, base, [head, base], 'Refresh LLVM candidate on main')
+    commit = write_candidate_commit(repo, path, manifest, base, [head, base], f'Refresh LLVM candidate on {target}')
     github_json(f'repos/{repo}/git/refs/heads/{quote(branch, safe="/")}', method='PATCH',
                 payload={'sha': commit, 'force': False})
     if latest['title'] == old_title and latest['body'] == old_body:
-        title, _, body = describe_candidate(repo, kind, current_pin, receipt, assets, base)
+        title, _, body = describe_candidate(kind, current_pin, receipt, assets, base, target)
         github_json(f'repos/{repo}/pulls/{number}', method='PATCH', payload={'title': title, 'body': body})
     return commit
 
 
-def refresh_candidate(repo, kind, path, base, current_pin, pull, receipt, assets):
+def refresh_candidate(repo, kind, path, base, current_pin, pull, receipt, assets, target):
     url = pull['html_url']
     head = pull['head']['sha']
     try:
@@ -299,8 +304,9 @@ def refresh_candidate(repo, kind, path, base, current_pin, pull, receipt, assets
     after = (current_pin['llvm_hash'], current_pin['build_number'])
     if before == after:
         return
-    change = f'The LLVM pin on main changed from {before[0][:8]} build {before[1]} to {after[0][:8]} build {after[1]}.'
-    commit = update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets)
+    change = f'The LLVM pin on {target} changed from {before[0][:8]} build {before[1]} to {after[0][:8]} build {after[1]}.'
+    commit = update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets,
+                              target)
     if commit:
         print(f'Refreshed {url}. {change} Reusing the validated LLVM SDK.', flush=True)
         number = pull['number']
@@ -308,11 +314,9 @@ def refresh_candidate(repo, kind, path, base, current_pin, pull, receipt, assets
                 'without rebuilding the LLVM bundle. If this PR was already imported into Phabricator, re-import '
                 'the new head into the existing diff before landing.')
         github_json(f'repos/{repo}/issues/{number}/comments', method='POST', payload={'body': note})
-        dispatch_consumer_tests(repo, kind, pull['head']['ref'], number)
+        dispatch_consumer_tests(repo, kind, pull['head']['ref'], number, target)
         return
-    print(
-        f'::warning::{url}: {change} Refresh the existing candidate and rerun GPU tests and perf smoke before landing.',
-        flush=True)
+    print(f'::warning::{url}: {change} Refresh the existing candidate and rerun its checks before landing.', flush=True)
 
 
 def ensure_candidate_pr(repo, candidate, platforms):
@@ -324,33 +328,37 @@ def ensure_candidate_pr(repo, candidate, platforms):
     assets, receipt = validated
     kind, sha, build = candidate['kind'], candidate['llvm_sha'], int(candidate['build_number'])
     path = 'cmake/meta-amd-llvm-info.json' if kind == 'amd' else 'cmake/meta-llvm-info.json'
-    base = github_json(f'repos/{repo}/commits/main')['sha']
+    target = candidate['target']
+    base = github_json(f'repos/{repo}/commits/{quote(target, safe="")}')['sha']
     old = read_manifest(repo, path, base)
     if old['llvm_hash'] == sha and old['build_number'] >= build:
-        print('Main already selects this bundle', flush=True)
+        print(f'{target} already selects this bundle', flush=True)
         return None
     # Branches created before proposals were keyed this way also end in the base commit.
-    branch = f'scratch/llvm-canary/{kind}-{sha[:8]}-{build}'
+    prefix = '' if target == 'main' else f'{candidate_line(target)}/'
+    branch = f'scratch/llvm-canary/{prefix}{kind}-{sha[:8]}-{build}'
     pages = github_json(f'repos/{repo}/pulls?state=open&per_page=100', paginate=True)
     for pull in (pull for page in pages for pull in page):
-        if pull['head']['ref'] == branch or pull['head']['ref'].startswith(branch + '-'):
-            refresh_candidate(repo, kind, path, base, old, pull, receipt, assets)
+        if pull['base']['ref'] == target and (pull['head']['ref'] == branch
+                                              or pull['head']['ref'].startswith(branch + '-')):
+            refresh_candidate(repo, kind, path, base, old, pull, receipt, assets, target)
             return {'url': pull['html_url'], 'old': old['llvm_hash']}
-    pages = github_json(f'repos/{repo}/pulls?state=closed&head=facebookexperimental:{quote(branch, safe="")}',
-                        paginate=True)
+    pages = github_json(
+        f'repos/{repo}/pulls?state=closed&base={quote(target, safe="")}&head=facebookexperimental:{quote(branch, safe="")}',
+        paginate=True)
     if any(page for page in pages):
         print(f'The candidate PR for {branch} was closed; it will not be recreated', flush=True)
         return None
-    title, message, body = describe_candidate(repo, kind, old, receipt, assets, base)
+    title, message, body = describe_candidate(kind, old, receipt, assets, base, target)
     existing = github_json(f'repos/{repo}/git/ref/heads/{branch}', missing_ok=True)
     if existing is None:
         commit = write_candidate_commit(repo, path, candidate_manifest(repo, old, receipt), base, [base], message)
         github_json(f'repos/{repo}/git/refs', method='POST', payload={'ref': 'refs/heads/' + branch, 'sha': commit})
     pull = github_json(f'repos/{repo}/pulls', method='POST',
-                       payload={'title': title, 'body': body, 'head': branch, 'base': 'main', 'draft': True})
+                       payload={'title': title, 'body': body, 'head': branch, 'base': target, 'draft': True})
     print('Created ' + pull['html_url'], flush=True)
-    dispatch_consumer_tests(repo, kind, branch, pull['number'])
-    close_older_drafts(repo, kind, branch, pull['number'])
+    dispatch_consumer_tests(repo, kind, branch, pull['number'], target)
+    close_older_drafts(repo, kind, branch, pull['number'], target)
     return {'url': pull['html_url'], 'old': old['llvm_hash']}
 
 
@@ -377,8 +385,8 @@ def main():
                 raise
             except Exception as error:
                 detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
-                print(f"{candidate['kind']} candidate PR failed: {detail}", flush=True)
-                failures.append(candidate['kind'])
+                print(f"{candidate['target']} {candidate['kind']} candidate PR failed: {detail}", flush=True)
+                failures.append(f"{candidate['target']} {candidate['kind']}")
                 pr = {'url': None}
             if pr is not None:
                 print(ensure_issue(repo, candidate, platforms, pr), flush=True)
@@ -386,8 +394,8 @@ def main():
             print(error, flush=True)
         except Exception as error:
             detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
-            print(f"{candidate['kind']} handoff failed: {detail}", flush=True)
-            failures.append(candidate['kind'])
+            print(f"{candidate['target']} {candidate['kind']} handoff failed: {detail}", flush=True)
+            failures.append(f"{candidate['target']} {candidate['kind']}")
     if failures:
         raise RuntimeError('Readiness handoff failed for ' + ', '.join(failures))
 
