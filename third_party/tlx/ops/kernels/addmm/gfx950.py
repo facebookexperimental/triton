@@ -127,6 +127,31 @@ _SHALLOW_K128_MATRIX_PLAN = dict(
     matrix_bias_prefetch_rows=4,
     prefetch_bias=False,
 )
+# fp16 3072x5888 (K 1536/2304) with a row-major matrix bias: a 160x256 four-wave
+# wave grid that reads the bias rows ahead in the wide epilogue.
+_MATRIX_BIAS_N5888_PLAN = _mm._wg_regular_wave_grid_plan(
+    5,
+    8,
+    2,
+    2,
+    64,
+    local_stages=2,
+    pgr2_operands=True,
+    direct_to_lds=True,
+    row_wise_epilogue=True,
+    wide_epilogue=True,
+    num_xcds=2,
+    workgroup_mapping=16,
+    dot_mode="transient",
+    reverse_local_assignment=True,
+    sink_insts_to_avoid_spills=True,
+    disable_unclustered_high_rp_reschedule=True,
+)
+_MATRIX_BIAS_N5888_PLAN.update(
+    prefetch_matrix_bias=True,
+    matrix_bias_prefetch_rows=4,
+    output_precision_bias=True,
+)
 _SHALLOW_K80_FRAGMENTED_PLAN = _mm._wg_register_fragmented_m_plan(
     (16, 64),
     256,
@@ -732,6 +757,9 @@ def _launch(a, b, bias, out):
             ("inter_wave", {"TILE": (256, 256), "SPLIT_K": 1, "STORE_CACHE": ".cs", "OUTPUT_PRECISION_BIAS": True}),
             bias=bias,
         )
+    if (a.dtype == torch.float16 and shape in ((3_072, 5_888, 1_536), (3_072, 5_888, 2_304))
+            and bias.stride() == (5_888, 1)):
+        return _mm._launch_dispatch(a, b, out, ("wave_grid", _MATRIX_BIAS_N5888_PLAN), bias=bias)
     if a.dtype == torch.float16 and shape in (
         (3_072, 5_888, 1_536),
         (3_072, 5_888, 2_304),
