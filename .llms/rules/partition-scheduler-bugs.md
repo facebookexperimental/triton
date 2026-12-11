@@ -396,6 +396,13 @@
 - **Lit test**: `ws_code_partition_epilogue_subtile_dp_tma_store_order.mlir` is the real pre-WS IR of the column-sum dp2 st2 config run through `--nvgpu-warp-specialization`. It checks for no error, both intra-iteration reuse remarks, and 4 TMA copies. Before the fix it failed.
 - **Note**: which BLOCK_M values DP=2 splits on Blackwell: 128 is skipped by the TMEM `blockM=128` bail (compiles as dp1), 256 splits M into 128-row halves, and 64 fails data partitioning at BLOCK_N=128 (the tile is too small to split) and is N-split at BLOCK_N=256, where `EPILOGUE_SUBTILE=2` still fails in data partitioning.
 
+### 53. CLC persistent GEMM with a single K tile fails warp specialization (2026-11-06, fixed)
+- **Symptom**: `handleOperandD: MMA operation is not inside a scf.for loop` for a CLC (or atomic-counter) persistent autoWS GEMM with `K == BLOCK_K`. Static persistent is fine.
+- **Root cause**: the one-trip K loop folds away, so the MMA sits directly in the warp-specialized `scf.while` tile loop. `handleOperandD` required an `scf.for`; the TMEM planner only allocated TMEM inside innermost `scf.for` loops (no `buffer.id` -> `doCodePartition` assert); `getLastOpInBlock` asserted an `scf.for` parent. `OptimizeAccumulatorInit` also skipped MMAs outside an `scf.for`, so the zero init stayed a per-tile `tmem_store`.
+- **Fix**: accept the warp-specialized `scf.while` (after region) in `handleOperandD` and as an innermost TMEM-planner loop (only when it holds the MMA directly and has no nested loop); `getLastOpInBlock` uses the ops' block; fold a constant-zero accumulator into `use_acc = false` outside loops too.
+- **Follow-up**: the accumulator stays `buffer.copy = 1` under the while (bug #37's multi-buffering is `scf.for`-only), which serializes MMA and epilogue across tiles; revisit together with cross-tile pipelining of the while.
+- **Tests**: `ws_clc_single_k_tile.mlir`, `accumulator-init.mlir` `@zero_init_in_while`.
+
 ## Debugging Workflow
 - `t.dump` captures IR after each WarpSpec pass (doTaskIdPropagate → doBufferAllocation → doMemoryPlanner → doCodePartition → ...)
 - IR after PartitionSchedulingMeta uses `ttg.partition = array<i32: N>` attributes (not `async_task_id`)
