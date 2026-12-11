@@ -23,7 +23,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @mixed_radix_run_split(%p: !tt.ptr<f16>) {
     %a = tt.splat %p : !tt.ptr<f16> -> tensor<128x96x!tt.ptr<f16>, #p>
     %d = ttg.local_alloc : () -> !ttg.memdesc<128x96xf16, #s4, #smem, mutable>
-    // CHECK-COUNT-24: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x8, 0x8;
+    // CHECK-COUNT-24: nvvm.cp.async.shared.global {{.*}}, 8, cache = ca
     // CHECK-NOT: cp.async.c
     %t = ttg.async_copy_global_to_local %a, %d {contiguity = 8 : i32} : tensor<128x96x!tt.ptr<f16>, #p> -> <128x96xf16, #s4, #smem, mutable>
     tt.return
@@ -43,7 +43,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %a = tt.splat %p : !tt.ptr<f16> -> tensor<96x128x!tt.ptr<f16>, #k>
     %d = ttg.local_alloc : () -> !ttg.memdesc<96x128xf16, #n, #smem, mutable>
     // CHECK: llvm.mlir.constant(6144 : i32)
-    // CHECK-COUNT-12: cp.async.cg.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x10, 0x10;
+    // CHECK-COUNT-12: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
     // CHECK-NOT: cp.async.c
     %t = ttg.async_copy_global_to_local %a, %d {contiguity = 8 : i32} : tensor<96x128x!tt.ptr<f16>, #k> -> <96x128xf16, #n, #smem, mutable>
     tt.return
@@ -60,7 +60,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @pow2_control(%p: !tt.ptr<f16>) {
     %a = tt.splat %p : !tt.ptr<f16> -> tensor<128x128x!tt.ptr<f16>, #b>
     %d = ttg.local_alloc : () -> !ttg.memdesc<128x128xf16, #s8, #smem, mutable>
-    // CHECK-COUNT-16: cp.async.cg.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x10, 0x10;
+    // CHECK-COUNT-16: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
     // CHECK-NOT: cp.async.c
     %t = ttg.async_copy_global_to_local %a, %d {contiguity = 8 : i32} : tensor<128x128x!tt.ptr<f16>, #b> -> <128x128xf16, #s8, #smem, mutable>
     tt.return
@@ -105,7 +105,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @async_copy_64x96
-  // CHECK-COUNT-6: cp.async.cg.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x10, 0x10;
+  // CHECK-COUNT-6: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
   // CHECK-NOT: cp.async.c
   tt.func @async_copy_64x96(%pb: !tt.ptr<f16>) {
     %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x96x!tt.ptr<f16>, #linear>

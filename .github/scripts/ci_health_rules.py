@@ -15,8 +15,8 @@ page_data() builds the data.json the page renders, one section per tab:
   ops      GPU hours, job durations and setup failures.
   usage    GPU hours per day by activity (L1, L2, TritonBench, other tests, setup) and trigger.
 The runner occupancy (busy, idle and waiting per 15 minutes) is shared by every branch, so it sits beside them.
-  bump     is the branch's Meta LLVM pin current, what a newer fork release
-           would add, the open bump issues, and the pin's recent changes.
+  bump     is each Meta LLVM pin at its fork branch tip, what the tip changes,
+           its candidate PR and readiness issue, and the pin's recent changes.
 No I/O.
 """
 import collections
@@ -664,23 +664,25 @@ def _attempt_order(run):
 
 
 def nightly_view(runs, asof, bench):
-    nights = sorted(
-        (r for r in runs
-         if r.get("wf") == "nightly-fbtriton.yml" and r.get("status") == "completed" and r["created_at"] <= asof),
-        key=lambda r: r["created_at"])
+    nights = sorted((r for r in runs if r.get("wf") == "nightly-fbtriton.yml" and r.get("event") != "workflow_run"
+                     and r.get("status") == "completed" and r["created_at"] <= asof), key=lambda r: r["created_at"])
     week_ago = iso(t(asof) - dt.timedelta(days=7))
 
     def job_result(run, name):
         for j in run.get("jobs") or []:
-            if j["name"] == name or j["name"].startswith(name + " / "):
+            job = j["name"].removeprefix("main / ")
+            if job == name or job.startswith(name + " / "):
                 return j["conclusion"]
         return None
 
     release = None
     if nights:
         n = nights[-1]
+        main_jobs = [j["conclusion"] for j in n.get("jobs") or [] if j["name"].startswith("main / ")]
+        conclusion = (next((s for s in ("failure", "cancelled", "timed_out")
+                            if s in main_jobs), "success") if main_jobs else n["conclusion"])
         release = {
-            "conclusion": n["conclusion"], "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
+            "conclusion": conclusion, "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
             n["created_at"], "url": n.get("url"), "published_7":
             sum(job_result(r, "publish") == "success" for r in nights if r["created_at"] >= week_ago), "nights_7":
             sum(r["created_at"] >= week_ago for r in nights)
@@ -1192,11 +1194,12 @@ def occupancy_view(runs, asof):
 
 
 def bump_view(line):
-    """The Meta LLVM tab of one tracked branch, from its bump.json entry (None before the first snapshot).
-    status: current (pins the newest fork release), new (a newer release is not pinned yet) or unknown."""
-    if not line or not line.get("newest") or not line.get("pinned"):
-        return {"status": "unknown", **(line or {})}
-    return {"status": "current" if line["pinned"]["tag"] == line["newest"]["tag"] else "new", **line}
+    """The LLVM tab of one tracked branch, from its bump.json entry. status: current (every pin is at its fork branch
+    tip), new (a pin is behind its tip) or unknown (no snapshot yet)."""
+    pins = (line or {}).get("pins")
+    if not pins or not all(p["pinned"] for p in pins):
+        return {"status": "unknown", "pins": pins or []}
+    return {"status": "new" if any(p["change"] for p in pins) else "current", "pins": pins}
 
 
 def page_data(runs, asof, bench, bump=None):

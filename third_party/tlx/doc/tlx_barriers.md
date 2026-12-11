@@ -306,6 +306,14 @@ while !done:
   *tlx.alloc_barrier* can be set to achieve the desired phase change
   behavior.
 
+  By default (NVIDIA) the arrive is task-collective: one thread of the
+  calling task arrives, and the compiler orders every earlier shared- and
+  tensor-memory access of the task's threads before it, inserting a
+  task-wide barrier and `tcgen05.wait` where needed. A task that reads a
+  TMEM or SMEM buffer and then releases it with *barrier_arrive* needs no
+  barrier of its own. Global-memory writes are not ordered for other CTAs;
+  use a GPU-scope fence or release atomic for those.
+
   With *per_warp=True* (NVIDIA), each warp of the arriving task
   synchronizes its own lanes and one of its lanes arrives with
   *arrive_count*, instead of the whole task synchronizing before one
@@ -349,6 +357,51 @@ while !done:
   | tlx.barrier_wait | ttng::WaitBarrierOp | [<u>mbarrier.try_wait</u>](http://mbarrier.try_wait) |
   | tlx.barrier_arrive | ttng::ArriveBarrierOp | [<u>mbarrier.arrive</u>](http://mbarrier.arrive) |
 
+### Proxy Fences Across Async Tasks (NVIDIA SM90+)
+
+Shared memory is accessed through two proxies:
+- **Generic proxy:** `tlx.local_load` and `tlx.local_store`.
+- **Async proxy:** TMA and bulk copies (`tlx.async_descriptor_load`, `tlx.async_load(..., bulk=True)`), TMA stores and reductions, and `tlx.async_dot` operands.
+
+When a generic access is followed by an async access to the same bytes, a `tlx.fence("async_shared")` has to order them. An mbarrier arrive/wait pair is not enough: it orders memory only within the generic proxy.
+
+**Do I add the fence?** By default, no: the compiler adds every fence in the table below. Two launch options turn its passes off. `disable_all_nv_fence_insertion=True` skips both passes, and the kernel must write every fence itself. `disable_nv_fence_insertion=True` is deprecated and kept for kernels that already set it: it skips only `FenceInsertion`, while the post-allocation `ProxyFenceInsertion` still fences handoffs within one task, so the kernel must fence the handoffs between tasks.
+
+| Handoff on the same shared-memory bytes | Default | `disable_nv_fence_insertion=True` (deprecated) | `disable_all_nv_fence_insertion=True` |
+|----|----|----|----|
+| `local_store`, then an `async_dot`, TMA store or reduce reads it, in the same task | No | No | **Yes** |
+| `local_store`, then an `async_dot`, TMA store or reduce reads it, in another task | No | **Yes** | **Yes** |
+| `local_load` or `local_store`, then a TMA or bulk copy writes it, in the same task | No | No | **Yes** |
+| `local_load` or `local_store`, then a TMA or bulk copy writes it, in another task | No | **Yes** | **Yes** |
+| A TMA or bulk copy, MMA or TMA store, then `local_load` or `local_store` after waiting for its completion (mbarrier, MMA commit, `async_descriptor_store_wait`) | No | No | No |
+
+The third row is the usual warp-specialized consumer pattern: a compute task `local_load`s a slot that a producer filled with TMA, arrives on the slot's empty barrier, and the producer waits and refills the slot. The compiler puts that fence in the producer, right before the copy.
+
+The compiler skips a fence the kernel already wrote, in either of the places below. In default mode, a hand-written fence is only worth it to move it somewhere cheaper. Either side of the barrier handoff works:
+
+```python
+# In the task that read the slot, before releasing it:
+x = tlx.local_load(buf[slot])
+tlx.fence("async_shared")
+tlx.barrier_arrive(empty[slot])
+
+# Or in the task that refills it, after the wait and before the copy:
+tlx.barrier_wait(empty[slot], phase ^ 1)
+tlx.fence("async_shared")
+tlx.barrier_expect_bytes(full[slot], nbytes)
+tlx.async_descriptor_load(desc, buf[slot], offsets, full[slot])
+```
+
+The fence stalls the issuing warp until its own outstanding memory operations finish, so it belongs in whichever task is off the critical path. Usually that is the producer. In the sm100 flash-attention backward (B4 H48 S8192 D128), the fence cost 2% in the compute warps, where it ran every inner iteration. In the load task it cost nothing measurable.
+
+**When the compiler cannot help.** It finds the buffer by following the copy's destination back to its `local_alloc`, through `local_view`, `subslice`, `local_reinterpret` and `storage_alias_spec` views, `async_tasks` captures and loop-carried buffers that stay in one allocation. If the destination comes out of an `if`, a loop carries different allocations, or the destination is a view of another CTA's buffer, it adds no fence, and you must.
+
+**Multicast refills.** A multicast TMA load also writes the other CTAs' copies of the slot. A fence in the issuing CTA then has to be `fence.proxy.async.shared::cluster`, because a `shared::cta` fence there does not cover the other CTAs' shared memory, and that is what the compiler inserts. A reader's own `tlx.fence("async_shared")` before its release arrive is enough, though: it orders that CTA's accesses to its own shared memory, so the compiler adds nothing. That is also the cheaper choice for a hand-written fence, since a cluster-scope fence costs far more.
+
+**When to use the options.** Only when a compiler-added fence costs time and you can place it more cheaply by hand. A common example: `FenceInsertion` puts its fence right before an MMA, in the single MMA-issuing warp, every iteration; `disable_all_nv_fence_insertion=True` removes it, and you then place the within-task fences too. New kernels should not use the deprecated `disable_nv_fence_insertion`. Each option makes you responsible for every row marked **Yes** in its column. The fences the compiler adds around cluster launch control (CLC) are not affected by either option.
+
+**Checking a kernel.** A missing fence usually still passes tests and compute-sanitizer, and shows up as occasional wrong results, more often with shallow rings such as 2 slots. Dump the PTX (`TRITON_KERNEL_DUMP=1`) and confirm a `fence.proxy.async` sits between each generic access and the async access that follows it.
+
 ### Cluster-Scoped Initialization (NVIDIA SM90+)
 
 Use `tlx.alloc_barriers(num_barriers, arrive_count=1, scope="cluster")` when a
@@ -379,6 +432,29 @@ fence and one relaxed cluster arrive/wait sequence protect the whole batch.
 A single physical CTA needs no cluster rendezvous, under either the logical or
 physical cluster model.
 
+#### Default-Scope Triggers
+
+Kernels that use only default-scope barriers get the same entry batch, with
+the same "barrier inits before the first TMEM allocation" requirement, when
+there are multiple physical CTAs and the module contains any of:
+
+- a remote barrier arrive: an explicit remote `mapa` (e.g. `barrier_arrive`
+  with `remote_cta_rank`, or `async_remote_shmem_store(..., barrier=...)`), a
+  multicast TMA load, or a CLC try-cancel;
+- a multicast `barrier_arrive`;
+- paired 2-CTA MMA (`two_ctas=True`).
+
+This is not limited to 2-CTA MMA. For example, a K-split cluster whose peers
+reduce partial results onto rank 0's barrier with `async_remote_shmem_store`
+(`tlx.ops.mm` `sm100_skinny.py` with `CLUSTER > 1`) is covered even though its
+MMAs are 1-CTA. The compiler hoists movable initialization ahead of TMEM
+allocation; if an init depends on something it cannot hoist, compilation fails
+with "Barrier init is not before TMEM allocation. Cannot insert cluster sync
+between them." By convention, allocate all barriers before any SMEM/TMEM
+allocation in the kernel prologue so the source matches the compiled order.
+See `ensureEarlyEntryBarInit` and its caller in
+`third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TritonGPUToLLVM.cpp`.
+
 After inlining, initialization must be unconditional in the kernel entry block
 and before effectful execution. The compiler rejects cluster initialization in
 branches, loops, or WS tasks, later-phase initialization, reinitialization, and
@@ -398,7 +474,7 @@ not decide when application data or later barrier phases are ready.
 | Internal synchronization of compiler-managed cross-CTA operations and scratch dependencies | Compiler | Supported lowering and dependency analysis arrange internal synchronization; this is not a guarantee for arbitrary user-written remote accesses. |
 | Expected-byte and application data-ready publication | User | Establish the required ordering before a remote sender can start or complete its transaction. |
 | Asynchronous completion and pipeline phases | User | Arrange the arrive/expect/wait protocol. `cluster_barrier()` alone is not an asynchronous completion wait. |
-| Remote shared-memory reuse or owner exit | User | Confirm remote use has completed before reuse or exit, using a cluster rendezvous or a completion/acknowledgment protocol as needed. |
+| Remote shared-memory reuse or owner exit | User | Confirm remote use has completed before reuse or exit, using a cluster rendezvous or a completion/acknowledgment protocol as needed. The compiler emits an exit rendezvous only before the TMEM dealloc of TLX paired-MMA (2-CTA) kernels; kernels without it (e.g. Hopper with multicast TMA or remote `barrier_arrive`) can otherwise have a CTA exit while its peer still arrives on its barriers, which faults as `unspecified launch failure` only when the CTAs drift apart (e.g. under concurrent NCCL traffic). |
 
 For example, after setting `barrier_expect_bytes()` on a receiving CTA, an
 application may still need `cluster_barrier()` to publish that readiness before

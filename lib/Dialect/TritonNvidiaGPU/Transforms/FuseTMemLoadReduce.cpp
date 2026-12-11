@@ -209,6 +209,8 @@ public:
                                       /*src=*/tmemLoad.getSrc(),
                                       /*dep=*/tmemLoad.getDep(), redOpAttr,
                                       /*abs=*/BoolAttr(), nanAttr);
+    if (auto noSink = tmemLoad->getAttrOfType<UnitAttr>(kTMemNoSinkAttrName))
+      newLoad->setAttr(kTMemNoSinkAttrName, noSink);
 
     // Replace original load uses (result + optional token).
     SmallVector<Value> loadReplacements{newLoad.getResult()};

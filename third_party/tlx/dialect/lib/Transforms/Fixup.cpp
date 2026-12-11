@@ -1527,7 +1527,7 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
               &inferenceEnc.getDialect());
           if (succeeded(layout->inferReshapeOpEncoding(
                   srcTy.getShape(), inferenceEnc, dstTy.getShape(), dstEnc,
-                  reshape.getAllowReorder(), reshape.getLoc())))
+                  reshape.getLoc())))
             changed |= retypeWithEncoding(reshape.getResult(), dstEnc);
           return;
         }

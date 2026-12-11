@@ -1,6 +1,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
 
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
+#include "Utility.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Fp4ToFpOpToLLVMBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -9,31 +10,8 @@ using namespace mlir;
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 
-// Convert 8 fp4 elements packed into a 32bit reg into 8 bf16 elements packed
-// into 4 32bits regs.
-static constexpr const char *FP4ToBP16Ptx =
-    "{\n"
-    ".reg .b32 a<14>;\n"
-    "and.b32  	a0, $4, -2004318072;\n\t"
-    "shr.u32 	a1, a0, 3;\n\t"
-    "and.b32  	a2, $4, 2004318071;\n\t"
-    "shr.u32 	a3, a2, 16;\n\t"
-    "shr.u32 	a4, a0, 19;\n\t"
-    "prmt.b32 a5, -1065353216, -1065336832, a2;\n\t"
-    "prmt.b32 a6, -1065353216, -1065336832, a3;\n\t"
-    "prmt.b32 a7, 1061109504, 1077952576, a2;\n\t"
-    "prmt.b32 a8, 1061109504, 1077952576, a3;\n\t"
-    "prmt.b32 a9, 32768, 0, a1;\n\t"
-    "prmt.b32 a10, 32768, 0, a4;\n\t"
-    "or.b32  	a11, a7, a9;\n\t"
-    "or.b32  	a12, a8, a10;\n\t"
-    "prmt.b32 $0, a5, a11, 20800;\n\t"
-    "prmt.b32 $1, a5, a11, 29538;\n\t"
-    "prmt.b32 $2, a6, a12, 20800;\n\t"
-    "prmt.b32 $3, a6, a12, 29538;\n\t"
-    "}";
-
-// NVVM's FP4-to-BF16 op emits a scaled instruction; keep this unscaled.
+// Unpack in PTX so ptxas can use conversion byte selectors. NVVM's byte
+// extraction adds separate permutes.
 static constexpr const char *FP4ToBf16NativePtx =
     "{\n"
     ".reg .b8 b<4>;\n"
@@ -44,28 +22,50 @@ static constexpr const char *FP4ToBf16NativePtx =
     "cvt.rn.bf16x2.e2m1x2 $3, b3;\n"
     "}";
 
-static constexpr const char *FP4ToFP16Ptx =
-    "{\n"
-    ".reg .b32           a<11>;\n"
-    ".reg .b16           t<4>;\n"
-    "and.b32             a0, $4, 0x77777777;\n\t"
-    "and.b32             a1, $4, 0x88888888;\n\t"
-    "shr.u32             a2, a1, 3;\n\t"
-    "shr.u32             a3, a0, 16;\n\t"
-    "shr.u32             a4, a2, 16;\n\t"
-    "prmt.b32            a5, 0x3C383000, 0x4C484440, a0;\n"
-    "prmt.b32            a6, 0x3C383000, 0x4C484440, a3;\n"
-    "prmt.b32            a7, 0x00008000, 0x0, a2;\n"
-    "prmt.b32            a8, 0x00008000, 0x0, a4;\n"
-    "or.b32              a9, a5, a7;\n\t"
-    "or.b32              a10, a6, a8;\n\t"
-    "mov.b32             {t0, t1}, a9;\n"
-    "mov.b32             {t2, t3}, a10;\n"
-    "cvt.rn.f16x2.e4m3x2 $0, t0;\n"
-    "cvt.rn.f16x2.e4m3x2 $1, t1;\n"
-    "cvt.rn.f16x2.e4m3x2 $2, t2;\n"
-    "cvt.rn.f16x2.e4m3x2 $3, t3;\n"
-    "}";
+// Convert 8 fp4 elements packed into a 32-bit value into 8 bf16 (or f16)
+// elements packed into 4 32-bit values with integer bit tricks.
+static std::array<Value, 4> upcastFp4BitTricks(Location loc,
+                                               RewriterBase &rewriter,
+                                               Value packed, bool toFp16) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto prmt = [&](Value lo, Value hi, Value sel) {
+    return LLVM::NVIDIA::permute(loc, rewriter, lo, hi, sel);
+  };
+  auto c = [&](uint32_t v) { return b.i32_val(static_cast<int32_t>(v)); };
+  Value sign = b.and_(packed, c(0x88888888));
+  Value mag = b.and_(packed, c(0x77777777));
+  if (toFp16) {
+    Value magHi = b.lshr(mag, c(16));
+    Value signLo = b.lshr(sign, c(3));
+    Value signHi = b.lshr(signLo, c(16));
+    Value lo = b.or_(prmt(c(0x3C383000), c(0x4C484440), mag),
+                     prmt(c(0x00008000), c(0), signLo));
+    Value hi = b.or_(prmt(c(0x3C383000), c(0x4C484440), magHi),
+                     prmt(c(0x00008000), c(0), signHi));
+    std::array<Value, 4> results;
+    Value bytes[2] = {lo, hi};
+    for (int i = 0; i < 4; ++i) {
+      Value half =
+          b.trunc(i16_ty, i % 2 ? b.lshr(bytes[i / 2], c(16)) : bytes[i / 2]);
+      Value f16x2 = NVVM::ConvertF8x2ToF16x2Op::create(
+          rewriter, loc, vec_ty(f16_ty, 2), b.bitcast(half, vec_ty(i8_ty, 2)),
+          Float8E4M3FNType::get(rewriter.getContext()), /*relu=*/false);
+      results[i] = b.bitcast(f16x2, i32_ty);
+    }
+    return results;
+  }
+  Value signLo = b.lshr(sign, c(3));
+  Value signHi = b.lshr(sign, c(19));
+  Value magHi = b.lshr(mag, c(16));
+  Value expLo = prmt(c(0xC0800000), c(0xC0804000), mag);
+  Value expHi = prmt(c(0xC0800000), c(0xC0804000), magHi);
+  Value lo = b.or_(prmt(c(0x3F3F3F00), c(0x40404040), mag),
+                   prmt(c(0x00008000), c(0), signLo));
+  Value hi = b.or_(prmt(c(0x3F3F3F00), c(0x40404040), magHi),
+                   prmt(c(0x00008000), c(0), signHi));
+  return {prmt(expLo, lo, c(20800)), prmt(expLo, lo, c(29538)),
+          prmt(expHi, hi, c(20800)), prmt(expHi, hi, c(29538))};
+}
 
 static Value createInlineAsmUpcast(Location loc, RewriterBase &rewriter,
                                    const std::string &ptx, Type retType,
@@ -113,16 +113,20 @@ protected:
       }
       return results;
     }
-    std::string ptx = toFp16 ? FP4ToFP16Ptx : FP4ToBP16Ptx;
+    std::array<Value, 4> words;
     if (!toFp16 && targetInfo.getComputeCapability() >= 100 &&
-        targetInfo.getPtxVersion() >= 92)
-      ptx = FP4ToBf16NativePtx;
-    SmallVector<Type> rets(4, i32_ty);
-    Type retType = struct_ty(rets);
-    Value ret = createInlineAsmUpcast(loc, rewriter, ptx, retType, packedVec);
+        targetInfo.getPtxVersion() >= 92) {
+      SmallVector<Type> rets(4, i32_ty);
+      Value ret = createInlineAsmUpcast(loc, rewriter, FP4ToBf16NativePtx,
+                                        struct_ty(rets), packedVec);
+      for (int i = 0; i < 4; i++)
+        words[i] = b.extract_val(ret, i);
+    } else {
+      words = upcastFp4BitTricks(loc, rewriter, b.bitcast(packedVec, i32_ty),
+                                 toFp16);
+    }
     for (int i = 0; i < 4; i++) {
-      Value extractI32 = b.extract_val(ret, i);
-      Value elements = b.bitcast(extractI32, vec_ty(elemType, 2));
+      Value elements = b.bitcast(words[i], vec_ty(elemType, 2));
       results[2 * i] = b.extract_element(elements, b.i32_val(0));
       results[2 * i + 1] = b.extract_element(elements, b.i32_val(1));
     }
