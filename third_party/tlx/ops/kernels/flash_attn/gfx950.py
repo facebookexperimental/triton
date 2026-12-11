@@ -3059,7 +3059,11 @@ def _attn_fwd_cluster_short_causal_pipeline(
     else:
         lse_base = Out
     k_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), K.dtype.element_ty, BUF_DEPTH)
-    v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, BUF_DEPTH)
+    # The diagonal reads V both as a full BN64 tile (kWidth 4) and through its
+    # low 32 rows (kWidth 2), which derive different LDS layouts, so V's layout
+    # is fixed here: the unswizzled TLX default.
+    v_layout: tl.constexpr = tlx.swizzled_shared_layout_encoding(1, 1, 1, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+    v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, BUF_DEPTH, layout=v_layout)
     QK_SCALE: tl.constexpr = sm_scale * 1.44269504089
     NUM_M_BLOCKS: tl.constexpr = N_CTX // BLOCK_M
 
@@ -3226,7 +3230,15 @@ def _attn_fwd_cluster_persistent_pipeline(
                                      and N_CTX % BLOCK_N == 0)
     ALLOC_BUF_DEPTH: tl.constexpr = 4 if FOUR_SLOT_PRUNE else BUF_DEPTH
     k_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), K.dtype.element_ty, ALLOC_BUF_DEPTH)
-    v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, ALLOC_BUF_DEPTH)
+    # As in _attn_fwd_cluster_short_causal_pipeline, the D128 causal diagonal
+    # reads V both as a full BN64 tile (kWidth 4) and through its low 32 rows
+    # (kWidth 2), which derive different LDS layouts, so V's layout is fixed
+    # here: the unswizzled TLX default. Other launches keep the derived layout.
+    if IS_CAUSAL and HEAD_DIM == 128:
+        v_layout: tl.constexpr = tlx.swizzled_shared_layout_encoding(1, 1, 1, [1, 0], [1, 1], [1, 1], [1, 1], [1, 0])
+        v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, ALLOC_BUF_DEPTH, layout=v_layout)
+    else:
+        v_buf = tlx.local_alloc((BLOCK_N, HEAD_DIM), V.dtype.element_ty, ALLOC_BUF_DEPTH)
 
     QK_SCALE: tl.constexpr = sm_scale * 1.44269504089
     TILES_PER_UNIT: tl.constexpr = 2 if IS_CAUSAL else 1
