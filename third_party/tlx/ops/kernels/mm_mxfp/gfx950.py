@@ -11,23 +11,62 @@ from triton.tlx.ops.kernels.mm_mxfp._shapes import MODEL_LINEAR_SHAPES
 
 _MODEL_LINEAR_SHAPES = frozenset(MODEL_LINEAR_SHAPES)
 
+# `_gemm_skinny` and `_gemm_interwave` read these layouts through constexpr functions:
+# Inductor cannot re-emit a module-level layout object in a captured kernel's source.
+
+
 # Each copying lane owns four adjacent E8M0 bytes for dword-sized transfers.
+@triton.constexpr_function
+def _copy_scale_layout():
+    return tlx.layout(shape=((128, 4), (4, )), stride=((4, 0), (1, )))
+
+
 # The K-major variant follows the packed byte order instead of natural rows.
-_COPY_SCALE = tlx.layout(shape=((128, 4), (4, )), stride=((4, 0), (1, )))
-_COPY_SCALE_WORD_4W = tlx.layout(shape=((128, 2), (1, )), stride=((1, 0), (0, )))
-_COPY_SCALE_K_MAJOR = tlx.layout(shape=((4, 32, 4), (4, )), stride=((4, 16, 0), (1, )))
+@triton.constexpr_function
+def _copy_scale_k_major_layout():
+    return tlx.layout(shape=((4, 32, 4), (4, )), stride=((4, 16, 0), (1, )))
+
+
 # Scaled MFMA consumes each row's four K-block scales in operand-lane order.
 # A broadcasts across the four N waves; zero strides encode those broadcasts.
-_SCALE_A = tlx.layout(
-    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
-    stride=((4, 8, 16, 32, 1, 2, 0, 0, 64), (128, 256)),
-)
+@triton.constexpr_function
+def _scale_a_layout():
+    return tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
+        stride=((4, 8, 16, 32, 1, 2, 0, 0, 64), (128, 256)),
+    )
+
+
 # B's row scales follow the N coordinates of the [2, 4] MFMA wave grid.
 # Its zero wave stride broadcasts the scales across the two M waves.
-_SCALE_B = tlx.layout(
-    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, )),
-    stride=((4, 8, 16, 32, 1, 2, 64, 128, 0), (256, )),
-)
+@triton.constexpr_function
+def _scale_b_layout():
+    return tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, )),
+        stride=((4, 8, 16, 32, 1, 2, 64, 128, 0), (256, )),
+    )
+
+
+# Each lane owns eight adjacent BF16 columns at a time for 16-byte stores.
+# The remaining register bits select rows rather than strided MFMA columns.
+@triton.constexpr_function
+def _store_layout():
+    return tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
+        stride=((8, 16, 32, 64, 128, 256, 512, 1024, 2048), (1, 2, 4, 4096, 8192)),
+    )
+
+
+# FP32 split partials: 32 lanes cover one 128-column row with four floats each.
+@triton.constexpr_function
+def _store_f32_layout():
+    return tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
+        stride=((4, 8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 2048, 4096, 8192)),
+    )
+
+
+_COPY_SCALE_WORD_4W = tlx.layout(shape=((128, 2), (1, )), stride=((1, 0), (0, )))
 _SCALE_A_MI32 = tlx.layout(
     shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
     stride=((4, 8, 16, 32, 64, 1, 0, 128), (2, 256)),
@@ -52,17 +91,6 @@ _COPY_SCALE_WORD_4W_64 = tlx.layout(shape=((64, 4), (1, )), stride=((1, 0), (0, 
 _COPY_DATA_4W_128 = tlx.layout(
     shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2)),
     stride=((16, 32, 64, 128, 4096, 8192, 256, 512), (1, 2, 4, 8, 1024, 2048)),
-)
-# Each lane owns eight adjacent BF16 columns at a time for 16-byte stores.
-# The remaining register bits select rows rather than strided MFMA columns.
-_STORE = tlx.layout(
-    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
-    stride=((8, 16, 32, 64, 128, 256, 512, 1024, 2048), (1, 2, 4, 4096, 8192)),
-)
-# FP32 split partials: 32 lanes cover one 128-column row with four floats each.
-_STORE_F32 = tlx.layout(
-    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
-    stride=((4, 8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 2048, 4096, 8192)),
 )
 _STORE_4W = tlx.layout(
     shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2)),
@@ -233,7 +261,7 @@ def _blocked_scale_word_offsets(rows, K: tl.constexpr):
 def _store_quadrant(acc, C, rows, cols, N: tl.constexpr, STREAMING: tl.constexpr = False):
     acc_layout: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
     acc = tlx.require_layout(acc, acc_layout)
-    result = tlx.require_layout(acc.to(tl.bfloat16), _STORE, late_address_compute=True)
+    result = tlx.require_layout(acc.to(tl.bfloat16), _store_layout(), late_address_compute=True)
     tlx.buffer_store(
         result,
         C,
@@ -246,7 +274,7 @@ def _store_quadrant(acc, C, rows, cols, N: tl.constexpr, STREAMING: tl.constexpr
 def _store_quadrant_f32(acc, workspace, rows, cols, N: tl.constexpr):
     acc_layout: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
     acc = tlx.require_layout(acc, acc_layout)
-    result = tlx.require_layout(acc, _STORE_F32, late_address_compute=True)
+    result = tlx.require_layout(acc, _store_f32_layout(), late_address_compute=True)
     tlx.buffer_store(result, workspace, rows[:, None] * N + cols[None, :])
 
 
@@ -281,7 +309,7 @@ def _store_mi32_4x1(acc, C, rows, cols, N: tl.constexpr, N64: tl.constexpr, STRE
 
 
 @triton.jit
-def _store_partial(acc, workspace, rows, cols, M: tl.constexpr, N: tl.constexpr, split_id):
+def _store_partial(acc, workspace, rows, cols, M, N: tl.constexpr, split_id):
     tl.store(workspace + (split_id * M + rows[:, None]) * N + cols[None, :], acc)
 
 
@@ -440,9 +468,12 @@ def _gemm_skinny_mi32(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.c
 
 
 @triton.jit
-def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, K_TILES: tl.constexpr,
-                 SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
+def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M, N: tl.constexpr, K: tl.constexpr, K_TILES: tl.constexpr,
+                 SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr, SHAPE_M: tl.constexpr,
                  UNEVEN_SPLIT: tl.constexpr = False, LOOP_UNROLL_FACTOR: tl.constexpr = 1):
+    # SHAPE_M is the M a shape-keyed launch compiles for; 0 reads M at runtime, where AOTI
+    # passes a symbolic M as int64 and buffer-op offsets derived from it must be int32.
+    M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     block: tl.constexpr = 128
     scale_groups: tl.constexpr = block // 32
     load_a: tl.constexpr = tlx.layout(
@@ -461,7 +492,7 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
     )
 
     grid_n: tl.constexpr = N // block
-    grid_mn: tl.constexpr = M // block * grid_n
+    grid_mn = M // block * grid_n
     split_id = tl.program_id(0) // grid_mn
     pid = tl.program_id(0) % grid_mn
     first_m = pid // (GROUP_M * grid_n) * GROUP_M
@@ -478,12 +509,12 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
     data_off_b = tlx.require_layout(rows[:, None] * K + data_cols[None, :], load_b)
     if CUBLAS_BLOCKED:
         scale_off = (rows[:, None] % 32) * 16 + (rows[:, None] // 32) * 4 + groups[None, :]
-        scale_off_a = tlx.require_layout(scale_off, _COPY_SCALE)
+        scale_off_a = tlx.require_layout(scale_off, _copy_scale_layout())
         scale_off_b = scale_off_a
         scale_step: tl.constexpr = 512
         scale_split = (split_start // 128) * 512
     else:
-        scale_off_a = tlx.require_layout(rows[:, None] * (K // 32) + groups[None, :], _COPY_SCALE)
+        scale_off_a = tlx.require_layout(rows[:, None] * (K // 32) + groups[None, :], _copy_scale_layout())
         scale_off_b = scale_off_a
         scale_step: tl.constexpr = scale_groups
         scale_split = split_start // 32
@@ -514,8 +545,8 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
         tl.debug_barrier()
         a = tlx.local_load(a_s[0], relaxed=True)
         b = tlx.local_load(tlx.local_trans(b_s[0]), relaxed=True)
-        sa = _load_scale(sa_s[0], _SCALE_A, False)
-        sb = _load_scale(sb_s[0], _SCALE_B, False)
+        sa = _load_scale(sa_s[0], _scale_a_layout(), False)
+        sb = _load_scale(sb_s[0], _scale_b_layout(), False)
         for step in tl.range(0, main_k_tiles - 2, num_stages=1, loop_unroll_factor=LOOP_UNROLL_FACTOR):
             pipe_stage = step % 2
             next_pipe_stage = 1 - pipe_stage
@@ -530,15 +561,15 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             tl.debug_barrier()
             a = tlx.local_load(a_s[next_pipe_stage], relaxed=True)
             b = tlx.local_load(tlx.local_trans(b_s[next_pipe_stage]), relaxed=True)
-            sa = _load_scale(sa_s[next_pipe_stage], _SCALE_A, False)
-            sb = _load_scale(sb_s[next_pipe_stage], _SCALE_B, False)
+            sa = _load_scale(sa_s[next_pipe_stage], _scale_a_layout(), False)
+            sb = _load_scale(sb_s[next_pipe_stage], _scale_b_layout(), False)
         acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
         tlx.async_load_wait_group(0)
         tl.debug_barrier()
         a = tlx.local_load(a_s[1], relaxed=True)
         b = tlx.local_load(tlx.local_trans(b_s[1]), relaxed=True)
-        sa = _load_scale(sa_s[1], _SCALE_A, False)
-        sb = _load_scale(sb_s[1], _SCALE_B, False)
+        sa = _load_scale(sa_s[1], _scale_a_layout(), False)
+        sb = _load_scale(sb_s[1], _scale_b_layout(), False)
         acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
     else:
         for _ in tl.range(0, main_k_tiles - 2, 2, num_stages=1):
@@ -547,8 +578,8 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
                 tl.debug_barrier()
                 a = tlx.local_load(a_s[stage], relaxed=True)
                 b = tlx.local_load(tlx.local_trans(b_s[stage]), relaxed=True)
-                sa = _load_scale(sa_s[stage], _SCALE_A, False)
-                sb = _load_scale(sb_s[stage], _SCALE_B, False)
+                sa = _load_scale(sa_s[stage], _scale_a_layout(), False)
+                sb = _load_scale(sb_s[stage], _scale_b_layout(), False)
                 acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
                 tl.debug_barrier()
                 tlx.buffer_load_to_local(a_s[stage], a_base + stage * block, data_off_a)
@@ -565,8 +596,8 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             tl.debug_barrier()
             a = tlx.local_load(a_s[stage], relaxed=True)
             b = tlx.local_load(tlx.local_trans(b_s[stage]), relaxed=True)
-            sa = _load_scale(sa_s[stage], _SCALE_A, False)
-            sb = _load_scale(sb_s[stage], _SCALE_B, False)
+            sa = _load_scale(sa_s[stage], _scale_a_layout(), False)
+            sb = _load_scale(sb_s[stage], _scale_b_layout(), False)
             acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
 
     if K_TILES % 2 or UNEVEN_SPLIT:
@@ -586,8 +617,8 @@ def _gemm_skinny(A, B, C, WORKSPACE, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             tl.debug_barrier()
             a = tlx.local_load(a_s[0], relaxed=True)
             b = tlx.local_load(tlx.local_trans(b_s[0]), relaxed=True)
-            sa = _load_scale(sa_s[0], _SCALE_A, False)
-            sb = _load_scale(sb_s[0], _SCALE_B, False)
+            sa = _load_scale(sa_s[0], _scale_a_layout(), False)
+            sb = _load_scale(sb_s[0], _scale_b_layout(), False)
             acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
 
     cm = pm * block + tlx.rematerialized_range(0, block, 10, placement=K_TILES)
@@ -854,15 +885,15 @@ def _accumulate_interwave_tail(
     tlx.async_load_commit_group()
     tlx.async_load_wait_group(0)
     b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
-    sb_l = _load_scale(sb_left_s[0], _SCALE_B, K_MAJOR)
+    sb_l = _load_scale(sb_left_s[0], _scale_b_layout(), K_MAJOR)
     a_top = tlx.local_load(a_top_s[0], relaxed=True)
-    sa_t = _load_scale(sa_top_s[0], _SCALE_A, K_MAJOR)
+    sa_t = _load_scale(sa_top_s[0], _scale_a_layout(), K_MAJOR)
     acc_tl = tlx.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
     a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
-    sa_b = _load_scale(sa_bot_s[0], _SCALE_A, K_MAJOR)
+    sa_b = _load_scale(sa_bot_s[0], _scale_a_layout(), K_MAJOR)
     acc_bl = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
     b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
-    sb_r = _load_scale(sb_right_s[0], _SCALE_B, K_MAJOR)
+    sb_r = _load_scale(sb_right_s[0], _scale_b_layout(), K_MAJOR)
     acc_tr = tlx.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
     acc_br = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
     return acc_tl, acc_bl, acc_tr, acc_br
@@ -908,12 +939,12 @@ def _load_interwave_b_k64(src, stage: tl.constexpr, dot_b: tl.constexpr):
 
 
 @triton.jit
-def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K_TILES: tl.constexpr,
+def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M, N: tl.constexpr, K_TILES: tl.constexpr,
                     K: tl.constexpr, SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                    MODEL_XCD: tl.constexpr, K_MAJOR: tl.constexpr = False, UNEVEN_SPLIT: tl.constexpr = False,
-                    LLVM_MFMA_SCHED: tl.constexpr = False, LOOP_UNROLL_FACTOR: tl.constexpr = 1,
-                    STREAMING_STORE: tl.constexpr = False, WINDOWED_K64: tl.constexpr = False,
-                    FUSED_SPLIT_REDUCE: tl.constexpr = False):
+                    MODEL_XCD: tl.constexpr, SHAPE_M: tl.constexpr, K_MAJOR: tl.constexpr = False,
+                    UNEVEN_SPLIT: tl.constexpr = False, LLVM_MFMA_SCHED: tl.constexpr = False,
+                    LOOP_UNROLL_FACTOR: tl.constexpr = 1, STREAMING_STORE: tl.constexpr = False,
+                    WINDOWED_K64: tl.constexpr = False, FUSED_SPLIT_REDUCE: tl.constexpr = False):
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=16)
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=16)
@@ -957,7 +988,10 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         sa_bot_s = tlx.local_alloc((128, 4), tl.uint8, 2)
         sb_left_s = tlx.local_alloc((128, 4), tl.uint8, 2)
         sb_right_s = tlx.local_alloc((128, 4), tl.uint8, 2)
-    grid_mn: tl.constexpr = M // 256 * (N // 256)
+    # SHAPE_M is the M a shape-keyed dispatch compiled for; 0 reads M at runtime.
+    tl.static_assert(SHAPE_M > 0 or not FUSED_SPLIT_REDUCE, "FUSED_SPLIT_REDUCE needs a compile-time M (SHAPE_M)")
+    rows_m = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
+    grid_mn = rows_m // 256 * (N // 256)
     program = tl.program_id(0)
     split_id = program // grid_mn
     raw_pid = program % grid_mn
@@ -966,8 +1000,8 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         tl.store(LOCKS + program, 0, cache_modifier=".wt")
         tl.debug_barrier()
     if MODEL_XCD:
-        pids_per_xcd: tl.constexpr = triton.cdiv(grid_mn, 8)
-        tall_xcds: tl.constexpr = grid_mn % 8 or 8
+        pids_per_xcd = (grid_mn + 7) // 8
+        tall_xcds = grid_mn - (pids_per_xcd - 1) * 8
         xcd = pid % 8
         local_pid = pid // 8
         pid = tl.where(
@@ -975,12 +1009,12 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
             xcd * pids_per_xcd + local_pid,
             tall_xcds * pids_per_xcd + (xcd - tall_xcds) * (pids_per_xcd - 1) + local_pid,
         )
-    if M == 8192 and N == 8192 and K == 8192:
+    if SHAPE_M == 8192 and N == 8192 and K == 8192:
         # On this 32x32 tile grid, 32 consecutive CTAs share one B panel after remapping.
         # The fixed 8x128 transpose is tuned for 8K^3; other shapes keep grouped order.
         pid = (pid % 8) * 128 + pid // 8
     first_m = pid // (GROUP_M * (N // 256)) * GROUP_M
-    group_m = tl.minimum(M // 256 - first_m, GROUP_M)
+    group_m = tl.minimum(rows_m // 256 - first_m, GROUP_M)
     pm = first_m + pid % (GROUP_M * (N // 256)) % group_m
     pn = pid % (GROUP_M * (N // 256)) // group_m
     split_k: tl.constexpr = K // SPLIT_K
@@ -996,15 +1030,15 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
     data_off = rows[:, None] * K + tl.arange(0, 128)[None, :]
     if K_MAJOR:
         scale_off = tl.arange(0, 32)[:, None] * 16 + tl.arange(0, 16)[None, :]
-        scale_off = tlx.require_layout(scale_off, _COPY_SCALE_K_MAJOR)
+        scale_off = tlx.require_layout(scale_off, _copy_scale_k_major_layout())
         scale_step: tl.constexpr = 512
     elif CUBLAS_BLOCKED:
         scale_off = (rows[:, None] % 32) * 16 + (rows[:, None] // 32) * 4 + groups[None, :]
-        scale_off = tlx.require_layout(scale_off, _COPY_SCALE)
+        scale_off = tlx.require_layout(scale_off, _copy_scale_layout())
         scale_step: tl.constexpr = 512
     else:
         scale_off = rows[:, None] * (K // 32) + groups[None, :]
-        scale_off = tlx.require_layout(scale_off, _COPY_SCALE)
+        scale_off = tlx.require_layout(scale_off, _copy_scale_layout())
         scale_step: tl.constexpr = 4
     scale_split = ((split_start // 128) * 512 if CUBLAS_BLOCKED or K_MAJOR else split_start // 32)
     sa_base = SA + pm * 256 * (K // 32) + scale_split
@@ -1016,14 +1050,14 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
     acc_tr = tl.zeros((128, 128), tl.float32)
     acc_br = tl.zeros((128, 128), tl.float32)
     main_k_tiles: tl.constexpr = K_TILES - K_TILES % 2
-    fused_publish: tl.constexpr = (M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1)
+    fused_publish: tl.constexpr = (SHAPE_M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1)
 
     for slot in tl.static_range(2):
         if WINDOWED_K64:
             _publish_interwave_k64(b_left_s, b_base + slot * 128, slot, K, True)
         else:
             tlx.buffer_load_to_local(b_left_s[slot], b_base + slot * 128, data_off, cache_modifier=".cg" if
-                                     (M, N, K) == (2048, 6144, 67584) else "")
+                                     (SHAPE_M, N, K) == (2048, 6144, 67584) else "")
         tlx.buffer_load_to_local(sb_left_s[slot], sb_base + slot * scale_step, scale_off)
         if not fused_publish:
             tlx.async_load_commit_group()
@@ -1045,7 +1079,7 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
             _publish_interwave_k64(b_right_s, b_right_base + slot * 128, slot, K, True)
         else:
             tlx.buffer_load_to_local(b_right_s[slot], b_right_base + slot * 128, data_off, cache_modifier=".cg" if
-                                     (M, N, K) == (2048, 6144, 67584) else "")
+                                     (SHAPE_M, N, K) == (2048, 6144, 67584) else "")
         tlx.buffer_load_to_local(sb_right_s[slot], sb_right_base + slot * scale_step, scale_off)
         tlx.async_load_commit_group()
     a_base += 256
@@ -1059,27 +1093,27 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
     if fused_publish:
         prime_wait = tlx.async_load_wait_group(1)
         b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), token=prime_wait, relaxed=True)
-        sb_l = _load_scale(sb_left_s[0], _SCALE_B, K_MAJOR)
+        sb_l = _load_scale(sb_left_s[0], _scale_b_layout(), K_MAJOR)
         a_top = tlx.local_load(a_top_s[0], relaxed=True)
-        sa_t = _load_scale(sa_top_s[0], _SCALE_A, K_MAJOR)
+        sa_t = _load_scale(sa_top_s[0], _scale_a_layout(), K_MAJOR)
         for _ in tl.range(0, main_k_tiles - 2, 2, num_stages=1):
             for slot in tl.static_range(2):
                 with tlx.warp_pipeline_stage("fused_read_bottom", scope="intra_wave", pair=0):
                     a_bot = tlx.local_load(a_bot_s[slot], relaxed=True)
-                    sa_b = _load_scale(sa_bot_s[slot], _SCALE_A, K_MAJOR)
+                    sa_b = _load_scale(sa_bot_s[slot], _scale_a_layout(), K_MAJOR)
                 with tlx.warp_pipeline_stage("fused_compute_top_left", scope="intra_wave", pair=0):
                     acc_tl = tlx.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
                 with tlx.warp_pipeline_stage("fused_read_right", scope="intra_wave", pair=1):
                     b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), relaxed=True)
-                    sb_r = _load_scale(sb_right_s[slot], _SCALE_B, K_MAJOR)
+                    sb_r = _load_scale(sb_right_s[slot], _scale_b_layout(), K_MAJOR)
                 with tlx.warp_pipeline_stage("fused_compute_bottom_left", scope="intra_wave", pair=1):
                     acc_bl = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
                 next_wait = tlx.async_load_wait_group(0)
                 with tlx.warp_pipeline_stage("fused_publish_and_read_next", scope="intra_wave", pair=2):
                     next_b_left = tlx.local_load(tlx.local_trans(b_left_s[1 - slot]), token=next_wait, relaxed=True)
-                    next_sb_l = _load_scale(sb_left_s[1 - slot], _SCALE_B, K_MAJOR)
+                    next_sb_l = _load_scale(sb_left_s[1 - slot], _scale_b_layout(), K_MAJOR)
                     next_a_top = tlx.local_load(a_top_s[1 - slot], relaxed=True)
-                    next_sa_t = _load_scale(sa_top_s[1 - slot], _SCALE_A, K_MAJOR)
+                    next_sa_t = _load_scale(sa_top_s[1 - slot], _scale_a_layout(), K_MAJOR)
                     tlx.buffer_load_to_local(b_left_s[slot], b_base + slot * 128, data_off)
                     tlx.buffer_load_to_local(sb_left_s[slot], sb_base + slot * scale_step, scale_off)
                     tlx.buffer_load_to_local(a_top_s[slot], a_base + slot * 128, data_off)
@@ -1110,20 +1144,20 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         cn = pn * 256 + tlx.rematerialized_range(0, 128, 11, placement=K_TILES)
         with tlx.warp_pipeline_stage("fused_tail_read_bottom", scope="intra_wave", pair=3):
             a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
-            sa_b = _load_scale(sa_bot_s[0], _SCALE_A, K_MAJOR)
+            sa_b = _load_scale(sa_bot_s[0], _scale_a_layout(), K_MAJOR)
         with tlx.warp_pipeline_stage("fused_tail_compute_top_left", scope="intra_wave", pair=3):
             acc_tl = tlx.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
         with tlx.warp_pipeline_stage("fused_tail_read_right", scope="intra_wave", pair=4):
             b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
-            sb_r = _load_scale(sb_right_s[0], _SCALE_B, K_MAJOR)
+            sb_r = _load_scale(sb_right_s[0], _scale_b_layout(), K_MAJOR)
         with tlx.warp_pipeline_stage("fused_tail_compute_bottom_left", scope="intra_wave", pair=4):
             acc_bl = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
         final_wait = tlx.async_load_wait_group(0)
         with tlx.warp_pipeline_stage("fused_tail_read_final", scope="intra_wave", pair=5):
             final_b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), token=final_wait, relaxed=True)
-            final_sb_l = _load_scale(sb_left_s[1], _SCALE_B, K_MAJOR)
+            final_sb_l = _load_scale(sb_left_s[1], _scale_b_layout(), K_MAJOR)
             final_a_top = tlx.local_load(a_top_s[1], relaxed=True)
-            final_sa_t = _load_scale(sa_top_s[1], _SCALE_A, K_MAJOR)
+            final_sa_t = _load_scale(sa_top_s[1], _scale_a_layout(), K_MAJOR)
         with tlx.warp_pipeline_stage("fused_tail_compute_right", scope="intra_wave", pair=5):
             acc_tr = tlx.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
             acc_br = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
@@ -1131,11 +1165,11 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         acc_tl = tlx.dot_scaled(final_a_top, final_sa_t, "e4m3", final_b_left, final_sb_l, "e4m3", acc_tl)
         _store_quadrant(acc_tl, C, cm, cn, N, STREAMING_STORE)
         final_a_bot = tlx.local_load(a_bot_s[1], relaxed=True)
-        final_sa_b = _load_scale(sa_bot_s[1], _SCALE_A, K_MAJOR)
+        final_sa_b = _load_scale(sa_bot_s[1], _scale_a_layout(), K_MAJOR)
         acc_bl = tlx.dot_scaled(final_a_bot, final_sa_b, "e4m3", final_b_left, final_sb_l, "e4m3", acc_bl)
         _store_quadrant(acc_bl, C, cm + 128, cn, N, STREAMING_STORE)
         final_b_right = tlx.local_load(tlx.local_trans(b_right_s[1]), relaxed=True)
-        final_sb_r = _load_scale(sb_right_s[1], _SCALE_B, K_MAJOR)
+        final_sb_r = _load_scale(sb_right_s[1], _scale_b_layout(), K_MAJOR)
         acc_tr = tlx.dot_scaled(final_a_top, final_sa_t, "e4m3", final_b_right, final_sb_r, "e4m3", acc_tr)
         _store_quadrant(acc_tr, C, cm, cn + 128, N, STREAMING_STORE)
         acc_br = tlx.dot_scaled(final_a_bot, final_sa_b, "e4m3", final_b_right, final_sb_r, "e4m3", acc_br)
@@ -1147,12 +1181,12 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         b_left = _load_interwave_b_k64(b_left_s, 0, dot_b)
     else:
         b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
-    sb_l = _load_scale(sb_left_s[0], _SCALE_B, K_MAJOR)
+    sb_l = _load_scale(sb_left_s[0], _scale_b_layout(), K_MAJOR)
     if WINDOWED_K64:
         a_top = _load_interwave_a_k64(a_top_s, 0, dot_a)
     else:
         a_top = tlx.local_load(a_top_s[0], relaxed=True)
-    sa_t = _load_scale(sa_top_s[0], _SCALE_A, K_MAJOR)
+    sa_t = _load_scale(sa_top_s[0], _scale_a_layout(), K_MAJOR)
 
     # Each refill adds one group; wait(5) completes the next data/scale group before its LDS read.
     for k in tl.range(0, main_k_tiles - 2, 2, num_stages=1, loop_unroll_factor=LOOP_UNROLL_FACTOR):
@@ -1165,14 +1199,14 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
                     a_bot = _load_interwave_a_k64(a_bot_s, slot, dot_a)
                 else:
                     a_bot = tlx.local_load(a_bot_s[slot], relaxed=True)
-                sa_b = _load_scale(sa_bot_s[slot], _SCALE_A, K_MAJOR)
+                sa_b = _load_scale(sa_bot_s[slot], _scale_a_layout(), K_MAJOR)
                 if not LLVM_MFMA_SCHED:
                     tlx.amd_sched_barrier(0)
                 if WINDOWED_K64:
                     _publish_interwave_k64(b_left_s, b_base + slot * 128, slot, K, True)
                 else:
                     tlx.buffer_load_to_local(b_left_s[slot], b_base + slot * 128, data_off, cache_modifier=".cg" if
-                                             (M, N, K) == (2048, 6144, 67584) else "")
+                                             (SHAPE_M, N, K) == (2048, 6144, 67584) else "")
                 tlx.buffer_load_to_local(sb_left_s[slot], sb_base + slot * scale_step, scale_off)
                 tlx.async_load_commit_group()
             tlx.async_load_wait_group(5)
@@ -1183,7 +1217,7 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
                     b_right = _load_interwave_b_k64(b_right_s, slot, dot_b)
                 else:
                     b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), relaxed=True)
-                sb_r = _load_scale(sb_right_s[slot], _SCALE_B, K_MAJOR)
+                sb_r = _load_scale(sb_right_s[slot], _scale_b_layout(), K_MAJOR)
                 if not LLVM_MFMA_SCHED:
                     tlx.amd_sched_barrier(0)
                 if WINDOWED_K64:
@@ -1200,7 +1234,7 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
                     b_left = _load_interwave_b_k64(b_left_s, 1 - slot, dot_b)
                 else:
                     b_left = tlx.local_load(tlx.local_trans(b_left_s[1 - slot]), relaxed=True)
-                sb_l = _load_scale(sb_left_s[1 - slot], _SCALE_B, K_MAJOR)
+                sb_l = _load_scale(sb_left_s[1 - slot], _scale_b_layout(), K_MAJOR)
                 if not LLVM_MFMA_SCHED:
                     tlx.amd_sched_barrier(0)
                 if WINDOWED_K64:
@@ -1217,14 +1251,14 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
                     a_top = _load_interwave_a_k64(a_top_s, 1 - slot, dot_a)
                 else:
                     a_top = tlx.local_load(a_top_s[1 - slot], relaxed=True)
-                sa_t = _load_scale(sa_top_s[1 - slot], _SCALE_A, K_MAJOR)
+                sa_t = _load_scale(sa_top_s[1 - slot], _scale_a_layout(), K_MAJOR)
                 if not LLVM_MFMA_SCHED:
                     tlx.amd_sched_barrier(0)
                 if WINDOWED_K64:
                     _publish_interwave_k64(b_right_s, b_right_base + slot * 128, slot, K, True)
                 else:
                     tlx.buffer_load_to_local(b_right_s[slot], b_right_base + slot * 128, data_off,
-                                             cache_modifier=".cg" if (M, N, K) == (2048, 6144, 67584) else "")
+                                             cache_modifier=".cg" if (SHAPE_M, N, K) == (2048, 6144, 67584) else "")
                 tlx.buffer_load_to_local(sb_right_s[slot], sb_right_base + slot * scale_step, scale_off)
                 tlx.async_load_commit_group()
                 if slot == 1:
@@ -1244,30 +1278,30 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         a_bot = _load_interwave_a_k64(a_bot_s, 0, dot_a)
     else:
         a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
-    sa_b = _load_scale(sa_bot_s[0], _SCALE_A, K_MAJOR)
+    sa_b = _load_scale(sa_bot_s[0], _scale_a_layout(), K_MAJOR)
     acc_bl = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
     tlx.async_load_wait_group(4)
     if WINDOWED_K64:
         b_right = _load_interwave_b_k64(b_right_s, 0, dot_b)
     else:
         b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
-    sb_r = _load_scale(sb_right_s[0], _SCALE_B, K_MAJOR)
+    sb_r = _load_scale(sb_right_s[0], _scale_b_layout(), K_MAJOR)
     acc_tr = tlx.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
     tlx.async_load_wait_group(3)
     if WINDOWED_K64:
         b_left = _load_interwave_b_k64(b_left_s, 1, dot_b)
     else:
         b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
-    sb_l = _load_scale(sb_left_s[1], _SCALE_B, K_MAJOR)
+    sb_l = _load_scale(sb_left_s[1], _scale_b_layout(), K_MAJOR)
     acc_br = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
     tlx.async_load_wait_group(2)
     if WINDOWED_K64:
         a_top = _load_interwave_a_k64(a_top_s, 1, dot_a)
     else:
         a_top = tlx.local_load(a_top_s[1], relaxed=True)
-    sa_t = _load_scale(sa_top_s[1], _SCALE_A, K_MAJOR)
+    sa_t = _load_scale(sa_top_s[1], _scale_a_layout(), K_MAJOR)
     acc_tl = tlx.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
-    if M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
+    if SHAPE_M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
         early_cm = pm * 256 + tlx.rematerialized_range(0, 128, 10, placement=K_TILES)
         early_cn = pn * 256 + tlx.rematerialized_range(0, 128, 11, placement=K_TILES)
         _store_quadrant(acc_tl, C, early_cm, early_cn, N, STREAMING_STORE)
@@ -1276,21 +1310,21 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
         a_bot = _load_interwave_a_k64(a_bot_s, 1, dot_a)
     else:
         a_bot = tlx.local_load(a_bot_s[1], relaxed=True)
-    sa_b = _load_scale(sa_bot_s[1], _SCALE_A, K_MAJOR)
+    sa_b = _load_scale(sa_bot_s[1], _scale_a_layout(), K_MAJOR)
     acc_bl = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
-    if M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
+    if SHAPE_M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
         _store_quadrant(acc_bl, C, early_cm + 128, early_cn, N, STREAMING_STORE)
     tlx.async_load_wait_group(0)
     if WINDOWED_K64:
         b_right = _load_interwave_b_k64(b_right_s, 1, dot_b)
     else:
         b_right = tlx.local_load(tlx.local_trans(b_right_s[1]), relaxed=True)
-    sb_r = _load_scale(sb_right_s[1], _SCALE_B, K_MAJOR)
+    sb_r = _load_scale(sb_right_s[1], _scale_b_layout(), K_MAJOR)
     acc_tr = tlx.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
-    if M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
+    if SHAPE_M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
         _store_quadrant(acc_tr, C, early_cm, early_cn + 128, N, STREAMING_STORE)
     acc_br = tlx.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
-    if M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
+    if SHAPE_M == 1024 and N == 36864 and K == 1024 and SPLIT_K == 1:
         _store_quadrant(acc_br, C, early_cm + 128, early_cn + 128, N, STREAMING_STORE)
         return
     if K_TILES % 2:
@@ -1312,8 +1346,8 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
     cn = pn * 256 + tlx.rematerialized_range(0, 128, 11, placement=K_TILES)
     if SPLIT_K == 1:
         _store_quadrant(acc_tl, C, cm, cn, N, STREAMING_STORE)
-        if ((M == 1024 and (N == 64512 or N == 153600 or N == 159744) and K == 1024)
-                or (M == 2048 and N == 24576 and K == 6144)):
+        if ((SHAPE_M == 1024 and (N == 64512 or N == 153600 or N == 159744) and K == 1024)
+                or (SHAPE_M == 2048 and N == 24576 and K == 6144)):
             _store_quadrant(acc_tr, C, cm, cn + 128, N, STREAMING_STORE)
             _store_quadrant(acc_bl, C, cm + 128, cn, N, STREAMING_STORE)
         else:
@@ -1321,7 +1355,7 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
             _store_quadrant(acc_tr, C, cm, cn + 128, N, STREAMING_STORE)
         _store_quadrant(acc_br, C, cm + 128, cn + 128, N, STREAMING_STORE)
     else:
-        partial = WORKSPACE + split_id * M * N
+        partial = WORKSPACE + split_id * rows_m * N
         _store_quadrant_f32(acc_tl, partial, cm, cn, N)
         _store_quadrant_f32(acc_bl, partial, cm + 128, cn, N)
         _store_quadrant_f32(acc_tr, partial, cm, cn + 128, N)
@@ -1335,7 +1369,7 @@ def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M: tl.constexpr, N: tl.co
                 split_id,
                 pm,
                 pn,
-                M,
+                rows_m,
                 N,
                 SPLIT_K,
                 grid_mn,
@@ -1354,10 +1388,11 @@ def _pack_scale_words(k, a_scale, b_scale):
 
 
 @triton.jit
-def _gemm_generic(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
+def _gemm_generic(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
                   BN: tl.constexpr, BK: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                  PACK_SCALE_WORDS: tl.constexpr):
+                  PACK_SCALE_WORDS: tl.constexpr, SHAPE_M: tl.constexpr):
     """Compute complete 128-aligned tiles; the backend rejects partial dimensions."""
+    M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     pid = tl.program_id(0)
     gn: tl.constexpr = N // BN
     first_m = pid // (GROUP_M * gn) * GROUP_M
@@ -1408,11 +1443,12 @@ def _gemm_generic(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.const
 
 
 @triton.jit
-def _gemm_m_masked(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                   PACK_SCALE_WORDS: tl.constexpr):
+def _gemm_m_masked(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
+                   PACK_SCALE_WORDS: tl.constexpr, SHAPE_M: tl.constexpr):
+    M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     block: tl.constexpr = 128
     grid_n: tl.constexpr = triton.cdiv(N, block)
-    grid_m: tl.constexpr = triton.cdiv(M, block)
+    grid_m = tl.cdiv(M, block)
     pid = tl.program_id(0)
     first_m = pid // (4 * grid_n) * 4
     group_m = tl.minimum(grid_m - first_m, 4)
@@ -1477,8 +1513,9 @@ def _gemm_m_masked(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.cons
 
 
 @triton.jit
-def _reduce_split_k_masked(workspace, C, M: tl.constexpr, N: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr,
-                           BLOCK_N: tl.constexpr):
+def _reduce_split_k_masked(workspace, C, M, N: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr,
+                           BLOCK_N: tl.constexpr, SHAPE_M: tl.constexpr):
+    M = SHAPE_M if SHAPE_M else M
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     offsets = rows[:, None] * N + cols[None, :]
@@ -1708,6 +1745,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 num_stages=1,
                 matrix_instr_nonkdim=16,
                 disable_unclustered_high_rp_reschedule=True,
+                SHAPE_M=m,
             )
             return out
         long_k_256x256_split = {(1024, 1024, 159744): 16, (1024, 6144, 159744): 8, (2048, 6144, 159744): 4}
@@ -2123,7 +2161,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
             _gemm_skinny[(m // block * (n // block) * split_k, )](
                 a, b, out, workspace, a_scale.view(torch.uint8), b_scale.view(torch.uint8), m, n, k,
                 k // 256 if skinny_uneven_split else k // split_k // block, split_k, skinny_group_m,
-                sf_layout == "cublas_blocked", UNEVEN_SPLIT=skinny_uneven_split,
+                sf_layout == "cublas_blocked", UNEVEN_SPLIT=skinny_uneven_split, SHAPE_M=m,
                 LOOP_UNROLL_FACTOR=8 if skinny_uneven_split else 1, num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
                 waves_per_eu=(1 if skinny_uneven_split or (m, n, k) == (1024, 1024, 24576) else 0),
                 disable_unclustered_high_rp_reschedule=(m, n, k) != (1024, 1024, 24576), reverse_local_assignment=(m, n,
@@ -2263,7 +2301,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     (2048, 3072, 15360): (("amdgpu-sched-strategy", "iterative-ilp"), ),
                     (2048, 24576, 6144): (("amdgpu-post-sched-strategy", "nop"), ),
                 }.get((m, n, k), ()), llvm_cl_opts=(("amdgpu-use-amdgpu-trackers", "false"),
-                                                    ("greedy-compact-slot-indexes", "false")))
+                                                    ("greedy-compact-slot-indexes", "false")), SHAPE_M=m)
             if split_k > 1 and not fused_split_reduce:
                 _reduce_split_k[(m // 32, n // 128)](workspace, out, m, n, split_k, 32, 128, STREAMING=(m, n, k) in {
                     (1024, 6144, 22656),
@@ -2276,7 +2314,8 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                                                                             _pack_scale_words(k, a_scale,
                                                                                               b_scale), num_warps=4,
                                                                             num_stages=1, matrix_instr_nonkdim=16,
-                                                                            disable_unclustered_high_rp_reschedule=True)
+                                                                            disable_unclustered_high_rp_reschedule=True,
+                                                                            SHAPE_M=m)
 
 
 def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
@@ -2322,8 +2361,8 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             k,
             split_k,
             short_block_m,
-            sf_layout == "mfma_preshuffled",
-            sf_layout == "cublas_blocked",
+            SHUFFLED=sf_layout == "mfma_preshuffled",
+            CUBLAS_BLOCKED=sf_layout == "cublas_blocked",
             num_warps=4,
             num_stages=1,
             matrix_instr_nonkdim=32,
@@ -2333,10 +2372,11 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             reverse_local_assignment=True,
             sink_insts_to_avoid_spills=True,
             mfma_vgpr_form=False,
+            SHAPE_M=m,
         )
         if split_k > 1:
             _reduce_split_k_masked[(triton.cdiv(m, 32), triton.cdiv(n, 128))](workspace, out, m, n, split_k, 32, 128,
-                                                                              num_warps=8)
+                                                                              num_warps=8, SHAPE_M=m)
         return out
     _gemm_m_masked[(triton.cdiv(m, 128) * triton.cdiv(n, 128), )](
         a,
@@ -2353,6 +2393,7 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
         num_stages=1,
         matrix_instr_nonkdim=16,
         disable_unclustered_high_rp_reschedule=True,
+        SHAPE_M=m,
     )
     return out
 
@@ -3385,7 +3426,7 @@ def _ns4_packed_scale_initial(SA, SB, pm, pn, first_panel, M: tl.constexpr, N: t
 
 
 @triton.jit
-def _ns4_fly_layout_copy(source, row_base, panel, destination, ROWS: tl.constexpr, LIMIT: tl.constexpr,
+def _ns4_fly_layout_copy(source, row_base, panel, destination, ROWS: tl.constexpr, LIMIT,
                          K: tl.constexpr):
     copy_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2) + ((2, ) if ROWS >= 64 else
@@ -5087,7 +5128,7 @@ def _gemm_native_cadence_split2(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N: 
 
 
 @triton.jit
-def _nshort_short_a_scale_pair(source, block, panel, LIMIT: tl.constexpr, K: tl.constexpr):
+def _nshort_short_a_scale_pair(source, block, panel, LIMIT, K: tl.constexpr):
     word_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (1, )),
         stride=((1, 2, 4, 8, 16, 0, 32, 64), (0, )),
@@ -5125,7 +5166,7 @@ def _nshort_short_b_scale_pair(source, block, panel, LIMIT: tl.constexpr, K: tl.
 
 
 @triton.jit
-def _nshort_short_natural_a_scale_word(source, block, panel, LIMIT: tl.constexpr, K: tl.constexpr):
+def _nshort_short_natural_a_scale_word(source, block, panel, LIMIT, K: tl.constexpr):
     word_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (1, )),
         stride=((1, 2, 4, 8, 16, 0, 32, 64), (0, )),
@@ -5154,7 +5195,7 @@ def _nshort_short_natural_dword_pair(
     source,
     rows,
     panel_pair,
-    LIMIT: tl.constexpr,
+    LIMIT,
     K: tl.constexpr,
 ):
     word_layout: tl.constexpr = tlx.layout(
@@ -5193,7 +5234,7 @@ def _nshort_short_natural_scale_word_pair(
     pm,
     pn,
     panel_pair,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -5235,7 +5276,7 @@ def _nshort_short_natural_dword_quad(
     source,
     rows,
     first_panel,
-    LIMIT: tl.constexpr,
+    LIMIT,
     K: tl.constexpr,
 ):
     word_layout: tl.constexpr = tlx.layout(
@@ -5262,7 +5303,7 @@ def _nshort_short_natural_scale_word_quad(
     pm,
     pn,
     first_panel,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -5308,7 +5349,7 @@ def _nshort_short_natural_scale_word_quad(
 
 
 @triton.jit
-def _nshort_short_scale_words(SA, SB, pm, pn, panel, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+def _nshort_short_scale_words(SA, SB, pm, pn, panel, M, N: tl.constexpr, K: tl.constexpr,
                               BLOCK_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
                               CUBLAS_BLOCKED: tl.constexpr = False):
     scale_layout: tl.constexpr = tlx.layout(
@@ -5397,7 +5438,7 @@ def _nshort_short_scale_words(SA, SB, pm, pn, panel, M: tl.constexpr, N: tl.cons
 
 
 @triton.jit
-def _nshort_short_publish(A, B, pm, pn, panel, a_stage_low, a_stage_high, b_stage, M: tl.constexpr, N: tl.constexpr,
+def _nshort_short_publish(A, B, pm, pn, panel, a_stage_low, a_stage_high, b_stage, M, N: tl.constexpr,
                           K: tl.constexpr, BLOCK_M: tl.constexpr):
     _ns4_fly_layout_copy(A, pm * BLOCK_M, panel, a_stage_low[0], 64, M, K)
     if BLOCK_M > 64:
@@ -5454,17 +5495,18 @@ def _nshort_short_dot(acc, a, b, sa_words, sb, half: tl.constexpr, mi: tl.conste
 
 
 @triton.jit
-def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                         SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
-                         CUBLAS_BLOCKED: tl.constexpr = False):
-    tl.static_assert(M <= 128 and N % 32 == 0)
+def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.constexpr,
+                         SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, SHAPE_M: tl.constexpr,
+                         SHUFFLED: tl.constexpr = False, CUBLAS_BLOCKED: tl.constexpr = False):
+    M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
+    tl.static_assert(SHAPE_M <= 128 and N % 32 == 0)
     tl.static_assert(K % 128 == 0)
     panels: tl.constexpr = triton.cdiv(K // 128, SPLIT_K)
     tl.static_assert(BLOCK_M == 64 or BLOCK_M == 96 or BLOCK_M == 128)
     m_tiles: tl.constexpr = BLOCK_M // 32
-    gm: tl.constexpr = triton.cdiv(M, BLOCK_M)
+    gm = tl.cdiv(M, BLOCK_M)
     gn: tl.constexpr = triton.cdiv(N, 128)
-    total: tl.constexpr = gm * gn
+    total = gm * gn
     raw_pid = tl.program_id(0)
     split_id = raw_pid // total
     pid = raw_pid % total
