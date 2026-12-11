@@ -28,11 +28,11 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from . import _sync as _S
-from ._exchange import _bf16_words
-from ._layout import BK, HP, NBN, NUM_STAGES, TMAX, TOPK, TREE, WEIGHT_EVICT
-from ._rows import _rcp
-from ._plan import DIMS
+from . import sync as _S
+from .exchange import _bf16_words
+from .layout import BK, HP, NBN, NUM_STAGES, TMAX, TOPK, TREE, WEIGHT_EVICT
+from .rows import _rcp
+from .plan import DIMS
 
 IS = tl.constexpr(DIMS.expert_inter)
 KT1 = tl.constexpr(8)
@@ -145,7 +145,7 @@ def _stage_b(b_tiles, b_scales, Q, S, rows, valid, rowlen: tl.constexpr, KTS: tl
 @triton.jit
 def _requant_words(H1W, HQ, HS, TS2, j, ERR, TMO: tl.constexpr):
     """moe_nvfp4's per-row NVFP4 requantization (linear scales) of slot j's 1024-value SiLU(gate) * up slice, read from
-    its marked H1 words (polled until all 1024 are written; block-uniform wait with a deadline, ``_sync``)."""
+    its marked H1 words (polled until all 1024 are written; block-uniform wait with a deadline, ``sync``)."""
     blk = tl.arange(0, IS // 16)
     e = tl.arange(0, 16)
     o = j * IS + blk[:, None] * 16 + e[None, :]
@@ -383,7 +383,7 @@ def _recv4(PEERS, ERR, rank, o, STRIDE: tl.constexpr, LOOP: tl.constexpr, TMO: t
     """The 4 sources' words at offsets ``o + p * STRIDE`` (p = 0..3; ``o`` any [R, C] offsets) of this rank's plane as
     four tensors of o's shape (the same elements of every source sit in the same thread, so the rank-order sum is
     elementwise); waits until no word is 0, then writes 0 back. Block-uniform wait (one reduction per poll) with a
-    deadline (``_sync``): giving up sets ERR_RECV here and ERR_PEER on every rank."""
+    deadline (``sync``): giving up sets ERR_RECV here and ERR_PEER on every rank."""
     OWN = _peer(PEERS, rank * (1 - LOOP))
     v0, v1, v2, v3 = _ld4(OWN, o, STRIDE)
     miss = _nmiss(v0, v1, v2, v3)

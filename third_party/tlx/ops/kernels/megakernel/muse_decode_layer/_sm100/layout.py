@@ -1,12 +1,12 @@
-"""Constants of the ``muse_decode_layer`` kernel: model dimensions (from ``_plan.DIMS``), the push-plane layout, the
+"""Constants of the ``muse_decode_layer`` kernel: model dimensions (from ``plan.DIMS``), the push-plane layout, the
 flag regions, the placement of row-sized stages and the weight ring."""
 
 import triton.language as tl
 
-from ._plan import ATT_SPLITS as _ATT_SPLITS
-from ._plan import DIMS
+from .plan import ATT_SPLITS as _ATT_SPLITS
+from .plan import DIMS
 
-# Model dimensions of one TP4 rank (``_plan.DIMS``).
+# Model dimensions of one TP4 rank (``plan.DIMS``).
 H = tl.constexpr(DIMS.hidden)
 HQ = tl.constexpr(DIMS.q_heads)
 HK = tl.constexpr(DIMS.kv_heads)
@@ -33,7 +33,7 @@ NBN = tl.constexpr(8)
 ATT_SPLITS = tl.constexpr(_ATT_SPLITS)
 # Poison word (after the four exchanges' planes of a 4-rank plane): set on every rank by a cross-rank deadline.
 POISON_OFF = tl.constexpr(2 * 4 * 8 * (4096 + 512 + 2048 + 1024))
-# Expert-TP partial slot rows (_experts): [phase][source rank][64 slots][4096 BF16], after the poison words.
+# Expert-TP partial slot rows (experts.py): [phase][source rank][64 slots][4096 BF16], after the poison words.
 X3T_OFF = tl.constexpr(2 * 4 * 8 * (4096 + 512 + 2048 + 1024) + 16)
 X3T_WORDS = 2 * 4 * 64 * 2048
 # FFN boundary partial sums: [phase][source rank][TMAX rows][CB receiving chunks][16 tiles x 4 sums], after X3T.

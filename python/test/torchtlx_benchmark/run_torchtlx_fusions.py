@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import pathlib
+import re
 import statistics
 import subprocess
 import sys
@@ -151,9 +152,24 @@ def compile_variant(case, inputs, variant):
                                        original.__defaults__, original.__closure__)
             model.__kwdefaults__ = original.__kwdefaults__
         compiled = torch.compile(model, fullgraph=True, options=config)
-        output = compiled(*inputs)
+        from torch._inductor.utils import run_and_get_code
+
+        output, code = run_and_get_code(compiled, *inputs)
     torch.cuda.synchronize()
-    return compiled, output
+    return compiled, output, "\n".join(code)
+
+
+def report_engagement(case, code) -> None:
+    """Print what the candidate's forward graph shipped, so a 1.0x row shows whether TLX was offered."""
+    kernels = sorted(set(re.findall(r"def (triton_\w+)\(", code)))
+    extern = sorted(set(re.findall(r"extern_kernels\.(\w+)\(", code)))
+    tlx = bool(re.search(r"\btlx[._]\w", code))
+    print(f"ENGAGED forward tlx_code={'yes' if tlx else 'no'} kernels={','.join(kernels) or '-'} "
+          f"extern={','.join(extern) or '-'}")
+    markers = getattr(case, "CANDIDATE_CODE_MARKERS", ())
+    if markers:
+        missing = [marker for marker in markers if marker not in code]
+        print("MARKERS PASS" if not missing else f"MARKERS MISS {missing}")
 
 
 def gradients(output, inputs, grad_inputs, grad_outputs):
@@ -207,9 +223,10 @@ def run_case(case, args) -> None:
     for i in grad_inputs:
         inputs[i].requires_grad_(True)
     torch._dynamo.reset()
-    compiled, outputs = {}, {}
+    compiled, outputs, code = {}, {}, {}
     for variant in ("baseline", "candidate"):
-        compiled[variant], outputs[variant] = compile_variant(case, inputs, variant)
+        compiled[variant], outputs[variant], code[variant] = compile_variant(case, inputs, variant)
+    report_engagement(case, code["candidate"])
     gate(case, "forward candidate vs baseline", outputs["candidate"], outputs["baseline"])
     if grad_inputs:
         run_backward(case, args, inputs, grad_inputs, outputs)

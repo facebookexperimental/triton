@@ -28,8 +28,8 @@ workspace is reset) are undefined, and every launch still completes.
 import triton
 import triton.language as tl
 
-from ._layout import POISON_OFF
-from ._plan import DIMS
+from .layout import POISON_OFF
+from .plan import DIMS
 
 ERR_RECV = tl.constexpr(1 << 1)  # this rank: a cross-rank receive gave up
 ERR_FLAG = tl.constexpr(1 << 2)  # this rank: a flag wait gave up
