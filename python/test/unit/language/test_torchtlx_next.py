@@ -1,0 +1,1941 @@
+# Owner(s): ["module: inductor"]
+"""Tests for TorchTLX Next, the TLX composition compiler prototype (``tlx.inductor.torchtlx_next``).
+
+CPU tests cover the four views and the strategy space; GPU tests run the
+generated kernels on Blackwell and compare them with an fp32 eager reference.
+
+Usage:
+    pytest python/test/unit/language/test_torchtlx_next.py
+"""
+
+import dataclasses
+import functools
+import types
+import unittest
+
+import torch
+
+try:
+    from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
+                                                                  partition, rewrite, semantic, strategy, tiling)
+    from triton.language.extra.tlx.inductor.torchtlx_next.lower import GemmConfig, RowConfig, Strategy, lower, region
+    from triton.language.extra.tlx.inductor.torchtlx_next.emit import render
+    from triton.language.extra.tlx.inductor.torchtlx_next.schedule import Channel, Task, Writer
+    from triton.language.extra.tlx.inductor.torchtlx_next.storage import Buffer, Space
+
+    HAS_NEXT, _WHY = True, ""
+except ImportError as e:
+    HAS_NEXT, _WHY = False, f"requires the TorchTLX Next package: {e}"
+
+aten = torch.ops.aten
+
+
+def _is_blackwell() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+
+
+def _linear(x, w, b):
+    acc = aten.matmul.default(
+        aten._to_copy.default(x, dtype=torch.float32),
+        aten.transpose.int(aten._to_copy.default(w, dtype=torch.float32), 0, 1),
+    )
+    return aten._to_copy.default(aten.add.Tensor(acc, aten._to_copy.default(b, dtype=torch.float32)),
+                                 dtype=torch.bfloat16)
+
+
+def two_linear_addcmul(x, w1, b1, w2, b2, residual):
+    """bf16(x + residual * linear(linear(x, w1, b1), w2, b2)), rounding to bf16 after each linear."""
+    projected = _linear(_linear(x, w1, b1), w2, b2)
+    mixed = aten.mul.Tensor(aten._to_copy.default(residual, dtype=torch.float32),
+                            aten._to_copy.default(projected, dtype=torch.float32))
+    out = aten.add.Tensor(aten._to_copy.default(x, dtype=torch.float32), mixed)
+    return aten._to_copy.default(out, dtype=torch.bfloat16)
+
+
+def _chain_with_hidden(x, w1, b1, w2, b2, residual):
+    """two_linear_addcmul that also returns the hidden linear, a public intermediate."""
+    hidden = _linear(x, w1, b1)
+    projected = _linear(hidden, w2, b2)
+    mixed = aten.mul.Tensor(aten._to_copy.default(residual, dtype=torch.float32),
+                            aten._to_copy.default(projected, dtype=torch.float32))
+    out = aten.add.Tensor(aten._to_copy.default(x, dtype=torch.float32), mixed)
+    return hidden, aten._to_copy.default(out, dtype=torch.bfloat16)
+
+
+def linear_rmsnorm_linear(x, w1, gamma, w2):
+    """linear -> RMSNorm(eps=1e-6) -> linear, all bf16 at the op boundaries."""
+    h = aten._to_copy.default(
+        aten.mm.default(aten._to_copy.default(x, dtype=torch.float32),
+                        aten.t.default(aten._to_copy.default(w1, dtype=torch.float32))), dtype=torch.bfloat16)
+    hf = aten._to_copy.default(h, dtype=torch.float32)
+    ms = aten.mean.dim(aten.mul.Tensor(hf, hf), [-1], True)
+    rstd = aten.rsqrt.default(aten.add.Tensor(ms, 1e-6))
+    n = aten.mul.Tensor(aten.mul.Tensor(hf, rstd), aten._to_copy.default(gamma, dtype=torch.float32))
+    nb = aten._to_copy.default(n, dtype=torch.bfloat16)
+    y = aten.mm.default(aten._to_copy.default(nb, dtype=torch.float32),
+                        aten.t.default(aten._to_copy.default(w2, dtype=torch.float32)))
+    return aten._to_copy.default(y, dtype=torch.bfloat16)
+
+
+def transpose_bmm_bmm(g, e):
+    """z = e^T @ g and y = e @ z per batch element; z is returned and reused, rounded once to bf16."""
+    z = aten.bmm.default(aten.transpose.int(e, 1, 2), g)
+    return z, aten.bmm.default(e, z)
+
+
+def transpose_bmm_bmm_float_z(g, e):
+    z = aten.bmm.default(aten.transpose.int(e, 1, 2), g)
+    return aten._to_copy.default(z, dtype=torch.float32), aten.bmm.default(e, z)
+
+
+def mm_mean_mm(x, w1, w2):
+    """GEMM1's output feeds GEMM2 and a public row mean over the streamed axis."""
+    h = aten.mm.default(x, aten.t.default(w1))
+    return aten.mean.dim(aten._to_copy.default(h, dtype=torch.float32), [-1]), aten.mm.default(h, aten.t.default(w2))
+
+
+def mm_unsqueezed(x, w):
+    return aten.unsqueeze.default(aten.mm.default(x, w), -1)
+
+
+def _mean_inputs(device="cpu"):
+    g = torch.Generator().manual_seed(5)
+    return tuple(t.bfloat16().to(device)
+                 for t in (torch.randn(256, 256, generator=g), torch.randn(512, 256, generator=g) * 256**-0.5,
+                           torch.randn(512, 512, generator=g) * 512**-0.5))
+
+
+def _mean_stream(prog, h_splits):
+    c1, c2 = prog.contracts()
+    return Strategy(
+        {
+            c1.out: GemmConfig(128, 128, 64, 2, mainloop="tlx_ops_collab"), c2.out: GemmConfig(
+                128, 128, 0, 2, n_per_program=1, mainloop="tlx_ops_collab", h_splits=h_splits)
+        }, {(c1.out, c2.out): tiling.ChainMode.STREAM}, recipes={(c1.out, c2.out): "stream_contraction_chain"})
+
+
+def _slab_inputs(b=4, n=200, d=256, k=96, device="cpu"):
+    gen = torch.Generator().manual_seed(2)
+    g = (torch.randn(b, n, k, generator=gen) * 0.1).bfloat16().to(device)
+    e = (torch.randn(b, n, d, generator=gen) * 0.1).bfloat16().to(device)
+    return g, e
+
+
+def gemm_silu_gemm(x, w1, w2):
+    """Held-out control: y = silu(x @ w1^T) @ w2^T, bf16 at op boundaries (ATen rounds after each op)."""
+    h = aten.silu.default(aten.mm.default(x, aten.t.default(w1)))
+    return aten.mm.default(h, aten.t.default(w2))
+
+
+def _silu_inputs(m=256, k=256, h=512, n=256, device="cpu"):
+    g = torch.Generator().manual_seed(4)
+    return tuple(t.bfloat16().to(device)
+                 for t in (torch.randn(m, k, generator=g), torch.randn(h, k, generator=g) * k**-0.5,
+                           torch.randn(n, h, generator=g) * h**-0.5))
+
+
+def _chain_inputs(m, k, h, n, device="cpu", seed=0):
+    # The addcmul residual adds x, so the output width n equals the input width k.
+    g = torch.Generator(device="cpu").manual_seed(seed)
+
+    def r(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=g) * scale).to(torch.bfloat16).to(device)
+
+    return (r(m, k), r(h, k, scale=k**-0.5), r(h, scale=0.1), r(n, h, scale=h**-0.5), r(n, scale=0.1), r(m, n))
+
+
+def _layer_norm(x, weight, bias, eps=1e-5):
+    """Affine LayerNorm over the last axis in fp32, rounded once to bf16; mean and rstd stay fp32."""
+    xf = aten._to_copy.default(x, dtype=torch.float32)
+    mean = aten.mean.dim(xf, [-1], True)
+    centered = aten.sub.Tensor(xf, mean)
+    rstd = aten.rsqrt.default(aten.add.Scalar(aten.mean.dim(aten.mul.Tensor(centered, centered), [-1], True), eps))
+    y = aten.add.Tensor(
+        aten.mul.Tensor(aten.mul.Tensor(centered, rstd), aten._to_copy.default(weight, dtype=torch.float32)),
+        aten._to_copy.default(bias, dtype=torch.float32))
+    return aten._to_copy.default(y, dtype=torch.bfloat16), mean, rstd
+
+
+def linear_layernorm_linear_layernorm(x, w1, b1, g1, be1, w2, b2, g2, be2):
+    """linear -> LayerNorm -> linear -> LayerNorm; every intermediate is public."""
+    h = _linear(x, w1, b1)
+    hn, hmean, hrstd = _layer_norm(h, g1, be1)
+    y = _linear(hn, w2, b2)
+    yn, ymean, yrstd = _layer_norm(y, g2, be2)
+    return h, hn, hmean, hrstd, y, yn, ymean, yrstd
+
+
+def _linear_as(x, w, b, dtype):
+    acc = aten.matmul.default(aten._to_copy.default(x, dtype=torch.float32),
+                              aten.transpose.int(aten._to_copy.default(w, dtype=torch.float32), 0, 1))
+    return aten._to_copy.default(aten.add.Tensor(acc, aten._to_copy.default(b, dtype=torch.float32)), dtype=dtype)
+
+
+def _layer_norm_as(x, weight, bias, dtype, eps=1e-5):
+    xf = aten._to_copy.default(x, dtype=torch.float32)
+    mean = aten.mean.dim(xf, [-1], True)
+    centered = aten.sub.Tensor(xf, mean)
+    rstd = aten.rsqrt.default(aten.add.Scalar(aten.mean.dim(aten.mul.Tensor(centered, centered), [-1], True), eps))
+    y = aten.add.Tensor(
+        aten.mul.Tensor(aten.mul.Tensor(centered, rstd), aten._to_copy.default(weight, dtype=torch.float32)),
+        aten._to_copy.default(bias, dtype=torch.float32))
+    return aten._to_copy.default(y, dtype=dtype), mean, rstd
+
+
+def fp16_linear_layernorm_linear_layernorm(x, w1, b1, g1, be1, w2, b2, g2, be2):
+    """The LayerNorm chain rounding to fp16 at every op boundary."""
+    h = _linear_as(x, w1, b1, torch.float16)
+    hn, hmean, hrstd = _layer_norm_as(h, g1, be1, torch.float16)
+    y = _linear_as(hn, w2, b2, torch.float16)
+    yn, ymean, yrstd = _layer_norm_as(y, g2, be2, torch.float16)
+    return h, hn, hmean, hrstd, y, yn, ymean, yrstd
+
+
+def linear_layernorm(x, w, b, g, be):
+    """linear -> LayerNorm over the linear's output row (two reduction levels)."""
+    return _layer_norm(_linear(x, w, b), g, be)
+
+
+def fp32_layer_norm(x, weight, bias):
+    """LayerNorm of fp32 rows: no 16-bit rounding bounds how small the variance is against the mean."""
+    return _layer_norm_as(x, weight, bias, torch.float32)
+
+
+def _ln_inputs(m=256, k=512, h=256, n=384, device="cpu"):
+    g = torch.Generator().manual_seed(2)
+
+    def r(*shape, scale=1.0, shift=0.0):
+        return (torch.randn(*shape, generator=g) * scale + shift).bfloat16().to(device)
+
+    return (r(m, k), r(h, k, scale=k**-0.5), r(h, scale=0.5, shift=0.2), r(h, scale=0.1, shift=1.0), r(h, scale=0.1),
+            r(n, h, scale=h**-0.5), r(n, scale=0.5, shift=-0.3), r(n, scale=0.1, shift=1.0), r(n, scale=0.1))
+
+
+def _reference(fn, inputs):
+    """Run the ATen program in eager on the inputs' device."""
+    return fn(*inputs)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestSemantic(unittest.TestCase):
+
+    def test_axis_binding_two_linear(self):
+        prog = rewrite.canonicalize(semantic.trace(two_linear_addcmul, _chain_inputs(128, 256, 128, 256)))
+        c1, c2 = prog.contracts()
+        r1, r2 = tiling.axis_roles(prog, c1), tiling.axis_roles(prog, c2)
+        self.assertEqual(r2.k, r1.n)
+        self.assertEqual(r2.m, r1.m)
+        # Upcasts feeding the contractions fold away: operands are the bf16 values.
+        self.assertEqual(c1.lhs, "x")
+        self.assertEqual(prog.values[c2.lhs].dtype, torch.bfloat16)
+        edges = tiling.chain_edges(prog)
+        self.assertEqual([(e.producer, e.consumer, e.bound) for e in edges], [(c1.out, c2.out, r1.n)])
+
+    def test_rmsnorm_forces_full_row_without_rewrite(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        (edge, ) = tiling.chain_edges(prog)
+        self.assertTrue(edge.reductions)
+        self.assertNotIn(tiling.ChainMode.STREAM, tiling.legal_modes(edge, prog, {edge.bound: 64}))
+
+    def test_row_scale_commute_unlocks_stream(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        self.assertEqual(rw.numerics, rewrite.Numerics.ROUNDING_POINT_MOVED)
+        self.assertTrue(rw.numerics.needs_accuracy_check)
+        (edge, ) = tiling.chain_edges(rw.program)
+        self.assertFalse(edge.reductions)
+        self.assertIn(tiling.ChainMode.STREAM, tiling.legal_modes(edge, rw.program, {edge.bound: 64}))
+
+
+def _rms_inputs(m=256, k=256, h=512, n=256):
+    g = torch.Generator().manual_seed(1)
+    return (torch.randn(m, k, generator=g).bfloat16(), (torch.randn(h, k, generator=g) * k**-0.5).bfloat16(),
+            (1 + 0.1 * torch.randn(h, generator=g)).bfloat16(), (torch.randn(n, h, generator=g) * h**-0.5).bfloat16())
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestLowering(unittest.TestCase):
+
+    def _prog(self, m=256, k=512, h=256, n=512):
+        return rewrite.canonicalize(semantic.trace(two_linear_addcmul, _chain_inputs(m, k, h, n)))
+
+    def test_regions(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        self.assertEqual([op.fn for op in region(prog, c1.out)], ["cast", "add", "cast"])
+        self.assertIn(prog.outputs[0], [op.out for op in region(prog, c2.out)])
+
+    def test_both_modes_are_candidates_and_fit(self):
+        notes = {c.strategy.note for c in strategy.candidates(self._prog())}
+        self.assertTrue(any("stream" in n for n in notes))
+        self.assertTrue(any("materialize" in n for n in notes))
+
+    def test_stream_renders_six_roles_and_no_hidden_store(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        s = Strategy({c1.out: GemmConfig(64, 64, 128, 2), c2.out: GemmConfig(64, 128, 0, 2, 2)},
+                     {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        lowered = lower(prog, s)
+        self.assertEqual(len(lowered.launches), 1)
+        self.assertEqual(lowered.scratch, [])
+        src = render(lowered)
+        compile(src, "<compose>", "exec")
+        self.assertEqual(src.count("with tlx.async_task("), 6)
+        self.assertNotIn(f"{c2.lhs}_out_ptr", src)
+
+    def test_stream_gemm2_runs_the_tlx_ops_mma_role(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        s = Strategy(
+            {
+                c1.out: GemmConfig(64, 64, 128, 2, mainloop="tlx_ops_collab"), c2.out: GemmConfig(
+                    64, 128, 0, 1, 2, mainloop="tlx_ops_collab")
+            }, {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        (launch, ) = lower(prog, s).launches
+        mma2 = next(t for t in launch.kernel.tasks if t.name == "mma2").body.text()
+        # One A (the hidden tile) feeds NT pieces; GEMM1 and GEMM2 share tlx.ops' MMA role.
+        self.assertIn("_process_tile_mma_inner(0, H_LOCAL,", mma2)
+        self.assertIn("A_BUFFERS=1, A_empty_bars=hid_empty, N_PIECES=NT", mma2)
+        self.assertNotIn("async_dot", mma2)
+        ring2 = next(c for c in launch.kernel.channels if c.name == "ring2")
+        self.assertEqual((ring2.depth, ring2.pieces), (1, 2))
+        compile(render(lower(prog, s)), "<compose>", "exec")
+
+    def test_over_budget_strategy_is_rejected(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        big = GemmConfig(128, 256, 128, 6)
+        with self.assertRaises(NotImplementedError):
+            lower(prog, Strategy({c1.out: big, c2.out: big}, {(c1.out, c2.out): tiling.ChainMode.MATERIALIZE}))
+
+    def test_describe_lists_decisions(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        cfg = GemmConfig(64, 128, 128, 6, epi_slices=1, mainloop="tlx_ops_collab", num_ctas=2)
+        plan = api.build(
+            prog,
+            Strategy({c1.out: cfg, c2.out: GemmConfig(128, 128, 64, 3, epi_slices=2)},
+                     {(c1.out, c2.out): tiling.ChainMode.MATERIALIZE}))
+        text = plan.describe()
+        self.assertIn("reuses tlx.ops _process_tile_mma_inner", text)
+        self.assertIn("hbm intermediate", text)
+        self.assertIn("alias of buffers_A", text)
+
+    def test_materialize_writes_scratch(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        cfg = GemmConfig(epi_slices=2)
+        s = Strategy({c1.out: cfg, c2.out: cfg}, {(c1.out, c2.out): tiling.ChainMode.MATERIALIZE})
+        lowered = lower(prog, s)
+        self.assertEqual(len(lowered.launches), 2)
+        self.assertEqual(lowered.scratch, [c2.lhs])
+        compile(render(lowered), "<compose>", "exec")
+
+    def test_estimate_prefers_materialize_when_recompute_dominates(self):
+        # n / (BN * NT) consumer groups each recompute GEMM1: materializing wins.
+        best = strategy.candidates(self._prog(256, 8192, 256, 8192))[0]
+        self.assertIn("materialize", best.strategy.note)
+
+    def test_stream_recompute_is_counted(self):
+        m, k, h, n = 256, 1024, 256, 1024
+        prog = self._prog(m, k, h, n)
+        c1, c2 = prog.contracts()
+        s = Strategy({c1.out: GemmConfig(64, 64, 128, 2), c2.out: GemmConfig(64, 128, 0, 2, 2)},
+                     {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        groups = n // (128 * 2)
+        self.assertEqual(sum(strategy.launch_flops(l) for l in lower(prog, s).launches),
+                         2.0 * m * h * k * groups + 2.0 * m * n * h)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestSemanticContracts(unittest.TestCase):
+    """Confirms review findings on tracing and rewrite semantics against eager ATen on CPU."""
+
+    def test_addmm_rejects_alpha_beta(self):
+        a, b, bias = torch.randn(8, 16).bfloat16(), torch.randn(16, 4).bfloat16(), torch.randn(4).bfloat16()
+
+        def addmm_with(kw):
+            return lambda x, y, z: aten.addmm.default(z, x, y, **kw)
+
+        for kw in ({"beta": 2.0}, {"alpha": 0.5}):
+            with self.assertRaises(NotImplementedError):
+                semantic.trace(addmm_with(kw), (a, b, bias))
+
+    def test_unmodeled_kwargs_are_rejected(self):
+        a, b = torch.randn(8, 16).bfloat16(), torch.randn(8, 16).bfloat16()
+        for fn in (lambda x, y: aten.add.Tensor(x, y, alpha=2), lambda x, y: aten.sub.Tensor(x, y, alpha=0.5),
+                   lambda x, y: aten.mean.dim(aten.add.Tensor(x, y), [-1], True, dtype=torch.float32)):
+            with self.assertRaises(NotImplementedError):
+                semantic.trace(fn, (a, b))
+
+    def test_check_outputs_non_finite_policy(self):
+        ref = torch.randn(8, 8)
+        ref[1, 2], ref[3, 4], ref[5, 6] = float("nan"), float("inf"), float("-inf")
+        self.assertEqual(api.check_outputs(ref.clone(), ref, [1e-3])[0], 0.0)  # matching NaN and infs pass
+        for i, j, v in ((1, 2, 0.0), (0, 0, float("nan")), (3, 4, float("-inf")), (5, 6, 1.0)):
+            bad = ref.clone()
+            bad[i, j] = v
+            self.assertEqual(api.check_outputs(bad, ref, [1e-3])[0], float("inf"), (i, j, v))
+
+    def test_check_outputs_structure_nan_and_local_errors(self):
+        ref = torch.randn(64, 32)
+        ok, _ = api.check_outputs(ref.clone(), ref, [1e-3])
+        self.assertEqual(ok, 0.0)
+        bad_nan = ref.clone()
+        bad_nan[3, 4] = float("nan")
+        self.assertEqual(api.check_outputs(bad_nan, ref, [1e-3])[0], float("inf"))
+        self.assertEqual(api.check_outputs((ref, ref), (ref, ), [1e-3])[0], float("inf"))
+        self.assertEqual(api.check_outputs(ref[:32], ref, [1e-3])[0], float("inf"))
+        self.assertEqual(api.check_outputs(ref.double(), ref, [1e-3])[0], float("inf"))
+        # One small-magnitude row wrong by 50% of its scale: invisible globally, caught per row.
+        scaled = ref.clone()
+        scaled[7] *= 0.01
+        wrong = scaled.clone()
+        wrong[7] *= 1.5
+        self.assertLess(((wrong - scaled).abs().max() / scaled.abs().max()).item(), 2e-2)
+        self.assertGreater(api.check_outputs(wrong, scaled, [2e-2])[0], 1.0)
+
+    def test_addmm_rounds_once(self):
+        g = torch.Generator().manual_seed(3)
+        a, b = torch.randn(64, 256, generator=g).bfloat16(), torch.randn(256, 32, generator=g).bfloat16()
+        bias = (torch.randn(32, generator=g) * 4).bfloat16()
+        prog = rewrite.canonicalize(semantic.trace(lambda x, y, z: aten.addmm.default(z, x, y), (a, b, bias)))
+        casts = [op for op in prog.ops if getattr(op, "fn", None) == "cast" and op.dtype == torch.bfloat16]
+        self.assertEqual(len(casts), 1)
+        (out, ) = semantic.evaluate(prog, (a, b, bias))
+        once = (a.float() @ b.float() + bias.float()).bfloat16()
+        twice = ((a.float() @ b.float()).bfloat16().float() + bias.float()).bfloat16()
+        self.assertLess((out.float() - once.float()).abs().max().item(),
+                        (twice.float() - once.float()).abs().max().item())
+
+    def test_evaluate_matches_eager(self):
+        for fn, inputs in ((two_linear_addcmul, _chain_inputs(64, 128, 64, 128)),
+                           (linear_rmsnorm_linear, _rms_inputs(64, 128, 128,
+                                                               64)), (transpose_bmm_bmm, _slab_inputs(2, 40))):
+            prog = rewrite.canonicalize(semantic.trace(fn, inputs))
+            ref = fn(*inputs)
+            ref = ref if isinstance(ref, tuple) else (ref, )
+            for got, want in zip(semantic.evaluate(prog, inputs), ref):
+                torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+
+    def test_rewrite_numerics_classes(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        self.assertEqual(rw.numerics, rewrite.Numerics.ROUNDING_POINT_MOVED)
+        self.assertFalse(rewrite.Numerics.ACCUMULATION_ORDER.needs_accuracy_check)
+        self.assertTrue(rewrite.Numerics.FP32_REASSOCIATION.needs_accuracy_check)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestHeldOutSiluChain(unittest.TestCase):
+    """Experiment 1: a pattern not used to build the foundation; only the op table was extended."""
+
+    def test_stream_is_legal_and_semantics_match(self):
+        inputs = _silu_inputs()
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, inputs))
+        (edge, ) = tiling.chain_edges(prog)
+        self.assertIn(tiling.ChainMode.STREAM, tiling.legal_modes(edge, prog, {edge.bound: 64}))
+        (got, ) = semantic.evaluate(prog, inputs)
+        torch.testing.assert_close(got.float(), gemm_silu_gemm(*inputs).float(), atol=2e-2, rtol=2e-2)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestNormChain(unittest.TestCase):
+
+    def test_as_traced_materializes_through_a_row_kernel(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        lowerable = {label: strategy.candidates(p) for label, p, _ in strategy.variants(prog, allow_sampled=True)}
+        self.assertTrue(any(label.startswith("commute_row_scale") and c for label, c in lowerable.items()))
+        # As traced, the RMSNorm cannot stream; GEMM1's epilogue stops at the row reduction and a row kernel runs it.
+        self.assertEqual({tuple(c.strategy.modes) for c in lowerable["as-traced"]}, {()})
+        launches = lowerable["as-traced"][0].lowered.launches
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in launches], [False, True, False])
+
+    def test_sampled_rewrites_need_opt_in(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        self.assertIs(rw.guarantee, rewrite.Guarantee.SAMPLED)
+        # Numerical legality: off by default. Execution feasibility (STREAM) is decided separately.
+        self.assertEqual([label for label, _, _ in strategy.variants(prog)], ["as-traced"])
+        opted = [label for label, _, _ in strategy.variants(prog, allow_sampled=True)]
+        self.assertTrue(any(label.startswith("commute_row_scale [sampled]") for label in opted))
+        self.assertIn("commute_row_scale [sampled]", api.legality(prog))
+
+    def test_stream_partition_moves_rstd_to_the_epilogue(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        c1, c2 = rw.program.contracts()
+        from triton.language.extra.tlx.inductor.torchtlx_next.lower import stream_partition
+
+        part = stream_partition(rw.program, c1, c2)
+        self.assertEqual([r.fn for r in part.reduces], ["mean"])
+        self.assertEqual(len(part.rows), 1)
+        self.assertIn(part.rows[0], [a for op in part.epilogue for a in op.inputs])
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestDeferredEpilogue(unittest.TestCase):
+
+    def _prog(self):
+        return rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs()))
+
+    def test_semantics_match_eager(self):
+        inputs = _ln_inputs()
+        for out, ref in zip(semantic.evaluate(self._prog(), inputs), linear_layernorm_linear_layernorm(*inputs)):
+            torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    def test_epilogue_stops_at_the_row_reduction(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        # Bias add and rounding stay in the GEMM; the upcast that only feeds the LayerNorm moves with it.
+        self.assertEqual([op.fn for op in region(prog, c1.out)], ["cast", "add", "cast"])
+        self.assertEqual([op.fn for op in region(prog, c2.out)], ["cast", "add", "cast"])
+
+    def test_gemm_row_gemm_row(self):
+        prog = self._prog()
+        c1, c2 = prog.contracts()
+        # Narrow tiles: both LayerNorms defer to row kernels.
+        narrow = Strategy({c1.out: GemmConfig(128, 128, 64, 3), c2.out: GemmConfig(128, 128, 64, 3)})
+        lowered = lower(prog, narrow)
+        launches = lowered.launches
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in launches], [False, True, False, True])
+        self.assertEqual(lowered.scratch, [])
+        # Rows this narrow stay in registers: two reductions (mean, then variance), no sweeps.
+        body = launches[1].kernel.body.text()
+        self.assertEqual((body.count("tl.sum("), body.count("for ci in range(")), (2, 0))
+        # The best-ranked plan covers GEMM1's 256-wide row with one tile: LayerNorm 1 completes in its epilogue.
+        (cand, *_) = strategy.candidates(prog)
+        self.assertTrue(cand.strategy.configs[c1.out].row_epilogue)
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches], [False, False, True])
+
+    def _rows(self, prog, mode):
+        c1, c2 = prog.contracts()
+        cfg = RowConfig(mode)
+        s = Strategy({c1.out: GemmConfig(128, 128, 64, 3), c2.out: GemmConfig(128, 128, 64, 3)},
+                     rows={c1.out: cfg, c2.out: cfg})
+        return lower(prog, s).launches[1].kernel.body.text()
+
+    def test_chunked_rows_sweep_once_per_reduction_level(self):
+        # Mean sweep, variance sweep, then the sweep that normalizes and stores the row.
+        self.assertEqual(self._rows(self._prog(), "chunked").count("for ci in range("), 3)
+
+    def test_legality_report_explains_forced_materialize(self):
+        report = api.legality(self._prog())
+        self.assertIn("all materialize", report)
+        self.assertIn("rows after", report)
+        self.assertIn("variant uncenter_second_moment [sampled]", report)
+
+    def test_one_pass_moments_merge_reduction_levels(self):
+        prog = self._prog()
+        (rw, ) = rewrite.uncenter_second_moment(prog)
+        self.assertEqual(rw.numerics, rewrite.Numerics.FP32_REASSOCIATION)
+        self.assertTrue(rw.numerics.needs_accuracy_check)
+        inputs = _ln_inputs()
+        for out, ref in zip(semantic.evaluate(rw.program, inputs), linear_layernorm_linear_layernorm(*inputs)):
+            torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+        # Mean and mean of squares share one sweep; the normalized row needs a second.
+        self.assertEqual(self._rows(rw.program, "chunked").count("for ci in range("), 2)
+        self.assertEqual(self._rows(rw.program, "chunked").count("tl.sum("), 2)
+        self.assertIn("uncenter_second_moment [sampled]",
+                      {label.split(":")[0]
+                       for label, _, _ in strategy.variants(prog, allow_sampled=True)})
+
+
+def rmsnorm_linear(x, gamma, w):
+    """RMSNorm over the input's rows, then a linear: the reduction feeds the GEMM's operand, not its epilogue."""
+    xf = aten._to_copy.default(x, dtype=torch.float32)
+    rstd = aten.rsqrt.default(aten.add.Scalar(aten.mean.dim(aten.mul.Tensor(xf, xf), [-1], True), 1e-6))
+    n = aten._to_copy.default(
+        aten.mul.Tensor(aten.mul.Tensor(xf, rstd), aten._to_copy.default(gamma, dtype=torch.float32)),
+        dtype=torch.bfloat16)
+    return aten.mm.default(n, aten.t.default(w)), rstd
+
+
+def gated_square(x, w):
+    """``2x * sigmoid(x @ w)`` with a square ``w``: broadcasting ties w's two dims to one named axis."""
+    xf = aten._to_copy.default(x, dtype=torch.float32)
+    p = aten.mm.default(xf, aten._to_copy.default(w, dtype=torch.float32))
+    return aten.mul.Tensor(aten.mul.Scalar(xf, 2.0), aten.sigmoid.default(p))
+
+
+def _gemm_norm_inputs(m=512, k=256, n=256, device="cpu"):
+    g = torch.Generator().manual_seed(4)
+
+    def r(*shape, scale=1.0, shift=0.0):
+        return (torch.randn(*shape, generator=g) * scale + shift).bfloat16().to(device)
+
+    return r(m, k), r(n, k, scale=k**-0.5), r(n, scale=0.5), r(n, scale=0.1, shift=1.0), r(n, scale=0.1)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestRowEpilogue(unittest.TestCase):
+
+    def test_reduction_boundary_follows_tile_coverage(self):
+        # The same Program: the LayerNorm defers when the tile is narrower than the row, completes in the tile
+        # when it covers it.
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, _gemm_norm_inputs()))
+        (c, ) = prog.contracts()
+        from triton.language.extra.tlx.inductor.torchtlx_next.lower import Reduce as _Reduce
+
+        self.assertFalse(any(isinstance(op, _Reduce) for op in region(prog, c.out)))
+        self.assertEqual(sum(isinstance(op, _Reduce) for op in region(prog, c.out, full_row=True)), 2)
+        narrow = lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)})).launches
+        covering = lower(prog, Strategy({c.out: GemmConfig(128, 256, 64, 2, epi_slices=4, row_epilogue=True)})).launches
+        self.assertEqual((len(narrow), len(covering)), (2, 1))
+        with self.assertRaises(NotImplementedError):
+            lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3, row_epilogue=True)}))
+        self.assertTrue(any(c2.strategy.configs[c.out].row_epilogue for c2 in strategy.candidates(prog, per_unit=200)))
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestSplitK(unittest.TestCase):
+
+    def test_split_partials_feed_the_row_kernel(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        s = Strategy({
+            c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False), c2.out:
+            GemmConfig(128, 128, 64, 3)
+        })
+        lowered = lower(prog, s)
+        gemm1, rows1 = lowered.launches[:2]
+        # GEMM1 keeps only the partial sums; its whole epilogue (bias, rounding, LayerNorm) moves to the row kernel,
+        # which sums the partials first. The raw accumulator is never materialized.
+        self.assertEqual(gemm1.workspaces, {"torchtlx_next_k0_partials": (4 * 256 * 256, "torch.float32", False)})
+        self.assertIn("_compute_k_tile_range", gemm1.kernel.render())
+        self.assertIn("torchtlx_next_k0_partials", rows1.args)
+        self.assertIn("for q in tl.static_range(4):", rows1.kernel.body.text())
+        self.assertNotIn(c1.out, lowered.scratch)
+        self.assertEqual([op.fn for op in region(prog, c1.out, split=True)], [])
+        with self.assertRaises(NotImplementedError):
+            lower(prog, dataclasses.replace(s, configs={**s.configs, c1.out: GemmConfig(128, 128, 64, 3, split_k=4)}))
+
+    def test_split_k_and_h_split_share_one_partition_mechanism(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        s = Strategy({
+            c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False), c2.out:
+            GemmConfig(128, 128, 64, 3)
+        })
+        split_k = lower(prog, s).launches[0].partition
+        self.assertEqual((split_k.parts, split_k.partials[0].extents), (4, (256, 256)))
+        self.assertEqual(split_k.combine_kernel, "torchtlx_next_k1")
+        # The whole epilogue runs after the combine: bias, the rounding point and LayerNorm's two means.
+        self.assertEqual(split_k.downstream.count("mean"), 2)
+        rms = rewrite.commute_row_scale(rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs())))[0]
+        d1, d2 = rms.program.contracts()
+        hs = Strategy({d1.out: GemmConfig(128, 64, 64, 3), d2.out: GemmConfig(128, 128, 0, 2, 2, h_splits=2)},
+                      {(d1.out, d2.out): tiling.ChainMode.STREAM})
+        stream, combine = lower(rms.program, hs).launches
+        h = stream.partition
+        # GEMM2's accumulator and the row sum of squares, both partials of the split bound axis.
+        self.assertEqual([p.extents for p in h.partials], [(256, 256), (256, )])
+        self.assertEqual([p.scale for p in h.partials], [None, 512])
+        self.assertEqual(h.combine_kernel, combine.kernel.name)
+        self.assertEqual(combine.workspace_reads, {p.workspace: (1, p.bytes()) for p in h.partials})
+        self.assertIs(type(h.partials[0]), type(split_k.partials[0]))
+        self.assertIn("partition", api.build(rms.program, hs).describe())
+        with self.assertRaises(ValueError):
+            partition.Partial("v", "ws", 1, (4, 4))
+        with self.assertRaises(NotImplementedError):
+            partition.Partial("v", "ws", 2, (4, 4), dtype="bf16")
+
+    def test_partial_contract_is_honored_by_every_realization(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, _ = prog.contracts()
+        r = tiling.axis_roles(prog, c1)
+        ext = (prog.axes[r.m], prog.axes[r.n])
+        ws = torch.randn(4 * ext[0] * ext[1])
+        for scale in (None, 8):
+            p = partition.Partial(c1.out, "ws", 4, ext, scale=scale)
+            want = ws.view(4, *ext).sum(0) / (scale or 1)
+            torch.testing.assert_close(p.reference_combine(ws), want)
+            # The Inductor realization combines through the same contract (scale included).
+            fn = inductor.row_function(prog, [], [c1.out], [], {c1.out: p})
+            torch.testing.assert_close(fn(ws)[0], want)
+            # The generated combine divides by the same scale after the fixed-order sum.
+            w = Writer()
+            self.assertEqual(p.combined(w, "ptr", "acc"), f"(acc / {scale}.0)" if scale else "acc")
+            self.assertIn("for q in tl.static_range(4):", w.text())
+        p = partition.Partial(c1.out, "ws", 4, ext)
+        with self.assertRaises(ValueError):
+            p.reference_combine(ws.bfloat16())
+        with self.assertRaises(NotImplementedError):
+            p.check_value(torch.bfloat16, ext)
+        with self.assertRaises(NotImplementedError):
+            p.check_value(torch.float32, (ext[0], ext[1] * 2))
+
+    def test_partition_producer_and_consumer_agree(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        gemm = GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False)
+        for rows in (RowConfig(), RowConfig("chunked", 1, 128, 1, 1), RowConfig("inductor")):
+            launches = lower(prog, Strategy({c1.out: gemm, c2.out: GemmConfig(128, 128, 64, 3)}, rows={c1.out: rows}),
+                             configs=_rows_configs("generated", "inductor"))
+            producer = launches.launches[0]
+            consumer = next(x for x in launches.launches if x.kernel.name == producer.partition.combine_kernel)
+            self.assertEqual(consumer.combines, producer.partition.partials)
+            producer.partition.check(producer, consumer)
+            # A chunked multi-sweep realization may read the partials more than once; the record says how often.
+            passes = consumer.workspace_reads[producer.partition.partials[0].workspace][0]
+            self.assertGreaterEqual(passes, 1)
+        bad = dataclasses.replace(consumer, workspace_reads={})
+        with self.assertRaisesRegex(ValueError, "reads"):
+            producer.partition.check(producer, bad)
+        with self.assertRaisesRegex(ValueError, "allocated"):
+            producer.partition.check(dataclasses.replace(producer, workspaces={}), consumer)
+        with self.assertRaisesRegex(ValueError, "does not realize"):
+            producer.partition.check(producer, dataclasses.replace(consumer, combines=()))
+
+    def test_row_realization_is_governed_by_configs(self):
+        g = torch.Generator().manual_seed(3)
+        inputs = (torch.randn(256, 512, generator=g).bfloat16(), (1 + 0.1 * torch.randn(512, generator=g)).bfloat16(),
+                  (torch.randn(384, 512, generator=g) * 512**-0.5).bfloat16())
+        prog = rewrite.canonicalize(semantic.trace(rmsnorm_linear, inputs))
+        (c, ) = prog.contracts()
+        d = default_configs.default_configs()
+        only = dataclasses.replace(d, scheduling=dataclasses.replace(d.scheduling, row_realizations=("inductor", )))
+        s = Strategy({c.out: GemmConfig(128, 128, 64, 3)})
+        # The prologue norm is a row unit the search does not tune: its default comes from the Configs.
+        kinds = [type(x.kernel).__name__ for x in lower(prog, s, configs=only).launches]
+        self.assertEqual(kinds, ["ExternalKernel", "KernelIR"])
+        self.assertEqual([type(x.kernel).__name__ for x in lower(prog, s, configs=d).launches],
+                         ["PlainKernel", "KernelIR"])
+        # A realization the Configs do not offer is rejected, explicitly or by default; never a silent fallback.
+        with self.assertRaisesRegex(ValueError, "do not offer"):
+            lower(prog, dataclasses.replace(s, rows={"": RowConfig()}), configs=only)
+        with self.assertRaisesRegex(ValueError, "do not offer"):
+            lower(prog, dataclasses.replace(s, rows={"": RowConfig("inductor")}), configs=d)
+        # Automatic row-kernel choices are Configs data: a lower resident cutoff chunks the 512-wide row.
+        chunky = dataclasses.replace(d, row_defaults=dataclasses.replace(d.row_defaults, resident_max_cols=256))
+        rows = lower(prog, s, configs=chunky).launches[0].kernel
+        self.assertIn("for ci in", rows.body.text())
+        self.assertNotIn("for ci in", lower(prog, s, configs=d).launches[0].kernel.body.text())
+        with self.assertRaises(ValueError):
+            dataclasses.replace(d.row_defaults, min_warps=8, max_warps=4)
+
+    def test_external_unit_dump_and_identity(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        s = Strategy(
+            {
+                c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False),
+                c2.out: GemmConfig(128, 128, 64, 3)
+            }, rows={c1.out: RowConfig("inductor")})
+        unit = lower(prog, s, configs=_rows_configs("inductor")).launches[1].kernel
+        text = unit.describe()
+        self.assertIn("not TorchTLX Next generated source", text)
+        self.assertIn(f"partial {c1.out}: 4 x (256, 256) fp32, combine sum", text)
+        self.assertIn("fx graph", text)
+        r = tiling.axis_roles(prog, c1)
+        ext = (prog.axes[r.m], prog.axes[r.n])
+        ops = [op for op in prog.ops if c1.out in op.inputs][:1]
+
+        def key(**kw):
+            return inductor.unit_key(prog, ops, [ops[0].out], [], {c1.out: partition.Partial(c1.out, **kw)})
+
+        base = key(workspace="a", parts=4, extents=ext)
+        self.assertEqual(base, key(workspace="b", parts=4, extents=ext))  # kernel-local names are not identity
+        self.assertNotEqual(base, key(workspace="a", parts=4, extents=ext, scale=8))
+        self.assertNotEqual(base, key(workspace="a", parts=2, extents=ext))
+
+    def test_inductor_realizes_the_row_unit(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        s = Strategy(
+            {
+                c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False),
+                c2.out: GemmConfig(128, 128, 64, 3)
+            }, rows={c1.out: RowConfig("inductor")})
+        lowered = lower(prog, s, configs=_rows_configs("generated", "inductor"))
+        gemm1, rows1 = lowered.launches[:2]
+        # Same unit boundary and partial workspace; only the row unit's realization changes.
+        self.assertEqual(rows1.args[0], gemm1.partition.partials[0].workspace)
+        self.assertEqual(rows1.workspace_reads, {rows1.args[0]: (1, gemm1.partition.partials[0].bytes())})
+        self.assertIn(f"_ext_{rows1.kernel.name}(", render(lowered))
+        d = default_configs.default_configs()
+        both = dataclasses.replace(
+            d, scheduling=dataclasses.replace(d.scheduling, row_realizations=("generated", "inductor")))
+        self.assertEqual(strategy._row_configs(prog, c1.out, both)[-1], RowConfig("inductor"))
+        self.assertNotIn(RowConfig("inductor"), strategy._row_configs(prog, c1.out, d))
+        with self.assertRaises(ValueError):
+            dataclasses.replace(d.scheduling, row_realizations=("xla", ))
+
+    def test_split_k_partitions_work_without_multiplying_flops(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs(m=256, k=1024)))
+        c1, c2 = prog.contracts()
+        base = GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", prefetch_epilogue=False)
+        one = lower(prog, Strategy({c1.out: base, c2.out: GemmConfig(128, 128, 64, 3)})).launches[0]
+        split = lower(prog,
+                      Strategy({c1.out: dataclasses.replace(base, split_k=4), c2.out: GemmConfig(128, 128, 64, 3)}))
+        four = split.launches[0]
+        # Four work items per output tile, each a quarter of K: same total FLOPs, a quarter of the steps each.
+        self.assertEqual(four.kernel.constexprs["NUM_TILES"], 4 * one.kernel.constexprs["NUM_TILES"])
+        self.assertEqual(strategy.launch_flops(four), strategy.launch_flops(one))
+        self.assertEqual(4 * strategy.program_clk(four), strategy.program_clk(one))
+        # The partials are written once; the row kernel reads them once per sweep that loads them.
+        part = 4 * 256 * 256 * 4
+        self.assertEqual(strategy.workspace_bytes(four), part)
+        self.assertEqual(split.launches[1].workspace_reads, {"torchtlx_next_k0_partials": (1, part)})
+        chunked = lower(
+            prog,
+            Strategy({c1.out: dataclasses.replace(base, split_k=4), c2.out: GemmConfig(128, 128, 64, 3)},
+                     rows={c1.out: RowConfig("chunked", 1, 64)})).launches[1]
+        # Chunked: the first sweep stores the rounded GEMM output; later sweeps read that back, not the partials.
+        self.assertEqual(chunked.workspace_reads, {"torchtlx_next_k0_partials": (1, part)})
+        self.assertIn("for ci in", chunked.kernel.body.text())
+
+
+def swiglu_down(x, w_gate, w_up, w_down):
+    gate = aten.mm.default(x, aten.t.default(w_gate))
+    up = aten.mm.default(x, aten.t.default(w_up))
+    return aten.mm.default(aten.mul.Tensor(aten.silu.default(gate), up), aten.t.default(w_down))
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestTwoProducers(unittest.TestCase):
+
+    def test_swiglu_lowers_through_a_row_kernel_and_cannot_stream(self):
+        g = torch.Generator().manual_seed(6)
+        inputs = [(torch.randn(*sh, generator=g) * sc).bfloat16()
+                  for sh, sc in (((256, 256), 1.0), ((512, 256), 1 / 16), ((512, 256), 1 / 16), ((256, 512), 1 / 22))]
+        prog = rewrite.canonicalize(semantic.trace(swiglu_down, inputs))
+        gate, up, down = prog.contracts()
+        # Both producers bind their n axis to the consumer's k axis: two chain edges into one contraction.
+        self.assertEqual({(e.producer, e.consumer)
+                          for e in tiling.chain_edges(prog)}, {(gate.out, down.out), (up.out, down.out)})
+        (cand, *_) = strategy.candidates(prog)
+        self.assertEqual(cand.strategy.modes.get((gate.out, down.out), tiling.ChainMode.MATERIALIZE),
+                         tiling.ChainMode.MATERIALIZE)
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches],
+                         [False, False, True, False])
+        # STREAM of either producer is illegal: the consumer's operand also needs the other producer's tile.
+        from triton.language.extra.tlx.inductor.torchtlx_next.lower import stream_partition
+
+        with self.assertRaises(NotImplementedError):
+            stream_partition(prog, gate, down)
+
+    def test_two_producer_topology_composes(self):
+        # The fused SwiGLU topology follows from the composition mechanisms: two producer GEMMs (each with its own
+        # x ring), a transform role that reads both accumulators per hidden tile, and the down projection reading
+        # the hidden channel. What is missing is policy: a stream partition over a producer set, a three-
+        # contraction unit in the search, and two producers per consumer in the mode assignments.
+        g = torch.Generator().manual_seed(6)
+        inputs = [(torch.randn(*sh, generator=g) * sc).bfloat16()
+                  for sh, sc in (((256, 256), 1.0), ((512, 256), 1 / 16), ((512, 256), 1 / 16), ((256, 512), 1 / 22))]
+        prog = rewrite.canonicalize(semantic.trace(swiglu_down, inputs))
+        gate, up, down = prog.contracts()
+        r1, r2 = tiling.axis_roles(prog, gate), tiling.axis_roles(prog, down)
+        self.assertEqual((tiling.axis_roles(prog, up).n, tiling.axis_roles(prog, up).m), (r1.n, r1.m))
+        hseq = compose.Seq("hl", "H_LOCAL", r1.n, ("ht = h0 + hl", ))
+        producers = [
+            compose.instantiate_gemm(prog, c, r1, tag, {r1.m: 128, r1.n: 64, r1.k: 64}, {}, "own", 2, hseq,
+                                     compose.Seq("kt", "K_TILES", r1.k),
+                                     {r1.m: "row0", r1.k: "kt * BK", r1.n: "ht * BH"})
+            for c, tag in ((gate, "g"), (up, "u"))
+        ]
+        g2 = compose.instantiate_gemm(prog, down, r2, "2", {r2.m: 128, r2.n: 128, r2.k: 64}, {}, "own", 2, None,
+                                      compose.Seq("kt", "H_TILES",
+                                                  r2.k), {r2.m: "row0", r2.n: "j * BN", r2.k: "ht * BH"},
+                                      pieces=compose.Pieces("j", "NT", 2, False))
+        for p in producers:
+            compose.bind(p, g2)
+        hid = Channel("hid", (Buffer("hid_smem", (128, 64), "bf16", Space.SMEM, 1), ), "", "")
+        compose.replace_operand_source(g2, "a", hid)
+        xform = compose.Role(Task("xform", 4), [(hid, (hseq, ))], [(p.acc_ch, (hseq, )) for p in producers],
+                             lambda w: None)
+        epi = compose.Role(Task("epilogue", 4, default=True), [], [(g2.acc_ch, (g2.pieces, ))], lambda w: None)
+        comp = compose.compose([*producers, g2], [epi, xform], [])
+        links = {link.channel: (link.producer, link.consumer) for link in comp.links}
+        self.assertEqual(links["accg"], ("mmag", "xform"))
+        self.assertEqual(links["accu"], ("mmau", "xform"))
+        self.assertEqual(links["hid"], ("xform", "mma2"))
+        # One shared x ring for both producers is not representable: a channel has exactly one reader.
+        with self.assertRaisesRegex(ValueError, "need one each"):
+            ring = compose._ring(producers[0])
+            compose.derive_links([
+                compose.Role(Task("load", 1), [(ring, producers[0].ring_domain())], [], lambda w: None),
+                compose.Role(Task("mmag", 1), [], [(ring, producers[0].ring_domain())], lambda w: None),
+                compose.Role(Task("mmau", 1), [], [(ring, producers[0].ring_domain())], lambda w: None)
+            ], [ring])
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestPrologueAndAxes(unittest.TestCase):
+
+    def test_prologue_reduction_runs_before_the_gemm(self):
+        g = torch.Generator().manual_seed(3)
+        inputs = (torch.randn(256, 512, generator=g).bfloat16(), (1 + 0.1 * torch.randn(512, generator=g)).bfloat16(),
+                  (torch.randn(384, 512, generator=g) * 512**-0.5).bfloat16())
+        prog = rewrite.canonicalize(semantic.trace(rmsnorm_linear, inputs))
+        (cand, *_) = strategy.candidates(prog)
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches], [True, False])
+        (c, ) = prog.contracts()
+        self.assertIn(c.lhs, cand.lowered.scratch)
+
+    def test_a_computed_value_under_two_identities_is_rejected(self):
+        p = torch.randn(128, 128).bfloat16()
+        with self.assertRaisesRegex(NotImplementedError, "two axis identities"):
+            semantic.trace(product_times_its_transpose, (p, p))
+
+
+def product_times_its_transpose(x, w):
+    p = aten.mm.default(x, w)
+    return aten.mul.Tensor(p, aten.t.default(p))
+
+
+def _rows_configs(*realizations):
+    d = default_configs.default_configs()
+    return dataclasses.replace(d, scheduling=dataclasses.replace(d.scheduling, row_realizations=realizations))
+
+
+def row_mean_on_both_axes(x, w):
+    s = aten.mean.dim(x, [-1], True)
+    return aten.add.Tensor(aten.mm.default(x, w), aten.t.default(s))
+
+
+def gram(x):
+    return aten.mm.default(x, aten.t.default(x))
+
+
+def shifted_rows_cols(x, w, v):
+    y = aten.mm.default(x, w)
+    return aten.add.Tensor(y, v), aten.add.Tensor(y, aten.unsqueeze.default(v, -1))
+
+
+def nn_linear_layernorm(x, w, b, g, be):
+    return torch.nn.functional.layer_norm(torch.nn.functional.linear(x, w, b), (w.shape[0], ), g, be)
+
+
+def nn_rmsnorm_linear(x, g, w):
+    return torch.nn.functional.linear(torch.nn.functional.rms_norm(x, (x.shape[-1], ), g, 1e-6), w)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestFrontEnd(unittest.TestCase):
+    """Composite ops reach the Program through Inductor's decompositions, selectively."""
+
+    def test_layer_norm_and_rms_norm_become_reductions(self):
+        g = torch.Generator().manual_seed(6)
+        ln = (torch.randn(64, 128, generator=g).bfloat16(), torch.randn(32, 128, generator=g).bfloat16(),
+              torch.randn(32, generator=g).bfloat16(), torch.randn(32, generator=g).bfloat16(),
+              torch.randn(32, generator=g).bfloat16())
+        rms = (torch.randn(64, 128, generator=g).bfloat16(), torch.randn(128, generator=g).bfloat16(),
+               torch.randn(32, 128, generator=g).bfloat16())
+        for fn, inputs, reductions in ((nn_linear_layernorm, ln, 2), (nn_rmsnorm_linear, rms, 1)):
+            prog = semantic.trace(fn, inputs)
+            self.assertEqual(sum(isinstance(op, semantic.Reduce) for op in prog.ops), reductions)
+            self.assertEqual(len(prog.contracts()), 1)
+            # silu-like units and casts are not expanded: every Map is a modeled pointwise fn.
+            self.assertTrue(
+                all(op.fn in {"cast", "add", "sub", "mul", "div", "rsqrt"}
+                    for op in prog.ops
+                    if isinstance(op, semantic.Map)))
+            torch.testing.assert_close(
+                semantic.evaluate(prog, inputs)[0].float(),
+                fn(*inputs).float(), atol=6e-2, rtol=2e-2)
+
+    def test_var_mean_needs_explicit_dims(self):
+        x = torch.randn(8, 16)
+        with self.assertRaises(NotImplementedError):
+            semantic.trace(lambda x: aten.var_mean.correction(x, None, correction=0, keepdim=True)[0], (x, ))
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestAxisIdentity(unittest.TestCase):
+    """Axis identity, iteration domains and operand indexing are separate; equal extents do not merge axes."""
+
+    def test_equal_extents_do_not_merge_unrelated_axes(self):
+        x, w = torch.randn(64, 128).bfloat16(), torch.randn(128, 128).bfloat16()
+        prog = semantic.trace(gated_square, (x, w))
+        (c, ) = prog.contracts()
+        r = tiling.axis_roles(prog, c)
+        self.assertNotEqual(r.k, r.n)
+        self.assertEqual(prog.values["w"].axes, (r.k, r.n))
+        # The product's epilogue reads x on the tile's [m, n] axes, through a view of x's storage.
+        (view, ) = prog.views
+        self.assertEqual((prog.views[view], prog.values[view].axes), ("x", (r.m, r.n)))
+        self.assertEqual(prog.signature, ["x", "w"])
+        torch.testing.assert_close(semantic.evaluate(prog, (x, w))[0], gated_square(x, w))
+
+    def test_broadcasting_aligns_by_position(self):
+        x, w, v = (torch.randn(128, 128).bfloat16() for _ in range(3))
+        prog = semantic.trace(shifted_rows_cols, (x, w, v[0]))
+        (c, ) = prog.contracts()
+        r = tiling.axis_roles(prog, c)
+        rows, cols = (prog.values[o].axes for o in prog.outputs)
+        self.assertEqual((rows, cols), ((r.m, r.n), (r.m, r.n)))
+        # v aligns with n in one use and with m in the other: one use reads it through a view.
+        self.assertEqual(sorted(prog.values[n].axes for n in ("v", *prog.views)), [(r.m, ), (r.n, )])
+        for got, want in zip(semantic.evaluate(prog, (x, w, v[0])), shifted_rows_cols(x, w, v[0])):
+            torch.testing.assert_close(got, want)
+
+    def test_transposed_operand_of_the_same_input(self):
+        x = torch.randn(128, 256).bfloat16()
+        prog = semantic.trace(gram, (x, ))
+        (c, ) = prog.contracts()
+        r = tiling.axis_roles(prog, c)
+        self.assertNotEqual(r.m, r.n)
+        self.assertEqual((c.lhs, prog.views.get(c.rhs)), ("x", "x"))
+        torch.testing.assert_close(semantic.evaluate(prog, (x, ))[0], gram(x).float().bfloat16(), atol=0.5, rtol=2e-2)
+
+    def test_a_reduction_under_two_identities_is_rejected(self):
+        # A computed (non-pointwise) value cannot be re-indexed: the conflict is reported, never silently resolved.
+        x, w = torch.randn(128, 128).bfloat16(), torch.randn(128, 128).bfloat16()
+        with self.assertRaisesRegex(NotImplementedError, "two axis identities"):
+            semantic.trace(row_mean_on_both_axes, (x, w))
+
+    def test_programs_without_conflicts_have_no_views(self):
+        prog = semantic.trace(two_linear_addcmul, _chain_inputs(256, 512, 256, 512))
+        self.assertEqual(prog.views, {})
+
+    def test_stream_stores_a_public_row_reduction(self):
+        prog = rewrite.canonicalize(semantic.trace(mm_mean_mm, _mean_inputs()))
+        plan = api.build(prog, _mean_stream(prog, 1))
+        self.assertRegex(plan.lowered.launches[0].kernel.render(),
+                         rf"if col_tile0 == 0:\s*\n\s*tl\.store\(\({prog.outputs[0]}_out_ptr")
+        with self.assertRaisesRegex(NotImplementedError, "row statistics"):
+            lower(prog, _mean_stream(prog, 2))
+
+    def test_tma_descriptor_drops_size_one_dims(self):
+        x, w = torch.randn(128, 256).bfloat16(), torch.randn(256, 128).bfloat16()
+        prog = rewrite.canonicalize(semantic.trace(mm_unsqueezed, (x, w)))
+        (c, ) = prog.contracts()
+        plan = api.build(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)}))
+        self.assertRegex(plan.source, r"TensorDescriptor\((\w+)\.squeeze\(\(2,\)\)")
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestSlab(unittest.TestCase):
+
+    def test_slab_edge_binds_producer_m_to_consumer_k(self):
+        prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, _slab_inputs()))
+        c1, c2 = prog.contracts()
+        r1, r2 = tiling.axis_roles(prog, c1), tiling.axis_roles(prog, c2)
+        self.assertEqual(r1.batch, r2.batch)
+        self.assertEqual((r2.k, r2.n), (r1.m, r1.n))
+        (edge, ) = tiling.chain_edges(prog)
+        self.assertEqual(edge.bound, r1.m)
+        # z is both a public output and GEMM2's B operand: the cast is its single rounding point.
+        self.assertEqual(region(prog, c1.out)[0].fn, "cast")
+
+    def test_slab_is_the_only_lowerable_mode(self):
+        prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, _slab_inputs()))
+        notes = {c.strategy.note for c in strategy.candidates(prog)}
+        self.assertTrue(notes)
+        self.assertTrue(all("slab" in n for n in notes))
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestComposition(unittest.TestCase):
+    """STREAM and the standalone GEMM derived from GEMM instances (``compose``)."""
+
+    _PAIRS = (("own", "own"), ("tlx_ops_collab", "own"), ("tlx_ops_collab", "tlx_ops_collab"))
+
+    def _silu(self):
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, _silu_inputs(m=256, k=256, h=512, n=512)))
+        return (prog, *prog.contracts())
+
+    @staticmethod
+    def _stream(c1, c2, ml1, ml2, nt=2, hs=1, bn=128, stages=1, depths=(2, 2), impl="derived"):
+        cfg2 = GemmConfig(128, bn, 0, stages * (nt if ml2 == "own" else 1), nt, h_splits=hs, mainloop=ml2)
+        return Strategy({c1.out: GemmConfig(128, 64, 64, 3, mainloop=ml1), c2.out: cfg2},
+                        {(c1.out, c2.out): tiling.ChainMode.STREAM}, acc1_depth=depths[0], hidden_depth=depths[1],
+                        stream_impl=impl)
+
+    def test_derived_stream_renders_the_reference(self):
+        prog, c1, c2 = self._silu()
+        for ml in self._PAIRS:
+            for nt, bn in ((1, 128), (2, 128), (4, 64)):
+                for hs in (1, 2, 4):
+                    for depths in ((1, 1), (2, 1), (2, 2)):
+                        s = self._stream(c1, c2, *ml, nt=nt, hs=hs, bn=bn, depths=depths)
+                        derived = lower(prog, s)
+                        ref = lower(prog, dataclasses.replace(s, stream_impl="reference"))
+                        self.assertEqual(render(derived), render(ref), f"{ml} nt {nt} h_splits {hs} depths {depths}")
+                        self.assertTrue(derived.launches[0].kernel.links)
+                        self.assertEqual(ref.launches[0].kernel.links, [])
+
+    def test_links_are_derived_from_roles(self):
+        prog, c1, c2 = self._silu()
+        k = lower(prog, self._stream(c1, c2, "tlx_ops_collab", "tlx_ops_collab")).launches[0].kernel
+        links = "\n".join(k.links)
+        self.assertIn("link tmem: mma1 -> xform over [hl<H_LOCAL]", links)
+        self.assertIn("link hid: xform -> mma2 over [hl<H_LOCAL]", links)
+        self.assertIn("link ring2: load2 -> mma2 over [hl<H_LOCAL], depth 1, 2 pieces", links)
+        self.assertIn("link acc2: mma2 -> epilogue over [one step], depth 1, 2 pieces", links)
+        # GEMM2's A comes from the transform role, so its producer loads B alone.
+        load2 = next(t for t in k.tasks if t.name == "load2").body.text()
+        self.assertIn("b2_desc", load2)
+        self.assertNotIn("a2_desc", load2)
+        self.assertIn("link hid", api.build(prog, self._stream(c1, c2, "own", "own")).describe())
+
+    def _gemms(self, prog, c1, c2, bk2=64):
+        r1, r2 = tiling.axis_roles(prog, c1), tiling.axis_roles(prog, c2)
+        hseq = compose.Seq("hl", "H_LOCAL", r1.n, ("ht = h0 + hl", ))
+        g1 = compose.instantiate_gemm(prog, c1, r1, "1", {r1.m: 128, r1.n: 64, r1.k: 64},
+                                      {r1.m: "BM", r1.n: "BH", r1.k: "BK"}, "own", 2, hseq,
+                                      compose.Seq("kt", "K_TILES",
+                                                  r1.k), {r1.m: "row0", r1.k: "kt * BK", r1.n: "ht * BH"})
+        g2 = compose.instantiate_gemm(prog, c2, r2, "2", {r2.m: 128, r2.n: 128, r2.k: bk2},
+                                      {r2.m: "BM", r2.n: "BN", r2.k: "BH"}, "own", 2, None,
+                                      compose.Seq("kt", "H_TILES",
+                                                  r2.k), {r2.m: "row0", r2.n: "(col_tile0 + j) * BN", r2.k: "ht * BH"},
+                                      pieces=compose.Pieces("j", "NT", 2, False))
+        hid = Channel("hid", (Buffer("hid_smem", (128, 64), "bf16", Space.SMEM, 1), ), "", "")
+        xform = compose.Role(Task("xform", 4), [(hid, (hseq, ))], [(g1.acc_ch, (hseq, ))], lambda w: None)
+        epi = compose.Role(Task("epilogue", 4, default=True), [], [(g2.acc_ch, (g2.pieces, ))], lambda w: None)
+        return g1, g2, hid, [epi, xform]
+
+    def test_unbound_domains_are_rejected(self):
+        prog, c1, c2 = self._silu()
+        g1, g2, hid, roles = self._gemms(prog, c1, c2)
+        compose.replace_operand_source(g2, "a", hid)
+        # Without bind, GEMM2 reads its A over its own k steps, not over the transform role's tiles.
+        with self.assertRaisesRegex(ValueError, "channel hid: xform writes over \\[hl<H_LOCAL\\], mma2 reads"):
+            compose.compose([g1, g2], roles, [])
+        compose.bind(g1, g2)
+        comp = compose.compose([g1, g2], roles, [])
+        self.assertEqual([t.name for t in comp.tasks], ["epilogue", "xform", "mma1", "mma2", "load1", "load2"])
+        g1, g2, hid, roles = self._gemms(prog, c1, c2, bk2=128)
+        with self.assertRaisesRegex(ValueError, "one extent"):
+            compose.bind(g1, g2)
+
+    def test_linear_keeps_row_major_order(self):
+        i, j, k, m = (compose.Seq(x, x.upper()) for x in "ijkm")
+        self.assertEqual(compose.linear(()), "0")
+        self.assertEqual(compose.linear((i, j)), "i * J + j")
+        self.assertEqual(compose.linear((i, j, k)), "(i * J + j) * K + k")
+        self.assertEqual(compose.linear((i, j, k, m)), "((i * J + j) * K + k) * M + m")
+        # Evaluated, the 3-D index enumerates (i, j, k) in row-major order.
+        index = [
+            eval(compose.linear((i, j, k)), {"I": 2, "J": 3, "K": 4, "i": a, "j": b, "k": c})
+            for a in range(2)
+            for b in range(3)
+            for c in range(4)
+        ]
+        self.assertEqual(index, list(range(24)))
+
+    def test_invalid_operand_sources_are_rejected(self):
+        prog, c1, c2 = self._silu()
+        smem = functools.partial(Buffer, "hid_smem", (128, 64), "bf16", Space.SMEM, 2)
+
+        def source(*bufs, **kw):
+            return Channel("hid", bufs, "", "", **kw)
+
+        bad = [
+            (ValueError, source(Buffer("hid_smem", (128, 64), "fp16", Space.SMEM, 2)), {}),
+            (ValueError, source(Buffer("hid_smem", (128, 128), "bf16", Space.SMEM, 2)), {}),
+            (NotImplementedError, source(Buffer("hid_smem", (128, 64), "bf16", Space.TMEM, 2)), {}),
+            (NotImplementedError, source(smem(alias="buffers_A")), {}),
+            (NotImplementedError, source(smem(), Buffer("x", (128, 64), "bf16", Space.SMEM, 2)), {}),
+            (NotImplementedError, source(smem(), pieces=2), {}),
+            (NotImplementedError, source(smem(), scope="cluster"), {}),
+        ]
+        for err, ch, kw in bad:
+            g1, g2, _, _ = self._gemms(prog, c1, c2)
+            with self.assertRaises(err, msg=repr(ch)):
+                compose.replace_operand_source(g2, "a", ch, **kw)
+            self.assertIsInstance(g2.a, compose.Operand)
+        g1, g2, hid, _ = self._gemms(prog, c1, c2)
+        r2 = tiling.axis_roles(prog, c2)
+        with self.assertRaisesRegex(NotImplementedError, "row-major"):
+            compose.replace_operand_source(g2, "a", hid, axes=(r2.k, r2.m))
+        # B can come from a role too (SLAB's Z), but only as a [k, n] tile of the GEMM's extents.
+        with self.assertRaisesRegex(ValueError, "reads"):
+            compose.replace_operand_source(g2, "b", hid)
+        with self.assertRaisesRegex(ValueError, "no operand"):
+            compose.replace_operand_source(g2, "c", hid)
+        with self.assertRaisesRegex(ValueError, "both its reduction extent and a step view"):
+            compose.replace_operand_source(g2, "a", hid, resident_k=512)
+        compose.replace_operand_source(g2, "a", hid)
+        self.assertIsInstance(g2.a, compose.OnChip)
+
+    def test_onchip_a_over_several_tiles_is_rejected(self):
+        # The A slot is the k index alone; over several tiles it would restart while its writer advances.
+        prog, c1, c2 = self._silu()
+        g1, g2, hid, _ = self._gemms(prog, c1, c2)
+        compose.replace_operand_source(g2, "a", hid)
+        g2.pieces, g2.tiles = None, compose.Seq("t", "TILES")
+        for mma in (compose._own_mma, compose._tlx_ops_mma):
+            with self.assertRaisesRegex(NotImplementedError, "one tile per program"):
+                mma(g2, compose._ring(g2), Writer())
+
+    def test_single_gemm_roles_are_composed(self):
+        prog = rewrite.canonicalize(semantic.trace(two_linear_addcmul, _chain_inputs(256, 512, 256, 512)))
+        c1, c2 = prog.contracts()
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, producers=2)
+        k = lower(prog, Strategy({c1.out: cfg, c2.out: cfg})).launches[0].kernel
+        links = "\n".join(k.links)
+        self.assertIn("link ring: load -> mma over [it<NUM_TILES, kt<K_TILES]", links)
+        self.assertIn("link acc: mma -> epilogue over [it<NUM_TILES]", links)
+        self.assertEqual(next(t for t in k.tasks if t.name == "load").replicate, 2)
+
+    def test_channel_structural_checks(self):
+        smem = functools.partial(Buffer, shape=(128, 64), dtype="bf16", space=Space.SMEM)
+        with self.assertRaisesRegex(ValueError, "not a multiple"):
+            Channel("c", (smem("x", depth=3), ), "p", "q", pieces=2).check()
+        with self.assertRaisesRegex(ValueError, "disagree on depth"):
+            Channel("c", (smem("x", depth=3), smem("y", depth=2)), "p", "q").check()
+        with self.assertRaisesRegex(ValueError, "positive"):
+            Channel("c", (smem("x", depth=2), ), "p", "q", pieces=0).check()
+        with self.assertRaises(NotImplementedError):
+            Channel("c", (smem("x", depth=4), ), "p", "q", pieces=2, scope="cluster").check()
+        ok = Channel("c", (smem("x", depth=4), ), "p", "q", pieces=2)
+        ok.check()
+        self.assertEqual(ok.depth, 2)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestConfigs(unittest.TestCase):
+    """Configs: declarative policies and recipes that the core compiler interprets."""
+
+    def _silu(self):
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, _silu_inputs(m=256, k=256, h=512, n=512)))
+        c1, c2 = prog.contracts()
+        return prog, c1, c2, {(c1.out, c2.out): tiling.ChainMode.STREAM}
+
+    @staticmethod
+    def _stream_options(prog, modes, cfgs):
+        (unit, ) = [u for u in strategy.units(prog, modes, configs=cfgs) if len(u.names) == 2]
+        return unit.options
+
+    def test_identity_is_content_based(self):
+        d = default_configs.default_configs()
+        self.assertEqual(d.identity(), dataclasses.replace(d, name="renamed").identity())
+        other = dataclasses.replace(d, storage=dataclasses.replace(d.storage, stream_hidden_depth=(3, )))
+        self.assertNotEqual(d.identity(), other.identity())
+        self.assertIn(d.identity(), d.summary())
+
+    def test_configs_only_change_of_the_stream_space(self):
+        # No compiler change: new tile and hidden-depth candidates come from the Configs alone.
+        prog, c1, c2, modes = self._silu()
+        d = default_configs.default_configs()
+        exp = dataclasses.replace(d, name="bh128-hidden3", tiling=dataclasses.replace(d.tiling, stream_block_h=(128, )),
+                                  storage=dataclasses.replace(d.storage, stream_hidden_depth=(3, )))
+        base, opts = self._stream_options(prog, modes, d), self._stream_options(prog, modes, exp)
+        self.assertNotIn(3, {o.hidden_depth for o in base})
+        self.assertEqual({o.hidden_depth for o in opts}, {3})
+        self.assertEqual({o.configs[c1.out].block_n for o in opts}, {128})
+        s = strategy.assemble(modes, [opts[0]], exp)
+        k = lower(prog, s, configs=exp).launches[0].kernel
+        self.assertEqual(next(b for b in k.buffers if b.name == "hid_smem").depth, 3)
+        # Legality is not configurable: candidates over the TMEM budget are still dropped.
+        tmem = dataclasses.replace(d, tiling=dataclasses.replace(d.tiling, stream_block_n=(512, )))
+        self.assertEqual(self._stream_options(prog, modes, tmem), [])
+
+    def test_recipe_variation(self):
+        prog, c1, c2, modes = self._silu()
+        d = default_configs.default_configs()
+        tlx = configs.Mainloop.TLX_OPS_COLLAB
+        only_tlx = dataclasses.replace(default_configs.STREAM_CONTRACTION_CHAIN, id="stream_tlx_ops_only",
+                                       mainloops=((tlx, tlx), ), transform_role=configs.RoleResources(4, 96))
+        both = dataclasses.replace(d, name="two-recipes", recipes=(default_configs.STREAM_CONTRACTION_CHAIN, only_tlx))
+        opts = self._stream_options(prog, modes, dataclasses.replace(d, recipes=(only_tlx, )))
+        self.assertEqual({o.recipe for o in opts}, {"stream_tlx_ops_only"})
+        self.assertEqual({(o.configs[c1.out].mainloop, o.configs[c2.out].mainloop)
+                          for o in opts}, {("tlx_ops_collab", "tlx_ops_collab")})
+        # Several recipes: each recipe's options in declared order; the strategy records which one it took.
+        raw = strategy._stream_configs(prog, c1, c2, strategy.BLACKWELL_LIMITS, both)
+        ids = [o[4] for o in raw]
+        self.assertEqual(ids, sorted(ids, key=["stream_contraction_chain", "stream_tlx_ops_only"].index))
+        pick = next(o for o in self._stream_options(prog, modes, both) if o.recipe == "stream_tlx_ops_only")
+        s = strategy.assemble(modes, [pick], both)
+        self.assertEqual(s.recipes, {(c1.out, c2.out): "stream_tlx_ops_only"})
+        xform = next(t for t in lower(prog, s, configs=both).launches[0].kernel.tasks if t.name == "xform")
+        self.assertEqual((xform.num_warps, xform.num_regs), (4, 96))
+        self.assertIn("recipe stream_tlx_ops_only", api.build(prog, s, configs=both).describe())
+
+    def test_recipe_values_without_a_mechanism_are_rejected(self):
+        prog, c1, c2, modes = self._silu()
+        d = default_configs.default_configs()
+        streamed_slab = dataclasses.replace(default_configs.SLAB_RESIDENT_CHAIN, id="slab_streamed",
+                                            residency=configs.Residency.STREAMED)
+        with self.assertRaisesRegex(NotImplementedError, "no mechanism for a streamed SLAB intermediate"):
+            strategy.check_configs(dataclasses.replace(d, recipes=(streamed_slab, )))
+        none = dataclasses.replace(d, recipes=())
+        self.assertEqual(self._stream_options(prog, modes, none), [])
+
+    def test_configs_only_resident_hidden_changes_the_structure(self):
+        # The same compiler, one recipe changed: GEMM2's A is the program's whole hidden row block, written slice by
+        # slice and read through per-step views, instead of a ring of hidden tiles.
+        prog, c1, c2, modes = self._silu()
+        d = default_configs.default_configs()
+        res = dataclasses.replace(d, name="resident-hidden", recipes=(default_configs.STREAM_RESIDENT_HIDDEN, ))
+        opts = self._stream_options(prog, modes, res)
+        self.assertTrue(opts)
+        self.assertEqual({o.recipe for o in opts}, {"stream_resident_hidden"})
+        pick = next(o for o in opts if o.configs[c2.out].mainloop == "own" and o.configs[c2.out].h_splits == 1)
+        k_res = lower(prog, strategy.assemble(modes, [pick], res), configs=res).launches[0].kernel
+        streamed = strategy.assemble(modes, [pick], d)
+        k_str = lower(prog, dataclasses.replace(streamed, recipes={}), configs=d).launches[0].kernel
+        self.assertEqual([t.name for t in k_res.tasks], [t.name for t in k_str.tasks])
+        hid = {k: next(b for b in kern.buffers if b.name == "hid_smem") for k, kern in (("res", k_res), ("str", k_str))}
+        h_local = 512 // pick.configs[c2.out].h_splits
+        self.assertEqual(hid["res"].shape, (pick.configs[c1.out].block_m, h_local))
+        self.assertEqual(hid["str"].shape, (pick.configs[c1.out].block_m, pick.configs[c1.out].block_n))
+        text = k_res.render()
+        self.assertIn("tlx.local_slice(hid_smem[hid_b], [0, hl * BH], [BM, BH])", text)
+        link = next(x for x in k_res.links if x.startswith("link hid:"))
+        self.assertIn("over [one step]", link)
+        self.assertIn("last MMA of the outer item", link)
+
+    def test_schemas_check_value_domains(self):
+        d = default_configs.default_configs()
+        bad = [
+            lambda: dataclasses.replace(d.tiling, stream_block_h=(0, 64)),
+            lambda: dataclasses.replace(d.tiling, block_n=(-128, )),
+            lambda: dataclasses.replace(d.storage, stream_hidden_depth=(0, )),
+            lambda: dataclasses.replace(d.storage, min_stages=4, max_stages=3),
+            lambda: dataclasses.replace(d.storage, smem_headroom=-1),
+            lambda: dataclasses.replace(d.decomposition, split_k=(1, 2)),
+            lambda: dataclasses.replace(d.decomposition, h_splits=(0, )),
+            lambda: dataclasses.replace(d.search, measured_per_unit=0),
+            lambda: dataclasses.replace(d.search, sweeps=0),
+            lambda: dataclasses.replace(d.scheduling, epilogue_store=("ring", "tma")),
+            lambda: dataclasses.replace(d.cost, clock_hz=0.0),
+            lambda: configs.MainloopChoice(configs.Mainloop.OWN, num_ctas=4),
+            lambda: configs.RoleResources(0),
+            lambda: dataclasses.replace(default_configs.STREAM_CONTRACTION_CHAIN, mainloops=()),
+            lambda: dataclasses.replace(d, recipes=(default_configs.STREAM_CONTRACTION_CHAIN, ) * 2),
+            lambda: dataclasses.replace(d, rewrites=(configs.RewriteRule("commute_row_scale"), ) * 2),
+        ]
+        for make in bad:
+            with self.assertRaises(ValueError):
+                make()
+        # The SM count is a device fact, not a cost estimate.
+        self.assertNotIn("num_sms", {f.name for f in dataclasses.fields(configs.CostModel)})
+        # The estimate's formula is the core's: this k-step is bound by L2 -> SMEM fills.
+        self.assertEqual(strategy.kstep_clk(d.cost, 128, 128, 64), (128 + 128) * 64 * 2 / d.cost.l2_bytes_per_clk)
+
+    def test_recipe_and_strategy_consistency(self):
+        prog, c1, c2, modes = self._silu()
+        d = default_configs.default_configs()
+        strategy.check_configs(d)
+        opt = self._stream_options(prog, modes, d)[0]
+        s = strategy.assemble(modes, [opt], d)
+        lower(prog, s, configs=d)
+        # A recipe names a streamed edge only, never with the hand-wired reference.
+        with self.assertRaisesRegex(ValueError, "do not stream"):
+            lower(prog, dataclasses.replace(s, modes={}, recipes={(c1.out, c2.out): opt.recipe}), configs=d)
+        with self.assertRaisesRegex(ValueError, "takes no recipe"):
+            lower(prog, dataclasses.replace(s, stream_impl="reference", recipes={(c1.out, c2.out): opt.recipe}))
+        with self.assertRaisesRegex(ValueError, "no recipe"):
+            lower(prog, dataclasses.replace(s, recipes={(c1.out, c2.out): "missing"}), configs=d)
+        # A recipe realizes one mode: a SLAB recipe cannot name a STREAM edge.
+        with self.assertRaisesRegex(ValueError, "realizes slab"):
+            lower(prog, dataclasses.replace(s, recipes={(c1.out, c2.out): "slab_resident_chain"}), configs=d)
+        # Recipe mainloop pairs bound explicit strategies too.
+        tlx = configs.Mainloop.TLX_OPS_COLLAB
+        only_tlx = dataclasses.replace(default_configs.STREAM_CONTRACTION_CHAIN, mainloops=((tlx, tlx), ))
+        own = dataclasses.replace(s, configs={k: dataclasses.replace(v, mainloop="own") for k, v in s.configs.items()})
+        with self.assertRaisesRegex(ValueError, "does not compose mainloops own/own"):
+            lower(prog, own, configs=dataclasses.replace(d, recipes=(only_tlx, )))
+        lower(prog, own, configs=d)
+
+    def test_invalid_compositions_and_configs_are_rejected(self):
+        d = default_configs.default_configs()
+        with self.assertRaises(ValueError):
+            dataclasses.replace(default_configs.SLAB_PAIR_RESIDENT_CHAIN, ctas=3)
+        pair_stream = dataclasses.replace(default_configs.STREAM_CONTRACTION_CHAIN, id="stream_pair", ctas=2)
+        with self.assertRaisesRegex(NotImplementedError, "CTA-pair STREAM"):
+            strategy.check_configs(dataclasses.replace(d, recipes=(pair_stream, )))
+        g, e = _slab_inputs()
+        prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+        c1, c2 = prog.contracts()
+        modes = {(c1.out, c2.out): tiling.ChainMode.SLAB}
+        single = Strategy({c1.out: GemmConfig(128, 128, 64, 2), c2.out: GemmConfig(128, 128, 64, 3, epi_slices=4)},
+                          modes)
+        # A recipe's CTA count and mode must match the strategy's.
+        with self.assertRaisesRegex(ValueError, "runs on 2 CTAs"):
+            lower(prog, dataclasses.replace(single, recipes={(c1.out, c2.out): "slab_pair_resident_chain"}))
+        with self.assertRaisesRegex(ValueError, "realizes stream"):
+            lower(prog, dataclasses.replace(single, recipes={(c1.out, c2.out): "stream_contraction_chain"}))
+        # SLAB stores only Z from GEMM1's epilogue: another public value there is rejected, never dropped.
+        lost = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm_float_z, (g, e)))
+        l1, l2 = lost.contracts()
+        for ctas, slices in ((1, 4), (2, 1)):
+            s = Strategy(
+                {
+                    l1.out: GemmConfig(128, 128, 64, 2, num_ctas=ctas), l2.out: GemmConfig(
+                        128, 128, 64, 3, epi_slices=slices, num_ctas=ctas)
+                }, {(l1.out, l2.out): tiling.ChainMode.SLAB})
+            with self.assertRaisesRegex(NotImplementedError, "would not be written"):
+                lower(lost, s)
+        smem = functools.partial(Buffer, shape=(128, 64), dtype="bf16", space=Space.SMEM)
+        with self.assertRaisesRegex(ValueError, "not guarded"):
+            Channel("c", (smem("x", depth=2), ), "p", "q", pieces=2, pieced=("y", )).check()
+        ok = Channel("c", (smem("a", depth=4), smem("b", depth=2)), "p", "q", pieces=2, pieced=("a", ))
+        ok.check()
+        self.assertEqual((ok.depth, ok.slot_bytes), (2, 3 * 128 * 64 * 2))
+        with self.assertRaises(NotImplementedError):
+            partition.Partial("v", "ws", 2, (4, 4), combine="max")
+
+    def test_rewrite_rules_are_configurable(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
+        d = default_configs.default_configs()
+        off = dataclasses.replace(d, rewrites=(configs.RewriteRule("commute_row_scale", enabled=False), ))
+        self.assertEqual([v[0] for v in strategy.variants(prog, True, off)], ["as-traced"])
+        self.assertTrue(any(v[0].startswith("commute_row_scale") for v in strategy.variants(prog, True, d)))
+        with self.assertRaisesRegex(ValueError, "no rewrite implements"):
+            strategy.variants(prog, True, dataclasses.replace(d, rewrites=(configs.RewriteRule("fuse_everything"), )))
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestPdlChoice(unittest.TestCase):
+
+    @staticmethod
+    def _plan(pdl):
+        return types.SimpleNamespace(strategy=Strategy({}, pdl=pdl), variant="v")
+
+    def test_a_failing_flip_keeps_the_validated_plan(self):
+        plan, timings, rejections = self._plan(True), [], []
+
+        def fail():
+            raise RuntimeError("out of resource: shared memory")
+
+        self.assertIs(api.choose_pdl(plan, fail, lambda q: (0.0, "ok"), lambda q: 1.0, timings, rejections), plan)
+        self.assertIn("RuntimeError: out of resource", rejections[-1][1])
+        self.assertIs(
+            api.choose_pdl(plan, lambda: self._plan(False), lambda q: (2.0, "mismatch"), lambda q: 1.0, timings,
+                           rejections), plan)
+        self.assertEqual(rejections[-1], ("[v] pdl off {}", "mismatch"))
+        self.assertEqual(timings, [])
+
+    def test_both_timings_are_recorded(self):
+        plan, other, timings = self._plan(True), self._plan(False), []
+        got = api.choose_pdl(plan, lambda: other, lambda q: (0.5, "ok"), lambda q: 1.0
+                             if q is plan else 0.9, timings, [])
+        self.assertIs(got, other)
+        self.assertEqual(timings, [("[v] pdl on {}", 1.0), ("[v] pdl off {}", 0.9)])
+
+
+@unittest.skipUnless(HAS_NEXT and _is_blackwell(), _WHY or "requires a Blackwell GPU")
+class TestBlackwell(unittest.TestCase):
+
+    def test_pair_slab_chain(self):
+        g, e = _slab_inputs(b=6, n=200, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+        c1, c2 = prog.contracts()
+        s = Strategy({c1.out: GemmConfig(128, 128, 64, 3, num_ctas=2), c2.out: GemmConfig(128, 128, 64, 4, num_ctas=2)},
+                     {(c1.out, c2.out): tiling.ChainMode.SLAB})
+        z, y = api.build(prog, s)(g, e)
+        rz, ry = transpose_bmm_bmm(g, e)
+        torch.testing.assert_close(z.float(), rz.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(y.float(), ry.float(), atol=2e-2, rtol=2e-2)
+
+    def test_stream_public_row_reduction(self):
+        xs = _mean_inputs("cuda")
+        prog = rewrite.canonicalize(semantic.trace(mm_mean_mm, xs))
+        ratio, why = api.check_outputs(
+            api.build(prog, _mean_stream(prog, 1))(*xs), mm_mean_mm(*xs), api.output_tolerances(prog))
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_unsqueezed_gemm_output(self):
+        g = torch.Generator().manual_seed(7)
+        xs = (torch.randn(256, 256, generator=g).bfloat16().cuda(),
+              (torch.randn(256, 256, generator=g) * 256**-0.5).bfloat16().cuda())
+        plan = api.compose(mm_unsqueezed, xs, per_unit=2)
+        ratio, why = api.check_outputs(plan(*xs), mm_unsqueezed(*xs), [2e-2])
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_stream_rmsnorm_commuted(self):
+        x, w1, gamma, w2 = (t.cuda() for t in _rms_inputs(m=256, k=256, h=512, n=256))
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, (x, w1, gamma, w2)))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        c1, c2 = rw.program.contracts()
+        s = Strategy({c1.out: GemmConfig(128, 64, 64, 3), c2.out: GemmConfig(128, 128, 0, 2, 2)},
+                     {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        out = api.build(rw.program, s)(x, w1, gamma, w2)
+        ref = linear_rmsnorm_linear(x, w1, gamma, w2)
+        torch.testing.assert_close(out.float(), ref.float(), atol=3e-2, rtol=3e-2)
+
+    def test_held_out_silu_chain_stream_and_materialize(self):
+        inputs = _silu_inputs(device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, inputs))
+        c1, c2 = prog.contracts()
+        ref = gemm_silu_gemm(*inputs)
+        for mode, cfg1, cfg2 in ((tiling.ChainMode.STREAM, GemmConfig(128, 64, 64, 3), GemmConfig(128, 128, 0, 2, 2)),
+                                 (tiling.ChainMode.MATERIALIZE, GemmConfig(128, 128, 64, 3, epi_slices=2),
+                                  GemmConfig(128, 128, 64, 3, epi_slices=2))):
+            out = api.build(prog, Strategy({c1.out: cfg1, c2.out: cfg2}, {(c1.out, c2.out): mode}))(*inputs)
+            torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    def test_derived_stream_matches_the_reference_bitwise(self):
+        # Covers NT 1/2/4, A (hidden) and B ring depths, accumulator depths, H splits 1/2/4 and 2-4 n-groups.
+        inputs = _silu_inputs(m=256, k=256, h=512, n=512, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, inputs))
+        c1, c2 = prog.contracts()
+        ref = gemm_silu_gemm(*inputs)
+        cases = ((128, 1, 1, 1, (1, 1)), (128, 1, 2, 1, (2, 2)), (128, 2, 1, 2, (1, 2)), (64, 1, 4, 2, (2, 1)),
+                 (128, 2, 2, 4, (2, 2)), (64, 2, 4, 4, (1, 1)))
+        for ml in TestComposition._PAIRS:
+            for bn, stages, nt, hs, depths in cases:
+                s = TestComposition._stream(c1, c2, *ml, nt=nt, hs=hs, bn=bn, stages=stages, depths=depths)
+                got = api.build(prog, s)(*inputs)
+                want = api.build(prog, dataclasses.replace(s, stream_impl="reference"))(*inputs)
+                torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+                self.assertTrue(torch.equal(got, want), f"{ml} bn {bn} nt {nt} h_splits {hs} depths {depths}")
+
+    def test_resident_hidden_matches_streamed_bitwise(self):
+        # A Configs-only structural change: GEMM2 accumulates the same products in the same order.
+        inputs = _silu_inputs(m=256, k=256, h=512, n=512, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, inputs))
+        c1, c2 = prog.contracts()
+        modes = {(c1.out, c2.out): tiling.ChainMode.STREAM}
+        d = default_configs.default_configs()
+        res = dataclasses.replace(d, recipes=(default_configs.STREAM_RESIDENT_HIDDEN, ))
+        (unit, ) = [u for u in strategy.units(prog, modes, configs=res) if len(u.names) == 2]
+        ref = gemm_silu_gemm(*inputs)
+        picked = [o for o in unit.options if o.configs[c2.out].n_per_program in (1, 2)][::7][:6]
+        for o in picked:
+            s = strategy.assemble(modes, [o], res)
+            got = api.build(prog, s, configs=res)(*inputs)
+            want = api.build(prog, dataclasses.replace(s, recipes={}), configs=d)(*inputs)
+            torch.testing.assert_close(got.float(), ref.float(), atol=2e-2, rtol=2e-2)
+            self.assertTrue(torch.equal(got, want), f"{o}")
+
+    def test_derived_stream_row_statistics_and_public_hidden(self):
+        x, w1, gamma, w2 = (t.cuda() for t in _rms_inputs(m=256, k=256, h=512, n=512))
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, (x, w1, gamma, w2)))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        c1, c2 = rw.program.contracts()
+        ref = linear_rmsnorm_linear(x, w1, gamma, w2)
+        for ml in TestComposition._PAIRS:
+            for hs in (1, 2):
+                s = TestComposition._stream(c1, c2, *ml, nt=1, hs=hs)
+                got = api.build(rw.program, s)(x, w1, gamma, w2)
+                want = api.build(rw.program, dataclasses.replace(s, stream_impl="reference"))(x, w1, gamma, w2)
+                torch.testing.assert_close(got.float(), ref.float(), atol=3e-2, rtol=3e-2)
+                self.assertTrue(torch.equal(got, want), f"rmsnorm {ml} h_splits {hs}")
+        inputs = _chain_inputs(256, 512, 256, 512, device="cuda")
+        hidden_prog = rewrite.canonicalize(semantic.trace(_chain_with_hidden, inputs))
+        c1, c2 = hidden_prog.contracts()
+        for ml in TestComposition._PAIRS:
+            s = TestComposition._stream(c1, c2, *ml, nt=2)
+            got = api.build(hidden_prog, s)(*inputs)
+            want = api.build(hidden_prog, dataclasses.replace(s, stream_impl="reference"))(*inputs)
+            for g, w_, e in zip(got, want, _chain_with_hidden(*inputs)):
+                torch.testing.assert_close(g.float(), e.float(), atol=2e-2, rtol=2e-2)
+                self.assertTrue(torch.equal(g, w_), f"public hidden {ml}")
+
+    def test_configs_only_search(self):
+        # The search explores a STREAM space changed only through Configs, and the plan records them.
+        inputs = _silu_inputs(m=256, k=256, h=512, n=512, device="cuda")
+        d = default_configs.default_configs()
+        exp = dataclasses.replace(d, name="hidden3", storage=dataclasses.replace(d.storage, stream_hidden_depth=(3, )),
+                                  search=dataclasses.replace(d.search, measured_per_unit=2, sweeps=1))
+        plan = api.compose(gemm_silu_gemm, inputs, configs=exp)
+        self.assertIs(plan.configs, exp)
+        self.assertTrue(any("hidden depth 2/3" in label or "hidden depth 1/3" in label for label, _ in plan.timings))
+        self.assertFalse(any("hidden depth 2/2" in label or "hidden depth 1/1" in label for label, _ in plan.timings))
+        self.assertIn("configs hidden3", plan.describe())
+        ratio, why = api.check_outputs(plan(*inputs), [gemm_silu_gemm(*inputs)], api.output_tolerances(plan.program))
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_stream_gemm2_on_tlx_ops_role_matches_its_own_mainloop(self):
+        # Same k order and pieces: the tlx.ops MMA role must reproduce the re-emitted GEMM2 bit for bit.
+        inputs = _silu_inputs(m=256, k=256, h=512, n=512, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(gemm_silu_gemm, inputs))
+        c1, c2 = prog.contracts()
+        ref = gemm_silu_gemm(*inputs)
+        for bn, stages, nt, hs in ((128, 1, 2, 1), (128, 2, 1, 2), (64, 1, 4, 2), (128, 2, 2, 4)):
+            outs = []
+            for ml in ("tlx_ops_collab", "own"):
+                cfg2 = GemmConfig(128, bn, 0, stages * (nt if ml == "own" else 1), nt, h_splits=hs, mainloop=ml)
+                s = Strategy({c1.out: GemmConfig(128, 64, 64, 3, mainloop="tlx_ops_collab"), c2.out: cfg2},
+                             {(c1.out, c2.out): tiling.ChainMode.STREAM}, acc1_depth=2, hidden_depth=2)
+                outs.append(api.build(prog, s)(*inputs))
+            torch.testing.assert_close(outs[0].float(), ref.float(), atol=2e-2, rtol=2e-2)
+            self.assertTrue(torch.equal(outs[0], outs[1]), f"bn {bn} nt {nt} h_splits {hs}")
+
+    def test_layernorm_chain_deferred_epilogues(self):
+        # n = 384 pads the resident row to 512: predicated loads, reductions and stores.
+        inputs = _ln_inputs(m=512, k=512, h=256, n=384, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, inputs))
+        c1, c2 = prog.contracts()
+        refs = linear_layernorm_linear_layernorm(*inputs)
+        for cfg in (RowConfig("resident"), RowConfig("chunked"), RowConfig("chunked", 2, 128, 4, 2)):
+            s = Strategy({c1.out: GemmConfig(128, 128, 64, 3), c2.out: GemmConfig(128, 128, 64, 3, epi_slices=2)},
+                         rows={c1.out: cfg, c2.out: cfg})
+            for out, ref in zip(api.build(prog, s)(*inputs), refs):
+                torch.testing.assert_close(out.float(), ref.float(), atol=3e-2, rtol=3e-2)
+
+    def _rewrite_ratios(self, fn, inputs, rewrite_fn, strategy_fn=None, tol=None):
+        """check_outputs ratios of the traced program and of its rewrite, both against eager.
+
+        ``strategy_fn(program, rewritten)`` picks each plan's strategy (default: MATERIALIZE everywhere).
+        """
+        strategy_fn = strategy_fn or (lambda p, rewritten: self._materialize(p))
+        prog = rewrite.canonicalize(semantic.trace(fn, inputs))
+        refs = fn(*inputs)
+        tols = api.output_tolerances(prog) if tol is None else [tol] * len(prog.outputs)
+        (rw, ) = rewrite_fn(prog)
+        return [
+            api.check_outputs(api.build(p, strategy_fn(p, i == 1))(*inputs), refs, tols)[0]
+            for i, p in enumerate((prog, rw.program))
+        ]
+
+    def _materialize(self, p):
+        return Strategy({c.out: GemmConfig(128, 128, 64, 3) for c in p.contracts()})
+
+    def _families(self, base, weight):
+        """Adversarial inputs for norm chains: seeds, near-constant and zero-variance rows (through the weight
+        that feeds the norm), input magnitudes, outliers."""
+        g = torch.Generator().manual_seed(11)
+        out = {f"seed{i}": base(i) for i in range(3)}
+        xs = base(0)
+        xs[weight] = (xs[weight].float() * 1e-3 + 1.0).to(xs[weight].dtype)
+        out["near_constant"] = xs
+        xs = base(0)
+        xs[weight] = torch.full_like(xs[weight], 0.05)
+        out["zero_variance"] = xs
+        for scale in (1e-2, 1e2):
+            xs = base(0)
+            xs[0] = (xs[0].float() * scale).to(xs[0].dtype)
+            out[f"x*{scale}"] = xs
+        xs = base(0)
+        xs[0].view(-1)[torch.randint(0, xs[0].numel(), (8, ), generator=g)] = 50.0
+        out["outliers"] = xs
+        return out
+
+    @staticmethod
+    def _resampled(inputs, seed, dtype):
+        g = torch.Generator().manual_seed(seed)
+        return [(t.float() if seed == 0 else torch.randn(t.shape, generator=g) * t.float().std() +
+                 t.float().mean()).to(dtype).cuda() for t in inputs]
+
+    def test_one_pass_moments_on_16bit_rows(self):
+        # x is an upcast 16-bit value: its rounding bounds mean^2 / var, so the uncentered form stays within
+        # the outputs' tolerance on every family (it does degrade on near-constant rows).
+        for dtype, fn in ((torch.bfloat16, linear_layernorm_linear_layernorm),
+                          (torch.float16, fp16_linear_layernorm_linear_layernorm)):
+            for name, xs in self._families(lambda i, d=dtype: self._resampled(_ln_inputs(), i, d), 1).items():
+                traced, uncentered = self._rewrite_ratios(fn, xs, rewrite.uncenter_second_moment)
+                self.assertLessEqual(traced, 1.0, f"{dtype} {name}")
+                self.assertLessEqual(uncentered, 1.0, f"{dtype} {name}")
+
+    def test_one_pass_moments_cancel_on_fp32_rows(self):
+        # fp32 rows with |mean| >> std: the uncentered variance cancels; only the accuracy gate stops it.
+        # (Judged at 2e-2: at fp32's own 1e-4 even the centered form's mean error shows at this conditioning.)
+        g = torch.Generator().manual_seed(5)
+        x = (1e3 + 0.1 * torch.randn(256, 1024, generator=g)).cuda()
+        w, b = (1 + 0.1 * torch.randn(1024, generator=g)).cuda(), (0.1 * torch.randn(1024, generator=g)).cuda()
+        forced = functools.partial(rewrite.uncenter_second_moment, require_rounded_source=False)
+        traced, uncentered = self._rewrite_ratios(fp32_layer_norm, (x, w, b), forced, tol=2e-2)
+        self.assertLessEqual(traced, 1.0)
+        self.assertGreater(uncentered, 1.0)
+        # So it is not offered on rows that no 16-bit rounding bounds.
+        self.assertEqual(
+            rewrite.uncenter_second_moment(rewrite.canonicalize(semantic.trace(fp32_layer_norm, (x, w, b)))), [])
+
+    def test_row_scale_commute_on_16bit_families(self):
+        # Moving rstd past GEMM2 moves one 16-bit rounding: a bounded, distribution-independent error.
+        def stream(p, rewritten):
+            if not rewritten:
+                return self._materialize(p)
+            c1, c2 = p.contracts()
+            return Strategy({c1.out: GemmConfig(128, 64, 64, 3), c2.out: GemmConfig(128, 128, 0, 2, 2)},
+                            {(c1.out, c2.out): tiling.ChainMode.STREAM})
+
+        for name, xs in self._families(lambda i: self._resampled(_rms_inputs(), i, torch.bfloat16), 1).items():
+            traced, commuted = self._rewrite_ratios(linear_rmsnorm_linear, xs, rewrite.commute_row_scale, stream)
+            self.assertLessEqual(traced, 1.0, name)
+            self.assertLessEqual(commuted, 1.0, name)
+
+    def test_large_row_mean_is_ill_conditioned_for_any_plan(self):
+        # A GEMM output with a large row mean rounds to bf16 at a ulp near the row's spread; one ulp of
+        # accumulation-order difference becomes an O(1) error after LayerNorm. Every plan that is not bit-exact
+        # with eager fails the tolerance, with or without the rewrite: a limit of tolerance-based validation.
+        xs = self._resampled(_ln_inputs(), 0, torch.bfloat16)
+        xs[1] = (xs[1].float() + 10.0).bfloat16()
+        traced, uncentered = self._rewrite_ratios(linear_layernorm_linear_layernorm, xs, rewrite.uncenter_second_moment)
+        self.assertGreater(traced, 1.0)
+        self.assertAlmostEqual(traced, uncentered, delta=0.05 * traced)
+
+    def test_split_k_then_layernorm(self):
+        inputs = _ln_inputs(m=256, k=1024, h=256, n=384, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, inputs))
+        c1, c2 = prog.contracts()
+        refs, tols = linear_layernorm_linear_layernorm(*inputs), api.output_tolerances(prog)
+        for splits, rows in ((2, RowConfig()), (4, RowConfig()), (4, RowConfig("chunked", 1, 128, 4))):
+            s = Strategy(
+                {
+                    c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=splits,
+                                       prefetch_epilogue=False), c2.out: GemmConfig(128, 128, 64, 3)
+                }, rows={c1.out: rows})
+            ratio, why = api.check_outputs(api.build(prog, s)(*inputs), refs, tols)
+            self.assertLessEqual(ratio, 1.0, f"split {splits} {rows}: {why}")
+
+    def test_split_k_layernorm_with_inductor_rows(self):
+        inputs = _ln_inputs(m=512, k=2048, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, inputs))
+        c1, c2 = prog.contracts()
+        s = Strategy({
+            c1.out: GemmConfig(128, 128, 64, 3, mainloop="tlx_ops_collab", split_k=4, prefetch_epilogue=False), c2.out:
+            GemmConfig(128, 128, 64, 3)
+        })
+        ref = _reference(linear_layernorm_linear_layernorm, inputs)
+        gen = api.build(prog, s)(*inputs)
+        ind = api.build(prog, dataclasses.replace(s, rows={c.out: RowConfig("inductor")
+                                                           for c in (c1, c2)}),
+                        configs=_rows_configs("inductor"))(*inputs)
+        self.assertLessEqual(api.max_relative_error(ind, ref), 2e-2)
+        self.assertLessEqual(api.max_relative_error(ind, gen), 2e-2)
+
+    def test_row_epilogue_layernorm(self):
+        inputs = _gemm_norm_inputs(device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, inputs))
+        (c, ) = prog.contracts()
+        refs, tols = linear_layernorm(*inputs), api.output_tolerances(prog)
+        for cfg in (GemmConfig(128, 256, 64, 2, epi_slices=4, row_epilogue=True),
+                    GemmConfig(128, 256, 64, 2, epi_slices=2, row_epilogue=True, epilogue_store="desc"),
+                    GemmConfig(128, 256, 64, 2, epi_slices=4, mainloop="tlx_ops_collab", row_epilogue=True)):
+            plan = api.build(prog, Strategy({c.out: cfg}))
+            self.assertEqual(len(plan.lowered.launches), 1)
+            ratio, why = api.check_outputs(plan(*inputs), refs, tols)
+            self.assertLessEqual(ratio, 1.0, f"{cfg}: {why}")
+
+    def test_prologue_rmsnorm_then_linear(self):
+        g = torch.Generator().manual_seed(3)
+        inputs = tuple(t.cuda() for t in (torch.randn(512, 512, generator=g).bfloat16(),
+                                          (1 + 0.1 * torch.randn(512, generator=g)).bfloat16(),
+                                          (torch.randn(384, 512, generator=g) * 512**-0.5).bfloat16()))
+        plan = api.compose(rmsnorm_linear, inputs, per_unit=2)
+        ratio, why = api.check_outputs(plan(*inputs), rmsnorm_linear(*inputs), [2e-2, 2e-2])
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_stream_h_split_with_several_n_groups(self):
+        # Four n-groups per row block recompute the same row-statistic partial; n-group 0 alone writes its slot.
+        x, w1, gamma, w2 = (t.cuda() for t in _rms_inputs(m=256, k=256, h=512, n=512))
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, (x, w1, gamma, w2)))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        c1, c2 = rw.program.contracts()
+        s = Strategy({c1.out: GemmConfig(128, 64, 64, 3), c2.out: GemmConfig(128, 128, 0, 2, 1, h_splits=2)},
+                     {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        plan = api.build(rw.program, s)
+        self.assertEqual(plan.lowered.launches[0].kernel.constexprs["N_GROUPS"], 4)
+        body = plan.lowered.launches[0].kernel.render()
+        self.assertRegex(body, r"if col_tile0 == 0:\s*\n\s*tl\.store\(red_")
+        self.assertNotIn("_persistent", plan.source)
+        ref = linear_rmsnorm_linear(x, w1, gamma, w2)
+        for _ in range(3):
+            torch.testing.assert_close(plan(x, w1, gamma, w2).float(), ref.float(), atol=3e-2, rtol=3e-2)
+
+    def test_stream_rmsnorm_h_split(self):
+        # H split across programs: fp32 partials of GEMM2 and of sum(h^2) are combined by a second kernel.
+        x, w1, gamma, w2 = (t.cuda() for t in _rms_inputs(m=256, k=256, h=512, n=256))
+        prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, (x, w1, gamma, w2)))
+        (rw, ) = rewrite.commute_row_scale(prog)
+        c1, c2 = rw.program.contracts()
+        ref = linear_rmsnorm_linear(x, w1, gamma, w2)
+        for splits, mainloop in ((2, "own"), (4, "own"), (2, "tlx_ops_collab"), (1, "tlx_ops_collab")):
+            s = Strategy(
+                {
+                    c1.out: GemmConfig(128, 64, 64, 3, mainloop=mainloop), c2.out: GemmConfig(
+                        128, 128, 0, 2, 2, h_splits=splits)
+                }, {(c1.out, c2.out): tiling.ChainMode.STREAM})
+            plan = api.build(rw.program, s)
+            self.assertEqual(len(plan.lowered.launches), 2 if splits > 1 else 1)
+            if mainloop != "own":
+                self.assertIn("_process_tile_mma_inner", plan.source)
+            torch.testing.assert_close(plan(x, w1, gamma, w2).float(), ref.float(), atol=3e-2, rtol=3e-2)
+
+    def test_slab_chain(self):
+        g, e = _slab_inputs(device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+        c1, c2 = prog.contracts()
+        s = Strategy({c1.out: GemmConfig(128, 128, 64, 2), c2.out: GemmConfig(128, 128, 64, 3, epi_slices=4)},
+                     {(c1.out, c2.out): tiling.ChainMode.SLAB})
+        z, y = api.build(prog, s)(g, e)
+        rz, ry = transpose_bmm_bmm(g, e)
+        torch.testing.assert_close(z.float(), rz.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(y.float(), ry.float(), atol=2e-2, rtol=2e-2)
+
+    def test_derived_slab_matches_the_reference_bitwise(self):
+        # Row groups 1/2/4, spread over each shape's own SLAB space (ring depths, k steps, accumulators, slices).
+        for b, n, d, k in ((4, 200, 256, 96), (8, 512, 128, 64), (2, 256, 512, 64)):
+            g, e = _slab_inputs(b, n, d, k, device="cuda")
+            prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+            c1, c2 = prog.contracts()
+            opts = [o for o in strategy._slab_configs(prog, c1, c2, strategy.BLACKWELL_LIMITS) if o[0].num_ctas == 1]
+            self.assertTrue(opts)
+            for cfg1, cfg2, _ in opts[::max(1, len(opts) // 4)]:
+                s = Strategy({c1.out: cfg1, c2.out: cfg2}, {(c1.out, c2.out): tiling.ChainMode.SLAB},
+                             slab_impl="derived")
+                got = api.build(prog, s)(g, e)
+                want = api.build(prog, dataclasses.replace(s, slab_impl="reference"))(g, e)
+                for x, y, r in zip(got, want, transpose_bmm_bmm(g, e)):
+                    torch.testing.assert_close(x.float(), r.float(), atol=2e-2, rtol=2e-2)
+                    self.assertTrue(torch.equal(x, y), f"{(b, n, d, k)} {cfg1} {cfg2}")
+
+    def test_slab_gemm2_on_tlx_ops_role_reads_the_resident_z(self):
+        # tlx.ops' _process_tile_mma_inner with B_VIEW: the ring carries A2, B is the resident Z, one step at a time.
+        d = default_configs.default_configs()
+        cfgs = dataclasses.replace(d, recipes=(default_configs.SLAB_RESIDENT_TLX_OPS, ))
+        for b, n, m1, k in ((4, 200, 256, 96), (8, 512, 128, 64)):
+            g, e = _slab_inputs(b, n, m1, k, device="cuda")
+            prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+            c1, c2 = prog.contracts()
+            opts = [o for o in strategy._slab_configs(prog, c1, c2, strategy.BLACKWELL_LIMITS, cfgs) if o[2]]
+            for cfg1, cfg2, rid in opts[::max(1, len(opts) // 3)]:
+                s = Strategy({c1.out: cfg1, c2.out: cfg2}, {(c1.out, c2.out): tiling.ChainMode.SLAB},
+                             recipes={(c1.out, c2.out): rid})
+                plan = api.build(prog, s, configs=cfgs)
+                self.assertIn("B_VIEW=", plan.source)
+                own = dataclasses.replace(s, configs={c1.out: cfg1, c2.out: dataclasses.replace(cfg2, mainloop="own")},
+                                          recipes={})
+                for x, y in zip(plan(g, e), api.build(prog, own)(g, e)):
+                    self.assertTrue(torch.equal(x, y), f"{(b, n, m1, k)} {cfg2}")
+
+    def test_derived_pair_slab_matches_the_reference_bitwise(self):
+        # CTA pairs: cluster-scope rings and resident Z, leader-issued pair MMAs, the DSMEM exchange of Z.
+        for b, n, k in ((4, 200, 96), (9, 384, 128), (3, 512, 64)):
+            g, e = _slab_inputs(b, n, 256, k, device="cuda")
+            prog = rewrite.canonicalize(semantic.trace(transpose_bmm_bmm, (g, e)))
+            c1, c2 = prog.contracts()
+            opts = [o for o in strategy._slab_configs(prog, c1, c2, strategy.BLACKWELL_LIMITS) if o[0].num_ctas == 2]
+            self.assertTrue(opts)
+            for cfg1, cfg2, rid in opts[::max(1, len(opts) // 3)]:
+                s = Strategy({c1.out: cfg1, c2.out: cfg2}, {(c1.out, c2.out): tiling.ChainMode.SLAB},
+                             recipes={(c1.out, c2.out): rid}, pair_slab_impl="derived")
+                got = api.build(prog, s)(g, e)
+                want = api.build(prog, dataclasses.replace(s, pair_slab_impl="reference"))(g, e)
+                for x, y, r in zip(got, want, transpose_bmm_bmm(g, e)):
+                    torch.testing.assert_close(x.float(), r.float(), atol=2e-2, rtol=2e-2)
+                    self.assertTrue(torch.equal(x, y), f"{(b, n, k)} {cfg1} {cfg2}")
+
+    def _check(self, shape, mode, cfg1, cfg2):
+        inputs = _chain_inputs(*shape, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(two_linear_addcmul, inputs))
+        c1, c2 = prog.contracts()
+        composed = api.build(prog, Strategy({c1.out: cfg1, c2.out: cfg2}, {(c1.out, c2.out): mode}))
+        out = composed(*inputs)
+        ref = _reference(two_linear_addcmul, inputs)
+        torch.testing.assert_close(out.float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+    def test_equal_extent_axes_on_gpu(self):
+        g = torch.Generator().manual_seed(5)
+        x = torch.randn(256, 128, generator=g).bfloat16().cuda()
+        w = (torch.randn(128, 128, generator=g) * 128**-0.5).bfloat16().cuda()
+        prog = rewrite.canonicalize(semantic.trace(gated_square, (x, w)))
+        (c, ) = prog.contracts()
+        plan = api.build(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)}))
+        torch.testing.assert_close(plan(x, w).float(), gated_square(x.float(), w.float()), atol=2e-2, rtol=2e-2)
+        x = torch.randn(256, 512, generator=g).bfloat16().cuda() * 512**-0.25
+        prog = rewrite.canonicalize(semantic.trace(gram, (x, )))
+        (c, ) = prog.contracts()
+        plan = api.build(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3)}))
+        torch.testing.assert_close(plan(x).float(), gram(x.float()), atol=2e-2, rtol=2e-2)
+
+    def test_nn_functional_layernorm_plan(self):
+        g = torch.Generator().manual_seed(7)
+        m, k, n = 1024, 512, 256
+        inputs = [
+            t.cuda()
+            for t in (torch.randn(m, k, generator=g).bfloat16(), (torch.randn(n, k, generator=g) * k**-0.5).bfloat16(),
+                      torch.randn(n, generator=g).bfloat16(), torch.randn(n, generator=g).bfloat16(),
+                      torch.randn(n, generator=g).bfloat16())
+        ]
+        prog = rewrite.canonicalize(semantic.trace(nn_linear_layernorm, inputs))
+        (cand, *_) = strategy.candidates(prog, per_unit=1)
+        plan = api.build(prog, cand.strategy)
+        torch.testing.assert_close(plan(*inputs).float(), nn_linear_layernorm(*inputs).float(), atol=3e-2, rtol=3e-2)
+
+    def test_launcher_rejects_untraced_shape(self):
+        inputs = _chain_inputs(256, 512, 256, 512, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(two_linear_addcmul, inputs))
+        c1, c2 = prog.contracts()
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2)
+        plan = api.build(prog, Strategy({c1.out: cfg, c2.out: cfg}, {(c1.out, c2.out): tiling.ChainMode.MATERIALIZE}))
+        bad = list(inputs)
+        bad[0] = bad[0][:128]
+        with self.assertRaises(ValueError):
+            plan(*bad)
+        with self.assertRaises(ValueError):
+            plan(*[t.float() if i == 0 else t for i, t in enumerate(inputs)])
+
+    def test_stream_public_hidden_stored_once(self):
+        # hidden is also returned; with two n-groups every group recomputes it, and only group 0 may store it.
+        def chain_with_hidden(x, w1, b1, w2, b2, residual):
+            hidden = _linear(x, w1, b1)
+            projected = _linear(hidden, w2, b2)
+            mixed = aten.mul.Tensor(aten._to_copy.default(residual, dtype=torch.float32),
+                                    aten._to_copy.default(projected, dtype=torch.float32))
+            out = aten.add.Tensor(aten._to_copy.default(x, dtype=torch.float32), mixed)
+            return hidden, aten._to_copy.default(out, dtype=torch.bfloat16)
+
+        inputs = _chain_inputs(256, 512, 256, 512, device="cuda")
+        prog = rewrite.canonicalize(semantic.trace(chain_with_hidden, inputs))
+        c1, c2 = prog.contracts()
+        s = Strategy({c1.out: GemmConfig(64, 64, 128, 2), c2.out: GemmConfig(64, 128, 0, 2, 2)},
+                     {(c1.out, c2.out): tiling.ChainMode.STREAM})
+        plan = api.build(prog, s)
+        self.assertIn("if col_tile0 == 0:", plan.source)
+        for got, want in zip(plan(*inputs), chain_with_hidden(*inputs)):
+            torch.testing.assert_close(got.float(), want.float(), atol=2e-2, rtol=2e-2)
+
+    def test_compile_graph_accuracy_gated_rewrite(self):
+        inputs = tuple(t.cuda() for t in _rms_inputs(m=256, k=256, h=512, n=256))
+        plan = api.compose(linear_rmsnorm_linear, inputs, per_unit=2, allow_sampled_rewrites=True)
+        # As traced, only MATERIALIZE plus a row kernel is legal; the rewrite unlocks STREAM. Both compete.
+        variants = {label.split("]")[0] + "]" for label, _ in plan.timings}
+        self.assertIn("[as-traced]", variants)
+        self.assertTrue(any(v.startswith("[commute_row_scale") for v in variants))
+        self.assertLessEqual(api.max_relative_error(plan(*inputs), (linear_rmsnorm_linear(*inputs), )), 2e-2)
+        self.assertIn("edge", plan.describe())
+
+    def test_materialize_small(self):
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2)
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_materialize_no_prefetch_pointer_epilogue(self):
+        cfg = GemmConfig(128, 64, 64, 3, prefetch_epilogue=False)
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_tlx_ops_mainloop(self):
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, mainloop="tlx_ops")
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_tlx_ops_pair_mma_padded_rows(self):
+        # 384 rows = 3 tiles of 128: the CTA pair pads to 4, TMA clips the extra rows.
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, mainloop="tlx_ops", num_ctas=2)
+        self._check((384, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_tlx_ops_pair_mma_64_rows_aliased_epilogue(self):
+        # 64-row pair MMA (cta_group::2, M=128 over two CTAs), one epilogue slice; one tile per CTA, so the
+        # output staging aliases the A ring (BK == BN).
+        cfg = GemmConfig(64, 128, 128, 6, epi_slices=1, mainloop="tlx_ops", num_ctas=2)
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, GemmConfig(128, 128, 64, 3, epi_slices=2))
+
+    def test_collab_mainloop_single_cta(self):
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, mainloop="tlx_ops_collab")
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_collab_mainloop_pair_128_rows_padded(self):
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, mainloop="tlx_ops_collab", num_ctas=2)
+        self._check((384, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_collab_mainloop_pair_64_rows_aliased(self):
+        cfg = GemmConfig(64, 128, 128, 6, epi_slices=1, mainloop="tlx_ops_collab", num_ctas=2)
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, GemmConfig(128, 128, 64, 3, epi_slices=2))
+
+    def test_descriptor_store_epilogue(self):
+        cfg = GemmConfig(128, 256, 64, 3, epi_slices=4, mainloop="tlx_ops_collab", num_ctas=2, epilogue_store="desc")
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, GemmConfig(128, 128, 64, 3, epi_slices=2), cfg)
+
+    def test_two_producers_group32_maxnreg(self):
+        cfg = GemmConfig(128, 128, 64, 3, epi_slices=2, producers=2, group_m=32, maxnreg=96)
+        self._check((256, 512, 256, 512), tiling.ChainMode.MATERIALIZE, cfg, cfg)
+
+    def test_stream_small(self):
+        self._check((256, 512, 256, 512), tiling.ChainMode.STREAM, GemmConfig(64, 64, 128, 2),
+                    GemmConfig(64, 128, 0, 2, 2))
+
+    def test_stream_remainder_free_large(self):
+        self._check((1152, 1280, 1024, 1280), tiling.ChainMode.STREAM, GemmConfig(64, 64, 128, 2),
+                    GemmConfig(64, 128, 0, 2, 2))
+
+
+if __name__ == "__main__":
+    unittest.main()
