@@ -136,13 +136,16 @@ from .types import (
     TMemCTAMode,
 )
 from .utility import (
+    amd_scaled_downcast_fp4,
     amd_scaled_downcast_fp8,
+    amd_scaled_upcast_fp4,
     async_task_replica_id,
     clock64,
     cluster_cta_rank,
     cluster_size_1d,
     dtype_of,
     get_fp8_format_name,
+    locality_domain_id,
     num_warps,
     size_of,
     stoch_round,
@@ -285,7 +288,9 @@ __all__ = [
     "release_layout",
     "tcgen05_commit",
     # utility
+    "amd_scaled_downcast_fp4",
     "amd_scaled_downcast_fp8",
+    "amd_scaled_upcast_fp4",
     "cluster_cta_rank",
     "cluster_size_1d",
     "thread_id",
@@ -296,6 +301,7 @@ __all__ = [
     "get_fp8_format_name",
     "size_of",
     "clock64",
+    "locality_domain_id",
     "stoch_round",
     # dynamic launcher ops
     "_alloc_clc_responses",

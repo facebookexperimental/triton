@@ -434,8 +434,8 @@ public:
   LogicalResult
   matchAndRewrite(triton::ReshapeOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // TODO: Investigate allow_reorder and efficient_layout since we
-    // do not map these flags to cuda_tile.
+    // TODO: Investigate efficient_layout since we do not map this flag to
+    // cuda_tile.
     return rewriteReshapeLike<triton::ReshapeOp, cuda_tile::ReshapeOp>(
         getTypeConverter(), op, adaptor, rewriter);
   }

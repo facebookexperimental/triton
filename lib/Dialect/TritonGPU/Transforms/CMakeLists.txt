@@ -12,6 +12,7 @@ add_triton_library(TritonGPUTransforms
   OptimizeDotOperands.cpp
   OptimizeReductionLayout.cpp
   OptimizeThreadLocality.cpp
+  OptimizeThreadRegions.cpp
   Pipeliner/AssignLatencies.cpp
   Pipeliner/LowerLoops.cpp
   Pipeliner/MMAv5PipelineUtility.cpp
@@ -32,6 +33,7 @@ add_triton_library(TritonGPUTransforms
   CoalesceAsyncCopy.cpp
   TargetInfo.cpp
   Utility.cpp
+  CoalesceSectorUtils.cpp
   CoalesceUtils.cpp
   LayoutPropagationUtility.cpp
   WarpSpecialization/AutomaticWarpSpecialization.cpp

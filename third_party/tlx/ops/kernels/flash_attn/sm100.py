@@ -83,15 +83,22 @@ configs = [
 ]
 
 
+def _bounded_hd256_descriptor(tensor, rows=1, cols=1):
+    _, heads, length, width = tensor.shape
+    return TensorDescriptor(tensor, tensor.shape, [heads * length * width, length * width, width, 1],
+                            [1, 1, rows, cols])
+
+
 def _host_descriptor_pre_hook_hd256(nargs):
     if not isinstance(nargs["desc_q"], TensorDescriptor):
         return
     block_m, block_n, head_dim = nargs["BLOCK_M"], nargs["BLOCK_N"], nargs["HEAD_DIM"]
     if nargs.get("BATCH_DESCRIPTORS", False):
+        value_dim = nargs["desc_v"].shape[-1]
         nargs["desc_q"].block_shape = [1, 1, block_m, head_dim]
         nargs["desc_k"].block_shape = [1, 1, block_n // 2, head_dim]
-        nargs["desc_v"].block_shape = [1, 1, block_n, head_dim // 2]
-        nargs["desc_o"].block_shape = [1, 1, block_m, head_dim]
+        nargs["desc_v"].block_shape = [1, 1, block_n, value_dim // 2]
+        nargs["desc_o"].block_shape = [1, 1, block_m, value_dim]
         return
     nargs["desc_q"].block_shape = [block_m, head_dim]
     nargs["desc_k"].block_shape = [block_n // 2, head_dim]
@@ -377,6 +384,7 @@ def _softmax_inner_loop(
     USE_WARP_BARRIER: tl.constexpr = False,
     EX2_EMU_FREQ: tl.constexpr = 0,
     EX2_EMU_START_FRG: tl.constexpr = 1,
+    SKIP_MASKED_QK: tl.constexpr = False,
 ):
     lo, hi = _get_unfused_loop_bounds(start_m, N_CTX, BLOCK_M, STAGE)
 
@@ -388,7 +396,7 @@ def _softmax_inner_loop(
         tlx.barrier_wait(tlx.local_view(qk_fulls, qk_buf), qk_buf_phase)
         qk = tlx.local_load(tlx.local_view(qk_tiles, qk_buf))
 
-        if STAGE == 2:
+        if STAGE == 2 and (not SKIP_MASKED_QK or cid == 0 or start_n != lo):
             col_limit_right = (offs_m - start_n + 1)[:, None]
             qk = _apply_causal_mask(qk, col_limit_right, BLOCK_N)
 
@@ -732,6 +740,7 @@ def _fwd_mma_dots_1cta(
     NUM_BUFFERS_Q: tl.constexpr,
     NUM_BUFFERS_KV: tl.constexpr,
     NUM_MMA_SLICES: tl.constexpr,
+    SKIP_MASKED_QK: tl.constexpr = False,
 ):
     q_bufIdx, q_phase = get_bufidx_phase(tile_count, NUM_BUFFERS_Q)
     k_bufIdx, k_phase = get_bufidx_phase(accum_cnt_kv, NUM_BUFFERS_KV)
@@ -770,7 +779,10 @@ def _fwd_mma_dots_1cta(
         tlx.async_dot(tlx.subslice(p_tiles[1], BLOCK_N // 4, BLOCK_N // 4),
                       tlx.local_slice(kv_tiles[v_bufIdx], [BLOCK_N * 3 // 4, 0], [BLOCK_N // 4, HEAD_DIM_KV]),
                       acc_tiles[0], use_acc=True, mBarriers=[], force_async=True)
-        tlx.async_dot(q_tiles[0], k_tile, qk_tiles[0], use_acc=False, mBarriers=[qk_fulls[0]])
+        if SKIP_MASKED_QK and i + BLOCK_N == hi:
+            tlx.tcgen05_commit(qk_fulls[0])
+        else:
+            tlx.async_dot(q_tiles[0], k_tile, qk_tiles[0], use_acc=False, mBarriers=[qk_fulls[0]])
 
         # -- p1 @ v of the previous block, then q1 @ k ----
         tlx.barrier_wait(acc_fulls[1], qk_phase)
@@ -827,31 +839,53 @@ def _fwd_mma_dots_1cta(
 
 
 @triton.jit
-def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
-                              Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX, VALID_N_CTX: tl.constexpr,  #
-                              HEAD_DIM: tl.constexpr,  #
-                              BLOCK_M: tl.constexpr,  #
-                              BLOCK_N: tl.constexpr,  #
-                              STAGE: tl.constexpr,  #
-                              NUM_BUFFERS_KV: tl.constexpr,  #
-                              NUM_MMA_SLICES: tl.constexpr,  #
-                              GROUP_SIZE_N: tl.constexpr,  #
-                              RESCALE_OPT: tl.constexpr,  #
-                              NUM_CTAS: tl.constexpr,  #
-                              HAS_TAIL: tl.constexpr,  #
-                              SCALE_POSITIVE: tl.constexpr,  #
-                              BATCH_DESCRIPTORS: tl.constexpr = False,  #
-                              ):
+def _issue_hd256_qk(q_tile, k_tile, scores, score_ready, key_empty, mixed_qk_192: tl.constexpr):
+    if mixed_qk_192:
+        q_lo = tlx.local_slice(q_tile, [0, 0], [q_tile.shape[0], 128])
+        k_lo = tlx.local_slice(k_tile, [0, 0], [k_tile.shape[0], 128])
+        tlx.async_dot(q_lo, tlx.local_trans(k_lo), scores, use_acc=False, force_async=True, two_ctas=True)
+        q_tile = tlx.local_slice(q_tile, [0, 128], [q_tile.shape[0], 64])
+        k_tile = tlx.local_slice(k_tile, [0, 128], [k_tile.shape[0], 64])
+    tlx.async_dot(q_tile, tlx.local_trans(k_tile), scores, use_acc=mixed_qk_192, force_async=mixed_qk_192,
+                  mBarriers=[score_ready, key_empty], two_ctas=True)
+
+
+@triton.jit
+def _attn_fwd_ws_hd256_kernel(
+    sm_scale,
+    M,  #
+    Z,
+    H,
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_o,
+    N_CTX,
+    VALID_N_CTX: tl.constexpr,  #
+    HEAD_DIM: tl.constexpr,  #
+    BLOCK_M: tl.constexpr,  #
+    BLOCK_N: tl.constexpr,  #
+    STAGE: tl.constexpr,  #
+    NUM_BUFFERS_KV: tl.constexpr,  #
+    NUM_MMA_SLICES: tl.constexpr,  #
+    GROUP_SIZE_N: tl.constexpr,  #
+    RESCALE_OPT: tl.constexpr,  #
+    NUM_CTAS: tl.constexpr,  #
+    HAS_TAIL: tl.constexpr,  #
+    SCALE_POSITIVE: tl.constexpr,  #
+    BATCH_DESCRIPTORS: tl.constexpr = False,
+    VALUE_DIM: tl.constexpr = 256,
+):
     # Two Q groups of 128 rows would need 2 * (BLOCK_N + HEAD_DIM) TMEM columns. Instead each
     # CTA runs one group and double-buffers S across KV steps: 2 * BLOCK_N + HEAD_DIM = 512.
     tl.static_assert(NUM_CTAS == 2)
     tl.static_assert(BLOCK_M == 128)
-    tl.static_assert(2 * BLOCK_N + HEAD_DIM <= 512)
+    tl.static_assert(2 * BLOCK_N + VALUE_DIM <= 512)
     NUM_S_BUFS: tl.constexpr = 2
-    O_SLICES: tl.constexpr = HEAD_DIM // 64
+    O_SLICES: tl.constexpr = VALUE_DIM // 64
     cluster_cta_rank = tlx.cluster_cta_rank()
     is_leader = cluster_cta_rank % 2 == 0
-    HEAD_DIM_KV: tl.constexpr = HEAD_DIM // NUM_CTAS
+    HEAD_DIM_KV: tl.constexpr = VALUE_DIM // NUM_CTAS
     BLOCK_N_KV: tl.constexpr = BLOCK_N // NUM_CTAS
     EFFECTIVE_BLOCK_M: tl.constexpr = BLOCK_M * NUM_CTAS
 
@@ -865,7 +899,10 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
     num_pid_in_group = num_pid_m * GROUP_SIZE_N
 
     # Q and O share one SMEM tile: Q is dead once the tile's last MMA completes.
-    qo_tiles = tlx.local_alloc((BLOCK_M, HEAD_DIM), tlx.dtype_of(desc_q), 1)
+    qo_storage = tlx.storage_alias_spec(storage=tlx.storage_kind.smem)
+    qo_tiles = tlx.local_alloc((BLOCK_M, HEAD_DIM), tlx.dtype_of(desc_q), 1, reuse=qo_storage)
+    o_tiles = tlx.local_alloc((BLOCK_M, VALUE_DIM), tlx.dtype_of(desc_o), 1, reuse=qo_storage)
+    qo_storage.set_buffer_overlap(tlx.reuse_group(qo_tiles, o_tiles, group_type=tlx.reuse_group_type.shared))
     k_tiles = tlx.local_alloc((BLOCK_N_KV, HEAD_DIM), tlx.dtype_of(desc_k), NUM_BUFFERS_KV)
     v_tiles = tlx.local_alloc((BLOCK_N, HEAD_DIM_KV), tlx.dtype_of(desc_v), NUM_BUFFERS_KV)
 
@@ -897,7 +934,7 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
             ),
             group_type=tlx.reuse_group_type.shared,
         ))
-    acc_tiles = tlx.local_alloc((BLOCK_M, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem)
+    acc_tiles = tlx.local_alloc((BLOCK_M, VALUE_DIM), tl.float32, 1, tlx.storage_kind.tmem)
 
     qk_fulls = tlx.alloc_barriers(num_barriers=NUM_S_BUFS)
     # QK(j + 1) is issued before PV(j), so a QK completion no longer implies the previous PV
@@ -965,7 +1002,7 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                     # The warps may disagree on do_rescale, so the rescale runs in a per-warp predicated region,
                     # where the compiler rejects any CTA barrier.
                     tlx.warp_predicate(do_rescale, (), _rescale_acc_slices,
-                                       args=(acc_tiles[0], alpha_1, HEAD_DIM, O_SLICES), wave_uniform=True)
+                                       args=(acc_tiles[0], alpha_1, VALUE_DIM, O_SLICES), wave_uniform=True)
                     tlx.barrier_arrive(acc_fulls[accum_cnt & 1], 1, remote_cta_rank=0)
                     accum_cnt += 1
 
@@ -985,10 +1022,10 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                 tlx.barrier_wait(o_empties[0], phase ^ 1)
                 scale = 1 / l
                 for slice_id in tl.static_range(0, O_SLICES):
-                    subslice = tlx.subslice(acc_tiles[0], HEAD_DIM * slice_id // O_SLICES, HEAD_DIM // O_SLICES)
+                    subslice = tlx.subslice(acc_tiles[0], VALUE_DIM * slice_id // O_SLICES, VALUE_DIM // O_SLICES)
                     acc = _mul_f32x2(tlx.local_load(subslice), scale)
-                    subslice_o = tlx.local_slice(qo_tiles[0], [0, HEAD_DIM * slice_id // O_SLICES],
-                                                 [BLOCK_M, HEAD_DIM // O_SLICES])
+                    subslice_o = tlx.local_slice(o_tiles[0], [0, VALUE_DIM * slice_id // O_SLICES],
+                                                 [BLOCK_M, VALUE_DIM // O_SLICES])
                     tlx.local_store(subslice_o, acc.to(tlx.dtype_of(desc_o)))
                 tlx.barrier_arrive(o_fulls[0])
 
@@ -1048,8 +1085,8 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                     k_buf, k_phase = get_bufidx_phase(accum_cnt_kv, NUM_BUFFERS_KV)
                     tlx.barrier_wait(k_fulls[k_buf], k_phase)
                     s_buf = accum_cnt_qk & 1
-                    tlx.async_dot(qo_tiles[0], tlx.local_trans(k_tiles[k_buf]), qk_tiles[s_buf], use_acc=False,
-                                  mBarriers=[qk_fulls[s_buf], k_empties[k_buf]], two_ctas=True)
+                    _issue_hd256_qk(qo_tiles[0], k_tiles[k_buf], qk_tiles[s_buf], qk_fulls[s_buf], k_empties[k_buf],
+                                    VALUE_DIM != HEAD_DIM)
                     pv_kv = accum_cnt_kv
                     pv_cnt = accum_cnt_qk
                     accum_cnt_kv += 1
@@ -1060,8 +1097,8 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                         k_buf, k_phase = get_bufidx_phase(accum_cnt_kv, NUM_BUFFERS_KV)
                         tlx.barrier_wait(k_fulls[k_buf], k_phase)
                         s_buf = accum_cnt_qk & 1
-                        tlx.async_dot(qo_tiles[0], tlx.local_trans(k_tiles[k_buf]), qk_tiles[s_buf], use_acc=False,
-                                      mBarriers=[qk_fulls[s_buf], k_empties[k_buf]], two_ctas=True)
+                        _issue_hd256_qk(qo_tiles[0], k_tiles[k_buf], qk_tiles[s_buf], qk_fulls[s_buf], k_empties[k_buf],
+                                        VALUE_DIM != HEAD_DIM)
 
                         # -- PV for the previous KV step --
                         v_buf, v_phase = get_bufidx_phase(pv_kv, NUM_BUFFERS_KV)
@@ -1143,7 +1180,7 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                                                   two_ctas=tl.constexpr(True))
                     tlx.barrier_wait(v_empties[kv_buf], kv_phase ^ 1)
                     if is_leader:
-                        tlx.barrier_expect_bytes(v_fulls[kv_buf], V_BYTES_PER_ELEM * BLOCK_N * HEAD_DIM)
+                        tlx.barrier_expect_bytes(v_fulls[kv_buf], V_BYTES_PER_ELEM * BLOCK_N * VALUE_DIM)
                     if BATCH_DESCRIPTORS:
                         tlx.async_descriptor_load(desc_v, v_tiles[kv_buf],
                                                   [off_z, off_h, kv_row, cluster_cta_rank * HEAD_DIM_KV],
@@ -1180,9 +1217,9 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
                 if start_m * EFFECTIVE_BLOCK_M + cluster_cta_rank * BLOCK_M < N_CTX:
                     if BATCH_DESCRIPTORS:
                         o_row = start_m * EFFECTIVE_BLOCK_M + cluster_cta_rank * BLOCK_M
-                        tlx.async_descriptor_store(desc_o, qo_tiles[0], [off_z, off_h, o_row, 0])
+                        tlx.async_descriptor_store(desc_o, o_tiles[0], [off_z, off_h, o_row, 0])
                     else:
-                        tlx.async_descriptor_store(desc_o, qo_tiles[0], [qo_offset_y + cluster_cta_rank * BLOCK_M, 0])
+                        tlx.async_descriptor_store(desc_o, o_tiles[0], [qo_offset_y + cluster_cta_rank * BLOCK_M, 0])
                     tlx.async_descriptor_store_wait(0)
                 tlx.barrier_arrive(o_empties[0])
                 tile_count += 1
@@ -1190,46 +1227,65 @@ def _attn_fwd_ws_hd256_kernel(sm_scale, M,  #
 
 
 @triton.jit
-def _attn_fwd_ws(sm_scale, M,  #
-                 Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX,  #
-                 HEAD_DIM: tl.constexpr,  #
-                 BLOCK_M: tl.constexpr,  #
-                 BLOCK_N: tl.constexpr,  #
-                 STAGE: tl.constexpr,  #
-                 NUM_BUFFERS_Q: tl.constexpr,  #
-                 NUM_BUFFERS_KV: tl.constexpr,  #
-                 NUM_BUFFERS_QK: tl.constexpr,  #
-                 NUM_MMA_GROUPS: tl.constexpr,  #
-                 NUM_MMA_SLICES: tl.constexpr,  #
-                 GROUP_SIZE_N: tl.constexpr,  #
-                 RESCALE_OPT: tl.constexpr,  #
-                 USE_WHERE: tl.constexpr,  #
-                 USE_WARP_BARRIER: tl.constexpr,  #
-                 NUM_CTAS: tl.constexpr = 1,  #
-                 ):
+def _attn_fwd_ws(
+    sm_scale,
+    M,  #
+    Z,
+    H,
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_o,
+    N_CTX,  #
+    HEAD_DIM: tl.constexpr,  #
+    BLOCK_M: tl.constexpr,  #
+    BLOCK_N: tl.constexpr,  #
+    STAGE: tl.constexpr,  #
+    NUM_BUFFERS_Q: tl.constexpr,  #
+    NUM_BUFFERS_KV: tl.constexpr,  #
+    NUM_BUFFERS_QK: tl.constexpr,  #
+    NUM_MMA_GROUPS: tl.constexpr,  #
+    NUM_MMA_SLICES: tl.constexpr,  #
+    GROUP_SIZE_N: tl.constexpr,  #
+    RESCALE_OPT: tl.constexpr,  #
+    USE_WHERE: tl.constexpr,  #
+    USE_WARP_BARRIER: tl.constexpr,  #
+    NUM_CTAS: tl.constexpr = 1,  #
+    SKIP_MASKED_QK: tl.constexpr = False,
+):
     _attn_fwd_ws_kernel(sm_scale, M, Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX, HEAD_DIM, BLOCK_M, BLOCK_N, STAGE,
                         NUM_BUFFERS_Q, NUM_BUFFERS_KV, NUM_BUFFERS_QK, NUM_MMA_GROUPS, NUM_MMA_SLICES, GROUP_SIZE_N,
-                        RESCALE_OPT, USE_WHERE, USE_WARP_BARRIER, NUM_CTAS)
+                        RESCALE_OPT, USE_WHERE, USE_WARP_BARRIER, NUM_CTAS, SKIP_MASKED_QK and NUM_CTAS == 1
+                        and BLOCK_M == 2 * BLOCK_N)
 
 
 @triton.jit
-def _attn_fwd_ws_kernel(sm_scale, M,  #
-                        Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX,  #
-                        HEAD_DIM: tl.constexpr,  #
-                        BLOCK_M: tl.constexpr,  #
-                        BLOCK_N: tl.constexpr,  #
-                        STAGE: tl.constexpr,  #
-                        NUM_BUFFERS_Q: tl.constexpr,  #
-                        NUM_BUFFERS_KV: tl.constexpr,  #
-                        NUM_BUFFERS_QK: tl.constexpr,  #
-                        NUM_MMA_GROUPS: tl.constexpr,  #
-                        NUM_MMA_SLICES: tl.constexpr,  #
-                        GROUP_SIZE_N: tl.constexpr,  #
-                        RESCALE_OPT: tl.constexpr,  #
-                        USE_WHERE: tl.constexpr,  #
-                        USE_WARP_BARRIER: tl.constexpr,  #
-                        NUM_CTAS: tl.constexpr = 1,  #
-                        ):
+def _attn_fwd_ws_kernel(
+    sm_scale,
+    M,  #
+    Z,
+    H,
+    desc_q,
+    desc_k,
+    desc_v,
+    desc_o,
+    N_CTX,  #
+    HEAD_DIM: tl.constexpr,  #
+    BLOCK_M: tl.constexpr,  #
+    BLOCK_N: tl.constexpr,  #
+    STAGE: tl.constexpr,  #
+    NUM_BUFFERS_Q: tl.constexpr,  #
+    NUM_BUFFERS_KV: tl.constexpr,  #
+    NUM_BUFFERS_QK: tl.constexpr,  #
+    NUM_MMA_GROUPS: tl.constexpr,  #
+    NUM_MMA_SLICES: tl.constexpr,  #
+    GROUP_SIZE_N: tl.constexpr,  #
+    RESCALE_OPT: tl.constexpr,  #
+    USE_WHERE: tl.constexpr,  #
+    USE_WARP_BARRIER: tl.constexpr,  #
+    NUM_CTAS: tl.constexpr = 1,  #
+    SKIP_MASKED_QK: tl.constexpr = False,
+):
     tl.static_assert(NUM_MMA_GROUPS == 2)
     tl.static_assert(NUM_BUFFERS_QK == 1)
     tl.static_assert(NUM_BUFFERS_Q == 1)
@@ -1562,6 +1618,7 @@ def _attn_fwd_ws_kernel(sm_scale, M,  #
                         BLOCK_N,
                         NUM_MMA_SLICES,
                         STAGE=2,
+                        SKIP_MASKED_QK=SKIP_MASKED_QK,
                         RESCALE_OPT=RESCALE_OPT,
                         ALPHA_BAR_ID=ALPHA_BAR_ID,
                         USE_2CTA=USE_2CTA,
@@ -1718,7 +1775,7 @@ def _attn_fwd_ws_kernel(sm_scale, M,  #
                                                                     q_fulls, q_empties, kv_fulls, kv_empties, qk_fulls,
                                                                     p_fulls, acc_fulls, acc_empties, BLOCK_N,
                                                                     HEAD_DIM_KV, NUM_BUFFERS_Q, NUM_BUFFERS_KV,
-                                                                    NUM_MMA_SLICES)
+                                                                    NUM_MMA_SLICES, SKIP_MASKED_QK)
                 tile_count += 1
                 if USE_2CTA:
                     if is_leader:
@@ -1863,18 +1920,24 @@ def _attn_bwd_preprocess(O, DO,  #
                          ZERO_DQ: tl.constexpr = True):
     off_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     off_hz = tl.program_id(1)
-    off_n = tl.arange(0, HEAD_DIM)
-    offs = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM + off_n[None, :]
-    # load
-    o = tl.load(O + offs)
-    do = tl.load(DO + offs).to(tl.float32)
-    delta = tl.sum(o * do, axis=1)
+    rows = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM
+    # Sum o * dO with explicit FMAs, since implicit FP fusion is off by default. A chunk of
+    # 1024 // BLOCK_M columns is one 16-byte load of O and of dO per thread with 4 warps.
+    CHUNK: tl.constexpr = 1024 // BLOCK_M
+    tl.static_assert(HEAD_DIM % CHUNK == 0)
+    acc = tl.zeros([BLOCK_M, CHUNK], tl.float32)
+    for c in tl.static_range(0, HEAD_DIM, CHUNK):
+        cols = c + tl.arange(0, CHUNK)[None, :]
+        o = tl.load(O + rows + cols).to(tl.float32)
+        do = tl.load(DO + rows + cols).to(tl.float32)
+        acc = tl.fma(o, do, acc)
+    delta = tl.sum(acc, axis=1)
     # write-back
     tl.store(Delta + off_hz * N_CTX + off_m, delta)
     # The packed dQ layout permutes rows only within BLOCK_M-aligned tiles, so
     # this block's region of the accumulator is the same contiguous range.
     if ZERO_DQ:
-        tl.store(DQ_ACCUM + offs, tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
+        tl.store(DQ_ACCUM + rows + tl.arange(0, HEAD_DIM)[None, :], tl.zeros([BLOCK_M, HEAD_DIM], tl.float32))
 
 
 @triton.jit
@@ -2605,6 +2668,8 @@ def _bwd_load_1cta(
     # Load M (raw bulk copy — no TMA descriptor needed)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2630,6 +2695,8 @@ def _bwd_load_1cta(
     # Load D (raw bulk copy — no TMA descriptor needed)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2652,6 +2719,8 @@ def _bwd_load_1cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2668,6 +2737,8 @@ def _bwd_load_1cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2787,6 +2858,8 @@ def _bwd_load_2cta(
     # Load M (raw bulk copy)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2817,6 +2890,8 @@ def _bwd_load_2cta(
     # Load D (raw bulk copy)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2877,6 +2952,8 @@ def _bwd_load_2cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2895,6 +2972,8 @@ def _bwd_load_2cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -3659,6 +3738,7 @@ def _attn_bwd_ws(
                     dv = tlx.local_load(dv_slice)
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdv_store_buf[kv_buf_id], dv.to(tlx.dtype_of(desc_dv)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dv,
                         sdv_store_buf[kv_buf_id],
@@ -3683,6 +3763,7 @@ def _attn_bwd_ws(
                     dk *= sm_scale
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdk_store_buf[kv_buf_id], dk.to(tlx.dtype_of(desc_dk)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dk,
                         sdk_store_buf[kv_buf_id],
@@ -3758,6 +3839,7 @@ def _attn_bwd_ws(
                                 dq_chunk = dq_chunks[chunk_id].to(tlx.dtype_of(desc_dq))
                                 dq_chunk = dq_chunk.reshape([BLOCK_M1, DQ_BULK_NCOL // 4, 4]).permute(1, 0, 2)
                                 tlx.local_store(dq_smem, dq_chunk)
+                                tlx.fence("async_shared")
                                 tlx.async_store(dq_region + chunk_id * DQ_CHUNK_ELEMS, dq_smem, DQ_CHUNK_ELEMS * 4,
                                                 store_reduce="add")
                         else:
@@ -3767,6 +3849,7 @@ def _attn_bwd_ws(
                                 # Only the staging buffer's SMEM reads must finish before reuse.
                                 tlx.async_descriptor_store_wait(DQ_STORE_STAGES - 1, read_only=True)
                                 tlx.local_store(dq_smem, dq_slices[slice_id].to(tlx.dtype_of(desc_dq)))
+                                tlx.fence("async_shared")
                                 tlx.async_descriptor_store(
                                     desc_dq,
                                     dq_smem,
@@ -3795,6 +3878,7 @@ def _attn_bwd_ws(
                                 dq_store_buf[dq_smem_idx],
                                 dq.to(tlx.dtype_of(desc_dq)),
                             )
+                            tlx.fence("async_shared")
                             packed_half = slice_id // SLICES_PER_HALF
                             packed_col = (slice_id % SLICES_PER_HALF) * DQ_REDUCE_NCOL
                             tlx.async_descriptor_store(
@@ -4100,6 +4184,8 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
     BLOCK_N_CTA: tl.constexpr = BLOCK_N // NUM_CTAS
     BLOCK_M_CTA: tl.constexpr = BLOCK_M // NUM_CTAS
     HEAD_DIM_CTA: tl.constexpr = HEAD_DIM // NUM_CTAS
+    VALUE_DIM: tl.constexpr = desc_v.block_shape[-1]
+    VALUE_DIM_CTA: tl.constexpr = VALUE_DIM // NUM_CTAS
     tl.static_assert(BLOCK_N_CTA == 64)
     cta_rank = tlx.cluster_cta_rank()
     is_leader = cta_rank == 0
@@ -4115,17 +4201,17 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
 
     # S^T = K Q^T and dP^T = V dO^T split Q by rows; dV = P^T dO and dK = dS^T Q split them by columns.
     k_smem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), dtype, 1)
-    v_smem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), dtype, 1)
+    v_smem = tlx.local_alloc((BLOCK_N_CTA, VALUE_DIM), dtype, 1)
     qt_smem = tlx.local_alloc((BLOCK_M_CTA, HEAD_DIM), dtype, 1)
-    dot_smem = tlx.local_alloc((BLOCK_M_CTA, HEAD_DIM), dtype, 1)
+    dot_smem = tlx.local_alloc((BLOCK_M_CTA, VALUE_DIM), dtype, 1)
     q_smem = tlx.local_alloc((BLOCK_M, HEAD_DIM_CTA), dtype, 1)
-    do_smem = tlx.local_alloc((BLOCK_M, HEAD_DIM_CTA), dtype, 1)
+    do_smem = tlx.local_alloc((BLOCK_M, VALUE_DIM_CTA), dtype, 1)
     m_smem = tlx.local_alloc((BLOCK_M, ), tl.float32, 1)
     d_smem = tlx.local_alloc((BLOCK_M, ), tl.float32, 1)
 
     sT_tmem = tlx.local_alloc((BLOCK_N_CTA, BLOCK_M), tl.float32, 1, tlx.storage_kind.tmem)
     dpT_tmem = tlx.local_alloc((BLOCK_N_CTA, BLOCK_M), tl.float32, 1, tlx.storage_kind.tmem)
-    dv_tmem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem)
+    dv_tmem = tlx.local_alloc((BLOCK_N_CTA, VALUE_DIM), tl.float32, 1, tlx.storage_kind.tmem)
     dk_tmem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), tl.float32, 1, tlx.storage_kind.tmem)
     # P^T and dS^T feed dV and dK from the remaining TMEM columns; SMEM is full with the operand tiles.
     pT_tmem = tlx.local_alloc((BLOCK_N_CTA, BLOCK_M), dtype, 1, tlx.storage_kind.tmem)
@@ -4196,12 +4282,12 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
 
             # Q^T and dO^T are dead once the last MMA completes; stage dV and dK in them.
             tlx.barrier_wait(acc_fulls[0], 0)
-            tlx.local_store(qt_smem[0], tlx.local_load(dv_tmem[0]).to(dtype))
+            tlx.local_store(dot_smem[0], tlx.local_load(dv_tmem[0]).to(dtype))
             tlx.fence("async_shared")
-            tlx.async_descriptor_store(desc_dv, qt_smem[0], [batch, head, n_cta, 0])
-            tlx.local_store(dot_smem[0], (tlx.local_load(dk_tmem[0]) * sm_scale).to(dtype))
+            tlx.async_descriptor_store(desc_dv, dot_smem[0], [batch, head, n_cta, 0])
+            tlx.local_store(qt_smem[0], (tlx.local_load(dk_tmem[0]) * sm_scale).to(dtype))
             tlx.fence("async_shared")
-            tlx.async_descriptor_store(desc_dk, dot_smem[0], [batch, head, n_cta, 0])
+            tlx.async_descriptor_store(desc_dk, qt_smem[0], [batch, head, n_cta, 0])
             tlx.async_descriptor_store_wait(0)
 
         # mma. Spills delay every MMA issue. ptxas 13.3+ spills this task at 128 registers but not at 144.
@@ -4210,8 +4296,7 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                 tlx.barrier_wait(kv_fulls[0], 0)
                 tlx.barrier_wait(kv_fulls[1], 0)
                 tlx.barrier_wait(qt_fulls[0], 0)
-                tlx.async_dot(k_smem[0], tlx.local_trans(qt_smem[0]), sT_tmem[0], use_acc=False,
-                              mBarriers=[s_fulls[0], qt_empties[0]], two_ctas=True)
+                _issue_hd256_qk(k_smem[0], qt_smem[0], sT_tmem[0], s_fulls[0], qt_empties[0], VALUE_DIM != HEAD_DIM)
                 tlx.barrier_wait(dot_fulls[0], 0)
                 tlx.async_dot(v_smem[0], tlx.local_trans(dot_smem[0]), dpT_tmem[0], use_acc=False,
                               mBarriers=[dp_fulls[0], dot_empties[0]], two_ctas=True)
@@ -4224,8 +4309,8 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                                   mBarriers=[p_empties[0], do_empties[0]], two_ctas=True)
                     if j + 1 < num_steps:
                         tlx.barrier_wait(qt_fulls[0], phase ^ 1)
-                        tlx.async_dot(k_smem[0], tlx.local_trans(qt_smem[0]), sT_tmem[0], use_acc=False,
-                                      mBarriers=[s_fulls[0], qt_empties[0]], two_ctas=True)
+                        _issue_hd256_qk(k_smem[0], qt_smem[0], sT_tmem[0], s_fulls[0], qt_empties[0], VALUE_DIM
+                                        != HEAD_DIM)
                     tlx.barrier_wait(ds_fulls[0], phase)
                     tlx.barrier_wait(q_fulls[0], phase)
                     tlx.async_dot(dsT_tmem[0], q_smem[0], dk_tmem[0], use_acc=j > 0,
@@ -4240,7 +4325,7 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
         with tlx.async_task(num_warps=1, registers=128):
             if is_leader:
                 tlx.barrier_expect_bytes(kv_fulls[0], BYTES * BLOCK_N * HEAD_DIM)
-                tlx.barrier_expect_bytes(kv_fulls[1], BYTES * BLOCK_N * HEAD_DIM)
+                tlx.barrier_expect_bytes(kv_fulls[1], BYTES * BLOCK_N * VALUE_DIM)
             tlx.async_descriptor_load(desc_k, k_smem[0], [batch, head, n_cta, 0], kv_fulls[0],
                                       two_ctas=tl.constexpr(True))
             tlx.async_descriptor_load(desc_v, v_smem[0], [batch, head, n_cta, 0], kv_fulls[1],
@@ -4258,7 +4343,7 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                 tlx.async_load(M_ptr + off_hz * N_CTX + curr_m, m_smem[0], bulk=True, barrier=m_fulls[0])
                 tlx.barrier_wait(dot_empties[0], phase ^ 1)
                 if is_leader:
-                    tlx.barrier_expect_bytes(dot_fulls[0], BYTES * BLOCK_M * HEAD_DIM)
+                    tlx.barrier_expect_bytes(dot_fulls[0], BYTES * BLOCK_M * VALUE_DIM)
                 tlx.async_descriptor_load(desc_dot, dot_smem[0], [batch, head, curr_m + cta_rank * BLOCK_M_CTA, 0],
                                           dot_fulls[0], two_ctas=tl.constexpr(True))
                 tlx.barrier_wait(d_empties[0], phase ^ 1)
@@ -4266,8 +4351,8 @@ def _attn_bwd_dkdv_hd256_kernel(desc_k, desc_v, desc_qt, desc_dot, desc_q, desc_
                 tlx.async_load(delta_ptr + off_hz * N_CTX + curr_m, d_smem[0], bulk=True, barrier=d_fulls[0])
                 tlx.barrier_wait(do_empties[0], phase ^ 1)
                 if is_leader:
-                    tlx.barrier_expect_bytes(do_fulls[0], BYTES * BLOCK_M * HEAD_DIM)
-                tlx.async_descriptor_load(desc_do, do_smem[0], [batch, head, curr_m, cta_rank * HEAD_DIM_CTA],
+                    tlx.barrier_expect_bytes(do_fulls[0], BYTES * BLOCK_M * VALUE_DIM)
+                tlx.async_descriptor_load(desc_do, do_smem[0], [batch, head, curr_m, cta_rank * VALUE_DIM_CTA],
                                           do_fulls[0], two_ctas=tl.constexpr(True))
                 tlx.barrier_wait(q_empties[0], phase ^ 1)
                 if is_leader:
@@ -4287,6 +4372,7 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
     NUM_SLICES: tl.constexpr = 2
     BLOCK_N_CTA: tl.constexpr = BLOCK_N // NUM_CTAS
     HEAD_DIM_CTA: tl.constexpr = HEAD_DIM // NUM_CTAS
+    VALUE_DIM: tl.constexpr = desc_v.block_shape[-1]
     SLICE_N: tl.constexpr = BLOCK_N // NUM_SLICES
     tl.static_assert(BLOCK_M == 128)
     tl.static_assert(BLOCK_N + BLOCK_N + HEAD_DIM <= 512)
@@ -4304,9 +4390,9 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
     BYTES: tl.constexpr = tlx.size_of(dtype)
 
     q_smem = tlx.local_alloc((BLOCK_M, HEAD_DIM), dtype, 1)
-    do_smem = tlx.local_alloc((BLOCK_M, HEAD_DIM), dtype, 1)
+    do_smem = tlx.local_alloc((BLOCK_M, VALUE_DIM), dtype, 1)
     k_smem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), dtype, 1)
-    v_smem = tlx.local_alloc((BLOCK_N_CTA, HEAD_DIM), dtype, 1)
+    v_smem = tlx.local_alloc((BLOCK_N_CTA, VALUE_DIM), dtype, 1)
     kt_smem = tlx.local_alloc((BLOCK_N, HEAD_DIM_CTA), dtype, 1)
 
     s_tmem = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, 1, tlx.storage_kind.tmem)
@@ -4387,8 +4473,7 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
                 tlx.barrier_wait(qdo_fulls[0], 0)
                 tlx.barrier_wait(qdo_fulls[1], 0)
                 tlx.barrier_wait(k_fulls[0], 0)
-                tlx.async_dot(q_smem[0], tlx.local_trans(k_smem[0]), s_tmem[0], use_acc=False,
-                              mBarriers=[s_fulls[0], k_empties[0]], two_ctas=True)
+                _issue_hd256_qk(q_smem[0], k_smem[0], s_tmem[0], s_fulls[0], k_empties[0], VALUE_DIM != HEAD_DIM)
                 tlx.barrier_wait(v_fulls[0], 0)
                 tlx.async_dot(do_smem[0], tlx.local_trans(v_smem[0]), dp_tmem[0], use_acc=False,
                               mBarriers=[dp_fulls[0], v_empties[0]], two_ctas=True)
@@ -4397,8 +4482,8 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
                     if j + 1 < num_steps:
                         tlx.barrier_wait(s_empties[0], phase)
                         tlx.barrier_wait(k_fulls[0], phase ^ 1)
-                        tlx.async_dot(q_smem[0], tlx.local_trans(k_smem[0]), s_tmem[0], use_acc=False,
-                                      mBarriers=[s_fulls[0], k_empties[0]], two_ctas=True)
+                        _issue_hd256_qk(q_smem[0], k_smem[0], s_tmem[0], s_fulls[0], k_empties[0], VALUE_DIM
+                                        != HEAD_DIM)
                     tlx.barrier_wait(ds_fulls[0], phase)
                     tlx.barrier_wait(kt_fulls[0], phase)
                     for slice_id in tl.static_range(NUM_SLICES):
@@ -4417,7 +4502,7 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
         with tlx.async_task(num_warps=1, registers=128):
             if is_leader:
                 tlx.barrier_expect_bytes(qdo_fulls[0], BYTES * BLOCK_M * HEAD_DIM * NUM_CTAS)
-                tlx.barrier_expect_bytes(qdo_fulls[1], BYTES * BLOCK_M * HEAD_DIM * NUM_CTAS)
+                tlx.barrier_expect_bytes(qdo_fulls[1], BYTES * BLOCK_M * VALUE_DIM * NUM_CTAS)
             tlx.async_descriptor_load(desc_q, q_smem[0], [batch, head, m_cta, 0], qdo_fulls[0],
                                       two_ctas=tl.constexpr(True))
             tlx.async_descriptor_load(desc_do, do_smem[0], [batch, head, m_cta, 0], qdo_fulls[1],
@@ -4432,7 +4517,7 @@ def _attn_bwd_dq_hd256_kernel(desc_q, desc_do, desc_k, desc_v, desc_kt, desc_dq,
                                           k_fulls[0], two_ctas=tl.constexpr(True))
                 tlx.barrier_wait(v_empties[0], phase ^ 1)
                 if is_leader:
-                    tlx.barrier_expect_bytes(v_fulls[0], BYTES * BLOCK_N * HEAD_DIM)
+                    tlx.barrier_expect_bytes(v_fulls[0], BYTES * BLOCK_N * VALUE_DIM)
                 tlx.async_descriptor_load(desc_v, v_smem[0], [batch, head, start_n + cta_rank * BLOCK_N_CTA, 0],
                                           v_fulls[0], two_ctas=tl.constexpr(True))
                 tlx.barrier_wait(kt_empties[0], phase ^ 1)
@@ -4448,8 +4533,8 @@ class _attention(torch.autograd.Function):
     def forward(ctx, q, k, v, sm_scale, causal):
         HEAD_DIM_Q, HEAD_DIM_K = q.shape[-1], k.shape[-1]
         HEAD_DIM_V = v.shape[-1]
-        assert HEAD_DIM_Q == HEAD_DIM_K and HEAD_DIM_K == HEAD_DIM_V
-        assert HEAD_DIM_K in {16, 32, 64, 128, 256}
+        mixed_width = (HEAD_DIM_Q, HEAD_DIM_K, HEAD_DIM_V) == (192, 192, 128)
+        assert mixed_width or (HEAD_DIM_Q == HEAD_DIM_K == HEAD_DIM_V and HEAD_DIM_K in {16, 32, 64, 128, 256})
 
         stage = 3 if causal else 1
 
@@ -4457,17 +4542,18 @@ class _attention(torch.autograd.Function):
         # S200-only candidate: bounded 4D TMA descriptors make QKV padding
         # unnecessary; pad_qkv is retained so backward still pads dO.
         valid_n_ctx = q.shape[2]
-        pad_qkv = HEAD_DIM_K == 256 and valid_n_ctx % 128 != 0
-        unpad_qkv = (HEAD_DIM_K == 256 and valid_n_ctx == 200 and not causal and sm_scale is not None and sm_scale > 0)
+        d256_tile = HEAD_DIM_K in (192, 256)
+        pad_qkv = d256_tile and valid_n_ctx % 128 != 0
+        unpad_qkv = (d256_tile and valid_n_ctx == 200 and not causal and sm_scale is not None and sm_scale > 0)
         if pad_qkv and not unpad_qkv:
             padding = -valid_n_ctx % 128
             q, k, v = (F.pad(t, (0, 0, 0, padding)) for t in (q, k, v))
 
-        if HEAD_DIM_K == 256:
+        if d256_tile:
             return _attention._fwd_d256(ctx, q, k, v, sm_scale, causal, valid_n_ctx, pad_qkv, unpad_qkv)
 
         o = torch.empty_like(q)
-        extra_kern_args = {}
+        skip_masked_qk = causal and q.dtype == torch.bfloat16 and q.shape == (64, 16, 512, 128) and sm_scale > 0
 
         M = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=torch.float32)
         # Note that on Hopper we cannot perform a FP8 dot with a non-transposed second tensor
@@ -4523,7 +4609,7 @@ class _attention(torch.autograd.Function):
             N_CTX=q.shape[2],  #
             HEAD_DIM=HEAD_DIM_K,  #
             STAGE=stage,  #
-            **extra_kern_args,
+            SKIP_MASKED_QK=skip_masked_qk,
         )
 
         ctx.save_for_backward(q, k, v, o, M)
@@ -4536,32 +4622,14 @@ class _attention(torch.autograd.Function):
     def _fwd_d256(ctx, q, k, v, sm_scale, causal, valid_n_ctx, pad_qkv, unpad_qkv=False):
         q, k, v = (t.contiguous() for t in (q, k, v))
         BATCH, N_HEAD = q.shape[0], q.shape[1]
-        if unpad_qkv:
-            # S200-only candidate: QKV stay unpadded (length 200); O/M stay
-            # padded to 256 and the existing O crop remains. pad_qkv stays
-            # True so backward still pads dO; no preprocess change needed.
-            valid = valid_n_ctx
-            n_pad = (valid + 127) // 128 * 128
-            o = torch.empty((BATCH, N_HEAD, n_pad, 256), device=q.device, dtype=q.dtype)
-            m = torch.empty((BATCH, N_HEAD, n_pad), device=q.device, dtype=torch.float32)
-            # Bounded 4D descriptors with each tensor's own shape/strides:
-            # QKV physical length 200 (OOB TMA loads zero-fill), O length 256
-            # (O stores stay in-bounds, existing crop remains).
-            qkv_shape = [BATCH, N_HEAD, valid, 256]
-            qkv_strides = [N_HEAD * valid * 256, valid * 256, 256, 1]
-            o_shape = [BATCH, N_HEAD, n_pad, 256]
-            o_strides = [N_HEAD * n_pad * 256, n_pad * 256, 256, 1]
-            dummy_block = [1, 1, 1, 1]
-            desc_q = TensorDescriptor(q, shape=qkv_shape, strides=qkv_strides, block_shape=dummy_block)
-            desc_k = TensorDescriptor(k, shape=qkv_shape, strides=qkv_strides, block_shape=dummy_block)
-            desc_v = TensorDescriptor(v, shape=qkv_shape, strides=qkv_strides, block_shape=dummy_block)
-            desc_o = TensorDescriptor(o, shape=o_shape, strides=o_strides, block_shape=dummy_block)
-            batch_desc = True
+        valid = valid_n_ctx
+        n_pad = triton.cdiv(valid, 128) * 128
+        o = torch.empty((BATCH, N_HEAD, n_pad, v.shape[-1]), device=q.device, dtype=q.dtype)
+        m = torch.empty((BATCH, N_HEAD, n_pad), device=q.device, dtype=torch.float32)
+        batch_desc = unpad_qkv or v.shape[-1] != 256
+        if batch_desc:
+            desc_q, desc_k, desc_v, desc_o = map(_bounded_hd256_descriptor, (q, k, v, o))
         else:
-            n_pad = q.shape[2]
-            valid = valid_n_ctx
-            o = torch.empty_like(q)
-            m = torch.empty((q.shape[0], q.shape[1], n_pad), device=q.device, dtype=torch.float32)
             # Flat 2D descriptors: block shapes are set per-config by the tuner's
             # _host_descriptor_pre_hook (2-CTA: Q/O [128, 256], K [64, 256], V [128, 128]).
             y_dim = q.shape[0] * q.shape[1] * n_pad
@@ -4570,7 +4638,6 @@ class _attention(torch.autograd.Function):
             desc_k = TensorDescriptor(k, shape=[y_dim, 256], strides=[256, 1], block_shape=dummy_block)
             desc_v = TensorDescriptor(v, shape=[y_dim, 256], strides=[256, 1], block_shape=dummy_block)
             desc_o = TensorDescriptor(o, shape=[y_dim, 256], strides=[256, 1], block_shape=dummy_block)
-            batch_desc = False
 
         def alloc_fn(size: int, align: int, _):
             return torch.empty(size, dtype=torch.int8, device="cuda")
@@ -4600,6 +4667,7 @@ class _attention(torch.autograd.Function):
             HAS_TAIL=(valid != n_pad),
             SCALE_POSITIVE=(sm_scale > 0),
             BATCH_DESCRIPTORS=batch_desc,
+            VALUE_DIM=v.shape[-1],
         )
         ctx.save_for_backward(q, k, v, o, m)
         ctx.sm_scale = sm_scale
@@ -4607,7 +4675,7 @@ class _attention(torch.autograd.Function):
         ctx.causal = causal
         ctx.valid_n_ctx = valid
         ctx.pad_qkv = pad_qkv
-        ctx.unpad_qkv = batch_desc
+        ctx.unpad_qkv = unpad_qkv
         if pad_qkv:
             o = o[:, :, :valid, :].contiguous()
         return o
@@ -4631,49 +4699,27 @@ class _attention(torch.autograd.Function):
         PRE_BLOCK = 64
         delta = torch.empty((BATCH, N_HEAD, n_pad), device=q.device, dtype=torch.float32)
         _attn_bwd_preprocess[(n_pad // PRE_BLOCK, BATCH * N_HEAD)](o, do, delta, None, n_pad, BLOCK_M=PRE_BLOCK,
-                                                                   HEAD_DIM=HEAD_DIM, ZERO_DQ=False)
-
-        # Bounded 4D descriptors with each tensor's own shape/strides: QKV/dQdKdV
-        # carry the actual length (200 unpadded, n_pad padded), dO/O carry
-        # n_pad. Physical bounds keep every TMA access in-bounds;
-        # VALID_N_CTX/HAS_TAIL carry the logical tail. Output-grad TMA stores
-        # discard the tail.
-        qkv_n = q.shape[2]
-        grad_n = dq.shape[2]
-        qkv_shape = [BATCH, N_HEAD, qkv_n, HEAD_DIM]
-        qkv_strides = [N_HEAD * qkv_n * HEAD_DIM, qkv_n * HEAD_DIM, HEAD_DIM, 1]
-        grad_shape = [BATCH, N_HEAD, grad_n, HEAD_DIM]
-        grad_strides = [N_HEAD * grad_n * HEAD_DIM, grad_n * HEAD_DIM, HEAD_DIM, 1]
-        shape = [BATCH, N_HEAD, n_pad, HEAD_DIM]
-        strides = [N_HEAD * n_pad * HEAD_DIM, n_pad * HEAD_DIM, HEAD_DIM, 1]
-
-        def desc(t, rows, cols, own=None):
-            s, st = (shape, strides) if own is None else own
-            return TensorDescriptor(t, shape=s, strides=st, block_shape=[1, 1, rows, cols])
+                                                                   HEAD_DIM=o.shape[-1], ZERO_DQ=False)
 
         def alloc_fn(size: int, align: int, _):
             return torch.empty(size, dtype=torch.int8, device=q.device)
 
         triton.set_allocator(alloc_fn)
         BLOCK_M, BLOCK_N = 128, 128
+        value_width = v.shape[-1]
         has_tail = valid != n_pad
+        desc = _bounded_hd256_descriptor
         _attn_bwd_dkdv_hd256_kernel[(n_pad // BLOCK_N * 2, N_HEAD, BATCH)](
-            desc(k, BLOCK_N // 2, HEAD_DIM, (qkv_shape, qkv_strides)),
-            desc(v, BLOCK_N // 2, HEAD_DIM, (qkv_shape, qkv_strides)),  #
-            desc(q, BLOCK_M // 2, HEAD_DIM, (qkv_shape, qkv_strides)), desc(do, BLOCK_M // 2, HEAD_DIM),  #
-            desc(q, BLOCK_M, HEAD_DIM // 2, (qkv_shape, qkv_strides)), desc(do, BLOCK_M, HEAD_DIM // 2),  #
-            desc(dk, BLOCK_N // 2, HEAD_DIM, (grad_shape, grad_strides)),
-            desc(dv, BLOCK_N // 2, HEAD_DIM, (grad_shape, grad_strides)),  #
-            m, delta, ctx.sm_scale, N_HEAD, n_pad, valid,  #
+            desc(k, BLOCK_N // 2, HEAD_DIM), desc(v, BLOCK_N // 2, value_width), desc(q, BLOCK_M // 2, HEAD_DIM),
+            desc(do, BLOCK_M // 2, value_width), desc(q, BLOCK_M, HEAD_DIM // 2), desc(do, BLOCK_M, value_width // 2),
+            desc(dk, BLOCK_N // 2, HEAD_DIM), desc(dv, BLOCK_N // 2, value_width), m, delta, ctx.sm_scale, N_HEAD,
+            n_pad, valid,  #
             HEAD_DIM=HEAD_DIM, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, CAUSAL=ctx.causal, HAS_TAIL=has_tail,  #
             num_warps=8, num_stages=1, ctas_per_cga=(2, 1, 1))
         _attn_bwd_dq_hd256_kernel[(triton.cdiv(n_pad, 2 * BLOCK_M) * 2, N_HEAD, BATCH)](
-            desc(q, BLOCK_M, HEAD_DIM, (qkv_shape, qkv_strides)), desc(do, BLOCK_M, HEAD_DIM),  #
-            desc(k, BLOCK_N // 2, HEAD_DIM, (qkv_shape, qkv_strides)),
-            desc(v, BLOCK_N // 2, HEAD_DIM, (qkv_shape, qkv_strides)),
-            desc(k, BLOCK_N, HEAD_DIM // 2, (qkv_shape, qkv_strides)),  #
-            desc(dq, BLOCK_M, HEAD_DIM, (grad_shape, grad_strides)),  #
-            m, delta, ctx.sm_scale, N_HEAD, n_pad, valid,  #
+            desc(q, BLOCK_M, HEAD_DIM), desc(do, BLOCK_M, value_width), desc(k, BLOCK_N // 2, HEAD_DIM),
+            desc(v, BLOCK_N // 2, value_width), desc(k, BLOCK_N, HEAD_DIM // 2), desc(dq, BLOCK_M, HEAD_DIM), m, delta,
+            ctx.sm_scale, N_HEAD, n_pad, valid,  #
             HEAD_DIM=HEAD_DIM, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, CAUSAL=ctx.causal, HAS_TAIL=has_tail,  #
             num_warps=4, num_stages=1, ctas_per_cga=(2, 1, 1))
         if ctx.pad_qkv and not ctx.unpad_qkv:
@@ -4804,7 +4850,7 @@ class _attention(torch.autograd.Function):
             # the consumer-side fences Triton would add before each MMA. Those
             # land on the K/V operands of Dot 1/Dot 2 (K/V alias the dK/dV
             # staging) and stall the single MMA-issuing warp every iteration.
-            disable_nv_fence_insertion=True,  #
+            disable_all_nv_fence_insertion=True,  #
         )
 
         _blk = _bwd_selected_meta["BLOCK_M1"] // _bwd_selected_meta["NUM_CTAS"]
@@ -4904,7 +4950,7 @@ def _tuned_fwd_hd256(space):
     # configs and descriptor pre_hook. Logical tails and scaling domains tune separately.
     return triton.autotune(
         configs={"full": CONFIGS_HD256, "smoke": SMOKE_CONFIGS_HD256}[space](),
-        key=["N_CTX", "VALID_N_CTX", "STAGE", "SCALE_POSITIVE"],
+        key=["N_CTX", "VALID_N_CTX", "STAGE", "SCALE_POSITIVE", "BATCH_DESCRIPTORS", "VALUE_DIM"],
     )(_attn_fwd_ws_hd256_kernel)
 
 

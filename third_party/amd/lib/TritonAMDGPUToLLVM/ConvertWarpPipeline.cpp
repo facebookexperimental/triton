@@ -24,6 +24,7 @@
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -35,11 +36,15 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "llvm/ADT/SmallPtrSet.h"
 
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "triton/Analysis/BufferIndexAnalysis.h"
 #include "triton/Analysis/Membar.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LinearLayout.h"
 
 #define DEBUG_TYPE "convert-warp-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -54,12 +59,42 @@ namespace mlir::triton {
 
 namespace {
 
+// Find the slot selection through descriptor views and single-block stage
+// yields. Unsupported producers, including loop-carried values, stay unknown.
+static triton::gpu::MemDescIndexOp resolveMemDescIndex(Value value) {
+  llvm::SmallPtrSet<Value, 8> seen;
+  while (value && seen.insert(value).second) {
+    Operation *def = value.getDefiningOp();
+    if (!def)
+      return {};
+    if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def))
+      return index;
+    if (auto exec = dyn_cast<scf::ExecuteRegionOp>(def)) {
+      if (!llvm::hasSingleElement(exec.getRegion()))
+        return {};
+      auto yield =
+          dyn_cast<scf::YieldOp>(exec.getRegion().front().getTerminator());
+      unsigned resultNumber = cast<OpResult>(value).getResultNumber();
+      if (!yield || resultNumber >= yield.getNumOperands())
+        return {};
+      value = yield.getOperand(resultNumber);
+      continue;
+    }
+    if (!def->hasTrait<OpTrait::MemDescViewTrait>())
+      return {};
+    value = def->getOperand(0);
+  }
+  return {};
+}
+
 // Construct a virtual block describing a pipeline cluster's buffer R/W set.
 // Walks recursively so that LDS effects inside nested non-loop regions
 // (scf.if / tt.reduce / tt.scan / etc.) are accounted for.  Loops (scf.for /
 // scf.while) cannot legally appear inside a cluster, so this walk never has
 // to reason about iteration-multiplied effects.
-static BlockInfo buildBlockInfoFromBlock(Block *block, Allocation *allocation) {
+static BlockInfo
+buildBlockInfoFromBlock(Block *block, Allocation *allocation,
+                        BufferIndexAnalysis *bufferIndex = nullptr) {
   BlockInfo info;
   block->walk([&](MemoryEffectOpInterface mei) {
     Operation *op = mei.getOperation();
@@ -74,6 +109,14 @@ static BlockInfo buildBlockInfoFromBlock(Block *block, Allocation *allocation) {
           continue;
         auto interval = allocation->getAllocatedInterval(bufId);
         auto slice = AllocationSlice(v, interval, bufId);
+        // Retain the access's physical footprint and subview restrictions;
+        // recover only its slot expression through descriptor and stage views.
+        if (bufferIndex) {
+          if (auto indexed = resolveMemDescIndex(v))
+            slice.bufferIndexExpr =
+                bufferIndex->makeSlice(indexed.getResult(), interval, bufId)
+                    .bufferIndexExpr;
+        }
         if (isa<MemoryEffects::Write>(eff.getEffect()))
           info.syncWriteSlices[slice].insert(op);
         else if (isa<MemoryEffects::Read>(eff.getEffect()))
@@ -93,6 +136,22 @@ static bool isWarpPipelineIgnorableBarrier(Operation *op) {
              triton::gpu::AsyncWaitOp, triton::amdgpu::AsyncWaitOp,
              triton::amdgpu::AsyncTDMWait,
              triton::amdgpu::AsyncTDMIntrinsicWait>(op);
+}
+
+// A GPU-scope barrier orders global memory device-wide for the whole CTA. The
+// two warp groups of a warp pipeline reach any barrier between its stages one
+// stage apart, so such a barrier there would not order the memory operations
+// of the whole CTA. It is rejected between stages instead.
+static bool isGPUScopeBarrier(Operation *op) {
+  auto barrier = dyn_cast<triton::gpu::BarrierOp>(op);
+  return barrier && barrier.isGPU();
+}
+
+static InFlightDiagnostic emitGPUScopeBarrierBetweenStagesError(Operation *op) {
+  return op->emitError(
+      "gpu-scope barrier cannot appear between warp-pipeline stages: the warp "
+      "groups reach it one stage apart, so it would not order the memory "
+      "operations of the whole CTA; place it before or after the pipeline");
 }
 
 // True if `op` reads or writes memory (a load / store / async-copy).
@@ -134,6 +193,8 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
         return op.emitError(
             "non-warp-pipeline scf.execute_region inside pipelined_for body");
       ++numClusters;
+    } else if (isGPUScopeBarrier(&op)) {
+      return emitGPUScopeBarrierBetweenStagesError(&op);
     } else if (isWarpPipelineIgnorableBarrier(&op)) {
       if (existingBarrierMap.contains(numClusters))
         return op.emitError("multiple pre-existing barriers between pipeline "
@@ -154,6 +215,120 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
       existingBarrierMap.contains(numClusters))
     return forOp.emitError("pipelined_for body has both top-of-loop and "
                            "bottom-of-loop pre-existing barriers");
+  return success();
+}
+
+// An op that needs scratch shared memory (a layout conversion through shared
+// memory, a cross-warp reduce / scan / gather, a histogram, an atomic whose
+// scalar result is broadcast, ...) lowers to scratch writes, a CTA barrier, and
+// scratch reads. With two pipelined wave groups (more than one warp per SIMD)
+// they run one stage apart, so that barrier pairs with another stage's
+// barrier, and the scratch accesses are invisible to the inter-stage LDS
+// analysis: reads race the writes. A single group (num_warps <= 4) runs in
+// lockstep, so such ops are safe there. Layout propagation can leave a
+// conversion in a stage on its own: dots that share an operand but get
+// different MMA layouts, or a reshape / permute / split of a loaded tile that
+// moves elements across warps.
+//
+// A conversion that keeps every element in its wave group (warp id /
+// warps-per-group) is the exception: each group then reads only scratch its own
+// waves wrote, and it passes the barrier only once all its waves arrived, so
+// the pairing with the other group's barriers does no harm (e.g. an MFMA-to-
+// store conversion that keeps the group's warp bit on its rows).
+static bool keepsPipelineGroups(triton::gpu::ConvertLayoutOp cvt,
+                                int warpsPerGroup) {
+  auto srcTy = cvt.getSrc().getType();
+  auto dstTy = cvt.getType();
+  auto pow2 = [](RankedTensorType ty) {
+    return llvm::all_of(ty.getShape(),
+                        [](int64_t d) { return llvm::isPowerOf2_64(d); });
+  };
+  if (!pow2(srcTy) || !pow2(dstTy))
+    return false;
+  // (register, lane, warp, block) of each source element -> its location in
+  // the destination.
+  triton::LinearLayout conversion =
+      triton::gpu::toLinearLayout(dstTy).invertAndCompose(
+          triton::gpu::toLinearLayout(srcTy));
+  auto kWarp = StringAttr::get(cvt.getContext(), "warp");
+  if (!conversion.hasOutDim(kWarp))
+    return true;
+  int groupShift = llvm::Log2_32(warpsPerGroup);
+  for (StringAttr inDim : conversion.getInDimNames()) {
+    for (int i = 0; i < conversion.getInDimSizeLog2(inDim); ++i) {
+      int srcGroup = inDim == kWarp ? (1 << i) >> groupShift : 0;
+      int dstGroup = conversion.getBasis(inDim, i, kWarp) >> groupShift;
+      if (srcGroup != dstGroup)
+        return false;
+    }
+  }
+  return true;
+}
+
+static LogicalResult validateStageScratch(
+    scf::ExecuteRegionOp stage, int threadsPerPipelineGroup, int warpSize,
+    const std::function<unsigned(Operation *)> &scratchBytes,
+    SmallVectorImpl<triton::gpu::ConvertLayoutOp> &groupLocal) {
+  std::optional<int> numWarps = triton::gpu::maybeLookupNumWarps(stage);
+  if (numWarps && *numWarps * warpSize <= threadsPerPipelineGroup)
+    return success();
+  int warpsPerGroup = threadsPerPipelineGroup / warpSize;
+  WalkResult result = stage.walk([&](Operation *op) {
+    if (op == stage.getOperation() || scratchBytes(op) == 0)
+      return WalkResult::advance();
+    auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(op);
+    if (cvt && keepsPipelineGroups(cvt, warpsPerGroup)) {
+      groupLocal.push_back(cvt);
+      return WalkResult::advance();
+    }
+    if (cvt)
+      op->emitError("layout conversion through shared memory that moves "
+                    "elements between warp-pipeline groups cannot appear "
+                    "inside a warp-pipeline stage; produce the value in the "
+                    "layout its users need (e.g. load from shared memory "
+                    "directly into that layout, or give dots that share an "
+                    "operand the same MMA layout), keep each element in its "
+                    "group, or move the conversion out of the stage");
+    else
+      op->emitError() << "'" << op->getName()
+                      << "' needs scratch shared memory and a CTA barrier, "
+                         "which cannot appear inside a warp-pipeline stage "
+                         "with two wave groups; keep it within a warp or move "
+                         "it out of the stage";
+    return WalkResult::interrupt();
+  });
+  return failure(result.wasInterrupted());
+}
+
+// Group-local conversions in stages run one stage apart in the two groups, so
+// two of them with different layouts must not share scratch: one group's
+// writes could land on the other group's elements of the other conversion.
+static LogicalResult
+validateGroupLocalScratch(ArrayRef<triton::gpu::ConvertLayoutOp> groupLocal,
+                          ModuleAllocation &moduleAllocation) {
+  for (size_t i = 0; i < groupLocal.size(); ++i) {
+    triton::gpu::ConvertLayoutOp a = groupLocal[i];
+    for (triton::gpu::ConvertLayoutOp b : groupLocal.drop_front(i + 1)) {
+      if (a.getSrc().getType() == b.getSrc().getType() &&
+          a.getType() == b.getType())
+        continue;
+      auto funcA = a->getParentOfType<FunctionOpInterface>();
+      if (funcA != b->getParentOfType<FunctionOpInterface>())
+        continue;
+      Allocation *allocation = moduleAllocation.getFuncData(funcA);
+      auto idA = allocation->getBufferId(a.getOperation());
+      auto idB = allocation->getBufferId(b.getOperation());
+      if (idA == Allocation::InvalidBufferId ||
+          idB == Allocation::InvalidBufferId ||
+          !allocation->getAllocatedInterval(idA).intersects(
+              allocation->getAllocatedInterval(idB)))
+        continue;
+      b.emitError("layout conversions with different layouts in "
+                  "warp-pipeline stages share scratch shared memory; the two "
+                  "wave groups would race on it");
+      return failure();
+    }
+  }
   return success();
 }
 
@@ -434,9 +609,11 @@ private:
       }
     }
 
+    BufferIndexAnalysis bufferIndex(forOp->getParentOfType<triton::FuncOp>());
     SmallVector<BlockInfo> clusterInfo;
     for (auto cb : clusterBlocks)
-      clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+      clusterInfo.push_back(
+          buildBlockInfoFromBlock(cb, allocation, &bufferIndex));
     int numClusters = clusterInfo.size();
 
     // Check if any cluster has explicit priority.
@@ -506,7 +683,7 @@ private:
           exBar != existingBarrierMap.end()) {
         // FIXME: Non-LOCAL barriers other than group waits do not acquire
         // a local fence in wrapExistingBarrier. They must occur only where
-        // no local fence is needed.
+        // bars[i] is false.
         wrapExistingBarrier(b, loc, clusterOps[i], exBar->second,
                             anyHasPriority, emitPriorityAtBoundary);
       } else {
@@ -617,9 +794,12 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     clusterBlocks.push_back(&exec->getRegion(0).front());
   }
 
+  BufferIndexAnalysis bufferIndex(
+      clusterOps.front()->getParentOfType<triton::FuncOp>());
   SmallVector<BlockInfo> clusterInfo;
   for (auto *cb : clusterBlocks)
-    clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+    clusterInfo.push_back(
+        buildBlockInfoFromBlock(cb, allocation, &bufferIndex));
 
   bool anyHasPriority = llvm::any_of(clusterOps, [](scf::ExecuteRegionOp op) {
     return op->hasAttr("triton.warp_pipeline.priority");
@@ -647,9 +827,9 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     }
 
     if (existingBarrier) {
-      // FIXME: If bars[i] is true, wrapping a non-LOCAL pre-existing barrier
-      // is not enough to satisfy LDS ordering.  For now we rely on the
-      // producer to place such barriers only where no local fence is needed.
+      // FIXME: Non-LOCAL barriers other than group waits do not acquire
+      // a local fence in wrapExistingBarrier. They must occur only where
+      // bars[i] is false.
       wrapExistingBarrier(b, loc, clusterOps[i], existingBarrier,
                           anyHasPriority);
     } else {
@@ -666,10 +846,12 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
 
 // Walk the module for flat warp-pipeline execute_region sequences
 // (produced by WarpPipeliner::createFlatPipeline) and emit phase-shift
-// barriers around them.
-static void processUnrolledPipelineRegions(ModuleOp m,
-                                           ModuleAllocation &moduleAllocation,
-                                           int threadsPerPipelineGroup) {
+// barriers around them. Fails if a GPU-scope barrier sits between two stages
+// of a sequence.
+static LogicalResult
+processUnrolledPipelineRegions(ModuleOp m, ModuleAllocation &moduleAllocation,
+                               int threadsPerPipelineGroup) {
+  bool malformed = false;
   m.walk([&](triton::FuncOp funcOp) {
     Allocation *allocation = moduleAllocation.getFuncData(funcOp);
     if (!allocation)
@@ -685,6 +867,10 @@ static void processUnrolledPipelineRegions(ModuleOp m,
       // splitting at any non-ignorable, non-pipeline op.
       SmallVector<SmallVector<scf::ExecuteRegionOp>> sequences;
       SmallVector<scf::ExecuteRegionOp> current;
+      // A GPU-scope barrier after a stage of the current sequence. It is an
+      // error if another stage of the same sequence follows it.
+      Operation *gpuScopeBarrier = nullptr;
+      bool blockMalformed = false;
 
       bool isFunctionBody = block->getParentOp() == funcOp;
       for (auto &op : *block) {
@@ -694,11 +880,20 @@ static void processUnrolledPipelineRegions(ModuleOp m,
         // form there; nested stages must carry the flat tag so stages owned
         // by pipelined_for are not converted twice.
         if (exec && (isFunctionBody || getFlatPipelineStage(&op))) {
+          if (gpuScopeBarrier) {
+            emitGPUScopeBarrierBetweenStagesError(gpuScopeBarrier);
+            blockMalformed = true;
+            gpuScopeBarrier = nullptr;
+          }
           current.push_back(exec);
           continue;
         }
-        if (isWarpPipelineIgnorableBarrier(&op))
+        if (isWarpPipelineIgnorableBarrier(&op)) {
+          if (!current.empty() && isGPUScopeBarrier(&op))
+            gpuScopeBarrier = &op;
           continue;
+        }
+        gpuScopeBarrier = nullptr;
         if (!current.empty()) {
           sequences.push_back(std::move(current));
           current.clear();
@@ -707,6 +902,10 @@ static void processUnrolledPipelineRegions(ModuleOp m,
       if (!current.empty())
         sequences.push_back(std::move(current));
 
+      if (blockMalformed) {
+        malformed = true;
+        continue;
+      }
       for (auto &seq : sequences) {
         if (seq.size() < 2)
           continue;
@@ -715,6 +914,7 @@ static void processUnrolledPipelineRegions(ModuleOp m,
       }
     }
   });
+  return failure(malformed);
 }
 
 // Return true if `op` is intra-pipeline glue between two clusters — the
@@ -1002,6 +1202,21 @@ static void eliminateRedundantCondBarriers(ModuleOp m,
                "ttg.barrier local; skipping");
           continue;
         }
+        // A GPU-scope barrier between the two pipelines, right after the
+        // post-loop cond_barrier or anywhere later, is a user barrier that
+        // orders global memory device-wide, so it must not be erased. Erasing
+        // only the cond_barriers around it would let the two warp groups pass
+        // it at different stages, so keep the whole boundary.
+        bool hasGPUScopeBarrier = false;
+        for (Operation *op = postLoopCB->getNextNode(); op != preLoopCB;
+             op = op->getNextNode())
+          op->walk([&](triton::gpu::BarrierOp barrier) {
+            hasGPUScopeBarrier |= barrier.isGPU();
+          });
+        if (hasGPUScopeBarrier) {
+          LDBG("GPU-scope barrier between back-to-back pipelines; skipping");
+          continue;
+        }
 
         // Cross-pipeline LDS dependency analysis.  When the phase carries
         // over, stages from different pipelines execute concurrently at the
@@ -1080,6 +1295,17 @@ public:
       if (failed(validatePipelinedForBody(forOp)))
         malformed = true;
     });
+    SmallVector<triton::gpu::ConvertLayoutOp> groupLocal;
+    m.walk([&](scf::ExecuteRegionOp exec) {
+      if (isPipelineStage(exec) &&
+          failed(validateStageScratch(exec, threadsPerPipelineGroup,
+                                      targetInfo.getWarpSize(), allocationFn,
+                                      groupLocal)))
+        malformed = true;
+    });
+    if (!malformed &&
+        failed(validateGroupLocalScratch(groupLocal, moduleAllocation)))
+      malformed = true;
     if (malformed)
       return signalPassFailure();
 
@@ -1094,8 +1320,9 @@ public:
 
     // Flat (unrolled) pipeline regions are still wrapped in execute_regions
     // with no_inline=true from WarpPipeliner.  Process them before inlining.
-    processUnrolledPipelineRegions(m, moduleAllocation,
-                                   threadsPerPipelineGroup);
+    if (failed(processUnrolledPipelineRegions(m, moduleAllocation,
+                                              threadsPerPipelineGroup)))
+      return signalPassFailure();
 
     // Must run after patternFor and flat processing (all regions converted,
     // barriers inserted) but before patternInline (inlining execute_regions

@@ -487,6 +487,30 @@ def test_clock_trace_unknown_without_samples():
     assert ClockTrace(samples=0).to_dict()["stable"] is None
 
 
+def test_amd_sysfs_gfx1250_identity(tmp_path, monkeypatch):
+    from _harness import denoise
+
+    nodes = tmp_path / "nodes"
+    node = nodes / "2"
+    node.mkdir(parents=True)
+    (node / "properties"
+     ).write_text("simd_count 1024\nvendor_id 4098\ndevice_id 30145\nunique_id 1234\nlocation_id 256\ndomain 1\n")
+    pci = tmp_path / "pci"
+    device = pci / "0001:01:00.0"
+    device.mkdir(parents=True)
+    (device / "mem_info_vram_used").write_text(str(3 * 1024**2))
+    monkeypatch.setattr(denoise, "_KFD_NODES", str(nodes))
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(pci))
+    found = denoise._amd_sysfs_devices()
+    assert len(found) == 1
+    assert found[0].arch == "gfx1250"
+    assert found[0].uuid == "GPU-00000000000004d2"
+    assert found[0].pci_bus == "0001:01:00.0"
+    assert found[0].memory_used_mib == 3
+    # Architecture identity does not imply a product-specific power setting.
+    assert found[0].power_target_w is None
+
+
 def test_power_target_matches_the_part():
     from _harness.denoise import AMD, NVIDIA, Device
 
@@ -588,6 +612,77 @@ def test_amd_identity_and_least_used_selection_survive_missing_management_tools(
     assert selected.memory_used_mib == pytest.approx(808349696 / 1024 / 1024)
     assert selected.pin()
     assert os.environ["ROCR_VISIBLE_DEVICES"] == selected.uuid
+
+
+class _FakeNvml:
+    """NVML with one H100: what a container without nvidia-smi still has."""
+
+    TEXT = {
+        "nvmlDeviceGetName": "NVIDIA H100", "nvmlDeviceGetUUID": "GPU-nvml-0", "nvmlSystemGetDriverVersion": "580.1"
+    }
+    UINT = {
+        "nvmlDeviceGetIndex": 0, "nvmlDeviceGetMaxClockInfo": 1980, "nvmlDeviceGetPowerUsage": 120000,
+        "nvmlDeviceGetPowerManagementLimit": 650000, "nvmlDeviceGetTemperature": 40, "nvmlDeviceGetPersistenceMode": 1
+    }
+
+    def __init__(self):
+        self.lib = self
+
+    def count(self):
+        return 1
+
+    def by_index(self, index):
+        return "h0" if index == 0 else None
+
+    def handle(self, uuid):
+        return "h0" if uuid == "GPU-nvml-0" else None
+
+    def text(self, fn, *args):
+        return self.TEXT.get(fn)
+
+    def uint(self, fn, *args):
+        return self.UINT.get(fn)
+
+    def sample(self, handle):
+        return 1755, 0x4
+
+    def nvmlDeviceGetMemoryInfo(self, handle, mem):
+        mem._obj.used = 518 * 2**20
+        return 0
+
+    def nvmlDeviceGetPciInfo_v3(self, handle, pci):
+        pci._obj.bus_id = b"00000000:18:00.0"
+        return 0
+
+    def nvmlDeviceGetPowerManagementLimitConstraints(self, handle, lo, hi):
+        hi._obj.value = 700000
+        return 0
+
+
+def test_nvidia_inventory_falls_back_to_nvml_without_nvidia_smi(monkeypatch, tmp_path):
+    # MAST containers mount the driver's libnvidia-ml but not nvidia-smi.
+    from _harness import denoise
+
+    monkeypatch.setattr(denoise.shutil, "which", lambda name: None)
+    monkeypatch.setattr(denoise, "_nvml", _FakeNvml())
+    (tmp_path / "0000:18:00.0").mkdir()
+    (tmp_path / "0000:18:00.0" / "numa_node").write_text("1\n")
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(tmp_path))
+    monkeypatch.setattr(denoise, "numa_bound", lambda node: True)
+    assert denoise.vendor() == denoise.NVIDIA
+    (device, ) = denoise.list_devices()
+    assert (device.index, device.name, device.uuid) == (0, "NVIDIA H100", "GPU-nvml-0")
+    assert device.memory_used_mib == pytest.approx(518)
+    assert denoise.select_device().uuid == "GPU-nvml-0"
+    assert denoise.gpu_uuid(0) == "GPU-nvml-0"
+    state = denoise.gpu_state("GPU-nvml-0")
+    assert state.available and state.index == 0 and state.driver == "580.1"
+    assert (state.sm_clock_mhz, state.max_sm_clock_mhz, state.event_reason_names) == (1755, 1980, ["sw_power_cap"])
+    assert (state.power_draw_w, state.power_limit_w, state.max_power_limit_w) == (120, 650, 700)
+    assert (state.temperature_c, state.persistence_mode) == (40, "Enabled")
+    assert denoise.numa_node("GPU-nvml-0") == 1
+    # Other processes on the GPU are visible only to nvidia-smi.
+    assert denoise.check(0) == ["nvidia-smi unavailable: cannot verify tenancy"]
 
 
 def test_required_benchmark_gpu_cannot_be_an_empty_success(monkeypatch):
@@ -831,6 +926,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.addmm._shapes",
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes",
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes",
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes",
         "triton.tlx.ops.kernels.bmm._shapes",
         "triton.tlx.ops.kernels.flash_attn._shapes",
@@ -846,14 +942,18 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant._shapes",
         "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes",
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes",
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes",
         "triton.tlx.ops.kernels.mla_window_attn._shapes",
         "triton.tlx.ops.kernels.mm._shapes",
+        "triton.tlx.ops.kernels.mm_fp8._shapes",
         "triton.tlx.ops.kernels.moe._routing_shapes",
         "triton.tlx.ops.kernels.moe_finalize._shapes",
+        "triton.tlx.ops.kernels.moe_mxfp._shapes",
         "triton.tlx.ops.kernels.norm._shapes",
         "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes",
         "triton.tlx.ops.kernels.router_gemm._shapes",
         "triton.tlx.ops.kernels.swiglu_ffn._shapes",
+        "triton.tlx.ops.kernels.window_attn_varlen._shapes",
     ],
 )
 def test_operator_shape_modules_expose_the_l1_union(module_name):
@@ -876,6 +976,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         },
         "triton.tlx.ops.kernels.collectives.all_reduce._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.collectives.fused.all_reduce_norm_residual_norm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm._shapes":
+        {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.fused.addmm_mul_add._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.bmm._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.flash_attn._shapes": {
@@ -892,6 +994,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.flash_attn_varlen._shapes": {
             "gfx950": ("gfx950_1", ),
             "sm90": ("sm90_all", ),
+            "sm100": ("sm100_1", ),
         },
         "triton.tlx.ops.kernels.hstu_attn._shapes": {
             "sm100": ("sm100_1", ),
@@ -902,8 +1005,12 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
         "triton.tlx.ops.kernels.kda._prefill_shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.kda._decode_shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.fused.linear_rowscale._shapes": {"sm90": ("sm90_1", )},
-        "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.fused.norm_residual_norm._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
         "triton.tlx.ops.kernels.fused.rmsnorm_gate._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._shapes": {"sm100": ("sm100_all", )},
         "triton.tlx.ops.kernels.mla_window_attn._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._cat_shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.norm._shapes": {
@@ -917,13 +1024,23 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "gfx950": ("gfx950_all", ),
             "gfx942": ("gfx942_all", ),
         },
+        "triton.tlx.ops.kernels.mm_fp8._shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.fused.moe_router_topk_align._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.fused.moe_mxfp4_sort_quant._shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.moe._routing_shapes": {"gfx950": ("gfx950_all", )},
         "triton.tlx.ops.kernels.moe_finalize._shapes": {"sm100": ("sm100_all", )},
-        "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes": {"gfx950": ("gfx950_all", )},
-        "triton.tlx.ops.kernels.router_gemm._shapes": {"gfx950": ("gfx950_all", )},
+        "triton.tlx.ops.kernels.moe_mxfp._shapes": {"gfx1250": ("gfx1250_all", )},
+        "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+        },
+        "triton.tlx.ops.kernels.router_gemm._shapes": {
+            "gfx950": ("gfx950_all", ),
+            "sm100": ("sm100_all", ),
+            "gfx1250": ("gfx1250_all", ),
+        },
         "triton.tlx.ops.kernels.swiglu_ffn._shapes": {"sm90": ("sm90_1", )},
+        "triton.tlx.ops.kernels.window_attn_varlen._shapes": {"sm90": ("sm90_1", )},
     }
     pattern = re.compile(r"^(?:sm|gfx)\d+_(?:[1-9]\d*|all)$")
     for module_name, defaults in expected.items():
@@ -937,7 +1054,8 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
     assert mm.suite("gfx942_2").includes == ("gfx950_2", )
     assert mm.resolved_shapes("gfx942_2") == mm.resolved_shapes("gfx950_2")
     assert mm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2")
-    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4")
+    assert mm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3", "gfx950_addmm", "gfx950_4",
+                                               "gfx950_5")
 
     addmm = importlib.import_module("triton.tlx.ops.kernels.addmm._shapes").FOCUS
     assert addmm.suite("gfx942_all").includes == ("gfx942_1", "gfx942_2", "gfx942_3", "gfx942_4")
@@ -1013,6 +1131,7 @@ BENCH_MODULES = (
     "bench_flash_attn",
     "bench_flash_attn_mxfp8",
     "bench_flash_attn_varlen",
+    "bench_flash_attn_varlen_mxfp8",
     "bench_flash_attn_varlen_ragged",
     "bench_hstu_attn",
     "bench_hstu_cross_attn",
@@ -1022,6 +1141,7 @@ BENCH_MODULES = (
     "bench_linear_rowscale",
     "bench_mla_window_attn",
     "bench_mm",
+    "bench_mm_all_reduce_norm_residual_norm",
     "bench_mm_mxfp",
     "bench_moe_router_topk_align",
     "bench_moe_mxfp4_sort_quant",
@@ -1029,11 +1149,14 @@ BENCH_MODULES = (
     "bench_moe_finalize",
     "bench_norm_residual_norm",
     "bench_norm",
+    "bench_paged_decode",
+    "bench_paged_prefill",
     "bench_qk_norm_rope_kv_cache",
     "bench_router_gemm",
     "bench_rmsnorm_cat",
     "bench_rmsnorm_gate",
     "bench_swiglu_ffn",
+    "bench_window_attn_varlen",
 )
 
 
@@ -1946,6 +2069,16 @@ def test_run_case_uses_only_gpu_timing_and_keeps_cpu_diagnostics(monkeypatch, le
     rendered = report.table([result])
     assert "eager" not in rendered and "CPU us" in rendered
     assert "80.00" in rendered
+
+
+def test_close_enough_allows_one_subnormal_step_on_near_zero_results():
+    import torch
+    from _harness import close_enough
+
+    step = torch.finfo(torch.float16).eps * torch.finfo(torch.float16).tiny
+    reference = torch.full((8, ), 2e-6, dtype=torch.float16)
+    assert close_enough(reference + step, reference, 1e-3) == (True, "")
+    assert not close_enough(reference + 4 * step, reference, 1e-3)[0]
 
 
 @pytest.mark.parametrize("factor,expected", [(1.0, True), (2.0, False), (0.0, False), (float("nan"), False)])

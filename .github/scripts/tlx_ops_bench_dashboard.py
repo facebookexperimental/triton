@@ -14,7 +14,11 @@
   render OUTDIR [--from DIR]
       Write OUTDIR/index.html from every summary on the release (or in DIR,
       for a local preview), for pages.yml to mount at /bench/. The page is
-      tlx_ops_bench_dashboard.html with the data inlined.
+      tlx_ops_bench_dashboard.html with summaries and annotations.json from
+      the 'tlx-ops-bench' release inlined. Local previews read annotations.json
+      from DIR when present.
+      Date annotations by the first benchmark night that includes the
+      change, not by the PR or issue date.
 """
 import argparse
 import ast
@@ -36,6 +40,7 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 TAG = "tlx-ops-bench"
 ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.json$")
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlx_ops_bench_dashboard.html")
+ANNOTATIONS = "annotations.json"
 REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 DTYPES = {
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "float8_e4m3fn": "fp8e4m3", "float8_e5m2": "fp8e5m2"
@@ -188,18 +193,31 @@ def read_summaries(directory):
     return runs
 
 
-def load_summaries():
-    """Every summary on the release, by platform, oldest first. Empty if there is no release yet."""
+def read_annotations(directory):
+    path = os.path.join(directory, ANNOTATIONS)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            annotations = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Cannot read benchmark annotations from {path}: {exc}") from None
+    if not isinstance(annotations, list):
+        raise SystemExit(f"Invalid benchmark annotations in {path}: expected a JSON array")
+    return annotations
+
+
+def load_summaries(*, with_annotations=False):
+    """Summaries and optional annotations from the release. Empty if there is no release yet."""
     with tempfile.TemporaryDirectory() as tmp:
         try:
             sh("gh", "release", "download", TAG, "--repo", REPO, "--pattern", "*.json", "--dir", tmp)
         except subprocess.CalledProcessError as exc:
             if "release not found" in exc.stderr:
                 print(f"no {TAG} release to render", file=sys.stderr)
-                return {}
+                return ({}, []) if with_annotations else {}
             # Any other failure, such as an HTTP 500 on one asset, fails the step so the last good page stays up.
             sys.exit(f"downloading the {TAG} release failed: {exc.stderr.strip()}")
-        return read_summaries(tmp)
+        runs = read_summaries(tmp)
+        return (runs, read_annotations(tmp)) if with_annotations else runs
 
 
 def commits(a, b):
@@ -754,8 +772,13 @@ def report(args):
 
 
 def render(args):
-    runs = read_summaries(args.source) if args.source else load_summaries()
+    if args.source:
+        runs = read_summaries(args.source)
+        annotations = read_annotations(args.source) if os.path.exists(os.path.join(args.source, ANNOTATIONS)) else []
+    else:
+        runs, annotations = load_summaries(with_annotations=True)
     payload = page_data(runs)
+    payload["annotations"] = annotations
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     with open(TEMPLATE) as fh:
         page = fh.read()

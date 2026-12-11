@@ -517,8 +517,8 @@ static void printPythonStringLiteral(StringRef s, llvm::raw_ostream &os);
 // Casts that change a value's element type. These are user-visible in TLX --
 // the kernel wrote `x.to(dtype)` -- unlike the width/index casts below.
 static const llvm::StringSet<> elementTypeCastOps = {
-    "arith.extf",   "arith.truncf", "arith.sitofp",
-    "arith.uitofp", "arith.fptosi", "arith.fptoui",
+    "arith.extf",   "arith.truncf", "arith.sitofp", "arith.uitofp",
+    "arith.fptosi", "arith.fptoui", "tt.fp_to_fp",
 };
 
 // Several TLX primitives lower to ROCDL and so are only usable on CDNA; the
@@ -548,6 +548,39 @@ static Type getElementType(Type type) {
   return type;
 }
 
+static bool onlyFeedsDotOperandsAB(Value v) {
+  if (v.use_empty())
+    return false;
+  return llvm::all_of(v.getUses(), [](OpOperand &use) {
+    Operation *user = use.getOwner();
+    if (isa<ttg::ConvertLayoutOp>(user))
+      return onlyFeedsDotOperandsAB(user->getResult(0));
+    return isa<tt::DotOp>(user) && use.getOperandNumber() < 2;
+  });
+}
+
+// The frontend only emits tt.fp_to_fp for an fp8 cast or a non-default
+// rounding mode; `.to()` between the standard float types lowers to
+// arith.extf/truncf. AMD dot legalization promotes bf16/f16 dot operands with
+// one, and recompiling the generated TLX re-inserts it, so it is erased:
+// spelling it would hand tl.dot f32 operands and select a different lowering.
+// Elsewhere such a cast is spelled, since `.to()` reproduces it exactly.
+static bool isBackendInsertedFpToFp(Operation *op) {
+  auto cvt = dyn_cast<tt::FpToFpOp>(op);
+  if (!cvt || cvt.getRbits())
+    return false;
+  if (auto rounding = cvt.getRounding();
+      rounding && *rounding != tt::RoundingMode::RTNE)
+    return false;
+  auto isStandardFloat = [](Type type) {
+    type = getElementType(type);
+    return type.isF16() || type.isBF16() || type.isF32() || type.isF64();
+  };
+  return isStandardFloat(cvt.getSrc().getType()) &&
+         isStandardFloat(cvt.getType()) &&
+         onlyFeedsDotOperandsAB(cvt.getResult());
+}
+
 // Whether an emitted expression names a value `.to(...)` can be called on.
 // The keyword literals lex as identifiers but are not tensors, so they take
 // the tl.cast path with the other inlined constants.
@@ -565,6 +598,12 @@ static bool isPythonIdentifier(StringRef s) {
 // TLX cannot name the dtype, or the operand is `None`. Shared with the
 // resolver.
 static bool spellsElementTypeCast(Operation *castOp, StringRef operandName) {
+  // Stochastic rounding takes its random bits as an operand, which `.to()`
+  // cannot pass; such a cast is left unspelled so it fails loudly.
+  if (auto cvt = dyn_cast_or_null<tt::FpToFpOp>(castOp))
+    if (isBackendInsertedFpToFp(castOp) || cvt.getRbits() ||
+        cvt.getRounding() == tt::RoundingMode::RS)
+      return false;
   return castOp && castOp->getNumOperands() > 0 &&
          castOp->getNumResults() > 0 &&
          elementTypeCastOps.contains(castOp->getName().getStringRef()) &&
@@ -687,6 +726,9 @@ getValueName(Value v,
                                          argSubstitutionMap, inlineConstants);
       if (spellsElementTypeCast(defOp, operand)) {
         std::string dtype = getElementTypeName(getElementType(v.getType()));
+        if (auto cvt = dyn_cast<tt::FpToFpOp>(defOp);
+            cvt && cvt.getRounding() == tt::RoundingMode::RTZ)
+          dtype += ", fp_downcast_rounding=\"rtz\"";
         // `.to` is a method on a tensor, so it only works when the operand
         // names one: an inlined constant reaches here as a Python literal and
         // `(0).to(tl.float32)` raises AttributeError at kernel compile time.
@@ -695,6 +737,24 @@ getValueName(Value v,
         return operand + ".to(" + dtype + ")";
       }
       // Otherwise the cast is erased: fall through to the transparent list.
+    }
+    if (isBackendInsertedFpToFp(defOp))
+      return getValueName(defOp->getOperand(0), argSubstitutionMap,
+                          inlineConstants);
+
+    // A widened i1 is the one width cast Triton does not leave implicit: a
+    // bool stays a bool in Python, so where it seeds a loop-carried integer
+    // the loop's type check rejects it, and arithmetic on it changes meaning.
+    if (auto ext = dyn_cast<arith::ExtUIOp>(defOp);
+        ext && getElementType(ext.getIn().getType()).isInteger(1)) {
+      std::string operand =
+          getValueName(ext.getIn(), argSubstitutionMap, inlineConstants);
+      std::string dtype = getElementTypeName(getElementType(v.getType()));
+      if (operand == "None")
+        return operand;
+      if (!isPythonIdentifier(operand))
+        return "tl.cast(" + operand + ", " + dtype + ")";
+      return operand + ".to(" + dtype + ")";
     }
 
     // Layout- and shape-only ops, plus the width/index casts Triton leaves
@@ -1130,6 +1190,11 @@ bool shouldSkipOp(
       return true;
     return skippedOps.count(op) > 0;
   }
+  // Skipped only where getValueName spells or erases it; anything else is
+  // printed as unsupported instead of leaving its result undefined.
+  if (opName == "tt.fp_to_fp")
+    return isBackendInsertedFpToFp(op) ||
+           spellsElementTypeCast(op, getValueName(op->getOperand(0)));
   if (opsToSkip.contains(opName)) {
     // Don't skip arith.constant with DenseElementsAttr (tensor splat constants)
     // — they need to be printed as explicit tl.full() assignments
@@ -1149,6 +1214,7 @@ static const llvm::StringSet<> castOpsSet = {
     "arith.extui",  "arith.extsi",   "arith.trunci",     "arith.extf",
     "arith.truncf", "arith.bitcast", "arith.sitofp",     "arith.uitofp",
     "arith.fptosi", "arith.fptoui",  "arith.index_cast", "arith.index_castui",
+    "tt.fp_to_fp",
 };
 
 static Value resolveThroughCasts(Value v) {
@@ -1474,8 +1540,11 @@ void printWarpPipelineStage(
   }
 }
 
-// Print scf.while as a Python loop while preserving both SCF regions:
-// the before region computes the condition and the after region is the body.
+// Print scf.while in a form the Triton frontend accepts, which has no `break`:
+// the before region is evaluated once ahead of the loop and again at the end of
+// every iteration, and the loop tests the condition it computes. The values
+// scf.condition forwards are rebound by each evaluation, so they hold the exit
+// values once the loop ends.
 void printWhileOp(Operation *op, llvm::raw_ostream &os,
                   const llvm::StringMap<StringRef> &opNameMap,
                   const DenseMap<Operation *, LocalAllocInfo> &allocInfoMap,
@@ -1494,30 +1563,14 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
        << getValueName(init, argSubstitutionMap) << "\n";
   }
 
-  for (unsigned i = 0; i < indent; ++i)
-    os << "  ";
-  os << "while True:\n";
-
-  // The before region executes at the start of every iteration. Its terminator
-  // is rendered below as the loop exit rather than as a generic operation.
+  // The terminator is rendered as the loop test rather than as an operation.
   skippedOps.insert(conditionOp);
   printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
-              indent + 1, argSubstitutionMap);
-
-  for (unsigned i = 0; i < indent + 1; ++i)
+              indent, argSubstitutionMap);
+  for (unsigned i = 0; i < indent; ++i)
     os << "  ";
-  os << "if not "
-     << getValueName(conditionOp.getCondition(), argSubstitutionMap) << ":\n";
-  for (auto [result, forwarded] :
-       llvm::zip(op->getResults(), conditionOp.getArgs())) {
-    for (unsigned i = 0; i < indent + 2; ++i)
-      os << "  ";
-    os << getValueName(result, argSubstitutionMap) << " = "
-       << getValueName(forwarded, argSubstitutionMap) << "\n";
-  }
-  for (unsigned i = 0; i < indent + 2; ++i)
-    os << "  ";
-  os << "break\n";
+  os << "while " << getValueName(conditionOp.getCondition(), argSubstitutionMap)
+     << ":\n";
 
   // scf.condition forwards values into the after-region arguments. Substitute
   // them while printing the body instead of emitting misleading no-op
@@ -1533,6 +1586,16 @@ void printWhileOp(Operation *op, llvm::raw_ostream &os,
   SmallVector<Value> yieldTargets(before.getArguments());
   printRegion(whileOp.getAfter(), os, opNameMap, allocInfoMap, skippedOps,
               indent + 1, &whileSubstitutions, yieldTargets);
+  printRegion(whileOp.getBefore(), os, opNameMap, allocInfoMap, skippedOps,
+              indent + 1, argSubstitutionMap);
+
+  for (auto [result, forwarded] :
+       llvm::zip(op->getResults(), conditionOp.getArgs())) {
+    for (unsigned i = 0; i < indent; ++i)
+      os << "  ";
+    os << getValueName(result, argSubstitutionMap) << " = "
+       << getValueName(forwarded, argSubstitutionMap) << "\n";
+  }
 }
 
 // Helper to check if a region has meaningful operations (not just skipped ops)
@@ -2118,6 +2181,16 @@ void printSimplifiedOp(
         if (info.singleBuffer)
           os << ", 0)";
         printLocComment(op, os);
+        // An initialized allocation (Triton's TMA-store staging buffer) has no
+        // TLX spelling; it is an allocation followed by a store into it.
+        if (op->getNumOperands() == 1 && op->getNumResults() == 1) {
+          for (unsigned i = 0; i < indent; ++i)
+            os << "  ";
+          os << "tlx.local_store("
+             << getValueName(op->getResult(0), argSubstitutionMap) << ", "
+             << getValueName(op->getOperand(0), argSubstitutionMap) << ")";
+          printLocComment(op, os);
+        }
         return;
       }
     }
@@ -2990,6 +3063,14 @@ void printSimplifiedOp(
   // they constrain scheduling but not results. Local must match exactly -- a
   // wider mask would be silently under-fenced, so it goes to the generic path.
   if (auto barrier = dyn_cast<ttg::BarrierOp>(op)) {
+    // A GPU-scope barrier orders global memory device-wide on every target.
+    // tl.debug_barrier(scope="gpu") fences every address space, so it covers
+    // any subset the barrier selects.
+    if (barrier.isGPU()) {
+      os << "tl.debug_barrier(scope=\"gpu\")";
+      printLocComment(op, os);
+      return;
+    }
     if (isAMDTarget(op) && barrier.getAddrSpace() == ttg::AddrSpace::Local) {
       os << "tlx.workgroup_barrier()";
       printLocComment(op, os);
@@ -3106,6 +3187,15 @@ void printSimplifiedOp(
     }
   }
 
+  // tl.atomic_* default to sem="acq_rel", scope="gpu"; anything else has to be
+  // passed or the recompiled atomic is silently stronger or wider.
+  auto printAtomicOrdering = [&](tt::MemSemantic sem, tt::MemSyncScope scope) {
+    if (sem != tt::MemSemantic::ACQUIRE_RELEASE)
+      os << ", sem=\"" << tt::stringifyMemSemantic(sem) << "\"";
+    if (scope != tt::MemSyncScope::GPU)
+      os << ", scope=\"" << tt::stringifyMemSyncScope(scope) << "\"";
+  };
+
   // tt.atomic_rmw selects its operation with an enum attribute; each maps to a
   // distinct tl.atomic_* builtin. The switch is exhaustive on purpose: a new
   // RMWOp then fails the build rather than silently losing which atomic it was.
@@ -3142,12 +3232,27 @@ void printSimplifiedOp(
         os << getValueName(op->getResult(0), argSubstitutionMap) << " = ";
       os << fn << "(" << getValueName(op->getOperand(0), argSubstitutionMap)
          << ", " << getValueName(op->getOperand(1), argSubstitutionMap);
-      if (op->getNumOperands() > 2)
+      // An all-true mask is left implicit: the frontend rebuilds the same one,
+      // and on a scalar atomic it would print as a Python bool, which
+      // tl.atomic_* rejects.
+      if (op->getNumOperands() > 2 && !matchPattern(op->getOperand(2), m_One()))
         os << ", mask=" << getValueName(op->getOperand(2), argSubstitutionMap);
+      printAtomicOrdering(rmw.getSem(), rmw.getScope());
       os << ")";
       printLocComment(op, os);
       return;
     }
+  }
+
+  if (auto cas = dyn_cast<tt::AtomicCASOp>(op)) {
+    os << getValueName(cas.getResult(), argSubstitutionMap)
+       << " = tl.atomic_cas(" << getValueName(cas.getPtr(), argSubstitutionMap)
+       << ", " << getValueName(cas.getCmp(), argSubstitutionMap) << ", "
+       << getValueName(cas.getVal(), argSubstitutionMap);
+    printAtomicOrdering(cas.getSem(), cas.getScope());
+    os << ")";
+    printLocComment(op, os);
+    return;
   }
 
   // tt.scan carries its combiner in a region. An add combiner is a cumulative
@@ -3698,10 +3803,13 @@ void printBlock(Block &block, llvm::raw_ostream &os,
             // Strip trailing newline and print as comment
             while (!line.empty() && (line.back() == '\n' || line.back() == ' '))
               line.pop_back();
-            if (!line.empty()) {
+            // An op may print more than one line; comment out each.
+            SmallVector<StringRef> lines;
+            StringRef(line).split(lines, '\n', -1, /*KeepEmpty=*/false);
+            for (StringRef l : lines) {
               for (unsigned i = 0; i < indent; ++i)
                 os << "  ";
-              os << "  # " << line << "\n";
+              os << "  # " << l << "\n";
             }
           }
         }
@@ -3876,10 +3984,13 @@ void printBlockOps(Block &block, llvm::raw_ostream &os,
             lineOs.flush();
             while (!line.empty() && (line.back() == '\n' || line.back() == ' '))
               line.pop_back();
-            if (!line.empty()) {
+            // An op may print more than one line; comment out each.
+            SmallVector<StringRef> lines;
+            StringRef(line).split(lines, '\n', -1, /*KeepEmpty=*/false);
+            for (StringRef l : lines) {
               for (unsigned i = 0; i < indent; ++i)
                 os << "  ";
-              os << "  # " << line << "\n";
+              os << "  # " << l << "\n";
             }
           }
         }
