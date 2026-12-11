@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from ._layout import TOPK
+from .layout import TOPK
 
 
 @triton.jit

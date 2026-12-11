@@ -4,8 +4,8 @@ that re-zero what they read) and the boundary sums of squares exchanged between 
 import triton
 import triton.language as tl
 
-from . import _sync as _S
-from ._layout import H, USL, TMAX, X4W, X4S_OFF, CB, TREE
+from . import sync as _S
+from .layout import H, USL, TMAX, X4W, X4S_OFF, CB, TREE
 
 
 @triton.jit
@@ -139,7 +139,7 @@ def _missing(v):
 def _recv(PEERS, ERR, rank, base, RW: tl.constexpr, W: tl.constexpr, LOOP: tl.constexpr, TMO: tl.constexpr, live=True,
           SRW: tl.constexpr = 0):
     """Wait for all W sources' rows ``[W, RW]`` at word offset ``base`` (source stride ``TMAX * RW``) of this rank's
-    plane, return them and write the empty marker back. Block-uniform wait with a deadline (``_sync``)."""
+    plane, return them and write the empty marker back. Block-uniform wait with a deadline (``sync``)."""
     OWN = _peer(PEERS, rank * (1 - LOOP))
     STRIDE: tl.constexpr = TMAX * (SRW if SRW > 0 else RW)
     offs = base + tl.arange(0, W)[:, None] * STRIDE + tl.arange(0, RW)[None, :]

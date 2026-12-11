@@ -516,7 +516,7 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="persistent_layer_tagged_words",
         impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
         dtypes=_BF16,
-        # The model dimensions and the per-width stage plans of _plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
+        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
         accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
     ),
     OpSpec(

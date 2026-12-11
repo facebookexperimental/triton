@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from ._layout import WEIGHT_EVICT, NUM_STAGES
+from .layout import WEIGHT_EVICT, NUM_STAGES
 
 
 @triton.jit

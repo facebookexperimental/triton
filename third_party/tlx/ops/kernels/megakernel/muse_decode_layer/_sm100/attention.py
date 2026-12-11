@@ -5,10 +5,10 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from ...fused.qk_norm_rope_kv_cache.sm100 import _norm_rope_heads
-from . import _sync as _S
-from ._exchange import _sum_parts
-from ._layout import HK, D, NQKV, QD, GATE_OFF, PAGE, TMAX
+from ....fused.qk_norm_rope_kv_cache.sm100 import _norm_rope_heads
+from . import sync as _S
+from .exchange import _sum_parts
+from .layout import HK, D, NQKV, QD, GATE_OFF, PAGE, TMAX
 
 
 @triton.jit
