@@ -8,11 +8,21 @@ import triton.language as tl
 from triton._internal_testing import is_hip_cdna4
 from triton.tlx.ops import InvalidInput, UnsupportedBackward, qk_norm_rope_kv_cache
 from triton.tlx.ops._catalog import CATALOG
+from triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache import gfx950 as impl
 from triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes import (CORRECTNESS_SHAPES, QKNormRopeShape,
                                                                         head_sum_squares, inputs, label, reference)
 
 requires_gfx950 = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 PRODUCTION = (16, 2, 64)
+WAVE_KERNEL_TOKENS = impl.WAVE_KERNEL_TOKENS
+
+
+@pytest.fixture(autouse=True, params=["four_wave", "one_wave"])
+def kernel(request, monkeypatch):
+    """Every test runs on each kernel: calls of any size take the four-wave kernel, or, at 16 query and 2 KV heads of 64,
+    the one-wave kernel."""
+    monkeypatch.setattr(impl, "WAVE_KERNEL_TOKENS", 1 if request.param == "one_wave" else 1 << 62)
+    return request.param
 
 
 @triton.jit
@@ -212,10 +222,13 @@ def test_row_strided_q_and_cache_block_stride():
 
 
 @requires_gfx950
-def test_batch_invariance():
-    args = inputs(QKNormRopeShape(4096, *PRODUCTION, True, True, False))
+@pytest.mark.parametrize("heads", [PRODUCTION, (32, 8, 64)])
+def test_batch_invariance(monkeypatch, heads):
+    # The 4096-token call is above the shipped threshold and its slices are below it.
+    monkeypatch.setattr(impl, "WAVE_KERNEL_TOKENS", WAVE_KERNEL_TOKENS)
+    args = inputs(QKNormRopeShape(4096, *heads, True, True, False))
     full = _run(args)[0]
-    for lo, hi in ((0, 1), (1000, 1333)):
+    for lo, hi in ((0, 1), (0, 1000), (1000, 1333)):
         part = dict(args, q=args["q"][lo:hi], k=args["k"][lo:hi], v=args["v"][lo:hi],
                     slot_mapping=args["slot_mapping"][lo:hi], positions=args["positions"][lo:hi])
         assert torch.equal(_bits(_run(part)[0]), _bits(full[lo:hi]))
