@@ -50,7 +50,8 @@ static cl::opt<bool> ScalarizePackedFOps(
 
 static cl::opt<bool> ScalarizePackedI16Adds(
     "scalarize-packed-i16-adds",
-    cl::desc("scalarize i8/i16 vector adds of a constant and div/rem"),
+    cl::desc("scalarize i8/i16 vector adds/saturating-adds of a constant, "
+             "div/rem and truncs of a constant add/sub"),
     cl::init(false));
 
 namespace {

@@ -22,9 +22,10 @@ struct ScalarizePackedFOpsPass
   static StringRef name() { return "ScalarizePackedFOpsPass"; }
 };
 
-// Split i8/i16 vector add/sub with a constant operand and i8/i16 vector
-// div/rem, which NVPTX lowers to add.s16x2 of a constant on sm_90+. Works
-// around a ptxas bug fixed in CUDA 13.2.
+// Split i8/i16 vector add/sub and saturating add/sub with a constant operand,
+// i8/i16 vector div/rem, and truncs of an i32 add/sub of a constant, which
+// NVPTX lowers to add.s16x2 of a constant on sm_90+. Works around a ptxas bug
+// fixed in CUDA 13.2.
 struct ScalarizePackedI16AddsPass
     : OptionalPassInfoMixin<ScalarizePackedI16AddsPass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
