@@ -27354,6 +27354,17 @@ def heuristic_config(m, n, k, dtype, element_size, a_strides, b_strides, *, inva
 
 
 def _dispatch_for(a, b):
+    """The dispatch ``mm``'s heuristic runs for a and b with its own output: a four-wave route, else the plans."""
+    if (a.ndim == 2 and b.ndim == 2 and (a.shape[0], b.shape[1], a.shape[1]) in _FW_SHAPES and a.shape[1] == b.shape[0]
+            and b.dtype == a.dtype and a.is_cuda and b.device == a.device and _wg_device_arch(a.device) == "gfx950"):
+        routed = _fw_dispatch(a, b)
+        if routed is not None:
+            return routed
+    return _base_dispatch_for(a, b)
+
+
+def _base_dispatch_for(a, b):
+    """The plan dispatch without the four-wave routes."""
     optimized = _optimized_dispatch_for(a, b)
     if optimized is not None:
         return optimized
@@ -27521,6 +27532,8 @@ def _full_dispatch_candidates(m, n, k, dtype, element_size, a_strides, b_strides
 
 def _launch_dispatch(a, b, out, dispatch, bias=None):
     path, plan = dispatch
+    if path == "four_wave":
+        return _fw_launch(a, b, out, plan, bias=bias)
     if path == "row_split":
         return _launch_row_split(a, b, out, plan, bias=bias)
     if bias is not None and path == "split_register":
@@ -27747,6 +27760,9 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
     elif out.device != a.device:
         raise InvalidInput(f"gfx950 mm output device must be {a.device}; "
                            f"got {out.device}")
+    four_wave = _fw_dispatch(a, b, out) if fixed is None and (m, n, k) in _FW_SHAPES else None
+    if four_wave is not None and space == "heuristic":
+        return _fw_launch(a, b, out, four_wave[1])
     dispatch = None
     use_compiled_cache = None
     if space == "full":
@@ -27772,6 +27788,9 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             dispatch = None
         else:
             dispatch = _dispatch_for(a, b)
+            if dispatch is not None and dispatch[0] == "four_wave":
+                # The route's output checks failed above.
+                dispatch = _base_dispatch_for(a, b)
         if dispatch is None:
             dispatch = heuristic_config(
                 m,
@@ -27789,6 +27808,8 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             candidates = _full_dispatch_candidates(m, n, k, a.dtype, a.element_size(), a.stride(), b.stride())
             if dispatch is not None:
                 candidates = [dispatch] + [c for c in candidates if c != dispatch]
+            if four_wave is not None:
+                candidates = [four_wave] + candidates
             if out.is_contiguous() and _supports_dense_tn_full_search(m, n, k, a.dtype, a.element_size(), a.stride(),
                                                                       b.stride()):
                 incumbent = None
@@ -27810,6 +27831,8 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
     # Keep this catalog hot path inline: ``tlx.ops.mm`` already validated the
     # inputs, and another Python call is material for the small-M kernels.
     path, plan = dispatch
+    if path == "four_wave":
+        return _fw_launch(a, b, out, plan)
     if path == "row_split":
         return _launch_row_split(a, b, out, plan)
     if path == "split_register":
@@ -27869,3 +27892,553 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             out=out,
         )
     return _launch_validated(a, b, out, plan)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Four-wave AGPR big-tile kernel (gfx950: A [M, K] row-major; B with K contiguous or row-major).
+#
+# One wave per SIMD has 512 registers per lane (MB008: waves = min(8, 512 / registers); MB071: AGPR accumulators are
+# free) and one wave saturates the SIMD's matrix core (MB073), so a tile can grow past the 8-wave interwave kernel's
+# 256 x 256 and, more importantly, take whatever BM x BN makes the grid fill whole waves of the 256 CUs. A tile is two
+# row blocks (A0 + A1 rows) times two or three column blocks (B0 + B1 + B2 columns), each a power of two; the four
+# A0/A1 x B0/B1 accumulators are pinned to AGPRs, the B2 strip's left to LLVM. Operands are double-buffered in LDS by
+# direct copies in four copy groups per K64 step, interleaved with the MFMAs as in mm_fp8's four-wave kernel.
+#
+# The K reduction is ordered like the LDS, interwave and wave-grid kernels' so a routed shape keeps its bits: each K
+# split walks its columns from its first one in K32 MFMA steps, the remainder below a whole K128 pair comes last, and
+# split partials are summed in fp32 in split order.
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+@constexpr_function
+def _fw_out_layout(rows, cols, vec_max=8):
+    """Register layout for an R x C output block on 4 waves: each lane owns up to eight adjacent columns (16-byte
+    stores), lanes walk the columns first, then the rows."""
+    per = rows * cols // 256
+    vec = min(vec_max, per)
+    cbits = min((cols // vec).bit_length() - 1, 8)
+    threads = [vec << i for i in range(cbits)] + [cols << i for i in range(8 - cbits)]
+    vals = [1 << i for i in range(vec.bit_length() - 1)]
+    vals += [(cols << (8 - cbits)) << i for i in range((per // vec).bit_length() - 1)]
+    return tlx.layout(shape=(tuple([2] * len(threads)), tuple([2] * len(vals))), stride=(tuple(threads), tuple(vals)))
+
+
+def _fw_lds_layout(rows, cols, contig):
+    """Padded LDS layout for a direct-copied operand block, K contiguous on dim ``contig``, with the interwave
+    kernel's conflict-free permutation."""
+    return tlx.padded_shared_layout_encoding.with_bases([(512, 16)], _iw_swz_offset_bases([rows, cols], contig),
+                                                        [rows, cols])
+
+
+@lru_cache(maxsize=None)
+def _fw_lds_layouts(a0, a1, b0, b1, b2, b_row):
+    """Cached: building the five layouts costs ~80 us of host time per launch, three times a 28 us kernel."""
+    contig = 1 if b_row else 0
+    return (_fw_lds_layout(a0, 64, 1), _fw_lds_layout(a1, 64, 1), _fw_lds_layout(64, b0, contig),
+            _fw_lds_layout(64, b1, contig), _fw_lds_layout(64, b2 or 32, contig))
+
+
+@triton.jit
+def _fw_store_block(acc, C, rows, cols, M, N, LDC, R: tl.constexpr, CC: tl.constexpr, MASK_M: tl.constexpr,
+                    MASK_N: tl.constexpr, STORE_CACHE: tl.constexpr, BIAS, SBM, SBN, BIAS_MODE: tl.constexpr):
+    """BIAS_MODE 1 adds a column vector BIAS[cols * SBN], 2 a matrix BIAS[rows * SBM + cols * SBN], in fp32 before the
+    cast."""
+    if BIAS_MODE == 1:
+        acc += tl.load(BIAS + tl.minimum(cols, N - 1) * SBN).to(tl.float32)[None, :]
+    elif BIAS_MODE == 2:
+        acc += tl.load(BIAS + tl.minimum(rows, M - 1)[:, None] * SBM + tl.minimum(cols, N - 1)[None, :] * SBN).to(
+            tl.float32)
+    layout: tl.constexpr = _fw_out_layout(R, CC, 128 // C.dtype.element_ty.primitive_bitwidth)
+    val = tlx.require_layout(acc.to(C.dtype.element_ty), layout)
+    off = rows[:, None] * LDC + cols[None, :]
+    if MASK_M or MASK_N:
+        keep = tlx.require_layout((rows[:, None] < M) & (cols[None, :] < N), layout)
+        tlx.buffer_store(val, C, off, mask=keep, cache=STORE_CACHE)
+    else:
+        tlx.buffer_store(val, C, off, cache=STORE_CACHE)
+
+
+@triton.jit
+def _fw_tile_coords(pid, TILES_M, TILES_N, GROUP_M: tl.constexpr, XCD_CHUNK: tl.constexpr):
+    """Tile of program ``pid``. Programs run on XCD pid % 8 (MB129); with XCD_CHUNK each XCD gets a contiguous range of
+    the GROUP_M-grouped tile order, so the tiles one XCD runs at a time form a compact block that shares A and B
+    panels in its L2."""
+    T = TILES_M * TILES_N
+    if XCD_CHUNK:
+        per = T // 8
+        pid = (pid % 8) * per + pid // 8
+    group = GROUP_M * TILES_N
+    gid = pid // group
+    first = gid * GROUP_M
+    gsize = tl.minimum(TILES_M - first, GROUP_M)
+    pm = first + (pid % group) % gsize
+    pn = (pid % group) // gsize
+    return pm, pn
+
+
+@triton.jit
+def _fw_operands(pm, pn, M, N, LDA, LDB, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr,
+                 B2: tl.constexpr, MASK_M: tl.constexpr, MASK_N: tl.constexpr, B_ROW: tl.constexpr):
+    """Tile origin and LDS-copy offsets (rows and columns clamped into the matrix for edge tiles) of one tile."""
+    # Edge tiles: MASK_* == 2 shifts the tile back inside the matrix (it recomputes, and rewrites with identical
+    # values, a few rows/columns of its neighbour; the copies stay contiguous), 1 clamps indices and masks stores.
+    row0 = pm * (A0 + A1)
+    col0 = pn * (B0 + B1 + B2)
+    if MASK_M == 2:
+        row0 = tl.minimum(row0, M - (A0 + A1))
+    if MASK_N == 2:
+        col0 = tl.minimum(col0, N - (B0 + B1 + B2))
+    kk = tl.arange(0, 64)
+    r0 = row0 + tl.arange(0, A0)
+    r1 = row0 + A0 + tl.arange(0, A1)
+    c0 = col0 + tl.arange(0, B0)
+    c1 = col0 + B0 + tl.arange(0, B1)
+    c2 = col0 + B0 + B1 + tl.arange(0, B2 if B2 else 32)
+    if MASK_M == 1:
+        r0 = tl.minimum(r0, M - 1)
+        r1 = tl.minimum(r1, M - 1)
+    if MASK_N == 1:
+        c0 = tl.minimum(c0, N - 1)
+        c1 = tl.minimum(c1, N - 1)
+        c2 = tl.minimum(c2, N - 1)
+    a0_off = r0[:, None] * LDA + kk[None, :]
+    a1_off = r1[:, None] * LDA + kk[None, :]
+    if B_ROW:
+        b0_off = kk[:, None] * LDB + c0[None, :]
+        b1_off = kk[:, None] * LDB + c1[None, :]
+        b2_off = kk[:, None] * LDB + c2[None, :]
+    else:
+        b0_off = kk[:, None] + c0[None, :] * LDB
+        b1_off = kk[:, None] + c1[None, :] * LDB
+        b2_off = kk[:, None] + c2[None, :] * LDB
+    return row0, col0, a0_off, a1_off, b0_off, b1_off, b2_off
+
+
+@triton.jit
+def _fw_prologue(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, kbeg, LDB,
+                 B2: tl.constexpr, B_ROW: tl.constexpr):
+    """Copy K64 steps kbeg and kbeg + 64 into LDS slots 0 and 1 (four copy groups each: B0, A0, A1, B1 + B2)."""
+    for slot in tl.static_range(2):
+        kofs = kbeg + 64 * slot
+        if B_ROW:
+            bofs = kofs * LDB
+        else:
+            bofs = kofs
+        tlx.buffer_load_to_local(b0_s[slot], B + bofs, b0_off)
+        tlx.async_load_commit_group()
+        tlx.buffer_load_to_local(a0_s[slot], A + kofs, a0_off)
+        tlx.async_load_commit_group()
+        tlx.buffer_load_to_local(a1_s[slot], A + kofs, a1_off)
+        tlx.async_load_commit_group()
+        tlx.buffer_load_to_local(b1_s[slot], B + bofs, b1_off)
+        if B2:
+            tlx.buffer_load_to_local(b2_s[slot], B + bofs, b2_off)
+        tlx.async_load_commit_group()
+
+
+@triton.jit
+def _fw_copy(dst, ptr, off, k_ok, MASKED: tl.constexpr):
+    if MASKED:
+        tlx.buffer_load_to_local(dst, ptr, off, mask=k_ok, other=0.0)
+    else:
+        tlx.buffer_load_to_local(dst, ptr, off)
+
+
+@triton.jit
+def _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, acc00, acc10, acc01, acc11,
+             acc02, acc12, a0, b0, ka, kb, kend, LDB, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr,
+             B1: tl.constexpr, B2: tl.constexpr, B_ROW: tl.constexpr, MASKED: tl.constexpr):
+    """One K128 pair of the walk. Per K64 step: four MFMA groups, each followed by the next operand's LDS read and one
+    copy group refilling the step's slot with the next pair. MASKED zero-fills the refilled columns from kend on (the
+    copies of a K-tail walk's last, partial pair)."""
+    mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 32], True, [2, 2])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    BC2: tl.constexpr = B2 if B2 else 32
+    for slot in tl.static_range(2):
+        k_ok = ka + tl.arange(0, 64) < kend
+        acc00 = tlx.amd_dot(a0, b0, acc00, register_class="agpr")
+        tlx.async_load_wait_group(5)
+        a1 = tlx.local_load(a1_s[slot], layout=dot_a, relaxed=True)
+        _fw_copy(b0_s[slot], B + kb, b0_off, tl.broadcast_to(k_ok[:, None], (64, B0)), MASKED)
+        tlx.async_load_commit_group()
+        acc10 = tlx.amd_dot(a1, b0, acc10, register_class="agpr")
+        tlx.async_load_wait_group(5)
+        b1 = tlx.local_load(b1_s[slot], layout=dot_b, relaxed=True)
+        if B2:
+            b2 = tlx.local_load(b2_s[slot], layout=dot_b, relaxed=True)
+        _fw_copy(a0_s[slot], A + ka, a0_off, tl.broadcast_to(k_ok[None, :], (A0, 64)), MASKED)
+        tlx.async_load_commit_group()
+        acc01 = tlx.amd_dot(a0, b1, acc01, register_class="agpr")
+        if B2:
+            acc02 = tl.dot(a0, b2, acc02)
+        tlx.async_load_wait_group(5)
+        b0 = tlx.local_load(b0_s[1 - slot], layout=dot_b, relaxed=True)
+        _fw_copy(a1_s[slot], A + ka, a1_off, tl.broadcast_to(k_ok[None, :], (A1, 64)), MASKED)
+        tlx.async_load_commit_group()
+        acc11 = tlx.amd_dot(a1, b1, acc11, register_class="agpr")
+        if B2:
+            acc12 = tl.dot(a1, b2, acc12)
+        tlx.async_load_wait_group(5)
+        a0 = tlx.local_load(a0_s[1 - slot], layout=dot_a, relaxed=True)
+        _fw_copy(b1_s[slot], B + kb, b1_off, tl.broadcast_to(k_ok[:, None], (64, B1)), MASKED)
+        if B2:
+            _fw_copy(b2_s[slot], B + kb, b2_off, tl.broadcast_to(k_ok[:, None], (64, BC2)), MASKED)
+        tlx.async_load_commit_group()
+        ka += 64
+        if B_ROW:
+            kb += 64 * LDB
+        else:
+            kb += 64
+    return acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb
+
+
+@triton.jit
+def _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, kbeg, npairs, kend, LDB,
+                 A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr, B2: tl.constexpr,
+                 B_ROW: tl.constexpr, K_TAIL: tl.constexpr):
+    """The K walk over ``npairs`` K128 pairs whose first pair is already in LDS (_fw_prologue). With K_TAIL the last
+    pair may end past kend: its copies (issued by the pair before it) zero-fill those columns, which add nothing."""
+    mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 32], True, [2, 2])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    acc00 = tlx.zeros((A0, B0), tl.float32, layout=mma)
+    acc10 = tlx.zeros((A1, B0), tl.float32, layout=mma)
+    acc01 = tlx.zeros((A0, B1), tl.float32, layout=mma)
+    acc11 = tlx.zeros((A1, B1), tl.float32, layout=mma)
+    acc02 = tlx.zeros((A0, B2 if B2 else 32), tl.float32, layout=mma)
+    acc12 = tlx.zeros((A1, B2 if B2 else 32), tl.float32, layout=mma)
+    ka = kbeg + 128
+    if B_ROW:
+        kb = (kbeg + 128) * LDB
+    else:
+        kb = kbeg + 128
+    tlx.async_load_wait_group(6)
+    b0 = tlx.local_load(b0_s[0], layout=dot_b, relaxed=True)
+    a0 = tlx.local_load(a0_s[0], layout=dot_a, relaxed=True)
+    TAIL_PAIRS: tl.constexpr = 1 if K_TAIL else 0
+    for _ in tl.range(0, npairs - 1 - TAIL_PAIRS, 1, num_stages=1):
+        acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb = _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off,
+                                                                            a1_off, b0_off, b1_off, b2_off, acc00,
+                                                                            acc10, acc01, acc11, acc02, acc12, a0, b0,
+                                                                            ka, kb, kend, LDB, A0, A1, B0, B1, B2,
+                                                                            B_ROW, False)
+    if K_TAIL:
+        acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb = _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off,
+                                                                            a1_off, b0_off, b1_off, b2_off, acc00,
+                                                                            acc10, acc01, acc11, acc02, acc12, a0, b0,
+                                                                            ka, kb, kend, LDB, A0, A1, B0, B1, B2,
+                                                                            B_ROW, True)
+    for slot in tl.static_range(2):
+        acc00 = tlx.amd_dot(a0, b0, acc00, register_class="agpr")
+        tlx.async_load_wait_group(5 - 4 * slot)
+        a1 = tlx.local_load(a1_s[slot], layout=dot_a, relaxed=True)
+        acc10 = tlx.amd_dot(a1, b0, acc10, register_class="agpr")
+        tlx.async_load_wait_group(4 - 4 * slot)
+        b1 = tlx.local_load(b1_s[slot], layout=dot_b, relaxed=True)
+        if B2:
+            b2 = tlx.local_load(b2_s[slot], layout=dot_b, relaxed=True)
+        acc01 = tlx.amd_dot(a0, b1, acc01, register_class="agpr")
+        if B2:
+            acc02 = tl.dot(a0, b2, acc02)
+        if slot == 0:
+            tlx.async_load_wait_group(3)
+            b0 = tlx.local_load(b0_s[1], layout=dot_b, relaxed=True)
+        acc11 = tlx.amd_dot(a1, b1, acc11, register_class="agpr")
+        if B2:
+            acc12 = tl.dot(a1, b2, acc12)
+        if slot == 0:
+            tlx.async_load_wait_group(2)
+            a0 = tlx.local_load(a0_s[1], layout=dot_a, relaxed=True)
+    return acc00, acc10, acc01, acc11, acc02, acc12
+
+
+@triton.jit
+def _fw_store_tile(C, acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, LDC, BIAS, SBM, SBN,
+                   BIAS_MODE: tl.constexpr, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr,
+                   B2: tl.constexpr, MASK_M: tl.constexpr, MASK_N: tl.constexpr, STORE_CACHE: tl.constexpr):
+    SM: tl.constexpr = MASK_M == 1
+    SN: tl.constexpr = MASK_N == 1
+    s0 = row0 + tl.arange(0, A0)
+    s1 = row0 + A0 + tl.arange(0, A1)
+    n0 = col0 + tl.arange(0, B0)
+    n1 = col0 + B0 + tl.arange(0, B1)
+    _fw_store_block(acc00, C, s0, n0, M, N, LDC, A0, B0, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+    _fw_store_block(acc10, C, s1, n0, M, N, LDC, A1, B0, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+    _fw_store_block(acc01, C, s0, n1, M, N, LDC, A0, B1, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+    _fw_store_block(acc11, C, s1, n1, M, N, LDC, A1, B1, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+    if B2:
+        n2 = col0 + B0 + B1 + tl.arange(0, B2)
+        _fw_store_block(acc02, C, s0, n2, M, N, LDC, A0, B2, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+        _fw_store_block(acc12, C, s1, n2, M, N, LDC, A1, B2, SM, SN, STORE_CACHE, BIAS, SBM, SBN, BIAS_MODE)
+
+
+@triton.jit
+def _fw_alloc(A, B, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr, B2: tl.constexpr,
+              LDS: tl.constexpr):
+    """LDS (built by _fw_lds_layouts on the host: a kernel that references a layout class itself leaves Triton's C
+    launch fast path) holds the five operand blocks' padded layouts."""
+    a0_s = tlx.local_alloc((A0, 64), tlx.dtype_of(A), 2, layout=LDS[0])
+    a1_s = tlx.local_alloc((A1, 64), tlx.dtype_of(A), 2, layout=LDS[1])
+    b0_s = tlx.local_alloc((64, B0), tlx.dtype_of(B), 2, layout=LDS[2])
+    b1_s = tlx.local_alloc((64, B1), tlx.dtype_of(B), 2, layout=LDS[3])
+    if B2:
+        b2_s = tlx.local_alloc((64, B2), tlx.dtype_of(B), 2, layout=LDS[4])
+    else:
+        b2_s = b1_s
+    return a0_s, a1_s, b0_s, b1_s, b2_s
+
+
+@triton.jit(do_not_specialize=["K", "LDA", "LDB", "LDC", "TILES_M", "TILES_N", "KUNIT", "KBASE", "KEXTRA"])
+def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr,
+               B2: tl.constexpr, TILES_M, TILES_N, GROUP_M: tl.constexpr, XCD_CHUNK: tl.constexpr, MASK_M: tl.constexpr,
+               MASK_N: tl.constexpr, STORE_CACHE: tl.constexpr, SPLIT: tl.constexpr, KUNIT, KBASE, KEXTRA,
+               K_TAIL: tl.constexpr, W, B_ROW: tl.constexpr, BIAS, SBM, SBN, BIAS_MODE: tl.constexpr, LDS: tl.constexpr,
+               ALIGN_A: tl.constexpr, ALIGN_B: tl.constexpr, ALIGN_C: tl.constexpr, ALIGN_K: tl.constexpr):
+    """One BM x BN tile (or one K split of it) per program. Split s covers K units [s * KBASE + min(s, KEXTRA),
+    (s + 1) * KBASE + min(s + 1, KEXTRA)) of KUNIT columns (the last split also takes K's columns past the last unit);
+    K_TAIL says some split's length is not a whole number of K128 pairs.
+
+    K, the leading dimensions, the tile counts and the K-split units are runtime arguments, so one compiled kernel
+    serves every shape and stride with the same tile configuration. ALIGN_A / ALIGN_B / ALIGN_C / ALIGN_K, the largest
+    power of two <= 16 dividing LDA, LDB, LDC and gcd(K, KUNIT), carry the divisibility the direct-to-LDS copies, the
+    masked K-tail copies and the 16-byte stores vectorize on: Triton's integer specialization only proves divisibility
+    by 16, and a direct-to-LDS copy of rows that are only 4-byte aligned (K = 1894) needs at least 2."""
+    LDA = LDA // ALIGN_A * ALIGN_A
+    LDB = LDB // ALIGN_B * ALIGN_B
+    LDC = LDC // ALIGN_C * ALIGN_C
+    K = K // ALIGN_K * ALIGN_K
+    KUNIT = KUNIT // ALIGN_K * ALIGN_K
+    pid = tl.program_id(0)
+    if SPLIT > 1:
+        split = pid // (TILES_M * TILES_N)
+        pid = pid % (TILES_M * TILES_N)
+    else:
+        split = 0
+    pm, pn = _fw_tile_coords(pid, TILES_M, TILES_N, GROUP_M, XCD_CHUNK)
+    if not K_TAIL:
+        # Every split is a whole number of pairs: [p0, p1) of K's K128 pairs.
+        PAIRS = K // 128
+        p0 = split * PAIRS // SPLIT
+        npairs = (split + 1) * PAIRS // SPLIT - p0
+        kbeg = 128 * p0
+        kend = K
+    elif SPLIT == 1:
+        kbeg = 0
+        kend = K
+        npairs = (K + 127) // 128
+    else:
+        REM = K - KUNIT * (KBASE * SPLIT + KEXTRA)
+        kbeg = KUNIT * (split * KBASE + tl.minimum(split, KEXTRA))
+        kend = kbeg + KUNIT * KBASE + KUNIT * (split < KEXTRA).to(tl.int32) + REM * (split == SPLIT - 1).to(tl.int32)
+        npairs = (kend - kbeg + 127) // 128
+    a0_s, a1_s, b0_s, b1_s, b2_s = _fw_alloc(A, B, A0, A1, B0, B1, B2, LDS)
+    row0, col0, a0_off, a1_off, b0_off, b1_off, b2_off = _fw_operands(pm, pn, M, N, LDA, LDB, A0, A1, B0, B1, B2,
+                                                                      MASK_M, MASK_N, B_ROW)
+    _fw_prologue(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, kbeg, LDB, B2, B_ROW)
+    acc00, acc10, acc01, acc11, acc02, acc12 = _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off,
+                                                            b1_off, b2_off, kbeg, npairs, kend, LDB, A0, A1, B0, B1, B2,
+                                                            B_ROW, K_TAIL)
+    if SPLIT > 1:
+        # fp32 partials of this K split; _fw_reduce sums them.
+        _fw_store_tile(W + split * (M * N), acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, N, W, 0, 0, 0,
+                       A0, A1, B0, B1, B2, MASK_M, MASK_N, "")
+    else:
+        _fw_store_tile(C, acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, LDC, BIAS, SBM, SBN, BIAS_MODE,
+                       A0, A1, B0, B1, B2, MASK_M, MASK_N, STORE_CACHE)
+
+
+@triton.jit(do_not_specialize=["LDC"])
+def _fw_reduce(W, C, MN, N, LDC, SPLIT: tl.constexpr, BLOCK: tl.constexpr, BIAS, SBM, SBN, BIAS_MODE: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    keep = offs < MN
+    acc = tl.load(W + offs, mask=keep, other=0.0, cache_modifier=".cg")
+    for s in tl.static_range(1, SPLIT):
+        acc += tl.load(W + s * MN + offs, mask=keep, other=0.0, cache_modifier=".cg")
+    if BIAS_MODE == 1:
+        acc += tl.load(BIAS + (offs % N) * SBN, mask=keep, other=0.0).to(tl.float32)
+    elif BIAS_MODE == 2:
+        acc += tl.load(BIAS + (offs // N) * SBM + (offs % N) * SBN, mask=keep, other=0.0).to(tl.float32)
+    if LDC == N:
+        tl.store(C + offs, acc.to(C.dtype.element_ty), mask=keep, cache_modifier=".cs")
+    else:
+        tl.store(C + (offs // N) * LDC + offs % N, acc.to(C.dtype.element_ty), mask=keep, cache_modifier=".cs")
+
+
+def _fw_k_splits(k, split):
+    """(SPLIT, KUNIT, KBASE, KEXTRA, K_TAIL) for a requested split count. The boundaries are the LDS kernel's
+    (`a16w16_8wave`; the interwave and wave-grid kernels split the same way when SPLIT divides K): K / SPLIT columns
+    each when SPLIT divides K into an even number of columns, else whole K64 units with the extra units on the first
+    splits. An odd K / SPLIT would leave the split starts only 2-byte aligned, which the direct-to-LDS copies cannot
+    vectorize. SPLIT drops until every split's first K128 pair is whole: _fw_prologue copies it unmasked."""
+    if k < 128:
+        raise InvalidInput(f"gfx950 four-wave mm needs K >= 128; got {k}")
+    while True:
+        if split == 1 or k % split == 0 and k // split % 2 == 0:
+            unit, base, extra = (k // split, 1, 0)
+        else:
+            unit, base, extra = (64, (k // 64) // split, (k // 64) % split)
+        lengths = [unit * base + unit * (s < extra) for s in range(split)]
+        lengths[-1] += k - unit * (base * split + extra)
+        if split == 1 or min(lengths) >= 128:
+            return split, unit, base, extra, any(length % 128 for length in lengths)
+        split -= 1
+
+
+def _fw_align(x):
+    return min(16, x & -x) if x else 16
+
+
+@lru_cache(maxsize=None)
+def _fw_aligns(k, kunit, lda, ldb, ldc):
+    """_fw_kernel's ALIGN_A, ALIGN_B, ALIGN_C and ALIGN_K."""
+    return _fw_align(lda), _fw_align(ldb), _fw_align(ldc), _fw_align(math.gcd(k, kunit))
+
+
+def _fw_split(k, cfg):
+    """The split count _fw_launch runs a route's cfg with."""
+    return _fw_k_splits(k, dict(cfg[7]).get("SPLIT", 1) if len(cfg) > 7 else 1)[0]
+
+
+def _fw_max_byte_offset(t):
+    return sum((size - 1) * stride for size, stride in zip(t.shape, t.stride())) * t.element_size()
+
+
+def _fw_offsets_fit(a, b, out, split, bias=None):
+    """True when every offset the four-wave kernels form fits in 32 bits: the A/B copies and the C stores are buffer
+    ops with signed 32-bit byte offsets, and the split workspace (SPLIT x M x N fp32) and `_fw_reduce` use 32-bit
+    element offsets. ``out=None`` stands for mm's own contiguous output."""
+    m, n = a.shape[0], b.shape[1]
+    out_bytes = (m * n - 1) * a.element_size() if out is None else _fw_max_byte_offset(out)
+    operands = (a, b) if bias is None else (a, b, bias)
+    return max(out_bytes, *map(_fw_max_byte_offset, operands)) < 2**31 and (split == 1 or split * m * n * 4 < 2**31)
+
+
+@lru_cache(maxsize=None)
+def _fw_plan(m, n, k, cfg, b_row):
+    """Grid, split count, the kernel arguments from A0 to K_TAIL, LDS layouts and launch options of one route; host
+    work done once per route."""
+    a0, a1, b0, b1, b2, group_m, xcd_chunk = cfg[:7]
+    extra = dict(cfg[7]) if len(cfg) > 7 else {}
+    bm = a0 + a1
+    bn = b0 + b1 + b2
+    tiles_m = triton.cdiv(m, bm)
+    tiles_n = triton.cdiv(n, bn)
+    tiles = tiles_m * tiles_n
+    # Edge tiles clamp their rows/columns and mask their stores (EDGE 1); with row-major B a column tail shifts the
+    # tile back inside the matrix instead (EDGE 2), which keeps the B copies contiguous.
+    edge = extra.pop("EDGE", 1)
+    split, kunit, kbase, kextra, k_tail = _fw_k_splits(k, extra.pop("SPLIT", 1))
+    mask_m = 0 if m % bm == 0 else (edge if m >= bm else 1)
+    mask_n = 0 if n % bn == 0 else (2 if n >= bn and (b_row or edge == 2) else 1)
+    consts = (a0, a1, b0, b1, b2, tiles_m, tiles_n, group_m, bool(xcd_chunk and tiles % 8 == 0), mask_m, mask_n, ".cs",
+              split, kunit, kbase, kextra, k_tail)
+    opts = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=16, schedule_hint="mfma-schedule")
+    opts.update(extra)
+    return tiles * split, split, consts, _fw_lds_layouts(a0, a1, b0, b1, b2, b_row), opts
+
+
+def _fw_launch(a, b, out, cfg, bias=None):
+    """cfg = (A0, A1, B0, B1, B2, GROUP_M, XCD_CHUNK[, options]). ``bias``, when given, is added in fp32 before the
+    cast: a vector over the columns (shape (N,), (1, N), or (M, N) with stride 0 along M) or an (M, N) matrix."""
+    M, K = a.shape
+    N = b.shape[1]
+    if bias is not None and (bias.dim() not in (1, 2) or bias.shape[-1] != N or
+                             (bias.dim() == 2 and bias.shape[0] not in (1, M))):
+        raise InvalidInput(f"gfx950 four-wave mm bias must broadcast to {(M, N)}; got {tuple(bias.shape)}")
+    b_row = b.stride(1) == 1
+    grid, split, consts, lds, opts = _fw_plan(M, N, K, cfg, b_row)
+    if not _fw_offsets_fit(a, b, out, split, bias):
+        raise InvalidInput("gfx950 four-wave mm operands, output, bias or split workspace exceed the kernel's 32-bit "
+                           f"offsets: M={M}, N={N}, K={K}, SPLIT={split}")
+    # The caching allocator recycles this workspace after the first call; it needs no fill.
+    work = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
+    if bias is None:
+        bias_args = (out, 0, 0, 0)
+    elif bias.dim() == 1 or bias.size(0) == 1 or bias.stride(0) == 0:
+        bias_args = (bias, 0, bias.stride(-1), 1)
+    else:
+        bias_args = (bias, bias.stride(0), bias.stride(1), 2)
+    kernel_bias = (out, 0, 0, 0) if split > 1 else bias_args
+    lda, ldb, ldc = a.stride(0), b.stride(0) if b_row else b.stride(1), out.stride(0)
+    aligns = _fw_aligns(K, consts[13], lda, ldb, ldc)
+    if min(aligns[0], aligns[1], aligns[3]) < 2 or a.data_ptr() % 16 or b.data_ptr() % 16:
+        raise InvalidInput("gfx950 four-wave mm direct-to-LDS copies need 16-byte aligned A and B base pointers and "
+                           f"4-byte aligned rows (even K and leading dimensions); got K={K}, LDA={lda}, LDB={ldb}, "
+                           f"A offset {a.data_ptr() % 16}, B offset {b.data_ptr() % 16} bytes")
+    _fw_kernel[(grid, )](a, b, out, M, N, K, lda, ldb, ldc, *consts, work, b_row, *kernel_bias, lds, *aligns, **opts)
+    if split > 1:
+        _fw_reduce[(triton.cdiv(M * N, 2048), )](work, out, M * N, N, out.stride(0), split, 2048, *bias_args,
+                                                 num_warps=4)
+    return out
+
+
+#: Exact-shape routes to the four-wave kernel: (M, N, K, A stride 0, B strides, dtype) -> cfg (see _fw_launch).
+#: Each route's output is bitwise identical to the plan it replaces (test_mm_four_wave_routes_match_base_plan): the
+#: K splits and K order match. Heuristic calls whose output is row-contiguous and 16-byte aligned therefore never
+#: reach these shapes' per-shape plans (for example the `_ROW_MAJOR_WAVE_GRID_PLANS` entries for (4096, 4096, 2048)
+#: and (2048, 10240, 25408), the persistent mt224x128_k4096 plan for (1024, 6144, 4096), the promoted M=2032 and
+#: M=3072 plans); those plans still serve other strides and outputs, ``invariance`` and ``space="full"``, and define
+#: the numerics a route has to reproduce.
+_FW_ROUTES = {
+    (1024, 6144, 20480, 20480, 1, 20480, torch.bfloat16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+    (2048, 25408, 10240, 10240, 1, 10240, torch.bfloat16): (128, 128, 128, 128, 32, 4, True),
+    (4096, 242432, 1894, 1894, 242432, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (1024, 20480, 6144, 6144, 20480, 1, torch.float16): (128, 128, 128, 128, 64, 4, True),
+    (2048, 10240, 25408, 25408, 10240, 1, torch.float16): (128, 128, 128, 128, 64, 4, True),
+    (61440, 5120, 2048, 2048, 5120, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (61440, 3840, 4096, 4096, 3840, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (4096, 4096, 2048, 2048, 4096, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (61440, 5120, 7744, 7744, 5120, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (1024, 6144, 4096, 4096, 6144, 1, torch.float16): (64, 64, 128, 64, 0, 4, True),
+    (2032, 2560, 18688, 18688, 1, 18688, torch.float16): (128, 128, 128, 128, 0, 4, True, (("SPLIT", 3), )),
+    (2032, 18688, 512, 512, 1, 512, torch.float16): (128, 128, 128, 128, 64, 4, True),
+    (1024, 20480, 6144, 6144, 1, 6144, torch.float16): (128, 128, 128, 128, 64, 4, True),
+    (1024, 6144, 4096, 4096, 1, 4096, torch.float16): (64, 64, 128, 64, 0, 4, True),
+    (4096, 2048, 6144, 6144, 1, 6144, torch.float16): (128, 128, 64, 32, 32, 4, True),
+    (1024, 6144, 22272, 22272, 1, 22272, torch.float16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+    (4096, 2048, 4096, 4096, 1, 4096, torch.float16): (128, 128, 64, 32, 32, 4, True),
+    (3072, 2048, 2048, 2048, 1, 2048, torch.float16): (128, 64, 64, 64, 0, 4, True),
+    (3072, 4096, 7424, 7424, 1, 7424, torch.float16): (128, 64, 128, 128, 0, 4, True),
+    (3072, 8192, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 64, 64, 4, True),
+    (3072, 4096, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 128, 0, 4, True),
+    (3072, 2048, 2048, 30720, 1, 4096, torch.float16): (128, 64, 64, 64, 0, 4, True),
+    (3072, 5888, 44536, 44536, 1, 44536, torch.float16): (128, 128, 128, 128, 32, 4, True, (("SPLIT", 2), )),
+    (1024, 6144, 51584, 51584, 1, 51584, torch.bfloat16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+    (3072, 2048, 44032, 44032, 1, 44032, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
+    (3072, 65536, 768, 768, 1, 768, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (3072, 2048, 23680, 23680, 1, 23680, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
+    (3072, 2048, 6640, 6640, 1, 6640, torch.float16): (128, 64, 64, 32, 32, 4, True),
+    (3072, 2304, 5888, 5888, 1, 5888, torch.float16): (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), )),
+    (3072, 5888, 2304, 2304, 1, 2304, torch.float16): (128, 128, 128, 128, 32, 4, True),
+    (2048, 9216, 2304, 2304, 1, 2304, torch.bfloat16): (128, 128, 128, 128, 32, 4, True),
+    (3072, 5888, 1536, 1536, 1, 1536, torch.float16): (128, 64, 64, 64, 64, 4, True),
+    (1920, 2304, 8192, 8192, 1, 8192, torch.bfloat16): (128, 64, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+}
+
+#: (M, N, K) of every route, checked before `_fw_route`'s stride and alignment tests.
+_FW_SHAPES = frozenset(key[:3] for key in _FW_ROUTES)
+
+
+def _fw_route(a, b):
+    m, k = a.shape
+    n = b.shape[1]
+    # LDS-DMA copies need 4-byte aligned rows (16-byte rows copy as dwordx4) and 16-byte aligned bases.
+    if a.stride(1) != 1 or a.stride(0) % 2 or k % 2 or k < 256 or a.data_ptr() % 16 or b.data_ptr() % 16:
+        return None
+    if b.stride(0) == 1:
+        if b.stride(1) % 2:
+            return None
+    elif b.stride(1) != 1 or b.stride(0) % 8 or n % 8:
+        return None
+    return _FW_ROUTES.get((m, n, k, a.stride(0), b.stride(0), b.stride(1), a.dtype))
+
+
+def _fw_dispatch(a, b, out=None):
+    """``("four_wave", cfg)`` when the operands (and ``out``, else mm's own contiguous output) match a route."""
+    if out is not None and (out.stride(1) != 1 or out.stride(0) % 8 or out.data_ptr() % 16):
+        return None
+    cfg = _fw_route(a, b)
+    if cfg is None or not _fw_offsets_fit(a, b, out, _fw_split(a.shape[1], cfg)):
+        return None
+    return ("four_wave", cfg)
