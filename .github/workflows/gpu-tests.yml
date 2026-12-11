@@ -15,7 +15,8 @@ name: Meta Triton GPU Tests
 # start this workflow; every path the trigger skips is one the selector already skips on all platforms.
 # Each platform shows up as its own check. To stop one platform, for example while its runners are offline,
 # set the repository variable GPU_CI_SKIP_PLATFORMS (for example "b200" or "b200,mi350"); its check then shows
-# as skipped.
+# as skipped. Runs for fork PRs get no repository variables; PAUSED_PLATFORMS in scripts/gpu_test_selection.py
+# stops a platform in every run.
 
 on:
   pull_request:
@@ -88,9 +89,13 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/_gpu-ci-build.yml
     with:
       ref: ${{ needs.select.outputs.sha }}
+      canonical: >-
+        ${{ github.repository == 'facebookexperimental/triton' &&
+            startsWith(github.ref, 'refs/heads/release/') &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
 
   # Each platform runs when select picked it and GPU_CI_SKIP_PLATFORMS does not name it.
   # Test jobs run the change's code with read-only tokens; only the issue reporters inside write.

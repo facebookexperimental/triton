@@ -34,6 +34,11 @@ def get_amd_codegen_path() -> str:
     return str(Path(__file__).parent / "lib" / library)
 
 
+def get_amd_bitcode_path(name: str) -> str:
+    libdir = Path(knobs.amd.bitcode_path) if knobs.amd.bitcode_path else Path(__file__).parent / "lib"
+    return str(libdir / f"{name}.bc")
+
+
 class _AMDGPUCodegenOptions(ctypes.Structure):
     _fields_ = [
         ("abi_version", ctypes.c_uint32),
@@ -365,6 +370,11 @@ def get_llvm_flags(options):
     per-function LLVM attributes (see make_llir) whenever LLVM offers one.
     """
     flags = []
+    # InstCombine folds an extractelement/insertelement chain into a single
+    # shufflevector only if SimplifyDemandedVectorElts can walk the whole
+    # chain, and its depth limit defaults to 10. 32 covers the chain without
+    # deepening the recursion further than needed.
+    flags.append("instcombine-simplify-vector-elts-depth=32")
     # LLVM has no per-function attribute for the AMDGPU register pressure
     # trackers yet.
     if options.arch in ["gfx942", "gfx950"]:
@@ -559,11 +569,10 @@ class HIPOptions:
         if self.sched_group_barrier_required_region_count < 0:
             raise ValueError("sched_group_barrier_required_region_count must be non-negative")
 
-        default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         for lib in ["ocml", "ockl"]:
-            extern_libs[lib] = str(default_libdir / f"{lib}.bc")
-        object.__setattr__(self, "extern_libs", tuple(extern_libs.items()))
+            extern_libs[lib] = get_amd_bitcode_path(lib)
+        object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
     def hash(self):
         hash_dict = dict(self.__dict__)
@@ -798,7 +807,7 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
-        passes.ttgpuir.add_coalesce(pm, 128)
+        amd.passes.ttgpuir.add_coalesce(pm, options.arch, 128)
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_coalesce_buffer_ops(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm, 0)
@@ -898,7 +907,11 @@ class HIPBackend(BaseBackend):
         # Late AMD passes can reintroduce dot-operand layout conversions as
         # tensor local_alloc/local_load pairs. Run TLX propagation after
         # canonicalization so the final cleanup sees and folds those fallbacks.
-        tlx.tlx_passes.add_tlx_propagate_layout(pm)
+        # Plain Triton keeps ReduceDataDuplication's staging, as legacy Triton
+        # does: its swizzled read beats a shared-memory convert_layout.
+        tlx.tlx_passes.add_tlx_propagate_layout(pm, only_hand_placed_lds=True)
+        # The staging plain Triton keeps can overflow LDS.
+        amd.passes.ttgpuir.add_fold_lds_staging_over_budget(pm, options.arch)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         # Consume paired tlx.warp_pipeline_stage markers for the TLX / triton.jit
@@ -1128,12 +1141,7 @@ class HIPBackend(BaseBackend):
             amd.set_all_fn_arg_inreg(kernel_fn)
 
         if knobs.compilation.enable_asan:
-            default_libdir = Path(__file__).parent / "lib"
-            paths = [
-                str(default_libdir / "asanrtl.bc"),
-                str(default_libdir / "ocml.bc"),
-                str(default_libdir / "ockl.bc"),
-            ]
+            paths = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
             llvm.link_extern_libs(llvm_mod, paths)
         elif options.extern_libs:
             paths = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
