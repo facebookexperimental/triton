@@ -23,6 +23,8 @@ description: >
 | `TRITON_INTERPRET=1` | Run kernels in interpreter mode (no GPU needed) |
 | `TRITON_ALWAYS_COMPILE=1` | Bypass cache, force recompilation |
 | `TRITON_DUMP_TTGIR_TO_TLX=1` | Dump TTGIR back to TLX Python (reverse-engineer IR) |
+| `MLIR_ENABLE_DIAGNOSTICS=remarks` | Print compiler warnings and remarks to stderr (`=warnings` prints warnings only; the default is errors only). Remarks include the pipeliner's, e.g. `not pipelining warp-specialized partition loop: ...`. They print only on a real compile, not on a cache hit |
+| `TRITON_LLVM_DEBUG_ONLY=<types>` | Enable `LLVM_DEBUG` output for comma-separated debug types, e.g. `triton-loop-pipeline` (loop scheduler) or `nvgpu-warp-specialization` (autoWS bailouts). Needs an assertions build |
 
 ## Decision tree: what are you debugging?
 
@@ -38,6 +40,11 @@ description: >
   → `LLVM_IR_ENABLE_DUMP=1` and/or `NVPTX_ENABLE_DUMP=1`
 - **"Cached result is stale"**
   → `TRITON_ALWAYS_COMPILE=1` to force recompilation
+- **"Why wasn't this loop pipelined or warp-specialized?"**
+  → `MLIR_ENABLE_DIAGNOSTICS=remarks TRITON_ALWAYS_COMPILE=1` (most autoWS bailouts log only via
+  `TRITON_LLVM_DEBUG_ONLY`). Under Inductor, compile workers discard their stderr by default: add
+  `TORCHINDUCTOR_COMPILE_THREADS=1`, or `TORCHINDUCTOR_WORKER_SUPPRESS_LOGGING=0` (optionally with
+  `TORCHINDUCTOR_WORKER_LOGPATH=<file>`)
 
 ## Common combos
 
