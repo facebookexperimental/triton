@@ -577,7 +577,7 @@ def test_smart_trigger_counts_selection_per_trigger():
     pr = sel["days"][-1]["triggers"]["pull_request"]
     assert pr == {
         "runs": 3, "gpus": {"0": 1, "1": 1, "2": 0, "3": 1}, "build_skipped": 1, "fallback": 1, "per_gpu":
-        {"H100": 2, "B200": 1, "MI350": 1}
+        {"H100": 2, "B200": 1, "MI350": 1, "MI300": 0}
     }
     assert [a["kind"] for a in sel["anomalies"]] == ["fallback", "partial"]
     assert sel["anomalies"][1]["event"] == "schedule"
@@ -699,9 +699,9 @@ def test_each_gpu_of_a_push_in_progress_shows_its_own_jobs():
     skipped = push(2, tlx(gpu="h100"), never_ran, conclusion="cancelled")
     skipped["select"] = {"h100": True, "b200": False, "mi350": False, "build": True}
     v = main([stuck, skipped])
-    assert [p["cells"]
-            for p in v["pushes"]] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "CPU": "running"},
-                                      {"H100": "pass", "B200": "norunner", "MI350": "skip", "CPU": "na"}]
+    assert [p["cells"] for p in v["pushes"]
+            ] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "MI300": "running", "CPU": "running"},
+                  {"H100": "pass", "B200": "norunner", "MI350": "skip", "MI300": "na", "CPU": "na"}]
 
 
 def test_a_gpu_job_that_never_got_a_runner_keeps_its_known_failures():

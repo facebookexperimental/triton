@@ -443,7 +443,7 @@ def verify_manifests(manifests):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("select", "run", "verify"))
-    parser.add_argument("--platform", choices=("h100", "b200", "mi350", "cpu"))
+    parser.add_argument("--platform", choices=("h100", "b200", "mi350", "mi300", "cpu"))
     parser.add_argument("--junit")
     parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
@@ -461,7 +461,7 @@ def main():
                 manifests.append(manifest)
             expected = {
                 key
-                for key in ("h100", "b200", "mi350", "cpu")
+                for key in ("h100", "b200", "mi350", "mi300", "cpu")
                 if json.loads(os.environ["NEEDS"])["select"]["outputs"][key] == "true"
             }
             if {manifest["platform"] for manifest in manifests} != expected:
