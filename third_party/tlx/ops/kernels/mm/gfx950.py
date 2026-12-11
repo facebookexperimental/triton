@@ -27930,7 +27930,9 @@ def _fw_lds_layout(rows, cols, contig):
                                                         [rows, cols])
 
 
+@lru_cache(maxsize=None)
 def _fw_lds_layouts(a0, a1, b0, b1, b2, b_row):
+    """Cached: building the five layouts costs ~80 us of host time per launch, three times a 28 us kernel."""
     contig = 1 if b_row else 0
     return (_fw_lds_layout(a0, 64, 1), _fw_lds_layout(a1, 64, 1), _fw_lds_layout(64, b0, contig),
             _fw_lds_layout(64, b1, contig), _fw_lds_layout(64, b2 or 32, contig))
