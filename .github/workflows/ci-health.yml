@@ -49,6 +49,8 @@ on:
       - '.github/workflows/nightly-tlx-ops-bench.yml'
       - '.github/workflows/tritonbench.yml'
       - '.github/workflows/compiler.yml'
+      - '.github/scripts/nightly_ci_wheel.py'
+      - '.github/scripts/test_nightly_ci_wheel.py'
       - '.github/scripts/nightly_run.py'
       - '.github/scripts/nightly_select.py'
       - '.github/scripts/repack_nightly_wheel.py'
@@ -88,7 +90,7 @@ jobs:
       - run: python3 -m pip install pytest PyYAML boto3 'wheel==0.45.1'
       - name: Run Nightly tests
         working-directory: .github/scripts
-        run: python3 -m pytest -s --tb=short test_nightly_select.py test_nightly_repack.py
+        run: python3 -m pytest -s --tb=short test_nightly_select.py test_nightly_repack.py test_nightly_ci_wheel.py
       # Also checks that every test step in the GPU workflows maps to a dashboard group.
       - name: Run dashboard tests
         working-directory: .github/scripts

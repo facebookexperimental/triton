@@ -195,15 +195,21 @@ def test_flash_attn_d256(n_ctx, dtype, causal):
 
 @pytest.mark.parametrize("n_ctx", [200, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_attn_d256_strided(n_ctx, dtype):
+@pytest.mark.parametrize("widths,causal,scale", [
+    ((256, 256, 256), False, None),
+    ((192, 192, 128), False, None),
+    ((192, 192, 128), True, -0.03125),
+])
+def test_flash_attn_d256_strided(n_ctx, dtype, widths, causal, scale):
     from triton.tlx.ops import flash_attn as tlx_flash_attn
 
-    packed = torch.randn((2, 2, n_ctx, 3 * 256), device="cuda", dtype=dtype)
-    q, k, v = (t.requires_grad_() for t in packed.chunk(3, dim=-1))
+    packed = torch.randn((2, 2, n_ctx, sum(widths)), device="cuda", dtype=dtype)
+    q, k, v = (t.requires_grad_() for t in packed.split(widths, dim=-1))
     assert not q.is_contiguous()
     rq, rk, rv = (t.detach().clone().requires_grad_() for t in (q, k, v))
-    out = tlx_flash_attn(q, k, v, space="smoke")
-    ref = _sdpa(rq, rk, rv, False)
+    out = tlx_flash_attn(q, k, v, causal=causal, sm_scale=scale, space="smoke")
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        ref = torch.nn.functional.scaled_dot_product_attention(rq, rk, rv, is_causal=causal, scale=scale)
     _assert_close(out, ref, dtype)
     # sum() supplies a broadcast, non-contiguous upstream gradient.
     out.sum().backward()
@@ -462,3 +468,13 @@ def test_flash_attn_bwd_pinned_config(num_ctas, causal, HEAD_DIM, dtype_name, mo
         rel_l2 = torch.linalg.vector_norm(got.float() - want.float()) / torch.linalg.vector_norm(want.float())
         assert rel_l2 < REL_PRECISION[dtype]
     assert compiled[0].n_spills == 0, f"_attn_bwd_ws uses {4 * compiled[0].n_spills} bytes of local memory per thread"
+
+
+def test_flash_attn_short_causal_masked_stripe():
+    from triton.tlx.ops import flash_attn
+
+    q, k, v = _qkv(64, 16, 512, 128, torch.bfloat16, requires_grad=True)
+    out = flash_attn(q, k, v, causal=True, space="smoke")
+    _assert_close(out, _sdpa(q, k, v, True), q.dtype)
+    for grad in torch.autograd.grad(out[:, :, :128].sum(), (k, v)):
+        assert grad[:, :, 128:].count_nonzero().item() == 0
