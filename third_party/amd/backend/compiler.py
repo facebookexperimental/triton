@@ -692,7 +692,8 @@ class HIPBackend(BaseBackend):
 
         # Keep VectorCombine on by default for stable gfx950 BF16 and FP8 code generation.
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', get_llvm_flags(options.arch),
-                             options.enable_fp_fusion, disable_vector_combine=options.disable_vector_combine or options.arch != "gfx950")
+                             options.enable_fp_fusion, disable_vector_combine=(options.disable_vector_combine
+                                                                               or options.arch != "gfx950"))
 
         # This LLVM's AMDGPU backend can only select raw buffer accesses up to
         # 128 bits wide, but O3 (VectorCombine) can merge adjacent narrow
