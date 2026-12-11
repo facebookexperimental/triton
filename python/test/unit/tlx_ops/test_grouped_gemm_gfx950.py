@@ -243,6 +243,7 @@ def test_grouped_gemm_generic_large_row_offsets(operand):
     _grouped_gemm_tile_generic[(1, )](
         pid_m,
         pid_n,
+        0,
         a,
         b_rows.T,
         out,
