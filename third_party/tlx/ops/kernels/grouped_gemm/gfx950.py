@@ -352,6 +352,7 @@ def _grouped_gemm_tile(
 def _grouped_gemm_tile_generic(
     pid_m,
     pid_n,
+    tile_idx,
     a_ptr,
     b_ptr,
     c_ptr,
@@ -369,6 +370,7 @@ def _grouped_gemm_tile_generic(
     INPUT_CONTIGUITY: tl.constexpr = 1,
     A_CACHE: tl.constexpr = "",
     B_CACHE: tl.constexpr = "",
+    ROTATE_K: tl.constexpr = 0,
 ):
     """One [BLOCK_SIZE_M, BLOCK_SIZE_N] output tile, compiler-pipelined.
 
@@ -392,12 +394,27 @@ def _grouped_gemm_tile_generic(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     n_full = gk // BLOCK_SIZE_K
-    for _ in tl.range(0, n_full, num_stages=NUM_STAGES):
-        a = tl.load(a_ptrs, cache_modifier=A_CACHE)
-        b = tl.load(b_ptrs, cache_modifier=B_CACHE)
-        acc = tl.dot(a, b, acc, allow_tf32=False)
-        a_ptrs += BLOCK_SIZE_K
-        b_ptrs += BLOCK_SIZE_K
+    if ROTATE_K:
+        # Start each tile at a different K step so concurrent tiles, whose
+        # streams sit a power-of-two number of rows apart, do not hit the same
+        # L2/HBM channels at the same time. The seed is the global tile index,
+        # so tiles at the same position in different groups (often the only
+        # tile of their group in the streaming config) also start apart.
+        n_rot = tl.maximum(n_full, 1)
+        rot = (((tile_idx % n_rot) * ROTATE_K) % n_rot).to(tl.int32)
+        for i in tl.range(0, n_full, num_stages=NUM_STAGES):
+            kk = i + rot
+            kk = tl.where(kk >= n_full, kk - n_full, kk) * BLOCK_SIZE_K
+            a = tl.load(a_ptrs + kk, cache_modifier=A_CACHE)
+            b = tl.load(b_ptrs + kk, cache_modifier=B_CACHE)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+    else:
+        for _ in tl.range(0, n_full, num_stages=NUM_STAGES):
+            a = tl.load(a_ptrs, cache_modifier=A_CACHE)
+            b = tl.load(b_ptrs, cache_modifier=B_CACHE)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+            a_ptrs += BLOCK_SIZE_K
+            b_ptrs += BLOCK_SIZE_K
 
     # Partial last K-tile. Offsets are rematerialized rather than reusing the
     # loop-carried pointers, to keep them out of the pipelined loop's live set.
@@ -458,6 +475,7 @@ def grouped_gemm_kernel(
     K_CONTIGUITY: tl.constexpr = 1,
     A_CACHE: tl.constexpr = "",
     B_CACHE: tl.constexpr = "",
+    ROTATE_K: tl.constexpr = 0,
     REBASE_INPUTS: tl.constexpr = True,
     WIDE_OUTPUT: tl.constexpr = True,
 ):
@@ -590,6 +608,7 @@ def grouped_gemm_kernel(
                 _grouped_gemm_tile_generic(
                     pid_m,
                     pid_n,
+                    tile_idx,
                     a_ptr,
                     b_ptr,
                     c_ptr,
@@ -607,6 +626,7 @@ def grouped_gemm_kernel(
                     INPUT_CONTIGUITY=INPUT_CONTIGUITY,
                     A_CACHE=A_CACHE,
                     B_CACHE=B_CACHE,
+                    ROTATE_K=ROTATE_K,
                 )
 
             # Program p owns tiles p, p+NUM_SM, p+2*NUM_SM, and so on
@@ -726,10 +746,11 @@ def _pick_config(shapes, device, *, allow_quadrant=True):
     # MFMA rows, minimal duplicate loads), a deep BK so each CU keeps many
     # bytes in flight (one wave sustains only ~11-12 B/clk from HBM), and
     # non-temporal loads for the streamed operand (+9.5-16% HBM read BW,
-    # MB-buffer nt). Only when every K has room for a 256-wide K step.
+    # MB-buffer nt), with the K loop rotated per tile (ROTATE_K). Only when
+    # every K has room for a 256-wide K step.
     if min_k >= 512 and min(max_m, max_n) <= 32:
         short = 16 if min(max_m, max_n) <= 16 else 32
-        cfg = {**generic, "BLOCK_SIZE_K": 256, "num_warps": 4, "NUM_STAGES": 3}
+        cfg = {**generic, "BLOCK_SIZE_K": 256, "num_warps": 4, "NUM_STAGES": 3, "ROTATE_K": 1}
         if max_m <= max_n:
             return {**cfg, "BLOCK_SIZE_M": short, "BLOCK_SIZE_N": 64, "B_CACHE": ".cg"}
         return {**cfg, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": short, "A_CACHE": ".cg"}
@@ -883,6 +904,7 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
                     K_CONTIGUITY=cfg.get("K_CONTIGUITY", 1),
                     A_CACHE=cfg.get("A_CACHE", ""),
                     B_CACHE=cfg.get("B_CACHE", ""),
+                    ROTATE_K=cfg.get("ROTATE_K", 0),
                     num_warps=cfg["num_warps"],
                     num_stages=1,
                     matrix_instr_nonkdim=16,
