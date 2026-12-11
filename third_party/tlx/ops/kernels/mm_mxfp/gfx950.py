@@ -2216,7 +2216,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     (1024, 6144, 22656),
                     (2048, 6144, 22656),
                 } else 1)), WINDOWED_K64=(m, n, k) == (2048, 1024, 24576), FUSED_SPLIT_REDUCE=fused_split_reduce,
-                STREAMING_STORE=(m, n, k) in {
+                STREAMING_STORE=(m >= 16384 and k == 1024) or (m, n, k) in {
                     (1024, 153600, 1024),
                     (1024, 159744, 1024),
                     (1024, 24576, 6144),
