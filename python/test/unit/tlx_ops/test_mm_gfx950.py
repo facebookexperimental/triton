@@ -591,7 +591,9 @@ def test_mm_full_dense_tn_candidates_accuracy(m, n, k):
         (128, 2688, 4416),
     ],
 )
-def test_mm_fp16_promoted_exact_shape_accuracy(m, n, k):
+def test_mm_fp16_promoted_exact_shape_accuracy(m, n, k, monkeypatch):
+    # Covers the promoted plans; five of these shapes otherwise route to the four-wave kernel.
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
     torch.manual_seed(m + n + k)
     a = torch.randn((m, k), device="cuda", dtype=torch.float16)
     b = torch.randn((n, k), device="cuda", dtype=torch.float16).T
@@ -1065,7 +1067,9 @@ def test_mm_addmm_promotion_does_not_capture_row_major_b():
     assert row_major_plan["row_major_b_lds"]
 
 
-def test_mm_fp16_addmm_derived_split_k_shape():
+def test_mm_fp16_addmm_derived_split_k_shape(monkeypatch):
+    # Covers the split-K transposed wave-grid plan; 3072 x 5888 x 44536 otherwise routes to the four-wave kernel.
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
     torch.manual_seed(89)
     a = torch.randn((3072, 44536), device="cuda", dtype=torch.float16)
     b = torch.randn((5888, 44536), device="cuda", dtype=torch.float16).T
@@ -2945,7 +2949,7 @@ def test_mm_split_register_reused_plan_fallback(k):
 
 
 @pytest.mark.parametrize("m,split_k,expected_path", [(27, 8, "split_register"), (1920, 2, "wave_grid")])
-def test_mm_bf16_qkv_split_k_preserves_fp32_partials(m, split_k, expected_path):
+def test_mm_bf16_qkv_split_k_preserves_fp32_partials(m, split_k, expected_path, monkeypatch):
     n, k = 2304, 8192
     a = torch.ones((m, k), device="cuda", dtype=torch.bfloat16)
     weight = torch.zeros((n, k), device="cuda", dtype=a.dtype)
@@ -2953,12 +2957,15 @@ def test_mm_bf16_qkv_split_k_preserves_fp32_partials(m, split_k, expected_path):
     weight[:, 1] = 0.125
     weight[:, k // split_k] = -256
     b = weight.T
-    path, plan = _gfx950._dispatch_for(a, b)
+    path, plan = _gfx950._base_dispatch_for(a, b)
     assert path == expected_path
     assert plan.get("SPLIT_K", plan.get("split_k", 1)) == split_k
-    actual = tlx_ops.mm(a, b, space="heuristic")
-    assert actual.dtype == torch.bfloat16
-    assert torch.equal(actual, torch.full_like(actual, 0.125))
+    # M = 1920 routes to the four-wave kernel, which splits K the same way; then run the plan itself.
+    for routes in (_gfx950._FW_ROUTES, {}):
+        monkeypatch.setattr(_gfx950, "_FW_ROUTES", routes)
+        actual = tlx_ops.mm(a, b, space="heuristic")
+        assert actual.dtype == torch.bfloat16
+        assert torch.equal(actual, torch.full_like(actual, 0.125))
 
 
 @pytest.mark.parametrize("m,n,k,path,step,input_offset", [
@@ -3203,6 +3210,8 @@ def _bf16_wg_layout_output(m, n, layout):
 ])
 def test_mm_bf16_wave_grid_projection_layouts(monkeypatch, m, n, seed, space, pattern, layout):
     k = 8192
+    # Covers the wave-grid plan's layouts; 1920 x 2304 x 8192 otherwise routes to the four-wave kernel.
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
     a, b = _bf16_wg_layout_operands(m, n, seed, pattern, layout)
     out, gaps = _bf16_wg_layout_output(m, n, layout)
     expected_options = _BF16_WG_LAYOUT_EXPECTED[(m, n)]
@@ -3535,9 +3544,12 @@ def test_mm_promoted_persistent_dispatch(m, n, k, expected_path):
     assert _gfx950._dispatch_plan(m, n, k, torch.float16, 2)[0] == expected_path
 
 
-def test_mm_row_major_k4096_persistent_correctness():
+def test_mm_row_major_k4096_persistent_correctness(monkeypatch):
     """Exercise the MT224x128 specialization with its partial M tile."""
     from triton.tlx.ops import mm as tlx_mm
+
+    # 1024 x 6144 x 4096 otherwise routes to the four-wave kernel.
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
 
     m, n, k = 1024, 6144, 4096
     torch.manual_seed(m + n + k)
@@ -5069,3 +5081,159 @@ def test_mm_iw_runtime_k_and_strides_reuse_compilation(monkeypatch, k_values, pi
         _assert_runtime_cache_mm_result(out, a, b)
         _assert_runtime_cache_output_gaps(backing, 256, step)
     _assert_runtime_cache_reused(compiled)
+
+
+# Four-wave AGPR big-tile kernel (`_fw_kernel`): tile geometries, row-major B, edge tiles, K tails (one and two K64
+# steps), even and uneven split-K, bias.
+_FW_KERNEL_CASES = [
+    (512, 512, 1024, False, (128, 128, 128, 128, 0, 4, True)),
+    (384, 640, 1024, False, (128, 64, 128, 128, 64, 4, True)),
+    (300, 520, 832, False, (128, 64, 128, 64, 0, 4, True)),
+    (100, 200, 520, False, (128, 64, 128, 64, 0, 4, True)),
+    (512, 512, 1024, True, (128, 128, 128, 128, 0, 4, True)),
+    (300, 640, 1000, True, (64, 64, 128, 64, 64, 4, True)),
+    (256, 512, 4096, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 4), ))),
+    (256, 256, 1000, True, (128, 128, 64, 64, 0, 4, True, (("SPLIT", 2), ))),
+    (300, 512, 1024, False, (128, 64, 128, 128, 0, 4, True, (("EDGE", 2), ))),
+    (300, 256, 300, False, (128, 64, 64, 64, 0, 4, True, (("SPLIT", 8), ))),
+    (256, 384, 1216, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 3), ))),
+    (384, 640, 1024, False, (128, 64, 128, 128, 64, 4, True, (("NOTAIL", True), ))),
+    (300, 640, 1000, True, (64, 64, 128, 64, 64, 4, True, (("NOTAIL", True), ))),
+    (256, 512, 4096, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 4), ("NOTAIL", True)))),
+]
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("m,n,k,b_row,cfg", _FW_KERNEL_CASES)
+@pytest.mark.parametrize("bias_kind", [None, "vector", "row", "matrix"])
+def test_mm_four_wave_kernel(m, n, k, b_row, cfg, dtype, bias_kind):
+    torch.manual_seed(m + n + k)
+    a = torch.randn((m, k), device="cuda", dtype=dtype)
+    b = torch.randn((k, n), device="cuda", dtype=dtype) if b_row else torch.randn((n, k), device="cuda", dtype=dtype).T
+    expected = a.float() @ b.float()
+    bias = None
+    if bias_kind == "vector":
+        bias = torch.randn((n, ), device="cuda", dtype=dtype)
+        expected += bias.float()
+    elif bias_kind == "row":
+        bias = torch.randn((1, n), device="cuda", dtype=dtype)
+        expected += bias.float()
+    elif bias_kind == "matrix":
+        bias = torch.randn((m, n), device="cuda", dtype=dtype)
+        expected += bias.float()
+    out = torch.empty((m, n), device="cuda", dtype=dtype)
+    _gfx950._fw_launch(a, b, out, cfg, bias=bias)
+    _assert_range_result(out, expected.to(dtype))
+
+
+def test_mm_four_wave_rejects_bias_shape():
+    a = torch.randn((256, 512), device="cuda", dtype=torch.float16)
+    b = torch.randn((256, 512), device="cuda", dtype=torch.float16).T
+    out = torch.empty((256, 256), device="cuda", dtype=torch.float16)
+    with pytest.raises(InvalidInput):
+        _gfx950._fw_launch(a, b, out, (128, 128, 128, 128, 0, 4, True), bias=torch.zeros((2, 256), device="cuda"))
+
+
+def test_mm_four_wave_odd_split_columns_use_k64_units():
+    # K / SPLIT = 947 would start the second split 2-byte aligned, which the direct-to-LDS copies cannot vectorize.
+    assert _gfx950._fw_k_splits(1894, 2)[:2] == (2, 64)
+    torch.manual_seed(1894)
+    a = torch.randn((256, 1894), device="cuda", dtype=torch.float16)
+    b = torch.randn((256, 1894), device="cuda", dtype=torch.float16).T
+    out = torch.empty((256, 256), device="cuda", dtype=torch.float16)
+    _gfx950._fw_launch(a, b, out, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), )))
+    _assert_range_result(out, (a.float() @ b.float()).to(out.dtype))
+
+
+@pytest.mark.parametrize("layout", ["odd_k", "odd_lda", "odd_ldb", "a_offset", "b_offset"])
+@pytest.mark.parametrize("b_row", [False, True])
+def test_mm_four_wave_rejects_unaligned_copies(layout, b_row):
+    # Layouts the direct-to-LDS copies cannot vectorize raise InvalidInput instead of failing to compile.
+    m, n, k = 256, 256, 1001 if layout == "odd_k" else 1024
+    pad_a, pad_b = int(layout == "odd_lda"), int(layout == "odd_ldb")
+    off_a, off_b = int(layout == "a_offset"), int(layout == "b_offset")
+    a = torch.randn((m * (k + pad_a) + off_a, ), device="cuda", dtype=torch.float16)[off_a:].view(m, k + pad_a)[:, :k]
+    rows, cols = (k, n) if b_row else (n, k)
+    b = torch.randn((rows * (cols + pad_b) + off_b, ), device="cuda", dtype=torch.float16)[off_b:]
+    b = b.view(rows, cols + pad_b)[:, :cols]
+    b = b if b_row else b.T
+    out = torch.empty((m, n), device="cuda", dtype=torch.float16)
+    with pytest.raises(InvalidInput, match="16-byte aligned A and B base pointers"):
+        _gfx950._fw_launch(a, b, out, (128, 128, 128, 128, 0, 4, True))
+
+
+@pytest.mark.parametrize(
+    "m,n,k,cfg",
+    [
+        (139264, 256, 8192, (128, 128, 128, 128, 0, 4, True)),  # A > 2 GiB
+        (4352, 262144, 256, (128, 128, 128, 128, 0, 4, True)),  # output > 2 GiB
+        (8192, 8192, 1024, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 8), ))),  # 8 x M x N fp32 workspace = 2 GiB
+    ],
+    ids=["a", "out", "workspace"],
+)
+def test_mm_four_wave_rejects_32_bit_offset_overflow(m, n, k, cfg, monkeypatch):
+    a = torch.empty((m, k), device="cuda", dtype=torch.float16)
+    b = torch.empty((n, k), device="cuda", dtype=torch.float16).T
+    out = torch.empty((m, n), device="cuda", dtype=torch.float16)
+    with pytest.raises(InvalidInput, match="32-bit"):
+        _gfx950._fw_launch(a, b, out, cfg)
+    # As a route, the same operands fall back to the plans.
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {(m, n, k, k, 1, k, torch.float16): cfg})
+    assert _gfx950._fw_dispatch(a, b) is None
+    assert _gfx950._fw_dispatch(a, b, out) is None
+
+
+def test_mm_four_wave_runtime_shape_and_strides_reuse_compilation(monkeypatch):
+    torch.manual_seed(182)
+    kernel = _gfx950._fw_kernel
+    compiled = []
+
+    class _Capture:
+
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+            return lambda *args, **kwargs: compiled.append(launch(*args, **kwargs))
+
+    monkeypatch.setattr(_gfx950, "_fw_kernel", _Capture())
+    # Same tile configuration, different M, N, K, tile counts and leading dimensions of A, B and the output.
+    for m, n, k, pad in ((512, 512, 1024, 0), (768, 1024, 2048, 64)):
+        a = torch.randn((m, k + pad), device="cuda", dtype=torch.float16)[:, :k]
+        b = torch.randn((n, k + pad), device="cuda", dtype=a.dtype)[:, :k].T
+        out = torch.empty((m, n + pad), device="cuda", dtype=a.dtype)[:, :n]
+        _gfx950._fw_launch(a, b, out, (128, 128, 128, 128, 0, 4, True))
+        _assert_runtime_cache_mm_result(out, a, b)
+    _assert_runtime_cache_reused(compiled)
+
+
+def _fw_route_operands(key):
+    m, n, k, lda, b_stride0, b_stride1, dtype = key
+    a = torch.randn((m, lda), device="cuda", dtype=dtype)[:, :k]
+    if b_stride1 == 1:
+        b = torch.randn((k, b_stride0), device="cuda", dtype=dtype)[:, :n]
+    else:
+        b = torch.randn((n, b_stride1), device="cuda", dtype=dtype)[:, :k].T
+    return a, b
+
+
+@pytest.mark.parametrize("key", sorted(_gfx950._FW_ROUTES, key=str))
+def test_mm_four_wave_routes(key, monkeypatch):
+    torch.manual_seed(sum(key[:3]))
+    a, b = _fw_route_operands(key)
+    assert _gfx950._dispatch_for(a, b) == ("four_wave", _gfx950._FW_ROUTES[key])
+    calls = []
+    launch = _gfx950._fw_launch
+    monkeypatch.setattr(_gfx950, "_fw_launch", lambda *args, **kwargs: calls.append(1) or launch(*args, **kwargs))
+    actual = tlx_ops.mm(a, b)
+    assert calls, f"{key} did not reach the four-wave kernel"
+    _assert_range_result(actual, a @ b)
+
+
+@pytest.mark.parametrize("key", sorted(_gfx950._FW_ROUTES, key=str))
+def test_mm_four_wave_routes_match_base_plan(key, monkeypatch):
+    """A route must not change mm's bits: its output equals the plan it replaces."""
+    torch.manual_seed(sum(key[:3]) + 1)
+    a, b = _fw_route_operands(key)
+    routed = tlx_ops.mm(a, b)
+    monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
+    assert _gfx950._dispatch_for(a, b)[0] != "four_wave"
+    assert torch.equal(routed, tlx_ops.mm(a, b))
