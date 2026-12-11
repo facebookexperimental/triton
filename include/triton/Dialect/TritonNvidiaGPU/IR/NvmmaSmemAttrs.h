@@ -36,19 +36,24 @@ getNvmmaDescriptorLayout(const LinearLayout &ll, unsigned bitwidth,
 // as the lowering does, even for an NVMMAShared encoding; nullopt if none.
 std::optional<NvmmaSmemAttrs> getMmaOperandSmemAttrs(gpu::MemDescType memTy);
 
-// Whether wgmma or tcgen05 can read a [K, n] B with these attrs in tiles of
-// instrN columns. An N-major descriptor's swizzle pattern starts at its
-// address, so a tile may start inside a pattern only if it also ends there.
-bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs, unsigned bitwidth,
+// Whether wgmma or tcgen05 can read a [K, n] B memdesc in tiles of instrN
+// columns (true if no descriptor matches B). An N-major descriptor's swizzle
+// pattern starts at its address: a tile may start inside one if it ends there.
+bool isMmaBTilingLegal(gpu::MemDescType bTy, unsigned instrN, int64_t n);
+
+// The same check on B's already-matched attrs and inverted layout, for
+// callers that try several instrN values against one B.
+bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs,
+                       const LinearLayout &bLayout, unsigned bitwidth,
                        unsigned instrN, int64_t n);
 
 // The N of each tcgen05.mma for a per-CTA N of n: min(maxN, n), or for an
 // unscaled NPOT n the largest N up to maxN that tiles n, that tcgen05 can
-// issue and that B, if its attrs are known, can be read in.
-unsigned getTcgen05InstrN(Tcgen05Kind kind, bool aInTmem,
-                          std::optional<NvmmaSmemAttrs> bAttrs, bool twoCTAs,
-                          unsigned blockM, unsigned maxN, int64_t n,
-                          unsigned bitwidth);
+// issue and that B can be read in. Returns 0 only when a shape-legal N
+// exists but none tiles B; otherwise min(maxN, n).
+unsigned getTcgen05InstrN(Tcgen05Kind kind, bool aInTmem, gpu::MemDescType bTy,
+                          bool twoCTAs, unsigned blockM, unsigned maxN,
+                          int64_t n);
 
 // A mixed-radix register layout cut at its odd register digits into pow2 boxes
 // at box-aligned starts. The ldmatrix lowering and the mma.sync legality both

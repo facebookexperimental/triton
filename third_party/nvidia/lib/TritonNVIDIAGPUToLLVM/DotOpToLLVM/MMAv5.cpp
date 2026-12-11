@@ -614,12 +614,11 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
   unsigned mmaSizeN = ttng::getMMAv5InstructionN(dTensorTy);
   // An NPOT N is issued in the tiles its verifier admitted.
   if (!llvm::isPowerOf2_32(N))
-    mmaSizeN = ttng::getTcgen05InstrN(
-        op.tcgen05Kind, aInTmem, ttng::getMmaOperandSmemAttrs(bTensorTy),
-        twoCTAs, mmaSizeM, tensorMemAttr.getBlockN(), N,
-        bTensorTy.getElementTypeBitWidth());
+    mmaSizeN =
+        ttng::getTcgen05InstrN(op.tcgen05Kind, aInTmem, bTensorTy, twoCTAs,
+                               mmaSizeM, tensorMemAttr.getBlockN(), N);
   // Checked in the verifier
-  assert(mmaSizeN <= 256 &&
+  assert(mmaSizeN > 0 && mmaSizeN <= 256 &&
          "The maximum size of an MMA instruction is 128x256");
   unsigned mmaSizeK = op.mmaSizeK;
   int numRepM = ceil<unsigned>(M, mmaSizeM);

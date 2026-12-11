@@ -559,14 +559,10 @@ LogicalResult WarpGroupDotOp::verify() {
   if (retShapePerCTA[1] % 8 != 0)
     return emitOpError("WGMMA result N dimension must be divisible by 8");
   unsigned instrN = nvmmaEnc.getInstrShape()[1];
-  if (!llvm::isPowerOf2_32(instrN)) {
-    MemDescType bTy = getB().getType();
-    std::optional<NvmmaSmemAttrs> attrs = getMmaOperandSmemAttrs(bTy);
-    if (attrs && !isMmaBTilingLegal(*attrs, bTy.getElementTypeBitWidth(),
-                                    instrN, retShapePerCTA[1]))
-      return emitOpError("WGMMA B operand has an n")
-             << instrN << " tile that starts inside a swizzle pattern";
-  }
+  if (!llvm::isPowerOf2_32(instrN) &&
+      !isMmaBTilingLegal(getB().getType(), instrN, retShapePerCTA[1]))
+    return emitOpError("WGMMA B operand can't be read in n")
+           << instrN << " tiles by a shared memory descriptor";
   // The lowering issues whole k atoms, so it holds accelerate-matmul's K rule.
   int64_t k = getA().getType().getShape().back();
   unsigned atomK = nvmmaEnc.getInstrShape()[2];
@@ -1891,9 +1887,9 @@ static LogicalResult verifyNpotMMAv5Tile(Operation *op, Tcgen05Kind kind,
   auto bAttrs = getNvmmaSmemAttrs(b);
   bool aInTmem = isa<TensorMemoryEncodingAttr>(a.getEncoding());
   bool twoCTAs = getModuleTwoCTAs(op) || tlx::tlxEnablePairedMMA(op);
-  unsigned instrN = getTcgen05InstrN(
-      kind, aInTmem, getMmaOperandSmemAttrs(b), twoCTAs, dEnc.getBlockM(),
-      dEnc.getBlockN(), ctaShape[1], b.getElementTypeBitWidth());
+  unsigned instrN =
+      getTcgen05InstrN(kind, aInTmem, b, twoCTAs, dEnc.getBlockM(),
+                       dEnc.getBlockN(), ctaShape[1]);
   if (auto reason = getNpotMMAv5TileUnsupportedReason(
           kind, aInTmem, /*bMNMajor=*/!bAttrs || !bAttrs->transposed, twoCTAs,
           dEnc.getBlockM(), instrN, ctaShape, k, bitwidth, supportsK96))
