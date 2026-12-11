@@ -1,5 +1,6 @@
 #include "ReduceScanCommon.h"
 
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
@@ -183,8 +185,13 @@ private:
     // First reduce all the values along axis within each thread.
     reduceWithinThreads(helper, srcValues, accs, indices, rewriter);
 
-    // Then reduce across threads within a warp.
-    reduceWithinWarps(helper, accs, rewriter);
+    // Then reduce across threads within a warp. When the partial results go
+    // through shared memory anyway, reduce-scatter them across the lanes of
+    // the reduction axis instead of computing every output in every lane.
+    bool scattered = !helper.isWarpSynchronous() &&
+                     reduceScatterWithinWarps(helper, accs, indices, rewriter);
+    if (!scattered)
+      reduceWithinWarps(helper, accs, rewriter);
 
     if (helper.isWarpSynchronous()) {
       // If all the values to be reduced are within the same warp there is
@@ -199,7 +206,8 @@ private:
     SmallVector<Value> smemBases =
         getSmemBases(op, product<unsigned>(smemShape), rewriter, targetInfo);
 
-    storeWarpReduceToSharedMemory(helper, accs, indices, smemBases, rewriter);
+    storeWarpReduceToSharedMemory(helper, accs, indices, smemBases, rewriter,
+                                  /*everyAxisLaneWrites=*/scattered);
 
     sync(rewriter, loc, op);
 
@@ -1096,6 +1104,120 @@ private:
     }
   }
 
+  // Reduce-scatter across the lanes of the reduction axis. The butterfly in
+  // reduceWithinWarps computes every output in every lane: numOutputs *
+  // log2(lanes) shuffles per thread. Here each step instead keeps half of the
+  // outputs, selected by the lane's bit for that step, and sends the other half
+  // to the partner lane, so a thread issues numOutputs * (1 - 1/lanes) shuffles
+  // and ends up owning numOutputs / lanes outputs; `indices` is updated to
+  // point at them. Each output still combines (own, partner) over the lane
+  // bits in the butterfly's order, so the values match it bitwise.
+  // TRITON_DISABLE_REDUCE_SCATTER=1 restores the butterfly.
+  bool reduceScatterWithinWarps(
+      ReduceOpHelper &helper,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
+      std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
+      ConversionPatternRewriter &rewriter) const {
+    triton::ReduceOp op = helper.getOperation();
+    auto why = [&](const char *reason) {
+      LDBG("reduce-scatter skipped: " << reason);
+      return false;
+    };
+    if (triton::tools::getBoolEnv("TRITON_DISABLE_REDUCE_SCATTER"))
+      return false;
+    if (isInnerTree(op) || !op.isCommutative())
+      return why("inner_tree or non-commutative");
+    if (helper.getNumRegGroupsOnAxis() != 1)
+      return why("several register groups on the axis");
+    unsigned laneMask = getReduceLaneIdMask(helper);
+    if (laneMask == 0 || !llvm::isShiftedMask_32(laneMask))
+      return why("no / non-contiguous axis lane bits");
+    unsigned numLanes = 1u << llvm::popcount(laneMask);
+    unsigned firstBit = llvm::countr_zero(laneMask);
+    if (helper.getIntraWarpSizeWithUniqueData() != numLanes ||
+        helper.getThreadOffsetOnReductionAxis() != (1u << firstBit))
+      return why("lane count/offset mismatch");
+    unsigned axis = op.getAxis();
+
+    // Plan. Number the outputs by their sorted key (register order). Step s
+    // pairs output i with i | (1 << s), so the pairs of a step must differ by
+    // one uniform offset off the axis. Scattering on the low index bits first
+    // makes each surviving output reduce a contiguous run of inputs; emitted
+    // depth-first below, the inputs are consumed in the order they were
+    // produced and die right away. The lane bits are still combined in the
+    // butterfly's order (highest first), which keeps the results bitwise
+    // identical: scattering only changes which lane ends up holding an output.
+    SmallVector<SmallVector<unsigned>> keys;
+    for (const auto &kv : accs)
+      keys.push_back(kv.first);
+    unsigned numSteps = llvm::Log2_32(numLanes);
+    if (keys.size() < numLanes || !llvm::isPowerOf2_64(keys.size()))
+      return why("outputs per thread not a power of two >= axis lanes");
+    SmallVector<unsigned> masks;
+    SmallVector<SmallVector<unsigned>> deltas;
+    for (unsigned s = 0; s < numSteps; ++s) {
+      size_t bit = size_t{1} << s;
+      SmallVector<unsigned> delta(keys[0].size());
+      for (unsigned d = 0; d < delta.size(); ++d) {
+        if (keys[bit][d] < keys[0][d])
+          return why("non-monotonic output keys");
+        delta[d] = keys[bit][d] - keys[0][d];
+      }
+      if (delta[axis] != 0)
+        return why("output pairs differ along the axis");
+      for (size_t i = 0; i < keys.size(); ++i) {
+        if (i & bit)
+          continue;
+        for (unsigned d = 0; d < delta.size(); ++d)
+          if (keys[i][d] + delta[d] != keys[i | bit][d])
+            return why("output pairs differ by a non-uniform offset");
+      }
+      masks.push_back((numLanes >> (s + 1)) << firstBit);
+      deltas.push_back(std::move(delta));
+    }
+
+    LDBG("reduce-scatter: " << keys.size() << " outputs per thread over "
+                            << numLanes << " lanes");
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value laneId = getLaneId(rewriter, loc);
+    unsigned numOperands = op.getNumOperands();
+    SmallVector<Value> bits;
+    for (unsigned mask : masks)
+      bits.push_back(b.icmp_ne(b.and_(laneId, b.i32_val(mask)), b.i32_val(0)));
+    std::function<SmallVector<Value>(int, size_t)> emit = [&](int s,
+                                                              size_t lo) {
+      if (s < 0)
+        return accs[keys[lo]];
+      SmallVector<Value> aLo = emit(s - 1, lo);
+      SmallVector<Value> aHi = emit(s - 1, lo | (size_t{1} << s));
+      SmallVector<Value> keep(numOperands), recv(numOperands);
+      for (unsigned o = 0; o < numOperands; ++o) {
+        // A lane with the step's bit set keeps the upper output.
+        Value send = b.select(bits[s], aLo[o], aHi[o]);
+        keep[o] = b.select(bits[s], aHi[o], aLo[o]);
+        recv[o] = targetInfo.shuffleXor(rewriter, loc, send, masks[s]);
+      }
+      accumulate(loc, rewriter, op.getCombineOp(), keep, recv);
+      return keep;
+    };
+    std::map<SmallVector<unsigned>, SmallVector<Value>> outAccs, outIdx;
+    for (size_t i = 0; i < keys.size(); i += numLanes) {
+      const auto &k = keys[i];
+      outAccs[k] = emit(static_cast<int>(numSteps) - 1, i);
+      SmallVector<Value> idx = indices[k];
+      for (unsigned s = 0; s < numSteps; ++s)
+        for (unsigned d = 0; d < idx.size(); ++d)
+          if (deltas[s][d] != 0)
+            idx[d] = b.add(idx[d], b.select(bits[s], b.i32_val(deltas[s][d]),
+                                            b.i32_val(0)));
+      outIdx[k] = std::move(idx);
+    }
+    accs = std::move(outAccs);
+    indices = std::move(outIdx);
+    return true;
+  }
+
   // Pack the accumulator values and replace the reduce op with the result.
   void packResults(ReduceOpHelper &helper,
                    std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
@@ -1147,8 +1269,8 @@ private:
       ReduceOpHelper &helper,
       std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
       std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
-      SmallVector<Value> &smemBases,
-      ConversionPatternRewriter &rewriter) const {
+      SmallVector<Value> &smemBases, ConversionPatternRewriter &rewriter,
+      bool everyAxisLaneWrites = false) const {
     triton::ReduceOp op = helper.getOperation();
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -1171,8 +1293,11 @@ private:
     // value. Test those bits directly, since they need not be contiguous.
     Value laneZero = b.icmp_eq(
         b.and_(laneId, b.i32_val(getReduceLaneIdMask(helper))), b.i32_val(0));
-    Value write =
-        b.and_(b.and_(isRepresentativeLane, isRepresentativeWarp), laneZero);
+    // After a reduce-scatter each lane along the axis holds distinct outputs
+    // (indices already point at them), so every one of them writes.
+    Value write = b.and_(isRepresentativeLane, isRepresentativeWarp);
+    if (!everyAxisLaneWrites)
+      write = b.and_(write, laneZero);
 
     Value warpIdAxis = multiDimWarpId[axis];
 
@@ -1393,6 +1518,50 @@ private:
       return;
     }
 
+    // If the only user of the (single) result is a convert_layout to another
+    // distributed layout, read the final values from the reduction scratch
+    // straight in that layout and replace the convert: this skips loading
+    // every output into every thread (slice layout) and the convert's own
+    // shared-memory round trip. TRITON_DISABLE_REDUCE_SCATTER=1 turns this
+    // off too.
+    bool foldCvt = !triton::tools::getBoolEnv("TRITON_DISABLE_REDUCE_SCATTER");
+    if (foldCvt && op.getNumOperands() == 1 && op.getResult()[0].hasOneUse()) {
+      auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(
+          *op.getResult()[0].getUsers().begin());
+      auto resultTy = dyn_cast<RankedTensorType>(op.getResult()[0].getType());
+      auto cvtTy = cvt ? dyn_cast<RankedTensorType>(cvt.getType()) : nullptr;
+      if (cvt && resultTy && cvtTy &&
+          isa<DistributedEncodingTrait>(cvtTy.getEncoding()) &&
+          cvtTy.getShape() == resultTy.getShape()) {
+        auto elemTy = getElementType(op, 0);
+        auto cvtIndices = emitIndices(loc, rewriter, targetInfo,
+                                      cvtTy.getEncoding(), cvtTy, true);
+        auto resultShape = resultTy.getShape();
+        SmallVector<Value> vals(cvtIndices.size());
+        for (size_t j = 0; j < cvtIndices.size(); ++j) {
+          SmallVector<Value> readIdx = cvtIndices[j];
+          readIdx.insert(readIdx.begin() + op.getAxis(), b.i32_val(0));
+          for (size_t r = 0; r < resultShape.size(); ++r) {
+            auto smemIdx = r < op.getAxis() ? r : r + 1;
+            if (resultShape[r] > smemShape[smemIdx])
+              readIdx[smemIdx] =
+                  b.urem(readIdx[smemIdx], b.i32_val(smemShape[smemIdx]));
+          }
+          Value readOffset =
+              linearize(rewriter, loc, readIdx, smemShape, smemOrder);
+          Value readPtr =
+              b.gep(smemBases[0].getType(), elemTy, smemBases[0], readOffset);
+          vals[j] = b.load(elemTy, readPtr);
+        }
+        Value packed =
+            packTensorElements(loc, getTypeConverter(), vals, rewriter, cvtTy);
+        rewriter.replaceOp(cvt, packed);
+        Value dead = LLVM::UndefOp::create(
+            rewriter, loc, getTypeConverter()->convertType(resultTy));
+        rewriter.replaceOp(op, dead);
+        return;
+      }
+    }
     for (unsigned i = 0; i < op.getNumOperands(); ++i) {
       auto elemTy = getElementType(op, i);
       if (auto resultTy =
