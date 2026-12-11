@@ -638,7 +638,8 @@ def _four_wave_route(m: int, n: int, k: int):
     whole waves of 256 tiles where 256 x 256 tiles leave a 2048-column strip for a second launch (1024 x 18432 x 8192:
     115 vs 144 us). Rows past the last whole 256-row tile ride along, 32 per row tile, in the last row tiles, instead
     of a tail launch that streams the weight again (2240 x 8192 x 8192: 109 vs 126 us). Taken only where the tiles fill
-    whole waves of the 256 CUs; elsewhere the four-wave 256 x 256 tile is within 2% of the interwave kernel."""
+    whole waves of the 256 CUs, also without leftover rows: there the drain-free 256 x 256 walk is 0-4% faster per call
+    (2-9% with write-back) than the interwave kernel (4096 x 8192 x 4096: 104 vs 108 us)."""
     if k % 256 or k < 512 or m < 256:
         return None
     m_main = m // 256 * 256
@@ -649,7 +650,7 @@ def _four_wave_route(m: int, n: int, k: int):
     for xc in (32, 0):
         if n % (256 + xc) or row_tiles * (n // (256 + xc)) % _NUM_CUS:
             continue
-        if xc == 0 and (rest == 0 or n * k < 8192 * 8192 // 2):
+        if xc == 0 and n * k < 8192 * 8192 // 2:
             return None
         if xc and rest == 0 and row_tiles * (n // (256 + xc)) > 2 * _NUM_CUS:
             return None
