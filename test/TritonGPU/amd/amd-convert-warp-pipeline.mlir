@@ -1,3 +1,4 @@
+// RUN: triton-opt %s -split-input-file -convert-warp-pipeline="gfx-arch=gfx950" --convert-scf-to-cf --triton-amdgpu-membar="gfx-arch=gfx950" | FileCheck %s --check-prefix=SYNC
 // RUN: triton-opt %s -split-input-file -convert-warp-pipeline="gfx-arch=gfx1250" | FileCheck %s --check-prefixes CHECK,WAVE32
 // RUN: triton-opt %s -split-input-file -convert-warp-pipeline="gfx-arch=gfx950" | FileCheck %s --check-prefixes CHECK,WAVE64
 
@@ -864,6 +865,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 
 // -----
 
+// ---- Flat pipeline with GPU-scope barriers outside it ----
+//
+// GPU-scope barriers are rejected only between stages. One before the first
+// stage runs before the phase shift, and one after the last stage runs after
+// the reconverge, so both warp groups reach them in the same phase.
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @flat_pipeline_gpu_barriers_outside(%ptr: !tt.ptr<f32>, %flag: !tt.ptr<i32>) {
+    %v0 = arith.constant 0.0 : f32
+    %v1 = arith.constant 1.0 : f32
+    %one = arith.constant 1 : i32
+
+    ttg.barrier gpu all
+
+    scf.execute_region no_inline {
+      tt.store %ptr, %v0 : !tt.ptr<f32>
+      scf.yield
+    } {triton.warp_pipeline.stage = "stage0"}
+
+    scf.execute_region no_inline {
+      tt.store %ptr, %v1 : !tt.ptr<f32>
+      scf.yield
+    } {triton.warp_pipeline.stage = "stage1"}
+
+    ttg.barrier gpu all
+    tt.store %flag, %one : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @flat_pipeline_gpu_barriers_outside
+// The first GPU-scope barrier, then the pre-barrier and phase shift.
+// CHECK: ttg.barrier gpu all
+// CHECK-NEXT: ttg.barrier local
+// CHECK: amdg.cond_barrier
+// CHECK: tt.store
+// CHECK: tt.store
+// The reconverge, then the second GPU-scope barrier and the flag store.
+// CHECK: amdg.cond_barrier
+// CHECK-NEXT: ttg.barrier gpu all
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
 // ---- Back-to-back: no cross-pipeline LDS dep → barriers eliminated ----
 //
 // Loop 1 reads+writes shared memory.  Loop 2 only does global ops (no LDS).
@@ -945,6 +991,208 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 // No cross-pipeline LDS dep → barriers eliminated, phase carries over.
 // CHECK-NOT: amdg.cond_barrier
 // CHECK-NOT: ttg.barrier local
+// CHECK: scf.for
+// Post-loop reconverge for loop 2.
+// CHECK: amdg.cond_barrier
+// CHECK: tt.return
+
+// -----
+
+// ---- Back-to-back: a user GPU-scope barrier between pipelines is kept ----
+//
+// Three back-to-back pipelines. Loop 1 reads and writes shared memory, loops 2
+// and 3 only store to global memory. Between loops 1 and 2 nothing else runs,
+// so the boundary barriers are eliminated as above. Between loops 2 and 3 a
+// user GPU-scope barrier publishes loop 2's stores device-wide. It is not the
+// prelude barrier and must survive. The cond_barriers and the prelude barrier
+// around it stay too: without them the two warp groups would pass the GPU
+// barrier at different stages, so it would not order all of loop 2.
+//
+// Expected:
+//   ttg.barrier local          (pre-barrier for loop 1)
+//   amdg.cond_barrier          (phase shift for loop 1)
+//   scf.for { loop 1 }
+//   NO amdg.cond_barrier       (eliminated)
+//   NO ttg.barrier local       (eliminated)
+//   NO amdg.cond_barrier       (eliminated)
+//   scf.for { loop 2 }
+//   amdg.cond_barrier          (reconverge for loop 2)
+//   ttg.barrier gpu all        (user barrier)
+//   ttg.barrier local          (pre-barrier for loop 3)
+//   amdg.cond_barrier          (phase shift for loop 3)
+//   scf.for { loop 3 }
+//   amdg.cond_barrier          (reconverge for loop 3)
+
+#b2bgpu_blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
+#b2bgpu_mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [2, 4], instrShape = [16, 16, 16], isTransposed = true}>
+#b2bgpu_shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 16, order = [1, 0]}>
+#b2bgpu_smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @back_to_back_gpu_barrier_kept(
+      %lb: i32, %ub: i32, %step: i32,
+      %acc: tensor<256x256xf32, #b2bgpu_mma>,
+      %ptr: tensor<256x64x!tt.ptr<f16>, #b2bgpu_blocked>,
+      %gptr: !tt.ptr<f32>) {
+
+    %smem = ttg.local_alloc : () -> !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>
+    %v0 = arith.constant 0.0 : f32
+    %v1 = arith.constant 1.0 : f32
+
+    // Loop 1: stage0 reads LDS, stage1 writes LDS
+    %r1:2 = scf.for %i = %lb to %ub step %step
+        iter_args(%a1 = %acc, %s1 = %smem)
+        -> (tensor<256x256xf32, #b2bgpu_mma>, !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>) : i32 {
+      %ld1 = scf.execute_region -> tensor<256x16xf16, #ttg.dot_op<{opIdx = 0, parent = #b2bgpu_mma, kWidth = 4}>> no_inline {
+        %sub = ttg.memdesc_subslice %s1[0, 0] : !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable> -> !ttg.memdesc<256x16xf16, #b2bgpu_shared, #b2bgpu_smem, mutable, 256x64>
+        %v = ttg.local_load %sub : !ttg.memdesc<256x16xf16, #b2bgpu_shared, #b2bgpu_smem, mutable, 256x64> -> tensor<256x16xf16, #ttg.dot_op<{opIdx = 0, parent = #b2bgpu_mma, kWidth = 4}>>
+        scf.yield %v : tensor<256x16xf16, #ttg.dot_op<{opIdx = 0, parent = #b2bgpu_mma, kWidth = 4}>>
+      } {triton.warp_pipeline.stage = "lds_load"}
+
+      %st1 = scf.execute_region -> !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable> no_inline {
+        %data = tt.load %ptr : tensor<256x64x!tt.ptr<f16>, #b2bgpu_blocked>
+        ttg.local_store %data, %s1 : tensor<256x64xf16, #b2bgpu_blocked> -> !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>
+        scf.yield %s1 : !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>
+      } {triton.warp_pipeline.stage = "global_load_and_store"}
+
+      scf.yield %a1, %st1 : tensor<256x256xf32, #b2bgpu_mma>, !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>
+    } {triton.warp_pipeline.pipelined_for}
+
+    // Loop 2: global-only ops
+    scf.for %j = %lb to %ub step %step : i32 {
+      scf.execute_region no_inline {
+        tt.store %gptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_0"}
+
+      scf.execute_region no_inline {
+        tt.store %gptr, %v1 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    ttg.barrier gpu all
+
+    // Loop 3: global-only ops
+    scf.for %k = %lb to %ub step %step : i32 {
+      scf.execute_region no_inline {
+        tt.store %gptr, %v1 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_2"}
+
+      scf.execute_region no_inline {
+        tt.store %gptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_3"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    ttg.local_dealloc %smem : !ttg.memdesc<256x64xf16, #b2bgpu_shared, #b2bgpu_smem, mutable>
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @back_to_back_gpu_barrier_kept
+// Pre-barrier and phase shift for loop 1.
+// CHECK: ttg.barrier local
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// Wrap-around barrier inside loop 1.
+// CHECK: ttg.barrier local
+// CHECK: scf.yield
+// Loops 1 and 2: barriers eliminated, phase carries over.
+// CHECK-NOT: amdg.cond_barrier
+// CHECK-NOT: ttg.barrier local
+// CHECK: scf.for
+// Loops 2 and 3: the user barrier and the boundary barriers around it stay.
+// CHECK: amdg.cond_barrier
+// CHECK-NEXT: ttg.barrier gpu all
+// CHECK-NEXT: ttg.barrier local
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// Post-loop reconverge for loop 3.
+// CHECK: amdg.cond_barrier
+// CHECK: tt.return
+
+// -----
+
+// ---- Back-to-back: a GPU-scope barrier after another user barrier ----
+//
+// Two global-only pipelines with no cross-pipeline LDS dependency. The user put
+// a CTA barrier and then a GPU-scope barrier between them, so the op right
+// after the post-loop cond_barrier is the CTA barrier, not the GPU-scope one.
+// The GPU-scope barrier still keeps the whole boundary: both cond_barriers and
+// both user barriers stay, so the warp groups reach it in the same phase.
+//
+// Expected:
+//   ttg.barrier local          (pre-barrier for loop 1)
+//   amdg.cond_barrier          (phase shift for loop 1)
+//   scf.for { loop 1 }
+//   amdg.cond_barrier          (reconverge for loop 1)
+//   ttg.barrier all            (user barrier)
+//   ttg.barrier gpu all        (user barrier)
+//   ttg.barrier local          (pre-barrier for loop 2)
+//   amdg.cond_barrier          (phase shift for loop 2)
+//   scf.for { loop 2 }
+//   amdg.cond_barrier          (reconverge for loop 2)
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @back_to_back_cta_then_gpu_barrier_kept(
+      %lb: i32, %ub: i32, %step: i32, %gptr: !tt.ptr<f32>) {
+    %v0 = arith.constant 0.0 : f32
+    %v1 = arith.constant 1.0 : f32
+
+    // Loop 1: global-only ops
+    scf.for %i = %lb to %ub step %step : i32 {
+      scf.execute_region no_inline {
+        tt.store %gptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_0"}
+
+      scf.execute_region no_inline {
+        tt.store %gptr, %v1 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    ttg.barrier all
+    ttg.barrier gpu all
+
+    // Loop 2: global-only ops
+    scf.for %j = %lb to %ub step %step : i32 {
+      scf.execute_region no_inline {
+        tt.store %gptr, %v1 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_2"}
+
+      scf.execute_region no_inline {
+        tt.store %gptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "global_store_3"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @back_to_back_cta_then_gpu_barrier_kept
+// Pre-barrier and phase shift for loop 1.
+// CHECK: ttg.barrier local
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// The boundary stays: reconverge for loop 1, both user barriers, and the
+// pre-barrier and phase shift for loop 2.
+// CHECK: amdg.cond_barrier
+// CHECK-NEXT: ttg.barrier all
+// CHECK-NEXT: ttg.barrier gpu all
+// CHECK-NEXT: ttg.barrier local
+// CHECK: amdg.cond_barrier
 // CHECK: scf.for
 // Post-loop reconverge for loop 2.
 // CHECK: amdg.cond_barrier
@@ -2625,4 +2873,404 @@ tt.func @loop_varying_subslice_origin(%n: i32, %initial: tensor<512xi32, #blocke
   } {triton.warp_pipeline.pipelined_for}
   tt.return %result#1 : tensor<128xi32, #blocked>
 }
+}
+
+// -----
+
+// ---- Layout conversion through shared memory inside a stage, one wave group ----
+// With num_warps = 4 (one warp per SIMD) all warps form a single group that
+// runs in lockstep, so the conversion's scratch barrier stays paired and the
+// stage is lowered as usual. Eight warps are rejected (see
+// amd-convert-warp-pipeline-invalid.mlir).
+
+#cvt_src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#cvt_dst = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @shared_memory_conversion_single_group(%n: index, %input: tensor<512xf32, #cvt_src>, %ptrs: tensor<512x!tt.ptr<f32>, #cvt_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<512xf32, #cvt_src> -> tensor<512xf32, #cvt_dst>
+        tt.store %ptrs, %converted : tensor<512x!tt.ptr<f32>, #cvt_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @shared_memory_conversion_single_group(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Register-only layout conversion inside a stage, eight warps ----
+// The two layouts give every thread the same elements and differ only in
+// register order, so the conversion needs no shared memory and no barrier:
+// it is allowed with two pipelined wave groups.
+
+#reg_src = #ttg.linear<{register = [[1], [2]], lane = [[4], [8], [16], [32], [64], [128]], warp = [[256], [512], [1024]], block = []}>
+#reg_dst = #ttg.linear<{register = [[2], [1]], lane = [[4], [8], [16], [32], [64], [128]], warp = [[256], [512], [1024]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @register_only_conversion_two_groups(%n: index, %input: tensor<2048xf32, #reg_src>, %ptrs: tensor<2048x!tt.ptr<f32>, #reg_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<2048xf32, #reg_src> -> tensor<2048xf32, #reg_dst>
+        tt.store %ptrs, %converted : tensor<2048x!tt.ptr<f32>, #reg_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @register_only_conversion_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Warp-local reduce inside a stage, eight warps ----
+// Each row lives in one warp, so the reduce needs no scratch and no barrier:
+// it is allowed with two pipelined wave groups.
+
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @warp_local_reduce_two_groups(%n: index, %input: tensor<8x64xf32, #rows>, %ptrs: tensor<8x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #rows}>>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %sum = "tt.reduce"(%input) <{axis = 1 : i32}> ({
+        ^bb0(%a: f32, %b: f32):
+          %s = arith.addf %a, %b : f32
+          tt.reduce.return %s : f32
+        }) : (tensor<8x64xf32, #rows>) -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #rows}>>
+        tt.store %ptrs, %sum : tensor<8x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #rows}>>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @warp_local_reduce_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: tt.reduce
+// CHECK: tt.store
+// CHECK: tt.return
+
+// -----
+
+// ---- Group-preserving conversion through shared memory, eight warps ----
+// The conversion moves elements between the warps of a group (it swaps warp
+// bits 0 and 1) but keeps warp bit 2, which selects the wave group, so each
+// group reads only scratch its own waves wrote: allowed with two groups.
+
+#gp_src = #ttg.linear<{register = [[512]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[64], [128], [256]], block = []}>
+#gp_dst = #ttg.linear<{register = [[512]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[128], [64], [256]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @group_preserving_conversion_two_groups(%n: index, %input: tensor<1024xf32, #gp_src>, %ptrs: tensor<1024x!tt.ptr<f32>, #gp_dst>, %ptr: !tt.ptr<f32>) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %v0 = arith.constant 0.0 : f32
+
+    scf.for %i = %c0 to %n step %c1 {
+      scf.execute_region {
+        %converted = ttg.convert_layout %input : tensor<1024xf32, #gp_src> -> tensor<1024xf32, #gp_dst>
+        tt.store %ptrs, %converted : tensor<1024x!tt.ptr<f32>, #gp_dst>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage0"}
+
+      scf.execute_region {
+        tt.store %ptr, %v0 : !tt.ptr<f32>
+        scf.yield
+      } {triton.warp_pipeline.stage = "stage1"}
+
+      scf.yield
+    } {triton.warp_pipeline.pipelined_for}
+
+    tt.return
+  }
+}
+
+// CHECK-LABEL: tt.func @group_preserving_conversion_two_groups(
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK-NOT: scf.execute_region
+// CHECK: ttg.convert_layout
+// CHECK-NEXT: tt.store
+// CHECK: tt.return
+
+// -----
+
+// The write and read use distinct slots through a stage-yielded
+// descriptor. The write-to-compute boundary needs only an s_barrier;
+// wrap-around dependencies still require a local barrier at the loop tail.
+
+#ring_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [8], order = [0]}>
+#ring_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#ring_smem = #ttg.shared_memory
+!ring = !ttg.memdesc<3x128xi32, #ring_shared, #ring_smem, mutable>
+!ring_slot = !ttg.memdesc<128xi32, #ring_shared, #ring_smem, mutable>
+!ring_reshaped = !ttg.memdesc<2x64xi32, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>, #ring_smem, mutable>
+!ring_transposed = !ttg.memdesc<64x2xi32, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>, #ring_smem, mutable>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+// CHECK-LABEL: tt.func @ring_distinct_slots_loop
+// CHECK: scf.for
+// CHECK: ttg.local_store
+// CHECK-NOT: ttg.barrier local
+// CHECK: rocdl.s.barrier
+// CHECK-NEXT: rocdl.sched.barrier none
+// CHECK-NEXT: arith.addi
+// CHECK: ttg.local_load
+// CHECK: ttg.barrier local
+// CHECK-NEXT: rocdl.sched.barrier none
+// CHECK-NEXT: scf.yield
+tt.func @ring_distinct_slots_loop(%n: i32, %input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %result = scf.for %i = %c0 to %n step %c1 iter_args(%last = %input) -> (tensor<128xi32, #ring_blocked>) : i32 {
+    %view = scf.execute_region -> !ring_slot no_inline {
+      %dst = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      ttg.local_store %last, %dst : tensor<128xi32, #ring_blocked> -> !ring_slot
+      %src = ttg.memdesc_index %ring[%c0] : !ring -> !ring_slot
+      scf.yield %src : !ring_slot
+    } {triton.warp_pipeline.stage = "write"}
+    %sum = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %s = arith.addi %last, %last : tensor<128xi32, #ring_blocked>
+      scf.yield %s : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "compute"}
+    %loaded = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %v = ttg.local_load %view : !ring_slot -> tensor<128xi32, #ring_blocked>
+      %r = arith.addi %v, %sum : tensor<128xi32, #ring_blocked>
+      scf.yield %r : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "read"}
+    scf.yield %loaded : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.pipelined_for}
+  tt.return %result : tensor<128xi32, #ring_blocked>
+}
+
+// Reading the written slot keeps the local RAW fence before the compute stage,
+// one stage before the read, as required by the WP schedule.
+// CHECK-LABEL: tt.func @ring_same_slot_loop
+// CHECK: scf.for
+// CHECK: ttg.local_store
+// CHECK-NOT: rocdl.s.barrier
+// CHECK: ttg.barrier local
+// CHECK-NEXT: rocdl.sched.barrier none
+// CHECK-NEXT: arith.addi
+// CHECK: ttg.local_load
+tt.func @ring_same_slot_loop(%n: i32, %input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %result = scf.for %i = %c0 to %n step %c1 iter_args(%last = %input) -> (tensor<128xi32, #ring_blocked>) : i32 {
+    %view = scf.execute_region -> !ring_slot no_inline {
+      %dst = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      ttg.local_store %last, %dst : tensor<128xi32, #ring_blocked> -> !ring_slot
+      %src = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      scf.yield %src : !ring_slot
+    } {triton.warp_pipeline.stage = "write"}
+    %sum = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %s = arith.addi %last, %last : tensor<128xi32, #ring_blocked>
+      scf.yield %s : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "compute"}
+    %loaded = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %v = ttg.local_load %view : !ring_slot -> tensor<128xi32, #ring_blocked>
+      %r = arith.addi %v, %sum : tensor<128xi32, #ring_blocked>
+      scf.yield %r : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "read"}
+    scf.yield %loaded : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.pipelined_for}
+  tt.return %result : tensor<128xi32, #ring_blocked>
+}
+
+// Distinct slots remain disjoint through stage yields, reshape, and transpose.
+// The flat pipeline needs no local barrier after its entry barrier.
+// CHECK-LABEL: tt.func @ring_distinct_slots_flat
+// CHECK: ttg.barrier local
+// CHECK: amdg.cond_barrier
+// CHECK-NOT: ttg.barrier local
+// CHECK: ttg.local_load
+// CHECK: amdg.cond_barrier
+// CHECK: tt.return
+tt.func @ring_distinct_slots_flat(%input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %view = scf.execute_region -> !ring_reshaped no_inline {
+    %dst = ttg.memdesc_index %ring[%c1] : !ring -> !ring_slot
+    ttg.local_store %input, %dst : tensor<128xi32, #ring_blocked> -> !ring_slot
+    %src = ttg.memdesc_index %ring[%c0] : !ring -> !ring_slot
+    %reshaped = ttg.memdesc_reshape %src : !ring_slot -> !ring_reshaped
+    scf.yield %reshaped : !ring_reshaped
+  } {triton.warp_pipeline.stage = "write"}
+  %sum = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+    %s = arith.addi %input, %input : tensor<128xi32, #ring_blocked>
+    scf.yield %s : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.stage = "compute"}
+  %loaded = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+    %transposed = ttg.memdesc_trans %view {order = array<i32: 1, 0>} : !ring_reshaped -> !ring_transposed
+    %restored = ttg.memdesc_trans %transposed {order = array<i32: 1, 0>} : !ring_transposed -> !ring_reshaped
+    %src = ttg.memdesc_reshape %restored : !ring_reshaped -> !ring_slot
+    %v = ttg.local_load %src : !ring_slot -> tensor<128xi32, #ring_blocked>
+    %r = arith.addi %v, %sum : tensor<128xi32, #ring_blocked>
+    scf.yield %r : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.stage = "read"}
+  tt.return %loaded : tensor<128xi32, #ring_blocked>
+}
+
+// Same-slot WAR must keep the local fence.
+// CHECK-LABEL: tt.func @ring_same_slot_war
+// CHECK: scf.for
+// CHECK: ttg.local_load
+// CHECK-NOT: rocdl.s.barrier
+// CHECK: ttg.barrier local
+// CHECK: ttg.local_store
+// CHECK: tt.return
+tt.func @ring_same_slot_war(%n: i32, %input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %result = scf.for %i = %c0 to %n step %c1 iter_args(%last = %input) -> (tensor<128xi32, #ring_blocked>) : i32 {
+    %view:2 = scf.execute_region -> (!ring_slot, tensor<128xi32, #ring_blocked>) no_inline {
+      %dst = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      %read = ttg.local_load %dst : !ring_slot -> tensor<128xi32, #ring_blocked>
+      %src = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      scf.yield %src, %read : !ring_slot, tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "read"}
+    %sum = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %s = arith.addi %view#1, %last : tensor<128xi32, #ring_blocked>
+      scf.yield %s : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "compute"}
+    %result_value = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      ttg.local_store %sum, %view#0 : tensor<128xi32, #ring_blocked> -> !ring_slot
+      %r = arith.addi %sum, %sum : tensor<128xi32, #ring_blocked>
+      scf.yield %r : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "write"}
+    scf.yield %result_value : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.pipelined_for}
+  tt.return %result : tensor<128xi32, #ring_blocked>
+}
+
+// Same-slot WAW must keep the local fence.
+// CHECK-LABEL: tt.func @ring_same_slot_waw
+// CHECK: scf.for
+// CHECK: ttg.local_store
+// CHECK-NOT: rocdl.s.barrier
+// CHECK: ttg.barrier local
+// CHECK: ttg.local_store
+// CHECK: tt.return
+tt.func @ring_same_slot_waw(%n: i32, %input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %result = scf.for %i = %c0 to %n step %c1 iter_args(%last = %input) -> (tensor<128xi32, #ring_blocked>) : i32 {
+    %view = scf.execute_region -> !ring_slot no_inline {
+      %dst = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      ttg.local_store %last, %dst : tensor<128xi32, #ring_blocked> -> !ring_slot
+      %src = ttg.memdesc_index %ring[%c2] : !ring -> !ring_slot
+      scf.yield %src : !ring_slot
+    } {triton.warp_pipeline.stage = "write"}
+    %sum = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %s = arith.addi %last, %last : tensor<128xi32, #ring_blocked>
+      scf.yield %s : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "compute"}
+    %result_value = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      ttg.local_store %sum, %view : tensor<128xi32, #ring_blocked> -> !ring_slot
+      %r = arith.addi %sum, %sum : tensor<128xi32, #ring_blocked>
+      scf.yield %r : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "write_again"}
+    scf.yield %result_value : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.pipelined_for}
+  tt.return %result : tensor<128xi32, #ring_blocked>
+}
+
+
+}
+
+// -----
+
+// Membar must keep the group-wait rendezvous at the WP boundary even when
+// the next stage consumes a global-load result.
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @pipeline_wait_rendezvous
+  // SYNC-LABEL: @pipeline_wait_rendezvous
+  tt.func @pipeline_wait_rendezvous(%ptr: !tt.ptr<i32>) {
+    scf.execute_region no_inline {
+      %v = tt.load %ptr : !tt.ptr<i32>
+      tt.store %ptr, %v : !tt.ptr<i32>
+      scf.yield
+    } {triton.warp_pipeline.stage = "stage0"}
+    ttg.async_wait {num = 0 : i32}
+    // CHECK: rocdl.sched.barrier none
+    // CHECK-NEXT: ttg.async_wait
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: rocdl.sched.barrier none
+    // SYNC: rocdl.sched.barrier none
+    // SYNC-NEXT: ttg.async_wait
+    // SYNC-NEXT: ttg.barrier local
+    // SYNC-NEXT: rocdl.sched.barrier none
+    // SYNC: tt.load
+    // SYNC-NOT: ttg.barrier local
+    // SYNC: arith.addi
+    scf.execute_region no_inline {
+      %v = tt.load %ptr : !tt.ptr<i32>
+      %sum = arith.addi %v, %v : i32
+      tt.store %ptr, %sum : !tt.ptr<i32>
+      scf.yield
+    } {triton.warp_pipeline.stage = "stage1"}
+    tt.return
+  }
 }

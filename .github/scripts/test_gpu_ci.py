@@ -1,14 +1,17 @@
 """GPU CI orchestration tests; no GPU, AWS account, or compiler build needed."""
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 
 from botocore.exceptions import ClientError
 import pytest
 import yaml
 
-from gpu_test_selection import PATH_FILTERS, bump_ref, changed_paths, passed_push_run, select_platforms
+from gpu_test_selection import (PATH_FILTERS, PAUSED_PLATFORMS, bump_ref, changed_paths, passed_push_run,
+                                select_platforms)
 from wheel_cache import BUCKET, LEASE_SECONDS, RETENTION_SECONDS, WheelCache, supplied_wheel
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -558,6 +561,25 @@ def test_cache_identity_uses_workflow_tooling_for_old_source_refs(tmp_path, monk
     assert wheel_cache.build_identity()["recipe"] != before["recipe"]
 
 
+@pytest.mark.parametrize(("repository", "sha", "valid"), [
+    ("facebookexperimental/triton", "a" * 40, True),
+    ("", "a" * 40, False),
+    ("facebookexperimental/triton", "", False),
+    ("facebookexperimental/triton", "main", False),
+])
+def test_build_requires_pinned_tooling_revision(monkeypatch, repository, sha, valid):
+    workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
+    guard, checkout = workflow["jobs"]["build"]["steps"][:2]
+    assert guard["env"]["TOOLING_REPOSITORY"] == checkout["with"]["repository"]
+    assert guard["env"]["TOOLING_SHA"] == checkout["with"]["ref"]
+    monkeypatch.setenv("TOOLING_REPOSITORY", repository)
+    monkeypatch.setenv("TOOLING_SHA", sha)
+    result = subprocess.run(["bash", "-e", "-c", guard["run"]], text=True, capture_output=True)
+    assert (result.returncode == 0) == valid
+    if not valid:
+        assert "Build tooling requires job.workflow_repository and a full job.workflow_sha" in result.stdout
+
+
 def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
     steps = {step["name"]: step for step in workflow["jobs"]["build"]["steps"]}
@@ -585,6 +607,16 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
         "commit", "-qm", "fixture")
     sha = git(source, "rev-parse", "HEAD")
+    recipe_files = {
+        name: "# callee recipe\n"
+        for name in (".github/scripts/wheel_cache.py", ".github/workflows/build.yml")
+    }
+    for name, content in recipe_files.items():
+        (source / name).write_text(content)
+    git(source, "add", ".github")
+    git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "callee recipe")
+    recipe_sha = git(source, "rev-parse", "HEAD")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     runner_temp = tmp_path / "runner-temp"
@@ -599,17 +631,21 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
         if not (directory / ".git").exists():
             git(directory, "init", "-q")
             git(directory, "remote", "add", "origin", str(source))
-        git(directory, "fetch", "--depth=1", "origin", sha)
         if "sparse-checkout" in settings:
+            assert settings["repository"] == "${{ job.workflow_repository }}"
+            assert settings["ref"] == "${{ job.workflow_sha }}"
+            git(directory, "fetch", "--depth=1", "origin", recipe_sha)
             assert settings["sparse-checkout-cone-mode"] == "false"
             git(directory, "config", "core.sparseCheckout", "true")
             (directory / ".git/info/sparse-checkout").write_text(settings["sparse-checkout"])
+            git(directory, "checkout", "--force", recipe_sha)
         else:
+            git(directory, "fetch", "--depth=1", "origin", sha)
             # actions/checkout@v6 disables sparse checkout, then unsets this
             # extension. Reusing a non-cone checkout reactivates its old config.
             git(directory, "sparse-checkout", "disable")
             git(directory, "config", "--local", "--unset-all", "extensions.worktreeConfig")
-        git(directory, "checkout", "--force", sha)
+            git(directory, "checkout", "--force", sha)
 
     checkout(steps["Checkout build tooling"])
     subprocess.run(["bash", "-e", "-c", steps["Preserve build tooling outside the source checkout"]["run"]],
@@ -617,8 +653,9 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     checkout(steps["Checkout"])
     for name, content in files.items():
         assert (workspace / name).read_text() == content
-    assert (runner_temp / "wheel-ci/scripts/wheel_cache.py").read_text() == files[".github/scripts/wheel_cache.py"]
-    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == files[".github/workflows/build.yml"]
+    assert (runner_temp /
+            "wheel-ci/scripts/wheel_cache.py").read_text() == recipe_files[".github/scripts/wheel_cache.py"]
+    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == recipe_files[".github/workflows/build.yml"]
 
 
 def test_final_check_covers_every_job():
@@ -646,7 +683,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
 
     parent = workflow("gpu-tests")
-    assert sum(job.get("uses") == "./.github/workflows/build.yml" for job in parent["jobs"].values()) == 1
+    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/build.yml"
     for platform in FILTERS:
         caller = parent["jobs"][platform]
         assert caller["needs"] == ["select", "build"]
@@ -770,7 +807,7 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
 
     full, trace, followup = (workflow(name) for name in ('gpu-tests', 'tlx-codegen-trace', '_fast-followup'))
     assert set(full['on']) == {'pull_request', 'push', 'schedule', 'workflow_dispatch'}
-    assert full['on']['push']['branches'] == ['main']
+    assert full['on']['push']['branches'] == ['main', 'release/[0-9]+.[0-9]+.x']
     assert trace['on']['workflow_run'] == {'workflows': [full['name']], 'types': ['completed']}
     # The run the trace follows must publish the manifest the trace looks for, without adding a PR check.
     manifest = [
@@ -805,6 +842,32 @@ def test_platform_skip_variable_stops_only_named_platforms(skip):
         assert workflow_condition(full['jobs'][platform]['if'], context) == (platform not in named)
         unselected = context | {f'needs.select.outputs.{platform}': 'false'}
         assert not workflow_condition(full['jobs'][platform]['if'], unselected)
+
+
+def test_paused_platforms_stop_runs_without_repository_variables(tmp_path):
+    # Fork PR runs get no repository variables, so only PAUSED_PLATFORMS keeps them off a paused platform.
+    event, output, summary = (tmp_path / name for name in ("event", "output", "summary"))
+    event.write_text(json.dumps({"inputs": {"platforms": ""}}))
+    env = {key: value for key, value in os.environ.items() if key != "GPU_CI_SKIP_PLATFORMS"}
+    env |= {
+        "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_REPOSITORY": "facebookexperimental/triton"
+    }
+    subprocess.run([sys.executable, str(ROOT / ".github/scripts/gpu_test_selection.py")], cwd=ROOT, env=env, check=True,
+                   capture_output=True, text=True)
+    selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    for platform in ("h100", "b200", "mi350"):
+        assert selected[platform] == ("false" if platform in PAUSED_PLATFORMS else "true")
+    assert ("PAUSED_PLATFORMS in gpu_test_selection.py skips" in summary.read_text()) == bool(PAUSED_PLATFORMS)
+    assert "GPU_CI_SKIP_PLATFORMS skips" not in summary.read_text()
+
+
+@pytest.mark.parametrize('skip', ['', 'b200', 'b200,mi350'])
+def test_nightly_tritonbench_skips_platforms_named_by_the_variable(skip):
+    workflow = yaml.load((ROOT / '.github/workflows/tritonbench.yml').read_text(), Loader=yaml.BaseLoader)
+    for platform in ('h100', 'b200', 'mi350'):
+        condition = workflow['jobs']['test']['if'].replace('inputs.platform', repr(platform))
+        assert workflow_condition(condition, {'vars.GPU_CI_SKIP_PLATFORMS': skip}) == (platform not in skip)
 
 
 def test_fast_runs_only_on_manual_dispatch():
@@ -1166,9 +1229,6 @@ def test_manual_platform_allowlist_rejects_invalid_names(requested):
 @pytest.mark.parametrize("script", ["fast_tests.py", "gpu_test_selection.py"])
 @pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu"])
 def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, requested):
-    import os
-    import sys
-
     outputs = []
     for index, platforms in enumerate(("", requested)):
         event, output, summary = (tmp_path / f"{name}-{index}" for name in ("event", "output", "summary"))

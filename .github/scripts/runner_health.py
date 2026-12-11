@@ -122,7 +122,8 @@ def main():
                 f"Cancelled {len(run_ids)} run(s) that waited over {QUEUE_TIMEOUT_MIN} minutes for `{pool}` with "
                 f"nothing else left to run:\n{links}\n\nTo test the other platforms meanwhile, set the repository "
                 "variable `GPU_CI_SKIP_PLATFORMS` to the platform (e.g. `b200`), then use \"Re-run all jobs\"; "
-                "\"Re-run failed jobs\" keeps the old selection."
+                "\"Re-run failed jobs\" keeps the old selection. Fork PRs do not see the variable: to stop the "
+                "platform for them too, add it to `PAUSED_PLATFORMS` in `.github/scripts/gpu_test_selection.py`."
             })
     for pool, number in open_pools.items():
         if pool in running:

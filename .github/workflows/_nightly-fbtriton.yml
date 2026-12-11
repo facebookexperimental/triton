@@ -1,0 +1,151 @@
+name: Repack a branch nightly
+
+on:
+  workflow_call:
+    inputs:
+      branch:
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      signal_repo:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-fbtriton-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      status: ${{ steps.pick.outputs.status }}
+      version: ${{ steps.pick.outputs.version }}
+      boundary: ${{ steps.pick.outputs.boundary }}
+      wheel: ${{ steps.lookup.outputs.wheel }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.branch }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+      - name: Pick commit
+        id: pick
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_BRANCH: ${{ inputs.branch }}
+          NIGHTLY_TAG: ${{ inputs.tag }}
+          TRITON_SIGNAL_REPO: ${{ inputs.signal_repo }}
+        run: python3 ../.github/scripts/nightly_run.py
+      - uses: actions/setup-python@v6
+        if: steps.pick.outputs.status == 'ship'
+        with:
+          python-version: '3.12'
+      - name: Find the wheel from passing GPU CI
+        id: lookup
+        if: steps.pick.outputs.status == 'ship'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_BRANCH: ${{ inputs.branch }}
+          SELECTED_SHA: ${{ steps.pick.outputs.sha }}
+        run: python3 .github/scripts/nightly_ci_wheel.py
+
+  publish:
+    needs: select
+    if: needs.select.outputs.wheel != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install 'wheel==0.45.1'
+      - name: Publish wheel and latest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TAG: ${{ inputs.tag }}
+          BOUNDARY: ${{ needs.select.outputs.boundary }}
+          SELECTED_SHA: ${{ needs.select.outputs.sha }}
+          NIGHTLY_VERSION: ${{ needs.select.outputs.version }}
+          WHEEL_URL: ${{ fromJSON(needs.select.outputs.wheel).url }}
+          WHEEL_FILENAME: ${{ fromJSON(needs.select.outputs.wheel).filename }}
+          WHEEL_SHA256: ${{ fromJSON(needs.select.outputs.wheel).sha256 }}
+        run: |
+          published=$(python3 .github/scripts/nightly_run.py --print-boundary)
+          if [[ "$published" != "$BOUNDARY" ]]; then
+            echo "$NIGHTLY_TAG advanced after selection; skipping this publish"
+            exit 0
+          fi
+          bash .github/scripts/download_nightly_wheel.sh
+          wheel=$(python3 .github/scripts/repack_nightly_wheel.py "dist/$WHEEL_FILENAME" nightly "$NIGHTLY_VERSION" "$SELECTED_SHA")
+          gh release view "$NIGHTLY_TAG" || gh release create "$NIGHTLY_TAG" --target "$SELECTED_SHA" --latest=false \
+            --title "fbtriton $NIGHTLY_TAG" --notes "Rolling nightly wheels."
+          gh release upload "$NIGHTLY_TAG" "$wheel" --clobber
+          printf '{"commit":"%s","version":"%s"}\n' "$SELECTED_SHA" "$NIGHTLY_VERSION" > latest.json
+          gh release upload "$NIGHTLY_TAG" latest.json --clobber
+      - name: Prune old main nightlies
+        if: inputs.tag == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/nightly_prune.py 30
+
+  report-nogreen:
+    needs: select
+    if: inputs.tag == 'nightly' && needs.select.outputs.status == 'nogreen'
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    uses: ./.github/workflows/report-nightly-failure.yml
+    with:
+      issue_title: 'Nightly fbtriton: no green commit in the last 100 commits'
+      normalized_failure_id: nightly-fbtriton-nogreen
+      workflow_name: Nightly fbtriton
+      job_name: select
+      run_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      event_name: schedule
+      run_attempt: ${{ github.run_attempt }}
+      summary: No commit in the walked window had all four required checks green as of the cut.
+
+  report-publish-failure:
+    needs: [select, publish]
+    if: >-
+      always() && inputs.tag == 'nightly' && needs.select.outputs.status == 'ship' &&
+      needs.publish.result == 'failure'
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    uses: ./.github/workflows/report-nightly-failure.yml
+    with:
+      issue_title: 'Nightly fbtriton: wheel repack/publish failed for ${{ needs.select.outputs.sha }}'
+      normalized_failure_id: nightly-fbtriton-build-failure
+      workflow_name: Nightly fbtriton
+      job_name: build
+      run_url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      ref: refs/heads/main
+      sha: ${{ needs.select.outputs.sha }}
+      event_name: schedule
+      run_attempt: ${{ github.run_attempt }}
+      summary: See the run log for the build or publish error.

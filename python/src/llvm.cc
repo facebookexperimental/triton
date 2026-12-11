@@ -2,11 +2,9 @@
 #include "mlir/IR/BuiltinOps.h" // mlir::ModuleOp
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
-#include "third_party/amd/lib/Target/MIRDAG/DAGBuilder.h"
 #include "triton/Tools/LLVMOptions.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "triton/Version.h"
-#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
@@ -16,6 +14,7 @@
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/LLVMContext.h"
@@ -272,86 +271,61 @@ void lowerNVPTXFAbs(llvm::Module &module) {
   }
 }
 
-std::string
-translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
-                     const std::string &proc, const std::string &features,
-                     const std::vector<std::string> &flags,
-                     bool enable_fp_fusion, const std::string &dumpFileId) {
-  using namespace mlir;
+void lowerNVPTXFCopySign(llvm::Module &module) {
+  if (!module.getTargetTriple().isNVPTX())
+    return;
 
-  // Check if we should dump MIR
-  std::string dumpMirBase = triton::tools::getStrEnv("TRITON_DUMP_MIR");
-  bool dumpMir = !dumpMirBase.empty();
-  if (!dumpMir) {
-    return "";
+  SmallVector<IntrinsicInst *> calls;
+  for (Function &function : module) {
+    Type *scalarType = function.getReturnType()->getScalarType();
+    if (function.getIntrinsicID() != Intrinsic::copysign ||
+        !(scalarType->isHalfTy() || scalarType->isBFloatTy()))
+      continue;
+    for (User *user : function.users())
+      if (auto *call = dyn_cast<IntrinsicInst>(user))
+        if (!call->hasNoNaNs())
+          calls.push_back(call);
   }
 
-  llvm::StripDebugInfo(module);
-
-  LLVMOptionSettings options;
-  options.enable(flags);
-  options.enableFlagsFromDisableLLVMOptEnv();
-  options.enablePrintAfterAllIfRequested();
-  // Stop right after the scheduling-DAG pass, which substitutes itself for the
-  // machine scheduler (see armLivePipelineDAGEmission). This truncates the
-  // pipeline at exactly the same point -stop-before=machine-scheduler did, so
-  // the MIR dumped below is unchanged.
-  options.set("stop-after", llvm::mir_dag::livePipelineDAGPassName());
-  ScopedLLVMOptions optionScope(options.settings);
-
-  // inline everything
-  for (llvm::Function &f : module.functions())
-    if (!f.hasFnAttribute(llvm::Attribute::NoInline))
-      f.addFnAttr(llvm::Attribute::AlwaysInline);
-  // verify and store llvm
-  llvm::legacy::PassManager pm;
-  pm.add(llvm::createAlwaysInlinerLegacyPass());
-  pm.add(llvm::createVerifierPass());
-
-  pm.run(module);
-
-  // create machine
-  module.setTargetTriple(Triple(triple));
-  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
-  // set data layout
-  module.setDataLayout(machine->createDataLayout());
-
-  // Emit machine code (MIR text, since the pipeline stops before regalloc) and,
-  // in the same run, the scheduling DAG built on the live MachineFunction. The
-  // DAG pass takes the machine scheduler's slot, so it sees exactly the MF
-  // whose MIR is printed here -- (bb, position) maps 1:1 onto the dumped body
-  // lines, and `bb` is the number the MIR printer puts in the `bb.N` labels.
-  std::string result;
-  std::string dagText;
-  {
-    llvm::mir_dag::armLivePipelineDAGEmission(&dagText);
-    llvm::scope_exit disarm(
-        [] { llvm::mir_dag::disarmLivePipelineDAGEmission(); });
-    llvm::raw_string_ostream stream(result);
-    llvm::buffer_ostream pstream(stream);
-    llvm::legacy::PassManager pass;
-    machine->addPassesToEmitFile(pass, pstream, nullptr,
-                                 llvm::CodeGenFileType::AssemblyFile);
-    pass.run(module);
-  }
-
-  std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
-  {
-    std::error_code EC;
-    llvm::raw_fd_ostream outFile(dumpFilename, EC, llvm::sys::fs::OF_None);
-    if (EC) {
-      llvm::errs() << "Error opening file " << dumpFilename << ": "
-                   << EC.message() << "\n";
+  // NVPTX can implement 16-bit copysign with neg.f16/neg.bf16, which
+  // canonicalize NaNs. FPSan stores integer payloads in floating-point values,
+  // so preserve every magnitude bit. Inline assembly prevents SelectionDAG
+  // from recognizing the integer sign-bit operations as copysign again.
+  Type *bitsType = Type::getInt16Ty(module.getContext());
+  auto *asmType = FunctionType::get(bitsType, {bitsType, bitsType}, false);
+  // Mag ^ ((Mag ^ Sign) & SignMask) has only three inputs, allowing ptxas
+  // to fuse it into one LOP3 instruction.
+  auto *mergeSign = InlineAsm::get(asmType,
+                                   "{ .reg .b16 diff; "
+                                   "xor.b16 diff, $1, $2; "
+                                   "and.b16 diff, diff, 0x8000; "
+                                   "xor.b16 $0, $1, diff; }",
+                                   "=h,h,h", false);
+  for (IntrinsicInst *call : calls) {
+    IRBuilder<> builder(call);
+    auto lowerScalar = [&](Value *magnitude, Value *sign) {
+      Value *bits = builder.CreateCall(
+          mergeSign, {builder.CreateBitCast(magnitude, bitsType),
+                      builder.CreateBitCast(sign, bitsType)});
+      return builder.CreateBitCast(bits, magnitude->getType());
+    };
+    Value *magnitude = call->getArgOperand(0);
+    Value *sign = call->getArgOperand(1);
+    Value *result;
+    if (auto *vectorType = dyn_cast<FixedVectorType>(call->getType())) {
+      result = PoisonValue::get(vectorType);
+      for (unsigned i = 0; i < vectorType->getNumElements(); ++i)
+        result = builder.CreateInsertElement(
+            result,
+            lowerScalar(builder.CreateExtractElement(magnitude, i),
+                        builder.CreateExtractElement(sign, i)),
+            i);
     } else {
-      outFile << result;
-      outFile << "---";
-      outFile << "\n========== SCHEDULING DAG ==========\n";
-      outFile << dagText;
+      result = lowerScalar(magnitude, sign);
     }
-    llvm::errs() << "MIR dumped to: " << dumpFilename << "\n";
+    call->replaceAllUsesWith(result);
+    call->eraseFromParent();
   }
-
-  return result;
 }
 
 std::string
@@ -420,8 +394,10 @@ translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
     cleanup.add(llvm::createEarlyCSEPass());
     cleanup.run(module);
   }
-  if (enableFpSan)
+  if (enableFpSan) {
     lowerNVPTXFAbs(module);
+    lowerNVPTXFCopySign(module);
+  }
   // emit machine code
   std::string result;
   {
@@ -742,7 +718,8 @@ void init_triton_llvm(py::module_ &m) {
         pb.registerCGSCCAnalyses(cgam);
         // Register before PassBuilder installs its default TargetIRAnalysis:
         // the first registration wins. Keep the target-machine pipeline and
-        // non-NVIDIA backends unchanged.
+        // non-NVIDIA backends unchanged. The switch preserves the generic TTI
+        // baseline for differential testing of future overrides.
         // NVIDIA normally leaves the module triple unset during optimization.
         if (enable_nvptx_tti && !targetMachine &&
             (mod->getTargetTriple().str().empty() ||

@@ -1,6 +1,5 @@
-// RUN: triton-opt %s -split-input-file --tritongpu-allocate-warp-groups | FileCheck %s
-// RUN: triton-opt %s -split-input-file --tritongpu-allocate-warp-groups="instrumented=1" | FileCheck %s --check-prefix=INSTRUMENTED
 // RUN: triton-opt %s -split-input-file --tritongpu-allocate-warp-groups -verify-diagnostics | FileCheck %s
+// RUN: triton-opt %s -split-input-file --tritongpu-allocate-warp-groups="instrumented=1" -verify-diagnostics | FileCheck %s --check-prefix=INSTRUMENTED
 
 // CHECK: module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 4 : i32}
 module attributes {"ttg.num-warps" = 4 : i32} {
@@ -388,21 +387,34 @@ tt.func @computed_maxnreg_two_ws_ops() {
 
 // Requests averaging above the whole register file per thread cannot be
 // met (200 registers on each of 384 threads exceeds the 168/thread file
-// limit), so allocation bails instead of writing an unsatisfiable launch
-// maxnreg.
-// CHECK: module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 12 : i32}
+// limit), so the compiler rejects the configuration.
 module attributes {"ttg.num-warps" = 4 : i32} {
 
-// CHECK-LABEL: tt.func @oversubscribed_explicit_bails
-tt.func @oversubscribed_explicit_bails() {
-  // CHECK: ttg.warp_specialize()
-  // CHECK-NOT: actualRegisters
-  // CHECK: tt.return
+tt.func @oversubscribed_explicit_requests() {
+  // expected-error @below {{explicit requests need 76800 registers, exceeding the launch budget of 64512 (168 registers per thread)}}
   ttg.warp_specialize() attributes {defaultRequestedRegisters = 200 : i32, requestedRegisters = array<i32: 200>}
   default {
     ttg.warp_yield
   }
   partition0() num_warps(8) {
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.maxnreg = 64 : i32} {
+
+tt.func @insufficient_registers_for_unspecified_partition() {
+  // expected-error @below {{the launch budget of 64 registers per thread leaves 16 registers per thread for unspecified partitions}}
+  ttg.warp_specialize() attributes {requestedRegisters = array<i32: 112>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
     ttg.warp_return
   } : () -> ()
   tt.return

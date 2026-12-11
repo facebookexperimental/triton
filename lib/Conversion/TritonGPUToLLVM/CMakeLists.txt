@@ -16,6 +16,7 @@ add_triton_library(TritonGPUToLLVM
     HistogramOpToLLVM.cpp
     MakeRangeOpToLLVM.cpp
     MemoryOpToLLVM.cpp
+    MemoryOpToLLVMMixedRadix.cpp
     PrintOpToLLVM.cpp
     ReduceOpToLLVM.cpp
     ScanOpToLLVM.cpp

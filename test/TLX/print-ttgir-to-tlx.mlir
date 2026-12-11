@@ -1116,14 +1116,16 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
 module {
   // CHECK-LABEL: def clc_while(
   // CHECK: tlx.async_descriptor_store_wait(1)
+  // Triton has no `break`, so the condition is evaluated ahead of the loop and
+  // again at the end of each iteration.
   // CHECK: arg2 = arg0
-  // CHECK: while True:
-  // CHECK-NEXT:   var_{{[0-9_]+}} = arg2 < arg1
-  // CHECK-NEXT:   if not var_{{[0-9_]+}}:
-  // CHECK-NEXT:     var_{{[0-9_]+}} = arg2
-  // CHECK-NEXT:     break
-  // CHECK-NEXT:   var_{{[0-9_]+}} = arg2 + arg1
-  // CHECK-NEXT:   arg2 = var_{{[0-9_]+}}
+  // CHECK-NEXT: [[C:var_[0-9_]+]] = arg2 < arg1
+  // CHECK-NEXT: while [[C]]:
+  // CHECK-NEXT:   [[N:var_[0-9_]+]] = arg2 + arg1
+  // CHECK-NEXT:   arg2 = [[N]]
+  // CHECK-NEXT:   [[C]] = arg2 < arg1
+  // CHECK-NEXT: var_{{[0-9_]+}} = arg2
+  // CHECK-NOT: break
   tt.func public @clc_while(%start: i32, %limit: i32) -> i32 {
     %token = ub.poison : !ttg.async.token
     ttng.async_tma_store_token_wait %token {planned_pending_count = 1 : i32} : !ttg.async.token
@@ -1381,6 +1383,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+  // Integer widening is otherwise left implicit, but a bool stays a bool in
+  // Python: seeding a loop-carried i32 with it fails the loop's type check
+  // (the flattened persistent matmul's K-tile counter starts as `k_tiles != 1`).
+  // CHECK-LABEL: def widened_bool(
+  // CHECK: [[B:[a-zA-Z_0-9]+]] = {{.*}} != 0
+  // CHECK: [[B]].to(tl.int32) * 64
+  // CHECK: tl.cast(True, tl.int32) + 1
+  tt.func public @widened_bool(%n: i32) attributes {noinline = false} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c64 = arith.constant 64 : i32
+    %true = arith.constant true
+    %b = arith.cmpi ne, %n, %c0 : i32
+    %w = arith.extui %b : i1 to i32
+    %m = arith.muli %w, %c64 : i32
+    %t = arith.extui %true : i1 to i32
+    %a = arith.addi %t, %c1 : i32
+    tt.return
+  }
+
   // A float type TLX cannot name still falls back to erasing the cast, rather
   // than emitting a dtype that will not compile.
   // CHECK-LABEL: def cast_to_unnameable_dtype(
@@ -1565,6 +1587,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// A GPU-scope barrier keeps its scope on every target. tl.debug_barrier fences
+// every address space, so it covers any subset the barrier selects.
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: def gpu_barrier_on_amd(
+  // CHECK-NOT: tlx.workgroup_barrier()
+  // CHECK: tl.debug_barrier(scope="gpu")
+  tt.func public @gpu_barrier_on_amd(%x: tensor<256xf32, #blocked>) attributes {noinline = false} {
+    ttg.barrier gpu all
+    %m = arith.mulf %x, %x : tensor<256xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: def gpu_barrier_off_amd(
+  // CHECK: tl.debug_barrier(scope="gpu")
+  tt.func public @gpu_barrier_off_amd(%x: tensor<256xf32, #blocked>) attributes {noinline = false} {
+    ttg.barrier gpu global_read|global_write
+    %m = arith.mulf %x, %x : tensor<256xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
 // Elementwise ops that already have an exact TLX spelling. The NaN-quieting
 // arith.maximumf/minimumf were missing alongside their maxnumf/minnumf peers.
 
@@ -1659,14 +1711,47 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // generic path drops; each case has its own tl.atomic_* builtin.
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // An all-true mask is left implicit: `mask=True` is a Python bool, which
+  // tl.atomic_* rejects on a scalar pointer.
   // CHECK-LABEL: def atomic_rmw_kinds(
-  // CHECK-DAG: tl.atomic_add(arg0, {{.*}}, mask=True)
-  // CHECK-DAG: tl.atomic_max(arg0, {{.*}}, mask=True)
+  // CHECK-NOT: mask=
+  // CHECK-DAG: tl.atomic_add(arg0, {{[^,]*}})
+  // CHECK-DAG: tl.atomic_max(arg0, {{[^,]*}})
   tt.func public @atomic_rmw_kinds(%p: !tt.ptr<f32>) attributes {noinline = false} {
     %v = arith.constant 1.000000e+00 : f32
     %t = arith.constant true
     %a = tt.atomic_rmw fadd, acq_rel, gpu, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
     %b = tt.atomic_rmw max, acq_rel, gpu, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // A mask that is not a constant true is still passed through.
+  // CHECK-LABEL: def atomic_rmw_real_mask(
+  // CHECK: tl.atomic_add(arg0, {{.*}}, mask=arg1)
+  tt.func public @atomic_rmw_real_mask(%p: !tt.ptr<f32>, %m: i1) attributes {noinline = false} {
+    %v = arith.constant 1.000000e+00 : f32
+    %a = tt.atomic_rmw fadd, acq_rel, gpu, %p, %v, %m : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // tl.atomic_* default to acq_rel/gpu, so only other orderings are spelled.
+  // CHECK-LABEL: def atomic_rmw_ordering(
+  // CHECK: tl.atomic_add(arg0, {{.*}}, sem="relaxed", scope="cta")
+  tt.func public @atomic_rmw_ordering(%p: !tt.ptr<f32>) attributes {noinline = false} {
+    %v = arith.constant 1.000000e+00 : f32
+    %t = arith.constant true
+    %a = tt.atomic_rmw fadd, relaxed, cta, %p, %v, %t : (!tt.ptr<f32>, f32, i1) -> f32
+    tt.return
+  }
+
+  // CHECK-LABEL: def atomic_cas(
+  // CHECK: {{[a-z0-9_]+}} = tl.atomic_cas(arg0, 0, 1)
+  // CHECK: {{[a-z0-9_]+}} = tl.atomic_cas(arg0, 0, 1, sem="acquire", scope="sys")
+  tt.func public @atomic_cas(%p: !tt.ptr<i32>) attributes {noinline = false} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = tt.atomic_cas acq_rel, gpu, %p, %c0, %c1 : (!tt.ptr<i32>, i32, i32) -> i32
+    %b = tt.atomic_cas acquire, sys, %p, %c0, %c1 : (!tt.ptr<i32>, i32, i32) -> i32
     tt.return
   }
 

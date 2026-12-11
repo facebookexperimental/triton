@@ -57,10 +57,11 @@ LogicalResult doBufferAllocation(triton::FuncOp funcOp);
 // layout, or a descriptor gather, so it would be staged through registers in
 // the MMA's own partition.
 bool hasRegisterStagedMMAOperand(triton::FuncOp funcOp);
+Value findTensorChannelWithMixedConsumerTasks(triton::FuncOp funcOp);
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp);
 void doHoistLoopInvariantTMEMStore(triton::FuncOp funcOp);
 void removeRedundantTmemZeroStores(triton::FuncOp funcOp);
-void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers);
+LogicalResult doCodePartition(triton::FuncOp funcOp, unsigned numBuffers);
 void doTokenLowering(triton::FuncOp funcOp, unsigned numConsumerGroups);
 void doPingPongPrep(triton::FuncOp funcOp, unsigned numWarpGroups,
                     int capability, int defaultNumStages);
