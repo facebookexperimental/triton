@@ -62,6 +62,10 @@ constexpr static char AttrClusterDimZ[] = "ttg.cluster-dim-z";
 // diverge behavior in the warp specialization lowering to LLVM.
 constexpr static char AttrSingleWarpSpecializeName[] =
     "ttg.single-warp-specialize";
+// Set on a single-WS module that frees TMEM after the warp_specialize: the
+// lowering then keeps the all-warp join at the end of the region.
+constexpr static char AttrSingleWarpSpecializeJoinName[] =
+    "ttg.single-warp-specialize-join";
 
 // Find the contextual number of warps on which this operation is executed.
 int lookupNumWarps(Operation *op);

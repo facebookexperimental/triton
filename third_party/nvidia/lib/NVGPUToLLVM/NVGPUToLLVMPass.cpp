@@ -596,11 +596,23 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
     auto loc = ret.getLoc();
     auto voidTy = void_ty(ctx);
     bool hasWarpSpecialize = hasWarpSpecializeOp(func);
-    if (tlxPairedMMA) {
-      // TLX paired MMA: do a cluster sync before tmem de-alloc. This works
-      // even in WS mode because the WS lowering inserts matching cluster
-      // arrives for the non-default warps right before their warp_return
-      // (gated by the cluster_sync_kernel_cleanup mod attr set below).
+    // Single-WS lowering has no join at the end of the warp_specialize, so
+    // without this the default warps can free 2-CTA TMEM while the other warps
+    // of either CTA still read it.
+    auto mod = func->getParentOfType<ModuleOp>();
+    bool singleWS = ttg::hasSingleWarpSpecialize(mod);
+    bool singleWSTwoCTAs = twoCTAs && singleWS;
+    // 1-CTA autoWS: keep the end-of-region join so every warp is done with
+    // TMEM before it is freed. Manual TLX warp specialization is left as is.
+    auto manualWS = mod->getAttrOfType<BoolAttr>(tlx::AttrHasWarpSpecOpsName);
+    if (singleWS && !twoCTAs && !(manualWS && manualWS.getValue()))
+      mod->setAttr(ttg::AttrSingleWarpSpecializeJoinName, UnitAttr::get(ctx));
+    if (tlxPairedMMA || singleWSTwoCTAs) {
+      // TLX paired MMA or 2-CTA single-WS: do a cluster sync before tmem
+      // de-alloc. This works even in WS mode because the WS lowering inserts
+      // matching cluster arrives for the non-default warps right before their
+      // warp_return (gated by the cluster_sync_kernel_cleanup mod attr set
+      // below).
       if (!tlx::hasUserPostWsSync(func)) {
         // if user declares they'll handle the post WS sync, compiler skips it.
         // Otherwise, compiler inserts a cluster sync here
@@ -613,7 +625,7 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
       NVVM::ClusterArriveOp::create(b, loc, UnitAttr::get(ctx));
       NVVM::ClusterWaitOp::create(b, loc, UnitAttr::get(ctx));
     } else {
-      // Non-TLX 2-CTA AutoWS: this code runs only in the default warp group's
+      // Multi-region 2-CTA WS: this code runs only in the default warp group's
       // exit path. Workers are in the switch loop and cannot participate in a
       // cluster-wide barrier, so use a CTA-level barrier instead.
       // Warp-specialized groups may reach different copies of this barrier,

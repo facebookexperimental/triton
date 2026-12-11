@@ -421,6 +421,7 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, Block *switchLoop,
     callbacks.createAllBarrier(b, switchLoopBarrierIdx);
 
     bool hasClusterSyncKernelCleanup = tlx::hasClusterSyncKernelCleanup(ws);
+    bool joinAtEnd = mod->hasAttr(AttrSingleWarpSpecializeJoinName);
 
     // Rewrite all warp returns.
     partition->walk([&](WarpReturnOp op) {
@@ -431,6 +432,8 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, Block *switchLoop,
         callbacks.reallocRegisters(b, ws,
                                    RegisterReallocPhase::WorkerPartitionEnd,
                                    partition->getRegionNumber());
+      } else if (joinAtEnd) {
+        callbacks.createAllBarrier(b, switchLoopBarrierIdx);
       }
       if (hasClusterSyncKernelCleanup) {
         // If there was a cluster sync point before tmem de-alloc, it would
@@ -649,6 +652,8 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
         callbacks.createAllBarrier(b, switchLoopBarrierIdx);
         callbacks.reallocRegisters(
             b, ws, RegisterReallocPhase::DefaultPartitionEnd, 0);
+      } else if (mod->hasAttr(AttrSingleWarpSpecializeJoinName)) {
+        callbacks.createAllBarrier(b, switchLoopBarrierIdx);
       }
       b.replaceOpWithNewOp<LLVM::BrOp>(op, op.getOperands(), after);
     });
