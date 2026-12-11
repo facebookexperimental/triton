@@ -1,107 +1,123 @@
 #!/usr/bin/env python3
-"""Nightly selection entrypoint.
-
-Reads the boundary (last-shipped commit) from the rolling 'nightly' Release's
-latest.json, enumerates new commits since then, walks them newest->oldest with
-nightly_select, and emits GitHub Actions outputs: status (ship|noop|nogreen),
-sha, version.
-"""
+"""Choose the newest tested commit after a branch's published nightly."""
 import datetime
 import json
 import os
 import re
 import subprocess
 import sys
+from functools import lru_cache
+from urllib.parse import urlencode
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from nightly_select import canonical_check_name, select  # noqa: E402
+from nightly_select import canonical_check_name, select
 
-REQUIRED = ["LIT Tests", "h100-tlx-test", "mi350-tlx-test", "b200-tlx-test"]
-# Publish target (releases + latest.json): the repo running this workflow.
+CHECKS = {
+    "compiler.yml": ("LIT Tests", ),
+    "gpu-tests.yml": ("h100-tlx-test", "mi350-tlx-test", "b200-tlx-test"),
+}
+REQUIRED = [name for names in CHECKS.values() for name in names]
 REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
-# Where CI check-runs are read from. Defaults to REPO; override for fork testing
-# (a fork's own GPU CI is guarded off, but it shares commit SHAs with upstream).
 SIGNAL_REPO = os.environ.get("TRITON_SIGNAL_REPO") or REPO
 CAP = 100
 
 
-def sh(*args):
-    return subprocess.run(args, capture_output=True, text=True).stdout
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
 
 
-def gh_json(path):
-    out = sh("gh", "api", path)
-    return json.loads(out) if out.strip() else None
+def gh_json(path, *args, missing_ok=False):
+    run = subprocess.run(["gh", "api", path, *args], capture_output=True, text=True)
+    if run.returncode:
+        if missing_ok and "(HTTP 404)" in run.stderr:
+            return None
+        run.check_returncode()
+    return json.loads(run.stdout)
 
 
-def boundary_commit():
-    """Full SHA of the last shipped nightly, from latest.json on the rolling release."""
-    data = gh_json(f"repos/{REPO}/releases/tags/nightly")
-    if not data:
-        return None
-    for asset in data.get("assets", []):
+def boundary_commit(tag):
+    release = gh_json(f"repos/{REPO}/releases/tags/{tag}", missing_ok=True)
+    for asset in (release or {}).get("assets", []):
         if asset["name"] == "latest.json":
-            raw = sh("gh", "api", asset["url"], "-H", "Accept: application/octet-stream")
-            try:
-                return json.loads(raw).get("commit")
-            except json.JSONDecodeError:
-                return None
+            return gh_json(asset["url"], "-H", "Accept: application/octet-stream")["commit"]
     return None
 
 
-def new_commits(boundary):
-    rng = f"{boundary}..HEAD" if boundary else "HEAD"
-    out = sh("git", "rev-list", "--max-count", str(CAP), rng)
-    return [line for line in out.split() if line]
+def new_commits(boundary, head, is_release):
+    if not boundary and is_release:
+        # The first release nightly must not walk back into main's history.
+        return [head]
+    scope = f"{boundary}..{head}" if boundary else head
+    return git("rev-list", "--first-parent", "--max-count", str(CAP), scope).splitlines()
 
 
+@lru_cache(maxsize=CAP)
 def fetch(sha):
     by_check = {}
     page = 1
     while True:
-        data = gh_json(f"repos/{SIGNAL_REPO}/commits/{sha}/check-runs?per_page=100&page={page}") or {}
-        checks = data.get("check_runs", [])
+        data = gh_json(f"repos/{SIGNAL_REPO}/commits/{sha}/check-runs?per_page=100&page={page}")
+        checks = data["check_runs"]
         for cr in checks:
-            name = canonical_check_name(cr["name"])
-            by_check.setdefault(name,
+            by_check.setdefault(canonical_check_name(cr["name"]),
                                 []).append({"completed_at": cr.get("completed_at"), "conclusion": cr.get("conclusion")})
         if len(checks) < 100:
-            break
+            return by_check
         page += 1
-    return by_check
 
 
-def emit(**kv):
-    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-        for k, v in kv.items():
-            f.write(f"{k}={v}\n")
+def dispatch_missing_release_checks(branch, head, checks):
+    for workflow, names in CHECKS.items():
+        if all(
+                any(run["conclusion"] in (None, "success", "failure", "timed_out")
+                    for run in checks.get(name, []))
+                for name in names):
+            continue
+        query = urlencode({"branch": branch, "head_sha": head, "per_page": 100})
+        endpoint = f"repos/{REPO}/actions/workflows/{workflow}"
+        runs = gh_json(f"{endpoint}/runs?{query}")["workflow_runs"]
+        if any(run["event"] == "workflow_dispatch" or run["status"] != "completed" for run in runs):
+            continue
+        subprocess.run(["gh", "api", "--method", "POST", f"{endpoint}/dispatches", "-f", f"ref={branch}"], check=True)
+        print(f"Requested {workflow} for {branch} at {head}", flush=True)
 
 
-def base_version():
-    m = re.search(r'^TRITON_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"', open("setup.py").read(), re.M)
-    return m.group(1) if m else "3.10.0"
+def emit(**values):
+    with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        for key, value in values.items():
+            output.write(f"{key}={value}\n")
 
 
 def main():
+    branch = os.environ.get("NIGHTLY_BRANCH", "main")
+    tag = os.environ.get("NIGHTLY_TAG", "nightly")
+    is_release = tag != "nightly"
     now = datetime.datetime.now(datetime.timezone.utc)
     cut = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    date = now.strftime("%Y%m%d")
-    shas = new_commits(boundary_commit())
+    head = git("rev-parse", "HEAD")
+    boundary = boundary_commit(tag)
+    shas = new_commits(boundary, head, is_release)
     if not shas:
-        print("no new commits since last nightly -> noop")
+        print(f"No new commits on {branch} since its last nightly")
         emit(status="noop")
         return
+    if is_release and SIGNAL_REPO == REPO == "facebookexperimental/triton":
+        dispatch_missing_release_checks(branch, head, fetch(head))
     sha = select(shas, fetch, REQUIRED, cut, CAP)
     if not sha:
-        print(f"no all-green commit in {len(shas)} candidates -> nogreen")
+        print(f"No all-green commit in {len(shas)} candidates on {branch}")
         emit(status="nogreen")
         return
-    # The nightly version *scheme* is decided here (the caller); wheels_fb only
-    # applies the provided version string.
-    version = f"{base_version()}.dev{date}"
-    print(f"selected {sha} -> ship {version}")
-    emit(status="ship", sha=sha, version=version)
+    source = git("show", f"{sha}:setup.py")
+    match = re.search(r'^TRITON_VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"', source, re.M)
+    if not match:
+        raise ValueError(f"Cannot read the Triton version at {sha}")
+    version = f"{match[1]}.dev{now:%Y%m%d}"
+    print(f"Selected {sha} on {branch}")
+    emit(status="ship", sha=sha, version=version, boundary=boundary or "")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--print-boundary"]:
+        print(boundary_commit(os.environ["NIGHTLY_TAG"]) or "")
+    else:
+        main()

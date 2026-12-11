@@ -778,7 +778,8 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.flash_attn.sm100:flash_attn",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_FP16,
-        accepts=lambda d: d.get("HEAD_DIM") in (64, 128, 256),
+        accepts=lambda d: d.get("HEAD_DIM") in
+        (64, 128, 256) or (d.get("HEAD_DIM"), d.get("KEY_DIM"), d.get("VALUE_DIM")) == (192, 192, 128),
         requires=frozenset({"tma", "tmem"}),
         supports_backward=True,
         default_space="full",
