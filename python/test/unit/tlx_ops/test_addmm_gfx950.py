@@ -765,6 +765,11 @@ def test_addmm_matrix_bias_register_store_policy(monkeypatch, n, k, expected_sto
     [
         (torch.float16, 1024, 20480, 6144, False),
         (torch.float16, 1024, 6144, 22272, False),
+        (torch.float16, 3072, 2048, 2048, False),
+        (torch.float16, 3072, 4096, 7424, False),
+        (torch.float16, 1024, 6144, 4096, False),
+        (torch.bfloat16, 1024, 6144, 51584, True),
+        (torch.float16, 3072, 2048, 23680, True),
         (torch.float16, 3072, 8192, 2048, False),
         (torch.bfloat16, 2048, 9216, 2304, False),
         (torch.float16, 3072, 5888, 44536, True),
