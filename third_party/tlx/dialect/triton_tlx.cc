@@ -512,7 +512,7 @@ void init_triton_tlx_ir(py::module_ &m) {
            })
       .def("create_tmem_copy",
            [](TritonOpBuilder &self, Value src, Value dst) {
-             self.create<ttng::TMEMCopyOp>(src, dst);
+             self.create<ttng::TMEMCopyOp>(src, dst, Value());
            })
       .def("create_tmem_shift",
            [](TritonOpBuilder &self, Value buffer) {
@@ -1196,7 +1196,8 @@ void init_triton_tlx_ir(py::module_ &m) {
       .def(
           "create_tmem_load",
           [](TritonOpBuilder &self, Value subView, Attribute &layoutEncoding,
-             std::optional<Value> asyncToken, bool userLayout) -> mlir::Value {
+             std::optional<Value> asyncToken, bool userLayout,
+             bool noSink) -> mlir::Value {
             auto subViewType = cast<ttg::MemDescType>(subView.getType());
 
             Attribute physicalEncoding =
@@ -1212,13 +1213,17 @@ void init_triton_tlx_ir(py::module_ &m) {
                     : ttng::TMEMLoadOp::create(self.getBuilder(),
                                                self.getLastLoc(), newType,
                                                subView);
+            if (noSink)
+              loadOp->setAttr(ttng::kTMemNoSinkAttrName,
+                              UnitAttr::get(loadOp.getContext()));
             if (!userLayout)
               return loadOp;
             return createPinnedProducerLayoutBoundary(self, loadOp,
                                                       physicalEncoding);
           },
           py::arg("subView"), py::arg("layoutEncoding"),
-          py::arg("asyncToken").none(), py::arg("userLayout") = false)
+          py::arg("asyncToken").none(), py::arg("userLayout") = false,
+          py::arg("noSink") = false)
       .def("create_tmem_store",
            [](TritonOpBuilder &self, Value &dst, Value &src) -> void {
              Value pred = self.create<arith::ConstantIntOp>(1, 1);
@@ -1327,7 +1332,8 @@ void init_triton_tlx_ir(py::module_ &m) {
             auto tokenType = self.getBuilder().getType<ttg::AsyncTokenType>();
             auto hints = self.getBuilder().getDenseI32ArrayAttr(warpUsedHints);
             return self.create<amdgpu::AsyncTDMFusedCopyGlobalToLocalOp>(
-                tokenType, descs, dests, multicastMasks, hints, cacheModifier);
+                tokenType, descs, dests, multicastMasks, hints, cacheModifier,
+                amdgpu::CachePolicyGfx12Attr(), tt::MemSyncScopeAttr());
           },
           py::arg("descs"), py::arg("dests"), py::arg("warpUsedHints"),
           py::arg("cacheModifier") = tt::CacheModifier::NONE,
@@ -1882,7 +1888,8 @@ void init_triton_tlx_ir(py::module_ &m) {
             return self.create<ttag::BufferLoadOp>(
                 resultType, ptr, offsets, Value() /*stride*/,
                 buildCachePolicy(self.getBuilder(), cache),
-                mask.value_or(Value()), other.value_or(Value()), contiguity);
+                mask.value_or(Value()), other.value_or(Value()), contiguity,
+                /*soffset=*/Value(), /*scope=*/tt::MemSyncScopeAttr());
           },
           py::arg("ptr"), py::arg("offsets"), py::arg("mask").none(),
           py::arg("other").none(), py::arg("cache"), py::arg("contiguity"))
@@ -1894,7 +1901,8 @@ void init_triton_tlx_ir(py::module_ &m) {
             return self.create<ttag::BufferStoreOp>(
                 storedValue, ptr, offsets, Value() /*stride*/,
                 buildCachePolicy(self.getBuilder(), cache),
-                mask.value_or(Value()), contiguity);
+                mask.value_or(Value()), contiguity,
+                /*soffset=*/Value(), /*scope=*/tt::MemSyncScopeAttr());
           },
           py::arg("storedValue"), py::arg("ptr"), py::arg("offsets"),
           py::arg("mask").none(), py::arg("cache"), py::arg("contiguity"))
@@ -1919,7 +1927,8 @@ void init_triton_tlx_ir(py::module_ &m) {
             return self.create<ttag::BufferLoadToLocalOp>(
                 dest, ptr, offsets, mask.value_or(Value()),
                 other.value_or(Value()), Value() /*stride*/,
-                buildCachePolicy(self.getBuilder(), cache), contiguity);
+                buildCachePolicy(self.getBuilder(), cache), contiguity,
+                /*soffset=*/Value(), /*scope=*/tt::MemSyncScopeAttr());
           },
           py::arg("dest"), py::arg("ptr"), py::arg("offsets"),
           py::arg("mask").none(), py::arg("other").none(), py::arg("cache"),
@@ -1931,7 +1940,14 @@ void init_triton_tlx_ir(py::module_ &m) {
 }
 
 void init_triton_tlx_passes(py::module_ &m) {
-  ADD_PASS_WRAPPER_0("add_tlx_propagate_layout", tlx::createTlxPropagateLayout);
+  m.def(
+      "add_tlx_propagate_layout",
+      [](mlir::PassManager &pm, bool onlyHandPlacedLds) {
+        tlx::TlxPropagateLayoutOptions options;
+        options.onlyHandPlacedLds = onlyHandPlacedLds;
+        pm.addPass(tlx::createTlxPropagateLayout(options));
+      },
+      py::arg("pm"), py::arg("only_hand_placed_lds") = false);
   ADD_PASS_WRAPPER_0("add_tlx_insert_require_layout",
                      tlx::createTLXInsertRequireLayout);
   ADD_PASS_WRAPPER_0("add_tlx_rewrite_local_alias",

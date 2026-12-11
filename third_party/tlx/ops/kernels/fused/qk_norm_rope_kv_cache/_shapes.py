@@ -13,7 +13,8 @@ MAX_POSITION = 32768
 
 class QKNormRopeShape(NamedTuple):
     """``tokens`` rows of a fused QKV projection with ``q_heads`` and ``kv_heads`` heads of ``head_dim``. ``rope``:
-    RoPE on (else none); ``remap``: slots go through a second-level slot table; ``q_fp8``: q returned in FP8."""
+    RoPE on (else none); ``remap``: slots go through a second-level slot table; ``q_fp8``: q returned in FP8;
+    ``page``: cache slots per block; ``rope_bf16``: the op's ``rope_bf16``."""
     tokens: int
     q_heads: int
     kv_heads: int
@@ -21,6 +22,8 @@ class QKNormRopeShape(NamedTuple):
     rope: bool
     remap: bool
     q_fp8: bool
+    page: int = PAGE
+    rope_bf16: bool = True
 
 
 SYNTHETIC: tuple[QKNormRopeShape, ...] = (
@@ -43,16 +46,28 @@ GFX950_2 = FocusSuite(
     shapes=tuple(QKNormRopeShape(t, 16, 2, 64, r, m, False) for t in (2048, 8192, 16384) for r, m in _LAYERS))
 GFX950_ALL = FocusSuite(name="gfx950_all", op="qk_norm_rope_kv_cache", includes=("gfx950_1", "gfx950_2"))
 
-FOCUS_SUITES = (GFX950_1, GFX950_2, GFX950_ALL)
-DEFAULT_SUITES = {"gfx950": ("gfx950_all", )}
+# One rank of the same layers at 32 query and 4 KV heads of 64, writing a token-major FP8 cache of 64-slot pages with
+# slots already in each layer's pool (no remap), FP32 RoPE, and an FP8 q for FP8 attention in decode and prefill.
+_SM100_LAYERS = (True, False)
+SM100_1 = FocusSuite(
+    name="sm100_1", op="qk_norm_rope_kv_cache", shapes=tuple(
+        QKNormRopeShape(t, 32, 4, 64, r, False, True, 64, False) for t in (1, 4, 8, 16, 32, 64) for r in _SM100_LAYERS))
+SM100_2 = FocusSuite(name="sm100_2", op="qk_norm_rope_kv_cache",
+                     shapes=tuple(QKNormRopeShape(8356, 32, 4, 64, r, False, True, 64, False) for r in _SM100_LAYERS))
+SM100_ALL = FocusSuite(name="sm100_all", op="qk_norm_rope_kv_cache", includes=("sm100_1", "sm100_2"))
+
+FOCUS_SUITES = (GFX950_1, GFX950_2, GFX950_ALL, SM100_1, SM100_2, SM100_ALL)
+DEFAULT_SUITES = {"gfx950": ("gfx950_all", ), "sm100": ("sm100_all", )}
 FOCUS = FocusRegistry("qk_norm_rope_kv_cache", FOCUS_SUITES, DEFAULT_SUITES)
 CORRECTNESS_SHAPES = tuple(dict.fromkeys((*SYNTHETIC, *FOCUS.all_shapes())))
 
 
 def label(shape: QKNormRopeShape) -> str:
-    flags = ",".join(name for name, on in (("rope", shape.rope), ("remap", shape.remap), ("q_fp8", shape.q_fp8)) if on)
+    flags = ",".join(name for name, on in (("rope", shape.rope), ("remap", shape.remap), ("q_fp8", shape.q_fp8),
+                                           ("rope_fp32", shape.rope and not shape.rope_bf16)) if on)
+    page = f", 'page': {shape.page}" if shape.page != PAGE else ""
     return (f"(({shape.tokens}, {shape.q_heads}, {shape.kv_heads}, {shape.head_dim}), "
-            f"{{'flags': '{flags or 'none'}'}})")
+            f"{{'flags': '{flags or 'none'}'{page}}})")
 
 
 def cos_sin_table(head_dim: int, max_position: int = MAX_POSITION, base: float = ROPE_BASE, device="cuda"):
@@ -71,28 +86,28 @@ def inputs(shape: QKNormRopeShape, seed: int = 0, device="cuda", k_scale=1.0, v_
     import torch
 
     gen = torch.Generator(device=device).manual_seed(seed)
-    T, HQ, HK, D = shape.tokens, shape.q_heads, shape.kv_heads, shape.head_dim
+    T, HQ, HK, D, page = shape.tokens, shape.q_heads, shape.kv_heads, shape.head_dim, shape.page
     qkv = (torch.randn(T, 2 * HQ * D + 2 * HK * D, device=device, generator=gen) * 2).to(torch.bfloat16)
     q, k, v = qkv[:, :HQ * D], qkv[:, HQ * D:HQ * D + HK * D], qkv[:, HQ * D + HK * D:HQ * D + 2 * HK * D]
     # Page 0 is the padding page, as in paged pools: no token is written there.
-    pages = 2 * (T + PAGE - 1) // PAGE + 4
+    pages = 2 * (T + page - 1) // page + 4
     page_ids = torch.randperm(pages - 1, device=device, generator=gen) + 1
     if shape.q_fp8:
         positions = torch.randint(0, MAX_POSITION, (T, ), device=device, generator=gen)
-        slot_mapping = torch.randperm((pages - 1) * PAGE, device=device, generator=gen)[:T] + PAGE
+        slot_mapping = torch.randperm((pages - 1) * page, device=device, generator=gen)[:T] + page
     else:
         positions = torch.arange(T, device=device)
-        slot_mapping = (page_ids[:, None] * PAGE + torch.arange(PAGE, device=device)).flatten()[:T].contiguous()
+        slot_mapping = (page_ids[:, None] * page + torch.arange(page, device=device)).flatten()[:T].contiguous()
     if T > 2:
         slot_mapping[T // 2] = -1  # a padding token
     slot_remap = None
     if shape.remap:
         # A page-granular table into a pool as large as the cache; the slots of one page map to -1.
         remap_pages = torch.randperm(pages - 1, device=device, generator=gen) + 1
-        slot_remap = (remap_pages[:, None] * PAGE + torch.arange(PAGE, device=device)).flatten()
-        slot_remap = torch.cat((slot_remap[:PAGE], slot_remap))  # full slots of page 0 map like page 1
-        slot_remap[slot_remap >= (pages - 1) * PAGE] = -1
-    k_cache = torch.zeros(pages, PAGE, HK, D, device=device, dtype=torch.float8_e4m3fn)
+        slot_remap = (remap_pages[:, None] * page + torch.arange(page, device=device)).flatten()
+        slot_remap = torch.cat((slot_remap[:page], slot_remap))  # full slots of page 0 map like page 1
+        slot_remap[slot_remap >= (pages - 1) * page] = -1
+    k_cache = torch.zeros(pages, page, HK, D, device=device, dtype=torch.float8_e4m3fn)
     scale = lambda value: torch.tensor([value], device=device)  # noqa: E731
     return dict(q=q, k=k, v=v, k_cache=k_cache, v_cache=torch.zeros_like(k_cache), slot_mapping=slot_mapping, eps=EPS,
                 q_scale=Q_SCALE, positions=positions if shape.rope else None,
@@ -101,7 +116,10 @@ def inputs(shape: QKNormRopeShape, seed: int = 0, device="cuda", k_scale=1.0, v_
 
 
 def _fma(a, b, c):
-    """FP32 ``a * b + c`` with one rounding (exact for the BF16 products here)."""
+    """FP32 ``a * b + c``, computed in FP64 and rounded to FP32. With BF16 ``a`` and ``b`` (the sums of squares) the
+    FP64 result is exact, so this is a true FMA. With an FP32 ``b`` (``cos``/``sin`` in RoPE) the product has up to 32
+    significant bits and the FP64 sum rounds when ``a * b`` and ``c`` are far apart in magnitude; in rare cases the two
+    roundings differ from a true FMA by one FP32 ulp."""
     return (a.double() * b.double() + c.double()).float()
 
 
@@ -124,13 +142,27 @@ def head_sum_squares(x, lanes_per_row: int):
     return (r[..., 3] + r[..., 2]) + (r[..., 1] + r[..., 0])
 
 
-def _rope(x, cos, sin, rope_bf16):
+def head_sum_squares_sm100(x, lanes_per_row=None):
+    """Sum of squares of the last dim of BF16 ``x`` in the sm100 kernel's order: the pair sums
+    ``fma(x[2i + 1], x[2i + 1], x[2i] * x[2i])``, then sums of adjacent partials until one is left. The products of
+    BF16 values are exact in FP32, so each FMA is an FP32 add."""
+    x = x.float()
+    p = x[..., 1::2] * x[..., 1::2] + x[..., 0::2] * x[..., 0::2]
+    while p.shape[-1] > 1:
+        p = p[..., 0::2] + p[..., 1::2]
+    return p[..., 0]
+
+
+def _rope(x, cos, sin, rope_bf16, rope_fma=False):
     import torch
 
     a, b = x[..., 0::2], x[..., 1::2]
     if rope_bf16:
         c, s = cos.to(torch.bfloat16), sin.to(torch.bfloat16)
         out = torch.stack((a * c - b * s, b * c + a * s), -1)
+    elif rope_fma:  # fma(a, c, -(b * s)) and fma(b, c, a * s), rounded once to BF16
+        a, b = a.float(), b.float()
+        out = torch.stack((_fma(a, cos, -(b * sin)), _fma(b, cos, a * sin)), -1).to(torch.bfloat16)
     else:
         a, b = a.float(), b.float()
         out = torch.stack((a * cos - b * sin, b * cos + a * sin), -1).to(torch.bfloat16)
@@ -147,14 +179,15 @@ def _fp8(x, nan_to_min=False):
 
 def reference(q, k, v, k_cache, v_cache, slot_mapping, eps, q_scale, positions=None, cos_sin_cache=None, rope_bf16=True,
               slot_remap=None, k_scale=None, v_scale=None, q_out_scale=None, rsqrt=None, sum_squares=None,
-              inplace=False):
+              inplace=False, rope_fma=False):
     """Eager torch version of the op, on clones of the caches unless ``inplace``; returns ``(q_out, k_cache,
     v_cache)``.
 
     ``sum_squares(x, lanes_per_row)`` and ``rsqrt`` default to ``head_sum_squares`` and ``torch.rsqrt``; with the
     op's own order and the hardware reciprocal square root, the result is the op's bit for bit at 16 query and 2 KV
     heads of 64. ``q_out_scale`` must be a power of two for the FP8 q to be exact (the op uses the hardware
-    reciprocal)."""
+    reciprocal). ``rope_fma`` computes the FP32 RoPE with the sm100 kernel's FMAs; with it and
+    ``head_sum_squares_sm100`` the result is the sm100 kernel's bit for bit."""
     import torch
 
     rsqrt = rsqrt or torch.rsqrt
@@ -169,8 +202,8 @@ def reference(q, k, v, k_cache, v_cache, slot_mapping, eps, q_scale, positions=N
     kn = (kh.float() * rk).to(torch.bfloat16)
     if positions is not None:
         cs = cos_sin_cache[positions.long()][:, None, :]
-        qn = _rope(qn, cs[..., :D // 2], cs[..., D // 2:], rope_bf16)
-        kn = _rope(kn, cs[..., :D // 2], cs[..., D // 2:], rope_bf16)
+        qn = _rope(qn, cs[..., :D // 2], cs[..., D // 2:], rope_bf16, rope_fma)
+        kn = _rope(kn, cs[..., :D // 2], cs[..., D // 2:], rope_bf16, rope_fma)
     qn = qn.reshape(T, HQ * D)
     if q_out_scale is not None:
         qn = _fp8(qn.float() * (1.0 / q_out_scale.float()), nan_to_min=True)

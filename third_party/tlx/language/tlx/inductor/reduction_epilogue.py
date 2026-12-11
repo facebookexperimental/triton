@@ -875,6 +875,29 @@ def install() -> None:
     install_can_fuse_hook(CUDACombinedScheduling)
     install_can_fuse_hook(TritonScheduling)
 
+    # Inductor's own reduction epilogue needs whole rows in one tile; row partials reduce across tiles.
+    from torch._inductor import ir
+    from torch._inductor.codegen import simd
+
+    original_fits = getattr(simd, "tile_fits_reduction_epilogue", None)
+    if original_fits is not None:
+
+        def patched_fits(tile, template, epilogue_nodes):  # type: ignore[no-untyped-def]
+            return (_template_supports_row_partials(template)
+                    and plan_reduction_epilogue(template, epilogue_nodes) is not None) or original_fits(
+                        tile, template, epilogue_nodes)
+
+        simd.tile_fits_reduction_epilogue = patched_fits
+
+    original_supports = getattr(ir.TritonTemplateCallerBase, "supports_reduction_epilogue", None)
+    if original_supports is not None:
+
+        def patched_supports(self, epilogue):  # type: ignore[no-untyped-def]
+            return (getattr(self, "_tlx_row_partials", False)
+                    and can_fuse_reduction_epilogue(epilogue.node1, epilogue.node2)) or original_supports(self, epilogue)
+
+        ir.TritonTemplateCallerBase.supports_reduction_epilogue = patched_supports
+
     from torch._inductor.scheduler import FusionResult, Scheduler
 
     original_speedup_by_fusion = Scheduler.speedup_by_fusion

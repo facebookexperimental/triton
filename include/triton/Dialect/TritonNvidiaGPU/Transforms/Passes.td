@@ -170,14 +170,19 @@ def TritonNvidiaGPUOptimizeMBarrierArrivalsPass : Pass<"triton-nvidia-gpu-optimi
 
   let description = [{
     Analyze the completed shared-memory and tensor-memory synchronization to
-    remove redundant warp barriers and clear unnecessary per-warp flags, then
-    scale closed barrier groups once.
+    remove redundant warp and CTA barriers and clear unnecessary per-warp
+    flags, then scale closed barrier groups once.
     Run after both synchronization passes and before sanitizer insertion.
   }];
 
   let dependentDialects = [
     "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"
+  ];
+
+  let options = [
+    Option<"preserveCTABarriers", "preserve-cta-barriers", "bool", "false",
+           "Keep CTA barriers visible to concurrency instrumentation">
   ];
 }
 
@@ -351,13 +356,16 @@ def TritonNvidiaGPUTestGenerateSubtiledRegionPass
 
 
 def TritonNvidiaGPUMMACollectorReusePass : Pass<"triton-nvidia-mma-collector-reuse", "mlir::ModuleOp"> {
-  let summary = "Share operand A across adjacent tcgen05 MMAs via the collector buffer";
+  let summary = "Share operand A or B across adjacent tcgen05 MMAs via the collector buffer";
 
   let description = [{
     Adjacent async tcgen05 MMAs that read the same shared-memory A operand
     (e.g. one A tile against several N pieces of B) are re-issued one K slice
     at a time with the MMAs inner, and tagged with `.collector::a::fill/use/
     lastuse`, so the TensorCore can read each A slice from shared memory once.
+    On targets with B reuse (SM107), adjacent M=128 MMAs that share B instead
+    (e.g. several M pieces of A against one B tile) are re-issued the same way
+    and tagged with `.collector::b::*`. A sharing is preferred when both apply.
     Accumulation order per accumulator is unchanged.
   }];
 

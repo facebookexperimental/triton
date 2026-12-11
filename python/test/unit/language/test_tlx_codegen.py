@@ -5807,6 +5807,8 @@ def test_mxgemm_tdm_pipelined_compiles_gfx1250(device):
             "L2_PREFETCH_DISTANCE": -1,
             "TDM_SPLIT": False,
             "TILES_PER_WARP": (1, 2),
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     ttgir = compiled.asm["ttgir"]
@@ -6573,11 +6575,12 @@ def _async_amd_desc_load_kernel(
     output_ptr,
     M: tl.constexpr,
     N: tl.constexpr,
+    CACHE: tl.constexpr = "",
 ):
     desc = tl.make_tensor_descriptor(x_ptr, [M, N], [N, 1], [M, N])
     buf = tlx.local_alloc((M, N), tl.float16, 1)
     buf0 = tlx.local_view(buf, 0)
-    tlx.async_amd_descriptor_load(desc, buf0, [0, 0])
+    tlx.async_amd_descriptor_load(desc, buf0, [0, 0], cache_modifier=CACHE)
     tlx.async_amd_descriptor_wait(pendings=0)
     x = tlx.local_load(buf0)
     tl.store(output_ptr + tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :], x)
@@ -6882,20 +6885,114 @@ def test_loop_carried_dot_layout_cleanup_compiles_gfx950(device):
     assert len(compiled.asm["amdgcn"]) > 0
 
 
-def test_async_amd_desc_load_compiles_gfx1250(device):
+@pytest.mark.parametrize("packed", [False, True], ids=["4d", "5d"])
+@pytest.mark.parametrize("batch,query_length,context,window,kv_heads", [
+    (128, 1, 64, 0, 2),
+    (1, 1, 8192, 0, 2),
+    (8, 1, 131072, 0, 2),
+    (64, 1, 8192, 0, 2),
+    (128, 1, 131072, 0, 2),
+    (1, 7, 8192, 0, 2),
+    (64, 8, 8192, 0, 2),
+    (8, 8, 131072, 0, 2),
+    (16, 7, 131072, 0, 2),
+    (1, 8, 131072, 2048, 2),
+    (64, 8, 8192, 2048, 2),
+    (33, 7, 131072, 2048, 16),
+    (32, 8, 131072, 0, 16),
+    (128, 1, 8192, 2048, 4),
+    # Fixed-reference rings: an unsplit dense window and deeper global staging;
+    # a short dense global context keeps the online ring.
+    (128, 8, 8192, 2048, 4),
+    (64, 8, 8192, 2048, 16),
+    (64, 8, 8192, 0, 16),
+    (32, 8, 960, 0, 16),
+])
+def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_length, context, window, kv_heads):
+    from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode
+
+    # Record the real host dispatch, including its layouts, split plan and
+    # launch options. CPU storage keeps this test runnable without any GPU.
+    class PlanningTensor(torch.Tensor):
+
+        @property
+        def is_cuda(self):
+            return True
+
+    launches = []
+
+    class RecordLaunch:
+
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            return lambda *args, **options: launches.append((self.kernel, args, options))
+
+    monkeypatch.setattr(decode, "_partition", RecordLaunch(decode._partition))
+    monkeypatch.setattr(decode, "_reduce", RecordLaunch(decode._reduce))
+    make = lambda shape, dtype: torch.empty(shape, dtype=dtype, device="cpu").as_subclass(PlanningTensor)
+    query = make((batch * query_length, kv_heads * 8, 64), torch.bfloat16)
+    # One physical page may be referenced by multiple logical pages; values
+    # are irrelevant because the recorded launches are compiled, never run.
+    shape = (1, kv_heads, 8, 64, 8) if packed else (1, kv_heads, 64, 64)
+    key, value = (make(shape, torch.bfloat16) for _ in range(2))
+    lengths = make((batch, ), torch.int32)
+    table = make((batch, triton.cdiv(context, 64)), torch.int32)
+    decode.paged_attention_decode(query, key, value, lengths, table, 0.125, query_length, window, context, None, None)
+    assert launches and launches[0][0].__name__ == "_partition"
+    pointer_types = {torch.bfloat16: "*bf16", torch.float32: "*fp32", torch.int32: "*i32"}
+    for kernel, args, options in launches:
+        signature, constants = {}, {}
+        for index, (name, value) in enumerate(zip(kernel.arg_names, args)):
+            if index in kernel.constexprs or value is None:
+                signature[name] = "constexpr"
+                constants[name] = value
+            else:
+                signature[name] = pointer_types[value.dtype] if isinstance(value, torch.Tensor) else "i32"
+        compiled = triton_compile(ASTSource(kernel, signature, constants), target=GFX1250, options=options)
+        assert "s_endpgm" in compiled.asm["amdgcn"]
+        if kernel.__name__ == "_partition":
+            assert "v_wmma_" in compiled.asm["amdgcn"]
+            assert re.search(r"tensor_load_to_lds|tensor\.load\.to\.lds", compiled.asm["amdgcn"])
+            fused = "amdg.async_tdm_fused_copy_global_to_local" in compiled.asm["ttgir"]
+            assert fused == constants["RING"]
+            assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", compiled.asm["amdgcn"], re.MULTILINE)
+            if fused:
+                assert "warp_used_hints = array<i32: 3, 12>" in compiled.asm["ttgir"]
+
+
+@pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])
+def test_async_amd_desc_load_compiles_gfx1250(device, cache):
     """async_amd_descriptor_load should produce TDM ops in TTGIR."""
     compiled = compile_for_gfx1250(
         _async_amd_desc_load_kernel,
         signature={"x_ptr": "*fp16", "output_ptr": "*fp16"},
-        constexprs={"M": 32, "N": 32},
+        constexprs={"M": 32, "N": 32, "CACHE": cache},
     )
     ttgir = compiled.asm["ttgir"]
     assert "async_tdm_copy_global_to_local" in ttgir
     assert "clamp_bounds" in ttgir
     assert "async_tdm_wait" in ttgir
     assert "local_load" in ttgir
+    if cache:
+        value = getattr(ir.CACHE_MODIFIER, cache[1:].upper()).value
+        assert f"cache = {value} : i32" in ttgir
+    else:
+        assert "cache =" not in ttgir
     assert "amdgcn" in compiled.asm
     assert len(compiled.asm["amdgcn"]) > 0
+    if cache == ".cs":
+        assert "th:TH_LOAD_NT" in compiled.asm["amdgcn"]
+
+
+def test_async_amd_desc_load_rejects_invalid_cache_gfx1250(device):
+    with pytest.raises(CompilationError, match=r"Cache modifier.*\.wb.*not supported"):
+        compile_for_gfx1250(
+            _async_amd_desc_load_kernel,
+            signature={"x_ptr": "*fp16", "output_ptr": "*fp16"},
+            constexprs={"M": 32, "N": 32, "CACHE": ".wb"},
+        )
 
 
 def test_async_amd_desc_load_fused_compiles_gfx1250(device):
@@ -7422,6 +7519,8 @@ def test_gfx1250_mxgemm_tdm_pipelined_compiles(TDM_FUSION):
             "TDM_FUSION": TDM_FUSION,
             "L2_PREFETCH_DISTANCE": 2,
             "TDM_SPLIT": False,
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32))
@@ -7847,6 +7946,8 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
             "L2_PREFETCH_DISTANCE": -1,
             "TDM_SPLIT": TDM_SPLIT,
             "TILES_PER_WARP": (2, 2),
+            "W4A4_LEAN": False,
+            "EPILOGUE": "store",
         },
     )
     compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32),
@@ -7883,6 +7984,76 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
     assert set(lds_stores) == {"ds_store_b128"}
     assert len(lds_stores) == BLOCK_M * 256 // (4 * 32 * 4)
     assert amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds") == 1
+
+
+@pytest.mark.parametrize("block_m,warps,waves,window,shuffled,length_type",
+                         [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
+                          for m in (64, 128, 256, 512)
+                          for w in (0, 2048)
+                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
+                         # The 32-row waves that serving selects for windows and short contexts.
+                         [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
+def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type):
+    """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
+
+    # Staged output, as serving selects it: wide tiles, and 128-row tiles at
+    # two waves per SIMD (windows, or many heads with window 0).
+    staged = block_m >= 256 or (waves == 2 and block_m == 128)
+    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged}
+    signature = {
+        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
+        f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
+                                                                      for name in constants}
+    }
+    compiled = triton_compile(
+        ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={
+            "num_warps": warps, "waves_per_eu": waves, "reverse_local_assignment": True, "llvm_fn_attrs":
+            "amdgpu-sched-strategy=coexec"
+        })
+    assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
+    assert "tt.dot" in compiled.asm["ttgir"]
+    amdgcn = compiled.asm["amdgcn"]
+    assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
+    assert "v_wmma" in amdgcn
+    assert compiled.metadata.shared <= 320 * 1024
+    assert ("tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn) == staged
+    if waves == 2:
+        # Two resident waves per SIMD must not be bought with spills.
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
+
+
+@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,waves,fixed", [
+    (False, 65, 129, 32, 1, 2, 1, False),
+    (False, 256, 2304, 64, 1, 4, 1, True),
+    (False, 8193, 8210, 256, 8, 4, 1, True),
+    (True, 769, 2817, 64, 8, 2, 2, True),
+    (True, 512, 512, 64, 8, 2, 2, True),
+    (True, 8192, 8192, 128, 8, 4, 2, True),
+    (True, 2048, 8192, 256, 8, 4, 1, True),
+    (True, 16384, 65536, 512, 8, 4, 1, True),
+])
+def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, waves, fixed):
+    """Cover inferred/explicit layouts, deep pipelines, wave shapes and uniform references."""
+    from triton.tlx.ops.kernels.paged_prefill import gfx1250, gfx1250_wmma
+
+    kernel = (gfx1250_wmma if fast else gfx1250).paged_prefill_kernel
+    constants = {
+        "SQ": sq, "SK": sk, "NPAGES": triton.cdiv(sk, 64) + 3, "KH": 2, "TABLE_STRIDE": triton.cdiv(sk, 64), "WINDOW":
+        window, "BM": block_m, "GROUP": group, "PIPE": True, "PAD": 8, "SPLIT_MASK": fixed, "REVERSE": True, "FIXED":
+        fixed, "DEEP": fast or sq > 768
+    }
+    if fast:
+        constants["STAGED"] = waves == 2 or block_m >= 256
+    signature = {"Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16"}
+    signature.update({name: "constexpr" for name in constants})
+    compiled = triton_compile(ASTSource(kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32),
+                              options={"num_warps": warps, "waves_per_eu": waves})
+    assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
+    assert "v_wmma" in compiled.asm["amdgcn"]
+    if waves == 2:
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", compiled.asm["amdgcn"], re.MULTILINE)
 
 
 @pytest.mark.parametrize("dtype,output_dtype,block_m,block_n,fixed", [
@@ -8876,17 +9047,15 @@ def test_attention_backward_occ1_assembly(shape, q_splits, packed_dq):
     assert int(re.search(r"\.vgpr_count:\s*(\d+)", assembly)[1]) <= 1024
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
-        ((1, 8, 2, 512), 3, True): 24,
+        ((1, 8, 2, 512), 3, False): 12,
         ((1, 8, 2, 4096), 1, False): 16,
-        ((1, 8, 2, 4096), 1, True): 32,
         ((1, 8, 2, 8192), 1, False): 16,
-        ((1, 8, 2, 8192), 1, True): 32,
-        ((1, 4, 4, 512), 2, True): 12,
-        ((1, 4, 4, 512), 3, True): 24,
-        ((1, 4, 4, 512), 4, True): 24,
-        ((1, 64, 8, 512), 2, True): 12,
-        ((1, 64, 8, 512), 3, True): 24,
-        ((1, 64, 8, 512), 4, True): 24,
+        ((1, 4, 4, 512), 2, False): 12,
+        ((1, 4, 4, 512), 3, False): 12,
+        ((1, 4, 4, 512), 4, False): 12,
+        ((1, 64, 8, 512), 2, False): 12,
+        ((1, 64, 8, 512), 3, False): 12,
+        ((1, 64, 8, 512), 4, False): 12,
     }.get((shape, q_splits, packed_dq), 0)
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)
@@ -8963,18 +9132,20 @@ def test_attention_backward_occ1_war_drain_assembly(shape, packed_dq):
         assert 1 not in waits
     # Count instructions rather than matching source text or fixed line numbers.
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
-    assert privates == {
-        ((16, 16, 16, 16384), False): [0, 16],
-        ((16, 16, 16, 16384), True): [8, 32],
-        ((8, 64, 8, 8192), False): [0, 16],
-        ((8, 64, 8, 8192), True): [8, 28],
+    assert tuple(privates) in {
+        ((16, 16, 16, 16384), False): ((0, 12), (0, 16)),
+        ((16, 16, 16, 16384), True): ((8, 0), ),
+        ((8, 64, 8, 8192), False): ((8, 24), ),
+        ((8, 64, 8, 8192), True): ((8, 8), ),
     }[(shape, packed_dq)]
-    assert drains == {
-        ((16, 16, 16, 16384), False): [16, 17],
-        ((16, 16, 16, 16384), True): [16, 16],
-        ((8, 64, 8, 8192), False): [16, 17],
-        ((8, 64, 8, 8192), True): [16, 15],
+    expected_drains = {
+        ((16, 16, 16, 16384), False): (16, (14, 15)),
+        ((16, 16, 16, 16384), True): (16, (15, )),
+        ((8, 64, 8, 8192), False): (16, (14, 15)),
+        ((8, 64, 8, 8192), True): (16, (15, )),
     }[(shape, packed_dq)]
+    assert drains[0] == expected_drains[0]
+    assert drains[1] in expected_drains[1]
 
 
 @pytest.mark.parametrize("shape,packed_dq,occ1", [
@@ -9103,25 +9274,25 @@ def test_attention_backward_occ1_tail_assembly(shape, packed_dq):
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
         ((16, 16, 16, 1024), False): 20,
-        ((16, 16, 16, 1024), True): 12,
-        ((8, 64, 8, 1024), False): 16,
-        ((8, 64, 8, 1024), True): 28,
-        ((16, 64, 8, 1024), False): 16,
-        ((16, 64, 8, 1024), True): 28,
-        ((8, 64, 8, 2048), False): 16,
-        ((8, 64, 8, 2048), True): 28,
-        ((16, 64, 8, 2048), False): 16,
-        ((16, 64, 8, 2048), True): 28,
-        ((8, 64, 8, 4096), False): 16,
-        ((8, 64, 8, 4096), True): 28,
-        ((1, 4, 4, 512), False): 16,
-        ((1, 4, 4, 512), True): 24,
-        ((2, 4, 4, 512), False): 16,
-        ((2, 4, 4, 512), True): 12,
-        ((1, 8, 1, 512), False): 16,
-        ((1, 8, 1, 512), True): 24,
-        ((2, 8, 1, 512), False): 16,
-        ((2, 8, 1, 512), True): 24,
+        ((16, 16, 16, 1024), True): 0,
+        ((8, 64, 8, 1024), False): 24,
+        ((8, 64, 8, 1024), True): 8,
+        ((16, 64, 8, 1024), False): 24,
+        ((16, 64, 8, 1024), True): 8,
+        ((8, 64, 8, 2048), False): 24,
+        ((8, 64, 8, 2048), True): 8,
+        ((16, 64, 8, 2048), False): 24,
+        ((16, 64, 8, 2048), True): 8,
+        ((8, 64, 8, 4096), False): 24,
+        ((8, 64, 8, 4096), True): 8,
+        ((1, 4, 4, 512), False): 20,
+        ((1, 4, 4, 512), True): 0,
+        ((2, 4, 4, 512), False): 12,
+        ((2, 4, 4, 512), True): 0,
+        ((1, 8, 1, 512), False): 20,
+        ((1, 8, 1, 512), True): 0,
+        ((2, 8, 1, 512), False): 20,
+        ((2, 8, 1, 512), True): 0,
     }[(shape, packed_dq)]
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)

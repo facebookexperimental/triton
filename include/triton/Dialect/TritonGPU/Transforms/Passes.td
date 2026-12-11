@@ -3,6 +3,13 @@
 
 include "mlir/Pass/PassBase.td"
 
+def TritonGPUOptimizeThreadRegions : Pass<"tritongpu-optimize-thread-regions", "mlir::ModuleOp"> {
+  let summary = "Execute scalar protocols and their consumers on their owning threads";
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
+                           "mlir::scf::SCFDialect", "mlir::arith::ArithDialect"];
+}
+
 def TritonGPUPipeline : Pass<"tritongpu-pipeline", "mlir::ModuleOp"> {
   let summary = "pipeline";
 
@@ -301,7 +308,9 @@ def TritonGPUCoalesce: Pass<"tritongpu-coalesce", "mlir::ModuleOp"> {
 
   let options = [
     Option<"maxVecBits", "max-vec-bits", "unsigned", /*default*/"128",
-           "Maximum vector width in bits for load/store coalescing">
+           "Maximum vector width in bits for load/store coalescing">,
+    Option<"sectorBytes", "sector-bytes", "unsigned", /*default*/"0",
+           "Sector size in bytes for scalar coalescing (0 disables sector scoring)">
   ];
 }
 

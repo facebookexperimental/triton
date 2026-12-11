@@ -223,74 +223,81 @@ def verdict(latest):
     return "ready" if all(run["conclusion"] == "success" for run in latest.values()) else "failed"
 
 
-def readiness_text(kind, sha, tree, build, branch, source_url, ready_url, marker):
+def readiness_text(kind, sha, tree, build, branch, source_url, ready_url, marker, pr, run_url):
+    sdk = 'AMD codegen' if kind == 'amd' else 'core'
+    fork = 'facebookexperimental/llvm-project'
+    if pr['url']:
+        link = (f"- Draft PR: {pr['url']}, updating the {sdk} pin from `{pr['old'][:8]}` to `{sha[:8]}` "
+                f"([LLVM changes]({compare_url(fork, pr['old'], sha)})).")
+    else:
+        link = f'- Draft PR: not created; see the [failed run]({run_url}), fix the cause and rerun the workflow.'
     return '\n'.join([
-        marker,
-        '',
-        f'The beta {kind} LLVM bundle is published and all required SDK validations passed.',
-        '',
-        f'- LLVM source: [`{sha[:12]}`](https://github.com/facebookexperimental/llvm-project/commit/{sha}) on `{branch}`.',
-        f'- Source tree: `{tree}`. Packaging revision: `{build}`.',
-        f'- [Source record]({source_url}) and [SDK validation record]({ready_url}).',
-        '',
-        'Triton correctness and A/B performance have not been verified by this SDK build. '
-        'Use a candidate PR to validate the consumer before adoption.',
-        '',
-        'Keep this issue open until the manifest update lands and the exported consumer pin is verified. '
-        'This issue does not authorize landing.',
-        '',
+        marker, '', f'A validated {sdk} LLVM SDK is ready for Triton adoption.', '', link,
+        f'- LLVM source: [`{sha[:12]}`](https://github.com/{fork}/commit/{sha}) on `{branch}`, tree `{tree}`, '
+        f'packaging revision `{build}`.', f'- [Source record]({source_url}) and [SDK validation record]({ready_url}).',
+        '', '## Action items', '', '- [ ] Review the Triton GPU tests in the draft PR checks.',
+        '- [ ] Review the TLX.ops perf smoke comment on the draft PR.',
+        '- [ ] If both are acceptable, mark the PR ready for review, then import and land it.',
+        '- [ ] If Triton does not build or pass with this pin, prepare a combined source and pin change instead of '
+        'landing the pin-only PR.', '- [ ] After landing, confirm the exported pin selects this bundle, then close '
+        'this issue.', '', 'A newer bundle closes this issue and its PR while the PR is still a draft. Mark the PR '
+        'ready for review to keep it. This issue does not authorize landing.', ''
     ])
 
 
-def candidate_text(kind, old, source, ready_url, base_sha):
+def llvm_changes(compare):
+    """How the LLVM source moved from the pin, and the commits that show it: every new commit on the same base, only
+    the Meta changes on a new base, and none for a rollback or a rebuild of the same commit."""
+    status = compare['status']
+    commits = [(c['sha'], c['commit']['message'].split('\n')[0].strip())
+               for c in compare['commits']] if status in ('ahead', 'diverged') else []
+    commits = [(sha, title) for sha, title in commits if not title.startswith('fbshipit-source-id:')]
+    if status == 'diverged':
+        commits = [(sha, title)
+                   for sha, title in commits
+                   if title.lower().startswith('[triton') and 'Vendor LLVM' not in title and 'Prune' not in title]
+    return status, commits
+
+
+def llvm_change_lines(fork, old_sha, new_sha, compare):
+    status, commits = llvm_changes(compare)
+    if status == 'identical':
+        return ['The LLVM source is unchanged; only the packaging revision changes.']
+    link = f'[LLVM changes since the current pin]({compare_url(fork, old_sha, new_sha)})'
+    if status == 'behind':
+        return [f"{link} roll back {compare['behind_by']} commits."]
+    head = (f'{link}, on the same LLVM base:'
+            if status == 'ahead' else f'{link} move to a new LLVM base. Meta changes on the new branch:')
+    return [head, '', *[_fork_change(fork, sha, title) for sha, title in commits]]
+
+
+def candidate_text(kind, branch, old, source, ready_url, base_sha, compare):
     """Draft-candidate text in the updater's Summary/Test Plan format."""
     sha, build = source['llvm_sha'], source['build_number']
+    fork = 'facebookexperimental/llvm-project'
     title = f'[Meta LLVM] {kind} bundle candidate: {old["llvm_hash"][:8]} to {sha[:8]}'
-    problem = (
-        f'Triton at {base_sha[:12]} selects the {kind} SDK at {old["llvm_hash"][:12]}. The tracked LLVM branch has '
-        'a validated bundle that has not yet been checked with this Triton consumer.')
-    solution = 'This proposes the published SDK as a draft candidate for consumer correctness and performance validation.'
-    test = 'The source, tree and platform digests match the published SDK validation record.'
+    sdk, other = ('AMD codegen', 'core LLVM') if kind == 'amd' else ('core', 'AMD codegen')
+    problem = (f'Triton uses the {sdk} LLVM SDK at `{old["llvm_hash"][:8]}`. The exported `{branch}` branch has '
+               f'moved to `{sha[:8]}`, which Triton has not been tested with.')
+    solution = (f'Update the {sdk} LLVM SDK pin to `{sha[:8]}`, packaging revision {build}, with its published archive '
+                f'checksums. The {other} pin and the Triton sources are unchanged.')
+    test = 'All required SDKs passed relocation, compile, link and run checks. These checks do not build or test Triton.'
+    checks = [('Triton GPU tests', 'Starts after this PR is created; results appear in the PR checks'),
+              ('TLX.ops perf smoke', 'Starts after this PR is created; results are posted as a PR comment')]
     marker = f'<!-- llvm-candidate beta/{kind}/{sha}/{build}/{base_sha} -->'
     body = '\n'.join([
-        '# Summary:',
-        '',
-        '**Problem**',
-        '',
-        problem,
-        '',
-        '**Solution**',
-        '',
-        solution,
-        '',
-        '# Test Plan:',
-        '',
-        test,
-        '',
-        f'SDK validation provenance: [completion record]({ready_url}).',
-        '',
-        *_job_block([('Triton correctness', 'Not run'), ('A/B performance', 'Not run')]),
-        '',
-        'Source comparison: ' + compare_url('facebookexperimental/llvm-project', old['llvm_hash'], sha) + '.',
-        '',
-        marker,
+        '# Summary:', '', '**Problem**', '', problem, '', '**Solution**', '', solution, '',
+        *llvm_change_lines(fork, old['llvm_hash'], sha, compare), '', '# Test Plan:', '',
+        f'All required SDKs passed relocation, compile, link and run checks ([SDK validation record]({ready_url})). '
+        'These checks do not build or test Triton.', '', *_job_block(checks), '',
+        'Keep this PR in draft until the Triton GPU tests and perf smoke results are reviewed. A newer bundle closes it '
+        'while it is a draft; mark it ready for review to keep it.', '', marker
     ])
     commit = '\n'.join([
-        title,
-        '',
-        'Summary:',
-        '**Problem**',
-        '',
-        textwrap.fill(problem, 72),
-        '',
-        '**Solution**',
-        '',
-        textwrap.fill(solution, 72),
-        '',
-        'Test Plan:',
-        '',
-        textwrap.fill(test, 72),
-        'Consumer correctness and performance checks have not run.',
+        title, '', 'Summary:', '**Problem**', '',
+        textwrap.fill(problem, 72), '', '**Solution**', '',
+        textwrap.fill(solution, 72), '', 'Test Plan:', '',
+        textwrap.fill(test, 72), 'Triton GPU tests and TLX.ops perf smoke run on the draft PR.'
     ])
     return title, commit, body
 

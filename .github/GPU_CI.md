@@ -8,7 +8,9 @@ for PRs. The GPU workflows are reusable test workflows; trigger the parent to ru
 them. `fast-gpu-tests.yml` (Fast correctness) runs only on manual dispatch.
 `workflows/gpu-tests-nightly.yml` runs suites too slow for PRs and pushes once a
 day and on demand: it builds the same wheel and runs TritonBench on H100, B200
-and MI350, filing nightly issues under the same platform workflow names.
+and MI350, filing nightly issues under the same platform workflow names. A
+platform named in `GPU_CI_SKIP_PLATFORMS` is skipped, and its nightly issues are
+left as they are.
 Fork PRs have no AWS credentials. They reuse a ready S3 wheel through a read-only
 lookup when one exists and otherwise build and pass the wheel through GitHub
 artifacts; their downloads are checksum-verified too.
@@ -29,7 +31,10 @@ them. Every path the trigger skips is one the selector skips on every platform.
 To stop a platform, for example while its runners are offline, set the repository
 variable `GPU_CI_SKIP_PLATFORMS` (for example `b200` or `b200,mi350`). The
 platform's jobs then show as skipped, and new runs do not queue on its runners;
-cancel runs already queued. B200 is currently paused in the selector itself.
+cancel runs already queued. Runs for pull requests from forks get no repository
+variables, so the variable does not stop the platform there. To stop it in every
+run, also add it to `PAUSED_PLATFORMS` in `scripts/gpu_test_selection.py`. B200
+is paused both ways while its runner is offline (#5032).
 
 ## Checks and nightly reporting
 

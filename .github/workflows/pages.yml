@@ -21,6 +21,7 @@ on:
       - '.github/scripts/nightly_gen_simple_index.py'
       - '.github/scripts/tlx_ops_bench_dashboard.py'
       - '.github/scripts/tlx_ops_bench_dashboard.html'
+      - '.github/scripts/tlx_ops_bench_annotations.json'
       - '.github/scripts/ci_health.py'
       - '.github/scripts/ci_health_rules.py'
       - '.github/scripts/ci_health_dashboard.html'
@@ -45,18 +46,15 @@ concurrency:
 
 jobs:
   deploy:
-    # workflow_run fires on failure too; only mirror a nightly that finished.
-    # The bench concludes failure whenever a case is PIP, and those are exactly
-    # the results the dashboard exists to show. CI Health also runs its tests on
-    # pull requests; only a finished collection republishes.
+    # Release-only nightly callbacks do not change the main wheel index.
+    # A failed release lane in a scheduled nightly must not hide a successful main publish.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.name == 'CI Health' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event != 'pull_request') ||
-      (github.event.workflow_run.name != 'CI Health' &&
-       (github.event.workflow_run.conclusion == 'success' ||
-        github.event.workflow_run.name == 'Nightly TLX.ops Bench'))
+      (github.event.workflow_run.name == 'Nightly fbtriton' && github.event.workflow_run.event != 'workflow_run') ||
+      github.event.workflow_run.name == 'Nightly TLX.ops Bench'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -21,7 +21,7 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/SmallString.h"
@@ -67,6 +67,18 @@ Value emitRedundantThreadPredicate(
   auto kWarp = str_attr("warp");
   auto kBlock = str_attr("block");
 
+  // Ops inside a single-thread scope execute on the scope's canonical thread:
+  // drop lane/warp predication and keep only CTA participation (mirrors
+  // ttg::emitMemoryThreadPredicate). Falls through to the cluster-aware body
+  // below so physical clusters still predicate CTA-locally.
+  llvm::MapVector<StringAttr, int32_t> masks = freeVarMasks;
+  if (op && op->getParentOfType<ttg::ThreadScopeOp>()) {
+    masks[kLane] = 0;
+    masks[kWarp] = 0;
+    masks[kBlock] = freeVarMasks.lookup(kBlock) & (ttg::lookupNumCTAs(op) - 1);
+    loc = op->getLoc();
+  }
+
   Value zero = b.i32_val(0);
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
@@ -75,7 +87,7 @@ Value emitRedundantThreadPredicate(
   // rank.
   bool isClusteredKernel = op && triton::gpu::isPhysicalCluster(op);
 
-  Value blockId = (freeVarMasks.lookup(kBlock) == 0 || isClusteredKernel)
+  Value blockId = (masks.lookup(kBlock) == 0 || isClusteredKernel)
                       ? zero
                       : targetInfo.getClusterCTAId(rewriter, loc);
 
@@ -83,7 +95,7 @@ Value emitRedundantThreadPredicate(
   auto dimNames = {kLane, kWarp, kBlock};
   auto dimIds = {laneId, warpId, blockId};
   for (auto [dimName, dimId] : llvm::zip(dimNames, dimIds)) {
-    int32_t mask = freeVarMasks.lookup(dimName);
+    int32_t mask = masks.lookup(dimName);
     if (mask != 0) {
       auto dimPred = b.icmp_eq(b.and_(dimId, b.i32_val(mask)), zero);
       pred = maybeAnd(rewriter, loc, pred, dimPred);
@@ -279,6 +291,40 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         computeCapability(computeCapability),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
 
+  LogicalResult lowerWithLLVM(triton::LoadOp op, ArrayRef<Value> ptrElems,
+                              Type valueElemTy, unsigned vec,
+                              ConversionPatternRewriter &rewriter) const {
+    auto loc = op.getLoc();
+    auto ctx = getContext();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    unsigned valueElemNBits = valueElemTy.getIntOrFloatBitWidth();
+    unsigned alignment = valueElemNBits * vec / 8;
+    // Unpack two-byte loads with shifts to avoid redundant byte permutes.
+    bool packedBytes = valueElemNBits == 8 && vec == 2;
+    Type loadTy = vec == 1 ? valueElemTy : vec_ty(valueElemTy, vec);
+    if (packedBytes)
+      loadTy = i16_ty;
+    SmallVector<Value> loadedVals;
+    for (size_t vecStart = 0; vecStart < ptrElems.size(); vecStart += vec) {
+      Value globalPtr = ptrElems[vecStart];
+      if (cast<LLVM::LLVMPointerType>(globalPtr.getType()).getAddressSpace() !=
+          1)
+        globalPtr = b.addrspacecast(ptr_ty(ctx, 1), globalPtr);
+      Value loaded = b.load(loadTy, globalPtr, alignment, op.getIsVolatile());
+      if (packedBytes) {
+        loadedVals.push_back(b.trunc(i8_ty, loaded));
+        loadedVals.push_back(b.trunc(i8_ty, b.lshr(loaded, b.i16_val(8))));
+      } else {
+        auto values = unpackLLVector(loc, loaded, rewriter);
+        loadedVals.append(values.begin(), values.end());
+      }
+    }
+    Value resultStruct = packUniqueTensorElements(
+        loc, getTypeConverter(), loadedVals, rewriter, op.getType());
+    rewriter.replaceOp(op, {resultStruct});
+    return success();
+  }
+
   LogicalResult
   matchAndRewrite(triton::LoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -288,7 +334,6 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     if (failed(verifyDetailedCachePolicySupport(op, *cachePolicy,
                                                 computeCapability)))
       return failure();
-    auto ctx = getContext();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto typeConverter = getTypeConverter();
@@ -374,6 +419,15 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                                   : IntegerAttr();
     int64_t l2PrefetchSize =
         l2PrefetchSizeAttr ? l2PrefetchSizeAttr.getInt() : 0;
+    // Keep legacy scalar loads to avoid a ptxas 13.4.59 constant-propagation
+    // miscompile in FP8 reductions.
+    if (isa<RankedTensorType>(op.getType()) &&
+        (cachePolicy->modifier == CacheModifier::NONE ||
+         cachePolicy->modifier == CacheModifier::CA) &&
+        !llMask && l1Policy.empty() && !l2PolicyReg && !l2PrefetchSize &&
+        valueElemTy.getIntOrFloatBitWidth() >= 8)
+      return lowerWithLLVM(op, ptrElems, valueElemTy, vec, rewriter);
+
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       // TODO: optimization when ptr is GEP with constant offset
       const size_t runStart = vecStart - vecStart % scalarizedContiguousRun;
@@ -388,9 +442,24 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       assert(movWidth <= 64 && "load words must be at most 64 bits");
       assert(wordNElems * nWords * numVecs == numElems);
 
-      PTXBuilder ptxBuilder;
+      Type unpackedTy = wordNElems == 1
+                            ? valueElemTy
+                            : LLVM::getVectorType(valueElemTy, wordNElems);
+      // Preserve floating-point types across the inline assembly boundary,
+      // including packed FP16/BF16 pairs. Returning integer bits introduces
+      // bitcasts that can turn floating-point zero comparisons into integer
+      // masks and comparisons in InstCombine.
+      // B32 also supports v2i16 and v4i8 (including lowered FP8). B16 does not
+      // support v2i8, so keep using a scalar i16 for two-byte words.
+      bool nativePackedInteger = width == 32 && (valueElemTy.isInteger(16) ||
+                                                 valueElemTy.isInteger(8));
+      Type wordTy = isa<FloatType>(valueElemTy) || nativePackedInteger
+                        ? unpackedTy
+                        : IntegerType::get(getContext(), width);
 
       Value pred = mask ? maskElems[vecStart] : Value{};
+
+      PTXBuilder ptxBuilder;
 
       const std::string readConstraint =
           (width == 64) ? "l" : ((width == 32) ? "r" : "c");
@@ -419,8 +488,10 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
           } else {
             auto elems = ArrayRef<Value>(otherElems)
                              .slice(vecStart + ii * wordNElems, wordNElems);
-            Value v = b.bitcast(packLLVector(loc, elems, rewriter),
-                                IntegerType::get(getContext(), width));
+            Value v = wordNElems == 1 ? elems.front()
+                                      : packLLVector(loc, elems, rewriter);
+            if (v.getType() != wordTy)
+              v = b.bitcast(v, wordTy);
             auto tensorType = dyn_cast<RankedTensorType>(op.getType());
             if (tensorType &&
                 ((valueElemNBits == 16 && nWords > 1) ||
@@ -477,7 +548,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         ld(dstsOpr, addrOpr, evictOpr).maybePredicate(pred, "b");
 
       // Create inline ASM signature
-      SmallVector<Type> retTys(nWords, IntegerType::get(getContext(), width));
+      SmallVector<Type> retTys(nWords, wordTy);
       Type retTy = retTys.size() > 1
                        ? LLVM::LLVMStructType::getLiteral(getContext(), retTys)
                        : retTys[0];
@@ -485,24 +556,16 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       Value ret = ptxBuilder.launch(rewriter, loc, retTy);
 
       // Extract and store return values
-      SmallVector<Value> rets;
       for (unsigned int ii = 0; ii < nWords; ++ii) {
         Value curr;
         if (isa<LLVM::LLVMStructType>(retTy)) {
-          curr = b.extract_val(IntegerType::get(getContext(), width), ret, ii);
+          curr = b.extract_val(wordTy, ret, ii);
         } else {
           curr = ret;
         }
-        curr = b.bitcast(
-            curr, LLVM::getVectorType(valueElemTy, width / valueElemNBits));
-        rets.push_back(curr);
-      }
-      int tmp = width / valueElemNBits;
-      for (size_t ii = 0; ii < vec; ++ii) {
-        Value vecIdx = createIndexAttrConstant(
-            rewriter, loc, typeConverter->getIndexType(), ii % tmp);
-        Value loaded = b.extract_element(valueElemTy, rets[ii / tmp], vecIdx);
-        loadedVals.push_back(loaded);
+        if (curr.getType() != unpackedTy)
+          curr = b.bitcast(curr, unpackedTy);
+        llvm::append_range(loadedVals, unpackLLVector(loc, curr, rewriter));
       }
     } // end vec
 
@@ -524,6 +587,33 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       : ConvertOpToLLVMPattern<triton::StoreOp>(converter, benefit),
         computeCapability(computeCapability),
         LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+
+  LogicalResult lowerWithLLVM(triton::StoreOp op, ArrayRef<Value> ptrElems,
+                              ArrayRef<Value> valueElems, Type valueElemTy,
+                              unsigned vec,
+                              ConversionPatternRewriter &rewriter) const {
+    auto loc = op.getLoc();
+    auto ctx = getContext();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    unsigned valueElemNBits =
+        std::max(1u, valueElemTy.getIntOrFloatBitWidth() / 8) * 8;
+    unsigned alignment = valueElemNBits * vec / 8;
+    for (size_t vecStart = 0; vecStart < ptrElems.size(); vecStart += vec) {
+      Value globalPtr = ptrElems[vecStart];
+      if (cast<LLVM::LLVMPointerType>(globalPtr.getType()).getAddressSpace() !=
+          1)
+        globalPtr = b.addrspacecast(ptr_ty(ctx, 1), globalPtr);
+      Value stored =
+          vec == 1
+              ? valueElems[vecStart]
+              : packLLVector(loc, valueElems.slice(vecStart, vec), rewriter);
+      if (valueElemNBits == 8 && vec == 2)
+        stored = b.bitcast(stored, i16_ty);
+      b.store(stored, globalPtr, alignment);
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
 
   LogicalResult
   matchAndRewrite(triton::StoreOp op, OpAdaptor adaptor,
@@ -599,6 +689,13 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       return failure();
     Value l2PolicyReg = *l2Policy;
     StringRef l1Policy = getL1EvictionPriority(*cachePolicy);
+    if ((cachePolicy->modifier == CacheModifier::NONE ||
+         cachePolicy->modifier == CacheModifier::WB) &&
+        !llMask && !threadPred && l1Policy.empty() && !l2PolicyReg &&
+        valueElemTy.getIntOrFloatBitWidth() >= 8)
+      return lowerWithLLVM(op, ptrElems, valueElems, valueElemTy, vec,
+                           rewriter);
+
     for (size_t vecStart = 0; vecStart < elemsPerThread; vecStart += vec) {
       // TODO: optimization when ptr is AddPtr with constant offset
       const size_t runStart = vecStart - vecStart % scalarizedContiguousRun;
@@ -610,6 +707,10 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       const size_t nWords = std::max<size_t>(1, totalWidth / width);
       const size_t wordNElems = width / valueElemNBits;
       assert(wordNElems * nWords * numVecs == elemsPerThread);
+
+      Value pred = threadPred;
+      if (llMask)
+        pred = ttg::maybeAnd(rewriter, loc, pred, maskElems[vecStart]);
 
       Type valArgTy = IntegerType::get(ctx, width);
       auto wordTy = vec_ty(valueElemTy, wordNElems);
@@ -638,12 +739,6 @@ struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
       // Prepare the PTX inline asm.
       PTXBuilder ptxBuilder;
       auto *asmArgList = ptxBuilder.newListOperand(asmArgs);
-
-      Value pred = threadPred;
-      if (llMask) {
-        auto mask = maskElems[vecStart];
-        pred = ttg::maybeAnd(rewriter, loc, pred, mask);
-      }
 
       auto *asmAddr =
           ptxBuilder.newAddrOperand(ptrElems[runStart], "l", in_off);
@@ -697,10 +792,7 @@ struct AtomicCASOpConversion
   matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(),
-                                 !atomicResultHasOrderingBarrier(op), rewriter,
-                                 targetInfo);
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
     Value llPtr = adaptor.getPtr();
     Value llCmp = adaptor.getCmp();
     Value llVal = adaptor.getVal();
@@ -709,11 +801,7 @@ struct AtomicCASOpConversion
     auto cmpElements = unpackUniqueTensorElements(loc, llCmp, rewriter);
     auto valElements = unpackUniqueTensorElements(loc, llVal, rewriter);
 
-    auto valueTy = op.getType();
-    auto tensorTy = dyn_cast<RankedTensorType>(valueTy);
-    Type valueElemTy =
-        tensorTy ? getTypeConverter()->convertType(tensorTy.getElementType())
-                 : valueTy;
+    Type valueElemTy = valElements.front().getType();
     auto elemsPerThread = getUniqueElemsPerThread(op.getVal().getType());
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
     Value threadPred = emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
@@ -725,15 +813,15 @@ struct AtomicCASOpConversion
       Value casVal = valElements[i];
       Value casCmp = cmpElements[i];
       Value casPtr = ptrElements[i];
-      Value old = NVIDIA::emitPtxAtomicCAS(rewriter, loc, valueElemTy, casPtr,
-                                           casCmp, casVal, op.getSem(),
-                                           op.getScope(), threadPred);
+      Value old = NVIDIA::emitAtomicCAS(rewriter, loc, valueElemTy, casPtr,
+                                        casCmp, casVal, op.getSem(),
+                                        op.getScope(), threadPred, targetInfo);
 
       resultVals[i] = old;
     }
 
-    finalizeAtomicResults(op, rewriter, resultVals, valueElemTy, b, threadPred,
-                          targetInfo, getTypeConverter());
+    finalizeAtomicResults(op, rewriter, resultVals, threadPred, targetInfo,
+                          getTypeConverter());
     return success();
   }
 };
@@ -807,14 +895,10 @@ public:
   matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(),
-                                 !atomicResultHasOrderingBarrier(op), rewriter,
-                                 targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     MLIRContext *ctx = rewriter.getContext();
 
-    auto moduleOp = op->getParentOfType<ModuleOp>();
-    assert(moduleOp && "Parent ModuleOp not found for AtomicRMWOp");
     auto atomicRmwAttr = op.getAtomicRmwOp();
     const bool useRed = op.getResult().use_empty() &&
                         atomicRmwAttr != RMWOp::XCHG &&
@@ -911,13 +995,15 @@ public:
             ScopeMap[op.getScope()]);
 
         resultVals[i] = loadAcquireOp;
-        finalizeAtomicResults(op, rewriter, resultVals, valueElemTy, b, pred,
-                              targetInfo, getTypeConverter());
+        finalizeAtomicResults(op, rewriter, resultVals, pred, targetInfo,
+                              getTypeConverter());
         return success();
       }
 
-      // Let LLVM handle compare+swap loop; branch-based pred should be fine
-      if (valueElemTy.isBF16() && getNVIDIAComputeCapability(moduleOp) < 90) {
+      // LLVM's atomicrmw is unconditional. Branch so only active lanes enter
+      // the CAS loop for BF16 add.
+      if (pred && valueElemTy.isBF16() &&
+          !targetInfo.supportNativeBF16AtomicAdd()) {
         assert(vec == 1 && packed == 1);
         // Lower atomic bin-op and sem to LLVM
         auto llvmAtomicBinOp = matchAtomicOp(atomicRmwAttr);
@@ -942,11 +1028,11 @@ public:
 
         // Codegen the atomic-rmw instruction(s)
         rewriter.setInsertionPointToEnd(atomicBlock);
-        Value atom =
-            LLVM::AtomicRMWOp::create(rewriter, loc, *llvmAtomicBinOp, rmwPtr,
-                                      valElements[i], *llvmAtomicMemOrdering,
-                                      StringRef("device"))
-                .getResult();
+        Value atom = LLVM::AtomicRMWOp::create(
+                         rewriter, loc, *llvmAtomicBinOp, rmwPtr,
+                         valElements[i], *llvmAtomicMemOrdering,
+                         targetInfo.getAtomicSyncScope(op.getScope()))
+                         .getResult();
         LLVM::BrOp::create(rewriter, loc, atom, endBlock);
         rewriter.setInsertionPointToStart(endBlock);
         resultVals[i] = endBlock->getArgument(0);
@@ -957,11 +1043,9 @@ public:
       rmwVals.reserve(vec > 1 ? vec : packed);
       for (unsigned ii = 0; ii < (vec > 1 ? vec : packed); ++ii)
         rmwVals.push_back(valElements[i + ii]);
-      auto old = NVIDIA::emitPtxAtomicRMWImpl(
+      auto old = NVIDIA::emitAtomicRMW(
           rewriter, loc, valueElemTy, rmwPtr, rmwVals, atomicRmwAttr,
-          op.getSem(), stringifyMemSyncScope(op.getScope()).str(), pred, vec,
-          packed, NVIDIA::PtxAtomicAddrSpace::Global,
-          useRed ? NVIDIA::PtxAtomicInstr::Red : NVIDIA::PtxAtomicInstr::Atom);
+          op.getSem(), op.getScope(), pred, targetInfo, vec, packed, !useRed);
       if (failed(old))
         return failure();
       if (useRed)
@@ -989,8 +1073,8 @@ public:
       rewriter.eraseOp(op);
       return success();
     }
-    finalizeAtomicResults(op, rewriter, resultVals, valueElemTy, b, resultPred,
-                          targetInfo, getTypeConverter());
+    finalizeAtomicResults(op, rewriter, resultVals, resultPred, targetInfo,
+                          getTypeConverter());
     return success();
   }
 };
@@ -1190,9 +1274,13 @@ struct AsyncCopyGlobalToLocalOpConversion
                                   : IntegerAttr();
     int64_t l2PrefetchSize =
         l2PrefetchSizeAttr ? l2PrefetchSizeAttr.getInt() : 0;
+    // Keep the mask as PTX's ignore-source predicate. NVVM only accepts an
+    // integer source byte count.
+    bool useIntrinsic =
+        !llMask && !l2PolicyReg && !l2PrefetchSize && !threadPred;
 
     auto emitCpAsync = [&b, threadPred, ptrTy, l2PolicyReg, l2PrefetchSize,
-                        cacheModifier = cachePolicy->modifier,
+                        useIntrinsic, cacheModifier = cachePolicy->modifier,
                         hasMask =
                             bool(llMask)](RewriterBase &rewriter, Location loc,
                                           ArrayRef<Value> vals, Value shmemAddr,
@@ -1214,6 +1302,20 @@ struct AsyncCopyGlobalToLocalOpConversion
       auto structElem = vals[startIdx];
       auto srcElem = b.extract_val(ptrTy, structElem, 0);
       auto maskElem = b.extract_val(i1_ty, structElem, 1);
+
+      // NVVM supports copies without instruction predicates or cache hints.
+      if (useIntrinsic) {
+        Value globalPtr = srcElem;
+        if (cast<LLVM::LLVMPointerType>(srcElem.getType()).getAddressSpace() !=
+            1)
+          globalPtr = b.addrspacecast(ptr_ty(ctx, 1), srcElem);
+        auto modifier = srcCacheModifier == CacheModifier::CG
+                            ? NVVM::LoadCacheModifierKind::CG
+                            : NVVM::LoadCacheModifierKind::CA;
+        NVVM::CpAsyncOp::create(rewriter, loc, shmemAddr, globalPtr, nBytes,
+                                modifier, Value());
+        return {};
+      }
 
       PTXBuilder ptxBuilder;
       auto &copyAsyncOp =
@@ -1254,7 +1356,7 @@ struct AsyncCopyGlobalToLocalOpConversion
     if (toOffset) {
       auto smemPtrTy = ptr_ty(ctx, targetInfo.getSharedAddressSpace());
       ttg::forEachMixedRadixSharedRun(
-          loc, rewriter, srcLayout, *toOffset, maxVec,
+          loc, rewriter, srcLayout, *toOffset, maxVec, /*origin=*/{},
           [&](int32_t reg, Value offset, auto) {
             emitCpAsync(rewriter, loc, vals,
                         b.gep(smemPtrTy, resElemTy, smemObj.getBase(), offset),
@@ -1648,39 +1750,23 @@ struct AsyncTMAPrefetchOpConversion
 
     int rank = op.getCoord().size();
     Value pred = adaptor.getPred();
-    // Only one thread per warp issues the prefetch.
+    // One elected thread of warp 0 of the CTA, or of the warp-specialized
+    // partition, issues the prefetch.
+    int warpSize = ttg::TritonGPUDialect::getThreadsPerWarp(
+        op->getParentOfType<ModuleOp>());
+    Value id = getThreadId(rewriter, loc);
+    pred = b.and_(pred, b.icmp_ult(id, b.i32_val(warpSize)));
     pred = b.and_(pred, LLVM::NVIDIA::createElectPredicate(loc, rewriter));
 
-    auto voidTy = void_ty(op->getContext());
-    ::mlir::triton::PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *> operands = {
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l")};
-
-    std::string inst = "@$0 cp.async.bulk.prefetch.tensor." +
-                       std::to_string(rank) + "d.L2.global";
-    if (l2PolicyReg)
-      inst += ".L2::cache_hint";
-    inst += " [$1, {";
-
-    int operandIdx = 2;
-    for (int i = 0; i < rank; i++) {
-      Value coord = adaptor.getCoord()[rank - i - 1];
-      operands.push_back(ptxBuilder.newOperand(coord, "r"));
-      inst += "$" + std::to_string(operandIdx++);
-      if (i != rank - 1)
-        inst += ", ";
-    }
-    inst += "}]";
-    if (l2PolicyReg) {
-      operands.push_back(ptxBuilder.newOperand(l2PolicyReg, "l"));
-      inst += ", $" + std::to_string(operandIdx++);
-    }
-    inst += ";";
-
-    auto &prefetch = *ptxBuilder.create<>(inst);
-    prefetch(operands, /*onlyAttachMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    SmallVector<Value> coords(llvm::reverse(adaptor.getCoord()));
+    emitPredicated(rewriter, loc, pred, {}, [&] {
+      NVVM::CpAsyncBulkTensorPrefetchOp::create(
+          rewriter, loc, adaptor.getDesc(), coords, /*im2colOffsets=*/{},
+          NVVM::TMALoadModeAttr::get(rewriter.getContext(),
+                                     NVVM::TMALoadMode::TILE),
+          l2PolicyReg);
+      return SmallVector<Value>{};
+    });
 
     rewriter.eraseOp(op);
     return success();
@@ -1712,25 +1798,19 @@ struct PrefetchOpConversion
     if (llMask)
       maskElems = unpackLLElements(loc, llMask, rewriter);
 
-    auto cache = op.getCache();
-    std::string cacheLevel = (cache == triton::CacheModifier::CA) ? "L1" : "L2";
+    auto cacheLevel = NVVM::PrefetchCacheLevelAttr::get(
+        rewriter.getContext(), op.getCache() == triton::CacheModifier::CA
+                                   ? NVVM::PrefetchCacheLevel::L1
+                                   : NVVM::PrefetchCacheLevel::L2);
 
     for (size_t i = 0; i < ptrElems.size(); ++i) {
-      ::mlir::triton::PTXBuilder ptxBuilder;
-      std::string inst = "@$0 prefetch.global." + cacheLevel + " [$1];";
-
-      Value mask;
-      if (!maskElems.empty()) {
-        mask = maskElems[i];
-      } else {
-        mask = b.int_val(1, 1);
-      }
-
-      auto &prefetch = *ptxBuilder.create<>(inst);
-      prefetch({ptxBuilder.newOperand(mask, "b"),
-                ptxBuilder.newOperand(ptrElems[i], "l")},
-               /*onlyAttachMLIRArgs=*/true);
-      ptxBuilder.launch(rewriter, loc, voidTy);
+      Value mask = maskElems.empty() ? Value() : maskElems[i];
+      emitPredicated(rewriter, loc, mask, {}, [&] {
+        NVVM::PrefetchOp::create(rewriter, loc, cacheLevel,
+                                 /*evictPriority=*/nullptr, ptrElems[i],
+                                 /*predicate=*/Value(), /*tensormap=*/nullptr);
+        return SmallVector<Value>{};
+      });
     }
 
     rewriter.eraseOp(op);
@@ -1762,7 +1842,6 @@ convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
   int numWarps = ttg::lookupNumWarps(op);
   int warpSize = ttg::TritonGPUDialect::getThreadsPerWarp(mod);
   Value warpID = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
-  auto shapePerCTA = ttg::getShapePerCTA(srcTy);
 
   auto rank = coords.size();
 
@@ -1811,12 +1890,8 @@ convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
 
     auto offsets = applyLinearLayout(loc, rewriter, msgToOffset,
                                      {{kMsg, copyIdxVal}, {kBlock, ctaId}});
-    bool fp4Padded = nvidia_gpu::isFp4Padded(srcTy.getEncoding());
     for (int i = 0; i < rank; i++) {
       Value coord = coords[rank - i - 1];
-      if (fp4Padded && i == 0) {
-        coord = b.mul(coord, b.i32_val(2));
-      }
       if (i < offsets.size())
         coord = b.add(coord, offsets[offsets.size() - i - 1].second);
       operands.push_back(ptxBuilderTMA.newOperand(coord, "r"));
@@ -1944,25 +2019,10 @@ private:
   int computeCapability;
 };
 
-static LinearLayout getUnswizzledLayout(triton::gpu::MemDescType type) {
-  auto mmaEncoding = dyn_cast<NVMMASharedEncodingAttr>(type.getEncoding());
-  if (!mmaEncoding) {
-    assert(isa<ttg::SwizzledSharedEncodingAttr>(type.getEncoding()));
-    return ttg::toLinearLayout(type);
-  }
-  // TMA gather/scatter only supports tiled mode
-  return ttg::nvmmaSharedToLinearLayout(
-      ttg::dropPipeliningDim(type.getAllocShape(), type.getEncoding()),
-      mmaEncoding, ttg::TMAMode::Tiled, /*disableSwizzle=*/true);
-}
-
-// This function is shared between the TMA gather and scatter lowerings. It
-// handles the logic for iterating over the x offset values in groups of 4
-// consecutive indices and mapping them to the appropriate shared memory offset.
-//
-// This invokes a callback with the predicate, shared memory offset, y offset,
-// and x offsets.
-static LogicalResult iterateGatherScatterIndices(
+// Iterates groups of four consecutive x-offset entries and their column
+// messages. Calls callback(pred, shMemPtr, targetCTA, yOffset, xOffsets) for
+// each message.
+static void iterateGatherScatterIndices(
     Operation *op, ConversionPatternRewriter &rewriter,
     const TypeConverter &typeConverter,
     mlir::TypedValue<RankedTensorType> xCoords,
@@ -1980,79 +2040,20 @@ static LogicalResult iterateGatherScatterIndices(
   StringAttr kWarp = str_attr("warp");
   StringAttr kBlock = str_attr("block");
 
-  // Each warp can issue a distinct `gather4` instruction that loads 4 rows into
-  // consecutive shared memory. Thus, the layout of the x offsets must be such
-  // that 4 consecutive elements are broadcasted to a warp.
-  LinearLayout xCoordsLayout = triton::gpu::toLinearLayout(xCoords.getType());
-  xCoordsLayout = xCoordsLayout.removeZeroBasesAlongDim(kRegister);
-  if (xCoordsLayout.getInDimSize(kRegister) < 4)
-    return op->emitError("must have at least 4 x offsets per warp");
-  // Check that the first two bases are [1] and [2].
-  for (unsigned i : {0, 1}) {
-    if (xCoordsLayout.getBasis(kRegister, i).front() != (1 << i))
-      return op->emitError(
-          "x offsets are not grouped by 4 contiguous elements");
-  }
+  auto layouts =
+      ttng::getTMAGatherScatterLayouts(xCoords.getType(), smem.getType());
+  auto &msgToOffset = layouts.messageToPackedOffset;
+  auto &msgToShared = layouts.messageToShared;
+  unsigned numMessagesPerRow = layouts.numMessagesPerRow;
+  unsigned msgSize = layouts.messageSize;
+  unsigned warpMask = layouts.warpBroadcastMask;
 
-  triton::gpu::MemDescType smemType = smem.getType();
-  // `NVMMASharedEncodingAttr` means the core matrix tiles are placed next to
-  // each other in shared memory, which lines up with how `gather4` loads data.
-  auto enc = dyn_cast<NVMMASharedEncodingAttr>(smemType.getEncoding());
-  if (!enc)
-    return op->emitError("requires dst encoding NVMMASharedEncodingAttr");
-  if (enc.getFp4Padded())
-    yOffsetValue = b.mul(yOffsetValue, b.i32_val(2));
+  auto smemType = smem.getType();
   Type llvmElemTy = typeConverter.convertType(smemType.getElementType());
   auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, smemObjValue,
                                                        llvmElemTy, rewriter);
   bool crossCTA =
       LLVM::SharedMemoryObject::getMaskSpanOffsetsAndBlocks(smemType).second;
-
-  unsigned threadsPerWarp = xCoordsLayout.getInDimSize(kLane);
-
-  // Each gather4 instructions reads contigDimSize columns, 4 rows at a time.
-  // TMA gather/scatter only supports tiled mode
-  auto shapePerCTA = ttg::getShapePerCTA(smemType);
-  auto tmaBlockShape = ttng::getTMABlockShape(smemType, /*packedSize=*/true,
-                                              ttg::TMAMode::Tiled);
-  unsigned innerBlockSize = shapePerCTA.back();
-  unsigned contigDimSize = tmaBlockShape.back();
-  unsigned numMessagesPerRow = ceil<unsigned>(innerBlockSize, contigDimSize);
-
-  // `xCoordsLayout` maps the register ID into dim0. Tile dim1 by adding a new
-  // dimension representing the TMA message ID.
-  assert(innerBlockSize % numMessagesPerRow == 0);
-  unsigned msgSize = innerBlockSize / numMessagesPerRow;
-  // An NPOT row is whole boxes (getNpotTMAUnsupportedReason) of the pow2 alloc
-  // shape that the shared layout spans, so plan the pow2 alloc shape's messages
-  // and issue the first numMessagesPerRow.
-  LinearLayout msgToCol = LinearLayout::strided1D(
-      llvm::PowerOf2Ceil(numMessagesPerRow), msgSize, kMsg, kDim1);
-  LinearLayout msgToOffset =
-      getMsgToPackedOffsetLayout(smemType, ttg::TMAMode::Tiled);
-  LinearLayout msgLayout = xCoordsLayout * msgToCol;
-  auto msgBases = msgLayout.getBases();
-  for (auto [bit, basis] : llvm::enumerate(msgBases[kBlock]))
-    basis.back() = msgToOffset.getBasis(kBlock, bit, kDim1);
-  auto msgOutDims = msgLayout.getOutDims();
-  msgOutDims[msgLayout.getOutDimIndex(kDim1)].second =
-      llvm::PowerOf2Ceil(smemType.getShape().back());
-  msgLayout = LinearLayout(std::move(msgBases), msgOutDims,
-                           /*requireSurjective=*/false);
-
-  // `gather4` will put the segments of the 4 rows consecutively in
-  // shared memory. However, if the 4 rows are smaller than the shared memory
-  // swizzle tile size, e.g. [4, 32] vs. [8, 32], then, for example, the address
-  // of the 0th element of row 4 will not be at the start of the segment.
-  LinearLayout sharedLayout = getUnswizzledLayout(smemType);
-  LinearLayout msgToShared =
-      invertAndComposeLocal(sharedLayout, msgLayout, {kBlock});
-
-  // If there are too few rows, warps will have redundant data.
-  auto freeVars = xCoordsLayout.getFreeVariableMasks();
-  unsigned warpMask = freeVars[kWarp];
-  if (freeVars[kLane] != (threadsPerWarp - 1))
-    return op->emitError("x offsets must be broadcasted across each warp");
 
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
   Value blockId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
@@ -2098,8 +2099,6 @@ static LogicalResult iterateGatherScatterIndices(
                ArrayRef(xOffsets).slice(regId, 4));
     };
   }
-
-  return success();
 }
 
 struct AsyncTMAGatherOpConversion
@@ -2170,54 +2169,77 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
   // Callback to generate the gather4 instruction.
   auto callback = [&](Value pred, Value shMemPtr, Value targetCTA,
                       Value yOffset, ArrayRef<Value> xOffsets) {
-    std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::gather4";
-    tmaInst += ctaGroup;
-    tmaInst += ".shared::";
     bool clusterScope =
         multicast || crossCTA || (crossCTABarrier && !getModuleTwoCTAs(op));
-    tmaInst += clusterScope ? "cluster" : "cta";
-    tmaInst += ".global.mbarrier::complete_tx::bytes";
-    if (multicast)
-      tmaInst += ".multicast::cluster";
-    if (*l2Policy)
-      tmaInst += ".L2::cache_hint";
-    tmaInst += " [$1], [$2, {$3, $4, $5, $6, $7}], [$8]";
-    if (multicast)
-      tmaInst += ", $9";
-    if (*l2Policy)
-      tmaInst += multicast ? ", $10" : ", $9";
-    tmaInst += ";";
-
-    PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *, 9> operands{
-        // clang-format off
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(shMemPtr, "r"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l"),
-        ptxBuilder.newOperand(yOffset, "r")
-        // clang-format on
-    };
-    for (Value xOffset : xOffsets)
-      operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
-    operands.push_back(ptxBuilder.newOperand(barrierPtr, "r"));
-    if (multicast) {
-      auto multicastMask = LLVM::NVIDIA::createTMAMulticastMask(
-          loc, rewriter, maskCGABroadcast, targetCTA);
-      operands.push_back(ptxBuilder.newOperand(multicastMask, "h"));
+    // NVVM's shared::cta form has no cta_group operand.
+    if (!clusterScope && !ctaGroup.empty()) {
+      std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::gather4" +
+                            ctaGroup +
+                            ".shared::cta.global.mbarrier::complete_tx::bytes";
+      if (*l2Policy)
+        tmaInst += ".L2::cache_hint";
+      tmaInst += " [$1], [$2, {$3, $4, $5, $6, $7}], [$8]";
+      if (*l2Policy)
+        tmaInst += ", $9";
+      tmaInst += ";";
+      PTXBuilder ptxBuilder;
+      SmallVector<PTXBuilder::Operand *, 9> operands{
+          ptxBuilder.newOperand(pred, "b"),
+          ptxBuilder.newOperand(shMemPtr, "r"),
+          ptxBuilder.newOperand(adaptor.getDesc(), "l"),
+          ptxBuilder.newOperand(yOffset, "r")};
+      for (Value xOffset : xOffsets)
+        operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
+      operands.push_back(ptxBuilder.newOperand(barrierPtr, "r"));
+      if (*l2Policy)
+        operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
+      auto &tma = *ptxBuilder.create(tmaInst);
+      tma(operands, /*attachOnlyMLIRArgs=*/true);
+      ptxBuilder.launch(rewriter, loc, voidTy);
+      return;
     }
-    if (*l2Policy)
-      operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
-
-    auto &tma = *ptxBuilder.create(tmaInst);
-    tma(operands, /*attachOnlyMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value dst = shMemPtr;
+    if (clusterScope &&
+        cast<LLVM::LLVMPointerType>(dst.getType()).getAddressSpace() != 7)
+      dst = b.inttoptr(ptr_ty(rewriter.getContext(), 7),
+                       Value(b.ptrtoint(i32_ty, dst)));
+    // The intrinsic takes the barrier as a shared::cta pointer; a barrier
+    // mapped into the cluster window keeps the same 32-bit address.
+    Value mbar = barrierPtr;
+    if (cast<LLVM::LLVMPointerType>(mbar.getType()).getAddressSpace() != 3)
+      mbar = b.inttoptr(ptr_ty(rewriter.getContext(), 3),
+                        Value(b.ptrtoint(i32_ty, mbar)));
+    SmallVector<Value> coords{yOffset};
+    llvm::append_range(coords, xOffsets);
+    Value mask;
+    if (multicast) {
+      mask = LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter,
+                                                  maskCGABroadcast, targetCTA);
+      // The PTX operand is a 16-bit CTA mask.
+      if (!mask.getType().isInteger(16))
+        mask = b.trunc(i16_ty, mask);
+    }
+    NVVM::CTAGroupKindAttr group;
+    if (!ctaGroup.empty())
+      group = NVVM::CTAGroupKindAttr::get(rewriter.getContext(),
+                                          ctaGroup == ".cta_group::1"
+                                              ? NVVM::CTAGroupKind::CTA_1
+                                              : NVVM::CTAGroupKind::CTA_2);
+    Value policy = *l2Policy;
+    emitPredicated(rewriter, loc, pred, {}, [&]() -> SmallVector<Value> {
+      NVVM::CpAsyncBulkTensorGlobalToSharedClusterOp::create(
+          rewriter, loc, dst, adaptor.getDesc(), coords, mbar,
+          /*im2colOffsets=*/{}, mask, policy, NVVM::TMALoadMode::TILE_GATHER4,
+          /*isCTAOnly=*/!clusterScope, group, /*predicate=*/Value());
+      return {};
+    });
   };
 
-  if (failed(iterateGatherScatterIndices(
-          op, rewriter, *getTypeConverter(), op.getXOffsets(), op.getResult(),
-          adaptor.getResult(), adaptor.getXOffsets(), adaptor.getYOffset(),
-          pred, callback)))
-    return failure();
+  iterateGatherScatterIndices(op, rewriter, *getTypeConverter(),
+                              op.getXOffsets(), op.getResult(),
+                              adaptor.getResult(), adaptor.getXOffsets(),
+                              adaptor.getYOffset(), pred, callback);
 
   rewriter.eraseOp(op);
   return success();
@@ -2246,7 +2268,6 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
     return failure();
   Location loc = op.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  LLVM::LLVMVoidType voidTy = void_ty(op->getContext());
   auto kBlock = StringAttr::get(op.getContext(), "block");
   Value pred = b.true_val();
   uint32_t maskCGABroadcast = ttg::toLinearLayout(op.getSrc().getType())
@@ -2263,39 +2284,23 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
   // Callback to generate the scatter4 instruction.
   auto callback = [&](Value pred, Value shMemPtr, Value, Value yOffset,
                       ArrayRef<Value> xOffsets) {
-    std::string tmaInst = "@$0 cp.async.bulk.tensor.2d.tile::scatter4.global"
-                          ".shared::cta.bulk_group";
-    if (*l2Policy)
-      tmaInst += ".L2::cache_hint";
-    tmaInst += " [$1, {$2, $3, $4, $5, $6}], [$7]";
-    if (*l2Policy)
-      tmaInst += ", $8";
-    tmaInst += ";";
-
-    PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *, 8> operands{
-        // clang-format off
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(adaptor.getDesc(), "l"),
-        ptxBuilder.newOperand(yOffset, "r")
-        // clang-format on
-    };
-    for (Value xOffset : xOffsets)
-      operands.push_back(ptxBuilder.newOperand(xOffset, "r"));
-    operands.push_back(ptxBuilder.newOperand(shMemPtr, "r"));
-    if (*l2Policy)
-      operands.push_back(ptxBuilder.newOperand(*l2Policy, "l"));
-
-    auto &tma = *ptxBuilder.create(tmaInst);
-    tma(operands, /*attachOnlyMLIRArgs=*/true);
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    SmallVector<Value> coords{yOffset};
+    llvm::append_range(coords, xOffsets);
+    Value policy = *l2Policy;
+    emitPredicated(rewriter, loc, pred, {}, [&]() -> SmallVector<Value> {
+      NVVM::CpAsyncBulkTensorSharedCTAToGlobalOp::create(
+          rewriter, loc, adaptor.getDesc(), shMemPtr, coords, policy,
+          NVVM::TMAStoreModeAttr::get(rewriter.getContext(),
+                                      NVVM::TMAStoreMode::TILE_SCATTER4),
+          /*predicate=*/Value());
+      return {};
+    });
   };
 
-  if (failed(iterateGatherScatterIndices(
-          op, rewriter, *getTypeConverter(), op.getXOffsets(), op.getSrc(),
-          adaptor.getSrc(), adaptor.getXOffsets(), adaptor.getYOffset(), pred,
-          callback)))
-    return failure();
+  iterateGatherScatterIndices(op, rewriter, *getTypeConverter(),
+                              op.getXOffsets(), op.getSrc(), adaptor.getSrc(),
+                              adaptor.getXOffsets(), adaptor.getYOffset(), pred,
+                              callback);
 
   // TODO: Separate the syncronizations operations into separate TTGIR ops to
   // be able to schedule them at the high level.
