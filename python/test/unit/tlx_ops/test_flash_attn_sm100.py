@@ -468,3 +468,13 @@ def test_flash_attn_bwd_pinned_config(num_ctas, causal, HEAD_DIM, dtype_name, mo
         rel_l2 = torch.linalg.vector_norm(got.float() - want.float()) / torch.linalg.vector_norm(want.float())
         assert rel_l2 < REL_PRECISION[dtype]
     assert compiled[0].n_spills == 0, f"_attn_bwd_ws uses {4 * compiled[0].n_spills} bytes of local memory per thread"
+
+
+def test_flash_attn_short_causal_masked_stripe():
+    from triton.tlx.ops import flash_attn
+
+    q, k, v = _qkv(64, 16, 512, 128, torch.bfloat16, requires_grad=True)
+    out = flash_attn(q, k, v, causal=True, space="smoke")
+    _assert_close(out, _sdpa(q, k, v, True), q.dtype)
+    for grad in torch.autograd.grad(out[:, :, :128].sum(), (k, v)):
+        assert grad[:, :, 128:].count_nonzero().item() == 0
