@@ -13,6 +13,8 @@ Two kernels cover the token range:
   token, so all CUs stream the weight and there is no cross-program reduction.
 - Above that, BF16 MFMA tiles split K over programs; a second launch adds the per-split partials in split order, so
   the result is deterministic. Small token counts use many splits to keep every CU busy; large ones use few.
+  From ``TLX_MIN_TOKENS`` tokens the MFMA kernel is a TLX kernel on 256 x 128 tiles: x and the fp32 weight go to LDS by
+  direct copies in conflict-free layouts, and each of the four waves splits only its own 32 weight columns.
 
 The accumulation order depends on the token count's bucket, so the logits of a token may differ in the last bits
 between batch sizes.
@@ -23,6 +25,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.tlx as tlx
 from triton.language.extra import libdevice
 
 GEMV_MAX_TOKENS = 9
@@ -152,11 +155,141 @@ def _reduce_splits_kernel(P, OUT, MN, SPLITS: tl.constexpr, BLOCK: tl.constexpr,
     tl.store(OUT + offs, acc, mask=mask)
 
 
+# Above this many tokens (with E a multiple of 128) the MFMA kernel is the TLX kernel below.
+TLX_MIN_TOKENS = 4096
+# x tile [128 tokens, 32 K] bf16, 64-byte rows. A 1 KB direct copy holds 16 rows; the 16 rows one MFMA A-operand read
+# (ds_read_b128, 16 lanes per pass) touches sit 4 per block in 4 consecutive blocks, and 16 bytes of padding per block
+# shift each block by 4 banks, so the 16 lanes hit 16 distinct 4-bank groups.
+_X_LAYOUT = tlx.padded_shared_layout_encoding.with_bases(
+    [[512, 8]],
+    [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [2, 0], [16, 0], [32, 0], [4, 0], [8, 0], [64, 0]],
+    [128, 32],
+)
+# Weight tile [128 experts, 32 K] fp32, 128-byte rows, 8 per 1 KB block: the 16 rows of one B-operand pass sit 2 per
+# block in 8 consecutive blocks, again shifted 4 banks per block.
+_W_LAYOUT = tlx.padded_shared_layout_encoding.with_bases(
+    [[256, 4]],
+    [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [16, 0], [32, 0], [2, 0], [4, 0], [8, 0], [64, 0]],
+    [128, 32],
+)
+
+
+@triton.jit
+def _tlx_load(X, W, xt_s, xb_s, w_s, slot: tl.constexpr, k, xt_off, xb_off, w_off):
+    tlx.buffer_load_to_local(xt_s[slot], X + k, xt_off)
+    tlx.buffer_load_to_local(xb_s[slot], X + k, xb_off)
+    tlx.buffer_load_to_local(w_s[slot], W + k, w_off)
+    tlx.async_load_commit_group()
+
+
+@triton.jit
+def _tlx_step(xt_s, xb_s, w_s, slot: tl.constexpr, acc_t, acc_b, dot_a: tl.constexpr, dot_b: tl.constexpr):
+    """One 32-wide K step: the weight tile is split into its exact three bf16 parts in registers (as mfma_tile) and
+    both 128-row halves of x accumulate hi, mid and lo in that order."""
+    w = tlx.local_load(tlx.local_trans(w_s[slot]), layout=dot_b, relaxed=True)
+    a_t = tlx.local_load(xt_s[slot], layout=dot_a, relaxed=True)
+    hi = w.to(tl.bfloat16)
+    rest = w - hi.to(tl.float32)
+    mid = rest.to(tl.bfloat16)
+    lo = (rest - mid.to(tl.float32)).to(tl.bfloat16)
+    acc_t = tl.dot(a_t, hi, acc_t)
+    acc_t = tl.dot(a_t, mid, acc_t)
+    acc_t = tl.dot(a_t, lo, acc_t)
+    a_b = tlx.local_load(xb_s[slot], layout=dot_a, relaxed=True)
+    acc_b = tl.dot(a_b, hi, acc_b)
+    acc_b = tl.dot(a_b, mid, acc_b)
+    acc_b = tl.dot(a_b, lo, acc_b)
+    return acc_t, acc_b
+
+
+@triton.jit
+def _tlx_mfma_kernel(X, W, P, M, stride_x, N: tl.constexpr, K: tl.constexpr, K_PER_SPLIT: tl.constexpr,
+                     NBUF: tl.constexpr, x_layout: tl.constexpr, w_layout: tl.constexpr):
+    """Split ``pid_k``'s partial logits of a 256-token x 128-expert tile on 4 waves, one per SIMD, each owning all 256
+    rows and 32 experts ([1, 4] MFMA layout), so each wave splits only its own 32 weight columns. x (two 128-row
+    halves) and the fp32 weight go to LDS by direct copies, NBUF slots filled NBUF - 1 steps ahead. Programs are
+    numbered so that each XCD (workgroup i -> XCD i % 8) holds consecutive tiles of one K split: the split's x and
+    weight slices are read into one L2."""
+    BN: tl.constexpr = 128
+    BK: tl.constexpr = 32
+    NN: tl.constexpr = N // BN
+    pid = tl.program_id(0)
+    q = (pid % 8) * (tl.num_programs(0) // 8) + pid // 8
+    num_m = tl.cdiv(M, 256)
+    pid_n = q % NN
+    pid_m = (q // NN) % num_m
+    pid_k = q // (NN * num_m)
+    mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 32], True, [1, 4])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    xt_s = tlx.local_alloc((128, BK), tl.bfloat16, NBUF, layout=x_layout)
+    xb_s = tlx.local_alloc((128, BK), tl.bfloat16, NBUF, layout=x_layout)
+    w_s = tlx.local_alloc((BN, BK), tl.float32, NBUF, layout=w_layout)
+    row0 = pid_m * 256
+    kk = tl.arange(0, BK)
+    # Rows past M read row M - 1; their results are not stored.
+    xt_off = tl.minimum(row0 + tl.arange(0, 128), M - 1)[:, None] * stride_x + kk[None, :]
+    xb_off = tl.minimum(row0 + 128 + tl.arange(0, 128), M - 1)[:, None] * stride_x + kk[None, :]
+    w_off = (pid_n * BN + tl.arange(0, BN))[:, None] * K + kk[None, :]
+    k = pid_k * K_PER_SPLIT
+    acc_t = tlx.zeros((128, BN), tl.float32, layout=mma)
+    acc_b = tlx.zeros((128, BN), tl.float32, layout=mma)
+    STEPS: tl.constexpr = K_PER_SPLIT // BK
+    for s in tl.static_range(NBUF - 1):
+        _tlx_load(X, W, xt_s, xb_s, w_s, s, k, xt_off, xb_off, w_off)
+        k += BK
+    # Each step refills the slot read in the previous step (one group), then wait(NBUF - 1) completes its own slot.
+    for _ in tl.range(0, STEPS - NBUF, NBUF, num_stages=1):
+        for s in tl.static_range(NBUF):
+            _tlx_load(X, W, xt_s, xb_s, w_s, (s + NBUF - 1) % NBUF, k, xt_off, xb_off, w_off)
+            k += BK
+            tlx.async_load_wait_group(NBUF - 1)
+            acc_t, acc_b = _tlx_step(xt_s, xb_s, w_s, s, acc_t, acc_b, dot_a, dot_b)
+    for s in tl.static_range(NBUF):
+        if s == 0:
+            _tlx_load(X, W, xt_s, xb_s, w_s, NBUF - 1, k, xt_off, xb_off, w_off)
+            tlx.async_load_wait_group(NBUF - 1)
+        else:
+            tlx.async_load_wait_group(NBUF - 1 - s)
+        acc_t, acc_b = _tlx_step(xt_s, xb_s, w_s, s, acc_t, acc_b, dot_a, dot_b)
+    cols = pid_n * BN + tl.arange(0, BN)
+    rows_t = row0 + tl.arange(0, 128)
+    tl.store(P + (pid_k * M + rows_t)[:, None] * N + cols[None, :], acc_t, mask=(rows_t < M)[:, None])
+    rows_b = rows_t + 128
+    tl.store(P + (pid_k * M + rows_b)[:, None] * N + cols[None, :], acc_b, mask=(rows_b < M)[:, None])
+
+
+def tlx_config(T: int, E: int, K: int):
+    """(splits, slots) of the TLX kernel, or None for the Triton MFMA kernel. Splits: the largest power of two that
+    keeps the 256 x 128 tiles within one wave of the 256 CUs; 4 LDS slots once a split is 4096 wide or more."""
+    if T < TLX_MIN_TOKENS or E % 128 or (T - 1) * K + K >= INT32_OFFSETS:
+        return None
+    tiles = triton.cdiv(T, 256) * (E // 128)
+    splits = 1
+    while tiles * splits * 2 <= 256 and K % (splits * 2 * 32 * 4) == 0:
+        splits *= 2
+    nbuf = 4 if K // splits >= 4096 else 2
+    if K % (splits * 32 * nbuf) or splits * T * E >= INT32_OFFSETS:
+        return None
+    return splits, nbuf
+
+
 def router_gemm_partials(x, weight, out=None):
     """The MFMA kernel's output for ``T > GEMV_MAX_TOKENS``: ``(out, 1)`` when the bucket does not split K, else
     ``(partials, splits)`` with ``partials`` fp32 ``(splits, T, E)``, to be added in split order."""
     T, K = x.shape
     E = weight.shape[0]
+    tlx_cfg = tlx_config(T, E, K)
+    if tlx_cfg is not None and (T - 1) * x.stride(0) + K < INT32_OFFSETS:
+        splits, nbuf = tlx_cfg
+        if splits == 1 and out is not None:
+            partials = out
+        else:
+            partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
+        grid = (triton.cdiv(T, 256) * (E // 128) * splits, )
+        _tlx_mfma_kernel[grid](x, weight, partials, T, x.stride(0), E, K, K // splits, nbuf, _X_LAYOUT, _W_LAYOUT,
+                               num_warps=4, num_stages=1, schedule_hint="mfma-schedule")
+        return partials, splits
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
     row64 = (T - 1) * x.stride(0) + K >= INT32_OFFSETS
