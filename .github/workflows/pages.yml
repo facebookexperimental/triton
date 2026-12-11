@@ -8,7 +8,7 @@ name: Pages
 # source rather than carried over from a previous deploy:
 #   /                  website/content/*.md via generate_tlx_site.py
 #   /nightly/simple/   the rolling 'nightly' release, via the releases API
-#   /bench/            the 'tlx-ops-bench' release, via tlx_ops_bench_dashboard.py
+#   /bench/            summaries and annotations from 'tlx-ops-bench', via tlx_ops_bench_dashboard.py
 #   /ci/               the 'ci-health' release, via ci_health.py
 on:
   push:
@@ -21,7 +21,6 @@ on:
       - '.github/scripts/nightly_gen_simple_index.py'
       - '.github/scripts/tlx_ops_bench_dashboard.py'
       - '.github/scripts/tlx_ops_bench_dashboard.html'
-      - '.github/scripts/tlx_ops_bench_annotations.json'
       - '.github/scripts/ci_health.py'
       - '.github/scripts/ci_health_rules.py'
       - '.github/scripts/ci_health_dashboard.html'
