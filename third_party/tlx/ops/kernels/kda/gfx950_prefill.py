@@ -863,7 +863,7 @@ def _chain_groups_kernel(
     state_offsets = values[:, None] * K + keys[None, :]
     m_offsets = keys[:, None] * K + keys[None, :]
     state = tl.load(GroupEntry + (planes + sequence_head).to(tl.int64) * (V * K) + state_offsets)
-    for group in tl.range(1, num_groups - 1, num_stages=3):
+    for group in tl.range(1, num_groups - 1, num_stages=2):
         plane = (group * planes + sequence_head).to(tl.int64)
         transfer = tl.load(GroupM + plane * (K * K) + m_offsets)
         offset = tl.load(GroupB + plane * (V * K) + state_offsets)
