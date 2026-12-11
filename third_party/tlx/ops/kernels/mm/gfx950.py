@@ -28046,8 +28046,8 @@ def _fw_copy(dst, ptr, off, k_ok, MASKED: tl.constexpr):
 
 @triton.jit
 def _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, acc00, acc10, acc01, acc11,
-             acc02, acc12, a0, b0, ka, kb, kend, LDB, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr,
-             B1: tl.constexpr, B2: tl.constexpr, B_ROW: tl.constexpr, MASKED: tl.constexpr):
+             acc02, acc12, a0, b0, ka, kb, kend, k_last, LDB, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr,
+             B1: tl.constexpr, B2: tl.constexpr, B_ROW: tl.constexpr, MASKED: tl.constexpr, NOTAIL: tl.constexpr):
     """One K128 pair of the walk. Per K64 step: four MFMA groups, each followed by the next operand's LDS read and one
     copy group refilling the step's slot with the next pair. MASKED zero-fills the refilled columns from kend on (the
     copies of a K-tail walk's last, partial pair)."""
@@ -28056,34 +28056,45 @@ def _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off,
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
     BC2: tl.constexpr = B2 if B2 else 32
     for slot in tl.static_range(2):
-        k_ok = ka + tl.arange(0, 64) < kend
+        if NOTAIL:
+            # NOTAIL runs every pair through the body: the last pair's refills re-copy the last K64 step (L2 hits
+            # that nothing reads) instead of reading past the tensors' ends.
+            ka_c = tl.minimum(ka, k_last)
+            if B_ROW:
+                kb_c = ka_c * LDB
+            else:
+                kb_c = ka_c
+        else:
+            ka_c = ka
+            kb_c = kb
+        k_ok = ka_c + tl.arange(0, 64) < kend
         acc00 = tlx.amd_dot(a0, b0, acc00, register_class="agpr")
         tlx.async_load_wait_group(5)
         a1 = tlx.local_load(a1_s[slot], layout=dot_a, relaxed=True)
-        _fw_copy(b0_s[slot], B + kb, b0_off, tl.broadcast_to(k_ok[:, None], (64, B0)), MASKED)
+        _fw_copy(b0_s[slot], B + kb_c, b0_off, tl.broadcast_to(k_ok[:, None], (64, B0)), MASKED)
         tlx.async_load_commit_group()
         acc10 = tlx.amd_dot(a1, b0, acc10, register_class="agpr")
         tlx.async_load_wait_group(5)
         b1 = tlx.local_load(b1_s[slot], layout=dot_b, relaxed=True)
         if B2:
             b2 = tlx.local_load(b2_s[slot], layout=dot_b, relaxed=True)
-        _fw_copy(a0_s[slot], A + ka, a0_off, tl.broadcast_to(k_ok[None, :], (A0, 64)), MASKED)
+        _fw_copy(a0_s[slot], A + ka_c, a0_off, tl.broadcast_to(k_ok[None, :], (A0, 64)), MASKED)
         tlx.async_load_commit_group()
         acc01 = tlx.amd_dot(a0, b1, acc01, register_class="agpr")
         if B2:
             acc02 = tl.dot(a0, b2, acc02)
         tlx.async_load_wait_group(5)
         b0 = tlx.local_load(b0_s[1 - slot], layout=dot_b, relaxed=True)
-        _fw_copy(a1_s[slot], A + ka, a1_off, tl.broadcast_to(k_ok[None, :], (A1, 64)), MASKED)
+        _fw_copy(a1_s[slot], A + ka_c, a1_off, tl.broadcast_to(k_ok[None, :], (A1, 64)), MASKED)
         tlx.async_load_commit_group()
         acc11 = tlx.amd_dot(a1, b1, acc11, register_class="agpr")
         if B2:
             acc12 = tl.dot(a1, b2, acc12)
         tlx.async_load_wait_group(5)
         a0 = tlx.local_load(a0_s[1 - slot], layout=dot_a, relaxed=True)
-        _fw_copy(b1_s[slot], B + kb, b1_off, tl.broadcast_to(k_ok[:, None], (64, B1)), MASKED)
+        _fw_copy(b1_s[slot], B + kb_c, b1_off, tl.broadcast_to(k_ok[:, None], (64, B1)), MASKED)
         if B2:
-            _fw_copy(b2_s[slot], B + kb, b2_off, tl.broadcast_to(k_ok[:, None], (64, BC2)), MASKED)
+            _fw_copy(b2_s[slot], B + kb_c, b2_off, tl.broadcast_to(k_ok[:, None], (64, BC2)), MASKED)
         tlx.async_load_commit_group()
         ka += 64
         if B_ROW:
@@ -28096,9 +28107,13 @@ def _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off,
 @triton.jit
 def _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, kbeg, npairs, kend, LDB,
                  A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr, B2: tl.constexpr,
-                 B_ROW: tl.constexpr, K_TAIL: tl.constexpr):
+                 B_ROW: tl.constexpr, K_TAIL: tl.constexpr, NOTAIL: tl.constexpr):
     """The K walk over ``npairs`` K128 pairs whose first pair is already in LDS (_fw_prologue). With K_TAIL the last
-    pair may end past kend: its copies (issued by the pair before it) zero-fill those columns, which add nothing."""
+    pair may end past kend: its copies (issued by the pair before it) zero-fill those columns, which add nothing.
+
+    NOTAIL runs every pair through the loop body, the last pair's refills re-copying the last K64 step (L2 hits that
+    nothing reads), instead of a separately scheduled drain: LLVM assigned the drain's accumulators to other AGPRs
+    and copied them back with ~190 v_accvgpr_mov plus hazard s_nops (1 wave per SIMD issues each)."""
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 32], True, [2, 2])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
@@ -28117,19 +28132,32 @@ def _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_
     b0 = tlx.local_load(b0_s[0], layout=dot_b, relaxed=True)
     a0 = tlx.local_load(a0_s[0], layout=dot_a, relaxed=True)
     TAIL_PAIRS: tl.constexpr = 1 if K_TAIL else 0
-    for _ in tl.range(0, npairs - 1 - TAIL_PAIRS, 1, num_stages=1):
+    # NOTAIL runs the last whole pair through the body too (its refills re-copy the last step, clamped in _fw_pair);
+    # with K_TAIL the partial last pair gets its own masked call after the tail call.
+    k_last = kbeg + 128 * npairs - 64
+    for _ in tl.range(0, npairs - 1 - TAIL_PAIRS + (1 if NOTAIL and not K_TAIL else 0), 1, num_stages=1):
         acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb = _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off,
                                                                             a1_off, b0_off, b1_off, b2_off, acc00,
                                                                             acc10, acc01, acc11, acc02, acc12, a0, b0,
-                                                                            ka, kb, kend, LDB, A0, A1, B0, B1, B2,
-                                                                            B_ROW, False)
+                                                                            ka, kb, kend, k_last, LDB, A0, A1, B0, B1,
+                                                                            B2, B_ROW, False, NOTAIL)
     if K_TAIL:
         acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb = _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off,
                                                                             a1_off, b0_off, b1_off, b2_off, acc00,
                                                                             acc10, acc01, acc11, acc02, acc12, a0, b0,
-                                                                            ka, kb, kend, LDB, A0, A1, B0, B1, B2,
-                                                                            B_ROW, True)
-    for slot in tl.static_range(2):
+                                                                            ka, kb, kend, k_last, LDB, A0, A1, B0, B1,
+                                                                            B2, B_ROW, True, NOTAIL)
+    if K_TAIL and NOTAIL:
+        # The partial last pair runs through the body as well, with clamped refills; the drain below is empty.
+        acc00, acc10, acc01, acc11, acc02, acc12, a0, b0, ka, kb = _fw_pair(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off,
+                                                                            a1_off, b0_off, b1_off, b2_off, acc00,
+                                                                            acc10, acc01, acc11, acc02, acc12, a0, b0,
+                                                                            ka, kb, kend, k_last, LDB, A0, A1, B0, B1,
+                                                                            B2, B_ROW, True, NOTAIL)
+    if NOTAIL:
+        # The re-copies must land before the epilogue's layout conversion reuses their LDS.
+        tlx.async_load_wait_group(0)
+    for slot in tl.static_range(0 if NOTAIL else 2):
         acc00 = tlx.amd_dot(a0, b0, acc00, register_class="agpr")
         tlx.async_load_wait_group(5 - 4 * slot)
         a1 = tlx.local_load(a1_s[slot], layout=dot_a, relaxed=True)
@@ -28193,8 +28221,9 @@ def _fw_alloc(A, B, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl
 def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr, B1: tl.constexpr,
                B2: tl.constexpr, TILES_M, TILES_N, GROUP_M: tl.constexpr, XCD_CHUNK: tl.constexpr, MASK_M: tl.constexpr,
                MASK_N: tl.constexpr, STORE_CACHE: tl.constexpr, SPLIT: tl.constexpr, KUNIT, KBASE, KEXTRA,
-               K_TAIL: tl.constexpr, W, B_ROW: tl.constexpr, BIAS, SBM, SBN, BIAS_MODE: tl.constexpr, LDS: tl.constexpr,
-               ALIGN_A: tl.constexpr, ALIGN_B: tl.constexpr, ALIGN_C: tl.constexpr, ALIGN_K: tl.constexpr):
+               K_TAIL: tl.constexpr, NOTAIL: tl.constexpr, W, B_ROW: tl.constexpr, BIAS, SBM, SBN,
+               BIAS_MODE: tl.constexpr, LDS: tl.constexpr, ALIGN_A: tl.constexpr, ALIGN_B: tl.constexpr,
+               ALIGN_C: tl.constexpr, ALIGN_K: tl.constexpr):
     """One BM x BN tile (or one K split of it) per program. Split s covers K units [s * KBASE + min(s, KEXTRA),
     (s + 1) * KBASE + min(s + 1, KEXTRA)) of KUNIT columns (the last split also takes K's columns past the last unit);
     K_TAIL says some split's length is not a whole number of K128 pairs.
@@ -28238,7 +28267,7 @@ def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constex
     _fw_prologue(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off, b1_off, b2_off, kbeg, LDB, B2, B_ROW)
     acc00, acc10, acc01, acc11, acc02, acc12 = _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off,
                                                             b1_off, b2_off, kbeg, npairs, kend, LDB, A0, A1, B0, B1, B2,
-                                                            B_ROW, K_TAIL)
+                                                            B_ROW, K_TAIL, NOTAIL)
     if SPLIT > 1:
         # fp32 partials of this K split; _fw_reduce sums them.
         _fw_store_tile(W + split * (M * N), acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, N, W, 0, 0, 0,
@@ -28316,7 +28345,7 @@ def _fw_offsets_fit(a, b, out, split, bias=None):
 
 @lru_cache(maxsize=None)
 def _fw_plan(m, n, k, cfg, b_row):
-    """Grid, split count, the kernel arguments from A0 to K_TAIL, LDS layouts and launch options of one route; host
+    """Grid, split count, the kernel arguments from A0 to NOTAIL, LDS layouts and launch options of one route; host
     work done once per route."""
     a0, a1, b0, b1, b2, group_m, xcd_chunk = cfg[:7]
     extra = dict(cfg[7]) if len(cfg) > 7 else {}
@@ -28328,11 +28357,12 @@ def _fw_plan(m, n, k, cfg, b_row):
     # Edge tiles clamp their rows/columns and mask their stores (EDGE 1); with row-major B a column tail shifts the
     # tile back inside the matrix instead (EDGE 2), which keeps the B copies contiguous.
     edge = extra.pop("EDGE", 1)
+    notail = extra.pop("NOTAIL", False)
     split, kunit, kbase, kextra, k_tail = _fw_k_splits(k, extra.pop("SPLIT", 1))
     mask_m = 0 if m % bm == 0 else (edge if m >= bm else 1)
     mask_n = 0 if n % bn == 0 else (2 if n >= bn and (b_row or edge == 2) else 1)
     consts = (a0, a1, b0, b1, b2, tiles_m, tiles_n, group_m, bool(xcd_chunk and tiles % 8 == 0), mask_m, mask_n, ".cs",
-              split, kunit, kbase, kextra, k_tail)
+              split, kunit, kbase, kextra, k_tail, notail)
     opts = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=16, schedule_hint="mfma-schedule")
     opts.update(extra)
     return tiles * split, split, consts, _fw_lds_layouts(a0, a1, b0, b1, b2, b_row), opts
@@ -28392,27 +28422,27 @@ _FW_ROUTES = {
     (61440, 5120, 7744, 7744, 5120, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
     (1024, 6144, 4096, 4096, 6144, 1, torch.float16): (64, 64, 128, 64, 0, 4, True),
     (2032, 2560, 18688, 18688, 1, 18688, torch.float16): (128, 128, 128, 128, 0, 4, True, (("SPLIT", 3), )),
-    (2032, 18688, 512, 512, 1, 512, torch.float16): (128, 128, 128, 128, 64, 4, True),
-    (1024, 20480, 6144, 6144, 1, 6144, torch.float16): (128, 128, 128, 128, 64, 4, True),
+    (2032, 18688, 512, 512, 1, 512, torch.float16): (128, 128, 128, 128, 64, 4, True, (("NOTAIL", True), )),
+    (1024, 20480, 6144, 6144, 1, 6144, torch.float16): (128, 128, 128, 128, 64, 4, True, (("NOTAIL", True), )),
     (1024, 6144, 4096, 4096, 1, 4096, torch.float16): (64, 64, 128, 64, 0, 4, True),
     (4096, 2048, 6144, 6144, 1, 6144, torch.float16): (128, 128, 64, 32, 32, 4, True),
     (1024, 6144, 22272, 22272, 1, 22272, torch.float16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
-    (4096, 2048, 4096, 4096, 1, 4096, torch.float16): (128, 128, 64, 32, 32, 4, True),
+    (4096, 2048, 4096, 4096, 1, 4096, torch.float16): (128, 128, 64, 32, 32, 4, True, (("NOTAIL", True), )),
     (3072, 2048, 2048, 2048, 1, 2048, torch.float16): (128, 64, 64, 64, 0, 4, True),
-    (3072, 4096, 7424, 7424, 1, 7424, torch.float16): (128, 64, 128, 128, 0, 4, True),
-    (3072, 8192, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 64, 64, 4, True),
-    (3072, 4096, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 128, 0, 4, True),
+    (3072, 4096, 7424, 7424, 1, 7424, torch.float16): (128, 64, 128, 128, 0, 4, True, (("NOTAIL", True), )),
+    (3072, 8192, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 64, 64, 4, True, (("NOTAIL", True), )),
+    (3072, 4096, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 128, 0, 4, True, (("NOTAIL", True), )),
     (3072, 2048, 2048, 30720, 1, 4096, torch.float16): (128, 64, 64, 64, 0, 4, True),
     (3072, 5888, 44536, 44536, 1, 44536, torch.float16): (128, 128, 128, 128, 32, 4, True, (("SPLIT", 2), )),
     (1024, 6144, 51584, 51584, 1, 51584, torch.bfloat16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
     (3072, 2048, 44032, 44032, 1, 44032, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
-    (3072, 65536, 768, 768, 1, 768, torch.float16): (128, 128, 128, 128, 0, 4, True),
+    (3072, 65536, 768, 768, 1, 768, torch.float16): (128, 128, 128, 128, 0, 4, True, (("NOTAIL", True), )),
     (3072, 2048, 23680, 23680, 1, 23680, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
-    (3072, 2048, 6640, 6640, 1, 6640, torch.float16): (128, 64, 64, 32, 32, 4, True),
+    (3072, 2048, 6640, 6640, 1, 6640, torch.float16): (128, 64, 64, 32, 32, 4, True, (("NOTAIL", True), )),
     (3072, 2304, 5888, 5888, 1, 5888, torch.float16): (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), )),
-    (3072, 5888, 2304, 2304, 1, 2304, torch.float16): (128, 128, 128, 128, 32, 4, True),
-    (2048, 9216, 2304, 2304, 1, 2304, torch.bfloat16): (128, 128, 128, 128, 32, 4, True),
-    (3072, 5888, 1536, 1536, 1, 1536, torch.float16): (128, 64, 64, 64, 64, 4, True),
+    (3072, 5888, 2304, 2304, 1, 2304, torch.float16): (128, 128, 128, 128, 32, 4, True, (("NOTAIL", True), )),
+    (2048, 9216, 2304, 2304, 1, 2304, torch.bfloat16): (128, 128, 128, 128, 32, 4, True, (("NOTAIL", True), )),
+    (3072, 5888, 1536, 1536, 1, 1536, torch.float16): (128, 128, 128, 128, 32, 4, True),
     (1920, 2304, 8192, 8192, 1, 8192, torch.bfloat16): (128, 64, 128, 64, 0, 4, True, (("SPLIT", 2), )),
 }
 
