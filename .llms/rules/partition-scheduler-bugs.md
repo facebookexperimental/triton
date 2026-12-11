@@ -421,6 +421,16 @@
 - **Reach**: over 2380 Inductor WS choices for that addmm, the check fires on exactly the 48 broken ones (BN=32 ns5/6, BM256xBN256 ns3-6), and all 48 then pass.
 - **Lit test**: `schedule-loops-ws-partition-buffer-skew.mlir` (TMEM restaged, TMEM not pipelined, equal skew read-first kept, equal skew write-first not pipelined, two copies kept, TMA landing buffer not pipelined). The four remark cases fail without the fix.
 
+### 57. A late arrive that forwards data is missed by the partition skew check → deadlock (2026-12-11, fixed)
+- **Symptom**: GPU hang (stuck in synchronize, GPU at 100%) in the Inductor Blackwell WS persistent TMA mm template choice BM256 BN256 BK64 (K == BLOCK_K) ES1 DP1 num_stages=6 num_warps=8, for addmm with a TMA-loaded bias. Reproduces on main before #5406 too. The choice is in Inductor's default max-autotune list, so in-process autotune stalls.
+- **Root cause** (`ScheduleLoops.cpp`, `findPartitionLoadSkewViolation`): the load partition loads A, B and the bias at stage 0, then forwards the bias converted to f32 to the computation partition at stage 3 (local_load -> local_store -> arrive).
+  - The stage-0 B load for tile t+3 waits on a 2-slot ring, so it needs the MMA of tile t+1.
+  - That MMA needs the computation partition's bias init of tile t+1. That init needs the forwarded bias, which this partition only produces in its next iteration.
+  - The non-strict check counted only late loads; a late arrive was out of scope by design (#5406's `late_non_load_stays_pipelined`).
+- **Fix**: the non-strict check also counts a late arrive that forwards data, i.e. a local_store/tmem_store/local_alloc-with-source between it and the previous wait in the loop body. An arrive that writes nothing (a release) is still not counted. The existing restage/fallback handling then applies. Here the load partition restages from 6 to 2 stages.
+- **Reach**: over 2380 Inductor WS choices, counting every late arrive changes only these 2 choices. The narrow rule changes the same 2.
+- **Lit test**: `schedule-loops-ws-partition-skew.mlir` `@late_forwarding_arrive_restaged` and `@late_forwarding_arrive_not_pipelined` fail without the fix. `@late_non_load_stays_pipelined` still passes.
+
 ## Debugging Workflow
 - `t.dump` captures IR after each WarpSpec pass (doTaskIdPropagate → doBufferAllocation → doMemoryPlanner → doCodePartition → ...)
 - IR after PartitionSchedulingMeta uses `ttg.partition = array<i32: N>` attributes (not `async_task_id`)
