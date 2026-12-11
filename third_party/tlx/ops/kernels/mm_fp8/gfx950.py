@@ -446,6 +446,8 @@ def _mm_fp8_interwave_n128(A, B, AS, BS, C, N: tl.constexpr, K: tl.constexpr, LD
 
 
 # 32-row LDS blocks (the extra 32 columns of B, the 32 ride-along rows of A): rows in natural order, same padding.
+_X16_LAYOUT = tlx.padded_shared_layout_encoding.with_bases([[1024, 32]], [[0, 1 << c] for c in range(7)] +
+                                                           [[1 << r, 0] for r in range(4)], [16, 128])
 _X_LAYOUT = tlx.padded_shared_layout_encoding.with_bases([[1024, 32]], [[0, 1 << c] for c in range(7)] +
                                                          [[1 << r, 0] for r in range(5)], [32, 128])
 
@@ -474,6 +476,9 @@ def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constex
     elif R * CC == 4096:
         layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2)),
                                           stride=((8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 4, 2048)))
+    elif R * CC == 2048:
+        layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+                                          stride=((8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 4)))
     else:
         layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
                                           stride=((4, 8, 16, 32, 64, 128, 256, 512), (1, 2)))
@@ -491,14 +496,23 @@ def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constex
 @triton.jit
 def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC: tl.constexpr,
                     tile_layout: tl.constexpr, x_layout: tl.constexpr, XR: tl.constexpr, XC: tl.constexpr):
-    """Rows row0 + [0, 256) and, with XR = 32, the 32 rows x_row0 + [0, 32) (clamped to M - 1, stores skip rows >= M)
-    times columns col0 + [0, 256 + XC), on four waves (one per SIMD) in a [2, 2] MFMA layout. The interwave kernel's
-    copy pipeline: every operand double-buffered in LDS through direct copies, four copy groups per K step (B-left,
-    A-top, A-bottom with the extra rows, B-right with the extra columns); the 128 x 128 quadrant accumulators are
-    pinned to AGPRs (256 per lane), the extra blocks' left to LLVM."""
+    """Rows row0 + [0, 256) and, with XR in {16, 32}, the XR rows x_row0 + [0, XR) (clamped to M - 1, stores skip
+    rows >= M), times columns col0 + [0, 256 + XC), on four waves (one per SIMD) in a [2, 2] MFMA layout. The
+    interwave kernel's copy pipeline: every operand double-buffered in LDS through direct copies, four copy groups per
+    K step (B-left, A-top, A-bottom with the extra rows, B-right with the extra columns); the 128 x 128 quadrant
+    accumulators are pinned to AGPRs (256 per lane), the extra blocks' left to LLVM."""
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 2])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=16)
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=16)
+    # XR = 16: the ride-along rows on a [1, 4] wave grid, so each wave issues 2 instead of 4 MFMAs per 128-column
+    # block (a 16-row block on the [2, 2] grid would repeat on both wave rows). Their B comes from the same LDS tiles
+    # read a second time in the [1, 4] operand layout.
+    if XR == 16:
+        mma_x: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [1, 4])
+    else:
+        mma_x: tl.constexpr = mma
+    dot_ax: tl.constexpr = tlx.dot_operand_layout(0, mma_x, k_width=16)
+    dot_bx: tl.constexpr = tlx.dot_operand_layout(1, mma_x, k_width=16)
     a_top_s = tlx.local_alloc((128, 128), tlx.dtype_of(A), 2, layout=tile_layout)
     a_bot_s = tlx.local_alloc((128, 128), tlx.dtype_of(A), 2, layout=tile_layout)
     b_left_s = tlx.local_alloc((128, 128), tlx.dtype_of(B), 2, layout=tile_layout)
@@ -520,11 +534,11 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
         acc_tx = tlx.zeros((128, 32), tl.float32, layout=mma)
         acc_bx = tlx.zeros((128, 32), tl.float32, layout=mma)
     if XR:
-        a_x_s = tlx.local_alloc((32, 128), tlx.dtype_of(A), 2, layout=x_layout)
+        a_x_s = tlx.local_alloc((XR, 128), tlx.dtype_of(A), 2, layout=x_layout)
         ax_base = A
-        ax_off = tl.minimum(x_row0 + tl.arange(0, 32), M - 1)[:, None] * K + kk[None, :]
-        acc_xl = tlx.zeros((32, 128), tl.float32, layout=mma)
-        acc_xr = tlx.zeros((32, 128), tl.float32, layout=mma)
+        ax_off = tl.minimum(x_row0 + tl.arange(0, XR), M - 1)[:, None] * K + kk[None, :]
+        acc_xl = tlx.zeros((XR, 128), tl.float32, layout=mma_x)
+        acc_xr = tlx.zeros((XR, 128), tl.float32, layout=mma_x)
         if XC:
             acc_xx = tlx.zeros((32, 32), tl.float32, layout=mma)
 
@@ -544,6 +558,8 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
     # 2 slots x 4 operands = 8 groups; wait(6) completes slot 0's B-left and A-top.
     tlx.async_load_wait_group(6)
     b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), layout=dot_b, relaxed=True)
+    if XR == 16:
+        bx_left = tlx.local_load(tlx.local_trans(b_left_s[0]), layout=dot_bx, relaxed=True)
     a_top = tlx.local_load(a_top_s[0], layout=dot_a, relaxed=True)
 
     # Each refill adds one group; wait(5) completes the next operand's group before its LDS read. Every K128 pair
@@ -556,14 +572,19 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
             tlx.async_load_wait_group(5)
             a_bot = tlx.local_load(a_bot_s[slot], layout=dot_a, relaxed=True)
             if XR:
-                a_x = tlx.local_load(a_x_s[slot], layout=dot_a, relaxed=True)
+                a_x = tlx.local_load(a_x_s[slot], layout=dot_ax, relaxed=True)
             tlx.buffer_load_to_local(b_left_s[slot], b_base + k_copy, data_off)
             tlx.async_load_commit_group()
             acc_bl = _dot_e4m3(a_bot, b_left, acc_bl, "a")
             if XR:
-                acc_xl = _dot_e4m3(a_x, b_left, acc_xl)
+                if XR == 16:
+                    acc_xl = _dot_e4m3(a_x, bx_left, acc_xl)
+                else:
+                    acc_xl = _dot_e4m3(a_x, b_left, acc_xl)
             tlx.async_load_wait_group(5)
             b_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), layout=dot_b, relaxed=True)
+            if XR == 16:
+                bx_right = tlx.local_load(tlx.local_trans(b_right_s[slot]), layout=dot_bx, relaxed=True)
             if XC:
                 b_x = tlx.local_load(tlx.local_trans(b_x_s[slot]), layout=dot_b, relaxed=True)
             tlx.buffer_load_to_local(a_top_s[slot], a_base + k_copy, data_off)
@@ -581,9 +602,14 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
             if XC:
                 acc_bx = _dot_e4m3(a_bot, b_x, acc_bx)
             if XR:
-                acc_xr = _dot_e4m3(a_x, b_right, acc_xr)
+                if XR == 16:
+                    acc_xr = _dot_e4m3(a_x, bx_right, acc_xr)
+                else:
+                    acc_xr = _dot_e4m3(a_x, b_right, acc_xr)
                 if XC:
                     acc_xx = _dot_e4m3(a_x, b_x, acc_xx)
+            if XR == 16:
+                bx_left = tlx.local_load(tlx.local_trans(b_left_s[1 - slot]), layout=dot_bx, relaxed=True)
             tlx.async_load_wait_group(5)
             a_top = tlx.local_load(a_top_s[1 - slot], layout=dot_a, relaxed=True)
             tlx.buffer_load_to_local(b_right_s[slot], b_right_base + k_copy, data_off)
@@ -604,18 +630,19 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
         _store_block(acc_tx, C, AS, BS, cm, cx, LDC, M, 128, 32, False)
         _store_block(acc_bx, C, AS, BS, cm + 128, cx, LDC, M, 128, 32, False)
     if XR:
-        rx = x_row0 + tl.arange(0, 32)
-        _store_block(acc_xl, C, AS, BS, rx, cn, LDC, M, 32, 128, True)
-        _store_block(acc_xr, C, AS, BS, rx, cn + 128, LDC, M, 32, 128, True)
+        rx = x_row0 + tl.arange(0, XR)
+        _store_block(acc_xl, C, AS, BS, rx, cn, LDC, M, XR, 128, True)
+        _store_block(acc_xr, C, AS, BS, rx, cn + 128, LDC, M, XR, 128, True)
         if XC:
             _store_block(acc_xx, C, AS, BS, rx, col0 + 256 + tl.arange(0, 32), LDC, M, 32, 32, True)
 
 
 @triton.jit
 def _mm_fp8_four_wave(A, B, AS, BS, C, M, N_TILES, X_FIRST, M_MAIN, K: tl.constexpr, LDC: tl.constexpr,
-                      tile_layout: tl.constexpr, x_layout: tl.constexpr, XC: tl.constexpr, RIDE_ALONG: tl.constexpr):
+                      tile_layout: tl.constexpr, x_layout: tl.constexpr, XC: tl.constexpr, RIDE_ALONG: tl.constexpr,
+                      XR: tl.constexpr = 32):
     """Row-major 256 x (256 + XC) tiles over the M_MAIN rows. With RIDE_ALONG, row tile pm >= X_FIRST also computes
-    the 32 leftover rows M_MAIN + (pm - X_FIRST) * 32 ... against its B tile, so the rows past the last whole row tile
+    the XR leftover rows M_MAIN + (pm - X_FIRST) * XR ... against its B tile, so the rows past the last whole row tile
     do not stream the weight a second time."""
     pm = tl.program_id(0) // N_TILES
     pn = tl.program_id(0) % N_TILES
@@ -623,8 +650,8 @@ def _mm_fp8_four_wave(A, B, AS, BS, C, M, N_TILES, X_FIRST, M_MAIN, K: tl.conste
     col0 = pn * (256 + XC)
     if RIDE_ALONG:
         if pm >= X_FIRST:
-            _four_wave_tile(A, B, AS, BS, C, M, row0, M_MAIN + (pm - X_FIRST) * 32, col0, K, LDC, tile_layout,
-                            x_layout, 32, XC)
+            _four_wave_tile(A, B, AS, BS, C, M, row0, M_MAIN + (pm - X_FIRST) * XR, col0, K, LDC, tile_layout,
+                            x_layout, XR, XC)
         else:
             _four_wave_tile(A, B, AS, BS, C, M, row0, 0, col0, K, LDC, tile_layout, x_layout, 0, XC)
     else:
@@ -664,10 +691,13 @@ def _launch_four_wave(a, a_scale, b, b_scale, out, xc: int, ride_along: bool) ->
     m_main = M // 256 * 256
     n_tiles = N // (256 + xc)
     row_tiles = m_main // 256
-    x_first = row_tiles - triton.cdiv(M - m_main, 32)
+    # Leftover rows fitting 16 per row tile ride along 16 at a time (half the extra MFMAs on the critical tiles).
+    xr = 16 if xc == 0 and M - m_main <= 16 * row_tiles else 32
+    x_first = row_tiles - triton.cdiv(M - m_main, xr)
     _mm_fp8_four_wave[(row_tiles * n_tiles, )](a, b, a_scale, b_scale, out, M, n_tiles, x_first, m_main, K,
-                                               out.stride(0), _TILE_LAYOUT, _X_LAYOUT, xc, ride_along, num_warps=4,
-                                               num_stages=1, matrix_instr_nonkdim=16, schedule_hint="mfma-schedule")
+                                               out.stride(0), _TILE_LAYOUT, _X16_LAYOUT if xr == 16 else _X_LAYOUT, xc,
+                                               ride_along, xr, num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+                                               schedule_hint="mfma-schedule")
 
 
 def _interwave_kernel(m: int, n: int, k: int):
