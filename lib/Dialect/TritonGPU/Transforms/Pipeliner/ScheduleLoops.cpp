@@ -908,6 +908,24 @@ static bool isPartitionLoad(Operation *op) {
              ttng::TMALoadLikeOpInterface>(op);
 }
 
+// An arrive that hands data this partition wrote to another partition: a
+// generic write into shared or tensor memory sits between it and the previous
+// wait in the loop body (e.g. a partition that loads a bias and forwards it
+// converted, local_load -> local_store -> arrive). Its consumer can be on the
+// release chain of a ring this partition waits on, like a late load's.
+static bool forwardsWrittenData(ttng::ArriveBarrierOp arrive) {
+  for (Operation *op = arrive->getPrevNode(); op; op = op->getPrevNode()) {
+    if (isa<ttng::WaitBarrierOp>(op))
+      return false;
+    if (isa<LocalStoreOp, ttng::TMEMStoreOp>(op))
+      return true;
+    if (auto alloc = dyn_cast<LocalAllocOp>(op))
+      if (alloc.getSrc())
+        return true;
+  }
+  return false;
+}
+
 struct PartitionSkewViolation {
   ttng::WaitBarrierOp wait;
   Operation *producer;
@@ -943,8 +961,9 @@ struct PartitionSkewViolation {
 // including ops nested in regions, against every wait, so that the renumbered
 // loop is never less constrained than the unpipelined loop it replaces.
 //
-// Limitations (non-strict): only late loads directly in the loop body are
-// checked, not late arrives, MMAs or stores. Slots are told apart by the
+// Limitations (non-strict): only late loads, and late arrives that forward
+// data this partition wrote, directly in the loop body are checked, not other
+// late arrives, MMAs or stores. Slots are told apart by the
 // barrier Value waited on: one slot reached through two memdesc_index ops
 // counts twice (the check fires more often), while a slot counter that advances
 // several slots through one Value per iteration counts once (the check can miss
@@ -966,7 +985,8 @@ findPartitionLoadSkewViolation(scf::ForOp forOp, const CoarseSchedule &schedule,
     for (Operation *op : latencyOps) {
       if (!schedule.contains(op))
         continue;
-      if (isPartitionLoad(op))
+      auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op);
+      if (isPartitionLoad(op) || (arrive && forwardsWrittenData(arrive)))
         producers.push_back({op, op});
       else if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
         waits.push_back({wait, op, getWaitedRing(wait, forOp)});
@@ -1234,8 +1254,11 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
         // then passes the strict checks; otherwise leave it unpipelined.
         int oldNumStages = schedule.getNumStages();
         std::optional<int> oldSkew;
-        if (violation)
+        Operation *oldProducer = nullptr;
+        if (violation) {
           oldSkew = violation->skew;
+          oldProducer = violation->producer;
+        }
         std::optional<BufferSkewViolation> oldBufferViolation = bufferViolation;
         bool removed = canRemoveUnusedStages(forOp, opLatency) &&
                        removeUnusedStages(schedule);
@@ -1293,11 +1316,16 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
                                                "unused stages "
                                             << oldNumStages << " -> "
                                             << schedule.getNumStages());
-          forOp.emitRemark()
-              << "removed unused stages of warp-specialized partition loop ("
-              << oldNumStages << " -> " << schedule.getNumStages()
-              << " stages): load stage skew " << *oldSkew
-              << " exceeded its ring reuse distance";
+          InFlightDiagnostic remark = forOp.emitRemark();
+          remark << "removed unused stages of warp-specialized partition loop ("
+                 << oldNumStages << " -> " << schedule.getNumStages()
+                 << " stages): ";
+          if (isPartitionLoad(oldProducer))
+            remark << "load stage skew " << *oldSkew;
+          else
+            remark << "stage skew " << *oldSkew << " of "
+                   << oldProducer->getName();
+          remark << " exceeded its ring reuse distance";
         } else {
           LDBG("partition buffer stage skew " << oldBufferViolation->skew
                                               << " exceeded its copies; "
