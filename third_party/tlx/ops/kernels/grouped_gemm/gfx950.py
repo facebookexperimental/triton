@@ -643,9 +643,9 @@ def _needs_k_tail(shapes, cfg):
     Quadrant path consumes K two BLOCK_K tiles at a time, so it covers only an
     even number of whole tiles. The generic path covers every whole tile.
     """
-    if cfg["TILE_MODE"] == 0:
-        return True
     bk = cfg["BLOCK_SIZE_K"]
+    if cfg["TILE_MODE"] == 0:
+        return any(K % (2 * bk) for _, _, K in shapes)
     for _, _, K in shapes:
         if K > (K // bk) * bk:
             return True
