@@ -127,6 +127,39 @@ _SHALLOW_K128_MATRIX_PLAN = dict(
     matrix_bias_prefetch_rows=4,
     prefetch_bias=False,
 )
+# fp16 3072 x {1536, 2304} with deep K and a row-major matrix bias: a
+# non-transposed four-wave wave grid that reads the bias rows ahead in the wide
+# epilogue.
+_DEEP_K_MATRIX_BIAS_PLAN = _mm._wg_regular_wave_grid_plan(
+    8,
+    4,
+    2,
+    2,
+    64,
+    local_stages=2,
+    pgr2_operands=True,
+    direct_to_lds=True,
+    row_wise_epilogue=True,
+    wide_epilogue=True,
+    num_xcds=2,
+    workgroup_mapping=16,
+    dot_mode="transient",
+    reverse_local_assignment=True,
+    sink_insts_to_avoid_spills=True,
+    disable_unclustered_high_rp_reschedule=True,
+)
+_DEEP_K_MATRIX_BIAS_PLAN.update(
+    prefetch_matrix_bias=True,
+    matrix_bias_prefetch_rows=4,
+    output_precision_bias=True,
+    store_cache=".cs",
+)
+_DEEP_K_MATRIX_BIAS_SHAPES = {
+    (3_072, 2_304, 4_608): _DEEP_K_MATRIX_BIAS_PLAN,
+    (3_072, 2_304, 5_120): _DEEP_K_MATRIX_BIAS_PLAN,
+    (3_072, 2_304, 5_888): _DEEP_K_MATRIX_BIAS_PLAN,
+    (3_072, 1_536, 5_888): dict(_DEEP_K_MATRIX_BIAS_PLAN, mi_wave_tile_m=4, mi_wave_tile_n=6),
+}
 _SHALLOW_K80_FRAGMENTED_PLAN = _mm._wg_register_fragmented_m_plan(
     (16, 64),
     256,
@@ -750,6 +783,9 @@ def _launch(a, b, bias, out):
             config=config,
             out=out,
         )
+    if (a.dtype == torch.float16 and shape in _DEEP_K_MATRIX_BIAS_SHAPES and bias.stride() == (shape[1], 1)
+            and a.stride() == (shape[2], 1) and b.stride() == (1, shape[2])):
+        return _mm._launch_dispatch(a, b, out, ("wave_grid", _DEEP_K_MATRIX_BIAS_SHAPES[shape]), bias=bias)
     dispatch = _mm._dispatch_for(a, b)
     if dispatch is None:
         return _launch_uncovered_shape(a, b, bias, out)
