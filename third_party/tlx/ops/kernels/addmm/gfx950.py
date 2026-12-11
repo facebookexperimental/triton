@@ -680,8 +680,29 @@ def _launch_uncovered_shape(a, b, bias, out):
     return _mm._launch_register_plan(a, b, bias=bias, config=config, out=out)
 
 
+# (dtype, M, N, K, matrix bias) -> four-wave AGPR-accumulator tile config.
+_FOUR_WAVE_ROUTES = {
+    (torch.float16, 1_024, 20_480, 6_144, False): (128, 64, 128, 128, 0, 4, 1),
+    (torch.float16, 4_096, 2_048, 6_144, False): (128, 128, 64, 32, 32, 4, 1),
+    (torch.float16, 1_024, 6_144, 22_272, False): (128, 128, 128, 64, 0, 4, 1, (("SPLIT", 2), ("FIXUP", True))),
+    (torch.float16, 3_072, 2_048, 2_048, False): (128, 64, 64, 64, 0, 4, 1),
+    (torch.float16, 3_072, 4_096, 2_048, False): (128, 64, 128, 128, 0, 4, 1, (("NOTAIL", True), )),
+    (torch.float16, 3_072, 4_096, 7_424, False): (128, 64, 128, 128, 0, 4, 1, (("NOTAIL", True), )),
+    (torch.float16, 1_024, 6_144, 4_096, False): (64, 64, 128, 64, 0, 4, 1),
+    (torch.bfloat16, 1_024, 6_144, 51_584, True): (128, 128, 128, 64, 0, 4, 1, (("SPLIT", 2), ("FIXUP", True))),
+    (torch.float16, 3_072, 2_048, 44_032, True): (128, 64, 128, 128, 0, 4, 1, (("SPLIT", 2), ("FIXUP", True))),
+    (torch.float16, 3_072, 2_048, 23_680, True): (128, 64, 128, 128, 0, 4, 1, (("SPLIT", 2), ("FIXUP", True))),
+    (torch.float16, 3_072, 8_192, 2_048, False): (128, 64, 128, 128, 0, 4, 1),
+    (torch.bfloat16, 2_048, 9_216, 2_304, False): (128, 128, 128, 128, 32, 4, 1),
+    (torch.float16, 3_072, 5_888, 44_536, True): (128, 128, 128, 128, 32, 4, 1),
+}
+
+
 def _launch(a, b, bias, out):
     shape = (a.shape[0], b.shape[1], a.shape[1])
+    fw_cfg = _FOUR_WAVE_ROUTES.get((a.dtype, *shape, bias.stride(0) != 0))
+    if fw_cfg is not None and a.stride(1) == 1 and b.stride(0) == 1:
+        return _mm._fw_launch(a, b, out, fw_cfg, bias=bias)
     if (a.dtype == torch.float16 and shape in ((64_000, 256, 256), (2_252_800, 256, 256)) and a.stride() == (256, 1)
             and b.stride() == (1, 256) and bias.stride() == (0, 1)):
         return _launch_shallow_k256_mt256_bias(a, b, bias, out)
@@ -751,6 +772,9 @@ def _launch(a, b, bias, out):
             out=out,
         )
     dispatch = _mm._dispatch_for(a, b)
+    if dispatch is not None and dispatch[0] == "four_wave":
+        # The bias epilogues below were measured on mm's plans, not on its four-wave routes.
+        dispatch = _mm._base_dispatch_for(a, b)
     if dispatch is None:
         return _launch_uncovered_shape(a, b, bias, out)
     if ((a.dtype, *shape) in _REGISTER_OUTPUT_PRECISION_MATRIX_BIAS_SHAPES and dispatch[0] == "register"
