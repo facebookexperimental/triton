@@ -3469,10 +3469,11 @@ def _pp_store(Out, o_off, offs_m, stride_om, stride_ok, acc0, acc1, acc2, acc3, 
     o_ptrs = Out + o_off + offs_m[:, None] * stride_om
     offs_c = tl.arange(0, 32)
     out_ty = Out.dtype.element_ty
-    tl.store(o_ptrs + offs_c[None, :] * stride_ok, (acc0 * inv).to(out_ty))
-    tl.store(o_ptrs + (offs_c[None, :] + 32) * stride_ok, (acc1 * inv).to(out_ty))
-    tl.store(o_ptrs + (offs_c[None, :] + 64) * stride_ok, (acc2 * inv).to(out_ty))
-    tl.store(o_ptrs + (offs_c[None, :] + 96) * stride_ok, (acc3 * inv).to(out_ty))
+    # Streaming stores: the output is written once and never re-read by this kernel.
+    tl.store(o_ptrs + offs_c[None, :] * stride_ok, (acc0 * inv).to(out_ty), cache_modifier=".cs")
+    tl.store(o_ptrs + (offs_c[None, :] + 32) * stride_ok, (acc1 * inv).to(out_ty), cache_modifier=".cs")
+    tl.store(o_ptrs + (offs_c[None, :] + 64) * stride_ok, (acc2 * inv).to(out_ty), cache_modifier=".cs")
+    tl.store(o_ptrs + (offs_c[None, :] + 96) * stride_ok, (acc3 * inv).to(out_ty), cache_modifier=".cs")
 
 
 @triton.jit
