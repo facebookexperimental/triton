@@ -197,7 +197,7 @@ def test_addmm_large_shallow_k_plan_matches_rotating_winner():
 
 @pytest.mark.parametrize(
     "dtype,expected_tiles,expected_prefetch",
-    [(torch.float16, 4, True), (torch.bfloat16, 2, False)],
+    [(torch.bfloat16, 2, False)],
 )
 def test_addmm_k192_cross_half_b_prefetch(
     monkeypatch,
@@ -241,6 +241,80 @@ def test_addmm_k192_cross_half_b_prefetch(
     assert addmm_gfx950._launch_shallow_k192_cached_a_bias(a, b, bias, out) is out
     assert captured["options"]["N_TILES_PER_CTA"] == expected_tiles
     assert captured["options"]["PREFETCH_NEXT_B"] == expected_prefetch
+
+
+def test_addmm_k192_fp16_uses_resident_a_kernel(monkeypatch):
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    class FakeTensor:
+
+        def __init__(self, shape, strides):
+            self.shape = shape
+            self.dtype = torch.float16
+            self._strides = strides
+
+        def stride(self, dim=None):
+            return self._strides if dim is None else self._strides[dim]
+
+    captured = {}
+
+    class KernelSpy:
+
+        def __getitem__(self, grid):
+            captured["grid"] = grid
+
+            def launch(*args, **kwargs):
+                captured["options"] = kwargs
+
+            return launch
+
+    monkeypatch.setattr(addmm_gfx950, "_shallow_k192_resident_a_kernel", KernelSpy())
+    a = FakeTensor((819_200, 192), (192, 1))
+    b = FakeTensor((192, 1_024), (1, 192))
+    bias = FakeTensor((1_024, ), (1, ))
+    out = FakeTensor((819_200, 1_024), (1_024, 1))
+    assert addmm_gfx950._launch_shallow_k192_cached_a_bias(a, b, bias, out) is out
+    assert captured["grid"] == (3_200, )
+    assert captured["options"]["HALVES"] == 8
+    assert captured["options"]["num_warps"] == 8
+
+
+@pytest.mark.parametrize("a_strides,b_strides,out_strides", [((192, 1), (1_024, 1), (1_024, 1)),
+                                                             ((1, 819_200), (1, 192), (1_024, 1)),
+                                                             ((192, 1), (1, 192), (1, 819_200))])
+def test_addmm_k192_fp16_non_unit_inner_stride_uses_4wave_kernel(monkeypatch, a_strides, b_strides, out_strides):
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    class FakeTensor:
+
+        def __init__(self, shape, strides):
+            self.shape = shape
+            self.dtype = torch.float16
+            self._strides = strides
+
+        def stride(self, dim=None):
+            return self._strides if dim is None else self._strides[dim]
+
+    captured = {}
+
+    class KernelSpy:
+
+        def __getitem__(self, grid):
+            captured["grid"] = grid
+
+            def launch(*args, **kwargs):
+                captured["options"] = kwargs
+
+            return launch
+
+    monkeypatch.setattr(addmm_gfx950, "_shallow_k_4wave_vector_bias_kernel", KernelSpy())
+    a = FakeTensor((819_200, 192), a_strides)
+    b = FakeTensor((192, 1_024), b_strides)
+    bias = FakeTensor((1_024, ), (1, ))
+    out = FakeTensor((819_200, 1_024), out_strides)
+    assert addmm_gfx950._launch_shallow_k192_cached_a_bias(a, b, bias, out) is out
+    assert captured["options"]["N_TILES_PER_CTA"] == 4
+    assert captured["options"]["PREFETCH_NEXT_B"] is True
 
 
 def test_addmm_k128_plan_matches_rotating_winner():
