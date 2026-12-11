@@ -466,10 +466,11 @@ def _dot_e4m3(a, b, acc, register_class: tl.core.constexpr = None, _semantic=Non
 
 
 @triton.jit
-def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constexpr, CC: tl.constexpr,
+def _store_block(acc, C, row_scale, col_scale, rows, cols, LDC: tl.constexpr, M, R: tl.constexpr, CC: tl.constexpr,
                  MASKED: tl.constexpr):
-    """Scale and store an R x CC block (R, CC in {32, 128}) of the four-wave kernel with 16-byte stores: each lane owns
-    eight adjacent BF16 columns (four for 32 x 32). MASKED skips rows >= M."""
+    """Scale (by the row and column scale vectors) and store an R x CC block (R in {16, 32, 128}, CC in {32, 128}) of
+    the four-wave kernel with 16-byte stores: each lane owns eight adjacent BF16 columns (four for 32 x 32). MASKED
+    skips rows >= M."""
     if R == 128 and CC == 128:
         layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2)),
                                           stride=((8, 16, 32, 64, 128, 256, 512, 1024), (1, 2, 4, 2048, 4096, 8192)))
@@ -483,12 +484,12 @@ def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constex
         layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
                                           stride=((4, 8, 16, 32, 64, 128, 256, 512), (1, 2)))
     if MASKED:
-        acc = acc * tl.load(AS + tl.minimum(rows, M - 1))[:, None] * tl.load(BS + cols)[None, :]
+        acc = acc * row_scale[:, None] * col_scale[None, :]
         keep = tlx.require_layout((rows[:, None] < M) & (cols[None, :] >= 0), layout)
         tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
                          mask=keep, cache=".cs")
     else:
-        acc = acc * tl.load(AS + rows)[:, None] * tl.load(BS + cols)[None, :]
+        acc = acc * row_scale[:, None] * col_scale[None, :]
         tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
                          cache=".cs")
 
@@ -515,6 +516,19 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
         mma_x: tl.constexpr = mma
     dot_ax: tl.constexpr = tlx.dot_operand_layout(0, mma_x, k_width=16)
     dot_bx: tl.constexpr = tlx.dot_operand_layout(1, mma_x, k_width=16)
+    # The epilogue's row and column scales, loaded before the first copies: they retire with the first copy wait
+    # instead of costing a global round trip after the K walk. Not for the full 16-row ride-along block or the extra
+    # columns, whose extra registers would spill in the K walk.
+    PRELOAD: tl.constexpr = not ((XR == 16 and XH == 0) or XC)
+    cm = row0 + tl.arange(0, 128)
+    cn = col0 + tl.arange(0, 128)
+    if PRELOAD:
+        s_top = tl.load(AS + cm)
+        s_bot = tl.load(AS + cm + 128)
+        s_left = tl.load(BS + cn)
+        s_right = tl.load(BS + cn + 128)
+        if XR:
+            s_xr = tl.load(AS + tl.minimum(x_row0 + tl.arange(0, XR), M - 1))
     a_top_s = tlx.local_alloc((128, 128), tlx.dtype_of(A), 2, layout=tile_layout)
     a_bot_s = tlx.local_alloc((128, 128), tlx.dtype_of(A), 2, layout=tile_layout)
     b_left_s = tlx.local_alloc((128, 128), tlx.dtype_of(B), 2, layout=tile_layout)
@@ -624,24 +638,31 @@ def _four_wave_tile(A, B, AS, BS, C, M, row0, x_row0, col0, K: tl.constexpr, LDC
     # The re-copies must land before the epilogue's layout conversions reuse their LDS.
     tlx.async_load_wait_group(0)
 
-    cm = row0 + tl.arange(0, 128)
-    cn = col0 + tl.arange(0, 128)
-    _store_block(acc_tl, C, AS, BS, cm, cn, LDC, M, 128, 128, False)
-    _store_block(acc_bl, C, AS, BS, cm + 128, cn, LDC, M, 128, 128, False)
-    _store_block(acc_tr, C, AS, BS, cm, cn + 128, LDC, M, 128, 128, False)
-    _store_block(acc_br, C, AS, BS, cm + 128, cn + 128, LDC, M, 128, 128, False)
+    if not PRELOAD:
+        s_top = tl.load(AS + cm)
+        s_bot = tl.load(AS + cm + 128)
+        s_left = tl.load(BS + cn)
+        s_right = tl.load(BS + cn + 128)
+        if XC:
+            s_xc = tl.load(BS + col0 + 256 + tl.arange(0, 32))
+        if XR:
+            s_xr = tl.load(AS + tl.minimum(x_row0 + tl.arange(0, XR), M - 1))
+    _store_block(acc_tl, C, s_top, s_left, cm, cn, LDC, M, 128, 128, False)
+    _store_block(acc_bl, C, s_bot, s_left, cm + 128, cn, LDC, M, 128, 128, False)
+    _store_block(acc_tr, C, s_top, s_right, cm, cn + 128, LDC, M, 128, 128, False)
+    _store_block(acc_br, C, s_bot, s_right, cm + 128, cn + 128, LDC, M, 128, 128, False)
     if XC:
         cx = col0 + 256 + tl.arange(0, 32)
-        _store_block(acc_tx, C, AS, BS, cm, cx, LDC, M, 128, 32, False)
-        _store_block(acc_bx, C, AS, BS, cm + 128, cx, LDC, M, 128, 32, False)
+        _store_block(acc_tx, C, s_top, s_xc, cm, cx, LDC, M, 128, 32, False)
+        _store_block(acc_bx, C, s_bot, s_xc, cm + 128, cx, LDC, M, 128, 32, False)
     if XR:
         rx = x_row0 + tl.arange(0, XR)
         if XH != 2:
-            _store_block(acc_xl, C, AS, BS, rx, cn, LDC, M, XR, 128, True)
+            _store_block(acc_xl, C, s_xr, s_left, rx, cn, LDC, M, XR, 128, True)
         if XH != 1:
-            _store_block(acc_xr, C, AS, BS, rx, cn + 128, LDC, M, XR, 128, True)
+            _store_block(acc_xr, C, s_xr, s_right, rx, cn + 128, LDC, M, XR, 128, True)
         if XC:
-            _store_block(acc_xx, C, AS, BS, rx, col0 + 256 + tl.arange(0, 32), LDC, M, 32, 32, True)
+            _store_block(acc_xx, C, s_xr, s_xc, rx, col0 + 256 + tl.arange(0, 32), LDC, M, 32, 32, True)
 
 
 @triton.jit
