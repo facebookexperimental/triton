@@ -5069,3 +5069,55 @@ def test_mm_iw_runtime_k_and_strides_reuse_compilation(monkeypatch, k_values, pi
         _assert_runtime_cache_mm_result(out, a, b)
         _assert_runtime_cache_output_gaps(backing, 256, step)
     _assert_runtime_cache_reused(compiled)
+
+
+_CACHED_B_BASE_PLAN = {"MI_WAVE_TILE_M": 4, "MI_WAVE_TILE_N": 8, "WARPS_M": 2, "PROGRAM_COUNT": 256, "GROUP_M": 1}
+
+
+@pytest.mark.parametrize("b_strides", [(256, 1), (1, 256)])
+def test_mm_cached_b_deferred_store_plan(b_strides):
+    path, plan = _gfx950._optimized_geometry_config(2252800, 256, 256, torch.float16, 2, (256, 1), b_strides)
+    assert path == "cached_b_lds"
+    deferred = plan["DEFER"]
+    assert (deferred["MI_WAVE_TILE_M"], deferred["MI_WAVE_TILE_N"], deferred["WARPS_M"]) == (4, 8, 2)
+    assert deferred["PREFETCH_KB"] == 3 and deferred["CACHE_A_CG"]
+    other = _gfx950._optimized_geometry_config(819200, 1024, 192, torch.float16, 2, (192, 1), (1, 192))
+    assert "DEFER" not in other[1]
+
+
+@pytest.mark.parametrize("m,k", [(65536, 256), (49152, 192), (32768, 128)])
+@pytest.mark.parametrize("transposed_b", [False, True])
+@pytest.mark.parametrize("warps_m,mi_wave_tile_m,prefetch_kb", [(2, 4, 3), (4, 2, 1), (2, 2, 2)])
+def test_mm_cached_b_deferred_store_values(m, k, transposed_b, warps_m, mi_wave_tile_m, prefetch_kb):
+    n = 256
+    prefetch_kb = min(prefetch_kb, k // 64)
+    a, b = _dyadic_gemm_operands(m, n, k, torch.float16, transposed_b)
+    deferred = {
+        "MI_WAVE_TILE_M": mi_wave_tile_m,
+        "MI_WAVE_TILE_N": 8,
+        "WARPS_M": warps_m,
+        "PROGRAM_COUNT": 256,
+        "GROUP_M": 1,
+        "CACHE_A_CG": True,
+        "PREFETCH_KB": prefetch_kb,
+    }
+    out = torch.full((m, n), float("nan"), device="cuda", dtype=a.dtype)
+    plan = dict(_CACHED_B_BASE_PLAN, DEFER=deferred)
+    assert _gfx950._launch_cached_b(a, b, out, plan) is out
+    torch.testing.assert_close(out, a @ b, rtol=0, atol=0)
+
+
+def test_mm_cached_b_deferred_store_falls_back_for_bias_and_strided_output():
+    m, n, k = 65536, 256, 256
+    a, b = _dyadic_gemm_operands(m, n, k, torch.float16, True)
+    deferred = {"MI_WAVE_TILE_M": 4, "MI_WAVE_TILE_N": 8, "WARPS_M": 2, "PROGRAM_COUNT": 256, "GROUP_M": 1}
+    plan = dict(_CACHED_B_BASE_PLAN, DEFER=deferred)
+    bias = (torch.randint(-2, 3, (n, ), device="cuda", dtype=torch.int16).to(a.dtype) * 0.125).expand(m, n)
+    out = torch.empty((m, n), device="cuda", dtype=a.dtype)
+    _gfx950._launch_cached_b(a, b, out, plan, bias=bias)
+    torch.testing.assert_close(out, a @ b + bias, rtol=0, atol=0)
+    storage = torch.full((m * n * 2, ), float("nan"), device="cuda", dtype=a.dtype)
+    strided = torch.as_strided(storage, (m, n), (n * 2, 2))
+    _gfx950._launch_cached_b(a, b, strided, plan)
+    torch.testing.assert_close(strided, a @ b, rtol=0, atol=0)
+    assert storage.view(m, 2 * n)[:, 1::2].isnan().all()

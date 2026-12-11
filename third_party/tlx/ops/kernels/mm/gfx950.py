@@ -14466,7 +14466,195 @@ def _wg_kernel_cached_b_lds(
         )
 
 
+_CB_STORE_32X64_LAYOUT = tlx.layout(shape=((16, 2, 2, 2, 2), (8, )), stride=((64, 32, 8, 16, 1024), (1, )))
+_CB_STORE_64X64_LAYOUT = tlx.layout(shape=((16, 2, 2, 2, 2, 2), (8, )), stride=((64, 32, 8, 16, 1024, 2048), (1, )))
+
+
+@triton.jit
+def _wg_cached_b_deferred_store(c_ptr, pending, pending_pid_m, pid_n, first: tl.constexpr, count: tl.constexpr, offsets,
+                                stride_cm: tl.constexpr, block_m: tl.constexpr, block_n: tl.constexpr,
+                                group_m: tl.constexpr, pairs: tl.constexpr, STORE_CACHE: tl.constexpr,
+                                store_layout: tl.constexpr, valid=None):
+    for index in tl.static_range(first, first + count):
+        base = (c_ptr + (pending_pid_m * block_m + (index // pairs) * group_m).to(tl.int64) * stride_cm +
+                pid_n * block_n + (index % pairs) * 64)
+        if valid is None:
+            tlx.buffer_store(tlx.require_layout(pending[index], store_layout), base, offsets, contiguity=8,
+                             cache=STORE_CACHE)
+        else:
+            # Predicated rather than branched: a branch around the stores makes the
+            # wait-count merge at the join fall back to vmcnt(0) for the A loads.
+            tlx.buffer_store(tlx.require_layout(pending[index], store_layout), base, offsets,
+                             mask=tlx.require_layout(tl.full(pending[index].shape, valid, tl.int1),
+                                                     store_layout), contiguity=8, cache=STORE_CACHE)
+
+
+@triton.jit
+def _wg_kernel_cached_b_deferred(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_ak: tl.constexpr,
+    stride_bk: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_cm: tl.constexpr,
+    MI_WAVE_TILE_M: tl.constexpr,
+    MI_WAVE_TILE_N: tl.constexpr,
+    WARPS_M: tl.constexpr,
+    PROGRAM_COUNT: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    CACHE_A_CG: tl.constexpr = False,
+    STORE_CACHE: tl.constexpr = "",
+    PREFETCH_KB: tl.constexpr = 1,
+    STORE_LAYOUT: tl.constexpr = None,
+):
+    """Cached-B short-K GEMM whose C stores are spread over the next tile's MFMAs.
+
+    A wave stalls at its C stores while HBM drains them, and every wave of a
+    workgroup reaches its epilogue together, so storing a tile in one burst
+    serializes the store drain with the MFMAs. Here tile t's output stays in
+    registers (packed to the output dtype, permlane store layout, no LDS) and
+    is stored a few fragments at a time between tile t+1's MFMA groups; each A
+    load is issued before that step's stores so it never queues behind them.
+    """
+    tl.static_assert(K % 64 == 0 and K >= 128 and K <= 256)
+    tl.static_assert(WARPS_M == 2 or WARPS_M == 4)
+    tl.static_assert(MI_WAVE_TILE_N % 2 == 0)
+    group_m: tl.constexpr = 16 * WARPS_M
+    block_m: tl.constexpr = group_m * MI_WAVE_TILE_M
+    block_n: tl.constexpr = 32 * MI_WAVE_TILE_N
+    tl.static_assert(M % block_m == 0 and N % block_n == 0)
+    grid_m: tl.constexpr = M // block_m
+    grid_n: tl.constexpr = N // block_n
+    tile_count: tl.constexpr = grid_m * grid_n
+    tl.static_assert(grid_m % GROUP_M == 0)
+    tl.static_assert(PROGRAM_COUNT % (GROUP_M * grid_n) == 0)
+    k_steps: tl.constexpr = 2 * (K // 64)
+    pairs: tl.constexpr = MI_WAVE_TILE_N // 2
+    store_count: tl.constexpr = MI_WAVE_TILE_M * pairs
+    per_step: tl.constexpr = (store_count + k_steps - 1) // k_steps
+    mma: tl.constexpr = tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True,
+                                            warps_per_cta=[WARPS_M, 2])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+    store_layout: tl.constexpr = STORE_LAYOUT
+    a_cache: tl.constexpr = ".cg" if CACHE_A_CG else ""
+    a_local = _wg_wave_grid_allocate_pgr2_operand_chunks(block_m, group_m, 64, 1, True, tlx.dtype_of(a_ptr))
+    b_locals = tl.tuple([
+        _wg_wave_grid_allocate_pgr2_operand_chunks(block_n, 32, 64, 1, False, tlx.dtype_of(b_ptr))
+        for _ in range(K // 64)
+    ])
+    program = tl.program_id(0)
+    first_pid_m, pid_n = _wg_cached_b_tile_coords(program, tile_count, grid_m, grid_n, GROUP_M, 1)
+    # The first PREFETCH_KB A chunks before B: the prologue's B wait retires them, so the loop header
+    # wait counts precisely. ``ahead`` is a ring of PREFETCH_KB chunks of MI_WAVE_TILE_M operands.
+    tl.static_assert(PREFETCH_KB >= 1 and PREFETCH_KB <= K // 64)
+    ahead = tl.tuple([
+        _wg_wave_grid_global_load_a(a_ptr, first_pid_m, i // MI_WAVE_TILE_M, i % MI_WAVE_TILE_M, group_m, 32, block_m,
+                                    64, stride_am, stride_ak, M, cache_policy=a_cache)
+        for i in range(PREFETCH_KB * MI_WAVE_TILE_M)
+    ])
+    for kb in tl.static_range(K // 64):
+        b_values = tl.tuple([
+            _wg_wave_grid_global_load_pgr2_b_half(b_ptr, pid_n, kb, group, 0, block_m, block_n, MI_WAVE_TILE_M, 64, 32,
+                                                  stride_bk, stride_bn, M, N, cache_policy=".ca")
+            for group in range(MI_WAVE_TILE_N)
+        ])
+        for group in tl.static_range(MI_WAVE_TILE_N):
+            _wg_wave_grid_local_store_pgr2_fragment(a_local, b_locals[kb], tl.tuple([]), b_values, group,
+                                                    MI_WAVE_TILE_N, MI_WAVE_TILE_M, group_m, 32, 64)
+    tl.debug_barrier()
+    store_offsets = tlx.require_layout(
+        tl.arange(0, group_m)[:, None] * stride_cm + tl.arange(0, 64)[None, :], store_layout)
+    pending = tl.tuple(
+        [tlx.require_layout(tl.zeros((group_m, 64), c_ptr.dtype.element_ty), store_layout) for _ in range(store_count)])
+    pending_pid_m = first_pid_m
+    for tile in tl.range(program, tile_count, PROGRAM_COUNT, num_stages=1):
+        pid_m, _ = _wg_cached_b_tile_coords(tile, tile_count, grid_m, grid_n, GROUP_M, 1)
+        future_pid_m, _ = _wg_cached_b_tile_coords(tile + PROGRAM_COUNT, tile_count, grid_m, grid_n, GROUP_M, 1)
+        has_pending = tile != program
+        accumulators = tl.tuple(
+            [tlx.zeros((group_m, 32), tl.float32, layout=mma) for _ in range(MI_WAVE_TILE_M * MI_WAVE_TILE_N)])
+        for kb in tl.static_range(K // 64):
+            tl.debug_barrier()
+            for row in tl.static_range(MI_WAVE_TILE_M):
+                _wg_wave_grid_local_store_pgr2_fragment(a_local, b_locals[kb], ahead, tl.tuple([]),
+                                                        MI_WAVE_TILE_N + row, MI_WAVE_TILE_N, MI_WAVE_TILE_M, group_m,
+                                                        32, 64)
+            tl.debug_barrier()
+            # Chunk kb + PREFETCH_KB of this tile, or of the next tile (the coordinate clamps past the end).
+            if kb + PREFETCH_KB < K // 64:
+                new_chunk = tl.tuple([
+                    _wg_wave_grid_global_load_a(a_ptr, pid_m, kb + PREFETCH_KB, row, group_m, 32, block_m, 64,
+                                                stride_am, stride_ak, M, cache_policy=a_cache)
+                    for row in range(MI_WAVE_TILE_M)
+                ])
+            else:
+                new_chunk = tl.tuple([
+                    _wg_wave_grid_global_load_a(a_ptr, future_pid_m, kb + PREFETCH_KB - K // 64, row, group_m, 32,
+                                                block_m, 64, stride_am, stride_ak, M, cache_policy=a_cache)
+                    for row in range(MI_WAVE_TILE_M)
+                ])
+            ahead = tl.tuple([ahead[i] for i in range(MI_WAVE_TILE_M, PREFETCH_KB * MI_WAVE_TILE_M)] +
+                             [new_chunk[i] for i in range(MI_WAVE_TILE_M)])
+            for half in tl.static_range(2):
+                a_operands = tl.tuple([
+                    _wg_wave_grid_local_load_pgr2_a_half(a_local, row, half, group_m, MI_WAVE_TILE_M, dot_a)
+                    for row in range(MI_WAVE_TILE_M)
+                ])
+                b_operands = tl.tuple([
+                    _wg_wave_grid_local_load_pgr2_b_half(b_locals[kb], group, half, 32, MI_WAVE_TILE_N, dot_b)
+                    for group in range(MI_WAVE_TILE_N)
+                ])
+                accumulators = _wg_wave_grid_dot_column_major_range(a_operands, b_operands, accumulators, 0,
+                                                                    MI_WAVE_TILE_M * MI_WAVE_TILE_N, MI_WAVE_TILE_M,
+                                                                    MI_WAVE_TILE_N, mma, dot_a, dot_b, kb == 0
+                                                                    and half == 0)
+                if (2 * kb + half) * per_step < store_count:
+                    _wg_cached_b_deferred_store(
+                        c_ptr, pending, pending_pid_m, pid_n, (2 * kb + half) * per_step, per_step if
+                        (2 * kb + half + 1) * per_step <= store_count else store_count - (2 * kb + half) * per_step,
+                        store_offsets, stride_cm, block_m, block_n, group_m, pairs, STORE_CACHE, store_layout,
+                        has_pending)
+        accumulators = tlx.amd_mfma_commit(
+            tl.tuple(
+                [tlx.require_layout(accumulators[i], mma, pin=False) for i in range(MI_WAVE_TILE_M * MI_WAVE_TILE_N)]))
+        pending = tl.tuple([
+            tlx.require_layout(
+                tl.cat(
+                    tlx.require_layout(accumulators[(i // pairs) * MI_WAVE_TILE_N + 2 * (i % pairs)], mma, pin=False),
+                    tlx.require_layout(accumulators[(i // pairs) * MI_WAVE_TILE_N + 2 * (i % pairs) + 1], mma,
+                                       pin=False),
+                    dim=1,
+                ).to(c_ptr.dtype.element_ty), store_layout) for i in range(store_count)
+        ])
+        pending_pid_m = pid_m
+    _wg_cached_b_deferred_store(c_ptr, pending, pending_pid_m, pid_n, 0, store_count, store_offsets, stride_cm, block_m,
+                                block_n, group_m, pairs, STORE_CACHE, store_layout)
+
+
+def _launch_cached_b_deferred(a, b, out, plan):
+    _wg_kernel_cached_b_deferred[(plan["PROGRAM_COUNT"], )](
+        a, b, out, a.shape[0], b.shape[1], a.shape[1], *a.stride(), *b.stride(), out.stride(0), plan["MI_WAVE_TILE_M"],
+        plan["MI_WAVE_TILE_N"], plan["WARPS_M"], plan["PROGRAM_COUNT"], plan["GROUP_M"],
+        CACHE_A_CG=plan.get("CACHE_A_CG", False), STORE_CACHE=plan.get("STORE_CACHE",
+                                                                       ""), PREFETCH_KB=plan.get("PREFETCH_KB", 1),
+        STORE_LAYOUT=_CB_STORE_64X64_LAYOUT if plan["WARPS_M"] == 4 else _CB_STORE_32X64_LAYOUT,
+        num_warps=2 * plan["WARPS_M"], num_stages=1, matrix_instr_nonkdim=16, regclass_priority_trumps_globalness=True,
+        reverse_local_assignment=True, sink_insts_to_avoid_spills=True, disable_unclustered_high_rp_reschedule=True)
+    return out
+
+
 def _launch_cached_b(a, b, out, plan, bias=None):
+    deferred = plan.get("DEFER")
+    if deferred is not None:
+        if bias is None and out.stride(1) == 1 and out.stride(0) % 8 == 0 and out.data_ptr() % 16 == 0:
+            return _launch_cached_b_deferred(a, b, out, deferred)
+        plan = {key: value for key, value in plan.items() if key != "DEFER"}
     wide = (out.stride(1) == 1 and out.stride(0) % 8 == 0 and out.data_ptr() % 16 == 0
             and (bias is None or plan["WARPS_M"] == 2))
     _wg_kernel_cached_b_lds[(plan["PROGRAM_COUNT"], )](
@@ -26494,6 +26682,21 @@ _CACHED_B_A_CG_SHAPES = frozenset({
     (64_000, 256, 256, torch.float16),
 })
 
+# Deferred-store plans (bias-free launches): MT128x256, one wave per SIMD, the next three K64 A chunks in
+# flight, and the previous tile's C stores spread over this tile's MFMA groups.
+_CB_DEFERRED_MT128X256 = {
+    "MI_WAVE_TILE_M": 4,
+    "MI_WAVE_TILE_N": 8,
+    "WARPS_M": 2,
+    "PROGRAM_COUNT": NUM_CU,
+    "GROUP_M": 1,
+    "CACHE_A_CG": True,
+    "PREFETCH_KB": 3,
+}
+_CACHED_B_DEFERRED_PLANS = {
+    (2_252_800, 256, 256, torch.float16): _CB_DEFERRED_MT128X256,
+}
+
 
 def _cached_b_geometry_plan(m, n, k, dtype, a_strides):
     plan = _cached_b_tile_plan(m, n, k, dtype, a_strides)
@@ -26501,6 +26704,9 @@ def _cached_b_geometry_plan(m, n, k, dtype, a_strides):
         plan = dict(plan, STORE_CACHE="")
     if plan is not None and (m, n, k, dtype) in _CACHED_B_A_CG_SHAPES:
         plan = dict(plan, CACHE_A_CG=True)
+    deferred = _CACHED_B_DEFERRED_PLANS.get((m, n, k, dtype))
+    if plan is not None and deferred is not None:
+        plan = dict(plan, DEFER=deferred)
     return plan
 
 
