@@ -276,13 +276,6 @@ class TLXInductorChoices(InductorChoices):
         return True
 
     @staticmethod
-    def persistent_only_by_tlx(features, cooperative_reduction: bool) -> bool:
-        """Persistent because of the gfx942 override, where Inductor alone would loop."""
-        return TLXInductorChoices._gfx942_persistent_override(
-            features, cooperative_reduction
-        ) and not InductorChoices.should_use_persistent_reduction(features, cooperative_reduction)
-
-    @staticmethod
     def should_use_persistent_reduction(features, cooperative_reduction: bool) -> bool:
         if TLXInductorChoices._gfx942_persistent_override(features, cooperative_reduction):
             return True
