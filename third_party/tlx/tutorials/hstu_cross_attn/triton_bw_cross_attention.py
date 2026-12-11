@@ -4540,6 +4540,8 @@ class AttentionFunction(torch.autograd.Function):
         q, k, v, seq_offsets, attn_scale, seq_offsets_q = saved_tensors[:6]
         idx = 6
         num_softmax_heads = ctx.num_softmax_heads
+        variant = get_bwd_variant()
+        use_tlx = variant in (BwdVariant.TLX, BwdVariant.TLX_2KV)
         # Reshape dout from [T, H, DimV] to folded [T*G, H_kv, DimV]
         if (ctx.H > 1 and ctx.H_kv == 1 and (num_softmax_heads == 0 or num_softmax_heads == ctx.H) and not ctx.causal):
             dout = dout.view(ctx.total_seq_len_q * ctx.H, -1, dout.shape[-1])
@@ -4548,13 +4550,19 @@ class AttentionFunction(torch.autograd.Function):
             idx += 1
             out = saved_tensors[idx]
             idx += 1
-            Delta = torch.empty_like(M)
-            pre_grid = (triton.cdiv(out.shape[0], 128), num_softmax_heads)
-            _attn_bwd_preprocess[pre_grid](
-                out, dout, Delta, out.shape[0], H=out.shape[1], softmax_heads=num_softmax_heads,
-                BLOCK_M=128,  # pyre-ignore [6]
-                HEAD_DIM=out.shape[2],  # pyre-ignore [6]
-            )
+            if not use_tlx:
+                Delta = torch.empty_like(M)
+                pre_grid = (triton.cdiv(out.shape[0], 128), num_softmax_heads)
+                _attn_bwd_preprocess[pre_grid](
+                    out,
+                    dout,
+                    Delta,
+                    out.shape[0],
+                    H=out.shape[1],
+                    softmax_heads=num_softmax_heads,
+                    BLOCK_M=128,
+                    HEAD_DIM=out.shape[2],
+                )
         else:
             M = torch.empty(0, device=q.device, dtype=torch.float32)
             Delta = torch.empty(0, device=q.device, dtype=torch.float32)
@@ -4564,14 +4572,14 @@ class AttentionFunction(torch.autograd.Function):
             idx += 1
         else:
             num_targets = None
-        if get_bwd_variant() in (BwdVariant.TLX, BwdVariant.TLX_2KV):
+        if use_tlx:
             # Hand-written TLX warp-specialized reduce_dq (attn_bwd_ws). Computes
             # its own Delta internally; pass out/M for the softmax path. TLX_2KV
             # dispatches the 2-KV-block data-partitioned variant (attn_bwd_ws_2kv),
             # which is shared-KV only.
             from tlx_bw_cross_attention import tlx_bw_reduce_dq
 
-            use_2kv = get_bwd_variant() == BwdVariant.TLX_2KV
+            use_2kv = variant == BwdVariant.TLX_2KV
             assert not use_2kv or ctx.shared_kv, ("BwdVariant.TLX_2KV (attn_bwd_ws_2kv) requires shared_kv")
             out_t = out if num_softmax_heads > 0 else None
             M_t = M if num_softmax_heads > 0 else None
