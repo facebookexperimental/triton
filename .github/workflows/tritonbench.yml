@@ -27,6 +27,8 @@ env:
 jobs:
   test:
     name: ${{ inputs.platform }}-tritonbench-test
+    # A skipped test also skips report and reconcile, so the platform's nightly issues stay as they are.
+    if: ${{ !contains(vars.GPU_CI_SKIP_PLATFORMS, inputs.platform) }}
     runs-on: ${{ fromJSON('{"h100":"linux-gcp-h100","b200":"nvidia-dgx-b200","mi350":"linux-fb-triton-mi350-1"}')[inputs.platform] }}
     timeout-minutes: 180
     permissions:

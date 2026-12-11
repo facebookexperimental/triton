@@ -32,7 +32,7 @@
     sym_visibility = "private"
   }> ({
   ^bb0(%arg0: tensor<4x256xi8, #pin>):
-    %0 = "tt.reshape"(%arg0) <{allow_reorder}> :
+    %0 = "tt.reshape"(%arg0) :
       (tensor<4x256xi8, #pin>) -> tensor<4x4x16x2x2xi8>
     %1 = "tt.trans"(%0) <{order = array<i32: 0, 4, 2, 3, 1>}> :
       (tensor<4x4x16x2x2xi8>) -> tensor<4x2x16x2x4xi8>
