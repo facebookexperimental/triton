@@ -30,6 +30,7 @@ from triton.runtime.jit import constexpr_function
 
 CHUNK_SIZE = 64
 SUBCHUNK_SIZE = 16
+_ILP = (("amdgpu-sched-strategy", "iterative-ilp"), )
 _KEY_DIM = 128
 _VALUE_DIM = 128
 
@@ -905,7 +906,7 @@ def _launch_state_scan(t, num_sequences, heads, num_chunks, key_dim, value_dim):
     def walk(block, warps, group_entry):
         grid = (value_dim // block, planes, groups)
         _state_walk_kernel[grid](*walk_args, group_entry, groups, BV=block, NW=warps, FROM_GROUP_ENTRY=groups > 1,
-                                 PAGED=paged, num_warps=warps, **common)
+                                 PAGED=paged, num_warps=warps, llvm_fn_attrs=_ILP, **common)
 
     if groups == 1:
         # An unsplit walk takes the narrowest value slice that still keeps
@@ -1143,6 +1144,7 @@ def _prepare_chunks(q, k, v, g, beta, scale, cu_seqlens, chunk_indices, num_sequ
         USE_BETA_SIGMOID=beta_is_raw,
         num_warps=4,
         waves_per_eu=2,
+        llvm_fn_attrs=_ILP,
     )
     return chunks
 
