@@ -664,23 +664,25 @@ def _attempt_order(run):
 
 
 def nightly_view(runs, asof, bench):
-    nights = sorted(
-        (r for r in runs
-         if r.get("wf") == "nightly-fbtriton.yml" and r.get("status") == "completed" and r["created_at"] <= asof),
-        key=lambda r: r["created_at"])
+    nights = sorted((r for r in runs if r.get("wf") == "nightly-fbtriton.yml" and r.get("event") != "workflow_run"
+                     and r.get("status") == "completed" and r["created_at"] <= asof), key=lambda r: r["created_at"])
     week_ago = iso(t(asof) - dt.timedelta(days=7))
 
     def job_result(run, name):
         for j in run.get("jobs") or []:
-            if j["name"] == name or j["name"].startswith(name + " / "):
+            job = j["name"].removeprefix("main / ")
+            if job == name or job.startswith(name + " / "):
                 return j["conclusion"]
         return None
 
     release = None
     if nights:
         n = nights[-1]
+        main_jobs = [j["conclusion"] for j in n.get("jobs") or [] if j["name"].startswith("main / ")]
+        conclusion = (next((s for s in ("failure", "cancelled", "timed_out")
+                            if s in main_jobs), "success") if main_jobs else n["conclusion"])
         release = {
-            "conclusion": n["conclusion"], "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
+            "conclusion": conclusion, "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
             n["created_at"], "url": n.get("url"), "published_7":
             sum(job_result(r, "publish") == "success" for r in nights if r["created_at"] >= week_ago), "nights_7":
             sum(r["created_at"] >= week_ago for r in nights)
