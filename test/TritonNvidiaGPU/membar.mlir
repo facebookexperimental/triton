@@ -1136,3 +1136,75 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+!slots = !ttg.memdesc<4x128xf32, #shared, #smem, mutable>
+!slot = !ttg.memdesc<128xf32, #shared, #smem, mutable>
+!bar = !ttg.memdesc<1xi64, #shared, #smem, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // A bulk copy completes its bytes on its mbarrier, like a TMA load: after the
+  // rendezvous that finishes every thread's reads of the slots, the expect and
+  // the copies need no barrier between them, even into slots Membar cannot tell
+  // apart.
+  // CHECK-LABEL: @bulk_copies_refill
+  // CHECK: ttg.local_load
+  // CHECK-NEXT: ttng.fence_async_shared
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.barrier_expect
+  // CHECK-NEXT: ttg.async_copy_global_to_local
+  // CHECK-NEXT: ttg.async_copy_global_to_local
+  tt.func @bulk_copies_refill(%src: !tt.ptr<f32>, %size: i32, %i: i32, %j: i32) -> tensor<128xf32, #blocked> {
+    %true = arith.constant true
+    %slots = ttg.local_alloc : () -> !slots
+    %bar = ttg.local_alloc : () -> !bar
+    %a = ttg.memdesc_index %slots[%i] : !slots -> !slot
+    %b = ttg.memdesc_index %slots[%j] : !slots -> !slot
+    %old = ttg.local_load %a : !slot -> tensor<128xf32, #blocked>
+    ttng.fence_async_shared {bCluster = false}
+    ttng.barrier_expect %bar, 1024, %true : !bar
+    %t0 = ttg.async_copy_global_to_local %src, %a bulk_size %size : i32 barrier %bar : !bar {useBulk = true} : !tt.ptr<f32> -> !slot
+    %t1 = ttg.async_copy_global_to_local %src, %b bulk_size %size : i32 barrier %bar : !bar {useBulk = true} : !tt.ptr<f32> -> !slot
+    tt.return %old : tensor<128xf32, #blocked>
+  }
+
+  // A read after the mbarrier completes sees the copied bytes.
+  // CHECK-LABEL: @bulk_copy_then_read
+  // CHECK: ttg.async_copy_global_to_local
+  // CHECK-NEXT: ttng.wait_barrier
+  // CHECK-NEXT: ttg.local_load
+  tt.func @bulk_copy_then_read(%src: !tt.ptr<f32>, %size: i32) -> tensor<128xf32, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %true = arith.constant true
+    %slots = ttg.local_alloc : () -> !slots
+    %bar = ttg.local_alloc : () -> !bar
+    %a = ttg.memdesc_index %slots[%c0] : !slots -> !slot
+    ttng.init_barrier %bar, 1 : !bar
+    ttng.barrier_expect %bar, 512, %true : !bar
+    %t0 = ttg.async_copy_global_to_local %src, %a bulk_size %size : i32 barrier %bar : !bar {useBulk = true} : !tt.ptr<f32> -> !slot
+    ttng.wait_barrier %bar, %c0 : !bar
+    %v = ttg.local_load %a : !slot -> tensor<128xf32, #blocked>
+    tt.return %v : tensor<128xf32, #blocked>
+  }
+
+  // Every thread's read of the slot must finish before a bulk copy overwrites
+  // it.
+  // CHECK-LABEL: @bulk_copy_after_generic_read
+  // CHECK: ttg.local_load
+  // CHECK-NEXT: ttng.fence_async_shared
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.async_copy_global_to_local
+  tt.func @bulk_copy_after_generic_read(%src: !tt.ptr<f32>, %size: i32) -> tensor<128xf32, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %slots = ttg.local_alloc : () -> !slots
+    %bar = ttg.local_alloc : () -> !bar
+    %a = ttg.memdesc_index %slots[%c0] : !slots -> !slot
+    %old = ttg.local_load %a : !slot -> tensor<128xf32, #blocked>
+    ttng.fence_async_shared {bCluster = false}
+    %t0 = ttg.async_copy_global_to_local %src, %a bulk_size %size : i32 barrier %bar : !bar {useBulk = true} : !tt.ptr<f32> -> !slot
+    tt.return %old : tensor<128xf32, #blocked>
+  }
+}

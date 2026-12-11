@@ -501,9 +501,24 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
     // Build the explicit store, adding barrier and predicate operands when
     // needed.
+    if (barrierPtr.has_value() && !isConstantTruePred(pred)) {
+      // Branch around the st.async rather than predicating it: ptxas gives
+      // each predicated st.async a branch region of its own, while LLVM merges
+      // consecutive branches on one predicate (an owner thread's stores to
+      // the CTAs of a cluster) into one.
+      auto *barrierOpr = builder.newAddrOperand(mappedBarrier, "r");
+      st(ptrOpr, valOpr, barrierOpr);
+      auto [prevBlock, ifBlock, continuationBlock] =
+          createIfBlock(rewriter, loc, pred);
+      (void)prevBlock;
+      rewriter.setInsertionPointToStart(ifBlock);
+      builder.launch(rewriter, loc, void_ty(ctx));
+      rewriter.setInsertionPointToStart(continuationBlock);
+      return;
+    }
     if (barrierPtr.has_value()) {
       auto *barrierOpr = builder.newAddrOperand(mappedBarrier, "r");
-      st(ptrOpr, valOpr, barrierOpr).predicate(pred, "b");
+      st(ptrOpr, valOpr, barrierOpr);
     } else if (!isConstantTruePred(pred)) {
       st(ptrOpr, valOpr).predicate(pred, "b");
     } else {

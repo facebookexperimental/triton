@@ -29,6 +29,14 @@ LogicalResult WarpSpecializeBarrierHelper::createBarrier(
   return success();
 }
 
+FailureOr<Value> WarpSpecializeBarrierHelper::getReplicaBarrierHandle(
+    TritonLLVMIRRewriter &b, WarpSpecializeOp ws, unsigned partitionIdx,
+    unsigned firstIdx, unsigned numReplicas) {
+  return mlir::emitError(b.getLoc(),
+                         "replicated partitions are not supported on this "
+                         "target");
+}
+
 static std::string mangleFunctionName(StringRef name) {
   return (name + "_ws").str();
 }
@@ -66,6 +74,43 @@ static LogicalResult lowerCallOp(LLVM::CallOp callOp, unsigned numWarps,
   // Forward the barrier handle.
   callOp.setCallee(mangleFunctionName(*callOp.getCallee()));
   callOp.getCalleeOperandsMutable().append(*handle);
+  return success();
+}
+
+// The replicas of a partition run the same code, so its barriers use a handle
+// computed at the region entry from the executing replica.
+static LogicalResult
+lowerReplicatedPartitionBarriers(WarpSpecializeOp ws, unsigned partitionIdx,
+                                 unsigned firstBarrierIdx, unsigned numReplicas,
+                                 const DenseSet<StringAttr> &innerFunctions,
+                                 WarpSpecializeBarrierHelper &barrierHelper) {
+  Region *partition = ws.getPartitionRegions()[partitionIdx];
+  unsigned numWarps = ws.getPartitionNumWarps()[partitionIdx];
+  TritonLLVMIRRewriter b(ws.getLoc(), ws.getContext());
+  b.setInsertionPointToStart(&partition->front());
+  FailureOr<Value> handle = barrierHelper.getReplicaBarrierHandle(
+      b, ws, partitionIdx, firstBarrierIdx, numReplicas);
+  if (failed(handle))
+    return failure();
+
+  SmallVector<Operation *> toErase;
+  partition->walk([&](Operation *op) {
+    if (barrierHelper.isBarrierHandleOp(op)) {
+      op->getResult(0).replaceAllUsesWith(*handle);
+      toErase.push_back(op);
+    } else if (barrierHelper.isBarrierOp(op)) {
+      TritonLLVMIRRewriter b(op->getLoc(), op);
+      barrierHelper.createBarrier(b, numWarps, *handle);
+      toErase.push_back(op);
+    } else if (auto callOp = dyn_cast<LLVM::CallOp>(op)) {
+      if (!innerFunctions.contains(callOp.getCalleeAttr().getAttr()))
+        return;
+      callOp.setCallee(mangleFunctionName(*callOp.getCallee()));
+      callOp.getCalleeOperandsMutable().append(*handle);
+    }
+  });
+  for (Operation *op : toErase)
+    op->erase();
   return success();
 }
 
@@ -109,20 +154,32 @@ lowerKernelBarriers(LLVM::LLVMFuncOp func,
     return failure();
 
   // Each partition executes simultaneously, so each will get a different
-  // barrier ID, but note this means there is a maximum of 16 barriers.
+  // barrier ID, but note this means there is a maximum of 16 barriers. Each
+  // replica of a replicated partition gets its own.
   for (WarpSpecializeOp op : wsOps) {
     for (auto [idx, partition] : llvm::enumerate(op.getPartitionRegions())) {
       unsigned numWarps = op.getPartitionNumWarps()[idx];
-      WalkResult result = partition->walk([&, idx = idx](Operation *op) {
+      unsigned barrierIdx = op.getPartitionReplicaOffset(idx);
+      unsigned numReplicas = op.getPartitionReplicaCount(idx);
+      if (numReplicas > 1) {
+        if (failed(lowerReplicatedPartitionBarriers(op, idx, barrierIdx,
+                                                    numReplicas, innerFunctions,
+                                                    barrierHelper)))
+          return failure();
+        continue;
+      }
+      WalkResult result = partition->walk([&](Operation *op) {
         if (barrierHelper.isBarrierHandleOp(op))
-          return WalkResult(lowerBarrierHandle(op, idx, barrierHelper));
+          return WalkResult(lowerBarrierHandle(op, barrierIdx, barrierHelper));
         if (barrierHelper.isBarrierOp(op)) {
-          return WalkResult(lowerBarrier(op, numWarps, idx, barrierHelper));
+          return WalkResult(
+              lowerBarrier(op, numWarps, barrierIdx, barrierHelper));
         }
         if (auto callOp = dyn_cast<LLVM::CallOp>(op)) {
           if (!innerFunctions.contains(callOp.getCalleeAttr().getAttr()))
             return WalkResult::advance();
-          return WalkResult(lowerCallOp(callOp, numWarps, idx, barrierHelper));
+          return WalkResult(
+              lowerCallOp(callOp, numWarps, barrierIdx, barrierHelper));
         }
         return WalkResult::advance();
       });
@@ -510,17 +567,19 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
     auto &targetBlockMap = startWarpToBlock[i];
     rewritePartitionRegions(op, switchLoop, targetInfo, callbacks,
                             switchLoopBarrierIdx, switchExit);
-    for (auto [partition, partitionNumWarps, startId] :
-         llvm::zip(op.getPartitionRegions(), op.getPartitionNumWarps(),
-                   *op.getWarpGroupStartIds())) {
+    for (auto [idx, partition, partitionNumWarps, startId] :
+         llvm::enumerate(op.getPartitionRegions(), op.getPartitionNumWarps(),
+                         *op.getWarpGroupStartIds())) {
       // build the map of start warp id to target block for more efficient cases
       // where we bypass SMEM based state id
       targetBlockMap[startId] = &partition->front();
 
+      // Every replica of the partition runs its region.
+      unsigned numWarps = partitionNumWarps * op.getPartitionReplicaCount(idx);
       partitionStates.push_back(partitionStateCounter++);
       partitionBlocks.push_back(&partition->front());
-      for (int32_t &stateId : MutableArrayRef(stateMap).slice(
-               startId - defaultNumWarps, partitionNumWarps))
+      for (int32_t &stateId :
+           MutableArrayRef(stateMap).slice(startId - defaultNumWarps, numWarps))
         stateId = partitionStates.back();
     }
   }
