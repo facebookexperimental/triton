@@ -704,6 +704,24 @@ def _walk_chunks(
 
 
 @triton.jit
+def _xcd_grouped_ids():
+    """Program ids re-ordered so programs adjacent in grid order share an XCD.
+
+    Workgroup i runs on XCD i % 8, so the value-row slices of one (sequence,
+    head) would otherwise sit on different XCDs and each fetch the chunk
+    operands they share from HBM. Grouped, the later slices hit in L2.
+    """
+    n0 = tl.num_programs(0)
+    n1 = tl.num_programs(1)
+    linear = tl.program_id(0) + n0 * (tl.program_id(1) + n1 * tl.program_id(2))
+    total = n0 * n1 * tl.num_programs(2)
+    per_xcd = total // 8
+    xcd = linear % 8
+    grouped = xcd * per_xcd + tl.minimum(xcd, total - per_xcd * 8) + linear // 8
+    return grouped % n0, (grouped // n0) % n1, grouped // (n0 * n1)
+
+
+@triton.jit
 def _state_walk_kernel(
     W,
     U,
@@ -736,9 +754,7 @@ def _state_walk_kernel(
     of the initial state, so a split walk never reads InitialState and
     FinalState may alias it. The last group writes the final state.
     """
-    value_block = tl.program_id(0)
-    sequence_head = tl.program_id(1)
-    group = tl.program_id(2)
+    value_block, sequence_head, group = _xcd_grouped_ids()
     sequence = sequence_head // H
     head = sequence_head % H
     begin = tl.load(CuSeqLens + sequence).to(tl.int32)
@@ -787,9 +803,7 @@ def _group_summary_kernel(
     GroupEntry and walks it, without transfer rows, to group 1's entry. The
     last group needs no summary and is not launched.
     """
-    value_block = tl.program_id(0)
-    sequence_head = tl.program_id(1)
-    group = tl.program_id(2)
+    value_block, sequence_head, group = _xcd_grouped_ids()
     sequence = sequence_head // H
     head = sequence_head % H
     begin = tl.load(CuSeqLens + sequence).to(tl.int32)
@@ -842,8 +856,7 @@ def _chain_groups_kernel(
     BV: tl.constexpr,
 ):
     """Chain the time groups' summaries into entry states: entry[g + 1] = entry[g] M_g + B_g."""
-    value_block = tl.program_id(0)
-    sequence_head = tl.program_id(1)
+    value_block, sequence_head, _ = _xcd_grouped_ids()
     planes = tl.num_programs(1)
     values = value_block * BV + tl.arange(0, BV)
     keys = tl.arange(0, K)
