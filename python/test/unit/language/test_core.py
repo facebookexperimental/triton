@@ -7152,6 +7152,53 @@ def test_ptx_cast(dtype_str, device):
     assert buf14.to(torch.float32).mean() == -2.0
 
 
+# Index math of a stepped slice assignment (pytorch/pytorch#193183). SLP turns
+# its i8 `(x0 - c) % 3` into `<2 x i8>` adds of a constant, which ptxas before
+# 13.2 miscompiles once it only uses one lane of the resulting add.s16x2.
+@pytest.mark.parametrize("XBLOCK, num_warps", [(512, 4), (1024, 4), (1024, 8)])
+def test_stepped_slice_index_math(XBLOCK, num_warps, device):
+
+    @triton.jit
+    def div_floor_integer(a, b):
+        quot = a // b
+        remainder = a % b
+        fixed = tl.where(remainder != 0, quot - 1, quot)
+        return tl.where((a < 0) != (b < 0), fixed, quot)
+
+    @triton.jit
+    def kernel(in_ptr0, out_ptr0, xnumel, XBLOCK: tl.constexpr):
+        xoffset = tl.program_id(0) * XBLOCK
+        xindex = xoffset + tl.arange(0, XBLOCK)[:]
+        x0 = xindex % 64
+        x1 = xindex // 64
+        x2 = xindex
+        tmp21 = tl.load(in_ptr0 + x2, None).to(tl.float32)
+        tmp0 = x0.to(tl.int64)
+        tmp3 = tmp0 >= tl.full([1], 2, tl.int64)
+        tmp5 = tmp0 < tl.full([1], 60, tl.int64)
+        tmp8 = tl.full([1], 0, tl.int64)
+        tmp9 = (((-2) + x0) % 3).to(tl.int64) == tmp8
+        tmp11 = tmp3 & tmp5 & tmp9
+        tmp12 = tl.load(in_ptr0 + (1048578 + 3 * div_floor_integer((-2) + x0, 3) + 64 * x1), tmp11,
+                        eviction_policy="evict_last", other=0.0).to(tl.float32)
+        tmp14 = tmp0 >= tl.full([1], 1, tl.int64)
+        tmp17 = (((-1) + x0) % 3).to(tl.int64) == tmp8
+        tmp19 = tmp14 & tmp5 & tmp17
+        tmp20 = tl.load(in_ptr0 + (524289 + 3 * div_floor_integer((-1) + x0, 3) + 64 * x1), tmp19,
+                        eviction_policy="evict_last", other=0.0).to(tl.float32)
+        tmp22 = tl.where(tmp19, tmp20, tmp21)
+        tmp23 = tl.where(tmp11, tmp12, tmp22)
+        tl.store(out_ptr0 + x2, tmp23, None)
+
+    x = torch.randn((3, 8192, 64), device=device, dtype=torch.bfloat16)
+    expected = x[0].clone()
+    expected[..., 1:60:3] = x[1, ..., 1:60:3]
+    expected[..., 2:60:3] = x[2, ..., 2:60:3]
+    out = torch.empty_like(expected)
+    kernel[(out.numel() // XBLOCK, )](x, out, out.numel(), XBLOCK=XBLOCK, num_warps=num_warps)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 # -----------------------
 # test fp8 -> fp32 dot
 # -----------------------
