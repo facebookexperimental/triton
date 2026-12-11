@@ -599,8 +599,14 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
     // Single-WS lowering has no join at the end of the warp_specialize, so
     // without this the default warps can free 2-CTA TMEM while the other warps
     // of either CTA still read it.
-    bool singleWSTwoCTAs = twoCTAs && ttg::hasSingleWarpSpecialize(
-                                          func->getParentOfType<ModuleOp>());
+    auto mod = func->getParentOfType<ModuleOp>();
+    bool singleWS = ttg::hasSingleWarpSpecialize(mod);
+    bool singleWSTwoCTAs = twoCTAs && singleWS;
+    // 1-CTA autoWS: keep the end-of-region join so every warp is done with
+    // TMEM before it is freed. Manual TLX warp specialization is left as is.
+    auto manualWS = mod->getAttrOfType<BoolAttr>(tlx::AttrHasWarpSpecOpsName);
+    if (singleWS && !twoCTAs && !(manualWS && manualWS.getValue()))
+      mod->setAttr(ttg::AttrSingleWarpSpecializeJoinName, UnitAttr::get(ctx));
     if (tlxPairedMMA || singleWSTwoCTAs) {
       // TLX paired MMA or 2-CTA single-WS: do a cluster sync before tmem
       // de-alloc. This works even in WS mode because the WS lowering inserts

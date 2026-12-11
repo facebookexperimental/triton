@@ -1525,6 +1525,36 @@ llvm.func @single_ws_cluster_sync_cleanup() attributes {allocation.offset = 0 : 
 
 // -----
 
+// Single-WS with the end-of-region join (1-CTA TMEM dealloc): every worker
+// joins the default warps on the all-warp barrier before branching to the exit.
+module attributes {"ttg.single-warp-specialize" = true, "ttg.single-warp-specialize-join", "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.total-num-warps" = 8 : i32} {
+
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @single_ws_end_join
+// CHECK-NOT: llvm.switch
+// CHECK: "use"
+// CHECK-NEXT: nvvm.barrier id = [[BAR:%.*]] aligned = false
+// CHECK-NEXT: llvm.br
+// CHECK: "default"
+// CHECK-NEXT: nvvm.barrier id = [[BAR]] aligned = false
+llvm.func @single_ws_end_join() attributes {allocation.offset = 0 : i32} {
+  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    %1 = llvm.mlir.constant(42 : i32) : i32
+    "use"(%1) : (i32) -> ()
+    ttg.warp_return
+  } : () -> ()
+  llvm.return
+}
+}
+
+// -----
+
 module attributes {ttg.maxnreg = 80 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.total-num-warps" = 8 : i32} {
 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>

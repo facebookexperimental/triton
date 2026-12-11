@@ -119,6 +119,7 @@ module attributes {tlx.enable_paired_cta_mma = true, "ttg.num-ctas" = 1 : i32, "
 // marked so the WS lowering adds the workers' matching cluster arrives.
 // CHECK: module attributes
 // CHECK-SAME: tlx.cluster_sync_kernel_cleanup = true
+// CHECK-NOT: ttg.single-warp-specialize-join
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, "ttg.single-warp-specialize" = true, ttg.target = "cuda:100", ttg.tensor_memory_size = 128 : i32, "ttg.threads-per-warp" = 32 : i32, "ttng.two-ctas" = true} {
   // CHECK-LABEL: @tensor_memory_2cta_single_ws
   //      CHECK:    "@$0 tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [$1], 128;"
@@ -128,6 +129,54 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-NEXT:    "@$0 tcgen05.dealloc.cta_group::2.sync.aligned.b32 $1, 128;"
   llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
   llvm.func @tensor_memory_2cta_single_ws() attributes {nvvm.kernel = 1 : ui1, nvvm.maxntid = array<i32: 160>} {
+    %0 = nvg.tensor_memory_base
+    ttg.warp_specialize(%0)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%arg0: !llvm.ptr<6>) num_warps(1) {
+      "use"(%arg0) : (!llvm.ptr<6>) -> ()
+      ttg.warp_return
+    } : (!llvm.ptr<6>) -> ()
+    llvm.return
+  }
+}
+
+// -----
+
+// 1-CTA single-WS: the module is marked so the WS lowering keeps the all-warp
+// join at the end of the warp_specialize; no cluster barrier.
+// CHECK: module attributes
+// CHECK-SAME: "ttg.single-warp-specialize-join"
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, "ttg.single-warp-specialize" = true, ttg.target = "cuda:100", ttg.tensor_memory_size = 128 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @tensor_memory_1cta_single_ws
+  //  CHECK-NOT:    nvvm.cluster
+  //      CHECK:    nvvm.barrier aligned = false
+  // CHECK-NEXT:    "@$0 tcgen05.dealloc.cta_group::1.sync.aligned.b32 $1, 128;"
+  llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+  llvm.func @tensor_memory_1cta_single_ws() attributes {nvvm.kernel = 1 : ui1, nvvm.maxntid = array<i32: 160>} {
+    %0 = nvg.tensor_memory_base
+    ttg.warp_specialize(%0)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%arg0: !llvm.ptr<6>) num_warps(1) {
+      "use"(%arg0) : (!llvm.ptr<6>) -> ()
+      ttg.warp_return
+    } : (!llvm.ptr<6>) -> ()
+    llvm.return
+  }
+}
+
+// -----
+
+// Manual TLX warp specialization is not marked.
+// CHECK: module attributes
+// CHECK-NOT: ttg.single-warp-specialize-join
+module attributes {tlx.has_warp_spec_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, "ttg.single-warp-specialize" = true, ttg.target = "cuda:100", ttg.tensor_memory_size = 128 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @tensor_memory_1cta_single_ws_tlx
+  llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+  llvm.func @tensor_memory_1cta_single_ws_tlx() attributes {nvvm.kernel = 1 : ui1, nvvm.maxntid = array<i32: 160>} {
     %0 = nvg.tensor_memory_base
     ttg.warp_specialize(%0)
     default {
