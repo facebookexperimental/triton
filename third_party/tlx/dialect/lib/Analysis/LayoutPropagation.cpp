@@ -46,6 +46,48 @@ static SmallVector<int32_t> invertPermutation(ArrayRef<int32_t> order) {
   return inverse;
 }
 
+FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
+                                         Attribute resultLayout) {
+  if (auto memDescTransOp = dyn_cast<ttg::MemDescTransOp>(viewOp)) {
+    if (auto mmaEncoding =
+            dyn_cast<ttg::NVMMASharedEncodingAttr>(resultLayout)) {
+      SmallVector<unsigned, 4> newOrder;
+      llvm::transform(memDescTransOp.getOrder(), std::back_inserter(newOrder),
+                      [](int32_t x) { return static_cast<unsigned>(x); });
+      return Attribute(ttg::NVMMASharedEncodingAttr::get(
+          mmaEncoding.getContext(),
+          memDescTransOp.getSrc().getType().getShape(), newOrder,
+          mmaEncoding.getCGALayout(),
+          memDescTransOp.getSrc().getType().getElementType(),
+          mmaEncoding.getPadding()));
+    }
+    // Other shared encodings (e.g. SwizzledShared, PaddedShared) fall back on
+    // the dialect's transpose inference to push a result-side requirement back
+    // to the source memdesc via the inverse permutation.
+    auto resultType = cast<ttg::MemDescType>(memDescTransOp.getType());
+    auto inverseOrder = invertPermutation(memDescTransOp.getOrder());
+    return inferTransEncoding(resultLayout, resultType.getShape(), inverseOrder,
+                              viewOp->getLoc());
+  }
+
+  if (auto memDescReshapeOp = dyn_cast<ttg::MemDescReshapeOp>(viewOp)) {
+    auto srcType = cast<ttg::MemDescType>(memDescReshapeOp.getSrc().getType());
+    auto resultType = cast<ttg::MemDescType>(memDescReshapeOp.getType());
+    auto resultTypeWithLayout = ttg::MemDescType::get(
+        resultType.getShape(), resultType.getElementType(), resultLayout,
+        resultType.getMemorySpace(), resultType.getMutableMemory(),
+        resultType.getAllocShape());
+    ttg::MemDescType inferredSrcType;
+    if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
+            viewOp->getContext(), viewOp->getLoc(), resultTypeWithLayout,
+            srcType.getShape(), inferredSrcType)))
+      return failure();
+    return inferredSrcType.getEncoding();
+  }
+
+  return resultLayout;
+}
+
 //===----------------------------------------------------------------------===//
 // LayoutEncoding
 //===----------------------------------------------------------------------===//
@@ -194,72 +236,38 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
   if (isa<RegionBranchOpInterface, ttg::WarpSpecializePartitionsOp>(op))
     return visitRegionInReverse(op);
 
-  // Transpose op needs to be handled specially. When flowing backwards through
-  // it, we need to update the layout encoding.
-  if (auto memDescTransOp = dyn_cast<ttg::MemDescTransOp>(op)) {
-    auto resultLattice = results[0];
-    LayoutEncoding resultLayoutEncoding = resultLattice->getValue();
+  // Transpose and reshape change the layout as it flows backwards through
+  // them; see getViewSourceLayout.
+  if (isa<ttg::MemDescTransOp>(op)) {
+    LayoutEncoding resultLayoutEncoding = results[0]->getValue();
     if (!resultLayoutEncoding.isUninitialized()) {
-      Attribute resultEnc = resultLattice->getValue().getLayoutEncoding();
-      SmallVector<unsigned, 4> newOrder;
-      llvm::transform(memDescTransOp.getOrder(), std::back_inserter(newOrder),
-                      [](int32_t x) { return static_cast<unsigned>(x); });
-      Attribute srcEncoding;
-      if (auto mmaEncoding =
-              dyn_cast<ttg::NVMMASharedEncodingAttr>(resultEnc)) {
-        srcEncoding = ttg::NVMMASharedEncodingAttr::get(
-            mmaEncoding.getContext(),
-            memDescTransOp.getSrc().getType().getShape(), newOrder,
-            mmaEncoding.getCGALayout(),
-            memDescTransOp.getSrc().getType().getElementType(),
-            mmaEncoding.getPadding());
-      } else {
-        // Other shared encodings (e.g. SwizzledShared, PaddedShared)
-        // fall back on the dialect's transpose inference to push a result-side
-        // requirement back to the source memdesc via the inverse permutation.
-        auto resultType = cast<ttg::MemDescType>(memDescTransOp.getType());
-        auto inverseOrder = invertPermutation(memDescTransOp.getOrder());
-        FailureOr<Attribute> inferred = inferTransEncoding(
-            resultEnc, resultType.getShape(), inverseOrder, op->getLoc());
-        if (failed(inferred))
-          return failure();
-        srcEncoding = *inferred;
-      }
-      if (srcEncoding) {
-        const auto updatedResultLayoutEncoding = LayoutEncoding(srcEncoding);
-        auto operandLattice = operands[0];
-        ChangeResult changed =
-            operandLattice->meet(updatedResultLayoutEncoding);
-        propagateIfChanged(operandLattice, changed);
-        visitWarpSpecRegionArgs(op, memDescTransOp.getSrc(),
-                                updatedResultLayoutEncoding);
-      }
+      FailureOr<Attribute> srcEncoding =
+          getViewSourceLayout(op, resultLayoutEncoding.getLayoutEncoding());
+      if (failed(srcEncoding))
+        return failure();
+      const auto updatedResultLayoutEncoding = LayoutEncoding(*srcEncoding);
+      auto operandLattice = operands[0];
+      ChangeResult changed = operandLattice->meet(updatedResultLayoutEncoding);
+      propagateIfChanged(operandLattice, changed);
+      visitWarpSpecRegionArgs(op, op->getOperand(0),
+                              updatedResultLayoutEncoding);
     }
     return success();
   }
 
-  if (auto memDescReshapeOp = dyn_cast<ttg::MemDescReshapeOp>(op)) {
-    auto resultLattice = results[0];
-    LayoutEncoding resultLayoutEncoding = resultLattice->getValue();
+  if (isa<ttg::MemDescReshapeOp>(op)) {
+    LayoutEncoding resultLayoutEncoding = results[0]->getValue();
     if (!resultLayoutEncoding.isUninitialized() &&
         !resultLayoutEncoding.isUnknown()) {
-      auto srcType =
-          cast<ttg::MemDescType>(memDescReshapeOp.getSrc().getType());
-      auto resultType = cast<ttg::MemDescType>(memDescReshapeOp.getType());
-      auto resultTypeWithLayout = ttg::MemDescType::get(
-          resultType.getShape(), resultType.getElementType(),
-          resultLayoutEncoding.getLayoutEncoding(), resultType.getMemorySpace(),
-          resultType.getMutableMemory(), resultType.getAllocShape());
-      ttg::MemDescType inferredSrcType;
-      if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
-              op->getContext(), op->getLoc(), resultTypeWithLayout,
-              srcType.getShape(), inferredSrcType)))
+      FailureOr<Attribute> srcEncoding =
+          getViewSourceLayout(op, resultLayoutEncoding.getLayoutEncoding());
+      if (failed(srcEncoding))
         return failure();
-      LayoutEncoding sourceLayout(inferredSrcType.getEncoding());
+      LayoutEncoding sourceLayout(*srcEncoding);
       auto operandLattice = operands[0];
       ChangeResult changed = operandLattice->meet(sourceLayout);
       propagateIfChanged(operandLattice, changed);
-      visitWarpSpecRegionArgs(op, memDescReshapeOp.getSrc(), sourceLayout);
+      visitWarpSpecRegionArgs(op, op->getOperand(0), sourceLayout);
     }
     return success();
   }

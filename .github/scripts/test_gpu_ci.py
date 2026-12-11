@@ -561,6 +561,25 @@ def test_cache_identity_uses_workflow_tooling_for_old_source_refs(tmp_path, monk
     assert wheel_cache.build_identity()["recipe"] != before["recipe"]
 
 
+@pytest.mark.parametrize(("repository", "sha", "valid"), [
+    ("facebookexperimental/triton", "a" * 40, True),
+    ("", "a" * 40, False),
+    ("facebookexperimental/triton", "", False),
+    ("facebookexperimental/triton", "main", False),
+])
+def test_build_requires_pinned_tooling_revision(monkeypatch, repository, sha, valid):
+    workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
+    guard, checkout = workflow["jobs"]["build"]["steps"][:2]
+    assert guard["env"]["TOOLING_REPOSITORY"] == checkout["with"]["repository"]
+    assert guard["env"]["TOOLING_SHA"] == checkout["with"]["ref"]
+    monkeypatch.setenv("TOOLING_REPOSITORY", repository)
+    monkeypatch.setenv("TOOLING_SHA", sha)
+    result = subprocess.run(["bash", "-e", "-c", guard["run"]], text=True, capture_output=True)
+    assert (result.returncode == 0) == valid
+    if not valid:
+        assert "Build tooling requires job.workflow_repository and a full job.workflow_sha" in result.stdout
+
+
 def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
     steps = {step["name"]: step for step in workflow["jobs"]["build"]["steps"]}
@@ -588,6 +607,16 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
         "commit", "-qm", "fixture")
     sha = git(source, "rev-parse", "HEAD")
+    recipe_files = {
+        name: "# callee recipe\n"
+        for name in (".github/scripts/wheel_cache.py", ".github/workflows/build.yml")
+    }
+    for name, content in recipe_files.items():
+        (source / name).write_text(content)
+    git(source, "add", ".github")
+    git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "callee recipe")
+    recipe_sha = git(source, "rev-parse", "HEAD")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     runner_temp = tmp_path / "runner-temp"
@@ -602,17 +631,21 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
         if not (directory / ".git").exists():
             git(directory, "init", "-q")
             git(directory, "remote", "add", "origin", str(source))
-        git(directory, "fetch", "--depth=1", "origin", sha)
         if "sparse-checkout" in settings:
+            assert settings["repository"] == "${{ job.workflow_repository }}"
+            assert settings["ref"] == "${{ job.workflow_sha }}"
+            git(directory, "fetch", "--depth=1", "origin", recipe_sha)
             assert settings["sparse-checkout-cone-mode"] == "false"
             git(directory, "config", "core.sparseCheckout", "true")
             (directory / ".git/info/sparse-checkout").write_text(settings["sparse-checkout"])
+            git(directory, "checkout", "--force", recipe_sha)
         else:
+            git(directory, "fetch", "--depth=1", "origin", sha)
             # actions/checkout@v6 disables sparse checkout, then unsets this
             # extension. Reusing a non-cone checkout reactivates its old config.
             git(directory, "sparse-checkout", "disable")
             git(directory, "config", "--local", "--unset-all", "extensions.worktreeConfig")
-        git(directory, "checkout", "--force", sha)
+            git(directory, "checkout", "--force", sha)
 
     checkout(steps["Checkout build tooling"])
     subprocess.run(["bash", "-e", "-c", steps["Preserve build tooling outside the source checkout"]["run"]],
@@ -620,8 +653,9 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     checkout(steps["Checkout"])
     for name, content in files.items():
         assert (workspace / name).read_text() == content
-    assert (runner_temp / "wheel-ci/scripts/wheel_cache.py").read_text() == files[".github/scripts/wheel_cache.py"]
-    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == files[".github/workflows/build.yml"]
+    assert (runner_temp /
+            "wheel-ci/scripts/wheel_cache.py").read_text() == recipe_files[".github/scripts/wheel_cache.py"]
+    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == recipe_files[".github/workflows/build.yml"]
 
 
 def test_final_check_covers_every_job():
@@ -649,7 +683,14 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
 
     parent = workflow("gpu-tests")
-    assert sum(job.get("uses") == "./.github/workflows/build.yml" for job in parent["jobs"].values()) == 1
+    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/_gpu-ci-build.yml"
+    builds = workflow("_gpu-ci-build")["jobs"]
+    for canonical, expected in ((False, "candidate"), (True, "release")):
+        chosen = [
+            name for name, job in builds.items()
+            if workflow_condition(job["if"].replace("inputs.canonical", str(canonical)), {})
+        ]
+        assert chosen == [expected]
     for platform in FILTERS:
         caller = parent["jobs"][platform]
         assert caller["needs"] == ["select", "build"]
@@ -773,7 +814,7 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
 
     full, trace, followup = (workflow(name) for name in ('gpu-tests', 'tlx-codegen-trace', '_fast-followup'))
     assert set(full['on']) == {'pull_request', 'push', 'schedule', 'workflow_dispatch'}
-    assert full['on']['push']['branches'] == ['main']
+    assert full['on']['push']['branches'] == ['main', 'release/[0-9]+.[0-9]+.x']
     assert trace['on']['workflow_run'] == {'workflows': [full['name']], 'types': ['completed']}
     # The run the trace follows must publish the manifest the trace looks for, without adding a PR check.
     manifest = [
