@@ -82,7 +82,7 @@ def _assert_correct(actual, reference):
      ],
 )
 def test_grouped_gemm_a8w4_matches_dequantized_reference(split_sizes, n, k, num_sms, config):
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     inputs, reference = _make_inputs(split_sizes, n=n, k=k)
     launch_sms = num_sms or torch.cuda.get_device_properties(0).multi_processor_count
@@ -110,7 +110,7 @@ def test_grouped_gemm_a8w4_matches_dequantized_reference(split_sizes, n, k, num_
      ],
 )
 def test_grouped_gemm_a8w4_locality_covers_every_tile(split_sizes, n, k, num_sms):
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     inputs, reference = _make_inputs(split_sizes, n=n, k=k)
     _assert_correct(sm107.grouped_gemm_a8w4(*inputs, num_sms=num_sms, locality=True), reference)
@@ -118,7 +118,7 @@ def test_grouped_gemm_a8w4_locality_covers_every_tile(split_sizes, n, k, num_sms
 
 @requires_rubin
 def test_grouped_gemm_a8w4_locality_needs_ptx95(monkeypatch):
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     sm107._check_locality_ptxas.cache_clear()
     monkeypatch.setattr(sm107, "ptx_get_version", lambda version: 90)
@@ -130,7 +130,7 @@ def test_grouped_gemm_a8w4_locality_needs_ptx95(monkeypatch):
 
 @requires_sm10x
 def test_grouped_gemm_a8w4_weight_scale_cache():
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     inputs, reference = _make_inputs((256, 256), n=512, k=512)
     x, x_scale, w, w_scale, splits = inputs
@@ -162,7 +162,7 @@ def test_grouped_gemm_a8w4_weight_scale_cache():
 
 @requires_sm10x
 def test_grouped_gemm_a8w4_weight_scale_cache_inference_tensors():
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     with torch.inference_mode():
         inputs, reference = _make_inputs((256, 128), n=512, k=512)
@@ -181,7 +181,7 @@ def test_grouped_gemm_a8w4_weight_scale_cache_inference_tensors():
 @requires_sm10x
 @pytest.mark.parametrize("warm_up", [True, False])
 def test_grouped_gemm_a8w4_cuda_graph(warm_up, monkeypatch):
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
 
     sm107.clear_weight_scale_cache()
     inputs, reference = _make_inputs((256, 128, 128), n=640, k=1024)
@@ -216,7 +216,7 @@ def test_grouped_gemm_a8w4_cuda_graph(warm_up, monkeypatch):
 @pytest.mark.parametrize(("gm", "k", "pad"), [(128, 128, 0), (384, 1408, 0), (2048, 4096, 0), (1024, 12288, 0),
                                               (65536, 4096, 0), (384, 1408, 1)])
 def test_grouped_gemm_a8w4_activation_scale_swizzle(gm, k, pad):
-    from triton.tlx.ops.kernels.grouped_gemm_a8w4 import sm107
+    from triton.tlx.ops.kernels.grouped_gemm_mxfp import sm107
     from triton.tlx.ops.kernels.grouped_gemm_mxfp._scales import _swizzle_scale_to_5d
 
     # pad=1 gives rows a stride that is not a multiple of 4 bytes.

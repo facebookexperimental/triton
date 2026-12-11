@@ -1,0 +1,40 @@
+name: Build the GPU CI wheel
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      canonical:
+        type: boolean
+        required: true
+    outputs:
+      commit:
+        value: ${{ jobs.release.outputs.commit || jobs.candidate.outputs.commit }}
+      wheel_url:
+        value: ${{ jobs.release.outputs.wheel_url || jobs.candidate.outputs.wheel_url }}
+      wheel_filename:
+        value: ${{ jobs.release.outputs.wheel_filename || jobs.candidate.outputs.wheel_filename }}
+      wheel_sha256:
+        value: ${{ jobs.release.outputs.wheel_sha256 || jobs.candidate.outputs.wheel_sha256 }}
+      wheel:
+        value: ${{ jobs.release.outputs.wheel || jobs.candidate.outputs.wheel }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    if: inputs.canonical
+    uses: facebookexperimental/triton/.github/workflows/build.yml@main
+    with:
+      ref: ${{ inputs.ref }}
+
+  candidate:
+    # PRs test their own recipe; the follow-up verifies it against the merge SHA.
+    if: ${{ !inputs.canonical }}
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ inputs.ref }}

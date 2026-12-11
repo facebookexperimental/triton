@@ -78,10 +78,12 @@ public:
     if (numThreads == 32) {
       LLVM::NVIDIA::createSyncWarp(b.getLoc(), b);
     } else {
-      // Only this warp partition participates, so the barrier is not
-      // CTA-aligned.
-      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads),
-                              /*aligned=*/false);
+      // Only this partition's warps reach the barrier, and all lanes of each
+      // of them do, so it is warp-uniform and the aligned `bar.sync` is legal.
+      // A ptxas bug in 13.0-13.5 miscompiles the non-aligned
+      // `barrier.sync id, count` form here into wrong results. Revisit once a
+      // fixed ptxas ships.
+      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads));
     }
   }
 

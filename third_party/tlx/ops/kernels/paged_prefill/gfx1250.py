@@ -150,6 +150,7 @@ def _launch(
     enable_wmma_queuing=False,
     llvm_fn_attrs="",
     fast=False,
+    staged=False,
 ):
     # TDM requires aligned Q; unaligned contiguous views retain the general path.
     if fast and q.data_ptr() % 16 == 0:
@@ -176,7 +177,11 @@ def _launch(
             reverse_local_assignment=reverse_local_assignment,
             enable_wmma_queuing=enable_wmma_queuing,
             llvm_fn_attrs=llvm_fn_attrs,
+            staged=staged,
         )
+    if fast:
+        # The inferred-layout fallback keeps its original wave shape.
+        warps, waves = (4 if bm >= 256 else 2), 1
     b, sq, q_heads, _ = q.shape
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.
@@ -263,28 +268,75 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
         raise InvalidInput("gfx1250 prefill expects page64 caches and a page table covering max_seqlen_k")
     if max_q == 0 or used_k.numel() == 0:
         return out
-    config = _select_config(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
-    bm = config["bm"] if config.get("fast") else 64
-    launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache)
+    bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
+    launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache,
+                  warps=warps, waves=waves, staged=staged)
     return out
+
+
+def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False):
+    """Frozen (query rows x heads per CTA, waves, waves per SIMD, staged output) for the packed entry.
+
+    Every wave reads complete K/V pages, so more rows per wave amortize that
+    traffic over more work, while fewer rows per wave leave room for a second
+    resident wave. Long contexts favor the former; windows and short contexts
+    the latter. A tile never exceeds the longest sequence's rows, and no choice
+    may leave the device short of CTAs. Staging the output for the data mover
+    pays wherever tiles are wide or heads are many. `uniform` batches have
+    equal lengths; otherwise query_length is the longest sequence.
+    """
+    rows = query_length * 8 * batch * kv_heads
+    groups = batch * kv_heads
+    windowed = bool(window) and kv_length > window
+    if rows <= 32768:
+        bm = 64
+    elif windowed or kv_length < 8192:
+        bm = 128
+    elif kv_length >= 32768 or (kv_length >= 16384 and groups >= 16):
+        bm = 512
+    elif kv_length > query_length or kv_length >= 16384:
+        # A cached prefix or a long prompt: 64 rows per wave unless the device is oversubscribed.
+        bm = 256 if groups < 32 else 512
+    else:
+        bm = 128
+    bm = min(bm, max(64, triton.next_power_of_2(query_length * 8)))
+    # 512-row tiles also need the longest sequence alone to fill the device:
+    # in a ragged batch with one long and many short sequences, the batch
+    # total overstates the parallelism of the tiles that set the run time.
+    if bm == 512 and not uniform and query_length * 8 * kv_heads < 256 * 512:
+        bm = 256
+    # Keep at least one CTA per compute unit.
+    while bm > 128 and rows < 256 * bm:
+        bm //= 2
+    if bm > 128:
+        return bm, 4, 1, True
+    if bm == 128:
+        return 128, 4, 2, windowed or (kv_heads >= 16 and kv_length <= 2048)
+    return 64, 2, 2, False
 
 
 def _select_config(query_length, kv_length, window, *, batch=1, kv_heads=2):
     """Frozen choices from the BF16 prefill sweep; q_len=8 is not tuned."""
     effective_window = 0 if window and kv_length <= window else window
     if query_length > 768 or (query_length >= 512 and kv_length == query_length):
-        if query_length <= 4096:
-            # Keep enough CTAs for small grids; wider tiles reuse K/V when
-            # heads, batches or a cached prefix provide sufficient work.
-            groups = batch * kv_heads
-            bm = 128 if groups >= 16 or (kv_length > query_length and groups >= 4) else 64
-            if groups >= 32 and query_length > 768 and not effective_window:
-                bm = 256
+        groups = batch * kv_heads
+        full = kv_length == query_length
+        if (effective_window or query_length >= 16384
+                or (full and (kv_heads >= 16 or (query_length <= 2048 and groups >= 8)))):
+            # Windows, long prompts and wide short prompts share the packed
+            # entry's wave shapes. Elsewhere they lose on unshuffled caches.
+            bm, warps, waves, staged = _select_packed(query_length, kv_length, window, batch=batch, kv_heads=kv_heads,
+                                                      uniform=True)
         else:
-            bm = 128 if effective_window or query_length <= 8192 else 256
-        if (batch == 1 and kv_heads == 2 and not effective_window and query_length >= 16384
-                and kv_length - query_length >= 32768):
-            bm = 512
+            if query_length <= 4096:
+                # Keep enough CTAs for small grids; wider tiles reuse K/V when
+                # heads, batches or a cached prefix provide sufficient work.
+                bm = 128 if groups >= 16 or (kv_length > query_length and groups >= 4) else 64
+                if groups >= 32 and query_length > 768:
+                    bm = 256
+            else:
+                bm = 128 if query_length <= 8192 else 256
+            warps, waves, staged = 4 if bm >= 256 else 2, 1, False
         return dict(
             pipe=True,
             pad=8,
@@ -296,7 +348,9 @@ def _select_config(query_length, kv_length, window, *, batch=1, kv_heads=2):
             fast=True,
             enable_wmma_queuing=False,
             bm=bm,
-            warps=4 if bm >= 256 else 2,
+            warps=warps,
+            waves=waves,
+            staged=staged,
             reverse_local_assignment=True,
             llvm_fn_attrs="amdgpu-sched-strategy=coexec",
         )
