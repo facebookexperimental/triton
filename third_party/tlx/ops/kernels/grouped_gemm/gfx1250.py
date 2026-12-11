@@ -283,9 +283,10 @@ def _remap_grouped_program_id(
 
 
 @triton.jit
-def _grouped_gemm_matrix_pointer(base, group, packed_offset, POINTER_TABLES: tl.constexpr):
+def _grouped_gemm_matrix_pointer(base, group, packed_offset, POINTER_TABLES: tl.constexpr,
+                                 TABLE_DTYPE: tl.constexpr = tl.float16):
     if POINTER_TABLES:
-        ptr = tl.load(base + group).to(tl.pointer_type(tl.float16))
+        ptr = tl.load(base + group).to(tl.pointer_type(TABLE_DTYPE))
         # The list wrapper validates every matrix's base alignment. A scalar
         # group index selects the same pointer for all lanes in the workgroup.
         return tl.multiple_of(tlx.assume_uniform(ptr), 16)
@@ -323,16 +324,21 @@ def grouped_gemm_tdm_impl(
     POINTER_TABLES: tl.constexpr = False,
     group_lds=None,
     ALLOW_MN_TAILS: tl.constexpr = False,
+    TABLE_DTYPE: tl.constexpr = tl.float16,
+    TILE_LIMIT: tl.constexpr = 0,
 ):
     """Shared packed/list ragged-M scheduler and TDM compute pipeline.
 
-    With POINTER_TABLES, the first three arguments hold per-group FP16 matrix
+    With POINTER_TABLES, the first three arguments hold per-group TABLE_DTYPE matrix
     addresses, group_offsets holds gfx950-style [M, N, K] rows, and group_lds
     holds [lda, ldb, ldc] rows. Otherwise inputs are packed tensors and
     group_offsets holds cumulative M offsets. Both paths load B as
     [BLOCK_N, BLOCK_K] and transpose locally before ``tl.dot``.
+    TILE_LIMIT selects an initial tile prefix per matrix for Stream-K completion.
+    Its default of zero executes every tile.
     """
     tl.static_assert(NUM_BUFFERS >= 2, "NUM_BUFFERS must be at least 2")
+    tl.static_assert(TILE_LIMIT >= 0, "TILE_LIMIT must be nonnegative")
     tl.static_assert(C_STAGING_MODE == 0 or C_STAGING_MODE == 1, "C_STAGING_MODE must be 0 or 1")
     tl.static_assert(not CROSS_TILE_PREFETCH or C_STAGING_MODE == 1 or (BLOCK_M == 256 and BLOCK_N == 256),
                      "alias-C cross-tile prefetch requires a 256x256 tile")
@@ -371,9 +377,9 @@ def grouped_gemm_tdm_impl(
     last_problem_end = 0
     num_n_tiles = tl.cdiv(N, BLOCK_N)
 
-    a_dtype: tl.constexpr = tl.float16 if POINTER_TABLES else tlx.dtype_of(a_packed)
-    b_dtype: tl.constexpr = tl.float16 if POINTER_TABLES else tlx.dtype_of(b_t)
-    c_dtype: tl.constexpr = tl.float16 if POINTER_TABLES else tlx.dtype_of(c_packed)
+    a_dtype: tl.constexpr = TABLE_DTYPE if POINTER_TABLES else tlx.dtype_of(a_packed)
+    b_dtype: tl.constexpr = TABLE_DTYPE if POINTER_TABLES else tlx.dtype_of(b_t)
+    c_dtype: tl.constexpr = TABLE_DTYPE if POINTER_TABLES else tlx.dtype_of(c_packed)
     a_buf = tlx.local_alloc((BLOCK_M, BLOCK_K), a_dtype, NUM_BUFFERS)
     b_buf = tlx.local_alloc((BLOCK_N, BLOCK_K), b_dtype, NUM_BUFFERS)
     # TLXRewriteLocalAlias only accepts size-mismatched shared aliases when
@@ -439,12 +445,14 @@ def grouped_gemm_tdm_impl(
 
         num_m_tiles = tl.cdiv(gm, BLOCK_M)
         num_tiles = num_m_tiles * num_n_tiles
+        if TILE_LIMIT > 0:
+            num_tiles = tl.minimum(num_tiles, TILE_LIMIT)
         group_base_m = m_start.to(tl.int64) * group_stride_am
         group_base_c = m_start.to(tl.int64) * group_stride_cm
         group_base_b = g.to(tl.int64) * stride_bg
-        a_group = _grouped_gemm_matrix_pointer(a_packed, g, group_base_m, POINTER_TABLES)
-        b_group = _grouped_gemm_matrix_pointer(b_t, g, group_base_b, POINTER_TABLES)
-        c_group = _grouped_gemm_matrix_pointer(c_packed, g, group_base_c, POINTER_TABLES)
+        a_group = _grouped_gemm_matrix_pointer(a_packed, g, group_base_m, POINTER_TABLES, TABLE_DTYPE)
+        b_group = _grouped_gemm_matrix_pointer(b_t, g, group_base_b, POINTER_TABLES, TABLE_DTYPE)
+        c_group = _grouped_gemm_matrix_pointer(c_packed, g, group_base_c, POINTER_TABLES, TABLE_DTYPE)
 
         a_desc_base = tl.make_tensor_descriptor(
             a_group,
@@ -698,9 +706,10 @@ def grouped_gemm_tdm_impl(
                                                                    BLOCK_N)
                     next_a_group = _grouped_gemm_matrix_pointer(a_packed, next_group,
                                                                 next_m_start.to(tl.int64) * group_stride_am,
-                                                                POINTER_TABLES)
+                                                                POINTER_TABLES, TABLE_DTYPE)
                     next_b_group = _grouped_gemm_matrix_pointer(b_t, next_group,
-                                                                next_group.to(tl.int64) * stride_bg, POINTER_TABLES)
+                                                                next_group.to(tl.int64) * stride_bg, POINTER_TABLES,
+                                                                TABLE_DTYPE)
                     if POINTER_TABLES:
                         next_stride_am = tl.multiple_of(tl.load(group_lds + 3 * next_group), 8)
                         next_stride_bn = tl.multiple_of(tl.load(group_lds + 3 * next_group + 1), 8)
@@ -905,6 +914,8 @@ def grouped_gemm_tdm_list_kernel(
     CLUSTER_SIZE: tl.constexpr = 1,
     CLUSTER_MULTICAST: tl.constexpr = True,
     ALLOW_MN_TAILS: tl.constexpr = True,
+    TABLE_DTYPE: tl.constexpr = tl.float16,
+    TILE_LIMIT: tl.constexpr = 0,
 ):
     """Ragged-M GEMM over independently allocated A/B/C matrices.
 
@@ -949,6 +960,8 @@ def grouped_gemm_tdm_list_kernel(
         POINTER_TABLES=True,
         group_lds=g_lds,
         ALLOW_MN_TAILS=ALLOW_MN_TAILS,
+        TABLE_DTYPE=TABLE_DTYPE,
+        TILE_LIMIT=TILE_LIMIT,
     )
 
 
