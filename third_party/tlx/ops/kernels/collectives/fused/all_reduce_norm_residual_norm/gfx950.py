@@ -16,7 +16,9 @@ standalone boundary kernel produce the same bits. Two kernels:
   most ``ROW_SYNC_ROWS * COOP_PARTS`` one-wave programs), so the row wait cannot deadlock. The two dependent exchanges
   cost about as much as the standalone boundary launch they replace, so the kernel only wins at a few rows. Each
   program signals the call's end barrier as soon as its remote reads have completed and waits for it last, so the
-  barrier's latency overlaps the row exchanges (1 row: 0.3-0.9 us faster).
+  barrier's latency overlaps the row exchanges (1 row: 0.3-0.9 us faster). Workgroups are dealt to the 8 XCDs
+  round-robin, so a row's programs get pids ``XCDS`` apart and run on one XCD (1 row: another 0.4-0.6 us faster than
+  spreading them over all 8).
 
 Outside both row ranges the op runs the all-reduce followed by the standalone boundary kernel.
 """
@@ -37,6 +39,7 @@ FUSED_ROWS = {4096: (1, 24)}
 COOP_ROWS = {8192: (1, 8)}
 COOP_PARTS = 8  # the standalone boundary kernel's waves
 COOP_SPT = 8  # elements per lane per repetition in the standalone boundary kernel's layout
+XCDS = 8  # gfx950 dies; workgroup i runs on die i % XCDS
 
 
 def pick_kernel(rows: int, H: int):
@@ -99,8 +102,7 @@ def _fused_kernel(BUF_PTRS, SIG_PTRS, FLAGS, STREAM, OUTPUT, NEW_STREAM, POST_WE
 @triton.jit
 def _reads_done(x):
     """``x`` once this thread's memory operations have completed (``s_waitcnt vmcnt(0)``)."""
-    return tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=v,0,~{memory}", [x], dtype=tl.int32, is_pure=False,
-                                     pack=1)
+    return tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=v,0,~{memory}", [x], dtype=tl.int32, is_pure=False, pack=1)
 
 
 @triton.jit
@@ -136,12 +138,17 @@ def _row_total(slots, tag, part, value, PARTS: tl.constexpr):
 
 @triton.jit
 def _coop_kernel(BUF_PTRS, SIG_PTRS, FLAGS, SYNC_PTR, STREAM, OUTPUT, NEW_STREAM, POST_WEIGHT, PRE_WEIGHT, ALPHA, BETA,
-                 rank, post_eps, pre_eps, W: tl.constexpr, H: tl.constexpr, PARTS: tl.constexpr, SPT: tl.constexpr,
-                 POST_INPUT_SCALE: tl.constexpr, HAS_POST_WEIGHT: tl.constexpr, HAS_PRE_WEIGHT: tl.constexpr,
-                 GATE: tl.constexpr, GATE_PER_CHANNEL: tl.constexpr, PRE_NORM_BF16: tl.constexpr):
+                 rank, rows, post_eps, pre_eps, W: tl.constexpr, H: tl.constexpr, PARTS: tl.constexpr,
+                 SPT: tl.constexpr, POST_INPUT_SCALE: tl.constexpr, HAS_POST_WEIGHT: tl.constexpr,
+                 HAS_PRE_WEIGHT: tl.constexpr, GATE: tl.constexpr, GATE_PER_CHANNEL: tl.constexpr,
+                 PRE_NORM_BF16: tl.constexpr, XCDS: tl.constexpr):
     pid = tl.program_id(0)
-    row = pid // PARTS
-    part = pid % PARTS
+    # Workgroup i runs on XCD i % XCDS: the PARTS programs of a row get pids XCDS apart, so they share an XCD and
+    # exchange their row sums through its L2 instead of across dies.
+    row = pid // (PARTS * XCDS) * XCDS + pid % XCDS
+    part = pid // XCDS % PARTS
+    if row >= rows:
+        return
     WAVE_SPAN: tl.constexpr = 64 * SPT
     BLOCK: tl.constexpr = H // PARTS
     i = tl.arange(0, BLOCK)
@@ -220,9 +227,11 @@ def all_reduce_norm_residual_norm(stream, branch, workspace, post_weight, post_n
                  is not None, HAS_PRE_WEIGHT=pre_weight is not None, GATE=alpha is not None,
                  GATE_PER_CHANNEL=alpha is not None and alpha.numel() == H, PRE_NORM_BF16=pre_norm_bf16, num_stages=1)
     if kernel == "coop":
-        _coop_kernel[(M * COOP_PARTS, )](workspace.buf_ptrs, workspace.sig_ptrs, workspace.flags,
-                                         workspace.row_sync_ptr, *operands, workspace.rank, float(post_eps),
-                                         float(pre_eps), PARTS=COOP_PARTS, SPT=COOP_SPT, num_warps=1, **flags)
+        _coop_kernel[(triton.cdiv(M, XCDS) * XCDS * COOP_PARTS, )](workspace.buf_ptrs, workspace.sig_ptrs,
+                                                                   workspace.flags, workspace.row_sync_ptr,
+                                                                   *operands, workspace.rank, M, float(post_eps),
+                                                                   float(pre_eps), PARTS=COOP_PARTS, SPT=COOP_SPT,
+                                                                   XCDS=XCDS, num_warps=1, **flags)
         return out, new_stream
     _fused_kernel[(min(comm.PROGRAMS, M), )](workspace.buf_ptrs, workspace.sig_ptrs, workspace.flags, *operands, M,
                                              workspace.rank, float(post_eps), float(pre_eps), num_warps=8, **flags)
