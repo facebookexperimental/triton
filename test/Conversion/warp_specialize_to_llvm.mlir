@@ -1491,6 +1491,40 @@ llvm.func @cluster_sync_init_and_cleanup(%a: !llvm.ptr<3>, %b: i1) attributes {a
 
 // -----
 
+// Single-WS cleanup (2-CTA TMEM dealloc): workers arrive on the cluster barrier
+// and branch straight to the exit; the default warps' arrive/wait before the
+// dealloc completes once every warp of both CTAs is done.
+module attributes {"tlx.cluster_sync_kernel_cleanup" = true, "ttg.single-warp-specialize" = true, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.total-num-warps" = 8 : i32, "ttg.cluster-dim-x" = 2 : i32} {
+
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @single_ws_cluster_sync_cleanup
+// CHECK-NOT: llvm.switch
+// CHECK-NOT: nvvm.cluster.arrive
+// CHECK: "use"
+// CHECK-NEXT: nvvm.cluster.arrive aligned
+// CHECK-NEXT: llvm.br
+// CHECK: nvvm.cluster.arrive aligned
+// CHECK-NEXT: nvvm.cluster.wait aligned
+// CHECK-NEXT: llvm.return
+llvm.func @single_ws_cluster_sync_cleanup() attributes {allocation.offset = 0 : i32} {
+  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    %1 = llvm.mlir.constant(42 : i32) : i32
+    "use"(%1) : (i32) -> ()
+    ttg.warp_return
+  } : () -> ()
+  nvvm.cluster.arrive aligned
+  nvvm.cluster.wait aligned
+  llvm.return
+}
+}
+
+// -----
+
 module attributes {ttg.maxnreg = 80 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.total-num-warps" = 8 : i32} {
 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
