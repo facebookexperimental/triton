@@ -50,9 +50,13 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/_gpu-ci-build.yml
     with:
       ref: ${{ needs.select.outputs.sha }}
+      canonical: >-
+        ${{ github.repository == 'facebookexperimental/triton' &&
+            startsWith(github.ref, 'refs/heads/release/') &&
+            (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
 
   h100:
     needs: [select, build]
