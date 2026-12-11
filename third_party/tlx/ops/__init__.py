@@ -2325,7 +2325,11 @@ def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
         space_name = spec.default_space
     if space_name not in ("full", "smoke", spec.default_space):
         raise InvalidInput(f"tlx.ops.flash_attn does not provide space={space_name!r}")
-    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1])
+    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], KEY_DIM=k.shape[-1], VALUE_DIM=v.shape[-1])
+    if spec.arch == "sm100" and q.shape[-1] == 192 and not (q.shape == k.shape and q.shape[:-1] == v.shape[:-1]
+                                                            and q.dtype == k.dtype == v.dtype
+                                                            and q.device == k.device == v.device):
+        raise InvalidInput("sm100 mixed-width flash_attn requires matching B/H/S, dtype and device")
     check_backward(spec, q, k, v)
     _check_enforced("flash_attn", spec, invariance)
     # Triton's launcher uses the process' current device rather than deriving it

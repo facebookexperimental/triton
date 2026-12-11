@@ -195,15 +195,21 @@ def test_flash_attn_d256(n_ctx, dtype, causal):
 
 @pytest.mark.parametrize("n_ctx", [200, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_flash_attn_d256_strided(n_ctx, dtype):
+@pytest.mark.parametrize("widths,causal,scale", [
+    ((256, 256, 256), False, None),
+    ((192, 192, 128), False, None),
+    ((192, 192, 128), True, -0.03125),
+])
+def test_flash_attn_d256_strided(n_ctx, dtype, widths, causal, scale):
     from triton.tlx.ops import flash_attn as tlx_flash_attn
 
-    packed = torch.randn((2, 2, n_ctx, 3 * 256), device="cuda", dtype=dtype)
-    q, k, v = (t.requires_grad_() for t in packed.chunk(3, dim=-1))
+    packed = torch.randn((2, 2, n_ctx, sum(widths)), device="cuda", dtype=dtype)
+    q, k, v = (t.requires_grad_() for t in packed.split(widths, dim=-1))
     assert not q.is_contiguous()
     rq, rk, rv = (t.detach().clone().requires_grad_() for t in (q, k, v))
-    out = tlx_flash_attn(q, k, v, space="smoke")
-    ref = _sdpa(rq, rk, rv, False)
+    out = tlx_flash_attn(q, k, v, causal=causal, sm_scale=scale, space="smoke")
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        ref = torch.nn.functional.scaled_dot_product_attention(rq, rk, rv, is_causal=causal, scale=scale)
     _assert_close(out, ref, dtype)
     # sum() supplies a broadcast, non-contiguous upstream gradient.
     out.sum().backward()
