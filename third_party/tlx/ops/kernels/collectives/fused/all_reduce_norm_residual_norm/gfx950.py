@@ -14,7 +14,9 @@ standalone boundary kernel produce the same bits. Two kernels:
   polls the row's other words and adds the ``COOP_PARTS`` partials the way the standalone kernel adds its waves'
   sums, so every program and the standalone kernel get the same sum. All programs of a call are resident at once (at
   most ``ROW_SYNC_ROWS * COOP_PARTS`` one-wave programs), so the row wait cannot deadlock. The two dependent exchanges
-  cost about as much as the standalone boundary launch they replace, so the kernel only wins at a few rows.
+  cost about as much as the standalone boundary launch they replace, so the kernel only wins at a few rows. Each
+  program signals the call's end barrier as soon as its remote reads have completed and waits for it last, so the
+  barrier's latency overlaps the row exchanges (1 row: 0.3-0.9 us faster).
 
 Outside both row ranges the op runs the all-reduce followed by the standalone boundary kernel.
 """
@@ -95,6 +97,31 @@ def _fused_kernel(BUF_PTRS, SIG_PTRS, FLAGS, STREAM, OUTPUT, NEW_STREAM, POST_WE
 
 
 @triton.jit
+def _reads_done(x):
+    """``x`` once this thread's memory operations have completed (``s_waitcnt vmcnt(0)``)."""
+    return tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=v,0,~{memory}", [x], dtype=tl.int32, is_pure=False,
+                                     pack=1)
+
+
+@triton.jit
+def _arrive(peer_sig, rank, slot, value, W: tl.constexpr):
+    """The signalling half of ``comm._barrier``: publish ``value`` in this program's ``slot`` of every peer."""
+    base = (tl.program_id(0) * 2 + slot) * W
+    tl.debug_barrier()
+    tl.atomic_store(peer_sig + base + rank, tl.full((W, ), value, tl.int32), sem="relaxed", scope="sys")
+
+
+@triton.jit
+def _await(own, slot, value, W: tl.constexpr):
+    """The waiting half of ``comm._barrier``: spin until every peer published ``value`` in this program's slot."""
+    flags = own + (tl.program_id(0) * 2 + slot) * W + tl.arange(0, W)
+    seen = tl.load(flags, volatile=True)
+    while tl.min(tl.where(seen == value, 1, 0)) == 0:
+        seen = tl.load(flags, volatile=True)
+    tl.debug_barrier()
+
+
+@triton.jit
 def _row_total(slots, tag, part, value, PARTS: tl.constexpr):
     """Publish this program's partial of a row sum, wait for the row's other programs and return the sum of the
     ``PARTS`` partials. Each program writes one 64-bit word, the call's tag in the low half and the partial's bits in
@@ -139,6 +166,10 @@ def _coop_kernel(BUF_PTRS, SIG_PTRS, FLAGS, SYNC_PTR, STREAM, OUTPUT, NEW_STREAM
     peer_sig, own = comm._signals(SIG_PTRS, rank, W)
     comm._barrier(peer_sig, own, rank, 0, count + 1, W, False)
     branch = comm._reduce(peers, base + offs, i < BLOCK, W, BLOCK, 1, SPT)
+    # The end barrier only keeps the peers' inputs from being rewritten while this program reads them: signal as soon
+    # as the reads are done and wait at the end, so its latency overlaps the row exchanges.
+    count = _reads_done(count)
+    _arrive(peer_sig, rank, 1, count + 2, W)
 
     post_input = branch.to(tl.float32)
     if HAS_POST_WEIGHT and POST_INPUT_SCALE:
@@ -164,7 +195,7 @@ def _coop_kernel(BUF_PTRS, SIG_PTRS, FLAGS, SYNC_PTR, STREAM, OUTPUT, NEW_STREAM
     if HAS_PRE_WEIGHT:
         normed = normed * pre_weight
     tl.store(OUTPUT + base + offs, normed.to(tl.bfloat16))
-    comm._barrier(peer_sig, own, rank, 1, count + 2, W, False)
+    _await(own, 1, count + 2, W)
     tl.store(FLAGS + pid, count + 2)
 
 
