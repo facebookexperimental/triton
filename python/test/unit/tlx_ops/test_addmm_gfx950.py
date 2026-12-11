@@ -574,8 +574,8 @@ def test_addmm_k128_matrix_bias_uses_four_wave_family(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "m,expected_num_xcds,expected_late_reads,expected_waves_per_eu,expected_output_precision_bias",
-    [(64000, 8, 1, 0, False), (2252800, 1, 0, 0, False)],
+    "m,expected_num_xcds,expected_late_reads,expected_waves_per_eu,expected_output_precision_bias,expected_local_stages",
+    [(64000, 8, 1, 0, False, 2), (2252800, 1, 0, 0, True, 1)],
 )
 def test_addmm_k256_family_selects_validated_pipeline(
     monkeypatch,
@@ -584,6 +584,7 @@ def test_addmm_k256_family_selects_validated_pipeline(
     expected_late_reads,
     expected_waves_per_eu,
     expected_output_precision_bias,
+    expected_local_stages,
 ):
     from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
 
@@ -603,6 +604,7 @@ def test_addmm_k256_family_selects_validated_pipeline(
     assert captured["plan"]["pgr2_late_read_count"] == expected_late_reads
     assert captured["plan"]["waves_per_eu"] == expected_waves_per_eu
     assert captured["plan"].get("output_precision_bias", False) is expected_output_precision_bias
+    assert captured["plan"]["local_stages"] == expected_local_stages
     assert captured["plan"]["prefetch_bias"]
 
 
