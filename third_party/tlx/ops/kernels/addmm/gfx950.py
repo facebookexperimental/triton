@@ -466,7 +466,141 @@ def _launch_shallow_k_4wave_vector_bias(a, b, bias, out):
     return out
 
 
+# 8 waves (2 per SIMD), wave grid 4x2: each warp owns a 64x64 block of a
+# 256x128 output half. Lane = 8 contiguous columns (16 B) so a store wave
+# instruction writes 4 full 256 B rows.
+_SHALLOW_K192_8WAVE_STORE_LAYOUT = tlx.layout(
+    shape=((64, 8), (8, 8)),
+    stride=((8, 512), (1, 4096)),
+)
+
+
+@triton.jit
+def _shallow_k192_resident_a_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    stride_am: tl.constexpr,
+    stride_bn: tl.constexpr,
+    stride_cm: tl.constexpr,
+    HALVES: tl.constexpr,
+):
+    """A-resident K=192 addmm: each CTA keeps its 256x192 A rows in VGPRs.
+
+    The CTA walks HALVES 128-column halves of N. B k-blocks for the next half
+    are issued into the other half of a two-set LDS ring at the start of each
+    half, i.e. before this half's output stores, so no B wait is ordered
+    behind outstanding stores (gfx9 vmcnt counts loads and stores together).
+    Two waves per SIMD let one wave's epilogue overlap the other's MFMAs.
+    """
+    block_m: tl.constexpr = 256
+    block_k: tl.constexpr = 64
+    half_n: tl.constexpr = 128
+    k_blocks: tl.constexpr = 3
+    grid_mn: tl.constexpr = (M // block_m) * (N // (half_n * HALVES))
+    n_groups: tl.constexpr = N // (half_n * HALVES)
+
+    program = tl.program_id(0)
+    if grid_mn % 8 == 0:
+        linear = (program % 8) * (grid_mn // 8) + program // 8
+    else:
+        linear = program
+    pid_m = linear // n_groups
+    col_base = (linear % n_groups) * (half_n * HALVES)
+
+    mma: tl.constexpr = tlx.amd_mfma_layout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[4, 2],
+    )
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=8)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=8)
+
+    b_ring = tlx.local_alloc(
+        (block_k, half_n),
+        tlx.dtype_of(b_ptr),
+        2 * k_blocks,
+        layout=_SHALLOW_K192_CACHED_B_HALF_LAYOUT,
+    )
+    rows = pid_m * block_m + tl.arange(0, block_m)
+    reduction = tl.arange(0, block_k)
+
+    cols = col_base + tl.arange(0, half_n)
+    for kb in tl.static_range(k_blocks):
+        tlx.buffer_load_to_local(
+            tlx.local_view(b_ring, kb),
+            b_ptr,
+            (kb * block_k + reduction)[:, None] + cols[None, :] * stride_bn,
+        )
+    tlx.async_load_commit_group()
+
+    a_regs = tl.tuple([
+        tl.load(
+            a_ptr + tlx.require_layout(rows[:, None] * stride_am + (kb * block_k + reduction)[None, :], dot_a),
+            cache_modifier=".cg",
+        ) for kb in range(k_blocks)
+    ])
+
+    for half in tl.static_range(HALVES):
+        cols = col_base + half * half_n + tl.arange(0, half_n)
+        acc = tlx.zeros((block_m, half_n), tl.float32, layout=mma)
+        tlx.async_load_wait_group(0)
+        # Every wave's share of this half's B is in LDS and every wave has
+        # finished reading the other set (the previous half).
+        tl.debug_barrier()
+        if half + 1 < HALVES:
+            next_cols = col_base + (half + 1) * half_n + tl.arange(0, half_n)
+            for kb in tl.static_range(k_blocks):
+                tlx.buffer_load_to_local(
+                    tlx.local_view(b_ring, ((half + 1) % 2) * k_blocks + kb),
+                    b_ptr,
+                    (kb * block_k + reduction)[:, None] + next_cols[None, :] * stride_bn,
+                )
+            tlx.async_load_commit_group()
+        for kb in tl.static_range(k_blocks):
+            b_value = tlx.local_load(
+                tlx.local_view(b_ring, (half % 2) * k_blocks + kb),
+                layout=dot_b,
+                relaxed=True,
+            )
+            acc = tl.dot(a_regs[kb], b_value, acc)
+        acc = tlx.amd_mfma_commit(acc)
+        offsets = tlx.require_layout(rows[:, None] * stride_cm + cols[None, :], _SHALLOW_K192_8WAVE_STORE_LAYOUT)
+        bias = tl.load(bias_ptr + cols)[None, :]
+        value = tlx.require_layout(acc.to(c_ptr.dtype.element_ty), _SHALLOW_K192_8WAVE_STORE_LAYOUT) + bias
+        tl.store(c_ptr + offsets, value, cache_modifier=".cs")
+
+
+def _launch_shallow_k192_resident_a(a, b, bias, out):
+    m, _ = a.shape
+    n = b.shape[1]
+    halves = 8
+    grid = (m // 256 * (n // (128 * halves)), )
+    _shallow_k192_resident_a_kernel[grid](
+        a,
+        b,
+        bias,
+        out,
+        m,
+        n,
+        a.stride(0),
+        b.stride(1),
+        out.stride(0),
+        HALVES=halves,
+        num_warps=8,
+        num_stages=1,
+        matrix_instr_nonkdim=16,
+    )
+    return out
+
+
 def _launch_shallow_k192_cached_a_bias(a, b, bias, out):
+    if a.dtype == torch.float16 and a.stride(1) == 1 and b.stride(0) == 1 and out.stride(1) == 1:
+        return _launch_shallow_k192_resident_a(a, b, bias, out)
     return _launch_shallow_k_4wave_vector_bias(a, b, bias, out)
 
 
