@@ -66,6 +66,7 @@ from ._stubs import (
     prev_power_of_2,
     triton_autotune,
 )
+from ..hstu_cross_attn.gfx950 import _tlx_gfx950_cross_attn_fwd_impl
 from .gfx950_bwd import tlx_gfx950_ragged_attention_bwd
 
 
@@ -1593,6 +1594,16 @@ def tlx_gfx950_ragged_attention_fwd(
         assert full_attn_size == 0
         if invalid_attn_mask_type != "none":
             assert max_attn_len == 0
+    # Plain causal SiLU attention is `hstu_cross_attn` with q and KV offsets equal and causal=True; that kernel is
+    # double-buffered with a three-VALU SiLU, masks only diagonal blocks and launches the longest causal tiles first.
+    if (invalid_attn_mask_type == "lower_triangular" and num_targets is None and not contextual_seq_len
+            and not max_attn_len and not full_attn_size and num_softmax_heads == 0
+            and (attn_scale is None or attn_scale.ndim == 0) and q.shape[2] == v.shape[2] and q.shape[2] in (64, 128)):
+        if attn_scale is None:
+            attn_scale = torch.full((), 1.0 / N, dtype=torch.float32, device=q.device)
+        out, _ = _tlx_gfx950_cross_attn_fwd_impl(N, alpha, q, k, v, seq_offsets, seq_offsets, N, attn_scale, 1,
+                                                 causal=True)
+        return out, torch.empty(1, dtype=torch.float32, device=v.device)
     Z = seq_offsets.numel() - 1
     AUTOTUNE_Z = prev_power_of_2(Z)
     L, H, DimQ = q.shape
@@ -2387,8 +2398,9 @@ def hstu_attn(
 ) -> torch.Tensor:
     """HSTU ragged attention over ``(total_tokens, H, HEAD_DIM)``.
 
-    The fully interleaved gfx950 backward is selected for the production-shaped
-    target-causal D=128 path. Other supported shapes use the general backward.
+    The fully interleaved gfx950 backward is selected for causal D=128
+    attention, with or without targets and with a scalar or default attention
+    scale. Other supported shapes use the general backward.
     ``space="full"`` uses the complete forward autotune space, while
     ``space="smoke"`` uses one representative configuration for correctness.
     """
@@ -2398,8 +2410,10 @@ def hstu_attn(
         raise ValueError(f"hstu_attn does not provide space={space!r}")
     global _SPACE
     _SPACE = space
-    use_fa_schedule = (num_targets is not None and attn_scale is None and max_attn_len == 0 and contextual_seq_len == 0
-                       and q.shape[-1] == 128 and v.shape[-1] == 128)
+    # Without targets, N <= 128 is a single FA-schedule KV block: the general backward's one launch is as fast as
+    # the FA schedule's three (dQ scratch zeroing, backward, dQ conversion).
+    use_fa_schedule = ((attn_scale is None or attn_scale.ndim == 0) and max_attn_len == 0 and contextual_seq_len == 0
+                       and q.shape[-1] == 128 and v.shape[-1] == 128 and (num_targets is not None or max_seq_len > 128))
     bwd_variant = DEFAULT_BWD_VARIANT if use_fa_schedule else "default"
     return tlx_gfx950_hstu_mha(
         max_seq_len=max_seq_len,
