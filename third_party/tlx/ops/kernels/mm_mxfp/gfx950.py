@@ -939,12 +939,12 @@ def _load_interwave_b_k64(src, stage: tl.constexpr, dot_b: tl.constexpr):
 
 
 @triton.jit
-def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M, N: tl.constexpr, K_TILES: tl.constexpr,
-                    K: tl.constexpr, SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                    MODEL_XCD: tl.constexpr, SHAPE_M: tl.constexpr, K_MAJOR: tl.constexpr = False,
-                    UNEVEN_SPLIT: tl.constexpr = False, LLVM_MFMA_SCHED: tl.constexpr = False,
-                    LOOP_UNROLL_FACTOR: tl.constexpr = 1, STREAMING_STORE: tl.constexpr = False,
-                    WINDOWED_K64: tl.constexpr = False, FUSED_SPLIT_REDUCE: tl.constexpr = False):
+def _gemm_interwave(A, B, C, WORKSPACE, LOCKS, SA, SB, M, N: tl.constexpr, K_TILES: tl.constexpr, K: tl.constexpr,
+                    SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr, MODEL_XCD: tl.constexpr,
+                    SHAPE_M: tl.constexpr, K_MAJOR: tl.constexpr = False, UNEVEN_SPLIT: tl.constexpr = False,
+                    LLVM_MFMA_SCHED: tl.constexpr = False, LOOP_UNROLL_FACTOR: tl.constexpr = 1,
+                    STREAMING_STORE: tl.constexpr = False, WINDOWED_K64: tl.constexpr = False,
+                    FUSED_SPLIT_REDUCE: tl.constexpr = False):
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=16)
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=16)
@@ -1388,9 +1388,9 @@ def _pack_scale_words(k, a_scale, b_scale):
 
 
 @triton.jit
-def _gemm_generic(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
-                  BN: tl.constexpr, BK: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                  PACK_SCALE_WORDS: tl.constexpr, SHAPE_M: tl.constexpr):
+def _gemm_generic(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                  BK: tl.constexpr, GROUP_M: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr, PACK_SCALE_WORDS: tl.constexpr,
+                  SHAPE_M: tl.constexpr):
     """Compute complete 128-aligned tiles; the backend rejects partial dimensions."""
     M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     pid = tl.program_id(0)
@@ -3426,8 +3426,7 @@ def _ns4_packed_scale_initial(SA, SB, pm, pn, first_panel, M: tl.constexpr, N: t
 
 
 @triton.jit
-def _ns4_fly_layout_copy(source, row_base, panel, destination, ROWS: tl.constexpr, LIMIT,
-                         K: tl.constexpr):
+def _ns4_fly_layout_copy(source, row_base, panel, destination, ROWS: tl.constexpr, LIMIT, K: tl.constexpr):
     copy_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2) + ((2, ) if ROWS >= 64 else
                                                          ()) + ((2, ) if ROWS >= 128 else
@@ -5349,9 +5348,8 @@ def _nshort_short_natural_scale_word_quad(
 
 
 @triton.jit
-def _nshort_short_scale_words(SA, SB, pm, pn, panel, M, N: tl.constexpr, K: tl.constexpr,
-                              BLOCK_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
-                              CUBLAS_BLOCKED: tl.constexpr = False):
+def _nshort_short_scale_words(SA, SB, pm, pn, panel, M, N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr,
+                              SHUFFLED: tl.constexpr = False, CUBLAS_BLOCKED: tl.constexpr = False):
     scale_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (1, )),
         stride=((2, 4, 8, 16, 32, 1, 64, 128), (0, )),
@@ -5438,8 +5436,8 @@ def _nshort_short_scale_words(SA, SB, pm, pn, panel, M, N: tl.constexpr, K: tl.c
 
 
 @triton.jit
-def _nshort_short_publish(A, B, pm, pn, panel, a_stage_low, a_stage_high, b_stage, M, N: tl.constexpr,
-                          K: tl.constexpr, BLOCK_M: tl.constexpr):
+def _nshort_short_publish(A, B, pm, pn, panel, a_stage_low, a_stage_high, b_stage, M, N: tl.constexpr, K: tl.constexpr,
+                          BLOCK_M: tl.constexpr):
     _ns4_fly_layout_copy(A, pm * BLOCK_M, panel, a_stage_low[0], 64, M, K)
     if BLOCK_M > 64:
         _ns4_fly_layout_copy(A, pm * BLOCK_M + 64, panel, a_stage_high[0], 64, M, K)
@@ -5495,9 +5493,9 @@ def _nshort_short_dot(acc, a, b, sa_words, sb, half: tl.constexpr, mi: tl.conste
 
 
 @triton.jit
-def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.constexpr,
-                         SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, SHAPE_M: tl.constexpr,
-                         SHUFFLED: tl.constexpr = False, CUBLAS_BLOCKED: tl.constexpr = False):
+def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr,
+                         BLOCK_M: tl.constexpr, SHAPE_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
+                         CUBLAS_BLOCKED: tl.constexpr = False):
     M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     tl.static_assert(SHAPE_M <= 128 and N % 32 == 0)
     tl.static_assert(K % 128 == 0)

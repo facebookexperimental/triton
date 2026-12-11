@@ -2711,12 +2711,15 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
     return success(succeeded(
         computeTMemLdStEncodingInfo(type, memdesc, getContextualMaxNReg(op),
                                     [op] { return op->emitOpError(); })));
+  // TLX lets a task of 1 or 2 warps access a TMEM row slice held in the lanes
+  // of its own warps: the compatibility check reads only the warp bases the
+  // layout has and rejects rows outside those warps. Require at least 4 warps
+  // only for layouts that check rejects.
+  if (isDistributedLayoutTMemCompatible(op, type, memdesc))
+    return success();
   if (gpu::lookupNumWarps(op) < 4)
     return op->emitOpError(regName)
            << " register layout must have at least 4 warps";
-
-  if (isDistributedLayoutTMemCompatible(op, type, memdesc))
-    return success();
 
   // isDistributedLayoutTMemCompatible has a coverage gap for
   // getTmemLoadLayoutSplitLongM layouts. Fall back to checking if the current
