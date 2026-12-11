@@ -391,8 +391,6 @@ def _grouped_gemm_tile_generic(
 
     n_full = gk // BLOCK_SIZE_K
     for _ in tl.range(0, n_full, num_stages=NUM_STAGES):
-        tl.multiple_of(a_ptrs, [INPUT_CONTIGUITY, INPUT_CONTIGUITY])
-        tl.multiple_of(b_ptrs, [INPUT_CONTIGUITY, INPUT_CONTIGUITY])
         a = tl.load(a_ptrs)
         b = tl.load(b_ptrs)
         acc = tl.dot(a, b, acc, allow_tf32=False)
@@ -455,6 +453,7 @@ def grouped_gemm_kernel(
     INPUT_CONTIGUITY: tl.constexpr = 8,
     WIDE_SCHEDULER: tl.constexpr = False,
     OUTPUT_CONTIGUITY: tl.constexpr = 1,
+    K_CONTIGUITY: tl.constexpr = 1,
     REBASE_INPUTS: tl.constexpr = True,
     WIDE_OUTPUT: tl.constexpr = True,
 ):
@@ -523,14 +522,17 @@ def grouped_gemm_kernel(
         gm = tl.load(group_gemm_sizes + size_index)
         gn = tl.load(group_gemm_sizes + size_index + 1)
         gk = tl.load(group_gemm_sizes + size_index + 2)
-        # Host-proven divisibility: lets the C store mask keep its vector width
-        # (otherwise the store scalarizes to 2-byte accesses).
+        # Host-proven divisibility: lets the K-tail mask and the C store mask
+        # keep their vector width (otherwise both scalarize to 2-byte accesses).
         gn = tl.multiple_of(gn, OUTPUT_CONTIGUITY)
+        gk = tl.multiple_of(gk, K_CONTIGUITY)
 
         # Load strides
         stride_am = tl.load(g_lds + size_index)  # A row stride
         stride_bn = tl.load(g_lds + size_index + 1)  # B N-stride
         stride_cm = tl.load(g_lds + size_index + 2)  # C row stride
+        stride_am = tl.multiple_of(stride_am, INPUT_CONTIGUITY)
+        stride_bn = tl.multiple_of(stride_bn, INPUT_CONTIGUITY)
         stride_cm = tl.multiple_of(stride_cm, OUTPUT_CONTIGUITY)
 
         # How many tiles are necessary to compute this specific gemm
@@ -760,15 +762,19 @@ def _make_grouped_gemm_args(group_A, group_B, config=None):
     cfg = _pick_config(shapes, device)
     if config:
         cfg.update(config)
-    input_contiguity = next(width for width in (8, 2, 1) if all(
+    input_contiguity = next(width for width in (8, 4, 2, 1) if all(
         A.stride(0) % width == 0 and B.stride(1) % width == 0 and A.data_ptr() % (width * 2) == 0 and B.data_ptr() %
         (width * 2) == 0 for A, B in zip(group_A, group_B)))
     if cfg["TILE_MODE"] == 0 and (input_contiguity < 2 or not all(
             _quadrant_input_span_fits(A.shape[0], A.shape[1], A.stride(0))
             and _quadrant_input_span_fits(B.shape[1], B.shape[0], B.stride(1)) for A, B in zip(group_A, group_B))):
         cfg = _pick_config(shapes, device, allow_quadrant=False)
+    if cfg["TILE_MODE"] == 0 and input_contiguity == 4:
+        # The quadrant path's direct-to-LDS loads only exist at 4 and 16 bytes.
+        input_contiguity = 2
     cfg["INPUT_CONTIGUITY"] = input_contiguity
     cfg["OUTPUT_CONTIGUITY"] = next(w for w in (8, 4, 2, 1) if all(N % w == 0 for _, N, _ in shapes))
+    cfg["K_CONTIGUITY"] = next(w for w in (8, 4, 2, 1) if all(K % w == 0 for _, _, K in shapes))
     cfg["REBASE_INPUTS"] = any(
         ((A.shape[0] - 1) * A.stride(0) + A.shape[1]) *
         2 > _MAX_BUFFER_BYTES or ((B.shape[1] - 1) * B.stride(1) + B.shape[0]) * 2 > _MAX_BUFFER_BYTES
@@ -840,6 +846,7 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
                     REBASE_INPUTS=cfg.get("REBASE_INPUTS", True),
                     WIDE_OUTPUT=cfg.get("WIDE_OUTPUT", True),
                     OUTPUT_CONTIGUITY=cfg.get("OUTPUT_CONTIGUITY", 1),
+                    K_CONTIGUITY=cfg.get("K_CONTIGUITY", 1),
                     num_warps=cfg["num_warps"],
                     num_stages=1,
                     matrix_instr_nonkdim=16,
