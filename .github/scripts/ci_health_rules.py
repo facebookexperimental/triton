@@ -30,8 +30,8 @@ GPU_WORKFLOWS = ("mi350.yml", "b200.yml", "h100.yml")
 #: The summary job of gpu-tests.yml: fails whenever any suite does, so it is ignored everywhere.
 SUMMARY_JOB = "GPU tests"
 
-#: Branches the page tracks. Every tab shows one of them at a time.
-TRACKED_BRANCHES = ("main", "release/3.8.x")
+#: Release branches appear after CI Health collects a GPU or LIT push run.
+RELEASE_BRANCH = re.compile(r"release/([0-9]+)\.([0-9]+)\.x")
 #: Meta LLVM bump branches: scratch/meta-llvm-bump/<target with "/" as "-">. Their runs count for their target.
 BUMP_PREFIX = "scratch/meta-llvm-bump/"
 
@@ -316,8 +316,9 @@ def tracked_branch(run):
         return run.get("base") or "main"
     branch = run.get("branch") or "main"
     if branch.startswith(BUMP_PREFIX):
-        line = branch[len(BUMP_PREFIX):]
-        return next((b for b in TRACKED_BRANCHES if b.replace("/", "-") == line), branch)
+        line = branch[len(BUMP_PREFIX):].replace("release-", "release/", 1)
+        if line == "main" or RELEASE_BRANCH.fullmatch(line):
+            return line
     return branch
 
 
@@ -1205,9 +1206,15 @@ def bump_view(line):
 def page_data(runs, asof, bench, bump=None):
     """The data.json the /ci/ page renders, computed from stored run records, bench perf events and the Meta LLVM
     pin snapshot."""
+    release_versions = {}
+    for run in runs:
+        if run["event"] == "push" and run.get("wf") in ("gpu-tests.yml", LIT_WF) and run["created_at"] <= asof:
+            branch = run.get("branch") or ""
+            if match := RELEASE_BRANCH.fullmatch(branch):
+                release_versions[branch] = tuple(map(int, match.groups()))
     branches = {}
     concurrency = concurrency_view(runs, asof)
-    for b in TRACKED_BRANCHES:
+    for b in ("main", *sorted(release_versions, key=release_versions.__getitem__)):
         rs = [r for r in runs if tracked_branch(r) == b]
         main = main_view(rs, asof, b)
         # The bench dashboard's perf events come from main's nightly bench.

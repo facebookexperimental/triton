@@ -814,7 +814,7 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
 
     full, trace, followup = (workflow(name) for name in ('gpu-tests', 'tlx-codegen-trace', '_fast-followup'))
     assert set(full['on']) == {'pull_request', 'push', 'schedule', 'workflow_dispatch'}
-    assert full['on']['push']['branches'] == ['main']
+    assert full['on']['push']['branches'] == ['main', 'release/[0-9]+.[0-9]+.x']
     assert trace['on']['workflow_run'] == {'workflows': [full['name']], 'types': ['completed']}
     # The run the trace follows must publish the manifest the trace looks for, without adding a PR check.
     manifest = [
