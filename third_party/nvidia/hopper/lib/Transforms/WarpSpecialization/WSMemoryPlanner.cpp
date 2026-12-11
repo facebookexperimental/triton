@@ -133,11 +133,15 @@ protected:
   /// @param ctrlOp The control operation (typically a scf::ForOp)
   /// @return Interval from first instruction to the control op
   Interval<size_t> getIntervalForCtrlOp(Operation *ctrlOp) {
-    auto forOp = dyn_cast<scf::ForOp>(ctrlOp);
-    if (!forOp) {
+    Block *body = nullptr;
+    if (auto forOp = dyn_cast<scf::ForOp>(ctrlOp))
+      body = forOp.getBody();
+    else if (auto whileOp = dyn_cast<scf::WhileOp>(ctrlOp))
+      body = whileOp.getAfterBody();
+    if (!body) {
       return Interval<size_t>(0, 0);
     }
-    for (Operation &op : forOp.getBody()->without_terminator()) {
+    for (Operation &op : body->without_terminator()) {
       return Interval(operationId[&op], operationId[ctrlOp]);
     }
     return Interval(operationId[ctrlOp], operationId[ctrlOp]);
@@ -3809,6 +3813,22 @@ public:
       if (auto theForOp = dyn_cast<scf::ForOp>(subOp))
         if (isInnermostLoop(theForOp))
           innermostLoops.push_back(subOp);
+      // A warp-specialized CLC tile loop whose single-tile K loop folded away
+      // is the innermost loop the TMEM allocs live in.
+      if (auto whileOp = dyn_cast<scf::WhileOp>(subOp)) {
+        Block *body = whileOp.getAfterBody();
+        bool holdsMMA = llvm::any_of(body->getOperations(), [](Operation &op) {
+          return isa<ttng::MMAv5OpInterface>(op);
+        });
+        bool hasNestedLoop = false;
+        whileOp.getAfter().walk([&](Operation *op) {
+          if (isa<scf::ForOp, scf::WhileOp>(op))
+            hasNestedLoop = true;
+        });
+        if (whileOp->hasAttr(tt::kWarpSpecializeAttrName) && holdsMMA &&
+            !hasNestedLoop)
+          innermostLoops.push_back(subOp);
+      }
     });
     DenseSet<Operation *> handledAllocs;
     unsigned ctrlIdx = 0;
@@ -4391,8 +4411,8 @@ public:
   ///       loose gate has MORE edges than the strict one, so a strict-orderable
   ///       group is NOT guaranteed loose-orderable -- an added cross-partition
   ///       program-order edge can create a cycle. If it does, insertAsyncComm
-  ///       (WSCodePartition) would later hit its report_fatal_error on this
-  ///       very group. Requiring loose-orderability here refuses such a group
+  ///       (WSCodePartition) would later reject this very group and fail the
+  ///       pass. Requiring loose-orderability here refuses such a group
   ///       up front so a repair can never manufacture a group code partitioning
   ///       then rejects.
   ///
@@ -4459,8 +4479,8 @@ public:
       }
       // Require BOTH the sound formation gate AND the loose (code-partition)
       // gate: a group that is strict-orderable but loose-unorderable would
-      // still trip insertAsyncComm's report_fatal_error, so the residual left
-      // after a relocation must be orderable under both (mirrors
+      // still be rejected by insertAsyncComm (failing the pass), so the
+      // residual left after a relocation must be orderable under both (mirrors
       // canJoinReuseGroupChain).
       return !orderReuseGroupChain(&g, /*crossPartitionProgOrder=*/false)
                   .empty() &&
