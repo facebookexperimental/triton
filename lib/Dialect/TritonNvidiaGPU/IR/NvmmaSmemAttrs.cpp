@@ -9,6 +9,12 @@ namespace ttg = mlir::triton::gpu;
 
 namespace mlir::triton::nvidia_gpu {
 
+// The outputs of ll at logical coordinate (x0, x1) on its two input dims.
+static auto layoutOutputsAt(const LinearLayout &ll, int64_t x0, int64_t x1) {
+  auto dims = llvm::to_vector<2>(ll.getInDimNames());
+  return ll.apply({{dims[0], int32_t(x0)}, {dims[1], int32_t(x1)}});
+}
+
 bool NvmmaSmemAttrs::isCompatibleWith(const LinearLayout &layout,
                                       const LinearLayout &tile) const {
   if (swizzlingByteWidth != 0)
@@ -93,7 +99,7 @@ getNvmmaDescriptorLayout(const LinearLayout &ll, unsigned bitwidth,
   int32_t offsetIdx = ll.getOutDimIndex(offset);
   int32_t blockIdx = ll.getOutDimIndex(block);
   auto at = [&](int32_t x0, int32_t x1) {
-    return ll.apply({{dims[0], x0}, {dims[1], x1}});
+    return layoutOutputsAt(ll, x0, x1);
   };
   LinearLayout::BasesT bases;
   int32_t maxOffset = 0;
@@ -177,33 +183,81 @@ std::optional<NvmmaSmemAttrs> getMmaOperandSmemAttrs(ttg::MemDescType memTy) {
   return attrsAndCandidate->first;
 }
 
-bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs, unsigned bitwidth,
-                       unsigned instrN, int64_t n) {
-  if (attrs.transposed)
-    return true;
+// The tiling check on B's already-matched attrs and inverted layout, so
+// callers that try several instrN values match them once.
+static bool mmaBTilingLegalCore(const NvmmaSmemAttrs &attrs,
+                                const LinearLayout &ll, int32_t offsetIdx,
+                                unsigned bitwidth, unsigned instrN,
+                                int64_t n) {
   int64_t pattern = std::max(attrs.swizzlingByteWidth, 16u) * 8 / bitwidth;
-  for (int64_t start = instrN; start < n; start += instrN)
-    if (start % pattern != 0 && start % pattern + instrN > pattern)
+  auto at = [&](int64_t x) {
+    return layoutOutputsAt(ll, 0, x)[offsetIdx].second;
+  };
+  for (int64_t start = instrN; start < n; start += instrN) {
+    if (!attrs.transposed && start % pattern != 0 &&
+        start % pattern + instrN > pattern)
       return false;
+    // A descriptor steps from a tile's start by one SBO (K-major) or LBO
+    // (N-major); getTMABlockShape caps each box dim at 256, so the next
+    // TMA box's columns are not one stride from the tile start.
+    for (int64_t x = 1; x < instrN && start + x < n; ++x)
+      if (at(start + x) != at(start) + at(x))
+        return false;
+  }
   return true;
 }
 
-unsigned getTcgen05InstrN(Tcgen05Kind kind, bool aInTmem,
-                          std::optional<NvmmaSmemAttrs> bAttrs, bool twoCTAs,
-                          unsigned blockM, unsigned maxN, int64_t n,
-                          unsigned bitwidth) {
+bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs,
+                       const LinearLayout &bLayout, unsigned bitwidth,
+                       unsigned instrN, int64_t n) {
+  auto dims = llvm::to_vector<2>(bLayout.getInDimNames());
+  int32_t offsetIdx = bLayout.getOutDimIndex(
+      StringAttr::get(dims.front().getContext(), "offset"));
+  return mmaBTilingLegalCore(attrs, bLayout, offsetIdx, bitwidth, instrN, n);
+}
+
+bool isMmaBTilingLegal(ttg::MemDescType bTy, unsigned instrN, int64_t n) {
+  std::optional<NvmmaSmemAttrs> attrs = getMmaOperandSmemAttrs(bTy);
+  if (!attrs)
+    return true;
+  auto ll = ttg::toLinearLayout(bTy).pseudoinvert();
+  return isMmaBTilingLegal(*attrs, ll, bTy.getElementTypeBitWidth(), instrN,
+                           n);
+}
+
+unsigned getTcgen05InstrN(Tcgen05Kind kind, bool aInTmem, ttg::MemDescType bTy,
+                          bool twoCTAs, unsigned blockM, unsigned maxN,
+                          int64_t n) {
   unsigned instrN = std::min<int64_t>(maxN, n);
   // The scale lowering reads B's scales per TMEM block of N.
   if (llvm::isPowerOf2_64(n) || kind == Tcgen05Kind::BlockScaled)
     return instrN;
+  std::optional<NvmmaSmemAttrs> bAttrs = getMmaOperandSmemAttrs(bTy);
   bool bMNMajor = !bAttrs || !bAttrs->transposed;
-  for (unsigned c = instrN / 8 * 8; c >= 8; c -= 8)
-    if (n % c == 0 &&
-        !getTcgen05IllegalShapeReason(kind, aInTmem, bMNMajor, twoCTAs, blockM,
-                                      c) &&
-        (!bAttrs || isMmaBTilingLegal(*bAttrs, bitwidth, c, n)))
+  // Match B's attrs and inverted layout once for every candidate N.
+  std::optional<LinearLayout> bLayout;
+  int32_t offsetIdx = 0;
+  if (bAttrs) {
+    bLayout = ttg::toLinearLayout(bTy).pseudoinvert();
+    offsetIdx =
+        bLayout->getOutDimIndex(StringAttr::get(bTy.getContext(), "offset"));
+  }
+  bool anyShapeLegal = false;
+  for (unsigned c = instrN / 8 * 8; c >= 8; c -= 8) {
+    if (n % c != 0 ||
+        getTcgen05IllegalShapeReason(kind, aInTmem, bMNMajor, twoCTAs,
+                                     blockM, c))
+      continue;
+    anyShapeLegal = true;
+    if (!bAttrs ||
+        mmaBTilingLegalCore(*bAttrs, *bLayout, offsetIdx,
+                            bTy.getElementTypeBitWidth(), c, n))
       return c;
-  return instrN;
+  }
+  // Fail closed only when a shape-legal N exists but none tiles B: 0 makes
+  // callers' shape checks reject the dot so NpotPad pads. With no
+  // shape-legal N at all, keep the old fallback for the shape diagnostic.
+  return anyShapeLegal ? 0 : instrN;
 }
 
 std::optional<Pow2Chunks> getPow2Chunks(const LinearLayout &regLayout) {

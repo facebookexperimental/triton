@@ -225,29 +225,34 @@ getSharedMemoryMMAOperand(Value v, mlir::PatternRewriter &rewriter, int opIdx,
   return LocalAllocOp::create(rewriter, arg.getLoc(), newType, arg);
 }
 
-static std::optional<nvidia_gpu::NvmmaSmemAttrs>
-getMmaV3BSmemAttrs(RankedTensorType bTy, ArrayRef<unsigned> order,
-                   CGAEncodingAttr cga) {
+static MemDescType getMmaV3BMemDesc(RankedTensorType bTy,
+                                    ArrayRef<unsigned> order,
+                                    CGAEncodingAttr cga) {
   MLIRContext *ctx = bTy.getContext();
   auto enc = NVMMASharedEncodingAttr::get(ctx, bTy.getShape(), order, cga,
                                           bTy.getElementType(),
                                           /*fp4Padded=*/false);
-  auto memTy = MemDescType::get(bTy.getShape(), bTy.getElementType(), enc,
-                                SharedMemorySpaceAttr::get(ctx));
-  return nvidia_gpu::getMmaOperandSmemAttrs(memTy);
+  return MemDescType::get(bTy.getShape(), bTy.getElementType(), enc,
+                          SharedMemorySpaceAttr::get(ctx));
 }
 
 // An NPOT N takes the largest n whose tiles of B the descriptor can address.
-static SmallVector<unsigned, 3>
-getMmaV3InstrShape(ArrayRef<int64_t> shape, Type elemTy, RankedTensorType bTy,
-                   std::optional<nvidia_gpu::NvmmaSmemAttrs> attrs,
-                   int numWarps) {
+static SmallVector<unsigned, 3> getMmaV3InstrShape(ArrayRef<int64_t> shape,
+                                                   Type elemTy,
+                                                   MemDescType bMemTy,
+                                                   int numWarps) {
+  // Match B's attrs and inverted layout once for every candidate N.
+  auto bAttrs = nvidia_gpu::getMmaOperandSmemAttrs(bMemTy);
+  std::optional<LinearLayout> bLayout;
+  if (bAttrs)
+    bLayout = toLinearLayout(bMemTy).pseudoinvert();
   auto isLegalN = [&](unsigned n) {
-    return nvidia_gpu::isMmaBTilingLegal(*attrs, bTy.getElementTypeBitWidth(),
-                                         n, shape[1]);
+    return !bAttrs || nvidia_gpu::isMmaBTilingLegal(
+                          *bAttrs, *bLayout,
+                          bMemTy.getElementTypeBitWidth(), n, shape[1]);
   };
   function_ref<bool(unsigned)> filter;
-  if (attrs && !llvm::isPowerOf2_64(shape[1]))
+  if (!llvm::isPowerOf2_64(shape[1]))
     filter = isLegalN;
   return mmaVersionToInstrShape(3, shape, elemTy, numWarps, filter);
 }
@@ -553,8 +558,8 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
     if (!elemTy.isF16() && !elemTy.isBF16())
       order = {0, 1};
     instrShape = getMmaV3InstrShape(
-        retShapePerCTA, elemTy, bTy,
-        getMmaV3BSmemAttrs(bTy, order, getCGALayout(bTy.getEncoding())),
+        retShapePerCTA, elemTy,
+        getMmaV3BMemDesc(bTy, order, getCGALayout(bTy.getEncoding())),
         numWarps);
   } else {
     instrShape = mmaVersionToInstrShape(versionMajor, retShapePerCTA,
@@ -941,10 +946,8 @@ public:
     auto kind = nvidia_gpu::getTcgen05Kind(oldAType.getElementType());
     if (!llvm::isPowerOf2_64(retShapePerCTA[1]) && kind)
       instrN = nvidia_gpu::getTcgen05InstrN(
-          *kind, /*aInTmem=*/false,
-          nvidia_gpu::getMmaOperandSmemAttrs(cast<MemDescType>(b.getType())),
-          useTwoCTAs, instrShape[0], instrShape[1], retShapePerCTA[1],
-          oldBType.getElementTypeBitWidth());
+          *kind, /*aInTmem=*/false, cast<MemDescType>(b.getType()), useTwoCTAs,
+          instrShape[0], instrShape[1], retShapePerCTA[1]);
     Attribute accEncoding = triton::nvidia_gpu::TensorMemoryEncodingAttr::get(
         context, instrShape[0], getNpotPow2AllocShape(instrN)[0], colStride,
         cgaLayout, useTwoCTAs, tmemCTAMode);
@@ -1518,10 +1521,10 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
   RankedTensorType bTy = dot.getB().getType();
   Type elemTy = dot.getA().getType().getElementType();
   unsigned fast = getNpotDotBFastDim(dot);
-  std::optional<nvidia_gpu::NvmmaSmemAttrs> attrs = getMmaV3BSmemAttrs(
+  MemDescType bMemTy = getMmaV3BMemDesc(
       bTy, {fast, 1 - fast},
       CGAEncodingAttr::get1CTALayout(dot.getContext(), bTy.getRank()));
-  auto instrShape = getMmaV3InstrShape(shape, elemTy, bTy, attrs, numWarps);
+  auto instrShape = getMmaV3InstrShape(shape, elemTy, bMemTy, numWarps);
   int64_t k = dot.getA().getType().getShape().back();
   if (!isMmaV3NpotKLegal(k, instrShape[2]))
     return llvm::formatv("NPOT dot is not yet supported on wgmma with K {0}, "
@@ -1541,15 +1544,14 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
     return reason;
   // Ask the lowering's descriptor match about the B memdesc BlockedToMMA
   // allocs.
-  if (!attrs)
+  if (!nvidia_gpu::getMmaOperandSmemAttrs(bMemTy))
     return llvm::formatv("NPOT wgmma N {0} is not yet supported: B's shared "
                          "layout has no core-matrix form",
                          shape[1])
         .str();
-  if (!nvidia_gpu::isMmaBTilingLegal(*attrs, bTy.getElementTypeBitWidth(),
-                                     instrShape[1], shape[1]))
-    return llvm::formatv("NPOT wgmma N {0} is not yet supported: an n{1} tile "
-                         "of B starts inside a swizzle pattern",
+  if (!nvidia_gpu::isMmaBTilingLegal(bMemTy, instrShape[1], shape[1]))
+    return llvm::formatv("NPOT wgmma N {0} is not yet supported: no shared "
+                         "memory descriptor can read B in n{1} tiles",
                          shape[1], instrShape[1])
         .str();
   return std::nullopt;
@@ -1629,19 +1631,19 @@ getTcgen05UnsupportedReason(DotOp dot, nvidia_gpu::Tcgen05Kind kind,
   ArrayRef<int64_t> shape = dot.getType().getShape();
   RankedTensorType bTy = dot.getB().getType();
   unsigned fast = elemTy.isF32() ? 0 : 1;
-  std::optional<nvidia_gpu::NvmmaSmemAttrs> bAttrs = getMmaV3BSmemAttrs(
+  MemDescType bMemTy = getMmaV3BMemDesc(
       bTy, {fast, 1 - fast},
       CGAEncodingAttr::get1CTALayout(dot.getContext(), bTy.getRank()));
   auto instrShape = mmaVersionToInstrShape(5, shape, elemTy, numWarps);
   unsigned instrN = nvidia_gpu::getTcgen05InstrN(
-      kind, /*aInTmem=*/false, bAttrs, dot.getTwoCtas(), instrShape[0],
-      instrShape[1], shape[1], bTy.getElementTypeBitWidth());
+      kind, /*aInTmem=*/false, bMemTy, dot.getTwoCtas(), instrShape[0],
+      instrShape[1], shape[1]);
   if (auto reason = nvidia_gpu::getNpotMMAv5TileUnsupportedReason(
           kind, /*aInTmem=*/false, /*bMNMajor=*/true, dot.getTwoCtas(),
           instrShape[0], instrN, shape, dot.getA().getType().getShape().back(),
           elemTy.getIntOrFloatBitWidth()))
     return reason;
-  if (!bAttrs)
+  if (!nvidia_gpu::getMmaOperandSmemAttrs(bMemTy))
     return llvm::formatv("NPOT MMAv5 N {0} is not yet supported: B's shared "
                          "layout has no core-matrix form",
                          shape[1])
