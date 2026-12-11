@@ -175,8 +175,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A used atomic result may not have duplicates: #pl broadcasts a lane bit.
-#pl = #ttg.linear<{register = [[0, 1], [0, 2], [8, 0], [0, 32]], lane = [[0, 4], [0, 8], [0, 16], [1, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [16, 96]}>
+// A used atomic result may not have warp duplicates: #pl broadcasts a warp bit.
+#pl = #ttg.linear<{register = [[0, 1], [0, 2], [8, 0], [0, 32]], lane = [[0, 4], [0, 8], [0, 16], [1, 0], [4, 0]], warp = [[2, 0], [0, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [16, 96]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @mixed_radix_atomics(%p: !tt.ptr<i32>) {
     %pl = tt.splat %p : !tt.ptr<i32> -> tensor<16x96x!tt.ptr<i32>, #pl>
