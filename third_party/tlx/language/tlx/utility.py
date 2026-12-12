@@ -287,6 +287,9 @@ def async_task_replica_id(_semantic=None):
     region_replica_id_stack = _get_region_replica_id_stack()
     assert len(region_replica_id_stack) > 0, (
         "async_task_replica_id must be called inside an async region where the stack must be non-empty")
+    if region_replica_id_stack[-1] is None:
+        # The replicas of a share_code task run one region.
+        return tl.tensor(_semantic.builder.create_replica_id(), tl.int32)
     return tl.constexpr(region_replica_id_stack[-1])
 
 

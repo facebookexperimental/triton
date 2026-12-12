@@ -110,7 +110,7 @@ datatypes. Tags follow [tlx.md](tlx.html).
 | Builtin | Purpose |
 |---|---|
 | `async_task` / `async_tasks` | Warp-specialized task regions and grouping |
-| `async_task_replica_id` | Replica id inside an async region |
+| `async_task_replica_id` | Replica id inside an async region (a runtime value in an `async_task(replicate=R, share_code=True)` task, whose replicas run one copy of its code) |
 | `warp_all` / `warp_any` / `warp_redux` | Votes and warp reductions (`redux.sync`) |
 | `vote_ballot_sync` | Warp ballot bitmask |
 | `clc_create_context` / `clc_producer` / `clc_consumer` | Cluster Launch Control pipeline |
