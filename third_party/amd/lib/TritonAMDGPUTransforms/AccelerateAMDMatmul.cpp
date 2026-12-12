@@ -7,6 +7,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
+#include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -818,6 +819,15 @@ public:
 
   LogicalResult matchAndRewrite(tt::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
+    // Explicit TLX MFMA ownership can still carry deferred verification or
+    // user-pin wrappers here. Keep the hardware operation intact until the
+    // existing post-matmul TLX propagation/resolution passes run; running
+    // shared-layout inference earlier changes legacy FA buffer constraints.
+    auto encoding = triton::tlx::getEffectiveEncoding(
+        dotOp.getType().getEncoding());
+    if (isa_and_nonnull<ttg::MmaEncodingTrait>(encoding))
+      return rewriter.notifyMatchFailure(dotOp,
+                                         "scaled dot already has MMA ownership");
     dotOp.emitRemark() << "Decomposing scaled dot operation into regular dot "
                           "operation with explicit scaling.";
     return ttg::DecomposeScaledBlocked::matchAndRewrite(dotOp, rewriter);
