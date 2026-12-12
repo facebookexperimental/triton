@@ -68,6 +68,10 @@ unsigned AMDAllocationAnalysisScratchSizeFn(Operation *op,
       return ReduceOpHelper(reduceOp).getScratchSizeInBytes(
           AMDGetNumScratchElemsFn);
     auto scanOp = cast<ScanOp>(op);
+    // Size the scratch of the lowering ScanOpToLLVM picks for this scan:
+    // inner_tree and non-power-of-2 scans lower with the legacy island.
+    if (usesLegacyScanLowering(scanOp))
+      return LegacyScanLoweringHelper(scanOp).getScratchSizeInBytes();
     return ScanLoweringHelper(scanOp).getScratchSizeInBytes(
         AMDGetNumScratchElemsFn);
   }
