@@ -40,6 +40,7 @@ add_triton_library(TritonAMDGPUTransforms
   TritonAMDAnalysis
   TritonInstrumentTransforms
   TritonInstrumentIR
+  TLXIR
 )
 
 target_include_directories(TritonAMDGPUTransforms PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../../include)
