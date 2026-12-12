@@ -188,9 +188,10 @@ private:
     // Then reduce across threads within a warp. When the partial results go
     // through shared memory anyway, reduce-scatter them across the lanes of
     // the reduction axis instead of computing every output in every lane.
-    bool scattered = !helper.isWarpSynchronous() &&
-                     reduceScatterWithinWarps(helper, accs, indices, rewriter);
-    if (!scattered)
+    std::optional<unsigned> dupLaneMask;
+    if (!helper.isWarpSynchronous())
+      dupLaneMask = reduceScatterWithinWarps(helper, accs, indices, rewriter);
+    if (!dupLaneMask)
       reduceWithinWarps(helper, accs, rewriter);
 
     if (helper.isWarpSynchronous()) {
@@ -207,7 +208,7 @@ private:
         getSmemBases(op, product<unsigned>(smemShape), rewriter, targetInfo);
 
     storeWarpReduceToSharedMemory(helper, accs, indices, smemBases, rewriter,
-                                  /*everyAxisLaneWrites=*/scattered);
+                                  dupLaneMask);
 
     sync(rewriter, loc, op);
 
@@ -1106,25 +1107,30 @@ private:
 
   // Reduce-scatter across the lanes of the reduction axis. The butterfly in
   // reduceWithinWarps computes every output in every lane: numOutputs *
-  // log2(lanes) shuffles per thread. Here each step instead keeps half of the
-  // outputs, selected by the lane's bit for that step, and sends the other half
-  // to the partner lane, so a thread issues numOutputs * (1 - 1/lanes) shuffles
-  // and ends up owning numOutputs / lanes outputs; `indices` is updated to
-  // point at them. Each output still combines (own, partner) over the lane
-  // bits in the butterfly's order, so the values match it bitwise.
+  // log2(lanes) shuffles per thread. Here each of the first (highest) lane
+  // bits instead keeps half of the outputs, selected by the lane's bit, and
+  // sends the other half to the partner lane; the remaining lane bits then use
+  // the butterfly on the outputs that are left, and `indices` is updated to
+  // point at the outputs each lane owns. Two scatter steps already remove
+  // about 70% of the shuffles for 128 outputs, while every further step adds
+  // selects and live temporaries in register-bound epilogues (measured:
+  // spills and slower kernels), so at most two steps are scattered. Each output
+  // still combines (own, partner) over the lane bits in the butterfly's order,
+  // so the values match it bitwise. Returns the axis lane bits whose lanes
+  // still hold duplicate outputs, or nullopt when nothing was scattered.
   // TRITON_DISABLE_REDUCE_SCATTER=1 restores the butterfly.
-  bool reduceScatterWithinWarps(
+  std::optional<unsigned> reduceScatterWithinWarps(
       ReduceOpHelper &helper,
       std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
       std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
       ConversionPatternRewriter &rewriter) const {
     triton::ReduceOp op = helper.getOperation();
-    auto why = [&](const char *reason) {
+    auto why = [&](const char *reason) -> std::optional<unsigned> {
       LDBG("reduce-scatter skipped: " << reason);
-      return false;
+      return std::nullopt;
     };
     if (triton::tools::getBoolEnv("TRITON_DISABLE_REDUCE_SCATTER"))
-      return false;
+      return std::nullopt;
     if (isInnerTree(op) || !op.isCommutative())
       return why("inner_tree or non-commutative");
     // Only where the warp reduction would otherwise be a shuffle butterfly:
@@ -1157,9 +1163,11 @@ private:
     SmallVector<SmallVector<unsigned>> keys;
     for (const auto &kv : accs)
       keys.push_back(kv.first);
-    unsigned numSteps = llvm::Log2_32(numLanes);
-    if (keys.size() < numLanes || !llvm::isPowerOf2_64(keys.size()))
-      return why("outputs per thread not a power of two >= axis lanes");
+    constexpr unsigned kMaxScatterSteps = 2;
+    unsigned numSteps = std::min(llvm::Log2_32(numLanes), kMaxScatterSteps);
+    size_t outputsPerSlot = size_t{1} << numSteps;
+    if (keys.size() < outputsPerSlot || !llvm::isPowerOf2_64(keys.size()))
+      return why("outputs per thread not a power of two >= 2^steps");
     SmallVector<unsigned> masks;
     SmallVector<SmallVector<unsigned>> deltas;
     for (unsigned s = 0; s < numSteps; ++s) {
@@ -1209,7 +1217,7 @@ private:
       return keep;
     };
     std::map<SmallVector<unsigned>, SmallVector<Value>> outAccs, outIdx;
-    for (size_t i = 0; i < keys.size(); i += numLanes) {
+    for (size_t i = 0; i < keys.size(); i += outputsPerSlot) {
       const auto &k = keys[i];
       outAccs[k] = emit(static_cast<int>(numSteps) - 1, i);
       SmallVector<Value> idx = indices[k];
@@ -1222,7 +1230,17 @@ private:
     }
     accs = std::move(outAccs);
     indices = std::move(outIdx);
-    return true;
+    // The remaining (lower) axis lane bits: butterfly, as reduceWithinWarps
+    // would, over the outputs each lane kept.
+    unsigned scatteredMask = 0;
+    for (unsigned mask : masks)
+      scatteredMask |= mask;
+    unsigned restMask = laneMask & ~scatteredMask;
+    if (restMask)
+      for (auto &[key, acc] : accs)
+        shuffleAndCombine(op, restMask, acc, op.getCombineOp(), rewriter,
+                          /*broadcastMask=*/0);
+    return restMask;
   }
 
   // Pack the accumulator values and replace the reduce op with the result.
@@ -1277,7 +1295,7 @@ private:
       std::map<SmallVector<unsigned>, SmallVector<Value>> &accs,
       std::map<SmallVector<unsigned>, SmallVector<Value>> &indices,
       SmallVector<Value> &smemBases, ConversionPatternRewriter &rewriter,
-      bool everyAxisLaneWrites = false) const {
+      std::optional<unsigned> dupLaneMask = std::nullopt) const {
     triton::ReduceOp op = helper.getOperation();
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -1298,13 +1316,13 @@ private:
 
     // Every lane whose reduction-axis lane-id bits are zero holds the reduced
     // value. Test those bits directly, since they need not be contiguous.
-    Value laneZero = b.icmp_eq(
-        b.and_(laneId, b.i32_val(getReduceLaneIdMask(helper))), b.i32_val(0));
-    // After a reduce-scatter each lane along the axis holds distinct outputs
-    // (indices already point at them), so every one of them writes.
+    // After a reduce-scatter only the unscattered axis bits hold duplicates
+    // (indices already point at each lane's own outputs).
+    unsigned zeroMask = dupLaneMask.value_or(getReduceLaneIdMask(helper));
     Value write = b.and_(isRepresentativeLane, isRepresentativeWarp);
-    if (!everyAxisLaneWrites)
-      write = b.and_(write, laneZero);
+    if (zeroMask)
+      write = b.and_(
+          write, b.icmp_eq(b.and_(laneId, b.i32_val(zeroMask)), b.i32_val(0)));
 
     Value warpIdAxis = multiDimWarpId[axis];
 

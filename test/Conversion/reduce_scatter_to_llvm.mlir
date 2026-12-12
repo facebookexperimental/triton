@@ -9,10 +9,11 @@
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
 
 // The partial sums go through shared memory for the cross-warp step, so the
-// warp step reduce-scatters them: 16 + 8 + 4 + 2 + 1 = 31 shuffles instead of
-// 32 outputs x 5 lane bits = 160, each lane keeping one output.
+// warp step reduce-scatters them over the two highest lane bits (16 + 8
+// shuffles, each lane keeping 8 outputs) and finishes the other three bits with
+// the butterfly (8 x 3): 48 shuffles instead of 32 outputs x 5 lane bits = 160.
 // CHECK-LABEL: llvm.func {{.*}}@reduce_scatter_cross_warp(
-// CHECK-COUNT-31: nvvm.shfl.sync bfly
+// CHECK-COUNT-48: nvvm.shfl.sync bfly
 // CHECK-NOT: nvvm.shfl.sync
 // CHECK: st.shared
 // CHECK: nvvm.barrier
