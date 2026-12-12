@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       kind:
-        description: LLVM kinds to check
+        description: LLVM kinds to check for main and release branches
         type: choice
         default: all
         options: [all, core, amd]
