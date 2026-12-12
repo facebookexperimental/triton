@@ -40,7 +40,8 @@ module attributes {
     } : () -> ()
 
     // LOWER-NOT: nvvm.setmaxregister {{.*}} 16
-    // (beta elides the padding partition's 24->24 realloc; no setmaxregister emitted)
+    // (skip-if-equal suppresses the padding no-op realloc: no `increase 24`.)
+    // LOWER-NOT: nvvm.setmaxregister increase 24
     // LOWER: llvm.return
     llvm.return
   }

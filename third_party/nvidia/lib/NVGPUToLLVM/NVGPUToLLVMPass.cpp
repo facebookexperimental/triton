@@ -9,6 +9,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/NamedBarrier.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TargetFeatures.h"
 
 #include "nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.h"
@@ -572,8 +573,18 @@ static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
   auto voidTy = void_ty(func->getContext());
   ptxBuilder.launch(rewriter, loc, void_ty(func->getContext()));
   NVVM::BarrierOp::create(rewriter, loc);
-  Value address = b.load(i32_ty, sharedMem);
-  NVVM::BarrierOp::create(rewriter, loc);
+  // Allocations of at least 512 columns always start at column zero. Avoid
+  // reading back the base address in that case. The barrier above is still
+  // needed to ensure that the allocation completes before other warps use it.
+  Value address;
+  if (size >= 512) {
+    address = b.i32_val(0);
+  } else {
+    address = b.load(i32_ty, sharedMem);
+    // Do not let another shared-memory use overwrite the allocation result
+    // until every thread has read it.
+    NVVM::BarrierOp::create(rewriter, loc);
+  }
   address = b.inttoptr(ptr_ty(func.getContext(), 6), address);
   return address;
 }
@@ -618,7 +629,16 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
       // cluster-wide barrier, so use a CTA-level barrier instead.
       // Warp-specialized groups may reach different copies of this barrier,
       // so it must not require all threads to reach the same instruction.
-      NVVM::BarrierOp::create(b, loc, Value{}, Value{}, /*aligned=*/false);
+      auto threads = func->getAttrOfType<DenseI32ArrayAttr>(
+          NVVM::NVVMDialect::getReqntidAttrName());
+      Value barrierId;
+      // After WS, the default warps may still be using barrier 0 when workers
+      // reach teardown. Use CTA barrier channel 1 to differentiate teardown.
+      if (threads && threads[0] > 32 * triton::gpu::lookupNumWarps(func))
+        barrierId = TritonLLVMOpBuilder(loc, b).i32_val(
+            nvidia_gpu::kSwitchLoopBarrierId);
+      // Warp groups can join at different return sites, so omit .aligned.
+      NVVM::BarrierOp::create(b, loc, barrierId, Value{}, /*aligned=*/false);
     }
     PTXBuilder ptxBuilder;
     // Calculate the predicate in the inline asm to avoid creating long

@@ -57,7 +57,8 @@ unsigned getNumScratchElemsSwizzledCvt(const LinearLayout &srcLayout,
   // The smem has the same CGA layout as srcLayout, so use that instead.
   // Remove the number of elements duplicated in the CGA layout.
   auto nBlocks = product(triton::gpu::getCTASplitNum(
-      gpu::LinearEncodingAttr::get(ctx, srcLayout)));
+      gpu::LinearEncodingAttr::get(ctx, srcLayout),
+      convertType<int64_t>(llvm::to_vector(srcLayout.getOutDimSizes()))));
   return smem.getTotalOutDimSize() / (reps * nBlocks);
 }
 
@@ -92,6 +93,12 @@ static unsigned getResultBroadcastScratchSize(Value result) {
 
   unsigned elems = getNumScratchElements(smemShape);
   Type elemTy = getElementTypeOrSelf(result.getType());
+  // Results without a bitwidth (e.g. the async token of ttng.async_tma_reduce,
+  // an AtomicOpInterface member since #12744) are thread-local handles, not
+  // broadcast values; they need no smem scratch.
+  if (!elemTy.isIntOrFloat() && !isa<triton::PointerType>(elemTy) &&
+      !isa<LLVM::LLVMPointerType>(elemTy))
+    return 0;
   unsigned bitWidth = getIntOrFloatOrPtrBitWidth(elemTy);
   return elems * std::max(8u, bitWidth) / 8;
 }
@@ -117,6 +124,9 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
     return ReduceOpHelper(reduceOp).getScratchSizeInBytes();
   }
   if (auto scanOp = dyn_cast<ScanOp>(op)) {
+    // Size the scratch of the lowering ScanOpToLLVM picks for this scan.
+    if (usesLegacyScanLowering(scanOp))
+      return LegacyScanLoweringHelper(scanOp).getScratchSizeInBytes();
     ScanLoweringHelper helper(scanOp);
     return helper.getScratchSizeInBytes();
   }
@@ -170,7 +180,7 @@ std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
   if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
     return handoff.getSource().getBlock() &
            ~handoff.getDestination().getBlock();
-  if (!isa<AtomicOpInterface, AtomicPollOp, gpu::LocalAtomicScatterRMWOp>(op))
+  if (!isa<AtomicOpInterface, gpu::LocalAtomicScatterRMWOp>(op))
     return std::nullopt;
   if (op->getNumResults() == 0)
     return std::nullopt;
@@ -180,6 +190,11 @@ std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
     auto block = StringAttr::get(op->getContext(), "block");
     return gpu::toLinearLayout(tensorTy).getFreeVariableMasks().lookup(block);
   }
+  // Results without a bitwidth (e.g. async tokens) are thread-local handles;
+  // they are never broadcast across CTAs.
+  if (!resultTy.isIntOrFloat() && !isa<triton::PointerType>(resultTy) &&
+      !isa<LLVM::LLVMPointerType>(resultTy))
+    return 0;
   return static_cast<uint16_t>(gpu::lookupNumCTAs(op) - 1);
 }
 
@@ -329,14 +344,13 @@ private:
     if (auto func = dyn_cast<FunctionOpInterface>(op)) {
       unsigned numWarpIndices = 0;
       // Warp specialization communicates states over shared memory to each
-      // warp. Add space for an i8 for each warpgroup warp. If single-WS
-      // lowering, dispatch from warp id instead of a state id, so it needs no
-      // state array and we skip this allocation.
-      if (!gpu::hasSingleWarpSpecialize(op->getParentOfType<ModuleOp>()))
-        func.walk([&](gpu::WarpSpecializeOp op) {
-          numWarpIndices =
-              std::max(numWarpIndices, op.getTotalPartitionWarps());
-        });
+      // warp. Add space for an i8 for each warpgroup warp.
+      func.walk([&](gpu::WarpSpecializeOp op) {
+        numWarpIndices = std::max(numWarpIndices, op.getTotalPartitionWarps());
+      });
+      // Single-WS lowering dispatches from warp id, needs no state array.
+      if (gpu::hasSingleWarpSpecialize(op->getParentOfType<ModuleOp>()))
+        numWarpIndices = 0;
       maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, numWarpIndices);
       return;
     }

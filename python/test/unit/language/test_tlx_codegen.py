@@ -7379,13 +7379,21 @@ def _tdm_copy_view_kernel(input_ptr, other_ptr, output_ptr, row, VIEW: tl.conste
 @pytest.mark.parametrize("view", ["transpose", "inner_slice"])
 @pytest.mark.parametrize("mode", ["load", "fused", "store"])
 def test_tdm_copy_view_incompatible_gfx1250(view, mode, capfd):
-    with pytest.raises(RuntimeError, match="shared layout of the tensor descriptor .* is inconsistent"):
+    # TDM subviews are checked before layout consistency (upstream #12596): a
+    # column slice of a padded buffer is rejected as non-contiguous.
+    if view == "inner_slice":
+        error = "TDM cannot access the shared memory subview"
+        detail = "TDM requires the subview to be contiguous in the allocation"
+    else:
+        error = "shared layout of the tensor descriptor .* is inconsistent"
+        detail = "is inconsistent with the shared memory allocation layout"
+    with pytest.raises(RuntimeError, match=error):
         compile_for_gfx1250(
             _tdm_copy_view_kernel,
             signature={"input_ptr": "*fp16", "other_ptr": "*fp16", "output_ptr": "*fp16", "row": "i32"},
             constexprs={"VIEW": view, "MODE": mode, "PADDED": True},
         )
-    assert "is inconsistent with the shared memory allocation layout" in capfd.readouterr().err
+    assert detail in capfd.readouterr().err
 
 
 def test_gfx1250_matmul_tdm_pipelined_compiles():
