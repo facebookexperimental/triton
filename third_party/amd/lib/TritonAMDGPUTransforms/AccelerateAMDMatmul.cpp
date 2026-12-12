@@ -1175,6 +1175,13 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
+    // CDNA4's v_cvt_scalef32_* conversions take the scale from the carrier's
+    // exponent byte and already return NaN for the E8M0 NaN byte 0xFF, so the
+    // per-element select is only needed on the other paths.
+    if (targetFeatures.supportsHwScaledUpcast() &&
+        !targetFeatures.supportsCvtPkScalePk8())
+      return result;
+
     // If the scale is NaN, return NaN, else return the scaled value.
     return maskNan(rewriter, dotOp, result, scale, kDim);
   }
