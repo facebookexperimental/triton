@@ -519,11 +519,9 @@ findReachableSMemOps(ttg::LocalLoadOp root) {
         LDBG(" skip because of direct-to-lds load");
         return failure();
       } else {
-        // this operation is not part of shared memory def-use network,
-        // algorithm should not reach this point
-        LDBG("  caught operation unrelated to shared memory" << *candidate);
-        // this is critical error, assert in debug mode.
-        assert(false && "  caught operation unrelated to shared memory");
+        // Shared memory user not modeled by InThreadTranspose (e.g. memdesc
+        // views such as memdesc_trans or memdesc_subslice); skip the chain.
+        LDBG(" skip because of unsupported shared memory user: " << *candidate);
         return failure();
       }
 
