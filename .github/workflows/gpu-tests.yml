@@ -187,7 +187,9 @@ jobs:
         run: |
           test "$BUILD_SHA" = "$SELECTED_SHA"
           test "$BUILD_SHA" = "$GITHUB_SHA"
-          test -n "$WHEEL_URL" && test -n "$WHEEL_FILENAME" && test -n "$WHEEL_SHA256"
+          test -n "$WHEEL_URL"
+          test -n "$WHEEL_FILENAME"
+          test -n "$WHEEL_SHA256"
           mkdir -p "$RUNNER_TEMP/nightly-ci-wheel"
           jq -n --arg sha "$BUILD_SHA" --arg url "$WHEEL_URL" --arg filename "$WHEEL_FILENAME" \
             --arg sha256 "$WHEEL_SHA256" --argjson run_id "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
