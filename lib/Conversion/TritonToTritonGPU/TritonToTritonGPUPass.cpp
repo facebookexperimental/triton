@@ -612,6 +612,7 @@ public:
     auto newOp = WarpSpecializeOp::create(rewriter, op.getLoc(), newResultTypes,
                                           op.getPartitionNumWarps(),
                                           op.getPartitionRegions().size());
+    newOp.setPartitionNumReplicasAttr(op.getPartitionNumReplicasAttr());
 
     // Update the operands and types.
     newOp->setOperands(adaptor.getOperands());

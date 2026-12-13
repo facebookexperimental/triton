@@ -971,6 +971,73 @@ tt.func @partition_no_terminator() {
 
 // -----
 
+tt.func @replica_count_mismatch() {
+  // expected-error @below {{has 1 partition replica counts but expected 2}}
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(2) {
+    ttg.warp_return
+  }
+  partition1() num_warps(1) {
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+
+// -----
+
+tt.func @replica_count_not_positive() {
+  // expected-error @below {{partition #0 replica count (0) must be positive}}
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 0>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(2) {
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+
+// -----
+
+#padded = #ttg.padded_shared<[256:+8] {order = [1, 0], shape = [16, 32]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #padded}>
+module attributes {"ttg.num-warps" = 4 : i32} {
+tt.func @partitioned_smem_in_replicated_partition() {
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    // expected-error @below {{is not supported in a replicated partition}}
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<64x32xf16, #partitioned, #ttg.shared_memory, mutable>
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32} {
+tt.func @global_scratch_in_replicated_partition() {
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    // expected-error @below {{is not supported in a replicated partition}}
+    %0 = ttg.global_scratch_alloc {alignment = 8 : i32, nbytes = 64 : i32} : !tt.ptr<i8>
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory

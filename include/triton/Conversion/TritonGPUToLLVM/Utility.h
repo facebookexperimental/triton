@@ -677,7 +677,16 @@ std::optional<int> getWarpGroupStartWarpId(Block *block);
 // the thread ID offset of that warpgroup.
 std::optional<int> getWarpGroupStartThreadId(Block *block);
 
-// Returns CTA level thread ID.
+// The number of replicas of the warp specialize partition containing `block`,
+// or 1 outside of a partition.
+int getWarpGroupNumReplicas(Block *block);
+
+// Returns the replica of the executing warp group in the warp specialize
+// partition containing the insertion point (0 if it is not replicated).
+Value getReplicaId(OpBuilder &rewriter, Location loc);
+
+// Returns CTA level thread ID. In a replicated warp specialize partition, the
+// thread ID within the replica.
 Value getThreadId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID, which is index of the thread within its warp.

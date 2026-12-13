@@ -86,6 +86,8 @@ reduceWarpHistograms(HistogramOp op, ArrayRef<Value> counts,
   }
   // The reduction reuses the histogram scratch for its inter-warp transfer.
   reduce->setAttr("allocation.offset", op->getAttr("allocation.offset"));
+  if (Attribute stride = op->getAttr(triton::gpu::AttrReplicaStrideName))
+    reduce->setAttr(triton::gpu::AttrReplicaStrideName, stride);
   assert(ReduceOpHelper(reduce).getScratchSizeInBytes() <=
          defaultAllocationAnalysisScratchSizeFn(op));
   Value result = reduce.getResult().front();

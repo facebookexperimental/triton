@@ -1854,6 +1854,36 @@ LogicalResult WarpSpecializeOp::verify() {
              << getPartitionNumWarps().size();
     }
   }
+  if (std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas()) {
+    if (replicas->size() != getPartitionNumWarps().size()) {
+      return emitOpError("has ")
+             << replicas->size() << " partition replica counts but expected "
+             << getPartitionNumWarps().size();
+    }
+    for (auto [i, numReplicas] : llvm::enumerate(*replicas)) {
+      if (numReplicas < 1)
+        return emitOpError("partition #")
+               << i << " replica count (" << numReplicas
+               << ") must be positive";
+      if (numReplicas == 1)
+        continue;
+      // Each replica needs its own copy of these allocations, which have no
+      // per-replica addressing.
+      Region *region = getPartitionRegions()[i];
+      WalkResult result = region->walk([&](Operation *op) {
+        auto alloc = dyn_cast<LocalAllocOp>(op);
+        bool partitionedSmem = alloc && isa<PartitionedSharedEncodingAttr>(
+                                            alloc.getType().getEncoding());
+        if (!partitionedSmem &&
+            !isa<GlobalScratchAllocOp, triton::nvidia_gpu::TMEMAllocOp>(op))
+          return WalkResult::advance();
+        op->emitOpError("is not supported in a replicated partition");
+        return WalkResult::interrupt();
+      });
+      if (result.wasInterrupted())
+        return failure();
+    }
+  }
 
   // This op cannot be nested inside itself.
   if ((*this)->getParentOfType<WarpSpecializeOp>()) {
@@ -1915,7 +1945,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps,
                              unsigned partitionNumRegions) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
   OpBuilder::InsertionGuard guard(builder);
   builder.createBlock(state.regions.back().get());
   WarpSpecializePartitionsOp::create(builder, state.location,
@@ -1926,7 +1956,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
 void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
 }
 
 ParseResult WarpSpecializeOp::parse(OpAsmParser &p, OperationState &result) {
@@ -2281,8 +2311,26 @@ uint64_t WarpSpecializeOp::getCaptureAlign() {
 }
 
 unsigned WarpSpecializeOp::getTotalPartitionWarps() {
-  ArrayRef<int32_t> numWarps = getPartitionNumWarps();
-  return std::accumulate(numWarps.begin(), numWarps.end(), 0);
+  unsigned total = 0;
+  for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps()))
+    total += numWarps * getPartitionReplicaCount(i);
+  return total;
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaCount(unsigned partitionIdx) {
+  std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas();
+  return replicas ? (*replicas)[partitionIdx] : 1;
+}
+
+unsigned WarpSpecializeOp::getTotalPartitionReplicas() {
+  return getPartitionReplicaOffset(getPartitionNumWarps().size());
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaOffset(unsigned partitionIdx) {
+  unsigned offset = 0;
+  for (unsigned i = 0; i < partitionIdx; ++i)
+    offset += getPartitionReplicaCount(i);
+  return offset;
 }
 
 //===----------------------------------------------------------------------===//

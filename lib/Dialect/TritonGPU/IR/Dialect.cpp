@@ -5708,6 +5708,16 @@ int triton::gpu::lookupNumWarps(Operation *op) {
   return *numWarps;
 }
 
+int triton::gpu::lookupNumReplicas(Operation *op) {
+  for (; op && !isa<FunctionOpInterface>(op); op = op->getParentOp()) {
+    if (auto partitions =
+            dyn_cast_or_null<WarpSpecializePartitionsOp>(op->getParentOp()))
+      return partitions.getParentOp().getPartitionReplicaCount(
+          op->getParentRegion()->getRegionNumber());
+  }
+  return 1;
+}
+
 int triton::gpu::lookupNumWarps(Region *region) {
   if (auto partitions =
           dyn_cast<WarpSpecializePartitionsOp>(region->getParentOp())) {
