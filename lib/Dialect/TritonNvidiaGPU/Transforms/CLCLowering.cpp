@@ -63,38 +63,6 @@ int getExplicitClusterSize(ModuleOp mod) {
   return dims[0] * dims[1] * dims[2];
 }
 
-// Move a barrier allocation and its mbarrier inits to the start of the kernel's
-// entry block. The backend's cluster bootstrap (fence.mbarrier_init plus a
-// cluster rendezvous) only covers inits in the entry block, so a clustered CLC
-// barrier initialized in a later block -- for example after the early return a
-// runtime shape leaves in the kernel -- could receive another CTA's multicast
-// try_cancel completion or remote arrive before it is initialized. The
-// invalidation and deallocation stay after the specialized loop.
-void moveBarrierInitsToEntry(Value alloc, Block *entry,
-                             Operation *&insertAfter) {
-  SmallVector<Operation *> ops{alloc.getDefiningOp()};
-  for (Operation *user : alloc.getUsers()) {
-    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
-    if (!view || llvm::none_of(view->getUsers(), [](Operation *u) {
-          return isa<InitBarrierOp>(u);
-        }))
-      continue;
-    if (Operation *idx = view.getIndex().getDefiningOp())
-      ops.push_back(idx);
-    ops.push_back(view);
-    for (Operation *u : view->getUsers())
-      if (isa<InitBarrierOp>(u))
-        ops.push_back(u);
-  }
-  for (Operation *op : ops) {
-    if (insertAfter)
-      op->moveAfter(insertAfter);
-    else
-      op->moveBefore(entry, entry->begin());
-    insertAfter = op;
-  }
-}
-
 Value createClcResponseAlloc(OpBuilder &b, Location loc) {
   MLIRContext *ctx = b.getContext();
   auto cga = ttg::CGAEncodingAttr::get1CTALayout(ctx, /*rank=*/1);
@@ -268,13 +236,9 @@ struct CLCMaterializePass
       // here would omit worker warps and deadlock. Non-WS/nested allocations
       // still need an explicit publication point.
       if (hoistedBeforeWarpSpecialize) {
-        auto func = allocAnchor->getParentOfType<FunctionOpInterface>();
-        Block *entry = &func.getFunctionBody().front();
-        if (allocAnchor->getBlock() != entry) {
-          Operation *insertAfter = nullptr;
-          moveBarrierInitsToEntry(barAlloc, entry, insertAfter);
-          moveBarrierInitsToEntry(emptyBarAlloc, entry, insertAfter);
-        }
+        Operation *insertAfter = nullptr;
+        moveBarrierInitsToEntryBlock(barAlloc, insertAfter);
+        moveBarrierInitsToEntryBlock(emptyBarAlloc, insertAfter);
       } else {
         FenceMBarrierInitReleaseClusterOp::create(b, loc);
         ClusterArriveOp::create(b, loc, /*relaxed=*/false);
