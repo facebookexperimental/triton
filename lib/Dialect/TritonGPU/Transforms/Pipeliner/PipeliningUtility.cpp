@@ -514,6 +514,36 @@ Value mlir::triton::createBarrierAlloc(Operation *op, int numBarriers,
   return barrierAlloc;
 }
 
+void mlir::triton::moveBarrierInitsToEntryBlock(Value barrierAlloc,
+                                                Operation *&insertAfter) {
+  Operation *allocOp = barrierAlloc.getDefiningOp();
+  auto func = allocOp->getParentOfType<FunctionOpInterface>();
+  Block *entry = &func.getFunctionBody().front();
+  if (allocOp->getBlock() == entry)
+    return;
+  SmallVector<Operation *> ops{allocOp};
+  for (Operation *user : barrierAlloc.getUsers()) {
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view || llvm::none_of(view->getUsers(), [](Operation *u) {
+          return isa<ttng::InitBarrierOp>(u);
+        }))
+      continue;
+    if (Operation *idx = view.getIndex().getDefiningOp())
+      ops.push_back(idx);
+    ops.push_back(view);
+    for (Operation *u : view->getUsers())
+      if (isa<ttng::InitBarrierOp>(u))
+        ops.push_back(u);
+  }
+  for (Operation *op : ops) {
+    if (insertAfter)
+      op->moveAfter(insertAfter);
+    else
+      op->moveBefore(entry, entry->begin());
+    insertAfter = op;
+  }
+}
+
 Value mlir::triton::createAlloc(Operation *insertBefore, RankedTensorType ty,
                                 Location loc,
                                 gpu::SharedEncodingTrait sharedEnc,
