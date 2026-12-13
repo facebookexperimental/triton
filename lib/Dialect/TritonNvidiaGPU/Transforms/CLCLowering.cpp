@@ -230,11 +230,16 @@ struct CLCMaterializePass
 
       // The CLC response is multicast to every CTA's completion barrier, and
       // every CTA later arrives on rank zero's empty barrier through cluster
-      // shared memory. Top-level barriers hoisted before AutoWS are covered by
-      // the backend's entry init fence and cluster rendezvous; adding another
-      // rendezvous here would omit worker warps and deadlock. Non-WS/nested
-      // allocations still need an explicit publication point.
-      if (!hoistedBeforeWarpSpecialize) {
+      // shared memory. Barriers hoisted before AutoWS are published by the
+      // backend's entry init fence and cluster rendezvous, which only covers
+      // the entry block, so move their inits there; adding another rendezvous
+      // here would omit worker warps and deadlock. Non-WS/nested allocations
+      // still need an explicit publication point.
+      if (hoistedBeforeWarpSpecialize) {
+        Operation *insertAfter = nullptr;
+        moveBarrierInitsToEntryBlock(barAlloc, insertAfter);
+        moveBarrierInitsToEntryBlock(emptyBarAlloc, insertAfter);
+      } else {
         FenceMBarrierInitReleaseClusterOp::create(b, loc);
         ClusterArriveOp::create(b, loc, /*relaxed=*/false);
         ClusterWaitOp::create(b, loc);

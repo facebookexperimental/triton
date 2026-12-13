@@ -123,6 +123,14 @@ Value createScalarAlloc(ImplicitLocOpBuilder &rewriter, Type type,
 // Create an allocation and init the mbarriers.
 Value createBarrierAlloc(Operation *op, int numBarriers, int arriveCount = 1,
                          bool twoCTAs = false);
+// Move a barrier allocation and the mbarrier inits on its views to the start of
+// the enclosing kernel's entry block, after `insertAfter` (updated to the last
+// moved op; null means the block start). No-op if the allocation is already in
+// the entry block. The backend's cluster init bootstrap (fence.mbarrier_init
+// plus a cluster rendezvous) only covers entry-block inits, so a barrier that
+// another CTA signals must be initialized there, even when the code that uses
+// it sits after an early return. Invalidation and deallocation are not moved.
+void moveBarrierInitsToEntryBlock(Value barrierAlloc, Operation *&insertAfter);
 // Create an allocation that can hold distance number of tensor shapes.
 Value createAlloc(Operation *insertBefore, RankedTensorType ty, Location loc,
                   gpu::SharedEncodingTrait sharedEnc, unsigned distance);
