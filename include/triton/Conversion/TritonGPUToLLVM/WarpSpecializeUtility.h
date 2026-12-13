@@ -29,9 +29,18 @@ public:
   virtual bool isBarrierOp(Operation *op) const = 0;
   virtual bool isBarrierHandleOp(Operation *op) const { return false; }
   virtual Type getBarrierHandleType(MLIRContext *ctx) const = 0;
+  // `partitionIdx` counts the replicas of the preceding partitions, so that
+  // each replica of a replicated partition has its own index.
   virtual FailureOr<Value>
   getBarrierHandle(TritonLLVMIRRewriter &b,
                    std::optional<unsigned> partitionIdx) = 0;
+  // The barrier of the executing replica of partition `partitionIdx` of `ws`,
+  // whose replicas have indices [firstIdx, firstIdx + numReplicas).
+  virtual FailureOr<Value> getReplicaBarrierHandle(TritonLLVMIRRewriter &b,
+                                                   gpu::WarpSpecializeOp ws,
+                                                   unsigned partitionIdx,
+                                                   unsigned firstIdx,
+                                                   unsigned numReplicas);
   virtual void createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,
                              Value handle) = 0;
   LogicalResult createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,

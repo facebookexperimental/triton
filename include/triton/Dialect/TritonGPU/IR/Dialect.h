@@ -74,6 +74,14 @@ std::optional<int> maybeLookupNumWarps(Operation *op);
 // Try to find the contextual number of warps of this block.
 std::optional<int> maybeLookupNumWarps(Block *block);
 
+// The number of replicas of the `ttg.warp_specialize` partition containing
+// this operation, or 1 outside of a partition.
+int lookupNumReplicas(Operation *op);
+
+// On an op in a replicated partition whose shared memory buffer holds one copy
+// per replica: the bytes between the replicas' copies.
+constexpr static char AttrReplicaStrideName[] = "allocation.replica_stride";
+
 // FIXME: Make this API and that of maybeLookupNumWarps consistent!
 // Utility to find the number of threads per warp
 int lookupThreadsPerWarp(OpBuilder &rewriter);
