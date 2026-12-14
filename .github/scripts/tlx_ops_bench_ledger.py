@@ -549,22 +549,69 @@ def _record_verify_batch(ledger, results, ir_briefs, run_url):
     return accepted
 
 
+def _group_claim_id(entry):
+    kind = "perf-regression" if entry["status"] == "reproduced" else "unattributed"
+    return json.dumps(_group_key(entry, kind), separators=(",", ":"))
+
+
+def _group_claim_active(claim, now_dt, claim_minutes=DEFAULT_CLAIM_LEASE_MINUTES):
+    if not isinstance(claim, dict) or not claim.get("owner") or not claim.get("at"):
+        return False
+    return (now_dt - _parse_iso(claim["at"])) < datetime.timedelta(minutes=claim_minutes)
+
+
 def _claim_candidates(ledger, owner_id, escalation_nights, now_dt, lease_hours):
     now_iso = now_dt.isoformat().replace("+00:00", "Z")
-    claimed = []
+    claims = ledger.setdefault("filing_claims", {})
+    claimed_steps, claimed_groups = [], set()
     for entry in _eligible_filing_candidates(ledger, escalation_nights, now_dt, lease_hours):
-        if _claim_active(entry, now_dt) and entry.get("filing_owner") != owner_id:
+        gid = _group_claim_id(entry)
+        existing = claims.get(gid)
+        if _group_claim_active(existing, now_dt) and existing.get("owner") != owner_id:
             continue
+        claims[gid] = {"owner": owner_id, "at": now_iso}
         entry["filing_owner"] = owner_id
         entry["filing_at"] = now_iso
-        claimed.append(entry["step_id"])
-    return claimed
+        claimed_steps.append(entry["step_id"])
+        claimed_groups.add(gid)
+    return claimed_steps, sorted(claimed_groups)
 
 
-def _commit_filed_outcomes(ledger, outcomes, existing_bisect_issues):
+def _batch_followups(ledger, batch_id, existing_bisect_issues):
+    acked = set(ledger.setdefault("acked_followups", []))
     pending = ledger.setdefault("pending_followups", {})
+    out = []
+    for key, item in sorted(pending.items()):
+        issue_no = int(key)
+        if issue_no in acked or issue_no in existing_bisect_issues:
+            continue
+        if batch_id is not None and item.get("batch_id") not in (None, batch_id):
+            continue
+        out.append(copy.deepcopy(item["spec"]))
+    return out
+
+
+def _ack_followups(ledger, existing_bisect_issues):
+    if not existing_bisect_issues:
+        return
+    pending = ledger.setdefault("pending_followups", {})
+    acked = set(ledger.setdefault("acked_followups", []))
     for issue_no in existing_bisect_issues:
         pending.pop(str(issue_no), None)
+        if issue_no not in acked:
+            acked.add(issue_no)
+            ledger["acked_followups"].append(issue_no)
+
+
+def _commit_filed_outcomes(ledger, outcomes, existing_bisect_issues, *, owner_id=None, claimed_groups=(),
+                           batch_id=None):
+    _ack_followups(ledger, existing_bisect_issues)
+    claims = ledger.setdefault("filing_claims", {})
+    for gid in claimed_groups:
+        if (claims.get(gid) or {}).get("owner") == owner_id:
+            claims.pop(gid, None)
+    pending = ledger.setdefault("pending_followups", {})
+    acked = set(ledger.setdefault("acked_followups", []))
     for step_id, info in outcomes.items():
         entry = ledger["steps"].get(step_id)
         if entry is None:
@@ -577,14 +624,14 @@ def _commit_filed_outcomes(ledger, outcomes, existing_bisect_issues):
         entry["filing_at"] = None
     for info in outcomes.values():
         followup = info.get("followup")
-        if followup and followup["issue_number"] not in existing_bisect_issues:
-            pending.setdefault(str(followup["issue_number"]), followup)
-    return [spec for key, spec in sorted(pending.items()) if int(key) not in existing_bisect_issues]
+        if followup and followup["issue_number"] not in acked and followup["issue_number"] not in existing_bisect_issues:
+            pending.setdefault(str(followup["issue_number"]), {"batch_id": batch_id, "spec": followup})
+    return _batch_followups(ledger, batch_id, existing_bisect_issues)
 
 
 def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
                          escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None, lease_hours=DEFAULT_QUEUE_LEASE_HOURS,
-                         existing_bisect_issues=()):
+                         existing_bisect_issues=(), batch_id=None):
     """Record a batch of verify_only results locally, reconcile once, and return unacked follow-up bisects."""
     _normalize_ledger(ledger, ledger["platform"])
     existing = {int(n) for n in existing_bisect_issues if n is not None}
@@ -597,38 +644,46 @@ def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
             outcomes[sid] = {
                 "issue_number": item["issue_number"], "issue_kind": item["kind"], "followup": item["followup"]
             }
-    followups = _commit_filed_outcomes(ledger, outcomes, existing)
+    followups = _commit_filed_outcomes(ledger, outcomes, existing, batch_id=batch_id)
     return {"accepted": accepted, "filed": filed, "followups": followups}
 
 
 def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGER_BRANCH, api=gh,
                               escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
                               lease_hours=DEFAULT_QUEUE_LEASE_HOURS, results=(), ir_briefs=None,
-                              existing_bisect_issues=()):
-    """Two-phase CAS: claim candidates under CAS first, POST issues once outside CAS, then commit outcomes under CAS."""
+                              existing_bisect_issues=(), batch_id=None):
+    """Two-phase CAS: claim groups under CAS first, POST issues once outside CAS, then commit outcomes under CAS."""
     now_dt = _utc_now(now)
     existing = {int(n) for n in existing_bisect_issues if n is not None}
     ir_briefs = ir_briefs or {}
 
     def phase1(ledger):
         accepted = _record_verify_batch(ledger, results, ir_briefs, run_url) if results else []
-        claimed = _claim_candidates(ledger, owner_id, escalation_nights, now_dt, lease_hours)
-        pending = ledger.setdefault("pending_followups", {})
-        for issue_no in existing:
-            pending.pop(str(issue_no), None)
-        return accepted, claimed
+        claimed_steps, claimed_groups = _claim_candidates(ledger, owner_id, escalation_nights, now_dt, lease_hours)
+        _ack_followups(ledger, existing)
+        return accepted, claimed_steps, claimed_groups
 
-    snapshot, (accepted, claimed) = update_remote_ledger(repo, platform, phase1, branch=branch, api=api,
-                                                         message=f"Claim {platform} filing batch ({owner_id})")
+    snapshot, (accepted, claimed,
+               claimed_groups) = update_remote_ledger(repo, platform, phase1, branch=branch, api=api,
+                                                      message=f"Claim {platform} filing batch ({owner_id})")
     if not claimed:
-        pending = snapshot.get("pending_followups", {})
-        followups = [spec for k, spec in sorted(pending.items()) if int(k) not in existing]
-        return snapshot, {"accepted": accepted, "filed": [], "followups": followups}
+        return snapshot, {
+            "accepted": accepted, "filed": [], "followups": _batch_followups(snapshot, batch_id, existing)
+        }
 
     work = copy.deepcopy(snapshot)
     filed = reconcile_and_file(work, repo, run_url, api=api, escalation_nights=escalation_nights, now=now_dt,
                                lease_hours=lease_hours, only_owner=owner_id)
     followup_by_issue = {item["issue_number"]: item["followup"] for item in filed if item.get("followup")}
+    # Also synthesize a follow-up for marker-recovered perf-regression issues (e.g. crash between POST and phase 2).
+    acked = set(snapshot.get("acked_followups", []))
+    for sid in claimed:
+        entry = work["steps"].get(sid)
+        if not entry or not entry.get("issue_number"):
+            continue
+        issue_no = entry["issue_number"]
+        if entry.get("issue_kind") == "perf-regression" and issue_no not in followup_by_issue and issue_no not in acked:
+            followup_by_issue[issue_no] = _followup_spec(entry, issue_no)
     outcomes = {}
     for sid in claimed:
         entry = work["steps"].get(sid)
@@ -639,9 +694,10 @@ def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGE
                 "followup": followup_by_issue.get(entry["issue_number"]),
             }
 
-    ledger, followups = update_remote_ledger(repo, platform, lambda l: _commit_filed_outcomes(l, outcomes, existing),
-                                             branch=branch, api=api,
-                                             message=f"Commit {platform} filed issues ({owner_id})")
+    ledger, followups = update_remote_ledger(
+        repo, platform, lambda l: _commit_filed_outcomes(l, outcomes, existing, owner_id=owner_id, claimed_groups=
+                                                         claimed_groups, batch_id=batch_id), branch=branch, api=api,
+        message=f"Commit {platform} filed issues ({owner_id})")
     return ledger, {"accepted": accepted, "filed": filed, "followups": followups}
 
 
