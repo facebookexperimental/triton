@@ -2331,6 +2331,49 @@ def test_async_dot_disable_nv_fence_insertion(device, kernel_fence, disable_nv_f
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
+@pytest.mark.parametrize("options, ttgir_fences, ptx_fences", [
+    ({}, 1, 1),
+    ({"disable_nv_fence_insertion": True}, 0, 1),
+    ({"disable_all_nv_fence_insertion": True}, 0, 0),
+])
+def test_async_dot_disable_all_nv_fence_insertion(device, options, ttgir_fences, ptx_fences):
+    """disable_nv_fence_insertion skips only FenceInsertion, so ProxyFenceInsertion still fences the shared-memory
+    write before the MMA; disable_all_nv_fence_insertion skips both passes."""
+
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        a_smem = tlx.local_alloc((BLOCK_M, BLOCK_K), tl.float16, 1)[0]
+        b_smem = tlx.local_alloc((BLOCK_K, BLOCK_N), tl.float16, 1)[0]
+        tlx.local_store(a_smem, tl.load(a_ptr + offs_m[:, None] * BLOCK_K + offs_k[None, :]))
+        tlx.local_store(b_smem, tl.load(b_ptr + offs_k[:, None] * BLOCK_N + offs_n[None, :]))
+        acc_tmem = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float32, 1, tlx.storage_kind.tmem)[0]
+        tlx.local_store(acc_tmem, tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32))
+        tlx.async_dot(a_smem, b_smem, acc_tmem, mBarriers=[], out_dtype=tl.float32)
+        c = tlx.local_load(acc_tmem).to(tl.float16)
+        tl.store(c_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], c)
+
+    M, N, K = 64, 64, 32
+    a = torch.randn((M, K), device=device, dtype=torch.float16)
+    b = torch.randn((K, N), device=device, dtype=torch.float16)
+    c = torch.zeros((M, N), device=device, dtype=torch.float16)
+    compiled = kernel[(1, )](a, b, c, BLOCK_M=M, BLOCK_N=N, BLOCK_K=K, **options)
+
+    assert compiled.asm["ttgir"].count("ttng.fence_async_shared") == ttgir_fences
+    assert compiled.asm["ptx"].count("fence.proxy.async") == ptx_fences
+
+
+def test_disable_nv_fence_insertion_is_deprecated():
+    from triton.backends.nvidia.compiler import CUDAOptions, _warn_disable_nv_fence_insertion_deprecated
+
+    _warn_disable_nv_fence_insertion_deprecated.cache_clear()
+    with pytest.warns(DeprecationWarning, match="disable_all_nv_fence_insertion"):
+        CUDAOptions(disable_nv_fence_insertion=True)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
 @pytest.mark.parametrize("kernel_fence", [True, False])
 def test_async_dot_ws_producer_fence(device, kernel_fence):
     """A producer partition that fences its shared-memory writes before the mbarrier arrive needs no compiler fence
