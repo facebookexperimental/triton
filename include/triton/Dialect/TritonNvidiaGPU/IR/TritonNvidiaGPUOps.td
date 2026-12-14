@@ -589,6 +589,7 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
 
 def TTNG_WaitBarrierOp
     : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
+                               FoldTruePredicate,
                                DeclareOpInterfaceMethods<PredicatedOpInterface>,
                                DeclareOpInterfaceMethods<
                                    MBarrierOpInterface, ["getBarrier"]>]> {
@@ -638,7 +639,7 @@ def TTNG_WaitBarrierOp
 
 def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     DeclareOpInterfaceMethods<MBarrierOpInterface, ["getBarrier", "isPerWarp"]>,
-    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
+    FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "perform the arrive operation on an mbarrier";
   let description = [{
     The `ttng.arrive_barrier` operation performs the "arrive" operation on an
@@ -1370,6 +1371,7 @@ def TTNG_TCGen5MMAScaledOp
 def TTNG_TCGen5CommitOp
     : TTNG_Op<
           "tc_gen5_commit", [AttrSizedOperandSegments,
+                             FoldTruePredicate,
                              DeclareOpInterfaceMethods<PredicatedOpInterface>,
                              DeclareOpInterfaceMethods<MBarrierOpInterface>]> {
   let summary =
@@ -1651,7 +1653,8 @@ def TTNG_TMEMShiftOp : TTNG_Op<"tmem_shift"> {
   let hasVerifier = 1;
 }
 
-def TTNG_TMEMCopyOp : TTNG_Op<"tmem_copy"> {
+def TTNG_TMEMCopyOp : TTNG_Op<"tmem_copy", [
+    FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "Initiate an asynchronous copy operation from shared memory to "
                 "tensor memory.";
 
@@ -1659,6 +1662,8 @@ def TTNG_TMEMCopyOp : TTNG_Op<"tmem_copy"> {
     2D blocks stored contiguously in SMEM are copied into TMEM as specified by the destination address.
     This op lowers to the PTX instruction tcgen05.cp. This supports writing to
     the scales TMEM layout as well as the default TMEM layout.
+    The copy is skipped when the optional predicate is false. An omitted
+    predicate is equivalent to true.
     For the default layout, each contiguous TMEM row segment must contain at
     least 128 bits, the minimum width supported by tcgen05.cp.
     Currently, the semantics are different when writing to the TMEM scale layout.
@@ -1702,11 +1707,16 @@ def TTNG_TMEMCopyOp : TTNG_Op<"tmem_copy"> {
     In the absence of such operations on memdesc, we resort to implicitly encoding the reshape/transpose semantics in tmem_copy.
 
   }];
-  let arguments = (ins Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
-      Arg<TTG_MemDescType, "", [MemWrite<TensorMemory>]>:$dst);
+  let arguments = (ins
+    Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
+    Arg<TTG_MemDescType, "", [MemWrite<TensorMemory>]>:$dst,
+    Optional<I1>:$pred
+  );
 
-  let assemblyFormat =
-      [{$src `,` $dst attr-dict `:` qualified(type(operands))}];
+  let assemblyFormat = [{
+    $src `,` $dst (`,` $pred^)? attr-dict `:`
+    qualified(type($src)) `,` qualified(type($dst))
+  }];
   let hasVerifier = 1;
 }
 

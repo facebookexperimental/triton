@@ -9,6 +9,7 @@ import re
 import pytest
 import torch
 import triton
+import triton.language as tl
 from triton._internal_testing import is_hip_cdna4
 
 # The backward reduces dK/dV over q tiles and dQ through memory across KV
@@ -92,7 +93,7 @@ def _run(lengths_kv, lengths_q, heads, num_softmax_heads, dtype, *, heads_kv=Non
                               causal=causal, shared_kv=shared_kv, space=space)
     else:
         # The backward variant is not part of the public signature.
-        gfx950._SPACE = "smoke"
+        gfx950._util._SPACE = "smoke"
         out = gfx950.tlx_gfx950_cross_attn_mha_wrapper(max_seq_len=max_kv_len, alpha=alpha, q=q, k=k, v=v,
                                                        seq_offsets=seq_offsets, attn_scale=attn_scale,
                                                        max_q_len=max_q_len, seq_offsets_q=seq_offsets_q,
@@ -150,6 +151,44 @@ def test_hstu_cross_attn_shared_kv(num_softmax_heads, causal):
 def test_hstu_cross_attn_gqa(heads_kv):
     torch.manual_seed(1001)
     _run([256, 200, 64, 17], [128, 64, 31, 5], heads=4, heads_kv=heads_kv, num_softmax_heads=2, dtype=torch.bfloat16)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("batch,heads,num_softmax_heads", [(96, 1, 1), (40, 2, 0)])
+def test_hstu_cross_attn_skip_empty_tiles(batch, heads, num_softmax_heads, monkeypatch):
+    # At least 64 (sequence, head) pairs take the XCD regroup, and q lengths from 0 to 200 rows leave most of the
+    # four 64-row tiles per sequence empty: only the nonempty ones are launched, with the padded grid's output.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    monkeypatch.setenv(gfx950.STREAM_K_ENV, "0")
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "0")
+    gen = torch.Generator().manual_seed(1061)
+    lengths_q = torch.randint(0, 201, (batch, ), generator=gen)
+    lengths_q[:2] = torch.tensor([200, 0])
+    lengths_kv = torch.randint(1, 301, (batch, ), generator=gen)
+    torch.manual_seed(1061)
+    _run(lengths_kv.tolist(), lengths_q.tolist(), heads=heads, num_softmax_heads=num_softmax_heads,
+         dtype=torch.bfloat16, shared_kv=True)
+
+    jit = gfx950._tlx_gfx950_cross_attn_fwd.smoke.fn.fn
+    original_run = jit.run
+    launches = []
+
+    def observe(*args, **kwargs):
+        launches.append((kwargs["SKIP_EMPTY_TILES"], kwargs["grid"](kwargs)))
+        return original_run(*args, **kwargs)
+
+    _observe_kernel_run(monkeypatch, jit, observe)
+    a = _inference_inputs(lengths_kv.tolist(), lengths_q.tolist(), heads=heads)
+    a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+    outs = []
+    for skip in ("0", "1"):
+        monkeypatch.setenv(gfx950.SKIP_EMPTY_ENV, skip)
+        outs.append(hstu_cross_attn(**a, shared_kv=True, space="smoke"))
+    assert torch.equal(outs[0], outs[1])
+    assert [skip for skip, _ in launches] == [False, True]
+    assert launches[1][1][0] < launches[0][1][0] == 4 * batch * heads
 
 
 @requires_gfx950
@@ -283,6 +322,248 @@ def test_hstu_cross_attn_stream_k_cuda_graphs():
         assert torch.equal(out, ref)
 
 
+def _observe_shared_kv_8w(monkeypatch):
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    calls = []
+    shared_kv_fwd = gfx950.shared_kv_fwd
+    monkeypatch.setattr(gfx950, "shared_kv_fwd", lambda *args: calls.append(args) or shared_kv_fwd(*args))
+    return calls
+
+
+def _shared_kv_8w_lengths(batch, seed):
+    # More than stream-K's 64 sequences. KV lengths give 0 to 16 full 64-row blocks with and without a partial one,
+    # so the four-step ring loop ends on every slot and the pipeline's odd block count both fits and drops a block;
+    # q lengths include empty, one-row, exactly-full and just-over 256-row tiles.
+    kv_cycle = [
+        0, 1, 63, 64, 65, 191, 192, 193, 255, 256, 257, 319, 320, 383, 384, 448, 449, 512, 575, 576, 640, 700, 704, 768,
+        1023, 1088
+    ]
+    lengths_kv = [kv_cycle[i % len(kv_cycle)] for i in range(batch)]
+    gen = torch.Generator().manual_seed(seed)
+    lengths_q = torch.randint(150, 600, (batch, ), generator=gen).tolist()
+    lengths_q[:6] = [0, 1, 256, 257, 512, 513]
+    return lengths_kv, lengths_q
+
+
+@requires_gfx950
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("num_softmax_heads", [0, 2])
+@pytest.mark.parametrize("heads_kv", [1, 2])
+def test_hstu_cross_attn_shared_kv_8w(dtype, num_softmax_heads, heads_kv, monkeypatch):
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch, which the smoke space leaves on the 4-wave kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    calls = _observe_shared_kv_8w(monkeypatch)
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(78, 1071)
+    torch.manual_seed(1071)
+    # The backward reads the forward's LSE.
+    _run(lengths_kv, lengths_q, heads=2, heads_kv=heads_kv, num_softmax_heads=num_softmax_heads, dtype=dtype,
+         shared_kv=True, check_backward=num_softmax_heads > 0 and heads_kv == 2)
+    assert calls
+
+
+@requires_gfx950
+@pytest.mark.parametrize(
+    "q_len,enabled,taken",
+    [
+        (256, "1", True),  # every 256-row tile full
+        (250, "1", True),  # 98% full, past MIN_TILE_FILL
+        (160, "1", False),  # below MIN_MEAN_Q_ROWS
+        (200, "1", False),  # in between: timed, and the smoke space times nothing
+        (256, "0", False),
+        (160, "force", True),
+    ],
+)
+def test_hstu_cross_attn_shared_kv_8w_dispatch(q_len, enabled, taken, monkeypatch):
+    # Shared-K/V forwards with more than 64 sequences take the 4-wave kernel below a mean of `MIN_MEAN_Q_ROWS` q rows
+    # per sequence and the 8-wave kernel when its 256-row tiles are at least `MIN_TILE_FILL` full; the env var
+    # turns the 8-wave kernel off or forces it.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, enabled)
+    calls = _observe_shared_kv_8w(monkeypatch)
+    batch = 80
+    for num_softmax_heads in (0, 1):
+        a = _inference_inputs([300] * batch, [q_len] * batch, heads=1)
+        a.update(v=a["k"], num_softmax_heads=num_softmax_heads)
+        calls.clear()
+        hstu_cross_attn(**a, shared_kv=True, space="smoke")
+        assert bool(calls) == taken
+
+
+@requires_gfx950
+@pytest.mark.parametrize("faster", ["8w", "4w"])
+def test_hstu_cross_attn_shared_kv_8w_timed_route(faster, monkeypatch):
+    # Between the two untimed regions the first call of an autotune key times the 8-wave kernel against the tuned
+    # 4-wave kernel, and that key keeps the faster one. The benchmarker is replaced by one that launches once and
+    # reports a fixed time per kernel.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    calls = _observe_shared_kv_8w(monkeypatch)
+    tuner = gfx950._tlx_gfx950_cross_attn_fwd.curated
+    benched = []
+
+    def bench(launch, quantiles):
+        before = len(calls)
+        launch()
+        benched.append("8w" if len(calls) > before else "4w")
+        return [1.0 if benched[-1] == faster else 2.0] * len(quantiles)
+
+    monkeypatch.setattr(tuner, "do_bench", bench)
+    monkeypatch.setattr(gfx950._SHARED_KV_ROUTES, "cache", {})
+    tuned = set(tuner.cache)
+    batch = 80
+    torch.manual_seed(1101)
+    a = _inference_inputs([300] * batch, [200] * batch, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    try:
+        with torch.inference_mode():
+            first = hstu_cross_attn(**a, shared_kv=True).clone()
+            assert benched[-2:] == ["4w", "8w"]
+            assert list(gfx950._SHARED_KV_ROUTES.cache.values()) == [faster]
+            calls.clear()
+            benched.clear()
+            again = hstu_cross_attn(**a, shared_kv=True)
+    finally:
+        # The fake timings tuned the tiled kernel to an arbitrary config; clearing also drops the launch fast path's
+        # copy of it.
+        if set(tuner.cache) - tuned:
+            tuner.cache.clear()
+    assert not benched
+    assert len(calls) == (faster == "8w")
+    assert torch.equal(first, again)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_reads_landed_keys(monkeypatch):
+    # The 8-wave kernel stages each KV block once and reads it as K^T and, a step and a half later, as V, while the
+    # next blocks land in the other ring slots. Peaked attention makes a read of a stale slot visible: K rows are
+    # random +-1 and q row r is 1.5 * K[t(r)], so out[r] is about K[t(r)] and a stale key or value moves it by about 1.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn._reference import pytorch_hstu_cross_mha
+
+    calls = _observe_shared_kv_8w(monkeypatch)
+    device = torch.device("cuda")
+    batch, dim, kv_len, q_len = 72, 128, 2048, 256
+    alpha = dim**-0.5
+    seq_offsets = torch.arange(batch + 1, device=device) * kv_len
+    seq_offsets_q = torch.arange(batch + 1, device=device) * q_len
+    attn_scale = torch.tensor(1.0 / (kv_len + q_len), device=device)
+    torch.manual_seed(1081)
+    for _ in range(3):
+        k = torch.randint(0, 2, (batch * kv_len, 1, dim), device=device).to(torch.bfloat16) * 2 - 1
+        # One target key per q row; every 64 consecutive rows cover all 64 offsets within a KV block.
+        offset = (torch.arange(q_len, device=device) + torch.randint(0, 64, (batch, 1), device=device)) % 64
+        target = torch.randint(0, kv_len // 64, (batch, q_len), device=device) * 64 + offset
+        target = target + torch.arange(batch, device=device)[:, None] * kv_len
+        q = (1.5 * k[target.reshape(-1)]).to(torch.bfloat16)
+        out = hstu_cross_attn(q, k, k, seq_offsets, kv_len, attn_scale, alpha=alpha, seq_offsets_q=seq_offsets_q,
+                              max_q_len=q_len, num_softmax_heads=1, shared_kv=True)
+        ref = pytorch_hstu_cross_mha(q_len, kv_len, alpha, q, k, k, attn_scale, seq_offsets_q, seq_offsets,
+                                     num_softmax_heads=1)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=0)
+    assert calls
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_cuda_graphs(monkeypatch):
+    # The order table is built on the GPU from the offsets, so a replay follows offsets changed in place since the
+    # capture; repeated launches are bitwise equal.
+    from triton.tlx.ops import hstu_cross_attn
+
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+
+    # These q lengths are in the timed band of the dispatch; the test is about the 8-wave kernel.
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    calls = _observe_shared_kv_8w(monkeypatch)
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1091)
+    torch.manual_seed(1091)
+    a = _inference_inputs(lengths_kv, lengths_q, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    swapped = list(lengths_q)
+    longest, shortest = swapped.index(max(swapped)), swapped.index(min(swapped))
+    swapped[longest], swapped[shortest] = swapped[shortest], swapped[longest]
+    with torch.inference_mode():
+        first = hstu_cross_attn(**a, shared_kv=True).clone()
+        for _ in range(3):
+            assert torch.equal(hstu_cross_attn(**a, shared_kv=True), first)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = hstu_cross_attn(**a, shared_kv=True)
+        a["seq_offsets_q"].copy_(_offsets(torch.tensor(swapped, device="cuda")))
+        graph.replay()
+        torch.cuda.synchronize()
+        eager = hstu_cross_attn(**dict(a, seq_offsets_q=a["seq_offsets_q"].clone()), shared_kv=True)
+    assert calls
+    assert torch.equal(out, eager)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_schedule_per_stream():
+    # The order table is built asynchronously on the stream that first needs it, so another stream with the same
+    # offsets builds its own instead of reading one that may not have landed.
+    from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv
+
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1093)
+    seq_offsets = _offsets(torch.tensor(lengths_kv, device="cuda"))
+    seq_offsets_q = _offsets(torch.tensor(lengths_q, device="cuda"))
+    args = (seq_offsets_q, seq_offsets, 1, sum(lengths_q), max(lengths_q))
+    table, _ = _forward_shared_kv._schedule(*args)
+    assert _forward_shared_kv._schedule(*args)[0] is table
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        side_table, _ = _forward_shared_kv._schedule(*args)
+        assert _forward_shared_kv._schedule(*args)[0] is side_table
+    assert side_table is not table
+    torch.cuda.synchronize()
+    assert torch.equal(side_table, table)
+
+
+@triton.jit
+def _copy_kernel(src, dst, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    tl.store(dst + offs, tl.load(src + offs, mask=offs < n), mask=offs < n)
+
+
+@requires_gfx950
+def test_hstu_cross_attn_shared_kv_8w_schedule_cache_off(monkeypatch):
+    # A kernel that rewrites the offsets in place leaves their version counter alone; with the cache off the order
+    # table follows the new offsets anyway.
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import _forward_shared_kv, gfx950
+
+    monkeypatch.setenv(gfx950.SHARED_KV_8W_ENV, "force")
+    monkeypatch.setenv(_forward_shared_kv.SCHEDULE_CACHE_ENV, "0")
+    monkeypatch.setattr(_forward_shared_kv, "_SCHEDULES", {})
+    lengths_kv, lengths_q = _shared_kv_8w_lengths(96, 1097)
+    torch.manual_seed(1097)
+    a = _inference_inputs(lengths_kv, lengths_q, heads=1)
+    a.update(v=a["k"], num_softmax_heads=1)
+    # Same total and longest q length, so only the order table changes.
+    swapped = list(lengths_q)
+    longest, shortest = swapped.index(max(swapped)), swapped.index(min(swapped))
+    swapped[longest], swapped[shortest] = swapped[shortest], swapped[longest]
+    new_offsets = _offsets(torch.tensor(swapped, device="cuda"))
+    sizes = (1, sum(lengths_q), max(lengths_q))
+    old_table, _ = _forward_shared_kv._build_schedule(a["seq_offsets_q"], a["seq_offsets"], *sizes)
+    new_table, _ = _forward_shared_kv._build_schedule(new_offsets, a["seq_offsets"], *sizes)
+    assert not torch.equal(old_table, new_table)
+    with torch.no_grad():
+        hstu_cross_attn(**a, shared_kv=True)
+        version = a["seq_offsets_q"]._version
+        n = new_offsets.numel()
+        _copy_kernel[(1, )](new_offsets, a["seq_offsets_q"], n, BLOCK=triton.next_power_of_2(n))
+        assert a["seq_offsets_q"]._version == version
+        out = hstu_cross_attn(**a, shared_kv=True)
+        ref = hstu_cross_attn(**dict(a, seq_offsets_q=new_offsets), shared_kv=True)
+    assert torch.equal(out, ref)
+
+
 @requires_gfx950
 def test_hstu_cross_attn_bwd_split_softmax():
     torch.manual_seed(1001)
@@ -323,22 +604,23 @@ def test_hstu_cross_attn_curated_space_narrows_the_grid_per_head_dim():
     kernel = xa._tlx_gfx950_cross_attn_fwd
     assert len(kernel.curated.configs) == len(kernel.full.configs) == len(grid)
     # The backward space is small already, so its curated space is the full one.
-    assert xa._tlx_gfx950_cross_attn_bwd.curated is xa._tlx_gfx950_cross_attn_bwd.full
+    bwd = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")._tlx_gfx950_cross_attn_bwd
+    assert bwd.curated is bwd.full
 
 
 def test_hstu_cross_attn_space_selects_its_autotuner(monkeypatch):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     kernel = xa._tlx_gfx950_cross_attn_fwd
     for space, autotuner in (("curated", kernel.curated), ("full", kernel.full), ("smoke", kernel.smoke)):
-        monkeypatch.setattr(xa, "_SPACE", space)
+        monkeypatch.setattr(xa._util, "_SPACE", space)
         assert kernel.select() is autotuner
 
 
 def test_hstu_cross_attn_defaults_to_the_curated_space(monkeypatch):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     seen = []
-    monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_mha", lambda **kwargs: seen.append(xa._SPACE))
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_mha", lambda **kwargs: seen.append(xa._util._SPACE))
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0)
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0, space="full")
     assert seen == ["curated", "full"]
@@ -404,7 +686,7 @@ def test_hstu_cross_attn_lazy_softmax_rescale(nonkdim, alpha_sign, monkeypatch):
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_backward_tails(monkeypatch, variant, q_lengths, kv_lengths):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(0)
     device = "cuda"
     q_offsets = torch.tensor([0] + q_lengths, device=device, dtype=torch.int64).cumsum(0)
@@ -456,7 +738,7 @@ def test_hstu_cross_attn_gfx950_backward_tails(monkeypatch, variant, q_lengths, 
 @pytest.mark.parametrize("cap", [1, 128])
 def test_hstu_cross_attn_gfx950_backward_empty_kv(monkeypatch, variant, q_lengths, cap):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q = torch.randn(sum(q_lengths), 1, 128, device="cuda", dtype=torch.bfloat16)
     k = torch.empty(0, 1, 128, device="cuda", dtype=torch.bfloat16)
     stats = torch.full((sum(q_lengths), 1), float("nan"), device="cuda", dtype=torch.float32)
@@ -510,8 +792,9 @@ def test_hstu_cross_attn_gfx950_pipeline_rejects_truncation(monkeypatch, q_lengt
             return forbid_launch
 
     monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_fwd", forbid_launch)
-    monkeypatch.setattr(xa, "_attn_bwd_preprocess", ForbidLaunch())
-    monkeypatch.setattr(xa, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
+    xb = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    monkeypatch.setattr(xb, "_attn_bwd_preprocess", ForbidLaunch())
+    monkeypatch.setattr(xb, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
     kwargs = dict(max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=k, seq_offsets=offsets,
                   attn_scale=torch.tensor(1.0 / 128, device="cuda"), max_q_len=256, seq_offsets_q=q_offsets,
                   num_softmax_heads=1, num_targets=targets, causal=False, shared_kv=True, enable_tma=False,
@@ -555,8 +838,9 @@ def test_hstu_cross_attn_gfx950_backward_rejects_removed_variants(monkeypatch, q
             return forbid_launch
 
     monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_fwd", forbid_launch)
-    monkeypatch.setattr(xa, "_attn_bwd_preprocess", ForbidLaunch())
-    monkeypatch.setattr(xa, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
+    xb = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    monkeypatch.setattr(xb, "_attn_bwd_preprocess", ForbidLaunch())
+    monkeypatch.setattr(xb, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
     kwargs = dict(max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=k, seq_offsets=kv_offsets,
                   attn_scale=torch.tensor(1.0 / 128,
                                           device="cuda"), max_q_len=256, seq_offsets_q=q_offsets, num_softmax_heads=1,
@@ -575,7 +859,7 @@ def test_hstu_cross_attn_gfx950_backward_rejects_removed_variants(monkeypatch, q
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_backward_query_dispatch(monkeypatch, variant):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(17)
     q_lengths = [255, 256, 257, 256, 33, 0]
     kv_lengths = [127, 128, 129, 255, 256, 257]
@@ -666,7 +950,7 @@ def _assert_cross_attention_fp32_close(actual, expected):
 def test_hstu_cross_attn_gfx950_saved_tensor_layouts(monkeypatch, route, batch, heads, shared_kv, cap, offset_dtype):
     """Accept equivalent saved tensors with padded row and offset strides."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(301)
     q_lengths = [0, 31, 33, 16] + [0] * (batch - 4)
     kv_lengths = [17, 0, 65, 128] + [0] * (batch - 4)
@@ -895,7 +1179,7 @@ def test_hstu_cross_attn_gfx950_int32_offsets_widen_output_rows():
         stride_mm=heads, num_targets=None, MAX_Q_LEN=rows, AUTOTUNE_Z=4096, AUTOTUNE_MAX_Q_LEN=rows,
         AUTOTUNE_MAX_SEQ_LEN=rows, H=heads, G=1, HEAD_DIM=128, BLOCK_D_V=128, num_softmax_heads=heads,
         TRUNCATE_METHOD="none", HAS_CAUSAL=False, HAS_NUM_TARGETS=False, SHARED_KV=False, LAZY_RESCALE=False,
-        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, grid=(1, ),
+        RESCALE_THRESHOLD=xa.LAZY_RESCALE_THRESHOLD.value, MAY_SKIP_EMPTY_TILES=False, grid=(1, ),
         **xa._fwd_smoke_configs()[0].all_kwargs())
     ir = compiled.asm["ttir"]
     # The output and M stores scale the sequence start by their row strides.
@@ -929,7 +1213,7 @@ def test_hstu_cross_attn_gfx950_int32_offsets_widen_output_rows():
 def test_hstu_cross_attn_gfx950_fast_backward_reuse(monkeypatch, variant, heads, shared_kv, q_lengths, kv_lengths,
                                                     coarse):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.tensor([0] + kv_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     generic_control = heads == 2 and not shared_kv and len(q_lengths) == 5 and max(kv_lengths) == 2048
@@ -1010,7 +1294,7 @@ def test_hstu_cross_attn_gfx950_fast_backward_reuse(monkeypatch, variant, heads,
 def test_hstu_cross_attn_gfx950_fallback_noncontiguous_dout_reuse(monkeypatch, variant):
     """Normalize changed gradient strides before fallback preprocessing."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     batch, cap = 65, 128
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:batch]
     kv_lengths = ([1, 31, 32, 33, 63, 64, 127, 128] * 9)[:batch]
@@ -1062,7 +1346,7 @@ def test_hstu_cross_attn_gfx950_coarse_boundary_preservation(monkeypatch, varian
     Require baseline agreement and no increase in that FP32 error.
     """
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [0, 31, 256, 255, 1]
     kv_lengths = [1, 0, 129, cap, 257]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1121,7 +1405,7 @@ def test_hstu_cross_attn_gfx950_coarse_boundary_preservation(monkeypatch, varian
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_retained_backward_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [0, 31, 256, 255, 1] + [0] * 2043
     kv_lengths = [min(257, cap), 0, 1, cap, 129] + [0] * 2043
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1184,7 +1468,7 @@ def test_hstu_cross_attn_gfx950_retained_backward_reuse(monkeypatch, variant, ca
 ])
 def test_hstu_cross_attn_gfx950_retained_backward_dispatch(monkeypatch, changes, expected):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     options = dict(batch=2048, cap=512, max_q=256, heads=1, shared=True, softmax_heads=1, dtype=torch.bfloat16,
                    offset_dtype=torch.int64, causal=False, variant=None)
     options.update(changes)
@@ -1217,7 +1501,7 @@ def test_hstu_cross_attn_gfx950_retained_backward_dispatch(monkeypatch, changes,
 ])
 def test_hstu_cross_attn_gfx950_compact_single_key_gradient(monkeypatch, heads, shared_kv, cap):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     small = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn._backward_small")
     q_lengths = [0, 31, 255, 256]
     kv_lengths = [1, 0, 1, 0]
@@ -1271,7 +1555,7 @@ def test_hstu_cross_attn_gfx950_compact_kv_partition_reuse(monkeypatch, variant)
     q_lengths = [31, 256, 255, 1]
     kv_lengths = [1023, 1024, 1025, 2047]
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.tensor([0] + kv_lengths, device="cuda", dtype=torch.int64).cumsum(0)
 
@@ -1311,7 +1595,7 @@ def test_hstu_cross_attn_gfx950_compact_kv_partition_reuse(monkeypatch, variant)
 def test_hstu_cross_attn_gfx950_fallback_single_key_gradient(monkeypatch, variant, cap, alpha):
     """A one-key softmax has zero score derivatives for every query."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:65]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(66, device="cuda", dtype=torch.int64)
@@ -1347,7 +1631,7 @@ def test_hstu_cross_attn_gfx950_fallback_single_key_gradient(monkeypatch, varian
 def test_hstu_cross_attn_gfx950_coarse_single_key_gradient(monkeypatch, cap, alpha):
     """A one-key softmax has zero score derivatives for every query."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:64]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(65, device="cuda", dtype=torch.int64)
@@ -1389,7 +1673,7 @@ def test_hstu_cross_attn_gfx950_coarse_single_key_gradient(monkeypatch, cap, alp
 def test_hstu_cross_attn_gfx950_small_single_key_gradient(monkeypatch, batch, cap, heads, shared_kv, alpha):
     """One-key owners produce zero score gradients and preserve value gradients."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * ((batch + 7) // 8))[:batch]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(batch + 1, device="cuda", dtype=torch.int64)
@@ -1433,7 +1717,7 @@ def test_hstu_cross_attn_gfx950_small_single_key_gradient(monkeypatch, batch, ca
 def test_hstu_cross_attn_gfx950_retained_single_key_reuse(monkeypatch, variant, cap, alpha):
     """Keep one-key score gradients zero and reduce shared dKV in FP32."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     retained = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn._backward_retained")
     q_lengths = [0, 1, 31, 32, 33, 127, 255, 256] * 32
     kv_lengths = [1, 0, 1, 1, 1, 1, 0, 1] * 32
@@ -1493,7 +1777,7 @@ def test_hstu_cross_attn_gfx950_retained_single_key_finite_extremes(monkeypatch,
 
     # Check public cap256 dispatch with the same poisoned statistics.
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q.requires_grad_(True)
     k.requires_grad_(True)
     q_offsets = torch.cat((q_offsets, q_offsets[-1:].expand(252)))
@@ -1543,7 +1827,7 @@ def test_hstu_cross_attn_gfx950_coarse_single_key_finite_extreme(cap, value, alp
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [256] * 256
     kv_lengths = [min(257, cap), 0, 1, cap, 129] + [0] * 251
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1601,7 +1885,7 @@ def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant,
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1659,7 +1943,7 @@ def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant,
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 384
     q_lengths = [0, 1, 31, 33, 65] + [256] * 60 if ragged_q else [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60
@@ -1719,7 +2003,7 @@ def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, a
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 1024
     q_lengths = [0, 1, 31, 33, 65, 127, 129, 255, 256] + [256] * 55
     kv_lengths = [1024, 0, 1, 1023, 513, 512, 257, 128, 65] + [0] * 55
@@ -1770,7 +2054,7 @@ def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, al
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_packed_kv384_reuse(monkeypatch, ragged_q, ragged_k, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 384
     q_lengths = [0, 1, 31, 33, 65] + [256] * 60 if ragged_q else [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60 if ragged_k else [cap] * 65
@@ -1852,7 +2136,7 @@ def test_hstu_cross_attn_gfx950_backward_op_schema(monkeypatch, shared_kv, q_len
     """Keep eager, fake, and functionalized backward outputs consistent."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(313)
     inputs = _backward_op_inputs(shared_kv, q_length)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
@@ -1873,7 +2157,7 @@ def test_hstu_cross_attn_gfx950_backward_op_rejects_double_backward(monkeypatch)
     """Reject differentiation through the backward operator."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=True, q_length=3)
     inputs["q"].requires_grad_(True)
     dq, _, _ = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default(**inputs)
@@ -1914,7 +2198,7 @@ def test_hstu_cross_attn_gfx950_backward_op_negative_view(monkeypatch, shared_kv
     """Resolve negative views before kernels read physical tensor storage."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -1930,7 +2214,7 @@ def test_hstu_cross_attn_gfx950_backward_op_forward_ad_boundary(monkeypatch):
     """Keep forward AD dual tensors inside the standard operator boundary."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=True, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -1959,7 +2243,7 @@ def test_hstu_cross_attn_gfx950_backward_op_dispatch_mode(monkeypatch):
     from torch.utils._python_dispatch import TorchDispatchMode
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=False, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -1994,7 +2278,7 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
 
     from triton.tlx import ops
     from triton.tlx.ops import _catalog, hstu_cross_attn
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950_bwd
 
     torch.manual_seed(307)
     q_lengths = [31, 33, 0, 64] + [0] * (batch - 4)
@@ -2019,7 +2303,7 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
     reference = _cross_attention_fp32_reference(q_ref, k_ref, v_ref, reference_q_lengths, reference_kv_lengths)
     pipeline_calls = []
     if route == "pipeline":
-        kernel = gfx950._tlx_gfx950_cross_attn_v3_ttgir_bwd
+        kernel = gfx950_bwd._tlx_gfx950_cross_attn_v3_ttgir_bwd
         run = kernel.run
 
         def observe(*args, **kwargs):
@@ -2073,9 +2357,9 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
 def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
     """Keep folded GQA on the generic backward route."""
     from triton.tlx.ops import hstu_cross_attn
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950, gfx950_bwd
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(311)
     batch = 2048
     q_lengths = [31, 33, 0, 128] + [0] * (batch - 4)
@@ -2089,7 +2373,7 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
     # Repeat the shared KV head for the independent two-head reference.
     expanded_k = k_ref.expand(-1, 2, -1)
     reference = _cross_attention_fp32_reference(q_ref, expanded_k, expanded_k, q_lengths[:4], kv_lengths[:4])
-    generic = gfx950._tlx_gfx950_cross_attn_bwd
+    generic = gfx950_bwd._tlx_gfx950_cross_attn_bwd
     calls = []
 
     class ObserveGenericBackward:
@@ -2103,7 +2387,7 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
 
             return observe
 
-    monkeypatch.setattr(gfx950, "_tlx_gfx950_cross_attn_bwd", ObserveGenericBackward())
+    monkeypatch.setattr(gfx950_bwd, "_tlx_gfx950_cross_attn_bwd", ObserveGenericBackward())
     out = hstu_cross_attn(q, k, k, kv_offsets, cap, torch.tensor(1.0 / cap, device="cuda"), alpha=1.0 / 128,
                           seq_offsets_q=q_offsets, max_q_len=128, num_softmax_heads=2,
                           num_targets=torch.tensor(q_lengths, device="cuda",
@@ -2125,9 +2409,9 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_int32_explicit_fast_route(monkeypatch, route, batch, shared_kv):
     """Keep int32 offsets on the requested fast route inside the custom op."""
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950, gfx950_bwd
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(309)
     q_lengths = [31, 33, 0, 64, 16][:batch]
     kv_lengths = [65, 0, 1, 128, 65][:batch]
@@ -2144,13 +2428,13 @@ def test_hstu_cross_attn_gfx950_int32_explicit_fast_route(monkeypatch, route, ba
     reference = _cross_attention_fp32_reference(q_ref, k_ref, v_ref, q_lengths, kv_lengths)
     calls = []
     helper_name = route + "_softmax_backward"
-    helper = getattr(gfx950, helper_name)
+    helper = getattr(gfx950_bwd, helper_name)
 
     def observe(*args, **kwargs):
         calls.append(True)
         return helper(*args, **kwargs)
 
-    monkeypatch.setattr(gfx950, helper_name, observe)
+    monkeypatch.setattr(gfx950_bwd, helper_name, observe)
     out = gfx950.tlx_gfx950_cross_attn_mha_wrapper(
         max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=v, seq_offsets=kv_offsets,
         attn_scale=torch.tensor(1.0 / 128, device="cuda"), max_q_len=256, seq_offsets_q=q_offsets, num_softmax_heads=2,

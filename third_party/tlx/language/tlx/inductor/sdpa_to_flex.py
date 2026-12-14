@@ -1,9 +1,9 @@
 """Route eligible SDPA flash-attention calls to Inductor's flex-attention lowering.
 
-With ``tlx_config.sdpa_to_flex`` on, the flash and cuDNN SDPA ops and their
-backwards lower through the flex-attention fwd/bwd lowerings (identity score_mod,
-no block mask), so flex templates -- stock today, TLX later -- can serve SDPA
-callers. Ineligible calls keep the original fallback.
+With ``tlx_config.sdpa_to_flex`` on and ``tlx_mode`` allow or force, the flash and
+cuDNN SDPA ops and their backwards lower through the flex-attention fwd/bwd lowerings
+(identity score_mod, no block mask), so flex templates -- stock today, TLX later -- can
+serve SDPA callers. Ineligible calls keep the original fallback.
 
 Routed calls autotune their flex template even with max_autotune off, since flex's
 default tiles are slower than FA2 at these shapes; the rest of the graph keeps its
@@ -39,9 +39,9 @@ _FLASH_BWD = aten._scaled_dot_product_flash_attention_backward.default
 _CUDNN_FWD = aten._scaled_dot_product_cudnn_attention.default
 _CUDNN_BWD = aten._scaled_dot_product_cudnn_attention_backward.default
 _LARGE_SPARSE_BLOCK_SIZE = 1 << 30
-# Shapes where flex beats FA2 on H100 (short queries, D=80/96); others stay on FA2.
-HEAD_DIMS = (80, 96)
-MAX_Q_LEN = 32
+# Per capability: (head dims, max query length) where the routed fwd + bwd beats FA2 in
+# training. The fwd alone can be neutral; the win is in the bwd, which reads flex's logsumexp.
+ELIGIBLE = {(9, 0): ((80, 96, 128), 64)}
 
 _ORIGINAL: dict = {}
 
@@ -77,12 +77,14 @@ def eligible(query, key, value, dropout_p, is_causal) -> bool:
     if dropout_p != 0.0 or is_causal:
         return False
     device = query.get_device()
-    if device is None or device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
+    if device is None or device.type != "cuda":
         return False
-    if query.get_dtype() not in (torch.bfloat16, torch.float16):
+    rule = ELIGIBLE.get(torch.cuda.get_device_capability(device))
+    if rule is None or query.get_dtype() not in (torch.bfloat16, torch.float16):
         return False
+    head_dims, max_q_len = rule
     q_len = _static_int(query.get_size()[-2])
-    return _static_int(query.get_size()[-1]) in HEAD_DIMS and q_len is not None and q_len <= MAX_Q_LEN
+    return _static_int(query.get_size()[-1]) in head_dims and q_len is not None and q_len <= max_q_len
 
 
 def _graph_module(placeholders, make_output):

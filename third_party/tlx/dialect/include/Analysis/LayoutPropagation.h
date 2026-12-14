@@ -25,6 +25,13 @@ inline bool isSupportedDotConstraintEncoding(Attribute encoding) {
   return isa<::mlir::triton::gpu::DotOperandEncodingAttr>(encoding);
 }
 
+/// The layout that backward memdesc propagation requires of the source of the
+/// view `viewOp` (memdesc_index, subslice, reinterpret, trans, reshape) when
+/// the view itself must have `resultLayout`. Transpose and reshape remap the
+/// layout; every other view passes it through unchanged.
+FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
+                                         Attribute resultLayout);
+
 //===----------------------------------------------------------------------===//
 // LayoutEncoding
 //===----------------------------------------------------------------------===//

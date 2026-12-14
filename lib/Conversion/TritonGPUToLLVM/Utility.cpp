@@ -287,7 +287,9 @@ Value emitRedundantThreadPredicate(
   auto kBlock = str_attr("block");
 
   Value zero = b.i32_val(0);
-  auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+  Value laneId = zero, warpId = zero;
+  if (freeVarMasks.lookup(kLane) || freeVarMasks.lookup(kWarp))
+    std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
   Value blockId = freeVarMasks.lookup(kBlock) == 0
                       ? zero
                       : targetInfo.getClusterCTAId(rewriter, loc);
@@ -328,7 +330,7 @@ Value emitCanonicalLayoutOwnerPredicate(
 
 void forEachMixedRadixSharedRun(
     Location loc, RewriterBase &rewriter, const LinearLayout &regLayout,
-    const LinearLayout &toOffset, int32_t run,
+    const LinearLayout &toOffset, int32_t run, ArrayRef<Value> origin,
     function_ref<void(int32_t, Value, ArrayRef<std::pair<StringAttr, Value>>)>
         access) {
   MLIRContext *ctx = rewriter.getContext();
@@ -342,10 +344,12 @@ void forEachMixedRadixSharedRun(
                               : dim == str_attr("lane") ? laneId
                               : dim == str_attr("warp") ? warpId
                                                         : b.i32_val(0)});
-    Value offset = applyLinearLayout(
-                       loc, rewriter, toOffset,
-                       applyLinearLayout(loc, rewriter, regLayout, indices))[0]
-                       .second;
+    auto coords = applyLinearLayout(loc, rewriter, regLayout, indices);
+    assert((origin.empty() || origin.size() == coords.size()) &&
+           "origin must have one offset per coordinate");
+    for (auto [i, start] : llvm::enumerate(origin))
+      coords[i].second = b.add(coords[i].second, start);
+    Value offset = applyLinearLayout(loc, rewriter, toOffset, coords)[0].second;
     access(reg, offset, indices);
   }
 }
@@ -561,6 +565,32 @@ splitOddOuterDigits(const LinearLayout &layout, StringAttr inDim,
     outDims.push_back({dim, LinearLayout::twoPartOf(size)});
   slabs.assign(offsets.begin(), offsets.end());
   return LinearLayout(std::move(bases), outDims, /*requireSurjective=*/false);
+}
+
+Value emitMemoryThreadPredicate(
+    Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
+    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo) {
+  if (op->getParentOfType<ThreadScopeOp>()) {
+    auto block = StringAttr::get(op->getContext(), "block");
+    auto domain = ThreadDomainAttr::get(op->getContext(), 0, 0,
+                                        freeVarMasks.lookup(block) &
+                                            (lookupNumCTAs(op) - 1));
+    return emitThreadPredicate(domain, rewriter, op->getLoc(), targetInfo);
+  }
+  return emitRedundantThreadPredicate(freeVarMasks, rewriter, op->getLoc(),
+                                      targetInfo);
+}
+
+Value emitThreadPredicate(ThreadDomainAttr domain,
+                          ConversionPatternRewriter &rewriter, Location loc,
+                          const TargetInfoBase &targetInfo) {
+  auto *ctx = domain.getContext();
+  llvm::MapVector<StringAttr, int32_t> masks;
+  masks[StringAttr::get(ctx, "lane")] = domain.getLane();
+  masks[StringAttr::get(ctx, "warp")] = domain.getWarp();
+  masks[StringAttr::get(ctx, "block")] = domain.getBlock();
+  Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo);
+  return pred ? pred : TritonLLVMOpBuilder(loc, rewriter).true_val();
 }
 
 } // namespace triton::gpu
@@ -781,7 +811,10 @@ applyLinearLayout(Location loc, RewriterBase &rewriter,
   return outIndices;
 }
 
-std::optional<int> getWarpGroupStartWarpId(Block *block) {
+// The `ttg.warp_specialize` op whose partition contains `block`, and the
+// partition's index.
+static std::optional<std::pair<triton::gpu::WarpSpecializeOp, unsigned>>
+getEnclosingPartition(Block *block) {
   using namespace triton::gpu;
 
   // Look for an enclosing `ttg.warp_specialize` op.
@@ -792,13 +825,45 @@ std::optional<int> getWarpGroupStartWarpId(Block *block) {
     return {};
 
   auto partitions = cast<WarpSpecializePartitionsOp>(block->getParentOp());
-  unsigned idx = block->getParent()->getRegionNumber();
-  WarpSpecializeOp ws = partitions.getParentOp();
+  return std::make_pair(partitions.getParentOp(),
+                        block->getParent()->getRegionNumber());
+}
+
+std::optional<int> getWarpGroupStartWarpId(Block *block) {
+  auto partition = getEnclosingPartition(block);
+  if (!partition)
+    return {};
+  auto [ws, idx] = *partition;
   std::optional<ArrayRef<int32_t>> startIds = ws.getWarpGroupStartIds();
   if (!startIds)
     return {};
   int32_t warpStartId = (*startIds)[idx];
   return warpStartId;
+}
+
+int getWarpGroupNumReplicas(Block *block) {
+  auto partition = getEnclosingPartition(block);
+  if (!partition)
+    return 1;
+  auto [ws, idx] = *partition;
+  return ws.getPartitionReplicaCount(idx);
+}
+
+Value getReplicaId(OpBuilder &rewriter, Location loc) {
+  TritonLLVMOpBuilder b(loc, rewriter);
+  auto partition = getEnclosingPartition(rewriter.getInsertionBlock());
+  if (!partition)
+    return b.i32_val(0);
+  auto [ws, idx] = *partition;
+  std::optional<ArrayRef<int32_t>> startIds = ws.getWarpGroupStartIds();
+  if (ws.getPartitionReplicaCount(idx) == 1 || !startIds)
+    return b.i32_val(0);
+  int threadsPerWarp = triton::gpu::lookupThreadsPerWarp(rewriter);
+  Value tid =
+      ::mlir::gpu::ThreadIdOp::create(rewriter, loc, ::mlir::gpu::Dimension::x);
+  tid = arith::IndexCastOp::create(rewriter, loc, i32_ty, tid);
+  return b.udiv(b.sub(tid, b.i32_val((*startIds)[idx] * threadsPerWarp)),
+                b.i32_val(ws.getPartitionNumWarps()[idx] * threadsPerWarp));
 }
 
 std::optional<int> getWarpGroupStartThreadId(Block *block) {
@@ -832,8 +897,11 @@ Value getThreadId(OpBuilder &rewriter, Location loc) {
   auto func = lookupPt->getParentOfType<FunctionOpInterface>();
   bool hasWarpIdOffset =
       func && func->hasAttr(triton::gpu::AttrWarpIdOffsetName);
+  // The replicas of a partition run the same code: fold the thread ID into its
+  // replica's [0, numWarps * threadsPerWarp), like such a helper.
+  bool replicated = getWarpGroupNumReplicas(rewriter.getInsertionBlock()) > 1;
   if (auto mod = lookupPt->getParentOfType<ModuleOp>();
-      mod && !hasWarpIdOffset) {
+      mod && !hasWarpIdOffset && !replicated) {
     if (auto totalNumWarps =
             mod->getAttrOfType<IntegerAttr>("ttg.total-num-warps")) {
       upperBound = totalNumWarps.getInt() * threadsPerWarp;
@@ -1904,9 +1972,19 @@ emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
   return results;
 }
 
+static bool atomicResultHasOrderingBarrier(Operation *op) {
+  if (triton::gpu::lookupNumCTAs(op) != 1)
+    return triton::atomicResultHasCTABroadcast(op);
+  return op->getNumResults() != 0 &&
+         !triton::getAtomicResultShuffleMask(op->getResult(0));
+}
+
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  bool emitBarrierAfter, RewriterBase &rewriter,
+                                  RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo) {
+  // The region's entry/exit barriers already provide this ordering.
+  if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
+    return;
   auto emitBarrier = [&] {
     if (triton::gpu::lookupNumCTAs(op) == 1)
       targetInfo.barrier(op->getLoc(), rewriter, triton::gpu::AddrSpace::Local);
@@ -1914,38 +1992,45 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
       targetInfo.clusterBarrier(op->getLoc(), rewriter, op);
   };
 
-  if (memOrdering == MemSemantic::RELEASE ||
-      memOrdering == MemSemantic::ACQUIRE_RELEASE) {
-    OpBuilder::InsertionGuard guard(rewriter);
+  auto stages = triton::getAtomicBarrierStages(
+      memOrdering, atomicResultHasOrderingBarrier(op));
+  OpBuilder::InsertionGuard guard(rewriter);
+  if (stages.beforeMemoryEffects) {
     rewriter.setInsertionPoint(op);
     emitBarrier();
   }
-  if (emitBarrierAfter && (memOrdering == MemSemantic::ACQUIRE ||
-                           memOrdering == MemSemantic::ACQUIRE_RELEASE)) {
-    OpBuilder::InsertionGuard guard(rewriter);
+  if (stages.afterMemoryEffects) {
     rewriter.setInsertionPointAfter(op);
     emitBarrier();
   }
 }
 
-bool atomicResultHasOrderingBarrier(Operation *op) {
-  if (triton::getAtomicResultShuffleMask(op->getResult(0)))
-    return false;
-  return triton::gpu::lookupNumCTAs(op) == 1 ||
-         triton::atomicResultHasCTABroadcast(op);
+void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
+                              uint32_t laneMask,
+                              ConversionPatternRewriter &rewriter,
+                              const TargetInfoBase &targetInfo) {
+  if (!laneMask)
+    return;
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value sourceLane = b.i32_val(0);
+  if (laneMask != triton::gpu::lookupThreadsPerWarp(rewriter) - 1)
+    sourceLane = b.and_(getLaneId(rewriter, loc), b.i32_val(~laneMask));
+  for (Value &value : values)
+    value = targetInfo.shuffleIdx(rewriter, loc, value, sourceLane);
 }
 
-Value broadcastScalarAtomicResult(Operation *op, Type valueElemTy,
-                                  Value resultVal,
-                                  ConversionPatternRewriter &rewriter,
-                                  TritonLLVMOpBuilder &b, Value threadPred,
-                                  const TargetInfoBase &targetInfo) {
+Value broadcastScalarResult(Operation *op, Value resultVal,
+                            ConversionPatternRewriter &rewriter,
+                            Value threadPred,
+                            const TargetInfoBase &targetInfo) {
   assert(op->hasAttr("allocation.offset"));
 
   auto loc = op->getLoc();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Type valueElemTy = resultVal.getType();
   Value smemBase = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
   targetInfo.storeShared(rewriter, loc, smemBase, resultVal, threadPred);
-  if (triton::gpu::lookupNumCTAs(op) == 1) {
+  if (!triton::hasCrossCTAScratch(op)) {
     targetInfo.barrier(loc, rewriter, triton::gpu::AddrSpace::Local);
     return targetInfo.loadShared(rewriter, loc, smemBase, valueElemTy,
                                  b.true_val());
@@ -2093,7 +2178,8 @@ LLVM::CallOp createLLVMCallOp(OpBuilder &builder, Location loc,
 LLVM::CallIntrinsicOp
 createLLVMIntrinsicCallOp(OpBuilder &builder, Location loc, StringRef intrinsic,
                           TypeRange types, ValueRange args) {
-  auto op = LLVM::CallIntrinsicOp::create(builder, loc, types, args);
+  auto op = LLVM::CallIntrinsicOp::create(builder, loc, types, args,
+                                          LLVM::CallIntrinsicOp::Properties{});
   op.getProperties().setIntrin(builder.getStringAttr(intrinsic));
   op.getProperties().setOpBundleSizes(builder.getDenseI32ArrayAttr({}));
   op.getProperties().setOperandSegmentSizes({static_cast<int>(args.size()), 0});
@@ -2392,6 +2478,21 @@ Value getProfileScratchPtr(Location loc, RewriterBase &rewriter,
                            /*addOffsetIfNoAllocSizeAttr=*/true, currentCTA);
 }
 
+// The offset `offset` of the buffer of `op`, plus that of the executing
+// replica's copy if `op` is in a replicated partition. The replica only feeds
+// the address here, so it gets no warp-uniform hint: a shuffle per buffer
+// access costs more than it saves.
+static Value getBufferOffset(Location loc, RewriterBase &rewriter,
+                             Operation *op, int64_t offset) {
+  TritonLLVMOpBuilder b(loc, rewriter);
+  auto stride =
+      op->getAttrOfType<IntegerAttr>(triton::gpu::AttrReplicaStrideName);
+  if (!stride)
+    return b.i32_val(offset);
+  return b.add(b.i32_val(offset),
+               b.mul(getReplicaId(rewriter, loc), b.i32_val(stride.getInt())));
+}
+
 Value getSharedMemoryBase(Location loc, RewriterBase &rewriter,
                           const TargetInfoBase &target, Operation *op) {
   auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(),
@@ -2408,7 +2509,7 @@ Value getSharedMemoryBase(Location loc, RewriterBase &rewriter,
   size_t offset = cast<IntegerAttr>(offsetAttr).getValue().getZExtValue();
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value offVal = b.i32_val(offset);
+  Value offVal = getBufferOffset(loc, rewriter, op, offset);
   Value base =
       b.gep(ptrTy, i8_ty, LLVM::getStackPointer(rewriter, func), offVal);
   return base;
@@ -2447,7 +2548,7 @@ SmallVector<Value> getSharedMemoryBases(Location loc, RewriterBase &rewriter,
   Value stackPtr = LLVM::getStackPointer(rewriter, func);
 
   for (int64_t offset : offsets) {
-    Value offVal = b.i32_val(offset);
+    Value offVal = getBufferOffset(loc, rewriter, op, offset);
     Value base = b.gep(ptrTy, i8_ty, stackPtr, offVal);
     bases.push_back(base);
   }
@@ -2834,22 +2935,25 @@ std::tuple<Block *, Block *, Block *> createIfBlock(RewriterBase &b,
   return {prevBlock, ifBlock, thenBlock};
 }
 
-SmallVector<Value>
-broadcastTensorResult(Operation *op, RankedTensorType tensorTy,
-                      ConversionPatternRewriter &rewriter,
-                      ArrayRef<Value> uniqueResultVals, Type valueElemTy,
-                      TritonLLVMOpBuilder &b, Value threadPred,
-                      const TargetInfoBase &targetInfo) {
+SmallVector<Value> broadcastTensorResult(Operation *op,
+                                         ConversionPatternRewriter &rewriter,
+                                         ArrayRef<Value> uniqueResultVals,
+                                         Value threadPred,
+                                         const TargetInfoBase &targetInfo) {
   assert(op->hasAttr("allocation.offset"));
   auto *ctx = rewriter.getContext();
   auto loc = op->getLoc();
+  assert(!uniqueResultVals.empty());
+  auto tensorTy = cast<RankedTensorType>(op->getResult(0).getType());
+  Type valueElemTy = uniqueResultVals.front().getType();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   auto kOffset = str_attr("offset");
   auto kBlock = str_attr("block");
   auto kOwnerBlock = str_attr("owner_block");
-  auto regLayout = triton::gpu::toLinearLayout(tensorTy);
-  auto removeRegBroadcast = actionRemoveBroadcastedRegs(regLayout);
-  auto uniqueRegLayout = removeRegBroadcast.apply(regLayout);
+  auto uniqueRegLayout =
+      triton::gpu::toLinearLayout(tensorTy).removeZeroBasesAlongDim(
+          str_attr("register"));
 
   auto shapePerCTA =
       convertType<unsigned>(triton::gpu::getShapePerCTA(tensorTy));
@@ -2858,18 +2962,14 @@ broadcastTensorResult(Operation *op, RankedTensorType tensorTy,
   auto sharedLayout = triton::gpu::combineCtaCgaWithShape(
       ctaShared, triton::gpu::getCGALayout(tensorTy.getEncoding()),
       tensorTy.getShape());
-  auto dimOffset = sharedLayout.getInDimSize(kOffset);
-  auto dimBlock = sharedLayout.getInDimSize(kBlock);
-
   // Preserve CTA identity for stores so producers write to their local
   // allocation. Rename the shared block dimension for loads so the inverse
   // maps broadcast CTA bits to the canonical owner CTA instead.
   auto storeCvt = uniqueRegLayout.invertAndCompose(sharedLayout);
   assert(storeCvt.isTrivialOver({kBlock}));
-  auto ownerShared =
-      sharedLayout.reshapeIns({{kOffset, dimOffset}, {kOwnerBlock, dimBlock}});
+  auto ownerShared = sharedLayout.renameInDim(kBlock, kOwnerBlock);
   auto loadCvt = uniqueRegLayout.invertAndCompose(ownerShared);
-  loadCvt = loadCvt.reshapeOuts({{kOffset, dimOffset}, {kBlock, dimBlock}});
+  loadCvt = renameLinearLayoutDims(loadCvt, {}, {{kOwnerBlock, kBlock}});
   bool crossCTA = !loadCvt.isTrivialOver({kBlock});
   auto smemBase = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
 
@@ -2894,46 +2994,23 @@ broadcastTensorResult(Operation *op, RankedTensorType tensorTy,
                    /*maybeMaxVecElems=*/{}, makeSharedLoadEmitter(targetInfo));
 }
 
-static Value synchronizeAtomicResults(Operation *op,
-                                      ConversionPatternRewriter &rewriter,
-                                      SmallVector<Value> &resultVals,
-                                      Type valueElemTy, TritonLLVMOpBuilder &b,
-                                      Value threadPred,
-                                      const TargetInfoBase &targetInfo,
-                                      const LLVMTypeConverter *typeConverter) {
-  auto loc = op->getLoc();
-  auto tensorTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-  if (auto laneMask = triton::getAtomicResultShuffleMask(op->getResult(0))) {
-    if (*laneMask) {
-      Value srcLane = b.i32_val(0);
-      if (*laneMask != triton::gpu::lookupThreadsPerWarp(rewriter) - 1)
-        srcLane = b.and_(getLaneAndWarpId(rewriter, loc).first,
-                         b.i32_val(~*laneMask));
-      for (Value &value : resultVals)
-        value = targetInfo.shuffleIdx(rewriter, loc, value, srcLane);
-    }
-  } else if (!tensorTy) {
-    return broadcastScalarAtomicResult(op, valueElemTy, resultVals[0], rewriter,
-                                       b, threadPred, targetInfo);
-  } else {
-    resultVals = broadcastTensorResult(op, tensorTy, rewriter, resultVals,
-                                       valueElemTy, b, threadPred, targetInfo);
-  }
-  if (!tensorTy)
-    return resultVals[0];
-  return packUniqueTensorElements(loc, typeConverter, resultVals, rewriter,
-                                  tensorTy);
-}
-
 void finalizeAtomicResults(Operation *op, ConversionPatternRewriter &rewriter,
-                           SmallVector<Value> &resultVals, Type valueElemTy,
-                           TritonLLVMOpBuilder &b, Value threadPred,
+                           SmallVector<Value> &resultVals, Value threadPred,
                            const TargetInfoBase &targetInfo,
                            const LLVMTypeConverter *typeConverter) {
-  Value result =
-      synchronizeAtomicResults(op, rewriter, resultVals, valueElemTy, b,
-                               threadPred, targetInfo, typeConverter);
-  rewriter.replaceOp(op, result);
+  auto loc = op->getLoc();
+  if (auto laneMask = triton::getAtomicResultShuffleMask(op->getResult(0))) {
+    shuffleFromCanonicalLane(loc, resultVals, *laneMask, rewriter, targetInfo);
+  } else if (!isa<RankedTensorType>(op->getResult(0).getType())) {
+    resultVals.front() = broadcastScalarResult(op, resultVals.front(), rewriter,
+                                               threadPred, targetInfo);
+  } else {
+    resultVals =
+        broadcastTensorResult(op, rewriter, resultVals, threadPred, targetInfo);
+  }
+  rewriter.replaceOp(op, packUniqueTensorElements(loc, typeConverter,
+                                                  resultVals, rewriter,
+                                                  op->getResult(0).getType()));
 }
 
 // Only retain those attributes that are not constructed by
