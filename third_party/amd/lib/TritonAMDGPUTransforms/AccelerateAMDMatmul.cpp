@@ -1061,6 +1061,8 @@ public:
                                                  dotAccTy, dotOp.getC());
       auto newDot =
           tt::DotOp::create(rewriter, dotOp.getLoc(), scaledA, scaledB, dotAcc);
+      if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+        newDot->setAttr("amdg.cd_regclass", cdRegClass);
       rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                         newDot);
       return success();
@@ -1439,6 +1441,8 @@ public:
     if (dotOp->hasAttr(triton::amdgpu::kFp6PackedAttrName))
       newDot->setAttr(triton::amdgpu::kFp6PackedAttrName,
                       rewriter.getUnitAttr());
+    if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+      newDot->setAttr("amdg.cd_regclass", cdRegClass);
 
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
