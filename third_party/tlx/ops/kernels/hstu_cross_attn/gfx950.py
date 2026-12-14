@@ -501,6 +501,7 @@ def _tlx_gfx950_cross_attn_fwd_one_block(
     IS_SOFTMAX: tl.constexpr,
     MASKED: tl.constexpr,
     HAS_CAUSAL: tl.constexpr,
+    SILU_EXPONENT: tl.constexpr = False,
 ):
     start_n = tl.multiple_of(start_n, BLOCK_N)
     mask_n = offs_n_0 < seq_len_kv - start_n
@@ -563,6 +564,7 @@ def _tlx_gfx950_cross_attn_fwd_one_block(
         IS_SOFTMAX=IS_SOFTMAX,
         MASKED=MASKED,
         HAS_CAUSAL=HAS_CAUSAL,
+        SILU_EXPONENT=SILU_EXPONENT,
     )
 
 
@@ -587,6 +589,79 @@ def _tlx_gfx950_cross_attn_fwd_issue_distinct_kv(
     tok_k = tlx.async_load(k_ptrs, k_buf, mask=mask_n)
     tok_v = tlx.async_load(v_ptrs, v_buf, mask=mask_n)
     tlx.async_load_commit_group([tok_k, tok_v])
+
+
+@triton.jit
+def _tlx_gfx950_cross_attn_fwd_distinct_step(
+    start_n,
+    seq_len_q,
+    seq_len_kv,
+    offs_m,
+    offs_n_0,
+    q,
+    K_base,
+    V_base,
+    k_offs,
+    v_offs,
+    stride_kn,
+    stride_vn,
+    lds_k,
+    lds_v,
+    acc,
+    m_i,
+    l_i,
+    alpha,
+    uih_len_q,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    IS_SOFTMAX: tl.constexpr,
+    HAS_CAUSAL: tl.constexpr,
+    LAZY_RESCALE: tl.constexpr,
+    RESCALE_THRESHOLD: tl.constexpr,
+):
+    """One unmasked block of the distinct-KV pipeline: prefetch block i+1 into the other slot, consume block i."""
+    slot = (start_n // BLOCK_N) % 2
+    _tlx_gfx950_cross_attn_fwd_issue_distinct_kv(
+        start_n + BLOCK_N,
+        seq_len_kv,
+        offs_n_0,
+        K_base,
+        V_base,
+        k_offs,
+        v_offs,
+        stride_kn,
+        stride_vn,
+        tlx.local_view(lds_k, 1 - slot),
+        tlx.local_view(lds_v, 1 - slot),
+    )
+    wait_tok = tlx.async_load_wait_group(1)
+    acc, l_i, m_i = _tlx_gfx950_cross_attn_fwd_consume_kv(
+        wait_tok,
+        tlx.local_view(lds_k, slot),
+        tlx.local_view(lds_v, slot),
+        start_n,
+        seq_len_q,
+        seq_len_kv,
+        offs_m,
+        offs_n_0,
+        q,
+        acc,
+        m_i,
+        l_i,
+        alpha,
+        uih_len_q,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        IS_SOFTMAX=IS_SOFTMAX,
+        MASKED=False,
+        HAS_CAUSAL=HAS_CAUSAL,
+        LAZY_RESCALE=LAZY_RESCALE,
+        RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+        SILU_EXPONENT=not IS_SOFTMAX,
+    )
+    # Readers in every wave must finish before the next slot reuse.
+    tl.debug_barrier()
+    return acc, l_i, m_i
 
 
 @triton.jit
@@ -644,6 +719,15 @@ def _tlx_gfx950_cross_attn_fwd_compute_distinct_pipeline(
             if alpha < 0:
                 q = -q
                 alpha = -alpha
+    else:
+        # The SiLU's base-2 exponent scale (`SILU_EXPONENT` in `_tlx_gfx950_cross_attn_fwd_consume_kv`).
+        alpha = alpha * -1.4426950408889634
+    if HAS_CAUSAL:
+        # KV blocks wholly at or below every row's diagonal need no causal mask.
+        unmasked_end = tl.minimum(
+            tl.maximum(start_m + seq_len_kv - uih_len_q + 1, 0) // BLOCK_N * BLOCK_N, last_block_start_n)
+    else:
+        unmasked_end = last_block_start_n
     K_base = K + seq_start_kv.to(tl.int64) * stride_kn + off_h_kv * stride_kh
     V_base = V + seq_start_kv.to(tl.int64) * stride_vn + off_h_kv * stride_vh
     # Two physical slots, separately inferred per tensor. Selected by
@@ -666,47 +750,17 @@ def _tlx_gfx950_cross_attn_fwd_compute_distinct_pipeline(
         tlx.local_view(lds_k, 0),
         tlx.local_view(lds_v, 0),
     )
-    for start_n in tl.range(0, last_block_start_n, BLOCK_N):
-        slot = (start_n // BLOCK_N) % 2
-        _tlx_gfx950_cross_attn_fwd_issue_distinct_kv(
-            start_n + BLOCK_N,
-            seq_len_kv,
-            offs_n_0,
-            K_base,
-            V_base,
-            k_offs,
-            v_offs,
-            stride_kn,
-            stride_vn,
-            tlx.local_view(lds_k, 1 - slot),
-            tlx.local_view(lds_v, 1 - slot),
-        )
-        wait_tok = tlx.async_load_wait_group(1)
-        acc, l_i, m_i = _tlx_gfx950_cross_attn_fwd_consume_kv(
-            wait_tok,
-            tlx.local_view(lds_k, slot),
-            tlx.local_view(lds_v, slot),
-            start_n,
-            seq_len_q,
-            seq_len_kv,
-            offs_m,
-            offs_n_0,
-            q,
-            acc,
-            m_i,
-            l_i,
-            alpha,
-            uih_len_q,
-            BLOCK_M=BLOCK_M,
-            BLOCK_N=BLOCK_N,
-            IS_SOFTMAX=IS_SOFTMAX,
-            MASKED=False,
-            HAS_CAUSAL=HAS_CAUSAL,
-            LAZY_RESCALE=LAZY_RESCALE,
-            RESCALE_THRESHOLD=RESCALE_THRESHOLD,
-        )
-        # Readers in every wave must finish before the next slot reuse.
-        tl.debug_barrier()
+    for start_n in tl.range(0, unmasked_end, BLOCK_N):
+        acc, l_i, m_i = _tlx_gfx950_cross_attn_fwd_distinct_step(
+            start_n, seq_len_q, seq_len_kv, offs_m, offs_n_0, q, K_base, V_base, k_offs, v_offs, stride_kn, stride_vn,
+            lds_k, lds_v, acc, m_i, l_i, alpha, uih_len_q, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, IS_SOFTMAX=IS_SOFTMAX,
+            HAS_CAUSAL=False, LAZY_RESCALE=LAZY_RESCALE, RESCALE_THRESHOLD=RESCALE_THRESHOLD)
+    if HAS_CAUSAL:
+        for start_n in tl.range(unmasked_end, last_block_start_n, BLOCK_N):
+            acc, l_i, m_i = _tlx_gfx950_cross_attn_fwd_distinct_step(
+                start_n, seq_len_q, seq_len_kv, offs_m, offs_n_0, q, K_base, V_base, k_offs, v_offs, stride_kn,
+                stride_vn, lds_k, lds_v, acc, m_i, l_i, alpha, uih_len_q, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                IS_SOFTMAX=IS_SOFTMAX, HAS_CAUSAL=True, LAZY_RESCALE=LAZY_RESCALE, RESCALE_THRESHOLD=RESCALE_THRESHOLD)
     last_slot = (last_block_start_n // BLOCK_N) % 2
     wait_tok = tlx.async_load_wait_group(0)
     acc, l_i, m_i = _tlx_gfx950_cross_attn_fwd_consume_kv(
@@ -731,6 +785,7 @@ def _tlx_gfx950_cross_attn_fwd_compute_distinct_pipeline(
         HAS_CAUSAL=HAS_CAUSAL,
         LAZY_RESCALE=LAZY_RESCALE,
         RESCALE_THRESHOLD=RESCALE_THRESHOLD,
+        SILU_EXPONENT=not IS_SOFTMAX,
     )
     if IS_SOFTMAX:
         # Same epilogue as _tlx_gfx950_cross_attn_fwd_compute: normalize by l_i
@@ -849,7 +904,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 if alpha < 0:
                     q = -q
                     alpha = -alpha
-    elif SHARED_KV:
+    else:
         # The SiLU's base-2 exponent scale (`SILU_EXPONENT` in `_tlx_gfx950_cross_attn_fwd_consume_kv`).
         alpha = alpha * -1.4426950408889634
 
@@ -1098,6 +1153,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
                 # pyrefly: ignore [bad-argument-type]
                 MASKED=False,
                 HAS_CAUSAL=HAS_CAUSAL,
+                SILU_EXPONENT=not IS_SOFTMAX,
             )
 
         # Last kv block - needs masking for out-of-bounds elements;
@@ -1129,6 +1185,7 @@ def _tlx_gfx950_cross_attn_fwd_compute(
             # pyrefly: ignore [bad-argument-type]
             MASKED=True,
             HAS_CAUSAL=HAS_CAUSAL,
+            SILU_EXPONENT=not IS_SOFTMAX,
         )
 
     # epilogue
@@ -1452,6 +1509,9 @@ def _tlx_gfx950_cross_attn_fwd(
         tpid = remap_xcd(tpid, num_programs, NUM_XCDS)
         off_h = tpid % H
         off_z, tile = _locate_q_tile(tpid // H, tiles, before, Z_PAD)
+        if HAS_CAUSAL:
+            # Causal tiles grow with their q offset: launch each sequence's longest tiles first.
+            tile = tl.sum(tl.where(tl.arange(0, Z_PAD) == off_z, tiles, 0), axis=0) - 1 - tile
         start_m = tile * BLOCK_M
     else:
         num_tiles = tl.cdiv(MAX_Q_LEN, BLOCK_M)
@@ -1459,7 +1519,10 @@ def _tlx_gfx950_cross_attn_fwd(
             tpid = remap_xcd(tpid, num_tiles * Z * H, NUM_XCDS)
         off_h = tpid % H
         off_nz = tpid // H
-        start_m = (off_nz % num_tiles) * BLOCK_M
+        tile = off_nz % num_tiles
+        if HAS_CAUSAL:
+            tile = num_tiles - 1 - tile
+        start_m = tile * BLOCK_M
         off_z = off_nz // num_tiles
     if FWD_SORT_BY_KV:
         if Z * H < MIN_PAIRS_PER_XCD_FOR_REMAP * NUM_XCDS:
@@ -1569,8 +1632,7 @@ def _tlx_gfx950_cross_attn_fwd(
     )
 
 
-@maybe_register_custom_op("tlx::hstu_cross_attn_gfx950_fwd", mutates_args=())
-def tlx_gfx950_cross_attn_fwd(
+def _tlx_gfx950_cross_attn_fwd_impl(
     max_seq_len: int,
     alpha: float,
     q: torch.Tensor,
@@ -1708,6 +1770,32 @@ def tlx_gfx950_cross_attn_fwd(
     else:
         four_wave()
     return out, M
+
+
+@maybe_register_custom_op("tlx::hstu_cross_attn_gfx950_fwd", mutates_args=())
+def tlx_gfx950_cross_attn_fwd(
+    max_seq_len: int,
+    alpha: float,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    seq_offsets: torch.Tensor,
+    seq_offsets_q: torch.Tensor,
+    max_q_len: int,
+    attn_scale: torch.Tensor,
+    G: int,
+    shared_kv: bool = False,
+    num_softmax_heads: int = 0,
+    enable_tma: bool = False,
+    truncate_method: str = "none",
+    num_targets: Optional[torch.Tensor] = None,
+    causal: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    return _tlx_gfx950_cross_attn_fwd_impl(max_seq_len=max_seq_len, alpha=alpha, q=q, k=k, v=v, seq_offsets=seq_offsets,
+                                           seq_offsets_q=seq_offsets_q, max_q_len=max_q_len, attn_scale=attn_scale, G=G,
+                                           shared_kv=shared_kv, num_softmax_heads=num_softmax_heads,
+                                           enable_tma=enable_tma, truncate_method=truncate_method,
+                                           num_targets=num_targets, causal=causal)
 
 
 def _tlx_gfx950_cross_attn_double_backward(ctx, *grads):

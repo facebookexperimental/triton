@@ -281,6 +281,44 @@ def test_hstu_gfx950_backward_target_causal(bwd_variant, sequence_xcd_case):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware (CDNA4)")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("scale_factor", [None, 0.5], ids=["default-scale", "scalar-scale"])
+def test_hstu_gfx950_backward_causal_no_targets(dtype, scale_factor):
+    """`hstu_attn_dev` without targets takes the FA-schedule backward, with a default or scalar attention scale."""
+    from triton.tlx.ops import hstu_attn_dev
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    max_seq_len, heads, head_dim = 512, 2, 128
+    alpha = 1.0 / head_dim**0.5
+    lengths = torch.tensor([1, 17, 63, 65, 127, 129, 255, 256, 257, 400, 511, 512], device=device, dtype=torch.int64)
+    offsets = torch.zeros(lengths.numel() + 1, device=device, dtype=torch.int64)
+    offsets[1:] = torch.cumsum(lengths, dim=0)
+    total = int(offsets[-1])
+    q, k, v = (torch.empty((total, heads, head_dim), device=device, dtype=dtype).uniform_(-2.0, 2.0).requires_grad_()
+               for _ in range(3))
+    dout = torch.empty_like(q).uniform_(-1.0, 1.0)
+    no_targets = torch.zeros_like(lengths)
+    ref, q_ref, k_ref, v_ref = _target_causal_hstu_ref(q, k, v, offsets, no_targets, max_seq_len, alpha)
+    attn_scale = None
+    if scale_factor is not None:
+        attn_scale = torch.tensor(scale_factor / max_seq_len, device=device, dtype=torch.float32)
+        ref = ref * scale_factor
+    out = hstu_attn_dev(q, k, v, offsets, max_seq_len, attn_scale, alpha=alpha, space="smoke")
+    out.backward(dout)
+    ref.backward(dout.float())
+
+    _assert_per_sequence_close("out", out, ref, offsets)
+    for name, got, expected in (
+        ("dq", q.grad, q_ref.grad),
+        ("dk", k.grad, k_ref.grad),
+        ("dv", v.grad, v_ref.grad),
+    ):
+        assert got is not None and expected is not None, name
+        _assert_per_sequence_close(name, got, expected, offsets)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware (CDNA4)")
 def test_hstu_gfx950_backward_ticket_2005_layout():
     """Cover the interleaved QKV layout and N/length boundary from issue #2005."""
     hstu = _load_gfx950_hstu_impl()
