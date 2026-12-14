@@ -196,7 +196,10 @@ jobs:
           SUMMARY="${DATE}.${{ inputs.platform }}.json"
           python3 .github/scripts/tlx_ops_bench_dashboard.py summarize raw \
             --platform "${{ inputs.platform }}" --version "${VERSION}" --sha "${{ inputs.sha }}" --out "${SUMMARY}" \
-            --ci "${{ inputs.ci_status }}" --ci-run "${{ inputs.ci_run }}"
+            --ci "${{ inputs.ci_status }}" --ci-run "${{ inputs.ci_run }}" \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
+          python3 .github/scripts/tlx_ops_bench_dashboard.py archive "${SUMMARY}" \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
           # The three platforms publish concurrently; whichever loses the create race finds it made.
           gh release view tlx-ops-bench >/dev/null 2>&1 \
             || gh release create tlx-ops-bench --prerelease --latest=false --title "tlx.ops nightly perf" \
