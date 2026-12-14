@@ -305,9 +305,11 @@ def _softmax(s, m_i, l_i, acc0, acc1, qk_scale, dtype: tl.constexpr):
     # Online softmax on unscaled scores; m_i is in scaled log2 units, so the scale folds into the exponent's FMA.
     m_new = tl.maximum(m_i, tl.max(s, 1) * qk_scale)
     m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-    p = tl.math.exp2(s * qk_scale - m_safe[:, None])
+    # One packed FMA per score pair (v_pk_fma_f32) instead of a packed multiply and a packed add: FP contraction
+    # is off in this build, and the softmax VALU, not the MFMAs, bounds the unmasked loop (valu.md).
+    p = tl.math.exp2(tl.fma(s, qk_scale, -m_safe[:, None]))
     alpha = tl.math.exp2(m_i - m_safe)
-    l_i = l_i * alpha + tl.sum(p, 1)
+    l_i = tl.fma(l_i, alpha, tl.sum(p, 1))
     a = alpha[:, None]
     return m_new, l_i, p.to(dtype), acc0 * a, acc1 * a
 
