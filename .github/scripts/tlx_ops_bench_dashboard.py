@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Publish and render the tlx.ops nightly perf dashboard.
 
-  summarize DIR --platform P --version V --sha S --out FILE [--ci C --ci-run URL]
+  summarize DIR --platform P --version V --sha S --out FILE [--ci C --ci-run URL] [--run-id ID --run-attempt N]
       Condense one platform's python/test/tlx_benchmark artifacts into the
       public summary uploaded to the 'tlx-ops-bench' release. Raw artifacts
       carry the runner's hostname, GPU UUID and process list, so only
       benchmark fields are copied.
+  archive SUMMARY [--run-id ID --run-attempt N] [--no-canonical]
+      Upload an immutable copy of SUMMARY to 'tlx-ops-bench-archive' keyed by
+      date, platform, run id and attempt, and update that platform's canonical
+      manifest unless --no-canonical is set.
   prune KEEP
-      Keep the last KEEP nights of summaries on that release.
+      Keep the last KEEP nights of summaries on 'tlx-ops-bench', deleting a
+      stale summary only after verifying its SHA-256 in 'tlx-ops-bench-archive'.
   report SUMMARY [--regressions FILE]
       Markdown for the run summary: the commit's TLX test status, cases below
       the perf floor or in error, and the night's regressions.
@@ -24,11 +29,13 @@ import argparse
 import ast
 import collections
 import glob
+import hashlib
 import html
 import json
 import math
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -38,7 +45,9 @@ from urllib.parse import urlencode
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 TAG = "tlx-ops-bench"
+ARCHIVE_TAG = "tlx-ops-bench-archive"
 ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.json$")
+ARCHIVE_ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.run(\d+)\.attempt(\d+)\.json$")
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlx_ops_bench_dashboard.html")
 ANNOTATIONS = "annotations.json"
 REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
@@ -158,9 +167,95 @@ def summarize(args):
         "ci": {"tlx_test": args.ci, "run": args.ci_run} if args.ci else None,
         "ops": ops,
     }
+    if getattr(args, "run_id", ""):
+        summary["source"] = {"run_id": str(args.run_id), "run_attempt": str(getattr(args, "run_attempt", "") or "1")}
     with open(args.out, "w") as fh:
         json.dump(summary, fh)
     print(f"summarized {len(ops)} op(s) -> {args.out}")
+
+
+def archive_asset_name(date, platform, run_id, run_attempt):
+    return f"{date}.{platform}.run{run_id}.attempt{run_attempt}.json"
+
+
+def canonical_name(platform):
+    return f"canonical.{platform}.json"
+
+
+def asset_sha256(asset):
+    digest = asset.get("digest") or ""
+    return digest.removeprefix("sha256:") if digest.startswith("sha256:") else None
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_archive_release():
+    try:
+        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+    except subprocess.CalledProcessError:
+        try:
+            sh("gh", "release", "create", ARCHIVE_TAG, "--repo", REPO, "--prerelease", "--latest=false", "--title",
+               "tlx.ops nightly perf archive", "--notes",
+               "Immutable per-attempt tlx.ops nightly perf summaries and canonical manifests.")
+        except subprocess.CalledProcessError:
+            pass
+        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+
+
+def read_canonical_release(platform, assets):
+    name = canonical_name(platform)
+    if name not in assets:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        sh("gh", "release", "download", ARCHIVE_TAG, "--repo", REPO, "--pattern", name, "--dir", tmp)
+        with open(os.path.join(tmp, name), encoding="utf-8") as fh:
+            data = json.load(fh)
+    if not isinstance(data, dict):
+        raise SystemExit(f"Invalid canonical manifest {name}: expected a JSON object")
+    return data
+
+
+def archive(args):
+    with open(args.summary, encoding="utf-8") as fh:
+        summary = json.load(fh)
+    date, platform = summary.get("date"), summary.get("platform")
+    source = summary.get("source") or {}
+    run_id = str(args.run_id or source.get("run_id") or "")
+    run_attempt = str(args.run_attempt or source.get("run_attempt") or "1")
+    if not (date and platform and run_id.isdigit() and run_attempt.isdigit()):
+        raise SystemExit("archive requires date, platform, numeric run_id and numeric run_attempt")
+    digest = file_sha256(args.summary)
+    name = archive_asset_name(date, platform, run_id, run_attempt)
+    release = ensure_archive_release()
+    assets = {a["name"]: a for a in release.get("assets", [])}
+    if name in assets:
+        existing = asset_sha256(assets[name])
+        if existing != digest:
+            raise SystemExit(f"Refusing to overwrite immutable archive asset {name}: "
+                             f"existing digest {existing!r} != {digest!r}")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, name)
+            shutil.copyfile(args.summary, target)
+            sh("gh", "release", "upload", ARCHIVE_TAG, target, "--repo", REPO)
+        print(f"archived {name} (sha256:{digest})")
+    if not args.no_canonical:
+        canonical = read_canonical_release(platform, assets)
+        canonical[date] = {
+            "asset": name, "sha256": digest, "run_id": run_id, "run_attempt": run_attempt, "sha": summary.get("sha")
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = os.path.join(tmp, canonical_name(platform))
+            with open(manifest_path, "w", encoding="utf-8") as fh:
+                json.dump(canonical, fh, indent=2, sort_keys=True)
+            sh("gh", "release", "upload", ARCHIVE_TAG, manifest_path, "--repo", REPO, "--clobber")
+        print(f"updated {canonical_name(platform)} for {date} -> {name}")
 
 
 def prune(args):
@@ -173,13 +268,38 @@ def prune(args):
     for asset in release.get("assets", []):
         m = ASSET.match(asset["name"])
         if m:
-            by_date[m.group(1)].append(asset)
+            by_date[m.group(1)].append((m.group(2), asset))
     stale = sorted(by_date)[:-args.keep] if len(by_date) > args.keep else []
+    if not stale:
+        print(f"kept {min(len(by_date), args.keep)} night(s); pruned 0")
+        return
+    try:
+        archive_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"Refusing to prune {len(stale)} stale night(s): missing {ARCHIVE_TAG} release") from None
+    archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
+    platforms = {platform for date in stale for platform, _ in by_date[date]}
+    canonical_by_platform = {
+        platform: read_canonical_release(platform, archive_assets)
+        for platform in sorted(platforms)
+    }
+    pruned, blocked = 0, []
     for date in stale:
-        for asset in by_date[date]:
+        for platform, asset in by_date[date]:
+            hot_sha = asset_sha256(asset)
+            entry = canonical_by_platform[platform].get(date)
+            archived_asset = archive_assets.get(
+                entry["asset"]) if isinstance(entry, dict) and entry.get("asset") else None
+            archived_sha = asset_sha256(archived_asset) if archived_asset else None
+            if not (hot_sha and isinstance(entry, dict) and entry.get("sha256") == hot_sha and archived_sha == hot_sha):
+                blocked.append(asset["name"])
+                continue
             sh("gh", "api", "-X", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}")
             print("pruned", asset["name"])
-    print(f"kept {min(len(by_date), args.keep)} night(s); pruned {len(stale)}")
+            pruned += 1
+    if blocked:
+        raise SystemExit(f"Refused to prune {len(blocked)} unverified asset(s): {', '.join(blocked)}")
+    print(f"kept {min(len(by_date), args.keep)} night(s); pruned {pruned} asset(s) across {len(stale)} night(s)")
 
 
 def read_summaries(directory):
@@ -190,6 +310,36 @@ def read_summaries(directory):
                 summary = json.load(fh)
             if summary.get("schema") == 2:
                 runs[summary["platform"]].append(summary)
+    return runs
+
+
+def read_archive(directory, *, all_attempts=False):
+    by_platform = collections.defaultdict(lambda: collections.defaultdict(list))
+    for name in sorted(os.listdir(directory)):
+        m = ARCHIVE_ASSET.match(name)
+        if not m:
+            continue
+        date, platform, run_id, attempt = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        with open(os.path.join(directory, name), encoding="utf-8") as fh:
+            summary = json.load(fh)
+        if summary.get("schema") == 2:
+            by_platform[platform][date].append((run_id, attempt, name, summary))
+    if all_attempts:
+        return {
+            platform: [(date, run_id, attempt, summary)
+                       for date in sorted(dates)
+                       for run_id, attempt, _, summary in sorted(dates[date])]
+            for platform, dates in by_platform.items()
+        }
+    runs = collections.defaultdict(list)
+    for platform, dates in by_platform.items():
+        manifest_path = os.path.join(directory, canonical_name(platform))
+        canonical = json.loads(open(manifest_path, encoding="utf-8").read()) if os.path.exists(manifest_path) else {}
+        for date in sorted(dates):
+            entries = sorted(dates[date])
+            wanted = (canonical.get(date) or {}).get("asset")
+            chosen = next((s for _, _, n, s in entries if n == wanted), entries[-1][3])
+            runs[platform].append(chosen)
     return runs
 
 
@@ -802,6 +952,13 @@ def main():
         s.add_argument(flag, required=True)
     s.add_argument("--ci", default="", help="conclusion of the platform's TLX tests on --sha")
     s.add_argument("--ci-run", default="", help="the gpu-tests.yml run --ci comes from")
+    s.add_argument("--run-id", default="", help="measuring workflow run id")
+    s.add_argument("--run-attempt", default="", help="measuring workflow run attempt")
+    a = sub.add_parser("archive")
+    a.add_argument("summary")
+    a.add_argument("--run-id", default="")
+    a.add_argument("--run-attempt", default="")
+    a.add_argument("--no-canonical", action="store_true")
     p = sub.add_parser("prune")
     p.add_argument("keep", type=int)
     rep = sub.add_parser("report")
@@ -811,7 +968,7 @@ def main():
     r.add_argument("outdir")
     r.add_argument("--from", dest="source", help="read summaries from this directory instead of the release")
     args = parser.parse_args()
-    {"summarize": summarize, "prune": prune, "report": report, "render": render}[args.cmd](args)
+    {"summarize": summarize, "archive": archive, "prune": prune, "report": report, "render": render}[args.cmd](args)
 
 
 if __name__ == "__main__":
