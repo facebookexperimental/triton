@@ -569,3 +569,54 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+// Test that ITT skips (instead of asserting on) a chain whose alloc also
+// feeds a memdesc_trans
+// CHECK-LABEL: inThreadTranspose_memdesc_trans_neg
+// CHECK-NOT: amdg.in_thread_transpose
+// CHECK-NOT: amd_rotating_shared
+// CHECK: ttg.memdesc_trans
+// CHECK-NOT: amdg.in_thread_transpose
+// CHECK-NOT: amd_rotating_shared
+// CHECK: tt.return
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [8, 1], order = [0, 1]}>
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [0, 1]}>
+#shared_trans = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+#smem = #ttg.shared_memory
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [32, 32, 8], isTransposed = true}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @inThreadTranspose_memdesc_trans_neg(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    %0 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<256x32x!tt.ptr<f16>, #blocked>
+    %1 = tt.load %0 : tensor<256x32x!tt.ptr<f16>, #blocked>
+    %2 = ttg.local_alloc %1 : (tensor<256x32xf16, #blocked>) -> !ttg.memdesc<256x32xf16, #shared, #smem>
+    %3 = ttg.memdesc_trans %2 {order = array<i32: 1, 0>} : !ttg.memdesc<256x32xf16, #shared, #smem> -> !ttg.memdesc<32x256xf16, #shared_trans, #smem>
+    %4 = ttg.local_load %2 : !ttg.memdesc<256x32xf16, #shared, #smem> -> tensor<256x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>
+    tt.return
+  }
+}
+
+// -----
+// Test that ITT skips (instead of asserting on) a chain whose alloc also
+// feeds a memdesc_subslice
+// CHECK-LABEL: inThreadTranspose_memdesc_subslice_neg
+// CHECK-NOT: amdg.in_thread_transpose
+// CHECK-NOT: amd_rotating_shared
+// CHECK: ttg.memdesc_subslice
+// CHECK-NOT: amdg.in_thread_transpose
+// CHECK-NOT: amd_rotating_shared
+// CHECK: tt.return
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [8, 1], order = [0, 1]}>
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [0, 1]}>
+#smem = #ttg.shared_memory
+#mma = #ttg.amd_mfma<{version = 3, warpsPerCTA = [4, 2], instrShape = [32, 32, 8], isTransposed = true}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @inThreadTranspose_memdesc_subslice_neg(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    %0 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<256x32x!tt.ptr<f16>, #blocked>
+    %1 = tt.load %0 : tensor<256x32x!tt.ptr<f16>, #blocked>
+    %2 = ttg.local_alloc %1 : (tensor<256x32xf16, #blocked>) -> !ttg.memdesc<256x32xf16, #shared, #smem>
+    %3 = ttg.memdesc_subslice %2 [0, 0] : !ttg.memdesc<256x32xf16, #shared, #smem> -> !ttg.memdesc<256x32xf16, #shared, #smem, 256x32>
+    %4 = ttg.local_load %2 : !ttg.memdesc<256x32xf16, #shared, #smem> -> tensor<256x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>
+    tt.return
+  }
+}

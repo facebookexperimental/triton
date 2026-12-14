@@ -89,6 +89,18 @@ LogicalResult rewriteLocalAlias(ModuleOp m) {
       assert(aliasClasses.count(op) == 0 && "Duplicate alloc op");
       aliasClasses[op] = {};
     } else if (auto aliasOp = dyn_cast<tlx::LocalAliasOp>(op)) {
+      auto aliasType = cast<ttg::MemDescType>(aliasOp.getResult().getType());
+      if (!isa<ttg::LayoutEncodingTrait>(aliasType.getEncoding())) {
+        // An unused TMEM view may still have its placeholder encoding.
+        if (aliasOp.getResult().use_empty()) {
+          aliasOp.erase();
+          return WalkResult::advance();
+        }
+        aliasOp.emitError(
+            "cannot rewrite a live local alias with an unresolved "
+            "layout");
+        return WalkResult::interrupt();
+      }
       auto alias = aliasOp.getSrc();
       auto srcOp = alias.getDefiningOp();
       if (isa<ttg::LocalAllocOp, ttng::TMEMAllocOp>(srcOp)) {
@@ -148,6 +160,9 @@ LogicalResult rewriteLocalAlias(ModuleOp m) {
       continue;
     auto allocType =
         dyn_cast<ttg::MemDescType>(allocOp->getResult(0).getType());
+    if (!isa<ttg::LayoutEncodingTrait>(allocType.getEncoding()))
+      return allocOp->emitError("cannot rewrite a local allocation with an "
+                                "unresolved layout");
     auto maxStorageType = allocType;
     auto maxStorageSize = getMemDescStorageBits(allocType);
     for (tlx::LocalAliasOp alias : aliases) {

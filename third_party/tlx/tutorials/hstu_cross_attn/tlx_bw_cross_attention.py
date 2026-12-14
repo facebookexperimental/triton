@@ -61,10 +61,6 @@ def _compute_bwd_reduce_dq_offsets(H, BLOCK_N, seq_offsets_q, seq_offsets):
 
 
 def _bwd_seq_parallel_pre_hook(nargs):
-    # Only zero DQ (store_reduce="add" accumulation across CTAs).
-    # DK/DV are overwritten via tl.store, so no zeroing needed.
-    if "DQ" in nargs:
-        nargs["DQ"].zero_()
     BLOCK_M = nargs["BLOCK_M"]
     BLOCK_N = nargs["BLOCK_N"]
     DimQ = nargs["DimQ"]
@@ -122,6 +118,7 @@ def _get_bw_pipeline_reduce_dq_configs() -> List[triton.Config]:
 
 @triton_autotune(
     configs=_get_bw_pipeline_reduce_dq_configs(),
+    reset_to_zero=["DQ"],
     key=[
         "AUTOTUNE_Z",
         "H",
@@ -418,7 +415,7 @@ def attn_bwd_ws(  # noqa C901
 
                 accum_cnt_q = 0
                 accum_cnt_n = 0
-                for start_n in tl.range(0, seq_len_kv, BLOCK_N):
+                for start_n in tl.range(_start_n, seq_len_kv, tl.num_programs(1) * BLOCK_N):
                     for start_m in tl.range(0, seq_len_q, BLOCK_M):
                         tmem_buf_id, tmem_phase = _get_bufidx_phase(accum_cnt_q, NUM_BUFFERS_TMEM)
                         # pyrefly: ignore [missing-attribute]
@@ -532,7 +529,7 @@ def attn_bwd_ws(  # noqa C901
                 Delta_off = Delta + off_h + seq_start_q * stride_mm
 
             accum_cnt_q = 0
-            for start_n in tl.range(0, seq_len_kv, BLOCK_N):
+            for start_n in tl.range(_start_n, seq_len_kv, tl.num_programs(1) * BLOCK_N):
                 offs_n = start_n + tl.arange(0, BLOCK_N)
                 mask_n = offs_n < seq_len_kv
                 if not SOFTMAX:
@@ -627,7 +624,7 @@ def attn_bwd_ws(  # noqa C901
 
             accum_cnt_q = 0
             accum_cnt_n = 0
-            for _start_n in tl.range(0, seq_len_kv, BLOCK_N):
+            for start_n in tl.range(_start_n, seq_len_kv, tl.num_programs(1) * BLOCK_N):
                 accum_cnt_q_n_start = accum_cnt_q
                 # wait for K (and V) for this N block
                 kv_buf_id, kv_phase = _get_bufidx_phase(accum_cnt_n, NUM_BUFFERS_KV)
@@ -920,7 +917,7 @@ def attn_bwd_ws(  # noqa C901
 
             accum_cnt_q = 0
             accum_cnt_n = 0
-            for start_n in tl.range(0, seq_len_kv, BLOCK_N):
+            for start_n in tl.range(_start_n, seq_len_kv, tl.num_programs(1) * BLOCK_N):
                 # load K for this N block
                 k_buff_id, kv_phase = _get_bufidx_phase(accum_cnt_n, NUM_BUFFERS_KV)
                 if accum_cnt_n >= NUM_BUFFERS_KV:
@@ -1048,6 +1045,9 @@ def tlx_bw_reduce_dq(
     Mirrors the fbcode tlx_hstu_attention_bwd dispatch (reduce_dq path). Returns
     (dq, dk, dv); dv aliases dk when shared_kv.
     """
+    if dout.shape[0] == 0 or k.shape[0] == 0:
+        dk = torch.zeros_like(k)
+        return torch.zeros_like(q), dk, dk if shared_kv else torch.zeros_like(v)
     dout = switch_to_contiguous_if_needed(dout)
     dq = torch.zeros_like(q, dtype=torch.float32)
     dk = torch.empty_like(k)
@@ -1056,8 +1056,6 @@ def tlx_bw_reduce_dq(
     dk = switch_to_contiguous_if_needed(dk)
     if not shared_kv:
         dv = switch_to_contiguous_if_needed(dv)
-    if dout.shape[0] == 0:
-        return torch.zeros_like(q), torch.zeros_like(k), torch.zeros_like(v)
     Z = seq_offsets.numel() - 1
     if max_q_len is None:
         max_q_len = max_seq_len
@@ -1134,7 +1132,12 @@ def tlx_bw_reduce_dq(
 
     triton.set_allocator(_bwd_alloc_fn)
 
-    grid = lambda meta: (Z * H, 1)  # noqa E731
+    max_splits = triton.cdiv(torch.cuda.get_device_properties(q.device).multi_processor_count, max(1, Z * H))
+
+    def grid(meta):
+        tile = meta["BLOCK_N"] * (2 if use_2kv else 1)
+        return Z * H, max(1, min(max_splits, triton.cdiv(max_seq_len, tile)))
+
     desc_dq = TensorDescriptor(
         dq,
         shape=[total_seq_len_q, H * DimQ],
@@ -1248,6 +1251,7 @@ def _get_bw_pipeline_2kv_configs() -> List[triton.Config]:
 
 @triton_autotune(
     configs=_get_bw_pipeline_2kv_configs(),
+    reset_to_zero=["DQ"],
     key=[
         "AUTOTUNE_Z",
         "H",
@@ -1476,7 +1480,7 @@ def attn_bwd_ws_2kv(  # noqa C901
                 dk_slice_size: tl.constexpr = DimQ // EPILOGUE_DKV_SUBTILE
                 cnt_q = 0
                 cnt_pair = 0
-                for start_n0 in tl.range(0, seq_len_kv, 2 * BLOCK_N):
+                for start_n0 in tl.range(2 * _start_n, seq_len_kv, tl.num_programs(1) * 2 * BLOCK_N):
                     for start_m in tl.range(0, seq_len_q, BLOCK_M):
                         _, m_ph = _get_bufidx_phase(cnt_q, 1)
                         # one dq atomic per (m, pair): n0+n1 already summed in TMEM
@@ -1531,7 +1535,7 @@ def attn_bwd_ws_2kv(  # noqa C901
                 scaled_alpha = alpha * 1.44269504
 
             cnt_q = 0
-            for start_n0 in tl.range(0, seq_len_kv, 2 * BLOCK_N):
+            for start_n0 in tl.range(2 * _start_n, seq_len_kv, tl.num_programs(1) * 2 * BLOCK_N):
                 for start_m in tl.range(0, seq_len_q, BLOCK_M):
                     _, m_ph = _get_bufidx_phase(cnt_q, 1)
                     offs_m = start_m + tl.arange(0, BLOCK_M)
@@ -1614,7 +1618,7 @@ def attn_bwd_ws_2kv(  # noqa C901
                 H, BLOCK_N, seq_offsets_q, seq_offsets))
             cnt_q = 0
             cnt_pair = 0
-            for start_n0 in tl.range(0, seq_len_kv, 2 * BLOCK_N):
+            for start_n0 in tl.range(2 * _start_n, seq_len_kv, tl.num_programs(1) * 2 * BLOCK_N):
                 _, pair_ph = _get_bufidx_phase(cnt_pair, 1)
                 # recycle the two dk accumulators (first-pair waits are no-ops)
                 # pyrefly: ignore [missing-attribute]
@@ -1723,7 +1727,7 @@ def attn_bwd_ws_2kv(  # noqa C901
             accum_cnt_pair = 0
             # OUTER: KV pairs (n0, n1). K[n0]/K[n1] live in k_tiles[0]/[1] across
             # the whole inner M loop; released (k_empties) only after it.
-            for start_n0 in tl.range(0, seq_len_kv, 2 * BLOCK_N):
+            for start_n0 in tl.range(2 * _start_n, seq_len_kv, tl.num_programs(1) * 2 * BLOCK_N):
                 start_n1 = start_n0 + BLOCK_N
                 _, kpair_phase = _get_bufidx_phase(accum_cnt_pair, 1)
                 # pyrefly: ignore [missing-attribute]
