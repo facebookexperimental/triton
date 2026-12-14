@@ -256,9 +256,10 @@ def kda_recurrent_decode(
             raise ValueError("A_log must have H elements and dt_bias H * K")
         A_log = A_log.reshape(-1).contiguous()
         dt_bias = dt_bias.reshape(-1).to(torch.float32).contiguous()
+    # The kernel narrows each index to int32 as it loads it, so int64 metadata needs no cast.
     metadata = []
     for tensor in (read_indices, write_indices, cu_seqlens):
-        if tensor.device != q.device or tensor.dtype != torch.int32 or not tensor.is_contiguous():
+        if (tensor.device != q.device or tensor.dtype not in (torch.int32, torch.int64) or not tensor.is_contiguous()):
             tensor = tensor.to(device=q.device, dtype=torch.int32).contiguous()
         metadata.append(tensor)
     read_indices, write_indices, cu_seqlens = metadata

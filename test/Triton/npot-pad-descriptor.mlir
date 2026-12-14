@@ -85,6 +85,22 @@ tt.func @copy_sw0(%a: !tt.ptr<f8E4M3FN>, %c: !tt.ptr<f8E4M3FN>, %m: i32, %n: i32
 
 // -----
 
+// A descriptor argument loaded from stays exact: an NPOT host
+// descriptor alone never pads a kernel.
+// CHECK-LABEL: @desc_arg_exact
+// CHECK: tt.descriptor_load {{.*}} -> tensor<64x96xf16>
+// TTG-LABEL: @desc_arg_exact
+// TTG: tt.descriptor_load {{.*}} -> tensor<64x96xf16
+tt.func @desc_arg_exact(%desc: !tt.tensordesc<64x96xf16>, %po: !tt.ptr<f16>) {
+  %c0 = arith.constant 0 : i32
+  %x = tt.descriptor_load %desc[%c0, %c0] : !tt.tensordesc<64x96xf16> -> tensor<64x96xf16>
+  %so = tt.splat %po : !tt.ptr<f16> -> tensor<64x96x!tt.ptr<f16>>
+  tt.store %so, %x : tensor<64x96x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
 // CHECK-LABEL: @gather_rows24
 // CHECK: tt.descriptor_gather {{.*}} -> tensor<32x64xf16>
 tt.func @gather_rows24(%a: !tt.ptr<f16>, %c: !tt.ptr<f16>, %m: i32, %n: i32, %s: i64) {
