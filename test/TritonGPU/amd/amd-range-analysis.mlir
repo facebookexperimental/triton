@@ -2011,3 +2011,37 @@ module attributes {"ttg.num-warps" = 4 : i32} {
     tt.return %res : i32
   }
 }
+
+// -----
+
+// A HIP launch needs gridDim.x * blockDim.x < 2^32, so a 512-work-item block
+// caps axis 0 at ceil((2^32 - 1) / 512) programs. Axis 1 has a one-work-item
+// block dimension and keeps the default bound.
+// CHECK-LABEL:   tt.func @pidBoundFromBlockSize
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @pidBoundFromBlockSize() -> (i32, i32, i32) {
+    // expected-remark@+2 {{unsigned : [0, 8388607] signed : [0, 8388607]}}
+    // expected-remark@+1 {{non-neg}}
+    %pid_x = tt.get_program_id x : i32
+    // expected-remark@+2 {{unsigned : [0, 2147483647] signed : [0, 2147483647]}}
+    // expected-remark@+1 {{non-neg}}
+    %pid_y = tt.get_program_id y : i32
+    // expected-remark@+2 {{unsigned : [0, 8388608] signed : [0, 8388608]}}
+    // expected-remark@+1 {{non-neg}}
+    %num_x = tt.get_num_programs x : i32
+    tt.return %pid_x, %pid_y, %num_x : i32, i32, i32
+  }
+}
+
+// -----
+
+// Without ttg.threads-per-warp the block size is unknown.
+// CHECK-LABEL:   tt.func @pidBoundWithoutWarpSize
+module attributes {"ttg.num-warps" = 8 : i32} {
+  tt.func @pidBoundWithoutWarpSize() -> i32 {
+    // expected-remark@+2 {{unsigned : [0, 2147483647] signed : [0, 2147483647]}}
+    // expected-remark@+1 {{non-neg}}
+    %pid_x = tt.get_program_id x : i32
+    tt.return %pid_x : i32
+  }
+}

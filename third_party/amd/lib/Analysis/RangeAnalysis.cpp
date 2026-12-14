@@ -69,6 +69,32 @@ namespace {
 constexpr int64_t kDefaultMaxTripCount = 1024;
 constexpr uint64_t kDefaultMaxPrograms = 1ULL << 31; // 2147483648
 
+// Upper bound on the number of programs along `axis`. HIP requires
+// gridDim.x * blockDim.x < 2^32 (hipModuleLaunchKernel), and the HSA dispatch
+// packet holds the grid as a uint32_t count of work-items. Triton launches
+// blockDim = (threads-per-warp * num-warps, 1, 1), so axis 0 has at most
+// ceil((2^32 - 1) / threads) workgroups, and the program id is the workgroup
+// id (or, with clusters, the smaller cluster id). The block of a
+// warp-specialized kernel is larger than ttg.num-warps says, which only
+// loosens this bound.
+uint64_t getMaxPrograms(Operation *op, int axis) {
+  if (axis != 0)
+    return kDefaultMaxPrograms;
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (!mod)
+    return kDefaultMaxPrograms;
+  auto numWarps =
+      mod->getAttrOfType<IntegerAttr>(triton::gpu::AttrNumWarpsName);
+  auto threadsPerWarp =
+      mod->getAttrOfType<IntegerAttr>(triton::gpu::AttrNumThreadsPerWarp);
+  if (!numWarps || !threadsPerWarp || numWarps.getInt() <= 0 ||
+      threadsPerWarp.getInt() <= 0)
+    return kDefaultMaxPrograms;
+  uint64_t threads = numWarps.getInt() * threadsPerWarp.getInt();
+  return std::min(kDefaultMaxPrograms,
+                  llvm::divideCeil(uint64_t{UINT32_MAX}, threads));
+}
+
 void getEnclosingLoops(Operation &op, SmallVector<LoopLikeOpInterface> &ops) {
   Operation *currOp = op.getParentOp();
   while (currOp) {
@@ -565,12 +591,16 @@ LogicalResult TritonIntegerRangeAnalysis::visitOperationHelper(
         .Case<GetProgramIdOp>([&](auto getPIDOp) {
           int axis = getPIDOp.getAxisAsInt();
           auto it = pidBounds.find(axis);
-          uint64_t maxPID =
-              it != pidBounds.end() ? it->second : kDefaultMaxPrograms - 1;
+          uint64_t maxPID = it != pidBounds.end()
+                                ? it->second
+                                : getMaxPrograms(getPIDOp, axis) - 1;
           inferResultRangesPID(getPIDOp, maxPID, joinCallback);
         })
-        .Case<GetNumProgramsOp>([&](auto getPIDOp) {
-          inferResultRangesPID(getPIDOp, kDefaultMaxPrograms, joinCallback);
+        .Case<GetNumProgramsOp>([&](auto numProgramsOp) {
+          inferResultRangesPID(
+              numProgramsOp,
+              getMaxPrograms(numProgramsOp, numProgramsOp.getAxisAsInt()),
+              joinCallback);
         })
         .Case<MakeRangeOp>([&](MakeRangeOp makeROp) {
           inferResultRanges(&makeROp, joinCallback);
