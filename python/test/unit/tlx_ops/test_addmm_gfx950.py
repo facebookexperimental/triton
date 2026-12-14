@@ -760,6 +760,43 @@ def test_addmm_matrix_bias_register_store_policy(monkeypatch, n, k, expected_sto
     assert captured["dispatch"][1].get("STORE_CACHE") == expected_store_cache
 
 
+@pytest.mark.parametrize(
+    "dtype,m,n,k,matrix_bias",
+    [
+        (torch.float16, 1024, 20480, 6144, False),
+        (torch.float16, 3072, 8192, 2048, False),
+        (torch.bfloat16, 2048, 9216, 2304, False),
+        (torch.float16, 3072, 5888, 44536, True),
+    ],
+)
+def test_addmm_four_wave_routes(monkeypatch, dtype, m, n, k, matrix_bias):
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    class FakeTensor:
+
+        def __init__(self, shape, strides):
+            self.shape = shape
+            self.dtype = dtype
+            self._strides = strides
+
+        def stride(self, dim=None):
+            return self._strides if dim is None else self._strides[dim]
+
+    a = FakeTensor((m, k), (k, 1))
+    b = FakeTensor((k, n), (1, k))
+    bias = FakeTensor((m, n), (n, 1) if matrix_bias else (0, 1))
+    out = FakeTensor((m, n), (n, 1))
+    captured = {}
+
+    def spy(actual_a, actual_b, actual_out, cfg, bias):
+        captured["cfg"] = cfg
+        return actual_out
+
+    monkeypatch.setattr(addmm_gfx950._mm, "_fw_launch", spy)
+    assert addmm_gfx950._launch(a, b, bias, out) is out
+    assert captured["cfg"] == addmm_gfx950._FOUR_WAVE_ROUTES[(dtype, m, n, k, matrix_bias)]
+
+
 def test_addmm_k797_matrix_bias_prefetches_six_rows(monkeypatch):
     from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
 
