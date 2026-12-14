@@ -20,6 +20,7 @@ def _check(got, x, weight, steps=64):
 
 # -- correctness ---------------------------------------------------------------
 
+
 @requires_gfx1250
 @pytest.mark.parametrize("shape", CORRECTNESS_SHAPES, ids=label)
 def test_registered_shapes(shape):
@@ -35,6 +36,7 @@ def test_token_counts(T):
 
 
 # -- TDM fallback to pointer loads (mfma_kernel) ------------------------------
+
 
 def _misalign_base(t, offset_elements=1):
     """Return a view of ``t`` whose data_ptr is shifted by ``offset_elements``, breaking 16-byte alignment."""

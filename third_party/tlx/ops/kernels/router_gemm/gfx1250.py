@@ -177,37 +177,83 @@ def router_gemm(x, weight, out):
         return out
     # TDM descriptors require 16-byte-aligned bases and strides; fall back to
     # pointer loads (the gfx950 kernel) when that is not satisfied.
-    use_tdm = (x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0
-               and weight.stride(1) == 1 and weight.data_ptr() % 16 == 0 and weight.stride(0) % 4 == 0)
+    use_tdm = (x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0 and weight.stride(1) == 1
+               and weight.data_ptr() % 16 == 0 and weight.stride(0) % 4 == 0)
     block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
     if splits == 1:
         if use_tdm:
             _tdm_tile_kernel[grid](
-                x, weight, out, T, x.stride(0), E, K, K,
-                block_m, block_n, block_k, row64,
-                num_warps=num_warps, num_stages=num_stages,
+                x,
+                weight,
+                out,
+                T,
+                x.stride(0),
+                E,
+                K,
+                K,
+                block_m,
+                block_n,
+                block_k,
+                row64,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
         else:
             _kernels._mfma_kernel[grid](
-                x, weight, out, T, x.stride(0), E, K, K,
-                block_m, block_n, block_k, row64, 0,
-                num_warps=num_warps, num_stages=num_stages,
+                x,
+                weight,
+                out,
+                T,
+                x.stride(0),
+                E,
+                K,
+                K,
+                block_m,
+                block_n,
+                block_k,
+                row64,
+                0,
+                num_warps=num_warps,
+                num_stages=num_stages,
             )
         return out
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
     if use_tdm:
         _tdm_tile_kernel[grid](
-            x, weight, partials, T, x.stride(0), E, K, K // splits,
-            block_m, block_n, block_k, row64,
-            num_warps=num_warps, num_stages=num_stages,
+            x,
+            weight,
+            partials,
+            T,
+            x.stride(0),
+            E,
+            K,
+            K // splits,
+            block_m,
+            block_n,
+            block_k,
+            row64,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     else:
         _kernels._mfma_kernel[grid](
-            x, weight, partials, T, x.stride(0), E, K, K // splits,
-            block_m, block_n, block_k, row64, 0,
-            num_warps=num_warps, num_stages=num_stages,
+            x,
+            weight,
+            partials,
+            T,
+            x.stride(0),
+            E,
+            K,
+            K // splits,
+            block_m,
+            block_n,
+            block_k,
+            row64,
+            0,
+            num_warps=num_warps,
+            num_stages=num_stages,
         )
     block = 1024
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
