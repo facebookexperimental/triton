@@ -57,9 +57,70 @@ def TTG_InlineAsmOp : TTG_Op<"inline_asm", [
   let hasVerifier = 1;
 }
 
-def TTG_ConvertLayoutOp
-    : TTG_Op<"convert_layout", [SameOperandsAndResultShape,
-                                SameOperandsAndResultElementType, Pure]> {
+// These operations are introduced after logical control flow has been assigned
+// a physical execution domain. They do not change tensor placement layouts.
+def TTG_ThreadPredicateOp : TTG_Op<"thread_predicate"> {
+  let summary = "select the threads in a compiler-generated execution domain";
+  let description = [{
+    This operation marks entry into a restricted thread region and executes in
+    the enclosing domain before its branch. Its conservative effects let
+    synchronization analysis finish pending waits before entering the region.
+    It must not be speculated, merged, or eliminated before that analysis.
+  }];
+  let arguments = (ins ThreadDomainAttr:$domain);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$domain attr-dict";
+  let hasVerifier = 1;
+}
+
+def TTG_ThreadScopeOp : TTG_Op<"thread_scope", [
+  RecursiveMemoryEffects,
+  DeclareOpInterfaceMethods<RegionBranchOpInterface, ["getSuccessorInputs"]>
+]> {
+  let summary = "preserve a compiler-generated single-thread scope during lowering";
+  let description = [{
+    The body executes unconditionally within an enclosing guard that selects
+    the canonical thread of each participating CTA. Entry/exit synchronization
+    remains outside the guard.
+    This wrapper survives control-flow lowering so memory operations can query
+    their enclosing scope, and is inlined after memory operations are lowered.
+  }];
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region MinSizedRegion<1>:$body);
+  let assemblyFormat = "(`->` `(` type($results)^ `)`)? $body attr-dict";
+}
+
+def TTG_ThreadYieldOp : TTG_Op<"thread_yield", [
+  Pure, Terminator, ReturnLike, HasParent<"ThreadScopeOp">
+]> {
+  let summary = "yield results from a single-thread scope";
+  let arguments = (ins Variadic<AnyType>:$values);
+  let assemblyFormat = "($values^)? attr-dict (`:` type($values)^)?";
+}
+
+def TTG_ThreadHandoffOp : TTG_Op<"thread_handoff", [SameOperandsAndResultType]> {
+  let summary = "distribute a scalar at the boundary of a thread region";
+  let description = [{
+    The source scalar is available in `source` and is copied to `destination`.
+    Lane and warp coordinates are relative to the enclosing warp-specialized
+    partition; CTA coordinates are relative to the cluster.
+    The destination may only widen the source domain. Lane transfers execute
+    with every lane of the destination warps participating. Cross-warp transfers
+    execute with all lanes and warps in each participating CTA. Cross-CTA
+    transfers broadcast from CTA zero to the full enclosing domain.
+    This operation may synchronize and must not be speculated or eliminated.
+  }];
+  let arguments = (ins AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$src, ThreadDomainAttr:$source,
+                       ThreadDomainAttr:$destination);
+  let results = (outs AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$result);
+  let assemblyFormat = "$src $source `->` $destination attr-dict `:` type($src)";
+  let hasVerifier = 1;
+}
+
+def TTG_ConvertLayoutOp : TTG_Op<"convert_layout",
+                                 [SameOperandsAndResultShape,
+                                  SameOperandsAndResultElementType,
+                                  Pure]> {
   let summary = "convert layout";
 
   let arguments = (ins TT_Tensor:$src, UnitAttr:$force_warp_shuffle);
@@ -75,7 +136,8 @@ def TTG_ConvertLayoutOp
 def TTG_RequireLayoutOp
     : TTG_Op<"require_layout", [SameOperandsAndResultShape,
                                 SameOperandsAndResultElementType,
-                                AxisInfoPassthroughTrait, Pure]> {
+                                AxisInfoPassthroughTrait, MixedRadixLayoutTrait,
+                                Pure]> {
   let summary = "preserve a user-requested layout boundary";
 
   let description = [{
@@ -96,7 +158,8 @@ def TTG_RequireLayoutOp
 def TTG_ReleaseLayoutOp
     : TTG_Op<"release_layout", [SameOperandsAndResultShape,
                                 SameOperandsAndResultElementType,
-                                AxisInfoPassthroughTrait, Pure]> {
+                                AxisInfoPassthroughTrait, MixedRadixLayoutTrait,
+                                Pure]> {
   let summary = "end a user-requested layout region";
 
   let description = [{
@@ -160,14 +223,14 @@ def TTG_AsyncCommitGroupOp : TTG_Op<"async_commit_group"> {
 
 def TTG_AsyncCopyGlobalToLocalOp
     : TTG_Op<"async_copy_global_to_local",
-             [GlobalToLocalCopyTrait,
+             [FoldTruePredicate, GlobalToLocalCopyTrait,
               AttrSizedOperandSegments,
               DeclareOpInterfaceMethods<PredicatedOpInterface>,
               MixedRadixLayoutTrait,
               OptionalTypesMatchWith<"infer mask type from src type", "src",
                                      "mask", "getI1SameShape($_self)">,
               OptionalTypesMatchWith<"infer other type from src type", "src",
-                                     "other", "getPointeeType($_self)">,
+                                     "other", "getPointeeType($_self)">
 ]> {
   let summary = "Copy data from global memory to local memory asynchronously";
 
@@ -497,7 +560,7 @@ def TTG_LocalLoadOp
   let hasVerifier = 1;
 }
 
-def TTG_LocalStoreOp : TTG_Op<"local_store"> {
+def TTG_LocalStoreOp : TTG_Op<"local_store", [MixedRadixLayoutTrait]> {
   let summary = "Store a distributed tensor into a buffer in local memory";
 
   let description = [{
@@ -663,7 +726,7 @@ def TTG_LocalScatterOp : TTG_Op<"local_scatter"> {
 
 def TTG_LocalAtomicScatterRMWOp
     : TTG_Op<"local_atomic_scatter_rmw",
-             [DeclareOpInterfaceMethods<InferTypeOpInterface>,
+             [FoldTruePredicate, DeclareOpInterfaceMethods<InferTypeOpInterface>,
               TypesMatchWith<"result type matches values type", "values",
                              "result", "$_self">,
               OptionalTypesMatchWith<"mask type matches values type", "values",
@@ -835,13 +898,22 @@ def TTG_WarpSpecializeOp
       ttg.warp_return
     } : (i32, i32) -> i32
     ```
+
+    `partitionNumReplicas`, when present, gives each partition a replica
+    count. A partition with R replicas is run by R warp groups of its
+    `num_warps` warps each, at consecutive warps from its start ID, all
+    executing the same region. The region is compiled for `num_warps` warps,
+    and each replica is a separate execution region: thread and warp IDs, warp
+    group barriers and shared memory used by ops in the region are per
+    replica. `ttg.replica_id` returns the index of the executing replica.
   }];
 
   let arguments = (ins DenseI32ArrayAttr:$partitionNumWarps,
       OptionalAttr<DenseI32ArrayAttr>:$warpGroupStartIds,
       OptionalAttr<DenseI32ArrayAttr>:$requestedRegisters,
       OptionalAttr<I32Attr>:$defaultRequestedRegisters,
-      OptionalAttr<DenseI32ArrayAttr>:$actualRegisters);
+      OptionalAttr<DenseI32ArrayAttr>:$actualRegisters,
+      OptionalAttr<DenseI32ArrayAttr>:$partitionNumReplicas);
   let results = (outs Variadic<AnyType>:$defaultPassthrough);
 
   let regions = (region MinSizedRegion<1>:$defaultRegion,
@@ -858,6 +930,12 @@ def TTG_WarpSpecializeOp
     uint64_t getCaptureAlign();
     // Get the total number of extra warps required.
     unsigned getTotalPartitionWarps();
+    // Get the number of replicas of a partition (1 unless replicated).
+    unsigned getPartitionReplicaCount(unsigned partitionIdx);
+    // Get the number of replicas over all partitions.
+    unsigned getTotalPartitionReplicas();
+    // Get the number of replicas of the partitions before `partitionIdx`.
+    unsigned getPartitionReplicaOffset(unsigned partitionIdx);
   }];
 
   let builders = [OpBuilder<(ins "TypeRange":$resultTypes,
@@ -1074,6 +1152,21 @@ def TTG_WarpIdOp : TTG_Op<"warp_id", [Pure]> {
   }];
 
   let arguments = (ins UnitAttr:$omitUniformHint);
+  let results = (outs I32:$result);
+
+  let assemblyFormat = "attr-dict";
+}
+
+def TTG_ReplicaIdOp : TTG_Op<"replica_id", [Pure]> {
+  let summary = "Return the replica index of a replicated partition";
+
+  let description = [{
+    Returns the index, in [0, R), of the warp group executing the enclosing
+    `ttg.warp_specialize` partition, which has R replicas. The result is
+    uniform within each replica. The op must be inside a partition by the
+    time it is lowered.
+  }];
+
   let results = (outs I32:$result);
 
   let assemblyFormat = "attr-dict";

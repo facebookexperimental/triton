@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, List
 from . import language as tl
 from . import runtime
+from .runtime.jit import jit
 
 
 @functools.lru_cache(maxsize=None)
@@ -135,6 +136,31 @@ def _collect_proton_scope_times(database, prefix):
     for node in database:
         visit(node)
     return [time for _, time in sorted(scope_times)]
+
+
+@jit
+def _read_flush_kernel(X, n, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    # Volatile keeps the read even when its result is unused, without a store.
+    tl.load(X + off, mask=off < n, volatile=True)
+
+
+def _flush_l2(cache):
+    """Evict whatever is in L2 by reading ``cache``, without writing it.
+
+    ``do_bench`` uses a buffer larger than L2 to push the previous workload out
+    of the cache between timed calls. Writing that buffer leaves its lines dirty,
+    and the next kernel pays for writing them back inside its own timing window
+    (issue #12554); a read evicts the same lines and leaves them clean. A plain
+    streaming read is used rather than ``torch.sum``: the reduction torch picks
+    for this size is multi-pass, and its own traffic perturbs short kernels.
+    """
+    import torch
+
+    x = cache.view(torch.float32)
+    block = 1024
+    grid = ((x.numel() + block - 1) // block, )
+    _read_flush_kernel[grid](x, x.numel(), block)
 
 
 def do_bench_cudagraph(fn, rep=20, grad_to_none=None, quantiles=None, return_mode="mean"):
@@ -642,13 +668,13 @@ class Mark:
         has_single_bench = isinstance(self.benchmarks, Benchmark)
         benchmarks = [self.benchmarks] if has_single_bench else self.benchmarks
         result_dfs = []
+        if save_path:
+            os.makedirs(save_path, exist_ok=True)
         try:
             for bench in benchmarks:
                 result_dfs.append(self._run(bench, save_path, show_plots, print_data, **kwargs))
         finally:
             if save_path:
-                # Create directory if it doesn't exist
-                os.makedirs(save_path, exist_ok=True)
                 with open(os.path.join(save_path, "results.html"), "w") as html:
                     html.write("<html><body>\n")
                     for bench in benchmarks[:len(result_dfs)]:

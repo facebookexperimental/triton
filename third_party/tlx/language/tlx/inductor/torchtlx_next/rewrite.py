@@ -1,0 +1,273 @@
+"""Semantic restructuring on the logical dataflow view.
+
+A rule returns a new Program and whether it keeps every rounding point. Exact
+rules may run unconditionally; a rounding-changing rule is a strategy choice
+that must pass the caller's accuracy budget.
+"""
+
+from __future__ import annotations
+
+import copy
+import dataclasses
+import enum
+
+import torch
+
+from .semantic import Contract, Map, Program, Reduce, Value
+
+
+class Numerics(enum.Enum):
+    """What a rewrite preserves, relative to the Program's numerical contract.
+
+    The contract: values are exactly the ops written, except that a contraction's fp32
+    accumulation order is unspecified (no GEMM implementation fixes it).
+    """
+
+    # Identical arithmetic.
+    EXACT = "exact"
+    # Equal under the contract: changes only contraction accumulation order.
+    ACCUMULATION_ORDER = "accumulation_order"
+    # Reorders fp32 arithmetic outside accumulation (products, scales): results can differ in the last fp32 bits.
+    FP32_REASSOCIATION = "fp32_reassociation"
+    # Moves a 16-bit rounding point: results can differ by 16-bit rounding error.
+    ROUNDING_POINT_MOVED = "rounding_point_moved"
+
+    @property
+    def needs_accuracy_check(self) -> bool:
+        return self not in (Numerics.EXACT, Numerics.ACCUMULATION_ORDER)
+
+
+class Guarantee(enum.Enum):
+    """How far a rewrite's accuracy holds beyond the inputs it was checked on."""
+
+    # Legal under the Program's numerical contract for every input.
+    CONTRACT = "contract"
+    # A bound that does not depend on the input distribution (e.g. one extra 16-bit rounding per element).
+    BOUNDED = "bounded"
+    # Accepted only because it matched on the sampled inputs; other inputs of the same shape can fail.
+    SAMPLED = "sampled"
+
+
+@dataclasses.dataclass(frozen=True)
+class Rewrite:
+    rule: str
+    program: Program
+    numerics: Numerics
+    note: str
+    guarantee: Guarantee = Guarantee.CONTRACT
+
+
+def _clone(prog: Program) -> Program:
+    return copy.deepcopy(prog)
+
+
+def _replace_op(prog: Program, old: str, new_ops: list) -> None:
+    i = next(i for i, op in enumerate(prog.ops) if op.out == old)
+    prog.ops[i:i + 1] = new_ops
+
+
+def _as_upcast(prog: Program, name: str) -> str | None:
+    """Return x when ``name = cast(x -> fp32)`` and x is bf16/fp16."""
+    op = prog.producer(name)
+    if isinstance(op, Map) and op.fn == "cast" and op.dtype == torch.float32:
+        src = op.args[0]
+        if prog.values[src].dtype in (torch.bfloat16, torch.float16):
+            return src
+    return None
+
+
+def fold_upcast_operands(prog: Program) -> Program:
+    """``contract(fp32(a), fp32(b))`` -> ``contract(a, b)`` with fp32 accumulation.
+
+    ``Numerics.ACCUMULATION_ORDER``: a product of two bf16/fp16 values is exact in fp32
+    (and in TF32, whose mantissa holds bf16's), overflow to inf happens in both forms, and
+    both accumulate in fp32; only the accumulation order may differ.
+    """
+    prog = _clone(prog)
+    for c in prog.contracts():
+        lhs, rhs = _as_upcast(prog, c.lhs), _as_upcast(prog, c.rhs)
+        if lhs is None or rhs is None or prog.values[lhs].dtype != prog.values[rhs].dtype:
+            # Mixed 16-bit operands stay an fp32 contraction: no MMA takes bf16 x fp16.
+            continue
+        _replace_op(prog, c.out, [Contract(c.out, lhs, rhs, c.reduce_axes)])
+    prog.prune()
+    return prog
+
+
+def _factors(prog: Program, name: str) -> list[str | float | int]:
+    """Flatten a tree of fp32 ``mul`` ops into its leaf factors."""
+    op = prog.producer(name)
+    if isinstance(op, Map) and op.fn == "mul" and len(prog.users(name)) <= 1:
+        out = []
+        for a in op.args:
+            out.extend(_factors(prog, a) if isinstance(a, str) else [a])
+        return out
+    return [name]
+
+
+def _axes(prog: Program, f: str | float | int) -> frozenset[str]:
+    return frozenset(prog.values[f].axes) if isinstance(f, str) else frozenset()
+
+
+def _build_product(prog: Program, factors: list, stem: str, ops: list) -> str:
+    acc = factors[0]
+    for f in factors[1:]:
+        out = prog.fresh(stem)
+        axes = tuple(dict.fromkeys(prog.values[acc].axes + (prog.values[f].axes if isinstance(f, str) else ())))
+        prog.values[out] = Value(out, axes, torch.float32)
+        ops.append(Map(out, "mul", (acc, f)))
+        acc = out
+    return acc
+
+
+def commute_row_scale(prog: Program) -> list[Rewrite]:
+    """R1: ``contract(round(s * x), w) -> s * contract(round(x), w)``.
+
+    Legality: ``s`` is constant along every reduction axis of the contraction, and the
+    product tree feeding the lhs has no other users. Numerics: ``ROUNDING_POINT_MOVED``
+    when a cast sits between the product and the contraction, else ``FP32_REASSOCIATION``.
+
+    ``s`` is any lhs factor that is constant along the reduction axes, e.g.
+    RMSNorm's per-row ``rstd``. Moving it past the contraction removes the
+    contraction's dependence on a full-row statistic, so the contraction can
+    stream its lhs tile by tile. It changes rounding when a cast sits between
+    the product and the contraction.
+    """
+    found = []
+    for c in prog.contracts():
+        src, rounded = c.lhs, None
+        op = prog.producer(src)
+        if isinstance(op, Map) and op.fn == "cast":
+            rounded, src = op, op.args[0]
+        factors = _factors(prog, src)
+        red = frozenset(c.reduce_axes)
+        scales = [f for f in factors if isinstance(f, str) and not (_axes(prog, f) & red) and prog.values[f].axes]
+        rest = [f for f in factors if f not in scales]
+        if not scales or not rest or not isinstance(rest[0], str):
+            continue
+        new = _clone(prog)
+        ops: list = []
+        lhs = _build_product(new, rest, "rs_lhs", ops)
+        if rounded is not None:
+            cast_out = new.fresh("rs_cast")
+            new.values[cast_out] = Value(cast_out, new.values[lhs].axes, rounded.dtype)
+            ops.append(Map(cast_out, "cast", (lhs, ), rounded.dtype))
+            lhs = cast_out
+        acc = new.fresh("rs_acc")
+        new.values[acc] = Value(acc, new.values[c.out].axes, torch.float32)
+        ops.append(Contract(acc, lhs, c.rhs, c.reduce_axes))
+        scale = _build_product(new, scales, "rs_scale", ops)
+        out_dtype = new.values[c.out].dtype
+        if out_dtype == torch.float32:
+            ops.append(Map(c.out, "mul", (acc, scale)))
+        else:
+            mul_out = new.fresh("rs_out")
+            new.values[mul_out] = Value(mul_out, new.values[c.out].axes, torch.float32)
+            ops += [Map(mul_out, "mul", (acc, scale)), Map(c.out, "cast", (mul_out, ), out_dtype)]
+        _replace_op(new, c.out, ops)
+        _toposort(new)
+        new.prune()
+        note = f"moved {scales} past contraction {c.out}"
+        numerics = Numerics.FP32_REASSOCIATION if rounded is None else Numerics.ROUNDING_POINT_MOVED
+        # One 16-bit rounding moves per element, but a local rounding bound does not bound the relative error of
+        # the contraction that follows (cancellation in the sum); no distribution-independent output bound is
+        # established. Measured within tolerance on seeds, near-constant and zero-variance rows, magnitudes
+        # 1e-2..1e2 and outliers: evidence on samples only.
+        found.append(Rewrite("commute_row_scale", new, numerics, note, Guarantee.SAMPLED))
+    return found
+
+
+def uncenter_second_moment(prog: Program, require_rounded_source: bool = True) -> list[Rewrite]:
+    """R5: ``mean((x - mean(x))**2) -> max(mean(x * x) - mean(x)**2, 0)`` over the same axes.
+
+    Legality: both means reduce the same fp32 ``x`` over the same axes, and the centered value
+    is squared by one ``mul`` of itself. The clamp keeps the identity's codomain (a second
+    central moment is never negative). Numerics: ``FP32_REASSOCIATION``, and more than last-bit
+    differences: the uncentered form cancels when ``|mean| >> std``, so it needs the accuracy check.
+
+    Every centered second moment over a reduced axis (a variance, LayerNorm, GroupNorm, a
+    standard deviation) then depends on reductions of ``x`` alone: both reductions are one
+    level, accumulated in one sweep, and a partition of the axis can combine them as partial sums.
+
+    ``require_rounded_source``: offer it only when ``x`` is the fp32 upcast of a 16-bit value. On raw fp32
+    rows the cancellation fails measurably (a row of mean 1e3 and std 0.1 fails, the centered form passes).
+    A 16-bit source does not establish a lower bound on ``var / mean^2`` either: a row that differs from its
+    mean by one ulp in a single element has a variance that shrinks with the row length. The guarantee is
+    ``SAMPLED``.
+    """
+    new = _clone(prog)
+    changed = []
+    for op in list(new.ops):
+        if not (isinstance(op, Reduce) and op.fn == "mean"):
+            continue
+        sq = new.producer(op.x)
+        if not (isinstance(sq, Map) and sq.fn == "mul" and len(sq.args) == 2 and sq.args[0] == sq.args[1]):
+            continue
+        d = new.producer(sq.args[0])
+        if not (isinstance(d, Map) and d.fn == "sub" and all(isinstance(a, str) for a in d.args)):
+            continue
+        x, m = d.args
+        mean = new.producer(m)
+        if not (isinstance(mean, Reduce) and mean.fn == "mean" and mean.x == x and mean.axes == op.axes):
+            continue
+        if any(new.values[v].dtype != torch.float32 for v in (x, m, op.out)):
+            continue
+        if require_rounded_source and _as_upcast(new, x) is None:
+            continue
+        xx, raw, mm, diff = (new.fresh(stem) for stem in ("um_xx", "um_raw", "um_mm", "um_diff"))
+        for name, like in ((xx, x), (raw, op.out), (mm, m), (diff, op.out)):
+            new.values[name] = Value(name, new.values[like].axes, torch.float32)
+        _replace_op(new, op.out, [
+            Map(xx, "mul", (x, x)),
+            Reduce(raw, "mean", xx, op.axes),
+            Map(mm, "mul", (m, m)),
+            Map(diff, "sub", (raw, mm)),
+            Map(op.out, "max", (diff, 0.0)),
+        ])
+        changed.append(op.out)
+    if not changed:
+        return []
+    _toposort(new)
+    new.prune()
+    return [
+        Rewrite("uncenter_second_moment", new, Numerics.FP32_REASSOCIATION, f"one-pass moments for {changed}",
+                Guarantee.SAMPLED)
+    ]
+
+
+def _toposort(prog: Program) -> None:
+    done = set(prog.inputs)
+    pending = list(prog.ops)
+    order = []
+    while pending:
+        for i, op in enumerate(pending):
+            if all(a in done for a in op.inputs):
+                order.append(op)
+                done.add(op.out)
+                pending.pop(i)
+                break
+        else:
+            raise ValueError("cycle in program")
+    prog.ops = order
+
+
+def explicit_accumulator_cast(prog: Program) -> Program:
+    """``c[bf16] = contract(...)`` -> ``acc[fp32] = contract(...); c = cast(acc)``.
+
+    Exact: ATen accumulates a 16-bit matmul in fp32 and rounds once; this
+    makes that rounding point an explicit op that epilogues can see.
+    """
+    prog = _clone(prog)
+    for c in prog.contracts():
+        v = prog.values[c.out]
+        if v.dtype == torch.float32:
+            continue
+        acc = prog.fresh("acc")
+        prog.values[acc] = Value(acc, v.axes, torch.float32)
+        _replace_op(prog, c.out, [Contract(acc, c.lhs, c.rhs, c.reduce_axes), Map(c.out, "cast", (acc, ), v.dtype)])
+    return prog
+
+
+def canonicalize(prog: Program) -> Program:
+    """Exact rewrites that every strategy starts from."""
+    return explicit_accumulator_cast(fold_upcast_operands(prog))

@@ -99,8 +99,9 @@ static LogicalResult ensureWarpSpecializeBarrierIdsImpl(
   };
   unsigned maxPartitions = 0;
   module.walk([&](gpu::WarpSpecializeOp op) {
+    // Each replica of a partition has its own barrier.
     maxPartitions =
-        std::max<unsigned>(maxPartitions, op.getPartitionRegions().size());
+        std::max<unsigned>(maxPartitions, op.getTotalPartitionReplicas());
     // `ttg.partition.types` leads with the default region's entry ahead of the
     // partition entries, so the eventual partition count is one less than the
     // attribute size.

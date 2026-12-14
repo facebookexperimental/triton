@@ -238,6 +238,83 @@ def describe_candidate(repo, kind, old, receipt, assets, base):
                           assets[ready_name(kind, sha, build)]['browser_download_url'], base, compare)
 
 
+def candidate_manifest(repo, pin, receipt):
+    source = receipt['source']
+    manifest = dict(pin, llvm_hash=source['llvm_sha'], build_number=source['build_number'],
+                    release_base_url=f'https://github.com/{repo}/releases/download/meta-llvm',
+                    sha256sum=receipt['sha256sum'])
+    manifest.pop('based_on_oai_llvm_hash', None)
+    return manifest
+
+
+def write_candidate_commit(repo, path, manifest, base, parents, message):
+    parent = github_json(f'repos/{repo}/git/commits/{base}')
+    blob = github_json(f'repos/{repo}/git/blobs', method='POST',
+                       payload={'content': json.dumps(manifest, indent=2) + '\n', 'encoding': 'utf-8'})
+    tree = github_json(
+        f'repos/{repo}/git/trees', method='POST', payload={
+            'base_tree': parent['tree']['sha'], 'tree':
+            [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']}]
+        })
+    return github_json(f'repos/{repo}/git/commits', method='POST',
+                       payload={'message': message, 'tree': tree['sha'], 'parents': parents})['sha']
+
+
+def update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets):
+    head, branch = pull['head']['sha'], pull['head']['ref']
+    if (pull['user']['login'] != 'github-actions[bot]' or pull['base']['ref'] != 'main'
+            or (pull['head'].get('repo') or {}).get('full_name') != repo
+            or [file['filename'] for file in compare['files']] != [path]
+            or read_manifest(repo, path, head) != candidate_manifest(repo, candidate_base_pin, receipt)):
+        return None
+    merge_base = compare['merge_base_commit']['sha']
+    old_title, _, old_body = describe_candidate(repo, kind, candidate_base_pin, receipt, assets, merge_base)
+    number = pull['number']
+    latest = github_json(f'repos/{repo}/pulls/{number}')
+    if latest['state'] != 'open' or latest['base']['ref'] != 'main' or latest['head']['sha'] != head:
+        return None
+    manifest = candidate_manifest(repo, current_pin, receipt)
+    commit = write_candidate_commit(repo, path, manifest, base, [head, base], 'Refresh LLVM candidate on main')
+    github_json(f'repos/{repo}/git/refs/heads/{quote(branch, safe="/")}', method='PATCH',
+                payload={'sha': commit, 'force': False})
+    if latest['title'] == old_title and latest['body'] == old_body:
+        title, _, body = describe_candidate(repo, kind, current_pin, receipt, assets, base)
+        github_json(f'repos/{repo}/pulls/{number}', method='PATCH', payload={'title': title, 'body': body})
+    return commit
+
+
+def refresh_candidate(repo, kind, path, base, current_pin, pull, receipt, assets):
+    url = pull['html_url']
+    head = pull['head']['sha']
+    try:
+        compare = github_json(f'repos/{repo}/compare/{base}...{head}?per_page=1')
+        merge_base = compare['merge_base_commit']['sha']
+        if merge_base == base:
+            return
+        candidate_base_pin = read_manifest(repo, path, merge_base)
+    except subprocess.CalledProcessError:
+        print(f'::warning::Could not check the LLVM baseline for {url}.', flush=True)
+        return
+    before = (candidate_base_pin['llvm_hash'], candidate_base_pin['build_number'])
+    after = (current_pin['llvm_hash'], current_pin['build_number'])
+    if before == after:
+        return
+    change = f'The LLVM pin on main changed from {before[0][:8]} build {before[1]} to {after[0][:8]} build {after[1]}.'
+    commit = update_candidate(repo, kind, path, base, pull, compare, candidate_base_pin, current_pin, receipt, assets)
+    if commit:
+        print(f'Refreshed {url}. {change} Reusing the validated LLVM SDK.', flush=True)
+        number = pull['number']
+        note = (f'{change} Refreshed this PR at [`{commit[:12]}`](https://github.com/{repo}/commit/{commit}) '
+                'without rebuilding the LLVM bundle. If this PR was already imported into Phabricator, re-import '
+                'the new head into the existing diff before landing.')
+        github_json(f'repos/{repo}/issues/{number}/comments', method='POST', payload={'body': note})
+        dispatch_consumer_tests(repo, kind, pull['head']['ref'], number)
+        return
+    print(
+        f'::warning::{url}: {change} Refresh the existing candidate and rerun GPU tests and perf smoke before landing.',
+        flush=True)
+
+
 def ensure_candidate_pr(repo, candidate, platforms):
     """Create the candidate's draft PR; return {'url', 'old'}, or None when there is nothing to hand off."""
     validated = validated_candidate(repo, candidate, platforms)
@@ -257,31 +334,18 @@ def ensure_candidate_pr(repo, candidate, platforms):
     pages = github_json(f'repos/{repo}/pulls?state=open&per_page=100', paginate=True)
     for pull in (pull for page in pages for pull in page):
         if pull['head']['ref'] == branch or pull['head']['ref'].startswith(branch + '-'):
+            refresh_candidate(repo, kind, path, base, old, pull, receipt, assets)
             return {'url': pull['html_url'], 'old': old['llvm_hash']}
     pages = github_json(f'repos/{repo}/pulls?state=closed&head=facebookexperimental:{quote(branch, safe="")}',
                         paginate=True)
     if any(page for page in pages):
         print(f'The candidate PR for {branch} was closed; it will not be recreated', flush=True)
         return None
-    new = dict(old, llvm_hash=sha, build_number=build,
-               release_base_url=f'https://github.com/{repo}/releases/download/meta-llvm',
-               sha256sum=receipt['sha256sum'])
-    new.pop('based_on_oai_llvm_hash', None)
     title, message, body = describe_candidate(repo, kind, old, receipt, assets, base)
     existing = github_json(f'repos/{repo}/git/ref/heads/{branch}', missing_ok=True)
     if existing is None:
-        parent = github_json(f'repos/{repo}/git/commits/{base}')
-        blob = github_json(f'repos/{repo}/git/blobs', method='POST',
-                           payload={'content': json.dumps(new, indent=2) + '\n', 'encoding': 'utf-8'})
-        tree = github_json(
-            f'repos/{repo}/git/trees', method='POST', payload={
-                'base_tree': parent['tree']['sha'], 'tree':
-                [{'path': path, 'mode': '100644', 'type': 'blob', 'sha': blob['sha']}]
-            })
-        commit = github_json(f'repos/{repo}/git/commits', method='POST',
-                             payload={'message': message, 'tree': tree['sha'], 'parents': [base]})
-        github_json(f'repos/{repo}/git/refs', method='POST',
-                    payload={'ref': 'refs/heads/' + branch, 'sha': commit['sha']})
+        commit = write_candidate_commit(repo, path, candidate_manifest(repo, old, receipt), base, [base], message)
+        github_json(f'repos/{repo}/git/refs', method='POST', payload={'ref': 'refs/heads/' + branch, 'sha': commit})
     pull = github_json(f'repos/{repo}/pulls', method='POST',
                        payload={'title': title, 'body': body, 'head': branch, 'base': 'main', 'draft': True})
     print('Created ' + pull['html_url'], flush=True)
