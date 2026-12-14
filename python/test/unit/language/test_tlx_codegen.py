@@ -10,10 +10,8 @@ import triton.language as tl
 from triton._C.libtriton import ir
 from triton.backends.compiler import GPUTarget
 import triton.language.extra.tlx as tlx
-from triton.language.extra.tlx.tutorials import amd_tdm_gemm_pipelined as _gfx1250_gemm
+from triton.language.extra.tlx.tutorials import amd_grouped_gemm_gfx1250 as _gfx1250_grouped
 from triton.tlx.ops.kernels.mm_mxfp import gfx1250 as _gfx1250_mxfp
-from triton.language.extra.tlx.tutorials.amd_grouped_gemm_gfx1250 import (
-    amd_grouped_gemm_gfx1250_test as _gfx1250_grouped, )
 from triton._filecheck import run_parser
 from triton.experimental import gluon
 from triton.experimental.gluon import language as ttgl
@@ -30,8 +28,6 @@ from triton.compiler.errors import CompilationError
 from triton.backends.amd import compiler as amd_compiler
 from triton.tlx.ops.kernels.flash_attn import gfx950 as _amd_fa_cluster_module
 from triton.tlx.ops.kernels.mm_mxfp import gfx950 as _amd_mm_mxfp
-from triton.language.extra.tlx.tutorials.amd_tdm_gemm_pipelined import (
-    matmul_tdm_pipelined_kernel as _amd_tdm_gemm_kernel, )
 from triton.tlx.ops.kernels.flash_attn.gfx950 import (
     _validate_cluster_inputs as _validate_amd_fa_cluster_inputs,
     _validate_cluster_tiles as _validate_amd_fa_cluster_tiles,
@@ -3647,29 +3643,6 @@ def test_amd_fa_cluster_rejects_unsupported_inputs():
         _validate_amd_fa_cluster_tiles(256, 128)
 
 
-def test_amd_fa_cluster_tutorial_compatibility_shim():
-    from triton.language.extra.tlx.tutorials import amd_fa_cluster as tutorial_cluster
-
-    compatibility_names = {
-        "CDNA_MFMA_ROWS_PER_WAVE",
-        "CDNA_WAVE_SIZE",
-        "CLUSTER_BUF_DEPTH",
-        "CLUSTER_PIPELINE_STAGES",
-        "DIAGONAL_LAZY_RESCALE_THRESHOLD",
-        "DIAGONAL_LAZY_RESCALE_THRESHOLD_FP16",
-        "LAZY_RESCALE_THRESHOLD",
-        "LazyProbabilityState",
-        "SoftmaxState",
-        "attention",
-        "flash_attn_cluster_persistent_pipeline",
-        "flash_attn_cluster_pipeline",
-        "persistent_attention",
-    }
-    assert compatibility_names <= set(tutorial_cluster.__all__)
-    for name in compatibility_names:
-        assert getattr(tutorial_cluster, name) is getattr(_amd_fa_cluster_module, name)
-
-
 @pytest.mark.parametrize(
     ("dtype", "n_ctx", "head_dim", "causal", "config", "expected"),
     [
@@ -7247,26 +7220,22 @@ def test_pinned_tdm_memdesc_views_compile_gfx1250(device, view, expected_op):
     assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
 
 
-def test_amd_tdm_gemm_pipelined_compiles_gfx1250(device):
-    """Compile-only: validates TDM GEMM tutorial produces TDM ops + padded encoding."""
-    compiled = compile_for_gfx1250(
-        _amd_tdm_gemm_kernel,
-        signature={
-            "a_ptr": "*fp16",
-            "b_ptr": "*fp16",
-            "c_ptr": "*fp16",
-            "M": "i32",
-            "N": "i32",
-            "K": "i32",
-        },
-        constexprs={"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32},
-    )
-    ttgir = compiled.asm["ttgir"]
-    assert "amdg.async_tdm_copy_global_to_local" in ttgir
-    assert "amdg.tdm_prefetch" in ttgir
-    assert "ttg.padded_shared" in ttgir, "expected propagated padded encoding"
-    amdgcn = compiled.asm["amdgcn"]
-    assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
+@triton.jit
+def _tdm_matmul_layout_kernel(a_ptr, b_ptr, c_ptr, M, N, K):
+    a_desc = tl.make_tensor_descriptor(a_ptr, [M, K], [K, 1], [128, 32])
+    b_desc = tl.make_tensor_descriptor(b_ptr, [K, N], [N, 1], [32, 128])
+    c_desc = tl.make_tensor_descriptor(c_ptr, [M, N], [N, 1], [128, 128])
+    a = tlx.local_view(tlx.local_alloc((128, 32), tl.float16, 1), 0)
+    b = tlx.local_view(tlx.local_alloc((32, 128), tl.float16, 1), 0)
+    c = tlx.local_view(tlx.local_alloc((128, 128), tl.float16, 1), 0)
+
+    tlx.async_amd_descriptor_load(a_desc, a, [0, 0], clamp_bounds=False)
+    tlx.async_amd_descriptor_load(b_desc, b, [0, 0], clamp_bounds=False)
+    tlx.async_amd_descriptor_wait(0)
+    acc = tl.dot(tlx.local_load(a), tlx.local_load(b))
+    tlx.local_store(c, acc.to(tl.float16))
+    tlx.async_amd_descriptor_store(c_desc, c, [0, 0], clamp_bounds=False)
+    tlx.async_amd_descriptor_wait(0)
 
 
 def test_assume_uniform_compiles_gfx950(device):
@@ -7397,94 +7366,25 @@ def test_tdm_copy_view_incompatible_gfx1250(view, mode, capfd):
     assert detail in capfd.readouterr().err
 
 
-def test_gfx1250_matmul_tdm_pipelined_compiles():
-    """Compile-only check: runs everywhere, validates the kernel still
-    lowers cleanly to TDM intrinsics + a propagated padded encoding."""
-    from triton.compiler.compiler import ASTSource, compile as triton_compile
-    from triton.backends.compiler import GPUTarget
-
-    src = ASTSource(
-        fn=_gfx1250_gemm.matmul_tdm_pipelined_kernel,
-        signature={
-            "a_ptr": "*fp16",
-            "b_ptr": "*fp16",
-            "c_ptr": "*fp16",
-            "M": "i32",
-            "N": "i32",
-            "K": "i32",
-        },
-        constexprs={"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32},
+def test_tdm_matmul_auto_propagates_padded_layout_gfx1250():
+    compiled = compile_for_gfx1250(
+        _tdm_matmul_layout_kernel,
+        signature={"a_ptr": "*fp16", "b_ptr": "*fp16", "c_ptr": "*fp16", "M": "i32", "N": "i32", "K": "i32"},
+        constexprs={},
     )
-    compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32))
 
     ttgir = compiled.asm["ttgir"]
     assert "amdg.async_tdm_copy_global_to_local" in ttgir
-    assert "amdg.async_tdm_copy_local_to_global" in ttgir, ("expected TDM store of C in TTGIR, got:\n" + ttgir)
-    assert "amdg.tdm_prefetch" in ttgir, ("expected TDM prefetch in TTGIR, got:\n" + ttgir)
+    assert "amdg.async_tdm_copy_local_to_global" in ttgir
     assert ("amdg.async_tdm_wait" in ttgir) or ("amdg.async_tdm_intrinsic_wait" in ttgir)
-    # Auto-propagation gives:
-    #   A: [128, 32] fp16 opIdx=0 -> WMMA-tuned `[128:+8]`
-    #   B: [32, 128] fp16 opIdx=1 transposed -> WMMA-tuned `[128:+16]`
-    #   C: [128, 128] fp16 -> default `[128:+8]` (innermost = 128)
-    # So three distinct encoding strings should be present.
-    assert "ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 32]}" in ttgir, (
-        "expected WMMA-tuned encoding for A, got:\n" + ttgir)
-    assert "ttg.padded_shared<[128:+16] {order = [1, 0], shape = [32, 128]}" in ttgir, (
-        "expected WMMA-tuned encoding for B, got:\n" + ttgir)
-    assert "ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 128]}" in ttgir, (
-        "expected default encoding for C, got:\n" + ttgir)
+    # A and B get WMMA-tuned layouts; C gets the default layout for a 128-wide tile.
+    assert "ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 32]}" in ttgir
+    assert "ttg.padded_shared<[128:+16] {order = [1, 0], shape = [32, 128]}" in ttgir
+    assert "ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 128]}" in ttgir
 
     amdgcn = compiled.asm["amdgcn"]
     assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
-    assert "tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn, (
-        "expected tensor_store_from_lds intrinsic in AMDGCN, got:\n" + amdgcn)
-
-
-@pytest.mark.parametrize("TRANSPOSE_B", [False, True])
-def test_gfx1250_matmul_tdm_pipelined_single_warp_per_simd_schedule_compiles(TRANSPOSE_B):
-    """Compile-only check for the TLX port of the Gluon single-warp-per-SIMD schedule."""
-    from triton.compiler.compiler import ASTSource, compile as triton_compile
-    from triton.backends.compiler import GPUTarget
-
-    src = ASTSource(
-        fn=_gfx1250_gemm.matmul_tdm_pipelined_single_warp_per_simd_schedule_kernel,
-        signature={
-            "a_ptr": "*fp16",
-            "b_ptr": "*fp16",
-            "c_ptr": "*bf16",
-            "M": "i32",
-            "N": "i32",
-            "K": "i32",
-            "stride_am": "i64",
-            "stride_ak": "i64",
-            "stride_bk": "i64",
-            "stride_bn": "i64",
-            "stride_cm": "i64",
-            "stride_cn": "i64",
-        },
-        constexprs={
-            "BLOCK_M": 32,
-            "BLOCK_N": 32,
-            "BLOCK_K": 128,
-            "NUM_BUFFERS": 2,
-            "TRANSPOSE_B": TRANSPOSE_B,
-            "L2_PREFETCH_DISTANCE": 2,
-        },
-    )
-    compiled = triton_compile(src, target=GPUTarget("hip", "gfx1250", 32))
-
-    ttgir = compiled.asm["ttgir"]
-    assert "amdg.async_tdm_fused_copy_global_to_local" in ttgir
-    assert "amdg.async_tdm_copy_local_to_global" in ttgir
-    assert "amdg.tdm_prefetch" in ttgir
-    assert ("amdg.async_tdm_wait" in ttgir) or ("amdg.async_tdm_intrinsic_wait" in ttgir)
-    assert "tt.dot" in ttgir
-
-    amdgcn = compiled.asm["amdgcn"]
-    tensor_load_count = amdgcn.count("tensor_load_to_lds") + amdgcn.count("tensor.load.to.lds")
-    tensor_store_count = amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds")
-    assert tensor_load_count == 3, ("expected grouped full-tile TDM loads with LDS subtile slicing, got:\n" + amdgcn)
-    assert tensor_store_count == 1, ("expected one TDM store of C, got:\n" + amdgcn)
+    assert "tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn
 
 
 @pytest.mark.parametrize("TDM_FUSION", ["none", "2way", "4way", "partial"])

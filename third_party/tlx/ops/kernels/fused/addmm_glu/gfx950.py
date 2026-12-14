@@ -1,16 +1,14 @@
-"""AMD TLX fused addmm + GLU (out = x + x*y, x = A@B + bias) for gfx950.
+"""gfx950 fused addmm + GLU: ``out = x + x * y`` with ``x = a @ b + bias``.
 
-Kernel module: 5 TLX variants (baseline, optimized, optimized_async,
-simple_async, persistent) plus their launchers, a ``KERNEL_REGISTRY``, and the
-``pytorch_baseline`` reference. Consumed by the correctness suite
-(``test_correctness.py``) and the perf script (``test_amd_addmm_glu_perf.py``).
+Five TLX variants (baseline, optimized, optimized_async, simple_async,
+persistent), their launchers, a ``KERNEL_REGISTRY`` and the
+``pytorch_baseline`` reference. Configs are tuned for fp16, M=1024, N=21568,
+K in {256, 512, 1024}. Not exported from ``tlx.ops``.
 """
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
-
-DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
 M, N = 1024, 21568
 
