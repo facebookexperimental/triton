@@ -1770,6 +1770,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 split_k,
                 BALANCED_G2L_CADENCE=True,
                 FLY_CADENCE=True,
+                XCD_SPLIT=(m, n, k) == (1024, 1024, 159744),
                 num_warps=4,
                 num_stages=1,
                 matrix_instr_nonkdim=32,
@@ -4896,10 +4897,28 @@ def _n256x256_fly_layout_step(A, B, SA, SB, pm, pn, panel, a_current, b_current,
 
 
 @triton.jit
+def _xcd_split_tile(program, TILES: tl.constexpr, SPLIT_K: tl.constexpr):
+    per_xcd: tl.constexpr = TILES * SPLIT_K // 8
+    tl.static_assert(TILES * SPLIT_K % 8 == 0)
+    xcd = program % 8
+    local = program // 8
+    if per_xcd >= TILES:
+        tl.static_assert(per_xcd % TILES == 0)
+        split_id = xcd * (per_xcd // TILES) + local // TILES
+        pid = local % TILES
+    else:
+        tl.static_assert(TILES % per_xcd == 0)
+        split_id = xcd // (TILES // per_xcd)
+        pid = xcd % (TILES // per_xcd) * per_xcd + local
+    return split_id, pid
+
+
+@triton.jit
 def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                                  BM: tl.constexpr, BN: tl.constexpr, WARPS_M: tl.constexpr, SPLIT_K: tl.constexpr,
                                  SCALES_SHUFFLED: tl.constexpr = False, BALANCED_G2L_CADENCE: tl.constexpr = False,
-                                 STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False):
+                                 STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False,
+                                 XCD_SPLIT: tl.constexpr = False):
     tl.static_assert(BM == 256 and BN == 256 and WARPS_M == 2 and
                      (SPLIT_K == 1 or SPLIT_K == 2 or SPLIT_K == 4 or SPLIT_K == 8 or SPLIT_K == 12 or SPLIT_K == 16))
     tl.static_assert(K % (128 * SPLIT_K) == 0 and M % 256 == 0)
@@ -4909,15 +4928,19 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
     gn: tl.constexpr = triton.cdiv(N, 256)
     total: tl.constexpr = gm * gn
     raw_pid = tl.program_id(0)
-    split_id = raw_pid // total
-    pid = raw_pid % total
+    if XCD_SPLIT:
+        split_id, pid = _xcd_split_tile(raw_pid, total, SPLIT_K)
+    else:
+        split_id = raw_pid // total
+        pid = raw_pid % total
     tl.assume((split_id >= 0) & (split_id < SPLIT_K))
     first_panel = split_id * piece_panels
-    per_xcd: tl.constexpr = triton.cdiv(total, 8)
-    tall_xcds: tl.constexpr = total % 8 or 8
-    xcd, local_pid = pid % 8, pid // 8
-    pid = tl.where(xcd < tall_xcds, xcd * per_xcd + local_pid,
-                   tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local_pid)
+    if not XCD_SPLIT:
+        per_xcd: tl.constexpr = triton.cdiv(total, 8)
+        tall_xcds: tl.constexpr = total % 8 or 8
+        xcd, local_pid = pid % 8, pid // 8
+        pid = tl.where(xcd < tall_xcds, xcd * per_xcd + local_pid,
+                       tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local_pid)
     first_m = pid // (4 * gn) * 4
     group_m = tl.minimum(gm - first_m, 4)
     pm = first_m + pid % (4 * gn) % group_m
