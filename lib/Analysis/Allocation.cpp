@@ -33,6 +33,17 @@ static size_t getPartitionIndex(size_t offset, size_t partitionSize) {
 namespace ttng = mlir::triton::nvidia_gpu;
 namespace ttg = mlir::triton::gpu;
 
+// The replicas of a replicated `ttg.warp_specialize` partition run the same
+// ops at the same time, so the buffers of those ops hold one copy per replica,
+// each `alignTo(bytes, alignment)` bytes apart.
+static int64_t getReplicatedSize(mlir::Operation *op, int64_t bytes,
+                                 size_t alignment) {
+  int numReplicas = ttg::lookupNumReplicas(op);
+  if (numReplicas == 1)
+    return bytes;
+  return llvm::alignTo(bytes, alignment) * numReplicas;
+}
+
 namespace mlir {
 
 //===----------------------------------------------------------------------===//
@@ -108,6 +119,11 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
     if (gpu::isNpotSharedReshape(srcTy, reshape.getType()))
       return srcTy.getNumElements() * getBitwidth(srcTy) / 8;
   }
+  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op)) {
+    if (handoff.getSource().hasSameWarpAndBlock(handoff.getDestination()))
+      return 0;
+    return gpu::getSharedMemorySize(handoff.getType());
+  }
   if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
     return ReduceOpHelper(reduceOp).getScratchSizeInBytes();
   }
@@ -161,7 +177,10 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
   return 0;
 }
 
-std::optional<uint16_t> getAtomicScratchBroadcastMask(Operation *op) {
+std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
+  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
+    return handoff.getSource().getBlock() &
+           ~handoff.getDestination().getBlock();
   if (!isa<AtomicOpInterface, AtomicPollOp, gpu::LocalAtomicScatterRMWOp>(op))
     return std::nullopt;
   if (op->getNumResults() == 0)
@@ -178,6 +197,9 @@ std::optional<uint16_t> getAtomicScratchBroadcastMask(Operation *op) {
 bool hasCrossCTAScratch(Operation *op) {
   if (gpu::lookupNumCTAs(op) == 1)
     return false;
+  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
+    return handoff.getSource().getBlock() !=
+           handoff.getDestination().getBlock();
   if (auto cvt = dyn_cast<gpu::ConvertLayoutOp>(op)) {
     auto block = StringAttr::get(op->getContext(), "block");
     return !isCvtDimSync(gpu::toLinearLayout(cvt.getSrc().getType()),
@@ -196,20 +218,9 @@ bool hasCrossCTAScratch(Operation *op) {
   }
   if (auto poll = dyn_cast<AtomicPollOp>(op))
     return poll.getTimeout() && !poll.getResult().use_empty() &&
-           getAtomicScratchBroadcastMask(op).value_or(0) != 0;
-  if (isa<AtomicOpInterface, gpu::LocalAtomicScatterRMWOp>(op)) {
-    if (op->getNumResults() == 0)
-      return false;
-    Value result = op->getResult(0);
-    if (result.use_empty())
-      return false;
-    auto resultTy = dyn_cast<RankedTensorType>(result.getType());
-    if (!resultTy)
-      return true;
-    auto block = StringAttr::get(op->getContext(), "block");
-    return gpu::toLinearLayout(resultTy).getFreeVariableMasks().lookup(block) !=
-           0;
-  }
+           getResultScratchBroadcastMask(op).value_or(0) != 0;
+  if (isa<AtomicOpInterface, gpu::LocalAtomicScatterRMWOp>(op))
+    return atomicResultHasCTABroadcast(op);
   return false;
 }
 
@@ -255,6 +266,10 @@ private:
     // 4 concatenated pieces.
     if (auto partitionedEnc = dyn_cast<gpu::PartitionedSharedEncodingAttr>(
             allocType.getEncoding())) {
+      // The `ttg.warp_specialize` verifier rejects these in a replicated
+      // partition.
+      assert(gpu::lookupNumReplicas(op) == 1 &&
+             "partitioned shared memory in a replicated partition");
       unsigned numPartitions = partitionedEnc.getNumPartitions();
       unsigned numGroups = partitionedEnc.getNumGroups();
       unsigned numLogicalPieces = partitionedEnc.getNumLogicalPieces();
@@ -288,15 +303,16 @@ private:
     int64_t bytes =
         numElems * getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
 
-    allocation->addBuffer<BufferT::BufferKind::Explicit>(alloc, bytes,
-                                                         alignment);
+    allocation->addBuffer<BufferT::BufferKind::Explicit>(
+        alloc, getReplicatedSize(op, bytes, alignment), alignment);
   }
 
   template <BufferT::BufferKind T>
   void maybeAddScratchBuffer(Operation *op, unsigned bytes,
                              unsigned alignment) {
     if (bytes > 0)
-      allocation->addBuffer<T>(op, bytes, alignment);
+      allocation->addBuffer<T>(op, getReplicatedSize(op, bytes, alignment),
+                               alignment);
   }
 
   template <BufferT::BufferKind T>
@@ -781,6 +797,22 @@ private:
     LLVM_DEBUG(dumpBuffers());
   }
 
+  static bool hasCrossReplicaOverlap(Interval<size_t> x, Interval<size_t> y,
+                                     int numReplicas) {
+    if (x == y)
+      return false;
+    size_t xStride = x.size() / numReplicas;
+    size_t yStride = y.size() / numReplicas;
+    for (int i = 1; i < numReplicas; ++i) {
+      size_t xBoundary = x.start() + i * xStride;
+      size_t yBoundary = y.start() + i * yStride;
+      if (Interval(x.start(), xBoundary).intersects({yBoundary, y.end()}) ||
+          Interval(y.start(), yBoundary).intersects({xBoundary, x.end()}))
+        return true;
+    }
+    return false;
+  }
+
   /// Builds a graph of all shared memory values. Edges are created between
   /// shared memory values that are overlapping, or between partition neighbors
   /// that are placed in the same physical partition.
@@ -789,35 +821,30 @@ private:
     // Reset interference graph
     interference.clear();
     for (auto x : buffers) {
+      Interval xSizeRange = {x->offset, x->offset + x->size};
+      auto xOpRange = bufferRange.lookup(x);
+      auto wsx = x->owner->getParentWithTrait<OpTrait::AsyncRegions>();
+      int numReplicas = ttg::lookupNumReplicas(x->owner);
       for (auto y : buffers) {
         if (x == y)
           continue;
-        auto xStart = x->offset;
-        auto yStart = y->offset;
-        auto xSize = x->size;
-        auto ySize = y->size;
-        Interval xSizeRange = {xStart, xStart + xSize};
-        Interval ySizeRange = {yStart, yStart + ySize};
-        auto xOpRange = bufferRange.lookup(x);
-        auto yOpRange = bufferRange.lookup(y);
+        Interval ySizeRange = {y->offset, y->offset + y->size};
+        if (!xSizeRange.intersects(ySizeRange))
+          continue;
 
-        // Buffers interfere if their allocation offsets overlap and they are
-        // live at the same time.
-        if (xOpRange.intersects(yOpRange) &&
-            xSizeRange.intersects(ySizeRange)) {
+        if (xOpRange.intersects(bufferRange.lookup(y))) {
           interference[x].insert(y);
+          continue;
         }
 
-        // Buffers also interfere if their allocation offsets overlap and they
-        // exist within regions that may execute simultaneously with respect to
-        // each other.
-        auto wsx = x->owner->getParentWithTrait<OpTrait::AsyncRegions>();
         auto wsy = y->owner->getParentWithTrait<OpTrait::AsyncRegions>();
-        if (wsx && wsy && wsx == wsy &&
-            x->owner->getParentRegion() != y->owner->getParentRegion() &&
-            xSizeRange.intersects(ySizeRange)) {
+        // Distinct async regions and replicas can advance independently.
+        // Liveness only allows reuse of overlapping bytes within one replica.
+        if (wsx && wsx == wsy &&
+            (x->owner->getParentRegion() != y->owner->getParentRegion() ||
+             (numReplicas > 1 &&
+              hasCrossReplicaOverlap(xSizeRange, ySizeRange, numReplicas))))
           interference[x].insert(y);
-        }
       }
 
       // Partition neighbors interfere if they are in the same

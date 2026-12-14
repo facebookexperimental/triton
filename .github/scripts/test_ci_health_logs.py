@@ -384,7 +384,8 @@ def test_lit_step_that_failed_before_lit_ran_gets_no_failures():
     assert "failures" not in job["steps"][0]
 
 
-def test_durations_go_to_the_step_that_printed_them():
+@pytest.mark.parametrize("prefix", ["", "\ufeff"], ids=["plain", "bom"])
+def test_durations_go_to_the_step_that_printed_them(prefix):
     job = {
         "name":
         "b200 / b200-tlx-test", "steps": [
@@ -395,7 +396,7 @@ def test_durations_go_to_the_step_that_printed_them():
     log = (
         "2026-10-22T01:20:00.0000000Z x.py::t PASSED\n"
         "2026-10-22T01:26:02.7203967Z ============================= slowest 25 durations =============================\n"
-        "2026-10-22T01:26:02.7204000Z 367.30s call     a.py::test_slow\n"
+        f"{prefix}2026-10-22T01:26:02.7204000Z 367.30s call     a.py::test_slow\n"
         "2026-10-22T01:26:02.7205000Z 2.00s setup    b.py::test_p[x]\n"
         "2026-10-22T01:26:02.7206000Z 10.00s call     b.py::test_p[x]\n"
         "2026-10-22T01:26:02.7207000Z \n"

@@ -1316,6 +1316,20 @@ def _smoke_configs():
 
 SMOKE_CONFIGS = _smoke_configs
 
+# Expert-GEMM rows at M=2020: full-space tlx.ops winners,
+# (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps). The template keeps its own table.
+_EXPERT_GEMM_M2048_OPS_TILES = {
+    (2048, 4096): ((128, 128, 128, 16, 8), {}),
+    (2048, 2048): ((128, 128, 128, 16, 8), {}),
+    (4096, 2048): ((128, 128, 64, 16, 4), {"kpack": 2}),
+    (4096, 1091): ((128, 256, 32, 16, 4), {"waves_per_eu": 2}),
+    (2048, 371): ((128, 128, 64, 16, 4), {"kpack": 2}),
+    (4096, 7552): ((128, 128, 64, 16, 4), {"kpack": 2}),
+    (4096, 6656): ((128, 128, 64, 16, 4), {"kpack": 2}),
+    (4096, 6400): ((128, 128, 64, 16, 4), {}),
+    (4096, 1093): ((256, 128, 64, 4, 8), {}),
+}
+
 
 def heuristic_config(M, N, K, *, enable_global_split_k=True, enable_short_m_tuning=True):
     """Choose one configuration without runtime autotuning."""
@@ -1389,6 +1403,9 @@ def heuristic_config(M, N, K, *, enable_global_split_k=True, enable_short_m_tuni
         config = _config(block_m, block_n, 64, 8, num_warps)
         config.kwargs["USE_PIPELINED_POINTER_LOADS"] = True
         return [config]
+    if 1536 < M <= 2048 and (N, K) in _EXPERT_GEMM_M2048_OPS_TILES:
+        tile, extra = _EXPERT_GEMM_M2048_OPS_TILES[N, K]
+        return [_config(*tile, **extra)]
     if enable_global_split_k and _global_split_k_shape(M, N, K):
         # Balance the narrow grids within two waves of the 304-CU device.
         # The wider grid favors fewer partial planes after 38 row tiles.
@@ -2077,7 +2094,7 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
 # Compatibility entry point used by the kernel-optimization agent.
 matmul = mm
 
-_THREADS_LSR_NK = frozenset((
+_EXPERT_GEMM_NK = frozenset((
     (2048, 4096),
     (2048, 2048),
     (4096, 2048),
@@ -2087,6 +2104,23 @@ _THREADS_LSR_NK = frozenset((
     (4096, 1091),
     (4096, 1093),
 ))
+
+
+def _split_fill_fits_one_wave(M, N, config):
+    """Whether a split-K fill plan's slices fit one wave (304 CUs, two workgroups for tiles of at most 8192 outputs)."""
+    bm, bn = config.kwargs["BLOCK_M"], config.kwargs["BLOCK_N"]
+    slots = 2 if bm * bn <= 8192 else 1
+    return triton.cdiv(M, bm) * triton.cdiv(N, bn) * config.kwargs.get("SPLIT_K", 1) <= 304 * slots
+
+
+def _packed_k_loads_fit(config):
+    """Whether the template's packed-K layout (8 K elements per lane) tiles BLOCK_M and BLOCK_N."""
+    block_k = config.kwargs["BLOCK_K"]
+    lanes_k = block_k // 8
+    if block_k % 8 or lanes_k == 0 or 64 % lanes_k:
+        return False
+    span = (64 // lanes_k) * config.num_warps
+    return all(config.kwargs[dim] >= span and config.kwargs[dim] % span == 0 for dim in ("BLOCK_M", "BLOCK_N"))
 
 
 def _template_config(tile, **extra):
@@ -2113,8 +2147,8 @@ _TORCHTLX_BF16_TILES = {
     (4096, 1894, 242432): ((64, 64, 256, 4, 8), {"XCD_CHUNK": 1}),
 }
 
-# Threads LSR rows at the PG benchmark batch (M=2020), from offline template sweeps.
-_THREADS_LSR_BS2048_TILES = {
+# Expert-GEMM rows at M=2020, from offline template sweeps.
+_EXPERT_GEMM_M2048_TILES = {
     (2048, 4096): ((128, 128, 128, 16, 8), {"XCD_CHUNK": 4, "kpack": 2}),
     (2048, 2048): ((128, 128, 128, 16, 8), {"XCD_CHUNK": 4, "kpack": 2}),
     (2048, 371): ((64, 128, 128, 4, 8), {"XCD_CHUNK": 2, "kpack": 2, "PACKED_K_LOADS": True}),
@@ -2127,8 +2161,8 @@ _THREADS_LSR_BS2048_TILES = {
 }
 
 
-def _threads_lsr_config(M, N, K):
-    # Threads LSR expert GEMMs: bands come from offline template sweeps over the
+def _expert_gemm_config(M, N, K):
+    # Expert GEMMs: bands come from offline template sweeps over the
     # prod M range (100-1518); scheduling knobs are tuned at the median batch.
     # Odd K leaves rows 2-byte aligned, so those rows use packed K loads.
     odd_k = {"PACKED_K_LOADS": True}
@@ -2173,10 +2207,10 @@ def torchtlx_heuristic_config(M, N, K, *, dtype, out_dtype, a_strides, b_strides
         # buffer-load path on these production rows.
         tile, extra = _TORCHTLX_PROD_TILES[N, K]
         return [_template_config(tile, **extra)]
-    if enable and M <= 1536 and (N, K) in _THREADS_LSR_NK:
-        return [_threads_lsr_config(M, N, K)]
-    if enable and 1536 < M <= 2048 and (N, K) in _THREADS_LSR_BS2048_TILES:
-        tile, extra = _THREADS_LSR_BS2048_TILES[N, K]
+    if enable and M <= 1536 and (N, K) in _EXPERT_GEMM_NK:
+        return [_expert_gemm_config(M, N, K)]
+    if enable and 1536 < M <= 2048 and (N, K) in _EXPERT_GEMM_M2048_TILES:
+        tile, extra = _EXPERT_GEMM_M2048_TILES[N, K]
         return [_template_config(tile, **extra)]
     if enable and M <= 32 and (N, K) == (2048, 720):
         return [_template_config((16, 16, 256, 4, 4), waves_per_eu=2)]
@@ -2185,14 +2219,19 @@ def torchtlx_heuristic_config(M, N, K, *, dtype, out_dtype, a_strides, b_strides
     if bf16 and (M, N, K) in _TORCHTLX_BF16_TILES:
         tile, extra = _TORCHTLX_BF16_TILES[M, N, K]
         return [_template_config(tile, **extra)]
-    # Underfilled grids take the occupancy-aware tile, but only where the
-    # planner itself prefers a direct tile: the template has no stream-K, and
-    # the measured split-K and odd-K rules beat a forced direct tile.
-    if (enable or bf16) and K % 8 == 0 and not _global_split_k_shape(M, N, K):
+    # Underfilled grids take the occupancy-aware plan, direct or split-K (the
+    # template runs the tlx.ops partial-sum kernel). The template has no stream-K.
+    if (enable or bf16) and not _global_split_k_shape(M, N, K):
         fill = _fill_plan(M, N, K, allow_split=True)
         # 32-row tiles measured slower in the template than in tlx.ops
-        # (279x8192x2048: 0.72 vs 0.85 of hipBLASLt for the incumbent).
-        if (fill is not None and fill.kwargs.get("SPLIT_K", 1) == 1 and not fill.kwargs.get("STREAM_K", False)
-                and fill.kwargs["BLOCK_M"] >= 64):
-            return [fill]
+        # (279x8192x2048: 0.72 vs 0.85 of hipBLASLt for the incumbent), and
+        # split-K past one wave lost to the fallback (677x4096x8192: 230 vs 334 TFLOPS).
+        if (fill is not None and not fill.kwargs.get("STREAM_K", False) and (fill.kwargs["BLOCK_M"] >= 64 or M <= 128)
+                and _split_fill_fits_one_wave(M, N, fill)):
+            if K % 8 == 0:
+                return [fill]
+            # Odd-K rows are only 2-byte aligned: vectorize with packed 8-wide K loads.
+            if _packed_k_loads_fit(fill):
+                fill.kwargs["PACKED_K_LOADS"] = True
+                return [fill]
     return heuristic_config(M, N, K, enable_global_split_k=enable, enable_short_m_tuning=False)

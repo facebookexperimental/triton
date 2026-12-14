@@ -49,16 +49,36 @@ Ignored (not ported):
 - `test/TritonCPU/` lit tests (16 files; no registration needed —
   lit auto-discovers them).
 
+### Sync 2026-11
+
+triton-cpu #311–#345: 21 merged PRs, 19 newly incorporated; #311–#312
+were already present. New PRs: #313–#317, #319–#321, #323–#325, #329–#330,
+#335, #338–#340, #344–#345 (#315 and #340 are partial ports). Source:
+[`274d157b9`](https://github.com/triton-lang/triton-cpu/commit/274d157b94b244d61d69d26e27b8c897d61e75fb).
+New-content commit dates (UTC): 2026-10-02 (#316) to 2026-11-17 (#344).
+CPU sources, tests, and tutorials are copied verbatim except:
+
+- `build.py`/`driver.py`: retain hermetic build, tuple API, and NativeRT export;
+  `compiler.py`: retain `vec_lib=None`, while-to-for uplift, and the ignored
+  fbtriton `Config.multicast` option.
+- Retain scoped LLVM options, `TritonTools` linkage, guarded SLEEF output,
+  host-triple fallback, MLIR/Triton API adaptations, and ordered-scan rejection.
+- Tests: omit absent `test_allow_fp_fusion`; use fbtriton descriptor syntax
+  and CPU device-cache keys.
+
+LLVM and SLEEF pins are unchanged. Validation targets x86.
+
 ## Syncing Timing
 
-`triton/stable` in fbsource is promoted to the next version periodically.
-On each promo, also sync this directory to the latest triton-cpu:
+Sync this directory from triton-cpu every month. Also refresh it when
+`triton/stable` in fbsource is promoted to the next version:
 
 1. Copy `third_party/cpu/` over; it applies mostly verbatim.
 2. Hand-port the in-tree integration below. It has no counterpart in
    triton-cpu and must be reconciled with fbtriton's side on every sync.
 3. Keep the LLVM revision in agreement. Both fbtriton and triton-cpu build
-   on upstream Triton and its pinned LLVM.
+   on upstream Triton and its pinned LLVM. Preserve fbtriton's Meta LLVM
+   manifests as well; its build helpers select those packages when enabled.
 4. Keep the SLEEF revision in `CMakeLists.txt` in sync. CMake fetches the
    pinned revision; offline builds must provide `TRITON_SLEEF_SOURCE_DIR`.
 

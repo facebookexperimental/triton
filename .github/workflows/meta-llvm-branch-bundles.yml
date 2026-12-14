@@ -3,11 +3,6 @@ name: Meta LLVM branch bundles
 on:
   schedule:
     - cron: '17 * * * *'
-  push:
-    branches: [main]
-    paths:
-      - cmake/meta-llvm-build-info.json
-      - cmake/meta-amd-llvm-build-info.json
   workflow_dispatch:
     inputs:
       kind:
@@ -15,11 +10,6 @@ on:
         type: choice
         default: all
         options: [all, core, amd]
-      request_source:
-        description: Track source branches or read explicit build manifests
-        type: choice
-        default: branches
-        options: [branches, manifests]
       publish:
         description: Publish validated immutable bundle assets
         type: boolean
@@ -61,7 +51,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6.0.2
         with:
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
@@ -72,10 +61,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
           KIND: ${{ inputs.kind || 'all' }}
-          REQUEST_SOURCE: ${{ inputs.request_source || 'branches' }}
           PUBLISH: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
         run: python3 .github/scripts/select_meta_llvm_builds.py
 
