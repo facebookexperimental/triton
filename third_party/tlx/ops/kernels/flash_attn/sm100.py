@@ -2186,9 +2186,10 @@ def _attn_bwd_preprocess(O, DO,  #
     off_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     off_hz = tl.program_id(1)
     rows = off_hz * HEAD_DIM * N_CTX + off_m[:, None] * HEAD_DIM
-    # Sum o * dO with explicit FMAs, since implicit FP fusion is off by default. A chunk of
-    # 1024 // BLOCK_M columns is one 16-byte load of O and of dO per thread with 4 warps.
-    CHUNK: tl.constexpr = 1024 // BLOCK_M
+    # Sum o * dO with explicit FMAs, since implicit FP fusion is off by default. Each chunk
+    # covers 128 bytes of every row, one full cache line: narrower chunks read only part of
+    # each 32-byte sector, and this memory-bound kernel then moves up to twice the L2 traffic.
+    CHUNK: tl.constexpr = 1024 // O.dtype.element_ty.primitive_bitwidth
     tl.static_assert(HEAD_DIM % CHUNK == 0)
     acc = tl.zeros([BLOCK_M, CHUNK], tl.float32)
     for c in tl.static_range(0, HEAD_DIM, CHUNK):
