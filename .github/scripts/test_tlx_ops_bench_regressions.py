@@ -373,3 +373,23 @@ def test_a_regression_that_makes_its_case_noisy_is_still_reported():
     statuses = ["ok"] * 8 + ["noisy", "noisy"]
     alerts = regressions.detect_all(series_nights({"a": values}, statuses))
     assert [(a["date"], a["detectors"]) for a in alerts] == [("20261010", ["noise-scaled", "unstable"])]
+
+
+def test_detect_steps_isolates_second_plateau_without_splitting_drift_or_recurring_bands():
+    stacked = [100] * 5 + [92] * 5 + [80, 80, 80]
+    outlier = [100] * 5 + [92] * 5 + [80, 92, 92]
+    drift = [100] * 5 + [98, 96, 94, 92, 90, 88, 86, 84]
+    steps = regressions.detect_steps(series_nights({"stacked": stacked, "outlier": outlier, "drift": drift}))
+    by_key = {k: [s for s in steps if s["key"] == k] for k in ("stacked", "outlier", "drift")}
+
+    assert len(by_key["stacked"]) == 2
+    first, second = by_key["stacked"]
+    assert first["baseline"] == 100 and first["current"] == 92 and first["classification"] == "candidate"
+    assert second["baseline"] == 92 and second["initial_baseline"] == 100 and second["current"] == 80
+    assert second["good_date"] in {"20261006", "20261007", "20261008", "20261009", "20261010"}
+    assert len(by_key["outlier"]) == 1
+    assert len(by_key["drift"]) == 1
+
+    recurring = [100, 100, 92, 92, 100, 100, 92, 92] + [100] * 5 + [92, 92]
+    rec_steps = regressions.detect_steps(series_nights({"bimodal": recurring}))
+    assert len(rec_steps) == 1 and rec_steps[0]["classification"] == "recurring_low"
