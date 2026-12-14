@@ -448,10 +448,11 @@ jobs:
           import sys
           sys.path.insert(0, 'tooling/.github/scripts')
           from tlx_ops_bench_ir_diff import brief
-          from tlx_ops_bench_ledger import apply_verify_results, save_ledger, update_remote_ledger
+          from tlx_ops_bench_ledger import remote_reconcile_and_file, save_ledger
 
           repo = os.environ['GITHUB_REPOSITORY']
           run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          owner_id = f"verify-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
           state_path = pathlib.Path('evidence/state.json')
           state = json.loads(state_path.read_text())
           prepared = json.loads(pathlib.Path('evidence/prepared.json').read_text())
@@ -464,15 +465,19 @@ jobs:
           ledger_file = pathlib.Path(f"evidence/ledger.{context['platform']}.json")
           unreported = state['results'][context['reported']:]
           verify_results = [r for r in unreported if r.get('verify_only')]
+          existing_bisect_issues = {
+              int(s['issue_number'])
+              for s in state.get('specs', [])
+              if not s.get('verify_only') and s.get('issue_number') is not None
+          }
           if verify_results:
               ir_briefs = (
                   {(spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')): brief(ir)}
                   if ir else {}
               )
-              ledger, outcome = update_remote_ledger(
-                  repo, context['platform'],
-                  lambda l: apply_verify_results(l, verify_results, ir_briefs, repo, run_url),
-                  message=f"Record {context['platform']} verification batch",
+              ledger, outcome = remote_reconcile_and_file(
+                  repo, context['platform'], run_url, owner_id=owner_id, results=verify_results, ir_briefs=ir_briefs,
+                  existing_bisect_issues=existing_bisect_issues,
               )
               save_ledger(ledger_file, ledger)
               if outcome['followups']:
