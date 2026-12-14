@@ -30,7 +30,8 @@ LEDGER_BRANCH = "tlx-ops-bench-state"
 DEFAULT_BUDGET = 6
 DEFAULT_MAX_RETRIES = 1
 DEFAULT_ESCALATION_NIGHTS = 5
-DEFAULT_QUEUE_LEASE_HOURS = 12
+DEFAULT_QUEUE_LEASE_HOURS = 30
+DEFAULT_CLAIM_LEASE_MINUTES = 15
 
 
 def ledger_name(platform):
@@ -39,7 +40,7 @@ def ledger_name(platform):
 
 def empty_ledger(platform):
     return {
-        "schema": LEDGER_SCHEMA, "platform": platform, "dispatch_seq": 0, "bucket_cursor": {}, "bisected_issues": [],
+        "schema": LEDGER_SCHEMA, "platform": platform, "dispatch_seq": 0, "bucket_cursor": {}, "pending_followups": {},
         "steps": {}
     }
 
@@ -51,7 +52,7 @@ def _normalize_ledger(data, platform):
     data.setdefault("platform", platform)
     data.setdefault("dispatch_seq", 0)
     data.setdefault("bucket_cursor", {})
-    data.setdefault("bisected_issues", [])
+    data.setdefault("pending_followups", {})
     return data
 
 
@@ -98,7 +99,7 @@ def ensure_state_branch(repo, branch=LEDGER_BRANCH, api=gh):
 
 
 def fetch_remote_ledger(repo, platform, *, branch=LEDGER_BRANCH, api=gh):
-    """Fetch (ledger, blob_sha) from the state branch via GitHub Contents API."""
+    """Fetch (ledger, blob_sha) from the state branch via Contents API, falling back to git/blobs above 1 MB."""
     path = ledger_name(platform)
     try:
         resp = api("GET", f"repos/{repo}/contents/{path}?ref={branch}")
@@ -106,7 +107,11 @@ def fetch_remote_ledger(repo, platform, *, branch=LEDGER_BRANCH, api=gh):
         if _http_status(exc) == 404:
             return empty_ledger(platform), None
         raise
-    raw = base64.b64decode(resp["content"].encode("ascii")).decode("utf-8")
+    encoded = resp.get("content") or ""
+    if not encoded and resp.get("sha"):
+        blob = api("GET", f"repos/{repo}/git/blobs/{resp['sha']}")
+        encoded = blob.get("content") or ""
+    raw = base64.b64decode(encoded.encode("ascii")).decode("utf-8")
     return _normalize_ledger(json.loads(raw), platform), resp["sha"]
 
 
@@ -290,10 +295,15 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
                 elif entry["status"] == "observe_recurring":
                     entry["status"] = "pending"
 
+    for entry in steps.values():
+        if _lease_expired(entry, now_dt, lease_hours):
+            entry["queued_at"] = None
+            entry["status"] = "inconclusive"
+            entry["verification"] = {"status": "inconclusive", "reason": "verification lease expired"}
+
     eligible = [
         entry for entry in steps.values()
         if entry["status"] == "pending" or (entry["status"] == "inconclusive" and entry["retries"] < max_retries)
-        or _lease_expired(entry, now_dt, lease_hours)
     ]
     buckets = {}
     for entry in eligible:
@@ -406,16 +416,45 @@ def _issue_body_with_verification(entries, kind, repo, run_url, commit_dates):
     return base + "\n" + block + "\n\n" + markers
 
 
-def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
-                       lease_hours=DEFAULT_QUEUE_LEASE_HOURS):
-    """Reconcile against existing episode markers, then file grouped same-range reproduced or persistent steps."""
-    now_dt = _utc_now(now)
-    candidates = [
+def _claim_active(entry, now_dt, claim_minutes=DEFAULT_CLAIM_LEASE_MINUTES):
+    owner = entry.get("filing_owner")
+    claimed_at = entry.get("filing_at")
+    if not owner or not claimed_at:
+        return False
+    return (now_dt - _parse_iso(claimed_at)) < datetime.timedelta(minutes=claim_minutes)
+
+
+def _followup_spec(entry, issue_number):
+    spec = entry["spec"]
+    return {
+        "issue_number": issue_number,
+        "op": spec["op"],
+        "direction": spec["direction"],
+        "key": spec["key"],
+        "platform": spec["platform"],
+        "good_sha": spec["good_sha"],
+        "bad_sha": spec["bad_sha"],
+        "required_ratio": spec["required_ratio"],
+        "space": spec.get("space"),
+    }
+
+
+def _eligible_filing_candidates(ledger, escalation_nights, now_dt, lease_hours):
+    return [
         entry for entry in ledger["steps"].values()
         if entry["issue_number"] is None and (entry["status"] == "reproduced" or (
             (entry["status"] in ("inconclusive", "pending") or _lease_expired(entry, now_dt, lease_hours))
             and len(entry["low_dates"]) >= escalation_nights))
     ]
+
+
+def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
+                       lease_hours=DEFAULT_QUEUE_LEASE_HOURS, only_owner=None):
+    """Reconcile against existing episode markers, then file grouped same-range reproduced or persistent steps."""
+    now_dt = _utc_now(now)
+    candidates = _eligible_filing_candidates(ledger, escalation_nights, now_dt, lease_hours)
+    if only_owner is not None:
+        candidates = [e for e in candidates if e.get("filing_owner") == only_owner]
     if not candidates:
         return []
     labelled = api("GET", f"repos/{repo}/issues?state=all&labels=perf-regression&per_page=100", paginate=True)
@@ -435,6 +474,8 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             entry["issue_kind"] = entry["issue_kind"] or kind
             entry["status"] = "filed"
             entry["queued_at"] = None
+            entry["filing_owner"] = None
+            entry["filing_at"] = None
             continue
         gkey = _group_key(entry, kind)
         if gkey in filed_groups:
@@ -442,6 +483,8 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             entry["issue_kind"] = kind
             entry["status"] = "filed"
             entry["queued_at"] = None
+            entry["filing_owner"] = None
+            entry["filing_at"] = None
             continue
         groups.setdefault(gkey, []).append(entry)
 
@@ -449,34 +492,36 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
     commit_dates = {}
     for key, entries in groups.items():
         kind = key[0]
-        spec = entries[0]["spec"]
+        ordered = sorted(entries, key=lambda e: (e["alert"]["cases"][0]["ratio"], e["case_key"], e["step_id"]))
+        spec = ordered[0]["spec"]
         for sha in (spec["good_sha"], spec["bad_sha"]):
             if sha not in commit_dates:
                 commit_dates[sha] = api("GET", f"repos/{repo}/commits/{sha}")["commit"]["committer"]["date"]
-        body = _issue_body_with_verification(entries, kind, repo, run_url, commit_dates)
-        title = issue_title(entries[0]["alert"])
-        if kind == "unattributed" and len(entries) == 1:
-            title = f"{title} ({entries[0]['case_key'].rsplit('/', 1)[-1]})"
+        body = _issue_body_with_verification(ordered, kind, repo, run_url, commit_dates)
+        title = issue_title(ordered[0]["alert"])
+        if kind == "unattributed" and len(ordered) == 1:
+            title = f"{title} ({ordered[0]['case_key'].rsplit('/', 1)[-1]})"
         issue = api("POST", f"repos/{repo}/issues",
                     {"title": title, "body": body, "labels": ["nightly", "perf-regression"]})
-        for entry in entries:
+        for entry in ordered:
             entry["issue_number"] = issue["number"]
             entry["issue_kind"] = kind
             entry["status"] = "filed"
             entry["queued_at"] = None
+            entry["filing_owner"] = None
+            entry["filing_at"] = None
             seen[entry["step_id"]] = issue["number"]
         filed.append({
-            "step_ids": [e["step_id"] for e in entries],
+            "step_ids": [e["step_id"] for e in ordered],
             "issue_number": issue["number"],
             "kind": kind,
             "url": issue["html_url"],
+            "followup": _followup_spec(ordered[0], issue["number"]) if kind == "perf-regression" else None,
         })
     return filed
 
 
-def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
-                         escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None, lease_hours=DEFAULT_QUEUE_LEASE_HOURS):
-    """Record a batch of verify_only results, reconcile once, and queue one follow-up bisect per new issue."""
+def _record_verify_batch(ledger, results, ir_briefs, run_url):
     accepted = []
     for res in results:
         if not res.get("verify_only"):
@@ -501,34 +546,103 @@ def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
         }
         if record_verification(ledger, step_id, attempt, payload):
             accepted.append(step_id)
+    return accepted
 
-    if not accepted:
-        return {"accepted": [], "filed": [], "followups": []}
 
-    filed = reconcile_and_file(ledger, repo, run_url, api=api, escalation_nights=escalation_nights, now=now,
-                               lease_hours=lease_hours)
-    bisected = set(ledger.setdefault("bisected_issues", []))
-    followups = []
-    for step_id in accepted:
-        entry = ledger["steps"][step_id]
-        issue_no = entry.get("issue_number")
-        if entry.get("issue_kind") != "perf-regression" or not issue_no or issue_no in bisected:
+def _claim_candidates(ledger, owner_id, escalation_nights, now_dt, lease_hours):
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    claimed = []
+    for entry in _eligible_filing_candidates(ledger, escalation_nights, now_dt, lease_hours):
+        if _claim_active(entry, now_dt) and entry.get("filing_owner") != owner_id:
             continue
-        bisected.add(issue_no)
-        ledger["bisected_issues"].append(issue_no)
-        spec = entry["spec"]
-        followups.append({
-            "issue_number": issue_no,
-            "op": spec["op"],
-            "direction": spec["direction"],
-            "key": spec["key"],
-            "platform": spec["platform"],
-            "good_sha": spec["good_sha"],
-            "bad_sha": spec["bad_sha"],
-            "required_ratio": spec["required_ratio"],
-            "space": spec.get("space"),
-        })
+        entry["filing_owner"] = owner_id
+        entry["filing_at"] = now_iso
+        claimed.append(entry["step_id"])
+    return claimed
+
+
+def _commit_filed_outcomes(ledger, outcomes, existing_bisect_issues):
+    pending = ledger.setdefault("pending_followups", {})
+    for issue_no in existing_bisect_issues:
+        pending.pop(str(issue_no), None)
+    for step_id, info in outcomes.items():
+        entry = ledger["steps"].get(step_id)
+        if entry is None:
+            continue
+        entry["issue_number"] = info["issue_number"]
+        entry["issue_kind"] = info["issue_kind"]
+        entry["status"] = "filed"
+        entry["queued_at"] = None
+        entry["filing_owner"] = None
+        entry["filing_at"] = None
+    for info in outcomes.values():
+        followup = info.get("followup")
+        if followup and followup["issue_number"] not in existing_bisect_issues:
+            pending.setdefault(str(followup["issue_number"]), followup)
+    return [spec for key, spec in sorted(pending.items()) if int(key) not in existing_bisect_issues]
+
+
+def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
+                         escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None, lease_hours=DEFAULT_QUEUE_LEASE_HOURS,
+                         existing_bisect_issues=()):
+    """Record a batch of verify_only results locally, reconcile once, and return unacked follow-up bisects."""
+    _normalize_ledger(ledger, ledger["platform"])
+    existing = {int(n) for n in existing_bisect_issues if n is not None}
+    accepted = _record_verify_batch(ledger, results, ir_briefs, run_url)
+    filed = reconcile_and_file(ledger, repo, run_url, api=api, escalation_nights=escalation_nights, now=now,
+                               lease_hours=lease_hours) if accepted else []
+    outcomes = {}
+    for item in filed:
+        for sid in item["step_ids"]:
+            outcomes[sid] = {
+                "issue_number": item["issue_number"], "issue_kind": item["kind"], "followup": item["followup"]
+            }
+    followups = _commit_filed_outcomes(ledger, outcomes, existing)
     return {"accepted": accepted, "filed": filed, "followups": followups}
+
+
+def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGER_BRANCH, api=gh,
+                              escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
+                              lease_hours=DEFAULT_QUEUE_LEASE_HOURS, results=(), ir_briefs=None,
+                              existing_bisect_issues=()):
+    """Two-phase CAS: claim candidates under CAS first, POST issues once outside CAS, then commit outcomes under CAS."""
+    now_dt = _utc_now(now)
+    existing = {int(n) for n in existing_bisect_issues if n is not None}
+    ir_briefs = ir_briefs or {}
+
+    def phase1(ledger):
+        accepted = _record_verify_batch(ledger, results, ir_briefs, run_url) if results else []
+        claimed = _claim_candidates(ledger, owner_id, escalation_nights, now_dt, lease_hours)
+        pending = ledger.setdefault("pending_followups", {})
+        for issue_no in existing:
+            pending.pop(str(issue_no), None)
+        return accepted, claimed
+
+    snapshot, (accepted, claimed) = update_remote_ledger(repo, platform, phase1, branch=branch, api=api,
+                                                         message=f"Claim {platform} filing batch ({owner_id})")
+    if not claimed:
+        pending = snapshot.get("pending_followups", {})
+        followups = [spec for k, spec in sorted(pending.items()) if int(k) not in existing]
+        return snapshot, {"accepted": accepted, "filed": [], "followups": followups}
+
+    work = copy.deepcopy(snapshot)
+    filed = reconcile_and_file(work, repo, run_url, api=api, escalation_nights=escalation_nights, now=now_dt,
+                               lease_hours=lease_hours, only_owner=owner_id)
+    followup_by_issue = {item["issue_number"]: item["followup"] for item in filed if item.get("followup")}
+    outcomes = {}
+    for sid in claimed:
+        entry = work["steps"].get(sid)
+        if entry and entry.get("issue_number"):
+            outcomes[sid] = {
+                "issue_number": entry["issue_number"],
+                "issue_kind": entry.get("issue_kind") or "perf-regression",
+                "followup": followup_by_issue.get(entry["issue_number"]),
+            }
+
+    ledger, followups = update_remote_ledger(repo, platform, lambda l: _commit_filed_outcomes(l, outcomes, existing),
+                                             branch=branch, api=api,
+                                             message=f"Commit {platform} filed issues ({owner_id})")
+    return ledger, {"accepted": accepted, "filed": filed, "followups": followups}
 
 
 def main():
@@ -579,10 +693,11 @@ def main():
         print(f"{args.platform}: dispatched {len(specs)} step(s)")
     else:
         if args.remote:
-            ledger, filed = update_remote_ledger(
-                args.repo, args.platform, lambda l: reconcile_and_file(
-                    l, args.repo, args.run_url, escalation_nights=args.escalation_nights, lease_hours=args.lease_hours),
-                branch=args.branch, message=f"Reconcile {args.platform} nightly step ledger")
+            owner_id = f"reconcile-{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+            ledger, outcome = remote_reconcile_and_file(args.repo, args.platform, args.run_url, owner_id=owner_id,
+                                                        branch=args.branch, escalation_nights=args.escalation_nights,
+                                                        lease_hours=args.lease_hours)
+            filed = outcome["filed"]
         else:
             ledger = load_ledger(args.ledger, args.platform)
             filed = reconcile_and_file(ledger, args.repo, args.run_url, escalation_nights=args.escalation_nights,
