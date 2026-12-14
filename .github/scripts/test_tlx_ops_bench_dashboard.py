@@ -601,3 +601,62 @@ def test_read_archive_replays_over_60_nights_while_hot_read_stays_bounded(tmp_pa
     assert len(replayed) == 65
     assert replayed[0]["ops"]["mm"]["cases"][0]["tlx_tflops"] == 100
     assert len(dash.read_archive(str(arch), all_attempts=True)["h100"]) == 66
+
+
+def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unblocks_prune(tmp_path, monkeypatch):
+    hot_assets = {
+        "20261001.h100.json":
+        json.dumps({**bench_night("20261001", "a" * 40, timed("x", 90)), "platform": "h100", "schema": 2}).encode(),
+        "20261002.h100.json":
+        json.dumps({**bench_night("20261002", "b" * 40, timed("x", 95)), "platform": "h100", "schema": 2}).encode(),
+    }
+    sha = lambda b: dash.hashlib.sha256(b).hexdigest()
+    archive_assets = {}
+    deleted = []
+
+    def fake_sh(*cmd):
+        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.TAG}"):
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
+                           for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
+            })
+        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.ARCHIVE_TAG}"):
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
+                           for i, (n, b) in enumerate(sorted(archive_assets.items()), 100)]
+            })
+        if cmd[:3] == ("gh", "release", "download"):
+            tag = cmd[3]
+            name = cmd[cmd.index("--pattern") + 1]
+            target = cmd[cmd.index("--dir") + 1]
+            src = hot_assets if tag == dash.TAG else archive_assets
+            open(os.path.join(target, name), "wb").write(src[name])
+            return ""
+        if cmd[:3] == ("gh", "release", "upload") and cmd[3] == dash.ARCHIVE_TAG:
+            path = cmd[4]
+            name = os.path.basename(path)
+            if "--clobber" not in cmd and name in archive_assets:
+                raise AssertionError(f"clobbered {name}")
+            archive_assets[name] = open(path, "rb").read()
+            return ""
+        if cmd[:4] == ("gh", "api", "-X", "DELETE"):
+            deleted.append(int(cmd[4].rsplit("/", 1)[-1]))
+            return ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(dash, "sh", fake_sh)
+    dash.backfill(SimpleNamespace(dry_run=True))
+    assert archive_assets == {}
+
+    dash.backfill(SimpleNamespace(dry_run=False))
+    expected_name = dash.legacy_archive_asset_name("20261001", "h100", sha(hot_assets["20261001.h100.json"]))
+    assert expected_name in archive_assets
+    canonical = json.loads(archive_assets["canonical.h100.json"])
+    assert canonical["20261001"]["legacy"] is True and "run_id" not in canonical["20261001"]
+
+    # Backfilled legacy assets are readable via read_archive and satisfy fail-closed prune.
+    for n, b in archive_assets.items():
+        (tmp_path / n).write_bytes(b)
+    assert len(dash.read_archive(str(tmp_path))["h100"]) == 2
+    dash.prune(SimpleNamespace(keep=1))
+    assert deleted == [10]
