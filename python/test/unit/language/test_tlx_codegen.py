@@ -1578,6 +1578,30 @@ def _buffer_load_contiguity_kernel(x_ptr, y_ptr):
 
 
 @triton.jit
+def _buffer_load_contiguity_helper(x_ptr, y_ptr, offsets, k, SHIFT: tl.constexpr):
+    if SHIFT:
+        offsets = offsets + k
+    values = tlx.buffer_load(x_ptr, offsets, contiguity=4)
+    tl.store(y_ptr + offsets, values)
+
+
+@triton.jit
+def _buffer_load_contiguity_helper_kernel(x_ptr, y_ptr, k, SHIFT: tl.constexpr, UNPINNED_TOO: tl.constexpr):
+    # Packed MXFP scale pairs [rows, g % 4, g // 4, step]: a thread's first
+    # registers step +1 and +2 bytes, so four contiguous bytes span the last
+    # two tensor dimensions and only the pinned layout establishes them.
+    scale_layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+                                            stride=((4, 8, 16, 32, 64, 128, 256, 512), (1, 2, 1024)))
+    rows = tl.arange(0, 128)
+    offsets = rows[:, None, None, None] * 16 + tl.arange(0, 4)[None, :, None, None] * 4 + \
+        tl.arange(0, 2)[None, None, :, None] * 2 + tl.arange(0, 2)[None, None, None, :]
+    offsets = offsets.to(tl.int32)
+    _buffer_load_contiguity_helper(x_ptr, y_ptr, tlx.require_layout(offsets, scale_layout, pin=True), k, SHIFT)
+    if UNPINNED_TOO:
+        _buffer_load_contiguity_helper(x_ptr + 4096, y_ptr + 4096, offsets, k, SHIFT)
+
+
+@triton.jit
 def _buffer_store_mfma_layout_kernel(
     out_ptr,
     mask_boundary,
@@ -3972,6 +3996,28 @@ def test_buffer_load_contiguity_vectorizes_gfx950():
     assert "buffer_load_dwordx2" in compiled.asm["amdgcn"]
 
 
+@pytest.mark.parametrize("shift", [False, True])
+def test_buffer_load_contiguity_helper_offsets_gfx950(shift):
+    # Helper signatures are encoding-free in the frontend, so pinned offsets
+    # (and arithmetic on them) only regain their layout in TLX fixup.
+    compiled = compile_for_gfx950(
+        _buffer_load_contiguity_helper_kernel,
+        signature={"x_ptr": "*i8", "y_ptr": "*i8", "k": "i32"},
+        constexprs={"SHIFT": shift, "UNPINNED_TOO": False},
+    )
+    assert "tlx.explicit_layout_contiguity" in compiled.asm["ttgir"]
+    assert "buffer_load_dword" in compiled.asm["amdgcn"]
+
+
+def test_buffer_load_contiguity_shared_helper_unpinned_gfx950():
+    with pytest.raises(RuntimeError, match="contiguity 4 exceeds the layout's contiguity 2"):
+        compile_for_gfx950(
+            _buffer_load_contiguity_helper_kernel,
+            signature={"x_ptr": "*i8", "y_ptr": "*i8", "k": "i32"},
+            constexprs={"SHIFT": False, "UNPINNED_TOO": True},
+        )
+
+
 @triton.jit
 def _plain_unaligned_vector_load_kernel(
     x_ptr,
@@ -4001,6 +4047,9 @@ def test_plain_unaligned_vector_load_is_automatic_gfx950(pointer_type, block_siz
     )
 
     assert expected_load in compiled.asm["amdgcn"]
+    # ConvertToBufferOps creates this buffer load long after TLX fixup; plain
+    # Triton code never acquires explicit-layout provenance.
+    assert "tlx.explicit_layout_contiguity" not in compiled.asm["ttgir"]
 
 
 def test_buffer_atomic_contiguity_preserves_layout_gfx950():
@@ -9402,3 +9451,4 @@ def test_attention_backward_causal_split_selection(shape, splits, packed_dq):
 
     config = select_config(shape[-1], *shape[:3], num_cus=192, packed_dq=packed_dq, causal=True)
     assert config == _attention_backward_causal_config(packed_dq, splits)
+

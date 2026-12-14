@@ -369,10 +369,12 @@ void init_triton_tlx_ir(py::module_ &m) {
            })
       .def("has_explicit_layout",
            [](TritonOpBuilder &, Value &v) -> bool {
-             // Ordinary TTIR tensors have no encoding. A TLX layout boundary
-             // (pinned or not) is the frontend source of one.
+             // A user-selected TLX layout (tlx.require_layout, pinned or not,
+             // and the explicit producers that materialize the same boundary)
+             // carries the TLX-owned #tlx.no_verify_layout placeholder through
+             // TTIR. Concrete TritonGPU encodings are not that selection.
              auto type = dyn_cast<RankedTensorType>(v.getType());
-             return type && type.getEncoding();
+             return type && tlx::hasNoVerifyLayout(type.getEncoding());
            })
       .def(
           "create_splat_with_layout",
