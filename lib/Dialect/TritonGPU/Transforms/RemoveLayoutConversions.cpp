@@ -1778,9 +1778,9 @@ LogicalResult LayoutPropagation::resolveWarpPredicateIslands() {
   return failure(walkResult.wasInterrupted());
 }
 
-// Whether `funcOp` has a TMEM accumulator, or will get one: a tt.dot on a target
-// where AccelerateMatmul lowers dots to tcgen05 MMAs (compute capability 100 up
-// to, not including, 120).
+// Whether `funcOp` has a TMEM accumulator, or will get one: a tt.dot on a
+// target where AccelerateMatmul lowers dots to tcgen05 MMAs (compute capability
+// 100 up to, not including, 120).
 static bool isTmemAccumulatorKernel(Operation *funcOp) {
   bool hasTmemLoad = false;
   funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
