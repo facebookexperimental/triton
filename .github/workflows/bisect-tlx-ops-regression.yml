@@ -448,13 +448,7 @@ jobs:
           import sys
           sys.path.insert(0, 'tooling/.github/scripts')
           from tlx_ops_bench_ir_diff import brief
-          from tlx_ops_bench_ledger import (
-              download_release_ledger,
-              reconcile_and_file,
-              record_verification,
-              save_ledger,
-              upload_release_ledger,
-          )
+          from tlx_ops_bench_ledger import apply_verify_results, save_ledger, update_remote_ledger
 
           repo = os.environ['GITHUB_REPOSITORY']
           run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
@@ -468,37 +462,26 @@ jobs:
           context_path = pathlib.Path('evidence/inputs.json')
           context = json.loads(context_path.read_text())
           ledger_file = pathlib.Path(f"evidence/ledger.{context['platform']}.json")
-          ledger = None
-          for result in state['results'][context['reported']:]:
+          unreported = state['results'][context['reported']:]
+          verify_results = [r for r in unreported if r.get('verify_only')]
+          if verify_results:
+              ir_briefs = (
+                  {(spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')): brief(ir)}
+                  if ir else {}
+              )
+              ledger, outcome = update_remote_ledger(
+                  repo, context['platform'],
+                  lambda l: apply_verify_results(l, verify_results, ir_briefs, repo, run_url),
+                  message=f"Record {context['platform']} verification batch",
+              )
+              save_ledger(ledger_file, ledger)
+              if outcome['followups']:
+                  state['specs'].extend(outcome['followups'])
+                  state_path.write_text(json.dumps(state))
+          for result in unreported:
               if result.get('verify_only'):
-                  if ledger is None:
-                      ledger = download_release_ledger(context['platform'], ledger_file)
-                  ir_brief = (brief(ir) if ir and (result.get('good_sha'), result.get('bad_sha'))
-                              == (spec.get('good_sha'), spec.get('bad_sha')) else None)
-                  payload = {
-                      'status': result['status'],
-                      'reason': result.get('reason'),
-                      'good_tflops': result.get('good_tflops'),
-                      'bad_tflops': result.get('bad_tflops'),
-                      'ratio': result.get('ratio'),
-                      'required_ratio': result.get('required_ratio'),
-                      'run_url': run_url,
-                      'ir_brief': ir_brief,
-                  }
-                  record_verification(ledger, result['step_id'], result['attempt'], payload)
-                  reconcile_and_file(ledger, repo, run_url)
-                  entry = ledger['steps'].get(result['step_id']) or {}
-                  if result['status'] == 'reproduced' and entry.get('issue_number'):
-                      followup = {
-                          k: result[k]
-                          for k in ('op', 'direction', 'key', 'platform', 'good_sha', 'bad_sha', 'required_ratio',
-                                    'space') if k in result
-                      }
-                      followup['issue_number'] = entry['issue_number']
-                      state['specs'].append(followup)
                   context['reported'] += 1
                   context_path.write_text(json.dumps(context))
-                  state_path.write_text(json.dumps(state))
                   continue
               number = int(result['issue_number'])
               lines = [f"Performance bisection result: {result['status']}. [Run and evidence]({run_url}).",
@@ -509,7 +492,8 @@ jobs:
               if result.get('reason'):
                   lines.append(result['reason'])
               # The IR comparison is for this round's endpoints; attach it only to the result they belong to.
-              if ir and (result.get('good_sha'), result.get('bad_sha')) == (spec.get('good_sha'), spec.get('bad_sha')):
+              if ir and (result.get('op'), result.get('key'), result.get('good_sha'), result.get('bad_sha')) == (
+                      spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')):
                   lines.append(brief(ir))
               if commit_ir and result.get('first_bad_sha') and result['first_bad_sha'] == prepared.get('first_bad_sha'):
                   lines.append(brief(commit_ir, label='First bad commit against its parent'))
@@ -517,9 +501,6 @@ jobs:
                              input=json.dumps({'body': '\n\n'.join(lines)}), text=True, check=True)
               context['reported'] += 1
               context_path.write_text(json.dumps(context))
-          if ledger is not None:
-              save_ledger(ledger_file, ledger)
-              upload_release_ledger(context['platform'], ledger_file)
           PY
       - uses: actions/upload-artifact@v4
         with:
