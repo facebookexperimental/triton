@@ -2236,3 +2236,77 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#one = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#part_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#bar_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!part = !ttg.memdesc<1x1xf32, #part_shared, #ttg.shared_memory, mutable>
+!parts = !ttg.memdesc<4x1x1xf32, #part_shared, #ttg.shared_memory, mutable>
+!xbar = !ttg.memdesc<1xi64, #bar_shared, #ttg.shared_memory, mutable>
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A cluster exchange: a CTA stores its partial into its own slot, then into
+  // that slot of every peer. Each write to the slot carries the same value, so
+  // the peers' stores need no rendezvous after the local one or each other.
+  // CHECK-LABEL: @remote_stores_of_stored_value
+  tt.func @remote_stores_of_stored_value(%v: tensor<1x1xf32, #one>, %rank: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %parts = ttg.local_alloc : () -> !parts
+    %bar = ttg.local_alloc : () -> !xbar
+    %mine = ttg.memdesc_index %parts[%rank] : !parts -> !part
+    // CHECK: ttg.local_store
+    // CHECK-NOT: ttg.barrier
+    // CHECK: ttg.async_remote_shmem_store
+    // CHECK-NOT: ttg.barrier
+    // CHECK: ttg.async_remote_shmem_store
+    // CHECK-NOT: ttg.barrier
+    // CHECK: tt.return
+    ttg.local_store %v, %mine : tensor<1x1xf32, #one> -> !part
+    %to0 = arith.cmpi ne, %rank, %c0 : i32
+    scf.if %to0 {
+      ttg.async_remote_shmem_store %v, rank %c0, %mine barrier %bar : tensor<1x1xf32, #one> -> !part barrier_ty !xbar
+    }
+    %to1 = arith.cmpi ne, %rank, %c1 : i32
+    scf.if %to1 {
+      ttg.async_remote_shmem_store %v, rank %c1, %mine barrier %bar : tensor<1x1xf32, #one> -> !part barrier_ty !xbar
+    }
+    tt.return
+  }
+
+  // Another value: the executing CTA's slot may receive both, from different
+  // threads, so the remote store waits for the local one.
+  // CHECK-LABEL: @remote_store_of_other_value
+  tt.func @remote_store_of_other_value(%v: tensor<1x1xf32, #one>, %w: tensor<1x1xf32, #one>, %rank: i32) {
+    %c0 = arith.constant 0 : i32
+    %parts = ttg.local_alloc : () -> !parts
+    %bar = ttg.local_alloc : () -> !xbar
+    %mine = ttg.memdesc_index %parts[%rank] : !parts -> !part
+    // CHECK: ttg.local_store
+    // CHECK: ttg.barrier local
+    // CHECK: ttg.async_remote_shmem_store
+    ttg.local_store %v, %mine : tensor<1x1xf32, #one> -> !part
+    ttg.async_remote_shmem_store %w, rank %c0, %mine barrier %bar : tensor<1x1xf32, #one> -> !part barrier_ty !xbar
+    tt.return
+  }
+
+  // A view computed under the branch is not proven to be the stored one.
+  // CHECK-LABEL: @remote_store_view_in_branch
+  tt.func @remote_store_view_in_branch(%v: tensor<1x1xf32, #one>, %rank: i32, %cond: i1) {
+    %c0 = arith.constant 0 : i32
+    %parts = ttg.local_alloc : () -> !parts
+    %bar = ttg.local_alloc : () -> !xbar
+    %mine = ttg.memdesc_index %parts[%rank] : !parts -> !part
+    // CHECK: ttg.local_store
+    // CHECK: ttg.barrier local
+    // CHECK: ttg.async_remote_shmem_store
+    ttg.local_store %v, %mine : tensor<1x1xf32, #one> -> !part
+    scf.if %cond {
+      %view = ttg.memdesc_index %parts[%rank] : !parts -> !part
+      ttg.async_remote_shmem_store %v, rank %c0, %view barrier %bar : tensor<1x1xf32, #one> -> !part barrier_ty !xbar
+    }
+    tt.return
+  }
+}

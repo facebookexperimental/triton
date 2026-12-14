@@ -7,6 +7,8 @@ def TritonCPU_Dialect : Dialect {
   let name = "triton_cpu";
 
   let cppNamespace = "::mlir::triton::cpu";
+
+  // Preserve the existing attr-dict syntax for inherent attributes.
   let useStrictPropertiesInAssemblyFormat = 0;
 
   let hasOperationAttrVerify = 1;

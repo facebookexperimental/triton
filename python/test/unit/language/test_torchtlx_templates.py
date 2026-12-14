@@ -3,6 +3,7 @@ import contextlib
 import functools
 import inspect
 import re
+import types
 import unittest
 from unittest import mock
 
@@ -65,6 +66,29 @@ def is_gfx950() -> bool:
 def is_gfx942() -> bool:
     """True on AMD MI300X (gfx942), where direct-load TorchTLX GEMM runs."""
     return current_target().is_gfx942
+
+
+def is_gfx1250() -> bool:
+    """True on AMD MI450X (gfx1250), where the TDM TorchTLX GEMM runs."""
+    return current_target().is_gfx1250
+
+
+def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16):
+    """mm/addmm operands for the gfx1250 TDM template.
+
+    TDM needs 128-byte aligned rows, so ragged K (and ragged N for row-major B)
+    are views into an allocation padded to 64 columns. The padding holds random
+    data, so a load that does not zero-fill the tail changes the result.
+    """
+
+    def padded(rows, cols):
+        return torch.randn((rows, -(-cols // 64) * 64), device=GPU_TYPE, dtype=dtype)[:, :cols]
+
+    a = padded(m, k)
+    b = padded(n, k).t() if col_major_b else padded(k, n)
+    if op_name == "mm":
+        return a, b
+    return torch.randn((n, ), device=GPU_TYPE, dtype=dtype), a, b
 
 
 def is_hopper() -> bool:
@@ -656,18 +680,44 @@ class TestLocalBufferRetention(TestCase):
 @instantiate_parametrized_tests
 class TestTLXTemplates(TestCase):
 
+    @staticmethod
+    def _amd_target(arch=None):
+        return types.SimpleNamespace(**{f"is_{a}": a == arch for a in ("gfx942", "gfx950", "gfx1250")})
+
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_tlx_amd_arch_predicates(self):
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
 
-        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(
-                torch.cuda,
-                "get_device_properties",
-                return_value=mock.Mock(gcnArchName="gfx950:sramecc+:xnack-"),
-        ), mock.patch.object(_tlx_registry, "current_target") as target:
-            target.return_value.is_gfx942 = True
-            self.assertIs(_tlx_registry._is_gfx950(), True)
-            self.assertIs(_tlx_registry._is_gfx942(), True)
+        for arch, hip in (("gfx942", "6.0"), ("gfx950", "6.0"), (None, "6.0"), ("gfx950", None)):
+            with mock.patch.object(torch.version, "hip", hip), mock.patch.object(_tlx_registry, "current_target",
+                                                                                 return_value=self._amd_target(arch)):
+                self.assertIs(_tlx_registry._is_gfx942(), hip is not None and arch == "gfx942")
+                self.assertIs(_tlx_registry._is_gfx950(), hip is not None and arch == "gfx950")
+        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(_tlx_registry, "current_target",
+                                                                               return_value=types.SimpleNamespace()):
+            self.assertIs(_tlx_registry._is_gfx950(), False)
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_gfx950_only_templates_offered_only_on_gfx950(self):
+        from torch._inductor.kernel.bmm import bmm_template
+        from torch._inductor.kernel.mm import mm_template
+        from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
+
+        gfx950_only = {
+            "mm": {_tlx_mm.gfx950_mm_extern, _tlx_mm.gfx950_mm_persistent_template},
+            "addmm": {_tlx_mm.gfx950_addmm_warppipe_template, _tlx_mm.gfx950_addmm_interwave_template},
+            "bmm": {_tlx_mm.gfx950_bmm_warppipe_template, _tlx_mm.amd_bmm_shared_a_template},
+        }
+        for arch in ("gfx942", "gfx950", None):
+            for op_name, expected in gfx950_only.items():
+                stock = bmm_template if op_name == "bmm" else mm_template
+                with self.subTest(arch=arch, op=op_name), mock.patch.object(_tlx_mm, "current_target",
+                                                                            return_value=self._amd_target(arch)):
+                    offered = set(_tlx_mm._append_tlx_amd([stock], op_name))
+                    if arch == "gfx950":
+                        self.assertLessEqual(expected, offered)
+                    else:
+                        self.assertFalse(expected & offered)
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_blackwell_gemm_ws_grid_pads_m_tiles_to_cluster(self):
@@ -1039,6 +1089,127 @@ class TestTLXTemplates(TestCase):
         # Inductor names a kernel lowered from a TLX template triton_tem_fused_tlx_<op>.
         self.assertIn(f"tem_fused_tlx_{op_name}", "\n".join(code))
 
+    @contextlib.contextmanager
+    def _gfx1250_tdm_compile(self, mode="force"):
+        torch._dynamo.reset()
+        with config.patch({
+                "triton.tlx_mode": mode,
+                "max_autotune": True,
+                "fx_graph_cache": False,
+                "fx_graph_remote_cache": False,
+        }):
+            yield
+
+    def _check_gfx1250_tdm(self, op_name, m, n, k, col_major_b, dtype=torch.float16, atol=0.05):
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype)
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        actual, code = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, fn(*args), atol=atol, rtol=0.05)
+        self.assertIn(f"tlx_gfx1250_{op_name}_tdm", "\n".join(code))
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize("col_major_b", (False, True))
+    @parametrize(
+        "shape",
+        ((1024, 1024, 512),  # no tails
+         (1000, 1024, 512),  # M tail
+         (1024, 1000, 512),  # N tail
+         (1024, 1024, 4160),  # K tail on the BLOCK_K=128 tile, contiguous rows
+         (1024, 1024, 520),  # K tail on every tile, padded rows
+         (1000, 1000, 520),  # M, N and K tails together
+         (100, 72, 4160),  # M and N smaller than one tile
+         (256, 256, 128),  # K_ITERS == NUM_BUFFERS: steady-state loop never runs
+         ),
+    )
+    def test_tlx_gfx1250_tdm_template(self, op_name, col_major_b, shape) -> None:
+        with self._gfx1250_tdm_compile():
+            self._check_gfx1250_tdm(op_name, *shape, col_major_b)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize("col_major_b", (False, True))
+    def test_tlx_gfx1250_tdm_template_bf16(self, op_name, col_major_b) -> None:
+        # bf16 output rounding: |C| reaches ~100 at K=4160.
+        with self._gfx1250_tdm_compile():
+            self._check_gfx1250_tdm(op_name, 1000, 1000, 4160, col_major_b, torch.bfloat16, atol=1.0)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("col_major_b", (False, True))
+    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b) -> None:
+        # Autotune only proves the winner. Compile each config alone so a config
+        # that reads past a tail cannot hide behind a faster correct one.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic
+        get_configs = _tlx_registry._Gfx1250MMTDMTemplateConfigHeuristic._get_template_configs_impl
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b)
+        expected = torch.mm(*args)
+        idx = 0
+        while True:
+
+            def _only_idx(instance, kernel_inputs, op_name, idx=idx):
+                for i, kwargs in enumerate(get_configs(instance, kernel_inputs, op_name)):
+                    if i == idx:
+                        yield kwargs
+
+            with self._gfx1250_tdm_compile(), mock.patch.object(heuristic, "_get_template_configs_impl", _only_idx):
+                actual, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), *args)
+            # Past the last config the template is no longer offered and force
+            # mode falls back to the non-TLX choice.
+            if "tlx_gfx1250_mm_tdm" not in "\n".join(code):
+                break
+            with self.subTest(config=idx):
+                torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+            idx += 1
+        # Column-major B: 3 BLOCK_K=64 tiles x 2 paddings + 1 BLOCK_K=128 tile, each
+        # with and without WMMA queuing. Row-major B: 4 tiles x 2.
+        self.assertEqual(idx, 14 if col_major_b else 8)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    def test_tlx_gfx1250_tdm_dynamic_m_does_not_recompile(self, op_name) -> None:
+        from torch._dynamo.utils import counters
+
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        compiled = torch.compile(fn, fullgraph=True, dynamic=None)
+        with self._gfx1250_tdm_compile():
+            counters.clear()
+            for i, m in enumerate((1000, 1536, 333)):
+                args = _gfx1250_tdm_args(op_name, m, 1024, 512, col_major_b=True)
+                torch._dynamo.mark_dynamic(args[-2], 0)
+                # run_and_get_code resets dynamo, so only the first call may use it.
+                if i == 0:
+                    actual, code = run_and_get_code(compiled, *args)
+                    self.assertIn(f"tlx_gfx1250_{op_name}_tdm", "\n".join(code))
+                else:
+                    actual = compiled(*args)
+                torch.testing.assert_close(actual, fn(*args), atol=0.05, rtol=0.05)
+        self.assertEqual(counters["stats"]["unique_graphs"], 1)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    def test_tlx_gfx1250_tdm_not_offered(self) -> None:
+
+        def code_for(a, b):
+            torch._dynamo.reset()
+            _, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), a, b)
+            return "\n".join(code)
+
+        def randn(*shape):
+            return torch.randn(shape, device=GPU_TYPE, dtype=torch.float16)
+
+        with self._gfx1250_tdm_compile(mode="allow"):
+            with self.subTest("contiguous K=1894: rows not 128-byte aligned"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 1894), randn(1024, 1894).t()))
+            with self.subTest("K=100: below NUM_BUFFERS * BLOCK_K"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm",
+                                 code_for(*_gfx1250_tdm_args("mm", 1024, 1024, 100, col_major_b=True)))
+            with self.subTest("fp32"):
+                self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 512).float(), randn(512, 1024).float()))
+
     @unittest.skipIf(not is_gfx942(), "Need AMD MI300X (gfx942)")
     @parametrize("shape", ((440, 4096, 1093), (902, 4096, 1091), (440, 4096, 2048), (2020, 4096, 1091),
                            (2020, 2048, 371), (2020, 4096, 6656)))
@@ -1353,6 +1524,68 @@ class TestTLXTemplates(TestCase):
         if mode == "force":
             self.assertIn("triton_tem_fused_tlx_mm", "\n".join(code))
 
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_tlx_matmul_ws_tma_staging_sized_by_output_dtype(self):
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.BlackwellGemmWSConfigHeuristic
+        template_kwargs = {
+            "BLOCK_M": 128,
+            "BLOCK_N": 256,
+            "BLOCK_K": 64,
+            "NUM_SMEM_BUFFERS": 3,
+            "NUM_TMEM_BUFFERS": 2,
+            "NUM_MMA_GROUPS": 1,
+            "NUM_CTAS": 1,
+            "EPILOGUE_SUBTILE": 2,
+            "SPLIT_K": 1,
+        }
+        tma = [kw["TMA_EPILOGUE_STORE"] for kw in heuristic._yield_tma_variants(template_kwargs)]
+        tma_fp32 = [kw["TMA_EPILOGUE_STORE"] for kw in heuristic._yield_tma_variants(template_kwargs, out_elem_bytes=4)]
+        self.assertEqual((tma, tma_fp32), ([1], [0]))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("epilogue", ("plain", "smem_tight_1cta"))
+    def test_tlx_matmul_ws_tma_epilogue_stores_output_dtype(self, epilogue):
+        # bf16 GEMM + .float(): a widening cast is not fused into the TMA epilogue, which would skip the
+        # template's bf16 rounding; the bf16 TMA epilogue must still fit in SMEM and match eager.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic_config = {
+            "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "NUM_SMEM_BUFFERS": 3,
+            "NUM_TMEM_BUFFERS": 2, "NUM_MMA_GROUPS": 1, "EPILOGUE_SUBTILE": 1, "NUM_CTAS": 1, "SPLIT_K": 1
+        }
+        if epilogue == "smem_tight_1cta":
+            heuristic_config.update(BLOCK_SIZE_N=256, EPILOGUE_SUBTILE=2)
+
+        a = torch.randn(2048, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(1024, 2048, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def mm_to_fp32(a, b):
+            return (a @ b).float()
+
+        with (
+                mock.patch.object(_tlx_registry, "get_heuristic_config",
+                                  lambda *args, **kwargs: dict(heuristic_config)),
+                tlx_config.patch(use_heuristic_config=True),
+                config.patch({
+                    "triton.tlx_mode": "force",
+                    "force_disable_caches": True,
+                    "enable_caching_generated_triton_templates": False,
+                }),
+        ):
+            actual, code = run_and_get_code(torch.compile(mm_to_fp32), a, b)
+
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual, (a @ b).float(), atol=2e-5, rtol=2e-5)
+        generated = "\n".join(code)
+        self.assertIn("async_descriptor_store(desc_c", generated)
+        self.assertIn("triton_poi_", generated)
+
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
@@ -1462,6 +1695,47 @@ class TestTLXTemplates(TestCase):
 
         torch.testing.assert_close(actual, a @ b, atol=2e-2, rtol=2e-2)
         self.assertIn("extern_kernels.tlx_gfx950_mm", "\n".join(code))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("benchmark_fusion", (False, True))
+    @parametrize("case", ("live_output", "two_outputs", "chain_output", "wider_dtype", "fp8_output"))
+    def test_tlx_matmul_ws_tma_epilogue_store(self, case: str, benchmark_fusion: bool):
+        """TMA_EPILOGUE_STORE stores only the fused result; other epilogues must not fuse."""
+        cases = {
+            "live_output": lambda o: (o * 2, o),
+            "two_outputs": lambda o: (o * 2, o * 3),
+            "chain_output": lambda o: (o * 2, o * 2 + 1),
+            "wider_dtype": lambda o: (o.float(), ),
+            "fp8_output": lambda o: (o.to(torch.float8_e4m3fn), ),
+        }
+
+        def fn(a, b):
+            return cases[case](torch.mm(a, b))
+
+        # The heuristic picks SPLIT_K=1 and TMA_EPILOGUE_STORE=1 for this shape.
+        M, K, N = 5139, 256, 512
+        a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        with config.patch({
+                "triton.tlx_mode": "force",
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "benchmark_epilogue_fusion": benchmark_fusion,
+                "force_disable_caches": True,
+                "enable_caching_generated_triton_templates": False,
+        }):
+            actual, code = run_and_get_code(torch.compile(fn), a, b)
+
+        self.assertIn("tlx.async_descriptor_store(desc_c", "\n".join(code))
+        expected = [e.to(x.dtype).float() for e, x in zip(cases[case](torch.mm(a.float(), b.float())), actual)]
+        # An unstored or mis-stored output is off by O(100); output rounding is
+        # <= 0.5 for bf16 and one e4m3 step (12.5%) for fp8.
+        rtol = 0.13 if case == "fp8_output" else 0.02
+        torch.testing.assert_close([x.float() for x in actual], expected, atol=0.5, rtol=rtol)
 
     @unittest.skipIf(
         not is_gfx950(),
@@ -3880,8 +4154,30 @@ class TestMaybeOverrideBestChoice(TestCase):
         # Autotune ranked TLX first; warm back-to-back timing shows hipBLASLt faster.
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
         extern_choice = self._make_choice("addmm", is_extern=True)
-        pick = self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
+        pick = self._unfused_pick({tlx_choice: 0.0350, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
         self.assertIs(pick, extern_choice)
+
+    def test_unfused_autotune_near_tie_skips_retime(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 0.0367, extern_choice: 0.0371}
+        with mock.patch.object(registry, "_steady_state_ms") as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], extern_choice)
+        retime.assert_not_called()
+
+    def test_unfused_autotune_speedup_at_bar_still_retimes(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 1.0, extern_choice: registry._GFX942_STEADY_MIN_SPEEDUP}
+        with mock.patch.object(registry, "_steady_state_ms", return_value=(1.0, 1.1)) as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], tlx_choice)
+        retime.assert_called_once()
 
     def test_unfused_steady_retime_keeps_tlx(self):
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
@@ -3902,7 +4198,7 @@ class TestMaybeOverrideBestChoice(TestCase):
         extern_choice = self._make_choice("addmm", is_extern=True)
         counters.clear()
         for steady in ((0.0, 0.0293), (float("nan"), 0.0293), (0.0350, float("inf"))):
-            self.assertIs(self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=steady), extern_choice)
+            self.assertIs(self._unfused_pick({tlx_choice: 0.0360, extern_choice: 0.0371}, steady=steady), extern_choice)
         self.assertEqual(counters["inductor"]["tlx_gfx942_steady_retime_failed"], 3)
         self.assertIs(self._unfused_pick({tlx_choice: 0.0, extern_choice: 0.0371}, steady=(0.0, 0.0293)), extern_choice)
 
@@ -5606,12 +5902,12 @@ class TestResourceModel(TestCase):
         from triton.language.extra.tlx.hw.resources import BLACKWELL_WS_GEMM
 
         tile = self._tile()
-        # A: 128*64*2*4, B: 64*128*2*4, epilog: 128*(128/2)*2, barriers: 4*1*8
-        expected = 65536 + 65536 + 16384 + 32
+        # A: 128*64*2*4, B: 64*128*2*4, epilog: max(1, 2)*128*(128/2)*2, barriers: 4*1*8
+        expected = 65536 + 65536 + 32768 + 32
         self.assertEqual(BLACKWELL_WS_GEMM.estimate_smem(tile, charge_epilogue=True), expected)
         self.assertEqual(
             BLACKWELL_WS_GEMM.estimate_smem(tile, charge_epilogue=False),
-            expected - 16384,
+            expected - 32768,
         )
 
     def test_blackwell_smem_two_cta_halves_b_and_doubles_barriers(self):
@@ -5958,10 +6254,12 @@ class TestTargetDetection(TestCase):
             Gfx942,
             Gfx950,
             Gfx1250,
+            Sm80,
             Sm90,
             Sm100,
         )
 
+        self.assertTrue(issubclass(Sm90, Sm80))
         self.assertTrue(issubclass(Sm100, Sm90))
         self.assertTrue(issubclass(Gfx950, Gfx942))
         # gfx1250 is a separate lineage, so it cannot inherit CDNA4's facts.
@@ -5974,7 +6272,7 @@ class TestTargetDetection(TestCase):
         from triton.language.extra.tlx.hw.resources import has_tmem
 
         self.assertTrue(has_tmem(Sm100))
-        for spec in (Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
+        for spec in (Sm80, Sm90, Gfx942, Gfx950, Gfx1250):  # Rubin inherits Sm100's
             self.assertFalse(has_tmem(spec), spec.__name__)
             with self.assertRaises(AttributeError):
                 spec.tmem_columns()
@@ -6115,9 +6413,9 @@ def _rel_l2(out, ref):
 class TestSdpaToFlex(TestCase):
     """tlx_config.sdpa_to_flex: SDPA flash attention lowered through flex on sm90.
 
-    Eligible calls (sm90, tlx_mode, bf16/fp16, D in {80, 96}, Lq <= 32, no dropout, not
-    causal) must reach the flex template in fwd and bwd and match stock PT2; others keep
-    the aten fallback.
+    Eligible calls (sm90, tlx_mode, bf16/fp16, D in {80, 96, 128}, Lq <= 64, no dropout,
+    not causal) must reach the flex template in fwd and bwd and match stock PT2; others
+    keep the aten fallback.
     The flag is set process-wide because the lazy backward compile reads it.
     """
 
@@ -6154,6 +6452,10 @@ class TestSdpaToFlex(TestCase):
         (32, 200, 96, True),
         (16, 100, 80, True),
         (32, 1536, 80, False),
+        (8, 200, 128, True),
+        (24, 24, 128, False),
+        (40, 200, 96, False),
+        (64, 2000, 128, False),
     ))
     @parametrize("backend", ("flash", "cudnn"))
     def test_routes_eligible(self, Lq, Lkv, D, shared_kv, backend):
@@ -6195,7 +6497,7 @@ class TestSdpaToFlex(TestCase):
     def test_ineligible_keeps_fallback(self):
         import triton.language.extra.tlx.inductor.registry  # noqa: F401
 
-        q, kv = self._inputs(8, 32, 200, 128)
+        q, kv = self._inputs(8, 32, 200, 64)
         _, _, code = self._compile_fw_bw(self._sdpa_shared_kv, q, kv, routed=True)
         self.assertRegex(code, _SDPA_FWD_CALL)
 
@@ -6214,7 +6516,7 @@ class TestSdpaToFlex(TestCase):
         )
         self.assertRegex(code, _SDPA_FWD_CALL)
 
-        q, kv = self._inputs(8, 64, 1536, 80)
+        q, kv = self._inputs(8, 65, 1536, 80)
         _, _, code = self._compile_fw_bw(self._sdpa_shared_kv, q, kv, routed=True)
         self.assertRegex(code, _SDPA_FWD_CALL)
 
@@ -6255,7 +6557,7 @@ class TestSdpaToFlex(TestCase):
 
     @unittest.skipIf(not is_hopper(), "Need H100 (sm90)")
     @unittest.skipIf(not has_tlx(), "TLX not available")
-    @parametrize("Lq,Lkv,D", ((32, 1920, 80), (32, 200, 96), (16, 100, 80)))
+    @parametrize("Lq,Lkv,D", ((32, 1920, 80), (32, 200, 96), (16, 100, 80), (8, 200, 128)))
     def test_kv_sum_writes_dk_plus_dv_once(self, Lq, Lkv, D):
         import triton.language.extra.tlx.inductor.registry  # noqa: F401
 
@@ -6486,6 +6788,116 @@ class TestSm90FlexBackward(TestCase):
         # GQA and Q_LEN > 64.
         self._check(*self._inputs(4, 4, 32, 300, 80, False, Hkv=1), eligible=False, enable_gqa=True)
         self._check(*self._inputs(4, 2, 96, 300, 80, False), eligible=False)
+
+
+@unittest.skipIf(not has_tlx(), "TLX not available")
+class TestGfx1250TDMHeuristic(TestCase):
+    """Config selection for the gfx1250 TDM template. Needs no MI450X."""
+
+    def _configs(self, a, b, dtype=torch.float16, sizevars=None):
+        """Configs for mm(a, b); a and b are (size, stride[, offset]) tuples."""
+        from torch._inductor.kernel_inputs import MMKernelInputs
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        device = torch.device("cuda")
+        inputs = MMKernelInputs(
+            [ir.Buffer(name=name, layout=ir.FixedLayout(device, dtype, *spec)) for name, spec in (("a", a), ("b", b))])
+        graph = mock.Mock(sizevars=sizevars or SizeVarAllocator(), unaligned_buffers=set())
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic()
+        with (
+                V.set_graph_handler(graph),
+                mock.patch.object(_tlx_registry, "current_target") as target,
+                mock.patch.object(_tlx_registry, "_gfx1250_tdm_device", return_value=True),
+        ):
+            target.return_value.is_gfx1250 = True
+            return list(heuristic._get_template_configs_impl(inputs, "mm"))
+
+    @staticmethod
+    def _tiles(configs):
+        return [(c["BLOCK_K"], c["B_PAD"]) for c in configs]
+
+    def test_column_major_b_skips_duplicate_padding(self) -> None:
+        # [128:+8] and [BLOCK_K:+8] are the same layout when BLOCK_K == 128.
+        configs = self._configs(((1024, 4096), (4096, 1)), ((4096, 1024), (1, 4096)))
+        tiles = self._tiles(configs)
+        self.assertEqual(sorted(set(p for bk, p in tiles if bk == 128)), [1])
+        self.assertEqual(sorted(set(p for bk, p in tiles if bk == 64)), [1, 2])
+        self.assertEqual(len(tiles), len(set(map(str, configs))))
+        self.assertEqual(len(configs), 14)
+
+    def test_row_major_b_has_no_padding_variants(self) -> None:
+        configs = self._configs(((1024, 4096), (4096, 1)), ((4096, 1024), (1024, 1)))
+        self.assertEqual({p for _, p in self._tiles(configs)}, {0})
+        self.assertEqual(len(configs), 8)
+
+    def test_k_tail_is_offered(self) -> None:
+        # K=520 in rows padded to 576: every tile has a K tail; the template
+        # zero-fills it, so the heuristic must still offer all tiles.
+        configs = self._configs(((1000, 520), (576, 1)), ((520, 1000), (1, 576)))
+        self.assertEqual(len(configs), 14)
+
+    def test_small_k_drops_tiles_that_cannot_fill_the_ring(self) -> None:
+        configs = self._configs(((1024, 192), (192, 1)), ((192, 1024), (1024, 1)))
+        self.assertEqual({bk for bk, _ in self._tiles(configs)}, {64})
+        self.assertEqual(self._configs(((1024, 64), (64, 1)), ((64, 1024), (1024, 1))), [])
+
+    def test_rejects_unsupported_operands(self) -> None:
+        for name, a, b, dtype in (
+            ("fp32", ((1024, 512), (512, 1)), ((512, 1024), (1024, 1)), torch.float32),
+            ("unaligned rows", ((1024, 1894), (1894, 1)), ((1894, 1024), (1, 1894)), torch.float16),
+            ("column-major A", ((1024, 512), (1, 1024)), ((512, 1024), (1024, 1)), torch.float16),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._configs(a, b, dtype), [])
+
+    def test_dynamic_m_is_not_pinned(self) -> None:
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        m = shape_env.create_symbol(1000, source=ConstantSource("m"), dynamic_dim=DimDynamic.DYNAMIC)
+        configs = self._configs(((m, 512), (512, 1)), ((512, 1024), (1, 512)), sizevars=SizeVarAllocator(shape_env))
+        self.assertEqual(len(configs), 14)
+        # guard_int would pin m to its hint and recompile for every new M.
+        self.assertNotIn(m, shape_env.replacements)
+        value_range = shape_env.var_to_range[m]
+        self.assertNotEqual(value_range.lower, value_range.upper)
+
+    def test_rejects_symbolic_stride_or_offset(self) -> None:
+        from torch._dynamo.source import ConstantSource
+        from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
+
+        shape_env = ShapeEnv()
+        s = shape_env.create_symbol(512, source=ConstantSource("s"), dynamic_dim=DimDynamic.DYNAMIC)
+        b = ((512, 1024), (1, 512))
+        for name, a in (("stride", ((1024, 512), (s, 1))), ("offset", ((1024, 512), (512, 1), s))):
+            with self.subTest(name):
+                self.assertEqual(self._configs(a, b, sizevars=SizeVarAllocator(shape_env)), [])
+                self.assertNotIn(s, shape_env.replacements)
+
+    def test_should_run_requires_gfx1250(self) -> None:
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic()
+        for mode in ("allow", "force"):
+            for is_gfx1250 in (True, False):
+                with (
+                        self.subTest(mode=mode, is_gfx1250=is_gfx1250),
+                        config.patch({"triton.tlx_mode": mode}),
+                        mock.patch.object(_tlx_registry, "current_target") as target,
+                ):
+                    target.return_value.is_gfx1250 = is_gfx1250
+                    self.assertIs(heuristic.should_run(mock.sentinel.inputs), is_gfx1250)
+
+    def test_device_probe_failure_skips_template(self) -> None:
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        for error in (RuntimeError, AssertionError):
+            with self.subTest(error=error.__name__), mock.patch("torch.cuda.get_device_properties",
+                                                                side_effect=error("not initialized")):
+                self.assertFalse(_tlx_registry._gfx1250_tdm_device(torch.device("cuda")))
+        self.assertFalse(_tlx_registry._gfx1250_tdm_device(None))
+        self.assertFalse(_tlx_registry._gfx1250_tdm_device(torch.device("cpu")))
 
 
 class TestWarppipeInt32Gate(TestCase):
