@@ -2605,6 +2605,8 @@ def _bwd_load_1cta(
     # Load M (raw bulk copy — no TMA descriptor needed)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2630,6 +2632,8 @@ def _bwd_load_1cta(
     # Load D (raw bulk copy — no TMA descriptor needed)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2652,6 +2656,8 @@ def _bwd_load_1cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2668,6 +2674,8 @@ def _bwd_load_1cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2787,6 +2795,8 @@ def _bwd_load_2cta(
     # Load M (raw bulk copy)
     m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
     tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
     tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2817,6 +2827,8 @@ def _bwd_load_2cta(
     # Load D (raw bulk copy)
     d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
     tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+    # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+    tlx.fence("async_shared")
     tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
     tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
@@ -2877,6 +2889,8 @@ def _bwd_load_2cta(
         # Load M (raw bulk copy)
         m_buf_id, m_phase = get_bufidx_phase(blk_idx, M_STAGE)
         tlx.barrier_wait(m_empties[m_buf_id], m_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(m_fulls[m_buf_id], 4 * BLOCK_M1)
         tlx.async_load(M_ptr + off_chz + curr_m, sM_tiles[m_buf_id], bulk=True, barrier=m_fulls[m_buf_id])
 
@@ -2895,6 +2909,8 @@ def _bwd_load_2cta(
         # Load D (raw bulk copy)
         d_buf_id, d_phase = get_bufidx_phase(blk_idx, D_STAGE)
         tlx.barrier_wait(d_empties[d_buf_id], d_phase ^ 1)
+        # Order the compute warps' reads of the slot, released through this barrier, before the async refill.
+        tlx.fence("async_shared")
         tlx.barrier_expect_bytes(d_fulls[d_buf_id], 4 * BLOCK_M1)
         tlx.async_load(delta_ptr + off_chz + curr_m, sD_tiles[d_buf_id], bulk=True, barrier=d_fulls[d_buf_id])
 
