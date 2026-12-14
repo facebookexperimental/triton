@@ -40,8 +40,8 @@ def ledger_name(platform):
 
 def empty_ledger(platform):
     return {
-        "schema": LEDGER_SCHEMA, "platform": platform, "dispatch_seq": 0, "bucket_cursor": {}, "pending_followups": {},
-        "steps": {}
+        "schema": LEDGER_SCHEMA, "platform": platform, "dispatch_seq": 0, "bucket_cursor": {}, "filing_claims": {},
+        "pending_followups": {}, "acked_followups": [], "steps": {}
     }
 
 
@@ -52,7 +52,9 @@ def _normalize_ledger(data, platform):
     data.setdefault("platform", platform)
     data.setdefault("dispatch_seq", 0)
     data.setdefault("bucket_cursor", {})
+    data.setdefault("filing_claims", {})
     data.setdefault("pending_followups", {})
+    data.setdefault("acked_followups", [])
     return data
 
 
