@@ -284,6 +284,12 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
         return []
     labelled = api("GET", f"repos/{repo}/issues?state=all&labels=perf-regression&per_page=100", paginate=True)
     seen = _marker_index(labelled)
+    open_numbers = {i["number"] for i in labelled if "pull_request" not in i and i.get("state", "open") == "open"}
+    filed_groups = {
+        _group_key(e, e["issue_kind"] or "perf-regression"): e["issue_number"]
+        for e in ledger["steps"].values()
+        if e.get("issue_number") in open_numbers
+    }
     groups = {}
     for entry in sorted(candidates, key=lambda e: (e["first_seen"], e["step_id"])):
         step_id = entry["step_id"]
@@ -293,7 +299,13 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             entry["issue_kind"] = entry["issue_kind"] or kind
             entry["status"] = "filed"
             continue
-        groups.setdefault(_group_key(entry, kind), []).append(entry)
+        gkey = _group_key(entry, kind)
+        if gkey in filed_groups:
+            entry["issue_number"] = filed_groups[gkey]
+            entry["issue_kind"] = kind
+            entry["status"] = "filed"
+            continue
+        groups.setdefault(gkey, []).append(entry)
 
     filed = []
     commit_dates = {}

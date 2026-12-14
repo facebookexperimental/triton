@@ -200,3 +200,13 @@ def test_round_robin_prevents_op_starvation_and_groups_same_range_reproduced_ste
     assert "Only the representative case is bisected automatically" in grouped_post["body"]
     assert len({ledger["steps"][sp["step_id"]]["issue_number"] for sp in fa_specs}) == 1
     assert ledger["steps"][other_id]["issue_number"] != ledger["steps"][fa_specs[0]["step_id"]]["issue_number"]
+
+    # A fourth case verified on a later night for the exact same good/bad range links to the open grouped issue.
+    next_id = next(k for k, e in ledger["steps"].items() if e["op"] == "flash_attn_varlen" and e["status"] == "pending")
+    ledger["steps"][next_id].update(status="queued", attempt=1)
+    ledger_mod.record_verification(ledger, next_id, 1, {
+        "status": "reproduced", "good_tflops": 380.0, "bad_tflops": 300.0, "ratio": 300.0 / 380.0, "required_ratio":
+        0.92
+    })
+    assert ledger_mod.reconcile_and_file(ledger, "o/r", "https://example/nightly/11", api=api) == []
+    assert ledger["steps"][next_id]["issue_number"] == ledger["steps"][fa_specs[0]["step_id"]]["issue_number"]
