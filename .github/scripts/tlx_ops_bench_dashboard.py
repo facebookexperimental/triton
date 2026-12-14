@@ -263,10 +263,26 @@ def archive(args):
         print(f"updated {canonical_name(platform)} for {date} -> {name}")
 
 
+def _archive_has_digest(archive_assets, date, platform, wanted_sha):
+    if not wanted_sha:
+        return False
+    for name, asset in archive_assets.items():
+        m = ARCHIVE_ASSET.match(name) or LEGACY_ARCHIVE_ASSET.match(name)
+        if m and m.group(1) == date and m.group(2) == platform and asset_sha256(asset) == wanted_sha:
+            return True
+    return False
+
+
 def backfill(args):
     """Archive pre-existing hot summaries under immutable content-hashed legacy names without fabricating run ids."""
     hot_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{TAG}"))
-    archive_release = ensure_archive_release()
+    if args.dry_run:
+        try:
+            archive_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+        except subprocess.CalledProcessError:
+            archive_release = {"assets": []}
+    else:
+        archive_release = ensure_archive_release()
     archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
     hot_by_platform = collections.defaultdict(list)
     for asset in hot_release.get("assets", []):
@@ -280,10 +296,8 @@ def backfill(args):
             canonical = read_canonical_release(platform, archive_assets)
             dirty = False
             for date, asset in sorted(items):
-                existing = canonical.get(date)
                 hot_sha = asset_sha256(asset)
-                if (isinstance(existing, dict) and hot_sha and existing.get("sha256") == hot_sha
-                        and asset_sha256(archive_assets.get(existing.get("asset"), {})) == hot_sha):
+                if _archive_has_digest(archive_assets, date, platform, hot_sha) and date in canonical:
                     continue
                 if args.dry_run:
                     print(f"would backfill {asset['name']}")
@@ -340,20 +354,11 @@ def prune(args):
     except subprocess.CalledProcessError:
         raise SystemExit(f"Refusing to prune {len(stale)} stale night(s): missing {ARCHIVE_TAG} release") from None
     archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
-    platforms = {platform for date in stale for platform, _ in by_date[date]}
-    canonical_by_platform = {
-        platform: read_canonical_release(platform, archive_assets)
-        for platform in sorted(platforms)
-    }
     pruned, blocked = 0, []
     for date in stale:
         for platform, asset in by_date[date]:
             hot_sha = asset_sha256(asset)
-            entry = canonical_by_platform[platform].get(date)
-            archived_asset = archive_assets.get(
-                entry["asset"]) if isinstance(entry, dict) and entry.get("asset") else None
-            archived_sha = asset_sha256(archived_asset) if archived_asset else None
-            if not (hot_sha and isinstance(entry, dict) and entry.get("sha256") == hot_sha and archived_sha == hot_sha):
+            if not _archive_has_digest(archive_assets, date, platform, hot_sha):
                 blocked.append(asset["name"])
                 continue
             sh("gh", "api", "-X", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}")

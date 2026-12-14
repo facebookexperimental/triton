@@ -612,6 +612,7 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
     }
     sha = lambda b: dash.hashlib.sha256(b).hexdigest()
     archive_assets = {}
+    archive_exists = {"value": False}
     deleted = []
 
     def fake_sh(*cmd):
@@ -621,10 +622,15 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
                            for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
             })
         if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.ARCHIVE_TAG}"):
+            if not archive_exists["value"]:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
             return json.dumps({
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
                            for i, (n, b) in enumerate(sorted(archive_assets.items()), 100)]
             })
+        if cmd[:3] == ("gh", "release", "create") and cmd[3] == dash.ARCHIVE_TAG:
+            archive_exists["value"] = True
+            return ""
         if cmd[:3] == ("gh", "release", "download"):
             tag = cmd[3]
             name = cmd[cmd.index("--pattern") + 1]
@@ -646,7 +652,7 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
 
     monkeypatch.setattr(dash, "sh", fake_sh)
     dash.backfill(SimpleNamespace(dry_run=True))
-    assert archive_assets == {}
+    assert archive_assets == {} and archive_exists["value"] is False
 
     dash.backfill(SimpleNamespace(dry_run=False))
     expected_name = dash.legacy_archive_asset_name("20261001", "h100", sha(hot_assets["20261001.h100.json"]))
@@ -654,9 +660,12 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
     canonical = json.loads(archive_assets["canonical.h100.json"])
     assert canonical["20261001"]["legacy"] is True and "run_id" not in canonical["20261001"]
 
-    # Backfilled legacy assets are readable via read_archive and satisfy fail-closed prune.
+    # Backfilled legacy assets are readable via read_archive and satisfy fail-closed prune even when canonical
+    # later advances to a newer attempt (e.g. attempt 2 archived, hot upload cancelled before replacing attempt 1).
     for n, b in archive_assets.items():
         (tmp_path / n).write_bytes(b)
     assert len(dash.read_archive(str(tmp_path))["h100"]) == 2
+    canonical["20261001"] = {"asset": "20261001.h100.run99.attempt2.json", "sha256": "0" * 64}
+    archive_assets["canonical.h100.json"] = json.dumps(canonical).encode()
     dash.prune(SimpleNamespace(keep=1))
     assert deleted == [10]
