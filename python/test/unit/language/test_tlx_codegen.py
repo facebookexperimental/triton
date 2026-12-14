@@ -3968,6 +3968,7 @@ def test_buffer_load_contiguity_vectorizes_gfx950():
     ttgir = compiled.asm["ttgir"]
     assert "amdg.buffer_load" in ttgir
     assert "contiguity = 4" in ttgir
+    assert "tlx.explicit_layout_contiguity" in ttgir
     assert "buffer_load_dwordx2" in compiled.asm["amdgcn"]
 
 

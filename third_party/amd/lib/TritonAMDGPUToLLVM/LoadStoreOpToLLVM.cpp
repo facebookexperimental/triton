@@ -263,6 +263,48 @@ Value getResourceDescriptor(LLVM::AMD::BufferEmitter &bufferEmitter, Value base,
                                                 /*numRecords=*/Value());
 }
 
+// A contiguity requirement says that each group of `contiguity` consecutive
+// registers addresses contiguous elements. A kernel that chooses its register
+// layout can guarantee that for registers that are not neighbours in the
+// tensor (e.g. swizzled physical offsets in a linear layout); the TLX frontend
+// marks that provenance, because the encoding alone does not carry it -- the
+// compiler also chooses linear, slice, MFMA and dot-operand layouts. Every
+// unmarked layout must itself hold that many contiguous elements per thread
+// along its fastest dimension. Narrowing the requirement to the layout would
+// not be a safe fallback: if the layout does not establish the promised
+// register groups, a narrower group above one need not address contiguous
+// elements either.
+static LogicalResult checkContiguityRequirement(Operation *op,
+                                                unsigned contiguity,
+                                                Type tensorType) {
+  auto tensorTy = cast<RankedTensorType>(tensorType);
+  if (op->hasAttr("tlx.explicit_layout_contiguity") ||
+      !isa_and_nonnull<triton::gpu::DistributedEncodingTrait>(
+          tensorTy.getEncoding()))
+    return success();
+  auto order = triton::gpu::getOrder(tensorTy);
+  auto contigPerThread = triton::gpu::getContigPerThread(tensorTy);
+  assert(!order.empty() && order.front() < contigPerThread.size());
+  unsigned layoutContiguity = contigPerThread[order.front()];
+  if (contiguity <= layoutContiguity)
+    return success();
+  return op->emitOpError()
+         << "contiguity " << contiguity << " exceeds the layout's contiguity "
+         << layoutContiguity << " along its fastest dimension (layout "
+         << tensorTy.getEncoding() << "); reduce contiguity to "
+         << layoutContiguity
+         << " or pin a compatible layout with tlx.require_layout";
+}
+
+static FailureOr<unsigned> applyContiguityRequirement(Operation *op,
+                                                      unsigned vec,
+                                                      unsigned contiguity,
+                                                      Type tensorType) {
+  if (failed(checkContiguityRequirement(op, contiguity, tensorType)))
+    return failure();
+  return std::max(vec, contiguity);
+}
+
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const AMD::TargetInfo &targetInfo,
                                    ModuleAxisInfoAnalysis &axisAnalysisPass)
@@ -874,8 +916,11 @@ struct BufferLoadOpConversion
     Type ptrType = getPointerTypeWithShape(ptr, offset);
     unsigned numElems = getTotalElemsPerThread(ptrType);
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // Get the offset
     SmallVector<Value> offsetElems =
@@ -1023,8 +1068,11 @@ struct BufferLoadToLocalOpConversion
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
     auto dstEnc = dstTy.getEncoding();
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     if (failed(checkCanLoadDirectToLDS(op, ptrType, dstEnc,
                                        dstTy.getAllocShape(), vec, vecInfo)))
@@ -1232,8 +1280,11 @@ struct AsyncCopyGlobalToLocalOpConversion
       otherElems = unpackTensorElements(loc, adaptor.getOther(), rewriter,
                                         op.getOther().getType());
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), srcTy);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     if (failed(checkCanLoadDirectToLDS(op, srcTy, dstEnc, dstTy.getAllocShape(),
                                        vec, vecInfo)))
@@ -1441,8 +1492,11 @@ struct AsyncCopyLocalToGlobalOpConversion
     auto dstElems = unpackTensorElements(loc, adaptor.getDst(), rewriter,
                                          op.getDst().getType());
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec = applyContiguityRequirement(
+        op, vec, op.getContiguity(), op.getDst().getType());
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // For padded encodings restrict vec by the min interval
     auto srcEnc = srcTy.getEncoding();
@@ -2150,7 +2204,11 @@ struct BufferAtomicRMWOpConversion
           op, "contiguity must divide the per-thread element count");
     // Preserve alignment proven before the buffer op reduced a tensor pointer
     // to a scalar resource descriptor plus tensor offsets.
-    vec = std::max(vec, contiguity);
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, contiguity, ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // A buffer atomic emits one instruction for every `vec` elements, so a
     // mask must be uniform across that whole group. In particular, apply the
@@ -3102,6 +3160,37 @@ private:
 } // namespace
 
 namespace mlir::triton::AMD {
+LogicalResult validateContiguityRequirements(ModuleOp mod) {
+  WalkResult result = mod.walk([](Operation *op) {
+    unsigned contiguity = 1;
+    Type tensorType;
+    if (auto load = dyn_cast<triton::amdgpu::BufferLoadOp>(op)) {
+      contiguity = load.getContiguity();
+      tensorType = load.getOffsets().getType();
+    } else if (auto load = dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op)) {
+      contiguity = load.getContiguity();
+      tensorType = load.getOffsets().getType();
+    } else if (auto atomic = dyn_cast<triton::amdgpu::BufferAtomicRMWOp>(op)) {
+      contiguity = atomic.getContiguity();
+      tensorType = atomic.getOffsets().getType();
+    } else if (auto copy =
+                   dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
+      contiguity = copy.getContiguity();
+      tensorType = copy.getSrc().getType();
+    } else if (auto copy =
+                   dyn_cast<triton::amdgpu::AsyncCopyLocalToGlobalOp>(op)) {
+      contiguity = copy.getContiguity();
+      tensorType = copy.getDst().getType();
+    } else {
+      return WalkResult::advance();
+    }
+    return failed(checkContiguityRequirement(op, contiguity, tensorType))
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
+}
+
 void populateLoadStoreOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                        const TargetInfo &targetInfo,
                                        RewritePatternSet &patterns,
