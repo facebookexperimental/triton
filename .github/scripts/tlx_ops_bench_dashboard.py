@@ -48,6 +48,7 @@ TAG = "tlx-ops-bench"
 ARCHIVE_TAG = "tlx-ops-bench-archive"
 ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.json$")
 ARCHIVE_ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.run(\d+)\.attempt(\d+)\.json$")
+LEGACY_ARCHIVE_ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.legacy\.([0-9a-f]{12})\.json$")
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlx_ops_bench_dashboard.html")
 ANNOTATIONS = "annotations.json"
 REPO_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
@@ -178,6 +179,10 @@ def archive_asset_name(date, platform, run_id, run_attempt):
     return f"{date}.{platform}.run{run_id}.attempt{run_attempt}.json"
 
 
+def legacy_archive_asset_name(date, platform, digest):
+    return f"{date}.{platform}.legacy.{digest[:12]}.json"
+
+
 def canonical_name(platform):
     return f"canonical.{platform}.json"
 
@@ -258,6 +263,63 @@ def archive(args):
         print(f"updated {canonical_name(platform)} for {date} -> {name}")
 
 
+def backfill(args):
+    """Archive pre-existing hot summaries under immutable content-hashed legacy names without fabricating run ids."""
+    hot_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{TAG}"))
+    archive_release = ensure_archive_release()
+    archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
+    hot_by_platform = collections.defaultdict(list)
+    for asset in hot_release.get("assets", []):
+        m = ASSET.match(asset["name"])
+        if m:
+            hot_by_platform[m.group(2)].append((m.group(1), asset))
+
+    uploaded, updated = 0, 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for platform, items in sorted(hot_by_platform.items()):
+            canonical = read_canonical_release(platform, archive_assets)
+            dirty = False
+            for date, asset in sorted(items):
+                existing = canonical.get(date)
+                hot_sha = asset_sha256(asset)
+                if (isinstance(existing, dict) and hot_sha and existing.get("sha256") == hot_sha
+                        and asset_sha256(archive_assets.get(existing.get("asset"), {})) == hot_sha):
+                    continue
+                if args.dry_run:
+                    print(f"would backfill {asset['name']}")
+                    continue
+                sh("gh", "release", "download", TAG, "--repo", REPO, "--pattern", asset["name"], "--dir", tmp)
+                src = os.path.join(tmp, asset["name"])
+                digest = file_sha256(src)
+                if hot_sha and digest != hot_sha:
+                    raise SystemExit(f"Downloaded {asset['name']} sha256 {digest} != release digest {hot_sha}")
+                with open(src, encoding="utf-8") as fh:
+                    summary = json.load(fh)
+                name = legacy_archive_asset_name(date, platform, digest)
+                if name in archive_assets:
+                    if asset_sha256(archive_assets[name]) != digest:
+                        raise SystemExit(f"Legacy archive collision for {name}")
+                else:
+                    dst = os.path.join(tmp, name)
+                    shutil.copyfile(src, dst)
+                    sh("gh", "release", "upload", ARCHIVE_TAG, dst, "--repo", REPO)
+                    archive_assets[name] = {"name": name, "digest": f"sha256:{digest}"}
+                    uploaded += 1
+                    print(f"backfilled {name} (sha256:{digest})")
+                if date not in canonical:
+                    canonical[date] = {"asset": name, "sha256": digest, "legacy": True, "sha": summary.get("sha")}
+                    dirty = True
+            if dirty and not args.dry_run:
+                manifest_path = os.path.join(tmp, canonical_name(platform))
+                with open(manifest_path, "w", encoding="utf-8") as fh:
+                    json.dump(canonical, fh, indent=2, sort_keys=True)
+                sh("gh", "release", "upload", ARCHIVE_TAG, manifest_path, "--repo", REPO, "--clobber")
+                updated += 1
+                print(f"updated {canonical_name(platform)}")
+    if not args.dry_run:
+        print(f"backfilled {uploaded} legacy asset(s); updated {updated} canonical manifest(s)")
+
+
 def prune(args):
     try:
         release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{TAG}"))
@@ -317,9 +379,13 @@ def read_archive(directory, *, all_attempts=False):
     by_platform = collections.defaultdict(lambda: collections.defaultdict(list))
     for name in sorted(os.listdir(directory)):
         m = ARCHIVE_ASSET.match(name)
-        if not m:
-            continue
-        date, platform, run_id, attempt = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        if m:
+            date, platform, run_id, attempt = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        else:
+            lm = LEGACY_ARCHIVE_ASSET.match(name)
+            if not lm:
+                continue
+            date, platform, run_id, attempt = lm.group(1), lm.group(2), 0, 0
         with open(os.path.join(directory, name), encoding="utf-8") as fh:
             summary = json.load(fh)
         if summary.get("schema") == 2:
@@ -959,6 +1025,8 @@ def main():
     a.add_argument("--run-id", default="")
     a.add_argument("--run-attempt", default="")
     a.add_argument("--no-canonical", action="store_true")
+    bf = sub.add_parser("backfill")
+    bf.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("prune")
     p.add_argument("keep", type=int)
     rep = sub.add_parser("report")
@@ -968,7 +1036,10 @@ def main():
     r.add_argument("outdir")
     r.add_argument("--from", dest="source", help="read summaries from this directory instead of the release")
     args = parser.parse_args()
-    {"summarize": summarize, "archive": archive, "prune": prune, "report": report, "render": render}[args.cmd](args)
+    {
+        "summarize": summarize, "archive": archive, "backfill": backfill, "prune": prune, "report": report, "render":
+        render
+    }[args.cmd](args)
 
 
 if __name__ == "__main__":
