@@ -547,6 +547,25 @@ def _process_tile_producer_inner(
 
 
 @triton.jit
+def _producer_tail(
+    A_smem_empty_bars,
+    smem_accum_cnt,
+    NUM_SMEM_BUFFERS: tl.constexpr,
+    NUM_MMA_GROUPS: tl.constexpr,
+):
+    """Wait until the MMA has released every SMEM stage, before a paired CTA's producer exits.
+
+    With two CTAs, CTA0's MMA releases each stage with an asynchronous ``tcgen05_commit`` that arrives on both CTAs'
+    barriers. Nothing waits for the releases of the last ``NUM_SMEM_BUFFERS`` stages, so a CTA could exit while one of
+    those arrives is still in flight to its shared memory. This is CUTLASS's ``producer_tail``.
+    """
+    for i in range(NUM_SMEM_BUFFERS):
+        buf, phase = get_bufidx_phase(smem_accum_cnt + i, NUM_SMEM_BUFFERS)
+        for group_id in tl.static_range(NUM_MMA_GROUPS):
+            tlx.barrier_wait(A_smem_empty_bars[group_id * NUM_SMEM_BUFFERS + buf], phase ^ 1)
+
+
+@triton.jit
 def _run_static_mma_task(
     M,
     N,
