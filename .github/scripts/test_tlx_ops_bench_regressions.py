@@ -393,3 +393,8 @@ def test_detect_steps_isolates_second_plateau_without_splitting_drift_or_recurri
     recurring = [100, 100, 92, 92, 100, 100, 92, 92] + [100] * 5 + [92, 92]
     rec_steps = regressions.detect_steps(series_nights({"bimodal": recurring}))
     assert len(rec_steps) == 1 and rec_steps[0]["classification"] == "recurring_low"
+
+    # A 3.5% drop with mild -1.8% prior wobbles stays a candidate because tolerance scales below half the gap.
+    small_drop = [100, 98.2, 100, 98.2, 100] + [100] * 5 + [96.5, 96.5]
+    small_steps = regressions.detect_steps(series_nights({"small": small_drop}))
+    assert len(small_steps) == 1 and small_steps[0]["classification"] == "candidate"

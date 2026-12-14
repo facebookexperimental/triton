@@ -36,7 +36,8 @@ STEP_PLATEAU_SAMPLES = 5
 STEP_CONFIRM_SAMPLES = 2
 STEP_PLATEAU_SWING = 1.05
 STEP_RECURRING_DAYS = 28
-STEP_RECURRING_TOL = 1.03
+STEP_RECURRING_MAX_TOL = 0.03
+STEP_RECURRING_GAP_FRACTION = 0.35
 STEP_RECURRING_RETURNS = 2
 NOISE_REASON = ("throughput loss beyond five times the case's night-to-night spread (at least 3%) on two nights, "
                 "noisy measurements included")
@@ -412,9 +413,11 @@ def noise_row(case, held, current, keep, key="value"):
 
 
 def _recurring_returns(prior, low_level, high_level, onset_day):
-    near = lambda x, y: abs(math.log(x / y)) <= math.log(STEP_RECURRING_TOL)
-    if near(low_level, high_level):
+    gap = abs(math.log(low_level / high_level))
+    tol = min(math.log(1 + STEP_RECURRING_MAX_TOL), STEP_RECURRING_GAP_FRACTION * gap)
+    if tol <= 0:
         return 0
+    near = lambda x, y: abs(math.log(x / y)) <= tol
     seen_low, returns = False, 0
     for item in prior:
         if (onset_day - day(item["date"])).days > STEP_RECURRING_DAYS:
