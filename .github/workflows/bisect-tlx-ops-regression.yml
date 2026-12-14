@@ -123,15 +123,22 @@ jobs:
               assert all(previous[key] == value for key, value in context.items())
               context = previous
           else:
-              specs = []
-              for alert in json.loads((evidence / 'regressions.json').read_text()):
-                  number = alert.get('bisect_issue')
-                  if not number or alert['platform'] != context['platform']:
-                      continue
-                  number = int(number)
-                  issue = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/issues/{number}']))
-                  if issue['state'] == 'open':
-                      specs.append({'issue_number': number, **alert['bisect']})
+              verify_path = evidence / 'verify-specs.json'
+              if verify_path.exists():
+                  specs = [
+                      spec for spec in json.loads(verify_path.read_text())
+                      if spec.get('platform') == context['platform']
+                  ]
+              else:
+                  specs = []
+                  for alert in json.loads((evidence / 'regressions.json').read_text()):
+                      number = alert.get('bisect_issue')
+                      if not number or alert['platform'] != context['platform']:
+                          continue
+                      number = int(number)
+                      issue = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/issues/{number}']))
+                      if issue['state'] == 'open':
+                          specs.append({'issue_number': number, **alert['bisect']})
               (evidence / 'state.json').write_text(json.dumps({'specs': specs}))
               context.update(started_at=time.time(), reported=0)
           state = json.loads((evidence / 'state.json').read_text())
@@ -384,7 +391,7 @@ jobs:
     if: always() && !cancelled() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: write
       issues: write
     steps:
@@ -441,10 +448,18 @@ jobs:
           import sys
           sys.path.insert(0, 'tooling/.github/scripts')
           from tlx_ops_bench_ir_diff import brief
+          from tlx_ops_bench_ledger import (
+              download_release_ledger,
+              reconcile_and_file,
+              record_verification,
+              save_ledger,
+              upload_release_ledger,
+          )
 
           repo = os.environ['GITHUB_REPOSITORY']
           run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-          state = json.loads(pathlib.Path('evidence/state.json').read_text())
+          state_path = pathlib.Path('evidence/state.json')
+          state = json.loads(state_path.read_text())
           prepared = json.loads(pathlib.Path('evidence/prepared.json').read_text())
           spec = prepared.get('spec') or {}
           load = lambda p: json.loads(p.read_text()) if p.exists() else None
@@ -452,7 +467,39 @@ jobs:
           commit_ir = load(pathlib.Path('measurements/ir-commit-diff.json'))
           context_path = pathlib.Path('evidence/inputs.json')
           context = json.loads(context_path.read_text())
+          ledger_file = pathlib.Path(f"evidence/ledger.{context['platform']}.json")
+          ledger = None
           for result in state['results'][context['reported']:]:
+              if result.get('verify_only'):
+                  if ledger is None:
+                      ledger = download_release_ledger(context['platform'], ledger_file)
+                  ir_brief = (brief(ir) if ir and (result.get('good_sha'), result.get('bad_sha'))
+                              == (spec.get('good_sha'), spec.get('bad_sha')) else None)
+                  payload = {
+                      'status': result['status'],
+                      'reason': result.get('reason'),
+                      'good_tflops': result.get('good_tflops'),
+                      'bad_tflops': result.get('bad_tflops'),
+                      'ratio': result.get('ratio'),
+                      'required_ratio': result.get('required_ratio'),
+                      'run_url': run_url,
+                      'ir_brief': ir_brief,
+                  }
+                  record_verification(ledger, result['step_id'], result['attempt'], payload)
+                  reconcile_and_file(ledger, repo, run_url)
+                  entry = ledger['steps'].get(result['step_id']) or {}
+                  if result['status'] == 'reproduced' and entry.get('issue_number'):
+                      followup = {
+                          k: result[k]
+                          for k in ('op', 'direction', 'key', 'platform', 'good_sha', 'bad_sha', 'required_ratio',
+                                    'space') if k in result
+                      }
+                      followup['issue_number'] = entry['issue_number']
+                      state['specs'].append(followup)
+                  context['reported'] += 1
+                  context_path.write_text(json.dumps(context))
+                  state_path.write_text(json.dumps(state))
+                  continue
               number = int(result['issue_number'])
               lines = [f"Performance bisection result: {result['status']}. [Run and evidence]({run_url}).",
                        f"Case: `{result['key']}`."]
@@ -470,6 +517,9 @@ jobs:
                              input=json.dumps({'body': '\n\n'.join(lines)}), text=True, check=True)
               context['reported'] += 1
               context_path.write_text(json.dumps(context))
+          if ledger is not None:
+              save_ledger(ledger_file, ledger)
+              upload_release_ledger(context['platform'], ledger_file)
           PY
       - uses: actions/upload-artifact@v4
         with:
