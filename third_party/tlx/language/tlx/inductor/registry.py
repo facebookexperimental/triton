@@ -1723,6 +1723,32 @@ def _is_static(value) -> bool:
     return isinstance(value, (int, sympy.Integer))
 
 
+def _gfx1250_tdm_needs_i64_offsets(kernel_inputs) -> bool:
+    """USE_I64_OFFSETS for the TDM template: whether a pointer offset may exceed int32.
+
+    TDM loads address A and B by int32 coordinates, so only the [M, N] output and
+    addmm's bias, which the epilogue addresses by pointer, decide. Static proof only:
+    the flag matters when INDEX_DTYPE is int64, i.e. when Inductor did not guard on
+    the sizes.
+    """
+    from torch._inductor.virtualized import V
+
+    m, n, _ = kernel_inputs.mnk_symbolic()
+    count = kernel_inputs.count
+    matrices = {kernel_inputs._mat1_idx % count, kernel_inputs._mat2_idx % count}
+    operands = [((m, n), (n, 1))] + [
+        (shape, stride)
+        for i, (shape, stride) in enumerate(zip(kernel_inputs.shapes_symbolic(), kernel_inputs.strides_symbolic()))
+        if i not in matrices
+    ]
+    int32_max = torch.iinfo(torch.int32).max
+    fits = sympy.And(
+        *(sympy.Ge(step, 0) for _, stride in operands for step in stride),
+        *(sympy.Le(sum((dim - 1) * step for dim, step in zip(shape, stride)), int32_max) for shape, stride in operands),
+    )
+    return not V.graph.sizevars.statically_known_true(fits)
+
+
 class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
     """MI450X TDM GEMM: row-major A, row- or column-major B, fp16/bf16."""
 
@@ -1765,6 +1791,7 @@ class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
         k = int(k)
         itemsize = dtype.itemsize
         nb = _GFX1250_TDM_NUM_BUFFERS
+        use_i64_offsets = _gfx1250_tdm_needs_i64_offsets(kernel_inputs)
         configs = []
         for bm, bn, bk, num_warps in _GFX1250_TDM_TILES:
             if k < nb * bk or (bm + bn) * bk * itemsize * nb > _GFX1250_LDS_BYTES:
@@ -1785,6 +1812,7 @@ class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
                             B_ROW_MAJOR=b_row,
                             NUM_BUFFERS=nb,
                             B_PAD=b_pad,
+                            USE_I64_OFFSETS=use_i64_offsets,
                             **({"enable_wmma_queuing": True} if wmma_queuing else {}),
                         ))
         for c in configs:
