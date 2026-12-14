@@ -231,6 +231,9 @@ public:
             triton::gpu::AttrWarpIdOffsetName)) {
       warpId = b.sub(warpId, b.i32_val(offset.getInt()));
       warpId = b.and_(warpId, b.i32_val(numWarps - 1));
+    } else if (getWarpGroupNumReplicas(rewriter.getInsertionBlock()) > 1) {
+      // The warp ID within the executing replica.
+      warpId = b.and_(warpId, b.i32_val(numWarps - 1));
     }
     if (!op.getOmitUniformHint()) {
       // This indicates to PTXAS that the result and its derived values are

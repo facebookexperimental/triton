@@ -631,6 +631,15 @@ class Autotuner(KernelInterface):
         self._last_compiled_kernel = captured[-1] if captured else None
         return timing
 
+    def select_config(self, timings, args, kwargs):
+        """Pick the config to cache for a fresh tuning key from its benchmark `timings`.
+
+        Runs before the pick is cached and seeded into the C dispatch proxy, so an
+        override decides what every later call launches. `self.nargs` is set, so an
+        override may time configs again with `self._bench(*args, config=c, **kwargs)`.
+        """
+        return builtins.min(timings, key=timings.get)
+
     def check_disk_cache(self, tuning_key, configs, bench_fn):
         # We can't serialize prehooks, so just give up and run the benchmarks.
         if not tuning_key or any(cfg.pre_hook for cfg in configs):
@@ -657,9 +666,12 @@ class Autotuner(KernelInterface):
         path = cache.get_file(file_name)
         if path:
             with open(path, "r") as cached_configs:
-                timings = json.load(cached_configs)["configs_timings"]
-                timings = {Config(**config): timing for config, timing in timings}
-                self.cache[tuning_key] = builtins.min(timings, key=timings.get)
+                cached = json.load(cached_configs)
+                timings = {Config(**config): timing for config, timing in cached["configs_timings"]}
+                # `select_config` may have picked something other than the fastest timing; files
+                # written before it was recorded fall back to the fastest.
+                best = cached.get("best_config")
+                self.cache[tuning_key] = Config(**best) if best is not None else builtins.min(timings, key=timings.get)
                 self.configs_timings = timings
             return True
 
@@ -670,6 +682,8 @@ class Autotuner(KernelInterface):
                 tuning_key,
                 "configs_timings":
                 [(config.__dict__, timings) for config, timings in self.configs_timings.items() if not config.pre_hook],
+                "best_config":
+                self.cache[tuning_key].__dict__,
             }), file_name, binary=False)
         return False
 
@@ -952,7 +966,7 @@ class Autotuner(KernelInterface):
                                 print(f'Triton autotune config: [{config}]; Triton autotune timing: {timings[config]}',
                                       flush=True)
                         # facebook end T203283446
-                        self.cache[key] = builtins.min(timings, key=timings.get)
+                        self.cache[key] = self.select_config(timings, args, kwargs)
                         full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
                         self.pre_hook(full_nargs, reset_only=True)
                         self.configs_timings = timings

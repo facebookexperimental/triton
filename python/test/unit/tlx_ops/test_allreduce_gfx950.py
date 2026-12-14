@@ -54,6 +54,16 @@ def _worker(rank, world, port, errors):
             out = comm.all_reduce(xs[rank].clone())
             _check(out, ref, world, group, f"all_reduce n={n}")
 
+        # Non-default launch config exercises the tunable two-stage grid.
+        n = 14 * 8192
+        xs = _inputs(world, n, seed=123)
+        ref = xs.float().sum(0)
+        out = torch.full((n, ), float("nan"), dtype=torch.bfloat16, device="cuda")
+        comm.input_buffer(n).copy_(xs[rank])
+        comm.two_stage(n, out, max_programs=128, block=256)
+        torch.cuda.synchronize()
+        _check(out, ref, world, group, "two_stage max_programs=128 block=256")
+
         # Back-to-back calls with fresh inputs, alternating algorithms and sizes, without host synchronization.
         outs, refs = [], []
         for i in range(40):
