@@ -446,8 +446,10 @@ def _mm_fp8_interwave_n128(A, B, AS, BS, C, N: tl.constexpr, K: tl.constexpr, LD
 
 
 # 32-row LDS blocks (the extra 32 columns of B, the 32 ride-along rows of A): rows in natural order, same padding.
-_X_LAYOUT = tlx.padded_shared_layout_encoding.with_bases([[1024, 32]], [[0, 1 << c] for c in range(7)] +
-                                                         [[1 << r, 0] for r in range(5)], [32, 128])
+_X_LAYOUT = tlx.padded_shared_layout_encoding.with_bases([[1024, 32]],
+                                                         [[0, 1 << c] for c in range(7)] + [[1 << r, 0]
+                                                                                            for r in range(5)],
+                                                         [32, 128])
 
 
 @tl.core.builtin
@@ -481,10 +483,11 @@ def _store_block(acc, C, AS, BS, rows, cols, LDC: tl.constexpr, M, R: tl.constex
         acc = acc * tl.load(AS + tl.minimum(rows, M - 1))[:, None] * tl.load(BS + cols)[None, :]
         keep = tlx.require_layout((rows[:, None] < M) & (cols[None, :] >= 0), layout)
         tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
-                         mask=keep)
+                         mask=keep, cache=".cs")
     else:
         acc = acc * tl.load(AS + rows)[:, None] * tl.load(BS + cols)[None, :]
-        tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :])
+        tlx.buffer_store(tlx.require_layout(acc.to(tl.bfloat16), layout), C, rows[:, None] * LDC + cols[None, :],
+                         cache=".cs")
 
 
 @triton.jit
@@ -665,8 +668,8 @@ def _mm_fp8_four_wave(A, B, AS, BS, C, M, N_TILES, X_FIRST, M_MAIN, K: tl.conste
     col0 = pn * (256 + XC)
     if RIDE_ALONG:
         if pm >= X_FIRST:
-            _four_wave_tile(A, B, AS, BS, C, M, row0, M_MAIN + (pm - X_FIRST) * 32, col0, K, LDC, tile_layout,
-                            x_layout, 32, XC)
+            _four_wave_tile(A, B, AS, BS, C, M, row0, M_MAIN + (pm - X_FIRST) * 32, col0, K, LDC, tile_layout, x_layout,
+                            32, XC)
         else:
             _four_wave_tile(A, B, AS, BS, C, M, row0, 0, col0, K, LDC, tile_layout, x_layout, 0, XC)
     else:
