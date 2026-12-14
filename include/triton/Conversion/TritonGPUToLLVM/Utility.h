@@ -801,6 +801,12 @@ using ScalarSharedStoreEmitter =
     std::function<void(RewriterBase &, Location, Value /*ptr*/, Value /*ctaId*/,
                        Value /*value*/, Value /*pred*/)>;
 
+// A view's logical offsets, added to each run's coordinates (empty for a whole
+// buffer). They must be multiples of the view's extent's pow2 part: static
+// subslices verify this, and runtime offsets are trusted, as for pow2 buffers.
+SmallVector<Value> getMixedRadixViewOrigin(const SharedMemoryObject &smemObj,
+                                           triton::gpu::MemDescType memDescTy);
+
 // Close cousin of lowerLdStMatrix in MemoryOpToLLVM.cpp
 // We might want to merge them at some point, but having to support
 // ldmatrix.trans makes the code in lowerLdStMatrix a bit specific
