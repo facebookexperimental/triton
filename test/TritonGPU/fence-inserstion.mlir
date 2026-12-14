@@ -552,3 +552,239 @@ tt.func @loop_carried_ring_fenced() {
 }
 
 }
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+
+module attributes {ttg.target = "cuda:100", "ttg.num-warps" = 4 : i32} {
+
+// One partition reads a ring slot with local_load and releases it; another
+// waits for the release and refills the slot with a TMA load. The fence goes
+// after the wait, right before the refill.
+// CHECK-LABEL: @ws_cross_task_refill
+tt.func @ws_cross_task_refill(%desc: !tt.tensordesc<64x64xf16, #shared>) {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<2x64x64xf16, #shared, #smem, mutable>
+  %empty = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  %full = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  ttg.warp_specialize(%buf, %empty, %full, %desc)
+  default {
+    ttg.warp_yield
+  }
+  // CHECK: partition0
+  partition0(%b: !ttg.memdesc<2x64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(4) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c2_i32 = arith.constant 2 : i32
+    %c32_i32 = arith.constant 32 : i32
+    // CHECK-NOT: ttng.fence_async_shared
+    // CHECK: partition1
+    scf.for %i = %c0_i32 to %c32_i32 step %c1_i32 : i32 {
+      %j = arith.remsi %i, %c2_i32 : i32
+      %slot = ttg.memdesc_index %b[%j] : !ttg.memdesc<2x64x64xf16, #shared, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+      ttng.wait_barrier %f, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      %x = ttg.local_load %slot : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+      ttng.arrive_barrier %e, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    }
+    ttg.warp_return
+  }
+  partition1(%b: !ttg.memdesc<2x64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(1) {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c2_i32 = arith.constant 2 : i32
+    %c32_i32 = arith.constant 32 : i32
+    // CHECK: ttng.wait_barrier
+    // CHECK-NEXT: ttng.barrier_expect
+    // CHECK-NEXT: ttng.fence_async_shared
+    // CHECK-NEXT: ttng.async_tma_copy_global_to_local
+    scf.for %i = %c0_i32 to %c32_i32 step %c1_i32 : i32 {
+      %j = arith.remsi %i, %c2_i32 : i32
+      %slot = ttg.memdesc_index %b[%j] : !ttg.memdesc<2x64x64xf16, #shared, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+      ttng.wait_barrier %e, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      ttng.barrier_expect %f, 8192, %true : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      ttng.async_tma_copy_global_to_local %d[%c0_i32, %c0_i32] %slot, %f, %true : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    }
+    ttg.warp_return
+  } : (!ttg.memdesc<2x64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !tt.tensordesc<64x64xf16, #shared>) -> ()
+  tt.return
+}
+
+// The refill is already fenced after the wait: no second fence.
+// CHECK-LABEL: @ws_cross_task_refill_fenced_by_refiller
+tt.func @ws_cross_task_refill_fenced_by_refiller(%desc: !tt.tensordesc<64x64xf16, #shared>) {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %empty = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  %full = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  ttg.warp_specialize(%buf, %empty, %full, %desc)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(4) {
+    %c0_i32 = arith.constant 0 : i32
+    ttng.wait_barrier %f, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %x = ttg.local_load %b : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+    ttng.arrive_barrier %e, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttg.warp_return
+  }
+  // CHECK: partition1
+  partition1(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(1) {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    // CHECK: ttng.wait_barrier
+    // CHECK-NEXT: ttng.fence_async_shared
+    // CHECK-NEXT: ttng.barrier_expect
+    // CHECK-NEXT: ttng.async_tma_copy_global_to_local
+    ttng.wait_barrier %e, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.fence_async_shared {bCluster = false}
+    ttng.barrier_expect %f, 8192, %true : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %d[%c0_i32, %c0_i32] %b, %f, %true : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    ttg.warp_return
+  } : (!ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !tt.tensordesc<64x64xf16, #shared>) -> ()
+  tt.return
+}
+
+// The reader fences before its release arrive: the refill needs no fence.
+// CHECK-LABEL: @ws_cross_task_refill_fenced_by_reader
+tt.func @ws_cross_task_refill_fenced_by_reader(%desc: !tt.tensordesc<64x64xf16, #shared>) {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %empty = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  %full = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  ttg.warp_specialize(%buf, %empty, %full, %desc)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(4) {
+    %c0_i32 = arith.constant 0 : i32
+    ttng.wait_barrier %f, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %x = ttg.local_load %b : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+    ttng.fence_async_shared {bCluster = false}
+    ttng.arrive_barrier %e, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttg.warp_return
+  }
+  // CHECK: partition1
+  partition1(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(1) {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    // CHECK-NOT: ttng.fence_async_shared
+    // CHECK: ttng.async_tma_copy_global_to_local
+    ttng.wait_barrier %e, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.barrier_expect %f, 8192, %true : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %d[%c0_i32, %c0_i32] %b, %f, %true : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    ttg.warp_return
+  } : (!ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !tt.tensordesc<64x64xf16, #shared>) -> ()
+  tt.return
+}
+
+// The reader reaches the slot through an scf.while-carried memdesc; the
+// refill still gets its fence.
+// CHECK-LABEL: @ws_cross_task_refill_while_carried
+tt.func @ws_cross_task_refill_while_carried(%desc: !tt.tensordesc<64x64xf16, #shared>) {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %empty = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  %full = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  ttg.warp_specialize(%buf, %empty, %full, %desc)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(4) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %r:2 = scf.while (%i = %c0_i32, %slot = %b) : (i32, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>) -> (i32, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>) {
+      %go = arith.cmpi slt, %i, %c32_i32 : i32
+      scf.condition(%go) %i, %slot : i32, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    } do {
+    ^bb0(%j: i32, %s: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>):
+      ttng.wait_barrier %f, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      %x = ttg.local_load %s : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+      ttng.arrive_barrier %e, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      %n = arith.addi %j, %c1_i32 : i32
+      scf.yield %n, %s : i32, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    }
+    ttg.warp_return
+  }
+  // CHECK: partition1
+  partition1(%b: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, %e: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %f: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x64xf16, #shared>) num_warps(1) {
+    %true = arith.constant true
+    %c0_i32 = arith.constant 0 : i32
+    // CHECK: ttng.wait_barrier
+    // CHECK-NEXT: ttng.barrier_expect
+    // CHECK-NEXT: ttng.fence_async_shared
+    // CHECK-NEXT: ttng.async_tma_copy_global_to_local
+    ttng.wait_barrier %e, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.barrier_expect %f, 8192, %true : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %d[%c0_i32, %c0_i32] %b, %f, %true : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    ttg.warp_return
+  } : (!ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable>, !tt.tensordesc<64x64xf16, #shared>) -> ()
+  tt.return
+}
+
+// A TMA-loaded buffer read only by an MMA (async proxy) needs no fence.
+// CHECK-LABEL: @tma_load_mma_only
+tt.func @tma_load_mma_only(%desc: !tt.tensordesc<64x64xf16, #shared>) {
+  %true = arith.constant true
+  %c0_i32 = arith.constant 0 : i32
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %full = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  %acc = ttng.tmem_alloc : () -> !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  // CHECK-NOT: ttng.fence_async_shared
+  // CHECK: tt.return
+  ttng.async_tma_copy_global_to_local %desc[%c0_i32, %c0_i32] %buf, %full, %true : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  ttng.wait_barrier %full, %c0_i32 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  ttng.tc_gen5_mma %buf, %buf, %acc, %true, %true : !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  tt.return
+}
+
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+#bar1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1], CGALayout = [[0, 0]]}>
+
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+
+// A multicast copy also writes the other CTAs' copies of the buffer. A fence
+// in the issuing CTA must then be cluster-scoped: the CTA-scope fence after
+// the wait does not count.
+// CHECK-LABEL: @multicast_refill_needs_cluster_fence
+tt.func @multicast_refill_needs_cluster_fence(%desc: !tt.tensordesc<64x64xf16, #shared>, %bar: !ttg.memdesc<2xi64, #bar, #smem>, %empty: !ttg.memdesc<1xi64, #bar1, #smem, mutable>) {
+  %true = arith.constant true
+  %c0_i32 = arith.constant 0 : i32
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %x = ttg.local_load %buf : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+  // CHECK: ttng.wait_barrier
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = true}
+  // CHECK-NEXT: ttng.async_tma_copy_global_to_local
+  ttng.wait_barrier %empty, %c0_i32 : !ttg.memdesc<1xi64, #bar1, #smem, mutable>
+  ttng.fence_async_shared {bCluster = false}
+  ttng.async_tma_copy_global_to_local %desc[%c0_i32, %c0_i32] %buf, %bar, %true {multicast} : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<2xi64, #bar, #smem> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  tt.return
+}
+
+// The reader fenced its own CTA's accesses before the copy: a CTA-scope fence
+// covers them, so no cluster-scope fence is added.
+// CHECK-LABEL: @multicast_refill_reader_fenced
+tt.func @multicast_refill_reader_fenced(%desc: !tt.tensordesc<64x64xf16, #shared>, %bar: !ttg.memdesc<2xi64, #bar, #smem>) {
+  %true = arith.constant true
+  %c0_i32 = arith.constant 0 : i32
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  %x = ttg.local_load %buf : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> tensor<64x64xf16, #blocked>
+  // CHECK: ttg.local_load
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.async_tma_copy_global_to_local
+  ttng.fence_async_shared {bCluster = false}
+  ttng.async_tma_copy_global_to_local %desc[%c0_i32, %c0_i32] %buf, %bar, %true {multicast} : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<2xi64, #bar, #smem> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+  tt.return
+}
+
+}
