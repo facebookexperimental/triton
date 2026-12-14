@@ -3659,6 +3659,7 @@ def _attn_bwd_ws(
                     dv = tlx.local_load(dv_slice)
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdv_store_buf[kv_buf_id], dv.to(tlx.dtype_of(desc_dv)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dv,
                         sdv_store_buf[kv_buf_id],
@@ -3683,6 +3684,7 @@ def _attn_bwd_ws(
                     dk *= sm_scale
                     tlx.async_descriptor_store_wait(0, read_only=True)
                     tlx.local_store(sdk_store_buf[kv_buf_id], dk.to(tlx.dtype_of(desc_dk)))
+                    tlx.fence("async_shared")
                     tlx.async_descriptor_store(
                         desc_dk,
                         sdk_store_buf[kv_buf_id],
@@ -3758,6 +3760,7 @@ def _attn_bwd_ws(
                                 dq_chunk = dq_chunks[chunk_id].to(tlx.dtype_of(desc_dq))
                                 dq_chunk = dq_chunk.reshape([BLOCK_M1, DQ_BULK_NCOL // 4, 4]).permute(1, 0, 2)
                                 tlx.local_store(dq_smem, dq_chunk)
+                                tlx.fence("async_shared")
                                 tlx.async_store(dq_region + chunk_id * DQ_CHUNK_ELEMS, dq_smem, DQ_CHUNK_ELEMS * 4,
                                                 store_reduce="add")
                         else:
@@ -3767,6 +3770,7 @@ def _attn_bwd_ws(
                                 # Only the staging buffer's SMEM reads must finish before reuse.
                                 tlx.async_descriptor_store_wait(DQ_STORE_STAGES - 1, read_only=True)
                                 tlx.local_store(dq_smem, dq_slices[slice_id].to(tlx.dtype_of(desc_dq)))
+                                tlx.fence("async_shared")
                                 tlx.async_descriptor_store(
                                     desc_dq,
                                     dq_smem,
@@ -3795,6 +3799,7 @@ def _attn_bwd_ws(
                                 dq_store_buf[dq_smem_idx],
                                 dq.to(tlx.dtype_of(desc_dq)),
                             )
+                            tlx.fence("async_shared")
                             packed_half = slice_id // SLICES_PER_HALF
                             packed_col = (slice_id % SLICES_PER_HALF) * DQ_REDUCE_NCOL
                             tlx.async_descriptor_store(
@@ -4804,7 +4809,7 @@ class _attention(torch.autograd.Function):
             # the consumer-side fences Triton would add before each MMA. Those
             # land on the K/V operands of Dot 1/Dot 2 (K/V alias the dK/dV
             # staging) and stall the single MMA-issuing warp every iteration.
-            disable_nv_fence_insertion=True,  #
+            disable_all_nv_fence_insertion=True,  #
         )
 
         _blk = _bwd_selected_meta["BLOCK_M1"] // _bwd_selected_meta["NUM_CTAS"]
