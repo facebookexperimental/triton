@@ -499,28 +499,53 @@ def detect_steps(nights):
             good = next(p for p in reversed(pre) if p["value"] >= mid)
             bad = post[-1]
             steps.append({
-                "platform": platform,
-                "op": op,
-                "direction": direction,
-                "key": key,
-                "regime": list(mode),
-                "step_index": step_index,
-                "classification": classification,
-                "recurring_returns": returns,
-                "onset": post[0]["date"],
-                "date": bad["date"],
-                "sha": bad["sha"],
-                "good_date": good["date"],
-                "good_sha": good["sha"],
+                "platform":
+                platform,
+                "op":
+                op,
+                "direction":
+                direction,
+                "key":
+                key,
+                "regime":
+                list(mode),
+                "step_index":
+                step_index,
+                "classification":
+                classification,
+                "recurring_returns":
+                returns,
+                "onset":
+                post[0]["date"],
+                "date":
+                bad["date"],
+                "sha":
+                bad["sha"],
+                "good_date":
+                good["date"],
+                "good_sha":
+                good["sha"],
                 "baseline_dates": [p["date"] for p in pre],
-                "baseline": mid,
-                "initial_baseline": initial_baseline,
-                "current": post_mid,
-                "ratio": post_mid / mid,
-                "total_ratio": post_mid / initial_baseline,
-                "required_ratio": (1 - threshold) * mid / good["value"],
-                "space": bad["space"],
-                "episode": "|".join([platform, op, direction, key, f"{mode[0]},{mode[1]}", post[0]["date"]]),
+                "baseline":
+                mid,
+                "initial_baseline":
+                initial_baseline,
+                "current":
+                post_mid,
+                "ratio":
+                post_mid / mid,
+                "total_ratio":
+                post_mid / initial_baseline,
+                "required_ratio":
+                math.exp(-threshold) * mid / good["value"],
+                "space":
+                bad["space"],
+                "episode":
+                episode(
+                    {
+                        "platform": platform, "op": op, "direction": direction, "date": bad["date"], "environment":
+                        {"timing": {"latency_mode": mode[0], "replicates": mode[1]}}
+                    }, {"key": key, "onset": post[0]["date"]}),
             })
     return sorted(steps, key=lambda s: (s["date"], s["op"], s["direction"], s["key"], s["step_index"]))
 
