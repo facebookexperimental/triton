@@ -5775,6 +5775,20 @@ def test_npot_local_reshape_rejected_with_flag(monkeypatch):
     assert "NPOT reshape is not yet supported" in str(e.value.__cause__)
 
 
+@triton.jit
+def _padded_identity_alloc_kernel(ROWS: tl.constexpr, COLS: tl.constexpr):
+    layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([(64, 8)], [ROWS, COLS], [1, 0])
+    tlx.local_alloc((ROWS, COLS), tl.float16, 1, layout=layout)
+
+
+def test_npot_padded_identity_shape_rejected(monkeypatch):
+    monkeypatch.delenv("TRITON_ALLOW_NPOT", raising=False)
+    run_parser(_padded_identity_alloc_kernel, args=(64, 64), target=SM90)
+    with pytest.raises(CompilationError) as e:
+        run_parser(_padded_identity_alloc_kernel, args=(80, 64), target=SM90)
+    assert "padded layout shape must be a power of two in every dimension; got [80, 64]" in str(e.value.__cause__)
+
+
 @pytest.mark.parametrize("tiles_per_warp", [(1, 1), (2, 1), (1, 2), (2, 2)])
 def test_dot_scaled_tiles_per_warp_attr_gfx1250(tiles_per_warp):
     compiled = _compile_dot_scaled_tiles_per_warp(tiles_per_warp)
