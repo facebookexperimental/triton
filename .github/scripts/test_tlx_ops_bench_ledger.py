@@ -268,16 +268,26 @@ def test_recurring_oscillation_skips_gpu_and_escalation_until_exceeding_prior_st
 def test_expired_queued_lease_recovers_with_new_attempt_and_rejects_late_worker():
     ledger = ledger_mod.empty_ledger("h100")
     alert = _alert("20261120", "b" * 40, [_case("stuck")])
-    ledger, [sp1] = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T01:00:00Z", lease_hours=12)
+    ledger, [sp1] = ledger_mod.ingest(ledger, [alert], budget=1, max_retries=1, now="2026-11-20T01:00:00Z",
+                                      lease_hours=12)
     assert sp1["attempt"] == 1
 
-    ledger, disp_soon = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T06:00:00Z", lease_hours=12)
+    ledger, disp_soon = ledger_mod.ingest(ledger, [alert], budget=1, max_retries=1, now="2026-11-20T06:00:00Z",
+                                          lease_hours=12)
     assert disp_soon == []
 
-    ledger, [sp2] = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T14:00:00Z", lease_hours=12)
+    # First lease expiry transitions to inconclusive and consumes the 1 retry (attempt 2); late attempt 1 is rejected.
+    ledger, [sp2] = ledger_mod.ingest(ledger, [alert], budget=1, max_retries=1, now="2026-11-20T14:00:00Z",
+                                      lease_hours=12)
     assert sp2["attempt"] == 2
     assert ledger_mod.record_verification(ledger, sp1["step_id"], 1, {"status": "reproduced", "ratio": 0.8}) is False
-    assert ledger_mod.record_verification(ledger, sp2["step_id"], 2, {"status": "reproduced", "ratio": 0.8}) is True
+
+    # Second lease expiry exhausts retries -> stays inconclusive so reconcile_and_file escalates without renewing.
+    for day in ("20261121", "20261122", "20261123", "20261124"):
+        ledger, disp_after = ledger_mod.ingest(ledger, [_alert(day, "b" * 40, [_case("stuck")])], budget=1,
+                                               max_retries=1, now=f"2026-11-{day[-2:]}T14:00:00Z", lease_hours=12)
+        assert disp_after == []
+    assert ledger["steps"][sp1["step_id"]]["status"] == "inconclusive"
 
 
 def test_cross_night_round_robin_cursor_serves_overflow_ops_first_next_night():
@@ -295,7 +305,7 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
     import json
     import subprocess
 
-    remote = {"branch": False, "sha": None, "content": None, "conflict_once": True}
+    remote = {"branch": False, "sha": None, "content": None, "conflict_once": True, "large_blob": False}
     gh_issues, posts = [], []
 
     def api(method, path, fields=None, paginate=False):
@@ -311,7 +321,11 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
         if method == "GET" and "/contents/ledger.h100.json" in path:
             if remote["content"] is None:
                 raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
+            if remote["large_blob"]:
+                return {"sha": remote["sha"], "content": "", "encoding": "none"}
             return {"sha": remote["sha"], "content": remote["content"]}
+        if method == "GET" and "/git/blobs/" in path:
+            return {"sha": remote["sha"], "content": remote["content"], "encoding": "base64"}
         if method == "PUT" and "/contents/ledger.h100.json" in path:
             if remote["sha"] is not None and fields.get("sha") != remote["sha"]:
                 raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 409 Conflict")
@@ -340,6 +354,12 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
         "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert], budget=6, now="2026-11-21T01:00:00Z")[1], api=api)
     assert len(specs) == 3
 
+    # Verify >1 MB Contents API fallback to git/blobs/{sha}.
+    remote["large_blob"] = True
+    fetched, _ = ledger_mod.fetch_remote_ledger("o/r", "h100", api=api)
+    assert len(fetched["steps"]) == 3
+    remote["large_blob"] = False
+
     results = [{
         "verify_only": True,
         "step_id": sp["step_id"],
@@ -357,18 +377,24 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
     results.append({**results[0], "attempt": 99})
     ir_briefs = {("flash_attn_varlen", "fa0", "a" * 40, "b" * 40): "Endpoint IR comparison: 1 of 1 changed."}
 
-    _, outcome = ledger_mod.update_remote_ledger(
-        "o/r", "h100",
-        lambda l: ledger_mod.apply_verify_results(l, results, ir_briefs, "o/r", "https://example/run/1", api=api),
-        api=api)
+    _, outcome = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-1", api=api,
+                                                      results=results, ir_briefs=ir_briefs, now="2026-11-21T02:00:00Z")
     assert len(posts) == 1
     assert len(outcome["followups"]) == 1 and outcome["followups"][0]["issue_number"] == 901
     assert "Only the representative case is bisected automatically" in posts[0]["body"]
     assert "Endpoint IR comparison: 1 of 1 changed." in posts[0]["body"]
 
-    _, replay = ledger_mod.update_remote_ledger(
-        "o/r", "h100",
-        lambda l: ledger_mod.apply_verify_results(l, results, ir_briefs, "o/r", "https://example/run/1", api=api),
-        api=api)
-    assert replay == {"accepted": [], "filed": [], "followups": []} and len(posts) == 1
-    assert json.loads(base64.b64decode(remote["content"]))["bisected_issues"] == [901]
+    # Crash before saving artifact: rerun with empty existing_bisect_issues recovers the exact follow-up without
+    # re-filing; once acked (existing_bisect_issues=[901]), pending_followups drains to {}.
+    _, crash_recovery = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1",
+                                                             owner_id="run-1-retry", api=api, results=results,
+                                                             ir_briefs=ir_briefs, existing_bisect_issues=(),
+                                                             now="2026-11-21T02:05:00Z")
+    assert crash_recovery["accepted"] == [] and len(posts) == 1
+    assert len(crash_recovery["followups"]) == 1 and crash_recovery["followups"][0]["issue_number"] == 901
+
+    _, acked = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-2", api=api,
+                                                    results=results, ir_briefs=ir_briefs, existing_bisect_issues=[901],
+                                                    now="2026-11-21T02:10:00Z")
+    assert acked == {"accepted": [], "filed": [], "followups": []} and len(posts) == 1
+    assert json.loads(base64.b64decode(remote["content"]))["pending_followups"] == {}
