@@ -304,7 +304,7 @@ def test_each_tracked_branch_gets_its_own_tabs():
         run(21, [build_ok(), tlx("t1")], event="pull_request", pr=2, branch="b"),
     ]
     page = r.page_data(runs, stamp(23), {})["branches"]
-    assert set(page) == set(r.TRACKED_BRANCHES)
+    assert list(page) == ["main", rel]
     m, rv = page["main"]["main"], page[rel]["main"]
     # A bump branch's pushes count for its line in the other tabs, but are not pushes to the branch.
     assert m["gpus"]["B200"]["verdict"] == "passing" and [p["sha"][:2] for p in m["pushes"]] == ["01", "03"]
@@ -539,6 +539,19 @@ def test_nightly_release_and_perf_events():
     }]
 
 
+def test_release_ci_callback_cannot_hide_the_main_nightly():
+    nightly = run(5, [
+        job("main / build / build", step("Build wheel", "success")),
+        job("main / publish", step("Upload", "success")),
+        job("release/3.9.x / build / build", step("Build wheel", "failure")),
+    ], event="schedule", wf="nightly-fbtriton.yml", conclusion="failure")
+    callback = run(6, [job("release/3.9.x / publish", step("Upload", "success"))], event="workflow_run",
+                   wf="nightly-fbtriton.yml")
+    release = r.nightly_view([nightly, callback], stamp(23), {})["release"]
+    assert release["conclusion"] == release["build"] == release["publish"] == "success"
+    assert release["published_7"] == release["nights_7"] == 1
+
+
 def test_records_from_before_gpu_tests_are_ignored():
     old = run(2, [job("b200 / b200-tlx-test", step(CORE, "failure", ["t1"]))], wf="b200.yml")
     v = r.page_data([push(1, tlx()), old], stamp(23), {})["branches"]["main"]
@@ -638,6 +651,21 @@ def lit(h, *failing, build=False, conclusion=None, branch="main"):
     s = step("Build and run LIT tests", "failure" if failing or build else "success",
              list(failing) if failing else None)
     return run(h, [job("LIT Tests", s, conclusion=conclusion, label="ubuntu-latest")], wf="compiler.yml", branch=branch)
+
+
+def test_release_branches_appear_only_after_their_first_ci_push():
+    runs = [
+        lit(1, branch="release/3.10.x"),
+        push(2, tlx(), branch="release/3.9.x"),
+        run(3, [], event="workflow_dispatch", branch="release/3.11.x"),
+        run(4, [], event="pull_request", branch="topic") | {"base": "release/3.12.x"},
+        push(5, tlx(), branch="scratch/meta-llvm-bump/release-3.13.x"),
+        push(6, tlx(), branch="release/3.14.x-scratch"),
+    ]
+    page = r.page_data(runs, stamp(23), {})["branches"]
+    assert list(page) == ["main", "release/3.9.x", "release/3.10.x"]
+    assert page["release/3.9.x"]["main"]["gpus"]["B200"]["verdict"] == "passing"
+    assert page["release/3.10.x"]["lit"]["verdict"] == "passing"
 
 
 def test_lit_failure_is_new_then_known_with_its_first_push():
@@ -805,9 +833,8 @@ def test_unavailable_gpu_does_not_hide_other_gpus_or_report_queued_jobs_as_runni
 def test_page_data_shares_concurrency_across_branches():
     runs = [push(1, span("b200", 10, 0, 10, 30)), push(2, span("b200", 10, 0, 10, 30), branch="release/3.8.x")]
     d = r.page_data(runs, stamp(23), {})
-    for b in r.TRACKED_BRANCHES:
-        assert {x["day"]: x
-                for x in d["branches"][b]["ops"]["concurrency"]["hours"]}["2026-10-12 10:00"]["B200"]["peak"] == 2
+    for branch in d["branches"].values():
+        assert {x["day"]: x for x in branch["ops"]["concurrency"]["hours"]}["2026-10-12 10:00"]["B200"]["peak"] == 2
 
 
 def test_queue_has_hourly_medians():

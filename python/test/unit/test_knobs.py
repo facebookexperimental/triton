@@ -78,11 +78,16 @@ def test_knobs_utils(fresh_knobs) -> None:
 # Beta enables expert scheduling on CDNA5 by default; upstream does not.
 @pytest.mark.parametrize(
     ("arch", "enable_fp_fusion", "disable_opt", "expected_flags", "disable_optimization", "extra_options"), [
-        ("gfx90a", True, None, [], False, {}),
-        ("gfx942", False, "1", ["amdgpu-use-amdgpu-trackers"], True, {}),
-        ("gfx950", True, "disable-lsr", ["amdgpu-use-amdgpu-trackers"], False, {}),
-        ("gfx1250", True, "0", ["amdgpu-anti-hints-for-va-vdst", "amdgpu-expert-scheduling-mode"], False, {}),
-        ("gfx1250", True, "0", ["amdgpu-expert-scheduling-mode"], False, {"va_vdst_anti_hints": False}),
+        ("gfx90a", True, None, ["instcombine-simplify-vector-elts-depth=32"], False, {}),
+        ("gfx942", False, "1", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"], True, {}),
+        ("gfx950", True, "disable-lsr", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-use-amdgpu-trackers"
+                                         ], False, {}),
+        ("gfx1250", True, "0", [
+            "instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst",
+            "amdgpu-expert-scheduling-mode"
+        ], False, {}),
+        ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-expert-scheduling-mode"
+                                ], False, {"va_vdst_anti_hints": False}),
     ])
 def test_amd_codegen_options(arch, enable_fp_fusion, disable_opt, expected_flags, disable_optimization, extra_options,
                              fresh_knobs, monkeypatch):
@@ -358,6 +363,27 @@ def test_nvidia_register_pressure_scheduler_concurrent():
     assert results == [expected[policy] for policy in scheduling_policies]
 
 
+def test_mir_swap_knobs_invalidate_cache_key(monkeypatch):
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    for var in ("TRITON_SWAP_MIR", "TRITON_SWAP_MIR_ENABLE_MISCHED"):
+        monkeypatch.delenv(var, raising=False)
+    unswapped = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR", "/mir/a")
+    swapped_a = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR", "/mir/b")
+    swapped_b = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR_ENABLE_MISCHED", "1")
+    misched = get_cache_invalidating_env_vars()
+
+    # Compared the way get_cache_key() consumes them.
+    keys = {str(sorted(env.items())) for env in (unswapped, swapped_a, swapped_b, misched)}
+    assert len(keys) == 4
+
+
 def _loop_strength_reduction_kernel():
     from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
@@ -434,11 +460,13 @@ def test_knobs_scope(fresh_knobs, monkeypatch):
 
     assert fresh_knobs.amd.use_buffer_atomics
 
-    # Just to prove that use_buffer_ops is coming from env
-    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "0")
-    assert not fresh_knobs.amd.use_buffer_ops
-    monkeypatch.delenv("AMDGCN_USE_BUFFER_OPS")
-    assert fresh_knobs.amd.use_buffer_ops
+    # Just to prove that buffer_ops_analyze_small_tensor_range is coming from env
+    monkeypatch.setenv("AMDGCN_ANALYZE_SMALL_TENSOR_RANGE", "1")
+    assert fresh_knobs.amd.buffer_ops_analyze_small_tensor_range
+    monkeypatch.delenv("AMDGCN_ANALYZE_SMALL_TENSOR_RANGE")
+    assert not fresh_knobs.amd.buffer_ops_analyze_small_tensor_range
+
+    fresh_knobs.amd.use_buffer_ops = True
 
     with fresh_knobs.amd.scope():
         # Use the environment
@@ -451,11 +479,31 @@ def test_knobs_scope(fresh_knobs, monkeypatch):
     assert fresh_knobs.amd.use_buffer_atomics
     assert fresh_knobs.amd.use_buffer_ops
 
-    # Just to prove that use_buffer_ops is coming from env
-    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "0")
-    assert not fresh_knobs.amd.use_buffer_ops
-    monkeypatch.delenv("AMDGCN_USE_BUFFER_OPS")
+    # Just to prove that buffer_ops_analyze_small_tensor_range is coming from env
+    monkeypatch.setenv("AMDGCN_ANALYZE_SMALL_TENSOR_RANGE", "1")
+    assert fresh_knobs.amd.buffer_ops_analyze_small_tensor_range
+    monkeypatch.delenv("AMDGCN_ANALYZE_SMALL_TENSOR_RANGE")
+    assert not fresh_knobs.amd.buffer_ops_analyze_small_tensor_range
+
+
+def test_use_buffer_ops_is_read_once(fresh_knobs, monkeypatch):
+    # use_buffer_ops is read at import time, only refresh_knobs() re-reads it
+    monkeypatch.delenv("AMDGCN_USE_BUFFER_OPS", raising=False)
+    triton.knobs.refresh_knobs()
     assert fresh_knobs.amd.use_buffer_ops
+
+    monkeypatch.setenv("AMDGCN_USE_BUFFER_OPS", "0")
+    assert fresh_knobs.amd.use_buffer_ops
+    triton.knobs.refresh_knobs()
+    assert not fresh_knobs.amd.use_buffer_ops
+
+    monkeypatch.delenv("AMDGCN_USE_BUFFER_OPS")
+    triton.knobs.refresh_knobs()
+    assert fresh_knobs.amd.use_buffer_ops
+
+    # Explicit assignment still wins
+    fresh_knobs.amd.use_buffer_ops = False
+    assert not fresh_knobs.amd.use_buffer_ops
 
 
 def test_shared_runtime_knob_aliases():
@@ -469,10 +517,10 @@ def test_shared_runtime_knob_aliases():
 
 
 def test_env_updated(fresh_knobs, monkeypatch):
-    fresh_knobs.amd.use_buffer_ops = False
-    assert os.getenv("AMDGCN_USE_BUFFER_OPS") == "0"
+    fresh_knobs.amd.use_buffer_atomics = False
+    assert os.getenv("AMDGCN_USE_BUFFER_ATOMICS") == "0"
     # Just triple checking both APIs give us what we expect
-    assert os.environ["AMDGCN_USE_BUFFER_OPS"] == "0"
+    assert os.environ["AMDGCN_USE_BUFFER_ATOMICS"] == "0"
 
     fresh_knobs.cache.home_dir = "/foo/bar"
     assert os.getenv("TRITON_HOME") == "/foo/bar"
@@ -499,7 +547,7 @@ def test_read_env(truthy, falsey, fresh_knobs_including_libraries, monkeypatch):
     # bool defaulting to True
     assert fresh_knobs.language.default_fp_fusion
     assert not fresh_knobs.language.force_disable_fp_fusion
-    assert fresh_knobs.language.allow_fp_fusion
+    assert not fresh_knobs.language.allow_fp_fusion
     # str defaulting to None
     assert fresh_knobs.compilation.use_ir_loc is None
     # str defaulting to not None
@@ -510,7 +558,7 @@ def test_read_env(truthy, falsey, fresh_knobs_including_libraries, monkeypatch):
     assert len(fresh_knobs.build.backend_dirs) == 0
 
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", falsey)
-    monkeypatch.setenv("TRITON_ALLOW_FP_FUSION", falsey)
+    monkeypatch.setenv("TRITON_ALLOW_FP_FUSION", truthy)
     monkeypatch.setenv("TRITON_DEBUG", truthy)
     monkeypatch.setenv("USE_IR_LOC", "ttir")
     monkeypatch.setenv("TRITON_CACHE_DIR", "/tmp/triton_cache")
@@ -522,7 +570,7 @@ def test_read_env(truthy, falsey, fresh_knobs_including_libraries, monkeypatch):
     triton.knobs.refresh_knobs()
     assert fresh_knobs.runtime.debug
     assert not fresh_knobs.language.default_fp_fusion
-    assert not fresh_knobs.language.allow_fp_fusion
+    assert fresh_knobs.language.allow_fp_fusion
     assert fresh_knobs.compilation.use_ir_loc == "ttir"
     assert fresh_knobs.cache.home_dir == "/tmp/triton_home"
     assert fresh_knobs.cache.dir == "/tmp/triton_cache"

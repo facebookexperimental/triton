@@ -83,6 +83,8 @@ PINS = {
     "main": [("core", "cmake/meta-llvm-info.json", "triton_beta"),
              ("amd", "cmake/meta-amd-llvm-info.json", "fbtriton-beta-amd-codegen")],
     "release/3.8.x": [("core", "cmake/meta-llvm-info.json", "triton_3.8.x")],
+    "release/3.9.x": [("core", "cmake/meta-llvm-info.json", "triton_3.9.x"),
+                      ("amd", "cmake/meta-amd-llvm-info.json", "fbtriton-3.9-amd-codegen")],
 }
 #: Pin changes listed per branch.
 PIN_HISTORY = 6
@@ -384,7 +386,8 @@ def _tested_revision(run, jobs, text):
         ]
         required = [
             job for job in view["jobs"]
-            if job["name"] in ("select", "build", "build / build") and job["conclusion"] in ("success", "failure")
+            if job["name"] in ("select", "build", "build / build", "build / candidate / build",
+                               "build / release / build") and job["conclusion"] in ("success", "failure")
         ]
         for job in [*required, *restarted]:
             try:
@@ -475,14 +478,12 @@ def snapshot_bumps(get, api):
     ]
     pulls = [p for page in api(f"repos/{REPO}/pulls?state=open&per_page=100") for p in page]
     issues = [i for page in api(f"repos/{REPO}/issues?labels=llvm-bundle-ready&state=open&per_page=100") for i in page]
-    return {
-        "lines": {
-            t: {"pins": [snapshot_pin(get, t, *pin, ready, pulls, issues)
-                         for pin in pins]}
-            for t, pins in PINS.items()
-            if t in rules.TRACKED_BRANCHES
-        }
+    lines = {
+        t: {"pins": [snapshot_pin(get, t, *pin, ready, pulls, issues)
+                     for pin in pins]}
+        for t, pins in PINS.items()
     }
+    return {"lines": lines}
 
 
 def _write_if_changed(path, data):

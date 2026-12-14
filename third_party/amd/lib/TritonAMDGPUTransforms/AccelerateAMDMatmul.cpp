@@ -406,8 +406,18 @@ chooseWmmaInstruction(tt::DotOp dot, int wmmaVersion,
         {fp8e5, fp8e5, f32},
     });
   }
-  if (wmmaVersion == 3)
-    candidates.push_back({f32, f32, f32});
+  if (wmmaVersion == 3) {
+    Type fp8e4nv = b.getType<Float8E4M3FNType>();
+    Type fp8e5 = b.getType<Float8E5M2Type>();
+    candidates.append({
+        {f32, f32, f32},
+        {f16, f16, f16},
+        {fp8e4nv, fp8e4nv, f16},
+        {fp8e4nv, fp8e5, f16},
+        {fp8e5, fp8e4nv, f16},
+        {fp8e5, fp8e5, f16},
+    });
+  }
 
   // Use simple costmodel to define optimal set of the dot operands.
   // Most expensive - accuracy loss conversions:
@@ -528,7 +538,8 @@ Value convertAndCastTensor(PatternRewriter &rewriter, Value value,
   } else {
     if (oldElemType.isF16() && newElemType.isF32())
       castedTensor =
-          arith::ExtFOp::create(rewriter, loc, castedType, convertedTensor);
+          arith::ExtFOp::create(rewriter, loc, castedType, convertedTensor,
+                                arith::FastMathFlagsAttr{});
     else if (oldElemType.isF32() && newElemType.isF16())
       castedTensor =
           arith::TruncFOp::create(rewriter, loc, castedType, convertedTensor);
@@ -971,13 +982,15 @@ public:
 
   LogicalResult matchAndRewrite(tt::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
+    if (isa_and_nonnull<ttg::AMDWmmaEncodingAttr>(
+            dotOp.getResult().getType().getEncoding()))
+      return failure();
     // MFMA-layout FP6 dots match no blocked pattern and crash in
     // lowering; decompose to a BF16/F16 dot via scaleArg + retargeting.
-    // WMMA-layout FP6 dots are intentionally not decomposed here: the
-    // retarget below is MFMA-specific, so they fail cleanly with
-    // "fp6 decompose only supports MFMA result layouts" instead. That
-    // is the supported set stated in one place, alongside the native
-    // gate below and the guard in DotOpToLLVM/MFMA.cpp.
+    // WMMA-layout dots returned above and are never decomposed; the
+    // retarget below is MFMA-specific. That is the supported set stated
+    // in one place, alongside the native gate below and the guard in
+    // DotOpToLLVM/MFMA.cpp.
     bool isFp6 = isMXFP6ScaleType(dotOp.getAElemType()) ||
                  isMXFP6ScaleType(dotOp.getBElemType());
     if (isFp6 && !isa_and_nonnull<ttg::BlockedEncodingAttr>(
@@ -1048,6 +1061,8 @@ public:
                                                  dotAccTy, dotOp.getC());
       auto newDot =
           tt::DotOp::create(rewriter, dotOp.getLoc(), scaledA, scaledB, dotAcc);
+      if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+        newDot->setAttr("amdg.cd_regclass", cdRegClass);
       rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                         newDot);
       return success();
@@ -1426,6 +1441,8 @@ public:
     if (dotOp->hasAttr(triton::amdgpu::kFp6PackedAttrName))
       newDot->setAttr(triton::amdgpu::kFp6PackedAttrName,
                       rewriter.getUnitAttr());
+    if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+      newDot->setAttr("amdg.cd_regclass", cdRegClass);
 
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
@@ -1453,11 +1470,6 @@ public:
     if (wmmaVersion != 3) {
       return rewriter.notifyMatchFailure(
           dotOp, "F8F6F4 scaled dot is only natively supported on CDNA5");
-    }
-    if (llvm::is_contained(unsupportedFeatures, kWmmaRestrictedInstsFeature)) {
-      return rewriter.notifyMatchFailure(
-          dotOp, "scaled wmma instructions are not supported on this "
-                 "architecture");
     }
 
     RankedTensorType oldRetType = dotOp.getType();
@@ -1505,9 +1517,12 @@ public:
     auto oldShapePerCTA =
         ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
 
-    bool useFp4Wmma = aElemType == ScaleDotElemType::E2M1 &&
-                      bElemType == ScaleDotElemType::E2M1 &&
-                      oldShapePerCTA[0] % 32 == 0;
+    // The 32x16x128 FP4 WMMA is still a restricted instruction (WmmaGroup),
+    // so gfx1250-strict keeps the 16x16x128 F8F6F4 instruction for E2M1.
+    bool useFp4Wmma =
+        aElemType == ScaleDotElemType::E2M1 &&
+        bElemType == ScaleDotElemType::E2M1 && oldShapePerCTA[0] % 32 == 0 &&
+        !llvm::is_contained(unsupportedFeatures, kWmmaRestrictedInstsFeature);
     unsigned mDim = useFp4Wmma ? 32 : 16;
     constexpr unsigned nDim = 16;
     constexpr unsigned kDim = 128;
@@ -1657,7 +1672,8 @@ static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
                             Type promotedType) {
   Type tensorPromotedType = cast<RankedTensorType>(operand.getType())
                                 .cloneWith(std::nullopt, promotedType);
-  return triton::FpToFpOp::create(builder, loc, tensorPromotedType, operand);
+  return triton::FpToFpOp::create(builder, loc, tensorPromotedType, operand,
+                                  RoundingModeAttr{});
 }
 
 // Promote operands of dot op if the existing combination is not natively

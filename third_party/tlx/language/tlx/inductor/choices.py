@@ -181,6 +181,10 @@ class TLXInductorChoices(InductorChoices):
         Applies in both "allow" and "force" modes: should_force_fusion only
         gates benchmark-time forcing, not this scheduler legality check.
         """
+        from .fusion import tma_epilogue_store_fusion_unsupported
+
+        if tma_epilogue_store_fusion_unsupported(node1, node2):
+            return False
         if not super().can_fuse_vertical(scheduler, node1, node2, shared_data_score):
             return False
         if config.triton.tlx_mode is None:
@@ -270,13 +274,6 @@ class TLXInductorChoices(InductorChoices):
         if rblock is not None and not features.has_strict_multirow_reduction():
             return V.graph.sizevars.statically_known_geq(rblock, features.reduction_numel)
         return True
-
-    @staticmethod
-    def persistent_only_by_tlx(features, cooperative_reduction: bool) -> bool:
-        """Persistent because of the gfx942 override, where Inductor alone would loop."""
-        return TLXInductorChoices._gfx942_persistent_override(
-            features, cooperative_reduction
-        ) and not InductorChoices.should_use_persistent_reduction(features, cooperative_reduction)
 
     @staticmethod
     def should_use_persistent_reduction(features, cooperative_reduction: bool) -> bool:

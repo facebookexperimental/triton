@@ -26,10 +26,17 @@ slot sort, MXFP4 activation quantization and scale sort in front of an A4W4 MoE.
 
 Collectives (`tlx/ops/kernels/collectives/`) are multi-GPU ops. `collectives/all_reduce/` holds `all_reduce`, and
 `collectives/fused/` holds the collectives fused with the op that consumes their result: `all_reduce_norm_residual_norm`
-feeds the all-reduced branch into the `norm_residual_norm` boundary. The single-process harness cannot drive a
-collective, so their benchmarks fork one rank per GPU when run directly:
-`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL, and
-`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`.
+feeds the all-reduced branch into the `norm_residual_norm` boundary, and `mm_all_reduce_norm_residual_norm` also runs
+the row-parallel projection that produces the branch. The single-process harness cannot drive a collective, so their
+benchmarks fork one rank per GPU when run directly:
+`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL,
+`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`, and
+`bench_mm_all_reduce_norm_residual_norm.py` times its op against `mm` followed by `all_reduce_norm_residual_norm`.
+
+Megakernels (`tlx/ops/kernels/megakernel/`) run a whole model layer as one persistent launch. `muse_decode_monokernel` is one
+decode layer of a TP4 rank of Muse Spark Open (attention, MoE and the four all-reduces of the layer). It has no
+benchmark file: it is a 4-rank op whose comparator is the served multi-kernel chain, so its layer times come from
+4-rank runs; `_shapes.py` lists the decode widths it serves.
 
 ```
 options:
@@ -109,6 +116,13 @@ options:
 |----|-----------|------|---------------|
 | `all_reduce` | RCCL all-reduce (multi-rank main) | reports only | heuristic |
 | `all_reduce_norm_residual_norm` | `all_reduce` + `norm_residual_norm` (multi-rank main) | reports only | heuristic |
+| `mm_all_reduce_norm_residual_norm` | `mm` + `all_reduce_norm_residual_norm` (multi-rank main) | reports only | heuristic |
+
+### Megakernels (`kernels/megakernel/`)
+
+| op | reference | gate | default space |
+|----|-----------|------|---------------|
+| `muse_decode_monokernel` | none (no benchmark file; 4-rank layer times against the served multi-kernel chain) | none | heuristic |
 
 `paged_prefill` covers BF16 causal GQA8 (16Q/2KV, 32Q/4KV and 128Q/16KV),
 D64, 64-token shuffled pages on gfx1250, globally and with a 2048-token

@@ -29,9 +29,18 @@ public:
   virtual bool isBarrierOp(Operation *op) const = 0;
   virtual bool isBarrierHandleOp(Operation *op) const { return false; }
   virtual Type getBarrierHandleType(MLIRContext *ctx) const = 0;
+  // `partitionIdx` counts the replicas of the preceding partitions, so that
+  // each replica of a replicated partition has its own index.
   virtual FailureOr<Value>
   getBarrierHandle(TritonLLVMIRRewriter &b,
                    std::optional<unsigned> partitionIdx) = 0;
+  // The barrier of the executing replica of partition `partitionIdx` of `ws`,
+  // whose replicas have indices [firstIdx, firstIdx + numReplicas).
+  virtual FailureOr<Value> getReplicaBarrierHandle(TritonLLVMIRRewriter &b,
+                                                   gpu::WarpSpecializeOp ws,
+                                                   unsigned partitionIdx,
+                                                   unsigned firstIdx,
+                                                   unsigned numReplicas);
   virtual void createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,
                              Value handle) = 0;
   LogicalResult createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,
@@ -87,17 +96,24 @@ struct WarpSpecializeCallbacks {
   std::function<void(TritonLLVMIRRewriter &, gpu::WarpSpecializeOp,
                      RegisterReallocPhase, unsigned regionNumber)>
       reallocRegisters;
+
+  /// For direct dispatch, each partition uses the register adjustment of its
+  /// representative. An empty map or a -1 entry requires no adjustment.
+  SmallVector<int32_t> workerRegisterPartitions;
 };
+
+/// A single site can dispatch directly if every returning path executes it
+/// once.
+bool canDirectDispatch(ArrayRef<gpu::WarpSpecializeOp> wsOps);
 
 /// Common implementation of warp specialize lowering.
 /// Uses callbacks for backend-specific barrier and register reallocation
 /// operations.
 LogicalResult lowerWarpSpecializeCommon(
-    LLVM::LLVMFuncOp func, ArrayRef<gpu::WarpSpecializeOp> wsOps, Block *entry,
-    Block *header, Block *switchLoop, Value wid, MLIRContext *ctx,
-    unsigned defaultNumWarps, unsigned totalNumWarps,
-    const TargetInfoBase &targetInfo, const WarpSpecializeCallbacks &callbacks,
-    unsigned switchLoopBarrierIdx);
+    LLVM::LLVMFuncOp func, ArrayRef<gpu::WarpSpecializeOp> wsOps, bool direct,
+    Block *switchLoop, Value wid, unsigned defaultNumWarps,
+    unsigned totalNumWarps, const TargetInfoBase &targetInfo,
+    const WarpSpecializeCallbacks &callbacks, unsigned switchLoopBarrierIdx);
 
 } // namespace triton
 } // namespace mlir

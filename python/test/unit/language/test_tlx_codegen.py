@@ -1578,6 +1578,30 @@ def _buffer_load_contiguity_kernel(x_ptr, y_ptr):
 
 
 @triton.jit
+def _buffer_load_contiguity_helper(x_ptr, y_ptr, offsets, k, SHIFT: tl.constexpr):
+    if SHIFT:
+        offsets = offsets + k
+    values = tlx.buffer_load(x_ptr, offsets, contiguity=4)
+    tl.store(y_ptr + offsets, values)
+
+
+@triton.jit
+def _buffer_load_contiguity_helper_kernel(x_ptr, y_ptr, k, SHIFT: tl.constexpr, UNPINNED_TOO: tl.constexpr):
+    # Packed MXFP scale pairs [rows, g % 4, g // 4, step]: a thread's first
+    # registers step +1 and +2 bytes, so four contiguous bytes span the last
+    # two tensor dimensions and only the pinned layout establishes them.
+    scale_layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+                                            stride=((4, 8, 16, 32, 64, 128, 256, 512), (1, 2, 1024)))
+    rows = tl.arange(0, 128)
+    offsets = rows[:, None, None, None] * 16 + tl.arange(0, 4)[None, :, None, None] * 4 + \
+        tl.arange(0, 2)[None, None, :, None] * 2 + tl.arange(0, 2)[None, None, None, :]
+    offsets = offsets.to(tl.int32)
+    _buffer_load_contiguity_helper(x_ptr, y_ptr, tlx.require_layout(offsets, scale_layout, pin=True), k, SHIFT)
+    if UNPINNED_TOO:
+        _buffer_load_contiguity_helper(x_ptr + 4096, y_ptr + 4096, offsets, k, SHIFT)
+
+
+@triton.jit
 def _buffer_store_mfma_layout_kernel(
     out_ptr,
     mask_boundary,
@@ -1706,6 +1730,52 @@ def test_buffer_store_caps_overwide_hint_to_128_bits_gfx950():
     assert "contiguity = 16" in compiled.asm["ttgir"]
     assert "buffer_store_dwordx4" in compiled.asm["amdgcn"]
     assert "buffer_store_dwordx8" not in compiled.asm["amdgcn"]
+
+
+@triton.jit
+def _dot_scaled_register_class_kernel(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, A_FORMAT: tl.constexpr,
+                                      REGISTER_CLASS: tl.constexpr):
+    m = tl.arange(0, 64)
+    n = tl.arange(0, 64)
+    k = tl.arange(0, 128)
+    ks = tl.arange(0, 4)
+    a = tl.load(a_ptr + m[:, None] * 128 + k[None, :])
+    b = tl.load(b_ptr + k[:, None] * 64 + n[None, :])
+    bs = tl.load(bs_ptr + n[:, None] * 4 + ks[None, :])
+    if A_FORMAT == "bf16":
+        a_scale = None
+    else:
+        a_scale = tl.load(as_ptr + m[:, None] * 4 + ks[None, :])
+    acc = tl.zeros((64, 64), tl.float32)
+    for _ in range(2):
+        acc = tlx.dot_scaled(a, a_scale, A_FORMAT, b, bs, "e4m3", acc, register_class=REGISTER_CLASS)
+    tl.store(c_ptr + m[:, None] * 64 + n[None, :], acc)
+
+
+@pytest.mark.parametrize("a_format", ["e4m3", "bf16"])
+@pytest.mark.parametrize("register_class", ["agpr", "vgpr"])
+def test_dot_scaled_register_class_gfx950(a_format, register_class):
+    # e4m3 x e4m3 lowers to the scaled MFMA, bf16 x e4m3 is decomposed into a
+    # bf16 dot; the accumulator pin must survive both rewrites.
+    compiled = compile_for_gfx950(
+        _dot_scaled_register_class_kernel,
+        signature={
+            "a_ptr": "*bf16" if a_format == "bf16" else "*u8",
+            "as_ptr": "*u8",
+            "b_ptr": "*u8",
+            "bs_ptr": "*u8",
+            "c_ptr": "*fp32",
+            "A_FORMAT": "constexpr",
+            "REGISTER_CLASS": "constexpr",
+        },
+        constexprs={"A_FORMAT": a_format, "REGISTER_CLASS": register_class},
+    )
+
+    regclass = {"agpr": "a", "vgpr": "v"}[register_class]
+    assert f'amdg.cd_regclass = "{regclass}"' in compiled.asm["ttgir"]
+    mfma = "v_mfma_f32_" if a_format == "bf16" else "v_mfma_scale_f32_"
+    dsts = re.findall(rf"^\s*{mfma}\S+\s+([av])\[", compiled.asm["amdgcn"], re.MULTILINE)
+    assert dsts and set(dsts) == {regclass}
 
 
 @triton.jit
@@ -3968,7 +4038,30 @@ def test_buffer_load_contiguity_vectorizes_gfx950():
     ttgir = compiled.asm["ttgir"]
     assert "amdg.buffer_load" in ttgir
     assert "contiguity = 4" in ttgir
+    assert "tlx.explicit_layout_contiguity" in ttgir
     assert "buffer_load_dwordx2" in compiled.asm["amdgcn"]
+
+
+@pytest.mark.parametrize("shift", [False, True])
+def test_buffer_load_contiguity_helper_offsets_gfx950(shift):
+    # Helper signatures are encoding-free in the frontend, so pinned offsets
+    # (and arithmetic on them) only regain their layout in TLX fixup.
+    compiled = compile_for_gfx950(
+        _buffer_load_contiguity_helper_kernel,
+        signature={"x_ptr": "*i8", "y_ptr": "*i8", "k": "i32"},
+        constexprs={"SHIFT": shift, "UNPINNED_TOO": False},
+    )
+    assert "tlx.explicit_layout_contiguity" in compiled.asm["ttgir"]
+    assert "buffer_load_dword" in compiled.asm["amdgcn"]
+
+
+def test_buffer_load_contiguity_shared_helper_unpinned_gfx950():
+    with pytest.raises(RuntimeError, match="contiguity 4 exceeds the layout's contiguity 2"):
+        compile_for_gfx950(
+            _buffer_load_contiguity_helper_kernel,
+            signature={"x_ptr": "*i8", "y_ptr": "*i8", "k": "i32"},
+            constexprs={"SHIFT": False, "UNPINNED_TOO": True},
+        )
 
 
 @triton.jit
@@ -4000,6 +4093,9 @@ def test_plain_unaligned_vector_load_is_automatic_gfx950(pointer_type, block_siz
     )
 
     assert expected_load in compiled.asm["amdgcn"]
+    # ConvertToBufferOps creates this buffer load long after TLX fixup; plain
+    # Triton code never acquires explicit-layout provenance.
+    assert "tlx.explicit_layout_contiguity" not in compiled.asm["ttgir"]
 
 
 def test_buffer_atomic_contiguity_preserves_layout_gfx950():
@@ -6901,6 +6997,12 @@ def test_loop_carried_dot_layout_cleanup_compiles_gfx950(device):
     (33, 7, 131072, 2048, 16),
     (32, 8, 131072, 0, 16),
     (128, 1, 8192, 2048, 4),
+    # Fixed-reference rings: an unsplit dense window and deeper global staging;
+    # a short dense global context keeps the online ring.
+    (128, 8, 8192, 2048, 4),
+    (64, 8, 8192, 2048, 16),
+    (64, 8, 8192, 0, 16),
+    (32, 8, 960, 0, 16),
 ])
 def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_length, context, window, kv_heads):
     from triton.tlx.ops.kernels.paged_attn import gfx1250_decode as decode
@@ -6951,6 +7053,7 @@ def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_
             assert re.search(r"tensor_load_to_lds|tensor\.load\.to\.lds", compiled.asm["amdgcn"])
             fused = "amdg.async_tdm_fused_copy_global_to_local" in compiled.asm["ttgir"]
             assert fused == constants["RING"]
+            assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", compiled.asm["amdgcn"], re.MULTILINE)
             if fused:
                 assert "warp_used_hints = array<i32: 3, 12>" in compiled.asm["ttgir"]
 
@@ -7372,13 +7475,21 @@ def _tdm_copy_view_kernel(input_ptr, other_ptr, output_ptr, row, VIEW: tl.conste
 @pytest.mark.parametrize("view", ["transpose", "inner_slice"])
 @pytest.mark.parametrize("mode", ["load", "fused", "store"])
 def test_tdm_copy_view_incompatible_gfx1250(view, mode, capfd):
-    with pytest.raises(RuntimeError, match="shared layout of the tensor descriptor .* is inconsistent"):
+    # TDM subviews are checked before layout consistency (upstream #12596): a
+    # column slice of a padded buffer is rejected as non-contiguous.
+    if view == "inner_slice":
+        error = "TDM cannot access the shared memory subview"
+        detail = "TDM requires the subview to be contiguous in the allocation"
+    else:
+        error = "shared layout of the tensor descriptor .* is inconsistent"
+        detail = "is inconsistent with the shared memory allocation layout"
+    with pytest.raises(RuntimeError, match=error):
         compile_for_gfx1250(
             _tdm_copy_view_kernel,
             signature={"input_ptr": "*fp16", "other_ptr": "*fp16", "output_ptr": "*fp16", "row": "i32"},
             constexprs={"VIEW": view, "MODE": mode, "PADDED": True},
         )
-    assert "is inconsistent with the shared memory allocation layout" in capfd.readouterr().err
+    assert detail in capfd.readouterr().err
 
 
 def test_gfx1250_matmul_tdm_pipelined_compiles():
@@ -7979,15 +8090,21 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
     assert amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds") == 1
 
 
-@pytest.mark.parametrize("block_m,window,shuffled,length_type", [(m, w, s, "i32")
-                                                                 for m in (64, 128, 256, 512)
-                                                                 for w in (0, 2048)
-                                                                 for s in (False, True)] + [(128, 2048, True, "i64")])
-def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
-    """Exercise all packed tiles and cache layouts without a gfx1250 device."""
+@pytest.mark.parametrize("block_m,warps,waves,window,shuffled,length_type",
+                         [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
+                          for m in (64, 128, 256, 512)
+                          for w in (0, 2048)
+                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
+                         # The 32-row waves that serving selects for windows and short contexts.
+                         [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
+def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type):
+    """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
-    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled}
+    # Staged output, as serving selects it: wide tiles, and 128-row tiles at
+    # two waves per SIMD (windows, or many heads with window 0).
+    staged = block_m >= 256 or (waves == 2 and block_m == 128)
+    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged}
     signature = {
         "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
         f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
@@ -7995,8 +8112,8 @@ def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
     }
     compiled = triton_compile(
         ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={
-            "num_warps": 4 if block_m >= 256 else 2, "waves_per_eu": 1, "reverse_local_assignment": True,
-            "llvm_fn_attrs": "amdgpu-sched-strategy=coexec"
+            "num_warps": warps, "waves_per_eu": waves, "reverse_local_assignment": True, "llvm_fn_attrs":
+            "amdgpu-sched-strategy=coexec"
         })
     assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
     assert "tt.dot" in compiled.asm["ttgir"]
@@ -8004,19 +8121,25 @@ def test_gfx1250_paged_prefill_compiles(block_m, window, shuffled, length_type):
     assert "tensor_load_to_lds" in amdgcn or "tensor.load.to.lds" in amdgcn
     assert "v_wmma" in amdgcn
     assert compiled.metadata.shared <= 320 * 1024
+    assert ("tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn) == staged
+    if waves == 2:
+        # Two resident waves per SIMD must not be bought with spills.
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
 
 
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,fixed", [
-    (False, 65, 129, 32, 1, 2, False),
-    (False, 256, 2304, 64, 1, 4, True),
-    (False, 8193, 8210, 256, 8, 4, True),
-    (True, 769, 2817, 64, 8, 2, True),
-    (True, 512, 512, 64, 8, 2, True),
-    (True, 16384, 65536, 512, 8, 4, True),
+@pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,waves,fixed", [
+    (False, 65, 129, 32, 1, 2, 1, False),
+    (False, 256, 2304, 64, 1, 4, 1, True),
+    (False, 8193, 8210, 256, 8, 4, 1, True),
+    (True, 769, 2817, 64, 8, 2, 2, True),
+    (True, 512, 512, 64, 8, 2, 2, True),
+    (True, 8192, 8192, 128, 8, 4, 2, True),
+    (True, 2048, 8192, 256, 8, 4, 1, True),
+    (True, 16384, 65536, 512, 8, 4, 1, True),
 ])
-def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, fixed):
-    """Cover inferred/explicit layouts, deep pipelines and uniform references."""
+def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, group, warps, waves, fixed):
+    """Cover inferred/explicit layouts, deep pipelines, wave shapes and uniform references."""
     from triton.tlx.ops.kernels.paged_prefill import gfx1250, gfx1250_wmma
 
     kernel = (gfx1250_wmma if fast else gfx1250).paged_prefill_kernel
@@ -8025,12 +8148,16 @@ def test_gfx1250_uniform_paged_prefill_compiles(window, fast, sq, sk, block_m, g
         window, "BM": block_m, "GROUP": group, "PIPE": True, "PAD": 8, "SPLIT_MASK": fixed, "REVERSE": True, "FIXED":
         fixed, "DEEP": fast or sq > 768
     }
+    if fast:
+        constants["STAGED"] = waves == 2 or block_m >= 256
     signature = {"Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16"}
     signature.update({name: "constexpr" for name in constants})
     compiled = triton_compile(ASTSource(kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32),
-                              options={"num_warps": warps, "waves_per_eu": 1})
+                              options={"num_warps": warps, "waves_per_eu": waves})
     assert "amdg.async_tdm_copy_global_to_local" in compiled.asm["ttgir"]
     assert "v_wmma" in compiled.asm["amdgcn"]
+    if waves == 2:
+        assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", compiled.asm["amdgcn"], re.MULTILINE)
 
 
 @pytest.mark.parametrize("dtype,output_dtype,block_m,block_n,fixed", [

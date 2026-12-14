@@ -4,7 +4,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import is_blackwell, swizzle_scale_to_5d
+from triton._internal_testing import is_blackwell, is_rubin, swizzle_scale_to_5d
 import triton.language.extra.tlx as tlx
 from typing import Optional
 from triton.tools.tensor_descriptor import TensorDescriptor
@@ -1980,9 +1980,8 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     """
     Test D = (A * A_scale) * (B * B_scale) with mixed mxfp8 (e4m3) and mxfp4 (e2m1) formats.
 
-    This test exercises the fp4Padded logic in TLX's async_dot_scaled:
-    - When A is mxfp4 and B is mxfp8: A_fp4Padded=True, B_fp4Padded=False
-    - When A is mxfp8 and B is mxfp4: A_fp4Padded=False, B_fp4Padded=True
+    This test exercises the fp4Padded logic in TLX's async_dot_scaled: on Blackwell the fp4 operand is padded
+    to one byte per value; on Rubin a K-major fp4 operand stays packed and the MMA uses MMA_K = 64.
 
     For mxfp4 format:
     - Two fp4 (e2m1) elements are packed into a single uint8
@@ -2082,7 +2081,7 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     # Create input tensors based on format
     if A_IS_FP4:
         # mxfp4: Create packed tensor (M, K//2)
-        a_mxfp4 = MXFP4Tensor(data=torch.full((M, K), 2, dtype=torch.float32, device=device), device=device)
+        a_mxfp4 = MXFP4Tensor(size=(M, K), device=device).random()
         a = a_mxfp4.to_packed_tensor(dim=1)  # Pack along K -> (M, K//2)
         a_ref = a_mxfp4.to(torch.float32)
         a_desc = TensorDescriptor.from_tensor(a, [BLOCK_M, BLOCK_K // 2])
@@ -2094,7 +2093,7 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
 
     if B_IS_FP4:
         # mxfp4: Create packed tensor stored as (N, K//2), will be transposed in SMEM
-        b_mxfp4 = MXFP4Tensor(data=torch.full((N, K), 2, dtype=torch.float32, device=device), device=device)
+        b_mxfp4 = MXFP4Tensor(size=(N, K), device=device).random()
         b = b_mxfp4.to_packed_tensor(dim=1)  # Pack along K -> (N, K//2)
         b_ref = b_mxfp4.to(torch.float32).T  # Transpose for reference matmul -> (K, N)
         b_desc = TensorDescriptor.from_tensor(b, [BLOCK_N, BLOCK_K // 2])
@@ -2142,15 +2141,8 @@ def test_async_dot_scaled_mixed_mxfp8_mxfp4(A_format, B_format, device):
     assert ttgir.count("ttng.async_tma_copy_global_to_local") == 4
     assert ttgir.count("ttng.tc_gen5_mma_scaled") == 1
 
-    # Check that fp4Padded is set correctly in the IR
-    # When A is FP4 (mixed precision), A should have fp4Padded = true
-    # When B is FP4 (mixed precision), B should have fp4Padded = true
-    if A_IS_FP4:
-        # First nvmma_shared (for A) should have fp4Padded = true
-        assert "fp4Padded = true" in ttgir, "A should have fp4Padded=true when A is mxfp4 in mixed precision"
-    if B_IS_FP4:
-        # B's nvmma_shared should have fp4Padded = true
-        assert "fp4Padded = true" in ttgir, "B should have fp4Padded=true when B is mxfp4 in mixed precision"
+    # The K-major fp4 operand is padded on Blackwell and packed on Rubin.
+    assert ("fp4Padded = true" in ttgir) != is_rubin()
 
     # Converts E8M0 format scale values to float32
     def fp8e8m0_to_float32(scale):

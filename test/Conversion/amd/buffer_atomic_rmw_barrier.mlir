@@ -5,13 +5,11 @@
 // This upstream test assumes convert_layout(slice->blocked) is allocated LDS scratch and
 // emits a `vector<1xi64>` load before the buffer_atomic_rmw, requiring a hazard barrier
 // between them. In the beta fork, convert_layout gets NO allocation.offset (no LDS
-// scratch), so the shared-scratch hazard is reduce<->buffer_atomic (both allocation.offset
-// = 0); beta emits 4 `rocdl.s.barrier`s and the hazard appears protected, but the
-// instruction ordering diverges from what these CHECKs expect. Reconciling the AMD
+// scratch), so the shared-scratch hazard shape differs in beta; beta's barrier emission
+// and instruction ordering diverge from what these CHECKs expect. Reconciling the AMD
 // convert_layout/buffer-atomic scratch lowering with upstream is an AMD-backend decision.
 
-// A barrier must be inserted between a convert_layout and a buffer_atomic_rmw
-// when they share the same LDS scratch region.
+// The atomic's release barrier orders reuse of the layout conversion's LDS scratch.
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
@@ -19,7 +17,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-LABEL: @buffer_atomic_rmw
   // CHECK-COUNT-3: rocdl.s.barrier
   // CHECK: llvm.load {{.*}} : !llvm.ptr<3> -> vector<1xi64>
-  // CHECK-COUNT-2: rocdl.s.barrier
+  // CHECK: rocdl.s.barrier
+  // CHECK-NOT: rocdl.s.barrier
   // CHECK: llvm.amdgcn.raw.ptr.buffer.atomic.add
   // CHECK: rocdl.s.barrier
   // CHECK: llvm.load {{.*}} : !llvm.ptr<3> -> vector<1xi64>

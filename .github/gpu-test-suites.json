@@ -16,7 +16,8 @@
         "python/test/unit/language/test_tlx_*_any.py",
         "python/test/unit/language/test_tlx_*sm90up*.py",
         "python/test/unit/language/test_tlx_*sm100*.py",
-        "python/test/unit/tlx_ops/test_*_sm100.py"
+        "python/test/unit/tlx_ops/test_*_sm100.py",
+        "python/test/unit/tlx_ops/test_grouped_gemm_a8w4_sm107.py"
       ],
       "codegen": [
         "python/test/unit/language/test_tlx_codegen.py"

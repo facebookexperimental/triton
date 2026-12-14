@@ -63,6 +63,12 @@ bool squareSublayoutIsIdentity(const LinearLayout &ll,
 invertAndComposeLocal(const LinearLayout &A, const LinearLayout &B,
                       ArrayRef<StringAttr> localDims);
 
+// Map registers to shared addresses for a store. Extra high register bits
+// repeat the source values across the remaining CTA replicas.
+[[nodiscard]] LinearLayout
+invertAndComposeStore(const LinearLayout &sharedLayout,
+                      const LinearLayout &regLayout);
+
 // For each output dimension d, ensure that the layout's output size (i.e., its
 // codomain) does not exceed shape[d]. Do this without changing the size of the
 // layout's inputs (i.e., leave its domain unchanged).
@@ -104,10 +110,12 @@ invertAndComposeLocal(const LinearLayout &A, const LinearLayout &B,
 //   L(lane=2) = 0
 //
 // Now the output dimension of this layout has a size of 8, which is the desired
-// size.  Note that this method works only because the bases are powers of two,
-// which is the case for DistributedLayouts If broadcastRegisters is false, we
-// remove any register that's larger than the desired shape. In the example
-// above we would have
+// size.  This is the same as reducing every basis modulo shape[d], which is how
+// it is computed, so a basis that sets several bits of one dimension (a generic
+// linear layout's swizzled warp basis, e.g. 160 = 128 ^ 32) keeps the bits that
+// fit: at shape[d] = 64 it becomes 32.  If broadcastRegisters is false, we
+// remove any register whose basis becomes 0.  In the example above we would
+// have
 //   L(register=1) = 4
 //   L(register=2) = 1
 //   L(lane=1) = 2
@@ -153,6 +161,10 @@ uint32_t getOutputBasisMask(const LinearLayout &layout,
 // selected output dimension.
 uint64_t getInputBasisMask(const LinearLayout &layout, StringAttr inDim,
                            ArrayRef<StringAttr> outDims);
+
+// Return the 32-bit mask of IDs formed by subsets of varyingIdBits.
+// For example, varying bits 0 and 2 select IDs 0, 1, 4, and 5.
+uint32_t getGroupZeroMask(unsigned varyingIdBits);
 
 struct IdentityFactor {
   int32_t size;

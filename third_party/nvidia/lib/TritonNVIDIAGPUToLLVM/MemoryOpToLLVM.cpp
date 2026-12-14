@@ -34,6 +34,12 @@ bool isConstI32OneTensor(Value value) {
 Value emitSharedInc(ConversionPatternRewriter &rewriter, Location loc,
                     Value ptr, bool returnOld, bool isCluster,
                     Value pred = Value()) {
+  if (!pred) {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    return LLVM::AtomicRMWOp::create(
+        rewriter, loc, LLVM::AtomicBinOp::uinc_wrap, ptr, b.i32_val(-1),
+        LLVM::AtomicOrdering::monotonic, isCluster ? "cluster" : "block");
+  }
   PTXBuilder ptxBuilder;
   // PTX atom/red.inc resets to 0 only when the old value reaches the bound, so
   // using UINT32_MAX makes it equivalent to a wrapping increment-by-1.
@@ -60,18 +66,26 @@ Value emitSharedInc(ConversionPatternRewriter &rewriter, Location loc,
 FailureOr<Value> emitSharedAtomicRMW(ConversionPatternRewriter &rewriter,
                                      Location loc, Type valueElemTy, Value ptr,
                                      Value value, RMWOp rmwOp, bool returnOld,
-                                     bool isCluster, Value pred) {
-  SmallVector<Value> vals{value};
-  if (!returnOld) {
-    auto result =
-        emitPtxSharedAtomicRMW(rewriter, loc, valueElemTy, ptr, vals, rmwOp,
-                               pred, isCluster, PtxAtomicInstr::Red);
-    if (succeeded(result))
-      return result;
+                                     bool isCluster, Value pred,
+                                     const NVIDIA::TargetInfo &targetInfo) {
+  if (!pred && !usePtxForHalfAdd(rmwOp, valueElemTy, targetInfo)) {
+    auto binOp = matchAtomicOp(rmwOp);
+    if (!binOp)
+      return failure();
+    return LLVM::AtomicRMWOp::create(rewriter, loc, *binOp, ptr, value,
+                                     LLVM::AtomicOrdering::monotonic,
+                                     isCluster ? "cluster" : "block")
+        .getResult();
   }
-
-  return emitPtxSharedAtomicRMW(rewriter, loc, valueElemTy, ptr, vals, rmwOp,
-                                pred, isCluster, PtxAtomicInstr::Atom);
+  auto addrSpace = isCluster ? PtxAtomicAddrSpace::SharedCluster
+                             : PtxAtomicAddrSpace::Shared;
+  // Exchange has no PTX reduction form.
+  auto instr = returnOld || rmwOp == RMWOp::XCHG ? PtxAtomicInstr::Atom
+                                                 : PtxAtomicInstr::Red;
+  return emitPtxAtomicRMWImpl(rewriter, loc, valueElemTy, ptr, value, rmwOp,
+                              MemSemantic::RELAXED,
+                              isCluster ? "cluster" : "cta", pred, /*vec=*/1,
+                              /*packed=*/1, addrSpace, instr);
 }
 
 LogicalResult lowerLdStMatrix(
@@ -84,7 +98,7 @@ LogicalResult lowerLdStMatrix(
   assert(regLayout.getFreeVariableMasks().lookup(str_attr("register")) == 0 &&
          "expected register broadcasting to be removed by the caller");
   if (isa<PaddedSharedEncodingAttr>(memDescType.getEncoding()) ||
-      !regLayout.isRadix2()) {
+      !regLayout.isRadix2() || getRadix2AccessUnsupportedReason(memDescType)) {
     return failure();
   }
   if (SharedMemoryObject::getMaskSpanOffsetsAndBlocks(memDescType).second !=
@@ -190,29 +204,69 @@ LogicalResult lowerPow2Chunks(Location loc,
   // width apart, not at the cover's row stride, so a mixed-radix one is viewed
   // a pow2 block at a time.
   Attribute encoding = memDescType.getEncoding();
-  SmallVector<int64_t> region;
+  SmallVector<int64_t> region, extents;
   std::optional<LinearLayout> toOffset;
+  SmallVector<Value> origin;
   if (isa<PaddedSharedEncodingAttr>(encoding)) {
     region = getNpotPow2AllocShape(allocShape.take_back(rank));
   } else {
     LinearLayout memLayout = toLinearLayout(memDescType);
-    for (int32_t size : memLayout.getOutDimSizes())
+    for (int32_t size : memLayout.getOutDimSizes()) {
+      extents.push_back(size);
       region.push_back(memLayout.isRadix2() ? size
                                             : LinearLayout::twoPartOf(size));
-    if (memLayout.isRadix2())
+    }
+    if (memLayout.isRadix2()) {
       encoding = SharedLinearEncodingAttr::get(
           ctx, std::move(memLayout),
           cast<SharedEncodingTrait>(encoding).getAlignment());
-    else
+    } else {
       toOffset = memLayout.pseudoinvert();
+      origin = getMixedRadixViewOrigin(smemObj, memDescType);
+    }
   }
-  // Each chunk's region offset, region type and start within the region.
+  // A chunk of a view may start anywhere in a region, so it must fit in one.
+  if (toOffset)
+    for (auto [box, size] :
+         llvm::zip_equal(chunks.layout.getOutDimSizes(), region))
+      if (box > size)
+        return failure();
+  // A view's origin is a runtime value, so each chunk's region is found at run
+  // time (below), and every region of the buffer must share one layout.
+  std::optional<MemDescType> viewRegionTy;
+  if (!origin.empty()) {
+    int64_t numRegions = 1;
+    for (auto [extent, size] : llvm::zip_equal(extents, region))
+      numRegions *= extent / size;
+    std::optional<LinearLayout> layout;
+    int32_t alignment = cast<SharedEncodingTrait>(encoding).getAlignment();
+    for (int64_t i = 0; i < numRegions; ++i) {
+      SmallVector<int32_t> regionStart;
+      int64_t rest = i;
+      for (auto [extent, size] : llvm::zip_equal(extents, region)) {
+        regionStart.push_back(rest % (extent / size) * size);
+        rest /= extent / size;
+      }
+      auto view = getMixedRadixRegionLayout(*toOffset, regionStart, region);
+      if (!view || (layout && *layout != view->second))
+        return failure();
+      alignment = llvm::MinAlign(
+          alignment, view->first * memDescType.getElementTypeBitWidth() / 8);
+      layout = std::move(view->second);
+    }
+    viewRegionTy = getChunkTy(
+        SharedLinearEncodingAttr::get(ctx, std::move(*layout), alignment),
+        region);
+  }
+  // Each chunk's region offset, region type and start within the region (in
+  // the view, if it has an origin).
   SmallVector<std::tuple<int32_t, MemDescType, SmallVector<int32_t>>> views;
   std::map<SmallVector<int32_t>, std::pair<int32_t, MemDescType>> regions;
   for (ArrayRef<int32_t> start : chunks.starts) {
-    if (!toOffset) {
+    if (!toOffset || viewRegionTy) {
       views.push_back(
-          {0, getChunkTy(encoding, region), llvm::to_vector(start)});
+          {0, viewRegionTy ? *viewRegionTy : getChunkTy(encoding, region),
+           llvm::to_vector(start)});
       continue;
     }
     SmallVector<int32_t> regionStart, inner;
@@ -242,9 +296,26 @@ LogicalResult lowerPow2Chunks(Location loc,
       base = b.gep(base.getType(), smemObj.getBaseElemType(), base,
                    b.i32_val(regionOffset));
     SmallVector<Value> offsets = smemObj.getOffsets();
-    for (auto [offset, s] :
-         llvm::zip(MutableArrayRef(offsets).take_back(rank), start))
-      offset = b.add(offset, b.i32_val(s));
+    MutableArrayRef<Value> tileOffsets =
+        MutableArrayRef(offsets).take_back(rank);
+    if (viewRegionTy) {
+      // Odd digits add, so the origin can't be XORed in: add it to the chunk's
+      // start, map the region start through the buffer layout and XOR the rest
+      // in through the region's radix-2 layout.
+      SmallVector<std::pair<StringAttr, Value>> regionStart;
+      for (auto [d, dim] : llvm::enumerate(toOffset->getInDimNames())) {
+        Value coord = b.add(origin[d], b.i32_val(start[d]));
+        regionStart.push_back(
+            {dim, b.and_(coord, b.i32_val(~(region[d] - 1)))});
+        tileOffsets[d] = b.and_(coord, b.i32_val(region[d] - 1));
+      }
+      base = b.gep(
+          base.getType(), smemObj.getBaseElemType(), base,
+          applyLinearLayout(loc, rewriter, *toOffset, regionStart)[0].second);
+    } else {
+      for (auto [offset, s] : llvm::zip(tileOffsets, start))
+        offset = b.add(offset, b.i32_val(s));
+    }
     SharedMemoryObject chunkObj(base, smemObj.getBaseElemType(), offsets);
     SmallVector<Value> chunkVals;
     if (failed(lowerLdStMatrix(loc, chunks.layout, chunkTy, chunkVals, chunkObj,
@@ -618,9 +689,7 @@ struct AsyncSharedStoreOpConversion
       unsigned storeBitwidth = std::max(32u, elemBitwidth);
       unsigned elemsPerStore = storeBitwidth / elemBitwidth;
       unsigned storeVec = vecTy.getNumElements() / elemsPerStore;
-      std::string constraint = storeBitwidth == 64 ? "l" : "r";
-
-      SmallVector<std::pair<Value, std::string>> storeValues;
+      SmallVector<Value> storeValues;
       for (unsigned i = 0; i < storeVec; ++i) {
         auto elems = values.slice(idx + i * elemsPerStore, elemsPerStore);
         Value value = elems.front();
@@ -631,9 +700,23 @@ struct AsyncSharedStoreOpConversion
           value = b.ptrtoint(int_ty(storeBitwidth), value);
         else if (!elemTy.isInteger())
           value = b.bitcast(value, int_ty(storeBitwidth));
-        storeValues.emplace_back(value, constraint);
+        storeValues.push_back(value);
       }
 
+      unsigned totalBitwidth = storeBitwidth * storeVec;
+      if (!threadPred && totalBitwidth <= 64) {
+        Value storeValue = storeValues.front();
+        if (storeVec > 1)
+          storeValue = b.bitcast(packLLVector(storeLoc, storeValues, rewriter),
+                                 int_ty(totalBitwidth));
+        LLVM::createLLVMIntrinsicCallOp(rewriter, storeLoc,
+                                        "llvm.nvvm.st.async", TypeRange{},
+                                        {dst, storeValue, mbarrier});
+        return {};
+      }
+
+      // Use vector PTX for 128-bit transfers and preserve instruction
+      // predicates.
       PTXBuilder ptxBuilder;
       auto &store = ptxBuilder.create("st.async")
                         ->o("weak")
@@ -642,10 +725,15 @@ struct AsyncSharedStoreOpConversion
                         .v(storeVec, /*predicate=*/storeVec > 1)
                         .b(storeBitwidth);
       auto *dstOperand = ptxBuilder.newAddrOperand(dst, "r");
-      auto *valueOperand =
-          storeVec == 1
-              ? ptxBuilder.newOperand(storeValues.front().first, constraint)
-              : ptxBuilder.newListOperand(storeValues);
+      std::string constraint = storeBitwidth == 64 ? "l" : "r";
+      PTXBuilder::Operand *valueOperand;
+      if (storeVec == 1) {
+        valueOperand = ptxBuilder.newOperand(storeValues.front(), constraint);
+      } else {
+        valueOperand = ptxBuilder.newListOperand();
+        for (Value word : storeValues)
+          valueOperand->listAppend(ptxBuilder.newOperand(word, constraint));
+      }
       auto *barrierOperand = ptxBuilder.newAddrOperand(mbarrier, "r");
       store(dstOperand, valueOperand, barrierOperand)
           .maybePredicate(threadPred, "b");
@@ -709,8 +797,9 @@ public:
           results.push_back(result);
         continue;
       }
-      auto old = emitSharedAtomicRMW(rewriter, loc, info.llvmElemTy, ptr, value,
-                                     rmwOp, returnOld, isCluster, pred);
+      auto old =
+          emitSharedAtomicRMW(rewriter, loc, info.llvmElemTy, ptr, value, rmwOp,
+                              returnOld, isCluster, pred, targetInfo);
       if (failed(old))
         return failure();
       if (returnOld)

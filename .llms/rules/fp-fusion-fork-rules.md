@@ -1,1 +1,0 @@
-../../.claude/rules/fp-fusion-fork-rules.md

@@ -21,67 +21,104 @@ matching registered implementation.
 ## Structure
 
 ```
-third_party/tlx/
-    ops/                    -> (symlink) python/triton/tlx/ops
-        kernels/
-            mm/          sm90.py  sm100.py  gfx942.py  gfx950.py
-            addmm/       gfx942.py
-            bmm/         gfx942.py
-            ...
+third_party/tlx/ops/        -> imported as triton.tlx.ops
+    __init__.py             public ops: argument checks, then dispatch
+    _catalog.py             one OpSpec per (op, arch): dtypes, accepted shapes, features
+    kernels/
+        mm/                 sm90.py  sm100.py  gfx942.py  gfx950.py  _shapes.py
+        flash_attn/         sm90.py  sm100.py  gfx950.py  ...
+        fused/<op>/         ops that fuse operations from different families
+        ...
 ```
+
+## Rules for adding or extending an op
+
+**One name, one contract.** An op name stands for one contract: the math, the
+accepted inputs and outputs, and the numerics promise (error bound, bitwise
+reference, batch invariance). Every `kernels/<op>/<arch>.py` implements that
+contract. An architecture may accept fewer shapes or dtypes than another;
+declare that in its `OpSpec` (`dtypes`, `accepts`) and reject the rest with
+`InvalidInput`.
+
+**A different contract gets a different name.** A variant with a different
+formula or normalization, extra outputs, a different precision, or a different
+reference to match is a new op, not a keyword argument. `_catalog.py` holds one
+`OpSpec` per (op, arch), so two contracts on one architecture cannot share a
+name anyway. Name the op after what differs, as existing ops do
+(`rmsnorm_mxfp8_quantize`, `rmsnorm_nvfp4_quantize`, `paged_attention_decode`,
+`paged_attention_prefill`, `qk_norm_rope_kv_cache`). A GPU architecture never
+appears in a public op name; it is the file name under `kernels/<op>/`.
+
+**Training and inference.**
+
+- Same forward contract, but training needs saved state or a more exact
+  forward: keep one op and pick the training kernel inside the architecture
+  module when an input requires grad. `flash_attn_mxfp8/gfx950.py` calls
+  `gfx950_train.py` this way.
+- Training changes the forward math or adds outputs (a routing map, counts,
+  FP32 side outputs, a gate): add a separate op, for example `<op>_train`, and
+  share helpers with the inference op.
+- A public backward of an existing op that callers run themselves is named
+  `<op>_backward` (`flash_attn_varlen_backward`, `rmsnorm_backward`). Use the
+  `<op>_fwd` / `<op>_bwd` pair only when both halves are public functions
+  (`norm_fwd`, `norm_bwd`). Internal kernel functions may use either. Gradient
+  GEMMs are named after the gradient (`mm_bias_grad`).
+- Set `supports_backward=True` only on entries with autograd. Every other entry
+  raises `UnsupportedBackward` through `check_backward`; pass it every tensor,
+  output buffers included.
+- Companion functions keep the op name as their prefix:
+  `<op>_workspace` for state the caller allocates once, `<op>_launch` for
+  callers that launch the kernel themselves.
+
+**Options.**
+
+- A public keyword argument is either implemented by every architecture that
+  registers the op, or declared per entry with a `supports_<option>` field in
+  `OpSpec` (`supports_window`, `supports_router_out`). An entry without support
+  rejects the argument with `UnsupportedOp`; it never ignores it.
+- No option per numerics mode. A faster or more exact kernel replaces the old
+  one or becomes its default. Keep the old path only for a named caller that
+  needs it, and say who in the docstring.
+- A mode is a small closed set of named values checked in one place. A yes/no
+  option is a `bool`, not a callable.
+
+**Extending an existing op.**
+
+- Read the op's docstring and all of its architecture files first. If your
+  kernel cannot meet the same contract, pick a new name instead of adding
+  per-architecture exceptions to the docstring. Text like "sm100 only" or
+  "gfx950 supports the defaults only" on an option means two ops share a name.
+- Check open diffs that touch the same `kernels/<op>/` directory. Two changes
+  that add the same `<arch>.py` are merged, or one is renamed, before either
+  lands.
+
+**Errors.** Unsupported inputs raise `InvalidInput`; no implementation for the
+target raises `UnsupportedOp`; no autograd raises `UnsupportedBackward`. Never
+fall back silently to another kernel or to PyTorch.
+
+**Docstring.** State the contract, the supported envelope, whether there is a
+backward, and whether the result is deterministic and batch invariant. Ops that
+can hold a reduction schedule fixed take a `BitwiseInvarianceSpec` through
+`space=` and declare it in `OpSpec` (`invariant_vocab`, `enforces_invariance`).
+
+**Companions.** Tests in `python/test/unit/tlx_ops/`, production-shape suites
+in `kernels/<op>/_shapes.py`, and an entry in the TLX benchmark suite (or a
+reason in the diff why there is none).
 
 ## Current availability
 
-Implemented today:
+`_catalog.py` is the source of truth. To list every op with the architectures
+that implement it (`+bwd` marks autograd support):
 
-```
-mm/sm100.py
-mm_bias_grad/sm100.py
-mm_mxfp/sm100.py
-mm_mxfp/gfx1250.py
-mm_mxfp6/sm100.py
-mm_mxfp6/gfx950.py
-grouped_gemm/gfx1250.py
-flash_attn/sm100.py
-flash_attn/gfx950.py
-flash_attn_mxfp8/sm100.py
-flash_attn_mxfp8/gfx950.py
-flash_attn_mxfp8/gfx1250.py
-flash_attn_varlen/gfx950.py
-flash_attn_varlen_mxfp8/gfx950.py
-hstu_attn/sm100.py
-hstu_cross_attn/gfx950.py
-kda/sm100.py
-```
+```python
+import collections
+from triton.tlx.ops._catalog import CATALOG
 
-Current kernel selections for the rest of the catalog:
-
-```
-kernels/
-    mm/                   sm90.py  sm100.py  gfx942.py  gfx950.py
-    mm_bias_grad/         sm100.py
-    mm_mxfp/              sm100.py  gfx950.py  gfx1250.py
-    mm_mxfp6/             sm100.py  gfx950.py
-    addmm/                gfx942.py
-    bmm/                  gfx942.py
-    flash_attn/           sm90.py  sm100.py  gfx950.py  (fwd + bwd)
-    flash_attn_mxfp8/     sm100.py  gfx950.py  gfx1250.py  (fwd + bwd; gfx1250 forward only)
-    flash_attn_varlen/    gfx950.py                     (forward only)
-    flash_attn_varlen_mxfp8/ gfx950.py                  (forward only; 4-wave)
-    hstu_attn/            sm100.py  gfx942.py
-                          _util.py  _stubs.py  _reference.py
-    hstu_cross_attn/      gfx950.py                     (fwd + bwd, split-KV)
-    kda/                  sm100.py
-    gdpa/                 sm100.py  gfx950.py
-    grouped_gemm/         sm100.py  gfx950.py  gfx1250.py
-    grouped_gemm_mxfp/    sm100.py  gfx950.py  gfx1250.py
-    addmm_glu/            gfx950.py
-    paged_decode/         gfx950.py
-    ikbo_fa/              gfx950.py
-    ikbo_lce/             gfx950.py
-    multi_cta_layernorm/  sm100.py
-    cross_attention/      sm100.py
-    bmm_shared_a/         gfx950.py
+archs = collections.defaultdict(list)
+for spec in CATALOG:
+    archs[spec.op].append(spec.arch + ("+bwd" if spec.supports_backward else ""))
+for op in sorted(archs):
+    print(f"{op:48} {' '.join(archs[op])}")
 ```
 
 ### gfx950 MXFP8 attention backward

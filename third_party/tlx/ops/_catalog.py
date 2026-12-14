@@ -28,6 +28,16 @@ def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
             and experts & (experts - 1) == 0)
 
 
+def mm_all_reduce_norm_residual_norm_accepts(T, H, K, world, route=False):
+    """The envelope of ``mm_all_reduce_norm_residual_norm`` that its tests cover (the catalog and the kernel-level entry
+    point both check it): 1-64 rows (the receive buffers hold 64), world 2, 4 or 8, and (H, K) of (4096, 512),
+    (4096, 1024) or (8192, 1024) (one CTA per 32 output columns, a boundary row per CTA past the reducers; tl.arange
+    over the ranks and the input columns needs powers of two, and the boundary's row layout H / 512 elements a lane);
+    with ``route``, (8192, 1024) (the route's roles need 256 CTAs and a 4096-wide pooler over H = 8192)."""
+    shapes = ((8192, 1024), ) if route else ((4096, 512), (4096, 1024), (8192, 1024))
+    return 1 <= T <= 64 and world in (2, 4, 8) and (H, K) in shapes
+
+
 @dataclasses.dataclass(frozen=True)
 class OpSpec:
     op: str
@@ -140,6 +150,19 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.paged_prefill.gfx1250:paged_prefill",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_BF16,
+    ),
+    OpSpec(
+        op="mm",
+        arch="sm80",
+        variant="pipelined_split_k",
+        impl="triton.tlx.ops.kernels.mm.sm80:mm",
+        invariant_vocab=_GEMM_DIMS,
+        enforces_invariance=True,
+        dtypes=_FP16,
+        # No `accepts`: operands are read through explicit strides, so any layout and alignment works.
+        requires=frozenset(),
+        # Measures the cost model's four best configs on the first call per shape (a few seconds).
+        default_space="curated",
     ),
     OpSpec(
         op="mm",
@@ -488,6 +511,33 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: tpmoe_mxfp4_accepts(d["T"], d["H"], d["topk"], d["experts"], d["world"]),
     ),
     OpSpec(
+        op="muse_decode_monokernel",
+        arch="sm100",
+        variant="persistent_layer_tagged_words",
+        impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
+        dtypes=_BF16,
+        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
+        accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
+    ),
+    OpSpec(
+        op="muse_decode_monokernel",
+        arch="gfx950",
+        variant="persistent_layer_tagged_words",
+        impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950:launch",
+        dtypes=_BF16,
+        accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and d["T"] in (1, 2, 4, 8, 16),
+    ),
+    OpSpec(
+        op="mm_all_reduce_norm_residual_norm",
+        arch="gfx950",
+        variant="persistent_sentinel_exchange",
+        impl="triton.tlx.ops.kernels.collectives.fused.mm_all_reduce_norm_residual_norm.gfx950:"
+        "mm_all_reduce_norm_residual_norm",
+        dtypes=_BF16,
+        accepts=lambda d: mm_all_reduce_norm_residual_norm_accepts(d["T"], d["H"], d["K"], d["world"],
+                                                                   d.get("route", False)),
+    ),
+    OpSpec(
         op="rmsnorm_gate",
         arch="gfx950",
         variant="eight_heads_per_program",
@@ -728,7 +778,8 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.flash_attn.sm100:flash_attn",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_FP16,
-        accepts=lambda d: d.get("HEAD_DIM") in (64, 128, 256),
+        accepts=lambda d: d.get("HEAD_DIM") in
+        (64, 128, 256) or (d.get("HEAD_DIM"), d.get("KEY_DIM"), d.get("VALUE_DIM")) == (192, 192, 128),
         requires=frozenset({"tma", "tmem"}),
         supports_backward=True,
         default_space="full",
@@ -1085,6 +1136,7 @@ CATALOG += tuple(
 
 _BY_KEY = {(s.op, s.arch): s for s in CATALOG}
 assert len(_BY_KEY) == len(CATALOG), "duplicate (op, arch) in CATALOG"
+_OP_ALIASES = {"muse_decode_layer": "muse_decode_monokernel"}
 
 
 def _target(device=None):
@@ -1123,11 +1175,12 @@ def has_impl(op: str, arch: str) -> bool:
     an op cleanly on an arch it was never written for, rather than running every
     shape and reporting each one as an error.
     """
-    return (op, arch) in _BY_KEY
+    return (_OP_ALIASES.get(op, op), arch) in _BY_KEY
 
 
 def invariant_vocab_for(op: str) -> frozenset:
     """The dim vocabulary for `op`, shared by its arch entries; empty if unknown."""
+    op = _OP_ALIASES.get(op, op)
     for spec in CATALOG:
         if spec.op == op:
             return spec.invariant_vocab
@@ -1137,11 +1190,13 @@ def invariant_vocab_for(op: str) -> frozenset:
 @functools.lru_cache(maxsize=None)
 def any_enforces_invariance(op: str) -> bool:
     """Whether any arch entry for `op` enforces an invariance request yet."""
+    op = _OP_ALIASES.get(op, op)
     return any(spec.op == op and spec.enforces_invariance for spec in CATALOG)
 
 
 def spec_for(op: str, arch: str) -> OpSpec:
     """Read registered metadata without importing a kernel."""
+    op = _OP_ALIASES.get(op, op)
     spec = _BY_KEY.get((op, arch))
     if spec is None:
         available = ", ".join(_arches_for(op)) or "(nothing yet)"
@@ -1166,6 +1221,7 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
     device. An explicit `arch` is retained for private catalog tests; it pins
     the entry and skips the capability check.
     """
+    op = _OP_ALIASES.get(op, op)
     if arch is not None and device is not None:
         raise ValueError("impl_for accepts either arch or device, not both")
     if arch is None:
