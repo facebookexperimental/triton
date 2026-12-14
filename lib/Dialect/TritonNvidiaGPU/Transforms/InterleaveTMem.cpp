@@ -590,7 +590,8 @@ void processBlock(BlockInterleaveInfo &info) {
     if (!isa<TMEMLoadOp>(op))
       sinkGreedily(op, buffer);
   for (auto [op, buffer] : info.opsToSink)
-    if (isa<TMEMLoadOp>(op))
+    if (isa<TMEMLoadOp>(op) &&
+        !op->hasAttrOfType<UnitAttr>(kTMemNoSinkAttrName))
       sinkGreedily(op, buffer);
 
   // Step 4: Restore barriers to optimal positions near their memory ops.

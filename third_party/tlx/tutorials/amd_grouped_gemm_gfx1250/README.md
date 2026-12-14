@@ -39,9 +39,10 @@ common positive N/K. Ragged M, zero-row groups, and partial M/N tiles are
 supported. The interface is forward-only.
 
 The default matches `bench.py`: 256x256x128 tiles, depth 2, within-group hybrid
-prefetch, `C_STAGING_MODE=0`, chunked XCD remapping, four warps, and four-workgroup
-multicast when the cluster requirements below hold. Otherwise it uses cluster
-size 1 with the same schedule. Explicit `CLUSTER_SIZE` requests must satisfy
+prefetch, `C_STAGING_MODE=0`, chunked XCD remapping, four warps, and sixteen-workgroup
+multicast when the cluster requirements below hold (four-workgroup multicast when N
+is divisible by 512 but not by 1024). Otherwise it uses cluster size 1 with the
+same schedule. Explicit `CLUSTER_SIZE` requests must satisfy
 the cluster requirements or raise `ValueError`.
 The default requires K divisible by 256. Other supported schedules require K divisible
 by 128 and enough K blocks to fill the pipeline; K=384 can use
@@ -154,7 +155,7 @@ and output allocation.
 
 The default sweep runs packed then list with identical settings for every
 shape. It uses the 256x256 hybrid schedule, depth 2, chunked remapping, and
-four-workgroup input multicast. Cases are `(G, M_per_group, N, K)`; each runs
+sixteen-workgroup input multicast. Cases are `(G, M_per_group, N, K)`; each runs
 in a separate process to release its allocations.
 
 ```bash
@@ -170,7 +171,10 @@ the summary/CSV with a `kernel` column. With `--cluster-size 1`, use
 ## Cluster multicast
 
 Cluster size 2 shares B within a workgroup pair; size 4 shares A/B across a
-two-by-two output region. Cluster barriers protect input-slot reuse.
+two-by-two output region; size 16 (the default) shares A/B across a
+four-by-four region. The cluster rendezvous once per ring rotation keeps the
+members' multicast requests matching; a workgroup barrier protects each
+refill's slot reuse.
 `--no-cluster-multicast` retains synchronization but loads inputs independently.
 Program counts refer to physical workgroups.
 
@@ -179,14 +183,16 @@ Clustering requires:
 - 256x256x128 tiles, depth 2, `group_m=4`, cross-tile prefetch on, dedicated C
   staging and L2 prefetch off.
 - Chunked remapping with eight logical XCDs and chunk size 2.
-- Equal positive M divisible by 1024; N divisible by 512.
+- Equal positive M divisible by 1024; N divisible by 1024 (512 for cluster
+  sizes 2 and 4).
 - Program count divisible by 16 and dividing each group's output tile count.
   Set `--num-programs` explicitly if the device CU count does not satisfy this.
 - Automatic configuration selection disabled.
 
 ```bash
+python3 bench.py --cluster-size 16 --benchmark-mode graph --check
 python3 bench.py --cluster-size 4 --benchmark-mode graph --check
-python3 bench.py --cluster-size 4 --no-cluster-multicast --benchmark-mode graph --check
+python3 bench.py --cluster-size 16 --no-cluster-multicast --benchmark-mode graph --check
 python3 bench.py --cluster-size 1 --benchmark-mode graph --check
 ```
 

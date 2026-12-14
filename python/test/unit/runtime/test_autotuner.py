@@ -234,6 +234,65 @@ def test_no_do_bench(device: str):
     assert len(_kernel.cache) == 1
 
 
+def test_select_config_override_is_launched_on_every_call(device: str):
+    # The override picks the config with VALUE == 2 whatever the timings say;
+    # the C dispatch proxy must keep launching it after the tuning call.
+
+    class _PickValueTwo(_autotuner.Autotuner):
+
+        def select_config(self, timings, args, kwargs):
+            return next(c for c in timings if c.kwargs["VALUE"] == 2)
+
+    @triton.jit
+    def _kernel(dst, N, VALUE: tl.constexpr, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        tl.store(dst + offsets, tl.full([BLOCK], VALUE, tl.int32), mask=offsets < N)
+
+    configs = [triton.Config(kwargs={"VALUE": v}) for v in (1, 2, 3)]
+    kernel = _PickValueTwo(_kernel, _kernel.arg_names, configs, ["N"], None, None,
+                           do_bench=lambda kernel_call, quantiles: do_bench(kernel_call, quantiles))
+    N = 64
+    for _ in range(3):
+        dst = torch.zeros(N, dtype=torch.int32, device=device)
+        kernel[(1, )](dst, N, BLOCK=N)
+        assert torch.all(dst == 2)
+
+
+def test_select_config_override_survives_disk_cache(device: str, monkeypatch, tmp_path: pathlib.Path):
+    # The first-pass timings make VALUE == 1 the fastest; the override picks VALUE == 2. A later
+    # autotuner that hits the disk cache, without the override and without benchmarking, must
+    # launch the override's pick.
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+
+    class _PickValueTwo(_autotuner.Autotuner):
+
+        def select_config(self, timings, args, kwargs):
+            return next(c for c in timings if c.kwargs["VALUE"] == 2)
+
+    @triton.jit
+    def _kernel(dst, N, VALUE: tl.constexpr, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        tl.store(dst + offsets, tl.full([BLOCK], VALUE, tl.int32), mask=offsets < N)
+
+    configs = [triton.Config(kwargs={"VALUE": v}) for v in (1, 2, 3)]
+    fake_ms = iter([1.0, 2.0, 3.0])
+
+    def first_pass_bench(kernel_call, quantiles):
+        kernel_call()
+        ms = next(fake_ms)
+        return [ms, ms, ms]
+
+    def no_bench(kernel_call, quantiles):
+        raise AssertionError("a disk-cache hit must not benchmark")
+
+    N = 64
+    for tuner_cls, bench in ((_PickValueTwo, first_pass_bench), (_autotuner.Autotuner, no_bench)):
+        kernel = tuner_cls(_kernel, _kernel.arg_names, configs, ["N"], None, None, do_bench=bench, cache_results=True)
+        dst = torch.zeros(N, dtype=torch.int32, device=device)
+        kernel[(1, )](dst, N, BLOCK=N)
+        assert torch.all(dst == 2)
+
+
 @pytest.mark.parametrize('pass_kwargs_to_kernel', [False, True])
 def test_restore(pass_kwargs_to_kernel, device):
     N = 1024

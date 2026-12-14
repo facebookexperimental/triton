@@ -28,7 +28,7 @@ def _dispatch(op, *, space=None, **params):
     if space not in (None, 'heuristic'):
         raise InvalidInput(f"tlx.ops.{op} supports only space='heuristic'")
     fn, spec = impl_for(op, device=x.device)
-    check_inputs(spec, dtype=x.dtype)
+    check_inputs(spec, dtype=x.dtype, **_accepts_dims(op, params))
     tensors = {k: v for k, v in params.items() if isinstance(v, torch.Tensor) and k != 'cpu_offsets'}
     if any(v.device != x.device for v in tensors.values()):
         raise InvalidInput('normalization tensors must be on the same device')
@@ -148,10 +148,42 @@ def _dispatch(op, *, space=None, **params):
                 'row scores require 384 features, 1..8 scores, packed UINT32 fragments and FP32 constants')
     if params.get('return_nvfp4_cta_scale_max') and params.get('nvfp4_global_scale') is None:
         raise InvalidInput('NVFP4 CTA maxima require nvfp4_global_scale')
+    if op == 'rmsnorm_nvfp4_quantize_per_token':
+        _check_per_token(params, m, n)
     if 'backward' not in op and (not op.endswith('_bwd')):
         check_backward(spec, *tensors.values())
     with torch.cuda.device(x.device):
         return fn(**params)
+
+
+def _accepts_dims(op, params):
+    """The dims that a catalog entry's accepts reads; only the per-token NVFP4 entry has one."""
+    if op != 'rmsnorm_nvfp4_quantize_per_token':
+        return {}
+    x = params['x']
+    tensors = (x, params['weight'], params['fp4'])
+    return dict(H=x.shape[1],
+                base_ptrs=tuple(t.data_ptr() for t in tensors if isinstance(t, torch.Tensor) and t.numel()))
+
+
+def _check_per_token(params, m, n):
+    weight = params['weight']
+    if weight is not None and weight.dtype != torch.bfloat16:
+        raise InvalidInput('rmsnorm_nvfp4_quantize(per_token=True) requires a BF16 weight or None')
+    if not isinstance(params['pdl'], bool):
+        raise InvalidInput('pdl must be a bool')
+    tensors = [t for t in (params['x'], weight) if t is not None]
+    outputs = (('fp4', 'out_fp4', (m, n // 2), torch.uint8), ('sf', 'out_scales', (m, n // 16), torch.uint8),
+               ('per_token_scale', 'out_per_token_scale', (m, ), torch.float32))
+    for key, name, shape, dtype in outputs:
+        v = params[key]
+        if v is None:
+            continue
+        if not isinstance(v, torch.Tensor) or v.shape != shape or v.dtype != dtype or not v.is_contiguous():
+            raise InvalidInput(f'{name} must be a contiguous {dtype} {shape} tensor in per-token mode')
+        if any(torch._C._overlaps(v, t) for t in tensors):
+            raise InvalidInput(f'{name} must not alias the inputs or the other outputs')
+        tensors.append(v)
 
 
 def layernorm(x, weight, eps=1e-06, bias=None, *, space=None):
@@ -222,8 +254,50 @@ def layernorm_nvfp4_quantize(x, weight, eps=1e-05, bias=None, global_scale=None,
 
 
 def rmsnorm_nvfp4_quantize(x, weight, eps=1e-05, global_scale=None, save_rstd=False, quant_block_shape=(1, 16), *,
+                           per_token=False, pdl=False, out_fp4=None, out_scales=None, out_per_token_scale=None,
                            space=None):
-    return _dispatch('rmsnorm_nvfp4_quantize', **locals())
+    """RMSNorm followed by NVFP4 quantization of the normed rows, in one of two contracts.
+
+    ``per_token=False`` (default, per-tensor): one global scale for the tensor (estimated from the weight when
+    ``global_scale`` is None) and E4M3 block scales in the swizzled MMA layout, over 1x16 or 16x16 blocks. Returns
+    ``(fp4, scales)``, or ``(fp4, scales, rstd)`` with ``save_rstd``.
+
+    ``per_token=True``: the per-token recipe of an NVFP4 MoE whose activations carry a per-token scale, bitwise equal
+    to SGLang's fused RMSNorm + NVFP4 quantization (``fused_norm_fp4_quant``) and FlashInfer's
+    ``nvfp4_quantize(per_token_activation=True)``. Per row, ``normed = bf16((x * rstd) * weight)``,
+    ``per_token_scale = amax(|normed|) / (448 * 6)`` (0 for an all-zero row), and per 16 elements an E4M3 scale and
+    16 E2M1 codes computed with ``rcp.approx`` and rounded to nearest even, saturating. Returns a different tuple,
+    ``(fp4, block_scales, per_token_scale)``: ``fp4`` uint8 ``(M, H / 2)`` (the first element of a pair in the low
+    nibble), ``block_scales`` uint8 ``(M, H / 16)`` E4M3 bits in the linear row-major layout (not swizzled), and
+    ``per_token_scale`` fp32 ``(M, )``; ``normed`` is approximately ``e2m1 * block_scale * per_token_scale``. The
+    mode takes a contiguous BF16 ``x`` with ``H = 4096`` and a BF16 ``weight`` or None; ``x``, ``weight`` and
+    ``out_fp4`` need base addresses that are multiples of 4 bytes. ``global_scale`` (the scale is per row),
+    ``save_rstd=True`` and a ``quant_block_shape`` other than ``(1, 16)`` raise ``InvalidInput``. ``out_fp4``,
+    ``out_scales`` and ``out_per_token_scale`` are optional output buffers of the shapes above. Rows are computed
+    independently, so a row's bytes do not depend on the batch. ``pdl=True`` launches the kernel as a programmatic
+    dependent launch: it reads ``weight`` before it waits for the previous kernel in the stream (so ``weight`` must
+    not be written by that kernel) and lets the next kernel launch right after the wait; the next kernel must wait
+    (``griddepcontrol.wait``) before it reads or writes the outputs or writes ``x``. The mode has its own catalog entry
+    (``rmsnorm_nvfp4_quantize_per_token``, sm100, forward only).
+
+    ``pdl`` and the output buffers require ``per_token=True``. Unsupported inputs raise ``InvalidInput``.
+    """
+    if not isinstance(per_token, bool):
+        raise InvalidInput('per_token must be a bool')
+    if not per_token:
+        if pdl is not False or any(v is not None for v in (out_fp4, out_scales, out_per_token_scale)):
+            raise InvalidInput('pdl and the output buffers of rmsnorm_nvfp4_quantize require per_token=True')
+        return _dispatch('rmsnorm_nvfp4_quantize', x=x, weight=weight, eps=eps, global_scale=global_scale,
+                         save_rstd=save_rstd, quant_block_shape=quant_block_shape, space=space)
+    if global_scale is not None:
+        raise InvalidInput('rmsnorm_nvfp4_quantize(per_token=True) computes a scale per row: global_scale must be None')
+    if quant_block_shape != (1, 16):
+        raise InvalidInput('rmsnorm_nvfp4_quantize(per_token=True) quantizes 1x16 blocks: quant_block_shape must be '
+                           '(1, 16)')
+    if save_rstd is not False:
+        raise InvalidInput('rmsnorm_nvfp4_quantize(per_token=True) does not return rstd: save_rstd must be False')
+    return _dispatch('rmsnorm_nvfp4_quantize_per_token', x=x, weight=weight, eps=eps, fp4=out_fp4, sf=out_scales,
+                     per_token_scale=out_per_token_scale, pdl=pdl, space=space)
 
 
 def layernorm_nvfp4_quantize_inplace(x, weight, out_fp4, out_scales, global_scale, *, eps=1e-05, bias=None,

@@ -79,7 +79,9 @@ template <class Op> struct GenericOpPattern : public OpConversionPattern<Op> {
       return failure();
     SmallVector<Value> operands(adaptor.getOperands());
     unifyOperandEncodingsForSameEncoding(op, retTypes, operands, rewriter);
-    rewriter.replaceOpWithNewOp<Op>(op, retTypes, operands, op->getAttrs());
+    rewriter.replaceOpWithNewOp<Op>(
+        op, retTypes, operands, op.getProperties(),
+        op->getDiscardableAttrDictionary().getValue());
 
     return success();
   }
@@ -610,6 +612,7 @@ public:
     auto newOp = WarpSpecializeOp::create(rewriter, op.getLoc(), newResultTypes,
                                           op.getPartitionNumWarps(),
                                           op.getPartitionRegions().size());
+    newOp.setPartitionNumReplicasAttr(op.getPartitionNumReplicasAttr());
 
     // Update the operands and types.
     newOp->setOperands(adaptor.getOperands());
@@ -681,6 +684,7 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
   patterns.insert< // TODO: view should have custom pattern that views the
                    // layout
       // clang-format off
+      GenericOpPattern<triton::AnnotateOp>,
       GenericOpPattern<triton::ReshapeOp>,
       GenericOpPattern<triton::BitcastOp>,
       GenericOpPattern<triton::FpToFpOp>,

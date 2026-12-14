@@ -71,6 +71,39 @@ public:
     return b.i32_val(barIdx);
   }
 
+  FailureOr<Value> getReplicaBarrierHandle(TritonLLVMIRRewriter &b,
+                                           WarpSpecializeOp ws,
+                                           unsigned partitionIdx,
+                                           unsigned firstIdx,
+                                           unsigned numReplicas) override {
+    if (firstIdx + numReplicas > partitionBarrierIds.size())
+      return mlir::emitError(b.getLoc(),
+                             "missing named barrier IDs for the replicas of "
+                             "warp group partition ")
+             << partitionIdx;
+    ArrayRef<int32_t> ids =
+        ArrayRef(partitionBarrierIds).slice(firstIdx, numReplicas);
+    int32_t startId = (*ws.getWarpGroupStartIds())[partitionIdx];
+    unsigned replicaThreads =
+        ws.getPartitionNumWarps()[partitionIdx] * numThreadsPerWarp;
+    Value tid = NVVM::ThreadIdXOp::create(b, b.getLoc(), b.getI32Type());
+    Value replica = b.udiv(b.sub(tid, b.i32_val(startId * numThreadsPerWarp)),
+                           b.i32_val(replicaThreads));
+    replica = LLVM::NVIDIA::shuffleIdx(b.getLoc(), b, replica, 0);
+    // Consecutive IDs (the default assignment) are the first ID plus the
+    // replica; IDs the allocator spread around user barriers are selected.
+    bool consecutive = llvm::all_of(llvm::enumerate(ids), [&](auto it) {
+      return it.value() == ids.front() + (int32_t)it.index();
+    });
+    if (consecutive)
+      return Value(b.add(b.i32_val(ids.front()), replica));
+    Value handle = b.i32_val(ids.front());
+    for (auto [i, id] : llvm::enumerate(ids.drop_front()))
+      handle =
+          b.select(b.icmp_eq(replica, b.i32_val(i + 1)), b.i32_val(id), handle);
+    return handle;
+  }
+
   void createBarrier(TritonLLVMIRRewriter &b, unsigned numWarps,
                      Value handle) override {
     unsigned numThreads = numWarps * numThreadsPerWarp;
@@ -78,10 +111,12 @@ public:
     if (numThreads == 32) {
       LLVM::NVIDIA::createSyncWarp(b.getLoc(), b);
     } else {
-      // Only this warp partition participates, so the barrier is not
-      // CTA-aligned.
-      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads),
-                              /*aligned=*/false);
+      // Only this partition's warps reach the barrier, and all lanes of each
+      // of them do, so it is warp-uniform and the aligned `bar.sync` is legal.
+      // A ptxas bug in 13.0-13.5 miscompiles the non-aligned
+      // `barrier.sync id, count` form here into wrong results. Revisit once a
+      // fixed ptxas ships.
+      NVVM::BarrierOp::create(b, b.getLoc(), handle, b.i32_val(numThreads));
     }
   }
 
@@ -111,21 +146,6 @@ static void createRegRealloc(TritonLLVMIRRewriter &b, int curRegs,
   auto action = adjRegs < curRegs ? NVVM::SetMaxRegisterAction::decrease
                                   : NVVM::SetMaxRegisterAction::increase;
   NVVM::SetMaxRegisterOp::create(b, b.getLoc(), adjRegs, action);
-}
-
-static void foldSingleWarpPartitionWarpIds(ModuleOp mod) {
-  SmallVector<WarpIdOp> warpIds;
-  mod.walk([&](WarpIdOp op) {
-    if (getWarpGroupStartWarpId(op->getBlock()))
-      warpIds.push_back(op);
-  });
-  for (WarpIdOp op : warpIds) {
-    // If the partition has only one warp, the relative warp ID is always 0.
-    if (lookupNumWarps(op) == 1) {
-      TritonLLVMIRRewriter b(op.getLoc(), op);
-      b.replaceOp(op, b.i32_val(0));
-    }
-  }
 }
 
 static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
@@ -388,8 +408,6 @@ struct ConvertWarpSpecializeToLLVM
     if (failed(runPipeline(pm, mod)))
       return signalPassFailure();
 
-    foldSingleWarpPartitionWarpIds(mod);
-
     unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
     SmallVector<int32_t> partitionBarrierIds =
         nvidia_gpu::getWarpSpecializeBarrierIds(mod);
@@ -397,7 +415,7 @@ struct ConvertWarpSpecializeToLLVM
       unsigned maxPartitions = 0;
       mod.walk([&](WarpSpecializeOp op) {
         maxPartitions =
-            std::max<unsigned>(maxPartitions, op.getPartitionRegions().size());
+            std::max<unsigned>(maxPartitions, op.getTotalPartitionReplicas());
       });
       if (nvidia_gpu::kFirstPartitionBarrierId + maxPartitions - 1 >
           nvidia_gpu::kLastNamedBarrierId) {
