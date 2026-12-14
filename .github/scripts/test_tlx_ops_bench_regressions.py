@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 import tlx_ops_bench_regressions as regressions
+from tlx_ops_bench_regressions_shadow import replay
 
 
 def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd", mode="gpu_events", **meta):
@@ -21,6 +22,30 @@ def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd"
 
 def history():
     return [night("20261101"), night("20261102"), night("20261103")]
+
+
+def test_shadow_replay_tracks_cases_not_titles_and_keeps_all_observations():
+    alert, = regressions.detect_all(history() + [night("20261104", 40, keys=("a", "b"))])
+    a, b = sorted(alert["cases"], key=lambda c: c["key"])
+    tracked = regressions.episode(alert, a)
+    deeper = {**a, "onset": "20261106", "baseline": 40, "current": 25}
+    later = {**alert, "date": "20261106", "cases": [{**a, "current": 38}, deeper, b]}
+    alerts = [alert, later]
+    marker = {"number": 10, "title": regressions.issue_title(alert), "body": f"<!-- tlx-perf-episode: {tracked} -->"}
+    unmarked = {"number": 11, "title": regressions.issue_title(alert), "body": None}
+
+    report = replay(alerts, [marker, unmarked])
+    assert replay(alerts, [{**marker, "title": "Renamed case A"}, unmarked]) == report
+    assert report["comparability"] == "not_evaluated"
+    assert report["issues_without_episode_markers"] == 1
+    rows = {row["episode"]: row for row in report["episodes"]}
+    assert {key: row["tracked_by"]
+            for key, row in rows.items()} == {
+                tracked: [10],
+                regressions.episode(alert, b): [],
+                regressions.episode(later, deeper): [],
+            }
+    assert [observation["case"]["current"] for observation in rows[tracked]["observations"]] == [40, 38]
 
 
 def test_severe_throughput_loss_crosses_empty_nights_without_using_the_reference():
