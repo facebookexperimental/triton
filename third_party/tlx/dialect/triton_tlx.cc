@@ -367,6 +367,13 @@ void init_triton_tlx_ir(py::module_ &m) {
              auto type = dyn_cast<RankedTensorType>(v.getType());
              return type && containsPinnedEncoding(type.getEncoding());
            })
+      .def("has_explicit_layout",
+           [](TritonOpBuilder &, Value &v) -> bool {
+             // Ordinary TTIR tensors have no encoding. A TLX layout boundary
+             // (pinned or not) is the frontend source of one.
+             auto type = dyn_cast<RankedTensorType>(v.getType());
+             return type && type.getEncoding();
+           })
       .def(
           "create_splat_with_layout",
           [](TritonOpBuilder &self, std::vector<int64_t> shape,
