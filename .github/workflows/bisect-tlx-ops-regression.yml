@@ -465,21 +465,26 @@ jobs:
           ledger_file = pathlib.Path(f"evidence/ledger.{context['platform']}.json")
           unreported = state['results'][context['reported']:]
           verify_results = [r for r in unreported if r.get('verify_only')]
+          batch_id = str(context.get('source_run_id') or os.environ['GITHUB_RUN_ID'])
           existing_bisect_issues = {
               int(s['issue_number'])
               for s in state.get('specs', [])
               if not s.get('verify_only') and s.get('issue_number') is not None
           }
-          if verify_results:
+          unacked = existing_bisect_issues - set(context.get('acked_bisects') or [])
+          if verify_results or unacked:
               ir_briefs = (
                   {(spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')): brief(ir)}
                   if ir else {}
               )
               ledger, outcome = remote_reconcile_and_file(
-                  repo, context['platform'], run_url, owner_id=owner_id, results=verify_results, ir_briefs=ir_briefs,
-                  existing_bisect_issues=existing_bisect_issues,
+                  repo, context['platform'], run_url, owner_id=owner_id, batch_id=batch_id, results=verify_results,
+                  ir_briefs=ir_briefs, existing_bisect_issues=existing_bisect_issues,
               )
               save_ledger(ledger_file, ledger)
+              if existing_bisect_issues:
+                  context['acked_bisects'] = sorted(existing_bisect_issues)
+                  context_path.write_text(json.dumps(context))
               if outcome['followups']:
                   state['specs'].extend(outcome['followups'])
                   state_path.write_text(json.dumps(state))
