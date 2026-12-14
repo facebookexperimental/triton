@@ -69,11 +69,11 @@ def test_algorithm_choice():
     assert impl.pick_all_reduce(10 * 4096, 8) == "one_shot"
     assert impl.pick_all_reduce(11 * 4096, 8) == "two_shot"
     assert impl.two_shot_config(18 * 4096, 8) == (128, 72)
-    assert impl.two_shot_config(64 * 4096, 8) == (256, 128)
-    assert impl.two_shot_config(100 * 4096, 8) == (512, 100)
-    assert impl.two_shot_config(151 * 4096, 8) == (512, 151)
-    assert impl.two_shot_config(256 * 4096, 8) == (128, impl.MAX_PROGRAMS)
-    assert impl.two_shot_config(1024 * 4096, 8) == (512, impl.PROGRAMS)
+    assert impl.two_shot_config(64 * 4096, 8) == (128, impl.MAX_PROGRAMS)
+    assert impl.two_shot_config(1024 * 4096, 8) == (128, impl.MAX_PROGRAMS)
+    assert impl.two_shot_write_through(8192 * 8192 - 8 * 8, 8)
+    assert not impl.two_shot_write_through(8192 * 8192, 8)
+    assert impl.two_shot_config(8192 * 8192, 8) == (512, impl.PROGRAMS)
     # Two-shot partitions must start on 16-byte boundaries.
     assert impl.pick_all_reduce(16 * 8192 + 8, 8) == "one_shot"
     assert fused_impl.pick_kernel(1, 8192) == "coop" and fused_impl.pick_kernel(8, 8192) == "coop"

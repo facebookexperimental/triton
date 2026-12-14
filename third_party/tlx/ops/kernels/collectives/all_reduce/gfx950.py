@@ -7,13 +7,17 @@ ops in ``collectives/fused`` produce the same bits for an element, independent o
 
 - One-shot: every rank reduces the whole tensor. Two barriers, one read round, ``W`` times the remote traffic.
 - Two-shot: rank ``r`` reduces partition ``r`` into its scratch buffer; after a barrier every rank copies the ``W``
-  partitions from the owners. Two barriers: the next call's first barrier already orders the scratch reuse.
+  partitions from the owners. Two barriers: the next call's first barrier already orders the scratch reuse. The
+  partition is written through to memory (``sc0 sc1`` stores), so the barrier between the halves needs no release:
+  a release's ``buffer_wbl2`` writes back the L2 of every program's die and costs 1-6 us per call from 16 to 4096
+  tokens of 8192.
 
 Remote reads are latency bound: a CU keeps a limited number of misses in flight, so the all-reduce kernels run one
-wave per program and spread up to 128 programs over the CUs. Fewer, wider programs (4 waves on 2048 elements) take
-1.5-1.7x as long from 9 to 150 tokens; more programs mostly contend for the links. One-shot programs reduce
-512-element chunks (16-byte lane slices). A two-shot partition is small, so its kernel shrinks the chunk to 256 or 128
-elements while that keeps one round of programs: from 11 to 32 tokens of 4096 this takes 12-20% off.
+wave per program and spread up to 128 one-shot programs over the CUs. Fewer, wider programs (4 waves on 2048
+elements) take 1.5-1.7x as long from 9 to 150 tokens. One-shot programs reduce 512-element chunks (16-byte lane
+slices). Two-shot programs reduce 128-element chunks (4-byte lane slices) on up to 256 programs that loop over larger
+partitions: with the write-through partition this is 1-20% faster than one round of 256- or 512-element chunks from
+12 to 4096 tokens of 4096 and 8192 (8 MI350X). The largest partitions keep the release and 512-element chunks on 128 programs.
 
 A barrier is per program: program ``p`` of each rank publishes a per-program counter into its slot of every peer's
 signal buffer and spins on its own slots with plain volatile loads, which disturb the concurrent data traffic less
@@ -33,6 +37,10 @@ from .._hip_ipc import HipIpcWorkspace, _check, _hip
 PROGRAMS = 128
 MAX_PROGRAMS = 256
 CHUNK = 512
+TWO_SHOT_CHUNK = 128
+# Partitions (elements) from which the two-shot kernel releases its partition with buffer_wbl2 instead of writing it
+# through: at 8M elements and up the write-through loop on MAX_PROGRAMS programs is 1-1.5% slower than the release.
+WRITE_THROUGH_MAX_PART = 8 << 20
 ONE_SHOT_MAX_BYTES = 88 * 1024
 _BARRIERS_PER_CALL = tl.constexpr(2)
 # Row-local sync of the cooperative fused boundary in ``collectives/fused``, in uncached local memory: per row and
@@ -66,18 +74,19 @@ def pick_all_reduce(numel: int, world: int) -> str:
     return "two_shot"
 
 
+def two_shot_write_through(numel: int, world: int) -> bool:
+    """Whether the two-shot kernel writes its partition through to memory (else it releases it with an L2
+    write-back at the barrier)."""
+    return numel // world < WRITE_THROUGH_MAX_PART
+
+
 def two_shot_config(numel: int, world: int) -> tuple[int, int]:
-    """(chunk, programs) of the two-shot kernel: the smallest chunk that keeps one round of at most ``PROGRAMS``
-    programs, else one round of up to 200 512-element chunks; larger partitions loop over 128-element chunks on
-    ``MAX_PROGRAMS`` programs, and the largest over 512-element chunks on ``PROGRAMS``."""
+    """(chunk, programs) of the two-shot kernel. With the write-through partition: 128-element chunks (4-byte lane
+    slices) on up to ``MAX_PROGRAMS`` programs, which loop over larger partitions. The largest partitions keep
+    512-element chunks on ``PROGRAMS`` programs."""
     part = numel // world
-    for chunk in (128, 256, 512):
-        if part <= PROGRAMS * chunk:
-            return chunk, triton.cdiv(part, chunk)
-    if part <= 200 * CHUNK:
-        return CHUNK, triton.cdiv(part, CHUNK)
-    if part <= 2048 * 128:
-        return 128, MAX_PROGRAMS
+    if two_shot_write_through(numel, world):
+        return TWO_SHOT_CHUNK, min(MAX_PROGRAMS, triton.cdiv(part, TWO_SHOT_CHUNK))
     return CHUNK, PROGRAMS
 
 
@@ -89,7 +98,13 @@ def _signals(sig_ptrs, rank, W: tl.constexpr):
 
 
 @triton.jit
-def _barrier(peer_sig, own, rank, slot, value, W: tl.constexpr, RELEASE: tl.constexpr):
+def _stores_done(x):
+    """``x`` once this thread's memory operations have completed (``s_waitcnt vmcnt(0)``)."""
+    return tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=v,0,~{memory}", [x], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _barrier(peer_sig, own, rank, slot, value, W: tl.constexpr, RELEASE: tl.constexpr, ACQUIRE: tl.constexpr = False):
     base = (tl.program_id(0) * _BARRIERS_PER_CALL + slot) * W
     tl.debug_barrier()
     values = tl.full((W, ), value, tl.int32)
@@ -101,7 +116,7 @@ def _barrier(peer_sig, own, rank, slot, value, W: tl.constexpr, RELEASE: tl.cons
     seen = tl.load(flags, volatile=True)
     while tl.min(tl.where(seen == value, 1, 0)) == 0:
         seen = tl.load(flags, volatile=True)
-    if RELEASE:
+    if RELEASE or ACQUIRE:
         tl.atomic_load(flags, sem="acquire", scope="gpu")
     tl.debug_barrier()
 
@@ -144,7 +159,7 @@ def _one_shot_kernel(BUF_PTRS, SIG_PTRS, FLAGS, OUT, numel, rank, W: tl.constexp
 
 @triton.jit
 def _two_shot_kernel(BUF_PTRS, TMP_PTRS, SIG_PTRS, FLAGS, OUT, numel, rank, W: tl.constexpr, BLOCK: tl.constexpr,
-                     NW: tl.constexpr, VEC: tl.constexpr):
+                     NW: tl.constexpr, VEC: tl.constexpr, WRITE_THROUGH: tl.constexpr):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     count = tl.load(FLAGS + pid)
@@ -158,8 +173,18 @@ def _two_shot_kernel(BUF_PTRS, TMP_PTRS, SIG_PTRS, FLAGS, OUT, numel, rank, W: t
     for start in range(pid * BLOCK, part, step):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < part
-        tl.store(own_tmp + base + offs, _reduce(peers, base + offs, mask, W, BLOCK, NW, VEC), mask=mask)
-    _barrier(peer_sig, own, rank, 1, count + 2, W, True)
+        red = _reduce(peers, base + offs, mask, W, BLOCK, NW, VEC)
+        if WRITE_THROUGH:
+            tl.store(own_tmp + base + offs, red, mask=mask, cache_modifier=".wt")
+        else:
+            tl.store(own_tmp + base + offs, red, mask=mask)
+    if WRITE_THROUGH:
+        # Write-through stores have reached memory once they complete, so the peers can read them: the barrier
+        # needs no release, whose L2 write-back (buffer_wbl2) costs every program more than the write-through.
+        count = _stores_done(count)
+        _barrier(peer_sig, own, rank, 1, count + 2, W, False, True)
+    else:
+        _barrier(peer_sig, own, rank, 1, count + 2, W, True)
     # Program p copies the chunks that program p of every owner reduced, so its barrier covers them.
     layout: tl.constexpr = _lane_layout(W, BLOCK, NW, VEC)
     first = tl.arange(0, W)[:, None] * part
@@ -445,6 +470,6 @@ def all_reduce(x, workspace, out):
     else:
         chunk, programs = two_shot_config(numel, W)
         _two_shot_kernel[(programs, )](workspace.buf_ptrs, workspace.tmp_ptrs, workspace.sig_ptrs, workspace.flags, out,
-                                       numel, workspace.rank, W=W, BLOCK=chunk, NW=1, VEC=chunk // 64, num_warps=1,
-                                       num_stages=1)
+                                       numel, workspace.rank, W=W, BLOCK=chunk, NW=1, VEC=chunk // 64,
+                                       WRITE_THROUGH=two_shot_write_through(numel, W), num_warps=1, num_stages=1)
     return out
