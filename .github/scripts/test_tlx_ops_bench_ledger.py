@@ -377,24 +377,62 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
     results.append({**results[0], "attempt": 99})
     ir_briefs = {("flash_attn_varlen", "fa0", "a" * 40, "b" * 40): "Endpoint IR comparison: 1 of 1 changed."}
 
-    _, outcome = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-1", api=api,
-                                                      results=results, ir_briefs=ir_briefs, now="2026-11-21T02:00:00Z")
+    _, outcome = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-1",
+                                                      batch_id="batch-A", api=api, results=results, ir_briefs=ir_briefs,
+                                                      now="2026-11-21T02:00:00Z")
     assert len(posts) == 1
     assert len(outcome["followups"]) == 1 and outcome["followups"][0]["issue_number"] == 901
     assert "Only the representative case is bisected automatically" in posts[0]["body"]
     assert "Endpoint IR comparison: 1 of 1 changed." in posts[0]["body"]
 
+    # Another batch (batch-B) must NOT steal batch-A's unacked pending follow-up.
+    _, other_batch = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/2", owner_id="run-B",
+                                                          batch_id="batch-B", api=api, results=[],
+                                                          existing_bisect_issues=(), now="2026-11-21T02:02:00Z")
+    assert other_batch["followups"] == []
+
     # Crash before saving artifact: rerun with empty existing_bisect_issues recovers the exact follow-up without
     # re-filing; once acked (existing_bisect_issues=[901]), pending_followups drains to {}.
     _, crash_recovery = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1",
-                                                             owner_id="run-1-retry", api=api, results=results,
-                                                             ir_briefs=ir_briefs, existing_bisect_issues=(),
-                                                             now="2026-11-21T02:05:00Z")
+                                                             owner_id="run-1-retry", batch_id="batch-A", api=api,
+                                                             results=results, ir_briefs=ir_briefs,
+                                                             existing_bisect_issues=(), now="2026-11-21T02:05:00Z")
     assert crash_recovery["accepted"] == [] and len(posts) == 1
     assert len(crash_recovery["followups"]) == 1 and crash_recovery["followups"][0]["issue_number"] == 901
 
-    _, acked = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-2", api=api,
-                                                    results=results, ir_briefs=ir_briefs, existing_bisect_issues=[901],
-                                                    now="2026-11-21T02:10:00Z")
+    _, acked = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-2",
+                                                    batch_id="batch-A", api=api, results=results, ir_briefs=ir_briefs,
+                                                    existing_bisect_issues=[901], now="2026-11-21T02:10:00Z")
     assert acked == {"accepted": [], "filed": [], "followups": []} and len(posts) == 1
-    assert json.loads(base64.b64decode(remote["content"]))["pending_followups"] == {}
+    saved = json.loads(base64.b64decode(remote["content"]))
+    assert saved["pending_followups"] == {} and saved["acked_followups"] == [901] and saved["filing_claims"] == {}
+
+    # Crash between POST and phase-2 commit: a later reporter recovers via marker AND still emits the follow-up.
+    alert2 = _alert("20261125", "d" * 40, [_case("mm_rec", onset="20261125", good_sha="c" * 40)], op="mm")
+    _, [sp_rec] = ledger_mod.update_remote_ledger(
+        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert2], budget=1, now="2026-11-25T01:00:00Z")[1], api=api)
+    gh_issues.append({
+        "number": 950,
+        "state": "open",
+        "title": "[perf-regression] h100 / mm / fwd",
+        "body": f"<!-- tlx-perf-episode: {sp_rec['step_id']} -->",
+    })
+    res_rec = [{
+        "verify_only": True,
+        "step_id": sp_rec["step_id"],
+        "attempt": sp_rec["attempt"],
+        "status": "reproduced",
+        "op": "mm",
+        "key": "mm_rec",
+        "good_sha": "c" * 40,
+        "bad_sha": "d" * 40,
+        "good_tflops": 100.0,
+        "bad_tflops": 80.0,
+        "ratio": 0.8,
+        "required_ratio": 0.92,
+    }]
+    _, recovered = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/3", owner_id="run-3",
+                                                        batch_id="batch-C", api=api, results=res_rec,
+                                                        now="2026-11-25T02:00:00Z")
+    assert len(posts) == 1
+    assert len(recovered["followups"]) == 1 and recovered["followups"][0]["issue_number"] == 950
