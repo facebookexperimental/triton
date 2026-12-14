@@ -263,3 +263,112 @@ def test_recurring_oscillation_skips_gpu_and_escalation_until_exceeding_prior_st
                                       nights=nights)
     assert [s["key"] for s in disp3] == ["osc"]
     assert ledger["steps"][osc_id]["status"] == "queued"
+
+
+def test_expired_queued_lease_recovers_with_new_attempt_and_rejects_late_worker():
+    ledger = ledger_mod.empty_ledger("h100")
+    alert = _alert("20261120", "b" * 40, [_case("stuck")])
+    ledger, [sp1] = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T01:00:00Z", lease_hours=12)
+    assert sp1["attempt"] == 1
+
+    ledger, disp_soon = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T06:00:00Z", lease_hours=12)
+    assert disp_soon == []
+
+    ledger, [sp2] = ledger_mod.ingest(ledger, [alert], budget=1, now="2026-11-20T14:00:00Z", lease_hours=12)
+    assert sp2["attempt"] == 2
+    assert ledger_mod.record_verification(ledger, sp1["step_id"], 1, {"status": "reproduced", "ratio": 0.8}) is False
+    assert ledger_mod.record_verification(ledger, sp2["step_id"], 2, {"status": "reproduced", "ratio": 0.8}) is True
+
+
+def test_cross_night_round_robin_cursor_serves_overflow_ops_first_next_night():
+    ledger = ledger_mod.empty_ledger("h100")
+    alerts = [_alert("20261121", "b" * 40, [_case(f"c{j}") for j in range(3)], op=f"op{i:02d}") for i in range(8)]
+    ledger, night1 = ledger_mod.ingest(ledger, alerts, budget=6, now="2026-11-21T01:00:00Z")
+    assert [s["op"] for s in night1] == ["op00", "op01", "op02", "op03", "op04", "op05"]
+
+    ledger, night2 = ledger_mod.ingest(ledger, [], budget=6, now="2026-11-22T01:00:00Z")
+    assert [s["op"] for s in night2[:2]] == ["op06", "op07"]
+
+
+def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representative_followup():
+    import base64
+    import json
+    import subprocess
+
+    remote = {"branch": False, "sha": None, "content": None, "conflict_once": True}
+    gh_issues, posts = [], []
+
+    def api(method, path, fields=None, paginate=False):
+        if method == "GET" and path.endswith("/git/ref/heads/tlx-ops-bench-state"):
+            if not remote["branch"]:
+                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
+            return {"ref": "refs/heads/tlx-ops-bench-state"}
+        if method == "POST" and path.endswith(("/git/blobs", "/git/trees", "/git/commits")):
+            return {"sha": "1" * 40}
+        if method == "POST" and path.endswith("/git/refs"):
+            remote["branch"] = True
+            return {"ref": fields["ref"]}
+        if method == "GET" and "/contents/ledger.h100.json" in path:
+            if remote["content"] is None:
+                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
+            return {"sha": remote["sha"], "content": remote["content"]}
+        if method == "PUT" and "/contents/ledger.h100.json" in path:
+            if remote["sha"] is not None and fields.get("sha") != remote["sha"]:
+                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 409 Conflict")
+            if remote["conflict_once"] and remote["sha"] is not None:
+                remote["conflict_once"] = False
+                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 409 Conflict")
+            remote["sha"] = f"sha-{len(posts)}-{len(fields['content'])}"
+            remote["content"] = fields["content"]
+            return {"content": {"sha": remote["sha"]}}
+        if method == "GET" and "/issues?" in path:
+            return list(gh_issues)
+        if method == "GET" and "/commits/" in path:
+            return {"commit": {"committer": {"date": "2026-11-21T00:00:00Z"}}}
+        if method == "POST" and path.endswith("/issues"):
+            posts.append(fields)
+            row = {
+                "number": 900 + len(posts), "state": "open", "html_url":
+                f"https://github.com/o/r/issues/{900 + len(posts)}", **fields
+            }
+            gh_issues.append(row)
+            return row
+        raise AssertionError((method, path))
+
+    alert = _alert("20261121", "b" * 40, [_case("fa0"), _case("fa1"), _case("fa2")], op="flash_attn_varlen")
+    _, specs = ledger_mod.update_remote_ledger(
+        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert], budget=6, now="2026-11-21T01:00:00Z")[1], api=api)
+    assert len(specs) == 3
+
+    results = [{
+        "verify_only": True,
+        "step_id": sp["step_id"],
+        "attempt": sp["attempt"],
+        "status": "reproduced",
+        "op": sp["op"],
+        "key": sp["key"],
+        "good_sha": sp["good_sha"],
+        "bad_sha": sp["bad_sha"],
+        "good_tflops": 380.0,
+        "bad_tflops": 300.0,
+        "ratio": 300.0 / 380.0,
+        "required_ratio": 0.92,
+    } for sp in specs]
+    results.append({**results[0], "attempt": 99})
+    ir_briefs = {("flash_attn_varlen", "fa0", "a" * 40, "b" * 40): "Endpoint IR comparison: 1 of 1 changed."}
+
+    _, outcome = ledger_mod.update_remote_ledger(
+        "o/r", "h100",
+        lambda l: ledger_mod.apply_verify_results(l, results, ir_briefs, "o/r", "https://example/run/1", api=api),
+        api=api)
+    assert len(posts) == 1
+    assert len(outcome["followups"]) == 1 and outcome["followups"][0]["issue_number"] == 901
+    assert "Only the representative case is bisected automatically" in posts[0]["body"]
+    assert "Endpoint IR comparison: 1 of 1 changed." in posts[0]["body"]
+
+    _, replay = ledger_mod.update_remote_ledger(
+        "o/r", "h100",
+        lambda l: ledger_mod.apply_verify_results(l, results, ir_briefs, "o/r", "https://example/run/1", api=api),
+        api=api)
+    assert replay == {"accepted": [], "filed": [], "followups": []} and len(posts) == 1
+    assert json.loads(base64.b64decode(remote["content"]))["bisected_issues"] == [901]

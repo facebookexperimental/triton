@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Per-platform step ledger for pre-filing verification, deduplication and crash-safe issue filing."""
 import argparse
+import base64
 import copy
+import datetime
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
-import tempfile
 
 from failure_issues import gh
-from tlx_ops_bench_dashboard import ARCHIVE_TAG, REPO, ensure_archive_release, read_summaries, sh
+from tlx_ops_bench_dashboard import REPO, read_summaries
 from tlx_ops_bench_regressions import (
     MARKER,
     STEP_RECURRING_RETURNS,
@@ -24,9 +26,11 @@ from tlx_ops_bench_regressions import (
 )
 
 LEDGER_SCHEMA = 1
+LEDGER_BRANCH = "tlx-ops-bench-state"
 DEFAULT_BUDGET = 6
 DEFAULT_MAX_RETRIES = 1
 DEFAULT_ESCALATION_NIGHTS = 5
+DEFAULT_QUEUE_LEASE_HOURS = 12
 
 
 def ledger_name(platform):
@@ -34,19 +38,28 @@ def ledger_name(platform):
 
 
 def empty_ledger(platform):
-    return {"schema": LEDGER_SCHEMA, "platform": platform, "steps": {}}
+    return {
+        "schema": LEDGER_SCHEMA, "platform": platform, "dispatch_seq": 0, "bucket_cursor": {}, "bisected_issues": [],
+        "steps": {}
+    }
+
+
+def _normalize_ledger(data, platform):
+    if not isinstance(data, dict) or not isinstance(data.get("steps"), dict):
+        raise ValueError("Invalid ledger structure")
+    data.setdefault("schema", LEDGER_SCHEMA)
+    data.setdefault("platform", platform)
+    data.setdefault("dispatch_seq", 0)
+    data.setdefault("bucket_cursor", {})
+    data.setdefault("bisected_issues", [])
+    return data
 
 
 def load_ledger(path, platform):
     p = Path(path)
     if not p.exists():
         return empty_ledger(platform)
-    data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or not isinstance(data.get("steps"), dict):
-        raise ValueError(f"Invalid ledger in {path}")
-    data.setdefault("schema", LEDGER_SCHEMA)
-    data.setdefault("platform", platform)
-    return data
+    return _normalize_ledger(json.loads(p.read_text(encoding="utf-8")), platform)
 
 
 def save_ledger(path, ledger):
@@ -55,22 +68,94 @@ def save_ledger(path, ledger):
     p.write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def download_release_ledger(platform, dest):
-    release = ensure_archive_release()
-    name = ledger_name(platform)
-    if any(a["name"] == name for a in release.get("assets", [])):
-        with tempfile.TemporaryDirectory() as tmp:
-            sh("gh", "release", "download", ARCHIVE_TAG, "--repo", REPO, "--pattern", name, "--dir", tmp)
-            Path(dest).write_text(Path(tmp, name).read_text(encoding="utf-8"), encoding="utf-8")
-    return load_ledger(dest, platform)
+def _http_status(exc):
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    text = f"{getattr(exc, 'stderr', '')} {exc}"
+    m = re.search(r"\bHTTP\s+(\d{3})\b", text)
+    return int(m.group(1)) if m else None
 
 
-def upload_release_ledger(platform, path):
-    ensure_archive_release()
-    with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / ledger_name(platform)
-        target.write_text(Path(path).read_text(encoding="utf-8"), encoding="utf-8")
-        sh("gh", "release", "upload", ARCHIVE_TAG, str(target), "--repo", REPO, "--clobber")
+def ensure_state_branch(repo, branch=LEDGER_BRANCH, api=gh):
+    """Ensure the dedicated orphan state branch exists for CAS-protected ledger updates."""
+    try:
+        api("GET", f"repos/{repo}/git/ref/heads/{branch}")
+        return
+    except Exception as exc:
+        if _http_status(exc) != 404:
+            raise
+    blob = api("POST", f"repos/{repo}/git/blobs", {"content": "", "encoding": "utf-8"})
+    tree = api("POST", f"repos/{repo}/git/trees",
+               {"tree": [{"path": ".gitkeep", "mode": "100644", "type": "blob", "sha": blob["sha"]}]})
+    commit = api("POST", f"repos/{repo}/git/commits",
+                 {"message": "Initialize tlx.ops benchmark state branch", "tree": tree["sha"], "parents": []})
+    try:
+        api("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+    except Exception as exc:
+        if _http_status(exc) != 422:
+            raise
+
+
+def fetch_remote_ledger(repo, platform, *, branch=LEDGER_BRANCH, api=gh):
+    """Fetch (ledger, blob_sha) from the state branch via GitHub Contents API."""
+    path = ledger_name(platform)
+    try:
+        resp = api("GET", f"repos/{repo}/contents/{path}?ref={branch}")
+    except Exception as exc:
+        if _http_status(exc) == 404:
+            return empty_ledger(platform), None
+        raise
+    raw = base64.b64decode(resp["content"].encode("ascii")).decode("utf-8")
+    return _normalize_ledger(json.loads(raw), platform), resp["sha"]
+
+
+def update_remote_ledger(repo, platform, mutate, *, branch=LEDGER_BRANCH, api=gh, max_attempts=5, message=None):
+    """Atomically read, mutate and CAS-write ledger.<platform>.json with retry on 409/422 conflicts."""
+    ensure_state_branch(repo, branch=branch, api=api)
+    path = ledger_name(platform)
+    for attempt in range(max_attempts):
+        ledger, sha = fetch_remote_ledger(repo, platform, branch=branch, api=api)
+        result = mutate(ledger)
+        payload = {
+            "message":
+            message or f"Update {path}",
+            "branch":
+            branch,
+            "content":
+            base64.b64encode((json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii"),
+        }
+        if sha is not None:
+            payload["sha"] = sha
+        try:
+            api("PUT", f"repos/{repo}/contents/{path}", payload)
+            return ledger, result
+        except Exception as exc:
+            if _http_status(exc) in (409, 422) and attempt + 1 < max_attempts:
+                continue
+            raise
+    raise RuntimeError(f"Exhausted {max_attempts} CAS attempts updating {path}")
+
+
+def _utc_now(now=None):
+    if now is None:
+        return datetime.datetime.now(datetime.timezone.utc)
+    if isinstance(now, str):
+        return _parse_iso(now)
+    return now if now.tzinfo else now.replace(tzinfo=datetime.timezone.utc)
+
+
+def _parse_iso(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def _lease_expired(entry, now, lease_hours):
+    if entry.get("status") != "queued":
+        return False
+    queued_at = entry.get("queued_at")
+    if not queued_at:
+        return True
+    return (now - _parse_iso(queued_at)) >= datetime.timedelta(hours=lease_hours)
 
 
 def _single_case_alert(alert, case, step_id):
@@ -145,9 +230,12 @@ def _history_index(nights):
     return hist
 
 
-def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RETRIES, existing_issues=None,
-           nights=None):
+def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RETRIES, existing_issues=None, nights=None,
+           now=None, lease_hours=DEFAULT_QUEUE_LEASE_HOURS):
     """Add per-case steps without blocking batches by title, and admit up to `budget` steps for GPU verification."""
+    now_dt = _utc_now(now)
+    now_iso = now_dt.isoformat().replace("+00:00", "Z")
+    _normalize_ledger(ledger, ledger["platform"])
     steps = ledger["steps"]
     seen_markers = _marker_index(existing_issues)
     hist = _history_index(nights) if nights else None
@@ -174,6 +262,7 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
                     "status": "pending",
                     "attempt": 0,
                     "retries": 0,
+                    "queued_at": None,
                     "low_dates": [],
                     "first_seen": alert["date"],
                     "last_seen": alert["date"],
@@ -189,6 +278,7 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
             if entry["issue_number"] is None and step_id in seen_markers:
                 entry["issue_number"] = seen_markers[step_id]
                 entry["status"] = "filed"
+                entry["queued_at"] = None
             if hist is not None and entry["status"] in ("pending", "observe_recurring"):
                 prior = [
                     p for p in hist.get((alert["op"], alert["direction"], case["key"], mode), ()) if p["date"] < onset
@@ -203,13 +293,16 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
     eligible = [
         entry for entry in steps.values()
         if entry["status"] == "pending" or (entry["status"] == "inconclusive" and entry["retries"] < max_retries)
+        or _lease_expired(entry, now_dt, lease_hours)
     ]
     buckets = {}
     for entry in eligible:
         buckets.setdefault((entry["op"], entry["direction"]), []).append(entry)
     for rows in buckets.values():
         rows.sort(key=lambda e: (e["first_seen"], e["case_key"], e["step_id"]))
-    ordered_keys = sorted(buckets, key=lambda k: (buckets[k][0]["first_seen"], k[0], k[1]))
+    cursor = ledger["bucket_cursor"]
+    ordered_keys = sorted(buckets, key=lambda k:
+                          (cursor.get(f"{k[0]}|{k[1]}", 0), buckets[k][0]["first_seen"], k[0], k[1]))
 
     selected = []
     limit = max(0, budget)
@@ -229,6 +322,9 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
             entry["retries"] += 1
         entry["attempt"] += 1
         entry["status"] = "queued"
+        entry["queued_at"] = now_iso
+        ledger["dispatch_seq"] += 1
+        cursor[f"{entry['op']}|{entry['direction']}"] = ledger["dispatch_seq"]
         dispatched.append({**copy.deepcopy(entry["spec"]), "attempt": entry["attempt"]})
     return ledger, dispatched
 
@@ -242,6 +338,7 @@ def record_verification(ledger, step_id, attempt, result):
     if status not in ("reproduced", "not_reproduced", "inconclusive"):
         raise ValueError(f"Unsupported verification status: {status!r}")
     entry["status"] = status
+    entry["queued_at"] = None
     entry["verification"] = copy.deepcopy(result)
     return True
 
@@ -309,12 +406,15 @@ def _issue_body_with_verification(entries, kind, repo, run_url, commit_dates):
     return base + "\n" + block + "\n\n" + markers
 
 
-def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAULT_ESCALATION_NIGHTS):
+def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
+                       lease_hours=DEFAULT_QUEUE_LEASE_HOURS):
     """Reconcile against existing episode markers, then file grouped same-range reproduced or persistent steps."""
+    now_dt = _utc_now(now)
     candidates = [
         entry for entry in ledger["steps"].values()
         if entry["issue_number"] is None and (entry["status"] == "reproduced" or (
-            entry["status"] in ("inconclusive", "pending") and len(entry["low_dates"]) >= escalation_nights))
+            (entry["status"] in ("inconclusive", "pending") or _lease_expired(entry, now_dt, lease_hours))
+            and len(entry["low_dates"]) >= escalation_nights))
     ]
     if not candidates:
         return []
@@ -334,12 +434,14 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             entry["issue_number"] = seen[step_id]
             entry["issue_kind"] = entry["issue_kind"] or kind
             entry["status"] = "filed"
+            entry["queued_at"] = None
             continue
         gkey = _group_key(entry, kind)
         if gkey in filed_groups:
             entry["issue_number"] = filed_groups[gkey]
             entry["issue_kind"] = kind
             entry["status"] = "filed"
+            entry["queued_at"] = None
             continue
         groups.setdefault(gkey, []).append(entry)
 
@@ -361,6 +463,7 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             entry["issue_number"] = issue["number"]
             entry["issue_kind"] = kind
             entry["status"] = "filed"
+            entry["queued_at"] = None
             seen[entry["step_id"]] = issue["number"]
         filed.append({
             "step_ids": [e["step_id"] for e in entries],
@@ -369,6 +472,63 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
             "url": issue["html_url"],
         })
     return filed
+
+
+def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
+                         escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None, lease_hours=DEFAULT_QUEUE_LEASE_HOURS):
+    """Record a batch of verify_only results, reconcile once, and queue one follow-up bisect per new issue."""
+    accepted = []
+    for res in results:
+        if not res.get("verify_only"):
+            continue
+        step_id = res.get("step_id")
+        attempt = res.get("attempt")
+        raw_status = res.get("status")
+        status = raw_status if raw_status in ("reproduced", "not_reproduced", "inconclusive") else "inconclusive"
+        ir_key = (res.get("op"), res.get("key"), res.get("good_sha"), res.get("bad_sha"))
+        ir_brief = ir_briefs.get(ir_key)
+        if ir_brief is None:
+            ir_brief = ir_briefs.get((res.get("good_sha"), res.get("bad_sha")))
+        payload = {
+            "status": status,
+            "reason": res.get("reason") or (f"unexpected status: {raw_status}" if status != raw_status else ""),
+            "good_tflops": res.get("good_tflops"),
+            "bad_tflops": res.get("bad_tflops"),
+            "ratio": res.get("ratio"),
+            "required_ratio": res.get("required_ratio"),
+            "run_url": run_url,
+            "ir_brief": ir_brief,
+        }
+        if record_verification(ledger, step_id, attempt, payload):
+            accepted.append(step_id)
+
+    if not accepted:
+        return {"accepted": [], "filed": [], "followups": []}
+
+    filed = reconcile_and_file(ledger, repo, run_url, api=api, escalation_nights=escalation_nights, now=now,
+                               lease_hours=lease_hours)
+    bisected = set(ledger.setdefault("bisected_issues", []))
+    followups = []
+    for step_id in accepted:
+        entry = ledger["steps"][step_id]
+        issue_no = entry.get("issue_number")
+        if entry.get("issue_kind") != "perf-regression" or not issue_no or issue_no in bisected:
+            continue
+        bisected.add(issue_no)
+        ledger["bisected_issues"].append(issue_no)
+        spec = entry["spec"]
+        followups.append({
+            "issue_number": issue_no,
+            "op": spec["op"],
+            "direction": spec["direction"],
+            "key": spec["key"],
+            "platform": spec["platform"],
+            "good_sha": spec["good_sha"],
+            "bad_sha": spec["bad_sha"],
+            "required_ratio": spec["required_ratio"],
+            "space": spec.get("space"),
+        })
+    return {"accepted": accepted, "filed": filed, "followups": followups}
 
 
 def main():
@@ -382,8 +542,9 @@ def main():
     ing.add_argument("--out-specs", required=True)
     ing.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
     ing.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
-    ing.add_argument("--from-release", action="store_true")
-    ing.add_argument("--to-release", action="store_true")
+    ing.add_argument("--lease-hours", type=int, default=DEFAULT_QUEUE_LEASE_HOURS)
+    ing.add_argument("--remote", action="store_true", help="read/write ledger via CAS Contents API on state branch")
+    ing.add_argument("--branch", default=LEDGER_BRANCH)
     ing.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", REPO))
 
     rec = sub.add_parser("reconcile-file")
@@ -392,32 +553,41 @@ def main():
     rec.add_argument("--run-url", required=True)
     rec.add_argument("--out-filed", required=True)
     rec.add_argument("--escalation-nights", type=int, default=DEFAULT_ESCALATION_NIGHTS)
-    rec.add_argument("--from-release", action="store_true")
-    rec.add_argument("--to-release", action="store_true")
+    rec.add_argument("--lease-hours", type=int, default=DEFAULT_QUEUE_LEASE_HOURS)
+    rec.add_argument("--remote", action="store_true", help="read/write ledger via CAS Contents API on state branch")
+    rec.add_argument("--branch", default=LEDGER_BRANCH)
     rec.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", REPO))
 
     args = parser.parse_args()
     if args.cmd == "ingest":
-        ledger = (download_release_ledger(args.platform, args.ledger) if args.from_release else load_ledger(
-            args.ledger, args.platform))
         alerts = json.loads(Path(args.regressions).read_text(encoding="utf-8"))
-        existing = gh("GET", f"repos/{args.repo}/issues?state=all&labels=perf-regression&per_page=100",
-                      paginate=True) if args.from_release else None
         nights = read_summaries(args.history).get(args.platform, []) if args.history else None
-        ledger, specs = ingest(ledger, alerts, budget=args.budget, max_retries=args.max_retries,
-                               existing_issues=existing, nights=nights)
+        existing = gh("GET", f"repos/{args.repo}/issues?state=all&labels=perf-regression&per_page=100",
+                      paginate=True) if args.remote else None
+        if args.remote:
+            ledger, specs = update_remote_ledger(
+                args.repo, args.platform,
+                lambda l: ingest(l, alerts, budget=args.budget, max_retries=args.max_retries, existing_issues=existing,
+                                 nights=nights, lease_hours=args.lease_hours)[1], branch=args.branch,
+                message=f"Ingest {args.platform} nightly step ledger")
+        else:
+            ledger = load_ledger(args.ledger, args.platform)
+            ledger, specs = ingest(ledger, alerts, budget=args.budget, max_retries=args.max_retries,
+                                   existing_issues=existing, nights=nights, lease_hours=args.lease_hours)
         save_ledger(args.ledger, ledger)
-        if args.to_release:
-            upload_release_ledger(args.platform, args.ledger)
         Path(args.out_specs).write_text(json.dumps(specs, indent=2) + "\n", encoding="utf-8")
         print(f"{args.platform}: dispatched {len(specs)} step(s)")
     else:
-        ledger = (download_release_ledger(args.platform, args.ledger) if args.from_release else load_ledger(
-            args.ledger, args.platform))
-        filed = reconcile_and_file(ledger, args.repo, args.run_url, escalation_nights=args.escalation_nights)
+        if args.remote:
+            ledger, filed = update_remote_ledger(
+                args.repo, args.platform, lambda l: reconcile_and_file(
+                    l, args.repo, args.run_url, escalation_nights=args.escalation_nights, lease_hours=args.lease_hours),
+                branch=args.branch, message=f"Reconcile {args.platform} nightly step ledger")
+        else:
+            ledger = load_ledger(args.ledger, args.platform)
+            filed = reconcile_and_file(ledger, args.repo, args.run_url, escalation_nights=args.escalation_nights,
+                                       lease_hours=args.lease_hours)
         save_ledger(args.ledger, ledger)
-        if args.to_release:
-            upload_release_ledger(args.platform, args.ledger)
         Path(args.out_filed).write_text(json.dumps(filed, indent=2) + "\n", encoding="utf-8")
         print(f"{args.platform}: filed {len(filed)} issue(s)")
 
