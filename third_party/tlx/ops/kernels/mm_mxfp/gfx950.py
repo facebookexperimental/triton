@@ -2348,6 +2348,10 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
     if (m <= 128 and n % 32 == 0 and sf_layout in {"natural", "cublas_blocked", "mfma_preshuffled"}):
         split_k = 5 if n <= 3584 and k >= 24576 else 8 if n <= 3072 and k >= 18048 else 1
         short_block_m = 64
+        if m > 64 and sf_layout != "mfma_preshuffled" and (n, k) in {(3584, 25600), (3072, 18048)}:
+            # One M block reads each B panel once; nine K splits refill the 256 CUs.
+            short_block_m = 96 if m <= 96 else 128
+            split_k = 9
         if sf_layout == "natural" and (n, k) in {
             (23040, 1792),
             (22464, 1024),
