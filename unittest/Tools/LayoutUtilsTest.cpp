@@ -83,6 +83,60 @@ TEST_F(LayoutUtilsTest, MixedRadixHelpersKeepRadices) {
               ::testing::ElementsAre(0, 3));
 }
 
+TEST_F(LayoutUtilsTest, EnsureLayoutNotLargerThanGenericWarpBasis) {
+  // The mn_major MXFP6 scale copy layout: its last warp basis is 160 = 128 ^ 32.
+  LinearLayout ll(
+      {{S("register"), {{1, 0}, {2, 0}}},
+       {S("lane"), {{4, 0}, {8, 0}, {16, 0}, {32, 0}, {64, 0}, {0, 1}}},
+       {S("warp"), {{0, 2}, {16, 4}, {160, 0}}}},
+      {{S("dim0"), 256}, {S("dim1"), 8}}, /*requireSurjective=*/false);
+  EXPECT_EQ(
+      ensureLayoutNotLargerThan(ll, {S("dim0"), S("dim1")}, {1, 8}),
+      LinearLayout(
+          {{S("register"), {{0, 0}, {0, 0}}},
+           {S("lane"), {{0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 0}, {0, 1}}},
+           {S("warp"), {{0, 2}, {0, 4}, {0, 0}}}},
+          {{S("dim0"), 1}, {S("dim1"), 8}}, /*requireSurjective=*/false));
+
+  // 160 and 128 both reach 128; 160 keeps its bit 32.
+  LinearLayout sharedTopBit(
+      {{S("lane"), {{1}, {2}, {4}, {8}, {16}, {32}}},
+       {S("warp"), {{64}, {128}, {160}}}},
+      {{S("dim0"), 256}}, /*requireSurjective=*/false);
+  EXPECT_EQ(ensureLayoutNotLargerThan(sharedTopBit, {S("dim0")}, {128}),
+            LinearLayout({{S("lane"), {{1}, {2}, {4}, {8}, {16}, {32}}},
+                          {S("warp"), {{64}, {0}, {32}}}},
+                         {{S("dim0"), 128}}, /*requireSurjective=*/false));
+
+  // No basis has 32 as its highest bit: rows 32..63 are reached only as
+  // 128 ^ 160.
+  LinearLayout swizzleOnly({{S("lane"), {{1}, {2}, {4}, {8}, {16}}},
+                            {S("warp"), {{64}, {128}, {160}}}},
+                           {{S("dim0"), 256}}, /*requireSurjective=*/true);
+  EXPECT_EQ(ensureLayoutNotLargerThan(swizzleOnly, {S("dim0")}, {32}),
+            LinearLayout({{S("lane"), {{1}, {2}, {4}, {8}, {16}}},
+                          {S("warp"), {{0}, {0}, {0}}}},
+                         {{S("dim0"), 32}}, /*requireSurjective=*/false));
+  LinearLayout shrunk64 =
+      ensureLayoutNotLargerThan(swizzleOnly, {S("dim0")}, {64});
+  EXPECT_EQ(shrunk64, LinearLayout({{S("lane"), {{1}, {2}, {4}, {8}, {16}}},
+                                    {S("warp"), {{0}, {0}, {32}}}},
+                                   {{S("dim0"), 64}},
+                                   /*requireSurjective=*/false));
+  EXPECT_TRUE(shrunk64.isSurjective());
+
+  // A register whose basis becomes 0 is removed; one that keeps a bit stays.
+  LinearLayout swizzledRegister(
+      {{S("register"), {{128}, {160}}},
+       {S("lane"), {{1}, {2}, {4}, {8}, {16}, {64}}}},
+      {{S("dim0"), 256}}, /*requireSurjective=*/true);
+  EXPECT_EQ(ensureLayoutNotLargerThan(swizzledRegister, {S("dim0")}, {64},
+                                      /*broadcastRegisters=*/false),
+            LinearLayout({{S("register"), {{32}}},
+                          {S("lane"), {{1}, {2}, {4}, {8}, {16}, {0}}}},
+                         {{S("dim0"), 64}}, /*requireSurjective=*/false));
+}
+
 TEST_F(LayoutUtilsTest, EnsureLayoutNotSmallerThanNpotPow2AllocShape) {
   auto layout = LinearLayout::identity1D(64, S("register"), S("dim0"));
 #ifndef NDEBUG
