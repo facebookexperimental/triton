@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 from triton._C.libtriton import ir
 from triton._filecheck import run_parser
-from triton._internal_testing import is_blackwell_ultra, is_hip, is_hip_cdna5, is_hopper_or_newer
+from triton._internal_testing import is_blackwell_ultra, is_hip, is_hip_cdna5, is_hopper_or_newer, is_rubin
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler.compiler import make_backend
@@ -777,8 +777,8 @@ def test_barrier_arrive_cta_mask_accepts_cluster_dims_alias():
     assert '"ttg.cluster-dim-x" = 2 : i32' in compiled["ttgir"]
 
 
-@pytest.mark.skipif(not is_blackwell_ultra(), reason="Need Blackwell Ultra")
-def test_barrier_arrive_cta_mask_executes_on_sm103(device):
+@pytest.mark.skipif(not (is_blackwell_ultra() or is_rubin()), reason="Need Blackwell Ultra or Rubin")
+def test_barrier_arrive_cta_mask_executes_on_sm103up(device):
 
     @triton.jit
     def kernel(output_ptr):
@@ -796,9 +796,13 @@ def test_barrier_arrive_cta_mask_executes_on_sm103(device):
     compiled = kernel[(2, )](output, num_warps=4, ctas_per_cga=(2, 1, 1))
 
     torch.testing.assert_close(output, torch.tensor([1, 2], dtype=torch.int32, device=device))
-    assert "multicast::cluster::32b" not in compiled.asm["ptx"]
-    assert compiled.asm["ptx"].count("mapa.shared::cluster.u32") == 2
-    assert compiled.asm["ptx"].count("mbarrier.arrive.shared::cluster.b64") == 2
+    ptx = compiled.asm["ptx"]
+    if is_rubin():
+        assert ptx.count("mbarrier.arrive.shared::cluster.multicast::cluster::32b") == 1
+    else:
+        assert "multicast::cluster::32b" not in ptx
+        assert ptx.count("mapa.shared::cluster.u32") == 2
+        assert ptx.count("mbarrier.arrive.shared::cluster.b64") == 2
 
 
 @pytest.mark.parametrize(

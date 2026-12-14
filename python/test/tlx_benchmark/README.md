@@ -11,9 +11,9 @@ One shot command with extreme simplicity
 
 python python/test/tlx_benchmark/bench_{op}.py
 
-`{op}` is one of `norm`, `mm`, `torchtlx_mm`, `torchtlx_addmm`, `torchtlx_bmm`,
+`{op}` is one of `norm`, `mm`, `torchtlx_mm`, `torchtlx_addmm`, `torchtlx_bmm`, `paged_decode`,
 `flash_attn`, `flash_attn_mxfp8`, `flash_attn_varlen`, `flash_attn_varlen_mxfp8`, `window_attn_varlen`, `hstu_attn`, `hstu_cross_attn`,
-`kda`, `kda_prefill`, `kda_decode`, `mla_window_attn`, `swiglu_ffn`, `rmsnorm_cat`, `moe`, `moe_routing`, `moe_finalize`, `router_gemm`,
+`kda`, `kda_prefill`, `kda_decode`, `mla_window_attn`, `swiglu_ffn`, `rmsnorm_cat`, `moe`, `moe_routing`, `moe_finalize`, `router_gemm`, `paged_prefill`,
 or one of the fused operators or collectives below.
 
 Fused operators (`tlx/ops/kernels/fused/`) run steps that would otherwise be separate kernels in one launch:
@@ -26,10 +26,17 @@ slot sort, MXFP4 activation quantization and scale sort in front of an A4W4 MoE.
 
 Collectives (`tlx/ops/kernels/collectives/`) are multi-GPU ops. `collectives/all_reduce/` holds `all_reduce`, and
 `collectives/fused/` holds the collectives fused with the op that consumes their result: `all_reduce_norm_residual_norm`
-feeds the all-reduced branch into the `norm_residual_norm` boundary. The single-process harness cannot drive a
-collective, so their benchmarks fork one rank per GPU when run directly:
-`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL, and
-`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`.
+feeds the all-reduced branch into the `norm_residual_norm` boundary, and `mm_all_reduce_norm_residual_norm` also runs
+the row-parallel projection that produces the branch. The single-process harness cannot drive a collective, so their
+benchmarks fork one rank per GPU when run directly:
+`python python/test/tlx_benchmark/bench_all_reduce.py [--suite gfx950_1]` times `all_reduce` against RCCL,
+`bench_all_reduce_norm_residual_norm.py` times the fused op against `all_reduce` followed by `norm_residual_norm`, and
+`bench_mm_all_reduce_norm_residual_norm.py` times its op against `mm` followed by `all_reduce_norm_residual_norm`.
+
+Megakernels (`tlx/ops/kernels/megakernel/`) run a whole model layer as one persistent launch. `muse_decode_monokernel` is one
+decode layer of a TP4 rank of Muse Spark Open (attention, MoE and the four all-reduces of the layer). It has no
+benchmark file: it is a 4-rank op whose comparator is the served multi-kernel chain, so its layer times come from
+4-rank runs; `_shapes.py` lists the decode widths it serves.
 
 ```
 options:
@@ -81,9 +88,11 @@ options:
 | `kda` | none | absolute floor, currently unset -> reports only | full |
 | `kda_prefill` | none | absolute floor, currently unset -> reports only | heuristic |
 | `kda_decode` | none | absolute floor, currently unset -> reports only | heuristic |
+| `paged_prefill` | none | FP64 check; throughput reporting only | heuristic |
 | `mla_window_attn` | `torch.compile` of the module, attention as FlexAttention | speedup >= 0.9x | heuristic |
 | `swiglu_ffn` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
 | `rmsnorm_cat` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
+| `paged_decode` | none | full FP64 check; throughput and latency reporting | heuristic |
 | `moe` | none (FlyDSL's Muse MoE ships with aiter) | absolute floor, currently unset -> reports only | heuristic |
 | `moe_routing` | `torch.compile` of the eager routing | speedup >= 0.9x | heuristic |
 | `router_gemm` | `F.linear` on the fp32 upcast (hipBLASLt fp32) | speedup >= 0.9x | heuristic |
@@ -107,6 +116,32 @@ options:
 |----|-----------|------|---------------|
 | `all_reduce` | RCCL all-reduce (multi-rank main) | reports only | heuristic |
 | `all_reduce_norm_residual_norm` | `all_reduce` + `norm_residual_norm` (multi-rank main) | reports only | heuristic |
+| `mm_all_reduce_norm_residual_norm` | `mm` + `all_reduce_norm_residual_norm` (multi-rank main) | reports only | heuristic |
+
+### Megakernels (`kernels/megakernel/`)
+
+| op | reference | gate | default space |
+|----|-----------|------|---------------|
+| `muse_decode_monokernel` | none (no benchmark file; 4-rank layer times against the served multi-kernel chain) | none | heuristic |
+
+`paged_prefill` covers BF16 causal GQA8 (16Q/2KV, 32Q/4KV and 128Q/16KV),
+D64, 64-token shuffled pages on gfx1250, globally and with a 2048-token
+window including self. The default suites include batches 1/2/4, full prefill
+through 64K, Q=2K with cached-prefix KV=8K/32K, and Q=16K after a 48K/112K
+prefix. Select `gfx1250_1`, `gfx1250_heads`, `gfx1250_batched`, `gfx1250_long`,
+`gfx1250_prefix`, `gfx1250_chunked`, or `gfx1250_serving` with `--suite` to run
+a subset. The serving suite covers Q=16K with total KV=16K/64K/128K, both
+globally and with SWA2048. It calls `paged_attention_prefill` with GPU-resident
+lengths and native shuffled 5-D K/V caches; it performs no cache conversion in
+the operator. Long/prefix benchmarks check sampled query rows
+in FP64 across every batch and head, plus finiteness of the full output. Its useful
+TFLOP/s counts only QK+PV over valid attention pairs (FMA=2); masked work,
+softmax and normalization are excluded. It reports GPU kernel time, excluding
+host allocation/dispatch. It does not compare paged inputs with a dense-only
+reference. Correctness: `pytest -s --tb=short
+python/test/unit/tlx_ops/test_paged_prefill_gfx1250.py`. On shared hosts, hold
+the host's GPU lock for each test or benchmark process, releasing it between
+independent runs and during CPU analysis.
 
 The direct `mm` provider has a `heuristic_config`, so its default is a single
 analytically chosen config. The TorchTLX providers use Inductor's template
@@ -384,3 +419,130 @@ inside the measured window. Build the tensors in `prepare` and capture them.
 fused/jagged and softmax requests, and on gfx950 the forward RMSNorm (`norm_fwd`
 with `norm='rms'`). It replays CUDA graphs for both providers;
 quantized cases report latency without a torch quantization speedup.
+
+### BF16 paged decode on gfx1250
+
+`bench_paged_decode.py` exercises `tlx.ops.paged_attention_decode`: BF16
+GQA8 (16Q/2KV, 32Q/4KV and 128Q/16KV), head dimension 64, 64-token shuffled pages,
+causal query lengths 1, 7 and 8, global attention and a 2048-token window
+including self. `gfx1250_primary` covers 16Q/2KV, batches 1/8/32/128 and
+contexts 2K/8K/16K/32K; `gfx1250_heads` repeats that matrix at 32Q/4KV and
+128Q/16KV. `gfx1250_mixed` covers batches 8/32/128 with mixed, unaligned KV
+lengths through 8K/32K, across all three head counts. `gfx1250_intermediate`
+covers 16Q/2KV, batches 12/24, query lengths 1/7/8 and global contexts
+4K/8K/16K with uniform and mixed lengths. `gfx1250_sbd` adds seven-token
+drafting, eight-token verification, and contexts through 128K across all
+three head counts. These five suites run by default and use
+AITER-packed 5-D caches. `gfx1250_extended` adds 16Q/2KV,
+batches 2/16/64/256 and contexts 4K/16K/64K. `gfx1250_4d` repeats the primary
+matrix with standard `[blocks, heads, page, dim]` caches. Mixed-length useful
+FLOPs count each sequence's actual visible keys, not the context bound.
+
+```sh
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_primary
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_heads
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_mixed
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_intermediate
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_sbd
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_extended
+python python/test/tlx_benchmark/bench_paged_decode.py --suite gfx1250_4d
+pytest -s --tb=short python/test/unit/tlx_ops/test_paged_attn_gfx1250.py
+```
+
+On shared hosts, hold the host GPU lock for the whole process. GPU measurements
+include both partition and reduction kernels, using preallocated output and
+workspace. Allocation, cache packing, host dispatch and reference gathering
+are excluded. Useful FLOPs count QK + PV over visible attention pairs (FMA=2),
+excluding masks, softmax and normalization. Every output element is checked
+against independent FP64 attention, with relative RMS < 0.005 and elementwise
+atol/rtol 0.025. No dense-versus-paged speedup is reported by this benchmark.
+
+For allocation-free inference and HIP graph capture, allocate output and
+workspace once with matching plan arguments, warm up, then capture or replay:
+
+```python
+import torch
+from triton.tlx.ops import paged_attention_decode, paged_attention_decode_workspace
+
+# q: [batch * query_length, 8 * kv_heads, 64], all BF16.
+# k/v: [blocks, kv_heads, 64, 64], all BF16.
+# lengths: int32 [batch]; table: int32 [batch, capacity_pages].
+workspace = paged_attention_decode_workspace(
+    q, k, v, table, query_length=8, sliding_window=2048, max_context_len=32768)
+out = torch.empty_like(q)
+paged_attention_decode(
+    q, k, v, lengths, table, query_length=8, sliding_window=2048,
+    max_context_len=32768, out=out, workspace=workspace)
+```
+
+Lengths include the current query tokens. A query before key zero, or a
+zero-length sequence, produces zero. Inputs must be contiguous on one GPU;
+cache pointers must be 16-byte aligned. Used page IDs and device lengths must
+be valid; the operator does not copy metadata to the CPU. `max_context_len`
+defaults to table capacity and is limited to `2**31 - 32768`. It bounds device
+lengths even for sliding windows. Separate concurrently executing graphs or
+streams must use separate output and workspace storage, disjoint from inputs.
+Workspace capacity and the launch grid are fixed by batch, KV head count,
+query length, context bound and window. Large-capacity plans use device lengths
+to bound active split and merge work, so shorter requests can reuse the same
+captured graph and workspace.
+Q and visible K/V must be finite and produce finite FP32 accumulations.
+The operator is forward-only; it accepts grad-enabled input tensors under
+`torch.no_grad()`.
+
+The BF16 kernels read batch size from the launch grid and take block-table
+width and physical cache size as runtime arguments. Query length, layout,
+tile sizes, pipeline choices and split policies remain specialized. Shapes
+that select the same plan can reuse a binary. The adaptive split policy for
+global q7/q8 still depends on batch size, so varying batches can select
+different specializations. Warm the expected plans before graph capture or
+latency-sensitive traffic. Changing only device lengths or page IDs reuses
+the compiled kernels. `query_length` accepts host integers and CPU integer
+tensors; device tensors are rejected before reading their value, including
+during graph capture.
+
+A host-dispatch sweep of batches 1–128 with 16Q/2KV, packed caches and a 128K
+context bound selects 11 q1/global, 4 q1/window, 47 q8/global and 7 q8/window
+constexpr plans, versus 128 each before this change. Varying physical cache
+size alone from 64 to 128 pages selects one plan instead of 65. These are
+dispatch-key counts; a GPU regression also checks that three different
+batch/table/cache shapes actually reuse one compiled kernel.
+
+For large global graph capacities, inactive speculative splits exit before
+loading Q or initializing attention accumulators. q1 retains its overlapped Q
+load and neutral stores: exiting beyond its merge tile added up to 0.25 us
+(4.5%) in repeated short-request measurements with a 128K graph bound.
+The packed speculative prefetch ring fuses each K/V pair into one TDM copy
+using disjoint warp pairs; its waits count fused copies. Short partitions
+and one-warp q1 retain separate copies because broad fusion regressed the
+short-partition measurements.
+
+The final review changes were compared with PR head `4fa7696d5` on gfx1250
+using the `c67b03ad` compiler (native compiler sources are unchanged at the
+merged main `0ce9e359`). Both variants shared input/output/workspace addresses.
+The 96-case sweep covered q1/7/8, both cache layouts, 2/4/16 KV heads,
+global/window attention and 128K graph capacities with short/mixed lengths.
+All outputs passed the FP64 check, including poisoned-workspace replay.
+Old/new latency geomeans were 1.002x warm and 1.002x after a 1GiB cache flush:
+effectively parity. The largest latency increases were 1.8% warm and 4.5%
+flushed. At batch 1, q1 with a 128K bound and actual lengths 64/1025/8193
+took 4.43/4.84/5.93 us versus 4.41/4.82/5.93 us before the changes.
+
+A historical comparison against the fastest available matched provider from
+[AITER #8129](https://github.com/ROCm/aiter/pull/8129) at `89f89101`, using the
+pinned October 30 compiler, covered 317 cases. Speedup is AITER latency divided
+by TLX latency; the table reports geometric means. These describe the kernel
+before the review changes (PR head `4fa7696d5`); they do not measure the
+current compiler or revised pipeline.
+
+| Query / attention | Cases | Warm speedup | Cache-flushed speedup | Losses, warm / flushed |
+| --- | ---: | ---: | ---: | ---: |
+| q1, global and window | 68 | 1.77x | 1.48x | 0 / 0 |
+| q7/q8, global | 127 | 1.58x | 1.49x | 9 / 9 |
+| q7/q8, window 2048 | 122 | 1.10x | 1.06x | 40 / 40 |
+| All | 317 | 1.41x | 1.30x | 49 / 49 |
+
+All 49 losses are speculative decode, including 40 windowed cases. The worst
+speedup is 0.74x warm and 0.71x cache-flushed; 24 warm cases are below 0.90x.
+Windowed speculative decode remains a performance gap despite the overall
+geometric-mean gain.

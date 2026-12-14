@@ -264,7 +264,7 @@ static bool isWarpUniformValueImpl(Value v, int warpSize,
   // pure 0-operand ops that must not fall through to the generic rule, which
   // fails closed on unknown 0-operand ops (e.g. a new special-register read).
   if (isa<triton::GetProgramIdOp, triton::GetNumProgramsOp, ttg::WarpIdOp,
-          ::mlir::gpu::BlockIdOp, ::mlir::gpu::GridDimOp,
+          ttg::ReplicaIdOp, ::mlir::gpu::BlockIdOp, ::mlir::gpu::GridDimOp,
           ::mlir::gpu::BlockDimOp, NVVM::BlockIdXOp, NVVM::BlockIdYOp,
           NVVM::BlockIdZOp, NVVM::GridDimXOp, NVVM::GridDimYOp,
           NVVM::GridDimZOp, NVVM::BlockDimXOp, NVVM::BlockDimYOp,

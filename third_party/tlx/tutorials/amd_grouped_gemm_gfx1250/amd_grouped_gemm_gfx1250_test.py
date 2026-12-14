@@ -376,9 +376,10 @@ def grouped_gemm_tdm(
     groups; smaller tiles use dedicated LDS for C within each group.
     ``auto_config`` scores the validated tile seeds using saturated rate, CU
     utilization, and padding efficiency.
-    ``cluster_size=2|4`` groups independent workgroups for TDM multicast.
+    ``cluster_size=2|4|16`` groups independent workgroups for TDM multicast.
     Pairs share B; four workgroups share A and B across a two-by-two tile
-    region. ``cluster_multicast=False`` keeps the same cluster synchronization
+    block and sixteen across a four-by-four block.
+    ``cluster_multicast=False`` keeps the same cluster synchronization
     while each workgroup loads its own inputs.
     """
     assert a_packed.dtype == torch.float16 and b_t.dtype == torch.float16
@@ -388,8 +389,8 @@ def grouped_gemm_tdm(
     assert group_offsets.dtype == torch.int32
     assert xcd_remap_mode in XCD_REMAP_MODES
     assert num_xcds >= 1 and xcd_chunk >= 1
-    if cluster_size not in (1, 2, 4):
-        raise ValueError("cluster_size must be 1, 2, or 4")
+    if cluster_size not in (1, 2, 4, 16):
+        raise ValueError("cluster_size must be 1, 2, 4, or 16")
 
     group_size, n, k = b_t.shape
     total_m, a_k = a_packed.shape
@@ -446,7 +447,8 @@ def grouped_gemm_tdm(
                                              group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
                                              l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
                                              cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
-                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk)
+                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
+                                             cluster_size=cluster_size)
 
     # The group count is known from B's shape. Specializing the square
     # cross-tile schedule removes unused boundary-refill state for small groups.
@@ -561,8 +563,8 @@ def grouped_gemm_tdm_list(
             raise ValueError("alias-C cross-tile prefetch requires a 256x256 tile")
     if xcd_remap_mode not in XCD_REMAP_MODES or num_xcds < 1 or xcd_chunk < 1:
         raise ValueError("invalid XCD remapping configuration")
-    if cluster_size not in (1, 2, 4):
-        raise ValueError("cluster_size must be 1, 2, or 4")
+    if cluster_size not in (1, 2, 4, 16):
+        raise ValueError("cluster_size must be 1, 2, 4, or 16")
     if allow_mn_tails and cluster_size != 1:
         raise ValueError("M/N tails require cluster_size=1")
     total_tiles = sum(triton.cdiv(m, block_m) * triton.cdiv(n, block_n) for m in m_list)
@@ -574,7 +576,8 @@ def grouped_gemm_tdm_list(
                                              group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
                                              l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
                                              cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
-                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk)
+                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
+                                             cluster_size=cluster_size)
     group_size = len(group_a)
     kernel_group_size = (tl.constexpr(group_size)
                          if cross_tile_prefetch and block_m == 256 and block_n == 256 else group_size)
@@ -1061,7 +1064,7 @@ if __name__ == "__main__":
                         help="persistent program-id mapping across gfx1250 XCDs")
     parser.add_argument("--num_xcds", type=int, default=8)
     parser.add_argument("--xcd_chunk", type=int, default=2)
-    parser.add_argument("--cluster_size", type=int, choices=(1, 2, 4), default=1,
+    parser.add_argument("--cluster_size", type=int, choices=(1, 2, 4, 16), default=1,
                         help="workgroups per multicast cluster (default: 1)")
     parser.add_argument("--cluster_multicast", action=argparse.BooleanOptionalAction, default=True,
                         help="share inputs within a cluster; disable for a synchronization-only control")

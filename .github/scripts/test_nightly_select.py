@@ -84,3 +84,34 @@ def test_fetch_normalizes_names_and_paginates(monkeypatch):
     assert len(pages) == 2
     assert len(checks["b200-tlx-test"]) == 2
     assert not check_green(checks["b200-tlx-test"], CUT)
+
+
+def test_release_validation_is_requested_only_for_unchecked_shas(monkeypatch):
+    import nightly_run
+
+    sha = "a" * 40
+    requested = []
+
+    def workflow_runs(path):
+        assert "branch=release%2F3.9.x" in path and f"head_sha={sha}" in path
+        if "/compiler.yml/" in path:
+            return {"workflow_runs": [{"event": "workflow_dispatch", "status": "completed"}]}
+        return {"workflow_runs": [{"event": "push", "status": "completed"}]}
+
+    monkeypatch.setattr(nightly_run, "gh_json", workflow_runs)
+    monkeypatch.setattr(nightly_run.subprocess, "run", lambda command, **kwargs: requested.append(command))
+    checks = {"b200-tlx-test": [{"conclusion": "skipped"}]}
+    nightly_run.dispatch_missing_release_checks("release/3.9.x", sha, checks)
+    assert len(requested) == 1
+    assert requested[0][-3].endswith("/gpu-tests.yml/dispatches")
+    assert requested[0][-1] == "ref=release/3.9.x"
+
+
+def test_first_release_nightly_never_selects_a_main_ancestor(monkeypatch):
+    import nightly_run
+
+    def unexpected_git(*args):
+        raise AssertionError(args)
+
+    monkeypatch.setattr(nightly_run, "git", unexpected_git)
+    assert nightly_run.new_commits(None, "release-head", True) == ["release-head"]

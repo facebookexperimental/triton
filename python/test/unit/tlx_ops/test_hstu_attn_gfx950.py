@@ -75,6 +75,13 @@ def _load_gfx950_hstu_impl():
     return gfx950
 
 
+def _load_gfx950_hstu_bwd_impl():
+    """Load the production backward implementation for low-level schedule coverage."""
+    from triton.tlx.ops.kernels.hstu_attn import gfx950_bwd
+
+    return gfx950_bwd
+
+
 def _load_gfx950_hstu_benchmark():
     """Load the benchmark helpers without requiring a GPU workload."""
     import sys
@@ -118,7 +125,7 @@ def test_hstu_gfx950_fixture_launch_coverage(tmp_path):
 
 
 def test_hstu_gfx950_sequence_xcd_padding_budget():
-    hstu = _load_gfx950_hstu_impl()
+    hstu = _load_gfx950_hstu_bwd_impl()
 
     assert hstu._gfx950_fa_schedule_launch_sequences(7, 8) == (7, False)
     assert hstu._gfx950_fa_schedule_launch_sequences(9, 8) == (9, False)
@@ -213,8 +220,9 @@ def test_hstu_gfx950_backward_target_causal(bwd_variant, sequence_xcd_case):
     if sequence_xcd_case == "unpadded":
         num_targets_list.insert(-2, 20)
         cu_count = torch.cuda.get_device_properties(device).multi_processor_count
-        num_xcds = max(1, min(hstu.GFX950_MAX_XCDS, cu_count // hstu.GFX950_CUS_PER_XCD))
-        scheduled_z, use_sequence_xcd = hstu._gfx950_fa_schedule_launch_sequences(len(lengths_list), num_xcds)
+        hstu_bwd = _load_gfx950_hstu_bwd_impl()
+        num_xcds = max(1, min(hstu_bwd.GFX950_MAX_XCDS, cu_count // hstu_bwd.GFX950_CUS_PER_XCD))
+        scheduled_z, use_sequence_xcd = hstu_bwd._gfx950_fa_schedule_launch_sequences(len(lengths_list), num_xcds)
         assert use_sequence_xcd
         assert scheduled_z == len(lengths_list)
     num_targets = torch.tensor(num_targets_list, device=device, dtype=torch.int32)
@@ -364,7 +372,7 @@ def test_hstu_gfx950_backward_ticket_2005_layout():
 )
 def test_hstu_gfx950_backward_reuses_poisoned_outputs(bwd_options):
     """Repeated launches must clear aliased or separate dQ accumulation state."""
-    hstu = _load_gfx950_hstu_impl()
+    hstu = _load_gfx950_hstu_bwd_impl()
     torch.manual_seed(11)
     device = torch.device("cuda")
     dtype = torch.bfloat16
@@ -452,7 +460,7 @@ def test_hstu_gfx950_backward_reuses_poisoned_outputs(bwd_options):
 )
 def test_hstu_gfx950_backward_graph_replay_resets_dq(bwd_options):
     """Captured backward launches must reset dQ accumulation on every replay."""
-    hstu = _load_gfx950_hstu_impl()
+    hstu = _load_gfx950_hstu_bwd_impl()
     torch.manual_seed(13)
     device = torch.device("cuda")
     dtype = torch.bfloat16
