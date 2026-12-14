@@ -1699,6 +1699,11 @@ _GFX1250_TDM_TILES = ((128, 256, 64, 8), (256, 128, 64, 8), (256, 256, 64, 8), (
 _GFX1250_TDM_GROUP_M = 4
 _GFX1250_TDM_NUM_BUFFERS = 2
 _GFX1250_LDS_BYTES = 327680
+#: gfx1250 TDM descriptors need a 16-byte aligned start address and row stride.
+#: Inductor's own TDM templates also ask for 128-byte rows, a provisional
+#: performance policy; this template is correct and still faster than stock
+#: triton_mm on 16-byte rows, so it does not.
+_GFX1250_TDM_ALIGN_BYTES = 16
 
 
 def _gfx1250_tdm_device(device) -> bool:
@@ -1723,6 +1728,27 @@ def _is_static(value) -> bool:
     return isinstance(value, (int, sympy.Integer))
 
 
+def _is_tdm_aligned(num_elems, dtype) -> bool:
+    """True if num_elems is a static element count spanning a multiple of 16 bytes."""
+    return _is_static(num_elems) and num_elems * dtype.itemsize % _GFX1250_TDM_ALIGN_BYTES == 0
+
+
+def _gfx1250_tdm_operand_ok(mat) -> bool:
+    """True if a TDM descriptor can load this 2-D GEMM operand.
+
+    Its start (storage offset) and row stride must be 16-byte aligned; the unit
+    (contiguous) stride is exempt. Both must be static, so the checks are proofs
+    and the graph needs no guard on them.
+    """
+    from torch._inductor.virtualized import V
+
+    if mat.get_name() in V.graph.unaligned_buffers:
+        return False
+    dtype = mat.get_dtype()
+    row_strides = [s for s in mat.get_stride() if s != 1]
+    return _is_tdm_aligned(mat.get_layout().offset, dtype) and all(_is_tdm_aligned(s, dtype) for s in row_strides)
+
+
 class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
     """MI450X TDM GEMM: row-major A, row- or column-major B, fp16/bf16."""
 
@@ -1732,12 +1758,7 @@ class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
         return super().should_run(inputs)
 
     def _get_template_configs_impl(self, kernel_inputs, op_name):
-        from torch._inductor.utils import (
-            _tdm_operands_compatible,
-            TDMGuardMode,
-            tdm_descriptor_row_major,
-        )
-        from torch.utils._ordered_set import OrderedSet
+        from torch._inductor.utils import _descriptor_shapes_fit_in_int32, tdm_descriptor_row_major
 
         if not isinstance(kernel_inputs, MMKernelInputs) or not current_target().is_gfx1250:
             return
@@ -1747,17 +1768,16 @@ class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
             return
         if not _gfx1250_tdm_device(mat1.get_device()):
             return
-        # Like the gfx950 interwave heuristic, M may stay dynamic and is never
-        # pinned: the kernel builds its descriptors from the runtime M. Strides
-        # and offsets must be static so the hint-based alignment checks in
-        # _tdm_operands_compatible are proofs and need no EXACT guard.
-        if not all(_is_static(v) for mat in (mat1, mat2) for v in (*mat.get_stride(), mat.get_layout().offset)):
+        # Layouts the kernel can load: row-major A, B in either orientation, both
+        # TDM-aligned.
+        a_row, b_row = tdm_descriptor_row_major(mat1), tdm_descriptor_row_major(mat2)
+        if a_row is not True or b_row is None:
             return
-        # BOUNDS only guards that a dynamic M fits int32; it does not pin M.
-        if not _tdm_operands_compatible([mat1, mat2], OrderedSet([dtype]), TDMGuardMode.BOUNDS):
+        if not (_gfx1250_tdm_operand_ok(mat1) and _gfx1250_tdm_operand_ok(mat2)):
             return
-        b_row = tdm_descriptor_row_major(mat2)
-        if tdm_descriptor_row_major(mat1) is not True or b_row is None:
+        # M may stay dynamic (the kernel reads it at runtime, like the gfx950
+        # interwave heuristic): bound it to int32 without pinning its value.
+        if not _descriptor_shapes_fit_in_int32([mat1.get_size(), mat2.get_size()], add_guards=True):
             return
         m, n, k = kernel_inputs.mnk_symbolic()
         if not all(_is_static(v) for v in (n, k)):

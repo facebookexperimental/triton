@@ -526,6 +526,16 @@ public:
     // starting at LDS element slabOffsets[o].
     SmallVector<int32_t> slabOffsets = {0};
     std::optional<LinearLayout> slabCvt;
+    if (dstLL.isRadix2()) {
+      if (std::optional<std::string> reason =
+              triton::gpu::getRadix2AccessUnsupportedReason(srcTy)) {
+        // local_load falls back to the generic lowering, which reports this;
+        // the packed-transposed load has no other lowering.
+        if constexpr (isPackedTransposed)
+          return op.emitError(*reason);
+        return failure();
+      }
+    }
     if (!dstLL.isRadix2()) {
       std::string reason;
       FailureOr<LinearLayout> cvt =

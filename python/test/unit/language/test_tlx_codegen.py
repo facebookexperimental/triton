@@ -1709,6 +1709,52 @@ def test_buffer_store_caps_overwide_hint_to_128_bits_gfx950():
 
 
 @triton.jit
+def _dot_scaled_register_class_kernel(a_ptr, as_ptr, b_ptr, bs_ptr, c_ptr, A_FORMAT: tl.constexpr,
+                                      REGISTER_CLASS: tl.constexpr):
+    m = tl.arange(0, 64)
+    n = tl.arange(0, 64)
+    k = tl.arange(0, 128)
+    ks = tl.arange(0, 4)
+    a = tl.load(a_ptr + m[:, None] * 128 + k[None, :])
+    b = tl.load(b_ptr + k[:, None] * 64 + n[None, :])
+    bs = tl.load(bs_ptr + n[:, None] * 4 + ks[None, :])
+    if A_FORMAT == "bf16":
+        a_scale = None
+    else:
+        a_scale = tl.load(as_ptr + m[:, None] * 4 + ks[None, :])
+    acc = tl.zeros((64, 64), tl.float32)
+    for _ in range(2):
+        acc = tlx.dot_scaled(a, a_scale, A_FORMAT, b, bs, "e4m3", acc, register_class=REGISTER_CLASS)
+    tl.store(c_ptr + m[:, None] * 64 + n[None, :], acc)
+
+
+@pytest.mark.parametrize("a_format", ["e4m3", "bf16"])
+@pytest.mark.parametrize("register_class", ["agpr", "vgpr"])
+def test_dot_scaled_register_class_gfx950(a_format, register_class):
+    # e4m3 x e4m3 lowers to the scaled MFMA, bf16 x e4m3 is decomposed into a
+    # bf16 dot; the accumulator pin must survive both rewrites.
+    compiled = compile_for_gfx950(
+        _dot_scaled_register_class_kernel,
+        signature={
+            "a_ptr": "*bf16" if a_format == "bf16" else "*u8",
+            "as_ptr": "*u8",
+            "b_ptr": "*u8",
+            "bs_ptr": "*u8",
+            "c_ptr": "*fp32",
+            "A_FORMAT": "constexpr",
+            "REGISTER_CLASS": "constexpr",
+        },
+        constexprs={"A_FORMAT": a_format, "REGISTER_CLASS": register_class},
+    )
+
+    regclass = {"agpr": "a", "vgpr": "v"}[register_class]
+    assert f'amdg.cd_regclass = "{regclass}"' in compiled.asm["ttgir"]
+    mfma = "v_mfma_f32_" if a_format == "bf16" else "v_mfma_scale_f32_"
+    dsts = re.findall(rf"^\s*{mfma}\S+\s+([av])\[", compiled.asm["amdgcn"], re.MULTILINE)
+    assert dsts and set(dsts) == {regclass}
+
+
+@triton.jit
 def _buffer_load_to_local_contiguity_kernel(
     x_ptr,
     mask_boundary,

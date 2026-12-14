@@ -785,10 +785,22 @@ bool isNpotPow2AllocView(MemDescType memDescTy) {
   return isNpotPow2AllocView(memDescTy.getEncoding(), memDescTy.getShape());
 }
 
+bool isPow2ViewOfNpotAlloc(Attribute layout, ArrayRef<int64_t> shape,
+                           ArrayRef<int64_t> allocShape) {
+  return isa<SharedEncodingTrait>(layout) &&
+         !isNpotPow2AllocView(layout, shape) &&
+         isNpotPow2AllocView(layout, allocShape);
+}
+
+bool isPow2ViewOfNpotAlloc(MemDescType memDescTy) {
+  return isPow2ViewOfNpotAlloc(memDescTy.getEncoding(), memDescTy.getShape(),
+                               memDescTy.getAllocShape());
+}
+
 LogicalResult verifyNpotPow2AllocViewOperands(Operation *op) {
   for (Value operand : op->getOperands())
     if (auto type = dyn_cast<MemDescType>(operand.getType());
-        type && isNpotPow2AllocView(type))
+        type && (isNpotPow2AllocView(type) || isPow2ViewOfNpotAlloc(type)))
       return op->emitOpError("NPOT memdesc pow2 alloc view on this "
                              "consumer is not yet supported");
   return success();
@@ -837,6 +849,65 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
     return reject("NPOT memdesc allocation that does not match the encoding's "
                   "pow2 alloc shape is not yet supported");
   return success();
+}
+
+// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
+// addressing requires: memdesc_subslice aligns static origins to the extent's
+// pow2 part, and each coordinate step up to the source size moves one bit.
+static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+  return llvm::isPowerOf2_64(size) ||
+         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
+}
+
+// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
+// it must have no padding or partitions. A run is vetted only up to each
+// extent's pow2 cover, so the cover must reach the alloc extent.
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                     ArrayRef<int64_t> allocShape,
+                                     bool allowViews) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(layout) ||
+      (shape != allocShape && !allowViews))
+    return std::string("NPOT mixed-radix access to a padded, partitioned or "
+                       "partial buffer is not yet supported");
+  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
+    if (!npotExtentSpansAlloc(size, allocSize))
+      return std::string(
+          "NPOT mixed-radix access to a view with an NPOT subslice "
+          "extent is not yet supported");
+  return std::nullopt;
+}
+
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
+  return getMixedRadixBufferUnsupportedReason(
+      type.getEncoding(), type.getShape(), type.getAllocShape(), allowViews);
+}
+
+// The radix-2 path (lowerLocalLdSt, lowerLdStMatrix) XORs a view's origin in,
+// which is exact on a radix-2 buffer (it over-rejects 16x64 of 80x192). Flag
+// off this returns nothing, so lowerings and MemDescType::verify stay upstream.
+std::optional<std::string>
+getRadix2AccessUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                 ArrayRef<int64_t> allocShape) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (!triton::tools::isNpotAllowed() || shape == allocShape ||
+      !llvm::all_of(shape, llvm::isPowerOf2_64) ||
+      llvm::all_of(allocShape, llvm::isPowerOf2_64))
+    return std::nullopt;
+  FailureOr<LinearLayout> dense = getNpotDenseSharedLayout(layout, allocShape);
+  if (succeeded(dense) && !dense->isRadix2())
+    return std::string("NPOT radix-2 access to a view of a buffer with a "
+                       "mixed-radix layout is not yet supported");
+  return std::nullopt;
+}
+
+std::optional<std::string> getRadix2AccessUnsupportedReason(MemDescType type) {
+  return getRadix2AccessUnsupportedReason(type.getEncoding(), type.getShape(),
+                                          type.getAllocShape());
 }
 
 int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
@@ -3075,6 +3146,18 @@ Attribute PaddedSharedEncodingAttr::parse(AsmParser &parser, Type type) {
     if (order.size() != shape.size()) {
       parser.emitError(parser.getCurrentLocation(),
                        "Mismatch of shape and order ranks in padded layout");
+      return {};
+    }
+
+    // The identity below is only built on power-of-two extents (an NPOT tile
+    // takes the encoding of its pow2 alloc shape); reject before it asserts.
+    // Flag off keeps upstream's behaviour.
+    if (triton::tools::isNpotAllowed() &&
+        !llvm::all_of(shape, llvm::isPowerOf2_32)) {
+      parser.emitError(parser.getCurrentLocation(),
+                       "padded layout shape must be a power of two in every "
+                       "dimension; got [")
+          << ArrayRef(shape) << "]";
       return {};
     }
 

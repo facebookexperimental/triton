@@ -1,4 +1,4 @@
-// RUN: triton-opt --split-input-file %s --verify-diagnostics
+// RUN: env -u TRITON_ALLOW_NPOT triton-opt --split-input-file %s --verify-diagnostics
 
 // expected-error @+1 {{requires "ttg.num-warps" to be a positive power of two}}
 module attributes {"ttg.num-warps" = 0 : i32} {}

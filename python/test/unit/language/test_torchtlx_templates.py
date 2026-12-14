@@ -73,16 +73,17 @@ def is_gfx1250() -> bool:
     return current_target().is_gfx1250
 
 
-def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16):
+def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16, row_align=64):
     """mm/addmm operands for the gfx1250 TDM template.
 
-    TDM needs 128-byte aligned rows, so ragged K (and ragged N for row-major B)
-    are views into an allocation padded to 64 columns. The padding holds random
-    data, so a load that does not zero-fill the tail changes the result.
+    TDM needs 16-byte aligned rows, so ragged K (and ragged N for row-major B)
+    are views into an allocation padded to row_align columns: 64 (128-byte
+    rows) by default, 8 for 16-byte rows. The padding holds random data, so a
+    load that does not zero-fill the tail changes the result.
     """
 
     def padded(rows, cols):
-        return torch.randn((rows, -(-cols // 64) * 64), device=GPU_TYPE, dtype=dtype)[:, :cols]
+        return torch.randn((rows, -(-cols // row_align) * row_align), device=GPU_TYPE, dtype=dtype)[:, :cols]
 
     a = padded(m, k)
     b = padded(n, k).t() if col_major_b else padded(k, n)
@@ -1138,7 +1139,8 @@ class TestTLXTemplates(TestCase):
 
     @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
     @parametrize("col_major_b", (False, True))
-    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b) -> None:
+    @parametrize("row_align", (64, 8))
+    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b, row_align) -> None:
         # Autotune only proves the winner. Compile each config alone so a config
         # that reads past a tail cannot hide behind a faster correct one.
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
@@ -1146,7 +1148,8 @@ class TestTLXTemplates(TestCase):
         heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic
         get_configs = _tlx_registry._Gfx1250MMTDMTemplateConfigHeuristic._get_template_configs_impl
         torch.manual_seed(0)
-        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b)
+        # row_align=8: K=520 rows (1040 bytes) are 16- but not 128-byte aligned.
+        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b, row_align=row_align)
         expected = torch.mm(*args)
         idx = 0
         while True:
@@ -1202,13 +1205,34 @@ class TestTLXTemplates(TestCase):
             return torch.randn(shape, device=GPU_TYPE, dtype=torch.float16)
 
         with self._gfx1250_tdm_compile(mode="allow"):
-            with self.subTest("contiguous K=1894: rows not 128-byte aligned"):
+            with self.subTest("contiguous K=1894: rows not 16-byte aligned"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 1894), randn(1024, 1894).t()))
             with self.subTest("K=100: below NUM_BUFFERS * BLOCK_K"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm",
                                  code_for(*_gfx1250_tdm_args("mm", 1024, 1024, 100, col_major_b=True)))
             with self.subTest("fp32"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 512).float(), randn(512, 1024).float()))
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("strides,offset,accepted", (
+        ((1896, 1), 0, True),  # 3792-byte rows: 16- but not 128-byte aligned
+        ((1, 1896), 0, True),
+        ((1894, 1), 0, False),  # 3788-byte rows: not 16-byte aligned
+        ((1, 1894), 0, False),
+        ((1896, 1), 4, False),  # start 8 bytes past an aligned address
+        ((1896, 1), 8, True),
+    ))
+    def test_tlx_gfx1250_tdm_operand_alignment(self, strides, offset, accepted) -> None:
+        # The end-to-end not_offered test cannot catch a dropped alignment check: a
+        # misaligned TLX choice would just fail to compile or lose autotune.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        layout = ir.FixedLayout(torch.device(GPU_TYPE), torch.float16, [1024, 1024], strides, offset)
+        graph = mock.Mock(sizevars=SizeVarAllocator(), unaligned_buffers=set())
+        with V.set_graph_handler(graph):
+            self.assertEqual(_tlx_registry._gfx1250_tdm_operand_ok(ir.Buffer(name="a", layout=layout)), accepted)
+            graph.unaligned_buffers = {"a"}
+            self.assertFalse(_tlx_registry._gfx1250_tdm_operand_ok(ir.Buffer(name="a", layout=layout)))
 
     @unittest.skipIf(not is_gfx942(), "Need AMD MI300X (gfx942)")
     @parametrize("shape", ((440, 4096, 1093), (902, 4096, 1091), (440, 4096, 2048), (2020, 4096, 1091),
