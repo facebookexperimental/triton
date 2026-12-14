@@ -412,23 +412,33 @@ def noise_row(case, held, current, keep, key="value"):
     }
 
 
-def _recurring_returns(prior, low_level, high_level, onset_day):
+def recurring_low_stats(prior, low_level, high_level, onset_day):
+    """Count prior low->high recoveries and the longest prior low streak within STEP_RECURRING_DAYS."""
     gap = abs(math.log(low_level / high_level))
     tol = min(math.log(1 + STEP_RECURRING_MAX_TOL), STEP_RECURRING_GAP_FRACTION * gap)
     if tol <= 0:
-        return 0
+        return 0, 0
     near = lambda x, y: abs(math.log(x / y)) <= tol
-    seen_low, returns = False, 0
+    seen_low, returns, cur_run, max_run = False, 0, 0, 0
     for item in prior:
         if (onset_day - day(item["date"])).days > STEP_RECURRING_DAYS:
             continue
         is_low, is_high = near(item["value"], low_level), near(item["value"], high_level)
         if is_low and not is_high:
             seen_low = True
-        elif is_high and not is_low and seen_low:
-            returns += 1
-            seen_low = False
-    return returns
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+            if is_high and not is_low and seen_low:
+                returns += 1
+                seen_low = False
+    return returns, max_run
+
+
+def _recurring_returns(prior, low_level, high_level, onset_day):
+    return recurring_low_stats(prior, low_level, high_level, onset_day)[0]
 
 
 def detect_steps(nights):

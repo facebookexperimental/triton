@@ -9,8 +9,19 @@ import subprocess
 import tempfile
 
 from failure_issues import gh
-from tlx_ops_bench_dashboard import ARCHIVE_TAG, REPO, ensure_archive_release, sh
-from tlx_ops_bench_regressions import MARKER, episode, issue_body, issue_title
+from tlx_ops_bench_dashboard import ARCHIVE_TAG, REPO, ensure_archive_release, read_summaries, sh
+from tlx_ops_bench_regressions import (
+    MARKER,
+    STEP_RECURRING_RETURNS,
+    day,
+    episode,
+    issue_body,
+    issue_title,
+    level,
+    recurring_low_stats,
+    regime,
+    valid,
+)
 
 LEDGER_SCHEMA = 1
 DEFAULT_BUDGET = 6
@@ -122,13 +133,28 @@ def _marker_index(issues):
     return seen
 
 
-def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RETRIES, existing_issues=None):
+def _history_index(nights):
+    hist = {}
+    for night in sorted(nights or (), key=lambda n: n["date"]):
+        mode = regime(night)
+        for op, result in night.get("ops", {}).items():
+            for case in result.get("cases", []):
+                if valid(case):
+                    hist.setdefault((op, case["direction"], case["key"], mode),
+                                    []).append({"date": night["date"], "value": level(case)})
+    return hist
+
+
+def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RETRIES, existing_issues=None,
+           nights=None):
     """Add per-case steps without blocking batches by title, and admit up to `budget` steps for GPU verification."""
     steps = ledger["steps"]
     seen_markers = _marker_index(existing_issues)
+    hist = _history_index(nights) if nights else None
     for alert in alerts:
         if alert["platform"] != ledger["platform"]:
             continue
+        mode = regime({"timing": alert.get("environment", {}).get("timing")})
         for case in alert["cases"]:
             step_id = episode(alert, case)
             prefix = step_id.rsplit("|", 1)[0]
@@ -163,6 +189,16 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
             if entry["issue_number"] is None and step_id in seen_markers:
                 entry["issue_number"] = seen_markers[step_id]
                 entry["status"] = "filed"
+            if hist is not None and entry["status"] in ("pending", "observe_recurring"):
+                prior = [
+                    p for p in hist.get((alert["op"], alert["direction"], case["key"], mode), ()) if p["date"] < onset
+                ]
+                returns, max_run = recurring_low_stats(prior, case["current"], case["baseline"], day(onset))
+                entry["recurring"] = {"returns": returns, "max_prior_low_run": max_run}
+                if returns >= STEP_RECURRING_RETURNS and len(entry["low_dates"]) <= max(2, max_run):
+                    entry["status"] = "observe_recurring"
+                elif entry["status"] == "observe_recurring":
+                    entry["status"] = "pending"
 
     eligible = [
         entry for entry in steps.values()
@@ -342,6 +378,7 @@ def main():
     ing.add_argument("--ledger", required=True)
     ing.add_argument("--platform", required=True)
     ing.add_argument("--regressions", required=True)
+    ing.add_argument("--history", help="directory of nightly summary JSONs for recurring-oscillation gating")
     ing.add_argument("--out-specs", required=True)
     ing.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
     ing.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
@@ -366,8 +403,9 @@ def main():
         alerts = json.loads(Path(args.regressions).read_text(encoding="utf-8"))
         existing = gh("GET", f"repos/{args.repo}/issues?state=all&labels=perf-regression&per_page=100",
                       paginate=True) if args.from_release else None
+        nights = read_summaries(args.history).get(args.platform, []) if args.history else None
         ledger, specs = ingest(ledger, alerts, budget=args.budget, max_retries=args.max_retries,
-                               existing_issues=existing)
+                               existing_issues=existing, nights=nights)
         save_ledger(args.ledger, ledger)
         if args.to_release:
             upload_release_ledger(args.platform, args.ledger)

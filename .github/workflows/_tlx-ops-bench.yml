@@ -233,7 +233,7 @@ jobs:
               --platform "${PLATFORM}" --date "${DATE}" --out regressions.json
             python3 .github/scripts/tlx_ops_bench_ledger.py ingest \
               --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --regressions regressions.json \
-              --out-specs verify-specs.json --from-release --to-release
+              --history history --out-specs verify-specs.json --from-release --to-release
             python3 .github/scripts/tlx_ops_bench_ledger.py reconcile-file \
               --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --run-url "${RUN_URL}" \
               --out-filed filed.json --from-release --to-release

@@ -210,3 +210,56 @@ def test_round_robin_prevents_op_starvation_and_groups_same_range_reproduced_ste
     })
     assert ledger_mod.reconcile_and_file(ledger, "o/r", "https://example/nightly/11", api=api) == []
     assert ledger["steps"][next_id]["issue_number"] == ledger["steps"][fa_specs[0]["step_id"]]["issue_number"]
+
+
+def test_recurring_oscillation_skips_gpu_and_escalation_until_exceeding_prior_streak():
+
+    def history_night(date, osc_val, steady_val):
+        return {
+            "schema": 2,
+            "platform": "h100",
+            "date": date,
+            "sha": "a" * 40,
+            "timing": {"latency_mode": "gpu_events", "replicates": 1},
+            "ops": {
+                "addmm": {
+                    "cases": [
+                        {
+                            "key": "osc", "direction": "fwd", "status": "noisy", "tlx_tflops": osc_val, "tlx_p50":
+                            osc_val
+                        },
+                        {
+                            "key": "steady", "direction": "fwd", "status": "noisy", "tlx_tflops": steady_val, "tlx_p50":
+                            steady_val
+                        },
+                    ]
+                }
+            },
+        }
+
+    # `osc` bounced 0.225 -> 0.205 (max streak 2) -> 0.225 -> 0.205 -> 0.225; `steady` never dropped before.
+    osc_vals = [0.225, 0.205, 0.205, 0.225, 0.205, 0.225, 0.225]
+    nights = [history_night(f"202612{d:02d}", v, 5.4) for d, v in enumerate(osc_vals, start=6)]
+
+    c_osc = _case("osc", onset="20261213", baseline=0.225, current=0.205)
+    c_steady = _case("steady", onset="20261213", baseline=5.4, current=5.1)
+    ledger = ledger_mod.empty_ledger("h100")
+
+    # Day 1 & Day 2: `osc` stays observe_recurring (0 GPU dispatches, 0 escalations); `steady` dispatches immediately.
+    ledger, disp1 = ledger_mod.ingest(ledger, [_alert("20261214", "b" * 40, [c_osc, c_steady], op="addmm")], budget=6,
+                                      nights=nights)
+    assert [s["key"] for s in disp1] == ["steady"]
+    osc_id = next(k for k in ledger["steps"] if "|osc|" in k)
+    assert ledger["steps"][osc_id]["status"] == "observe_recurring"
+
+    ledger, disp2 = ledger_mod.ingest(ledger, [_alert("20261215", "b" * 40, [c_osc], op="addmm")], budget=6,
+                                      nights=nights)
+    assert disp2 == [] and ledger["steps"][osc_id]["status"] == "observe_recurring"
+    assert ledger_mod.reconcile_and_file(ledger, "o/r", "https://example/run", api=lambda *a, **k: [],
+                                         escalation_nights=2) == []
+
+    # Day 3 exceeds prior max_low_run (2) -> escape hatch promotes `osc` to queued for verification.
+    ledger, disp3 = ledger_mod.ingest(ledger, [_alert("20261216", "b" * 40, [c_osc], op="addmm")], budget=6,
+                                      nights=nights)
+    assert [s["key"] for s in disp3] == ["osc"]
+    assert ledger["steps"][osc_id]["status"] == "queued"
