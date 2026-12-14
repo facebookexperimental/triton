@@ -1890,6 +1890,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
             (2048, 3584, 25600),
         }
         mfma_preshuffled_256x192 = ((m, n, k) in {
+            (1024, 36864, 1024),
             (1024, 6144, 22656),
             (1024, 6144, 67584),
             (1024, 6144, 159744),
@@ -1901,14 +1902,14 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
             (2048, 15360, 3584),
             (2048, 3072, 18048),
             (2048, 3584, 25600),
+            (2048, 36864, 1024),
         } and sf_layout == "mfma_preshuffled")
-        native_128x192 = ((m, n, k) == (1024, 36864, 1024) and sf_layout == "mfma_preshuffled") or ((m, n, k) in {
+        native_128x192 = ((m, n, k) in {
             (2048, 23040, 1792),
             (2048, 22464, 1024),
             (2048, 14976, 1024),
         } and sf_layout in {"cublas_blocked", "mfma_preshuffled"}) or (
-            (m, n, k) == (2048, 36864, 1024) and sf_layout == "mfma_preshuffled") or (
-                (m, n, k) == (2048, 3072, 12416) and sf_layout in {"cublas_blocked", "mfma_preshuffled"})
+            (m, n, k) == (2048, 3072, 12416) and sf_layout in {"cublas_blocked", "mfma_preshuffled"})
         if native_128x192:
             scales_shuffled = sf_layout == "mfma_preshuffled"
             return _gemm_native_cadence_128x192[(m // 128 * (n // 192), )](
@@ -2005,7 +2006,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 (2048, 6144, 67584),
                 (2048, 6144, 159744),
                 (2048, 15360, 3584),
-            }:
+            } or (mfma_preshuffled_256x192 and n == 36864):
                 sa = a_scale.view(torch.uint8)
                 sb = b_scale.view(torch.uint8)
                 a_shuffled = mfma_preshuffled_256x192
@@ -2027,15 +2028,17 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     GROUP_M=(8 if (m, n, k) in {
                         (1024, 24576, 6144),
                         (2048, 6144, 159744),
-                    } else (2 if (m, n, k) == (1024, 36864, 1024) else 4)),
+                    } else {
+                        (1024, 36864, 1024): 2,
+                        (2048, 36864, 1024): 3,
+                    }.get((m, n, k), 4)),
                     A_SHUFFLED=a_shuffled,
                     B_SHUFFLED=b_shuffled,
                     num_warps=4,
                     num_stages=1,
                     matrix_instr_nonkdim=32,
                     enable_sched_group_barrier_scheduler=not ((mfma_preshuffled_256x192 and
-                                                               (m, n, k) == (2048, 6144, 67584)) or
-                                                              (m, n, k) == (1024, 36864, 1024)),
+                                                               (m, n, k) == (2048, 6144, 67584)) or n == 36864),
                     sched_group_barrier_mfma_per_dwordx4=4,
                     disable_unclustered_high_rp_reschedule=True,
                     reverse_local_assignment=False,
@@ -2043,10 +2046,11 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     mfma_vgpr_form=False,
                     schedule_hint="mfma-schedule" if (m, n, k) == (2048, 6144, 39936) else "",
                     ROTATE=4 if (m, n, k) == (2048, 6144, 22656) else 0,
+                    STREAMING_STORE=mfma_preshuffled_256x192 and n == 36864,
                     llvm_fn_attrs=((
                         ("amdgpu-sched-strategy", "max-ilp"),
                         ("amdgpu-post-sched-strategy", "nop"),
-                    ) if (m, n, k) == (1024, 36864, 1024) else ()),
+                    ) if n == 36864 else ()),
                 )
             split_k = (1 if k in {1024, 6144} or (m, k) == (2048, 39936) else (4 if (m, k) == (1024, 12416) else
                                                                                (1 if (m, k) == (2048, 22656) else 2)))
@@ -3243,7 +3247,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                                  BM: tl.constexpr, BN: tl.constexpr, WARPS_M: tl.constexpr, SPLIT_K: tl.constexpr,
                                  GROUP_M: tl.constexpr = 4, A_SHUFFLED: tl.constexpr = False,
                                  B_SHUFFLED: tl.constexpr = False, ROTATE: tl.constexpr = 0,
-                                 ROT_STRIDE: tl.constexpr = 0):
+                                 ROT_STRIDE: tl.constexpr = 0, STREAMING_STORE: tl.constexpr = False):
     tl.static_assert(BM == 256 and BN == 192 and WARPS_M == 2 and SPLIT_K == 1)
     tl.static_assert(K % 128 == 0 and M % 128 == 0 and N % 192 == 0)
     gm: tl.constexpr = triton.cdiv(M, 256)
@@ -3322,7 +3326,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                 value = acc[mi * 3 + ni].to(tlx.dtype_of(C))
                 offsets = tlx.require_layout(rows * N + cols, mma, late_address_compute=True)
                 mask = tlx.require_layout((rows < M) & (cols < N), mma)
-                tlx.buffer_store(value, C, offsets, mask=mask)
+                tlx.buffer_store(value, C, offsets, mask=mask, cache=".cs" if STREAMING_STORE else "")
     else:
         for ni in tl.static_range(3):
             for mi in tl.static_range(4):
@@ -3331,7 +3335,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                 value = acc[mi * 3 + ni].to(tlx.dtype_of(C))
                 offsets = tlx.require_layout(rows * N + cols, mma, late_address_compute=True)
                 mask = tlx.require_layout((rows < M) & (cols < N), mma)
-                tlx.buffer_store(value, C, offsets, mask=mask)
+                tlx.buffer_store(value, C, offsets, mask=mask, cache=".cs" if STREAMING_STORE else "")
 
 
 # -----------------------------------------------------------------------------
