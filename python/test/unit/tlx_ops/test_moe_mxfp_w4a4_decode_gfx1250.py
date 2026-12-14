@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from triton._internal_testing import is_hip_cdna5
+from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4 import prepare_moe_mxfp4_w4a4_weights
 from triton.tlx.ops.kernels.moe_mxfp.gfx1250_w4a4_decode import moe_mxfp4_w4a4_decode
 
 requires_gfx1250 = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
@@ -109,6 +110,20 @@ def _assert_close(got, ref):
 def test_moe_mxfp4_w4a4_decode_matches_reference(layers, shape, T, start, use_norm):
     got, ref = _run(layers, shape, T, start, use_norm, seed=T + start)
     _assert_close(got, ref)
+
+
+@requires_gfx1250
+@pytest.mark.parametrize("shape, T, start, use_norm", [(_SMALL, 8, 24, True), (_MUSE, 1, 64, True),
+                                                       (_MUSE, 2, 0, False)])
+def test_moe_mxfp4_w4a4_decode_prepared_weights(layers, shape, T, start, use_norm):
+    """The prepared (permuted and preshuffled) weights give the natural-layout result bit for bit."""
+    w13, s13, w2, s2, norm = layers(shape)
+    x, wts, ids = _routing(T, shape, seed=T + start)
+    kw = dict(expert_start=start, post_norm_weight=norm if use_norm else None, post_norm_eps=1e-8, post_norm_gain=1.0)
+    want = moe_mxfp4_w4a4_decode(x, wts, ids, w13, s13, w2, s2, **kw)
+    got = moe_mxfp4_w4a4_decode(x, wts, ids, *prepare_moe_mxfp4_w4a4_weights(w13, s13, w2, s2), weights_prepared=True,
+                                **kw)
+    assert torch.equal(got, want)
 
 
 @requires_gfx1250

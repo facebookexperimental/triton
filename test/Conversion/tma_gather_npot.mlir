@@ -12,8 +12,8 @@
 module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // 128 columns: two 64-column boxes.
   // CHECK-LABEL: llvm.func @gather_8x128
-  // CHECK-COUNT-2: tile::gather4
-  // CHECK-NOT: tile::gather4
+  // CHECK-COUNT-2: mode = tile_gather4
+  // CHECK-NOT: mode = tile_gather4
   tt.func @gather_8x128(%desc: !tt.tensordesc<1x128xf16, #sw128>, %x: tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y: i32, %alloc: !ttg.memdesc<8x128xf16, #sw128, #smem, mutable>, %barrier: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1) {
     ttng.async_tma_gather %desc[%x, %y] %alloc, %barrier, %pred : !tt.tensordesc<1x128xf16, #sw128>, tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared0, #smem, mutable>, !ttg.memdesc<8x128xf16, #sw128, #smem, mutable>, i1
     tt.return
@@ -24,20 +24,20 @@ module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num
   // CHECK-DAG: %[[C1:.*]] = llvm.mlir.constant(32 : i32) : i32
   // CHECK-DAG: %[[C2:.*]] = llvm.mlir.constant(64 : i32) : i32
   // CHECK: %[[Y:.*]] = llvm.add %arg2
-  // CHECK: tile::gather4
+  // CHECK: mode = tile_gather4
   // CHECK: %[[Y1:.*]] = llvm.add %[[Y]], %[[C1]] : i32
-  // CHECK-NEXT: tile::gather4{{.*}}, %[[Y1]],
+  // CHECK: box[%[[Y1]], {{.*}} mode = tile_gather4
   // CHECK: %[[Y2:.*]] = llvm.add %[[Y]], %[[C2]] : i32
-  // CHECK-NEXT: tile::gather4{{.*}}, %[[Y2]],
-  // CHECK-NOT: tile::gather4
+  // CHECK: box[%[[Y2]], {{.*}} mode = tile_gather4
+  // CHECK-NOT: mode = tile_gather4
   tt.func @gather_8x96(%desc: !tt.tensordesc<1x96xf16, #sw64>, %x: tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y: i32, %alloc: !ttg.memdesc<8x96xf16, #sw64, #smem, mutable, 8x128>, %barrier: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1) {
     ttng.async_tma_gather %desc[%x, %y] %alloc, %barrier, %pred : !tt.tensordesc<1x96xf16, #sw64>, tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared0, #smem, mutable>, !ttg.memdesc<8x96xf16, #sw64, #smem, mutable, 8x128>, i1
     tt.return
   }
 
   // CHECK-LABEL: llvm.func @scatter_8x96
-  // CHECK-COUNT-3: tile::scatter4
-  // CHECK-NOT: tile::scatter4
+  // CHECK-COUNT-3: mode = tile_scatter4
+  // CHECK-NOT: mode = tile_scatter4
   tt.func @scatter_8x96(%desc: !tt.tensordesc<1x96xf16, #sw64>, %x: tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y: i32, %alloc: !ttg.memdesc<8x96xf16, #sw64, #smem, mutable, 8x128>) {
     ttng.async_tma_scatter %desc[%x, %y] %alloc : !tt.tensordesc<1x96xf16, #sw64>, tensor<8xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<8x96xf16, #sw64, #smem, mutable, 8x128>
     tt.return

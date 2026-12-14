@@ -26,7 +26,6 @@ import logging
 import math as _math
 import os
 import re
-import statistics
 import time
 from typing import Any, Generator
 
@@ -34,12 +33,12 @@ import sympy
 import torch
 from torch._inductor import config
 from torch._inductor.codegen.common import IndentedBuffer
-from torch._inductor.codegen.multi_kernel import MultiKernel, MultiKernelCall
 from torch._inductor.codegen.triton import (
     BlockPtrOptions,
     DeferredLine,
     TensorDescriptorOptions,
     TritonScheduling,
+    texpr,
 )
 from torch._inductor.ir import MultiTemplateBuffer
 from torch._inductor.kernel_inputs import KernelInputs, MMKernelInputs
@@ -78,6 +77,8 @@ from .mm_templates import (
     hopper_gemm_ws_template,
     gfx942_addmm_template,
     gfx942_mm_template,
+    gfx1250_addmm_tdm_template,
+    gfx1250_mm_tdm_template,
     gfx950_addmm_interwave_template,
     gfx950_addmm_persistent_warppipe_template,
     gfx950_addmm_warppipe_template,
@@ -248,7 +249,7 @@ def _is_gfx950() -> bool:
     if not torch.version.hip:
         return False
     try:
-        return "gfx950" in torch.cuda.get_device_properties(0).gcnArchName
+        return current_target().is_gfx950
     except (AssertionError, AttributeError, RuntimeError):
         return False
 
@@ -426,14 +427,16 @@ def _is_config_valid(
     tma_epilogue_store: bool = False,
     smem_margin: int = 0,
     elem_bytes: int = resources.OPERAND_ELEM_BYTES,
+    out_elem_bytes: int = resources.OPERAND_ELEM_BYTES,
 ) -> bool:
     """Check if a config is valid based on hardware constraints.
 
-    The epilogue staging buffer is charged only for the TMA store path; see
-    ``resources.estimate_smem``.
+    The epilogue staging buffer is charged only for the TMA store path, at
+    ``out_elem_bytes`` per element; see ``resources.estimate_smem``.
     """
     return validate_config(
-        dataclasses.replace(BlackwellWSGemmConfig.from_dict(config), elem_bytes=elem_bytes),
+        dataclasses.replace(BlackwellWSGemmConfig.from_dict(config), elem_bytes=elem_bytes,
+                            out_elem_bytes=out_elem_bytes),
         charge_epilogue=tma_epilogue_store,
         split_k=config.get("SPLIT_K", 1),
         smem_margin=smem_margin,
@@ -943,7 +946,8 @@ def _host_tma_operands(kernel_inputs) -> dict[str, bool]:
     if V.graph.cpp_wrapper and config.triton.autotune_at_compile_time is False:
         return {"HOST_SIDE_TMA": False, "HOST_TMA_A": False, "HOST_TMA_B": False}
     dim_types = (int, sympy.Integer, sympy.Symbol)
-    a_host, b_host = (all(isinstance(dim, dim_types) for dim in (*mat.get_size(), *mat.get_stride()))
+    a_host, b_host = (all(isinstance(dim, dim_types)
+                          for dim in (*mat.get_size(), *mat.get_stride()))
                       for mat in kernel_inputs.mat1mat2())
     return {"HOST_SIDE_TMA": a_host or b_host, "HOST_TMA_A": a_host, "HOST_TMA_B": b_host}
 
@@ -1191,6 +1195,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
         num_ctas: int,
         epilogue_subtile: int,
         elem_bytes: int = resources.OPERAND_ELEM_BYTES,
+        out_elem_bytes: int = resources.OPERAND_ELEM_BYTES,
     ) -> bool:
         """Validate the final tile's structural rules and SMEM with a safety margin."""
         return validate_config(
@@ -1206,6 +1211,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                     epilogue_subtile,
                 ),
                 elem_bytes=elem_bytes,
+                out_elem_bytes=out_elem_bytes,
             ),
             charge_epilogue=True,
             smem_margin=cls._SMEM_SAFETY_MARGIN,
@@ -1278,6 +1284,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
         # The config pool and the heuristic are sized for 2-byte operands.
         elem_bytes = kernel_inputs.dtype(kernel_inputs._mat1_idx).itemsize
         wide_operands = elem_bytes != resources.OPERAND_ELEM_BYTES
+        out_elem_bytes = kernel_inputs.out_dtype().itemsize
 
         # Try heuristic config selection first (matches tlx_matmul_ws behavior).
         # Always validate without TMA epilogue store, matching upstream TLX.
@@ -1340,6 +1347,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 NUM_CTAS,
                 heuristic_config["EPILOGUE_SUBTILE"],
                 elem_bytes,
+                out_elem_bytes,
             )
             heuristic_yielded = False
             if skip_heuristic:
@@ -1362,7 +1370,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                     yield template_kwargs
                     heuristic_yielded = True
                 else:
-                    for tma_kwargs in self._yield_tma_variants(template_kwargs, elem_bytes):
+                    for tma_kwargs in self._yield_tma_variants(template_kwargs, elem_bytes, out_elem_bytes):
                         yield tma_kwargs
                         heuristic_yielded = True
 
@@ -1429,6 +1437,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                     NUM_CTAS,
                     EPILOGUE_SUBTILE,
                     elem_bytes,
+                    out_elem_bytes,
             ):
                 continue
 
@@ -1440,12 +1449,13 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 }
 
             # Yield TMA epilogue store variant(s)
-            yield from self._yield_tma_variants(template_kwargs, elem_bytes)
+            yield from self._yield_tma_variants(template_kwargs, elem_bytes, out_elem_bytes)
 
     @staticmethod
     def _yield_tma_variants(
         template_kwargs: dict[str, Any],
         elem_bytes: int = resources.OPERAND_ELEM_BYTES,
+        out_elem_bytes: int = resources.OPERAND_ELEM_BYTES,
     ) -> Generator[dict[str, Any], None, None]:
         """Yield TMA_EPILOGUE_STORE=1 (preferred) or TMA=0 fallback.
 
@@ -1476,13 +1486,14 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
             # but can fail after fusion adds SMEM in the final codegen.
             _TMA_SMEM_MARGIN = 8192
             if _is_config_valid(config_dict, tma_epilogue_store=True, smem_margin=_TMA_SMEM_MARGIN,
-                                elem_bytes=elem_bytes):
+                                elem_bytes=elem_bytes, out_elem_bytes=out_elem_bytes):
                 yield {**template_kwargs, "TMA_EPILOGUE_STORE": 1}
             else:
                 yield {**template_kwargs, "TMA_EPILOGUE_STORE": 0}
         else:
             # 2-CTA requires TMA (tl.store incompatible with MultiCTAReduction)
-            if _is_config_valid(config_dict, tma_epilogue_store=True, elem_bytes=elem_bytes):
+            if _is_config_valid(config_dict, tma_epilogue_store=True, elem_bytes=elem_bytes,
+                                out_elem_bytes=out_elem_bytes):
                 yield {**template_kwargs, "TMA_EPILOGUE_STORE": 1}
 
 
@@ -1679,6 +1690,125 @@ class Gfx942MMTemplateConfigHeuristic(_Gfx942MMTemplateConfigHeuristic):
 )
 class Gfx942AddMMTemplateConfigHeuristic(AddMMConfigMixin, _Gfx942MMTemplateConfigHeuristic):
     """MI300X TorchTLX AddMM using the gfx942 tlx.ops shape heuristic."""
+
+
+#: gfx1250 TDM tiles, tuned on one MI450X DPX partition against stock Triton at
+#: af_oba GEMM shapes: (BLOCK_M, BLOCK_N, BLOCK_K, num_warps). Each tile is also
+#: offered with and without WMMA queuing and with both column-major-B LDS paddings.
+_GFX1250_TDM_TILES = ((128, 256, 64, 8), (256, 128, 64, 8), (256, 256, 64, 8), (128, 128, 128, 4))
+_GFX1250_TDM_GROUP_M = 4
+_GFX1250_TDM_NUM_BUFFERS = 2
+_GFX1250_LDS_BYTES = 327680
+
+
+def _gfx1250_tdm_device(device) -> bool:
+    # Not torch's _gfx1250_device_prereqs: it requires ROCm >= 7.14 from
+    # torch.version, but MI450X TheRock builds report the ROCm 7.0 headers torch
+    # was compiled against even though the runtime supports TDM.
+    from torch._inductor.utils import is_gfx1250_arch
+    from torch.utils._triton import has_triton_amd_tdm_device
+
+    if device is None or device.type != "cuda":
+        return False
+    # The device-property probe can fail transiently during initialization;
+    # skip the template rather than failing the lowering.
+    try:
+        arch = torch.cuda.get_device_properties(device).gcnArchName
+    except (AssertionError, AttributeError, RuntimeError):
+        return False
+    return is_gfx1250_arch(arch) and has_triton_amd_tdm_device(arch)
+
+
+def _is_static(value) -> bool:
+    return isinstance(value, (int, sympy.Integer))
+
+
+class _Gfx1250MMTDMTemplateConfigHeuristic(ROCmMMTemplateConfigHeuristic):
+    """MI450X TDM GEMM: row-major A, row- or column-major B, fp16/bf16."""
+
+    def should_run(self, inputs: KernelInputs) -> bool:
+        if config.triton.tlx_mode in ("allow", "force"):
+            return current_target().is_gfx1250
+        return super().should_run(inputs)
+
+    def _get_template_configs_impl(self, kernel_inputs, op_name):
+        from torch._inductor.utils import (
+            _tdm_operands_compatible,
+            TDMGuardMode,
+            tdm_descriptor_row_major,
+        )
+        from torch.utils._ordered_set import OrderedSet
+
+        if not isinstance(kernel_inputs, MMKernelInputs) or not current_target().is_gfx1250:
+            return
+        mat1, mat2 = kernel_inputs.mat1mat2()
+        dtype = mat1.get_dtype()
+        if dtype not in (torch.float16, torch.bfloat16) or mat2.get_dtype() != dtype:
+            return
+        if not _gfx1250_tdm_device(mat1.get_device()):
+            return
+        # Like the gfx950 interwave heuristic, M may stay dynamic and is never
+        # pinned: the kernel builds its descriptors from the runtime M. Strides
+        # and offsets must be static so the hint-based alignment checks in
+        # _tdm_operands_compatible are proofs and need no EXACT guard.
+        if not all(_is_static(v) for mat in (mat1, mat2) for v in (*mat.get_stride(), mat.get_layout().offset)):
+            return
+        # BOUNDS only guards that a dynamic M fits int32; it does not pin M.
+        if not _tdm_operands_compatible([mat1, mat2], OrderedSet([dtype]), TDMGuardMode.BOUNDS):
+            return
+        b_row = tdm_descriptor_row_major(mat2)
+        if tdm_descriptor_row_major(mat1) is not True or b_row is None:
+            return
+        m, n, k = kernel_inputs.mnk_symbolic()
+        if not all(_is_static(v) for v in (n, k)):
+            return
+        k = int(k)
+        itemsize = dtype.itemsize
+        nb = _GFX1250_TDM_NUM_BUFFERS
+        configs = []
+        for bm, bn, bk, num_warps in _GFX1250_TDM_TILES:
+            if k < nb * bk or (bm + bn) * bk * itemsize * nb > _GFX1250_LDS_BYTES:
+                continue
+            # B_PAD (column-major B only): 1 = [128:+8], 2 = [BLOCK_K:+8] LDS
+            # padding. They are the same layout when BLOCK_K == 128.
+            b_pads = (0, ) if b_row else (1, ) if bk == 128 else (1, 2)
+            for wmma_queuing in (False, True):
+                for b_pad in b_pads:
+                    configs.append(
+                        self.triton_config(
+                            1,
+                            num_warps,
+                            BLOCK_M=bm,
+                            BLOCK_N=bn,
+                            BLOCK_K=bk,
+                            GROUP_M=_GFX1250_TDM_GROUP_M,
+                            B_ROW_MAJOR=b_row,
+                            NUM_BUFFERS=nb,
+                            B_PAD=b_pad,
+                            **({"enable_wmma_queuing": True} if wmma_queuing else {}),
+                        ))
+        for c in configs:
+            yield self._convert_config_to_template_kwargs(c, m, n, k, kernel_inputs.out_dtype())
+
+
+@register_template_heuristic(
+    gfx1250_mm_tdm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+    op_name="mm",
+)
+class Gfx1250MMTDMTemplateConfigHeuristic(_Gfx1250MMTDMTemplateConfigHeuristic):
+    """MI450X TorchTLX MM over TDM descriptor loads."""
+
+
+@register_template_heuristic(
+    gfx1250_addmm_tdm_template.uid,
+    "cuda",
+    register=IS_ROCM,
+    op_name="addmm",
+)
+class Gfx1250AddMMTDMTemplateConfigHeuristic(AddMMConfigMixin, _Gfx1250MMTDMTemplateConfigHeuristic):
+    """MI450X TorchTLX AddMM over TDM descriptor loads."""
 
 
 _GFX950_REGISTER_BLOCK_M = 256
@@ -3315,6 +3445,7 @@ _TLX_AMD_BACKEND_OPTIONS = (
     "sink_insts_to_avoid_spills",
     "regclass_priority_trumps_globalness",
     "disable_unclustered_high_rp_reschedule",
+    "enable_wmma_queuing",
 )
 
 
@@ -3903,12 +4034,26 @@ def _tlx_output_ptr(self):  # type: ignore[no-untyped-def]
     (set by codegen_template_body via _final_output_name) so TMA descriptors
     write directly to the fused output.
     """
-    name = getattr(self, "_final_output_name", self.output_node.get_name())
-    return self.args.output(name)
+    return self.args.output(_tlx_final_output_node(self).get_name())
+
+
+def _tlx_final_output_node(self):  # type: ignore[no-untyped-def]
+    name = getattr(self, "_final_output_name", None)
+    return V.graph.get_buffer(name) if name is not None else self.output_node
 
 
 _tlx_output_ptr.__name__ = "output_ptr"
 TritonTemplateKernel.output_ptr = _tlx_output_ptr  # type: ignore[method-assign]
+
+
+def _tlx_output_stride(self, index):  # type: ignore[no-untyped-def]
+    """Stride of the buffer output_ptr() points at (e.g. a wider cat slot)."""
+    stride = _tlx_final_output_node(self).get_stride()[index]
+    return texpr(self.rename_indexing(stride))
+
+
+_tlx_output_stride.__name__ = "output_stride"
+TritonTemplateKernel.output_stride = _tlx_output_stride  # type: ignore[attr-defined]
 
 
 def _tlx_get_compute_epilogue_subgraph_name(self, i):  # type: ignore[no-untyped-def]
@@ -4167,6 +4312,80 @@ def _device_tma_for_epilogue_operands(kernel, epilogue_nodes) -> None:  # type: 
     log.debug("tlx hopper template: device-side TMA for %s, read by the fused epilogue", sorted(overrides))
 
 
+_BLACKWELL_WS_META_KEYS = frozenset({
+    "NUM_SMEM_BUFFERS", "NUM_TMEM_BUFFERS", "NUM_MMA_GROUPS", "EPILOGUE_SUBTILE", "BLOCK_M_SPLIT", "slice_size",
+    "TMA_EPILOGUE_STORE", "NUM_CTAS"
+})
+# Headroom for fused-epilogue scratch on top of the operand ring, barriers and
+# the output staging buffers.
+_BLACKWELL_WS_FUSED_SMEM_MARGIN = 4096
+
+
+def _blackwell_ws_tma_smem(meta: dict[str, Any], elem_bytes: int, out_elem_bytes: int) -> int:
+    """SMEM of a Blackwell WS config whose TMA epilogue stages ``out_elem_bytes`` outputs."""
+    tile = BlackwellWSGemmConfig(
+        block_m=meta["BLOCK_M"],
+        block_n=meta["BLOCK_N"],
+        block_k=meta["BLOCK_K"],
+        num_smem_buffers=meta["NUM_SMEM_BUFFERS"],
+        num_tmem_buffers=meta["NUM_TMEM_BUFFERS"],
+        num_mma_groups=meta["NUM_MMA_GROUPS"],
+        num_ctas=meta["NUM_CTAS"],
+        epilogue_subtile=meta["EPILOGUE_SUBTILE"],
+        elem_bytes=elem_bytes,
+        out_elem_bytes=out_elem_bytes,
+    )
+    return resources.BlackwellWSGemmModel.estimate_smem(tile, charge_epilogue=True)
+
+
+def _maybe_fit_blackwell_ws_fused_epilogue(  # type: ignore[no-untyped-def]
+        kernel, template_node, epilogue_nodes) -> None:
+    """Keep a Blackwell WS TMA-epilogue config within SMEM after fusion widens its output.
+
+    Configs are validated for the template's own output dtype; a wider fused output (e.g. ``.float()``)
+    can overflow SMEM, which is fatal when the choice was not benchmarked.
+    """
+    meta = kernel.meta
+    if not epilogue_nodes or not _BLACKWELL_WS_META_KEYS <= meta.keys() or not current_target().is_blackwell:
+        return
+    if not meta["TMA_EPILOGUE_STORE"] or meta.get("SPLIT_K", 1) != 1:
+        return
+    out_name = getattr(kernel, "_final_output_name", None)
+    if out_name is None:
+        return
+    out_bytes = V.graph.get_dtype(out_name).itemsize
+    if out_bytes <= template_node.node.get_dtype().itemsize:
+        return
+    # A (after any addmm bias prefix input) sets the operand ring's element size.
+    elem_bytes = kernel.input_nodes[getattr(kernel, "prefix_args", 0)].get_dtype().itemsize
+    fitted = dict(meta)
+    limit = BLACKWELL_LIMITS.on_chip_bytes - _BLACKWELL_WS_FUSED_SMEM_MARGIN
+    while _blackwell_ws_tma_smem(fitted, elem_bytes, out_bytes) > limit:
+        # A 32-wide fp32 slice is the narrowest 128-byte TMA box.
+        if fitted["slice_size"] >= 64:
+            fitted["EPILOGUE_SUBTILE"] *= 2
+            fitted["slice_size"] //= 2
+        elif fitted["NUM_SMEM_BUFFERS"] > 2:
+            fitted["NUM_SMEM_BUFFERS"] -= 1
+        else:
+            break
+    changed = [key for key in ("EPILOGUE_SUBTILE", "slice_size", "NUM_SMEM_BUFFERS") if fitted[key] != meta[key]]
+    if not changed:
+        return
+    # These reach the kernel only through their constexpr defines; meta is
+    # shared with the unfused renders of this choice, so copy it.
+    if _blackwell_ws_tma_smem(fitted, elem_bytes, out_bytes) > BLACKWELL_LIMITS.on_chip_bytes:
+        log.warning("tlx_blackwell_gemm_ws: fused %d-byte epilogue output does not fit in SMEM", out_bytes)
+    for key in changed:
+        kernel.defines, count = re.subn(rf"^{key} : tl\.constexpr = \d+$", f"{key} : tl.constexpr = {fitted[key]}",
+                                        kernel.defines, flags=re.M)
+        if count != 1:
+            raise AssertionError(f"expected one {key} define in the TLX blackwell_gemm_ws kernel, found {count}")
+    kernel.meta = fitted
+    log.debug("tlx_blackwell_gemm_ws: %s for a %d-byte fused epilogue output",
+              ", ".join(f"{key} {meta[key]} -> {fitted[key]}" for key in changed), out_bytes)
+
+
 def _tlx_codegen_template_body(  # type: ignore[no-untyped-def]
     self,
     scheduling,
@@ -4185,6 +4404,7 @@ def _tlx_codegen_template_body(  # type: ignore[no-untyped-def]
         last_names = epilogue_nodes[-1].get_buffer_names()
         if len(last_names) == 1:
             self._final_output_name = next(iter(last_names))
+            _maybe_fit_blackwell_ws_fused_epilogue(self, template_node, epilogue_nodes)
 
     # Wrap the original render to also handle COMPUTE_EPILOGUE subgraphs.
     orig_render = render
@@ -4261,10 +4481,12 @@ def _tlx_render(self, template, kwargs, record_input_dependent_tracked_event=Fal
     # permit moving a load.
     if not any(fn.__name__ == "prefetch_epilogue" for fn in self.extra_template_env_fns):
         self._register_extra_template_env_fns(self.prefetch_epilogue)
-    # Register compute_epilogue and output_ptr as extra template env functions
-    # so they're available in the jinja template.
+    # Register compute_epilogue, output_ptr and output_stride as extra template
+    # env functions so they're available in the jinja template.
     if getattr(self, "async_tma_store", False):
-        self._register_extra_template_env_fns(self.compute_epilogue, self.output_ptr)
+        self._register_extra_template_env_fns(
+            self.compute_epilogue, self.output_ptr, self.output_stride
+        )
     elif getattr(self, "_tlx_split_k", 1) > 1 or self.meta.get("MANUAL_OUTPUT", False):
         # split-K writes partials to split_k_ws and never store_output()s, so the
         # output arg would be pruned from the kernel signature -- but the autotuning
@@ -4515,34 +4737,6 @@ def _warm_interleaved_ms(fns):
     return [sorted(s.elapsed_time(e) / _STEADY_BATCH for s, e in per_fn)[_STEADY_ROUNDS // 2] for per_fn in events]
 
 
-# The 8 XCD L2s of MI300X total 32 MB; the 256 MB Infinity Cache stays warm.
-_L2_FLUSH_BYTES = 64 * 1024 * 1024
-
-
-def _producer_warm_ms(fns):
-    """Median per-call time of each fn with L2 cleared before every call, fns interleaved.
-
-    Models a reduction reading data the previous kernel just wrote: evicted from
-    L2 by that kernel, still resident in the Infinity Cache.
-    """
-    flush = torch.empty(_L2_FLUSH_BYTES // 4, dtype=torch.int, device="cuda")
-    for fn in fns:
-        for _ in range(3):
-            fn()
-    torch.cuda.synchronize()
-    events = [[] for _ in fns]
-    for _ in range(_STEADY_BATCH * _STEADY_ROUNDS):
-        for fn, per_fn in zip(fns, events):
-            flush.zero_()
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-            start.record()
-            fn()
-            end.record()
-            per_fn.append((start, end))
-    torch.cuda.synchronize()
-    return [statistics.median(s.elapsed_time(e) for s, e in per_fn) for per_fn in events]
-
-
 def _steady_state_ms(choices, multi_node, hint_override):
     """Median warm per-call ms per choice; None for a choice that fails to run."""
     from torch._dynamo.utils import counters
@@ -4600,6 +4794,11 @@ def _unfused_min_choice(self, hint_override=None):
     if not externs:
         return choice, ms
     extern = min(externs, key=timings.__getitem__)
+    # Autotune favors TLX, so a near-tie there never clears the steady bar: skip the re-time.
+    if _valid_ms(ms) and _valid_ms(timings[extern]) and timings[extern] < ms * _GFX942_STEADY_MIN_SPEEDUP:
+        log.info("gfx942 unfused GEMM %s: autotune near-tie tlx=%.4f extern=%.4f ms -> extern", self.get_name(), ms,
+                 timings[extern])
+        return extern, timings[extern]
     start = time.perf_counter()
     try:
         steady = _steady_state_ms((choice, extern), self, hint_override)
@@ -4662,61 +4861,6 @@ def _tlx_finalize_multi_template_buffers(self):
 
 MultiTemplateBuffer.get_min_choice = _tlx_get_min_choice  # type: ignore[method-assign]
 Scheduler.finalize_multi_template_buffers = _tlx_finalize_multi_template_buffers  # type: ignore[method-assign]
-
-# ---------------------------------------------------------------------------
-# Persistent vs looped choice for reductions the gfx942 override made persistent.
-#
-# TLX compiles both variants as a MultiKernel (scheduling/local_buffer_retention).
-# The stock pick times each variant with a cleared cache and cloned arguments,
-# which misranks these memory-bound kernels. Re-running a reduction back to back
-# keeps its input in L2 and favors the multi-pass looped kernel, so each call is
-# timed after clearing only L2. Picks are not reused from the on-disk cache.
-# ---------------------------------------------------------------------------
-
-_TLX_MULTI_KERNELS: set[tuple[str, ...]] = set()
-_TLX_MULTI_KERNEL_NAMES: set[str] = set()
-_orig_multi_kernel_init = MultiKernel.__init__
-_orig_multi_kernel_call_init = MultiKernelCall.__init__
-_orig_benchmark_sub_kernels = MultiKernelCall.benchmark_sub_kernels
-
-
-def _tlx_multi_kernel_init(self, kernels):
-    _orig_multi_kernel_init(self, kernels)
-    if any(getattr(k, "_tlx_retime", False) for k in kernels):
-        _TLX_MULTI_KERNELS.add(tuple(k.kernel_name for k in kernels))
-        _TLX_MULTI_KERNEL_NAMES.add(self.kernel_name)
-
-
-def _is_tlx_multi_kernel(call) -> bool:
-    return tuple(k.inductor_meta.get("kernel_name") for k in call.kernels) in _TLX_MULTI_KERNELS
-
-
-def _tlx_multi_kernel_call_init(self, multi_kernel_name, kernels, arg_index):
-    _orig_multi_kernel_call_init(self, multi_kernel_name, kernels, arg_index)
-    if multi_kernel_name in _TLX_MULTI_KERNEL_NAMES and config.triton.multi_kernel <= 1:
-        self.disable_cache = True
-        self.picked_kernel = None
-
-
-def _tlx_benchmark_sub_kernels(self, *args, **kwargs):
-    if not _is_tlx_multi_kernel(self):
-        return _orig_benchmark_sub_kernels(self, *args, **kwargs)
-    fns = []
-    for index, kernel in enumerate(self.kernels):
-        cloned_args, cloned_kwargs = kernel.clone_args(*self._get_filtered_args(args, index), **kwargs)
-        fns.append(lambda kernel=kernel, a=cloned_args, kw=cloned_kwargs: kernel.run(*a, **kw))
-    timings = _producer_warm_ms(fns)
-    log.info(
-        "gfx942 reduction choice %s: %s",
-        [k.inductor_meta.get("kernel_name") for k in self.kernels],
-        ["%.4f ms" % t for t in timings],
-    )
-    return timings
-
-
-MultiKernel.__init__ = _tlx_multi_kernel_init  # type: ignore[method-assign]
-MultiKernelCall.__init__ = _tlx_multi_kernel_call_init  # type: ignore[method-assign]
-MultiKernelCall.benchmark_sub_kernels = _tlx_benchmark_sub_kernels  # type: ignore[method-assign]
 
 install_reduction_epilogue()
 

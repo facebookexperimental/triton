@@ -751,6 +751,9 @@ def _launch(a, b, bias, out):
             out=out,
         )
     dispatch = _mm._dispatch_for(a, b)
+    if dispatch is not None and dispatch[0] == "four_wave":
+        # The bias epilogues below were measured on mm's plans, not on its four-wave routes.
+        dispatch = _mm._base_dispatch_for(a, b)
     if dispatch is None:
         return _launch_uncovered_shape(a, b, bias, out)
     if ((a.dtype, *shape) in _REGISTER_OUTPUT_PRECISION_MATRIX_BIAS_SHAPES and dispatch[0] == "register"
