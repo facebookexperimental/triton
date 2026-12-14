@@ -144,3 +144,59 @@ def test_reconcile_recovers_after_crash_and_escalates_persistent_unverified_drop
     assert "## Same-GPU verification" in fresh_post["body"]
     assert "Endpoint IR comparison: 1 of 1 kernel specializations changed." in fresh_post["body"]
     assert ledger_mod.reconcile_and_file(ledger, "o/r", "https://example/nightly/2", api=api, escalation_nights=5) == []
+
+
+def test_round_robin_prevents_op_starvation_and_groups_same_range_reproduced_steps():
+    ledger = ledger_mod.empty_ledger("h100")
+    fa_alert = _alert("20261121", "b" * 40, [_case(f"fa{i:02d}") for i in range(25)], op="flash_attn_varlen")
+    mm_alert = _alert("20261121", "b" * 40, [_case("mm0"), _case("mm1")], op="mm")
+    addmm_alert = _alert("20261121", "b" * 40, [_case("am0")], op="addmm")
+
+    ledger, dispatched = ledger_mod.ingest(ledger, [fa_alert, mm_alert, addmm_alert], budget=6)
+    ops = [s["op"] for s in dispatched]
+    assert ops.count("addmm") == 1 and ops.count("mm") == 2 and ops.count("flash_attn_varlen") == 3
+
+    # Mark all 3 flash_attn_varlen cases reproduced in the same good/bad range -> 1 grouped issue.
+    fa_specs = [s for s in dispatched if s["op"] == "flash_attn_varlen"]
+    for sp in fa_specs:
+        ledger_mod.record_verification(
+            ledger, sp["step_id"], sp["attempt"], {
+                "status": "reproduced", "good_tflops": 380.0, "bad_tflops": 300.0, "ratio": 300.0 / 380.0,
+                "required_ratio": 0.92, "run_url": "https://example/run/10"
+            })
+
+    # Add a separate flash_attn_varlen step with a different range -> must NOT be blocked by title.
+    second_range = _alert("20261125", "d" * 40, [_case("fa_other", onset="20261125", good_sha="c" * 40)],
+                          op="flash_attn_varlen")
+    ledger, [sp_other] = ledger_mod.ingest(ledger, [second_range], budget=1)
+    # Force-verify the second range step directly to test separate-range filing.
+    other_id = next(k for k in ledger["steps"] if "|fa_other|" in k)
+    ledger["steps"][other_id].update(status="queued", attempt=1)
+    ledger_mod.record_verification(
+        ledger, other_id, 1,
+        {"status": "reproduced", "good_tflops": 300.0, "bad_tflops": 240.0, "ratio": 0.80, "required_ratio": 0.92})
+
+    github_issues, posts = [], []
+
+    def api(method, path, fields=None, paginate=False):
+        if method == "GET" and "/issues?" in path:
+            return list(github_issues)
+        if method == "GET" and "/commits/" in path:
+            return {"commit": {"committer": {"date": "2026-11-21T00:00:00Z"}}}
+        if method == "POST" and path.endswith("/issues"):
+            posts.append(fields)
+            created = {
+                "number": 700 + len(posts), "html_url": f"https://github.com/o/r/issues/{700 + len(posts)}", **fields
+            }
+            github_issues.append(created)
+            return created
+        raise AssertionError((method, path))
+
+    filed = ledger_mod.reconcile_and_file(ledger, "o/r", "https://example/nightly/10", api=api)
+    assert len(posts) == 2 and len(filed) == 2
+    grouped_post = next(p for p in posts if fa_specs[0]["step_id"] in p["body"])
+    for sp in fa_specs:
+        assert f"<!-- tlx-perf-episode: {sp['step_id']} -->" in grouped_post["body"]
+    assert "Only the representative case is bisected automatically" in grouped_post["body"]
+    assert len({ledger["steps"][sp["step_id"]]["issue_number"] for sp in fa_specs}) == 1
+    assert ledger["steps"][other_id]["issue_number"] != ledger["steps"][fa_specs[0]["step_id"]]["issue_number"]

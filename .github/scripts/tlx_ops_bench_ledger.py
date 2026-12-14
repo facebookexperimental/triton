@@ -168,10 +168,27 @@ def ingest(ledger, alerts, *, budget=DEFAULT_BUDGET, max_retries=DEFAULT_MAX_RET
         entry for entry in steps.values()
         if entry["status"] == "pending" or (entry["status"] == "inconclusive" and entry["retries"] < max_retries)
     ]
-    eligible.sort(key=lambda e: (e["first_seen"], e["op"], e["direction"], e["case_key"], e["step_id"]))
+    buckets = {}
+    for entry in eligible:
+        buckets.setdefault((entry["op"], entry["direction"]), []).append(entry)
+    for rows in buckets.values():
+        rows.sort(key=lambda e: (e["first_seen"], e["case_key"], e["step_id"]))
+    ordered_keys = sorted(buckets, key=lambda k: (buckets[k][0]["first_seen"], k[0], k[1]))
+
+    selected = []
+    limit = max(0, budget)
+    while len(selected) < limit and ordered_keys:
+        next_keys = []
+        for key in ordered_keys:
+            if len(selected) >= limit:
+                break
+            selected.append(buckets[key].pop(0))
+            if buckets[key]:
+                next_keys.append(key)
+        ordered_keys = next_keys
 
     dispatched = []
-    for entry in eligible[:max(0, budget)]:
+    for entry in selected:
         if entry["status"] == "inconclusive":
             entry["retries"] += 1
         entry["attempt"] += 1
@@ -193,48 +210,71 @@ def record_verification(ledger, step_id, attempt, result):
     return True
 
 
-def _format_verification_block(entry):
-    v = entry.get("verification") or {}
+def _group_key(entry, kind):
+    timing = tuple(sorted((entry["alert"].get("environment", {}).get("timing") or {}).items()))
+    spec = entry["spec"]
+    return (kind, entry["platform"], entry["op"], entry["direction"], timing, spec["good_sha"], spec["bad_sha"])
+
+
+def _merged_alert(entries):
+    ordered = sorted(entries, key=lambda e: (e["alert"]["cases"][0]["ratio"], e["case_key"], e["step_id"]))
+    base = copy.deepcopy(ordered[0]["alert"])
+    base["cases"] = [copy.deepcopy(e["alert"]["cases"][0]) for e in ordered]
+    base["episodes"] = sorted({e["step_id"] for e in ordered})
+    base["median_ratio"] = ordered[len(ordered) // 2]["alert"]["cases"][0]["ratio"]
+    return base
+
+
+def _format_verification_block(entries, kind):
     lines = ["", "## Same-GPU verification", ""]
-    if entry["status"] == "reproduced":
-        good = v.get("good_tflops")
-        bad = v.get("bad_tflops")
-        ratio = v.get("ratio")
-        req = v.get("required_ratio")
-        loss = f"{(1 - ratio) * 100:.1f}%" if isinstance(ratio, (int, float)) else "not available"
-        lines.append(f"Reproduced on one GPU (`{entry['case_key']}`): good `{good:.2f}` vs bad `{bad:.2f}` TFLOP/s "
-                     f"(loss {loss}, required ratio <= {req:.4f})." if isinstance(good, (
-                         int, float)) and isinstance(bad, (int, float)) and isinstance(req, (
-                             int, float)) else f"Reproduced on one GPU (`{entry['case_key']}`).")
-        if v.get("run_url"):
-            lines.append(f"[Verification run and evidence]({v['run_url']}).")
-        if v.get("ir_brief"):
-            lines.extend(
-                ["", v["ir_brief"], "", "Endpoint IR diff covers the full range and is not a first-bad commit."])
+    if kind == "perf-regression":
+        for entry in entries:
+            v = entry.get("verification") or {}
+            good, bad, ratio, req = v.get("good_tflops"), v.get("bad_tflops"), v.get("ratio"), v.get("required_ratio")
+            loss = f"{(1 - ratio) * 100:.1f}%" if isinstance(ratio, (int, float)) else "not available"
+            detail = (f"`{entry['case_key']}`: good `{good:.2f}` vs bad `{bad:.2f}` TFLOP/s "
+                      f"(loss {loss}, required ratio <= {req:.4f})."
+                      if isinstance(good, (int, float)) and isinstance(bad, (int, float))
+                      and isinstance(req, (int, float)) else f"`{entry['case_key']}` reproduced on one GPU.")
+            if v.get("run_url"):
+                detail += f" [Run]({v['run_url']})."
+            lines.append(f"- {detail}")
+            if v.get("ir_brief"):
+                lines.extend(
+                    ["", v["ir_brief"], "", "Endpoint IR diff covers the full range and is not a first-bad commit."])
+        if len(entries) > 1:
+            lines.extend([
+                "",
+                "Only the representative case is bisected automatically. Sharing one good/bad range does not establish "
+                "a single root cause; verify recovery on each case before closing.",
+            ])
     else:
-        reason = v.get("reason") or ("awaiting GPU verification budget"
-                                     if entry["status"] == "pending" else "inconclusive")
-        lines.append(
-            f"Unattributed persistent nightly drop across {len(entry['low_dates'])} night(s) "
-            f"({entry['low_dates'][0]} to {entry['low_dates'][-1]}). Verification status: `{entry['status']}` ({reason})."
-        )
-        if v.get("run_url"):
-            lines.append(f"[Latest verification attempt]({v['run_url']}).")
+        for entry in entries:
+            v = entry.get("verification") or {}
+            reason = v.get("reason") or ("awaiting GPU verification budget"
+                                         if entry["status"] == "pending" else "inconclusive")
+            detail = (f"`{entry['case_key']}`: unattributed drop across {len(entry['low_dates'])} night(s) "
+                      f"({entry['low_dates'][0]} to {entry['low_dates'][-1]}), status `{entry['status']}` ({reason}).")
+            if v.get("run_url"):
+                detail += f" [Latest attempt]({v['run_url']})."
+            lines.append(f"- {detail}")
     return "\n".join(lines)
 
 
-def _issue_body_with_verification(entry, repo, run_url, commit_dates):
-    base = issue_body(entry["alert"], repo, run_url, commit_dates)
-    marker_line = f"<!-- tlx-perf-episode: {entry['step_id']} -->"
-    block = _format_verification_block(entry)
-    if marker_line in base:
-        before, _, after = base.rpartition(marker_line)
-        return before.rstrip() + "\n" + block + "\n\n" + marker_line + after
-    return base + "\n" + block + "\n\n" + marker_line
+def _issue_body_with_verification(entries, kind, repo, run_url, commit_dates):
+    merged = _merged_alert(entries)
+    base = issue_body(merged, repo, run_url, commit_dates)
+    block = _format_verification_block(entries, kind)
+    first_marker = f"<!-- tlx-perf-episode: {merged['episodes'][0]} -->"
+    if first_marker in base:
+        before, _, rest = base.partition(first_marker)
+        return before.rstrip() + "\n" + block + "\n\n" + first_marker + rest
+    markers = "\n".join(f"<!-- tlx-perf-episode: {ep} -->" for ep in merged["episodes"])
+    return base + "\n" + block + "\n\n" + markers
 
 
 def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAULT_ESCALATION_NIGHTS):
-    """Reconcile against existing episode markers first, then file reproduced or persistently-low unattributed steps."""
+    """Reconcile against existing episode markers, then file grouped same-range reproduced or persistent steps."""
     candidates = [
         entry for entry in ledger["steps"].values()
         if entry["issue_number"] is None and (entry["status"] == "reproduced" or (
@@ -244,32 +284,42 @@ def reconcile_and_file(ledger, repo, run_url, api=gh, *, escalation_nights=DEFAU
         return []
     labelled = api("GET", f"repos/{repo}/issues?state=all&labels=perf-regression&per_page=100", paginate=True)
     seen = _marker_index(labelled)
-    filed = []
+    groups = {}
     for entry in sorted(candidates, key=lambda e: (e["first_seen"], e["step_id"])):
         step_id = entry["step_id"]
+        kind = "perf-regression" if entry["status"] == "reproduced" else "unattributed"
         if step_id in seen:
             entry["issue_number"] = seen[step_id]
-            entry["issue_kind"] = entry["issue_kind"] or ("perf-regression"
-                                                          if entry["status"] == "reproduced" else "unattributed")
+            entry["issue_kind"] = entry["issue_kind"] or kind
             entry["status"] = "filed"
             continue
-        spec = entry["spec"]
-        commit_dates = {
-            sha: api("GET", f"repos/{repo}/commits/{sha}")["commit"]["committer"]["date"]
-            for sha in (spec["good_sha"], spec["bad_sha"])
-        }
-        kind = "perf-regression" if entry["status"] == "reproduced" else "unattributed"
-        body = _issue_body_with_verification(entry, repo, run_url, commit_dates)
-        title = issue_title(entry["alert"])
-        if kind == "unattributed":
-            title = f"{title} ({entry['case_key'].rsplit('/', 1)[-1]})"
+        groups.setdefault(_group_key(entry, kind), []).append(entry)
+
+    filed = []
+    commit_dates = {}
+    for key, entries in groups.items():
+        kind = key[0]
+        spec = entries[0]["spec"]
+        for sha in (spec["good_sha"], spec["bad_sha"]):
+            if sha not in commit_dates:
+                commit_dates[sha] = api("GET", f"repos/{repo}/commits/{sha}")["commit"]["committer"]["date"]
+        body = _issue_body_with_verification(entries, kind, repo, run_url, commit_dates)
+        title = issue_title(entries[0]["alert"])
+        if kind == "unattributed" and len(entries) == 1:
+            title = f"{title} ({entries[0]['case_key'].rsplit('/', 1)[-1]})"
         issue = api("POST", f"repos/{repo}/issues",
                     {"title": title, "body": body, "labels": ["nightly", "perf-regression"]})
-        entry["issue_number"] = issue["number"]
-        entry["issue_kind"] = kind
-        entry["status"] = "filed"
-        seen[step_id] = issue["number"]
-        filed.append({"step_id": step_id, "issue_number": issue["number"], "kind": kind, "url": issue["html_url"]})
+        for entry in entries:
+            entry["issue_number"] = issue["number"]
+            entry["issue_kind"] = kind
+            entry["status"] = "filed"
+            seen[entry["step_id"]] = issue["number"]
+        filed.append({
+            "step_ids": [e["step_id"] for e in entries],
+            "issue_number": issue["number"],
+            "kind": kind,
+            "url": issue["html_url"],
+        })
     return filed
 
 
