@@ -551,10 +551,11 @@ def _check_mm_mxfp6_scales(a_scale, b_scale, *, M, N, K, sf_layout):
     if sf_layout != "cublas_blocked":
         raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'; "
                            f"got {sf_layout!r}")
-    # M, N and K are 128-aligned, so the 128x4 atoms need no padding.
-    if a_scale.numel() != M * K // 32 or b_scale.numel() != N * K // 32:
+    # K is 128-aligned; ragged M and N pad their last 128x4 atom row block.
+    a_bytes, b_bytes = -(-M // 128) * 128 * K // 32, -(-N // 128) * 128 * K // 32
+    if a_scale.numel() != a_bytes or b_scale.numel() != b_bytes:
         raise InvalidInput("tlx.ops.mm_mxfp6 cublas_blocked scales must contain exactly "
-                           f"{M * K // 32} a-scale and {N * K // 32} b-scale bytes; "
+                           f"{a_bytes} a-scale and {b_bytes} b-scale bytes; "
                            f"got {a_scale.numel()} and {b_scale.numel()}")
 
 
@@ -572,8 +573,9 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     has one E8M0 scale. ``sf_layout="natural"`` takes ``[M, K // 32]`` and
     ``[N, K // 32]`` scales; ``"mn_major"`` (gfx950 only) takes their
     transposes, ``[K // 32, M]`` and ``[K // 32, N]``; ``"cublas_blocked"``
-    (sm100 only) takes the swizzled byte layout returned by torchao's
-    ``MXTensor.to_mx(..., is_swizzled_scales=True)``.
+    takes the swizzled byte layout returned by torchao's
+    ``MXTensor.to_mx(..., is_swizzled_scales=True)``, its final row atom
+    padded to 128 rows.
     Quantize with torchao (``elem_dtype="fp6_e2m3"`` / ``"fp6_e3m2"``), shift
     its unpacked codes down (``qdata >> 2``), and dense-pack. A supplied
     ``out`` is returned by identity. Forward-only.
