@@ -1,7 +1,7 @@
 // RUN: env TRITON_USE_META_WS=1 triton-opt %s -tritongpu-pipeline | FileCheck %s
 
 // Regression guard for the pipeliner `warp_group_dot` predication dominance
-// error (bug #42 in .llms/rules/partition-scheduler-bugs.md): predicating a
+// error: predicating a
 // `ttng.warp_group_dot` that has a use wrapped it in an scf.if, then
 // `op->replaceAllUsesWith(ifOp->getResults())` also rewrote the then-yield that
 // forwards the dot's own result, producing `scf.yield %if` inside %if's own

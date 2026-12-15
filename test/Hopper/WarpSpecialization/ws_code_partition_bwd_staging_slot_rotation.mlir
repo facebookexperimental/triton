@@ -1,7 +1,7 @@
 // RUN: triton-opt %s --nvgpu-test-ws-code-partition="num-buffers=2" | FileCheck %s
 
 // Regression test for the early-TMA same-partition staging slot rotation
-// (bug #10/#11 in .llms/rules/partition-scheduler-bugs.md / D110063164,
+// (D110063164,
 // T277224987), exercising getStaggeredAccumCnt in CodePartitionUtility.cpp.
 //
 // The FA-bwd dv/dk TMA store-staging is SAME-partition: the producer
@@ -19,7 +19,7 @@
 // loop's accumCnt iter_arg. Loop-carried buffers (m/Di) instead reduce the
 // %argNN accumCnt. The fix gates the bare-subtile-index path on same-partition
 // staging; cross-partition staging (FA-fwd desc_o) keeps the continuous accumCnt
-// so its producer/consumer mbarrier phase keeps rotating (the bug #11 deadlock).
+// so its producer/consumer mbarrier phase keeps rotating (avoiding the deadlock).
 // E2E regression: test_bwd_early_tma_staging_depth2{,_persistent}.
 
 // CHECK-LABEL: @_attn_bwd_persist

@@ -1,7 +1,7 @@
 // RUN: env TRITON_USE_META_WS=1 triton-opt %s --nvgpu-partition-scheduling-meta --nvgpu-warp-specialization="capability=100" | FileCheck %s
 
-// Regression guard for the empty-producer assertion (bug #7 in
-// .llms/rules/partition-scheduler-bugs.md): the `producerTaskIds.size() == 1`
+// Regression guard for the empty-producer assertion: the
+// `producerTaskIds.size() == 1`
 // assertion in CodePartitionUtility.cpp `createChannelPost`.
 //
 // Real FA3 backward kernel (same body as partition-scheduling-meta-fa-bwd.mlir)
@@ -21,8 +21,8 @@
 // gate in WarpSpecialization.cpp). PSM is what assigns them in production, so
 // running it here is what the pipeline actually does -- and it is what gets
 // this kernel far enough to reach `createChannelPost` at all. Without PSM the
-// pass bailed out early and this test silently stopped covering bug #7, while
-// pinning IR that still held unlowered `nvws.descriptor_load` ops.
+// pass bailed out early and this test silently stopped covering that
+// assertion, while pinning IR that still held unlowered `nvws.descriptor_load` ops.
 
 // CHECK-LABEL: @_attn_bwd_persist
 // CHECK: scf.for

@@ -276,7 +276,7 @@ buffer reuse:
 | Site (`WSCodePartition.cpp`) | Mem | Reuse kind | Hazard guarded |
 |---|---|---|---|
 | operand-D **same-iteration guard** (`guardToken`, ~L3760) | TMEM | same `buffer.id`, same partition, `isSameIterGuard` | the guard channel's `tmem_load` must read before the next iteration's `tmem_store` (MMA operand D) overwrites the accumulator |
-| **staging↔operand** reuse (`reuseToken`, Step 7.5, ~L5530) | SMEM | cross-`buffer.id` via `allocation.reuseTarget`, cross partition | the next persistent tile's operand load must not overwrite the SMEM until the previous tile's staging TMA store has drained (bug #9 / D109859261) |
+| **staging↔operand** reuse (`reuseToken`, Step 7.5, ~L5530) | SMEM | cross-`buffer.id` via `allocation.reuseTarget`, cross partition | the next persistent tile's operand load must not overwrite the SMEM until the previous tile's staging TMA store has drained (D109859261) |
 
 Both mirror the manual TLX empties-token idiom. They differ only in the
 `bufferIdx`/`phase` source: the guard token uses
@@ -335,8 +335,7 @@ state.
   because the host alloc's storage covers ≥ `staging.size × staging.numCopies`
   bytes (guaranteed by `findReuseCandidate`'s size check) **and** the two
   encodings match (`areReuseEncodingsCompatible`; an encoding-incompatible reuse
-  is never marked, or realization would silently drop it and under-count SMEM —
-  bug #10).
+  is never marked, or realization would silently drop it and under-count SMEM).
 
   Because the staging *aliases* the host operand SMEM, the two must never be
   live at once. On the persistent (outer-tile) path this is a **cross-tile**
@@ -352,9 +351,8 @@ state.
   after the staging stores drain. (An earlier degenerate version emitted a constant
   `bufferIdx=0`/`phase=0` acquire on the host token that `WSLowerToken` elided to
   a no-op — harmless on the single-tile path, a cross-tile SMEM race on the
-  persistent path. Bug #9 / D109859261; see
-  [TMAStoreWaitPipeline.md](TMAStoreWaitPipeline.md) and
-  `.llms/rules/partition-scheduler-bugs.md` #9/#28, lit test
+  persistent path. D109859261; see
+  [TMAStoreWaitPipeline.md](TMAStoreWaitPipeline.md), lit test
   `ws_code_partition_bwd_persist_staging_war.mlir`.)
 
 - **TMEM channels**: Inserts a `sliceAndReinterpretMDTMEM` op at the

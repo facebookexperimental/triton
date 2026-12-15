@@ -1545,7 +1545,7 @@ getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
   // Default to false (cross-partition / continuous-accumCnt) when the topology
   // cannot be determined. The bare-subtile-index path is only safe for genuine
   // same-task staging; its unsafe direction is the cross-partition deadlock
-  // vector (bug #11), so an indeterminate channel must keep the conservative
+  // vector, so an indeterminate channel must keep the conservative
   // continuous-accumCnt rotation. Matches the default in
   // increaseFusedEpilogueCopies (WSMemoryPlanner.cpp).
   bool isSameTaskStaging = false;

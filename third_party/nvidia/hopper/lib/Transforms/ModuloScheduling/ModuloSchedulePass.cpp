@@ -3124,7 +3124,7 @@ enumerateClusterPartitions(int numClusters) {
 ///  - Pointer-element tensors (`!tt.ptr<...>`) must not be split across WGs
 ///  (the
 ///    partition scheduler can't form a pointer cross-WG channel), so they never
-///    incur a register round-trip. EXCLUDED. See partition-scheduler-bugs.md.
+///    incur a register round-trip. EXCLUDED.
 /// Net: only genuine register compute chains (the FA softmax `subf→exp2`)
 /// count; GEMM/wgrad cross-WG edges (all load/MMA) score zero.
 static bool isRegisterComputeValue(Operation *op) {
