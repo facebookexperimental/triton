@@ -15,8 +15,9 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
   computed as ``BN // 32`` dots of 32 columns, which keeps the compiler's
   warp grid at [4, 1] so A operands are read from LDS once per wave.
 * All of a program's scales are copied once into an LDS image and loaded into
-  registers before the K loop; each K tile's MFMA scales are register slices,
-  so the loop issues no scale reads. Natural images are row-major; cuBLAS-
+  registers in chunks of 8 K tiles, each chunk two tiles before its first use
+  (all at once when the images share a ring slot); each K tile's MFMA scales
+  are register slices of a chunk. Natural images are row-major; cuBLAS-
   blocked images keep each K tile's 128-row atom contiguous, so both copies
   read contiguous memory. When separate images do not fit next to the ring,
   they share its last slot, which is only filled once they are in registers.
@@ -199,7 +200,7 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
                         BN: tl.constexpr, BNB: tl.constexpr, TILES: tl.constexpr, NBUF: tl.constexpr,
                         SPLIT: tl.constexpr, KTS: tl.constexpr, SC: tl.constexpr, BLOCKED: tl.constexpr,
                         A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, ALIAS: tl.constexpr, READ_AHEAD: tl.constexpr,
-                        WM: tl.constexpr = 4):
+                        WM: tl.constexpr = 4, CHUNK: tl.constexpr = 0):
     THREADS: tl.constexpr = 64 * WM
     NSUB: tl.constexpr = BN // 32
     KT: tl.constexpr = K // 128
@@ -267,10 +268,14 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
                                      contiguity=16)
         tlx.async_load_commit_group()
     tlx.async_load_wait_group(NBUF - 2)
-    sa_lay: tl.constexpr = _scale_regs_layout(BM, SC, True, WM)
-    sb_lay: tl.constexpr = _scale_regs_layout(BNB, SC, False, WM)
-    sa_all = tlx.local_load(sa_s, layout=sa_lay, relaxed=True)
-    sb_all = tlx.local_load(sb_s, layout=sb_lay, relaxed=True)
+    # Scales go to registers in chunks of CHUNK K tiles (all at once when CHUNK == 0, e.g. when the images
+    # share a ring slot): chunk c is read from LDS AHEAD tiles before its first use, behind the MFMAs.
+    CT: tl.constexpr = SC // 4 if CHUNK == 0 else CHUNK
+    AHEAD: tl.constexpr = 2
+    sa_lay: tl.constexpr = _scale_regs_layout(BM, 4 * CT, True, WM)
+    sb_lay: tl.constexpr = _scale_regs_layout(BNB, 4 * CT, False, WM)
+    sa_ch = tl.tuple([tlx.local_load(tlx.local_slice(sa_s, [0, 0], [BM, 4 * CT]), layout=sa_lay, relaxed=True)])
+    sb_ch = tl.tuple([tlx.local_load(tlx.local_slice(sb_s, [0, 0], [BNB, 4 * CT]), layout=sb_lay, relaxed=True)])
 
     # Operands of K tile t + 1 are read from LDS while tile t's MFMAs run, so a stage must be resident one
     # tile before its first use: wait for it, then refill the slot of the stage before the current one.
@@ -312,10 +317,17 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             tlx.async_load_commit_group()
         if READ_AHEAD and t + 1 < KTS:
             a_next, bs_next = _read_operands(a_s, b_s, t + 1, BM, NSUB, TILES, NBUF)
-        sa = tlx.extract_slice(sa_all, [BM, 4], [0, 4 * t])
+        if CHUNK > 0 and t % CT == CT - AHEAD and t + AHEAD < KTS:
+            sa_ch += tl.tuple([
+                tlx.local_load(tlx.local_slice(sa_s, [0, 4 * (t + AHEAD)], [BM, 4 * CT]), layout=sa_lay, relaxed=True)
+            ])
+            sb_ch += tl.tuple([
+                tlx.local_load(tlx.local_slice(sb_s, [0, 4 * (t + AHEAD)], [BNB, 4 * CT]), layout=sb_lay, relaxed=True)
+            ])
+        sa = tlx.extract_slice(sa_ch[t // CT], [BM, 4], [0, 4 * (t % CT)])
         new = tl.tuple([])
         for j in tl.static_range(NSUB):
-            sb = tlx.extract_slice(sb_all, [32, 4], [32 * j, 4 * t])
+            sb = tlx.extract_slice(sb_ch[t // CT], [32, 4], [32 * j, 4 * (t % CT)])
             new += tl.tuple([tlx.dot_scaled(a, sa, A_FORMAT, bs[j], sb, B_FORMAT, accs[j], fp6_packed=True)])
         accs = new
         if READ_AHEAD and t + 1 < KTS:
@@ -398,7 +410,8 @@ def supports(a, a_scale, b, b_scale, out):
     return _plan(M, N, K)[5] <= _MAX_KTS
 
 
-def mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format="e2m3", b_format="e3m2", blocked=False, config=None):
+def mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format="e2m3", b_format="e3m2", blocked=False, config=None,
+                     scale_chunk=8):
     """``out = a @ b.T`` for M <= 128 (see the module docstring).
 
     ``a`` [M, K] and ``b`` [N, K] are dense-packed FP6 (K padded to the
@@ -415,10 +428,11 @@ def mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format="e2m3", b_format="e3m
     # Share the ring's last slot with the scale images only when separate images would not fit in LDS.
     lds = (bm + bnb) * (128 * tiles * nbuf + sc) * 1025 // 1024
     alias = lds > _LDS_BYTES - 4096 and sc <= 128 * tiles
+    chunk = 0 if alias or scale_chunk == 0 else min(scale_chunk, sc // 4)
     grid = (triton.cdiv(N, bn) * split, )
     ws = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
     _gemm_mxfp6_short_m[grid](a, b, out, ws, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K, bm, bn,
-                              bnb, tiles, nbuf, split, kts, sc, blocked, a_format, b_format, alias, bn < 128, wm, num_warps=wm,
+                              bnb, tiles, nbuf, split, kts, sc, blocked, a_format, b_format, alias, bn < 128, wm, chunk, num_warps=wm,
                               num_stages=1, matrix_instr_nonkdim=16)
     if split > 1:
         _reduce_partials[(triton.cdiv(M * N, 2048), )](ws, out, M * N, split, 2048, num_warps=4)
