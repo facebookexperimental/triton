@@ -868,10 +868,13 @@ getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
                                      bool allowViews) {
   shape = dropPipeliningDim(shape, layout);
   allocShape = dropPipeliningDim(allocShape, layout);
-  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(layout) ||
-      (shape != allocShape && !allowViews))
-    return std::string("NPOT mixed-radix access to a padded, partitioned or "
-                       "partial buffer is not yet supported");
+  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(layout))
+    return std::string("NPOT mixed-radix access to a padded or partitioned "
+                       "buffer is not yet supported");
+  if (shape != allocShape && !allowViews)
+    return std::string(
+        "NPOT mixed-radix access to a partial buffer view is not yet "
+        "supported");
   for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
     if (!npotExtentSpansAlloc(size, allocSize))
       return std::string(
