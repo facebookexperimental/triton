@@ -193,6 +193,11 @@ getLastUseOfPipelinedOp(ArrayRef<Operation *> ops, scf::ForOp forOp,
 // Clean up attributes passing over schedules across stages in pipelining
 void removePipeliningAttributes(ModuleOp moduleOp);
 
+// True when an `llvm.assume` dominating `loop` proves its trip count is at
+// least one, by asserting `ub > lb` (or the equivalent `lb < ub`) on the
+// loop's own bound values. Matches `tl.assume(hi > lo)` in the frontend.
+bool isLoopTripCountKnownPositive(scf::ForOp loop, DominanceInfo &domInfo);
+
 // Meta AutoWS warp-specialization predicates.
 // A loop marked tt.warp_specialize, or an op already assigned to a partition.
 bool requestsMetaWarpSpecialization(Operation *op);
