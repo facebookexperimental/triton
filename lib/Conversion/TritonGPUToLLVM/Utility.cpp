@@ -1573,12 +1573,22 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
   // will be folded into a constant
   auto affineOffsetI8 = b.mul(affineOffset, b.i32_val(bitwidth / 8));
   bool hasPadding = !paddingShifts.empty();
+  // `maskSpanAffineOffset != 0` indicates the affine offsets come from
+  // MemDescSubsliceOp. Padding them on their own and adding the result helps
+  // LLVM reuse base pointers, but it equals padding the XOR only when no
+  // register, lane or warp contribution reaches the affine offset bits. The
+  // subslice verifier keeps the logical coordinates disjoint, not their
+  // offsets: a swizzled layout can map in-slice coordinates onto the offset
+  // bits of the slice start.
+  uint64_t maskSpanOtherOffsets = 0;
+  int32_t offsetDimIdx = reps.getOutDimIndex(kOffset);
+  for (const auto &[inDim, bases] : reps.getBases())
+    for (const auto &basis : bases)
+      maskSpanOtherOffsets |= basis[offsetDimIdx];
+  bool padAffineSeparately = hasPadding && maskSpanAffineOffset != 0 &&
+                             (maskSpanAffineOffset & maskSpanOtherOffsets) == 0;
   Value paddedAffineOffsetI8 = b.i32_val(0);
-  if (hasPadding && maskSpanAffineOffset != 0) {
-    // `maskSpanAffineOffset != 0` indicates the affine offsets come from
-    // MemDescSubsliceOp, whose verifier guarantees that the affine offsets are
-    // bitwise disjoint from other offset contributors. Padding can thus be
-    // applied separately. This helps LLVM reuse base pointers.
+  if (padAffineSeparately) {
     paddedAffineOffsetI8 =
         applyPadding(loc, rewriter, affineOffsetI8, paddingShifts);
   } else {
@@ -1625,7 +1635,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
     Value offset = b.xor_(regBaseI8, b.i32_val(regIdxI8));
     if (hasPadding) {
       offset = applyPadding(loc, rewriter, offset, paddingShifts);
-      if (maskSpanAffineOffset != 0)
+      if (padAffineSeparately)
         offset = b.add(offset, paddedAffineOffsetI8);
     }
     Value ctaOffset = b.i32_val(0);
