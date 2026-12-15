@@ -1403,12 +1403,12 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
     expected = {
         (2048, 23040, 1792, 'natural'): ('base', 'interwave'),
         (2048, 23040, 1792, 'cublas_blocked'): ('base', 'interwave'),
-        (2048, 22464, 1024, 'natural'): ('base', 'native'),
-        (2048, 22464, 1024, 'cublas_blocked'): ('base', 'native'),
+        (2048, 22464, 1024, 'natural'): ('shift', ),
+        (2048, 22464, 1024, 'cublas_blocked'): ('shift', ),
         (2048, 15360, 3584, 'natural'): ('base', 'interwave'),
         (2048, 15360, 3584, 'cublas_blocked'): ('base', 'interwave'),
-        (2048, 14976, 1024, 'natural'): ('base', 'interwave'),
-        (2048, 14976, 1024, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 14976, 1024, 'natural'): ('shift', ),
+        (2048, 14976, 1024, 'cublas_blocked'): ('shift', ),
         (2048, 3584, 25600, 'natural'): ('stream_k', 16, 7, None),
         (2048, 3584, 25600, 'cublas_blocked'): ('stream_k', 16, 7, None),
         (2048, 3072, 18048, 'natural'): ('split', 2, None),
@@ -1554,3 +1554,59 @@ def test_mm_mxfp6_gfx950_mid_stream_k_route():
             for key, route in expected.items()
             } == {key: 2 if route == ("stream_k", 16, 7) else 1
                   for key, route in expected.items()}
+
+
+def test_mm_mxfp6_gfx950_mid_shift_route():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _MEASURED_SHIFT, mid_route
+
+    assert _MEASURED_SHIFT == frozenset({
+        (2048, 22464, 1024, "natural"),
+        (2048, 22464, 1024, "cublas_blocked"),
+        (2048, 14976, 1024, "natural"),
+        (2048, 14976, 1024, "cublas_blocked"),
+    })
+    assert all(mid_route(*key, 256) == ("shift", ) for key in _MEASURED_SHIFT)
+    # Nothing else with N not a multiple of 256 routes here: under-filled grids,
+    # long K, the measured shapes at another K or layout, and another CU count.
+    for args in [(1024, 4224, 159744, "natural", 256), (1024, 4160, 1024, "natural", 256),
+                 (1024, 4224, 1024, "cublas_blocked", 256), (2048, 22464, 8192, "natural", 256),
+                 (2048, 22464, 1024, "mn_major", 256), (2048, 14976, 1024, "mfma_preshuffled", 256),
+                 (2048, 22464, 1024, "natural", 128)]:
+        assert mid_route(*args) is None, args
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+# N % 256 of 128, 192 and 64 (the 192-row shift, with the blocked-to-natural copy).
+@pytest.mark.parametrize("M,N,K", [(1024, 4224, 1024), (1024, 4288, 1152), (1024, 4160, 1152)])
+@pytest.mark.parametrize("sf_layout", ["natural", "cublas_blocked"])
+def test_mm_mxfp6_gfx950_mid_shifted_last_tile(M, N, K, sf_layout, monkeypatch):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid as mid
+
+    # Production routing is the exact measured set; admit this reduced shape.
+    monkeypatch.setattr(mid, "_MEASURED_SHIFT", mid._MEASURED_SHIFT | {(M, N, K, sf_layout), (M, N, K, "natural")})
+    assert mid.mid_route(M, N, K, sf_layout, 256) == ("shift", )
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    backing = torch.full((M + 64, N), -17, device="cuda", dtype=torch.bfloat16)
+    out = backing[:M]
+    scales = (sa, sb) if sf_layout == "natural" else (_to_blocked(sa), _to_blocked(sb))
+    assert mm_mxfp6(_pack_fp6_dense(a_codes), scales[0], _pack_fp6_dense(b_codes), scales[1], out=out,
+                    sf_layout=sf_layout) is out
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    torch.testing.assert_close(backing[M:], torch.full_like(backing[M:], -17), rtol=0, atol=0)
+    # The overlapping tile recomputes the same bits, so both layouts agree exactly.
+    natural = mm_mxfp6(_pack_fp6_dense(a_codes), sa, _pack_fp6_dense(b_codes), sb)
+    assert torch.equal(out, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_natural_scales():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import natural_scales
+
+    M, N, K = 384, 4288, 1152
+    _, sa, _, sb = _random_codes(M, N, K)
+    got_a, got_b = natural_scales(_to_blocked(sa), _to_blocked(sb), M, N, K)
+    assert torch.equal(got_a.view(torch.uint8), sa.view(torch.uint8))
+    assert torch.equal(got_b.view(torch.uint8), sb.view(torch.uint8))
