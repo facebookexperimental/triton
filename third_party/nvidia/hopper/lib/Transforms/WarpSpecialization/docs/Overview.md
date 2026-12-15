@@ -18,6 +18,7 @@ doTaskPartition          (Hopper only; skipped on Blackwell)
   → doDynamicTileBroadcast  (run-once tile-id: atomic counter + CLC fetch)
   → doDataPartition      (via nvgpu-ws-data-partition when requested)
   → doPingPongPrep       (optional, if pingpongAutoWS is set)
+  → doConvertDescriptorLoadsToNVWS
   → doBufferAllocation
   → doMemoryPlanner
   → doCodePartition
@@ -25,6 +26,16 @@ doTaskPartition          (Hopper only; skipped on Blackwell)
   → doTokenLowering
   → doLoopSchedulePreprocessing + scheduleLoops  (external, not in this directory)
 ```
+
+`TRITON_USE_META_WS` is decided per module. `make_ttgir` enables the Meta WS
+pipeline only for a module that requests warp specialization (a
+`tt.warp_specialize` loop, an op with a partition or async task id, or an
+existing `ttg.warp_specialize` region), or that uses the modulo or LLM
+scheduler, and records the result as the module's `ttg.use_meta_ws`
+attribute. C++ passes read that attribute through `isMetaWSEnabled` and fall
+back to the environment variable only when it is absent. Because the decision
+is per module, a kernel with a warp-specialized loop also gets the Meta WS
+pipeline choices on its other, non-warp-specialized loops.
 
 On Blackwell, task assignments are expected to come from an earlier partition
 scheduling pass (`PartitionSchedulingMeta`) rather than `doTaskPartition`.
@@ -96,7 +107,7 @@ recognizes the `scf.while` outer loop (same doc).
 | `WSBuffer.cpp` | `appendAccumCntsForOps` | Accumulation counter infrastructure for multi-buffer indexing |
 | `WSMemoryPlanner.cpp` | `doMemoryPlanner` | Plans SMEM and TMEM allocation (multi-buffering, liveness) |
 | `WSCodePartition.cpp` | `doCodePartition` | Creates channels, inserts async copies and barriers |
-| `WSLowerMem.cpp` | — | Memory lowering: async copies between global/shared/tensor memory |
+| `WSLowerMem.cpp` | `doConvertDescriptorLoadsToNVWS` / `optimizeTMALoads` | Converts `tt.descriptor_load` to buffered `nvws.descriptor_load` before buffer hoisting, then lowers it to async TMA copies after planning |
 | `WSSpecialize.cpp` | `specializeRegion` | Clones ops into `ttg.WarpSpecializeOp` regions |
 | `WSLowerToken.cpp` | `doTokenLowering` | Lowers `ProducerAcquireOp`/`ConsumerWaitOp` to hardware barriers |
 | `WSTMAStoreLowering.cpp` | `doTMAStoreLowering` | Pre-pass lowering of `tt.descriptor_store` for WS visibility |
