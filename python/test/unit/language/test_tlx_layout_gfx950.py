@@ -543,6 +543,38 @@ def test_user_pinned_swizzled_padded_survives_amd():
     _assert_no_layout_residue(ttgir)
 
 
+# 64x64 fp16 tile: row r's 8-element granules are XOR-ed with r % 8.
+_SWIZZLED_64X64_BASES = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [1, 8], [2, 16], [4, 32], [8, 0], [16, 0],
+                         [32, 0]]
+
+
+@triton.jit
+def _local_slice_load_kernel(x_ptr, out_ptr, PAD: tl.constexpr, M: tl.constexpr, K: tl.constexpr, R0: tl.constexpr,
+                             C0: tl.constexpr, H: tl.constexpr, W: tl.constexpr):
+    rows = tl.arange(0, M)
+    cols = tl.arange(0, K)
+    buf = tlx.local_alloc((M, K), tl.float16, tl.constexpr(1), layout=PAD)
+    view = tlx.local_view(buf, 0)
+    tlx.local_store(view, tl.load(x_ptr + rows[:, None] * K + cols[None, :]))
+    y = tlx.local_load(tlx.local_slice(view, [R0, C0], [H, W]))
+    tl.store(out_ptr + tl.arange(0, H)[:, None] * W + tl.arange(0, W)[None, :], y)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+@pytest.mark.parametrize("interval_pads", [[[4096, 8]], [[1 << 20, 16]]])
+@pytest.mark.parametrize("r0, c0, h, w", [(0, 16, 64, 16), (0, 32, 64, 32), (16, 16, 16, 16), (32, 0, 32, 64)])
+def test_local_slice_swizzled_padded_dim_amd(interval_pads, r0, c0, h, w):
+    """Slicing a padded layout whose linear component swizzles columns by row:
+    the slice start's offset bits are also reached by in-slice rows, so its
+    offset must be XOR-ed in before padding, not padded and added."""
+    M = K = 64
+    pad = tlx.padded_shared_layout_encoding.with_bases(interval_pads, _SWIZZLED_64X64_BASES, [M, K])
+    x = torch.arange(M * K, device=DEVICE, dtype=torch.float32).reshape(M, K).to(torch.float16)
+    out = torch.empty((h, w), device=DEVICE, dtype=torch.float16)
+    _local_slice_load_kernel[(1, )](x, out, pad, M, K, r0, c0, h, w, num_warps=4)
+    torch.testing.assert_close(out, x[r0:r0 + h, c0:c0 + w], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_buffer_load_to_local_infers_offset_layout_amd():
     """With only the swizzled shared layout pinned on the alloc (no explicit
