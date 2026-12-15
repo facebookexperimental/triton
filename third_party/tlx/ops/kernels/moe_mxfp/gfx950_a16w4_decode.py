@@ -457,7 +457,9 @@ def _decode_kernel(
 # about 11-17 experts are hit and the down GEMM is faster with 128-wide tiles (fewer programs re-reading the shared
 # intermediate rows); with fewer or more hit experts the 64-wide tile wins. Every config accumulates K in the same
 # order on the same MFMA, so the choice never changes the result.
-_ONE_TOKEN = dict(BLOCK_N=16, BLOCK_K=512, WN=1, A_LDS=0)
+# One token's down tiles stream their weights through a 3-deep LDS ring instead of one tile ahead in registers:
+# 1.03x (delta) at EP8, 1.04x at EP4 per call.
+_ONE_TOKEN = dict(BLOCK_N=16, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
 _GATE_UP = dict(BLOCK_N=32, BLOCK_K=512, WN=2, A_LDS=1)
 _DOWN = dict(BLOCK_N=64, BLOCK_K=512, WN=4, A_LDS=1)
 _DOWN_WIDE = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1)
