@@ -402,8 +402,8 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     ``a_dtype`` and ``b_dtype`` name the MX element formats; every backend supports only ``"e4m3"`` today.
     ``a`` is contiguous E4M3 ``[M, K]`` and ``b`` is contiguous E4M3 ``[N, K]``
     (K-major, as for a linear weight); K must be a multiple of 128.
-    M and N may be ragged on gfx950; sm100 still requires 128-aligned rows,
-    and gfx1250 requires 256-aligned M and N with K of at least 256.
+    M and N may be ragged on gfx950; sm100 takes a ragged M (TMA zero-fills the rows past M and clips their
+    stores) with a 128-aligned N, and gfx1250 requires 256-aligned M and N with K of at least 256.
     Each run of 32 values along K has one E8M0 scale. ``sf_layout="natural"``
     takes ``[M, K // 32]`` and ``[N, K // 32]`` scales; ``"cublas_blocked"``
     takes the swizzled byte layout returned by torchao's
@@ -439,9 +439,10 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     if min(M, N, K) <= 0 or K % 128:
         raise InvalidInput("tlx.ops.mm_mxfp requires positive M and N and K divisible by 128; "
                            f"got M={M}, N={N}, K={K}")
-    if (M % 128 or N % 128) and (a.device.type != "cuda" or _target(a.device).key != "gfx950"):
-        raise InvalidInput("tlx.ops.mm_mxfp requires M and N divisible by 128 outside gfx950; "
-                           f"got M={M}, N={N}")
+    key = _target(a.device).key if a.device.type == "cuda" else None
+    if (N % 128 and key != "gfx950") or (M % 128 and key not in ("gfx950", "sm100")):
+        raise InvalidInput("tlx.ops.mm_mxfp requires N divisible by 128 outside gfx950, and M divisible by 128 "
+                           f"outside gfx950 and sm100; got M={M}, N={N}")
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise InvalidInput("tlx.ops.mm_mxfp expects E4M3 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")

@@ -446,10 +446,14 @@ class TestNormChain(unittest.TestCase):
         prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
         lowerable = {label: strategy.candidates(p) for label, p, _ in strategy.variants(prog, allow_sampled=True)}
         self.assertTrue(any(label.startswith("commute_row_scale") and c for label, c in lowerable.items()))
-        # As traced, the RMSNorm cannot stream; GEMM1's epilogue stops at the row reduction and a row kernel runs it.
-        self.assertEqual({tuple(c.strategy.modes) for c in lowerable["as-traced"]}, {()})
-        launches = lowerable["as-traced"][0].lowered.launches
-        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in launches], [False, True, False])
+        # As traced, the RMSNorm cannot stream. GEMM1's epilogue either stops at the row reduction (a row kernel runs
+        # it) or completes it across a CTA cluster spanning the row's n tiles.
+        cands = lowerable["as-traced"]
+        self.assertEqual({tuple(c.strategy.modes) for c in cands}, {()})
+        kinds = {tuple("ROWS" in launch.kernel.constexprs for launch in c.lowered.launches) for c in cands}
+        self.assertIn((False, False), kinds)
+        self.assertLessEqual(kinds, {(False, True, False), (False, False)})
+        self.assertTrue(any(cfg.reduce_ctas > 1 for c in cands for cfg in c.strategy.configs.values()))
 
     def test_sampled_rewrites_need_opt_in(self):
         prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, _rms_inputs()))
@@ -503,10 +507,12 @@ class TestDeferredEpilogue(unittest.TestCase):
         # Rows this narrow stay in registers: two reductions (mean, then variance), no sweeps.
         body = launches[1].kernel.body.text()
         self.assertEqual((body.count("tl.sum("), body.count("for ci in range(")), (2, 0))
-        # The best-ranked plan covers GEMM1's 256-wide row with one tile: LayerNorm 1 completes in its epilogue.
+        # The best-ranked plan covers GEMM1's 256-wide row with one tile and GEMM2's with a CTA cluster: both
+        # LayerNorms complete in their GEMM's epilogue.
         (cand, *_) = strategy.candidates(prog)
         self.assertTrue(cand.strategy.configs[c1.out].row_epilogue)
-        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches], [False, False, True])
+        self.assertGreater(cand.strategy.configs[c2.out].reduce_ctas, 1)
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches], [False, False])
 
     def _rows(self, prog, mode):
         c1, c2 = prog.contracts()
@@ -1935,6 +1941,385 @@ class TestBlackwell(unittest.TestCase):
     def test_stream_remainder_free_large(self):
         self._check((1152, 1280, 1024, 1280), tiling.ChainMode.STREAM, GemmConfig(64, 64, 128, 2),
                     GemmConfig(64, 128, 0, 2, 2))
+
+
+# ---------------------------------------------------------------------------
+# Block-scaled (MXFP8) contractions on tlx.ops' MXFP8 roles.
+
+
+def _quantize_mx(x):
+    """E4M3 data and E8M0 scales (one per 32 values along the last dim), the scales in the blocked layout."""
+    rows, k = x.shape
+    g = x.float().reshape(rows, k // 32, 32)
+    e = (torch.floor(torch.log2(g.abs().amax(-1).clamp_min(2.0**-127))) - 8).clamp(-127, 127)
+    q = (g / torch.exp2(e)[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn).reshape(rows, k)
+    rp, kp = -(-rows // 128) * 128, -(-(k // 32) // 4) * 4
+    pad = torch.full((rp, kp), 127, dtype=torch.uint8, device=x.device)
+    pad[:rows, :k // 32] = (e + 127).to(torch.uint8)
+    blocked = pad.view(rp // 128, 4, 32, kp // 4, 4).permute(0, 3, 2, 1, 4).contiguous().flatten()
+    return q, blocked.view(torch.float8_e8m0fnu)
+
+
+def _mx_inputs(m, n, k, device="cpu", seed=0):
+    g = torch.Generator().manual_seed(seed)
+    a = torch.randn(m, k, generator=g).bfloat16()
+    b = (torch.randn(n, k, generator=g) * k**-0.5).bfloat16()
+    aq, sa = _quantize_mx(a)
+    bq, sb = _quantize_mx(b)
+    return [t.to(device) for t in (aq, bq, sa, sb)], a.to(device)
+
+
+def mx_mm(aq, bq, sa, sb):
+    return torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.bfloat16)
+
+
+def mx_bias(aq, bq, sa, sb, bias):
+    return (torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.float32) + bias.float()).to(torch.bfloat16)
+
+
+def mx_se_block(aq, bq, sa, sb, x):
+    s = torch.sigmoid(torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.float32))
+    return (2.0 * x.float() * s).to(torch.bfloat16), s.to(torch.bfloat16)
+
+
+def mx_bf16_gates(aq, bq, sa, sb):
+    y = torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.bfloat16)
+    return torch.sigmoid(y), torch.nn.functional.silu(y)
+
+
+def mx_wide_silu(aq, bq, sa, sb):
+    """silu over about [-56, 40]: the tanh form's gate cancels for large negative inputs."""
+    z = 16.0 * torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.float32) - 8.0
+    return torch.nn.functional.silu(z), z
+
+
+def mx_layernorm(aq, bq, sa, sb, w, b):
+    """MXFP8 LayerNorm: one-pass variance over the fp32 accumulator; mean and rstd are [M] outputs."""
+    y = torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.float32)
+    mean = y.mean(-1)
+    rstd = torch.rsqrt((y * y).mean(-1) - mean * mean + 1e-5)
+    out = (y - mean.unsqueeze(-1)) * rstd.unsqueeze(-1) * w.float() + b.float()
+    return out.to(torch.bfloat16), mean, rstd
+
+
+def mx_rmsnorm(aq, bq, sa, sb):
+    y = torch._scaled_mm(aq, bq.t(), sa, sb, out_dtype=torch.float32)
+    return (y * torch.rsqrt((y * y).mean(-1, keepdim=True) + 1e-5)).to(torch.bfloat16)
+
+
+def _norm_affine(n, device="cpu"):
+    g = torch.Generator().manual_seed(1)
+    return [(1.0 + 0.1 * torch.randn(n, generator=g)).bfloat16().to(device),
+            (0.1 * torch.randn(n, generator=g)).bfloat16().to(device)]
+
+
+def _collab(**kw):
+    return GemmConfig(
+        **{"block_m": 128, "block_n": 128, "block_k": 128, "stages": 3, "mainloop": "tlx_ops_collab", **kw})
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestScaledContraction(unittest.TestCase):
+    """Scale indexing, the frontend contract, eligibility and role reuse, on CPU."""
+
+    def test_unblocked_scales_follow_the_atom_byte_map(self):
+        rows, k = 200, 512
+        kc = k // 32
+        natural = torch.randint(0, 255, (rows, kc), dtype=torch.uint8, generator=torch.Generator().manual_seed(0))
+        rp, kp = 256, kc
+        blocked = torch.full((rp * kp, ), 127, dtype=torch.uint8)
+        for r in range(rows):
+            for c in range(kc):
+                atom = (r // 128) * (kp // 4) + c // 4
+                blocked[atom * 512 + (r % 32) * 16 + (r % 128 // 32) * 4 + c % 4] = natural[r, c]
+        got = semantic.mx_unblock_scales(blocked.view(torch.float8_e8m0fnu), rows, k)
+        self.assertTrue(torch.equal(got.view(torch.uint8), natural))
+
+    def test_scaled_mm_traces_to_a_scaled_contract(self):
+        xs, _ = _mx_inputs(256, 384, 512)
+        prog = semantic.trace(mx_mm, xs)
+        (c, ) = prog.contracts()
+        self.assertEqual(c.scales, ("sa", "sb"))
+        self.assertEqual(c.scale_format, semantic.MX_E4M3_E8M0_32_BLOCKED)
+        self.assertEqual(prog.values[c.out].dtype, torch.float32)
+        self.assertEqual([(op.fn, op.dtype) for op in prog.ops[1:]], [("cast", torch.bfloat16)])
+        # The bias is added in fp32 before the one rounding.
+        bias = torch.randn(384).bfloat16()
+        prog = rewrite.canonicalize(semantic.trace(mx_bias, xs + [bias]))
+        self.assertEqual([op.fn for op in prog.ops[1:]], ["cast", "add", "cast"])
+
+    def test_interpreter_decodes_each_block(self):
+        xs, a = _mx_inputs(200, 256, 256)
+        aq, bq, sa, sb = xs
+
+        def decode(q, s):
+            rows, k = q.shape
+            out = torch.empty(rows, k)
+            nat = semantic.mx_unblock_scales(s, rows, k).float()
+            for j in range(k // 32):
+                out[:, j * 32:(j + 1) * 32] = q[:, j * 32:(j + 1) * 32].float() * nat[:, j:j + 1]
+            return out
+
+        prog = semantic.trace(mx_mm, xs)
+        (got, ) = semantic.evaluate(prog, xs)
+        ref = (decode(aq, sa) @ decode(bq, sb).t()).bfloat16()
+        self.assertTrue(torch.equal(got, ref))
+        # Quantization error against the bf16 operands stays small.
+        self.assertLess(((ref.float() - a.float() @ (decode(bq, sb)).t()).abs().max() / ref.float().abs().max()).item(),
+                        0.1)
+
+    def test_unmodeled_scaled_mm_recipes_are_rejected(self):
+        xs, _ = _mx_inputs(256, 256, 256)
+        aq, bq, sa, sb = xs
+        cases = [
+            ("E4M3 operands only", lambda: semantic.trace(mx_mm, [aq.to(torch.float8_e5m2), bq, sa, sb])),
+            ("E8M0 block scales only", lambda: semantic.trace(
+                mx_mm, [aq, bq, torch.ones((), dtype=torch.float32),
+                        torch.ones((), dtype=torch.float32)])),
+            ("use_fast_accum", lambda: semantic.trace(
+                lambda a, b, x, y: torch._scaled_mm(a, b.t(), x, y, out_dtype=torch.bfloat16, use_fast_accum=True), xs,
+                list("abxy"))),
+            ("out_dtype",
+             lambda: semantic.trace(lambda a, b, x, y: torch._scaled_mm(a, b.t(), x, y), xs, list("abxy"))),
+        ]
+        for msg, trace in cases:
+            with self.subTest(msg), self.assertRaisesRegex(NotImplementedError, msg):
+                trace()
+        xs96, _ = _mx_inputs(256, 256, 128)
+        with self.assertRaisesRegex(NotImplementedError, "multiple of 128"):
+            semantic.trace(mx_mm, [xs96[0][:, :96], xs96[1][:, :96], xs96[2], xs96[3]])
+
+    def test_eligibility_names_each_missing_capability(self):
+        xs, _ = _mx_inputs(200, 512, 512)
+        prog = rewrite.canonicalize(semantic.trace(mx_mm, xs))
+        (c, ) = prog.contracts()
+        cases = [
+            (GemmConfig(128, 128, 128, 3), "tlx_ops_collab"),
+            (GemmConfig(128, 128, 128, 3, mainloop="tlx_ops"), "tlx_ops_collab"),
+            (_collab(block_m=64), "BLOCK_M must be 128"),
+            (_collab(block_n=64), "128-row scale atoms"),
+            (_collab(block_k=64), "BLOCK_K"),
+            (_collab(block_n=256, acc_buffers=2), "TMEM columns"),
+        ]
+        for cfg, msg in cases:
+            with self.subTest(msg), self.assertRaisesRegex(NotImplementedError, msg):
+                lower(prog, Strategy({c.out: cfg}))
+
+    def test_render_calls_the_mxfp8_roles_on_ragged_m(self):
+        xs, _ = _mx_inputs(200, 384, 512)
+        prog = rewrite.canonicalize(semantic.trace(mx_mm, xs))
+        (c, ) = prog.contracts()
+        for nc in (1, 2):
+            with self.subTest(num_ctas=nc):
+                lowered = lower(prog, Strategy({c.out: _collab(num_ctas=nc, epi_slices=2)}))
+                (launch, ) = lowered.launches
+                src = launch.kernel.render()
+                self.assertIn("_mx_process_tile_producer_inner(", src)
+                self.assertIn("_mx_process_tile_mma_inner(", src)
+                # The caller owns the accumulator protocol around the MXFP8 MMA role.
+                self.assertIn("tlx.barrier_wait(tmem_empty[cur], (wph) ^ 1)", src)
+                self.assertIn("tlx.tcgen05_commit(tmem_full[cur]" + (", two_ctas=True)" if nc == 2 else ")"), src)
+                # Ragged M: two 128-row scale atoms for 200 rows, four 128-value k atoms.
+                self.assertEqual(launch.desc_views["a_scale_desc"], "sa.view(torch.uint8).reshape(1, 2, 4, 2, 256)")
+                self.assertEqual(launch.desc_views["b_scale_desc"], "sb.view(torch.uint8).reshape(1, 3, 4, 2, 256)")
+                self.assertEqual(launch.descriptors["a_scale_desc"], ("sa", [1, 1, 1, 2, 256]))
+                self.assertEqual(launch.kernel.constexprs["NUM_TILES"], -(-2 // nc) * nc * 3)
+                self.assertIn(f"{prog.outputs[0]}_desc", render(lowered))
+
+    def test_config_space_is_the_mxfp8_roles_space(self):
+        xs, _ = _mx_inputs(200, 384, 512)
+        prog = rewrite.canonicalize(semantic.trace(mx_mm, xs))
+        (c, ) = prog.contracts()
+        cfgs = strategy._single_configs(prog, c, device_limits_or_default())
+        self.assertTrue(cfgs)
+        for cfg in cfgs:
+            self.assertEqual((cfg.block_m, cfg.mainloop), (128, "tlx_ops_collab"))
+            self.assertEqual(384 % cfg.block_n, 0)
+            self.assertEqual(cfg.block_k % 128, 0)
+            self.assertLessEqual(cfg.acc_buffers * cfg.block_n + 64, 512)
+        self.assertEqual({cfg.epi_warps for cfg in cfgs}, {4, 8})
+        # STREAM and SLAB take 16-bit operands only.
+        prog2 = rewrite.canonicalize(semantic.trace(mx_mm, xs))
+        self.assertTrue(all(len(u.names) == 1 for u in strategy.units(prog2, {})))
+
+    def test_approximate_sigmoid_is_a_bounded_variant(self):
+        xs, a = _mx_inputs(256, 256, 256)
+        prog = rewrite.canonicalize(semantic.trace(mx_se_block, xs + [a]))
+        found = {label.split(" ")[0]: (p, n) for label, p, n in strategy.variants(prog)}
+        p, n = found["approx_transcendentals"]
+        self.assertEqual(n, rewrite.Numerics.APPROXIMATE_INTRINSIC)
+        self.assertTrue(n.needs_accuracy_check)
+        self.assertIn("sigmoid_approx", [op.fn for op in p.ops if hasattr(op, "fn")])
+        ref = semantic.evaluate(prog, xs + [a])
+        for got, want in zip(semantic.evaluate(p, xs + [a]), ref):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_approximate_silu_is_sampled_only(self):
+        xs, _ = _mx_inputs(256, 256, 256)
+        prog = rewrite.canonicalize(semantic.trace(mx_bf16_gates, xs))
+        approx = [(label, p) for label, p, _ in strategy.variants(prog) if label.startswith("approx")]
+        self.assertEqual([label.split(":")[0] for label, _ in approx], ["approx_transcendentals [bounded]"])
+        fns = [op.fn for op in approx[0][1].ops if hasattr(op, "fn")]
+        self.assertIn("sigmoid_approx", fns)
+        self.assertIn("silu", fns)
+        sampled = [label for label, _, _ in strategy.variants(prog, allow_sampled=True) if "[sampled]" in label]
+        self.assertEqual(len(sampled), 1)
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestReductionCluster(unittest.TestCase):
+    """Row epilogues whose n tiles span a CTA cluster (DSMEM exchange of row partials), on CPU."""
+
+    def _lower(self, fn, xs, **kw):
+        prog = rewrite.canonicalize(semantic.trace(fn, xs))
+        (c, ) = prog.contracts()
+        cfg = _collab(row_epilogue=True, prefetch_epilogue=False, epi_slices=2, **kw)
+        return prog, lower(prog, Strategy({c.out: cfg}))
+
+    def test_render_exchanges_row_partials_across_the_cluster(self):
+        xs, _ = _mx_inputs(200, 512, 256)
+        prog, lowered = self._lower(mx_layernorm, xs + _norm_affine(512), block_n=256, acc_buffers=1, reduce_ctas=2)
+        (launch, ) = lowered.launches
+        src = render(lowered)
+        self.assertEqual(launch.kernel.num_ctas, 2)
+        self.assertIn("ctas_per_cga=(2, 1, 1)", src)
+        self.assertIn('red_bars = tlx.alloc_barriers(num_barriers=2, arrive_count=1, scope="cluster")', src)
+        # One exchange carries both level-0 partials (sum and sum of squares) to the one peer.
+        self.assertEqual(src.count("tlx.barrier_expect_bytes(red_bars[xb], 1024)"), 1)
+        self.assertEqual(src.count("tlx.async_remote_shmem_store("), 2)
+        # N-inner tiles, a cluster-multiple stride, ragged rows masked, row vectors stored by rank 0 only.
+        self.assertEqual(launch.kernel.constexprs["GROUP_M"], 1)
+        self.assertEqual(launch.kernel.constexprs["NUM_SMS"] % 2, 0)
+        self.assertIn("rmask = rows < 200", src)
+        self.assertIn("if reduce_rank == 0:", src)
+        self.assertIn("mask=rmask[:, None]", src)
+
+    def test_each_reduction_level_is_one_exchange(self):
+        x, w, b, g, be = _gemm_norm_inputs(m=256, n=512)
+        _, lowered = self._lower(linear_layernorm, [x, w, b, g, be], block_n=128, stages=2, reduce_ctas=4)
+        src = render(lowered)
+        # Centered variance: the mean, then the variance, each summed across 4 ranks.
+        self.assertEqual(src.count("tlx.barrier_wait(red_bars[xb], (xc // 2) & 1)"), 2)
+        self.assertIn("ctas_per_cga=(4, 1, 1)", src)
+
+    def test_cluster_eligibility(self):
+        xs, _ = _mx_inputs(256, 512, 256)
+        prog = rewrite.canonicalize(semantic.trace(mx_rmsnorm, xs))
+        (c, ) = prog.contracts()
+        cases = [
+            (_collab(block_n=256, acc_buffers=1, reduce_ctas=2), "row epilogue only"),
+            (_collab(block_n=128, reduce_ctas=2, row_epilogue=True, prefetch_epilogue=False), "to cover n=512"),
+        ]
+        for cfg, msg in cases:
+            with self.subTest(msg), self.assertRaisesRegex(NotImplementedError, msg):
+                lower(prog, Strategy({c.out: cfg}))
+        x, w, b, g, be = _gemm_norm_inputs(m=256, n=512)
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, [x, w, b, g, be]))
+        (c, ) = prog.contracts()
+        for ml in ("own", "tlx_ops"):
+            cfg = GemmConfig(128, 256, 128, 2, row_epilogue=True, prefetch_epilogue=False, reduce_ctas=2, mainloop=ml)
+            with self.subTest(ml), self.assertRaisesRegex(NotImplementedError, "collaborative roles"):
+                lower(prog, Strategy({c.out: cfg}))
+
+    def test_config_space_offers_clusters_last(self):
+        xs, _ = _mx_inputs(256, 512, 256)
+        prog = rewrite.canonicalize(semantic.trace(mx_rmsnorm, xs))
+        (c, ) = prog.contracts()
+        cfgs = strategy._single_configs(prog, c, device_limits_or_default())
+        rcs = [cfg.reduce_ctas for cfg in cfgs]
+        self.assertEqual({(cfg.block_n, cfg.reduce_ctas) for cfg in cfgs if cfg.reduce_ctas > 1}, {(256, 2), (128, 4)})
+        self.assertEqual(rcs, sorted(rcs))
+        self.assertTrue(all(cfg.group_m == 1 and cfg.row_epilogue for cfg in cfgs if cfg.reduce_ctas > 1))
+
+
+def device_limits_or_default():
+    from triton.language.extra.tlx.hw.resources import BLACKWELL_LIMITS
+
+    return BLACKWELL_LIMITS
+
+
+@unittest.skipUnless(HAS_NEXT and _is_blackwell(), _WHY or "requires a Blackwell GPU")
+class TestScaledBlackwell(unittest.TestCase):
+    """MXFP8 kernels against the block-decoding interpreter and cuBLAS ``_scaled_mm``."""
+
+    def _check(self, fn, xs, cfg):
+        prog = rewrite.canonicalize(semantic.trace(fn, xs))
+        (c, ) = prog.contracts()
+        out = api.build(prog, Strategy({c.out: cfg}))(*xs)
+        tols = api.output_tolerances(prog)
+        for name, ref in (("interpreter", semantic.evaluate(prog, xs)), ("cuBLAS", fn(*xs))):
+            ratio, why = api.check_outputs(out, ref, tols)
+            self.assertLessEqual(ratio, 1.0, f"{name}: {why}")
+
+    def test_scaled_gemm_configs(self):
+        for m in (256, 200):
+            xs, _ = _mx_inputs(m, 384, 512, "cuda")
+            for cfg in (_collab(epi_slices=2), _collab(num_ctas=2, epi_slices=2), _collab(block_k=256, stages=2),
+                        _collab(block_n=128, epilogue_store="desc", epi_warps=8)):
+                with self.subTest(m=m, cfg=cfg):
+                    self._check(mx_mm, xs, cfg)
+
+    def test_scaled_split_k(self):
+        xs, _ = _mx_inputs(256, 256, 2048, "cuda")
+        prog = rewrite.canonicalize(semantic.trace(mx_mm, xs))
+        (c, ) = prog.contracts()
+        s = Strategy({c.out: _collab(split_k=4, prefetch_epilogue=False)})
+        ratio, why = api.check_outputs(api.build(prog, s)(*xs), mx_mm(*xs), [2e-2])
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_fused_epilogues(self):
+        xs, a = _mx_inputs(200, 256, 256, "cuda")
+        bias = torch.randn(256, device="cuda").bfloat16()
+        self._check(mx_bias, xs + [bias], _collab(num_ctas=2, epi_slices=2))
+        self._check(mx_se_block, xs + [a], _collab(epi_slices=2))
+
+    def test_reduction_cluster_norms(self):
+        for m, n, bn in ((256, 512, 256), (200, 512, 128), (300, 1024, 128)):
+            xs, _ = _mx_inputs(m, n, 256, "cuda")
+            for fn, extra in ((mx_rmsnorm, []), (mx_layernorm, _norm_affine(n, "cuda"))):
+                for ew in (4, 8):
+                    cfg = _collab(block_n=bn, acc_buffers=512 // bn - 1, row_epilogue=True, prefetch_epilogue=False,
+                                  epi_slices=2, reduce_ctas=n // bn, epi_warps=ew)
+                    with self.subTest(m=m, n=n, fn=fn.__name__, epi_warps=ew):
+                        self._check(fn, xs + extra, cfg)
+
+    def test_reduction_cluster_bf16_two_levels(self):
+        x, w, b, g, be = (t.cuda() for t in _gemm_norm_inputs(m=512, n=512))
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, [x, w, b, g, be]))
+        (c, ) = prog.contracts()
+        cfg = _collab(block_n=128, stages=2, row_epilogue=True, prefetch_epilogue=False, epi_slices=2, reduce_ctas=4)
+        out = api.build(prog, Strategy({c.out: cfg}))(x, w, b, g, be)
+        ratio, why = api.check_outputs(out, linear_layernorm(x, w, b, g, be), api.output_tolerances(prog))
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def _approx_build(self, fn, xs):
+        prog = rewrite.canonicalize(semantic.trace(fn, xs))
+        (c, ) = prog.contracts()
+        (p, ) = [p for label, p, _ in strategy.variants(prog, allow_sampled=True) if "silu ops" in label]
+        self.assertIn("silu_approx", [op.fn for op in p.ops if hasattr(op, "fn")])
+        return prog, api.build(p, Strategy({c.out: _collab(epi_slices=2)}))(*xs)
+
+    def test_approximate_gates_on_bf16(self):
+        xs, _ = _mx_inputs(256, 256, 256, "cuda")
+        prog, out = self._approx_build(mx_bf16_gates, xs)
+        ratio, why = api.check_outputs(out, mx_bf16_gates(*xs), api.output_tolerances(prog))
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_approximate_silu_error_bound(self):
+        xs, _ = _mx_inputs(256, 256, 256, "cuda")
+        _, (got, z) = self._approx_build(mx_wide_silu, xs)
+        self.assertLess(z.min().item(), -30.0)
+        want = torch.nn.functional.silu(z.double())
+        # |x| * 2^-12 from the gate, plus fp32 rounding.
+        err = (got.double() - want).abs() - z.double().abs() * 2**-12
+        self.assertLessEqual(err.max().item(), 1e-3)
+
+    def test_autotuned_plan_and_approximate_sigmoid(self):
+        xs, a = _mx_inputs(1024, 256, 256, "cuda")
+        plan = api.compose(mx_se_block, xs + [a], per_unit=2)
+        ratio, why = api.check_outputs(plan(*xs, a), mx_se_block(*xs, a), [2e-2, 2e-2])
+        self.assertLessEqual(ratio, 1.0, why)
+        self.assertTrue(any(label.startswith("[approx_transcendentals") for label, _ in plan.timings))
 
 
 if __name__ == "__main__":
