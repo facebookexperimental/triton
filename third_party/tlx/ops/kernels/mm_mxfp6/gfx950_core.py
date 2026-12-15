@@ -12,6 +12,42 @@ each MFMA stage runs two quadrant products (16 MFMAs) per K tile:
 and a K tile takes four pipeline stages instead of eight. The program is
 persistent: the copy stream runs ahead across tile boundaries, so a tile's first
 K tiles load under the previous tile's last ones and its epilogue stores.
+
+The program loops over work items, each a 256x256 tile and a range of K tiles,
+given by the COUNT and ITEM hooks, and hands each item's accumulators to the
+EPILOGUE hook. The defaults run whole tiles with a BF16 store; split-K, Stream-K
+or other schedules plug in their own hooks.
+
+Hook contract
+-------------
+
+M and N must be whole 256x256 tiles and K a multiple of 128, whatever schedule
+runs; ``launch`` checks that much. Beyond it the kernel trusts the hooks, since
+it can't check a schedule it only evaluates on device:
+
+- ``COUNT`` and ``ITEM`` must be pure arithmetic. The kernel calls ``ITEM`` for
+  the current item and the next one on every iteration, and once in the
+  prologue, so a hook that read memory or depended on when it ran could hand
+  back two different answers for the same item.
+- Every item ``n < COUNT(cta)`` must satisfy ``0 <= pm < M // 256``,
+  ``0 <= pn < N // 256``, ``nk >= 1`` and ``0 <= k0`` with
+  ``k0 + nk <= K // 128``. Padding to whole groups of four happens inside the
+  kernel, so an item must not ask for K tiles past the end of K itself.
+- ``ITEM(cta, 0)`` runs even for a program with no items, because the prologue
+  copies need a tile to point at. Its arithmetic must therefore be safe for an
+  idle ``cta`` -- no division by a count that can be zero -- but its result
+  doesn't matter: the kernel zeroes ``pm``, ``pn``, ``k0`` and ``nk`` when the
+  program is idle, so a garbage ``nk`` can't unmask scale reads past a short K.
+
+The kernel barriers before calling ``EPILOGUE``, so ``buf0`` and ``buf1`` are
+free when the hook starts and it doesn't need a barrier of its own first. Two
+DMA groups for the next item are still in flight at that point -- its A-bottom
+K tile and its A-top/B-left/B-right for the tile after -- aimed at slots other
+than the two the hook holds. A hook must leave that stream alone: no async
+loads of its own, no committing or waiting groups, and no LDS beyond ``buf0``
+and ``buf1``. Barriers inside the hook are fine and are how it orders its own
+writes to those buffers against its reads, as long as every wave reaches them;
+the kernel barriers again when the hook returns.
 """
 
 import torch
@@ -32,12 +68,16 @@ _COPY_SCALE4 = tlx.layout(shape=((2, ) * 9, (4, 2)), stride=((4, 8, 16, 32, 64, 
 
 @triton.jit
 def _scale_off(K: tl.constexpr, BLOCKED: tl.constexpr):
+    """Copy offsets of one scale group, and the group's K tile of each element."""
+    rows = tl.arange(0, 256)[:, None]
     if BLOCKED:
         off, _ = _g._scale_off_blk(256, _COPY_SCALE_BLK, K)
+        tile = tlx.require_layout(tl.arange(0, 8)[None, :] // 4 + 0 * rows, _COPY_SCALE_BLK)
     else:
-        rows = tl.arange(0, 256)[:, None]
-        off = tlx.require_layout(rows * (K // 32) + tl.arange(0, 16)[None, :], _COPY_SCALE4)
-    return off
+        cols = tl.arange(0, 16)[None, :]
+        off = tlx.require_layout(rows * (K // 32) + cols, _COPY_SCALE4)
+        tile = tlx.require_layout(cols // 4 + 0 * rows, _COPY_SCALE4)
+    return off, tile
 
 
 @triton.jit
@@ -170,10 +210,17 @@ def _halves(acc):
 
 
 @triton.jit
-def _store_pair(acc, buf0, buf1, C, row0: tl.constexpr, col0: tl.constexpr, N: tl.constexpr):
-    """Store a quadrant's two halves through ``buf0`` and ``buf1`` as full 256-byte rows."""
+def _store_pair(acc, buf0, buf1, C, row0: tl.constexpr, col0: tl.constexpr, N: tl.constexpr,
+                first: tl.constexpr = False):
+    """Store a quadrant's two halves through ``buf0`` and ``buf1`` as full 256-byte rows.
+
+    The kernel already barriered before the epilogue, so the first pair doesn't
+    need one; later pairs do, to order the previous pair's reads of the buffers
+    against these writes.
+    """
     h0, h1 = _halves(acc)
-    tl.debug_barrier()
+    if not first:
+        tl.debug_barrier()
     tlx.local_store(buf0, h0)
     tlx.local_store(buf1, h1)
     tl.debug_barrier()
@@ -202,20 +249,71 @@ def _pad_first(tau_mod4: tl.constexpr):
 
 
 @triton.jit
-def _src(base, cur, nxt, tau, KT: tl.constexpr, last, tau_mod4: tl.constexpr):
-    """Byte address of K tile ``tau`` of this tile (``cur`` row base), or of the next tile when it runs past."""
-    shift: tl.constexpr = -8 if tau_mod4 == 3 else 0
-    return tl.where(last & (tau >= KT), base + nxt + (tau - KT) * 96, base + cur + tau * 96) + shift
+def _src(base, cur, nxt, k0, k0n, tau, nkp, last, KT: tl.constexpr, tau_mod4: tl.constexpr):
+    """Byte address of item K tile ``tau`` (``cur`` row base, first K tile ``k0``), or of the next item's K tile
+    ``tau - nkp`` when it runs past this item's ``nkp`` tiles. Tiles past the end of K read the last K tile: they
+    pad an item to whole groups of four and get zero scales (see ``_scale_copy``), so which bytes they read
+    doesn't matter, only that the address stays inside the operand.
+
+    The pad-first shift therefore belongs to the tile that was asked for, not to
+    the one the clamp lands on. At K=128 the fourth padding tile clamps to tile
+    0, and keeping its ``-8`` would copy row 0 of block 0 from before the
+    tensor; the same applies to any clamped tile, so a clamped copy simply
+    drops the shift. An unclamped pad-first tile is at least tile 3 of its
+    item, which puts its window well inside its row.
+    """
+    is_next = last & (tau >= nkp)
+    requested = tl.where(is_next, k0n + tau - nkp, k0 + tau)
+    tile = tl.minimum(requested, KT - 1)
+    shift = tl.where(tile == requested, -8, 0) if tau_mod4 == 3 else 0
+    return tl.where(is_next, base + nxt + tile * 96, base + cur + tile * 96) + shift
 
 
 @triton.jit
-def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr,
-                     GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr,
-                     BLOCKED: tl.constexpr = False):
+def _scale_copy(sa_buf, sb_buf, SA, SB, pm, pn, start, nvalid, K: tl.constexpr, BLOCKED: tl.constexpr, s_off, s_tile):
+    """Copy the scale group of K tiles ``start, start + 1, ...``; tiles at or past ``nvalid`` get zero scales,
+    so the K tiles that pad an item to whole groups add nothing (2^-127 * 2^-127 scaled products underflow to 0)."""
+    mask = s_tile < nvalid
+    zeros = (s_tile * 0).to(tl.uint8)
+    tlx.buffer_load_to_local(sa_buf, _scale_src(SA, pm, start, K, BLOCKED), s_off, mask=mask, other=zeros)
+    tlx.buffer_load_to_local(sb_buf, _scale_src(SB, pn, start, K, BLOCKED), s_off, mask=mask, other=zeros)
+
+
+@triton.jit
+def tile_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+               P1: tl.constexpr, P2: tl.constexpr):
+    """Default COUNT: whole 256x256 tiles over all of K, tiles cta, cta + GRID, ... (P0 = GROUP_M)."""
+    return (M // 256 * (N // 256) - cta + GRID - 1) // GRID
+
+
+@triton.jit
+def tile_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+              P1: tl.constexpr, P2: tl.constexpr):
+    """Default ITEM: tile (pm, pn) of work item ``n`` with its K-tile range [k0, k0 + nk)."""
+    tl.static_assert(M // 256 * (N // 256) % 8 == 0)
+    pm, pn = _tile_pm_pn(cta + n * GRID, M, N, P0)
+    return pm, pn, 0, K // 128
+
+
+@triton.jit
+def store_tile(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr, N: tl.constexpr,
+               K: tl.constexpr, P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr, buf0, buf1):
+    """Default EPILOGUE: BF16 tile store. ``buf0`` and ``buf1`` are two free (64, 128) BF16 LDS views."""
+    Ct = C + pm.to(tl.int64) * 256 * N + pn * 256
+    _store_pair(acc_tl, buf0, buf1, Ct, 0, 0, N, first=True)
+    _store_pair(acc_bl, buf0, buf1, Ct, 128, 0, N)
+    _store_pair(acc_tr, buf0, buf1, Ct, 0, 128, N)
+    _store_pair(acc_br, buf0, buf1, Ct, 128, 128, N)
+
+
+@triton.jit
+def _gemm_mxfp6_core(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr,
+                     A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr, COUNT: tl.constexpr,
+                     ITEM: tl.constexpr, EPILOGUE: tl.constexpr, P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr):
+    """Program ``cta`` runs work items 0 .. COUNT(cta, ...) - 1; ITEM(cta, n, ...) gives item ``n``'s tile and
+    K-tile range (pm, pn, k0, nk), any nk >= 1, and EPILOGUE(...) consumes its four accumulators (see
+    ``tile_count``, ``tile_item`` and ``store_tile``). WS and LOCKS are passed through to the hooks."""
     KT: tl.constexpr = K // 128
-    tl.static_assert(KT % 4 == 0)
-    grid_mn: tl.constexpr = M // 256 * (N // 256)
-    tl.static_assert(grid_mn % 8 == 0)
     at_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
     ab_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
     bl_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
@@ -229,7 +327,7 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
     else:
         sa_s = tlx.local_alloc((256, 16), tl.uint8, 2)
         sb_s = tlx.local_alloc((256, 16), tl.uint8, 2)
-    s_off = _scale_off(K, BLOCKED)
+    s_off, s_tile = _scale_off(K, BLOCKED)
     rows = tl.arange(0, 128)
     slots = tl.arange(0, 128)
     data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
@@ -237,41 +335,52 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
     cta = tl.program_id(0)
     # A runtime zero: views at runtime buffer indices address their reads from one register plus immediates.
     zero = (cta >= GRID).to(tl.int32)
-    n_mine = (grid_mn - cta + GRID - 1) // GRID
-    pm, pn = _tile_pm_pn(cta, M, N, GROUP_M)
-    a_cur = pm.to(tl.int64) * 256 * K
-    b_cur = pn.to(tl.int64) * 256 * K
+    n_mine = COUNT(cta, M, N, K, GRID, P0, P1, P2)
+    pm, pn, k0, nk = ITEM(cta, 0, M, N, K, GRID, P0, P1, P2)
+    # A program without items still runs the prologue copies: point them at the first
+    # tile, with nk zeroed too, since nk is the scale copy's mask and a garbage value
+    # from a meaningless item would unmask scale reads past a short K.
+    idle = n_mine <= 0
+    pm = tl.where(idle, 0, pm)
+    pn = tl.where(idle, 0, pn)
+    k0 = tl.where(idle, 0, k0)
+    nk = tl.where(idle, 0, nk)
+    a_cur = pm.to(tl.int64) * 256 * K + k0 * 96
+    b_cur = pn.to(tl.int64) * 256 * K + k0 * 96
+    t1 = tl.minimum(k0 + 1, KT - 1) - k0
 
     # Prologue: K tile 0's A-top/B-left/B-right (+ its scale group), A-bottom 0, then K tile 1's
     # A-top/B-left/B-right, in steady-state group order.
     tlx.buffer_load_to_local(at_s[0], A + a_cur, data_off, contiguity=16)
     tlx.buffer_load_to_local(bl_s[0], B + b_cur, data_off, contiguity=16)
     tlx.buffer_load_to_local(br_s[0], B + b_cur + 128 * K, data_off, contiguity=16)
-    tlx.buffer_load_to_local(sa_s[0], _scale_src(SA, pm, 0, K, BLOCKED), s_off)
-    tlx.buffer_load_to_local(sb_s[0], _scale_src(SB, pn, 0, K, BLOCKED), s_off)
+    _scale_copy(sa_s[0], sb_s[0], SA, SB, pm, pn, k0, nk, K, BLOCKED, s_off, s_tile)
     tlx.async_load_commit_group()
     tlx.buffer_load_to_local(ab_s[0], A + a_cur + 128 * K, data_off, contiguity=16)
     tlx.async_load_commit_group()
-    tlx.buffer_load_to_local(at_s[1], A + a_cur + 96, data_off, contiguity=16)
-    tlx.buffer_load_to_local(bl_s[1], B + b_cur + 96, data_off, contiguity=16)
-    tlx.buffer_load_to_local(br_s[1], B + b_cur + 128 * K + 96, data_off, contiguity=16)
+    tlx.buffer_load_to_local(at_s[1], A + a_cur + t1 * 96, data_off, contiguity=16)
+    tlx.buffer_load_to_local(bl_s[1], B + b_cur + t1 * 96, data_off, contiguity=16)
+    tlx.buffer_load_to_local(br_s[1], B + b_cur + 128 * K + t1 * 96, data_off, contiguity=16)
     tlx.async_load_commit_group()
     tlx.async_load_wait_group(2)
     tl.debug_barrier()
-    a_top, k0 = _ua(tlx.local_view(at_s, zero))
-    b_left, k1 = _ub(tlx.local_view(bl_s, zero))
-    b_right, k2 = _ub(tlx.local_view(br_s, zero))
-    _keep(k0)
-    _keep(k1)
-    _keep(k2)
+    a_top, w0 = _ua(tlx.local_view(at_s, zero))
+    b_left, w1 = _ub(tlx.local_view(bl_s, zero))
+    b_right, w2 = _ub(tlx.local_view(br_s, zero))
+    _keep(w0)
+    _keep(w1)
+    _keep(w2)
     sa_t = _sc(tlx.local_view(sa_s, zero), 0, 0, _SCALE_A)
     sb_l = _sc(tlx.local_view(sb_s, zero), 0, 0, _SCALE_B)
     sb_r = _sc(tlx.local_view(sb_s, zero), 1, 0, _SCALE_B)
 
+    # Parity of the current natural scale group; groups count on across items.
+    qbase = zero
     for n in range(0, n_mine):
-        v = cta + n * GRID
-        pm, pn = _tile_pm_pn(v, M, N, GROUP_M)
-        pm_n, pn_n = _tile_pm_pn(tl.where(n + 1 < n_mine, v + GRID, v), M, N, GROUP_M)
+        pm, pn, k0, nk = ITEM(cta, n, M, N, K, GRID, P0, P1, P2)
+        pm_n, pn_n, k0n, nkn = ITEM(cta, tl.minimum(n + 1, n_mine - 1), M, N, K, GRID, P0, P1, P2)
+        # K tiles run in groups of four; the ones past nk are padding with zero scales.
+        nkp = (nk + 3) // 4 * 4
         a_cur = pm.to(tl.int64) * 256 * K
         b_cur = pn.to(tl.int64) * 256 * K
         a_nxt = pm_n.to(tl.int64) * 256 * K
@@ -280,10 +389,9 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
         acc_bl = tl.zeros((128, 128), tl.float32)
         acc_tr = tl.zeros((128, 128), tl.float32)
         acc_br = tl.zeros((128, 128), tl.float32)
-        for it in tl.range(0, KT // 4, num_stages=1):
-            last = it == KT // 4 - 1
-            # Parity of this body's scale quad (natural scales; quads count on across tiles).
-            qpar = (n * (KT // 4) + it) % 2
+        for it in tl.range(0, nkp // 4, num_stages=1):
+            last = it == nkp // 4 - 1
+            qpar = (qbase + it) % 2
             for u in tl.static_range(4):
                 t = 4 * it + u
                 s = zero + u % 2
@@ -297,14 +405,15 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
                     acc_tl = _dot(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl)
                     acc_tr = _dot(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr)
                     tlx.amd_sched_barrier(0)
-                    tlx.buffer_load_to_local(tlx.local_view(ab_s, 1 - u % 2),
-                                             _src(A + 128 * K, a_cur, a_nxt, t + 1, KT, last, (u + 1) % 4), data_off,
-                                             contiguity=16)
+                    tlx.buffer_load_to_local(
+                        tlx.local_view(ab_s, 1 - u % 2),
+                        _src(A + 128 * K, a_cur, a_nxt, k0, k0n, t + 1, nkp, last, KT, (u + 1) % 4), data_off,
+                        contiguity=16)
                     tlx.async_load_commit_group()
                 with tlx.warp_pipeline_stage("mem", priority=1):
                     sa_b = _sc(tlx.local_view(sa_s, sc_cur), 1, u % SQ, _SCALE_A)
-                    a_bot, kb = _ua(tlx.local_view(ab_s, s), _pad_first(u))
-                    _keep(kb)
+                    a_bot, wb = _ua(tlx.local_view(ab_s, s), _pad_first(u))
+                    _keep(wb)
                 tlx.async_load_wait_group(1)
                 # Stage 3: bl, br | refill A-top/B-left/B-right with K tile t + 2 (+ the scale group it starts).
                 with tlx.warp_pipeline_stage("mfma", priority=0):
@@ -312,29 +421,33 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
                     acc_br = _dot(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br)
                     tlx.amd_sched_barrier(0)
                     tlx.buffer_load_to_local(tlx.local_view(at_s, u % 2),
-                                             _src(A, a_cur, a_nxt, t + 2, KT, last, (u + 2) % 4), data_off,
-                                             contiguity=16)
+                                             _src(A, a_cur, a_nxt, k0, k0n, t + 2, nkp, last, KT, (u + 2) % 4),
+                                             data_off, contiguity=16)
                     tlx.buffer_load_to_local(tlx.local_view(bl_s, u % 2),
-                                             _src(B, b_cur, b_nxt, t + 2, KT, last, (u + 2) % 4), data_off,
-                                             contiguity=16)
-                    tlx.buffer_load_to_local(tlx.local_view(br_s, u % 2),
-                                             _src(B + 128 * K, b_cur, b_nxt, t + 2, KT, last, (u + 2) % 4), data_off,
-                                             contiguity=16)
+                                             _src(B, b_cur, b_nxt, k0, k0n, t + 2, nkp, last, KT, (u + 2) % 4),
+                                             data_off, contiguity=16)
+                    tlx.buffer_load_to_local(
+                        tlx.local_view(br_s, u % 2),
+                        _src(B + 128 * K, b_cur, b_nxt, k0, k0n, t + 2, nkp, last, KT, (u + 2) % 4), data_off,
+                        contiguity=16)
                     if (u + 2) % SQ == 0:
-                        if u == 2:
-                            nsa = tl.where(last, _scale_src(SA, pm_n, 0, K, BLOCKED),
-                                           _scale_src(SA, pm, t + 2, K, BLOCKED))
-                            nsb = tl.where(last, _scale_src(SB, pn_n, 0, K, BLOCKED),
-                                           _scale_src(SB, pn, t + 2, K, BLOCKED))
-                        else:
-                            nsa = _scale_src(SA, pm, t + 2, K, BLOCKED)
-                            nsb = _scale_src(SB, pn, t + 2, K, BLOCKED)
                         if SQ == 2:
                             sdst = zero + 1 - u // 2
                         else:
                             sdst = zero + 1 - qpar
-                        tlx.buffer_load_to_local(tlx.local_view(sa_s, sdst), nsa, s_off)
-                        tlx.buffer_load_to_local(tlx.local_view(sb_s, sdst), nsb, s_off)
+                        if u == 2:
+                            # The group after this body: the next item's first one past the last body.
+                            g_m = tl.where(last, pm_n, pm)
+                            g_n = tl.where(last, pn_n, pn)
+                            g_start = tl.where(last, k0n, k0 + t + 2)
+                            g_valid = tl.where(last, nkn, nk - t - 2)
+                        else:
+                            g_m = pm
+                            g_n = pn
+                            g_start = k0 + t + 2
+                            g_valid = nk - t - 2
+                        _scale_copy(tlx.local_view(sa_s, sdst), tlx.local_view(sb_s, sdst), SA, SB, g_m, g_n, g_start,
+                                    g_valid, K, BLOCKED, s_off, s_tile)
                     tlx.async_load_commit_group()
                 with tlx.warp_pipeline_stage("mem", priority=1):
                     s_n = zero + (u + 1) % 2
@@ -347,50 +460,73 @@ def _gemm_mxfp6_core(A, B, C, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.co
                     sa_t = _sc(tlx.local_view(sa_s, sc_n), 0, (u + 1) % SQ, _SCALE_A)
                     sb_l = _sc(tlx.local_view(sb_s, sc_n), 0, (u + 1) % SQ, _SCALE_B)
                     sb_r = _sc(tlx.local_view(sb_s, sc_n), 1, (u + 1) % SQ, _SCALE_B)
-                    a_top, k0 = _ua(tlx.local_view(at_s, s_n), _pad_first((u + 1) % 4))
-                    b_left, k1 = _ub(tlx.local_view(bl_s, s_n), _pad_first((u + 1) % 4))
-                    b_right, k2 = _ub(tlx.local_view(br_s, s_n), _pad_first((u + 1) % 4))
-                    _keep(k0)
-                    _keep(k1)
-                    _keep(k2)
+                    a_top, w0 = _ua(tlx.local_view(at_s, s_n), _pad_first((u + 1) % 4))
+                    b_left, w1 = _ub(tlx.local_view(bl_s, s_n), _pad_first((u + 1) % 4))
+                    b_right, w2 = _ub(tlx.local_view(br_s, s_n), _pad_first((u + 1) % 4))
+                    _keep(w0)
+                    _keep(w1)
+                    _keep(w2)
 
-        tile_off = pm.to(tl.int64) * 256 * N + pn * 256
-        # Slot 0 of A-top and B-left hold the next tile's K tile 0, already in registers (refilled in its stage 3).
+        # Slot 0 of A-top and B-left hold the next item's K tile 0, already in registers (refilled in its stage 3).
         buf0 = tlx.local_reinterpret(tlx.local_view(at_s, zero), tl.bfloat16, [64, 128], layout=_HALF_LDS)
         buf1 = tlx.local_reinterpret(tlx.local_view(bl_s, zero), tl.bfloat16, [64, 128], layout=_HALF_LDS)
-        Ct = C + tile_off
-        _store_pair(acc_tl, buf0, buf1, Ct, 0, 0, N)
-        _store_pair(acc_bl, buf0, buf1, Ct, 128, 0, N)
-        _store_pair(acc_tr, buf0, buf1, Ct, 0, 128, N)
-        _store_pair(acc_br, buf0, buf1, Ct, 128, 128, N)
+        # The hook's buffers are free on entry: every wave has finished reading those
+        # slots into registers. Two DMA groups for the next item stay in flight, aimed
+        # at other slots, and the hook must not touch the async stream.
         tl.debug_barrier()
+        EPILOGUE(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M, N, K, P0, P1, P2, buf0, buf1)
+        tl.debug_barrier()
+        qbase = (qbase + nkp // 4) % 2
     tlx.async_load_wait_group(0)
 
 
 def supports(M, N, K, sf_layout, split_k=1):
-    """Shapes the kernel handles: whole 256x256 tiles, a multiple of 8 of them, and K in whole groups of
-    four 128-deep tiles, natural or cuBLAS-blocked scales, without split-K."""
+    """Shapes the default route takes: whole 256x256 tiles, a multiple of 8 of them, and K in whole groups of
+    four 128-deep tiles, natural or cuBLAS-blocked scales, without split-K. ``launch`` itself accepts any
+    whole-tile shape with K a multiple of 128, since a custom schedule supplies its own items."""
     return (split_k == 1 and sf_layout in ("natural", "cublas_blocked") and M % 256 == 0 and N % 256 == 0
             and K % 512 == 0 and (M // 256) * (N // 256) % 8 == 0)
 
 
-def launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m=4):
+def launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m=4, *, grid=None, count=tile_count,
+           item=tile_item, epilogue=store_tile, params=None, ws=None, locks=None):
+    """Run ``a @ b.T`` into ``out``. The defaults run whole tiles over all of K with a BF16 store; ``count``,
+    ``item``, ``epilogue``, ``params`` (P0, P1, P2), ``ws`` and ``locks`` plug in other work schedules, under
+    the hook contract at the top of this module.
+
+    A non-default epilogue must pass ``ws``, and one that uses ``LOCKS`` must pass
+    ``locks`` too; a hook that never touches its workspace can pass a one-element
+    fp32 tensor. Triton needs a real pointer for either argument, and defaulting
+    them to the BF16 output would let a hook that forgot its workspace compile
+    against ``out`` instead of failing here.
+    """
     M, K = a.shape
     N = b.shape[0]
-    # The kernel derives its tile grid by floor division, so an unsupported shape
-    # would silently compute the truncated grid and leave the remainder of `out`
-    # untouched. Reject it here instead; callers that already checked supports()
-    # pay one comparison chain.
+    # The kernel derives tile counts by floor division and the hooks are only
+    # evaluated on device, so reject here what can be checked cheaply on the host.
     if b.shape[1] != K or tuple(out.shape) != (M, N):
         raise ValueError(f"gfx950_core: a {(M, K)}, b {tuple(b.shape)} and out {tuple(out.shape)} do not agree")
-    if not supports(M, N, K, "cublas_blocked" if blocked else "natural"):
-        raise ValueError(f"gfx950_core does not support M={M}, N={N}, K={K}: it needs whole 256x256 tiles, a "
-                         "multiple of 8 of them, and K a multiple of 512")
+    if M % 256 or N % 256 or K % 128 or K < 128:
+        raise ValueError(f"gfx950_core does not support M={M}, N={N}, K={K}: M and N must be whole 256x256 "
+                         "tiles and K a positive multiple of 128")
+    if item is tile_item and (M // 256) * (N // 256) % 8:
+        raise ValueError(f"gfx950_core's default schedule needs a multiple of 8 tiles, got {M // 256}x{N // 256}")
+    if epilogue is not store_tile and ws is None:
+        raise ValueError("gfx950_core: a non-default epilogue must pass ws (and locks, if it uses them)")
     if group_m < 1:
         raise ValueError(f"gfx950_core: group_m must be positive, got {group_m}")
-    cu_count = torch.cuda.get_device_properties(a.device).multi_processor_count
-    grid = min(M // 256 * (N // 256), cu_count)
-    return _gemm_mxfp6_core[(grid, )](a, b, out, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K, grid,
-                                      group_m, a_format, b_format, blocked, num_warps=8, num_stages=1,
-                                      matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
-                                      reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+    if params is not None and len(params) != 3:
+        raise ValueError(f"gfx950_core: params must be (P0, P1, P2), got {params}")
+    if grid is None:
+        cu_count = torch.cuda.get_device_properties(a.device).multi_processor_count
+        grid = min(M // 256 * (N // 256), cu_count)
+    if grid < 1:
+        raise ValueError(f"gfx950_core: grid must be positive, got {grid}")
+    p0, p1, p2 = params if params is not None else (group_m, 0, 0)
+    ws = out if ws is None else ws
+    locks = ws if locks is None else locks
+    return _gemm_mxfp6_core[(grid, )](a, b, out, ws, locks, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N,
+                                      K, grid, a_format, b_format, blocked, count, item, epilogue, p0, p1, p2,
+                                      num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                                      disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                                      llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))

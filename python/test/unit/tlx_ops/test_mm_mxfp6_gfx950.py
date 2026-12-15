@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
+import triton.language as tl
+import triton.language.extra.tlx as tlx
 from triton._internal_testing import is_hip_cdna4, swizzle_scale_to_5d
 
 
@@ -603,6 +606,175 @@ def test_mm_mxfp6_gfx950_core_route_table(monkeypatch):
     assert not gfx950._routes_to_core(65536, 1024, 1024, 1, False, "cuda")
 
 
+# Work-item hooks for the persistent core: split-K items with K ranges [s * KT // S, (s + 1) * KT // S), which
+# have uneven lengths and starts, and an epilogue that writes each split's fp32 partial to its own slot.
+_CORE_MMA = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
+
+
+@triton.jit
+def _split_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                 P1: tl.constexpr, P2: tl.constexpr):
+    return (M // 256 * (N // 256) * P0 - cta + GRID - 1) // GRID
+
+
+@triton.jit
+def _split_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                P1: tl.constexpr, P2: tl.constexpr):
+    v = cta + n * GRID
+    tile = v // P0
+    s = v % P0
+    k0 = s * (K // 128) // P0
+    return tile // (N // 256), tile % (N // 256), k0, (s + 1) * (K // 128) // P0 - k0
+
+
+@triton.jit
+def _slot_store(acc, W, row0, col0, N: tl.constexpr):
+    rows = row0 + tl.arange(0, 128)
+    cols = col0 + tl.arange(0, 128)
+    offsets = tlx.require_layout(rows[:, None].to(tl.int64) * N + cols[None, :], _CORE_MMA)
+    tl.store(W + offsets, tlx.require_layout(acc, _CORE_MMA))
+
+
+@triton.jit
+def _slot_epilogue(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr,
+                   N: tl.constexpr, K: tl.constexpr, P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr, buf0, buf1):
+    # Use the hook's LDS buffers, and make the result depend on what comes back.
+    # The kernel barriers before calling us, so no wave still holds these slots,
+    # and the next item's in-flight copies are aimed elsewhere: a broken contract
+    # on either side shows up as a wrong sum rather than passing unnoticed.
+    tlx.local_store(buf0, tl.full((64, 128), 1, tl.bfloat16))
+    tlx.local_store(buf1, tl.full((64, 128), 2, tl.bfloat16))
+    tl.debug_barrier()
+    staged = tl.sum(tlx.local_load(buf0).to(tl.float32)) + tl.sum(tlx.local_load(buf1).to(tl.float32))
+    acc_tl = acc_tl + (staged - 3 * 64 * 128)
+    split = (k0 * P0 + P0 - 1) // (K // 128)
+    W = WS + split.to(tl.int64) * M * N
+    _slot_store(acc_tl, W, pm * 256, pn * 256, N)
+    _slot_store(acc_bl, W, pm * 256 + 128, pn * 256, N)
+    _slot_store(acc_tr, W, pm * 256, pn * 256 + 128, N)
+    _slot_store(acc_br, W, pm * 256 + 128, pn * 256 + 128, N)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(1024, 1024, 1664), (1024, 2048, 896), (2048, 1024, 4096)])
+@pytest.mark.parametrize("splits", [1, 3, 7])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_work_items(M, N, K, splits, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    slots = torch.full((splits, M, N), float("nan"), device="cuda", dtype=torch.float32)
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked, grid=64, count=_split_count, item=_split_item,
+                       epilogue=_slot_epilogue, params=(splits, 0, 0), ws=slots)
+    total = slots.double().sum(0)
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (total - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    if splits == 1:
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
+        assert torch.equal(slots[0].to(torch.bfloat16), out)
+
+
+# One K tile per tile, with far more programs than tiles. An idle program's item
+# deliberately reports a large nk, which the contract allows: ITEM(cta, 0) runs in
+# the prologue whatever COUNT said, and the kernel has to zero nk along with the
+# tile, or the scale copy's mask lets reads run past a one-tile K.
+@triton.jit
+def _one_tile_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                    P1: tl.constexpr, P2: tl.constexpr):
+    return tl.where(cta < M // 256 * (N // 256), 1, 0)
+
+
+@triton.jit
+def _one_tile_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                   P1: tl.constexpr, P2: tl.constexpr):
+    tiles: tl.constexpr = M // 256 * (N // 256)
+    tile = tl.minimum(cta, tiles - 1)
+    return tile // (N // 256), tile % (N // 256), 0, tl.where(cta < tiles, K // 128, 32)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_one_k_tile(blocked):
+    """K=128, which the contract allows and nothing else here reaches.
+
+    Three of the four K tiles in the group are padding clamped to tile 0, and the
+    fourth is pad-first: keeping its -8 shift after the clamp copied row 0 of
+    block 0 from eight bytes before the operand. The grid is four times the tile
+    count, so idle programs run the same prologue with a garbage nk.
+    """
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    M, N, K = 1024, 1024, 128
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    slots = torch.full((1, M, N), float("nan"), device="cuda", dtype=torch.float32)
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked, grid=64, count=_one_tile_count, item=_one_tile_item,
+                       epilogue=_slot_epilogue, params=(1, 0, 0), ws=slots)
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (slots[0].double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
+    assert torch.equal(slots[0].to(torch.bfloat16), out)
+
+
+@pytest.mark.parametrize("M,N,K,kwargs", [
+    (1024 + 128, 1024, 128, {}),
+    (1024, 1024 + 128, 128, {}),
+    (1024, 1024, 192, {}),
+    (256, 256, 128, {}),  # the default schedule wants a multiple of 8 tiles
+    (1024, 1024, 128, {"grid": 0}),
+    (1024, 1024, 128, {"params": (1, 0)}),
+])
+def test_mm_mxfp6_gfx950_core_launch_rejects_bad_shapes(M, N, K, kwargs):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    a = torch.zeros((M, K), dtype=torch.uint8)
+    b = torch.zeros((N, K), dtype=torch.uint8)
+    sa = torch.zeros((M, K // 32), dtype=torch.float8_e8m0fnu)
+    sb = torch.zeros((N, K // 32), dtype=torch.float8_e8m0fnu)
+    out = torch.zeros((M, N), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="gfx950_core"):
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False, **kwargs)
+
+
+def test_mm_mxfp6_gfx950_core_custom_epilogue_needs_workspace():
+    """A hook that forgets its workspace should fail here, not compile against out."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    M = N = 1024
+    K = 128
+    a = b = torch.zeros((M, K), dtype=torch.uint8)
+    sa = sb = torch.zeros((M, K // 32), dtype=torch.float8_e8m0fnu)
+    out = torch.zeros((M, N), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="must pass ws"):
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False, count=_split_count, item=_split_item,
+                           epilogue=_slot_epilogue, params=(1, 0, 0))
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,routed", [(65536, 3072, 1024, True), (32768, 1024, 1024, False)])
 @pytest.mark.parametrize("blocked", [False, True])
@@ -635,8 +807,7 @@ def test_mm_mxfp6_gfx950_routes_table_shapes_to_core(M, N, K, routed, blocked, m
     assert torch.equal(out, expected)
 
 
-@pytest.mark.parametrize("M,N,K", [(8448 + 128, 2048, 1024), (8192, 2048 + 128, 1024), (8192, 2048, 640),
-                                   (256, 256, 512)])
+@pytest.mark.parametrize("M,N,K", [(8448 + 128, 2048, 1024), (8192, 2048 + 128, 1024), (8192, 2048, 640 + 64)])
 def test_mm_mxfp6_gfx950_core_launch_rejects_unsupported(M, N, K):
     """A direct launch must not compute a truncated tile grid in silence."""
     from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
