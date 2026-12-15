@@ -139,6 +139,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Backfill unarchived hot summaries before pruning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/tlx_ops_bench_dashboard.py backfill
       - name: Keep the last 60 nights on the tlx-ops-bench release
         env:
           GH_TOKEN: ${{ github.token }}

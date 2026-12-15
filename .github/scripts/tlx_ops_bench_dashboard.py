@@ -175,6 +175,19 @@ def summarize(args):
     print(f"summarized {len(ops)} op(s) -> {args.out}")
 
 
+def archive_quarter(date):
+    if not re.fullmatch(r"\d{8}", str(date)):
+        raise SystemExit(f"Invalid summary date for archive shard: {date!r}")
+    month = int(date[4:6])
+    if not 1 <= month <= 12:
+        raise SystemExit(f"Invalid summary month for archive shard: {date!r}")
+    return f"{date[:4]}-q{(month - 1) // 3 + 1}"
+
+
+def archive_tag_for_date(date):
+    return f"{ARCHIVE_TAG}-{archive_quarter(date)}"
+
+
 def archive_asset_name(date, platform, run_id, run_attempt):
     return f"{date}.{platform}.run{run_id}.attempt{run_attempt}.json"
 
@@ -183,8 +196,8 @@ def legacy_archive_asset_name(date, platform, digest):
     return f"{date}.{platform}.legacy.{digest[:12]}.json"
 
 
-def canonical_name(platform):
-    return f"canonical.{platform}.json"
+def canonical_name(platform, quarter=None):
+    return f"canonical.{platform}.{quarter}.json" if quarter else f"canonical.{platform}.json"
 
 
 def asset_sha256(asset):
@@ -200,25 +213,25 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def ensure_archive_release():
+def ensure_archive_release(tag):
     try:
-        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
     except subprocess.CalledProcessError:
         try:
-            sh("gh", "release", "create", ARCHIVE_TAG, "--repo", REPO, "--prerelease", "--latest=false", "--title",
-               "tlx.ops nightly perf archive", "--notes",
+            sh("gh", "release", "create", tag, "--repo", REPO, "--prerelease", "--latest=false", "--title",
+               f"tlx.ops nightly perf archive ({tag.removeprefix(ARCHIVE_TAG + '-')})", "--notes",
                "Immutable per-attempt tlx.ops nightly perf summaries and canonical manifests.")
         except subprocess.CalledProcessError:
             pass
-        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
+        return json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
 
 
-def read_canonical_release(platform, assets):
-    name = canonical_name(platform)
+def read_canonical_release(tag, platform, quarter, assets):
+    name = canonical_name(platform, quarter)
     if name not in assets:
         return {}
     with tempfile.TemporaryDirectory() as tmp:
-        sh("gh", "release", "download", ARCHIVE_TAG, "--repo", REPO, "--pattern", name, "--dir", tmp)
+        sh("gh", "release", "download", tag, "--repo", REPO, "--pattern", name, "--dir", tmp)
         with open(os.path.join(tmp, name), encoding="utf-8") as fh:
             data = json.load(fh)
     if not isinstance(data, dict):
@@ -235,9 +248,11 @@ def archive(args):
     run_attempt = str(args.run_attempt or source.get("run_attempt") or "1")
     if not (date and platform and run_id.isdigit() and run_attempt.isdigit()):
         raise SystemExit("archive requires date, platform, numeric run_id and numeric run_attempt")
+    quarter = archive_quarter(date)
+    tag = archive_tag_for_date(date)
     digest = file_sha256(args.summary)
     name = archive_asset_name(date, platform, run_id, run_attempt)
-    release = ensure_archive_release()
+    release = ensure_archive_release(tag)
     assets = {a["name"]: a for a in release.get("assets", [])}
     if name in assets:
         existing = asset_sha256(assets[name])
@@ -248,88 +263,115 @@ def archive(args):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, name)
             shutil.copyfile(args.summary, target)
-            sh("gh", "release", "upload", ARCHIVE_TAG, target, "--repo", REPO)
-        print(f"archived {name} (sha256:{digest})")
+            sh("gh", "release", "upload", tag, target, "--repo", REPO)
+        print(f"archived {name} -> {tag} (sha256:{digest})")
     if not args.no_canonical:
-        canonical = read_canonical_release(platform, assets)
+        manifest_name = canonical_name(platform, quarter)
+        canonical = read_canonical_release(tag, platform, quarter, assets)
         canonical[date] = {
             "asset": name, "sha256": digest, "run_id": run_id, "run_attempt": run_attempt, "sha": summary.get("sha")
         }
         with tempfile.TemporaryDirectory() as tmp:
-            manifest_path = os.path.join(tmp, canonical_name(platform))
+            manifest_path = os.path.join(tmp, manifest_name)
             with open(manifest_path, "w", encoding="utf-8") as fh:
                 json.dump(canonical, fh, indent=2, sort_keys=True)
-            sh("gh", "release", "upload", ARCHIVE_TAG, manifest_path, "--repo", REPO, "--clobber")
-        print(f"updated {canonical_name(platform)} for {date} -> {name}")
+            sh("gh", "release", "upload", tag, manifest_path, "--repo", REPO, "--clobber")
+        print(f"updated {manifest_name} in {tag} for {date} -> {name}")
 
 
-def _archive_has_digest(archive_assets, date, platform, wanted_sha):
+def _find_archived_asset(archive_assets, date, platform, wanted_sha):
+    """Return an existing immutable archive asset matching (date, platform, sha), preferring run/attempt over legacy."""
     if not wanted_sha:
-        return False
-    for name, asset in archive_assets.items():
-        m = ARCHIVE_ASSET.match(name) or LEGACY_ARCHIVE_ASSET.match(name)
-        if m and m.group(1) == date and m.group(2) == platform and asset_sha256(asset) == wanted_sha:
-            return True
-    return False
+        return None
+    legacy_match = None
+    for name, asset in sorted(archive_assets.items()):
+        if asset_sha256(asset) != wanted_sha:
+            continue
+        m = ARCHIVE_ASSET.match(name)
+        if m and m.group(1) == date and m.group(2) == platform:
+            return name
+        lm = LEGACY_ARCHIVE_ASSET.match(name)
+        if lm and lm.group(1) == date and lm.group(2) == platform and legacy_match is None:
+            legacy_match = name
+    return legacy_match
+
+
+def _canonical_entry_for_asset(name, digest, summary_sha):
+    m = ARCHIVE_ASSET.match(name)
+    if m:
+        return {"asset": name, "sha256": digest, "run_id": m.group(3), "run_attempt": m.group(4), "sha": summary_sha}
+    return {"asset": name, "sha256": digest, "legacy": True, "sha": summary_sha}
 
 
 def backfill(args):
-    """Archive pre-existing hot summaries under immutable content-hashed legacy names without fabricating run ids."""
-    hot_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{TAG}"))
-    if args.dry_run:
-        try:
-            archive_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
-        except subprocess.CalledProcessError:
-            archive_release = {"assets": []}
-    else:
-        archive_release = ensure_archive_release()
-    archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
-    hot_by_platform = collections.defaultdict(list)
+    """Archive unarchived hot summaries into quarterly shards without fabricating run ids or duplicating existing runs."""
+    try:
+        hot_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{TAG}"))
+    except subprocess.CalledProcessError:
+        print(f"no {TAG} release yet; nothing to backfill")
+        return
+    by_shard = collections.defaultdict(lambda: collections.defaultdict(list))
     for asset in hot_release.get("assets", []):
         m = ASSET.match(asset["name"])
         if m:
-            hot_by_platform[m.group(2)].append((m.group(1), asset))
+            date, platform = m.group(1), m.group(2)
+            by_shard[archive_quarter(date)][platform].append((date, asset))
 
     uploaded, updated = 0, 0
     with tempfile.TemporaryDirectory() as tmp:
-        for platform, items in sorted(hot_by_platform.items()):
-            canonical = read_canonical_release(platform, archive_assets)
-            dirty = False
-            for date, asset in sorted(items):
-                hot_sha = asset_sha256(asset)
-                if _archive_has_digest(archive_assets, date, platform, hot_sha) and date in canonical:
-                    continue
-                if args.dry_run:
-                    print(f"would backfill {asset['name']}")
-                    continue
-                sh("gh", "release", "download", TAG, "--repo", REPO, "--pattern", asset["name"], "--dir", tmp)
-                src = os.path.join(tmp, asset["name"])
-                digest = file_sha256(src)
-                if hot_sha and digest != hot_sha:
-                    raise SystemExit(f"Downloaded {asset['name']} sha256 {digest} != release digest {hot_sha}")
-                with open(src, encoding="utf-8") as fh:
-                    summary = json.load(fh)
-                name = legacy_archive_asset_name(date, platform, digest)
-                if name in archive_assets:
-                    if asset_sha256(archive_assets[name]) != digest:
-                        raise SystemExit(f"Legacy archive collision for {name}")
-                else:
-                    dst = os.path.join(tmp, name)
-                    shutil.copyfile(src, dst)
-                    sh("gh", "release", "upload", ARCHIVE_TAG, dst, "--repo", REPO)
-                    archive_assets[name] = {"name": name, "digest": f"sha256:{digest}"}
-                    uploaded += 1
-                    print(f"backfilled {name} (sha256:{digest})")
-                if date not in canonical:
-                    canonical[date] = {"asset": name, "sha256": digest, "legacy": True, "sha": summary.get("sha")}
-                    dirty = True
-            if dirty and not args.dry_run:
-                manifest_path = os.path.join(tmp, canonical_name(platform))
-                with open(manifest_path, "w", encoding="utf-8") as fh:
-                    json.dump(canonical, fh, indent=2, sort_keys=True)
-                sh("gh", "release", "upload", ARCHIVE_TAG, manifest_path, "--repo", REPO, "--clobber")
-                updated += 1
-                print(f"updated {canonical_name(platform)}")
+        for quarter, platforms in sorted(by_shard.items()):
+            tag = f"{ARCHIVE_TAG}-{quarter}"
+            if args.dry_run:
+                try:
+                    archive_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
+                except subprocess.CalledProcessError:
+                    archive_release = {"assets": []}
+            else:
+                archive_release = ensure_archive_release(tag)
+            archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
+            for platform, items in sorted(platforms.items()):
+                manifest_name = canonical_name(platform, quarter)
+                canonical = read_canonical_release(tag, platform, quarter, archive_assets)
+                dirty = False
+                for date, asset in sorted(items):
+                    hot_sha = asset_sha256(asset)
+                    existing_name = _find_archived_asset(archive_assets, date, platform, hot_sha)
+                    if existing_name and date in canonical:
+                        continue
+                    if args.dry_run:
+                        action = f"record {existing_name} in {manifest_name}" if existing_name else f"backfill {asset['name']} -> {tag}"
+                        print(f"would {action}")
+                        continue
+                    sh("gh", "release", "download", TAG, "--repo", REPO, "--pattern", asset["name"], "--dir", tmp)
+                    src = os.path.join(tmp, asset["name"])
+                    digest = file_sha256(src)
+                    if hot_sha and digest != hot_sha:
+                        raise SystemExit(f"Downloaded {asset['name']} sha256 {digest} != release digest {hot_sha}")
+                    with open(src, encoding="utf-8") as fh:
+                        summary = json.load(fh)
+                    chosen_name = existing_name or _find_archived_asset(archive_assets, date, platform, digest)
+                    if not chosen_name:
+                        chosen_name = legacy_archive_asset_name(date, platform, digest)
+                        if chosen_name in archive_assets:
+                            if asset_sha256(archive_assets[chosen_name]) != digest:
+                                raise SystemExit(f"Legacy archive collision for {chosen_name}")
+                        else:
+                            dst = os.path.join(tmp, chosen_name)
+                            shutil.copyfile(src, dst)
+                            sh("gh", "release", "upload", tag, dst, "--repo", REPO)
+                            archive_assets[chosen_name] = {"name": chosen_name, "digest": f"sha256:{digest}"}
+                            uploaded += 1
+                            print(f"backfilled {chosen_name} -> {tag} (sha256:{digest})")
+                    if date not in canonical:
+                        canonical[date] = _canonical_entry_for_asset(chosen_name, digest, summary.get("sha"))
+                        dirty = True
+                if dirty and not args.dry_run:
+                    manifest_path = os.path.join(tmp, manifest_name)
+                    with open(manifest_path, "w", encoding="utf-8") as fh:
+                        json.dump(canonical, fh, indent=2, sort_keys=True)
+                    sh("gh", "release", "upload", tag, manifest_path, "--repo", REPO, "--clobber")
+                    updated += 1
+                    print(f"updated {manifest_name} in {tag}")
     if not args.dry_run:
         print(f"backfilled {uploaded} legacy asset(s); updated {updated} canonical manifest(s)")
 
@@ -349,16 +391,20 @@ def prune(args):
     if not stale:
         print(f"kept {min(len(by_date), args.keep)} night(s); pruned 0")
         return
-    try:
-        archive_release = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{ARCHIVE_TAG}"))
-    except subprocess.CalledProcessError:
-        raise SystemExit(f"Refusing to prune {len(stale)} stale night(s): missing {ARCHIVE_TAG} release") from None
-    archive_assets = {a["name"]: a for a in archive_release.get("assets", [])}
+    shard_cache = {}
     pruned, blocked = 0, []
     for date in stale:
+        tag = archive_tag_for_date(date)
+        if tag not in shard_cache:
+            try:
+                shard = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
+                shard_cache[tag] = {a["name"]: a for a in shard.get("assets", [])}
+            except subprocess.CalledProcessError:
+                shard_cache[tag] = None
+        archive_assets = shard_cache[tag]
         for platform, asset in by_date[date]:
             hot_sha = asset_sha256(asset)
-            if not _archive_has_digest(archive_assets, date, platform, hot_sha):
+            if not archive_assets or not _find_archived_asset(archive_assets, date, platform, hot_sha):
                 blocked.append(asset["name"])
                 continue
             sh("gh", "api", "-X", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}")
@@ -382,7 +428,15 @@ def read_summaries(directory):
 
 def read_archive(directory, *, all_attempts=False):
     by_platform = collections.defaultdict(lambda: collections.defaultdict(list))
+    canonical_by_platform = collections.defaultdict(dict)
     for name in sorted(os.listdir(directory)):
+        cm = re.fullmatch(r"canonical\.([a-z0-9]+)(?:\.\d{4}-q[1-4])?\.json", name)
+        if cm:
+            with open(os.path.join(directory, name), encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                canonical_by_platform[cm.group(1)].update(data)
+            continue
         m = ARCHIVE_ASSET.match(name)
         if m:
             date, platform, run_id, attempt = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
@@ -404,8 +458,7 @@ def read_archive(directory, *, all_attempts=False):
         }
     runs = collections.defaultdict(list)
     for platform, dates in by_platform.items():
-        manifest_path = os.path.join(directory, canonical_name(platform))
-        canonical = json.loads(open(manifest_path, encoding="utf-8").read()) if os.path.exists(manifest_path) else {}
+        canonical = canonical_by_platform[platform]
         for date in sorted(dates):
             entries = sorted(dates[date])
             wanted = (canonical.get(date) or {}).get("asset")
