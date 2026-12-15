@@ -144,6 +144,42 @@ tt.func @distinct_slot_prefetch_after_async_wait(%A: !tt.ptr<f16>, %B: !tt.ptr<f
   tt.return
 }
 
+// A gather marked as synced via an async wait (tlx.local_gather relaxed=True)
+// needs no barrier after an async copy into a slot the analysis cannot tell
+// apart from the gathered one: the wait and barrier before the gathered slot's
+// first read already order it. An unmarked gather still gets the barrier.
+// CHECK-LABEL: relaxed_gather_after_async_copy
+tt.func @relaxed_gather_after_async_copy(%A: !tt.ptr<f16>, %i: i32, %j: i32) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_i = ttg.memdesc_index %alloc[%i] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_j = ttg.memdesc_index %alloc[%j] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: amdg.buffer_load_to_local
+  // CHECK-NEXT: ttg.local_gather
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_gather
+  %async = amdg.buffer_load_to_local %A[%offset] into %slot_i : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %relaxed = ttg.local_gather %slot_j[%offset] {axis = 0 : i32, ttg.amdg.syncedViaAsyncWait = true} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  %plain = ttg.local_gather %slot_j[%offset] {axis = 0 : i32} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  tt.return
+}
+
+// Marking a gather does not release its slot: a refill of a slot the analysis
+// cannot tell apart from the gathered one still waits for the gather.
+// CHECK-LABEL: relaxed_gather_before_refill
+tt.func @relaxed_gather_before_refill(%A: !tt.ptr<f16>, %i: i32, %j: i32) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_i = ttg.memdesc_index %alloc[%i] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_j = ttg.memdesc_index %alloc[%j] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_gather
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: amdg.buffer_load_to_local
+  %relaxed = ttg.local_gather %slot_j[%offset] {axis = 0 : i32, ttg.amdg.syncedViaAsyncWait = true} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  %async = amdg.buffer_load_to_local %A[%offset] into %slot_i : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
 // The wait's publication barrier follows its token across the loop boundary.
 // The refill also waits for the local load to finish.
 // CHECK-LABEL: async_wait_in_previous_loop_iteration
