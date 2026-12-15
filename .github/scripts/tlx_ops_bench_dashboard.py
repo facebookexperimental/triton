@@ -279,28 +279,46 @@ def archive(args):
         print(f"updated {manifest_name} in {tag} for {date} -> {name}")
 
 
-def _find_archived_asset(archive_assets, date, platform, wanted_sha):
+def _asset_or_downloaded_sha256(tag, asset, tmp):
+    digest = asset_sha256(asset)
+    if digest:
+        return digest
+    sh("gh", "release", "download", tag, "--repo", REPO, "--pattern", asset["name"], "--dir", tmp)
+    return file_sha256(os.path.join(tmp, asset["name"]))
+
+
+def _find_archived_asset(archive_assets, date, platform, wanted_sha, *, tag=None, tmp=None):
     """Return an existing immutable archive asset matching (date, platform, sha), preferring run/attempt over legacy."""
     if not wanted_sha:
         return None
     legacy_match = None
     for name, asset in sorted(archive_assets.items()):
-        if asset_sha256(asset) != wanted_sha:
-            continue
         m = ARCHIVE_ASSET.match(name)
-        if m and m.group(1) == date and m.group(2) == platform:
+        lm = None if m else LEGACY_ARCHIVE_ASSET.match(name)
+        match = m or lm
+        if not match or match.group(1) != date or match.group(2) != platform:
+            continue
+        archived_sha = asset_sha256(asset)
+        if archived_sha is None and tag and tmp:
+            archived_sha = _asset_or_downloaded_sha256(tag, asset, tmp)
+        if archived_sha != wanted_sha:
+            continue
+        if m:
             return name
-        lm = LEGACY_ARCHIVE_ASSET.match(name)
-        if lm and lm.group(1) == date and lm.group(2) == platform and legacy_match is None:
+        if legacy_match is None:
             legacy_match = name
     return legacy_match
 
 
-def _canonical_entry_for_asset(name, digest, summary_sha):
+def _canonical_entry_for_asset(name, digest, summary_sha, *, hot_asset_id=None):
     m = ARCHIVE_ASSET.match(name)
     if m:
-        return {"asset": name, "sha256": digest, "run_id": m.group(3), "run_attempt": m.group(4), "sha": summary_sha}
-    return {"asset": name, "sha256": digest, "legacy": True, "sha": summary_sha}
+        entry = {"asset": name, "sha256": digest, "run_id": m.group(3), "run_attempt": m.group(4), "sha": summary_sha}
+    else:
+        entry = {"asset": name, "sha256": digest, "legacy": True, "sha": summary_sha}
+    if hot_asset_id is not None:
+        entry["hot_asset_id"] = hot_asset_id
+    return entry
 
 
 def backfill(args):
@@ -338,6 +356,12 @@ def backfill(args):
                     existing_name = _find_archived_asset(archive_assets, date, platform, hot_sha)
                     if existing_name and date in canonical:
                         continue
+                    # When GitHub omits the hot asset digest, skip re-downloading if this exact asset id was archived.
+                    if not hot_sha and isinstance(canonical.get(date), dict):
+                        rec = canonical[date]
+                        if (asset.get("id") is not None and rec.get("hot_asset_id") == asset["id"]
+                                and rec.get("asset") in archive_assets):
+                            continue
                     if args.dry_run:
                         action = f"record {existing_name} in {manifest_name}" if existing_name else f"backfill {asset['name']} -> {tag}"
                         print(f"would {action}")
@@ -349,11 +373,12 @@ def backfill(args):
                         raise SystemExit(f"Downloaded {asset['name']} sha256 {digest} != release digest {hot_sha}")
                     with open(src, encoding="utf-8") as fh:
                         summary = json.load(fh)
-                    chosen_name = existing_name or _find_archived_asset(archive_assets, date, platform, digest)
+                    chosen_name = existing_name or _find_archived_asset(archive_assets, date, platform, digest, tag=tag,
+                                                                        tmp=tmp)
                     if not chosen_name:
                         chosen_name = legacy_archive_asset_name(date, platform, digest)
                         if chosen_name in archive_assets:
-                            if asset_sha256(archive_assets[chosen_name]) != digest:
+                            if _asset_or_downloaded_sha256(tag, archive_assets[chosen_name], tmp) != digest:
                                 raise SystemExit(f"Legacy archive collision for {chosen_name}")
                         else:
                             dst = os.path.join(tmp, chosen_name)
@@ -363,7 +388,13 @@ def backfill(args):
                             uploaded += 1
                             print(f"backfilled {chosen_name} -> {tag} (sha256:{digest})")
                     if date not in canonical:
-                        canonical[date] = _canonical_entry_for_asset(chosen_name, digest, summary.get("sha"))
+                        canonical[date] = _canonical_entry_for_asset(
+                            chosen_name, digest, summary.get("sha"),
+                            hot_asset_id=asset.get("id") if not hot_sha else None)
+                        dirty = True
+                    elif not hot_sha and asset.get("id") is not None and canonical[date].get(
+                            "hot_asset_id") != asset["id"]:
+                        canonical[date]["hot_asset_id"] = asset["id"]
                         dirty = True
                 if dirty and not args.dry_run:
                     manifest_path = os.path.join(tmp, manifest_name)
@@ -393,23 +424,27 @@ def prune(args):
         return
     shard_cache = {}
     pruned, blocked = 0, []
-    for date in stale:
-        tag = archive_tag_for_date(date)
-        if tag not in shard_cache:
-            try:
-                shard = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
-                shard_cache[tag] = {a["name"]: a for a in shard.get("assets", [])}
-            except subprocess.CalledProcessError:
-                shard_cache[tag] = None
-        archive_assets = shard_cache[tag]
-        for platform, asset in by_date[date]:
-            hot_sha = asset_sha256(asset)
-            if not archive_assets or not _find_archived_asset(archive_assets, date, platform, hot_sha):
-                blocked.append(asset["name"])
-                continue
-            sh("gh", "api", "-X", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}")
-            print("pruned", asset["name"])
-            pruned += 1
+    with tempfile.TemporaryDirectory() as tmp:
+        for date in stale:
+            tag = archive_tag_for_date(date)
+            if tag not in shard_cache:
+                try:
+                    shard = json.loads(sh("gh", "api", f"repos/{REPO}/releases/tags/{tag}"))
+                    shard_cache[tag] = {a["name"]: a for a in shard.get("assets", [])}
+                except subprocess.CalledProcessError:
+                    shard_cache[tag] = None
+            archive_assets = shard_cache[tag]
+            for platform, asset in by_date[date]:
+                if not archive_assets:
+                    blocked.append(asset["name"])
+                    continue
+                hot_sha = _asset_or_downloaded_sha256(TAG, asset, tmp)
+                if not _find_archived_asset(archive_assets, date, platform, hot_sha, tag=tag, tmp=tmp):
+                    blocked.append(asset["name"])
+                    continue
+                sh("gh", "api", "-X", "DELETE", f"repos/{REPO}/releases/assets/{asset['id']}")
+                print("pruned", asset["name"])
+                pruned += 1
     if blocked:
         raise SystemExit(f"Refused to prune {len(blocked)} unverified asset(s): {', '.join(blocked)}")
     print(f"kept {min(len(by_date), args.keep)} night(s); pruned {pruned} asset(s) across {len(stale)} night(s)")
