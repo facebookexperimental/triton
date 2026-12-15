@@ -8,8 +8,9 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
 * A and B K tiles move through an LDS ring with direct-to-LDS copies,
   ``TILES`` K tiles per stage, in the ``fp6_packed`` per-segment form (24 data
   bytes + 8 ignored bytes per 32 codes). The stage layout pads each 1 KiB
-  chunk so MFMA operand reads are free of bank conflicts. The operands of the
-  next K tile are read from LDS while the current tile's MFMAs run.
+  chunk so MFMA operand reads are free of bank conflicts. With fewer than 128
+  columns the next K tile's operands are read from LDS while the current
+  tile's MFMAs run; at 128 columns that costs too many registers.
 * Four waves split M ([4, 1] MFMA warps, one wave per 32 rows); the N tile is
   computed as ``BN // 32`` dots of 32 columns, which keeps the compiler's
   warp grid at [4, 1] so A operands are read from LDS once per wave.
@@ -17,7 +18,8 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
   registers before the K loop; each K tile's MFMA scales are register slices,
   so the loop issues no scale reads. Natural images are row-major; cuBLAS-
   blocked images keep each K tile's 128-row atom contiguous, so both copies
-  read contiguous memory.
+  read contiguous memory. When separate images do not fit next to the ring,
+  they share its last slot, which is only filled once they are in registers.
 * The epilogue stores 16 bytes per lane. ``SPLIT > 1`` writes FP32 partials
   that ``_reduce_partials`` sums in split order, so results do not depend on
   scheduling.
@@ -30,62 +32,42 @@ import triton.language.extra.tlx as tlx
 
 
 @triton.constexpr_function
-def _stage_bases(rows, tiles):
-    """Bases of the padded LDS layout of a (rows, 128 * tiles) stage, 16 B of pad per 1 KiB chunk.
+def _chunked_bases(rows, width):
+    """Bases of a padded (rows, width) LDS layout with 16 B of pad per 1 KiB chunk.
 
-    The rows sharing a chunk are spaced by the highest row bits, so the 16
-    consecutive rows an MFMA operand read touches sit in 16 different chunks
-    and the pad gives them distinct 16-byte bank slots.
+    The rows sharing a chunk are spaced by the highest row bits, so 16 consecutive rows (an MFMA operand
+    or scale read) sit in different chunks, which the pad puts in distinct bank slots.
     """
-    width = 128 * tiles
     nin = (1024 // width).bit_length() - 1
     rb = rows.bit_length() - 1
-    inner = [1 << b for b in range(rb - 1, rb - 1 - nin, -1)]
+    inner = [1 << b for b in range(rb - nin, rb)]
     chunk = [1 << b for b in range(rb) if (1 << b) not in inner]
-    bases = [[0, 1 << i] for i in range(width.bit_length() - 1)] + [[r, 0] for r in inner] + [[r, 0] for r in chunk]
-    return bases
+    return [[0, 1 << i] for i in range(width.bit_length() - 1)] + [[r, 0] for r in inner] + [[r, 0] for r in chunk]
 
 
 @triton.constexpr_function
-def _stage_copy_layout(rows, tiles, threads):
-    """Direct-to-LDS layout matching ``_stage_bases``: 16 B per lane, one 1 KiB chunk per warp instruction."""
-    width = 128 * tiles
+def _rowmajor_bases(rows, width):
+    return [[0, 1 << i] for i in range(width.bit_length() - 1)] + [[1 << j, 0] for j in range(rows.bit_length() - 1)]
+
+
+@triton.constexpr_function
+def _chunked_copy_layout(rows, width, threads, vec):
+    """Direct-to-LDS layout for ``_chunked_bases``: ``vec`` bytes per lane, lanes in physical order."""
     nin = (1024 // width).bit_length() - 1
     rb = rows.bit_length() - 1
-    inner = [1 << b for b in range(rb - 1, rb - 1 - nin, -1)]
+    inner = [1 << b for b in range(rb - nin, rb)]
     chunk = [width * (1 << b) for b in range(rb) if (1 << b) not in inner]
-    lane = [16 << i for i in range((width // 16).bit_length() - 1)] + [width * r for r in inner]
-    wb = (threads // 64).bit_length() - 1
-    warp = chunk[:wb] + [0] * max(0, wb - len(chunk))
-    vals = [1, 2, 4, 8] + chunk[wb:]
-    thread = lane + warp
+    flat = [vec << i for i in range((width // vec).bit_length() - 1)] + [width * r for r in inner] + chunk
+    tbits = threads.bit_length() - 1
+    thread = flat[:tbits] + [0] * max(0, tbits - len(flat))
+    vals = [1 << i for i in range(vec.bit_length() - 1)] + flat[tbits:]
     return tlx.layout(shape=(tuple([2] * len(thread)), tuple([2] * len(vals))), stride=(tuple(thread), tuple(vals)))
 
 
 @triton.constexpr_function
-def _scale_lds_bases(rows, sc):
-    """Bases of the padded LDS layout of a (rows, sc) scale image, 4 bytes of pad per 256 bytes.
-
-    256 bytes is one direct-to-LDS instruction. MFMA scale reads load one byte
-    per lane from 16 consecutive rows at one K column; the pad puts those rows'
-    dwords in distinct banks.
-    """
-    bases = [[0, 1 << b] for b in range(sc.bit_length() - 1)] + [[1 << j, 0] for j in range(rows.bit_length() - 1)]
-    return bases
-
-
-@triton.constexpr_function
-def _scale_copy_layout(rows, cols, threads):
-    """Copy layout of a (rows, cols) scale image: one K tile's 4 bytes of one row per lane, extra lanes repeat."""
-    flat = []
-    c = 4
-    while c < cols:
-        flat.append(c)
-        c *= 2
-    r = 1
-    while r < rows:
-        flat.append(cols * r)
-        r *= 2
+def _rowmajor_scale_copy_layout(rows, sc, threads):
+    """Direct-to-LDS layout of a row-major (rows, sc) scale image: one dword per lane, lanes in row-major order."""
+    flat = [4 << i for i in range((sc // 4).bit_length() - 1)] + [sc << j for j in range(rows.bit_length() - 1)]
     tbits = threads.bit_length() - 1
     thread = flat[:tbits] + [0] * max(0, tbits - len(flat))
     vals = [1, 2] + flat[tbits:]
@@ -163,7 +145,7 @@ def _store_layout(rows, wm, vec=8):
 @triton.jit
 def _stage_offsets(ROWS: tl.constexpr, TILES: tl.constexpr, K: tl.constexpr, THREADS: tl.constexpr, row_limit):
     """Global byte offsets (and row mask) of one stage: row r, slot j -> K tile j // 128, packed segment byte."""
-    lay: tl.constexpr = _stage_copy_layout(ROWS, TILES, THREADS)
+    lay: tl.constexpr = _chunked_copy_layout(ROWS, 128 * TILES, THREADS, 16)
     r = tl.arange(0, ROWS)[:, None]
     j = tl.arange(0, 128 * TILES)[None, :]
     off = r * K + (j // 128) * 96 + ((j % 128) // 32) * 24 + j % 32
@@ -173,12 +155,14 @@ def _stage_offsets(ROWS: tl.constexpr, TILES: tl.constexpr, K: tl.constexpr, THR
 
 @triton.jit
 def _copy_scales(dst, S, row0, rows_valid, kt0, ROWS: tl.constexpr, SC: tl.constexpr, K: tl.constexpr,
-                 THREADS: tl.constexpr, BLOCKED: tl.constexpr):
+                 THREADS: tl.constexpr, BLOCKED: tl.constexpr, ALIAS: tl.constexpr):
     """Copy K tiles ``kt0 ..`` of the scales of rows ``row0 ..`` into the (ROWS, SC) LDS image ``dst``."""
     if BLOCKED:
         lay: tl.constexpr = _blocked_scale_copy_layout(ROWS, SC, THREADS)
+    elif ALIAS:
+        lay: tl.constexpr = _chunked_copy_layout(ROWS, SC, THREADS, 4)
     else:
-        lay: tl.constexpr = _scale_copy_layout(ROWS, SC, THREADS)
+        lay: tl.constexpr = _rowmajor_scale_copy_layout(ROWS, SC, THREADS)
     r = tl.arange(0, ROWS)[:, None]
     c = tl.arange(0, SC)[None, :]
     tile = kt0 + c // 4
@@ -191,8 +175,7 @@ def _copy_scales(dst, S, row0, rows_valid, kt0, ROWS: tl.constexpr, SC: tl.const
         off = r * (K // 32) + tile * 4 + c % 4
         base = S + row0 * (K // 32)
     mask = (r < rows_valid) & (tile < K // 128)
-    tlx.buffer_load_to_local(dst, base, tlx.require_layout(off, lay), mask=tlx.require_layout(mask, lay),
-                             contiguity=4)
+    tlx.buffer_load_to_local(dst, base, tlx.require_layout(off, lay), mask=tlx.require_layout(mask, lay))
 
 
 @triton.jit
@@ -215,7 +198,8 @@ def _read_operands(a_s, b_s, t: tl.constexpr, BM: tl.constexpr, NSUB: tl.constex
 def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
                         BN: tl.constexpr, BNB: tl.constexpr, TILES: tl.constexpr, NBUF: tl.constexpr,
                         SPLIT: tl.constexpr, KTS: tl.constexpr, SC: tl.constexpr, BLOCKED: tl.constexpr,
-                        A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, WM: tl.constexpr = 4):
+                        A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, ALIAS: tl.constexpr, READ_AHEAD: tl.constexpr,
+                        WM: tl.constexpr = 4):
     THREADS: tl.constexpr = 64 * WM
     NSUB: tl.constexpr = BN // 32
     KT: tl.constexpr = K // 128
@@ -229,33 +213,45 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
     kt0 = split * KTS
     n_tiles = tl.minimum(KT - kt0, KTS)
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [WM, 1])
-    a_lay: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _stage_bases(BM, TILES),
+    a_lay: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _chunked_bases(BM, 128 * TILES),
                                                                        [BM, 128 * TILES])
-    b_lay: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _stage_bases(BNB, TILES),
+    b_lay: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _chunked_bases(BNB, 128 * TILES),
                                                                        [BNB, 128 * TILES])
+    # Scale images: cuBLAS-blocked ones keep each K tile's atom contiguous; natural ones are row-major with
+    # 4 bytes of pad per 256 bytes, or, when they share the ring's last slot (ALIAS), use the stage padding.
     if BLOCKED:
-        sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _blocked_scale_bases(BM, SC),
-                                                                            [BM, SC])
-        sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _blocked_scale_bases(BNB, SC),
-                                                                            [BNB, SC])
+        sa_bases: tl.constexpr = _blocked_scale_bases(BM, SC)
+        sb_bases: tl.constexpr = _blocked_scale_bases(BNB, SC)
+        s_pad: tl.constexpr = [[1024, 16]]
+    elif ALIAS:
+        sa_bases: tl.constexpr = _chunked_bases(BM, SC)
+        sb_bases: tl.constexpr = _chunked_bases(BNB, SC)
+        s_pad: tl.constexpr = [[1024, 16]]
     else:
-        sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BM, SC),
-                                                                            [BM, SC])
-        sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BNB, SC),
-                                                                            [BNB, SC])
+        sa_bases: tl.constexpr = _rowmajor_bases(BM, SC)
+        sb_bases: tl.constexpr = _rowmajor_bases(BNB, SC)
+        s_pad: tl.constexpr = [[256, 4]]
+    sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(s_pad, sa_bases, [BM, SC])
+    sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(s_pad, sb_bases, [BNB, SC])
     a_s = tlx.local_alloc((BM, 128 * TILES), tl.uint8, NBUF, layout=a_lay)
     b_s = tlx.local_alloc((BNB, 128 * TILES), tl.uint8, NBUF, layout=b_lay)
-    sa_s = tlx.local_alloc((BM, SC), tl.uint8, 1, layout=sa_lds)
-    sb_s = tlx.local_alloc((BNB, SC), tl.uint8, 1, layout=sb_lds)
+    if ALIAS:
+        # The scale images are dead once loaded into registers, before the first copy into the ring's
+        # last slot, so they can live in that slot (same rows, no wider, same padding).
+        tl.static_assert(SC <= 128 * TILES)
+        sa_s = tlx.local_reinterpret(tlx.local_view(a_s, NBUF - 1), tl.uint8, [BM, SC], layout=sa_lds)
+        sb_s = tlx.local_reinterpret(tlx.local_view(b_s, NBUF - 1), tl.uint8, [BNB, SC], layout=sb_lds)
+    else:
+        sa_s = tlx.local_view(tlx.local_alloc((BM, SC), tl.uint8, 1, layout=sa_lds), 0)
+        sb_s = tlx.local_view(tlx.local_alloc((BNB, SC), tl.uint8, 1, layout=sb_lds), 0)
 
     if KT % KTS != 0:
         # The last split's K tiles past the end of K read the scale image unwritten: fill it with the
         # neutral E8M0 scale first so that their zero-filled operands contribute nothing.
-        tlx.local_store(tlx.local_view(sa_s, 0), tl.full((BM, SC), 127, tl.uint8))
-        tlx.local_store(tlx.local_view(sb_s, 0), tl.full((BNB, SC), 127, tl.uint8))
-    _copy_scales(tlx.local_view(sa_s, 0), SA, 0, M, kt0, BM, SC, K, THREADS, BLOCKED)
-    _copy_scales(tlx.local_view(sb_s, 0), SB, pn * BN, tl.minimum(N - pn * BN, BN), kt0, BNB, SC, K, THREADS,
-                 BLOCKED)
+        tlx.local_store(sa_s, tl.full((BM, SC), 127, tl.uint8))
+        tlx.local_store(sb_s, tl.full((BNB, SC), 127, tl.uint8))
+    _copy_scales(sa_s, SA, 0, M, kt0, BM, SC, K, THREADS, BLOCKED, ALIAS)
+    _copy_scales(sb_s, SB, pn * BN, tl.minimum(N - pn * BN, BN), kt0, BNB, SC, K, THREADS, BLOCKED, ALIAS)
     tlx.async_load_commit_group()
 
     a_off, a_mask, zero_a = _stage_offsets(BM, TILES, K, THREADS, M)
@@ -273,16 +269,39 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
     tlx.async_load_wait_group(NBUF - 2)
     sa_lay: tl.constexpr = _scale_regs_layout(BM, SC, True, WM)
     sb_lay: tl.constexpr = _scale_regs_layout(BNB, SC, False, WM)
-    sa_all = tlx.local_load(tlx.local_view(sa_s, 0), layout=sa_lay, relaxed=True)
-    sb_all = tlx.local_load(tlx.local_view(sb_s, 0), layout=sb_lay, relaxed=True)
+    sa_all = tlx.local_load(sa_s, layout=sa_lay, relaxed=True)
+    sb_all = tlx.local_load(sb_s, layout=sb_lay, relaxed=True)
 
     # Operands of K tile t + 1 are read from LDS while tile t's MFMAs run, so a stage must be resident one
     # tile before its first use: wait for it, then refill the slot of the stage before the current one.
+    if not READ_AHEAD:
+        # The last slot (which may hold the scale images until they are in registers) is filled now.
+        if NBUF - 1 < NS:
+            k_ok = (NBUF - 1) * TILES < n_tiles
+            tlx.buffer_load_to_local(tlx.local_view(b_s, NBUF - 1), b_base + (NBUF - 1) * STEP, b_off,
+                                     mask=b_mask & k_ok, other=zero_b, contiguity=16)
+            tlx.buffer_load_to_local(tlx.local_view(a_s, NBUF - 1), a_base + (NBUF - 1) * STEP, a_off,
+                                     mask=a_mask & k_ok, other=zero_a, contiguity=16)
+        tlx.async_load_commit_group()
     a, bs = _read_operands(a_s, b_s, 0, BM, NSUB, TILES, NBUF)
     accs = tl.tuple([tl.zeros((BM, 32), tl.float32) for _ in range(NSUB)])
     for t in tl.static_range(KTS):
         s = t // TILES
-        if t % TILES == TILES - 1 and t + 1 < KTS:
+        if not READ_AHEAD and t % TILES == 0 and t > 0:
+            # Without read-ahead a stage must be resident when its first tile is read; the slot of the
+            # previous stage is then free for the stage NBUF - 1 ahead.
+            tlx.async_load_wait_group(NBUF - 2)
+            if s + NBUF - 1 < NS:
+                k_ok = (s + NBUF - 1) * TILES < n_tiles
+                tlx.buffer_load_to_local(tlx.local_view(b_s, (s + NBUF - 1) % NBUF), b_base + (s + NBUF - 1) * STEP,
+                                         b_off, mask=b_mask & k_ok, other=zero_b, contiguity=16)
+                tlx.buffer_load_to_local(tlx.local_view(a_s, (s + NBUF - 1) % NBUF), a_base + (s + NBUF - 1) * STEP,
+                                         a_off, mask=a_mask & k_ok, other=zero_a, contiguity=16)
+            tlx.async_load_commit_group()
+            a, bs = _read_operands(a_s, b_s, t, BM, NSUB, TILES, NBUF)
+        elif not READ_AHEAD and t > 0:
+            a, bs = _read_operands(a_s, b_s, t, BM, NSUB, TILES, NBUF)
+        if READ_AHEAD and t % TILES == TILES - 1 and t + 1 < KTS:
             tlx.async_load_wait_group(NBUF - 3)
             if s + NBUF - 1 < NS:
                 k_ok = (s + NBUF - 1) * TILES < n_tiles
@@ -291,7 +310,7 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
                 tlx.buffer_load_to_local(tlx.local_view(a_s, (s + NBUF - 1) % NBUF), a_base + (s + NBUF - 1) * STEP,
                                          a_off, mask=a_mask & k_ok, other=zero_a, contiguity=16)
             tlx.async_load_commit_group()
-        if t + 1 < KTS:
+        if READ_AHEAD and t + 1 < KTS:
             a_next, bs_next = _read_operands(a_s, b_s, t + 1, BM, NSUB, TILES, NBUF)
         sa = tlx.extract_slice(sa_all, [BM, 4], [0, 4 * t])
         new = tl.tuple([])
@@ -299,7 +318,7 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             sb = tlx.extract_slice(sb_all, [32, 4], [32 * j, 4 * t])
             new += tl.tuple([tlx.dot_scaled(a, sa, A_FORMAT, bs[j], sb, B_FORMAT, accs[j], fp6_packed=True)])
         accs = new
-        if t + 1 < KTS:
+        if READ_AHEAD and t + 1 < KTS:
             a = a_next
             bs = bs_next
 
@@ -334,14 +353,15 @@ def _reduce_partials(WS, C, MN, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
 # Per-shape configs: (N, K) -> (BN, TILES, NBUF, SPLIT).
 # K tiles per program at most: the scale image (rows x 4 * K tiles bytes) and the unrolled K loop grow with it.
 _MAX_KTS = 64
+_LDS_BYTES = 160 * 1024
 
 _CONFIGS = {
     (23040, 1792): (96, 1, 4, 1),
     (22464, 1024): (96, 1, 4, 1),
     (15360, 3584): (64, 1, 4, 1),
     (14976, 1024): (64, 1, 4, 1),
-    (3584, 25600): (128, 1, 3, 8),
-    (3072, 18048): (128, 1, 3, 10),
+    (3584, 25600): (128, 1, 3, 9),
+    (3072, 18048): (96, 1, 4, 8),
 }
 
 
@@ -392,10 +412,13 @@ def mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format="e2m3", b_format="e3m
     bm = 64 if M <= 64 else 128
     bnb = triton.next_power_of_2(max(bn, 64))
     sc = triton.next_power_of_2(4 * kts)
+    # Share the ring's last slot with the scale images only when separate images would not fit in LDS.
+    lds = (bm + bnb) * (128 * tiles * nbuf + sc) * 1025 // 1024
+    alias = lds > _LDS_BYTES - 4096 and sc <= 128 * tiles
     grid = (triton.cdiv(N, bn) * split, )
     ws = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
     _gemm_mxfp6_short_m[grid](a, b, out, ws, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K, bm, bn,
-                              bnb, tiles, nbuf, split, kts, sc, blocked, a_format, b_format, wm, num_warps=wm,
+                              bnb, tiles, nbuf, split, kts, sc, blocked, a_format, b_format, alias, bn < 128, wm, num_warps=wm,
                               num_stages=1, matrix_instr_nonkdim=16)
     if split > 1:
         _reduce_partials[(triton.cdiv(M * N, 2048), )](ws, out, M * N, split, 2048, num_warps=4)
