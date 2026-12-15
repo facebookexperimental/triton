@@ -1,0 +1,141 @@
+"""gfx950 coverage for the short-M (M <= 128) ``tlx.ops.mm_mxfp6`` kernel.
+
+Routing checks run anywhere; kernel numerics require a gfx950 (CDNA4) device.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from test_mm_mxfp6_gfx950 import _pack_fp6_dense, _random_codes, _reference, _to_blocked
+from triton._internal_testing import is_hip_cdna4
+
+
+def _problem(M, N, K, a_format="e2m3", b_format="e3m2", seed=0):
+    """Random packed operands, natural E8M0 scales and the shared FP64 reference with its error bound."""
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K, seed=seed)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb, a_format, b_format)
+    return (_pack_fp6_dense(a_codes), sa, _pack_fp6_dense(b_codes), sb), reference, tolerance
+
+
+def _assert_matches(result, reference, tolerance):
+    error = (result.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+
+
+def test_mm_mxfp6_gfx950_short_m_supports():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import _plan, supports
+
+    def tensors(M, N, K):
+        a, b = torch.zeros((M, K), dtype=torch.uint8), torch.zeros((N, K), dtype=torch.uint8)
+        sa, sb = torch.zeros((M, K // 32), dtype=torch.uint8), torch.zeros((N, K // 32), dtype=torch.uint8)
+        return a, sa, b, sb, torch.empty((M, N), dtype=torch.bfloat16)
+
+    assert supports(*tensors(85, 23040, 1792))
+    assert supports(*tensors(128, 3584, 25600))
+    assert supports(*tensors(1, 64, 128), cu_count=256)  # CPU tensors: the CU count is explicit, not queried
+    assert not supports(*tensors(129, 256, 1024))
+    assert not supports(*tensors(128, 256, 192))
+    a, sa, b, sb, out = tensors(128, 256, 1024)
+    assert not supports(a, sa, b, sb, torch.empty((256, 128), dtype=torch.bfloat16).T)
+    # Tuned long-K shapes split K into at most 28 tiles per program.
+    for N, K in ((3584, 25600), (3072, 18048)):
+        bn, tiles, nbuf, split, wm, kts = _plan(128, N, K)
+        assert split > 1 and kts <= 28 and kts * split >= K // 128 > kts * (split - 1)
+    # The default route splits K far enough to stay in the tested range, and it plans for the CU
+    # count it is given rather than whatever device happens to be current.
+    assert _plan(128, 16384, 7168, cu_count=256)[5] == 28
+    assert _plan(128, 16384, 8192, cu_count=256)[5] <= 28
+    assert _plan(128, 512, 8192, cu_count=256)[3] != _plan(128, 512, 8192, cu_count=32)[3]
+    with pytest.raises(ValueError, match="CU count"):
+        _plan(128, 512, 8192)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,config", [
+    # Default (untuned) configs: ragged M and N, one K tile, split K.
+    (1, 64, 128, None),
+    (64, 200, 512, None),
+    (85, 448, 1024, None),
+    (128, 1000, 4096, None),
+    # Tuned table entries' code paths at small N: 96 columns as three 32-column dots, a 128-column split-K
+    # program with a ragged last split (141 K tiles in 10 splits), two K tiles per stage, two waves.
+    (85, 300, 1792, (96, 1, 4, 1)),
+    (128, 256, 18048, (128, 1, 3, 10)),
+    (128, 192, 1024, (64, 2, 3, 1)),
+    (85, 192, 2048, (64, 1, 4, 1, 2)),
+    # The routed boundary: 28 K tiles in one 64-column program, every scale in registers up front.
+    (128, 256, 3584, (64, 1, 4, 1)),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_short_m_random(M, N, K, config, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6_short_m(a, sa, b, sb, out, blocked=blocked, config=config)
+    assert result is out
+    _assert_matches(result, reference, tolerance)
+    # Split-K partials are reduced in split order: repeated calls are bitwise equal.
+    repeat = mm_mxfp6_short_m(a, sa, b, sb, torch.empty_like(out), blocked=blocked, config=config)
+    assert torch.equal(repeat, result)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("a_format", ["e2m3", "e3m2"])
+@pytest.mark.parametrize("b_format", ["e2m3", "e3m2"])
+def test_mm_mxfp6_gfx950_short_m_formats(a_format, b_format):
+    from triton.tlx.ops import mm_mxfp6
+
+    M, N, K = 85, 320, 1536
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, a_format, b_format, seed=1)
+    result = mm_mxfp6(a, sa, b, sb, a_format=a_format, b_format=b_format)
+    _assert_matches(result, reference, tolerance)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(85, 448, 1024), (128, 192, 3584), (128, 256, 18048)])
+def test_mm_mxfp6_gfx950_short_m_route_matches_native(M, N, K):
+    """``mm_mxfp6`` routes M <= 128 to the short-M kernel; it agrees with the native kernel (split_k=2 keeps
+    ``mm_mxfp6`` on the native path) within MFMA rounding, and natural and cuBLAS-blocked scales agree bitwise."""
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6 as gfx950_mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, seed=2)
+    routed = mm_mxfp6(a, sa, b, sb)
+    direct = mm_mxfp6_short_m(a, sa, b, sb, torch.empty_like(routed))
+    assert torch.equal(routed, direct)
+    _assert_matches(routed, reference, tolerance)
+    native = gfx950_mm_mxfp6(a, sa, b, sb, split_k=2, space="heuristic")
+    _assert_matches(native, reference, tolerance)
+    blocked = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), sf_layout="cublas_blocked")
+    assert torch.equal(blocked, routed)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_short_m_preserves_rows_outside_out():
+    from triton.tlx.ops import mm_mxfp6
+
+    M, N, K = 85, 384, 1792
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, seed=3)
+    backing = torch.full((M + 64, N), -17, device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, sa, b, sb, out=backing[:M])
+    _assert_matches(result, reference, tolerance)
+    torch.testing.assert_close(backing[M:], torch.full_like(backing[M:], -17), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_short_m_partial_stage_ignores_operand_padding():
+    """TILES=2 with three K tiles: the last stage's second tile is past K, and the operand
+    rows' padding there is unpublished, so the kernel must zero-fill it rather than copy it."""
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    M, N, K = 128, 128, 384
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, seed=4)
+    a[:, 3 * K // 4:] = 255
+    b[:, 3 * K // 4:] = 255
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _assert_matches(mm_mxfp6_short_m(a, sa, b, sb, out, config=(64, 2, 3, 1)), reference, tolerance)
