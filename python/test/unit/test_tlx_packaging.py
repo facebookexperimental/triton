@@ -41,6 +41,7 @@ def _find_packages(where="."):
 
 
 def _install_stubs(captured):
+
     def _cls(name):
         return type(name, (), {
             "__init__": lambda self, *a, **k: None,
@@ -57,8 +58,7 @@ def _install_stubs(captured):
     saved = {k: sys.modules.get(k) for k in list(sys.modules) if k.startswith(("setuptools", "distutils"))}
     sys.modules["setuptools"] = st
     sys.modules["setuptools.command"] = cmd
-    for sub in ("build_ext", "build_py", "develop", "egg_info", "install", "sdist",
-                "bdist_wheel", "editable_wheel"):
+    for sub in ("build_ext", "build_py", "develop", "egg_info", "install", "sdist", "bdist_wheel", "editable_wheel"):
         mod = types.ModuleType(f"setuptools.command.{sub}")
         setattr(mod, sub, _cls(sub))
         sys.modules[f"setuptools.command.{sub}"] = mod
@@ -101,8 +101,7 @@ def _build_fixture(root: Path) -> Path:
     real_ops = TRITON_ROOT / "third_party" / "tlx" / "ops"
     ops_dst = tmp / "third_party" / "tlx" / "ops"
     if real_ops.is_dir():
-        shutil.copytree(real_ops, ops_dst, symlinks=True,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(real_ops, ops_dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
         lang_src = TRITON_ROOT / "third_party" / "tlx" / "language"
         shutil.copytree(lang_src, tmp / "third_party" / "tlx" / "language", symlinks=True,
                         ignore=shutil.ignore_patterns("__pycache__"))
@@ -140,8 +139,8 @@ class TlxPackagingTest(unittest.TestCase):
             exec(compile((fixture / "setup.py").read_text(), "setup.py", "exec"), ns)
 
             packages = captured.get("packages", [])
-            for want in ("triton.tlx", "triton.tlx.ops", "triton.tlx.ops.kernels",
-                         "triton.tlx.ops.kernels.mm", "triton.tlx.ops.kernels.flash_attn"):
+            for want in ("triton.tlx", "triton.tlx.ops", "triton.tlx.ops.kernels", "triton.tlx.ops.kernels.mm",
+                         "triton.tlx.ops.kernels.flash_attn"):
                 self.assertIn(want, packages)
             # Declared in Beta's position, but only when the source exists;
             # 3.8 has no third_party/tlx/language/tlx/ops.

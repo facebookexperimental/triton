@@ -1,4 +1,5 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "TritonAMDGPUToLLVM/Passes.h"
 #include "TritonAMDGPUTransforms/Passes.h"
@@ -9,6 +10,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/ROCDL/ROCDLToLLVMIRTranslation.h"
 #include "passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LLVMOptions.h"
@@ -72,6 +74,8 @@ void init_triton_amd_passes_ttgpuir(py::module &&m) {
                             const std::string, int, int);
   ADD_PASS_WRAPPER_0("add_optimize_epilogue",
                      mlir::createTritonAMDGPUOptimizeEpilogue);
+  ADD_PASS_WRAPPER_0("add_preserve_warp_pipeline_owners",
+                     mlir::createTritonAMDGPUPreserveWarpPipelineOwners);
   ADD_PASS_WRAPPER_0("add_warp_pipeline", mlir::createTritonAMDGPUWarpPipeline);
   ADD_PASS_OPTION_WRAPPER_1("add_warp_pipeline_conversion",
                             mlir::triton::AMD::createConvertWarpPipelinePass,
@@ -116,11 +120,22 @@ void init_triton_amd_passes_ttgpuir(py::module &&m) {
                             mlir::createTritonAMDGPUScheduleLoops, int);
   ADD_PASS_OPTION_WRAPPER_2("add_pipeline", mlir::createTritonAMDGPUPipeline,
                             bool, bool);
+  m.def("add_coalesce", [](mlir::PassManager &pm, const std::string &arch,
+                           unsigned maxVecBits) {
+    gpu::TritonGPUCoalesceOptions options;
+    options.maxVecBits = maxVecBits;
+    options.sectorBytes = amdgpu::TargetFeatures(llvm::StringRef(arch))
+                              .getCoalescingSectorBytes();
+    pm.addPass(gpu::createTritonGPUCoalesce(options));
+  });
   ADD_PASS_WRAPPER_0("add_coalesce_buffer_ops",
                      mlir::createTritonAMDGPUCoalesceBufferOps);
   ADD_PASS_OPTION_WRAPPER_2("add_coalesce_async_copy",
                             mlir::createTritonAMDGPUCoalesceAsyncCopy,
                             std::string, bool);
+  ADD_PASS_OPTION_WRAPPER_1("add_fold_lds_staging_over_budget",
+                            mlir::createTritonAMDGPUFoldLDSStagingOverBudget,
+                            std::string);
   ADD_PASS_OPTION_WRAPPER_1("add_update_async_wait_count",
                             mlir::createTritonAMDGPUUpdateAsyncWaitCount,
                             std::string);
