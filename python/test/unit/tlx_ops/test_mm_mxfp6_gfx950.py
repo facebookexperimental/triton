@@ -1030,6 +1030,9 @@ def test_mm_mxfp6_gfx950_mid_route():
     assert mid_route(2048, 22464, 1024, "cublas_blocked", 256) == ("shift", )
     assert mid_route(2048, 22464, 1024, "mn_major", 256) is None
     assert mid_route(2048, 24576, 6144, "cublas_blocked", 256) is None
+    # mfma_preshuffled full grids too, to read the scales in place.
+    assert mid_route(2048, 36864, 1024, "mfma_preshuffled", 256) == ("split", 1)
+    assert mid_route(1024, 8192, 3072, "mfma_preshuffled", 256) == ("split", 1)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
@@ -1061,3 +1064,50 @@ def test_mm_mxfp6_gfx950_mid_natural_scales():
     got_a, got_b = natural_scales(_to_blocked(sa), _to_blocked(sb), M, N, K)
     assert torch.equal(got_a.view(torch.uint8), sa.view(torch.uint8))
     assert torch.equal(got_b.view(torch.uint8), sb.view(torch.uint8))
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    # Three N tiles: every phase of the 96-row B chunks against the 256-row tiles.
+    (256, 768, 2304),
+    # Odd K tile count (a tail tile) and an uneven split.
+    (512, 768, 2944),
+])
+@pytest.mark.parametrize("b_repeat", [2, 3, 4])
+@pytest.mark.parametrize("route", [("split", 1), ("split", 2), ("split", 5), ("stream_k", 4, 3)])
+def test_mm_mxfp6_gfx950_mid_preshuffled_in_place(M, N, K, b_repeat, route):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_iw256, launch_sk
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    psa, psb = _preshuffle(sa, 4), _preshuffle(sb, b_repeat)
+
+    def run(xa, xb, **kwargs):
+        out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+        if route[0] == "stream_k":
+            if M // 256 * (N // 256) * route[1] % route[2]:
+                pytest.skip("pieces do not divide over programs")
+            launch_sk(a, xa, b, xb, out, "e2m3", "e3m2", pieces=route[1], per_program=route[2], **kwargs)
+        else:
+            launch_iw256(a, xa, b, xb, out, "e2m3", "e3m2", split_k=route[1], **kwargs)
+        return out
+
+    blocked = run(_to_blocked(sa), _to_blocked(sb))
+    assert torch.equal(run(psa, psb, presh=chunk), blocked)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_preshuffled_route():
+    from triton.tlx.ops import mm_mxfp6
+
+    M, N, K = 1024, 768, 2048
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    natural = mm_mxfp6(a, sa, b, sb)
+    error = (natural.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # B chunks of 96 logical rows (mfma_preshuffled scales for this shape), read in place.
+    out = torch.full_like(natural, float("nan"))
+    assert mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), out=out, sf_layout="mfma_preshuffled") is out
+    assert torch.equal(out, natural)
