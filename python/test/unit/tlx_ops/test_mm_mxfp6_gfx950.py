@@ -1020,8 +1020,8 @@ def test_mm_mxfp6_gfx950_mid_route():
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import mid_route
 
     assert mid_route(2048, 3072, 18048, "natural", 256) == ("split", 2)
-    assert mid_route(1024, 3072, 15360, "cublas_blocked", 256) == ("split", 5)
-    assert mid_route(1024, 3072, 12416, "cublas_blocked", 256) == ("split", 4)
+    assert mid_route(1024, 3072, 15360, "natural", 256) == ("split", 5)
+    assert mid_route(1024, 3072, 12416, "natural", 256) == ("split", 4)
     assert mid_route(2048, 3584, 25600, "natural", 256) == ("stream_k", 16, 7)
     assert mid_route(2048, 6144, 22656, "mfma_preshuffled", 256) == ("stream_k", 4, 3)
     assert mid_route(1024, 24576, 6144, "cublas_blocked", 256) == ("stream_k", 2, 3)
@@ -1029,9 +1029,9 @@ def test_mm_mxfp6_gfx950_mid_route():
     assert mid_route(2048, 22464, 1024, "natural", 256) == ("shift", )
     assert mid_route(2048, 22464, 1024, "cublas_blocked", 256) == ("shift", )
     assert mid_route(2048, 22464, 1024, "mn_major", 256) is None
-    assert mid_route(2048, 24576, 6144, "cublas_blocked", 256) is None
+    assert mid_route(2048, 24576, 6144, "natural", 256) is None
     # mfma_preshuffled full grids too, to read the scales in place.
-    assert mid_route(2048, 36864, 1024, "mfma_preshuffled", 256) == ("split", 1)
+    assert mid_route(2048, 36864, 1024, "mfma_preshuffled", 304) == ("split", 1)
     assert mid_route(1024, 8192, 3072, "mfma_preshuffled", 256) == ("split", 1)
 
 
@@ -1111,3 +1111,51 @@ def test_mm_mxfp6_gfx950_mid_preshuffled_route():
     out = torch.full_like(natural, float("nan"))
     assert mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), out=out, sf_layout="mfma_preshuffled") is out
     assert torch.equal(out, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,route,iw_route", [
+    # Whole tiles: eight tiles, K tiles not a multiple of four.
+    (512, 1024, 1408, ("core", "tiles"), ("split", 1)),
+    # Fused two-way split with odd splits; reduced 3- and 5-way splits, uneven, one item per program.
+    (512, 768, 2944, ("core", "split", 2, True), ("split", 2)),
+    (256, 512, 3200, ("core", "split", 3, False), ("split", 3)),
+    (512, 512, 2688, ("core", "split", 5, False), ("split", 5)),
+    # Stream-K: programs spanning two tiles, odd pieces; 1.5 tiles per program.
+    (512, 768, 2944, ("core", "stream_k", 8, 3), ("stream_k", 8, 3)),
+    (512, 768, 2048, ("core", "stream_k", 2, 3), ("stream_k", 2, 3)),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_mid_core_routes(M, N, K, route, iw_route, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_core, launch_iw256, launch_sk
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    xa, xb = (_to_blocked(sa), _to_blocked(sb)) if blocked else (sa, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_core(a, xa, b, xb, out, "e2m3", "e3m2", route, blocked=blocked)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # The same K ranges and order of partial sums as the interwave route: the same bits.
+    interwave = torch.full_like(out, float("nan"))
+    if iw_route[0] == "stream_k":
+        launch_sk(a, xa, b, xb, interwave, "e2m3", "e3m2", pieces=iw_route[1], per_program=iw_route[2],
+                  blocked=blocked)
+    else:
+        launch_iw256(a, xa, b, xb, interwave, "e2m3", "e3m2", split_k=iw_route[1], blocked=blocked)
+    assert torch.equal(out, interwave)
+    repeat = torch.full_like(out, float("nan"))
+    launch_core(a, xa, b, xb, repeat, "e2m3", "e3m2", route, blocked=blocked)
+    assert torch.equal(repeat, out)
+
+
+def test_mm_mxfp6_gfx950_mid_core_route_table():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import mid_route
+
+    assert mid_route(2048, 15360, 3584, "natural", 256) == ("core", "tiles")
+    assert mid_route(2048, 6144, 67584, "mfma_preshuffled", 256) == ("core", "stream_k", 8, 6)
+    assert mid_route(2048, 1024, 159744, "cublas_blocked", 256) == ("core", "split", 8, False)
+    # Other layouts and devices keep the interwave routes.
+    assert mid_route(2048, 3584, 25600, "natural", 256) == ("stream_k", 16, 7)
+    assert mid_route(2048, 15360, 3584, "natural", 304) is None
