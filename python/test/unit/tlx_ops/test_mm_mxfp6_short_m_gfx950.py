@@ -62,6 +62,11 @@ def test_mm_mxfp6_gfx950_short_m_supports():
     # program with a ragged last split (141 K tiles in 10 splits), two K tiles per stage, two waves.
     (85, 300, 1792, (96, 1, 4, 1)),
     (128, 256, 18048, (128, 1, 3, 10)),
+    # Four 128-column stages leave no room for separate scale images: they share the ring's last slot.
+    (85, 256, 25600, (128, 1, 4, 9)),
+    # The tuned 3072x18048 config at reduced N: it shares the slot with read-ahead on, so the
+    # shared slot is refilled inside the first loop iteration rather than before the loop.
+    (128, 192, 18048, (96, 1, 4, 8)),
     (128, 192, 1024, (64, 2, 3, 1)),
     (85, 192, 2048, (64, 1, 4, 1, 2)),
     # The routed boundary: 28 K tiles in one 64-column program, every scale in registers up front.
