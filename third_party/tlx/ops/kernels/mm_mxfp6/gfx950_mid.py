@@ -2,7 +2,8 @@
 
 Long-K shapes with fewer 256x256 tiles than CUs run the 256x256 interwave core
 (``gfx950._iw256_segment``) split along K, with split-major, XCD-aware program
-placement. Their natural, mn_major and mfma_preshuffled scales are first
+placement, or as Stream-K over K pieces whose programs keep a common K phase
+per XCD. Their natural, mn_major and mfma_preshuffled scales are first
 repacked, in one launch, into the cuBLAS-blocked layout the core reads in place.
 """
 
@@ -168,6 +169,146 @@ def _gemm_mid_iw256(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr
 
 
 @triton.jit
+def _mid_tail_tile(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s, pm, pn, tile, acc_tl, acc_bl,
+                   acc_tr, acc_br, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, A_FORMAT: tl.constexpr,
+                   B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr):
+    """Accumulate the single K tile ``tile`` of tile (pm, pn), staged through slot 0."""
+    rows = tl.arange(0, 128)
+    slots = tl.arange(0, 128)
+    data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
+    if BLOCKED:
+        s_off, s_mask = _scale_off_blk(256, _COPY_SCALE_BLK, K)
+    else:
+        s_off, s_mask = _scale_off(K)
+    TB: tl.constexpr = 96
+    tl.debug_barrier()
+    a_t = A + pm.to(tl.int64) * 256 * K + tile * TB
+    b_t = B + pn.to(tl.int64) * 256 * K + tile * TB
+    _iw_load(b_left_s[0], b_t, data_off, sb_s[0], _scale_base(SB, pn, tile, N, 256, K, False, BLOCKED), s_off, s_mask)
+    _iw_load(a_top_s[0], a_t, data_off, sa_s[0], _scale_base(SA, pm, tile, M, 256, K, False, BLOCKED), s_off, s_mask)
+    _iw_load_data(a_bot_s[0], a_t + 128 * K, data_off)
+    _iw_load_data(b_right_s[0], b_t + 128 * K, data_off)
+    tlx.async_load_wait_group(0)
+    b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
+    sb_l = _held_or_load(None, sb_s[0], 0, 0, _SCALE_B)
+    a_top = tlx.local_load(a_top_s[0], relaxed=True)
+    sa_t = _held_or_load(None, sa_s[0], 0, 0, _SCALE_A)
+    a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
+    sa_b = _held_or_load(None, sa_s[0], 1, 0, _SCALE_A)
+    b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
+    sb_r = _held_or_load(None, sb_s[0], 1, 0, _SCALE_B)
+    acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
+    acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
+    acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
+    acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
+    return acc_tl, acc_bl, acc_tr, acc_br
+
+
+@triton.jit
+def _gemm_mid_sk(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PIECES: tl.constexpr,
+                 PER_PROGRAM: tl.constexpr, GROUP_M: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr,
+                 BLOCKED: tl.constexpr):
+    """Stream-K over 256x256 tiles in K pieces.
+
+    Each tile's K tiles are cut into ``PIECES`` near-equal pieces of at least two
+    K tiles, and program p owns pieces [p * PER_PROGRAM, (p + 1) * PER_PROGRAM)
+    in tile-major order, run as one segment per tile it touches. Programs are
+    not remapped across XCDs: with 8 * PER_PROGRAM a multiple of PIECES, all
+    programs of one XCD (p % 8) start their pieces at the same K offset, so the
+    tiles they share panels with stream those panels through L2 together.
+    Pieces of one tile are combined in piece order by the arrival-counter fixup.
+    """
+    tile_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(
+        [[1024, 16]],
+        [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [1, 0], [32, 0], [64, 0], [2, 0], [4, 0], [8, 0],
+         [16, 0]],
+        [128, 128],
+    )
+    a_top_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    a_bot_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    b_left_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    b_right_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    if BLOCKED:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
+    else:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+
+    GN: tl.constexpr = N // 256
+    KT: tl.constexpr = K // 128
+    program = tl.program_id(0)
+    piece = program * PER_PROGRAM
+    end = piece + PER_PROGRAM
+    while piece < end:
+        tile = piece // PIECES
+        first_piece = piece - tile * PIECES
+        n_pieces = tl.minimum(PIECES - first_piece, end - piece)
+        k0 = first_piece * KT // PIECES
+        n_tiles = (first_piece + n_pieces) * KT // PIECES - k0
+        main_tiles = n_tiles - n_tiles % 2
+        first_m = tile // (GROUP_M * GN) * GROUP_M
+        group_m = tl.minimum(M // 256 - first_m, GROUP_M)
+        pm = first_m + tile % (GROUP_M * GN) % group_m
+        pn = tile % (GROUP_M * GN) // group_m
+        # The previous segment's last LDS reads must finish before this one refills the slots.
+        tl.debug_barrier()
+        acc_tl, acc_bl, acc_tr, acc_br = _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s,
+                                                        pm, pn, k0, main_tiles, M, N, K, A_FORMAT, B_FORMAT, False,
+                                                        BLOCKED)
+        for _ in tl.range(0, n_tiles % 2, num_stages=1):
+            acc_tl, acc_bl, acc_tr, acc_br = _mid_tail_tile(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s,
+                                                            sb_s, pm, pn, k0 + main_tiles, acc_tl, acc_bl, acc_tr,
+                                                            acc_br, M, N, K, A_FORMAT, B_FORMAT, BLOCKED)
+        first_program = tile * PIECES // PER_PROGRAM
+        programs = (tile * PIECES + PIECES - 1) // PER_PROGRAM - first_program + 1
+        tile_off = pm.to(tl.int64) * 256 * N + pn * 256
+        cm = tlx.rematerialized_range(0, 128, 10, placement=n_tiles)
+        cn = tlx.rematerialized_range(0, 128, 11, placement=n_tiles)
+        if programs == 1:
+            _store_quadrant(acc_tl, C + tile_off, cm, cn, N, False)
+            _store_quadrant(acc_bl, C + tile_off, cm + 128, cn, N, False)
+            _store_quadrant(acc_tr, C + tile_off, cm, cn + 128, N, False)
+            _store_quadrant(acc_br, C + tile_off, cm + 128, cn + 128, N, False)
+        else:
+            lock = LOCKS + 2 * tile
+            own = program - first_program
+            arrived = tl.atomic_add(lock, 1, sem="relaxed", scope="gpu")
+            if arrived < programs - 1:
+                ws = WS + own.to(tl.int64) * M * N + tile.to(tl.int64) * 65536
+                _store_partial(acc_tl, ws)
+                _store_partial(acc_bl, ws + 16384)
+                _store_partial(acc_tr, ws + 32768)
+                _store_partial(acc_br, ws + 49152)
+                _publish_partial(lock)
+            else:
+                _wait_partials(lock, programs - 1)
+                ws = WS + tile.to(tl.int64) * 65536
+                _finish_partials(acc_tl, ws, C + tile_off, cm, cn, M, N, programs, own)
+                _finish_partials(acc_bl, ws + 16384, C + tile_off, cm + 128, cn, M, N, programs, own)
+                _finish_partials(acc_tr, ws + 32768, C + tile_off, cm, cn + 128, M, N, programs, own)
+                _finish_partials(acc_br, ws + 49152, C + tile_off, cm + 128, cn + 128, M, N, programs, own)
+                _reset_lock(lock)
+        piece += n_pieces
+
+
+def launch_sk(a, a_scale, b, b_scale, out, a_format, b_format, *, pieces, per_program, group_m=4, blocked=True):
+    M, K = a.shape
+    N = b.shape[0]
+    tiles = M // 256 * (N // 256)
+    assert tiles * pieces % per_program == 0 and K // 128 // pieces >= 2
+    grid = tiles * pieces // per_program
+    slots = -(-pieces // per_program) + 1
+    workspace = torch.empty((slots, M, N), device=a.device, dtype=torch.float32)
+    _gemm_mid_sk[(grid, )](a, b, out, workspace, _split_locks(a.device, tiles), a_scale.view(torch.uint8),
+                                    b_scale.view(torch.uint8), M, N, K, pieces, per_program, group_m, a_format, b_format,
+                                    blocked, num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                                    disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                                    llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
+    return out
+
+
+@triton.jit
 def _blocked_from_scales(SA, SB, OA, OB, A_BLOCKS: tl.constexpr, KT: tl.constexpr, TT: tl.constexpr,
                          LAYOUT: tl.constexpr, A_ROWS: tl.constexpr, B_ROWS: tl.constexpr, A_LOGICAL: tl.constexpr,
                          A_PHYSICAL: tl.constexpr, B_LOGICAL: tl.constexpr, B_PHYSICAL: tl.constexpr):
@@ -263,10 +404,14 @@ _FUSED_US = 5.0
 _WORKSPACE_TBPS = 6.0
 
 # Measured MI350X choices where the cost model's pick is not the fastest:
-# ("split", split_k), or None to keep the base route (its Stream-K kernel).
+# ("split", split_k) or ("stream_k", pieces per tile, pieces per program).
 _TUNED = {
+    (2048, 3584, 25600): ("stream_k", 16, 7),
+    (1024, 6144, 22656): ("stream_k", 8, 3),
+    (1024, 6144, 39936): ("stream_k", 8, 3),
+    (2048, 6144, 22656): ("stream_k", 4, 3),
+    (1024, 24576, 6144): ("stream_k", 2, 3),
     (1024, 3072, 12416): ("split", 4),
-    (1024, 6144, 39936): None,
 }
 
 
@@ -299,7 +444,7 @@ def split_k_for(M, N, K, cu_count):
 def mid_route(M, N, K, sf_layout, cu_count):
     """The mid-size route for this problem, or None to keep the base route.
 
-    Returns ("split", split_k).
+    Returns ("split", split_k) or ("stream_k", pieces, per_program).
     """
     if not 1024 <= M <= 2048 or M % 256 or N % 256 or K % 128:
         return None
@@ -325,5 +470,8 @@ def mm_mxfp6_mid(a, a_scale, b, b_scale, out, sf_layout, a_format, b_format, b_c
         elif b_chunk is None:
             b_chunk = _mfma_preshuffled_b_chunk(M, N, K)
         a_scale, b_scale = blocked_scales(a_scale, b_scale, M, N, K, sf_layout, b_chunk)
-    launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, split_k=route[1])
+    if route[0] == "stream_k":
+        launch_sk(a, a_scale, b, b_scale, out, a_format, b_format, pieces=route[1], per_program=route[2])
+    else:
+        launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, split_k=route[1])
     return True
