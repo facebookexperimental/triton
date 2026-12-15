@@ -603,6 +603,47 @@ def test_mm_mxfp6_gfx950_core_work_items(M, N, K, splits, blocked):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(1024, 1024, 1664), (2048, 2048, 512), (1024, 1024, 24576)])
+@pytest.mark.parametrize("splits", [1, 3])
+def test_mm_mxfp6_gfx950_core_preshuffled(M, N, K, splits):
+    """mfma_preshuffled scales read in place (96- and 128-row B chunks) give the natural-scale result bitwise."""
+    from triton.tlx.ops import _mfma_preshuffled_b_chunk
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    b_repeat = {(128, 128): 4, (96, 128): 3}[_mfma_preshuffled_b_chunk(M, N, K)]
+    psa, psb = _preshuffle(sa, 4), _preshuffle(sb, b_repeat)
+    natural = torch.full((splits, M, N), float("nan"), device="cuda", dtype=torch.float32)
+    preshuffled = torch.full_like(natural, float("nan"))
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    hooks = dict(grid=64, count=_split_count, item=_split_item, epilogue=_slot_epilogue, params=(splits, 0, 0))
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False, ws=natural, **hooks)
+    gfx950_core.launch(a, psa, b, psb, out, "e2m3", "e3m2", False, preshuffled=True, ws=preshuffled, **hooks)
+    assert torch.equal(preshuffled, natural)
+    expected = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, expected, "e2m3", "e3m2", False)
+    gfx950_core.launch(a, psa, b, psb, out, "e2m3", "e3m2", False, preshuffled=True)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_routes_preshuffled_to_core(monkeypatch):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    M, N, K = 65536, 1024, 512
+    calls = []
+    launch = gfx950_core.launch
+    monkeypatch.setattr(gfx950_core, "launch",
+                        lambda *args, **kwargs: calls.append((kwargs, launch(*args, **kwargs))))
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb)
+    preshuffled = mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), sf_layout="mfma_preshuffled")
+    assert [kwargs.get("preshuffled", False) for kwargs, _ in calls] == [False, True]
+    assert torch.equal(preshuffled, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,routed", [(65536, 1024, 512, True), (4096, 1024, 512, False),
                                           (65536, 1024, 384, False)])
 def test_mm_mxfp6_gfx950_routes_large_tilings_to_core(M, N, K, routed, monkeypatch):
