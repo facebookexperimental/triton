@@ -871,11 +871,20 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           auto writerIt = schedule.find(targetWriter);
           if (writerIt != schedule.end())
             writerStage = writerIt->second.first;
+          // Count the stores issued before the writer instance that precedes
+          // the K-th store, not before the writer's first occurrence: with
+          // fewer than K stores per iteration (one dQ reduce per iteration and
+          // a two-slot ring) the first occurrence is an earlier iteration's
+          // write to the other slot.
           auto walk = schedule.linearized(forOp, tmaStore);
           walk.setMaxStages(schedule.getNumStages() + k);
-          for (++walk; !walk.isEnd() && *walk != targetWriter; ++walk)
-            if (isTMAStoreLikeOp(*walk))
-              ++storesBeforeWriter;
+          int seenStores = 0;
+          for (++walk; !walk.isEnd(); ++walk) {
+            if (*walk == targetWriter)
+              storesBeforeWriter = seenStores;
+            if (isTMAStoreLikeOp(*walk) && ++seenStores == k)
+              break;
+          }
         }
 
         // Split the cluster at the insertion target only after all safety
@@ -903,10 +912,12 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           // single-stage loop with a K-slot ring (K > 1) uses the same
           // protocol instead of being promoted to two stages (see above). A
           // one-slot ring is left to the schedule: materializing it measured
-          // slower on store-bound 2-CTA GEMMs.
-          int pendings = isInMergedEpilogueLoop(forOp)
-                             ? k - 1
-                             : std::min(k - 1, storesBeforeWriter);
+          // slower on store-bound 2-CTA GEMMs. The count is capped by the
+          // stores issued between this store and the writer: with hoisted
+          // writers (ls a0; ls a1; st a0; st a1) only one store separates slot
+          // 0's store from its next write and none separates slot 1's, so K-1
+          // would leave the store that reads the slot in flight.
+          int pendings = std::min(k - 1, storesBeforeWriter);
           OpBuilder builder(targetWriter);
           auto queueWait =
               ttng::TMAStoreWaitOp::create(builder, waitOp.getLoc(), pendings);
