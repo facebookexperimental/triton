@@ -469,6 +469,10 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
     return true;
 
   auto completesTransactions = [](Operation *op) {
+    // A bulk copy (cp.async.bulk) completes its bytes on its mbarrier, like a
+    // TMA load.
+    if (auto copy = dyn_cast<gpu::AsyncCopyGlobalToLocalOp>(op))
+      return copy.getUseBulk();
     return isa<ttng::TMALoadLikeOpInterface, ttng::CLCTryCancelOp,
                ttng::AsyncSharedStoreOp>(op);
   };

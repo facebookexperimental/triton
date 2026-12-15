@@ -32,6 +32,7 @@ upstream pick conflicts in these files, resolve it so every rule survives.
 | A remote store (st.async) of the value a local or remote store wrote into the same view, fixed for the region, needs no barrier after it; a remote store's mbarrier completion commutes with other signals | `isRemoteStoreFromSameThreads`, `isViewFixedForRegionOf`, NVIDIA `canSkipBarSync` | `@remote_stores_of_stored_value` |
 | Per-thread arrivals from every thread become per-warp arrivals, and a converted arrival is a per-warp publication | `prepareMBarrierArrivals`, `getThreadSyncInfo` | `@tmem_load_then_perthread_arrive` |
 | TMEM barrier insertion: a per-thread arrival from every thread, or a named barrier that counts every thread, completes each thread's own TMEM accesses | `getTMemBoundary` | `@tmem_load_then_perthread_arrive_on_argument`, `@tmem_load_then_perthread_arrive` |
+| A bulk copy (`async_copy_global_to_local {useBulk}`) completes its bytes on its mbarrier like a TMA load: no barrier between it and the expect, other copies, or reads after the wait | NVIDIA `canSkipBarSync` (`completesTransactions`) | `@bulk_copies_refill`, `@bulk_copy_then_read` (in `TritonNvidiaGPU/membar.mlir`) |
 | `clc_query_cancel` only reads its response | `TritonNvidiaGPUOps.td` | `@notifications_after_waits` |
 
 Each rule except the last was switched off on its own, and the listed cases
