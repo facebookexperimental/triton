@@ -715,6 +715,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 
+  // The 128x32 subslice at [0, 32] of the unswizzled padded tile is
+  // disjoint, so the transposed lowering must keep padding its affine offset
+  // on its own and adding it to the separately padded issuing-lane address.
+  // Correctness would pass on either branch; only the IR shape tells them
+  // apart. The swizzled case that has to take the other branch comes from
+  // TLX's padded_shared_layout_encoding.with_bases, which the lit parser
+  // rejects ("Each offset basis must move in at most one dimension"), so it
+  // has no lit form; the hardware test covers the generic lowering.
+  //  CHECK-LABEL: ds_transpose_padded_disjoint_subslice
+  tt.func @ds_transpose_padded_disjoint_subslice(%arg0: !ttg.memdesc<128x64xf16, #padding, #smem, mutable>, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-DAG:  [[CST0:%.*]] = llvm.mlir.constant(0 : i32) : i32
+    // CHECK-DAG:  [[CST2:%.*]] = llvm.mlir.constant(2 : i32) : i32
+    // CHECK-DAG:  [[SHIFT_AMT0:%.*]] = llvm.mlir.constant(10 : i32) : i32
+    // CHECK-DAG:  [[SHIFT_AMT1:%.*]] = llvm.mlir.constant(5 : i32) : i32
+    // CHECK:      [[AFF:%.*]] = llvm.mul %{{.*}}, [[CST2]] : i32
+    // CHECK-NEXT: [[AFF_SHR:%.*]] = llvm.lshr [[AFF]], [[SHIFT_AMT0]] : i32
+    // CHECK-NEXT: [[AFF_SHL:%.*]] = llvm.shl [[AFF_SHR]], [[SHIFT_AMT1]] : i32
+    // CHECK-NEXT: [[AFF_PAD:%.*]] = llvm.add [[AFF_SHL]], [[CST0]] : i32
+    // CHECK-NEXT: [[PAD_AFF:%.*]] = llvm.add [[AFF]], [[AFF_PAD]] : i32
+    // CHECK-NEXT: [[DYN:%.*]] = llvm.xor %{{.*}}, [[CST0]] : i32
+    // CHECK-NEXT: [[DYN_SHR:%.*]] = llvm.lshr [[DYN]], [[SHIFT_AMT0]] : i32
+    // CHECK-NEXT: [[DYN_SHL:%.*]] = llvm.shl [[DYN_SHR]], [[SHIFT_AMT1]] : i32
+    // CHECK-NEXT: [[DYN_PAD:%.*]] = llvm.add [[DYN_SHL]], [[CST0]] : i32
+    // CHECK-NEXT: [[PAD_DYN:%.*]] = llvm.add [[DYN]], [[DYN_PAD]] : i32
+    // CHECK-NEXT: [[OFF:%.*]] = llvm.add [[PAD_DYN]], [[PAD_AFF]] : i32
+    // CHECK:      rocdl.ds.read.tr16.b64 %{{.*}} : <3> -> vector<4xf16>
+    %s = ttg.memdesc_subslice %arg0 [0, 32] : !ttg.memdesc<128x64xf16, #padding, #smem, mutable> -> !ttg.memdesc<128x32xf16, #padding, #smem, mutable, 128x64>
+    %1 = ttg.local_load %s : !ttg.memdesc<128x32xf16, #padding, #smem, mutable, 128x64> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma16, kWidth = 8}>>
+
+    %ptr1 = tt.splat %arg2 : !tt.ptr<f16> -> tensor<128x32x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #mma16, kWidth = 8}>>
+    tt.store %ptr1, %1 : tensor<128x32x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #mma16, kWidth = 8}>>
+    tt.return
+  }
+
   //  CHECK-LABEL: ds_transpose_padding_interval_too_small
   tt.func @ds_transpose_padding_interval_too_small(%arg0: !ttg.memdesc<128x64xf16, #padding_vec1, #smem, mutable>, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
     // CHECK-NOT: rocdl.ds.read.tr16.b64

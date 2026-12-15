@@ -868,6 +868,14 @@ module attributes {"ttg.target" = "hip:gfx942", "ttg.num-ctas" = 1 : i32, "ttg.n
 // -----
 
 // CHECK-LABEL: padded_shared_layout_subslice_load_store
+// The 16x32 slice at [16, 0] of an unswizzled 32x32 tile is genuinely
+// disjoint: in-slice offsets stay below 512 and the affine offset is 512,
+// while the [32:+4] padding is nonzero in bounds. Correctness alone would
+// pass on either branch, since XOR-before-padding is always right, so the
+// checks below pin the shape instead -- the affine offset padded on its own
+// (PAD_AFF) and added to the separately padded dynamic offset. If the
+// disjointness test in lowerLdSt ever stops taking that path here, this
+// fails.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [16, 4], warpsPerCTA = [2, 1], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+4] {order = [1, 0], shape = [32, 32]}>
