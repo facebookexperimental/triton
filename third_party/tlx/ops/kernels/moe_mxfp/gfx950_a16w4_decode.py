@@ -261,6 +261,12 @@ def _decode_kernel(
     A_LDS: tl.constexpr,
     WB: tl.constexpr = 0,
     GU: tl.constexpr = False,
+    ids_ptr=None,
+    local_start=0,
+    INLINE_ALIGN: tl.constexpr = False,
+    NUM_LOCAL: tl.constexpr = 1,
+    E_PAD: tl.constexpr = 2,
+    NS_PAD: tl.constexpr = 2,
 ):
     BKW: tl.constexpr = BLOCK_K // 8
     BKS: tl.constexpr = BLOCK_K // 32
@@ -277,17 +283,52 @@ def _decode_kernel(
     # gate columns, the rest the same up columns), so each wave runs half the upcasts and MFMAs of a DUAL_B wave.
     OUT_N: tl.constexpr = BLOCK_N // 2 if GU else BLOCK_N
     num_pid_n: tl.constexpr = N // OUT_N
-    num_pid_m = tl.cdiv(tl.load(num_post_ptr), BLOCK_M)
-    if pid >= num_pid_m * num_pid_n:
-        return
-    # Blocks run last to first: an alignment that groups skipped routes into leading blocks with a negative expert id
-    # then starts the real work at once, and the skipped blocks exit at the end, when their ids are in L2.
-    pid_m = num_pid_m - 1 - pid // num_pid_n
-    pid_n = pid % num_pid_n
-    expert = tl.load(expert_ids_ptr + pid_m)
-    if expert < 0:
-        return
-    tok = tl.load(sorted_ids_ptr + pid_m * BLOCK_M + tl.arange(0, BLOCK_M))
+    if INLINE_ALIGN:
+        # Few routed slots: every program derives its block's expert and slots from topk_ids itself, in the layout of
+        # ``_align`` (local experts ascending, each padded to BLOCK_M rows, slots in order), so the call needs no
+        # alignment launch. The pid_n == 0 programs write that layout out for the stage-2 launch.
+        s = tl.arange(0, NS_PAD)
+        sl_ok = s < num_valid
+        loc = tl.load(ids_ptr + s, mask=sl_ok, other=-1) - local_start
+        ok = sl_ok & (loc >= 0) & (loc < NUM_LOCAL)
+        locv = tl.where(ok, loc, 0).to(tl.int32)
+        ex = tl.arange(0, E_PAD)
+        span = tl.where(ex < NUM_LOCAL, (tl.histogram(locv, E_PAD, mask=ok) + BLOCK_M - 1) // BLOCK_M * BLOCK_M, 0)
+        end = tl.cumsum(span, axis=0)
+        total = tl.sum(span, axis=0)
+        if pid == 0:
+            tl.store(num_post_ptr, total)
+        num_pid_m = total // BLOCK_M
+        if pid >= num_pid_m * num_pid_n:
+            return
+        pid_m = num_pid_m - 1 - pid // num_pid_n
+        pid_n = pid % num_pid_n
+        row0 = pid_m * BLOCK_M
+        e_blk = tl.sum(((end <= row0) & (ex < NUM_LOCAL)).to(tl.int32), axis=0)
+        j0 = row0 - tl.sum(tl.where(ex == e_blk, end - span, 0), axis=0)
+        h = ok & (locv == e_blk)
+        rank = tl.cumsum(h.to(tl.int32), axis=0) - 1
+        r = j0 + tl.arange(0, BLOCK_M)
+        match = h[None, :] & (rank[None, :] == r[:, None])
+        tok = tl.where(tl.max(match.to(tl.int32), axis=1) > 0, tl.sum(tl.where(match, s[None, :], 0), axis=1),
+                       num_valid)
+        expert = e_blk
+        if pid_n == 0:
+            tl.store(sorted_ids_ptr + row0 + tl.arange(0, BLOCK_M), tok)
+            tl.store(expert_ids_ptr + pid_m, e_blk)
+    else:
+        num_pid_m = tl.cdiv(tl.load(num_post_ptr), BLOCK_M)
+        if pid >= num_pid_m * num_pid_n:
+            return
+        # Blocks run last to first: an alignment that groups skipped routes into leading blocks with a negative
+        # expert id then starts the real work at once, and the skipped blocks exit at the end, when their ids are in
+        # L2.
+        pid_m = num_pid_m - 1 - pid // num_pid_n
+        pid_n = pid % num_pid_n
+        expert = tl.load(expert_ids_ptr + pid_m)
+        if expert < 0:
+            return
+        tok = tl.load(sorted_ids_ptr + pid_m * BLOCK_M + tl.arange(0, BLOCK_M))
     valid = tok < num_valid
     if A_ROW_DIV_TOPK:
         row = tl.where(valid, tok // TOP_K, 0)
@@ -518,7 +559,7 @@ def _fit(cfg: dict, N: int, K: int) -> dict:
     return cfg
 
 
-def launch(a, w, ws, c, sorted_ids, expert_ids, num_post, num_valid, N, K, topk, dual, cfg, block_m):
+def launch(a, w, ws, c, sorted_ids, expert_ids, num_post, num_valid, N, K, topk, dual, cfg, block_m, inline=None):
     """One stage over ``block_m``-aligned rows: DUAL reads token rows (slot // topk) and writes bf16(silu(gate) * up)
     per slot; otherwise it reads and writes per slot."""
     cfg = _fit(cfg, N, K)
@@ -532,4 +573,19 @@ def launch(a, w, ws, c, sorted_ids, expert_ids, num_post, num_valid, N, K, topk,
         a, w32, ws, c, sorted_ids, expert_ids, num_post, num_valid, w32.stride(0), w32.stride(1), ws.stride(0),
         ws.stride(1), N=N, K=K, TOP_K=topk, A_ROW_DIV_TOPK=dual, DUAL_B=dual and not gu, BLOCK_M=block_m, BLOCK_N=bn,
         BLOCK_K=cfg["BLOCK_K"], WN=cfg["WN"], A_LDS=cfg["A_LDS"] == 1, WB=cfg.get("WB", 0), GU=gu, num_warps=cfg["WN"],
-        num_stages=1, matrix_instr_nonkdim=16)
+        num_stages=1, matrix_instr_nonkdim=16, **_inline_args(inline, num_valid))
+
+
+# Up to this many routed slots (one token) the gate/up launch aligns the routes itself (``INLINE_ALIGN``): the
+# separate alignment launch costs ~4 us of dependent-launch latency in a graph, the in-kernel scan ~2 us; from two
+# tokens the scan, which every program repeats, costs more than the launch it saves.
+INLINE_ALIGN_MAX_SLOTS = 8
+
+
+def _inline_args(inline, num_valid):
+    """``inline = (ids, num_local, local_start)``: kernel arguments of the in-kernel alignment."""
+    if inline is None:
+        return {}
+    ids, num_local, local_start = inline
+    return dict(ids_ptr=ids, local_start=local_start, INLINE_ALIGN=True, NUM_LOCAL=num_local,
+                E_PAD=triton.next_power_of_2(num_local + 1), NS_PAD=max(triton.next_power_of_2(num_valid), 64))
