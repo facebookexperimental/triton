@@ -31,8 +31,11 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
                                   const TargetInfoBase &targetInfo) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   bool isScatter = !storeVals.empty();
+  // local_gather requires in-range indices; local_scatter keeps the
+  // bit-dropping layout application so a write stays in the buffer.
   auto offsetAndBlock = computeBlockLocalOffsets(
-      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo);
+      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo,
+      /*indicesAreInRange=*/!isScatter);
   SmallVector<LocalSharedMemoryAddress> addrs = materializeLocalAddrs(
       loc, memDescTy, smemObj, llvmElemTy, offsetAndBlock, rewriter);
 

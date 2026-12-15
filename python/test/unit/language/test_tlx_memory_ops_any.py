@@ -1,9 +1,12 @@
 """TLX memory ops tests -- any GPU arch."""
+import re
+
 import pytest
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
+from triton._internal_testing import is_hip_cdna4
 
 
 @triton.jit
@@ -46,6 +49,26 @@ def local_gather_pinned_kernel(src_ptr, indices_ptr, output_ptr, N: tl.constexpr
     indices = tlx.require_layout(tl.load(indices_ptr + offsets), layout)
     gathered = tlx.local_gather(smem, indices, 0)
     tl.store(output_ptr + offsets, gathered)
+
+
+@triton.jit
+def local_gather_shifted_kernel(src_ptr, indices_ptr, output_ptr, N: tl.constexpr, SHIFT: tl.constexpr):
+    """Gathers at ``i`` and ``i + SHIFT`` from a buffer of ``2 * N`` values."""
+    smem = tlx.local_view(tlx.local_alloc((2 * N, ), tlx.dtype_of(src_ptr), 1), 0)
+    tlx.local_store(smem, tl.load(src_ptr + tl.arange(0, 2 * N)))
+    indices = tl.load(indices_ptr + tl.arange(0, N))
+    gathered = tlx.local_gather(smem, indices, 0) ^ tlx.local_gather(smem, indices + SHIFT, 0)
+    tl.store(output_ptr + tl.arange(0, N), gathered)
+
+
+@triton.jit
+def local_scatter_out_of_range_kernel(indices_ptr, values_ptr, output_ptr, N: tl.constexpr):
+    """Scatters at indices outside a buffer of ``2 * N`` values, then reads it back."""
+    smem = tlx.local_view(tlx.local_alloc((2 * N, ), tlx.dtype_of(values_ptr), 1), 0)
+    tlx.local_store(smem, tl.zeros([2 * N], tlx.dtype_of(values_ptr)))
+    indices = tl.load(indices_ptr + tl.arange(0, N))
+    tlx.local_scatter(smem, tl.load(values_ptr + tl.arange(0, N)), indices, 0)
+    tl.store(output_ptr + tl.arange(0, 2 * N), tlx.local_load(smem))
 
 
 @triton.jit
@@ -281,6 +304,45 @@ def test_local_gather_pinned_indices_layout():
     output = torch.zeros_like(src)
     local_gather_pinned_kernel[(1, )](src, indices, output, N=N, THREADS=threads, num_warps=num_warps)
     torch.testing.assert_close(output, src[indices.long()])
+
+
+def test_local_gather_shifted_indices_share_address():
+    """Indices that map to offsets as the identity are used as they are, so ``i + SHIFT`` stays an add of ``i``."""
+    device = torch.device("cuda")
+    N, shift = 1024, 1
+    src = torch.randint(0, 2**62, (2 * N, ), dtype=torch.int64, device=device)
+    indices = torch.randperm(N, device=device).to(torch.int32)
+    output = torch.zeros((N, ), dtype=torch.int64, device=device)
+    kernel = local_gather_shifted_kernel[(1, )](src, indices, output, N=N, SHIFT=shift, num_warps=4)
+    torch.testing.assert_close(output, src[indices.long()] ^ src[indices.long() + shift])
+    if is_hip_cdna4():  # the only architecture this codegen shape is verified on
+        # The gathers are the kernel's only 8-byte LDS reads (the layout conversions around
+        # them move 4- and 16-byte pieces), and every one of them must be the merged pair:
+        # the words at i and i + 1 in one ds_read2_b64 through one address. A partial
+        # regression -- some register pairs merging, the rest keeping a separately masked
+        # address -- leaves an unmerged read behind and fails here.
+        reads = [line for line in kernel.asm["amdgcn"].splitlines() if re.search(r"\bds_read(2|2st64)?_b64\b", line)]
+        assert reads, "no 8-byte LDS reads in the gfx950 assembly"
+        unmerged = [line for line in reads if not re.search(r"ds_read2_b64 v\[\d+:\d+\], v\d+ offset1:1\b", line)]
+        assert not unmerged, f"gathers that did not merge into one address: {unmerged}"
+
+
+def test_local_scatter_out_of_range_indices_stay_in_buffer():
+    """A scatter keeps the bit-dropping lowering, so oversized indices alias inside the buffer.
+
+    Same 1-D identity geometry as the gather test above: if the gather's direct-offset
+    shortcut ever applies to the write, these indices (one buffer length too large) land
+    past the buffer and the readback stays zero, or the kernel faults.
+    """
+    device = torch.device("cuda")
+    N = 1024
+    indices = torch.randperm(N, device=device).to(torch.int32) + 2 * N
+    values = torch.randint(1, 2**62, (N, ), dtype=torch.int64, device=device)
+    output = torch.zeros((2 * N, ), dtype=torch.int64, device=device)
+    local_scatter_out_of_range_kernel[(1, )](indices, values, output, N=N, num_warps=4)
+    expected = torch.zeros((2 * N, ), dtype=torch.int64, device=device)
+    expected[indices.long() - 2 * N] = values
+    torch.testing.assert_close(output, expected)
 
 
 @pytest.mark.parametrize("N,M", [(32, 32), (64, 64), (128, 128)])

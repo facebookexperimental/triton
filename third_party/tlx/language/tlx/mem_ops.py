@@ -1277,6 +1277,10 @@ def local_gather(
 ) -> tl.tensor:
     """
     gather elements from shared memory along a specified axis using an indices tensor.
+
+    Every index must satisfy ``0 <= index < src.shape[axis]``. An
+    out-of-range index is undefined behavior and may read another buffer or
+    fault, so clamp or mask sentinel indices before gathering.
     """
     block_type = tl.block_type(src.type.element_ty, indices.type.shape)
     storage = src.type.storage
@@ -1296,6 +1300,10 @@ def local_scatter(
 ) -> tl.tensor:
     """
     Scatter elements to shared memory along a specified axis using an indices tensor.
+
+    Unlike ``local_gather``, the lowering does not rely on the indices being
+    in range: it drops index bits outside the axis, so an out-of-range index
+    aliases a location inside the buffer instead of writing outside it.
     """
     storage = dst.type.storage
     assert storage == tlx.storage_kind.smem, "local_scatter only supports shared memory!"

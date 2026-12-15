@@ -1111,7 +1111,8 @@ emitIndices(Location loc, RewriterBase &rewriter, const TargetInfoBase &target,
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo) {
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool indicesAreInRange) {
   MLIRContext *ctx = memDescTy.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto sharedLayout = triton::gpu::toLinearLayoutIgnoringPadding(memDescTy);
@@ -1169,7 +1170,24 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
                                      {axisDim, b.i32_val(0)}},
                                     registerIndices);
   LinearLayout indexCvt = cvt.sublayout({axisDim}, {kOffset, kBlock});
+  // When indices map to offsets as the identity and the caller guarantees
+  // they are in range, use them as they are rather than bit by bit: an index
+  // computed as `base + constant` then stays an add that LLVM folds into the
+  // access's immediate offset. Without that guarantee the index must go
+  // through applyLinearLayout, which drops bits outside the axis: a write
+  // (local_scatter, local_atomic_scatter_rmw) must not reach another buffer
+  // or past this one, and a masked-off atomic may carry any index at all.
+  int axisSize = indexCvt.getInDimSize(axisDim);
+  bool identityIndex =
+      indicesAreInRange && !crossCTA &&
+      indexCvt.sublayoutIsZero({axisDim}, {kBlock}) &&
+      indexCvt.sublayout({axisDim}, {kOffset}) ==
+          LinearLayout::identity1D(axisSize, axisDim, kOffset);
   for (auto [base, idxVal] : llvm::zip(bases, idxValues)) {
+    if (identityIndex) {
+      offsetAndBlock.push_back({b.xor_(base[0].second, toI32(idxVal)), Value()});
+      continue;
+    }
     auto index =
         applyLinearLayout(loc, rewriter, indexCvt, {{axisDim, toI32(idxVal)}});
     Value offset = b.xor_(base[0].second, index[0].second);

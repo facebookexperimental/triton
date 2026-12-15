@@ -749,10 +749,18 @@ struct LocalSharedMemoryAddress {
 // gather/scatter. The index replaces the logical coordinate along `axis`; all
 // other coordinates come from `regLayout`. The target CTA is null for local
 // accesses.
+//
+// By default the index goes through the linear layout bit by bit, which
+// drops bits outside the axis and so keeps every address -- including one
+// formed from a garbage masked-off atomic index -- inside the buffer. Only
+// a caller whose op requires in-range indices may set
+// `indicesAreInRange` (local_gather is the only such caller); that lets an
+// identity index layout use the index as the offset directly.
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool indicesAreInRange = false);
 
 SmallVector<LocalSharedMemoryAddress>
 materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
