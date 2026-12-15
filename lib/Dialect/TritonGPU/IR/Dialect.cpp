@@ -558,31 +558,6 @@ SmallVector<int64_t> getShapePerCTA(Attribute layout, ArrayRef<int64_t> shape) {
   return getShapePerCTA(getCGALayout(layout).getCTASplitNum(), shape);
 }
 
-// Offsets [0, rows * cols) hold the tile when the cover's offsets run over a
-// rowGroup x width box, then over whole row groups, then over whole panels.
-// A rank-1 tile is one row, with no kRow.
-static bool holdsTileInLeadingOffsets(const LinearLayout &cover,
-                                      StringAttr kRow, StringAttr kCol,
-                                      int64_t rowGroup, int64_t coverRows,
-                                      int64_t width, int64_t coverCols) {
-  auto kOffset = StringAttr::get(kCol.getContext(), "offset");
-  int boxBits = llvm::Log2_64(rowGroup * width);
-  int rowBits = llvm::Log2_64(coverRows / rowGroup);
-  int panelBits = llvm::Log2_64(coverCols / width);
-  if (cover.getInDimSizeLog2(kOffset) != boxBits + rowBits + panelBits)
-    return false;
-  for (int i = 0; i < boxBits + rowBits + panelBits; ++i) {
-    int64_t row = kRow ? cover.getBasis(kOffset, i, kRow) : 0;
-    int64_t col = cover.getBasis(kOffset, i, kCol);
-    if (i < boxBits ? row >= rowGroup || col >= width
-        : i < boxBits + rowBits
-            ? row != rowGroup << (i - boxBits) || col >= width
-            : row != 0 || col != width << (i - boxBits - rowBits))
-      return false;
-  }
-  return true;
-}
-
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason) {
@@ -633,9 +608,16 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                      /*emitErrors=*/false);
     if (failed(ll))
       return fail("the pow2 cover has no rank-1 layout");
-    if (!holdsTileInLeadingOffsets(*ll, StringAttr(),
-                                   StringAttr::get(ctx, "dim0"), 1, 1,
-                                   tile[0] & -tile[0], cover[0]))
+    auto kDim = StringAttr::get(ctx, "dim0");
+    int64_t width = tile[0] & -tile[0];
+    int boxBits = llvm::Log2_64(width);
+    int offsetBits = boxBits + llvm::Log2_64(cover[0] / width);
+    bool dense = ll->getInDimSizeLog2(kOffset) == offsetBits;
+    for (int i = 0; dense && i < offsetBits; ++i) {
+      int64_t basis = ll->getBasis(kOffset, i, kDim);
+      dense = i < boxBits ? basis < width : basis == width << (i - boxBits);
+    }
+    if (!dense)
       return fail("the pow2 layout does not hold the array in its leading "
                   "offsets");
     return ll;
@@ -689,14 +671,27 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   if (cols % width != 0)
     return fail("the contiguous dim is not a whole number of panels");
   int64_t rowGroup = rows & -rows;
-  if (!holdsTileInLeadingOffsets(ll, kRow, kCol, rowGroup, cover[rowDim], width,
-                                 cover[colDim]))
+  // The cover is dense on the tile when its offsets run over a rowGroup x
+  // width box, then over whole row groups, then over whole panels.
+  int boxBits = llvm::Log2_64(rowGroup * width);
+  int rowBits = llvm::Log2_64(cover[rowDim] / rowGroup);
+  int panelBits = llvm::Log2_64(cover[colDim] / width);
+  bool dense = ll.getInDimSizeLog2(kOffset) == boxBits + rowBits + panelBits;
+  for (int i = 0; dense && i < ll.getInDimSizeLog2(kOffset); ++i) {
+    int64_t row = ll.getBasis(kOffset, i, kRow);
+    int64_t col = ll.getBasis(kOffset, i, kCol);
+    if (i < boxBits)
+      dense = row < rowGroup && col < width;
+    else if (i < boxBits + rowBits)
+      dense = row == rowGroup << (i - boxBits) && col < width;
+    else
+      dense = row == 0 && col == width << (i - boxBits - rowBits);
+  }
+  if (!dense)
     return fail("the pow2 layout does not keep rows and panels outermost");
   int64_t panels = cols / width, panelGroup = panels & -panels;
   if (rowGroup == rows || panels == 1)
     return ll;
-  int boxBits = llvm::Log2_64(rowGroup * width);
-  int rowBits = llvm::Log2_64(cover[rowDim] / rowGroup);
   // NPOT rows across panels keep the cover's box, swizzle included. The rows
   // above it and the panels become digits, so panel p starts at p*rows*width,
   // and those rows must not swizzle.
