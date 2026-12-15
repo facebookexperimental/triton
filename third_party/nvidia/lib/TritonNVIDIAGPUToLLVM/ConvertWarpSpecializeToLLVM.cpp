@@ -307,10 +307,26 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   };
 
-  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
-                                   defaultNumWarps, totalNumWarpsAttr.getInt(),
-                                   targetInfo, callbacks,
-                                   LLVM::NVIDIA::kWarpSpecializeCTABarrierId);
+  if (failed(lowerWarpSpecializeCommon(
+          func, wsOps, direct, switchLoop, wid, defaultNumWarps,
+          totalNumWarpsAttr.getInt(), targetInfo, callbacks,
+          LLVM::NVIDIA::kWarpSpecializeCTABarrierId)))
+    return failure();
+
+  // Meta Triton runs NVGPUToLLVM before this pass (upstream #9535 is
+  // reverted), so freeTMAlloc put the tensor memory teardown barrier only on
+  // the default warp group's return. Direct dispatch gives the workers their
+  // own return, so hold them there until the default warp group has freed
+  // tensor memory, as the generic dispatcher's exit barrier does.
+  auto tmemSize = module->getAttrOfType<IntegerAttr>("ttg.tensor_memory_size");
+  if (direct && tmemSize && tmemSize.getInt() > 0 &&
+      !hasSingleWarpSpecialize(module)) {
+    func.walk([&](LLVM::ReturnOp ret) {
+      b.setInsertionPoint(ret);
+      callbacks.createAllBarrier(b, LLVM::NVIDIA::kWarpSpecializeCTABarrierId);
+    });
+  }
+  return success();
 }
 
 //===----------------------------------------------------------------------===//
