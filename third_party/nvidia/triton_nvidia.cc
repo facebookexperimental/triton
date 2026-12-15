@@ -8,6 +8,7 @@
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/Transforms/Passes.h"
 #include "passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
@@ -253,6 +254,12 @@ void init_triton_hopper_passes(py::module &&m) {
                      mlir::createNVGPUTMAStoreTokenWaitLowering);
   ADD_PASS_WRAPPER_0("add_partition_scheduling_meta",
                      mlir::createNVGPUPartitionSchedulingMeta);
+  ADD_PASS_WRAPPER_0("add_analyze_2cta_dependencies",
+                     mlir::createNVGPUAnalyze2CTADependencies);
+  ADD_PASS_WRAPPER_0("add_plan_2cta_exchange",
+                     mlir::createNVGPUPlan2CTAExchange);
+  ADD_PASS_WRAPPER_0("add_materialize_2cta_exchange",
+                     mlir::createNVGPUMaterialize2CTAExchange);
   ADD_PASS_WRAPPER_0("add_multi_cta_reduction",
                      mlir::createNVGPUMultiCTAReduction);
   ADD_PASS_WRAPPER_0("add_modulo_schedule", mlir::createNVGPUModuloSchedule);
@@ -263,6 +270,10 @@ void init_triton_hopper_passes(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_insert_2cta_sync", mlir::createNVGPUInsert2CTASync);
   ADD_PASS_WRAPPER_0("add_2cta_transform_loads",
                      mlir::createNVGPU2CTATransformLoads);
+  ADD_PASS_WRAPPER_0("add_insert_2cta_sync_legacy38",
+                     mlir::createNVGPUInsert2CTASyncLegacy38);
+  ADD_PASS_WRAPPER_0("add_2cta_transform_loads_legacy38",
+                     mlir::createNVGPU2CTATransformLoadsLegacy38);
 }
 
 void checkMatmulConstraints(const std::string &A_dtype,
@@ -321,6 +332,11 @@ void init_triton_nvidia(py::module &&m) {
   init_triton_nvidia_passes_ttgpuir(passes.def_submodule("ttgpuir"));
   init_triton_nvidia_passes_ttnvgpuir(passes.def_submodule("ttnvgpuir"));
   init_triton_hopper_passes(passes.def_submodule("hopper"));
+
+  m.def("requests_warp_specialization", [](mlir::ModuleOp &mod) {
+    return mlir::triton::moduleRequestsMetaWarpSpecialization(mod);
+  });
+  m.attr("USE_META_WS_ATTR_NAME") = mlir::triton::kUseMetaWSAttrName.str();
 
   // load dialects
   m.def("load_dialects", [](mlir::MLIRContext &context) {
