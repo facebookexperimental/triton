@@ -1865,9 +1865,7 @@ def test_amd_bmm(dtype):
     ],
 )
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
-def test_register_staged_bmm_resident_operand_policies(
-    dtype, m, n, k, kernel_spec
-):
+def test_register_staged_bmm_resident_operand_policies(dtype, m, n, k, kernel_spec):
     """Exercise both dot orders, input dtypes, and partial output tiles."""
     batch = 2
     torch.manual_seed(0)
@@ -1906,9 +1904,7 @@ def test_register_staged_bmm_rejects_unsupported_wrap_contracts(m, n, k, error):
     ],
 )
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
-def test_shared_a_bmm_production_dispatches_at_group_boundaries(
-    batch, m, n, k, dtype
-):
+def test_shared_a_bmm_production_dispatches_at_group_boundaries(batch, m, n, k, dtype):
     """Cover every tuned dispatch at the batch size that enables grouping."""
     torch.manual_seed(0)
     a = torch.randn((1, m, k), device=DEVICE, dtype=dtype).expand(batch, -1, -1)
