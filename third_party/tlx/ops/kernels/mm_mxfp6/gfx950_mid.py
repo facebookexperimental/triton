@@ -8,7 +8,9 @@ depending on the tuned entry). Only measured shape/layout cases route here (neve
 timed). Natural scales are first repacked, in one launch, into the cuBLAS-blocked layout the core reads
 in place; mfma_preshuffled scales are read in place (``_presh_segment``).
 Full grids whose N is not a multiple of 256 run whole 256x256 tiles with the
-last N tile moved back to end at N.
+last N tile moved back to end at N. Shapes where the persistent core
+(``gfx950_core``) is faster run there, with the same split-K and Stream-K
+schedules given to it as work-item hooks (``launch_core``).
 """
 
 import torch
@@ -648,6 +650,194 @@ def natural_scales(a_scale, b_scale, M, N, K, block=1024):
     return oa.view(torch.float8_e8m0fnu), ob.view(torch.float8_e8m0fnu)
 
 
+# ---- Routes on the persistent core (``gfx950_core``) --------------------------------------------------------
+# The core runs work items (a 256x256 tile and a K-tile range) given by COUNT and ITEM hooks and hands each
+# item's accumulators to an EPILOGUE hook. These hooks give it the split-K and Stream-K schedules of the
+# interwave routes above, with the same K ranges and the same order of partial sums, so a shape gives the
+# same bits on either.
+
+
+@triton.jit
+def _split_range(split_id, KT: tl.constexpr, SPLIT_K: tl.constexpr):
+    """K tiles [k0, k0 + nk) of split ``split_id``: KT // SPLIT_K each, one more for the first KT % SPLIT_K."""
+    per: tl.constexpr = KT // SPLIT_K
+    extra: tl.constexpr = KT % SPLIT_K
+    return split_id * per + tl.minimum(split_id, extra), per + (split_id < extra).to(tl.int32)
+
+
+@triton.jit
+def _split_of(k0, KT: tl.constexpr, SPLIT_K: tl.constexpr):
+    """The split whose range starts at K tile ``k0``."""
+    per: tl.constexpr = KT // SPLIT_K
+    extra: tl.constexpr = KT % SPLIT_K
+    return tl.where(k0 < extra * (per + 1), k0 // (per + 1), extra + (k0 - extra * (per + 1)) // per)
+
+
+@triton.jit
+def core_split_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, SPLIT_K: tl.constexpr,
+                     GROUP_M: tl.constexpr, XCD: tl.constexpr):
+    """Split-K COUNT: items v = cta, cta + GRID, ... of the M // 256 * (N // 256) * SPLIT_K work items."""
+    return (M // 256 * (N // 256) * SPLIT_K - cta + GRID - 1) // GRID
+
+
+@triton.jit
+def core_split_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr,
+                    SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, XCD: tl.constexpr):
+    """Split-K ITEM: item v in the split-major, XCD-aware order of ``_mid_work`` (GRID % 8 == 0 or one item per
+    program keeps item v on XCD v % 8)."""
+    split_id, pm, pn = _mid_work(cta + n * GRID, M // 256, N // 256, SPLIT_K, GROUP_M, XCD)
+    k0, nk = _split_range(split_id, K // 128, SPLIT_K)
+    return pm, pn, k0, nk
+
+
+@triton.jit
+def _tile_fixup(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, own, parts, n, M: tl.constexpr, N: tl.constexpr):
+    """Combine the ``parts`` partial items of a tile: the last to arrive adds all of them in ``own`` order."""
+    tile = pm * (N // 256) + pn
+    tile_off = pm.to(tl.int64) * 256 * N + pn * 256
+    cm = tlx.rematerialized_range(0, 128, 10, placement=n)
+    cn = tlx.rematerialized_range(0, 128, 11, placement=n)
+    if parts == 1:
+        _store_quadrant(acc_tl, C + tile_off, cm, cn, N, False)
+        _store_quadrant(acc_bl, C + tile_off, cm + 128, cn, N, False)
+        _store_quadrant(acc_tr, C + tile_off, cm, cn + 128, N, False)
+        _store_quadrant(acc_br, C + tile_off, cm + 128, cn + 128, N, False)
+    else:
+        lock = LOCKS + 2 * tile
+        arrived = tl.atomic_add(lock, 1, sem="relaxed", scope="gpu")
+        if arrived < parts - 1:
+            ws = WS + own.to(tl.int64) * M * N + tile.to(tl.int64) * 65536
+            _store_partial(acc_tl, ws)
+            _store_partial(acc_bl, ws + 16384)
+            _store_partial(acc_tr, ws + 32768)
+            _store_partial(acc_br, ws + 49152)
+            _publish_partial(lock)
+        else:
+            _wait_partials(lock, parts - 1)
+            ws = WS + tile.to(tl.int64) * 65536
+            _finish_partials(acc_tl, ws, C + tile_off, cm, cn, M, N, parts, own)
+            _finish_partials(acc_bl, ws + 16384, C + tile_off, cm + 128, cn, M, N, parts, own)
+            _finish_partials(acc_tr, ws + 32768, C + tile_off, cm, cn + 128, M, N, parts, own)
+            _finish_partials(acc_br, ws + 49152, C + tile_off, cm + 128, cn + 128, M, N, parts, own)
+            _reset_lock(lock)
+
+
+@triton.jit
+def core_split_fixup(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr,
+                     N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, XCD: tl.constexpr,
+                     buf0, buf1):
+    """Split-K EPILOGUE: in-kernel fixup, partials added in split order."""
+    _tile_fixup(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, _split_of(k0, K // 128, SPLIT_K), SPLIT_K, n, M,
+                N)
+
+
+@triton.jit
+def core_split_slot(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr,
+                    N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr, XCD: tl.constexpr,
+                    buf0, buf1):
+    """Split-K EPILOGUE: FP32 partial into the split's workspace slot, for ``_reduce_splits``."""
+    out = WS + _split_of(k0, K // 128, SPLIT_K).to(tl.int64) * M * N + pm.to(tl.int64) * 256 * N + pn * 256
+    cm = tlx.rematerialized_range(0, 128, 10, placement=n)
+    cn = tlx.rematerialized_range(0, 128, 11, placement=n)
+    _store_quadrant(acc_tl, out, cm, cn, N, True)
+    _store_quadrant(acc_bl, out, cm + 128, cn, N, True)
+    _store_quadrant(acc_tr, out, cm, cn + 128, N, True)
+    _store_quadrant(acc_br, out, cm + 128, cn + 128, N, True)
+
+
+@triton.jit
+def core_sk_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, PIECES: tl.constexpr,
+                  PER_PROGRAM: tl.constexpr, GROUP_M: tl.constexpr):
+    """Stream-K COUNT: the tiles that program ``cta``'s pieces [cta * PER_PROGRAM, + PER_PROGRAM) touch."""
+    first = cta * PER_PROGRAM
+    return (first + PER_PROGRAM - 1) // PIECES - first // PIECES + 1
+
+
+@triton.jit
+def core_sk_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, PIECES: tl.constexpr,
+                 PER_PROGRAM: tl.constexpr, GROUP_M: tl.constexpr):
+    """Stream-K ITEM: the program's pieces of its n-th tile, as in ``_gemm_mid_sk``."""
+    first = cta * PER_PROGRAM
+    tile = first // PIECES + n
+    lo = tl.maximum(first - tile * PIECES, 0)
+    hi = tl.minimum(first + PER_PROGRAM - tile * PIECES, PIECES)
+    KT: tl.constexpr = K // 128
+    k0 = lo * KT // PIECES
+    GN: tl.constexpr = N // 256
+    first_m = tile // (GROUP_M * GN) * GROUP_M
+    group_m = tl.minimum(M // 256 - first_m, GROUP_M)
+    pm = first_m + tile % (GROUP_M * GN) % group_m
+    pn = tile % (GROUP_M * GN) // group_m
+    return pm, pn, k0, hi * KT // PIECES - k0
+
+
+@triton.jit
+def core_sk_fixup(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr,
+                  N: tl.constexpr, K: tl.constexpr, PIECES: tl.constexpr, PER_PROGRAM: tl.constexpr,
+                  GROUP_M: tl.constexpr, buf0, buf1):
+    """Stream-K EPILOGUE: the programs of a tile add their pieces' partials in program order."""
+    tile = cta * PER_PROGRAM // PIECES + n
+    first_program = tile * PIECES // PER_PROGRAM
+    parts = (tile * PIECES + PIECES - 1) // PER_PROGRAM - first_program + 1
+    _tile_fixup(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, cta - first_program, parts, n, M, N)
+
+
+def launch_core(a, a_scale, b, b_scale, out, a_format, b_format, route, *, blocked, preshuffled=False, group_m=4):
+    """Run ``route`` on the persistent core: ("core", "tiles"), ("core", "split", split_k, fused) or
+    ("core", "stream_k", pieces, per_program). Scales are natural, cuBLAS-blocked (``blocked``) or
+    mfma_preshuffled (``preshuffled``, read in place with the B chunk ``_mfma_preshuffled_b_chunk`` picks)."""
+    from . import gfx950_core  # gfx950_core imports gfx950, which imports this module lazily.
+
+    M, K = a.shape
+    N = b.shape[0]
+    tiles = M // 256 * (N // 256)
+    assert M % 256 == 0 and N % 256 == 0 and K % 128 == 0, route
+    assert not (blocked and preshuffled), "scales are natural, cuBLAS-blocked or mfma_preshuffled"
+    if route[1] == "split":
+        # Every item needs a K tile, and _split_of divides by KT // split_k.
+        assert 1 <= route[2] <= K // 128, route
+    elif route[1] == "stream_k":
+        assert 1 <= route[2] <= K // 128 and route[3] >= 1 and tiles * route[2] % route[3] == 0, route
+    else:
+        assert route[1] == "tiles", route
+    cu_count = torch.cuda.get_device_properties(a.device).multi_processor_count
+    if route[1] == "tiles":
+        gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m, preshuffled=preshuffled)
+        return out
+    if route[1] == "split":
+        split_k, fused = route[2], route[3]
+        items = tiles * split_k
+        grid = items if items <= cu_count else cu_count
+        ws = locks = None
+        if split_k == 1:
+            epilogue = gfx950_core.store_tile
+        elif fused:
+            ws = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
+            locks, epilogue = _split_locks(a.device, tiles), core_split_fixup
+        else:
+            ws, epilogue = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32), core_split_slot
+        gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, preshuffled=preshuffled, grid=grid,
+                           count=core_split_count, item=core_split_item, epilogue=epilogue,
+                           params=(split_k, group_m, 1), ws=ws, locks=locks)
+        if split_k > 1 and not fused:
+            _reduce_splits[(triton.cdiv(M * N, 2048), )](ws, out, M * N, split_k, 2048, num_warps=8)
+        return out
+    pieces, per_program = route[2], route[3]
+    # Whole tiles per program means every tile has one owner, so the fixup stores
+    # straight to C and needs no workspace (2 x M x N FP32 at N=153600) or locks;
+    # the core still wants real pointers for both, so those get one element each.
+    if per_program % pieces:
+        ws = torch.empty((-(-pieces // per_program) + 1, M, N), device=a.device, dtype=torch.float32)
+        locks = _split_locks(a.device, tiles)
+    else:
+        ws = torch.empty(1, device=a.device, dtype=torch.float32)
+        locks = torch.zeros(1, device=a.device, dtype=torch.int32)
+    gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, preshuffled=preshuffled,
+                       grid=tiles * pieces // per_program, count=core_sk_count, item=core_sk_item,
+                       epilogue=core_sk_fixup, params=(pieces, per_program, group_m), ws=ws, locks=locks)
+    return out
+
+
 # Modeled 256x256 interwave costs on MI350X (us): a K step of a 256x256 tile
 # with operands streamed from HBM (long K, cold L2), the per-tile prologue and
 # BF16 store, the fused two-split fixup (per wave), and the HBM rate of the
@@ -755,16 +945,37 @@ _MEASURED_PRESH_UNSPLIT = frozenset({
     (2048, 36864, 1024),
 })
 
+# Measured MI350X cases where the persistent core (``gfx950_core``) beat the
+# interwave route above (or the base route) in an interleaved A/B, by scale layout,
+# with mfma_preshuffled scales read in place by the core:
+# ("core", "tiles"), ("core", "split", split_k, fused) or ("core", "stream_k", pieces, per_program).
+# Shapes the core's default route takes (four tiles per CU, ahead of this hook in
+# mm_mxfp6) aren't here: no mid schedule beat that default on them.
+_CORE_ROUTES = {
+    (2048, 15360, 3584, "natural"): ("core", "tiles"),
+    (2048, 15360, 3584, "cublas_blocked"): ("core", "tiles"),
+    (1024, 6144, 159744, "mfma_preshuffled"): ("core", "split", 8, False),
+    (1024, 32768, 6144, "cublas_blocked"): ("core", "tiles"),
+    (1024, 8192, 3072, "mfma_preshuffled"): ("core", "tiles"),
+    (2048, 6144, 159744, "mfma_preshuffled"): ("core", "split", 4, False),
+    (2048, 32768, 6144, "mfma_preshuffled"): ("core", "tiles"),
+    (2048, 1024, 159744, "cublas_blocked"): ("core", "split", 8, False),
+    (2048, 1024, 24576, "mfma_preshuffled"): ("core", "split", 8, False),
+    (2048, 36864, 1024, "mfma_preshuffled"): ("core", "tiles"),
+}
+
 
 def mid_route(M, N, K, sf_layout, cu_count):
     """The mid-size route for this problem, or None to keep the base route.
 
-    Returns ("split", split_k), ("stream_k", pieces, per_program) or ("shift",):
-    a full grid of 256x256 tiles whose N is not a multiple of 256, with the
-    last N tile moved back to end at N.
+    Returns ("split", split_k), ("stream_k", pieces, per_program), ("shift",)
+    (a full grid of 256x256 tiles whose N is not a multiple of 256, with the
+    last N tile moved back to end at N) or a ``_CORE_ROUTES`` route.
     """
     if not 1024 <= M <= 2048 or M % 256 or K % 128:
         return None
+    if cu_count == 256 and (M, N, K, sf_layout) in _CORE_ROUTES:
+        return _CORE_ROUTES[(M, N, K, sf_layout)]
     if N % 256:
         return ("shift", ) if cu_count == 256 and (M, N, K, sf_layout) in _MEASURED_SHIFT else None
     if cu_count != 256:
@@ -789,6 +1000,18 @@ def mm_mxfp6_mid(a, a_scale, b, b_scale, out, sf_layout, a_format, b_format, b_c
     route = mid_route(M, N, K, sf_layout, torch.cuda.get_device_properties(a.device).multi_processor_count)
     if route is None:
         return False
+    if route[0] == "core":
+        blocked, preshuffled = sf_layout == "cublas_blocked", False
+        chunk = _mfma_preshuffled_b_chunk(M, N, K) if sf_layout == "mfma_preshuffled" else (128, 128)
+        if sf_layout == "mfma_preshuffled" and b_chunk in (None, chunk) and chunk in ((128, 128), (96, 128)):
+            # The core reads them in place, with the B chunk _mfma_preshuffled_b_chunk picks.
+            preshuffled = True
+        elif sf_layout in ("mn_major", "mfma_preshuffled"):
+            # mn_major, or a B chunk the core doesn't take: repack to cuBLAS-blocked first.
+            a_scale, b_scale = blocked_scales(a_scale, b_scale, M, N, K, sf_layout, b_chunk or chunk)
+            blocked = True
+        launch_core(a, a_scale, b, b_scale, out, a_format, b_format, route, blocked=blocked, preshuffled=preshuffled)
+        return True
     if route[0] == "shift":
         # Blocked scales move with the tile only by whole 128-row atoms; otherwise read natural copies.
         blocked = sf_layout == "cublas_blocked"
