@@ -669,6 +669,16 @@ def TTG_LocalGatherOp : TTG_Op<"local_gather", [LocalLoadTrait]> {
     where the axis dimension is replaced by the index value.
 
     This matches the behavior of tt.gather but operates on shared memory descriptors.
+
+    Every index must be in range along the axis, that is,
+    0 <= indices[I] < src.shape[axis]. An index outside that range is
+    undefined behavior: when the index layout is the identity the lowering
+    may use the index as the shared-memory offset directly, without dropping
+    bits outside the axis, so the read may reach another buffer or fault.
+    Callers that hold out-of-range or sentinel indices must clamp or mask
+    them before the gather. This requirement is specific to the read;
+    local_scatter and local_atomic_scatter_rmw keep the lowering that drops
+    index bits outside the axis.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
@@ -703,6 +713,12 @@ def TTG_LocalScatterOp : TTG_Op<"local_scatter"> {
     where the axis dimension is replaced by the index value.
 
     This is the inverse of local_gather and writes to shared memory at runtime-computed indices.
+
+    Unlike local_gather, this operation imposes no in-range requirement that
+    the lowering relies on. The lowering applies the index layout bit by
+    bit, dropping index bits outside the axis, so a negative or oversized
+    index aliases a location inside the descriptor rather than writing into
+    another buffer or past this one.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedWrite>:$dst,
@@ -747,7 +763,10 @@ def TTG_LocalAtomicScatterRMWOp
 
     If mask is present, the update is performed only for positions where
     mask[I] is true. Masked-off positions do not update shared memory and return
-    an undefined old value.
+    an undefined old value, and their indices may contain anything,
+    including negative sentinels: as with local_scatter, the lowering drops
+    index bits outside the axis, so even the predicated-off address stays
+    inside the descriptor.
   }];
   let arguments = (ins
     TT_AtomicRMWAttr:$atomic_rmw_op,
