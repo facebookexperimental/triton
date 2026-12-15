@@ -8,6 +8,8 @@ from triton.tlx.ops.kernels.addmm import sm90
 from triton.tlx.ops.kernels.addmm._shapes import CORRECTNESS_SHAPES, inputs
 from triton.tlx.ops.kernels.mm import sm90 as mm_sm90
 
+from mm_test_utils import REL_PRECISION
+
 pytestmark = pytest.mark.skipif(not is_hopper(), reason="requires an sm90 GPU")
 
 
@@ -31,7 +33,20 @@ def test_addmm(m, n, k, a_strides, b_strides, bias_strides, dtype_name):
     expected = torch.addmm(bias, a, b)
 
     assert actual is out
-    torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+    # Keep the fixed tolerance as a floor and add a magnitude-scaled term, as
+    # in test_mm_sm90: at extreme K the bf16/fp16 accumulation-order difference
+    # against torch's own bf16 addmm exceeds a fixed 0.05 atol even though tlx
+    # is closer to the fp64 result (measured: tlx maxerr 8.4 vs torch 14.1).
+    precision = REL_PRECISION[dtype]
+    atol = max(0.05, precision * expected.abs().max().item())
+    if actual.numel() > (1 << 26):
+        # assert_close upcasts the whole output; chunk it for huge shapes so
+        # the comparison itself does not OOM on MIG-sliced CI workers.
+        for r0 in range(0, m, 256):
+            torch.testing.assert_close(
+                actual[r0:r0 + 256], expected[r0:r0 + 256], atol=atol, rtol=0.05)
+    else:
+        torch.testing.assert_close(actual, expected, atol=atol, rtol=0.05)
 
     del bias, a, b, out, actual, expected
     torch.cuda.empty_cache()
