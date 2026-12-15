@@ -610,13 +610,18 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
     q4_tag = f"{dash.ARCHIVE_TAG}-2026-q4"
     # Pre-seed 20261001 as an already-archived run/attempt with no canonical entry yet (e.g. archive --no-canonical).
     shards = {q4_tag: {"20261001.h100.run200.attempt1.json": hot_assets["20261001.h100.json"]}}
+    hot_downloads = []
     deleted = []
 
     def fake_sh(*cmd):
         if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.TAG}"):
             return json.dumps({
-                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
-                           for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
+                "assets": [{
+                    "id": i,
+                    "name": n,
+                    # Omit GitHub digest on 20260930 to verify backfill no-redownload and prune fallback.
+                    "digest": None if n == "20260930.h100.json" else f"sha256:{sha(b)}",
+                } for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
             })
         if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
             tag = cmd[2].rsplit("/", 1)[-1]
@@ -633,6 +638,8 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
             tag = cmd[3]
             name = cmd[cmd.index("--pattern") + 1]
             target = cmd[cmd.index("--dir") + 1]
+            if tag == dash.TAG:
+                hot_downloads.append(name)
             src = hot_assets if tag == dash.TAG else shards[tag]
             open(os.path.join(target, name), "wb").write(src[name])
             return ""
@@ -657,6 +664,11 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
     assert expected_q3 in shards[q3_tag]
     canonical_q3 = json.loads(shards[q3_tag]["canonical.h100.2026-q3.json"])
     assert canonical_q3["20260930"]["legacy"] is True and "run_id" not in canonical_q3["20260930"]
+
+    # Re-running backfill must not re-download even the digest-less hot asset.
+    hot_downloads.clear()
+    dash.backfill(SimpleNamespace(dry_run=False))
+    assert hot_downloads == []
 
     # Already-archived 20261001 must NOT get a duplicate legacy asset and must preserve run_id/run_attempt provenance.
     assert not any(".legacy." in n for n in shards[q4_tag])
