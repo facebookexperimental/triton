@@ -14,6 +14,7 @@ namespace mlir::triton {
 
 inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     "TRITON_DISABLE_2CTA_COOPERATIVE_LOADS",
+    "TRITON_WS_DISABLE_BRIDGE_FOLD",
     "TRITON_WS_TMA_REDUCE_STAGING_COPIES",
     // clang-format off
     "AMDGCN_ENABLE_DUMP",
