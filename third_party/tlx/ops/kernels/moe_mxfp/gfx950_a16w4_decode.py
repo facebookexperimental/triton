@@ -442,6 +442,11 @@ _RING_SHORT_GATE_UP = dict(BLOCK_N=16, BLOCK_K=256, WN=1, A_LDS=0, WB=3)
 # 0.88x at 27, 0.96x (3-deep ring) at 64; down 0.91x at 27 and 64 tokens, 0.88x at 40 (EP4), and the 2-deep ring
 # instead of 3 for the 128-wide down tile is 0.97x at 12-18 tokens.
 _RING_GU_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, GU=True, WB=2)
+# 2-9 tokens (2-8 hit experts at EP8): the down GEMM with 512-wide K tiles as well, 16-wide tiles up to 4 tokens (twice
+# the programs: 0.82x the stage time at 4 tokens) and 32-wide from 5 (0.94x at 8 and 9 tokens). The 512-wide-K GU
+# gate/up is 0.87x at 4 tokens, 0.95x at 8, 1.01x at 9 and 0.94x at 12.
+_RING_DOWN_N16_WIDE_K = dict(BLOCK_N=16, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
+_RING_DOWN_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
 
 
 # One token on few experts: (hit experts) x I / 16 one-wave programs of gate+up leave three of four SIMDs per CU idle
@@ -466,8 +471,14 @@ def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[di
         return (_GU_ONE_FEW if num_local <= 32 else _GU_ONE_MANY), _ONE_TOKEN
     if inter <= _SHORT_INTER:
         return _GU_SHORT, _RING_DOWN_NARROW
-    if tokens <= 12:
+    if tokens <= 12 and inter < 2048:
         return _RING_GATE_UP, _RING_DOWN_NARROW
+    if tokens <= 4:
+        return _RING_GU_WIDE_K, _RING_DOWN_N16_WIDE_K
+    if tokens <= 9:
+        return _RING_GU_WIDE_K, _RING_DOWN_WIDE_K
+    if tokens <= 12:
+        return _RING_GU_WIDE_K, _RING_DOWN_NARROW
     if inter >= 2048:
         return (_RING_GU_WIDE_K, _RING_DOWN_WIDE) if tokens <= 64 else (_MID_GATE_UP, _MID_DOWN)
     if tokens <= 24:
