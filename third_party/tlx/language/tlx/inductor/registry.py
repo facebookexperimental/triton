@@ -2847,7 +2847,7 @@ class Gfx950AddMMWarpPipeConfigHeuristic(AddMMConfigMixin, _Gfx950TLXModeMixin, 
     """
 
     # (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, NUM_BUFFERS)
-    # BLOCK_N=256 tiles mirror the amd_addmm_glu tutorial winners for the M=1024
+    # BLOCK_N=256 tiles mirror the fused addmm_glu gfx950 winners for the M=1024
     # regime; on gfx950 they beat the BLOCK_N<=128 tiles on large-N shapes (e.g.
     # 1024x22272x1024 reaches ~98% of rocBLAS, up from ~92%). LDS: (128x256x64,NB2)
     # = 96KB, (128x256x32,NB3) = 72KB -- both fit gfx950 (256x256x64 does not at
