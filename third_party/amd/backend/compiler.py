@@ -333,6 +333,11 @@ class HIPBackend(BaseBackend):
     def make_ttir(mod, metadata, options):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+        # Record the loop that owns each TLX warp pipeline before
+        # inlining/canonicalization can fold or unroll it. Single-trip
+        # pipelines are made no-ops here because they cannot overlap loop
+        # iterations.
+        amd.passes.ttgpuir.add_preserve_warp_pipeline_owners(pm)
         passes.common.add_inliner(pm)
         if not amd.supports_tdm(options.arch):
             passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
@@ -364,7 +369,7 @@ class HIPBackend(BaseBackend):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         emuTF32 = False
-        passes.ttgpuir.add_coalesce(pm, 128)
+        amd.passes.ttgpuir.add_coalesce(pm, options.arch, 128)
         if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_coalesce_buffer_ops(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm, 0)
@@ -463,7 +468,11 @@ class HIPBackend(BaseBackend):
         # Late AMD passes can reintroduce dot-operand layout conversions as
         # tensor local_alloc/local_load pairs. Run TLX propagation after
         # canonicalization so the final cleanup sees and folds those fallbacks.
-        tlx.tlx_passes.add_tlx_propagate_layout(pm)
+        # Plain Triton keeps ReduceDataDuplication's staging, as legacy Triton
+        # does: its swizzled read beats a shared-memory convert_layout.
+        tlx.tlx_passes.add_tlx_propagate_layout(pm, only_hand_placed_lds=True)
+        # The staging plain Triton keeps can overflow LDS.
+        amd.passes.ttgpuir.add_fold_lds_staging_over_budget(pm, options.arch)
         passes.common.add_cse(pm)
         passes.common.add_symbol_dce(pm)
         # Consume tlx.warp_pipeline_stage border markers (rocdl.sched.barrier with
@@ -683,7 +692,8 @@ class HIPBackend(BaseBackend):
 
         # Keep VectorCombine on by default for stable gfx950 BF16 and FP8 code generation.
         llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', get_llvm_flags(options.arch),
-                             options.enable_fp_fusion, disable_vector_combine=options.disable_vector_combine or options.arch != "gfx950")
+                             options.enable_fp_fusion, disable_vector_combine=(options.disable_vector_combine
+                                                                               or options.arch != "gfx950"))
 
         # This LLVM's AMDGPU backend can only select raw buffer accesses up to
         # 128 bits wide, but O3 (VectorCombine) can merge adjacent narrow

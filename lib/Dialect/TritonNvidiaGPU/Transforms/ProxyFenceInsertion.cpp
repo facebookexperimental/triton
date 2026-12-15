@@ -55,6 +55,7 @@ bool isAsyncProxyRead(Operation *op) {
              triton::nvidia_gpu::MMAv5OpInterface,
              triton::nvidia_gpu::TMEMCopyOp,
              triton::nvidia_gpu::TMAStoreLikeOpInterface,
+             triton::nvidia_gpu::AsyncStoreOp,
              triton::nvidia_gpu::AsyncTMACopyGlobalToLocalOp>(op);
 }
 
@@ -75,6 +76,9 @@ bool isAsyncProxyReadSource(Operation *op, Value value) {
   }
   if (auto tmemCopyOp = dyn_cast<triton::nvidia_gpu::TMEMCopyOp>(op)) {
     return value == tmemCopyOp.getSrc();
+  }
+  if (auto asyncStore = dyn_cast<triton::nvidia_gpu::AsyncStoreOp>(op)) {
+    return value == asyncStore.getSrc();
   }
   return false;
 }
@@ -103,8 +107,7 @@ public:
 private:
   /// Updates the BlockInfo operation based on the operation.
   virtual void update(Operation *operation, BlockInfo *blockInfo,
-                      FuncMapT *funcMap,
-                      OpBuilder *builder) override;
+                      FuncMapT *funcMap, OpBuilder *builder) override;
 
   void insertFence(Operation *operation, OpBuilder *builder);
 };
@@ -115,13 +118,33 @@ void ProxyFenceAnalysis::insertFence(Operation *op, OpBuilder *builder) {
 }
 
 void ProxyFenceAnalysis::update(Operation *op, BlockInfo *blockInfo,
-                                FuncMapT *funcMap,
-                                OpBuilder *builder) {
+                                FuncMapT *funcMap, OpBuilder *builder) {
   if (isa<triton::nvidia_gpu::FenceAsyncSharedOp>(op)) {
     // If the current op is a fence, we clear previous reads and writes
     blockInfo->sync();
     return;
   }
+  // An autoWS release whose buffer another partition refills with TMA. That
+  // async write is in a different region, so the frontiers here never see
+  // the hazard; fence the generic reads before the release unconditionally.
+  // The release may have been promoted to a named barrier by now.
+  if (isa<triton::nvidia_gpu::ArriveBarrierOp,
+          triton::nvidia_gpu::NamedBarrierArriveOp>(op) &&
+      op->hasAttr(triton::nvidia_gpu::kFenceGenericReadsAttrName)) {
+    // Main picks a cluster-scope fence when the kernel has cluster-scope
+    // async accesses (2-CTA MMA, multicast TMA); release/3.8.x tracks no
+    // per-access scopes here, so use the module's 2-CTA flag.
+    bool cluster = triton::nvidia_gpu::getModuleTwoCTAs(op);
+    if (!isa_and_nonnull<triton::nvidia_gpu::FenceAsyncSharedOp>(
+            op->getPrevNode())) {
+      OpBuilder::InsertionGuard g(*builder);
+      builder->setInsertionPoint(op);
+      triton::nvidia_gpu::FenceAsyncSharedOp::create(*builder, op->getLoc(),
+                                                     cluster);
+    }
+    blockInfo->sync();
+  }
+
   BlockInfo curBlockInfo;
   BlockInfo proxyBlockInfo;
 
