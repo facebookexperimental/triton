@@ -158,7 +158,9 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
     if dp.row_epilogue and deferred(prog, c.out, full_row=True) != deferred(prog, c.out):
         ops = region(prog, c.out, full_row=True)
         outs = max(1, sum(_tma_storable(prog, v, r) for v in region_sinks(prog, c.out, ops)))
-        for cfg in [cfg for cfg in out if cfg.block_n == n and cfg.num_ctas == 1]:
+        for cfg in [
+                cfg for cfg in out if cfg.block_n == n and cfg.num_ctas == 1 and cfg.maxnreg in sp.row_epilogue_maxnreg
+        ]:
             sw = cfg.block_n // cfg.epi_slices
             slot = (cfg.block_m * cfg.block_k + cfg.block_k * cfg.block_n) * 2
             per_out = cfg.block_m * sw * 2 * (1 if cfg.epilogue_store == "desc" else 2)
@@ -246,13 +248,14 @@ def _deferred_clk(prog: Program, c, machine: Machine = B200) -> float:
 
 
 def _with_rows(estimate: tuple[float, int], cfg: GemmConfig, rows_clk: float, partial_clk: float,
-               machine: Machine = B200) -> tuple[float, int]:
+               machine: Machine = B200) -> tuple[float, int, int]:
     """A row epilogue completes the deferred work in the tile; every other config pays the row kernel. Split-K
-    always needs one, and writes and reads one fp32 [m, n] partial per split."""
+    always needs one, and writes and reads one fp32 [m, n] partial per split. Among equal estimates, a row
+    epilogue with the narrower slice ranks first: each thread holds less of the row at a time."""
     if cfg.row_epilogue:
-        return estimate
+        return (*estimate, cfg.block_m * cfg.block_n // cfg.epi_slices)
     rows = (rows_clk or machine.launch_s * machine.clock_hz) if cfg.split_k > 1 else rows_clk
-    return (estimate[0] + rows + (cfg.split_k * partial_clk if cfg.split_k > 1 else 0.0), estimate[1])
+    return (estimate[0] + rows + (cfg.split_k * partial_clk if cfg.split_k > 1 else 0.0), estimate[1], 0)
 
 
 def _slab_configs(prog: Program, p, q, limits: DeviceLimits,
@@ -377,12 +380,22 @@ def units(prog: Program, mode_map: dict[tuple[str, str], ChainMode], limits: Dev
             opts = sorted(
                 _single_configs(prog, contracts[n], limits, configs),
                 key=lambda cfg: _with_rows(_single_estimate(prog, contracts[n], cfg, cm), cfg, rows, partial, cm))
-            out.append(Unit((n, ), [Option({n: cfg}) for cfg in opts]))
+            out.append(Unit((n, ), [Option({n: cfg}) for cfg in _heads_first(opts)]))
     for n in contracts:
         rows = [] if any(n in pq for pq in streamed) else _row_configs(prog, n, configs)
         if rows:
             out.append(Unit((f"rows after {n}", ), [Option({}, rows={n: cfg}) for cfg in rows]))
     return out
+
+
+def _heads_first(opts: list[GemmConfig]) -> list[GemmConfig]:
+    """The best-ranked row-epilogue config and the best-ranked config with a separate row kernel first, then the
+    rest in rank order: the estimate barely models the row work, so even a small budget measures both plans."""
+    heads: dict[bool, GemmConfig] = {}
+    for cfg in opts:
+        heads.setdefault(cfg.row_epilogue, cfg)
+    first = list(heads.values())
+    return first + [cfg for cfg in opts if all(cfg is not h for h in first)]
 
 
 def _row_configs(prog: Program, c: str, configs: Configs = DEFAULT) -> list[RowConfig]:
@@ -470,6 +483,16 @@ def _unit_ok(prog: Program, mode_map: dict[tuple[str, str], ChainMode], o: Optio
         return False
 
 
+def _emits_rows(prog: Program, mode_map: dict[tuple[str, str], ChainMode], picks: list[Option], o: Option,
+                limits: DeviceLimits, configs: Configs = DEFAULT) -> bool:
+    """False only for a row unit whose plan, as picked, has no row kernel to tune (e.g. a row epilogue absorbed
+    the work); GEMM units always count."""
+    if o.configs:
+        return True
+    lowered = _lower_ok(prog, assemble(mode_map, picks, configs), limits, configs)
+    return lowered is None or bool(set(o.rows) & set(lowered.row_units))
+
+
 def coordinate_search(prog: Program, measure, per_unit: int | None = None, limits: DeviceLimits = BLACKWELL_LIMITS,
                       log=None, sweeps: int | None = None, configs: Configs = DEFAULT) -> tuple[Strategy, float]:
     """Tune one unit at a time with the others fixed; ``measure(strategy) -> ms`` (inf on failure).
@@ -492,6 +515,8 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
         picks, cur = [space[0] for space in spaces], float("inf")
         for i, space in enumerate(spaces):
             for o in space[:per_unit]:
+                if o is picks[i] and cur < float("inf"):
+                    break
                 trial = picks[:i] + [o] + picks[i + 1:]
                 t = measure(assemble(mode_map, trial, configs))
                 if t < float("inf"):
@@ -503,6 +528,8 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
             # Later sweeps re-tune each unit against the others' final picks. Only options that compile and run
             # count against the per-unit budget, so infeasible configs cannot crowd out feasible ones.
             for i, space in enumerate(spaces):
+                if not _emits_rows(prog, mode_map, picks, space[0], limits, configs):
+                    continue
                 tried = 0
                 for o in space:
                     if tried >= per_unit:

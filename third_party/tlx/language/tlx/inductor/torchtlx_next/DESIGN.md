@@ -158,7 +158,9 @@ Relationships among the abstractions (compose.py, schedule.py):
 - **Operand sources**: TMA from HBM, or `OnChip` from another role's channel, streamed (one slot per
   reduction step) or resident (one slot per outer item, read through a per-step view).
 - **Tile traversal**: outer items (persistent batch elements), output tiles, reduction steps, pieces.
-- **Storage placement**: SMEM or TMEM buffers with depth; lifetime-disjoint aliases.
+- **Storage placement**: SMEM or TMEM buffers with depth; lifetime-disjoint aliases. In HBM, a resident row
+  kernel's output overwrites a scratch input in place when the plan allocated it privately, the row kernel is
+  its last reader, and both share one physical layout (`row_output_aliases`, `StoragePolicy.row_output_reuse`).
 - **Execution roles and channels**: every channel gets its one writer and one reader from the roles'
   declared reads and writes; both must walk one domain (`derive_links`).
 - **CTA and cluster mapping**: `Gemm.ctas` (leader-issued pair MMAs, loads completing on the leader's
@@ -520,7 +522,10 @@ No compiler change between the compared configurations; each is `dataclasses.rep
   per call on the caller's stream.
 - Search: candidates ranked by a first-order cost model, then measured (CUDA graphs) by coordinate search; PDL
   is one plan-wide switch, timed both ways; kernels are shared across candidates by source. Compile time is
-  recorded per phase (`ExecutionPlan.stats`).
+  recorded per phase (`ExecutionPlan.stats`). The model barely sees row work, so a GEMM unit with a row epilogue
+  leads with the best fused and the best separate-row-kernel option; a row unit is tuned only while the picked
+  plan emits its row kernel; the fastest distinct plans (`SearchPolicy.finalists`) are re-timed in interleaved
+  rounds before the pick, because one measurement per candidate cannot rank plans within noise.
 
 ## 12. Evidence
 

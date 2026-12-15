@@ -12,13 +12,15 @@ import dataclasses
 import functools
 import types
 import unittest
+import unittest.mock
 
 import torch
 
 try:
     from triton.language.extra.tlx.inductor.torchtlx_next import (api, compose, configs, default_configs, inductor,
                                                                   partition, rewrite, semantic, strategy, tiling)
-    from triton.language.extra.tlx.inductor.torchtlx_next.lower import GemmConfig, RowConfig, Strategy, lower, region
+    from triton.language.extra.tlx.inductor.torchtlx_next.lower import (GemmConfig, RowConfig, Strategy, lower, region,
+                                                                        row_output_aliases)
     from triton.language.extra.tlx.inductor.torchtlx_next.emit import render
     from triton.language.extra.tlx.inductor.torchtlx_next.schedule import Channel, Task, Writer
     from triton.language.extra.tlx.inductor.torchtlx_next.storage import Buffer, Space
@@ -503,10 +505,13 @@ class TestDeferredEpilogue(unittest.TestCase):
         # Rows this narrow stay in registers: two reductions (mean, then variance), no sweeps.
         body = launches[1].kernel.body.text()
         self.assertEqual((body.count("tl.sum("), body.count("for ci in range(")), (2, 0))
-        # The best-ranked plan covers GEMM1's 256-wide row with one tile: LayerNorm 1 completes in its epilogue.
-        (cand, *_) = strategy.candidates(prog)
-        self.assertTrue(cand.strategy.configs[c1.out].row_epilogue)
-        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in cand.lowered.launches], [False, False, True])
+        # Candidates cover GEMM1's 256-wide row both ways: with one tile (LayerNorm 1 completes in its epilogue)
+        # and with a separate row kernel.
+        cands = strategy.candidates(prog)
+        self.assertEqual({c.strategy.configs[c1.out].row_epilogue for c in cands}, {True, False})
+        fused = next(c for c in cands if c.strategy.configs[c1.out].row_epilogue)
+        self.assertEqual(["ROWS" in launch.kernel.constexprs for launch in fused.lowered.launches],
+                         [False, False, True])
 
     def _rows(self, prog, mode):
         c1, c2 = prog.contracts()
@@ -585,6 +590,110 @@ class TestRowEpilogue(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             lower(prog, Strategy({c.out: GemmConfig(128, 128, 64, 3, row_epilogue=True)}))
         self.assertTrue(any(c2.strategy.configs[c.out].row_epilogue for c2 in strategy.candidates(prog, per_unit=200)))
+
+    def test_both_row_plans_lead_the_gemm_unit(self):
+        # The best row-epilogue config and the best config with a row kernel are the first two options; row
+        # epilogues take no register cap and, among equal estimates, the narrowest slice first.
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, _gemm_norm_inputs()))
+        (c, ) = prog.contracts()
+        (gemm, ) = [u for u in strategy.units(prog, {}) if u.options[0].configs]
+        cfgs = [o.configs[c.out] for o in gemm.options]
+        self.assertEqual({cfg.row_epilogue for cfg in cfgs[:2]}, {True, False})
+        fused = [cfg for cfg in cfgs if cfg.row_epilogue]
+        self.assertEqual({cfg.maxnreg for cfg in fused}, {0})
+        self.assertEqual(fused[0].epi_slices, max(cfg.epi_slices for cfg in fused))
+
+    def test_search_tunes_a_row_unit_only_when_its_row_kernel_exists(self):
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm, _gemm_norm_inputs()))
+        (c, ) = prog.contracts()
+        for fused_ms, separate_ms in ((1.0, 2.0), (2.0, 1.0)):
+            seen = []
+
+            def measure(s, fused_ms=fused_ms, separate_ms=separate_ms):
+                seen.append(s)
+                return fused_ms if s.configs[c.out].row_epilogue else separate_ms
+
+            s, _ = strategy.coordinate_search(prog, measure, per_unit=4, sweeps=2)
+            self.assertEqual(s.configs[c.out].row_epilogue, fused_ms < separate_ms)
+            tuned_rows = [x for x in seen if any(r != RowConfig() for r in x.rows.values())]
+            self.assertEqual(bool(tuned_rows), separate_ms < fused_ms)
+            self.assertFalse(any(x.configs[c.out].row_epilogue for x in tuned_rows))
+
+
+def _no_reuse():
+    d = default_configs.DEFAULT
+    return dataclasses.replace(d, name="no-reuse", storage=dataclasses.replace(d.storage, row_output_reuse=False))
+
+
+def _ln_rows(rows=RowConfig(), device="cpu"):
+    """linear_layernorm with a GEMM tile narrower than the row: the LayerNorm runs in a row kernel."""
+    inputs = _gemm_norm_inputs(device=device)
+    prog = rewrite.canonicalize(semantic.trace(linear_layernorm, inputs))
+    (c, ) = prog.contracts()
+    return prog, inputs, Strategy({c.out: GemmConfig(128, 128, 64, 3)}, rows={c.out: rows})
+
+
+def _rms_rows(device="cpu"):
+    """linear_rmsnorm_linear: the RMSNorm runs in a row kernel between the GEMMs."""
+    inputs = tuple(t.to(device) for t in _rms_inputs())
+    prog = rewrite.canonicalize(semantic.trace(linear_rmsnorm_linear, inputs))
+    c1, c2 = prog.contracts()
+    return prog, inputs, Strategy({c1.out: GemmConfig(128, 128, 64, 3), c2.out: GemmConfig(128, 128, 64, 3)})
+
+
+@unittest.skipUnless(HAS_NEXT, _WHY)
+class TestRowOutputReuse(unittest.TestCase):
+
+    def test_layernorm_output_overwrites_the_gemm_output(self):
+        prog, _, s = _ln_rows()
+        lowered = lower(prog, s)
+        (h, ) = lowered.scratch
+        y = prog.outputs[0]
+        self.assertEqual(lowered.aliases, {y: h})
+        self.assertIn(f"{y} = {h}\n", render(lowered))
+        self.assertNotIn(f"{y} = torch.empty", render(lowered))
+        off = lower(prog, s, configs=_no_reuse())
+        self.assertEqual(off.aliases, {})
+        self.assertIn(f"{y} = torch.empty", render(off))
+
+    def test_rmsnorm_scratch_overwrites_the_gemm_output(self):
+        prog, _, s = _rms_rows()
+        c1, c2 = prog.contracts()
+        lowered = lower(prog, s)
+        ((n, h), ) = lowered.aliases.items()
+        self.assertEqual(set(lowered.scratch), {n, h})
+        self.assertIn(n, [v for v, _ in lowered.launches[2].descriptors.values()])
+
+    def test_a_later_reader_keeps_the_input(self):
+        prog, _, s = _ln_rows()
+        lowered = lower(prog, s)
+        (h, ) = lowered.scratch
+        gemm, row = lowered.launches
+        reader = dataclasses.replace(gemm, args=[h, f"{h}.stride(0)"], descriptors={}, in_place_reads={})
+        by_desc = dataclasses.replace(gemm, args=[f"{h}_desc"], descriptors={f"{h}_desc": (h, [128, 128])},
+                                      in_place_reads={})
+        self.assertEqual(row_output_aliases(lowered.program, [gemm, row], lowered.scratch), lowered.aliases)
+        for later in (reader, by_desc):
+            self.assertEqual(row_output_aliases(lowered.program, [gemm, row, later], lowered.scratch), {})
+
+    def test_a_graph_output_input_is_kept(self):
+        # Both LayerNorms read a linear output the program returns: neither is private scratch.
+        prog = rewrite.canonicalize(semantic.trace(linear_layernorm_linear_layernorm, _ln_inputs()))
+        c1, c2 = prog.contracts()
+        lowered = lower(prog, Strategy({c1.out: GemmConfig(128, 128, 64, 3), c2.out: GemmConfig(128, 128, 64, 3)}))
+        self.assertEqual([bool(launch.in_place_reads) for launch in lowered.launches], [False, True, False, True])
+        self.assertEqual(lowered.aliases, {})
+
+    def test_chunked_rows_are_not_reused(self):
+        # A chunked row kernel reads the row once per sweep: no store may precede the last read.
+        prog, _, s = _ln_rows(RowConfig("chunked"))
+        lowered = lower(prog, s)
+        self.assertEqual([launch.in_place_reads for launch in lowered.launches], [{}, {}])
+        self.assertEqual(lowered.aliases, {})
+
+    def test_policy_is_validated(self):
+        with self.assertRaises(ValueError):
+            dataclasses.replace(default_configs.DEFAULT.storage, row_output_reuse=1)
 
 
 @unittest.skipUnless(HAS_NEXT, _WHY)
@@ -1431,6 +1540,36 @@ class TestBlackwell(unittest.TestCase):
             api.build(prog, _mean_stream(prog, 1))(*xs), mm_mean_mm(*xs), api.output_tolerances(prog))
         self.assertLessEqual(ratio, 1.0, why)
 
+    def test_finalists_are_retimed_before_the_pick(self):
+        xs = _gemm_norm_inputs(device="cuda")
+        d = default_configs.default_configs()
+        cfgs = dataclasses.replace(
+            d, search=dataclasses.replace(d.search, measured_per_unit=3, sweeps=1, finalists=3, finalist_rounds=2))
+        plan = api.compose(linear_layernorm, xs, configs=cfgs)
+        labels = [label for label, _ in plan.stats.finalists]
+        self.assertTrue(1 < len(labels) <= 3)
+        self.assertEqual(len(set(labels)), len(labels))
+        self.assertIn(f"[{plan.variant}] {api._label(plan.strategy)}", labels)
+        ratio, why = api.check_outputs(plan(*xs), linear_layernorm(*xs), api.output_tolerances(plan.program))
+        self.assertLessEqual(ratio, 1.0, why)
+
+    def test_repeated_strategies_reuse_their_measurement(self):
+        # Every candidate times the same, so no pick changes and the second sweep repeats the first one's trials.
+        xs = _gemm_norm_inputs(device="cuda")
+        d = default_configs.default_configs()
+        cfgs = dataclasses.replace(d, search=dataclasses.replace(d.search, measured_per_unit=2, sweeps=2, finalists=1),
+                                   scheduling=dataclasses.replace(d.scheduling, compare_pdl=False))
+        timed = []
+        with unittest.mock.patch.object(api, "do_bench_cudagraph", lambda fn, rep: timed.append(fn) or 1.0):
+            plan = api.compose(linear_layernorm, xs, configs=cfgs)
+        st = plan.stats
+        self.assertGreater(st.repeated_strategies, 0)
+        self.assertEqual(st.reused_results, st.repeated_strategies)
+        self.assertEqual(len(timed), len(plan.timings))
+        self.assertEqual(len({label for label, _ in plan.timings}), len(plan.timings))
+        ratio, why = api.check_outputs(plan(*xs), linear_layernorm(*xs), api.output_tolerances(plan.program))
+        self.assertLessEqual(ratio, 1.0, why)
+
     def test_unsqueezed_gemm_output(self):
         g = torch.Generator().manual_seed(7)
         xs = (torch.randn(256, 256, generator=g).bfloat16().cuda(),
@@ -1682,6 +1821,22 @@ class TestBlackwell(unittest.TestCase):
                         configs=_rows_configs("inductor"))(*inputs)
         self.assertLessEqual(api.max_relative_error(ind, ref), 2e-2)
         self.assertLessEqual(api.max_relative_error(ind, gen), 2e-2)
+
+    def test_row_output_reuse_layernorm_and_rmsnorm(self):
+        # In place or not, PDL on or off: the same kernels, the same bits, within the reference's tolerance.
+        for name, (prog, inputs, s) in {"layernorm": _ln_rows(device="cuda"), "rmsnorm": _rms_rows("cuda")}.items():
+            fn = linear_layernorm if name == "layernorm" else linear_rmsnorm_linear
+            refs, tols = fn(*inputs), api.output_tolerances(prog)
+            for pdl in (True, False):
+                outs = {}
+                for reuse, cfgs in ((True, default_configs.DEFAULT), (False, _no_reuse())):
+                    plan = api.build(prog, dataclasses.replace(s, pdl=pdl), configs=cfgs)
+                    self.assertEqual(bool(plan.lowered.aliases), reuse, f"{name} pdl={pdl}")
+                    outs[reuse] = [o.clone() for o in api._flat(plan(*inputs))]
+                    ratio, why = api.check_outputs(plan(*inputs), refs, tols)
+                    self.assertLessEqual(ratio, 1.0, f"{name} reuse={reuse} pdl={pdl}: {why}")
+                for a, b in zip(outs[True], outs[False]):
+                    self.assertTrue(torch.equal(a, b), f"{name} pdl={pdl}")
 
     def test_row_epilogue_layernorm(self):
         inputs = _gemm_norm_inputs(device="cuda")

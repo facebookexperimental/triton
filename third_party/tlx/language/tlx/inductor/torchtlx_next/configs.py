@@ -120,11 +120,16 @@ class StoragePolicy:
     row_resident_max_cols: int
     row_elems_per_warp: int
     row_stages: tuple[int, ...]
+    # A resident row kernel's output may overwrite a dead scratch input of the same layout (``row_output_aliases``).
+    row_output_reuse: bool
 
     def __post_init__(self) -> None:
         headrooms = ("smem_headroom", "stream_smem_headroom", "slab_smem_headroom", "pair_slab_smem_headroom")
+        flags = ("row_output_reuse", )
         _non_negative(self, *headrooms)
-        _positive(self, *(f.name for f in dataclasses.fields(self) if f.name not in headrooms))
+        _positive(self, *(f.name for f in dataclasses.fields(self) if f.name not in headrooms + flags))
+        _require(isinstance(self.row_output_reuse, bool),
+                 f"StoragePolicy: row_output_reuse must be a bool: {self.row_output_reuse!r}")
         _require(self.min_stages <= self.max_stages, f"StoragePolicy: min_stages {self.min_stages} > max_stages "
                  f"{self.max_stages}")
 
@@ -158,8 +163,9 @@ class SchedulingPolicy:
     # Mainloop forms of a standalone GEMM, most preferred first.
     mainloops: tuple[MainloopChoice, ...]
     group_m: tuple[int, ...]
-    # Register caps per thread (0: the compiler default).
+    # Register caps per thread (0: the compiler default), and the subset a full-row (row epilogue) config may take.
     maxnreg: tuple[int, ...]
+    row_epilogue_maxnreg: tuple[int, ...]
     epilogue_store: tuple[str, ...]
     # The scheduling choice split-K variants are derived from: (mainloop, epilogue store, maxnreg, GROUP_M).
     split_k_base: tuple[Mainloop, str, int, int]
@@ -177,6 +183,9 @@ class SchedulingPolicy:
         _positive(self, "group_m", "row_warps_resident", "row_warps_chunked")
         _require(bool(self.mainloops), "SchedulingPolicy.mainloops is empty")
         _require(all(isinstance(r, int) and r >= 0 for r in self.maxnreg), f"maxnreg must be >= 0: {self.maxnreg!r}")
+        _require(
+            set(self.row_epilogue_maxnreg) <= set(self.maxnreg),
+            f"row_epilogue_maxnreg must be a subset of maxnreg: {self.row_epilogue_maxnreg!r}")
         _require(set(self.epilogue_store) <= set(EPILOGUE_STORES), f"epilogue_store must be in {EPILOGUE_STORES}")
         _require(
             bool(self.row_realizations) and set(self.row_realizations) <= {"generated", "inductor"},
@@ -198,6 +207,10 @@ class SearchPolicy:
     # Benchmark repetition (ms per measurement) and rounds of the PDL comparison.
     bench_rep_ms: int
     pdl_rounds: int
+    # The fastest distinct plans re-timed in interleaved rounds before the pick (1: keep the single fastest
+    # measurement), and those rounds.
+    finalists: int
+    finalist_rounds: int
 
     def __post_init__(self) -> None:
         _positive(self, *(f.name for f in dataclasses.fields(self)))
