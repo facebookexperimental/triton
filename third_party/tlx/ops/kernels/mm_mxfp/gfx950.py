@@ -2328,6 +2328,17 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                                                                             SHAPE_M=m)
 
 
+# Natural-scale shapes whose tuned kernels only read cuBLAS-blocked scales.
+_BLOCKED_ROUTE_NATURAL_SHAPES = frozenset((2048, n, k) for n, k in (
+    (23040, 1792),
+    (22464, 1024),
+    (15360, 3584),
+    (14976, 1024),
+    (3584, 25600),
+    (3072, 18048),
+))
+
+
 def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp on gfx950 does not provide space={space!r}")
@@ -2341,6 +2352,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             "gfx950 MXFP8 GEMM requires data and output byte spans addressable with signed 32-bit offsets")
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    if sf_layout == "natural" and (m, n, k) in _BLOCKED_ROUTE_NATURAL_SHAPES:
+        a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
+        sf_layout = "cublas_blocked"
     if (m <= 128 and sf_layout == "natural" and k >= 24576 and not (m in {85, 128} and (n, k) == (3584, 25600))):
         a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
         sf_layout = "cublas_blocked"
@@ -2354,9 +2368,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
         split_k = 5 if n <= 3584 and k >= 24576 else 8 if n <= 3072 and k >= 18048 else 1
         short_block_m = 64
         if m > 64 and sf_layout != "mfma_preshuffled" and (n, k) in {(3584, 25600), (3072, 18048)}:
-            # One M block reads each B panel once; nine K splits refill the 256 CUs.
+            # One M block reads each B panel once; split K refills the 256 CUs.
             short_block_m = 96 if m <= 96 else 128
-            split_k = 9
+            split_k = 10 if sf_layout == "cublas_blocked" and k == 18048 else 9
         if sf_layout == "natural" and (n, k) in {
             (23040, 1792),
             (22464, 1024),
@@ -2377,6 +2391,7 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             short_block_m,
             SHUFFLED=sf_layout == "mfma_preshuffled",
             CUBLAS_BLOCKED=sf_layout == "cublas_blocked",
+            SCALE_AHEAD=short_block_m > 64 and sf_layout == "cublas_blocked",
             num_warps=4,
             num_stages=1,
             matrix_instr_nonkdim=32,
@@ -5531,7 +5546,7 @@ def _nshort_short_dot(acc, a, b, sa_words, sb, half: tl.constexpr, mi: tl.conste
 @triton.jit
 def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr,
                          BLOCK_M: tl.constexpr, SHAPE_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
-                         CUBLAS_BLOCKED: tl.constexpr = False):
+                         CUBLAS_BLOCKED: tl.constexpr = False, SCALE_AHEAD: tl.constexpr = False):
     M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     tl.static_assert(SHAPE_M <= 128 and N % 32 == 0)
     tl.static_assert(K % 128 == 0)
@@ -5595,6 +5610,17 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
     a_low_stages = tl.tuple([a0_low, a1_low])
     a_high_stages = tl.tuple([a0_high, a1_high])
     b_stages = tl.tuple([b0, b1])
+    cache_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED
+                                          and (K == 1024 or K == 1792 or K == 3584 or K == 18048))
+    quad_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED and K == 25600)
+    # Issue each panel's scale words just before its data copies: vmcnt retires in order, so a scale load
+    # issued after the next panel's copies would make the current panel wait for those copies.
+    ahead_scales: tl.constexpr = SCALE_AHEAD and not cache_natural_scales and not quad_natural_scales
+    if ahead_scales:
+        ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel, M, N, K, BLOCK_M, SHUFFLED,
+                                                       CUBLAS_BLOCKED)
+        pending_sa = tl.tuple([ahead_sa])
+        pending_sb = tl.tuple([ahead_sb])
     _nshort_short_publish(A, B, pm, pn, first_panel, a0_low, a0_high, b0, M, N, K, BLOCK_M)
     tlx.async_load_wait_group(0)
     tlx.workgroup_barrier()
@@ -5603,12 +5629,16 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
     ])
     b = tl.tuple([_nshort_short_read_b(b0, half, dot_b) for half in range(2)])
     if panels > 1:
+        if ahead_scales:
+            ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel + 1, M, N, K, BLOCK_M, SHUFFLED,
+                                                           CUBLAS_BLOCKED)
+            pending_sa += tl.tuple([ahead_sa])
+            pending_sb += tl.tuple([ahead_sb])
         _nshort_short_publish(A, B, pm, pn, first_panel + 1, a1_low, a1_high, b1, M, N, K, BLOCK_M)
     acc = tl.tuple([tlx.zeros((4, 32, 32), tl.float32, layout=mma) for _ in range(m_tiles)])
-    cache_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED
-                                          and (K == 1024 or K == 1792 or K == 3584 or K == 18048))
-    quad_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED and K == 25600)
-    if cache_natural_scales:
+    if ahead_scales:
+        sa, sb = pending_sa[0], pending_sb[0]
+    elif cache_natural_scales:
         cached_sa = tl.tuple([])
         cached_sb = tl.tuple([])
         if K == 3584:
@@ -5636,7 +5666,9 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
         for mi in tl.static_range(m_tiles):
             acc = _nshort_short_dot(acc, a, b, sa, sb, 0, mi, mma, dot_a, dot_b)
         if panel + 1 < panels:
-            if cache_natural_scales:
+            if ahead_scales:
+                next_sa, next_sb = pending_sa[panel + 1], pending_sb[panel + 1]
+            elif cache_natural_scales:
                 next_sa = cached_sa[panel + 1]
                 next_sb = cached_sb[panel + 1]
             elif quad_natural_scales:
@@ -5653,6 +5685,11 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
         for mi in tl.static_range(m_tiles):
             acc = _nshort_short_dot(acc, a, b, sa, sb, 1, mi, mma, dot_a, dot_b)
         if panel + 2 < panels:
+            if ahead_scales:
+                ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel + panel + 2, M, N, K,
+                                                               BLOCK_M, SHUFFLED, CUBLAS_BLOCKED)
+                pending_sa += tl.tuple([ahead_sa])
+                pending_sb += tl.tuple([ahead_sb])
             _nshort_short_publish(A, B, pm, pn, first_panel + panel + 2, a_low_stages[panel % 2],
                                   a_high_stages[panel % 2], b_stages[panel % 2], M, N, K, BLOCK_M)
         if panel + 1 < panels:

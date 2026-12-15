@@ -423,7 +423,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @mixed_radix_alloc_partitioned() {
     %v = arith.constant dense<0.000000e+00> : tensor<96xf32, #p96>
-    // expected-error @+1 {{NPOT mixed-radix access to a padded, partitioned or partial buffer is not yet supported}}
+    // expected-error @+1 {{NPOT mixed-radix access to a padded or partitioned buffer is not yet supported}}
     %a = ttg.local_alloc %v : (tensor<96xf32, #p96>) -> !ttg.memdesc<96xf32, #part, #smem>
     tt.return
   }
