@@ -124,6 +124,17 @@ def test_skipped_operator_remains_visible_alongside_measurements(tmp_path):
     assert page["nights"][0]["ops"]["addmm"] == []
 
 
+def test_page_data_retains_original_case_keys_with_shared_input_params():
+    keys = [f"moe_routing/gfx950/float32/{shape}" for shape in ["64x256x8", "512x256x8", "16x256x8"]]
+    cases = [{
+        "key": key, "params": {"topk": "8"}, "direction": "fwd", "dtype": "fp32", "status": "ok", "speedup": 1,
+        "tlx_tflops": 1, "ref_tflops": 1, "notes": []
+    } for key in keys]
+    night = {"platform": "mi350", "date": "20261212", "sha": "a" * 40, "ops": {"moe_routing": {"cases": cases}}}
+    catalog = dash.page_data({"mi350": [night]})["platforms"]["mi350"]["ops"]["moe_routing"]["cases"]
+    assert catalog == [[{"topk": "8"}, "fwd", "fp32", key] for key in keys]
+
+
 def test_summary_preserves_autotune_choices_and_accepts_older_artifacts(tmp_path):
     decisions = [{
         "kernel": "kernels.attention",

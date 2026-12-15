@@ -605,6 +605,7 @@ def dashboard_url(alert, case=None):
     filters = {"tab": "trending", "platform": alert["platform"], "op": alert["op"], "dir": alert["direction"]}
     if case is not None:
         filters["dtype"] = case["dtype"]
+        filters["case"] = case["key"]
         filters.update({f"in.{k}": v for k, v in case["params"].items()})
     return f"https://facebookexperimental.github.io/triton/bench/#{urlencode(filters)}"
 
