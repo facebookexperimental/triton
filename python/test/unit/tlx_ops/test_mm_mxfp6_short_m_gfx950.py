@@ -169,6 +169,9 @@ def test_mm_mxfp6_gfx950_short_m_preserves_rows_outside_out():
     # 96 columns, split K with an odd tile count in the last split (a half-masked pair), and scale images
     # without padding (the padded ones do not fit next to the ring).
     (85, 96, 18048, (96, 2, 8), (96, 1, 4, 8)),
+    # The 3072x18048 config: five splits of 30 K tiles (the last one 21), three stages (packed: pairs of K tiles,
+    # so the splits match).
+    (128, 128, 18048, (64, 3, 5), (64, 2, 3, 5)),
 ])
 @pytest.mark.parametrize("blocked", [False, True])
 def test_mm_mxfp6_gfx950_short_m_dense(M, N, K, config, packed, blocked):
@@ -191,4 +194,6 @@ def test_mm_mxfp6_gfx950_short_m_dense_routing():
 
     assert _dense_config(85, 15360, 3584) == (64, 3, 1)
     assert _dense_config(128, 15360, 3584) == (64, 2, 1)
-    assert _dense_config(128, 14976, 1024) is None
+    assert _dense_config(128, 3072, 18048) == (64, 3, 5)
+    assert _dense_config(128, 3584, 25600) is None
+    assert _dense_config(128, 1000, 4096) is None
