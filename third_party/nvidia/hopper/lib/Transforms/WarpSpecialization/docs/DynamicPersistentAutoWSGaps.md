@@ -108,6 +108,39 @@ round-tripping, CLC-shaped ordered-subset carry, condition/task replication,
 warp-budget cleanup, and graceful rejection of reordered or computed
 condition forwarding.
 
+### Collective per-tile guards
+
+A CLC body may be wrapped in a zero-result bounds guard such as
+`if start_n < seq_len`. AutoWS treats this as collective control flow:
+
+- nearest-loop discovery crosses the `scf.if`, so the guarded K-loop remains
+  the persistent loop's compute loop;
+- scalar address/load chains feeding the condition are replicated into every
+  participating task, and each specialized partition clones the same `if`;
+- post-compute epilogue propagation crosses the guard, preserving accumulator
+  channels and dK/dV stores; and
+- reuse-group ordering uses the nearest enclosing `for`/`if`/`while`, so
+  guarded channels use the same accumulation counter and staging rotation.
+
+The guard is also a state merge. Each data-channel accumulation counter is
+looked up from the persistent while's after-region arguments, advanced only by
+the taken branch, returned unchanged by the skipped branch, and then yielded by
+the while into the next scheduler iteration. CLC broadcast counters remain
+unconditional because the scheduler itself advances on every tile, including a
+hole. Conflating these two cadences is a barrier-phase bug.
+
+An outer-produced input used by an inner MMAv5 loop has one more cadence
+requirement: its EMPTY completion fires only on the last inner iteration. The
+outer producer can be enclosed by this `scf.while` rather than an `scf.for`;
+failing to recognize that shape releases the input once per inner iteration
+while its counter advances once per valid tile. A hole can then expose an
+already-passed barrier phase on the next valid tile.
+
+This requires a collective predicate: all partitions must compute the same
+boolean. It permits rectangular CLC scheduling for jagged inputs, where an
+invalid tail tile skips the complete partitioned body in every task without
+changing cross-partition barrier cadence.
+
 The atomic-broadcast half of the outer-while path is now also validated in
 isolation (`ws_atomic_broadcast_from_psm.mlir`): starting from an
 **unpartitioned** dynamic-persistent GEMM `scf.while` with a scalar
@@ -188,21 +221,28 @@ Broadcast depth defaults to one, which keeps partitions in lockstep at the tile
 claim. Depth greater than one is covered by lit but lacks runtime correctness
 and performance coverage.
 
-## 2-CTA Gap
+## 2-CTA Status
 
-Dynamic persistence with a 2-CTA MMA requires one logical tile claim per CTA
-cluster. The current scheduler seeds work from physical program IDs, and the
-atomic broadcast synchronizes warp partitions within a CTA. It does not define:
+Dynamic persistence with a software atomic scheduler still requires one logical
+tile claim per CTA cluster. The atomic broadcast synchronizes warp partitions
+within a CTA, but it does not define:
 
 - physical-CTA to logical-cluster tile mapping;
 - which CTA owns the cluster's atomic claim;
 - how the claimed tile ID is distributed to the peer CTA;
 - counter initialization and termination accounting per cluster.
 
-Therefore dynamic 2-CTA should be treated as a separate feature after basic
-outer-while AutoWS works. Reusing the intra-CTA atomic broadcast without a
-cluster-level ownership protocol would allow both CTAs to advance the global
-counter independently.
+Therefore atomic-scheduled 2-CTA remains a separate feature. Reusing the
+intra-CTA atomic broadcast without a cluster-level ownership protocol would
+allow both CTAs to advance the global counter independently.
+
+The hardware CLC scheduler does provide cluster-level ownership. Clustered CLC
+state is now hoisted before the enclosing AutoWS operation and explicitly
+captured by all isolated worker regions. A 2-CTA outer-while matmul is covered
+end to end. The FA-forward integration is correct with one inner pipeline stage,
+but two or more stages currently fail synccheck with a missing wait on the QK
+MMA completion barrier. Until that pipeline carry/drain issue is fixed, the CLC
+FA configuration defaults both compiler and KV staging to one.
 
 ## Frontend and Configuration Gaps
 
@@ -266,7 +306,8 @@ Required coverage:
    `ws_atomic_broadcast_reject.mlir` proves the shared, category-independent
    `bailOut`/`removeWarpSpecMetadata` teardown. ("non-carried" and
    "unrelated-replicated" are the same `getLoopCarryingWhile==null` check.)
-7. **Hopper and Blackwell**: CLC sibling correctness is covered on Blackwell;
+7. **Hopper and Blackwell**: 1-CTA and clustered 2-CTA CLC sibling correctness
+   is covered on Blackwell;
    unified dynamic atomic correctness on Hopper now has a dedicated gated test
    (see #4) but has not yet been executed on SM90 hardware.
 8. **Performance**: compare static persistent, dynamic inner-loop AutoWS,

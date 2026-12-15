@@ -132,6 +132,10 @@ public:
 
   int count(Operation *op) const { return opToStageAndCluster.count(op); }
 
+  bool contains(Operation *op) const {
+    return opToStageAndCluster.contains(op);
+  }
+
   std::pair<int, Cluster> operator[](Operation *op) {
     return opToStageAndCluster[op];
   }

@@ -22,7 +22,6 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
-#include "mlir/IR/Matchers.h"
 #include "mlir/Pass/Pass.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
@@ -96,10 +95,8 @@ static Value computeLoopTripCount(OpBuilder &builder, Location loc,
 // iteration. AutoWS adds such an accumulation counter to persistent loops.
 // The condition can forward only an ordered subset of the before-region
 // arguments, so map the after argument back through scf.condition before
-// looking up its corresponding scf.yield operand. With `requireZeroInit`, the
-// counter must also start at 0.
-static Value findWhileIterationCounter(scf::WhileOp whileOp,
-                                       bool requireZeroInit = false) {
+// looking up its corresponding scf.yield operand.
+static Value findWhileIterationCounter(scf::WhileOp whileOp) {
   auto forwarded = whileOp.getConditionOp().getArgs();
   auto yielded = whileOp.getYieldedValues();
   for (BlockArgument afterArg : whileOp.getAfterArguments()) {
@@ -109,9 +106,6 @@ static Value findWhileIterationCounter(scf::WhileOp whileOp,
     auto beforeArg = dyn_cast<BlockArgument>(forwarded[afterIdx]);
     if (!beforeArg || beforeArg.getOwner() != whileOp.getBeforeBody() ||
         beforeArg.getArgNumber() >= yielded.size())
-      continue;
-    if (requireZeroInit &&
-        !matchPattern(whileOp.getInits()[beforeArg.getArgNumber()], m_Zero()))
       continue;
 
     auto add = yielded[beforeArg.getArgNumber()].getDefiningOp<arith::AddIOp>();
@@ -141,34 +135,6 @@ static Value computeClampedTripCount(OpBuilder &builder, Location loc,
   return arith::SelectOp::create(builder, loc, nonEmpty, tripCount, zero);
 }
 
-// Replaces `whileOp`; returns the new after-region argument.
-static BlockArgument appendWhileCounter(
-    scf::WhileOp whileOp,
-    function_ref<Value(OpBuilder &, Location, BlockArgument)> next) {
-  Location loc = whileOp.getLoc();
-  OpBuilder builder(whileOp);
-  Value zero = arith::ConstantIntOp::create(builder, loc, 0, 64);
-  SmallVector<Value> inits(whileOp.getInits());
-  inits.push_back(zero);
-  SmallVector<Type> resultTypes(whileOp.getResultTypes());
-  resultTypes.push_back(builder.getI64Type());
-  auto newWhile = scf::WhileOp::create(builder, loc, resultTypes, inits);
-  newWhile->setAttrs(whileOp->getAttrs());
-  newWhile.getBefore().takeBody(whileOp.getBefore());
-  newWhile.getAfter().takeBody(whileOp.getAfter());
-  BlockArgument beforeArg =
-      newWhile.getBeforeBody()->addArgument(builder.getI64Type(), loc);
-  newWhile.getConditionOp().getArgsMutable().append(beforeArg);
-  BlockArgument afterArg =
-      newWhile.getAfterBody()->addArgument(builder.getI64Type(), loc);
-  scf::YieldOp yield = newWhile.getYieldOp();
-  builder.setInsertionPoint(yield);
-  yield.getResultsMutable().append(next(builder, loc, afterArg));
-  whileOp.replaceAllUsesWith(newWhile.getResults().drop_back());
-  whileOp.erase();
-  return afterArg;
-}
-
 static bool isDefinedInside(Value v, Operation *loop) {
   Operation *def = v.getDefiningOp();
   if (!def)
@@ -193,18 +159,22 @@ static std::optional<unsigned> addRunningIterCount(scf::ForOp inner) {
                                inner.getStep()},
                     [&](Value v) { return isDefinedInside(v, outer); }))
     return std::nullopt;
-  // The barrier lives outside the warp_specialize op, or at kernel entry
-  // without warp specialization (see runOnOperation), so the persistent loop
-  // must be the only loop between it and the MMA loop.
-  for (Operation *parent = outer->getParentOp();
-       parent && !isa<ttg::WarpSpecializeOp, triton::FuncOp>(parent);
+  // The barrier lives outside the warp_specialize op (see runOnOperation), so
+  // the persistent loop must be the only loop between it and the MMA loop.
+  // Without warp specialization the barrier is allocated inside the outer
+  // loop and re-initialized every outer iteration, so no count is needed.
+  Operation *parent = outer->getParentOp();
+  for (; parent && !isa<ttg::WarpSpecializeOp>(parent);
        parent = parent->getParentOp())
     if (isa<scf::ForOp, scf::WhileOp>(parent))
-      return std::nullopt;
+      break;
+  if (!parent || !isa<ttg::WarpSpecializeOp>(parent))
+    return std::nullopt;
 
+  Location loc = inner.getLoc();
+  OpBuilder builder(outer);
+  Value zero = arith::ConstantIntOp::create(builder, loc, 0, 64);
   if (auto forOp = dyn_cast<scf::ForOp>(outer)) {
-    OpBuilder builder(outer);
-    Value zero = arith::ConstantIntOp::create(builder, inner.getLoc(), 0, 64);
     IRRewriter rewriter(forOp);
     auto newLoop = cast<scf::ForOp>(*forOp.replaceWithAdditionalYields(
         rewriter, zero, /*replaceInitOperandUsages=*/false,
@@ -216,33 +186,29 @@ static std::optional<unsigned> addRunningIterCount(scf::ForOp inner) {
     return newLoop.getRegionIterArgs().back().getArgNumber();
   }
 
-  BlockArgument afterArg = appendWhileCounter(
-      cast<scf::WhileOp>(outer),
-      [&](OpBuilder &b, Location loc, BlockArgument arg) -> Value {
-        Value tripCount = computeClampedTripCount(b, loc, inner);
-        return arith::AddIOp::create(b, loc, arg, tripCount);
-      });
+  auto whileOp = cast<scf::WhileOp>(outer);
+  SmallVector<Value> inits(whileOp.getInits());
+  inits.push_back(zero);
+  SmallVector<Type> resultTypes(whileOp.getResultTypes());
+  resultTypes.push_back(builder.getI64Type());
+  auto newWhile =
+      scf::WhileOp::create(builder, whileOp.getLoc(), resultTypes, inits);
+  newWhile->setAttrs(whileOp->getAttrs());
+  newWhile.getBefore().takeBody(whileOp.getBefore());
+  newWhile.getAfter().takeBody(whileOp.getAfter());
+  BlockArgument beforeArg =
+      newWhile.getBeforeBody()->addArgument(builder.getI64Type(), loc);
+  newWhile.getConditionOp().getArgsMutable().append(beforeArg);
+  BlockArgument afterArg =
+      newWhile.getAfterBody()->addArgument(builder.getI64Type(), loc);
+  scf::YieldOp yield = newWhile.getYieldOp();
+  builder.setInsertionPoint(yield);
+  Value tripCount = computeClampedTripCount(builder, loc, inner);
+  Value next = arith::AddIOp::create(builder, loc, afterArg, tripCount);
+  yield.getResultsMutable().append(next);
+  whileOp.replaceAllUsesWith(newWhile.getResults().drop_back());
+  whileOp.erase();
   return afterArg.getArgNumber();
-}
-
-// Without warp specialization the cross-CTA barrier lives for the whole
-// kernel, so every scf.while around a 2-CTA MMA contributes to its phase.
-// AutoWS gives persistent while loops an iteration counter; add one where it
-// is missing.
-static void addWhileIterationCounters(Operation *mma) {
-  for (Operation *parent = mma->getParentOp();
-       parent && !isa<triton::FuncOp>(parent); parent = parent->getParentOp()) {
-    auto whileOp = dyn_cast<scf::WhileOp>(parent);
-    if (!whileOp ||
-        findWhileIterationCounter(whileOp, /*requireZeroInit=*/true))
-      continue;
-    BlockArgument counter = appendWhileCounter(
-        whileOp, [](OpBuilder &b, Location loc, BlockArgument arg) -> Value {
-          Value one = arith::ConstantIntOp::create(b, loc, 1, 64);
-          return arith::AddIOp::create(b, loc, arg, one);
-        });
-    parent = counter.getOwner()->getParentOp();
-  }
 }
 
 // MMA loop -> block argument number of its running iteration count in the
@@ -253,20 +219,10 @@ using RunningIterCounts = DenseMap<Operation *, unsigned>;
 // of the barrier. phaseScope is the operation containing the barrier
 // allocation; loops outside it reinitialize the barrier and must not
 // contribute. Returns null when no enclosing loop contributes an index.
-// With `requireExact`, refuse nests where the index can miss rendezvous
-// instead of leaving them to a best-effort index. A refusal is an error unless
-// `quiet`, in which case the caller falls back to another sync.
 static FailureOr<Value>
 computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
-                         Operation *phaseScope, const RunningIterCounts &counts,
-                         bool requireExact, bool quiet = false) {
-  auto refuse = [&](const Twine &msg) -> FailureOr<Value> {
-    if (quiet) {
-      LDBG("2-CTA MMA sync at " << loc << ": " << msg.str());
-      return failure();
-    }
-    return mma->emitError(msg);
-  };
+                         Operation *phaseScope,
+                         const RunningIterCounts &counts) {
   if (auto inner = dyn_cast<scf::ForOp>(mma->getParentOp())) {
     auto it = counts.find(inner);
     if (it != counts.end() && phaseScope->isProperAncestor(inner)) {
@@ -287,28 +243,13 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       iter = computeLoopIterIndex(builder, loc, forOp);
       tripCount = computeLoopTripCount(builder, loc, forOp);
     } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
-      Value counter = findWhileIterationCounter(whileOp, requireExact);
+      Value counter = findWhileIterationCounter(whileOp);
       if (!counter) {
-        if (requireExact)
-          return refuse(
-              "2-CTA MMA sync: no iteration counter in an enclosing scf.while; "
-              "the cross-CTA barrier phase cannot be derived");
         LDBG("Could not derive persistent while iteration for MMA at " << loc);
         break;
       }
       iter = castToI64(builder, loc, counter);
     } else {
-      // A conditional region inside a loop can skip rendezvous that the
-      // loop's iteration index still counts.
-      if (requireExact && parent->getNumRegions() != 0) {
-        for (Operation *above = parent->getParentOp();
-             above && above != phaseScope; above = above->getParentOp())
-          if (isa<scf::ForOp, scf::WhileOp>(above))
-            return refuse(
-                "2-CTA MMA sync: a conditional region inside an enclosing "
-                "loop can skip rendezvous; the cross-CTA barrier phase cannot "
-                "be derived");
-      }
       continue;
     }
 
@@ -321,7 +262,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
                                 strideLoop.getUpperBound(),
                                 strideLoop.getStep()},
                      [&](Value v) { return isDefinedInside(v, parent); }))
-      return refuse(
+      return mma->emitError(
           "2-CTA MMA sync: the trip count of an enclosing loop changes "
           "between iterations of an outer loop in an unsupported loop nest; "
           "the cross-CTA barrier phase cannot be derived");
@@ -331,17 +272,8 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
                                                     linearIter)
                                   .getResult()
                             : contribution;
-    if (!tripCount) {
-      // A while loop has no trip count to scale the outer loops by.
-      if (requireExact)
-        for (Operation *above = parent->getParentOp();
-             above && above != phaseScope; above = above->getParentOp())
-          if (isa<scf::ForOp, scf::WhileOp>(above))
-            return refuse(
-                "2-CTA MMA sync: an scf.while nested in another loop; the "
-                "cross-CTA barrier phase cannot be derived");
+    if (!tripCount)
       break;
-    }
     stride = arith::MulIOp::create(builder, loc, stride, tripCount);
     strideLoop = cast<scf::ForOp>(parent);
   }
@@ -424,15 +356,11 @@ static unsigned getOperandPipelineDepth(ttng::MMAv5OpInterface mma) {
 // Insert the "arrive remote, wait local" cross-CTA sync ops before a 2-CTA
 // MMA. The barrier must be allocated externally (before the containing loop
 // if the MMA is in a loop).
-//
-// With `clusterBarrierFallback` (only outside warp specialization, where every
-// thread of both CTAs reaches the MMA), a loop nest whose barrier phase cannot
-// be derived gets a full cluster barrier before the MMA instead of an error.
-static LogicalResult
-insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
-                    Operation *phaseScope, unsigned baseIdx, unsigned depth,
-                    const RunningIterCounts &counts, bool requireExact,
-                    bool clusterBarrierFallback = false) {
+static LogicalResult insertSyncBeforeMMA(ttng::MMAv5OpInterface mma,
+                                         Value barrierAlloc,
+                                         Operation *phaseScope,
+                                         unsigned baseIdx, unsigned depth,
+                                         const RunningIterCounts &counts) {
   MLIRContext *ctx = mma->getContext();
   Location loc = mma->getLoc();
   OpBuilder builder(mma);
@@ -444,18 +372,9 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
   // A null iteration means no enclosing loop contributes an index, so there is
   // a single rendezvous: slot 0, phase 0.
   FailureOr<Value> maybeLinearIter =
-      computeLinearBarrierIter(builder, loc, mma, phaseScope, counts,
-                               requireExact, clusterBarrierFallback);
-  if (failed(maybeLinearIter)) {
-    if (!clusterBarrierFallback)
-      return failure();
-    // Each CTA waited for its own operand loads, so a cluster barrier also
-    // tells the leader that the peer's tiles have landed.
-    ttng::ClusterArriveOp::create(builder, loc, /*relaxed=*/false);
-    ttng::ClusterWaitOp::create(builder, loc);
-    LDBG("Inserted cluster barrier before MMA at " << loc);
-    return success();
-  }
+      computeLinearBarrierIter(builder, loc, mma, phaseScope, counts);
+  if (failed(maybeLinearIter))
+    return failure();
   Value linearIter = *maybeLinearIter;
   SlotAndPhase sp = computeSlotAndPhase(builder, loc, linearIter, depth);
   Value idx = arith::ConstantIntOp::create(builder, loc, baseIdx, 32);
@@ -503,28 +422,6 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
   return success();
 }
 
-// The peer CTA arrives on these barriers remotely, so they must be initialized
-// before the kernel-entry cluster rendezvous: an init next to the MMA can race
-// the peer's first remote arrival, which is then lost (deadlock).
-static Value createEntryBarrierAlloc(Operation *anyOp, unsigned numBarriers) {
-  auto funcOp = anyOp->getParentOfType<triton::FuncOp>();
-  Block &entry = funcOp.getBody().front();
-  ImplicitLocOpBuilder rewriter(funcOp.getLoc(), &entry, entry.begin());
-  Value barrierAlloc =
-      triton::createScalarAlloc(rewriter, rewriter.getI64Type(), numBarriers);
-  for (unsigned i = 0; i < numBarriers; ++i) {
-    Value view = triton::createSingleBufferView(rewriter, barrierAlloc, i);
-    ttng::InitBarrierOp::create(rewriter, view, /*arriveCount=*/2);
-  }
-  rewriter.setInsertionPoint(entry.getTerminator());
-  for (unsigned i = 0; i < numBarriers; ++i) {
-    Value view = triton::createSingleBufferView(rewriter, barrierAlloc, i);
-    ttng::InvalBarrierOp::create(rewriter, view);
-  }
-  ttg::LocalDeallocOp::create(rewriter, barrierAlloc);
-  return barrierAlloc;
-}
-
 struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
 
   void runOnOperation() override {
@@ -548,11 +445,6 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
     if (twoCTAMMAOps.empty())
       return;
 
-    // Outside warp specialization, a loop nest whose barrier phase cannot be
-    // derived falls back to a cluster barrier. That only matches the leader's
-    // rendezvous when the cluster is exactly one CTA pair.
-    bool singlePairCluster = ttg::lookupPhysicalNumCTAs(moduleOp) == 2;
-
     // Rewrite persistent loops before anything below keys ops by loop.
     RunningIterCounts counts;
     for (auto mma : twoCTAMMAOps) {
@@ -561,12 +453,6 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
         continue;
       if (std::optional<unsigned> argNo = addRunningIterCount(inner))
         counts[inner] = *argNo;
-    }
-    for (auto mma : twoCTAMMAOps) {
-      if (mma->getParentOfType<ttg::WarpSpecializeOp>() ||
-          counts.count(mma->getParentOp()))
-        continue;
-      addWhileIterationCounters(mma);
     }
 
     LDBG("Found " << twoCTAMMAOps.size() << " 2-CTA MMA ops");
@@ -613,10 +499,10 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       }
       auto wsOp = forOp->getParentOfType<ttg::WarpSpecializeOp>();
       if (!wsOp) {
-        // No warp specialization: allocate at kernel entry (see
-        // createEntryBarrierAlloc), so the phase counts every enclosing loop.
-        barrierAlloc = createEntryBarrierAlloc(forOp, numBarriers);
-        phaseScope = forOp->getParentOfType<triton::FuncOp>();
+        // Pre-WS path: standard alloc before the for loop.
+        barrierAlloc =
+            triton::createBarrierAlloc(forOp, numBarriers, /*arriveCount=*/2);
+        phaseScope = forOp->getParentOp();
       } else if (isInDefaultRegion(mmas[0], wsOp)) {
         // Post-WS path, MMA in default region: The default region can
         // implicitly capture values defined before the WarpSpecializeOp,
@@ -681,9 +567,7 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       for (auto [mma, depth] : llvm::zip(mmas, depths)) {
         LDBG("  MMA slots [" << baseIdx << ", " << baseIdx + depth << ")");
         if (failed(insertSyncBeforeMMA(mma, barrierAlloc, phaseScope, baseIdx,
-                                       depth, counts, /*requireExact=*/!wsOp,
-                                       /*clusterBarrierFallback=*/!wsOp &&
-                                           singlePairCluster)))
+                                       depth, counts)))
           return signalPassFailure();
         baseIdx += depth;
       }
@@ -724,14 +608,12 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           barrierAlloc = capturedBarrier;
         }
       } else {
-        barrierAlloc = createEntryBarrierAlloc(mma, /*numBarriers=*/1);
-        phaseScope = mma->getParentOfType<triton::FuncOp>();
+        barrierAlloc = triton::createBarrierAlloc(mma, /*numBarriers=*/1,
+                                                  /*arriveCount=*/2);
+        phaseScope = mma->getParentOp();
       }
       if (failed(insertSyncBeforeMMA(mma, barrierAlloc, phaseScope,
-                                     /*baseIdx=*/0, /*depth=*/1, counts,
-                                     /*requireExact=*/!wsOp,
-                                     /*clusterBarrierFallback=*/!wsOp &&
-                                         singlePairCluster)))
+                                     /*baseIdx=*/0, /*depth=*/1, counts)))
         return signalPassFailure();
     }
   }
