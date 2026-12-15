@@ -9,6 +9,7 @@
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -243,6 +244,33 @@ unsigned getNumElementsPerThread(Operation *op, SmallVector<unsigned> order,
 
 bool isView(Operation *op) {
   return isa<ExpandDimsOp, ReshapeOp, TransOp, JoinOp, SplitOp>(op);
+}
+
+bool isMemDescView(Operation *op) {
+  return op && op->hasTrait<OpTrait::MemDescViewTrait>() &&
+         !isa<ttng::MapToRemoteBufferOp>(op);
+}
+
+Value getMemDescRoot(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    if (!isMemDescView(def))
+      break;
+    v = def->getOperand(0);
+  }
+  return v;
+}
+
+ttg::MemDescIndexOp getMemDescBufferIndex(Value v) {
+  while (Operation *def = v.getDefiningOp()) {
+    // Checked before isMemDescView: memdesc_index carries MemDescViewTrait
+    // too, and crossing it would lose the buffer array being looked for.
+    if (auto idxOp = dyn_cast<ttg::MemDescIndexOp>(def))
+      return idxOp;
+    if (!isMemDescView(def))
+      break;
+    v = def->getOperand(0);
+  }
+  return {};
 }
 
 bool isNoop(Operation *op) {
@@ -2062,6 +2090,23 @@ std::optional<bool> getBoolFromConstant(Value cst) {
     return boolAttr.getValue();
   }
   return std::nullopt;
+}
+
+bool placesLdsByHand(ModuleOp mod) {
+  for (StringRef name :
+       {tlx::AttrHasTLXOpsName, tlx::AttrHasExplicitLocalMemAccessName,
+        tlx::AttrHasWarpSpecOpsName}) {
+    if (auto attr = mod->getAttrOfType<BoolAttr>(name); attr && attr.getValue())
+      return true;
+  }
+  return mod
+      .walk([](Operation *op) {
+        return op->hasAttr("triton.warp_pipeline.border") ||
+                       op->hasAttr("triton.intra_wave_pipeline.marker")
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
 }
 
 } // namespace mlir::triton
