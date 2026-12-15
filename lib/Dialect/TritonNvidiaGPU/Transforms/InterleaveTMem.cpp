@@ -555,8 +555,8 @@ bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
           (!isa<WaitBarrierOp>(next) ||
            ses->guardsOnlyStoreStaging(nextConstraints));
       if (sesPass)
-        LLVM_DEBUG(llvm::dbgs() << "[ses-clc-sink] sink past " << *next
-                                << "\n");
+        LLVM_DEBUG(llvm::dbgs()
+                   << "[ses-clc-sink] sink past " << *next << "\n");
       if (!arrivesCanSwap && !sesPass &&
           !canAdvanceWSBarrier(opConstraints, next))
         return false;
