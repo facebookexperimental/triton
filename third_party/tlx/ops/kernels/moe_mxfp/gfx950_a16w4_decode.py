@@ -453,6 +453,10 @@ _RING_DOWN_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
 # 32 tokens the 64-wide gate/up tile is faster again.
 _RING_GU_WIDE_K_SHORT = dict(_RING_GU_WIDE_K, WB=4)
 _RING_DOWN_WIDE_K_SHORT = dict(_RING_DOWN_WIDE_K, WB=2)
+# A small layer (I < 2048, H <= 1024; the K = I = 1024, H = 256, 8-of-32-expert unit-test model) at 2-64 tokens: the
+# same 4-deep 512-wide-K GU gate/up, and 16-wide 512-wide-K down tiles (H / 16 programs per hit expert instead of
+# H / 64). Per call (MI350X, graph replay, L2 flushed): 1.12x at 8 tokens, 1.19x at 16, 1.18x at 24, 1.09x at 40,
+# 1.08x at 64.
 
 
 # One token on few experts: (hit experts) x I / 16 one-wave programs of gate+up leave three of four SIMDs per CU idle
@@ -470,11 +474,13 @@ _MID_GATE_UP = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, GU=True, WB=3)
 _MID_DOWN = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, WB=2)
 
 
-def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[dict, dict]:
-    """(gate/up, down) configs of the decode engine for ``tokens`` tokens, per-expert intermediate size ``inter`` and
-    ``num_local`` local experts; BLOCK_M is 16."""
+def pick_config(tokens: int, inter: int = 4096, num_local: int = 32, hidden: int = 4096) -> tuple[dict, dict]:
+    """(gate/up, down) configs of the decode engine for ``tokens`` tokens, per-expert intermediate size ``inter``,
+    ``num_local`` local experts and output width ``hidden``; BLOCK_M is 16."""
     if tokens == 1:
         return (_GU_ONE_FEW if num_local <= 32 else _GU_ONE_MANY), _ONE_TOKEN
+    if inter < 2048 and hidden <= 1024 and 1 < tokens <= 64:
+        return _RING_GU_WIDE_K_SHORT, _RING_DOWN_N16_WIDE_K
     if inter <= _SHORT_INTER:
         if tokens <= 16:
             return _RING_GU_WIDE_K_SHORT, _RING_DOWN_WIDE_K_SHORT
