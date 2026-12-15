@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
+import triton.language as tl
+import triton.language.extra.tlx as tlx
 from triton._internal_testing import is_hip_cdna4, swizzle_scale_to_5d
 
 
@@ -525,6 +528,78 @@ def test_mm_mxfp6_gfx950_core_matches_interwave(M, N, K, blocked):
     out = torch.full_like(expected, float("nan"))
     gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
     assert torch.equal(out, expected)
+
+
+# Work-item hooks for the persistent core: split-K items with K ranges [s * KT // S, (s + 1) * KT // S), which
+# have uneven lengths and starts, and an epilogue that writes each split's fp32 partial to its own slot.
+_CORE_MMA = tlx.amd_mfma_layout(4, [16, 16, 128], True, [2, 4])
+
+
+@triton.jit
+def _split_count(cta, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                 P1: tl.constexpr, P2: tl.constexpr):
+    return (M // 256 * (N // 256) * P0 - cta + GRID - 1) // GRID
+
+
+@triton.jit
+def _split_item(cta, n, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GRID: tl.constexpr, P0: tl.constexpr,
+                P1: tl.constexpr, P2: tl.constexpr):
+    v = cta + n * GRID
+    tile = v // P0
+    s = v % P0
+    k0 = s * (K // 128) // P0
+    return tile // (N // 256), tile % (N // 256), k0, (s + 1) * (K // 128) // P0 - k0
+
+
+@triton.jit
+def _slot_store(acc, W, row0, col0, N: tl.constexpr):
+    rows = row0 + tl.arange(0, 128)
+    cols = col0 + tl.arange(0, 128)
+    offsets = tlx.require_layout(rows[:, None].to(tl.int64) * N + cols[None, :], _CORE_MMA)
+    tl.store(W + offsets, tlx.require_layout(acc, _CORE_MMA))
+
+
+@triton.jit
+def _slot_epilogue(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta, n, M: tl.constexpr,
+                   N: tl.constexpr, K: tl.constexpr, P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr, buf0, buf1):
+    split = (k0 * P0 + P0 - 1) // (K // 128)
+    W = WS + split.to(tl.int64) * M * N
+    _slot_store(acc_tl, W, pm * 256, pn * 256, N)
+    _slot_store(acc_bl, W, pm * 256 + 128, pn * 256, N)
+    _slot_store(acc_tr, W, pm * 256, pn * 256 + 128, N)
+    _slot_store(acc_br, W, pm * 256 + 128, pn * 256 + 128, N)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(1024, 1024, 1664), (1024, 2048, 896), (2048, 1024, 4096)])
+@pytest.mark.parametrize("splits", [1, 3, 7])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_work_items(M, N, K, splits, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    slots = torch.full((splits, M, N), float("nan"), device="cuda", dtype=torch.float32)
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked, grid=64, count=_split_count, item=_split_item,
+                       epilogue=_slot_epilogue, params=(splits, 0, 0), ws=slots)
+    total = slots.double().sum(0)
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (total - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    if splits == 1:
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
+        assert torch.equal(slots[0].to(torch.bfloat16), out)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
