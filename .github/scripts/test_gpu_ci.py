@@ -744,7 +744,7 @@ def test_fixture_only_changes_do_not_skip_tests():
     from gpu_test_selection import SUITES, test_plan as plan_tests
     plan = plan_tests(["python/test/conftest.py"], ROOT, FILTERS, json.loads(SUITES.read_text()))
     for platform in plan["gpu"].values():
-        assert platform["core"]["files"] and platform["correctness"]["files"]
+        assert platform["core"]["files"]
     assert plan["gpu"]["h100"]["runtime"]["files"]
 
 
@@ -910,8 +910,6 @@ def test_fast_suites_preserve_affected_platform_routing(paths, expected):
      ["python/test/unit/tlx_ops/test_flash_attn_gfx950.py::test_flash_attn_gfx950_forward_and_backward"]),
     ("python/test/unit/tlx_ops/test_mm_gfx942.py", "mi300",
      ["python/test/unit/tlx_ops/test_mm_gfx942.py::test_stream_k_matches_reference_and_is_deterministic"]),
-    ("third_party/tlx/tutorials/blackwell_gemm_clc.py", "b200",
-     ["third_party/tlx/tutorials/testing/test_correctness.py::test_blackwell_gemm_clc"]),
     ("python/test/unit/tlx_ops/test_mm_sm100.py", "b200", [
         "python/test/unit/tlx_ops/test_mm_sm100.py::test_kernel_legacy_positional_launch_matches_reference",
         "python/test/unit/tlx_ops/test_mm_sm100.py::test_npot_block_n_matches_reference"

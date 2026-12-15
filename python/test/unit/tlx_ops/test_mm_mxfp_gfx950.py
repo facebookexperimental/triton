@@ -304,11 +304,14 @@ def test_mm_mxfp_gfx950_balanced_route(shape):
         (85, 3584, 25600),
         (128, 3584, 25600),
         (85, 3072, 18048),
+        (128, 3072, 18048),
         (128, 15360, 3584),
         (2048, 23040, 1792),
         (2048, 22464, 1024),
         (2048, 14976, 1024),
         (2048, 3584, 25600),
+        (2048, 15360, 3584),
+        (2048, 3072, 18048),
     ],
 )
 @pytest.mark.parametrize("sf_layout", ["natural", "cublas_blocked"])
@@ -334,3 +337,14 @@ def test_mm_mxfp_gfx950_tall_blocked_route(shape):
         reference = _reference_slice(blocked, scale_bytes, rows, slice(-128, None))
         torch.testing.assert_close(blocked_out[rows, -128:].float(), reference, rtol=0.03, atol=0.5)
     assert torch.equal(blocked_out, mm_mxfp(*natural, sf_layout="natural"))
+
+
+@pytest.mark.parametrize("shape", [(2048, 23040, 1792), (2048, 22464, 1024), (2048, 3072, 18048)])
+def test_mm_mxfp_gfx950_natural_scales_take_blocked_route(shape):
+    from triton.tlx.ops import mm_mxfp
+
+    natural, scale_bytes = _inputs(*shape, sf_layout="natural")
+    blocked, _ = _inputs(*shape, sf_layout="cublas_blocked")
+    natural_out = mm_mxfp(*natural, sf_layout="natural")
+    _check_sample(natural_out, natural, scale_bytes)
+    assert torch.equal(natural_out, mm_mxfp(*blocked, sf_layout="cublas_blocked"))
