@@ -2566,6 +2566,10 @@ LogicalResult AMDMfmaEncodingAttr::verify(
   if (!(elementBitWidth == 32 || elementBitWidth == 64))
     return emitError() << "elementBitWidth must be 32 or 64";
 
+  if (!llvm::all_of(tilesPerWarp, llvm::isPowerOf2_32))
+    return emitError()
+           << "every element in tilesPerWarp must be a power of two";
+
   return success();
 }
 
