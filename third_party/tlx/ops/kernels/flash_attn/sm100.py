@@ -483,8 +483,6 @@ def _softmax_inner_loop(
         if (STAGE != 4) or (start_n != lo):
             tlx.local_store(tlx.local_view(alpha_smem, cid), alpha[:, None])
             tlx.named_barrier_arrive(ALPHA_BAR_ID + cid, 256)
-        # Shorten alpha's lifetime: consume immediately, add l_ij later
-        l_i *= alpha
 
         # scale_subtract_rowmax:
         # -> row_max_scaled = row_max_new * scale
@@ -562,7 +560,8 @@ def _softmax_inner_loop(
                 l_1 = _add_f32x2(l_1, pairs[g + 1])
                 l_2 = _add_f32x2(l_2, pairs[g + 2])
                 l_3 = _add_f32x2(l_3, pairs[g + 3])
-        l_i += tl.sum(_add_f32x2(_add_f32x2(l_0, l_1), _add_f32x2(l_2, l_3)), 1)
+        # One explicit FMA after the row sum, since implicit FP fusion is off by default.
+        l_i = tl.fma(l_i, alpha, tl.sum(_add_f32x2(_add_f32x2(l_0, l_1), _add_f32x2(l_2, l_3)), 1))
         m_i = m_ij
         accum_cnt_qk += 1
 
@@ -658,8 +657,6 @@ def _softmax_inner_loop_d256(
         tlx.barrier_wait(tlx.local_view(alpha_empties, qk_buf), alpha_phase ^ 1)
         tlx.local_store(tlx.local_view(alpha_tiles, qk_buf), tl.join(alpha, alpha) if SCALAR_N == 2 else alpha[:, None])
         tlx.barrier_arrive(tlx.local_view(alpha_fulls, qk_buf))
-        # Shorten alpha's lifetime: consume immediately, add l_ij later
-        l_i *= alpha
 
         # scale_subtract_rowmax:
         # -> row_max_scaled = row_max_new * scale
@@ -693,7 +690,8 @@ def _softmax_inner_loop_d256(
                 tlx.barrier_arrive(tlx.local_view(p_fulls, p_bufIdx))
             l_ij += tl.sum(p_i, 1)
 
-        l_i += l_ij
+        # One explicit FMA after the row sum, since implicit FP fusion is off by default.
+        l_i = tl.fma(l_i, alpha, l_ij)
         m_i = m_ij
         accum_cnt_qk += 1
 
@@ -1228,8 +1226,9 @@ def _attn_fwd_ws_hd256_kernel(
                 l = tlx.local_load(l_tiles[last_buf])
                 m = tlx.local_load(m_tiles[last_buf])
                 if RESCALE_OPT and SCALE_POSITIVE:
-                    m = m * sm_scale * 1.44269504
-                m += tl.math.log2(l)
+                    m = tl.fma(m * sm_scale, 1.44269504, tl.math.log2(l))
+                else:
+                    m += tl.math.log2(l)
                 offs_m = start_m * EFFECTIVE_BLOCK_M + cluster_cta_rank * BLOCK_M + tl.arange(0, BLOCK_M)
                 tl.store(M + off_hz * N_CTX + offs_m, tl.reshape(m, [BLOCK_M]), mask=offs_m < N_CTX)
 
@@ -1734,8 +1733,9 @@ def _attn_fwd_ws_kernel(sm_scale, M,  #
                         # RESCALE_OPT stores unscaled row-max in m_smem.
                         # The bwd kernel expects scaled values (m * qk_scale),
                         # so we scale here before storing M.
-                        m = m * sm_scale * 1.44269504
-                    m += tl.math.log2(l)
+                        m = tl.fma(m * sm_scale, 1.44269504, tl.math.log2(l))
+                    else:
+                        m += tl.math.log2(l)
                     offs_m = start_m * EFFECTIVE_BLOCK_M + group_id * BLOCK_M_SPLIT + tl.arange(0, BLOCK_M_SPLIT)
                     m_ptrs = M + off_hz * N_CTX + offs_m
                     # The last M-block can run past N_CTX; its rows would land in the next head.

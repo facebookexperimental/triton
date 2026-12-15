@@ -1332,7 +1332,7 @@ def _attn_bwd_gqa_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
         n_m_blocks: tl.constexpr = N // BLOCK_M
         m_block = step % n_m_blocks
         query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -1400,7 +1400,7 @@ def _attn_bwd_gqa_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
     p = tl.math.exp2(scaled_scores)
     delta_full = tlx.require_layout(
         tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -3454,7 +3454,7 @@ def _attn_bwd_dkdv_dq_d128_exact_impl(
                 mma_nm,
                 pin=False,
             )
-            scores_t = score_acc * qk_scale_full - lse_full
+            scores_t = tl.fma(score_acc, qk_scale_full, -lse_full)
             valid = key_mask & (offs_m[None, :] < N)
             if IS_CAUSAL:
                 valid = valid & (offs_n[:, None] <= offs_m[None, :])
@@ -5944,7 +5944,7 @@ def _attn_bwd_diagonal_probabilities(
                                           pin=False)
             scale_full = tlx.require_layout(tl.full((group_rows, BLOCK_M), SM_SCALE * 1.4426950408889634, tl.float32),
                                             MMA_NM, pin=False)
-            scaled = score * scale_full - lse_full
+            scaled = tl.fma(score, scale_full, -lse_full)
             if not SKIP_FULL_GROUP_MASK or last_group <= group:
                 key_rows = pid_n * BLOCK_N + group * group_rows + tlx.rematerialized_range(
                     0, group_rows, 32, placement=step)
@@ -6082,7 +6082,7 @@ def _attn_bwd_opt_gqa_front(
                 MMA_NM,
                 pin=False,
             )
-            scaled_scores = scores * scale_full - lse_full
+            scaled_scores = tl.fma(scores, scale_full, -lse_full)
             n_m_blocks: tl.constexpr = N // BLOCK_M
             m_block = step % n_m_blocks
             query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -6146,7 +6146,7 @@ def _attn_bwd_opt_gqa_front(
                 MMA_NM,
                 pin=False,
             )
-            scaled_scores = scores * scale_full - lse_full
+            scaled_scores = tl.fma(scores, scale_full, -lse_full)
         p = tl.math.exp2(scaled_scores)
         delta_full = tlx.require_layout(
             tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -8591,7 +8591,7 @@ def _attn_bwd_gqa_bm32_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
         n_m_blocks: tl.constexpr = N // BLOCK_M
         m_block = step % n_m_blocks
         query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -8670,7 +8670,7 @@ def _attn_bwd_gqa_bm32_front(
                 register_class="vgpr",
                 registers_per_group=NATIVE_FRONT_REGISTERS_PER_GROUP if NATIVE_FRONT else 16,
             )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
     p = tl.math.exp2(scaled_scores)
     delta_full = tlx.require_layout(
         tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -11003,7 +11003,7 @@ def _attn_bwd_d64_fused_n256_update(
         mma_nm,
         pin=False,
     )
-    p = tlx.require_layout(tl.math.exp2(scores * scale_full - lse_full), mma_nm, pin=False)
+    p = tlx.require_layout(tl.math.exp2(tl.fma(scores, scale_full, -lse_full)), mma_nm, pin=False)
 
     # Score and dK/dV use compatible CDNA4 16x16x32 MFMA ownership. Preserve
     # that ownership instead of introducing a generic linear permutation.

@@ -1194,6 +1194,48 @@ class TestTLXTemplates(TestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize(
+        "max_m, n, k, use_i64_offsets",
+        (
+            # Unbounded M: offsets into the [M, 1024] output may exceed int32.
+            (None, 1024, 512, True),
+            # M <= 2**21 keeps every [M, 1024] output offset within int32, but not
+            # every [M, 2048] A offset, which TDM addresses by int32 coordinates.
+            (2**21, 1024, 2048, False),
+        ),
+    )
+    def test_tlx_gfx1250_tdm_int64_index_dtype(self, op_name, max_m, n, k, use_i64_offsets) -> None:
+        # Without a 32-bit indexing guard on the dynamic M, Inductor gives the
+        # template INDEX_DTYPE = tl.int64, as AOTInductor does for a dynamic
+        # batch it cannot bound to int32.
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args(op_name, 1000, n, k, col_major_b=True)
+        torch._dynamo.mark_dynamic(args[-2], 0, max=max_m)
+        with self._gfx1250_tdm_compile(), config.patch({"avoid_32bit_indexing_guards": True}):
+            actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        code = "\n".join(code)
+        self.assertIn(f"tlx_gfx1250_{op_name}_tdm", code)
+        self.assertIn("INDEX_DTYPE : tl.constexpr = tl.int64", code)
+        self.assertIn(f"USE_I64_OFFSETS : tl.constexpr = {use_i64_offsets}", code)
+        torch.testing.assert_close(actual, fn(*args), atol=0.05, rtol=0.05)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    def test_tlx_gfx1250_tdm_int64_offsets_large_output(self) -> None:
+        # A 4 GiB [M, 2048] output: offsets from row 2**20 on exceed int32.
+        m, n, k = 2**20 + 64, 2048, 128
+        torch.manual_seed(0)
+        a, b = _gfx1250_tdm_args("mm", m, n, k, col_major_b=True)
+        with self._gfx1250_tdm_compile():
+            actual, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), a, b)
+        code = "\n".join(code)
+        self.assertIn("tlx_gfx1250_mm_tdm", code)
+        self.assertIn("USE_I64_OFFSETS : tl.constexpr = True", code)
+        for rows in (slice(0, 256), slice(m - 256, m)):
+            torch.testing.assert_close(actual[rows], a[rows] @ b, atol=0.05, rtol=0.05)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
     def test_tlx_gfx1250_tdm_not_offered(self) -> None:
 
         def code_for(a, b):
