@@ -71,6 +71,10 @@ def test_mm_mxfp6_gfx950_short_m_supports():
     (85, 192, 2048, (64, 1, 4, 1, 2)),
     # The routed boundary: 28 K tiles in one 64-column program, every scale in registers up front.
     (128, 256, 3584, (64, 1, 4, 1)),
+
+    # 28 K tiles without aliasing, as production's 15360x3584: scale chunks load at t=6, 14 and 22,
+    # and the final chunk is partial.
+    (85, 192, 3584, (64, 1, 4, 1)),
 ])
 @pytest.mark.parametrize("blocked", [False, True])
 def test_mm_mxfp6_gfx950_short_m_random(M, N, K, config, blocked):
@@ -144,3 +148,13 @@ def test_mm_mxfp6_gfx950_short_m_partial_stage_ignores_operand_padding():
     b[:, 3 * K // 4:] = 255
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
     _assert_matches(mm_mxfp6_short_m(a, sa, b, sb, out, config=(64, 2, 3, 1)), reference, tolerance)
+
+
+@pytest.mark.parametrize("scale_chunk", [1, 3, 5, 6, 12, -8, True])
+def test_mm_mxfp6_gfx950_short_m_rejects_bad_scale_chunk(scale_chunk):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    a = torch.zeros((128, 2048), dtype=torch.uint8)
+    scales = torch.zeros((128, 64), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="scale_chunk"):
+        mm_mxfp6_short_m(a, scales, a, scales, torch.empty((128, 128), dtype=torch.bfloat16), scale_chunk=scale_chunk)
