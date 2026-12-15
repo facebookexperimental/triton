@@ -7,6 +7,7 @@ Usage:
 """
 
 import os
+import re
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -1469,6 +1470,18 @@ class TestSm90WsGemmMultiOutputEpilogue(TestCase):
         super().setUp()
         torch._dynamo.reset()
 
+    def assert_ws_epilogue(self, code: str, ws: bool, fused: bool) -> None:
+        """On a WS shape, one WS GEMM kernel must TMA-store, and the epilogue must be fused into it or not."""
+        self.assertIn("tlx", code)
+        if not ws:
+            return
+        ws_kernels = re.findall(r"'kernel_name': '(\w+)'[^\n]*'TMA_EPILOGUE_STORE': 1", code)
+        self.assertEqual(len(ws_kernels), 1, code)
+        if fused:
+            self.assertNotIn("triton_poi_", code)
+        else:
+            self.assertIn("triton_poi_", code)
+
     @parametrize("m,k,n", [(16384, 128, 256), (4096, 4096, 1024)])
     def test_both_outputs_written(self, m, k, n):
         torch.manual_seed(0)
@@ -1479,6 +1492,56 @@ class TestSm90WsGemmMultiOutputEpilogue(TestCase):
             actual, (code, ) = run_and_get_code(torch.compile(_mm_gelu_bwd_two_outputs, fullgraph=True), *args)
         self.assertIn("tlx", code)
         for a, e in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
+
+    @parametrize("m,k,n,ws", [(1536, 1024, 7168, True), (1024, 512, 1024, False)])
+    def test_fused_bias_producer(self, m, k, n, ws):
+        """A row-gathered addmm bias fused into the TMA-store epilogue must be computed, not loaded."""
+
+        def fn(c, idx, a, b, d):
+            return torch.addmm(c[:, 64:][idx], a, b) + d
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        idx = torch.randperm(m, device=GPU_TYPE)
+        args = (torch.randn((m, n + 64), **bf16), idx, torch.randn((m, k), **bf16), torch.randn(
+            (k, n), **bf16) / k**0.5, torch.randn((m, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=True)
+        torch.testing.assert_close(actual, fn(*args), atol=2e-2, rtol=2e-2)
+
+    @parametrize("b,l,k,n,ws", [(1536, 112, 312, 64, True), (64, 128, 256, 128, False)])
+    def test_permuted_epilogue_layout(self, b, l, k, n, ws):
+        """An epilogue that stores the GEMM result transposed ([B*L, N] -> [B, N, L]) keeps its layout."""
+
+        def fn(a, w, d):
+            return (a @ w.t()).view(b, l, n).permute(0, 2, 1).contiguous() + d.view(b, l, n).permute(0, 2, 1)
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        args = (torch.randn((b * l, k), **bf16), torch.randn((n, k), **bf16) / k**0.5, torch.randn((b * l, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=False)
+        torch.testing.assert_close(actual, fn(*args), atol=2e-2, rtol=2e-2)
+
+    @parametrize("m,k,n,ws", [(1536, 512, 5376, True), (1024, 512, 1024, False)])
+    def test_independent_epilogue_keeps_gemm_output(self, m, k, n, ws):
+        """A node that shares the bias input but not the GEMM output must not drop the GEMM output."""
+
+        def fn(c, idx, a, b, d):
+            return torch.addmm(c[:, n:][idx], a, b), d + c[:, :n]
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        idx = torch.randperm(m, device=GPU_TYPE)
+        args = (torch.randn((m, 2 * n), **bf16), idx, torch.randn((m, k), **bf16), torch.randn(
+            (k, n), **bf16) / k**0.5, torch.randn((m, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=False)
+        for a, e in zip(actual, fn(*args), strict=True):
             torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
 
 
