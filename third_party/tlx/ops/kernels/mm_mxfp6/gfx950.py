@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
+from ... import _mfma_preshuffled_b_chunk
 from ..._catalog import InvalidInput
 
 
@@ -181,6 +182,33 @@ def _gemm_mxfp6_native_kernel(
         tl.store(c_ptrs + pid_k.to(tl.int64) * M * N, acc, mask=valid_m[:, None] & valid_n[None, :])
     else:
         tl.store(c_ptrs, acc.to(tl.bfloat16), mask=valid_m[:, None] & valid_n[None, :])
+
+
+@triton.jit
+def _natural_from_preshuffled(S, OUT, ROWS, GROUPS: tl.constexpr, LOGICAL: tl.constexpr, PHYSICAL: tl.constexpr,
+                              BLOCK: tl.constexpr):
+    """Copy ``mfma_preshuffled`` scales to natural ``[ROWS, GROUPS]`` bytes.
+
+    Logical rows sit in chunks of ``LOGICAL`` rows, each starting a run of
+    ``PHYSICAL`` physical rows. Every 64 physical rows by 4 K groups form one
+    256-byte block, the blocks of a 64-row band consecutive along K, with
+    byte (r, g) of a block at (g % 2) * 128 + (r % 32) * 4 + (g // 2) * 2 + r // 32.
+    """
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    row = offs // GROUPS
+    group = offs % GROUPS
+    phys = row // LOGICAL * PHYSICAL + row % LOGICAL
+    src = (((phys // 64) * (GROUPS // 4) + group // 4) * 256 + (group % 2) * 128 + (phys % 32) * 4 +
+           (group // 2 % 2) * 2 + phys // 32 % 2)
+    mask = row < ROWS
+    tl.store(OUT + offs, tl.load(S + src, mask=mask), mask=mask)
+
+
+def _natural_scales(scale, rows, k, chunk):
+    natural = torch.empty((rows, k // 32), dtype=torch.uint8, device=scale.device)
+    _natural_from_preshuffled[(triton.cdiv(natural.numel(), 1024), )](scale.view(torch.uint8), natural, rows, k // 32,
+                                                                      *chunk, 1024)
+    return natural.view(torch.float8_e8m0fnu)
 
 
 @triton.jit
@@ -1243,8 +1271,10 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     default) or "heuristic" (one shape-picked config); it applies only
     to shapes the interwave kernel does not cover. ``sf_layout`` is
     "natural" ([M, K // 32] and [N, K // 32] scales), "mn_major"
-    ([K // 32, M] and [K // 32, N]) or "cublas_blocked" (torchao's
-    swizzled 128x4 atoms, rows padded to a multiple of 128).
+    ([K // 32, M] and [K // 32, N]), "cublas_blocked" (torchao's
+    swizzled 128x4 atoms, rows padded to a multiple of 128) or
+    "mfma_preshuffled" (the packed XDL32 layout ``mm_mxfp`` takes, copied
+    to natural scales first).
 
     ``split_k`` partitions whole MFMA K tiles. FP32 partials are
     reduced before the single BF16 conversion. With ``split_k=1``, an
@@ -1253,9 +1283,9 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     """
     if a_format not in ("e2m3", "e3m2") or b_format not in ("e2m3", "e3m2"):
         raise InvalidInput("a_format and b_format must each be 'e2m3' or 'e3m2'")
-    if sf_layout not in ("natural", "mn_major", "cublas_blocked"):
-        raise InvalidInput("gfx950 mm_mxfp6 only supports sf_layout='natural', 'mn_major' or 'cublas_blocked'; "
-                           f"got {sf_layout!r}")
+    if sf_layout not in ("natural", "mn_major", "cublas_blocked", "mfma_preshuffled"):
+        raise InvalidInput("gfx950 mm_mxfp6 only supports sf_layout='natural', 'mn_major', 'cublas_blocked' or "
+                           f"'mfma_preshuffled'; got {sf_layout!r}")
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"unsupported space {space!r}; expected 'heuristic' or 'full'")
     M, K = a.shape
@@ -1263,12 +1293,20 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     block_k = 128 if K % 128 == 0 else 64
     if not isinstance(split_k, int) or split_k not in (1, 2, 4, 8, 16) or split_k > K // block_k:
         raise InvalidInput("split_k must be one of (1, 2, 4, 8, 16) and not exceed the number of K tiles")
-    if (space == "full" or sf_layout == "cublas_blocked") and K % 128:
-        raise InvalidInput("space='full' and cuBLAS-blocked scales require K to be a multiple of 128")
+    # The preshuffled gather also assumes four K groups per block: at K=64,
+    # GROUPS // 4 is 0 and its source offset collapses, so a heuristic call
+    # straight to this entry point would read wrong scales rather than fail.
+    if (space == "full" or sf_layout in ("cublas_blocked", "mfma_preshuffled")) and K % 128:
+        raise InvalidInput("space='full', cuBLAS-blocked and mfma_preshuffled scales require K to be a multiple "
+                           "of 128")
     mn_major, blocked = sf_layout == "mn_major", sf_layout == "cublas_blocked"
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     with torch.cuda.device(a.device):
+        if sf_layout == "mfma_preshuffled":
+            a_scale = _natural_scales(a_scale, M, K, (128, 128))
+            b_scale = _natural_scales(b_scale, N, K, _mfma_preshuffled_b_chunk(M, N, K))
+            mn_major = blocked = False
         block_n = _interwave_block_n(M, N, K, split_k)
         if block_n is not None:
             _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, mn_major=mn_major,
