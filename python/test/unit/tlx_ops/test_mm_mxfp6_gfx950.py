@@ -987,11 +987,43 @@ def test_mm_mxfp6_gfx950_mid_split_k_for():
     assert {shape: split_k_for(*shape, 256) for shape in expected} == expected
 
 
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,pieces,per_program", [
+    # Programs spanning two tiles; tiles split two and three ways.
+    (256, 768, 2048, 4, 3),
+    # Odd-length pieces (single-tile tails) over 16 programs.
+    (512, 768, 2944, 8, 3),
+    # Seven pieces per program over 16-piece tiles.
+    (512, 1792, 4096, 16, 7),
+    # More pieces per program than per tile: 1.5 tiles per program.
+    (512, 768, 2048, 2, 3),
+])
+def test_mm_mxfp6_gfx950_mid_stream_k(M, N, K, pieces, per_program):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_sk
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_sk(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", pieces=pieces, per_program=per_program)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    repeat = torch.full_like(out, float("nan"))
+    launch_sk(a, _to_blocked(sa), b, _to_blocked(sb), repeat, "e2m3", "e3m2", pieces=pieces, per_program=per_program)
+    assert torch.equal(repeat, out)
+    natural = torch.full_like(out, float("nan"))
+    launch_sk(a, sa, b, sb, natural, "e2m3", "e3m2", pieces=pieces, per_program=per_program, blocked=False)
+    assert torch.equal(natural, out)
+
+
 def test_mm_mxfp6_gfx950_mid_route():
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import mid_route
 
     assert mid_route(2048, 3072, 18048, "natural", 256) == ("split", 2)
     assert mid_route(1024, 3072, 15360, "cublas_blocked", 256) == ("split", 5)
     assert mid_route(1024, 3072, 12416, "cublas_blocked", 256) == ("split", 4)
+    assert mid_route(2048, 3584, 25600, "natural", 256) == ("stream_k", 16, 7)
+    assert mid_route(2048, 6144, 22656, "mfma_preshuffled", 256) == ("stream_k", 4, 3)
+    assert mid_route(1024, 24576, 6144, "cublas_blocked", 256) == ("stream_k", 2, 3)
     assert mid_route(2048, 22464, 1024, "natural", 256) is None
     assert mid_route(2048, 24576, 6144, "cublas_blocked", 256) is None
