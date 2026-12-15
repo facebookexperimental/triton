@@ -433,9 +433,15 @@ _SHORT_INTER = 512
 # between calls): gate/up 1.14-1.22x at 12-18 tokens, down 1.04-1.18x; 1.0-1.04x at 27-64 tokens.
 _RING_GATE_UP = dict(BLOCK_N=32, BLOCK_K=256, WN=1, A_LDS=0, WB=4)
 _RING_DOWN_NARROW = dict(BLOCK_N=32, BLOCK_K=256, WN=1, A_LDS=0, WB=4)
-_RING_DOWN_WIDE = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, WB=3)
+_RING_DOWN_WIDE = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, WB=2)
 _RING_DOWN = dict(BLOCK_N=64, BLOCK_K=256, WN=4, A_LDS=1, WB=4)
 _RING_SHORT_GATE_UP = dict(BLOCK_N=16, BLOCK_K=256, WN=1, A_LDS=0, WB=3)
+# 13-64 tokens with I >= 2048 (11-28 hit experts at EP8, ~46 at EP4): gate and up on separate one-wave programs with
+# 512-wide K tiles in a 2-deep ring (each lane's DMA row segment is 256 contiguous bytes), down on 128-wide four-wave
+# tiles with a 2-deep ring. Per stage over _RING_GATE_UP / _RING_DOWN (H = I = K = 4096): gate/up 0.98x at 16 tokens,
+# 0.88x at 27, 0.96x (3-deep ring) at 64; down 0.91x at 27 and 64 tokens, 0.88x at 40 (EP4), and the 2-deep ring
+# instead of 3 for the 128-wide down tile is 0.97x at 12-18 tokens.
+_RING_GU_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, GU=True, WB=2)
 
 
 # One token on few experts: (hit experts) x I / 16 one-wave programs of gate+up leave three of four SIMDs per CU idle
@@ -462,6 +468,8 @@ def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[di
         return _GU_SHORT, _RING_DOWN_NARROW
     if tokens <= 12:
         return _RING_GATE_UP, _RING_DOWN_NARROW
+    if inter >= 2048:
+        return (_RING_GU_WIDE_K, _RING_DOWN_WIDE) if tokens <= 64 else (_MID_GATE_UP, _MID_DOWN)
     if tokens <= 24:
         return _RING_GATE_UP, _RING_DOWN_WIDE
     if tokens <= 64:
