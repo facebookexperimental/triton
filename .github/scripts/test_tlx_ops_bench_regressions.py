@@ -187,8 +187,28 @@ def test_affected_case_rows_link_to_the_dashboard_filtered_to_that_case():
     links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
     assert len(links) == 1, row
     assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
-        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "in.N": "a",
-        "in.strides": "[[1,2048],[4096,1]]"
+        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "case": "a",
+        "in.N": "a", "in.strides": "[[1,2048],[4096,1]]"
+    }
+
+
+@pytest.mark.parametrize("shape", ["64x256x8", "512x256x8", "16x256x8"])
+def test_affected_case_link_preserves_identity_when_input_params_are_shared(shape):
+    nights = history() + [night("20261104", 30)]
+    for n in nights:
+        cases = n["ops"].pop("flash_attn_mxfp8")["cases"]
+        n["ops"]["moe_routing"] = {"cases": cases}
+        for c, size in zip(cases, ["64x256x8", "512x256x8", "16x256x8"]):
+            c.update(key=f"moe_routing/gfx950/float32/{size}", dtype="fp32", direction="fwd", params={"topk": "8"})
+    alert = regressions.detect(nights)[0]
+    spec = regressions.bisect_spec(alert)
+    body = regressions.issue_body(alert, "o/r", "run", {spec["good_sha"]: "good", spec["bad_sha"]: "bad"})
+    row = next(line for line in body.splitlines() if f"case={shape}]" in line)
+    links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
+    assert len(links) == 1
+    assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
+        "tab": "trending", "platform": "mi350", "op": "moe_routing", "dir": "fwd", "dtype": "fp32", "in.topk": "8",
+        "case": f"moe_routing/gfx950/float32/{shape}"
     }
 
 
