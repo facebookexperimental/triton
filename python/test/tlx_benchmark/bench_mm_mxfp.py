@@ -12,14 +12,16 @@ import sys
 
 import torch
 
-from triton._internal_testing import swizzle_scale_to_5d
 from triton.tlx.ops.kernels.mm_mxfp._shapes import FOCUS as SHAPE_SUITES
-from triton.tlx.ops.kernels.mm_mxfp._shapes import (LOGICAL_K, MODEL_LINEAR_PRESHUFFLE_REPEATS, MODEL_LINEAR_SHAPES,
-                                                    SYNTHETIC_SHAPES, flops, label)
+from triton.tlx.ops.kernels.mm_mxfp._shapes import (LOGICAL_K, MODEL_LINEAR_PRESHUFFLE_REPEATS, SYNTHETIC_SHAPES, flops,
+                                                    label)
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from _harness import Case, Prepared, driver  # noqa: E402
+# MODEL_LINEAR_SHAPE_SET is re-exported for test_harness.
+from _mm_mxfp_scales import MODEL_LINEAR_SHAPE_SET, blocked_scale  # noqa: E402,F401
+from _mm_mxfp_scales import mfma_preshuffled_scale, scale_layouts  # noqa: E402
 
 OP = "mm_mxfp"
 REF_NAME = "torch.mm on pre-dequantized BF16 inputs (diagnostic)"
@@ -27,17 +29,6 @@ REFERENCE_GATE = False
 DEFAULT_SPACE = "heuristic"
 COLD_COMPILE = "all"
 EXTRA_COLUMNS = ()
-
-SCALE_LAYOUTS = ("natural", "cublas_blocked")
-MODEL_LINEAR_SHAPE_SET = frozenset(MODEL_LINEAR_SHAPES)
-
-
-def _scale_layouts(shape: tuple[int, int, int]) -> tuple[str, ...]:
-    if shape in MODEL_LINEAR_PRESHUFFLE_REPEATS:
-        return ("mfma_preshuffled", )
-    if shape in MODEL_LINEAR_SHAPE_SET:
-        return ("cublas_blocked", )
-    return SCALE_LAYOUTS
 
 
 def shapes(synthetic: bool = False, suites=None) -> tuple[tuple[int, int, int], ...]:
@@ -52,26 +43,8 @@ def cases(synthetic: bool = False, suites=None) -> list[Case]:
             dtype="float8_e4m3fn",
             shape=(m, n, k, sf_layout),
             label=label(m, n, k, sf_layout),
-        ) for m, n, k in shapes(synthetic, suites) for sf_layout in _scale_layouts((m, n, k))
+        ) for m, n, k in shapes(synthetic, suites) for sf_layout in scale_layouts((m, n, k))
     ]
-
-
-def _blocked_scale(scale_bytes: torch.Tensor, rows: int, k: int) -> torch.Tensor:
-    padded = torch.nn.functional.pad(scale_bytes, (0, 0, 0, -rows % 128), value=127)
-    return swizzle_scale_to_5d(padded[None], (rows + 127) // 128, k // 128).view(torch.float8_e8m0fnu)
-
-
-def _mfma_preshuffled_scale(scale_bytes: torch.Tensor, repeat: int) -> torch.Tensor:
-    rows, groups = scale_bytes.shape
-    logical_row_chunk = repeat * 32
-    physical_row_chunk = ((repeat + 1) // 2) * 64
-    padded_rows = (rows + logical_row_chunk - 1) // logical_row_chunk * physical_row_chunk
-    padded = torch.full((padded_rows, groups), 127, dtype=torch.uint8, device=scale_bytes.device)
-    logical_rows = torch.arange(rows, device=scale_bytes.device)
-    physical_rows = logical_rows // logical_row_chunk * physical_row_chunk + logical_rows % logical_row_chunk
-    padded[physical_rows] = scale_bytes
-    return (padded.view(padded_rows // 64, 2, 32, groups // 4, 2, 2).permute(0, 3, 5, 2, 4,
-                                                                             1).contiguous().view(torch.float8_e8m0fnu))
 
 
 def _dequantize_bf16(data: torch.Tensor, scale_bytes: torch.Tensor) -> torch.Tensor:
@@ -96,11 +69,11 @@ def _inputs(m: int, n: int, k: int, sf_layout: str):
 
     if sf_layout == "mfma_preshuffled":
         a_repeat, b_repeat = MODEL_LINEAR_PRESHUFFLE_REPEATS[(m, n, k)]
-        a_scale = _mfma_preshuffled_scale(a_scale_bytes, a_repeat)
-        b_scale = _mfma_preshuffled_scale(b_scale_bytes, b_repeat)
+        a_scale = mfma_preshuffled_scale(a_scale_bytes, a_repeat)
+        b_scale = mfma_preshuffled_scale(b_scale_bytes, b_repeat)
     elif sf_layout == "cublas_blocked":
-        a_scale = _blocked_scale(a_scale_bytes, m, k)
-        b_scale = _blocked_scale(b_scale_bytes, n, k)
+        a_scale = blocked_scale(a_scale_bytes, m, k)
+        b_scale = blocked_scale(b_scale_bytes, n, k)
     else:
         a_scale = a_scale_bytes.view(torch.float8_e8m0fnu)
         b_scale = b_scale_bytes.view(torch.float8_e8m0fnu)
