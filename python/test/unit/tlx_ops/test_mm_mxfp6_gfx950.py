@@ -1209,3 +1209,285 @@ def test_mm_mxfp6_gfx950_stream_k_mn_major_spills(fresh_triton_cache):
     # The segment loop runs at the 256-VGPR limit. Spilled segment invariants are
     # reloaded behind the segment's in-flight tile copies and stall on all of them.
     assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn).group(1)) <= 2
+
+
+def _reference(a_codes, sa, b_codes, sb):
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.view(torch.uint8).double() - 127).repeat_interleave(
+        32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.view(torch.uint8).double() - 127).repeat_interleave(
+        32, dim=1)
+    reference = reference_a @ reference_b.T
+    return reference, 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+
+
+def _random_codes(M, N, K, seed=0):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    return a_codes, sa.view(torch.float8_e8m0fnu), b_codes, sb.view(torch.float8_e8m0fnu)
+
+
+def _mid_dispatch(monkeypatch, M, N, K, sf_layout):
+    """The launch ``mm_mxfp6`` makes for this problem on 256 CUs, recorded instead of run.
+
+    Routes give the same bits, so the tests check which kernel ran by replacing every launch (and the scale
+    repacks feeding them) with a recorder; the operands are uninitialized and never read.
+    """
+    from types import SimpleNamespace
+
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950, gfx950_core, gfx950_mid
+
+    calls = []
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=256))
+    spies = {
+        "launch_iw256":
+        lambda *args, **kwargs: calls.append(("shift", ) if args[2].shape[0] % 256 else
+                                             ("split", kwargs["split_k"], kwargs.get("presh"))),
+        "launch_sk":
+        lambda *args, **kwargs: calls.append(
+            ("stream_k", kwargs["pieces"], kwargs["per_program"], kwargs.get("presh"))),
+        "launch_core":
+        lambda *args, **kwargs: calls.append((*args[7], kwargs.get("preshuffled", False))),
+    }
+    for name, spy in spies.items():
+        if hasattr(gfx950_mid, name):
+            monkeypatch.setattr(gfx950_mid, name, spy)
+    for name in ("blocked_scales", "natural_scales"):
+        if hasattr(gfx950_mid, name):
+            monkeypatch.setattr(gfx950_mid, name, lambda sa, sb, *args, **kwargs: (sa, sb))
+    monkeypatch.setattr(gfx950, "_natural_scales", lambda scale, *args: scale)
+    monkeypatch.setattr(gfx950, "_launch_interwave", lambda *args, **kwargs: calls.append(("base", "interwave")))
+    monkeypatch.setattr(gfx950, "_launch_full", lambda *args, **kwargs: calls.append(("base", "native")))
+    monkeypatch.setattr(gfx950_core, "launch", lambda *args, **kwargs: calls.append(("base", "core")))
+    a = torch.empty((M, K), device="cuda", dtype=torch.uint8)
+    b = torch.empty((N, K), device="cuda", dtype=torch.uint8)
+    scale = torch.empty(1, device="cuda", dtype=torch.uint8)
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    gfx950.mm_mxfp6(a, scale, b, scale, out=out, sf_layout=sf_layout)
+    assert len(calls) == 1, calls
+    return calls[0]
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,split_k", [
+    # Fewer tiles than XCDs (uneven XCD shares), even and odd K tiles.
+    (512, 512, 1024, 1),
+    (512, 768, 1152, 1),
+    # Fused two-way split with an odd tile count per split.
+    (512, 768, 2304, 2),
+    # Reduced splits: uneven (one extra tile for the first split), odd count, and 16-way.
+    (512, 512, 2688, 5),
+    (256, 512, 3200, 3),
+    (256, 512, 4608, 16),
+    # Two tail tiles: an odd count per split plus an extra one.
+    (256, 512, 2944, 3),
+])
+@pytest.mark.parametrize("xcd", [False, True])
+def test_mm_mxfp6_gfx950_mid_split_k(M, N, K, split_k, xcd):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_iw256
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", split_k=split_k, xcd=xcd)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # Partials are added in split order whatever the arrival order, and a
+    # second launch on the stream reuses the counters the first one reset.
+    repeat = torch.full_like(out, float("nan"))
+    launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), repeat, "e2m3", "e3m2", split_k=split_k, xcd=xcd)
+    assert torch.equal(repeat, out)
+    natural = torch.full_like(out, float("nan"))
+    launch_iw256(a, sa, b, sb, natural, "e2m3", "e3m2", split_k=split_k, xcd=xcd, blocked=False)
+    assert torch.equal(natural, out)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(256, 384, 512), (512, 1024, 2048)])
+@pytest.mark.parametrize("b_repeat", [1, 2, 3, 4])
+def test_mm_mxfp6_gfx950_mid_blocked_scales(M, N, K, b_repeat):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import blocked_scales
+
+    _, sa, _, sb = _random_codes(M, N, K)
+    want_a, want_b = _to_blocked(sa).view(torch.uint8).reshape(-1), _to_blocked(sb).view(torch.uint8).reshape(-1)
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    for layout, (xa, xb) in (("natural", (sa, sb)), ("mn_major", (sa.T.contiguous(), sb.T.contiguous())),
+                             ("mfma_preshuffled", (_preshuffle(sa, 4), _preshuffle(sb, b_repeat)))):
+        got_a, got_b = blocked_scales(xa, xb, M, N, K, layout, chunk if layout == "mfma_preshuffled" else (128, 128))
+        assert torch.equal(got_a.view(torch.uint8), want_a), layout
+        assert torch.equal(got_b.view(torch.uint8), want_b), layout
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,b_repeat", [(1024, 512, 8192, 3), (1024, 768, 12416, 4)])
+def test_mm_mxfp6_gfx950_mid_route_layouts(M, N, K, b_repeat, monkeypatch):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid as mid
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import split_k_for
+
+    assert split_k_for(M, N, K, torch.cuda.get_device_properties(0).multi_processor_count) is not None
+    # Production routing is the exact measured set; admit this reduced shape in
+    # every layout so the dispatch and conversions still get numerics coverage.
+    layouts = ("natural", "mn_major", "cublas_blocked", "mfma_preshuffled")
+    monkeypatch.setattr(mid, "_MEASURED_SPLIT", mid._MEASURED_SPLIT | {(M, N, K, layout) for layout in layouts})
+    assert all(mid.mid_route(M, N, K, layout, 256)[0] == "split" for layout in layouts)
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    blocked = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), sf_layout="cublas_blocked")
+    error = (blocked.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    assert torch.equal(mm_mxfp6(a, sa, b, sb), blocked)
+    assert torch.equal(mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), sf_layout="mn_major"), blocked)
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid
+
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    out = torch.full_like(blocked, float("nan"))
+    assert gfx950_mid.mm_mxfp6_mid(a, _preshuffle(sa, 4), b, _preshuffle(sb, b_repeat), out, "mfma_preshuffled", "e2m3",
+                                   "e3m2", b_chunk=chunk)
+    assert torch.equal(out, blocked)
+
+
+def test_mm_mxfp6_gfx950_mid_split_k_for():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import split_k_for
+
+    expected = {
+        (2048, 3072, 18048):
+        2,
+        (2048, 3584, 25600):
+        2,
+        (1024, 6144, 22656):
+        2,
+        (1024, 1024, 159744):
+        16,
+        (1024, 6144, 159744):
+        8,
+        (2048, 6144, 159744):
+        4,
+        (2048, 6144, 22656):
+        1,
+        (1024, 3072, 15360):
+        5,
+        (2048, 1024, 24576):
+        8,
+        # Full unsplit grids, short K and ragged or unaligned shapes keep the base route.
+        (2048, 24576, 6144):
+        None,
+        (2048, 8192, 3072):
+        None,
+        (65536, 1024, 4096):
+        None,
+        (2048, 22464, 1024):
+        None,
+        (128, 3584, 25600):
+        None,
+        # No candidate at all (264 tiles), and only an under-filled unsplit
+        # grid (132 tiles): the base route, not a crash or 132 programs.
+        (2048, 8448, 16384):
+        None,
+        (2048, 8448, 8192):
+        None,
+        (1024, 8448, 159744):
+        None,
+    }
+    assert {shape: split_k_for(*shape, 256) for shape in expected} == expected
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
+    # The kernel mm_mxfp6 launches for each gfx950 suite case with M in [1024, 2048] on
+    # 256 CUs: (route..., B chunk of preshuffled scales read in place), or the base route.
+    expected = {
+        (2048, 23040, 1792, 'natural'): ('base', 'interwave'),
+        (2048, 23040, 1792, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 22464, 1024, 'natural'): ('base', 'native'),
+        (2048, 22464, 1024, 'cublas_blocked'): ('base', 'native'),
+        (2048, 15360, 3584, 'natural'): ('base', 'interwave'),
+        (2048, 15360, 3584, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 14976, 1024, 'natural'): ('base', 'interwave'),
+        (2048, 14976, 1024, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 3584, 25600, 'natural'): ('split', 2, None),
+        (2048, 3584, 25600, 'cublas_blocked'): ('split', 2, None),
+        (2048, 3072, 18048, 'natural'): ('split', 2, None),
+        (2048, 3072, 18048, 'cublas_blocked'): ('split', 2, None),
+        (1024, 6144, 159744, 'mfma_preshuffled'): ('split', 8, None),
+        (1024, 6144, 22656, 'mfma_preshuffled'): ('split', 2, None),
+        (1024, 32768, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 1024, 159744, 'cublas_blocked'): ('split', 16, None),
+        (1024, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
+        (1024, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
+        (1024, 6144, 67584, 'mfma_preshuffled'): ('split', 8, None),
+        (1024, 6144, 39936, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 3072, 15360, 'cublas_blocked'): ('split', 5, None),
+        (1024, 24576, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 1024, 24576, 'mfma_preshuffled'): ('split', 16, None),
+        (1024, 64512, 1024, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 36864, 1024, 'mfma_preshuffled'): ('base', 'interwave'),
+        (1024, 3072, 12416, 'cublas_blocked'): ('split', 5, None),
+        (1024, 8192, 3072, 'mfma_preshuffled'): ('base', 'interwave'),
+        (2048, 6144, 159744, 'mfma_preshuffled'): ('split', 4, None),
+        (2048, 6144, 22656, 'mfma_preshuffled'): ('split', 1, None),
+        (2048, 32768, 6144, 'mfma_preshuffled'): ('base', 'interwave'),
+        (2048, 1024, 159744, 'cublas_blocked'): ('split', 8, None),
+        (2048, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
+        (2048, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
+        (2048, 6144, 67584, 'mfma_preshuffled'): ('split', 4, None),
+        (2048, 6144, 39936, 'mfma_preshuffled'): ('split', 4, None),
+        (2048, 3072, 15360, 'mfma_preshuffled'): ('split', 2, None),
+        (2048, 24576, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 1024, 24576, 'mfma_preshuffled'): ('split', 8, None),
+        (2048, 64512, 1024, 'cublas_blocked'): ('base', 'core'),
+        (2048, 36864, 1024, 'mfma_preshuffled'): ('base', 'interwave'),
+        (2048, 3072, 12416, 'mfma_preshuffled'): ('split', 2, None),
+        (2048, 8192, 3072, 'cublas_blocked'): ('base', 'interwave'),
+    }
+    got = {}
+    for key in expected:
+        with monkeypatch.context() as patch:
+            got[key] = _mid_dispatch(patch, *key)
+    assert got == expected
+
+
+def test_mm_mxfp6_gfx950_mid_route():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _MEASURED_SPLIT, _modeled_us, mid_route, split_k_for
+
+    # The measured cases, each with the split the model picks for it (the fastest split timed).
+    expected = {
+        (2048, 3584, 25600, "natural"): 2,
+        (2048, 3584, 25600, "cublas_blocked"): 2,
+        (2048, 3072, 18048, "natural"): 2,
+        (2048, 3072, 18048, "cublas_blocked"): 2,
+        (1024, 6144, 159744, "mfma_preshuffled"): 8,
+        (1024, 6144, 22656, "mfma_preshuffled"): 2,
+        (1024, 1024, 159744, "cublas_blocked"): 16,
+        (1024, 6144, 67584, "mfma_preshuffled"): 8,
+        (1024, 3072, 15360, "cublas_blocked"): 5,
+        (1024, 1024, 24576, "natural"): 16,
+        (1024, 1024, 24576, "mfma_preshuffled"): 16,
+        (1024, 3072, 12416, "cublas_blocked"): 5,
+        (2048, 6144, 159744, "mfma_preshuffled"): 4,
+        (2048, 6144, 22656, "mfma_preshuffled"): 1,
+        (2048, 1024, 159744, "cublas_blocked"): 8,
+        (2048, 6144, 67584, "mfma_preshuffled"): 4,
+        (2048, 6144, 39936, "mfma_preshuffled"): 4,
+        (2048, 3072, 15360, "mfma_preshuffled"): 2,
+        (2048, 1024, 24576, "mfma_preshuffled"): 8,
+        (2048, 3072, 12416, "mfma_preshuffled"): 2,
+    }
+    assert _MEASURED_SPLIT == frozenset(expected)
+    assert {key: split_k_for(*key[:3], 256) for key in expected} == expected
+    # Exact measured cases only: an untimed layout of a measured shape, mn_major,
+    # the under-filled and no-candidate shapes, and another CU count all keep the
+    # base route (test_mm_mxfp6_gfx950_mid_dispatch checks what mm_mxfp6 launches).
+    for args in [(2048, 3072, 18048, "mfma_preshuffled", 256), (2048, 3072, 18048, "mn_major", 256),
+                 (1024, 6144, 39936, "natural", 256), (1024, 8448, 159744, "cublas_blocked", 256),
+                 (2048, 8448, 16384, "natural", 256), (2048, 3072, 18048, "natural", 128)]:
+        assert mid_route(*args) is None, args
+    # The fused fixup is paid per wave: two waves of a two-way split cost the
+    # fixup twice, not once.
+    one = _modeled_us(128, 64, 2, 1024 * 1024, 256)
+    two = _modeled_us(256, 64, 2, 1024 * 1024, 256)
+    assert two == 2 * one

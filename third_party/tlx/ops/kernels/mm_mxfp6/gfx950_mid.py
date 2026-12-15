@@ -1,0 +1,365 @@
+"""Mid-size MXFP6 GEMM routes for gfx950 (M in [1024, 2048]).
+
+Long-K shapes with fewer 256x256 tiles than CUs run the 256x256 interwave core
+(``gfx950._iw256_segment``) split along K, with split-major, XCD-aware program
+placement. Only measured shape/layout cases route here (never mn_major, which wasn't
+timed). Their natural and mfma_preshuffled scales are first repacked, in one launch, into the cuBLAS-blocked layout the core reads in place.
+"""
+
+import torch
+import triton
+import triton.language as tl
+import triton.language.extra.tlx as tlx
+
+from ... import _mfma_preshuffled_b_chunk
+from .gfx950 import (_SCALE_A, _SCALE_B, _SCALE_BLK_LDS, _COPY_SCALE_BLK, _finish_partials, _held_or_load,
+                     _iw256_segment, _iw_load, _iw_load_data, _publish_partial, _reset_lock, _scale_base, _scale_off,
+                     _scale_off_blk, _split_locks, _store_partial, _store_quadrant, _wait_partials)
+
+# LLVM options for the interwave launches here. With ds_read2_b64 combining (the
+# default) the 256-VGPR segment loop spills: 1 VGPR for the fused two-way split,
+# 4 for Stream-K and 32 for the 96-row preshuffled tail in the AMDGCN of
+# 2048x3072x18048; separate ds_read_b64 reads spill 0, 0 and 8.
+_LLVM_CL_OPTS = "amdgpu-combine-ds-read-b64=false"
+
+
+@triton.jit
+def _reduce_splits(partials_ptr, out_ptr, MN, SPLIT_K: tl.constexpr, BLOCK_SIZE: tl.constexpr):
+    """BF16 sum of ``SPLIT_K`` FP32 partials (slot stride ``MN``), added in slot order."""
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < MN
+    total = tl.load(partials_ptr + offsets, mask=mask, other=0, cache_modifier=".cg")
+    for s in tl.static_range(1, SPLIT_K):
+        total += tl.load(partials_ptr + s * MN + offsets, mask=mask, other=0, cache_modifier=".cg")
+    tl.store(out_ptr + offsets, total.to(tl.bfloat16), mask=mask, cache_modifier=".cs")
+
+
+@triton.jit
+def _mid_work(program, GM: tl.constexpr, GN: tl.constexpr, SPLIT_K: tl.constexpr, GROUP_M: tl.constexpr,
+              XCD: tl.constexpr):
+    """(split, pm, pn) of ``program``.
+
+    Work items are ordered split-major, then by GROUP_M-grouped tile order. With
+    ``XCD``, XCD x (programs p with p % 8 == x) takes the contiguous item range
+    [x * W / 8, (x + 1) * W / 8), so the programs sharing one L2 walk the same K
+    range over a compact block of tiles.
+    """
+    TILES: tl.constexpr = GM * GN
+    W: tl.constexpr = TILES * SPLIT_K
+    if XCD:
+        per_xcd: tl.constexpr = W // 8
+        tall: tl.constexpr = W % 8
+        xcd = program % 8
+        local = program // 8
+        if tall == 0:
+            w = xcd * per_xcd + local
+        else:
+            w = tl.where(xcd < tall, xcd * (per_xcd + 1) + local, tall * (per_xcd + 1) + (xcd - tall) * per_xcd + local)
+    else:
+        w = program
+    split_id = w // TILES
+    t = w % TILES
+    first_m = t // (GROUP_M * GN) * GROUP_M
+    group_m = tl.minimum(GM - first_m, GROUP_M)
+    pm = first_m + t % (GROUP_M * GN) % group_m
+    pn = t % (GROUP_M * GN) // group_m
+    return split_id, pm, pn
+
+
+@triton.jit
+def _gemm_mid_iw256(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                    K_TILES: tl.constexpr, SPLIT_K: tl.constexpr, FUSED: tl.constexpr, GROUP_M: tl.constexpr,
+                    XCD: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr):
+    """256x256 interwave tiles, split ``SPLIT_K`` ways along K into whole-K-tile ranges.
+
+    Split s owns ``K_TILES`` = KT // SPLIT_K tiles, plus one more for the first
+    KT % SPLIT_K splits; the constexpr count keeps the core's loop static. Partials
+    are combined in split order, by the last-arriving split (``FUSED``) or by
+    ``_reduce_splits``, so results do not depend on arrival order.
+    """
+    tile_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(
+        [[1024, 16]],
+        [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [1, 0], [32, 0], [64, 0], [2, 0], [4, 0], [8, 0],
+         [16, 0]],
+        [128, 128],
+    )
+    a_top_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    a_bot_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    b_left_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    b_right_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=tile_layout)
+    if BLOCKED:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
+    else:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+        sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
+
+    GM: tl.constexpr = M // 256
+    GN: tl.constexpr = N // 256
+    KT: tl.constexpr = K // 128
+    split_id, pm, pn = _mid_work(tl.program_id(0), GM, GN, SPLIT_K, GROUP_M, XCD)
+    tl.static_assert(K_TILES >= 2 and K_TILES == KT // SPLIT_K)
+    extra: tl.constexpr = KT % SPLIT_K
+    first_tile = split_id * K_TILES + tl.minimum(split_id, extra)
+    main_tiles: tl.constexpr = K_TILES - K_TILES % 2
+    acc_tl, acc_bl, acc_tr, acc_br = _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb_s, pm,
+                                                    pn, first_tile, main_tiles, M, N, K, A_FORMAT, B_FORMAT, False,
+                                                    BLOCKED)
+
+    # Odd tile count, plus one extra tile for each of the first ``extra`` splits.
+    # The loop is emitted even when it never runs: without it the core spills.
+    rows = tl.arange(0, 128)
+    slots = tl.arange(0, 128)
+    data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
+    if BLOCKED:
+        s_off, s_mask = _scale_off_blk(256, _COPY_SCALE_BLK, K)
+    else:
+        s_off, s_mask = _scale_off(K)
+    TB: tl.constexpr = 96
+    for t in tl.range(0, K_TILES % 2 + (split_id < extra).to(tl.int32), num_stages=1):
+        tl.debug_barrier()
+        tile = first_tile + main_tiles + t
+        a_t = A + pm.to(tl.int64) * 256 * K + tile * TB
+        b_t = B + pn.to(tl.int64) * 256 * K + tile * TB
+        _iw_load(b_left_s[0], b_t, data_off, sb_s[0], _scale_base(SB, pn, tile, N, 256, K, False, BLOCKED), s_off,
+                 s_mask)
+        _iw_load(a_top_s[0], a_t, data_off, sa_s[0], _scale_base(SA, pm, tile, M, 256, K, False, BLOCKED), s_off,
+                 s_mask)
+        _iw_load_data(a_bot_s[0], a_t + 128 * K, data_off)
+        _iw_load_data(b_right_s[0], b_t + 128 * K, data_off)
+        tlx.async_load_wait_group(0)
+        b_left = tlx.local_load(tlx.local_trans(b_left_s[0]), relaxed=True)
+        sb_l = _held_or_load(None, sb_s[0], 0, 0, _SCALE_B)
+        a_top = tlx.local_load(a_top_s[0], relaxed=True)
+        sa_t = _held_or_load(None, sa_s[0], 0, 0, _SCALE_A)
+        a_bot = tlx.local_load(a_bot_s[0], relaxed=True)
+        sa_b = _held_or_load(None, sa_s[0], 1, 0, _SCALE_A)
+        b_right = tlx.local_load(tlx.local_trans(b_right_s[0]), relaxed=True)
+        sb_r = _held_or_load(None, sb_s[0], 1, 0, _SCALE_B)
+        acc_tl = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_left, sb_l, B_FORMAT, acc_tl, fp6_packed=True)
+        acc_bl = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_left, sb_l, B_FORMAT, acc_bl, fp6_packed=True)
+        acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
+        acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
+
+    tile_off = pm.to(tl.int64) * 256 * N + pn * 256
+    cm = tlx.rematerialized_range(0, 128, 10, placement=K_TILES)
+    cn = tlx.rematerialized_range(0, 128, 11, placement=K_TILES)
+    tile_id = pm * GN + pn
+    if FUSED:
+        lock = LOCKS + 2 * tile_id
+        arrived = tl.atomic_add(lock, 1, sem="relaxed", scope="gpu")
+        if arrived < SPLIT_K - 1:
+            ws = WS + split_id.to(tl.int64) * M * N + tile_id.to(tl.int64) * 65536
+            _store_partial(acc_tl, ws)
+            _store_partial(acc_bl, ws + 16384)
+            _store_partial(acc_tr, ws + 32768)
+            _store_partial(acc_br, ws + 49152)
+            _publish_partial(lock)
+        else:
+            _wait_partials(lock, SPLIT_K - 1)
+            ws = WS + tile_id.to(tl.int64) * 65536
+            _finish_partials(acc_tl, ws, C + tile_off, cm, cn, M, N, SPLIT_K, split_id)
+            _finish_partials(acc_bl, ws + 16384, C + tile_off, cm + 128, cn, M, N, SPLIT_K, split_id)
+            _finish_partials(acc_tr, ws + 32768, C + tile_off, cm, cn + 128, M, N, SPLIT_K, split_id)
+            _finish_partials(acc_br, ws + 49152, C + tile_off, cm + 128, cn + 128, M, N, SPLIT_K, split_id)
+            _reset_lock(lock)
+    else:
+        out = C + tile_off
+        if SPLIT_K > 1:
+            out = WS + split_id.to(tl.int64) * M * N + tile_off
+        _store_quadrant(acc_tl, out, cm, cn, N, SPLIT_K > 1)
+        _store_quadrant(acc_bl, out, cm + 128, cn, N, SPLIT_K > 1)
+        _store_quadrant(acc_tr, out, cm, cn + 128, N, SPLIT_K > 1)
+        _store_quadrant(acc_br, out, cm + 128, cn + 128, N, SPLIT_K > 1)
+
+
+@triton.jit
+def _blocked_from_scales(SA, SB, OA, OB, A_BLOCKS: tl.constexpr, KT: tl.constexpr, TT: tl.constexpr,
+                         LAYOUT: tl.constexpr, A_ROWS: tl.constexpr, B_ROWS: tl.constexpr, A_LOGICAL: tl.constexpr,
+                         A_PHYSICAL: tl.constexpr, B_LOGICAL: tl.constexpr, B_PHYSICAL: tl.constexpr):
+    """cuBLAS-blocked scales of A and B (one launch) from natural, mn_major or ``mfma_preshuffled`` bytes.
+
+    Program (block, tile group) writes the 512-byte atoms of one 128-row block
+    for ``TT`` consecutive K tiles. Atom word (q, j) holds row 32 * j + q's
+    four group bytes. Natural rows read that word directly and mn_major rows
+    gather its bytes from four group rows. Preshuffled 32-row group g of the
+    block sits in 64-row band g' // 2, half h = g' % 2, of its physical group
+    g', and its bytes for groups (0, 1, 2, 3) are bytes (h, h, 2 + h, 2 + h) of
+    the band's words at 4 * q and 128 + 4 * q.
+    """
+    block = tl.program_id(0)
+    tg = tl.program_id(1)
+    is_a = block < A_BLOCKS
+    rb = tl.where(is_a, block, block - A_BLOCKS)
+    src = tl.where(is_a, SA, SB)
+    dst = tl.where(is_a, OA, OB).to(tl.pointer_type(tl.uint32))
+    # [tile, q, j]: each thread stores 16 contiguous bytes, the four j words of one q.
+    t = tg * TT + tl.arange(0, TT)[:, None, None]
+    q = tl.arange(0, 32)[None, :, None]
+    j = tl.arange(0, 4)[None, None, :]
+    valid = t < KT
+    out_off = (rb.to(tl.int64) * KT + t) * 128 + q * 4 + j
+    if LAYOUT == "mfma_preshuffled":
+        g = rb * 4 + j
+        logical_groups = tl.where(is_a, A_LOGICAL // 32, B_LOGICAL // 32)
+        physical_groups = tl.where(is_a, A_PHYSICAL // 32, B_PHYSICAL // 32)
+        pg = g // logical_groups * physical_groups + g % logical_groups
+        words = src.to(tl.pointer_type(tl.uint32)) + (pg // 2).to(tl.int64) * KT * 64 + t * 64 + q
+        lo = tl.load(words, mask=valid) >> (pg % 2 * 8).to(tl.uint32)
+        hi = tl.load(words + 32, mask=valid) >> (pg % 2 * 8).to(tl.uint32)
+        word = (lo & 0xFF) | ((hi & 0xFF) << 8) | (((lo >> 16) & 0xFF) << 16) | (((hi >> 16) & 0xFF) << 24)
+    elif LAYOUT == "mn_major":
+        row = rb * 128 + j * 32 + q
+        rows = tl.where(is_a, A_ROWS, B_ROWS)
+        word = tl.zeros((TT, 32, 4), tl.uint32)
+        for i in tl.static_range(4):
+            byte = tl.load(src + (t * 4 + i).to(tl.int64) * rows + row, mask=valid)
+            word |= byte.to(tl.uint32) << (8 * i)
+    else:
+        # Natural rows hold their K tiles' words contiguously: load [q, j, tile], then transpose.
+        tn = tg * TT + tl.arange(0, TT)[None, None, :]
+        row = rb * 128 + tl.arange(0, 4)[None, :, None] * 32 + tl.arange(0, 32)[:, None, None]
+        natural = tl.load(src.to(tl.pointer_type(tl.uint32)) + row.to(tl.int64) * KT + tn, mask=tn < KT)
+        word = tl.permute(natural, (2, 0, 1))
+    tl.store(dst + out_off, word, mask=valid)
+
+
+def blocked_scales(a_scale, b_scale, M, N, K, sf_layout, b_chunk=(128, 128), tt=16):
+    """cuBLAS-blocked copies of natural, mn_major or mfma_preshuffled scales; M and N are multiples of 128.
+
+    ``b_chunk`` is B's preshuffled (logical, physical) row chunk; A's is always (128, 128).
+    """
+    kt = K // 128
+    oa = torch.empty(M * K // 32, dtype=torch.uint8, device=a_scale.device)
+    ob = torch.empty(N * K // 32, dtype=torch.uint8, device=a_scale.device)
+    grid = (M // 128 + N // 128, triton.cdiv(kt, tt))
+    _blocked_from_scales[grid](a_scale.view(torch.uint8), b_scale.view(torch.uint8), oa, ob, M // 128, kt, tt,
+                               sf_layout, M, N, 128, 128, *b_chunk, num_warps=4)
+    return oa.view(torch.float8_e8m0fnu), ob.view(torch.float8_e8m0fnu)
+
+
+def launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, *, split_k, group_m=4, xcd=True, blocked=True,
+                 fused=None):
+    M, K = a.shape
+    N = b.shape[0]
+    tiles = M // 256 * (N // 256)
+    if fused is None:
+        fused = split_k == 2
+    locks = _split_locks(a.device, tiles) if fused else out
+    workspace = out
+    if split_k > 1:
+        workspace = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
+    _gemm_mid_iw256[(tiles * split_k, )](a, b, out, workspace, locks, a_scale.view(torch.uint8),
+                                         b_scale.view(torch.uint8), M, N, K, K // 128 // split_k, split_k, fused,
+                                         group_m, xcd, a_format, b_format, blocked, num_warps=8, num_stages=1,
+                                         matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
+                                         reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ),
+                                         llvm_cl_opts=_LLVM_CL_OPTS)
+    if split_k > 1 and not fused:
+        _reduce_splits[(triton.cdiv(M * N, 2048), )](workspace, out, M * N, split_k, 2048, num_warps=8)
+    return out
+
+
+# Modeled 256x256 interwave costs on MI350X (us): a K step of a 256x256 tile
+# with operands streamed from HBM (long K, cold L2), the per-tile prologue and
+# BF16 store, the fused two-split fixup (per wave), and the HBM rate of the
+# split workspace round trip (write + reduce read) for wider splits. The K step
+# is the slope of unsplit 2048x6144xK (one wave of 192 programs) between K=16384
+# and 32768 on this stack's compiler. The model only picks the split of a
+# measured case: it has no base-route or scale-repack term, so routing is the
+# exact set below, and every pick in it matches the fastest split measured.
+_STEP_US = 1.8
+_TILE_US = 6.0
+_FUSED_US = 5.0
+_WORKSPACE_TBPS = 6.0
+
+# The exact (M, N, K, scale layout) cases timed faster on this route than on the
+# base route (in an interleaved A/B of both); natural and mfma_preshuffled timings
+# include the repack. mn_major wasn't timed, so it never routes here.
+_MEASURED_SPLIT = frozenset({
+    (2048, 3584, 25600, "natural"),
+    (2048, 3584, 25600, "cublas_blocked"),
+    (2048, 3072, 18048, "natural"),
+    (2048, 3072, 18048, "cublas_blocked"),
+    (1024, 6144, 159744, "mfma_preshuffled"),
+    (1024, 6144, 22656, "mfma_preshuffled"),
+    (1024, 1024, 159744, "cublas_blocked"),
+    (1024, 6144, 67584, "mfma_preshuffled"),
+    (1024, 3072, 15360, "cublas_blocked"),
+    (1024, 1024, 24576, "natural"),
+    (1024, 1024, 24576, "mfma_preshuffled"),
+    (1024, 3072, 12416, "cublas_blocked"),
+    (2048, 6144, 159744, "mfma_preshuffled"),
+    (2048, 6144, 22656, "mfma_preshuffled"),
+    (2048, 1024, 159744, "cublas_blocked"),
+    (2048, 6144, 67584, "mfma_preshuffled"),
+    (2048, 6144, 39936, "mfma_preshuffled"),
+    (2048, 3072, 15360, "mfma_preshuffled"),
+    (2048, 1024, 24576, "mfma_preshuffled"),
+    (2048, 3072, 12416, "mfma_preshuffled"),
+})
+
+
+def _modeled_us(tiles, kt, split_k, mn, cu_count):
+    waves = -(-tiles * split_k // cu_count)
+    us = waves * (-(-kt // split_k) * _STEP_US + _TILE_US)
+    if split_k == 2:
+        us += waves * _FUSED_US
+    elif split_k > 2:
+        us += 2 * split_k * mn * 4 / (_WORKSPACE_TBPS * 1e6)
+    return us
+
+
+def split_k_for(M, N, K, cu_count):
+    """split_k of the mid-size 256x256 split route, or None to keep the base route.
+
+    The route takes 256-aligned M in [1024, 2048] and N with long K (at least 64
+    K tiles) and picks the split with the lowest modeled time among the splits
+    that fill at most one wave or fill whole waves exactly.
+    """
+    if not 1024 <= M <= 2048 or M % 256 or N % 256 or K % 128 or K // 128 < 64:
+        return None
+    tiles, kt = M // 256 * (N // 256), K // 128
+    candidates = [s for s in range(1, 17) if kt // s >= 2 and (tiles * s <= cu_count or tiles * s % cu_count == 0)]
+    if not candidates:
+        return None
+    split_k = min(candidates, key=lambda s: (_modeled_us(tiles, kt, s, M * N, cu_count), s))
+    # An unsplit full grid is the base route's kernel, and an unsplit grid well short of the CUs
+    # (below the 192 of 256 programs of the least-full measured case) leaves too much idle against
+    # the base route's Stream-K, which this model doesn't price.
+    if split_k == 1 and (tiles >= cu_count or tiles * 4 < cu_count * 3):
+        return None
+    return split_k
+
+
+def mid_route(M, N, K, sf_layout, cu_count):
+    """The mid-size route for this problem, or None to keep the base route.
+
+    Returns ("split", split_k).
+    """
+    if not 1024 <= M <= 2048 or M % 256 or N % 256 or K % 128:
+        return None
+    if cu_count != 256 or (M, N, K, sf_layout) not in _MEASURED_SPLIT:
+        return None
+    split_k = split_k_for(M, N, K, cu_count)
+    return None if split_k is None else ("split", split_k)
+
+
+def mm_mxfp6_mid(a, a_scale, b, b_scale, out, sf_layout, a_format, b_format, b_chunk=None):
+    """Run ``a @ b.T`` on the mid-size route into ``out``; False when the shape keeps the base route.
+
+    ``b_chunk`` overrides the (logical, physical) B row chunk of mfma_preshuffled scales.
+    """
+    M, K = a.shape
+    N = b.shape[0]
+    route = mid_route(M, N, K, sf_layout, torch.cuda.get_device_properties(a.device).multi_processor_count)
+    if route is None:
+        return False
+    if sf_layout != "cublas_blocked":
+        if sf_layout != "mfma_preshuffled":
+            b_chunk = (128, 128)
+        elif b_chunk is None:
+            b_chunk = _mfma_preshuffled_b_chunk(M, N, K)
+        a_scale, b_scale = blocked_scales(a_scale, b_scale, M, N, K, sf_layout, b_chunk)
+    launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, split_k=route[1])
+    return True
