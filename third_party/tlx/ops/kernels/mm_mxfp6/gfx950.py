@@ -1317,6 +1317,12 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
             gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked,
                                preshuffled=sf_layout == "mfma_preshuffled")
             return out
+        if split_k == 1:
+            # Imported here: the mid-size routes build on this module's kernels.
+            from . import gfx950_mid
+
+            if gfx950_mid.mm_mxfp6_mid(a, a_scale, b, b_scale, out, sf_layout, a_format, b_format):
+                return out
         if sf_layout == "mfma_preshuffled":
             a_scale = _natural_scales(a_scale, M, K, (128, 128))
             b_scale = _natural_scales(b_scale, N, K, _mfma_preshuffled_b_chunk(M, N, K))
