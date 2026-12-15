@@ -487,6 +487,35 @@ LogicalResult ClusterWaitOp::verify() {
   return success();
 }
 
+// -- TwoCTAPeerGatherOp --
+LogicalResult TwoCTAPeerGatherOp::verify() {
+  auto sourceType = dyn_cast<RankedTensorType>(getSrc().getType());
+  auto resultType = dyn_cast<RankedTensorType>(getResult().getType());
+  if (!sourceType || !resultType || sourceType.getRank() != 2 ||
+      resultType.getRank() != 2)
+    return emitOpError("requires rank-two source and result tensors");
+  if (getNumCTAs() != 2)
+    return emitOpError("currently supports exactly two CTAs");
+  if (getSplitDim() < 0 || getSplitDim() >= sourceType.getRank())
+    return emitOpError("split_dim must name a source dimension");
+  if (sourceType.getShape()[getSplitDim()] % getNumCTAs() != 0)
+    return emitOpError("split dimension must be evenly divisible by num_ctas");
+  if (sourceType.getElementType() != resultType.getElementType() ||
+      sourceType.getNumElements() != resultType.getNumElements())
+    return emitOpError(
+        "source and result must preserve element type and element count");
+  return success();
+}
+
+// -- TwoCTAPeerRelayOp --
+LogicalResult TwoCTAPeerRelayOp::verify() {
+  auto type = getSrc().getType();
+  if (!isa<SharedMemorySpaceAttr>(type.getMemorySpace()))
+    return emitOpError("requires a shared-memory source");
+  return success();
+}
+
+
 static LogicalResult verifyClusterIsMultiCTA(Operation *op) {
   int numCTAs = triton::gpu::lookupNumCTAs(op);
   if (numCTAs <= 1)
@@ -790,11 +819,6 @@ static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
     return op->emitOpError("result tensor element type must match block (")
            << blockType.getElementType() << "), but got " << memDescType;
 
-  ArrayRef<int64_t> allocShape = memDescType.getAllocShape();
-  if (allocShape.size() < 2 ||
-      memDescType.getShape() != allocShape.take_back(2))
-    return op->emitOpError("memdesc shape must match alloc shape");
-
   auto xOffsetsType = cast<RankedTensorType>(indicesType);
   if (xOffsetsType.getEncoding()) {
     auto xCoordsLayout = triton::gpu::toLinearLayout(xOffsetsType);
@@ -970,6 +994,82 @@ LogicalResult AsyncTMACopyLocalToGlobalOp::verify() {
   if (failed(verifyDescriptorLoadStoreOp(*this, getDesc().getType(), srcType)))
     return failure();
   return verifyAsyncTMAStoreOp(*this, getDesc(), srcType);
+}
+
+// -- AsyncStoreOp --
+FailureOr<std::string> AsyncStoreOp::getReducePtxType(DescriptorReduceKind kind,
+                                                      Type elementType,
+                                                      bool isSigned) {
+  bool isInt32 = elementType.isInteger(32);
+  bool isInt64 = elementType.isInteger(64);
+  bool isF16OrBF16 = elementType.isF16() || elementType.isBF16();
+  std::string width = isInt32 ? "32" : "64";
+  switch (kind) {
+  case DescriptorReduceKind::ADD:
+    // Integer ADD is the same on signed and unsigned bits; 64-bit only has u64.
+    if (isInt32)
+      return std::string(isSigned ? "s32" : "u32");
+    if (isInt64)
+      return std::string("u64");
+    if (elementType.isF32())
+      return std::string("f32");
+    if (elementType.isF64())
+      return std::string("f64");
+    if (isF16OrBF16)
+      return std::string(elementType.isF16() ? "noftz.f16" : "noftz.bf16");
+    break;
+  case DescriptorReduceKind::MIN:
+  case DescriptorReduceKind::MAX:
+    if (isInt32 || isInt64)
+      return (isSigned ? "s" : "u") + width;
+    if (isF16OrBF16)
+      return std::string(elementType.isF16() ? "f16" : "bf16");
+    break;
+  case DescriptorReduceKind::AND:
+  case DescriptorReduceKind::OR:
+  case DescriptorReduceKind::XOR:
+    if (isInt32 || isInt64)
+      return "b" + width;
+    break;
+  case DescriptorReduceKind::INC:
+  case DescriptorReduceKind::DEC:
+    if (isInt32 && !isSigned)
+      return std::string("u32");
+    break;
+  case DescriptorReduceKind::NONE:
+    break;
+  }
+  return failure();
+}
+
+LogicalResult AsyncStoreOp::verify() {
+  if (getStoreReduce() == DescriptorReduceKind::NONE)
+    return success();
+  Type srcElemTy = getSrc().getType().getElementType();
+  Type dstElemTy = cast<PointerType>(getDst().getType()).getPointeeType();
+  if (srcElemTy != dstElemTy)
+    return emitOpError("reduction source and destination element types must "
+                       "match, got ")
+           << srcElemTy << " and " << dstElemTy;
+  if (failed(getReducePtxType(getStoreReduce(), srcElemTy,
+                              getStoreReduceSigned())))
+    return emitOpError("unsupported reduce kind ")
+           << stringifyDescriptorReduceKind(getStoreReduce())
+           << " for element type " << srcElemTy
+           << (getStoreReduceSigned() ? " (signed)" : "");
+  return success();
+}
+
+void AsyncStoreOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  effects.emplace_back(MemoryEffects::Read::get(), &getSrcMutable(),
+                       SharedMemory::get());
+  if (getStoreReduce() != DescriptorReduceKind::NONE)
+    effects.emplace_back(MemoryEffects::Read::get(), &getDstMutable(),
+                         GlobalMemory::get());
+  effects.emplace_back(MemoryEffects::Write::get(), &getDstMutable(),
+                       GlobalMemory::get());
 }
 
 // -- AsyncTMAReduceOp --
@@ -1804,8 +1904,13 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
   // getTmemLoadLayoutSplitLongM layouts. Fall back to checking if the current
   // layout matches any of the compatible layouts enumerated by
   // getTmemCompatibleLayouts.
-  SmallVector<DistributedEncodingTrait> layouts =
-      getTmemCompatibleLayouts(op, type, memdesc);
+  SmallVector<DistributedEncodingTrait> layouts;
+  // Compatible layouts only exist for a power-of-two warp count >= 4;
+  // with anything else there is nothing to enumerate, so go straight to
+  // the error below instead of crashing.
+  if (int numWarps = lookupNumWarps(op);
+      numWarps >= 4 && llvm::isPowerOf2_32(numWarps))
+    layouts = getTmemCompatibleLayouts(op, type, memdesc);
   auto encoding =
       dyn_cast<triton::gpu::LayoutEncodingTrait>(type.getEncoding());
   if (encoding) {
@@ -2132,6 +2237,21 @@ LogicalResult TMEMSubSliceOp::verify() {
   srcShape = dropPipeliningDim(srcShape, srcTy.getEncoding());
   dstShape = dropPipeliningDim(dstShape, dstTy.getEncoding());
   dim = sliceDim - (srcTy.getRank() - srcShape.size());
+  // A row slice within one block holds the rows in the TMEM lanes of a group
+  // of whole warps (slices of whole blocks select columns instead).
+  auto tmemEncoding = dyn_cast<TensorMemoryEncodingAttr>(srcEncoding);
+  if (dim == 0 && tmemEncoding && dstShape[0] < tmemEncoding.getBlockM()) {
+    int64_t blockM = tmemEncoding.getBlockM();
+    int64_t minRows = blockM == 128 ? 32 : 16;
+    int64_t rows = dstShape[0];
+    bool twoCTAs = tmemEncoding.getTwoCTAs() ||
+                   tmemEncoding.getCtaMode() != TensorMemoryCTAMode::DEFAULT;
+    if (srcShape[0] > blockM || twoCTAs || !llvm::isPowerOf2_64(rows) ||
+        rows < minRows || offset % rows != 0)
+      return emitOpError("A row slice must cover a power of two of at least ")
+             << minRows << " rows of a single-CTA " << blockM
+             << "-row block, at a multiple of its size";
+  }
   auto srcLL = toLinearLayout(srcTy);
   if (offset & (dstShape[dim] - 1)) {
     // An unaligned slice can carry through the logical bits between its
