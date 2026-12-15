@@ -981,7 +981,7 @@ def page_data(runs):
                 for c in op["cases"]:
                     if c["key"] not in index:
                         index[c["key"]] = len(entry["cases"])
-                        entry["cases"].append([c["params"], c["direction"], c["dtype"]])
+                        entry["cases"].append([c["params"], c["direction"], c["dtype"], c["key"]])
         episode_cases = {op: [None] * len(index) for op, index in catalog.items()}
         for night in nights:
             for op, data in night["ops"].items():

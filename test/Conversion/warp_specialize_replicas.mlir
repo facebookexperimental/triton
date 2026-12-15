@@ -22,7 +22,15 @@ tt.func public @replicas(%out: !tt.ptr<i32>) {
     ttg.warp_yield
   }
   // The barrier of replica r is 2 + r, r = (tid - 128) / 128.
-  // CHECK: llvm.switch
+  // Direct dispatch (#12664): a single partition needs no switch; all 12
+  // worker warps branch straight to the region.
+  // CHECK: llvm.cond_br {{.*}} weights([4, 12]), [[DEFAULT:\^bb[0-9]+]], [[WORKERS:\^bb[0-9]+]]
+  // CHECK: [[WORKERS]]:
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.br [[DISPATCH:\^bb[0-9]+]]
+  // CHECK: [[DISPATCH]]:
+  // CHECK-NOT: llvm.switch
+  // CHECK: llvm.br [[REGION:\^bb[0-9]+]]
   // CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
   // CHECK-DAG: [[REL:%.*]] = llvm.sub [[TID]], [[START:%[0-9]+]]
   // CHECK-DAG: [[DIV:%.*]] = llvm.udiv [[REL]], [[WIDTH:%[0-9]+]]
@@ -54,10 +62,9 @@ tt.func public @replicas(%out: !tt.ptr<i32>) {
     // CHECK-NEXT: [[TREL:%.*]] = llvm.sub [[TTID]]
     // CHECK-NEXT: llvm.and [[TREL]], {{.*}} : i32
     // CHECK: nvvm.barrier id = [[BAR]] number_of_threads = %{{[^[:space:]]+( aligned = false)?$}}
-    // All 12 worker warps run the region (state 0), then exit (state 1).
-    // CHECK-COUNT-12: llvm.mlir.constant(0 : i8)
-    // CHECK-NOT: llvm.mlir.constant(0 : i8)
-    // CHECK: llvm.mlir.constant(1 : i8)
+    // All 12 worker warps run the region once, then exit.
+    // CHECK: llvm.br
+    // CHECK: llvm.return
     %rep = ttg.replica_id
     %buf = ttg.local_alloc : () -> !ttg.memdesc<128xi32, #shared, #smem, mutable>
     %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked>
@@ -95,7 +102,18 @@ tt.func public @partition_after_replicas() {
   default {
     ttg.warp_yield
   }
-  // CHECK: llvm.switch
+  // Direct dispatch (#12664): workers route to their partition by warp id.
+  // CHECK: llvm.cond_br {{.*}} weights([4, 8]), [[DEFAULT:\^bb[0-9]+]], [[WORKERS:\^bb[0-9]+]]
+  // CHECK: [[WORKERS]]:
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.br [[DISPATCH:\^bb[0-9]+]]
+  // CHECK: [[DISPATCH]]:
+  // Warps [4, 8) run partition0's replicas, [8, 12) partition1.
+  // CHECK: llvm.switch [[WID:%.*]] : i32, [[P0:\^bb[0-9]+]] [
+  // CHECK-NEXT: 8: [[P1:\^bb[0-9]+]],
+  // CHECK-NEXT: 9: [[P1]],
+  // CHECK-NEXT: 10: [[P1]],
+  // CHECK-NEXT: 11: [[P1]]
   // CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
   // CHECK: llvm.udiv {{.*}}
   // CHECK: [[REP:%.*]] = nvvm.shfl.sync idx
@@ -109,11 +127,9 @@ tt.func public @partition_after_replicas() {
   }
   // CHECK: [[C4:%.*]] = llvm.mlir.constant(4 : i32)
   // CHECK: nvvm.barrier id = [[C4]] number_of_threads = %{{[^[:space:]]+( aligned = false)?$}}
-  // Warps [4, 8) run partition0's replicas (state 0), [8, 12) partition1.
-  // CHECK-COUNT-4: llvm.mlir.constant(0 : i8)
-  // CHECK-COUNT-4: llvm.mlir.constant(1 : i8)
-  // CHECK-NOT: llvm.mlir.constant(1 : i8)
-  // CHECK: llvm.mlir.constant(2 : i8)
+  // Both partitions run once, then exit.
+  // CHECK: llvm.br
+  // CHECK: llvm.return
   partition1() num_warps(4) {
     ttg.barrier local
     ttg.warp_return
@@ -135,7 +151,15 @@ tt.func public @non_consecutive_barrier_ids() {
   default {
     ttg.warp_yield
   }
-  // CHECK: llvm.switch
+  // Direct dispatch (#12664): a single partition needs no switch; all 12
+  // worker warps branch straight to the region.
+  // CHECK: llvm.cond_br {{.*}} weights([4, 12]), [[DEFAULT:\^bb[0-9]+]], [[WORKERS:\^bb[0-9]+]]
+  // CHECK: [[WORKERS]]:
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.br [[DISPATCH:\^bb[0-9]+]]
+  // CHECK: [[DISPATCH]]:
+  // CHECK-NOT: llvm.switch
+  // CHECK: llvm.br [[REGION:\^bb[0-9]+]]
   // CHECK: [[REP:%.*]] = nvvm.shfl.sync idx
   // CHECK-NEXT: [[C2:%.*]] = llvm.mlir.constant(2 : i32)
   // CHECK-DAG: [[R1:%.*]] = llvm.mlir.constant(1 : i32)
@@ -147,6 +171,9 @@ tt.func public @non_consecutive_barrier_ids() {
   // CHECK-DAG: [[C5:%.*]] = llvm.mlir.constant(5 : i32)
   // CHECK: [[BAR:%.*]] = llvm.select [[IS2]], [[C5]], [[SEL1]]
   // CHECK: nvvm.barrier id = [[BAR]] number_of_threads = %{{[^[:space:]]+( aligned = false)?$}}
+  // The region runs once, then exits.
+  // CHECK: llvm.br
+  // CHECK: llvm.return
   partition0() num_warps(4) {
     ttg.barrier local
     ttg.warp_return
@@ -191,7 +218,15 @@ tt.func public @call_in_replicas(%out: !tt.ptr<i32>) {
   default {
     ttg.warp_yield
   }
-  // CHECK: llvm.switch
+  // Direct dispatch (#12664): a single partition needs no switch; all 8
+  // worker warps branch straight to the region.
+  // CHECK: llvm.cond_br {{.*}} weights([4, 8]), [[DEFAULT:\^bb[0-9]+]], [[WORKERS:\^bb[0-9]+]]
+  // CHECK: [[WORKERS]]:
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.br [[DISPATCH:\^bb[0-9]+]]
+  // CHECK: [[DISPATCH]]:
+  // CHECK-NOT: llvm.switch
+  // CHECK: llvm.br [[REGION:\^bb[0-9]+]]
   // CHECK: [[REP:%.*]] = nvvm.shfl.sync idx
   // CHECK-NEXT: [[C2:%.*]] = llvm.mlir.constant(2 : i32)
   // CHECK-NEXT: [[BAR:%.*]] = llvm.add [[C2]], [[REP]]
@@ -200,6 +235,9 @@ tt.func public @call_in_replicas(%out: !tt.ptr<i32>) {
   // CHECK: [[SREP:%.*]] = llvm.udiv
   // CHECK-NEXT: llvm.mul [[SREP]], [[C512]]
   // CHECK: llvm.call @helper_ws({{.*}}, [[BAR]])
+  // The region runs once, then exits.
+  // CHECK: llvm.br
+  // CHECK: llvm.return
   partition0(%arg0: !tt.ptr<i32>) num_warps(4) {
     tt.call @helper(%arg0) : (!tt.ptr<i32>) -> ()
     ttg.warp_return

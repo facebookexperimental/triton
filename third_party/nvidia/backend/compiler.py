@@ -1615,12 +1615,16 @@ class CUDABackend(BaseBackend):
             # The regular compile must stay plain, or the launch-time A/B would compare ACF to ACF.
             ptx_extra_options += list(apply_controls or [])
 
+            # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
+            reg_alloc = ['--regAllocOptLevel=2']
+
             ptxas_cmd = [
                 ptxas,
                 *debug_info,
                 *fmad,
                 "-v",
                 *disable_opt,
+                *reg_alloc,
                 *ptx_extra_options,
                 f"--gpu-name={arch}",
                 fsrc.name,
