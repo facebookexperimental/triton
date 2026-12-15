@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from triton._internal_testing import is_hip_cdna4
+from triton._internal_testing import is_hip_cdna4, swizzle_scale_to_5d
 
 
 def test_mm_mxfp6_gfx950_catalog_entry():
@@ -28,14 +28,14 @@ def test_mm_mxfp6_gfx950_catalog_resolves_implementation():
     assert spec.arch == "gfx950"
 
 
-def test_mm_mxfp6_gfx950_rejects_blocked_scales_and_bad_space():
+def test_mm_mxfp6_gfx950_rejects_unknown_scales_and_bad_space():
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
 
     a = torch.zeros((128, 128), dtype=torch.uint8)
     b = torch.zeros((128, 128), dtype=torch.uint8)
     scale = torch.zeros((128, 4), dtype=torch.float8_e8m0fnu)
     with pytest.raises(ValueError, match="only supports sf_layout='natural'"):
-        mm_mxfp6(a, scale, b, scale, sf_layout="cublas_blocked")
+        mm_mxfp6(a, scale, b, scale, sf_layout="bogus")
     with pytest.raises(ValueError, match="unsupported space"):
         mm_mxfp6(a, scale, b, scale, space="bogus")
 
@@ -506,6 +506,90 @@ def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k, space):
     assert torch.equal(result, natural)
 
 
+def _to_blocked(scale):
+    rows, groups = scale.shape
+    padded = torch.nn.functional.pad(scale.view(torch.uint8), (0, 0, 0, -rows % 128), value=127)
+    return swizzle_scale_to_5d(padded[None], padded.shape[0] // 128, groups // 4).view(torch.float8_e8m0fnu)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,split_k", [
+    # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
+    (4096, 4096, 384, 1),
+    (4096, 2048, 1280, 2),
+    (4096, 2048, 1664, 4),
+    # Unfused split-K.
+    (4096, 2048, 2048, 8),
+    # Stream-K.
+    (2048, 4096, 8192, 1),
+    # 256x128 kernel: the main loop alone, an odd tail tile plus an extra one,
+    # an extra tile under fused split-K, and unfused split-K.
+    (2048, 512, 6144, 1),
+    (256, 128, 896, 2),
+    (512, 384, 3200, 4),
+    (1024, 640, 4224, 8),
+    # Native kernel, including ragged rows whose last scale atom is padded.
+    (128, 256, 640, 4),
+    (85, 384, 1792, 1),
+    (2048, 1088, 256, 1),
+])
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_blocked_matches_natural(M, N, K, split_k, space):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _interwave_block_n, mm_mxfp6
+
+    if space == "full" and _interwave_block_n(M, N, K, split_k) is not None:
+        pytest.skip("space only selects the native kernel's config")
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space=space, split_k=split_k)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), out=out, sf_layout="cublas_blocked", space=space,
+                      split_k=split_k)
+    assert result is out
+    assert torch.equal(result, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,grid", [(512, 768, 2048, 5), (512, 512, 1024, 8)])
+def test_mm_mxfp6_gfx950_stream_k_blocked_matches_natural(M, N, K, grid):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _launch_stream_k
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, sa, b, sb, natural, "e2m3", "e3m2", grid)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", grid, blocked=True)
+    assert torch.equal(out, natural)
+
+
+def test_mm_mxfp6_blocked_scale_sizes():
+    from triton.tlx.ops import _check_mm_mxfp6_scales
+
+    M, N, K = 85, 384, 256
+    _check_mm_mxfp6_scales(torch.empty(128 * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                           sf_layout="cublas_blocked")
+    with pytest.raises(ValueError, match="cublas_blocked scales must contain exactly"):
+        _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                               sf_layout="cublas_blocked")
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_ragged_blocked_public_api(space):
+    from triton.tlx.ops import mm_mxfp6
+
+    # The kernel tests above call the gfx950 entry point directly, and the
+    # size-check test above only pads A. Ragged in both dims through the
+    # public API is where _check_mm_mxfp6_scales' padded B atom (1088 rows
+    # padded to 1152) and the kernel's padded atom have to agree.
+    M, N, K = 85, 1088, 512
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space=space)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), out=out, sf_layout="cublas_blocked", space=space)
+    assert result is out
+    assert torch.equal(result, natural)
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,grid", [(512, 768, 2048, 5), (512, 512, 1024, 8)])
 def test_mm_mxfp6_gfx950_stream_k_mn_major_matches_natural(M, N, K, grid):
@@ -519,7 +603,7 @@ def test_mm_mxfp6_gfx950_stream_k_mn_major_matches_natural(M, N, K, grid):
     assert torch.equal(out, natural)
 
 
-def _compile_interwave(M, N, K, mn_major, block_n=256):
+def _compile_interwave(M, N, K, mn_major, block_n=256, blocked=False):
     from triton import knobs
     from triton.runtime.jit import MockTensor
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _gemm_mxfp6_interwave, _gemm_mxfp6_interwave_n128
@@ -527,11 +611,13 @@ def _compile_interwave(M, N, K, mn_major, block_n=256):
     kernel = _gemm_mxfp6_interwave if block_n == 256 else _gemm_mxfp6_interwave_n128
     a, b = MockTensor(torch.uint8, (M, K)), MockTensor(torch.uint8, (N, K))
     c = MockTensor(torch.bfloat16, (M, N))
+    # Blocked scales hold the same bytes as natural at these aligned shapes;
+    # the kernel reads them through the pointer either way.
     sa = MockTensor(torch.uint8, (K // 32, M) if mn_major else (M, K // 32))
     sb = MockTensor(torch.uint8, (K // 32, N) if mn_major else (N, K // 32))
     with knobs.runtime.scope():
         knobs.runtime.override_arch = "gfx950"
-        return kernel.warmup(a, b, c, c, c, sa, sb, M, N, K, K // 128, 1, False, 4, "e2m3", "e3m2", mn_major,
+        return kernel.warmup(a, b, c, c, c, sa, sb, M, N, K, K // 128, 1, False, 4, "e2m3", "e3m2", mn_major, blocked,
                              grid=(M // 256 * (N // block_n), ), num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
                              disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
                              llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
@@ -586,6 +672,40 @@ def test_mm_mxfp6_gfx950_n128_mn_major_scale_codegen(fresh_triton_cache):
                  amdgcn) == count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", natural)
     assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
     assert ".vgpr_spill_count: 0" in amdgcn
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,block_n", [(8192, 8192, 8192, 256), (2048, 512, 6144, 128)])
+def test_mm_mxfp6_gfx950_blocked_scale_codegen(fresh_triton_cache, M, N, K, block_n):
+    import re
+
+    def count(pattern, amdgcn):
+        return len(re.findall(pattern, amdgcn, re.MULTILINE))
+
+    natural = _compile_interwave(M, N, K, False, block_n=block_n).asm["amdgcn"]
+    blocked = _compile_interwave(M, N, K, False, block_n=block_n, blocked=True).asm["amdgcn"]
+
+    # The pair buffer's shared layout is the atom order itself, so each lane's
+    # four scale bytes stay one dword of a direct-to-LDS copy: blocked issues
+    # exactly the global-to-LDS loads natural does, at the same widths, and no
+    # byte load appears. _iw_load passes no contiguity hint for the scale
+    # copy, so this is the check that notices if layout inference stops
+    # seeing the contiguity -- the counts below would move long before a
+    # nightly bench did. Widths are compared as a multiset rather than pinned
+    # to numbers, since the operand copies dominate them and belong to other
+    # tests.
+    def lds_load_widths(amdgcn):
+        return sorted(re.findall(r"^\s*(buffer_load_\w+)[^\n]*\blds\s*$", amdgcn, re.MULTILINE))
+
+    assert lds_load_widths(blocked) == lds_load_widths(natural)
+    assert not any("ubyte" in width or "sbyte" in width for width in lds_load_widths(blocked))
+    # The natural (128, 4) slice reads address the blocked image unchanged,
+    # so the read side can't cost more than natural's byte-at-a-time reads,
+    # and nothing takes a trip through registers on the way into LDS.
+    assert count(r"^\s*ds_read", blocked) <= count(r"^\s*ds_read", natural)
+    assert count(r"^\s*ds_write", blocked) == count(r"^\s*ds_write", natural)
+    assert count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b",
+                 blocked) == count(r"^\s*v_mfma_scale_f32_16x16x128_f8f6f4\b", natural)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
