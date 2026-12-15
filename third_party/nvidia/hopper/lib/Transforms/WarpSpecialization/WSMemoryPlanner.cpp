@@ -1646,7 +1646,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
               << "the correctness floor requires " << requiredCopies;
           return;
         }
-        LDBG("Phase 4.5:   bufferId="
+        LDBG("Phase 3.7:   bufferId="
              << bufferId
              << " kept at one copy for 2CTA ordinary output staging");
         continue;
@@ -2812,7 +2812,8 @@ static unsigned allocateSmemBuffers(
   // TMA store/reduce staging is on the output critical path. Reserve its
   // legal copy depth before discretionary P0/P1 operand buffering consumes
   // the remaining budget (notably FA-bwd dQ versus the small m/Di buffers).
-  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers, smemBudget);
+  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
+                              smemBudget);
 
   LDBG("Phase 3.7 epilogue copies complete: totalSmem="
        << computeTotalSmem(wsBuffers));
