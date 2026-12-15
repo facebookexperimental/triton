@@ -54,12 +54,9 @@ static ArrayRef<int64_t> tileDims(gpu::MemDescType type,
                                                       : 0);
 }
 
-// Whether `tile` is exact in `encoding`: rank-2 tiles take the
-// encoding's dense rule, the rest (the rank-1 stage buffers) are
-// exact iff their allocation is the tile's pow2 cover. A padded
-// encoding is never exact here: allocation pads it, while
-// toLinearLayout reads only its dense component (the split of
-// that admission is T302004434).
+// Rank-1 buffers are exact when the cover's leading offsets hold them or
+// they are allocated at the cover. Padded tiles never are: allocation pads
+// them, while toLinearLayout reads only the dense component.
 static bool tileIsExact(Attribute encoding, ArrayRef<int64_t> tile,
                         ArrayRef<int64_t> allocShape) {
   if (isa<gpu::PaddedSharedEncodingAttr>(encoding))
