@@ -198,14 +198,23 @@ jobs:
             --platform "${{ inputs.platform }}" --version "${VERSION}" --sha "${{ inputs.sha }}" --out "${SUMMARY}" \
             --ci "${{ inputs.ci_status }}" --ci-run "${{ inputs.ci_run }}" \
             --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
-          python3 .github/scripts/tlx_ops_bench_dashboard.py archive "${SUMMARY}" \
-            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
           # The three platforms publish concurrently; whichever loses the create race finds it made.
           gh release view tlx-ops-bench >/dev/null 2>&1 \
             || gh release create tlx-ops-bench --prerelease --latest=false --title "tlx.ops nightly perf" \
                  --notes "Per-night tlx.ops perf summaries behind the /bench/ dashboard." \
             || gh release view tlx-ops-bench >/dev/null
           gh release upload tlx-ops-bench "${SUMMARY}" --clobber
+      - name: Archive immutable summary
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          DATE=$(sed -nE 's/.*\.dev([0-9]{8}).*/\1/p' <<< "${VERSION}")
+          SUMMARY="${DATE}.${{ inputs.platform }}.json"
+          python3 .github/scripts/tlx_ops_bench_dashboard.py archive "${SUMMARY}" \
+            --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
       - name: Download the codegen corpus
         if: inputs.platform != 'h100'
         continue-on-error: true

@@ -478,34 +478,33 @@ def test_historical_episode_inputs_remain_addressable_after_an_op_disappears(mon
 
 
 def test_archive_preserves_same_day_attempts_and_rejects_mismatched_overwrite(tmp_path, monkeypatch):
-    store = {}
-    asset_id = 1
+    shards = {}
+    q4_tag = f"{dash.ARCHIVE_TAG}-2026-q4"
 
     def fake_sh(*cmd):
-        nonlocal asset_id
-        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.ARCHIVE_TAG}"):
-            if not store.get("_created"):
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
                 raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
             return json.dumps({
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{dash.hashlib.sha256(b).hexdigest()}"}
-                           for i, (n, b) in enumerate(sorted(store["assets"].items()), 1)]
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 1)]
             })
-        if cmd[:3] == ("gh", "release", "create") and cmd[3] == dash.ARCHIVE_TAG:
-            store["_created"] = True
-            store.setdefault("assets", {})
+        if cmd[:3] == ("gh", "release", "create") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            shards.setdefault(cmd[3], {})
             return ""
-        if cmd[:3] == ("gh", "release", "upload") and cmd[3] == dash.ARCHIVE_TAG:
-            path = cmd[4]
+        if cmd[:3] == ("gh", "release", "upload") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag, path = cmd[3], cmd[4]
             name = os.path.basename(path)
-            if "--clobber" not in cmd and name in store["assets"]:
+            if "--clobber" not in cmd and name in shards[tag]:
                 raise AssertionError(f"clobbered immutable asset {name}")
-            store["assets"][name] = open(path, "rb").read()
-            asset_id += 1
+            shards[tag][name] = open(path, "rb").read()
             return ""
-        if cmd[:3] == ("gh", "release", "download") and cmd[3] == dash.ARCHIVE_TAG:
+        if cmd[:3] == ("gh", "release", "download") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag = cmd[3]
             name = cmd[cmd.index("--pattern") + 1]
             target = cmd[cmd.index("--dir") + 1]
-            open(os.path.join(target, name), "wb").write(store["assets"][name])
+            open(os.path.join(target, name), "wb").write(shards[tag][name])
             return ""
         raise AssertionError(cmd)
 
@@ -521,22 +520,21 @@ def test_archive_preserves_same_day_attempts_and_rejects_mismatched_overwrite(tm
     with pytest.raises(SystemExit):
         dash.archive(SimpleNamespace(summary=str(first), run_id="100", run_attempt="2", no_canonical=False))
 
-    names = sorted(store["assets"])
+    names = sorted(shards[q4_tag])
     assert "20261214.b200.run100.attempt1.json" in names
     assert "20261214.b200.run100.attempt2.json" in names
-    canonical = json.loads(store["assets"]["canonical.b200.json"])
+    canonical = json.loads(shards[q4_tag]["canonical.b200.2026-q4.json"])
     assert canonical["20261214"]["asset"] == "20261214.b200.run100.attempt2.json"
 
 
 def test_prune_refuses_unverified_or_corrupt_archive_and_prunes_verified_stale_nights(monkeypatch):
     hot_bytes = {
+        "20260930.h100.json": b'{"date":"20260930","v":0}',
         "20261001.h100.json": b'{"date":"20261001","v":1}',
         "20261002.h100.json": b'{"date":"20261002","v":2}',
-        "20261003.h100.json": b'{"date":"20261003","v":3}',
     }
     sha = lambda b: dash.hashlib.sha256(b).hexdigest()
-    archive_assets = {}
-    canonical = {}
+    shards = {}
     deleted = []
 
     def fake_sh(*cmd):
@@ -545,16 +543,14 @@ def test_prune_refuses_unverified_or_corrupt_archive_and_prunes_verified_stale_n
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
                            for i, (n, b) in enumerate(sorted(hot_bytes.items()), 10)]
             })
-        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.ARCHIVE_TAG}"):
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
             return json.dumps({
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
-                           for i, (n, b) in enumerate(sorted(archive_assets.items()), 100)]
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 100)]
             })
-        if cmd[:3] == ("gh", "release", "download") and cmd[3] == dash.ARCHIVE_TAG:
-            name = cmd[cmd.index("--pattern") + 1]
-            target = cmd[cmd.index("--dir") + 1]
-            open(os.path.join(target, name), "wb").write(json.dumps(canonical).encode())
-            return ""
         if cmd[:4] == ("gh", "api", "-X", "DELETE"):
             deleted.append(int(cmd[4].rsplit("/", 1)[-1]))
             return ""
@@ -565,15 +561,14 @@ def test_prune_refuses_unverified_or_corrupt_archive_and_prunes_verified_stale_n
         dash.prune(SimpleNamespace(keep=2))
     assert deleted == []
 
-    archived_name = "20261001.h100.run1.attempt1.json"
-    archive_assets[archived_name] = b"corrupt"
-    archive_assets["canonical.h100.json"] = b"{}"
-    canonical["20261001"] = {"asset": archived_name, "sha256": sha(hot_bytes["20261001.h100.json"])}
+    q3_tag = f"{dash.ARCHIVE_TAG}-2026-q3"
+    archived_name = "20260930.h100.run1.attempt1.json"
+    shards[q3_tag] = {archived_name: b"corrupt"}
     with pytest.raises(SystemExit):
         dash.prune(SimpleNamespace(keep=2))
     assert deleted == []
 
-    archive_assets[archived_name] = hot_bytes["20261001.h100.json"]
+    shards[q3_tag][archived_name] = hot_bytes["20260930.h100.json"]
     dash.prune(SimpleNamespace(keep=2))
     assert deleted == [10]
 
@@ -594,7 +589,7 @@ def test_read_archive_replays_over_60_nights_while_hot_read_stays_bounded(tmp_pa
             (hot / f"{date}.h100.json").write_text(json.dumps(night))
     alt = {**bench_night("20261001", "a" * 40, timed("x", 95)), "platform": "h100", "schema": 2}
     (arch / dash.archive_asset_name("20261001", "h100", 1, 2)).write_text(json.dumps(alt))
-    (arch / dash.canonical_name("h100")).write_text(json.dumps(canonical))
+    (arch / dash.canonical_name("h100", "2026-q4")).write_text(json.dumps(canonical))
 
     assert len(dash.read_summaries(str(hot))["h100"]) == 60
     replayed = dash.read_archive(str(arch))["h100"]
@@ -605,14 +600,16 @@ def test_read_archive_replays_over_60_nights_while_hot_read_stays_bounded(tmp_pa
 
 def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unblocks_prune(tmp_path, monkeypatch):
     hot_assets = {
+        "20260930.h100.json":
+        json.dumps({**bench_night("20260930", "a" * 40, timed("x", 90)), "platform": "h100", "schema": 2}).encode(),
         "20261001.h100.json":
-        json.dumps({**bench_night("20261001", "a" * 40, timed("x", 90)), "platform": "h100", "schema": 2}).encode(),
-        "20261002.h100.json":
-        json.dumps({**bench_night("20261002", "b" * 40, timed("x", 95)), "platform": "h100", "schema": 2}).encode(),
+        json.dumps({**bench_night("20261001", "b" * 40, timed("x", 95)), "platform": "h100", "schema": 2}).encode(),
     }
     sha = lambda b: dash.hashlib.sha256(b).hexdigest()
-    archive_assets = {}
-    archive_exists = {"value": False}
+    q3_tag = f"{dash.ARCHIVE_TAG}-2026-q3"
+    q4_tag = f"{dash.ARCHIVE_TAG}-2026-q4"
+    # Pre-seed 20261001 as an already-archived run/attempt with no canonical entry yet (e.g. archive --no-canonical).
+    shards = {q4_tag: {"20261001.h100.run200.attempt1.json": hot_assets["20261001.h100.json"]}}
     deleted = []
 
     def fake_sh(*cmd):
@@ -621,29 +618,30 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
                            for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
             })
-        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.ARCHIVE_TAG}"):
-            if not archive_exists["value"]:
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
                 raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
             return json.dumps({
                 "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
-                           for i, (n, b) in enumerate(sorted(archive_assets.items()), 100)]
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 100)]
             })
-        if cmd[:3] == ("gh", "release", "create") and cmd[3] == dash.ARCHIVE_TAG:
-            archive_exists["value"] = True
+        if cmd[:3] == ("gh", "release", "create") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            shards.setdefault(cmd[3], {})
             return ""
         if cmd[:3] == ("gh", "release", "download"):
             tag = cmd[3]
             name = cmd[cmd.index("--pattern") + 1]
             target = cmd[cmd.index("--dir") + 1]
-            src = hot_assets if tag == dash.TAG else archive_assets
+            src = hot_assets if tag == dash.TAG else shards[tag]
             open(os.path.join(target, name), "wb").write(src[name])
             return ""
-        if cmd[:3] == ("gh", "release", "upload") and cmd[3] == dash.ARCHIVE_TAG:
-            path = cmd[4]
+        if cmd[:3] == ("gh", "release", "upload") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag, path = cmd[3], cmd[4]
             name = os.path.basename(path)
-            if "--clobber" not in cmd and name in archive_assets:
+            if "--clobber" not in cmd and name in shards[tag]:
                 raise AssertionError(f"clobbered {name}")
-            archive_assets[name] = open(path, "rb").read()
+            shards[tag][name] = open(path, "rb").read()
             return ""
         if cmd[:4] == ("gh", "api", "-X", "DELETE"):
             deleted.append(int(cmd[4].rsplit("/", 1)[-1]))
@@ -652,20 +650,28 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
 
     monkeypatch.setattr(dash, "sh", fake_sh)
     dash.backfill(SimpleNamespace(dry_run=True))
-    assert archive_assets == {} and archive_exists["value"] is False
+    assert q3_tag not in shards and list(shards[q4_tag]) == ["20261001.h100.run200.attempt1.json"]
 
     dash.backfill(SimpleNamespace(dry_run=False))
-    expected_name = dash.legacy_archive_asset_name("20261001", "h100", sha(hot_assets["20261001.h100.json"]))
-    assert expected_name in archive_assets
-    canonical = json.loads(archive_assets["canonical.h100.json"])
-    assert canonical["20261001"]["legacy"] is True and "run_id" not in canonical["20261001"]
+    expected_q3 = dash.legacy_archive_asset_name("20260930", "h100", sha(hot_assets["20260930.h100.json"]))
+    assert expected_q3 in shards[q3_tag]
+    canonical_q3 = json.loads(shards[q3_tag]["canonical.h100.2026-q3.json"])
+    assert canonical_q3["20260930"]["legacy"] is True and "run_id" not in canonical_q3["20260930"]
 
-    # Backfilled legacy assets are readable via read_archive and satisfy fail-closed prune even when canonical
-    # later advances to a newer attempt (e.g. attempt 2 archived, hot upload cancelled before replacing attempt 1).
-    for n, b in archive_assets.items():
-        (tmp_path / n).write_bytes(b)
+    # Already-archived 20261001 must NOT get a duplicate legacy asset and must preserve run_id/run_attempt provenance.
+    assert not any(".legacy." in n for n in shards[q4_tag])
+    canonical_q4 = json.loads(shards[q4_tag]["canonical.h100.2026-q4.json"])
+    assert canonical_q4["20261001"]["asset"] == "20261001.h100.run200.attempt1.json"
+    assert canonical_q4["20261001"]["run_id"] == "200" and canonical_q4["20261001"]["run_attempt"] == "1"
+
+    # Downloading both quarterly shards into one directory replays cleanly with zero duplicates and satisfies prune
+    # even if canonical later advances to a newer attempt.
+    for assets in shards.values():
+        for n, b in assets.items():
+            (tmp_path / n).write_bytes(b)
     assert len(dash.read_archive(str(tmp_path))["h100"]) == 2
-    canonical["20261001"] = {"asset": "20261001.h100.run99.attempt2.json", "sha256": "0" * 64}
-    archive_assets["canonical.h100.json"] = json.dumps(canonical).encode()
+    assert len(dash.read_archive(str(tmp_path), all_attempts=True)["h100"]) == 2
+    canonical_q3["20260930"] = {"asset": "20260930.h100.run99.attempt2.json", "sha256": "0" * 64}
+    shards[q3_tag]["canonical.h100.2026-q3.json"] = json.dumps(canonical_q3).encode()
     dash.prune(SimpleNamespace(keep=1))
     assert deleted == [10]
