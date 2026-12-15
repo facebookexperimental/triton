@@ -1,4 +1,6 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-test-ws-task-partition=num-warp-groups=3 | FileCheck %s
+// XFAIL: *
+// XFAIL reason: main-only IR syntax: cache_policy attribute on TTNG ops
 
 // CHECK-LABEL: @matmul_persistent_tma_ws_cooperative_kernel
 // CHECK: %[[#GA:]] = tt.descriptor_load {{.*}} {async_task_id = array<i32: 0>}
