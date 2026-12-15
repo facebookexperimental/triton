@@ -1261,12 +1261,11 @@ def _launch_full(a, a_scale, b, b_scale, out, split_k=1, a_format="e2m3", b_form
     return out
 
 
-def _routes_to_core(M, N, K, split_k, blocked, device):
+def _routes_to_core(M, N, K, split_k, sf_layout, device):
     """Whether the persistent 256x256 kernel (``gfx950_core``) takes the shape: one it supports with at least
     four tiles per CU, where it beats the interwave kernel."""
     from . import gfx950_core  # gfx950_core imports this module.
 
-    sf_layout = "cublas_blocked" if blocked else "natural"
     if not gfx950_core.supports(M, N, K, sf_layout, split_k):
         return False
     return M // 256 * (N // 256) >= 4 * torch.cuda.get_device_properties(device).multi_processor_count
@@ -1312,15 +1311,16 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     with torch.cuda.device(a.device):
+        if _routes_to_core(M, N, K, split_k, sf_layout, a.device):
+            from . import gfx950_core  # gfx950_core imports this module.
+
+            gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked,
+                               preshuffled=sf_layout == "mfma_preshuffled")
+            return out
         if sf_layout == "mfma_preshuffled":
             a_scale = _natural_scales(a_scale, M, K, (128, 128))
             b_scale = _natural_scales(b_scale, N, K, _mfma_preshuffled_b_chunk(M, N, K))
             mn_major = blocked = False
-        if not mn_major and _routes_to_core(M, N, K, split_k, blocked, a.device):
-            from . import gfx950_core  # gfx950_core imports this module.
-
-            gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked)
-            return out
         block_n = _interwave_block_n(M, N, K, split_k)
         if block_n is not None:
             _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n,

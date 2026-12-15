@@ -36,11 +36,68 @@ _SCALE_BLK_LDS = _g._SCALE_BLK_LDS
 _COPY_SCALE4 = tlx.layout(shape=((2, ) * 9, (4, 2)), stride=((4, 8, 16, 32, 64, 128, 256, 512, 1024), (1, 2048)))
 
 
+# mfma_preshuffled scales are copied in K-tile pairs too. A 64-row band of K tile t is one 256-byte block, byte
+# (r, g) at (g % 2) * 128 + (r % 32) * 4 + (g // 2) * 2 + r // 32, the blocks of a band consecutive along K. With
+# 128-row chunks (always A) a pair of 256 rows is four contiguous 512-byte runs whose LDS image is linear in
+# (row, group); each lane copies one 4-byte word: rows r, r + 32 of a band for groups g, g + 2.
+_PRESH_LDS = tlx.shared_linear_layout_encoding(
+    offset_bases=[[32, 0], [0, 2], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 1], [0, 4], [64, 0], [128, 0]],
+    block_bases=[],
+    alignment=16,
+)
+_COPY_PRESH = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2)),
+    stride=((8, 16, 32, 64, 128, 1, 4, 512, 1024), (256, 2)),
+)
+# B chunks of 96 logical rows start a new 128-row run, so a tile's 256 rows are no linear image of the global
+# bytes. A row sits at byte 0 of its 4-byte words in the lower half of its band and at byte 1 in the upper
+# half; copying upper-half words from one byte further (LDS-DMA takes unaligned sources) puts every row's groups
+# g and g + 2 at bytes 0 and 2. The image is then linear in (row, group): rows 0-255 of a (512, 8) buffer, rows
+# 256-511 taking bytes 1 and 3, never read.
+_PRESH_SHIFT_LDS = tlx.shared_linear_layout_encoding(
+    offset_bases=[[256, 0], [0, 2], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 1], [0, 4], [32, 0], [64, 0],
+                  [128, 0]],
+    block_bases=[],
+    alignment=16,
+)
+_COPY_PRESH_SHIFT = tlx.layout(
+    shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2)),
+    stride=((8, 16, 32, 64, 128, 1, 4, 256, 512), (2048, 2, 1024)),
+)
+
+
 @triton.jit
-def _scale_off(K: tl.constexpr, BLOCKED: tl.constexpr):
+def _presh_phys(rows, L: tl.constexpr, P: tl.constexpr):
+    """Physical preshuffled row of logical rows in chunks of ``L`` logical rows per ``P`` physical ones."""
+    return rows // L * P + rows % L
+
+
+@triton.jit
+def _presh_b_off(pn, nvalid, K: tl.constexpr, B_L: tl.constexpr, B_P: tl.constexpr):
+    """First band of B tile ``pn``, the copy offsets of its preshuffled scales from it (96-row chunks), and the
+    mask of K tiles below ``nvalid``."""
+    b0 = _presh_phys(pn * 256, B_L, B_P) // 64
+    r = tl.arange(0, 512)[:, None]
+    c = tl.arange(0, 8)[None, :]
+    p = _presh_phys(pn * 256 + r % 256, B_L, B_P)
+    off = ((p // 64 - b0) * (K // 128 * 256) + (c // 4) * 256 + (c % 2) * 128 + (p % 32) * 4 + (c // 2 % 2) * 2 +
+           p // 32 % 2 + r // 256)
+    mask = tlx.require_layout(c // 4 + 0 * r < nvalid, _COPY_PRESH_SHIFT)
+    zeros = tlx.require_layout((c + r) * 0, _COPY_PRESH_SHIFT).to(tl.uint8)
+    return b0, tlx.require_layout(off, _COPY_PRESH_SHIFT), mask, zeros
+
+
+@triton.jit
+def _scale_off(K: tl.constexpr, BLOCKED: tl.constexpr, PRESH: tl.constexpr):
     """Copy offsets of one scale group, and the group's K tile of each element."""
     rows = tl.arange(0, 256)[:, None]
-    if BLOCKED:
+    if PRESH:
+        c = tl.arange(0, 8)[None, :]
+        off = ((rows // 64) * (K // 128 * 256) + (c // 4) * 256 + (c % 2) * 128 + (rows % 32) * 4 + (c // 2 % 2) * 2 +
+               rows // 32 % 2)
+        off = tlx.require_layout(off, _COPY_PRESH)
+        tile = tlx.require_layout(c // 4 + 0 * rows, _COPY_PRESH)
+    elif BLOCKED:
         off, _ = _g._scale_off_blk(256, _COPY_SCALE_BLK, K)
         tile = tlx.require_layout(tl.arange(0, 8)[None, :] // 4 + 0 * rows, _COPY_SCALE_BLK)
     else:
@@ -216,14 +273,26 @@ def _src(base, cur, nxt, k0, k0n, tau, nkp, last, KT: tl.constexpr, tau_mod4: tl
 
 
 @triton.jit
-def _scale_copy(sa_buf, sb_buf, SA, SB, pm, pn, start, nvalid, K: tl.constexpr, BLOCKED: tl.constexpr, s_off,
-                s_tile):
+def _scale_copy(sa_buf, sb_buf, SA, SB, pm, pn, start, nvalid, K: tl.constexpr, BLOCKED: tl.constexpr,
+                PRESH: tl.constexpr, B_L: tl.constexpr, B_P: tl.constexpr, s_off, s_tile):
     """Copy the scale group of K tiles ``start, start + 1, ...``; tiles at or past ``nvalid`` get zero scales,
     so the K tiles that pad an item to whole groups add nothing (2^-127 * 2^-127 scaled products underflow to 0)."""
     mask = s_tile < nvalid
     zeros = (s_tile * 0).to(tl.uint8)
-    tlx.buffer_load_to_local(sa_buf, _scale_src(SA, pm, start, K, BLOCKED), s_off, mask=mask, other=zeros)
-    tlx.buffer_load_to_local(sb_buf, _scale_src(SB, pn, start, K, BLOCKED), s_off, mask=mask, other=zeros)
+    if PRESH:
+        KT: tl.constexpr = K // 128
+        tlx.buffer_load_to_local(sa_buf, SA + pm.to(tl.int64) * KT * 1024 + start * 256, s_off, mask=mask,
+                                 other=zeros, contiguity=4)
+        if B_L == B_P:
+            tlx.buffer_load_to_local(sb_buf, SB + pn.to(tl.int64) * KT * 1024 + start * 256, s_off, mask=mask,
+                                     other=zeros, contiguity=4)
+        else:
+            b0, b_off, b_mask, b_zeros = _presh_b_off(pn, nvalid, K, B_L, B_P)
+            tlx.buffer_load_to_local(sb_buf, SB + b0.to(tl.int64) * KT * 256 + start * 256, b_off, mask=b_mask,
+                                     other=b_zeros, contiguity=4)
+    else:
+        tlx.buffer_load_to_local(sa_buf, _scale_src(SA, pm, start, K, BLOCKED), s_off, mask=mask, other=zeros)
+        tlx.buffer_load_to_local(sb_buf, _scale_src(SB, pn, start, K, BLOCKED), s_off, mask=mask, other=zeros)
 
 
 @triton.jit
@@ -257,25 +326,34 @@ def store_tile(acc_tl, acc_bl, acc_tr, acc_br, C, WS, LOCKS, pm, pn, k0, nk, cta
 def _gemm_mxfp6_core(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                      GRID: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr,
                      COUNT: tl.constexpr, ITEM: tl.constexpr, EPILOGUE: tl.constexpr, P0: tl.constexpr,
-                     P1: tl.constexpr, P2: tl.constexpr):
+                     P1: tl.constexpr, P2: tl.constexpr, PRESH: tl.constexpr = False, B_L: tl.constexpr = 128,
+                     B_P: tl.constexpr = 128):
     """Program ``cta`` runs work items 0 .. COUNT(cta, ...) - 1; ITEM(cta, n, ...) gives item ``n``'s tile and
     K-tile range (pm, pn, k0, nk), any nk >= 1, and EPILOGUE(...) consumes its four accumulators (see
-    ``tile_count``, ``tile_item`` and ``store_tile``). WS and LOCKS are passed through to the hooks."""
+    ``tile_count``, ``tile_item`` and ``store_tile``). WS and LOCKS are passed through to the hooks. Scales are
+    natural, cuBLAS-blocked (BLOCKED) or mfma_preshuffled (PRESH, B in chunks of B_L logical rows per B_P)."""
     KT: tl.constexpr = K // 128
     at_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
     ab_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
     bl_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
     br_s = tlx.local_alloc((128, 128), tl.uint8, 2, layout=_TILE_LDS)
-    # Scale groups: K-tile pairs for cuBLAS-blocked scales (one contiguous 1 KiB run per half), quads for natural
-    # scales (a natural row's scales for one K tile are 4 bytes, so a pair copy requests a full line per 8 bytes).
-    SQ: tl.constexpr = 2 if BLOCKED else 4
-    if BLOCKED:
+    # Scale groups: K-tile pairs for cuBLAS-blocked and mfma_preshuffled scales (contiguous runs), quads for
+    # natural scales (a natural row's scales for one K tile are 4 bytes, so a pair copy requests a full line per 8
+    # bytes).
+    SQ: tl.constexpr = 2 if (BLOCKED or PRESH) else 4
+    if PRESH:
+        sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_PRESH_LDS)
+        if B_L == B_P:
+            sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_PRESH_LDS)
+        else:
+            sb_s = tlx.local_alloc((512, 8), tl.uint8, 2, layout=_PRESH_SHIFT_LDS)
+    elif BLOCKED:
         sa_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
         sb_s = tlx.local_alloc((256, 8), tl.uint8, 2, layout=_SCALE_BLK_LDS)
     else:
         sa_s = tlx.local_alloc((256, 16), tl.uint8, 2)
         sb_s = tlx.local_alloc((256, 16), tl.uint8, 2)
-    s_off, s_tile = _scale_off(K, BLOCKED)
+    s_off, s_tile = _scale_off(K, BLOCKED, PRESH)
     rows = tl.arange(0, 128)
     slots = tl.arange(0, 128)
     data_off = rows[:, None] * K + ((slots // 32) * 24 + slots % 32)[None, :]
@@ -299,7 +377,7 @@ def _gemm_mxfp6_core(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexp
     tlx.buffer_load_to_local(at_s[0], A + a_cur, data_off, contiguity=16)
     tlx.buffer_load_to_local(bl_s[0], B + b_cur, data_off, contiguity=16)
     tlx.buffer_load_to_local(br_s[0], B + b_cur + 128 * K, data_off, contiguity=16)
-    _scale_copy(sa_s[0], sb_s[0], SA, SB, pm, pn, k0, nk, K, BLOCKED, s_off, s_tile)
+    _scale_copy(sa_s[0], sb_s[0], SA, SB, pm, pn, k0, nk, K, BLOCKED, PRESH, B_L, B_P, s_off, s_tile)
     tlx.async_load_commit_group()
     tlx.buffer_load_to_local(ab_s[0], A + a_cur + 128 * K, data_off, contiguity=16)
     tlx.async_load_commit_group()
@@ -388,7 +466,7 @@ def _gemm_mxfp6_core(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexp
                             g_start = k0 + t + 2
                             g_valid = nk - t - 2
                         _scale_copy(tlx.local_view(sa_s, sdst), tlx.local_view(sb_s, sdst), SA, SB, g_m, g_n,
-                                    g_start, g_valid, K, BLOCKED, s_off, s_tile)
+                                    g_start, g_valid, K, BLOCKED, PRESH, B_L, B_P, s_off, s_tile)
                     tlx.async_load_commit_group()
                 with tlx.warp_pipeline_stage("mem", priority=1):
                     s_n = zero + (u + 1) % 2
@@ -419,17 +497,25 @@ def _gemm_mxfp6_core(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexp
 
 def supports(M, N, K, sf_layout, split_k=1):
     """Shapes the kernel handles: whole 256x256 tiles, a multiple of 8 of them, and K in whole groups of
-    four 128-deep tiles, natural or cuBLAS-blocked scales, without split-K."""
-    return (split_k == 1 and sf_layout in ("natural", "cublas_blocked") and M % 256 == 0 and N % 256 == 0
-            and K % 512 == 0 and (M // 256) * (N // 256) % 8 == 0)
+    four 128-deep tiles, natural, cuBLAS-blocked or mfma_preshuffled (128- or 96-row B chunks) scales, without
+    split-K."""
+    if sf_layout == "mfma_preshuffled":
+        if _g._mfma_preshuffled_b_chunk(M, N, K) not in ((128, 128), (96, 128)):
+            return False
+    elif sf_layout not in ("natural", "cublas_blocked"):
+        return False
+    return split_k == 1 and M % 256 == 0 and N % 256 == 0 and K % 512 == 0 and (M // 256) * (N // 256) % 8 == 0
 
 
-def launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m=4, *, grid=None, count=tile_count,
-           item=tile_item, epilogue=store_tile, params=None, ws=None, locks=None):
-    """Run ``a @ b.T`` into ``out``. The defaults run whole tiles over all of K with a BF16 store; ``count``,
-    ``item``, ``epilogue``, ``params`` (P0, P1, P2), ``ws`` and ``locks`` plug in other work schedules."""
+def launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m=4, *, preshuffled=False, grid=None,
+           count=tile_count, item=tile_item, epilogue=store_tile, params=None, ws=None, locks=None):
+    """Run ``a @ b.T`` into ``out``. Scales are natural, cuBLAS-blocked (``blocked``) or mfma_preshuffled
+    (``preshuffled``, 128-row A chunks and the B chunks ``_mfma_preshuffled_b_chunk`` picks). The defaults run
+    whole tiles over all of K with a BF16 store; ``count``, ``item``, ``epilogue``, ``params`` (P0, P1, P2),
+    ``ws`` and ``locks`` plug in other work schedules."""
     M, K = a.shape
     N = b.shape[0]
+    b_l, b_p = _g._mfma_preshuffled_b_chunk(M, N, K) if preshuffled else (128, 128)
     if grid is None:
         cu_count = torch.cuda.get_device_properties(a.device).multi_processor_count
         grid = min(M // 256 * (N // 256), cu_count)
@@ -437,6 +523,7 @@ def launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked, group_m=4, 
     ws = out if ws is None else ws
     locks = out if locks is None else locks
     _gemm_mxfp6_core[(grid, )](a, b, out, ws, locks, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K,
-                               grid, a_format, b_format, blocked, count, item, epilogue, p0, p1, p2, num_warps=8,
+                               grid, a_format, b_format, blocked, count, item, epilogue, p0, p1, p2, preshuffled,
+                               b_l, b_p, num_warps=8,
                                num_stages=1, matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
                                reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
