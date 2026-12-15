@@ -174,6 +174,26 @@ def test_moe_mxfp4_a16w4_decode_engine_matches_dot_scaled(T, start, use_norm):
 
 
 @requires_gfx950
+@pytest.mark.parametrize("K,I", [(768, 1024), (1024, 768)])
+def test_moe_mxfp4_a16w4_decode_engine_k_256_mod_512(K, I):
+    """A stage K of 768 fits its ring config to BLOCK_K=128, which the DMA ring layout cannot build, so ``_fit``
+    drops that stage to the register path. The output must still give the bits of tl.dot_scaled."""
+    assert decode._fit(decode._RING_DOWN_WIDE, 512, 768)["BLOCK_K"] == 128
+    assert decode._fit(decode._RING_DOWN_WIDE, 512, 768)["WB"] == 0
+    T, H, E, E_total = 16, 512, 8, 32
+    gen = torch.Generator(device="cuda").manual_seed(13)
+    w13, s13 = _random_weights(E, 2 * I, K, gen)
+    w2, s2 = _random_weights(E, H, I, gen)
+    x = torch.randn(T, K, device="cuda", generator=gen).to(torch.bfloat16)
+    ids = torch.rand(T, E_total, device="cuda", generator=gen).argsort(dim=1)[:, :_TOPK].to(torch.int32)
+    ids[:, 0] = torch.arange(T, device="cuda") % E
+    wts = torch.softmax(torch.randn(T, _TOPK, device="cuda", generator=gen), -1)
+    got = moe_mxfp4_a16w4(x, wts, ids, w13, s13, w2, s2)
+    want = moe_mxfp4_a16w4(x, wts, ids, w13, s13, w2, s2, cfg=pick_config(T * _TOPK))
+    assert torch.equal(got, want)
+
+
+@requires_gfx950
 @pytest.mark.parametrize("T", [1, 16])
 def test_moe_mxfp4_a16w4_decode_engine_model_shape(T):
     """The decode engine at the served model's per-rank shape (H = I = K = 4096), bitwise against tl.dot_scaled."""
