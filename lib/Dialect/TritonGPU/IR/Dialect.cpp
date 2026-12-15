@@ -5656,6 +5656,13 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
   for (Region &region : op->getRegions())
     if (!region.empty())
       llvm::append_range(types, region.front().getArgumentTypes());
+  // Only trivial tensor captures lower: they are rematerialized in each
+  // partition.
+  if (isa<WarpSpecializePartitionsOp>(op))
+    for (Type type : op->getOperandTypes())
+      if (auto tensorTy = dyn_cast<RankedTensorType>(type);
+          tensorTy && hasExactNpotLayout(tensorTy))
+        return op->emitError("NPOT tensor capture is not yet supported");
   // This check stays: the tensor verifier runs before nested op
   // verification, so it is the first rejection an NPOT tensor on
   // an ordinary op meets.

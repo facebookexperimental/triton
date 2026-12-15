@@ -492,3 +492,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// An unencoded NPOT tensor capture is left to the pad pass.
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ws_capture_unencoded() {
+    %c = arith.constant dense<0.0> : tensor<96xf32>
+    ttg.warp_specialize(%c)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%ci: tensor<96xf32>) num_warps(4) {
+      ttg.warp_return
+    } : (tensor<96xf32>) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+#p96w4 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [[0], [0]], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [96]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ws_capture_exact() {
+    %c = arith.constant dense<0.0> : tensor<96xf32, #p96w4>
+    ttg.warp_specialize(%c)
+    default {
+      ttg.warp_yield
+    }
+    // expected-error @+1 {{NPOT tensor capture is not yet supported}}
+    partition0(%ci: tensor<96xf32, #p96w4>) num_warps(4) {
+      ttg.warp_return
+    } : (tensor<96xf32, #p96w4>) -> ()
+    tt.return
+  }
+}
