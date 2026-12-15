@@ -226,6 +226,11 @@ getNpotDotSlowReason(Operation *dot, ArrayRef<NpotDotOperandAccess> operands,
                      int numWarps, int threadsPerWarp, int nonKDim,
                      StringRef target);
 
+// The tt.load of dot operand `operand`, directly or through a tt.trans, or
+// null; dim `dim` of its tile is the operand's getNpotDotOperandDim.
+LoadOp getNpotDotOperandLoad(Value operand);
+unsigned getNpotDotOperandDim(Value operand, unsigned dim);
+
 // The same for a global-to-shared async `copy` of mixed-radix `layout`.
 std::optional<std::string>
 getNpotAsyncCopyUnsupportedReason(Operation *copy, const LinearLayout &layout);
