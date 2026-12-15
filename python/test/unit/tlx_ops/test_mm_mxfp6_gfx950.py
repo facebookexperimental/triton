@@ -1405,17 +1405,17 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
         (2048, 23040, 1792, 'cublas_blocked'): ('base', 'interwave'),
         (2048, 22464, 1024, 'natural'): ('shift', ),
         (2048, 22464, 1024, 'cublas_blocked'): ('shift', ),
-        (2048, 15360, 3584, 'natural'): ('base', 'interwave'),
-        (2048, 15360, 3584, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 15360, 3584, 'natural'): ('core', 'tiles', False),
+        (2048, 15360, 3584, 'cublas_blocked'): ('core', 'tiles', False),
         (2048, 14976, 1024, 'natural'): ('shift', ),
         (2048, 14976, 1024, 'cublas_blocked'): ('shift', ),
         (2048, 3584, 25600, 'natural'): ('stream_k', 16, 7, None),
         (2048, 3584, 25600, 'cublas_blocked'): ('stream_k', 16, 7, None),
         (2048, 3072, 18048, 'natural'): ('split', 2, None),
         (2048, 3072, 18048, 'cublas_blocked'): ('split', 2, None),
-        (1024, 6144, 159744, 'mfma_preshuffled'): ('split', 8, (96, 128)),
+        (1024, 6144, 159744, 'mfma_preshuffled'): ('core', 'split', 8, False, True),
         (1024, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 8, 3, (96, 128)),
-        (1024, 32768, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 32768, 6144, 'cublas_blocked'): ('core', 'tiles', False),
         (1024, 1024, 159744, 'cublas_blocked'): ('split', 16, None),
         (1024, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (1024, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
@@ -1427,20 +1427,20 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
         (1024, 64512, 1024, 'cublas_blocked'): ('base', 'interwave'),
         (1024, 36864, 1024, 'mfma_preshuffled'): ('stream_k', 2, 6, (96, 128)),
         (1024, 3072, 12416, 'cublas_blocked'): ('split', 5, None),
-        (1024, 8192, 3072, 'mfma_preshuffled'): ('base', 'interwave'),
-        (2048, 6144, 159744, 'mfma_preshuffled'): ('split', 4, (96, 128)),
+        (1024, 8192, 3072, 'mfma_preshuffled'): ('core', 'tiles', True),
+        (2048, 6144, 159744, 'mfma_preshuffled'): ('core', 'split', 4, False, True),
         (2048, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 4, 3, (96, 128)),
-        (2048, 32768, 6144, 'mfma_preshuffled'): ('split', 1, (128, 128)),
-        (2048, 1024, 159744, 'cublas_blocked'): ('split', 8, None),
+        (2048, 32768, 6144, 'mfma_preshuffled'): ('core', 'tiles', True),
+        (2048, 1024, 159744, 'cublas_blocked'): ('core', 'split', 8, False, False),
         (2048, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 6144, 67584, 'mfma_preshuffled'): ('split', 4, (96, 128)),
         (2048, 6144, 39936, 'mfma_preshuffled'): ('stream_k', 8, 6, (96, 128)),
         (2048, 3072, 15360, 'mfma_preshuffled'): ('split', 2, (96, 128)),
         (2048, 24576, 6144, 'cublas_blocked'): ('stream_k', 2, 6, None),
-        (2048, 1024, 24576, 'mfma_preshuffled'): ('split', 8, (128, 128)),
+        (2048, 1024, 24576, 'mfma_preshuffled'): ('core', 'split', 8, False, True),
         (2048, 64512, 1024, 'cublas_blocked'): ('base', 'core'),
-        (2048, 36864, 1024, 'mfma_preshuffled'): ('split', 1, (96, 128)),
+        (2048, 36864, 1024, 'mfma_preshuffled'): ('core', 'tiles', True),
         (2048, 3072, 12416, 'mfma_preshuffled'): ('split', 2, (96, 128)),
         (2048, 8192, 3072, 'cublas_blocked'): ('base', 'interwave'),
     }
@@ -1695,3 +1695,145 @@ def test_mm_mxfp6_gfx950_mid_preshuffled_96_spills(fresh_triton_cache):
                                           disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
                                           llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ), llvm_cl_opts=_LLVM_CL_OPTS)
     assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", compiled.asm["amdgcn"]).group(1)) == 0
+
+
+@pytest.mark.parametrize("M,N,K,route,iw_route", [
+    # Whole tiles: eight tiles, K tiles not a multiple of four.
+    (512, 1024, 1408, ("core", "tiles"), ("split", 1)),
+    # Fused two-way split with odd splits; reduced 3- and 5-way splits, uneven, one item per program.
+    (512, 768, 2944, ("core", "split", 2, True), ("split", 2)),
+    (256, 512, 3200, ("core", "split", 3, False), ("split", 3)),
+    (512, 512, 2688, ("core", "split", 5, False), ("split", 5)),
+    # Stream-K: programs spanning two tiles, odd pieces; 1.5 tiles per program.
+    (512, 768, 2944, ("core", "stream_k", 8, 3), ("stream_k", 8, 3)),
+    (512, 768, 2048, ("core", "stream_k", 2, 3), ("stream_k", 2, 3)),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_mid_core_routes(M, N, K, route, iw_route, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_core, launch_iw256, launch_sk
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    xa, xb = (_to_blocked(sa), _to_blocked(sb)) if blocked else (sa, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_core(a, xa, b, xb, out, "e2m3", "e3m2", route, blocked=blocked)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # The same K ranges and order of partial sums as the interwave route: the same bits.
+    interwave = torch.full_like(out, float("nan"))
+    if iw_route[0] == "stream_k":
+        launch_sk(a, xa, b, xb, interwave, "e2m3", "e3m2", pieces=iw_route[1], per_program=iw_route[2], blocked=blocked)
+    else:
+        launch_iw256(a, xa, b, xb, interwave, "e2m3", "e3m2", split_k=iw_route[1], blocked=blocked)
+    assert torch.equal(out, interwave)
+    repeat = torch.full_like(out, float("nan"))
+    launch_core(a, xa, b, xb, repeat, "e2m3", "e3m2", route, blocked=blocked)
+    assert torch.equal(repeat, out)
+
+
+def test_mm_mxfp6_gfx950_mid_core_route_table():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _CORE_ROUTES, mid_route
+
+    expected = {
+        (2048, 15360, 3584, "natural"): ("core", "tiles"),
+        (2048, 15360, 3584, "cublas_blocked"): ("core", "tiles"),
+        (1024, 6144, 159744, "mfma_preshuffled"): ("core", "split", 8, False),
+        (1024, 32768, 6144, "cublas_blocked"): ("core", "tiles"),
+        (1024, 8192, 3072, "mfma_preshuffled"): ("core", "tiles"),
+        (2048, 6144, 159744, "mfma_preshuffled"): ("core", "split", 4, False),
+        (2048, 32768, 6144, "mfma_preshuffled"): ("core", "tiles"),
+        (2048, 1024, 159744, "cublas_blocked"): ("core", "split", 8, False),
+        (2048, 1024, 24576, "mfma_preshuffled"): ("core", "split", 8, False),
+        (2048, 36864, 1024, "mfma_preshuffled"): ("core", "tiles"),
+    }
+    assert _CORE_ROUTES == expected
+    assert {key: mid_route(*key, 256) for key in expected} == expected
+    # Untimed layouts and other CU counts keep their interwave or base routes.
+    assert mid_route(2048, 15360, 3584, "natural", 304) is None
+    assert mid_route(2048, 15360, 3584, "mn_major", 256) is None
+    assert mid_route(1024, 1024, 24576, "mfma_preshuffled", 256) == ("split", 16)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_core_whole_tile_stream_k(monkeypatch):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid as mid
+
+    # Whole tiles per program (per_program a multiple of pieces): one owner per
+    # tile, so the core gets placeholder workspace and locks, end to end through mm_mxfp6.
+    M, N, K = 1024, 768, 2048
+    route = ("core", "stream_k", 2, 2)
+    monkeypatch.setattr(mid, "_CORE_ROUTES", {**mid._CORE_ROUTES, (M, N, K, "cublas_blocked"): route})
+    assert mid.mid_route(M, N, K, "cublas_blocked", 256) == route
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), sf_layout="cublas_blocked")
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    unsplit = torch.full_like(out, float("nan"))
+    mid.launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), unsplit, "e2m3", "e3m2", split_k=1)
+    assert torch.equal(out, unsplit)
+
+
+def test_mm_mxfp6_gfx950_mid_core_route_ranges():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_core
+
+    a = torch.empty((512, 1024), dtype=torch.uint8)
+    b = torch.empty((512, 1024), dtype=torch.uint8)
+    out = torch.empty((512, 512), dtype=torch.bfloat16)
+    for route in [("core", "split", 9, False), ("core", "split", 0, False), ("core", "stream_k", 9, 3),
+                  ("core", "stream_k", 4, 3), ("core", "bogus")]:
+        with pytest.raises(AssertionError):
+            launch_core(a, a, b, b, out, "e2m3", "e3m2", route, blocked=True)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_core_split_several_waves(monkeypatch):
+    from types import SimpleNamespace
+
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_core, launch_iw256
+
+    # 30 split items on an 8-program grid, so programs take several items.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(multi_processor_count=8))
+    M, N, K = 512, 768, 3200
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_core(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", ("core", "split", 5, False), blocked=True)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    interwave = torch.full_like(out, float("nan"))
+    launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), interwave, "e2m3", "e3m2", split_k=5)
+    assert torch.equal(out, interwave)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_core_preshuffled_route(monkeypatch):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid as mid
+
+    M, N, K = 1024, 512, 2048
+    route = ("core", "split", 2, True)
+    monkeypatch.setattr(mid, "_CORE_ROUTES", {**mid._CORE_ROUTES, (M, N, K, "mfma_preshuffled"): route})
+    assert mid.mid_route(M, N, K, "mfma_preshuffled", 256) == route
+    calls = []
+    launch_core = mid.launch_core
+    monkeypatch.setattr(mid, "launch_core", lambda *args, **kwargs: calls.append(
+        (args[7], kwargs)) or launch_core(*args, **kwargs))
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    # Default 96-row B chunks end to end (read in place by the core), then a
+    # non-default identity chunk through mm_mxfp6_mid: the repack has to honor b_chunk.
+    out = mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), sf_layout="mfma_preshuffled")
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    override = torch.full_like(out, float("nan"))
+    assert mid.mm_mxfp6_mid(a, _preshuffle(sa, 4), b, _preshuffle(sb, 4), override, "mfma_preshuffled", "e2m3", "e3m2",
+                            b_chunk=(128, 128))
+    assert torch.equal(override, out)
+    # The default chunk is read in place; the override is repacked to cuBLAS-blocked.
+    assert calls == [(route, {"blocked": False, "preshuffled": True}), (route, {"blocked": True, "preshuffled": False})]
