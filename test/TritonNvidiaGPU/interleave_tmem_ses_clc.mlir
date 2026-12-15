@@ -1,15 +1,18 @@
 // RUN: triton-opt %s --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=SINK
 // RUN: env TRITON_DISABLE_SES_CLC_SINK=1 triton-opt %s --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
-// A bias producer with a pipeline stage may be tile-skewed: the bias waits are not passed, so the loads stay grouped.
-// RUN: sed -e 's/{async_task_id = array<i32: 3>} : !tt.tensordesc<64xbf16/{async_task_id = array<i32: 3>, loop.stage = 1 : i32} : !tt.tensordesc<64xbf16/' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
-// With one accumulator buffer, a later release would stall the next tile's MMA: no sink.
-// RUN: sed -e 's/2x128x256xf32/1x128x256xf32/g' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
+// Without tt.separate_epilogue_store on the tile loops, the staging waits are not passed.
+// RUN: sed -e 's/tt.separate_epilogue_store = true, //g' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
+// A bias producer with a pipeline stage, or outside the CLC tile loop, may run ahead of the operand loads' tile iteration:
+// once the chain has passed a staging wait, it stops at the next bias wait.
+// RUN: sed -e 's/{async_task_id = array<i32: 3>} : !tt.tensordesc<64xbf16/{async_task_id = array<i32: 3>, loop.stage = 1 : i32} : !tt.tensordesc<64xbf16/' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=STOP
+// RUN: sed -e 's/\(} attributes {async_task_id = array<i32: 3>, .*\) ttg.clc_persistent,/\1/' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=STOP
 
 // Pre-InterleaveTMem IR of Inductor's persistent TMA Blackwell WS addmm template (2-CTA, 128x256x64, 4 epilogue subtiles,
 // SEPARATE_EPILOGUE_STORE, CLC tile loop with tile_prefetch_depth 4, TMA-loaded bias). The epilogue partition loads the four
 // accumulator subtiles; between subtiles it waits on the store partition's staging slots (guarded buffer 0, buffer.tmaStaging)
 // and on the bias buffers filled by the load partition after its K loop. Without the SES staging sink, all four loads stay
 // grouped ahead of the accumulator release (buffer 11) and the whole 128x256 tile is live in registers.
+// Cases where the sink must not fire are in interleave_tmem_ses_clc_negative.mlir.
 
 // SINK: ttg.warp_specialize
 // SINK: ttng.tmem_load
@@ -36,6 +39,19 @@
 // NOSINK: ttng.tmem_load
 // NOSINK-NOT: ttg.local_store
 // NOSINK: ttng.arrive_barrier {{.*}}guardedBufferIds = array<i32: 11>
+
+// STOP: ttg.warp_specialize
+// STOP: ttng.tmem_load
+// STOP: ttg.local_store
+// STOP: ttng.tmem_load
+// STOP-NOT: ttg.local_store
+// STOP: ttng.tmem_load
+// STOP-NOT: ttg.local_store
+// STOP: ttng.tmem_load
+// STOP-NOT: ttg.local_store
+// STOP: ttng.arrive_barrier {{.*}}guardedBufferIds = array<i32: 11>
+// STOP-NOT: ttg.local_store
+// STOP: ttng.wait_barrier {{.*}}guardedBufferIds = array<i32: 7>
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
