@@ -356,8 +356,8 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     let date = null;
     for (const [name, p] of Object.entries((raw && raw.platforms) || {})) {
       const describe = (op, i) => {
-        const [params, d, dt] = p.ops[op].cases[i];
-        return {p: params, l: Object.entries(params).map(([k, v]) => `${k}=${v}`).join(" "), d, dt};
+        const [params, d, dt, key] = p.ops[op].cases[i];
+        return {p: params, l: Object.entries(params).map(([k, v]) => `${k}=${v}`).join(" "), d, dt, key};
       };
       const history = p.nights.map((night) => ({date: night.date, ops: Object.fromEntries(Object.keys(p.ops).map((op) =>
         [op, {cases: (night.ops[op] || []).flatMap((cell, i) => (cell
@@ -384,7 +384,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     pip: {label: "PIP", icon: "▼", color: "var(--serious)"},
     error: {label: "ERROR", icon: "✕", color: "var(--critical)"},
   };
-  const state = {tab: "overview", platform: PLATFORMS.map(([k]) => k).find((k) => DATA.platforms[k]) || Object.keys(DATA.platforms)[0], op: "all", dir: "all", dtype: "all", inputs: {}, group: "op", range: 30, trendScroll: null, hidden: new Set(), statuses: new Set(Object.keys(STATUS)),
+  const state = {tab: "overview", platform: PLATFORMS.map(([k]) => k).find((k) => DATA.platforms[k]) || Object.keys(DATA.platforms)[0], op: "all", dir: "all", dtype: "all", inputs: {}, case: null, group: "op", range: 30, trendScroll: null, hidden: new Set(), statuses: new Set(Object.keys(STATUS)),
                  sort: {key: null, dir: 1}, sortSum: {key: null, dir: 1}, rows: 50, ev: null, casesSort: "r",
                  ep: {range: 30, gpu: "all", op: "all", dir: "all", dtype: "all", q: "", sort: "date", sec: null,
                       page: {reg: 1, lift: 1, rec: 1}, open: new Set(), det: {}, cards: {}}};
@@ -408,6 +408,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   const speedupOps = () => Object.keys(plat().latest).filter((n) => plat().latest[n].ref);
   // Input filters only exist with one op selected: each op has its own parameters.
   const matches = (c) => (state.dir === "all" || c.d === state.dir) && (state.dtype === "all" || c.dt === state.dtype)
+    && (!state.case || c.key === state.case)
     && (state.op === "all" || Object.entries(state.inputs).every(([k, v]) => c.p[k] === v));
   // Geomeans over the cases the direction and dtype filters keep; errored cases have no trustworthy timing.
   function aggOf(cases) {
@@ -537,15 +538,16 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       sel.append(el("option", {value: ""}, "all"));
       for (const v of values(k)) sel.append(el("option", {value: v}, v));
       sel.value = state.inputs[k] ?? "";
-      sel.onchange = () => { if (sel.value) state.inputs[k] = sel.value; else delete state.inputs[k]; state.rows = 50; render(); };
+      sel.onchange = () => { if (sel.value) state.inputs[k] = sel.value; else delete state.inputs[k]; state.case = null; state.rows = 50; render(); };
       lab.append(sel);
       bar.append(lab);
     }
     const fixed = keys.filter((k) => !varying.includes(k));
     if (fixed.length) bar.append(el("span", {class: "fixed"}, "fixed: " + fixed.map((k) => `${k}=${values(k)[0]}`).join(" ")));
-    if (Object.keys(state.inputs).length) {
+    if (state.case) bar.append(el("span", {class: "fixed"}, "case: " + state.case));
+    if (Object.keys(state.inputs).length || state.case) {
       const b = el("button", {type: "button"}, "Clear");
-      b.onclick = () => { state.inputs = {}; render(); };
+      b.onclick = () => { state.inputs = {}; state.case = null; render(); };
       bar.append(el("span", {class: "spacer"}), b);
     }
     return bar;
@@ -1568,6 +1570,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   if (/^\d{8}$/.test(params.get("ev") || "")) state.ev = params.get("ev");
   if (["fwd", "bwd"].includes(params.get("dir"))) state.dir = params.get("dir");
   if (params.get("dtype")) state.dtype = params.get("dtype");
+  if (state.op !== "all") state.case = params.get("case");
   state.group = params.get("group") || (state.op === "all" ? "op" : "none");  // controls() falls back if not offered
   for (const [k, v] of params) if (k.startsWith("in.") && state.op !== "all") state.inputs[k.slice(3)] = v;  // controls() drops a dtype this platform lacks
   if (["light", "dark"].includes(params.get("theme"))) document.documentElement.dataset.theme = params.get("theme");
@@ -1590,6 +1593,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     if (state.ev) p.set("ev", state.ev);
     if (state.dir !== "all") p.set("dir", state.dir);
     if (state.dtype !== "all") p.set("dtype", state.dtype);
+    if (state.op !== "all" && state.case) p.set("case", state.case);
     if (state.group !== (state.op === "all" ? "op" : "none")) p.set("group", state.group);
     if (state.op !== "all") for (const [k, v] of Object.entries(state.inputs)) p.set(`in.${k}`, v);
     if (state.ep.range !== 30) p.set("ep.nights", state.ep.range);
@@ -1985,13 +1989,14 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
       $(`tab-${state.tab}`).focus();
     };
   }
-  $("platform").onchange = (e) => { state.platform = e.target.value; state.trendScroll = null; state.hidden.clear(); render(); };
+  $("platform").onchange = (e) => { state.platform = e.target.value; state.case = null; state.trendScroll = null; state.hidden.clear(); render(); };
   $("range").onchange = (e) => { state.range = Number(e.target.value); state.trendScroll = null; render(); };
-  $("dir").onchange = (e) => { state.dir = e.target.value; state.rows = 50; render(); };
-  $("dtype").onchange = (e) => { state.dtype = e.target.value; state.rows = 50; render(); };
+  $("dir").onchange = (e) => { state.dir = e.target.value; state.case = null; state.rows = 50; render(); };
+  $("dtype").onchange = (e) => { state.dtype = e.target.value; state.case = null; state.rows = 50; render(); };
   $("group").onchange = (e) => { state.group = e.target.value; state.hidden.clear(); state.sortSum = {key: null, dir: 1}; render(); };
   $("op").onchange = (e) => {
     state.op = e.target.value;
+    state.case = null;
     state.hidden.clear();
     state.rows = 50; state.sort = {key: null, dir: 1}; render(); };
   $("theme").onclick = () => {
