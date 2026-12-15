@@ -24,8 +24,14 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
     return op->hasTrait<mlir::OpTrait::GlobalToLocalCopyTrait>();
   };
   auto isLocalLoadWithAsyncWaitToken = [](Operation *op) {
-    auto localLoad = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op);
-    return localLoad && isSyncedViaAsyncWait(localLoad);
+    if (auto localLoad = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op))
+      return isSyncedViaAsyncWait(localLoad);
+    // A gather is only marked (tlx.local_gather relaxed=True); it is never
+    // annotated by default, so a missing attribute means not synced.
+    if (auto gather = llvm::dyn_cast<triton::gpu::LocalGatherOp>(op))
+      return gather->hasAttr("ttg.amdg.syncedViaAsyncWait") &&
+             isSyncedViaAsyncWait(gather);
+    return false;
   };
   // Returns the local memory operands an op reads from or writes to. Fused TDM
   // copies write to several destinations, hence the vector.
@@ -42,7 +48,7 @@ bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
             })
         .Case<triton::amdgpu::AsyncTDMGatherOp>(
             [](auto op) -> SmallVector<Value> { return {op.getDst()}; })
-        .Case<triton::gpu::LocalLoadOp>(
+        .Case<triton::gpu::LocalLoadOp, triton::gpu::LocalGatherOp>(
             [](auto op) -> SmallVector<Value> { return {op.getSrc()}; })
         .Default([](Operation *) { return SmallVector<Value>{}; });
   };

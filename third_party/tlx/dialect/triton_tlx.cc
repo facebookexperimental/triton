@@ -497,20 +497,27 @@ void init_triton_tlx_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &dst, Value &regValues) -> void {
              self.create<ttg::LocalStoreOp>(regValues, dst);
            })
-      .def("create_local_gather",
-           [](TritonOpBuilder &self, Value subView, Value indices,
-              int32_t axis) -> Value {
-             auto ctx = self.getContext();
-             auto i32Ty = IntegerType::get(ctx, 32);
-             auto axisAttr = IntegerAttr::get(i32Ty, axis);
-             auto subViewType = cast<ttg::MemDescType>(subView.getType());
-             auto indicesType = dyn_cast<RankedTensorType>(indices.getType());
-             auto resultType = RankedTensorType::get(
-                 indicesType.getShape(), subViewType.getElementType(),
-                 indicesType.getEncoding());
-             return self.create<ttg::LocalGatherOp>(resultType, subView,
-                                                    indices, axisAttr);
-           })
+      .def(
+          "create_local_gather",
+          [](TritonOpBuilder &self, Value subView, Value indices, int32_t axis,
+             bool syncedViaAsyncWait) -> Value {
+            auto ctx = self.getContext();
+            auto i32Ty = IntegerType::get(ctx, 32);
+            auto axisAttr = IntegerAttr::get(i32Ty, axis);
+            auto subViewType = cast<ttg::MemDescType>(subView.getType());
+            auto indicesType = dyn_cast<RankedTensorType>(indices.getType());
+            auto resultType = RankedTensorType::get(
+                indicesType.getShape(), subViewType.getElementType(),
+                indicesType.getEncoding());
+            auto gather = self.create<ttg::LocalGatherOp>(resultType, subView,
+                                                          indices, axisAttr);
+            if (syncedViaAsyncWait)
+              gather->setAttr("ttg.amdg.syncedViaAsyncWait",
+                              BoolAttr::get(ctx, true));
+            return gather;
+          },
+          py::arg("subView"), py::arg("indices"), py::arg("axis"),
+          py::arg("syncedViaAsyncWait") = false)
       .def("create_local_scatter",
            [](TritonOpBuilder &self, Value subView, Value values, Value indices,
               int32_t axis) {
