@@ -1273,15 +1273,25 @@ def local_gather(
     indices: tlx.buffered_tensor,
     axis: int,
     token: tlx.async_token = None,
+    relaxed: bool = False,
     _semantic=None,
 ) -> tl.tensor:
     """
     gather elements from shared memory along a specified axis using an indices tensor.
+
+    ``relaxed=True`` has the meaning it has for ``local_load`` (AMD only): an
+    async wait followed by a workgroup barrier already orders this gather after
+    the asynchronous copies that filled ``src``, so membar analysis adds no
+    barrier between those copies and the gather. Reusing the gathered slice for
+    a later copy still requires a barrier, which membar keeps inferring.
     """
+    relaxed = tl._unwrap_if_constexpr(relaxed)
+    assert isinstance(relaxed, bool), f"relaxed must be a constexpr bool, got {type(relaxed).__name__}"
     block_type = tl.block_type(src.type.element_ty, indices.type.shape)
     storage = src.type.storage
     assert storage == tlx.storage_kind.smem, "local_gather only supports shared memory!"
-    output = _semantic.builder.create_local_gather(src.handle, indices.handle, axis)
+    synced_via_async_wait = relaxed and _semantic.builder.options.backend_name == "hip"
+    output = _semantic.builder.create_local_gather(src.handle, indices.handle, axis, synced_via_async_wait)
     return tl.tensor(output, block_type)
 
 
