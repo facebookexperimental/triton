@@ -18,6 +18,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
 #include <queue>
@@ -183,7 +184,11 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     return op;
   if (op->hasTrait<OpTrait::LocalLoadTrait>())
     return op;
-  if (isa<ttg::LocalStoreOp>(op))
+  // Under warp specialization a local_store may write a buffer that another
+  // partition reads under an mbarrier handshake. The paired wait_barrier is
+  // predicated, so the store must be too (wrapped in scf.if below).
+  if (isa<ttg::LocalStoreOp>(op) &&
+      !op->getParentOfType<ttg::WarpSpecializeOp>())
     return op;
   if (isa<ttng::TMEMAllocOp, ttng::TMEMLoadOp>(op))
     return op;
@@ -217,7 +222,8 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
   // iterations of a dynamic loop: executing a store/reduce/scatter for an
   // iteration past the real trip count would corrupt the output (e.g. a
   // spurious atomic add for a TMA reduce). Guard them with scf.if(pred).
-  if (isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp,
+  if (isa<ttg::LocalStoreOp>(op) ||
+      isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp,
           ttng::AsyncTMAScatterOp, ttng::TMAStoreTokenWaitOp>(op)) {
     rewriter.setInsertionPoint(op);
     bool hasResults = op->getNumResults() > 0;
@@ -855,4 +861,81 @@ void triton::removePipeliningAttributes(ModuleOp moduleOp) {
     op->removeAttr(mlir::triton::kLoopClusterAttrName);
     op->removeAttr(mlir::triton::kScheduledMaxStageAttrName);
   });
+}
+
+bool triton::isLoopTripCountKnownPositive(scf::ForOp loop,
+                                          DominanceInfo &domInfo) {
+  // Crudely match llvm.assume(ub > lb) or llvm.assume(lb < ub), the form
+  // tl.assume(hi > lo) lowers to. The assume must reference the loop's own
+  // bound SSA values and must dominate the loop.
+  auto isDominatingAssume = [&](Operation *op) {
+    return isa<LLVM::AssumeOp>(op) && domInfo.properlyDominates(op, loop);
+  };
+  for (Operation *user : loop.getUpperBound().getUsers()) {
+    auto cmp = dyn_cast<arith::CmpIOp>(user);
+    if (!cmp)
+      continue;
+    if (llvm::none_of(cmp->getUsers(), isDominatingAssume))
+      continue;
+    bool unsignedCmp = loop.getUnsignedCmp();
+    if (cmp.getPredicate() == (unsignedCmp ? arith::CmpIPredicate::ugt
+                                           : arith::CmpIPredicate::sgt) &&
+        cmp.getLhs() == loop.getUpperBound() &&
+        cmp.getRhs() == loop.getLowerBound())
+      return true;
+    if (cmp.getPredicate() == (unsignedCmp ? arith::CmpIPredicate::ult
+                                           : arith::CmpIPredicate::slt) &&
+        cmp.getLhs() == loop.getLowerBound() &&
+        cmp.getRhs() == loop.getUpperBound())
+      return true;
+  }
+  return false;
+}
+
+// Meta AutoWS warp-specialization predicates.
+// release/3.8.x keeps the async_task_id / ttg.partition attribute names in
+// pass-local headers, so spell them here.
+static constexpr char kAsyncTaskIdAttrName[] = "async_task_id";
+static constexpr char kPartitionAttrName[] = "ttg.partition";
+
+bool mlir::triton::requestsMetaWarpSpecialization(Operation *op) {
+  return op->getAttrOfType<DenseI32ArrayAttr>(kAsyncTaskIdAttrName) ||
+         op->getAttrOfType<DenseI32ArrayAttr>(kPartitionAttrName) ||
+         (isa<scf::ForOp, scf::WhileOp>(op) &&
+          op->hasAttr(kWarpSpecializeAttrName));
+}
+
+// One walk for both the function and module predicates. With
+// `countWarpSpecializeOp`, an existing ttg.warp_specialize region (e.g. from
+// TLX) also counts as a request.
+static bool containsMetaWarpSpecializationRequest(Operation *root,
+                                                  bool countWarpSpecializeOp) {
+  return root
+      ->walk([&](Operation *op) {
+        return (countWarpSpecializeOp && isa<ttg::WarpSpecializeOp>(op)) ||
+                       triton::requestsMetaWarpSpecialization(op)
+                   ? WalkResult::interrupt()
+                   : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
+bool mlir::triton::isMetaWarpSpecializedFunc(triton::FuncOp funcOp) {
+  return containsMetaWarpSpecializationRequest(funcOp,
+                                               /*countWarpSpecializeOp=*/false);
+}
+
+bool mlir::triton::moduleRequestsMetaWarpSpecialization(ModuleOp mod) {
+  return containsMetaWarpSpecializationRequest(mod,
+                                               /*countWarpSpecializeOp=*/true);
+}
+
+bool mlir::triton::isMetaWSEnabled(Operation *op) {
+  auto mod = dyn_cast<ModuleOp>(op);
+  if (!mod)
+    mod = op->getParentOfType<ModuleOp>();
+  if (mod)
+    if (auto attr = mod->getAttrOfType<BoolAttr>(kUseMetaWSAttrName))
+      return attr.getValue();
+  return triton::tools::getBoolEnv("TRITON_USE_META_WS");
 }
