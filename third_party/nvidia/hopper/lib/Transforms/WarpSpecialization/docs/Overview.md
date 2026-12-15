@@ -18,12 +18,16 @@ doTaskPartition          (Hopper only; skipped on Blackwell)
   → doDynamicTileBroadcast  (run-once tile-id: atomic counter + CLC fetch)
   → doDataPartition      (via nvgpu-ws-data-partition when requested)
   → doPingPongPrep       (optional, if pingpongAutoWS is set)
+  → doConvertDescriptorLoadsToNVWS
   → doBufferAllocation
   → doMemoryPlanner
   → doCodePartition
   → doPingPongSync       (optional)
   → doTokenLowering
   → doLoopSchedulePreprocessing + scheduleLoops  (external, not in this directory)
+  → SoftwarePipeliner::lowerLoops
+  → peelPartitionLoops   (masked prefix tiles vs. unmasked remainder)
+  → SoftwarePipeliner::expandLoops
 ```
 
 `TRITON_USE_META_WS` is decided per module. `make_ttgir` enables the Meta WS
@@ -58,9 +62,19 @@ other operands, such as TMEM loads, have been prepared.
 After physical AutoWS lowering, `triton-nvidia-interleave-tmem` chooses TMEM
 load locations for latency and register liveness. The immediately following
 `triton-nvidia-unify-ws-barrier-locations` pass can then co-locate a related
-TMA-ready wait and TMEM-ready wait when only load preparation, casts, and a
-broadcast separate them. See
+TMA-ready wait and TMEM-ready wait and order their operands for register
+materialization. Waiting first means the operand reorder does not move the
+TMEM acquire earlier or extend the asynchronous producer interval. See
 [WS Barrier Location Unification](WSBarrierLocationUnification.md).
+
+For explicitly enabled dependent 2-CTA matmul graphs, the backend runs
+`nvgpu-analyze-2cta-dependencies` after matmul acceleration and before 2-CTA
+descriptor-load rewriting. It follows the SSA chain into each collaborative
+MMA and marks collective contractions separately from operands that require a
+peer gather. `nvgpu-plan-2cta-exchange` then inserts an abstract gather before
+buffer allocation. After AutoWS and software pipelining,
+`nvgpu-materialize-2cta-exchange` reuses the planned dQ shared buffer for the
+local and remote halves and lowers the gather to DSMEM stores and barriers.
 
 The TMA store wait pipeline is enabled by default and can be disabled with the
 `nvgpu-warp-specialization` pass option `tma-store-pipelining=false`. Disabling
@@ -73,6 +87,9 @@ not disable early TMA store lowering.
 when AutoWS assigns registers to non-tensor and tensor partitions. If either
 knob is provided from the Python frontend, its value must be divisible by 8 so
 the emitted register allocation matches the backend warp-group granularity.
+Relay partitions contain no register-resident tensors, so they use the same
+`minRegAutoWS` budget as other non-tensor partitions. A separate relay-specific
+tuning knob can be added if future performance measurements justify one.
 
 ## Persistent loops (`scf.for` and `scf.while`)
 
@@ -95,6 +112,9 @@ recognizes the `scf.while` outer loop (same doc).
 | `WarpSpecialization.cpp` | `NVGPUWarpSpecialization` | Top-level pipeline orchestration |
 | `SinkBroadcast.cpp` | `nvgpu-sink-broadcast` | Pre-partition peephole that sinks `tt.broadcast` producer chains to elementwise users |
 | `PartitionSchedulingMeta.cpp` | `nvgpu-partition-scheduling-meta` | Partition scheduling for Blackwell (assigns `ttg.partition` attributes), including ordered-subset-carry `scf.while`. See [PartitionSchedulingMeta.md](PartitionSchedulingMeta.md); downstream dynamic/CLC validation is tracked in [WarpSpecializeWhileLoops.md](WarpSpecializeWhileLoops.md) |
+| `Analyze2CTADependencies.cpp` | `nvgpu-analyze-2cta-dependencies` | Classifies dependent 2-CTA MMA operand chains as collective contractions or peer gathers before AutoWS; see [AutoWS2CTABackwardPlan.md](AutoWS2CTABackwardPlan.md) |
+| `Plan2CTAExchange.cpp` | `nvgpu-plan-2cta-exchange` | Inserts an abstract peer-gather SSA dependency before AutoWS scheduling and memory planning |
+| `Materialize2CTAExchange.cpp` | `nvgpu-materialize-2cta-exchange` | Lowers planned peer gathers after pipelining; BM64 completes on the existing AutoWS full barrier, while BM128 uses the relay design documented in [AutoWS2CTABackwardPlan.md](AutoWS2CTABackwardPlan.md) |
 | (frontend) | `tl.range` / `tl.condition` → `tt.*` loop attrs | The user-facing AutoWS/pipelining annotations, their IR attributes and consumers, and what works on `scf.while` today: [AutoWSAnnotations.md](AutoWSAnnotations.md) |
 | `WSTaskPartition.cpp` | `doTaskPartition` | Assigns `async_task_id` to anchor ops (loads, dots, stores) — Hopper only |
 | `TaskIdPropagation.cpp` | — | `TaskIdBackwardPropagation` sparse dataflow analysis |
@@ -106,7 +126,8 @@ recognizes the `scf.while` outer loop (same doc).
 | `WSBuffer.cpp` | `appendAccumCntsForOps` | Accumulation counter infrastructure for multi-buffer indexing |
 | `WSMemoryPlanner.cpp` | `doMemoryPlanner` | Plans SMEM and TMEM allocation (multi-buffering, liveness) |
 | `WSCodePartition.cpp` | `doCodePartition` | Creates channels, inserts async copies and barriers |
-| `WSLowerMem.cpp` | — | Memory lowering: async copies between global/shared/tensor memory |
+| `PartitionLoopPeeling.cpp` | `peelPartitionLoops` | After scheduled-load lowering, peels a bounded partition-local masked prefix, folding its predicates and leaving an unmasked remainder |
+| `WSLowerMem.cpp` | `doConvertDescriptorLoadsToNVWS` / `optimizeTMALoads` | Converts `tt.descriptor_load` to buffered `nvws.descriptor_load` before buffer hoisting, then lowers it to async TMA copies after planning |
 | `WSSpecialize.cpp` | `specializeRegion` | Clones ops into `ttg.WarpSpecializeOp` regions |
 | `WSLowerToken.cpp` | `doTokenLowering` | Lowers `ProducerAcquireOp`/`ConsumerWaitOp` to hardware barriers |
 | `WSTMAStoreLowering.cpp` | `doTMAStoreLowering` | Pre-pass lowering of `tt.descriptor_store` for WS visibility |
@@ -116,7 +137,7 @@ recognizes the `scf.while` outer loop (same doc).
 | `TMEMAlloc1D.cpp` | `TMEM1DAllocator` | 1D tensor memory allocation for cross-partition values |
 | `TMemBarrierInsertion.cpp` | `triton-nvidia-gpu-tmem-barrier-insertion` | Inserts CTA barriers for TMEM reuse and elides hazards proven warp-local; see [TMEMBarrierInsertion.md](TMEMBarrierInsertion.md) |
 | `InterleaveTMem.cpp` | `triton-nvidia-interleave-tmem` | Sinks TMEM allocations and loads, then restores their WS barriers |
-| `UnifyWSBarrierLocations.cpp` | `triton-nvidia-unify-ws-barrier-locations` | Co-locates related AutoWS TMA/TMEM waits around broadcast and cast preparation |
+| `UnifyWSBarrierLocations.cpp` | `triton-nvidia-unify-ws-barrier-locations` | Co-locates related AutoWS TMA/TMEM waits, then orders TMEM before streamable SMEM broadcast operands |
 | `CodePartitionUtility.cpp` | — | Channel data structures, operand D handling, barrier fusion, buffer management |
 | `Utility.cpp` | — | `AsyncTaskId` helpers, `OpBuilderWithAsyncTaskIds` |
 
@@ -154,6 +175,7 @@ recognizes the `scf.while` outer loop (same doc).
 - [Data Partitioning](DataPartition.md) — splitting tensor dimensions across consumer warp groups
 - [Code Partitioning](CodePartition.md) — channel discovery, buffer creation, sync insertion
 - [Code Specialization](CodeSpecialization.md) — how ops are cloned into WarpSpecializeOp regions
+- [Partition Loop Peeling](PartitionLoopPeeling.md) — masked-prefix control-flow peeling after physical specialization
 - [Memory Lowering](MemoryLowering.md) — async copy creation and TMA store lowering
 - [Token & Barrier Lowering](TokenBarrierLowering.md) — lowering abstract tokens to hardware mbarriers
 - [Buffer Allocation](BufferAllocation.md) — channel discovery and SMEM/TMEM allocation hoisting

@@ -25,7 +25,7 @@ Identification is architecture-dependent (`CriticalRegionManager::isExpensiveOp`
 | Architecture | Expensive Ops | Rationale |
 |-------------|--------------|-----------|
 | Hopper (SM90) | `WarpGroupDotOp` (wgmma) | Shared tensor core resources |
-| Blackwell (SM100) | `math::ExpOp`, `math::Exp2Op` (rank > 1 tensors only) | SFU bottleneck for large tensors |
+| Blackwell (SM100) | `math::{Exp,Exp2,Sin,Cos,Tanh,Sqrt,Rsqrt}Op`, pure `tt.elementwise_inline_asm` containing an SFU `.approx` mnemonic (`sin`/`cos`/`ex2`/`lg2`/`tanh`/`rcp`/`rsqrt`/`sqrt`/`div`) and no barrier/memory/control/collective ops (rank > 1 tensors only) | SFU bottleneck for large tensors |
 
 Expensive ops are further classified as:
 - **NonReorderable** (e.g., `WarpGroupDotOp`): has memory effects, so the
@@ -33,18 +33,20 @@ Expensive ops are further classified as:
   SMEM-operand read) marks the op's own boundary; it must **not** be treated as
   an intervening memory effect when deciding whether two expensive ops can be
   grouped (see Step 1), otherwise consecutive WGMMAs never group.
-- **PureArithmetic** (e.g., `math::ExpOp`): memory-effect-free, so the
-  boundary extends forward to the next op with memory effects.
+- **PureArithmetic** (e.g., `math::ExpOp`, pure SFU `.approx` inline
+  asm): memory-effect-free, so the boundary extends forward to the next op
+  with memory effects.
 
 ## Named Barrier Allocation
 
-Named barriers use indices **7 through 15** (indices 0-6 are reserved for
-producer-consumer mbarriers and warp group sync). Each ping-pong region
-consumes **two** barrier indices — one for "ping" and one for "pong".
+Ping-pong uses the shared compiler named-barrier pool. IDs 0 and 1 are fixed
+for the default warp group and switch loop, and ID 2 is fixed for the first
+worker partition. Additional worker partitions reserve IDs from the pool
+before optional optimizations. User and existing compiler IDs are then
+removed, and each ping-pong region atomically requests two remaining IDs.
 
-Maximum concurrent ping-pong regions: **(15 - 7 + 1) / 2 = 4** (pairs
-`{7,8}`, `{9,10}`, `{11,12}`, `{13,14}`). If barriers are exhausted, the
-region is silently skipped.
+If the pool is exhausted, or if a dynamic user ID prevents the compiler from
+proving which IDs are free, the region is silently skipped.
 
 ## `doPingPongPrep` Algorithm
 
