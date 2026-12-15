@@ -48,6 +48,12 @@ static cl::opt<bool> ScalarizePackedFOps(
     cl::desc("scalarize FP32 arithmetic pairs with only one used lane"),
     cl::init(false));
 
+static cl::opt<bool> ScalarizePackedI16Adds(
+    "scalarize-packed-i16-adds",
+    cl::desc("scalarize i8/i16 vector adds/saturating-adds of a constant, "
+             "div/rem and truncs of a constant add/sub"),
+    cl::init(false));
+
 namespace {
 static std::function<Error(Module *)> makeOptimizingPipeline() {
   return [](Module *m) -> Error {
@@ -70,6 +76,10 @@ static std::function<Error(Module *)> makeOptimizingPipeline() {
       fpm.addPass(BreakStructPhiNodesPass());
     if (ScalarizePackedFOps) {
       fpm.addPass(ScalarizePackedFOpsPass());
+      fpm.addPass(InstSimplifyPass());
+    }
+    if (ScalarizePackedI16Adds) {
+      fpm.addPass(ScalarizePackedI16AddsPass());
       fpm.addPass(InstSimplifyPass());
     }
     mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));

@@ -1,4 +1,3 @@
-import json
 import os
 import pytest
 import shutil
@@ -10,7 +9,6 @@ from triton._internal_testing import is_hip
 
 from pathlib import Path
 
-from triton.backends import backends
 from triton.backends.compiler import GPUTarget
 
 
@@ -172,7 +170,6 @@ def test_read_env(truthy, falsey, fresh_knobs_including_libraries, monkeypatch):
 
 
 def _register_pressure_scheduler_kernel():
-    from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
 
     compiler.llvm.init_targets()
@@ -213,7 +210,6 @@ def test_nvidia_register_pressure_scheduler_hook(link_hip_first, fresh_triton_ca
 
 
 def _nvidia_short_pointer_kernel():
-    from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
 
     compiler.llvm.init_targets()
@@ -234,7 +230,6 @@ define ptx_kernel void @short_pointer_kernel(ptr addrspace(1) %out, i64 %offset)
 @pytest.mark.skipif(is_hip(), reason="NVPTX code generation is unavailable on AMD")
 @pytest.mark.parametrize("link_hip_first", [False, True])
 def test_nvidia_short_pointer_option(link_hip_first, fresh_triton_cache):
-    from triton.backends.compiler import GPUTarget
 
     if link_hip_first:
         # HIP linking resets every LLVM command-line option.
@@ -256,7 +251,6 @@ def test_nvidia_short_pointer_option(link_hip_first, fresh_triton_cache):
 
 
 def _compile_empty_hip_kernel(arch, warp_size):
-    from triton.backends.compiler import GPUTarget
 
     @triton.jit
     def empty_kernel():
@@ -286,7 +280,6 @@ def _amd_scheduler_kernel():
 
 
 def test_amd_llvm_options_concurrent():
-    from triton.backends.compiler import GPUTarget
     from triton.backends.amd import compiler
 
     compiler.llvm.init_targets()
@@ -459,8 +452,7 @@ def test_nvidia_tool_probe_reports_reason(tmp_path):
     assert reason == "no such file"
 
     # The case that motivated this: present and executable, but killed at exec.
-    broken = _fake_tool(tmp_path / "broken",
-                        'sys.stderr.write("undefined symbol: unw_backtrace\\n"); sys.exit(127)')
+    broken = _fake_tool(tmp_path / "broken", 'sys.stderr.write("undefined symbol: unw_backtrace\\n"); sys.exit(127)')
     tool, reason = probe(str(broken))
     assert tool is None
     assert "exited with status 127" in reason
