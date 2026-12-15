@@ -24,6 +24,13 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
 * The epilogue stores 16 bytes per lane. ``SPLIT > 1`` writes FP32 partials
   that ``_reduce_partials`` sums in split order, so results do not depend on
   scheduling.
+
+The copies cost per 16-byte lane, and the ``fp6_packed`` stage form spends a
+third more lanes than the data needs (8 ignored bytes per 24). For the shapes
+in ``_DENSE_CONFIGS``, ``_gemm_mxfp6_short_m_dense`` instead moves K tiles in
+pairs as dense 192-byte rows (twelve full lanes, no A rows past M) and reads
+operands with uint64 gathers whose result is pinned to the MFMA operand
+layout (this needs the ``local_gather`` result-layout fix in the compiler).
 """
 
 import torch
@@ -196,6 +203,28 @@ def _read_operands(a_s, b_s, t: tl.constexpr, BM: tl.constexpr, NSUB: tl.constex
 
 
 @triton.jit
+def _store_tile(accs, C, WS, pn, split, M: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                NSUB: tl.constexpr, SPLIT: tl.constexpr, WM: tl.constexpr, mma: tl.constexpr):
+    """Store the ``NSUB`` (BM, 32) accumulators of column block ``pn``: BF16 output, or split ``split``'s FP32
+    partial."""
+    st_lay: tl.constexpr = _store_layout(BM, WM)
+    st32: tl.constexpr = _store_layout(BM, WM, 4)
+    cm = tl.arange(0, BM)[:, None]
+    for j in tl.static_range(NSUB):
+        acc = tlx.require_layout(accs[j], mma)
+        cn = pn * BN + 32 * j + tl.arange(0, 32)[None, :]
+        mask = (cm < M) & (cn < N)
+        if SPLIT > 1:
+            tlx.buffer_store(tlx.require_layout(acc, st32), WS + split.to(tl.int64) * M * N,
+                             tlx.require_layout(cm * N + cn, st32), mask=tlx.require_layout(mask, st32))
+        else:
+            # 16-byte stores: each lane writes 8 consecutive columns of one row.
+            val = tlx.require_layout(acc.to(tl.bfloat16), st_lay)
+            offs = tlx.require_layout(cm * N + cn, st_lay)
+            tlx.buffer_store(val, C, offs, mask=tlx.require_layout(mask, st_lay))
+
+
+@triton.jit
 def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
                         BN: tl.constexpr, BNB: tl.constexpr, TILES: tl.constexpr, NBUF: tl.constexpr,
                         SPLIT: tl.constexpr, KTS: tl.constexpr, SC: tl.constexpr, BLOCKED: tl.constexpr,
@@ -334,21 +363,206 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
             a = a_next
             bs = bs_next
 
-    st_lay: tl.constexpr = _store_layout(BM, WM)
-    st32: tl.constexpr = _store_layout(BM, WM, 4)
-    cm = tl.arange(0, BM)[:, None]
+    _store_tile(accs, C, WS, pn, split, M, N, BM, BN, NSUB, SPLIT, WM, mma)
+
+
+@triton.constexpr_function
+def _dense_idx_layout(rows, wm, is_a):
+    """Word image (1, rows * 16) of a dot operand: element e = 16 * row + 4 * chunk + i.
+
+    Lanes hold rows 0..15 and the four 32-value chunks of a K tile; registers hold a chunk's words (word 3
+    repeats word 2: the operand's 8 ignored bytes) and the remaining row bits. A rows are split over the
+    waves, B rows (output columns) are broadcast to them.
+    """
+    rb = rows.bit_length() - 1
+    nw = wm.bit_length() - 1
+    lane = [16, 32, 64, 128, 4, 8]
+    if is_a:
+        warp = [16 << (4 + i) for i in range(nw)]
+        regs = [1, 2] + [16 << b for b in range(4 + nw, rb)]
+    else:
+        warp = [0] * nw
+        regs = [1, 2] + [16 << b for b in range(4, rb)]
+    thread = lane + warp
+    return tlx.layout(shape=(tuple([2] * len(thread)), tuple([2] * len(regs))), stride=(tuple(thread), tuple(regs)))
+
+
+@triton.jit
+def _bytes_of(w):
+    """(..., 8) bytes of uint64 words, [..., a, b, c] = byte 4a + 2b + c."""
+    b0 = (w & 0xFF).to(tl.uint8)
+    b1 = ((w >> 8) & 0xFF).to(tl.uint8)
+    b2 = ((w >> 16) & 0xFF).to(tl.uint8)
+    b3 = ((w >> 24) & 0xFF).to(tl.uint8)
+    b4 = ((w >> 32) & 0xFF).to(tl.uint8)
+    b5 = ((w >> 40) & 0xFF).to(tl.uint8)
+    b6 = ((w >> 48) & 0xFF).to(tl.uint8)
+    b7 = ((w >> 56) & 0xFF).to(tl.uint8)
+    even = tl.join(tl.join(b0, b4), tl.join(b2, b6))
+    odd = tl.join(tl.join(b1, b5), tl.join(b3, b7))
+    return tl.join(even, odd)
+
+
+@triton.jit
+def _dense_copy_stage(D, dst_w: tl.constexpr, ROWS: tl.constexpr, src, KW: tl.constexpr, row_limit, k_lim,
+                      CW: tl.constexpr):
+    """Copy a pair stage (K tiles 2s, 2s + 1) of ``ROWS`` rows into words ``dst_w ..`` of ``D``.
+
+    A row is 24 words (192 B, twelve 16-B lanes) in four 48-B blocks rotated by ``(row % 16) // 4``, so the
+    K chunk read by 16 consecutive rows spreads over the LDS banks. Copies run in CW-word slices (one lane
+    per thread), which must start at a multiple of their size. Masked lanes (rows past ``row_limit``, K
+    tiles past ``k_lim``) read out of bounds and land as zeros.
+    """
+    W: tl.constexpr = -(-(ROWS * 24) // CW) * CW
+    for i in tl.static_range(W // CW):
+        e = tl.arange(0, CW)[None, :]
+        q = (CW * i) // 2 + e // 2
+        r = q // 12
+        sl = q % 12
+        b = (sl // 3 + 4 - (r % 16) // 4) % 4
+        off = r * KW + (3 * b + sl % 3) * 2 + e % 2
+        mask = (r < row_limit) & (b // 2 < k_lim)
+        tlx.buffer_load_to_local(tlx.local_slice(D, [0, dst_w + CW * i], [1, CW]), src, off, mask=mask,
+                                 other=tl.zeros_like(off).to(tl.uint64))
+
+
+@triton.jit
+def _dense_operand(D, base: tl.constexpr, t: tl.constexpr, ROWS: tl.constexpr, LAY: tl.constexpr):
+    """K tile ``t`` (0 or 1) of the pair stage at word ``base`` as (ROWS, 128) fp6_packed bytes."""
+    e = tlx.require_layout(tl.arange(0, ROWS * 16)[None, :], LAY)
+    r = e // 16
+    j = e % 16
+    c = j // 4
+    idx = base + 24 * r + 6 * ((2 * t + c // 2 + (r % 16) // 4) % 4) + 3 * (c % 2) + tl.minimum(j % 4, 2)
+    words = tl.reshape(tlx.local_gather(D, tlx.require_layout(idx, LAY), 1), (ROWS, 16))
+    return tl.reshape(_bytes_of(words), (ROWS, 128))
+
+
+@triton.jit
+def _dense_operands(D, abase: tl.constexpr, bbase: tl.constexpr, t: tl.constexpr, BM: tl.constexpr,
+                    NSUB: tl.constexpr, lay_a: tl.constexpr, lay_b: tl.constexpr, dot_a: tl.constexpr,
+                    dot_b: tl.constexpr):
+    a = tlx.require_layout(_dense_operand(D, abase, t, BM, lay_a), dot_a)
+    bs = tl.tuple([])
     for j in tl.static_range(NSUB):
-        acc = tlx.require_layout(accs[j], mma)
-        cn = pn * BN + 32 * j + tl.arange(0, 32)[None, :]
-        mask = (cm < M) & (cn < N)
-        if SPLIT > 1:
-            tlx.buffer_store(tlx.require_layout(acc, st32), WS + split.to(tl.int64) * M * N,
-                             tlx.require_layout(cm * N + cn, st32), mask=tlx.require_layout(mask, st32))
-        else:
-            # 16-byte stores: each lane writes 8 consecutive columns of one row.
-            val = tlx.require_layout(acc.to(tl.bfloat16), st_lay)
-            offs = tlx.require_layout(cm * N + cn, st_lay)
-            tlx.buffer_store(val, C, offs, mask=tlx.require_layout(mask, st_lay))
+        bs += tl.tuple([tlx.require_layout(tl.trans(_dense_operand(D, bbase + 768 * j, t, 32, lay_b)), dot_b)])
+    return a, bs
+
+
+@triton.jit
+def _gemm_mxfp6_short_m_dense(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                              BM: tl.constexpr, BN: tl.constexpr, BNB: tl.constexpr, NBUF: tl.constexpr,
+                              SPLIT: tl.constexpr, KTS: tl.constexpr, SC: tl.constexpr, BLOCKED: tl.constexpr,
+                              A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, DW: tl.constexpr, SAW: tl.constexpr,
+                              SBW: tl.constexpr, CHUNK: tl.constexpr, PAD_SCALES: tl.constexpr,
+                              WM: tl.constexpr = 4):
+    """``_gemm_mxfp6_short_m`` with dense operand stages: K tiles move in pairs, 96 B per row and K tile.
+
+    ``A`` and ``B`` are uint64 views. Each pair stage is copied with full 16-B lanes (A rows past M are not
+    copied at all) into one (1, DW) uint64 buffer, A stages first, and operands are read with uint64
+    gathers. The next K tile's operands are read while the current tile's MFMAs run; a stage's slot is
+    refilled as soon as its last tile's operands are in registers.
+    """
+    THREADS: tl.constexpr = 64 * WM
+    NSUB: tl.constexpr = BN // 32
+    KT: tl.constexpr = K // 128
+    NS: tl.constexpr = KTS // 2
+    KW: tl.constexpr = K // 8
+    GN: tl.constexpr = triton.cdiv(N, BN)
+    A_ROWS: tl.constexpr = M if M < BM else BM
+    BBASE: tl.constexpr = NBUF * SAW
+    tl.static_assert(KTS % 2 == 0 and BN % 32 == 0 and BN <= BNB and NBUF >= 2)
+    pid = tl.program_id(0)
+    pn = pid % GN
+    split = pid // GN
+    kt0 = split * KTS
+    n_tiles = tl.minimum(KT - kt0, KTS)
+    mma: tl.constexpr = tlx.amd_mfma_layout(4, [16, 16, 128], True, [WM, 1])
+    dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=32)
+    dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=32)
+    lay_a: tl.constexpr = _dense_idx_layout(BM, WM, True)
+    lay_b: tl.constexpr = _dense_idx_layout(32, WM, False)
+    D = tlx.local_alloc((1, DW), tl.uint64, 1)[0]
+
+    if BLOCKED:
+        sa_bases: tl.constexpr = _blocked_scale_bases(BM, SC)
+        sb_bases: tl.constexpr = _blocked_scale_bases(BNB, SC)
+        s_pad: tl.constexpr = [[1024, 16]]
+    else:
+        sa_bases: tl.constexpr = _rowmajor_bases(BM, SC)
+        sb_bases: tl.constexpr = _rowmajor_bases(BNB, SC)
+        s_pad: tl.constexpr = [[256, 4]]
+    if PAD_SCALES:
+        sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(s_pad, sa_bases, [BM, SC])
+        sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(s_pad, sb_bases, [BNB, SC])
+    else:
+        sa_lds: tl.constexpr = tlx.shared_linear_layout_encoding(sa_bases, [], alignment=16)
+        sb_lds: tl.constexpr = tlx.shared_linear_layout_encoding(sb_bases, [], alignment=16)
+    sa_s = tlx.local_view(tlx.local_alloc((BM, SC), tl.uint8, 1, layout=sa_lds), 0)
+    sb_s = tlx.local_view(tlx.local_alloc((BNB, SC), tl.uint8, 1, layout=sb_lds), 0)
+    if KT % KTS != 0:
+        tlx.local_store(sa_s, tl.full((BM, SC), 127, tl.uint8))
+        tlx.local_store(sb_s, tl.full((BNB, SC), 127, tl.uint8))
+    _copy_scales(sa_s, SA, 0, M, kt0, BM, SC, K, THREADS, BLOCKED, False)
+    _copy_scales(sb_s, SB, pn * BN, tl.minimum(N - pn * BN, BN), kt0, BNB, SC, K, THREADS, BLOCKED, False)
+    tlx.async_load_commit_group()
+
+    b_rows = tl.minimum(N - pn * BN, BN)
+    a_src = A + kt0 * 12
+    b_src = B + pn.to(tl.int64) * BN * KW + kt0 * 12
+    for s in tl.static_range(NBUF):
+        if s < NS:
+            _dense_copy_stage(D, BBASE + s * SBW, BN, b_src + s * 24, KW, b_rows, n_tiles - 2 * s, 2 * THREADS)
+            _dense_copy_stage(D, s * SAW, A_ROWS, a_src + s * 24, KW, M, n_tiles - 2 * s, 2 * THREADS)
+        tlx.async_load_commit_group()
+    tlx.async_load_wait_group(NBUF - 1)
+    tl.debug_barrier()
+    CT: tl.constexpr = SC // 4 if CHUNK == 0 else CHUNK
+    AHEAD: tl.constexpr = 2
+    sa_lay: tl.constexpr = _scale_regs_layout(BM, 4 * CT, True, WM)
+    sb_lay: tl.constexpr = _scale_regs_layout(BNB, 4 * CT, False, WM)
+    sa_ch = tl.tuple([tlx.local_load(tlx.local_slice(sa_s, [0, 0], [BM, 4 * CT]), layout=sa_lay, relaxed=True)])
+    sb_ch = tl.tuple([tlx.local_load(tlx.local_slice(sb_s, [0, 0], [BNB, 4 * CT]), layout=sb_lay, relaxed=True)])
+
+    a, bs = _dense_operands(D, 0, BBASE, 0, BM, NSUB, lay_a, lay_b, dot_a, dot_b)
+    accs = tl.tuple([tl.zeros((BM, 32), tl.float32) for _ in range(NSUB)])
+    for t in tl.static_range(KTS):
+        s = t // 2
+        if CHUNK > 0 and t % CT == CT - AHEAD and t + AHEAD < KTS:
+            sa_ch += tl.tuple([
+                tlx.local_load(tlx.local_slice(sa_s, [0, 4 * (t + AHEAD)], [BM, 4 * CT]), layout=sa_lay, relaxed=True)
+            ])
+            sb_ch += tl.tuple([
+                tlx.local_load(tlx.local_slice(sb_s, [0, 4 * (t + AHEAD)], [BNB, 4 * CT]), layout=sb_lay, relaxed=True)
+            ])
+        if t % 2 == 1 and t + 1 < KTS:
+            # Tile t's operands are in registers: refill its stage's slot.
+            if s + NBUF < NS:
+                _dense_copy_stage(D, BBASE + (s % NBUF) * SBW, BN, b_src + (s + NBUF) * 24, KW, b_rows,
+                                  n_tiles - 2 * (s + NBUF), 2 * THREADS)
+                _dense_copy_stage(D, (s % NBUF) * SAW, A_ROWS, a_src + (s + NBUF) * 24, KW, M,
+                                  n_tiles - 2 * (s + NBUF), 2 * THREADS)
+            tlx.async_load_commit_group()
+        if t % 2 == 0 and t + 1 < KTS:
+            a_n, bs_n = _dense_operands(D, (s % NBUF) * SAW, BBASE + (s % NBUF) * SBW, 1, BM, NSUB, lay_a, lay_b,
+                                        dot_a, dot_b)
+        sa = tlx.extract_slice(sa_ch[t // CT], [BM, 4], [0, 4 * (t % CT)])
+        new = tl.tuple([])
+        for j in tl.static_range(NSUB):
+            sb = tlx.extract_slice(sb_ch[t // CT], [32, 4], [32 * j, 4 * (t % CT)])
+            new += tl.tuple([tlx.dot_scaled(a, sa, A_FORMAT, bs[j], sb, B_FORMAT, accs[j], fp6_packed=True)])
+        accs = new
+        if t % 2 == 1 and t + 1 < KTS:
+            # Wait for stage s + 1, synchronize so every wave's copies have landed, read its first tile.
+            tlx.async_load_wait_group(NBUF - 1)
+            tl.debug_barrier()
+            a_n, bs_n = _dense_operands(D, ((s + 1) % NBUF) * SAW, BBASE + ((s + 1) % NBUF) * SBW, 0, BM, NSUB,
+                                        lay_a, lay_b, dot_a, dot_b)
+        if t + 1 < KTS:
+            a = a_n
+            bs = bs_n
+
+    _store_tile(accs, C, WS, pn, split, M, N, BM, BN, NSUB, SPLIT, WM, mma)
 
 
 @triton.jit
@@ -375,6 +589,48 @@ _CONFIGS = {
     (3584, 25600): (128, 1, 3, 9),
     (3072, 18048): (96, 1, 4, 8),
 }
+
+
+# Shapes routed to the dense-stage kernel: (N, K) -> {M bound: (BN, NBUF, SPLIT)}.
+_DENSE_CONFIGS = {
+    (15360, 3584): {96: (64, 3, 1), 128: (64, 2, 1)},
+}
+
+
+def _dense_config(M, N, K):
+    for bound, cfg in sorted(_DENSE_CONFIGS.get((N, K), {}).items()):
+        if M <= bound:
+            return cfg
+    return None
+
+
+def _launch_dense(a, a_scale, b, b_scale, out, a_format, b_format, blocked, config, scale_chunk):
+    M, K = a.shape
+    N = b.shape[0]
+    bn, nbuf, split = config[:3]
+    wm = 4
+    kt = K // 128
+    kts = triton.cdiv(triton.cdiv(kt, split), 2) * 2
+    split = triton.cdiv(kt, kts)
+    bm = 64 if M <= 64 else 128
+    bnb = triton.next_power_of_2(max(bn, 64))
+    sc = triton.next_power_of_2(4 * kts)
+    cw = 128 * wm
+    saw = triton.cdiv(min(M, bm) * 24, cw) * cw
+    sbw = triton.cdiv(bn * 24, cw) * cw
+    # A rows past M read beyond their stage (into the B stages), not beyond the buffer.
+    dw = triton.next_power_of_2(nbuf * (saw + sbw) + max(0, (bm - min(M, bm)) * 24 - nbuf * sbw))
+    pad = dw * 8 + (bm + bnb) * sc * 257 // 256 <= _LDS_BYTES - 1024
+    chunk = 0 if scale_chunk == 0 else min(scale_chunk, sc // 4)
+    grid = (triton.cdiv(N, bn) * split, )
+    ws = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
+    _gemm_mxfp6_short_m_dense[grid](a.view(torch.uint64), b.view(torch.uint64), out, ws, a_scale.view(torch.uint8),
+                                    b_scale.view(torch.uint8), M, N, K, bm, bn, bnb, nbuf, split, kts, sc, blocked,
+                                    a_format, b_format, dw, saw, sbw, chunk, pad, wm, num_warps=wm, num_stages=1,
+                                    matrix_instr_nonkdim=16)
+    if split > 1:
+        _reduce_partials[(triton.cdiv(M * N, 2048), )](ws, out, M * N, split, 2048, num_warps=4)
+    return out
 
 
 def _default_config(M, N, K):
@@ -411,16 +667,21 @@ def supports(a, a_scale, b, b_scale, out):
 
 
 def mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format="e2m3", b_format="e3m2", blocked=False, config=None,
-                     scale_chunk=8):
+                     scale_chunk=8, dense=None):
     """``out = a @ b.T`` for M <= 128 (see the module docstring).
 
     ``a`` [M, K] and ``b`` [N, K] are dense-packed FP6 (K padded to the
     unpacked width), ``a_scale``/``b_scale`` natural [rows, K // 32] or, with
     ``blocked``, cuBLAS-blocked E8M0 scales. ``config`` overrides the tuned
-    ``(BN, TILES, NBUF, SPLIT[, num_warps])``.
+    ``(BN, TILES, NBUF, SPLIT[, num_warps])``, or with ``dense`` the dense
+    kernel's ``(BN, NBUF, SPLIT)``. ``dense`` (default: the shapes in
+    ``_DENSE_CONFIGS``) selects the dense-stage kernel.
     """
     M, K = a.shape
     N = b.shape[0]
+    dense_cfg = config if dense else (_dense_config(M, N, K) if dense is None and config is None else None)
+    if dense_cfg is not None:
+        return _launch_dense(a, a_scale, b, b_scale, out, a_format, b_format, blocked, dense_cfg, scale_chunk)
     bn, tiles, nbuf, split, wm, kts = _plan(M, N, K, config)
     bm = 64 if M <= 64 else 128
     bnb = triton.next_power_of_2(max(bn, 64))
