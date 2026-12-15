@@ -1,6 +1,7 @@
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx942' | FileCheck %s
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx942' | FileCheck %s --check-prefix=SCF
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx942' --triton-amdgpu-membar='gfx-arch=gfx942' | FileCheck %s --check-prefix=SCF
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar='gfx-arch=gfx1250' | FileCheck %s --check-prefix=NOMARKS
 
 #AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #A_SHARED = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
@@ -141,6 +142,64 @@ tt.func @distinct_slot_prefetch_after_async_wait(%A: !tt.ptr<f16>, %B: !tt.ptr<f
   // CHECK-NEXT: amdg.buffer_load_to_local
   %value = ttg.local_load %slot0_t {ttg.amdg.syncedViaAsyncWait = true} : !ttg.memdesc<32x128xf16, #A_SHARED_T, #ttg.shared_memory, mutable> -> tensor<32x128xf16, #AL>
   %async1 = amdg.buffer_load_to_local %B[%offset] into %slot1 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+
+// A barrier between an async copy and a read cannot order the copy's LDS write,
+// which only an async wait completes, so reads right after a copy into a slot
+// the analysis cannot tell apart get none, marked or not.
+// CHECK-LABEL: read_after_async_copy_needs_no_barrier
+// NOMARKS-LABEL: read_after_async_copy_needs_no_barrier
+tt.func @read_after_async_copy_needs_no_barrier(%A: !tt.ptr<f16>, %i: i32, %j: i32) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_i = ttg.memdesc_index %alloc[%i] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_j = ttg.memdesc_index %alloc[%j] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: amdg.buffer_load_to_local
+  // CHECK-NEXT: ttg.local_gather
+  // CHECK-NEXT: ttg.local_load
+  // CHECK-NEXT: ttg.local_gather
+  // CHECK-NEXT: tt.return
+  // NOMARKS: amdg.buffer_load_to_local
+  // NOMARKS-NEXT: ttg.barrier local
+  // NOMARKS-NEXT: ttg.local_gather
+  %async = amdg.buffer_load_to_local %A[%offset] into %slot_i : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %gather = ttg.local_gather %slot_j[%offset] {axis = 0 : i32} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  %load = ttg.local_load %slot_j : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> tensor<128x32xf16, #AL>
+  %marked = ttg.local_gather %slot_j[%offset] {axis = 0 : i32, ttg.amdg.syncedViaAsyncWait = true} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  tt.return
+}
+
+// The async wait still publishes the copy before an unmarked read of the slot.
+// CHECK-LABEL: async_wait_publishes_copy_before_unmarked_read
+tt.func @async_wait_publishes_copy_before_unmarked_read(%A: !tt.ptr<f16>) {
+  %c0_i32 = arith.constant 0 : i32
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot0 = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %async = amdg.buffer_load_to_local %A[%offset] into %slot0 : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %commit = ttg.async_commit_group tokens %async
+  %wait = amdg.async_wait %commit {num_inst = 0 : i32}
+  // CHECK: amdg.async_wait
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_gather
+  %gather = ttg.local_gather %slot0[%offset] {axis = 0 : i32} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  tt.return
+}
+
+// A refill of a slot the analysis cannot tell apart from one just read still
+// waits for the read.
+// CHECK-LABEL: refill_after_unmarked_gather
+tt.func @refill_after_unmarked_gather(%A: !tt.ptr<f16>, %i: i32, %j: i32) {
+  %offset = arith.constant dense<0> : tensor<128x32xi32, #AL>
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_i = ttg.memdesc_index %alloc[%i] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot_j = ttg.memdesc_index %alloc[%j] : !ttg.memdesc<2x128x32xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // CHECK: ttg.local_gather
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: amdg.buffer_load_to_local
+  %gather = ttg.local_gather %slot_j[%offset] {axis = 0 : i32} : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>, tensor<128x32xi32, #AL> -> tensor<128x32xf16, #AL>
+  %async = amdg.buffer_load_to_local %A[%offset] into %slot_i : !tt.ptr<f16>[tensor<128x32xi32, #AL>] -> <128x32xf16, #A_SHARED, #ttg.shared_memory, mutable>
   tt.return
 }
 

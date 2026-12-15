@@ -59,8 +59,9 @@ struct TritonAMDGPUMembar
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
-    ModuleMembarAnalysis membarPass(allocation, AMD::membarFilter,
-                                    AMD::getWarpLocalScratchSync());
+    ModuleMembarAnalysis membarPass(
+        allocation, AMD::getMembarFilter(targetInfo.useAsyncMarks()),
+        AMD::getWarpLocalScratchSync());
     membarPass.run<AMDMembarAnalysis>();
     // Reschedule local rendezvous while waits and memory effects are explicit,
     // before ConSan and LLVM lowering.

@@ -134,6 +134,23 @@ bool filterWarpLocalScratchReuse(Operation *op1, Operation *op2,
   return mlir::isCvtDimSync(srcTy, dstTy, warp);
 }
 
+// With asyncmark tracking (CDNA3/CDNA4), buffer_load_to_local and
+// async_copy_global_to_local lower to async LDS DMA
+// (llvm.amdgcn.*.load.async.lds). Only an async wait (wait.asyncmark) completes
+// its LDS write: LLVM leaves async LDS DMA out of the waits it emits for a
+// release fence, so a workgroup barrier issued between the copy and a later
+// read waits for nothing the copy wrote. The barrier that publishes the copy
+// after its async wait comes from the wait's completion state, not from this
+// edge, so the RAW edge from the copy to any LDS read can be dropped.
+bool filterReadAfterAsyncCopy(Operation *op1, Operation *op2, bool op1IsRead,
+                              bool op2IsRead) {
+  if (op1IsRead || !op2IsRead ||
+      op2->hasTrait<mlir::OpTrait::GlobalToLocalCopyTrait>())
+    return false;
+  return isa<triton::amdgpu::BufferLoadToLocalOp,
+             triton::gpu::AsyncCopyGlobalToLocalOp>(op1);
+}
+
 bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
   auto isLDSMemoryBarrierOp = [](Operation *op) {
     if (llvm::isa<triton::amdgpu::InitBarrierOp,
@@ -158,6 +175,18 @@ bool membarFilter(Operation *op1, Operation *op2, bool /*op1IsRead*/,
                   const AllocationSlice &, const AllocationSlice &) {
   return (filterAsyncLocalLoadsDependencies(op1, op2, allocation) ||
           filterLDSMemoryBarriersDependencies(op1, op2));
+}
+
+MembarFilterFn getMembarFilter(bool copiesCompleteOnlyAtAsyncWait) {
+  return [copiesCompleteOnlyAtAsyncWait](
+             Operation *op1, Operation *op2, bool op1IsRead, bool op2IsRead,
+             Allocation *allocation, const AllocationSlice &slice1,
+             const AllocationSlice &slice2) {
+    return membarFilter(op1, op2, op1IsRead, op2IsRead, allocation, slice1,
+                        slice2) ||
+           (copiesCompleteOnlyAtAsyncWait &&
+            filterReadAfterAsyncCopy(op1, op2, op1IsRead, op2IsRead));
+  };
 }
 
 MembarScratchSync getWarpLocalScratchSync() {
