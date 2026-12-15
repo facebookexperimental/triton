@@ -230,7 +230,7 @@ def moe_mxfp4_a16w4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, exp
     y = torch.empty((num_valid, H), dtype=torch.bfloat16, device=dev)
     if use_decode:
         sorted_ids, expert_ids, num_post = _align(ids, E, expert_start, _DECODE_BLOCK_M)
-        c1, c2 = _decode.pick_config(T, I, E)
+        c1, c2 = _decode.pick_config(T, I, E, H)
         inter = torch.empty((num_valid, I), dtype=torch.bfloat16, device=dev)
         _decode.launch(x.contiguous(), w13, w13_scale, inter, sorted_ids, expert_ids, num_post, num_valid, I, K, topk,
                        True, c1, _DECODE_BLOCK_M)
