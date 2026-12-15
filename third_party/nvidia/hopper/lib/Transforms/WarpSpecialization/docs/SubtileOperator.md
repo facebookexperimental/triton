@@ -243,8 +243,7 @@ two consumer shapes:
   (verifier: `arith.trunci ... destroyed but still has uses`); (b) the flat
   consumer's `consumer_release` must be routed off its own per-token consumer, not
   the group-wide `tailConsumer` (which the straddle resolves to the region itself,
-  misrouting the release into the producer partition and dropping it). See bug #10
-  in the partition-scheduler rules and
+  misrouting the release into the producer partition and dropping it). See
   `test/Hopper/WarpSpecialization/ws_subtiled_inside_outside_channel.mlir`.
 - **Same-task interleaved** (`separate_epilogue_store=False`): the producer
   `local_store` and its consumer `async_tma_copy_local_to_global` or
@@ -284,9 +283,9 @@ two consumer shapes:
   the in-body math collapses all subtiles onto one physical slot (`bufferIdx == 0`,
   alternating phase), and the skipped sibling per-tile allocs
   (`AllocChannel::collapsedSiblingAllocs`) are erased after the rewire. Omitting
-  any of this leaves the sibling staging alloc live → SMEM OOM (bug #13).
+  any of this leaves the sibling staging alloc live → SMEM OOM.
   Per-data-partition separation of the shared physical staging buffer is done in
-  the memory planner (cross-partition staging split). See bug #11.
+  the memory planner (cross-partition staging split).
 
 Before `doTokenLowering` runs, all SubtiledRegionOps containing NVWS ops
 are inlined via `lowerSubtiledRegion`. This puts the NVWS ops in flat IR
@@ -306,7 +305,7 @@ hardware `WaitBarrierOp`/`ArriveBarrierOp`.
 | `test/Hopper/WarpSpecialization/ws_token_lowering_subtiled_region.mlir` | Token lowering with SubtiledRegionOps inside warp_specialize |
 | `test/Hopper/WarpSpecialization/ws_code_partition_subtiled_region.mlir` | Code partition with SMEM channels between SubtiledRegionOps |
 | `test/Hopper/WarpSpecialization/ws_code_partition_subtiled_region_inbody.mlir` | Both-endpoints-subtiled in-body SMEM rotation (DP=1, buffer.copy=3) |
-| `test/Hopper/WarpSpecialization/ws_code_partition_subtiled_region_inbody_copy1.mlir` | Both-endpoints-subtiled in-body SMEM rotation (DP=1, buffer.copy=1: single-slot collapse + sibling erase, bug #13) |
+| `test/Hopper/WarpSpecialization/ws_code_partition_subtiled_region_inbody_copy1.mlir` | Both-endpoints-subtiled in-body SMEM rotation (DP=1, buffer.copy=1: single-slot collapse + sibling erase) |
 | `test/Hopper/WarpSpecialization/ws_subtiled_region_inside_outside.mlir` | Asymmetric inside→outside (flat consumer) channel |
 | `test/Hopper/WarpSpecialization/ws_subtiled_inside_outside_channel.mlir` | Inside→outside STRADDLE, single-copy distinct buffers: dominance anchor + per-tile producer token + per-token consumer release (addmm EPI=2, `separate_epilogue_store`, non-early-TMA) |
 | `test/Hopper/WarpSpecialization/ws_subtiled_region_dp2_both_subtiled.mlir` | Both-endpoints-subtiled DP=2: cross-partition staging split + channel collapse |

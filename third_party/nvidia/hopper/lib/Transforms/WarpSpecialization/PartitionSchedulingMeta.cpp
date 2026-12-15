@@ -1588,7 +1588,7 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   //
   // Returning nullopt leaves the loop without partitions. That is only a clean
   // bail-out while this is the function's only WS loop: the no-partition gate
-  // in WarpSpecialization.cpp (partition-scheduler bug #22) checks the whole
+  // in WarpSpecialization.cpp checks the whole
   // function, so it does not fire when another WS loop in the same function
   // did get partitions.
   bool createsEpilogue = createsEpiloguePartition(categorizer, localSchedOpts);

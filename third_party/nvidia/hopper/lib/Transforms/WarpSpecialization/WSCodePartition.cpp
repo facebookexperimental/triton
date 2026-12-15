@@ -4656,8 +4656,7 @@ LogicalResult insertAsyncComm(
             LDBG("Insert ProducerCommitOp " << masterChannel->uniqID << " ");
             producerCommitPoint->dump();
           });
-          // Tag the commit with the producer task, not the consuming MMA's
-          // (see partition-scheduler-bugs.md #43).
+          // Tag the commit with the producer task, not the consuming MMA's.
           builder.setAsynTaskIdsFromArray(masterChannel->relation.first);
           builder.setInsertionPointAfter(producerCommitPoint);
           builder.setLoopScheduleInfoFromOp(producerCommitPoint);
@@ -5960,7 +5959,7 @@ namespace {
 // impact), and reuse is realized.
 //
 // Cross-tile ordering is enforced by the Step 7.5 barrier inserted earlier in
-// doCodePartition (bug #9 / D109859261). Because the staging aliases the host
+// doCodePartition (D109859261). Because the staging aliases the host
 // operand SMEM, on the persistent (outer-tile) path the next tile's operand
 // load must not overwrite that SMEM until the previous tile's staging TMA store
 // has drained. That write-after-read edge uses a dedicated single-buffered

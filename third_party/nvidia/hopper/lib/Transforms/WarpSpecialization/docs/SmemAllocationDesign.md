@@ -119,8 +119,7 @@ cross-tile WAR token cannot order.
 
 > Earlier revision: a budget-gated revert here silently downgraded the
 > cross-stage `q` buffer to a single copy and deadlocked `_attn_bwd_persist`
-> (FA backward, `ws_persistent`, early-TMA). See
-> `.llms/rules/partition-scheduler-bugs.md` #8.
+> (FA backward, `ws_persistent`, early-TMA).
 
 ### Phase 3: Classify and Prioritize
 
