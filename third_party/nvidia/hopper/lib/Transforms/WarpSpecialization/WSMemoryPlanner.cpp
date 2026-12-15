@@ -8,7 +8,9 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
+#include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -32,6 +34,8 @@
 #define DEBUG_TYPE "nvgpu-ws-memory-planner"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
+
+namespace ttnvws = mlir::triton::nvws;
 
 // Environment variable to dump DOT files: TRITON_DUMP_WS_GRAPHS
 // When set to a directory path, dumps visualization files there.
@@ -188,6 +192,8 @@ static Operation *findOriginalLoadForChannel(Channel *ch) {
   Operation *srcOp = ch->getSrcOp();
   if (!srcOp)
     return nullptr;
+  if (isa<ttnvws::DescriptorLoadOp>(srcOp))
+    return srcOp;
   if (auto storeOp = dyn_cast<ttg::LocalStoreOp>(srcOp))
     return findOriginalLoadOp(storeOp.getSrc());
   return nullptr;
@@ -904,16 +910,18 @@ getWSBufferUsageOrder(const WSBuffer &buf, SmallVector<Channel *> &channels,
 /// Parsed channel annotation from tt.autows JSON on an MMA op.
 /// Two forms:
 ///   "opndA,smem,2,0"  → full pin: memType=smem, numCopies=2, bufferId=0.
+///   "opndA,tmem,1,0,64" → full pin with an explicit TMEM column offset.
 ///   "opndA,smem"      → memtype-only: mark the operand's memory space
 ///   (consumed
 ///                       by PromoteLHSToTMem for opndA promotion) and let the
 ///                       memory planner decide copies/id/grouping. hasBufferPin
 ///                       is false and numCopies/bufferId are unset.
 struct ChannelAnnotation {
-  std::string operand;      // "opndA", "opndB", "opndD", or scaled-MMA scales
-  std::string memType;      // "smem", "tmem"
-  unsigned numCopies = 0;   // valid only if hasBufferPin
-  unsigned bufferId = 0;    // valid only if hasBufferPin
+  std::string operand;    // "opndA", "opndB", "opndD", or scaled-MMA scales
+  std::string memType;    // "smem", "tmem"
+  unsigned numCopies = 0; // valid only if hasBufferPin
+  unsigned bufferId = 0;  // valid only if hasBufferPin
+  std::optional<unsigned> bufferOffset; // optional TMEM column offset
   bool hasBufferPin = true; // false for memtype-only ("opndA,smem") annotations
 };
 
@@ -972,16 +980,17 @@ parseChannelAnnotations(Operation *parentOp) {
       auto str = elem.getAsString();
       if (!str)
         continue;
-      SmallVector<StringRef, 4> parts;
+      SmallVector<StringRef, 5> parts;
       StringRef(*str).split(parts, ',');
-      // Two accepted forms: full pin "opnd,mem,copies,id" (4 fields) or
-      // memtype-only "opnd,mem" (2 fields — planner decides copies/id).
-      if (parts.size() != 4 && parts.size() != 2)
+      // Three accepted forms: full pin "opnd,mem,copies,id" (4 fields),
+      // full TMEM pin with column offset (5 fields), or memtype-only
+      // "opnd,mem" (2 fields — planner decides copies/id).
+      if (parts.size() != 5 && parts.size() != 4 && parts.size() != 2)
         continue;
       ChannelAnnotation ann;
       ann.operand = parts[0].str();
       ann.memType = parts[1].str();
-      ann.hasBufferPin = (parts.size() == 4);
+      ann.hasBufferPin = (parts.size() >= 4);
       if (ann.hasBufferPin) {
         std::optional<unsigned> numCopies =
             parseUnsignedAnnotationField(parts[2]);
@@ -994,6 +1003,14 @@ parseChannelAnnotations(Operation *parentOp) {
         }
         ann.numCopies = *numCopies;
         ann.bufferId = *bufferId;
+        if (parts.size() == 5) {
+          ann.bufferOffset = parseUnsignedAnnotationField(parts[4]);
+          if (!ann.bufferOffset) {
+            LDBG("WARNING: invalid buffer offset in channel annotation '"
+                 << *str << "'");
+            continue;
+          }
+        }
       }
 
       // Validate operand name.
@@ -1238,12 +1255,7 @@ static bool isSmemTMAChannel(Operation *alloc,
     return false;
   if (isa<ttng::AsyncTMACopyGlobalToLocalOp>(srcOp))
     return true;
-  if (auto storeOp = dyn_cast<ttg::LocalStoreOp>(srcOp)) {
-    Value stored = storeOp.getSrc();
-    if (auto *defOp = stored.getDefiningOp())
-      return isa<tt::DescriptorLoadOp>(defOp);
-  }
-  return false;
+  return isa<ttnvws::DescriptorLoadOp>(srcOp);
 }
 
 /// Helper to read the loop.stage attribute from an op. Returns -1 if absent.
@@ -1310,6 +1322,41 @@ static unsigned getSmemCrossStageDepth(Operation *alloc,
   return static_cast<unsigned>(maxStage - minStage + 1);
 }
 
+/// Derive the minimum ring depth for which every statically visible consumer
+/// releases generation g before the producer can reuse its slot. Stage span
+/// proves the ordinary case. A data-partitioned MMAv5 loop with a single
+/// accumulator generation deliberately overlaps all configured pipeline
+/// generations, so its TMA operands require the full configured depth.
+///
+/// This is a schedule/topology proof only. In particular, modulo II and
+/// latency estimates must not influence this correctness floor.
+static unsigned getStaticSmemCopySafetyFloor(Operation *alloc,
+                                             SmallVector<Channel *> &channels,
+                                             unsigned configuredDepth) {
+  unsigned floor = getSmemCrossStageDepth(alloc, channels);
+  if (!isSmemTMAChannel(alloc, channels))
+    return floor;
+
+  Channel *ch = findChannelForOp(alloc, channels);
+  if (!ch)
+    return floor;
+  DenseSet<Operation *> consumers;
+  (void)getAllAcutalUsersForChannel(ch, consumers, alloc);
+  for (Operation *consumer : consumers) {
+    if (!isa<ttng::MMAv5OpInterface>(consumer))
+      continue;
+    for (Operation *parent = consumer->getParentOp(); parent;
+         parent = parent->getParentOp()) {
+      auto factor =
+          parent->getAttrOfType<IntegerAttr>(tt::kDataPartitionFactorAttrName);
+      if (factor && factor.getInt() > 1 &&
+          parent->hasAttr(tt::kDisallowAccMultiBufferAttrName))
+        return std::max(floor, configuredDepth);
+    }
+  }
+  return floor;
+}
+
 /// Returns true if any actual consumer of the buffer is inside the pipelined
 /// inner loop (has loop.stage). Such a buffer (e.g. an operand loaded once per
 /// outer iteration and read every inner iteration) is live across the whole
@@ -1349,6 +1396,19 @@ static unsigned getSmemAllocSizeBytes(ttg::LocalAllocOp alloc) {
   }
   return static_cast<unsigned>(numElems * allocType.getElementTypeBitWidth() /
                                8);
+}
+
+/// Copy i of a multi-buffered alloc starts at base + i * size. A TMA landing
+/// buffer must start at its encoding's alignment (128 bytes, or the swizzle
+/// period for a swizzled layout), so one whose size is not a multiple of that
+/// (e.g. a 1-D bias tile of 32 bf16 = 64 bytes) must stay single-buffered:
+/// every odd copy would fault with a misaligned address or land in the wrong
+/// swizzle phase.
+static bool isUnalignedTMALoadSlot(Operation *allocOp, unsigned sizeBytes,
+                                   SmallVector<Channel *> &channels) {
+  auto alloc = cast<ttg::LocalAllocOp>(allocOp);
+  return sizeBytes % alloc.getAlignmentOrDefault() != 0 &&
+         isSmemTMAChannel(allocOp, channels);
 }
 
 /// Compute total SMEM usage in bytes across all WSBuffers.
@@ -1463,15 +1523,15 @@ static void fuseEpilogueWSBuffers(SmallVector<WSBuffer> &wsBuffers,
                "TMA staging per-(descriptor,load-or-task) fusion");
 }
 
-/// Phase 4.5: Iterative copy increase for fused P2_Other groups.
+/// Phase 3.7: Iterative copy increase for fused P2_Other groups.
 /// Epilogue buffers merged in Phase 3.5 share a single bufferId but are
 /// left at numCopies=1 by Phase 4. Increase copies uniformly for each
 /// fused group while staying within the SMEM budget.
-/// Phase 4.5: Iterative copy increase for fused groups eligible for epilogue-
+/// Phase 3.7: Iterative copy increase for fused groups eligible for epilogue-
 /// style budget bumping. Inner-loop TMA staging is tried first (highest pay-
 /// off per slot), then outer-loop TMA staging, then regular P4_Other groups.
 // Optional cap on the fused TMA-staging pipeline depth, exposing staging copies
-// as a search/autotune axis. TRITON_WS_STAGING_COPIES=K bounds Phase 4.5's bump
+// as a search/autotune axis. TRITON_WS_STAGING_COPIES=K bounds Phase 3.7's bump
 // target to min(numBuffers, K); the K|S divisibility and budget checks still
 // apply, so a harness sweeping K over {1,2,4,...} explores only legal staging
 // depths (the copy actually applied is the largest K|S-valid depth <= this cap
@@ -1492,7 +1552,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
   // Staging-depth search axis: cap the bump target (K|S/budget still enforced).
   if (unsigned cap = getStagingCopiesCap())
     numBuffers = std::min(numBuffers, cap);
-  // Eligible priority tiers, in the order Phase 4.5 should try to bump them.
+  // Eligible priority tiers, in the order Phase 3.7 should try to bump them.
   static const WSBufferPriority kPhase45Order[] = {
       WSBufferPriority::P2_InnerTMAStaging, // dq \u2014 highest payoff per slot
       WSBufferPriority::P3_OuterTMAStaging, // dk / dv
@@ -1509,7 +1569,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
     if (auto attr = module->getAttrOfType<BoolAttr>("ttng.two-ctas"))
       twoCTAs = attr.getValue();
 
-  LDBG("Phase 4.5: enter \u2014 numBuffers="
+  LDBG("Phase 3.7: enter \u2014 numBuffers="
        << numBuffers << " smemBudget=" << smemBudget
        << " totalBuffers=" << wsBuffers.size()
        << " currentTotalSmem=" << computeTotalSmem(wsBuffers));
@@ -1522,14 +1582,14 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
     auto &buf = wsBuffers[i];
     if (buf.isPinned) {
       ++skippedPinned;
-      LDBG("Phase 4.5: skip WSBuffer["
+      LDBG("Phase 3.7: skip WSBuffer["
            << i << "] bufferId=" << buf.bufferId << " \u2014 isPinned (copies="
            << buf.numCopies << ", tmaStaging=" << buf.tmaStaging << ")");
       continue;
     }
     if (!isEligible(buf.priority)) {
       ++skippedPriority;
-      LDBG("Phase 4.5: skip WSBuffer["
+      LDBG("Phase 3.7: skip WSBuffer["
            << i << "] bufferId=" << buf.bufferId << " \u2014 priority="
            << static_cast<int>(buf.priority) << " (not eligible)"
            << " copies=" << buf.numCopies << " tmaStaging=" << buf.tmaStaging);
@@ -1539,7 +1599,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
     groupPriority[buf.bufferId] = buf.priority;
   }
 
-  LDBG("Phase 4.5: collected "
+  LDBG("Phase 3.7: collected "
        << epilogueGroups.size() << " eligible groups (skippedPinned="
        << skippedPinned << " skippedPriority=" << skippedPriority << ")");
 
@@ -1551,7 +1611,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       if (groupPriority.lookup(kv.first) == pri)
         ids.push_back(kv.first);
     llvm::sort(ids);
-    LDBG("Phase 4.5: tier=P" << static_cast<int>(pri)
+    LDBG("Phase 3.7: tier=P" << static_cast<int>(pri)
                              << " groups=" << ids.size());
 
     for (unsigned bufferId : ids) {
@@ -1579,11 +1639,34 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
         continue;
       }
       if (indices.size() < 2) {
-        LDBG("Phase 4.5: bufferId=" << bufferId << " \u2014 only "
+        LDBG("Phase 3.7: bufferId=" << bufferId << " \u2014 only "
                                     << indices.size()
                                     << " buffer(s) in group, skipping");
         continue;
       }
+
+      // A fully reused group has no independently allocated footprint in
+      // computeTotalSmem, so increasing its copy count appears free. Track
+      // whether it is reused so each candidate depth can also be checked
+      // against the physical capacity of its Phase 3.6 host.
+      bool fullyReused = llvm::none_of(
+          indices, [&](unsigned idx) { return wsBuffers[idx].isAllocated; });
+      auto reusedGroupFitsHosts = [&](unsigned copies) {
+        if (!fullyReused)
+          return true;
+        for (unsigned idx : indices) {
+          const auto &buf = wsBuffers[idx];
+          unsigned hostBytes = 0;
+          for (const auto &host : wsBuffers) {
+            if (!host.isAllocated || host.bufferId != buf.reuseTargetBufferId)
+              continue;
+            hostBytes = std::max(hostBytes, host.sizeBytes * host.numCopies);
+          }
+          if (hostBytes < buf.sizeBytes * copies)
+            return false;
+        }
+        return true;
+      };
 
       unsigned currentCopies = wsBuffers[indices[0]].numCopies;
       unsigned firstSize = wsBuffers[indices[0]].sizeBytes;
@@ -1613,7 +1696,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       }
 
       // Respect the enforced cross-stage floor from Phase 2 (the real stage
-      // span via WSBuffer::minCopies, not a hardcoded 2). Phase 4.5 copy
+      // span via WSBuffer::minCopies, not a hardcoded 2). Phase 3.7 copy
       // bumps must never undercut this floor.
       unsigned minCopies = currentCopies;
       bool anyCrossStage = false;
@@ -1625,7 +1708,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       if (minCopies > currentCopies)
         currentCopies = minCopies;
 
-      LDBG("Phase 4.5:   bufferId="
+      LDBG("Phase 3.7:   bufferId="
            << bufferId << " priority=P" << static_cast<int>(pri)
            << " groupSize=" << indices.size() << " perAllocSize=" << firstSize
            << " tmaStaging=" << firstTmaStaging << " currentCopies="
@@ -1633,7 +1716,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
            << " \u2014 will try bumping to numBuffers=" << numBuffers);
 
       if (currentCopies >= numBuffers) {
-        LDBG("Phase 4.5:   bufferId=" << bufferId
+        LDBG("Phase 3.7:   bufferId=" << bufferId
                                       << " currentCopies=" << currentCopies
                                       << " already >= numBuffers=" << numBuffers
                                       << " \u2014 no room to bump");
@@ -1641,22 +1724,29 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       }
 
       // The cross-stage floor is a hard correctness floor; if it already
-      // violates K | S for a wait_group ring there is nothing Phase 4.5 can do
+      // violates K | S for a wait_group ring there is nothing Phase 3.7 can do
       // (it must not drop below the floor) — warn so the condition is visible.
       if (sameTaskStaging && currentCopies > 1 &&
           (subtileCount % currentCopies != 0))
-        LDBG("Phase 4.5: WARNING bufferId="
+        LDBG("Phase 3.7: WARNING bufferId="
              << bufferId << " floor copies=" << currentCopies
              << " does not divide subtileCount=" << subtileCount
              << " — wait_group rotation may be unsafe");
 
       unsigned tryCopies = currentCopies + 1;
       while (tryCopies <= numBuffers) {
+        if (!reusedGroupFitsHosts(tryCopies)) {
+          LDBG("Phase 3.7:     bufferId="
+               << bufferId << " copies=" << tryCopies
+               << " exceeds reuse-host capacity — kept at copies="
+               << currentCopies);
+          break;
+        }
         // For same-partition (wait_group-drained) staging, only depths that
         // divide the subtile count keep the fixed-count rotation correct
         // (K | S); skip the rest. Cross-partition staging is unconstrained.
         if (sameTaskStaging && (subtileCount % tryCopies != 0)) {
-          LDBG("Phase 4.5:     bufferId="
+          LDBG("Phase 3.7:     bufferId="
                << bufferId << " skip copies=" << tryCopies
                << " (does not divide subtileCount=" << subtileCount
                << " for same-task wait_group staging)");
@@ -1672,7 +1762,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
 
         unsigned totalSmem = computeTotalSmem(wsBuffers);
         if (totalSmem <= smemBudget) {
-          LDBG("Phase 4.5:     bufferId=" << bufferId << " copies=" << tryCopies
+          LDBG("Phase 3.7:     bufferId=" << bufferId << " copies=" << tryCopies
                                           << " totalSmem=" << totalSmem
                                           << " \u2264 " << smemBudget
                                           << " \u2014 kept");
@@ -1680,7 +1770,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
         } else {
           for (unsigned k = 0; k < indices.size(); ++k)
             wsBuffers[indices[k]].numCopies = saved[k];
-          LDBG("Phase 4.5:     bufferId="
+          LDBG("Phase 3.7:     bufferId="
                << bufferId << " copies=" << tryCopies
                << " totalSmem=" << totalSmem << " > " << smemBudget
                << " \u2014 budget exhausted, reverted to copies=" << saved[0]);
@@ -1688,12 +1778,12 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
         }
       }
 
-      LDBG("Phase 4.5:   bufferId=" << bufferId << " final copies="
+      LDBG("Phase 3.7:   bufferId=" << bufferId << " final copies="
                                     << wsBuffers[indices[0]].numCopies);
     }
   }
 
-  LDBG("Phase 4.5: exit \u2014 finalTotalSmem=" << computeTotalSmem(wsBuffers));
+  LDBG("Phase 3.7: exit \u2014 finalTotalSmem=" << computeTotalSmem(wsBuffers));
 }
 
 /// Get the maximum linearized order among a buffer's consumers via its channel.
@@ -1794,6 +1884,41 @@ static bool areReuseEncodingsCompatible(const WSBuffer &candidate,
          candTy.getElementType() == tgtTy.getElementType();
 }
 
+static bool isDataDependent(Operation *srcOp, Operation *dstOp) {
+  return dependsThroughMemory(srcOp, dstOp);
+}
+
+static bool isOrderedDescriptorReuseTarget(const WSBuffer &candidate,
+                                           const WSBuffer &target,
+                                           SmallVector<Channel *> &channels) {
+  if (candidate.tmaStaging == 0)
+    return false;
+
+  Channel *targetChannel = findChannelForOp(target.allocOp, channels);
+  Channel *candidateChannel = findChannelForOp(candidate.allocOp, channels);
+  if (!targetChannel || !candidateChannel ||
+      !isa<ttnvws::DescriptorLoadOp>(targetChannel->getSrcOp()))
+    return false;
+
+  Operation *candidateProducer = getLogicalProducerOp(candidateChannel);
+  if (!candidateProducer)
+    return false;
+
+  SmallVector<Operation *> targetConsumers;
+  targetChannel->getDstOps(targetConsumers);
+  if (targetConsumers.empty()) {
+    if (Operation *consumer = targetChannel->getDstOp())
+      targetConsumers.push_back(consumer);
+  }
+  for (Operation *consumer : targetConsumers) {
+    for (Operation *actualConsumer : getActualConsumers(consumer)) {
+      if (isDataDependent(actualConsumer, candidateProducer))
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Find an allocated buffer that a non-innermost candidate can reuse.
 /// The candidate must NOT be innermost (partition-unaware liveness is
 /// inaccurate within the inner loop). Can scan allocated innermost buffers
@@ -1861,7 +1986,15 @@ findReuseCandidate(WSBuffer &candidate, SmallVector<WSBuffer> &wsBuffers,
     }
 
     auto order = getLastConsumerOrderDetailed(buf, channels, numClusters);
-    int effectiveOrder = order.linearOrder < 0 ? INT_MAX : order.linearOrder;
+    int effectiveOrder = order.linearOrder;
+    if (effectiveOrder < 0) {
+      if (!isOrderedDescriptorReuseTarget(candidate, buf, channels))
+        effectiveOrder = INT_MAX;
+      else
+        // Sort a dependency-ordered, unstaged descriptor target after every
+        // target with an explicit pipeline order, but keep it selectable.
+        effectiveOrder = INT_MAX - 1;
+    }
     LDBG("  findReuseCandidate: target bufferId="
          << buf.bufferId << " size=" << buf.sizeBytes << "*" << buf.numCopies
          << " lastConsumerOrder=" << order.linearOrder
@@ -1931,7 +2064,8 @@ namespace {
 
 class SmemBufferModel : public wsplan::BufferModel {
 public:
-  SmemBufferModel(triton::FuncOp funcOp, SmallVector<Channel *> &channels) {
+  SmemBufferModel(triton::FuncOp funcOp, SmallVector<Channel *> &channels,
+                  unsigned configuredDepth) {
     DenseMap<Operation *, unsigned> opOrder;
     unsigned next = 0;
     funcOp->walk<WalkOrder::PreOrder>(
@@ -1957,9 +2091,8 @@ public:
       }
       r.liveness = Interval<size_t>(lo, hi + 1);
 
-      r.stageSpan = isSmemCrossStage(alloc, channels)
-                        ? std::max(1u, getSmemCrossStageDepth(alloc, channels))
-                        : 1u;
+      r.stageSpan =
+          getStaticSmemCopySafetyFloor(alloc, channels, configuredDepth);
       r.entries = 1; // TODO(step9): data-partition expansion count.
       r.freq = 1.0;  // TODO(step9): enclosing-loop trip count.
 
@@ -2185,6 +2318,7 @@ static unsigned allocateSmemBuffersViaSearch(
   // output-store staging is single-store, instead of deferring the whole
   // kernel.
   bool needsFallback = !allocToAnnotation.empty();
+  Operation *unalignedTMALoadSlot = nullptr;
   funcOp->walk([&](Operation *op) {
     if (isa<ttng::SubtiledRegionOp>(op))
       needsFallback = true;
@@ -2198,8 +2332,26 @@ static unsigned allocateSmemBuffersViaSearch(
           ++storeUsers;
       if (storeUsers > 1)
         needsFallback = true; // subtiled staging (K|S) unmodeled
+      // A TMA landing buffer that is not a multiple of 128 bytes must stay
+      // single-buffered (see isUnalignedTMALoadSlot); the search does not
+      // model that cap.
+      if (!unalignedTMALoadSlot &&
+          isUnalignedTMALoadSlot(alloc, getSmemAllocSizeBytes(alloc),
+                                 channels)) {
+        unalignedTMALoadSlot = alloc;
+        needsFallback = true;
+      }
     }
   });
+  // This disables the search for the whole kernel, not just this buffer, so
+  // say so instead of changing the plan quietly.
+  if (unalignedTMALoadSlot)
+    unalignedTMALoadSlot->emitRemark()
+        << "SMEM plan-search: TMA landing buffer \""
+        << getLocName(unalignedTMALoadSlot) << "\" ("
+        << getSmemAllocSizeBytes(cast<ttg::LocalAllocOp>(unalignedTMALoadSlot))
+        << "B) is not a multiple of its TMA alignment and stays "
+           "single-buffered; using the heuristic planner for this kernel";
   if (needsFallback) {
     LDBG("SMEM plan-search: unmodeled feature present, falling back to "
          "heuristic");
@@ -2208,7 +2360,7 @@ static unsigned allocateSmemBuffersViaSearch(
                                annotationMaxId);
   }
 
-  SmemBufferModel model(funcOp, channels);
+  SmemBufferModel model(funcOp, channels, numBuffers);
   if (model.buffers().empty())
     return annotationMaxId;
 
@@ -2216,13 +2368,14 @@ static unsigned allocateSmemBuffersViaSearch(
   auto packer = wsplan::createSmemPacker(model);
   auto cost = wsplan::createLatencyCostModel(model, getModuloII(funcOp));
   auto copies = wsplan::createGreedyCopySolver();
+  auto validator = wsplan::createStaticCopySafetyValidator();
   wsplan::Budget budget;
   budget.smemBytes = smemBudget;
 
   unsigned topK = getMemPlanTopK();
   auto plans =
-      wsplan::beamSearch(model, *ordering, *packer, *cost, *copies, budget,
-                         /*W=*/std::max(16u, topK), /*K=*/topK);
+      wsplan::beamSearch(model, *ordering, *packer, *cost, *copies, *validator,
+                         budget, /*W=*/std::max(16u, topK), /*K=*/topK);
   if (plans.empty()) {
     LDBG("SMEM plan-search: no plan found, falling back to heuristic");
     return allocateSmemBuffers(funcOp, channels, numBuffers, smemBudget,
@@ -2240,10 +2393,9 @@ static unsigned allocateSmemBuffersViaSearch(
       bool isStaging = false;
       for (wsplan::BufferId m : blk.members) {
         Operation *alloc = model.allocOpFor(m);
-        if (isSmemCrossStage(cast<ttg::LocalAllocOp>(alloc), channels))
-          crossStageFloor = std::max(
-              crossStageFloor,
-              getSmemCrossStageDepth(cast<ttg::LocalAllocOp>(alloc), channels));
+        crossStageFloor =
+            std::max(crossStageFloor,
+                     getStaticSmemCopySafetyFloor(alloc, channels, numBuffers));
         if (model.kind(m) == wsplan::BufferKind::Staging)
           isStaging = true;
       }
@@ -2271,6 +2423,20 @@ static unsigned allocateSmemBuffersViaSearch(
          << id << " members=" << blk.members.size() << " copy=" << blk.copies);
   }
   return nextId;
+}
+
+// doConvertDescriptorLoadsToNVWS always runs before the memory planner, so a
+// value fed by a TMA descriptor load is no longer a `tt.descriptor_load`
+// result: when the load has more than one use it becomes a local_load of the
+// SMEM buffer written by an `nvws.descriptor_load`. Match that shape so
+// descriptor-load staging buffers are still recognized for hoisting.
+static bool isFedByDescriptorLoad(Value stored) {
+  auto localLoad = stored.getDefiningOp<ttg::LocalLoadOp>();
+  if (!localLoad)
+    return false;
+  return llvm::any_of(localLoad.getSrc().getUsers(), [](Operation *user) {
+    return isa<ttnvws::DescriptorLoadOp>(user);
+  });
 }
 
 static unsigned allocateSmemBuffers(
@@ -2403,13 +2569,23 @@ static unsigned allocateSmemBuffers(
       buf.minCopies = std::max(buf.minCopies, floor);
       buf.numCopies = std::max(buf.numCopies, buf.minCopies);
     }
+
+    unsigned safetyFloor =
+        getStaticSmemCopySafetyFloor(buf.allocOp, channels, numBuffers);
+    if (buf.numCopies < safetyFloor) {
+      LDBG("CopySafetyValidator: repair buffer "
+           << buf.bufferId << " from " << buf.numCopies << " to " << safetyFloor
+           << " (missing release -> overwrite ordering)");
+      buf.minCopies = std::max(buf.minCopies, safetyFloor);
+      buf.numCopies = buf.minCopies;
+    }
   }
 
   // ── Phase 3: Classify and prioritize ────────────────────────────────
   // TMA staging buffers (buf.tmaStaging > 0) behave like rotating epilogue
   // slots regardless of innermost-ness: their `numCopies` controls pipeline
   // overlap between successive store / reduce iterations rather than channel
-  // depth. They are split into inner vs outer tiers so Phase 4.5 can bump the
+  // depth. They are split into inner vs outer tiers so Phase 3.7 can bump the
   // inner-loop ones first — those pay the per-iteration cost and have the
   // higher payoff from one more rotating slot.
   for (auto &buf : wsBuffers) {
@@ -2535,17 +2711,37 @@ static unsigned allocateSmemBuffers(
                                      << " - preserving correctness floors");
   }
 
+  // ── Phase 3.7: Reserve fused epilogue staging depth ─────────────────
+  // TMA store/reduce staging is on the output critical path. Reserve its
+  // legal copy depth before discretionary P0/P1 operand buffering consumes
+  // the remaining budget (notably FA-bwd dQ versus the small m/Di buffers).
+  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers, smemBudget);
+
+  LDBG("Phase 3.7 epilogue copies complete: totalSmem="
+       << computeTotalSmem(wsBuffers));
+
   // ── Phase 4: Iterative copy increase ────────────────────────────────
   // Process P0 then P1. P2 is never increased.
   for (auto priority : {WSBufferPriority::P0_InnermostTMA,
                         WSBufferPriority::P1_InnermostNonTMA}) {
     // Collect candidate indices at this priority.
     SmallVector<unsigned> candidateIndices;
+    // Candidates before dropping unaligned TMA landing buffers. Grouping is
+    // decided on this count so that dropping such a buffer never turns a
+    // three-buffer set into the two-buffer circular reuse group.
+    unsigned numCandidates = 0;
     for (unsigned i = 0; i < wsBuffers.size(); ++i) {
-      if (wsBuffers[i].isPinned)
+      if (wsBuffers[i].isPinned || wsBuffers[i].priority != priority)
         continue;
-      if (wsBuffers[i].priority == priority)
-        candidateIndices.push_back(i);
+      ++numCandidates;
+      if (isUnalignedTMALoadSlot(wsBuffers[i].allocOp, wsBuffers[i].sizeBytes,
+                                 channels)) {
+        LDBG("Phase 4: WSBuffer["
+             << wsBuffers[i].bufferId << "] is a TMA landing buffer of "
+             << wsBuffers[i].sizeBytes << " bytes; keeping its copy count");
+        continue;
+      }
+      candidateIndices.push_back(i);
     }
     if (candidateIndices.empty())
       continue;
@@ -2564,7 +2760,8 @@ static unsigned allocateSmemBuffers(
 
     // Step 0: Decide grouping upfront.
     bool isReuseGroup = false;
-    if (smemCircularReuse && candidateIndices.size() == 2) {
+    if (smemCircularReuse && numCandidates == 2 &&
+        candidateIndices.size() == 2) {
       isReuseGroup = true;
       auto &bufA = wsBuffers[candidateIndices[0]];
       auto &bufB = wsBuffers[candidateIndices[1]];
@@ -2719,12 +2916,6 @@ static unsigned allocateSmemBuffers(
 
   LDBG("Phase 4 complete: totalSmem=" << computeTotalSmem(wsBuffers));
 
-  // ── Phase 4.5: Iterative copy increase for fused eligible groups ────
-  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
-                              smemBudget);
-
-  LDBG("Phase 4.5 complete: totalSmem=" << computeTotalSmem(wsBuffers));
-
   // ── Phase 5: Emit buffer.id and buffer.copy attributes ──────────────
   auto i32Type = IntegerType::get(funcOp.getContext(), 32);
   for (auto &buf : wsBuffers) {
@@ -2775,11 +2966,14 @@ static unsigned allocateSmemBuffers(
           continue;
         for (Operation *user : value.getUsers()) {
           if (auto store = dyn_cast<ttg::LocalStoreOp>(user)) {
-            if (isa_and_nonnull<tt::DescriptorLoadOp>(
-                    store.getSrc().getDefiningOp())) {
+            if (isFedByDescriptorLoad(store.getSrc())) {
               feedsTMA = true;
               break;
             }
+          }
+          if (isa<ttnvws::DescriptorLoadOp>(user)) {
+            feedsTMA = true;
+            break;
           }
           if (isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp>(
                   user)) {
@@ -3348,16 +3542,20 @@ public:
              << ownerBuf->colSize);
 
         // Reusers: subsequent allocs in the group.
-        size_t nextColOffset = 0;
         for (size_t i = 1; i < group.size(); ++i) {
           auto reuserAlloc = group[i];
           auto *reuserBuf = getBuffer(reuserAlloc.getOperation());
 
-          // Validate: reuser columns must fit in owner.
-          if (reuserBuf->colSize > ownerBuf->colSize) {
+          auto annotation = tmemAnnotations.find(reuserAlloc.getOperation());
+          assert(annotation != tmemAnnotations.end());
+          size_t colOffset = annotation->second.bufferOffset.value_or(0);
+
+          // Validate: reuser columns at the requested offset must fit in owner.
+          if (colOffset + reuserBuf->colSize > ownerBuf->colSize) {
             LDBG("WARNING: annotated TMEM reuse buffer.id="
                  << bid << " reuser colSize=" << reuserBuf->colSize
-                 << " > owner colSize=" << ownerBuf->colSize
+                 << " at offset=" << colOffset
+                 << " exceeds owner colSize=" << ownerBuf->colSize
                  << " — skipping reuse, treating as separate owner");
             reuserBuf->rowOffset = preAssignRowOffset;
             reuserBuf->colOffset = 0;
@@ -3386,26 +3584,23 @@ public:
             continue;
           }
 
-          // Assign reuser at nextColOffset within owner's column space.
+          // Assign the reuser at its explicit offset, or at the legacy
+          // temporal-reuse offset zero when no offset was specified.
           reuserBuf->rowOffset = ownerBuf->rowOffset;
-          reuserBuf->colOffset = nextColOffset;
+          reuserBuf->colOffset = colOffset;
           reuserBuf->isOwnerOfSpace = false;
           reuserBuf->reuseOwner = ownerBuf;
           reuserAlloc->setAttr("buffer.id", IntegerAttr::get(i32Type, bid));
           reuserAlloc->setAttr("buffer.copy", IntegerAttr::get(i32Type, 1));
           reuserAlloc->setAttr("buffer.offset",
-                               IntegerAttr::get(i32Type, nextColOffset));
+                               IntegerAttr::get(i32Type, colOffset));
           handledAllocs.insert(reuserAlloc.getOperation());
           LDBG("TMEM pre-assign: reuser \""
                << getLocName(reuserAlloc.getOperation())
                << "\" buffer.id=" << bid << " reuses owner \""
                << getLocName(ownerAlloc.getOperation())
-               << "\" colOffset=" << nextColOffset
-               << " size=" << reuserBuf->rowSize << "x" << reuserBuf->colSize);
-          // When we have 3 buffers sharing one space, we don't move the
-          // colOffset. As moving the colOffset can make it exceed the size of
-          // the owner buffer.
-          nextColOffset += 0; // reuserBuf->colSize;
+               << "\" colOffset=" << colOffset << " size=" << reuserBuf->rowSize
+               << "x" << reuserBuf->colSize);
         }
       }
 
@@ -3606,6 +3801,28 @@ public:
           if (hasLoopCarriedAccToken(alloc, forOp)) {
             hasLoopCarriedMMA = true;
             break;
+          }
+          // A per-iteration accumulator (MMA directly in the loop body,
+          // not loop-carried, e.g. k_tiles == 1) needs a slot per in-flight
+          // iteration too, since the loop scheduler can put its init and its
+          // epilogue load in different stages; createBufferForAllocs already
+          // rotates these by the loop's accumCnt. Only accept accumulators
+          // whose value is dead across iterations: a tmem_store in the body
+          // writes them before any other access in the body.
+          auto mma = dyn_cast<ttng::MMAv5OpInterface>(user);
+          if (mma && user->getParentOp() == forOp.getOperation() &&
+              mma.getAccumulator() == alloc.getResult()) {
+            Block *body = forOp.getBody();
+            Operation *first = nullptr;
+            for (auto *other : alloc.getResult().getUsers()) {
+              Operation *anc = body->findAncestorOpInBlock(*other);
+              if (anc && (!first || anc->isBeforeInBlock(first)))
+                first = anc;
+            }
+            if (first && isa<ttng::TMEMStoreOp>(first)) {
+              hasLoopCarriedMMA = true;
+              break;
+            }
           }
         }
       }
@@ -5235,6 +5452,7 @@ static bool allocateTmemBuffersViaSearch(triton::FuncOp funcOp,
   auto packer = wsplan::createTmemPacker(model);
   auto cost = wsplan::createLatencyCostModel(model, getModuloII(funcOp));
   auto copies = wsplan::createGreedyCopySolver();
+  auto validator = wsplan::createStaticCopySafetyValidator();
   wsplan::Budget budget;
   // Coarse over-approximation, not a physical row count: this pre-gate sums
   // each block's row footprint, but the real allocator (allocateTMemAllocs2)
@@ -5245,8 +5463,8 @@ static bool allocateTmemBuffersViaSearch(triton::FuncOp funcOp,
 
   unsigned topK = getMemPlanTopK();
   auto plans =
-      wsplan::beamSearch(model, *ordering, *packer, *cost, *copies, budget,
-                         /*W=*/std::max(16u, topK), /*K=*/topK);
+      wsplan::beamSearch(model, *ordering, *packer, *cost, *copies, *validator,
+                         budget, /*W=*/std::max(16u, topK), /*K=*/topK);
   if (plans.empty()) {
     LDBG("TMEM plan-search: no plan found, falling back");
     return false;
@@ -5488,6 +5706,20 @@ LogicalResult doMemoryPlanner(triton::FuncOp funcOp, unsigned numBuffers,
     LLVM_DEBUG(planner.dumpBuffers());
   }
 
+  // Phase 4 keeps unaligned TMA landing buffers single-buffered, but a floor or
+  // annotation (or the original algorithm) can still give one several copies;
+  // every odd copy is then misaligned. Say so at compile time.
+  funcOp->walk([&](ttg::LocalAllocOp alloc) {
+    auto copies = alloc->getAttrOfType<IntegerAttr>("buffer.copy");
+    if (copies && copies.getInt() > 1 &&
+        isUnalignedTMALoadSlot(alloc, getSmemAllocSizeBytes(alloc), channels))
+      alloc.emitWarning()
+          << "TMA landing buffer \"" << getLocName(alloc) << "\" ("
+          << getSmemAllocSizeBytes(alloc) << "B) has " << copies.getInt()
+          << " copies but is not a multiple of its TMA alignment; copies "
+             "after the first are misaligned";
+  });
+
   // Dump combined key ops + channel graph (side by side visualization)
   // Note: Placed before MemoryPlannerTmem to visualize state even if TMEM
   // allocation fails
@@ -5545,6 +5777,10 @@ public:
 
   void runOnFuncOp(triton::FuncOp funcOp) {
     if (numBuffers >= 1 || !readDecisionFile.empty()) {
+      if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
+        signalPassFailure();
+        return;
+      }
       MemoryPlannerOptions options;
       options.readDecisionFile = readDecisionFile;
       options.writeDecisionFile = writeDecisionFile;
