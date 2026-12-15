@@ -458,13 +458,12 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
 // slots with wait_group(1); dV/dK use wait_group(0) at their overwrite and
 // drain points because idx 3 has one effective straight-line staging view.
 // LOWER-LABEL: tt.func public @_attn_bwd
-// The input descriptor loads pass through unchanged. release/3.8.x has no
-// nvws.descriptor_load conversion in AutoWS, so each load and its store stay
-// the tt.descriptor_load + ttg.local_store pair this fixture was captured with.
-// LOWER: tt.descriptor_load %desc_q
-// LOWER-NEXT: ttg.local_store {{.*}}, %q
-// LOWER: tt.descriptor_load %desc_do
-// LOWER-NEXT: ttg.local_store {{.*}}, %do
+// Input descriptor loads must still land in their shared-memory buffers before
+// the corresponding consumers run. nvws.descriptor_load names the destination
+// buffer directly, so the load and its store are one op here rather than the
+// tt.descriptor_load + ttg.local_store pair this fixture was captured with.
+// LOWER: nvws.descriptor_load %desc_q{{.*}} %q
+// LOWER: nvws.descriptor_load %desc_do{{.*}} %do
 
 // dQ loads its accumulator, then rotates four reductions over two staging
 // slots. Every wait_group(1) is immediately before the next staging writer;
