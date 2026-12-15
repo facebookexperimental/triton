@@ -5,6 +5,8 @@ Long-K shapes with fewer 256x256 tiles than CUs run the 256x256 interwave core
 placement, or as Stream-K over K pieces whose programs keep a common K phase
 per XCD. Their natural, mn_major and mfma_preshuffled scales are first
 repacked, in one launch, into the cuBLAS-blocked layout the core reads in place.
+Full grids whose N is not a multiple of 256 run whole 256x256 tiles with the
+last N tile moved back to end at N.
 """
 
 import torch
@@ -64,11 +66,15 @@ def _mid_work(program, GM: tl.constexpr, GN: tl.constexpr, SPLIT_K: tl.constexpr
 @triton.jit
 def _gemm_mid_iw256(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                     K_TILES: tl.constexpr, SPLIT_K: tl.constexpr, FUSED: tl.constexpr, GROUP_M: tl.constexpr,
-                    XCD: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr):
+                    XCD: tl.constexpr, A_FORMAT: tl.constexpr, B_FORMAT: tl.constexpr, BLOCKED: tl.constexpr,
+                    N_SHIFT: tl.constexpr = 0):
     """256x256 interwave tiles, split ``SPLIT_K`` ways along K into whole-K-tile ranges.
 
     Split s owns ``K_TILES`` = KT // SPLIT_K tiles, plus one more for the first
-    KT % SPLIT_K splits; the constexpr count keeps the core's loop static. Partials
+    KT % SPLIT_K splits; the constexpr count keeps the core's loop static. With
+    N not a multiple of 256, the last N tile is moved back by ``N_SHIFT`` rows to
+    end at row N: it recomputes the previous tile's last columns, with the same
+    K order and so the same values, and needs no masking. Partials
     are combined in split order, by the last-arriving split (``FUSED``) or by
     ``_reduce_splits``, so results do not depend on arrival order.
     """
@@ -90,9 +96,19 @@ def _gemm_mid_iw256(A, B, C, WS, LOCKS, SA, SB, M: tl.constexpr, N: tl.constexpr
         sb_s = tlx.local_alloc((256, 8), tl.uint8, 2)
 
     GM: tl.constexpr = M // 256
-    GN: tl.constexpr = N // 256
+    GN: tl.constexpr = (N + N_SHIFT) // 256
     KT: tl.constexpr = K // 128
     split_id, pm, pn = _mid_work(tl.program_id(0), GM, GN, SPLIT_K, GROUP_M, XCD)
+    if N_SHIFT != 0:
+        tl.static_assert(SPLIT_K == 1 and (N + N_SHIFT) % 256 == 0 and N_SHIFT % 4 == 0)
+        tl.static_assert(not BLOCKED or N_SHIFT % 128 == 0, "cuBLAS-blocked scales shift by whole 128-row atoms")
+        if pn == GN - 1:
+            B -= N_SHIFT * K
+            if BLOCKED:
+                SB -= N_SHIFT // 128 * KT * 512
+            else:
+                SB -= N_SHIFT * (K // 32)
+            C -= N_SHIFT
     tl.static_assert(K_TILES >= 2 and K_TILES == KT // SPLIT_K)
     extra: tl.constexpr = KT % SPLIT_K
     first_tile = split_id * K_TILES + tl.minimum(split_id, extra)
@@ -377,7 +393,8 @@ def launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, *, split_k, gr
                  fused=None):
     M, K = a.shape
     N = b.shape[0]
-    tiles = M // 256 * (N // 256)
+    n_shift = -N % 256
+    tiles = M // 256 * ((N + n_shift) // 256)
     if fused is None:
         fused = split_k == 2
     locks = _split_locks(a.device, tiles) if fused else out
@@ -386,12 +403,41 @@ def launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, *, split_k, gr
         workspace = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
     _gemm_mid_iw256[(tiles * split_k, )](a, b, out, workspace, locks, a_scale.view(torch.uint8),
                                          b_scale.view(torch.uint8), M, N, K, K // 128 // split_k, split_k, fused,
-                                         group_m, xcd, a_format, b_format, blocked, num_warps=8, num_stages=1,
+                                         group_m, xcd, a_format, b_format, blocked, n_shift, num_warps=8, num_stages=1,
                                          matrix_instr_nonkdim=16, disable_unclustered_high_rp_reschedule=True,
                                          reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
     if split_k > 1 and not fused:
         _reduce_splits[(triton.cdiv(M * N, 2048), )](workspace, out, M * N, split_k, 2048, num_warps=8)
     return out
+
+
+@triton.jit
+def _natural_from_blocked(SA, SB, OA, OB, A_ROWS: tl.constexpr, B_ROWS: tl.constexpr, KT: tl.constexpr,
+                          BLOCK: tl.constexpr):
+    """Natural scales of A and B (one launch) from cuBLAS-blocked atoms: one 4-byte word per (row, K tile)."""
+    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    is_a = offs < A_ROWS * KT
+    word = tl.where(is_a, offs, offs - A_ROWS * KT)
+    row = word // KT
+    t = word % KT
+    src = ((row // 128) * KT + t) * 128 + (row % 32) * 4 + row // 32 % 4
+    sa = SA.to(tl.pointer_type(tl.uint32))
+    sb = SB.to(tl.pointer_type(tl.uint32))
+    oa = OA.to(tl.pointer_type(tl.uint32))
+    ob = OB.to(tl.pointer_type(tl.uint32))
+    tl.store(oa + word, tl.load(sa + src, mask=is_a), mask=is_a)
+    in_b = (~is_a) & (offs < (A_ROWS + B_ROWS) * KT)
+    tl.store(ob + word, tl.load(sb + src, mask=in_b), mask=in_b)
+
+
+def natural_scales(a_scale, b_scale, M, N, K, block=1024):
+    """Natural ``[rows, K // 32]`` copies of cuBLAS-blocked scales (rows padded to 128 in the atoms)."""
+    kt = K // 128
+    oa = torch.empty((M, K // 32), dtype=torch.uint8, device=a_scale.device)
+    ob = torch.empty((N, K // 32), dtype=torch.uint8, device=a_scale.device)
+    _natural_from_blocked[(triton.cdiv((M + N) * kt, block), )](a_scale.view(torch.uint8), b_scale.view(torch.uint8),
+                                                                 oa, ob, M, N, kt, block, num_warps=4)
+    return oa.view(torch.float8_e8m0fnu), ob.view(torch.float8_e8m0fnu)
 
 
 # Modeled 256x256 interwave costs on MI350X (us): a K step of a 256x256 tile
@@ -444,10 +490,16 @@ def split_k_for(M, N, K, cu_count):
 def mid_route(M, N, K, sf_layout, cu_count):
     """The mid-size route for this problem, or None to keep the base route.
 
-    Returns ("split", split_k) or ("stream_k", pieces, per_program).
+    Returns ("split", split_k), ("stream_k", pieces, per_program) or ("shift",):
+    a full grid of 256x256 tiles whose N is not a multiple of 256, with the
+    last N tile moved back to end at N.
     """
-    if not 1024 <= M <= 2048 or M % 256 or N % 256 or K % 128:
+    if not 1024 <= M <= 2048 or M % 256 or K % 128:
         return None
+    if N % 256:
+        if N < 4096 or N % 64 or K < 1024 or sf_layout not in ("natural", "cublas_blocked"):
+            return None
+        return ("shift", )
     if cu_count == 256 and (M, N, K) in _TUNED:
         return _TUNED[(M, N, K)]
     split_k = split_k_for(M, N, K, cu_count)
@@ -464,6 +516,14 @@ def mm_mxfp6_mid(a, a_scale, b, b_scale, out, sf_layout, a_format, b_format, b_c
     route = mid_route(M, N, K, sf_layout, torch.cuda.get_device_properties(a.device).multi_processor_count)
     if route is None:
         return False
+    if route[0] == "shift":
+        # Blocked scales move with the tile only by whole 128-row atoms; otherwise read natural copies.
+        blocked = sf_layout == "cublas_blocked"
+        if blocked and N % 256 != 128:
+            a_scale, b_scale = natural_scales(a_scale, b_scale, M, N, K)
+            blocked = False
+        launch_iw256(a, a_scale, b, b_scale, out, a_format, b_format, split_k=1, blocked=blocked)
+        return True
     if sf_layout != "cublas_blocked":
         if sf_layout != "mfma_preshuffled":
             b_chunk = (128, 128)
