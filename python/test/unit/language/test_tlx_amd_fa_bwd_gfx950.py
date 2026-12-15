@@ -1,3 +1,5 @@
+"""TLX AMD tests -- CDNA4 (gfx950)."""
+
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -8,8 +10,6 @@ import os
 import struct
 import subprocess
 import sys
-
-"""TLX AMD tests -- CDNA4 (gfx950)."""
 
 from dataclasses import replace
 import inspect
@@ -24,7 +24,6 @@ from triton.language.extra.tlx.tutorials.amd_fa_bwd import (
     fa_backward,
     is_hip_cdna4,
 )
-
 
 _H12_DS_Q_LENGTHS = [1025, 1039, 1040, 321, 5662, *([3086] * 13), 1549]
 _H12_DS_KV_LENGTHS = [1281, 1279, 1280, 513, 10414, *([6248] * 7), *([6247] * 6), 4711]
@@ -2115,9 +2114,9 @@ def test_varlen_d128_fp32_gqa_is_spill_free_gfx950(monkeypatch):
     q, k, v, out, do, lse, cu_q, cu_kv, scale, expected = case
     plan = amd_fa_varlen_bwd.prepare_varlen_backward(cu_q, cu_kv)
     name = "_varlen_bwd_interleaved_bm16_bn256_fp32_kernel"
-    records = _observe_prefix_ds_kernels(monkeypatch, roles=(name,))
-    actual = amd_fa_varlen_bwd.fa_varlen_backward(
-        q, k, v, out, do, lse, plan, sm_scale=scale, causal=False, dq_atomic_fp32=True)
+    records = _observe_prefix_ds_kernels(monkeypatch, roles=(name, ))
+    actual = amd_fa_varlen_bwd.fa_varlen_backward(q, k, v, out, do, lse, plan, sm_scale=scale, causal=False,
+                                                  dq_atomic_fp32=True)
     _assert_prefix_ds_result(actual, case, expected, q_lengths, kv_lengths)
     assert len(records) == 1 and records[0][0] == name
     _assert_scratch_free(name, records[0][2])
@@ -3166,7 +3165,6 @@ def test_varlen_d128_h64_ds_error_propagation_host(monkeypatch, failure):
     assert shapes.count((64, 51039, 128)) == failure.startswith("fallback_after_")
 
 
-
 def _make_dense_reference_case(shape, causal, seed=0):
     """Build dense MHA forward state and FP32 reference gradients by head."""
     batch, heads, n_ctx, head_dim = shape
@@ -3331,4 +3329,3 @@ def test_dense_bwd_d128_noncausal_rectangular_tail_is_repeatable_gfx950(monkeypa
             for actual, expected in zip(actual_grads, case.grads, strict=True):
                 assert torch.isfinite(actual).all()
                 assert _snr_db(actual, expected) >= 40.0
-

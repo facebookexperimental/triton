@@ -73,7 +73,7 @@ Used for PingPong scheduling to prevent tensor core contention between consumer 
 | `tlx.storage_alias_spec(storage=smem, buffer_size_bytes=None)` | Define shared buffer region for multiple `local_alloc` calls via `reuse` | Both |
 | `tlx.local_view(buf, index)` | Get view of a single buffer from a multi-buffered tensor | Both |
 | `tlx.local_slice(buf, start, end)` | Slice a sub-range of a buffered tensor | Both |
-| `tlx.subslice(tensor, dim, start, size)` | Subslice a tensor along a dimension | Both |
+| `tlx.subslice(buf, offset, size, dim=-1)` | Subslice a TMEM buffer along a dimension; `dim=0` slices rows | Both |
 | `tlx.local_load(buf)` | Load from SMEM/TMEM buffer into registers | Both |
 | `tlx.local_store(val, buf)` | Store from registers into SMEM/TMEM buffer | Both |
 | `tlx.local_trans(buf)` | Transpose a shared memory buffer | Both |
@@ -155,8 +155,8 @@ N-blocks.
 | Function | Description |
 |---|---|
 | `tlx.clc_create_context(num_consumers, num_stages=1)` | Create CLC pipeline context (allocates barriers + response buffers) |
-| `tlx.clc_producer(context, p_producer, multi_ctas=False, k=0)` | Issue CLC try_cancel request from CTA 0 |
-| `tlx.clc_consumer(context, p_consumer, multi_ctas=False, k=0, return_3d=False)` | Decode tile ID from CLC response, signal completion. Returns tile_id or -1. With `return_3d=True`, returns `(ctaIdX, ctaIdY, ctaIdZ)` tuple. |
+| `tlx.clc_producer(context, p_producer, multi_ctas=True, k=0)` | Issue CLC try_cancel request from CTA 0 |
+| `tlx.clc_consumer(context, p_consumer, multi_ctas=True, k=0, return_3d=False)` | Decode tile ID from CLC response, signal completion. Returns tile_id or -1. With `return_3d=True`, returns `(ctaIdX, ctaIdY, ctaIdZ)` tuple. |
 
 For 2-CTA mode: set `multi_ctas=True` (uses "arrive remote, wait local" pattern).
 
