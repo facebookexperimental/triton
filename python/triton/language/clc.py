@@ -27,7 +27,17 @@ import triton.language.core as tl
 from triton.language.core import builtin
 from triton.language.schedule import ClcTileScheduler
 
-__all__ = ["clc_tile_scheduler", "ClcTileScheduler"]
+__all__ = ["clc_tile_scheduler", "ClcTileScheduler", "AUTOWS_SES_REVISION"]
+
+# Revision of AutoWS support for separate_epilogue_store (SES), for frameworks
+# that turn SES on by default. Revision 1: a register value that feeds
+# consumers in different partitions falls back to non-WS instead of computing
+# a wrong result (#5176); consecutive device-side TMA descriptor creates share
+# one release fence, so SES kernels' producer partitions do not spill (#5694);
+# and under a CLC persistent tile loop InterleaveTMem sinks the SES epilogue's
+# TMEM loads past store-staging waits, so the epilogue does not spill. A
+# backport must carry all three.
+AUTOWS_SES_REVISION = 1
 
 
 @builtin
