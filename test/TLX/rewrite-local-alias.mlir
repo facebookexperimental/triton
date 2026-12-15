@@ -1,4 +1,4 @@
-// RUN: triton-opt -split-input-file --tlx-rewrite-local-alias %s| FileCheck %s
+// RUN: triton-opt -split-input-file --tlx-rewrite-local-alias %s -verify-diagnostics | FileCheck %s
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -125,6 +125,57 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.th
     // CHECK: ttg.memdesc_reinterpret %[[BACKING]]
     // CHECK-SAME: -> !ttg.memdesc<1x256x16xbf16
     %1 = tlx.local_alias %0 : !ttg.memdesc<1x256x16xbf16, #plain_shared, #smem, mutable> -> !ttg.memdesc<1x256x16xbf16, #padded_shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @partitioned_alias
+  tt.func @partitioned_alias() {
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<2x128x16xf16, #partitioned, #smem, mutable>
+    // CHECK-NOT: tlx.local_alias
+    // CHECK: ttg.memdesc_reinterpret
+    // CHECK-SAME: tlx.storage_alias_view
+    // CHECK-SAME: !ttg.memdesc<2x128x16xf16, [[ENC:#[^,]+]],
+    // CHECK-SAME: -> !ttg.memdesc<2x128x16xbf16, [[ENC]],
+    %1 = tlx.local_alias %0 : !ttg.memdesc<2x128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<2x128x16xbf16, #partitioned, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [128, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @partitioned_alias_count_mismatch() {
+    // expected-error @+1 {{TLXRewriteLocalAlias cannot view an allocation with 1 partition(s) as an alias with 2 partition(s)}}
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable>
+    %1 = tlx.local_alias %0 : !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<1x128x16xf16, #padded, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @partitioned_alias_swizzled_pieces() {
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable>
+    // expected-error @+1 {{TLXRewriteLocalAlias can only alias a partitioned layout whose pieces are padded}}
+    %1 = tlx.local_alias %0 : !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<1x128x16xbf16, #partitioned, #smem, mutable>
     tt.return
   }
 }

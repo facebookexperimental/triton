@@ -887,9 +887,21 @@ LogicalResult MemDescReinterpretOp::verify() {
            dropPipeliningDim(ty.getAllocShape(), encoding);
   };
   bool isStorageAliasView = (*this)->hasAttr("tlx.storage_alias_view");
-  if (!isStorageAliasView && (isa<PartitionedSharedEncodingAttr>(srcEnc) ||
-                              isa<PartitionedSharedEncodingAttr>(dstEnc)))
-    return emitError("cannot reinterpret partitioned shared layouts");
+  auto srcPartitioned = dyn_cast<PartitionedSharedEncodingAttr>(srcEnc);
+  auto dstPartitioned = dyn_cast<PartitionedSharedEncodingAttr>(dstEnc);
+  if (srcPartitioned || dstPartitioned) {
+    if (!isStorageAliasView)
+      return emitError("cannot reinterpret partitioned shared layouts");
+    // Each partition is a separate buffer, and the result takes the source's
+    // base of the same partition. The footprint check below is therefore per
+    // partition.
+    if (!srcPartitioned || !dstPartitioned ||
+        srcPartitioned.getNumPartitions() != dstPartitioned.getNumPartitions())
+      return emitError("source and result of a partitioned storage alias view "
+                       "must have the same number of partitions");
+    if (isLayoutSubview(srcTy))
+      return emitError("cannot reinterpret a partitioned source subview");
+  }
 
   if (!isStorageAliasView &&
       isPaddedEncoding(srcEnc) != isPaddedEncoding(dstEnc))
