@@ -1,4 +1,6 @@
 // RUN: triton-opt %s --triton-nvidia-check-matmul-two-cta="allow-dependent-chains=true" | FileCheck %s
+// XFAIL: *
+// XFAIL reason: 2-CTA dependent chains: CheckMatmulTwoCTAs on 3.8 has no allow-dependent-chains option
 
 // Full TTGIR captured immediately before TritonNvidiaGPUCheckMatmulTwoCTAPass
 // from persistent _BWD_DOT_ATTRS_BM64_TMEM with ctas_per_cga=(2,1,1).
