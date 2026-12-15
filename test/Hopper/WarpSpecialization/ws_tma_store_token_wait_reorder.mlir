@@ -802,6 +802,72 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+// Same hoisted-writer order in a merged epilogue loop
+// (tt.merge_epilogue_to_computation). The materialized waits are capped the
+// same way: wait_group(1) and wait_group(0), not K-1 for both.
+// CHECK-LABEL: merged_epilogue_hoisted_writers
+// CHECK: scf.for
+// CHECK-NEXT: ttng.async_tma_store_wait {{.*}}pendings = 1 : i32
+// CHECK-NEXT: ttg.local_store {{.*}}, %[[A0:[^ ]+]]
+// CHECK-NEXT: ttng.async_tma_store_wait {{.*}}pendings = 0 : i32
+// CHECK-NEXT: ttg.local_store {{.*}}, %[[A1:[^ ]+]]
+// CHECK-NEXT: ttng.async_tma_copy_local_to_global {{.*}} %[[A0]]
+// CHECK-NEXT: ttng.async_tma_copy_local_to_global {{.*}} %[[A1]]
+// CHECK-NEXT: } {tt.merge_epilogue_to_computation, tt.scheduled_max_stage = 0 : i32}
+// CHECK-NEXT: ttng.async_tma_store_wait {pendings = 0 : i32}
+  tt.func public @merged_epilogue_hoisted_writers(
+      %desc: !tt.tensordesc<128x64xf16, #shared>,
+      %src: tensor<128x64xf16>,
+      %lb: index, %ub: index, %step: index, %i: i32) {
+    %a0 = ttg.local_alloc : () -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+    %a1 = ttg.local_alloc : () -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+    scf.for %iv = %lb to %ub step %step {
+      ttg.local_store %src, %a0 {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : tensor<128x64xf16> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+      ttg.local_store %src, %a1 {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : tensor<128x64xf16> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+      %tok0 = ttng.async_tma_copy_local_to_global %desc[%i, %i] %a0 {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !tt.tensordesc<128x64xf16, #shared>, !ttg.memdesc<128x64xf16, #shared, #smem, mutable> -> !ttg.async.token
+      ttng.async_tma_store_token_wait %tok0 {"can_rotate_by_buffer_count" = 2 : i32, "loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !ttg.async.token
+      %tok1 = ttng.async_tma_copy_local_to_global %desc[%i, %i] %a1 {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !tt.tensordesc<128x64xf16, #shared>, !ttg.memdesc<128x64xf16, #shared, #smem, mutable> -> !ttg.async.token
+      ttng.async_tma_store_token_wait %tok1 {"can_rotate_by_buffer_count" = 2 : i32, "loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !ttg.async.token
+    } {"tt.merge_epilogue_to_computation", "tt.scheduled_max_stage" = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+// One store per iteration with a two-slot ring: the store's slot is next
+// written two iterations later, after one more store, so the materialized wait
+// keeps one store in flight. Counting only up to the writer's first occurrence
+// (the next iteration's write to the other slot) would give wait_group(0).
+// CHECK-LABEL: unpipelined_epilogue_one_store_per_iteration
+// CHECK: scf.for
+// CHECK-NEXT: ttng.async_tma_store_wait {{.*}}pendings = 1 : i32
+// CHECK-NEXT: ttg.local_store
+// CHECK-NEXT: ttng.async_tma_copy_local_to_global
+// CHECK-NEXT: } {tt.scheduled_max_stage = 0 : i32}
+// CHECK-NEXT: ttng.async_tma_store_wait {pendings = 0 : i32}
+  tt.func public @unpipelined_epilogue_one_store_per_iteration(
+      %desc: !tt.tensordesc<128x64xf16, #shared>,
+      %src: tensor<128x64xf16>,
+      %lb: index, %ub: index, %step: index, %i: i32,
+      %buf: !ttg.memdesc<128x64xf16, #shared, #smem, mutable>) {
+    scf.for %iv = %lb to %ub step %step {
+      ttg.local_store %src, %buf {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : tensor<128x64xf16> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+      %tok = ttng.async_tma_copy_local_to_global %desc[%i, %i] %buf {"loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !tt.tensordesc<128x64xf16, #shared>, !ttg.memdesc<128x64xf16, #shared, #smem, mutable> -> !ttg.async.token
+      ttng.async_tma_store_token_wait %tok {"can_rotate_by_buffer_count" = 2 : i32, "loop.stage" = 0 : i32, "loop.cluster" = 0 : i32} : !ttg.async.token
+    } {"tt.scheduled_max_stage" = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
 // A single-stage K=2 loop nested in another loop is not materialized: that
 // would drain the queue after every run of the inner loop. It keeps the
 // schedule-only rotation and the single drain after the outer loop.

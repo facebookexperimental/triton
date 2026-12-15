@@ -368,8 +368,9 @@ selects the nearest matching writer before the chosen future TMA operation, so
 a two-slot dQ ring maps store 0's wait to store 2 rather than the earlier
 equivalent slot-0 writer. These loops are intentionally not expanded by the GPU
 pipeliner. Barrier-free wraparound token waits are therefore materialized as
-queue-wide `wait_group(K-1)` operations before the next iteration's staging
-writers, followed by one `wait_group(0)` drain after the loop. Ordinary
+queue-wide `wait_group(min(K-1, n))` operations (n as below) before the next
+iteration's staging writers, followed by one `wait_group(0)` drain after the
+loop. Ordinary
 software-pipelined loops retain their loop-carried token schedule.
 
 An outermost loop that reaches the pass with a single-stage schedule (the
