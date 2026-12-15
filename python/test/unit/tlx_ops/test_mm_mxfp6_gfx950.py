@@ -513,6 +513,179 @@ def _to_blocked(scale):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    # One tile per program, more programs than tiles per program, and a long K loop.
+    (2048, 1024, 512),
+    (2048, 2048, 1024),
+    (4096, 512, 2048),
+])
+@pytest.mark.parametrize("a_format", ["e2m3", "e3m2"])
+@pytest.mark.parametrize("b_format", ["e2m3", "e3m2"])
+def test_mm_mxfp6_gfx950_core_random(M, N, K, a_format, b_format):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    assert gfx950_core.supports(M, N, K, "natural")
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    formats = {"e2m3": (2, 1), "e3m2": (3, 3)}
+    reference_a = _decode_fp6(a_codes, *formats[a_format]) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, *formats[b_format]) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, out, a_format, b_format, False)
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    repeat = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, repeat, a_format, b_format, False)
+    assert torch.equal(repeat, out)
+    blocked = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, _to_blocked(sa), b, _to_blocked(sb), blocked, a_format, b_format, True)
+    assert torch.equal(blocked, out)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    (16384, 1024, 1024),
+    (16384, 1024, 2048),
+    (32768, 1024, 512),
+    # 33x8 tiles: the M-tile count leaves a one-tile tail group at GROUP_M=4, and the
+    # 264 tiles don't divide over the persistent programs, so some CTAs run two tiles
+    # while most run one. Every shape above divides evenly on both counts.
+    (8448, 2048, 1024),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_matches_interwave(M, N, K, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _launch_interwave
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    expected = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _launch_interwave(a, sa, b, sb, expected, 1, "e2m3", "e3m2", 256, blocked=blocked)
+    out = torch.full_like(expected, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
+    assert torch.equal(out, expected)
+
+
+def test_mm_mxfp6_gfx950_core_route_table(monkeypatch):
+    """mm_mxfp6 takes the core for exactly the measured cases, on the whole 256-CU device only."""
+    import types
+
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950, gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6._shapes import FOCUS
+
+    routed = [(65536, 1024, 4096), (65536, 8192, 1024), (65536, 4096, 1024), (65536, 3072, 1024), (65536, 1024, 1024),
+              (264192, 1024, 512)]
+    expected = {(M, N, K, layout) for M, N, K in routed for layout in ("natural", "cublas_blocked")}
+    model_linears = [(1024, 159744, 1024), (2048, 159744, 1024), (1024, 153600, 1024), (2048, 153600, 1024),
+                     (2048, 64512, 1024)]
+    expected |= {(M, N, K, "cublas_blocked") for M, N, K in model_linears}
+    assert gfx950._CORE_SHAPES == expected
+    assert all(gfx950_core.supports(M, N, K, layout) for M, N, K, layout in expected)
+    cus = {"count": 256}
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device=None: types.SimpleNamespace(multi_processor_count=cus["count"]))
+    # Every benchmark shape, including whole-tile ones the core supports but wasn't measured faster on.
+    shapes = {(M, N, K) for suite in FOCUS.suites for M, N, K in suite.shapes} | {(32768, 1024, 1024)}
+    for M, N, K in shapes:
+        for blocked in (False, True):
+            layout = "cublas_blocked" if blocked else "natural"
+            assert gfx950._routes_to_core(M, N, K, 1, blocked, "cuda") == ((M, N, K, layout) in expected)
+            assert not gfx950._routes_to_core(M, N, K, 2, blocked, "cuda")
+    cus["count"] = 32
+    assert not gfx950._routes_to_core(65536, 1024, 1024, 1, False, "cuda")
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,routed", [(65536, 3072, 1024, True), (32768, 1024, 1024, False)])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_routes_table_shapes_to_core(M, N, K, routed, blocked, monkeypatch):
+    """The kernel that runs: the core for a table case, the interwave kernel for a supported shape outside it."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950, gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    assert gfx950_core.supports(M, N, K, "cublas_blocked" if blocked else "natural")
+    ran = []
+    core, interwave = gfx950_core.launch, gfx950._launch_interwave
+
+    def spy(name, fn):
+
+        def wrapped(*args, **kwargs):
+            ran.append(name)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(gfx950_core, "launch", spy("core", core))
+    monkeypatch.setattr(gfx950, "_launch_interwave", spy("interwave", interwave))
+    a, sa, b, sb = _random_operands(M, N, K)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    out = mm_mxfp6(a, sa, b, sb, sf_layout="cublas_blocked" if blocked else "natural")
+    assert ran == (["core"] if routed else ["interwave"])
+    expected = torch.full_like(out, float("nan"))
+    interwave(a, sa, b, sb, expected, 1, "e2m3", "e3m2", 256, blocked=blocked)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("M,N,K", [(8448 + 128, 2048, 1024), (8192, 2048 + 128, 1024), (8192, 2048, 640),
+                                   (256, 256, 512)])
+def test_mm_mxfp6_gfx950_core_launch_rejects_unsupported(M, N, K):
+    """A direct launch must not compute a truncated tile grid in silence."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    a = torch.zeros((M, K), dtype=torch.uint8)
+    b = torch.zeros((N, K), dtype=torch.uint8)
+    sa = torch.zeros((M, K // 32), dtype=torch.float8_e8m0fnu)
+    sb = torch.zeros((N, K // 32), dtype=torch.float8_e8m0fnu)
+    out = torch.zeros((M, N), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="does not support"):
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_codegen(blocked, fresh_triton_cache):
+    """The codegen the performance rests on: full-width operand reads, no spills.
+
+    ``_keep`` is an inline-asm retention trick, and nothing would notice a later
+    compiler change defeating it except the narrowed reads coming back: a chunk
+    whose padding word stops being live turns its second 16-byte read into an
+    8-byte one that pairs into ``ds_read2_b64``, at four times the LDS cost.
+    """
+    import re
+
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    # Go through launch(), so the check compiles whatever the default schedule
+    # actually is rather than a copy of its arguments that can drift.
+    M, N, K = 8192, 1024, 1024
+    a, sa, b, sb = _random_operands(M, N, K)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    amdgcn = gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked).asm["amdgcn"]
+
+    def count(pattern):
+        return len(re.findall(pattern, amdgcn, re.MULTILINE))
+
+    assert count(r"^\s*ds_read_b128\b") > 0
+    assert count(r"^\s*ds_read2_b64\b") == 0, "operand reads narrowed: _keep no longer holds"
+    assert count(r"^\s*ds_read2st64_b64\b") == 0
+    assert count(r"^\s*ds_read_b64\b") == 0, "operand reads narrowed to 8 bytes"
+    assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
+    assert ".vgpr_spill_count: 0" in amdgcn
+    assert ".sgpr_spill_count: 0" in amdgcn
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,split_k", [
     # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
     (4096, 4096, 384, 1),
