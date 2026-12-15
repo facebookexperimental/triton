@@ -5100,6 +5100,9 @@ _FW_KERNEL_CASES = [
     (384, 640, 1024, False, (128, 64, 128, 128, 64, 4, True, (("NOTAIL", True), ))),
     (300, 640, 1000, True, (64, 64, 128, 64, 64, 4, True, (("NOTAIL", True), ))),
     (256, 512, 4096, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 4), ("NOTAIL", True)))),
+    (1024, 1024, 2048, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), ("FIXUP", True)))),
+    (1000, 1024, 3000, False, (128, 128, 128, 128, 0, 4, True, (("SPLIT", 3), ("FIXUP", True), ("NOTAIL", True)))),
+    (1024, 512, 1000, True, (128, 128, 64, 64, 0, 4, True, (("SPLIT", 2), ("FIXUP", True)))),
 ]
 
 
@@ -5124,6 +5127,30 @@ def test_mm_four_wave_kernel(m, n, k, b_row, cfg, dtype, bias_kind):
     out = torch.empty((m, n), device="cuda", dtype=dtype)
     _gfx950._fw_launch(a, b, out, cfg, bias=bias)
     _assert_range_result(out, expected.to(dtype))
+
+
+def test_mm_four_wave_fixup_large_grid_on_concurrent_streams():
+    # 256 tiles x 2 splits is twice an MI350's CUs, and two such grids run at once: the fixup must not need its
+    # splits co-resident (only the last split to arrive waits, on splits that already arrived). Its bits are the
+    # reduce kernel's, bias included, whichever split arrives last.
+    torch.manual_seed(644)
+    m, n, k = 4096, 4096, 512
+    a = torch.randn((m, k), device="cuda", dtype=torch.float16)
+    b = torch.randn((n, k), device="cuda", dtype=torch.float16).T
+    bias = torch.randn((n, ), device="cuda", dtype=torch.float16)
+    cfg = (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), ))
+    fixup = (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), ("FIXUP", True)))
+    expected = torch.empty((m, n), device="cuda", dtype=torch.float16)
+    _gfx950._fw_launch(a, b, expected, cfg, bias=bias)
+    outs = [torch.empty((m, n), device="cuda", dtype=torch.float16) for _ in range(8)]
+    _gfx950._fw_launch(a, b, outs[0], fixup, bias=bias)  # compile before the streams race
+    streams = [torch.cuda.Stream() for _ in range(2)]
+    for i, out in enumerate(outs):
+        with torch.cuda.stream(streams[i % 2]):
+            _gfx950._fw_launch(a, b, out, fixup, bias=bias)
+    torch.cuda.synchronize()
+    for out in outs:
+        assert torch.equal(out, expected)
 
 
 def test_mm_four_wave_rejects_bias_shape():

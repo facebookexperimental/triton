@@ -28221,7 +28221,7 @@ def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constex
                MASK_N: tl.constexpr, STORE_CACHE: tl.constexpr, SPLIT: tl.constexpr, KUNIT, KBASE, KEXTRA,
                K_TAIL: tl.constexpr, NOTAIL: tl.constexpr, W, B_ROW: tl.constexpr, BIAS, SBM, SBN,
                BIAS_MODE: tl.constexpr, LDS: tl.constexpr, ALIGN_A: tl.constexpr, ALIGN_B: tl.constexpr,
-               ALIGN_C: tl.constexpr, ALIGN_K: tl.constexpr):
+               ALIGN_C: tl.constexpr, ALIGN_K: tl.constexpr, FIXUP: tl.constexpr, FLAGS):
     """One BM x BN tile (or one K split of it) per program. Split s covers K units [s * KBASE + min(s, KEXTRA),
     (s + 1) * KBASE + min(s + 1, KEXTRA)) of KUNIT columns (the last split also takes K's columns past the last unit);
     K_TAIL says some split's length is not a whole number of K128 pairs.
@@ -28237,12 +28237,20 @@ def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constex
     K = K // ALIGN_K * ALIGN_K
     KUNIT = KUNIT // ALIGN_K * ALIGN_K
     pid = tl.program_id(0)
-    if SPLIT > 1:
-        split = pid // (TILES_M * TILES_N)
-        pid = pid % (TILES_M * TILES_N)
+    if FIXUP:
+        # The K splits of tile t run on the same XCD (program i runs on XCD i % 8, MB129) so they meet in its L2.
+        loc = pid // 8
+        split = loc % SPLIT
+        t = (loc // SPLIT) * 8 + pid % 8
+        q = (t % 8) * (TILES_M * TILES_N // 8) + t // 8 if XCD_CHUNK else t
+        pm, pn = _fw_tile_coords(q, TILES_M, TILES_N, GROUP_M, False)
     else:
-        split = 0
-    pm, pn = _fw_tile_coords(pid, TILES_M, TILES_N, GROUP_M, XCD_CHUNK)
+        if SPLIT > 1:
+            split = pid // (TILES_M * TILES_N)
+            pid = pid % (TILES_M * TILES_N)
+        else:
+            split = 0
+        pm, pn = _fw_tile_coords(pid, TILES_M, TILES_N, GROUP_M, XCD_CHUNK)
     if not K_TAIL:
         # Every split is a whole number of pairs: [p0, p1) of K's K128 pairs.
         PAIRS = K // 128
@@ -28266,13 +28274,110 @@ def _fw_kernel(A, B, C, M, N, K, LDA, LDB, LDC, A0: tl.constexpr, A1: tl.constex
     acc00, acc10, acc01, acc11, acc02, acc12 = _fw_mainloop(A, B, a0_s, a1_s, b0_s, b1_s, b2_s, a0_off, a1_off, b0_off,
                                                             b1_off, b2_off, kbeg, npairs, kend, LDB, A0, A1, B0, B1, B2,
                                                             B_ROW, K_TAIL, NOTAIL)
-    if SPLIT > 1:
+    if FIXUP:
+        # Each split counts in first. All but the last publish their fp32 partial (in the MFMA layout, so no
+        # conversion on either side); the last waits only for those already-resident splits to publish, so no
+        # program has to be co-resident with a split that has not started -- on this stream or any other. It adds
+        # the partials in split order, its own accumulator standing in for its slot, so the bits do not depend on
+        # which split arrived last.
+        PART: tl.constexpr = (A0 + A1) * (B0 + B1 + B2)
+        wt = W + t * (SPLIT * PART)
+        lock = FLAGS + 2 * t
+        if tl.atomic_add(lock, 1, sem="relaxed", scope="gpu") < SPLIT - 1:
+            _fwf_partials(wt + split * PART, acc00, acc10, acc01, acc11, acc02, acc12, A0, A1, B0, B1, B2, True)
+            _fwf_publish(lock)
+        else:
+            _fwf_wait(lock, SPLIT - 1)
+            own00, own10, own01, own11, own02, own12 = acc00, acc10, acc01, acc11, acc02, acc12
+            if split != 0:
+                acc00, acc10, acc01, acc11, acc02, acc12 = _fwf_partials(wt, acc00, acc10, acc01, acc11, acc02, acc12,
+                                                                         A0, A1, B0, B1, B2, False)
+            for j in tl.static_range(1, SPLIT):
+                if j == split:
+                    p00, p10, p01, p11, p02, p12 = own00, own10, own01, own11, own02, own12
+                else:
+                    p00, p10, p01, p11, p02, p12 = _fwf_partials(wt + j * PART, acc00, acc10, acc01, acc11, acc02,
+                                                                 acc12, A0, A1, B0, B1, B2, False)
+                acc00 += p00
+                acc10 += p10
+                acc01 += p01
+                acc11 += p11
+                if B2:
+                    acc02 += p02
+                    acc12 += p12
+            _fw_store_tile(C, acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, LDC, BIAS, SBM, SBN,
+                           BIAS_MODE, A0, A1, B0, B1, B2, MASK_M, MASK_N, STORE_CACHE)
+            tl.atomic_xchg(lock, 0, sem="relaxed", scope="gpu")
+            tl.atomic_xchg(lock + 1, 0, sem="relaxed", scope="gpu")
+    elif SPLIT > 1:
         # fp32 partials of this K split; _fw_reduce sums them.
         _fw_store_tile(W + split * (M * N), acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, N, W, 0, 0, 0,
                        A0, A1, B0, B1, B2, MASK_M, MASK_N, "")
     else:
         _fw_store_tile(C, acc00, acc10, acc01, acc11, acc02, acc12, row0, col0, M, N, LDC, BIAS, SBM, SBN, BIAS_MODE,
                        A0, A1, B0, B1, B2, MASK_M, MASK_N, STORE_CACHE)
+
+
+@triton.jit
+def _fwf_block(P, acc, R: tl.constexpr, CC: tl.constexpr, STORE: tl.constexpr):
+    idx = tl.arange(0, R)[:, None] * CC + tl.arange(0, CC)[None, :]
+    if STORE:
+        tl.store(P + idx, acc)
+        r = acc
+    else:
+        r = tl.load(P + idx, cache_modifier=".cg")
+    return r
+
+
+@triton.jit
+def _fwf_partials(P, acc00, acc10, acc01, acc11, acc02, acc12, A0: tl.constexpr, A1: tl.constexpr, B0: tl.constexpr,
+                  B1: tl.constexpr, B2: tl.constexpr, STORE: tl.constexpr):
+    """Store (or load) one split's partial tile, block by block, each in its accumulator layout."""
+    p00 = _fwf_block(P, acc00, A0, B0, STORE)
+    p10 = _fwf_block(P + A0 * B0, acc10, A1, B0, STORE)
+    p01 = _fwf_block(P + (A0 + A1) * B0, acc01, A0, B1, STORE)
+    p11 = _fwf_block(P + (A0 + A1) * B0 + A0 * B1, acc11, A1, B1, STORE)
+    p02 = acc02
+    p12 = acc12
+    if B2:
+        p02 = _fwf_block(P + (A0 + A1) * (B0 + B1), acc02, A0, B2, STORE)
+        p12 = _fwf_block(P + (A0 + A1) * (B0 + B1) + A0 * B2, acc12, A1, B2, STORE)
+    return p00, p10, p01, p11, p02, p12
+
+
+@triton.jit
+def _fwf_publish(lock):
+    # The release is issued by one lane and covers only its own wave's stores, so every wave first waits for its
+    # partial stores to reach L2, then a workgroup barrier orders them before the release count (the mm_mxfp6
+    # `_publish_partial` protocol). Gpu-scope release/acquire makes the same-XCD placement a performance property,
+    # not a correctness one.
+    tl.inline_asm_elementwise("s_waitcnt vmcnt(0)", "=s,~{memory}", [], dtype=tl.int32, is_pure=False, pack=1)
+    tl.debug_barrier()
+    tl.atomic_add(lock + 1, 1, sem="release", scope="gpu")
+
+
+@triton.jit
+def _fwf_wait(lock, n):
+    # Spin relaxed and acquire once: an acquiring poll invalidates L2 on every iteration. The barrier orders
+    # every wave's partial loads after the acquire, which need not have run on all of them.
+    while tl.atomic_add(lock + 1, 0, sem="relaxed", scope="gpu") < n:
+        pass
+    tl.atomic_add(lock + 1, 0, sem="acquire", scope="gpu")
+    tl.debug_barrier()
+
+
+_FW_FLAGS = {}
+
+
+def _fw_flags(device, n):
+    """Per-tile (arrival, published) counters, zero between launches (the last split resets both). One buffer per
+    stream: launches on one stream are ordered, launches on two streams must not share counters."""
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    flags = _FW_FLAGS.get(key)
+    if flags is None or flags.numel() < n:
+        flags = torch.zeros(max(n, 4096), device=device, dtype=torch.int32)
+        _FW_FLAGS[key] = flags
+    return flags
 
 
 @triton.jit(do_not_specialize=["LDC"])
@@ -28343,8 +28448,8 @@ def _fw_offsets_fit(a, b, out, split, bias=None):
 
 @lru_cache(maxsize=None)
 def _fw_plan(m, n, k, cfg, b_row):
-    """Grid, split count, the kernel arguments from A0 to NOTAIL, LDS layouts and launch options of one route; host
-    work done once per route."""
+    """Grid, split count, the kernel arguments from A0 to NOTAIL, LDS layouts and launch options of one route, and
+    whether it requests the in-kernel split-K fixup; host work done once per route."""
     a0, a1, b0, b1, b2, group_m, xcd_chunk = cfg[:7]
     extra = dict(cfg[7]) if len(cfg) > 7 else {}
     bm = a0 + a1
@@ -28356,6 +28461,8 @@ def _fw_plan(m, n, k, cfg, b_row):
     # tile back inside the matrix instead (EDGE 2), which keeps the B copies contiguous.
     edge = extra.pop("EDGE", 1)
     notail = extra.pop("NOTAIL", False)
+    # _fw_launch gates the fixup on the tile count and workspace offsets; the request itself is cached here.
+    fixup_requested = extra.pop("FIXUP", False)
     split, kunit, kbase, kextra, k_tail = _fw_k_splits(k, extra.pop("SPLIT", 1))
     mask_m = 0 if m % bm == 0 else (edge if m >= bm else 1)
     mask_n = 0 if n % bn == 0 else (2 if n >= bn and (b_row or edge == 2) else 1)
@@ -28363,7 +28470,7 @@ def _fw_plan(m, n, k, cfg, b_row):
               split, kunit, kbase, kextra, k_tail, notail)
     opts = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=16, schedule_hint="mfma-schedule")
     opts.update(extra)
-    return tiles * split, split, consts, _fw_lds_layouts(a0, a1, b0, b1, b2, b_row), opts
+    return tiles * split, split, consts, _fw_lds_layouts(a0, a1, b0, b1, b2, b_row), opts, fixup_requested
 
 
 def _fw_launch(a, b, out, cfg, bias=None):
@@ -28375,27 +28482,40 @@ def _fw_launch(a, b, out, cfg, bias=None):
                              (bias.dim() == 2 and bias.shape[0] not in (1, M))):
         raise InvalidInput(f"gfx950 four-wave mm bias must broadcast to {(M, N)}; got {tuple(bias.shape)}")
     b_row = b.stride(1) == 1
-    grid, split, consts, lds, opts = _fw_plan(M, N, K, cfg, b_row)
+    grid, split, consts, lds, opts, fixup_requested = _fw_plan(M, N, K, cfg, b_row)
+    tiles = grid // split
+    bm = consts[0] + consts[1]
+    bn = consts[2] + consts[3] + consts[4]
+    # The in-kernel fixup's program order puts a tile's splits on one XCD, which needs whole groups of 8 tiles;
+    # its padded workspace must also fit the kernel's 32-bit offsets. No grid-size gate: only the last split to
+    # arrive waits, and only on splits that already arrived.
+    fixup = fixup_requested and split > 1 and tiles % 8 == 0 and tiles * split * bm * bn * 4 < 2**31
     if not _fw_offsets_fit(a, b, out, split, bias):
         raise InvalidInput("gfx950 four-wave mm operands, output, bias or split workspace exceed the kernel's 32-bit "
                            f"offsets: M={M}, N={N}, K={K}, SPLIT={split}")
     # The caching allocator recycles this workspace after the first call; it needs no fill.
-    work = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
+    if fixup:
+        work = torch.empty((tiles * split * bm * bn, ), device=a.device, dtype=torch.float32)
+        flags = _fw_flags(a.device, 2 * tiles)
+    else:
+        work = torch.empty((split, M, N), device=a.device, dtype=torch.float32) if split > 1 else out
+        flags = out
     if bias is None:
         bias_args = (out, 0, 0, 0)
     elif bias.dim() == 1 or bias.size(0) == 1 or bias.stride(0) == 0:
         bias_args = (bias, 0, bias.stride(-1), 1)
     else:
         bias_args = (bias, bias.stride(0), bias.stride(1), 2)
-    kernel_bias = (out, 0, 0, 0) if split > 1 else bias_args
+    kernel_bias = (out, 0, 0, 0) if split > 1 and not fixup else bias_args
     lda, ldb, ldc = a.stride(0), b.stride(0) if b_row else b.stride(1), out.stride(0)
     aligns = _fw_aligns(K, consts[13], lda, ldb, ldc)
     if min(aligns[0], aligns[1], aligns[3]) < 2 or a.data_ptr() % 16 or b.data_ptr() % 16:
         raise InvalidInput("gfx950 four-wave mm direct-to-LDS copies need 16-byte aligned A and B base pointers and "
                            f"4-byte aligned rows (even K and leading dimensions); got K={K}, LDA={lda}, LDB={ldb}, "
                            f"A offset {a.data_ptr() % 16}, B offset {b.data_ptr() % 16} bytes")
-    _fw_kernel[(grid, )](a, b, out, M, N, K, lda, ldb, ldc, *consts, work, b_row, *kernel_bias, lds, *aligns, **opts)
-    if split > 1:
+    _fw_kernel[(grid, )](a, b, out, M, N, K, lda, ldb, ldc, *consts, work, b_row, *kernel_bias, lds, *aligns, fixup,
+                         flags, **opts)
+    if split > 1 and not fixup:
         _fw_reduce[(triton.cdiv(M * N, 2048), )](work, out, M * N, N, out.stride(0), split, 2048, *bias_args,
                                                  num_warps=4)
     return out
@@ -28409,7 +28529,8 @@ def _fw_launch(a, b, out, cfg, bias=None):
 #: M=3072 plans); those plans still serve other strides and outputs, ``invariance`` and ``space="full"``, and define
 #: the numerics a route has to reproduce.
 _FW_ROUTES = {
-    (1024, 6144, 20480, 20480, 1, 20480, torch.bfloat16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+    (1024, 6144, 20480, 20480, 1, 20480, torch.bfloat16):
+    (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), ("FIXUP", True))),
     (2048, 25408, 10240, 10240, 1, 10240, torch.bfloat16): (128, 128, 128, 128, 32, 4, True),
     (4096, 242432, 1894, 1894, 242432, 1, torch.float16): (128, 128, 128, 128, 0, 4, True),
     (1024, 20480, 6144, 6144, 20480, 1, torch.float16): (128, 128, 128, 128, 64, 4, True),
@@ -28424,7 +28545,8 @@ _FW_ROUTES = {
     (1024, 20480, 6144, 6144, 1, 6144, torch.float16): (128, 128, 128, 128, 64, 4, True, (("NOTAIL", True), )),
     (1024, 6144, 4096, 4096, 1, 4096, torch.float16): (64, 64, 128, 64, 0, 4, True),
     (4096, 2048, 6144, 6144, 1, 6144, torch.float16): (128, 128, 64, 32, 32, 4, True),
-    (1024, 6144, 22272, 22272, 1, 22272, torch.float16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
+    (1024, 6144, 22272, 22272, 1, 22272, torch.float16):
+    (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), ("FIXUP", True))),
     (4096, 2048, 4096, 4096, 1, 4096, torch.float16): (128, 128, 64, 32, 32, 4, True, (("NOTAIL", True), )),
     (3072, 2048, 2048, 2048, 1, 2048, torch.float16): (128, 64, 64, 64, 0, 4, True),
     (3072, 4096, 7424, 7424, 1, 7424, torch.float16): (128, 64, 128, 128, 0, 4, True, (("NOTAIL", True), )),
@@ -28432,10 +28554,13 @@ _FW_ROUTES = {
     (3072, 4096, 2048, 2048, 1, 2048, torch.float16): (128, 64, 128, 128, 0, 4, True, (("NOTAIL", True), )),
     (3072, 2048, 2048, 30720, 1, 4096, torch.float16): (128, 64, 64, 64, 0, 4, True),
     (3072, 5888, 44536, 44536, 1, 44536, torch.float16): (128, 128, 128, 128, 32, 4, True, (("SPLIT", 2), )),
-    (1024, 6144, 51584, 51584, 1, 51584, torch.bfloat16): (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), )),
-    (3072, 2048, 44032, 44032, 1, 44032, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
+    (1024, 6144, 51584, 51584, 1, 51584, torch.bfloat16):
+    (128, 128, 128, 64, 0, 4, True, (("SPLIT", 2), ("FIXUP", True))),
+    (3072, 2048, 44032, 44032, 1, 44032, torch.float16):
+    (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), ("FIXUP", True))),
     (3072, 65536, 768, 768, 1, 768, torch.float16): (128, 128, 128, 128, 0, 4, True, (("NOTAIL", True), )),
-    (3072, 2048, 23680, 23680, 1, 23680, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), )),
+    (3072, 2048, 23680, 23680, 1, 23680, torch.float16): (128, 64, 128, 128, 0, 4, True, (("SPLIT", 2), ("FIXUP",
+                                                                                                         True))),
     (3072, 2048, 6640, 6640, 1, 6640, torch.float16): (128, 64, 64, 32, 32, 4, True, (("NOTAIL", True), )),
     (3072, 2304, 5888, 5888, 1, 5888, torch.float16): (128, 128, 128, 128, 0, 4, True, (("SPLIT", 2), )),
     (3072, 5888, 2304, 2304, 1, 2304, torch.float16): (128, 128, 128, 128, 32, 4, True, (("NOTAIL", True), )),
