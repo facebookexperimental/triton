@@ -76,8 +76,10 @@ def render(lowered: Lowered) -> str:
             for launch in lowered.launches if isinstance(launch.kernel, ExternalKernel) for v in launch.kernel.outputs
         }
         for v in prog.outputs + lowered.scratch:
-            if v not in external:
+            if v not in external and v not in lowered.aliases:
                 w(f"{v} = torch.empty({_shape(lowered, v)}, dtype={_TORCH_DTYPE[prog.values[v].dtype]}, device=device)")
+        for v, src in lowered.aliases.items():
+            w(f"{v} = {src}")
         for launch in lowered.launches:
             if isinstance(launch.kernel, ExternalKernel):
                 w(f"({', '.join(launch.kernel.outputs)}, ) = _ext_{launch.kernel.name}({', '.join(launch.args)})")

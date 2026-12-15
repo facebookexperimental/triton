@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import re
 
 import torch
 
@@ -122,6 +123,11 @@ class Launch:
     workspaces: dict[str, tuple[int, str, bool]] = dataclasses.field(default_factory=dict)
     # Workspaces another launch wrote that this one reads: name -> (full passes over it, bytes per pass).
     workspace_reads: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    # Resident row kernels: stored value -> the [m, n] HBM values it is computed from. Each program owns BM whole
+    # rows, loads each of these rows once into registers and stores at the same row and column indices, and every
+    # store depends on those loads (elementwise or through a reduction over the row), so the stored value may
+    # overwrite any of them in place. ``row_output_aliases`` decides whether that storage is free.
+    in_place_reads: dict[str, frozenset[str]] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -130,6 +136,10 @@ class Lowered:
     launches: list[Launch]
     # Internal values written to HBM between kernels, allocated in value-axis order.
     scratch: list[str]
+    # Row units that emitted a row kernel, by the contraction they follow ("" for the one before any).
+    row_units: tuple[str, ...] = ()
+    # Value -> the scratch value whose storage it reuses (``row_output_aliases``).
+    aliases: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -1595,7 +1605,65 @@ def row_kernel(prog: Program, ops: list, stored: list[str], name: str, cfg: RowC
     for v in partials:
         passes = sum(ctx.partial_loads.count(v) for ctx in sweeps)
         launch.workspace_reads[partials[v].workspace] = (passes, partials[v].bytes())
+    if resident:
+        tiles = {v for v in hbm if prog.values[v].axes == (r.m, r.n)}
+        tile_outs = [v for v in outs if prog.values[v].axes == (r.m, r.n)]
+        launch.in_place_reads = {v: frozenset(_sources(ops, v) & tiles) for v in tile_outs}
     return launch
+
+
+def _sources(ops: list, v: str) -> set[str]:
+    """Every value ``v`` is computed from through ``ops``."""
+    by_out = {op.out: op for op in ops}
+    seen: set[str] = set()
+    stack = [v]
+    while stack:
+        op = by_out.get(stack.pop())
+        for i in op.inputs if op is not None else ():
+            if i not in seen:
+                seen.add(i)
+                stack.append(i)
+    return seen
+
+
+def row_output_aliases(prog: Program, launches: list[Launch], scratch: list[str]) -> dict[str, str]:
+    """Row kernel outputs that overwrite one of their inputs in place (``Launch.in_place_reads``).
+
+    The input must be private scratch: allocated by the plan (not a program input or output, not an external unit's
+    result, not named by a view, not already reused), and the row kernel must be its last reader. Both values need
+    one physical layout: dtype, axes in the same order, the same allocated shape and no tensor-dim permutation, so
+    each program's stores land exactly on the addresses its loads read.
+    """
+
+    def shape(v: str) -> tuple[int, ...]:
+        return prog.output_shapes.get(v) or tuple(prog.axes[a] for a in prog.values[v].axes)
+
+    def plain(v: str) -> bool:
+        dims = prog.tensor_dims.get(v)
+        return dims is None or tuple(dims) == tuple(range(len(prog.values[v].axes)))
+
+    def named(v: str, texts) -> bool:
+        return any(re.search(rf"\b{re.escape(v)}\b", str(t)) for t in texts)
+
+    def reads(launch: Launch, v: str) -> bool:
+        return named(v, launch.args) or any(value == v for value, _ in launch.descriptors.values())
+
+    external = {o for launch in launches if isinstance(launch.kernel, ExternalKernel) for o in launch.kernel.outputs}
+    aliases: dict[str, str] = {}
+    for k, launch in enumerate(launches):
+        for o, sources in launch.in_place_reads.items():
+            for i in sorted(sources):
+                private = i in scratch and i not in prog.outputs and i not in prog.inputs and i not in external
+                if not private or i in aliases.values() or named(i, prog.views.values()):
+                    continue
+                if any(reads(later, i) for later in launches[k + 1:]):
+                    continue
+                if (prog.values[o].dtype, prog.values[o].axes, shape(o)) != \
+                        (prog.values[i].dtype, prog.values[i].axes, shape(i)) or not (plain(o) and plain(i)):
+                    continue
+                aliases[o] = i
+                break
+    return aliases
 
 
 def _inductor_rows(prog: Program, ops: list, stored: list[str], name: str, partials: dict[str, Partial]) -> Launch:
@@ -1686,6 +1754,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
     partials: dict[str, Partial] = {}
     # Ops each row kernel runs, by kernel name (a split-K partition's downstream).
     row_ops: dict[str, tuple[str, ...]] = {}
+    row_units: list[str] = []
     # Values a contraction reads through TMA must exist in HBM, even when computed from inputs alone.
     operands = {v for c in contracts for v in c.inputs if prog.producer(v) is not None} | set(prog.outputs)
 
@@ -1716,6 +1785,7 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
             row_kernel(prog, rest, row_stored, f"torchtlx_next_k{len(launches)}", strategy.rows.get(key, default_rows),
                        partials, configs.row_defaults))
         row_ops[launches[-1].kernel.name] = tuple(op.fn for op in rest)
+        row_units.append(key)
         covered.update(mine)
         return rest
 
@@ -1806,4 +1876,6 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         launch.partition = dataclasses.replace(p, combine_kernel=consumer.kernel.name,
                                                downstream=row_ops.get(consumer.kernel.name, ()))
         launch.partition.check(launch, consumer)
-    return Lowered(prog, launches, scratch)
+    # Storage reuse needs every later reader, so a one-unit lowering (``only``) never decides it.
+    aliases = row_output_aliases(prog, launches, scratch) if configs.storage.row_output_reuse and only is None else {}
+    return Lowered(prog, launches, scratch, tuple(row_units), aliases)

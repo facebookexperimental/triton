@@ -22,7 +22,7 @@ import torch.fx
 from torch.fx.experimental.proxy_tensor import make_fx
 from triton.testing import do_bench_cudagraph
 
-from .configs import Configs
+from .configs import Configs, SearchPolicy
 from .default_configs import DEFAULT, default_configs
 from .emit import load_plan, render
 from .lower import Lowered, RowConfig, Strategy, device_limits, lower
@@ -53,8 +53,12 @@ class CompileStats:
     rejected: int = 0
     # Strategies measured more than once (coordinate-search sweeps revisit picks).
     repeated_strategies: int = 0
+    # Repeats answered from the earlier successful measurement (still charged to the search budget).
+    reused_results: int = 0
     kernels_built: int = 0
     distinct_kernels: int = 0
+    # (plan, median ms) of each finalist re-timed in interleaved rounds before the pick.
+    finalists: list[tuple[str, float]] = dataclasses.field(default_factory=list)
 
     def add(self, phase: str, seconds: float) -> None:
         self.phases[phase] = self.phases.get(phase, 0.0) + seconds
@@ -65,8 +69,9 @@ class CompileStats:
         lines += [f"  {k:<12} {v:8.1f} s  {v / total:6.1%}" for k, v in self.phases.items()] if total else []
         lines += [f"  variant {k}: {v:.1f} s" for k, v in self.variants.items()]
         lines.append(f"  candidates measured {self.measured}, rejected {self.rejected}, "
-                     f"repeated strategies {self.repeated_strategies}")
+                     f"repeated strategies {self.repeated_strategies} ({self.reused_results} reused)")
         lines.append(f"  kernels built {self.kernels_built}, distinct {self.distinct_kernels}")
+        lines += [f"  finalist {ms:.4f} ms (median)  {label}" for label, ms in self.finalists]
         return "\n".join(lines)
 
 
@@ -152,6 +157,8 @@ class ExecutionPlan:
             lines.append(f"  usage: {k.usage()}")
         for v in self.lowered.scratch:
             lines.append(f"hbm intermediate: {v}")
+        for v, src in self.lowered.aliases.items():
+            lines.append(f"hbm reuse: {v} overwrites {src} in place (its last reader)")
         return "\n".join(lines)
 
 
@@ -406,6 +413,12 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
     rejections: list[tuple[str, str]] = []
     seen_strategies: set[str] = set()
     seen_kernels: set[str] = set()
+    # (ms, strategy key, program, strategy, numerics, variant label) of every candidate that matched.
+    passed: list[tuple[float, str, Program, Strategy, Numerics, str]] = []
+    # Strategy key -> ms of every candidate that matched. Coordinate-search sweeps revisit picks whose context did
+    # not change; a repeat returns this measurement instead of a fresh sample and still counts against the unit's
+    # budget.
+    results: dict[str, float] = {}
     for label, p, n in options:
         in_measure = [0.0]
 
@@ -414,6 +427,10 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
             key = f"{configs.identity()}|{label}|{s!r}"
             stats.repeated_strategies += key in seen_strategies
             seen_strategies.add(key)
+            if key in results:
+                stats.reused_results += 1
+                in_measure[0] += time.perf_counter() - start
+                return results[key]
             phase = "lower"
             try:
                 t = time.perf_counter()
@@ -448,6 +465,8 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
             finally:
                 in_measure[0] += time.perf_counter() - start
             timings.append((f"[{label}] {_label(s)}", ms))
+            passed.append((ms, key, p, s, n, label))
+            results[key] = ms
             logger.debug("measured [%s] %s: %.4f ms", label, _label(s), ms)
             return ms
 
@@ -466,11 +485,14 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
             stats.add("final_build", time.perf_counter() - t)
     if best is None:
         raise NotImplementedError("no candidate compiled, ran and matched the reference")
+    sp = configs.search
     plan = best[1]
+    if sp.finalists > 1:
+        t = time.perf_counter()
+        plan = _pick_finalist(passed, sp, example_inputs, configs, stats)
+        stats.add("finalists", time.perf_counter() - t)
     # PDL is a per-plan decision: overlap helps between dependent kernels and costs on a lone one.
     t = time.perf_counter()
-
-    sp = configs.search
 
     def median_ms(q: ExecutionPlan) -> float:
         return statistics.median(
@@ -491,6 +513,25 @@ def compile_graph(gm: torch.fx.GraphModule, example_inputs: Sequence[torch.Tenso
     stats.distinct_kernels = len(seen_kernels)
     plan.stats = stats
     return plan
+
+
+def _pick_finalist(passed: list[tuple[float, str, Program, Strategy, Numerics, str]], sp: SearchPolicy,
+                   example_inputs: Sequence[torch.Tensor], configs: Configs, stats: CompileStats) -> ExecutionPlan:
+    """Re-time the ``sp.finalists`` fastest distinct plans in ``sp.finalist_rounds`` interleaved rounds and keep
+    the lowest median: one measurement per candidate ranks plans within noise of each other at random."""
+    top: dict[str, tuple[Program, Strategy, Numerics, str]] = {}
+    for _, key, p, s, n, label in sorted(passed, key=lambda m: m[0]):
+        top.setdefault(key, (p, s, n, label))
+        if len(top) == sp.finalists:
+            break
+    plans = [build(p, s, n, label, configs) for p, s, n, label in top.values()]
+    samples: list[list[float]] = [[] for _ in plans]
+    for _ in range(sp.finalist_rounds):
+        for q, v in zip(plans, samples):
+            v.append(do_bench_cudagraph(lambda q=q: q.run(*example_inputs), rep=sp.bench_rep_ms))
+    medians = [statistics.median(v) for v in samples]
+    stats.finalists = [(f"[{q.variant}] {_label(q.strategy)}", ms) for q, ms in zip(plans, medians)]
+    return plans[medians.index(min(medians))]
 
 
 def _pdl_label(plan: ExecutionPlan, pdl: bool) -> str:

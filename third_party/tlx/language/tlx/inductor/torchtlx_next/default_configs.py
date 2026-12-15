@@ -106,6 +106,7 @@ DEFAULT = Configs(
         row_resident_max_cols=16384,
         row_elems_per_warp=2048,
         row_stages=(1, 2, 3),
+        row_output_reuse=True,
     ),
     scheduling=SchedulingPolicy(
         mainloops=(
@@ -118,6 +119,7 @@ DEFAULT = Configs(
         ),
         group_m=(8, 32),
         maxnreg=(0, 96),
+        row_epilogue_maxnreg=(0, ),
         epilogue_store=("ring", "desc"),
         split_k_base=(Mainloop.TLX_OPS_COLLAB, "ring", 0, 8),
         pdl=True,
@@ -126,7 +128,8 @@ DEFAULT = Configs(
         row_warps_chunked=(1, 2, 4),
         row_realizations=("generated", ),
     ),
-    search=SearchPolicy(candidates_per_unit=3, measured_per_unit=12, sweeps=2, bench_rep_ms=50, pdl_rounds=3),
+    search=SearchPolicy(candidates_per_unit=3, measured_per_unit=12, sweeps=2, bench_rep_ms=50, pdl_rounds=3,
+                        finalists=4, finalist_rounds=3),
     # First-order B200 estimates; only the ranking they induce matters.
     cost=CostModel(clock_hz=1.85e9, mma_flops_per_clk=8192.0, smem_bytes_per_clk=128.0, l2_bytes_per_clk=48.0,
                    hbm_bytes_per_s=7.0e12, launch_s=3e-6),
