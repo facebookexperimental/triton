@@ -4488,15 +4488,11 @@ void insertAsyncComm(
           } else {
             tileBufIdx = subtiled.addSharedArg(bufferIdx);
           }
-          auto tileReleaseOp =
-              tileBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
-                  insertTarget->getLoc(), tileToken, tileBufIdx,
-                  WSBarrierAttr::forDstTask(funcOp.getContext(),
-                                            masterChannel->relation.first)
-                      .build(funcOp.getContext()));
-          if (readsGenerically)
-            tileReleaseOp->setAttr(ttng::kFenceGenericReadsAttrName,
-                                   builder.getUnitAttr());
+          tileBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
+              insertTarget->getLoc(), tileToken, tileBufIdx,
+              WSBarrierAttr::forDstTask(funcOp.getContext(),
+                                        masterChannel->relation.first)
+                  .build(funcOp.getContext()));
           LDBG("create inline ConsumerRelease in SubtiledRegionOp "
                << masterChannel->uniqID << " ");
         } else {
