@@ -413,12 +413,9 @@ SmallVector<int64_t> getAllocationShapePerCTA(Attribute layout,
                                               ArrayRef<int64_t> shape);
 SmallVector<int64_t> getAllocationShapePerCTA(Type type);
 
-// Returns the layout of a rank-2 NPOT tile allocated without its pow2 cover:
-// the cover's layout when it maps [0, product(tile)) onto the tile, or, for
-// NPOT rows across whole panels, the cover's panels at stride rows * width.
-// Swizzled and rotating panels span the contiguous dim's pow2 part; a padded
-// tile gives its linear component. Otherwise sets `reason` and fails, and the
-// tile keeps its cover.
+// Returns the layout of an NPOT tile allocated without its pow2 cover: a padded
+// tile's own map, or the cover's when its leading offsets hold the tile (NPOT
+// rows across panels as digits). Else sets `reason`; the tile keeps its cover.
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason = nullptr);
