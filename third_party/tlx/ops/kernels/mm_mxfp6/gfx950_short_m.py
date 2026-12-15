@@ -13,9 +13,11 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
 * Four waves split M ([4, 1] MFMA warps, one wave per 32 rows); the N tile is
   computed as ``BN // 32`` dots of 32 columns, which keeps the compiler's
   warp grid at [4, 1] so A operands are read from LDS once per wave.
-* All of a program's natural or cuBLAS-blocked scales are copied once into a
-  padded LDS image and loaded into registers before the K loop; each K tile's
-  MFMA scales are register slices, so the loop issues no scale reads.
+* All of a program's scales are copied once into an LDS image and loaded into
+  registers before the K loop; each K tile's MFMA scales are register slices,
+  so the loop issues no scale reads. Natural images are row-major; cuBLAS-
+  blocked images keep each K tile's 128-row atom contiguous, so both copies
+  read contiguous memory.
 * The epilogue stores 16 bytes per lane. ``SPLIT > 1`` writes FP32 partials
   that ``_reduce_partials`` sums in split order, so results do not depend on
   scheduling.
@@ -91,6 +93,33 @@ def _scale_copy_layout(rows, cols, threads):
 
 
 @triton.constexpr_function
+def _blocked_scale_rows(rows):
+    """Row bits of a cuBLAS-blocked scale image in physical dword order: the atom's row // 32 bits first."""
+    return [r for r in (32, 64) if r < rows] + [r for r in (1, 2, 4, 8, 16) if r < rows]
+
+
+@triton.constexpr_function
+def _blocked_scale_bases(rows, sc):
+    """Bases of a (rows, sc) scale image that keeps each K tile's 128-row blocked atom contiguous.
+
+    Byte (r, 4 t + g) of a 128-row atom sits at (r % 32) * 16 + (r // 32) * 4 + g, so a copy reads whole
+    atoms; 16 consecutive rows are 16 bytes apart, in distinct banks.
+    """
+    rows_ = _blocked_scale_rows(rows)
+    return [[0, 1], [0, 2]] + [[r, 0] for r in rows_] + [[0, 4 << i] for i in range((sc // 4).bit_length() - 1)]
+
+
+@triton.constexpr_function
+def _blocked_scale_copy_layout(rows, sc, threads):
+    """Direct-to-LDS layout for ``_blocked_scale_bases``: one dword per lane, lanes in physical order."""
+    flat = [sc * r for r in _blocked_scale_rows(rows)] + [4 << i for i in range((sc // 4).bit_length() - 1)]
+    tbits = threads.bit_length() - 1
+    thread = flat[:tbits] + [0] * max(0, tbits - len(flat))
+    vals = [1, 2] + flat[tbits:]
+    return tlx.layout(shape=(tuple([2] * len(thread)), tuple([2] * len(vals))), stride=(tuple(thread), tuple(vals)))
+
+
+@triton.constexpr_function
 def _scale_regs_layout(rows, sc, is_a, wm=4):
     """Every K tile's scales of a (rows, sc) image in registers, for [4, 1] MFMA warps and 32-column dots.
 
@@ -145,8 +174,11 @@ def _stage_offsets(ROWS: tl.constexpr, TILES: tl.constexpr, K: tl.constexpr, THR
 @triton.jit
 def _copy_scales(dst, S, row0, rows_valid, kt0, ROWS: tl.constexpr, SC: tl.constexpr, K: tl.constexpr,
                  THREADS: tl.constexpr, BLOCKED: tl.constexpr):
-    """Copy K tiles ``kt0 ..`` of the scales of rows ``row0 ..`` into a (ROWS, SC) LDS image, one row per SC bytes."""
-    lay: tl.constexpr = _scale_copy_layout(ROWS, SC, THREADS)
+    """Copy K tiles ``kt0 ..`` of the scales of rows ``row0 ..`` into the (ROWS, SC) LDS image ``dst``."""
+    if BLOCKED:
+        lay: tl.constexpr = _blocked_scale_copy_layout(ROWS, SC, THREADS)
+    else:
+        lay: tl.constexpr = _scale_copy_layout(ROWS, SC, THREADS)
     r = tl.arange(0, ROWS)[:, None]
     c = tl.arange(0, SC)[None, :]
     tile = kt0 + c // 4
@@ -201,9 +233,16 @@ def _gemm_mxfp6_short_m(A, B, C, WS, SA, SB, M: tl.constexpr, N: tl.constexpr, K
                                                                        [BM, 128 * TILES])
     b_lay: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _stage_bases(BNB, TILES),
                                                                        [BNB, 128 * TILES])
-    sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BM, SC), [BM, SC])
-    sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BNB, SC),
-                                                                        [BNB, SC])
+    if BLOCKED:
+        sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _blocked_scale_bases(BM, SC),
+                                                                            [BM, SC])
+        sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[1024, 16]], _blocked_scale_bases(BNB, SC),
+                                                                            [BNB, SC])
+    else:
+        sa_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BM, SC),
+                                                                            [BM, SC])
+        sb_lds: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[256, 4]], _scale_lds_bases(BNB, SC),
+                                                                            [BNB, SC])
     a_s = tlx.local_alloc((BM, 128 * TILES), tl.uint8, NBUF, layout=a_lay)
     b_s = tlx.local_alloc((BNB, 128 * TILES), tl.uint8, NBUF, layout=b_lay)
     sa_s = tlx.local_alloc((BM, SC), tl.uint8, 1, layout=sa_lds)
