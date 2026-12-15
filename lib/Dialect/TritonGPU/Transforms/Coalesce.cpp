@@ -194,6 +194,23 @@ struct CoalescePass : public impl::TritonGPUCoalesceBase<CoalescePass> {
             }
           }
         }
+        // Likewise respect a user-pinned pointer layout (tlx.require_layout on
+        // the pointer tensor with pin=True, including a pin on the offsets that
+        // TLX fixup has propagated through the encoding-uniform addptr): the
+        // user wants the access issued in that layout, e.g. to load straight
+        // into dot-operand registers. A tt.store's value and pointer pins
+        // cannot disagree here, because TLX fixup rejects conflicting pins on
+        // an encoding-uniform op before conversion, so checking the value
+        // first does not silently discard a different pointer pin.
+        if (!pinned) {
+          Attribute ptrEncoding =
+              cast<RankedTensorType>(ptr.getType()).getEncoding();
+          if (containsPinnedEncoding(ptrEncoding)) {
+            Attribute concrete = triton::unwrapTlxWrappers(ptrEncoding);
+            if (isa_and_nonnull<DistributedEncodingTrait>(concrete))
+              pinned = concrete;
+          }
+        }
         if (pinned) {
           layoutMap[curr] = pinned;
         } else if (!isRadix2Encoding(
