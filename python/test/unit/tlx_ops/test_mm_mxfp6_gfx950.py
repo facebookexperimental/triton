@@ -474,6 +474,75 @@ def _to_blocked(scale):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    # One tile per program, more programs than tiles per program, and a long K loop.
+    (2048, 1024, 512),
+    (2048, 2048, 1024),
+    (4096, 512, 2048),
+])
+@pytest.mark.parametrize("a_format", ["e2m3", "e3m2"])
+@pytest.mark.parametrize("b_format", ["e2m3", "e3m2"])
+def test_mm_mxfp6_gfx950_core_random(M, N, K, a_format, b_format):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    assert gfx950_core.supports(M, N, K, "natural")
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    formats = {"e2m3": (2, 1), "e3m2": (3, 3)}
+    reference_a = _decode_fp6(a_codes, *formats[a_format]) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, *formats[b_format]) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, out, a_format, b_format, False)
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    repeat = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, repeat, a_format, b_format, False)
+    assert torch.equal(repeat, out)
+    blocked = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, _to_blocked(sa), b, _to_blocked(sb), blocked, a_format, b_format, True)
+    assert torch.equal(blocked, out)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(16384, 1024, 1024), (16384, 1024, 2048), (32768, 1024, 512)])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_core_matches_interwave(M, N, K, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _launch_interwave
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    expected = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _launch_interwave(a, sa, b, sb, expected, 1, "e2m3", "e3m2", 256, blocked=blocked)
+    out = torch.full_like(expected, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", blocked)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,routed", [(65536, 1024, 512, True), (4096, 1024, 512, False),
+                                          (65536, 1024, 384, False)])
+def test_mm_mxfp6_gfx950_routes_large_tilings_to_core(M, N, K, routed, monkeypatch):
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    calls = []
+    launch = gfx950_core.launch
+    monkeypatch.setattr(gfx950_core, "launch", lambda *args, **kwargs: calls.append(launch(*args, **kwargs)))
+    a, sa, b, sb = _random_operands(M, N, K)
+    mm_mxfp6(a, sa, b, sb)
+    assert len(calls) == int(routed)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,split_k", [
     # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
     (4096, 4096, 384, 1),
