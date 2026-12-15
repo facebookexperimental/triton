@@ -149,6 +149,75 @@ def _mma_tile(a, t, acc, acc2, l_mid: tl.constexpr, l_pack: tl.constexpr, b_op: 
     return acc, acc2
 
 
+@constexpr_function
+def _w_smem_bases(BN, BKW, WN):
+    """int32 [BN, BKW] packed-weight tile in LDS for the DMA ring. Each row's BKW words are contiguous (2 or 4 full
+    128-byte lines), rows 1, 2, 4 XOR their row bits into the 16-byte chunk index so the eight rows one
+    ds_read_b128 phase of ``_b_layout`` kind 0 reads land in eight different chunks of 256 bytes (conflict-free); the
+    first 1 KiB holds whole rows so one wave's DMA touches only full lines; the warp bits are the row bits each wave
+    owns in ``_b_layout``, so every wave fills exactly the rows it reads and needs no barrier."""
+    assert BKW in (32, 64), f"the DMA ring needs BLOCK_K 256 or 512, got BKW={BKW}"
+    kwb = [[0, b] for b in _bits(BKW)]
+    xor_rows = [[1, 4], [2, 8], [4, 16]]
+    nlow = 8 - len(kwb)  # offset bits 0..7 (1 KiB of int32) = kw bits then XOR rows
+    low = kwb + xor_rows[:nlow]
+    # Rows past the first 1 KiB stay plain: an XOR basis in the DMA layout's register bits breaks its broadcast.
+    rest_rows = [[r, 0] for r, _ in xor_rows[nlow:]] + [[8, 0]]
+    warp = [[16 * b, 0] for b in _bits(WN)]
+    NR = BN // (16 * WN)
+    rep = [[16 * WN * b, 0] for b in _bits(NR)]
+    return low + warp + rest_rows + rep
+
+
+@constexpr_function
+def _w_dma_layout(BN, BKW, WN):
+    flat = [r * BKW + c for r, c in _w_smem_bases(BN, BKW, WN)]
+    nw = len(_bits(WN))
+    lane = flat[2:8]
+    warp = flat[8:8 + nw]
+    reg = flat[0:2] + flat[8 + nw:]
+    return tlx.layout(shape=((2, ) * len(lane + warp), (2, ) * len(reg)), stride=(tuple(lane + warp), tuple(reg)))
+
+
+@triton.jit
+def _load_as(a_ptr, a_off, a_mask, s_base, s2_base, s_off, k, BLOCK_K: tl.constexpr, BKS: tl.constexpr,
+             DUAL_B: tl.constexpr):
+    """K tile ``k``: activations and E8M0 bytes (the weights come through the LDS ring)."""
+    SV: tl.constexpr = BKS if BKS < 16 else 16
+    a = tlx.buffer_load(a_ptr, a_off + k * BLOCK_K, mask=a_mask, other=0.0, contiguity=8)
+    sc = tlx.buffer_load(s_base, s_off + k * BKS, contiguity=SV)
+    if DUAL_B:
+        sc2 = tlx.buffer_load(s2_base, s_off + k * BKS, contiguity=SV)
+    else:
+        sc2 = sc
+    return a, sc, sc2
+
+
+@triton.jit
+def _w_dma(smem_w, smem_w2, b_base, b2_base, w_off, k, n_k: tl.constexpr, WB: tl.constexpr, BKW: tl.constexpr,
+           DUAL_B: tl.constexpr, WCACHE: tl.constexpr = ".cg"):
+    # Each wave's DMA reads whole 128-byte lines, so the weights stream non-temporal (sc0 nt): read once, they do
+    # not allocate in L2 (MB098: nt +9.5-16% HBM read bandwidth).
+    if k < n_k:
+        tlx.buffer_load_to_local(smem_w[k % WB], b_base + k * BKW, w_off, cache_modifier=WCACHE)
+        if DUAL_B:
+            tlx.buffer_load_to_local(smem_w2[k % WB], b2_base + k * BKW, w_off, cache_modifier=WCACHE)
+    tlx.async_load_commit_group()
+
+
+@triton.jit
+def _mma_ring(a, t, smem_w, smem_w2, k, acc, acc2, l_load: tl.constexpr, l_mid: tl.constexpr, l_pack: tl.constexpr,
+              b_op: tl.constexpr, BLOCK_N: tl.constexpr, BKW: tl.constexpr, WN: tl.constexpr, DUAL_B: tl.constexpr,
+              WB: tl.constexpr):
+    _, sc, sc2 = t
+    w = tlx.local_load(smem_w[k % WB], layout=l_load)
+    acc = tl.dot(a, _decode(_to_mfma(w, l_mid, l_pack), sc, BLOCK_N, BKW, WN, b_op), acc)
+    if DUAL_B:
+        w2 = tlx.local_load(smem_w2[k % WB], layout=l_load)
+        acc2 = tl.dot(a, _decode(_to_mfma(w2, l_mid, l_pack), sc2, BLOCK_N, BKW, WN, b_op), acc2)
+    return acc, acc2
+
+
 @triton.jit
 def _decode_kernel(
     a_ptr,
@@ -175,6 +244,7 @@ def _decode_kernel(
     BLOCK_K: tl.constexpr,
     WN: tl.constexpr,
     A_LDS: tl.constexpr,
+    WB: tl.constexpr = 0,
 ):
     BKW: tl.constexpr = BLOCK_K // 8
     BKS: tl.constexpr = BLOCK_K // 32
@@ -229,33 +299,81 @@ def _decode_kernel(
     # Two register sets, one K tile apart: each tile's loads are issued before the previous tile is unpacked. The loop
     # is unrolled by two so the sets swap roles without register copies (a copy of a pending load would wait for it).
     # With A_LDS the activation tile goes through double-buffered LDS, loaded once per workgroup instead of per wave.
-    cur = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off, 0, BLOCK_K, BKW, BKS, DUAL_B)
-    if A_LDS:
-        tlx.local_store(tlx.local_view(smem_a, 0), cur[0])
-        tlx.workgroup_barrier()
-    for k in range(0, n_k, 2):
-        nxt = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off, k + 1, BLOCK_K, BKW, BKS,
-                         DUAL_B)
-        tlx.amd_sched_barrier(0)
-        if A_LDS:
-            a = tlx.local_load(tlx.local_view(smem_a, 0), layout=a_op)
-        else:
-            a = cur[0]
-        acc, acc2 = _mma_tile(a, cur, acc, acc2, l_mid, l_pack, b_op, BLOCK_N, BKW, WN, DUAL_B)
-        if A_LDS:
-            tlx.local_store(tlx.local_view(smem_a, 1), nxt[0])
-            tlx.workgroup_barrier()
-        cur = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off,
-                         tl.minimum(k + 2, n_k - 1), BLOCK_K, BKW, BKS, DUAL_B)
-        tlx.amd_sched_barrier(0)
-        if A_LDS:
-            a = tlx.local_load(tlx.local_view(smem_a, 1), layout=a_op)
-        else:
-            a = nxt[0]
-        acc, acc2 = _mma_tile(a, nxt, acc, acc2, l_mid, l_pack, b_op, BLOCK_N, BKW, WN, DUAL_B)
+    if WB > 0:
+        # Weights stream global -> LDS by DMA, WB - 1 K tiles ahead (no VGPRs held), activations and scales one tile
+        # ahead in registers.
+        w_sl: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases([[BLOCK_N * BKW, 4]],
+                                                                          _w_smem_bases(BLOCK_N, BKW, WN),
+                                                                          [BLOCK_N, BKW])
+        w_dma: tl.constexpr = _w_dma_layout(BLOCK_N, BKW, WN)
+        smem_w = tlx.local_alloc((BLOCK_N, BKW), tl.int32, WB, layout=w_sl)
+        smem_w2 = smem_w
+        if DUAL_B:
+            smem_w2 = tlx.local_alloc((BLOCK_N, BKW), tl.int32, WB, layout=w_sl)
+        w_off = tlx.require_layout((n_idx[:, None] * stride_bn + kw[None, :]).to(tl.int32), w_dma, pin=False)
+        for i in tl.static_range(WB - 1):
+            _w_dma(smem_w, smem_w2, b_base, b2_base, w_off, i, n_k, WB, BKW, DUAL_B)
+        cur = _load_as(a_ptr, a_off, a_mask, s_base, s2_base, s_off, 0, BLOCK_K, BKS, DUAL_B)
         if A_LDS:
             tlx.local_store(tlx.local_view(smem_a, 0), cur[0])
             tlx.workgroup_barrier()
+        for k in range(0, n_k, 2):
+            nxt = _load_as(a_ptr, a_off, a_mask, s_base, s2_base, s_off, k + 1, BLOCK_K, BKS, DUAL_B)
+            tlx.async_load_wait_group(WB - 2)
+            _w_dma(smem_w, smem_w2, b_base, b2_base, w_off, k + WB - 1, n_k, WB, BKW, DUAL_B)
+            tlx.amd_sched_barrier(0)
+            if A_LDS:
+                a = tlx.local_load(tlx.local_view(smem_a, 0), layout=a_op)
+            else:
+                a = cur[0]
+            acc, acc2 = _mma_ring(a, cur, smem_w, smem_w2, k, acc, acc2, l_load, l_mid, l_pack, b_op, BLOCK_N, BKW, WN,
+                                  DUAL_B, WB)
+            if A_LDS:
+                tlx.local_store(tlx.local_view(smem_a, 1), nxt[0])
+                tlx.workgroup_barrier()
+            cur = _load_as(a_ptr, a_off, a_mask, s_base, s2_base, s_off, tl.minimum(k + 2, n_k - 1), BLOCK_K, BKS,
+                           DUAL_B)
+            tlx.async_load_wait_group(WB - 2)
+            _w_dma(smem_w, smem_w2, b_base, b2_base, w_off, k + WB, n_k, WB, BKW, DUAL_B)
+            tlx.amd_sched_barrier(0)
+            if A_LDS:
+                a = tlx.local_load(tlx.local_view(smem_a, 1), layout=a_op)
+            else:
+                a = nxt[0]
+            acc, acc2 = _mma_ring(a, nxt, smem_w, smem_w2, k + 1, acc, acc2, l_load, l_mid, l_pack, b_op, BLOCK_N, BKW,
+                                  WN, DUAL_B, WB)
+            if A_LDS:
+                tlx.local_store(tlx.local_view(smem_a, 0), cur[0])
+                tlx.workgroup_barrier()
+        tlx.async_load_wait_group(0)
+    else:
+        cur = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off, 0, BLOCK_K, BKW, BKS, DUAL_B)
+        if A_LDS:
+            tlx.local_store(tlx.local_view(smem_a, 0), cur[0])
+            tlx.workgroup_barrier()
+        for k in range(0, n_k, 2):
+            nxt = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off, k + 1, BLOCK_K, BKW, BKS,
+                             DUAL_B)
+            tlx.amd_sched_barrier(0)
+            if A_LDS:
+                a = tlx.local_load(tlx.local_view(smem_a, 0), layout=a_op)
+            else:
+                a = cur[0]
+            acc, acc2 = _mma_tile(a, cur, acc, acc2, l_mid, l_pack, b_op, BLOCK_N, BKW, WN, DUAL_B)
+            if A_LDS:
+                tlx.local_store(tlx.local_view(smem_a, 1), nxt[0])
+                tlx.workgroup_barrier()
+            cur = _load_tile(a_ptr, a_off, a_mask, b_base, b2_base, b_off, s_base, s2_base, s_off,
+                             tl.minimum(k + 2, n_k - 1), BLOCK_K, BKW, BKS, DUAL_B)
+            tlx.amd_sched_barrier(0)
+            if A_LDS:
+                a = tlx.local_load(tlx.local_view(smem_a, 1), layout=a_op)
+            else:
+                a = nxt[0]
+            acc, acc2 = _mma_tile(a, nxt, acc, acc2, l_mid, l_pack, b_op, BLOCK_N, BKW, WN, DUAL_B)
+            if A_LDS:
+                tlx.local_store(tlx.local_view(smem_a, 0), cur[0])
+                tlx.workgroup_barrier()
     if DUAL_B:
         acc = _silu(acc) * acc2
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -282,16 +400,29 @@ _DOWN_WIDE = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1)
 _SHORT_INTER = 512
 
 
+# Weight-ring configs (WB > 0): the packed weights stream global -> LDS by full-line non-temporal DMA, WB - 1 K tiles
+# ahead, instead of one tile ahead in registers (the register path's 16-byte lanes read half lines, which non-temporal
+# loads would fetch twice: 0.85x). Measured per stage on the served layer (H = I = K = 4096, EP8, MI350X, L2 read-flush
+# between calls): gate/up 1.14-1.22x at 12-18 tokens, down 1.04-1.18x; 1.0-1.04x at 27-64 tokens.
+_RING_GATE_UP = dict(BLOCK_N=32, BLOCK_K=256, WN=1, A_LDS=0, WB=4)
+_RING_DOWN_NARROW = dict(BLOCK_N=32, BLOCK_K=256, WN=1, A_LDS=0, WB=4)
+_RING_DOWN_WIDE = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, WB=3)
+_RING_DOWN = dict(BLOCK_N=64, BLOCK_K=256, WN=4, A_LDS=1, WB=4)
+_RING_SHORT_GATE_UP = dict(BLOCK_N=16, BLOCK_K=256, WN=1, A_LDS=0, WB=3)
+
+
 def pick_config(tokens: int, inter: int = 4096) -> tuple[dict, dict]:
     """(gate/up, down) configs of the decode engine for ``tokens`` tokens and per-expert intermediate size ``inter``;
     BLOCK_M is 16."""
     if tokens == 1:
         return _ONE_TOKEN, _ONE_TOKEN
     if inter <= _SHORT_INTER:
-        return (_ONE_TOKEN if tokens <= 4 else _GATE_UP), _DOWN_WIDE
-    if 12 <= tokens <= 24:
-        return _GATE_UP, _DOWN_WIDE
-    return _GATE_UP, _DOWN
+        return _RING_SHORT_GATE_UP, _RING_DOWN_NARROW
+    if tokens <= 12:
+        return _RING_GATE_UP, _RING_DOWN_NARROW
+    if tokens <= 24:
+        return _RING_GATE_UP, _RING_DOWN_WIDE
+    return _RING_GATE_UP, _RING_DOWN
 
 
 def _fit(cfg: dict, N: int, K: int) -> dict:
@@ -303,6 +434,10 @@ def _fit(cfg: dict, N: int, K: int) -> dict:
         cfg["WN"] //= 2
     while K % (2 * cfg["BLOCK_K"]):
         cfg["BLOCK_K"] //= 2
+    if cfg["BLOCK_K"] < 256:
+        # A K that is 256 mod 512 (768, say) fits to 128-wide tiles, whose 16-word rows do not fill the DMA ring's
+        # first 1 KiB (``_w_smem_bases`` needs BKW 32 or 64): those stages load their weights in registers.
+        cfg["WB"] = 0
     return cfg
 
 
@@ -319,5 +454,6 @@ def launch(a, w, ws, c, sorted_ids, expert_ids, num_post, num_valid, N, K, topk,
                                                  w32.stride(0), w32.stride(1), ws.stride(0), ws.stride(1), N=N, K=K,
                                                  TOP_K=topk, A_ROW_DIV_TOPK=dual, DUAL_B=dual, BLOCK_M=block_m,
                                                  BLOCK_N=bn, BLOCK_K=cfg["BLOCK_K"], WN=cfg["WN"],
-                                                 A_LDS=cfg["A_LDS"] == 1, num_warps=cfg["WN"], num_stages=1,
+                                                 A_LDS=cfg["A_LDS"] == 1, WB=cfg.get("WB", 0), num_warps=cfg["WN"],
+                                                 num_stages=1,
                                                  matrix_instr_nonkdim=16)
