@@ -37,6 +37,18 @@ def local_gather_kernel(
 
 
 @triton.jit
+def local_gather_pinned_kernel(src_ptr, indices_ptr, output_ptr, N: tl.constexpr, THREADS: tl.constexpr):
+    """Gather with indices pinned to a value-major register layout."""
+    offsets = tl.arange(0, N)
+    smem = tlx.local_view(tlx.local_alloc((N, ), tlx.dtype_of(src_ptr), 1), 0)
+    tlx.local_store(smem, tl.load(src_ptr + offsets))
+    layout: tl.constexpr = tlx.layout(shape=((THREADS, ), (N // THREADS, )), stride=((1, ), (THREADS, )))
+    indices = tlx.require_layout(tl.load(indices_ptr + offsets), layout)
+    gathered = tlx.local_gather(smem, indices, 0)
+    tl.store(output_ptr + offsets, gathered)
+
+
+@triton.jit
 def local_scatter_kernel(
     indices_ptr,
     values_ptr,
@@ -247,6 +259,28 @@ def test_load_store_smem_with_tl_load(BLOCK_SIZE, device):
     assert kernel.asm["ttgir"].count("ttg.local_load") == 2
     assert kernel.asm["ttgir"].count("ttg.local_store") == 2
     torch.testing.assert_close(x + y, output)
+
+
+def test_local_gather_pinned_indices_layout():
+    """The gather result takes the pinned layout of its indices.
+
+    1D is enough because the bug was in the construction, not the lowering:
+    the TLX binding built the result type from the indices' shape without
+    their encoding, whatever the rank, and LocalGatherOp's verifier compares
+    the two encodings for exact equality. Any pinned indices tensor failed
+    that check, and the 2D operand chunk this enables goes through the same
+    binding with a different shape. Nothing here is arch-specific -- the
+    layout is sized from the warp size -- so the test isn't skipped anywhere,
+    though it has only been run on MI350X so far.
+    """
+    device = torch.device("cuda")
+    N, num_warps = 1024, 4
+    threads = triton.runtime.driver.active.get_current_target().warp_size * num_warps
+    src = torch.randint(0, 2**62, (N, ), dtype=torch.int64, device=device)
+    indices = torch.randperm(N, device=device).to(torch.int32)
+    output = torch.zeros_like(src)
+    local_gather_pinned_kernel[(1, )](src, indices, output, N=N, THREADS=threads, num_warps=num_warps)
+    torch.testing.assert_close(output, src[indices.long()])
 
 
 @pytest.mark.parametrize("N,M", [(32, 32), (64, 64), (128, 128)])
