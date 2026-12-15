@@ -158,3 +158,37 @@ def test_mm_mxfp6_gfx950_short_m_preserves_rows_outside_out():
     result = mm_mxfp6(a, sa, b, sb, out=backing[:M])
     _assert_matches(result, reference, tolerance)
     torch.testing.assert_close(backing[M:], torch.full_like(backing[M:], -17), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,config,packed", [
+    # A rows past M are not copied; three pair stages refill in turn.
+    (85, 192, 3584, (64, 3, 1), (64, 1, 4, 1)),
+    # Ragged N (the last column block has 8 rows); two stages.
+    (128, 200, 1024, (64, 2, 1), (64, 1, 4, 1)),
+    # 96 columns, split K with an odd tile count in the last split (a half-masked pair), and scale images
+    # without padding (the padded ones do not fit next to the ring).
+    (85, 96, 18048, (96, 2, 8), (96, 1, 4, 8)),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_short_m_dense(M, N, K, config, packed, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, seed=4)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6_short_m(a, sa, b, sb, out, blocked=blocked, config=config, dense=True)
+    assert result is out
+    _assert_matches(result, reference, tolerance)
+    # Same K tiles, splits and MFMA order as the packed-stage kernel: bitwise equal.
+    expected = mm_mxfp6_short_m(a, sa, b, sb, torch.empty_like(out), blocked=blocked, config=packed, dense=False)
+    assert torch.equal(result, expected)
+
+
+def test_mm_mxfp6_gfx950_short_m_dense_routing():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import _dense_config
+
+    assert _dense_config(85, 15360, 3584) == (64, 3, 1)
+    assert _dense_config(128, 15360, 3584) == (64, 2, 1)
+    assert _dense_config(128, 14976, 1024) is None
