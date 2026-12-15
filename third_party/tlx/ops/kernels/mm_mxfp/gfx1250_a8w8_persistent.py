@@ -374,11 +374,9 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     b_desc = tl.make_tensor_descriptor(b_ptr, [N // 128, 64, 2 * K],
                                        [128 * stride_bn, 2 * stride_bn, tl.constexpr(1)], [2, 64, 256])
 
-    # LDS buffers. A, B and their scales: four ring slots each. C: one 128x128 staging slot,
-    # plus ca_buf and cb_buf, which alias the A and B rings: the A (B) part of a ring slot seen
-    # as one 128x128 C staging slot of the same size in bytes.
-    operand_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], [2, 128, 128],
-                                                                                       [2, 1, 0])
+    operand_piece: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], [2, 64, 128],
+                                                                                     [2, 1, 0])
+    operand_layout: tl.constexpr = tlx.partitioned_shared_layout_encoding(2, 1, 1, operand_piece)
     scale_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[1024, 16]], [1, 1024], [1, 0])
     a_buf = tlx.local_alloc((2, 128, 128), tlx.dtype_of(a_ptr), RING, layout=operand_layout)
     b_buf = tlx.local_alloc((2, 128, 128), tlx.dtype_of(b_ptr), RING, layout=operand_layout)
@@ -386,8 +384,11 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
     bs_buf = tlx.local_alloc((1, 1024), tlx.dtype_of(b_scale), RING, layout=scale_layout)
     c_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[128, 8]], [128, 128], [1, 0])
     c_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), 1, layout=c_layout)
-    ca_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_layout, reuse=a_buf)
-    cb_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_layout, reuse=b_buf)
+    # Each 64-row half of C matches the padded byte size of one A or B partition.
+    c_piece: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[128, 8]], [64, 128], [1, 0])
+    c_part_layout: tl.constexpr = tlx.partitioned_shared_layout_encoding(2, 1, 0, c_piece)
+    ca_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_part_layout, reuse=a_buf)
+    cb_buf = tlx.local_alloc((128, 128), tlx.dtype_of(c_ptr), RING, layout=c_part_layout, reuse=b_buf)
 
     num_n = N // 256
     total_tiles = (M // 256) * num_n
