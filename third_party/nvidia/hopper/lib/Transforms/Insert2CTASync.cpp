@@ -288,7 +288,11 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       iter = computeLoopIterIndex(builder, loc, forOp);
       tripCount = computeLoopTripCount(builder, loc, forOp);
     } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
-      Value counter = findWhileIterationCounter(whileOp, requireExact);
+      // The rendezvous barriers start at phase 0, so only a zero-based counter
+      // gives the right slot and phase. This also keeps the index on the same
+      // counter the per-tile gate checks for.
+      Value counter =
+          findWhileIterationCounter(whileOp, /*requireZeroInit=*/true);
       if (!counter) {
         if (requireExact)
           return refuse(
