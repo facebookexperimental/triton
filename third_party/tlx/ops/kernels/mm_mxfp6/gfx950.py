@@ -26,6 +26,7 @@ import triton.language.extra.tlx as tlx
 
 from ... import _mfma_preshuffled_b_chunk
 from ..._catalog import InvalidInput
+from . import gfx950_short_m
 
 
 @triton.jit
@@ -1292,6 +1293,9 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     reduced before the single BF16 conversion. With ``split_k=1``, an
     interwave grid that would leave CUs idle may instead be balanced
     with Stream-K, which splits K at iteration granularity internally.
+    With ``split_k=1``, M <= 128 and whole 128-value K tiles (scales not
+    "mn_major"), ``gfx950_short_m`` picks its own K split and ``space``
+    does not apply.
     """
     if a_format not in ("e2m3", "e3m2") or b_format not in ("e2m3", "e3m2"):
         raise InvalidInput("a_format and b_format must each be 'e2m3' or 'e3m2'")
@@ -1327,6 +1331,10 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
             a_scale = _natural_scales(a_scale, M, K, (128, 128))
             b_scale = _natural_scales(b_scale, N, K, _mfma_preshuffled_b_chunk(M, N, K))
             mn_major = blocked = False
+        if split_k == 1 and not mn_major and gfx950_short_m.supports(a, a_scale, b, b_scale, out):
+            # M <= 128: the short-M kernel (split-K over the CUs, LDS-pipelined operands).
+            gfx950_short_m.mm_mxfp6_short_m(a, a_scale, b, b_scale, out, a_format, b_format, blocked=blocked)
+            return out
         block_n = _interwave_block_n(M, N, K, split_k)
         if block_n is not None:
             _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n,
