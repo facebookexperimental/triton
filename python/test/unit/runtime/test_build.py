@@ -110,4 +110,5 @@ def test_cache_key_tracks_dirs_outside_triton(monkeypatch, fresh_triton_cache):
     from triton.runtime import build
 
     monkeypatch.setattr(build, "_TRITON_ROOT", "/opt/triton")
-    assert _cache_key(build, "/opt/triton", ["/usr/lib/a"], None) != _cache_key(build, "/opt/triton", ["/usr/lib/b"], None)
+    assert _cache_key(build, "/opt/triton", ["/usr/lib/a"], None) != _cache_key(build, "/opt/triton", ["/usr/lib/b"],
+                                                                                None)

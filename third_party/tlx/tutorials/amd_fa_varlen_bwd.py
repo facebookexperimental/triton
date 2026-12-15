@@ -3051,9 +3051,8 @@ def _varlen_bwd_interleaved_bm16_bn256_fp32_kernel(
                     dq_k_b0 = tlx.local_load(tlx.local_slice(k_buffer, [0, D // 2], [32, D // 2]), token=kv_wait,
                                              layout=k_op1_md, relaxed=True)
                     tlx.amd_sched_barrier(0)
-                    next_q_t2 = tlx.local_load(
-                        tlx.local_trans(tlx.local_slice(next_q_view, [0, 64], [BLOCK_M, 32])), token=qdo_wait,
-                        layout=qt_op1_nm, relaxed=True)
+                    next_q_t2 = tlx.local_load(tlx.local_trans(tlx.local_slice(next_q_view, [0, 64], [BLOCK_M, 32])),
+                                               token=qdo_wait, layout=qt_op1_nm, relaxed=True)
                     dq_k_b1 = tlx.local_load(tlx.local_slice(k_buffer, [32, D // 2], [32, D // 2]), token=kv_wait,
                                              layout=k_op1_md, relaxed=True)
                     next_dq_a = tlx.amd_scheduled_mfma(ds5, dq_k_a5, next_dq_a, resident_operand=1,
@@ -3069,9 +3068,8 @@ def _varlen_bwd_interleaved_bm16_bn256_fp32_kernel(
 
                     next_dq_b = tlx.amd_scheduled_mfma(ds0, dq_k_b0, next_dq_b, resident_operand=1,
                                                        accumulator_role="transient", initialize=True)
-                    next_q_t3 = tlx.local_load(
-                        tlx.local_trans(tlx.local_slice(next_q_view, [0, 96], [BLOCK_M, 32])), token=qdo_wait,
-                        layout=qt_op1_nm, relaxed=True)
+                    next_q_t3 = tlx.local_load(tlx.local_trans(tlx.local_slice(next_q_view, [0, 96], [BLOCK_M, 32])),
+                                               token=qdo_wait, layout=qt_op1_nm, relaxed=True)
                     next_dq_b = tlx.amd_scheduled_mfma(ds1, dq_k_b1, next_dq_b, resident_operand=1,
                                                        accumulator_role="transient")
                     next_dq_b = tlx.amd_scheduled_mfma(ds2, dq_k_b2, next_dq_b, resident_operand=1,
