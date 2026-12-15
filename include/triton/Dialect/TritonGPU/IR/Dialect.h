@@ -55,6 +55,10 @@ constexpr static char AttrTargetName[] = "ttg.target";
 constexpr static char AttrNumThreadsPerWarp[] = "ttg.threads-per-warp";
 constexpr static char AttrMinRegAutoWSName[] = "ttg.min_reg_auto_ws";
 constexpr static char AttrMaxRegAutoWSName[] = "ttg.max_reg_auto_ws";
+// When true on the module, shared-memory allocation never lets two buffers
+// share bytes, even when their live ranges are disjoint.
+constexpr static char AttrDisableSharedMemoryReuseName[] =
+    "ttg.disable_smem_reuse";
 constexpr static char AttrClusterDimX[] = "ttg.cluster-dim-x";
 constexpr static char AttrClusterDimY[] = "ttg.cluster-dim-y";
 constexpr static char AttrClusterDimZ[] = "ttg.cluster-dim-z";

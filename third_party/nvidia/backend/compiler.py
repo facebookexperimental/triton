@@ -329,6 +329,11 @@ class CUDAOptions:
     # FenceInsertion and the post-allocation ProxyFenceInsertion, which fences such hazards within one partition. The
     # kernel is then responsible for every such fence.
     disable_all_nv_fence_insertion: bool = False
+    # Never place two shared-memory buffers on the same bytes, even when their live ranges do not overlap. The kernel
+    # then needs the sum of its buffers (plus alignment) instead of their peak, but Membar no longer inserts a barrier
+    # where one buffer reuses bytes that threads were still reading through another, e.g. between two layout
+    # conversions or cross-warp reductions in a loop. Off by default.
+    disable_smem_reuse: bool = False
     disable_lsr: bool = False
 
     def __post_init__(self):
@@ -987,6 +992,10 @@ class CUDABackend(BaseBackend):
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
             mod.set_attr("ttg.maxnreg", ir.builder(mod.context).get_int32_attr(opt.maxnreg))
+
+        # Read by every shared-memory allocation analysis, so all passes agree on the offsets.
+        if opt.disable_smem_reuse:
+            mod.set_attr("ttg.disable_smem_reuse", ir.builder(mod.context).get_bool_attr(True))
 
         # Add minRegAutoWS attribute
         if opt.minRegAutoWS is not None:
