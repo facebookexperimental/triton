@@ -151,7 +151,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   //      CHECK:    %[[A:.+]] = llvm.inline_asm has_side_effects
   // CHECK-SAME:    "@$0 tcgen05.alloc.exclusive.cta_group::1.sync.aligned.shared::cta.b32 [$1], 576;", "b,r" %[[PRED]], %[[SHMEM]] : (i1, !llvm.ptr<3>) -> !llvm.void
   //      CHECK:    nvvm.barrier
-  // CHECK-NEXT:    %[[ZERO:.+]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-NEXT:    %[[ZERO:.+]] = llvm.inline_asm has_side_effects {{.*}}"{ .reg .b32 tz; mov.u32 tz, %nctaid.x; shr.u32 $0, tz, 31; }", "=r" : () -> i32
   // CHECK-NEXT:    %[[BASE:.+]] = llvm.inttoptr %[[ZERO]] : i32 to !llvm.ptr<6>
   //  CHECK-NOT:    llvm.load %[[SHMEM]]
   //      CHECK:    "@$0 tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;", "b" %[[PRED]]  : (i1) -> !llvm.void
@@ -178,7 +178,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-SAME:    "@$0 tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [$1], 512;", "b,r" %[[PRED]], %[[SHMEM]] : (i1, !llvm.ptr<3>) -> !llvm.void
   //      CHECK-NOT:  .exclusive
   //      CHECK:    nvvm.barrier
-  // CHECK-NEXT:    %[[ZERO:.+]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-NEXT:    %[[ZERO:.+]] = llvm.inline_asm has_side_effects {{.*}}"{ .reg .b32 tz; mov.u32 tz, %nctaid.x; shr.u32 $0, tz, 31; }", "=r" : () -> i32
   // CHECK-NEXT:    %[[BASE:.+]] = llvm.inttoptr %[[ZERO]] : i32 to !llvm.ptr<6>
   //  CHECK-NOT:    llvm.load %[[SHMEM]]
   //      CHECK:    "@$0 tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;", "b" %[[PRED]]  : (i1) -> !llvm.void
