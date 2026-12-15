@@ -405,7 +405,7 @@ def test_mm_mxfp6_mn_major_scale_shapes():
     _check_mm_mxfp6_scales(natural_a.T.contiguous(), natural_b.T.contiguous(), M=M, N=N, K=K, sf_layout="mn_major")
     with pytest.raises(ValueError, match="mn_major scales must have exact shapes"):
         _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="mn_major")
-    with pytest.raises(ValueError, match="sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'"):
+    with pytest.raises(ValueError, match="sf_layout must be 'natural', 'mn_major', 'cublas_blocked' or"):
         _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="bogus")
 
 
@@ -520,6 +520,50 @@ def test_mm_mxfp6_gfx950_stream_k_blocked_matches_natural(M, N, K, grid):
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
     _launch_stream_k(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", grid, blocked=True)
     assert torch.equal(out, natural)
+
+
+def _preshuffle(scale, repeat):
+    rows, groups = scale.shape
+    logical_rows, physical_rows = repeat * 32, (repeat + 1) // 2 * 64
+    padded_rows = -(-rows // logical_rows) * physical_rows
+    padded = torch.full((padded_rows, groups), 127, dtype=torch.uint8, device=scale.device)
+    row = torch.arange(rows, device=scale.device)
+    padded[row // logical_rows * physical_rows + row % logical_rows] = scale.view(torch.uint8)
+    return padded.view(padded_rows // 64, 2, 32, groups // 4, 2, 2).permute(0, 3, 5, 2, 4, 1).contiguous()
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,b_repeat", [
+    # 96-row B chunks, through the 256x256, 256x128 and native kernels.
+    (4096, 4096, 384, 3),
+    (2048, 512, 6144, 3),
+    (192, 320, 1024, 3),
+    # 128-row B chunks.
+    (1024, 1024, 24576, 4),
+    # Short M: 32-row B chunks.
+    (85, 384, 1792, 1),
+])
+def test_mm_mxfp6_gfx950_preshuffled_matches_natural(M, N, K, b_repeat):
+    from triton.tlx.ops import mm_mxfp6
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space="heuristic")
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, b_repeat), out=out, sf_layout="mfma_preshuffled",
+                      space="heuristic")
+    assert result is out
+    assert torch.equal(result, natural)
+
+
+def test_mm_mxfp6_preshuffled_scale_sizes():
+    from triton.tlx.ops import _check_mm_mxfp6_scales
+
+    M, N, K = 256, 384, 256
+    _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(512 * K // 32), M=M, N=N, K=K,
+                           sf_layout="mfma_preshuffled")
+    with pytest.raises(ValueError, match="mfma_preshuffled scales must contain exactly"):
+        _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                               sf_layout="mfma_preshuffled")
 
 
 def test_mm_mxfp6_blocked_scale_sizes():
