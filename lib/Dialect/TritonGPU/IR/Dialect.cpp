@@ -365,10 +365,13 @@ SmallVector<unsigned> getOrder(SharedEncodingTrait layout,
     return linearEnc.getOrder();
   }
   if (auto sharedLayout = dyn_cast<NVMMASharedEncodingAttr>(layout)) {
-    if (shape.size() == 1) {
-      return {0};
+    auto order = getMatrixOrder(shape.size(), /*rowMajor=*/true);
+    if (sharedLayout.getTransposed()) {
+      // Move the first layout axis to the front, skipping pipeline stages.
+      auto end = order.begin() + sharedLayout.getRank();
+      std::rotate(order.begin(), end - 1, end);
     }
-    return getMatrixOrder(shape.size(), !sharedLayout.getTransposed());
+    return order;
   }
   if (auto sharedLayout = dyn_cast<AMDRotatingSharedEncodingAttr>(layout)) {
     return llvm::to_vector(sharedLayout.getOrder());
@@ -555,6 +558,31 @@ SmallVector<int64_t> getShapePerCTA(Attribute layout, ArrayRef<int64_t> shape) {
   return getShapePerCTA(getCGALayout(layout).getCTASplitNum(), shape);
 }
 
+// Offsets [0, rows * cols) hold the tile when the cover's offsets run over a
+// rowGroup x width box, then over whole row groups, then over whole panels.
+// A rank-1 tile is one row, with no kRow.
+static bool holdsTileInLeadingOffsets(const LinearLayout &cover,
+                                      StringAttr kRow, StringAttr kCol,
+                                      int64_t rowGroup, int64_t coverRows,
+                                      int64_t width, int64_t coverCols) {
+  auto kOffset = StringAttr::get(kCol.getContext(), "offset");
+  int boxBits = llvm::Log2_64(rowGroup * width);
+  int rowBits = llvm::Log2_64(coverRows / rowGroup);
+  int panelBits = llvm::Log2_64(coverCols / width);
+  if (cover.getInDimSizeLog2(kOffset) != boxBits + rowBits + panelBits)
+    return false;
+  for (int i = 0; i < boxBits + rowBits + panelBits; ++i) {
+    int64_t row = kRow ? cover.getBasis(kOffset, i, kRow) : 0;
+    int64_t col = cover.getBasis(kOffset, i, kCol);
+    if (i < boxBits ? row >= rowGroup || col >= width
+        : i < boxBits + rowBits
+            ? row != rowGroup << (i - boxBits) || col >= width
+            : row != 0 || col != width << (i - boxBits - rowBits))
+      return false;
+  }
+  return true;
+}
+
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason) {
@@ -569,8 +597,8 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   auto padded = dyn_cast<PaddedSharedEncodingAttr>(layout);
   if (!nvmma && !swizzled && !rotating && !padded)
     return fail("not an NVMMA, swizzled, rotating or padded shared encoding");
-  if (tile.size() != 2 || getNumCTAs(layout) != 1)
-    return fail("not a single-CTA rank-2 tile");
+  if (tile.size() != 1 && (tile.size() != 2 || getNumCTAs(layout) != 1))
+    return fail("not a rank-1 or single-CTA rank-2 tile");
   if (nvmma && nvmma.getFp4Padded())
     return fail("padded FP4 tiles keep the pow2 cover");
   MLIRContext *ctx = layout.getContext();
@@ -591,6 +619,25 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
     if (stride != product(tile) &&
         stride % *llvm::max_element(padded.getIntervals()) != 0)
       return fail("an odd offset digit is not on a padding interval");
+    return ll;
+  }
+  if (tile.size() == 1) {
+    // A CTA split of the array leaves the offsets short of the cover.
+    SmallVector<int64_t> cover = {int64_t(llvm::PowerOf2Ceil(tile[0]))};
+    FailureOr<LinearLayout> ll = failure();
+    if (!nvmma)
+      ll = cast<SharedEncodingTrait>(layout).toLinearLayout(cover);
+    else if (nvmma.getSwizzlingByteWidth() == 0)
+      ll = nvmmaSharedToLinearLayout(cover, nvmma, TMAMode::Tiled,
+                                     /*disableSwizzle=*/false,
+                                     /*emitErrors=*/false);
+    if (failed(ll))
+      return fail("the pow2 cover has no rank-1 layout");
+    if (!holdsTileInLeadingOffsets(*ll, StringAttr(),
+                                   StringAttr::get(ctx, "dim0"), 1, 1,
+                                   tile[0] & -tile[0], cover[0]))
+      return fail("the pow2 layout does not hold the array in its leading "
+                  "offsets");
     return ll;
   }
   SmallVector<unsigned> order =
@@ -642,27 +689,14 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   if (cols % width != 0)
     return fail("the contiguous dim is not a whole number of panels");
   int64_t rowGroup = rows & -rows;
-  // The cover is dense on the tile when its offsets run over a rowGroup x
-  // width box, then over whole row groups, then over whole panels.
-  int boxBits = llvm::Log2_64(rowGroup * width);
-  int rowBits = llvm::Log2_64(cover[rowDim] / rowGroup);
-  int panelBits = llvm::Log2_64(cover[colDim] / width);
-  bool dense = ll.getInDimSizeLog2(kOffset) == boxBits + rowBits + panelBits;
-  for (int i = 0; dense && i < ll.getInDimSizeLog2(kOffset); ++i) {
-    int64_t row = ll.getBasis(kOffset, i, kRow);
-    int64_t col = ll.getBasis(kOffset, i, kCol);
-    if (i < boxBits)
-      dense = row < rowGroup && col < width;
-    else if (i < boxBits + rowBits)
-      dense = row == rowGroup << (i - boxBits) && col < width;
-    else
-      dense = row == 0 && col == width << (i - boxBits - rowBits);
-  }
-  if (!dense)
+  if (!holdsTileInLeadingOffsets(ll, kRow, kCol, rowGroup, cover[rowDim], width,
+                                 cover[colDim]))
     return fail("the pow2 layout does not keep rows and panels outermost");
   int64_t panels = cols / width, panelGroup = panels & -panels;
   if (rowGroup == rows || panels == 1)
     return ll;
+  int boxBits = llvm::Log2_64(rowGroup * width);
+  int rowBits = llvm::Log2_64(cover[rowDim] / rowGroup);
   // NPOT rows across panels keep the cover's box, swizzle included. The rows
   // above it and the panels become digits, so panel p starts at p*rows*width,
   // and those rows must not swizzle.

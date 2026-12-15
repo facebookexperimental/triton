@@ -349,6 +349,32 @@ void mlir::triton::convertOpTypes(Operation *op,
 // elideTrivialCaptures
 //===----------------------------------------------------------------------===//
 
+// The opaque zero TMEM base (NVGPUToLLVM createTMAlloc). It reads only a
+// special register, so it is safe to rematerialize in every partition.
+static bool isTMemOpaqueZero(Operation *op) {
+  auto asmOp = dyn_cast<LLVM::InlineAsmOp>(op);
+  return asmOp && op->getNumOperands() == 0 &&
+         asmOp.getAsmString() == mlir::triton::kTMemOpaqueZeroAsm;
+}
+
+// Whether REGION issues tcgen05 MMAs, which is where a literal TMEM address
+// costs an R2UR per instruction. MMAv5 lowers to inline PTX today; NVVM
+// tcgen05.mma ops are accepted too, so moving that lowering to NVVM keeps the
+// rematerialization (test/Conversion/tmem_opaque_zero_mma_partition.mlir runs
+// the real MMAv5 lowering and fails if the MMA partition loses it).
+static bool regionIssuesMMA(Region &region) {
+  return region
+      .walk([](Operation *op) {
+        auto asmOp = dyn_cast<LLVM::InlineAsmOp>(op);
+        bool isMMA =
+            asmOp
+                ? asmOp.getAsmString().contains("tcgen05.mma")
+                : op->getName().getStringRef().starts_with("nvvm.tcgen05.mma");
+        return isMMA ? WalkResult::interrupt() : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 static LogicalResult findTrivialSubcomputation(LLVM::LLVMFuncOp func,
                                                Value capture,
                                                SetVector<Operation *> &ops) {
@@ -367,7 +393,7 @@ static LogicalResult findTrivialSubcomputation(LLVM::LLVMFuncOp func,
     Operation *op = capture.getDefiningOp();
     // Check if the defining op can be rematerialized. At the LLVM level,
     // checking for pure is probably a good enough heuristic.
-    if (isPure(op)) {
+    if (isPure(op) || isTMemOpaqueZero(op)) {
       ops.insert(op);
       worklist.insert(op->operand_begin(), op->operand_end());
       continue;
@@ -389,6 +415,7 @@ void mlir::triton::elideTrivialCaptures(LLVM::LLVMFuncOp func,
   // because that reduces liveranges. If subgraphs are duplicated more than
   // once, we will rely on CSE to clean them up.
   SetVector<Operation *> subgraph;
+  DenseMap<Region *, Value> opaqueZeroPerRegion;
   for (WarpSpecializeOp wsOp : wsOps) {
     auto partOp = wsOp.getPartitionOp();
     llvm::BitVector toErase(partOp.getNumOperands());
@@ -399,10 +426,31 @@ void mlir::triton::elideTrivialCaptures(LLVM::LLVMFuncOp func,
       toErase.set(i);
       subgraph = topologicalSort(subgraph);
 
+      // The opaque zero TMEM base is shared by every capture of a partition:
+      // clone it once at the partition entry and put the rest after it.
+      Operation *opaque = nullptr;
+      for (Operation *op : subgraph)
+        if (isTMemOpaqueZero(op))
+          opaque = op;
       for (Region *region : wsOp.getPartitionRegions()) {
         OpBuilder b(region);
         IRMapping mapping;
+        if (opaque) {
+          Value &shared = opaqueZeroPerRegion[region];
+          if (!shared) {
+            OpBuilder zb(region);
+            shared = regionIssuesMMA(*region)
+                         ? zb.clone(*opaque)->getResult(0)
+                         : LLVM::ConstantOp::create(zb, opaque->getLoc(),
+                                                    zb.getI32Type(), 0)
+                               .getResult();
+          }
+          mapping.map(opaque->getResult(0), shared);
+          b.setInsertionPointAfter(shared.getDefiningOp());
+        }
         for (Operation *op : subgraph) {
+          if (op == opaque)
+            continue;
           b.clone(*op, mapping);
         }
         Value remat = capture;

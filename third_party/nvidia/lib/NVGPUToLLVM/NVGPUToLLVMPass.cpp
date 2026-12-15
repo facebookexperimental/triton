@@ -14,6 +14,7 @@
 
 #include "nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.h"
 #include "tlx/dialect/include/IR/Dialect.h"
+#include "triton/Conversion/TritonGPUToLLVM/WarpSpecializeUtility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 #include "llvm/Support/ErrorHandling.h"
@@ -581,7 +582,20 @@ static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
   // needed to ensure that the allocation completes before other warps use it.
   Value address;
   if (size >= 512) {
-    address = b.i32_val(0);
+    // The base is zero. Give ptxas an opaque zero instead of a literal: a
+    // literal folds into every TMEM address, and ptxas then copies each one
+    // into a uniform register (R2UR) before every tcgen05 op in the MMA loop.
+    // The value is rematerialized into each warp-specialized partition (see
+    // kTMemOpaqueZeroAsm in elideTrivialCaptures), so no partition captures
+    // it through shared memory or holds it in a vector register. Keep
+    // has_side_effects (the PTXBuilder default): it pins every copy where it
+    // is created, so no later pass can merge the per-partition copies back
+    // into one long-lived value.
+    PTXBuilder zeroBuilder;
+    auto *dst = zeroBuilder.newOperand("=r");
+    auto &mov = *zeroBuilder.create(mlir::triton::kTMemOpaqueZeroAsm);
+    mov({dst}, /*onlyAttachMLIRArgs=*/true);
+    address = zeroBuilder.launch(rewriter, loc, i32_ty, /*hasSideEffect=*/true);
   } else {
     address = b.load(i32_ty, sharedMem);
     // Do not let another shared-memory use overwrite the allocation result

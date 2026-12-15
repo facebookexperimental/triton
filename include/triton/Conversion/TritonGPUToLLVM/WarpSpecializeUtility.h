@@ -15,6 +15,12 @@
 namespace mlir {
 namespace triton {
 
+// Opaque zero used as the TMEM base of allocations of >= 512 columns.
+// gridDim.x is below 2^31, so this is always 0, but ptxas cannot fold it; it
+// loads %nctaid.x from the constant bank straight into a uniform register.
+inline constexpr const char *kTMemOpaqueZeroAsm =
+    "{ .reg .b32 tz; mov.u32 tz, %nctaid.x; shr.u32 $0, tz, 31; }";
+
 // Forward declaration
 class TritonLLVMIRRewriter;
 
