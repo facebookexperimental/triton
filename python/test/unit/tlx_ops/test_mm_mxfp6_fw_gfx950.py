@@ -117,3 +117,33 @@ def test_mm_mxfp6_fw_clock_breakdown():
     launch(a, sa, b, sb, out, "e2m3", "e3m2", False, clk=clk)
     assert torch.all(clk[:, :3] > 0)
     assert torch.equal(out, mm_mxfp6(a, sa, b, sb))
+
+
+def test_mm_mxfp6_fw_routes():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _FW_SHAPES, _routes_to_fw
+
+    for M, N, K in _FW_SHAPES:
+        assert _routes_to_fw(M, N, K, 1, "natural")
+        assert _routes_to_fw(M, N, K, 1, "cublas_blocked")
+        assert not _routes_to_fw(M, N, K, 1, "mfma_preshuffled")
+        assert not _routes_to_fw(M, N, K, 2, "natural")
+    # Shapes the kernel supports but where another route is faster stay off it.
+    assert not _routes_to_fw(65536, 8192, 1024, 1, "natural")
+    assert not _routes_to_fw(2048, 64512, 1024, 1, "cublas_blocked")
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("sf_layout", ["natural", "cublas_blocked"])
+def test_mm_mxfp6_fw_route_matches_core(sf_layout):
+    """`tlx.ops.mm_mxfp6` sends a routed shape to the four-wave kernel; it sums in the persistent core's order."""
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    M, N, K = 2048, 8192, 3072
+    (a, sa, b, sb), _, _ = _random_case(M, N, K, "e2m3", "e3m2")
+    if sf_layout == "cublas_blocked":
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    routed = mm_mxfp6(a, sa, b, sb, sf_layout=sf_layout, a_format="e2m3", b_format="e3m2")
+    core = torch.empty_like(routed)
+    gfx950_core.launch(a, sa, b, sb, core, "e2m3", "e3m2", sf_layout == "cublas_blocked")
+    assert torch.equal(routed, core)

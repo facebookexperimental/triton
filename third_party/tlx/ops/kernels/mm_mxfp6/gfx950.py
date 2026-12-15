@@ -1262,6 +1262,27 @@ def _launch_full(a, a_scale, b, b_scale, out, split_k=1, a_format="e2m3", b_form
     return out
 
 
+# (M, N, K) the four-wave kernel (``gfx950_fw``) runs faster than the persistent core and the mid-size routes,
+# with natural or cuBLAS-blocked scales (abx on MI350X; table in the diff that added this set).
+_FW_SHAPES = frozenset({
+    (65536, 1024, 4096),
+    (65536, 1024, 1024),
+    (1024, 32768, 6144),
+    (1024, 24576, 6144),
+    (1024, 159744, 1024),
+    (1024, 153600, 1024),
+    (1024, 64512, 1024),
+    (2048, 24576, 6144),
+    (2048, 8192, 3072),
+})
+
+
+def _routes_to_fw(M, N, K, split_k, sf_layout):
+    from . import gfx950_fw
+
+    return (M, N, K) in _FW_SHAPES and gfx950_fw.supports(M, N, K, sf_layout, split_k)
+
+
 def _routes_to_core(M, N, K, split_k, sf_layout, device):
     """Whether the persistent 256x256 kernel (``gfx950_core``) takes the shape: one it supports with at least
     four tiles per CU, where it beats the interwave kernel."""
@@ -1315,6 +1336,11 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     with torch.cuda.device(a.device):
+        if _routes_to_fw(M, N, K, split_k, sf_layout):
+            from . import gfx950_fw
+
+            gfx950_fw.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked)
+            return out
         if _routes_to_core(M, N, K, split_k, sf_layout, a.device):
             from . import gfx950_core  # gfx950_core imports this module.
 
