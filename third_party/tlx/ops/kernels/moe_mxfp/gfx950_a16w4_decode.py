@@ -218,6 +218,21 @@ def _mma_ring(a, t, smem_w, smem_w2, k, acc, acc2, l_load: tl.constexpr, l_mid: 
     return acc, acc2
 
 
+@constexpr_function
+def _gu_layout(BM, BN, WN):
+    """Register layout of a [BM, BN] GU accumulator with the gate/up half bit (column BN / 2) in a register, so the
+    halves split in registers."""
+    half = BN // 2
+    cols = [c for c in _bits(BN) if c != half]
+    rows = [BN * r for r in _bits(BM)]
+    rest = cols + rows
+    nthr = 6 + len(_bits(WN))
+    nreg = len(rest) + 1 - nthr
+    reg = [half] + rest[:nreg - 1]
+    thr = rest[nreg - 1:]
+    return tlx.layout(shape=((2, ) * len(thr), (2, ) * len(reg)), stride=(tuple(thr), tuple(reg)))
+
+
 @triton.jit
 def _decode_kernel(
     a_ptr,
@@ -245,6 +260,7 @@ def _decode_kernel(
     WN: tl.constexpr,
     A_LDS: tl.constexpr,
     WB: tl.constexpr = 0,
+    GU: tl.constexpr = False,
 ):
     BKW: tl.constexpr = BLOCK_K // 8
     BKS: tl.constexpr = BLOCK_K // 32
@@ -257,7 +273,10 @@ def _decode_kernel(
     l_mid: tl.constexpr = _b_layout(BLOCK_N, BKW, WN, 3)
 
     pid = tl.program_id(0)
-    num_pid_n: tl.constexpr = N // BLOCK_N
+    # GU: the gate/up GEMM with gate and up columns on different waves (the first BLOCK_N / 2 columns of the tile are
+    # gate columns, the rest the same up columns), so each wave runs half the upcasts and MFMAs of a DUAL_B wave.
+    OUT_N: tl.constexpr = BLOCK_N // 2 if GU else BLOCK_N
+    num_pid_n: tl.constexpr = N // OUT_N
     num_pid_m = tl.cdiv(tl.load(num_post_ptr), BLOCK_M)
     if pid >= num_pid_m * num_pid_n:
         return
@@ -284,7 +303,11 @@ def _decode_kernel(
     a_off = tlx.require_layout((row[:, None] * K + tl.arange(0, BLOCK_K)[None, :]).to(tl.int32), a_reg)
     # Padding rows issue no loads: alignment pads every expert to BLOCK_M, so at decode most rows are padding.
     a_mask = tlx.require_layout(tl.broadcast_to(valid[:, None], (BLOCK_M, BLOCK_K)), a_reg)
-    n_idx = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if GU:
+        j = tl.arange(0, BLOCK_N)
+        n_idx = pid_n * OUT_N + j % OUT_N + (j // OUT_N) * N
+    else:
+        n_idx = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     kw = tl.arange(0, BKW)
     b_off = tlx.require_layout((n_idx[:, None] * stride_bn + kw[None, :]).to(tl.int32), l_load)
     s_off = tlx.require_layout((n_idx[:, None] * stride_sn + kw[None, :] // 4).to(tl.int32), l_pack)
@@ -376,7 +399,11 @@ def _decode_kernel(
                 tlx.workgroup_barrier()
     if DUAL_B:
         acc = _silu(acc) * acc2
-    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if GU:
+        acc = tlx.require_layout(acc, _gu_layout(BLOCK_M, BLOCK_N, WN))
+        gate, up = tl.split(tl.permute(tl.reshape(acc, (BLOCK_M, 2, OUT_N)), (0, 2, 1)))
+        acc = _silu(gate) * up
+    offs_n = pid_n * OUT_N + tl.arange(0, OUT_N)
     c_ptrs = c_ptr + tok[:, None].to(tl.int64) * N + offs_n[None, :]
     tl.store(c_ptrs, acc.to(tl.bfloat16), mask=valid[:, None])
 
@@ -411,13 +438,22 @@ _RING_DOWN = dict(BLOCK_N=64, BLOCK_K=256, WN=4, A_LDS=1, WB=4)
 _RING_SHORT_GATE_UP = dict(BLOCK_N=16, BLOCK_K=256, WN=1, A_LDS=0, WB=3)
 
 
-def pick_config(tokens: int, inter: int = 4096) -> tuple[dict, dict]:
-    """(gate/up, down) configs of the decode engine for ``tokens`` tokens and per-expert intermediate size ``inter``;
-    BLOCK_M is 16."""
+# One token on few experts: (hit experts) x I / 16 one-wave programs of gate+up leave three of four SIMDs per CU idle
+# and each wave issue-bound (per 512-wide K tile: 32 MFMAs and 128 v_cvt_scalef32_pk_bf16_fp4); GU puts gate and up
+# on different waves. With one hit expert (EP8) two-wave 32-wide programs with a 5-deep weight ring win (1.19x on the
+# stage), with more hit experts (EP4) four-wave 64-wide programs sharing the activation row through LDS (1.23x).
+_GU_ONE_FEW = dict(BLOCK_N=32, BLOCK_K=512, WN=2, A_LDS=0, GU=True, WB=5)
+_GU_ONE_MANY = dict(BLOCK_N=64, BLOCK_K=512, WN=4, A_LDS=1, GU=True)
+_GU_SHORT = dict(BLOCK_N=64, BLOCK_K=512, WN=4, A_LDS=1, GU=True)
+
+
+def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[dict, dict]:
+    """(gate/up, down) configs of the decode engine for ``tokens`` tokens, per-expert intermediate size ``inter`` and
+    ``num_local`` local experts; BLOCK_M is 16."""
     if tokens == 1:
-        return _ONE_TOKEN, _ONE_TOKEN
+        return (_GU_ONE_FEW if num_local <= 32 else _GU_ONE_MANY), _ONE_TOKEN
     if inter <= _SHORT_INTER:
-        return _RING_SHORT_GATE_UP, _RING_DOWN_NARROW
+        return _GU_SHORT, _RING_DOWN_NARROW
     if tokens <= 12:
         return _RING_GATE_UP, _RING_DOWN_NARROW
     if tokens <= 24:
@@ -446,14 +482,13 @@ def launch(a, w, ws, c, sorted_ids, expert_ids, num_post, num_valid, N, K, topk,
     per slot; otherwise it reads and writes per slot."""
     cfg = _fit(cfg, N, K)
     bn = cfg["BLOCK_N"]
+    gu = dual and cfg.get("GU", False)
     # Every block that holds a route is a prefix of sorted_ids and has at least one route, so at most num_valid
     # blocks do work; the padded capacity would launch many more that only exit.
     num_m_blocks = min(triton.cdiv(sorted_ids.numel(), block_m), max(num_valid, 1))
     w32 = w.view(torch.int32)
-    _decode_kernel[(num_m_blocks * (N // bn), )](a, w32, ws, c, sorted_ids, expert_ids, num_post, num_valid,
-                                                 w32.stride(0), w32.stride(1), ws.stride(0), ws.stride(1), N=N, K=K,
-                                                 TOP_K=topk, A_ROW_DIV_TOPK=dual, DUAL_B=dual, BLOCK_M=block_m,
-                                                 BLOCK_N=bn, BLOCK_K=cfg["BLOCK_K"], WN=cfg["WN"],
-                                                 A_LDS=cfg["A_LDS"] == 1, WB=cfg.get("WB", 0), num_warps=cfg["WN"],
-                                                 num_stages=1,
-                                                 matrix_instr_nonkdim=16)
+    _decode_kernel[(num_m_blocks * (N // (bn // 2 if gu else bn)), )](
+        a, w32, ws, c, sorted_ids, expert_ids, num_post, num_valid, w32.stride(0), w32.stride(1), ws.stride(0),
+        ws.stride(1), N=N, K=K, TOP_K=topk, A_ROW_DIV_TOPK=dual, DUAL_B=dual and not gu, BLOCK_M=block_m, BLOCK_N=bn,
+        BLOCK_K=cfg["BLOCK_K"], WN=cfg["WN"], A_LDS=cfg["A_LDS"] == 1, WB=cfg.get("WB", 0), GU=gu, num_warps=cfg["WN"],
+        num_stages=1, matrix_instr_nonkdim=16)
