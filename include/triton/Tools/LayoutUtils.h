@@ -110,10 +110,12 @@ invertAndComposeStore(const LinearLayout &sharedLayout,
 //   L(lane=2) = 0
 //
 // Now the output dimension of this layout has a size of 8, which is the desired
-// size.  Note that this method works only because the bases are powers of two,
-// which is the case for DistributedLayouts If broadcastRegisters is false, we
-// remove any register that's larger than the desired shape. In the example
-// above we would have
+// size.  This is the same as reducing every basis modulo shape[d], which is how
+// it is computed, so a basis that sets several bits of one dimension (a generic
+// linear layout's swizzled warp basis, e.g. 160 = 128 ^ 32) keeps the bits that
+// fit: at shape[d] = 64 it becomes 32.  If broadcastRegisters is false, we
+// remove any register whose basis becomes 0.  In the example above we would
+// have
 //   L(register=1) = 4
 //   L(register=2) = 1
 //   L(lane=1) = 2

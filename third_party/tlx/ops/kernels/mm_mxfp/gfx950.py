@@ -1770,6 +1770,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 split_k,
                 BALANCED_G2L_CADENCE=True,
                 FLY_CADENCE=True,
+                XCD_SPLIT=(m, n, k) == (1024, 1024, 159744),
                 num_warps=4,
                 num_stages=1,
                 matrix_instr_nonkdim=32,
@@ -1890,6 +1891,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
             (2048, 3584, 25600),
         }
         mfma_preshuffled_256x192 = ((m, n, k) in {
+            (1024, 36864, 1024),
             (1024, 6144, 22656),
             (1024, 6144, 67584),
             (1024, 6144, 159744),
@@ -1901,14 +1903,14 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
             (2048, 15360, 3584),
             (2048, 3072, 18048),
             (2048, 3584, 25600),
+            (2048, 36864, 1024),
         } and sf_layout == "mfma_preshuffled")
-        native_128x192 = ((m, n, k) == (1024, 36864, 1024) and sf_layout == "mfma_preshuffled") or ((m, n, k) in {
+        native_128x192 = ((m, n, k) in {
             (2048, 23040, 1792),
             (2048, 22464, 1024),
             (2048, 14976, 1024),
         } and sf_layout in {"cublas_blocked", "mfma_preshuffled"}) or (
-            (m, n, k) == (2048, 36864, 1024) and sf_layout == "mfma_preshuffled") or (
-                (m, n, k) == (2048, 3072, 12416) and sf_layout in {"cublas_blocked", "mfma_preshuffled"})
+            (m, n, k) == (2048, 3072, 12416) and sf_layout in {"cublas_blocked", "mfma_preshuffled"})
         if native_128x192:
             scales_shuffled = sf_layout == "mfma_preshuffled"
             return _gemm_native_cadence_128x192[(m // 128 * (n // 192), )](
@@ -2005,7 +2007,7 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                 (2048, 6144, 67584),
                 (2048, 6144, 159744),
                 (2048, 15360, 3584),
-            }:
+            } or (mfma_preshuffled_256x192 and n == 36864):
                 sa = a_scale.view(torch.uint8)
                 sb = b_scale.view(torch.uint8)
                 a_shuffled = mfma_preshuffled_256x192
@@ -2027,15 +2029,17 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     GROUP_M=(8 if (m, n, k) in {
                         (1024, 24576, 6144),
                         (2048, 6144, 159744),
-                    } else (2 if (m, n, k) == (1024, 36864, 1024) else 4)),
+                    } else {
+                        (1024, 36864, 1024): 2,
+                        (2048, 36864, 1024): 3,
+                    }.get((m, n, k), 4)),
                     A_SHUFFLED=a_shuffled,
                     B_SHUFFLED=b_shuffled,
                     num_warps=4,
                     num_stages=1,
                     matrix_instr_nonkdim=32,
                     enable_sched_group_barrier_scheduler=not ((mfma_preshuffled_256x192 and
-                                                               (m, n, k) == (2048, 6144, 67584)) or
-                                                              (m, n, k) == (1024, 36864, 1024)),
+                                                               (m, n, k) == (2048, 6144, 67584)) or n == 36864),
                     sched_group_barrier_mfma_per_dwordx4=4,
                     disable_unclustered_high_rp_reschedule=True,
                     reverse_local_assignment=False,
@@ -2043,10 +2047,11 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                     mfma_vgpr_form=False,
                     schedule_hint="mfma-schedule" if (m, n, k) == (2048, 6144, 39936) else "",
                     ROTATE=4 if (m, n, k) == (2048, 6144, 22656) else 0,
+                    STREAMING_STORE=mfma_preshuffled_256x192 and n == 36864,
                     llvm_fn_attrs=((
                         ("amdgpu-sched-strategy", "max-ilp"),
                         ("amdgpu-post-sched-strategy", "nop"),
-                    ) if (m, n, k) == (1024, 36864, 1024) else ()),
+                    ) if n == 36864 else ()),
                 )
             split_k = (1 if k in {1024, 6144} or (m, k) == (2048, 39936) else (4 if (m, k) == (1024, 12416) else
                                                                                (1 if (m, k) == (2048, 22656) else 2)))
@@ -2323,6 +2328,17 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                                                                             SHAPE_M=m)
 
 
+# Natural-scale shapes whose tuned kernels only read cuBLAS-blocked scales.
+_BLOCKED_ROUTE_NATURAL_SHAPES = frozenset((2048, n, k) for n, k in (
+    (23040, 1792),
+    (22464, 1024),
+    (15360, 3584),
+    (14976, 1024),
+    (3584, 25600),
+    (3072, 18048),
+))
+
+
 def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp on gfx950 does not provide space={space!r}")
@@ -2336,6 +2352,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             "gfx950 MXFP8 GEMM requires data and output byte spans addressable with signed 32-bit offsets")
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    if sf_layout == "natural" and (m, n, k) in _BLOCKED_ROUTE_NATURAL_SHAPES:
+        a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
+        sf_layout = "cublas_blocked"
     if (m <= 128 and sf_layout == "natural" and k >= 24576 and not (m in {85, 128} and (n, k) == (3584, 25600))):
         a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
         sf_layout = "cublas_blocked"
@@ -2348,6 +2367,10 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
     if (m <= 128 and n % 32 == 0 and sf_layout in {"natural", "cublas_blocked", "mfma_preshuffled"}):
         split_k = 5 if n <= 3584 and k >= 24576 else 8 if n <= 3072 and k >= 18048 else 1
         short_block_m = 64
+        if m > 64 and sf_layout != "mfma_preshuffled" and (n, k) in {(3584, 25600), (3072, 18048)}:
+            # One M block reads each B panel once; split K refills the 256 CUs.
+            short_block_m = 96 if m <= 96 else 128
+            split_k = 10 if sf_layout == "cublas_blocked" and k == 18048 else 9
         if sf_layout == "natural" and (n, k) in {
             (23040, 1792),
             (22464, 1024),
@@ -2368,6 +2391,7 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             short_block_m,
             SHUFFLED=sf_layout == "mfma_preshuffled",
             CUBLAS_BLOCKED=sf_layout == "cublas_blocked",
+            SCALE_AHEAD=short_block_m > 64 and sf_layout == "cublas_blocked",
             num_warps=4,
             num_stages=1,
             matrix_instr_nonkdim=32,
@@ -3243,7 +3267,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                                  BM: tl.constexpr, BN: tl.constexpr, WARPS_M: tl.constexpr, SPLIT_K: tl.constexpr,
                                  GROUP_M: tl.constexpr = 4, A_SHUFFLED: tl.constexpr = False,
                                  B_SHUFFLED: tl.constexpr = False, ROTATE: tl.constexpr = 0,
-                                 ROT_STRIDE: tl.constexpr = 0):
+                                 ROT_STRIDE: tl.constexpr = 0, STREAMING_STORE: tl.constexpr = False):
     tl.static_assert(BM == 256 and BN == 192 and WARPS_M == 2 and SPLIT_K == 1)
     tl.static_assert(K % 128 == 0 and M % 128 == 0 and N % 192 == 0)
     gm: tl.constexpr = triton.cdiv(M, 256)
@@ -3322,7 +3346,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                 value = acc[mi * 3 + ni].to(tlx.dtype_of(C))
                 offsets = tlx.require_layout(rows * N + cols, mma, late_address_compute=True)
                 mask = tlx.require_layout((rows < M) & (cols < N), mma)
-                tlx.buffer_store(value, C, offsets, mask=mask)
+                tlx.buffer_store(value, C, offsets, mask=mask, cache=".cs" if STREAMING_STORE else "")
     else:
         for ni in tl.static_range(3):
             for mi in tl.static_range(4):
@@ -3331,7 +3355,7 @@ def _gemm_native_cadence_256x192(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                 value = acc[mi * 3 + ni].to(tlx.dtype_of(C))
                 offsets = tlx.require_layout(rows * N + cols, mma, late_address_compute=True)
                 mask = tlx.require_layout((rows < M) & (cols < N), mma)
-                tlx.buffer_store(value, C, offsets, mask=mask)
+                tlx.buffer_store(value, C, offsets, mask=mask, cache=".cs" if STREAMING_STORE else "")
 
 
 # -----------------------------------------------------------------------------
@@ -4888,10 +4912,28 @@ def _n256x256_fly_layout_step(A, B, SA, SB, pm, pn, panel, a_current, b_current,
 
 
 @triton.jit
+def _xcd_split_tile(program, TILES: tl.constexpr, SPLIT_K: tl.constexpr):
+    per_xcd: tl.constexpr = TILES * SPLIT_K // 8
+    tl.static_assert(TILES * SPLIT_K % 8 == 0)
+    xcd = program % 8
+    local = program // 8
+    if per_xcd >= TILES:
+        tl.static_assert(per_xcd % TILES == 0)
+        split_id = xcd * (per_xcd // TILES) + local // TILES
+        pid = local % TILES
+    else:
+        tl.static_assert(TILES % per_xcd == 0)
+        split_id = xcd // (TILES // per_xcd)
+        pid = xcd % (TILES // per_xcd) * per_xcd + local
+    return split_id, pid
+
+
+@triton.jit
 def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                                  BM: tl.constexpr, BN: tl.constexpr, WARPS_M: tl.constexpr, SPLIT_K: tl.constexpr,
                                  SCALES_SHUFFLED: tl.constexpr = False, BALANCED_G2L_CADENCE: tl.constexpr = False,
-                                 STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False):
+                                 STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False,
+                                 XCD_SPLIT: tl.constexpr = False):
     tl.static_assert(BM == 256 and BN == 256 and WARPS_M == 2 and
                      (SPLIT_K == 1 or SPLIT_K == 2 or SPLIT_K == 4 or SPLIT_K == 8 or SPLIT_K == 12 or SPLIT_K == 16))
     tl.static_assert(K % (128 * SPLIT_K) == 0 and M % 256 == 0)
@@ -4901,15 +4943,19 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
     gn: tl.constexpr = triton.cdiv(N, 256)
     total: tl.constexpr = gm * gn
     raw_pid = tl.program_id(0)
-    split_id = raw_pid // total
-    pid = raw_pid % total
+    if XCD_SPLIT:
+        split_id, pid = _xcd_split_tile(raw_pid, total, SPLIT_K)
+    else:
+        split_id = raw_pid // total
+        pid = raw_pid % total
     tl.assume((split_id >= 0) & (split_id < SPLIT_K))
     first_panel = split_id * piece_panels
-    per_xcd: tl.constexpr = triton.cdiv(total, 8)
-    tall_xcds: tl.constexpr = total % 8 or 8
-    xcd, local_pid = pid % 8, pid // 8
-    pid = tl.where(xcd < tall_xcds, xcd * per_xcd + local_pid,
-                   tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local_pid)
+    if not XCD_SPLIT:
+        per_xcd: tl.constexpr = triton.cdiv(total, 8)
+        tall_xcds: tl.constexpr = total % 8 or 8
+        xcd, local_pid = pid % 8, pid // 8
+        pid = tl.where(xcd < tall_xcds, xcd * per_xcd + local_pid,
+                       tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local_pid)
     first_m = pid // (4 * gn) * 4
     group_m = tl.minimum(gm - first_m, 4)
     pm = first_m + pid % (4 * gn) % group_m
@@ -5500,7 +5546,7 @@ def _nshort_short_dot(acc, a, b, sa_words, sb, half: tl.constexpr, mi: tl.conste
 @triton.jit
 def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr,
                          BLOCK_M: tl.constexpr, SHAPE_M: tl.constexpr, SHUFFLED: tl.constexpr = False,
-                         CUBLAS_BLOCKED: tl.constexpr = False):
+                         CUBLAS_BLOCKED: tl.constexpr = False, SCALE_AHEAD: tl.constexpr = False):
     M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     tl.static_assert(SHAPE_M <= 128 and N % 32 == 0)
     tl.static_assert(K % 128 == 0)
@@ -5564,6 +5610,17 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
     a_low_stages = tl.tuple([a0_low, a1_low])
     a_high_stages = tl.tuple([a0_high, a1_high])
     b_stages = tl.tuple([b0, b1])
+    cache_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED
+                                          and (K == 1024 or K == 1792 or K == 3584 or K == 18048))
+    quad_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED and K == 25600)
+    # Issue each panel's scale words just before its data copies: vmcnt retires in order, so a scale load
+    # issued after the next panel's copies would make the current panel wait for those copies.
+    ahead_scales: tl.constexpr = SCALE_AHEAD and not cache_natural_scales and not quad_natural_scales
+    if ahead_scales:
+        ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel, M, N, K, BLOCK_M, SHUFFLED,
+                                                       CUBLAS_BLOCKED)
+        pending_sa = tl.tuple([ahead_sa])
+        pending_sb = tl.tuple([ahead_sb])
     _nshort_short_publish(A, B, pm, pn, first_panel, a0_low, a0_high, b0, M, N, K, BLOCK_M)
     tlx.async_load_wait_group(0)
     tlx.workgroup_barrier()
@@ -5572,12 +5629,16 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
     ])
     b = tl.tuple([_nshort_short_read_b(b0, half, dot_b) for half in range(2)])
     if panels > 1:
+        if ahead_scales:
+            ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel + 1, M, N, K, BLOCK_M, SHUFFLED,
+                                                           CUBLAS_BLOCKED)
+            pending_sa += tl.tuple([ahead_sa])
+            pending_sb += tl.tuple([ahead_sb])
         _nshort_short_publish(A, B, pm, pn, first_panel + 1, a1_low, a1_high, b1, M, N, K, BLOCK_M)
     acc = tl.tuple([tlx.zeros((4, 32, 32), tl.float32, layout=mma) for _ in range(m_tiles)])
-    cache_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED
-                                          and (K == 1024 or K == 1792 or K == 3584 or K == 18048))
-    quad_natural_scales: tl.constexpr = (not SHUFFLED and not CUBLAS_BLOCKED and K == 25600)
-    if cache_natural_scales:
+    if ahead_scales:
+        sa, sb = pending_sa[0], pending_sb[0]
+    elif cache_natural_scales:
         cached_sa = tl.tuple([])
         cached_sb = tl.tuple([])
         if K == 3584:
@@ -5605,7 +5666,9 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
         for mi in tl.static_range(m_tiles):
             acc = _nshort_short_dot(acc, a, b, sa, sb, 0, mi, mma, dot_a, dot_b)
         if panel + 1 < panels:
-            if cache_natural_scales:
+            if ahead_scales:
+                next_sa, next_sb = pending_sa[panel + 1], pending_sb[panel + 1]
+            elif cache_natural_scales:
                 next_sa = cached_sa[panel + 1]
                 next_sb = cached_sb[panel + 1]
             elif quad_natural_scales:
@@ -5622,6 +5685,11 @@ def _gemm_native_short_m(A, B, SA, SB, C, WORKSPACE, M, N: tl.constexpr, K: tl.c
         for mi in tl.static_range(m_tiles):
             acc = _nshort_short_dot(acc, a, b, sa, sb, 1, mi, mma, dot_a, dot_b)
         if panel + 2 < panels:
+            if ahead_scales:
+                ahead_sa, ahead_sb = _nshort_short_scale_words(SA, SB, pm, pn, first_panel + panel + 2, M, N, K,
+                                                               BLOCK_M, SHUFFLED, CUBLAS_BLOCKED)
+                pending_sa += tl.tuple([ahead_sa])
+                pending_sb += tl.tuple([ahead_sb])
             _nshort_short_publish(A, B, pm, pn, first_panel + panel + 2, a_low_stages[panel % 2],
                                   a_high_stages[panel % 2], b_stages[panel % 2], M, N, K, BLOCK_M)
         if panel + 1 < panels:
