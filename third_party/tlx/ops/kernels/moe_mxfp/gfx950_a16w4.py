@@ -229,11 +229,20 @@ def moe_mxfp4_a16w4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, exp
     scores32 = topk_weights.to(torch.float32).contiguous()
     y = torch.empty((num_valid, H), dtype=torch.bfloat16, device=dev)
     if use_decode:
-        sorted_ids, expert_ids, num_post = _align(ids, E, expert_start, _DECODE_BLOCK_M)
+        inline = None
+        if num_valid <= _decode.INLINE_ALIGN_MAX_SLOTS:
+            # The gate/up launch aligns the routes itself and writes the layout the down launch reads.
+            cap = triton.cdiv(num_valid + E * (_DECODE_BLOCK_M - 1), _DECODE_BLOCK_M) * _DECODE_BLOCK_M
+            sorted_ids = torch.empty(cap, dtype=torch.int32, device=dev)
+            expert_ids = torch.empty(cap // _DECODE_BLOCK_M, dtype=torch.int32, device=dev)
+            num_post = torch.empty(1, dtype=torch.int32, device=dev)
+            inline = (ids.reshape(-1), E, expert_start)
+        else:
+            sorted_ids, expert_ids, num_post = _align(ids, E, expert_start, _DECODE_BLOCK_M)
         c1, c2 = _decode.pick_config(T, I, E, H)
         inter = torch.empty((num_valid, I), dtype=torch.bfloat16, device=dev)
         _decode.launch(x.contiguous(), w13, w13_scale, inter, sorted_ids, expert_ids, num_post, num_valid, I, K, topk,
-                       True, c1, _DECODE_BLOCK_M)
+                       True, c1, _DECODE_BLOCK_M, inline)
         _decode.launch(inter, w2, w2_scale, y, sorted_ids, expert_ids, num_post, num_valid, H, I, topk, False, c2,
                        _DECODE_BLOCK_M)
     else:
