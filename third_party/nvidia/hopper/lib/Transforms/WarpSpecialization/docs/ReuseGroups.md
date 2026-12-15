@@ -20,7 +20,7 @@ the `WSCodePartition.cpp` / `CodePartitionUtility.cpp` comments:
 | **A3** | N-buffer SMEM epilogue | SMEM | ≥2 single-copy channels sharing one circular buffer, stored/loaded sequentially, all producers in one block (epilogue subtiling) | `verifyReuseGroupN` + inline chain |
 | **A4** | TMEM column packing | TMEM | same `buffer.id`, **disjoint** columns (`buffer.offset`) — spatial packing, no cross-channel sync; materialized by `replaceBufferReuse`'s column slice | none (`tmemReuseGroupOverlaps` false) |
 | **A5** | Cross-partition reuse | TMEM | single-copy ≥3-channel group whose producers span >1 partition AND admit a unique **dependency-chain** order; synced like A2 on the chain **endpoints** | `verifyReuseGroupCrossPartition` |
-| **A6** | Whole-allocation-overwrite hub | TMEM | a `useC=false` owner overwrites the **whole** allocation, clobbering spatially-packed (distinct-`buffer.offset`) siblings; emits back-edges to those siblings | `isWholeAllocationOverwriteReuseOwner` |
+| **A6** | Whole-allocation-overwrite hub | TMEM | a `useC=false` owner overwrites the **whole** allocation in a spatial-packing group; emits outer-cadence back-edges for packed siblings and an inner-cadence EMPTY acquire for a narrower sibling at the owner's starting column | `isWholeAllocationOverwriteReuseOwner` |
 
 A1 uses temporal slot staggering (multi-buffered). A2/A3/A5/A6 are single-copy
 (`buffer.copy = 1`) and get explicit reuse barriers. A4 needs no synchronization
@@ -337,14 +337,15 @@ state.
   a dedicated single-buffered **cross-partition** reuse token (not the host
   operand's own barrier, whose consumer warp count differs and would trip
   `WSLowerToken`'s `consumerWarps == nWarps`): the load task `producer_acquire`s
-  it at the top of the outer loop with a loop-carried phase (from the induction
-  variable), and the staging task `consumer_release`s it at the bottom after the
-  staging stores drain. (An earlier degenerate version emitted a constant
+  it at the top of the outer loop with a loop-carried phase (from the normalized
+  induction variable for `scf.for`, or the AutoWS `+1` accumulation counter for
+  a CLC `scf.while`), and the staging task `consumer_release`s it at the bottom
+  after the staging stores drain. (An earlier degenerate version emitted a constant
   `bufferIdx=0`/`phase=0` acquire on the host token that `WSLowerToken` elided to
   a no-op — harmless on the single-tile path, a cross-tile SMEM race on the
   persistent path. Bug #9 / D109859261; see
   [TMAStoreWaitPipeline.md](TMAStoreWaitPipeline.md) and
-  `.llms/rules/partition-scheduler-bugs.md` #9, lit test
+  `.llms/rules/partition-scheduler-bugs.md` #9/#28, lit test
   `ws_code_partition_bwd_persist_staging_war.mlir`.)
 
 - **TMEM channels**: Inserts a `sliceAndReinterpretMDTMEM` op at the
@@ -376,8 +377,8 @@ about the ordering of `producer_acquire` across the two channels.
 
 | Mechanism | Condition | Insertion Point |
 |-----------|-----------|-----------------|
-| `ProducerAcquireOp` (token-based) | `consumerBarriers` empty | Before `headProducer` (or `producerAcquireForChannelLoop`) |
-| `WaitBarrierOp` (gen5 inline) | `consumerBarriers` populated | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
+| `ProducerAcquireOp` (token-based) | Consumer task absent from `consumerBarriers` | Before `headProducer` (or `producerAcquireForChannelLoop`) |
+| `WaitBarrierOp` (gen5 inline) | Consumer task present in `consumerBarriers` | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
 
 The variable `producerAcquireForChannelLoop` already handles the case of
 **forward/backward channel loops** (same alloc, same block, cycle through
@@ -648,9 +649,32 @@ The fix: when the representative satisfies
 siblings - but **cadence matters**, and getting it wrong
 deadlocks:
 
-- **Inner-cadence siblings** (produced *inside* the owner's inner loop, e.g.
-  `alpha`): produced and consumed within the same inner iteration, already ordered
-  by their own per-iteration channel barriers. **No extra edge is added.**
+- **Inner-cadence, disjoint siblings** (produced *inside* the owner's inner loop
+  at a different starting column, e.g. `alpha` at column 64): produced and
+  consumed within the same inner iteration, already ordered by their own
+  per-iteration channel barriers. **No extra edge is added.**
+- **Inner-cadence, same-start narrower siblings** (e.g. FA-bwd `dQ` sharing
+  column 0 with the whole-allocation `qK` owner): the sibling's ordinary EMPTY
+  acquire occurs at its later producer, so it cannot protect the previous
+  sibling value from the earlier owner overwrite. `WSCodePartition` emits the
+  missing acquire immediately before the owner with the owner's `loop.stage`
+  and `loop.cluster`. The phase is also computed entirely at the owner stage.
+  Let `A` be the accumulation count visible to that stage and `useD` the
+  loop-carried MMA `useAccumulator` flag, initialized false and yielded true:
+
+  ```text
+  S = useD ? A - 1 : A
+  emptyPhase = (S & 1) ^ 1
+  ```
+
+  Standard software-pipeline expansion maps the first owner copy to
+  `useD=false, A=C_t`, so the prologue uses `S=C_t`. In steady state it maps the
+  owner to `useD=true, A=C_t+j`, so the wait uses `S=C_t+j-1`, matching the
+  previous dQ generation. The wait remains before any later 2-CTA issue
+  handshake and does not gain a sibling-stage epilogue copy. The rule is based
+  on the TMEM range, not cluster size, and applies to 1-CTA kernels if they use
+  the same layout. The current form requires dQ to be exactly one pipeline
+  stage after qK.
 - **Outer-cadence siblings** (produced *outside* the inner loop, e.g.
   `m_ij`/`l_i0`, read once per tile in the epilogue): these are the ones the next
   tile's first inner MMA clobbers. For each such sibling whose consumer is in a
@@ -673,7 +697,7 @@ Two details are essential and were the source of an initial deadlock:
    producer_acquire/consumer_release use.
 
 Siblings consumed within the owner producer's own partition (e.g. the `P` matrix at
-`buffer.offset = 0`, consumed by the PV MMA in the same gemm partition) are skipped
+`buffer.offset = 64`, consumed by the PV MMA in the same gemm partition) are skipped
 — program order already orders those.
 
 ```
@@ -690,12 +714,16 @@ Without the fix (race):              With the fix (per outer tile):
 `isWholeAllocationOverwriteReuseOwner(ownerCh)` returns true when `ownerCh` is the
 representative (its alloc has no `buffer.offset`) and is a `TmemAllocChannel`
 with `isOperandDNoAcc == true` (set in `createAllocChannel` when the producer MMA's
-`useAccumulator()` is constant-false). The outer-cadence siblings are collected in
-`fullOverwriteOuterSiblings`; a debug-only assert in the emission step guards
-against silently dropping a required sibling back-edge (the bug class reappearing).
+`useAccumulator()` is constant-false). Same-start inner siblings are emitted as
+ordinary owner-stage acquires with the phase formula above. Outer-cadence
+siblings are collected in `wholeOverwriteBackedgeSiblings`; a
+debug-only assert in the emission step guards against silently dropping a
+required outer sibling back-edge (the bug class reappearing).
 Regression test:
 `test/Hopper/WarpSpecialization/ws_code_partition_tmem_packed_reuse_backward.mlir`;
-runtime validation is the FA-fwd-persistent dp kernel determinism check.
+`test/Hopper/TwoCTA/pipeline_bwd_bm128_gemm_only.mlir` checks the post-expansion
+phase/placement pairing. Runtime validation includes the FA-fwd-persistent DP
+determinism check and the BM128 2-CTA FA-bwd packed-dQ tests.
 
 ### A6 applies only to spatial packing (distinct `buffer.offset`)
 
