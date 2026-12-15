@@ -1,5 +1,5 @@
-// RUN: triton-opt -split-input-file --convert-triton-to-tritongpu="target=hip:gfx950 num-warps=8 threads-per-warp=64 num-ctas=1" %s | FileCheck %s
-// RUN: triton-opt -split-input-file --convert-triton-to-tritongpu="target=hip:gfx950 num-warps=8 threads-per-warp=64 num-ctas=1" --tlx-resolve-placeholder-layouts %s | FileCheck %s --check-prefix=RESOLVE
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt -split-input-file --convert-triton-to-tritongpu="target=hip:gfx950 num-warps=8 threads-per-warp=64 num-ctas=1" %s | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt -split-input-file --convert-triton-to-tritongpu="target=hip:gfx950 num-warps=8 threads-per-warp=64 num-ctas=1" --tlx-resolve-placeholder-layouts %s | FileCheck %s --check-prefix=RESOLVE
 
 #mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [8, 1], instrShape = [32, 32, 16], isTransposed = true}>
 #result = #tlx.no_verify_layout<#tlx.user_layout<#mma>>
@@ -161,5 +161,101 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
       ttg.warp_return
     } : () -> ()
     tt.return
+  }
+}
+
+// -----
+
+// A pinned accumulator with ordinary operands is emitted by tl.dot after
+// tlx.require_layout pins C. Unlike pinned_dot above, A/B still need conversion.
+// The new dot's internal layout must be bridged back to the original result
+// type for already-legal users (both the store and the return).
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [8, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#pin = #tlx.no_verify_layout<#tlx.user_layout<#mma>>
+
+// CHECK-DAG: #[[$MMA_ACC:.*]] = #ttg.amd_mfma<{{.*}}>
+// CHECK-DAG: #[[$PIN_ACC:.*]] = #tlx.user_layout<#[[$MMA_ACC]]>
+// RESOLVE-DAG: #[[$MMA_ACC:.*]] = #ttg.amd_mfma<{{.*}}>
+// CHECK-LABEL: tt.func @pinned_accumulator_users
+// RESOLVE-LABEL: tt.func @pinned_accumulator_users
+module {
+  tt.func @pinned_accumulator_users(%a: tensor<256x64xbf16>, %b: tensor<64x64xbf16>,
+                                   %out: tensor<256x64x!tt.ptr<f32>, #pin>)
+      -> tensor<256x64xf32, #pin> {
+    %zero = arith.constant dense<0.0> : tensor<256x64xf32>
+    %acc = tlx.require_layout %zero : tensor<256x64xf32> -> tensor<256x64xf32, #pin>
+    // CHECK-NOT: unrealized_conversion_cast
+    // CHECK: %[[DOT:.*]] = tt.dot
+    // CHECK-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+    // CHECK-SAME: -> tensor<256x64xf32, #tlx.no_verify_layout<#[[$PIN_ACC]]>>
+    // CHECK: tt.store %{{.*}}, %[[BRIDGE]]
+    // CHECK: tt.return %[[BRIDGE]]
+    // RESOLVE: %[[DOT:.*]] = tt.dot
+    // RESOLVE-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+    // RESOLVE-SAME: -> tensor<256x64xf32, #[[$MMA_ACC]]>
+    // RESOLVE: tt.store %{{.*}}, %[[BRIDGE]]
+    // RESOLVE: tt.return %[[BRIDGE]]
+    %dot = tt.dot %a, %b, %acc : tensor<256x64xbf16> * tensor<64x64xbf16> -> tensor<256x64xf32, #pin>
+    tt.store %out, %dot : tensor<256x64x!tt.ptr<f32>, #pin>
+    tt.return %dot : tensor<256x64xf32, #pin>
+  }
+}
+
+// -----
+
+// The same source layout contract applies to a loop-carried accumulator.
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [8, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#pin = #tlx.no_verify_layout<#tlx.user_layout<#mma>>
+
+// CHECK-LABEL: tt.func @pinned_accumulator_loop
+// RESOLVE-LABEL: tt.func @pinned_accumulator_loop
+module {
+  tt.func @pinned_accumulator_loop(%a: tensor<256x64xbf16>, %b: tensor<64x64xbf16>)
+      -> tensor<256x64xf32, #pin> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %zero = arith.constant dense<0.0> : tensor<256x64xf32>
+    %init = tlx.require_layout %zero : tensor<256x64xf32> -> tensor<256x64xf32, #pin>
+    %result = scf.for %i = %c0 to %c2 step %c1 iter_args(%acc = %init) -> (tensor<256x64xf32, #pin>) : i32 {
+      // CHECK: %[[DOT:.*]] = tt.dot
+      // CHECK-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+      // CHECK-NEXT: scf.yield %[[BRIDGE]]
+      // RESOLVE: %[[DOT:.*]] = tt.dot
+      // RESOLVE-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+      // RESOLVE-NEXT: scf.yield %[[BRIDGE]]
+      %next = tt.dot %a, %b, %acc : tensor<256x64xbf16> * tensor<64x64xbf16> -> tensor<256x64xf32, #pin>
+      scf.yield %next : tensor<256x64xf32, #pin>
+    }
+    tt.return %result : tensor<256x64xf32, #pin>
+  }
+}
+
+// -----
+
+// An NPOT contraction dimension takes the mixed-radix conversion path even
+// though the explicitly encoded accumulator is power-of-two shaped.
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [8, 1], instrShape = [32, 32, 16], isTransposed = true}>
+#pin = #tlx.no_verify_layout<#tlx.user_layout<#mma>>
+
+// CHECK-LABEL: tt.func @pinned_accumulator_npot_k
+// RESOLVE-LABEL: tt.func @pinned_accumulator_npot_k
+module {
+  tt.func @pinned_accumulator_npot_k(%a_ptr: !tt.ptr<bf16>, %b_ptr: !tt.ptr<bf16>)
+      -> tensor<256x64xf32, #pin> {
+    %a_scalar = tt.load %a_ptr : !tt.ptr<bf16>
+    %b_scalar = tt.load %b_ptr : !tt.ptr<bf16>
+    %a = tt.splat %a_scalar : bf16 -> tensor<256x48xbf16>
+    %b = tt.splat %b_scalar : bf16 -> tensor<48x64xbf16>
+    %zero = arith.constant dense<0.0> : tensor<256x64xf32>
+    %acc = tlx.require_layout %zero : tensor<256x64xf32> -> tensor<256x64xf32, #pin>
+    // CHECK: %[[DOT:.*]] = tt.dot
+    // CHECK-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+    // CHECK-NEXT: tt.return %[[BRIDGE]]
+    // RESOLVE: %[[DOT:.*]] = tt.dot
+    // RESOLVE-NEXT: %[[BRIDGE:.*]] = ttg.convert_layout %[[DOT]]
+    // RESOLVE-NEXT: tt.return %[[BRIDGE]]
+    %dot = tt.dot %a, %b, %acc : tensor<256x48xbf16> * tensor<48x64xbf16> -> tensor<256x64xf32, #pin>
+    tt.return %dot : tensor<256x64xf32, #pin>
   }
 }
