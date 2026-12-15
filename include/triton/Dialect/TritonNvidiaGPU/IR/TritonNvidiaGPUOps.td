@@ -126,10 +126,62 @@ def TTNG_ClusterArriveOp : TTNG_Op<"cluster_arrive", []> {
   let hasVerifier = 1;
 }
 
+def TTNG_TwoCTAPeerGatherOp
+    : TTNG_Op<
+          "two_cta_peer_gather", [MemoryEffects<[MemRead<SharedMemory>,
+                                                 MemWrite<SharedMemory>]>]> {
+  let summary = "Abstract peer gather for a dependent 2-CTA MMA operand";
+
+  let description = [{
+    Represents the cross-CTA exchange needed to reconstruct a complete logical
+    tensor from two CTA-owned slices. This is an explicit operation, rather
+    than hidden transformation state, because its producer-consumer edge and
+    result lifetime must be visible to partition scheduling, channel creation,
+    and memory planning before the concrete DSMEM protocol can be selected.
+    A later pass materializes local/remote stores and synchronization.
+
+    `src` and `result` are rank-two tensors with the same element count and
+    element type. The result may have a different shape to represent the
+    physical layout consumed by the dependent MMA.
+  }];
+
+  let arguments = (ins TT_Tensor:$src, I32Attr:$splitDim, I32Attr:$numCTAs);
+  let results = (outs TT_Tensor:$result);
+
+  let assemblyFormat = [{
+    $src `split_dim` `=` $splitDim `num_ctas` `=` $numCTAs attr-dict
+    `:` type($src) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+def TTNG_TwoCTAPeerRelayOp
+    : TTNG_Op<"two_cta_peer_relay", [MemoryEffects<[MemRead<SharedMemory>,
+                                                    MemWrite<SharedMemory>]>]> {
+  let summary = "Relay completion of a dependent 2-CTA peer gather";
+
+  let description = [{
+    Marks the shared-memory destination of a two-CTA peer gather for a
+    dedicated one-warp relay partition. AutoWS creates an independent channel
+    from the gather producer to this consumer. The post-WS materialization
+    pass redirects remote DSMEM completion to that channel and lowers this op
+    to publication on the MMA consumer channel. Keeping the relay as an
+    explicit operation makes that otherwise synchronization-only task visible
+    to partition allocation and prevents it from being folded into a compute
+    partition whose other warps do not participate.
+  }];
+
+  let arguments = (ins Arg<TTG_MemDescType, "", [MemRead<SharedMemory>]>:$src);
+
+  let assemblyFormat = "$src attr-dict `:` type($src)";
+  let hasVerifier = 1;
+}
+
 def TTNG_ClusterWaitOp : TTNG_Op<"cluster_wait", []> {
   let assemblyFormat = "attr-dict";
   let hasVerifier = 1;
 }
+
 
 def TTNG_ClusterSize1DOp : TTNG_Op<"cluster_size_1d", [Pure]> {
   let summary = "Returns the number of CTAs in a cluster across all dimensions";
@@ -414,14 +466,17 @@ def TTNG_InitBarrierOp
   let description = [{
       Initializes a shared memory allocation with mbarrier information.
       `alloc` is a descriptor to the shared memory allocation. `count` is the
-      number of arrives expected by the barrier.
+      number of arrives expected by the barrier. `bCluster` requests compiler-owned
+      kernel-entry initialization visibility and rendezvous on SM90+ clusters.
+      It does not change storage, arrival counts, or transaction semantics.
 
       This lowers to PTX mbarrier.init.shared::cta.b64.
   }];
 
   let arguments =
       (ins Arg<TTG_MemDescType, "", [MemWrite<SharedMemory>]>:$alloc,
-          I32Attr:$count);
+          I32Attr:$count, DefaultValuedAttr<BoolAttr, "false">:$bCluster);
+  // ODS defaults the trailing attribute in both generated builder forms.
   let assemblyFormat =
       "$alloc `,` $count attr-dict `:` qualified(type($alloc))";
   let hasVerifier = 1;
@@ -1517,16 +1572,35 @@ def TTNG_TensormapCreateOp
   let hasVerifier = 1;
 }
 
-def TTNG_AsyncStoreOp : TTNG_Op<"async_store"> {
-  let summary = "Async store from shared to global memory";
+def TTNG_AsyncStoreOp
+    : TTNG_Op<"async_store",
+              [DeclareOpInterfaceMethods<MemoryEffectsOpInterface>]> {
+  let summary = "Async store or reduce from shared to global memory";
   let description = [{
     Copies `size` bytes from shared memory to global memory using
     cp.async.bulk.global.shared::cta.bulk_group. Completion tracked
     via cp.async.bulk.commit_group / cp.async.bulk.wait_group.
     The predicate (threadIdx.x == 0) is auto-generated in the LLVM lowering.
+
+    A `store_reduce` other than NONE instead reduces the source elements into
+    global memory with cp.reduce.async.bulk (no tensor map). The source and
+    destination element types must match and select the PTX type.
+    `store_reduce_signed` selects signed integer MIN/MAX; ADD and bitwise
+    reductions operate on the same bits for signed and unsigned integers, and
+    INC/DEC require unsigned 32-bit elements.
   }];
-  let arguments = (ins Arg<TTG_MemDescType, "", [MemRead<SharedMemory>]>:$src,
-      Arg<TT_Ptr, "", [MemWrite<GlobalMemory>]>:$dst, I32:$size);
+  let arguments = (ins TTG_MemDescType:$src, TT_Ptr:$dst, I32:$size,
+      DefaultValuedAttr<TT_DescriptorReduceKindAttr,
+                       "::mlir::triton::DescriptorReduceKind::NONE">:$store_reduce,
+      DefaultValuedAttr<BoolAttr, "false">:$store_reduce_signed);
+  let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    // Returns the PTX type suffix of a cp.reduce.async.bulk (including
+    // `noftz.` for f16/bf16 ADD), or failure if the reduction is unsupported.
+    static ::mlir::FailureOr<std::string>
+    getReducePtxType(::mlir::triton::DescriptorReduceKind kind,
+                     ::mlir::Type elementType, bool isSigned);
+  }];
 
   let assemblyFormat = [{
     $src `,` $dst `,` $size
