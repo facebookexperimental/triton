@@ -445,6 +445,12 @@ _RING_SHORT_GATE_UP = dict(BLOCK_N=16, BLOCK_K=256, WN=1, A_LDS=0, WB=3)
 _GU_ONE_FEW = dict(BLOCK_N=32, BLOCK_K=512, WN=2, A_LDS=0, GU=True, WB=5)
 _GU_ONE_MANY = dict(BLOCK_N=64, BLOCK_K=512, WN=4, A_LDS=1, GU=True)
 _GU_SHORT = dict(BLOCK_N=64, BLOCK_K=512, WN=4, A_LDS=1, GU=True)
+# Past 64 tokens every local expert is hit with 16-row blocks of mostly real rows, and the engine replaces the
+# tl.dot_scaled tier of the same 16-row blocks (whose upcast spends ~170 VALU per 64 MFMAs on NaN-scale selects):
+# 128-wide four-wave tiles, gate and up on separate waves, weights through a 3-deep (gate/up) or 2-deep (down) ring.
+# Measured per stage at 96-256 tokens (H = I = K = 4096, EP8): gate/up 1.13-1.15x, down 1.2x over tl.dot_scaled.
+_MID_GATE_UP = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, GU=True, WB=3)
+_MID_DOWN = dict(BLOCK_N=128, BLOCK_K=256, WN=4, A_LDS=1, WB=2)
 
 
 def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[dict, dict]:
@@ -458,7 +464,9 @@ def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[di
         return _RING_GATE_UP, _RING_DOWN_NARROW
     if tokens <= 24:
         return _RING_GATE_UP, _RING_DOWN_WIDE
-    return _RING_GATE_UP, _RING_DOWN
+    if tokens <= 64:
+        return _RING_GATE_UP, _RING_DOWN
+    return _MID_GATE_UP, _MID_DOWN
 
 
 def _fit(cfg: dict, N: int, K: int) -> dict:
