@@ -586,10 +586,12 @@ def test_mm_mxfp6_gfx950_core_route_table(monkeypatch):
 
     routed = [(65536, 1024, 4096), (65536, 8192, 1024), (65536, 4096, 1024), (65536, 3072, 1024), (65536, 1024, 1024),
               (264192, 1024, 512)]
+    in_place = [(65536, 1024, 4096), (65536, 1024, 1024), (264192, 1024, 512)]
     expected = {(M, N, K, layout) for M, N, K in routed for layout in ("natural", "cublas_blocked")}
     model_linears = [(1024, 159744, 1024), (2048, 159744, 1024), (1024, 153600, 1024), (2048, 153600, 1024),
                      (2048, 64512, 1024)]
     expected |= {(M, N, K, "cublas_blocked") for M, N, K in model_linears}
+    expected |= {(M, N, K, "mfma_preshuffled") for M, N, K in in_place}
     assert gfx950._CORE_SHAPES == expected
     assert all(gfx950_core.supports(M, N, K, layout) for M, N, K, layout in expected)
     cus = {"count": 256}
@@ -598,12 +600,11 @@ def test_mm_mxfp6_gfx950_core_route_table(monkeypatch):
     # Every benchmark shape, including whole-tile ones the core supports but wasn't measured faster on.
     shapes = {(M, N, K) for suite in FOCUS.suites for M, N, K in suite.shapes} | {(32768, 1024, 1024)}
     for M, N, K in shapes:
-        for blocked in (False, True):
-            layout = "cublas_blocked" if blocked else "natural"
-            assert gfx950._routes_to_core(M, N, K, 1, blocked, "cuda") == ((M, N, K, layout) in expected)
-            assert not gfx950._routes_to_core(M, N, K, 2, blocked, "cuda")
+        for layout in ("natural", "cublas_blocked", "mfma_preshuffled", "mn_major"):
+            assert gfx950._routes_to_core(M, N, K, 1, layout, "cuda") == ((M, N, K, layout) in expected)
+            assert not gfx950._routes_to_core(M, N, K, 2, layout, "cuda")
     cus["count"] = 32
-    assert not gfx950._routes_to_core(65536, 1024, 1024, 1, False, "cuda")
+    assert not gfx950._routes_to_core(65536, 1024, 1024, 1, "natural", "cuda")
 
 
 # Work-item hooks for the persistent core: split-K items with K ranges [s * KT // S, (s + 1) * KT // S), which
@@ -773,6 +774,66 @@ def test_mm_mxfp6_gfx950_core_custom_epilogue_needs_workspace():
     with pytest.raises(ValueError, match="must pass ws"):
         gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False, count=_split_count, item=_split_item,
                            epilogue=_slot_epilogue, params=(1, 0, 0))
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(1024, 1024, 1664), (2048, 2048, 512), (1024, 1024, 24576)])
+@pytest.mark.parametrize("splits", [1, 3])
+def test_mm_mxfp6_gfx950_core_preshuffled(M, N, K, splits):
+    """mfma_preshuffled scales read in place (96- and 128-row B chunks) give the natural-scale result bitwise."""
+    from triton.tlx.ops import _mfma_preshuffled_b_chunk
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    b_repeat = {(128, 128): 4, (96, 128): 3}[_mfma_preshuffled_b_chunk(M, N, K)]
+    psa, psb = _preshuffle(sa, 4), _preshuffle(sb, b_repeat)
+    natural = torch.full((splits, M, N), float("nan"), device="cuda", dtype=torch.float32)
+    preshuffled = torch.full_like(natural, float("nan"))
+    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    hooks = dict(grid=64, count=_split_count, item=_split_item, epilogue=_slot_epilogue, params=(splits, 0, 0))
+    gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", False, ws=natural, **hooks)
+    gfx950_core.launch(a, psa, b, psb, out, "e2m3", "e3m2", False, preshuffled=True, ws=preshuffled, **hooks)
+    assert torch.equal(preshuffled, natural)
+    expected = torch.full_like(out, float("nan"))
+    gfx950_core.launch(a, sa, b, sb, expected, "e2m3", "e3m2", False)
+    gfx950_core.launch(a, psa, b, psb, out, "e2m3", "e3m2", False, preshuffled=True)
+    assert torch.equal(out, expected)
+
+
+def test_mm_mxfp6_gfx950_core_launch_rejects_two_scale_layouts():
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+
+    M = N = 1024
+    K = 512
+    a = b = torch.zeros((M, K), dtype=torch.uint8)
+    sa = sb = torch.zeros((M, K // 32), dtype=torch.float8_e8m0fnu)
+    out = torch.zeros((M, N), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="not two at once"):
+        gfx950_core.launch(a, sa, b, sb, out, "e2m3", "e3m2", True, preshuffled=True)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,in_place", [(65536, 1024, 1024, True), (65536, 3072, 1024, False)])
+def test_mm_mxfp6_gfx950_routes_preshuffled_to_core(M, N, K, in_place, monkeypatch):
+    """A measured in-place shape reads the preshuffled scales directly; another routed shape repacks them to
+    natural scales first. Both run the core and match its natural-scale result bitwise."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_core
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    gfx950_core.launch(a, sa, b, sb, natural, "e2m3", "e3m2", False)
+    calls = []
+    launch = gfx950_core.launch
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("preshuffled", False))
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(gfx950_core, "launch", spy)
+    preshuffled = mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), sf_layout="mfma_preshuffled")
+    assert calls == [in_place]
+    assert torch.equal(preshuffled, natural)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")

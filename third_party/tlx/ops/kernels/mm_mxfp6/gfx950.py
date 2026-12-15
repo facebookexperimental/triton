@@ -1262,10 +1262,13 @@ def _launch_full(a, a_scale, b, b_scale, out, split_k=1, a_format="e2m3", b_form
 # (M, N, K, sf_layout) cases mm_mxfp6 sends to the persistent 256x256 kernel (``gfx950_core``): the cases it won
 # against the interwave kernel in an abx A/B on MI350X, in both the per-call and the --delta metric. Keyed on the
 # layout because each layout was measured on its own. Other whole-tile shapes run correctly on the core
-# (``gfx950_core.supports``) but weren't shown faster, so they keep their routes.
+# (``gfx950_core.supports``) but weren't shown faster, so they keep their routes. The mfma_preshuffled entries are
+# the shapes where reading the scales in place beat repacking them to natural scales for the core; other
+# preshuffled calls on a natural entry's shape repack first and then take the core.
 _CORE_SHAPES = frozenset({
     (65536, 1024, 4096, "natural"),
     (65536, 1024, 4096, "cublas_blocked"),
+    (65536, 1024, 4096, "mfma_preshuffled"),
     (65536, 8192, 1024, "natural"),
     (65536, 8192, 1024, "cublas_blocked"),
     (65536, 4096, 1024, "natural"),
@@ -1274,8 +1277,10 @@ _CORE_SHAPES = frozenset({
     (65536, 3072, 1024, "cublas_blocked"),
     (65536, 1024, 1024, "natural"),
     (65536, 1024, 1024, "cublas_blocked"),
+    (65536, 1024, 1024, "mfma_preshuffled"),
     (264192, 1024, 512, "natural"),
     (264192, 1024, 512, "cublas_blocked"),
+    (264192, 1024, 512, "mfma_preshuffled"),
     # Model linears (gfx950_model_linears), measured with cuBLAS-blocked scales only.
     (1024, 159744, 1024, "cublas_blocked"),
     (2048, 159744, 1024, "cublas_blocked"),
@@ -1288,10 +1293,9 @@ _CORE_SHAPES = frozenset({
 _CORE_CU_COUNT = 256
 
 
-def _routes_to_core(M, N, K, split_k, blocked, device):
+def _routes_to_core(M, N, K, split_k, sf_layout, device):
     """Whether mm_mxfp6 takes the persistent 256x256 kernel (``gfx950_core``): a case in ``_CORE_SHAPES`` on
     the whole 256-CU device."""
-    sf_layout = "cublas_blocked" if blocked else "natural"
     if split_k != 1 or (M, N, K, sf_layout) not in _CORE_SHAPES:
         return False
     return torch.cuda.get_device_properties(device).multi_processor_count == _CORE_CU_COUNT
@@ -1341,15 +1345,21 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     with torch.cuda.device(a.device):
+        if _routes_to_core(M, N, K, split_k, sf_layout, a.device):
+            from . import gfx950_core  # gfx950_core imports this module.
+
+            gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked,
+                               preshuffled=sf_layout == "mfma_preshuffled")
+            return out
         if sf_layout == "mfma_preshuffled":
             a_scale = _natural_scales(a_scale, M, K, (128, 128))
             b_scale = _natural_scales(b_scale, N, K, _mfma_preshuffled_b_chunk(M, N, K))
             mn_major = blocked = False
-        if not mn_major and _routes_to_core(M, N, K, split_k, blocked, a.device):
-            from . import gfx950_core  # gfx950_core imports this module.
+            if _routes_to_core(M, N, K, split_k, "natural", a.device):
+                from . import gfx950_core  # gfx950_core imports this module.
 
-            gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, blocked)
-            return out
+                gfx950_core.launch(a, a_scale, b, b_scale, out, a_format, b_format, False)
+                return out
         block_n = _interwave_block_n(M, N, K, split_k)
         if block_n is not None:
             _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, mn_major=mn_major,
