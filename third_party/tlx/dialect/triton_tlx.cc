@@ -506,7 +506,8 @@ void init_triton_tlx_ir(py::module_ &m) {
              auto subViewType = cast<ttg::MemDescType>(subView.getType());
              auto indicesType = dyn_cast<RankedTensorType>(indices.getType());
              auto resultType = RankedTensorType::get(
-                 indicesType.getShape(), subViewType.getElementType());
+                 indicesType.getShape(), subViewType.getElementType(),
+                 indicesType.getEncoding());
              return self.create<ttg::LocalGatherOp>(resultType, subView,
                                                     indices, axisAttr);
            })
