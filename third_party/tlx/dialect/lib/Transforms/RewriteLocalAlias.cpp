@@ -25,13 +25,22 @@ namespace tlx {
 
 namespace {
 
+// Number of shared-memory partitions that back a memdesc; 1 unless its
+// encoding is partitioned.
+unsigned getNumPartitions(ttg::MemDescType ty) {
+  auto partitioned =
+      dyn_cast<ttg::PartitionedSharedEncodingAttr>(ty.getEncoding());
+  return partitioned ? partitioned.getNumPartitions() : 1;
+}
+
 // Keep this calculation in sync with MemDescReinterpretOp::verify. The
 // physical allocation is described by the layout-ranked suffix; leading
-// dimensions represent repeated pipeline copies of that layout.
+// dimensions represent repeated pipeline copies of that layout. For a
+// partitioned encoding the result is the storage of one partition.
 int64_t getMemDescStorageBits(ttg::MemDescType ty) {
   auto rank = cast<ttg::LayoutEncodingTrait>(ty.getEncoding()).getRank();
   auto shape = ty.getAllocShape().take_back(rank);
-  LinearLayout layout = isa<ttg::PaddedSharedEncodingAttr>(ty.getEncoding())
+  LinearLayout layout = ttg::isPaddedEncoding(ty.getEncoding())
                             ? ttg::paddedLinearLayout(shape, ty.getEncoding())
                             : ttg::toLinearLayout(shape, ty.getEncoding());
   int64_t numLayoutCopies = 1;
@@ -53,6 +62,16 @@ FailureOr<Value> emitAliasView(OpBuilder &builder, Operation *errorOp,
                                Location loc, Value base,
                                ttg::MemDescType dstTy) {
   auto srcTy = cast<ttg::MemDescType>(base.getType());
+  if (getNumPartitions(srcTy) != getNumPartitions(dstTy))
+    return errorOp->emitError()
+           << "TLXRewriteLocalAlias cannot view an allocation with "
+           << getNumPartitions(srcTy) << " partition(s) as an alias with "
+           << getNumPartitions(dstTy) << " partition(s)";
+  if (isa<ttg::PartitionedSharedEncodingAttr>(srcTy.getEncoding()) &&
+      (!ttg::isPaddedEncoding(srcTy.getEncoding()) ||
+       !ttg::isPaddedEncoding(dstTy.getEncoding())))
+    return errorOp->emitError() << "TLXRewriteLocalAlias can only alias a "
+                                   "partitioned layout whose pieces are padded";
   int64_t srcBits = getMemDescStorageBits(srcTy);
   int64_t dstBits = getMemDescStorageBits(dstTy);
 
@@ -60,8 +79,8 @@ FailureOr<Value> emitAliasView(OpBuilder &builder, Operation *errorOp,
     auto view = ttg::MemDescReinterpretOp::create(builder, loc, dstTy, base);
     // Explicit storage aliases may intentionally expose the same allocation
     // through a different padded address mapping.
-    if (isa<ttg::PaddedSharedEncodingAttr>(srcTy.getEncoding()) ||
-        isa<ttg::PaddedSharedEncodingAttr>(dstTy.getEncoding()))
+    if (ttg::isPaddedEncoding(srcTy.getEncoding()) ||
+        ttg::isPaddedEncoding(dstTy.getEncoding()))
       view->setAttr("tlx.storage_alias_view", builder.getUnitAttr());
     return view.getResult();
   }
