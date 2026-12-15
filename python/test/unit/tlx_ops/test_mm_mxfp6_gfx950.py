@@ -1413,35 +1413,35 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
         (2048, 3584, 25600, 'cublas_blocked'): ('stream_k', 16, 7, None),
         (2048, 3072, 18048, 'natural'): ('split', 2, None),
         (2048, 3072, 18048, 'cublas_blocked'): ('split', 2, None),
-        (1024, 6144, 159744, 'mfma_preshuffled'): ('split', 8, None),
-        (1024, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 8, 3, None),
+        (1024, 6144, 159744, 'mfma_preshuffled'): ('split', 8, (96, 128)),
+        (1024, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 8, 3, (96, 128)),
         (1024, 32768, 6144, 'cublas_blocked'): ('base', 'interwave'),
         (1024, 1024, 159744, 'cublas_blocked'): ('split', 16, None),
         (1024, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (1024, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
-        (1024, 6144, 67584, 'mfma_preshuffled'): ('split', 8, None),
+        (1024, 6144, 67584, 'mfma_preshuffled'): ('split', 8, (96, 128)),
         (1024, 6144, 39936, 'cublas_blocked'): ('stream_k', 8, 3, None),
         (1024, 3072, 15360, 'cublas_blocked'): ('split', 5, None),
         (1024, 24576, 6144, 'cublas_blocked'): ('stream_k', 2, 3, None),
-        (1024, 1024, 24576, 'mfma_preshuffled'): ('split', 16, None),
+        (1024, 1024, 24576, 'mfma_preshuffled'): ('split', 16, (128, 128)),
         (1024, 64512, 1024, 'cublas_blocked'): ('base', 'interwave'),
-        (1024, 36864, 1024, 'mfma_preshuffled'): ('stream_k', 2, 6, None),
+        (1024, 36864, 1024, 'mfma_preshuffled'): ('stream_k', 2, 6, (96, 128)),
         (1024, 3072, 12416, 'cublas_blocked'): ('split', 5, None),
         (1024, 8192, 3072, 'mfma_preshuffled'): ('base', 'interwave'),
-        (2048, 6144, 159744, 'mfma_preshuffled'): ('split', 4, None),
-        (2048, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 4, 3, None),
-        (2048, 32768, 6144, 'mfma_preshuffled'): ('base', 'interwave'),
+        (2048, 6144, 159744, 'mfma_preshuffled'): ('split', 4, (96, 128)),
+        (2048, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 4, 3, (96, 128)),
+        (2048, 32768, 6144, 'mfma_preshuffled'): ('split', 1, (128, 128)),
         (2048, 1024, 159744, 'cublas_blocked'): ('split', 8, None),
         (2048, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
-        (2048, 6144, 67584, 'mfma_preshuffled'): ('split', 4, None),
-        (2048, 6144, 39936, 'mfma_preshuffled'): ('stream_k', 8, 6, None),
-        (2048, 3072, 15360, 'mfma_preshuffled'): ('split', 2, None),
+        (2048, 6144, 67584, 'mfma_preshuffled'): ('split', 4, (96, 128)),
+        (2048, 6144, 39936, 'mfma_preshuffled'): ('stream_k', 8, 6, (96, 128)),
+        (2048, 3072, 15360, 'mfma_preshuffled'): ('split', 2, (96, 128)),
         (2048, 24576, 6144, 'cublas_blocked'): ('stream_k', 2, 6, None),
-        (2048, 1024, 24576, 'mfma_preshuffled'): ('split', 8, None),
+        (2048, 1024, 24576, 'mfma_preshuffled'): ('split', 8, (128, 128)),
         (2048, 64512, 1024, 'cublas_blocked'): ('base', 'core'),
-        (2048, 36864, 1024, 'mfma_preshuffled'): ('base', 'interwave'),
-        (2048, 3072, 12416, 'mfma_preshuffled'): ('split', 2, None),
+        (2048, 36864, 1024, 'mfma_preshuffled'): ('split', 1, (96, 128)),
+        (2048, 3072, 12416, 'mfma_preshuffled'): ('split', 2, (96, 128)),
         (2048, 8192, 3072, 'cublas_blocked'): ('base', 'interwave'),
     }
     got = {}
@@ -1575,6 +1575,17 @@ def test_mm_mxfp6_gfx950_mid_shift_route():
         assert mid_route(*args) is None, args
 
 
+def test_mm_mxfp6_gfx950_mid_preshuffled_unsplit_route():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _MEASURED_PRESH_UNSPLIT, mid_route
+
+    assert _MEASURED_PRESH_UNSPLIT == frozenset({(2048, 32768, 6144), (2048, 36864, 1024)})
+    # No split doesn't mean a full grid: only the measured cases, preshuffled only, 256 CUs.
+    for args in [(1024, 9472, 7936, "mfma_preshuffled", 256), (1024, 768, 2048, "mfma_preshuffled", 256),
+                 (2048, 36864, 1024, "natural", 256), (2048, 36864, 1024, "mfma_preshuffled", 128),
+                 (2048, 36864, 1024, "mfma_preshuffled", 304)]:
+        assert mid_route(*args) is None, args
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 # N % 256 of 128, 192 and 64 (the 192-row shift, with the blocked-to-natural copy).
 @pytest.mark.parametrize("M,N,K", [(1024, 4224, 1024), (1024, 4288, 1152), (1024, 4160, 1152)])
@@ -1610,3 +1621,77 @@ def test_mm_mxfp6_gfx950_mid_natural_scales():
     got_a, got_b = natural_scales(_to_blocked(sa), _to_blocked(sb), M, N, K)
     assert torch.equal(got_a.view(torch.uint8), sa.view(torch.uint8))
     assert torch.equal(got_b.view(torch.uint8), sb.view(torch.uint8))
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    # Three N tiles: every phase of the 96-row B chunks against the 256-row tiles.
+    (256, 768, 2304),
+    # Odd K tile count (a tail tile) and an uneven split.
+    (512, 768, 2944),
+])
+@pytest.mark.parametrize("b_repeat", [2, 3, 4])
+@pytest.mark.parametrize("route", [("split", 1), ("split", 2), ("split", 5), ("stream_k", 4, 3)])
+def test_mm_mxfp6_gfx950_mid_preshuffled_in_place(M, N, K, b_repeat, route):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_iw256, launch_sk
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    psa, psb = _preshuffle(sa, 4), _preshuffle(sb, b_repeat)
+
+    def run(xa, xb, **kwargs):
+        out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+        if route[0] == "stream_k":
+            if M // 256 * (N // 256) * route[1] % route[2]:
+                pytest.skip("pieces do not divide over programs")
+            launch_sk(a, xa, b, xb, out, "e2m3", "e3m2", pieces=route[1], per_program=route[2], **kwargs)
+        else:
+            launch_iw256(a, xa, b, xb, out, "e2m3", "e3m2", split_k=route[1], **kwargs)
+        return out
+
+    blocked = run(_to_blocked(sa), _to_blocked(sb))
+    assert torch.equal(run(psa, psb, presh=chunk), blocked)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_preshuffled_route(monkeypatch):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid as mid
+
+    M, N, K = 1024, 768, 2048
+    # 12 tiles: production routing doesn't take it, so admit it for the numerics.
+    monkeypatch.setattr(mid, "_MEASURED_PRESH_UNSPLIT", mid._MEASURED_PRESH_UNSPLIT | {(M, N, K)})
+    assert mid.mid_route(M, N, K, "mfma_preshuffled", 256) == ("split", 1)
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    natural = mm_mxfp6(a, sa, b, sb)
+    error = (natural.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # B chunks of 96 logical rows (mfma_preshuffled scales for this shape), read in place.
+    out = torch.full_like(natural, float("nan"))
+    assert mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, 3), out=out, sf_layout="mfma_preshuffled") is out
+    assert torch.equal(out, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+def test_mm_mxfp6_gfx950_mid_preshuffled_96_spills(fresh_triton_cache):
+    import re
+
+    from triton import knobs
+    from triton.runtime.jit import MockTensor
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _LLVM_CL_OPTS, _gemm_mid_iw256
+
+    # A measured unsplit case with 96-row B chunks: the largest LDS footprint here.
+    M, N, K = 2048, 36864, 1024
+    a, b = MockTensor(torch.uint8, (M, K)), MockTensor(torch.uint8, (N, K))
+    c = MockTensor(torch.bfloat16, (M, N))
+    scales = MockTensor(torch.uint8, (M * K // 32, ))
+    with knobs.runtime.scope():
+        knobs.runtime.override_arch = "gfx950"
+        compiled = _gemm_mid_iw256.warmup(a, b, c, c, c, scales, scales, M, N, K, K // 128, 1, False, 4, True, "e2m3",
+                                          "e3m2", False, 0, True, 96, 128, grid=(M // 256 * (N // 256), ), num_warps=8,
+                                          num_stages=1, matrix_instr_nonkdim=16,
+                                          disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                                          llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ), llvm_cl_opts=_LLVM_CL_OPTS)
+    assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", compiled.asm["amdgcn"]).group(1)) == 0
