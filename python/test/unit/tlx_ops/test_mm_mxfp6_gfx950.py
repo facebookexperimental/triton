@@ -1211,11 +1211,12 @@ def test_mm_mxfp6_gfx950_stream_k_mn_major_spills(fresh_triton_cache):
     assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn).group(1)) <= 2
 
 
-def _reference(a_codes, sa, b_codes, sb):
-    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.view(torch.uint8).double() - 127).repeat_interleave(
-        32, dim=1)
-    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.view(torch.uint8).double() - 127).repeat_interleave(
-        32, dim=1)
+def _reference(a_codes, sa, b_codes, sb, a_format="e2m3", b_format="e3m2"):
+    formats = {"e2m3": (2, 1), "e3m2": (3, 3)}
+    reference_a = _decode_fp6(
+        a_codes, *formats[a_format]) * torch.exp2(sa.view(torch.uint8).double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(
+        b_codes, *formats[b_format]) * torch.exp2(sb.view(torch.uint8).double() - 127).repeat_interleave(32, dim=1)
     reference = reference_a @ reference_b.T
     return reference, 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
 
