@@ -1409,35 +1409,35 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
         (2048, 15360, 3584, 'cublas_blocked'): ('base', 'interwave'),
         (2048, 14976, 1024, 'natural'): ('base', 'interwave'),
         (2048, 14976, 1024, 'cublas_blocked'): ('base', 'interwave'),
-        (2048, 3584, 25600, 'natural'): ('split', 2, None),
-        (2048, 3584, 25600, 'cublas_blocked'): ('split', 2, None),
+        (2048, 3584, 25600, 'natural'): ('stream_k', 16, 7, None),
+        (2048, 3584, 25600, 'cublas_blocked'): ('stream_k', 16, 7, None),
         (2048, 3072, 18048, 'natural'): ('split', 2, None),
         (2048, 3072, 18048, 'cublas_blocked'): ('split', 2, None),
         (1024, 6144, 159744, 'mfma_preshuffled'): ('split', 8, None),
-        (1024, 6144, 22656, 'mfma_preshuffled'): ('split', 2, None),
+        (1024, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 8, 3, None),
         (1024, 32768, 6144, 'cublas_blocked'): ('base', 'interwave'),
         (1024, 1024, 159744, 'cublas_blocked'): ('split', 16, None),
         (1024, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (1024, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
         (1024, 6144, 67584, 'mfma_preshuffled'): ('split', 8, None),
-        (1024, 6144, 39936, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 6144, 39936, 'cublas_blocked'): ('stream_k', 8, 3, None),
         (1024, 3072, 15360, 'cublas_blocked'): ('split', 5, None),
-        (1024, 24576, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (1024, 24576, 6144, 'cublas_blocked'): ('stream_k', 2, 3, None),
         (1024, 1024, 24576, 'mfma_preshuffled'): ('split', 16, None),
         (1024, 64512, 1024, 'cublas_blocked'): ('base', 'interwave'),
-        (1024, 36864, 1024, 'mfma_preshuffled'): ('base', 'interwave'),
+        (1024, 36864, 1024, 'mfma_preshuffled'): ('stream_k', 2, 6, None),
         (1024, 3072, 12416, 'cublas_blocked'): ('split', 5, None),
         (1024, 8192, 3072, 'mfma_preshuffled'): ('base', 'interwave'),
         (2048, 6144, 159744, 'mfma_preshuffled'): ('split', 4, None),
-        (2048, 6144, 22656, 'mfma_preshuffled'): ('split', 1, None),
+        (2048, 6144, 22656, 'mfma_preshuffled'): ('stream_k', 4, 3, None),
         (2048, 32768, 6144, 'mfma_preshuffled'): ('base', 'interwave'),
         (2048, 1024, 159744, 'cublas_blocked'): ('split', 8, None),
         (2048, 159744, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 153600, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 6144, 67584, 'mfma_preshuffled'): ('split', 4, None),
-        (2048, 6144, 39936, 'mfma_preshuffled'): ('split', 4, None),
+        (2048, 6144, 39936, 'mfma_preshuffled'): ('stream_k', 8, 6, None),
         (2048, 3072, 15360, 'mfma_preshuffled'): ('split', 2, None),
-        (2048, 24576, 6144, 'cublas_blocked'): ('base', 'interwave'),
+        (2048, 24576, 6144, 'cublas_blocked'): ('stream_k', 2, 6, None),
         (2048, 1024, 24576, 'mfma_preshuffled'): ('split', 8, None),
         (2048, 64512, 1024, 'cublas_blocked'): ('base', 'core'),
         (2048, 36864, 1024, 'mfma_preshuffled'): ('base', 'interwave'),
@@ -1449,6 +1449,35 @@ def test_mm_mxfp6_gfx950_mid_dispatch(monkeypatch):
         with monkeypatch.context() as patch:
             got[key] = _mid_dispatch(patch, *key)
     assert got == expected
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,pieces,per_program", [
+    # Programs spanning two tiles; tiles split two and three ways.
+    (256, 768, 2048, 4, 3),
+    # Odd-length pieces (single-tile tails) over 16 programs.
+    (512, 768, 2944, 8, 3),
+    # Seven pieces per program over 16-piece tiles.
+    (512, 1792, 4096, 16, 7),
+    # More pieces per program than per tile: 1.5 tiles per program.
+    (512, 768, 2048, 2, 3),
+])
+def test_mm_mxfp6_gfx950_mid_stream_k(M, N, K, pieces, per_program):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_sk
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_sk(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", pieces=pieces, per_program=per_program)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    repeat = torch.full_like(out, float("nan"))
+    launch_sk(a, _to_blocked(sa), b, _to_blocked(sb), repeat, "e2m3", "e3m2", pieces=pieces, per_program=per_program)
+    assert torch.equal(repeat, out)
+    natural = torch.full_like(out, float("nan"))
+    launch_sk(a, sa, b, sb, natural, "e2m3", "e3m2", pieces=pieces, per_program=per_program, blocked=False)
+    assert torch.equal(natural, out)
 
 
 def test_mm_mxfp6_gfx950_mid_route():
@@ -1491,3 +1520,37 @@ def test_mm_mxfp6_gfx950_mid_route():
     one = _modeled_us(128, 64, 2, 1024 * 1024, 256)
     two = _modeled_us(256, 64, 2, 1024 * 1024, 256)
     assert two == 2 * one
+
+
+def test_mm_mxfp6_gfx950_mid_stream_k_route():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import _TUNED, mid_route
+
+    expected = {
+        (2048, 3584, 25600, "natural"): ("stream_k", 16, 7),
+        (2048, 3584, 25600, "cublas_blocked"): ("stream_k", 16, 7),
+        (1024, 6144, 22656, "mfma_preshuffled"): ("stream_k", 8, 3),
+        (1024, 6144, 39936, "cublas_blocked"): ("stream_k", 8, 3),
+        (2048, 6144, 22656, "mfma_preshuffled"): ("stream_k", 4, 3),
+        (2048, 6144, 39936, "mfma_preshuffled"): ("stream_k", 8, 6),
+        (1024, 24576, 6144, "cublas_blocked"): ("stream_k", 2, 3),
+        (1024, 36864, 1024, "mfma_preshuffled"): ("stream_k", 2, 6),
+        (2048, 24576, 6144, "cublas_blocked"): ("stream_k", 2, 6),
+    }
+    assert _TUNED == expected
+    # Untimed layouts don't inherit a Stream-K entry.
+    for key in expected:
+        for layout in ("natural", "mn_major", "cublas_blocked", "mfma_preshuffled"):
+            if (*key[:3], layout) not in expected:
+                route = mid_route(*key[:3], layout, 256)
+                assert route is None or route[0] != "stream_k", (key, layout, route)
+
+    # K phases per XCD: (16, 7) runs two, the rest one.
+    def phases(pieces, per_program):
+        counts = {len({(p * per_program) % pieces for p in range(xcd, 256, 8)}) for xcd in range(8)}
+        assert len(counts) == 1
+        return counts.pop()
+
+    assert {key: phases(*route[1:])
+            for key, route in expected.items()
+            } == {key: 2 if route == ("stream_k", 16, 7) else 1
+                  for key, route in expected.items()}
