@@ -151,6 +151,86 @@ def test_mm_mxfp6_gfx950_split_k_random(M, N, K, split_k, space, a_format, b_for
     assert torch.count_nonzero(out) == 0
 
 
+def test_mm_mxfp6_ragged_rows_rejected_on_cpu():
+    # Only the device.type != "cuda" short-circuit: this passes the same way
+    # on an MI350 box. test_mm_mxfp6_sm100_rejects_ragged_rows covers a real
+    # non-gfx950 GPU.
+    from triton.tlx.ops import mm_mxfp6
+
+    a, b = torch.zeros((85, 128), dtype=torch.uint8), torch.zeros((128, 128), dtype=torch.uint8)
+    sa = torch.zeros((85, 4), dtype=torch.float8_e8m0fnu)
+    sb = torch.zeros((128, 4), dtype=torch.float8_e8m0fnu)
+    with pytest.raises(ValueError, match="requires M and N divisible by 128 outside gfx950"):
+        mm_mxfp6(a, sa, b, sb)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [
+    (85, 384, 1792),
+    (1, 128, 128),
+    (128, 1088, 1024),
+    (85, 1088, 512),
+    (2048, 1088, 256),
+])
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_ragged_rows(M, N, K, space):
+    from triton.tlx.ops import mm_mxfp6
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    # The public API requires a contiguous out, so there's no padded-column
+    # sentinel to be had. The extra rows still catch a store that loses its
+    # column mask on the ragged-N shapes: the last row's overflow lands in
+    # backing[M] (as zeros, since the B loads stay masked), and no program
+    # with a valid row writes there.
+    backing = torch.full((M + 64, N), -17, device="cuda", dtype=torch.bfloat16)
+    out = backing[:M]
+    result = mm_mxfp6(_pack_fp6_dense(a_codes), sa.view(torch.float8_e8m0fnu), _pack_fp6_dense(b_codes),
+                      sb.view(torch.float8_e8m0fnu), out=out, space=space)
+    assert result is out
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (result.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    torch.testing.assert_close(backing[M:], torch.full_like(backing[M:], -17), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_ragged_mn_major(space):
+    from triton.tlx.ops import mm_mxfp6
+
+    # Ragged shapes became legal for every layout gfx950 accepts, and
+    # mn_major is where a ragged mistake shows up: its scale pointers stride
+    # by M and N themselves, not by an aligned width. K=512 gives four K
+    # tiles, so a wrong per-tile step can't hide in the first one. The fp64
+    # reference, rather than bitwise equality with natural, keeps the test
+    # about the layout: a later route may legitimately send one layout to a
+    # kernel that splits K differently from the other.
+    M, N, K = 85, 1088, 512
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(_pack_fp6_dense(a_codes),
+                      sa.view(torch.float8_e8m0fnu).T.contiguous(), _pack_fp6_dense(b_codes),
+                      sb.view(torch.float8_e8m0fnu).T.contiguous(), out=out, sf_layout="mn_major", space=space)
+    assert result is out
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (result.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,grid", [
     # Uneven ranges: tiles split two or three ways at varying K offsets.

@@ -291,6 +291,17 @@ def test_mm_mxfp6_rejects_types_ranks_and_shapes_before_resolution(monkeypatch):
     _assert_invalid_before_resolution(monkeypatch, _dummy_inputs(n=192), "divisible by 128")
 
 
+@requires_sm100
+@pytest.mark.parametrize("m,n", [(85, 128), (128, 1088), (85, 1088)])
+def test_mm_mxfp6_sm100_rejects_ragged_rows(monkeypatch, m, n):
+    # On the device, unlike the CPU cases above: ragged M and N are legal on
+    # gfx950, so this is the test that notices if sm100 stops rejecting them.
+    # _assert_invalid_before_resolution also proves the check runs before any
+    # implementation is resolved, let alone launched.
+    _assert_invalid_before_resolution(monkeypatch, _dummy_inputs(device="cuda", m=m, n=n),
+                                      "requires M and N divisible by 128 outside gfx950")
+
+
 @pytest.mark.parametrize("side", ["a", "b"])
 @pytest.mark.parametrize("fmt", ["e2m1", "e4m3", "fp6_e2m3", None])
 def test_mm_mxfp6_rejects_invalid_formats(monkeypatch, side, fmt):
