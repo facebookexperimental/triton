@@ -558,16 +558,16 @@ def test_records_from_before_gpu_tests_are_ignored():
     assert sum(d["test"] for d in v["ops"]["gpu_hours"]) == 0 and len(v["main"]["pushes"]) == 1
 
 
-def sel_run(h, event, h100=True, b200=True, mi350=True, build=True, fallback=False, select="success"):
+def sel_run(h, event, h100=True, b200=True, mi350=True, mi300=True, build=True, fallback=False, select="success"):
     x = run(h, [job("select", step("Select affected GPU platforms", select), label="ubuntu-latest")], event=event)
-    x["select"] = {"h100": h100, "b200": b200, "mi350": mi350, "build": build, "fallback": fallback}
+    x["select"] = {"h100": h100, "b200": b200, "mi350": mi350, "mi300": mi300, "build": build, "fallback": fallback}
     return x
 
 
 def test_smart_trigger_counts_selection_per_trigger():
     runs = [
         sel_run(1, "pull_request", b200=False, mi350=False),
-        sel_run(2, "pull_request", h100=False, b200=False, mi350=False, build=False),
+        sel_run(2, "pull_request", h100=False, b200=False, mi350=False, mi300=False, build=False),
         sel_run(3, "pull_request", fallback=True),
         sel_run(4, "push"),
         sel_run(5, "schedule", mi350=False),
@@ -575,9 +575,10 @@ def test_smart_trigger_counts_selection_per_trigger():
     sel = r.ops_view(runs, stamp(23))["select"]
     assert len(sel["days"]) == r.OPS_DAYS
     pr = sel["days"][-1]["triggers"]["pull_request"]
+    # The fallback run tests all four GPU types, one more than the counts once had room for.
     assert pr == {
-        "runs": 3, "gpus": {"0": 1, "1": 1, "2": 0, "3": 1}, "build_skipped": 1, "fallback": 1, "per_gpu":
-        {"H100": 2, "B200": 1, "MI350": 1, "MI300": 0}
+        "runs": 3, "gpus": {"0": 1, "1": 0, "2": 1, "3": 0, "4": 1}, "build_skipped": 1, "fallback": 1, "per_gpu":
+        {"H100": 2, "B200": 1, "MI350": 1, "MI300": 2}
     }
     assert [a["kind"] for a in sel["anomalies"]] == ["fallback", "partial"]
     assert sel["anomalies"][1]["event"] == "schedule"

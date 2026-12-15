@@ -98,6 +98,8 @@ def gpu_job(j):
 
 GPU_PREFIX = {"h100": "H100", "b200": "B200", "mi350": "MI350", "mi300": "MI300"}
 GPUS = ("H100", "B200", "MI350", "MI300")
+#: Keys of select_view's per-run counts: a run tests from none to every one of GPUS.
+SELECT_COUNTS = tuple(str(n) for n in range(len(GPUS) + 1))
 TEST_PLATFORMS = (*GPUS, "CPU")
 CPU_JOB = "Compiler tests on CPU"
 #: Shared jobs of gpu-tests.yml that every GPU job needs: their failure is a build failure, not a setup failure.
@@ -1059,7 +1061,7 @@ def select_view(runs, asof):
         gpus = [g for g in GPUS if sel.get(g.lower())]
         e = by_day[r["created_at"][:10]].setdefault(
             event, {
-                "runs": 0, "gpus": dict.fromkeys("0123", 0), "build_skipped": 0, "fallback": 0, "per_gpu":
+                "runs": 0, "gpus": dict.fromkeys(SELECT_COUNTS, 0), "build_skipped": 0, "fallback": 0, "per_gpu":
                 dict.fromkeys(GPUS, 0)
             })
         e["runs"] += 1

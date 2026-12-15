@@ -1,9 +1,9 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CI health · facebookexperimental/triton</title>
 <style>
-.viz-root{color-scheme:light;--page:#f9f9f7;--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--text-muted:#898781;--grid:#e1e0d9;--axis:#c3c2b7;--border:rgba(11,11,11,.10);--series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--ord-0:#86b6ef;--ord-1:#5598e7;--ord-2:#2a78d6;--ord-3:#1c5cab;--ord-ink-0:#0b0b0b;--ord-ink-1:#0b0b0b;--ord-ink-2:#fff;--ord-ink-3:#fff;--neutral:#c3c2b7;--critical:#d03b3b;--good:#0ca30c;--warning:#c98500;--serious:#ec835a;--wash:rgba(11,11,11,.04);--crit-wash:rgba(208,59,59,.07);--warn-wash:rgba(237,161,0,.08)}
-@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--page:#0d0d0d;--surface-1:#1a1a19;--text-primary:#fff;--text-secondary:#c3c2b7;--text-muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--ord-0:#184f95;--ord-1:#256abf;--ord-2:#3987e5;--ord-3:#86b6ef;--ord-ink-0:#fff;--ord-ink-1:#fff;--ord-ink-2:#0b0b0b;--ord-ink-3:#0b0b0b;--neutral:#4a4a46;--wash:rgba(255,255,255,.05);--crit-wash:rgba(208,59,59,.14);--warn-wash:rgba(237,161,0,.12)}}
-:root[data-theme="dark"] .viz-root{color-scheme:dark;--page:#0d0d0d;--surface-1:#1a1a19;--text-primary:#fff;--text-secondary:#c3c2b7;--text-muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--ord-0:#184f95;--ord-1:#256abf;--ord-2:#3987e5;--ord-3:#86b6ef;--ord-ink-0:#fff;--ord-ink-1:#fff;--ord-ink-2:#0b0b0b;--ord-ink-3:#0b0b0b;--neutral:#4a4a46;--wash:rgba(255,255,255,.05);--crit-wash:rgba(208,59,59,.14);--warn-wash:rgba(237,161,0,.12)}
+.viz-root{color-scheme:light;--page:#f9f9f7;--surface-1:#fcfcfb;--text-primary:#0b0b0b;--text-secondary:#52514e;--text-muted:#898781;--grid:#e1e0d9;--axis:#c3c2b7;--border:rgba(11,11,11,.10);--series-1:#2a78d6;--series-2:#eb6834;--series-3:#1baf7a;--series-4:#8a63d2;--ord-0:#86b6ef;--ord-1:#5598e7;--ord-2:#2a78d6;--ord-3:#1c5cab;--ord-4:#123f7a;--ord-ink-0:#0b0b0b;--ord-ink-1:#0b0b0b;--ord-ink-2:#fff;--ord-ink-3:#fff;--ord-ink-4:#fff;--neutral:#c3c2b7;--critical:#d03b3b;--good:#0ca30c;--warning:#c98500;--serious:#ec835a;--wash:rgba(11,11,11,.04);--crit-wash:rgba(208,59,59,.07);--warn-wash:rgba(237,161,0,.08)}
+@media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--page:#0d0d0d;--surface-1:#1a1a19;--text-primary:#fff;--text-secondary:#c3c2b7;--text-muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--series-4:#9b7be0;--ord-0:#184f95;--ord-1:#256abf;--ord-2:#3987e5;--ord-3:#86b6ef;--ord-4:#bcd6f6;--ord-ink-0:#fff;--ord-ink-1:#fff;--ord-ink-2:#0b0b0b;--ord-ink-3:#0b0b0b;--ord-ink-4:#0b0b0b;--neutral:#4a4a46;--wash:rgba(255,255,255,.05);--crit-wash:rgba(208,59,59,.14);--warn-wash:rgba(237,161,0,.12)}}
+:root[data-theme="dark"] .viz-root{color-scheme:dark;--page:#0d0d0d;--surface-1:#1a1a19;--text-primary:#fff;--text-secondary:#c3c2b7;--text-muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--series-1:#3987e5;--series-2:#d95926;--series-3:#199e70;--series-4:#9b7be0;--ord-0:#184f95;--ord-1:#256abf;--ord-2:#3987e5;--ord-3:#86b6ef;--ord-4:#bcd6f6;--ord-ink-0:#fff;--ord-ink-1:#fff;--ord-ink-2:#0b0b0b;--ord-ink-3:#0b0b0b;--ord-ink-4:#0b0b0b;--neutral:#4a4a46;--wash:rgba(255,255,255,.05);--crit-wash:rgba(208,59,59,.14);--warn-wash:rgba(237,161,0,.12)}
 *{box-sizing:border-box}body{margin:0}
 .viz-root{background:var(--page);color:var(--text-primary);min-height:100vh;font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:28px 20px 64px}
 .wrap{max-width:1080px;margin:0 auto}
@@ -88,7 +88,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 @media(max-width:820px){#s-runs table{font-size:12px}#s-matrix{display:none}#s-op-cards{display:block}#s-overview{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style></head><body><div class="viz-root"><div class="wrap">
 <header><div><h1>CI health: facebookexperimental/triton</h1>
-<p class="sub">Meta Triton GPU Tests (<code>gpu-tests.yml</code>) · MI350 · B200 · H100 · data as of <b id="asof">…</b> · refreshed every 15 minutes</p></div>
+<p class="sub">Meta Triton GPU Tests (<code>gpu-tests.yml</code>) · MI350 · MI300 · B200 · H100 · data as of <b id="asof">…</b> · refreshed every 15 minutes</p></div>
 <button class="theme" id="themeBtn" type="button">Toggle theme</button></header>
 <div class="branchbar filterbar"><span class="muted">Branch</span><span class="seg" id="branch-sel"></span><span id="ops-filters" hidden><span class="muted">GPU</span><span class="seg" id="o-gpu"></span><span class="muted">Time range</span><span class="seg" id="o-range"></span></span></div>
 <div class="tabrows">
@@ -144,9 +144,9 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <div class="shead"><h2>Operations</h2><span class="q">Is CI itself healthy?</span><span class="owner">Owner: CI maintainers</span></div>
 <div class="grid4" style="margin-top:14px" id="o-tiles"></div>
 <div class="card"><h3>Smart trigger: which GPU types each run tested</h3><div id="o-select-a"></div>
-<div class="legend"><span><i class="sw" style="background:var(--ord-3)"></i>all 3</span><span><i class="sw" style="background:var(--ord-2)"></i>2 of 3</span><span><i class="sw" style="background:var(--ord-1)"></i>1 of 3</span><span><i class="sw" style="background:var(--ord-0)"></i>none (build skipped too)</span></div>
+<div class="legend" id="o-select-legend"></div>
 <div id="o-select"></div>
-<p class="note">The <code>select</code> job picks the GPU types (H100, B200, MI350) whose code a change touches. PR and push runs should skip the rest; a "GPU suite" is one GPU type's tests in one run. Scheduled and manual runs must test all three. A fallback means the changed paths were unavailable, so every suite ran.</p></div>
+<p class="note">The <code>select</code> job picks the GPU types (H100, B200, MI350, MI300) whose code a change touches. PR and push runs should skip the rest; a "GPU suite" is one GPU type's tests in one run. Scheduled and manual runs must test every GPU type. A fallback means the changed paths were unavailable, so every suite ran.</p></div>
 <div class="card"><h3 id="o-jobs-h">Job duration (minutes)</h3><div id="o-jobs"></div>
 <p class="note">The slowest 10% shows stalls the median hides, such as a wheel download that stalls.</p></div>
 <div class="card"><h3 id="o-slow-h">Slowest tests, main pushes (seconds)</h3><div id="o-slow"></div>
@@ -161,7 +161,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <table class="l1l2">
 <tr><th></th><th>L1: correctness</th><th>L2: perf</th></tr>
 <tr><th>Test files</th><td><code>python/test/unit/tlx_ops/</code><br><code>python/test/unit/language/test_tlx_*</code></td><td><code>python/test/tlx_benchmark/bench_&lt;op&gt;.py</code>, run in CI through <code>test_ops_perf.py</code></td></tr>
-<tr><th>Runs</th><td>Every PR and push, on the GPUs its changes touch; every 6 hours on B200, H100 and MI350</td><td>Once a night, after the nightly release, on B200, H100 and MI350</td></tr>
+<tr><th>Runs</th><td>Every PR and push, on the GPUs its changes touch; every 6 hours on B200, H100, MI350 and MI300</td><td>Once a night, after the nightly release, on B200, H100 and MI350</td></tr>
 <tr><th>Notes</th><td>A PR that only changes kernels runs just the affected files. Up to 4 pytest workers share the GPU.</td><td>Each op has a 45-minute timeout. Results are on the <a href="../bench/">TLX ops bench dashboard</a>.</td></tr>
 </table></div>
 <div class="card"><h3>GPU hours per day, by what they ran</h3>
@@ -175,7 +175,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <div class="legend"><span><i class="sw" style="background:var(--wash);border:1px solid var(--grid)"></i>no jobs running</span><span><i class="sw" style="background:var(--ord-0)"></i>under a third of the runners busy</span><span><i class="sw" style="background:var(--ord-2)"></i>a third to two thirds busy</span><span><i class="sw" style="background:var(--ord-3)"></i>more than two thirds busy</span><span><i class="sw" style="background:var(--critical)"></i>all runners busy, a job waiting 2+ min</span><span><i class="sw" style="background:var(--warning)"></i>a job waiting 2+ min, runners look free</span></div>
 <div id="u-heat"></div>
 <p class="note">Yellow: our jobs waited while fewer of our jobs ran than the pool size. The job data does not show why.</p>
-<p class="note">The number after each date is the pool size that day. B200 has had 8 runners since the evening of Oct 26 (Pacific); before that, the number is the most jobs ever seen at once. H100 and MI350 limits are not visible to us, so theirs is the most jobs seen at once in the window. Every branch and trigger counts, since they share the runners, so this card does not change with the branch filter. Only this repository's jobs count: other repositories share some runner pools.</p></div>
+<p class="note">The number after each date is the pool size that day. B200 has had 8 runners since the evening of Oct 26 (Pacific); before that, the number is the most jobs ever seen at once. H100, MI350 and MI300 limits are not visible to us, so theirs is the most jobs seen at once in the window. Every branch and trigger counts, since they share the runners, so this card does not change with the branch filter. Only this repository's jobs count: other repositories share some runner pools.</p></div>
 <div class="card"><h3>GPU hours by trigger</h3><div id="u-trig"></div>
 <p class="note">PR runs carry most of the load. Cancelled runs (superseded PR pushes) count here, and are broken out in the outcome chart below.</p></div>
 <div class="card"><h3>GPU hours and runs per day, by run outcome</h3>
@@ -188,11 +188,11 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <svg class="bars" id="o-per-run" viewBox="0 0 720 190"></svg>
 <p class="note">Push and PR runs that passed or failed tests. Cancelled runs and setup or build failures stopped early and are left out. Hover a day for the 25th and 75th percentiles. A PR run tests only the GPUs its paths touch, so the spread mixes one-GPU and all-GPU runs.</p></div>
 <div class="card"><h3>Queue time: waiting for a GPU runner (minutes)</h3>
-<div class="legend"><span><i class="sw" style="background:var(--series-1)"></i>B200</span><span><i class="sw" style="background:var(--series-2)"></i>H100</span><span><i class="sw" style="background:var(--series-3)"></i>MI350</span><span class="muted">median per day (per hour, in the 3-day range)</span></div>
+<div class="legend"><span><i class="sw" style="background:var(--series-1)"></i>B200</span><span><i class="sw" style="background:var(--series-2)"></i>H100</span><span><i class="sw" style="background:var(--series-3)"></i>MI350</span><span><i class="sw" style="background:var(--series-4)"></i>MI300</span><span class="muted">median per day (per hour, in the 3-day range)</span></div>
 <svg class="bars" id="o-queue" viewBox="0 0 720 190"></svg><div id="o-queue-t" style="margin-top:12px"></div>
 <p class="note">Time from a GPU job being queued to a runner picking it up, all triggers, jobs that ran. Each line is the day's median (the hour's, in the 3-day range); hover for the 25th and 75th percentiles. "Last to finish" is how often that GPU's job was the last one on a PR run: that job decides when the PR gets its result, so its queue is the wait the queue tile reports.</p></div>
 <div class="card"><h3>GPU jobs running at once</h3>
-<div class="legend"><span><i class="sw" style="background:var(--series-1)"></i>B200</span><span><i class="sw" style="background:var(--series-2)"></i>H100</span><span><i class="sw" style="background:var(--series-3)"></i>MI350</span><span class="muted">peak per day (per hour, in the 3-day range)</span></div>
+<div class="legend"><span><i class="sw" style="background:var(--series-1)"></i>B200</span><span><i class="sw" style="background:var(--series-2)"></i>H100</span><span><i class="sw" style="background:var(--series-3)"></i>MI350</span><span><i class="sw" style="background:var(--series-4)"></i>MI300</span><span class="muted">peak per day (per hour, in the 3-day range)</span></div>
 <svg class="bars" id="o-conc" viewBox="0 0 720 190"></svg>
 <p class="note">The most GPU jobs of each type running at the same moment, from job start and finish times; hover for the time-weighted average and the most jobs waiting for a runner. Every branch and trigger counts, since they share the runners. Only this repository's CI workflows are counted: other repositories share some runner pools, so a flat peak with jobs waiting means the pool is full, not that demand stopped.</p></div>
 </section>
@@ -239,7 +239,7 @@ function renderLit(l){
 
 let OPEN=null;
 function renderMain(m,l,branch){
-  const platforms=["H100","B200","MI350","CPU"].filter(g=>m.gpus[g]);
+  const platforms=[...GPUS,"CPU"].filter(g=>m.gpus[g]);
   if(OPEN===null||OPEN.branch!==branch)OPEN=Object.fromEntries(platforms.map(g=>[g,m.gpus[g].verdict==="new"||m.gpus[g].verdict==="known"]).concat([["branch",branch]]));
   $("m-build").innerHTML=m.build?`<div class="banner"><b class="bad">✕ Build failed</b> at ${sha(m.build.sha)} ${pr(m.build.pr)} ${who(m.build.author)}, ${ago(m.build.t)}: ${esc(m.build.step)}. No GPU tests ran on this push; each GPU's verdict is from its last result.</div>`:"";
   const all=k=>platforms.flatMap(g=>m.gpus[g][k]);
@@ -285,7 +285,7 @@ function renderMain(m,l,branch){
       const div=`<div class="cell${i?"":" wide"} ${!i&&st==="known"?"c-new":cl}" data-tip="${esc(`${label} · ${tip(c)}\n${d}${b}`)}">${i?t:LATEST[st]}</div>`;
       return `<td${i?"":` class="latest"`}>${link(st,label==="LIT"?c.lit:c.gpu,div)}</td>`}).join("")+"</tr>";
   $("m-grid").innerHTML="<tr><th></th>"+P.map((c,i)=>{const n=prOf(c);return `<th${i?"":` class="latest"`}>${i?"":"Latest<br>"}<a href="https://github.com/facebookexperimental/triton/commit/${esc(c.sha)}" data-tip="${esc(tip(c))}">${n?"#"+esc(n):esc(c.sha.slice(0,7))}</a><br><span class="muted">T+${hrs(c)}h</span></th>`}).join("")+"</tr>"+
-    group("GPU Tests","gpu-tests.yml")+["H100","B200","MI350"].map(g=>row(g,m.gpus[g],c=>c.gpu?c.gpu.cells[g]:"na",c=>c.gpu&&c.gpu.since&&c.gpu.since[g])+(OPEN[g]?steps(g):"")).join("")+
+    group("GPU Tests","gpu-tests.yml")+GPUS.filter(g=>m.gpus[g]).map(g=>row(g,m.gpus[g],c=>c.gpu?c.gpu.cells[g]:"na",c=>c.gpu&&c.gpu.since&&c.gpu.since[g])+(OPEN[g]?steps(g):"")).join("")+
     (m.gpus.CPU?group("CPU compiler tests","gpu-tests.yml")+row("CPU",m.gpus.CPU,c=>c.gpu?c.gpu.cells.CPU:"na",c=>c.gpu&&c.gpu.since&&c.gpu.since.CPU)+(OPEN.CPU?steps("CPU"):""):"")+
     group("LIT Tests","compiler.yml")+(l?row("LIT",l,c=>c.lit?c.lit.cell:"na",c=>c.lit&&c.lit.since):`<tr><td class="gl">LIT</td><td colspan="${P.length}" class="muted" style="font-size:12px">runs on pushes to main only, not on ${esc(branch)}</td></tr>`);
   for(const td of $("m-grid").querySelectorAll("td[data-g]"))td.onclick=()=>{OPEN[td.dataset.g]=!OPEN[td.dataset.g];renderMain(m,l,branch)};
@@ -299,7 +299,7 @@ function renderNightly(nt){
   $("n-rel").innerHTML=r?tile("Last nightly run",res(r.conclusion),`<a href="${esc(r.url)}">run</a> · ${ago(r.t)}`)+tile("Wheel build",res(r.build),"")+tile("Publish",res(r.publish),"")+tile("Published, last 7 nights",`${r.published_7} of ${r.nights_7}`,""):`<p class="empty">No nightly runs collected.</p>`;
   const G={passed:`<span class="ok">✓ passed</span>`,test:`<span class="bad">✕ tests failed</span>`,setup:`<span class="warn">⚠ setup failed</span>`,cancelled:`<span class="na">cancelled</span>`};
   // One row per GPU: the latest run of a daily GPU workflow. Returns how many GPUs failed on tests.
-  const perGpu=(id,v)=>{const gpus=["H100","B200","MI350"].filter(g=>v&&v[g]);
+  const perGpu=(id,v)=>{const gpus=GPUS.filter(g=>v&&v[g]);
     $(id).innerHTML=table(["GPU","Last run","Failing tests","Passed, last 7 days"],gpus.map(g=>{const x=v[g];
       return [g,`${G[x.result]||esc(x.result)}${x.setup?` <span class="muted">${esc(x.setup)}</span>`:""}<br><a href="${esc(x.url)}">${sha(x.sha)}</a> <span class="muted">${ago(x.t)}</span>`,
         x.fails.length?x.fails.map(f=>`<code>${esc(f.id)}</code>${f.msg?`<br><span class="muted">${esc(f.msg.slice(0,120))}</span>`:""}`).join("<br>"):`<span class="muted">none</span>`,`${x.passed_7} / ${x.runs_7}`]}),[3]);
@@ -322,7 +322,7 @@ function renderPR(list,branch="main"){
   $("p-list").innerHTML=table(["PR","Author","Test platforms","Result","Whose"],list.map(p=>[`${p.pr?pr(p.pr):esc(p.branch)} <a href="${esc(p.url)}">${esc(p.title.slice(0,70))}</a><br><span class="muted">${ago(p.t)}</span>`,who(p.author),p.gpus.length?p.gpus.join(" · "):`<span class="na">none</span>`,(R[p.result]||(()=>esc(p.result)))(p)+(p.pending&&p.result!=="running"?`<br><span class="na">other jobs unfinished</span>`:""),`${W[p.whose]||""} ${esc(p.note)}`]));
 }
 
-const GPUS=["H100","B200","MI350"];
+const GPUS=["H100","B200","MI350","MI300"];
 // The Operations and Usage tabs' time ranges in days, as in OPS_RANGES of ci_health_rules.py; the 3-day range draws
 // hourly charts.
 const RANGES=[3,7,14,30];let RANGE=7;
@@ -366,19 +366,21 @@ function lines(D,S,unit,every,noun="jobs",val=v=>v.p50,tip=null){
 
 const TR={pull_request:"PR",push:"push",schedule:"scheduled",workflow_dispatch:"manual"};
 function renderSelect(D,anomalies){
-  const T={};
+  // A run tests 0 to GPUS.length GPU types; days collected before a GPU type existed lack its keys.
+  const T={},NG=GPUS.length,KS=[...Array(NG+1).keys()].reverse().map(String);
   for(const d of D)for(const [e,x] of Object.entries(d.triggers)){
-    const a=T[e]??={runs:0,gpus:{0:0,1:0,2:0,3:0},build_skipped:0,fallback:0,per_gpu:{H100:0,B200:0,MI350:0}};
+    const a=T[e]??={runs:0,gpus:Object.fromEntries(KS.map(k=>[k,0])),build_skipped:0,fallback:0,per_gpu:Object.fromEntries(GPUS.map(g=>[g,0]))};
     a.runs+=x.runs;a.build_skipped+=x.build_skipped;a.fallback+=x.fallback;
-    for(const k in x.gpus)a.gpus[k]+=x.gpus[k];for(const g in x.per_gpu)a.per_gpu[g]+=x.per_gpu[g]}
-  const SEG=[["3","all 3"],["2","2 of 3"],["1","1 of 3"],["0","none"]],FULL=["schedule","workflow_dispatch"];
+    for(const k in x.gpus)a.gpus[k]=(a.gpus[k]||0)+x.gpus[k];for(const g in x.per_gpu)a.per_gpu[g]=(a.per_gpu[g]||0)+x.per_gpu[g]}
+  const SEG=KS.map(k=>[k,k==="0"?"none":+k===NG?`all ${NG}`:`${k} of ${NG}`]),FULL=["schedule","workflow_dispatch"];
+  $("o-select-legend").innerHTML=SEG.map(([k,l])=>`<span><i class="sw" style="background:var(--ord-${k})"></i>${k==="0"?"none (build skipped too)":l}</span>`).join("");
   const first=D.find(d=>Object.keys(d.triggers).length);
   $("o-select").innerHTML=(first&&first!==D[0]?`<p class="muted" style="margin:8px 0 0">Selection data starts ${first.day.slice(5)}, when gpu-tests.yml replaced the per-GPU workflows.</p>`:"")+
     (Object.keys(T).length?Object.keys(TR).filter(e=>T[e]).map(e=>{const x=T[e];
     const bar=SEG.filter(([k])=>x.gpus[k]).map(([k,l])=>{const n=x.gpus[k],f=n/x.runs;
       return `<span style="flex:${n};background:var(--ord-${k});color:var(--ord-ink-${k})" data-tip="${esc(`${TR[e]}: ${n} of ${x.runs} runs tested ${l} GPU types`)}">${f>=0.06?n:""}</span>`}).join("");
-    const suites=3*x.runs,ran=GPUS.reduce((a,g)=>a+x.per_gpu[g],0),partial=x.runs-x.gpus["3"];
-    const verdict=FULL.includes(e)?(partial?`<span class="bad">✕ ${partial} run${partial>1?"s":""} skipped a GPU type</span>`:`<span class="ok">✓ every run tested all 3</span>`)
+    const suites=NG*x.runs,ran=GPUS.reduce((a,g)=>a+x.per_gpu[g],0),partial=x.runs-x.gpus[String(NG)];
+    const verdict=FULL.includes(e)?(partial?`<span class="bad">✕ ${partial} run${partial>1?"s":""} skipped a GPU type</span>`:`<span class="ok">✓ every run tested all ${NG}</span>`)
       :`skipped <b>${suites-ran}</b> of ${suites} GPU suites (${Math.round(100*(suites-ran)/suites)}%)`;
     const extra=[x.build_skipped!==x.gpus["0"]?`build skipped on ${x.build_skipped}, not ${x.gpus["0"]}`:"",x.fallback?`<span class="warn">${x.fallback} fell back to all</span>`:""].filter(Boolean).join(" · ");
     return `<div class="trig"><div class="name">${TR[e]}<span class="muted">${x.runs} runs</span></div><div class="hbar">${bar}</div><div>${verdict}</div>
@@ -393,17 +395,19 @@ function testId(id){const i=id.indexOf("::");if(i<0)return `<code>${esc(id)}</co
 function renderOps(o,u,occ){
   const t=o.tiles,pct=x=>x==null?"–":(100*x).toFixed(0)+"%",d=t.gpu_h_prev_7d?Math.round(100*(t.gpu_h_7d-t.gpu_h_prev_7d)/t.gpu_h_prev_7d):null;
   $("o-tiles").innerHTML=tile("GPU hours, last 7 days",t.gpu_h_7d.toLocaleString(),`prior 7 days: ${t.gpu_h_prev_7d.toLocaleString()}${d==null?"":` · ${d>0?"▲":"▼"} ${Math.abs(d)}%`}`)+
-    tile("Setup failures, gpu-tests.yml runs",pct(t.setup_rate),`${t.setup_n} of ${t.runs_n} finished runs · ${t.setup_mi350} on MI350`,t.setup_n?"infra":"")+
+    tile("Setup failures, gpu-tests.yml runs",pct(t.setup_rate),`${t.setup_n} of ${t.runs_n} finished runs · ${t.setup_mi350} on MI350${t.setup_mi300==null?"":` · ${t.setup_mi300} on MI300`}`,t.setup_n?"infra":"")+
     tile("PR wait for a GPU runner, median",t.queue_p50==null?"–":t.queue_p50+" min",`slowest 10%: ${t.queue_p90??"–"} min · the PR's last job to finish`)+
     tile("Cancelled PR runs",t.pr_n?pct(t.cancelled_pr/t.pr_n):"–",`${t.cancelled_pr} of ${t.pr_n} PR runs · ${t.cancelled_gpu_h} GPU h`);
-  const Q=o.queue,C=o.concurrency,SER={B200:"var(--series-1)",H100:"var(--series-2)",MI350:"var(--series-3)"},draw=()=>{
-    $("o-gpu").innerHTML=["All",...GPUS].map(g=>`<button type="button" data-g="${g}" aria-pressed="${g===OGPU}">${g}</button>`).join("");
+  // Filter buttons and chart series cover only the GPU types in the data (data computed before a type existed lacks it).
+  const Q=o.queue,C=o.concurrency,SER={B200:"var(--series-1)",H100:"var(--series-2)",MI350:"var(--series-3)",MI300:"var(--series-4)"},OG=GPUS.filter(g=>o.by_gpu[g]),draw=()=>{
+    if(OGPU!=="All"&&!OG.includes(OGPU))OGPU="All";
+    $("o-gpu").innerHTML=["All",...OG].map(g=>`<button type="button" data-g="${g}" aria-pressed="${g===OGPU}">${g}</button>`).join("");
     for(const b of $("o-gpu").querySelectorAll("button"))b.onclick=()=>{OGPU=b.dataset.g;saveView();draw()};
     $("o-range").innerHTML=RANGES.map(n=>`<button type="button" data-n="${n}" aria-pressed="${n===RANGE}">${n} days</button>`).join("");
     for(const b of $("o-range").querySelectorAll("button"))b.onclick=()=>{RANGE=+b.dataset.n;saveView();draw()};
     // The 3-day range draws queue time and concurrency per hour; a daily chart there has only three points.
     const last=D=>D.slice(-RANGE),every=RANGE>14?7:RANGE>7?2:1,hourly=RANGE===3,v=OGPU==="All"?o:o.by_gpu[OGPU];
-    const S=(OGPU==="All"?["B200","H100","MI350"]:[OGPU]).map(g=>[g,SER[g]]),mine=x=>OGPU==="All"||x.gpu===OGPU;
+    const S=(OGPU==="All"?["B200","H100","MI350","MI300"].filter(g=>OG.includes(g)):[OGPU]).map(g=>[g,SER[g]]),mine=x=>OGPU==="All"||x.gpu===OGPU;
     $("o-hours").innerHTML=stacked(last(v.gpu_hours)," h",every);
     $("o-runs").innerHTML=stacked(last(v.runs),"",every);
     $("o-per-run").innerHTML=lines(last(v.per_run),[["push","var(--series-1)"],["PR","var(--series-2)"]]," min",every,"runs");
@@ -430,9 +434,10 @@ const TRIGS=["PR","push","scheduled","nightly & manual"],TRIG_C={PR:"var(--serie
 const DOW=d=>["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][new Date(d+"T12:00:00Z").getUTCDay()];
 const PT=new Intl.DateTimeFormat("en-CA",{timeZone:"America/Los_Angeles",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
 function renderUsage(u,occ,every){
-  const gs=OGPU==="All"?GPUS:[OGPU],D=u.days.slice(-RANGE),TD=u.triggers.slice(-RANGE),f1=x=>x>=100?Math.round(x).toLocaleString():x.toFixed(1),pc=x=>Math.round(100*x)+"%";
+  const D=u.days.slice(-RANGE),TD=u.triggers.slice(-RANGE),UG=GPUS.filter(g=>occ.gpus[g]&&D.every(x=>x[g])&&TD.every(x=>x[g]));
+  const gs=OGPU==="All"?UG:[OGPU].filter(g=>UG.includes(g)),f1=x=>x>=100?Math.round(x).toLocaleString():x.toFixed(1),pc=x=>Math.round(100*x)+"%";
   const sum=(g,a)=>D.reduce((s,x)=>s+x[g][a],0),gtot=g=>ACTS.reduce((s,a)=>s+sum(g,a),0),all=a=>gs.reduce((s,g)=>s+sum(g,a),0),tot=gs.reduce((s,g)=>s+gtot(g),0)||1;
-  const per=f=>OGPU==="All"?`<div class="p">${GPUS.map(g=>`<b>${g}</b> ${f(g)}`).join(" · ")}</div>`:"";
+  const per=f=>OGPU==="All"?`<div class="p">${UG.map(g=>`<b>${g}</b> ${f(g)}`).join(" · ")}</div>`:"";
   const ut=(k,big,d,cls,p)=>`<div class="tile"><div class="k">${k}</div><div class="big ${cls||""}">${big}</div><div class="d">${d}</div>${p}</div>`;
   // The last day is today (UTC) and only partly elapsed: average over the days that have passed.
   const setupShare=all("Setup & overhead")/tot,elapsed=D.length-1+((ASOF-new Date(D[D.length-1].day+"T00:00:00Z"))/864e5);
