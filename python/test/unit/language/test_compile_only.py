@@ -44,7 +44,7 @@ def test_compile_only_cuda_does_not_initialize_driver(capability, reduce, fresh_
 
 
 @pytest.mark.parametrize("capability, expected", [(80, 166912), (86, 101376), (90, 232448), (100, 232448),
-                                              (120, 101376)])
+                                                  (120, 101376)])
 def test_shared_memory_budget_uses_compilation_target(capability, expected):
     with patch.object(type(driver), "active", new_callable=PropertyMock) as active:
         # A different GPU may be active while cross-compiling.
