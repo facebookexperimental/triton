@@ -471,6 +471,29 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.collectives.all_reduce.gfx950:Workspace",
     ),
     OpSpec(
+        op="all_gather",
+        arch="gfx950",
+        variant="pull",
+        impl="triton.tlx.ops.kernels.collectives.all_gather.gfx950:all_gather",
+        # Bytes are copied, so any dtype. tl.arange over the ranks needs a power of two; one node has at most 8 GPUs.
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
+        op="all_to_all",
+        arch="gfx950",
+        variant="pull",
+        impl="triton.tlx.ops.kernels.collectives.all_to_all.gfx950:all_to_all",
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
+        op="reduce_scatter",
+        arch="gfx950",
+        variant="two_shot_first_half",
+        impl="triton.tlx.ops.kernels.collectives.reduce_scatter.gfx950:reduce_scatter",
+        dtypes=_BF16,
+        accepts=lambda d: d["world"] in (2, 4, 8),
+    ),
+    OpSpec(
         op="all_reduce_norm_residual_norm",
         arch="gfx950",
         variant="fused_one_shot",
