@@ -62,8 +62,8 @@ struct TMemAccessInfo {
 static Region *getWarpScope(Operation *op) {
   for (Region *region = op->getParentRegion(); region;) {
     Operation *parent = region->getParentOp();
-    if (isa_and_nonnull<ttg::WarpSpecializeOp,
-                        ttg::WarpSpecializePartitionsOp>(parent))
+    if (isa_and_nonnull<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp>(
+            parent))
       return region;
     region = parent ? parent->getParentRegion() : nullptr;
   }
@@ -145,9 +145,9 @@ static std::optional<TMemAccessInfo> getTMemAccessInfo(Operation *op) {
   if (!baseAddress)
     return std::nullopt;
 
-  auto addressesByWarp = getTMemLdStWarpAddresses(
-      accessOp->regType, accessOp->memDescType, getContextualMaxNReg(op),
-      *baseAddress);
+  auto addressesByWarp =
+      getTMemLdStWarpAddresses(accessOp->regType, accessOp->memDescType,
+                               getContextualMaxNReg(op), *baseAddress);
   if (failed(addressesByWarp) || addressesByWarp->size() != *numWarps)
     return std::nullopt;
 

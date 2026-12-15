@@ -83,8 +83,8 @@ SmallVector<CallInst *, 2> splitAccess(CallInst *call, BufferAccessInfo info,
   auto *halfVecTy = FixedVectorType::get(eltTy, half);
 
   builder.SetInsertPoint(call);
-  Function *splitFn = Intrinsic::getOrInsertDeclaration(
-      call->getModule(), info.iid, {halfVecTy});
+  Function *splitFn = Intrinsic::getOrInsertDeclaration(call->getModule(),
+                                                        info.iid, {halfVecTy});
   Value *offset = call->getArgOperand(info.offsetOpNo);
   Value *offsetHi = builder.CreateAdd(offset, builder.getInt32(halfBytes));
 
