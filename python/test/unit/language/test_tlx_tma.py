@@ -1,4 +1,5 @@
 import math
+import re
 import pytest
 import torch
 import triton
@@ -22,7 +23,8 @@ else:
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Need Hopper or newer")
 @pytest.mark.parametrize("use_prefetch", [False, True])
-def test_descriptor_load(use_prefetch, device):
+@pytest.mark.parametrize("read_only", [False, True])
+def test_descriptor_load(use_prefetch, read_only, device):
 
     def alloc_fn(size: int, align: int, stream: Optional[int]):
         assert align == 128
@@ -31,7 +33,7 @@ def test_descriptor_load(use_prefetch, device):
 
     @triton.jit
     def descriptor_load_kernel(input_ptr, output_ptr, M, N, BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr,
-                               USE_PREFETCH: tl.constexpr):
+                               USE_PREFETCH: tl.constexpr, READ_ONLY: tl.constexpr):
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
 
@@ -65,7 +67,7 @@ def test_descriptor_load(use_prefetch, device):
         tlx.barrier_wait(bar=bar, phase=0)
         tlx.fence("async_shared")
         tlx.async_descriptor_store(desc_out, buffer, [off_m, off_n])
-        tlx.async_descriptor_store_wait(0)
+        tlx.async_descriptor_store_wait(0, read_only=READ_ONLY)
 
     triton.set_allocator(alloc_fn)
     M, N = 128, 128
@@ -75,10 +77,13 @@ def test_descriptor_load(use_prefetch, device):
     grid = lambda meta: (triton.cdiv(M, BLOCK_SIZE_M), triton.cdiv(N, BLOCK_SIZE_N))
 
     kernel = descriptor_load_kernel[grid](x, y, M, N, BLOCK_SIZE_M=BLOCK_SIZE_M, BLOCK_SIZE_N=BLOCK_SIZE_N,
-                                          USE_PREFETCH=use_prefetch)
+                                          USE_PREFETCH=use_prefetch, READ_ONLY=read_only)
     assert kernel.asm["ttgir"].count("ttng.async_tma_copy_global_to_local") == 1
     assert kernel.asm["ttgir"].count("ttng.async_tma_copy_local_to_global") == 1
     assert kernel.asm["ttgir"].count("ttng.async_tma_store_wait") == 1
+    # Device-side descriptor creation emits its own wait_group.read, so count
+    # the full-completion waits instead.
+    assert len(re.findall(r"cp\.async\.bulk\.wait_group\s", kernel.asm["ptx"])) == int(not read_only)
     assert kernel.asm["ttgir"].count("ttng.fence_async_shared") == 1
     if use_prefetch:
         assert kernel.asm["ttgir"].count("ttng.async_tma_prefetch") == 1
@@ -371,6 +376,65 @@ def test_descriptor_store_l2_cache_hint(eviction_policy, device):
 
     # Verify correctness
     torch.testing.assert_close(x, y)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
+@pytest.mark.parametrize("offset_dtype", [torch.int16, torch.int32])
+def test_descriptor_gather(offset_dtype, device):
+
+    def alloc_fn(size: int, align: int, stream: Optional[int]):
+        assert align == 128
+        assert stream == 0
+        return torch.empty(size, dtype=torch.int8, device=device)
+
+    @triton.jit
+    def descriptor_gather_kernel(input_ptr, offsets_ptr, output_ptr, M, N, BLOCK_M: tl.constexpr,
+                                 BLOCK_N: tl.constexpr):
+        desc = tl.make_tensor_descriptor(
+            input_ptr,
+            shape=[M, N],
+            strides=[N, 1],
+            block_shape=[1, BLOCK_N],
+        )
+
+        buffers = tlx.local_alloc((BLOCK_M, BLOCK_N), tl.float16, tl.constexpr(1))
+        buffer = tlx.local_view(buffers, 0)
+        bars = tlx.alloc_barriers(tl.constexpr(1))
+        bar = tlx.local_view(bars, 0)
+
+        # Each warp owns eight consecutive offsets, broadcast across all its lanes.
+        # Each gather4 instruction consumes four offsets, so each warp issues two.
+        offset_layout: tl.constexpr = tlx.layout(
+            shape=((32, 4), (8, )),
+            stride=((0, 8), (1, )),
+        )
+        offset_ids = tlx.require_layout(tl.arange(0, BLOCK_M), offset_layout)
+        x_offsets = tl.load(offsets_ptr + offset_ids)
+
+        tlx.barrier_expect_bytes(bar, BLOCK_M * BLOCK_N * 2)
+        # A non-broadcast destination must disable the multicast request.
+        tlx.async_descriptor_gather(desc, buffer, x_offsets, 0, bar, multicast=True)
+        tlx.barrier_wait(bar, phase=0)
+
+        rows = tl.arange(0, BLOCK_M)
+        cols = tl.arange(0, BLOCK_N)
+        output_offsets = rows[:, None] * BLOCK_N + cols[None, :]
+        tl.store(output_ptr + output_offsets, tlx.local_load(buffer))
+
+    triton.set_allocator(alloc_fn)
+    M, N = 256, 128
+    BLOCK_M, BLOCK_N = 32, 128
+    x = torch.arange(M * N, dtype=torch.float16, device=device).reshape(M, N)
+    x_offsets = ((torch.arange(BLOCK_M, dtype=torch.int32, device=device) * 37 + 3) % M).to(offset_dtype)
+    y = torch.empty((BLOCK_M, BLOCK_N), dtype=x.dtype, device=device)
+
+    kernel = descriptor_gather_kernel[(1, )](x, x_offsets, y, M, N, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, num_warps=4)
+
+    assert kernel.asm["ttgir"].count("ttng.async_tma_gather") == 1
+    assert "multicast" not in kernel.asm["ttgir"]
+    gather4_count = BLOCK_M * BLOCK_N * x.element_size() // (4 * 4 * 128)
+    assert kernel.asm["ptx"].count("cp.async.bulk.tensor.2d.tile::gather4") == gather4_count
+    torch.testing.assert_close(y, x[x_offsets.long()])
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Need Blackwell")
