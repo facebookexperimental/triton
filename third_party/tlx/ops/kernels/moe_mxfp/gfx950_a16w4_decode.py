@@ -447,6 +447,12 @@ _RING_GU_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, GU=True, WB=2)
 # gate/up is 0.87x at 4 tokens, 0.95x at 8, 1.01x at 9 and 0.94x at 12.
 _RING_DOWN_N16_WIDE_K = dict(BLOCK_N=16, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
 _RING_DOWN_WIDE_K = dict(BLOCK_N=32, BLOCK_K=512, WN=1, A_LDS=0, WB=3)
+# The short intermediate slice (I <= 512, expert TP8) at 2-16 tokens: the 512-wide-K GU gate/up with a 4-deep weight
+# ring and 32-wide one-wave down tiles with a 2-deep ring (the down K is two tiles). Per call on the TP8 slice of the
+# served layer (MI350X, graph replay, L2 flushed): 1.07x at 2 tokens, 1.12x at 4, 1.05x at 8, 1.03x at 12-16; from
+# 32 tokens the 64-wide gate/up tile is faster again.
+_RING_GU_WIDE_K_SHORT = dict(_RING_GU_WIDE_K, WB=4)
+_RING_DOWN_WIDE_K_SHORT = dict(_RING_DOWN_WIDE_K, WB=2)
 
 
 # One token on few experts: (hit experts) x I / 16 one-wave programs of gate+up leave three of four SIMDs per CU idle
@@ -470,6 +476,8 @@ def pick_config(tokens: int, inter: int = 4096, num_local: int = 32) -> tuple[di
     if tokens == 1:
         return (_GU_ONE_FEW if num_local <= 32 else _GU_ONE_MANY), _ONE_TOKEN
     if inter <= _SHORT_INTER:
+        if tokens <= 16:
+            return _RING_GU_WIDE_K_SHORT, _RING_DOWN_WIDE_K_SHORT
         return _GU_SHORT, _RING_DOWN_NARROW
     if tokens <= 12 and inter < 2048:
         return _RING_GATE_UP, _RING_DOWN_NARROW
