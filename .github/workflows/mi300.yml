@@ -29,6 +29,14 @@ env:
   # collide (the perf suite failed with ImportError without it, #4001).
   # Any test still running after 10 minutes dumps every thread's stack to the log.
   PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600
+  # This Triton allocates LDS statically on AMD (upstream #12715), and Triton's
+  # own launcher requests no dynamic LDS. PyTorch's Inductor launcher requests a
+  # kernel's LDS again as dynamic LDS until PyTorch #204843, so a kernel with
+  # more than 32 KB of LDS exceeds MI300X's 64 KB and the GPU rejects it
+  # (HSA_STATUS_ERROR_INVALID_ALLOCATION, e.g. test_torchtlx_addmm_row_panel_tail).
+  # The ROCm 10.0 nightly channel setup-test-env installs from stopped at
+  # 2.16.0.dev20261119, before that fix. Remove once CI's torch includes it.
+  TORCHINDUCTOR_USE_STATIC_CUDA_LAUNCHER: "0"
 
 jobs:
   mi300-tlx-test:
@@ -38,12 +46,7 @@ jobs:
     env:
       # A crashed xdist worker ends the session instead of being respawned: on
       # MI300 the respawn hung the whole step until its 90-minute timeout.
-      # test_torchtlx_addmm_row_panel_tail is held out on MI300 until it is
-      # diagnosed: the first full run on a working MI300 hung the GPU right after
-      # it started, and the runner stayed down until AMD reset it.
-      PYTEST_ADDOPTS: >-
-        --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
-        --deselect python/test/unit/tlx_ops/test_addmm_gfx942.py::test_torchtlx_addmm_row_panel_tail
+      PYTEST_ADDOPTS: --import-mode=importlib -o faulthandler_timeout=600 --max-worker-restart=0
     permissions:
       contents: read
       actions: read  # restore the torch cache saved by warm-torch-cache.yml
@@ -102,11 +105,16 @@ jobs:
       - name: Run TLX core tests
         id: run_core_tests
         if: fromJSON(inputs.plan).core.files[0] != null
-        timeout-minutes: 90
+        # A healthy run takes under 3 minutes. A hung GPU now fails the step after
+        # 20 minutes instead of 90; faulthandler still dumps every stack at 10.
+        timeout-minutes: 20
         uses: ./.github/actions/run-selected-tests
         with:
           suite: ${{ toJSON(fromJSON(inputs.plan).core) }}
-          workers: "12"
+          # 4 test processes share the GPU instead of 12, as a precaution:
+          # splinter-ctr-b44-01 hung twice with 12 on it. On a healthy MI300X the
+          # suite takes about 2.5 minutes with 4 and 70 seconds with 12.
+          workers: "4"
           junit: /tmp/tlx-core.xml
       - name: Run TLX tutorial correctness tests
         id: run_correctness_tests
@@ -115,7 +123,7 @@ jobs:
         uses: ./.github/actions/run-selected-tests
         with:
           suite: ${{ toJSON(fromJSON(inputs.plan).correctness) }}
-          workers: "12"
+          workers: "4"
           junit: /tmp/tlx-correctness.xml
       - name: Runner state on failure
         # A crashed or hung GPU test leaves little in pytest's output. Snapshot
@@ -148,7 +156,7 @@ jobs:
           failed: ${{ job.status != 'success' }}
           bucket: mi300-tlx-job-failed
           junit: ${{ fromJSON(inputs.plan).core.files[0] != null && '/tmp/tlx-core.xml' || '' }} ${{ fromJSON(inputs.plan).correctness.files[0] != null && '/tmp/tlx-correctness.xml' || '' }}
-          budget: /tmp/tlx-core.xml=90 /tmp/tlx-correctness.xml=30
+          budget: /tmp/tlx-core.xml=20 /tmp/tlx-correctness.xml=30
           gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' || steps.wheel_loads.outcome == 'failure' }}
 
   mi300-gluon-test:
@@ -214,7 +222,8 @@ jobs:
       - name: Run Gluon tests (python/test/gluon)
         id: run_gluon
         if: fromJSON(inputs.plan).gluon.files[0] != null
-        timeout-minutes: 50
+        # About 80 seconds on a healthy MI300X; a hang fails it after 20 minutes.
+        timeout-minutes: 20
         uses: ./.github/actions/run-selected-tests
         with:
           suite: ${{ toJSON(fromJSON(inputs.plan).gluon) }}
@@ -251,7 +260,7 @@ jobs:
           failed: ${{ job.status != 'success' }}
           bucket: mi300-gluon-job-failed
           junit: /tmp/gluon.xml
-          budget: /tmp/gluon.xml=50
+          budget: /tmp/gluon.xml=20
           gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' || steps.wheel_loads.outcome == 'failure' }}
 
   # File and close failure issues; ci-issues.yml decides which runs file.
