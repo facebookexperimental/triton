@@ -1112,3 +1112,61 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// As above, with the 2-CTA MMA in a K loop inside a partition (the production shape).
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+// CHECK-LABEL: @test_ws_loop_in_partition_after_early_return_barrier_at_entry
+// CHECK:       ttng.init_barrier %{{.*}}, 2
+// CHECK:       cf.cond_br
+// CHECK:       ^bb2:
+// CHECK-NOT:   ttng.init_barrier
+// CHECK:       ttg.warp_specialize
+// CHECK:       partition0
+// CHECK:       scf.for
+// CHECK:       ttng.wait_barrier
+// CHECK:       ttng.tc_gen5_mma
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32} {
+  tt.func @test_ws_loop_in_partition_after_early_return_barrier_at_entry(
+      %a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+      %b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+      %acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %acc_tok: !ttg.async.token, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %empty = arith.cmpi eq, %n, %c0 : i32
+    cf.cond_br %empty, ^bb1, ^bb2
+  ^bb1:
+    tt.return
+  ^bb2:
+    ttg.warp_specialize(%a, %b, %acc, %acc_tok)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%part_a: !ttg.memdesc<128x64xf16, #shared, #smem>,
+               %part_b: !ttg.memdesc<64x128xf16, #shared1, #smem>,
+               %part_acc: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+               %part_acc_tok: !ttg.async.token) num_warps(4) {
+      %true = arith.constant true
+      %c0_idx = arith.constant 0 : index
+      %c1_idx = arith.constant 1 : index
+      %c4_idx = arith.constant 4 : index
+      scf.for %k = %c0_idx to %c4_idx step %c1_idx {
+        %tok = ttng.tc_gen5_mma %part_a, %part_b, %part_acc[%part_acc_tok], %true, %true {two_ctas} :
+          !ttg.memdesc<128x64xf16, #shared, #smem>,
+          !ttg.memdesc<64x128xf16, #shared1, #smem>,
+          !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      }
+      ttg.warp_return
+    } : (!ttg.memdesc<128x64xf16, #shared, #smem>,
+         !ttg.memdesc<64x128xf16, #shared1, #smem>,
+         !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+         !ttg.async.token) -> ()
+    tt.return
+  }
+}
