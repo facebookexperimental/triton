@@ -26,7 +26,7 @@ from triton.tlx.ops.kernels.moe_mxfp import gfx950_a16w4_decode as _decode
 from triton.tlx.ops.kernels.moe_mxfp.gfx950 import _align_quad, _silu
 
 # Largest token count that runs on the decode engine (measured crossover on MI350X, H = I = K = 4096, EP8).
-DECODE_MAX_TOKENS = 64
+DECODE_MAX_TOKENS = 256
 
 
 @triton.jit
