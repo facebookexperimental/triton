@@ -4,7 +4,7 @@ Each case runs in a separate process through ``bench_gfx1250.py --single``,
 which runs one shape with every ``mxgemm_tdm_pipelined`` option (``--single
 --help``).
 By default both variants run at 8192x8192x4096, 8192x8192x8192,
-16384x16384x16384, and 32768x32768x32768, first with FP32 and then with FP16
+16384x16384x16384, and 32768x32768x32768, with FP32, FP16, and then BF16
 output.
 
 Both variants use 256x256 output tiles, four waves, partial TDM fusion, 256
@@ -12,19 +12,22 @@ persistent programs, group-M 8, 16-workgroup clusters in a 4x4 tile layout
 with multicast inputs and a cluster barrier every eight K blocks, and chunked
 XCD remapping of whole clusters (eight XCDs, chunk two).
 
-- mx8xmx8 (FP8 E4M3 B) uses BK128 with cross-tile prefetch. With FP16
-  output up to K=16384, and FP32 output from K=8192 to K=16384, it uses four
-  input stages, two C slots, the static unrolled loop, the overlapped first K
-  step, one split workgroup barrier per K step (--merged-handoff-barrier),
-  and tests the cluster rendezvous only in the unrolled steps that can reach
-  it (--static-cluster-steps). FP32 output at K=4096 uses three input stages
-  and three dedicated C slots and overlaps each next tile's first K step with
-  the C epilogue. At K=32768 it uses four stages and two C slots.
-  --scale-layout wave256 packs its scales so each wave reads both 128-row
-  quadrants' scales with one LDS load.
-  With --a-row-pairs and --b-row-pairs, that four-stage loop in 4x4 clusters
-  also uses a cluster barrier every 32 K blocks (16 below 64 K blocks),
-  wave256 scales, and WMMA queuing.
+- mx8xmx8 (FP8 E4M3 B) uses BK128 with cross-tile prefetch and stores A and
+  B as row pairs (--a-row-pairs, --b-row-pairs) so each TDM piece moves 256
+  bytes. With FP16 or BF16 output up to K=16384, and FP32 output from K=8192
+  to K=16384, it uses four input stages, two C slots, the static unrolled
+  loop, the overlapped first K step, one split workgroup barrier per K step
+  (--merged-handoff-barrier), and tests the cluster rendezvous only in the
+  unrolled steps that can reach it (--static-cluster-steps). With both
+  operands row-paired, that loop in 4x4 clusters also uses a cluster barrier
+  every 32 K blocks (16 below 64 K blocks), wave256 scales, and WMMA
+  queuing; with FP16 or BF16 output these runs match the specialized A8W8
+  kernel, which the launcher then selects. FP32 output at K=4096 uses three
+  input stages and three dedicated C slots and overlaps each next tile's
+  first K step with the C epilogue. At K=32768 it uses four stages and two C
+  slots. --scale-layout wave256 packs its scales so each wave reads both
+  128-row quadrants' scales with one LDS load. --no-a-row-pairs
+  --no-b-row-pairs keep plain operands and the generic persistent kernel.
 - mx8xmx4 (FP4 E2M1 B) uses BK256 with three input stages, stages C in
   retired A stages, and uses split cluster barriers, early C stores, and
   WMMA queuing (--enable-wmma-queuing, SCHED_MODE[2]): its WMMAs may then queue
@@ -32,7 +35,8 @@ XCD remapping of whole clusters (eight XCDs, chunk two).
 
 Timing repeats eager batches of --benchmark-num-iters milliseconds: batches
 run for --warmup-seconds, then the median batch over --duration-seconds is
-reported. Use --dry-run to print the commands.
+reported, with the kernel that ran (a8w8_specialized, generic_persistent, or
+generic_pipelined). Use --dry-run to print the commands.
 """
 
 import argparse
@@ -54,7 +58,7 @@ OUT_DTYPES = ("fp32", "fp16", "bf16")
 GRID_CLUSTER_LAYOUTS = {"2x2": (2, 2), "4x2": (4, 2), "2x4": (2, 4), "4x4": (4, 4), "8x2": (8, 2), "2x8": (2, 8)}
 # MX8xMX8 defaults by K: static slot unroll from STATIC_SLOT_UNROLL_MIN_K,
 # and a four-stage ring with two C slots from FOUR_BUFFER_MIN_K. Up to
-# MERGED_MAX_K, FP16 output (and FP32 output from STATIC_SLOT_UNROLL_MIN_K)
+# MERGED_MAX_K, 16-bit output (and FP32 output from STATIC_SLOT_UNROLL_MIN_K)
 # uses the four-stage static loop with the merged handoff barrier instead.
 # FP32 at K=4096 is faster on the three-stage ring.
 STATIC_SLOT_UNROLL_MIN_K = 8192
@@ -67,6 +71,7 @@ DEFAULT_CLUSTER_BARRIER_INTERVAL = 8
 PAIRED_CLUSTER_BARRIER_INTERVAL = 32
 PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL = 16
 RESULT_RE = re.compile(r"execution time:\s*([0-9.eE+-]+)\s*ms,\s*([0-9.eE+-]+)\s*TFLOPS")
+KERNEL_RE = re.compile(r"^kernel:\s*(\w+)")
 
 
 def _parse_case(value):
@@ -95,6 +100,10 @@ def _variant_args(args, dtype_b, out_dtype):
         resolved.cluster_barrier_interval = DEFAULT_CLUSTER_BARRIER_INTERVAL
     if resolved.scale_layout is None:
         resolved.scale_layout = "block128"
+    if resolved.a_row_pairs is None:
+        resolved.a_row_pairs = not fp4
+    if resolved.b_row_pairs is None:
+        resolved.b_row_pairs = not fp4
     if fp4:
         # wave256 scales and row pairs are defined for the A8W8 BK128 tile only.
         resolved.scale_layout = "block128"
@@ -258,7 +267,7 @@ def parse_benchmark_args(argv=None):
     parser.add_argument("--num-buffers", type=int, choices=(2, 3, 4), default=None,
                         help="input ring depth (default: MX8xMX8 3, or 4 for K >= 16384; MX8xMX4 3)")
     parser.add_argument("--output-c-slots", type=int, default=None,
-                        help="dedicated MX8xMX8 C slots (default: 3, 6 with FP16, 2 with four stages)")
+                        help="dedicated MX8xMX8 C slots (default: 3, 6 with FP16 or BF16, 2 with four stages)")
     parser.add_argument("--static-slot-unroll", action=argparse.BooleanOptionalAction, default=None,
                         help=f"unroll the three-stage MX8xMX8 steady loop (default: K >= {STATIC_SLOT_UNROLL_MIN_K})")
     parser.add_argument(
@@ -277,10 +286,14 @@ def parse_benchmark_args(argv=None):
         "--scale-layout", choices=("block128", "wave256"), default=None,
         help="MX8xMX8 preshuffled scale format: wave256 reads both 128-row quadrants' scales with one LDS load "
         "(default: block128; wave256 for the row-paired merged loop; MX8xMX4 keeps block128)")
-    parser.add_argument("--a-row-pairs", action="store_true",
-                        help="MX8xMX8: store A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
-    parser.add_argument("--b-row-pairs", action="store_true",
-                        help="MX8xMX8: store B as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
+    row_pairs_default = ("(default: MX8xMX8; with both, FP16 and BF16 output up to "
+                         f"K={MERGED_MAX_K} runs the specialized A8W8 kernel)")
+    parser.add_argument(
+        "--a-row-pairs", action=argparse.BooleanOptionalAction, default=None,
+        help=f"store A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes {row_pairs_default}")
+    parser.add_argument(
+        "--b-row-pairs", action=argparse.BooleanOptionalAction, default=None,
+        help=f"store B as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes {row_pairs_default}")
     parser.add_argument("--cross-tile-prefetch", action=argparse.BooleanOptionalAction, default=None,
                         help="prefetch next-tile inputs during the K tail (default: MX8xMX8)")
     parser.add_argument("--split-cluster-barrier", action=argparse.BooleanOptionalAction, default=None,
@@ -369,6 +382,7 @@ def main(argv=None):
             cwd = args.output_dir.resolve() / f"{index:02d}-{variant}-{run_args.out_dtype}-{label}"
             cwd.mkdir(parents=True, exist_ok=False)
         ms = tflops = None
+        kernel = "unknown"
         with subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                               bufsize=1) as process:
             assert process.stdout is not None
@@ -377,6 +391,9 @@ def main(argv=None):
                 match = RESULT_RE.search(line)
                 if match:
                     ms, tflops = map(float, match.groups())
+                match = KERNEL_RE.match(line)
+                if match:
+                    kernel = match.group(1)
             returncode = process.wait()
         status = "ok" if returncode == 0 else f"exit {returncode}"
         if status == "ok" and args.benchmark_mode != "none" and ms is None:
@@ -395,18 +412,19 @@ def main(argv=None):
                  cluster_multicast=run_args.cluster_multicast, xcd_remap=run_args.xcd_remap, num_xcds=run_args.num_xcds,
                  xcd_chunk=run_args.xcd_chunk, num_programs=run_args.num_programs,
                  benchmark_mode=run_args.benchmark_mode, benchmark_ms=run_args.benchmark_num_iters,
-                 warmup_seconds=run_args.warmup_seconds, duration_seconds=run_args.duration_seconds, ms=ms,
-                 tflops=tflops, status=status, amd_codegen=codegen, command=shlex.join(command)))
+                 warmup_seconds=run_args.warmup_seconds, duration_seconds=run_args.duration_seconds, kernel=kernel,
+                 ms=ms, tflops=tflops, status=status, amd_codegen=codegen, command=shlex.join(command)))
 
     if args.dry_run:
         return 0
     print(f"\n{'variant':>9} {'dtype B':>12} {'out':>5} {'M':>7} {'N':>7} {'K':>7} {'BK':>4} {'bufs':>4} "
-          f"{'ms':>12} {'TFLOPS':>12}  status")
+          f"{'kernel':>18} {'ms':>12} {'TFLOPS':>12}  status")
     for row in results:
         ms = "-" if row["ms"] is None else f"{row['ms']:.4f}"
         tflops = "-" if row["tflops"] is None else f"{row['tflops']:.2f}"
         print(f"{row['variant']:>9} {row['dtype_b']:>12} {row['out_dtype']:>5} {row['M']:7d} {row['N']:7d} "
-              f"{row['K']:7d} {row['block_k']:4d} {row['num_buffers']:4d} {ms:>12} {tflops:>12}  {row['status']}")
+              f"{row['K']:7d} {row['block_k']:4d} {row['num_buffers']:4d} {row['kernel']:>18} {ms:>12} {tflops:>12}  "
+              f"{row['status']}")
     if args.csv is not None and results:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
         with args.csv.open("w", newline="") as output:
@@ -416,8 +434,7 @@ def main(argv=None):
     return int(any(row["status"] != "ok" for row in results))
 
 
-def run_single(argv=None):
-    """Run one shape through ``mxgemm_tdm_pipelined`` with every launcher option."""
+def _single_parser():
     parser = argparse.ArgumentParser(description="Run one gfx1250 MXFP GEMM shape")
     parser.add_argument("-M", type=int, default=2048, help="problem M size")
     parser.add_argument("-N", type=int, default=1024, help="problem N size")
@@ -493,7 +510,12 @@ def run_single(argv=None):
     parser.add_argument("--tiles_per_warp", nargs=2, type=int, choices=(1, 2), default=(2, 2), metavar=("M", "N"),
                         help="WMMA tiles per warp in M and N (default: 2 2)")
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def run_single(argv=None):
+    """Run one shape through ``mxgemm_tdm_pipelined`` with every launcher option."""
+    args = _single_parser().parse_args(argv)
 
     torch.manual_seed(args.seed)
     a = gfx1250._init_data(args.dtype_a, args.M, args.K)
