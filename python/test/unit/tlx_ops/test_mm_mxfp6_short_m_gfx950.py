@@ -158,3 +158,80 @@ def test_mm_mxfp6_gfx950_short_m_rejects_bad_scale_chunk(scale_chunk):
     scales = torch.zeros((128, 64), dtype=torch.uint8)
     with pytest.raises(ValueError, match="scale_chunk"):
         mm_mxfp6_short_m(a, scales, a, scales, torch.empty((128, 128), dtype=torch.bfloat16), scale_chunk=scale_chunk)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,config,packed", [
+    # A rows past M are not copied; three pair stages refill in turn.
+    (85, 192, 3584, (64, 3, 1), (64, 1, 4, 1)),
+    # Ragged N (the last column block has 8 rows); two stages.
+    (128, 200, 1024, (64, 2, 1), (64, 1, 4, 1)),
+    # 96 columns, split K with an odd tile count in the last split (a half-masked pair), and scale images
+    # without padding (the padded ones do not fit next to the ring).
+    (85, 96, 18048, (96, 2, 8), (96, 1, 4, 8)),
+    # 64 A rows (BM=64), reachable only through an explicit config: routing takes M=85 and 128 only.
+    (64, 192, 3584, (64, 3, 1), (64, 1, 4, 1)),
+])
+@pytest.mark.parametrize("blocked", [False, True])
+def test_mm_mxfp6_gfx950_short_m_dense(M, N, K, config, packed, blocked):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import mm_mxfp6_short_m
+
+    (a, sa, b, sb), reference, tolerance = _problem(M, N, K, seed=4)
+    if blocked:
+        sa, sb = _to_blocked(sa), _to_blocked(sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6_short_m(a, sa, b, sb, out, blocked=blocked, config=config, dense=True)
+    assert result is out
+    _assert_matches(result, reference, tolerance)
+    # Same K tiles, splits and MFMA order as the packed-stage kernel: bitwise equal.
+    expected = mm_mxfp6_short_m(a, sa, b, sb, torch.empty_like(out), blocked=blocked, config=packed, dense=False)
+    assert torch.equal(result, expected)
+
+
+def test_mm_mxfp6_gfx950_short_m_dense_routing():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_short_m import _DENSE_CONFIGS, _dense_config
+
+    # The whole table, literally: packed output is bitwise equal, so a typo'd shape or config
+    # wouldn't fail any numerics case.
+    assert _DENSE_CONFIGS == {(15360, 3584): {85: (64, 3, 1), 128: (64, 2, 1)}}
+    assert _dense_config(85, 15360, 3584) == (64, 3, 1)
+    assert _dense_config(128, 15360, 3584) == (64, 2, 1)
+    assert _dense_config(128, 14976, 1024) is None
+    # Only the measured M values route.
+    for M in (1, 64, 84, 86, 96, 97, 127):
+        assert _dense_config(M, 15360, 3584) is None
+
+
+def test_mm_mxfp6_gfx950_short_m_dense_dispatch(monkeypatch):
+    """A routed shape with no config really launches the dense kernel. Output comparisons can't
+    show this, because the two kernels agree bitwise."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_short_m
+
+    calls, launch_dense = [], gfx950_short_m._launch_dense
+    monkeypatch.setattr(gfx950_short_m, "_launch_dense", lambda *args: calls.append(args[8]) or args[4])
+
+    def tensors(M, N, K):
+        a, b = torch.zeros((M, K), dtype=torch.uint8), torch.zeros((N, K), dtype=torch.uint8)
+        sa, sb = torch.zeros((M, K // 32), dtype=torch.uint8), torch.zeros((N, K // 32), dtype=torch.uint8)
+        return a, sa, b, sb, torch.empty((M, N), dtype=torch.bfloat16)
+
+    out = tensors(85, 15360, 3584)
+    assert gfx950_short_m.mm_mxfp6_short_m(*out) is out[4]
+    assert calls == [(64, 3, 1)]
+    # An explicit dense=True on a routed shape uses its routed config rather than running packed.
+    gfx950_short_m.mm_mxfp6_short_m(*tensors(128, 15360, 3584), dense=True)
+    assert calls[-1] == (64, 2, 1)
+
+    class _Packed(Exception):
+        pass
+
+    monkeypatch.setattr(gfx950_short_m, "_plan", lambda *args, **kwargs: (_ for _ in ()).throw(_Packed))
+    with pytest.raises(_Packed):
+        gfx950_short_m.mm_mxfp6_short_m(*tensors(85, 128, 1024))
+    with pytest.raises(_Packed):
+        gfx950_short_m.mm_mxfp6_short_m(*tensors(96, 15360, 3584))
+    assert len(calls) == 2
+    with pytest.raises(ValueError, match="dense=True needs a config"):
+        gfx950_short_m.mm_mxfp6_short_m(*tensors(85, 128, 1024), dense=True)
+    with pytest.raises(ValueError, match="dense config"):
+        launch_dense(*tensors(85, 192, 3584), "e2m3", "e3m2", False, (64, 1, 4, 1), 8)
