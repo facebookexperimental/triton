@@ -2328,6 +2328,17 @@ def _launch(a, a_scale, b, b_scale, out, *, sf_layout):
                                                                             SHAPE_M=m)
 
 
+# Natural-scale shapes whose tuned kernels only read cuBLAS-blocked scales.
+_BLOCKED_ROUTE_NATURAL_SHAPES = frozenset((2048, n, k) for n, k in (
+    (23040, 1792),
+    (22464, 1024),
+    (15360, 3584),
+    (14976, 1024),
+    (3584, 25600),
+    (3072, 18048),
+))
+
+
 def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp on gfx950 does not provide space={space!r}")
@@ -2341,6 +2352,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             "gfx950 MXFP8 GEMM requires data and output byte spans addressable with signed 32-bit offsets")
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    if sf_layout == "natural" and (m, n, k) in _BLOCKED_ROUTE_NATURAL_SHAPES:
+        a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
+        sf_layout = "cublas_blocked"
     if (m <= 128 and sf_layout == "natural" and k >= 24576 and not (m in {85, 128} and (n, k) == (3584, 25600))):
         a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
         sf_layout = "cublas_blocked"
