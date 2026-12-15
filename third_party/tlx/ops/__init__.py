@@ -361,6 +361,30 @@ def mm_bias_grad(dout, input_act, *, out=None, space=None):
     return fn(dout, input_act, out=out, space=spec.default_space if space is None else space)
 
 
+# B shapes whose shape-selected FlyDSL configs keep 128 logical rows per
+# 128-row physical chunk of mfma_preshuffled scales.
+_PRESHUFFLED_IDENTITY_B_SHAPES = frozenset({
+    (1024, 1024, 24576),
+    (1024, 8192, 3072),
+    (2048, 1024, 24576),
+    (2048, 32768, 6144),
+})
+
+
+def _mfma_preshuffled_b_chunk(M, N, K):
+    """(logical, physical) rows per row chunk of B's mfma_preshuffled scales.
+
+    The shape-selected FlyDSL configs pack B scale rows in chunks of 32 logical
+    rows per 64 physical rows (short M), 96 per 128 (192-wide tiles) or 128 per
+    128; each chunk starts a new run of physical rows. A uses 128 per 128.
+    """
+    if M <= 128 and N % 32 == 0 and K % 128 == 0:
+        return 32, 64
+    if (M, N, K) in _PRESHUFFLED_IDENTITY_B_SHAPES:
+        return 128, 128
+    return 96, 128
+
+
 def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
     if sf_layout == "natural":
         expected_a, expected_b = (M, K // 32), (N, K // 32)
@@ -371,13 +395,8 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
         return
     if sf_layout == "mfma_preshuffled":
         expected_a = ((M + 127) // 128) * 128 * (K // 32)
-        expected_b = (2 * N * (K // 32) if M <= 128 and N % 32 == 0 and K % 128 == 0 else
-                      ((N + 127) // 128) * 128 * (K // 32) if (M, N, K) in {
-                          (1024, 1024, 24576),
-                          (1024, 8192, 3072),
-                          (2048, 1024, 24576),
-                          (2048, 32768, 6144),
-                      } else ((N + 95) // 96) * 128 * (K // 32))
+        logical, physical = _mfma_preshuffled_b_chunk(M, N, K)
+        expected_b = (N + logical - 1) // logical * physical * (K // 32)
         if a_scale.numel() != expected_a or b_scale.numel() != expected_b:
             raise InvalidInput("tlx.ops.mm_mxfp mfma_preshuffled scales must contain exactly "
                                f"{expected_a} a-scale and {expected_b} b-scale bytes; "
@@ -548,9 +567,18 @@ def _check_mm_mxfp6_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={expected_a}, b_scale={expected_b}; got "
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
+    if sf_layout == "mfma_preshuffled":
+        expected_a = -(-M // 128) * 128 * (K // 32)
+        logical, physical = _mfma_preshuffled_b_chunk(M, N, K)
+        expected_b = -(-N // logical) * physical * (K // 32)
+        if a_scale.numel() != expected_a or b_scale.numel() != expected_b:
+            raise InvalidInput("tlx.ops.mm_mxfp6 mfma_preshuffled scales must contain exactly "
+                               f"{expected_a} a-scale and {expected_b} b-scale bytes; "
+                               f"got {a_scale.numel()} and {b_scale.numel()}")
+        return
     if sf_layout != "cublas_blocked":
-        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'; "
-                           f"got {sf_layout!r}")
+        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural', 'mn_major', 'cublas_blocked' or "
+                           f"'mfma_preshuffled'; got {sf_layout!r}")
     # K is 128-aligned; ragged M and N pad their last 128x4 atom row block.
     a_bytes, b_bytes = -(-M // 128) * 128 * K // 32, -(-N // 128) * 128 * K // 32
     if a_scale.numel() != a_bytes or b_scale.numel() != b_bytes:
@@ -575,7 +603,8 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     transposes, ``[K // 32, M]`` and ``[K // 32, N]``; ``"cublas_blocked"``
     takes the swizzled byte layout returned by torchao's
     ``MXTensor.to_mx(..., is_swizzled_scales=True)``, its final row atom
-    padded to 128 rows.
+    padded to 128 rows. ``"mfma_preshuffled"`` (gfx950 only) takes the
+    packed XDL32 layout ``mm_mxfp`` accepts for the same M, N and K.
     Quantize with torchao (``elem_dtype="fp6_e2m3"`` / ``"fp6_e3m2"``), shift
     its unpacked codes down (``qdata >> 2``), and dense-pack. A supplied
     ``out`` is returned by identity. Forward-only.
@@ -608,7 +637,9 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     if a.dtype != torch.uint8 or b.dtype != torch.uint8:
         raise InvalidInput("tlx.ops.mm_mxfp6 expects dense-packed uint8 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
-    if a_scale.dtype != torch.float8_e8m0fnu or b_scale.dtype != torch.float8_e8m0fnu:
+    valid_scale_dtypes = ((torch.uint8, torch.float8_e8m0fnu) if sf_layout == "mfma_preshuffled" else
+                          (torch.float8_e8m0fnu, ))
+    if a_scale.dtype not in valid_scale_dtypes or b_scale.dtype not in valid_scale_dtypes:
         raise InvalidInput("tlx.ops.mm_mxfp6 expects E8M0 a_scale and b_scale; "
                            f"got a_scale.dtype={a_scale.dtype}, b_scale.dtype={b_scale.dtype}")
     if not all(tensor.is_contiguous() for tensor in tensors):

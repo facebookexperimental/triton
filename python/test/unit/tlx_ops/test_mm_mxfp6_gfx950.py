@@ -444,7 +444,7 @@ def test_mm_mxfp6_mn_major_scale_shapes():
     _check_mm_mxfp6_scales(natural_a.T.contiguous(), natural_b.T.contiguous(), M=M, N=N, K=K, sf_layout="mn_major")
     with pytest.raises(ValueError, match="mn_major scales must have exact shapes"):
         _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="mn_major")
-    with pytest.raises(ValueError, match="sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'"):
+    with pytest.raises(ValueError, match="sf_layout must be 'natural', 'mn_major', 'cublas_blocked' or"):
         _check_mm_mxfp6_scales(natural_a, natural_b, M=M, N=N, K=K, sf_layout="bogus")
 
 
@@ -559,6 +559,77 @@ def test_mm_mxfp6_gfx950_stream_k_blocked_matches_natural(M, N, K, grid):
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
     _launch_stream_k(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", grid, blocked=True)
     assert torch.equal(out, natural)
+
+
+def _preshuffle(scale, repeat):
+    rows, groups = scale.shape
+    logical_rows, physical_rows = repeat * 32, (repeat + 1) // 2 * 64
+    padded_rows = -(-rows // logical_rows) * physical_rows
+    padded = torch.full((padded_rows, groups), 127, dtype=torch.uint8, device=scale.device)
+    row = torch.arange(rows, device=scale.device)
+    padded[row // logical_rows * physical_rows + row % logical_rows] = scale.view(torch.uint8)
+    return padded.view(padded_rows // 64, 2, 32, groups // 4, 2, 2).permute(0, 3, 5, 2, 4, 1).contiguous()
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,b_repeat", [
+    # 96-row B chunks, through the 256x256, 256x128 and native kernels.
+    (4096, 4096, 384, 3),
+    (2048, 512, 6144, 3),
+    (192, 320, 1024, 3),
+    # 128-row B chunks.
+    (1024, 1024, 24576, 4),
+    # Short M: 32-row B chunks.
+    (85, 384, 1792, 1),
+    # Short M with N % 32 != 0 falls through to the 96-row chunk instead.
+    (85, 336, 512, 3),
+])
+def test_mm_mxfp6_gfx950_preshuffled_matches_natural(M, N, K, b_repeat):
+    from triton.tlx.ops import mm_mxfp6
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space="heuristic")
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, _preshuffle(sa, 4), b, _preshuffle(sb, b_repeat), out=out, sf_layout="mfma_preshuffled",
+                      space="heuristic")
+    assert result is out
+    assert torch.equal(result, natural)
+
+
+def test_mm_mxfp6_preshuffled_scale_sizes():
+    from triton.tlx.ops import _check_mm_mxfp6_scales
+
+    M, N, K = 256, 384, 256
+    _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(512 * K // 32), M=M, N=N, K=K,
+                           sf_layout="mfma_preshuffled")
+    with pytest.raises(ValueError, match="mfma_preshuffled scales must contain exactly"):
+        _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                               sf_layout="mfma_preshuffled")
+
+
+def test_mm_mxfp6_preshuffled_b_chunk_boundaries():
+    from triton.tlx.ops import _mfma_preshuffled_b_chunk
+
+    assert _mfma_preshuffled_b_chunk(85, 384, 1792) == (32, 64)
+    # Each short-M condition on its own drops the shape to the 96-row chunk.
+    assert _mfma_preshuffled_b_chunk(85, 336, 512) == (96, 128)
+    assert _mfma_preshuffled_b_chunk(85, 384, 192) == (96, 128)
+    assert _mfma_preshuffled_b_chunk(129, 384, 512) == (96, 128)
+    assert _mfma_preshuffled_b_chunk(1024, 1024, 24576) == (128, 128)
+
+
+@pytest.mark.parametrize("K", [64, 192])
+def test_mm_mxfp6_gfx950_preshuffled_needs_whole_k_tiles(K):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
+
+    # Straight to the backend, which the public op's K check doesn't cover:
+    # the gather assumes four K groups per block, so heuristic space at
+    # K=64 or 192 has to raise here rather than read wrong scales. CPU
+    # tensors are enough, because the guard runs before any device work.
+    a = torch.zeros((128, K), dtype=torch.uint8)
+    scale = torch.zeros((128 * K // 32, ), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="mfma_preshuffled scales require K to be a multiple of 128"):
+        mm_mxfp6(a, scale, a, scale, sf_layout="mfma_preshuffled", space="heuristic")
 
 
 def test_mm_mxfp6_blocked_scale_sizes():
