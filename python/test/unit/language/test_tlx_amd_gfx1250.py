@@ -1675,29 +1675,47 @@ def test_mxgemm_cluster_grid_tile_coverage(layout, num_m, num_n, programs, remap
 
 
 def test_mxgemm_bench_defaults_and_overrides():
+    import inspect
     from triton.tlx.ops.kernels.mm_mxfp import bench_gfx1250 as bench
 
+    single_parser = bench._single_parser()
+    predicate = _gfx1250_mxfp._use_a8w8_specialized_kernel
+
+    def specialized(cmd):
+        run = single_parser.parse_args(cmd[3:])
+        options = {name: value for name, value in vars(run).items() if name in inspect.signature(predicate).parameters}
+        options.update(num_programs=min(run.num_programs, run.M // run.BM * (run.N // run.BN)), block_m=run.BM,
+                       block_n=run.BN, block_k=run.BK, dtype_a=_gfx1250_mxfp.DTYPE_TO_TRITON[run.dtype_a],
+                       dtype_b=_gfx1250_mxfp.DTYPE_TO_TRITON[run.dtype_b], scale_preshuffle=run.scale_preshuffled,
+                       tiles_per_warp=tuple(run.tiles_per_warp))
+        return predicate(**options)
+
     # Defaults: 4x4 clusters with an eight-block barrier interval and chunked
-    # XCD remapping of whole clusters for both variants, each with FP32 and
-    # then FP16 output. MX8xMX8 up to K=16384 (FP32 from K=8192) uses the
-    # four-stage static loop with the merged handoff barrier, static cluster
-    # steps, two C slots, and the overlap peel. FP32 at K=4096 keeps three
-    # stages with the overlap peel, and K=32768 uses a four-stage ring with two
-    # C slots. MX8xMX4 splits cluster barriers, starts C stores early, and
-    # queues WMMAs (SCHED_MODE[2]).
+    # XCD remapping of whole clusters for both variants, each with FP32, FP16,
+    # and then BF16 output. MX8xMX8 stores A and B as row pairs. Up to K=16384
+    # (FP32 from K=8192) it uses the four-stage static loop with the merged
+    # handoff barrier, static cluster steps, two C slots, the overlap peel,
+    # wave256 scales, WMMA queuing, and a 32-block barrier interval (16 below
+    # 64 K blocks); with FP16 and BF16 output that is the specialized A8W8
+    # kernel. FP32 at K=4096 keeps three stages with the overlap peel, and
+    # K=32768 uses a four-stage ring with two C slots. MX8xMX4 keeps plain
+    # operands, splits cluster barriers, starts C stores early, and queues
+    # WMMAs (SCHED_MODE[2]).
     _, shapes, variants = bench.parse_benchmark_args(["--dry-run"])
     assert [(variant, args.out_dtype) for variant, _, args in variants] == [("mx8xmx8", "fp32"), ("mx8xmx8", "fp16"),
-                                                                            ("mx8xmx4", "fp32"), ("mx8xmx4", "fp16")]
+                                                                            ("mx8xmx8", "bf16"), ("mx8xmx4", "fp32"),
+                                                                            ("mx8xmx4", "fp16"), ("mx8xmx4", "bf16")]
     for variant, dtype_b, args in variants:
         for shape in shapes:
             cmd = bench._command(bench._case_args(args, shape), shape, dtype_b)
+            a8w8 = variant == "mx8xmx8"
+            merged = a8w8 and shape[2] <= 16384 and (args.out_dtype != "fp32" or shape[2] >= 8192)
+            four_stage = a8w8 and (shape[2] >= 16384 or merged)
+            interval = (32 if shape[2] // 128 >= 64 else 16) if merged else 8
             assert cmd[cmd.index("--cluster_layout") + 1] == "4x4"
             assert cmd[cmd.index("--cluster_size") + 1] == "16"
-            assert cmd[cmd.index("--cluster_barrier_interval") + 1] == "8"
+            assert cmd[cmd.index("--cluster_barrier_interval") + 1] == str(interval)
             assert cmd[cmd.index("--xcd_remap") + 1] == "chunked"
-            a8w8 = variant == "mx8xmx8"
-            merged = a8w8 and shape[2] <= 16384 and (args.out_dtype == "fp16" or shape[2] >= 8192)
-            four_stage = a8w8 and (shape[2] >= 16384 or merged)
             assert cmd[cmd.index("-BK") + 1] == ("128" if a8w8 else "256")
             assert cmd[cmd.index("--num_buffers") + 1] == ("4" if four_stage else "3")
             slots = "2" if merged else (None if not a8w8 or four_stage else "3")
@@ -1705,11 +1723,25 @@ def test_mxgemm_bench_defaults_and_overrides():
             assert ("--static_slot_unroll" in cmd) == (merged or (a8w8 and shape[2] == 8192))
             assert ("--merged_handoff_barrier" in cmd) == ("--static_cluster_steps" in cmd) == merged
             assert ("--overlap_peel" in cmd) == (merged or (a8w8 and not four_stage))
-            assert "--scale_layout" not in cmd
+            scale_layout = cmd[cmd.index("--scale_layout") + 1] if "--scale_layout" in cmd else None
+            assert scale_layout == ("wave256" if merged else None)
+            assert ("--a_row_pairs" in cmd) == ("--b_row_pairs" in cmd) == a8w8
             assert ("--no-cross_tile_prefetch" in cmd) == (not a8w8)
-            assert ("--split_cluster_barrier" in cmd) == ("--early_c_stores" in cmd) == ("--enable_wmma_queuing"
-                                                                                         in cmd) == (not a8w8)
+            assert ("--split_cluster_barrier" in cmd) == ("--early_c_stores" in cmd) == (not a8w8)
+            assert ("--enable_wmma_queuing" in cmd) == (not a8w8 or merged)
             assert (cmd[cmd.index("--out_dtype") + 1] if "--out_dtype" in cmd else "fp32") == args.out_dtype
+            assert specialized(cmd) == (merged and args.out_dtype != "fp32")
+
+    # Plain MX8xMX8 operands restore the eight-block interval, block128 scales,
+    # no WMMA queuing, and the generic persistent kernel.
+    _, shapes, variants = bench.parse_benchmark_args(["--no-a-row-pairs", "--no-b-row-pairs", "--dry-run"])
+    for variant, dtype_b, args in variants:
+        for shape in shapes:
+            cmd = bench._command(bench._case_args(args, shape), shape, dtype_b)
+            assert cmd[cmd.index("--cluster_barrier_interval") + 1] == "8"
+            assert "--scale_layout" not in cmd and "--a_row_pairs" not in cmd and "--b_row_pairs" not in cmd
+            assert ("--enable_wmma_queuing" in cmd) == (variant == "mx8xmx4")
+            assert not specialized(cmd)
 
     _, shapes, variants = bench.parse_benchmark_args(
         ["--cluster-size", "4", "--cluster-layout", "2x2", "--xcd-remap", "none", "--out-dtype", "fp16", "--dry-run"])

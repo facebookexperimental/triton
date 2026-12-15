@@ -3787,6 +3787,8 @@ def mxgemm_tdm_pipelined(
     ``True``, keeps the generic kernel when ``False``, and automatically
     selects the specialized kernel when ``None`` and every fixed choice
     matches. Unsupported forced-specialized configurations raise an error.
+    Timed runs print ``kernel: a8w8_specialized``, ``generic_persistent``, or
+    ``generic_pipelined`` before the execution time.
     """
     TILES_PER_WARP = _validate_tiles_per_warp(TILES_PER_WARP)
     if M is None:
@@ -3964,6 +3966,9 @@ def mxgemm_tdm_pipelined(
             batch = lambda: triton.testing.do_bench(run_kernel, warmup=30, rep=BENCHMARK_NUM_ITERS)  # noqa: E731
         ms, batches = _mxfp_timed_batches(batch, BENCHMARK_WARMUP_SECONDS, BENCHMARK_DURATION_SECONDS)
         detail = f" (median of {batches} batches after {BENCHMARK_WARMUP_SECONDS:g} s warmup)" if batches > 1 else ""
+        kernel = ("a8w8_specialized"
+                  if use_a8w8_specialized else "generic_persistent" if PERSISTENT else "generic_pipelined")
+        print(f"kernel: {kernel}")
         print(f"execution time: {ms} ms, {_mxfp_gemm_tflops(ms, M, N, K):.2f} TFLOPS{detail}")
     else:
         run_kernel()
