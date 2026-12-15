@@ -1169,7 +1169,20 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
                                      {axisDim, b.i32_val(0)}},
                                     registerIndices);
   LinearLayout indexCvt = cvt.sublayout({axisDim}, {kOffset, kBlock});
+  // When indices map to offsets as the identity, use them as they are rather
+  // than bit by bit: an index computed as `base + constant` then stays an add
+  // that LLVM folds into the access's immediate offset. Indices outside the
+  // axis are undefined either way.
+  int axisSize = indexCvt.getInDimSize(axisDim);
+  bool identityIndex =
+      !crossCTA && indexCvt.sublayoutIsZero({axisDim}, {kBlock}) &&
+      indexCvt.sublayout({axisDim}, {kOffset}) ==
+          LinearLayout::identity1D(axisSize, axisDim, kOffset);
   for (auto [base, idxVal] : llvm::zip(bases, idxValues)) {
+    if (identityIndex) {
+      offsetAndBlock.push_back({b.xor_(base[0].second, toI32(idxVal)), Value()});
+      continue;
+    }
     auto index =
         applyLinearLayout(loc, rewriter, indexCvt, {{axisDim, toI32(idxVal)}});
     Value offset = b.xor_(base[0].second, index[0].second);
