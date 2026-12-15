@@ -179,8 +179,7 @@ static void privatizeHelperForCall(::mlir::triton::CallOp call,
 }
 
 // Frontend helper signatures omit encodings that TLX tensor values carry.
-static LogicalResult synchronizeConcreteHelperABI(ModuleOp mod,
-                                                   bool &changed) {
+static LogicalResult synchronizeConcreteHelperABI(ModuleOp mod, bool &changed) {
   // A frontend-monomorphized helper can be shared by call sites carrying
   // different concrete layouts. Privatize every concrete call while the
   // original ABI is still encoding-free; otherwise the first call would
@@ -1711,6 +1710,7 @@ public:
       bool hasExclusiveWS = false;
       bool hasNoEndingClusterSync = false;
       bool hasLessRegMMA = false;
+      bool hasNoWsHeaderTidReuse = false;
       std::optional<int32_t> mbarrierTryWaitSuspendNs;
       mod.walk([&](ttg::WarpSpecializeOp op) {
         ++numWarpSpecializeOps;
@@ -1720,6 +1720,8 @@ public:
           hasNoEndingClusterSync = true;
         if (op->hasAttr("tlx.less_reg_mma"))
           hasLessRegMMA = true;
+        if (op->hasAttr("tlx.no_ws_header_tid_reuse"))
+          hasNoWsHeaderTidReuse = true;
         if (auto attr = op->getAttrOfType<IntegerAttr>(
                 "tlx.mbarrier_try_wait_suspend_ns")) {
           int32_t value = attr.getInt();
@@ -1735,6 +1737,11 @@ public:
       // NVIDIA MMA lowering reads this off the module.
       if (hasLessRegMMA)
         mod->setAttr("tlx.less_reg_mma", b.getUnitAttr());
+      // `no_ws_header_tid_reuse`: hacky knob for when PTXAS spills a %tid.x
+      // that is computed in the warp-specialize header and kept live into the
+      // tasks. The NVIDIA warp-specialize lowering reads this off the module.
+      if (hasNoWsHeaderTidReuse)
+        mod->setAttr("tlx.no_ws_header_tid_reuse", b.getUnitAttr());
       if (hasExclusiveWS) {
         if (numWarpSpecializeOps != 1) {
           mod.emitError()
