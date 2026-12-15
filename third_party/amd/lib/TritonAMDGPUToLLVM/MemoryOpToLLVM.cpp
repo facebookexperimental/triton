@@ -421,12 +421,35 @@ LogicalResult lowerDsReadTr(
   // will be folded into a constant
   auto affineOffsetI8 = b.mul(affineOffset, b.i32_val(bitWidth / 8));
   bool hasPadding = !paddingShifts.empty();
+  // `maskSpanAffineOffset != 0` indicates the affine offset comes from
+  // MemDescSubsliceOp. Padding it on its own and adding the result helps LLVM
+  // reuse base pointers, but that equals padding the XOR only when nothing
+  // else in the emitted address reaches its bits; the subslice verifier keeps
+  // the logical coordinates disjoint, not the offsets they map to, so a
+  // swizzled layout can send in-slice coordinates onto the slice start's bits.
+  //
+  // The mask therefore describes the addresses this lowering emits, which are
+  // not `reps`' destination register/lane/warp bases: `addrLayout` supplies
+  // the dynamic base, with the issuing lane remapped through the transpose,
+  // and the outer loop XORs in the register bases at and above
+  // log2(nAdditive). The inner additive strides need no term, because
+  // actionAdditiveStrides already forced every one it evaluates (multiples of
+  // elemsPerInstr) away from the affine mask.
+  uint64_t maskSpanEmittedOffsets = 0;
+  int32_t offsetDimIdx = addrLayout.getOutDimIndex(kOffset);
+  for (const auto &[inDim, bases] : addrLayout.getBases())
+    for (const auto &basis : bases)
+      maskSpanEmittedOffsets |=
+          static_cast<uint32_t>(basis[offsetDimIdx]);
+  const auto &regBases = reps.getBases().lookup(kReg);
+  for (size_t i = llvm::Log2_32(nAdditive); i < regBases.size(); ++i)
+    maskSpanEmittedOffsets |=
+        static_cast<uint32_t>(regBases[i][reps.getOutDimIndex(kOffset)]);
+  bool padAffineSeparately =
+      hasPadding && maskSpanAffineOffset != 0 &&
+      (maskSpanAffineOffset & maskSpanEmittedOffsets) == 0;
   Value paddedAffineOffsetI8 = b.i32_val(0);
-  if (hasPadding && maskSpanAffineOffset != 0) {
-    // `maskSpanAffineOffset != 0` indicates the affine offsets come from
-    // MemDescSubsliceOp, whose verifier guarantees that the affine offsets
-    // are bitwise disjoint from other offset contributors. Padding can thus
-    // be applied separately. This helps LLVM reuse base pointers.
+  if (padAffineSeparately) {
     paddedAffineOffsetI8 =
         applyPadding(loc, rewriter, affineOffsetI8, paddingShifts);
   } else {
@@ -441,7 +464,7 @@ LogicalResult lowerDsReadTr(
 
     if (hasPadding) {
       offset = applyPadding(loc, rewriter, offset, paddingShifts);
-      if (maskSpanAffineOffset != 0)
+      if (padAffineSeparately)
         offset = b.add(offset, paddedAffineOffsetI8);
     }
 

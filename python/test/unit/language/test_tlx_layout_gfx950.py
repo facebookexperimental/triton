@@ -543,6 +543,76 @@ def test_user_pinned_swizzled_padded_survives_amd():
     _assert_no_layout_residue(ttgir)
 
 
+# 64x64 fp16 tile: row r's 8-element granules are XOR-ed with r % 8.
+_SWIZZLED_64X64_BASES = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [1, 8], [2, 16], [4, 32], [8, 0], [16, 0],
+                         [32, 0]]
+
+
+@triton.jit
+def _local_slice_load_kernel(x_ptr, out_ptr, PAD: tl.constexpr, M: tl.constexpr, K: tl.constexpr, R0: tl.constexpr,
+                             C0: tl.constexpr, H: tl.constexpr, W: tl.constexpr):
+    rows = tl.arange(0, M)
+    cols = tl.arange(0, K)
+    buf = tlx.local_alloc((M, K), tl.float16, tl.constexpr(1), layout=PAD)
+    view = tlx.local_view(buf, 0)
+    tlx.local_store(view, tl.load(x_ptr + rows[:, None] * K + cols[None, :]))
+    y = tlx.local_load(tlx.local_slice(view, [R0, C0], [H, W]))
+    tl.store(out_ptr + tl.arange(0, H)[:, None] * W + tl.arange(0, W)[None, :], y)
+
+
+@triton.jit
+def _local_slice_store_kernel(x_ptr, out_ptr, PAD: tl.constexpr, M: tl.constexpr, K: tl.constexpr, R0: tl.constexpr,
+                              C0: tl.constexpr, H: tl.constexpr, W: tl.constexpr):
+    rows = tl.arange(0, M)
+    cols = tl.arange(0, K)
+    buf = tlx.local_alloc((M, K), tl.float16, tl.constexpr(1), layout=PAD)
+    view = tlx.local_view(buf, 0)
+    tlx.local_store(view, tl.zeros((M, K), tl.float16))
+    # The plain tile store above is the only thing separating the two writers of
+    # the slice's locations, so order them explicitly.
+    tl.debug_barrier()
+    value = tl.load(x_ptr + tl.arange(0, H)[:, None] * W + tl.arange(0, W)[None, :])
+    tlx.local_store(tlx.local_slice(view, [R0, C0], [H, W]), value)
+    tl.store(out_ptr + rows[:, None] * K + cols[None, :], tlx.local_load(view))
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+# Both intervals sit well inside the 4096-element tile, so in-bounds offsets
+# really do pick up padding (up to 248 elements for the first, 112 for the
+# second). An interval at or above the tile size shifts every in-bounds byte
+# offset to zero and would only test addition against XOR.
+@pytest.mark.parametrize("interval_pads", [[[128, 8]], [[512, 16]]])
+@pytest.mark.parametrize("r0, c0, h, w", [(0, 16, 64, 16), (0, 32, 64, 32), (16, 16, 16, 16), (32, 0, 32, 64)])
+def test_local_slice_swizzled_padded_dim_amd(interval_pads, r0, c0, h, w):
+    """Slicing a padded layout whose linear component swizzles columns by row:
+    the slice start's offset bits are also reached by in-slice rows, so its
+    offset must be XOR-ed in before padding, not padded and added."""
+    M = K = 64
+    pad = tlx.padded_shared_layout_encoding.with_bases(interval_pads, _SWIZZLED_64X64_BASES, [M, K])
+    x = torch.arange(M * K, device=DEVICE, dtype=torch.float32).reshape(M, K).to(torch.float16)
+    out = torch.empty((h, w), device=DEVICE, dtype=torch.float16)
+    _local_slice_load_kernel[(1, )](x, out, pad, M, K, r0, c0, h, w, num_warps=4)
+    torch.testing.assert_close(out, x[r0:r0 + h, c0:c0 + w], atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+@pytest.mark.parametrize("interval_pads", [[[128, 8]], [[512, 16]]])
+@pytest.mark.parametrize("r0, c0, h, w", [(0, 16, 64, 16), (0, 32, 64, 32), (16, 16, 16, 16), (32, 0, 32, 64)])
+def test_local_slice_store_swizzled_padded_dim_amd(interval_pads, r0, c0, h, w):
+    """The store direction of the same bug: writing the swizzled slice put the
+    values at the padded-and-added addresses, which the whole-tile readback
+    catches both as missing values in the slice and as stray ones outside it."""
+    M = K = 64
+    pad = tlx.padded_shared_layout_encoding.with_bases(interval_pads, _SWIZZLED_64X64_BASES, [M, K])
+    x = torch.arange(M * K, device=DEVICE, dtype=torch.float32).reshape(M, K).to(torch.float16) + 1
+    out = torch.empty((M, K), device=DEVICE, dtype=torch.float16)
+    value = x[r0:r0 + h, c0:c0 + w].contiguous()
+    _local_slice_store_kernel[(1, )](value, out, pad, M, K, r0, c0, h, w, num_warps=4)
+    expected = torch.zeros((M, K), device=DEVICE, dtype=torch.float16)
+    expected[r0:r0 + h, c0:c0 + w] = value
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_buffer_load_to_local_infers_offset_layout_amd():
     """With only the swizzled shared layout pinned on the alloc (no explicit
