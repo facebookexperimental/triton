@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
-from triton._internal_testing import is_hip_cdna4
+from triton._internal_testing import is_hip_cdna4, swizzle_scale_to_5d
 
 
 def test_mm_mxfp6_gfx950_catalog_entry():
@@ -28,14 +28,14 @@ def test_mm_mxfp6_gfx950_catalog_resolves_implementation():
     assert spec.arch == "gfx950"
 
 
-def test_mm_mxfp6_gfx950_rejects_blocked_scales_and_bad_space():
+def test_mm_mxfp6_gfx950_rejects_unknown_scales_and_bad_space():
     from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
 
     a = torch.zeros((128, 128), dtype=torch.uint8)
     b = torch.zeros((128, 128), dtype=torch.uint8)
     scale = torch.zeros((128, 4), dtype=torch.float8_e8m0fnu)
     with pytest.raises(ValueError, match="only supports sf_layout='natural'"):
-        mm_mxfp6(a, scale, b, scale, sf_layout="cublas_blocked")
+        mm_mxfp6(a, scale, b, scale, sf_layout="bogus")
     with pytest.raises(ValueError, match="unsupported space"):
         mm_mxfp6(a, scale, b, scale, space="bogus")
 
@@ -465,6 +465,72 @@ def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k, space):
                       split_k=split_k)
     assert result is out
     assert torch.equal(result, natural)
+
+
+def _to_blocked(scale):
+    rows, groups = scale.shape
+    padded = torch.nn.functional.pad(scale.view(torch.uint8), (0, 0, 0, -rows % 128), value=127)
+    return swizzle_scale_to_5d(padded[None], padded.shape[0] // 128, groups // 4).view(torch.float8_e8m0fnu)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,split_k", [
+    # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
+    (4096, 4096, 384, 1),
+    (4096, 2048, 1280, 2),
+    (4096, 2048, 1664, 4),
+    # Unfused split-K.
+    (4096, 2048, 2048, 8),
+    # Stream-K.
+    (2048, 4096, 8192, 1),
+    # 256x128 kernel: the main loop alone, an odd tail tile plus an extra one,
+    # an extra tile under fused split-K, and unfused split-K.
+    (2048, 512, 6144, 1),
+    (256, 128, 896, 2),
+    (512, 384, 3200, 4),
+    (1024, 640, 4224, 8),
+    # Native kernel, including ragged rows whose last scale atom is padded.
+    (128, 256, 640, 4),
+    (85, 384, 1792, 1),
+    (2048, 1088, 256, 1),
+])
+@pytest.mark.parametrize("space", ["heuristic", "full"])
+def test_mm_mxfp6_gfx950_blocked_matches_natural(M, N, K, split_k, space):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _interwave_block_n, mm_mxfp6
+
+    if space == "full" and _interwave_block_n(M, N, K, split_k) is not None:
+        pytest.skip("space only selects the native kernel's config")
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = mm_mxfp6(a, sa, b, sb, space=space, split_k=split_k)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), out=out, sf_layout="cublas_blocked", space=space,
+                      split_k=split_k)
+    assert result is out
+    assert torch.equal(result, natural)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,grid", [(512, 768, 2048, 5), (512, 512, 1024, 8)])
+def test_mm_mxfp6_gfx950_stream_k_blocked_matches_natural(M, N, K, grid):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _launch_stream_k
+
+    a, sa, b, sb = _random_operands(M, N, K)
+    natural = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, sa, b, sb, natural, "e2m3", "e3m2", grid)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    _launch_stream_k(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", grid, blocked=True)
+    assert torch.equal(out, natural)
+
+
+def test_mm_mxfp6_blocked_scale_sizes():
+    from triton.tlx.ops import _check_mm_mxfp6_scales
+
+    M, N, K = 85, 384, 256
+    _check_mm_mxfp6_scales(torch.empty(128 * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                           sf_layout="cublas_blocked")
+    with pytest.raises(ValueError, match="cublas_blocked scales must contain exactly"):
+        _check_mm_mxfp6_scales(torch.empty(M * K // 32), torch.empty(N * K // 32), M=M, N=N, K=K,
+                               sf_layout="cublas_blocked")
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
