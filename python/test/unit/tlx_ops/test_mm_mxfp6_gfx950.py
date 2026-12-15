@@ -869,3 +869,129 @@ def test_mm_mxfp6_gfx950_stream_k_mn_major_spills(fresh_triton_cache):
     # The segment loop runs at the 256-VGPR limit. Spilled segment invariants are
     # reloaded behind the segment's in-flight tile copies and stall on all of them.
     assert int(re.search(r"\.vgpr_spill_count:\s*(\d+)", amdgcn).group(1)) <= 2
+
+
+def _reference(a_codes, sa, b_codes, sb):
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.view(torch.uint8).double() - 127).repeat_interleave(
+        32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.view(torch.uint8).double() - 127).repeat_interleave(
+        32, dim=1)
+    reference = reference_a @ reference_b.T
+    return reference, 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+
+
+def _random_codes(M, N, K, seed=0):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    return a_codes, sa.view(torch.float8_e8m0fnu), b_codes, sb.view(torch.float8_e8m0fnu)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,split_k", [
+    # Fewer tiles than XCDs (uneven XCD shares), even and odd K tiles.
+    (512, 512, 1024, 1),
+    (512, 768, 1152, 1),
+    # Fused two-way split with an odd tile count per split.
+    (512, 768, 2304, 2),
+    # Reduced splits: uneven (one extra tile for the first split), odd count, and 16-way.
+    (512, 512, 2688, 5),
+    (256, 512, 3200, 3),
+    (256, 512, 4608, 16),
+    # Two tail tiles: an odd count per split plus an extra one.
+    (256, 512, 2944, 3),
+])
+@pytest.mark.parametrize("xcd", [False, True])
+def test_mm_mxfp6_gfx950_mid_split_k(M, N, K, split_k, xcd):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import launch_iw256
+
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), out, "e2m3", "e3m2", split_k=split_k, xcd=xcd)
+    error = (out.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    # Partials are added in split order whatever the arrival order, and a
+    # second launch on the stream reuses the counters the first one reset.
+    repeat = torch.full_like(out, float("nan"))
+    launch_iw256(a, _to_blocked(sa), b, _to_blocked(sb), repeat, "e2m3", "e3m2", split_k=split_k, xcd=xcd)
+    assert torch.equal(repeat, out)
+    natural = torch.full_like(out, float("nan"))
+    launch_iw256(a, sa, b, sb, natural, "e2m3", "e3m2", split_k=split_k, xcd=xcd, blocked=False)
+    assert torch.equal(natural, out)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K", [(256, 384, 512), (512, 1024, 2048)])
+@pytest.mark.parametrize("b_repeat", [1, 2, 3, 4])
+def test_mm_mxfp6_gfx950_mid_blocked_scales(M, N, K, b_repeat):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import blocked_scales
+
+    _, sa, _, sb = _random_codes(M, N, K)
+    want_a, want_b = _to_blocked(sa).view(torch.uint8).reshape(-1), _to_blocked(sb).view(torch.uint8).reshape(-1)
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    for layout, (xa, xb) in (("natural", (sa, sb)), ("mn_major", (sa.T.contiguous(), sb.T.contiguous())),
+                             ("mfma_preshuffled", (_preshuffle(sa, 4), _preshuffle(sb, b_repeat)))):
+        got_a, got_b = blocked_scales(xa, xb, M, N, K, layout, chunk if layout == "mfma_preshuffled" else (128, 128))
+        assert torch.equal(got_a.view(torch.uint8), want_a), layout
+        assert torch.equal(got_b.view(torch.uint8), want_b), layout
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("M,N,K,b_repeat", [(1024, 512, 8192, 3), (1024, 768, 12416, 4)])
+def test_mm_mxfp6_gfx950_mid_route_layouts(M, N, K, b_repeat):
+    from triton.tlx.ops import mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import split_k_for
+
+    assert split_k_for(M, N, K, torch.cuda.get_device_properties(0).multi_processor_count) is not None
+    a_codes, sa, b_codes, sb = _random_codes(M, N, K)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    reference, tolerance = _reference(a_codes, sa, b_codes, sb)
+    blocked = mm_mxfp6(a, _to_blocked(sa), b, _to_blocked(sb), sf_layout="cublas_blocked")
+    error = (blocked.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    assert torch.equal(mm_mxfp6(a, sa, b, sb), blocked)
+    assert torch.equal(mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), sf_layout="mn_major"), blocked)
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950_mid
+
+    chunk = (b_repeat * 32, (b_repeat + 1) // 2 * 64)
+    out = torch.full_like(blocked, float("nan"))
+    assert gfx950_mid.mm_mxfp6_mid(a, _preshuffle(sa, 4), b, _preshuffle(sb, b_repeat), out, "mfma_preshuffled",
+                                   "e2m3", "e3m2", b_chunk=chunk)
+    assert torch.equal(out, blocked)
+
+
+def test_mm_mxfp6_gfx950_mid_split_k_for():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import split_k_for
+
+    expected = {
+        (2048, 3072, 18048): 2,
+        (2048, 3584, 25600): 2,
+        (1024, 6144, 22656): 2,
+        (1024, 1024, 159744): 16,
+        (1024, 6144, 159744): 8,
+        (2048, 6144, 159744): 4,
+        (2048, 6144, 22656): 1,
+        (1024, 3072, 15360): 5,
+        (2048, 1024, 24576): 8,
+        # Full unsplit grids, short K and ragged or unaligned shapes keep the base route.
+        (2048, 24576, 6144): None,
+        (2048, 8192, 3072): None,
+        (65536, 1024, 4096): None,
+        (2048, 22464, 1024): None,
+        (128, 3584, 25600): None,
+    }
+    assert {shape: split_k_for(*shape, 256) for shape in expected} == expected
+
+
+def test_mm_mxfp6_gfx950_mid_route():
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950_mid import mid_route
+
+    assert mid_route(2048, 3072, 18048, "natural", 256) == ("split", 2)
+    assert mid_route(1024, 3072, 15360, "cublas_blocked", 256) == ("split", 5)
+    assert mid_route(1024, 3072, 12416, "cublas_blocked", 256) == ("split", 4)
+    assert mid_route(2048, 22464, 1024, "natural", 256) is None
+    assert mid_route(2048, 24576, 6144, "cublas_blocked", 256) is None
