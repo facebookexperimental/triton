@@ -26,6 +26,13 @@ bool membarFilter(Operation *op1, Operation *op2, bool /*op1IsRead*/,
                   bool /*op2IsRead*/, Allocation *allocation,
                   const AllocationSlice &, const AllocationSlice &);
 
+// membarFilter, plus, when copiesCompleteOnlyAtAsyncWait holds (CDNA3/CDNA4,
+// where async copies lower to async LDS DMA tracked by asyncmark), the RAW edge
+// from an async global-to-LDS copy to any later LDS read: a barrier between
+// them cannot order the copy's write, which only an async wait completes. The
+// barrier after that wait is still inserted from its completion state.
+MembarFilterFn getMembarFilter(bool copiesCompleteOnlyAtAsyncWait);
+
 // Pair the allocated warp-local scratch reuse proof with its required leading
 // wave fence. Callers using only membarFilter retain CTA synchronization for
 // scratch reuse, since they have no corresponding wave-fence emitter.
