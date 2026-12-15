@@ -23,6 +23,8 @@ concurrency:
 jobs:
   select:
     runs-on: ubuntu-latest
+    env:
+      GPU_CI_SKIP_PLATFORMS: ${{ vars.GPU_CI_SKIP_PLATFORMS }}
     permissions:
       actions: write
       checks: read
@@ -126,7 +128,7 @@ jobs:
       sha: ${{ github.sha }}
       event_name: schedule
       run_attempt: ${{ github.run_attempt }}
-      summary: No commit in the walked window had all four required checks green as of the cut.
+      summary: No commit in the walked window passed LIT and all enabled GPU TLX checks as of the cut.
 
   report-publish-failure:
     needs: [select, publish]

@@ -18,13 +18,16 @@ WHEEL = {
 }
 
 
-@pytest.mark.parametrize(("event", "all_gpus_passed", "wheel_attempt", "expected"), [
-    ("workflow_dispatch", True, 2, WHEEL),
-    ("pull_request", True, 2, None),
-    ("push", False, 2, None),
-    ("push", True, 1, None),
+@pytest.mark.parametrize(("event", "missing_gpu", "skip_platforms", "wheel_attempt", "expected"), [
+    ("workflow_dispatch", None, "", 2, WHEEL),
+    ("pull_request", None, "", 2, None),
+    ("push", "b200", "", 2, None),
+    ("push", "b200", "b200", 2, WHEEL),
+    ("push", "mi350", "b200", 2, None),
+    ("push", None, "b200", 1, None),
 ])
-def test_nightly_only_takes_wheels_from_the_passing_ci_attempt(event, all_gpus_passed, wheel_attempt, expected):
+def test_nightly_only_takes_wheels_from_the_passing_ci_attempt(event, missing_gpu, skip_platforms, wheel_attempt,
+                                                               expected):
     run = {
         "id": 42,
         "run_attempt": 2,
@@ -41,7 +44,8 @@ def test_nightly_only_takes_wheels_from_the_passing_ci_attempt(event, all_gpus_p
         if "/runs/42/attempts/2/jobs?" in path:
             return {
                 "jobs": [{"name": f"{gpu} / {gpu}-tlx-test", "conclusion": "success"}
-                         for gpu in (("h100", "b200", "mi350") if all_gpus_passed else ("h100", "mi350"))]
+                         for gpu in ("h100", "b200", "mi350")
+                         if gpu != missing_gpu]
             }
         assert "/runs/42/artifacts?" in path
         return {"artifacts": [{"name": f"nightly-ci-wheel-{wheel_attempt}", "expired": False, "id": 7}]}
@@ -53,4 +57,4 @@ def test_nightly_only_takes_wheels_from_the_passing_ci_attempt(event, all_gpus_p
             archive.writestr("wheel.json", json.dumps({**WHEEL, "run_id": 42, "attempt": 2}))
         return stream.getvalue()
 
-    assert find_wheel(REPO, BRANCH, SHA, get, download) == expected
+    assert find_wheel(REPO, BRANCH, SHA, get, download, skip_platforms=skip_platforms) == expected
