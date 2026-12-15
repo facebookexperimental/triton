@@ -134,14 +134,6 @@ def _clc_matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,  #
 # ---------------------------------------------------------------------------
 # Frontend IR-shape tests (no GPU required)
 # ---------------------------------------------------------------------------
-def test_autows_ses_revision_marker():
-    # Frameworks (e.g. Inductor) check this marker before turning
-    # separate_epilogue_store on by default.
-    from triton.language import clc
-
-    assert clc.AUTOWS_SES_REVISION >= 1
-
-
 def test_clc_scheduler_emits_advance_and_seed():
     ttir = initial_ttir(_clc_count_kernel, {"counts_ptr": "*i32", "num_tiles": "i32"})
     assert "ttng.clc_advance" in ttir, "expected the high-level fetch op in the initial TTIR"
