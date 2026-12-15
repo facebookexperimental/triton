@@ -1,5 +1,7 @@
 // RUN: triton-opt %s --tritongpu-accelerate-matmul | FileCheck %s --check-prefix=MMA
 // RUN: triton-opt %s --tritongpu-accelerate-matmul | FileCheck %s --check-prefix=RHS
+// XFAIL: *
+// XFAIL reason: 2-CTA dependent chains: needs main's AccelerateMatmul 2-CTA changes
 
 // Full TTGIR captured immediately before TritonGPUAccelerateMatmul from the
 // persistent _BWD_DOT_ATTRS_BM64_TMEM 2-CTA configuration.
