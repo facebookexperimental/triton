@@ -79,6 +79,21 @@ PackedArithInstructionSpec getPackedArithInstructionSpec(PackedArithOp op);
 unsigned getPackedArithFp4Axis(PackedArithOp op);
 
 constexpr static char AttrTwoCTAsName[] = "ttng.two-ctas";
+constexpr static char AttrTwoCTALoadName[] = "two_cta_load";
+// Marks AutoWS's per-K-step leader-to-follower completion relay for a 2-CTA
+// MMA-only cooperative load group; Insert2CTASync drops it when it moves the
+// cross-CTA rendezvous out of the K loop.
+constexpr static char AttrTwoCTARelayName[] = "ttng.two_cta_relay";
+// Set by Transform2CTALoads on a 2-CTA MMA whose B it split across the CTA pair
+// from a register-built tile, so each CTA writes its B half from registers.
+constexpr static char AttrTwoCTARegisterBName[] = "two_cta_register_b";
+constexpr static char kPlannedPendingCount[] = "planned_pending_count";
+// Set by autoWS code partitioning on a nvws.consumer_release whose partition
+// read the buffer through the generic proxy. Token lowering keeps it on the
+// resulting arrive only when another partition refills the buffer with TMA,
+// and ProxyFenceInsertion puts a proxy fence before every marked arrive
+// (mbarrier or named barrier), wherever the barrier passes have moved it.
+constexpr static char kFenceGenericReadsAttrName[] = "ttng.fence_generic_reads";
 
 inline bool getModuleTwoCTAs(ModuleOp mod) {
   auto attr = mod->getAttrOfType<BoolAttr>(AttrTwoCTAsName);
@@ -155,8 +170,11 @@ inline const char *getOpShape(TMemAccessAtom atom) {
   llvm_unreachable("Unknown TMemAccessAtom");
 }
 
+// With `withWarp`, warp w of a warpgroup accesses lanes [32w, 32w + 32);
+// `numWarpBases` is log2 of the number of those warps (2 for a full warpgroup,
+// fewer for a task of 1 or 2 warps).
 LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
-                           bool withWarp);
+                           bool withWarp, int numWarpBases = 2);
 
 TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
 

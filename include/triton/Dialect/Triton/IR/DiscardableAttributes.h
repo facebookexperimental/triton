@@ -12,6 +12,12 @@ inline constexpr StringLiteral kDisallowAccMultiBufferAttrName =
 inline constexpr StringLiteral kWarpSpecializeAttrName = "tt.warp_specialize";
 inline constexpr StringLiteral kScheduledMaxStageAttrName =
     "tt.scheduled_max_stage";
+inline constexpr StringLiteral kDataPartitionFactorAttrName =
+    "tt.data_partition_factor";
+inline constexpr StringLiteral kLhsBufferDepthAttrName = "tt.lhs_buffer_depth";
+inline constexpr StringLiteral kRhsBufferDepthAttrName = "tt.rhs_buffer_depth";
+inline constexpr StringLiteral kRequestedBufferDepthAttrName =
+    "tt.requested_buffer_depth";
 
 // AutoWS annotation on an MMA op: a JSON object carrying the desired schedule
 // and, optionally, the channels the operands travel through, e.g.
@@ -24,6 +30,11 @@ inline constexpr StringLiteral kAutoWSStageKey = "stage";
 inline constexpr StringLiteral kAutoWSOrderKey = "order";
 inline constexpr StringLiteral kAutoWSChannelsKey = "channels";
 inline constexpr StringLiteral kAutoWSOperandDTag = "opndD";
+// Set by the frontend on each 2-CTA FA forward contraction ("qk" or "pv") so
+// WSDataPartition can give the two data partitions distinct stage/order once
+// each contraction has a concrete partition index.
+inline constexpr StringLiteral kAutoWSTwoCTAInterleaveRoleKey =
+    "two_cta_interleave_role";
 
 // Each entry of the "channels" array is a comma-separated string laid out as
 //   operand,memory,copies,bufferId[,extra]

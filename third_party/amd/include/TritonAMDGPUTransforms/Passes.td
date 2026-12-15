@@ -315,6 +315,32 @@ def TritonAMDGPUCoalesceAsyncCopy
   ];
 }
 
+def TritonAMDGPUFoldLDSStagingOverBudget
+    : Pass<"tritonamdgpu-fold-lds-staging-over-budget", "mlir::ModuleOp"> {
+  let summary = "Fold dot-operand LDS staging back to convert_layout when the "
+                "kernel exceeds the LDS budget";
+
+  let description = [{
+    ReduceDataDuplication stages dot-operand conversions through LDS (an
+    immutable local_alloc of a register tensor read back by local_loads).
+    Plain Triton keeps that staging, because its swizzled read is cheaper than
+    a generic shared-memory convert_layout. Staging buffers can have
+    overlapping lifetimes, unlike convert_layout scratch. If the kernel no
+    longer fits in LDS, this pass replaces every such staging with a
+    convert_layout. It does nothing within budget, and skips TLX and
+    warp-pipelined modules, whose staging late TLX layout propagation handles.
+    The budget check is an estimate taken before the late scheduling passes.
+  }];
+
+  let dependentDialects = [];
+
+  let options =
+      [Option<"gfxArch", "gfx-arch", "std::string", /*default=*/"std::string{}",
+              "GFX architecture name, e.g., gfx942, gfx950; defaults to the "
+              "module's ttg.target">,
+  ];
+}
+
 def TritonAMDGPUUpdateAsyncWaitCount
     : Pass<"tritonamdgpu-update-async-wait-count", "mlir::ModuleOp"> {
   let summary = "Adjust async wait count to allow prefetching over multiple "
@@ -384,6 +410,21 @@ def TritonAMDGPUConvertToTensorOps
     descriptor-load is converted to TDM-load into LDS, and descriptor-store is converted to
     TDM-store from LDS.
   }];
+}
+
+def TritonAMDGPUPreserveWarpPipelineOwners
+    : Pass<"tritonamdgpu-preserve-warp-pipeline-owners", "mlir::ModuleOp"> {
+  let summary = "Preserve warp-pipeline loop ownership across loop folding";
+
+  let description = [{
+    Add internal begin/end markers around loops that directly own warp-pipeline
+    stage borders.  The markers survive loop folding and unrolling, allowing
+    the late warp-pipeline pass to recover the original owner scope.  Stage
+    borders on statically single-trip loops are removed because phase-shifting
+    one iteration cannot overlap loop iterations.
+  }];
+
+  let dependentDialects = ["mlir::ROCDL::ROCDLDialect"];
 }
 
 def TritonAMDGPUWarpPipeline
