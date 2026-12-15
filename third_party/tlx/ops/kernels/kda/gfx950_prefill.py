@@ -907,6 +907,9 @@ def _launch_state_scan(t, num_sequences, heads, num_chunks, key_dim, value_dim):
     chunk_limited = num_chunks // max(num_sequences, 1) // 4 < cus // planes
     split_block = value_dim // 2 if chunk_limited else value_dim
     groups = _scan_groups(num_sequences, heads, num_chunks, split_block, value_dim)
+    if groups > 1 and split_block == value_dim and 2 * planes * groups <= cus:
+        # The groups' full-width walks would leave half the CUs idle.
+        split_block = value_dim // 2
     common = dict(H=heads, K=key_dim, V=value_dim, BT=CHUNK_SIZE, num_stages=2, waves_per_eu=1)
 
     paged = t.get("state_indices") is not None
