@@ -147,13 +147,6 @@ def test_clc_scheduler_carries_decoded_tile():
         "the scheduler loop must carry the decoded tile (is_valid, x, y, z)"
 
 
-def test_clc_cluster_barriers_init_at_entry_marker():
-    # Frameworks (e.g. Inductor) check this marker before using 2-CTA CLC.
-    from triton.language import clc
-
-    assert clc.CLUSTER_BARRIERS_INIT_AT_ENTRY is True
-
-
 def test_clc_initial_ttir_has_no_lowering_ops():
     ttir = initial_ttir(_clc_count_kernel, {"counts_ptr": "*i32", "num_tiles": "i32"})
     for op in _LOWERING_ONLY_OPS:

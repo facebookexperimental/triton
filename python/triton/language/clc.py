@@ -27,14 +27,7 @@ import triton.language.core as tl
 from triton.language.core import builtin
 from triton.language.schedule import ClcTileScheduler
 
-__all__ = ["clc_tile_scheduler", "ClcTileScheduler", "CLUSTER_BARRIERS_INIT_AT_ENTRY"]
-
-# The cross-CTA barriers of clustered CLC loops and of the 2-CTA MMA rendezvous
-# are initialized in the kernel entry block, before the cluster rendezvous that
-# publishes barrier inits, even when the loop follows an early return. Without
-# this, a CTA can signal a peer's barrier before the peer initializes it, and a
-# 2-CTA CLC kernel can deadlock. Frameworks check it before using 2-CTA CLC.
-CLUSTER_BARRIERS_INIT_AT_ENTRY = True
+__all__ = ["clc_tile_scheduler", "ClcTileScheduler"]
 
 
 @builtin
