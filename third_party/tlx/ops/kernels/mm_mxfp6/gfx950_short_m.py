@@ -27,10 +27,12 @@ columns (and optionally one of ``SPLIT`` K ranges) for all ``M`` rows:
 
 The copies cost per 16-byte lane, and the ``fp6_packed`` stage form spends a
 third more lanes than the data needs (8 ignored bytes per 24). For the shapes
-in ``_DENSE_CONFIGS``, ``_gemm_mxfp6_short_m_dense`` instead moves K tiles in
-pairs as dense 192-byte rows (twelve full lanes, no A rows past M) and reads
-operands with uint64 gathers whose result is pinned to the MFMA operand
-layout (this needs the ``local_gather`` result-layout fix in the compiler).
+in ``_DENSE_CONFIGS`` (every tuned shape but 3584x25600, whose 128-column
+programs leave no room for a deep dense ring), ``_gemm_mxfp6_short_m_dense``
+instead moves K tiles in pairs as dense 192-byte rows (twelve full lanes, no
+A rows past M) and reads operands with uint64 gathers whose result is pinned
+to the MFMA operand layout (this needs the ``local_gather`` result-layout fix
+in the compiler).
 """
 
 import torch
@@ -594,6 +596,10 @@ _CONFIGS = {
 # Shapes routed to the dense-stage kernel: (N, K) -> {M bound: (BN, NBUF, SPLIT)}.
 _DENSE_CONFIGS = {
     (15360, 3584): {96: (64, 3, 1), 128: (64, 2, 1)},
+    (14976, 1024): {96: (64, 3, 1), 128: (64, 2, 1)},
+    (22464, 1024): {128: (96, 2, 1)},
+    (23040, 1792): {128: (96, 2, 1)},
+    (3072, 18048): {128: (64, 3, 5)},
 }
 
 
