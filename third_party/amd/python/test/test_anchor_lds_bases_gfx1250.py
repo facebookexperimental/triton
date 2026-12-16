@@ -57,7 +57,7 @@ def test_anchor_lds_bases_freezes_large_offset_bases():
     assert "lds.anchor.fz = freeze" in on
     # Every remaining large-offset GEP is an anchor start; accesses use the frozen anchors.
     assert all(name.startswith("%lds.anchor") for name in large_offset_geps(on))
-    # An anchor may be out of bounds, so no GEP of or through an anchor is inbounds.
+    # The pass emits the anchors and the accesses through them without inbounds.
     anchor_geps = [line for line in on.splitlines() if "getelementptr" in line and "lds.anchor" in line]
     assert anchor_geps and not any("inbounds" in line for line in anchor_geps)
 

@@ -103,8 +103,9 @@ static BasicBlock::iterator getFirstAnchorPoint(Value *root, Function &F) {
 }
 
 // Create `freeze(@global_smem + baseOffset + root)` at the builder's position.
-// The GEPs are not inbounds: with a negative root, this address is out of
-// bounds even when every access through it is in bounds.
+// The GEPs are not inbounds: root is not known to be non-negative, so this
+// address can be outside @global_smem. Only the final address of each access
+// is known to be in bounds.
 static Instruction *createAnchor(IRBuilder<> &builder, GlobalVariable *gv,
                                  Value *root, int64_t baseOffset) {
   Type *i8 = builder.getInt8Ty();
