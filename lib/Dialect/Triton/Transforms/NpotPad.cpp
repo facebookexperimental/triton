@@ -54,12 +54,9 @@ static ArrayRef<int64_t> tileDims(gpu::MemDescType type,
                                                       : 0);
 }
 
-// Whether `tile` is exact in `encoding`: rank-2 tiles take the
-// encoding's dense rule, the rest (the rank-1 stage buffers) are
-// exact iff their allocation is the tile's pow2 cover. A padded
-// encoding is never exact here: allocation pads it, while
-// toLinearLayout reads only its dense component (the split of
-// that admission is T302004434).
+// Rank-1 buffers are exact when the cover's leading offsets hold them or
+// they are allocated at the cover. Padded tiles never are: allocation pads
+// them, while toLinearLayout reads only the dense component.
 static bool tileIsExact(Attribute encoding, ArrayRef<int64_t> tile,
                         ArrayRef<int64_t> allocShape) {
   if (isa<gpu::PaddedSharedEncodingAttr>(encoding))
@@ -567,7 +564,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
           llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(type.getRank())));
       access.vector = std::max(128u / type.getElementTypeBitWidth(), 1u);
       access.asyncStages = 0;
-      auto load = operand.getDefiningOp<LoadOp>();
+      LoadOp load = getNpotDotOperandLoad(operand);
       if (!load)
         continue;
       if (auto forOp = load->getParentOfType<scf::ForOp>()) {
@@ -581,11 +578,16 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       if (!axisInfo)
         axisInfo.emplace(mod);
       const AxisInfo &info = *axisInfo->getAxisInfo(load.getPtr());
-      access.order =
-          llvm::to_vector(getOrderFromContiguity(info.getContiguity()));
-      access.vector = getAxisInfoVector(info, load.getPtr().getType(),
-                                        type.getShape(), access.order[0],
-                                        int64_t(numWarps) * threadsPerWarp);
+      // The order of the tile it loads, through a tt.trans.
+      SmallVector<unsigned> order =
+          getOrderFromContiguity(info.getContiguity());
+      access.order = llvm::map_to_vector(order, [&](unsigned dim) {
+        return getNpotDotOperandDim(operand, dim);
+      });
+      access.vector =
+          getAxisInfoVector(info, load.getPtr().getType(),
+                            cast<RankedTensorType>(load.getType()).getShape(),
+                            order[0], int64_t(numWarps) * threadsPerWarp);
     }
     return getNpotDotSlowReason(op, operands, numWarps, threadsPerWarp, nonKDim,
                                 target);

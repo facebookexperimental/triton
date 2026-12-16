@@ -11,12 +11,8 @@ namespace mlir {
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 
-// A view's logical offsets, added to each run's coordinates (empty for a whole
-// buffer). They must be multiples of each extent's pow2 part: static subslices
-// verify this, and runtime offsets are trusted, as for pow2 views.
-static SmallVector<Value>
-getMixedRadixViewOrigin(const SharedMemoryObject &smemObj,
-                        MemDescType memDescTy) {
+SmallVector<Value> getMixedRadixViewOrigin(const SharedMemoryObject &smemObj,
+                                           MemDescType memDescTy) {
   // Compare shapes: getMaskSpanOffsets can be 0 for a view of an NPOT buffer.
   auto enc = memDescTy.getEncoding();
   if (dropPipeliningDim(memDescTy.getShape(), enc) ==

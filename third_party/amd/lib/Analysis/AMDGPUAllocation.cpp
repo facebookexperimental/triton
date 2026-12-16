@@ -53,8 +53,8 @@ unsigned getConvertLayoutScratchInBytes(gpu::ConvertLayoutOp op,
 unsigned AMDAllocationAnalysisScratchSizeFn(Operation *op,
                                             TargetInfoBase &targetInfo) {
 
-  if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
-    ReduceOpHelper::GetNumScratchElemsFn AMDGetNumScratchElemsFn =
+  if (isa<ReduceOp, ScanOp>(op)) {
+    GetNumScratchElemsFn AMDGetNumScratchElemsFn =
         [&targetInfo](const triton::LinearLayout &src,
                       const triton::LinearLayout &dst, unsigned bitwidth) {
           int numBanks = targetInfo.getSharedMemoryBanks();
@@ -64,7 +64,15 @@ unsigned AMDAllocationAnalysisScratchSizeFn(Operation *op,
           return getNumScratchElemsSwizzledCvt(src, dst, bitwidth, numBanks,
                                                srcTile, dstTile);
         };
-    return ReduceOpHelper(reduceOp).getScratchSizeInBytes(
+    if (auto reduceOp = dyn_cast<ReduceOp>(op))
+      return ReduceOpHelper(reduceOp).getScratchSizeInBytes(
+          AMDGetNumScratchElemsFn);
+    auto scanOp = cast<ScanOp>(op);
+    // Size the scratch of the lowering ScanOpToLLVM picks for this scan:
+    // inner_tree and non-power-of-2 scans lower with the legacy island.
+    if (usesLegacyScanLowering(scanOp))
+      return LegacyScanLoweringHelper(scanOp).getScratchSizeInBytes();
+    return ScanLoweringHelper(scanOp).getScratchSizeInBytes(
         AMDGetNumScratchElemsFn);
   }
 

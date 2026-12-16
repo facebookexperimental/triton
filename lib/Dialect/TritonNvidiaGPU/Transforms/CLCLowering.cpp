@@ -32,6 +32,7 @@
 #include "mlir/Transforms/RegionUtils.h"
 #include "third_party/nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
@@ -143,7 +144,9 @@ struct CLCSplitPass
 // before the other freed SMs get one. Issued after the K loop, the claim
 // overlaps the epilogue (and, under AutoWS, the MMAs the loads run ahead of).
 // TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 16; 0
-// always issues at the top).
+// always issues at the top). Only warp-specialized loops get it: without a
+// load partition running ahead, the round trip is exposed (1-3% alone at
+// 32-63 steps).
 //===--------------------------------------------------------------------===//
 static int64_t getLateIssueMinKSteps() {
   std::string env =
@@ -187,7 +190,10 @@ struct CLCHoistPass
       auto whileOp = dyn_cast<scf::WhileOp>(blk->getParentOp());
       if (!whileOp || blk != &whileOp.getAfter().front())
         return;
-      if (scf::ForOp kLoop = findLongKLoop(issue, minSteps)) {
+      scf::ForOp kLoop = whileOp->hasAttr(kWarpSpecializeAttrName)
+                             ? findLongKLoop(issue, minSteps)
+                             : nullptr;
+      if (kLoop) {
         issue->moveAfter(kLoop);
         return;
       }

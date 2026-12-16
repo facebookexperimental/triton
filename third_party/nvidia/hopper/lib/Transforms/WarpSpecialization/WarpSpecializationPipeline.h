@@ -29,6 +29,9 @@ LogicalResult doTaskIdPropagate(triton::FuncOp funcOp);
 LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
                                      int tilePrefetchDepth);
 
+// Errors on a `tt.tile_prefetch_depth` outside [1, 64].
+LogicalResult verifyTilePrefetchDepths(triton::FuncOp funcOp);
+
 // Test-only knobs for doMemoryPlanner. The production pipeline uses the
 // defaults; only the -nvgpu-test-ws-memory-planner pass varies them:
 // decision-file I/O to snapshot/replay planner decisions, an alternate SMEM

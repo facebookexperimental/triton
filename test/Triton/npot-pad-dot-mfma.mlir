@@ -92,6 +92,27 @@ tt.func @dot_k192_n_major(%pa: !tt.ptr<bf16>, %pb: !tt.ptr<bf16> {tt.divisibilit
 
 // -----
 
+// A K-contiguous load behind tt.trans is a K-major B: it needs no register
+// transpose to LDS, so the exact dot stays where @dot_k192_n_major pads.
+// CHECK-LABEL: @dot_k192_trans_k_major
+// CHECK: tt.dot {{.*}} : tensor<64x192xbf16> * tensor<192x64xbf16> ->
+tt.func @dot_k192_trans_k_major(%pa: !tt.ptr<bf16>, %pb: !tt.ptr<bf16> {tt.divisibility = 16 : i32}) {
+  %sa = tt.splat %pa : !tt.ptr<bf16> -> tensor<64x192x!tt.ptr<bf16>>
+  %a = tt.load %sa : tensor<64x192x!tt.ptr<bf16>>
+  %k = tt.make_range {end = 192 : i32, start = 0 : i32} : tensor<192xi32>
+  %k2 = tt.expand_dims %k {axis = 0 : i32} : tensor<192xi32> -> tensor<1x192xi32>
+  %kb = tt.broadcast %k2 : tensor<1x192xi32> -> tensor<64x192xi32>
+  %sb = tt.splat %pb : !tt.ptr<bf16> -> tensor<64x192x!tt.ptr<bf16>>
+  %pk = tt.addptr %sb, %kb : tensor<64x192x!tt.ptr<bf16>>, tensor<64x192xi32>
+  %bt = tt.load %pk : tensor<64x192x!tt.ptr<bf16>>
+  %b = tt.trans %bt {order = array<i32: 1, 0>} : tensor<64x192xbf16> -> tensor<192x64xbf16>
+  %c = arith.constant dense<0.0> : tensor<64x64xf32>
+  %d = tt.dot %a, %b, %c : tensor<64x192xbf16> * tensor<192x64xbf16> -> tensor<64x64xf32>
+  tt.return
+}
+
+// -----
+
 // At K=96 padded K=128 reaches only 64 bits, so the exact dot stays.
 // CHECK-LABEL: @dot_k96_n_major
 // CHECK: tt.dot {{.*}} : tensor<64x96xbf16> * tensor<96x64xbf16> ->

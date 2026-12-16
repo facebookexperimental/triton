@@ -28,11 +28,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 #db = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: @fp8_k96
-  // CHECK-NOT: llvm.mlir.constant(0 : i8)
+  // CHECK: %[[ZERO:.*]] = llvm.mlir.zero : i8
+  // CHECK-NOT: llvm.insertelement %[[ZERO]]
   // CHECK: llvm.bitcast {{.*}} : vector<32xi8> to vector<8xi32>
-  // CHECK-NOT: llvm.mlir.constant(0 : i8)
-  // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(0 : i8) : i8
-  // CHECK-NEXT: %[[IDX:.*]] = llvm.mlir.constant(16 : i32) : i32
+  // CHECK: %[[IDX:.*]] = llvm.mlir.constant(16 : i32) : i32
   // CHECK-NEXT: llvm.insertelement %[[ZERO]], %{{.*}}[%[[IDX]] : i32] : vector<32xi8>
   // CHECK-COUNT-2: rocdl.mfma.scale.f32.32x32x64.f8f6f4
   // CHECK-NOT: rocdl.mfma
