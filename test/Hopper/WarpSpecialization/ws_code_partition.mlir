@@ -1,6 +1,6 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-test-ws-buffer-allocation '--nvgpu-test-ws-memory-planner=num-buffers=1 smem-budget=200000' '--nvgpu-test-ws-code-partition=num-buffers=1' | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// XFAIL: *
+// XFAIL reason: main-only IR syntax: !tt.ptr with a named address space
 
 // This exercises the production (post-allocation) code-partition path. Because
 // that path consumes post-buffer-allocation
