@@ -3665,6 +3665,21 @@ class TestHopperMMTemplate(TestCase):
         self.assertIn(_HOPPER_SMALL_K, "\n".join(code))
 
 
+class TestWaveGridTemplateForwarding(TestCase):
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_template_passes_every_required_kernel_constexpr(self):
+        """tlx.ops added COMPACT_K64_PREFETCH_BEFORE_PUBLISH and every wave-grid compile failed."""
+        from triton.language.extra.tlx.inductor.mm_templates import load_tlx_template
+        from triton.tlx.ops.kernels.mm import gfx950
+
+        call = load_tlx_template("gfx950_mm_wave_grid").split("_gfx950_regular_mi16_wave_grid(")[-1]
+        forwarded = set(re.findall(r"(\w+)=", call.split("\n    )")[0]))
+        params = inspect.signature(gfx950._wg_kernel_regular_mi16_wave_grid.fn).parameters.values()
+        required = {p.name for p in params if p.default is inspect.Parameter.empty and p.name.isupper()}
+        self.assertEqual(required - {"M", "N", "K"} - forwarded, set())
+
+
 class TestInt32SpanGuard(TestCase):
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
@@ -6129,14 +6144,20 @@ class TestResourceModel(TestCase):
                 f"({block_m}x{block_n}x{block_k}, NB{num_buffers})",
             )
 
-    def test_gfx950_warppipe_register_path_allocates_no_lds(self):
+    def test_gfx950_warppipe_register_path_charges_pipeliner_stages(self):
+        """gfx950 rejected these unaligned-K bmm tiles at 199,648 B and 227,296 B of LDS."""
         from triton.language.extra.tlx.hw.resources import (
             AMD_WARP_PIPE,
             AmdWarpPipeConfig,
+            DeviceLimits,
         )
 
-        cfg = AmdWarpPipeConfig(128, 256, 64, 3, use_async=False)
-        self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 0)
+        limits = DeviceLimits.for_arch("gfx950")
+        for tile, fits in (((256, 256, 64), False), ((32, 256, 128), False), ((128, 256, 64), True), ((256, 256, 32),
+                                                                                                      True)):
+            cfg = AmdWarpPipeConfig(*tile, 2, use_async=False)
+            self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 3 * (tile[0] + tile[1]) * tile[2] * 2)
+            self.assertEqual(AMD_WARP_PIPE.validate(cfg, limits=limits), fits, tile)
 
     def test_gfx950_warppipe_has_no_tensor_memory(self):
         from triton.language.extra.tlx.hw.resources import (
