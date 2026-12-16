@@ -67,9 +67,8 @@ static bool hasOnlyNarrowUsers(GetElementPtrInst *gep, const DataLayout &dl) {
 
 // Add inst to its group if it is an inbounds LDS GEP
 // `@global_smem + C + laneOffset` whose constant C does not fit the DS
-// immediate. Non-inbounds GEPs are skipped, since the rewritten GEPs are
-// inbounds.
-// TODO: Also anchor non-inbounds GEPs, emitting non-inbounds anchors for them.
+// immediate.
+// TODO: Also anchor non-inbounds GEPs.
 static void collectAccess(Instruction &inst, const DataLayout &dl,
                           AccessGroups &groups) {
   auto *gep = dyn_cast<GetElementPtrInst>(&inst);
@@ -104,12 +103,14 @@ static BasicBlock::iterator getFirstAnchorPoint(Value *root, Function &F) {
 }
 
 // Create `freeze(@global_smem + baseOffset + root)` at the builder's position.
+// The GEPs are not inbounds: with a negative root, this address is out of
+// bounds even when every access through it is in bounds.
 static Instruction *createAnchor(IRBuilder<> &builder, GlobalVariable *gv,
                                  Value *root, int64_t baseOffset) {
   Type *i8 = builder.getInt8Ty();
-  Value *start = builder.CreateInBoundsGEP(i8, gv, builder.getInt32(baseOffset),
-                                           "lds.anchor.start");
-  Value *lane = builder.CreateInBoundsGEP(i8, start, root, "lds.anchor");
+  Value *start = builder.CreateGEP(i8, gv, builder.getInt32(baseOffset),
+                                   "lds.anchor.start");
+  Value *lane = builder.CreateGEP(i8, start, root, "lds.anchor");
   return cast<Instruction>(builder.CreateFreeze(lane, "lds.anchor.fz"));
 }
 
@@ -135,9 +136,10 @@ static void anchorGroup(Function &F, const GroupKey &key,
       anchor = createAnchor(builder, gv, root, baseOffset);
     }
     IRBuilder<> builder(access.gep);
+    // Not inbounds, since the anchor may be out of bounds.
     Value *replacement =
-        builder.CreateInBoundsGEP(builder.getInt8Ty(), anchor,
-                                  builder.getInt32(access.offset - baseOffset));
+        builder.CreateGEP(builder.getInt8Ty(), anchor,
+                          builder.getInt32(access.offset - baseOffset));
     replacement->takeName(access.gep);
     access.gep->replaceAllUsesWith(replacement);
     access.gep->eraseFromParent();
@@ -163,12 +165,11 @@ static void anchorGroup(Function &F, const GroupKey &key,
 //     %v = load <4 x i32>, ptr addrspace(3) %p
 //
 // After:
-//     %lds.anchor = getelementptr inbounds i8, ptr addrspace(3) getelementptr
-//            inbounds (i8, ptr addrspace(3) @global_smem, i32 69632), i32 %lane
+//     %lds.anchor = getelementptr i8, ptr addrspace(3) getelementptr
+//            (i8, ptr addrspace(3) @global_smem, i32 69632), i32 %lane
 //     %lds.anchor.fz = freeze ptr addrspace(3) %lds.anchor
 //   loop:
-//     %p = getelementptr inbounds i8, ptr addrspace(3) %lds.anchor.fz,
-//            i32 2176
+//     %p = getelementptr i8, ptr addrspace(3) %lds.anchor.fz, i32 2176
 //     %v = load <4 x i32>, ptr addrspace(3) %p
 static bool anchorLDSBases(Function &F) {
   const DataLayout &dl = F.getDataLayout();
