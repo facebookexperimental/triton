@@ -59,14 +59,12 @@ elementwise users. This keeps broadcasts and their value materialization, such
 as a descriptor load followed by an extend, associated with their use after
 other operands, such as TMEM loads, have been prepared.
 
-For explicitly enabled dependent 2-CTA matmul graphs, the backend runs
-`nvgpu-analyze-2cta-dependencies` after matmul acceleration and before 2-CTA
-descriptor-load rewriting. It follows the SSA chain into each collaborative
-MMA and marks collective contractions separately from operands that require a
-peer gather. `nvgpu-plan-2cta-exchange` then inserts an abstract gather before
-buffer allocation. After AutoWS and software pipelining,
-`nvgpu-materialize-2cta-exchange` reuses the planned dQ shared buffer for the
-local and remote halves and lowers the gather to DSMEM stores and barriers.
+After physical AutoWS lowering, `triton-nvidia-interleave-tmem` chooses TMEM
+load locations for latency and register liveness. The immediately following
+`triton-nvidia-unify-ws-barrier-locations` pass can then co-locate a related
+TMA-ready wait and TMEM-ready wait when only load preparation, casts, and a
+broadcast separate them. See
+[WS Barrier Location Unification](WSBarrierLocationUnification.md).
 
 The TMA store wait pipeline is enabled by default and can be disabled with the
 `nvgpu-warp-specialization` pass option `tma-store-pipelining=false`. Disabling
