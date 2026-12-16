@@ -420,6 +420,10 @@ static LogicalResult transformCLC(triton::FuncOp funcOp, ttng::CLCReadOp readOp,
   for (auto [res, yieldIdx] : carried) {
     Value ext =
         b.createWithAsyncTaskIds<arith::ExtUIOp>(loc, i64, res).getResult();
+    // An invalid claim's coordinates can be garbage; keep each in its 31 bits.
+    if (!isI1(res))
+      ext = b.createWithAsyncTaskIds<arith::AndIOp>(loc, ext, c64(0x7fffffff))
+                .getResult();
     int shift = isI1(res) ? 63 : 31 * coordSlot++;
     if (shift)
       ext = b.createWithAsyncTaskIds<arith::ShLIOp>(loc, ext, c64(shift))
