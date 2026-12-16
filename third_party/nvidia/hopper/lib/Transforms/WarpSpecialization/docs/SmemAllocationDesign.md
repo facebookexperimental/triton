@@ -37,6 +37,12 @@ Redesign the SMEM allocation in `MemoryPlanner::run()` so that:
 | **smem-circular-reuse** | Pass option (default: off). When on, enables reuse-group pairing in Phase 4. When off, every WSBuffer keeps its own `buffer.id`. |
 | **Cross-stage** | A WSBuffer whose channel has producer and consumer(s) in different `loop.stage` values. |
 
+Descriptor loads marked with `tt.requested_buffer_depth` are exact-depth
+allocations. Phase 1 pins their canonical destination `local_alloc` to that
+copy count. Later heuristic phases neither resize them nor combine them into a
+circular-reuse group; this preserves independently indexed operand rings such
+as A3/B2.
+
 ---
 
 ## Algorithm
@@ -51,7 +57,9 @@ struct WSBuffer {
     Operation *allocOp;        // the local_alloc
     unsigned   sizeBytes;      // numElems * elemBitWidth / 8
     Interval<size_t> liveness; // [firstUser, lastUser)
-    bool       isInnermost;    // users all in innermost loop, 2D+ shape
+    bool       isInnermost;    // users all in innermost loop, 2D+ shape (TMA
+                               // staging in a loop without an inner loop is
+                               // not: it is classified as with a K loop)
     bool       isTMA;          // channel source is TMA/descriptor_load
     bool       isCrossStage;   // src and dst in different loop.stage
     unsigned   bufferId;       // assigned buffer.id
@@ -92,13 +100,22 @@ budget check is performed in this phase; the total SMEM may temporarily exceed
 the budget afterwards.
 
 Budget is reconciled later (Phase 3.6) by reusing **discretionary** SMEM — the
-TMA store/reduce staging buffers (write → TMA op → dead). Co-live operand buffers
-(loaded once per outer iteration and read across the whole inner loop, e.g.
-`q`/`k`/`v`) are explicitly excluded from that reuse, since aliasing them is
-unsafe. If, even after staging reuse, the floored allocation still exceeds the
-budget, the planner emits a warning and **ships it anyway** rather than dropping
-a floor — the real hardware SMEM limit (an `OutOfResources` at codegen) is the
-backstop.
+TMA store/reduce staging buffers (write → TMA op → dead). A staging buffer may
+reuse an unstaged NVWS descriptor destination when their encodings match and a
+forward SSA/memory dependency proves that the descriptor consumer completes
+before the staging producer. Co-live operand buffers (loaded once per outer
+iteration and read across the whole inner loop, e.g. `q`/`k`/`v`) are explicitly
+excluded from that reuse, since aliasing them is unsafe. If, even after staging
+reuse, the floored allocation still exceeds the budget, the planner emits a
+warning and **ships it anyway** rather than dropping a floor — the real hardware
+SMEM limit (an `OutOfResources` at codegen) is the backstop.
+
+When a persistent tile loop's K loop folds away, the tile loop has no inner
+loop. Its TMA store staging is still classified outside the innermost loop, as
+it would be with a K loop, and may only reuse an operand loaded in that loop
+whose every reader feeds the staging (operand -> MMA -> accumulator ->
+staging). The planner refuses, and code partitioning drops, a reuse that the
+cross-tile WAR token cannot order.
 
 > Earlier revision: a budget-gated revert here silently downgraded the
 > cross-stage `q` buffer to a single copy and deadlocked `_attn_bwd_persist`

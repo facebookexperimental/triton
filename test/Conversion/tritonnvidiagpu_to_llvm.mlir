@@ -45,6 +45,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.inttoptr
     // CHECK: @$0 mbarrier.inval.shared::cta.b64 [$1];
     ttng.inval_barrier %alloc : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // main's membar inserts this; it keeps the exit inval.
+    ttng.cluster_barrier
     tt.return
   }
 }
@@ -838,6 +840,52 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: tensormap.replace.tile.fill_mode.shared::cta.b1024.b32 [ $0 + 0 ], 0x1;
     // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
     ttng.tensormap_create %arg1, %arg0, [%c256_i32, %c256_i32], [%arg2, %arg2], [%c1024_i64], [%c1_i32, %c1_i32] {elem_type = 3 : i32, fill_mode = 1 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// A batch of creates: the deferred ones copy the descriptor without a fence,
+// the last one copies and issues the single release for the batch.
+// CHECK-LABEL: device_tensormap_create_batched
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @device_tensormap_create_batched(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}) {
+    %c256_i32 = arith.constant 256 : i32
+    %c1_i32 = arith.constant 1 : i32
+    // CHECK: tensormap.replace.tile.global_address
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK-NOT: fence.proxy.tensormap::generic.release
+    // CHECK: ld.shared.b32 %tmaword
+    // CHECK-SAME: st.global.b32 [$2], %tmaword
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK-NOT: fence.proxy.tensormap::generic.release
+    // CHECK: tensormap.replace.tile.global_address
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK: st.global.b32 [$2], %tmaword
+    // CHECK: bar.warp.sync
+    // CHECK: @$0 fence.proxy.tensormap::generic.release.gpu;
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    ttng.tensormap_create %arg2, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.batched_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// A deferred create whose run lost its releasing create keeps its own fused
+// copy and release.
+// CHECK-LABEL: device_tensormap_create_deferred_without_release
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @device_tensormap_create_deferred_without_release(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}) {
+    %c256_i32 = arith.constant 256 : i32
+    %c1_i32 = arith.constant 1 : i32
+    // CHECK-NOT: st.global.b32 [$2], %tmaword
+    // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned
+    // CHECK: fence.proxy.tensormap::generic.acquire.gpu
+    ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    ttng.tensormap_fenceproxy_acquire %arg1 : !tt.ptr<i8>
     tt.return
   }
 }
