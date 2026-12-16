@@ -131,16 +131,11 @@ public:
 
   Operation *allocOp;
 
-  // Producer op (ttg.local_store / async_tma_copy / the in-body template store
-  // of a ttng.subtiled_region), resolved and cached in createAllocChannel at
-  // channel-creation time, before any buffer rewriting. getSrcOp() returns this
-  // when set. Caching is required for subtiled-region producers: when a
-  // *sibling* channel that shares the same template store is lowered,
-  // insertAsyncComm rewires the in-body store and removes the shared per-tile
-  // buffer position, so a later alloc-walk in getSrcOp() would find nothing and
-  // return null (SIGSEGV at the getSrcOp()->getBlock() deref). The template op
-  // itself survives, so the cached pointer stays valid. Null for direct
-  // alloc-with-src producers.
+  // In-body template producer for a ttng.subtiled_region, resolved and cached
+  // at channel-creation time. When a sibling channel sharing the template is
+  // lowered, an alloc-user walk can no longer find it, but the template op
+  // itself survives. Ordinary producers must not be cached: TMA lowering may
+  // erase them, and getSrcOp() must instead discover their live replacement.
   Operation *cachedSrcOp = nullptr;
 
   // For a collapsed both-endpoints-subtiled channel, the per-tile staging
@@ -342,6 +337,15 @@ optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
 void specializeRegion(triton::FuncOp funcOp, unsigned requestedRegisters);
 Value createBufferView(OpBuilderWithAsyncTaskIds &builder, Value alloc,
                        Value idx);
+// Pick the single task that writes a buffer read by `consumerTaskIds`, given
+// that the producer op carries more than one task id. Returns -1 when every
+// producer task is co-located with a consumer (no cross-partition channel is
+// needed), and failure() when more than one producer task is not, since a
+// channel has exactly one producer and picking any one of them silently drops
+// the others.
+FailureOr<AsyncTaskId>
+selectCrossPartitionProducerTask(ArrayRef<AsyncTaskId> producerTaskIds,
+                                 ArrayRef<AsyncTaskId> consumerTaskIds);
 // Same-task SMEM records are useful for memory-planner bookkeeping, but code
 // partitioning should only consume cross-partition communication channels.
 void collectAllocChannels(SmallVector<std::unique_ptr<Channel>> &channels,
