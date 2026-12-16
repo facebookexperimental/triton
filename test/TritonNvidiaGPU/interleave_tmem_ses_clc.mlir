@@ -1,7 +1,8 @@
 // RUN: triton-opt %s --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=SINK
 // RUN: env TRITON_DISABLE_SES_CLC_SINK=1 triton-opt %s --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
-// Without tt.separate_epilogue_store on the tile loops, the staging waits are not passed.
+// Without tt.separate_epilogue_store, or without ttg.clc_persistent, on the tile loops, the staging waits are not passed.
 // RUN: sed -e 's/tt.separate_epilogue_store = true, //g' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
+// RUN: sed -e 's/ ttg.clc_persistent,//g' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=NOSINK
 // A bias producer with a pipeline stage, or outside the CLC tile loop, may run ahead of the operand loads' tile iteration:
 // once the chain has passed a staging wait, it stops at the next bias wait.
 // RUN: sed -e 's/{async_task_id = array<i32: 3>} : !tt.tensordesc<64xbf16/{async_task_id = array<i32: 3>, loop.stage = 1 : i32} : !tt.tensordesc<64xbf16/' %s | triton-opt --triton-nvidia-interleave-tmem | FileCheck %s --check-prefix=STOP

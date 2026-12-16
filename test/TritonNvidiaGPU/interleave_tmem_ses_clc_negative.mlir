@@ -2143,3 +2143,554 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
     tt.return
   }
 }
+
+// -----
+
+// A 128x128 accumulator: exactly 128 registers per thread, not above the threshold (4 accumulator buffers, 3-slot staging ring).
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+#shared2 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem1 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+#tmem2 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>
+module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32, ttg.early_tma_store_lowering = true, ttg.min_reg_auto_ws = 24 : i32, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, ttg.use_meta_ws = true, "ttng.two-ctas" = false} {
+  tt.func public @triton_blackwell_ws_persistent_tma(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg3: !tt.ptr<i8> {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+    %c2_i64 = arith.constant {async_task_id = array<i32: 0>} 2 : i64
+    %c3_i64 = arith.constant {async_task_id = array<i32: 0>} 3 : i64
+    %c1_i64 = arith.constant {async_task_id = array<i32: 0>} 1 : i64
+    %c4_i64 = arith.constant {async_task_id = array<i32: 0>} 4 : i64
+    %c0_i64 = arith.constant {async_task_id = array<i32: 0>} 0 : i64
+    %true = arith.constant {async_task_id = array<i32: 0>} true
+    %c63_i64 = arith.constant {async_task_id = array<i32: 0>} 63 : i64
+    %c3_i32 = arith.constant 3 : i32
+    %c2_i32 = arith.constant 2 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %0 = ttg.local_alloc {alignment = 8 : i32, ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %1 = ttg.memdesc_index %0[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %1, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %2 = ttg.memdesc_index %0[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %2, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %3 = ttg.memdesc_index %0[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %3, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %4 = ttg.local_alloc {alignment = 8 : i32, ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %5 = ttg.memdesc_index %4[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %5, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %6 = ttg.memdesc_index %4[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %6, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %7 = ttg.memdesc_index %4[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %7, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %8 = ttg.local_alloc {alignment = 8 : i32, ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %9 = ttg.memdesc_index %8[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %9, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %10 = ttg.memdesc_index %8[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %10, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %11 = ttg.memdesc_index %8[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %11, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %12 = ttg.local_alloc {alignment = 8 : i32, ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %13 = ttg.memdesc_index %12[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %13, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %14 = ttg.memdesc_index %12[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %14, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %15 = ttg.memdesc_index %12[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %15, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %16 = ttg.local_alloc {alignment = 8 : i32, ttg.ws_generated_barrier} : () -> !ttg.memdesc<4x1xi64, #shared, #smem, mutable>
+    %17 = ttg.memdesc_index %16[%c0_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %17, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %18 = ttg.memdesc_index %16[%c1_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %18, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %19 = ttg.memdesc_index %16[%c2_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %19, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %20 = ttg.memdesc_index %16[%c3_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %20, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %21 = ttg.local_alloc {ttg.ws_generated_barrier} : () -> !ttg.memdesc<4x1xi64, #shared, #smem, mutable>
+    %22 = ttg.memdesc_index %21[%c0_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %22, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %23 = ttg.memdesc_index %21[%c1_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %23, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %24 = ttg.memdesc_index %21[%c2_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %24, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %25 = ttg.memdesc_index %21[%c3_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %25, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %26 = ttg.local_alloc {ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %27 = ttg.local_alloc {ttg.ws_generated_barrier} : () -> !ttg.memdesc<3x1xi64, #shared, #smem, mutable>
+    %28 = ttg.memdesc_index %26[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %28, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %29 = ttg.memdesc_index %27[%c0_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %29, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %30 = ttg.memdesc_index %26[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %30, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %31 = ttg.memdesc_index %27[%c1_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %31, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %32 = ttg.memdesc_index %26[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %32, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %33 = ttg.memdesc_index %27[%c2_i32] : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %33, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %34 = ttg.local_alloc {ttg.ws_generated_barrier} : () -> !ttg.memdesc<4x1xi64, #shared, #smem, mutable>
+    %35 = ttg.local_alloc {ttg.ws_generated_barrier} : () -> !ttg.memdesc<4x1xi64, #shared, #smem, mutable>
+    %36 = ttg.memdesc_index %34[%c0_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %36, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %37 = ttg.memdesc_index %35[%c0_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %37, 3 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %38 = ttg.memdesc_index %34[%c1_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %38, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %39 = ttg.memdesc_index %35[%c1_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %39, 3 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %40 = ttg.memdesc_index %34[%c2_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %40, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %41 = ttg.memdesc_index %35[%c2_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %41, 3 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %42 = ttg.memdesc_index %34[%c3_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %42, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    %43 = ttg.memdesc_index %35[%c3_i32] : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %43, 3 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttg.barrier local
+    %result = ttng.tmem_alloc {buffer.copy = 4 : i32, buffer.id = 7 : i32} : () -> !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %44 = ttg.local_alloc {allocation.shareGroup = 0 : i32, buffer.copy = 3 : i32, buffer.id = 0 : i32, buffer.tmaStaging = 1 : i32} : () -> !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable>
+    %45 = ttg.local_alloc {buffer.copy = 3 : i32, buffer.id = 4 : i32} : () -> !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable>
+    %46 = ttg.local_alloc {buffer.copy = 3 : i32, buffer.id = 5 : i32} : () -> !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable>
+    %47 = ttg.local_alloc {buffer.copy = 4 : i32, buffer.id = 6 : i32} : () -> !ttg.memdesc<4x1xi64, #shared, #smem, mutable>
+    ttg.warp_specialize(%result, %45, %46, %8, %12, %0, %4, %16, %47, %arg2, %44, %arg0, %arg1, %21, %26, %27, %34, %35) attributes {requestedRegisters = array<i32: 24, 24, 24>, ttg.partition.types = ["epilogue", "gemm", "epilogue_store", "load"]}
+    default {
+      %48:2 = scf.while (%arg4 = %true, %arg5 = %c0_i64, %arg6 = %c0_i64) : (i1, i64, i64) -> (i64, i64) {
+        scf.condition(%arg4) {async_task_id = array<i32: 0>} %arg5, %arg6 : i64, i64
+      } do {
+      ^bb0(%arg4: i64, %arg5: i64):
+        %49 = arith.divui %arg4, %c4_i64 {async_task_id = array<i32: 0>} : i64
+        %50 = arith.muli %49, %c4_i64 {async_task_id = array<i32: 0>} : i64
+        %51 = arith.subi %arg4, %50 {async_task_id = array<i32: 0>} : i64
+        %52 = arith.trunci %51 {async_task_id = array<i32: 0>} : i64 to i32
+        %53 = arith.andi %49, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %54 = arith.trunci %53 {async_task_id = array<i32: 0>} : i64 to i1
+        %55 = ttg.memdesc_index %result[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+        %56 = ttg.memdesc_index %16[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %57 = arith.extui %54 {async_task_id = array<i32: 0>} : i1 to i32
+        ttng.wait_barrier %56, %57 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, direction = "forward", dstTask = 1 : i32, guardedBufferIds = array<i32: 7>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %58 = ttng.tmem_subslice %55 {offset = 0 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128>
+        %59 = ttng.tmem_subslice %58 {offset = 0 : i32} : !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128> -> !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128>
+        %result_0 = ttng.tmem_load %59 : !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x32xf32, #linear>
+        %60 = ttng.tmem_subslice %58 {offset = 32 : i32} : !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128> -> !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128>
+        %result_1 = ttng.tmem_load %60 : !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x32xf32, #linear>
+        %61 = ttng.tmem_subslice %55 {offset = 64 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128>
+        %62 = ttng.tmem_subslice %61 {offset = 0 : i32} : !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128> -> !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128>
+        %result_2 = ttng.tmem_load %62 : !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x32xf32, #linear>
+        %63 = ttng.tmem_subslice %61 {offset = 32 : i32} : !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable, 128x128> -> !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128>
+        %result_3 = ttng.tmem_load %63 : !ttg.memdesc<128x32xf32, #tmem2, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x32xf32, #linear>
+        %64 = ttg.memdesc_index %21[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %64, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 1 : i32, guardedBufferIds = array<i32: 7>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %65 = arith.truncf %result_0 {async_task_id = array<i32: 0>} : tensor<128x32xf32, #linear> to tensor<128x32xbf16, #linear>
+        %66 = arith.divui %arg5, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %67 = arith.muli %66, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %68 = arith.subi %arg5, %67 {async_task_id = array<i32: 0>} : i64
+        %69 = arith.trunci %68 {async_task_id = array<i32: 0>} : i64 to i32
+        %70 = ttg.memdesc_index %44[%69] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %71 = arith.andi %66, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %72 = arith.trunci %71 {async_task_id = array<i32: 0>} : i64 to i1
+        %73 = ttg.memdesc_index %27[%69] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %74 = arith.xori %72, %true : i1
+        %75 = arith.extui %74 : i1 to i32
+        ttng.wait_barrier %73, %75 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttg.local_store %65, %70 {async_task_id = array<i32: 0>} : tensor<128x32xbf16, #linear> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %76 = ttg.memdesc_index %26[%69] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %76, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %77 = arith.truncf %result_1 {async_task_id = array<i32: 0>} : tensor<128x32xf32, #linear> to tensor<128x32xbf16, #linear>
+        %78 = arith.addi %arg5, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %79 = arith.divui %78, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %80 = arith.muli %79, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %81 = arith.subi %78, %80 {async_task_id = array<i32: 0>} : i64
+        %82 = arith.trunci %81 {async_task_id = array<i32: 0>} : i64 to i32
+        %83 = ttg.memdesc_index %44[%82] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %84 = arith.andi %79, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %85 = arith.trunci %84 {async_task_id = array<i32: 0>} : i64 to i1
+        %86 = ttg.memdesc_index %27[%82] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %87 = arith.xori %85, %true : i1
+        %88 = arith.extui %87 : i1 to i32
+        ttng.wait_barrier %86, %88 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttg.local_store %77, %83 {async_task_id = array<i32: 0>} : tensor<128x32xbf16, #linear> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %89 = ttg.memdesc_index %26[%82] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %89, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %90 = arith.truncf %result_2 {async_task_id = array<i32: 0>} : tensor<128x32xf32, #linear> to tensor<128x32xbf16, #linear>
+        %91 = arith.addi %arg5, %c2_i64 {async_task_id = array<i32: 0>} : i64
+        %92 = arith.divui %91, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %93 = arith.muli %92, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %94 = arith.subi %91, %93 {async_task_id = array<i32: 0>} : i64
+        %95 = arith.trunci %94 {async_task_id = array<i32: 0>} : i64 to i32
+        %96 = ttg.memdesc_index %44[%95] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %97 = arith.andi %92, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %98 = arith.trunci %97 {async_task_id = array<i32: 0>} : i64 to i1
+        %99 = ttg.memdesc_index %27[%95] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %100 = arith.xori %98, %true : i1
+        %101 = arith.extui %100 : i1 to i32
+        ttng.wait_barrier %99, %101 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttg.local_store %90, %96 {async_task_id = array<i32: 0>} : tensor<128x32xbf16, #linear> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %102 = ttg.memdesc_index %26[%95] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %102, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %103 = arith.truncf %result_3 {async_task_id = array<i32: 0>} : tensor<128x32xf32, #linear> to tensor<128x32xbf16, #linear>
+        %104 = arith.addi %arg5, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %105 = arith.divui %104, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %106 = arith.muli %105, %c3_i64 {async_task_id = array<i32: 0>} : i64
+        %107 = arith.subi %104, %106 {async_task_id = array<i32: 0>} : i64
+        %108 = arith.trunci %107 {async_task_id = array<i32: 0>} : i64 to i32
+        %109 = ttg.memdesc_index %44[%108] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %110 = arith.andi %105, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        %111 = arith.trunci %110 {async_task_id = array<i32: 0>} : i64 to i1
+        %112 = ttg.memdesc_index %27[%108] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %113 = arith.xori %111, %true : i1
+        %114 = arith.extui %113 : i1 to i32
+        ttng.wait_barrier %112, %114 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttg.local_store %103, %109 {async_task_id = array<i32: 0>} : tensor<128x32xbf16, #linear> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %115 = ttg.memdesc_index %26[%108] {async_task_id = array<i32: 0>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %115, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %116 = arith.addi %arg5, %c4_i64 {async_task_id = array<i32: 0>} : i64
+        %117 = ttg.memdesc_index %47[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %118 = ttg.memdesc_index %34[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %119 = arith.extui %54 : i1 to i32
+        ttng.wait_barrier %118, %119 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %120 = ttg.local_load %117 {async_task_id = array<i32: 0>} : !ttg.memdesc<1xi64, #shared, #smem, mutable> -> tensor<1xi64, #blocked>
+        %121 = ttg.memdesc_index %35[%52] {async_task_id = array<i32: 0>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %121, 1 {async_task_id = array<i32: 0>, constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %122 = tt.unsplat %120 {async_task_id = array<i32: 0>} : tensor<1xi64, #blocked>
+        %123 = arith.shrui %122, %c63_i64 {async_task_id = array<i32: 0>} : i64
+        %124 = arith.trunci %123 {async_task_id = array<i32: 0>} : i64 to i1
+        %125 = arith.addi %arg4, %c1_i64 {async_task_id = array<i32: 0>} : i64
+        scf.yield {async_task_id = array<i32: 0>} %124, %125, %116 : i1, i64, i64
+      } attributes {async_task_id = array<i32: 0>, tt.data_partition_factor = 1 : i32, tt.separate_epilogue_store = true, tt.smem_operand_ring_first = true, tt.tile_prefetch_depth = 4 : i32, tt.warp_specialize, ttg.clc_persistent, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32, 0 : i32], ttg.partition.types = ["epilogue", "gemm", "epilogue_store", "load"], ttg.warp_specialize.tag = 0 : i32}
+      ttg.warp_yield
+    }
+    partition0(%arg4: !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>, %arg5: !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable>, %arg6: !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable>, %arg7: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg8: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg9: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg10: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg11: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg12: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg13: !tt.ptr<bf16>, %arg14: !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable>, %arg15: !tt.ptr<bf16>, %arg16: !tt.ptr<bf16>, %arg17: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg18: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg19: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg20: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg21: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>) num_warps(1) {
+      %c3_i64_0 = arith.constant {async_task_id = array<i32: 1>} 3 : i64
+      %c1_i64_1 = arith.constant {async_task_id = array<i32: 1>} 1 : i64
+      %c4_i64_2 = arith.constant {async_task_id = array<i32: 1>} 4 : i64
+      %c0_i64_3 = arith.constant {async_task_id = array<i32: 1>} 0 : i64
+      %c63_i64_4 = arith.constant {async_task_id = array<i32: 1>} 63 : i64
+      %c0_i32_5 = arith.constant {async_task_id = array<i32: 1>} 0 : i32
+      %c206_i32 = arith.constant {async_task_id = array<i32: 1>} 206 : i32
+      %true_6 = arith.constant {async_task_id = array<i32: 1>} true
+      %c1_i32_7 = arith.constant {async_task_id = array<i32: 1>} 1 : i32
+      %false = arith.constant {async_task_id = array<i32: 1>} false
+      %48:2 = scf.while (%arg22 = %true_6, %arg23 = %c0_i64_3, %arg24 = %c0_i64_3) : (i1, i64, i64) -> (i64, i64) {
+        scf.condition(%arg22) {async_task_id = array<i32: 1>} %arg23, %arg24 : i64, i64
+      } do {
+      ^bb0(%arg22: i64, %arg23: i64):
+        %49 = arith.divui %arg22, %c4_i64_2 {async_task_id = array<i32: 1>} : i64
+        %50 = arith.muli %49, %c4_i64_2 {async_task_id = array<i32: 1>} : i64
+        %51 = arith.subi %arg22, %50 {async_task_id = array<i32: 1>} : i64
+        %52 = arith.trunci %51 {async_task_id = array<i32: 1>} : i64 to i32
+        %53 = arith.andi %49, %c1_i64_1 {async_task_id = array<i32: 1>} : i64
+        %54 = arith.trunci %53 {async_task_id = array<i32: 1>} : i64 to i1
+        %55 = ttg.memdesc_index %arg17[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %56 = arith.xori %54, %true_6 : i1
+        %57 = arith.extui %56 : i1 to i32
+        ttng.wait_barrier %55, %57 {async_task_id = array<i32: 1>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 2, 3>, dstTask = 0 : i32, guardedBufferIds = array<i32: 7>, maxRegionId = 6 : i32, minRegionId = 5 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %58:2 = scf.for %arg24 = %c0_i32_5 to %c206_i32 step %c1_i32_7 iter_args(%arg25 = %false, %arg26 = %arg23) -> (i1, i64)  : i32 {
+          %69 = arith.divui %arg26, %c3_i64_0 {async_task_id = array<i32: 1>} : i64
+          %70 = arith.muli %69, %c3_i64_0 {async_task_id = array<i32: 1>} : i64
+          %71 = arith.subi %arg26, %70 {async_task_id = array<i32: 1>} : i64
+          %72 = arith.trunci %71 {async_task_id = array<i32: 1>} : i64 to i32
+          %73 = arith.andi %69, %c1_i64_1 {async_task_id = array<i32: 1>} : i64
+          %74 = arith.trunci %73 {async_task_id = array<i32: 1>} : i64 to i1
+          %75 = ttg.memdesc_index %arg4[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+          %76 = ttg.memdesc_index %arg5[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared2, #smem, mutable>
+          %77 = ttg.memdesc_index %arg6[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable> -> !ttg.memdesc<64x128xbf16, #shared2, #smem, mutable>
+          %78 = ttg.memdesc_index %arg7[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %79 = ttg.memdesc_index %arg8[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %80 = arith.extui %74 {async_task_id = array<i32: 1>} : i1 to i32
+          ttng.wait_barrier %79, %80, %true_6 {async_task_id = array<i32: 1>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 2, 3>, direction = "forward", dstTask = 3 : i32, guardedBufferIds = array<i32: 4>, maxRegionId = 1 : i32, minRegionId = 1 : i32, parentId = 2 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %81 = ttg.memdesc_index %arg9[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %82 = ttg.memdesc_index %arg10[%72] {async_task_id = array<i32: 1>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          ttng.wait_barrier %82, %80, %true_6 {async_task_id = array<i32: 1>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 2, 3>, direction = "forward", dstTask = 3 : i32, guardedBufferIds = array<i32: 5>, maxRegionId = 1 : i32, minRegionId = 1 : i32, parentId = 2 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          ttng.tc_gen5_mma %76, %77, %75, %arg25, %true_6, %78[%true_6], %81[%true_6] {async_task_id = array<i32: 1>, is_async, tmem.start = array<i32: 0>} : !ttg.memdesc<128x64xbf16, #shared2, #smem, mutable>, !ttg.memdesc<64x128xbf16, #shared2, #smem, mutable>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %83 = arith.addi %arg26, %c1_i64_1 {async_task_id = array<i32: 1>} : i64
+          scf.yield {async_task_id = array<i32: 1>} %true_6, %83 : i1, i64
+        } {async_task_id = array<i32: 1>, tt.warp_specialize}
+        %59 = ttg.memdesc_index %arg11[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.tc_gen5_commit %59 {async_task_id = array<i32: 1>} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %60 = ttg.memdesc_index %arg12[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %61 = ttg.memdesc_index %arg20[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %62 = arith.extui %54 : i1 to i32
+        ttng.wait_barrier %61, %62 {async_task_id = array<i32: 1>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %63 = ttg.local_load %60 {async_task_id = array<i32: 1>} : !ttg.memdesc<1xi64, #shared, #smem, mutable> -> tensor<1xi64, #blocked1>
+        %64 = ttg.memdesc_index %arg21[%52] {async_task_id = array<i32: 1>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %64, 1 {async_task_id = array<i32: 1>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %65 = tt.unsplat %63 {async_task_id = array<i32: 1>} : tensor<1xi64, #blocked1>
+        %66 = arith.shrui %65, %c63_i64_4 {async_task_id = array<i32: 1>} : i64
+        %67 = arith.trunci %66 {async_task_id = array<i32: 1>} : i64 to i1
+        %68 = arith.addi %arg22, %c1_i64_1 {async_task_id = array<i32: 1>} : i64
+        scf.yield {async_task_id = array<i32: 1>} %67, %68, %58#1 : i1, i64, i64
+      } attributes {async_task_id = array<i32: 1>, tt.data_partition_factor = 1 : i32, tt.separate_epilogue_store = true, tt.smem_operand_ring_first = true, tt.tile_prefetch_depth = 4 : i32, tt.warp_specialize, ttg.clc_persistent, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32, 0 : i32], ttg.partition.types = ["epilogue", "gemm", "epilogue_store", "load"], ttg.warp_specialize.tag = 0 : i32}
+      ttg.warp_return
+    }
+    partition1(%arg4: !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>, %arg5: !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable>, %arg6: !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable>, %arg7: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg8: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg9: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg10: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg11: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg12: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg13: !tt.ptr<bf16>, %arg14: !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable>, %arg15: !tt.ptr<bf16>, %arg16: !tt.ptr<bf16>, %arg17: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg18: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg19: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg20: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg21: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>) num_warps(1) {
+      %c14848_i64 = arith.constant 14848 : i64
+      %c1_i32_0 = arith.constant 1 : i32
+      %c4_i64_1 = arith.constant {async_task_id = array<i32: 2>} 4 : i64
+      %c2_i64_2 = arith.constant {async_task_id = array<i32: 2>} 2 : i64
+      %c3_i64_3 = arith.constant {async_task_id = array<i32: 2>} 3 : i64
+      %c0_i64_4 = arith.constant {async_task_id = array<i32: 2>} 0 : i64
+      %c2147483647_i64 = arith.constant {async_task_id = array<i32: 2>} 2147483647 : i64
+      %c63_i64_5 = arith.constant {async_task_id = array<i32: 2>} 63 : i64
+      %c32_i32 = arith.constant {async_task_id = array<i32: 2>} 32 : i32
+      %c96_i32 = arith.constant {async_task_id = array<i32: 2>} 96 : i32
+      %c928_i32 = arith.constant {async_task_id = array<i32: 2>} 928 : i32
+      %c64_i32 = arith.constant {async_task_id = array<i32: 2>} 64 : i32
+      %c128_i32 = arith.constant {async_task_id = array<i32: 2>} 128 : i32
+      %true_6 = arith.constant {async_task_id = array<i32: 2>} true
+      %c16_i32 = arith.constant {async_task_id = array<i32: 2>} 16 : i32
+      %c4096_i32 = arith.constant {async_task_id = array<i32: 2>} 4096 : i32
+      %c7424_i32 = arith.constant {async_task_id = array<i32: 2>} 7424 : i32
+      %c1_i64_7 = arith.constant {async_task_id = array<i32: 2>} 1 : i64
+      %48 = ttg.global_scratch_alloc {alignment = 128 : i32, nbytes = 128 : i32} : !tt.ptr<i8>
+      ttng.tensormap_create %48, %arg13, [%c32_i32, %c128_i32], [%c7424_i32, %c4096_i32], [%c14848_i64], [%c1_i32_0, %c1_i32_0] {elem_type = 10 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32} : (!tt.ptr<i8>, !tt.ptr<bf16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+      ttng.tensormap_fenceproxy_acquire %48 : !tt.ptr<i8>
+      %49 = ttng.reinterpret_tensor_descriptor %48 : !tt.ptr<i8> to !tt.tensordesc<128x32xbf16, #shared1>
+      %50 = tt.get_program_id x {async_task_id = array<i32: 2>} : i32
+      %51:3 = scf.while (%arg22 = %true_6, %arg23 = %50, %arg24 = %c0_i64_4, %arg25 = %c0_i64_4) : (i1, i32, i64, i64) -> (i32, i64, i64) {
+        scf.condition(%arg22) {async_task_id = array<i32: 2>} %arg23, %arg24, %arg25 : i32, i64, i64
+      } do {
+      ^bb0(%arg22: i32, %arg23: i64, %arg24: i64):
+        %52 = arith.divsi %arg22, %c928_i32 {async_task_id = array<i32: 2>} : i32
+        %53 = arith.muli %52, %c16_i32 {async_task_id = array<i32: 2>} : i32
+        %54 = arith.subi %c32_i32, %53 {async_task_id = array<i32: 2>} : i32
+        %55 = arith.minsi %54, %c16_i32 {async_task_id = array<i32: 2>} : i32
+        %56 = arith.remsi %arg22, %55 {async_task_id = array<i32: 2>} : i32
+        %57 = arith.addi %53, %56 {async_task_id = array<i32: 2>} : i32
+        %58 = arith.remsi %arg22, %c928_i32 {async_task_id = array<i32: 2>} : i32
+        %59 = arith.divsi %58, %55 {async_task_id = array<i32: 2>} : i32
+        %60 = arith.muli %57, %c128_i32 {async_task_id = array<i32: 2>} : i32
+        %61 = arith.muli %59, %c128_i32 {async_task_id = array<i32: 2>} : i32
+        %62 = arith.divui %arg24, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %63 = arith.muli %62, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %64 = arith.subi %arg24, %63 {async_task_id = array<i32: 2>} : i64
+        %65 = arith.trunci %64 {async_task_id = array<i32: 2>} : i64 to i32
+        %66 = arith.andi %62, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %67 = arith.trunci %66 {async_task_id = array<i32: 2>} : i64 to i1
+        %68 = ttg.memdesc_index %arg14[%65] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %69 = ttg.memdesc_index %arg18[%65] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %70 = arith.extui %67 : i1 to i32
+        ttng.wait_barrier %69, %70 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 0 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %71 = ttng.async_tma_copy_local_to_global %49[%60, %61] %68 {async_task_id = array<i32: 2>} : !tt.tensordesc<128x32xbf16, #shared1>, !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable> -> !ttg.async.token
+        %72 = ttg.memdesc_index %arg19[%65] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %73 = arith.addi %61, %c32_i32 {async_task_id = array<i32: 2>} : i32
+        %74 = arith.addi %arg24, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %75 = arith.divui %74, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %76 = arith.muli %75, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %77 = arith.subi %74, %76 {async_task_id = array<i32: 2>} : i64
+        %78 = arith.trunci %77 {async_task_id = array<i32: 2>} : i64 to i32
+        %79 = arith.andi %75, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %80 = arith.trunci %79 {async_task_id = array<i32: 2>} : i64 to i1
+        %81 = ttg.memdesc_index %arg14[%78] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %82 = ttg.memdesc_index %arg18[%78] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %83 = arith.extui %80 : i1 to i32
+        ttng.wait_barrier %82, %83 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 0 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %84 = ttng.async_tma_copy_local_to_global %49[%60, %73] %81 {async_task_id = array<i32: 2>} : !tt.tensordesc<128x32xbf16, #shared1>, !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable> -> !ttg.async.token
+        %85 = ttg.memdesc_index %arg19[%78] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %86 = arith.addi %61, %c64_i32 {async_task_id = array<i32: 2>} : i32
+        %87 = arith.addi %arg24, %c2_i64_2 {async_task_id = array<i32: 2>} : i64
+        %88 = arith.divui %87, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %89 = arith.muli %88, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %90 = arith.subi %87, %89 {async_task_id = array<i32: 2>} : i64
+        %91 = arith.trunci %90 {async_task_id = array<i32: 2>} : i64 to i32
+        %92 = arith.andi %88, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %93 = arith.trunci %92 {async_task_id = array<i32: 2>} : i64 to i1
+        %94 = ttg.memdesc_index %arg14[%91] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %95 = ttg.memdesc_index %arg18[%91] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %96 = arith.extui %93 : i1 to i32
+        ttng.wait_barrier %95, %96 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 0 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %97 = ttng.async_tma_copy_local_to_global %49[%60, %86] %94 {async_task_id = array<i32: 2>} : !tt.tensordesc<128x32xbf16, #shared1>, !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable> -> !ttg.async.token
+        %98 = ttg.memdesc_index %arg19[%91] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %99 = arith.addi %61, %c96_i32 {async_task_id = array<i32: 2>} : i32
+        %100 = arith.addi %arg24, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %101 = arith.divui %100, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %102 = arith.muli %101, %c3_i64_3 {async_task_id = array<i32: 2>} : i64
+        %103 = arith.subi %100, %102 {async_task_id = array<i32: 2>} : i64
+        %104 = arith.trunci %103 {async_task_id = array<i32: 2>} : i64 to i32
+        %105 = arith.andi %101, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %106 = arith.trunci %105 {async_task_id = array<i32: 2>} : i64 to i1
+        %107 = arith.addi %arg24, %c4_i64_1 {async_task_id = array<i32: 2>} : i64
+        %108 = ttg.memdesc_index %arg14[%104] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable>
+        %109 = ttg.memdesc_index %arg18[%104] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %110 = arith.extui %106 : i1 to i32
+        ttng.async_tma_store_token_wait %71 , %72[%true_6]  {async_task_id = array<i32: 2>} : !ttg.async.token, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.wait_barrier %109, %110 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 0 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %111 = ttng.async_tma_copy_local_to_global %49[%60, %99] %108 {async_task_id = array<i32: 2>} : !tt.tensordesc<128x32xbf16, #shared1>, !ttg.memdesc<128x32xbf16, #shared1, #smem, mutable> -> !ttg.async.token
+        ttng.async_tma_store_token_wait %84 , %85[%true_6]  {async_task_id = array<i32: 2>} : !ttg.async.token, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.async_tma_store_token_wait %97 , %98[%true_6]  {async_task_id = array<i32: 2>} : !ttg.async.token, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %112 = ttg.memdesc_index %arg19[%104] {async_task_id = array<i32: 2>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.async_tma_store_token_wait %111 , %112[%true_6]  {async_task_id = array<i32: 2>} : !ttg.async.token, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %113 = arith.divui %arg23, %c4_i64_1 {async_task_id = array<i32: 2>} : i64
+        %114 = arith.muli %113, %c4_i64_1 {async_task_id = array<i32: 2>} : i64
+        %115 = arith.subi %arg23, %114 {async_task_id = array<i32: 2>} : i64
+        %116 = arith.trunci %115 {async_task_id = array<i32: 2>} : i64 to i32
+        %117 = arith.andi %113, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        %118 = arith.trunci %117 {async_task_id = array<i32: 2>} : i64 to i1
+        %119 = ttg.memdesc_index %arg12[%116] {async_task_id = array<i32: 2>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %120 = ttg.memdesc_index %arg20[%116] {async_task_id = array<i32: 2>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %121 = arith.extui %118 : i1 to i32
+        ttng.wait_barrier %120, %121 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %122 = ttg.local_load %119 {async_task_id = array<i32: 2>} : !ttg.memdesc<1xi64, #shared, #smem, mutable> -> tensor<1xi64, #blocked1>
+        %123 = ttg.memdesc_index %arg21[%116] {async_task_id = array<i32: 2>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %123, 1 {async_task_id = array<i32: 2>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %124 = tt.unsplat %122 {async_task_id = array<i32: 2>} : tensor<1xi64, #blocked1>
+        %125 = arith.shrui %124, %c63_i64_5 {async_task_id = array<i32: 2>} : i64
+        %126 = arith.trunci %125 {async_task_id = array<i32: 2>} : i64 to i1
+        %127 = arith.andi %124, %c2147483647_i64 {async_task_id = array<i32: 2>} : i64
+        %128 = arith.trunci %127 {async_task_id = array<i32: 2>} : i64 to i32
+        %129 = arith.addi %arg23, %c1_i64_7 {async_task_id = array<i32: 2>} : i64
+        scf.yield {async_task_id = array<i32: 2>} %126, %128, %129, %107 : i1, i32, i64, i64
+      } attributes {async_task_id = array<i32: 2>, tt.data_partition_factor = 1 : i32, tt.separate_epilogue_store = true, tt.smem_operand_ring_first = true, tt.tile_prefetch_depth = 4 : i32, tt.warp_specialize, ttg.clc_persistent, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32, 0 : i32], ttg.partition.types = ["epilogue", "gemm", "epilogue_store", "load"], ttg.warp_specialize.tag = 0 : i32}
+      ttng.async_tma_store_wait {async_task_id = array<i32: 2>, pendings = 0 : i32}
+      ttg.warp_return
+    }
+    partition2(%arg4: !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>, %arg5: !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable>, %arg6: !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable>, %arg7: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg8: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg9: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg10: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg11: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg12: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg13: !tt.ptr<bf16>, %arg14: !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable>, %arg15: !tt.ptr<bf16>, %arg16: !tt.ptr<bf16>, %arg17: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg18: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg19: !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, %arg20: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, %arg21: !ttg.memdesc<4x1xi64, #shared, #smem, mutable>) num_warps(1) {
+      %c14848_i64 = arith.constant 14848 : i64
+      %c26368_i64 = arith.constant 26368 : i64
+      %c4_i64_0 = arith.constant {async_task_id = array<i32: 3>} 4 : i64
+      %c3_i64_1 = arith.constant {async_task_id = array<i32: 3>} 3 : i64
+      %c0_i64_2 = arith.constant {async_task_id = array<i32: 3>} 0 : i64
+      %c2147483647_i64 = arith.constant {async_task_id = array<i32: 3>} 2147483647 : i64
+      %c63_i64_3 = arith.constant {async_task_id = array<i32: 3>} 63 : i64
+      %c32_i32 = arith.constant {async_task_id = array<i32: 3>} 32 : i32
+      %c0_i32_4 = arith.constant {async_task_id = array<i32: 3>} 0 : i32
+      %c206_i32 = arith.constant {async_task_id = array<i32: 3>} 206 : i32
+      %c928_i32 = arith.constant {async_task_id = array<i32: 3>} 928 : i32
+      %c64_i32 = arith.constant {async_task_id = array<i32: 3>} 64 : i32
+      %c128_i32 = arith.constant {async_task_id = array<i32: 3>} 128 : i32
+      %true_5 = arith.constant {async_task_id = array<i32: 3>} true
+      %c16_i32 = arith.constant {async_task_id = array<i32: 3>} 16 : i32
+      %c1_i32_6 = arith.constant {async_task_id = array<i32: 3>} 1 : i32
+      %c13184_i32 = arith.constant {async_task_id = array<i32: 3>} 13184 : i32
+      %c4096_i32 = arith.constant {async_task_id = array<i32: 3>} 4096 : i32
+      %c7424_i32 = arith.constant {async_task_id = array<i32: 3>} 7424 : i32
+      %c1_i64_7 = arith.constant {async_task_id = array<i32: 3>} 1 : i64
+      %48 = ttg.global_scratch_alloc {alignment = 128 : i32, nbytes = 128 : i32} : !tt.ptr<i8>
+      ttng.tensormap_create %48, %arg15, [%c64_i32, %c128_i32], [%c13184_i32, %c4096_i32], [%c26368_i64], [%c1_i32_6, %c1_i32_6] {elem_type = 10 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 3 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<bf16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+      %49 = ttg.global_scratch_alloc {alignment = 128 : i32, nbytes = 128 : i32} : !tt.ptr<i8>
+      ttng.tensormap_create %49, %arg16, [%c64_i32, %c64_i32], [%c7424_i32, %c13184_i32], [%c14848_i64], [%c1_i32_6, %c1_i32_6] {elem_type = 10 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 3 : i32, ttng.batched_release} : (!tt.ptr<i8>, !tt.ptr<bf16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+      ttng.tensormap_fenceproxy_acquire %48 : !tt.ptr<i8>
+      %50 = ttng.reinterpret_tensor_descriptor %48 : !tt.ptr<i8> to !tt.tensordesc<128x64xbf16, #shared2>
+      ttng.tensormap_fenceproxy_acquire %49 : !tt.ptr<i8>
+      %51 = ttng.reinterpret_tensor_descriptor %49 : !tt.ptr<i8> to !tt.tensordesc<64x128xbf16, #shared2>
+      %52 = tt.get_program_id x {async_task_id = array<i32: 3>} : i32
+      %53 = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #shared, #smem, mutable>
+      %54 = ttg.local_alloc : () -> !ttg.memdesc<1x1xi64, #shared, #smem, mutable>
+      %55 = ttg.memdesc_index %54[%c0_i32_4] : !ttg.memdesc<1x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      ttng.init_barrier %55, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      %56:4 = scf.while (%arg22 = %true_5, %arg23 = %52, %arg24 = %c0_i64_2, %arg25 = %c0_i64_2, %arg26 = %c0_i32_4) : (i1, i32, i64, i64, i32) -> (i32, i64, i64, i32) {
+        scf.condition(%arg22) {async_task_id = array<i32: 3>} %arg23, %arg24, %arg25, %arg26 : i32, i64, i64, i32
+      } do {
+      ^bb0(%arg22: i32, %arg23: i64, %arg24: i64, %arg25: i32):
+        ttng.barrier_expect %55, 16, %true_5 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.clc_try_cancel %53, %55 : !ttg.memdesc<2xi64, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %57 = arith.divsi %arg22, %c928_i32 {async_task_id = array<i32: 3>} : i32
+        %58 = arith.muli %57, %c16_i32 {async_task_id = array<i32: 3>} : i32
+        %59 = arith.subi %c32_i32, %58 {async_task_id = array<i32: 3>} : i32
+        %60 = arith.minsi %59, %c16_i32 {async_task_id = array<i32: 3>} : i32
+        %61 = arith.remsi %arg22, %60 {async_task_id = array<i32: 3>} : i32
+        %62 = arith.addi %58, %61 {async_task_id = array<i32: 3>} : i32
+        %63 = arith.remsi %arg22, %c928_i32 {async_task_id = array<i32: 3>} : i32
+        %64 = arith.divsi %63, %60 {async_task_id = array<i32: 3>} : i32
+        %65 = arith.muli %62, %c128_i32 {async_task_id = array<i32: 3>} : i32
+        %66 = arith.muli %64, %c128_i32 {async_task_id = array<i32: 3>} : i32
+        %67 = scf.for %arg26 = %c0_i32_4 to %c206_i32 step %c1_i32_6 iter_args(%arg27 = %arg24) -> (i64)  : i32 {
+          %95 = arith.muli %arg26, %c64_i32 {async_task_id = array<i32: 3>} : i32
+          %96 = arith.divui %arg27, %c3_i64_1 {async_task_id = array<i32: 3>} : i64
+          %97 = arith.muli %96, %c3_i64_1 {async_task_id = array<i32: 3>} : i64
+          %98 = arith.subi %arg27, %97 {async_task_id = array<i32: 3>} : i64
+          %99 = arith.trunci %98 {async_task_id = array<i32: 3>} : i64 to i32
+          %100 = arith.andi %96, %c1_i64_7 {async_task_id = array<i32: 3>} : i64
+          %101 = arith.trunci %100 {async_task_id = array<i32: 3>} : i64 to i1
+          %102 = ttg.memdesc_index %arg7[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %103 = arith.xori %101, %true_5 {async_task_id = array<i32: 3>} : i1
+          %104 = arith.extui %103 {async_task_id = array<i32: 3>} : i1 to i32
+          ttng.wait_barrier %102, %104 {async_task_id = array<i32: 3>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 2>, direction = "backward", dstTask = 1 : i32, guardedBufferIds = array<i32: 4>, maxRegionId = 2 : i32, minRegionId = 2 : i32, parentId = 2 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %105 = ttg.memdesc_index %arg8[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          ttng.barrier_expect %105, 16384 {async_task_id = array<i32: 3>}, %true_5 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %106 = ttg.memdesc_index %arg5[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared2, #smem, mutable>
+          ttng.async_tma_copy_global_to_local %50[%65, %95] %106, %105, %true_5 {async_task_id = array<i32: 3>} : !tt.tensordesc<128x64xbf16, #shared2>, !ttg.memdesc<1xi64, #shared, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared2, #smem, mutable>
+          %107 = ttg.memdesc_index %arg9[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          ttng.wait_barrier %107, %104 {async_task_id = array<i32: 3>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 2>, direction = "backward", dstTask = 1 : i32, guardedBufferIds = array<i32: 5>, maxRegionId = 2 : i32, minRegionId = 2 : i32, parentId = 2 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %108 = ttg.memdesc_index %arg10[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          ttng.barrier_expect %108, 16384 {async_task_id = array<i32: 3>}, %true_5 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+          %109 = ttg.memdesc_index %arg6[%99] {async_task_id = array<i32: 3>} : !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable> -> !ttg.memdesc<64x128xbf16, #shared2, #smem, mutable>
+          ttng.async_tma_copy_global_to_local %51[%95, %66] %109, %108, %true_5 {async_task_id = array<i32: 3>} : !tt.tensordesc<64x128xbf16, #shared2>, !ttg.memdesc<1xi64, #shared, #smem, mutable> -> !ttg.memdesc<64x128xbf16, #shared2, #smem, mutable>
+          %110 = arith.addi %arg27, %c1_i64_7 {async_task_id = array<i32: 3>} : i64
+          scf.yield {async_task_id = array<i32: 3>} %110 : i64
+        } {async_task_id = array<i32: 3>, tt.warp_specialize}
+        ttng.wait_barrier %55, %arg25 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %68 = ttng.clc_load_result %53 : !ttg.memdesc<2xi64, #shared, #smem, mutable> -> i128
+        %69 = ttng.clc_is_canceled %68 : i128 -> i1
+        %70 = ttng.clc_get_program_id %68, x : i128 -> i32
+        %71 = arith.extui %69 {async_task_id = array<i32: 3>} : i1 to i64
+        %72 = arith.shli %71, %c63_i64_3 {async_task_id = array<i32: 3>} : i64
+        %73 = arith.extui %70 {async_task_id = array<i32: 3>} : i32 to i64
+        %74 = arith.ori %72, %73 {async_task_id = array<i32: 3>} : i64
+        %75 = tt.splat %74 {async_task_id = array<i32: 3>} : i64 -> tensor<1xi64, #blocked1>
+        %76 = arith.divui %arg23, %c4_i64_0 {async_task_id = array<i32: 3>} : i64
+        %77 = arith.muli %76, %c4_i64_0 {async_task_id = array<i32: 3>} : i64
+        %78 = arith.subi %arg23, %77 {async_task_id = array<i32: 3>} : i64
+        %79 = arith.trunci %78 {async_task_id = array<i32: 3>} : i64 to i32
+        %80 = ttg.memdesc_index %arg12[%79] {async_task_id = array<i32: 3>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %81 = arith.andi %76, %c1_i64_7 {async_task_id = array<i32: 3>} : i64
+        %82 = arith.trunci %81 {async_task_id = array<i32: 3>} : i64 to i1
+        %83 = ttg.memdesc_index %arg21[%79] {async_task_id = array<i32: 3>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %84 = arith.xori %82, %true_5 : i1
+        %85 = arith.extui %84 : i1 to i32
+        ttng.wait_barrier %83, %85 {async_task_id = array<i32: 3>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 2>, dstTask = 0 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttg.local_store %75, %80 {async_task_id = array<i32: 3>} : tensor<1xi64, #blocked1> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %86 = ttg.memdesc_index %arg20[%79] {async_task_id = array<i32: 3>} : !ttg.memdesc<4x1xi64, #shared, #smem, mutable> -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        ttng.arrive_barrier %86, 1 {async_task_id = array<i32: 3>, constraints = {WSBarrier = {channelGraph = array<i32: 0, 1, 2>, dstTask = 0 : i32, guardedBufferIds = array<i32: 6>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+        %87 = ttg.local_load %80 {async_task_id = array<i32: 3>} : !ttg.memdesc<1xi64, #shared, #smem, mutable> -> tensor<1xi64, #blocked1>
+        %88 = tt.unsplat %87 {async_task_id = array<i32: 3>} : tensor<1xi64, #blocked1>
+        %89 = arith.shrui %88, %c63_i64_3 {async_task_id = array<i32: 3>} : i64
+        %90 = arith.trunci %89 {async_task_id = array<i32: 3>} : i64 to i1
+        %91 = arith.andi %88, %c2147483647_i64 {async_task_id = array<i32: 3>} : i64
+        %92 = arith.trunci %91 {async_task_id = array<i32: 3>} : i64 to i32
+        %93 = arith.addi %arg23, %c1_i64_7 {async_task_id = array<i32: 3>} : i64
+        %94 = arith.xori %arg25, %c1_i32_6 : i32
+        scf.yield {async_task_id = array<i32: 3>} %90, %92, %93, %67, %94 : i1, i32, i64, i64, i32
+      } attributes {async_task_id = array<i32: 3>, tt.data_partition_factor = 1 : i32, tt.separate_epilogue_store = true, tt.smem_operand_ring_first = true, tt.tile_prefetch_depth = 4 : i32, tt.warp_specialize, ttg.clc_persistent, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32, 0 : i32], ttg.partition.types = ["epilogue", "gemm", "epilogue_store", "load"], ttg.warp_specialize.tag = 0 : i32}
+      ttng.inval_barrier %55 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      ttg.local_dealloc %54 : !ttg.memdesc<1x1xi64, #shared, #smem, mutable>
+      ttg.warp_return
+    } : (!ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<3x128x64xbf16, #shared2, #smem, mutable>, !ttg.memdesc<3x64x128xbf16, #shared2, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, !tt.ptr<bf16>, !ttg.memdesc<3x128x32xbf16, #shared1, #smem, mutable>, !tt.ptr<bf16>, !tt.ptr<bf16>, !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<3x1xi64, #shared, #smem, mutable>, !ttg.memdesc<4x1xi64, #shared, #smem, mutable>, !ttg.memdesc<4x1xi64, #shared, #smem, mutable>) -> ()
+    ttng.inval_barrier %9 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %10 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %11 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %13 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %14 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %15 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %2 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %3 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %5 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %6 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %7 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %17 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %18 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %19 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %20 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %22 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %23 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %24 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %25 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %28 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %30 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %32 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %29 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %31 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %33 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %36 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %38 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %40 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %42 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %37 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %39 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %41 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.inval_barrier %43 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.return
+  }
+}

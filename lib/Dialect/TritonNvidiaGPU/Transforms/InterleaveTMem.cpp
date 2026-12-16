@@ -23,6 +23,11 @@ inline bool isWSBarrierReorderEnabled() {
   return !disableReorder;
 }
 
+#define GEN_PASS_DEF_TRITONNVIDIAGPUINTERLEAVETMEMPASS
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
+
+namespace {
+
 // SES (separate epilogue store) under a CLC persistent tile loop: the
 // epilogue's TMEM loads stay grouped ahead of the accumulator release, because
 // the per-subtile waits on the store partition's staging slots sit in the same
@@ -31,19 +36,18 @@ inline bool isWSBarrierReorderEnabled() {
 // STL in the epilogue). When it relieves real register pressure, the load
 // chain, with the release it carries, may sink past waits on TMA store-staging
 // buffers. TRITON_DISABLE_SES_CLC_SINK=1 turns this off.
-inline bool isSesClcSinkEnabled() {
+bool isSesClcSinkEnabled() {
   return !triton::tools::getBoolEnv("TRITON_DISABLE_SES_CLC_SINK");
 }
 
-// The CLC persistent tile loop around `op`, if it prefetches tiles and has a
-// separate epilogue store partition.
-inline Operation *getSesClcTileLoop(Operation *op) {
+// The CLC persistent tile loop around `op`, if it has a separate epilogue
+// store partition.
+Operation *getSesClcTileLoop(Operation *op) {
   for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
     if (!p->hasAttr("ttg.clc_persistent"))
       continue;
-    auto depth = p->getAttrOfType<IntegerAttr>("tt.tile_prefetch_depth");
     auto ses = p->getAttrOfType<BoolAttr>("tt.separate_epilogue_store");
-    return depth && depth.getInt() >= 1 && ses && ses.getValue() ? p : nullptr;
+    return ses && ses.getValue() ? p : nullptr;
   }
   return nullptr;
 }
@@ -56,7 +60,7 @@ inline Operation *getSesClcTileLoop(Operation *op) {
 // registers anyway.
 constexpr int64_t kSesClcSinkMinRegsPerThread = 128;
 
-inline bool sesClcSinkRelievesPressure(Value buffer, Operation *load) {
+bool sesClcSinkRelievesPressure(Value buffer, Operation *load) {
   auto idx = getMemDescBufferIndex(buffer);
   if (!idx)
     return false;
@@ -75,7 +79,7 @@ inline bool sesClcSinkRelievesPressure(Value buffer, Operation *load) {
 
 // buffer.id of the allocation `v` views, looking through memdesc views and
 // warp_specialize captures; -1 when it has none.
-inline int64_t getAllocBufferId(Value v) {
+int64_t getAllocBufferId(Value v) {
   Value root = getMemDescRoot(v);
   Value resolved = ttg::resolveWarpSpecializeCapture(root);
   if (resolved != root)
@@ -86,14 +90,14 @@ inline int64_t getAllocBufferId(Value v) {
   return -1;
 }
 
-inline std::optional<int32_t> getSingleAsyncTaskId(Operation *op) {
+std::optional<int32_t> getSingleAsyncTaskId(Operation *op) {
   auto ids = op->getAttrOfType<DenseI32ArrayAttr>("async_task_id");
   if (!ids || ids.size() != 1)
     return std::nullopt;
   return ids.asArrayRef().front();
 }
 
-inline bool isEpilogueStorePartition(Operation *op, int32_t task) {
+bool isEpilogueStorePartition(Operation *op, int32_t task) {
   auto ws = op->getParentOfType<ttg::WarpSpecializeOp>();
   auto types =
       ws ? ws->getAttrOfType<ArrayAttr>("ttg.partition.types") : nullptr;
@@ -242,11 +246,6 @@ struct SesClcSinkInfo {
     });
   }
 };
-
-#define GEN_PASS_DEF_TRITONNVIDIAGPUINTERLEAVETMEMPASS
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
-
-namespace {
 
 // If we don't know the effects of the op, we add all possible effects.
 void addAllValuelessEffects(
