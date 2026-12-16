@@ -335,22 +335,23 @@ def _serving_finalize_kernel(EXPERT_OUT, TOPK_WEIGHTS, TOPK_IDS, WEIGHT, OUTPUT,
 
 
 @requires_gfx1250
-def test_moe_mxfp4_w4a4_finalize_matches_serving():
+@pytest.mark.parametrize("id_range", [2, 1], ids=["half_local", "all_local"])
+def test_moe_mxfp4_w4a4_finalize_matches_serving(id_range):
     """The prepared paths' finalize against serving's post-expert norm + weighted sum on the same expert rows (slot
-    rows t * topk + j)."""
+    rows t * topk + j). With every slot local, most tokens sum eight terms, so the summation order shows."""
     T, start = 96, 32
     gen = torch.Generator(device="cuda").manual_seed(11)
     y = (torch.randn(T * _TOPK, _H, device="cuda", generator=gen) * 0.3).to(torch.bfloat16)
     norm = (torch.rand(_H, device="cuda", generator=gen) + 0.5).to(torch.bfloat16)
-    ids = torch.randint(0, 2 * _E + start, (T, _TOPK), device="cuda", dtype=torch.int32, generator=gen)
+    lo = 0 if id_range == 2 else start
+    ids = torch.randint(lo, id_range * _E + start, (T, _TOPK), device="cuda", dtype=torch.int32, generator=gen)
     wts = torch.softmax(torch.randn(T, _TOPK, device="cuda", generator=gen), -1)
     want = torch.empty(T, _H, dtype=torch.bfloat16, device="cuda")
     _serving_finalize_kernel[(T, )](y, wts, ids, norm, want, 1e-6, start, _E, H=_H, K=_TOPK,
                                     BLOCK_H=triton.next_power_of_2(_H), num_warps=8)
     got = torch.empty_like(want)
-    gfx1250_w4a4._finalize_sorted_kernel[(T, )](y, norm, wts, ids, ids, ids, got, _H, start, _E, 1e-6, 0.0, TOP_K=_TOPK,
-                                                HAS_NORM=True, BLOCK_H=triton.next_power_of_2(_H), SLOT_ROWS=True,
-                                                num_warps=8)
+    gfx1250_w4a4._finalize(T, y, norm, wts, ids, ids, ids, got, _H, start, _E, 1e-6, 0.0, TOP_K=_TOPK, HAS_NORM=True,
+                           BLOCK_H=triton.next_power_of_2(_H), SLOT_ROWS=True)
     diff = (got.float() - want.float()).abs()
     print(f"finalize vs serving: {(diff > 0).float().mean().item():.2e} of "
           f"outputs differ, max {diff.max().item():.3e}")
