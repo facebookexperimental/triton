@@ -367,6 +367,8 @@ def _grouped_gemm_tile_generic(
     NUM_STAGES: tl.constexpr,
     HAS_K_TAIL: tl.constexpr,
     INPUT_CONTIGUITY: tl.constexpr = 1,
+    A_CACHE: tl.constexpr = "",
+    B_CACHE: tl.constexpr = "",
 ):
     """One [BLOCK_SIZE_M, BLOCK_SIZE_N] output tile, compiler-pipelined.
 
@@ -391,8 +393,8 @@ def _grouped_gemm_tile_generic(
 
     n_full = gk // BLOCK_SIZE_K
     for _ in tl.range(0, n_full, num_stages=NUM_STAGES):
-        a = tl.load(a_ptrs)
-        b = tl.load(b_ptrs)
+        a = tl.load(a_ptrs, cache_modifier=A_CACHE)
+        b = tl.load(b_ptrs, cache_modifier=B_CACHE)
         acc = tl.dot(a, b, acc, allow_tf32=False)
         a_ptrs += BLOCK_SIZE_K
         b_ptrs += BLOCK_SIZE_K
@@ -454,6 +456,8 @@ def grouped_gemm_kernel(
     WIDE_SCHEDULER: tl.constexpr = False,
     OUTPUT_CONTIGUITY: tl.constexpr = 1,
     K_CONTIGUITY: tl.constexpr = 1,
+    A_CACHE: tl.constexpr = "",
+    B_CACHE: tl.constexpr = "",
     REBASE_INPUTS: tl.constexpr = True,
     WIDE_OUTPUT: tl.constexpr = True,
 ):
@@ -601,6 +605,8 @@ def grouped_gemm_kernel(
                     NUM_STAGES=NUM_STAGES,
                     HAS_K_TAIL=HAS_K_TAIL,
                     INPUT_CONTIGUITY=INPUT_CONTIGUITY,
+                    A_CACHE=A_CACHE,
+                    B_CACHE=B_CACHE,
                 )
 
             # Program p owns tiles p, p+NUM_SM, p+2*NUM_SM, and so on
@@ -699,6 +705,25 @@ def _pick_config(shapes, device, *, allow_quadrant=True):
     the winner.
     """
     nsm = _num_sms(device)
+
+    generic = {"GROUP_SIZE_M": 8, "NUM_BUFFERS": 2, "XCD_CHUNK": 16, "TILE_MODE": 1}
+    max_m = max(M for M, _, _ in shapes)
+    max_n = max(N for _, N, _ in shapes)
+    min_k = min(K for _, _, K in shapes)
+
+    # Streaming regime (decode-style MoE): one operand fits a single 16/32-row
+    # tile, so the other operand is read from HBM exactly once and the call is
+    # HBM-bound. Use the thinnest tile that covers the short side (no padded
+    # MFMA rows, minimal duplicate loads), a deep BK so each CU keeps many
+    # bytes in flight (one wave sustains only ~11-12 B/clk from HBM), and
+    # non-temporal loads for the streamed operand (+9.5-16% HBM read BW,
+    # MB-buffer nt). Only when every K has room for a 256-wide K step.
+    if min_k >= 512 and min(max_m, max_n) <= 32:
+        short = 16 if min(max_m, max_n) <= 16 else 32
+        cfg = {**generic, "BLOCK_SIZE_K": 256, "num_warps": 4, "NUM_STAGES": 3}
+        if max_m <= max_n:
+            return {**cfg, "BLOCK_SIZE_M": short, "BLOCK_SIZE_N": 64, "B_CACHE": ".cg"}
+        return {**cfg, "BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": short, "A_CACHE": ".cg"}
 
     def entry(bm, bn, rate, cfg):
         tiles = sum(_cdiv(M, bm) * _cdiv(N, bn) for (M, N, _) in shapes)
@@ -847,6 +872,8 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
                     WIDE_OUTPUT=cfg.get("WIDE_OUTPUT", True),
                     OUTPUT_CONTIGUITY=cfg.get("OUTPUT_CONTIGUITY", 1),
                     K_CONTIGUITY=cfg.get("K_CONTIGUITY", 1),
+                    A_CACHE=cfg.get("A_CACHE", ""),
+                    B_CACHE=cfg.get("B_CACHE", ""),
                     num_warps=cfg["num_warps"],
                     num_stages=1,
                     matrix_instr_nonkdim=16,
