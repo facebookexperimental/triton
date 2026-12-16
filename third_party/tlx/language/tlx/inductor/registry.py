@@ -68,6 +68,7 @@ from ..hw import resources
 from ..hw.resources import BLACKWELL_LIMITS, BlackwellWSGemmConfig, validate_config
 from ..hw.target import current_target, is_rocm
 from . import tlx_config
+from .baddbmm_to_addmm import register_baddbmm_to_addmm
 from .codegen import codegen_async_tma_store
 from .fusion import _is_tlx_choice
 from .passes.layernorm_bwd import register_layernorm_bwd
@@ -4949,3 +4950,5 @@ register_layernorm_bwd()
 
 # Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
 register_stacked_gelu()
+
+register_baddbmm_to_addmm()
