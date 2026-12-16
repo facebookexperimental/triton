@@ -6799,7 +6799,6 @@ def _prefix_ds_producer_body(Q, K, V, DO, Delta, KVGlobalStart, QStart, DQScratc
                     do_slot = current_slot
                     q_view = tlx.local_view(q_buffers, current_slot)
                     do_view = tlx.local_view(do_buffers, do_slot)
-                    offs_m = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
                     current_ds_slot = m_block % 2
                     current_ds = tlx.local_view(ds_buffers, current_ds_slot)
                     score_0 = tlx.zeros((BLOCK_N // 4, BLOCK_M), tl.float32, layout=mma_nm)
@@ -6867,12 +6866,6 @@ def _prefix_ds_producer_body(Q, K, V, DO, Delta, KVGlobalStart, QStart, DQScratc
                     do_nd_2 = tlx.extract_slice(do_nd, [BLOCK_M, 32], [0, 64])
                     do_nd_3 = tlx.extract_slice(do_nd, [BLOCK_M, 32], [0, 96])
                     p_pair_first = tlx.zeros((BLOCK_N // 4, BLOCK_M), tl.float32, layout=mma_nm)
-                    # Each all-ones halfword preserves one BF16 bit pattern;
-                    # a zero halfword gives exact positive zero, even for NaN/Inf.
-                    ds_q_mask = tlx.require_layout(
-                        tl.broadcast_to(
-                            tl.where(offs_m[None, :] < q_len, 65535, 0).to(tl.uint16), (BLOCK_N // 4, BLOCK_M)), mma_nm,
-                        pin=False)
                     for n64_index in tl.static_range(0, 4):
                         v_nm64 = tlx.extract_slice(v_nm, [BLOCK_N // 4, D], [n64_index * (BLOCK_N // 4), 0])
                         if n64_index == 0:
@@ -6889,7 +6882,8 @@ def _prefix_ds_producer_body(Q, K, V, DO, Delta, KVGlobalStart, QStart, DQScratc
                                                    pin=False)
                         qk_scale64 = tlx.require_layout(
                             tl.full((BLOCK_N // 4, BLOCK_M), SM_SCALE * log2e, dtype=tl.float32), mma_nm, pin=False)
-                        scores64 = score64 * qk_scale64 - lse64
+                        # The AMD codegen LLVM no longer contracts this multiply-subtract.
+                        scores64 = tl.fma(score64, qk_scale64, -lse64)
                         n64_rows = n64_index * (BLOCK_N // 4) + tl.arange(0, BLOCK_N // 4)
                         p64 = tlx.require_layout(tl.math.exp2(scores64), mma_nm, pin=False)
                         delta64 = tlx.require_layout(tl.broadcast_to(delta[None, :], (BLOCK_N // 4, BLOCK_M)), mma_nm,
@@ -6899,14 +6893,11 @@ def _prefix_ds_producer_body(Q, K, V, DO, Delta, KVGlobalStart, QStart, DQScratc
                                                       [BLOCK_N // 4, BLOCK_M])
                         ds64_bf16 = ds64.to(tl.bfloat16)
                         tlx.local_store(ds64_shared, ds64_bf16)
-                        ds_kv_mask = tlx.require_layout(
-                            tl.broadcast_to(
-                                tl.where(n64_rows[:, None] < kv_valid_rows, 65535, 0).to(tl.uint16),
-                                (BLOCK_N // 4, BLOCK_M)), mma_nm, pin=False)
-                        # Plain integer ANDs let LLVM track MFMA hazards; opaque inline asm here
-                        # receives a worst-case 18-cycle wait after every MFMA.
-                        ds_publish = (ds64_bf16.to(tl.uint16, bitcast=True) & ds_q_mask & ds_kv_mask).to(
-                            tl.bfloat16, bitcast=True)
+                        # Zero the KV columns past the sequence; a select gives exact positive zero, even for
+                        # NaN/Inf. Query rows past q_len need no mask: their Q/dO/statistics load as zero, which
+                        # makes those dS rows exactly zero for finite K and V.
+                        ds_publish = tlx.require_layout(
+                            tl.where(n64_rows[:, None] < kv_valid_rows, ds64, 0.0).to(tl.bfloat16), mma_nm, pin=False)
                         ds_local_q = tl.arange(0, BLOCK_M)
                         ds_offsets = n64_rows[:, None] * BLOCK_M + ds_local_q[None, :]
                         ds_offsets = tlx.require_layout(ds_offsets.to(tl.int32), mma_nm, pin=False)
