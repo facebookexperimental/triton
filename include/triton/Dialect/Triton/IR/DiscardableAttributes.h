@@ -19,7 +19,6 @@ inline constexpr StringLiteral kRhsBufferDepthAttrName = "tt.rhs_buffer_depth";
 inline constexpr StringLiteral kRequestedBufferDepthAttrName =
     "tt.requested_buffer_depth";
 
-
 enum class AutoWSLoopAttrPropagation {
   NotForwarded,
   ForwardToInnerLoop,
