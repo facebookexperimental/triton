@@ -4108,10 +4108,11 @@ class range(AutoWSLoopOptions):
         accumulator. Requires ``ctas_per_cga`` to be set in the kernel
         launch config (e.g., via ``triton.Config``). Only supported on
         SM90+ (Hopper/Blackwell) GPUs.
-    :param tile_prefetch_depth: For a dynamic persistent loop (``tl.condition``
-        over a CLC scheduler or a tile counter), how many tile ids the owner
-        partition may publish ahead of the other partitions. Overrides
-        ``TRITON_WS_TILE_PREFETCH_DEPTH`` for this loop; must be positive.
+    :param tile_prefetch_depth: ``tl.condition`` only (``tl.range`` rejects it).
+        For a dynamic persistent loop over a CLC scheduler or a tile counter,
+        how many tile ids the owner partition may publish ahead of the other
+        partitions, in [1, 64]. Overrides ``TRITON_WS_TILE_PREFETCH_DEPTH`` for
+        this loop.
     :param disable_licm: Tells the compiler it shouldn't hoist loop invariant
         code outside the loop. This is often useful to avoid creating long liveranges
         within a loop.
