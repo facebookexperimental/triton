@@ -1,6 +1,6 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=84' | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// XFAIL: *
+// XFAIL reason: main-only IR syntax: ttng.user_named_barrier_id
 // Both modules must lower cleanly. Assert that directly on stderr too: a
 // diagnostic here would mean allocation rejected a legal kernel.
 // RUN: triton-opt %s -split-input-file --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=84' 2>&1 | FileCheck %s --check-prefix=NODIAG
