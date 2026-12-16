@@ -296,3 +296,128 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A persistent reduction (no TMEM accumulator) scales an [8, 128] f32 tile by a
+// broadcast [1, 128] row, reduced from an Inductor norm kernel. Converting the
+// row is 8x cheaper than converting the tile into the row's layout.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 2], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [2, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [2, 1], order = [0, 1]}>
+#blocked4 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 2], order = [0, 1]}>
+#blocked5 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [2, 1], order = [1, 0]}>
+#blocked6 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 2], order = [0, 1]}>
+#blocked7 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [1, 2], order = [1, 0]}>
+module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32, ttg.use_meta_ws = false} {
+  // CHECK-LABEL: @tile_times_broadcast_row
+  // CHECK-NOT: ttg.convert_layout {{.*}} : tensor<8x128xf32
+  // CHECK: ttg.convert_layout {{.*}} : tensor<1x128xf32
+  // CHECK-NOT: ttg.convert_layout {{.*}} : tensor<8x128xf32
+  // CHECK: tt.return
+  tt.func public @tile_times_broadcast_row(%in_out_ptr0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %in_ptr0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %in_ptr1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %in_ptr2: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %in_ptr3: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %out_ptr1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %xnumel: i32 {tt.divisibility = 16 : i32}, %r0_numel: i32 {tt.divisibility = 16 : i32}) attributes {noinline = false} {
+    %cst = arith.constant dense<0.000000e+00> : tensor<8x128xbf16, #blocked>
+    %cst_0 = arith.constant dense<1.280000e+02> : tensor<8x1xf32, #blocked1>
+    %cst_1 = arith.constant dense<0.000000e+00> : tensor<8x128xf32, #blocked>
+    %cst_2 = arith.constant dense<128> : tensor<8x1xi32, #blocked1>
+    %xmask = arith.constant dense<733312> : tensor<8x1xi32, #blocked1>
+    %xoffset = arith.constant 8 : i32
+    %xoffset_3 = tt.get_program_id x : i32
+    %xoffset_4 = arith.muli %xoffset_3, %xoffset : i32
+    %xindex = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32, #blocked2>
+    %xindex_5 = ttg.convert_layout %xindex : tensor<8xi32, #blocked2> -> tensor<8xi32, #ttg.slice<{dim = 1, parent = #blocked3}>>
+    %xindex_6 = tt.expand_dims %xindex_5 {axis = 1 : i32} : tensor<8xi32, #ttg.slice<{dim = 1, parent = #blocked3}>> -> tensor<8x1xi32, #blocked3>
+    %xindex_7 = ttg.convert_layout %xindex_6 : tensor<8x1xi32, #blocked3> -> tensor<8x1xi32, #blocked1>
+    %xindex_8 = tt.splat %xoffset_4 : i32 -> tensor<8x1xi32, #blocked1>
+    %xindex_9 = arith.addi %xindex_8, %xindex_7 : tensor<8x1xi32, #blocked1>
+    %xmask_10 = arith.cmpi slt, %xindex_9, %xmask : tensor<8x1xi32, #blocked1>
+    %r0_index = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked2>
+    %r0_index_11 = ttg.convert_layout %r0_index : tensor<128xi32, #blocked2> -> tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked4}>>
+    %r0_index_12 = tt.expand_dims %r0_index_11 {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked4}>> -> tensor<1x128xi32, #blocked4>
+    %tmp13 = ttg.convert_layout %r0_index_12 : tensor<1x128xi32, #blocked4> -> tensor<1x128xi32, #blocked>
+    %tmp0 = ttg.convert_layout %r0_index_12 : tensor<1x128xi32, #blocked4> -> tensor<1x128xi32, #blocked>
+    %tmp0_13 = arith.muli %xindex_9, %cst_2 : tensor<8x1xi32, #blocked1>
+    %tmp0_14 = tt.broadcast %tmp0 : tensor<1x128xi32, #blocked> -> tensor<8x128xi32, #blocked>
+    %tmp0_15 = tt.broadcast %tmp0_13 : tensor<8x1xi32, #blocked1> -> tensor<8x128xi32, #blocked1>
+    %tmp0_16 = ttg.convert_layout %tmp0_15 : tensor<8x128xi32, #blocked1> -> tensor<8x128xi32, #blocked>
+    %tmp0_17 = arith.addi %tmp0_14, %tmp0_16 : tensor<8x128xi32, #blocked>
+    %tmp0_18 = tt.splat %in_ptr0 : !tt.ptr<bf16> -> tensor<8x128x!tt.ptr<bf16>, #blocked>
+    %tmp0_19 = tt.addptr %tmp0_18, %tmp0_17 : tensor<8x128x!tt.ptr<bf16>, #blocked>, tensor<8x128xi32, #blocked>
+    %tmp0_20 = tt.broadcast %xmask_10 : tensor<8x1xi1, #blocked1> -> tensor<8x128xi1, #blocked1>
+    %tmp19 = ttg.convert_layout %tmp0_20 : tensor<8x128xi1, #blocked1> -> tensor<8x128xi1, #blocked>
+    %tmp7 = ttg.convert_layout %tmp0_20 : tensor<8x128xi1, #blocked1> -> tensor<8x128xi1, #blocked>
+    %tmp1 = ttg.convert_layout %tmp0_20 : tensor<8x128xi1, #blocked1> -> tensor<8x128xi1, #blocked>
+    %tmp0_21 = ttg.convert_layout %tmp0_20 : tensor<8x128xi1, #blocked1> -> tensor<8x128xi1, #blocked>
+    %tmp0_22 = ttg.convert_layout %tmp0_19 : tensor<8x128x!tt.ptr<bf16>, #blocked> -> tensor<8x128x!tt.ptr<bf16>, #blocked5>
+    %tmp0_23 = ttg.convert_layout %tmp0_21 : tensor<8x128xi1, #blocked> -> tensor<8x128xi1, #blocked5>
+    %tmp0_24 = ttg.convert_layout %cst : tensor<8x128xbf16, #blocked> -> tensor<8x128xbf16, #blocked5>
+    %tmp0_25 = tt.load %tmp0_22, %tmp0_23, %tmp0_24 {cachePolicy = #tt.cache_policy<cache_modifier = none, eviction_policy = evict_first>} : tensor<8x128x!tt.ptr<bf16>, #blocked5>
+    %tmp0_26 = ttg.convert_layout %tmp0_25 : tensor<8x128xbf16, #blocked5> -> tensor<8x128xbf16, #blocked>
+    %tmp0_27 = arith.extf %tmp0_26 : tensor<8x128xbf16, #blocked> to tensor<8x128xf32, #blocked>
+    %tmp1_28 = tt.splat %in_ptr1 : !tt.ptr<bf16> -> tensor<8x128x!tt.ptr<bf16>, #blocked>
+    %tmp1_29 = tt.addptr %tmp1_28, %tmp0_17 : tensor<8x128x!tt.ptr<bf16>, #blocked>, tensor<8x128xi32, #blocked>
+    %tmp1_30 = ttg.convert_layout %tmp1_29 : tensor<8x128x!tt.ptr<bf16>, #blocked> -> tensor<8x128x!tt.ptr<bf16>, #blocked5>
+    %tmp1_31 = ttg.convert_layout %tmp1 : tensor<8x128xi1, #blocked> -> tensor<8x128xi1, #blocked5>
+    %tmp1_32 = ttg.convert_layout %cst : tensor<8x128xbf16, #blocked> -> tensor<8x128xbf16, #blocked5>
+    %tmp1_33 = tt.load %tmp1_30, %tmp1_31, %tmp1_32 {cachePolicy = #tt.cache_policy<cache_modifier = none, eviction_policy = evict_first>} : tensor<8x128x!tt.ptr<bf16>, #blocked5>
+    %tmp1_34 = ttg.convert_layout %tmp1_33 : tensor<8x128xbf16, #blocked5> -> tensor<8x128xbf16, #blocked>
+    %tmp1_35 = arith.extf %tmp1_34 : tensor<8x128xbf16, #blocked> to tensor<8x128xf32, #blocked>
+    %tmp11 = tt.splat %in_ptr2 : !tt.ptr<f32> -> tensor<8x1x!tt.ptr<f32>, #blocked1>
+    %tmp11_36 = tt.addptr %tmp11, %xindex_9 : tensor<8x1x!tt.ptr<f32>, #blocked1>, tensor<8x1xi32, #blocked1>
+    %tmp11_37 = ttg.convert_layout %tmp11_36 : tensor<8x1x!tt.ptr<f32>, #blocked1> -> tensor<8x1x!tt.ptr<f32>, #blocked6>
+    %tmp11_38 = ttg.convert_layout %xmask_10 : tensor<8x1xi1, #blocked1> -> tensor<8x1xi1, #blocked6>
+    %tmp11_39 = tt.load %tmp11_37, %tmp11_38 {cachePolicy = #tt.cache_policy<cache_modifier = none, eviction_policy = evict_last>} : tensor<8x1x!tt.ptr<f32>, #blocked6>
+    %tmp11_40 = ttg.convert_layout %tmp11_39 : tensor<8x1xf32, #blocked6> -> tensor<8x1xf32, #blocked1>
+    %tmp13_41 = tt.splat %in_ptr3 : !tt.ptr<f32> -> tensor<1x128x!tt.ptr<f32>, #blocked>
+    %tmp13_42 = tt.addptr %tmp13_41, %tmp13 : tensor<1x128x!tt.ptr<f32>, #blocked>, tensor<1x128xi32, #blocked>
+    %tmp13_43 = ttg.convert_layout %tmp13_42 : tensor<1x128x!tt.ptr<f32>, #blocked> -> tensor<1x128x!tt.ptr<f32>, #blocked7>
+    %tmp13_44 = tt.load %tmp13_43 {cachePolicy = #tt.cache_policy<cache_modifier = none, eviction_policy = evict_last>} : tensor<1x128x!tt.ptr<f32>, #blocked7>
+    %tmp13_45 = ttg.convert_layout %tmp13_44 : tensor<1x128xf32, #blocked7> -> tensor<1x128xf32, #blocked>
+    %tmp2 = arith.addf %tmp0_27, %tmp1_35 : tensor<8x128xf32, #blocked>
+    %tmp4 = arith.mulf %tmp2, %tmp2 : tensor<8x128xf32, #blocked>
+    %tmp7_46 = arith.select %tmp7, %tmp4, %cst_1 : tensor<8x128xi1, #blocked>, tensor<8x128xf32, #blocked>
+    %tmp8 = "tt.reduce"(%tmp7_46) <{axis = 1 : i32, reduction_ordering = "unordered"}> ({
+    ^bb0(%tmp8_59: f32, %tmp8_60: f32):
+      %tmp8_61 = arith.addf %tmp8_59, %tmp8_60 : f32
+      tt.reduce.return %tmp8_61 : f32
+    }) : (tensor<8x128xf32, #blocked>) -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %tmp8_47 = ttg.convert_layout %tmp8 : tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<8xf32, #blocked2>
+    %tmp8_48 = ttg.convert_layout %tmp8_47 : tensor<8xf32, #blocked2> -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked3}>>
+    %tmp8_49 = tt.expand_dims %tmp8_48 {axis = 1 : i32} : tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked3}>> -> tensor<8x1xf32, #blocked3>
+    %tmp10 = ttg.convert_layout %tmp8_49 : tensor<8x1xf32, #blocked3> -> tensor<8x1xf32, #blocked1>
+    %tmp10_50 = arith.divf %tmp10, %cst_0 : tensor<8x1xf32, #blocked1>
+    %tmp12 = tt.broadcast %tmp11_40 : tensor<8x1xf32, #blocked1> -> tensor<8x128xf32, #blocked1>
+    %tmp12_51 = ttg.convert_layout %tmp12 : tensor<8x128xf32, #blocked1> -> tensor<8x128xf32, #blocked>
+    %tmp12_52 = arith.mulf %tmp2, %tmp12_51 : tensor<8x128xf32, #blocked>
+    %tmp14 = tt.broadcast %tmp13_45 : tensor<1x128xf32, #blocked> -> tensor<8x128xf32, #blocked>
+    %tmp14_53 = arith.mulf %tmp12_52, %tmp14 : tensor<8x128xf32, #blocked>
+    %tmp19_54 = arith.select %tmp19, %tmp14_53, %cst_1 : tensor<8x128xi1, #blocked>, tensor<8x128xf32, #blocked>
+    %tmp20 = "tt.reduce"(%tmp19_54) <{axis = 1 : i32, reduction_ordering = "unordered"}> ({
+    ^bb0(%tmp20_59: f32, %tmp20_60: f32):
+      %tmp20_61 = arith.addf %tmp20_59, %tmp20_60 : f32
+      tt.reduce.return %tmp20_61 : f32
+    }) : (tensor<8x128xf32, #blocked>) -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %tmp20_55 = ttg.convert_layout %tmp20 : tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<8xf32, #blocked2>
+    %tmp20_56 = ttg.convert_layout %tmp20_55 : tensor<8xf32, #blocked2> -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked3}>>
+    %tmp20_57 = tt.expand_dims %tmp20_56 {axis = 1 : i32} : tensor<8xf32, #ttg.slice<{dim = 1, parent = #blocked3}>> -> tensor<8x1xf32, #blocked3>
+    %tmp21 = ttg.convert_layout %tmp20_57 : tensor<8x1xf32, #blocked3> -> tensor<8x1xf32, #blocked1>
+    %tmp21_58 = arith.divf %tmp21, %cst_0 : tensor<8x1xf32, #blocked1>
+    %0 = tt.splat %in_out_ptr0 : !tt.ptr<f32> -> tensor<8x1x!tt.ptr<f32>, #blocked1>
+    %1 = tt.addptr %0, %xindex_9 : tensor<8x1x!tt.ptr<f32>, #blocked1>, tensor<8x1xi32, #blocked1>
+    %2 = ttg.convert_layout %1 : tensor<8x1x!tt.ptr<f32>, #blocked1> -> tensor<8x1x!tt.ptr<f32>, #blocked6>
+    %3 = ttg.convert_layout %tmp10_50 : tensor<8x1xf32, #blocked1> -> tensor<8x1xf32, #blocked6>
+    %4 = ttg.convert_layout %xmask_10 : tensor<8x1xi1, #blocked1> -> tensor<8x1xi1, #blocked6>
+    tt.store %2, %3, %4 : tensor<8x1x!tt.ptr<f32>, #blocked6>
+    %5 = tt.splat %out_ptr1 : !tt.ptr<bf16> -> tensor<8x1x!tt.ptr<bf16>, #blocked1>
+    %6 = tt.addptr %5, %xindex_9 : tensor<8x1x!tt.ptr<bf16>, #blocked1>, tensor<8x1xi32, #blocked1>
+    %7 = arith.truncf %tmp21_58 : tensor<8x1xf32, #blocked1> to tensor<8x1xbf16, #blocked1>
+    %8 = ttg.convert_layout %6 : tensor<8x1x!tt.ptr<bf16>, #blocked1> -> tensor<8x1x!tt.ptr<bf16>, #blocked6>
+    %9 = ttg.convert_layout %7 : tensor<8x1xbf16, #blocked1> -> tensor<8x1xbf16, #blocked6>
+    %10 = ttg.convert_layout %xmask_10 : tensor<8x1xi1, #blocked1> -> tensor<8x1xi1, #blocked6>
+    tt.store %8, %9, %10 : tensor<8x1x!tt.ptr<bf16>, #blocked6>
+    tt.return
+  }
+}
+
+
