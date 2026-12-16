@@ -347,10 +347,7 @@ def NVGPUMultiCTAReduction : Pass<"nvgpu-multi-cta-reduction", "mlir::ModuleOp">
     iterations across CTAs in a cluster. Post-loop tt.reduce ops are
     transformed into cross-CTA reduction using DSM.
   }];
-  let options = [Option<"computeCapability", "compute-capability", "int32_t",
-                        "0", "NVIDIA compute capability">];
-  let dependentDialects = ["mlir::arith::ArithDialect",
-                           "mlir::triton::gpu::TritonGPUDialect",
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"];
 }
