@@ -9,6 +9,14 @@
 namespace mlir::triton::nvidia_gpu {
 
 constexpr inline int TMA_SIZE_BYTES = 128;
+// Set by TMALowering on a run of consecutive device-side descriptor creates:
+// all but the last copy without a fence, the last releases the whole run.
+constexpr inline llvm::StringLiteral kTMADeferReleaseAttr =
+    "ttng.defer_release";
+constexpr inline llvm::StringLiteral kTMABatchedReleaseAttr =
+    "ttng.batched_release";
+// Ops allowed between the creates of such a run.
+bool isTensormapReleaseRunMovable(Operation *op);
 constexpr inline int TMA_ALIGN = 128;
 
 inline bool isFp4Padded(Attribute encoding) {

@@ -1,6 +1,8 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync -verify-diagnostics
 
-// A varying inner trip count outside the supported nest must be refused, not deadlock.
+// Under warp specialization, a varying inner trip count outside the supported
+// nest must be refused, not deadlock. Outside warp specialization the pass uses
+// a cluster barrier instead (insert_2cta_sync_non_ws.mlir).
 
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>

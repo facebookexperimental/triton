@@ -23,6 +23,20 @@ decided later by the memory planner. Code partitioning then uses
 [accumulation counters](AccumulationCounters.md) to index into
 multi-buffered allocations.
 
+## Pre-check: multiple cross-partition producers
+
+Before `doConvertDescriptorLoadsToNVWS` (which cannot be undone),
+`WarpSpecialization.cpp` calls `hasMultipleCrossPartitionProducers(funcOp)`.
+It predicts the `local_store` that `createLocalAlloc` will create for each
+register channel. That store takes the task ids of the channel source's
+defining op, which for an `scf.for`/`scf.if` result is every task of its
+body. If more than one of those tasks is not a consumer of the buffer,
+`createAllocChannel` could not pick a single producer, so warp
+specialization is rejected with a warning instead. Any case the pre-check
+misses stops at a fatal error in `createAllocChannel` rather than keeping an
+arbitrary producer. Test:
+`test/Hopper/WarpSpecialization/ws-bail-multiple-cross-partition-producers.mlir`.
+
 ## Algorithm
 
 ### Step 0: `swapTransposedLocalAllocs`
@@ -90,6 +104,17 @@ ordering anchor for the consumer partition. Since `createBuffer` inserts
 `LocalStoreOp` in producer order, this step preserves producer order within
 each descriptor-store group so the producer-side `local_store` sequence
 matches the TMA-store sequence.
+
+Streamlining moves each op right after its last SSA operand, with two
+memory-order guards: an op is not hoisted across another op touching the same
+underlying buffer (`hoistsAcrossMemoryOp`), and a TMA staging write
+(`local_alloc` with a source, read by a TMA store or reduce) is not hoisted
+across any TMA store or reduce (`hoistsStagingWriteAcrossTMAOp`). The memory
+planner later folds a descriptor's staging allocs into a ring of K copies whose
+store waits are placed relative to the TMA ops, so the writes must stay
+interleaved with them; otherwise, with more subtiles than copies, a later
+subtile overwrites a slot before an earlier TMA store has read it. A staging
+write that would cross a TMA op is left where it is.
 
 ### Step 3: `createBuffer`
 
