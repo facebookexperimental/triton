@@ -7,9 +7,8 @@ import subprocess
 from urllib.parse import urlencode, urlsplit
 from zipfile import ZipFile
 
-from nightly_select import canonical_check_name
+from nightly_select import canonical_check_name, required_gpu_checks
 
-REQUIRED = {"h100-tlx-test", "b200-tlx-test", "mi350-tlx-test"}
 ARTIFACT = "nightly-ci-wheel"
 
 
@@ -44,7 +43,10 @@ def download_artifact(path):
     return subprocess.check_output(["gh", "api", "--allow-escape-sequences", path])
 
 
-def find_wheel(repo, branch, sha, get=gh, download=download_artifact):
+def find_wheel(repo, branch, sha, get=gh, download=download_artifact, *, skip_platforms=""):
+    required = set(required_gpu_checks(skip_platforms))
+    if not required:
+        return None
     api = f"repos/{repo}/actions"
     query = urlencode({"branch": branch, "head_sha": sha, "status": "success"})
     runs = pages(f"{api}/workflows/gpu-tests.yml/runs?{query}", "workflow_runs", get)
@@ -56,7 +58,7 @@ def find_wheel(repo, branch, sha, get=gh, download=download_artifact):
         attempt = run["run_attempt"]
         jobs = pages(f"{path}/attempts/{attempt}/jobs", "jobs", get)
         passed = {canonical_check_name(job["name"]) for job in jobs if job["conclusion"] == "success"}
-        if not REQUIRED <= passed:
+        if not required <= passed:
             continue
         name = artifact_name(attempt)
         for artifact in pages(f"{path}/artifacts", "artifacts", get):
@@ -76,7 +78,8 @@ def find_wheel(repo, branch, sha, get=gh, download=download_artifact):
 
 def main():
     env = os.environ
-    wheel = find_wheel(env["GITHUB_REPOSITORY"], env["NIGHTLY_BRANCH"], env["SELECTED_SHA"])
+    wheel = find_wheel(env["GITHUB_REPOSITORY"], env["NIGHTLY_BRANCH"], env["SELECTED_SHA"],
+                       skip_platforms=env.get("GPU_CI_SKIP_PLATFORMS", ""))
     if wheel is None:
         print(f"No tested CI wheel for {env['NIGHTLY_BRANCH']} at {env['SELECTED_SHA']}; keeping the previous Nightly")
         return

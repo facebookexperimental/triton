@@ -197,13 +197,17 @@ placing them adjacent is always correct. Overlap is introduced by the next pass.
 
 ### Stage 2 — `clc_try_cancel_async` hoisting / unification (dedicated TTGIR pass, before AutoWS)
 
-Promotes each `clc_try_cancel_async` to the **earliest safe program point that
-dominates its `clc_read`** consumer(s). The goal is to maximize the distance
-between the async issue and the decode so the CLC round-trip is hidden behind
+Moves each `clc_try_cancel_async` to a safe program point that dominates its
+`clc_read` consumer(s), early enough that the CLC round-trip is hidden behind
 compute — i.e. `clc_read`'s (eventual) wait rarely stalls.
 
-- **Same block (common case):** move the issue above the tile's compute (e.g. to
-  the top of the persistent loop body).
+- **Same block (common case):** move the issue to the top of the persistent loop
+  body. In a warp-specialized loop whose tile has a long GEMM K loop (one MMA,
+  a constant trip count of at least `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default
+  128), the issue goes right after that K loop instead: a claim fails while a
+  higher-priority kernel is pending, and one made at the top of a long tile
+  holds the SM for a whole tile first. The load partition runs ahead of the
+  MMAs, so the round trip stays hidden.
 - **Across basic blocks:** the issue can be hoisted out of conditional regions.
   E.g. if `advance` appears in *both* arms of an `if/else` (a masked path),
   **unify** the two issues into a single `clc_try_cancel_async` at the common
@@ -220,8 +224,8 @@ exactly once (e.g. both `if/else` arms advance); otherwise the issue stays insid
 its conditional region. The token SSA edge makes this dominance-based code motion;
 the effect (claims a cluster) is what bounds it.
 
-Within a persistent loop, hoisting to the loop-body top gives one-iteration
-overlap; hoisting *across* iterations (loop rotation / run-ahead) is the depth>1
+Within a persistent loop, issuing at the loop-body top (or after a long K
+loop) gives up to one iteration of overlap; hoisting *across* iterations (loop rotation / run-ahead) is the depth>1
 prefetch case (token becomes loop-carried; needs drain-on-exit) — future.
 
 IR after Stage 2 (hoisted issue; still **no** mbarrier / buffer / phase — the
@@ -373,7 +377,7 @@ full channel form), and the destructive claim then also needs drain-on-exit.
 ```
 frontend ttng.clc_advance                          (TTIR)
    -> [Stage 1: split]         clc_try_cancel_async (token) + clc_read  (adjacent)
-   -> [Stage 2: hoist/unify]   clc_try_cancel_async promoted to earliest safe point
+   -> [Stage 2: hoist/unify]   clc_try_cancel_async to the loop-body top (or after a long K loop)
    -> [Stage 3: AutoWS]        producer runs fetch + broadcast decoded 4-tuple  (fused into WSAtomicBroadcast)
    -> [Stage 4: materialize]   token -> buffer + completion mbarrier + loop-carried phase (after AutoWS)
 ```
@@ -384,8 +388,12 @@ requires drain-on-exit because the CLC claim is destructive.
 
 ## Design decisions & rationale
 
-- **`advance`-only (no user `try_cancel`).** The optimal issue point for the
-  async request is invariant — the top of the loop body — so a user-placed
+- **`advance`-only (no user `try_cancel`).** The compiler picks the issue point
+  for the async request: the top of the loop body, or, in a warp-specialized
+  loop, just after the tile's K loop when that loop is long (a constant trip
+  count of at least `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default 128). A claim
+  fails while a higher-priority kernel is pending, so a claim made at the top of
+  a long tile holds the SM for a whole tile before it is released. A user-placed
   `try_cancel` could only reproduce what the compiler already picks, while adding
   a footgun (the issue must fire exactly once per iteration and pair with exactly
   one wait). Collapsing to one op makes mis-pairing unrepresentable. If manual

@@ -26,6 +26,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -311,6 +312,11 @@ tryCreateTmemCopyCompatibleScaleOperand(Value scale,
   auto blockMN = scale2DShape[0];
   auto numScales = scale2DShape[1];
   if (blockMN % 128 != 0 || numScales % 4 != 0)
+    return Value();
+  // The sink is a shared-linear layout, which needs power-of-two dimensions;
+  // an NPOT scale tile is stored to tensor memory from registers.
+  if (triton::tools::isNpotAllowed() &&
+      !llvm::all_of(scale2DShape, llvm::isPowerOf2_64))
     return Value();
 
   // Permute to expose the 32x4x4 interleaving used by scale blocks in TMEM.
@@ -1699,6 +1705,16 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
           getMMAVersionsSupported(computeCapability, dot);
       if (versions == SmallVector<int>{3, 2} && supportMMA(dot, 3, numWarps))
         return getMmaUnsupportedReason(dot, numWarps);
+      if (versions == SmallVector<int>{3, 2} && !supportMMA(dot, 3, numWarps)) {
+        ArrayRef<int64_t> shape = dot.getType().getShape();
+        if (shape.size() == 2 && (numWarps % 4 != 0 || shape[0] % 64 != 0))
+          return ("NPOT dot is not yet supported on " + target +
+                  ": wgmma needs M a multiple of 64 and a multiple of 4 "
+                  "warps, got M " +
+                  Twine(shape[0]) + " with " + Twine(numWarps) +
+                  " warps; exact mma.sync is not admitted on sm90")
+              .str();
+      }
       if (versions == SmallVector<int>{5, 2})
         if (auto kind = nvidia_gpu::getTcgen05Kind(
                 dot.getA().getType().getElementType())) {

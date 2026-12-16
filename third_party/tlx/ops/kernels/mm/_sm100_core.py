@@ -128,6 +128,57 @@ def _issue_k_step_mmas(
 
 
 @triton.jit
+def _issue_composed_k_step(
+    buffers_A,
+    buffers_B,
+    tmem_buffers,
+    A_full_bars,
+    A_empty_bars,
+    release_bar,
+    buf,
+    k_cnt,
+    cur_tmem_buf,
+    USE_ACC: tl.constexpr,
+    A_ROW_MAJOR: tl.constexpr,
+    B_ROW_MAJOR: tl.constexpr,
+    A_BUFFERS: tl.constexpr,
+    N_PIECES: tl.constexpr,
+    B_VIEW: tl.constexpr = 0,
+    B_VIEW_N: tl.constexpr = 0,
+    k_local=0,
+    b_slot=0,
+):
+    """One K step whose A has its own channel (``A_BUFFERS > 0``), whose N is ``N_PIECES`` equal pieces, or
+    whose B is a resident buffer read through a per-step view (``B_VIEW > 0``).
+
+    Piece ``p`` of ring slot ``buf`` is ``buffers_B[buf * N_PIECES + p]`` and accumulates into
+    ``tmem_buffers[cur_tmem_buf * N_PIECES + p]``. The last piece's MMA carries ``release_bar`` (the B slot).
+    An own-channel A slot is the K step's sequence index ``k_cnt`` modulo ``A_BUFFERS``; it is released once
+    every MMA of the step has completed.
+    """
+    if A_BUFFERS > 0:
+        a_buf, a_phase = get_bufidx_phase(k_cnt, A_BUFFERS)
+        tlx.barrier_wait(A_full_bars[a_buf], a_phase)
+    else:
+        a_buf = buf
+    a_operand = tlx.local_trans(buffers_A[a_buf]) if not A_ROW_MAJOR else buffers_A[a_buf]
+    for p in tl.static_range(N_PIECES):
+        if B_VIEW > 0:
+            # ``buffers_B[b_slot]`` is the caller's resident [K, N] slot; this step reads rows k_local * B_VIEW.
+            b_operand = tlx.local_slice(buffers_B[b_slot], [k_local * B_VIEW, 0], [B_VIEW, B_VIEW_N])
+        else:
+            b_operand = tlx.local_trans(buffers_B[buf * N_PIECES +
+                                                  p]) if not B_ROW_MAJOR else buffers_B[buf * N_PIECES + p]
+        acc = tmem_buffers[cur_tmem_buf * N_PIECES + p]
+        if p == N_PIECES - 1:
+            tlx.async_dot(a_operand, b_operand, acc, use_acc=USE_ACC, mBarriers=[release_bar], out_dtype=tl.float32)
+        else:
+            tlx.async_dot(a_operand, b_operand, acc, use_acc=USE_ACC, out_dtype=tl.float32, force_async=True)
+    if A_BUFFERS > 0:
+        tlx.tcgen05_commit(A_empty_bars[a_buf])
+
+
+@triton.jit
 def _process_tile_mma_inner(
     k_tile_start,
     k_tile_end,
@@ -158,6 +209,12 @@ def _process_tile_mma_inner(
     buffers_B_tail2=None,
     tmem_buffers_tail2=None,
     N_TAIL2: tl.constexpr = 0,
+    A_BUFFERS: tl.constexpr = 0,
+    A_empty_bars=None,
+    N_PIECES: tl.constexpr = 1,
+    B_VIEW: tl.constexpr = 0,
+    B_VIEW_N: tl.constexpr = 0,
+    B_VIEW_SLOT=0,
 ):
     """Run one tile's MMA pipeline for either persistent scheduling shell.
 
@@ -169,60 +226,51 @@ def _process_tile_mma_inner(
     A non-power-of-two tile N is split into power-of-two pieces: the main
     piece plus ``N_TAIL`` (and ``N_TAIL2``) wide pieces with their own B and
     accumulator buffers, one MMA per piece per K step (``_issue_k_step_mmas``).
+
+    Composition options (single CTA, one MMA group, the CLC protocol, no tails):
+
+    * ``A_BUFFERS > 0``: A comes from its own channel of that depth, not from the B ring slot.
+      ``A_smem_full_bars`` and ``A_empty_bars`` are that channel's barriers; ``A_smem_empty_bars``
+      releases the B slot only. The A producer publishes one slot per K step, in K-step order.
+    * ``N_PIECES > 1``: N is that many equal pieces per ring slot and per TMEM slot, all fed by one A
+      (``_issue_composed_k_step``). ``tmem_full_bars`` / ``tmem_empty_bars`` guard the whole slot.
+    * ``B_VIEW > 0``: B is slot ``B_VIEW_SLOT`` of a resident ``[K, B_VIEW_N]`` buffer (``buffers_B``), which the
+      caller acquired and releases; K step ``k`` reads its rows ``[k * B_VIEW, (k + 1) * B_VIEW)``. The ring
+      holds A alone.
     """
+    # Any composition option, tested one by one so plain callers stay plain whatever the defaults.
+    COMPOSED: tl.constexpr = A_BUFFERS > 0 or N_PIECES > 1 or B_VIEW > 0
     local_k_tiles = k_tile_end - k_tile_start
     buf, phase = get_bufidx_phase(smem_accum_cnt, NUM_SMEM_BUFFERS)
 
     if not EXPLICIT_CTA_SYNC and NUM_MMA_GROUPS == 1:
         tlx.barrier_wait(tmem_empty_bars[cur_tmem_buf], tmem_write_phase ^ 1)
 
-    # The CLC single-group path aliases B_smem_full_bars to A_smem_full_bars.
-    # The static template keeps them separate and therefore waits on both.
-    tlx.barrier_wait(B_smem_full_bars[buf], phase)
-
-    for group_id in tl.static_range(NUM_MMA_GROUPS):
-        a_buf = group_id * NUM_SMEM_BUFFERS + buf
-        acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
-
-        if EXPLICIT_CTA_SYNC or NUM_MMA_GROUPS > 1:
-            tlx.barrier_wait(A_smem_full_bars[a_buf], phase)
-            cur_barrier_idx = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
-            tlx.barrier_wait(tmem_empty_bars[cur_barrier_idx], tmem_write_phase ^ 1)
-
-        if EXPLICIT_CTA_SYNC and NUM_CTAS == 2:
-            tlx.barrier_arrive(cta_bars[a_buf], arrive_count=1, remote_cta_rank=pair_cta_base)
-            tlx.barrier_wait(cta_bars[a_buf], phase=phase, pred=pred_cta0)
-
-        a_operand = tlx.local_trans(buffers_A[a_buf]) if not A_ROW_MAJOR else buffers_A[a_buf]
-        _issue_k_step_mmas(
-            a_operand,
-            buffers_B,
-            buf,
-            tmem_buffers[acc_buf],
-            A_smem_empty_bars[a_buf],
-            False,
-            NUM_CTAS == 2,
-            B_ROW_MAJOR,
-            buffers_B_tail,
-            tmem_buffers_tail[acc_buf] if N_TAIL > 0 else None,
-            N_TAIL,
-            buffers_B_tail2,
-            tmem_buffers_tail2[acc_buf] if N_TAIL2 > 0 else None,
-            N_TAIL2,
-        )
-
-    smem_accum_cnt += 1
-
-    for _ in range(1, local_k_tiles):
-        if EXPLICIT_CTA_SYNC:
-            buf, phase = get_bufidx_phase(smem_accum_cnt, NUM_SMEM_BUFFERS)
-        else:
-            # Avoid a non-power-of-two divide/modulo in the CLC hot loop.
+    if COMPOSED:
+        tl.static_assert(NUM_MMA_GROUPS == 1 and NUM_CTAS == 1 and not EXPLICIT_CTA_SYNC and N_TAIL == 0,
+                         "A_BUFFERS / N_PIECES / B_VIEW need the single-CTA CLC protocol")
+        tl.static_assert(B_VIEW == 0 or (A_BUFFERS == 0 and N_PIECES == 1), "B_VIEW reads A from the ring, one piece")
+        tlx.barrier_wait(B_smem_full_bars[buf], phase)
+        _issue_composed_k_step(buffers_A, buffers_B, tmem_buffers, A_smem_full_bars, A_empty_bars,
+                               A_smem_empty_bars[buf], buf, smem_accum_cnt, cur_tmem_buf, False, A_ROW_MAJOR,
+                               B_ROW_MAJOR, A_BUFFERS, N_PIECES, B_VIEW, B_VIEW_N, 0, B_VIEW_SLOT)
+        smem_accum_cnt += 1
+        for kk in range(1, local_k_tiles):
             buf += 1
             if buf == NUM_SMEM_BUFFERS:
                 buf = 0
                 phase ^= 1
-
+            tlx.barrier_wait(B_smem_full_bars[buf], phase)
+            _issue_composed_k_step(buffers_A, buffers_B, tmem_buffers, A_smem_full_bars, A_empty_bars,
+                                   A_smem_empty_bars[buf], buf, smem_accum_cnt, cur_tmem_buf, True, A_ROW_MAJOR,
+                                   B_ROW_MAJOR, A_BUFFERS, N_PIECES, B_VIEW, B_VIEW_N, kk, B_VIEW_SLOT)
+            smem_accum_cnt += 1
+        tlx.tcgen05_commit(tmem_full_bars[cur_tmem_buf])
+        return smem_accum_cnt
+    # The plain path is the else branch, so a composition option's operands never meet its indexing.
+    else:
+        # The CLC single-group path aliases B_smem_full_bars to A_smem_full_bars.
+        # The static template keeps them separate and therefore waits on both.
         tlx.barrier_wait(B_smem_full_bars[buf], phase)
 
         for group_id in tl.static_range(NUM_MMA_GROUPS):
@@ -231,6 +279,8 @@ def _process_tile_mma_inner(
 
             if EXPLICIT_CTA_SYNC or NUM_MMA_GROUPS > 1:
                 tlx.barrier_wait(A_smem_full_bars[a_buf], phase)
+                cur_barrier_idx = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+                tlx.barrier_wait(tmem_empty_bars[cur_barrier_idx], tmem_write_phase ^ 1)
 
             if EXPLICIT_CTA_SYNC and NUM_CTAS == 2:
                 tlx.barrier_arrive(cta_bars[a_buf], arrive_count=1, remote_cta_rank=pair_cta_base)
@@ -243,7 +293,7 @@ def _process_tile_mma_inner(
                 buf,
                 tmem_buffers[acc_buf],
                 A_smem_empty_bars[a_buf],
-                True,
+                False,
                 NUM_CTAS == 2,
                 B_ROW_MAJOR,
                 buffers_B_tail,
@@ -256,21 +306,64 @@ def _process_tile_mma_inner(
 
         smem_accum_cnt += 1
 
-    if EXPLICIT_CTA_SYNC:
-        last_buf, last_phase = get_bufidx_phase(smem_accum_cnt - 1, NUM_SMEM_BUFFERS)
-        for group_id in tl.static_range(NUM_MMA_GROUPS):
-            a_buf = group_id * NUM_SMEM_BUFFERS + last_buf
-            tlx.barrier_wait(A_smem_empty_bars[a_buf], last_phase)
-            acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
-            tlx.barrier_arrive(tmem_full_bars[acc_buf], 1)
-    else:
-        # Track completion asynchronously so the MMA task can begin its next
-        # tile while this tile's final MMAs drain.
-        for group_id in tl.static_range(NUM_MMA_GROUPS):
-            acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
-            tlx.tcgen05_commit(tmem_full_bars[acc_buf], two_ctas=NUM_CTAS == 2)
+        for _ in range(1, local_k_tiles):
+            if EXPLICIT_CTA_SYNC:
+                buf, phase = get_bufidx_phase(smem_accum_cnt, NUM_SMEM_BUFFERS)
+            else:
+                # Avoid a non-power-of-two divide/modulo in the CLC hot loop.
+                buf += 1
+                if buf == NUM_SMEM_BUFFERS:
+                    buf = 0
+                    phase ^= 1
 
-    return smem_accum_cnt
+            tlx.barrier_wait(B_smem_full_bars[buf], phase)
+
+            for group_id in tl.static_range(NUM_MMA_GROUPS):
+                a_buf = group_id * NUM_SMEM_BUFFERS + buf
+                acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+
+                if EXPLICIT_CTA_SYNC or NUM_MMA_GROUPS > 1:
+                    tlx.barrier_wait(A_smem_full_bars[a_buf], phase)
+
+                if EXPLICIT_CTA_SYNC and NUM_CTAS == 2:
+                    tlx.barrier_arrive(cta_bars[a_buf], arrive_count=1, remote_cta_rank=pair_cta_base)
+                    tlx.barrier_wait(cta_bars[a_buf], phase=phase, pred=pred_cta0)
+
+                a_operand = tlx.local_trans(buffers_A[a_buf]) if not A_ROW_MAJOR else buffers_A[a_buf]
+                _issue_k_step_mmas(
+                    a_operand,
+                    buffers_B,
+                    buf,
+                    tmem_buffers[acc_buf],
+                    A_smem_empty_bars[a_buf],
+                    True,
+                    NUM_CTAS == 2,
+                    B_ROW_MAJOR,
+                    buffers_B_tail,
+                    tmem_buffers_tail[acc_buf] if N_TAIL > 0 else None,
+                    N_TAIL,
+                    buffers_B_tail2,
+                    tmem_buffers_tail2[acc_buf] if N_TAIL2 > 0 else None,
+                    N_TAIL2,
+                )
+
+            smem_accum_cnt += 1
+
+        if EXPLICIT_CTA_SYNC:
+            last_buf, last_phase = get_bufidx_phase(smem_accum_cnt - 1, NUM_SMEM_BUFFERS)
+            for group_id in tl.static_range(NUM_MMA_GROUPS):
+                a_buf = group_id * NUM_SMEM_BUFFERS + last_buf
+                tlx.barrier_wait(A_smem_empty_bars[a_buf], last_phase)
+                acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+                tlx.barrier_arrive(tmem_full_bars[acc_buf], 1)
+        else:
+            # Track completion asynchronously so the MMA task can begin its next
+            # tile while this tile's final MMAs drain.
+            for group_id in tl.static_range(NUM_MMA_GROUPS):
+                acc_buf = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+                tlx.tcgen05_commit(tmem_full_bars[acc_buf], two_ctas=NUM_CTAS == 2)
+
+        return smem_accum_cnt
 
 
 @triton.jit

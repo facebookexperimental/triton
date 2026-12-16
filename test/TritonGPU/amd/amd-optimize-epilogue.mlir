@@ -256,6 +256,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// A full wave issues 128-bit FP32 stores in either layout. With eight
+// elements per lane, each lane writes a different 32-byte sector. Keep the
+// four-element layout so neighboring lanes can fill the same sector.
+// CHECK-LABEL: full_wave_fp32_store_sector_packing
+// CHECK:       %[[VAL:.+]] = ttg.convert_layout %{{.*}} : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+// CHECK:       tt.store %{{.*}}, %[[VAL]] {{.*}} : tensor<8192x!tt.ptr<f32>, #blocked1>
+// CHECK-LABEL: full_wave_fp32_cached_store
+// CHECK-NOT:   ttg.convert_layout %{{.*}} : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+// CHECK:       tt.store %{{.*}}, %{{.*}} : tensor<8192x!tt.ptr<f32>, #blocked>
+#blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [8], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [8], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @full_wave_fp32_store_sector_packing(%out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %value: tensor<8192xf32, #blocked>) {
+    %base = tt.splat %out : !tt.ptr<f32> -> tensor<8192x!tt.ptr<f32>, #blocked1>
+    %offsets = tt.make_range {start = 0 : i32, end = 8192 : i32} : tensor<8192xi32, #blocked1>
+    %ptr = tt.addptr %base, %offsets : tensor<8192x!tt.ptr<f32>, #blocked1>, tensor<8192xi32, #blocked1>
+    %converted = ttg.convert_layout %value : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+    tt.store %ptr, %converted {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_normal>} : tensor<8192x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+  tt.func public @full_wave_fp32_cached_store(%out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %value: tensor<8192xf32, #blocked>) {
+    %base = tt.splat %out : !tt.ptr<f32> -> tensor<8192x!tt.ptr<f32>, #blocked1>
+    %offsets = tt.make_range {start = 0 : i32, end = 8192 : i32} : tensor<8192xi32, #blocked1>
+    %ptr = tt.addptr %base, %offsets : tensor<8192x!tt.ptr<f32>, #blocked1>, tensor<8192xi32, #blocked1>
+    %converted = ttg.convert_layout %value : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+    tt.store %ptr, %converted : tensor<8192x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// Both layouts already use one sector per lane for each FP32 store. A wider
+// stride alone is not a reason to keep the conversion.
+// CHECK-LABEL: full_wave_fp32_store_separate_sectors
+// CHECK-NOT:   ttg.convert_layout %{{.*}} : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+// CHECK:       tt.store %{{.*}}, %{{.*}} {{.*}} : tensor<8192x!tt.ptr<f32>, #blocked>
+#blocked = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [64], warpsPerCTA = [8], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [8], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @full_wave_fp32_store_separate_sectors(%out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %value: tensor<8192xf32, #blocked>) {
+    %base = tt.splat %out : !tt.ptr<f32> -> tensor<8192x!tt.ptr<f32>, #blocked1>
+    %offsets = tt.make_range {start = 0 : i32, end = 8192 : i32} : tensor<8192xi32, #blocked1>
+    %ptr = tt.addptr %base, %offsets : tensor<8192x!tt.ptr<f32>, #blocked1>, tensor<8192xi32, #blocked1>
+    %converted = ttg.convert_layout %value : tensor<8192xf32, #blocked> -> tensor<8192xf32, #blocked1>
+    tt.store %ptr, %converted {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_normal>} : tensor<8192x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
 // The two layouts disagree on the order, so bypass is not profitable.
 // CHECK-LABEL: fma_blocked_order_mismatch
 // CHECK:       %[[VAL:.+]] = ttg.convert_layout %{{.*}} : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #blocked1>

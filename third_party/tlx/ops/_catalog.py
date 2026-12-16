@@ -240,6 +240,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="mm_fp32",
+        arch="sm100",
+        variant="ws_bf16_planes",
+        impl="triton.tlx.ops.kernels.mm_fp32.sm100:mm_fp32",
+        dtypes=frozenset({"float32", "bfloat16"}),
+        # The kernel reads bf16 planes through TMA: each plane's inner extent and row stride must be 16-byte
+        # multiples and its base 16-byte aligned (FP32 operands are split into fresh, aligned planes).
+        accepts=lambda d: all(n % 8 == 0 and s % 8 == 0 and p % 16 == 0 for n, s, p in d["planes"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="addmm",
         arch="gfx942",
         variant="fused_gemm",
@@ -516,7 +527,7 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="persistent_layer_tagged_words",
         impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
         dtypes=_BF16,
-        # The model dimensions and the per-width stage plans of _plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
+        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
         accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
     ),
     OpSpec(

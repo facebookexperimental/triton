@@ -1029,8 +1029,10 @@ def test_autotune_dump_dir_structure(device, monkeypatch, tmp_path):
     _kernel[grid](dst, src, N=N)
 
     # Verify dump directory structure
-    # Should have exactly one base hash directory
-    base_dirs = list(dump_dir.iterdir())
+    # Should have exactly one base hash directory for this kernel. Other kernels compiled
+    # in the same process (e.g. the internal _read_flush_kernel used by do_bench) dump
+    # their own base directories, so select the one holding this kernel's configs.
+    base_dirs = [d for d in dump_dir.iterdir() if any("BLOCK_SIZE_" in sub.name for sub in d.iterdir())]
     assert len(base_dirs) == 1, f"Expected 1 base directory, got {len(base_dirs)}: {base_dirs}"
 
     # Should have subdirectories for each config with readable names

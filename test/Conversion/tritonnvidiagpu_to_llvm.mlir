@@ -5,7 +5,7 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-tma-store-token-wait-lowering --triton-nvidia-gpu-membar='compute-capability=107 ptx-version=87' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=87' --initialize-ws-cluster-barriers='compute-capability=107 ptx-version=87' -reconcile-unrealized-casts | FileCheck --check-prefix=RUBIN-PTX87 %s
 // RUN: triton-opt %s -split-input-file --nvgpu-tma-store-token-wait-lowering --triton-nvidia-gpu-membar='compute-capability=107 ptx-version=94' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' --initialize-ws-cluster-barriers='compute-capability=107 ptx-version=94' -reconcile-unrealized-casts | FileCheck --check-prefix=RUBIN %s
 // RUN: triton-opt %s -split-input-file --nvgpu-tma-store-token-wait-lowering --triton-nvidia-gpu-membar='compute-capability=90' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm=compute-capability=90 --initialize-ws-cluster-barriers=compute-capability=90 --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CLUSTER-MASK %s
-// RUN: triton-opt %s -split-input-file --nvgpu-tma-store-token-wait-lowering --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=86' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=86' --initialize-ws-cluster-barriers='compute-capability=100 ptx-version=86' --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CANONICALIZE-SM100 %s
+// RUN: triton-opt %s -split-input-file --nvgpu-tma-store-token-wait-lowering --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=95' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=95' --initialize-ws-cluster-barriers='compute-capability=100 ptx-version=95' --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CANONICALIZE-SM100 %s
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=90 --test-print-buffer-region -verify-diagnostics=only-expected -o /dev/null
 // RUN: split-file %s %t
 // RUN: triton-opt %t/async-shared-store.mlir --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_90 -mattr=+ptx83 | FileCheck %s --check-prefix=ASYNC-STORE-PTX
@@ -971,18 +971,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c256_i32 = arith.constant 256 : i32
     %c1_i32 = arith.constant 1 : i32
     %c0_i32 = arith.constant 0 : i32
+    // The box size of 256 is encoded as 0xff in the high byte of word 13.
+    // CHECK: llvm.mlir.constant(-16777216 : i32)
+    // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br
     // CHECK: [[ADDR:%.*]] = llvm.inline_asm asm_dialect = att operand_attrs = [] "mov.b64 $0, $1;", "=l,l"
     // CHECK-NEXT: [[DESC:%.*]] = llvm.inttoptr [[ADDR]] : i64 to !llvm.ptr<3>
     // CHECK: nvvm.tensormap.replace field = global_address, {{.*}} in [[DESC]] : !llvm.ptr<3>, i64
-    // CHECK-NOT: nvvm.tensormap.replace field = rank
-    // CHECK: nvvm.tensormap.replace field = box_dim[0], {{.*}} in [[DESC]]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: nvvm.tensormap.replace field = global_dim[0], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = element_stride[0], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = elemtype, {{.*}} in [[DESC]]
-    // CHECK-NOT: nvvm.tensormap.replace field = interleave_layout
-    // CHECK: nvvm.tensormap.replace field = swizzle_mode, {{.*}} in [[DESC]]
-    // CHECK-NOT: nvvm.tensormap.replace field = fill_mode
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
     ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg2], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
     tt.return
@@ -992,32 +990,130 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // -----
 
 // CHECK-LABEL: device_tensormap_create2d
+// RUBIN-LABEL: device_tensormap_create2d
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @device_tensormap_create2d(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: i32 {tt.divisibility = 16 : i32}) {
     %c256_i32 = arith.constant 256 : i32
     %c1_i32 = arith.constant 1 : i32
     %c0_i32 = arith.constant 0 : i32
     %c1024_i64 = arith.constant 1024 : i64
+    // The fallback initializes all words to zero and then sets the rank.
+    // RUBIN-NOT: llvm.select
+    // RUBIN: nvvm.tensormap.replace field = rank
+    // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br {{.*}}, ^{{bb[0-9]+}}, ^[[COPY:bb[0-9]+]]
     // CHECK: [[ADDR:%.*]] = llvm.inline_asm asm_dialect = att operand_attrs = [] "mov.b64 $0, $1;", "=l,l"
     // CHECK-NEXT: [[DESC:%.*]] = llvm.inttoptr [[ADDR]] : i64 to !llvm.ptr<3>
     // CHECK: nvvm.tensormap.replace field = global_address, {{.*}} in [[DESC]] : !llvm.ptr<3>, i64
-    // CHECK: nvvm.tensormap.replace field = rank, {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = box_dim[0], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = box_dim[1], {{.*}} in [[DESC]]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: nvvm.tensormap.replace field = global_dim[0], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = global_dim[1], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = global_stride[0], {{.*}} in [[DESC]] : !llvm.ptr<3>, i64
-    // CHECK: nvvm.tensormap.replace field = element_stride[0], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = element_stride[1], {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = elemtype, {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = interleave_layout, {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = swizzle_mode, {{.*}} in [[DESC]]
-    // CHECK: nvvm.tensormap.replace field = fill_mode, {{.*}} in [[DESC]]
+    // CHECK-NEXT: nvvm.tensormap.replace field = global_dim[1], {{.*}} in [[DESC]]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: ^[[COPY]]:
     // CHECK: bar.warp.sync
     // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
     ttng.tensormap_create %arg1, %arg0, [%c256_i32, %c256_i32], [%arg2, %arg2], [%c1024_i64], [%c1_i32, %c1_i32] {elem_type = 3 : i32, fill_mode = 1 : i32, interleave_layout = 1 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CANONICALIZE-SM100-LABEL: llvm.func @device_tensormap_alloc_class(
+  // CANONICALIZE-SM100-SAME: %[[ROWS:[^:]+]]: i32, %[[STRIDE:[^:]+]]: i64
+  tt.func public @device_tensormap_alloc_class(%src: !tt.ptr<i8>, %desc: !tt.ptr<i8>, %rows: i32, %stride: i64) {
+    %c1 = arith.constant 1 : i32
+    %c16 = arith.constant 16 : i32
+    // For UINT8 with 16 columns, the last element starts at byte
+    // (rows - 1) * stride + 15. Blackwell uses the large allocation class when
+    // this offset reaches 128 KiB - 1 and the tensor is nonempty.
+    // CANONICALIZE-SM100-DAG: %[[LIMIT:.*]] = llvm.mlir.constant(131071 : i64)
+    // CANONICALIZE-SM100-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CANONICALIZE-SM100-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
+    // CANONICALIZE-SM100: bar.warp.sync
+    // CANONICALIZE-SM100: nvvm.tensormap.replace field = global_address
+    // CANONICALIZE-SM100: %[[ROWS_NONZERO:.*]] = llvm.icmp "ne" %[[ROWS]], %[[ZERO]] : i32
+    // CANONICALIZE-SM100: %[[NONEMPTY:.*]] = llvm.and %{{.*}}, %[[ROWS_NONZERO]] : i1
+    // CANONICALIZE-SM100: %[[LAST_ROW:.*]] = llvm.sub %[[ROWS]], %[[ONE]] : i32
+    // CANONICALIZE-SM100: %[[LAST_ROW64:.*]] = llvm.zext %[[LAST_ROW]] : i32 to i64
+    // CANONICALIZE-SM100: %[[CAPPED_STRIDE:.*]] = llvm.intr.umin(%[[STRIDE]], %[[LIMIT]]) : (i64, i64) -> i64
+    // CANONICALIZE-SM100: %[[ROW_OFFSET:.*]] = llvm.mul %[[LAST_ROW64]], %[[CAPPED_STRIDE]] : i64
+    // CANONICALIZE-SM100: %[[LAST_BYTE:.*]] = llvm.add %{{.*}}, %[[ROW_OFFSET]] : i64
+    // CANONICALIZE-SM100: %[[LARGE:.*]] = llvm.icmp "uge" %[[LAST_BYTE]], %[[LIMIT]] : i64
+    // CANONICALIZE-SM100: %[[USE_LARGE:.*]] = llvm.and %[[NONEMPTY]], %[[LARGE]] : i1
+    // CANONICALIZE-SM100: "@$1 tensormap.replace.tile.alloc_large.shared::cta.b1024{{.*}}"{{.*}} %[[USE_LARGE]]
+    ttng.tensormap_create %desc, %src, [%c16, %c1], [%c16, %rows], [%stride], [%c1, %c1] {elem_type = 0 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 0 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, i32, i32, i32, i64, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// A batch of creates: the deferred ones copy the descriptor without a fence,
+// the last one copies and issues the single release for the batch. Membar puts
+// a barrier between the two creates, which share their scratch.
+// CHECK-LABEL: device_tensormap_create_batched
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @device_tensormap_create_batched(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}) {
+    %c256_i32 = arith.constant 256 : i32
+    %c1_i32 = arith.constant 1 : i32
+    // CHECK: nvvm.tensormap.replace field = global_address
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK-NOT: fence.proxy.tensormap::generic.release
+    // CHECK: ld.shared.b32 %tmaword
+    // CHECK-SAME: st.global.b32 [$2], %tmaword
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK-NOT: fence.proxy.tensormap::generic.release
+    // CHECK: nvvm.tensormap.replace field = global_address
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    // CHECK: st.global.b32 [$2], %tmaword
+    // CHECK: bar.warp.sync
+    // CHECK: @$0 fence.proxy.tensormap::generic.release.gpu;
+    // CHECK-NOT: tensormap.cp_fenceproxy
+    ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    ttng.tensormap_create %arg2, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.batched_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// A deferred create whose run lost its releasing create keeps its own fused
+// copy and release.
+// CHECK-LABEL: device_tensormap_create_deferred_without_release
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @device_tensormap_create_deferred_without_release(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}) {
+    %c256_i32 = arith.constant 256 : i32
+    %c1_i32 = arith.constant 1 : i32
+    // CHECK-NOT: st.global.b32 [$2], %tmaword
+    // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned
+    // CHECK: fence.proxy.tensormap::generic.acquire.gpu
+    ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    ttng.tensormap_fenceproxy_acquire %arg1 : !tt.ptr<i8>
+    tt.return
+  }
+}
+
+// -----
+
+// A deferred create separated from its releasing create by an op that a run
+// may not contain (here a TMA prefetch) keeps its own fused copy and release.
+// CHECK-LABEL: device_tensormap_create_run_broken_by_tma_op
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @device_tensormap_create_run_broken_by_tma_op(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %tma: !tt.tensordesc<128x128xf32>, %pred: i1) {
+    %c256_i32 = arith.constant 256 : i32
+    %c1_i32 = arith.constant 1 : i32
+    // CHECK: nvvm.tensormap.replace field = global_address
+    // CHECK-NOT: st.global.b32 [$2], %tmaword
+    // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned
+    // CHECK: nvvm.cp.async.bulk.tensor.prefetch
+    // CHECK: nvvm.tensormap.replace field = global_address
+    // CHECK: st.global.b32 [$2], %tmaword
+    // CHECK: @$0 fence.proxy.tensormap::generic.release.gpu;
+    ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.defer_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
+    ttng.async_tma_prefetch %tma[%c1_i32, %c1_i32], %pred : !tt.tensordesc<128x128xf32>
+    ttng.tensormap_create %arg2, %arg0, [%c256_i32], [%arg3], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32, ttng.batched_release} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
     tt.return
   }
 }

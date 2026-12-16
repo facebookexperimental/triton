@@ -11,6 +11,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
@@ -1147,35 +1148,6 @@ static LogicalResult verifySharedMemoryRank(Operation *op,
   return success();
 }
 
-// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
-// addressing requires. memdesc_subslice holds static origins to a multiple of
-// the extent's pow2 part, and each coordinate step from the extent up to the
-// source size to one offset bit.
-static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
-  return llvm::isPowerOf2_64(size) ||
-         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
-}
-
-// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
-// it must have no padding or partitions. A run is vetted only up to each
-// extent's pow2 cover, so the cover must reach the alloc extent.
-static std::optional<std::string>
-getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
-  Attribute enc = type.getEncoding();
-  auto shape = dropPipeliningDim(type.getShape(), enc);
-  auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
-  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
-      (shape != allocShape && !allowViews))
-    return std::string("NPOT mixed-radix access to a padded, partitioned or "
-                       "partial buffer is not yet supported");
-  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
-    if (!npotExtentSpansAlloc(size, allocSize))
-      return std::string(
-          "NPOT mixed-radix access to a view with an NPOT subslice "
-          "extent is not yet supported");
-  return std::nullopt;
-}
-
 LogicalResult LocalAllocOp::verify() {
   if (getSrc() &&
       NVMMASharedEncodingAttr::isPackedFp6(getType().getEncoding())) {
@@ -1627,6 +1599,26 @@ OpFoldResult MemDescSubsliceOp::fold(FoldAdaptor adaptor) {
   return {};
 }
 
+// Lowerings take a view's origin to be a multiple of each extent's pow2 part
+// (getMixedRadixViewOrigin; pow2 buffers XOR it in). A subslice checks only its
+// own offsets: of a view, that holds only if its pow2 parts divide the view's.
+static LogicalResult verifyMixedRadixViewOfView(Operation *op,
+                                                MemDescType srcTy,
+                                                MemDescType dstTy) {
+  Attribute enc = triton::unwrapTlxWrappers(srcTy.getEncoding());
+  if (!triton::tools::isNpotAllowed() || !isa<SharedEncodingTrait>(enc))
+    return success();
+  ArrayRef<int64_t> allocShape = dropPipeliningDim(srcTy.getAllocShape(), enc);
+  for (auto [src, dst, alloc] :
+       llvm::zip_equal(dropPipeliningDim(srcTy.getShape(), enc),
+                       dropPipeliningDim(dstTy.getShape(), enc), allocShape))
+    if (src != alloc && LinearLayout::twoPartOf(static_cast<int32_t>(dst)) >
+                            LinearLayout::twoPartOf(static_cast<int32_t>(src)))
+      return op->emitError("NPOT subslice of a mixed-radix view to an extent "
+                           "with a larger pow2 part is not yet supported");
+  return success();
+}
+
 LogicalResult MemDescSubsliceOp::verify() {
   auto srcTy = getSrc().getType();
   auto dstTy = getType();
@@ -1654,6 +1646,8 @@ LogicalResult MemDescSubsliceOp::verify() {
   if (!isa<SharedEncodingTrait>(srcEnc) || !isa<SharedEncodingTrait>(dstEnc)) {
     return emitError("src and dst must both be of shared memory encoding");
   }
+  if (failed(verifyMixedRadixViewOfView(*this, srcTy, dstTy)))
+    return failure();
   auto layoutRank = dropPipeliningDim(getOffsets(), srcEnc).size();
   auto prefixRank = getOffsets().size() - layoutRank;
   if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc)) {
@@ -1762,7 +1756,7 @@ LogicalResult MemDescDynamicSubsliceOp::verify() {
   }
   if (!slicesAnyDimension)
     return emitError("dynamic subslice must narrow at least one dimension");
-  return success();
+  return verifyMixedRadixViewOfView(*this, srcTy, dstTy);
 }
 
 // -- WarpSpecializeOp --
@@ -1841,6 +1835,8 @@ LogicalResult WarpSpecializeOp::verify() {
                                << " partitions but `partitionNumWarps` has "
                                << getPartitionNumWarps().size() << " elements";
   }
+  if (getPartitionNumWarps().empty())
+    return emitOpError("requires at least one worker partition");
   for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps())) {
     if (llvm::isPowerOf2_32(numWarps))
       continue;
@@ -1852,6 +1848,36 @@ LogicalResult WarpSpecializeOp::verify() {
       return emitOpError("has ")
              << startIds->size() << " warp group start IDs but expected "
              << getPartitionNumWarps().size();
+    }
+  }
+  if (std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas()) {
+    if (replicas->size() != getPartitionNumWarps().size()) {
+      return emitOpError("has ")
+             << replicas->size() << " partition replica counts but expected "
+             << getPartitionNumWarps().size();
+    }
+    for (auto [i, numReplicas] : llvm::enumerate(*replicas)) {
+      if (numReplicas < 1)
+        return emitOpError("partition #")
+               << i << " replica count (" << numReplicas
+               << ") must be positive";
+      if (numReplicas == 1)
+        continue;
+      // Each replica needs its own copy of these allocations, which have no
+      // per-replica addressing.
+      Region *region = getPartitionRegions()[i];
+      WalkResult result = region->walk([&](Operation *op) {
+        auto alloc = dyn_cast<LocalAllocOp>(op);
+        bool partitionedSmem = alloc && isa<PartitionedSharedEncodingAttr>(
+                                            alloc.getType().getEncoding());
+        if (!partitionedSmem &&
+            !isa<GlobalScratchAllocOp, triton::nvidia_gpu::TMEMAllocOp>(op))
+          return WalkResult::advance();
+        op->emitOpError("is not supported in a replicated partition");
+        return WalkResult::interrupt();
+      });
+      if (result.wasInterrupted())
+        return failure();
     }
   }
 
@@ -1915,7 +1941,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps,
                              unsigned partitionNumRegions) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
   OpBuilder::InsertionGuard guard(builder);
   builder.createBlock(state.regions.back().get());
   WarpSpecializePartitionsOp::create(builder, state.location,
@@ -1926,7 +1952,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
 void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
 }
 
 ParseResult WarpSpecializeOp::parse(OpAsmParser &p, OperationState &result) {
@@ -2281,8 +2307,26 @@ uint64_t WarpSpecializeOp::getCaptureAlign() {
 }
 
 unsigned WarpSpecializeOp::getTotalPartitionWarps() {
-  ArrayRef<int32_t> numWarps = getPartitionNumWarps();
-  return std::accumulate(numWarps.begin(), numWarps.end(), 0);
+  unsigned total = 0;
+  for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps()))
+    total += numWarps * getPartitionReplicaCount(i);
+  return total;
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaCount(unsigned partitionIdx) {
+  std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas();
+  return replicas ? (*replicas)[partitionIdx] : 1;
+}
+
+unsigned WarpSpecializeOp::getTotalPartitionReplicas() {
+  return getPartitionReplicaOffset(getPartitionNumWarps().size());
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaOffset(unsigned partitionIdx) {
+  unsigned offset = 0;
+  for (unsigned i = 0; i < partitionIdx; ++i)
+    offset += getPartitionReplicaCount(i);
+  return offset;
 }
 
 //===----------------------------------------------------------------------===//
