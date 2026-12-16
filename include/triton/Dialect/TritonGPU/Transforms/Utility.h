@@ -23,7 +23,14 @@ class StoreOp;
 class FuncOp;
 namespace gpu {
 class SwizzledSharedEncodingAttr;
-}
+
+// Prove that two partition-local loop nests execute the same iterations.
+// Both arrays are ordered innermost first. Compare from the outside in so
+// corresponding induction variables can stand in for one another in inner
+// bounds, including triangular nests; resolve warp-specialize captures.
+bool haveEquivalentWarpSpecializeLoopNests(ArrayRef<scf::ForOp> lhs,
+                                           ArrayRef<scf::ForOp> rhs);
+} // namespace gpu
 } // namespace triton
 
 // Return a tuple of two or three entries representing the shape of the
