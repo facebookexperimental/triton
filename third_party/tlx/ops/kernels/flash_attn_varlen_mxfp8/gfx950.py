@@ -67,10 +67,13 @@ _LAUNCH_OPTIONS = {
     "num_stages": 1,
     # VGPR-only register allocation, and no IEEE mode: max then needs no
     # canonicalizing v_max x, x of its operands.
-    "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"), ("amdgpu-ieee", "false")),
-    # core._mfma_stage places its own scheduling barriers. Set explicitly: an
-    # unset option follows the environment knob.
-    "enable_sched_group_barrier_scheduler": False,
+    # The max-memory-clause scheduling strategy, with the group-barrier
+    # scheduler spreading core._mfma_stage's LDS reads between its MFMAs: the
+    # pair spills the least. Set explicitly: an unset option follows the
+    # environment knob.
+    "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"), ("amdgpu-ieee", "false"),
+                      ("amdgpu-sched-strategy", "max-memory-clause")),
+    "enable_sched_group_barrier_scheduler": True,
 }
 
 

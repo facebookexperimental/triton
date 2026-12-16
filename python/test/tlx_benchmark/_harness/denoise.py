@@ -18,7 +18,7 @@ import statistics
 import subprocess
 import threading
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from .measure import relative_interdecile_range
 
@@ -636,11 +636,20 @@ class Device:
         return None
 
 
+def _rocm_bin() -> Optional[str]:
+    found = shutil.which("rocm-smi")
+    if found:
+        return found
+    candidate = "/opt/rocm/bin/rocm-smi"
+    return candidate if os.access(candidate, os.X_OK) else None
+
+
 def _rocm(args: list[str]) -> Optional[str]:
-    if not shutil.which("rocm-smi"):
+    exe = _rocm_bin()
+    if not exe:
         return None
     try:
-        out = subprocess.run(["rocm-smi", *args], capture_output=True, text=True, timeout=30, check=True)
+        out = subprocess.run([exe, *args], capture_output=True, text=True, timeout=30, check=True)
     except (subprocess.SubprocessError, OSError):
         return None
     return out.stdout.strip()
@@ -819,6 +828,23 @@ def _amd_numa_node(index: int) -> Optional[int]:
     return None
 
 
+def _read_sysfs_int(path: Path) -> Optional[int]:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _sysfs_skip_reason(err: str) -> str:
+    low = err.lower()
+    if "read-only file system" in low:
+        return "sysfs is read-only"
+    if "password" in low:
+        return "needs passwordless sudo"
+    detail = err.splitlines()[-1].strip() if err.strip() else ""
+    return f"sysfs write failed: {detail}" if detail else "sysfs write failed"
+
+
 class Governor(contextlib.AbstractContextManager):
 
     def __init__(self, device: Optional[Device], enable: bool = True):
@@ -826,15 +852,25 @@ class Governor(contextlib.AbstractContextManager):
         self.enable = enable
         self.applied: list[str] = []
         self.skipped: list[str] = []
-        self._restore: list[list[str]] = []
+        self._restore: list[Callable[[], object]] = []
         self._affinity: Optional[set] = None
 
-    def _sudo(self, args: list[str]) -> bool:
+    def _sudo_run(self, args: list[str], stdin_text: Optional[str] = None) -> tuple[bool, str]:
         try:
-            done = subprocess.run(["sudo", "-n", *args], capture_output=True, text=True, timeout=60)
-        except (subprocess.SubprocessError, OSError):
-            return False
-        return done.returncode == 0
+            done = subprocess.run(["sudo", "-n", *args], input=stdin_text, capture_output=True, text=True, timeout=60)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return False, str(exc)
+        return done.returncode == 0, done.stderr.strip()
+
+    def _sudo(self, args: list[str]) -> bool:
+        ok, _ = self._sudo_run(args)
+        return ok
+
+    def _restore_sudo(self, args: list[str]):
+        self._restore.append(lambda a=args: self._sudo(a))
+
+    def _write_sysfs(self, path: Path, value: str) -> tuple[bool, str]:
+        return self._sudo_run(["tee", str(path)], stdin_text=f"{value}\n")
 
     def _govern_nvidia(self, d: Device):
         state = gpu_state(d.uuid)
@@ -851,7 +887,7 @@ class Governor(contextlib.AbstractContextManager):
             if self._sudo(["nvidia-smi", "-i", str(d.index), f"--power-limit={watts}"]):
                 self.applied.append(f"power cap {watts:.0f} W")
                 if state.power_limit_w:
-                    self._restore.append(["nvidia-smi", "-i", str(d.index), f"--power-limit={state.power_limit_w}"])
+                    self._restore_sudo(["nvidia-smi", "-i", str(d.index), f"--power-limit={state.power_limit_w}"])
 
         if state.max_sm_clock_mhz and self._sudo(
             ["nvidia-smi", "-lgc", str(int(state.max_sm_clock_mhz)), "-i",
@@ -861,7 +897,58 @@ class Governor(contextlib.AbstractContextManager):
             # it does bind for smaller kernels, and recorded so the artifact is
             # honest about what was attempted.
             self.applied.append(f"clock lock {state.max_sm_clock_mhz:.0f} MHz")
-            self._restore.append(["nvidia-smi", "-rgc", "-i", str(d.index)])
+            self._restore_sudo(["nvidia-smi", "-rgc", "-i", str(d.index)])
+
+    def _govern_amd_sysfs(self, d: Device):
+        assert d.pci_bus is not None
+        pci_dir = Path(_PCI_DEVICES) / d.pci_bus.lower()
+        if not pci_dir.is_dir():
+            self.skipped.append("AMD clock and power governing (PCI sysfs path unavailable)")
+            return
+
+        level_path = pci_dir / "power_dpm_force_performance_level"
+        od_path = pci_dir / "pp_od_clk_voltage"
+        if level_path.is_file() and od_path.is_file():
+            # INVARIANT: amdgpu perf_determinism mirrors rsmi_perf_determinism_mode_set:
+            # set level to perf_determinism, write max sclk (`s 1 <MHz>`), then commit (`c`).
+            ok, err = self._write_sysfs(level_path, "perf_determinism")
+            if ok:
+                ok, err = self._write_sysfs(od_path, f"s 1 {AMD_DETERMINISM_MHZ}")
+                if ok:
+                    ok, err = self._write_sysfs(od_path, "c")
+                if ok:
+                    self.applied.append(f"perf determinism {AMD_DETERMINISM_MHZ} MHz")
+                    self._restore.append(lambda p=level_path: self._write_sysfs(p, "auto"))
+                else:
+                    self._write_sysfs(level_path, "auto")
+                    self.skipped.append(f"perf determinism ({_sysfs_skip_reason(err)})")
+            else:
+                self.skipped.append(f"perf determinism ({_sysfs_skip_reason(err)})")
+        else:
+            self.skipped.append("perf determinism (sysfs controls unavailable)")
+
+        cap_paths = sorted((pci_dir / "hwmon").glob("hwmon*/power1_cap"))
+        if not cap_paths:
+            self.skipped.append("power cap (sysfs hwmon power1_cap unavailable)")
+            return
+        cap_path = cap_paths[0]
+        hwmon_dir = cap_path.parent
+        target_uw = (d.power_target_w or 500) * 1_000_000
+        max_uw = _read_sysfs_int(hwmon_dir / "power1_cap_max")
+        min_uw = _read_sysfs_int(hwmon_dir / "power1_cap_min")
+        if max_uw is not None:
+            target_uw = min(target_uw, max_uw)
+        if min_uw is not None:
+            target_uw = max(target_uw, min_uw)
+        prev_uw = _read_sysfs_int(cap_path)
+        default_uw = _read_sysfs_int(hwmon_dir / "power1_cap_default")
+        ok, err = self._write_sysfs(cap_path, str(target_uw))
+        if ok:
+            self.applied.append(f"power cap {target_uw // 1_000_000} W")
+            restore_uw = prev_uw if prev_uw is not None else (default_uw if default_uw is not None else 0)
+            self._restore.append(lambda p=cap_path, v=str(restore_uw): self._write_sysfs(p, v))
+        else:
+            self.skipped.append(f"power cap ({_sysfs_skip_reason(err)})")
 
     def _govern_amd(self, d: Device):
         if d.arch == "gfx1250":
@@ -869,25 +956,27 @@ class Governor(contextlib.AbstractContextManager):
             return
         index = d.index
         if d.pci_bus is not None:
+            pci_bus = d.pci_bus.lower()
             rows = (_rocm(["--showbus", "--csv"]) or "").splitlines()
             fields = [line.split(",") for line in rows[1:]]
             index = next(
                 (int(f[0][4:])
                  for f in fields
-                 if len(f) == 2 and f[0].startswith("card") and f[0][4:].isdigit() and f[1].strip().lower() == d.pci_bus
-                 ), None)
+                 if len(f) == 2 and f[0].startswith("card") and f[0][4:].isdigit() and f[1].strip().lower() == pci_bus),
+                None)
             if index is None:
-                self.skipped.append("AMD clock and power governing (management GPU mapping unavailable)")
+                self._govern_amd_sysfs(d)
                 return
+        rocm_bin = _rocm_bin() or "rocm-smi"
         target = d.power_target_w or 500
-        if self._sudo(["rocm-smi", "-d", str(index), "--setperfdeterminism", str(AMD_DETERMINISM_MHZ)]):
+        if self._sudo([rocm_bin, "-d", str(index), "--setperfdeterminism", str(AMD_DETERMINISM_MHZ)]):
             self.applied.append(f"perf determinism {AMD_DETERMINISM_MHZ} MHz")
-            self._restore.append(["rocm-smi", "-d", str(index), "--resetperfdeterminism"])
+            self._restore_sudo([rocm_bin, "-d", str(index), "--resetperfdeterminism"])
         else:
             self.skipped.append("perf determinism (needs passwordless sudo)")
-        if self._sudo(["rocm-smi", "-d", str(index), "--setpoweroverdrive", str(target)]):
+        if self._sudo([rocm_bin, "-d", str(index), "--setpoweroverdrive", str(target)]):
             self.applied.append(f"power cap {target} W")
-            self._restore.append(["rocm-smi", "-d", str(index), "--resetpoweroverdrive"])
+            self._restore_sudo([rocm_bin, "-d", str(index), "--resetpoweroverdrive"])
 
     def _bind_numa(self, d: Device):
         if d.pci_bus is not None:
@@ -925,8 +1014,8 @@ class Governor(contextlib.AbstractContextManager):
         return self
 
     def __exit__(self, *exc):
-        for args in reversed(self._restore):
-            self._sudo(args)
+        for restore in reversed(self._restore):
+            restore()
         if self._affinity:
             try:
                 os.sched_setaffinity(0, self._affinity)

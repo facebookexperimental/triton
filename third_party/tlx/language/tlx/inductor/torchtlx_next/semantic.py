@@ -39,18 +39,29 @@ class Value:
     dtype: torch.dtype
 
 
+# Block-scaled operand format of a scaled contraction: E4M3 data, one E8M0 scale per 32 values along the
+# reduction axis, scales in cuBLAS's blocked layout (``SWIZZLE_32_4_4``: 512-byte atoms of 128 rows x 4 scales).
+MX_E4M3_E8M0_32_BLOCKED = "mx:e4m3:e8m0:32:blocked"
+MX_BLOCK = 32
+
+
 @dataclasses.dataclass(frozen=True)
 class Contract:
-    """``out[out_axes] = sum_{reduce_axes} lhs * rhs``, accumulated in fp32."""
+    """``out[out_axes] = sum_{reduce_axes} lhs * rhs``, accumulated in fp32.
+
+    A scaled contraction (``scale_format`` set) multiplies decoded operands: each operand value is its data
+    times the scale of its 32-value block along the reduction axis (``scales`` = (lhs scale, rhs scale))."""
 
     out: str
     lhs: str
     rhs: str
     reduce_axes: tuple[str, ...]
+    scales: tuple[str, str] | None = None
+    scale_format: str = ""
 
     @property
     def inputs(self) -> tuple[str, ...]:
-        return (self.lhs, self.rhs)
+        return (self.lhs, self.rhs) + (self.scales or ())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -316,7 +327,61 @@ _KWARGS: dict[Any, dict[str, Callable[[Any], bool]]] = {
     aten.sub.Scalar: {"alpha": lambda v: v == 1},
     aten.addmm.default: {"beta": lambda v: v == 1, "alpha": lambda v: v == 1},
     aten.clone.default: {"memory_format": lambda v: v in (None, torch.preserve_format, torch.contiguous_format)},
+    aten._scaled_mm.default: {
+        "bias": lambda v: True, "scale_result": lambda v: v is None, "out_dtype": lambda v: True, "use_fast_accum":
+        lambda v: not v
+    },
 }
+
+_SCALED_MM_ARGS = ("self", "mat2", "scale_a", "scale_b", "bias", "scale_result", "out_dtype", "use_fast_accum")
+
+
+def _round_up(x: int, m: int) -> int:
+    return -(-x // m) * m
+
+
+def _scaled_mm(b: _Builder, name: str, args: list[Any], kwargs: dict[str, Any]) -> str:
+    """``_scaled_mm`` with MX block scaling: a scaled contraction accumulated in fp32, then the optional bias
+    (added in fp32) and one rounding to ``out_dtype``. Only E4M3 data with E8M0 scales per 32 values along k,
+    in the blocked layout, is modeled; every other recipe is rejected by name."""
+    a = {**dict(zip(_SCALED_MM_ARGS, args)), **kwargs}
+    bias = a.get("bias")
+    out_dtype = a.get("out_dtype")
+    if a.get("scale_result") is not None or a.get("use_fast_accum"):
+        raise NotImplementedError("_scaled_mm: scale_result and use_fast_accum are not modeled")
+    if out_dtype not in (torch.bfloat16, torch.float32):
+        raise NotImplementedError(f"_scaled_mm: out_dtype must be bf16 or fp32, got {out_dtype}")
+    lhs, rhs, sa, sb = a["self"], a["mat2"], a["scale_a"], a["scale_b"]
+    if (b.dtypes[lhs], b.dtypes[rhs]) != (torch.float8_e4m3fn, torch.float8_e4m3fn):
+        raise NotImplementedError(f"_scaled_mm: E4M3 operands only, got {b.dtypes[lhs]} x {b.dtypes[rhs]}")
+    if (b.dtypes[sa], b.dtypes[sb]) != (torch.float8_e8m0fnu, torch.float8_e8m0fnu):
+        raise NotImplementedError("_scaled_mm: E8M0 block scales only (tensor-wise and row-wise scaling are not "
+                                  "modeled)")
+    ld, rd = b.dims[lhs], b.dims[rhs]
+    if len(ld) != 2 or len(rd) != 2 or None in ld or None in rd:
+        raise NotImplementedError("_scaled_mm: rank-2 operands without size-1 dims")
+    m, k, n = (b.ax.size[x] for x in (ld[0], ld[1], rd[1]))
+    if k % (4 * MX_BLOCK):
+        raise NotImplementedError(f"_scaled_mm: k={k} must be a multiple of 128 (whole blocked-scale atoms)")
+    for s, rows in ((sa, m), (sb, n)):
+        if _source(b, s) not in b.inputs:
+            raise NotImplementedError(f"_scaled_mm: scale {s} must be a graph input")
+        numel = 1
+        for x in b.dims[s]:
+            numel *= b.ax.size[x] if x is not None else 1
+        want = _round_up(rows, 128) * _round_up(k // MX_BLOCK, 4)
+        if numel != want:
+            raise NotImplementedError(f"_scaled_mm: scale {s} has {numel} elements; the blocked layout of a "
+                                      f"[{rows}, {k}] operand has {want}")
+    acc = b.contract(name, lhs, rhs, torch.float32)
+    b.raw_ops[-1][1].update(scales=[sa, sb], format=MX_E4M3_E8M0_32_BLOCKED)
+    if bias is not None:
+        if b.dtypes[bias] != torch.float32:
+            bias = b.emit("map", b.fresh(), list(b.dims[bias]), torch.float32, fn="cast", args=[bias])
+        acc = b.emit("map", b.fresh(), b.broadcast([(0, acc), (1, bias)]), torch.float32, fn="add", args=[acc, bias])
+    if out_dtype == torch.float32:
+        return acc
+    return b.emit("map", b.fresh(), list(b.dims[acc]), out_dtype, fn="cast", args=[acc])
 
 
 def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> Any:
@@ -378,6 +443,10 @@ def _handle(b: _Builder, node: torch.fx.Node, env: dict[torch.fx.Node, Any]) -> 
         return name
     if t in (aten.mm.default, aten.bmm.default, aten.matmul.default):
         return b.contract(name, args[0], args[1], out_dtype)
+    if t == aten._scaled_mm.default:
+        return _scaled_mm(b, name, args,
+                          {k: env[v] if isinstance(v, torch.fx.Node) else v
+                           for k, v in node.kwargs.items()})
     if t == aten.addmm.default:
         beta = node.kwargs.get("beta", args[3] if len(args) > 3 else 1)
         alpha = node.kwargs.get("alpha", args[4] if len(args) > 4 else 1)
@@ -591,8 +660,10 @@ def _finalize(b: _Builder) -> Program:
             continue
         value(kw["out"])
         if kind == "contract":
+            scales = tuple(resolve(x) for x in kw["scales"]) if "scales" in kw else None
             ops.append(
-                Contract(kw["out"], resolve(kw["lhs"]), resolve(kw["rhs"]), tuple(axname(a) for a in kw["reduce"])))
+                Contract(kw["out"], resolve(kw["lhs"]), resolve(kw["rhs"]), tuple(axname(a) for a in kw["reduce"]),
+                         scales, kw.get("format", "")))
         elif kind == "map":
             dtype = values[kw["out"]].dtype if kw["fn"] == "cast" else None
             ops.append(Map(kw["out"], kw["fn"], tuple(resolve(a) for a in kw["args"]), dtype))
@@ -669,7 +740,9 @@ def trace(fn: Callable[..., Any], example_inputs: Sequence[torch.Tensor],
 
 _EVAL_UNARY = {
     "rsqrt": torch.rsqrt, "sqrt": torch.sqrt, "sigmoid": torch.sigmoid, "relu": torch.relu, "neg": torch.neg, "exp":
-    torch.exp, "tanh": torch.tanh, "silu": torch.nn.functional.silu
+    torch.exp, "tanh": torch.tanh, "silu": torch.nn.functional.silu,
+    # Approximate realizations evaluate as the exact function they bound.
+    "sigmoid_approx": torch.sigmoid, "silu_approx": torch.nn.functional.silu
 }
 _EVAL_BINARY = {
     "add": torch.add, "sub": torch.sub, "mul": torch.mul, "div": torch.div, "max":
@@ -689,6 +762,29 @@ def from_axes(prog: Program, name: str, t: torch.Tensor) -> torch.Tensor:
     return t.permute(*[dims.index(d) for d in sorted(dims)]).reshape(prog.output_shapes[name])
 
 
+def mx_unblock_scales(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
+    """The E8M0 scales of a [rows, k] operand as a [rows, k // 32] tensor, from the blocked layout: 512-byte
+    atoms of 128 rows x 4 scales, atoms row-major over (row blocks, scale-column blocks); within an atom, row
+    ``32 * i + j`` and scale column ``c`` sit at byte ``16 * j + 4 * i + c``."""
+    kc = k // MX_BLOCK
+    rp, kp = _round_up(rows, 128), _round_up(kc, 4)
+    u = scale.reshape(-1).view(torch.uint8).reshape(rp // 128, kp // 4, 32, 4, 4)
+    return u.permute(0, 3, 2, 1, 4).reshape(rp, kp)[:rows, :kc].contiguous().view(torch.float8_e8m0fnu)
+
+
+def mx_decode(data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """fp32 values of [rows, k] block-scaled data: each element times its block's scale (E8M0 255 is NaN)."""
+    rows, k = data.shape
+    s = mx_unblock_scales(scale, rows, k).float()
+    return data.float() * s.repeat_interleave(MX_BLOCK, dim=1)
+
+
+def _decode_operand(prog: Program, v: str, k: str, data: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    axes = prog.values[v].axes
+    perm = [1 - axes.index(k), axes.index(k)]
+    return mx_decode(data.permute(*perm), scale).permute(*perm)
+
+
 def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> None:
     """Run ``ops`` with torch ops over value-axis-order tensors in ``env`` (contractions accumulate in fp32)."""
     letters = {a: chr(ord("a") + i) for i, a in enumerate(prog.axes)}
@@ -705,7 +801,12 @@ def run_ops(prog: Program, ops: Sequence[Op], env: dict[str, torch.Tensor]) -> N
             la, ra = prog.values[op.lhs].axes, prog.values[op.rhs].axes
             spec = f"{''.join(letters[a] for a in la)},{''.join(letters[a] for a in ra)}->" \
                    f"{''.join(letters[a] for a in out_axes)}"
-            r = torch.einsum(spec, env[op.lhs].float(), env[op.rhs].float())
+            lhs, rhs = env[op.lhs].float(), env[op.rhs].float()
+            if op.scales:
+                k = op.reduce_axes[0]
+                lhs = _decode_operand(prog, op.lhs, k, env[op.lhs], env[op.scales[0]])
+                rhs = _decode_operand(prog, op.rhs, k, env[op.rhs], env[op.scales[1]])
+            r = torch.einsum(spec, lhs, rhs)
             env[op.out] = r.to(prog.values[op.out].dtype)
         elif isinstance(op, Map):
             args = [bcast(a, out_axes) if isinstance(a, str) else a for a in op.args]
