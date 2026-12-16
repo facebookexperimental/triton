@@ -43,8 +43,10 @@ bool isEligible(TCGen5MMAOp op) {
   auto tmemEnc = dyn_cast<TensorMemoryEncodingAttr>(dTy.getEncoding());
   if (!tmemEnc)
     return false;
-  // The A and B collectors need the full 128-row (per CTA) datapath: an M=64
-  // instruction that reuses A from the collector computes a wrong result.
+  // The A and B collectors need the full 128-row (per CTA) datapath. An M=64
+  // MMA uses half of it, and consecutive MMAs can write accumulators at TMEM
+  // lane alignment 0 or 16 (two M=64 accumulators share columns at lanes 0 and
+  // 16). A collector filled for one alignment is wrong for the other.
   if (tmemEnc.getBlockM() != 128)
     return false;
   SmallVector<int64_t> dPerCTA = ttg::getShapePerCTA(dTy);
