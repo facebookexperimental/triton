@@ -180,7 +180,9 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     return op;
   if (isa<LLVM::AssumeOp, ttng::FenceAsyncSharedOp>(op))
     return op;
-  if (isa<ttg::AsyncCommitGroupOp, ttg::AsyncWaitOp>(op))
+  // Waits only retire already-issued async work, so running one in a
+  // predicated-off iteration is harmless.
+  if (isa<ttg::AsyncCommitGroupOp, ttg::AsyncWaitOp, ttng::TMAStoreWaitOp>(op))
     return op;
   if (op->hasTrait<OpTrait::LocalLoadTrait>())
     return op;
@@ -429,6 +431,42 @@ Value mlir::triton::createBarrierAlloc(Operation *op, int numBarriers,
   }
   ttg::LocalDeallocOp::create(rewriter, barrierAlloc);
   return barrierAlloc;
+}
+
+void mlir::triton::moveBarrierInitsToEntryBlock(Value barrierAlloc,
+                                                Operation *&insertAfter) {
+  Operation *allocOp = barrierAlloc.getDefiningOp();
+  auto func = allocOp->getParentOfType<FunctionOpInterface>();
+  Block *entry = &func.getFunctionBody().front();
+  if (allocOp->getBlock() == entry)
+    return;
+  assert(allocOp->getNumOperands() == 0 && "expected an uninitialized alloc");
+  SmallVector<Operation *> ops{allocOp};
+  for (Operation *user : barrierAlloc.getUsers()) {
+    // An init on the alloc itself would stay behind in the later block.
+    assert(!isa<ttng::InitBarrierOp>(user) &&
+           "expected inits on memdesc_index views");
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view || llvm::none_of(view->getUsers(), [](Operation *u) {
+          return isa<ttng::InitBarrierOp>(u);
+        }))
+      continue;
+    Operation *idx = view.getIndex().getDefiningOp();
+    assert(idx && idx->getNumOperands() == 0 &&
+           "expected a constant view index");
+    ops.push_back(idx);
+    ops.push_back(view);
+    for (Operation *u : view->getUsers())
+      if (isa<ttng::InitBarrierOp>(u))
+        ops.push_back(u);
+  }
+  for (Operation *op : ops) {
+    if (insertAfter)
+      op->moveAfter(insertAfter);
+    else
+      op->moveBefore(entry, entry->begin());
+    insertAfter = op;
+  }
 }
 
 Value mlir::triton::createAlloc(Operation *insertBefore, RankedTensorType ty,
