@@ -104,3 +104,52 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// The kernel returns early on a runtime value, so the warp_specialize -- and
+// with it the hoisted CLC allocations -- sit in a later block, not the entry
+// block. The backend's cluster init bootstrap (fence.mbarrier_init plus a
+// cluster rendezvous) only covers entry-block barrier inits; a later init could
+// receive the other CTA's multicast try_cancel completion before it runs. So
+// both CLC barrier inits move to the entry block, ahead of the early return.
+
+// CHECK-LABEL: @clc_ws_cluster_after_early_return
+// CHECK:       ttng.init_barrier %{{.*}}, 1
+// CHECK:       ttng.init_barrier %{{.*}}, 2
+// CHECK:       cf.cond_br
+// CHECK:       ^bb2:
+// CHECK-NOT:   ttng.init_barrier
+// CHECK:       ttg.warp_specialize(%{{.*}}, %{{.*}}, %{{.*}}, %{{.*}})
+// CHECK:       ttng.clc_try_cancel
+
+module attributes {"ttg.cluster-dim-x" = 2 : i32, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @clc_ws_cluster_after_early_return(%ub: i32) {
+    %c0 = arith.constant 0 : i32
+    %empty = arith.cmpi eq, %ub, %c0 : i32
+    cf.cond_br %empty, ^bb1, ^bb2
+  ^bb1:
+    tt.return
+  ^bb2:
+    ttg.warp_specialize(%ub)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%arg_ub: i32) num_warps(4) {
+      %c0_i32 = arith.constant 0 : i32
+      %c1_i32 = arith.constant 1 : i32
+      %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
+        %cond = arith.cmpi slt, %i, %arg_ub : i32
+        scf.condition(%cond) %i, %v : i32, i32
+      } do {
+      ^bb0(%i: i32, %v: i32):
+        %tok = ttng.clc_try_cancel_async : !ttg.async.token
+        %valid, %x, %y, %z = ttng.clc_read %tok : !ttg.async.token -> i1, i32, i32, i32
+        %next = arith.addi %i, %c1_i32 : i32
+        scf.yield %next, %x : i32, i32
+      }
+      ttg.warp_return
+    } : (i32) -> ()
+    tt.return
+  }
+}

@@ -180,22 +180,22 @@ tt.func @view_join_pow2_alloc(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
 #swizzled128 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 tt.func @dyn_subslice_chain(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>, %off: i32) {
   %a = ttg.local_alloc : () -> !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128>
-  %s = ttg.memdesc_subslice %a [0, 0] : !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<64x64xf16, #unswz, #smem, mutable, 64x128>
+  %s = ttg.memdesc_subslice %a [0, 0] : !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<32x96xf16, #unswz, #smem, mutable, 64x128>
   // expected-error @+1 {{'ttg.memdesc_dynamic_subslice' op on an NPOT view of a padded source is unsupported}}
-  %v = ttg.memdesc_dynamic_subslice %s[%off, %off] : !ttg.memdesc<64x64xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<64x40xf16, #unswz, #smem, mutable, 64x128>
-  %x = ttg.local_load %v : !ttg.memdesc<64x40xf16, #unswz, #smem, mutable, 64x128> -> tensor<64x40xf16>
+  %v = ttg.memdesc_dynamic_subslice %s[%off, %off] : !ttg.memdesc<32x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<32x40xf16, #unswz, #smem, mutable, 64x128>
+  %x = ttg.local_load %v : !ttg.memdesc<32x40xf16, #unswz, #smem, mutable, 64x128> -> tensor<32x40xf16>
   %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<25x40x!tt.ptr<f16>>
   %ta = tt.load %sa : tensor<25x40x!tt.ptr<f16>>
   // expected-remark @+1 {{NPOT shared allocation is not exact in its shared layout}}
   %ma = ttg.local_alloc %ta : (tensor<25x40xf16>) -> !ttg.memdesc<25x40xf16, #swizzled128, #smem, mutable>
   %va = ttg.local_load %ma : !ttg.memdesc<25x40xf16, #swizzled128, #smem, mutable> -> tensor<25x40xf16>
-  %e = tt.expand_dims %x {axis = 0 : i32} : tensor<64x40xf16> -> tensor<1x64x40xf16>
-  %b = tt.broadcast %e : tensor<1x64x40xf16> -> tensor<25x64x40xf16>
+  %e = tt.expand_dims %x {axis = 0 : i32} : tensor<32x40xf16> -> tensor<1x32x40xf16>
+  %b = tt.broadcast %e : tensor<1x32x40xf16> -> tensor<25x32x40xf16>
   %e2 = tt.expand_dims %va {axis = 1 : i32} : tensor<25x40xf16> -> tensor<25x1x40xf16>
-  %b2 = tt.broadcast %e2 : tensor<25x1x40xf16> -> tensor<25x64x40xf16>
-  %sum = arith.addf %b, %b2 : tensor<25x64x40xf16>
-  %so = tt.splat %po : !tt.ptr<f16> -> tensor<25x64x40x!tt.ptr<f16>>
-  tt.store %so, %sum : tensor<25x64x40x!tt.ptr<f16>>
+  %b2 = tt.broadcast %e2 : tensor<25x1x40xf16> -> tensor<25x32x40xf16>
+  %sum = arith.addf %b, %b2 : tensor<25x32x40xf16>
+  %so = tt.splat %po : !tt.ptr<f16> -> tensor<25x32x40x!tt.ptr<f16>>
+  tt.store %so, %sum : tensor<25x32x40x!tt.ptr<f16>>
   tt.return
 }
 

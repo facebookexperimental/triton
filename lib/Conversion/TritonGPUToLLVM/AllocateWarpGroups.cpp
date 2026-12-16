@@ -98,6 +98,11 @@ static void padToMaxWarpGroups(WarpSpecializeOp op, int numExtraWarpGroups) {
     WarpReturnOp::create(b, op.getLoc());
   }
   op.setPartitionNumWarps(partitionNumWarps);
+  if (auto replicas = op.getPartitionNumReplicas()) {
+    SmallVector<int32_t> newReplicas(*replicas);
+    newReplicas.append(paddingPartitionSizes.size(), 1);
+    op.setPartitionNumReplicas(newReplicas);
+  }
 
   // Set the requested registers as low as legally possible for the padded
   // partitions that do nothing. `nvvm.setmaxregister` requires the per-thread
@@ -179,7 +184,10 @@ struct AllocateWarpGroups
 
     // Compute the total number of warps required at any given time.
     mod.walk([&](WarpSpecializeOp op) {
-      ArrayRef<int32_t> arr = op.getPartitionNumWarps();
+      // Warps of each partition, all of its replicas included.
+      SmallVector<int32_t> arr(op.getPartitionNumWarps());
+      for (auto [i, size] : llvm::enumerate(arr))
+        size *= op.getPartitionReplicaCount(i);
 
       // Allocate the start IDs such that the largest warpgroups have lower
       // starting warp IDs.
@@ -197,8 +205,8 @@ struct AllocateWarpGroups
         // User provided IDs for the first N partitions. Compute the max
         // warp used by those, then assign padding partitions after.
         int maxWarp = 0;
-        for (auto [id, numWarps] :
-             llvm::zip(*existingIds, arr.take_front(existingIds->size())))
+        for (auto [id, numWarps] : llvm::zip(
+                 *existingIds, ArrayRef(arr).take_front(existingIds->size())))
           maxWarp = std::max(maxWarp, (int)(id + numWarps));
 
         // Copy user-provided IDs.
@@ -272,7 +280,9 @@ struct AllocateWarpGroups
 
     // Compute register allocation for each warp specialize op.
     WalkResult result = mod.walk([&](WarpSpecializeOp op) {
-      ArrayRef<int32_t> arr = op.getPartitionNumWarps();
+      SmallVector<int32_t> arr(op.getPartitionNumWarps());
+      for (auto [i, size] : llvm::enumerate(arr))
+        size *= op.getPartitionReplicaCount(i);
       auto startIds = *op.getWarpGroupStartIds();
 
       // Require that an estimate has been set and that we have even warpgroups.

@@ -124,9 +124,9 @@ from ._normalization import (
 )
 
 __all__ = [
-    "mm", "mm_bias_grad", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8",
-    "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm",
-    "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
+    "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm",
+    "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant",
+    "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
     "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate",
     "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
     "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
@@ -361,6 +361,73 @@ def mm_bias_grad(dout, input_act, *, out=None, space=None):
     return fn(dout, input_act, out=out, space=spec.default_space if space is None else space)
 
 
+def _mm_fp32_planes(t):
+    """`(inner extent, row stride, base pointer)` of the bf16 planes the kernel reads for operand `t`."""
+    if t.stride(-1) != 1 and t.stride(0) != 1:  # copied to a contiguous tensor first
+        return t.shape[1], t.shape[1], 0
+    rows = t if t.stride(-1) == 1 else t.T
+    if str(t.dtype) == "torch.float32":  # split into fresh contiguous planes
+        return rows.shape[1], rows.shape[1], 0
+    return rows.shape[1], rows.stride(0), rows.data_ptr()
+
+
+def mm_fp32(a, b, *, out_dtype=None, space=None):
+    """FP32-accurate `a @ b` on tensor cores, for `(M, K) @ (K, N)` float32 or bfloat16 operands.
+
+    The two operands may differ in dtype, and either may be column-major. The
+    result has the accuracy of an FP32 SIMT GEMM (`torch.mm` with TF32 off):
+    its error relative to an fp64 product is at most 1.5x that of `torch.mm`,
+    or 2e-6, whichever is larger. It is float32 unless
+    `out_dtype=torch.bfloat16`, which rounds the FP32-accurate result to bf16
+    once, in the kernel.
+
+    A float32 operand is split into three bf16 planes and a bf16 operand is one
+    exact plane; the kernel issues one tensor-core product per plane pair: 1
+    for bf16 @ bf16, 3 when one operand is float32, 6 when both are. Planes are
+    read through TMA, so the inner dimension of each operand's row-major view
+    and the row stride of a bf16 operand must be multiples of 8, and a bf16
+    operand's base must be 16-byte aligned.
+
+    Both operands must be finite, and a float32 operand must be within the
+    bf16 range (magnitude at most about 3.39e38). A float32 infinity or larger
+    value has no exact bf16 split, and an infinity in a bf16 operand meets the
+    zero low planes of a float32 partner; both yield NaN outputs where
+    `torch.mm` yields infinities. The accuracy bound also requires every
+    nonzero element of a float32 operand to have magnitude at least 2^-110
+    (about 7.7e-34). Smaller elements, FP32 subnormals included, are used
+    with an absolute error of up to 2^-134, because their low planes fall
+    below the bf16 subnormal grid. When such products cancel, the result can
+    lose all of its relative accuracy.
+
+    Forward-only, with one analytically chosen config per shape: `space`
+    accepts only "heuristic". Not batch invariant: when there are fewer output
+    tiles than SMs the heuristic splits the reduction along K, so a row's
+    result depends on M and N, by amounts within the FP32 error bound above.
+    Only Blackwell is currently supported.
+    """
+    import torch
+
+    if a.ndim != 2 or b.ndim != 2:
+        raise InvalidInput("tlx.ops.mm_fp32 expects two rank-2 tensors; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    if a.shape[1] != b.shape[0] or min(*a.shape, b.shape[1]) <= 0:
+        raise InvalidInput("tlx.ops.mm_fp32 needs positive dimensions and matching reduction dimensions; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    if a.device != b.device:
+        raise InvalidInput(f"tlx.ops.mm_fp32 operands must be on the same device; got {a.device} and {b.device}")
+    out_dtype = torch.float32 if out_dtype is None else out_dtype
+    if out_dtype not in (torch.float32, torch.bfloat16):
+        raise InvalidInput(f"tlx.ops.mm_fp32 out_dtype must be torch.float32 or torch.bfloat16; got {out_dtype}")
+    _check_single_config_space("mm_fp32", space)
+    fn, spec = impl_for("mm_fp32", device=a.device)
+    planes = (_mm_fp32_planes(a), _mm_fp32_planes(b))
+    check_inputs(spec, dtype=a.dtype, planes=planes)
+    check_inputs(spec, dtype=b.dtype, planes=planes)
+    check_backward(spec, a, b)
+    with torch.cuda.device(a.device):
+        return fn(a, b, out_dtype=out_dtype, space=spec.default_space)
+
+
 def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
     if sf_layout == "natural":
         expected_a, expected_b = (M, K // 32), (N, K // 32)
@@ -402,8 +469,8 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     ``a_dtype`` and ``b_dtype`` name the MX element formats; every backend supports only ``"e4m3"`` today.
     ``a`` is contiguous E4M3 ``[M, K]`` and ``b`` is contiguous E4M3 ``[N, K]``
     (K-major, as for a linear weight); K must be a multiple of 128.
-    M and N may be ragged on gfx950; sm100 still requires 128-aligned rows,
-    and gfx1250 requires 256-aligned M and N with K of at least 256.
+    M and N may be ragged on gfx950; sm100 takes a ragged M (TMA zero-fills the rows past M and clips their
+    stores) with a 128-aligned N, and gfx1250 requires 256-aligned M and N with K of at least 256.
     Each run of 32 values along K has one E8M0 scale. ``sf_layout="natural"``
     takes ``[M, K // 32]`` and ``[N, K // 32]`` scales; ``"cublas_blocked"``
     takes the swizzled byte layout returned by torchao's
@@ -439,9 +506,10 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     if min(M, N, K) <= 0 or K % 128:
         raise InvalidInput("tlx.ops.mm_mxfp requires positive M and N and K divisible by 128; "
                            f"got M={M}, N={N}, K={K}")
-    if (M % 128 or N % 128) and (a.device.type != "cuda" or _target(a.device).key != "gfx950"):
-        raise InvalidInput("tlx.ops.mm_mxfp requires M and N divisible by 128 outside gfx950; "
-                           f"got M={M}, N={N}")
+    key = _target(a.device).key if a.device.type == "cuda" else None
+    if (N % 128 and key != "gfx950") or (M % 128 and key not in ("gfx950", "sm100")):
+        raise InvalidInput("tlx.ops.mm_mxfp requires N divisible by 128 outside gfx950, and M divisible by 128 "
+                           f"outside gfx950 and sm100; got M={M}, N={N}")
     if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise InvalidInput("tlx.ops.mm_mxfp expects E4M3 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
@@ -541,8 +609,15 @@ def _check_mm_mxfp6_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={expected_a}, b_scale={expected_b}; got "
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
+    if sf_layout == "mn_major":
+        expected_a, expected_b = (K // 32, M), (K // 32, N)
+        if a_scale.shape != expected_a or b_scale.shape != expected_b:
+            raise InvalidInput("tlx.ops.mm_mxfp6 mn_major scales must have exact shapes "
+                               f"a_scale={expected_a}, b_scale={expected_b}; got "
+                               f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
+        return
     if sf_layout != "cublas_blocked":
-        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural' or 'cublas_blocked'; "
+        raise InvalidInput("tlx.ops.mm_mxfp6 sf_layout must be 'natural', 'mn_major' or 'cublas_blocked'; "
                            f"got {sf_layout!r}")
     # M, N and K are 128-aligned, so the 128x4 atoms need no padding.
     if a_scale.numel() != M * K // 32 or b_scale.numel() != N * K // 32:
@@ -562,8 +637,10 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     or "e3m2", defaulting to E2M3 A x E3M2 B. They specialize the kernel
     as constexpr arguments. Each run of 32 values along K
     has one E8M0 scale. ``sf_layout="natural"`` takes ``[M, K // 32]`` and
-    ``[N, K // 32]`` scales; ``"cublas_blocked"`` takes the swizzled byte
-    layout returned by torchao's ``MXTensor.to_mx(..., is_swizzled_scales=True)``.
+    ``[N, K // 32]`` scales; ``"mn_major"`` (gfx950 only) takes their
+    transposes, ``[K // 32, M]`` and ``[K // 32, N]``; ``"cublas_blocked"``
+    (sm100 only) takes the swizzled byte layout returned by torchao's
+    ``MXTensor.to_mx(..., is_swizzled_scales=True)``.
     Quantize with torchao (``elem_dtype="fp6_e2m3"`` / ``"fp6_e3m2"``), shift
     its unpacked codes down (``qdata >> 2``), and dense-pack. A supplied
     ``out`` is returned by identity. Forward-only.

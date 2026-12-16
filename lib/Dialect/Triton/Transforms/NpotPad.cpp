@@ -54,12 +54,9 @@ static ArrayRef<int64_t> tileDims(gpu::MemDescType type,
                                                       : 0);
 }
 
-// Whether `tile` is exact in `encoding`: rank-2 tiles take the
-// encoding's dense rule, the rest (the rank-1 stage buffers) are
-// exact iff their allocation is the tile's pow2 cover. A padded
-// encoding is never exact here: allocation pads it, while
-// toLinearLayout reads only its dense component (the split of
-// that admission is T302004434).
+// Rank-1 buffers are exact when the cover's leading offsets hold them or
+// they are allocated at the cover. Padded tiles never are: allocation pads
+// them, while toLinearLayout reads only the dense component.
 static bool tileIsExact(Attribute encoding, ArrayRef<int64_t> tile,
                         ArrayRef<int64_t> allocShape) {
   if (isa<gpu::PaddedSharedEncodingAttr>(encoding))
@@ -567,7 +564,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
           llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(type.getRank())));
       access.vector = std::max(128u / type.getElementTypeBitWidth(), 1u);
       access.asyncStages = 0;
-      auto load = operand.getDefiningOp<LoadOp>();
+      Value src = operand;
+      auto trans = operand.getDefiningOp<TransOp>();
+      if (trans)
+        src = trans.getSrc();
+      auto load = src.getDefiningOp<LoadOp>();
       if (!load)
         continue;
       if (auto forOp = load->getParentOfType<scf::ForOp>()) {
@@ -581,11 +582,18 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       if (!axisInfo)
         axisInfo.emplace(mod);
       const AxisInfo &info = *axisInfo->getAxisInfo(load.getPtr());
-      access.order =
-          llvm::to_vector(getOrderFromContiguity(info.getContiguity()));
-      access.vector = getAxisInfoVector(info, load.getPtr().getType(),
-                                        type.getShape(), access.order[0],
-                                        int64_t(numWarps) * threadsPerWarp);
+      SmallVector<unsigned> order =
+          getOrderFromContiguity(info.getContiguity());
+      access.order = order;
+      if (trans) {
+        auto perm = trans.getOrder();
+        for (unsigned &dim : access.order)
+          dim = llvm::find(perm, dim) - perm.begin();
+      }
+      access.vector =
+          getAxisInfoVector(info, load.getPtr().getType(),
+                            cast<RankedTensorType>(load.getType()).getShape(),
+                            order[0], int64_t(numWarps) * threadsPerWarp);
     }
     return getNpotDotSlowReason(op, operands, numWarps, threadsPerWarp, nonKDim,
                                 target);
@@ -776,6 +784,43 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       reason.first->emitRemark(reason.second);
 }
 
+bool matchIntegerSplat(Value v, APInt &value) {
+  if (auto splat = v.getDefiningOp<SplatOp>())
+    v = splat.getSrc();
+  return matchPattern(v, m_ConstantInt(&value));
+}
+
+struct AffineIndex {
+  int64_t origin;
+  SmallVector<int64_t> strides;
+};
+
+class AffineIndexer {
+public:
+  const std::optional<AffineIndex> &get(Value v) {
+    auto [it, inserted] = memo.try_emplace(v);
+    if (inserted)
+      it->second = compute(v);
+    return it->second;
+  }
+
+private:
+  static std::optional<AffineIndex> compute(Value v) {
+    auto type = dyn_cast<RankedTensorType>(v.getType());
+    if (!type || !type.getElementType().isInteger())
+      return std::nullopt;
+    if (auto range = v.getDefiningOp<MakeRangeOp>())
+      return AffineIndex{range.getStartAttr().getInt(), {1}};
+    APInt value;
+    if (!matchIntegerSplat(v, value) || !value.isSignedIntN(64))
+      return std::nullopt;
+    return AffineIndex{value.getSExtValue(),
+                       SmallVector<int64_t>(type.getRank(), 0)};
+  }
+
+  DenseMap<Value, std::optional<AffineIndex>> memo;
+};
+
 class Padder {
 public:
   LogicalResult accept(Operation *op);
@@ -792,6 +837,7 @@ private:
 
   SmallVector<std::function<void()>> fixups;
   DenseMap<std::pair<Region *, Type>, Value> liveCache;
+  AffineIndexer indexer;
 };
 
 // One i1 mask per (function, original shape): make_range(0, P) < N along
@@ -826,8 +872,67 @@ Value Padder::live(Operation *user, RankedTensorType orig) {
   return mask;
 }
 
+// Whether the mask is false on every pad lane: a constant bound on a
+// non-negative, non-wrapping index.
+bool excludesPadLanes(Value mask, RankedTensorType orig,
+                      AffineIndexer &indexer) {
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || !isNpot(orig.getShape()))
+    return false;
+  using P = arith::CmpIPredicate;
+  Value index = cmp.getLhs(), bound = cmp.getRhs();
+  P pred = cmp.getPredicate();
+  if (pred == P::sgt || pred == P::sge || pred == P::ugt || pred == P::uge) {
+    std::swap(index, bound);
+    pred = pred == P::sgt   ? P::slt
+           : pred == P::sge ? P::sle
+           : pred == P::ugt ? P::ult
+                            : P::ule;
+  }
+  if (pred != P::slt && pred != P::sle && pred != P::ult && pred != P::ule)
+    return false;
+
+  APInt limit;
+  // A sign-bit-set unsigned bound is above any nonnegative signed index.
+  if (!matchIntegerSplat(bound, limit) || !limit.isSignedIntN(64) ||
+      ((pred == P::ult || pred == P::ule) && limit.isNegative()))
+    return false;
+  const auto &idx = indexer.get(index);
+  if (!idx || idx->origin < 0 || idx->strides.size() != orig.getShape().size())
+    return false;
+
+  ArrayRef<int64_t> shape = padded(orig).getShape();
+  // The largest padded index must fit without wrapping.
+  int64_t largest = idx->origin;
+  for (auto [stride, extent] : llvm::zip(idx->strides, shape)) {
+    int64_t term;
+    if (stride < 0 || llvm::MulOverflow(stride, extent - 1, term) ||
+        llvm::AddOverflow(largest, term, largest))
+      return false;
+  }
+  unsigned width = limit.getBitWidth();
+  if (width < 64 && !llvm::isIntN(width, largest))
+    return false;
+
+  int64_t boundValue = limit.getSExtValue();
+  bool inclusive = pred == P::sle || pred == P::ule;
+  for (auto [d, n] : llvm::enumerate(orig.getShape())) {
+    if (n == shape[d])
+      continue;
+    int64_t first;
+    if (idx->strides[d] == 0 || llvm::MulOverflow(idx->strides[d], n, first) ||
+        llvm::AddOverflow(idx->origin, first, first) ||
+        (inclusive ? first <= boundValue : first < boundValue))
+      return false;
+  }
+  return true;
+}
+
 // Pad lanes never touch memory.
+// A mask that already excludes pad lanes keeps its own alignment.
 template <typename OpT> void Padder::andLive(OpT op, RankedTensorType orig) {
+  if (Value old = op.getMask(); old && excludesPadLanes(old, orig, indexer))
+    return;
   Value mask = live(op, orig);
   if (Value old = op.getMask()) {
     OpBuilder b(op);

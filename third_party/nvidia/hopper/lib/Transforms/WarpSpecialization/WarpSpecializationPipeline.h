@@ -29,6 +29,9 @@ LogicalResult doTaskIdPropagate(triton::FuncOp funcOp);
 LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
                                      int tilePrefetchDepth);
 
+// Errors on a `tt.tile_prefetch_depth` outside [1, 64].
+LogicalResult verifyTilePrefetchDepths(triton::FuncOp funcOp);
+
 // Test-only knobs for doMemoryPlanner. The production pipeline uses the
 // defaults; only the -nvgpu-test-ws-memory-planner pass varies them:
 // decision-file I/O to snapshot/replay planner decisions, an alternate SMEM
@@ -52,6 +55,11 @@ LogicalResult doMemoryPlanner(triton::FuncOp funcOp, unsigned numBuffers,
                               unsigned smemBudget,
                               const MemoryPlannerOptions &options = {});
 
+// True when doBufferAllocation would create a buffer that more than one
+// partition writes for a consumer in another partition. Code partitioning
+// cannot express such a channel, so the caller must reject warp specialization
+// before rewriting anything (emits a warning on the offending op).
+bool hasMultipleCrossPartitionProducers(triton::FuncOp funcOp);
 LogicalResult doBufferAllocation(triton::FuncOp funcOp);
 // Whether an MMAv5 operand is a descriptor load TMA cannot write in the MMA's
 // layout, or a descriptor gather, so it would be staged through registers in

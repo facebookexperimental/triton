@@ -75,7 +75,6 @@ buck2 run @mode/opt -m ovr_config//triton:beta \
 ```bash
 buck2 run @mode/opt -m ovr_config//triton:beta \
   -c fbcode.nvcc_arch=b200a \
-  -m ovr_config//third-party/cuda/constraints:12.8 \
   <buck target> -- <program args>
 ```
 
