@@ -15,8 +15,6 @@ CANDIDATE_CODE_MARKER_GROUPS = (
 )
 _COMMON_CONFIG: dict[str, object] = {
     "force_disable_caches": True,
-    "max_autotune": True,
-    "max_autotune_gemm_backends": "TRITON",
     "enable_caching_generated_triton_templates": False,
 }
 BASELINE_CONFIG: dict[str, object] = {
