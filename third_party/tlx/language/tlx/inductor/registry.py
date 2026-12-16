@@ -45,6 +45,7 @@ from torch._inductor.kernel_inputs import KernelInputs, MMKernelInputs
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.scheduler import Scheduler
 from torch._inductor.select_algorithm import (
+    _StoreOutputCapture,
     AlgorithmSelectorCache,
     ExternKernelCaller,
     TritonTemplate,
@@ -3649,6 +3650,9 @@ def _tlx_ttk_init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
     _orig_ttk_init(self, *args, **kwargs)
     self.async_tma_store = async_tma_store
     self._tlx_split_k = split_k
+    if split_k > 1 or meta.get("MANUAL_OUTPUT", False):
+        # These paths load the addmm bias from its buffer, so its producer must not fuse.
+        self.prefix_inputs_fusion_indices = ()
     self._tlx_predrain_prefetches = {}
     self._tlx_current_subgraph_name = None
 
@@ -4218,15 +4222,33 @@ def _tlx_compute_epilogue(  # type: ignore[no-untyped-def]
 
         self.template_out_shape = val_shape
         acc_dtype = (triton_type_to_torch(self.meta["ACC_TYPE"]) if "ACC_TYPE" in self.meta else torch.float32)
+        # Prefix-input producers fused into the epilogue (e.g. a gathered addmm bias)
+        # are generated here, as in store_output; their buffers are never written.
+        producer_groups = self.store_output_input_producer_groups
+        capture = _StoreOutputCapture(V.get_ops_handler(), OrderedSet(producer_groups))
+        for input_index in self.prefix_inputs_fusion_indices:
+            input_name = self.input_nodes[input_index].get_name()
+            group = producer_groups.get(input_name)
+            if not group:
+                continue
+            upcast = not all(node.can_codegen_without_upcasts() for node in group)
+            with config.patch("triton.codegen_upcast_to_fp32", upcast), V.set_ops_handler(capture):
+                for node in group:
+                    node.codegen(self.split_and_set_ranges(node.get_ranges()))
+            if input_name not in capture.captured_values:
+                raise AssertionError(f"failed to capture store-output input producer for {input_name}")
         epilogue_args = [V.kernel.cse.namedvar(val, dtype=acc_dtype, shape=val_shape)]
         for input_node in itertools.chain(
                 self.input_nodes[:self.prefix_args],
                 self.input_nodes[len(self.input_nodes) - self.suffix_args:],
         ):
             input_node.freeze_layout()
+            name = input_node.get_name()
+            value = (capture.captured_values[name]
+                     if name in producer_groups else input_node.make_loader()(index_symbols))
             epilogue_arg = V.kernel.cse.generate(
                 self.compute,
-                input_node.make_loader()(index_symbols),
+                value,
                 dtype=acc_dtype,
                 shape=input_node.get_size(),
             )

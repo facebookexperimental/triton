@@ -608,10 +608,20 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
     _drain_fence(MN_MAJOR)
     tlx.async_load_wait_group(3)
-    b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
-    sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
-    acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
-    _drain_fence(MN_MAJOR)
+    if MN_MAJOR:
+        # Slot 1's B only feeds the next tile's dots. Reading it before this
+        # dot keeps a whole operand live across the dot, which spills
+        # accumulator blocks in Stream-K: its segment invariants already fill
+        # the register file. Natural scales keep the overlap, and their
+        # codegen does not change.
+        acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
+        _drain_fence(MN_MAJOR)
+        b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
+        sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
+    else:
+        b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
+        sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
+        acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
     tlx.async_load_wait_group(2)
     a_top = tlx.local_load(a_top_s[1], relaxed=True)
     sa_t = _held_or_load(pa_t1, sa_cur, 0, 1, _SCALE_A)
@@ -626,6 +636,7 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
     b_right = tlx.local_load(tlx.local_trans(b_right_s[1]), relaxed=True)
     sb_r = _held_or_load(pb_r1, sb_cur, 1, 1, _SCALE_B)
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
+    _drain_fence(MN_MAJOR)
     acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
 
     return acc_tl, acc_bl, acc_tr, acc_br
