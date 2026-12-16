@@ -710,6 +710,15 @@ def _pick_config(shapes, device, *, allow_quadrant=True):
     max_m = max(M for M, _, _ in shapes)
     max_n = max(N for _, N, _ in shapes)
     min_k = min(K for _, _, K in shapes)
+    max_k = max(K for _, _, K in shapes)
+
+    # Latency regime: every tile fits in one wave even at 32x32 and K is
+    # short, so the call is a handful of dependent memory round trips
+    # (~1 us each to HBM, MB-cache_model) rather than MFMA work. The smallest
+    # MFMA-friendly tile with a 2-stage BK=64 pipeline finishes at the launch
+    # floor; 64x64/BK=128/8 warps spends most of its time in prologue/tail.
+    if max_k <= 256 and _n_tiles(shapes, 32, 32) <= nsm:
+        return {**generic, "BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64, "num_warps": 4, "NUM_STAGES": 2}
 
     # Streaming regime (decode-style MoE): one operand fits a single 16/32-row
     # tile, so the other operand is read from HBM exactly once and the call is
