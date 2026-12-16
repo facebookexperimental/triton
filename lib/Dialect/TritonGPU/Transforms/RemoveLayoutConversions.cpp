@@ -912,6 +912,8 @@ static bool isRelayoutFreeDescriptorLoad(Value v, Attribute encoding) {
 // it above the ext / broadcast / expand_dims that produced `v`: a broadcast row
 // or column is charged its own size, and a widened value its narrow source.
 // Splats of a scalar or a constant are rematerialized where they are needed.
+// Like isRelayoutFreeDescriptorLoad, this assumes the hoist happens; when it
+// declines, the convert stays below the op and moves all of `v`.
 static int64_t relayoutBytes(Value v) {
   while (Operation *def = v.getDefiningOp()) {
     if (isa<SplatOp>(def))
@@ -937,8 +939,8 @@ static int64_t relayoutBytes(Value v) {
 // Neighbour types still carry the anchor layout mid-propagation, and the live
 // map collapses to a singleton as each value is resolved, so reading either
 // would make the result depend on iteration order. `resolved` holds the
-// encodings already chosen for values resolved earlier in the (deterministic)
-// propagation order of the layout map.
+// encodings already chosen for values resolved earlier; resolveConflicts fills
+// it, in program order, only in TMEM kernels.
 //
 // A user is judged to accept `encoding` when one of its results can supply it.
 // That is exact for elementwise chains and approximate elsewhere -- notably a
@@ -1743,38 +1745,67 @@ LogicalResult LayoutPropagation::resolveWarpPredicateIslands() {
   return failure(walkResult.wasInterrupted());
 }
 
-// Whether `funcOp` has a TMEM accumulator, or will get one: a tt.dot on a
-// target where AccelerateMatmul lowers dots to tcgen05 MMAs (compute capability
-// 100 up to, not including, 120).
-static bool isTmemAccumulatorKernel(Operation *funcOp) {
-  bool hasTmemLoad = false;
-  funcOp->walk([&](nvidia_gpu::TMEMLoadOp) {
-    hasTmemLoad = true;
-    return WalkResult::interrupt();
-  });
-  if (hasTmemLoad)
-    return true;
+// The values the epilogue cost model ranks: everything computed from a TMEM
+// accumulator (a tmem_load, or a dot that AccelerateMatmul lowers to a tcgen05
+// MMA, not e.g. an MMAv2 fallback), and everything those values are computed
+// with. Scoped to these chains, not the function, so an unrelated chain in the
+// same kernel (e.g. a looped reduction) keeps the original cost model.
+static DenseSet<Value> getTmemAccumulatorChains(Operation *funcOp) {
+  int computeCapability = 0;
   auto module = funcOp->getParentOfType<ModuleOp>();
   auto target =
       module ? module->getAttrOfType<StringAttr>(AttrTargetName) : StringAttr();
-  if (!target)
-    return false;
-  StringRef targetName = target.getValue();
-  int computeCapability = 0;
-  if (!targetName.consume_front("cuda:") ||
-      targetName.getAsInteger(10, computeCapability))
-    return false;
-  if (computeCapability < 100 || computeCapability >= 120)
-    return false;
-  bool hasDot = false;
+  if (target) {
+    StringRef targetName = target.getValue();
+    if (!targetName.consume_front("cuda:") ||
+        targetName.getAsInteger(10, computeCapability))
+      computeCapability = 0;
+  }
+  SmallVector<Value> worklist;
   funcOp->walk([&](Operation *op) {
-    if (isa<DotOp, DotScaledOp>(op)) {
-      hasDot = true;
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
+    if (isa<nvidia_gpu::TMEMLoadOp>(op) ||
+        (isa<DotOp, DotScaledOp>(op) &&
+         lowersToTcgen05MMA(op, computeCapability)))
+      worklist.push_back(op->getResult(0));
   });
-  return hasDot;
+  DenseSet<Value> chains;
+  SmallVector<Value> operands;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!chains.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      unsigned i = use.getOperandNumber();
+      if (auto forOp = dyn_cast<scf::ForOp>(user)) {
+        if (Value arg = forOp.getTiedLoopRegionIterArg(&use)) {
+          worklist.push_back(arg);
+          worklist.push_back(forOp.getTiedLoopResult(&use));
+        }
+        continue;
+      }
+      if (isa<scf::YieldOp>(user)) {
+        Operation *parent = user->getParentOp();
+        if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+          worklist.push_back(forOp.getRegionIterArg(i));
+          worklist.push_back(forOp.getResult(i));
+        } else {
+          llvm::append_range(worklist, parent->getResults());
+        }
+        continue;
+      }
+      llvm::append_range(operands, user->getOperands());
+      llvm::append_range(worklist, user->getResults());
+    }
+  }
+  while (!operands.empty()) {
+    Value v = operands.pop_back_val();
+    if (!chains.insert(v).second)
+      continue;
+    if (Operation *def = v.getDefiningOp())
+      llvm::append_range(operands, def->getOperands());
+  }
+  return chains;
 }
 
 void LayoutPropagation::resolveConflicts() {
@@ -1790,21 +1821,23 @@ void LayoutPropagation::resolveConflicts() {
   llvm::DenseMap<Value, llvm::SmallSetVector<Attribute, 8>> candidates;
   for (auto &it : layouts)
     candidates[it.first] = it.second.encodings;
-  // Kernels with a TMEM accumulator use the epilogue cost model
+  // Values in a TMEM accumulator chain use the epilogue cost model
   // (estimateRelayout): in it, a value whose operands were already resolved is
   // ranked against the encodings they were given, not against their candidate
   // sets. Otherwise one value of an epilogue chain can pick the layout of a
   // broadcast row while its operand picks the accumulator's, which converts the
-  // whole accumulator tile in the middle of the chain. Other kernels keep the
+  // whole accumulator tile in the middle of the chain. Other values keep the
   // original cost model (estimateRelayoutLegacy).
   //
   // The first run of this pass comes before AccelerateMatmul, so a kernel whose
   // dot will become a tcgen05 MMA has no tmem_load yet. The layouts chosen
   // there persist, so such a kernel uses the epilogue cost model too.
-  tmemKernel = isTmemAccumulatorKernel(funcOp.getOperation());
+  DenseSet<Value> tmemChains = getTmemAccumulatorChains(funcOp.getOperation());
+  tmemKernel = !tmemChains.empty();
   // In those kernels, resolve conflicts in program order (a loop-carried value
-  // at its loop), so a value is decided after the operands that feed it. Other
-  // kernels keep the propagation order of the layout map.
+  // at its loop), so a value is decided after the operands that feed it. The
+  // original cost model reads only the snapshot, so the order does not change
+  // its choices. Other kernels keep the propagation order of the layout map.
   SmallVector<std::pair<Value, LayoutInfo> *> ordered;
   for (auto &it : layouts)
     ordered.push_back(&it);
@@ -1812,10 +1845,17 @@ void LayoutPropagation::resolveConflicts() {
     llvm::DenseMap<Operation *, unsigned> opOrder;
     funcOp->walk<WalkOrder::PreOrder>(
         [&](Operation *op) { opOrder.try_emplace(op, opOrder.size()); });
-    auto orderKey = [&](Value v) -> unsigned {
-      if (Operation *def = v.getDefiningOp())
-        return opOrder.lookup(def);
-      return opOrder.lookup(cast<BlockArgument>(v).getOwner()->getParentOp());
+    // Ties (results of one op, a loop's block args and its results) break by
+    // block args first, then region/arg or result number, not map order.
+    auto orderKey = [&](Value v) {
+      if (auto arg = dyn_cast<BlockArgument>(v)) {
+        Block *block = arg.getOwner();
+        return std::make_tuple(opOrder.lookup(block->getParentOp()), 0u,
+                               block->getParent()->getRegionNumber(),
+                               arg.getArgNumber());
+      }
+      return std::make_tuple(opOrder.lookup(v.getDefiningOp()), 1u, 0u,
+                             cast<OpResult>(v).getResultNumber());
     };
     llvm::stable_sort(ordered, [&](auto *a, auto *b) {
       return orderKey(a->first) < orderKey(b->first);
@@ -1876,8 +1916,9 @@ void LayoutPropagation::resolveConflicts() {
         return std::make_tuple(int64_t{0}, int64_t{0}, -score.first,
                                -score.second);
       auto [peak, total] =
-          tmemKernel ? estimateRelayout(it.first, e, candidates, resolved)
-                     : estimateRelayoutLegacy(it.first, e, candidates);
+          tmemChains.contains(it.first)
+              ? estimateRelayout(it.first, e, candidates, resolved)
+              : estimateRelayoutLegacy(it.first, e, candidates);
       return std::make_tuple(peak, total, -score.first, -score.second);
     };
     const std::pair<int64_t, int64_t> unvectorized{0, 0};

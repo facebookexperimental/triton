@@ -42,6 +42,10 @@ inline bool hasEfficientLayout(Operation *op) {
   auto iface = dyn_cast_if_present<EfficientLayoutOpInterface>(op);
   return iface && iface.getEfficientLayout();
 }
+
+// Whether AccelerateMatmul lowers `op` (a tt.dot or tt.dot_scaled) to a tcgen05
+// MMA, i.e. gives it a TMEM accumulator, on a cuda:100-119 target.
+bool lowersToTcgen05MMA(Operation *op, int computeCapability);
 } // namespace gpu
 } // namespace triton
 

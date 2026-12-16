@@ -1334,6 +1334,22 @@ public:
 };
 } // namespace
 
+// The checks BlockedToMMAv5 / ScaledBlockedToMMAv5 make, without the remarks
+// getMMAVersionSafe emits.
+bool lowersToTcgen05MMA(Operation *op, int computeCapability) {
+  if (computeCapability < 100 || computeCapability >= 120)
+    return false;
+  if (auto dotOp = dyn_cast<DotOp>(op)) {
+    SmallVector<int> versions =
+        getMMAVersionsSupported(computeCapability, dotOp);
+    return versions.front() == 5 && supportMMA(dotOp, 5) &&
+           succeeded(checkMMAv5InputPrecision(dotOp));
+  }
+  if (auto scaledOp = dyn_cast<DotScaledOp>(op))
+    return isTcgen05ScaledDot(scaledOp, computeCapability, lookupNumWarps(op));
+  return false;
+}
+
 static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
                             Type promotedType) {
   Type tensorPromotedType = cast<RankedTensorType>(operand.getType())
