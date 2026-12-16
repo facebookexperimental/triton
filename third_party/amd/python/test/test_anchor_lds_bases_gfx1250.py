@@ -40,8 +40,9 @@ def compile_kernel(anchor):
         return triton_compile(src, target=TARGET, options={"num_warps": 4})
 
 
-LARGE_GEP = re.compile(r"(%[\w.]+) = getelementptr inbounds(?: nuw)? i8, ptr addrspace\(3\) "
-                       r"getelementptr (?:inbounds )?(?:nuw )?\(i8, ptr addrspace\(3\) @global_smem, i32 (\d+)\), i32 %")
+LARGE_GEP = re.compile(
+    r"(%[\w.]+) = getelementptr inbounds(?: nuw)? i8, ptr addrspace\(3\) "
+    r"getelementptr (?:inbounds )?(?:nuw )?\(i8, ptr addrspace\(3\) @global_smem, i32 (\d+)\), i32 %")
 
 
 def large_offset_geps(llir):
