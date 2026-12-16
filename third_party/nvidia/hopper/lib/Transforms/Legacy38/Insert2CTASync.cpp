@@ -525,7 +525,8 @@ static Value createEntryBarrierAlloc(Operation *anyOp, unsigned numBarriers) {
   return barrierAlloc;
 }
 
-struct Insert2CTASync : public impl::NVGPUInsert2CTASyncLegacy38Base<Insert2CTASync> {
+struct Insert2CTASync
+    : public impl::NVGPUInsert2CTASyncLegacy38Base<Insert2CTASync> {
 
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
