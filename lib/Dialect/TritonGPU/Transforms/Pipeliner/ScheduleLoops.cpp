@@ -1009,6 +1009,138 @@ findPartitionLoadSkewViolation(scf::ForOp forOp, const CoarseSchedule &schedule,
   return std::nullopt;
 }
 
+// A buffer whose producer and consumer are both in this partition loop is
+// ordered by program order only: no barrier separates a read of iteration i
+// from the write of iteration i + R that refills its slot, where R is the reuse
+// distance of the buffer's ring. Pipelining moves the write of iteration i + d
+// into the same loop iteration as the read of iteration i, where d is the stage
+// skew `sR - sW`. With `d > R` the refill runs before the read of the data it
+// overwrites; with `d == R` it does unless the read comes first in the loop
+// body (cluster order, then block order).
+//
+// This is a targeted guard, not a general buffer-skew proof. It covers the
+// buffers the memory planner keeps at fewer copies than the schedule assumes:
+// a folded-K accumulator that fills tensor memory (the next tile's init,
+// `tmem_store`, would overwrite this tile before its `tmem_load`), and a TMA
+// landing buffer under 128 bytes kept at one copy (refilled before this
+// partition reads it). Writers are tmem_store, local_store, local_alloc with a
+// source, and async copies into shared memory; readers are tmem_load and
+// local_load, which complete in program order, so issue order is enough for
+// the `d == R` case. A loop whose writer or reader of such a buffer has no
+// stage is not pipelined.
+//
+// TODO(T301349838): the memory planner and the scheduler should agree on copy
+// counts; this falls back to an unpipelined loop when they do not.
+struct BufferSkewViolation {
+  Operation *writer;
+  Operation *reader;
+  int skew;
+  int64_t reuse;
+};
+
+// The ring a buffer access cycles through and its number of slots, as in
+// getWaitedRing: the source of the first memdesc_index, walking from the
+// access, whose slot is loop-varying. An access reached through constant or
+// loop-invariant indices only (or no index) is a ring of one slot.
+static std::pair<Value, int64_t> getBufferRing(Value buffer, scf::ForOp forOp) {
+  Value value = buffer;
+  while (Operation *def = value.getDefiningOp()) {
+    if (auto index = dyn_cast<ttg::MemDescIndexOp>(def)) {
+      Value slot = index.getIndex();
+      if (!matchPattern(slot, m_Constant()) &&
+          forOp.getRegion().isAncestor(slot.getParentRegion()))
+        return {index.getSrc(), cast<ttg::MemDescType>(index.getSrc().getType())
+                                    .getShape()
+                                    .front()};
+      value = index.getSrc();
+    } else if (isa<ttg::MemDescSubsliceOp, ttg::MemDescReinterpretOp,
+                   ttg::MemDescTransOp, ttg::MemDescReshapeOp>(def)) {
+      value = def->getOperand(0);
+    } else {
+      break;
+    }
+  }
+  return {value, 1};
+}
+
+// The buffer an op of this guard writes or reads, or null.
+static Value getWrittenBuffer(Operation *op) {
+  if (auto store = dyn_cast<ttng::TMEMStoreOp>(op))
+    return store.getDst();
+  if (auto store = dyn_cast<LocalStoreOp>(op))
+    return store.getDst();
+  if (auto copy = dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(op))
+    return copy.getResult();
+  if (auto copy = dyn_cast<AsyncCopyGlobalToLocalOp>(op))
+    return copy.getResult();
+  return {};
+}
+static Value getReadBuffer(Operation *op) {
+  if (auto load = dyn_cast<ttng::TMEMLoadOp>(op))
+    return load.getSrc();
+  if (auto load = dyn_cast<LocalLoadOp>(op))
+    return load.getSrc();
+  return {};
+}
+
+static std::optional<BufferSkewViolation> findSameTaskBufferSkewViolation(
+    scf::ForOp forOp, const CoarseSchedule &schedule, bool &unscheduled) {
+  struct Access {
+    Operation *op;
+    Operation *top;
+    Value slot;
+  };
+  struct Ring {
+    int64_t slots = 1;
+    SmallVector<Access> writers, readers;
+  };
+  llvm::MapVector<Value, Ring> rings;
+  unscheduled = false;
+  forOp.getBody()->walk([&](Operation *op) {
+    Value written = getWrittenBuffer(op), read = getReadBuffer(op);
+    if (!written && !read)
+      return;
+    Operation *top = forOp.getBody()->findAncestorOpInBlock(*op);
+    if (!top || !schedule.contains(top)) {
+      unscheduled = true;
+      return;
+    }
+    for (auto [buffer, isWrite] :
+         {std::pair(written, true), std::pair(read, false)}) {
+      if (!buffer)
+        continue;
+      auto [root, slots] = getBufferRing(buffer, forOp);
+      Ring &ring = rings[root];
+      ring.slots = slots;
+      (isWrite ? ring.writers : ring.readers).push_back({op, top, buffer});
+    }
+  });
+  if (unscheduled)
+    return std::nullopt;
+  for (auto &[root, ring] : rings) {
+    // Slots taken from the ring per iteration: the distinct slots written.
+    DenseSet<Value> slotsPerIteration;
+    for (const Access &w : ring.writers)
+      slotsPerIteration.insert(w.slot);
+    int64_t reuse = ring.slots / std::max<int64_t>(1, slotsPerIteration.size());
+    for (const Access &w : ring.writers) {
+      for (const Access &r : ring.readers) {
+        int skew = schedule.find(r.top)->second.first -
+                   schedule.find(w.top)->second.first;
+        if (skew <= 0)
+          continue;
+        bool readerFirst =
+            r.top != w.top && (schedule.isOpInEarlierCluster(r.top, w.top) ||
+                               (schedule.isOpInSameCluster(r.top, w.top) &&
+                                r.top->isBeforeInBlock(w.top)));
+        if (skew > reuse || (skew == reuse && !readerFirst))
+          return BufferSkewViolation{w.op, r.op, skew, reuse};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 // Whether any loop of another partition of the same warp_specialize op has
 // latency ops in more than one stage, i.e. will be pipelined itself.
 // Renumbering stages runs this loop's late ops sooner relative to its early
@@ -1124,6 +1256,37 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
         assert(false);
     }
     bool pipeline = latencyStages.size() > 1;
+    if (pipeline && useMetaWS) {
+      // A buffer written and read in this partition, refilled before it is
+      // read, is not pipelined. Dropping stages is not tried: it only helps
+      // where the partition has no pipelined sibling, which the motivating
+      // kernels do not satisfy.
+      bool unscheduled = false;
+      if (auto violation =
+              findSameTaskBufferSkewViolation(forOp, schedule, unscheduled)) {
+        LDBG("partition buffer stage skew "
+             << violation->skew << " of " << *violation->writer << " over "
+             << *violation->reader << " vs reuse distance " << violation->reuse
+             << "; not pipelining partition");
+        InFlightDiagnostic remark = forOp.emitRemark();
+        remark << "not pipelining warp-specialized partition loop: stage skew "
+               << violation->skew << " of " << violation->writer->getName()
+               << " over " << violation->reader->getName()
+               << " in this partition";
+        if (violation->skew > violation->reuse)
+          remark << " exceeds buffer reuse distance " << violation->reuse;
+        else
+          remark << " equals buffer reuse distance " << violation->reuse
+                 << " and precedes the read";
+        pipeline = false;
+      } else if (unscheduled) {
+        LDBG("partition buffer access without a stage; not pipelining "
+             "partition");
+        forOp.emitRemark() << "not pipelining warp-specialized partition "
+                              "loop: a buffer access has no stage";
+        pipeline = false;
+      }
+    }
     if (pipeline && useMetaWS) {
       if (auto violation = findPartitionLoadSkewViolation(
               forOp, schedule, latencyOps, /*strict=*/false)) {
