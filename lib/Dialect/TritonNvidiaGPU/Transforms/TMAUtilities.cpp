@@ -1,14 +1,24 @@
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include <triton/Dialect/TritonGPU/Transforms/DescriptorMemoryLayouts.h>
 #include <triton/Dialect/TritonNvidiaGPU/IR/Dialect.h>
 #include <triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h>
 #include <triton/Tools/LayoutUtils.h>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 
 namespace mlir::triton::nvidia_gpu {
+
+bool isTensormapReleaseRunMovable(Operation *op) {
+  if (isa<TensormapCreateOp, TensormapFenceproxyAcquireOp,
+          ReinterpretTensorDescOp, ttg::GlobalScratchAllocOp>(op))
+    return true;
+  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
+}
 
 ttg::SharedEncodingTrait getEncodingFromDescriptor(Operation *op,
                                                    RankedTensorType tensorType,
@@ -27,6 +37,12 @@ ttg::SharedEncodingTrait getEncodingFromDescriptor(Operation *op,
     return sharedEnc;
 
   return ttg::updateEncodingForShape(op, sharedEnc, tensorType);
+}
+
+int64_t getDescriptorLoadBytes(ttg::MemDescType memDescType) {
+  auto shapePerCTA = ttg::getShapePerCTA(memDescType);
+  return mlir::product(shapePerCTA) *
+         mlir::getIntOrFloatOrPtrBitWidth(memDescType.getElementType()) / 8;
 }
 
 Value sextI16ToI32Indices(Value indices, OpBuilder &builder, Location loc) {
