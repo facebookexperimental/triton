@@ -1240,6 +1240,7 @@ BENCH_MODULES = (
     "bench_mm",
     "bench_mm_all_reduce_norm_residual_norm",
     "bench_mm_mxfp",
+    "bench_mm_mxfp6",
     "bench_moe_router_topk_align",
     "bench_moe_mxfp4_sort_quant",
     "bench_moe_routing",
@@ -1315,6 +1316,18 @@ def test_mm_mxfp_default_uses_preshuffled_contract_where_supported(monkeypatch):
     assert sum(case.shape[-1] == "mfma_preshuffled" for case in model_cases) == 15
     assert sum(case.shape[-1] == "cublas_blocked" for case in model_cases) == 15
     assert len(bench.cases()) == 78
+
+
+def test_mm_mxfp6_benchmark_mirrors_mm_mxfp_cases(monkeypatch):
+    import importlib
+
+    mxfp8 = importlib.import_module("bench_mm_mxfp")
+    mxfp6 = importlib.import_module("bench_mm_mxfp6")
+    monkeypatch.setattr(mxfp8.driver, "arch", lambda: "gfx950")
+    # List equality, not sets: a reordering is drift too.
+    assert [case.shape for case in mxfp6.cases()] == [case.shape for case in mxfp8.cases()]
+    assert [case.shape for case in mxfp6.cases(synthetic=True)] == [case.shape for case in mxfp8.cases(synthetic=True)]
+    assert "sm100" not in mxfp6.SHAPE_SUITES.defaults
 
 
 def test_flash_attn_gfx950_has_runnable_focus_and_synthetic_shapes(monkeypatch):
