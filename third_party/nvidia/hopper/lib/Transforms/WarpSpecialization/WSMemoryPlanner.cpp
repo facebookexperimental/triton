@@ -3016,6 +3016,12 @@ static unsigned allocateSmemBuffers(
 
   LDBG("Phase 4 complete: totalSmem=" << computeTotalSmem(wsBuffers));
 
+  // ── Phase 4.5: Iterative copy increase for fused eligible groups ────
+  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
+                              smemBudget);
+
+  LDBG("Phase 4.5 complete: totalSmem=" << computeTotalSmem(wsBuffers));
+
   // ── Phase 5: Emit buffer.id and buffer.copy attributes ──────────────
   auto i32Type = IntegerType::get(funcOp.getContext(), 32);
   for (auto &buf : wsBuffers) {
