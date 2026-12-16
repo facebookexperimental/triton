@@ -67,7 +67,8 @@ def test_dispatcher_core_add_numerics():
     torch.testing.assert_close(out, x + y)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA consan instrumentation")
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() < (9, 0),
+                    reason="Requires CUDA consan instrumentation (elect.sync needs sm90+)")
 def test_dispatcher_core_uses_default_profile_allocator(fresh_knobs):
     from triton.runtime import _allocation
 
