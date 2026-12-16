@@ -3,7 +3,7 @@
 
 // A CLC fetch replicated across all partitions of a persistent while, with the
 // valid flag and the x coordinate loop-carried: the owner packs both into ONE
-// i64 broadcast slot (valid in bit 63, x in the low 31 bits) and every
+// i64 broadcast slot (valid in bit 63, x masked to the low 31 bits) and every
 // partition decodes them, instead of one SMEM handshake per value.
 // CHECK-LABEL: @clc_pack_valid_and_x
 // CHECK-NOT: !ttg.memdesc<1xi32
@@ -14,7 +14,9 @@
 // CHECK: %[[C63:.*]] = arith.constant {async_task_id = array<i32: 0>} 63 : i64
 // CHECK: %[[VS:.*]] = arith.shli %[[VE]], %[[C63]]
 // CHECK: %[[XE:.*]] = arith.extui %[[X]] {async_task_id = array<i32: 0>} : i32 to i64
-// CHECK: %[[P:.*]] = arith.ori %[[VS]], %[[XE]] {async_task_id = array<i32: 0>}
+// CHECK: %[[XMASK:.*]] = arith.constant {async_task_id = array<i32: 0>} 2147483647 : i64
+// CHECK: %[[XM:.*]] = arith.andi %[[XE]], %[[XMASK]] {async_task_id = array<i32: 0>}
+// CHECK: %[[P:.*]] = arith.ori %[[VS]], %[[XM]] {async_task_id = array<i32: 0>}
 // CHECK: %[[PS:.*]] = tt.splat %[[P]]
 // CHECK: ttg.local_store %[[PS]], %[[SLOT]] {async_task_id = array<i32: 0>}
 // CHECK: %[[L:.*]] = ttg.local_load %[[SLOT]] {async_task_id = array<i32: 0, 1, 2>}
