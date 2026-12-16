@@ -52,6 +52,22 @@ namespace ttng = ::mlir::triton::nvidia_gpu;
 namespace mlir {
 
 namespace { // anonymous namespace
+
+// release/3.8.x has no ttg::resolveWarpSpecializeCapture.
+Value resolveWarpSpecializeCaptureLocal(Value value) {
+  llvm::SmallDenseSet<Value> visited;
+  while (visited.insert(value).second) {
+    auto arg = dyn_cast<BlockArgument>(value);
+    if (!arg)
+      break;
+    auto partitions = dyn_cast<ttg::WarpSpecializePartitionsOp>(
+        arg.getOwner()->getParentOp());
+    if (!partitions)
+      break;
+    value = partitions.getExplicitCaptures()[arg.getArgNumber()];
+  }
+  return value;
+}
 /// SFU-backed math ops. On NVPTX, exp2 lowers directly to ex2.approx;
 /// sin/cos/tanh lower to their .approx forms when approximations are allowed
 /// (else MUFU-seeded libdevice); sqrt/rsqrt lower through rsqrt.approx (plus
@@ -243,7 +259,7 @@ static Value castToI64(OpBuilder &builder, Location loc, Value value) {
 // would not match a constant on its own.
 static bool hasProvablyPositiveStep(scf::ForOp loop) {
   APInt step;
-  return matchPattern(ttg::resolveWarpSpecializeCapture(loop.getStep()),
+  return matchPattern(resolveWarpSpecializeCaptureLocal(loop.getStep()),
                       m_ConstantInt(&step)) &&
          step.isStrictlyPositive();
 }
@@ -282,7 +298,7 @@ static bool hasProvablePhaseLoops(Operation *op) {
       return false;
   for (scf::ForOp loop : nest) {
     for (Value bound : {loop.getLowerBound(), loop.getUpperBound()}) {
-      if (isDefinedInsideNest(ttg::resolveWarpSpecializeCapture(bound), nest))
+      if (isDefinedInsideNest(resolveWarpSpecializeCaptureLocal(bound), nest))
         return false;
     }
   }
@@ -301,8 +317,8 @@ static bool haveMatchingPhaseNests(Operation *pingOp, Operation *pongOp) {
   if (pingNest.size() != pongNest.size())
     return false;
   auto sameBound = [](Value lhs, Value rhs) {
-    return ttg::resolveWarpSpecializeCapture(lhs) ==
-           ttg::resolveWarpSpecializeCapture(rhs);
+    return resolveWarpSpecializeCaptureLocal(lhs) ==
+           resolveWarpSpecializeCaptureLocal(rhs);
   };
   for (auto [pingLoop, pongLoop] : llvm::zip(pingNest, pongNest)) {
     if (!sameBound(pingLoop.getLowerBound(), pongLoop.getLowerBound()) ||
