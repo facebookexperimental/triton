@@ -406,7 +406,7 @@ def _append_tlx_flex_amd_backward(
 
 # Default-off gfx950 forward changes whose numerics differ from the default
 # choices; enabling one needs code-owner approval.
-_NONBITWISE_FLAGS = ("FAST_SOFTMAX", "EXTRA_TILES")
+_NONBITWISE_FLAGS = ("FAST_SOFTMAX", "EXTRA_TILES", "PINGPONG")
 
 
 def _nonbitwise(change):
@@ -511,6 +511,8 @@ def _append_tlx_flex_amd(
             nonkdim = 0
         opts["MFMA_NONKDIM"] = nonkdim
         opts["LAZY_RESCALE_THRESHOLD"] = 8.0 if nonkdim and fast_softmax else 0.0
+        # Eight warps form two groups whose waves share each SIMD: ping-pong them.
+        opts["PINGPONG"] = bool(nonkdim) and knobs["num_warps"] == 8 and _nonbitwise("PINGPONG")
         gfx950_flex_attention_template.maybe_append_choice(
             choices=choices,
             input_nodes=input_nodes,

@@ -5076,6 +5076,33 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                                  [(c["BLOCK_M"], c["BLOCK_N"], c["num_warps"], c["waves_per_eu"]) for c in choices])
                 self.assertEqual([32, 32] + [32, 32][:2 * (sparse_q == 256 and flag == "1")] + [16] * (flag == "1"),
                                  [c["MFMA_NONKDIM"] for c in choices])
+                self.assertFalse(any(c["PINGPONG"] for c in choices))
+
+    def test_flex_forward_pingpong_flag(self):
+        """TLX_OPS_NONBITWISE_TORCHTLX_FLEX_PINGPONG ping-pongs the 8-warp tiles (EXTRA_TILES adds them)."""
+        from triton.language.extra.tlx.inductor import flex_attention_templates
+
+        stock = self._forward_config()
+        stock.block_m, stock.block_n = 32, 32
+        for pingpong in ("0", "1"):
+            with self.subTest(pingpong=pingpong):
+                choices = []
+                env = {"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_EXTRA_TILES": "1",
+                       "TLX_OPS_NONBITWISE_TORCHTLX_FLEX_PINGPONG": pingpong}
+                with (
+                        mock.patch.dict(os.environ, env),
+                        config.patch({"triton.tlx_mode": "force"}),
+                        mock.patch.object(flex_attention_templates, "current_target",
+                                          return_value=mock.Mock(key="gfx950", is_gfx1250=False)),
+                        mock.patch.object(flex_attention_templates, "_use_amd_flex_template", return_value=True),
+                        mock.patch.object(flex_attention_templates, "gfx950_flex_attention_template", self._Template()),
+                        mock.patch.object(flex_attention_templates, "_flex_fwd_base_configs", return_value=[]),
+                ):
+                    flex_attention_templates.append_tlx_flex(choices, [stock], self._forward_inputs(),
+                                                             [object(), object()], object(), {}, 256, 128)
+                self.assertEqual([pingpong == "1" and c["num_warps"] == 8 for c in choices],
+                                 [c["PINGPONG"] for c in choices])
+                self.assertEqual(2, sum(c["num_warps"] == 8 for c in choices))
 
     def test_flex_forward_short_sequence_choices(self):
         """One or two KV blocks keep the previous loop and choices."""
