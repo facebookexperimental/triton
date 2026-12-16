@@ -10,6 +10,12 @@
     M = {{size("A", 0)}}
     N = {{size("B", 1)}}
     K = {{size("A", 1)}}
+    if INDEX_DTYPE == tl.int64 and not USE_I64_OFFSETS:
+        # INDEX_DTYPE covers A and B, which TDM addresses by int32 coordinates;
+        # USE_I64_OFFSETS covers the pointer offsets this kernel computes.
+        M = M.to(tl.int32)
+        N = N.to(tl.int32)
+        K = K.to(tl.int32)
     if M * N == 0:
         return
     stride_am = {{stride("A", 0)}}
@@ -26,6 +32,9 @@
     pid_n = pid % width // group_size
     off_m = pid_m * BLOCK_M
     off_n = pid_n * BLOCK_N
+    # TDM descriptor coordinates are int32.
+    tdm_m = off_m.to(tl.int32)
+    tdm_n = off_n.to(tl.int32)
 
     a_desc = tl.make_tensor_descriptor(
         A, shape=[M, K], strides=[stride_am, tl.constexpr(1)], block_shape=[BLOCK_M, BLOCK_K]
@@ -53,27 +62,27 @@
         else:
             b_buf = tlx.local_alloc((BLOCK_N, BLOCK_K), tlx.dtype_of(B), NUM_BUFFERS)
 
-    K_ITERS = tl.cdiv(K, BLOCK_K)
+    K_ITERS = tl.cdiv(K, BLOCK_K).to(tl.int32)
 
     # NUM_BUFFERS-deep LDS ring. The heuristic guarantees K_ITERS >= NUM_BUFFERS,
     # so the prologue fills NUM_BUFFERS - 1 slots unpredicated. Each stage issues
     # two TDM loads, hence the 2x in every wait count.
     for s in tl.static_range(NUM_BUFFERS - 1):
-        tlx.async_amd_descriptor_load(a_desc, tlx.local_view(a_buf, s), [off_m, s * BLOCK_K])
+        tlx.async_amd_descriptor_load(a_desc, tlx.local_view(a_buf, s), [tdm_m, s * BLOCK_K])
         if B_ROW_MAJOR:
-            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, s), [s * BLOCK_K, off_n])
+            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, s), [s * BLOCK_K, tdm_n])
         else:
-            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, s), [off_n, s * BLOCK_K])
+            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, s), [tdm_n, s * BLOCK_K])
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=ACC_TYPE)
     for k in tl.range(0, K_ITERS - (NUM_BUFFERS - 1)):
         nk = k + NUM_BUFFERS - 1
         ns = nk % NUM_BUFFERS
-        tlx.async_amd_descriptor_load(a_desc, tlx.local_view(a_buf, ns), [off_m, nk * BLOCK_K])
+        tlx.async_amd_descriptor_load(a_desc, tlx.local_view(a_buf, ns), [tdm_m, nk * BLOCK_K])
         if B_ROW_MAJOR:
-            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, ns), [nk * BLOCK_K, off_n])
+            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, ns), [nk * BLOCK_K, tdm_n])
         else:
-            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, ns), [off_n, nk * BLOCK_K])
+            tlx.async_amd_descriptor_load(b_desc, tlx.local_view(b_buf, ns), [tdm_n, nk * BLOCK_K])
 
         tlx.async_amd_descriptor_wait(2 * (NUM_BUFFERS - 1))
 
