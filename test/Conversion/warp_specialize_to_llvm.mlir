@@ -1670,3 +1670,38 @@ llvm.func @remat_tmem_opaque_zero() attributes {allocation.offset = 0 : i32} {
 }
 
 }
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32, "ttg.tensor_memory_size" = 128 : i32} {
+
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// With tensor memory, direct-dispatch workers wait at their return until the
+// default warp group reaches its return, after the tensor memory teardown.
+// COMMON-LABEL: @direct_dispatch_tmem_teardown
+llvm.func @direct_dispatch_tmem_teardown() attributes {allocation.offset = 32 : i32} {
+  // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
+  // CHECK-NOT: llvm.switch
+  // CHECK: "partition0"
+  // CHECK-NEXT: llvm.br
+  // CHECK-NEXT: ^bb{{[0-9]+}}:
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: llvm.return
+  // CHECK: "teardown"
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: llvm.return
+  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "partition0"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  "teardown"() : () -> ()
+  llvm.return
+}
+
+}
