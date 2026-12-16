@@ -572,10 +572,10 @@ Value emitMemoryThreadPredicate(
     ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo) {
   if (op->getParentOfType<ThreadScopeOp>()) {
     auto block = StringAttr::get(op->getContext(), "block");
-    auto domain = ThreadDomainAttr::get(op->getContext(), 0, 0,
-                                        freeVarMasks.lookup(block) &
-                                            (lookupNumCTAs(op) - 1));
-    return emitThreadPredicate(domain, rewriter, op->getLoc(), targetInfo);
+    llvm::MapVector<StringAttr, int32_t> residualMasks;
+    residualMasks[block] = freeVarMasks.lookup(block) & (lookupNumCTAs(op) - 1);
+    return emitRedundantThreadPredicate(residualMasks, rewriter, op->getLoc(),
+                                        targetInfo);
   }
   return emitRedundantThreadPredicate(freeVarMasks, rewriter, op->getLoc(),
                                       targetInfo);
@@ -811,7 +811,10 @@ applyLinearLayout(Location loc, RewriterBase &rewriter,
   return outIndices;
 }
 
-std::optional<int> getWarpGroupStartWarpId(Block *block) {
+// The `ttg.warp_specialize` op whose partition contains `block`, and the
+// partition's index.
+static std::optional<std::pair<triton::gpu::WarpSpecializeOp, unsigned>>
+getEnclosingPartition(Block *block) {
   using namespace triton::gpu;
 
   // Look for an enclosing `ttg.warp_specialize` op.
@@ -822,13 +825,45 @@ std::optional<int> getWarpGroupStartWarpId(Block *block) {
     return {};
 
   auto partitions = cast<WarpSpecializePartitionsOp>(block->getParentOp());
-  unsigned idx = block->getParent()->getRegionNumber();
-  WarpSpecializeOp ws = partitions.getParentOp();
+  return std::make_pair(partitions.getParentOp(),
+                        block->getParent()->getRegionNumber());
+}
+
+std::optional<int> getWarpGroupStartWarpId(Block *block) {
+  auto partition = getEnclosingPartition(block);
+  if (!partition)
+    return {};
+  auto [ws, idx] = *partition;
   std::optional<ArrayRef<int32_t>> startIds = ws.getWarpGroupStartIds();
   if (!startIds)
     return {};
   int32_t warpStartId = (*startIds)[idx];
   return warpStartId;
+}
+
+int getWarpGroupNumReplicas(Block *block) {
+  auto partition = getEnclosingPartition(block);
+  if (!partition)
+    return 1;
+  auto [ws, idx] = *partition;
+  return ws.getPartitionReplicaCount(idx);
+}
+
+Value getReplicaId(OpBuilder &rewriter, Location loc) {
+  TritonLLVMOpBuilder b(loc, rewriter);
+  auto partition = getEnclosingPartition(rewriter.getInsertionBlock());
+  if (!partition)
+    return b.i32_val(0);
+  auto [ws, idx] = *partition;
+  std::optional<ArrayRef<int32_t>> startIds = ws.getWarpGroupStartIds();
+  if (ws.getPartitionReplicaCount(idx) == 1 || !startIds)
+    return b.i32_val(0);
+  int threadsPerWarp = triton::gpu::lookupThreadsPerWarp(rewriter);
+  Value tid =
+      ::mlir::gpu::ThreadIdOp::create(rewriter, loc, ::mlir::gpu::Dimension::x);
+  tid = arith::IndexCastOp::create(rewriter, loc, i32_ty, tid);
+  return b.udiv(b.sub(tid, b.i32_val((*startIds)[idx] * threadsPerWarp)),
+                b.i32_val(ws.getPartitionNumWarps()[idx] * threadsPerWarp));
 }
 
 std::optional<int> getWarpGroupStartThreadId(Block *block) {
@@ -862,8 +897,11 @@ Value getThreadId(OpBuilder &rewriter, Location loc) {
   auto func = lookupPt->getParentOfType<FunctionOpInterface>();
   bool hasWarpIdOffset =
       func && func->hasAttr(triton::gpu::AttrWarpIdOffsetName);
+  // The replicas of a partition run the same code: fold the thread ID into its
+  // replica's [0, numWarps * threadsPerWarp), like such a helper.
+  bool replicated = getWarpGroupNumReplicas(rewriter.getInsertionBlock()) > 1;
   if (auto mod = lookupPt->getParentOfType<ModuleOp>();
-      mod && !hasWarpIdOffset) {
+      mod && !hasWarpIdOffset && !replicated) {
     if (auto totalNumWarps =
             mod->getAttrOfType<IntegerAttr>("ttg.total-num-warps")) {
       upperBound = totalNumWarps.getInt() * threadsPerWarp;
@@ -1843,7 +1881,18 @@ SmallVector<Value> unpackLLVector(Location loc, Value llvmVec,
 
 Value packLLVector(Location loc, ValueRange vals, RewriterBase &rewriter) {
   assert(vals.size() > 0);
-  auto vecType = vec_ty(vals[0].getType(), vals.size());
+  Type elemTy = vals[0].getType();
+  unsigned bits = getIntOrFloatOrPtrBitWidth(elemTy);
+  if (bits < 32 && vals.size() * bits > 32) {
+    assert(llvm::isPowerOf2_64(vals.size()) && "expected a power-of-two pack");
+    // Join 32-bit groups so the backend can reuse packed producer results.
+    size_t half = vals.size() / 2;
+    Value lo = packLLVector(loc, vals.take_front(half), rewriter);
+    Value hi = packLLVector(loc, vals.take_back(half), rewriter);
+    auto mask = llvm::to_vector(llvm::seq<int32_t>(0, vals.size()));
+    return LLVM::ShuffleVectorOp::create(rewriter, loc, lo, hi, mask);
+  }
+  auto vecType = vec_ty(elemTy, vals.size());
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value vec = b.undef(vecType);
   for (int i = 0; i < vals.size(); i++) {
@@ -2140,7 +2189,8 @@ LLVM::CallOp createLLVMCallOp(OpBuilder &builder, Location loc,
 LLVM::CallIntrinsicOp
 createLLVMIntrinsicCallOp(OpBuilder &builder, Location loc, StringRef intrinsic,
                           TypeRange types, ValueRange args) {
-  auto op = LLVM::CallIntrinsicOp::create(builder, loc, types, args);
+  auto op = LLVM::CallIntrinsicOp::create(builder, loc, types, args,
+                                          LLVM::CallIntrinsicOp::Properties{});
   op.getProperties().setIntrin(builder.getStringAttr(intrinsic));
   op.getProperties().setOpBundleSizes(builder.getDenseI32ArrayAttr({}));
   op.getProperties().setOperandSegmentSizes({static_cast<int>(args.size()), 0});
@@ -2439,6 +2489,21 @@ Value getProfileScratchPtr(Location loc, RewriterBase &rewriter,
                            /*addOffsetIfNoAllocSizeAttr=*/true, currentCTA);
 }
 
+// The offset `offset` of the buffer of `op`, plus that of the executing
+// replica's copy if `op` is in a replicated partition. The replica only feeds
+// the address here, so it gets no warp-uniform hint: a shuffle per buffer
+// access costs more than it saves.
+static Value getBufferOffset(Location loc, RewriterBase &rewriter,
+                             Operation *op, int64_t offset) {
+  TritonLLVMOpBuilder b(loc, rewriter);
+  auto stride =
+      op->getAttrOfType<IntegerAttr>(triton::gpu::AttrReplicaStrideName);
+  if (!stride)
+    return b.i32_val(offset);
+  return b.add(b.i32_val(offset),
+               b.mul(getReplicaId(rewriter, loc), b.i32_val(stride.getInt())));
+}
+
 Value getSharedMemoryBase(Location loc, RewriterBase &rewriter,
                           const TargetInfoBase &target, Operation *op) {
   auto ptrTy = LLVM::LLVMPointerType::get(rewriter.getContext(),
@@ -2455,7 +2520,7 @@ Value getSharedMemoryBase(Location loc, RewriterBase &rewriter,
   size_t offset = cast<IntegerAttr>(offsetAttr).getValue().getZExtValue();
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value offVal = b.i32_val(offset);
+  Value offVal = getBufferOffset(loc, rewriter, op, offset);
   Value base =
       b.gep(ptrTy, i8_ty, LLVM::getStackPointer(rewriter, func), offVal);
   return base;
@@ -2494,7 +2559,7 @@ SmallVector<Value> getSharedMemoryBases(Location loc, RewriterBase &rewriter,
   Value stackPtr = LLVM::getStackPointer(rewriter, func);
 
   for (int64_t offset : offsets) {
-    Value offVal = b.i32_val(offset);
+    Value offVal = getBufferOffset(loc, rewriter, op, offset);
     Value base = b.gep(ptrTy, i8_ty, stackPtr, offVal);
     bases.push_back(base);
   }

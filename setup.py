@@ -671,7 +671,7 @@ def get_triton_version_suffix():
 
 
 # keep it separate for easy substitution
-TRITON_VERSION = "3.9.0" + get_triton_version_suffix()
+TRITON_VERSION = "3.10.0" + get_triton_version_suffix()
 
 # Dynamically define supported Python versions and classifiers
 MIN_PYTHON = (3, 11)
@@ -715,6 +715,9 @@ setup(
             "include/**/*.h.inc",
             "include/**/*.td",
         ],
+        # The Muse Spark decode layer's LLVM library and the TokenSpeed license its kernels carry.
+        "triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels":
+        ["sched_barrier.ll", "LICENSE-tokenspeed"],
     },
     ext_modules=[CMakeExtension("triton", "triton/_C/")],
     cmdclass={

@@ -186,3 +186,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %0 : tensor<32x32xf32, #mma>
   }
 }
+
+// -----
+
+// The accumulator register-class request moves to the decomposed dot.
+// CHECK-LABEL: mfma_dot_scaled_decompose_keeps_cd_regclass
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @mfma_dot_scaled_decompose_keeps_cd_regclass(
+      %arg0: tensor<32x64x!tt.ptr<bf16>, #blocked2>,
+      %arg1: tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked>,
+      %arg2: tensor<32x2x!tt.ptr<i8>, #blocked1>,
+      %arg3: tensor<32x32x!tt.ptr<f32>, #blocked>
+    ) {
+    // CHECK: tt.dot {{.*}} {amdg.cd_regclass = "a"{{.*}}} : {{.*}} -> tensor<32x32xf32, #mma>
+    %cst = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
+    %1 = tt.load %arg0 : tensor<32x64x!tt.ptr<bf16>, #blocked2>
+    %2 = tt.load %arg1 : tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked>
+    %3 = tt.load %arg2 : tensor<32x2x!tt.ptr<i8>, #blocked1>
+    %4 = tt.dot_scaled %1, %2 scale %3, %cst lhs = bf16 rhs = e4m3 {amdg.cd_regclass = "a", fastMath = false} : tensor<32x64xbf16, #blocked2> * tensor<64x32xf8E4M3FN, #blocked>, tensor<32x2xi8, #blocked1> -> tensor<32x32xf32, #blocked>
+    tt.store %arg3, %4 : tensor<32x32x!tt.ptr<f32>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// The MFMA-layout FP6 decomposition (K=256, so not native) builds its own
+// dot instead of going through the shared decomposition; the accumulator
+// register-class request moves to that dot too.
+// CHECK-LABEL: mfma_dot_scaled_fp6_decompose_keeps_cd_regclass
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 2], warpsPerCTA = [1, 4], order = [1, 0]}>
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [2, 2], instrShape = [16, 16, 128], isTransposed = true}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @mfma_dot_scaled_fp6_decompose_keeps_cd_regclass(
+      %arg0: tensor<32x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>,
+      %arg1: tensor<32x8xi8, #blocked>,
+      %arg2: tensor<256x32xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>,
+      %arg3: tensor<32x8xi8, #blocked>,
+      %arg4: tensor<32x32xf32, #mma>
+    ) -> tensor<32x32xf32, #mma> {
+    // CHECK: tt.dot {{.*}} {amdg.cd_regclass = "a"{{.*}}} : tensor<32x256xbf16, #ttg.dot_op<{opIdx = 0, parent = {{.*}}, kWidth = 8}>> * tensor<256x32xbf16, #ttg.dot_op<{opIdx = 1, parent = {{.*}}, kWidth = 8}>> -> tensor<32x32xf32, {{.*}}>
+    // CHECK-NOT: tt.dot_scaled
+    %0 = tt.dot_scaled %arg0 scale %arg1, %arg2 scale %arg3, %arg4 lhs = e2m3 rhs = e3m2 {amdg.cd_regclass = "a", fastMath = false} : tensor<32x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>, tensor<32x8xi8, #blocked> * tensor<256x32xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>, tensor<32x8xi8, #blocked> -> tensor<32x32xf32, #mma>
+    tt.return %0 : tensor<32x32xf32, #mma>
+  }
+}

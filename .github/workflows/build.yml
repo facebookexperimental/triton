@@ -81,10 +81,21 @@ jobs:
       WHEEL_CACHE_ENABLED: ${{ !inputs.skip_cache_save && !inputs.read_only_cache && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
       TRITON_BUILD_REPOSITORY: ${{ inputs.repository || github.repository }}
     steps:
+      - name: Require build tooling revision
+        shell: bash
+        env:
+          TOOLING_REPOSITORY: ${{ job.workflow_repository }}
+          TOOLING_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ -z "$TOOLING_REPOSITORY" || ! "$TOOLING_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::Build tooling requires job.workflow_repository and a full job.workflow_sha'
+            exit 1
+          fi
       - name: Checkout build tooling
         uses: actions/checkout@v6
         with:
-          ref: ${{ github.workflow_sha }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           # Keep sparse-checkout state out of the full source checkout below.
           path: .wheel-ci-tooling
           sparse-checkout-cone-mode: false

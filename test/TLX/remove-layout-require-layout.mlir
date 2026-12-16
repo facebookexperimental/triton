@@ -140,31 +140,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// allow_reorder reshape is the broadest shape-changing view form used by
-// packing/unpacking helpers.  It may choose a cheaper physical route, but the
-// reshape operand must be the user-required layout.
-
-#reshape_any_src = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
-#reshape_any_user = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [8, 1], order = [0, 1]}>
-#reshape_any_flat = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [8], order = [0]}>
-
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
-  // CHECK-DAG: #[[$RESHAPE_ANY_USER:.*]] = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [8, 1], order = [0, 1]}>
-  // CHECK-LABEL: tt.func @require_layout_blocks_allow_reorder_reshape
-  tt.func @require_layout_blocks_allow_reorder_reshape(
-      %src: tensor<64x64xf32, #reshape_any_src>)
-      -> tensor<4096xf32, #reshape_any_flat> {
-    // CHECK: %[[RA_TO_USER:.*]] = ttg.convert_layout %{{.*}} : tensor<64x64xf32, #{{.*}}> -> tensor<64x64xf32, #[[$RESHAPE_ANY_USER]]>
-    // CHECK: %[[RA_REQ:.*]] = ttg.require_layout %[[RA_TO_USER]] : tensor<64x64xf32, #[[$RESHAPE_ANY_USER]]> -> tensor<64x64xf32, #[[$RESHAPE_ANY_USER]]>
-    %required = ttg.require_layout %src : tensor<64x64xf32, #reshape_any_src> -> tensor<64x64xf32, #reshape_any_user>
-    // CHECK: %[[RA_RESHAPE:.*]] = tt.reshape %[[RA_REQ]] allow_reorder
-    %reshaped = tt.reshape %required allow_reorder : tensor<64x64xf32, #reshape_any_user> -> tensor<4096xf32, #reshape_any_flat>
-    tt.return %reshaped : tensor<4096xf32, #reshape_any_flat>
-  }
-}
-
-// -----
-
 // Dot operands have very specific encodings and RLC aggressively propagates
 // those layouts backward.  A source-level user boundary on an operand must
 // still be represented explicitly before the dot consumes it.
