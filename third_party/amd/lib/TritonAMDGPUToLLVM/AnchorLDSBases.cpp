@@ -69,6 +69,7 @@ static bool hasOnlyNarrowUsers(GetElementPtrInst *gep, const DataLayout &dl) {
 // `@global_smem + C + laneOffset` whose constant C does not fit the DS
 // immediate. Non-inbounds GEPs are skipped, since the rewritten GEPs are
 // inbounds.
+// TODO: Also anchor non-inbounds GEPs, emitting non-inbounds anchors for them.
 static void collectAccess(Instruction &inst, const DataLayout &dl,
                           AccessGroups &groups) {
   auto *gep = dyn_cast<GetElementPtrInst>(&inst);
