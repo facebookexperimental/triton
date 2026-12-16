@@ -59,8 +59,7 @@ static std::optional<int64_t> getOwnerMarkerId(Operation *op,
 
 static Operation *createOwnerMarker(OpBuilder &b, Location loc,
                                     StringRef attrName, int64_t ownerId) {
-  auto marker =
-      ROCDL::SchedBarrier::create(b, loc, 0);
+  auto marker = ROCDL::SchedBarrier::create(b, loc, 0);
   marker->setAttr(attrName, b.getI64IntegerAttr(ownerId));
   return marker;
 }
