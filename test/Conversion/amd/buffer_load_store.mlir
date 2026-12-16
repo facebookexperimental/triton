@@ -638,3 +638,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     tt.return %ld : f32
   }
 }
+
+// -----
+
+// A layout the kernel chose (marked by the TLX frontend, here a linear one)
+// is trusted to match the requirement: its two registers per thread are 64
+// elements apart in the tensor, but the offsets they carry are contiguous, so
+// they load as one i32.
+#linear = #ttg.linear<{register = [[64]], lane = [[1], [2], [4], [8], [16], [32]], warp = [], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: buffer_load_contiguity_hint_linear_layout
+  tt.func @buffer_load_contiguity_hint_linear_layout(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %offset: tensor<128xi32, #linear>) {
+    // CHECK: rocdl.raw.ptr.buffer.load {{.*}} : i32
+    // CHECK-NOT: rocdl.raw.ptr.buffer.load
+    %ret = amdg.buffer_load %arg0[%offset] {contiguity = 2 : i32, tlx.explicit_layout_contiguity} : !tt.ptr<f16> -> tensor<128xf16, #linear>
+    tt.return
+  }
+}

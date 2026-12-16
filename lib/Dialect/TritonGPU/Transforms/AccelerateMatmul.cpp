@@ -26,6 +26,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -311,6 +312,11 @@ tryCreateTmemCopyCompatibleScaleOperand(Value scale,
   auto blockMN = scale2DShape[0];
   auto numScales = scale2DShape[1];
   if (blockMN % 128 != 0 || numScales % 4 != 0)
+    return Value();
+  // The sink is a shared-linear layout, which needs power-of-two dimensions;
+  // an NPOT scale tile is stored to tensor memory from registers.
+  if (triton::tools::isNpotAllowed() &&
+      !llvm::all_of(scale2DShape, llvm::isPowerOf2_64))
     return Value();
 
   // Permute to expose the 32x4x4 interleaving used by scale blocks in TMEM.
@@ -1495,19 +1501,13 @@ unsigned getNpotDotBFastDim(DotOp dot) {
   Type elemTy = dot.getA().getType().getElementType();
   if (!elemTy.isF16() && !elemTy.isBF16())
     return 0;
-  Value src = dot.getB();
-  auto trans = src.getDefiningOp<TransOp>();
-  if (trans)
-    src = trans.getSrc();
   unsigned srcFast = 1;
-  if (auto load = src.getDefiningOp<LoadOp>()) {
+  if (LoadOp load = getNpotDotOperandLoad(dot.getB())) {
     ModuleAxisInfoAnalysis axisInfo(dot->getParentOfType<ModuleOp>());
     if (AxisInfo *info = axisInfo.getAxisInfo(load.getPtr()))
       srcFast = getOrderFromContiguity(info->getContiguity())[0];
   }
-  if (!trans)
-    return srcFast;
-  return llvm::find(trans.getOrder(), srcFast) - trans.getOrder().begin();
+  return getNpotDotOperandDim(dot.getB(), srcFast);
 }
 
 // Why BlockedToMMA can't issue `dot` exactly on wgmma, or std::nullopt. Its

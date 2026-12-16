@@ -78,6 +78,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// valid, x, y and z carried: three coordinates don't fit the packed slot, so
+// each value keeps its own slot, and each slot gets the depth's copies.
+// CHECK-LABEL: @clc_unpacked_valid_x_y_z
+// CHECK-NOT: !ttg.memdesc<1xi64
+// CHECK-COUNT-4: ttg.local_alloc : () -> !ttg.memdesc<1xi32
+// CHECK-NOT: !ttg.memdesc<1xi64
+// CHECK: ttng.clc_read
+// DEPTH2-LABEL: @clc_unpacked_valid_x_y_z
+// DEPTH2-COUNT-4: ttg.local_alloc {{.*}}ttg.atomic_broadcast_copies = 2 : i32{{.*}}!ttg.memdesc<1xi32
+// DEPTH2-NOT: ttg.local_alloc
+// DEPTH2: ttng.clc_read
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @clc_unpacked_valid_x_y_z() {
+    %true = arith.constant true
+    %pid = tt.get_program_id x {async_task_id = array<i32: 0, 1, 2>} : i32
+    %r:4 = scf.while (%v = %true, %t = %pid, %u = %pid, %w = %pid) : (i1, i32, i32, i32) -> (i1, i32, i32, i32) {
+      scf.condition(%v) {async_task_id = array<i32: 0, 1, 2>} %v, %t, %u, %w : i1, i32, i32, i32
+    } do {
+    ^bb0(%v: i1, %t: i32, %u: i32, %w: i32):
+      %tok = ttng.clc_try_cancel_async {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok {async_task_id = array<i32: 0, 1, 2>} : !ttg.async.token -> i1, i32, i32, i32
+      scf.yield {async_task_id = array<i32: 0, 1, 2>} %valid, %x, %y, %z : i1, i32, i32, i32
+    } attributes {async_task_id = array<i32: 0, 1, 2>}
+    tt.return
+  }
+}
+
+// -----
+
 // Only the valid flag carried: nothing to pack, it keeps its own (widened)
 // slot; with depth 2 the slot still gets 2 copies.
 // CHECK-LABEL: @clc_single_carried
