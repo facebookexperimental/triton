@@ -1,6 +1,6 @@
 // RUN: triton-opt %s -split-input-file --tritongpu-pipeline="num-stages=2" --canonicalize | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// XFAIL: *
+// XFAIL reason: pipeliner: needs main's partition loop peeling
 //
 // Reduced from the physical computation partition of the HSTU self-attention
 // backward benchmark after AutoWS code partitioning.  The source kernel uses a
