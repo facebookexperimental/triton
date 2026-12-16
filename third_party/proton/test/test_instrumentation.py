@@ -620,6 +620,68 @@ def test_host_buffer_survives_uninstrumented_kernel(tmp_path: pathlib.Path):
         assert header_u32(host_buffer, 24) > 0  # block_num
 
 
+def test_scoped_kernel_after_uninstrumented_kernel(tmp_path: pathlib.Path):
+    # A scoped kernel following an uninstrumented one must record its events
+    # under its own name: the uninstrumented launch must not leave an op in
+    # progress that swallows the scoped kernel's enterOp and attributes its
+    # events to the plain kernel.
+    @triton.jit
+    def scoped_kernel(x_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        with pl.scope("load0"):
+            x = tl.load(x_ptr + offsets, mask=mask)
+        tl.store(output_ptr + offsets, x, mask=mask)
+
+    @triton.jit
+    def plain_kernel(x_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+        pid = tl.program_id(axis=0)
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        x = tl.load(x_ptr + offsets, mask=mask)
+        tl.store(output_ptr + offsets, x, mask=mask)
+
+    size = 256
+    x = torch.rand(size, device="cuda")
+    out0 = torch.empty_like(x)
+    out1 = torch.empty_like(x)
+    out2 = torch.empty_like(x)
+    temp_file = tmp_path / "test_scoped_kernel_after_uninstrumented_kernel.hatchet"
+
+    proton.start(str(temp_file.with_suffix("")), backend="instrumentation")
+    scoped_kernel[(1, 1, 1)](x, out0, size, BLOCK_SIZE=1024, num_warps=4)
+    plain_kernel[(1, 1, 1)](x, out1, size, BLOCK_SIZE=1024, num_warps=4)
+    scoped_kernel[(1, 1, 1)](x, out2, size, BLOCK_SIZE=1024, num_warps=4)
+    proton.finalize()
+
+    with open(temp_file, "rb") as f:
+        data = json.load(f)
+
+    def descendants(node):
+        for child in node.get("children", []):
+            yield child
+            yield from descendants(child)
+
+    def all_nodes(node):
+        yield node
+        yield from descendants(node)
+
+    def frame_name(node):
+        return node.get("frame", {}).get("name")
+
+    nodes = [node for root in data for node in all_nodes(root)]
+    scoped = [node for node in nodes if frame_name(node) == "scoped_kernel"]
+    assert scoped
+    assert any(
+        frame_name(desc) == "load0" and desc.get("metrics", {}).get("cycles", 0) > 0
+        for node in scoped
+        for desc in descendants(node)
+    )
+    plain = [node for node in nodes if frame_name(node) == "plain_kernel"]
+    assert all(frame_name(desc) != "load0" for node in plain for desc in descendants(node))
+
+
 @pytest.mark.parametrize("hook", ["triton", None])
 def test_tree(device, tmp_path: pathlib.Path, hook):
 
