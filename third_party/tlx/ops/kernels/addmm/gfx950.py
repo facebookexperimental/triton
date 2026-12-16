@@ -688,6 +688,11 @@ _FOUR_WAVE_ROUTES = frozenset({
     (torch.float16, 1_024, 6_144, 22_272, False),
     (torch.bfloat16, 2_048, 9_216, 2_304, False),
     (torch.float16, 3_072, 5_888, 44_536, True),
+    (torch.float16, 3_072, 2_048, 2_048, False),
+    (torch.float16, 1_024, 6_144, 4_096, False),
+    (torch.bfloat16, 1_024, 6_144, 51_584, True),
+    (torch.float16, 3_072, 2_048, 44_032, True),
+    (torch.float16, 3_072, 2_048, 23_680, True),
 })
 
 

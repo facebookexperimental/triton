@@ -768,6 +768,11 @@ _FOUR_WAVE_CASES = [
         (torch.float16, 1024, 6144, 22272, ("vector", "row", "scalar")),
         (torch.bfloat16, 2048, 9216, 2304, ("vector", "row", "scalar")),
         (torch.float16, 3072, 5888, 44536, ("matrix", "column")),
+        (torch.float16, 3072, 2048, 2048, ("vector", "row", "scalar")),
+        (torch.float16, 1024, 6144, 4096, ("vector", "row", "scalar")),
+        (torch.bfloat16, 1024, 6144, 51584, ("matrix", "column")),
+        (torch.float16, 3072, 2048, 44032, ("matrix", "column")),
+        (torch.float16, 3072, 2048, 23680, ("matrix", "column")),
     ] for form in forms
 ]
 
