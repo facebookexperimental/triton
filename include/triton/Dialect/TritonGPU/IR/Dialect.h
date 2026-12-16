@@ -587,6 +587,10 @@ expandMatrixOrderWithBatch(llvm::ArrayRef<unsigned> o);
 bool areLayoutsEquivalent(ArrayRef<int64_t> shape, LayoutEncodingTrait lhs,
                           LayoutEncodingTrait rhs);
 
+// A shared encoding describes the allocation rather than the logical view.
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                       unsigned rank);
+
 // Return true if the innermost numElems are contiguous.
 bool isInnermostContiguous(MemDescType type, unsigned numElems);
 
