@@ -205,7 +205,7 @@ public:
     dumpAfter(moduleOp, "doTaskIdPropagate");
 
     // Final eligibility gate, and the last one before the pipeline starts
-    // rewriting ops. `enabled` above only proves someone *asked* for warp
+    // rewriting ops. The gate above only proves someone *asked* for warp
     // specialization (a `tt.warp_specialize` loop marker). Whether there is
     // anything to specialize is decided by the partitions, which
     // PartitionSchedulingMeta assigns as `ttg.partition` and doTaskIdPropagate
