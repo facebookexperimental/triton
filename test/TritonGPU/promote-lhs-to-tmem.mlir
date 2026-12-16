@@ -1,4 +1,5 @@
-// RUN: triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s
+// RUN: triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s --check-prefixes=CHECK,NOMETAWS
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s --check-prefixes=CHECK,METAWS
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
@@ -7,6 +8,7 @@
 #shared_trans = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
 #shared_fp8 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem256 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 256, colStride = 1>
 #tmem_scales = #ttng.tensor_memory_scales_encoding<>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
@@ -303,5 +305,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.local_dealloc %B_multibuf : !ttg.memdesc<1x128x128xf16, #shared, #ttg.shared_memory, mutable>
     %res_f16 = arith.truncf %res : tensor<128x128xf32, #blocked1> to tensor<128x128xf16, #blocked1>
     tt.return %res_f16 : tensor<128x128xf16, #blocked1>
+  }
+  // A 256x256 fp32 accumulator fills all 512 TMEM columns, so A stays in SMEM.
+  // release/3.8.x: the check only runs under Meta autoWS.
+  // CHECK-LABEL: @dont_promote_lhs_tmem_full
+  // METAWS: %[[A:.+]] = arith.truncf
+  // METAWS: %[[A_SH:.+]] = ttg.local_alloc %[[A]]
+  // METAWS-NOT: ttng.tmem_alloc %{{.+}} : (tensor<256x64xf16
+  // METAWS: ttng.tc_gen5_mma %[[A_SH]],
+  // NOMETAWS: ttng.tmem_alloc %{{.+}} : (tensor<256x64xf16
+  // NOMETAWS: ttng.tc_gen5_mma
+  tt.func public @dont_promote_lhs_tmem_full(%A_ptr: tensor<256x64x!tt.ptr<f32>, #blocked2>, %B_sh: !ttg.memdesc<64x256xf16, #shared, #ttg.shared_memory, mutable>) {
+    %true = arith.constant true
+    %cst = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #blocked1>
+    %A = tt.load %A_ptr : tensor<256x64x!tt.ptr<f32>, #blocked2>
+    %A_f16 = arith.truncf %A : tensor<256x64xf32, #blocked2> to tensor<256x64xf16, #blocked2>
+    %A_sh = ttg.local_alloc %A_f16 : (tensor<256x64xf16, #blocked2>) -> !ttg.memdesc<256x64xf16, #shared, #ttg.shared_memory, mutable>
+    %acc_tm = ttng.tmem_alloc %cst : (tensor<256x256xf32, #blocked1>) -> !ttg.memdesc<256x256xf32, #tmem256, #ttng.tensor_memory, mutable>
+    ttng.tc_gen5_mma %A_sh, %B_sh, %acc_tm, %true, %true : !ttg.memdesc<256x64xf16, #shared, #ttg.shared_memory, mutable>, !ttg.memdesc<64x256xf16, #shared, #ttg.shared_memory, mutable>, !ttg.memdesc<256x256xf32, #tmem256, #ttng.tensor_memory, mutable>
+    tt.return
   }
 }
