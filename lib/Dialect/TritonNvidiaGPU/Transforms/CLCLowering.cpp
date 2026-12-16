@@ -26,6 +26,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "third_party/nvidia/include/Dialect/NVGPU/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -109,20 +110,23 @@ struct CLCSplitPass
 // tile later, and a CTA launched onto a freed SM claims a second tile at once,
 // before the other freed SMs get one. Issued after the K loop, the claim
 // overlaps the epilogue (and, under AutoWS, the MMAs the loads run ahead of).
-// TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 16; 0
-// always issues at the top).
+// TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 128; 0
+// always issues at the top); small tiles lose 1-3% alone at 16-64 steps. Only
+// warp-specialized loops get it: without a load partition running ahead, the
+// round trip is exposed.
 //===--------------------------------------------------------------------===//
 static int64_t getLateIssueMinKSteps() {
   std::string env =
       triton::tools::getStrEnv("TRITON_CLC_LATE_ISSUE_MIN_K_STEPS");
-  int64_t steps = 16;
+  int64_t steps = 128;
   if (!env.empty() && StringRef(env).getAsInteger(10, steps))
-    return 16;
+    return 128;
   return steps;
 }
 
-// The last scf.for before `issue` in its block that contains an MMA and runs at
-// least `minSteps` iterations (constant bounds only), or null.
+// The last scf.for before `issue` in its block that holds exactly one MMA (a
+// GEMM K loop; FA's KV loop has two and little slack to hide the claim) and
+// runs at least `minSteps` iterations (constant bounds only), or null.
 static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
   if (minSteps <= 0)
     return nullptr;
@@ -136,10 +140,9 @@ static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
     if (!lb || !ub || !step || *step <= 0 ||
         (*ub - *lb + *step - 1) / *step < minSteps)
       continue;
-    bool hasMMA =
-        forOp->walk([](DotOpInterface) { return WalkResult::interrupt(); })
-            .wasInterrupted();
-    if (hasMMA)
+    int numMMAs = 0;
+    forOp->walk([&](DotOpInterface) { ++numMMAs; });
+    if (numMMAs == 1)
       return forOp;
   }
   return nullptr;
@@ -154,7 +157,10 @@ struct CLCHoistPass
       auto whileOp = dyn_cast<scf::WhileOp>(blk->getParentOp());
       if (!whileOp || blk != &whileOp.getAfter().front())
         return;
-      if (scf::ForOp kLoop = findLongKLoop(issue, minSteps)) {
+      scf::ForOp kLoop = whileOp->hasAttr(kWarpSpecializeAttrName)
+                             ? findLongKLoop(issue, minSteps)
+                             : nullptr;
+      if (kLoop) {
         issue->moveAfter(kLoop);
         return;
       }
