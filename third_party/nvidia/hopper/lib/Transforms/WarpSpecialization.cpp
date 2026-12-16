@@ -7,6 +7,7 @@
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/CodePartitionUtility.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/WarpSpecializationPipeline.h"
+#include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
@@ -44,6 +45,28 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   flags.enableDebugInfo();
   flags.printNameLocAsPrefix(true);
   return flags;
+}
+
+// Returns an MMAv5 accumulator user nested in a region of the MMA's scf.for
+// (e.g. a flattened loop's epilogue tmem_load in an scf.if), or null.
+// handleOperandD treats every non-direct-child user as coming after the loop.
+static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
+  namespace ttng = triton::nvidia_gpu;
+  Operation *nestedUser = nullptr;
+  funcOp.walk([&](ttng::MMAv5OpInterface mmaOp) {
+    auto allocOp = mmaOp.getAccumulator().getDefiningOp<ttng::TMEMAllocOp>();
+    auto forOp = mmaOp->getParentOfType<scf::ForOp>();
+    if (!allocOp || !forOp)
+      return WalkResult::advance();
+    for (Operation *user : allocOp.getResult().getUsers()) {
+      if (user->getParentOp() != forOp && forOp->isProperAncestor(user)) {
+        nestedUser = user;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return nestedUser;
 }
 
 static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
@@ -131,22 +154,6 @@ public:
       return bailOut(funcOp);
     }
 
-    // FIXME: skip warpspec if there is else block. Need to improve
-    // CodePartitioning to correctly handle channels in else block.
-    bool hasElse = false;
-    funcOp->walk([&](scf::IfOp ifOp) {
-      if (ifOp.elseBlock()) {
-        for (Operation &op : ifOp.elseBlock()->getOperations()) {
-          if (!isa<scf::YieldOp>(&op))
-            hasElse = true;
-        }
-      }
-    });
-    if (hasElse) {
-      LDBG("Warp specialization does not support else blocks. Skipping.");
-      return bailOut(funcOp);
-    }
-
     OpBuilder builder(funcOp);
     auto moduleOp = funcOp->getParentOfType<ModuleOp>();
     // FIXME: skip data partitioning for Blackwell.
@@ -154,11 +161,118 @@ public:
     unsigned numWarpGroups =
         isBlackwell ? kNumWarpGroupsBlackwell : kNumWarpGroupsHopper;
 
+    // A loop that asked for warp specialization but got no partitions
+    // (PartitionSchedulingMeta skipped it) next to one that did: task-id
+    // propagation would give the skipped loop every task, so code partitioning
+    // would clone it into every partition and each side effect in it (a TMA
+    // reduce, an atomic) would run once per partition. Its ops cannot be safely
+    // placed in one partition either, since nothing orders them after the
+    // other partitions' writes. Leave the whole function unspecialized. This
+    // must run before doTaskIdPropagate, which tags the skipped loop.
+    auto hasPartitionTag = [](Operation *root) {
+      return root
+          ->walk([](Operation *op) {
+            if (op->getAttrOfType<DenseI32ArrayAttr>(kAsyncTaskIdAttrName) ||
+                op->getAttrOfType<DenseI32ArrayAttr>(
+                    triton::gpu::kPartitionAttrName))
+              return WalkResult::interrupt();
+            return WalkResult::advance();
+          })
+          .wasInterrupted();
+    };
+    if (hasPartitionTag(funcOp)) {
+      bool hasUnpartitionedWSLoop = false;
+      funcOp->walk([&](Operation *op) {
+        if (isa<scf::ForOp, scf::WhileOp>(op) &&
+            op->hasAttr(mlir::triton::kWarpSpecializeAttrName) &&
+            !hasPartitionTag(op)) {
+          hasUnpartitionedWSLoop = true;
+          return WalkResult::interrupt();
+        }
+        return WalkResult::advance();
+      });
+      if (hasUnpartitionedWSLoop) {
+        LDBG("A warp-specialize loop has no partitions while another loop in "
+             "the function does. Skipping.");
+        return bailOut(funcOp);
+      }
+    }
+
     if (failed(doTaskIdPropagate(funcOp))) {
       signalPassFailure();
       return;
     }
     dumpAfter(moduleOp, "doTaskIdPropagate");
+
+    // Final eligibility gate, and the last one before the pipeline starts
+    // rewriting ops. The gate above only proves someone *asked* for warp
+    // specialization (a `tt.warp_specialize` loop marker). Whether there is
+    // anything to specialize is decided by the partitions, which
+    // PartitionSchedulingMeta assigns as `ttg.partition` and doTaskIdPropagate
+    // materializes as `async_task_id`. With none at all there is no partition
+    // to place anything in, so doCodePartition creates no channels,
+    // insertAsyncComm never calls optimizeTMALoads, and every subsequent step
+    // is a no-op.
+    //
+    // That is not merely wasted work. doConvertDescriptorLoadsToNVWS below
+    // rewrites every `tt.descriptor_load` into `nvws.descriptor_load`
+    // unconditionally, and optimizeTMALoads (during code partitioning) is the
+    // only thing that ever erases one -- there is no rollback path. Converting
+    // a function we are not going to specialize therefore strands the NVWS op
+    // in the IR, where it survives to LLVM translation and fails as
+    // "LLVM Translation failed for operation:
+    // builtin.unrealized_conversion_cast" on the backward casts feeding it.
+    //
+    // PartitionSchedulingMeta assigns no partitions when it finds no MMA to
+    // build producer/consumer roles around -- e.g. a GEMM whose `tt.dot` is an
+    // IEEE fp32 dot, which lowers to FMA rather than wgmma/tcgen5. Note this
+    // gate is deliberately phrased as "no partitions" and not "no MMA": the
+    // no-MMA reduction kernels (RMS norm / LayerNorm / softmax) DO get
+    // partitions from PSM's no-MMA path and must keep specializing.
+    if (getNestedAsyncTaskIds(funcOp).empty()) {
+      LDBG("Warp specialization found no partitions to specialize. "
+           "Skipping.");
+      return bailOut(funcOp);
+    }
+
+    // A register-staged MMA operand is written and read asynchronously by the
+    // MMA's own partition with no barrier between them.
+    if (hasRegisterStagedMMAOperand(funcOp)) {
+      LDBG("Warp specialization does not support register-staged MMA "
+           "operands. Skipping.");
+      return bailOut(funcOp);
+    }
+
+    // Code partitioning cannot yet place communication channels in both sides
+    // of an IfOp. An IfOp whose complete then/else region belongs to one task
+    // does not need such a channel, however, and specialization already knows
+    // how to clone both regions and their yields. Check this after task ID
+    // propagation so the decision uses the materialized nested task IDs.
+    bool hasUnsupportedElse = false;
+    funcOp->walk([&](scf::IfOp ifOp) {
+      if (!ifOp.elseBlock() || hasUnsupportedElse)
+        return;
+      bool hasNonTrivialElse =
+          llvm::any_of(ifOp.elseBlock()->getOperations(),
+                       [](Operation &op) { return !isa<scf::YieldOp>(op); });
+      if (!hasNonTrivialElse)
+        return;
+      SmallVector<AsyncTaskId> taskIds = getNestedAsyncTaskIds(ifOp);
+      hasUnsupportedElse = taskIds.size() != 1;
+    });
+    if (hasUnsupportedElse) {
+      LDBG("Warp specialization only supports else blocks contained in one "
+           "task. Skipping.");
+      return bailOut(funcOp);
+    }
+
+    if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {
+      nestedUser->emitWarning(
+          "meta autoWS does not support an MMA accumulator used inside a "
+          "nested region of its loop (e.g. a flattened persistent loop); "
+          "compiling without warp specialization");
+      return bailOut(funcOp);
+    }
 
     // Cross-partition run-once, loop-carried "claim the next tile" support for
     // dynamic-persistent kernels. Handles both the `tt.atomic_rmw` tile counter
@@ -193,9 +307,18 @@ public:
     // persistent kernels.
     removeRedundantTmemZeroStores(funcOp);
 
+    if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
+      signalPassFailure();
+      return;
+    }
+    dumpAfter(moduleOp, "doConvertDescriptorLoadsToNVWS");
+
     // Canonicalize the SMEM/TEM buffers.
     // Create buffers for register channels.
-    doBufferAllocation(funcOp);
+    if (failed(doBufferAllocation(funcOp))) {
+      signalPassFailure();
+      return;
+    }
     dumpAfter(moduleOp, "doBufferAllocation");
 
     doHoistLoopInvariantTMEMStore(funcOp);
