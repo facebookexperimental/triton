@@ -95,6 +95,7 @@ Epilogue store ops are independent of these knobs — they always go to
 |------|-------|------------|
 | Blackwell FA fwd | mergeEpilogue + separateEpilogueStore | correction, gemm, load, epilogue_store, comp×2 |
 | Blackwell FA bwd | mergeEpilogueToComputation (merge_epilogue=true) | reduction, gemm, load, computation |
+| Blackwell FA bwd, dependent 2-CTA | mergeEpilogueToComputation + relay | computation(default), reduction, gemm, load, relay |
 | Blackwell flex fwd | mergeEpilogue | correction, gemm, load, comp×2 |
 | Hopper FA fwd | mergeCorrection + mergeEpilogue | load, comp×2 |
 | Simple GEMM | separateEpilogueStore | gemm, load, epilogue, epilogue_store |
@@ -109,8 +110,21 @@ accumulate, the rsqrt/normalize chain). The whole path is gated to
 are unaffected. Mechanics:
 
 - **Trigger** (`OpCategorizer::hasComputeAnchorNoMMA`): `mmas.empty()` and the
-  loop nest contains any `triton::ReduceOp`. Drives `hasComputeAnchor` in
-  `createPartitionLayout`.
+  loop nest contains any `triton::ReduceOp`, except when the loop nest also
+  contains a register `tt.dot` (an MMA that `mmas` does not track, e.g.
+  mma.sync at BLOCK_M=32) **and** a separate "epilogue" partition will be
+  created (`createsEpiloguePartition`: an EpilogueStore op, no
+  `mergeEpilogue`, no `mergeEpilogueToComputation`). In that case the
+  reduction layout would put the dot in "reduction" but the K loop carrying its
+  accumulator in "epilogue", so the anchor is off and the kernel gets the plain
+  register-GEMM layout (dot, K loop and epilogue in "epilogue"). Without an
+  epilogue partition (merge flags set, or a pointer `tt.store` epilogue) the
+  "reduction" partition holds all of it and the anchor stays on. Drives
+  `hasComputeAnchor` in `createPartitionLayout`.
+- **Register dot + TMA reduce**: a TMA reduce creates the reduction partition
+  through `hasReduction` regardless of the anchor, so with a register `tt.dot`
+  and an epilogue partition `getInitialSchedule` returns no schedule and the
+  loop is not specialized (partition-scheduler bug #48).
 - **Reduction first → index 0**: the reduction branch fires for
   `hasReduction || hasComputeAnchor`, and because it runs before the
   load/epilogue_store branches it gets index 0 (the default 4-warp group), so
@@ -268,7 +282,8 @@ created gets index 0, which becomes the "default" warp group in
    Serves as default for bwd (TMA-atomic reduce) and for no-MMA in-register
    reduction kernels. `hasComputeAnchor` is true only when `mmas.empty()` and the
    loop contains a `tt.reduce` (`OpCategorizer::hasComputeAnchorNoMMA`), so it
-   never fires for MMA kernels. Created first → index 0.
+   never fires for MMA kernels; it is also off for a register `tt.dot` when an
+   epilogue partition will be created (see the trigger above). Created first → index 0.
 3. **Gemm** — only when MMAv5 ops exist (Blackwell). Hopper `warp_group_dot`
    is not MMAv5, so no gemm partition is created for Hopper.
 4. **Load** — always.
@@ -359,6 +374,30 @@ For each unscheduled inner-loop op with a tensor result:
 
 Scalar integer ops (loop counters) and `scf.yield` are excluded from this
 assignment since they are loop-control ops, not data-partition computation ops.
+
+### Epilogue inputs (non-MMA loads)
+
+A TMA load that never reaches an MMA (e.g. a fused epilogue's bias or
+gradient tile) is not routed to the default partition in Phase 4. Its users
+are deferred past Phase 5 and then join the partition that combines the input
+with an accumulator: a scheduled op in the load's forward slice that is also in
+an accumulator read's forward slice (`tmem_load`, or a `warp_group_dot`
+result). Epilogue stores in that intersection (`descriptor_store`,
+`async_tma_copy_local_to_global` and its token wait) don't count, since
+Phase 3 anchors them in the epilogue store partition. If the input meets no
+such op, or meets accumulators in more than one partition (data
+partitioning), its users take the default route.
+
+With no default partition (a persistent GEMM laid out as gemm, load and
+computation), nothing places these ops before `propagatePartitions`, which
+would give them to the load partition (their only def) and hand the
+accumulator to it through shared memory. An input that meets the unplaced ops
+of exactly one accumulator instead joins that accumulator's read and its
+forward slice in a computation partition, one per accumulator; the loop's
+`scf.yield` doesn't count as meeting it. On Hopper the accumulator is a
+`warp_group_dot` result inside the K loop, whose forward slice ends at the
+inner `scf.yield`, so outer-loop epilogue inputs never meet it and this path
+doesn't apply.
 
 ### Phase 6: `schedulePostLoopOps`
 
