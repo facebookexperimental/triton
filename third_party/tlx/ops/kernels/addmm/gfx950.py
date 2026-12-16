@@ -478,6 +478,11 @@ def _launch_shallow_k256_mt256_bias(a, b, bias, out):
             num_xcds=8,
             pgr2_late_read_count=1,
         )
+    elif a.shape[0] == 2_252_800:
+        plan = dict(
+            plan,
+            local_stages=1,
+        )
     return _mm._wg_matmul(
         a,
         b,
