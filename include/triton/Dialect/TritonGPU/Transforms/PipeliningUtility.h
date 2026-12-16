@@ -117,6 +117,12 @@ Value createScalarAlloc(ImplicitLocOpBuilder &rewriter, Type type,
                         unsigned numBuffers);
 // Create an allocation and init the mbarriers.
 Value createBarrierAlloc(Operation *op, int numBarriers, int arriveCount = 1);
+// Move a barrier allocation and its mbarrier inits to the entry block, after
+// `insertAfter` (updated; null means the block start): the backend's cluster
+// init bootstrap only publishes entry-block inits. Requires the inits to be on
+// constant-index memdesc_index views, as createBarrierAlloc builds them.
+// Invalidation and deallocation are not moved.
+void moveBarrierInitsToEntryBlock(Value barrierAlloc, Operation *&insertAfter);
 // Create an allocation that can hold distance number of tensor shapes.
 Value createAlloc(Operation *insertBefore, RankedTensorType ty, Location loc,
                   gpu::SharedEncodingTrait sharedEnc, unsigned distance);
