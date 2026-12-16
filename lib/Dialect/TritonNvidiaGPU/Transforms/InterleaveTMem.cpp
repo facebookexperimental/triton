@@ -372,6 +372,16 @@ bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
       break;
     }
   }
+  // A load may always sink past an arrive barrier that provably guards only
+  // other buffers: the arrive orders accesses to its guarded set, and the
+  // sinking chain touches disjoint storage, so no happens-before the barrier
+  // establishes can involve the chain. This holds regardless of the
+  // barrier-reorder knob: it is a proof about this pair, not normalization.
+  bool disjointArrive = false;
+  if (auto nextArrive = dyn_cast<ArriveBarrierOp>(next))
+    disjointArrive = isDisjointFromGuardedBuffers(getBufferIdForValue(buffer),
+                                                  nextArrive.getConstraints());
+  if (!disjointArrive) {
   // A TMEM epilogue load can carry the constraints from its own arrive
   // barrier. Use those constraints even when the global barrier-reorder
   // knob is disabled: this moves only the load/use chain (and its matching
@@ -402,6 +412,7 @@ bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
     // guard the liverange of the buffer.
     if (isa<ArriveBarrierOp>(next))
       return false;
+    }
   }
   if (!isMemoryEffectFree(next) && !isPlainTMAStoreTokenWait(next)) {
     SmallVector<MemoryEffects::EffectInstance> effects;
@@ -546,8 +557,16 @@ DenseMap<Operation *, DictionaryAttr> buildTMemLoadConstraints(Block &block) {
     for (auto *cur = arrive->getPrevNode(); cur; cur = cur->getPrevNode()) {
       if (!canAdvanceWSBarrier(constraints, cur))
         break;
-      if (isa<TMEMLoadOp>(cur))
-        memOpConstraints[cur] = dict;
+      auto load = dyn_cast<TMEMLoadOp>(cur);
+      if (!load)
+        continue;
+      // Don't attribute the arrive to a load it provably does not guard:
+      // the load must stay free to sink past it rather than carry it along
+      // as its own.
+      if (isDisjointFromGuardedBuffers(getBufferIdForValue(load.getSrc()),
+                                       constraints))
+        continue;
+      memOpConstraints[cur] = dict;
     }
   }
 
