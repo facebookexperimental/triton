@@ -628,9 +628,11 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
                                     : op.kOffsets.size() - 1;
 
   // A reuse must pair exactly one shared-memory A slice per op. Requiring a
-  // single M repetition also excludes the B-collector path below.
-  if (collectorA && (numRepM != 1 || numRepN != 1 || numRepK != 1 || aInTmem))
-    return mlir::emitError(loc, "A-collector reuse requires a single MMA "
+  // single M repetition also excludes the B-collector path below. M=64 is
+  // excluded for the same reason as the automatic A reuse below.
+  if (collectorA && (numRepM != 1 || numRepN != 1 || numRepK != 1 || aInTmem ||
+                     mmaSizeM != 128))
+    return mlir::emitError(loc, "A-collector reuse requires a single M=128 MMA "
                                 "instruction with operand A in shared memory");
 
   CollectorAction explicitReuseA = CollectorAction::None;
