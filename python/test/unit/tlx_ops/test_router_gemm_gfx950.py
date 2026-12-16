@@ -110,6 +110,70 @@ def test_row_strided_x_and_out(T):
     assert torch.equal(got, router_gemm(x, weight))
 
 
+@pytest.fixture
+def tlx_kernel(monkeypatch):
+    """Enables the TLX MFMA kernel (default off: its logits are not bitwise equal to the Triton kernel's)."""
+    monkeypatch.setenv(impl.TLX_KERNEL_FLAG, "1")
+
+
+class _NoLaunch:
+
+    def __getitem__(self, grid):
+        raise AssertionError("the TLX kernel was launched")
+
+
+@requires_gfx950
+@pytest.mark.parametrize("enabled", [False, True])
+def test_tlx_kernel_needs_its_flag(monkeypatch, enabled):
+    """Without its flag every token count runs the Triton MFMA kernel, so the default logits keep their bits."""
+    if enabled:
+        monkeypatch.setenv(impl.TLX_KERNEL_FLAG, "1")
+    else:
+        monkeypatch.delenv(impl.TLX_KERNEL_FLAG, raising=False)
+    monkeypatch.setattr(impl, "_tlx_mfma_kernel", _NoLaunch())
+    x, weight = inputs(RouterGemmShape(4096, 256, 8192), seed=4096)
+    assert impl.tlx_config(4096, 256, 8192) is not None
+    if enabled:
+        with pytest.raises(AssertionError, match="TLX kernel was launched"):
+            router_gemm(x, weight)
+    else:
+        _check(router_gemm(x, weight), x, weight)
+
+
+@requires_gfx950
+@pytest.mark.parametrize("T", [4096, 8192, 16384])
+def test_tlx_kernel_products_are_exact(tlx_kernel, T):
+    x, weight = _exact_inputs(T, 256, 8192, seed=T)
+    assert torch.equal(router_gemm(x, weight).double(), reference(x, weight))
+
+
+@requires_gfx950
+@pytest.mark.parametrize("T", [8193, 16640])
+def test_tlx_grids_not_divisible_by_8(tlx_kernel, T):
+    """The TLX kernel renumbers programs so each XCD holds consecutive tiles. Token counts just past the registered
+    shapes give grids that eight XCDs do not divide evenly (132 programs in two splits, 130 in one), and every tile
+    must still be computed exactly once; unwritten tiles are poisoned or NaN, so they cannot pass by accident."""
+    x, weight = inputs(RouterGemmShape(T, 256, 8192), seed=T)
+    splits, _ = impl.tlx_config(T, 256, 8192)
+    assert ((T + 255) // 256) * 2 * splits % 8
+    poison = torch.full((splits, T, 256), 100.0, device="cuda")
+    del poison  # the partials will reuse this block from the caching allocator
+    out = torch.full((T, 256), float("nan"), device="cuda")
+    _check(router_gemm(x, weight, out=out), x, weight)
+
+
+@requires_gfx950
+def test_row_strided_x_at_tlx_sizes(tlx_kernel):
+    """Direct LDS copies need aligned rows, so an odd row stride at a TLX token count keeps the Triton kernel instead
+    of failing to compile, while a stride that's a multiple of 16 elements takes the TLX kernel."""
+    T = 4096
+    x, weight = inputs(RouterGemmShape(T, 256, 8192), seed=T)
+    for pad in (1, 16):
+        wide = torch.zeros(T, 8192 + pad, device="cuda", dtype=torch.bfloat16)
+        wide[:, :8192] = x
+        _check(router_gemm(wide[:, :8192], weight), x, weight)
+
+
 @requires_gfx950
 def test_64bit_row_offsets():
     K = 8192
