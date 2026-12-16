@@ -414,7 +414,7 @@ def _append_tlx_flex_amd(
     query,
     mutated_inputs,
 ):
-    """Append the offline gfx950 forward choice, then stock-derived tiles."""
+    """Append the offline gfx950 forward choices, then stock-derived tiles."""
     if not configs:
         return
     base = original_kernel_options.copy()
@@ -434,6 +434,8 @@ def _append_tlx_flex_amd(
     # Tuned offline at bf16 D<=128; wider heads stay on stock until measured.
     if head_dim > 128:
         return
+    # The folded SM_SCALE and the lazy softmax frame change rounding: off here.
+    base["SCORE_MOD_IS_IDENTITY"] = False
 
     def fit(tile, sparse_size):
         while tile >= 16 and (sparse_size < tile or sparse_size % tile):
@@ -443,6 +445,13 @@ def _append_tlx_flex_amd(
     def append(block_m, block_n, **knobs):
         opts = base.copy()
         opts.update(BLOCK_M=block_m, BLOCK_N=block_n, num_stages=1, **knobs)
+        # MFMA_NONKDIM marks a tile whose warps each own one instruction-high
+        # row band; the template pins Q to that MFMA layout.
+        nonkdim = knobs.get("matrix_instr_nonkdim", 0)
+        if nonkdim not in (16, 32) or block_m != nonkdim * knobs["num_warps"]:
+            nonkdim = 0
+        opts["MFMA_NONKDIM"] = nonkdim
+        opts["LAZY_RESCALE_THRESHOLD"] = 0.0
         gfx950_flex_attention_template.maybe_append_choice(
             choices=choices,
             input_nodes=input_nodes,
@@ -453,13 +462,17 @@ def _append_tlx_flex_amd(
             **opts,
         )
 
-    block_m = fit(128, base["SPARSE_Q_BLOCK_SIZE"])
-    block_n = fit(64, base["SPARSE_KV_BLOCK_SIZE"])
+    sparse_q, sparse_kv = base["SPARSE_Q_BLOCK_SIZE"], base["SPARSE_KV_BLOCK_SIZE"]
+    block_m = fit(128, sparse_q)
+    block_n = fit(64, sparse_kv)
     if block_m and block_n:
-        append(block_m, block_n, num_warps=4, waves_per_eu=0, matrix_instr_nonkdim=min(32, block_m, block_n), kpack=1)
+        nonkdim = min(32, block_m, block_n)
+        # Two waves per SIMD keep one wave's softmax under the other's MFMAs.
+        for waves_per_eu in (2, 0):
+            append(block_m, block_n, num_warps=4, waves_per_eu=waves_per_eu, matrix_instr_nonkdim=nonkdim, kpack=1)
     for conf in _flex_fwd_base_configs(configs):
-        if (fit(conf.block_m, base["SPARSE_Q_BLOCK_SIZE"]) == conf.block_m
-                and fit(conf.block_n, base["SPARSE_KV_BLOCK_SIZE"]) == conf.block_n):
+        if (fit(conf.block_m, sparse_q) == conf.block_m
+                and fit(conf.block_n, sparse_kv) == conf.block_n):
             append(conf.block_m, conf.block_n, num_warps=min(8, max(1, conf.block_m // 32)))
 
 
