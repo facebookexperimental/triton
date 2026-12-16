@@ -4944,8 +4944,8 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                     if keeps_stock:
                         self.assertEqual(["stock"], choices)
                     else:
-                        # AMD adds the offline tile and the stock-derived tile.
-                        self.assertEqual(2 if is_amd else 1, len(choices))
+                        # AMD adds two offline choices and the stock-derived tile.
+                        self.assertEqual(3 if is_amd else 1, len(choices))
                         self.assertTrue(all(isinstance(c, dict) for c in choices))
 
     def test_flex_forward_offline_config(self):
@@ -4953,7 +4953,11 @@ class TestFlexAttentionChoiceRegistration(TestCase):
 
         stock = self._forward_config()
         stock.block_m, stock.block_n = 32, 32
-        for sparse_q, sparse_kv, expected in ((128, 128, (128, 64)), (64, 32, (64, 32))):
+        cases = (
+            (128, 128, [(128, 64, 4, 2), (128, 64, 4, 0)]),
+            (64, 32, [(64, 32, 4, 2), (64, 32, 4, 0)]),
+        )
+        for sparse_q, sparse_kv, expected in cases:
             with self.subTest(sparse_q=sparse_q, sparse_kv=sparse_kv):
                 choices = []
                 with (
@@ -4974,12 +4978,16 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                         sparse_q,
                         sparse_kv,
                     )
-                self.assertEqual(1, len(choices))
-                self.assertEqual(expected, (choices[0]["BLOCK_M"], choices[0]["BLOCK_N"]))
-                self.assertEqual(
-                    (4, 1, 0, 32, 1),
-                    tuple(choices[0][name]
-                          for name in ("num_warps", "num_stages", "waves_per_eu", "matrix_instr_nonkdim", "kpack")))
+                self.assertEqual(expected,
+                                 [(c["BLOCK_M"], c["BLOCK_N"], c["num_warps"], c["waves_per_eu"]) for c in choices])
+                first = choices[0]
+                self.assertEqual((1, 32, 1), (first["num_stages"], first["matrix_instr_nonkdim"], first["kpack"]))
+                # A 64-row tile on four warps leaves 16 rows per warp, below the
+                # 32-row MFMA, so that tile gets no MFMA row band.
+                banded = sparse_q >= 128
+                self.assertEqual((32 if banded else 0, 0.0),
+                                 (first["MFMA_NONKDIM"], first["LAZY_RESCALE_THRESHOLD"]))
+                self.assertFalse(first["SCORE_MOD_IS_IDENTITY"])
 
     def test_flex_forward_stock_tiles_and_wide_head(self):
         """Stock-derived tiles follow the offline one with max_autotune on or off."""
@@ -4987,7 +4995,7 @@ class TestFlexAttentionChoiceRegistration(TestCase):
 
         stock = self._forward_config()
         stock.block_m, stock.block_n = 64, 32
-        tiles = [(128, 64), (64, 32), (128, 128)]
+        tiles = [(128, 64), (128, 64), (64, 32), (128, 128)]
         cases = ((True, 128, tiles), (False, 128, tiles), (False, 256, []), (True, 256, []))
         for max_autotune, head_dim, expected in cases:
             with self.subTest(max_autotune=max_autotune, head_dim=head_dim):
