@@ -162,13 +162,22 @@ handled by the ordinary same-task reuse machinery and must NOT be collapsed
 For a data-partitioned epilogue (`tt.data_partition_factor > 1`) with
 `early_tma_store_lowering`, every partition's TMA-store staging buffer targets the
 **same** descriptor. `WSMemoryPlanner.cpp` `fuseEpilogueWSBuffers` therefore keys
-the TMA-staging fusion on `(descriptor, originalLoad)` — `originalLoad` traces the
-`local_store` source back to the originating `ttng.tmem_load` / accumulator. When
+the TMA-staging fusion on `(descriptor, originalLoad, producerBlock)` —
+`originalLoad` traces the `local_store` source back to the originating
+`ttng.tmem_load` / accumulator. When
 that trace is unavailable for a Hopper register accumulator, the key uses the
 producer task instead. Thus two data partitions get **distinct** `buffer.id`s
 instead of sharing one physical buffer + barrier (which aliases concurrent
-partitions → corruption + deadlock), while same-task subtiles still fuse. This
-mirrors the non-staging `loadGroups` discriminator.
+partitions → corruption + deadlock), while same-task subtiles still fuse. The
+producer block also keeps sibling-loop staging rings distinct: a multi-buffered
+ring uses a loop-local accumulation counter and cannot span basic blocks. This
+mirrors the non-staging `loadGroups` discriminator and the A1 reuse-group
+invariant.
+
+When staging reuses an inner-loop or loop-spanning buffer, the planner restricts
+the target to a descriptor-loaded operand, the pattern protected by the
+persistent cross-tile WAR token. Arbitrary loop scratch is excluded; for
+example, dV staging cannot alias dS while later dK/dQ MMAs still read dS.
 
 ## What Reuse Groups Affect
 
@@ -611,6 +620,38 @@ pp: producer = local_store (task 3, comp)     → consumer = tc_gen5_mma (task 1
   **same partition** and `qk.producer` appears before `pp.consumer` →
   `needExplicitReuseWait` returns `false`.
 - Action: No change. Partition-internal ordering guarantees correctness.
+
+### FA-forward P publication: schedule-proven empty-edge elision
+
+FA forward can pack the softmax probability `P` into the QK accumulator's
+physical TMEM range.  The ordinary channel construction would make the P store
+wait for the previous PV MMA and make that MMA signal completion.  That edge is
+redundant only when code partitioning proves the complete cycle
+
+```text
+PV(i) -> QK MMA(i+1) -> QK load(i+1) -> P store(i+1).
+```
+
+The structural proof requires a whole-allocation overwrite owner, overlapping
+TMEM ranges, one common inner loop, and same-task source order for both the QK
+MMA/PV MMA pair and the QK load/P store pair.  Source order alone is
+insufficient because software-pipeline expansion can interleave logical
+iterations.  For `before(i) -> after(i + d)`, code partitioning also checks the
+serialized schedule coordinates.  An operation at stage `S` executes logical
+iteration `kernelIter + maxStage - S`, so the expanded kernel-iteration distance
+is
+
+```text
+d + after.stage - before.stage.
+```
+
+A positive value proves the order.  A zero value requires
+`before.cluster < after.cluster`, or source order when the clusters are equal.
+A negative value, or a missing stage/cluster annotation, fails closed and keeps
+the original P-empty wait and matching PV completion arrival.  When both
+`QK load(i) -> P store(i)` (`d = 0`) and `PV(i) -> QK MMA(i+1)` (`d = 1`) are
+proved, `WSCodePartition` omits both endpoints; no later pass repairs or deletes
+the edge.
 
 ## N-Buffer Reuse Group Synchronization
 
