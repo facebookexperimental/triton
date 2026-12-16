@@ -20,7 +20,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
   // CHECK-LABEL: @reshape_placeholder_src_concrete_dst
   tt.func @reshape_placeholder_src_concrete_dst(%x: tensor<128x128xbf16, #ph>) -> tensor<128x2x64xbf16, #blocked3d> {
     // CHECK: tt.reshape
-    %y = tt.reshape %x allow_reorder : tensor<128x128xbf16, #ph> -> tensor<128x2x64xbf16, #blocked3d>
+    %y = tt.reshape %x : tensor<128x128xbf16, #ph> -> tensor<128x2x64xbf16, #blocked3d>
     tt.return %y : tensor<128x2x64xbf16, #blocked3d>
   }
 }
@@ -55,7 +55,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
   // CHECK-LABEL: @reshape_placeholder_src_null_dst
   tt.func @reshape_placeholder_src_null_dst(%x: tensor<128x128xbf16, #ph>) -> tensor<128x2x64xbf16> {
     // CHECK: tt.reshape
-    %y = tt.reshape %x allow_reorder : tensor<128x128xbf16, #ph> -> tensor<128x2x64xbf16>
+    %y = tt.reshape %x : tensor<128x128xbf16, #ph> -> tensor<128x2x64xbf16>
     tt.return %y : tensor<128x2x64xbf16>
   }
 }

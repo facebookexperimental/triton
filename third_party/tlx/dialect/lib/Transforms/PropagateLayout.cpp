@@ -12,6 +12,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -728,6 +729,74 @@ static void updateTensorRegionBranchTypes(triton::FuncOp funcOp,
   });
 }
 
+// Two readers of one shared allocation can each require a memdesc layout
+// (tlx.require_layout, e.g. from TLXInsertRequireLayout) that no single layout
+// satisfies. The backward dataflow then widens the allocation to unknown and
+// leaves both constraints unresolved, so report the conflict here, in the
+// allocation's frame: each requirement is mapped through its views onto the
+// allocation the way the backward propagation maps it.
+static LogicalResult verifySharedLayoutRequirements(triton::FuncOp funcOp,
+                                                    DataFlowSolver &solver) {
+  llvm::MapVector<Operation *,
+                  SmallVector<std::pair<RequireLayoutOp, Attribute>>>
+      requirementsPerAlloc;
+  funcOp.walk([&](RequireLayoutOp requireOp) {
+    auto type = dyn_cast<ttg::MemDescType>(requireOp.getType());
+    if (!type)
+      return;
+    Attribute layout = type.getEncoding();
+    Value value = requireOp.getSrc();
+    while (Operation *view = value.getDefiningOp()) {
+      if (!isa<ttg::MemDescIndexOp, ttg::MemDescReinterpretOp,
+               ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
+               ttg::MemDescTransOp, ttg::MemDescReshapeOp>(view))
+        break;
+      // A pinned rank-changing reinterpret is an independent view: the
+      // propagation does not push its users' layouts to the source.
+      auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(view);
+      if (reinterpret &&
+          isa<UserLayoutAttr>(reinterpret.getType().getEncoding()) &&
+          reinterpret.getType().getRank() !=
+              reinterpret.getSrc().getType().getRank())
+        return;
+      FailureOr<Attribute> sourceLayout = getViewSourceLayout(view, layout);
+      if (failed(sourceLayout))
+        return;
+      layout = *sourceLayout;
+      value = view->getOperand(0);
+    }
+    auto allocOp = value.getDefiningOp<ttg::LocalAllocOp>();
+    if (!allocOp || isUserPinnedAlloc(allocOp))
+      return;
+    requirementsPerAlloc[allocOp].emplace_back(requireOp, layout);
+  });
+
+  bool foundConflict = false;
+  for (auto &[allocOp, requirements] : requirementsPerAlloc) {
+    if (llvm::all_equal(llvm::make_second_range(requirements)))
+      continue;
+    // Only report what the dataflow itself could not resolve.
+    auto *lattice =
+        solver.lookupState<LayoutEncodingLattice>(allocOp->getResult(0));
+    if (!lattice || !lattice->getValue().isUnknown())
+      continue;
+    foundConflict = true;
+    InFlightDiagnostic diag =
+        allocOp->emitError()
+        << "readers of this shared memory allocation require conflicting "
+           "layouts; pin its layout with `tlx.local_alloc(..., layout=...)`";
+    for (auto &[requireOp, layout] : requirements) {
+      Operation *reader = requireOp;
+      if (requireOp->hasOneUse())
+        reader = *requireOp->user_begin();
+      diag.attachNote(reader->getLoc())
+          << "this '" << reader->getName()
+          << "' requires the allocation layout " << layout;
+    }
+  }
+  return failure(foundConflict);
+}
+
 // Retire user-pinned *shared* layouts: replace every #tlx.user_layout<L>
 // encoding on a MemDescType (results and block arguments) with its wrapped
 // concrete layout L. Runs after the dataflow rewrite has refused to retag these
@@ -791,6 +860,8 @@ public:
     solver.load<LayoutForwardPropagation>();
     solver.load<TensorBackwardPropagation>(symbolTable);
     if (failed(solver.initializeAndRun(op)))
+      return signalPassFailure();
+    if (failed(verifySharedLayoutRequirements(funcOp, solver)))
       return signalPassFailure();
 
     TensorRegionInfo tensorRegionInfo = computeTensorRegionInfo(funcOp, solver);

@@ -732,9 +732,10 @@ ThreadSyncInfo getThreadSyncInfo(Operation *op) {
                 ? ThreadSyncKind::CompletionNeedsSync
                 : ThreadSyncKind::Completion};
   }
-  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(op)) {
-    // Init and inval use the same full-mask election, or thread zero before
-    // SM90.
+  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::TMEMCopyOp,
+          ttng::CLCTryCancelOp, ttng::FenceMBarrierInitReleaseClusterOp>(op)) {
+    // Each issuing CTA elects a lane in its partition's warp zero.
+    // Init and inval use thread zero before SM90.
     return {ThreadSyncKind::Ordinary, ThreadIssuer::Warp0Leader};
   }
   // A per-thread arrival converted to per-warp arrival keeps the warp-scope
@@ -817,12 +818,11 @@ bool carriesNoPayload(Operation *op) {
 // Whether a store writes each address from a single thread. The lowering
 // stores the copies that one thread holds once, but every thread that holds a
 // copy of an element writes it.
-bool storesEachAddressFromOneThread(triton::gpu::LocalStoreOp store) {
-  auto srcTy = cast<RankedTensorType>(store.getSrc().getType());
+bool storesEachAddressFromOneThread(RankedTensorType srcTy) {
   if (!isa_and_nonnull<triton::gpu::DistributedEncodingTrait>(
           srcTy.getEncoding()))
     return false;
-  MLIRContext *ctx = store.getContext();
+  MLIRContext *ctx = srcTy.getContext();
   auto kReg = StringAttr::get(ctx, "register");
   auto kLane = StringAttr::get(ctx, "lane");
   auto kWarp = StringAttr::get(ctx, "warp");
@@ -846,7 +846,7 @@ bool isRepeatedLocalStore(Operation *before, Operation *after,
   if (before != after || beforeIsRead || afterIsRead)
     return false;
   auto store = dyn_cast<triton::gpu::LocalStoreOp>(before);
-  if (!store || !storesEachAddressFromOneThread(store))
+  if (!store || !storesEachAddressFromOneThread(store.getSrc().getType()))
     return false;
   // The view must be computed once, before any control flow of a kernel or
   // warp-specialized region, so every execution writes the same addresses.
@@ -860,6 +860,60 @@ bool isRepeatedLocalStore(Operation *before, Operation *after,
     return triton::isKernel(func);
   return isa<triton::gpu::WarpSpecializeOp,
              triton::gpu::WarpSpecializePartitionsOp>(parent);
+}
+
+// Whether `view` is computed once, in the entry block of a kernel or
+// warp-specialized region that contains `user`, so every execution of `user`
+// addresses the same memory through it.
+bool isViewFixedForRegionOf(Value view, Operation *user) {
+  Operation *def = view.getDefiningOp();
+  if (!def)
+    return false;
+  Region *region = def->getParentRegion();
+  if (def->getBlock() != &region->front() ||
+      !region->isAncestor(user->getParentRegion()))
+    return false;
+  Operation *parent = region->getParentOp();
+  if (auto func = dyn_cast<FunctionOpInterface>(parent))
+    return triton::isKernel(func);
+  return isa<triton::gpu::WarpSpecializeOp,
+             triton::gpu::WarpSpecializePartitionsOp>(parent);
+}
+
+// Whether `after` is a remote store (st.async) of the value that a local or
+// remote store `before` wrote into the same fixed view. Into another CTA the
+// remote store writes other memory. Into the executing CTA every write to an
+// address carries the same bits, so their order does not matter, and each
+// thread fences its own generic writes before its async ones (proxy-fence
+// insertion). Across loop iterations the value can differ: two remote stores
+// then come from the one owner thread a layout's remote stores use, and a CTA
+// barrier would not order their async writes anyway, while a later execution
+// of a local store waits for the earlier one first (the pair is not exempt
+// unless one thread writes each element, which then also issues its remote
+// store).
+bool isRemoteStoreFromSameThreads(Operation *before, Operation *after,
+                                  bool beforeIsRead, bool afterIsRead) {
+  if (beforeIsRead || afterIsRead)
+    return false;
+  auto remote = dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(after);
+  if (!remote || remote.getStoreReduce() != triton::DescriptorReduceKind::NONE)
+    return false;
+  Value dst, src;
+  if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(before)) {
+    dst = store.getDst();
+    src = store.getSrc();
+  } else if (auto prior =
+                 dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(before);
+             prior &&
+             prior.getStoreReduce() == triton::DescriptorReduceKind::NONE) {
+    dst = prior.getDst();
+    src = prior.getSrc();
+  } else {
+    return false;
+  }
+  return dst == remote.getDst() && src == remote.getSrc() &&
+         isViewFixedForRegionOf(dst, before) &&
+         isViewFixedForRegionOf(dst, after);
 }
 
 bool hasIssuedEffects(const BlockInfo::ThreadSyncState &sync) {
@@ -930,11 +984,6 @@ ThreadIssuer getThreadIssuer(Operation *op) {
   return kind == ThreadIssuer::Unknown
              ? ThreadIssuer{}
              : ThreadIssuer{kind, op->getParentRegion()};
-}
-
-bool haveSameThreadSyncIssuer(Operation *lhs, Operation *rhs) {
-  auto issuer = getThreadIssuer(lhs);
-  return issuer.kind != ThreadIssuer::Unknown && issuer == getThreadIssuer(rhs);
 }
 
 } // namespace
@@ -1201,12 +1250,11 @@ Operation *MembarAnalysis::syncIfNeeded(Operation *op, const BlockInfo &effects,
                      bool afterIsRead, Allocation *allocation,
                      const AllocationSlice &beforeSlice,
                      const AllocationSlice &afterSlice) {
-    // Effects issued by the same thread are ordered with respect to each other.
-    // A fixed thread-zero issuer and an elected warp-zero leader may differ.
-    return (hasIssuedEffects(pending.threadSync) &&
-            hasIssuedEffects(effects.threadSync) &&
-            haveSameThreadSyncIssuer(before, after)) ||
-           isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
+    return isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
+           (beforeSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
+            afterSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
+            isRemoteStoreFromSameThreads(before, after, beforeIsRead,
+                                         afterIsRead)) ||
            (filter && filter(before, after, beforeIsRead, afterIsRead,
                              allocation, beforeSlice, afterSlice));
   };
@@ -1357,9 +1405,17 @@ bool MembarAnalysis::hasThreadEffects(Operation *op) {
   });
 }
 
+CompletionSync MembarAnalysis::getCompletionSync(Operation *op) {
+  auto sync = getThreadSyncInfo(op);
+  if (sync.kind == ThreadSyncKind::CompletionNeedsSync)
+    return CompletionSync::All;
+  if (sync.kind == ThreadSyncKind::SharedCompletionNeedsSync)
+    return CompletionSync::Shared;
+  return CompletionSync::None;
+}
+
 BlockInfo MembarAnalysis::getThreadEffects(Operation *op) {
   BlockInfo effects;
-  auto sync = getThreadSyncInfo(op);
   if (carriesNoPayload(op)) {
     effects.threadSync.syncIssuers = IssuerSummary{getThreadIssuer(op)};
     if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
@@ -1367,10 +1423,7 @@ BlockInfo MembarAnalysis::getThreadEffects(Operation *op) {
     return effects;
   }
   effects.threadSync.effectIssuers = IssuerSummary{getThreadIssuer(op)};
-  if (sync.kind == ThreadSyncKind::CompletionNeedsSync)
-    effects.threadSync.completion = CompletionSync::All;
-  else if (sync.kind == ThreadSyncKind::SharedCompletionNeedsSync)
-    effects.threadSync.completion = CompletionSync::Shared;
+  effects.threadSync.completion = getCompletionSync(op);
   return effects;
 }
 

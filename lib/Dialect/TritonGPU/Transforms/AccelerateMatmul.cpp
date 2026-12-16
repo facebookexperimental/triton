@@ -26,6 +26,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
@@ -178,12 +179,12 @@ getSharedMemoryMMAOperand(Value v, mlir::PatternRewriter &rewriter, int opIdx,
                           Operation *op = nullptr /*only for diagnostic*/,
                           bool pow2AllocSwizzle = false) {
   OpBuilder::InsertionGuard g(rewriter);
+  auto vType = cast<RankedTensorType>(v.getType());
   Value arg = v;
   while (auto cvtOp = arg.getDefiningOp<ConvertLayoutOp>())
     arg = cvtOp.getSrc();
-  auto argType = cast<RankedTensorType>(arg.getType());
-  assert(argType.getEncoding() && "unexpected tensor type");
-  auto order = getOrderForMemory(argType);
+  // Preserve the source memory order, but use the MMA operand's CTA layout.
+  auto order = getOrderForMemory(cast<RankedTensorType>(arg.getType()));
 
   // If the MMA op doesn't support transpose pick the layout expected by the MMA
   // op.
@@ -209,18 +210,17 @@ getSharedMemoryMMAOperand(Value v, mlir::PatternRewriter &rewriter, int opIdx,
            "memory to remove the need to transpose the tensor in registers.";
   }
 
-  Attribute SharedMemorySpace =
-      SharedMemorySpaceAttr::get(argType.getContext());
-  auto CGALayout = getCGALayout(argType.getEncoding());
+  Attribute SharedMemorySpace = SharedMemorySpaceAttr::get(vType.getContext());
+  auto cgaLayout = getCGALayout(vType.getEncoding());
   // An NPOT allocation is laid out as its pow2 alloc shape, whose rows can hold
   // a K=96 step that the NPOT rows would split.
-  SmallVector<int64_t> swizzleShape(argType.getShape());
+  SmallVector<int64_t> swizzleShape(vType.getShape());
   if (pow2AllocSwizzle)
     swizzleShape = getNpotPow2AllocShape(swizzleShape);
   auto newLayout = NVMMASharedEncodingAttr::get(
-      argType.getContext(), swizzleShape, newOrder, CGALayout,
-      argType.getElementType(), isMMAv5Fp4Padded);
-  auto newType = MemDescType::get(argType.getShape(), argType.getElementType(),
+      vType.getContext(), swizzleShape, newOrder, cgaLayout,
+      vType.getElementType(), isMMAv5Fp4Padded);
+  auto newType = MemDescType::get(vType.getShape(), vType.getElementType(),
                                   newLayout, SharedMemorySpace);
   rewriter.setInsertionPointAfterValue(arg);
   return LocalAllocOp::create(rewriter, arg.getLoc(), newType, arg);
@@ -312,6 +312,11 @@ tryCreateTmemCopyCompatibleScaleOperand(Value scale,
   auto blockMN = scale2DShape[0];
   auto numScales = scale2DShape[1];
   if (blockMN % 128 != 0 || numScales % 4 != 0)
+    return Value();
+  // The sink is a shared-linear layout, which needs power-of-two dimensions;
+  // an NPOT scale tile is stored to tensor memory from registers.
+  if (triton::tools::isNpotAllowed() &&
+      !llvm::all_of(scale2DShape, llvm::isPowerOf2_64))
     return Value();
 
   // Permute to expose the 32x4x4 interleaving used by scale blocks in TMEM.
@@ -540,7 +545,7 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
     return {nullptr, RankedTensorType(), Value(), versionMajor, versionMinor};
   }
 
-  auto CGALayout = getCGALayout(oldRetType.getEncoding());
+  auto cgaLayout = getCGALayout(oldRetType.getEncoding());
   auto retShapePerCTA = getShapePerCTA(oldRetType);
   SmallVector<unsigned, 3> instrShape;
   if (versionMajor == 3 && !llvm::isPowerOf2_64(retShapePerCTA[1])) {
@@ -566,7 +571,7 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
 
   auto mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(),
                                            versionMajor, versionMinor,
-                                           warpsPerTile, CGALayout, instrShape);
+                                           warpsPerTile, cgaLayout, instrShape);
   auto newRetType = oldRetType.cloneWithEncoding(mmaEnc);
 
   auto oldAcc = dotOp->getOperand(2);
@@ -871,7 +876,7 @@ public:
     // get MMA encoding for the given number of warps
     auto retShapePerCTA = getShapePerCTA(oldRetType);
     int numWarps = lookupNumWarps(dotOp);
-    auto CGALayout = getCGALayout(oldRetType.getEncoding());
+    auto cgaLayout = getCGALayout(oldRetType.getEncoding());
 
     int versionMajor = getMMAVersionSafe(computeCapability, dotOp);
     if (versionMajor != 5)
@@ -948,7 +953,7 @@ public:
           oldBType.getElementTypeBitWidth());
     Attribute accEncoding = triton::nvidia_gpu::TensorMemoryEncodingAttr::get(
         context, instrShape[0], getNpotPow2AllocShape(instrN)[0], colStride,
-        CGALayout, useTwoCTAs, tmemCTAMode);
+        cgaLayout, useTwoCTAs, tmemCTAMode);
     Attribute tensorMemorySpace =
         triton::nvidia_gpu::TensorMemorySpaceAttr::get(context);
     MemDescType accMemDescType =
@@ -1170,7 +1175,7 @@ public:
 
     // get MMA encoding for the given number of warps
     auto retShapePerCTA = getShapePerCTA(oldRetType);
-    auto CGALayout = getCGALayout(oldRetType.getEncoding());
+    auto cgaLayout = getCGALayout(oldRetType.getEncoding());
     Location loc = dotOp.getLoc();
     // operands
     Value a = dotOp.getA();
@@ -1265,7 +1270,7 @@ public:
     unsigned colStride = 32 / bitwidth;
     // An NPOT N accumulates in a TMEM block of its pow2 alloc shape.
     Attribute accEncoding = triton::nvidia_gpu::TensorMemoryEncodingAttr::get(
-        context, m, getNpotPow2AllocShape(int64_t(n))[0], colStride, CGALayout,
+        context, m, getNpotPow2AllocShape(int64_t(n))[0], colStride, cgaLayout,
         useTwoCTAs, triton::nvidia_gpu::TensorMemoryCTAMode::DEFAULT,
         /*fp4Padded=*/false);
     Attribute tensorMemorySpace =
@@ -1296,11 +1301,11 @@ public:
             oldScaleAType.getElementType(), oldScaleBType.getElementType());
     Attribute scaleAEncoding =
         triton::nvidia_gpu::TensorMemoryScalesEncodingAttr::get(
-            context, CGALayout, aScaleBlockRepOrder,
+            context, cgaLayout, aScaleBlockRepOrder,
             triton::nvidia_gpu::TensorMemoryCTAMode::DEFAULT);
     Attribute scaleBEncoding =
         triton::nvidia_gpu::TensorMemoryScalesEncodingAttr::get(
-            context, CGALayout, bScaleBlockRepOrder,
+            context, cgaLayout, bScaleBlockRepOrder,
             triton::nvidia_gpu::TensorMemoryCTAMode::DEFAULT);
     Value scaleA =
         tryCreateTmemCopyCompatibleScaleOperand(dotOp.getAScale(), rewriter);
@@ -1341,9 +1346,11 @@ static Value promoteOperand(OpBuilder &builder, Location loc, Value operand,
   Type operandElType =
       cast<RankedTensorType>(operand.getType()).getElementType();
   if (type::isFloat8(operandElType)) {
-    return FpToFpOp::create(builder, loc, tensorPromotedType, operand);
+    return FpToFpOp::create(builder, loc, tensorPromotedType, operand,
+                            RoundingModeAttr{});
   }
-  return arith::ExtFOp::create(builder, loc, tensorPromotedType, operand);
+  return arith::ExtFOp::create(builder, loc, tensorPromotedType, operand,
+                               arith::FastMathFlagsAttr{});
 }
 
 static bool mmav2SupportsFp8Operands(int computeCapability) {
@@ -1698,6 +1705,16 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
           getMMAVersionsSupported(computeCapability, dot);
       if (versions == SmallVector<int>{3, 2} && supportMMA(dot, 3, numWarps))
         return getMmaUnsupportedReason(dot, numWarps);
+      if (versions == SmallVector<int>{3, 2} && !supportMMA(dot, 3, numWarps)) {
+        ArrayRef<int64_t> shape = dot.getType().getShape();
+        if (shape.size() == 2 && (numWarps % 4 != 0 || shape[0] % 64 != 0))
+          return ("NPOT dot is not yet supported on " + target +
+                  ": wgmma needs M a multiple of 64 and a multiple of 4 "
+                  "warps, got M " +
+                  Twine(shape[0]) + " with " + Twine(numWarps) +
+                  " warps; exact mma.sync is not admitted on sm90")
+              .str();
+      }
       if (versions == SmallVector<int>{5, 2})
         if (auto kind = nvidia_gpu::getTcgen05Kind(
                 dot.getA().getType().getElementType())) {

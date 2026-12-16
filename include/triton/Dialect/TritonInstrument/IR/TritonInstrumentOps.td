@@ -238,7 +238,7 @@ def TTI_ExperimentalGSanMBarrierWaitOp
 
 def TTI_ExperimentalGSanTensorDescAccessOp
     : TTI_Op<"experimental_gsan_tensordesc_access",
-             [AttrSizedOperandSegments]> {
+             [AttrSizedOperandSegments, FoldTruePredicate]> {
   let summary = "Instrument a TMA tensor descriptor access for GSan";
   let description = [{
     Passes the native tensor descriptor and its coordinates directly to the
@@ -253,7 +253,7 @@ def TTI_ExperimentalGSanTensorDescAccessOp
 }
 
 def TTI_ExperimentalGSanIndexedTensorDescAccessOp
-    : TTI_Op<"experimental_gsan_indexed_tensordesc_access"> {
+    : TTI_Op<"experimental_gsan_indexed_tensordesc_access", [FoldTruePredicate]> {
   let summary = "Instrument an indexed TMA gather or scatter for GSan";
   let description = [{
     Passes a native tensor descriptor and its row indices directly to the GSan
@@ -285,7 +285,7 @@ def TTI_ExperimentalGSanAtomicTensorDescAccessOp
 
 def TTI_ExperimentalGSanTensorAccessOp
     : TTI_Op<"experimental_gsan_tensor_access",
-             [TypesMatchWith<
+             [FoldTruePredicate, TypesMatchWith<
                  "mask type matches ptr type", "ptr", "mask",
                  "getI1SameShape(getPointeeType($_self))",
                  "($_op.getOperands().size() <= 1) || std::equal_to<>()">]> {
@@ -306,6 +306,7 @@ def TTI_ExperimentalGSanTensorAccessOp
 def TTI_ExperimentalGSanAtomicLoadOp
     : TTI_Op<"experimental_gsan_atomic_load", [
   AtomicOpInterface,
+  FoldTruePredicate,
   SameLoadStoreOperandsAndResultShape,
   SameLoadStoreOperandsAndResultEncoding,
   TypesMatchWith<"result matches ptr type", "ptr", "result",
@@ -331,6 +332,7 @@ def TTI_ExperimentalGSanAtomicLoadOp
 def TTI_ExperimentalGSanAtomicStoreOp
     : TTI_Op<"experimental_gsan_atomic_store", [
   AtomicOpInterface,
+  FoldTruePredicate,
   SameLoadStoreOperandsShape,
   SameLoadStoreOperandsEncoding,
   TypesMatchWith<"value type matches ptr type", "ptr", "value",
@@ -398,7 +400,7 @@ def TTI_ExperimentalGSanAtomicTensorAccessOp
 
 def TTI_ExperimentalGSanAtomicRMWOp
     : TTI_Op<"experimental_gsan_atomic_rmw",
-             [AtomicOpInterface, SameOperandsAndResultShape,
+             [FoldTruePredicate, AtomicOpInterface, SameOperandsAndResultShape,
               SameOperandsAndResultEncoding,
               TypesMatchWith<"ptr type matches value type", "val", "ptr",
                              "getPointerTypeSameShape($_self)">,
@@ -443,7 +445,7 @@ def TTI_ExperimentalGSanAtomicCASOp
 
 def TTI_ExperimentalLockAcquireOp
     : TTI_Op<"experimental_lock_acquire",
-             [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
+             [FoldTruePredicate, MemoryEffects<[MemWrite<GlobalMemory>]>]> {
   let summary = "Acquire a lock.";
   let description = [{
     Enter a critical section by acquiring a lock with single thread.
@@ -456,7 +458,7 @@ def TTI_ExperimentalLockAcquireOp
 
 def TTI_ExperimentalLockReleaseOp
     : TTI_Op<"experimental_lock_release",
-             [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
+             [FoldTruePredicate, MemoryEffects<[MemWrite<GlobalMemory>]>]> {
   let summary = "Release a lock.";
   let description = [{
     Leave a critical section by releasing a lock with single thread.

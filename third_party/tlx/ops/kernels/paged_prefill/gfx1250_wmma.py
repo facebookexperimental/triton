@@ -253,6 +253,29 @@ def _put_v_id(desc, buf, slot, phys, PAGE_ROWS: tl.constexpr, *, EXPLICIT: tl.co
 
 
 @triton.jit
+def _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH: tl.constexpr, BM: tl.constexpr,
+             GROUP: tl.constexpr, STAGED: tl.constexpr):
+    if STAGED:
+        # Register stores to query rows on many pages hold the wave, and stall
+        # LDS for the tile sharing its compute unit, until every address has
+        # translated. Stage the tile and let the data mover write it.
+        od = tl.make_tensor_descriptor(
+            Out + q_start * KH * 8 * 64 + head * 64,
+            [SQ, GROUP * 64],
+            [KH * 8 * 64, 1],
+            [BM // GROUP, GROUP * 64],
+        )
+        ob = tlx.local_alloc((BM // GROUP, GROUP * 64), Out.dtype.element_ty, 1)
+        tlx.local_store(tlx.local_reshape(tlx.local_view(ob, 0), [BM, 64]), result.to(Out.dtype.element_ty))
+        # A replay chunk entirely past the last row has nothing to store.
+        if row_start < SQ:
+            tlx.async_amd_descriptor_store(od, tlx.local_view(ob, 0), [row_start.to(tl.int32), 0], clamp_bounds=True)
+            tlx.async_amd_descriptor_wait(0)
+    else:
+        tl.store(Out + offsets, result.to(Out.dtype.element_ty), rows[:, None] < SQ)
+
+
+@triton.jit
 def _pass(
     Q,
     K,
@@ -279,6 +302,7 @@ def _pass(
     PACKED: tl.constexpr = False,
     SHUFFLED: tl.constexpr = False,
     SAMPLED: tl.constexpr = True,
+    STAGED: tl.constexpr = False,
     *,
     EXPLICIT: tl.constexpr = True,
 ):
@@ -559,16 +583,28 @@ def _pass(
                                            EXPLICIT=EXPLICIT)
     if FIXED:
         denom = tl.sum(denom, 1) * (0.0625 if EXPLICIT else 1.0)
-    result = acc / tl.maximum(denom[:, None], 1.0e-30)
-    tl.store(Out + offsets, result.to(Out.dtype.element_ty), rows[:, None] < SQ)
-    if FIXED:
+        # One reciprocal per row: dividing every output element costs more than
+        # several attention pages in the windowed epilogue.
+        inverse = 1.0 / tl.maximum(denom, 1.0e-30)
+        result = acc * inverse[:, None]
         bad = (denom < 1.0e-20) | ~(denom < 1.0e20)
         if SAMPLED and BM >= 512:
             # A lower-clamped center can likewise erase small probabilities
             # without making the denominator abnormal. Recover those rows.
             bad |= maximum <= -64.0
-        bad |= tl.sum((~(tl.abs(acc) < 3.402823466e38)).to(tl.int32), 1) > 0
-        return tl.sum(((rows < SQ) & bad).to(tl.int32), 0) > 0
+        # A row sum of magnitudes is non-finite when any element is; an
+        # overflowing sum of finite values only requests a harmless replay.
+        bad |= ~(tl.sum(tl.abs(acc), 1) < 3.402823466e38)
+        retry = tl.sum(((rows < SQ) & bad).to(tl.int32), 0) > 0
+        # A tile that will be replayed is not stored: the replay chunks assign
+        # its rows to other waves, and stores from different waves to the same
+        # addresses are not ordered, so provisional rows could land last.
+        if not retry:
+            _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH, BM, GROUP, EXPLICIT and STAGED)
+        return retry
+    # The online replay keeps the elementwise division.
+    result = acc / tl.maximum(denom[:, None], 1.0e-30)
+    _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH, BM, GROUP, EXPLICIT and STAGED)
     return False
 
 
@@ -587,13 +623,14 @@ def _replay(
     WINDOW: tl.constexpr,
     BM: tl.constexpr,
     GROUP: tl.constexpr,
-    PIPE: tl.constexpr,
     PAD: tl.constexpr,
     SPLIT_MASK: tl.constexpr,
     REVERSE: tl.constexpr,
+    STAGED: tl.constexpr,
 ):
-    # Cap replay at 128 rows to avoid spills in the largest specialization.
-    FACTOR: tl.constexpr = 4 if BM >= 512 else 2 if BM >= 64 else 1
+    # Cap replay at 128 rows to avoid spills in the largest specialization. A
+    # four-wave chunk needs 128 rows: fewer do not span the explicit layout.
+    FACTOR: tl.constexpr = max(1, BM // 128) if tlx.num_warps() == 4 else (2 if BM >= 64 else 1)
     for chunk in tl.range(FACTOR, loop_unroll_factor=1):
         _pass(
             Q,
@@ -609,7 +646,8 @@ def _replay(
             WINDOW,
             BM // FACTOR,
             GROUP,
-            PIPE,
+            # Replay is rare: every page waits for its own copies.
+            False,
             PAD,
             SPLIT_MASK,
             REVERSE,
@@ -617,6 +655,7 @@ def _replay(
             False,
             FACTOR,
             chunk,
+            STAGED=STAGED,
         )
 
 
@@ -641,6 +680,7 @@ def paged_prefill_kernel(
     REVERSE: tl.constexpr,
     FIXED: tl.constexpr,
     DEEP: tl.constexpr,
+    STAGED: tl.constexpr,
 ):
     retry = _pass(
         Q,
@@ -665,6 +705,7 @@ def paged_prefill_kernel(
         # Preserve the established full-prefill fast path. Serving calls and
         # cached-prefix specializations use the sampled reference.
         SAMPLED=SK != SQ,
+        STAGED=STAGED,
     )
     if FIXED:
         if retry:
@@ -682,40 +723,46 @@ def paged_prefill_kernel(
                 WINDOW,
                 BM,
                 GROUP,
-                PIPE,
                 PAD,
                 SPLIT_MASK,
                 REVERSE,
+                STAGED,
             )
 
 
 @triton.jit(do_not_specialize=["NPAGES", "TABLE_STRIDE"])
 def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, KH: tl.constexpr,
-                          WINDOW: tl.constexpr, BM: tl.constexpr, SHUFFLED: tl.constexpr):
+                          WINDOW: tl.constexpr, BM: tl.constexpr, SHUFFLED: tl.constexpr, STAGED: tl.constexpr):
     batch = tl.program_id(2)
     q_start = tl.load(CuQ + batch)
     sq = tl.load(CuQ + batch + 1) - q_start
     linear = tl.program_id(0).to(tl.int64) + tl.num_programs(0).to(tl.int64) * tl.program_id(1)
     block = (tl.num_programs(0) - 1 - linear // KH).to(tl.int32)
+    # Issue the KV length read beside the query offsets, not behind them.
+    sk = tl.load(UsedK + batch).to(tl.int32)
     if block * (BM // 8) < sq:
-        sk = tl.load(UsedK + batch).to(tl.int32)
         retry = _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM, 8, True, 8, True, True, True,
-                      True, Q_START=q_start, PACKED=True, SHUFFLED=SHUFFLED)
+                      True, Q_START=q_start, PACKED=True, SHUFFLED=SHUFFLED, STAGED=STAGED)
         if retry:
-            FACTOR: tl.constexpr = 4 if BM >= 512 else 2
+            # A four-wave chunk needs 128 rows to span the explicit layout.
+            # Replay is rare: every page waits for its own copies.
+            FACTOR: tl.constexpr = max(1, BM // 128) if tlx.num_warps() == 4 else 2
             for chunk in tl.range(FACTOR, loop_unroll_factor=1):
                 if block * (BM // 8) + chunk * (BM // (8 * FACTOR)) < sq:
-                    _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM // FACTOR, 8, True, 8,
-                          True, True, False, False, FACTOR, chunk, q_start, True, SHUFFLED)
+                    _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM // FACTOR, 8, False, 8,
+                          True, True, False, False, FACTOR, chunk, q_start, True, SHUFFLED, STAGED=STAGED)
 
 
-def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None):
+def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None, waves=1,
+                  staged=False):
     kh = q.shape[1] // 8
     warps = (4 if bm >= 256 else 2) if warps is None else warps
+    if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
+        raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
     return packed_prefill_kernel[(triton.cdiv(max_q * 8,
                                               bm), kh, used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0],
                                                                         tables.stride(0), kh, window, bm, shuffled,
-                                                                        num_warps=warps, waves_per_eu=1,
+                                                                        staged, num_warps=warps, waves_per_eu=waves,
                                                                         reverse_local_assignment=True,
                                                                         llvm_fn_attrs="amdgpu-sched-strategy=coexec")
 
@@ -742,9 +789,10 @@ def launch(
     reverse_local_assignment=False,
     enable_wmma_queuing=False,
     llvm_fn_attrs="",
+    staged=False,
 ):
-    if warps not in (2, 4):
-        raise ValueError("The explicit WMMA pipeline supports two or four waves")
+    if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
+        raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
     b, sq, q_heads, _ = q.shape
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.
@@ -769,6 +817,7 @@ def launch(
         reverse,
         fixed,
         deep,
+        staged,
         num_warps=warps,
         waves_per_eu=waves,
         reverse_local_assignment=reverse_local_assignment,

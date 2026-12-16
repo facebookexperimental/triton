@@ -36,7 +36,15 @@ bool isEligible(TCGen5MMAOp op) {
   if (aTy.getElementTypeBitWidth() != 16 || bTy.getElementTypeBitWidth() != 16)
     return false;
   int64_t k = aTy.getDimSize(1);
-  if (k % kInstK != 0)
+  // verifyNpotMMAv5Tile rejects an operand that is a pow2 view of an NPOT
+  // allocation, so ask that of each would-be K slice.
+  auto rejectsSlice = [](ttg::MemDescType ty, int dim) {
+    SmallVector<int64_t> shape(ty.getShape());
+    shape[dim] = kInstK;
+    return ttg::isPow2ViewOfNpotAlloc(ty.getEncoding(), shape,
+                                      ty.getAllocShape());
+  };
+  if (k % kInstK != 0 || rejectsSlice(aTy, 1) || rejectsSlice(bTy, 0))
     return false;
   // Collector reuse is per instruction, so each op must lower to a single
   // M x N instruction per K slice.

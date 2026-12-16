@@ -32,6 +32,10 @@ NOISE_Z = 5
 NOISE_MIN_LOSS = 0.03
 NOISE_MIN_SIGMA = 0.005
 STABLE_NIGHTS = 3
+STEP_RECURRING_DAYS = 28
+STEP_RECURRING_MAX_TOL = 0.03
+STEP_RECURRING_GAP_FRACTION = 0.35
+STEP_RECURRING_RETURNS = 2
 NOISE_REASON = ("throughput loss beyond five times the case's night-to-night spread (at least 3%) on two nights, "
                 "noisy measurements included")
 UNSTABLE_REASON = (
@@ -321,6 +325,31 @@ def spread(values):
     return max(NOISE_MIN_SIGMA, 1.4826 * statistics.median(abs(c - middle) for c in changes) / math.sqrt(2))
 
 
+def recurring_low_stats(prior, low_level, high_level, onset_day):
+    """Count prior low->high recoveries and the longest prior low streak within STEP_RECURRING_DAYS."""
+    gap = abs(math.log(low_level / high_level))
+    tol = min(math.log(1 + STEP_RECURRING_MAX_TOL), STEP_RECURRING_GAP_FRACTION * gap)
+    if tol <= 0:
+        return 0, 0
+    near = lambda x, y: abs(math.log(x / y)) <= tol
+    seen_low, returns, cur_run, max_run = False, 0, 0, 0
+    for item in prior:
+        if (onset_day - day(item["date"])).days > STEP_RECURRING_DAYS:
+            continue
+        is_low, is_high = near(item["value"], low_level), near(item["value"], high_level)
+        if is_low and not is_high:
+            seen_low = True
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+            if is_high and not is_low and seen_low:
+                returns += 1
+                seen_low = False
+    return returns, max_run
+
+
 def detect_noise(nights):
     """Losses scaled to each case's own noise, and reliable cases that turn noisy while losing throughput.
 
@@ -460,6 +489,7 @@ def dashboard_url(alert, case=None):
     filters = {"tab": "trending", "platform": alert["platform"], "op": alert["op"], "dir": alert["direction"]}
     if case is not None:
         filters["dtype"] = case["dtype"]
+        filters["case"] = case["key"]
         filters.update({f"in.{k}": v for k, v in case["params"].items()})
     return f"https://facebookexperimental.github.io/triton/bench/#{urlencode(filters)}"
 

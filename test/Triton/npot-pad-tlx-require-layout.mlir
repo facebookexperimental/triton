@@ -143,14 +143,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // Negative control: a memdesc require_layout onto a tile that is
 // not a legal shared tile (104 is not a multiple of vec * maxPhase)
-// rejects at the anchor.
+// pads its component, so the signature holding its source rejects.
 #nvmmaR = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 #swzR = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 4, order = [1, 0]}>
 #smemR = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // expected-error @+1 {{'tt.func' op with an NPOT tensor or memdesc in its signature is unsupported}}
   tt.func @require_layout_memdesc_illegal(%buf: !ttg.memdesc<64x104xf32, #nvmmaR, #smemR, mutable>) {
-    // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on tlx.require_layout}}
-    // expected-error @+1 {{'tlx.require_layout' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
+    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on tlx.require_layout}}
     %r = tlx.require_layout %buf : !ttg.memdesc<64x104xf32, #nvmmaR, #smemR, mutable> -> !ttg.memdesc<64x104xf32, #swzR, #smemR, mutable>
     tt.return
   }

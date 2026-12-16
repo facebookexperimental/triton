@@ -66,7 +66,9 @@ bool supportsI8DotDecomposition(PatternRewriter &rewriter,
                                 IntegerType accElem) {
   auto moduleOp =
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
-  if (getAMDArch(moduleOp))
+  // The decomposition emits NVIDIA MMA layouts.
+  auto target = moduleOp->getAttrOfType<StringAttr>(ttg::AttrTargetName);
+  if (target && target.getValue().split(':').first != "cuda")
     return false;
   return llvm::is_contained({16, 32, 64}, accElem.getWidth());
 }
@@ -136,6 +138,7 @@ enum class UnaryOpId : uint64_t {
   Floor,
   Ceil,
   PreciseSqrt,
+  Barrier,
 };
 
 constexpr uint64_t getUnaryOpId(UnaryOpId opId) {
@@ -773,6 +776,24 @@ Value fpsanUnaryTagged(PatternRewriter &rewriter, Location loc, Value input,
   uint64_t opIdHash = murmur64Mixer(getUnaryOpId(opId));
   auto opIdVal = getIntConstantLike(rewriter, loc, inI.getType(),
                                     static_cast<int64_t>(opIdHash));
+  if (opId == UnaryOpId::Barrier) {
+    // Unlike the other unary tags, a barrier must not commute with payload
+    // truncation. Each xor-right-shift mixes high bits into low bits; odd
+    // multipliers and xor-right-shifts keep the full-width mapping bijective.
+    Value mixed = arith::XOrIOp::create(rewriter, loc, inI, opIdVal);
+    Value shift = getUIntConstantLike(rewriter, loc, inI.getType(),
+                                      getIntBitwidth(inI.getType()) / 2);
+    for (uint64_t multiplier : {0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL}) {
+      Value high = arith::ShRUIOp::create(rewriter, loc, mixed, shift);
+      mixed = arith::XOrIOp::create(rewriter, loc, mixed, high);
+      mixed = arith::MulIOp::create(
+          rewriter, loc, mixed,
+          getUIntConstantLike(rewriter, loc, inI.getType(), multiplier));
+    }
+    Value high = arith::ShRUIOp::create(rewriter, loc, mixed, shift);
+    mixed = arith::XOrIOp::create(rewriter, loc, mixed, high);
+    return unembedToFloat(rewriter, loc, mixed, input.getType());
+  }
   auto multiplier =
       getU32ConstantLike(rewriter, loc, inI.getType(), kUnaryTagMultiplier);
   auto mixedIn = arith::MulIOp::create(rewriter, loc, inI, multiplier);
@@ -2127,6 +2148,22 @@ struct FpToFpPattern : public OpRewritePattern<tt::FpToFpOp> {
   }
 };
 
+struct FpSanHomomorphicCastPattern
+    : public OpRewritePattern<tt::FpSanHomomorphicCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::FpSanHomomorphicCastOp op,
+                                PatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    Value payload = embedToInt(rewriter, loc, op.getInput());
+    payload = castSignedIntValueToType(rewriter, loc, payload,
+                                       getIntTypeLike(op.getType()));
+    rewriter.replaceOp(op,
+                       unembedToFloat(rewriter, loc, payload, op.getType()));
+    return success();
+  }
+};
+
 struct Fp4ToFpPattern : public OpRewritePattern<ttg::Fp4ToFpOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(ttg::Fp4ToFpOp op,
@@ -2701,7 +2738,7 @@ struct TMEMCopyPattern : public OpRewritePattern<ttng::TMEMCopyOp> {
     }
     {
       OpBuilder::InsertionGuard guard(rewriter);
-      if (Value pred = op.getPred(); pred && !matchPattern(pred, m_One())) {
+      if (Value pred = op.getPred()) {
         auto ifOp = scf::IfOp::create(rewriter, loc, pred, false);
         rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
       }
@@ -3443,6 +3480,9 @@ public:
     patterns.add<UnaryPattern<math::CeilOp>>(&getContext(), UnaryOpId::Ceil);
     patterns.add<UnaryPattern<tt::PreciseSqrtOp>>(&getContext(),
                                                   UnaryOpId::PreciseSqrt);
+    patterns.add<UnaryPattern<tt::FpSanBarrierOp>>(&getContext(),
+                                                   UnaryOpId::Barrier);
+    patterns.add<FpSanHomomorphicCastPattern>(&getContext());
     patterns.add<ExternElementwisePattern, ElementwiseInlineAsmPattern>(
         &getContext());
     patterns.add<TMEMLoadPattern, TMEMStorePattern, TMEMCopyPattern,

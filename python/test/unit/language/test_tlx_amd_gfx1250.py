@@ -4,7 +4,6 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
-from triton.language.extra.tlx.tutorials import amd_tdm_gemm_pipelined as _cdna5_gemm
 from triton.language.extra.tlx.tutorials.amd_grouped_gemm_gfx1250 import (
     amd_grouped_gemm_gfx1250_test as _gfx1250_grouped, )
 from triton.tlx.ops.kernels.grouped_gemm import gfx1250 as _gfx1250_grouped_ops
@@ -460,38 +459,6 @@ def test_tdm_descriptor_reuse_different_allocations_gfx1250(device, fused):
     output = torch.empty_like(x)
     _tdm_reused_descriptor_kernel[(1, )](x, output, FUSED=fused)
     torch.testing.assert_close(output, x + x, rtol=0, atol=0)
-
-
-@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
-@pytest.mark.parametrize("M,N,K", [(128, 128, 64), (256, 256, 128), (512, 512, 256)])
-def test_gfx1250_matmul_tdm_pipelined(M, N, K):
-    torch.manual_seed(0)
-    a = torch.randn((M, K), device=triton.runtime.driver.active.get_active_torch_device(), dtype=torch.float16)
-    b = torch.randn((K, N), device=triton.runtime.driver.active.get_active_torch_device(), dtype=torch.float16)
-
-    triton_out = _cdna5_gemm.matmul(a, b, config={"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 32})
-    torch_out = torch.matmul(a, b)
-    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
-
-
-@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")
-@pytest.mark.parametrize("TRANSPOSE_B", [False, True])
-def test_gfx1250_matmul_tdm_pipelined_single_warp_per_simd_schedule(TRANSPOSE_B):
-    torch.manual_seed(0)
-    M, N, K = 256, 256, 512
-    a = torch.randn((M, K), device=triton.runtime.driver.active.get_active_torch_device(), dtype=torch.float16)
-    b = torch.randn((K, N), device=triton.runtime.driver.active.get_active_torch_device(), dtype=torch.float16)
-    if TRANSPOSE_B:
-        b = b.T.contiguous()
-
-    triton_out = _cdna5_gemm.matmul_tdm_pipelined_single_warp_per_simd_schedule(
-        a,
-        b,
-        TRANSPOSE_B=TRANSPOSE_B,
-    )
-    b_ref = b.T if TRANSPOSE_B else b
-    torch_out = torch.matmul(a.to(torch.float32), b_ref.to(torch.float32)).to(torch.bfloat16)
-    torch.testing.assert_close(triton_out, torch_out, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5 hardware")

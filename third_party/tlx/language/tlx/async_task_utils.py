@@ -41,6 +41,9 @@ class async_task:
         self.num_regs = None
         self.replicate = None
         self.warp_group_start_id = None
+        # With share_code, the replicas of a non-default task run one copy of its code, and
+        # async_task_replica_id() is a runtime value instead of a constexpr.
+        self.share_code = bool(core._unwrap_if_constexpr(kwargs.get("share_code", False)))
         # TEMPORARY workaround for an NVPTX backend issue. NVPTX lets
         # CodeGenPrepare sink compares into the blocks of their users, so a
         # leader arrive after a loop keeps the 32-bit thread id live across the
@@ -69,6 +72,8 @@ class async_task:
             _validate_num_regs(self.num_regs)
             self.replicate = core._unwrap_if_constexpr(kwargs.get("replicate", 1))
             self.warp_group_start_id = core._unwrap_if_constexpr(kwargs.get("warp_group_start_id", None))
+        if self.share_code and (self.is_default or not self.is_explict):
+            raise ValueError("share_code is only supported for non-default tasks with num_warps")
         if self.is_explict and self.num_regs is None:
             _warn_missing_num_regs()
 

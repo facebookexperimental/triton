@@ -380,6 +380,8 @@ struct ConvertTritonAMDGPUToLLVM
 
     if (failed(validateFinalWarpPredicateLayouts(mod)))
       return signalPassFailure();
+    if (failed(AMD::validateContiguityRequirements(mod)))
+      return signalPassFailure();
 
     AMD::TargetInfo targetInfo(this->gfxArch.getValue(),
                                this->cuMode.getValue());

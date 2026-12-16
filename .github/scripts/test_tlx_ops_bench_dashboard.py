@@ -124,6 +124,17 @@ def test_skipped_operator_remains_visible_alongside_measurements(tmp_path):
     assert page["nights"][0]["ops"]["addmm"] == []
 
 
+def test_page_data_retains_original_case_keys_with_shared_input_params():
+    keys = [f"moe_routing/gfx950/float32/{shape}" for shape in ["64x256x8", "512x256x8", "16x256x8"]]
+    cases = [{
+        "key": key, "params": {"topk": "8"}, "direction": "fwd", "dtype": "fp32", "status": "ok", "speedup": 1,
+        "tlx_tflops": 1, "ref_tflops": 1, "notes": []
+    } for key in keys]
+    night = {"platform": "mi350", "date": "20261212", "sha": "a" * 40, "ops": {"moe_routing": {"cases": cases}}}
+    catalog = dash.page_data({"mi350": [night]})["platforms"]["mi350"]["ops"]["moe_routing"]["cases"]
+    assert catalog == [[{"topk": "8"}, "fwd", "fp32", key] for key in keys]
+
+
 def test_summary_preserves_autotune_choices_and_accepts_older_artifacts(tmp_path):
     decisions = [{
         "kernel": "kernels.attention",
@@ -202,6 +213,42 @@ def test_render_publishes_the_measured_overview_diagram(tmp_path):
     assert 'src="tlx_ops_bench_overview.svg"' in (output / "index.html").read_text()
     svg = ET.parse(output / "tlx_ops_bench_overview.svg")
     assert "B200 · 2026-11-09" in list(svg.getroot().itertext())
+
+
+@pytest.mark.parametrize("source_kind", ["local", "release"])
+def test_render_includes_edited_annotations_without_changing_measurements(tmp_path, monkeypatch, source_kind):
+    source = tmp_path / "summaries"
+    source.mkdir()
+    catalog = source / "annotations.json"
+    night = bench_night("20261109", "a" * 40)
+    night["schema"] = 2
+    (source / "20261109.b200.json").write_text(json.dumps(night))
+    output = tmp_path / "site"
+    args = SimpleNamespace(source=str(source) if source_kind == "local" else None, outdir=str(output))
+
+    def download(*command):
+        target = command[command.index("--dir") + 1]
+        for path in source.iterdir():
+            shutil.copy(path, target)
+        return ""
+
+    monkeypatch.setattr(dash, "sh", download)
+
+    def render_with(annotations):
+        catalog.write_text(json.dumps(annotations))
+        dash.render(args)
+        page = (output / "index.html").read_text()
+        return json.JSONDecoder().raw_decode(page.split("const RAW = ", 1)[1])[0]
+
+    before = render_with([])
+    rows = [{
+        "date": "20261109", "platform": "b200", "op": "mm", "direction": "fwd", "title": "Fixed", "detail":
+        "Notes for the event", "pr": 123, "issues": [456]
+    }]
+    after = render_with(rows)
+    assert after.pop("annotations") == rows
+    assert before.pop("annotations") == []
+    assert before == after
 
 
 @pytest.mark.parametrize("input_value,group,has_reference", [
@@ -362,20 +409,155 @@ def test_episode_membership_is_not_truncated_or_hidden_by_partial_recovery():
     assert rows[-1]["recovered"] is None and rows[-1]["baseline"] == 100
 
 
-def test_episode_plot_does_not_use_measurements_from_a_later_context(tmp_path, monkeypatch):
-    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        pytest.skip("Chromium is needed to check episode plots")
-    monkeypatch.setattr(dash, "commits", lambda a, b: [])
+def test_annotation_catalog_rejects_a_note_without_scope(tmp_path):
+    annotation = {"date": "20261209", "title": "L2 flush", "op_notes": [{"op": "mm", "detail": "A scoped measurement"}]}
+    (tmp_path / "annotations.json").write_text(json.dumps([annotation]))
+    with pytest.raises(SystemExit, match="op_notes require platform, op, and detail"):
+        dash.read_annotations(tmp_path)
+
+
+def event_case(key, throughput=100):
+    return {
+        **timed(key, throughput), "direction": "fwd", "dtype": "bf16", "speedup": throughput / 100, "ref_tflops": 100,
+        "notes": []
+    }
+
+
+def write_event_night(directory, platform, date, sha, *cases):
+    night = bench_night(date, sha, *cases)
+    night.update(platform=platform, schema=2)
+    night["ops"]["mm"]["ref"] = "torch.matmul"
+    (directory / f"{date}.{platform}.json").write_text(json.dumps(night))
+
+
+def test_ci_events_follow_measured_wheels_not_empty_or_repeated_nights(tmp_path, monkeypatch):
+    repo = tmp_path / "git"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q")
+    manifest = repo / "cmake" / "meta-llvm-info.json"
+    manifest.parent.mkdir()
+
+    def commit(pin, message):
+        manifest.write_text(json.dumps({"llvm_hash": pin * 40, "build_number": 1}))
+        git("add", "cmake")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    before = commit("a", "Initial pin")
+    amd_manifest = manifest.with_name("meta-amd-llvm-info.json")
+    amd_manifest.write_text(json.dumps({"llvm_hash": "c" * 40, "build_number": 1}))
+    after = commit("b",
+                   "[triton][beta] [Cherry-pick][BUNDLE] Cherry-pick 4 upstream(#1 #2 #3 #4) (#123)\n\nPicked (4):")
+    monkeypatch.setattr(dash, "REPO_ROOT", repo)
     source = tmp_path / "summaries"
     source.mkdir()
-    for i, value in enumerate([100, 80, 80, 100, 100]):
-        case = {**timed("x", value), "direction": "fwd", "dtype": "bf16", "speedup": 1, "ref_tflops": 100, "notes": []}
-        night = bench_night(f"2026110{i + 1}", "a" * 40, case, driver="570" if i < 3 else "575")
-        night["schema"] = 2
-        (source / f"{night['date']}.b200.json").write_text(json.dumps(night))
+    for platform in ("h100", "mi350"):
+        write_event_night(source, platform, "20261208", before, event_case("x"))
+        write_event_night(source, platform, "20261209", after, *([event_case("x")] if platform == "h100" else []))
+        write_event_night(source, platform, "20261210", after, event_case("x"))
+    write_event_night(source, "b200", "20261208", "f" * 40, event_case("x"))
+    write_event_night(source, "b200", "20261209", after, event_case("x"))
+    output = tmp_path / "site"
+    dash.render(SimpleNamespace(source=str(source), outdir=str(output)))
+    payload = json.JSONDecoder().raw_decode((output / "index.html").read_text().split("const RAW = ", 1)[1])[0]
+    rows = payload["annotations"]
+    assert {row["kind"] for row in rows} == {"llvm", "upstream"}
+    assert len(rows) == 2
+    for row in rows:
+        assert row["source"] == "ci" and row["date"] == "20261209"
+        assert row["date_by_platform"] == {"h100": "20261209", "mi350": "20261210"}
+        assert row["commit"] == after and row["pr"] == 123
+
+
+@pytest.mark.parametrize("scenario", ["scopes", "pair", "historical"])
+def test_annotations_drive_the_existing_chart_scope_and_keep_event_evidence(tmp_path, scenario):
+    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not chrome:
+        pytest.skip("Chromium is needed to check annotation navigation")
+    source = tmp_path / "summaries"
+    source.mkdir()
+    for platform in ("h100", "mi350"):
+        for date in ("20261209", "20261210", "20261212"):
+            write_event_night(source, platform, date, "a" * 40, event_case("one"), event_case("two"),
+                              event_case("unrelated"))
+    if scenario == "historical":
+        night = bench_night("20261213", "a" * 40)
+        night.update(platform="mi350", schema=2, ops={})
+        (source / "20261213.mi350.json").write_text(json.dumps(night))
+    pair = {"kind": "regression", "regression_id": "test-mm", "op": "mm", "direction": "fwd", "platform": "mi350"}
+    rows = [
+        {
+            "date": "20261209", "date_by_platform": {"mi350": "20261210"}, "kind": "measurement", "pr": 5593,
+            "baseline_break": True, "title": "L2 read flush"
+        },
+        {
+            "date": "20261210", "platform": "mi350", "op": "mm", "direction": "fwd", "title": "Legacy op PR", "pr": 12,
+            "issues": []
+        },
+        {"date": "20261210", "platform": "mi350", "label": "ENV", "title": "Runner environment"},
+        {
+            **pair, "role": "onset", "date": "20261210", "title": "Measured onset", "issues": [50], "case_keys":
+            ["mm/sm100/one", "mm/sm100/two"]
+        },
+        {
+            **pair, "role": "fix", "date": "20261212", "title": "Only one input recovered", "pr": 31, "case_keys":
+            ["mm/sm100/two"]
+        },
+    ]
+    (source / "annotations.json").write_text(json.dumps(rows))
     site = tmp_path / "site"
     dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
+    script = r'''
+      const q = (s) => document.querySelector(s);
+      const all = (s) => [...document.querySelectorAll(s)];
+      const check = (ok, reason) => { if (!ok) throw Error(reason); };
+      const cases = () => new URLSearchParams(location.hash.slice(1)).getAll('case');
+      const hasMarker = (title) => all('.trend-annotation').some((n) => n.getAttribute('aria-label').includes(title));
+      const click = (s, label) => all(s).find((n) => n.textContent.includes(label)).click();
+    '''
+    if scenario == "scopes":
+        url = "#tab=trending&platform=mi350&ev=20261210"
+        script += r'''
+          check(hasMarker('L2 read flush') && !hasMarker('Legacy op PR'), 'all-op markers must be wide');
+          check(!!q('.annotation-boundary'), 'measurement boundary missing');
+          const op = q('#op'); op.value = 'mm'; op.dispatchEvent(new Event('change'));
+          check(hasMarker('Legacy op PR') && hasMarker('Measured onset'), 'single-op markers missing');
+          const boundaryX = q('.annotation-boundary').getAttribute('x1');
+          check(all('.trend-annotation-line').filter((n) => n.getAttribute('x1') === boundaryX).length === 1, 'same-night marker must not hide the measurement boundary');
+          check(!q('a[href*="/pull/undefined"]') && !!q('a[href$="/issues/50"]'), 'bad source link');
+          click('#trend-annotation-details button', 'View onset');
+          check(cases().join(',') === 'mm/sm100/one,mm/sm100/two', 'expected exactly two input keys');
+          check(all('#trend-legend button').length === 2, 'expected one line per selected input');
+          click('#trend-annotation-details button', 'Restore previous view');
+          check(cases().length === 0 && q('#op').value === 'mm', 'prior chart scope not restored');
+          const fixMarker = all('.trend-annotation').find((n) => n.getAttribute('aria-label').includes('Only one input recovered'));
+          fixMarker.dispatchEvent(new MouseEvent('click'));
+          check(cases().join(',') === 'mm/sm100/two', 'fix marker jumps to its exact case');
+        '''
+    else:
+        url = "#tab=events"
+        script += r'''
+          check(!!q('#tab-events') && !q('#events').hidden, 'Events tab missing');
+          const search = q('#events-search'); search.value = '#5593'; search.dispatchEvent(new Event('input'));
+          check(q('.annotation-boundary-note')?.textContent.includes('not directly comparable'), 'Events must explain the measurement boundary');
+          search.value = '#31'; search.dispatchEvent(new Event('input'));
+          check(all('.annotation-event').length === 1 && all('.annotation-milestone').length === 2, 'pair lost after filtering');
+          check(q('.annotation-event').textContent.includes('partial scope'), 'partial fix must not imply full recovery');
+          click('.annotation-event button', 'View fix');
+          check(q('#platform').value === 'mi350' && cases().join(',') === 'mm/sm100/two', 'fix must open only its own input');
+          check(q('#trend-annotation-details h2').textContent.includes('2026-12-12'), 'fix date lost');
+          q('#tab-events').click();
+          check(q('#events-search').value === '#31', 'Events filter not preserved');
+        '''
+    page = site / "index.html"
+    page.write_text(page.read_text().replace(
+        "</body>", "<script>try {\n" + script +
+        "document.body.dataset.test = 'passed';\n} catch (e) {document.body.dataset.test = e.message;}\n</script></body>"
+    ))
     result = subprocess.run([
         chrome,
         "--headless",
@@ -383,50 +565,11 @@ def test_episode_plot_does_not_use_measurements_from_a_later_context(tmp_path, m
         "--disable-gpu",
         "--disable-background-networking",
         f"--user-data-dir={tmp_path / 'chrome'}",
-        "--virtual-time-budget=1500",
         "--dump-dom",
-        (site / "index.html").as_uri() + "#tab=episodes",
+        page.as_uri() + url,
     ], capture_output=True, text=True, check=True, timeout=30)
-    assert "last joint point 2026-11-03: −20.0%" in result.stdout
-    assert re.search(r'<span class="ep-b ep-b-warn">[^<]*unresolved[^<]*</span>', result.stdout)
-    assert not re.search(r'(?:cx|cy|points)="[^"]*(?:NaN|Infinity)', result.stdout)
-
-
-@pytest.mark.parametrize("values,expected_text,lift_count", [
-    ([100, 120, 120, 80], "latest downturn · awaiting confirmation", 1),
-    ([100, 120, 120, 150, 150], "1 input · 1 op(s) · 1 GPU(s)", 2),
-])
-def test_lift_summaries_distinguish_current_measurements_and_unique_inputs(tmp_path, monkeypatch, values, expected_text,
-                                                                           lift_count):
-    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        pytest.skip("Chromium is needed to check episode summaries")
-    monkeypatch.setattr(dash, "commits", lambda a, b: [])
-    source = tmp_path / "summaries"
-    source.mkdir()
-    for i, value in enumerate(values):
-        case = {**timed("x", value), "direction": "fwd", "dtype": "bf16", "speedup": 1, "ref_tflops": 100, "notes": []}
-        night = bench_night(f"2026110{i + 1}", "a" * 40, case)
-        night["schema"] = 2
-        (source / f"{night['date']}.b200.json").write_text(json.dumps(night))
-    site = tmp_path / "site"
-    dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
-    result = subprocess.run([
-        chrome,
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-background-networking",
-        f"--user-data-dir={tmp_path / 'chrome'}",
-        "--virtual-time-budget=1500",
-        "--dump-dom",
-        (site / "index.html").as_uri() + "#tab=episodes",
-    ], capture_output=True, text=True, check=True, timeout=30)
-    section = re.search(
-        r'<div class="tiles ep-tiles" id="ep-tiles">(.*?)<div id="ep-sections">(.*?)</section>\s*</div>', result.stdout,
-        re.S)
-    assert section is not None and expected_text in section.group(0)
-    assert f'<div class="k">Lifts</div><div class="v">{lift_count}</div>' in section.group(1)
+    match = re.search(r'<body[^>]*data-test="([^"]+)"', result.stdout)
+    assert match and match.group(1) == "passed", match.group(1) if match else result.stderr
 
 
 def test_historical_episode_inputs_remain_addressable_after_an_op_disappears(monkeypatch):
@@ -439,3 +582,215 @@ def test_historical_episode_inputs_remain_addressable_after_an_op_disappears(mon
     row = p["episodes"][0]["rows"][0]
     assert p["episode_cases"]["mm"][row["case"]][3] == case["key"]
     assert row["last"] == 2 and row["recovered"] is None
+
+
+def test_archive_preserves_same_day_attempts_and_rejects_mismatched_overwrite(tmp_path, monkeypatch):
+    shards = {}
+    q4_tag = f"{dash.ARCHIVE_TAG}-2026-q4"
+
+    def fake_sh(*cmd):
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{dash.hashlib.sha256(b).hexdigest()}"}
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 1)]
+            })
+        if cmd[:3] == ("gh", "release", "create") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            shards.setdefault(cmd[3], {})
+            return ""
+        if cmd[:3] == ("gh", "release", "upload") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag, path = cmd[3], cmd[4]
+            name = os.path.basename(path)
+            if "--clobber" not in cmd and name in shards[tag]:
+                raise AssertionError(f"clobbered immutable asset {name}")
+            shards[tag][name] = open(path, "rb").read()
+            return ""
+        if cmd[:3] == ("gh", "release", "download") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag = cmd[3]
+            name = cmd[cmd.index("--pattern") + 1]
+            target = cmd[cmd.index("--dir") + 1]
+            open(os.path.join(target, name), "wb").write(shards[tag][name])
+            return ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(dash, "sh", fake_sh)
+    first = tmp_path / "attempt1.json"
+    second = tmp_path / "attempt2.json"
+    first.write_text(json.dumps({**bench_night("20261214", "a" * 40, timed("x", 99)), "schema": 2}))
+    second.write_text(json.dumps({**bench_night("20261214", "a" * 40, timed("x", 100)), "schema": 2}))
+
+    dash.archive(SimpleNamespace(summary=str(first), run_id="100", run_attempt="1", no_canonical=False))
+    dash.archive(SimpleNamespace(summary=str(second), run_id="100", run_attempt="2", no_canonical=False))
+    dash.archive(SimpleNamespace(summary=str(second), run_id="100", run_attempt="2", no_canonical=False))
+    with pytest.raises(SystemExit):
+        dash.archive(SimpleNamespace(summary=str(first), run_id="100", run_attempt="2", no_canonical=False))
+
+    names = sorted(shards[q4_tag])
+    assert "20261214.b200.run100.attempt1.json" in names
+    assert "20261214.b200.run100.attempt2.json" in names
+    canonical = json.loads(shards[q4_tag]["canonical.b200.2026-q4.json"])
+    assert canonical["20261214"]["asset"] == "20261214.b200.run100.attempt2.json"
+
+
+def test_prune_refuses_unverified_or_corrupt_archive_and_prunes_verified_stale_nights(monkeypatch):
+    hot_bytes = {
+        "20260930.h100.json": b'{"date":"20260930","v":0}',
+        "20261001.h100.json": b'{"date":"20261001","v":1}',
+        "20261002.h100.json": b'{"date":"20261002","v":2}',
+    }
+    sha = lambda b: dash.hashlib.sha256(b).hexdigest()
+    shards = {}
+    deleted = []
+
+    def fake_sh(*cmd):
+        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.TAG}"):
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
+                           for i, (n, b) in enumerate(sorted(hot_bytes.items()), 10)]
+            })
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 100)]
+            })
+        if cmd[:4] == ("gh", "api", "-X", "DELETE"):
+            deleted.append(int(cmd[4].rsplit("/", 1)[-1]))
+            return ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(dash, "sh", fake_sh)
+    with pytest.raises(SystemExit):
+        dash.prune(SimpleNamespace(keep=2))
+    assert deleted == []
+
+    q3_tag = f"{dash.ARCHIVE_TAG}-2026-q3"
+    archived_name = "20260930.h100.run1.attempt1.json"
+    shards[q3_tag] = {archived_name: b"corrupt"}
+    with pytest.raises(SystemExit):
+        dash.prune(SimpleNamespace(keep=2))
+    assert deleted == []
+
+    shards[q3_tag][archived_name] = hot_bytes["20260930.h100.json"]
+    dash.prune(SimpleNamespace(keep=2))
+    assert deleted == [10]
+
+
+def test_read_archive_replays_over_60_nights_while_hot_read_stays_bounded(tmp_path):
+    hot = tmp_path / "hot"
+    arch = tmp_path / "archive"
+    hot.mkdir()
+    arch.mkdir()
+    canonical = {}
+    for i in range(65):
+        date = f"2026{10 + i // 30:02d}{1 + i % 30:02d}"
+        night = {**bench_night(date, "a" * 40, timed("x", 100 - i * 0.1)), "platform": "h100", "schema": 2}
+        name = dash.archive_asset_name(date, "h100", i + 1, 1)
+        (arch / name).write_text(json.dumps(night))
+        canonical[date] = {"asset": name, "sha256": dash.file_sha256(arch / name)}
+        if i >= 5:
+            (hot / f"{date}.h100.json").write_text(json.dumps(night))
+    alt = {**bench_night("20261001", "a" * 40, timed("x", 95)), "platform": "h100", "schema": 2}
+    (arch / dash.archive_asset_name("20261001", "h100", 1, 2)).write_text(json.dumps(alt))
+    (arch / dash.canonical_name("h100", "2026-q4")).write_text(json.dumps(canonical))
+
+    assert len(dash.read_summaries(str(hot))["h100"]) == 60
+    replayed = dash.read_archive(str(arch))["h100"]
+    assert len(replayed) == 65
+    assert replayed[0]["ops"]["mm"]["cases"][0]["tlx_tflops"] == 100
+    assert len(dash.read_archive(str(arch), all_attempts=True)["h100"]) == 66
+
+
+def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unblocks_prune(tmp_path, monkeypatch):
+    hot_assets = {
+        "20260930.h100.json":
+        json.dumps({**bench_night("20260930", "a" * 40, timed("x", 90)), "platform": "h100", "schema": 2}).encode(),
+        "20261001.h100.json":
+        json.dumps({**bench_night("20261001", "b" * 40, timed("x", 95)), "platform": "h100", "schema": 2}).encode(),
+    }
+    sha = lambda b: dash.hashlib.sha256(b).hexdigest()
+    q3_tag = f"{dash.ARCHIVE_TAG}-2026-q3"
+    q4_tag = f"{dash.ARCHIVE_TAG}-2026-q4"
+    # Pre-seed 20261001 as an already-archived run/attempt with no canonical entry yet (e.g. archive --no-canonical).
+    shards = {q4_tag: {"20261001.h100.run200.attempt1.json": hot_assets["20261001.h100.json"]}}
+    hot_downloads = []
+    deleted = []
+
+    def fake_sh(*cmd):
+        if cmd[:2] == ("gh", "api") and cmd[2].endswith(f"/releases/tags/{dash.TAG}"):
+            return json.dumps({
+                "assets": [{
+                    "id": i,
+                    "name": n,
+                    # Omit GitHub digest on 20260930 to verify backfill no-redownload and prune fallback.
+                    "digest": None if n == "20260930.h100.json" else f"sha256:{sha(b)}",
+                } for i, (n, b) in enumerate(sorted(hot_assets.items()), 10)]
+            })
+        if cmd[:2] == ("gh", "api") and f"/releases/tags/{dash.ARCHIVE_TAG}-" in cmd[2]:
+            tag = cmd[2].rsplit("/", 1)[-1]
+            if tag not in shards:
+                raise subprocess.CalledProcessError(1, cmd, stderr="Not Found")
+            return json.dumps({
+                "assets": [{"id": i, "name": n, "digest": f"sha256:{sha(b)}"}
+                           for i, (n, b) in enumerate(sorted(shards[tag].items()), 100)]
+            })
+        if cmd[:3] == ("gh", "release", "create") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            shards.setdefault(cmd[3], {})
+            return ""
+        if cmd[:3] == ("gh", "release", "download"):
+            tag = cmd[3]
+            name = cmd[cmd.index("--pattern") + 1]
+            target = cmd[cmd.index("--dir") + 1]
+            if tag == dash.TAG:
+                hot_downloads.append(name)
+            src = hot_assets if tag == dash.TAG else shards[tag]
+            open(os.path.join(target, name), "wb").write(src[name])
+            return ""
+        if cmd[:3] == ("gh", "release", "upload") and cmd[3].startswith(f"{dash.ARCHIVE_TAG}-"):
+            tag, path = cmd[3], cmd[4]
+            name = os.path.basename(path)
+            if "--clobber" not in cmd and name in shards[tag]:
+                raise AssertionError(f"clobbered {name}")
+            shards[tag][name] = open(path, "rb").read()
+            return ""
+        if cmd[:4] == ("gh", "api", "-X", "DELETE"):
+            deleted.append(int(cmd[4].rsplit("/", 1)[-1]))
+            return ""
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(dash, "sh", fake_sh)
+    dash.backfill(SimpleNamespace(dry_run=True))
+    assert q3_tag not in shards and list(shards[q4_tag]) == ["20261001.h100.run200.attempt1.json"]
+
+    dash.backfill(SimpleNamespace(dry_run=False))
+    expected_q3 = dash.legacy_archive_asset_name("20260930", "h100", sha(hot_assets["20260930.h100.json"]))
+    assert expected_q3 in shards[q3_tag]
+    canonical_q3 = json.loads(shards[q3_tag]["canonical.h100.2026-q3.json"])
+    assert canonical_q3["20260930"]["legacy"] is True and "run_id" not in canonical_q3["20260930"]
+
+    # Re-running backfill must not re-download even the digest-less hot asset.
+    hot_downloads.clear()
+    dash.backfill(SimpleNamespace(dry_run=False))
+    assert hot_downloads == []
+
+    # Already-archived 20261001 must NOT get a duplicate legacy asset and must preserve run_id/run_attempt provenance.
+    assert not any(".legacy." in n for n in shards[q4_tag])
+    canonical_q4 = json.loads(shards[q4_tag]["canonical.h100.2026-q4.json"])
+    assert canonical_q4["20261001"]["asset"] == "20261001.h100.run200.attempt1.json"
+    assert canonical_q4["20261001"]["run_id"] == "200" and canonical_q4["20261001"]["run_attempt"] == "1"
+
+    # Downloading both quarterly shards into one directory replays cleanly with zero duplicates and satisfies prune
+    # even if canonical later advances to a newer attempt.
+    for assets in shards.values():
+        for n, b in assets.items():
+            (tmp_path / n).write_bytes(b)
+    assert len(dash.read_archive(str(tmp_path))["h100"]) == 2
+    assert len(dash.read_archive(str(tmp_path), all_attempts=True)["h100"]) == 2
+    canonical_q3["20260930"] = {"asset": "20260930.h100.run99.attempt2.json", "sha256": "0" * 64}
+    shards[q3_tag]["canonical.h100.2026-q3.json"] = json.dumps(canonical_q3).encode()
+    dash.prune(SimpleNamespace(keep=1))
+    assert deleted == [10]

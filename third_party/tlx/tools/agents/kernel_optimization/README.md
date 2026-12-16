@@ -183,7 +183,7 @@ gates, tuning is not run.
 `--arch` and `--target-name` select a manifest-backed bundle under
 `decision_maker/targets/<vendor>/<arch>/<target-name>`. `--target-name` defaults to the
 kernel filename stem; use it when an implementation-specific filename such as
-`amd_gemm_warp_pipeline.py` should use the generic `gemm` target contract. `harness`,
+`amd_gemm_warp_pipeline_gfx950.py` should use the generic `gemm` target contract. `harness`,
 `cases`, and `target` can also be passed explicitly.
 
 `--prior-run` accepts a completed output directory or its `experiments.json`. It
@@ -319,7 +319,7 @@ For an initial AMD smoke run, disable automatic commits and use a small search b
 ```bash
 python -m third_party.tlx.tools.agents.kernel_optimization.decision_maker.cli \
   --task authoring \
-  --kernel third_party/tlx/tutorials/amd_gemm_warp_pipeline.py \
+  --kernel third_party/tlx/tutorials/amd_gemm_warp_pipeline_gfx950.py \
   --arch gfx950 --target-name gemm \
   --output-dir /tmp/tlx-agent-gfx950 \
   --max-rounds 1 --candidates-per-round 1 \
