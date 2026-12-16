@@ -6,12 +6,18 @@ as of the cut time is success; cancelled runs are ignored.
 from __future__ import annotations
 
 _VERDICT = ("success", "failure", "timed_out")
+_GPU_PLATFORMS = ("h100", "mi350", "b200")
+
+
+def required_gpu_checks(skip_platforms):
+    paused = {name.strip().lower() for name in skip_platforms.split(",")}
+    return tuple(f"{platform}-tlx-test" for platform in _GPU_PLATFORMS if platform not in paused)
 
 
 def canonical_check_name(name):
     # Reusable GPU workflows prefix check names with their caller job. Accept
     # both forms so the rollout can still select commits tested before it.
-    for platform in ("h100", "b200", "mi350"):
+    for platform in _GPU_PLATFORMS:
         if name == f"{platform} / {platform}-tlx-test":
             return f"{platform}-tlx-test"
     return name

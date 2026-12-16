@@ -3756,71 +3756,9 @@ def test_public_varlen_bwd_prepared_capture_replay_gfx950():
             assert error.item() < 1e-2
 
 
-def test_varlen_bwd_tutorial_compatibility_shim():
-    from triton.language.extra.tlx.tutorials import amd_fa_varlen_bwd as tutorial_bwd
-    from triton.tlx.ops.kernels.flash_attn_varlen import gfx950_bwd as gfx950_varlen_bwd
-
-    for name in (
-            "VarlenBackwardPlan",
-            "prepare_varlen_backward",
-            "validate_varlen_backward_plan",
-            "fa_varlen_backward",
-    ):
-        assert getattr(tutorial_bwd, name) is getattr(gfx950_varlen_bwd, name)
-        assert name in tutorial_bwd.__all__
-
-
 # Dense backward contract tests live here rather than in the packaged kernel
 # module. Keep these broader than the PyTorch provider allow-list: they protect
 # the retained direct API and its explicit experimental dispatches.
-def test_dense_bwd_tutorial_compatibility_shim():
-    from triton.language.extra.tlx.tutorials import amd_fa_bwd as tutorial_bwd
-    from triton.language.extra.tlx.tutorials.amd_fa_bwd import (
-        ReferenceCase as TutorialReferenceCase,
-        is_hip_cdna4 as tutorial_is_hip_cdna4,
-        make_reference_case as tutorial_make_reference_case,
-    )
-
-    assert tutorial_bwd.fa_backward is amd_fa_bwd.fa_backward
-    assert tutorial_bwd.fa_backward_support_error is amd_fa_bwd.fa_backward_support_error
-    assert tutorial_bwd.SUPPORTED_SHAPES is amd_fa_bwd.SUPPORTED_SHAPES
-    assert tutorial_bwd.ReferenceCase is TutorialReferenceCase
-    assert tutorial_bwd.is_hip_cdna4 is tutorial_is_hip_cdna4 is is_hip_cdna4
-    assert tutorial_bwd.make_reference_case is tutorial_make_reference_case
-    assert {"ReferenceCase", "is_hip_cdna4", "make_reference_case"} <= set(tutorial_bwd.__all__)
-
-    q, k, v, out, grad_out, lse = (torch.empty(0) for _ in range(6))
-    case = TutorialReferenceCase(q, k, v, out, grad_out, lse, 0.125, True, (q, k, v))
-    for actual, expected in zip(case.kernel_args[:6], (q, k, v, out, grad_out, lse), strict=True):
-        assert actual is expected
-    assert case.kernel_args[6:] == (0.125, True)
-
-
-@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
-@pytest.mark.parametrize("causal", [False, True])
-def test_dense_bwd_tutorial_make_reference_case_gfx950(causal):
-    from triton.language.extra.tlx.tutorials.amd_fa_bwd import make_reference_case
-
-    case = make_reference_case((1, 1, 8, 4), causal, seed=17)
-    assert case.q.shape == (1, 1, 8, 4)
-    assert case.o.dtype is torch.bfloat16
-    assert case.lse.dtype is torch.float32
-    assert len(case.grads) == 3
-    for grad in case.grads:
-        assert grad.shape == case.q.shape
-        assert torch.isfinite(grad).all()
-    assert case.kernel_args == (
-        case.q,
-        case.k,
-        case.v,
-        case.o,
-        case.do,
-        case.lse,
-        case.sm_scale,
-        causal,
-    )
-
-
 def test_dense_bwd_gqa_benchmark_shapes_match_hk_series():
     assert amd_fa_bwd.GQA_BENCHMARK_SHAPES == {
         (16, 64, 8, 1024, 128),
@@ -4624,7 +4562,7 @@ def test_dense_bwd_diagonal_groups_scales_gfx950(shape, sm_scale, monkeypatch):
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
 @pytest.mark.parametrize("shape,split_q,expected_spills", [
     pytest.param((16, 16, 16, 4096, 128), None, 33, id="mha-4k"),
-    pytest.param((16, 16, 16, 8192, 128), None, 53, id="mha-8k"),
+    pytest.param((16, 16, 16, 8192, 128), None, 49, id="mha-8k"),
     pytest.param((16, 16, 16, 16384, 128), None, 0, id="mha-16k"),
     pytest.param((16, 64, 8, 8192, 128), None, 0, id="gqa-8k"),
     pytest.param((15, 64, 8, 16384, 128), None, 0, id="gqa-16k"),

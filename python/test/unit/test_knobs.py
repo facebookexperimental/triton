@@ -363,6 +363,27 @@ def test_nvidia_register_pressure_scheduler_concurrent():
     assert results == [expected[policy] for policy in scheduling_policies]
 
 
+def test_mir_swap_knobs_invalidate_cache_key(monkeypatch):
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    for var in ("TRITON_SWAP_MIR", "TRITON_SWAP_MIR_ENABLE_MISCHED"):
+        monkeypatch.delenv(var, raising=False)
+    unswapped = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR", "/mir/a")
+    swapped_a = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR", "/mir/b")
+    swapped_b = get_cache_invalidating_env_vars()
+
+    monkeypatch.setenv("TRITON_SWAP_MIR_ENABLE_MISCHED", "1")
+    misched = get_cache_invalidating_env_vars()
+
+    # Compared the way get_cache_key() consumes them.
+    keys = {str(sorted(env.items())) for env in (unswapped, swapped_a, swapped_b, misched)}
+    assert len(keys) == 4
+
+
 def _loop_strength_reduction_kernel():
     from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
@@ -997,3 +1018,18 @@ def test_autotune_warmup_rep_scope(fresh_knobs, monkeypatch):
 
     assert fresh_knobs.autotuning.warmup == 10
     assert fresh_knobs.autotuning.rep == 40
+
+
+@pytest.mark.parametrize("version, extra, expected", [
+    ("12.8", [], []),
+    ("13.0", [], ["--regAllocOptLevel=2"]),
+    ("13.1", [], ["--regAllocOptLevel=2"]),
+    ("13.2", [], []),
+    ("13.5", [], []),
+    ("14.0", [], []),
+    ("13.0", ["--regAllocOptLevel=4"], []),
+])
+def test_ptxas_reg_alloc_workaround_only_on_affected_ptxas(version, extra, expected):
+    from triton.backends.nvidia.compiler import ptxas_reg_alloc_workaround
+
+    assert ptxas_reg_alloc_workaround(version, extra) == expected

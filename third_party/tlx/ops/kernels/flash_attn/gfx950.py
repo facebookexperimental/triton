@@ -262,7 +262,23 @@ class SoftmaxState:
         MASK_STEPS: tl.constexpr,
         IS_CAUSAL: tl.constexpr,
     ):
-        if MASK_STEPS:
+        if QK_SCALE > 0:
+            # A positive scale commutes with the row max, so scale the max
+            # instead of the tile: the exponent's multiply and subtract then
+            # contract into one FMA per score instead of a VOP3 multiply, a
+            # max and a VOP3 subtract.
+            qk_m = qk
+            if MASK_STEPS:
+                kn = start_n + offs_n
+                if IS_CAUSAL:
+                    qk_m = tl.where(offs_m[:, None] + DIAG_OFFSET >= kn[None, :], qk_m, float("-inf"))
+                qk_m = tl.where(kn[None, :] < N_CTX, qk_m, float("-inf"))
+            m_ij = SoftmaxState._row_max(qk_m) * QK_SCALE
+            m_new = tl.maximum(self.m_i, m_ij, propagate_nan=tl.PropagateNan.ALL)
+            # fp contraction is off by default in this Triton, so spell the FMA.
+            p = tl.math.exp2(tl.fma(qk_m, QK_SCALE, -m_new[:, None]))
+            alpha = tl.math.exp2(self.m_i - m_new)
+        elif MASK_STEPS:
             qk_sm = qk * QK_SCALE
             kn = start_n + offs_n
             if IS_CAUSAL:
@@ -328,10 +344,10 @@ class SoftmaxState:
         qk_4, qk_5 = _split_cols(qk_c)
         qk_6, qk_7 = _split_cols(qk_d)
         m_i = tlx.release_layout(state.m_i)[:, None]
-        p_0 = tl.math.exp2(qk_0 * QK_SCALE - m_i)
-        p_1 = tl.math.exp2(qk_1 * QK_SCALE - m_i)
-        p_2 = tl.math.exp2(qk_2 * QK_SCALE - m_i)
-        p_3 = tl.math.exp2(qk_3 * QK_SCALE - m_i)
+        p_0 = tl.math.exp2(tl.fma(qk_0, QK_SCALE, -m_i))
+        p_1 = tl.math.exp2(tl.fma(qk_1, QK_SCALE, -m_i))
+        p_2 = tl.math.exp2(tl.fma(qk_2, QK_SCALE, -m_i))
+        p_3 = tl.math.exp2(tl.fma(qk_3, QK_SCALE, -m_i))
         p_01 = _concat_cols(p_0, p_1)
         p_23 = _concat_cols(p_2, p_3)
         return (
@@ -358,7 +374,10 @@ class SoftmaxState:
     def vec1_lazy_max(self, qk, QK_SCALE: tl.constexpr):
         """Advance the lazy softmax frame while retaining the score tile."""
         LAZY_RESCALE_THRESHOLD: tl.constexpr = 8.0
-        m_ij = SoftmaxState._row_max(qk * QK_SCALE)
+        if QK_SCALE > 0:
+            m_ij = SoftmaxState._row_max(qk) * QK_SCALE
+        else:
+            m_ij = SoftmaxState._row_max(qk * QK_SCALE)
         score_delta = m_ij - self.m_i
         advance = score_delta > LAZY_RESCALE_THRESHOLD
         m_new = tl.where(advance, m_ij, self.m_i)
@@ -367,7 +386,10 @@ class SoftmaxState:
     @triton.jit
     def vec1_lazy_max_threshold(self, qk, QK_SCALE: tl.constexpr, THRESHOLD: tl.constexpr):
         """Advance the lazy frame using a diagonal-specific threshold."""
-        m_ij = SoftmaxState._row_max(qk * QK_SCALE)
+        if QK_SCALE > 0:
+            m_ij = SoftmaxState._row_max(qk) * QK_SCALE
+        else:
+            m_ij = SoftmaxState._row_max(qk * QK_SCALE)
         score_delta = m_ij - self.m_i
         advance = score_delta > THRESHOLD
         m_new = tl.where(advance, m_ij, self.m_i)
@@ -375,7 +397,7 @@ class SoftmaxState:
 
     @triton.jit
     def vec1_lazy_exp(self, qk, QK_SCALE: tl.constexpr):
-        return tl.math.exp2(qk * QK_SCALE - self.m_i[:, None])
+        return tl.math.exp2(tl.fma(qk, QK_SCALE, -self.m_i[:, None]))
 
     @triton.jit
     def vec1_lazy_exp_split(self, qk, QK_SCALE: tl.constexpr):
@@ -399,11 +421,11 @@ class SoftmaxState:
         # the split.  Release the row-state pin before broadcasting so the
         # elementwise probability work follows that fragment layout.
         m_i = tlx.release_layout(self.m_i)[:, None]
-        p_0 = tl.math.exp2(qk_0 * QK_SCALE - m_i)
-        p_1 = tl.math.exp2(qk_1 * QK_SCALE - m_i)
-        p_2 = tl.math.exp2(qk_2 * QK_SCALE - m_i)
-        p_3 = tl.math.exp2(qk_3 * QK_SCALE - m_i)
-        p_4 = tl.math.exp2(qk_4 * QK_SCALE - m_i)
+        p_0 = tl.math.exp2(tl.fma(qk_0, QK_SCALE, -m_i))
+        p_1 = tl.math.exp2(tl.fma(qk_1, QK_SCALE, -m_i))
+        p_2 = tl.math.exp2(tl.fma(qk_2, QK_SCALE, -m_i))
+        p_3 = tl.math.exp2(tl.fma(qk_3, QK_SCALE, -m_i))
+        p_4 = tl.math.exp2(tl.fma(qk_4, QK_SCALE, -m_i))
         p_01 = _concat_cols(p_0, p_1)
         p_23 = _concat_cols(p_2, p_3)
         return LazyProbabilityState(_concat_cols(p_01, p_23), p_4, qk_5, qk_6, qk_7)
@@ -424,9 +446,9 @@ class SoftmaxState:
     ):
         """Finish the deferred three eighths of P in the next DOT1 phase."""
         m_i = tlx.release_layout(self.m_i)[:, None]
-        p_5 = tl.math.exp2(p_state.qk_5 * QK_SCALE - m_i)
-        p_6 = tl.math.exp2(p_state.qk_6 * QK_SCALE - m_i)
-        p_7 = tl.math.exp2(p_state.qk_7 * QK_SCALE - m_i)
+        p_5 = tl.math.exp2(tl.fma(p_state.qk_5, QK_SCALE, -m_i))
+        p_6 = tl.math.exp2(tl.fma(p_state.qk_6, QK_SCALE, -m_i))
+        p_7 = tl.math.exp2(tl.fma(p_state.qk_7, QK_SCALE, -m_i))
         p_45 = _concat_cols(p_state.p_4, p_5)
         p_67 = _concat_cols(p_6, p_7)
         p = _concat_cols(p_state.p_0123, _concat_cols(p_45, p_67))
@@ -460,10 +482,10 @@ class SoftmaxState:
     ):
         """Finish four deferred score fragments from the BM128 prefix."""
         m_i = tlx.release_layout(self.m_i)[:, None]
-        p_4 = tl.math.exp2(p_state.p_4 * QK_SCALE - m_i)
-        p_5 = tl.math.exp2(p_state.qk_5 * QK_SCALE - m_i)
-        p_6 = tl.math.exp2(p_state.qk_6 * QK_SCALE - m_i)
-        p_7 = tl.math.exp2(p_state.qk_7 * QK_SCALE - m_i)
+        p_4 = tl.math.exp2(tl.fma(p_state.p_4, QK_SCALE, -m_i))
+        p_5 = tl.math.exp2(tl.fma(p_state.qk_5, QK_SCALE, -m_i))
+        p_6 = tl.math.exp2(tl.fma(p_state.qk_6, QK_SCALE, -m_i))
+        p_7 = tl.math.exp2(tl.fma(p_state.qk_7, QK_SCALE, -m_i))
         p_45 = _concat_cols(p_4, p_5)
         p_67 = _concat_cols(p_6, p_7)
         p = _concat_cols(p_state.p_0123, _concat_cols(p_45, p_67))
@@ -772,11 +794,11 @@ def _attn_dot_qk_step8_vec2(
     qk = tl.dot(q4, k4, qk)
 
     m_i = tlx.release_layout(state.m_i)[:, None]
-    p5 = tl.math.exp2(p_state.qk_5 * QK_SCALE - m_i)
+    p5 = tl.math.exp2(tl.fma(p_state.qk_5, QK_SCALE, -m_i))
     qk = tl.dot(q5, k5, qk)
-    p6 = tl.math.exp2(p_state.qk_6 * QK_SCALE - m_i)
+    p6 = tl.math.exp2(tl.fma(p_state.qk_6, QK_SCALE, -m_i))
     qk = tl.dot(q6, k6, qk)
-    p7 = tl.math.exp2(p_state.qk_7 * QK_SCALE - m_i)
+    p7 = tl.math.exp2(tl.fma(p_state.qk_7, QK_SCALE, -m_i))
 
     p45 = _concat_cols(p_state.p_4, p5)
     p67 = _concat_cols(p6, p7)
@@ -2065,6 +2087,9 @@ def _attn_cluster_tile(
 ):
     CLUSTER_PIPELINE_STAGES: tl.constexpr = 4
     _LN_2: tl.constexpr = 0.6931471805599453
+    # Keys the compile cache to the SoftmaxState revision (aggregate method
+    # bodies are not part of the JIT dependency hash).
+    _SOFTMAX_REV: tl.constexpr = 1
     if USE_I64_OFFSETS:
         stride_qz, stride_qh, stride_qm, stride_qk = _i64_strides(stride_qz, stride_qh, stride_qm, stride_qk)
         stride_kz, stride_kh, stride_kn, stride_kk = _i64_strides(stride_kz, stride_kh, stride_kn, stride_kk)
