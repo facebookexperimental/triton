@@ -160,6 +160,9 @@ static unsigned getTensorNumI32Regs(RankedTensorType ty) {
 static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
                                                WarpSpecializeOp wsOp,
                                                RunPipelineFn runPipeline) {
+  // The warp budget below does not count replicas.
+  if (wsOp.getPartitionNumReplicas())
+    return success();
   // Extremely rough estimate of the number of registers needed per partition.
   // For each partition, get the number of i32 registers used by the largest
   // tensor value.

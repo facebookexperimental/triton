@@ -175,8 +175,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A used atomic result may not have duplicates: #pl broadcasts a lane bit.
-#pl = #ttg.linear<{register = [[0, 1], [0, 2], [8, 0], [0, 32]], lane = [[0, 4], [0, 8], [0, 16], [1, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [16, 96]}>
+// A used atomic result may not have warp duplicates: #pl broadcasts a warp bit.
+#pl = #ttg.linear<{register = [[0, 1], [0, 2], [8, 0], [0, 32]], lane = [[0, 4], [0, 8], [0, 16], [1, 0], [4, 0]], warp = [[2, 0], [0, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [16, 96]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @mixed_radix_atomics(%p: !tt.ptr<i32>) {
     %pl = tt.splat %p : !tt.ptr<i32> -> tensor<16x96x!tt.ptr<i32>, #pl>
@@ -423,7 +423,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @mixed_radix_alloc_partitioned() {
     %v = arith.constant dense<0.000000e+00> : tensor<96xf32, #p96>
-    // expected-error @+1 {{NPOT mixed-radix access to a padded, partitioned or partial buffer is not yet supported}}
+    // expected-error @+1 {{NPOT mixed-radix access to a padded or partitioned buffer is not yet supported}}
     %a = ttg.local_alloc %v : (tensor<96xf32, #p96>) -> !ttg.memdesc<96xf32, #part, #smem>
     tt.return
   }
@@ -431,6 +431,64 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   tt.func @mixed_radix_alloc_plain() {
     %v = arith.constant dense<0.000000e+00> : tensor<96xf32, #p96>
     %a = ttg.local_alloc %v : (tensor<96xf32, #p96>) -> !ttg.memdesc<96xf32, #s, #smem>
+    tt.return
+  }
+}
+
+// -----
+
+// A TLX layout anchor forwarding a tensor to another layout is a
+// conversion: the same plan check as ttg.convert_layout applies.
+#p96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [96]}>
+#q96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [[0]], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = [2]}, outDimSizes = [96]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mixed_radix_anchor_to_cross_cta() {
+    %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32, #p96>
+    // expected-error @+1 {{NPOT mixed-radix conversion with a non-singleton block input in the destination layout is not yet supported}}
+    %c = tlx.require_layout %r : tensor<96xi32, #p96> -> tensor<96xi32, #q96>
+    tt.return
+  }
+}
+
+// -----
+
+// The TTG branch of the same anchor check.
+#p96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [96]}>
+#q96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [[0]], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = [2]}, outDimSizes = [96]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mixed_radix_ttg_anchor_to_cross_cta() {
+    %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32, #p96>
+    // expected-error @+1 {{NPOT mixed-radix conversion with a non-singleton block input in the destination layout is not yet supported}}
+    %c = ttg.require_layout %r : tensor<96xi32, #p96> -> tensor<96xi32, #q96>
+    tt.return
+  }
+}
+
+// -----
+
+// An anchor to a non-mixed-radix layout takes the same arm of the
+// anchor plan check as a convert to one.
+#p96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [96]}>
+#blocked96 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mixed_radix_anchor_to_blocked() {
+    %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32, #p96>
+    // expected-error @+1 {{NPOT conversion to or from a non-mixed-radix layout is not yet supported}}
+    %c = tlx.require_layout %r : tensor<96xi32, #p96> -> tensor<96xi32, #blocked96>
+    tt.return
+  }
+}
+
+// -----
+
+// The [2, 2] warpgroup rule in getExactNpotLayout rejects the
+// layout; the parent's verifier accepts this tensor (checked on
+// b13825787209), so the rejection is this diff's.
+#mma_w22 = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [2, 2], instrShape = [16, 8, 16]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mma_w22_tensor() {
+    // expected-error @+1 {{Number of elements must be power-of-two}}
+    %c = arith.constant dense<0.0> : tensor<64x96xf32, #mma_w22>
     tt.return
   }
 }

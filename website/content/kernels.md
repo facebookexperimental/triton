@@ -31,7 +31,7 @@
 
 [Rotated 4-cluster Flash Attention fwd/bwd](third_party/tlx/ops/kernels/flash_attn/gfx950.py)
 
-[Fused addmm + GLU (Gated Linear Unit: out = x + x*y, x = A@B + bias)](third_party/tlx/tutorials/amd_addmm_glu.py)
+[Fused addmm + GLU (Gated Linear Unit: out = x + x*y, x = A@B + bias)](third_party/tlx/ops/kernels/fused/addmm_glu/gfx950.py)
 
 [IKBO Flash Attention (In-Kernel Broadcast Optimization, candidate/user broadcast)](third_party/tlx/tutorials/ikbo/ikbo_fa_triton.py)
 

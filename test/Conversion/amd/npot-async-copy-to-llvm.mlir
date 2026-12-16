@@ -34,7 +34,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
   // CHECK-COUNT-8: rocdl.raw.ptr.buffer.load.async.lds
   // CHECK-NOT: rocdl.raw.ptr.buffer.load.async.lds
   // WAIT-LABEL: @k96_buffer_load
-  // WAIT: amdg.async_wait {{.*}} {num_inst = 6 : i32
+  // WAIT: amdg.async_wait {{.*}} {{.*}}num_inst = 6 : i32
   tt.func @k96_buffer_load(%ptr: !tt.ptr<bf16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
       %d0: !ttg.memdesc<96x64xbf16, #s, #smem, mutable>,
       %d1: !ttg.memdesc<96x64xbf16, #s, #smem, mutable>) {

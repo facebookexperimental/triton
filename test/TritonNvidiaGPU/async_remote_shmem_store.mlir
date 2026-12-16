@@ -223,3 +223,33 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.cluster-dim-x" = 2 : i32, "ttg.cluster-dim-y" = 1 : i32, "ttg.cluster-dim-z" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A replicated value is stored by its owner thread: the st.async is branched
+  // around, not predicated, so consecutive stores of one owner can share one
+  // branch once LLVM merges them.
+  // CHECK-LABEL: async_remote_shmem_store_replicated
+  // CHECK-LLVM-LABEL: llvm.func @async_remote_shmem_store_replicated
+  tt.func @async_remote_shmem_store_replicated(%src: tensor<1x4xi32, #blocked>, %rank: i32) {
+    %dst = ttg.local_alloc : () -> !ttg.memdesc<1x4xi32, #shared, #smem, mutable>
+    %barriers = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #barrier, #smem, mutable>
+    %bar = ttg.memdesc_subslice %barriers[1] : !ttg.memdesc<2xi64, #barrier, #smem, mutable> -> !ttg.memdesc<1xi64, #barrier, #smem, mutable, 2>
+    // CHECK: ttg.async_remote_shmem_store
+    // CHECK-LLVM: %[[OWNER:.*]] = llvm.and {{.*}} : i1
+    // CHECK-LLVM: llvm.cond_br %[[OWNER]], ^[[STORE:bb[0-9]+]], ^[[DONE:bb[0-9]+]]
+    // CHECK-LLVM: ^[[STORE]]:
+    // CHECK-LLVM-NEXT: llvm.inline_asm has_side_effects asm_dialect = att operand_attrs = [] "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [ $0 + 0 ], { $1, $2, $3, $4 }, [ $5 + 0 ];", "r,r,r,r,r,r"
+    // CHECK-LLVM-NEXT: llvm.br ^[[DONE]]
+    // CHECK-LLVM-NOT: @$3 st.async
+    // CHECK-LLVM: llvm.return
+    ttg.async_remote_shmem_store %src, rank %rank, %dst barrier %bar : tensor<1x4xi32, #blocked> -> !ttg.memdesc<1x4xi32, #shared, #smem, mutable> barrier_ty !ttg.memdesc<1xi64, #barrier, #smem, mutable, 2>
+    tt.return
+  }
+}

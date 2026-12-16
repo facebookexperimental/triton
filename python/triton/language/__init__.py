@@ -3,6 +3,7 @@
 
 from . import math
 from . import extra
+from . import fpsan
 # Import TLX features (async_task, async_tasks) for backward compatibility
 from .extra.tlx import async_task, async_tasks
 from .clc import clc_tile_scheduler, ClcTileScheduler
@@ -248,6 +249,7 @@ __all__ = [
     "float8e4b8",
     "float8e5",
     "float8e5b16",
+    "fpsan",
     "floor",
     "fma",
     "full",

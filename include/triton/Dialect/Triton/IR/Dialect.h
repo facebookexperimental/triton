@@ -104,13 +104,10 @@ public:
   // makes the reshape a "nop", i.e. the same GPU threads contain the same
   // elements as before the reshape using legacy layouts.  This is not always
   // possible (in which case we fallback to using LinearLayouts)
-  // If allowReorder is set, an existing value in dstEnc is preferred when it
-  // still yields a non-expensive view.
   // In the future we'll always use LinearLayouts
   virtual LogicalResult
   inferReshapeOpEncoding(ArrayRef<int64_t> srcShape, Attribute srcEnc,
                          ArrayRef<int64_t> dstShape, Attribute &dstEnc,
-                         bool allowReorder,
                          std::optional<Location> loc) const = 0;
 
   // Check if two layouts are structurally the same, even if their names are
@@ -228,6 +225,11 @@ std::optional<std::string>
 getNpotDotSlowReason(Operation *dot, ArrayRef<NpotDotOperandAccess> operands,
                      int numWarps, int threadsPerWarp, int nonKDim,
                      StringRef target);
+
+// The tt.load of dot operand `operand`, directly or through a tt.trans, or
+// null; dim `dim` of its tile is the operand's getNpotDotOperandDim.
+LoadOp getNpotDotOperandLoad(Value operand);
+unsigned getNpotDotOperandDim(Value operand, unsigned dim);
 
 // The same for a global-to-shared async `copy` of mixed-radix `layout`.
 std::optional<std::string>

@@ -1703,7 +1703,7 @@ class HarnessTest(unittest.TestCase):
 
     def test_resolves_gfx950_gemm_harness(self) -> None:
         harness, cases, target = _resolve_harness_paths(
-            Path("amd_gemm_warp_pipeline.py"),
+            Path("amd_gemm_warp_pipeline_gfx950.py"),
             None,
             None,
             None,

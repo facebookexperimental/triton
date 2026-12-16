@@ -15,6 +15,8 @@ constexpr inline llvm::StringLiteral kTMADeferReleaseAttr =
     "ttng.defer_release";
 constexpr inline llvm::StringLiteral kTMABatchedReleaseAttr =
     "ttng.batched_release";
+// Ops allowed between the creates of such a run.
+bool isTensormapReleaseRunMovable(Operation *op);
 constexpr inline int TMA_ALIGN = 128;
 
 inline bool isFp6Padded(Attribute encoding) {
