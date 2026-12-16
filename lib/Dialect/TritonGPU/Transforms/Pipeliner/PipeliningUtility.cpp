@@ -440,15 +440,21 @@ void mlir::triton::moveBarrierInitsToEntryBlock(Value barrierAlloc,
   Block *entry = &func.getFunctionBody().front();
   if (allocOp->getBlock() == entry)
     return;
+  assert(allocOp->getNumOperands() == 0 && "expected an uninitialized alloc");
   SmallVector<Operation *> ops{allocOp};
   for (Operation *user : barrierAlloc.getUsers()) {
+    // An init on the alloc itself would stay behind in the later block.
+    assert(!isa<ttng::InitBarrierOp>(user) &&
+           "expected inits on memdesc_index views");
     auto view = dyn_cast<ttg::MemDescIndexOp>(user);
     if (!view || llvm::none_of(view->getUsers(), [](Operation *u) {
           return isa<ttng::InitBarrierOp>(u);
         }))
       continue;
-    if (Operation *idx = view.getIndex().getDefiningOp())
-      ops.push_back(idx);
+    Operation *idx = view.getIndex().getDefiningOp();
+    assert(idx && idx->getNumOperands() == 0 &&
+           "expected a constant view index");
+    ops.push_back(idx);
     ops.push_back(view);
     for (Operation *u : view->getUsers())
       if (isa<ttng::InitBarrierOp>(u))
