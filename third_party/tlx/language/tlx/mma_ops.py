@@ -505,6 +505,14 @@ def require_layout(
     treat it as fixed. With ``pin=False``, the requirement remains
     optimizer-flexible and may be propagated or materialized as a conversion.
 
+    Pinning a pointer tensor opts its global access out of coalescing: the
+    compiler issues the load, store, atomic, or async global-to-local copy in
+    the pinned layout even when that layout gives poor coalescing or
+    vectorization. The same applies when only the offsets in ``base + offsets``
+    are pinned, because layout reconciliation carries their pin through the
+    pointer addition; call ``tlx.release_layout`` on the offsets first when
+    the pin is only meant for index math.
+
     ``late_address_compute=True`` asks shared-memory-backed layout conversions
     to derive their addresses at this conversion. This is useful for a late
     epilogue conversion whose otherwise-cheap address expressions would remain

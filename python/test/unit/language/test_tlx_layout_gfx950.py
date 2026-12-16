@@ -611,6 +611,32 @@ def test_require_layout_pins_epilogue_store_amd():
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_require_layout_pins_load_pointer_amd():
+    """Global accesses through a pointer tensor pinned via tlx.require_layout
+    are issued in the pinned layout (here the kWidth-8 A-operand ownership of a
+    32x32x16 MFMA) instead of a coalesced blocked layout plus a conversion
+    through LDS on each side."""
+
+    @triton.jit
+    def kernel(x_ptr, y_ptr, L: tl.constexpr):
+        offs = tl.arange(0, 256)[:, None] * 128 + tl.arange(0, 128)[None, :]
+        x = tl.load(tlx.require_layout(x_ptr + offs, L, pin=True))
+        tl.store(tlx.require_layout(y_ptr + offs, L, pin=True), x * 2)
+
+    L = tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2)),
+        stride=((128, 256, 512, 1024, 2048, 8, 4096, 8192, 16384), (1, 2, 4, 16, 32, 64)),
+    )
+    x = torch.randn((256, 128), device=DEVICE, dtype=torch.bfloat16)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, L, num_warps=8)
+    torch.testing.assert_close(y, x * 2, atol=0, rtol=0)
+    amdgcn = compiled.asm["amdgcn"]
+    assert "ds_write" not in amdgcn and "ds_read" not in amdgcn
+    assert re.search(r"(global|buffer)_load_dwordx4", amdgcn)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_pinned_online_softmax_amd():
     """A pinned mfma `tl.dot` result feeds a blocked-init online-softmax
     (max/sub/exp2) and lowers correctly on AMD: the blocked m_i meets the

@@ -53,6 +53,14 @@
     `buffer_store_dwordx4` instead of narrowing it to the MMA-accumulator store,
     without staging the value through LDS.
 
+    Pinning a pointer tensor opts its global access out of coalescing: the
+    compiler issues the load, store, atomic, or async global-to-local copy in
+    the pinned layout even when that layout gives poor coalescing or
+    vectorization. The same applies when only the offsets in `base + offsets`
+    are pinned, because layout reconciliation carries their pin through the
+    pointer addition; call `tlx.release_layout` on the offsets first when the
+    pin is only meant for index math.
+
     Pass `pin=False` for an optimizer-flexible requirement. This emits the
     requested encoding without the `#tlx.user_layout` hard anchor, allowing
     later layout passes to propagate the requirement or materialize a layout

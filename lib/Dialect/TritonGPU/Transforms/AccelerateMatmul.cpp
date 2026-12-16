@@ -1501,13 +1501,19 @@ unsigned getNpotDotBFastDim(DotOp dot) {
   Type elemTy = dot.getA().getType().getElementType();
   if (!elemTy.isF16() && !elemTy.isBF16())
     return 0;
+  Value src = dot.getB();
+  auto trans = src.getDefiningOp<TransOp>();
+  if (trans)
+    src = trans.getSrc();
   unsigned srcFast = 1;
-  if (LoadOp load = getNpotDotOperandLoad(dot.getB())) {
+  if (auto load = src.getDefiningOp<LoadOp>()) {
     ModuleAxisInfoAnalysis axisInfo(dot->getParentOfType<ModuleOp>());
     if (AxisInfo *info = axisInfo.getAxisInfo(load.getPtr()))
       srcFast = getOrderFromContiguity(info->getContiguity())[0];
   }
-  return getNpotDotOperandDim(dot.getB(), srcFast);
+  if (!trans)
+    return srcFast;
+  return llvm::find(trans.getOrder(), srcFast) - trans.getOrder().begin();
 }
 
 // Why BlockedToMMA can't issue `dot` exactly on wgmma, or std::nullopt. Its
