@@ -47,7 +47,8 @@ The **ready barriers** ("full barriers") signal that data is available. The
 **File**: `WSLowerMem.cpp` (`optimizeTMALoads`)
 
 TMA (Tensor Memory Accelerator) barrier fusion is the most common form of
-barrier fusion. When multiple TMA loads share the same dominant consumer
+barrier fusion. At this point TMA producers are buffered
+`nvws.descriptor_load` operations. When multiple loads share the same dominant consumer
 operation (e.g., they all feed into the same MMA), they are fused onto a
 **single mbarrier** with a **single `BarrierExpectOp`** whose byte count is
 the sum of all loads' sizes.
@@ -66,7 +67,8 @@ to their sum, a single barrier wait covers all loads.
    are grouped together. Each group gets a single barrier pair (ready + empty).
 
 2. **Compute combined byte count**: `BarrierExpectOp` is emitted once with
-   the total `txCount` summed across all TMA loads in the group.
+   the `txCount` attributes summed across all NVWS loads in the group. Each
+   count is computed from the descriptor's CTA-local shape.
 
 3. **Issue TMA copies**: All `AsyncTMACopyGlobalToLocalOp` operations in the
    group reference the same ready barrier. The hardware auto-arrives on this
@@ -75,11 +77,82 @@ to their sum, a single barrier wait covers all loads.
 4. **Single wait**: The consumer issues a single `WaitBarrierOp` on the ready
    barrier, which completes when all TMA copies have arrived.
 
+Fused loads must also agree on their issue protocol: a barrier group is either
+entirely ordinary per-CTA loads or entirely cooperative 2-CTA loads. Mixing the
+two would route ordinary completion to the pair leader while computing its
+expected byte count with per-CTA semantics. `optimizeTMALoads` asserts this
+invariant before materializing the shared barrier.
+
+### 2-CTA Cooperative Loads and `TRITON_DISABLE_2CTA_COOPERATIVE_LOADS`
+
+**Files**: `Transform2CTALoads.cpp` (marking), `WSLowerMem.cpp`
+(`optimizeTMALoads`, lowering), `LoadStoreOpToLLVM.cpp` (PTX)
+
+In a 2-CTA kernel (`ctas_per_cga=(2,1,1)`, MMAs with `two_ctas`), each CTA
+issues its own TMA copies into its own SMEM: its A tile, and its half of B
+after `Transform2CTALoads` halves the B descriptor. What differs between the
+two protocols below is only how copy completion is tracked. Data destinations
+and coordinates are the same in both.
+
+**Marking.** At the end of `Transform2CTALoads::runOnOperation`, the pass
+adds the `two_cta_load` unit attribute (`ttng::AttrTwoCTALoadName`) to every
+`tt.descriptor_load` whose result is rank 2. This happens only when all of the
+following hold:
+
+- The module is a physical cluster.
+- The module is not a TLX kernel.
+- The module contains at least one MMAv5 op with `two_ctas`.
+
+The marking is module-wide. It covers every rank-2 tile load, including A
+operands and rank-2 epilogue loads, not only the B operand. Rank-1 loads stay
+unmarked.
+
+**Lowering.** `optimizeTMALoads` reads the attribute per barrier group:
+
+| | Per-CTA (unmarked) | Cooperative (`two_cta_load`) |
+|---|---|---|
+| Completion barrier | The CTA's own ready barrier | The pair leader's ready barrier (`mapBarrierTo2CTALeader`; leader = even cluster rank) |
+| `BarrierExpectOp` | Every CTA expects its own bytes | Only the leader expects, and it expects `2 ×` the summed `txCount` |
+| TMA copy | `AsyncTMACopyGlobalToLocalOp` | Same op with `twoCta` set: `cp.async.bulk.tensor ... .shared::cluster ... .cta_group::2` |
+| Consumer wait | One `WaitBarrierOp` per consumer task | Leader waits. It then relays to the follower with `FenceAsyncSharedOp` plus an `ArriveBarrierOp` on the follower's barrier (`mapBarrierTo2CTAPeer`), and the follower waits on its own barrier. |
+
+**The knob.** If `TRITON_DISABLE_2CTA_COOPERATIVE_LOADS` is set,
+`Transform2CTALoads` skips the marking step entirely, so every load in the
+module takes the per-CTA column. The B-halving transform itself still runs.
+
+| Property | Behavior |
+|---|---|
+| How it is set | Process environment variable, read with `triton::tools::getBoolEnv`. |
+| Legal values | `1`, `true`, or `on` (case-insensitive) disable cooperative loads. Any other value, or unset, leaves them enabled. |
+| Default | Unset: cooperative loads are on for every 2-CTA module. |
+| Granularity | Whole module. There is no per-load or per-config control. |
+| Cache key | Listed in `CACHE_INVALIDATING_ENV_VARS` (`include/triton/Tools/Sys/GetEnv.h`). |
+| Resources | No SMEM, TMEM, warp, or barrier-count change. The cooperative path adds the leader-to-follower relay instructions (fence, remote arrive, extra wait) in each consumer partition. |
+
+Both protocols are correct; cooperative marking is a performance choice. The
+cross-CTA MMA rendezvous that `Insert2CTASync`
+inserts does not read the attribute, so it is the same in both modes.
+
+Fallbacks and failure modes:
+
+- Only the Meta WS lowering (`optimizeTMALoads`) reads `two_cta_load`. If a
+  load does not go through that path, the attribute has no effect, and setting
+  or clearing the variable changes nothing for that load.
+- A barrier group that mixes marked and unmarked loads emits the error
+  `TMA barrier fusion cannot mix cooperative and per-CTA loads`. The caller in
+  `WSCodePartition.cpp` ignores the returned `nullptr`, so the error does not by
+  itself stop the pass. A group can mix only when a rank-1 load is fused with
+  rank-2 loads. Setting the variable avoids it.
+
 ### Where It's Called
 
 `optimizeTMALoads` is called from `insertAsyncComm` in `WSCodePartition.cpp`
 during the `doCodePartition` pass. It processes groups of channels whose
-producers are TMA descriptor loads.
+producers are `nvws.descriptor_load` operations. Each operation already owns
+its destination memdesc, so planner buffer replacement cannot be bypassed by a
+separate lowering-side buffer lookup. Lowering derives the allocation from
+that destination and rebuilds its stage view with the fused barrier's buffer
+index, keeping the copy slot and barrier phase aligned.
 
 ## tcgen05_commit Barrier Fusion
 
