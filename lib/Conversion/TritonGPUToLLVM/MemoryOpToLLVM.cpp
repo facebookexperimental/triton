@@ -70,6 +70,9 @@ LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
     return lowerMixedRadixLocalStore(loc, regLayout, memDescTy, smemObj, inVals,
                                      llvmElemTy, rewriter, targetInfo,
                                      clusterCTARank, barrierPtr);
+  if (std::optional<std::string> reason =
+          getRadix2AccessUnsupportedReason(memDescTy))
+    return emitError(loc) << *reason;
   auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
   auto cvt = invertAndComposeStore(sharedLayout, regLayout);
   // Extra high register bits select CTA replicas, so repeat the source values.
@@ -215,6 +218,9 @@ public:
                                  loc, typeConverter, outVals, rewriter, regTy));
       return success();
     }
+    if (std::optional<std::string> reason =
+            getRadix2AccessUnsupportedReason(memDescTy))
+      return op.emitError(*reason);
     auto kBlock = str_attr("block");
     auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
 

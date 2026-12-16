@@ -329,7 +329,7 @@ def _ready_fixture(kind):
     for asset in assets:
         asset[
             'browser_download_url'] = f"https://github.com/facebookexperimental/triton/releases/download/meta-llvm/{asset['name']}"
-    candidate = {'kind': kind, 'llvm_sha': NEW, 'llvm_tree': BRANCH_TREE, 'build_number': '1'}
+    candidate = {'target': 'main', 'kind': kind, 'llvm_sha': NEW, 'llvm_tree': BRANCH_TREE, 'build_number': '1'}
     return assets, receipt, candidate
 
 
@@ -504,14 +504,78 @@ def test_closed_candidate_is_not_recreated(monkeypatch):
     assert all('method' not in call for call in calls)
 
 
-def test_newer_candidate_closes_only_older_drafts(monkeypatch):
+@pytest.mark.parametrize(('kind', 'fork_branch', 'manifest'), [
+    ('core', 'triton_3.9.x', 'cmake/meta-llvm-info.json'),
+    ('amd', 'fbtriton-3.9-amd-codegen', 'cmake/meta-amd-llvm-info.json'),
+])
+def test_release_candidate_uses_its_own_llvm_and_triton_branches(monkeypatch, kind, fork_branch, manifest):
     import meta_llvm_ready as ready
+    import select_meta_llvm_builds as selector
+
+    target = 'release/3.9.x'
+    release_head = 'b' * 40
+    repo = ready.REPOSITORY
+    assets, receipt, _ = _ready_fixture(kind)
+    branch = f'scratch/llvm-canary/release-3.9.x/{kind}-{NEW[:8]}-1'
+    writes = {}
+
+    def api(path, method=None, payload=None, **kwargs):
+        if method:
+            writes[path] = payload
+            return {'number': 9, 'html_url': 'https://github.com/facebookexperimental/triton/pull/9'}
+        if path.endswith('/branches/' + fork_branch):
+            return {'commit': _branch_tip()}
+        if '/branches/' in path:
+            assert '/branches/' + selector.BRANCHES['main'][kind] in path
+            return {'commit': {**_branch_tip(), 'sha': 'c' * 40}}
+        if path.endswith('/commits/release%2F3.9.x'):
+            return {'sha': release_head}
+        if '/compare/' in path:
+            return {'status': 'ahead', 'commits': []}
+        if '/pulls?' in path or '/issues?' in path:
+            return [[]]
+        assert path.endswith('/git/ref/heads/' + branch), path
+        return None
+
+    def write_commit(repo, path, pin, base, parents, message):
+        assert (path, base, parents) == (manifest, release_head, [release_head])
+        assert pin['llvm_hash'] == NEW and pin['sha256sum'] == receipt['sha256sum']
+        return 'd' * 40
+
+    monkeypatch.setattr(selector, 'github_json', api)
+    monkeypatch.setattr(ready, 'github_json', api)
+    monkeypatch.setattr(ready, 'read_manifest', lambda repo, path, ref: dict(META))
+    monkeypatch.setattr(ready, 'write_candidate_commit', write_commit)
+    monkeypatch.setattr(ready, 'read_json_asset', lambda *args: receipt)
+    monkeypatch.setattr(ready, 'release_assets', lambda *args: ({'id': 1}, assets))
+    candidates = list(selector.branch_candidates(kind))
+    assert [(c['target'], c['llvm_sha']) for c in candidates] == [('main', 'c' * 40), (target, NEW)]
+    candidate = candidates[1]
+    assert ready.ensure_candidate_pr(repo, candidate, BRANCH_PLATFORMS)['url'].endswith('/pull/9')
+    pr = writes[f'repos/{repo}/pulls']
+    assert (pr['base'], pr['head'], pr['draft']) == (target, branch, True)
+    assert fork_branch in pr['body']
+    dispatches = {path: payload for path, payload in writes.items() if path.endswith('/dispatches')}
+    assert dispatches == {
+        f'repos/{repo}/actions/workflows/gpu-tests.yml/dispatches':
+        {'ref': branch, 'inputs': {'platforms': 'mi350'} if kind == 'amd' else {}}
+    }
+
+
+@pytest.mark.parametrize('target', ['main', 'release/3.9.x'])
+def test_newer_candidate_closes_only_older_drafts_in_its_release(monkeypatch, target):
+    import meta_llvm_ready as ready
+    from meta_llvm_bump import candidate_line
+
+    other = 'main' if target != 'main' else 'release/3.9.x'
     old, kept = '1' * 40, '2' * 40
+    candidates = ((1, old, True, target), (2, kept, False, target), (3, old, True, other))
     pulls = [{
-        'number': n, 'draft': draft, 'head': {'ref': f'scratch/llvm-canary/amd-{sha[:8]}-1'}, 'body':
-        f'<!-- llvm-candidate beta/amd/{sha}/1/{"a" * 40} -->'
-    } for n, sha, draft in ((1, old, True), (2, kept, False))]
-    issues = [{'number': 10 + n, 'body': ready.issue_marker('amd', sha, 1)} for n, sha in ((1, old), (2, kept))]
+        'number': n, 'draft': draft, 'base': {'ref': line}, 'head':
+        {'ref': f'scratch/llvm-canary/{candidate_line(line)}/amd-{sha[:8]}-1'}, 'body':
+        f'<!-- llvm-candidate {candidate_line(line)}/amd/{sha}/1/{"a" * 40} -->'
+    } for n, sha, draft, line in candidates]
+    issues = [{'number': 10 + n, 'body': ready.issue_marker('amd', sha, 1, line)} for n, sha, _, line in candidates]
     closed = []
 
     def api(path, method=None, payload=None, **kwargs):
@@ -522,5 +586,5 @@ def test_newer_candidate_closes_only_older_drafts(monkeypatch):
         return [issues] if 'labels=' in path else [pulls]
 
     monkeypatch.setattr(ready, 'github_json', api)
-    ready.close_older_drafts(ready.REPOSITORY, 'amd', f'scratch/llvm-canary/amd-{NEW[:8]}-1', 9)
+    ready.close_older_drafts(ready.REPOSITORY, 'amd', f'scratch/llvm-canary/amd-{NEW[:8]}-1', 9, target)
     assert closed == [1, 11]
