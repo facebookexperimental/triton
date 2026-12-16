@@ -280,8 +280,10 @@ void zero_fill_tma(Location loc, MLIRContext *ctx,
 }
 
 // A deferred create relies on a later create of its run to release it. Check
-// that the run is still intact (no acquire before the releasing create), else
-// lower it with its own fused copy and release.
+// that the run is still intact, else lower it with its own fused copy and
+// release: before the releasing create there may only be ops TMALowering allows
+// in a run (no acquire), and the barrier Membar inserts between creates that
+// share their shared-memory scratch.
 static bool releasedLaterInRun(Operation *op) {
   for (Operation *it = op->getNextNode(); it; it = it->getNextNode()) {
     if (auto create = dyn_cast<ttng::TensormapCreateOp>(it)) {
@@ -291,8 +293,11 @@ static bool releasedLaterInRun(Operation *op) {
         return false;
       continue;
     }
+    if (isa<triton::gpu::BarrierOp>(it))
+      continue;
     if (isa<ttng::TensormapFenceproxyAcquireOp>(it) ||
-        it->hasTrait<OpTrait::IsTerminator>())
+        it->hasTrait<OpTrait::IsTerminator>() ||
+        !ttng::isTensormapReleaseRunMovable(it))
       return false;
   }
   return false;
