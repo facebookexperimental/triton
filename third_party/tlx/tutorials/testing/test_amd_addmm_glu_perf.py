@@ -4,7 +4,7 @@ import torch
 
 import triton
 
-from triton.language.extra.tlx.tutorials.amd_addmm_glu import (
+from triton.tlx.ops.kernels.fused.addmm_glu.gfx950 import (
     KERNEL_REGISTRY as _ADDMM_GLU_KERNELS,
     pytorch_baseline as _pytorch_baseline,
     M as _M,

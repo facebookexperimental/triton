@@ -75,7 +75,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @mixed_radix_pow2_alloc_view(%p: !tt.ptr<f16>, %d: !ttg.memdesc<128x96xf16, #s8, #smem, mutable, 128x128>) {
     %a = tt.splat %p : !tt.ptr<f16> -> tensor<128x96x!tt.ptr<f16>, #p>
-    // expected-error @+1 {{NPOT mixed-radix access to a padded, partitioned or partial buffer is not yet supported}}
+    // expected-error @+1 {{NPOT mixed-radix access to a partial buffer view is not yet supported}}
     %t = ttg.async_copy_global_to_local %a, %d : tensor<128x96x!tt.ptr<f16>, #p> -> <128x96xf16, #s8, #smem, mutable, 128x128>
     tt.return
   }

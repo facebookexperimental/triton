@@ -1,7 +1,9 @@
 """gfx950 ``tlx.ops.hstu_attn_dev`` forward and backward correctness."""
-from pathlib import Path
+import hashlib
+
 import pytest
 import torch
+import triton
 from triton._internal_testing import is_hip_cdna4
 from triton.tlx.ops.kernels.hstu_attn._shapes import CORRECTNESS_SHAPES, inputs
 
@@ -82,28 +84,100 @@ def _load_gfx950_hstu_bwd_impl():
     return gfx950_bwd
 
 
-def _load_gfx950_hstu_benchmark():
-    """Load the benchmark helpers without requiring a GPU workload."""
-    import sys
+def _validate_fixture_launch_coverage(max_seq_len, lengths):
+    """Reject lengths beyond the smallest forward launch extent for N."""
+    if max_seq_len <= 0:
+        raise ValueError(f"fixture N must be positive, got {max_seq_len}")
+    if lengths.numel() == 0:
+        raise ValueError("fixture must contain at least one sequence")
+    launch_extent = min(
+        triton.cdiv(max_seq_len, config.kwargs["BLOCK_M"]) * config.kwargs["BLOCK_M"]
+        for config in _load_gfx950_hstu_impl()._get_fw_configs())
+    max_length, max_index = torch.max(lengths, dim=0)
+    if int(max_length) > launch_extent:
+        raise ValueError(f"fixture sequence {int(max_index)} has length {int(max_length)}, but N={max_seq_len} "
+                         f"launches cover at most {launch_extent} rows")
+    return launch_extent
 
-    kernel_dir = str(Path(__file__).resolve().parents[4] / "third_party" / "tlx" / "tutorials" / "hstu_self_attn")
-    if kernel_dir not in sys.path:
-        sys.path.insert(0, kernel_dir)
-    import bench_gfx950_bwd as benchmark
 
-    return benchmark
+def _make_input_fixture_workload(path):
+    """Reconstruct a no-bias workload saved by the issue #2005 harness."""
+    inputs = torch.load(path, map_location="cpu", weights_only=True)
+    if inputs.get("timestamps") is not None:
+        raise ValueError("the optimized gfx950 schedule does not support relative attention bias")
+    required = {
+        "N",
+        "alpha",
+        "q_shape",
+        "seq_offsets",
+        "invalid_attn_mask_type",
+        "num_targets",
+        "attn_bias",
+        "seq2_offsets",
+        "max_attn_len",
+        "contextual_seq_len",
+        "sort_by_length",
+    }
+    missing = sorted(required - inputs.keys())
+    if missing:
+        raise ValueError(f"input fixture is missing keys: {missing}")
+    if inputs["attn_bias"] is not None:
+        raise ValueError("the optimized gfx950 schedule does not support explicit attention bias")
+    if inputs["seq2_offsets"] is not None:
+        raise ValueError("the optimized gfx950 schedule does not support cross-attention offsets")
+    if inputs["invalid_attn_mask_type"] != "lower_triangular":
+        raise ValueError("the optimized gfx950 schedule requires lower-triangular masking")
+    if inputs["max_attn_len"] not in (None, 0) or inputs["contextual_seq_len"] != 0:
+        raise ValueError("the optimized gfx950 schedule does not support attention windows or contextual prefixes")
+    if inputs["sort_by_length"]:
+        raise ValueError("the optimized gfx950 schedule does not support length sorting")
+
+    max_seq_len = int(inputs["N"])
+    total_tokens, heads, head_dim = map(int, inputs["q_shape"])
+    if head_dim != 128:
+        raise ValueError(f"the specialized gfx950 backward requires D=128, got {head_dim}")
+    offsets_cpu = inputs["seq_offsets"].to(device="cpu", dtype=torch.int64)
+    targets_cpu = inputs["num_targets"].to(device="cpu", dtype=torch.int64)
+    if offsets_cpu.ndim != 1 or targets_cpu.ndim != 1 or offsets_cpu.numel() != targets_cpu.numel() + 1:
+        raise ValueError("seq_offsets and num_targets must describe the same one-dimensional batch")
+    lengths_cpu = offsets_cpu[1:] - offsets_cpu[:-1]
+    if int(offsets_cpu[0]) != 0 or bool(torch.any(lengths_cpu <= 0)):
+        raise ValueError("seq_offsets must start at zero and be strictly increasing")
+    if bool(torch.any(targets_cpu < 0)) or bool(torch.any(targets_cpu > lengths_cpu)):
+        raise ValueError("num_targets must be between zero and the corresponding sequence length")
+    if int(offsets_cpu[-1]) != total_tokens:
+        raise ValueError(f"q_shape has {total_tokens} tokens but offsets end at {int(offsets_cpu[-1])}")
+    _validate_fixture_launch_coverage(max_seq_len, lengths_cpu)
+    offsets = offsets_cpu.to(device="cuda")
+    targets = targets_cpu.to(device="cuda")
+
+    # Match the linked reproducer: Q/K/V are disjoint views of one [T, 4H, D]
+    # allocation, so their token stride is 4 * H * D rather than H * D.
+    value_gen = torch.Generator(device="cuda").manual_seed(1)
+    backing = torch.empty(
+        (total_tokens, 4 * heads, head_dim),
+        device="cuda",
+        dtype=torch.bfloat16,
+    ).uniform_(-2.0, 2.0, generator=value_gen)
+    q, k, v, _ = torch.split(backing, [heads, heads, heads, heads], dim=1)
+    q, k, v = (tensor.detach().requires_grad_() for tensor in (q, k, v))
+
+    history = lengths_cpu - targets_cpu
+    valid_pairs = (history * (history + 1) // 2 + targets_cpu * (history + 1)).sum().item()
+    flops = int(valid_pairs) * heads * (6 * head_dim + 4 * head_dim)
+    digest = hashlib.sha256(lengths_cpu.numpy().tobytes() + targets_cpu.numpy().tobytes()).hexdigest()[:12]
+    workload = q, k, v, offsets, targets, lengths_cpu, targets_cpu, int(valid_pairs), flops, digest
+    return max_seq_len, float(inputs["alpha"]), workload
 
 
 def test_hstu_gfx950_fixture_launch_coverage(tmp_path):
-    benchmark = _load_gfx950_hstu_benchmark()
-
     # Issue #2005 intentionally has a length one row beyond N, but every
     # forward configuration still launches through row 1023.
-    assert benchmark._validate_fixture_launch_coverage(996, torch.tensor([898, 997])) == 1024
-    assert benchmark._validate_fixture_launch_coverage(1024, torch.tensor([1024])) == 1024
+    assert _validate_fixture_launch_coverage(996, torch.tensor([898, 997])) == 1024
+    assert _validate_fixture_launch_coverage(1024, torch.tensor([1024])) == 1024
 
     with pytest.raises(ValueError, match=r"sequence 1 has length 1153.*N=1024.*at most 1024"):
-        benchmark._validate_fixture_launch_coverage(1024, torch.tensor([1024, 1153]))
+        _validate_fixture_launch_coverage(1024, torch.tensor([1024, 1153]))
 
     invalid_fixture = {
         "N": 1024,
@@ -121,7 +195,7 @@ def test_hstu_gfx950_fixture_launch_coverage(tmp_path):
     fixture_path = tmp_path / "invalid_hstu_fixture.pt"
     torch.save(invalid_fixture, fixture_path)
     with pytest.raises(ValueError, match=r"sequence 1 has length 1153.*N=1024.*at most 1024"):
-        benchmark._make_input_fixture_workload(fixture_path)
+        _make_input_fixture_workload(fixture_path)
 
 
 def test_hstu_gfx950_sequence_xcd_padding_budget():

@@ -26,7 +26,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 from torch._library.triton import wrap_triton
 from torch._subclasses.fake_tensor import FakeTensor
-from triton.language.extra.libdevice import fast_dividef, fast_expf
+from triton.language.extra.libdevice import fast_dividef, fast_expf, rsqrt
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 BLOCK = 64
@@ -54,10 +54,19 @@ def _sigmoid(x):
 
 
 @triton.jit
+def _norm_rsqrt(v, EPS: tl.constexpr):
+    # Both callers form v as an FP32 sum of squares / N + EPS.
+    # Finite normal EPS excludes subnormal v and finite rsqrt results.
+    if EPS >= 1.1754943508222875e-38 and EPS <= 3.4028234663852886e38:
+        return rsqrt(v)
+    return tl.rsqrt(v)
+
+
+@triton.jit
 def _rms(x, w_ptr, N: tl.constexpr, EPS: tl.constexpr):
     """Row RMS norm of an FP32 tile, scaled by an FP16 weight and rounded to FP16."""
     w = tl.load(w_ptr + tl.arange(0, N)).to(tl.float32)
-    inv = tl.rsqrt(tl.sum(x * x, 1) / N + EPS)
+    inv = _norm_rsqrt(tl.sum(x * x, 1) / N + EPS, EPS)
     return (w[None, :] * (x * inv[:, None])).to(tl.float16)
 
 
@@ -197,7 +206,7 @@ def _mla_window_attn_ws(X, Out, Cu, tokens, num_seqs, w_norm, d_q_down, q_norm, 
                 offs = rows.to(tl.int64)[:, None] * D + c[None, :]
                 lo = tl.load(X + offs, mask=inside[:, None], other=0.0).to(tl.float32)
                 hi = tl.load(X + offs + HALF, mask=inside[:, None], other=0.0).to(tl.float32)
-                inv = tl.rsqrt((tl.sum(lo * lo, 1) + tl.sum(hi * hi, 1)) / D + NORM_EPS)[:, None]
+                inv = _norm_rsqrt((tl.sum(lo * lo, 1) + tl.sum(hi * hi, 1)) / D + NORM_EPS, NORM_EPS)[:, None]
                 h_hi = (tl.load(w_norm + HALF + c).to(tl.float32)[None, :] * (hi * inv)).to(tl.float16)
                 # The down products take the normalized input one column half at a time through the buffer.
                 tlx.local_store(buf, (tl.load(w_norm + c).to(tl.float32)[None, :] * (lo * inv)).to(tl.float16))

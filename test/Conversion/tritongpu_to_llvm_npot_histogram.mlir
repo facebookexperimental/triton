@@ -1,4 +1,4 @@
-// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=90 --convert-triton-gpu-to-llvm=compute-capability=90 | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=90 --convert-triton-gpu-to-llvm="compute-capability=90 ptx-version=88" | FileCheck %s
 
 // [768] on one warp: no element has a second holder, so no atomic needs an
 // owner mask. The 48 bins are a mixed-radix layout too: each thread reads bins
@@ -7,6 +7,15 @@
 #pb = #ttg.linear<{register = [[16]], lane = [[1], [2], [4], [8], [0]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [48]}>
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: llvm.func @hist_768
+  // CHECK-NOT: st.shared
+  // CHECK: %[[BINS:.+]] = llvm.mlir.constant(48 : i32)
+  // CHECK-NOT: st.shared
+  // CHECK: %[[OFFSET:.+]] = llvm.urem %{{.+}}, %[[BINS]] : i32
+  // CHECK-NEXT: %[[PTR:.+]] = llvm.getelementptr %{{.+}}[%[[OFFSET]]] : (!llvm.ptr<3>, i32)
+  // CHECK-NOT: st.shared
+  // CHECK: st.shared.v2.b32{{.*}} %[[PTR]],
+  // CHECK-NOT: st.shared
+  // CHECK: nvvm.barrier
   // CHECK-COUNT-24: llvm.atomicrmw add
   // CHECK-NOT: llvm.atomicrmw
   // CHECK-COUNT-3: llvm.getelementptr %{{.+}}[%{{.+}}] : (!llvm.ptr<3>, i32)
@@ -34,6 +43,30 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     %h = tt.histogram %x : tensor<1024xi32, #b1> -> tensor<16xi32, #b1>
     %qs = tt.splat %q : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>, #b1>
     tt.store %qs, %h : tensor<16x!tt.ptr<i32>, #b1>
+    tt.return
+  }
+}
+
+// -----
+
+#b1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#bins = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [96]}>
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @hist_96_clear
+  // CHECK-NOT: st.shared
+  // CHECK: st.shared.b32
+  // CHECK-NOT: st.shared
+  // CHECK: st.shared.b32
+  // CHECK-NOT: st.shared
+  // CHECK: st.shared.b32
+  // CHECK-NOT: st.shared
+  // CHECK: nvvm.barrier
+  tt.func public @hist_96_clear(%p: !tt.ptr<i32>, %q: !tt.ptr<i32>) {
+    %ps = tt.splat %p : !tt.ptr<i32> -> tensor<1024x!tt.ptr<i32>, #b1>
+    %x = tt.load %ps : tensor<1024x!tt.ptr<i32>, #b1>
+    %h = tt.histogram %x : tensor<1024xi32, #b1> -> tensor<96xi32, #bins>
+    %qs = tt.splat %q : !tt.ptr<i32> -> tensor<96x!tt.ptr<i32>, #bins>
+    tt.store %qs, %h : tensor<96x!tt.ptr<i32>, #bins>
     tt.return
   }
 }

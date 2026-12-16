@@ -26,6 +26,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -111,7 +112,8 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
 // wide and as coalesced as it would be in the layout of `dstType`, without
 // needing more store instructions.
 static bool isProfitableBypassSource(RankedTensorType srcType,
-                                     RankedTensorType dstType) {
+                                     RankedTensorType dstType,
+                                     triton::StoreOp store) {
   Attribute srcEncoding = srcType.getEncoding();
   Attribute dstEncoding = dstType.getEncoding();
   if (!srcEncoding || !dstEncoding)
@@ -145,16 +147,10 @@ static bool isProfitableBypassSource(RankedTensorType srcType,
   if (triton::gpu::getThreadOrder(srcType)[0] != contigDim)
     return false;
 
-  // Bypassing the relayout makes the store use the src layout, so compare
-  // each thread's contiguous run, which bounds the store width. Both runs are
-  // capped at what a 128-bit store holds (4 for f32, 8 for f16), since no
-  // store can write more than that, and rejecting it would keep the LDS round
-  // trip for a penalty the hardware does not have.
-  //
-  // We must check for equality. dstContig is already the widest store the
-  // pointer alignment allows, so a longer src run would not widen the stores;
-  // it would only spread neighbouring lanes apart and hurt coalescing (e.g.
-  // 16 bytes apart instead of 2 for an unaligned bf16 row).
+  // Preserve vector width, but also check lane spacing when both layouts
+  // distribute a contiguous row across a full wave on gfx950. Once each lane
+  // occupies its own 32-byte sector, a larger stride does not split another
+  // sector. Keep this check to the rank-one blocked layouts measured here.
   Type elemType = dstType.getElementType();
   if (!elemType.isIntOrFloat())
     return false;
@@ -165,7 +161,29 @@ static bool isProfitableBypassSource(RankedTensorType srcType,
       triton::gpu::getContigPerThread(srcType)[contigDim];
   const unsigned dstContig =
       triton::gpu::getContigPerThread(dstType)[contigDim];
-  return std::min(srcContig, maxElems) == std::min(dstContig, maxElems);
+  if (std::min(srcContig, maxElems) != std::min(dstContig, maxElems))
+    return false;
+
+  // Check sector packing for streaming stores. Cached stores keep the
+  // original decision: the extra LDS round trip can hurt small grids.
+  auto cachePolicy =
+      dyn_cast_or_null<triton::CachePolicyAttr>(store.getCachePolicyAttr());
+  if (cachePolicy &&
+      cachePolicy.getCacheModifier() == triton::CacheModifier::CS &&
+      srcType.getRank() == 1 &&
+      isa<triton::gpu::BlockedEncodingAttr>(srcEncoding) &&
+      isa<triton::gpu::BlockedEncodingAttr>(dstEncoding)) {
+    auto target = triton::amdgpu::TargetFeatures::fromModuleOp(
+        store->getParentOfType<ModuleOp>());
+    const unsigned sectorBits = target.getCoalescingSectorBytes() * 8;
+    const unsigned waveSize = target.getWarpSize();
+    if (std::min(srcContig * elemBitWidth, sectorBits) >
+            std::min(dstContig * elemBitWidth, sectorBits) &&
+        triton::gpu::getThreadsPerWarp(srcType)[0] == waveSize &&
+        triton::gpu::getThreadsPerWarp(dstType)[0] == waveSize)
+      return false;
+  }
+  return true;
 }
 
 // convert(val) : xmma -> blocked
@@ -237,7 +255,7 @@ public:
     bool rematerializeCoordinates =
         cvtOp->hasAttr("tlx.rematerialize_coordinates");
 
-    if (!isProfitableBypassSource(cvtOp.getSrc().getType(), valType))
+    if (!isProfitableBypassSource(cvtOp.getSrc().getType(), valType, stOp))
       return mlir::failure();
 
     if (!cvtOp.getResult().hasOneUse())
