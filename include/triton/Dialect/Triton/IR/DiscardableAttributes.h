@@ -36,7 +36,6 @@ inline constexpr StringLiteral kAutoWSOperandDTag = "opndD";
 inline constexpr StringLiteral kAutoWSTwoCTAInterleaveRoleKey =
     "two_cta_interleave_role";
 
-
 enum class AutoWSLoopAttrPropagation {
   NotForwarded,
   ForwardToInnerLoop,
