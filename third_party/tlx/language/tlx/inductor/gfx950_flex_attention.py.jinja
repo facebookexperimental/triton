@@ -1,7 +1,11 @@
 {{def_kernel("Q", "K", "V", "LSE", "MAX", "KV_NUM_BLKS", "KV_IDX", "FULL_KV_NUM_BLKS", "FULL_KV_IDX")}}
 
     # tlx_gfx950_flex_attention
-    # Commit K/V together so one wait covers both LDS reads.
+    # Software-pipelined body: iteration i issues QK for block i+1 next to the
+    # softmax tail (row sum, rescale, cast) and P*V of block i, then the
+    # softmax head (mods, mask, row max, exp2) of block i+1 next to that P*V,
+    # so every MFMA chain has independent VALU work in the same basic block.
+    # K(i+2) and V(i+1) stream into the slots freed by iteration i-1.
     tl.static_assert(SPARSE_Q_BLOCK_SIZE >= BLOCK_M and SPARSE_Q_BLOCK_SIZE % BLOCK_M == 0)
     tl.static_assert(SPARSE_KV_BLOCK_SIZE >= BLOCK_N and SPARSE_KV_BLOCK_SIZE % BLOCK_N == 0)
 
@@ -48,6 +52,16 @@
 
     NUM_KV_BUFFERS: tl.constexpr = 2
     RCP_LN2: tl.constexpr = 1.44269504  # log2(e): change of base for exp2 softmax
+    # Lazy softmax frame (LAZY_RESCALE_THRESHOLD > 0): the running max used by
+    # exp2 only advances when a row max grows by more than the threshold, so
+    # most iterations skip the accumulator rescale (per wave, under
+    # warp_predicate). It changes rounding, so it is off unless enabled.
+    # OUTPUT_MAX needs the true row max, so it keeps the exact frame.
+    if OUTPUT_MAX:
+        LAZY_T: tl.constexpr = 0.0
+    else:
+        LAZY_T: tl.constexpr = LAZY_RESCALE_THRESHOLD
+    LAZY_RESCALE: tl.constexpr = LAZY_T > 0
 
     offs_m = q_start * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, QK_HEAD_DIM_ROUNDED)
@@ -59,77 +73,64 @@
         other=0.0,
     )
 
+    if MFMA_NONKDIM > 0:
+        # Convert Q to its MFMA operand layout before the K/V ring is live so
+        # the conversion scratch can alias it (Q has two uses inside the
+        # pipelined region, which keeps the compiler from hoisting it).
+        q = tlx.require_layout(q, tlx.dot_operand_layout(0, flex_acc_layout(MFMA_NONKDIM, tlx.num_warps()), k_width=8),
+                               pin=True)
     k_tiles = tlx.local_alloc((BLOCK_N, QK_HEAD_DIM_ROUNDED), MATMUL_PRECISION, NUM_KV_BUFFERS)
     v_tiles = tlx.local_alloc((BLOCK_N, V_HEAD_DIM_ROUNDED), MATMUL_PRECISION, NUM_KV_BUFFERS)
 
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
-    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, V_HEAD_DIM_ROUNDED], dtype=tl.float32)
 
     qk_scale = SM_SCALE
+    # Scores reach exp2 in base-2 units through SCORE_TO_LOG2. FOLD_SCALE (an
+    # identity score_mod) folds SM_SCALE into that constant, which rounds
+    # differently from scaling first, so it is off unless enabled.
+    FOLD_SCALE: tl.constexpr = SCORE_MOD_IS_IDENTITY and SM_SCALE > 0
+    if FOLD_SCALE:
+        SCORE_TO_LOG2: tl.constexpr = SM_SCALE * RCP_LN2
+    else:
+        SCORE_TO_LOG2: tl.constexpr = RCP_LN2
     m = get_bounded_indices(offs_m[:, None], Q_LEN if not IS_DIVISIBLE else None)
 
     kv_indices = KV_IDX + sparse_kv_idx_offset
     kv_start = tl.load(kv_indices) * SPARSE_KV_BLOCK_SIZE
     kv_num_blocks = tl.load(KV_NUM_BLKS + sparse_kv_num_blks_offset)
     block_n_end = tl.minimum(kv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1))
-
-    offs_n = kv_start + tl.arange(0, BLOCK_N)
-    buf = 0
-    if block_n_end > 0:
-        k_ptrs = K + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kk
-        v_ptrs = V + offs_n[:, None] * stride_vn + offs_vd[None, :] * stride_vk
-        if IS_DIVISIBLE:
-            tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, buf))
-            tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, buf))
-        else:
-            tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, buf),
-                                   mask=offs_n[:, None] < KV_LEN)
-            tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, buf),
-                                   mask=offs_n[:, None] < KV_LEN)
-        tlx.async_load_commit_group([tok_k, tok_v])
-    # Block indices are loaded one iteration ahead and consumed after the next
-    # top-of-loop wait, keeping their round trip off the prefetch's critical
-    # path. Scalar or masked loads would force an immediate vmcnt(0)
-    # (readfirstlane / branch phi), so they are clamped lane vectors.
-    lane_zero = tl.zeros([BLOCK_N], dtype=tl.int32)
     last_kv = tl.maximum(kv_num_blocks - 1, 0)
-    ahead_cur = tl.load(kv_indices + lane_zero, eviction_policy="evict_last")
-    ahead_next = tl.load(kv_indices + tl.minimum(1, last_kv) + lane_zero, eviction_policy="evict_last")
-    for _sn in range(0, block_n_end):
-        wait = tlx.async_load_wait_group(0)
-        offset = BLOCK_N
-        if not BLOCKS_ARE_CONTIGUOUS:
-            offset = tl.where((_sn + 1) % SPARSE_KV_MULTIPLE == 0,
-                              (ahead_next - ahead_cur) * SPARSE_KV_BLOCK_SIZE - (SPARSE_KV_MULTIPLE - 1) * BLOCK_N,
-                              BLOCK_N)
-            ahead_idx = (_sn + 1) // SPARSE_KV_MULTIPLE
-            ahead_cur = tl.load(kv_indices + tl.minimum(ahead_idx, last_kv) + lane_zero,
-                                eviction_policy="evict_last")
-            ahead_next = tl.load(kv_indices + tl.minimum(ahead_idx + 1, last_kv) + lane_zero,
-                                 eviction_policy="evict_last")
-
-        kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, buf)), token=wait, relaxed=True)
+    # Block indices are lane vectors loaded one step ahead: a scalar load would
+    # force an immediate vmcnt(0) through readfirstlane.
+    lane_zero = tl.zeros([BLOCK_N], dtype=tl.int32)
+    if block_n_end > 0:
+        pos0 = kv_start + tl.arange(0, BLOCK_N)
+        pos1 = flex_block_pos(kv_indices, 1, last_kv, lane_zero, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N,
+                              BLOCKS_ARE_CONTIGUOUS, kv_start)
+        if IS_DIVISIBLE:
+            tok_k = tlx.async_load(K + pos0[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 0))
+            tok_v = tlx.async_load(V + pos0[:, None] * stride_vn + offs_vd[None, :] * stride_vk, tlx.local_view(v_tiles, 0))
+        else:
+            tok_k = tlx.async_load(K + pos0[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 0),
+                                   mask=pos0[:, None] < KV_LEN)
+            tok_v = tlx.async_load(V + pos0[:, None] * stride_vn + offs_vd[None, :] * stride_vk, tlx.local_view(v_tiles, 0),
+                                   mask=pos0[:, None] < KV_LEN)
+        tlx.async_load_commit_group([tok_k, tok_v])
+        k1_mask = (pos1[:, None] < KV_LEN) & (block_n_end > 1)
+        tok_k = tlx.async_load(K + pos1[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 1),
+                               mask=k1_mask)
+        tlx.async_load_commit_group([tok_k])
+        pos2 = flex_block_pos(kv_indices, 2, last_kv, lane_zero, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N,
+                              BLOCKS_ARE_CONTIGUOUS, kv_start)
+        wait = tlx.async_load_wait_group(1)
+        kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, 0)), token=wait, relaxed=True)
         qk = tl.dot(q, kt)
-
-        next_offs_n = offs_n + offset
-        next_buf = (buf + 1) % NUM_KV_BUFFERS
-        if _sn + 1 < block_n_end:
-            k_ptrs = K + next_offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kk
-            v_ptrs = V + next_offs_n[:, None] * stride_vn + offs_vd[None, :] * stride_vk
-            if IS_DIVISIBLE:
-                tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, next_buf))
-                tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, next_buf))
-            else:
-                tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, next_buf),
-                                       mask=next_offs_n[:, None] < KV_LEN)
-                tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, next_buf),
-                                       mask=next_offs_n[:, None] < KV_LEN)
-            tlx.async_load_commit_group([tok_k, tok_v])
-
-        qk = qk * qk_scale
+        offs_n = pos0
+        if not FOLD_SCALE:
+            qk = qk * qk_scale
         n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
-
         {{ modification(
             subgraph_number=0,
             output_name="post_mod_scores",
@@ -140,10 +141,8 @@
             n="n",
             out="qk"
         ) | indent_except_first(2) }}
-
         if not IS_DIVISIBLE:
             post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
-
         {{ modification(
             subgraph_number=1,
             output_name="mask_mod_output",
@@ -153,85 +152,40 @@
             m="m",
             n="n",
         ) | indent_except_first(2) }}
-
         if not IS_DIVISIBLE:
             mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
         post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
-        post_mod_scores = post_mod_scores * RCP_LN2
-
-        m_ij = tl.maximum(m_i, tl.max(post_mod_scores, 1))
-        if not ROWS_GUARANTEED_SAFE:
-            m_ij_masked = tl.where(m_ij == float("-inf"), 0, m_ij)
-        else:
-            m_ij_masked = m_ij
-        alpha = tl.math.exp2(m_i - m_ij_masked)
-        p = tl.math.exp2(post_mod_scores - m_ij_masked[:, None])
-        l_i = l_i * alpha + tl.sum(p, 1)
-        acc = acc * alpha[:, None]
-
-        v = tlx.local_load(tlx.local_view(v_tiles, buf), token=wait, relaxed=True)
-        acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
-        m_i = m_ij
-
-        offs_n = next_offs_n
-        buf = next_buf
-
-    if HAS_FULL_BLOCKS:
-        fkv_indices = FULL_KV_IDX + sparse_kv_idx_offset
-        fkv_start = tl.load(fkv_indices) * SPARSE_KV_BLOCK_SIZE
-        fkv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
-        fblock_n_end = tl.minimum(fkv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1))
-        offs_n = fkv_start + tl.arange(0, BLOCK_N)
-
-        if fblock_n_end > 0:
-            k_ptrs = K + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kk
-            v_ptrs = V + offs_n[:, None] * stride_vn + offs_vd[None, :] * stride_vk
-            if IS_DIVISIBLE:
-                tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, buf))
-                tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, buf))
-            else:
-                tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, buf),
-                                       mask=offs_n[:, None] < KV_LEN)
-                tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, buf),
-                                       mask=offs_n[:, None] < KV_LEN)
-            tlx.async_load_commit_group([tok_k, tok_v])
-        last_fkv = tl.maximum(fkv_num_blocks - 1, 0)
-        ahead_cur = tl.load(fkv_indices + lane_zero, eviction_policy="evict_last")
-        ahead_next = tl.load(fkv_indices + tl.minimum(1, last_fkv) + lane_zero, eviction_policy="evict_last")
-        for _sn in range(0, fblock_n_end):
+        m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T, ROWS_GUARANTEED_SAFE)
+        for _sn in range(0, block_n_end - 1):
             wait = tlx.async_load_wait_group(0)
-            offset = BLOCK_N
-            if not BLOCKS_ARE_CONTIGUOUS:
-                offset = tl.where((_sn + 1) % SPARSE_KV_MULTIPLE == 0,
-                                  (ahead_next - ahead_cur) * SPARSE_KV_BLOCK_SIZE - (SPARSE_KV_MULTIPLE - 1) * BLOCK_N,
-                                  BLOCK_N)
-                ahead_idx = (_sn + 1) // SPARSE_KV_MULTIPLE
-                ahead_cur = tl.load(fkv_indices + tl.minimum(ahead_idx, last_fkv) + lane_zero,
-                                    eviction_policy="evict_last")
-                ahead_next = tl.load(fkv_indices + tl.minimum(ahead_idx + 1, last_fkv) + lane_zero,
-                                     eviction_policy="evict_last")
+            idx3 = flex_block_idx(kv_indices, _sn + 3, last_kv, lane_zero, SPARSE_KV_MULTIPLE, BLOCKS_ARE_CONTIGUOUS)
+            k_mask = (pos2[:, None] < KV_LEN) & (_sn + 2 < block_n_end)
+            tok_k = tlx.async_load(K + pos2[:, None] * stride_kn + offs_d[None, :] * stride_kk,
+                                   tlx.local_view(k_tiles, _sn % NUM_KV_BUFFERS), mask=k_mask)
+            if IS_DIVISIBLE:
+                tok_v = tlx.async_load(V + pos1[:, None] * stride_vn + offs_vd[None, :] * stride_vk,
+                                       tlx.local_view(v_tiles, (_sn + 1) % NUM_KV_BUFFERS))
+            else:
+                tok_v = tlx.async_load(V + pos1[:, None] * stride_vn + offs_vd[None, :] * stride_vk,
+                                       tlx.local_view(v_tiles, (_sn + 1) % NUM_KV_BUFFERS), mask=pos1[:, None] < KV_LEN)
+            tlx.async_load_commit_group([tok_k, tok_v])
 
-            kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, buf)), token=wait, relaxed=True)
+            kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)), token=wait,
+                                relaxed=True)
             qk = tl.dot(q, kt)
 
-            next_offs_n = offs_n + offset
-            next_buf = (buf + 1) % NUM_KV_BUFFERS
-            if _sn + 1 < fblock_n_end:
-                k_ptrs = K + next_offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kk
-                v_ptrs = V + next_offs_n[:, None] * stride_vn + offs_vd[None, :] * stride_vk
-                if IS_DIVISIBLE:
-                    tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, next_buf))
-                    tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, next_buf))
-                else:
-                    tok_k = tlx.async_load(k_ptrs, tlx.local_view(k_tiles, next_buf),
-                                           mask=next_offs_n[:, None] < KV_LEN)
-                    tok_v = tlx.async_load(v_ptrs, tlx.local_view(v_tiles, next_buf),
-                                           mask=next_offs_n[:, None] < KV_LEN)
-                tlx.async_load_commit_group([tok_k, tok_v])
+            l_i = l_i * alpha + tl.sum(p, 1)
+            if LAZY_RESCALE:
+                acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+            else:
+                acc = acc * alpha[:, None]
+            v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+            acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
 
-            qk = qk * qk_scale
+            offs_n = pos1
+            if not FOLD_SCALE:
+                qk = qk * qk_scale
             n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
-
             {{ modification(
                 subgraph_number=0,
                 output_name="post_mod_scores",
@@ -242,28 +196,128 @@
                 n="n",
                 out="qk"
             ) | indent_except_first(3) }}
-
             if not IS_DIVISIBLE:
                 post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+            {{ modification(
+                subgraph_number=1,
+                output_name="mask_mod_output",
+                score="qk",
+                b="off_zq",
+                h="off_hq",
+                m="m",
+                n="n",
+            ) | indent_except_first(3) }}
+            if not IS_DIVISIBLE:
+                mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
+            post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
+            m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T, ROWS_GUARANTEED_SAFE)
+            pos1 = pos2
+            pos2 = flex_next_pos(idx3, _sn + 3, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS,
+                                 pos2)
+        wait = tlx.async_load_wait_group(0)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+        v = tlx.local_load(tlx.local_view(v_tiles, (block_n_end - 1) % NUM_KV_BUFFERS), token=wait, relaxed=True)
+        acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
 
-            post_mod_scores = post_mod_scores * RCP_LN2
-
-            m_ij = tl.maximum(m_i, tl.max(post_mod_scores, 1))
-            if not ROWS_GUARANTEED_SAFE:
-                m_ij_masked = tl.where(m_ij == float("-inf"), 0, m_ij)
+    if HAS_FULL_BLOCKS:
+        fkv_indices = FULL_KV_IDX + sparse_kv_idx_offset
+        fkv_start = tl.load(fkv_indices) * SPARSE_KV_BLOCK_SIZE
+        fkv_num_blocks = tl.load(FULL_KV_NUM_BLKS + sparse_kv_num_blks_offset)
+        fblock_n_end = tl.minimum(fkv_num_blocks * SPARSE_KV_MULTIPLE, tl.maximum(tl.cdiv(KV_LEN, BLOCK_N), 1))
+        last_fkv = tl.maximum(fkv_num_blocks - 1, 0)
+        # Slot 0 may still be read by another wave's last P*V above.
+        tl.debug_barrier()
+        if fblock_n_end > 0:
+            pos0 = fkv_start + tl.arange(0, BLOCK_N)
+            pos1 = flex_block_pos(fkv_indices, 1, last_fkv, lane_zero, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N,
+                                  BLOCKS_ARE_CONTIGUOUS, fkv_start)
+            if IS_DIVISIBLE:
+                tok_k = tlx.async_load(K + pos0[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 0))
+                tok_v = tlx.async_load(V + pos0[:, None] * stride_vn + offs_vd[None, :] * stride_vk, tlx.local_view(v_tiles, 0))
             else:
-                m_ij_masked = m_ij
-            alpha = tl.math.exp2(m_i - m_ij_masked)
-            p = tl.math.exp2(post_mod_scores - m_ij_masked[:, None])
+                tok_k = tlx.async_load(K + pos0[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 0),
+                                       mask=pos0[:, None] < KV_LEN)
+                tok_v = tlx.async_load(V + pos0[:, None] * stride_vn + offs_vd[None, :] * stride_vk, tlx.local_view(v_tiles, 0),
+                                       mask=pos0[:, None] < KV_LEN)
+            tlx.async_load_commit_group([tok_k, tok_v])
+            k1_mask = (pos1[:, None] < KV_LEN) & (fblock_n_end > 1)
+            tok_k = tlx.async_load(K + pos1[:, None] * stride_kn + offs_d[None, :] * stride_kk, tlx.local_view(k_tiles, 1),
+                                   mask=k1_mask)
+            tlx.async_load_commit_group([tok_k])
+            pos2 = flex_block_pos(fkv_indices, 2, last_fkv, lane_zero, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N,
+                                  BLOCKS_ARE_CONTIGUOUS, fkv_start)
+            wait = tlx.async_load_wait_group(1)
+            kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, 0)), token=wait, relaxed=True)
+            qk = tl.dot(q, kt)
+            offs_n = pos0
+            if not FOLD_SCALE:
+                qk = qk * qk_scale
+            n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+            {{ modification(
+                subgraph_number=0,
+                output_name="post_mod_scores",
+                score="qk",
+                b="off_zq",
+                h="off_hq",
+                m="m",
+                n="n",
+                out="qk"
+            ) | indent_except_first(3) }}
+            if not IS_DIVISIBLE:
+                post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+            m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T, ROWS_GUARANTEED_SAFE)
+            for _sn in range(0, fblock_n_end - 1):
+                wait = tlx.async_load_wait_group(0)
+                idx3 = flex_block_idx(fkv_indices, _sn + 3, last_fkv, lane_zero, SPARSE_KV_MULTIPLE, BLOCKS_ARE_CONTIGUOUS)
+                k_mask = (pos2[:, None] < KV_LEN) & (_sn + 2 < fblock_n_end)
+                tok_k = tlx.async_load(K + pos2[:, None] * stride_kn + offs_d[None, :] * stride_kk,
+                                       tlx.local_view(k_tiles, _sn % NUM_KV_BUFFERS), mask=k_mask)
+                if IS_DIVISIBLE:
+                    tok_v = tlx.async_load(V + pos1[:, None] * stride_vn + offs_vd[None, :] * stride_vk,
+                                           tlx.local_view(v_tiles, (_sn + 1) % NUM_KV_BUFFERS))
+                else:
+                    tok_v = tlx.async_load(V + pos1[:, None] * stride_vn + offs_vd[None, :] * stride_vk,
+                                           tlx.local_view(v_tiles, (_sn + 1) % NUM_KV_BUFFERS), mask=pos1[:, None] < KV_LEN)
+                tlx.async_load_commit_group([tok_k, tok_v])
+
+                kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)), token=wait,
+                                    relaxed=True)
+                qk = tl.dot(q, kt)
+
+                l_i = l_i * alpha + tl.sum(p, 1)
+                if LAZY_RESCALE:
+                    acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+                else:
+                    acc = acc * alpha[:, None]
+                v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+                acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
+
+                offs_n = pos1
+                if not FOLD_SCALE:
+                    qk = qk * qk_scale
+                n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+                {{ modification(
+                    subgraph_number=0,
+                    output_name="post_mod_scores",
+                    score="qk",
+                    b="off_zq",
+                    h="off_hq",
+                    m="m",
+                    n="n",
+                    out="qk"
+                ) | indent_except_first(4) }}
+                if not IS_DIVISIBLE:
+                    post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+                m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T, ROWS_GUARANTEED_SAFE)
+                pos1 = pos2
+                pos2 = flex_next_pos(idx3, _sn + 3, SPARSE_KV_BLOCK_SIZE, SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS,
+                                     pos2)
+            wait = tlx.async_load_wait_group(0)
             l_i = l_i * alpha + tl.sum(p, 1)
             acc = acc * alpha[:, None]
-
-            v = tlx.local_load(tlx.local_view(v_tiles, buf), token=wait, relaxed=True)
+            v = tlx.local_load(tlx.local_view(v_tiles, (fblock_n_end - 1) % NUM_KV_BUFFERS), token=wait, relaxed=True)
             acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
-            m_i = m_ij
-
-            offs_n = next_offs_n
-            buf = next_buf
 
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     acc = acc / l_safe[:, None]
@@ -291,3 +345,74 @@
             tl.store(max_ptrs, m_i)
         else:
             tl.store(max_ptrs, m_i, mask=offs_m < Q_LEN)
+
+
+@triton.jit
+def flex_lazy_softmax(scores, m_i, SCORE_TO_LOG2: tl.constexpr, THRESHOLD: tl.constexpr,
+                      ROWS_GUARANTEED_SAFE: tl.constexpr):
+    # m_i is kept in base-2 units. Returns the new frame, P, the frame
+    # correction alpha and the rows whose frame advanced.
+    m_blk = tl.max(scores, 1) * SCORE_TO_LOG2
+    m_new = tl.maximum(m_i, m_blk)
+    if THRESHOLD > 0:
+        advance = m_new > m_i + THRESHOLD
+        m_ref = tl.where(advance, m_new, m_i)
+    else:
+        advance = m_new > m_i
+        m_ref = m_new
+    if not ROWS_GUARANTEED_SAFE:
+        m_sub = tl.where(m_ref == float("-inf"), 0.0, m_ref)
+    else:
+        m_sub = m_ref
+    p = tl.math.exp2(scores * SCORE_TO_LOG2 - m_sub[:, None])
+    alpha = tl.math.exp2(m_i - m_sub)
+    return m_ref, p, alpha, advance
+
+
+@triton.jit
+def flex_rescale_rows(acc, alpha_2d):
+    return acc * alpha_2d
+
+
+@triton.constexpr_function
+def flex_acc_layout(nonkdim, num_warps):
+    if nonkdim == 32:
+        return tlx.amd_mfma_layout(version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[num_warps, 1])
+    return tlx.amd_mfma_layout(version=4, instr_shape=[16, 16, 32], transposed=True, warps_per_cta=[num_warps, 1])
+
+
+@triton.jit
+def flex_lazy_rescale(acc, alpha, advance, NONKDIM: tl.constexpr):
+    # Skip the accumulator correction in waves whose rows all kept their frame.
+    # The vote must see the rows in the accumulator's own layout: a wave may
+    # only skip rows it owns.
+    row_layout: tl.constexpr = tlx.slice_layout(flex_acc_layout(NONKDIM, tlx.num_warps()), 1)
+    advance = tlx.require_layout(advance, row_layout, pin=True)
+    return tlx.warp_predicate(tlx.warp_any(advance), acc, flex_rescale_rows, args=(alpha[:, None], ), wave_uniform=True)
+
+
+
+@triton.jit
+def flex_block_idx(indices, j, last, lane_zero, MULT: tl.constexpr, CONTIGUOUS: tl.constexpr):
+    # Sparse-block index of KV tile j as a lane vector (clamped in range).
+    if CONTIGUOUS:
+        return lane_zero
+    return tl.load(indices + tl.minimum(j // MULT, last) + lane_zero, eviction_policy="evict_last")
+
+
+@triton.jit
+def flex_next_pos(idx, j, SPARSE: tl.constexpr, MULT: tl.constexpr, BLOCK_N: tl.constexpr,
+                  CONTIGUOUS: tl.constexpr, prev):
+    # Row positions of KV tile j given its sparse-block index; prev is tile j-1.
+    if CONTIGUOUS:
+        return prev + BLOCK_N
+    return idx * SPARSE + (j % MULT) * BLOCK_N + tl.arange(0, BLOCK_N)
+
+
+@triton.jit
+def flex_block_pos(indices, j, last, lane_zero, SPARSE: tl.constexpr, MULT: tl.constexpr, BLOCK_N: tl.constexpr,
+                   CONTIGUOUS: tl.constexpr, start):
+    if CONTIGUOUS:
+        return start + j * BLOCK_N + tl.arange(0, BLOCK_N)
+    idx = flex_block_idx(indices, j, last, lane_zero, MULT, CONTIGUOUS)
+    return idx * SPARSE + (j % MULT) * BLOCK_N + tl.arange(0, BLOCK_N)
