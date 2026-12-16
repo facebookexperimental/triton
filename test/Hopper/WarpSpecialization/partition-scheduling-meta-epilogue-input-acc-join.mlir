@@ -8,13 +8,13 @@
 // load partition, which would hand the fp32 accumulator and its transpose to
 // the load partition through shared memory.
 
-// CHECK: tt.descriptor_load {{.*}}ttg.partition = array<i32: [[LOAD:[0-9]+]]>{{.*}} -> tensor<128x64xf32
-// CHECK-NEXT: ttg.convert_layout {{.*}}ttg.partition = array<i32: [[ACC:[0-9]+]]>
-// CHECK-NEXT: ttng.tmem_load {{.*}}ttg.partition = array<i32: [[ACC]]>
-// CHECK-NEXT: arith.mulf {{.*}}ttg.partition = array<i32: [[ACC]]>
-// CHECK: tt.store {{.*}}ttg.partition = array<i32: [[ACC]]>
-// CHECK: tt.trans {{.*}}ttg.partition = array<i32: [[ACC]]>
-// CHECK: tt.store {{.*}}ttg.partition = array<i32: [[ACC]]>
+// CHECK: tt.descriptor_load {{.*}}ttg.partition = array<i32: 1>{{.*}} -> tensor<128x64xf32
+// CHECK-NEXT: ttg.convert_layout {{.*}}ttg.partition = array<i32: 0>
+// CHECK-NEXT: ttng.tmem_load {{.*}}ttg.partition = array<i32: 0>
+// CHECK-NEXT: arith.mulf {{.*}}ttg.partition = array<i32: 0>
+// CHECK: tt.store {{.*}}ttg.partition = array<i32: 0>
+// CHECK: tt.trans {{.*}}ttg.partition = array<i32: 0>
+// CHECK: tt.store {{.*}}ttg.partition = array<i32: 0>
 // CHECK: ttg.partition.types = ["computation", "load", "gemm"]
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -293,10 +293,10 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
 // joins only its accumulator's ops, so they get separate computation
 // partitions.
 
-// CHECK: ttng.tmem_load %{{.*}}ttg.partition = array<i32: [[ACCA:[0-9]+]]>
-// CHECK: ttng.tmem_load %{{.*}}ttg.partition = array<i32: [[ACCB:[0-9]+]]>
-// CHECK: arith.mulf {{.*}}ttg.partition = array<i32: [[ACCB]]>
-// CHECK: arith.mulf {{.*}}ttg.partition = array<i32: [[ACCA]]>
+// CHECK: ttng.tmem_load %{{.*}}ttg.partition = array<i32: 0>
+// CHECK: ttng.tmem_load %{{.*}}ttg.partition = array<i32: 3>
+// CHECK: arith.mulf {{.*}}ttg.partition = array<i32: 3>
+// CHECK: arith.mulf {{.*}}ttg.partition = array<i32: 0>
 // CHECK: ttg.partition.types = ["computation", "load", "gemm", "computation"]
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>

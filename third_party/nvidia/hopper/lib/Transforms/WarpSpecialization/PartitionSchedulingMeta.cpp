@@ -2285,7 +2285,9 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   // accumulator joins that accumulator's ops in a computation partition.
   if (!nonMMALoads.empty()) {
     // One forward slice per accumulator read; getForwardSlice drops its root,
-    // so add the read after it.
+    // so add the read after it. A Hopper warp_group_dot sits in the K loop and
+    // its slice ends at the inner scf.yield, so outer-loop epilogue inputs
+    // never meet it there.
     SmallVector<SetVector<Operation *>> accSlices;
     SetVector<Operation *> accSlice;
     mainLoop->walk([&](Operation *op) {
