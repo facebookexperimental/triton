@@ -144,10 +144,10 @@ The core keeps the semantic op and its physical realization apart; the realizati
 
 | Computation | Physical realizations in the prototype |
 |---|---|
-| Contract | tcgen05 MMA in a re-emitted role or in tlx.ops' role; single CTA or a CTA pair (cta_group::2); split over K (partitioned) |
+| Contract | tcgen05 MMA in a re-emitted role or in tlx.ops' role; single CTA or a CTA pair (cta_group::2); split over K (partitioned); block-scaled MXFP8 on tlx.ops' MXFP8 roles |
 | Contract -> Contract | MATERIALIZE (HBM between two kernels); STREAM (hidden tile streamed or resident in SMEM, the consumer accumulates over it); SLAB (whole intermediate resident in SMEM as the consumer's B), on one CTA or a CTA pair |
 | Map | registers of a tile transform role, an epilogue, or a row kernel |
-| Reduce | in a GEMM epilogue when the tile covers the reduced axis (row epilogue, TMEM slice sweeps); across streamed tiles in a transform role; in a row kernel (resident or chunked); partitioned with a combine (H split) |
+| Reduce | in a GEMM epilogue when the tile covers the reduced axis (row epilogue, TMEM slice sweeps) or when a CTA cluster covers it (one DSMEM exchange of per-row partials per reduction level); across streamed tiles in a transform role; in a row kernel (resident or chunked); partitioned with a combine (H split) |
 
 Relationships among the abstractions (compose.py, schedule.py):
 - **Computation domains** become **sequence domains** (`Seq`, `Pieces`): the loops a role walks, with their
@@ -187,11 +187,26 @@ type-checked the code after a constexpr-if `return`, so a resident buffer met th
 **Verified**: the code sections of the PTX of 21 kernels (tlx.ops mm in six configurations, addmm, mm_bias_grad,
 and our tlx.ops-role kernels) are identical before and after; DWARF sections differ only by line numbers.
 
+Block-scaled contractions (`_scaled_mm` with E4M3 operands and E8M0 scales, one per 32 values along K, in
+cuBLAS's blocked layout) bind tlx.ops' MXFP8 roles (`mm_mxfp/sm100.py`) as they are. The frontend keeps
+`_scaled_mm`'s contract: `Contract.scales` and `scale_format` name the scale inputs and their layout, the
+accumulator is fp32 and every epilogue op follows it. Differences from the BF16 roles that the composition
+speaks:
+- one ring slot holds A, B and both 512-byte scale atoms (128 rows x 128 k values) on one transaction-counted
+  barrier; the scale descriptors view the flat blocked scales as `(1, rows/128, K/128, 2, 256)`;
+- the MMA role leaves the accumulator protocol to its caller: wait for the TMEM slot, issue, commit;
+- the scaled MMA stages its scales in 64 TMEM columns beside the accumulators, which the TMEM budget counts;
+- M may be ragged (TMA zero-fills and clips; the scales of a ragged operand are padded to whole atoms; tlx.ops
+  pads natural-layout scales the same way); N is a multiple of `BLOCK_N`.
+Eligibility (`lower._check_scaled`) names each missing capability. The interpreter decodes each 32-value block
+before the matmul, so the oracle sees exactly the operands the MMA sees.
+
 Which roles run where (**verified** in code):
 
 | Kernel | Producer | MMA |
 |---|---|---|
 | standalone GEMM, `tlx_ops` / `tlx_ops_collab` | tlx.ops | tlx.ops |
+| standalone MXFP8 GEMM (`tlx_ops_collab` only) | tlx.ops (MXFP8) | tlx.ops (MXFP8) |
 | standalone GEMM, `own` | core (`_producer_body`) | core (`_own_mma`) |
 | STREAM GEMM1 | tlx.ops (`tlx_ops_collab`) or core | tlx.ops or core |
 | STREAM GEMM2 (on-chip A) | core (B only) | tlx.ops (`A_BUFFERS`, `N_PIECES`) or core |
@@ -220,6 +235,12 @@ enums (no callbacks, expressions or source text).
   Configs-controlled default, not a tuned choice. No realization outside the list is used: an Inductor-only
   Configs never falls back to generated kernels, and an explicit `Strategy` naming an unlisted realization
   is rejected.
+- Search: after the per-unit top options and the sweeps, `SearchPolicy.refine_per_unit` measures options one
+  config axis away from the pick (ring stages aside) and moves to any faster one. The estimate does not rank
+  the epilogue store, accumulator depth, swizzle group or epilogue warps, and the measured best often differs
+  from the top-ranked option only in one of them.
+- Row clusters: `DecompositionPolicy.row_cluster_max_ctas` offers row epilogues whose n tiles span a cluster
+  (`GemmConfig.reduce_ctas`), appended after every other option so earlier options keep their positions.
 - Validation in two levels: each record checks its value domains when built; `strategy.check_configs`
   checks what the core can interpret (implemented rewrites, recipe combinations with a mechanism).
 - Device facts come from the device: `lower.num_sms()` and `lower.device_limits()` read the driver through
@@ -542,6 +563,11 @@ options, ordered candidates with estimates, legality text, best four plans).
 | device facts from the driver | identical | identical | identical |
 | derived pair SLAB as default | identical | 66 pair records change (derived) | 3 plan renderings change |
 | references moved to `reference.py` | identical (reference renders its 40478 too) | identical | identical |
+
+MXFP8 contractions, row clusters and search refinement: 1171 BF16 unit renders (every option of four programs:
+linear + bias, two linears + addcmul, linear + RMSNorm, bmm -> bmm) hash identically before and after with
+`row_cluster_max_ctas=1`; the cluster options are new options, and refinement changes which option is
+measured, not any render.
 | consolidation: Partial contract, Configs-governed rows, `RowDefaults`, partition checks | identical | identical | identical |
 
 Derived against hand-wired (**verified**):
@@ -680,8 +706,13 @@ Verified:
 - **Storage accounting** misses about 5 KB of compiler scratch for one STREAM configuration; the search drops
   it as a failed candidate.
 - **Remainder tiles** are unsupported in most modes; general views and slices are rejected.
-- **Row epilogues** are single-CTA (pointer stores of row vectors). Whether this causes linear_layernorm's
-  gap to Inductor is not yet attributed.
+- **Row epilogues** run on one CTA or, on tlx.ops' collaborative roles, on a cluster of up to 8 single-CTA
+  MMAs along n (tiles walked n-inner, rank 0 stores row vectors); not on CTA pairs.
+- **MXFP8**: one recipe (E4M3, E8M0 per 32, blocked); no ragged N; no quantized outputs (a quantize epilogue
+  needs a frontend op and scale stores); tlx.ops' resident-B and fused-N-tile MXFP8 configurations are not
+  bound. On the shapes studied (B200), Next's candidate selection accounted for most of the tall, narrow gap
+  to `mm_mxfp`'s autotuned kernel (about 5% on 294912x384x512): on tlx.ops' winning mainloop config, Next is
+  within 1% of `mm_mxfp`, and the resident-B and fused-N-tile schedules recovered at most 1-2%.
 - **Scope**: TorchTLX Next takes ATen graphs directly (`api.compile_graph`). Full PT2 integration (section 3)
   and fused SwiGLU generation are follow-ups.
 - `SAMPLED` rewrites stay opt-in; a one-pass variance that is not `SAMPLED` is not implemented, and Welford's

@@ -31,6 +31,8 @@ class Numerics(enum.Enum):
     FP32_REASSOCIATION = "fp32_reassociation"
     # Moves a 16-bit rounding point: results can differ by 16-bit rounding error.
     ROUNDING_POINT_MOVED = "rounding_point_moved"
+    # A hardware approximation of a transcendental with a documented maximum relative error.
+    APPROXIMATE_INTRINSIC = "approximate_intrinsic"
 
     @property
     def needs_accuracy_check(self) -> bool:
@@ -85,6 +87,8 @@ def fold_upcast_operands(prog: Program) -> Program:
     """
     prog = _clone(prog)
     for c in prog.contracts():
+        if c.scales:
+            continue
         lhs, rhs = _as_upcast(prog, c.lhs), _as_upcast(prog, c.rhs)
         if lhs is None or rhs is None or prog.values[lhs].dtype != prog.values[rhs].dtype:
             # Mixed 16-bit operands stay an fp32 contraction: no MMA takes bf16 x fp16.
@@ -135,6 +139,9 @@ def commute_row_scale(prog: Program) -> list[Rewrite]:
     """
     found = []
     for c in prog.contracts():
+        if c.scales:
+            # The lhs data is block-scaled along k; its factors are not plain values.
+            continue
         src, rounded = c.lhs, None
         op = prog.producer(src)
         if isinstance(op, Map) and op.fn == "cast":
@@ -174,6 +181,43 @@ def commute_row_scale(prog: Program) -> list[Rewrite]:
         # established. Measured within tolerance on seeds, near-constant and zero-variance rows, magnitudes
         # 1e-2..1e2 and outliers: evidence on samples only.
         found.append(Rewrite("commute_row_scale", new, numerics, note, Guarantee.SAMPLED))
+    return found
+
+
+# ``tanh.approx.f32``'s maximum relative error is 2^-10.987 (PTX ISA), so ``sigmoid(x) = 0.5 * tanh(x / 2) + 0.5``
+# moves by at most 2^-12 absolute, and ``silu(x) = x * sigmoid(x)`` by at most |x| * 2^-12 absolute.
+_APPROXIMABLE = {"sigmoid": "sigmoid_approx", "silu": "silu_approx"}
+
+
+def _approximate(prog: Program, fns: set[str]) -> tuple[Program, int]:
+    new = _clone(prog)
+    hits = 0
+    for i, op in enumerate(new.ops):
+        if isinstance(op, Map) and op.fn in fns:
+            new.ops[i] = dataclasses.replace(op, fn=_APPROXIMABLE[op.fn])
+            hits += 1
+    return new, hits
+
+
+def approx_transcendentals(prog: Program) -> list[Rewrite]:
+    """``sigmoid`` and ``silu`` -> their ``tanh.approx`` forms (one SFU instruction instead of exp and a reciprocal).
+
+    ``APPROXIMATE_INTRINSIC``. Sigmoid alone: at most 2^-12 absolute per element, below one bf16 rounding of a value
+    near 0.5, for every input: ``BOUNDED``. With silu: at most |x| * 2^-12 absolute, but unbounded relative to the
+    output where silu(x) tends to 0 (large negative x, where the tanh form cancels): ``SAMPLED``. Either way the
+    accuracy check decides on the measured inputs.
+    """
+    found = []
+    sig, n_sig = _approximate(prog, {"sigmoid"})
+    if n_sig:
+        found.append(
+            Rewrite("approx_transcendentals", sig, Numerics.APPROXIMATE_INTRINSIC,
+                    f"{n_sig} sigmoid ops on tanh.approx (|error| <= 2^-12)", Guarantee.BOUNDED))
+    both, n_both = _approximate(prog, set(_APPROXIMABLE))
+    if n_both > n_sig:
+        found.append(
+            Rewrite("approx_transcendentals", both, Numerics.APPROXIMATE_INTRINSIC,
+                    f"{n_both} sigmoid/silu ops on tanh.approx (silu |error| <= |x| * 2^-12)", Guarantee.SAMPLED))
     return found
 
 
@@ -264,7 +308,7 @@ def explicit_accumulator_cast(prog: Program) -> Program:
             continue
         acc = prog.fresh("acc")
         prog.values[acc] = Value(acc, v.axes, torch.float32)
-        _replace_op(prog, c.out, [Contract(acc, c.lhs, c.rhs, c.reduce_axes), Map(c.out, "cast", (acc, ), v.dtype)])
+        _replace_op(prog, c.out, [dataclasses.replace(c, out=acc), Map(c.out, "cast", (acc, ), v.dtype)])
     return prog
 
 

@@ -451,9 +451,11 @@ class AmdWarpPipeConfig:
     block_n: int
     block_k: int
     num_buffers: int
-    #: False on the register path, which allocates no LDS at all.
+    #: False on the register path, which Triton's auto-pipeliner stages in LDS.
     use_async: bool = True
     elem_bytes: int = OPERAND_ELEM_BYTES
+    #: ``num_stages`` of the register path; the async path is hand-pipelined.
+    num_stages: int = 3
 
 
 class AmdWarpPipeModel:
@@ -495,10 +497,15 @@ class AmdWarpPipeModel:
 
     @staticmethod
     def estimate_smem(cfg: AmdWarpPipeConfig) -> int:
-        """Bytes of LDS the warp-pipe needs. Zero on the register path."""
-        if not cfg.use_async:
-            return 0
-        return ((cfg.block_m + cfg.block_n) * cfg.block_k * cfg.elem_bytes * cfg.num_buffers)
+        """Bytes of LDS the warp-pipe needs.
+
+        The register path allocates no ``local_alloc``, but the auto-pipeliner
+        keeps ``num_stages`` A/B tiles in LDS. On gfx950 the compiler reported
+        that figure plus 3-7 KB of scratch for every overflowing bmm tile
+        (e.g. 256x256x64: 199,648 B; 32x256x128: 227,296 B).
+        """
+        stages = cfg.num_buffers if cfg.use_async else cfg.num_stages
+        return (cfg.block_m + cfg.block_n) * cfg.block_k * cfg.elem_bytes * stages
 
     @staticmethod
     def estimate_tmem_columns(cfg: AmdWarpPipeConfig) -> int:

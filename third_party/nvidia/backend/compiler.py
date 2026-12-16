@@ -113,6 +113,19 @@ def min_dot_size(target: GPUTarget):
     return check_dot_compatibility
 
 
+def ptxas_reg_alloc_workaround(version: str, extra_options: list[str]) -> list[str]:
+    """`--regAllocOptLevel=2` for the ptxas releases that need it, unless the caller's ptxas options pick a level.
+
+    It works around a register-allocation bug in ptxas 13.0 and 13.1 that ptxas 13.2 fixes (#12682). On fixed
+    releases it only costs performance: on H100 the TLX varlen attention forward spills more and waits for its PV
+    wgmma before the softmax instead of after it, 5-6% slower.
+    """
+    if any(o.startswith("--regAllocOptLevel") for o in extra_options):
+        return []
+    major, minor = map(int, version.split(".")[:2])
+    return ["--regAllocOptLevel=2"] if major == 13 and minor < 2 else []
+
+
 def get_ptxas(arch: int) -> knobs.NvidiaTool:
     return knobs.nvidia.ptxas
 
@@ -1615,8 +1628,7 @@ class CUDABackend(BaseBackend):
             # The regular compile must stay plain, or the launch-time A/B would compare ACF to ACF.
             ptx_extra_options += list(apply_controls or [])
 
-            # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
-            reg_alloc = ['--regAllocOptLevel=2']
+            reg_alloc = ptxas_reg_alloc_workaround(ptxas_tool.version, ptx_extra_options)
 
             ptxas_cmd = [
                 ptxas,

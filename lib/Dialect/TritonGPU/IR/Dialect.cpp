@@ -365,10 +365,13 @@ SmallVector<unsigned> getOrder(SharedEncodingTrait layout,
     return linearEnc.getOrder();
   }
   if (auto sharedLayout = dyn_cast<NVMMASharedEncodingAttr>(layout)) {
-    if (shape.size() == 1) {
-      return {0};
+    auto order = getMatrixOrder(shape.size(), /*rowMajor=*/true);
+    if (sharedLayout.getTransposed()) {
+      // Move the first layout axis to the front, skipping pipeline stages.
+      auto end = order.begin() + sharedLayout.getRank();
+      std::rotate(order.begin(), end - 1, end);
     }
-    return getMatrixOrder(shape.size(), !sharedLayout.getTransposed());
+    return order;
   }
   if (auto sharedLayout = dyn_cast<AMDRotatingSharedEncodingAttr>(layout)) {
     return llvm::to_vector(sharedLayout.getOrder());
@@ -569,8 +572,8 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   auto padded = dyn_cast<PaddedSharedEncodingAttr>(layout);
   if (!nvmma && !swizzled && !rotating && !padded)
     return fail("not an NVMMA, swizzled, rotating or padded shared encoding");
-  if (tile.size() != 2 || getNumCTAs(layout) != 1)
-    return fail("not a single-CTA rank-2 tile");
+  if (tile.size() != 1 && (tile.size() != 2 || getNumCTAs(layout) != 1))
+    return fail("not a rank-1 or single-CTA rank-2 tile");
   if (nvmma && nvmma.getFp4Padded())
     return fail("padded FP4 tiles keep the pow2 cover");
   MLIRContext *ctx = layout.getContext();
@@ -591,6 +594,32 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
     if (stride != product(tile) &&
         stride % *llvm::max_element(padded.getIntervals()) != 0)
       return fail("an odd offset digit is not on a padding interval");
+    return ll;
+  }
+  if (tile.size() == 1) {
+    // A CTA split of the array leaves the offsets short of the cover.
+    SmallVector<int64_t> cover = {int64_t(llvm::PowerOf2Ceil(tile[0]))};
+    FailureOr<LinearLayout> ll = failure();
+    if (!nvmma)
+      ll = cast<SharedEncodingTrait>(layout).toLinearLayout(cover);
+    else if (nvmma.getSwizzlingByteWidth() == 0)
+      ll = nvmmaSharedToLinearLayout(cover, nvmma, TMAMode::Tiled,
+                                     /*disableSwizzle=*/false,
+                                     /*emitErrors=*/false);
+    if (failed(ll))
+      return fail("the pow2 cover has no rank-1 layout");
+    auto kDim = StringAttr::get(ctx, "dim0");
+    int64_t width = tile[0] & -tile[0];
+    int boxBits = llvm::Log2_64(width);
+    int offsetBits = boxBits + llvm::Log2_64(cover[0] / width);
+    bool dense = ll->getInDimSizeLog2(kOffset) == offsetBits;
+    for (int i = 0; dense && i < offsetBits; ++i) {
+      int64_t basis = ll->getBasis(kOffset, i, kDim);
+      dense = i < boxBits ? basis < width : basis == width << (i - boxBits);
+    }
+    if (!dense)
+      return fail("the pow2 layout does not hold the array in its leading "
+                  "offsets");
     return ll;
   }
   SmallVector<unsigned> order =
@@ -2531,6 +2560,10 @@ LogicalResult AMDMfmaEncodingAttr::verify(
 
   if (!(elementBitWidth == 32 || elementBitWidth == 64))
     return emitError() << "elementBitWidth must be 32 or 64";
+
+  if (!llvm::all_of(tilesPerWarp, llvm::isPowerOf2_32))
+    return emitError()
+           << "every element in tilesPerWarp must be a power of two";
 
   return success();
 }
@@ -5622,6 +5655,13 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
   for (Region &region : op->getRegions())
     if (!region.empty())
       llvm::append_range(types, region.front().getArgumentTypes());
+  // Only trivial tensor captures lower: they are rematerialized in each
+  // partition.
+  if (isa<WarpSpecializePartitionsOp>(op))
+    for (Type type : op->getOperandTypes())
+      if (auto tensorTy = dyn_cast<RankedTensorType>(type);
+          tensorTy && hasExactNpotLayout(tensorTy))
+        return op->emitError("NPOT tensor capture is not yet supported");
   // This check stays: the tensor verifier runs before nested op
   // verification, so it is the first rejection an NPOT tensor on
   // an ordinary op meets.
