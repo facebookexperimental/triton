@@ -68,7 +68,8 @@ def test_descriptor_gather(offset_dtype, device):
     assert kernel.asm["ttgir"].count("ttng.async_tma_gather") == 1
     assert "multicast" not in kernel.asm["ttgir"]
     gather4_count = BLOCK_M * BLOCK_N * x.element_size() // (4 * 4 * 128)
-    assert kernel.asm["ptx"].count("cp.async.bulk.tensor.2d.tile::gather4") == gather4_count
+    # PTX canonical form puts .shared::cta.global before .tile::gather4; count the mode token only.
+    assert kernel.asm["ptx"].count("tile::gather4") == gather4_count
     torch.testing.assert_close(y, x[x_offsets.long()])
 
 
@@ -135,7 +136,7 @@ def test_descriptor_scatter_compiles_on_sm103up(capability, ptx_target):
     assert compiled["ttgir"].count("ttng.async_tma_scatter") == 1
     assert ".version 9.5" in compiled["ptx"]
     assert f".target {ptx_target}" in compiled["ptx"]
-    assert "cp.async.bulk.tensor.2d.tile::scatter4" in compiled["ptx"]
+    assert "tile::scatter4" in compiled["ptx"]  # canonical PTX orders qualifiers before .tile
 
 
 @triton.jit
@@ -210,7 +211,7 @@ def test_descriptor_scatter(offset_dtype, device):
 
     assert kernel.asm["ttgir"].count("ttng.async_tma_scatter") == 1
     scatter4_count = BLOCK_M // 16
-    assert kernel.asm["ptx"].count("cp.async.bulk.tensor.2d.tile::scatter4") == scatter4_count
+    assert kernel.asm["ptx"].count("tile::scatter4") == scatter4_count  # see gather above
     expected = torch.full_like(y, -1)
     expected[x_offsets.long()] = x
     torch.testing.assert_close(y, expected)

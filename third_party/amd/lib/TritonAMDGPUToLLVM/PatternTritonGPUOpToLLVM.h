@@ -64,6 +64,11 @@ void populateFpCastOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 // exception handling, etc.
 void adjustModeRegister(ModuleOp mod, const TargetInfo &targetInfo);
 
+// Reject a contiguity requirement that the final blocked layout does not
+// establish. This has to run before partial conversion: a failed pattern
+// alone does not fail conversion for AMD ops with unknown legality.
+LogicalResult validateContiguityRequirements(ModuleOp mod);
+
 void populateLoadStoreOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                        const TargetInfo &targetInfo,
                                        RewritePatternSet &patterns,

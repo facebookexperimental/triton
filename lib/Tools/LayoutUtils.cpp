@@ -562,36 +562,20 @@ LinearLayout ensureLayoutNotLargerThan(const LinearLayout &layout,
       continue;
     }
     assert(actualSize % desiredSize == 0);
-    // <inDimName, basisIdx, outValue>
-    std::vector<std::tuple<StringAttr, int, int>> sortedBases;
-    for (auto [inDimName, basis] : bases) {
+    int32_t mask = desiredSize - 1;
+    for (auto &[inDimName, basis] : bases) {
       for (size_t basisIdx = 0; basisIdx < basis.size(); basisIdx++) {
-        auto outValue = basis[basisIdx][outDim.index()];
-        if (outValue == 0) {
+        int32_t &outValue = basis[basisIdx][outDim.index()];
+        if (outValue < desiredSize) {
           continue;
         }
-        assert(llvm::isPowerOf2_32(outValue));
-        sortedBases.emplace_back(inDimName, basisIdx, outValue);
-      }
-    }
-    // From the largest basis to the smallest.
-    llvm::sort(sortedBases,
-               [](auto a, auto b) { return std::get<2>(a) > std::get<2>(b); });
-    for (size_t i = 0; i < sortedBases.size() && actualSize > desiredSize;) {
-      int outValue = std::get<2>(sortedBases[i]);
-      do {
-        auto inDimName = std::get<0>(sortedBases[i]);
-        auto basisIdx = std::get<1>(sortedBases[i++]);
-        if (!broadcastRegisters && inDimName == kRegister) {
+        if (!broadcastRegisters && inDimName == kRegister &&
+            (outValue & mask) == 0) {
           broadcastedDims.insert(basisIdx);
         } else {
-          bases[inDimName][basisIdx][outDim.index()] = 0;
+          outValue &= mask;
         }
-      } while (i < sortedBases.size() &&
-               std::get<2>(sortedBases[i]) == outValue);
-      // Duplicate bases encode the same output bit and halve actualSize only
-      // after every copy has been removed.
-      actualSize >>= 1;
+      }
     }
   }
   auto radices = layout.getInputRadices();
@@ -758,6 +742,15 @@ uint64_t getInputBasisMask(const LinearLayout &layout, StringAttr inDim,
       mask |= uint64_t{1} << indexedBasis.index();
   }
   return mask;
+}
+
+uint32_t getGroupZeroMask(unsigned varyingIdBits) {
+  assert(varyingIdBits < 32);
+  uint32_t pattern = 1;
+  for (unsigned stride = 1; stride <= varyingIdBits; stride <<= 1)
+    if (varyingIdBits & stride)
+      pattern |= pattern << stride;
+  return pattern;
 }
 
 IdentityFactor factorMaximalIdentityPrefix(const LinearLayout &layout,

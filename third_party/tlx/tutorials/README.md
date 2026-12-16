@@ -1,6 +1,44 @@
-# AMD attention tutorials
+# TLX tutorials
 
-## PyTorch FlashAttention backward
+This directory is a curated set of TLX tutorial kernels. Most production
+kernels also ship in `tlx.ops` (`../ops/`); the tutorials kept here are
+either simple representatives -- one FlashAttention and one GEMM per
+architecture, each showing that hardware's main TLX feature -- or
+standalone copies kept for teaching. Tests for the kept tutorials live
+in `testing/`; authoritative tests for kernels promoted to `tlx.ops`
+live in `python/test/unit/tlx_ops/`.
+
+## Index
+
+| Architecture | FlashAttention | GEMM / other |
+|---|---|---|
+| Hopper (sm90) | [`hopper_fa_ws_pipelined_pingpong.py`](hopper_fa_ws_pipelined_pingpong.py) -- warp-spec ping-pong, WGMMA/TMA | [`hopper_gemm_pipelined.py`](hopper_gemm_pipelined.py) -- pipelined GEMM |
+| Blackwell (sm100) | [`blackwell_fa_ws_pipelined_persistent.py`](blackwell_fa_ws_pipelined_persistent.py) -- most complete FA: persistent warp-specialized forward+backward, TMA/TMEM, FAST_FIXED (fixed-gauge) softmax | [`blackwell_gemm_ws.py`](blackwell_gemm_ws.py) -- warp-specialized GEMM; [`blackwell_scaled_mm_ws.py`](blackwell_scaled_mm_ws.py) -- FP8 scaled_mm; [`blackwell_multi_cta_layernorm_ws_test.py`](blackwell_multi_cta_layernorm_ws_test.py) -- multi-CTA LayerNorm |
+| AMD gfx942 (CDNA3) | -- | [`amd_bmm_gfx942.py`](amd_bmm_gfx942.py) -- batched GEMM, register-staged MFMA |
+| AMD gfx950 (CDNA4) | [`amd_fa_gfx950_persistent.py`](amd_fa_gfx950_persistent.py) -- standalone FA: async_simple, async_prefetch, persistent | [`amd_gemm_warp_pipeline_gfx950.py`](amd_gemm_warp_pipeline_gfx950.py) -- warp-pipelined GEMM, XCD remap |
+| AMD gfx1250 (CDNA5) | [`amd_fa_gfx1250_tdm_pipelined.py`](amd_fa_gfx1250_tdm_pipelined.py) -- TDM-pipelined FA entry | [`amd_grouped_gemm_gfx1250.py`](amd_grouped_gemm_gfx1250.py) -- ragged grouped GEMM (TDM) |
+| Rubin (VR200) | -- | [`rubin_grouped_gemm_die_split.py`](rubin_grouped_gemm_die_split.py) and [`rubin_grouped_gemm_locality.py`](rubin_grouped_gemm_locality.py) -- die-local grouped GEMM over the `tlx.ops` sm107 kernel |
+
+## Other tutorials
+
+- [`distributed/`](distributed/) -- symmetric-memory all-gather on Blackwell
+  and MI350; see the note below.
+- [`gfx9_gemm/`](gfx9_gemm/) -- stepwise GEMM tutorial series for gfx9
+  (v0 naive through v9), plus inter-wave, intra-wave, and skinny variants.
+- [`testing/`](testing/) -- tests and perf harnesses for the kept
+  tutorials, plus the Buck-wired TTGIR-to-TLX tools
+  (`compare_tlx_roundtrip.py`, `run_tlx_standalone.py`).
+- GDPA forward: [`gfx950_gdpa.py`](gfx950_gdpa.py) and
+  [`blackwell-gdpa.py`](blackwell-gdpa.py); perf harness
+  `testing/test_gfx950_gdpa_perf.py`, correctness in
+  `python/test/unit/tlx_ops/test_gdpa_*.py`.
+- gfx950 fused addmm + GLU lives in `../ops/kernels/fused/addmm_glu/`
+  (tested by `python/test/unit/tlx_ops/test_addmm_glu_gfx950.py`; perf harness
+  `testing/test_amd_addmm_glu_perf.py`).
+
+## Notes
+
+### PyTorch FlashAttention backward (gfx950, in `tlx.ops`)
 
 The packaged dense gfx950 BF16 backward kernels live in
 [`../ops/kernels/flash_attn/gfx950_bwd.py`](../ops/kernels/flash_attn/gfx950_bwd.py).
@@ -71,175 +109,11 @@ offsets, prepare a fresh plan, normalize O/dO to contiguous storage, and use
 FP32 dQ accumulation. These costs are included in provider measurements.
 CUDA graph capture, empty sequences, local windows, and other unsupported or
 unmeasured cases use the captured native kernel. Preparation and backward
-kernel errors propagate. Use the explicit prepared-plan API below to reuse
-metadata and execute backward inside graph capture.
+kernel errors propagate. Use the explicit prepared-plan API
+(`prepare_flash_attn_varlen_backward` in `triton.tlx.ops`) to reuse metadata
+and execute backward inside graph capture.
 
-## Adaptive FlashAttention
-
-[`amd_fa_adaptive.py`](amd_fa_adaptive.py) implements adaptive and
-fixed-reference non-causal FlashAttention for BF16 tensors on gfx950.  Its
-module documentation contains the online-softmax equations, numerical
-contracts, pipeline structure, and detailed variant guidance.
-
-The general TLX APIs used to express its register ownership and uniform votes
-are documented in the repository [root README](../../../README.md#other-operations).
-
-### API
-
-```python
-from third_party.tlx.tutorials.amd_fa_adaptive import attention
-
-# General-purpose adaptive reference tracking.
-out = attention(q, k, v)
-
-# Fixed reference for comparison; require proven bounds and profile the target.
-out = attention(q, k, v, qk_max_abs=1.0)
-```
-
-See the tutorial module docstring for the online-softmax equations, numerical
-contracts, pipeline structure, and guidance for selecting the adaptive or
-fixed-reference specialization.  The current gfx950 LLVM code is fastest with
-adaptive reference tracking; the bounded specialization is not a performance
-shortcut unless measurements on the exact target prove otherwise.  Run
-`python third_party/tlx/tutorials/amd_fa_adaptive_bench.py --help` for the
-correctness/performance driver.
-
-## Packed variable-length FlashAttention backward
-
-The packaged implementation in
-[`../ops/kernels/flash_attn_varlen/gfx950_bwd.py`](../ops/kernels/flash_attn_varlen/gfx950_bwd.py)
-exposes packed BF16 THD backward with head dimension 128 on gfx950 through
-`triton.tlx.ops`. Non-causal mode supports MHA/GQA with `Hq % Hkv == 0`;
-causal mode supports MHA self-attention with identical Q/KV cumulative offsets
-and `Hq == Hkv`. Prepare a plan once, then reuse it with the same packing:
-
-```python
-from triton.tlx import ops
-
-plan = ops.prepare_flash_attn_varlen_backward(cu_seqlens_q, cu_seqlens_k)
-# FP32 dQ accumulation by default; inputs and returned gradients stay BF16.
-dq, dk, dv = ops.flash_attn_varlen_backward(
-    q, k, v, out, do, lse, plan, sm_scale, causal=False,
-)
-```
-
-Public preparation clones the two rank-1 CUDA int32 offset tensors into
-plan-owned storage and synchronizes to validate them. Offsets must start at
-zero and be strictly increasing; every sequence needs at least one Q and KV
-token. Prepare outside CUDA graph capture and consume the plan on the same
-device and stream. The original offset tensors may then be modified, but all
-plan-owned tensors must remain immutable. Preparation also supplies compact
-H64 dS metadata for eligible prefix inputs. Reusing this plan avoids repeated
-host validation and supports backward graph capture.
-
-Supply the existing forward output and contiguous natural-log FP32 `lse` with
-shape `(query_heads, total_q)`, using the same scale and causal flag as forward.
-Dropout, local windows, and deterministic algorithms are unsupported. Q/K/O/dO
-must be contiguous. This explicit API returns first-order gradients and builds
-no autograd graph, even when inputs require gradients; higher-order derivatives
-are unsupported. Pass `dq_atomic_fp32=False` for BF16 dQ accumulation.
-
-[`amd_fa_varlen_bwd.py`](amd_fa_varlen_bwd.py) retains the lower-level
-`prepare_varlen_backward`, `validate_varlen_backward_plan`, and
-`fa_varlen_backward` entry points as a compatibility shim. Unlike the public
-backward API, `fa_varlen_backward` defaults to BF16 dQ accumulation. When all
-four totals/maxima are supplied to its preparation helper, for example
-`prepare_varlen_backward(cu_q, cu_k, total_q, total_kv, max_q, max_k)`, it
-requires contiguous offsets and asynchronously builds compact BM16/BN128 and
-masked BM32/BN256 schedules on the GPU. This path retains the supplied offsets
-and copies neither offsets nor task counts to the host. Invalid zero-start,
-monotonicity, terminal-total, or maximum-length metadata sets a device error
-flag that suppresses schedule consumption. For untrusted offsets, call
-`validate_varlen_backward_plan(plan)` before reuse to synchronize the flag and
-raise `ValueError` on invalid metadata. Pass `causal=True` to also check Q/KV
-offset equality. The two-argument helper clones and validates offsets like the
-public preparation API, including strided rank-1 inputs.
-
-In causal mode,
-V may use the TritonBench-style `v_storage[:, 0]` view: the head and D axes must
-remain dense while the token stride may include gaps.  Returned `dv` is always
-contiguous.
-
-FP32 dQ accumulation uses FP32 atomics on most routes. Eligible aligned non-causal
-MHA and GQA cases use a shared interleaved schedule: each KV tile reuses K/V
-across its query heads and retains their dK/dV contributions in FP32 before
-storing BF16 outputs. For the batch-19 prefix configuration
-`(total_q, total_kv, max_q, max_kv) = (50754, 100696, 5662, 10414)`, the eager
-Hq/Hkv=12/4 and 64/8 paths can materialize BF16 dS and compute dQ in a separate
-consumer. One producer owns each KV tile, accumulates every query chunk and
-sibling head in FP32, and stores BF16 dK/dV directly. The consumer scales each
-KV256 dQ partial before adding it to the FP32 total, with one final BF16
-conversion.
-
-Both split paths require non-causal FP32 mode and 16-byte aligned Q/K/V/dO
-bases. Hq/Hkv=12/4 uses a fixed-pitch dS temporary of about **11.974 GiB**.
-Hq/Hkv=64/8 uses compact per-sequence rectangles padded to Q16 and KV256;
-the seeded prefix benchmark uses about **36.59 GiB**. The compact layout
-requires metadata attached by public preparation or the legacy two-argument
-helper. Plans prepared with device metadata, and older plans
-without compact dS metadata, retain the H64 FP32-atomic route.
-
-Capture on the current stream of Q's device, or `torch.cuda.OutOfMemoryError`
-from the optional dS allocation, selects the existing FP32-atomic route.
-H12's fallback uses a 0.292 GiB dQ accumulator and two owners with FP32 dK/dV
-partials followed by a reduction. H64's fallback uses a 1.558 GiB dQ accumulator
-and one owner with direct BF16 dK/dV stores. These memory figures exclude all
-other live tensors. Other allocation, capture-query, device-context, and kernel
-errors propagate without retry.
-
-Other shapes, causal attention, and BF16 dQ accumulation retain their existing
-paths, except that misaligned inputs bypass wide aligned copies through the
-generic BM16 kernel.
-
-In non-causal mode the Q and KV offsets are independent.  To model an
-extend-attention workload, pack only the extend tokens in Q and pack the full
-context in K/V, using `q_len = extend_len` and
-`kv_len = prefix_len + extend_len` for each request.  Causal cross-attention
-and causal GQA are rejected by the current specialization.
-
-## gfx1250 TDM kernels
-
-The gfx1250 tutorials use TDM descriptor transfers and WMMA, including fused
-loads with explicit warp masks. These kernels were ported from `tlx-amd-meta`:
-
-| Module | Entry points and supported schedules |
-| --- | --- |
-| [`amd_tdm_gemm_pipelined.py`](amd_tdm_gemm_pipelined.py) | `matmul` retains the config-based API; `matmul_tdm_pipelined_single_warp_per_simd_schedule` adds the sliced-K schedule and transposed B. Both use TDM output stores. |
-| [`amd_fa_tdm_pipelined.py`](amd_fa_tdm_pipelined.py) | `attn_fwd_tdm_pipelined` implements non-causal BF16 attention with FP32 output and a hand-written K/V pipeline. |
-| [`amd_grouped_gemm_gfx1250/`](amd_grouped_gemm_gfx1250/README.md) | `grouped_gemm_phase0` accepts ragged pointer tables; `grouped_gemm_tdm` accepts packed A `[sum(M_g), K]`, B `[G, N, K]`, and int32 group offsets. |
-
-The MXFP GEMM kernels (non-persistent and persistent, FP8/FP4) live in
-[`ops/kernels/mm_mxfp/gfx1250.py`](../ops/kernels/mm_mxfp/gfx1250.py), with
-their benchmark driver in
-[`bench_gfx1250.py`](../ops/kernels/mm_mxfp/bench_gfx1250.py); the grouped
-MXFP GEMM lives in
-[`ops/kernels/grouped_gemm_mxfp/gfx1250.py`](../ops/kernels/grouped_gemm_mxfp/gfx1250.py).
-
-The grouped TDM path requires each group M to be a multiple of `block_m`,
-N to be a multiple of `block_n`, and K to be a multiple of 128 with enough
-tiles to fill the ring. Cross-tile prefetch requires dedicated C staging,
-two input buffers, and an even number of K tiles. The existing tile-ranking
-heuristic is carried over from the reference kernels; benchmark on the target
-system when choosing a configuration.
-
-For a functional grouped GEMM check:
-
-```bash
-python third_party/tlx/tutorials/amd_grouped_gemm_gfx1250/amd_grouped_gemm_gfx1250_test.py \
-  --m_list 256,128 -N 512 -K 512 -BM 128 -BN 256 \
-  --num_programs 2 --dedicated_c_buffer --cross_tile_prefetch \
-  --benchmark_mode none --check
-```
-
-The [grouped benchmark driver](amd_grouped_gemm_gfx1250/bench.py) runs regular
-shape sweeps in separate processes; use `--dry-run` to inspect the commands.
-The GEMM module also provides a benchmark CLI (`--help`). Compile
-checks live in `python/test/unit/language/test_tlx_codegen.py`; gfx1250 runtime
-checks live in `python/test/unit/language/test_tlx_amd_gfx1250.py`. The port
-uses `clamp_bounds=False` explicitly to retain the reference descriptor
-positioning semantics, including predicates and pre-clamped descriptors.
-
-## Symmetric-memory all-gather (Blackwell + MI350)
+### Symmetric-memory all-gather (Blackwell + MI350)
 
 [`blackwell_dist_all_gather.py`](distributed/blackwell_dist_all_gather.py) and
 [`amd_dist_all_gather.py`](distributed/amd_dist_all_gather.py) implement the same
@@ -275,11 +149,11 @@ Architecture deltas, all host-side (the three kernels are arch-agnostic):
 
 Multi-node is out of scope: the pattern assumes intranode peer visibility,
 same as the Blackwell original. The
-[`test_symm_mem_dist_all_gather`](testing/test_correctness.py) unit test
+[`test_dist_all_gather`](testing/test_dist_all_gather.py) unit test
 covers both tutorials: it `mp.spawn`s two ranks, runs the 1 MiB / 64 MiB /
 64 MiB+1-element correctness cases through rendezvous, barriers, and the
 kernels, and skips unless 2+ Blackwell or gfx950 GPUs are visible. Run it
-with `pytest -k test_symm_mem_dist_all_gather` from
+with `pytest -k test_dist_all_gather` from
 `third_party/tlx/tutorials/testing`, or run either tutorial directly:
 
 ```bash
