@@ -2,10 +2,11 @@
 
 // A buffer whose producer and consumer sit in the same partition loop is
 // ordered only by program order: no barrier separates the read of iteration i
-// from the write of iteration i + C that refills the slot (C copies).
-// Pipelining with a stage skew d = sR - sW puts the write of iteration i + d
-// in the loop iteration that reads iteration i, so d > C (or d == C with the
-// write first in the loop body) overwrites the data before it is read.
+// from the write of iteration i + R that refills the slot (R is the reuse
+// distance of its ring). Pipelining with a stage skew d = sR - sW puts the
+// write of iteration i + d in the loop iteration that reads iteration i, so
+// d > R (or d == R with the write first in the loop body) overwrites the data
+// before it is read. Such a loop is not pipelined.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #shared1d = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16, rank = 1}>
@@ -17,15 +18,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // The computation partition of a persistent GEMM whose K loop folded away and
 // whose accumulator fills tensor memory, so it has one copy: the next tile's
 // accumulator init (tmem_store, stage 0) and this tile's read (tmem_load,
-// stage 2). Stage 1 is empty here, so the loop drops it and the read, in an
-// earlier cluster, runs before the next write.
+// stage 2). The loop is not pipelined; empty stages are not dropped.
 
-// CHECK-LABEL: @tmem_single_copy_skew_restaged
+// CHECK-LABEL: @tmem_single_copy_skew_empty_stage
 // CHECK: scf.for
-// CHECK: ttng.tmem_store {{.*}}loop.stage = 0
-// CHECK: ttng.tmem_load {{.*}}loop.stage = 1
-// CHECK: tt.scheduled_max_stage = 1
-tt.func public @tmem_single_copy_skew_restaged(
+// CHECK-NOT: loop.stage = 1
+// CHECK: tt.scheduled_max_stage = 0
+tt.func public @tmem_single_copy_skew_empty_stage(
     %acc: !ttg.memdesc<1x128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
     %init: tensor<128x128xf32, #blocked>,
     %out: !tt.ptr<f32>,
@@ -33,7 +32,7 @@ tt.func public @tmem_single_copy_skew_restaged(
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
   %true = arith.constant true
-  // expected-remark @below {{removed unused stages of warp-specialized partition loop (3 -> 2 stages): stage skew 2 of ttng.tmem_store over ttng.tmem_load exceeded its buffer copies}}
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.tmem_store over ttng.tmem_load in this partition exceeds buffer reuse distance 1}}
   scf.for %i = %c0 to %n step %c1 : i32 {
     %w = ttg.memdesc_index %acc[%c0] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     %tok = ttng.tmem_store %init, %w[], %true {loop.cluster = 1 : i32, loop.stage = 0 : i32} : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -58,7 +57,7 @@ tt.func public @tmem_single_copy_skew_not_pipelined(
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
   %true = arith.constant true
-  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.tmem_store over ttng.tmem_load in this partition exceeds buffer copies 1}}
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.tmem_store over ttng.tmem_load in this partition exceeds buffer reuse distance 1}}
   scf.for %i = %c0 to %n step %c1 : i32 {
     %phase = arith.andi %i, %c1 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
     %w = ttg.memdesc_index %acc[%c0] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -110,7 +109,7 @@ tt.func public @tmem_single_copy_skew_equal_write_first(
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
   %true = arith.constant true
-  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 1 of ttng.tmem_store over ttng.tmem_load in this partition equals buffer copies 1 and precedes the read}}
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 1 of ttng.tmem_store over ttng.tmem_load in this partition equals buffer reuse distance 1 and precedes the read}}
   scf.for %i = %c0 to %n step %c1 : i32 {
     %w = ttg.memdesc_index %acc[%c0] {loop.cluster = 0 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     %tok = ttng.tmem_store %init, %w[], %true {loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -149,6 +148,30 @@ tt.func public @tmem_two_copies_skew_two(
   tt.return
 }
 
+// A constant index into a 4-copy allocation uses slot 0 every iteration: its
+// reuse distance is 1, not 4.
+
+// CHECK-LABEL: @tmem_constant_index_into_multi_copy
+// CHECK: scf.for
+// CHECK-NOT: loop.stage = 1
+// CHECK: tt.scheduled_max_stage = 0
+tt.func public @tmem_constant_index_into_multi_copy(
+    %acc: !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+    %init: tensor<128x128xf32, #blocked>,
+    %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %true = arith.constant true
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.tmem_store over ttng.tmem_load in this partition exceeds buffer reuse distance 1}}
+  scf.for %i = %c0 to %n step %c1 : i32 {
+    %w = ttg.memdesc_index %acc[%c0] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %tok = ttng.tmem_store %init, %w[], %true {loop.cluster = 1 : i32, loop.stage = 0 : i32} : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %r = ttg.memdesc_index %acc[%c0] {loop.cluster = 0 : i32, loop.stage = 2 : i32} : !ttg.memdesc<4x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %v, %tok2 = ttng.tmem_load %r[] {loop.cluster = 0 : i32, loop.stage = 2 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+  } {tt.scheduled_max_stage = 2 : i32, tt.warp_specialize}
+  tt.return
+}
+
 // The producer partition of a persistent GEMM whose K loop folded away loads a
 // 32-element bias (64 bytes) into a one-copy landing buffer that the memory
 // planner keeps at one copy, and reads it in the same partition two stages
@@ -168,7 +191,7 @@ tt.func public @tma_landing_single_copy_skew(
   %c0 = arith.constant 0 : i32
   %c1 = arith.constant 1 : i32
   %true = arith.constant true
-  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.async_tma_copy_global_to_local over ttg.local_load in this partition exceeds buffer copies 1}}
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 2 of ttng.async_tma_copy_global_to_local over ttg.local_load in this partition exceeds buffer reuse distance 1}}
   scf.for %i = %c0 to %n step %c1 : i32 {
     %phase = arith.andi %i, %c1 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
     %bfull = ttg.memdesc_index %bias_full[%c0] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
