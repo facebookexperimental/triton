@@ -447,17 +447,19 @@ def test_collect_uses_same_attempt_checkout_evidence_for_both_workflows(tmp_path
     sha = "a46d2568f456948b74a7e8da5823cca07c3ac370"
     raw = gh_run(1, "2026-10-12T01:00:00Z", pull_requests=[{"number": 4855}], run_attempt=1)
     fast = {**raw, "id": 2}
+    routed_build = "build / candidate / build"
     jobs = {
-        1: [checkout_job(10, "select"), checkout_job(11, "build / build")], 2:
+        1: [checkout_job(10, "select"), checkout_job(11, routed_build)], 2:
         [checkout_job(20, "select"), checkout_job(21, "build / build")]
     }
     _, api, text = collect(tmp_path, {"gpu-tests.yml": [raw], ch.rules.FAST_WF: [fast]}, jobs,
                            logs={jid: source_log(sha)
                                  for jid in [10, 11, 20, 21]})
     records = ch.load_runs(str(tmp_path))
-    for item in records.values():
+    for run_id, build in [(1, routed_build), (2, "build / build")]:
+        item = records[run_id]
         assert item["pr"] == 4855 and item["tested_sha"] == sha and item["run_attempt"] == 1
-        assert {e["job"] for e in item["tested_sha_provenance"]} == {"select", "build / build"}
+        assert {e["job"] for e in item["tested_sha_provenance"]} == {"select", build}
     assert len(text.calls) == len(set(text.calls)) == 4
     assert all("filter=latest" in call for call in api.calls if "/jobs?" in call)
 

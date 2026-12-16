@@ -144,7 +144,7 @@ tt.func @reshape_trailing_exact() {
 
 // -----
 
-// allow_reorder pads as an ordered reshape.
+// A reshape of a padded dim pads with its source group.
 // CHECK-LABEL: @reshape_reorder
 tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
@@ -152,7 +152,7 @@ tt.func @reshape_reorder(%x: !tt.ptr<f32>) {
   // CHECK: %[[V:.*]] = tt.load
   %v = tt.load %s : tensor<3x32x!tt.ptr<f32>>
   // CHECK: tt.reshape %[[V]] : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<3x32xf32> -> tensor<96xf32>
+  %r = tt.reshape %v : tensor<3x32xf32> -> tensor<96xf32>
   tt.return
 }
 
@@ -179,17 +179,17 @@ tt.func @reshape_reorder_trailing(%x: !tt.ptr<f32>) {
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1152 registers x lanes x warps, their pow2 layouts 384}}
   %s = tt.splat %x : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
   %v = tt.load %s : tensor<96x!tt.ptr<f32>>
-  %r = tt.reshape %v allow_reorder : tensor<96xf32> -> tensor<32x3xf32>
+  %r = tt.reshape %v : tensor<96xf32> -> tensor<32x3xf32>
   tt.return
 }
 
 // -----
 
-// A pow2 allow_reorder reshape is unchanged.
+// A pow2 reshape is unchanged.
 // CHECK-LABEL: @reshape_reorder_pow2
 tt.func @reshape_reorder_pow2(%v: tensor<4x32xf32>) {
-  // CHECK: tt.reshape %{{.*}} allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
-  %r = tt.reshape %v allow_reorder : tensor<4x32xf32> -> tensor<128xf32>
+  // CHECK: tt.reshape %{{.*}} : tensor<4x32xf32> -> tensor<128xf32>
+  %r = tt.reshape %v : tensor<4x32xf32> -> tensor<128xf32>
   tt.return
 }
 
@@ -223,7 +223,7 @@ tt.func @impure_asm(%x: tensor<96xi32>) {
 // -----
 
 // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on tt.func}}
-// expected-error @+1 {{'tt.func' op with an NPOT tensor in its signature is unsupported}}
+// expected-error @+1 {{'tt.func' op with an NPOT tensor or memdesc in its signature is unsupported}}
 tt.func @signature(%x: tensor<96xf32>) {
   tt.return
 }
@@ -350,12 +350,14 @@ tt.func @swz_span_dividing() {
 
 // -----
 
-// The span of 8 does not divide 100, so the tile is not exact.
+// The swizzle is wider than the pow2 part of 100, so the tile
+// is not exact and the buffer pads to the cover.
+// CHECK-LABEL: @swz_span_nondividing
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3x128x128xf16
 #swz9 = #ttg.swizzled_shared<{vec = 2, perPhase = 1, maxPhase = 4, order = [1, 0]}>
 #smem9 = #ttg.shared_memory
 tt.func @swz_span_nondividing() {
-  // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
-  // expected-error @+1 {{'ttg.local_alloc' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
+  // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
   %a = ttg.local_alloc : () -> !ttg.memdesc<3x96x100xf16, #swz9, #smem9, mutable>
   tt.return
 }
@@ -368,8 +370,8 @@ tt.func @swz_span_nondividing() {
 #smem12 = #ttg.shared_memory
 tt.func @shared_linear_alloc_message(%po: !tt.ptr<f32>) {
   %c = arith.constant dense<0.0> : tensor<64x104xf32>
-  // expected-remark @+2 {{NPOT shared allocation does not match its exact layout}}
-  // expected-error @+1 {{'ttg.local_alloc' op on an NPOT tensor is unsupported}}
+  // CHECK: ttg.local_alloc {{.*}} -> !ttg.memdesc<64x128xf32
+  // expected-remark @+1 {{NPOT shared allocation does not match its exact layout}}
   %buf = ttg.local_alloc %c : (tensor<64x104xf32>) -> !ttg.memdesc<64x104xf32, #sl12, #smem12, mutable, 64x128>
   %v = ttg.local_load %buf : !ttg.memdesc<64x104xf32, #sl12, #smem12, mutable, 64x128> -> tensor<64x104xf32>
   %so = tt.splat %po : !tt.ptr<f32> -> tensor<64x104x!tt.ptr<f32>>
@@ -475,16 +477,127 @@ tt.func @dummy_tmem_view_arg(%v: !ttg.memdesc<96xi8, #dummy31, #ttng.tensor_memo
 
 // -----
 
-// A tensorless TMA copy's pad is a legality judgment, not the
-// generic missing-trait one: the component fails closed instead
-// of pruning the pad silently.
+// A tensorless TMA copy whose box the target can move is
+// admitted and stays exact.
+// CHECK-LABEL: @tma_desc_only
+// CHECK: ttng.async_tma_copy_global_to_local
 #nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @tma_desc_only(%desc: !tt.tensordesc<96x128xf16>, %alloc: !ttg.memdesc<96x128xf16, #nvmma, #smem, mutable>, %barrier: !ttg.memdesc<1xi64, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>, #smem>, %x: i32, %pred: i1) {
-    // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on ttng.async_tma_copy_global_to_local}}
-    // expected-error @+1 {{'ttng.async_tma_copy_global_to_local' op on an NPOT tensor is unsupported}}
     ttng.async_tma_copy_global_to_local %desc[%x, %x] %alloc, %barrier, %pred : !tt.tensordesc<96x128xf16>, !ttg.memdesc<1xi64, #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>, #smem> -> !ttg.memdesc<96x128xf16, #nvmma, #smem, mutable>
     tt.return
   }
+}
+
+// -----
+
+// A function argument whose memdesc's alloc tile is NPOT joins a
+// padded component by that tile; a signature never retypes, so the
+// func rejects rather than retype a loop's block argument under it.
+// expected-error @+3 {{'tt.func' op with an NPOT tensor or memdesc in its signature is unsupported}}
+#sigswz = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#sigsmem = #ttg.shared_memory
+tt.func @sig_memdesc_alloc_npot(%arg: !ttg.memdesc<64x64xf16, #sigswz, #sigsmem, mutable, 104x64>, %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<104x64xf16, #sigswz, #sigsmem, mutable>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%m = %arg) -> (!ttg.memdesc<64x64xf16, #sigswz, #sigsmem, mutable, 104x64>) : i32 {
+    %s = ttg.memdesc_subslice %buf[0, 0] : !ttg.memdesc<104x64xf16, #sigswz, #sigsmem, mutable> -> !ttg.memdesc<64x64xf16, #sigswz, #sigsmem, mutable, 104x64>
+    scf.yield %s : !ttg.memdesc<64x64xf16, #sigswz, #sigsmem, mutable, 104x64>
+  }
+  tt.return
+}
+
+// -----
+
+// Pin: a signature holding a legal NPOT memdesc cannot retype, so its
+// component takes no cost pad and stays exact; with a local_alloc in
+// the argument's place, the same body pads on its cost.
+// CHECK-LABEL: @signature_memdesc_no_cost_pad
+// CHECK: ttg.local_load {{.*}} -> tensor<96xf32>
+#sigsw1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#sigsmem1 = #ttg.shared_memory
+tt.func @signature_memdesc_no_cost_pad(%m: !ttg.memdesc<96xf32, #sigsw1, #sigsmem1, mutable>, %po: !tt.ptr<f32>) {
+  %v = ttg.local_load %m : !ttg.memdesc<96xf32, #sigsw1, #sigsmem1, mutable> -> tensor<96xf32>
+  %so = tt.splat %po : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %p = tt.addptr %so, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  tt.store %p, %v : tensor<96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @bound_excludes_pad
+// CHECK: %[[RANGE:.*]] = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+// CHECK: %[[MASK:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<128xi32>
+// CHECK-NOT: arith.andi
+// CHECK: %[[X:.*]] = tt.load %{{.*}}, %[[MASK]], %{{.*}} : tensor<128x!tt.ptr<f32>>
+// CHECK-NOT: arith.andi
+// CHECK: tt.store %{{.*}}, %[[X]], %[[MASK]] : tensor<128x!tt.ptr<f32>>
+tt.func @bound_excludes_pad(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %bound = arith.constant dense<64> : tensor<96xi32>
+  %m = arith.cmpi slt, %r, %bound : tensor<96xi32>
+  %sp = tt.splat %src : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %zero = arith.constant dense<0.0> : tensor<96xf32>
+  %x = tt.load %p, %m, %zero : tensor<96x!tt.ptr<f32>>
+  %dp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %q = tt.addptr %dp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  tt.store %q, %x, %m : tensor<96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @predicate_forms
+// CHECK: %[[SGT:.*]] = arith.cmpi sgt, %{{.*}}, %[[RANGE:[0-9a-zA-Z_]+]] : tensor<128xi32>
+// CHECK: %[[SLE:.*]] = arith.cmpi sle, %[[RANGE]]
+// CHECK: %[[UGT:.*]] = arith.cmpi ugt, %{{.*}}, %[[RANGE]]
+// CHECK: %[[ULT:.*]] = arith.cmpi ult, %[[RANGE]]
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[SGT]] : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[SLE]] : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[UGT]] : tensor<128x!tt.ptr<f32>>
+// CHECK: %[[KEPT:.*]] = arith.andi %[[ULT]], %{{.*}} : tensor<128xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[KEPT]] : tensor<128x!tt.ptr<f32>>
+tt.func @predicate_forms(%dst: !tt.ptr<f32>) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %c96 = arith.constant dense<96> : tensor<96xi32>
+  %c95 = arith.constant 95 : i32
+  %c95s = tt.splat %c95 : i32 -> tensor<96xi32>
+  %cmax = arith.constant dense<-1> : tensor<96xi32>
+  %sgt = arith.cmpi sgt, %c96, %r : tensor<96xi32>
+  %sle = arith.cmpi sle, %r, %c95s : tensor<96xi32>
+  %ugt = arith.cmpi ugt, %c96, %r : tensor<96xi32>
+  %ult = arith.cmpi ult, %r, %cmax : tensor<96xi32>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %v = arith.constant dense<1.0> : tensor<96xf32>
+  tt.store %p, %v, %sgt : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %sle : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %ugt : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %ult : tensor<96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @runtime_bound_keeps_live
+// CHECK: %[[MASK:.*]] = arith.andi %{{.*}}, %{{.*}} : tensor<128xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[MASK]] : tensor<128x!tt.ptr<f32>>
+tt.func @runtime_bound_keeps_live(%dst: !tt.ptr<f32>, %n: i32) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %bound = tt.splat %n : i32 -> tensor<96xi32>
+  %m = arith.cmpi slt, %r, %bound : tensor<96xi32>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %v = arith.constant dense<1.0> : tensor<96xf32>
+  tt.store %p, %v, %m : tensor<96x!tt.ptr<f32>>
+  tt.return
 }

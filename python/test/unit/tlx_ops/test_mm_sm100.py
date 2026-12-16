@@ -539,6 +539,94 @@ def _pinned_explicit(cfg):
         sm100._tuned.cache_clear()
 
 
+# Two MMA groups each drain 128 rows, in four 64-column slices.
+_SPLIT_STORE_CONFIG = {
+    "BLOCK_SIZE_M": 256,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 4,
+    "NUM_SMEM_BUFFERS": 2,
+    "NUM_TMEM_BUFFERS": 1,
+    "NUM_MMA_GROUPS": 2,
+    "EPILOGUE_SUBTILE": 4,
+    "NUM_CTAS": 2,
+    "SPLIT_K": 1,
+    "INTERLEAVE_EPILOGUE": 0,
+    "USE_WARP_BARRIER": True,
+}
+
+
+@pytest.mark.parametrize("overrides, c_rows, workspace_rows", [
+    pytest.param({}, 32, 32, id="split-store"),
+    pytest.param({"INTERLEAVE_EPILOGUE": 1}, 128, 128, id="interleaved"),
+    pytest.param({"BLOCK_SIZE_M": 128, "NUM_MMA_GROUPS": 1, "NUM_TMEM_BUFFERS": 2}, 128, 128, id="double-tmem"),
+    pytest.param({"SPLIT_K": 2, "BLOCK_SIZE_K": 64}, 32, 128, id="fp32-partials"),
+])
+def test_epilogue_split_store_descriptor_boxes(overrides, c_rows, workspace_rows):
+    # A BF16 group fits the register budget; the same group of FP32 partials does not.
+    c = torch.empty((512, 256), device="meta", dtype=torch.bfloat16)
+    c_desc = SimpleNamespace(base=c, block_shape=[1, 1])
+    workspace_desc = SimpleNamespace(base=c, block_shape=[1, 1])
+    cfg = {**_SPLIT_STORE_CONFIG, **overrides}
+    sm100.matmul_tma_set_block_size_hook(
+        dict(cfg, M=512, N=256, a_desc=SimpleNamespace(), b_desc=SimpleNamespace(), c_desc=c_desc,
+             workspace_desc=workspace_desc))
+    assert c_desc.block_shape == [c_rows, 64]
+    assert workspace_desc.block_shape == [workspace_rows, 64]
+    if cfg["SPLIT_K"] == 1:
+        assert workspace_desc.base is c
+    else:
+        assert workspace_desc.base.dtype == torch.float32
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("M, N, K, overrides", [
+    # 128 cluster tiles on 74 B200 CTA pairs; both output edges cut through a store box.
+    pytest.param(4088, 4088, 512, {}, id="2cta"),
+    # 320 tiles on 148 SMs exercise both the regular drain and last-tile staging. At 128+32 columns per group,
+    # group 1's staged output starts inside group 0's two 128-column A buffers.
+    pytest.param(16376, 784, 256, {"BLOCK_SIZE_N": 160, "GROUP_SIZE_M": 1, "NUM_CTAS": 1, "USE_WARP_BARRIER": False},
+                 id="1cta-npot"),
+])
+def test_epilogue_split_store_multitile_matches_exact_reference(M, N, K, overrides, dtype):
+    cfg = {**_SPLIT_STORE_CONFIG, **overrides}
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randint(-2, 3, (M, K), device="cuda", generator=gen, dtype=torch.int8).to(dtype)
+    b = torch.randint(-2, 3, (K, N), device="cuda", generator=gen, dtype=torch.int8).to(dtype)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=dtype)
+    with _pinned_explicit(cfg):
+        tuner = sm100._tuned("heuristic", (M, N, K))
+        # Single-config autotune bypasses pruning. Check both eligibility and the actual launch.
+        assert sm100.preprocess_configs(tuner.configs, {"M": M, "N": N, "K": K}) == tuner.configs
+        sm100.mm(a, b, out=out, space="heuristic")
+        assert tuner.best_config.kwargs == cfg
+    # Small integer products and all their partial sums are exactly representable in FP32, regardless of order.
+    ref = (a.float() @ b.float()).to(dtype)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+def test_epilogue_split_store_bf16_no_spills(monkeypatch):
+    """The four-stage 2-CTA BF16 epilogue should keep its drained accumulators in registers."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("The spill budget is specific to SM100")
+    cfg = dict(_SPLIT_STORE_CONFIG, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, NUM_SMEM_BUFFERS=4, USE_WARP_BARRIER=False)
+    x = torch.zeros((2176, 2176), device="cuda", dtype=torch.bfloat16)
+    spills = []
+    with _pinned_explicit(cfg):
+        tuner = sm100._tuned("heuristic", (2176, 2176, 2176))
+        run = tuner.run
+
+        def record(*args, **kwargs):
+            compiled = run(*args, **kwargs)
+            spills.append(compiled.n_spills)
+            return compiled
+
+        monkeypatch.setattr(tuner, "run", record)
+        sm100.mm(x, x, space="heuristic")
+        assert tuner.best_config.kwargs == cfg
+    assert spills == [0]
+
+
 # Each N is fit by the non-power-of-two BLOCK_SIZE_N with less padding than by
 # its largest power-of-two piece, which the pruner requires to keep the config.
 NPOT_BLOCK_N_CASES = [
@@ -608,7 +696,7 @@ def _npot_config(block_n, epilogue_subtile=4, num_ctas=1):
 @pytest.mark.parametrize("b_row_major", [False, True])
 def test_kernel_positional_prefix_and_optional_tail_descriptors(block_n, tail_count, num_ctas, b_row_major):
     """Old positional launches and new keyword tails bind to the same pre-hook."""
-    c = SimpleNamespace(shape=(128, 784))
+    c = SimpleNamespace(shape=(128, 784), element_size=lambda: 2)
     a_desc = SimpleNamespace(block_shape=[1, 1])
     b_desc = SimpleNamespace(block_shape=[1, 1])
     c_desc = SimpleNamespace(base=c, block_shape=[1, 1])

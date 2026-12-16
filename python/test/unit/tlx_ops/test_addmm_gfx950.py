@@ -79,7 +79,8 @@ def test_mm_family_fused_bias(expected_path, m, n, k, dtype, b_row_major):
     elif expected_path == "ragged_n":
         dispatch = expected_path, None
     else:
-        dispatch = mm_gfx950._dispatch_for(a, b)
+        # The plan family, also for shapes that mm routes to the four-wave kernel.
+        dispatch = mm_gfx950._base_dispatch_for(a, b)
         assert dispatch is not None and dispatch[0] == expected_path
 
     actual = torch.empty((m, n), device="cuda", dtype=dtype)

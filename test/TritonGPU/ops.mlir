@@ -388,22 +388,12 @@ tt.func @warp_specialize_nothing() {
   default {
     // CHECK-NEXT: ttg.warp_yield
     ttg.warp_yield
-  // CHECK-NEXT: } : () -> ()
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
+  // CHECK: } : () -> ()
   } : () -> ()
   tt.return
-}
-
-// CHECK-LABEL: @warp_specialize_no_partitions
-tt.func @warp_specialize_no_partitions(%arg0: i32, %arg1: i64) -> i64 {
-  // CHECK-NEXT: %0 = ttg.warp_specialize(%arg0)
-  %0 = ttg.warp_specialize(%arg0)
-  // CHECK-NEXT: default {
-  default {
-    // CHECK-NEXT: ttg.warp_yield %arg1 : i64
-    ttg.warp_yield %arg1 : i64
-  // CHECK-NEXT: } : (i32) -> i64
-  } : (i32) -> i64
-  tt.return %0 : i64
 }
 
 // CHECK-LABEL: @warp_specialize_partitions
@@ -636,4 +626,16 @@ tt.func @barrier_scopes() {
   // CHECK-NEXT: ttg.barrier gpu global_read|global_write
   ttg.barrier gpu global_read|global_write
   tt.return
+}
+
+// -----
+
+// CHECK: #[[$MFMA_TILES:.*]] = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1], instrShape = [32, 32, 8], isTransposed = false, tilesPerWarp = [2, 1]}>
+#mfma_tiles = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1], instrShape = [32, 32, 8], isTransposed = false, tilesPerWarp = [2, 1]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: mfma_tiles_per_warp
+  tt.func @mfma_tiles_per_warp(%arg0: tensor<64x32xf32, #mfma_tiles>) {
+    // CHECK-SAME: tensor<64x32xf32, #[[$MFMA_TILES]]>
+    tt.return
+  }
 }

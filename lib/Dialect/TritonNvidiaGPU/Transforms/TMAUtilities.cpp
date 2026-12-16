@@ -4,12 +4,20 @@
 #include <triton/Tools/LayoutUtils.h>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 
 namespace mlir::triton::nvidia_gpu {
+
+bool isTensormapReleaseRunMovable(Operation *op) {
+  if (isa<TensormapCreateOp, TensormapFenceproxyAcquireOp,
+          ReinterpretTensorDescOp, ttg::GlobalScratchAllocOp>(op))
+    return true;
+  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
+}
 
 ttg::SharedEncodingTrait getEncodingFromDescriptor(Operation *op,
                                                    RankedTensorType tensorType,

@@ -240,6 +240,17 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="mm_fp32",
+        arch="sm100",
+        variant="ws_bf16_planes",
+        impl="triton.tlx.ops.kernels.mm_fp32.sm100:mm_fp32",
+        dtypes=frozenset({"float32", "bfloat16"}),
+        # The kernel reads bf16 planes through TMA: each plane's inner extent and row stride must be 16-byte
+        # multiples and its base 16-byte aligned (FP32 operands are split into fresh, aligned planes).
+        accepts=lambda d: all(n % 8 == 0 and s % 8 == 0 and p % 16 == 0 for n, s, p in d["planes"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="addmm",
         arch="gfx942",
         variant="fused_gemm",
@@ -511,13 +522,21 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: tpmoe_mxfp4_accepts(d["T"], d["H"], d["topk"], d["experts"], d["world"]),
     ),
     OpSpec(
-        op="muse_decode_layer",
+        op="muse_decode_monokernel",
         arch="sm100",
         variant="persistent_layer_tagged_words",
         impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.sm100:launch",
         dtypes=_BF16,
-        # The model dimensions and the per-width stage plans of _plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
+        # The model dimensions and the per-width stage plans of _sm100.plan: T in {1, 2, 4, 8}, H = 8192, 4 ranks.
         accepts=lambda d: d["T"] in (1, 2, 4, 8) and d["H"] == 8192 and d["world"] == 4,
+    ),
+    OpSpec(
+        op="muse_decode_monokernel",
+        arch="gfx950",
+        variant="persistent_layer_tagged_words",
+        impl="triton.tlx.ops.kernels.megakernel.muse_decode_layer.gfx950:launch",
+        dtypes=_BF16,
+        accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and d["T"] in (1, 2, 4, 8, 16),
     ),
     OpSpec(
         op="mm_all_reduce_norm_residual_norm",
@@ -770,7 +789,8 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.flash_attn.sm100:flash_attn",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_FP16,
-        accepts=lambda d: d.get("HEAD_DIM") in (64, 128, 256),
+        accepts=lambda d: d.get("HEAD_DIM") in
+        (64, 128, 256) or (d.get("HEAD_DIM"), d.get("KEY_DIM"), d.get("VALUE_DIM")) == (192, 192, 128),
         requires=frozenset({"tma", "tmem"}),
         supports_backward=True,
         default_space="full",
@@ -1127,6 +1147,7 @@ CATALOG += tuple(
 
 _BY_KEY = {(s.op, s.arch): s for s in CATALOG}
 assert len(_BY_KEY) == len(CATALOG), "duplicate (op, arch) in CATALOG"
+_OP_ALIASES = {"muse_decode_layer": "muse_decode_monokernel"}
 
 
 def _target(device=None):
@@ -1165,11 +1186,12 @@ def has_impl(op: str, arch: str) -> bool:
     an op cleanly on an arch it was never written for, rather than running every
     shape and reporting each one as an error.
     """
-    return (op, arch) in _BY_KEY
+    return (_OP_ALIASES.get(op, op), arch) in _BY_KEY
 
 
 def invariant_vocab_for(op: str) -> frozenset:
     """The dim vocabulary for `op`, shared by its arch entries; empty if unknown."""
+    op = _OP_ALIASES.get(op, op)
     for spec in CATALOG:
         if spec.op == op:
             return spec.invariant_vocab
@@ -1179,11 +1201,13 @@ def invariant_vocab_for(op: str) -> frozenset:
 @functools.lru_cache(maxsize=None)
 def any_enforces_invariance(op: str) -> bool:
     """Whether any arch entry for `op` enforces an invariance request yet."""
+    op = _OP_ALIASES.get(op, op)
     return any(spec.op == op and spec.enforces_invariance for spec in CATALOG)
 
 
 def spec_for(op: str, arch: str) -> OpSpec:
     """Read registered metadata without importing a kernel."""
+    op = _OP_ALIASES.get(op, op)
     spec = _BY_KEY.get((op, arch))
     if spec is None:
         available = ", ".join(_arches_for(op)) or "(nothing yet)"
@@ -1208,6 +1232,7 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
     device. An explicit `arch` is retained for private catalog tests; it pins
     the entry and skips the capability check.
     """
+    op = _OP_ALIASES.get(op, op)
     if arch is not None and device is not None:
         raise ValueError("impl_for accepts either arch or device, not both")
     if arch is None:
