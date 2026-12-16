@@ -520,9 +520,9 @@ struct Transform2CTALoads
         getCompatibleEncoding(origEncoding, newBlockShape, splitDim, ctx);
     auto halfResultType =
         RankedTensorType::get(newBlockShape, elemType, newEncoding);
-    auto newDescLoad =
-        tt::DescriptorLoadOp::create(builder, loc, halfResultType, newDesc,
-                                     newIndices, descLoad.getCacheAttr(), descLoad.getEvictAttr());
+    auto newDescLoad = tt::DescriptorLoadOp::create(
+        builder, loc, halfResultType, newDesc, newIndices,
+        descLoad.getCacheAttr(), descLoad.getEvictAttr());
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
 
     builder.setInsertionPoint(lhsAlloc);
@@ -745,7 +745,8 @@ struct Transform2CTALoads
         indices[descDim] =
             arith::AddIOp::create(builder, loc, indices[descDim], offset);
         auto newLoad = tt::DescriptorLoadOp::create(
-            builder, loc, newTy, newDesc, indices, load.getCacheAttr(), load.getEvictAttr());
+            builder, loc, newTy, newDesc, indices, load.getCacheAttr(),
+            load.getEvictAttr());
         newLoad->setAttr("two_cta_b", builder.getUnitAttr());
         newV = newLoad.getResult();
       } else if (auto cvt = dyn_cast<ttg::ConvertLayoutOp>(op)) {
@@ -959,9 +960,9 @@ struct Transform2CTALoads
     auto halfResultType =
         RankedTensorType::get(newResultShape, elemType, newEncoding);
 
-    auto newDescLoad =
-        tt::DescriptorLoadOp::create(builder, loc, halfResultType, newDesc,
-                                     newIndices, descLoad.getCacheAttr(), descLoad.getEvictAttr());
+    auto newDescLoad = tt::DescriptorLoadOp::create(
+        builder, loc, halfResultType, newDesc, newIndices,
+        descLoad.getCacheAttr(), descLoad.getEvictAttr());
     // Mark as a 2-CTA B-operand load so WS passes can identify it
     // without complex value tracing through pipeline buffers.
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
