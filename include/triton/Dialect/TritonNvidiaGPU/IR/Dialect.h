@@ -79,6 +79,15 @@ PackedArithInstructionSpec getPackedArithInstructionSpec(PackedArithOp op);
 unsigned getPackedArithFp4Axis(PackedArithOp op);
 
 constexpr static char AttrTwoCTAsName[] = "ttng.two-ctas";
+constexpr static char AttrTwoCTALoadName[] = "two_cta_load";
+// Marks AutoWS's per-K-step leader-to-follower completion relay for a 2-CTA
+// MMA-only cooperative load group; Insert2CTASync drops it when it moves the
+// cross-CTA rendezvous out of the K loop.
+constexpr static char AttrTwoCTARelayName[] = "ttng.two_cta_relay";
+// Set by Transform2CTALoads on a 2-CTA MMA whose B it split across the CTA pair
+// from a register-built tile, so each CTA writes its B half from registers.
+constexpr static char AttrTwoCTARegisterBName[] = "two_cta_register_b";
+constexpr static char kPlannedPendingCount[] = "planned_pending_count";
 // Set by autoWS code partitioning on a nvws.consumer_release whose partition
 // read the buffer through the generic proxy. Token lowering keeps it on the
 // resulting arrive only when another partition refills the buffer with TMA,
