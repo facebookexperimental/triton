@@ -254,11 +254,19 @@ using RunningIterCounts = DenseMap<Operation *, unsigned>;
 // allocation; loops outside it reinitialize the barrier and must not
 // contribute. Returns null when no enclosing loop contributes an index.
 // With `requireExact`, refuse nests where the index can miss rendezvous
-// instead of leaving them to a best-effort index.
+// instead of leaving them to a best-effort index. A refusal is an error unless
+// `quiet`, in which case the caller falls back to another sync.
 static FailureOr<Value>
 computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
                          Operation *phaseScope, const RunningIterCounts &counts,
-                         bool requireExact) {
+                         bool requireExact, bool quiet = false) {
+  auto refuse = [&](const Twine &msg) -> FailureOr<Value> {
+    if (quiet) {
+      LDBG("2-CTA MMA sync at " << loc << ": " << msg.str());
+      return failure();
+    }
+    return mma->emitError(msg);
+  };
   if (auto inner = dyn_cast<scf::ForOp>(mma->getParentOp())) {
     auto it = counts.find(inner);
     if (it != counts.end() && phaseScope->isProperAncestor(inner)) {
@@ -282,7 +290,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       Value counter = findWhileIterationCounter(whileOp, requireExact);
       if (!counter) {
         if (requireExact)
-          return mma->emitError(
+          return refuse(
               "2-CTA MMA sync: no iteration counter in an enclosing scf.while; "
               "the cross-CTA barrier phase cannot be derived");
         LDBG("Could not derive persistent while iteration for MMA at " << loc);
@@ -296,7 +304,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
         for (Operation *above = parent->getParentOp();
              above && above != phaseScope; above = above->getParentOp())
           if (isa<scf::ForOp, scf::WhileOp>(above))
-            return mma->emitError(
+            return refuse(
                 "2-CTA MMA sync: a conditional region inside an enclosing "
                 "loop can skip rendezvous; the cross-CTA barrier phase cannot "
                 "be derived");
@@ -313,7 +321,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
                                 strideLoop.getUpperBound(),
                                 strideLoop.getStep()},
                      [&](Value v) { return isDefinedInside(v, parent); }))
-      return mma->emitError(
+      return refuse(
           "2-CTA MMA sync: the trip count of an enclosing loop changes "
           "between iterations of an outer loop in an unsupported loop nest; "
           "the cross-CTA barrier phase cannot be derived");
@@ -329,7 +337,7 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
         for (Operation *above = parent->getParentOp();
              above && above != phaseScope; above = above->getParentOp())
           if (isa<scf::ForOp, scf::WhileOp>(above))
-            return mma->emitError(
+            return refuse(
                 "2-CTA MMA sync: an scf.while nested in another loop; the "
                 "cross-CTA barrier phase cannot be derived");
       break;
@@ -416,10 +424,15 @@ static unsigned getOperandPipelineDepth(ttng::MMAv5OpInterface mma) {
 // Insert the "arrive remote, wait local" cross-CTA sync ops before a 2-CTA
 // MMA. The barrier must be allocated externally (before the containing loop
 // if the MMA is in a loop).
+//
+// With `clusterBarrierFallback` (only outside warp specialization, where every
+// thread of both CTAs reaches the MMA), a loop nest whose barrier phase cannot
+// be derived gets a full cluster barrier before the MMA instead of an error.
 static LogicalResult
 insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
                     Operation *phaseScope, unsigned baseIdx, unsigned depth,
-                    const RunningIterCounts &counts, bool requireExact) {
+                    const RunningIterCounts &counts, bool requireExact,
+                    bool clusterBarrierFallback = false) {
   MLIRContext *ctx = mma->getContext();
   Location loc = mma->getLoc();
   OpBuilder builder(mma);
@@ -430,10 +443,19 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
   // slot instead of lapping a single barrier's phase bit.
   // A null iteration means no enclosing loop contributes an index, so there is
   // a single rendezvous: slot 0, phase 0.
-  FailureOr<Value> maybeLinearIter = computeLinearBarrierIter(
-      builder, loc, mma, phaseScope, counts, requireExact);
-  if (failed(maybeLinearIter))
-    return failure();
+  FailureOr<Value> maybeLinearIter =
+      computeLinearBarrierIter(builder, loc, mma, phaseScope, counts,
+                               requireExact, clusterBarrierFallback);
+  if (failed(maybeLinearIter)) {
+    if (!clusterBarrierFallback)
+      return failure();
+    // Each CTA waited for its own operand loads, so a cluster barrier also
+    // tells the leader that the peer's tiles have landed.
+    ttng::ClusterArriveOp::create(builder, loc, /*relaxed=*/false);
+    ttng::ClusterWaitOp::create(builder, loc);
+    LDBG("Inserted cluster barrier before MMA at " << loc);
+    return success();
+  }
   Value linearIter = *maybeLinearIter;
   SlotAndPhase sp = computeSlotAndPhase(builder, loc, linearIter, depth);
   Value idx = arith::ConstantIntOp::create(builder, loc, baseIdx, 32);
@@ -525,6 +547,11 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
 
     if (twoCTAMMAOps.empty())
       return;
+
+    // Outside warp specialization, a loop nest whose barrier phase cannot be
+    // derived falls back to a cluster barrier. That only matches the leader's
+    // rendezvous when the cluster is exactly one CTA pair.
+    bool singlePairCluster = ttg::lookupPhysicalNumCTAs(moduleOp) == 2;
 
     // Rewrite persistent loops before anything below keys ops by loop.
     RunningIterCounts counts;
@@ -654,7 +681,9 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       for (auto [mma, depth] : llvm::zip(mmas, depths)) {
         LDBG("  MMA slots [" << baseIdx << ", " << baseIdx + depth << ")");
         if (failed(insertSyncBeforeMMA(mma, barrierAlloc, phaseScope, baseIdx,
-                                       depth, counts, /*requireExact=*/!wsOp)))
+                                       depth, counts, /*requireExact=*/!wsOp,
+                                       /*clusterBarrierFallback=*/!wsOp &&
+                                           singlePairCluster)))
           return signalPassFailure();
         baseIdx += depth;
       }
@@ -700,7 +729,9 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       }
       if (failed(insertSyncBeforeMMA(mma, barrierAlloc, phaseScope,
                                      /*baseIdx=*/0, /*depth=*/1, counts,
-                                     /*requireExact=*/!wsOp)))
+                                     /*requireExact=*/!wsOp,
+                                     /*clusterBarrierFallback=*/!wsOp &&
+                                         singlePairCluster)))
         return signalPassFailure();
     }
   }
