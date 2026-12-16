@@ -955,7 +955,7 @@ class CUDABackend(BaseBackend):
         # Cross-CTA sync is handled separately, by Insert2CTASync.
         if (capability // 10 >= 10 and opt.cluster_dims is not None and max(opt.cluster_dims) >= 2
                 and opt.ctas_per_cga is not None):
-            if knobs.nvidia.use_meta_ws:
+            if use_meta_ws:
                 nvidia.passes.hopper.add_2cta_transform_loads(pm)
             else:
                 nvidia.passes.hopper.add_2cta_transform_loads_legacy38(pm)
@@ -1085,7 +1085,7 @@ class CUDABackend(BaseBackend):
             # peer CTA's operand tiles too, and MMAv5 lowering no longer waits
             # for the peer, so the non-WS path needs this sync as well.
             if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
-                if knobs.nvidia.use_meta_ws:
+                if use_meta_ws:
                     nvidia.passes.hopper.add_insert_2cta_sync(pm)
                 else:
                     nvidia.passes.hopper.add_insert_2cta_sync_legacy38(pm)
@@ -1339,13 +1339,9 @@ class CUDABackend(BaseBackend):
             paths = [path for (name, path) in options.extern_libs]
             llvm.link_extern_libs(llvm_mod, paths)
 
-        llvm.optimize_module(
-            llvm_mod,
-            llvm.OPTIMIZE_O3,
-            flags=flags,
-            disable_slp_vectorizer=disable_slp_vectorizer,
-            scalarize_packed_fops=True,
-            scalarize_packed_i16_adds=ptxas_drops_i16x2_add_constant(capability))
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, flags=flags, disable_slp_vectorizer=disable_slp_vectorizer,
+                             scalarize_packed_fops=True,
+                             scalarize_packed_i16_adds=ptxas_drops_i16x2_add_constant(capability))
 
         # Get some metadata
         # warp-specialization mutates num_warps
