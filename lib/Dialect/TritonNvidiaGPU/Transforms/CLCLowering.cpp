@@ -157,8 +157,9 @@ static int64_t getLateIssueMinKSteps() {
   return steps;
 }
 
-// The last scf.for before `issue` in its block that contains an MMA and runs at
-// least `minSteps` iterations (constant bounds only), or null.
+// The last scf.for before `issue` in its block that holds exactly one MMA (a
+// GEMM K loop; FA's KV loop has two and little slack to hide the claim) and
+// runs at least `minSteps` iterations (constant bounds only), or null.
 static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
   if (minSteps <= 0)
     return nullptr;
@@ -172,10 +173,9 @@ static scf::ForOp findLongKLoop(Operation *issue, int64_t minSteps) {
     if (!lb || !ub || !step || *step <= 0 ||
         (*ub - *lb + *step - 1) / *step < minSteps)
       continue;
-    bool hasMMA =
-        forOp->walk([](DotOpInterface) { return WalkResult::interrupt(); })
-            .wasInterrupted();
-    if (hasMMA)
+    int numMMAs = 0;
+    forOp->walk([&](DotOpInterface) { ++numMMAs; });
+    if (numMMAs == 1)
       return forOp;
   }
   return nullptr;

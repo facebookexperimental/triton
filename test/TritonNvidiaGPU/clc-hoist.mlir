@@ -261,3 +261,117 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A long MMA-free loop after the K loop (a subtiled epilogue) is skipped: the
+// claim goes right after the K loop.
+// CHECK-LABEL: @k_loop_then_epilogue_loop
+// CHECK:       } do {
+// CHECK-NEXT:  ^bb0
+// CHECK-NEXT:    scf.for
+// CHECK:           tt.dot
+// CHECK:         }
+// CHECK-NEXT:    ttng.clc_try_cancel_async
+// CHECK-NEXT:    scf.for
+// ALWAYS-LABEL: @k_loop_then_epilogue_loop
+// ALWAYS:       } do {
+// ALWAYS-NEXT:  ^bb0
+// ALWAYS-NEXT:    ttng.clc_try_cancel_async
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @k_loop_then_epilogue_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c16_i32 = arith.constant 16 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+    %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
+      %cond = arith.cmpi slt, %i, %ub : i32
+      scf.condition(%cond) %i, %v : i32, i32
+    } do {
+    ^bb0(%i: i32, %v: i32):
+      %acc = scf.for %k = %c0_i32 to %c16_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+        %d = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+        scf.yield %d : tensor<16x16xf32>
+      }
+      scf.for %j = %c0_i32 to %c64_i32 step %c1_i32 : i32 {
+        "test.epilogue"(%acc, %j) : (tensor<16x16xf32>, i32) -> ()
+      }
+      %tok = ttng.clc_try_cancel_async : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok : !ttg.async.token -> i1, i32, i32, i32
+      %next = arith.addi %i, %c1_i32 : i32
+      scf.yield %next, %x : i32, i32
+    } attributes {tt.warp_specialize}
+    tt.return
+  }
+}
+
+// -----
+
+// A K loop nested under scf.if is not in the issue's block: top.
+// CHECK-LABEL: @k_loop_under_if
+// CHECK:       } do {
+// CHECK-NEXT:  ^bb0
+// CHECK-NEXT:    ttng.clc_try_cancel_async
+// CHECK-NEXT:    scf.if
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @k_loop_under_if(%ub: i32, %p: i1, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+    %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
+      %cond = arith.cmpi slt, %i, %ub : i32
+      scf.condition(%cond) %i, %v : i32, i32
+    } do {
+    ^bb0(%i: i32, %v: i32):
+      scf.if %p {
+        %acc = scf.for %k = %c0_i32 to %c64_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+          %d = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+          scf.yield %d : tensor<16x16xf32>
+        }
+        "test.epilogue"(%acc) : (tensor<16x16xf32>) -> ()
+      }
+      %tok = ttng.clc_try_cancel_async : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok : !ttg.async.token -> i1, i32, i32, i32
+      %next = arith.addi %i, %c1_i32 : i32
+      scf.yield %next, %x : i32, i32
+    } attributes {tt.warp_specialize}
+    tt.return
+  }
+}
+
+// -----
+
+// Two MMAs per iteration (an FA-style KV loop) is not a GEMM K loop: top.
+// CHECK-LABEL: @two_mma_loop
+// CHECK:       } do {
+// CHECK-NEXT:  ^bb0
+// CHECK-NEXT:    ttng.clc_try_cancel_async
+// CHECK-NEXT:    scf.for
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @two_mma_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+    %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
+      %cond = arith.cmpi slt, %i, %ub : i32
+      scf.condition(%cond) %i, %v : i32, i32
+    } do {
+    ^bb0(%i: i32, %v: i32):
+      %acc = scf.for %k = %c0_i32 to %c64_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+        %s = tt.dot %a, %b, %zero : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+        %sp = arith.truncf %s : tensor<16x16xf32> to tensor<16x16xf16>
+        %o = tt.dot %sp, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+        scf.yield %o : tensor<16x16xf32>
+      }
+      "test.epilogue"(%acc) : (tensor<16x16xf32>) -> ()
+      %tok = ttng.clc_try_cancel_async : !ttg.async.token
+      %valid, %x, %y, %z = ttng.clc_read %tok : !ttg.async.token -> i1, i32, i32, i32
+      %next = arith.addi %i, %c1_i32 : i32
+      scf.yield %next, %x : i32, i32
+    } attributes {tt.warp_specialize}
+    tt.return
+  }
+}
