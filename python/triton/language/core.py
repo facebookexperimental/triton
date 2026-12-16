@@ -4059,6 +4059,12 @@ class AutoWSLoopOptions(base_value):
     smem_budget: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.smem_budget", "int32"))
     smem_circular_reuse: bool | constexpr | None = field(default=None,
                                                          metadata=_loop_attr("tt.smem_circular_reuse", "bool_opt"))
+    smem_operand_ring_first: bool | constexpr | None = field(
+        default=None, metadata=_loop_attr("tt.smem_operand_ring_first", "bool_opt"))
+    tile_prefetch_depth: int | constexpr | None = field(default=None,
+                                                        metadata=_loop_attr("tt.tile_prefetch_depth", "int32"))
+    lhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.lhs_buffer_depth", "int32"))
+    rhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.rhs_buffer_depth", "int32"))
 
 
 @dataclass(eq=False)
@@ -4104,6 +4110,15 @@ class range(AutoWSLoopOptions):
         accumulator. Requires ``ctas_per_cga`` to be set in the kernel
         launch config (e.g., via ``triton.Config``). Only supported on
         SM90+ (Hopper/Blackwell) GPUs.
+    :param tile_prefetch_depth: ``tl.condition`` only (``tl.range`` rejects it).
+        For a dynamic persistent loop over a CLC scheduler or a tile counter,
+        how many tile ids the owner partition may publish ahead of the other
+        partitions, in [1, 64]. Overrides ``TRITON_WS_TILE_PREFETCH_DEPTH`` for
+        this loop.
+    :param lhs_buffer_depth: Requested shared-memory buffering depth for the
+        left-hand operand of each dot in a warp-specialized loop.
+    :param rhs_buffer_depth: Requested shared-memory buffering depth for the
+        right-hand operand of each dot in a warp-specialized loop.
     :param disable_licm: Tells the compiler it shouldn't hoist loop invariant
         code outside the loop. This is often useful to avoid creating long liveranges
         within a loop.
