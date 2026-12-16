@@ -8,6 +8,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/Utility.h"
 
 namespace ttg = mlir::triton::gpu;
 
@@ -17,6 +18,49 @@ namespace nvidia_gpu {
 
 #define GEN_PASS_DEF_TRITONNVIDIAGPUOPTIMIZETMEMLAYOUTSPASS
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
+
+// Mirrors TMemSplitLoadPattern's checks so AutoWS can predict the rewrite.
+static Value
+stripConvertLayoutCollect(Value v,
+                          SmallVectorImpl<ttg::ConvertLayoutOp> &cvts) {
+  while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>()) {
+    cvts.push_back(cvt);
+    v = cvt.getSrc();
+  }
+  return v;
+}
+
+std::optional<TMemSplitLoadMatch> matchTMemSplitLoad(SplitOp splitOp) {
+  TMemSplitLoadMatch match;
+  Value src = stripConvertLayoutCollect(splitOp.getSrc(), match.cvts);
+  match.trans = src.getDefiningOp<TransOp>();
+  if (!match.trans || match.trans.getOrder() != ArrayRef<int>({0, 2, 1}))
+    return std::nullopt;
+  match.reshape = match.trans.getSrc().getDefiningOp<ReshapeOp>();
+  if (!match.reshape)
+    return std::nullopt;
+  match.reshapeSrc =
+      stripConvertLayoutCollect(match.reshape.getSrc(), match.cvts);
+  auto shape = match.reshape.getResult().getType().getShape();
+  if (shape[0] !=
+      cast<RankedTensorType>(match.reshapeSrc.getType()).getShape()[0])
+    return std::nullopt;
+  match.splitNSize = shape[2];
+  if (match.splitNSize < 8)
+    return std::nullopt;
+  match.tmemLoad = match.reshapeSrc.getDefiningOp<TMEMLoadOp>();
+  if (match.tmemLoad) {
+    int mDim = getShapePerCTA(match.tmemLoad.getSrc().getType())[0];
+    if (mDim != 64 && mDim != 128)
+      return std::nullopt;
+  }
+  return match;
+}
+
+bool isTMemSplitLoadNumWarps(int numWarps) {
+  // The TMEM load-layout helper needs a power-of-two warp count >= 4.
+  return numWarps >= 4 && llvm::isPowerOf2_32(numWarps);
+}
 
 namespace {
 

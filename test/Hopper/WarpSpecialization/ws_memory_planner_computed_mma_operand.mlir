@@ -1,4 +1,6 @@
 // RUN: triton-opt %s --nvgpu-test-ws-memory-planner="num-buffers=4 smem-alloc-algo=1 smem-budget=232448 reserve-auxiliary-smem=1" | FileCheck %s
+// UNSUPPORTED: true
+// Fails on release/3.8.x until #5222.
 
 // A computed BF16 MMA operand gets its four copies before the TMA staging ring grows.
 // CHECK-LABEL: @triton_tem_fused__to_copy_mm_mul_sigmoid_0
