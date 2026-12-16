@@ -510,9 +510,10 @@ class HIPOptions:
     # so kernels near the register limit can turn them off. No effect on other
     # targets.
     va_vdst_anti_hints: bool = True
-    # Keep shared-memory base addresses whose constant offset does not fit the
-    # 16-bit ds_* offset loop-invariant (see the anchor-LDS-bases pass). The
-    # TRITON_HIP_ANCHOR_LDS_BASES knob enables it for every kernel.
+    # Compute each LDS address whose constant offset is 64 KiB or more (too large
+    # for the 16-bit DS immediate) once, outside loops, instead of with a VALU
+    # add at every access. TRITON_HIP_ANCHOR_LDS_BASES enables it for every
+    # kernel.
     anchor_lds_bases: bool = False
 
     # Cache-keyed, per-kernel schedule-group-barrier planning. Keep this name
@@ -1184,10 +1185,6 @@ class HIPBackend(BaseBackend):
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
 
-        # Opt-in (anchor_lds_bases option or knob): after O3 hoisted them, keep large-offset LDS base addresses
-        # out of loops. CodeGenPrepare would otherwise sink each one back next to
-        # its accesses as a VALU add, since the offset cannot fold into ds_*
-        # (16 bits).
         if options.anchor_lds_bases or knobs.amd.anchor_lds_bases:
             amd.add_anchor_lds_bases_llvm_pass(kernel_fn)
 

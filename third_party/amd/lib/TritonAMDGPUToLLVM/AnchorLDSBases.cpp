@@ -46,22 +46,23 @@ Value *peelConstant(Value *v, int64_t &offset) {
   }
 }
 
-// Shared-memory accesses are `@global_smem + C + laneOffset` GEPs. LICM hoists
-// them, but for C beyond the 16-bit DS offset CodeGenPrepare sinks the address
-// back next to every access (to fold it into the addressing mode), so each
-// loop iteration recomputes `C + laneOffset` with a VALU add. Materialize one
-// frozen base per lane offset and 40 KB window of constants right after the
-// lane offset is defined, and rewrite each access as that base plus a small
-// constant, which ISel folds into the DS immediate. `freeze` is opaque to
-// CodeGenPrepare's address matching.
+// Rewrite LDS accesses `@global_smem + C + laneOffset` whose constant C does
+// not fit the 16-bit DS immediate. For each lane offset, compute
+// `@global_smem + base + laneOffset` once, right after the lane offset is
+// defined, and rewrite each access as that base plus `C - base`, which fits
+// the immediate. One base serves all constants within kWindow above it.
+//
+// Without this, CodeGenPrepare sinks each address next to its access, inside
+// the loop, to fold it into the addressing mode; for a large C the fold fails
+// and every iteration recomputes the address with a VALU add. The base is
+// frozen because CodeGenPrepare does not look through `freeze`.
 bool anchorLDSBases(Function &F) {
   const DataLayout &dl = F.getDataLayout();
   MapVector<std::tuple<GlobalVariable *, Value *, unsigned>,
             SmallVector<Access>>
       groups;
   for (Instruction &inst : instructions(F)) {
-    // The anchors and rewritten accesses are inbounds GEPs, so only rewrite
-    // addresses that are already inbounds at every step.
+    // Skip GEPs that are not inbounds, since the rewritten GEPs are inbounds.
     auto *gep = dyn_cast<GetElementPtrInst>(&inst);
     if (!gep || !gep->isInBounds() || gep->getAddressSpace() != kLDSAddrSpace ||
         !gep->getSourceElementType()->isIntegerTy(8) ||
