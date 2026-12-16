@@ -8,6 +8,9 @@
     # K(i+2) and V(i+1) stream into the slots freed by iteration i-1.
     # PIPELINED=False keeps the previous one-tile-per-iteration loop, which
     # short sequences (at most two KV tiles) use.
+    # PINGPONG (8 warps): the two warp groups run the loop's copy/LDS-read and
+    # MFMA stages one stage apart, so the two waves sharing a SIMD alternate
+    # between them.
     tl.static_assert(SPARSE_Q_BLOCK_SIZE >= BLOCK_M and SPARSE_Q_BLOCK_SIZE % BLOCK_M == 0)
     tl.static_assert(SPARSE_KV_BLOCK_SIZE >= BLOCK_N and SPARSE_KV_BLOCK_SIZE % BLOCK_N == 0)
 
@@ -169,62 +172,122 @@
             post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
             m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
                                                        ROWS_GUARANTEED_SAFE, EXP2_FMA)
-            for _sn in range(0, block_n_end - 1):
-                wait = tlx.async_load_wait_group(0)
-                row3 = flex_tile_row(kv_indices, _sn + 3, block_n_end, last_kv, SPARSE_KV_BLOCK_SIZE,
-                                     SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, kv_start)
-                tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane, stride_kn,
-                                       IS_DIVISIBLE,
-                                       _sn + 2 < block_n_end)
-                tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
-                                       stride_vn, IS_DIVISIBLE, True)
-                tlx.async_load_commit_group([tok_k, tok_v])
+            if PINGPONG:
+                for _sn in range(0, block_n_end - 1):
+                    wait = tlx.async_load_wait_group(0)
+                    with tlx.warp_pipeline_stage("mem1", priority=1):
+                        row3 = flex_tile_row(kv_indices, _sn + 3, block_n_end, last_kv, SPARSE_KV_BLOCK_SIZE,
+                                             SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, kv_start)
+                        tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                               stride_kn,
+                                               IS_DIVISIBLE,
+                                               _sn + 2 < block_n_end)
+                        tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                               stride_vn, IS_DIVISIBLE, True)
+                        tlx.async_load_commit_group([tok_k, tok_v])
+                        kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
+                                            token=wait,
+                                            relaxed=True)
+                    with tlx.warp_pipeline_stage("dot1", priority=0):
+                        qk = tl.dot(q, kt)
+                        l_i = l_i * alpha + tl.sum(p, 1)
+                    with tlx.warp_pipeline_stage("mem2", priority=1):
+                        if LAZY_RESCALE:
+                            acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+                        else:
+                            acc = acc * alpha[:, None]
+                        v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+                    with tlx.warp_pipeline_stage("dot2", priority=0):
+                        acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
+                        offs_n = row1 + n_lane
+                        if not FOLD_SCALE:
+                            qk = qk * qk_scale
+                        n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+                        {{ modification(
+                            subgraph_number=0,
+                            output_name="post_mod_scores",
+                            score="qk",
+                            b="off_zq",
+                            h="off_hq",
+                            m="m",
+                            n="n",
+                            out="qk"
+                        ) | indent_except_first(6) }}
+                        if not IS_DIVISIBLE:
+                            post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+                        {{ modification(
+                            subgraph_number=1,
+                            output_name="mask_mod_output",
+                            score="qk",
+                            b="off_zq",
+                            h="off_hq",
+                            m="m",
+                            n="n",
+                        ) | indent_except_first(6) }}
+                        if not IS_DIVISIBLE:
+                            mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
+                        post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
+                        m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
+                                                                   ROWS_GUARANTEED_SAFE, EXP2_FMA)
+                        row1 = row2
+                        row2 = row3
+            else:
+                for _sn in range(0, block_n_end - 1):
+                    wait = tlx.async_load_wait_group(0)
+                    row3 = flex_tile_row(kv_indices, _sn + 3, block_n_end, last_kv, SPARSE_KV_BLOCK_SIZE,
+                                         SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, kv_start)
+                    tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane, stride_kn,
+                                           IS_DIVISIBLE,
+                                           _sn + 2 < block_n_end)
+                    tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                           stride_vn, IS_DIVISIBLE, True)
+                    tlx.async_load_commit_group([tok_k, tok_v])
 
-                kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
-                                    token=wait,
-                                    relaxed=True)
-                qk = tl.dot(q, kt)
+                    kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
+                                        token=wait,
+                                        relaxed=True)
+                    qk = tl.dot(q, kt)
 
-                l_i = l_i * alpha + tl.sum(p, 1)
-                if LAZY_RESCALE:
-                    acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
-                else:
-                    acc = acc * alpha[:, None]
-                v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
-                acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
+                    l_i = l_i * alpha + tl.sum(p, 1)
+                    if LAZY_RESCALE:
+                        acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+                    else:
+                        acc = acc * alpha[:, None]
+                    v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+                    acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
 
-                offs_n = row1 + n_lane
-                if not FOLD_SCALE:
-                    qk = qk * qk_scale
-                n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
-                {{ modification(
-                    subgraph_number=0,
-                    output_name="post_mod_scores",
-                    score="qk",
-                    b="off_zq",
-                    h="off_hq",
-                    m="m",
-                    n="n",
-                    out="qk"
-                ) | indent_except_first(4) }}
-                if not IS_DIVISIBLE:
-                    post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
-                {{ modification(
-                    subgraph_number=1,
-                    output_name="mask_mod_output",
-                    score="qk",
-                    b="off_zq",
-                    h="off_hq",
-                    m="m",
-                    n="n",
-                ) | indent_except_first(4) }}
-                if not IS_DIVISIBLE:
-                    mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
-                post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
-                m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                           ROWS_GUARANTEED_SAFE, EXP2_FMA)
-                row1 = row2
-                row2 = row3
+                    offs_n = row1 + n_lane
+                    if not FOLD_SCALE:
+                        qk = qk * qk_scale
+                    n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+                    {{ modification(
+                        subgraph_number=0,
+                        output_name="post_mod_scores",
+                        score="qk",
+                        b="off_zq",
+                        h="off_hq",
+                        m="m",
+                        n="n",
+                        out="qk"
+                    ) | indent_except_first(5) }}
+                    if not IS_DIVISIBLE:
+                        post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+                    {{ modification(
+                        subgraph_number=1,
+                        output_name="mask_mod_output",
+                        score="qk",
+                        b="off_zq",
+                        h="off_hq",
+                        m="m",
+                        n="n",
+                    ) | indent_except_first(5) }}
+                    if not IS_DIVISIBLE:
+                        mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
+                    post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
+                    m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
+                                                               ROWS_GUARANTEED_SAFE, EXP2_FMA)
+                    row1 = row2
+                    row2 = row3
             wait = tlx.async_load_wait_group(0)
             l_i = l_i * alpha + tl.sum(p, 1)
             acc = acc * alpha[:, None]
@@ -374,51 +437,98 @@
                     post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
                 m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
                                                            ROWS_GUARANTEED_SAFE, EXP2_FMA)
-                for _sn in range(0, fblock_n_end - 1):
-                    wait = tlx.async_load_wait_group(0)
-                    row3 = flex_tile_row(fkv_indices, _sn + 3, fblock_n_end, last_fkv, SPARSE_KV_BLOCK_SIZE,
-                                         SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, fkv_start)
-                    tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane,
-                                           stride_kn,
-                                           IS_DIVISIBLE,
-                                           _sn + 2 < fblock_n_end)
-                    tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
-                                           stride_vn, IS_DIVISIBLE, True)
-                    tlx.async_load_commit_group([tok_k, tok_v])
+                if PINGPONG:
+                    for _sn in range(0, fblock_n_end - 1):
+                        wait = tlx.async_load_wait_group(0)
+                        with tlx.warp_pipeline_stage("mem1", priority=1):
+                            row3 = flex_tile_row(fkv_indices, _sn + 3, fblock_n_end, last_fkv, SPARSE_KV_BLOCK_SIZE,
+                                                 SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, fkv_start)
+                            tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                                   stride_kn, IS_DIVISIBLE,
+                                                   _sn + 2 < fblock_n_end)
+                            tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                                   stride_vn, IS_DIVISIBLE, True)
+                            tlx.async_load_commit_group([tok_k, tok_v])
+                            kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
+                                                token=wait,
+                                                relaxed=True)
+                        with tlx.warp_pipeline_stage("dot1", priority=0):
+                            qk = tl.dot(q, kt)
+                            l_i = l_i * alpha + tl.sum(p, 1)
+                        with tlx.warp_pipeline_stage("mem2", priority=1):
+                            if LAZY_RESCALE:
+                                acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+                            else:
+                                acc = acc * alpha[:, None]
+                            v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+                        with tlx.warp_pipeline_stage("dot2", priority=0):
+                            acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
+                            offs_n = row1 + n_lane
+                            if not FOLD_SCALE:
+                                qk = qk * qk_scale
+                            n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+                            {{ modification(
+                                subgraph_number=0,
+                                output_name="post_mod_scores",
+                                score="qk",
+                                b="off_zq",
+                                h="off_hq",
+                                m="m",
+                                n="n",
+                                out="qk"
+                            ) | indent_except_first(7) }}
+                            if not IS_DIVISIBLE:
+                                post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+                            m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
+                                                                       ROWS_GUARANTEED_SAFE, EXP2_FMA)
+                            row1 = row2
+                            row2 = row3
+                else:
+                    for _sn in range(0, fblock_n_end - 1):
+                        wait = tlx.async_load_wait_group(0)
+                        row3 = flex_tile_row(fkv_indices, _sn + 3, fblock_n_end, last_fkv, SPARSE_KV_BLOCK_SIZE,
+                                             SPARSE_KV_MULTIPLE, BLOCK_N, BLOCKS_ARE_CONTIGUOUS, fkv_start)
+                        tok_k = flex_copy_tile(K, k_tiles, row2, k_lane, _sn % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                               stride_kn,
+                                               IS_DIVISIBLE,
+                                               _sn + 2 < fblock_n_end)
+                        tok_v = flex_copy_tile(V, v_tiles, row1, v_lane, (_sn + 1) % NUM_KV_BUFFERS, KV_LEN, n_lane,
+                                               stride_vn, IS_DIVISIBLE, True)
+                        tlx.async_load_commit_group([tok_k, tok_v])
 
-                    kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
-                                        token=wait,
-                                        relaxed=True)
-                    qk = tl.dot(q, kt)
+                        kt = tlx.local_load(tlx.local_trans(tlx.local_view(k_tiles, (_sn + 1) % NUM_KV_BUFFERS)),
+                                            token=wait,
+                                            relaxed=True)
+                        qk = tl.dot(q, kt)
 
-                    l_i = l_i * alpha + tl.sum(p, 1)
-                    if LAZY_RESCALE:
-                        acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
-                    else:
-                        acc = acc * alpha[:, None]
-                    v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
-                    acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
+                        l_i = l_i * alpha + tl.sum(p, 1)
+                        if LAZY_RESCALE:
+                            acc = flex_lazy_rescale(acc, alpha, advance, MFMA_NONKDIM)
+                        else:
+                            acc = acc * alpha[:, None]
+                        v = tlx.local_load(tlx.local_view(v_tiles, _sn % NUM_KV_BUFFERS), token=wait, relaxed=True)
+                        acc = tl.dot(p.to(MATMUL_PRECISION), v, acc)
 
-                    offs_n = row1 + n_lane
-                    if not FOLD_SCALE:
-                        qk = qk * qk_scale
-                    n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
-                    {{ modification(
-                        subgraph_number=0,
-                        output_name="post_mod_scores",
-                        score="qk",
-                        b="off_zq",
-                        h="off_hq",
-                        m="m",
-                        n="n",
-                        out="qk"
-                    ) | indent_except_first(5) }}
-                    if not IS_DIVISIBLE:
-                        post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
-                    m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                               ROWS_GUARANTEED_SAFE, EXP2_FMA)
-                    row1 = row2
-                    row2 = row3
+                        offs_n = row1 + n_lane
+                        if not FOLD_SCALE:
+                            qk = qk * qk_scale
+                        n = get_bounded_indices(offs_n[None, :], KV_LEN if not IS_DIVISIBLE else None)
+                        {{ modification(
+                            subgraph_number=0,
+                            output_name="post_mod_scores",
+                            score="qk",
+                            b="off_zq",
+                            h="off_hq",
+                            m="m",
+                            n="n",
+                            out="qk"
+                        ) | indent_except_first(6) }}
+                        if not IS_DIVISIBLE:
+                            post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
+                        m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
+                                                                   ROWS_GUARANTEED_SAFE, EXP2_FMA)
+                        row1 = row2
+                        row2 = row3
                 wait = tlx.async_load_wait_group(0)
                 l_i = l_i * alpha + tl.sum(p, 1)
                 acc = acc * alpha[:, None]
