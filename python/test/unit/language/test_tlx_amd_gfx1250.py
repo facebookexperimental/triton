@@ -1266,6 +1266,63 @@ def _mxgemm_ring_phase_params():
     return params
 
 
+def test_mxgemm_a8w8_specialized_dispatch_predicate():
+    config = dict(
+        M=8192,
+        N=8192,
+        K=4096,
+        num_programs=256,
+        block_m=256,
+        block_n=256,
+        block_k=128,
+        transpose_b=True,
+        num_buffers=4,
+        dtype_a="e4m3",
+        dtype_b="e4m3",
+        scale_preshuffle=True,
+        with_a_scale=True,
+        schedule="sliceMNK",
+        l2_prefetch_distance=-1,
+        tdm_fusion="partial",
+        tdm_split=False,
+        group_size_m=8,
+        persistent=True,
+        cross_tile_prefetch=True,
+        xcd_remap="chunked",
+        num_xcds=8,
+        xcd_chunk=2,
+        cluster_size=16,
+        cluster_multicast=True,
+        cluster_barrier_interval=16,
+        cluster_layout="4x4",
+        split_cluster_barrier=False,
+        early_c_stores=False,
+        static_slot_unroll=True,
+        output_c_slots=2,
+        overlap_peel=True,
+        merged_handoff_barrier=True,
+        static_cluster_steps=True,
+        scale_layout="wave256",
+        out_dtype="fp16",
+        tiles_per_warp=(2, 2),
+        enable_wmma_queuing=True,
+        a_row_pairs=True,
+        b_row_pairs=True,
+    )
+    assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**config)
+    assert _gfx1250_mxfp._use_a8w8_specialized_kernel(**(config
+                                                         | dict(K=8192, cluster_barrier_interval=32, out_dtype="bf16")))
+    for changed in (
+            dict(block_m=128),
+            dict(dtype_b="e2m1"),
+            dict(cluster_barrier_interval=8),
+            dict(scale_layout="block128"),
+            dict(a_row_pairs=False),
+            dict(out_dtype="fp32"),
+    ):
+        assert not _gfx1250_mxfp._use_a8w8_specialized_kernel(**(config | changed))
+
+
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("K_ITERS,NUM_BUFFERS,CROSS_TILE_PREFETCH,DTYPE_B,BLOCK_K,CLUSTER_SIZE",
                          _mxgemm_ring_phase_params())

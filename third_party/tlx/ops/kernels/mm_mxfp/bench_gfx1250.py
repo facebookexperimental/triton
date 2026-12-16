@@ -22,6 +22,9 @@ XCD remapping of whole clusters (eight XCDs, chunk two).
   the C epilogue. At K=32768 it uses four stages and two C slots.
   --scale-layout wave256 packs its scales so each wave reads both 128-row
   quadrants' scales with one LDS load.
+  With --a-row-pairs and --b-row-pairs, that four-stage loop in 4x4 clusters
+  also uses a cluster barrier every 32 K blocks (16 below 64 K blocks),
+  wave256 scales, and WMMA queuing.
 - mx8xmx4 (FP4 E2M1 B) uses BK256 with three input stages, stages C in
   retired A stages, and uses split cluster barriers, early C stores, and
   WMMA queuing (--enable-wmma-queuing, SCHED_MODE[2]): its WMMAs may then queue
@@ -58,6 +61,11 @@ STATIC_SLOT_UNROLL_MIN_K = 8192
 FOUR_BUFFER_MIN_K = 16384
 MERGED_MAX_K = 16384
 DEFAULT_OUTPUT_C_SLOTS = {"fp32": 3, "fp16": 6, "bf16": 6}
+DEFAULT_CLUSTER_BARRIER_INTERVAL = 8
+# With A and B both row-paired, the 4x4 multicast requests of the merged
+# four-stage loop stay aligned for longer, so it meets less often.
+PAIRED_CLUSTER_BARRIER_INTERVAL = 32
+PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL = 16
 RESULT_RE = re.compile(r"execution time:\s*([0-9.eE+-]+)\s*ms,\s*([0-9.eE+-]+)\s*TFLOPS")
 
 
@@ -77,6 +85,16 @@ def _variant_args(args, dtype_b, out_dtype):
     resolved.out_dtype = out_dtype
     fp4 = dtype_b == "float4"
     resolved.block_k = 256 if fp4 else 128
+    # Unset options that _case_args may pick for the row-paired merged loop.
+    resolved.paired_auto = {
+        name
+        for name in ("cluster_barrier_interval", "scale_layout", "enable_wmma_queuing")
+        if getattr(args, name) is None
+    }
+    if resolved.cluster_barrier_interval is None:
+        resolved.cluster_barrier_interval = DEFAULT_CLUSTER_BARRIER_INTERVAL
+    if resolved.scale_layout is None:
+        resolved.scale_layout = "block128"
     if fp4:
         # wave256 scales and row pairs are defined for the A8W8 BK128 tile only.
         resolved.scale_layout = "block128"
@@ -89,7 +107,8 @@ def _variant_args(args, dtype_b, out_dtype):
     if resolved.early_c_stores is None:
         resolved.early_c_stores = fp4
     # WMMA queuing speeds up the FP4 schedule and slows the FP8 one, which is
-    # bound by synchronization and LDS latency.
+    # bound by synchronization and LDS latency. The row-paired merged FP8 loop
+    # is faster with it; _case_args turns it on there.
     if resolved.enable_wmma_queuing is None:
         resolved.enable_wmma_queuing = fp4
     return resolved
@@ -115,6 +134,14 @@ def _case_args(args, case):
         resolved.output_c_slots = 2
         resolved.overlap_peel = args.overlap_peel is not False and args.cross_tile_prefetch
         resolved.static_cluster_steps = args.static_cluster_steps is not False
+        if args.a_row_pairs and args.b_row_pairs and args.cluster_layout == "4x4":
+            if "cluster_barrier_interval" in args.paired_auto:
+                resolved.cluster_barrier_interval = (PAIRED_CLUSTER_BARRIER_INTERVAL if k //
+                                                     args.block_k >= 64 else PAIRED_SHORT_K_CLUSTER_BARRIER_INTERVAL)
+            if "scale_layout" in args.paired_auto:
+                resolved.scale_layout = "wave256"
+            if "enable_wmma_queuing" in args.paired_auto:
+                resolved.enable_wmma_queuing = True
         return resolved
     resolved.num_buffers = args.num_buffers or (4 if k >= FOUR_BUFFER_MIN_K else 3)
     three_stage = resolved.num_buffers == 3
@@ -247,9 +274,9 @@ def parse_benchmark_args(argv=None):
         help="test the cluster rendezvous only in unrolled steps that can reach it (default: with the merged "
         "handoff barrier)")
     parser.add_argument(
-        "--scale-layout", choices=("block128", "wave256"), default="block128",
+        "--scale-layout", choices=("block128", "wave256"), default=None,
         help="MX8xMX8 preshuffled scale format: wave256 reads both 128-row quadrants' scales with one LDS load "
-        "(MX8xMX4 keeps block128)")
+        "(default: block128; wave256 for the row-paired merged loop; MX8xMX4 keeps block128)")
     parser.add_argument("--a-row-pairs", action="store_true",
                         help="MX8xMX8: store A as row pairs (pack_row_pairs) so each TDM piece moves 256 bytes")
     parser.add_argument("--b-row-pairs", action="store_true",
@@ -260,14 +287,18 @@ def parse_benchmark_args(argv=None):
                         help="split the periodic cluster barrier (default: MX8xMX4)")
     parser.add_argument("--early-c-stores", action=argparse.BooleanOptionalAction, default=None,
                         help="interleave the final quadrant dots with C stores (default: MX8xMX4)")
-    parser.add_argument("--enable-wmma-queuing", action=argparse.BooleanOptionalAction, default=None,
-                        help="set SCHED_MODE[2] so WMMAs may queue behind scalar and memory work (default: MX8xMX4)")
+    parser.add_argument(
+        "--enable-wmma-queuing", action=argparse.BooleanOptionalAction, default=None,
+        help="set SCHED_MODE[2] so WMMAs may queue behind scalar and memory work (default: MX8xMX4 "
+        "and the row-paired merged MX8xMX8 loop)")
     parser.add_argument("--group-m", type=int, choices=(4, 8), default=8)
     parser.add_argument("--num-programs", type=int, default=256, help="persistent workgroups, capped by the tile count")
     parser.add_argument("--cluster-size", type=int, choices=(1, 2, 4, 8, 16), default=16)
     parser.add_argument("--cluster-layout", choices=("linear", ) + tuple(GRID_CLUSTER_LAYOUTS), default="4x4")
-    parser.add_argument("--cluster-barrier-interval", type=int, default=8,
-                        help="cluster barrier every N input K blocks; 0 disables cluster barriers")
+    parser.add_argument(
+        "--cluster-barrier-interval", type=int, default=None,
+        help="cluster barrier every N input K blocks; 0 disables cluster barriers (default: 8; 32, or "
+        "16 below 64 K blocks, for the row-paired merged loop)")
     parser.add_argument("--cluster-multicast", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--xcd-remap", choices=("none", "balanced", "chunked"), default="chunked")
     parser.add_argument("--num-xcds", type=int, default=8)
@@ -294,7 +325,7 @@ def parse_benchmark_args(argv=None):
         parser.error("--num-programs must be positive")
     if args.warmup_seconds < 0 or args.duration_seconds < 0 or args.benchmark_num_iters <= 0:
         parser.error("timing durations must be nonnegative and --benchmark-num-iters positive")
-    if args.cluster_barrier_interval < 0:
+    if args.cluster_barrier_interval is not None and args.cluster_barrier_interval < 0:
         parser.error("--cluster-barrier-interval must be nonnegative")
     if args.cluster_layout in GRID_CLUSTER_LAYOUTS:
         rows, cols = GRID_CLUSTER_LAYOUTS[args.cluster_layout]
