@@ -436,19 +436,6 @@ getNpotDotSlowReason(Operation *dot, ArrayRef<NpotDotOperandAccess> operands,
   return std::nullopt;
 }
 
-LoadOp getNpotDotOperandLoad(Value operand) {
-  if (auto trans = operand.getDefiningOp<TransOp>())
-    operand = trans.getSrc();
-  return operand.getDefiningOp<LoadOp>();
-}
-
-unsigned getNpotDotOperandDim(Value operand, unsigned dim) {
-  auto trans = operand.getDefiningOp<TransOp>();
-  if (!trans)
-    return dim;
-  return llvm::find(trans.getOrder(), dim) - trans.getOrder().begin();
-}
-
 StringRef getModuleTarget(Operation *op) {
   auto mod = op->getParentOfType<ModuleOp>();
   auto target = mod ? mod->getAttrOfType<StringAttr>("ttg.target") : nullptr;

@@ -714,11 +714,20 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     // Deserialize the SWP schedule. If there is no schedule, create a basic
     // single-stage schedule so the reorder logic can still work.
     tt::CoarseSchedule schedule;
+    // An outermost loop that arrives here with a single-stage schedule (the
+    // epilogue partition's persistent tile loop) is not otherwise pipelined.
+    // A stage-1 wraparound wait promotes it to two stages: the 1-CTA pipeliner
+    // then peels the first tile and adds loop-carried token waits that repeat
+    // the writer's queue-wide wait below, and on 2-CTA the epilogue loop is not
+    // expanded at all.
+    bool hasPipelinedSchedule = false;
     if (failed(schedule.deSerialize(forOp))) {
       schedule.setNumStages(1);
       auto cluster = schedule.clusters.newAtBack();
       for (auto &op : forOp.getBody()->without_terminator())
         schedule.insert(&op, 0, cluster);
+    } else {
+      hasPipelinedSchedule = schedule.getNumStages() > 1;
     }
 
     // Bail out if the loop body contains any allocation ops. Reordering
@@ -879,7 +888,9 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           schedule.insert(waitOp, targetStage, waitCluster);
           waitOp->moveBefore(targetWriter);
         } else if (targetWriter && !sameIteration &&
-                   isInMergedEpilogueLoop(forOp) &&
+                   (isInMergedEpilogueLoop(forOp) ||
+                    (!hasPipelinedSchedule && k > 1 &&
+                     !forOp->getParentOfType<LoopLikeOpInterface>())) &&
                    waitOp.getBarriers().empty() &&
                    waitOp.getBarrierPreds().empty() &&
                    waitOp.getNvwsTokens().empty() &&
@@ -888,8 +899,14 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           // pipeliner. Materialize a wraparound token wait as the equivalent
           // queue-wide wait_group before the next iteration's staging writer,
           // then add one queue drain after the loop. This is the concrete
-          // prologue/steady-state/epilogue protocol used by TLX.
-          int pendings = k - 1;
+          // prologue/steady-state/epilogue protocol used by TLX. An outermost
+          // single-stage loop with a K-slot ring (K > 1) uses the same
+          // protocol instead of being promoted to two stages (see above). A
+          // one-slot ring is left to the schedule: materializing it measured
+          // slower on store-bound 2-CTA GEMMs.
+          int pendings = isInMergedEpilogueLoop(forOp)
+                             ? k - 1
+                             : std::min(k - 1, storesBeforeWriter);
           OpBuilder builder(targetWriter);
           auto queueWait =
               ttng::TMAStoreWaitOp::create(builder, waitOp.getLoc(), pendings);

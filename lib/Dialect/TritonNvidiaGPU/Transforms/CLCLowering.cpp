@@ -143,17 +143,17 @@ struct CLCSplitPass
 // tile later, and a CTA launched onto a freed SM claims a second tile at once,
 // before the other freed SMs get one. Issued after the K loop, the claim
 // overlaps the epilogue (and, under AutoWS, the MMAs the loads run ahead of).
-// TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 16; 0
-// always issues at the top). Only warp-specialized loops get it: without a
-// load partition running ahead, the round trip is exposed (1-3% alone at
-// 32-63 steps).
+// TRITON_CLC_LATE_ISSUE_MIN_K_STEPS sets the K loop length (default 128; 0
+// always issues at the top); small tiles lose 1-3% alone at 16-64 steps. Only
+// warp-specialized loops get it: without a load partition running ahead, the
+// round trip is exposed.
 //===--------------------------------------------------------------------===//
 static int64_t getLateIssueMinKSteps() {
   std::string env =
       triton::tools::getStrEnv("TRITON_CLC_LATE_ISSUE_MIN_K_STEPS");
-  int64_t steps = 16;
+  int64_t steps = 128;
   if (!env.empty() && StringRef(env).getAsInteger(10, steps))
-    return 16;
+    return 128;
   return steps;
 }
 
@@ -287,11 +287,16 @@ struct CLCMaterializePass
 
       // The CLC response is multicast to every CTA's completion barrier, and
       // every CTA later arrives on rank zero's empty barrier through cluster
-      // shared memory. Top-level barriers hoisted before AutoWS are covered by
-      // the backend's entry init fence and cluster rendezvous; adding another
-      // rendezvous here would omit worker warps and deadlock. Non-WS/nested
-      // allocations still need an explicit publication point.
-      if (!hoistedBeforeWarpSpecialize) {
+      // shared memory. Barriers hoisted before AutoWS are published by the
+      // backend's entry init fence and cluster rendezvous, which only covers
+      // the entry block, so move their inits there; adding another rendezvous
+      // here would omit worker warps and deadlock. Non-WS/nested allocations
+      // still need an explicit publication point.
+      if (hoistedBeforeWarpSpecialize) {
+        Operation *insertAfter = nullptr;
+        moveBarrierInitsToEntryBlock(barAlloc, insertAfter);
+        moveBarrierInitsToEntryBlock(emptyBarAlloc, insertAfter);
+      } else {
         FenceMBarrierInitReleaseClusterOp::create(b, loc);
         ClusterArriveOp::create(b, loc, /*relaxed=*/false);
         ClusterWaitOp::create(b, loc);

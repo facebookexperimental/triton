@@ -204,7 +204,7 @@ compute — i.e. `clc_read`'s (eventual) wait rarely stalls.
 - **Same block (common case):** move the issue to the top of the persistent loop
   body. In a warp-specialized loop whose tile has a long GEMM K loop (one MMA,
   a constant trip count of at least `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default
-  16), the issue goes right after that K loop instead: a claim fails while a
+  128), the issue goes right after that K loop instead: a claim fails while a
   higher-priority kernel is pending, and one made at the top of a long tile
   holds the SM for a whole tile first. The load partition runs ahead of the
   MMAs, so the round trip stays hidden.
@@ -391,7 +391,7 @@ requires drain-on-exit because the CLC claim is destructive.
 - **`advance`-only (no user `try_cancel`).** The compiler picks the issue point
   for the async request: the top of the loop body, or, in a warp-specialized
   loop, just after the tile's K loop when that loop is long (a constant trip
-  count of at least `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default 16). A claim
+  count of at least `TRITON_CLC_LATE_ISSUE_MIN_K_STEPS`, default 128). A claim
   fails while a higher-priority kernel is pending, so a claim made at the top of
   a long tile holds the SM for a whole tile before it is released. A user-placed
   `try_cancel` could only reproduce what the compiler already picks, while adding

@@ -21,14 +21,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @short_k_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c15_i32 = arith.constant 15 : i32
+    %c127_i32 = arith.constant 127 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
       %cond = arith.cmpi slt, %i, %ub : i32
       scf.condition(%cond) %i, %v : i32, i32
     } do {
     ^bb0(%i: i32, %v: i32):
-      %acc = scf.for %k = %c0_i32 to %c15_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+      %acc = scf.for %k = %c0_i32 to %c127_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
         %d = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
         scf.yield %d : tensor<16x16xf32>
       }
@@ -44,7 +44,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A K loop of 16 or more steps gets the claim right after it, before the
+// A K loop of 128 or more steps gets the claim right after it, before the
 // epilogue.
 // CHECK-LABEL: @long_k_loop
 // CHECK:       } do {
@@ -62,14 +62,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @long_k_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c16_i32 = arith.constant 16 : i32
+    %c128_i32 = arith.constant 128 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
       %cond = arith.cmpi slt, %i, %ub : i32
       scf.condition(%cond) %i, %v : i32, i32
     } do {
     ^bb0(%i: i32, %v: i32):
-      %acc = scf.for %k = %c0_i32 to %c16_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+      %acc = scf.for %k = %c0_i32 to %c128_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
         %d = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
         scf.yield %d : tensor<16x16xf32>
       }
@@ -94,7 +94,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @long_loop_without_mma(%ub: i32) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c64_i32 = arith.constant 64 : i32
+    %c64_i32 = arith.constant 128 : i32
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
       %cond = arith.cmpi slt, %i, %ub : i32
       scf.condition(%cond) %i, %v : i32, i32
@@ -146,7 +146,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// 0 to 32 step 2 runs 16 times: late.
+// 0 to 256 step 2 runs 128 times: late.
 // CHECK-LABEL: @stepped_k_loop
 // CHECK:       } do {
 // CHECK-NEXT:  ^bb0
@@ -164,7 +164,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
     %lb = arith.constant 0 : i32
-    %kub = arith.constant 32 : i32
+    %kub = arith.constant 256 : i32
     %kstep = arith.constant 2 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
@@ -188,7 +188,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// 0 to 30 step 2 runs 15 times: top.
+// 0 to 254 step 2 runs 127 times: top.
 // CHECK-LABEL: @stepped_k_loop_short
 // CHECK:       } do {
 // CHECK-NEXT:  ^bb0
@@ -202,7 +202,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
     %lb = arith.constant 0 : i32
-    %kub = arith.constant 30 : i32
+    %kub = arith.constant 254 : i32
     %kstep = arith.constant 2 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
@@ -240,7 +240,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
     %lb = arith.constant 0 : i32
-    %kub = arith.constant 64 : i32
+    %kub = arith.constant 128 : i32
     %kstep = arith.constant 1 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
@@ -282,7 +282,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @k_loop_then_epilogue_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c16_i32 = arith.constant 16 : i32
+    %c128_i32 = arith.constant 128 : i32
     %c64_i32 = arith.constant 64 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
@@ -290,7 +290,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.condition(%cond) %i, %v : i32, i32
     } do {
     ^bb0(%i: i32, %v: i32):
-      %acc = scf.for %k = %c0_i32 to %c16_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
+      %acc = scf.for %k = %c0_i32 to %c128_i32 step %c1_i32 iter_args(%c = %zero) -> (tensor<16x16xf32>) : i32 {
         %d = tt.dot %a, %b, %c : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
         scf.yield %d : tensor<16x16xf32>
       }
@@ -318,7 +318,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @k_loop_under_if(%ub: i32, %p: i1, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c64_i32 = arith.constant 64 : i32
+    %c64_i32 = arith.constant 128 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
       %cond = arith.cmpi slt, %i, %ub : i32
@@ -353,7 +353,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @two_mma_loop(%ub: i32, %a: tensor<16x16xf16>, %b: tensor<16x16xf16>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
-    %c64_i32 = arith.constant 64 : i32
+    %c64_i32 = arith.constant 128 : i32
     %zero = arith.constant dense<0.0> : tensor<16x16xf32>
     %r:2 = scf.while (%i = %c0_i32, %v = %c1_i32) : (i32, i32) -> (i32, i32) {
       %cond = arith.cmpi slt, %i, %ub : i32
