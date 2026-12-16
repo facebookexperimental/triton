@@ -402,6 +402,17 @@ def _append_tlx_flex_amd_backward(
         choices.extend(tlx_choices)
 
 
+def _static_kv_len(input_nodes):
+    """The key sequence length when it is static, else None."""
+    import sympy
+
+    try:
+        kv_len = input_nodes[1].get_size()[2]
+    except (AttributeError, IndexError, TypeError):
+        return None
+    return int(kv_len) if isinstance(kv_len, (int, sympy.Integer)) else None
+
+
 def _append_tlx_flex_amd(
     choices,
     configs,
@@ -442,13 +453,13 @@ def _append_tlx_flex_amd(
             tile //= 2
         return tile if tile >= 16 else None
 
-    def append(block_m, block_n, **knobs):
+    def append(block_m, block_n, pipelined=True, **knobs):
         opts = base.copy()
-        opts.update(BLOCK_M=block_m, BLOCK_N=block_n, num_stages=1, **knobs)
+        opts.update(BLOCK_M=block_m, BLOCK_N=block_n, num_stages=1, PIPELINED=pipelined, **knobs)
         # MFMA_NONKDIM marks a tile whose warps each own one instruction-high
         # row band; the template pins Q to that MFMA layout.
         nonkdim = knobs.get("matrix_instr_nonkdim", 0)
-        if nonkdim not in (16, 32) or block_m != nonkdim * knobs["num_warps"]:
+        if not pipelined or nonkdim not in (16, 32) or block_m != nonkdim * knobs["num_warps"]:
             nonkdim = 0
         opts["MFMA_NONKDIM"] = nonkdim
         opts["LAZY_RESCALE_THRESHOLD"] = 0.0
@@ -465,6 +476,20 @@ def _append_tlx_flex_amd(
     sparse_q, sparse_kv = base["SPARSE_Q_BLOCK_SIZE"], base["SPARSE_KV_BLOCK_SIZE"]
     block_m = fit(128, sparse_q)
     block_n = fit(64, sparse_kv)
+    kv_len = _static_kv_len(input_nodes)
+    # Up to two KV tiles the pipelined loop has no steady state, and its
+    # choices land within a few percent of each other in autotuning while
+    # differing by up to 25% under CUDA-graph replay: keep the previous loop
+    # and choices.
+    if kv_len is not None and kv_len <= 256:
+        if block_m and block_n:
+            append(block_m, block_n, pipelined=False, num_warps=4, waves_per_eu=0,
+                   matrix_instr_nonkdim=min(32, block_m, block_n), kpack=1)
+        for conf in _flex_fwd_base_configs(configs):
+            if (fit(conf.block_m, sparse_q) == conf.block_m
+                    and fit(conf.block_n, sparse_kv) == conf.block_n):
+                append(conf.block_m, conf.block_n, pipelined=False, num_warps=min(8, max(1, conf.block_m // 32)))
+        return
     if block_m and block_n:
         nonkdim = min(32, block_m, block_n)
         # Two waves per SIMD keep one wave's softmax under the other's MFMAs.
