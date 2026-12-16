@@ -12,6 +12,7 @@ normalizes `local_alloc` ops for downstream code partitioning passes.
 
 ```
 doTaskIdPropagate       ← assigns async_task_id to all ops
+  → doConvertDescriptorLoadsToNVWS
   → doBufferAllocation  ← THIS STEP: channels + alloc hoisting
   → doMemoryPlanner     ← decides multi-buffering (buffer.copy)
   → doCodePartition ← inserts accumCnts, async copies, sync ops
@@ -43,6 +44,31 @@ source that already use `#shared` layout.
 After layout normalization, merge `LocalAllocOp`s that have the same
 source value and the same `MemDescType` — replace duplicates with the
 first alloc.
+
+### Step 0.75: `hoistDescriptorLoadBuffers`
+
+Descriptor conversion has already replaced every `tt.descriptor_load` with a
+buffer-writing `nvws.descriptor_load`. Trace each NVWS destination through
+memdesc views to its backing `local_alloc` and hoist nested allocations to
+function scope. This makes descriptor buffers canonical before remaining
+tensor channels are discovered and before memory planning.
+
+### Step 0.9: `foldDescriptorLoadMmaBridge`
+
+An exact-layout `local_load -> local_alloc` round trip is removed when the
+second allocation feeds one MMAv5 operation. The descriptor destination then
+serves both its register consumer and MMAv5 directly, so channel discovery
+models one allocation and one lifetime: the producer refills a slot only after
+the register consumer's release (which carries `ttng.fence_generic_reads`, so
+a proxy fence orders its generic reads before the TMA refill) and the MMA
+completion. The fold is limited to one CTA. It rejects views, additional
+writers, more than one register consumer, alignment changes, non-MMA uses, and
+control-flow differences. The descriptor write, register load, bridge, and MMA
+must be ordered in one block; the register load, bridge, and MMA must also
+share one pipeline cadence and distinct single-task roles. The descriptor
+producer may be scheduled at an earlier pipeline stage. Data-partitioned
+slices fold independently, since each slice owns its destination, register
+load, bridge, and MMA. `TRITON_WS_DISABLE_BRIDGE_FOLD=1` disables the fold.
 
 ### Step 1: `collectAsyncChannels`
 
@@ -100,6 +126,14 @@ This models a 1-producer to N-consumer channel — one TMA load writes the
 shared buffer and every consumer partition reads it — instead of duplicating
 the buffer per consumer.
 
+Before buffer allocation, `doConvertDescriptorLoadsToNVWS` replaces every
+`tt.descriptor_load` with a buffer-writing `nvws.descriptor_load`. A load whose
+only user is `local_store` writes directly to that store's allocation. Other
+loads, including bias loads followed by arithmetic, receive a descriptor-layout
+SMEM allocation and a `local_load` preserving the original tensor uses. This
+makes their transfer buffers visible to memory planning. No unconverted
+descriptor load is allowed past this point.
+
 ## Key Distinction
 
 `doBufferAllocation` does **not** insert:
@@ -116,6 +150,7 @@ Those are handled by `doCodePartition` / `doCodePartition`.
 | `doBufferAllocation` | `WSCodePartition.cpp` | Entry point |
 | `swapTransposedLocalAllocs` | `WSCodePartition.cpp` | Layout normalization for buffer sharing |
 | `mergeDuplicateLocalAllocs` | `WSCodePartition.cpp` | Dedup same-source allocs |
+| `hoistDescriptorLoadBuffers` | `WSCodePartition.cpp` | Hoist explicit NVWS descriptor destinations |
 | `collectAsyncChannels` | `WSCodePartition.cpp` | Channel discovery |
 | `reorderEpilogOps` | `WSCodePartition.cpp` | Epilogue store reordering |
 | `createBuffer` | `WSCodePartition.cpp` | Buffer creation / hoisting |
