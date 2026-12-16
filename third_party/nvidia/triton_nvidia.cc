@@ -270,6 +270,10 @@ void init_triton_hopper_passes(py::module &&m) {
   ADD_PASS_WRAPPER_0("add_insert_2cta_sync", mlir::createNVGPUInsert2CTASync);
   ADD_PASS_WRAPPER_0("add_2cta_transform_loads",
                      mlir::createNVGPU2CTATransformLoads);
+  ADD_PASS_WRAPPER_0("add_insert_2cta_sync_legacy38",
+                     mlir::createNVGPUInsert2CTASyncLegacy38);
+  ADD_PASS_WRAPPER_0("add_2cta_transform_loads_legacy38",
+                     mlir::createNVGPU2CTATransformLoadsLegacy38);
 }
 
 void checkMatmulConstraints(const std::string &A_dtype,
