@@ -20,8 +20,9 @@ namespace nvidia_gpu {
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
 
 // Mirrors TMemSplitLoadPattern's checks so AutoWS can predict the rewrite.
-static Value stripConvertLayoutCollect(
-    Value v, SmallVectorImpl<ttg::ConvertLayoutOp> &cvts) {
+static Value
+stripConvertLayoutCollect(Value v,
+                          SmallVectorImpl<ttg::ConvertLayoutOp> &cvts) {
   while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>()) {
     cvts.push_back(cvt);
     v = cvt.getSrc();
