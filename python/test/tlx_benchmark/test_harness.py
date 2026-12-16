@@ -1048,6 +1048,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.moe_mxfp._shapes",
         "triton.tlx.ops.kernels.norm._shapes",
         "triton.tlx.ops.kernels.fused.qk_norm_rope_kv_cache._shapes",
+        "triton.tlx.ops.kernels.fused.qk_norm_rope._shapes",
         "triton.tlx.ops.kernels.router_gemm._shapes",
         "triton.tlx.ops.kernels.swiglu_ffn._shapes",
         "triton.tlx.ops.kernels.window_attn_varlen._shapes",
@@ -1131,6 +1132,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
         },
+        "triton.tlx.ops.kernels.fused.qk_norm_rope._shapes": {"sm100": ("sm100_all", )},
         "triton.tlx.ops.kernels.router_gemm._shapes": {
             "gfx950": ("gfx950_all", ),
             "sm100": ("sm100_all", ),
@@ -1249,6 +1251,7 @@ BENCH_MODULES = (
     "bench_paged_decode",
     "bench_paged_prefill",
     "bench_qk_norm_rope_kv_cache",
+    "bench_qk_norm_rope",
     "bench_router_gemm",
     "bench_rmsnorm_cat",
     "bench_rmsnorm_gate",
