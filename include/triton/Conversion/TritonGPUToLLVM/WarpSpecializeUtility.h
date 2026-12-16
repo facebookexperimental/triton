@@ -15,6 +15,12 @@
 namespace mlir {
 namespace triton {
 
+// Opaque zero used as the TMEM base of allocations of >= 512 columns.
+// gridDim.x is below 2^31, so this is always 0, but ptxas cannot fold it; it
+// loads %nctaid.x from the constant bank straight into a uniform register.
+inline constexpr const char *kTMemOpaqueZeroAsm =
+    "{ .reg .b32 tz; mov.u32 tz, %nctaid.x; shr.u32 $0, tz, 31; }";
+
 // Forward declaration
 class TritonLLVMIRRewriter;
 
@@ -96,17 +102,24 @@ struct WarpSpecializeCallbacks {
   std::function<void(TritonLLVMIRRewriter &, gpu::WarpSpecializeOp,
                      RegisterReallocPhase, unsigned regionNumber)>
       reallocRegisters;
+
+  /// For direct dispatch, each partition uses the register adjustment of its
+  /// representative. An empty map or a -1 entry requires no adjustment.
+  SmallVector<int32_t> workerRegisterPartitions;
 };
+
+/// A single site can dispatch directly if every returning path executes it
+/// once.
+bool canDirectDispatch(ArrayRef<gpu::WarpSpecializeOp> wsOps);
 
 /// Common implementation of warp specialize lowering.
 /// Uses callbacks for backend-specific barrier and register reallocation
 /// operations.
 LogicalResult lowerWarpSpecializeCommon(
-    LLVM::LLVMFuncOp func, ArrayRef<gpu::WarpSpecializeOp> wsOps, Block *entry,
-    Block *header, Block *switchLoop, Value wid, MLIRContext *ctx,
-    unsigned defaultNumWarps, unsigned totalNumWarps,
-    const TargetInfoBase &targetInfo, const WarpSpecializeCallbacks &callbacks,
-    unsigned switchLoopBarrierIdx);
+    LLVM::LLVMFuncOp func, ArrayRef<gpu::WarpSpecializeOp> wsOps, bool direct,
+    Block *switchLoop, Value wid, unsigned defaultNumWarps,
+    unsigned totalNumWarps, const TargetInfoBase &targetInfo,
+    const WarpSpecializeCallbacks &callbacks, unsigned switchLoopBarrierIdx);
 
 } // namespace triton
 } // namespace mlir

@@ -28,15 +28,21 @@ namespace {
 // the same divisibility-based logic:
 //
 //   ptrAlign    = ptr_divisibility_bytes / elem_bytes
-//   offsetAlign = offset_divisibility_bytes / elem_bytes
-//   perThread   = min(min(ptrAlign, offsetAlign), 128 / elem_bits)
+//   offsetAlign = offset_divisibility (offsets count elements)
+//   perThread   = max(min(min(ptrAlign, offsetAlign), 128 / elem_bits),
+//                     contiguity)
+//
+// where `contiguity` is the op's trusted contiguity requirement, if any. It
+// is not capped at one transaction: the layout must establish the whole
+// promised register group, even when the lowering splits it into narrower
+// accesses.
 //
 // Both divisibility values are layout-independent (they are derived from
 // tt.divisibility function-argument attributes and propagated through
 // arithmetic), so this gives the right answer regardless of the current
 // sizePerThread in the encoding.
 static unsigned computePerThread(Value ptr, Value offsets,
-                                 unsigned elemBitWidth,
+                                 unsigned elemBitWidth, unsigned hint,
                                  triton::ModuleAxisInfoAnalysis &axisAnalysis) {
   unsigned elemNumBytes = std::max(elemBitWidth / 8, 1u);
 
@@ -54,28 +60,29 @@ static unsigned computePerThread(Value ptr, Value offsets,
     auto contiguity = offsetInfo->getContiguity();
     SmallVector<unsigned> offsetOrder = getOrderFromContiguity(contiguity);
     unsigned innerDim = offsetOrder[0];
-    unsigned divisibility = offsetInfo->getDivisibility(innerDim);
-    offsetAlign = std::max(divisibility / elemNumBytes, 1u);
+    offsetAlign = std::max<unsigned>(offsetInfo->getDivisibility(innerDim), 1u);
   }
 
-  unsigned alignment = std::min(ptrAlign, offsetAlign);
-  // Cap to the widest vectorized load/store (128 bits).
+  // Cap only the width proved by alignment to the widest vectorized
+  // load/store (128 bits); an explicit contiguity requirement still has to
+  // be established by the layout in full.
   unsigned maxVec = 128 / elemBitWidth;
-  unsigned perThread = std::min(alignment, maxVec);
+  unsigned perThread =
+      std::max(std::min({ptrAlign, offsetAlign, maxVec}), hint);
   LDBG("ptrAlign=" << ptrAlign << " offsetAlign=" << offsetAlign
-                   << " perThread=" << perThread);
+                   << " hint=" << hint << " perThread=" << perThread);
   return perThread;
 }
 
 // Build the optimal blocked encoding for a buffer op.
 static ttg::BlockedEncodingAttr
-buildBufferOpEncoding(MLIRContext *ctx, Value ptr, Value offsets,
+buildBufferOpEncoding(MLIRContext *ctx, Value ptr, Value offsets, unsigned hint,
                       RankedTensorType tensorTy, int numWarps,
                       int threadsPerWarp,
                       triton::ModuleAxisInfoAnalysis &axisAnalysis) {
   unsigned elemBitWidth = triton::getPointeeBitWidth(ptr.getType());
   unsigned perThread =
-      computePerThread(ptr, offsets, elemBitWidth, axisAnalysis);
+      computePerThread(ptr, offsets, elemBitWidth, hint, axisAnalysis);
 
   unsigned rank = tensorTy.getRank();
   SmallVector<unsigned> order(rank);
@@ -155,8 +162,18 @@ public:
       int numWarps = ttg::lookupNumWarps(op);
       Value ptr = bufOp.getPtr();
       Value offsets = bufOp.getOffsets();
-      auto newEnc = buildBufferOpEncoding(ctx, ptr, offsets, tensorTy, numWarps,
-                                          threadsPerWarp, axisAnalysis);
+      unsigned hint = 1;
+      if (auto load = dyn_cast<triton::amdgpu::BufferLoadOp>(op))
+        hint = load.getContiguity();
+      else if (auto load = dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op))
+        hint = load.getContiguity();
+      else if (auto store = dyn_cast<triton::amdgpu::BufferStoreOp>(op))
+        hint = store.getContiguity();
+      else if (auto atomic = dyn_cast<triton::amdgpu::BufferAtomicRMWOp>(op))
+        hint = atomic.getContiguity();
+      auto newEnc =
+          buildBufferOpEncoding(ctx, ptr, offsets, hint, tensorTy, numWarps,
+                                threadsPerWarp, axisAnalysis);
       // Nothing to do if the encoding is already optimal.
       if (newEnc == tensorTy.getEncoding())
         return;
