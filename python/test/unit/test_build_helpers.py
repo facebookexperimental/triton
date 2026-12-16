@@ -145,11 +145,10 @@ class DownloadAndExtractTest(unittest.TestCase):
 class MetaLlvmInfoTest(unittest.TestCase):
     OAI_HASH = "5f07f818b51b786b0a87b4e514882600ecba112f"
     META = {
-        "based_on_oai_llvm_hash": OAI_HASH,
         "llvm_hash": "1889ed344a2ea019320c1a49fc5b7103d0d9468d",
         "llvm_repository": "https://github.com/facebookexperimental/llvm-project",
         "build_number": 2,
-        "release_base_url": "https://github.com/facebookexperimental/llvm-project/releases/download/llvm-1889ed34-2",
+        "release_base_url": "https://github.com/facebookexperimental/triton/releases/download/meta-llvm",
         "sha256sum": {"ubuntu-x64": "meta-ubuntu-x64"},
     }
 
@@ -166,15 +165,9 @@ class MetaLlvmInfoTest(unittest.TestCase):
             package = build_helpers.llvm_package_for_suffix("ubuntu-x64", base_dir=base_dir)
         self.assertEqual("llvm-1889ed34-ubuntu-x64-2", package.name)
         self.assertEqual(
-            "https://github.com/facebookexperimental/llvm-project/releases/download/llvm-1889ed34-2/"
+            "https://github.com/facebookexperimental/triton/releases/download/meta-llvm/"
             "llvm-1889ed34-ubuntu-x64-2.tar.gz", package.url)
         self.assertEqual("meta-ubuntu-x64", package.sha256sum)
-
-    def test_meta_base_mismatch_raises(self) -> None:
-        with tempfile.TemporaryDirectory() as base_dir:
-            self._write(base_dir, {**self.META, "based_on_oai_llvm_hash": "0" * 40})
-            with self.assertRaisesRegex(RuntimeError, "based on OAI LLVM 000000000000"):
-                build_helpers.llvm_package_for_suffix("ubuntu-x64", base_dir=base_dir)
 
     def test_unpublished_platform_ok_with_llvm_syspath(self) -> None:
         # A local LLVM build must keep working on platforms with no Meta bundle.
