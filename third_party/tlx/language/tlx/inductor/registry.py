@@ -419,9 +419,11 @@ def _warppipe_tile_fits(
         use_async=use_async,
         elem_bytes=elem_bytes,
     )
-    margin = _AMD_LDS_SAFETY_MARGIN_BY_ARCH.get(current_target().key, 0)
-    if persistent and use_async:
-        margin += _AMD_LDS_PERSISTENT_OVERHEAD
+    margin = 0
+    if use_async:
+        margin = _AMD_LDS_SAFETY_MARGIN_BY_ARCH.get(current_target().key, 0)
+        if persistent:
+            margin += _AMD_LDS_PERSISTENT_OVERHEAD
     return resources.AMD_WARP_PIPE.validate(cfg, smem_margin=margin)
 
 
@@ -3084,7 +3086,7 @@ class Gfx950BMMWarpPipeConfigHeuristic(_Gfx950TLXModeMixin, ROCmMMTemplateConfig
         # path better. (NUM_BUFFERS is moot on the register path -- it allocates no LDS
         # multi-buffer; matters only if the async branch selects these on an aligned-K
         # shape, where LDS still fits gfx950's 160KB. resources.AMD_WARP_PIPE models
-        # both branches: AmdWarpPipeConfig(use_async=False) estimates 0 bytes.)
+        # both branches; the register path holds num_stages A/B tiles in LDS.)
         (256, 256, 32, 8, 8, 2),
         (128, 256, 32, 8, 8, 2),
         (256, 128, 32, 8, 8, 2),
