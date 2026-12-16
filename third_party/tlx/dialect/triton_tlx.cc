@@ -367,6 +367,15 @@ void init_triton_tlx_ir(py::module_ &m) {
              auto type = dyn_cast<RankedTensorType>(v.getType());
              return type && containsPinnedEncoding(type.getEncoding());
            })
+      .def("has_explicit_layout",
+           [](TritonOpBuilder &, Value &v) -> bool {
+             // A user-selected TLX layout (tlx.require_layout, pinned or not,
+             // and the explicit producers that materialize the same boundary)
+             // carries the TLX-owned #tlx.no_verify_layout placeholder through
+             // TTIR. Concrete TritonGPU encodings are not that selection.
+             auto type = dyn_cast<RankedTensorType>(v.getType());
+             return type && tlx::hasNoVerifyLayout(type.getEncoding());
+           })
       .def(
           "create_splat_with_layout",
           [](TritonOpBuilder &self, std::vector<int64_t> shape,
@@ -1729,7 +1738,8 @@ void init_triton_tlx_ir(py::module_ &m) {
              std::optional<std::vector<int>> requestedRegisters,
              std::optional<int> defaultRequestedRegisters,
              int numPartitionRegions,
-             std::optional<std::vector<int>> warpGroupStartIds)
+             std::optional<std::vector<int>> warpGroupStartIds,
+             std::optional<std::vector<int>> partitionNumReplicas)
               -> ttg::WarpSpecializeOp {
             ArrayRef<Type> dummyTypes;
             auto wsOp = self.create<ttg::WarpSpecializeOp>(
@@ -1738,12 +1748,18 @@ void init_triton_tlx_ir(py::module_ &m) {
             wsOp.setRequestedRegisters(requestedRegisters);
             wsOp.setDefaultRequestedRegisters(defaultRequestedRegisters);
             wsOp.setWarpGroupStartIds(warpGroupStartIds);
+            wsOp.setPartitionNumReplicas(partitionNumReplicas);
 
             return wsOp;
           },
           py::arg("partitionNumWarps"), py::arg("requestedRegisters").none(),
           py::arg("defaultRequestedRegisters").none(),
-          py::arg("numPartitionRegions"), py::arg("warpGroupStartIds").none())
+          py::arg("numPartitionRegions"), py::arg("warpGroupStartIds").none(),
+          py::arg("partitionNumReplicas").none() = py::none())
+      .def("create_replica_id",
+           [](TritonOpBuilder &self) -> Value {
+             return self.create<ttg::ReplicaIdOp>();
+           })
       .def("create_warp_yield_op",
            [](TritonOpBuilder &self) -> void {
              self.create<ttg::WarpYieldOp>(ValueRange{});

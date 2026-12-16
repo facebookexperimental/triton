@@ -103,6 +103,9 @@ DecomposeScaledBlocked::matchAndRewrite(DotScaledOp scaledDotOp,
   auto scaledB = cvtDotOperand(rewriter, scaledDotOp, 1, *scaledBOr);
   auto newDot = DotOp::create(rewriter, scaledDotOp.getLoc(), scaledA, scaledB,
                               scaledDotOp.getC());
+  // Keep the AMD accumulator register-class request on the decomposed dot.
+  if (Attribute cdRegClass = scaledDotOp->getAttr("amdg.cd_regclass"))
+    newDot->setAttr("amdg.cd_regclass", cdRegClass);
 
   rewriter.replaceOpWithNewOp<ConvertLayoutOp>(scaledDotOp,
                                                scaledDotOp.getType(), newDot);

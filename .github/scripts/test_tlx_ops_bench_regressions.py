@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 import tlx_ops_bench_regressions as regressions
+from tlx_ops_bench_regressions_shadow import replay
 
 
 def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd", mode="gpu_events", **meta):
@@ -21,6 +22,30 @@ def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd"
 
 def history():
     return [night("20261101"), night("20261102"), night("20261103")]
+
+
+def test_shadow_replay_tracks_cases_not_titles_and_keeps_all_observations():
+    alert, = regressions.detect_all(history() + [night("20261104", 40, keys=("a", "b"))])
+    a, b = sorted(alert["cases"], key=lambda c: c["key"])
+    tracked = regressions.episode(alert, a)
+    deeper = {**a, "onset": "20261106", "baseline": 40, "current": 25}
+    later = {**alert, "date": "20261106", "cases": [{**a, "current": 38}, deeper, b]}
+    alerts = [alert, later]
+    marker = {"number": 10, "title": regressions.issue_title(alert), "body": f"<!-- tlx-perf-episode: {tracked} -->"}
+    unmarked = {"number": 11, "title": regressions.issue_title(alert), "body": None}
+
+    report = replay(alerts, [marker, unmarked])
+    assert replay(alerts, [{**marker, "title": "Renamed case A"}, unmarked]) == report
+    assert report["comparability"] == "not_evaluated"
+    assert report["issues_without_episode_markers"] == 1
+    rows = {row["episode"]: row for row in report["episodes"]}
+    assert {key: row["tracked_by"]
+            for key, row in rows.items()} == {
+                tracked: [10],
+                regressions.episode(alert, b): [],
+                regressions.episode(later, deeper): [],
+            }
+    assert [observation["case"]["current"] for observation in rows[tracked]["observations"]] == [40, 38]
 
 
 def test_severe_throughput_loss_crosses_empty_nights_without_using_the_reference():
@@ -162,8 +187,28 @@ def test_affected_case_rows_link_to_the_dashboard_filtered_to_that_case():
     links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
     assert len(links) == 1, row
     assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
-        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "in.N": "a",
-        "in.strides": "[[1,2048],[4096,1]]"
+        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "case": "a",
+        "in.N": "a", "in.strides": "[[1,2048],[4096,1]]"
+    }
+
+
+@pytest.mark.parametrize("shape", ["64x256x8", "512x256x8", "16x256x8"])
+def test_affected_case_link_preserves_identity_when_input_params_are_shared(shape):
+    nights = history() + [night("20261104", 30)]
+    for n in nights:
+        cases = n["ops"].pop("flash_attn_mxfp8")["cases"]
+        n["ops"]["moe_routing"] = {"cases": cases}
+        for c, size in zip(cases, ["64x256x8", "512x256x8", "16x256x8"]):
+            c.update(key=f"moe_routing/gfx950/float32/{size}", dtype="fp32", direction="fwd", params={"topk": "8"})
+    alert = regressions.detect(nights)[0]
+    spec = regressions.bisect_spec(alert)
+    body = regressions.issue_body(alert, "o/r", "run", {spec["good_sha"]: "good", spec["bad_sha"]: "bad"})
+    row = next(line for line in body.splitlines() if f"case={shape}]" in line)
+    links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
+    assert len(links) == 1
+    assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
+        "tab": "trending", "platform": "mi350", "op": "moe_routing", "dir": "fwd", "dtype": "fp32", "in.topk": "8",
+        "case": f"moe_routing/gfx950/float32/{shape}"
     }
 
 
