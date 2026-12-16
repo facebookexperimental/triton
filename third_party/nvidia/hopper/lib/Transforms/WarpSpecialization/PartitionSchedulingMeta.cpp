@@ -1307,6 +1307,135 @@ static Partition *scheduleUsers(LoopLikeOpInterface loop,
   return partition;
 }
 
+// Collect the register chain that computes the source of `alloc`, a
+// tmem_alloc/local_alloc in `body` that holds an MMAv5 operand, when that
+// chain is fed only by pointer tt.loads: the loads, the ops between them and
+// the alloc, then the alloc itself. Address operands of the loads and values
+// defined outside `body` are not followed. Fails (returns false) if the chain
+// reaches an MMA, a tmem_load, a descriptor load or a local_load (the operand
+// is then derived from data that is already pipelined, e.g. attention's P), an
+// already-scheduled op, or an op with regions (e.g. an scf.if yielding the
+// loaded value); and if a chain op has a user outside the chain, so scheduling
+// it cannot move a value someone else uses.
+static bool collectPtrLoadOperandChain(Block *body, Operation *alloc,
+                                       SmallVectorImpl<Operation *> &chain) {
+  SetVector<Operation *> ops;
+  bool sawPtrLoad = false;
+  SmallVector<Value> worklist{alloc->getOperand(0)};
+  while (!worklist.empty()) {
+    Operation *def = worklist.pop_back_val().getDefiningOp();
+    if (!def || def->getBlock() != body)
+      continue;
+    if (ops.contains(def))
+      continue;
+    if (hasPartition(def) || def->getNumRegions() != 0 || isMMAOp(def) ||
+        isa<ttng::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
+            LocalLoadOp>(def))
+      return false;
+    ops.insert(def);
+    if (isa<LoadOp>(def)) {
+      sawPtrLoad = true;
+      continue;
+    }
+    for (Value operand : def->getOperands())
+      worklist.push_back(operand);
+  }
+  if (!sawPtrLoad)
+    return false;
+  for (Operation *op : ops) {
+    for (Operation *user : op->getUsers()) {
+      Operation *ancestor = body->findAncestorOpInBlock(*user);
+      if (ancestor != alloc && !ops.contains(ancestor))
+        return false;
+    }
+  }
+  chain.assign(ops.begin(), ops.end());
+  chain.push_back(alloc);
+  return true;
+}
+
+// The partition of a tmem_load of `mma`'s accumulator that is not the MMA's own
+// partition, or null. Only views of the accumulator itself are followed: the
+// walk does not go up through a memdesc_index, so a sibling slot of the same
+// allocation (another MMA's accumulator) is never consulted.
+static Partition *getAccumulatorConsumerPartition(ttng::MMAv5OpInterface mma,
+                                                  PartitionSet &schedule) {
+  SetVector<int> mmaIds = safeGetPartitionIds(mma);
+  SmallVector<Value> worklist{mma.getAccumulator()};
+  while (Operation *def = worklist.back().getDefiningOp()) {
+    if (!isa<MemDescReinterpretOp, MemDescTransOp>(def))
+      break;
+    worklist.back() = def->getOperand(0);
+  }
+  DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (Operation *user : v.getUsers()) {
+      if (isa<MemDescIndexOp, MemDescReinterpretOp, MemDescTransOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      if (!isa<ttng::TMEMLoadOp>(user))
+        continue;
+      SetVector<int> ids = safeGetPartitionIds(user);
+      if (ids.size() == 1 && !mmaIds.contains(ids.front()) &&
+          ids.front() >= 0 &&
+          static_cast<unsigned>(ids.front()) < schedule.getNumPartitions())
+        return schedule.getPartition(ids.front());
+    }
+  }
+  return nullptr;
+}
+
+// A pointer tt.load that feeds an MMAv5 A/B operand through a tmem_alloc or
+// local_alloc of its (converted) result is not a TMA producer, so no phase
+// schedules it, and task-id propagation would put the load, its conversion and
+// the operand alloc in the MMA's partition. The async MMA would then read a
+// same-partition buffer that the next iteration rewrites with nothing ordering
+// the write after the read, and the TMEM planner finds no channel for it.
+// Schedule such a chain with the partition that consumes the MMA's
+// accumulator (falling back to the default partition), so the operand reaches
+// the MMA through a channel.
+static void schedulePtrLoadOperandChains(LoopLikeOpInterface mainLoop,
+                                         PartitionSet &schedule,
+                                         Partition *defaultPartition) {
+  SmallVector<ttng::MMAv5OpInterface> mmas;
+  mainLoop->walk([&](ttng::MMAv5OpInterface mma) { mmas.push_back(mma); });
+  for (ttng::MMAv5OpInterface mma : mmas) {
+    Block *body = mma->getBlock();
+    if (!isa<LoopLikeOpInterface>(body->getParentOp()))
+      continue;
+    SetVector<int> mmaIds = safeGetPartitionIds(mma);
+    if (mmaIds.size() != 1)
+      continue;
+    Partition *target = getAccumulatorConsumerPartition(mma, schedule);
+    if (!target && defaultPartition &&
+        !mmaIds.contains(defaultPartition->getIndex()))
+      target = defaultPartition;
+    if (!target)
+      continue;
+    for (Value operand : {mma.getA(), mma.getB()}) {
+      Operation *alloc = operand.getDefiningOp();
+      while (isa_and_nonnull<MemDescTransOp, MemDescReshapeOp,
+                             MemDescReinterpretOp>(alloc))
+        alloc = alloc->getOperand(0).getDefiningOp();
+      if (!alloc || alloc->getBlock() != body || hasPartition(alloc))
+        continue;
+      bool regToMem =
+          (isa<ttng::TMEMAllocOp>(alloc) &&
+           cast<ttng::TMEMAllocOp>(alloc).getSrc()) ||
+          (isa<LocalAllocOp>(alloc) && cast<LocalAllocOp>(alloc).getSrc());
+      SmallVector<Operation *> chain;
+      if (!regToMem || !collectPtrLoadOperandChain(body, alloc, chain))
+        continue;
+      for (Operation *chainOp : chain)
+        tryScheduleOp(target, chainOp);
+    }
+  }
+}
+
 // Schedule post-loop operations (operations outside and after the loop) into
 // the appropriate partition. Epilogue store ops and their transitive users
 // (e.g., TMAStoreTokenWaitOp) go to the epilogue partition, except that a TMA
@@ -3142,6 +3271,10 @@ void PartitionSchedulingMeta::runOnOperation() {
       propagatePartitions(loop, schedule, result->createComputePartitions,
                           result->layout.defaultPartition);
       fixupScalarPartitions();
+      // Runs after propagation so the accumulator's tmem_load has its
+      // partition even when no default partition exists (merge_epilogue).
+      schedulePtrLoadOperandChains(loop, schedule,
+                                   result->layout.defaultPartition);
 
       // A store whose operands are not reachable from any partition (e.g. an
       // epilogue store of a pointer-loaded value that does not depend on the
