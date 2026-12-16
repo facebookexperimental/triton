@@ -60,15 +60,17 @@ bool anchorLDSBases(Function &F) {
             SmallVector<Access>>
       groups;
   for (Instruction &inst : instructions(F)) {
+    // The anchors and rewritten accesses are inbounds GEPs, so only rewrite
+    // addresses that are already inbounds at every step.
     auto *gep = dyn_cast<GetElementPtrInst>(&inst);
-    if (!gep || gep->getAddressSpace() != kLDSAddrSpace ||
+    if (!gep || !gep->isInBounds() || gep->getAddressSpace() != kLDSAddrSpace ||
         !gep->getSourceElementType()->isIntegerTy(8) ||
         gep->getNumIndices() != 1)
       continue;
     APInt baseOffset(dl.getIndexTypeSizeInBits(gep->getType()), 0);
     auto *gv = dyn_cast<GlobalVariable>(
         gep->getPointerOperand()->stripAndAccumulateConstantOffsets(
-            dl, baseOffset, /*AllowNonInbounds=*/true));
+            dl, baseOffset, /*AllowNonInbounds=*/false));
     Value *index = gep->getOperand(1);
     if (!gv || isa<Constant>(index) || !index->getType()->isIntegerTy(32))
       continue;
