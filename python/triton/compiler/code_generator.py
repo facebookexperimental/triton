@@ -1284,6 +1284,11 @@ class CodeGenerator(ast.NodeVisitor):
                 continue
             ir_name, kind = meta
             value = _unwrap_if_constexpr(getattr(opts, f.name))
+            if f.name == "tile_prefetch_depth" and value is not None:
+                if not isinstance(opts, language.condition):
+                    raise ValueError("tile_prefetch_depth applies to tl.condition loops only")
+                if not 1 <= value <= 64:
+                    raise ValueError(f"tile_prefetch_depth must be in [1, 64], got {value}")
             if kind == "int32":
                 if value is not None:
                     loop_op.set_attr(ir_name, b.get_int32_attr(value))
