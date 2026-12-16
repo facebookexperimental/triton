@@ -683,6 +683,40 @@ def test_operand_buffer_depth_loop_options():
         anchor(i)
 
 
+@filecheck_test
+@triton.jit
+def test_tile_prefetch_depth_loop_option():
+    # CHECK: scf.while
+    # CHECK: } attributes {{{.*}}tt.tile_prefetch_depth = 4 : i32
+    i = 0
+    while tl.condition(i < 4, warp_specialize=True, tile_prefetch_depth=4):
+        i += 1
+
+
+@pytest.mark.parametrize("depth", [0, 65])
+def test_tile_prefetch_depth_out_of_range(depth):
+
+    @triton.jit
+    def kernel(depth: tl.constexpr):
+        i = 0
+        while tl.condition(i < 4, warp_specialize=True, tile_prefetch_depth=depth):
+            i += 1
+
+    with pytest.raises(CompilationError, match=r"tile_prefetch_depth must be in \[1, 64\]"):
+        run_parser(kernel, args=(depth, ))
+
+
+def test_tile_prefetch_depth_rejected_on_range():
+
+    @triton.jit
+    def kernel():
+        for i in tl.range(0, 4, warp_specialize=True, tile_prefetch_depth=4):
+            anchor(i)
+
+    with pytest.raises(CompilationError, match="tl.condition loops only"):
+        run_parser(kernel)
+
+
 @triton.aggregate
 class Pair:
     first: tl.tensor

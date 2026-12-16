@@ -29,6 +29,7 @@ static constexpr AutoWSLoopAttrInfo kAutoWSLoopAttrs[] = {
     {"tt.rhs_buffer_depth", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.smem_operand_ring_first",
      AutoWSLoopAttrPropagation::ForwardToInnerLoop},
+    {"tt.tile_prefetch_depth", AutoWSLoopAttrPropagation::NotForwarded},
 };
 
 ArrayRef<AutoWSLoopAttrInfo> getAutoWSLoopAttrs() { return kAutoWSLoopAttrs; }
