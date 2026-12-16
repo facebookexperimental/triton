@@ -91,6 +91,40 @@ public:
   }
 };
 
+// PTX requires mbarrier.inval before a barrier's shared memory is used for
+// another purpose (PTX ISA, "mbarrier.inval"). A kernel does not reuse its
+// shared memory after returning, so invalidating right before the return is
+// unnecessary; warp-specialized kernels otherwise end with one thread
+// invalidating every barrier serially. Kernels using programmatic dependent
+// launch keep their invals, since a dependent grid can start before they exit.
+static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
+  // release/3.8.x emits PDL as griddepcontrol inline asm (tl.extra.cuda.gdc_*).
+  bool usesGridDependency =
+      mod.walk([](triton::ElementwiseInlineAsmOp op) {
+           return op.getAsmString().contains("griddepcontrol")
+                      ? WalkResult::interrupt()
+                      : WalkResult::advance();
+         })
+          .wasInterrupted();
+  if (usesGridDependency)
+    return;
+  mod.walk([](triton::ReturnOp ret) {
+    auto func = dyn_cast<triton::FuncOp>(ret->getParentOp());
+    if (!func || !triton::isKernel(func))
+      return;
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (isa<ttng::InvalBarrierOp>(op)) {
+        op->erase();
+      } else if (!(isPure(op) && op->getNumRegions() == 0) &&
+                 !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
+        break;
+      }
+      op = prev;
+    }
+  });
+}
+
 struct ConvertTritonGPUToLLVM
     : public triton::impl::ConvertTritonGPUToLLVMBase<ConvertTritonGPUToLLVM> {
   using ConvertTritonGPUToLLVMBase::ConvertTritonGPUToLLVMBase;
@@ -137,6 +171,10 @@ struct ConvertTritonGPUToLLVM
     if (failed(mlir::triton::nvidia_gpu::runCrossCTAMBarrierInitSyncInsertion(
             allocation, computeCapability, coveredInitOps.getArrayRef())))
       return signalPassFailure();
+    // Before membar: 3.8's adds barriers between exit invals. ConSan keeps
+    // them.
+    if (!enableConcurrencySanitizer)
+      eraseKernelExitMBarrierInvals(mod);
     ModuleMembarAnalysis membarPass(allocation, canSkipBarSync);
     membarPass.run();
     if (enableConcurrencySanitizer) {
