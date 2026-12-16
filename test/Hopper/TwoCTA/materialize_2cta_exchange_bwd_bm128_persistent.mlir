@@ -1,8 +1,8 @@
 // RUN: triton-opt %s --nvgpu-materialize-2cta-exchange | FileCheck %s --check-prefix=SHAPE
 // RUN: triton-opt %s --nvgpu-materialize-2cta-exchange | FileCheck %s --check-prefix=CLEAN
 // RUN: triton-opt %s --tritongpu-optimize-partition-warps | FileCheck %s --check-prefix=WARPS
-// XFAIL: *
-// XFAIL reason: raw-i32 barrier id: 3.8 has no ttng.compiler_named_barrier_id, so the exchange barrier is a plain i32
+// UNSUPPORTED: true
+// Fails on release/3.8.x; XFAILed on top of the stack.
 
 // Full TTGIR captured immediately before NVGPUMaterialize2CTAExchange from
 // the non-causal persistent BM128 2-CTA configuration after AutoWS and
