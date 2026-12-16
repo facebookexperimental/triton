@@ -1,6 +1,7 @@
 #include "CodePartitionUtility.h"
 #include "WarpSpecializationPipeline.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
@@ -194,6 +195,7 @@ struct NVGPUWSTMAStoreLoweringPass
 
 static constexpr const char *kCanRotateByBufferCount =
     "can_rotate_by_buffer_count";
+static constexpr const char *kCLCPersistentLoop = "ttg.clc_persistent";
 
 static bool isTMAStoreLikeOp(Operation *op) {
   return isa<ttng::AsyncTMACopyLocalToGlobalOp, ttng::AsyncTMAReduceOp>(op);
@@ -300,47 +302,126 @@ static bool sameMemDescValue(Value lhs, Value rhs) {
   return true;
 }
 
-static Operation *
-findLocalStoreWritingBuffer(scf::ForOp forOp, Value buffer,
-                            const tt::CoarseSchedule &schedule) {
-  for (auto &op : forOp.getBody()->without_terminator()) {
-    auto localStore = dyn_cast<ttg::LocalStoreOp>(&op);
-    if (!localStore || !schedule.count(&op))
+// Only a distinct local allocation proves two memory descriptors cannot
+// overlap. A block argument does not: two memdesc arguments of the same
+// function, or two loop iter args, may both be views of one allocation.
+// Treating them as distinct would let memDescMayAlias answer "no alias" for
+// buffers that do alias, which is the unsafe direction for the wait-motion
+// checks below.
+static bool isKnownMemDescBase(Value value) {
+  return value.getDefiningOp<ttg::LocalAllocOp>() != nullptr;
+}
+
+static bool memDescMayAlias(Value lhs, Value rhs) {
+  Value lhsBase = mlir::getMemDescRoot(lhs);
+  Value rhsBase = mlir::getMemDescRoot(rhs);
+  if (lhsBase == rhsBase)
+    return true;
+  return !(isKnownMemDescBase(lhsBase) && isKnownMemDescBase(rhsBase));
+}
+
+static bool mayWriteOrFreeMemDesc(Operation *op, Value buffer) {
+  auto effectsOp = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!effectsOp)
+    return !isMemoryEffectFree(op);
+
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  effectsOp.getEffects(effects);
+  for (const auto &effect : effects) {
+    if (!isa<MemoryEffects::Write, MemoryEffects::Free>(effect.getEffect()))
       continue;
-    if (sameMemDescValue(localStore.getDst(), buffer))
-      return &op;
+    if (isa<SideEffects::DefaultResource>(effect.getResource()))
+      return true;
+    if (effect.getResource() == ttg::SharedMemory::get() &&
+        (!effect.getValue() || memDescMayAlias(effect.getValue(), buffer)))
+      return true;
   }
-  return nullptr;
+  return false;
+}
+
+static Operation *
+findLocalStoreWritingBuffer(scf::ForOp forOp, Value buffer, Operation *before,
+                            const tt::CoarseSchedule &schedule) {
+  Operation *beforeInBody = forOp.getBody()->findAncestorOpInBlock(*before);
+  if (!beforeInBody)
+    return nullptr;
+
+  Operation *writer = nullptr;
+  for (auto &op : forOp.getBody()->without_terminator()) {
+    if (&op == beforeInBody)
+      break;
+    auto localStore = dyn_cast<ttg::LocalStoreOp>(&op);
+    if (!localStore || !schedule.contains(&op))
+      continue;
+    if (!memDescMayAlias(localStore.getDst(), buffer))
+      continue;
+    // The last potentially-aliasing writer must be the exact staging view.
+    // Otherwise we cannot identify the overwrite point safely.
+    writer = sameMemDescValue(localStore.getDst(), buffer) ? &op : nullptr;
+  }
+  return writer;
+}
+
+// The cluster-launch-control operations that only a CLC scheduler emits.
+static bool isCLCOp(Operation *op) {
+  return isa<ttng::CLCAdvanceOp, ttng::CLCTryCancelAsyncOp, ttng::CLCReadOp>(
+      op);
+}
+
+// Dynamic-persistent and CLC schedulers both lower to scf.while. Only CLC may
+// rotate epilogue store waits across scheduler iterations; treating an atomic
+// dynamic scheduler as CLC races reuse of its epilogue staging buffers.
+static bool isCLCPersistentLoop(scf::WhileOp whileOp) {
+  if (whileOp->hasAttr(kCLCPersistentLoop))
+    return true;
+  bool hasCLC = false;
+  whileOp.walk([&](Operation *op) -> WalkResult {
+    if (isCLCOp(op)) {
+      hasCLC = true;
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+  return hasCLC;
 }
 
 void doAnnotateTMAStoreWaits(triton::FuncOp funcOp) {
   MLIRContext *ctx = funcOp.getContext();
-  // Use walk to find TMAStoreTokenWaitOp ops inside ForOp bodies, including
-  // those nested inside SubtiledRegionOp regions.
-  funcOp.walk([&](scf::ForOp forOp) {
-    forOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
-      Value buffer;
-      auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
-      if (!tmaOp)
-        return;
+  // Code partitioning clones the scheduler loop once per partition, but only
+  // the scheduler partition keeps the CLC operations. Mark the original loop
+  // so every clone remains distinguishable from an atomic dynamic loop.
+  funcOp.walk([&](scf::WhileOp whileOp) {
+    if (isCLCPersistentLoop(whileOp))
+      whileOp->setAttr(kCLCPersistentLoop, UnitAttr::get(ctx));
+  });
+  // Annotate waits in counted loops and CLC persistent while loops, including
+  // waits nested inside SubtiledRegionOp regions.
+  funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
+    auto whileOp = waitOp->getParentOfType<scf::WhileOp>();
+    if (!waitOp->getParentOfType<scf::ForOp>() &&
+        (!whileOp || !isCLCPersistentLoop(whileOp)))
+      return;
+    Value buffer;
+    auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
+    if (!tmaOp)
+      return;
 
-      auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
-      if (!allocOp)
-        return;
+    auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
+    if (!allocOp)
+      return;
 
-      // Only annotate buffers that have buffer.copy from the memory planner.
-      // Buffers without buffer.copy were not planned and cannot be rotated.
-      auto bufferCopy = allocOp->getAttrOfType<IntegerAttr>("buffer.copy");
-      if (!bufferCopy)
-        return;
+    // Only annotate buffers that have buffer.copy from the memory planner.
+    // Buffers without buffer.copy were not planned and cannot be rotated.
+    auto bufferCopy = allocOp->getAttrOfType<IntegerAttr>("buffer.copy");
+    if (!bufferCopy)
+      return;
 
-      int k = bufferCopy.getInt();
-      if (k <= 0)
-        return;
+    int k = bufferCopy.getInt();
+    if (k <= 0)
+      return;
 
-      waitOp->setAttr(kCanRotateByBufferCount,
-                      IntegerAttr::get(IntegerType::get(ctx, 32), k));
-    });
+    waitOp->setAttr(kCanRotateByBufferCount,
+                    IntegerAttr::get(IntegerType::get(ctx, 32), k));
   });
 }
 
@@ -353,29 +434,37 @@ struct NVGPUTestAnnotateTMAStoreWaitsPass
   }
 };
 
+static bool isInMergedEpilogueLoop(scf::ForOp forOp) {
+  for (Operation *op = forOp; op; op = op->getParentOp()) {
+    if (op->hasAttr("tt.merge_epilogue_to_computation"))
+      return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Validate TMA store annotations (safety checks)
 // ---------------------------------------------------------------------------
 
 void doValidateTMAStoreAnnotations(triton::FuncOp funcOp) {
-  funcOp.walk([&](scf::ForOp forOp) {
-    forOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
-      if (!waitOp->hasAttr(kCanRotateByBufferCount))
-        return;
+  funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
+    if (!waitOp->hasAttr(kCanRotateByBufferCount))
+      return;
 
-      Value buffer;
-      auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
-      if (!tmaOp) {
-        waitOp->removeAttr(kCanRotateByBufferCount);
-        return;
-      }
+    Value buffer;
+    auto *tmaOp = getDefiningTMAStoreOp(waitOp, buffer);
+    if (!tmaOp) {
+      waitOp->removeAttr(kCanRotateByBufferCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+      return;
+    }
 
-      auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
-      if (!allocOp) {
-        waitOp->removeAttr(kCanRotateByBufferCount);
-        return;
-      }
-    });
+    auto allocOp = buffer.getDefiningOp<ttg::LocalAllocOp>();
+    if (!allocOp) {
+      waitOp->removeAttr(kCanRotateByBufferCount);
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+      return;
+    }
   });
 }
 
@@ -395,7 +484,7 @@ findScheduledWaitBarrierBetween(Operation *producer, Operation *insertionTarget,
       Operation *candidate = &*revIt;
       if (candidate == stopOp)
         return nullptr;
-      if (isa<ttng::WaitBarrierOp>(candidate) && schedule.count(candidate))
+      if (isa<ttng::WaitBarrierOp>(candidate) && schedule.contains(candidate))
         return candidate;
     }
     return nullptr;
@@ -414,7 +503,7 @@ findScheduledWaitBarrierBetween(Operation *producer, Operation *insertionTarget,
     Operation *candidate = &*revIt;
     if (isTMAStoreLikeOp(candidate))
       return nullptr;
-    if (isa<ttng::WaitBarrierOp>(candidate) && schedule.count(candidate))
+    if (isa<ttng::WaitBarrierOp>(candidate) && schedule.contains(candidate))
       return candidate;
   }
 
@@ -426,6 +515,196 @@ findScheduledWaitBarrierBetween(Operation *producer, Operation *insertionTarget,
 // logs (see the LDBG sites below); there is no failure mode, so this returns
 // void rather than a LogicalResult.
 void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
+  DominanceInfo dominance(funcOp);
+  auto operandsDominate = [&](Operation *op, Operation *target) {
+    return llvm::all_of(op->getOperands(), [&](Value operand) {
+      return dominance.dominates(operand, target);
+    });
+  };
+
+  // Straight-line epilogues are not software-pipelined, but can still overlap
+  // a TMA store with independent work.  Delay a token wait until immediately
+  // before the next write to a TMA staging view. A wait_group applies to the
+  // warp's TMA store queue, not to one descriptor or SMEM allocation, so the
+  // final wait for one output can overlap independent setup for the next
+  // output and land immediately before that output starts reusing the queue.
+  // This is deliberately limited to direct tokens and staging writers in the
+  // same block. The final use remains a drain.
+  SmallVector<ttng::TMAStoreTokenWaitOp> straightLineWaits;
+  SmallVector<std::pair<scf::WhileOp, Attribute>> whileDrains;
+  funcOp.walk([&](ttng::TMAStoreTokenWaitOp waitOp) {
+    if (waitOp->hasAttr(kCanRotateByBufferCount))
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
+
+    Operation *parentLoop = waitOp->getParentOfType<LoopLikeOpInterface>();
+    auto whileOp = dyn_cast_or_null<scf::WhileOp>(parentLoop);
+    if (parentLoop && (!whileOp || !isCLCPersistentLoop(whileOp)))
+      return;
+
+    straightLineWaits.push_back(waitOp);
+    if (!whileOp)
+      return;
+
+    auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
+    if (!rotateBy || rotateBy.getInt() <= 0)
+      return;
+    waitOp.trySetPlannedPendingCount(rotateBy.getInt() - 1);
+    if (rotateBy.getInt() == 1)
+      return;
+    Attribute taskIds = waitOp->getAttr(kAsyncTaskIdAttrName);
+    bool alreadyTracked = std::any_of(
+        whileDrains.begin(), whileDrains.end(), [&](const auto &entry) {
+          return entry.first == whileOp && entry.second == taskIds;
+        });
+    if (!alreadyTracked)
+      whileDrains.emplace_back(whileOp, taskIds);
+  });
+  for (ttng::TMAStoreTokenWaitOp waitOp : straightLineWaits) {
+    Operation *tmaStore = waitOp.getToken().getDefiningOp();
+    if (!tmaStore || !isTMAStoreLikeOp(tmaStore) ||
+        tmaStore->getBlock() != waitOp->getBlock())
+      continue;
+
+    Value buffer = getTMAStoreSource(tmaStore);
+    for (auto it = std::next(waitOp->getIterator()),
+              end = waitOp->getBlock()->end();
+         it != end; ++it) {
+      auto localStore = dyn_cast<ttg::LocalStoreOp>(&*it);
+      if (!localStore) {
+        if (isa<ttg::LocalAllocOp>(&*it))
+          continue;
+        if (isTMAStoreLikeOp(&*it) || mayWriteOrFreeMemDesc(&*it, buffer))
+          break;
+        continue;
+      }
+
+      bool writesTMAStaging = sameMemDescValue(localStore.getDst(), buffer);
+      if (!writesTMAStaging) {
+        for (auto next = std::next(localStore->getIterator()); next != end;
+             ++next) {
+          if (isTMAStoreLikeOp(&*next)) {
+            writesTMAStaging = sameMemDescValue(localStore.getDst(),
+                                                getTMAStoreSource(&*next));
+            break;
+          }
+          if (auto nextStore = dyn_cast<ttg::LocalStoreOp>(&*next)) {
+            if (memDescMayAlias(nextStore.getDst(), localStore.getDst()))
+              break;
+            continue;
+          }
+          if (isa<ttg::LocalAllocOp>(&*next))
+            continue;
+          if (mayWriteOrFreeMemDesc(&*next, localStore.getDst()))
+            break;
+        }
+      }
+      if (!writesTMAStaging) {
+        if (memDescMayAlias(localStore.getDst(), buffer))
+          break;
+        continue;
+      }
+      if (!operandsDominate(waitOp, localStore))
+        break;
+      waitOp->moveBefore(localStore);
+      break;
+    }
+  }
+
+  // A barrierful wait in a CLC while (separate_epilogue_store) has no planned
+  // pending count and no pipeline schedule, so it would serialize every TMA
+  // store. Rotate it in program order: just before the wait_barrier guarding
+  // the K-th later store (the earliest that can reuse its slot), or after the
+  // iteration's last store if that store is in the next iteration.
+  DenseMap<Block *, Operation *> lastTailWait;
+  for (ttng::TMAStoreTokenWaitOp waitOp : straightLineWaits) {
+    auto whileOp = dyn_cast<scf::WhileOp>(waitOp->getParentOp());
+    if (!whileOp || waitOp->getBlock() != whileOp.getAfterBody() ||
+        (waitOp.getBarriers().empty() && waitOp.getNvwsTokens().empty()))
+      continue;
+    auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
+    if (!rotateBy || rotateBy.getInt() <= 1)
+      continue;
+    Operation *tmaStore = waitOp.getToken().getDefiningOp();
+    if (!tmaStore || !isTMAStoreLikeOp(tmaStore) ||
+        tmaStore->getBlock() != waitOp->getBlock())
+      continue;
+    Block *body = waitOp->getBlock();
+    SmallVector<Operation *> stores;
+    for (Operation &op : *body)
+      if (isTMAStoreLikeOp(&op))
+        stores.push_back(&op);
+    // Nested TMA stores would be miscounted.
+    bool nestedStore = false;
+    for (Operation &op : *body)
+      if (op.getNumRegions() != 0)
+        op.walk([&](Operation *nested) {
+          if (nested != &op && isTMAStoreLikeOp(nested))
+            nestedStore = true;
+        });
+    if (nestedStore)
+      continue;
+    // The stores into one ring are a subsequence of all stores, so the K-th
+    // later store is the earliest that can reuse this slot.
+    auto *it = llvm::find(stores, tmaStore);
+    size_t idx = std::distance(stores.begin(), it);
+    size_t targetIdx = idx + rotateBy.getInt();
+    Operation *target = targetIdx < stores.size() ? stores[targetIdx] : nullptr;
+    Operation *prevStore = target ? stores[targetIdx - 1] : nullptr;
+    Operation *insertBefore = nullptr;
+    if (target) {
+      // The other partition refills a slot behind a wait_barrier between the
+      // previous store and the store reading it; releasing before the first
+      // one there is safe since the wait already covers this store.
+      for (Operation *op = prevStore->getNextNode(); op != target;
+           op = op->getNextNode()) {
+        if (isa<ttng::WaitBarrierOp>(op)) {
+          insertBefore = op;
+          break;
+        }
+      }
+      if (!insertBefore) {
+        LDBG("no wait_barrier guards the TMA store reusing the slot in CLC "
+             "loop at "
+             << whileOp.getLoc() << "; leaving TMA store wait unchanged");
+        continue;
+      }
+    } else {
+      // Keep tail waits in their original order, below their operands' defs.
+      Operation *prevTail = lastTailWait.lookup(body);
+      Operation *anchor = prevTail ? prevTail : stores.back();
+      for (Value operand : waitOp->getOperands())
+        if (Operation *def = operand.getDefiningOp())
+          if (def->getBlock() == body && anchor->isBeforeInBlock(def))
+            anchor = def;
+      insertBefore = anchor->getNextNode();
+    }
+    if (insertBefore == waitOp.getOperation()) {
+      waitOp->removeAttr(kCanRotateByBufferCount);
+      if (!target)
+        lastTailWait[body] = waitOp;
+      continue;
+    }
+    if (!insertBefore || insertBefore->isBeforeInBlock(waitOp))
+      continue;
+    if (!operandsDominate(waitOp, insertBefore))
+      continue;
+    if (!target)
+      lastTailWait[body] = waitOp;
+    waitOp->moveBefore(insertBefore);
+    waitOp->removeAttr(kCanRotateByBufferCount);
+  }
+
+  // CLC epilogues live directly in an scf.while rather than an scf.for. Their
+  // planned K-slot waits overlap stores across scheduler iterations, so drain
+  // each issuing task's queue when the persistent loop exits.
+  for (auto [whileOp, taskIds] : whileDrains) {
+    OpBuilder builder(whileOp);
+    builder.setInsertionPointAfter(whileOp);
+    auto drain = ttng::TMAStoreWaitOp::create(builder, whileOp.getLoc(), 0);
+    if (taskIds)
+      drain->setAttr(kAsyncTaskIdAttrName, taskIds);
+  }
+
   funcOp.walk([&](scf::ForOp forOp) {
     bool hasNestedFor = false;
     forOp.getBody()->walk([&](scf::ForOp) { hasNestedFor = true; });
@@ -474,11 +753,18 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     }
 
     bool changed = false;
+    bool needsFinalQueueDrain = false;
+    SmallVector<Attribute> finalDrainTaskIds;
+    // Tasks with a planned-count wait moved to a later iteration's stage.
+    SmallVector<Attribute> crossIterationTaskIds;
     for (auto waitOp : waits) {
+      bool erasedWait = false;
+      bool rotatedAcrossIterations = false;
       auto attr = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
       if (!attr)
         continue;
       int k = attr.getInt();
+      waitOp->removeAttr(ttng::kPlannedPendingCount);
 
       // Find the defining TMA store op.
       Value buffer;
@@ -487,7 +773,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
         continue;
 
       // The defining op must be in the schedule for the LinearizedIterator.
-      if (!schedule.count(tmaStore))
+      if (!schedule.contains(tmaStore))
         continue;
 
       // Walk the linearized schedule from the TMA store, counting K
@@ -529,9 +815,9 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
 
         Value targetBuffer = getTMAStoreSource(targetTMAStore);
         Operation *targetWriter =
-            targetBuffer
-                ? findLocalStoreWritingBuffer(forOp, targetBuffer, schedule)
-                : nullptr;
+            targetBuffer ? findLocalStoreWritingBuffer(forOp, targetBuffer,
+                                                       targetTMAStore, schedule)
+                         : nullptr;
         if (targetWriter) {
           insertionTarget = targetWriter;
         } else {
@@ -551,14 +837,95 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           insertionTarget = waitBarrier;
         }
 
-        // Split the cluster at the insertion target: ops before it remain
-        // in the original cluster, the target and subsequent ops stay in
-        // the returned cluster.
+        // A same-iteration reuse does not need software-pipeline expansion to
+        // realize the rotation. Keep the block order consistent with the
+        // coarse schedule so loops that are deliberately not pipelined (for
+        // example a merged FA backward epilogue) still place the wait after
+        // the target writer's dependency slice and immediately before the
+        // staging write. Cross-iteration targets remain schedule-only because
+        // their token must be carried through the pipeline boundary.
+        auto targetIt = schedule.find(targetTMAStore);
+        bool sameIteration =
+            targetIt != schedule.end() && targetStage == targetIt->second.first;
+        if (targetWriter && sameIteration &&
+            !operandsDominate(waitOp, targetWriter)) {
+          LDBG("TMA store wait operands do not dominate the target writer for "
+               "loop at "
+               << forOp.getLoc() << "; leaving TMA store wait unchanged");
+          continue;
+        }
+
+        // Read before the schedule is modified.
+        int writerStage = -1;
+        int storesBeforeWriter = 0;
+        if (targetWriter && !sameIteration) {
+          auto writerIt = schedule.find(targetWriter);
+          if (writerIt != schedule.end())
+            writerStage = writerIt->second.first;
+          auto walk = schedule.linearized(forOp, tmaStore);
+          walk.setMaxStages(schedule.getNumStages() + k);
+          for (++walk; !walk.isEnd() && *walk != targetWriter; ++walk)
+            if (isTMAStoreLikeOp(*walk))
+              ++storesBeforeWriter;
+        }
+
+        // Split the cluster at the insertion target only after all safety
+        // checks pass, so a rejected move leaves the schedule untouched.
         auto targetCluster =
             schedule.splitClusterBefore(insertionTarget, forOp);
-        // Insert a new cluster for our wait between the split halves.
         auto waitCluster = schedule.clusters.newBefore(targetCluster);
-        schedule.insert(waitOp, targetStage, waitCluster);
+
+        if (targetWriter && sameIteration) {
+          schedule.insert(waitOp, targetStage, waitCluster);
+          waitOp->moveBefore(targetWriter);
+        } else if (targetWriter && !sameIteration &&
+                   isInMergedEpilogueLoop(forOp) &&
+                   waitOp.getBarriers().empty() &&
+                   waitOp.getBarrierPreds().empty() &&
+                   waitOp.getNvwsTokens().empty() &&
+                   waitOp.getNvwsTokenIndices().empty()) {
+          // Merged epilogue loops are intentionally not expanded by the GPU
+          // pipeliner. Materialize a wraparound token wait as the equivalent
+          // queue-wide wait_group before the next iteration's staging writer,
+          // then add one queue drain after the loop. This is the concrete
+          // prologue/steady-state/epilogue protocol used by TLX.
+          int pendings = k - 1;
+          OpBuilder builder(targetWriter);
+          auto queueWait =
+              ttng::TMAStoreWaitOp::create(builder, waitOp.getLoc(), pendings);
+          Attribute taskIds = waitOp->getAttr("async_task_id");
+          if (taskIds)
+            queueWait->setAttr("async_task_id", taskIds);
+          if (!llvm::is_contained(finalDrainTaskIds, taskIds))
+            finalDrainTaskIds.push_back(taskIds);
+          // Read the target's stage before erasing the wait: schedule.erase
+          // removes an entry from a MapVector, which shifts the remaining
+          // elements and invalidates targetIt.
+          int targetOwnStage = targetIt->second.first;
+          schedule.erase(waitOp);
+          schedule.insert(queueWait, targetOwnStage, waitCluster);
+          waitOp.erase();
+          erasedWait = true;
+          needsFinalQueueDrain = true;
+        } else {
+          schedule.insert(waitOp, targetStage, waitCluster);
+          rotatedAcrossIterations = !sameIteration;
+          // The rotated wait is a stage after the writer, so the prologue has
+          // no copy of it and a run's first writes could race the previous
+          // run's last stores. Give the writer its own queue-wide wait.
+          if (rotatedAcrossIterations && targetWriter && writerStage >= 0 &&
+              k > 1 && waitOp.getBarriers().empty() &&
+              waitOp.getBarrierPreds().empty() &&
+              waitOp.getNvwsTokens().empty() &&
+              waitOp.getNvwsTokenIndices().empty()) {
+            OpBuilder builder(targetWriter);
+            auto queueWait = ttng::TMAStoreWaitOp::create(
+                builder, waitOp.getLoc(), std::min(k - 1, storesBeforeWriter));
+            if (Attribute taskIds = waitOp->getAttr(kAsyncTaskIdAttrName))
+              queueWait->setAttr(kAsyncTaskIdAttrName, taskIds);
+            schedule.insert(queueWait, writerStage, waitCluster);
+          }
+        }
       } else {
         // Target not found; leave the schedule unchanged for this wait.
         LDBG("no reorder target found for TMA store wait in loop at "
@@ -566,12 +933,60 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
         continue;
       }
 
-      waitOp->removeAttr(kCanRotateByBufferCount);
+      if (!erasedWait) {
+        waitOp->removeAttr(kCanRotateByBufferCount);
+        waitOp.trySetPlannedPendingCount(k - 1);
+        // Only a nonzero planned count leaves stores in flight; waits carrying
+        // barriers or tokens keep counting in program order.
+        Attribute taskIds = waitOp->getAttr(kAsyncTaskIdAttrName);
+        if (rotatedAcrossIterations && k > 1 &&
+            waitOp->hasAttr(ttng::kPlannedPendingCount) &&
+            !llvm::is_contained(crossIterationTaskIds, taskIds))
+          crossIterationTaskIds.push_back(taskIds);
+      }
       changed = true;
     }
 
     if (changed)
       schedule.serialize(forOp);
+
+    // The drain copies keep the rotated count, leaving K-1 stores in flight
+    // at loop exit; drain them once after the outermost enclosing loop.
+    if (!crossIterationTaskIds.empty()) {
+      Operation *exitAnchor = forOp;
+      for (Operation *p = forOp->getParentOp();
+           p && isa<LoopLikeOpInterface, scf::IfOp>(p); p = p->getParentOp())
+        if (isa<LoopLikeOpInterface>(p))
+          exitAnchor = p;
+      for (Attribute taskIds : crossIterationTaskIds) {
+        if (exitAnchor == forOp) {
+          if (!llvm::is_contained(finalDrainTaskIds, taskIds))
+            finalDrainTaskIds.push_back(taskIds);
+          needsFinalQueueDrain = true;
+          continue;
+        }
+        auto next =
+            dyn_cast_or_null<ttng::TMAStoreWaitOp>(exitAnchor->getNextNode());
+        if (next && next.getPendings() == 0 &&
+            next->getAttr(kAsyncTaskIdAttrName) == taskIds)
+          continue;
+        OpBuilder exit(exitAnchor->getContext());
+        exit.setInsertionPointAfter(exitAnchor);
+        auto drain = ttng::TMAStoreWaitOp::create(exit, forOp.getLoc(), 0);
+        if (taskIds)
+          drain->setAttr(kAsyncTaskIdAttrName, taskIds);
+      }
+    }
+
+    if (needsFinalQueueDrain) {
+      OpBuilder builder(forOp);
+      builder.setInsertionPointAfter(forOp);
+      for (Attribute taskIds : finalDrainTaskIds) {
+        auto drain = ttng::TMAStoreWaitOp::create(builder, forOp.getLoc(), 0);
+        if (taskIds)
+          drain->setAttr("async_task_id", taskIds);
+      }
+    }
   });
 }
 
@@ -796,6 +1211,10 @@ computePendingsFromToken(Value token, ttng::TMAStoreTokenWaitOp waitOp,
 // pendings = number of TMA store-like ops issued after the token's defining
 // store and before this wait, in program execution order.
 static int computePendings(ttng::TMAStoreTokenWaitOp waitOp) {
+  if (auto planned =
+          waitOp->getAttrOfType<IntegerAttr>(ttng::kPlannedPendingCount))
+    return planned.getInt();
+
   ConditionContext context = getConditionContext(waitOp);
   if (std::optional<int> count =
           computePendingsFromToken(waitOp.getToken(), waitOp, context))
