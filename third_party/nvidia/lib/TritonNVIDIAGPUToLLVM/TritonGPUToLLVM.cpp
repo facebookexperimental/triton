@@ -543,9 +543,44 @@ static LogicalResult validateWarpPredicates(ModuleOp mod) {
   return failure(result.wasInterrupted());
 }
 
+// PTX requires mbarrier.inval before a barrier's shared memory is used for
+// another purpose (PTX ISA, "mbarrier.inval"). A kernel does not reuse its
+// shared memory after returning, so invalidating right before the return is
+// unnecessary; warp-specialized kernels otherwise end with one thread
+// invalidating every barrier serially. Kernels using programmatic dependent
+// launch keep their invals, since a dependent grid can start before they exit.
+static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
+  bool usesGridDependency =
+      mod.walk([](Operation *op) {
+           return isa<triton::GridDependencyWaitOp,
+                      triton::GridDependencyLaunchDependentsOp>(op)
+                      ? WalkResult::interrupt()
+                      : WalkResult::advance();
+         })
+          .wasInterrupted();
+  if (usesGridDependency)
+    return;
+  mod.walk([](triton::ReturnOp ret) {
+    auto func = dyn_cast<triton::FuncOp>(ret->getParentOp());
+    if (!func || !triton::isKernel(func))
+      return;
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (isa<ttng::InvalBarrierOp>(op)) {
+        op->erase();
+      } else if (!(isPure(op) && op->getNumRegions() == 0) &&
+                 !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
+        break;
+      }
+      op = prev;
+    }
+  });
+}
+
 void ConvertTritonGPUToLLVM::runOnOperation() {
   MLIRContext *context = &getContext();
   ModuleOp mod = getOperation();
+  eraseKernelExitMBarrierInvals(mod);
   triton::encodeSharedMemoryBreakdown(mod);
   TargetInfo targetInfo(computeCapability, ptxVersion);
 
