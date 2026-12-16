@@ -2794,7 +2794,8 @@ static unsigned allocateSmemBuffers(
   // TMA store/reduce staging is on the output critical path. Reserve its
   // legal copy depth before discretionary P0/P1 operand buffering consumes
   // the remaining budget (notably FA-bwd dQ versus the small m/Di buffers).
-  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers, smemBudget);
+  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
+                              smemBudget);
 
   LDBG("Phase 3.7 epilogue copies complete: totalSmem="
        << computeTotalSmem(wsBuffers));
@@ -2994,6 +2995,12 @@ static unsigned allocateSmemBuffers(
   }
 
   LDBG("Phase 4 complete: totalSmem=" << computeTotalSmem(wsBuffers));
+
+  // ── Phase 4.5: Iterative copy increase for fused eligible groups ────
+  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
+                              smemBudget);
+
+  LDBG("Phase 4.5 complete: totalSmem=" << computeTotalSmem(wsBuffers));
 
   // ── Phase 5: Emit buffer.id and buffer.copy attributes ──────────────
   auto i32Type = IntegerType::get(funcOp.getContext(), 32);
