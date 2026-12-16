@@ -2285,7 +2285,9 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
     for (auto &[load, loop, slice] : nonMMALoads) {
       SetVector<Partition *> dests;
       for (Operation *op : slice) {
-        if (!accSlice.contains(op))
+        // A TMA store of the combined value sits in the epilogue store
+        // partition, which says nothing about where the combine runs.
+        if (!accSlice.contains(op) || isEpilogueStoreOp(op))
           continue;
         auto ids = safeGetPartitionIds(op);
         if (ids.size() != 1)
