@@ -1,6 +1,6 @@
 name: Nightly TLX.ops Bench
-# Runs the tlx.ops perf suite (python/test/tlx_benchmark) on B200, H100 and
-# MI350 for a main commit picked from gpu-tests.yml's push runs
+# Runs the tlx.ops perf suite (python/test/tlx_benchmark) on B200, H100, MI350
+# and MI300 for a main commit picked from gpu-tests.yml's push runs
 # (tlx_ops_bench_pick.py). It installs the wheel build.yml makes for that
 # commit, usually the one its GPU tests ran on. The commit's TLX test results
 # are recorded with each platform's summary, not required to be green.
@@ -42,6 +42,7 @@ jobs:
       ci_b200: ${{ steps.pick.outputs.ci_b200 }}
       ci_h100: ${{ steps.pick.outputs.ci_h100 }}
       ci_mi350: ${{ steps.pick.outputs.ci_mi350 }}
+      ci_mi300: ${{ steps.pick.outputs.ci_mi300 }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -131,8 +132,29 @@ jobs:
       ci_status: ${{ needs.resolve.outputs.ci_mi350 }}
       ci_run: ${{ needs.resolve.outputs.run_url }}
 
+  mi300:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.version != '' && !contains(vars.GPU_CI_SKIP_PLATFORMS, 'mi300')
+    permissions:
+      id-token: write
+      contents: write   # publish: the dashboard's release
+      issues: write
+      actions: write
+    uses: ./.github/workflows/_tlx-ops-bench.yml
+    with:
+      platform: mi300
+      runner: linux-fb-triton-mi300-1
+      torch_index: https://download.pytorch.org/whl/rocm7.2
+      version: ${{ needs.resolve.outputs.version }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      wheel_url: ${{ needs.build.outputs.wheel_url }}
+      wheel_filename: ${{ needs.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
+      ci_status: ${{ needs.resolve.outputs.ci_mi300 }}
+      ci_run: ${{ needs.resolve.outputs.run_url }}
+
   prune:
-    needs: [resolve, b200, h100, mi350]
+    needs: [resolve, b200, h100, mi350, mi300]
     if: always() && needs.resolve.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:

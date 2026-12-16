@@ -77,7 +77,7 @@ EVENT_SUSPECTS = 6
 #: Per platform: its kernels' arch tag and its compiler backend, for ranking suspect commits.
 PLATFORM_TARGET = {
     "b200": ("sm100", "third_party/nvidia/"), "h100": ("sm90", "third_party/nvidia/"), "mi350":
-    ("gfx950", "third_party/amd/")
+    ("gfx950", "third_party/amd/"), "mi300": ("gfx942", "third_party/amd/")
 }
 ARCH_TAGS = ("sm90", "sm100", "gfx942", "gfx950")
 #: Each op's kernel directory under third_party/tlx/ops/kernels/.
