@@ -77,6 +77,14 @@ def _to_blocked(scale):
                                k_groups // 4).view(torch.float8_e8m0fnu).reshape(-1, 512)
 
 
+def _to_blocked_padded(scale):
+    """Blocked scales of a ragged operand: rows padded to whole 128-row atoms with E8M0 1.0."""
+    rows, k_groups = scale.shape
+    padded = torch.full((-(-rows // 128) * 128, k_groups), 127, device=scale.device, dtype=torch.uint8)
+    padded[:rows] = scale.view(torch.uint8)
+    return _to_blocked(padded.view(torch.float8_e8m0fnu))
+
+
 def _dummy_inputs(*, device="cpu", m=128, n=128, k=128):
     a = torch.zeros((m, k), device=device, dtype=torch.float8_e4m3fn)
     b = torch.zeros((n, k), device=device, dtype=torch.float8_e4m3fn)
@@ -93,7 +101,7 @@ def _make_inputs(m, n, k, *, sf_layout="natural", device="cuda"):
     b_scale = _e8m0((n, k // 32), device=device, seed=2)
     reference = _dequantize(a, a_scale) @ _dequantize(b, b_scale).T
     if sf_layout == "cublas_blocked":
-        a_scale, b_scale = _to_blocked(a_scale), _to_blocked(b_scale)
+        a_scale, b_scale = _to_blocked_padded(a_scale), _to_blocked_padded(b_scale)
     return (a, a_scale, b, b_scale), reference
 
 
@@ -232,6 +240,15 @@ def test_mm_mxfp_natural_scale_packing_matches_cublas_swizzle():
     assert torch.equal(packed.view(torch.uint8), blocked.view(torch.uint8))
 
 
+def test_mm_mxfp_natural_scale_packing_pads_ragged_rows():
+    from triton.tlx.ops.kernels.mm_mxfp import sm100
+
+    scale = _e8m0((200, 16), device="cpu", low=0, high=255)
+    packed = sm100._scale_5d(scale, 200, 512, "natural")
+    assert packed.shape == (1, 2, 4, 2, 256)
+    assert torch.equal(packed.reshape(-1), _to_blocked_padded(scale).view(torch.uint8).reshape(-1))
+
+
 def test_mm_mxfp_rejects_types_ranks_and_shapes_before_resolution(monkeypatch):
     inputs = _dummy_inputs()
     _assert_invalid_before_resolution(monkeypatch, _replace(inputs, 0, object()), "tensor inputs")
@@ -285,6 +302,38 @@ def test_mm_mxfp_rejects_unaligned_base_before_launch(monkeypatch):
 def test_mm_mxfp_heuristic(shape, sf_layout):
     inputs, reference = _make_inputs(*shape, sf_layout=sf_layout)
     _assert_correct(_call(inputs, sf_layout=sf_layout, space="heuristic"), reference)
+
+
+@requires_sm100
+def test_mm_mxfp_rejects_ragged_n_on_sm100(monkeypatch):
+    _assert_invalid_before_resolution(monkeypatch, _dummy_inputs(device="cuda", m=200, n=192), "N divisible by 128")
+
+
+@requires_sm100
+@pytest.mark.parametrize("sf_layout", ["natural", "cublas_blocked"])
+@pytest.mark.parametrize("shape", [(200, 256, 256), (129, 128, 512), (1000, 384, 1024)], ids=str)
+def test_mm_mxfp_ragged_m_heuristic(shape, sf_layout):
+    inputs, reference = _make_inputs(*shape, sf_layout=sf_layout)
+    _assert_correct(_call(inputs, sf_layout=sf_layout, space="heuristic"), reference)
+
+
+@requires_sm100
+@pytest.mark.parametrize(
+    ("shape", "config"),
+    [
+        ((200, 128, 2048), {"SPLIT_K": 4, "NUM_SMEM_BUFFERS": 4}),
+        ((300, 512, 256), {**CONFIG_2CTA, "COLLAB_2CTA": True}),
+        ((300, 256, 1024), {**CONFIG_2CTA, "COLLAB_2CTA": True, "SPLIT_K": 4, "NUM_SMEM_BUFFERS": 4}),
+        ((200, 512, 768), OVERLAP),
+        ((128 * 3 + 5, 384, 384), B_RESIDENT_FUSED),
+    ],
+    ids=["split_k", "collab_2cta", "collab_2cta_split_k", "overlap_acc", "b_resident_fused"],
+)
+def test_mm_mxfp_ragged_m_explicit_config(shape, config):
+    from triton.tlx.ops.kernels.mm_mxfp import sm100
+
+    inputs, reference = _make_inputs(*shape)
+    _assert_correct(sm100._run_config(*inputs, config), reference)
 
 
 @requires_sm100

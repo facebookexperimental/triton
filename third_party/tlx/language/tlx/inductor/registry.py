@@ -68,6 +68,7 @@ from ..hw import resources
 from ..hw.resources import BLACKWELL_LIMITS, BlackwellWSGemmConfig, validate_config
 from ..hw.target import current_target, is_rocm
 from . import tlx_config
+from .baddbmm_to_addmm import register_baddbmm_to_addmm
 from .codegen import codegen_async_tma_store
 from .fusion import _is_tlx_choice
 from .passes.layernorm_bwd import register_layernorm_bwd
@@ -156,18 +157,19 @@ def _storage_span_elems(shape, stride):
     return 1 + sum((dim - 1) * step for dim, step in zip(shape, stride))
 
 
-def _guard_int32_spans(sizevars, spans, strides) -> bool:
-    """Admit only when every element span fits int32: static proof or recompile guard.
+def _guard_int32_spans(sizevars, spans, strides, *, elem_bytes: int = 1) -> bool:
+    """Admit only when every span fits int32: static proof or recompile guard.
 
-    The backend performs no verification of the explicit ``.to(tl.int32)``
-    truncations in the templates, so an unguarded hint-sized check admits
-    shapes whose true span wraps at runtime (P2561566366). This helper never
-    consults optimization hints.
+    Spans count elements. The backend performs no verification of the explicit
+    ``.to(tl.int32)`` truncations in the templates, so an unguarded hint-sized
+    check admits shapes whose true span wraps at runtime (P2561566366). AMD
+    buffer ops take a 32-bit *byte* offset, so templates that load through them
+    pass ``elem_bytes``. This helper never consults optimization hints.
     """
     int32_max = torch.iinfo(torch.int32).max
     if not sizevars.statically_known_true(sympy.And(*(sympy.Ge(step, 0) for step in strides))):
         return False
-    bound = sympy.And(*(sympy.Le(span, int32_max) for span in spans))
+    bound = sympy.And(*(sympy.Le(span * elem_bytes, int32_max) for span in spans))
     if sizevars.statically_known_true(bound):
         return True
     return bool(sizevars.guard_or_false(bound))
@@ -2019,12 +2021,14 @@ class _Gfx950InterWaveTemplateConfigHeuristic(_Gfx950TLXModeMixin, ROCmMMTemplat
             return
 
         # B's span is static, so only A's dynamic-M span can install a guard.
+        # A and B load through buffer_load_to_local: gate on bytes.
         a_span = _storage_span_elems((m, k_int), (stride_am, stride_ak))
         b_span = _storage_span_elems((k_int, n_int), (stride_bk, stride_bn))
         if a_span is None or b_span is None or not _guard_int32_spans(
                 sizevars,
             (a_span, b_span),
             (stride_am, stride_ak, stride_bk, stride_bn),
+                elem_bytes=itemsize,
         ):
             return
 
@@ -4949,3 +4953,5 @@ register_layernorm_bwd()
 
 # Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
 register_stacked_gelu()
+
+register_baddbmm_to_addmm()

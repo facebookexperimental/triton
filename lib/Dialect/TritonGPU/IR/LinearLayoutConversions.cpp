@@ -1188,6 +1188,35 @@ LinearLayout SliceEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   return sliceLL.removeZeroBasesAlongDim(S("register"));
 }
 
+/// The fork's blockM=64 two-CTA TMEM tile, shared by the strided and dense
+/// paths. Their `blockN` and column layouts differ, but the tile built from
+/// them does not. The RHS accumulator builds its own columns, so it replaces
+/// `tile` rather than extending it.
+/// https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-data-path-layout-b
+static std::optional<LinearLayout>
+twoCTALhsRhsTMemTile(TensorMemoryEncodingAttr encoding, int32_t blockN,
+                     LinearLayout tile, const LinearLayout &colLayout) {
+  auto *ctx = encoding.getContext();
+  auto kRow = S("row");
+  auto kCol = S("col");
+  auto dims = standardOutDimNames(ctx, 2);
+  if (encoding.getCtaMode() == TensorMemoryCTAMode::TwoCTA_LHS) {
+    tile *= LinearLayout::identity1D(encoding.getBlockM(), kRow, dims[0]) *
+            colLayout;
+    tile *= LinearLayout::zeros1D(2, kRow, dims[0]);
+    return tile;
+  }
+  if (encoding.getCtaMode() == TensorMemoryCTAMode::TwoCTA_RHS) {
+    tile = LinearLayout::identity1D(encoding.getBlockM(), kRow, dims[0]) *
+           LinearLayout::identity1D(blockN / 2, kCol, dims[1]);
+    // Rows 64-127 store the right half of the logical tensor
+    // (D[0:64, N/2:N]).
+    tile *= LinearLayout::identity1D(2, kRow, dims[1]);
+    return tile;
+  }
+  return std::nullopt;
+}
+
 LinearLayout tensorMemoryToLinearLayout(ArrayRef<int64_t> shape,
                                         TensorMemoryEncodingAttr encoding) {
   // [Zeros in TMEM LinearLayouts]
@@ -1230,22 +1259,9 @@ LinearLayout tensorMemoryToLinearLayout(ArrayRef<int64_t> shape,
       colLayout *= LinearLayout::zeros1D(2, kCol, dims[1]);
     }
     colLayout *= LinearLayout::identity1D(blockN, kCol, dims[1]);
-    if (encoding.getCtaMode() ==
-        triton::nvidia_gpu::TensorMemoryCTAMode::TwoCTA_LHS) {
-      // BlockM=64(per CTA) in 2cta mode has special layouts for both LHS (A)
-      // and RHS (D)
-      // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-data-path-layout-b
-      // This applies to all TMEM encoding in 2cta_m64 except accumulator of
-      // MMA
-      tile *= LinearLayout::identity1D(blockM, kRow, dims[0]) * colLayout;
-      tile *= LinearLayout::zeros1D(2, kRow, dims[0]);
-    } else if (encoding.getCtaMode() ==
-               triton::nvidia_gpu::TensorMemoryCTAMode::TwoCTA_RHS) {
-      // This applies to TMEM encoding in 2cta_m64 accumulator of MMA
-      tile = LinearLayout::identity1D(blockM, kRow, dims[0]) *
-             LinearLayout::identity1D(blockN / 2, kCol, dims[1]);
-      // row 64~127 stores the right half of the logical tensor (D[0:64, N/2:N])
-      tile *= LinearLayout::identity1D(2, kRow, dims[1]);
+    if (auto lhsRhsTile =
+            twoCTALhsRhsTMemTile(encoding, blockN, tile, colLayout)) {
+      tile = *lhsRhsTile;
     } else if (blockM == 64 && !encoding.getTwoCTAs()) {
       tile *= LinearLayout::identity1D(16, kRow, dims[0]) * colLayout;
       auto bases = tile.getBases();
@@ -1309,21 +1325,9 @@ LinearLayout tensorMemoryToLinearLayout(ArrayRef<int64_t> shape,
   colLayout *= LinearLayout::identity1D(
       llvm::divideCeil(blockN, isM64TwoCTA && !isLhsRhsCtaMode ? 2 : 1), kCol,
       dims[1]);
-  if (encoding.getCtaMode() ==
-      triton::nvidia_gpu::TensorMemoryCTAMode::TwoCTA_LHS) {
-    // BlockM=64(per CTA) in 2cta mode has special layouts for both LHS (A) and
-    // RHS (D)
-    // https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#tcgen05-data-path-layout-b
-    // This applies to all TMEM encoding in 2cta_m64 except accumulator of MMA
-    tile *= LinearLayout::identity1D(blockM, kRow, dims[0]) * colLayout;
-    tile *= LinearLayout::zeros1D(2, kRow, dims[0]);
-  } else if (encoding.getCtaMode() ==
-             triton::nvidia_gpu::TensorMemoryCTAMode::TwoCTA_RHS) {
-    // This applies to TMEM encoding in 2cta_m64 accumulator of MMA
-    tile = LinearLayout::identity1D(blockM, kRow, dims[0]) *
-           LinearLayout::identity1D(blockN / 2, kCol, dims[1]);
-    // row 64~127 stores the right half of the logical tensor (D[0:64, N/2:N])
-    tile *= LinearLayout::identity1D(2, kRow, dims[1]);
+  if (auto lhsRhsTile =
+          twoCTALhsRhsTMemTile(encoding, blockN, tile, colLayout)) {
+    tile = *lhsRhsTile;
   } else if (blockM == 64 && !encoding.getTwoCTAs()) {
     tile *= LinearLayout::identity1D(16, kRow, dims[0]) * colLayout;
     auto bases = tile.getBases();

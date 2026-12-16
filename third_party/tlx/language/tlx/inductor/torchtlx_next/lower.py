@@ -25,7 +25,7 @@ from .compose import (_DT, OnChip, Operand, Pieces, Role, Seq, bind, compose, in
 from . import inductor
 from .schedule import Channel, ExternalKernel, KernelIR, PlainKernel, Task, Writer
 from .partition import Partial, Partition
-from .semantic import Contract, Map, Program, Reduce
+from .semantic import MX_E4M3_E8M0_32_BLOCKED, Contract, Map, Program, Reduce
 from .storage import Buffer, Space
 from .tiling import AxisRoles, ChainMode, axis_roles
 
@@ -79,6 +79,11 @@ class GemmConfig:
     # partial accumulator to a workspace; the row kernel that follows sums them in a fixed order before
     # running the whole epilogue (bias once, the rounding point, any reduction).
     split_k: int = 1
+    # Warps of the epilogue role (the kernel's default warp group), tlx.ops roles only.
+    epi_warps: int = 4
+    # Row epilogue over a cluster of this many CTAs along n (CTA rank = n tile): each reduction level
+    # exchanges per-row partials over DSMEM. tlx.ops roles, single-CTA MMA only.
+    reduce_ctas: int = 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -122,6 +127,11 @@ class Launch:
     workspaces: dict[str, tuple[int, str, bool]] = dataclasses.field(default_factory=dict)
     # Workspaces another launch wrote that this one reads: name -> (full passes over it, bytes per pass).
     workspace_reads: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    # Descriptor param -> host expression of the tensor it describes, when that is a view of the value (the
+    # 5-D atom view of blocked scales); absent: the value itself.
+    desc_views: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Bytes per MMA operand element (1 for FP8 data), for the cost model.
+    operand_bytes: int = 2
 
 
 @dataclasses.dataclass
@@ -278,6 +288,8 @@ _UNARY = {
     "neg": "-({})",
     "exp": "tl.exp({})",
     "silu": "(({0}) * tl.sigmoid({0}))",
+    "sigmoid_approx": "_sigmoid_approx({})",
+    "silu_approx": "(({0}) * _sigmoid_approx({0}))",
 }
 
 
@@ -290,15 +302,18 @@ class TileContext:
         self.row_pointer_io = False
         # [BN] predicate for tiles padded past the n extent (row kernels).
         self.col_mask: str | None = None
+        # [BM] predicate for tiles past the m extent (ragged MXFP8 rows).
+        self.row_mask: str | None = None
         # Values read as the combine of their partials: value -> (kernel pointer, partial).
         self.partials: dict[str, tuple[str, Partial]] = {}
         # Partials this context loaded; one load is one pass over every split's workspace slice it covers.
         self.partial_loads: list[str] = []
 
-    def _mask(self, axes: tuple[str, ...]) -> str:
-        if self.col_mask is None or self.roles.n not in axes:
-            return ""
-        return f", mask={self.col_mask}" + ("[None, :]" if len(axes) == 2 else "")
+    def _mask(self, axes: tuple[str, ...], tile: bool = False) -> str:
+        """``tile``: the access is on the 2-D tile even for a 1-D value (a row or column vector store)."""
+        masks = ((self.row_mask, self.roles.m, "[:, None]"), (self.col_mask, self.roles.n, "[None, :]"))
+        terms = [p + (x if tile or len(axes) == 2 else "") for p, a, x in masks if p is not None and a in axes]
+        return f", mask={' & '.join(terms)}" if terms else ""
 
     def _index(self, axes: tuple[str, ...], stride: str) -> str:
         self.row_pointer_io |= self.roles.m in axes
@@ -363,10 +378,7 @@ class TileContext:
         if len(axes) == 1:
             # Tile values are 2-D: a row vector is [BM, 1], a column vector [1, BN].
             ptr = f"({ptr})" + ("[:, None]" if axes[0] == self.roles.m else "[None, :]")
-        mask = self._mask(axes)
-        if mask and len(axes) == 1:
-            mask = mask + "[None, :]"
-        self.w(f"tl.store({ptr}, {self.env[name]}{mask})")
+        self.w(f"tl.store({ptr}, {self.env[name]}{self._mask(axes, tile=True)})")
 
 
 def _ptr_params(prog: Program, names: list[str], suffix: str = "") -> tuple[list[str], list[str]]:
@@ -431,9 +443,9 @@ def _map_closure(ops: list, targets: list[str], have: set[str]) -> list[Map]:
 def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored: list[str], hbm: set[str],
                      acc_view: str, row0: str, col0: str, bm: int, sw: int, slices: int, seq: str, smem: list[Buffer],
                      descs: dict[str, tuple[str, list[int]]], prefetch: Channel | None = None,
-                     acc: tuple[Channel, str] | None = None, batch: tuple[str,
-                                                                          ...] = (), stage_alias: Buffer | None = None,
-                     desc_store: bool = False, full_row: bool = False) -> TileContext:
+                     acc: tuple[Channel, str] | None = None, batch: tuple[str, ...] = (),
+                     stage_alias: Buffer | None = None, desc_store: bool = False, full_row: bool = False,
+                     cluster: int = 1, row_mask: bool = False) -> TileContext:
     """TMEM accumulator -> ``slices`` column slices -> pointwise region -> stores.
 
     Outputs laid out [m, n] go out through two alternating SMEM buffers and TMA
@@ -443,6 +455,12 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
     With ``full_row`` the tile covers the n axis, and the region may hold reductions over it: each
     reduction level first sweeps the accumulator's slices (TMEM is read again, nothing is released), then
     the last sweep computes, stores and releases as above. Row vectors are stored once per tile.
+
+    With ``cluster`` > 1 the row spans that many CTAs (rank ``reduce_rank`` holds n tile ``reduce_rank``): after
+    each level's sweep every CTA sends its per-row partials to every peer over DSMEM and sums all of them in rank
+    order, so the cluster agrees bitwise. Exchange ``xc`` uses bank and barrier ``xc % 2``: a peer can refill a
+    bank only after this CTA's next exchange, which it issues after reading the bank. Rank 0 stores row vectors.
+    ``row_mask`` predicates row-indexed pointer accesses on ``rows < M`` (ragged tiles).
     """
     w = task.body
     ops = region(prog, c, full_row)
@@ -466,7 +484,15 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
         if buf not in smem:
             smem.append(buf)
     lead = "".join(f"{b}, " for b in batch)
+
+    def tile_ctx(env: dict[str, str]) -> TileContext:
+        t = TileContext(prog, roles, w, env, hbm)
+        t.row_mask = "rmask" if row_mask else None
+        return t
+
     w(f"rows = {row0} + tl.arange(0, {bm})")
+    if row_mask:
+        w(f"rmask = rows < {prog.axes[roles.m]}")
     level, after = _reduction_levels(ops)
     for lv in range(max(level.values(), default=-1) + 1):
         now = [op for op in reduces if level[op.out] == lv]
@@ -475,28 +501,32 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
         with w.block(f"for s in tl.static_range({slices}):"):
             w(f"acc = tlx.local_load(tlx.local_slice({acc_view}, [0, s * {sw}], [{bm}, {sw}]))")
             w(f"cols = {col0} + s * {sw} + tl.arange(0, {sw})")
-            ctx = TileContext(prog, roles, w, {c: "acc", **rows_env}, hbm)
+            ctx = tile_ctx({c: "acc", **rows_env})
             ctx.emit(_map_closure(ops, [op.x for op in now], set(rows_env)))
             for op in now:
                 w(f"red_{op.out} += tl.sum(({ctx.ref(op.x)}).to(tl.float32), axis=1)[:, None]")
+        if cluster > 1:
+            _exchange_partials(w, [f"red_{op.out}" for op in now], [reduces.index(op) for op in now], len(reduces),
+                               cluster, bm)
         for op in now:
             mean = f" / {prog.axes[roles.n]}.0" if op.fn == "mean" else ""
             w(f"t_{op.out} = (red_{op.out}{mean}).to({_TL[prog.values[op.out].dtype]})")
             rows_env[op.out] = f"t_{op.out}"
-        rctx = TileContext(prog, roles, w, rows_env, hbm)
+        rctx = tile_ctx(rows_env)
         rctx.emit([
             op for op in ops if isinstance(op, Map) and op.out not in rows_env
             and roles.n not in prog.values[op.out].axes and after[op.out] <= lv + 1
         ])
-    for v in row_sinks:
-        TileContext(prog, roles, w, rows_env, hbm).store(v)
+    with w.block("if reduce_rank == 0:") if cluster > 1 and row_sinks else contextlib.nullcontext():
+        for v in row_sinks:
+            tile_ctx(rows_env).store(v)
     tile_ops = _map_closure(ops, sinks + [c], set(rows_env)) if reduces else ops
     with w.block(f"for s in tl.static_range({slices}):"):
         w(f"acc = tlx.local_load(tlx.local_slice({acc_view}, [0, s * {sw}], [{bm}, {sw}]))")
         if acc is not None:
             acc[0].release(w, acc[1])
         w(f"cols = {col0} + s * {sw} + tl.arange(0, {sw})")
-        ctx = TileContext(prog, roles, w, {c: "acc", **rows_env}, hbm)
+        ctx = tile_ctx({c: "acc", **rows_env})
         if prefetch is not None:
             eb = prefetch.wait(w, f"{seq} * {slices} + s")
             for buf in prefetch.buffers:
@@ -522,6 +552,29 @@ def _sliced_epilogue(task: Task, prog: Program, roles: AxisRoles, c: str, stored
     return ctx
 
 
+def _region_reduces(prog: Program, c: str) -> list[Reduce]:
+    return [op for op in region(prog, c, True) if isinstance(op, Reduce)]
+
+
+def _exchange_partials(w: Writer, parts: list[str], slots: list[int], num_slots: int, cluster: int, bm: int) -> None:
+    """All-to-all of per-row fp32 partials ([BM, 1] each) across the reduction cluster; see ``_sliced_epilogue``.
+    ``red_buf[(bank * num_slots + slot) * cluster + rank]`` holds rank's partial of one reduction."""
+    w("xb = xc % 2")
+    w(f"tlx.barrier_expect_bytes(red_bars[xb], {len(parts) * (cluster - 1) * bm * 4})")
+    dst = [f"red_buf[(xb * {num_slots} + {j}) * {cluster} + reduce_rank]" for j in slots]
+    for d, p in zip(dst, parts):
+        w(f"tlx.local_store({d}, {p})")
+    with w.block(f"for i in tl.static_range({cluster}):"):
+        with w.block("if i != reduce_rank:"):
+            for d, p in zip(dst, parts):
+                w(f"tlx.async_remote_shmem_store({d}, {p}, i, red_bars[xb])")
+    w("tlx.barrier_wait(red_bars[xb], (xc // 2) & 1)")
+    w("xc += 1")
+    for j, p in zip(slots, parts):
+        base = f"(xb * {num_slots} + {j}) * {cluster}"
+        w(f"{p} = " + " + ".join(f"tlx.local_load(red_buf[{base} + {i}])" for i in range(cluster)))
+
+
 def _partial_epilogue(w: Writer, prog: Program, r: AxisRoles, tmem: Channel, slot: str, cfg: GemmConfig, sw: int,
                       partial: Partial) -> TileContext:
     """Split-K: the tile's fp32 partial accumulator goes to ``part_ptr[split]`` ([splits, m, n]), slice by slice."""
@@ -536,11 +589,17 @@ def _partial_epilogue(w: Writer, prog: Program, r: AxisRoles, tmem: Channel, slo
 
 def _check_row_epilogue(prog: Program, r: AxisRoles, cfg: GemmConfig) -> None:
     if not cfg.row_epilogue:
+        if cfg.reduce_ctas != 1:
+            raise NotImplementedError("a reduction cluster serves a row epilogue only")
         return
-    if cfg.block_n != prog.axes[r.n] or r.batch:
-        raise NotImplementedError(f"a row epilogue needs one n tile covering n={prog.axes[r.n]}, not {cfg.block_n}")
+    if cfg.block_n * cfg.reduce_ctas != prog.axes[r.n] or r.batch:
+        raise NotImplementedError(f"a row epilogue needs its n tiles ({cfg.reduce_ctas} x {cfg.block_n}) to cover "
+                                  f"n={prog.axes[r.n]}")
     if cfg.num_ctas != 1:
         raise NotImplementedError("a row epilogue stores row vectors through pointers, which pair tiles cannot")
+    if cfg.reduce_ctas > 1 and (cfg.mainloop != "tlx_ops_collab" or cfg.reduce_ctas > MAX_REDUCE_CTAS):
+        raise NotImplementedError(f"a reduction cluster needs tlx.ops' collaborative roles and at most "
+                                  f"{MAX_REDUCE_CTAS} CTAs")
 
 
 def single_gemm(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], name: str) -> Launch:
@@ -554,6 +613,8 @@ def single_gemm(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], 
     r = axis_roles(prog, c)
     if r.batch:
         raise NotImplementedError("batched contractions land in M2")
+    if c.scales:
+        raise NotImplementedError("MXFP8 runs on tlx.ops' per-tile roles (mainloop tlx_ops_collab) only")
     block = {r.m: cfg.block_m, r.n: cfg.block_n, r.k: cfg.block_k}
     _check_divisible(prog, r, block, {})
     _check_row_epilogue(prog, r, cfg)
@@ -647,6 +708,75 @@ def _split_k_partial(prog: Program, c: Contract, cfg: GemmConfig, name: str) -> 
     return Partial(c.out, f"{name}_partials", cfg.split_k, (prog.axes[r.m], prog.axes[r.n]))
 
 
+# TMEM the compiler allocates for a scaled MMA's A and B scales (one 32-column granule each).
+SCALE_TMEM_COLUMNS = 64
+# Portable Blackwell cluster size.
+MAX_REDUCE_CTAS = 8
+
+
+def _check_scaled(c: Contract, cfg: GemmConfig, n: int, k: int) -> None:
+    """What tlx.ops' MXFP8 roles (``mm_mxfp/sm100.py``) accept; each rejection names the missing capability.
+    M may be ragged: TMA zero-fills the rows past M and clips their stores, and the blocked scales of a ragged
+    operand are padded to whole 128-row atoms."""
+    if c.scale_format != MX_E4M3_E8M0_32_BLOCKED:
+        raise NotImplementedError(f"scaled contraction format {c.scale_format!r}: tlx.ops' roles take "
+                                  f"{MX_E4M3_E8M0_32_BLOCKED!r} only")
+    if cfg.mainloop != "tlx_ops_collab":
+        raise NotImplementedError("MXFP8 runs on tlx.ops' per-tile roles (mainloop tlx_ops_collab) only")
+    if cfg.block_m != 128:
+        raise NotImplementedError("the scaled MMA issues 128-row tiles: BLOCK_M must be 128")
+    if cfg.block_n % 128 or cfg.block_n // cfg.num_ctas > 256:
+        raise NotImplementedError("scaled tiles cover whole 128-row scale atoms of B and at most 256 B rows per CTA")
+    if cfg.block_k % 128 or k % cfg.block_k:
+        raise NotImplementedError("BLOCK_K must cover whole 128-value scale atoms and divide k")
+    if n % cfg.block_n:
+        raise NotImplementedError("MXFP8: n must be a multiple of BLOCK_N (ragged n is not supported)")
+    if cfg.acc_buffers * cfg.block_n + SCALE_TMEM_COLUMNS > BLACKWELL_LIMITS.tmem_columns:
+        raise NotImplementedError(f"the scaled MMA stages its scales in {SCALE_TMEM_COLUMNS} TMEM columns beside "
+                                  f"{cfg.acc_buffers} x {cfg.block_n} accumulator columns")
+
+
+def _scaled_roles(mma: Writer, load: Writer, tmem: Channel, stages: int, tmem_depth: int, nc: int, splits: int) -> None:
+    """tlx.ops' MXFP8 per-tile producer and MMA roles under the static persistent loop.
+
+    The producer fills one ring slot per k step with A, B and both scale tiles on one transaction-counted
+    barrier (``smem_full``); the MMA role releases it through the last MMA's barrier. Unlike the BF16 role, the
+    MXFP8 MMA role leaves the accumulator protocol to its caller: wait for the TMEM slot, issue, commit."""
+    pair = nc == 2
+    grid_info = ("_, num_pid_m, _, num_pid_in_group, num_mn_tiles, num_tiles, k_tiles = "
+                 f"_compute_grid_info(M, N, K, BM, BN, BK, GROUP_M, {splits}, {nc}, CAST_TO_INT32=True)")
+    k_range = f"ks, ke = _compute_k_tile_range(tile, num_mn_tiles, k_tiles, {splits})"
+    w = mma
+    w(grid_info)
+    w("tmem_cnt = 0")
+    w("smem_cnt = 0")
+    w("tile = tl.program_id(0)")
+    with w.block("while tile < num_tiles:"):
+        w(k_range)
+        with w.block("if cluster_cta_rank == 0:") if pair else contextlib.nullcontext():
+            w(f"cur, wph = _get_bufidx_phase(tmem_cnt, {tmem_depth})")
+            tmem.acquire_at(w, "cur", "wph")
+            w(f"smem_cnt = _mx_process_tile_mma_inner(ks, ke, {stages}, smem_cnt, cur, buffers_A, buffers_B, "
+              f"scales_A, scales_B, tmem_buffers, smem_full, smem_empty, smem_full, {nc}, cluster_cta_rank, True, "
+              f"COLLAB_2CTA={pair})")
+            tmem.commit(w, "cur", two_ctas=pair)
+        if pair:
+            with w.block("else:"):
+                w("smem_cnt += ke - ks")
+        w("tmem_cnt += 1")
+        w("tile += NUM_SMS")
+    w = load
+    w(grid_info)
+    w("smem_cnt = 0")
+    w("tile = tl.program_id(0)")
+    with w.block("while tile < num_tiles:"):
+        w(k_range)
+        w("smem_cnt = _mx_process_tile_producer_inner(tile, num_pid_in_group, num_pid_m, num_mn_tiles, GROUP_M, BM, "
+          f"BN, BK, ks, ke, {stages}, a_desc, a_scale_desc, b_desc, b_scale_desc, buffers_A, buffers_B, scales_A, "
+          f"scales_B, smem_full, smem_empty, smem_cnt, {splits}, {nc}, cluster_cta_rank, COLLAB_2CTA={pair})")
+        w("tile += NUM_SMS")
+
+
 def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: list[str], name: str) -> Launch:
     """One contraction whose mainloop is tlx.ops' static producer and MMA roles, called verbatim.
 
@@ -663,7 +793,10 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
         # The cta_group::2 M=64 accumulator layout cannot be read in column slices.
         raise NotImplementedError("64-row pair MMA needs an unsliced epilogue")
     m, n, k = (prog.axes[a] for a in (r.m, r.n, r.k))
-    if m % cfg.block_m or n % cfg.block_n or k % cfg.block_k or cfg.block_n % (8 * nc):
+    scaled = c.scales is not None
+    if scaled:
+        _check_scaled(c, cfg, n, k)
+    elif m % cfg.block_m or n % cfg.block_n or k % cfg.block_k or cfg.block_n % (8 * nc):
         raise NotImplementedError("remainder tiles are not supported yet")
     _check_row_epilogue(prog, r, cfg)
     a_layout = prog.input_layouts.get(c.lhs, prog.values[c.lhs].axes)
@@ -671,13 +804,22 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     if set(a_layout) != {r.m, r.k} or set(b_layout) != {r.k, r.n}:
         raise NotImplementedError("operands must be rank-2 [m, k] / [k, n] in some order")
     a_row, b_row = a_layout == (r.m, r.k), b_layout == (r.k, r.n)
+    if scaled and (not a_row or b_row):
+        raise NotImplementedError("MXFP8 operands are K-major: A laid out [m, k], B laid out [n, k]")
     dt = _DT[prog.values[c.lhs].dtype]
     s, tb = cfg.stages, cfg.acc_buffers
     buf_a = Buffer("buffers_A", (cfg.block_m, cfg.block_k) if a_row else (cfg.block_k, cfg.block_m), dt, Space.SMEM, s)
     bn_cta = cfg.block_n // nc
     buf_b = Buffer("buffers_B", (cfg.block_k, bn_cta) if b_row else (bn_cta, cfg.block_k), dt, Space.SMEM, s)
     acc = Buffer("tmem_buffers", (cfg.block_m, cfg.block_n), "fp32", Space.TMEM, tb)
-    ring = Channel("A_smem", (buf_a, buf_b), "load", "mma")
+    if scaled:
+        # One 512-byte atom per 128 rows and 128 k values; B's scales are the pair's whole logical tile.
+        rk = cfg.block_k // 128
+        scale_bufs = (Buffer("scales_A", (1, cfg.block_m // 128, rk, 2, 256), "u8", Space.SMEM,
+                             s), Buffer("scales_B", (1, cfg.block_n // 128, rk, 2, 256), "u8", Space.SMEM, s))
+        ring = Channel("smem", (buf_a, buf_b) + scale_bufs, "load", "mma")
+    else:
+        ring = Channel("A_smem", (buf_a, buf_b), "load", "mma")
     collab = cfg.mainloop == "tlx_ops_collab"
     splits = cfg.split_k
     if splits > 1 and (not collab or nc != 1 or cfg.row_epilogue or (k // cfg.block_k) % splits):
@@ -686,7 +828,10 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     tmem = Channel("tmem", (acc, ), "mma", "epilogue", empty_arrivals=cfg.epi_slices * (nc if collab else 1),
                    release_to_leader=collab and nc == 2)
     setup = Writer()
-    if collab:
+    if scaled:
+        if nc == 2:
+            setup("tlx.fence_mbarrier_init_cluster()")
+    elif collab:
         # A and B land on one transaction-counted barrier; cta_group::2 TMA routes completion to the leader.
         setup("B_smem_full = A_smem_full")
     else:
@@ -699,13 +844,20 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     else:
         prologue("cluster_cta_rank = 0")
         prologue("pred_cta0 = False")
+    rc = cfg.reduce_ctas
+    if rc > 1:
+        # The compiler publishes cluster-scope barrier initialization before any peer's remote store.
+        setup("red_bars = tlx.alloc_barriers(num_barriers=2, arrive_count=1, scope=\"cluster\")")
+        prologue("reduce_rank = tlx.cluster_cta_rank()")
     common = ("M=M, N=N, K=K, BLOCK_SIZE_M=BM, BLOCK_SIZE_N=BN, BLOCK_SIZE_K=BK, GROUP_SIZE_M=GROUP_M, SPLIT_K=1, "
               f"NUM_CTAS={nc}, NUM_SMS=NUM_SMS, NUM_SMEM_BUFFERS={s}, NUM_MMA_GROUPS=1")
     bars = "A_smem_full_bars=A_smem_full, B_smem_full_bars=B_smem_full, A_smem_empty_bars=A_smem_empty"
     majors = f"A_ROW_MAJOR={a_row}, B_ROW_MAJOR={b_row}"
     mma = Task("mma", 1, 24)
     load = Task("load", 1, 24)
-    if collab:
+    if scaled:
+        _scaled_roles(mma.body, load.body, tmem, s, tb, nc, splits)
+    elif collab:
         # tlx.ops' per-tile roles under our static persistent loop (the CLC kernel's protocol).
         grid_info = ("_, num_pid_m, _, num_pid_in_group, num_mn_tiles, num_tiles, k_tiles = "
                      f"_compute_grid_info(M, N, K, BM, BN, BK, GROUP_M, {splits}, {nc}, CAST_TO_INT32=True)")
@@ -763,12 +915,14 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     descs: dict[str, tuple[str, list[int]]] = {}
     prefetch, load_epi = _prefetch_role(prog, c, r, cfg, sw, tile_loop, tile_map, tile_end, smem, descs)
     # One tile per CTA: the A ring is dead once the epilogue runs, so its storage stages the output.
-    pid_m_padded = -(-m // cfg.block_m // nc) * nc
+    pid_m_padded = -(-(-(-m // cfg.block_m)) // nc) * nc if scaled else -(-m // cfg.block_m // nc) * nc
     single_wave = pid_m_padded * (n // cfg.block_n) <= num_sms()
 
     epi = Task("epilogue", 4, default=True)
     hbm: set[str] = set()
     w = epi.body
+    if rc > 1:
+        w("xc = 0")
     for line in tile_loop[:-1]:
         w(line)
     with w.block(tile_loop[-1]):
@@ -782,12 +936,13 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
             ctx = _sliced_epilogue(epi, prog, r, c.out, stored, hbm, f"tmem_buffers[{slot}]", "row0", "col0",
                                    cfg.block_m, sw, cfg.epi_slices, "it", smem, descs, prefetch, (tmem, slot),
                                    stage_alias=alias, desc_store=cfg.epilogue_store == "desc",
-                                   full_row=cfg.row_epilogue)
+                                   full_row=cfg.row_epilogue, cluster=rc, row_mask=scaled
+                                   and pid_m_padded * cfg.block_m != m)
         for line in tile_end:
             w(line)
     w("tlx.async_descriptor_store_wait(0)")
-    num_pid_m = -(-m // cfg.block_m // nc) * nc
-    if ctx.row_pointer_io and num_pid_m * cfg.block_m != m:
+    num_pid_m = pid_m_padded
+    if ctx.row_pointer_io and ctx.row_mask is None and num_pid_m * cfg.block_m != m:
         raise NotImplementedError("padded pair tiles need TMA for every row-indexed epilogue access")
     if nc == 2 and any(v in stored and f"{v}_desc" not in descs
                        for v in region_sinks(prog, c.out, region(prog, c.out, cfg.row_epilogue, splits > 1))):
@@ -797,18 +952,37 @@ def single_gemm_tlx_ops(prog: Program, c: Contract, cfg: GemmConfig, stored: lis
     group_m = max(nc, min(cfg.group_m or 8, num_pid_m) // nc * nc)
     num_tiles = num_pid_m * (n // cfg.block_n) * splits
     grid = min(num_sms(), -(-num_tiles // nc) * nc)
+    stride = num_sms()
+    if rc > 1:
+        # N-inner tile order and a cluster-multiple stride keep CTA rank == n tile on every iteration.
+        group_m, stride = 1, num_sms() // rc * rc
+        grid = min(stride, num_tiles)
+        smem.append(Buffer("red_buf", (cfg.block_m, 1), "fp32", Space.SMEM, 2 * rc * len(_region_reduces(prog, c.out))))
     launch = _finish(
         prog, name, [], hbm, [v for v in stored if f"{v}_desc" not in descs],
-        region(prog, c.out, cfg.row_epilogue, splits > 1), [buf_a, buf_b, acc] + smem, channels, tasks, prologue, {
-            "BM": cfg.block_m, "BN": cfg.block_n, "BK": cfg.block_k, "GROUP_M": group_m, "NUM_SMS": num_sms(),
-            "K_TILES": k // cfg.block_k, "NUM_TILES": num_tiles, "NUM_CTAS": nc
+        region(prog, c.out, cfg.row_epilogue, splits > 1), [buf_a, buf_b, *ring.buffers[2:], acc] + smem, channels,
+        tasks, prologue, {
+            "BM": cfg.block_m, "BN": cfg.block_n, "BK": cfg.block_k, "GROUP_M": group_m, "NUM_SMS": stride, "K_TILES":
+            k // cfg.block_k, "NUM_TILES": num_tiles, "NUM_CTAS": nc
         }, (grid, ))
     launch.kernel.barrier_setup = setup
-    launch.kernel.extra_barriers = 0 if collab else s * (1 + (nc == 2))
-    launch.kernel.num_ctas = nc
+    launch.kernel.extra_barriers = (0 if collab else s * (1 + (nc == 2))) + (2 if rc > 1 else 0)
+    launch.kernel.num_ctas = nc * rc
+    launch.kernel.num_warps = cfg.epi_warps
     a_block = [cfg.block_m, cfg.block_k] if a_row else [cfg.block_k, cfg.block_m]
     b_block = [cfg.block_k, bn_cta] if b_row else [bn_cta, cfg.block_k]
-    for d, spec in {"a_desc": (c.lhs, a_block), "b_desc": (c.rhs, b_block), **descs}.items():
+    operands = {"a_desc": (c.lhs, a_block), "b_desc": (c.rhs, b_block)}
+    if scaled:
+        sa, sb = c.scales
+        rk, atoms_k = cfg.block_k // 128, k // 128
+        operands = {
+            "a_desc": (c.lhs, a_block), "a_scale_desc": (sa, [1, cfg.block_m // 128, rk, 2, 256]), "b_desc":
+            (c.rhs, b_block), "b_scale_desc": (sb, [1, cfg.block_n // 128, rk, 2, 256])
+        }
+        for d, (v, rows) in (("a_scale_desc", (sa, m)), ("b_scale_desc", (sb, n))):
+            launch.desc_views[d] = f"{v}.view(torch.uint8).reshape(1, {-(-rows // 128)}, {atoms_k}, 2, 256)"
+        launch.operand_bytes = 1
+    for d, spec in {**operands, **descs}.items():
         launch.kernel.params.insert(len(launch.descriptors), d)
         launch.args.insert(len(launch.descriptors), d)
         launch.descriptors[d] = spec
@@ -1726,6 +1900,9 @@ def lower(prog: Program, strategy: Strategy, limits: DeviceLimits = BLACKWELL_LI
         if c.out in done:
             continue
         nxt = next((d for d in contracts if (c.out, d.out) in streamed), None)
+        if nxt is not None and (c.scales or nxt.scales):
+            raise NotImplementedError("scaled contractions run as standalone GEMMs; STREAM and SLAB take 16-bit "
+                                      "operands only")
         group = [c] + ([nxt] if nxt is not None else [])
         if only is not None and not {g.out for g in group} & only:
             continue

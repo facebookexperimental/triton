@@ -564,7 +564,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
           llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(type.getRank())));
       access.vector = std::max(128u / type.getElementTypeBitWidth(), 1u);
       access.asyncStages = 0;
-      LoadOp load = getNpotDotOperandLoad(operand);
+      Value src = operand;
+      auto trans = operand.getDefiningOp<TransOp>();
+      if (trans)
+        src = trans.getSrc();
+      auto load = src.getDefiningOp<LoadOp>();
       if (!load)
         continue;
       if (auto forOp = load->getParentOfType<scf::ForOp>()) {
@@ -578,12 +582,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       if (!axisInfo)
         axisInfo.emplace(mod);
       const AxisInfo &info = *axisInfo->getAxisInfo(load.getPtr());
-      // The order of the tile it loads, through a tt.trans.
       SmallVector<unsigned> order =
           getOrderFromContiguity(info.getContiguity());
-      access.order = llvm::map_to_vector(order, [&](unsigned dim) {
-        return getNpotDotOperandDim(operand, dim);
-      });
+      access.order = order;
+      if (trans) {
+        auto perm = trans.getOrder();
+        for (unsigned &dim : access.order)
+          dim = llvm::find(perm, dim) - perm.begin();
+      }
       access.vector =
           getAxisInfoVector(info, load.getPtr().getType(),
                             cast<RankedTensorType>(load.getType()).getShape(),

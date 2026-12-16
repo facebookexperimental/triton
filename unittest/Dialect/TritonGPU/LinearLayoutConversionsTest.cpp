@@ -3762,7 +3762,7 @@ TEST_F(LinearLayoutConversionsTest, TensorMemory_two_ctas_one_column) {
   EXPECT_EQ(toLinearLayout({128, 1}, enc), expected);
 
   auto oneColumnEnc = TensorMemoryEncodingAttr::get(
-      &ctx, 64, 1, 1, cga,
+      &ctx, 64, 2, 1, cga,
       /*twoCTAs=*/true, TensorMemoryCTAMode::DEFAULT);
   EXPECT_EQ(toLinearLayout({128, 1}, oneColumnEnc),
             expected.resizeInDim(S("col"), 1));
