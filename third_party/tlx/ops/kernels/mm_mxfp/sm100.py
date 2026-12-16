@@ -1506,14 +1506,18 @@ def _scale_5d(scale, rows, K, sf_layout):
     must be ``uint8`` as well.
     """
     k_chunks = K // (4 * VEC_SIZE)
+    atoms = triton.cdiv(rows, 128)
     scale = scale.view(torch.uint8)
     if sf_layout == "natural":
+        if rows % 128:
+            # A ragged operand's last atom is padded; its rows past ``rows`` scale zero-filled data.
+            scale = torch.nn.functional.pad(scale, (0, 0, 0, atoms * 128 - rows), value=127)
         # row = row_group * 32 + row_lane; within a 512-byte atom,
         # dest = row_lane * 16 + row_group * 4 + col.
-        scale = scale.view(rows // 128, 4, 32, k_chunks, 4).permute(0, 3, 2, 1, 4).contiguous()
+        scale = scale.view(atoms, 4, 32, k_chunks, 4).permute(0, 3, 2, 1, 4).contiguous()
     elif sf_layout != "cublas_blocked":
         raise ValueError(f"unsupported sf_layout {sf_layout!r}; expected 'natural' or 'cublas_blocked'")
-    return scale.reshape(1, rows // 128, k_chunks, 2, 256)
+    return scale.reshape(1, atoms, k_chunks, 2, 256)
 
 
 def _autotuned(configs, prune=None):

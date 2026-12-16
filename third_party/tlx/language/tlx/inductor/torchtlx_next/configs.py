@@ -68,6 +68,9 @@ class TilingPolicy:
     # Row kernels: chunk widths and rows per program of the chunked placement.
     row_chunk_widths: tuple[int, ...]
     row_block_m: tuple[int, ...]
+    # Block-scaled (MXFP8) GEMMs: BLOCK_M is the scaled MMA's 128; n and k cover whole 128-row scale atoms.
+    scaled_block_n: tuple[int, ...] = (128, 256)
+    scaled_block_k: tuple[int, ...] = (128, 256)
 
     def __post_init__(self) -> None:
         _positive(self, *(f.name for f in dataclasses.fields(self)))
@@ -84,6 +87,8 @@ class DecompositionPolicy:
     h_splits: tuple[int, ...]
     # Complete full-row reductions in a GEMM epilogue where one tile covers the row.
     row_epilogue: bool
+    # ... or where the row's n tiles span a cluster of up to this many CTAs (DSMEM exchange; 1: off).
+    row_cluster_max_ctas: int = 1
 
     def __post_init__(self) -> None:
         _positive(self, "split_k_max_items_per_sm", "h_splits")
@@ -172,6 +177,8 @@ class SchedulingPolicy:
     # Realizations a row unit may take: "generated" (TorchTLX Next's row kernels) and/or "inductor". The first
     # is the default of every row unit the search does not tune; only the listed ones are ever used.
     row_realizations: tuple[str, ...]
+    # Epilogue warps of block-scaled (MXFP8) GEMMs, whose epilogues are often the bound of memory-bound shapes.
+    scaled_epilogue_warps: tuple[int, ...] = (4, 8)
 
     def __post_init__(self) -> None:
         _positive(self, "group_m", "row_warps_resident", "row_warps_chunked")
@@ -198,9 +205,13 @@ class SearchPolicy:
     # Benchmark repetition (ms per measurement) and rounds of the PDL comparison.
     bench_rep_ms: int
     pdl_rounds: int
+    # After the sweeps, measure up to this many neighbors per unit (options one config axis away from the pick,
+    # stages aside), moving to any that is faster; the estimate does not rank these axes. 0: off.
+    refine_per_unit: int = 0
 
     def __post_init__(self) -> None:
-        _positive(self, *(f.name for f in dataclasses.fields(self)))
+        _positive(self, *(f.name for f in dataclasses.fields(self) if f.name != "refine_per_unit"))
+        _require(self.refine_per_unit >= 0, f"SearchPolicy.refine_per_unit must be >= 0, got {self.refine_per_unit}")
 
 
 @dataclasses.dataclass(frozen=True)

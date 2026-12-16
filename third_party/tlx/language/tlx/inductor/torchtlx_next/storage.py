@@ -8,8 +8,10 @@ import math
 
 from ...hw.resources import MBARRIER_BYTES, DeviceLimits
 
-_ELEM_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4}
-_TL_DTYPE = {"bf16": "tl.bfloat16", "fp16": "tl.float16", "fp32": "tl.float32"}
+_ELEM_BYTES = {"bf16": 2, "fp16": 2, "fp32": 4, "fp8e4nv": 1, "u8": 1}
+_TL_DTYPE = {
+    "bf16": "tl.bfloat16", "fp16": "tl.float16", "fp32": "tl.float32", "fp8e4nv": "tl.float8e4nv", "u8": "tl.uint8"
+}
 
 
 class Space(enum.Enum):
