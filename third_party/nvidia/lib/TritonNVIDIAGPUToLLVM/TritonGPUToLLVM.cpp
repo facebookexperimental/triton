@@ -543,11 +543,6 @@ static LogicalResult validateWarpPredicates(ModuleOp mod) {
   return failure(result.wasInterrupted());
 }
 
-static bool isMemDescView(Operation *op) {
-  return isPure(op) && op->getNumOperands() > 0 && op->getNumResults() == 1 &&
-         isa<triton::gpu::MemDescType>(op->getResult(0).getType());
-}
-
 // PTX requires mbarrier.inval before a barrier's shared memory is used for
 // another purpose (PTX ISA, "mbarrier.inval"). A kernel does not reuse its
 // shared memory after returning, so invalidating right before the return is
@@ -573,7 +568,7 @@ static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
       Operation *prev = op->getPrevNode();
       if (isa<ttng::InvalBarrierOp>(op)) {
         op->erase();
-      } else if (!isMemDescView(op) &&
+      } else if (!(isPure(op) && op->getNumRegions() == 0) &&
                  !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
         break;
       }
