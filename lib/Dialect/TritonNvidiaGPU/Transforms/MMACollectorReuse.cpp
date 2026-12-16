@@ -44,9 +44,11 @@ bool isEligible(TCGen5MMAOp op) {
   if (!tmemEnc)
     return false;
   // The A and B collectors need the full 128-row (per CTA) datapath. An M=64
-  // MMA uses half of it, and consecutive MMAs can write accumulators at TMEM
-  // lane alignment 0 or 16 (two M=64 accumulators share columns at lanes 0 and
-  // 16). A collector filled for one alignment is wrong for the other.
+  // MMA uses half of it, at TMEM lane alignment 0 or 16 (PTX ISA, tcgen05 "Data
+  // Path Layout Organization", Layout F), and consecutive MMAs can write
+  // accumulators at different alignments (two M=64 accumulators share columns
+  // at lanes 0 and 16). A collector filled for one alignment is wrong for the
+  // other.
   if (tmemEnc.getBlockM() != 128)
     return false;
   SmallVector<int64_t> dPerCTA = ttg::getShapePerCTA(dTy);
