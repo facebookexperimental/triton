@@ -11,7 +11,8 @@ static constexpr AutoWSLoopAttrInfo kAutoWSLoopAttrs[] = {
     {kWarpSpecializeAttrName, AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.multi_cta", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"llvm.loop_annotation", AutoWSLoopAttrPropagation::NotForwarded},
-    {"tt.data_partition_factor", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
+    {kDataPartitionFactorAttrName,
+     AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.list_schedule_pick", AutoWSLoopAttrPropagation::NotForwarded},
     {"tt.mem_plan_pick", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.merge_epilogue", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
@@ -24,6 +25,10 @@ static constexpr AutoWSLoopAttrInfo kAutoWSLoopAttrs[] = {
     {"tt.smem_alloc_algo", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.smem_budget", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
     {"tt.smem_circular_reuse", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
+    {"tt.lhs_buffer_depth", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
+    {"tt.rhs_buffer_depth", AutoWSLoopAttrPropagation::ForwardToInnerLoop},
+    {"tt.smem_operand_ring_first",
+     AutoWSLoopAttrPropagation::ForwardToInnerLoop},
 };
 
 ArrayRef<AutoWSLoopAttrInfo> getAutoWSLoopAttrs() { return kAutoWSLoopAttrs; }
