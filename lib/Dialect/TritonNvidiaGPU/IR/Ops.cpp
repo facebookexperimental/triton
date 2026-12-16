@@ -507,7 +507,6 @@ LogicalResult TwoCTAPeerGatherOp::verify() {
   return success();
 }
 
-
 static LogicalResult verifyClusterIsMultiCTA(Operation *op) {
   int numCTAs = triton::gpu::lookupNumCTAs(op);
   if (numCTAs <= 1)
