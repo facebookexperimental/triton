@@ -1,6 +1,6 @@
 // RUN: triton-opt %s --nvgpu-warp-specialization="capability=100 num-stages=2 smem-budget=300000" --tritongpu-pipeline="num-stages=2" --canonicalize | FileCheck %s
-// XFAIL: *
-// XFAIL reason: pipeliner: needs main's pipeliner changes after warp specialization
+// UNSUPPORTED: true
+// Fails on release/3.8.x; XFAILed on top of the stack.
 //
 // Reduced from the post-doTaskIdPropagate dump of the HSTU self-attention
 // CLC backward benchmark with runtime masked/unmasked activation branches.

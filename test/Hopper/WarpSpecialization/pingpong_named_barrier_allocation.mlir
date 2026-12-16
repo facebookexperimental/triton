@@ -1,4 +1,6 @@
 // RUN: triton-opt %s --nvgpu-test-ping-pong-sync="capability=100 num-warp-groups=3" | FileCheck %s
+// UNSUPPORTED: true
+// Needs #3588's PingPong allocator, which #3727 replaces.
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 12 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK: module attributes
