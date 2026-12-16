@@ -239,6 +239,10 @@ def test_correctness_selection_skips_when_nothing_references(tmp_path):
     assert correctness_selection(tmp_path, m, set()) == ("skip", "")
 
 
+def test_correctness_selection_skips_when_file_is_absent(tmp_path):
+    assert correctness_selection(tmp_path, matchers(all_tutorials=True), {CORRECTNESS_REL}) == ("skip", "")
+
+
 def test_correctness_selection_runs_all_when_file_changed_or_unparseable(tmp_path):
     _write_correctness(tmp_path)
     m = matchers(prefixes={FA_MOD})

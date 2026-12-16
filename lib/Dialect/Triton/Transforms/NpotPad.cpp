@@ -42,7 +42,8 @@ static unsigned tileRank(gpu::MemDescType type) {
 }
 
 // The tile dims of a memdesc shape: the suffix past the leading
-// buffer-count dims (shape rank past the tile rank).
+// buffer-count dims. A rank-equal memdesc has none, so a leading
+// stage count there is a tile extent (MemDescType::verify's rule).
 static ArrayRef<int64_t> tileDims(gpu::MemDescType type,
                                   ArrayRef<int64_t> shape) {
   if (auto enc = dyn_cast<gpu::LayoutEncodingTrait>(type.getEncoding());
@@ -53,12 +54,9 @@ static ArrayRef<int64_t> tileDims(gpu::MemDescType type,
                                                       : 0);
 }
 
-// Whether `tile` is exact in `encoding`: rank-2 tiles take the
-// encoding's dense rule, the rest (the rank-1 stage buffers) are
-// exact iff their allocation is the tile's pow2 cover. A padded
-// encoding is never exact here: allocation pads it, while
-// toLinearLayout reads only its dense component (the split of
-// that admission is T302004434).
+// Rank-1 buffers are exact when the cover's leading offsets hold them or
+// they are allocated at the cover. Padded tiles never are: allocation pads
+// them, while toLinearLayout reads only the dense component.
 static bool tileIsExact(Attribute encoding, ArrayRef<int64_t> tile,
                         ArrayRef<int64_t> allocShape) {
   if (isa<gpu::PaddedSharedEncodingAttr>(encoding))
@@ -83,6 +81,17 @@ RankedTensorType padded(RankedTensorType type) {
   return type.clone(llvm::map_to_vector(type.getShape(), [](int64_t d) {
     return static_cast<int64_t>(llvm::PowerOf2Ceil(d));
   }));
+}
+
+// Pads each extent to its pow2 cover, except a leading buffer-count
+// dim, which is a count, not an extent.
+SmallVector<int64_t> paddedMemDescShape(ArrayRef<int64_t> shape,
+                                        gpu::MemDescType type) {
+  size_t skip = shape.size() - tileDims(type, shape).size();
+  SmallVector<int64_t> out;
+  for (auto [i, d] : llvm::enumerate(shape))
+    out.push_back(i < skip ? d : static_cast<int64_t>(llvm::PowerOf2Ceil(d)));
+  return out;
 }
 
 // Split src and dst into groups of dims with equal element counts. Only a
@@ -163,22 +172,55 @@ bool isIdempotent(Region &combine) {
   return true;
 }
 
+// Whether a memdesc's tile dims are NPOT, judged on the
+// allocation it names with buffer dims skipped, so a stage
+// count alone never makes a memdesc an NPOT member.
+static bool allocTileIsNpot(gpu::MemDescType mem) {
+  return isNpot(tileDims(mem, mem.getAllocShape()));
+}
+
+// Whether a type joins a padded component: it touches NPOT, or
+// it is a memdesc whose tile dims are NPOT (retype's rule).
+static bool joinsPadded(Type type) {
+  if (touchesNpot(type))
+    return true;
+  auto mem = dyn_cast<gpu::MemDescType>(type);
+  return mem && allocTileIsNpot(mem);
+}
+
+static bool joinsPadded(Value v) { return joinsPadded(v.getType()); }
+
 SmallVector<Value> npotValues(Operation *op) {
   SmallVector<Value> values(op->getOperands());
   llvm::append_range(values, op->getResults());
   for (Region &region : op->getRegions())
     for (Block &block : region)
       llvm::append_range(values, block.getArguments());
-  llvm::erase_if(values, [](Value v) { return !touchesNpot(v.getType()); });
+  llvm::erase_if(values, [](Value v) { return !joinsPadded(v); });
   return values;
 }
 
+// Whether a function's signature joins a padded component, by
+// the same rule the retype uses (a memdesc by its alloc tile).
+static bool signatureJoinsPadded(Operation *op) {
+  auto func = dyn_cast<FunctionOpInterface>(op);
+  if (!func)
+    return false;
+  return llvm::any_of(func.getArgumentTypes(),
+                      [](Type type) { return joinsPadded(type); }) ||
+         llvm::any_of(func.getResultTypes(),
+                      [](Type type) { return joinsPadded(type); });
+}
+
 // Padding needs a mask to keep a pad lane's side effect from landing. An atomic
-// without a predicate can't be masked, nor can a TMA store's box, so selection
-// keeps its connected component exact where it can.
+// without a predicate can't be masked, nor can a TMA op's box or a function
+// signature, so selection keeps its component exact where it can.
 static bool hasPaddedLowering(Operation *op) {
+  if (signatureJoinsPadded(op))
+    return false;
   return !(isa<AtomicOpInterface>(op) && !isa<PredicatedOpInterface>(op)) &&
-         !isa<DescriptorStoreLikeOpInterface>(op);
+         !isa<DescriptorStoreLikeOpInterface>(op) &&
+         !isa<nvidia_gpu::TMAOpInterface>(op);
 }
 
 // An exact shared shape is legal iff the encoding's own
@@ -238,6 +280,28 @@ static bool isLegalMemdescView(gpu::MemDescType type) {
   return tileIsExact(type.getEncoding(), alloc, type.getAllocShape());
 }
 
+// A padded writer covers each tile dim's pow2 cover. Where a dim
+// grows, the view must span its allocation there, so the growth lands
+// in the allocation's own pad and never in a neighbouring view.
+static bool paddedExtentStaysWithinView(Value dstVal) {
+  auto dst = cast<gpu::MemDescType>(dstVal.getType());
+  auto tile = tileDims(dst, dst.getShape());
+  auto alloc = tileDims(dst, dst.getAllocShape()).take_back(tile.size());
+  return llvm::all_of(llvm::zip_equal(tile, alloc), [](auto dims) {
+    auto [extent, allocExtent] = dims;
+    return llvm::isPowerOf2_64(extent) || extent == allocExtent;
+  });
+}
+
+// memdesc_index takes only whole buffers of an allocation (its
+// multibuffer-prefix rule), so its source must still span the
+// allocation in every tile dim once both are padded.
+static bool padsToWholeBuffers(gpu::MemDescType src) {
+  SmallVector<int64_t> shape = paddedMemDescShape(src.getShape(), src);
+  SmallVector<int64_t> alloc = paddedMemDescShape(src.getAllocShape(), src);
+  return tileDims(src, shape) == tileDims(src, alloc);
+}
+
 // A shared tile is legal at its shape when it is exact in its
 // encoding, or a view whose allocation's tile is.
 static bool isLegalSharedTile(gpu::MemDescType type) {
@@ -254,12 +318,69 @@ static bool isLegalGatedNpotType(Type type) {
   return false;
 }
 
-// Groups the NPOT tensors connected through their ops (a connected component
-// of the def-use graph). A connected component keeps its shape iff its ops
-// lower a mixed-radix layout without an unsupported reason and, unless one has
-// no padded lowering, its loads and stores take no more vector accesses than
-// padded and its mixed-radix layouts take a smaller total in-dim size in sum
-// than its padded Blocked layouts.
+// Whether `op` is a TMA op whose NPOT values are all legal
+// memdescs or descriptors: it takes no part in the pad choice.
+static bool isLegalTmaOp(Operation *op) {
+  if (!isa<nvidia_gpu::TMAOpInterface>(op))
+    return false;
+  auto legal = [&](Type type) {
+    if (auto tensor = dyn_cast<RankedTensorType>(type);
+        tensor && touchesNpot(tensor))
+      return false;
+    return !hasGatedEncoding(type) || isLegalGatedNpotType(type);
+  };
+  return llvm::all_of(op->getOperandTypes(), legal) &&
+         llvm::all_of(op->getResultTypes(), legal);
+}
+
+// Whether `op` is a metadata-only memdesc view whose result is
+// a legal shared tile or a legal view of its allocation.
+static bool isLegalMemdescViewOp(Operation *op) {
+  if (!op->hasTrait<OpTrait::MemDescViewTrait>() || op->getNumResults() != 1)
+    return false;
+  auto type = dyn_cast<gpu::MemDescType>(op->getResult(0).getType());
+  if (!type)
+    return false;
+  return isLegalSharedTile(type);
+}
+
+// Whether `op` is layout-fixed for its component: it chooses no
+// layout, so it does not pad the component on its account.
+static bool isLayoutFixed(Operation *op, ArrayRef<Value> values) {
+  // A function whose NPOT values are all legal descriptors or
+  // shared tiles chooses no layout; its tensor values pad below.
+  if (isa<FunctionOpInterface>(op) && llvm::all_of(values, [&](Value v) {
+        Type type = v.getType();
+        return !isa<RankedTensorType>(type) &&
+               (!hasGatedEncoding(type) || isLegalGatedNpotType(type));
+      }))
+    return true;
+  // A metadata-only memdesc view whose result is a legal shared
+  // tile or a legal view of its allocation is layout-fixed.
+  if (isLegalMemdescViewOp(op))
+    return true;
+  // A buffer allocation in a legal shared layout is layout-fixed
+  // like an anchor: it does not pad its component on its account.
+  if (auto alloc = dyn_cast<gpu::LocalAllocOp>(op);
+      alloc && isLegalSharedTile(alloc.getType()))
+    return true;
+  // A memdesc-only layout anchor is judged by its result's
+  // shared-tile legality, like an allocation.
+  bool memdescOnly = llvm::all_of(
+      values, [](Value v) { return isa<gpu::MemDescType>(v.getType()); });
+  if (memdescOnly && op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
+      op->getNumResults() == 1 &&
+      isa<gpu::MemDescType>(op->getResult(0).getType()) &&
+      isLegalSharedTile(cast<gpu::MemDescType>(op->getResult(0).getType())))
+    return true;
+  // A TMA op whose NPOT values are all legal is data movement
+  // into a layout-fixed destination, like the views above.
+  return isLegalTmaOp(op);
+}
+
+// Groups the NPOT tensors connected through their ops. A component
+// keeps its shape iff its ops lower a mixed-radix layout without an
+// unsupported reason and padding would not pay for itself.
 class ExactComponents {
 public:
   ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp, int numCTAs,
@@ -285,6 +406,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     SmallVector<Value> values = npotValues(op);
     for (Value v : values)
       components.unionSets(values.front(), v);
+    // A memdesc view and its source take one layout: the view's
+    // padding pads the source alike, so they must not split
+    // across components, whether either side touches NPOT or not.
+    if (op->hasTrait<OpTrait::MemDescViewTrait>() &&
+        op->getNumOperands() != 0 && op->getNumResults() != 0 &&
+        isa<gpu::MemDescType>(op->getResult(0).getType()) &&
+        isa<gpu::MemDescType>(op->getOperand(0).getType()))
+      components.unionSets(op->getResult(0), op->getOperand(0));
     // A value forwarded along control flow and the region argument, parent
     // result or block argument it becomes take one layout.
     auto terminator = dyn_cast<RegionBranchTerminatorOpInterface>(op);
@@ -296,15 +425,25 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
                                              RegionBranchPoint(terminator));
       for (auto &[operand, inputs] : mapping)
         for (Value input : inputs)
-          if (touchesNpot(input.getType()))
+          if (joinsPadded(input))
             components.unionSets(operand->get(), input);
     }
     if (auto branch = dyn_cast<BranchOpInterface>(op))
       for (OpOperand &operand : op->getOpOperands())
         if (std::optional<BlockArgument> arg =
                 branch.getSuccessorBlockArgument(operand.getOperandNumber());
-            arg && touchesNpot(arg->getType()))
+            arg && joinsPadded(*arg))
           components.unionSets(operand.get(), *arg);
+    // Every tensor-like value is a member, so contains() can be
+    // asked about values that touch no NPOT dim.
+    auto insert = [&](Value v) {
+      if (isa<gpu::MemDescType, RankedTensorType, TensorDescType>(v.getType()))
+        components.unionSets(v, v);
+    };
+    llvm::for_each(op->getResults(), insert);
+    for (Region &region : op->getRegions())
+      for (Block &block : region)
+        llvm::for_each(block.getArguments(), insert);
   });
   MLIRContext *ctx = mod.getContext();
   // A value reaching expand_dims or a growing broadcast takes its
@@ -345,6 +484,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
   // mixed-radix and Blocked layouts to sum; false if v cannot take a
   // mixed-radix layout.
   auto addTotalInDimSizes = [&](Value v, std::pair<int64_t, int64_t> &sum) {
+    // A sourced alloc's cost is its source tensor's, counted
+    // there, so it adds nothing and does not veto.
+    if (auto alloc = v.getDefiningOp<gpu::LocalAllocOp>();
+        alloc && alloc.getSrc())
+      return true;
     if (auto desc = dyn_cast<TensorDescType>(v.getType()))
       return !desc.getSharedLayout();
     // A memdesc value that is exact in its encoding, or a view
@@ -372,11 +516,9 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     sum.second += pad.toLinearLayout(pow2).getTotalInDimSize();
     return true;
   };
-  // A load or store takes numel / vector accesses (bytes / vector bytes):
-  // exact at its NPOT numel and vector, padded at the pow2 numel and the vector
-  // AxisInfo proves for its padded pointer along the dim Coalesce vectorizes.
-  // A store predicates off duplicate threads, so Coalesce gives it the vector
-  // by the predicated rule.
+  // A load or store takes numel / vector accesses: exact at its
+  // NPOT numel and vector, padded at the pow2 numel and the vector
+  // AxisInfo proves for its padded pointer.
   std::optional<ModuleAxisInfoAnalysis> axisInfo;
   auto vectorAccesses =
       [&](Operation *op) -> std::optional<std::pair<int64_t, int64_t>> {
@@ -412,13 +554,17 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       return std::nullopt;
     SmallVector<NpotDotOperandAccess, 2> operands;
     for (Value operand : {dot.getA(), dot.getB()}) {
-      auto type = cast<RankedTensorType>(operand.getType());
+      // A dot on shared-memory operands has no tensor cost model
+      // here, so it takes no part in the slow-dot comparison.
+      auto type = dyn_cast<RankedTensorType>(operand.getType());
+      if (!type)
+        return std::nullopt;
       NpotDotOperandAccess &access = operands.emplace_back();
       access.order =
           llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(type.getRank())));
       access.vector = std::max(128u / type.getElementTypeBitWidth(), 1u);
       access.asyncStages = 0;
-      auto load = operand.getDefiningOp<LoadOp>();
+      LoadOp load = getNpotDotOperandLoad(operand);
       if (!load)
         continue;
       if (auto forOp = load->getParentOfType<scf::ForOp>()) {
@@ -432,11 +578,16 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       if (!axisInfo)
         axisInfo.emplace(mod);
       const AxisInfo &info = *axisInfo->getAxisInfo(load.getPtr());
-      access.order =
-          llvm::to_vector(getOrderFromContiguity(info.getContiguity()));
-      access.vector = getAxisInfoVector(info, load.getPtr().getType(),
-                                        type.getShape(), access.order[0],
-                                        int64_t(numWarps) * threadsPerWarp);
+      // The order of the tile it loads, through a tt.trans.
+      SmallVector<unsigned> order =
+          getOrderFromContiguity(info.getContiguity());
+      access.order = llvm::map_to_vector(order, [&](unsigned dim) {
+        return getNpotDotOperandDim(operand, dim);
+      });
+      access.vector =
+          getAxisInfoVector(info, load.getPtr().getType(),
+                            cast<RankedTensorType>(load.getType()).getShape(),
+                            order[0], int64_t(numWarps) * threadsPerWarp);
     }
     return getNpotDotSlowReason(op, operands, numWarps, threadsPerWarp, nonKDim,
                                 target);
@@ -521,23 +672,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     // memdesc-only anchor goes through the shared-shape rule instead.
     bool memdescOnly = llvm::all_of(
         values, [](Value v) { return isa<gpu::MemDescType>(v.getType()); });
-    // A function whose NPOT values are all legal descriptors or
-    // shared tiles chooses no layout: it does not pad its
-    // component on its account; ops inside are judged on theirs.
-    bool legalFunc =
-        isa<FunctionOpInterface>(op) && llvm::all_of(values, [&](Value v) {
-          Type type = v.getType();
-          return !isa<RankedTensorType>(type) &&
-                 (!hasGatedEncoding(type) || isLegalGatedNpotType(type));
-        });
     auto alloc = dyn_cast<gpu::LocalAllocOp>(op);
-    // A memdesc-only layout anchor is judged by its result's
-    // shared-tile legality, like an allocation.
-    bool legalMemdescAnchor =
-        memdescOnly && op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
-        op->getNumResults() == 1 &&
-        isa<gpu::MemDescType>(op->getResult(0).getType()) &&
-        isLegalSharedTile(cast<gpu::MemDescType>(op->getResult(0).getType()));
     if (alloc && alloc.getSrc() && !hasExactSharedShape(alloc.getType()) &&
         !fixedLeaders.contains(leader)) {
       pad(leader, op,
@@ -546,10 +681,12 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
               : "NPOT shared allocation is not exact in its shared layout");
     } else if (alloc && alloc.getSrc()) {
       // Exact shared shape is legal: the alloc keeps its dense shape.
-    } else if ((!gpu::isMixedRadixLayoutOp(op->getName()) ||
-                (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
-                 memdescOnly)) &&
-               !legalFunc && !legalMemdescAnchor) {
+    } else if ( // Mixed-radix dots skip the generic pad: judged by
+                // rejects() (tensor dots) and the memory-effect check (TTNG
+                // dots); other dots take the generic pad below.
+        (!gpu::isMixedRadixLayoutOp(op->getName()) ||
+         (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() && memdescOnly)) &&
+        !isLayoutFixed(op, values)) {
       // A descriptor op's pad stays hard, so a tensorless
       // component holding one fails closed instead of pruning.
       pad(leader, op,
@@ -641,9 +778,47 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       reason.first->emitRemark(reason.second);
 }
 
+bool matchIntegerSplat(Value v, APInt &value) {
+  if (auto splat = v.getDefiningOp<SplatOp>())
+    v = splat.getSrc();
+  return matchPattern(v, m_ConstantInt(&value));
+}
+
+struct AffineIndex {
+  int64_t origin;
+  SmallVector<int64_t> strides;
+};
+
+class AffineIndexer {
+public:
+  const std::optional<AffineIndex> &get(Value v) {
+    auto [it, inserted] = memo.try_emplace(v);
+    if (inserted)
+      it->second = compute(v);
+    return it->second;
+  }
+
+private:
+  static std::optional<AffineIndex> compute(Value v) {
+    auto type = dyn_cast<RankedTensorType>(v.getType());
+    if (!type || !type.getElementType().isInteger())
+      return std::nullopt;
+    if (auto range = v.getDefiningOp<MakeRangeOp>())
+      return AffineIndex{range.getStartAttr().getInt(), {1}};
+    APInt value;
+    if (!matchIntegerSplat(v, value) || !value.isSignedIntN(64))
+      return std::nullopt;
+    return AffineIndex{value.getSExtValue(),
+                       SmallVector<int64_t>(type.getRank(), 0)};
+  }
+
+  DenseMap<Value, std::optional<AffineIndex>> memo;
+};
+
 class Padder {
 public:
   LogicalResult accept(Operation *op);
+  std::optional<LogicalResult> acceptSharedMemoryOp(Operation *op);
   void apply(ModuleOp mod, const ExactComponents &exact);
 
 private:
@@ -656,6 +831,7 @@ private:
 
   SmallVector<std::function<void()>> fixups;
   DenseMap<std::pair<Region *, Type>, Value> liveCache;
+  AffineIndexer indexer;
 };
 
 // One i1 mask per (function, original shape): make_range(0, P) < N along
@@ -690,8 +866,67 @@ Value Padder::live(Operation *user, RankedTensorType orig) {
   return mask;
 }
 
+// Whether the mask is false on every pad lane: a constant bound on a
+// non-negative, non-wrapping index.
+bool excludesPadLanes(Value mask, RankedTensorType orig,
+                      AffineIndexer &indexer) {
+  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
+  if (!cmp || !isNpot(orig.getShape()))
+    return false;
+  using P = arith::CmpIPredicate;
+  Value index = cmp.getLhs(), bound = cmp.getRhs();
+  P pred = cmp.getPredicate();
+  if (pred == P::sgt || pred == P::sge || pred == P::ugt || pred == P::uge) {
+    std::swap(index, bound);
+    pred = pred == P::sgt   ? P::slt
+           : pred == P::sge ? P::sle
+           : pred == P::ugt ? P::ult
+                            : P::ule;
+  }
+  if (pred != P::slt && pred != P::sle && pred != P::ult && pred != P::ule)
+    return false;
+
+  APInt limit;
+  // A sign-bit-set unsigned bound is above any nonnegative signed index.
+  if (!matchIntegerSplat(bound, limit) || !limit.isSignedIntN(64) ||
+      ((pred == P::ult || pred == P::ule) && limit.isNegative()))
+    return false;
+  const auto &idx = indexer.get(index);
+  if (!idx || idx->origin < 0 || idx->strides.size() != orig.getShape().size())
+    return false;
+
+  ArrayRef<int64_t> shape = padded(orig).getShape();
+  // The largest padded index must fit without wrapping.
+  int64_t largest = idx->origin;
+  for (auto [stride, extent] : llvm::zip(idx->strides, shape)) {
+    int64_t term;
+    if (stride < 0 || llvm::MulOverflow(stride, extent - 1, term) ||
+        llvm::AddOverflow(largest, term, largest))
+      return false;
+  }
+  unsigned width = limit.getBitWidth();
+  if (width < 64 && !llvm::isIntN(width, largest))
+    return false;
+
+  int64_t boundValue = limit.getSExtValue();
+  bool inclusive = pred == P::sle || pred == P::ule;
+  for (auto [d, n] : llvm::enumerate(orig.getShape())) {
+    if (n == shape[d])
+      continue;
+    int64_t first;
+    if (idx->strides[d] == 0 || llvm::MulOverflow(idx->strides[d], n, first) ||
+        llvm::AddOverflow(idx->origin, first, first) ||
+        (inclusive ? first <= boundValue : first < boundValue))
+      return false;
+  }
+  return true;
+}
+
 // Pad lanes never touch memory.
+// A mask that already excludes pad lanes keeps its own alignment.
 template <typename OpT> void Padder::andLive(OpT op, RankedTensorType orig) {
+  if (Value old = op.getMask(); old && excludesPadLanes(old, orig, indexer))
+    return;
   Value mask = live(op, orig);
   if (Value old = op.getMask()) {
     OpBuilder b(op);
@@ -880,22 +1115,84 @@ void relayout(ReshapeOp reshape, RankedTensorType origSrc,
   reshape.erase();
 }
 
-LogicalResult Padder::accept(Operation *op) {
-  if (auto func = dyn_cast<FunctionOpInterface>(op)) {
-    if (llvm::any_of(func.getArgumentTypes(), touchesNpot) ||
-        llvm::any_of(func.getResultTypes(), touchesNpot))
+// The shared-memory ops: memdesc views, alloc, load, store,
+// cp.async, the source-less alloc and pure ops that keep a memdesc's
+// shape. Returns a verdict for those and nullopt for any other op.
+std::optional<LogicalResult> Padder::acceptSharedMemoryOp(Operation *op) {
+  // A pure op that keeps its memdesc's shape (tlx.require_layout) pads
+  // alike, legal at its exact shape or not; a reshape (tlx.local_alias)
+  // has no padded form.
+  if (op->hasTrait<OpTrait::SameOperandsAndResultShape>() &&
+      isMemoryEffectFree(op) &&
+      llvm::any_of(op->getOperandTypes(),
+                   [](Type type) { return isa<gpu::MemDescType>(type); }))
+    return success();
+  if (!isa<gpu::LocalAllocOp, gpu::LocalLoadOp, gpu::LocalStoreOp,
+           gpu::AsyncCopyGlobalToLocalOp>(op) &&
+      !op->hasTrait<OpTrait::MemDescViewTrait>())
+    return std::nullopt;
+  // Index, subslice and trans views keep their meaning when every dim
+  // pads; other views reject.
+  if (op->hasTrait<OpTrait::MemDescViewTrait>()) {
+    if (!isa<gpu::MemDescIndexOp, gpu::MemDescSubsliceOp, gpu::MemDescTransOp>(
+            op))
       return op->emitOpError(
-          "with an NPOT tensor in its signature is unsupported");
+          "on an NPOT view of a padded source is unsupported");
+    if (auto index = dyn_cast<gpu::MemDescIndexOp>(op);
+        index && !padsToWholeBuffers(index.getSrc().getType()))
+      return op->emitOpError("on an NPOT tensor is unsupported");
+    return success();
+  }
+  // A sourced alloc and a load pad with their component; a store
+  // is admitted under the check below.
+  if (auto alloc = dyn_cast<gpu::LocalAllocOp>(op); alloc && alloc.getSrc())
+    return success();
+  if (isa<gpu::LocalLoadOp>(op))
+    return success();
+  if (auto store = dyn_cast<gpu::LocalStoreOp>(op)) {
+    // A store has no mask to keep it off the neighbour.
+    if (paddedExtentStaysWithinView(store.getDst()))
+      return success();
+    return op->emitOpError("on an NPOT tensor is unsupported");
+  }
+  // cp.async takes the live mask like a masked load: its pad lanes
+  // never read global memory. Its destination retypes above.
+  if (auto cp = dyn_cast<gpu::AsyncCopyGlobalToLocalOp>(op)) {
+    auto type = dyn_cast<RankedTensorType>(cp.getSrc().getType());
+    // On NVIDIA, masked lanes zero-fill shared memory, so the
+    // destination takes the same checks as a store: its tile
+    // must match the source's and stay within its own extent.
+    if (!type ||
+        tileDims(cp.getResult().getType(),
+                 cp.getResult().getType().getShape()) != type.getShape() ||
+        !paddedExtentStaysWithinView(cp.getResult()))
+      return op->emitOpError("on an NPOT tensor is unsupported");
+    fixups.push_back([this, cp, type] { andLive(cp, type); });
+    return success();
+  }
+  // A source-less allocation only names a buffer this pass
+  // owns, so it pads with its component like a sourced one.
+  if (auto alloc = dyn_cast<gpu::LocalAllocOp>(op); alloc && !alloc.getSrc())
+    return success();
+  return std::nullopt;
+}
+
+LogicalResult Padder::accept(Operation *op) {
+  if (isa<FunctionOpInterface>(op)) {
+    if (signatureJoinsPadded(op))
+      return op->emitOpError(
+          "with an NPOT tensor or memdesc in its signature is unsupported");
     return success();
   }
   SmallVector<Type> types(op->getOperandTypes());
   llvm::append_range(types, op->getResultTypes());
   for (Region &region : op->getRegions())
     llvm::append_range(types, region.getArgumentTypes());
-  if (!llvm::any_of(types, touchesNpot))
+  if (!llvm::any_of(types, [](Type type) { return joinsPadded(type); }))
     return success();
-  // A legal encoded tensor in a component that pads cannot be
-  // admitted: apply() would retype it for the NPOT shape.
+  // An encoded NPOT tensor cannot pad: apply() would keep the encoding
+  // its NPOT shape chose. Judge it before the shared-memory ops, whose
+  // admission looks only at their memdescs.
   if (llvm::any_of(types, [&](Type type) {
         auto tensor = dyn_cast<RankedTensorType>(type);
         return tensor && touchesNpot(tensor) && hasFixedLegalEncoding(tensor);
@@ -903,20 +1200,27 @@ LogicalResult Padder::accept(Operation *op) {
     return op->emitOpError(
         "with a legal encoded NPOT tensor in a padded component is "
         "unsupported");
-  // A gated NPOT type that is illegal at its shape admits no op on
-  // it. Legal gated types are admitted at the end, once the ops with
-  // a padded form below have had their say.
-  if (llvm::any_of(types, [&](Type type) {
-        return hasGatedEncoding(type) && !isLegalGatedNpotType(type);
-      }))
+  // A gated NPOT type that is illegal at its shape admits no op on it.
+  // A memdesc pads through the shared-memory ops below; region branch
+  // ops and terminators only forward one, whose producer was judged.
+  auto illegal = [](Type type) {
+    return hasGatedEncoding(type) && !isLegalGatedNpotType(type);
+  };
+  auto rejectIllegal = [&] {
     return op->emitOpError("on an NPOT pointer-to-tensor, descriptor, memory "
                            "descriptor or encoded tensor is unsupported");
-  // This level has no memdesc retype, so any op that touches a
-  // memdesc in a padded component rejects here; the proven padded
-  // lowerings for memdesc ops live with the retype.
-  if (llvm::any_of(types,
-                   [](Type type) { return isa<gpu::MemDescType>(type); }))
-    return op->emitOpError("on an NPOT tensor is unsupported");
+  };
+  if (llvm::any_of(types, [&](Type type) {
+        return illegal(type) && !isa<gpu::MemDescType>(type);
+      }))
+    return rejectIllegal();
+  if (auto verdict = acceptSharedMemoryOp(op))
+    return *verdict;
+  bool forwards =
+      isa<RegionBranchOpInterface, RegionBranchTerminatorOpInterface>(op);
+  if (!forwards && llvm::any_of(types, illegal))
+    return rejectIllegal();
+
   // A padded TMA box would write its pad lanes in bounds, so the store moves to
   // pointers.
   if (auto store = dyn_cast<DescriptorStoreOp>(op);
@@ -975,13 +1279,10 @@ LogicalResult Padder::accept(Operation *op) {
     fixups.push_back([this, store, type] { andLive(store, type); });
     return success();
   }
-  // Any element order is legal under allow_reorder, so it pads as ordered.
   if (auto reshape = dyn_cast<ReshapeOp>(op)) {
     RankedTensorType src = reshape.getSrc().getType(), dst = reshape.getType();
     if (!padsOnlyGroupLeads(src.getShape(), dst.getShape()))
       fixups.push_back([reshape, src, dst] { relayout(reshape, src, dst); });
-    else if (reshape.getAllowReorder())
-      fixups.push_back([reshape]() mutable { reshape.setAllowReorder(false); });
     return success();
   }
   // A forward scan needs no pad value, since pad lanes come last.
@@ -1058,21 +1359,57 @@ LogicalResult Padder::accept(Operation *op) {
     }
     return success();
   }
-  // Fail-closed: in a padded component, an op with no proven
-  // padded lowering above rejects.
+  // Fail-closed: an op with memory effects is admitted only
+  // through a proven padded lowering above (a masked load or
+  // store, the DescriptorStore rewrite, cp.async).
+  if (!isMemoryEffectFree(op))
+    return op->emitOpError("on an NPOT tensor is unsupported");
+  // An op with no padded form above is admitted when its gated NPOT
+  // tensors are all legal at their shapes; a memdesc op rejects here.
+  if (llvm::none_of(types,
+                    [](Type type) { return isa<gpu::MemDescType>(type); }) &&
+      llvm::any_of(types, hasGatedEncoding) &&
+      llvm::all_of(types, [&](Type type) {
+        return !hasGatedEncoding(type) || isLegalGatedNpotType(type);
+      }))
+    return success();
   return op->emitOpError("on an NPOT tensor is unsupported");
 }
 
 void Padder::apply(ModuleOp mod, const ExactComponents &exact) {
   auto retype = [&](Value value) {
-    if (!touchesNpot(value.getType()) || exact.contains(value))
+    if (!isa<gpu::MemDescType, RankedTensorType, TensorDescType>(
+            value.getType()))
       return;
-    if (auto type = dyn_cast<RankedTensorType>(value.getType()))
+    if (exact.contains(value))
+      return;
+    if (auto type = dyn_cast<RankedTensorType>(value.getType())) {
+      if (!touchesNpot(type))
+        return;
       value.setType(padded(type));
-    else if (auto desc = dyn_cast<TensorDescType>(value.getType()))
+    } else if (auto mem = dyn_cast<gpu::MemDescType>(value.getType())) {
+      // A pow2-shape memdesc whose allocation is NPOT still pads
+      // its allocShape with its component.
+      if (!joinsPadded(value.getType()))
+        return;
+      auto shape = paddedMemDescShape(mem.getShape(), mem);
+      // A view's allocShape pads as its parent buffer does, except that a
+      // lower-rank index slot keeps only its own dims: memdesc_index's
+      // verifier requires that once the parent is pow2.
+      auto allocShape = paddedMemDescShape(mem.getAllocShape(), mem);
+      if (allocShape.size() > shape.size())
+        allocShape = SmallVector<int64_t>(allocShape.end() - shape.size(),
+                                          allocShape.end());
+      value.setType(gpu::MemDescType::get(
+          shape, mem.getElementType(), mem.getEncoding(), mem.getMemorySpace(),
+          mem.getMutableMemory(), allocShape));
+    } else if (auto desc = dyn_cast<TensorDescType>(value.getType())) {
+      if (!touchesNpot(value.getType()))
+        return;
       value.setType(TensorDescType::get(padded(desc.getBlockType()).getShape(),
                                         desc.getElementType(),
                                         desc.getSharedLayout()));
+    }
   };
   mod.walk([&](Operation *op) {
     llvm::for_each(op->getResults(), retype);

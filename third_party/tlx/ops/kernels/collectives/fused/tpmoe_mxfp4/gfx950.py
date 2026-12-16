@@ -67,6 +67,7 @@ from triton.tlx.ops.kernels.moe_mxfp.gfx950 import (_mxfp4_quant, _pack_scales, 
 
 from triton.tlx.ops._catalog import InvalidInput, UnsupportedBackward, tpmoe_mxfp4_accepts
 
+from ..._hip_ipc import HipIpcWorkspace, _check
 from ...all_reduce import gfx950 as comm
 from ..moe_finalize_sharded.gfx950 import ACCUMULATE, _sum_sq, _weighted_add, next_tag, row_layout, sq, word_layout
 
@@ -1330,7 +1331,7 @@ def prepare_tp_w2(w2: torch.Tensor, w2_scale: torch.Tensor):
     return _shuffle_weights(w2.contiguous()), _pack_scales(w2_scale.contiguous())
 
 
-class TpExpertsWorkspace:
+class TpExpertsWorkspace(HipIpcWorkspace):
     """Buffers of ``tpmoe_mxfp4`` for one process group: uncached local rows (the quantized input and the
     slot rows), uncached peer-mapped receive buffers (the mids and the sums of squares, two halves each), the per-CTA
     call counters, an uncached peer-mapped error word (``err``, int32: 1 after a wait gave up, 2 after routing ids
@@ -1347,10 +1348,8 @@ class TpExpertsWorkspace:
         self.rank = dist.get_rank(self.group)
         self.K, self.C = K, C
         self.row_words = K // 8 + K // 32
-        self.device = torch.device("cuda", torch.cuda.current_device())
-        self._hip = comm._hip()
-        self._owned, self._opened, self._sizes = [], [], []
-        self.closed = False
+        super().__init__(torch.device("cuda", torch.cuda.current_device()), self.rank)
+        self._sizes = []
         try:
             self._setup(C, boundary_cols)
         except BaseException:
@@ -1372,7 +1371,7 @@ class TpExpertsWorkspace:
             self.ys = comm._device_bytes(ys, MAX_SLOTS * (C // 2) * 8, self.device).view(torch.int64)
             self.epoch = torch.zeros(grid_max, dtype=torch.int32, device=self.device)
             self.err = comm._device_bytes(errs, 4, self.device).view(torch.int32)
-            comm._check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
+            _check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
             # The FFN-boundary tail (``boundary=``): finalized rows (local), the unpooler partials each tile owner
             # receives, and the reduced rows every rank receives; the peer buffers in two halves.
             self.boundary_cols = boundary_cols
@@ -1388,17 +1387,17 @@ class TpExpertsWorkspace:
                 self._sentinel = [(rs, rs_bytes), (br, br_bytes)]
                 peer += [rs, br]
             self._fill_sentinel()
-            local = tuple(self._ipc(p) for p in peer)
+            local = tuple(self._ipc_handle(p) for p in peer)
         except Exception as exc:
             error = exc
         handles = self._agree(local, error)
         try:
-            self.mid_ptrs = self._open(mids, [h[0] for h in handles])
-            self.word_ptrs = self._open(words, [h[1] for h in handles])
-            self.err_ptrs = self._open(errs, [h[2] for h in handles])
+            self.mid_ptrs = self._open_peers(mids, [h[0] for h in handles])
+            self.word_ptrs = self._open_peers(words, [h[1] for h in handles])
+            self.err_ptrs = self._open_peers(errs, [h[2] for h in handles])
             if boundary_cols:
-                self.rs_ptrs = self._open(peer[3], [h[3] for h in handles])
-                self.br_ptrs = self._open(peer[4], [h[4] for h in handles])
+                self.rs_ptrs = self._open_peers(peer[3], [h[3] for h in handles])
+                self.br_ptrs = self._open_peers(peer[4], [h[4] for h in handles])
             torch.cuda.synchronize(self.device)
         except Exception as exc:
             error = exc
@@ -1419,37 +1418,16 @@ class TpExpertsWorkspace:
 
     def _fill_sentinel(self):
         for ptr, nbytes in getattr(self, "_sentinel", []):
-            comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0xFF, ctypes.c_size_t(nbytes)), "hipMemset")
+            _check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0xFF, ctypes.c_size_t(nbytes)), "hipMemset")
 
     def _alloc(self, nbytes):
-        ptr = ctypes.c_void_p()
-        comm._check(
-            self._hip.hipExtMallocWithFlags(ctypes.byref(ptr), ctypes.c_size_t(nbytes),
-                                            ctypes.c_uint(comm._HIP_DEVICE_MALLOC_UNCACHED)), "hipExtMallocWithFlags")
-        self._owned.append(ptr.value)
-        self._sizes.append((ptr.value, nbytes))
-        comm._check(self._hip.hipMemset(ptr, 0, ctypes.c_size_t(nbytes)), "hipMemset")
-        return ptr.value
+        ptr = self._uncached_alloc(nbytes)
+        self._sizes.append((ptr, nbytes))
+        return ptr
 
-    def _ipc(self, ptr):
-        handle = comm._IpcHandle()
-        comm._check(self._hip.hipIpcGetMemHandle(ctypes.byref(handle), ctypes.c_void_p(ptr)), "hipIpcGetMemHandle")
-        return bytes(handle)
-
-    def _open(self, ptr, handles):
-        ptrs = []
-        for peer, raw in enumerate(handles):
-            if peer == self.rank:
-                ptrs.append(ptr)
-                continue
-            mapped = ctypes.c_void_p()
-            comm._check(
-                self._hip.hipIpcOpenMemHandle(ctypes.byref(mapped), comm._IpcHandle.from_buffer_copy(raw),
-                                              ctypes.c_uint(comm._HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)),
-                "hipIpcOpenMemHandle")
-            self._opened.append(mapped.value)
-            ptrs.append(mapped.value)
-        return torch.tensor(ptrs, device=self.device, dtype=torch.int64)
+    @property
+    def closed(self):
+        return self._closed
 
     def reset(self):
         """After a timeout (``err`` set): clear every buffer, counter and the error word and refill the sentinels on
@@ -1462,7 +1440,7 @@ class TpExpertsWorkspace:
         torch.cuda.synchronize(self.device)
         dist.barrier(self.group)
         for ptr, nbytes in self._sizes:
-            comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0, ctypes.c_size_t(nbytes)), "hipMemset")
+            _check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0, ctypes.c_size_t(nbytes)), "hipMemset")
         self._fill_sentinel()
         self.epoch.zero_()
         self.err.zero_()
@@ -1480,12 +1458,8 @@ class TpExpertsWorkspace:
         self._free()
 
     def _free(self):
-        for ptr in self._opened:
-            self._hip.hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
-        for ptr in self._owned:
-            self._hip.hipFree(ctypes.c_void_p(ptr))
-        self._opened, self._owned, self._sizes = [], [], []
-        self.closed = True
+        super()._free()
+        self._sizes = []
 
 
 _LDS_PER_CU = 160 * 1024

@@ -9,7 +9,8 @@ import triton.language.extra.tlx as tlx  # Make sure async_task(s) are exposed v
 
 # TLX allows users to specify the replicate number when defining
 # a non-default partition region. We use a stack to keep track of
-# replica_id of the region being compiled.
+# replica_id of the region being compiled: None for a region shared by
+# all replicas of a task (share_code=True), whose replica id is a runtime value.
 #
 # Thread-local storage for TLX compiler state
 # This allows parallel compilation of TLX templates without race conditions
@@ -256,6 +257,8 @@ def visit_withAsyncTasks(self, node):
             task_num_regs = []
             task_replicas = []
             task_warp_group_start_ids = []
+            # Replica count of each partition region: a share_code task has one region for all replicas.
+            partition_num_replicas = []
 
             # Per-task data for validation (before replica expansion)
             per_task_num_warps = []
@@ -275,6 +278,8 @@ def visit_withAsyncTasks(self, node):
                 assert task.is_explict
                 assert task.replicate is not None, "Replicate must be non-None task"
                 num_partitions = task.replicate - 1 if task.is_default else task.replicate
+                if task.share_code:
+                    num_partitions = 1
                 if task.nvptx_cmp_sink_workaround:
                     if task.is_default:
                         cmp_sink_workaround_regions.append(-1)
@@ -286,13 +291,27 @@ def visit_withAsyncTasks(self, node):
                     if task.replicate > 1:
                         task_replicas.append(task.replicate - 1)
                         task_num_warps.extend([self.builder.options.num_warps] * (task.replicate - 1))
+                        partition_num_replicas.extend([1] * (task.replicate - 1))
                         if task.num_regs:
                             task_num_regs.extend([task.num_regs] * (task.replicate - 1))
                         if task.warp_group_start_id is not None:
                             task_warp_group_start_ids.extend([task.warp_group_start_id] * (task.replicate - 1))
+                elif task.share_code:
+                    # One partition region run by all replicas, at consecutive warp groups from its start ID.
+                    task_replicas.append(1)
+                    task_num_warps.append(task.num_warps)
+                    partition_num_replicas.append(task.replicate)
+                    if task.num_regs:
+                        task_num_regs.append(task.num_regs)
+                    if task.warp_group_start_id is not None:
+                        task_warp_group_start_ids.append(task.warp_group_start_id)
+                        per_task_num_warps.append(task.num_warps)
+                        per_task_start_ids.append(task.warp_group_start_id)
+                        per_task_replicates.append(task.replicate)
                 else:
                     task_replicas.append(task.replicate)
                     task_num_warps.extend([task.num_warps] * task.replicate)
+                    partition_num_replicas.extend([1] * task.replicate)
                     if task.num_regs:
                         task_num_regs.extend([task.num_regs] * task.replicate)
                     if task.warp_group_start_id is not None:
@@ -332,6 +351,7 @@ def visit_withAsyncTasks(self, node):
             default_num_regs if default_num_regs else None,
             sum(task_replicas),
             task_warp_group_start_ids if task_warp_group_start_ids else None,
+            partition_num_replicas if any(r > 1 for r in partition_num_replicas) else None,
         )
         if exclusive:
             ws_op.set_attr("tlx.exclusive", self.builder.get_unit_attr())
@@ -357,11 +377,13 @@ def visit_withAsyncTasks(self, node):
             task = _get_async_task(self, stmt)
             assert task.is_explict
             task_replicate = (task.replicate - 1) if task.is_default else task.replicate
+            if task.share_code:
+                task_replicate = 1
             if task_replicate > 0:
                 task_body = ws_op.get_partition_region(index)
                 block = self.builder.create_block_with_parent(task_body, [])
                 # Only need to calculate captures for the first replica.
-                region_replica_id_stack.append(0)
+                region_replica_id_stack.append(None if task.share_code else 0)
                 self.builder.set_insertion_point_to_start(block)
                 with enter_sub_region(self):
                     self.visit(stmt)
@@ -407,8 +429,10 @@ def visit_withAsyncTasks(self, node):
                 region_replica_id_stack.pop()
 
             replicate_start = 1 if task.is_default else 0
+            # A share_code task has one region, whose replica id is a runtime value.
+            replica_ids = [None] if task.share_code else range(replicate_start, task.replicate)
 
-            for i in range(replicate_start, task.replicate):
+            for i in replica_ids:
                 region_replica_id_stack.append(i)
                 _get_region_num_warps_stack().append(task_num_warps)
 
