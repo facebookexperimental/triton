@@ -414,12 +414,15 @@
 - **Symptom**: Two pre-existing failures in the Inductor Blackwell WS persistent TMA mm template, both for addmm with K == BLOCK_K = 64.
   - **Silent wrong answer**: BM256 BN256 ES1 DP1 at num_stages >= 3 gives 99.9% of elements wrong, deterministically. The kernel is benchmarked as valid, so autotune can pick it.
   - **Fault**: BN=32 at num_stages 5/6 hits a sticky "unspecified launch failure". compute-sanitizer reports an illegal mbarrier arrive.
-- **Root cause** (`ScheduleLoops.cpp`, post-WS partition loop): a buffer whose writer and reader sit in the same partition is ordered by program order only, with no barrier. Pipelining with stage skew d = sR - sW moves the write of iteration i + d into the loop iteration that reads iteration i, so it overwrites the slot when d exceeds its copies.
+- **Root cause** (`ScheduleLoops.cpp`, post-WS partition loop): a buffer whose writer and reader sit in the same partition is ordered by program order only, with no barrier. Pipelining with stage skew d = sR - sW moves the write of iteration i + d into the loop iteration that reads iteration i, so it overwrites the slot when d exceeds the ring's reuse distance.
   - The folded-K accumulator 1x256x256xf32 fills tensor memory and keeps one copy (#37's multi-buffering cannot apply). The computation partition puts the next tile's bias init (`tmem_store`, stage 0) two stages ahead of this tile's `tmem_load` (stage 2).
   - The 64-byte bias TMA landing buffer is pinned to one copy by #44. The load partition issues the bias load two or three stages ahead of its own `local_load`, so two TMA loads are in flight on one slot and one barrier.
-- **Fix**: `findSameTaskBufferSkewViolation` runs next to #5406's load-skew check. For each buffer root it pairs writers and readers in the loop through their memory effects. It flags sR - sW > copies, or == copies with the write first in the loop body. The loop is then handled like a #5406 violation: drop unused stages when that is legal and the strict re-check passes, else leave it unpipelined. Both outcomes emit a remark (`stage skew N of <writer> over <reader> ...`).
-- **Reach**: over 2380 Inductor WS choices for that addmm, the check fires on exactly the 48 broken ones (BN=32 ns5/6, BM256xBN256 ns3-6), and all 48 then pass.
-- **Lit test**: `schedule-loops-ws-partition-buffer-skew.mlir` (TMEM restaged, TMEM not pipelined, equal skew read-first kept, equal skew write-first not pipelined, two copies kept, TMA landing buffer not pipelined). The four remark cases fail without the fix.
+- **Fix**: `findSameTaskBufferSkewViolation` is a targeted guard, not a general buffer-skew proof.
+  - Writers are tmem_store, local_store, local_alloc with a source, and async copies into shared memory. Readers are tmem_load and local_load, which complete in program order.
+  - The ring is found as in `getWaitedRing`: only a loop-varying `memdesc_index` slot counts. The reuse distance is the ring size divided by the slots written per iteration.
+  - It flags d > reuse, or d == reuse with the write first in the loop body. Such a loop, or one with an unscheduled access, is left unpipelined with a remark; no stages are dropped. TODO(T301349838) tracks making the planner and the scheduler agree.
+- **Reach**: over 2380 Inductor WS choices for that addmm, the check fires on exactly the 48 broken ones (BN=32 ns5/6, BM256xBN256 ns3-6). 46 of them then pass numerics. The other 2 (BM256xBN256 ns6 nw8) hang for a separate reason (a late forwarding arrive missed by the #5406 check), fixed separately.
+- **Lit test**: `schedule-loops-ws-partition-buffer-skew.mlir`.
 
 ## Debugging Workflow
 - `t.dump` captures IR after each WarpSpec pass (doTaskIdPropagate → doBufferAllocation → doMemoryPlanner → doCodePartition → ...)
