@@ -1,11 +1,8 @@
 """Perf guardrail for `tlx.ops.hstu_cross_attn`, against the Triton HSTU cross attention.
 
-The reference is the Triton kernel in
-`tutorials/hstu_cross_attn/triton_bw_cross_attention.py` (TMA off, as on AMD),
-loaded from the tutorial directory of this checkout. Like `hstu_attn`, there is
-no vendor library for SiLU-scaled jagged attention, and the softmax shapes are
-jagged cross attention with independent q and KV offsets, so "faster than what
-production runs" is the comparison that matters.
+The benchmark keeps its own Triton reference with TMA off, as on AMD.
+It covers SiLU-scaled jagged attention and softmax cross attention with
+independent query and KV offsets.
 
 The reference autotunes its full space; TLX runs at whatever `--space` says.
 FLOPs count QK^T and PV over the actual (unpadded) lengths; backward is 2.5x.
@@ -13,7 +10,6 @@ FLOPs count QK^T and PV over the actual (unpadded) lengths; backward is 2.5x.
 
 from __future__ import annotations
 
-import importlib
 import pathlib
 import sys
 
@@ -27,7 +23,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _harness import Case, Prepared, close_enough, driver  # noqa: E402
 
 OP = "hstu_cross_attn"
-REF_NAME = "tutorials/hstu_cross_attn/triton_bw_cross_attention.py:triton_bw_hstu_mha_wrapper"
+REF_NAME = "_hstu_cross_attn_reference.py:triton_bw_hstu_mha_wrapper"
 #: The op's default: eight curated configs from its 144-config "full" grid at head dims 64/128.
 DEFAULT_SPACE = "curated"
 EXTRA_COLUMNS = (("q tokens", "q_tokens"), ("kv tokens", "kv_tokens"))
@@ -42,13 +38,11 @@ FORWARD_ONLY = frozenset(SHAPE_SUITES.resolved_shapes("gfx950_1"))
 
 REL_PRECISION = {"float16": 1e-3, "bfloat16": 8e-3}
 
-_TUTORIAL = pathlib.Path(__file__).resolve().parents[3] / "third_party" / "tlx" / "tutorials" / "hstu_cross_attn"
-
 
 def _reference():
-    if str(_TUTORIAL) not in sys.path:
-        sys.path.insert(0, str(_TUTORIAL))
-    return importlib.import_module("triton_bw_cross_attention").triton_bw_hstu_mha_wrapper
+    from _hstu_cross_attn_reference import triton_bw_hstu_mha_wrapper
+
+    return triton_bw_hstu_mha_wrapper
 
 
 def shapes(synthetic: bool = False, suites=None) -> list:
