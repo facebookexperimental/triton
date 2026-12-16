@@ -27,6 +27,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "llvm/ADT/MapVector.h"
@@ -34,6 +35,7 @@
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
+namespace tti = mlir::triton::instrument;
 namespace ttng = ::mlir::triton::nvidia_gpu;
 namespace ttnvws = ::mlir::triton::nvws;
 namespace mlir {
@@ -4956,10 +4958,13 @@ void insertAsyncComm(
         auto readsSmemGenerically = [](Operation *op) {
           return op
               ->walk([](Operation *nested) {
-                // release/3.8.x has no shared-access classification
-                // (tt::hasSharedAccess); its generic-proxy SMEM reads are the
-                // LocalLoadTrait ops (local_load, local_gather).
-                return nested->hasTrait<OpTrait::LocalLoadTrait>()
+                // No tt::hasSharedAccess on 3.8: main's generic-proxy readers.
+                return nested->hasTrait<OpTrait::LocalLoadTrait>() ||
+                               isa<ttg::AsyncRemoteShmemCopyOp,
+                                   ttg::LocalAtomicScatterRMWOp,
+                                   ttng::CLCLoadResultOp,
+                                   ttng::CLCQueryCancelOp,
+                                   tti::ExperimentalLocalGatherOp>(nested)
                            ? WalkResult::interrupt()
                            : WalkResult::advance();
               })
@@ -5002,6 +5007,10 @@ void insertAsyncComm(
                   insertTarget->getLoc(), tileToken, tileBufIdx,
                   WSBarrierAttr::forDstTask(funcOp.getContext(),
                                             masterChannel->relation.first)
+                      .withGuardedBufferIds(funcOp.getContext(),
+                                            getGuardedBufferIds(masterChannel,
+                                                                tokenMap,
+                                                                bufferMap))
                       .build(funcOp.getContext()));
           if (readsGenerically)
             tileReleaseOp->setAttr(ttng::kFenceGenericReadsAttrName,
