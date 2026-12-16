@@ -1120,4 +1120,93 @@ tt.func public @sibling_partition_single_stage(
   tt.return
 }
 
+
+// A late arrive that forwards data the partition wrote (local_store, then
+// arrive) is checked like a late load: here the producer partition forwards
+// a converted bias at stage 3 while its stage-0 operand load waits on a 2-slot
+// ring, whose release can need that forwarded bias. Stages 1 and 2 are empty,
+// so the loop drops them.
+
+// CHECK-LABEL: @late_forwarding_arrive_restaged
+// CHECK: scf.for
+// CHECK: ttng.arrive_barrier {{.*}}loop.stage = 1
+// CHECK: tt.scheduled_max_stage = 1
+tt.func public @late_forwarding_arrive_restaged(
+    %a_desc: !tt.tensordesc<128x64xbf16, #shared>,
+    %a_bars: !ttg.memdesc<2x1xi64, #bar, #smem, mutable>,
+    %a_full: !ttg.memdesc<2x1xi64, #bar, #smem, mutable>,
+    %a_bufs: !ttg.memdesc<2x128x64xbf16, #shared, #smem, mutable>,
+    %fwd_bars: !ttg.memdesc<1x1xi64, #bar, #smem, mutable>,
+    %fwd_full: !ttg.memdesc<1x1xi64, #bar, #smem, mutable>,
+    %fwd_bufs: !ttg.memdesc<1x32xbf16, #shared1d, #smem, mutable>,
+    %val: tensor<32xbf16, #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>>,
+    %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %true = arith.constant true
+  // expected-remark @below {{removed unused stages of warp-specialized partition loop (4 -> 2 stages): stage skew 3 of ttng.arrive_barrier exceeded its ring reuse distance}}
+  scf.for %i = %c0 to %n step %c1 : i32 {
+    %slot = arith.remsi %i, %c2 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
+    %phase = arith.andi %i, %c1 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
+    %empty = ttg.memdesc_index %a_bars[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %empty, %phase {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %full = ttg.memdesc_index %a_full[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %buf = ttg.memdesc_index %a_bufs[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x128x64xbf16, #shared, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %a_desc[%i, %c0] %buf, %full, %true {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !tt.tensordesc<128x64xbf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    %fempty = ttg.memdesc_index %fwd_bars[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %fempty, %phase {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %fbuf = ttg.memdesc_index %fwd_bufs[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x32xbf16, #shared1d, #smem, mutable> -> !ttg.memdesc<32xbf16, #shared1d, #smem, mutable>
+    ttg.local_store %val, %fbuf {loop.cluster = 0 : i32, loop.stage = 3 : i32} : tensor<32xbf16, #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>> -> !ttg.memdesc<32xbf16, #shared1d, #smem, mutable>
+    %ffull = ttg.memdesc_index %fwd_full[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.arrive_barrier %ffull, 1 {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  } {tt.scheduled_max_stage = 3 : i32, tt.warp_specialize}
+  tt.return
+}
+
+// The same forwarding arrive with other latency ops at stages 1 and 2: no
+// empty stage to drop, so the loop is not pipelined.
+
+// CHECK-LABEL: @late_forwarding_arrive_not_pipelined
+// CHECK: scf.for
+// CHECK-NOT: loop.stage = 1
+// CHECK: tt.scheduled_max_stage = 0
+tt.func public @late_forwarding_arrive_not_pipelined(
+    %a_desc: !tt.tensordesc<128x64xbf16, #shared>,
+    %a_bars: !ttg.memdesc<2x1xi64, #bar, #smem, mutable>,
+    %a_full: !ttg.memdesc<2x1xi64, #bar, #smem, mutable>,
+    %a_bufs: !ttg.memdesc<2x128x64xbf16, #shared, #smem, mutable>,
+    %fwd_bars: !ttg.memdesc<1x1xi64, #bar, #smem, mutable>,
+    %fwd_full: !ttg.memdesc<1x1xi64, #bar, #smem, mutable>,
+    %fwd_bufs: !ttg.memdesc<1x32xbf16, #shared1d, #smem, mutable>,
+    %other_bars: !ttg.memdesc<1x1xi64, #bar, #smem, mutable>,
+    %val: tensor<32xbf16, #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>>,
+    %n: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c2 = arith.constant 2 : i32
+  %true = arith.constant true
+  // expected-remark @below {{not pipelining warp-specialized partition loop: stage skew 3 of ttng.arrive_barrier exceeds ring reuse distance 2}}
+  scf.for %i = %c0 to %n step %c1 : i32 {
+    %slot = arith.remsi %i, %c2 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
+    %phase = arith.andi %i, %c1 {loop.cluster = 1 : i32, loop.stage = 0 : i32} : i32
+    %empty = ttg.memdesc_index %a_bars[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %empty, %phase {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %full = ttg.memdesc_index %a_full[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %buf = ttg.memdesc_index %a_bufs[%slot] {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !ttg.memdesc<2x128x64xbf16, #shared, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %a_desc[%i, %c0] %buf, %full, %true {loop.cluster = 1 : i32, loop.stage = 0 : i32} : !tt.tensordesc<128x64xbf16, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    %obar = ttg.memdesc_index %other_bars[%c0] {loop.cluster = 1 : i32, loop.stage = 1 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %obar, %phase {loop.cluster = 1 : i32, loop.stage = 1 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %obar2 = ttg.memdesc_index %other_bars[%c0] {loop.cluster = 1 : i32, loop.stage = 2 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %obar2, %phase {loop.cluster = 1 : i32, loop.stage = 2 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %fempty = ttg.memdesc_index %fwd_bars[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.wait_barrier %fempty, %phase {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    %fbuf = ttg.memdesc_index %fwd_bufs[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x32xbf16, #shared1d, #smem, mutable> -> !ttg.memdesc<32xbf16, #shared1d, #smem, mutable>
+    ttg.local_store %val, %fbuf {loop.cluster = 0 : i32, loop.stage = 3 : i32} : tensor<32xbf16, #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>> -> !ttg.memdesc<32xbf16, #shared1d, #smem, mutable>
+    %ffull = ttg.memdesc_index %fwd_full[%c0] {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1x1xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.arrive_barrier %ffull, 1 {loop.cluster = 0 : i32, loop.stage = 3 : i32} : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+  } {tt.scheduled_max_stage = 3 : i32, tt.warp_specialize}
+  tt.return
+}
+
 }
