@@ -105,8 +105,10 @@
 
     qk_scale = SM_SCALE
     # Scores reach exp2 in base-2 units through SCORE_TO_LOG2. FOLD_SCALE (an
-    # identity score_mod) folds SM_SCALE into that constant, which rounds
-    # differently from scaling first, so it is off unless enabled.
+    # identity score_mod) folds SM_SCALE into that constant (the row max
+    # commutes with a positive scale); EXP2_FMA applies it with one FMA instead
+    # of a multiply and a subtract (FP contraction is off in this build). Both
+    # round differently from scaling first, so they are off unless enabled.
     FOLD_SCALE: tl.constexpr = SCORE_MOD_IS_IDENTITY and SM_SCALE > 0
     if FOLD_SCALE:
         SCORE_TO_LOG2: tl.constexpr = SM_SCALE * RCP_LN2
@@ -166,7 +168,7 @@
                 mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
             post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
             m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                       ROWS_GUARANTEED_SAFE)
+                                                       ROWS_GUARANTEED_SAFE, EXP2_FMA)
             for _sn in range(0, block_n_end - 1):
                 wait = tlx.async_load_wait_group(0)
                 row3 = flex_tile_row(kv_indices, _sn + 3, block_n_end, last_kv, SPARSE_KV_BLOCK_SIZE,
@@ -220,7 +222,7 @@
                     mask_mod_output = tl.where(offs_n[None, :] < KV_LEN, mask_mod_output, False)
                 post_mod_scores = tl.where(mask_mod_output, post_mod_scores, float("-inf"))
                 m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                           ROWS_GUARANTEED_SAFE)
+                                                           ROWS_GUARANTEED_SAFE, EXP2_FMA)
                 row1 = row2
                 row2 = row3
             wait = tlx.async_load_wait_group(0)
@@ -371,7 +373,7 @@
                 if not IS_DIVISIBLE:
                     post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
                 m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                           ROWS_GUARANTEED_SAFE)
+                                                           ROWS_GUARANTEED_SAFE, EXP2_FMA)
                 for _sn in range(0, fblock_n_end - 1):
                     wait = tlx.async_load_wait_group(0)
                     row3 = flex_tile_row(fkv_indices, _sn + 3, fblock_n_end, last_fkv, SPARSE_KV_BLOCK_SIZE,
@@ -414,7 +416,7 @@
                     if not IS_DIVISIBLE:
                         post_mod_scores = tl.where(offs_n[None, :] < KV_LEN, post_mod_scores, float("-inf"))
                     m_i, p, alpha, advance = flex_lazy_softmax(post_mod_scores, m_i, SCORE_TO_LOG2, LAZY_T,
-                                                               ROWS_GUARANTEED_SAFE)
+                                                               ROWS_GUARANTEED_SAFE, EXP2_FMA)
                     row1 = row2
                     row2 = row3
                 wait = tlx.async_load_wait_group(0)
@@ -539,7 +541,7 @@
 
 @triton.jit
 def flex_lazy_softmax(scores, m_i, SCORE_TO_LOG2: tl.constexpr, THRESHOLD: tl.constexpr,
-                      ROWS_GUARANTEED_SAFE: tl.constexpr):
+                      ROWS_GUARANTEED_SAFE: tl.constexpr, EXP2_FMA: tl.constexpr):
     # m_i is kept in base-2 units. Returns the new frame, P, the frame
     # correction alpha and the rows whose frame advanced.
     m_blk = tl.max(scores, 1) * SCORE_TO_LOG2
@@ -554,7 +556,10 @@ def flex_lazy_softmax(scores, m_i, SCORE_TO_LOG2: tl.constexpr, THRESHOLD: tl.co
         m_sub = tl.where(m_ref == float("-inf"), 0.0, m_ref)
     else:
         m_sub = m_ref
-    p = tl.math.exp2(scores * SCORE_TO_LOG2 - m_sub[:, None])
+    if EXP2_FMA:
+        p = tl.math.exp2(tl.fma(scores, SCORE_TO_LOG2, -m_sub[:, None]))
+    else:
+        p = tl.math.exp2(scores * SCORE_TO_LOG2 - m_sub[:, None])
     alpha = tl.math.exp2(m_i - m_sub)
     return m_ref, p, alpha, advance
 
