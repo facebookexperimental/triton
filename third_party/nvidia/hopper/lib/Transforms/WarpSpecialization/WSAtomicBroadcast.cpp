@@ -33,9 +33,13 @@
 
 #include "CodePartitionUtility.h"
 #include "WarpSpecializationPipeline.h"
+#include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -249,7 +253,8 @@ static LogicalResult transformAtomic(triton::FuncOp funcOp,
 // diverge -> deadlock. This is the exact analogue of the atomic tile-counter
 // handled above, so we handle it the same way: run the fetch once in the owner
 // (producer) partition and broadcast the decoded results to every partition
-// through SMEM slots. The owner-local CLC completion barrier is materialized
+// through SMEM (one packed slot for the valid flag and up to two coordinates).
+// The owner-local CLC completion barrier is materialized
 // later by the `clc-materialize` pass (which runs after AutoWS).
 //===--------------------------------------------------------------------===//
 
@@ -287,11 +292,10 @@ static CLCWSCase classifyCLC(ttng::CLCReadOp readOp, scf::WhileOp &whileOut) {
 // unsplat in all partitions). Mirrors the atomic case; the store/load edge
 // becomes SMEM channels in doCodePartition. `b`'s insertion point must be
 // after the scalar's producer.
-static Value broadcastScalarThroughSmem(triton::FuncOp funcOp,
-                                        OpBuilderWithAsyncTaskIds &b,
-                                        AsyncTaskId owner,
-                                        ArrayRef<AsyncTaskId> allParts,
-                                        Value scalar, Location loc) {
+static Value
+broadcastScalarThroughSmem(triton::FuncOp funcOp, OpBuilderWithAsyncTaskIds &b,
+                           AsyncTaskId owner, ArrayRef<AsyncTaskId> allParts,
+                           Value scalar, Location loc, int depth = 1) {
   MLIRContext *ctx = funcOp.getContext();
   Type origTy = scalar.getType();
 
@@ -314,9 +318,15 @@ static Value broadcastScalarThroughSmem(triton::FuncOp funcOp,
   auto slotEnc = ttg::SwizzledSharedEncodingAttr::get(ctx, 1, 1, 1, {0}, cga);
   auto slotTy = ttg::MemDescType::get({1}, transportTy, slotEnc, smem,
                                       /*mutableMemory=*/true);
-  Value slot = ttg::LocalAllocOp::create(
+  auto slotAlloc = ttg::LocalAllocOp::create(
       fb, NameLoc::get(StringAttr::get(ctx, "clc_bcast_slot"), loc), slotTy,
       Value());
+  // depth > 1: the owner can publish the next tile id before the slowest
+  // consumer (the epilogue) has read the current one.
+  if (depth > 1)
+    slotAlloc->setAttr(kAtomicBroadcastCopiesAttrName,
+                       fb.getI32IntegerAttr(depth));
+  Value slot = slotAlloc;
 
   int numWarps = ttg::lookupNumWarps(funcOp);
   int threadsPerWarp = ttg::TritonGPUDialect::getThreadsPerWarp(
@@ -347,10 +357,11 @@ static Value broadcastScalarThroughSmem(triton::FuncOp funcOp,
   return unsplat;
 }
 
-// Transform: run the CLC fetch once in the owner partition and broadcast each
-// loop-carried decoded result to every partition.
+// Transform: run the CLC fetch once in the owner partition and broadcast its
+// loop-carried decoded results to every partition, packed into one slot when
+// they fit.
 static LogicalResult transformCLC(triton::FuncOp funcOp, ttng::CLCReadOp readOp,
-                                  scf::WhileOp whileOp) {
+                                  scf::WhileOp whileOp, int depth) {
   MLIRContext *ctx = funcOp.getContext();
   SmallVector<AsyncTaskId> allParts = getAllPartitions(whileOp);
   AsyncTaskId owner = getOwnerPartition(whileOp, allParts);
@@ -369,24 +380,156 @@ static LogicalResult transformCLC(triton::FuncOp funcOp, ttng::CLCReadOp readOp,
   OpBuilderWithAsyncTaskIds b(ctx);
   b.setInsertionPointAfter(readOp);
 
-  // Broadcast each loop-carried result; the read's results only feed the yield.
+  // The read's loop-carried results (the valid flag and the used tile
+  // coordinates). Each one broadcast through its own slot costs a full
+  // wait/store/arrive/load handshake on the owner's critical path between two
+  // tiles, so pack them into one 64-bit slot: bit 63 = valid, then up to two
+  // coordinates of 31 bits each (CTA ids are < 2^31).
+  SmallVector<std::pair<Value, int>> carried;
   for (Value res : readOp.getResults()) {
-    int yieldIdx = -1;
     for (auto [i, v] : llvm::enumerate(yieldOp.getOperands()))
       if (v == res) {
-        yieldIdx = i;
+        carried.push_back({res, (int)i});
         break;
       }
-    if (yieldIdx < 0)
-      continue; // not loop-carried (e.g. an unused/DCE'd coordinate)
-    Value bcast =
-        broadcastScalarThroughSmem(funcOp, b, owner, allParts, res, loc);
-    yieldOp->setOperand(yieldIdx, bcast);
+  }
+  // clc_read returns (i1 valid, i32 x, i32 y, i32 z).
+  auto isI1 = [](Value v) { return v.getType().isInteger(1); };
+  int numCoords =
+      llvm::count_if(carried, [&](auto &p) { return !isI1(p.first); });
+  bool canPack = carried.size() > 1 && numCoords <= 2;
+  if (!canPack) {
+    for (auto [res, yieldIdx] : carried) {
+      Value bcast = broadcastScalarThroughSmem(funcOp, b, owner, allParts, res,
+                                               loc, depth);
+      yieldOp->setOperand(yieldIdx, bcast);
+    }
+    return success();
+  }
+  Type i64 = b.getI64Type();
+  b.setAsynTaskIdsFromArray({owner});
+  // Constants take the builder's current task ids (owner, then all).
+  auto c64 = [&](int64_t v) {
+    return b
+        .createWithAsyncTaskIds<arith::ConstantOp>(loc, i64,
+                                                   b.getI64IntegerAttr(v))
+        .getResult();
+  };
+  Value packed;
+  int coordSlot = 0;
+  for (auto [res, yieldIdx] : carried) {
+    Value ext =
+        b.createWithAsyncTaskIds<arith::ExtUIOp>(loc, i64, res).getResult();
+    int shift = isI1(res) ? 63 : 31 * coordSlot++;
+    if (shift)
+      ext = b.createWithAsyncTaskIds<arith::ShLIOp>(loc, ext, c64(shift))
+                .getResult();
+    packed = packed ? b.createWithAsyncTaskIds<arith::OrIOp>(loc, packed, ext)
+                          .getResult()
+                    : ext;
+  }
+  Value bcast = broadcastScalarThroughSmem(funcOp, b, owner, allParts, packed,
+                                           loc, depth);
+  b.setAsynTaskIdsFromArray(allParts);
+  coordSlot = 0;
+  for (auto [res, yieldIdx] : carried) {
+    Value v;
+    if (isI1(res)) {
+      v = b.createWithAsyncTaskIds<arith::ShRUIOp>(loc, bcast, c64(63))
+              .getResult();
+    } else {
+      int shift = 31 * coordSlot++;
+      v = shift
+              ? b.createWithAsyncTaskIds<arith::ShRUIOp>(loc, bcast, c64(shift))
+                    .getResult()
+              : bcast;
+      v = b.createWithAsyncTaskIds<arith::AndIOp>(loc, v, c64(0x7fffffff))
+              .getResult();
+    }
+    v = b.createWithAsyncTaskIds<arith::TruncIOp>(loc, res.getType(), v)
+            .getResult();
+    yieldOp->setOperand(yieldIdx, v);
   }
   return success();
 }
 
 } // namespace
+
+// A pre-loop atomic whose result feeds the warp-specialized loop is tagged with
+// every partition, so it would be classified below as an unsupported replicated
+// atomic and WS would bail. It only has to run once, before the loop: untag it
+// so it stays ahead of ttg.warp_specialize and its result reaches the
+// partitions as a capture.
+static LogicalResult
+untagPreLoopAtomics(triton::FuncOp funcOp,
+                    SmallVectorImpl<tt::AtomicRMWOp> &handled) {
+  Block &body = funcOp.getBody().front();
+  Operation *wsLoop = nullptr;
+  for (Operation &op : body)
+    if (isa<scf::ForOp, scf::WhileOp>(op) &&
+        op.hasAttr(tt::kWarpSpecializeAttrName)) {
+      wsLoop = &op;
+      break;
+    }
+  if (!wsLoop)
+    return success();
+  // Check every candidate before touching the IR, so a reject leaves the
+  // function unchanged. A candidate accepted earlier is untagged below and
+  // stays ahead of the loop, so later candidates may follow or read it.
+  SmallVector<tt::AtomicRMWOp> candidates;
+  auto isCandidate = [&](Operation *op) {
+    auto atomic = dyn_cast<tt::AtomicRMWOp>(op);
+    return atomic && llvm::is_contained(candidates, atomic);
+  };
+  auto operandSlice = [](tt::AtomicRMWOp atomicOp) {
+    SetVector<Operation *> slice;
+    BackwardSliceOptions opts;
+    opts.inclusive = false;
+    (void)getBackwardSlice(atomicOp.getOperation(), &slice, opts);
+    return slice;
+  };
+  for (tt::AtomicRMWOp atomicOp :
+       llvm::to_vector(body.getOps<tt::AtomicRMWOp>())) {
+    if (!atomicOp->isBeforeInBlock(wsLoop) ||
+        getAsyncTaskIds(atomicOp).size() < 2)
+      continue;
+    // Earlier ops that move into the partitions would run after the atomic.
+    for (Operation *op = &body.front(); op != atomicOp; op = op->getNextNode())
+      if (!getAsyncTaskIds(op).empty() && !isMemoryEffectFree(op) &&
+          !isCandidate(op)) {
+        LDBG(
+            "reject: pre-loop atomic follows a partition op with side effects");
+        return failure();
+      }
+    // Operand defs that move into the partitions must be pure to be cloned.
+    for (Operation *op : operandSlice(atomicOp))
+      if (!getAsyncTaskIds(op).empty() && !isCandidate(op) &&
+          (!isMemoryEffectFree(op) || op->getNumRegions())) {
+        LDBG("reject: pre-loop atomic reads a non-pure partition op");
+        return failure();
+      }
+    candidates.push_back(atomicOp);
+  }
+  // Clone the operand defs that move into the partitions next to each atomic,
+  // then untag the atomic.
+  for (tt::AtomicRMWOp atomicOp : candidates) {
+    IRMapping mapping;
+    OpBuilder b(atomicOp);
+    for (Operation *op : operandSlice(atomicOp)) {
+      if (getAsyncTaskIds(op).empty())
+        continue;
+      Operation *clone = b.clone(*op, mapping);
+      clone->removeAttr(kAsyncTaskIdAttrName);
+      clone->removeAttr(tt::gpu::kPartitionAttrName);
+    }
+    for (OpOperand &operand : atomicOp->getOpOperands())
+      operand.set(mapping.lookupOrDefault(operand.get()));
+    atomicOp->removeAttr(kAsyncTaskIdAttrName);
+    atomicOp->removeAttr(tt::gpu::kPartitionAttrName);
+    handled.push_back(atomicOp);
+  }
+  return success();
+}
 
 // Entry point: handle every cross-partition, run-once, loop-carried "claim the
 // next tile" producer in a dynamic-persistent kernel. Two kinds share the exact
@@ -403,9 +546,33 @@ static LogicalResult transformCLC(triton::FuncOp funcOp, ttng::CLCReadOp readOp,
 // of truth for the reject teardown shared with the other AutoWS bail-outs.
 LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
                                      int tilePrefetchDepth) {
+  SmallVector<tt::AtomicRMWOp> outsideHandled;
+  if (failed(untagPreLoopAtomics(funcOp, outsideHandled)))
+    return failure();
+
+  // A persistent while's own `tt.tile_prefetch_depth` (`tl.condition(...,
+  // tile_prefetch_depth=)`) overrides the global option for that loop.
+  bool badDepth = false;
+  auto loopTilePrefetchDepth = [&](scf::WhileOp whileOp) {
+    if (auto attr =
+            whileOp->getAttrOfType<IntegerAttr>("tt.tile_prefetch_depth")) {
+      int64_t v = attr.getInt();
+      if (v < 1 || v > 64) {
+        whileOp.emitError("tt.tile_prefetch_depth must be in [1, 64], got ")
+            << v;
+        badDepth = true;
+        return 1;
+      }
+      return (int)v;
+    }
+    return tilePrefetchDepth;
+  };
   // Atomic global tile counter.
   SmallVector<tt::AtomicRMWOp> atomics;
-  funcOp.walk([&](tt::AtomicRMWOp op) { atomics.push_back(op); });
+  funcOp.walk([&](tt::AtomicRMWOp op) {
+    if (!llvm::is_contained(outsideHandled, op))
+      atomics.push_back(op);
+  });
   for (auto atomicOp : atomics) {
     scf::WhileOp whileOp;
     switch (classifyAtomic(atomicOp, whileOp)) {
@@ -415,8 +582,8 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this atomic shape. Skipping.");
       return failure();
     case AtomicWSCase::Transform:
-      if (failed(
-              transformAtomic(funcOp, atomicOp, whileOp, tilePrefetchDepth))) {
+      if (failed(transformAtomic(funcOp, atomicOp, whileOp,
+                                 loopTilePrefetchDepth(whileOp)))) {
         LDBG("atomic broadcast transform failed; skipping WS.");
         return failure();
       }
@@ -436,13 +603,16 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this CLC fetch. Skipping.");
       return failure();
     case CLCWSCase::Transform:
-      if (failed(transformCLC(funcOp, readOp, whileOp))) {
+      if (failed(transformCLC(funcOp, readOp, whileOp,
+                              loopTilePrefetchDepth(whileOp)))) {
         LDBG("CLC broadcast transform failed; skipping WS.");
         return failure();
       }
       break;
     }
   }
+  if (badDepth)
+    return failure();
   return success();
 }
 
