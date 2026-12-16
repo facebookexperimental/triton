@@ -344,3 +344,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %r : tensor<8x32xi8, #blocked>
   }
 }
+
+// -----
+
+#nvmma_32 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A noinline helper may be called from a loop, so its creates keep their own
+  // release and acquire.
+  // CHECK-LABEL: make_tensor_descriptor_in_helper
+  tt.func private @make_tensor_descriptor_in_helper(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}) -> (!tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>) attributes {noinline = true} {
+    %c1_i64 = arith.constant 1 : i64
+    %0 = arith.extsi %arg4 : i32 to i64
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    // CHECK: ttng.tensormap_create
+    // CHECK-NOT: release
+    // CHECK-SAME: : (
+    // CHECK-NEXT: ttng.tensormap_fenceproxy_acquire
+    %1 = tt.make_tensor_descriptor %arg0, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    %2 = tt.make_tensor_descriptor %arg1, [%arg3, %arg4], [%0, %c1_i64] : !tt.ptr<i8>, !tt.tensordesc<8x32xi8, #nvmma_32>
+    tt.return %1, %2 : !tt.tensordesc<8x32xi8, #nvmma_32>, !tt.tensordesc<8x32xi8, #nvmma_32>
+  }
+}
