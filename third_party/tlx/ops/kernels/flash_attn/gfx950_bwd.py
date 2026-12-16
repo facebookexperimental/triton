@@ -4268,8 +4268,8 @@ class _D128InterleavedDispatch:
     peel_causal: bool = False
     bf16_kv_partials: bool = False
     disable_unclustered_high_rp_reschedule: bool = False
-    # Causal MHA1K folded owners can initialize dQ and fuse its conversion. Automatic dispatch leaves this off:
-    # on the AMD codegen LLVM the fused owner kernel spills 29 VGPRs and runs 0.91x of plain dQ atomics.
+    # Causal MHA1K folded owners initialize dQ and fuse its conversion; automatic dispatch enables this for
+    # that shape only.
     owner_dq: bool = False
 
 
@@ -8256,7 +8256,8 @@ def _attn_bwd_dkdv_dq_d128_gqa_folded_kernel(
         # Use the standalone converter's measured 128-row tile.
         for convert_tile in range(N // 128):
             _attn_bwd_dq_native_optimized_convert_impl(DQ_ACC, DQ_ACC, N, D, 128,
-                                                       owner_coordinates=(convert_tile, owner), INPLACE=True)
+                                                       owner_coordinates=(convert_tile, owner), INPLACE=True,
+                                                       OPAQUE_COORDINATES=True)
 
 
 @triton.jit
@@ -8322,6 +8323,12 @@ def _attn_bwd_store_kv_staged(x, PTR, base, q_buffers, do_buffers):
 
 
 @triton.jit
+def _attn_bwd_opaque_i32(x):
+    """Copy x through a side-effecting move that LLVM cannot hoist."""
+    return tl.inline_asm_elementwise("v_mov_b32 $0, $1", "=v,v", [x], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
 def _attn_bwd_dq_native_optimized_convert_impl(
     DQ_ACC,
     DQ,
@@ -8331,8 +8338,13 @@ def _attn_bwd_dq_native_optimized_convert_impl(
     WIDE_LOADS: tl.constexpr = False,
     owner_coordinates=None,
     INPLACE: tl.constexpr = False,
+    OPAQUE_COORDINATES: tl.constexpr = False,
 ):
-    """Restore the logical [M,D] order of native-swizzled BF16 dQ."""
+    """Restore the logical [M,D] order of native-swizzled BF16 dQ.
+
+    OPAQUE_COORDINATES keeps the lane coordinates inside a fused conversion. LLVM would otherwise hoist them to
+    the kernel entry, where they stay live across the main loop and make it spill.
+    """
     if INPLACE:
         tl.static_assert(D == 128 and BLOCK_M == 128)
         # Each wave owns complete 16-row groups in both address orders.
@@ -8414,6 +8426,9 @@ def _attn_bwd_dq_native_optimized_convert_impl(
     native_m = tile_m_base + (tlx.rematerialized_range(0, BLOCK_M, 110, placement=pid_m) if INPLACE else tl.arange(
         0, BLOCK_M))
     native_d = (tlx.rematerialized_range(0, D, 111, placement=pid_m) if INPLACE else tl.arange(0, D))
+    if OPAQUE_COORDINATES:
+        native_m = _attn_bwd_opaque_i32(native_m)
+        native_d = _attn_bwd_opaque_i32(native_d)
     local_m = native_m & 15
     tile_m = native_m - local_m
     d_swizzled = ((native_d & 1)
@@ -8438,6 +8453,10 @@ def _attn_bwd_dq_native_optimized_convert_impl(
     store_m = tile_m_base + (tlx.rematerialized_range(0, BLOCK_M, 112, placement=pid_m) if INPLACE else tl.arange(
         0, BLOCK_M))
     store_d = (tlx.rematerialized_range(0, D, 113, placement=pid_m) if INPLACE else tl.arange(0, D))
+    if OPAQUE_COORDINATES:
+        store_m = _attn_bwd_opaque_i32(store_m)
+        # Restore the contiguity the asm hides, or the stores split into 2-byte writes.
+        store_d = tl.max_contiguous(tl.multiple_of(_attn_bwd_opaque_i32(store_d), D), D)
     store_offsets = (store_m[:, None] * D + store_d[None, :]).to(tl.int32)
     if INPLACE:
         # Complete all native reads before any wave overwrites this tile.
@@ -10439,6 +10458,7 @@ def _select_optimized_d128_interleaved_dispatch(shape=None, causal=False, split_
                   _attn_bwd_dkdv_dq_d128_gqa_bm32_kernel if long_gqa else _attn_bwd_dkdv_dq_d128_gqa_optimized_kernel)
     return _D128InterleavedDispatch(
         main_entry=main_entry,
+        owner_dq=folded_causal and shape == (16, 16, 16, 1024, 128),
         block_m=32 if long_gqa else 16,
         block_n=256,
         num_warps=4,

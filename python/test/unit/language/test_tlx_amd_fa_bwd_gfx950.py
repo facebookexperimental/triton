@@ -4198,6 +4198,8 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
     }[entry]
     assert dispatch.main_entry is expected_entry
     assert dispatch.split_q == expected_split
+    # Automatic dispatch fuses the dQ conversion into the folded owners only for causal MHA1K.
+    assert dispatch.owner_dq is (entry.startswith("folded") and shape == (16, 16, 16, 1024, 128))
 
     gradients = fa_backward(q, k, v, out, grad_out, lse, head_dim**-0.5, causal, split_q=split_q)
 
@@ -4205,7 +4207,7 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
     main.assert_called_once()
     preprocess_args, preprocess_kwargs = preprocess.call_args
     preprocess_kwargs = dict(preprocess_kwargs)
-    owner_output = causal and entry == "folded-owner" and shape == (16, 16, 16, 1024, 128)
+    owner_output = causal and entry.startswith("folded") and shape == (16, 16, 16, 1024, 128)
     inplace_output = causal and shape == (16, 16, 16, 16384, 128)
     assert (gradients[0] is main.call_args.args[6]) is (owner_output or inplace_output)
     dq_tail_acc = main.call_args.kwargs["dq_tail_acc"]
@@ -4245,7 +4247,8 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
 
 
 def _force_owner_d128_dispatch(monkeypatch):
-    # Automatic dispatch never selects the owner-dQ route; tests reach it through a forced dispatch.
+    # Automatic dispatch selects the owner-dQ route for causal MHA1K; forcing it keeps
+    # these tests independent of that choice.
     select = amd_fa_bwd._select_optimized_d128_interleaved_dispatch
     monkeypatch.setattr(amd_fa_bwd, "_select_optimized_d128_interleaved_dispatch",
                         lambda *args, **kwargs: replace(select(*args, **kwargs), owner_dq=True))
