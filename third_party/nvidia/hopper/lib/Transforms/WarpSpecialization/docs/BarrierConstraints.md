@@ -298,6 +298,13 @@ before the existing tmem_load sinking. Four steps:
    accepted by the same channel-graph or ordered-region safety rules. See
    [WS Barrier Location Unification](WSBarrierLocationUnification.md).
 
+5. **`triton-nvidia-unify-ws-barrier-locations`** — In the following pass,
+   identify AutoWS TMA-ready and TMEM-ready waits whose load chains meet at the
+   same consumer. Raise the later wait beside the earlier wait only when the
+   crossed range contains load preparation, broadcast/cast work, and barriers
+   accepted by the same channel-graph or ordered-region safety rules. See
+   [WS Barrier Location Unification](WSBarrierLocationUnification.md).
+
 ### `canAdvanceWSBarrier`
 
 ```cpp
