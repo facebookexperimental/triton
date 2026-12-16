@@ -513,7 +513,7 @@ class HIPOptions:
     # Compute each LDS address whose constant offset is 64 KiB or more (too large
     # for the 16-bit DS immediate) once, outside loops, instead of with a VALU
     # add at every access. TRITON_HIP_ANCHOR_LDS_BASES enables it for every
-    # kernel.
+    # kernel. Only tested on gfx1250.
     anchor_lds_bases: bool = False
 
     # Cache-keyed, per-kernel schedule-group-barrier planning. Keep this name
