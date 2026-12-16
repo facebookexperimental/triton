@@ -4239,8 +4239,9 @@ void insertAsyncComm(
                 earlyTokenIt->second.consumerBarriers.find(earlyToken.first);
             if (cbIt != earlyTokenIt->second.consumerBarriers.end()) {
               if (elidedCompletionArrival.contains(earlyChannelForReuseSync))
-                llvm::report_fatal_error(llvm::Twine(
-                    "intra-iteration reuse sync would wait on channel ") +
+                llvm::report_fatal_error(
+                    llvm::Twine(
+                        "intra-iteration reuse sync would wait on channel ") +
                     llvm::Twine(earlyChannelForReuseSync->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
@@ -4308,8 +4309,9 @@ void insertAsyncComm(
                 wrapTokenIt->second.consumerBarriers.find(wrapToken.first);
             if (wcbIt != wrapTokenIt->second.consumerBarriers.end()) {
               if (elidedCompletionArrival.contains(wrapCh))
-                llvm::report_fatal_error(llvm::Twine(
-                    "wrap-around reuse sync would wait on channel ") +
+                llvm::report_fatal_error(
+                    llvm::Twine(
+                        "wrap-around reuse sync would wait on channel ") +
                     llvm::Twine(wrapCh->uniqID) +
                     "'s consumer barrier, but its completion arrival was "
                     "elided by the whole-TMEM-overwrite proof");
@@ -4759,11 +4761,15 @@ void insertAsyncComm(
           } else {
             tileBufIdx = subtiled.addSharedArg(bufferIdx);
           }
-          tileBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
-              insertTarget->getLoc(), tileToken, tileBufIdx,
-              WSBarrierAttr::forDstTask(funcOp.getContext(),
-                                        masterChannel->relation.first)
-                  .build(funcOp.getContext()));
+          auto tileReleaseOp =
+              tileBuilder.createWithAsyncTaskIds<ttnvws::ConsumerReleaseOp>(
+                  insertTarget->getLoc(), tileToken, tileBufIdx,
+                  WSBarrierAttr::forDstTask(funcOp.getContext(),
+                                            masterChannel->relation.first)
+                      .build(funcOp.getContext()));
+          if (readsGenerically)
+            tileReleaseOp->setAttr(ttng::kFenceGenericReadsAttrName,
+                                   builder.getUnitAttr());
           LDBG("create inline ConsumerRelease in SubtiledRegionOp "
                << masterChannel->uniqID << " ");
         } else {
