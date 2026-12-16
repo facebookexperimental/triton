@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync-legacy38 | FileCheck %s
+// RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync | FileCheck %s
 
 // 2-CTA MMAs outside warp specialization. Each CTA waits only for its own TMA
 // loads, but the leader's MMA also reads the peer CTA's tiles.

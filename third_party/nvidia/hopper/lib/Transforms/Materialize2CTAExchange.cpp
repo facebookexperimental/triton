@@ -255,8 +255,7 @@ static std::pair<Value, Value> splitTensor(OpBuilder &builder, Location loc,
       reshapedShape.push_back(size);
     }
   }
-  Value reshaped = tt::ReshapeOp::create(builder, loc, reshapedShape, source,
-                                         /*allowReorder=*/false);
+  Value reshaped = tt::ReshapeOp::create(builder, loc, reshapedShape, source);
 
   SmallVector<int32_t> order;
   for (unsigned dim = 0; dim < reshapedShape.size(); ++dim)
@@ -535,6 +534,7 @@ static LogicalResult materializeGather(ttng::TwoCTAPeerGatherOp gather,
     if (failed(stagingBarrierId))
       return gather.emitError(
           "no named-barrier slot remains for the 2-CTA staging rendezvous");
+    // release/3.8.x named-barrier ops take a raw i32 id.
     Value stagingBarrier =
         arith::ConstantIntOp::create(builder, loc, *stagingBarrierId, 32);
     int numThreads =
