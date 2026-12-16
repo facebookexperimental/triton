@@ -61,6 +61,10 @@ permissions:
 jobs:
   build:
     runs-on: 32-core-ubuntu
+    container: quay.io/pypa/manylinux_2_28_x86_64:latest
+    defaults:
+      run:
+        shell: bash
     # Up to 90 minutes waiting for another producer, then 90 minutes to build.
     timeout-minutes: 180
     outputs:
@@ -118,10 +122,11 @@ jobs:
           ref: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
           submodules: recursive
 
+      - name: Configure Git for the source checkout
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
+        run: echo '/opt/python/cp312-cp312/bin' >> "$GITHUB_PATH"
 
       - name: Install wheel cache tools
         run: |
@@ -146,9 +151,7 @@ jobs:
 
       - name: Install build tools
         if: steps.cache.outputs.hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld ccache
+        run: dnf install -y clang lld ccache
 
       - name: Restore ccache
         if: steps.cache.outputs.hit != 'true'
@@ -156,10 +159,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/fbtriton-ccache
-          key: ccache-build-wheel-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repository || github.repository }}-${{ steps.checkout.outputs.commit }}
+          key: ccache-build-wheel-manylinux_2_28-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repository || github.repository }}-${{ steps.checkout.outputs.commit }}
           restore-keys: |
-            ccache-build-wheel-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repository || github.repository }}-
-            ccache-build-wheel-${{ runner.os }}-${{ runner.arch }}-
+            ccache-build-wheel-manylinux_2_28-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repository || github.repository }}-
+            ccache-build-wheel-manylinux_2_28-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Compute build dependency cache keys
         if: steps.cache.outputs.hit != 'true'
@@ -203,22 +206,33 @@ jobs:
           path: |
             ~/.triton/llvm
             ~/.triton/amd
-          key: ${{ runner.os }}-${{ runner.arch }}-llvm-${{ steps.cache-key.outputs.llvm }}-amd-${{ steps.cache-key.outputs.amd }}
+          key: manylinux_2_28-${{ runner.os }}-${{ runner.arch }}-llvm-${{ steps.cache-key.outputs.llvm }}-amd-${{ steps.cache-key.outputs.amd }}
 
       - name: Set up build environment
         if: steps.cache.outputs.hit != 'true'
         env:
           VIRTUAL_ENV: ${{ runner.temp }}/triton-build-venv
         run: |
-          uv venv --python 3.12 "${VIRTUAL_ENV}"
+          uv venv --python "${WHEEL_CACHE_PYTHON}" "${VIRTUAL_ENV}"
           uv pip install -r python/requirements.txt
           echo "VIRTUAL_ENV=${VIRTUAL_ENV}" >> "$GITHUB_ENV"
           echo "${VIRTUAL_ENV}/bin" >> "$GITHUB_PATH"
 
       - name: Build wheel
         if: steps.cache.outputs.hit != 'true'
+        run: uv build --wheel --no-build-isolation --out-dir raw-dist/
+
+      - name: Repair wheel for manylinux_2_28
+        if: steps.cache.outputs.hit != 'true'
+        shell: bash
         run: |
-          uv build --wheel --no-build-isolation --out-dir dist/
+          shopt -s nullglob
+          wheels=(raw-dist/*.whl)
+          if [[ ${#wheels[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one Triton wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          auditwheel repair --plat manylinux_2_28_x86_64 --exclude libtriton.so -w dist/ "${wheels[0]}"
           ls -lh dist/
 
       - name: Save build dependencies
