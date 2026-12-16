@@ -232,3 +232,73 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     tt.return
   }
 }
+
+// -----
+
+// CHECK: #[[$STAGE:shared[0-9]*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+// CHECK-LABEL: @mixed_radix_convert_default_shared
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<{{[0-9]+}}x32x96xf16, #[[$STAGE]]
+// CHECK: ttg.async_copy_global_to_local
+#src = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0], [0, 32]], lane = [[0, 8], [0, 16], [1, 0], [2, 0], [4, 0]], warp = [[8, 0]], block = [], inputRadices = {register = [2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2], block = []}, outDimSizes = [32, 96]}>
+#dst = #ttg.linear<{register = [[0, 1], [8, 0], [0, 8], [0, 16], [0, 32]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[16, 0]], block = [], inputRadices = {register = [2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2], block = []}, outDimSizes = [32, 96]}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @mixed_radix_convert_default_shared(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %rows = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #src}>>
+    %row = tt.expand_dims %rows {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #src}>> -> tensor<32x1xi32, #src>
+    %stride = arith.constant dense<96> : tensor<32x1xi32, #src>
+    %row_base = arith.muli %row, %stride : tensor<32x1xi32, #src>
+    %row_base_2d = tt.broadcast %row_base : tensor<32x1xi32, #src> -> tensor<32x96xi32, #src>
+    %cols = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32, #ttg.slice<{dim = 0, parent = #src}>>
+    %col = tt.expand_dims %cols {axis = 0 : i32} : tensor<96xi32, #ttg.slice<{dim = 0, parent = #src}>> -> tensor<1x96xi32, #src>
+    %col_2d = tt.broadcast %col : tensor<1x96xi32, #src> -> tensor<32x96xi32, #src>
+    %offset = arith.addi %row_base_2d, %col_2d : tensor<32x96xi32, #src>
+    %p_tile = tt.splat %p : !tt.ptr<f16> -> tensor<32x96x!tt.ptr<f16>, #src>
+    %q_tile = tt.splat %q : !tt.ptr<f16> -> tensor<32x96x!tt.ptr<f16>, #src>
+    %a = tt.addptr %p_tile, %offset : tensor<32x96x!tt.ptr<f16>, #src>, tensor<32x96xi32, #src>
+    %b_src = tt.addptr %q_tile, %offset : tensor<32x96x!tt.ptr<f16>, #src>, tensor<32x96xi32, #src>
+    %b = ttg.convert_layout %b_src : tensor<32x96x!tt.ptr<f16>, #src> -> tensor<32x96x!tt.ptr<f16>, #dst>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %v = tt.load %a : tensor<32x96x!tt.ptr<f16>, #src>
+      %w = ttg.convert_layout %v : tensor<32x96xf16, #src> -> tensor<32x96xf16, #dst>
+      tt.store %b, %w : tensor<32x96x!tt.ptr<f16>, #dst>
+    } {tt.num_stages = 3 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// CHECK: #[[$STAGE:shared[0-9]*]] = #ttg.swizzled_shared<{vec = {{[2-9]|[1-9][0-9]+}}, perPhase = {{[0-9]+}}, maxPhase = {{[0-9]+}}, order = [1, 0]}>
+// CHECK-LABEL: @radix2_convert_swizzled_shared
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<{{[0-9]+}}x32x64xf16, #[[$STAGE]]
+// CHECK: ttg.async_copy_global_to_local
+#src = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0], [0, 32]], lane = [[0, 8], [0, 16], [1, 0], [2, 0], [4, 0]], warp = [[8, 0]], block = []}>
+#dst = #ttg.linear<{register = [[0, 1], [8, 0], [0, 8], [0, 16], [0, 32]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[16, 0]], block = []}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @radix2_convert_swizzled_shared(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %rows = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #src}>>
+    %row = tt.expand_dims %rows {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #src}>> -> tensor<32x1xi32, #src>
+    %stride = arith.constant dense<64> : tensor<32x1xi32, #src>
+    %row_base = arith.muli %row, %stride : tensor<32x1xi32, #src>
+    %row_base_2d = tt.broadcast %row_base : tensor<32x1xi32, #src> -> tensor<32x64xi32, #src>
+    %cols = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #src}>>
+    %col = tt.expand_dims %cols {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #src}>> -> tensor<1x64xi32, #src>
+    %col_2d = tt.broadcast %col : tensor<1x64xi32, #src> -> tensor<32x64xi32, #src>
+    %offset = arith.addi %row_base_2d, %col_2d : tensor<32x64xi32, #src>
+    %p_tile = tt.splat %p : !tt.ptr<f16> -> tensor<32x64x!tt.ptr<f16>, #src>
+    %q_tile = tt.splat %q : !tt.ptr<f16> -> tensor<32x64x!tt.ptr<f16>, #src>
+    %a = tt.addptr %p_tile, %offset : tensor<32x64x!tt.ptr<f16>, #src>, tensor<32x64xi32, #src>
+    %b_src = tt.addptr %q_tile, %offset : tensor<32x64x!tt.ptr<f16>, #src>, tensor<32x64xi32, #src>
+    %b = ttg.convert_layout %b_src : tensor<32x64x!tt.ptr<f16>, #src> -> tensor<32x64x!tt.ptr<f16>, #dst>
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      %v = tt.load %a : tensor<32x64x!tt.ptr<f16>, #src>
+      %w = ttg.convert_layout %v : tensor<32x64xf16, #src> -> tensor<32x64xf16, #dst>
+      tt.store %b, %w : tensor<32x64x!tt.ptr<f16>, #dst>
+    } {tt.num_stages = 3 : i32}
+    tt.return
+  }
+}
