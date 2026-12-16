@@ -5,6 +5,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
@@ -83,6 +84,27 @@ bool isSinkableProducer(Operation *producer, Operation *user) {
   return true;
 }
 
+// A load whose result holds at most this many distinct values per thread stays
+// where it is.
+constexpr unsigned kMaxValuesPerThreadToKeepLoadEarly = 4;
+
+// Sinking a load next to its broadcast user only shortens the live range of
+// the load result. For a small result (e.g. a per-row statistic of shape
+// [BLOCK_M, 1]) that saves a few registers, but it issues the load after
+// everything it sinks past, often the accumulator wait, so the epilogue then
+// stalls on the full global memory latency. Keep such loads in place and sink
+// only the cast/broadcast chain above them. Large results, such as a
+// [1, BLOCK_N] bias row, still sink with their broadcast.
+bool isSmallLoadToKeepEarly(Operation *op) {
+  if (!isa<triton::LoadOp>(op))
+    return false;
+  auto tensorTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+  if (!tensorTy || !tensorTy.getEncoding())
+    return false;
+  return triton::gpu::getUniqueElemsPerThread(tensorTy) <=
+         kMaxValuesPerThreadToKeepLoadEarly;
+}
+
 bool collectSinkableChain(Operation *producer, Operation *user,
                           llvm::SetVector<Operation *> &chain) {
   if (!isSinkableProducer(producer, user)) {
@@ -99,7 +121,7 @@ bool collectSinkableChain(Operation *producer, Operation *user,
   if (isMemoryEffectFree(producer)) {
     for (Value operand : producer->getOperands()) {
       Operation *operandProducer = operand.getDefiningOp();
-      if (!operandProducer) {
+      if (!operandProducer || isSmallLoadToKeepEarly(operandProducer)) {
         continue;
       }
       if (!collectSinkableChain(operandProducer, user, chain)) {
