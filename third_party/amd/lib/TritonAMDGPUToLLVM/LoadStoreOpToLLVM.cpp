@@ -1287,7 +1287,8 @@ struct AsyncCopyGlobalToLocalOpConversion
               triton::getNpotAsyncCopyUnsupportedReason(op, *ll))
         return op.emitError(*reason);
     if (op.getIsVolatile())
-      return failure();
+      return op.emitError(
+          "volatile async copy to local is not supported on AMD targets");
     // Global loads to LDS encode their cache bits like buffer loads.
     auto aux = LLVM::AMD::getBufferLoadStoreCtrlBits(
         op, op.getCachePolicyAttr(), /*scope=*/std::nullopt, /*isLoad=*/true,

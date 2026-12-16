@@ -9,13 +9,8 @@ import sys
 from functools import lru_cache
 from urllib.parse import urlencode
 
-from nightly_select import canonical_check_name, select
+from nightly_select import canonical_check_name, required_gpu_checks, select
 
-CHECKS = {
-    "compiler.yml": ("LIT Tests", ),
-    "gpu-tests.yml": ("h100-tlx-test", "mi350-tlx-test", "b200-tlx-test"),
-}
-REQUIRED = [name for names in CHECKS.values() for name in names]
 REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 SIGNAL_REPO = os.environ.get("TRITON_SIGNAL_REPO") or REPO
 CAP = 100
@@ -65,8 +60,8 @@ def fetch(sha):
         page += 1
 
 
-def dispatch_missing_release_checks(branch, head, checks):
-    for workflow, names in CHECKS.items():
+def dispatch_missing_release_checks(branch, head, checks, required_by_workflow):
+    for workflow, names in required_by_workflow.items():
         if all(
                 any(run["conclusion"] in (None, "success", "failure", "timed_out")
                     for run in checks.get(name, []))
@@ -100,9 +95,11 @@ def main():
         print(f"No new commits on {branch} since its last nightly")
         emit(status="noop")
         return
+    gpu_checks = required_gpu_checks(os.environ.get("GPU_CI_SKIP_PLATFORMS", ""))
+    checks = {"compiler.yml": ("LIT Tests", ), "gpu-tests.yml": gpu_checks}
     if is_release and SIGNAL_REPO == REPO == "facebookexperimental/triton":
-        dispatch_missing_release_checks(branch, head, fetch(head))
-    sha = select(shas, fetch, REQUIRED, cut, CAP)
+        dispatch_missing_release_checks(branch, head, fetch(head), checks)
+    sha = select(shas, fetch, (*checks["compiler.yml"], *gpu_checks), cut, CAP)
     if not sha:
         print(f"No all-green commit in {len(shas)} candidates on {branch}")
         emit(status="nogreen")
