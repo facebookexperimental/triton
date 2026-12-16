@@ -557,8 +557,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     if (!whileOp)
       return;
 
-    auto rotateBy =
-        waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
+    auto rotateBy = waitOp->getAttrOfType<IntegerAttr>(kCanRotateByBufferCount);
     if (!rotateBy || rotateBy.getInt() <= 0)
       return;
     waitOp->setAttr(kPlannedPendingCount,
