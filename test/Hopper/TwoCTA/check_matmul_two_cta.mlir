@@ -1,6 +1,6 @@
 // RUN: triton-opt %s -split-input-file --triton-nvidia-check-matmul-two-cta --verify-diagnostics | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
+// XFAIL: *
+// XFAIL reason: 2-CTA dependent chains: needs main's CheckMatmulTwoCTAs diagnostics
 
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
