@@ -3,6 +3,7 @@
 #include "mlir/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
@@ -148,13 +149,14 @@ public:
         /*mutableMemory=*/false);
     // The accumulator and the promoted A are both live at the MMA, so they
     // must fit in TMEM together (576 columns on sm_107, as the launch check).
+    // release/3.8.x: only under Meta autoWS.
     auto target = tcGen5MMAOp->template getParentOfType<ModuleOp>()
                       ->template getAttrOfType<StringAttr>(ttg::AttrTargetName);
     unsigned maxTmemCols =
         target && target.getValue() == "cuda:107" ? 576 : 512;
     unsigned accCols = getTmemAllocSizes(tcGen5MMAOp.getD().getType()).numCols;
     unsigned lhsCols = getTmemAllocSizes(lhsMemDescType).numCols;
-    if (accCols + lhsCols > maxTmemCols)
+    if (isMetaWSEnabled(tcGen5MMAOp) && accCols + lhsCols > maxTmemCols)
       return failure();
     bool layoutTmemCompatible =
         isDistributedLayoutTMemCompatible(tcGen5MMAOp, srcType, lhsMemDescType);
