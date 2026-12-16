@@ -28,10 +28,25 @@ def test_addmm(m, n, k, a_strides, b_strides, bias_strides, dtype_name):
     out = torch.empty((m, n), device="cuda", dtype=dtype)
     # One config per shape; the default "full" space would autotune each one.
     actual = tlx_addmm(bias, a, b, out=out, space="heuristic")
-    expected = torch.addmm(bias, a, b)
+    # pytest's monkeypatch cannot restore cuBLAS's dynamic attributes.
+    matmul = torch.backends.cuda.matmul
+    reduction_flag = f"allow_{dtype_name}_reduced_precision_reduction"
+    previous = getattr(matmul, reduction_flag)
+    split_k = getattr(matmul, f"{reduction_flag}_split_k", None)
+    try:
+        setattr(matmul, reduction_flag, False)
+        expected = torch.addmm(bias, a, b)
+    finally:
+        setattr(matmul, reduction_flag, previous if split_k is None else (previous, split_k))
 
     assert actual is out
-    torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+    if actual.numel() > (1 << 26):
+        # assert_close upcasts the whole output; chunk it for huge shapes so
+        # the comparison itself does not OOM on MIG-sliced CI workers.
+        for r0 in range(0, m, 256):
+            torch.testing.assert_close(actual[r0:r0 + 256], expected[r0:r0 + 256], atol=0.05, rtol=0.05)
+    else:
+        torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
 
     del bias, a, b, out, actual, expected
     torch.cuda.empty_cache()
