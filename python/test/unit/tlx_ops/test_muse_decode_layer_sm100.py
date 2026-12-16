@@ -14,8 +14,14 @@ requires_sm100 = pytest.mark.skipif(not is_blackwell(), reason="Requires sm100")
 
 
 def _mk():
-    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import _plan, _shapes, sm100
-    return sm100, _plan, _shapes
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer import _shapes, sm100
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer._sm100 import plan
+    return sm100, plan, _shapes
+
+
+def _internals():
+    from triton.tlx.ops.kernels.megakernel.muse_decode_layer._sm100 import _runner, layer
+    return _runner, layer
 
 
 def _bits(t):
@@ -69,12 +75,12 @@ def test_plans_are_valid_and_validated():
 def test_protocol_digests_must_agree():
     from triton.tlx.ops import InvalidInput
 
-    MK, P, _ = _mk()
-    d = MK.protocol_digest_of("kernel")
-    MK.check_protocol_agreement([d] * 4)
-    assert MK.protocol_digest_of("other kernel") != d
+    R, _ = _internals()
+    d = R.protocol_digest_of("kernel")
+    R.check_protocol_agreement([d] * 4)
+    assert R.protocol_digest_of("other kernel") != d
     with pytest.raises(InvalidInput, match=r"ranks \[2\]"):
-        MK.check_protocol_agreement([d, d, MK.protocol_digest_of("other kernel"), d])
+        R.check_protocol_agreement([d, d, R.protocol_digest_of("other kernel"), d])
 
 
 @requires_sm100
@@ -234,20 +240,20 @@ def test_default_barrier_rewrite():
     """The PTX rewrite of the warp-specialized builds: the default partition's non-aligned CTA barriers become
     ``bar.sync 0, 256`` whatever the spacing; other barriers, non-warp-specialized builds and other kernels are left
     alone; a warp-specialized build without any default-partition barrier raises instead of passing silently."""
-    MK, _, _ = _mk()
+    R, _ = _internals()
     head = ".visible .entry _mono_layer_kernel(\n.param .u64 a\n)\n{\nsetmaxnreg.inc.sync.aligned.u32 240;\n"
     body = ("barrier.sync \t0, 256;\n@%p1 barrier.sync 0,256;\nbarrier.cta.sync  0 , 256 ;\nbarrier.sync \t1, 64;\n"
             "barrier.sync.aligned 0, 256;\nbar.sync \t0;\n")
-    out = MK._align_default_barriers(head + body)
-    assert not MK._DEFAULT_BARRIER.search(out)
+    out = R._align_default_barriers(head + body)
+    assert not R._DEFAULT_BARRIER.search(out)
     assert out.count("bar.sync \t0, 256;") == 3 and "@%p1 bar.sync \t0, 256;" in out
     assert "barrier.sync \t1, 64;" in out and "barrier.sync.aligned 0, 256;" in out and "bar.sync \t0;" in out
     plain = head.replace("setmaxnreg.inc.sync.aligned.u32 240;\n", "") + body
-    assert MK._align_default_barriers(plain) == plain
+    assert R._align_default_barriers(plain) == plain
     other = (head + body).replace("_mono_layer_kernel", "other_kernel")
-    assert MK._align_default_barriers(other) == other
+    assert R._align_default_barriers(other) == other
     with pytest.raises(RuntimeError, match="default-partition"):
-        MK._align_default_barriers(head + "barrier.sync \t1, 64;\n")
+        R._align_default_barriers(head + "barrier.sync \t1, 64;\n")
 
 
 @requires_sm100
@@ -258,20 +264,20 @@ def test_compiled_builds_and_launch_leave_the_global_hook_alone():
     compile-stage hook."""
     from triton import knobs
 
-    MK, _, _ = _mk()
+    R, _ = _internals()
     assert knobs.runtime.add_stages_inspection_hook is None
     for T, warps in ((1, 8), (2, 12)):
         _Layer(T).run()
         assert knobs.runtime.add_stages_inspection_hook is None
-        builds = [k for key, (k, _) in MK._COMPILED.items() if dict(key[2])["T"] == T]
+        builds = [k for key, (k, _) in R._COMPILED.items() if dict(key[2])["T"] == T]
         assert builds
         for k in builds:
             ptx = k.asm["ptx"]
             assert re.search(rf"\.reqntid\s+{warps * 32}\b", ptx)
-            assert bool(MK._WS_BUILD.search(ptx)) == (T > 1)
-            assert not MK._DEFAULT_BARRIER.search(ptx)
+            assert bool(R._WS_BUILD.search(ptx)) == (T > 1)
+            assert not R._DEFAULT_BARRIER.search(ptx)
             if T > 1:
-                assert len(MK._ALIGNED_DEFAULT_BARRIER.findall(ptx)) > 100
+                assert len(R._ALIGNED_DEFAULT_BARRIER.findall(ptx)) > 100
 
 
 @requires_sm100
@@ -328,8 +334,8 @@ def test_graph_replays_need_no_host_state():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         step()
-    MK, _, _ = _mk()
-    start = int(a.ws.epoch.item()) >> MK.LAUNCH_SHIFT.value
+    _, LY = _internals()
+    start = int(a.ws.epoch.item()) >> LY.LAUNCH_SHIFT.value
     rng = random.Random(0)
     for i in range(24):
         for o in outs:
@@ -342,7 +348,7 @@ def test_graph_replays_need_no_host_state():
         assert a.ws.error() == 0
         for got, want in zip(outs, ref):
             assert all(torch.equal(_bits(g), r) for g, r in zip(got, want)), f"replay {i} differs"
-    assert int(a.ws.epoch.item()) >> MK.LAUNCH_SHIFT.value == start + 24 * 3
+    assert int(a.ws.epoch.item()) >> LY.LAUNCH_SHIFT.value == start + 24 * 3
 
 
 @requires_sm100
@@ -351,15 +357,16 @@ def test_launch_counter_wraps():
     the same bits and no error: the tag skips 0, the value of a cleared flag, and every launch advances the counter by
     exactly one launch whatever its grid."""
     MK, _, _ = _mk()
+    _, LY = _internals()
     L = _Layer(2)
     grids = (None, MK.MIN_GRID.value)
     ref = {g: [_bits(t) for t in L.run(grid=g)] for g in grids}
     start = 2 * 0x7FFFFFFF - 2
-    L.ws.epoch.fill_(start << MK.LAUNCH_SHIFT.value)
+    L.ws.epoch.fill_(start << LY.LAUNCH_SHIFT.value)
     for i in range(4):
         got = [_bits(t) for t in L.run(grid=grids[i % 2])]
         assert all(torch.equal(a, b) for a, b in zip(got, ref[grids[i % 2]]))
-    assert int(L.ws.epoch.item()) == (start + 4) << MK.LAUNCH_SHIFT.value
+    assert int(L.ws.epoch.item()) == (start + 4) << LY.LAUNCH_SHIFT.value
 
 
 def _cos(a, b):

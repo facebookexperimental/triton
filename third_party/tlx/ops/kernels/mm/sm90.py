@@ -12,6 +12,7 @@ import functools
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 from triton.language.extra.cuda import gdc_wait
 import triton.language.extra.tlx as tlx
 from triton.tools.tensor_descriptor import TensorDescriptor
@@ -1285,21 +1286,25 @@ def _select_path(space, key, launchers):
     return path
 
 
-def _cold_gpu_time(fn, calls=10, reps=5):
+def _cold_gpu_time(fn, calls=10, reps=15):
     """Median GPU time of ``fn`` with a cold L2.
 
     These kernels run for a few microseconds, where host launch cost would
     dominate event timing and favor the path with the least Python, so time a
     CUDA graph of (L2 flush, fn) calls minus a graph of the flushes alone.
+    The flush sweeps 2xL2 of the driver benchmark cache buffer (int32
+    elements), so no dirty lines are left for the timed kernel; the
+    whole 256 MiB sweep would swamp these kernels in graph jitter.
     """
-    flush = torch.empty(2 * torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size,
-                        dtype=torch.int8, device="cuda")
+    cache = driver.active.get_empty_cache_for_benchmark()
+    l2 = torch.cuda.get_device_properties(torch.cuda.current_device()).L2_cache_size
+    flush = cache[:2 * l2 // 4]
     graphs = []
     for with_fn in (True, False):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             for _ in range(calls):
-                flush.zero_()
+                driver.active.clear_cache(flush)
                 if with_fn:
                     fn()
         graphs.append(graph)

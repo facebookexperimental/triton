@@ -20,7 +20,7 @@ def pick(runs, jobs_of, platforms):
     fallback = None
     for run in runs:
         jobs = jobs_of(run)
-        if jobs.get("build / build") != "success":
+        if not any(jobs.get(name) == "success" for name in ("build / build", "build / candidate / build")):
             continue
         ci = {p: jobs.get(f"{p} / {p}-tlx-test", "not run") for p in platforms}
         if all(s in VERDICTS for s in ci.values()):

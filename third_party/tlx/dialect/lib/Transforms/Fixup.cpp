@@ -1527,7 +1527,7 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
               &inferenceEnc.getDialect());
           if (succeeded(layout->inferReshapeOpEncoding(
                   srcTy.getShape(), inferenceEnc, dstTy.getShape(), dstEnc,
-                  reshape.getAllowReorder(), reshape.getLoc())))
+                  reshape.getLoc())))
             changed |= retypeWithEncoding(reshape.getResult(), dstEnc);
           return;
         }
@@ -1713,6 +1713,37 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
       return failure();
   }
   return success();
+}
+
+// Record that a buffer op's contiguity requirement was promised against an
+// author-chosen register layout, whose contiguous registers need not be
+// neighbours in the tensor. The frontend marks accesses whose offsets already
+// carry that placeholder, but pinned offsets passed to a @triton.jit helper
+// only acquire one when this pass specializes the helper's encoding-free
+// signature (and re-infers arithmetic on the argument). Only a
+// #tlx.no_verify_layout placeholder counts: that TLX-owned wrapper is what a
+// user-selected layout carries through TTIR (tlx.require_layout, pinned or not,
+// and the explicit producers that materialize the same boundary). A concrete
+// TritonGPU encoding selected elsewhere in TTIR, an unencoded Triton tensor,
+// and a helper copy called with unpinned offsets (pinned call sites are
+// privatized above) all stay unmarked.
+static void markExplicitLayoutContiguity(ModuleOp mod) {
+  auto mark = [](Operation *op, Value offsets, int32_t contiguity) {
+    auto type = dyn_cast<RankedTensorType>(offsets.getType());
+    if (contiguity <= 1 || !type || !isPlaceholderEncoding(type.getEncoding()))
+      return;
+    Builder b(op->getContext());
+    op->setAttr("tlx.explicit_layout_contiguity", b.getUnitAttr());
+    op->setAttr("tlx.preserve_layout", b.getUnitAttr());
+  };
+  mod.walk([&](Operation *op) {
+    if (auto load = dyn_cast<triton::amdgpu::BufferLoadOp>(op))
+      mark(op, load.getOffsets(), load.getContiguity());
+    else if (auto load = dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op))
+      mark(op, load.getOffsets(), load.getContiguity());
+    else if (auto atomic = dyn_cast<triton::amdgpu::BufferAtomicRMWOp>(op))
+      mark(op, atomic.getOffsets(), atomic.getContiguity());
+  });
 }
 
 class TritonTLXFixupPass : public impl::TritonTLXFixupBase<TritonTLXFixupPass> {
@@ -1942,6 +1973,7 @@ public:
       return signalPassFailure();
     if (failed(reconcileVerifierLayouts(mod)))
       return signalPassFailure();
+    markExplicitLayoutContiguity(mod);
   }
 };
 

@@ -348,6 +348,8 @@ def correctness_selection(
     changed_tests: set[str],
 ) -> tuple[str, str]:
     """Decide how to run test_correctness.py: ("all"|"skip"|"filtered", k_expr)."""
+    if not (repo / CORRECTNESS_REL).is_file():
+        return ("skip", "")
     if CORRECTNESS_REL in changed_tests or matchers.all_tutorials:
         return ("all", "")
     path = repo / CORRECTNESS_REL
@@ -610,7 +612,7 @@ def test_plan(paths, repo, filters, suites, narrow=True):
         if enabled:
             core = suite_files(repo, suites["platforms"][platform]["core"])
             plan["core"]["files"] = [p for p in core if p in affected] if kernel["kernel_only"] else core
-            if kernel["correctness_mode"] != "skip":
+            if kernel["correctness_mode"] != "skip" and (repo / CORRECTNESS_REL).is_file():
                 plan["correctness"] = {"files": [CORRECTNESS_REL], "k": kernel["correctness_k"]}
             group = "runtime" if platform == "h100" else "gluon"
             files = suite_files(repo, suites["platforms"][platform][group])
