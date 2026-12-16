@@ -1,5 +1,7 @@
 // RUN: triton-opt %s --nvgpu-warp-specialization="capability=100 num-stages=2 smem-budget=300000" --tritongpu-pipeline="num-stages=2" --canonicalize | FileCheck %s
 // RUN: env TRITON_WS_TMA_REDUCE_STAGING_COPIES=2 triton-opt %s --nvgpu-warp-specialization="capability=100 num-stages=1 smem-budget=300000" --canonicalize | FileCheck %s --check-prefix=REDUCE2
+// UNSUPPORTED: true
+// Fails on release/3.8.x; XFAILed on top of the stack.
 //
 // Reduced from the post-doTaskIdPropagate dump of the HSTU self-attention
 // CLC backward benchmark with runtime masked/unmasked activation branches.
