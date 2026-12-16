@@ -155,10 +155,33 @@ def TTNG_TwoCTAPeerGatherOp
   let hasVerifier = 1;
 }
 
+def TTNG_TwoCTAPeerRelayOp
+    : TTNG_Op<"two_cta_peer_relay", [MemoryEffects<[MemRead<SharedMemory>,
+                                                    MemWrite<SharedMemory>]>]> {
+  let summary = "Relay completion of a dependent 2-CTA peer gather";
+
+  let description = [{
+    Marks the shared-memory destination of a two-CTA peer gather for a
+    dedicated one-warp relay partition. AutoWS creates an independent channel
+    from the gather producer to this consumer. The post-WS materialization
+    pass redirects remote DSMEM completion to that channel and lowers this op
+    to publication on the MMA consumer channel. Keeping the relay as an
+    explicit operation makes that otherwise synchronization-only task visible
+    to partition allocation and prevents it from being folded into a compute
+    partition whose other warps do not participate.
+  }];
+
+  let arguments = (ins Arg<TTG_MemDescType, "", [MemRead<SharedMemory>]>:$src);
+
+  let assemblyFormat = "$src attr-dict `:` type($src)";
+  let hasVerifier = 1;
+}
+
 def TTNG_ClusterWaitOp : TTNG_Op<"cluster_wait", []> {
   let assemblyFormat = "attr-dict";
   let hasVerifier = 1;
 }
+
 
 def TTNG_ClusterSize1DOp : TTNG_Op<"cluster_size_1d", [Pure]> {
   let summary = "Returns the number of CTAs in a cluster across all dimensions";
