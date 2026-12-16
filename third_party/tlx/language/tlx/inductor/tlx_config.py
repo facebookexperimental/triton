@@ -48,6 +48,10 @@ layernorm_bwd: bool = os.environ.get("TORCHINDUCTOR_TLX_LAYERNORM_BWD", "1") == 
 # per element (see stacked_gelu). Only under tlx_mode.
 stacked_gelu: bool = os.environ.get("TORCHINDUCTOR_TLX_STACKED_GELU", "1") == "1"
 
+# Lower batch-1 baddbmm to addmm (see baddbmm_to_addmm) so GEMM templates and their
+# epilogue fusion serve batched-linear modules with one group.
+baddbmm_to_addmm: bool = os.environ.get("TORCHINDUCTOR_TLX_BADDBMM_TO_ADDMM", "1") == "1"
+
 # Extends the persistent threshold of gfx942 INNER reductions under tlx_mode
 # (one pass over the row instead of two or three). Set to 0 to opt out.
 gfx942_persistent_inner_reductions: bool = (

@@ -288,7 +288,11 @@ computeLinearBarrierIter(OpBuilder &builder, Location loc, Operation *mma,
       iter = computeLoopIterIndex(builder, loc, forOp);
       tripCount = computeLoopTripCount(builder, loc, forOp);
     } else if (auto whileOp = dyn_cast<scf::WhileOp>(parent)) {
-      Value counter = findWhileIterationCounter(whileOp, requireExact);
+      // The rendezvous barriers start at phase 0, so only a zero-based counter
+      // gives the right slot and phase. This also keeps the index on the same
+      // counter the per-tile gate checks for.
+      Value counter =
+          findWhileIterationCounter(whileOp, /*requireZeroInit=*/true);
       if (!counter) {
         if (requireExact)
           return refuse(
@@ -736,11 +740,21 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
       auto wsOp = forOp->getParentOfType<ttg::WarpSpecializeOp>();
       // When every MMA in the K loop is an unscaled MMA reading only
       // cooperative TMA tiles, the operand handoff needs no rendezvous. One per
-      // K loop entry (tile) of a K loop nested in an scf.for still orders the
+      // K loop entry (tile) of a K loop nested in a tile loop (an scf.for, or
+      // the scf.while of a dynamic persistent / CLC schedule) still orders the
       // leader's MMAs after the follower's accumulator is free, so the
       // accumulator must be selected outside the K loop.
-      bool perTile = wsOp &&
-                     isa_and_nonnull<scf::ForOp>(forOp->getParentOp()) &&
+      // Under an scf.while tile loop the per-tile index comes from the
+      // while's zero-based +1 iteration counter (the accumulator counter
+      // AutoWS threads through a persistent loop); without one, every tile
+      // would reuse slot 0 and phase 0, so keep the per-step rendezvous.
+      auto whileTileLoop = dyn_cast_or_null<scf::WhileOp>(forOp->getParentOp());
+      bool tileLoopOk =
+          isa_and_nonnull<scf::ForOp>(forOp->getParentOp()) ||
+          (whileTileLoop &&
+           forOp->getParentRegion() == &whileTileLoop.getAfter() &&
+           findWhileIterationCounter(whileTileLoop, /*requireZeroInit=*/true));
+      bool perTile = wsOp && tileLoopOk &&
                      llvm::all_of(mmas, [&](ttng::MMAv5OpInterface mma) {
                        return isa<ttng::TCGen5MMAOp>(mma.getOperation()) &&
                               mma->getParentOp() == forOp &&
@@ -812,6 +826,10 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           rewriter.create<ttng::InvalBarrierOp>(invalView);
         }
         rewriter.create<ttg::LocalDeallocOp>(barrierAlloc);
+        // The peer arrives on these barriers remotely: initialize them in the
+        // entry block even when the specialization follows an early return.
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
         phaseScope = wsOp->getParentOp();
       } else {
         // Post-WS path, MMA in a partition region (IsolatedFromAbove):
@@ -834,6 +852,10 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           rewriter.create<ttng::InvalBarrierOp>(invalView);
         }
         rewriter.create<ttg::LocalDeallocOp>(barrierAlloc);
+        // The peer arrives on these barriers remotely: initialize them in the
+        // entry block even when the specialization follows an early return.
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
 
         // Capture barrier into WarpSpecializeOp partition regions.
         auto partOp = wsOp.getPartitionOp();
@@ -899,6 +921,8 @@ struct Insert2CTASync : public impl::NVGPUInsert2CTASyncBase<Insert2CTASync> {
           lifetimeAnchor = lifetimeAnchor->getParentOp();
         barrierAlloc = triton::createBarrierAlloc(
             lifetimeAnchor, /*numBarriers=*/1, /*arriveCount=*/2);
+        Operation *insertAfter = nullptr;
+        triton::moveBarrierInitsToEntryBlock(barrierAlloc, insertAfter);
         phaseScope = lifetimeAnchor->getParentOp();
 
         if (!isInDefaultRegion(mma, wsOp)) {

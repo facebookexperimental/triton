@@ -8,11 +8,11 @@ import itertools
 import math
 
 from ...hw.resources import BLACKWELL_LIMITS, DeviceLimits
-from .lower import (GemmConfig, num_sms, _check_recipe, Launch, Lowered, RowConfig, Strategy, _prefetchable,
-                    _tma_storable, deferred, lower, region, region_sinks)
+from .lower import (SCALE_TMEM_COLUMNS, GemmConfig, num_sms, _check_recipe, Launch, Lowered, RowConfig, Strategy,
+                    _prefetchable, _tma_storable, deferred, lower, region, region_sinks)
 from .configs import Configs, CostModel, Mainloop, Residency
 from .default_configs import DEFAULT
-from .rewrite import Guarantee, Numerics, commute_row_scale, uncenter_second_moment
+from .rewrite import Guarantee, Numerics, approx_transcendentals, commute_row_scale, uncenter_second_moment
 from .semantic import Program, Reduce
 from .tiling import ChainMode, axis_roles, chain_edges
 
@@ -20,11 +20,12 @@ from .tiling import ChainMode, axis_roles, chain_edges
 Machine = CostModel
 
 
-def kstep_clk(machine: CostModel, bm: int, bn: int, bk: int, num_ctas: int = 1) -> float:
+def kstep_clk(machine: CostModel, bm: int, bn: int, bk: int, num_ctas: int = 1, elem_bytes: int = 2) -> float:
     """Clocks of one ``BM x BN x BK`` k-step: bound by the tensor core, by SMEM operand reads, or by L2 -> SMEM
-    fills, whichever is slowest. M=64 MMAs run at half rate; a CTA pair splits B."""
-    mma = 2.0 * bm * bn * bk / machine.mma_flops_per_clk * (2.0 if bm < 128 else 1.0)
-    operand_bytes = (bm + bn // num_ctas) * bk * 2
+    fills, whichever is slowest. M=64 MMAs run at half rate; a CTA pair splits B; 1-byte (FP8) operands run
+    the tensor core at twice the 16-bit rate."""
+    mma = 2.0 * bm * bn * bk / machine.mma_flops_per_clk * (2.0 if bm < 128 else 1.0) * elem_bytes / 2
+    operand_bytes = (bm + bn // num_ctas) * bk * elem_bytes
     return max(mma, operand_bytes / machine.smem_bytes_per_clk, operand_bytes / machine.l2_bytes_per_clk)
 
 
@@ -68,7 +69,8 @@ def program_clk(launch: Launch, machine: Machine = B200) -> float:
         gemm2 = k["NT"] * kstep_clk(machine, k["BM"], k["BN"], k["BH"])
         return k.get("H_LOCAL", k["H_TILES"]) * (gemm1 + gemm2)
     steps = k["K_TILES"] // k.get("SPLIT_K", 1)
-    return k.get("NT", 1) * steps * kstep_clk(machine, k["BM"], k["BN"], k["BK"], k.get("NUM_CTAS", 1))
+    return k.get("NT", 1) * steps * kstep_clk(machine, k["BM"], k["BN"], k["BK"], k.get("NUM_CTAS", 1),
+                                              launch.operand_bytes)
 
 
 def _unique_bytes(lowered: Lowered, launch: Launch) -> float:
@@ -102,9 +104,15 @@ def estimate_s(lowered: Lowered, machine: Machine = B200) -> float:
     return total
 
 
-def _divides(prog: Program, c, bm: int, bn: int, bk: int, nt: int) -> bool:
+def _divides(prog: Program, c, bm: int, bn: int, bk: int, nt: int, ragged_m: bool = False) -> bool:
     r = axis_roles(prog, c)
-    return prog.axes[r.m] % bm == 0 and prog.axes[r.n] % (bn * nt) == 0 and (bk == 0 or prog.axes[r.k] % bk == 0)
+    return (ragged_m or prog.axes[r.m] % bm == 0) and prog.axes[r.n] % (bn * nt) == 0 and \
+        (bk == 0 or prog.axes[r.k] % bk == 0)
+
+
+def _scale_slot_bytes(bm: int, bn: int, bk: int) -> int:
+    """Blocked-scale bytes of one MXFP8 ring slot: one 512-byte atom per 128 rows and 128 k values, A and B."""
+    return (bm // 128 + bn // 128) * (bk // 128) * 512
 
 
 def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = DEFAULT) -> list[GemmConfig]:
@@ -118,32 +126,42 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
     except NotImplementedError:
         return []
     m, n = prog.axes[r.m], prog.axes[r.n]
+    # Block-scaled contractions run on tlx.ops' MXFP8 roles only: 128-row tiles, 1-byte data plus scale atoms,
+    # and M may be ragged.
+    scaled = c.scales is not None
+    eb = 1 if scaled else 2
+    blocks = ((128, ), tp.scaled_block_n, tp.scaled_block_k) if scaled else (tp.block_m, tp.block_n, tp.block_k)
+    choices = [ch for ch in sp.mainloops if not scaled or ch.mainloop is Mainloop.TLX_OPS_COLLAB]
 
     def fit(fixed: int, slot: int) -> int:
         """Ring stages that fit beside ``fixed`` bytes, capped; below the minimum, none."""
         stages = min(st.max_stages, (limits.on_chip_bytes - fixed - st.smem_headroom) // slot)
         return stages if stages >= st.min_stages else 0
 
-    for bm, bn, bk in itertools.product(tp.block_m, tp.block_n, tp.block_k):
-        if not _divides(prog, c, bm, bn, bk, 1) or bn > tmem:
+    for bm, bn, bk in itertools.product(*blocks):
+        if not _divides(prog, c, bm, bn, bk, 1, ragged_m=scaled) or bn > tmem:
             continue
-        acc_buffers = next((a for a in st.acc_buffers if a * bn <= tmem), 0)
+        acc_buffers = next((a for a in st.acc_buffers if a * bn + (SCALE_TMEM_COLUMNS if scaled else 0) <= tmem), 0)
         if not acc_buffers:
             continue
         for slices in sorted({max(1, bn // w) for w in tp.epilogue_slice_widths} | {1}):
-            for choice in sp.mainloops:
+            for choice in choices:
                 mainloop, nc, prods = choice.mainloop.value, choice.num_ctas, choice.producers
                 if nc == 2 and (bm == 64 and slices != 1):
                     continue
-                single_wave = -(-m // bm // nc) * nc * (n // bn) <= num_sms()
-                # One tile per CTA lets the output staging alias the dead A ring (tlx_ops only).
-                aliased = mainloop.startswith("tlx_ops") and single_wave and pre == 0 and bk == bn // slices
+                if scaled and bn // nc > 256:
+                    continue
+                single_wave = -(-(-(-m // bm)) // nc) * nc * (n // bn) <= num_sms()
+                # One tile per CTA lets the output staging alias the dead A ring (tlx_ops only; 16-bit A only).
+                aliased = mainloop.startswith("tlx_ops") and single_wave and pre == 0 and bk == bn // slices and \
+                    not scaled
                 epi = 0 if aliased else (1 + pre) * 2 * bm * (bn // slices) * 2
-                slot = (bm * bk + bk * bn // nc) * 2
+                slot = (bm * bk + bk * bn // nc) * eb + (_scale_slot_bytes(bm, bn, bk) if scaled else 0)
                 stages = fit(epi, slot)
                 if not stages:
                     continue
-                for group_m, maxnreg, store in itertools.product(sp.group_m, sp.maxnreg, sp.epilogue_store):
+                for group_m, maxnreg, store, ew in itertools.product(sp.group_m, sp.maxnreg, sp.epilogue_store,
+                                                                     sp.scaled_epilogue_warps if scaled else (4, )):
                     stg = stages
                     if store == "desc" and not aliased:
                         # No staging ring, but the compiler stages each descriptor store through one [BM, SW] tile.
@@ -152,19 +170,36 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
                             continue
                     out.append(
                         GemmConfig(bm, bn, bk, stg, 1, acc_buffers, slices, mainloop=mainloop, num_ctas=nc,
-                                   group_m=group_m, producers=prods, maxnreg=maxnreg, epilogue_store=store))
+                                   group_m=group_m, producers=prods, maxnreg=maxnreg, epilogue_store=store,
+                                   epi_warps=ew))
     # Where the tile covers the row, a full-row reduction can complete in the epilogue instead of a row kernel.
     # Its epilogue stores more [m, n] sinks (each double-buffered) and prefetches nothing.
-    if dp.row_epilogue and deferred(prog, c.out, full_row=True) != deferred(prog, c.out):
+    row = dp.row_epilogue and deferred(prog, c.out, full_row=True) != deferred(prog, c.out)
+
+    def row_configs(rc: int) -> list[GemmConfig]:
+        """Row epilogues whose n tiles span ``rc`` CTAs (1: one tile covers n)."""
         ops = region(prog, c.out, full_row=True)
         outs = max(1, sum(_tma_storable(prog, v, r) for v in region_sinks(prog, c.out, ops)))
-        for cfg in [cfg for cfg in out if cfg.block_n == n and cfg.num_ctas == 1]:
+        # Two banks of one [BM, 1] fp32 partial per reduction and rank.
+        exchange = 2 * rc * sum(isinstance(op, Reduce) for op in ops) * 128 * 4 if rc > 1 else 0
+        res = []
+        for cfg in [cfg for cfg in out if cfg.block_n * rc == n and cfg.num_ctas == 1 and cfg.split_k == 1]:
+            # The cluster walks tiles n-inner (group 1): one group_m variant suffices.
+            if rc > 1 and (cfg.mainloop != Mainloop.TLX_OPS_COLLAB.value or cfg.group_m != sp.group_m[0]):
+                continue
             sw = cfg.block_n // cfg.epi_slices
-            slot = (cfg.block_m * cfg.block_k + cfg.block_k * cfg.block_n) * 2
+            slot = (cfg.block_m * cfg.block_k + cfg.block_k * cfg.block_n) * eb + \
+                (_scale_slot_bytes(cfg.block_m, cfg.block_n, cfg.block_k) if scaled else 0)
             per_out = cfg.block_m * sw * 2 * (1 if cfg.epilogue_store == "desc" else 2)
-            stages = fit(outs * per_out, slot)
+            stages = fit(outs * per_out + exchange, slot)
             if stages:
-                out.append(dataclasses.replace(cfg, stages=stages, row_epilogue=True, prefetch_epilogue=False))
+                res.append(
+                    dataclasses.replace(cfg, stages=stages, row_epilogue=True, prefetch_epilogue=False, reduce_ctas=rc,
+                                        group_m=1 if rc > 1 else cfg.group_m))
+        return res
+
+    if row:
+        out += row_configs(1)
     # Too few output tiles for the SMs: partition K too (tlx.ops' SPLIT_K roles); the next row kernel combines.
     k_ext = prog.axes[r.k]
     base_ml, base_store, base_nreg, base_group = sp.split_k_base
@@ -173,11 +208,15 @@ def _single_configs(prog: Program, c, limits: DeviceLimits, configs: Configs = D
         and cfg.epilogue_store == base_store and cfg.maxnreg == base_nreg and cfg.group_m == base_group
     ]
     for cfg in base:
-        tiles = (m // cfg.block_m) * (n // cfg.block_n)
+        tiles = -(-m // cfg.block_m) * (n // cfg.block_n)
         for splits in dp.split_k:
             if tiles < num_sms() and (k_ext // cfg.block_k) % splits == 0 and \
                     tiles * splits <= dp.split_k_max_items_per_sm * num_sms():
                 out.append(dataclasses.replace(cfg, split_k=splits, prefetch_epilogue=False))
+    # Appended last so the earlier options keep their positions.
+    if row:
+        for rc in range(2, dp.row_cluster_max_ctas + 1):
+            out += row_configs(rc)
     return out
 
 
@@ -226,10 +265,10 @@ def _stream_configs(prog: Program, p, q, limits: DeviceLimits,
 
 def _single_estimate(prog: Program, c, cfg: GemmConfig, machine: Machine = B200) -> tuple[float, int]:
     r = axis_roles(prog, c)
-    tiles = prog.axes[r.m] // cfg.block_m * (prog.axes[r.n] // cfg.block_n) * cfg.split_k
+    tiles = -(-prog.axes[r.m] // cfg.block_m) * (prog.axes[r.n] // cfg.block_n) * cfg.split_k
     steps = prog.axes[r.k] // cfg.block_k // cfg.split_k
     tiles = -(-tiles // cfg.num_ctas) * cfg.num_ctas
-    kstep = kstep_clk(machine, cfg.block_m, cfg.block_n, cfg.block_k, cfg.num_ctas)
+    kstep = kstep_clk(machine, cfg.block_m, cfg.block_n, cfg.block_k, cfg.num_ctas, 1 if c.scales else 2)
     return math.ceil(tiles / num_sms()) * steps * kstep, -cfg.stages
 
 
@@ -470,6 +509,43 @@ def _unit_ok(prog: Program, mode_map: dict[tuple[str, str], ChainMode], o: Optio
         return False
 
 
+def _one_axis_apart(a: Option, b: Option) -> bool:
+    """Same unit shape, and exactly one config field (or the row realization) differs; ring stages follow the
+    other fields, so they do not count."""
+    if a.configs.keys() != b.configs.keys() or (a.recipe, a.acc1_depth, a.hidden_depth) != (b.recipe, b.acc1_depth,
+                                                                                            b.hidden_depth):
+        return False
+    fields = [f.name for f in dataclasses.fields(GemmConfig) if f.name != "stages"]
+    diffs = sum(getattr(a.configs[k], f) != getattr(b.configs[k], f) for k in a.configs for f in fields)
+    return diffs + (a.rows != b.rows) == 1
+
+
+def _refine(i: int, space: list[Option], picks: list[Option], cur: float, mode_map, measure, configs: Configs,
+            log) -> tuple[float, list[Option]]:
+    """Local search on unit ``i``: measure the pick's untried one-axis neighbors (best estimate first) within the
+    budget, move to the fastest if it beats the pick, and repeat from there."""
+    budget, tried = configs.search.refine_per_unit, {id(picks[i])}
+    while budget > 0:
+        near = [o for o in space if id(o) not in tried and _one_axis_apart(o, picks[i])][:budget]
+        if not near:
+            break
+        best = cur
+        for o in near:
+            tried.add(id(o))
+            budget -= 1
+            trial = picks[:i] + [o] + picks[i + 1:]
+            s = assemble(mode_map, trial, configs)
+            t = measure(s)
+            if log is not None:
+                log(s, t)
+            if t < best:
+                best, new = t, trial
+        if best >= cur:
+            break
+        cur, picks = best, new
+    return cur, picks
+
+
 def coordinate_search(prog: Program, measure, per_unit: int | None = None, limits: DeviceLimits = BLACKWELL_LIMITS,
                       log=None, sweeps: int | None = None, configs: Configs = DEFAULT) -> tuple[Strategy, float]:
     """Tune one unit at a time with the others fixed; ``measure(strategy) -> ms`` (inf on failure).
@@ -517,6 +593,8 @@ def coordinate_search(prog: Program, measure, per_unit: int | None = None, limit
                     tried += t < float("inf")
                     if t < cur:
                         cur, picks = t, trial
+        for i, space in enumerate(spaces):
+            cur, picks = _refine(i, space, picks, cur, mode_map, measure, configs, log)
         s = assemble(mode_map, picks, configs)
         if best is None or cur < best[1]:
             best = (s, cur)
@@ -536,7 +614,10 @@ def check_configs(configs: Configs) -> None:
 
 
 # The rewrites the core implements, by ``configs.RewriteRule.id``.
-_REWRITES = {"commute_row_scale": commute_row_scale, "uncenter_second_moment": uncenter_second_moment}
+_REWRITES = {
+    "commute_row_scale": commute_row_scale, "uncenter_second_moment": uncenter_second_moment, "approx_transcendentals":
+    approx_transcendentals
+}
 
 
 def variants(prog: Program, allow_sampled: bool = False,

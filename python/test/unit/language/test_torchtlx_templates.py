@@ -2416,6 +2416,43 @@ class TestTLXTemplates(TestCase):
 
     @unittest.skipIf(
         not is_gfx950(),
+        "Need AMD MI350X (gfx950) for the TLX inter-wave mm template",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_tlx_mm_interwave_skips_operand_over_2gib(self):
+        """A bf16 A over 2 GiB fits int32 elements but not 32-bit buffer byte offsets."""
+        from torch._inductor.select_algorithm import TritonTemplateCaller
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry  # noqa: F401
+
+        M, K, N = 4202342, 256, 256
+        a = torch.randn(M, K, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(N, K, device=GPU_TYPE, dtype=torch.bfloat16).t()
+
+        benchmarked = []
+        benchmark = TritonTemplateCaller.benchmark
+
+        def record_benchmark(choice, *args, out):
+            benchmarked.append(choice.name)
+            return benchmark(choice, *args, out=out)
+
+        with (
+                mock.patch.object(TritonTemplateCaller, "benchmark", record_benchmark),
+                config.patch({
+                    "triton.tlx_mode": "allow",
+                    "force_disable_caches": True,
+                    "enable_caching_generated_triton_templates": False,
+                }),
+        ):
+            actual = torch.compile(torch.mm)(a, b)
+
+        expected = a @ b
+        rel_l2 = (torch.linalg.vector_norm(
+            (actual - expected).float()) / torch.linalg.vector_norm(expected.float())).item()
+        self.assertLess(rel_l2, 1e-2)
+        self.assertFalse(any("interwave" in name for name in benchmarked), benchmarked)
+
+    @unittest.skipIf(
+        not is_gfx950(),
         "Need AMD MI350X (gfx950) for the TLX inter-wave addmm template",
     )
     @unittest.skipIf(not has_tlx(), "TLX not available")
@@ -3626,6 +3663,34 @@ class TestHopperMMTemplate(TestCase):
             actual, code = run_and_get_code(torch.compile(fn), *args)
         torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
         self.assertIn(_HOPPER_SMALL_K, "\n".join(code))
+
+
+class TestWaveGridTemplateForwarding(TestCase):
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_template_passes_every_required_kernel_constexpr(self):
+        """tlx.ops added COMPACT_K64_PREFETCH_BEFORE_PUBLISH and every wave-grid compile failed."""
+        from triton.language.extra.tlx.inductor.mm_templates import load_tlx_template
+        from triton.tlx.ops.kernels.mm import gfx950
+
+        call = load_tlx_template("gfx950_mm_wave_grid").split("_gfx950_regular_mi16_wave_grid(")[-1]
+        forwarded = set(re.findall(r"(\w+)=", call.split("\n    )")[0]))
+        params = inspect.signature(gfx950._wg_kernel_regular_mi16_wave_grid.fn).parameters.values()
+        required = {p.name for p in params if p.default is inspect.Parameter.empty and p.name.isupper()}
+        self.assertEqual(required - {"M", "N", "K"} - forwarded, set())
+
+
+class TestInt32SpanGuard(TestCase):
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_buffer_op_spans_gate_on_bytes(self):
+        from triton.language.extra.tlx.inductor.registry import _guard_int32_spans
+
+        sizevars = SizeVarAllocator()
+        over_2gib, under_2gib = 4202342 * 256, 1319440 * 256
+        self.assertTrue(_guard_int32_spans(sizevars, (over_2gib, ), (256, 1)))
+        self.assertFalse(_guard_int32_spans(sizevars, (over_2gib, ), (256, 1), elem_bytes=2))
+        self.assertTrue(_guard_int32_spans(sizevars, (under_2gib, ), (256, 1), elem_bytes=2))
 
 
 class TestInterWaveTemplateCodegen(TestCase):
@@ -6079,14 +6144,20 @@ class TestResourceModel(TestCase):
                 f"({block_m}x{block_n}x{block_k}, NB{num_buffers})",
             )
 
-    def test_gfx950_warppipe_register_path_allocates_no_lds(self):
+    def test_gfx950_warppipe_register_path_charges_pipeliner_stages(self):
+        """gfx950 rejected these unaligned-K bmm tiles at 199,648 B and 227,296 B of LDS."""
         from triton.language.extra.tlx.hw.resources import (
             AMD_WARP_PIPE,
             AmdWarpPipeConfig,
+            DeviceLimits,
         )
 
-        cfg = AmdWarpPipeConfig(128, 256, 64, 3, use_async=False)
-        self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 0)
+        limits = DeviceLimits.for_arch("gfx950")
+        for tile, fits in (((256, 256, 64), False), ((32, 256, 128), False), ((128, 256, 64), True), ((256, 256, 32),
+                                                                                                      True)):
+            cfg = AmdWarpPipeConfig(*tile, 2, use_async=False)
+            self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 3 * (tile[0] + tile[1]) * tile[2] * 2)
+            self.assertEqual(AMD_WARP_PIPE.validate(cfg, limits=limits), fits, tile)
 
     def test_gfx950_warppipe_has_no_tensor_memory(self):
         from triton.language.extra.tlx.hw.resources import (

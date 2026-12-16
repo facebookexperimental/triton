@@ -25,7 +25,10 @@ from .semantic import Contract, Program
 from .storage import Buffer, Space
 from .tiling import AxisRoles
 
-_DT = {torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32"}
+_DT = {
+    torch.bfloat16: "bf16", torch.float16: "fp16", torch.float32: "fp32", torch.float8_e4m3fn: "fp8e4nv",
+    torch.float8_e8m0fnu: "u8", torch.uint8: "u8"
+}
 
 
 @dataclasses.dataclass(frozen=True)

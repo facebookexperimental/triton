@@ -17,6 +17,8 @@ produces correct numerics for K=128 tiles, so MI350 callers dispatch
 here through the catalog instead of getting ``UnsupportedOp``.
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -166,9 +168,10 @@ def _gemm_mxfp6_native_kernel(
 @triton.jit
 def _reduce_split_k(partials_ptr, out_ptr, MN, SPLIT_K: tl.constexpr, BLOCK_SIZE: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    splits = tl.arange(0, SPLIT_K)
-    partials = tl.load(partials_ptr + splits.to(tl.int64)[:, None] * MN + offsets[None, :], mask=offsets[None, :] < MN,
-                       other=0)
+    # Automatic split-K can pick a split count that is not a power of 2.
+    splits = tl.arange(0, triton.next_power_of_2(SPLIT_K))
+    partials = tl.load(partials_ptr + splits.to(tl.int64)[:, None] * MN + offsets[None, :],
+                       mask=(splits[:, None] < SPLIT_K) & (offsets[None, :] < MN), other=0)
     tl.store(out_ptr + offsets, tl.sum(partials, axis=0).to(tl.bfloat16), mask=offsets < MN)
 
 
@@ -608,10 +611,20 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
     _drain_fence(MN_MAJOR)
     tlx.async_load_wait_group(3)
-    b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
-    sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
-    acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
-    _drain_fence(MN_MAJOR)
+    if MN_MAJOR:
+        # Slot 1's B only feeds the next tile's dots. Reading it before this
+        # dot keeps a whole operand live across the dot, which spills
+        # accumulator blocks in Stream-K: its segment invariants already fill
+        # the register file. Natural scales keep the overlap, and their
+        # codegen does not change.
+        acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
+        _drain_fence(MN_MAJOR)
+        b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
+        sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
+    else:
+        b_left = tlx.local_load(tlx.local_trans(b_left_s[1]), relaxed=True)
+        sb_l = _held_or_load(pb_l1, sb_cur, 0, 1, _SCALE_B)
+        acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
     tlx.async_load_wait_group(2)
     a_top = tlx.local_load(a_top_s[1], relaxed=True)
     sa_t = _held_or_load(pa_t1, sa_cur, 0, 1, _SCALE_A)
@@ -626,6 +639,7 @@ def _iw256_segment(A, B, SA, SB, a_top_s, a_bot_s, b_left_s, b_right_s, sa_s, sb
     b_right = tlx.local_load(tlx.local_trans(b_right_s[1]), relaxed=True)
     sb_r = _held_or_load(pb_r1, sb_cur, 1, 1, _SCALE_B)
     acc_tr = tlx.dot_scaled(a_top, sa_t, A_FORMAT, b_right, sb_r, B_FORMAT, acc_tr, fp6_packed=True)
+    _drain_fence(MN_MAJOR)
     acc_br = tlx.dot_scaled(a_bot, sa_b, A_FORMAT, b_right, sb_r, B_FORMAT, acc_br, fp6_packed=True)
 
     return acc_tl, acc_bl, acc_tr, acc_br
@@ -1029,6 +1043,13 @@ def _interwave_block_n(M, N, K, split_k):
 # Largest split_k whose partials the last-arriving split reduces in-kernel; wider
 # splits reduce in ``_reduce_split_k``, as one CTA summing them all is slower.
 _FUSED_SPLIT_K_MAX = 4
+# With AUTO_SPLIT_K_FLAG set to "1", split_k=1 calls on the 256x128 kernel split
+# K automatically when the grid leaves CUs idle: up to this many splits, each
+# with at least this many K tiles. Read per call. Off by default: a split sums
+# fp32 partials, which is not bitwise equal to one sequential accumulator.
+AUTO_SPLIT_K_FLAG = "TLX_OPS_NONBITWISE_MM_MXFP6_AUTO_SPLIT_K"
+_AUTO_SPLIT_K_MAX = 8
+_AUTO_SPLIT_MIN_K_TILES = 6
 # Fewest K-tile iterations per program for which split_k=1 uses Stream-K.
 _STREAM_K_MIN_ITERS = 32
 # Per-(device, stream) tile arrival counters. The reducing split zeroes its
@@ -1085,6 +1106,28 @@ def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, grou
                                        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
 
 
+def _nonbitwise_enabled(flag):
+    """True when the env var ``flag`` is "1": it enables a change that is not
+    bitwise identical to the default path."""
+    return os.environ.get(flag) == "1"
+
+
+def _auto_split_k(tiles, k_tiles, cu_count):
+    """Split-K factor for a split_k=1 call whose 256x128 grid leaves CUs idle.
+
+    The largest split that still fits one CTA per CU and keeps at least
+    ``_AUTO_SPLIT_MIN_K_TILES`` K tiles per split, so the fixup stays small next
+    to the main loop; 1 when no split qualifies.
+    """
+    best = 1
+    if tiles * 2 > cu_count:
+        return best
+    for split in range(2, _AUTO_SPLIT_K_MAX + 1):
+        if tiles * split <= cu_count and k_tiles // split >= _AUTO_SPLIT_MIN_K_TILES:
+            best = split
+    return best
+
+
 def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, block_n, group_m=4, mn_major=False):
     M, K = a.shape
     N = b.shape[0]
@@ -1094,6 +1137,8 @@ def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, 
         if grid is not None:
             _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, group_m, mn_major)
             return
+        if block_n == 128 and _nonbitwise_enabled(AUTO_SPLIT_K_FLAG):
+            split_k = _auto_split_k(M // 256 * (N // 128), K // 128, cu_count)
     tiles = M // 256 * (N // block_n)
     fused = 1 < split_k <= _FUSED_SPLIT_K_MAX
     locks = _split_locks(a.device, tiles) if fused else out
@@ -1178,7 +1223,9 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     ``split_k`` partitions whole MFMA K tiles. FP32 partials are
     reduced before the single BF16 conversion. With ``split_k=1``, an
     interwave grid that would leave CUs idle may instead be balanced
-    with Stream-K, which splits K at iteration granularity internally.
+    with Stream-K, which splits K at iteration granularity internally,
+    or, on the 256x128 kernel with ``TLX_OPS_NONBITWISE_MM_MXFP6_AUTO_SPLIT_K=1``
+    (default off: it changes the result's bits), with an automatic split-K.
     """
     if a_format not in ("e2m3", "e3m2") or b_format not in ("e2m3", "e3m2"):
         raise InvalidInput("a_format and b_format must each be 'e2m3' or 'e3m2'")
