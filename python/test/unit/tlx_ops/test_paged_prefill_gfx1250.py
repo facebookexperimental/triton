@@ -1,4 +1,4 @@
-"""Paged BF16 GQA: independent FP64 reference, boundaries and recovery."""
+"""Paged BF16/FP8 KV GQA: independent FP64 reference, boundaries and recovery."""
 
 import pytest
 import torch
@@ -11,14 +11,123 @@ pytestmark = pytest.mark.skipif(not is_hip_cdna5(), reason="Requires gfx1250")
 
 def _pack_cache(k, v):
     pages, _, heads, _ = k.shape
-    kk = k.reshape(pages, 64, heads, 8, 8).permute(0, 2, 3, 1, 4).contiguous()
-    vv = v.reshape(pages, 8, 8, heads, 64).permute(0, 3, 1, 4, 2).contiguous()
+    x = 16 // k.element_size()
+    kk = k.reshape(pages, 64, heads, 64 // x, x).permute(0, 2, 3, 1, 4).contiguous()
+    vv = v.reshape(pages, 64 // x, x, heads, 64).permute(0, 3, 1, 4, 2).contiguous()
     return kk, vv
 
 
-def _packed_call(q, k, v, out, cu_q, used_k, table, max_q, max_k, window, shuffled):
+def _packed_call(q, k, v, out, cu_q, used_k, table, max_q, max_k, window, shuffled, k_descale=None, v_descale=None):
     return paged_attention_prefill(q, k, v, out, cu_q, max_q, used_k, max_k, 0.125, True, (window - 1, 0) if window else
-                                   (-1, -1), table, 0, None, None, None, shuffled_kv_cache=shuffled)
+                                   (-1, -1), table, 0, None, k_descale, v_descale, shuffled_kv_cache=shuffled)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("bm,warps", [(64, 2), (128, 2), (128, 4), (256, 4), (512, 4)])
+def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import launch_packed
+
+    # Distinct head scales and a partial last page detect packing, scale
+    # placement, and accidental reads of poisoned cache slots.
+    q, k, v, table, _ = _inputs(1, 129, 4097)
+    ks = torch.tensor([0.05, 0.13], device=q.device)
+    vs = torch.tensor([0.17, 0.04], device=q.device)
+    k = (k.float() / ks[None, None, :, None]).to(torch.float8_e4m3fn)
+    v = (v.float() / vs[None, None, :, None]).to(torch.float8_e4m3fn)
+    kp, vp = _pack_cache(k, v) if shuffled else (k, v)
+    cu = torch.tensor([0, 129], device=q.device, dtype=torch.int32)
+    used = torch.tensor([4097], device=q.device, dtype=torch.int64)
+    out = torch.empty_like(q)
+    launch_packed(q[0], kp, vp, table, out[0], cu, used, 129, bm=bm, warps=warps, window=window, shuffled=shuffled,
+                  staged=bm >= 256, k_descale=ks, v_descale=vs)
+    _check(q, k.double() * ks[None, None, :, None], v.double() * vs[None, None, :, None], table, 4097, window, out)
+    # Every tile replays, including a partially populated 512-row tile.
+    # Stable normalization must still apply the V descale.
+    q.fill_(8)
+    k.fill_(-128)
+    if shuffled:
+        kk, _ = _pack_cache(k, v)
+        kp.copy_(kk)
+    out.fill_(float("nan"))
+    launch_packed(q[0], kp, vp, table, out[0], cu, used, 129, bm=bm, warps=warps, window=window, shuffled=shuffled,
+                  staged=bm >= 256, k_descale=ks, v_descale=vs)
+    _check(q, k.double() * ks[None, None, :, None], v.double() * vs[None, None, :, None], table, 4097, window, out)
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("k_per_head,v_per_head", [(False, False), (True, False), (False, True), (True, True)])
+def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_head):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
+
+    torch.manual_seed(76)
+    q = torch.empty((104, 16, 64), device="cuda", dtype=torch.bfloat16)
+    k = torch.empty((3 * 65 + 3, 64, 2, 64), device=q.device)
+    v = torch.randn_like(k)
+    table = torch.randperm(k.shape[0], device=q.device, dtype=torch.int32)[:3 * 65].reshape(3, 65)
+    table[0].fill_(-1)  # Empty request: never dereference this row.
+    cu = torch.tensor([3, 3, 12, 77], device=q.device, dtype=torch.int32)
+    used = torch.tensor([0, 129, 4097], device=q.device, dtype=torch.int32)
+    ks = torch.tensor([0.05, 0.13] if k_per_head else [0.07], device=q.device)
+    vs = torch.tensor([0.17, 0.04] if v_per_head else [0.11], device=q.device)
+    k8, v8 = k.to(torch.float8_e4m3fn), v.to(torch.float8_e4m3fn)
+    kp, vp = _pack_cache(k8, v8) if shuffled else (k8, v8)
+    out = torch.empty_like(q)
+
+    def call():
+        return _packed_call(q, kp, vp, out, cu, used, table, 80, 4097, window, shuffled, ks, vs)
+
+    # Initialize before warmup; graph replay below changes scales and lengths
+    # on the device without changing their addresses or compiling again.
+    q.zero_()
+    kp.zero_()
+    vp.zero_()
+    call()
+    cache = packed_prefill_kernel.device_caches[torch.cuda.current_device()][0]
+    compiled = set(cache)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    for mode, offsets, lengths in [("random", [3, 3, 12, 77], [0, 9, 65]), ("spike", [3, 3, 20, 100], [0, 131, 3073]),
+                                   ("negative", [3, 3, 12, 77], [0, 129, 4097])]:
+        cu.copy_(torch.tensor(offsets, device=q.device, dtype=cu.dtype))
+        used.copy_(torch.tensor(lengths, device=q.device, dtype=used.dtype))
+        ks.mul_(1.25)
+        vs.mul_(0.75)
+        q.normal_()
+        k.normal_()
+        if mode == "spike":
+            q.fill_(1)
+            k.zero_()
+            # Unsampled interior key: logit > 200 forces stable replay.
+            k[table[2, 36].long(), 7] = 32
+        elif mode == "negative":
+            q.fill_(32)
+            k.fill_(-16)
+        for b, sk in enumerate(lengths):
+            if sk % 64:
+                k[table[b, sk // 64].long(), sk % 64:] = float("nan")
+        k8.copy_((k / ks[None, None, :, None]).to(torch.float8_e4m3fn))
+        vf = v.clone()
+        for b, sk in enumerate(lengths):
+            if sk % 64:
+                vf[table[b, sk // 64].long(), sk % 64:] = float("nan")
+        v8.copy_((vf / vs[None, None, :, None]).to(torch.float8_e4m3fn))
+        if shuffled:
+            kk, vv = _pack_cache(k8, v8)
+            kp.copy_(kk)
+            vp.copy_(vv)
+        out.fill_(float("nan"))
+        graph.replay()
+        for b in (1, 2):
+            first, last = offsets[b:b + 2]
+            _check(q[first:last][None],
+                   k8.double() * ks[None, None, :, None],
+                   v8.double() * vs[None, None, :, None], table[b:b + 1], lengths[b], window, out[first:last][None])
+        assert torch.isnan(out[:offsets[0]]).all() and torch.isnan(out[offsets[-1]:]).all()
+        call()
+        assert set(cache) == compiled
 
 
 @pytest.mark.parametrize("shuffled", [False, True])
@@ -192,9 +301,10 @@ def test_paged_prefill_shuffled_heads_and_query_offset(kv_heads, window):
 
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("batch", [0, 2])
-def test_paged_prefill_empty_packed_cache(shuffled, batch):
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, torch.float8_e4m3fn], ids=["bf16", "fp8"])
+def test_paged_prefill_empty_packed_cache(shuffled, batch, kv_dtype):
     q = torch.empty((0, 16, 64), device="cuda", dtype=torch.bfloat16)
-    k = torch.empty((0, 64, 2, 64), device=q.device, dtype=q.dtype)
+    k = torch.empty((0, 64, 2, 64), device=q.device, dtype=kv_dtype)
     v = torch.empty_like(k)
     if shuffled:
         k, v = _pack_cache(k, v)
@@ -202,7 +312,8 @@ def test_paged_prefill_empty_packed_cache(shuffled, batch):
     used = torch.zeros(batch, device=q.device, dtype=torch.int32)
     table = torch.empty((batch, 0), device=q.device, dtype=torch.int32)
     out = torch.empty_like(q)
-    assert _packed_call(q, k, v, out, cu, used, table, 0, 0, 0, shuffled) is out
+    scale = torch.ones(1, device=q.device) if kv_dtype == torch.float8_e4m3fn else None
+    assert _packed_call(q, k, v, out, cu, used, table, 0, 0, 0, shuffled, scale, scale) is out
 
 
 @pytest.mark.parametrize("window", [0, 2048])

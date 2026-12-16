@@ -3283,12 +3283,14 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     ``max_seqlen_q`` and ``max_seqlen_k`` bound every sequence's query rows and keys.
     The result is written into ``out``, which is returned.
 
-    On gfx1250, the supported shape is BF16 GQA8, head dimension 64, page 64,
-    scale 0.125, and window 0 or 2048. It also accepts AITER's shuffled 5-D
-    cache: K ``[blocks, kv_heads, 8, 64, 8]`` and V
-    ``[blocks, kv_heads, 8, 64, 8]`` with dimension order
-    ``[block, head, D/8, token, D%8]`` and
-    ``[block, head, token/8, D, token%8]``, respectively. All tensors must be
+    On gfx1250, the supported shape is BF16 Q/output, GQA8, head dimension 64,
+    page 64, scale 0.125, and window 0 or 2048. K/V can be BF16 or FP8
+    (e4m3fn). FP8 requires float32 ``k_descale`` / ``v_descale``, each with
+    one element or one per KV head (stored value * descale). It also accepts
+    AITER's shuffled 5-D cache: K ``[blocks, kv_heads, D/X, page, X]`` and
+    V ``[blocks, kv_heads, page/X, D, X]``, with X=8 for BF16 and X=16 for
+    FP8. Both dtypes use the same prefill pipeline; FP8 is converted inside
+    the kernel without a separate cache conversion. Q/K/V/output and metadata must be
     contiguous; Q/K/V/output bases must be 16-byte aligned, and output must
     not share storage with any input. Lengths are read from device metadata;
     they and both host bounds must fit int32. Changing lengths or physical
@@ -3307,8 +3309,8 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     Supported subset: causal, BF16/FP16 Q, no softcap, no Q scales or FP4,
     no ALiBi, ``qq_bias`` or sinks, and ``skip_reduce=False``. On gfx950, the
     linear cache accepts K/V of Q's dtype or FP8 (e4m3fn) K/V with one-element
-    float32 ``k_descale`` / ``v_descale`` (stored value * descale). gfx1250 has
-    the BF16 restrictions above. Unsupported options raise ``InvalidInput``.
+    float32 ``k_descale`` / ``v_descale`` (stored value * descale).
+    Unsupported options raise ``InvalidInput``.
     """
     import torch
     name = "tlx.ops.paged_attention_prefill"
@@ -3328,19 +3330,19 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     if v.dtype != k.dtype or not (kv_fp8 or k.dtype == q.dtype):
         raise InvalidInput(f"{name} expects k/v of q's dtype, or float8_e4m3fn k/v; got q {q.dtype}, k {k.dtype}, "
                            f"v {v.dtype}")
-    if kv_fp8 and shuffled_kv_cache:
-        raise InvalidInput(f"{name} supports FP8 K/V only in the linear cache")
+    fn, spec = impl_for("paged_attention_prefill", device=q.device)
+    if kv_fp8 and spec.arch != "gfx1250":
+        # gfx950 uses int32 buffer offsets. gfx1250 uses tensor descriptors
+        # and validates its contiguous cache and alignment in the backend.
+        def fp8_loadable(t):
+            last = sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
+            return t.data_ptr() % 16 == 0 and all(s % 16 == 0 for s in t.stride()[:3]) and last < 2**31
 
-    # FP8 tiles load through int32 buffer offsets, so bound the largest offset the strides reach, not numel().
-    def fp8_loadable(t):
-        last = sum((n - 1) * s for n, s in zip(t.shape, t.stride()))
-        return t.data_ptr() % 16 == 0 and all(s % 16 == 0 for s in t.stride()[:3]) and last < 2**31
-
-    if kv_fp8 and not (fp8_loadable(k) and fp8_loadable(v)):
-        raise InvalidInput(f"{name} expects FP8 k/v with 16-byte aligned base pointers and strides, each spanning "
-                           "under 2**31 elements")
+        if not (fp8_loadable(k) and fp8_loadable(v)):
+            raise InvalidInput(f"{name} expects FP8 k/v with 16-byte aligned base pointers and strides, each spanning "
+                               "under 2**31 elements")
     if shuffled_kv_cache:
-        x = 16 // q.element_size()
+        x = 16 // k.element_size()
         blocks, num_kv_heads, d_outer, page, inner = k.shape
         if (inner != x or d_outer * x != q.shape[2] or page % x
                 or v.shape != (blocks, num_kv_heads, page // x, q.shape[2], x)):
@@ -3351,8 +3353,7 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
             raise InvalidInput(f"{name} expects one head_dim, contiguous in k/v")
     if q.stride(2) != 1:
         raise InvalidInput(f"{name} expects contiguous head_dim in q")
-    if _check_kv_descales(name, kv_fp8, k_descale, v_descale, q.device, num_kv_heads):
-        raise InvalidInput(f"{name} expects one-element k_descale / v_descale tensors with an FP8 K/V cache")
+    per_head = _check_kv_descales(name, kv_fp8, k_descale, v_descale, q.device, num_kv_heads)
     if (cu_seqlens_q.dtype != torch.int32 or cu_seqlens_q.ndim != 1 or block_table.dtype != torch.int32
             or block_table.ndim != 2 or seqused_k.ndim != 1 or seqused_k.dtype not in (torch.int32, torch.int64)):
         raise InvalidInput(f"{name} expects int32 cu_seqlens_q, 2-D int32 block_table and int32/int64 seqused_k")
@@ -3374,17 +3375,17 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
         raise InvalidInput(f"{name} expects window_size (W - 1, 0) or (-1, -1); got {window_size!r}")
     space_name, invariance = _normalize_space_arg("paged_attention_prefill", space)
     _check_single_config_space("paged_attention_prefill", space_name)
-    fn, spec = impl_for("paged_attention_prefill", device=q.device)
-    if kv_fp8 and spec.arch == "gfx1250":
-        raise InvalidInput(f"{name} on gfx1250 requires BF16 Q/K/V")
     if shuffled_kv_cache and spec.arch != "gfx1250":
         raise InvalidInput(f"{name} shuffled_kv_cache is supported only on gfx1250")
+    if per_head and spec.arch != "gfx1250":
+        raise InvalidInput(f"{name} expects one-element k_descale / v_descale tensors with an FP8 K/V cache")
     check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[2], GROUP=q.shape[1] // num_kv_heads)
     check_backward(spec, q, k, v, out, k_descale, v_descale)
     _check_enforced("paged_attention_prefill", spec, invariance)
     with torch.cuda.device(q.device):
-        kwargs = ({"shuffled_kv_cache": shuffled_kv_cache}
-                  if spec.arch == "gfx1250" else {"k_descale": k_descale, "v_descale": v_descale})
+        kwargs = {"k_descale": k_descale, "v_descale": v_descale}
+        if spec.arch == "gfx1250":
+            kwargs["shuffled_kv_cache"] = shuffled_kv_cache
         lengths = seqused_k if spec.arch == "gfx1250" else seqused_k.to(torch.int32)
         fn(q, k, v, cu_seqlens_q, lengths, block_table, max_seqlen_q, sm_scale=float(softmax_scale),
            sliding_window=int(window_size[0]) + 1, out=out, max_context_len=max_seqlen_k, **kwargs)

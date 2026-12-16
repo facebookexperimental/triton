@@ -7997,18 +7997,26 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
                           for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
                          # The 32-row waves that serving selects for windows and short contexts.
                          [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
-def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type):
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
+def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type, kv_dtype):
     """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
     # Staged output, as serving selects it: wide tiles, and 128-row tiles at
     # two waves per SIMD (windows, or many heads with window 0).
     staged = block_m >= 256 or (waves == 2 and block_m == 128)
-    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged}
+    fp8 = kv_dtype == "fp8e4nv"
+    constants = {
+        "KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD": fp8,
+        "V_PER_HEAD": False
+    }
+    if not fp8:
+        constants.update(KScale=None, VScale=None)
     signature = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
-        f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
-                                                                      for name in constants}
+        "Q": "*bf16", "K": f"*{kv_dtype}", "V": f"*{kv_dtype}", "KScale": "*fp32", "VScale": "*fp32", "Tables": "*i32",
+        "Out": "*bf16", "CuQ": "*i32", "UsedK": f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32",
+        **{name: "constexpr"
+           for name in constants}
     }
     compiled = triton_compile(
         ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={

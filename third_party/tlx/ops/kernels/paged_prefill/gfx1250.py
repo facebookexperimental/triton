@@ -248,7 +248,7 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
 
 
 def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.125, sliding_window=0, out,
-                            max_context_len, shuffled_kv_cache=False):
+                            max_context_len, shuffled_kv_cache=False, k_descale=None, v_descale=None):
     """Packed runtime-length entry for AITER-compatible serving calls."""
     from .gfx1250_wmma import launch_packed
 
@@ -260,17 +260,18 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
         raise InvalidInput("gfx1250 prefill expects contiguous tensors")
     if any(t.data_ptr() % 16 for t in (q, k, v, out)):
         raise InvalidInput("gfx1250 prefill expects 16-byte-aligned Q/K/V/output bases")
-    if any(torch._C._overlaps(out, t) for t in (q, k, v, cu_q, used_k, tables)):
+    if any(torch._C._overlaps(out, t) for t in (q, k, v, cu_q, used_k, tables, k_descale, v_descale) if t is not None):
         raise InvalidInput("gfx1250 prefill output must not overlap any input")
     kh = q.shape[1] // 8
-    expected = (k.shape[0], kh, 8, 64, 8) if shuffled_kv_cache else (k.shape[0], 64, kh, 64)
+    x = 16 // k.element_size()
+    expected = (k.shape[0], kh, 64 // x, 64, x) if shuffled_kv_cache else (k.shape[0], 64, kh, 64)
     if k.shape != expected or v.shape != expected or tables.shape[1] < triton.cdiv(max_context_len, 64):
         raise InvalidInput("gfx1250 prefill expects page64 caches and a page table covering max_seqlen_k")
     if max_q == 0 or used_k.numel() == 0:
         return out
     bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
     launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache,
-                  warps=warps, waves=waves, staged=staged)
+                  warps=warps, waves=waves, staged=staged, k_descale=k_descale, v_descale=v_descale)
     return out
 
 

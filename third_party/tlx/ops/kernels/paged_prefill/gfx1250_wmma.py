@@ -1,4 +1,4 @@
-"""Shared BF16 paged prefill pipeline for gfx1250 TLX.
+"""Shared BF16/FP8 KV paged prefill pipeline for gfx1250 TLX.
 
 EXPLICIT selects descriptor Q loads, query-first CTA mapping and explicit
 WMMA layouts. The direct-Q specialization uses inferred layouts. Both share
@@ -45,6 +45,26 @@ def _scale_online(scores):
     # fusion into score*scale-center after the maximum has been rounded.
     return tl.inline_asm_elementwise("v_mul_f32 $0, 0x3e38aa3b, $1;", constraints="=v,v", args=[scores],
                                      dtype=tl.float32, is_pure=True, pack=1)
+
+
+@triton.jit
+def _qk(q, k, k_scale=None, *, EXPLICIT: tl.constexpr = True, ONLINE: tl.constexpr = False):
+    # E4M3 values convert exactly to BF16. Apply the head's descale after
+    # the FP32 dot, without rounding scaled K or Q back to BF16.
+    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32), EXPLICIT=EXPLICIT)
+    if k_scale is None:
+        if ONLINE:
+            return _scale_online(scores)
+        else:
+            return scores * (0.125 * 1.4426950408889634)
+    else:
+        scale = k_scale * (0.125 * 1.4426950408889634)
+        if ONLINE:
+            # As in _scale_online, max and exponent must see identical rounding.
+            return tl.inline_asm_elementwise("v_mul_f32 $0, $1, $2;", constraints="=v,v,v", args=[scores, scale],
+                                             dtype=tl.float32, is_pure=True, pack=1)
+        else:
+            return scores * scale
 
 
 @triton.jit
@@ -102,12 +122,9 @@ def _consume(
     MASK: tl.constexpr = True,
     *,
     EXPLICIT: tl.constexpr = True,
+    k_scale=None,
 ):
-    scores = _dot(q, k, tl.zeros((q.shape[0], k.shape[1]), tl.float32), EXPLICIT=EXPLICIT)
-    if FIXED:
-        scores *= 0.125 * 1.4426950408889634
-    else:
-        scores = _scale_online(scores)
+    scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT, ONLINE=not FIXED)
     if MASK:
         keys = key_start + tl.arange(0, 64)
         valid = (keys[None, :] <= _absolute_rows(rows, SQ, SK)[:, None]) & (keys[None, :] < SK)
@@ -152,9 +169,9 @@ def _scores(
     SPLIT: tl.constexpr,
     *,
     EXPLICIT: tl.constexpr = True,
+    k_scale=None,
 ):
-    scores = _dot(q, k, tl.zeros(
-        (q.shape[0], k.shape[1]), tl.float32), EXPLICIT=EXPLICIT) * (0.125 * 1.4426950408889634)
+    scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT)
     partial = True
     if SPLIT:
         full = page * 64 + 63 <= first_q
@@ -196,32 +213,50 @@ def _prob(
     SPLIT: tl.constexpr,
     *,
     EXPLICIT: tl.constexpr = True,
+    k_scale=None,
 ):
     # This helper consumes only the final two pages. They are entirely
     # above a 2048-token window's lower edge; only causality can mask them.
-    scores = _scores(q, k, rows, page, first_q, last_q, SQ, SK, 0 if EXPLICIT else WINDOW, BM, SPLIT, EXPLICIT=EXPLICIT)
+    scores = _scores(q, k, rows, page, first_q, last_q, SQ, SK, 0 if EXPLICIT else WINDOW, BM, SPLIT, EXPLICIT=EXPLICIT,
+                     k_scale=k_scale)
     return _finish(scores, denom, maximum, BM, q.dtype, EXPLICIT=EXPLICIT)
 
 
 @triton.jit
 def _view_k(kb, slot, SHUFFLED: tl.constexpr):
-    if SHUFFLED:
-        view = tlx.local_reshape(tlx.local_view(kb, slot), [8, 64, 8])
+    if SHUFFLED and kb.type.element_ty == tl.float8e4nv:
+        # Read contiguous FP8 packs before changing logical axes. Letting a
+        # BF16 dot layout propagate through the packed LDS views scalarizes
+        # these reads to bytes. Extra waves replicate the same KV operand.
+        layout: tl.constexpr = tlx.layout(shape=((16, 2, tlx.num_warps()), (8, 4, 4)),
+                                          stride=((16, 8, 0), (1, 1024, 256)))
+        raw = tlx.local_load(tlx.local_view(kb, slot), layout=layout)
+        return raw.reshape((4, 64, 16)).trans(1, 0, 2).reshape((64, 64)).trans().to(tl.bfloat16)
+    elif SHUFFLED:
+        X: tl.constexpr = 128 // kb.type.element_ty.primitive_bitwidth
+        view = tlx.local_reshape(tlx.local_view(kb, slot), [64 // X, 64, X])
         view = tlx.local_trans(view, [1, 0, 2])
         view = tlx.local_reshape(view, [64, 64])
-        return tlx.local_load(tlx.local_trans(view))
+        return tlx.local_load(tlx.local_trans(view)).to(tl.bfloat16)
     else:
-        return tlx.local_load(tlx.local_trans(tlx.local_view(kb, slot)))
+        return tlx.local_load(tlx.local_trans(tlx.local_view(kb, slot))).to(tl.bfloat16)
 
 
 @triton.jit
 def _view_v(vb, slot, SHUFFLED: tl.constexpr, *, EXPLICIT: tl.constexpr = True):
-    if SHUFFLED:
-        view = tlx.local_reshape(tlx.local_view(vb, slot), [8, 64, 8])
+    if SHUFFLED and vb.type.element_ty == tl.float8e4nv:
+        layout: tl.constexpr = tlx.layout(shape=((16, 2, tlx.num_warps()), (8, 4, 4)),
+                                          stride=((16, 8, 0), (1, 1024, 256)))
+        raw = tlx.local_load(tlx.local_view(vb, slot), layout=layout)
+        v = raw.reshape((4, 64, 16)).trans(0, 2, 1).reshape((64, 64))
+    elif SHUFFLED:
+        X: tl.constexpr = 128 // vb.type.element_ty.primitive_bitwidth
+        view = tlx.local_reshape(tlx.local_view(vb, slot), [64 // X, 64, X])
         view = tlx.local_trans(view, [0, 2, 1])
         v = tlx.local_load(tlx.local_reshape(view, [64, 64]))
     else:
         v = tlx.local_load(tlx.local_view(vb, slot))
+    v = v.to(tl.bfloat16)
     if EXPLICIT and tlx.num_warps() == 4:
         v = tlx.require_layout(v, tlx.dot_operand_layout(1, WMMA_FOUR, k_width=8))
     return v
@@ -305,6 +340,8 @@ def _pass(
     STAGED: tl.constexpr = False,
     *,
     EXPLICIT: tl.constexpr = True,
+    k_scale=None,
+    v_scale=None,
 ):
     batch = tl.program_id(2)
     if EXPLICIT:
@@ -343,22 +380,22 @@ def _pass(
     else:
         q = tl.load(Q + offsets, rows[:, None] < SQ, 0)
     if SHUFFLED:
-        # K [P,H,D/8,64,8], V [P,H,64/8,D,8]: each physical
-        # head occupies 4096 contiguous BF16 elements, read without a gather.
+        # Each physical head occupies 4096 contiguous elements. The LDS
+        # views decode BF16 inner8 or FP8 inner16 packing without a gather.
         kd = tl.make_tensor_descriptor(K + kv_head * 4096, [NPAGES * KH * 8, 512], [512, 1], [8, 512])
         vd = tl.make_tensor_descriptor(V + kv_head * 4096, [NPAGES * KH * 8, 512], [512, 1], [8, 512])
-        kb = tlx.local_alloc((8, 512), tl.bfloat16, 2 if PIPE or FIXED else 1)
-        vb = tlx.local_alloc((8, 512), tl.bfloat16, 2 if PIPE else 1)
+        kb = tlx.local_alloc((8, 512), K.dtype.element_ty, 2 if PIPE or FIXED else 1)
+        vb = tlx.local_alloc((8, 512), V.dtype.element_ty, 2 if PIPE else 1)
         PAGE_ROWS: tl.constexpr = KH * 8
     else:
         kd = tl.make_tensor_descriptor(K + kv_head * 64, [NPAGES * 64, 64], [KH * 64, 1], [64, 64])
         vd = tl.make_tensor_descriptor(V + kv_head * 64, [NPAGES * 64, 64], [KH * 64, 1], [64, 64])
         if PAD:
             layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([(64, PAD)], [64, 64], [1, 0])
-            kb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE or FIXED else 1, layout=layout)
+            kb = tlx.local_alloc((64, 64), K.dtype.element_ty, 2 if PIPE or FIXED else 1, layout=layout)
         else:
-            kb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE or FIXED else 1)
-        vb = tlx.local_alloc((64, 64), tl.bfloat16, 2 if PIPE else 1)
+            kb = tlx.local_alloc((64, 64), K.dtype.element_ty, 2 if PIPE or FIXED else 1)
+        vb = tlx.local_alloc((64, 64), V.dtype.element_ty, 2 if PIPE else 1)
         PAGE_ROWS: tl.constexpr = 64
     first_q = row_start + (SK - SQ)
     last_q = tl.minimum(first_q + BM // GROUP, SK)
@@ -388,11 +425,11 @@ def _pass(
             q = tlx.local_load(tlx.local_reshape(tlx.local_view(qb, 0), [BM, 64]))
         k_first = _get_k(kb, 0, 1, SHUFFLED)
         first_scores = _scores(q, k_first, rows, reference_first, first_q, last_q, SQ, SK, WINDOW, BM, True,
-                               EXPLICIT=EXPLICIT)
+                               EXPLICIT=EXPLICIT, k_scale=k_scale)
         first_max = tl.max(first_scores, 1)
         k_last = _get_k(kb, 1, 0, SHUFFLED)
         last_scores = _scores(q, k_last, rows, reference_page, first_q, last_q, SQ, SK, WINDOW, BM, True,
-                              EXPLICIT=EXPLICIT)
+                              EXPLICIT=EXPLICIT, k_scale=k_scale)
         maximum = tl.maximum(first_max, tl.max(last_scores, 1))
         maximum = _reference_center(maximum, BM)
         tlx.workgroup_barrier()
@@ -415,14 +452,14 @@ def _pass(
         k = _get_k(kb, 0, 2, SHUFFLED)
         tlx.workgroup_barrier()
         if BM // GROUP <= 64:
-            first_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32), EXPLICIT=EXPLICIT) * (0.125 * 1.4426950408889634)
+            first_scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT)
             if WINDOW:
                 keys = first_page * 64 + tl.arange(0, 64)
                 first_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW, first_scores,
                                         -float("inf"))
         else:
             first_scores = _scores(q, k, rows, first_page, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK,
-                                   EXPLICIT=EXPLICIT)
+                                   EXPLICIT=EXPLICIT, k_scale=k_scale)
         if SAMPLED:
             first_max = tl.max(first_scores, 1)
             if WINDOW:
@@ -436,11 +473,10 @@ def _pass(
                           EXPLICIT=EXPLICIT)
                 reference_k = _get_k(kb, 0, 0, SHUFFLED)
             if BM // GROUP <= 64:
-                reference_scores = _dot(q, reference_k, tl.zeros(
-                    (BM, 64), tl.float32), EXPLICIT=EXPLICIT) * (0.125 * 1.4426950408889634)
+                reference_scores = _qk(q, reference_k, k_scale, EXPLICIT=EXPLICIT)
             else:
                 reference_scores = _scores(q, reference_k, rows, reference_page, first_q, last_q, SQ, SK, WINDOW, BM,
-                                           True, EXPLICIT=EXPLICIT)
+                                           True, EXPLICIT=EXPLICIT, k_scale=k_scale)
             if WINDOW:
                 keys = reference_page * 64 + tl.arange(0, 64)
                 reference_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW,
@@ -463,14 +499,13 @@ def _pass(
             next_phys = tl.load(Tables + batch.to(tl.int64) * TABLE_STRIDE + first_page + 3)
             if not SAMPLED:
                 if BM // GROUP <= 64:
-                    next_scores = _dot(q, k, tl.zeros(
-                        (BM, 64), tl.float32), EXPLICIT=EXPLICIT) * (0.125 * 1.4426950408889634)
+                    next_scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT)
                     keys = (first_page + 1) * 64 + tl.arange(0, 64)
                     next_scores = tl.where(keys[None, :] > _absolute_rows(rows, SQ, SK)[:, None] - WINDOW, next_scores,
                                            -float("inf"))
                 else:
                     next_scores = _scores(q, k, rows, first_page + 1, first_q, last_q, SQ, SK, WINDOW, BM, True,
-                                          EXPLICIT=EXPLICIT)
+                                          EXPLICIT=EXPLICIT, k_scale=k_scale)
             v = _get_v(vb, 0, 2, SHUFFLED, EXPLICIT=EXPLICIT)
             _put_k_id(kd, kb, 1, next_phys, PAGE_ROWS, EXPLICIT=EXPLICIT)
             if EXPLICIT:
@@ -490,11 +525,10 @@ def _pass(
             # when a runtime prefix places the query tile across a page.
             # The prologue and peeled step covered both lower-edge pages.
             if BM // GROUP <= 64:
-                next_scores = _dot(q, k, tl.zeros(
-                    (q.shape[0], k.shape[1]), tl.float32), EXPLICIT=EXPLICIT) * (0.125 * 1.4426950408889634)
+                next_scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT)
             else:
                 next_scores = _scores(q, k, rows, page + 1, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK,
-                                      EXPLICIT=EXPLICIT)
+                                      EXPLICIT=EXPLICIT, k_scale=k_scale)
             v = _get_v(vb, slot, 2, SHUFFLED, EXPLICIT=EXPLICIT)
             _put_k_id(kd, kb, 1 - slot, next_phys, PAGE_ROWS, EXPLICIT=EXPLICIT)
             if EXPLICIT:
@@ -510,7 +544,7 @@ def _pass(
             denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom, EXPLICIT=EXPLICIT)
         acc = _dot(p, v, acc, EXPLICIT=EXPLICIT)
         p, denom = _prob(q, k, denom, maximum, rows, end_page - 2, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK,
-                         EXPLICIT=EXPLICIT)
+                         EXPLICIT=EXPLICIT, k_scale=k_scale)
         k = _get_k(kb, slot, 1, SHUFFLED)
         _put_v_id(vd, vb, slot, phys2, PAGE_ROWS, EXPLICIT=EXPLICIT)
         v = _get_v(vb, 1 - slot, 1, SHUFFLED, EXPLICIT=EXPLICIT)
@@ -518,7 +552,7 @@ def _pass(
             denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom, EXPLICIT=EXPLICIT)
         acc = _dot(p, v, acc, EXPLICIT=EXPLICIT)
         p, denom = _prob(q, k, denom, maximum, rows, end_page - 1, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK,
-                         EXPLICIT=EXPLICIT)
+                         EXPLICIT=EXPLICIT, k_scale=k_scale)
         v = _get_v(vb, slot, 0, SHUFFLED, EXPLICIT=EXPLICIT)
         if SK % 64:
             v = _mask_v(v, (end_page - 1) * 64, SK, EXPLICIT=EXPLICIT)
@@ -558,13 +592,13 @@ def _pass(
                     full &= page * 64 > last_q - 1 - WINDOW
                 if full:
                     acc, maximum, denom = _consume(q, k, v, acc, maximum, denom, rows, page * 64, SQ, SK, WINDOW, BM,
-                                                   FIXED, False, EXPLICIT=EXPLICIT)
+                                                   FIXED, False, EXPLICIT=EXPLICIT, k_scale=k_scale)
                 else:
                     acc, maximum, denom = _consume(q, k, v, acc, maximum, denom, rows, page * 64, SQ, SK, WINDOW, BM,
-                                                   FIXED, EXPLICIT=EXPLICIT)
+                                                   FIXED, EXPLICIT=EXPLICIT, k_scale=k_scale)
             else:
                 acc, maximum, denom = _consume(q, k, v, acc, maximum, denom, rows, page * 64, SQ, SK, WINDOW, BM, FIXED,
-                                               EXPLICIT=EXPLICIT)
+                                               EXPLICIT=EXPLICIT, k_scale=k_scale)
         tlx.async_amd_descriptor_wait(0)
     else:
         if EXPLICIT:
@@ -580,7 +614,7 @@ def _pass(
             v = _view_v(vb, 0, SHUFFLED, EXPLICIT=EXPLICIT)
             tlx.workgroup_barrier()
             acc, maximum, denom = _consume(q, k, v, acc, maximum, denom, rows, page * 64, SQ, SK, WINDOW, BM, FIXED,
-                                           EXPLICIT=EXPLICIT)
+                                           EXPLICIT=EXPLICIT, k_scale=k_scale)
     if FIXED:
         denom = tl.sum(denom, 1) * (0.0625 if EXPLICIT else 1.0)
         # One reciprocal per row: dividing every output element costs more than
@@ -600,10 +634,14 @@ def _pass(
         # its rows to other waves, and stores from different waves to the same
         # addresses are not ordered, so provisional rows could land last.
         if not retry:
+            if v_scale is not None:
+                result *= v_scale
             _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH, BM, GROUP, EXPLICIT and STAGED)
         return retry
     # The online replay keeps the elementwise division.
     result = acc / tl.maximum(denom[:, None], 1.0e-30)
+    if v_scale is not None:
+        result *= v_scale
     _put_out(Out, result, offsets, rows, row_start, q_start, head, SQ, KH, BM, GROUP, EXPLICIT and STAGED)
     return False
 
@@ -732,7 +770,8 @@ def paged_prefill_kernel(
 
 @triton.jit(do_not_specialize=["NPAGES", "TABLE_STRIDE"])
 def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, KH: tl.constexpr,
-                          WINDOW: tl.constexpr, BM: tl.constexpr, SHUFFLED: tl.constexpr, STAGED: tl.constexpr):
+                          WINDOW: tl.constexpr, BM: tl.constexpr, SHUFFLED: tl.constexpr, STAGED: tl.constexpr,
+                          KScale=None, VScale=None, K_PER_HEAD: tl.constexpr = False, V_PER_HEAD: tl.constexpr = False):
     batch = tl.program_id(2)
     q_start = tl.load(CuQ + batch)
     sq = tl.load(CuQ + batch + 1) - q_start
@@ -741,8 +780,14 @@ def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE
     # Issue the KV length read beside the query offsets, not behind them.
     sk = tl.load(UsedK + batch).to(tl.int32)
     if block * (BM // 8) < sq:
+        k_scale, v_scale = None, None
+        if KScale is not None:
+            kv_head = (linear % KH).to(tl.int32)
+            k_scale = tl.load(KScale + (kv_head if K_PER_HEAD else 0))
+            v_scale = tl.load(VScale + (kv_head if V_PER_HEAD else 0))
         retry = _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM, 8, True, 8, True, True, True,
-                      True, Q_START=q_start, PACKED=True, SHUFFLED=SHUFFLED, STAGED=STAGED)
+                      True, Q_START=q_start, PACKED=True, SHUFFLED=SHUFFLED, STAGED=STAGED, k_scale=k_scale,
+                      v_scale=v_scale)
         if retry:
             # A four-wave chunk needs 128 rows to span the explicit layout.
             # Replay is rare: every page waits for its own copies.
@@ -750,21 +795,23 @@ def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE
             for chunk in tl.range(FACTOR, loop_unroll_factor=1):
                 if block * (BM // 8) + chunk * (BM // (8 * FACTOR)) < sq:
                     _pass(Q, K, V, Tables, Out, sq, sk, NPAGES, KH, TABLE_STRIDE, WINDOW, BM // FACTOR, 8, False, 8,
-                          True, True, False, False, FACTOR, chunk, q_start, True, SHUFFLED, STAGED=STAGED)
+                          True, True, False, False, FACTOR, chunk, q_start, True, SHUFFLED, STAGED=STAGED,
+                          k_scale=k_scale, v_scale=v_scale)
 
 
 def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None, waves=1,
-                  staged=False):
+                  staged=False, k_descale=None, v_descale=None):
     kh = q.shape[1] // 8
     warps = (4 if bm >= 256 else 2) if warps is None else warps
     if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
         raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
-    return packed_prefill_kernel[(triton.cdiv(max_q * 8,
-                                              bm), kh, used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0],
-                                                                        tables.stride(0), kh, window, bm, shuffled,
-                                                                        staged, num_warps=warps, waves_per_eu=waves,
-                                                                        reverse_local_assignment=True,
-                                                                        llvm_fn_attrs="amdgpu-sched-strategy=coexec")
+    return packed_prefill_kernel[(triton.cdiv(max_q * 8, bm), kh,
+                                  used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0], tables.stride(0), kh,
+                                                   window, bm, shuffled, staged, k_descale, v_descale,
+                                                   k_descale is not None and k_descale.numel() > 1,
+                                                   v_descale is not None and v_descale.numel() > 1, num_warps=warps,
+                                                   waves_per_eu=waves, reverse_local_assignment=True,
+                                                   llvm_fn_attrs="amdgpu-sched-strategy=coexec")
 
 
 def launch(
