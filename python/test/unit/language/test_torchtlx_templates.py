@@ -2,6 +2,7 @@
 import contextlib
 import functools
 import inspect
+import os
 import re
 import types
 import unittest
@@ -4988,7 +4989,62 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                 self.assertEqual((32 if banded else 0, 0.0),
                                  (first["MFMA_NONKDIM"], first["LAZY_RESCALE_THRESHOLD"]))
                 self.assertFalse(first["SCORE_MOD_IS_IDENTITY"])
+                self.assertFalse(any(c["EXP2_FMA"] for c in choices))
                 self.assertTrue(all(c["PIPELINED"] for c in choices))
+
+    def test_flex_forward_fast_softmax_flag(self):
+        """TLX_OPS_NONBITWISE_TORCHTLX_FLEX_FAST_SOFTMAX turns on the lazy frame, the exp2 FMA and the folded scale."""
+        from torch._inductor.ir import ComputedBuffer, InputBuffer
+        from triton.language.extra.tlx.inductor import flex_attention_templates
+
+        stock = self._forward_config()
+        stock.block_m, stock.block_n = 64, 32
+        score = mock.Mock(spec=ComputedBuffer)
+        score.data = mock.Mock(spec=InputBuffer)
+        score.data.get_name.return_value = "score"
+        for flag, identity in (("0", True), ("1", True), ("1", False)):
+            with self.subTest(flag=flag, identity=identity):
+                subgraphs = [score if identity else object(), object()]
+                choices = []
+                with (
+                        mock.patch.dict(os.environ, {"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_FAST_SOFTMAX": flag}),
+                        config.patch({"triton.tlx_mode": "force"}),
+                        mock.patch.object(flex_attention_templates, "current_target",
+                                          return_value=mock.Mock(key="gfx950", is_gfx1250=False)),
+                        mock.patch.object(flex_attention_templates, "_use_amd_flex_template", return_value=True),
+                        mock.patch.object(flex_attention_templates, "gfx950_flex_attention_template", self._Template()),
+                        mock.patch.object(flex_attention_templates, "_flex_fwd_base_configs",
+                                          side_effect=lambda configs: configs),
+                ):
+                    flex_attention_templates.append_tlx_flex(choices, [stock], self._forward_inputs(), subgraphs,
+                                                             object(), {}, 128, 128)
+                fast = flag == "1"
+                self.assertEqual([8.0 if fast and c["MFMA_NONKDIM"] else 0.0 for c in choices],
+                                 [c["LAZY_RESCALE_THRESHOLD"] for c in choices])
+                self.assertTrue(any(c["MFMA_NONKDIM"] for c in choices))
+                self.assertEqual([fast] * len(choices), [c["EXP2_FMA"] for c in choices])
+                self.assertEqual([fast and identity] * len(choices), [c["SCORE_MOD_IS_IDENTITY"] for c in choices])
+
+    def test_flex_nonbitwise_flags_in_fx_cache_key(self):
+        """Enabled flags reach the FX cache key details; with all flags off nothing is added."""
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+        from torch._inductor.codecache import FxGraphHashDetails
+        from triton.language.extra.tlx.inductor import flex_attention_templates
+
+        self.assertTrue(FxGraphHashDetails._tlx_flex_nonbitwise)
+
+        class Details:
+            pass
+
+        flex_attention_templates._key_on_nonbitwise_flags(Details)
+        names = flex_attention_templates._NONBITWISE_FLAGS
+        off = {f"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_{name}": "0" for name in names}
+        with mock.patch.dict(os.environ, off):
+            self.assertFalse(hasattr(Details(), "tlx_flex_nonbitwise"))
+        for name in names:
+            with self.subTest(flag=name), mock.patch.dict(os.environ,
+                                                          {**off, f"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_{name}": "1"}):
+                self.assertEqual((name, ), Details().tlx_flex_nonbitwise)
 
     def test_flex_forward_short_sequence_choices(self):
         """One or two KV blocks keep the previous loop and choices."""
