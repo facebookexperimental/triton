@@ -211,7 +211,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <section id="llvm" role="tabpanel" hidden>
 <div class="shead"><h2>LLVM pins</h2><span class="q" id="l-q">Which LLVM does the branch build against, and is a newer one waiting?</span><span class="owner">Owner: LLVM release owners</span></div>
 <div id="l-pins"></div>
-<p class="note">Each pin follows a branch of the LLVM fork. For main, the hourly <code>meta-llvm-branch-bundles.yml</code> run builds and validates a bundle for each new tip, opens a draft candidate PR that updates the pin, starts its GPU tests and perf smoke, and files a readiness issue for oncall.</p>
+<p class="note">The hourly <code>meta-llvm-branch-bundles.yml</code> workflow builds and validates SDKs for new LLVM fork tips, opens draft pin PRs, starts GPU tests, and files readiness issues. It also runs perf smoke on main.</p>
 </section>
 
 <p class="muted" style="margin-top:28px">Rebuilt every 15 minutes from GitHub Actions data by <code>.github/scripts/ci_health.py</code>; the rules are in <code>ci_health_rules.py</code>. Raw data: the <code>ci-health</code> release. Computed data: <a href="data.json">data.json</a>.</p>
@@ -573,7 +573,7 @@ function renderLLVM(u,branch){
         :c.status==="behind"?"It rolls the fork branch back.":"The LLVM source is the same.";
       const next=p.pr?`<span style="font-weight:620">Candidate PR:</span> <a href="${esc(p.pr.url)}">#${p.pr.number}</a> ${esc(p.pr.title)} <span class="muted">${p.pr.draft?"draft · ":""}opened ${ago(p.pr.created_at)}</span>`+
           (p.issue?`<br><span class="muted">Oncall issue:</span> <a href="${esc(p.issue.url)}">#${p.issue.number}</a> ${esc(p.issue.title)}`:"")
-        :!p.automated?`<span class="muted">Candidate PRs are opened for main only; update this pin by hand.</span>`
+        :!p.automated?`<span class="muted">No automatic candidate PR is configured for this pin.</span>`
         :p.tip.ready?`<span class="muted">The bundle is ready; the next hourly run opens the candidate PR.</span>`
         :`<span class="muted">The hourly run builds and validates the bundle, then opens the candidate PR.</span>`;
       status=`<b class="warn">● New LLVM on <code>${esc(p.fork_branch)}</code>:</b> ${forkSha(tip)}.`+sub(what)+sub(next)}
