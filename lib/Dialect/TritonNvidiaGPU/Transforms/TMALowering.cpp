@@ -3,7 +3,6 @@
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -230,28 +229,25 @@ public:
 // their descriptor with plain stores (`ttng.defer_release`), and the last one
 // issues a single release fence for the run (`ttng.batched_release`).
 //
-// Only creates outside loops are batched. A create in a loop rewrites its
-// descriptor slot every iteration, and the acquire's TMA flush is what orders
-// that rewrite after earlier TMA reads of the old descriptor.
-static bool isMovableAcrossForAcquire(Operation *op) {
-  if (isa<TensormapCreateOp, TensormapFenceproxyAcquireOp,
-          ReinterpretTensorDescOp, triton::gpu::GlobalScratchAllocOp>(op))
-    return true;
-  return op->getNumRegions() == 0 && isMemoryEffectFree(op);
-}
-
-static bool isInLoop(Operation *op) {
-  for (Operation *p = op->getParentOp(); p && !isa<FunctionOpInterface>(p);
-       p = p->getParentOp())
+// Only creates that run once per kernel are batched: outside loops, in the
+// kernel function. A create that runs repeatedly (in a loop, or in a callee
+// that a caller may invoke from a loop) rewrites its descriptor slot each time,
+// and the acquire's TMA flush is what orders that rewrite after earlier TMA
+// reads of the old descriptor.
+static bool mayRunRepeatedly(Operation *op) {
+  for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
     if (isa<LoopLikeOpInterface>(p))
       return true;
-  return false;
+    if (auto func = dyn_cast<FunctionOpInterface>(p))
+      return !func.isPublic();
+  }
+  return true;
 }
 
 static void batchTensormapReleases(ModuleOp m) {
   SmallVector<TensormapFenceproxyAcquireOp> acquires;
   m.walk([&](TensormapFenceproxyAcquireOp op) {
-    if (!isInLoop(op))
+    if (!mayRunRepeatedly(op))
       acquires.push_back(op);
   });
   // Acquires sunk below the same create keep their original order.
@@ -268,7 +264,7 @@ static void batchTensormapReleases(ModuleOp m) {
     for (Operation *it = acquire->getNextNode(); it; it = it->getNextNode()) {
       if (it == reinterpret)
         continue;
-      if (!isMovableAcrossForAcquire(it))
+      if (!isTensormapReleaseRunMovable(it))
         break;
       bool usesDesc = llvm::any_of(it->getOperands(), [&](Value v) {
         return v == descPtr ||
@@ -296,7 +292,7 @@ static void batchTensormapReleases(ModuleOp m) {
     create->removeAttr(kTMABatchedReleaseAttr);
   });
   m.walk([&](Block *block) {
-    if (block->empty() || isInLoop(&block->front()))
+    if (block->empty() || mayRunRepeatedly(&block->front()))
       return;
     SmallVector<TensormapCreateOp> run;
     auto flush = [&]() {
@@ -313,7 +309,7 @@ static void batchTensormapReleases(ModuleOp m) {
         run.push_back(create);
         continue;
       }
-      if (!isMovableAcrossForAcquire(&op) ||
+      if (!isTensormapReleaseRunMovable(&op) ||
           isa<TensormapFenceproxyAcquireOp>(op))
         flush();
     }
