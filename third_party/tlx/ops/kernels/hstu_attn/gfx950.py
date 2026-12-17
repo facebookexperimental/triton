@@ -47,6 +47,7 @@ bias, contextual prefix, max_attn_len, targets -- is carried over unchanged.
 Porting the load path to TLX is a follow-up.
 """
 
+import os
 from typing import List, Optional, Tuple
 
 import torch
@@ -2321,6 +2322,14 @@ BWD_VARIANTS = {
 # Cumulative tip of the schedule stack: resident-K mask-peel + register-resident
 # dR + preloaded dO transpose.
 DEFAULT_BWD_VARIANT: str = "kv_parallel_fa_schedule_mask_peel_resident_k_dr_early_do_t"
+# "1" also sends plain causal backwards (no targets, or a scalar `attn_scale`) to the FA-schedule backward. Its KV
+# parallelism changes how dQ/dK/dV accumulate, so it is off by default and is read per call; turning it on needs
+# code-owner approval.
+FA_BWD_ROUTE_ENV: str = "TLX_OPS_NONBITWISE_HSTU_ATTN_FA_BWD_ROUTE"
+
+
+def _fa_bwd_route_enabled() -> bool:
+    return os.environ.get(FA_BWD_ROUTE_ENV, "0") == "1"
 
 
 def tlx_gfx950_hstu_mha(
@@ -2388,7 +2397,9 @@ def hstu_attn(
     """HSTU ragged attention over ``(total_tokens, H, HEAD_DIM)``.
 
     The fully interleaved gfx950 backward is selected for the production-shaped
-    target-causal D=128 path. Other supported shapes use the general backward.
+    target-causal D=128 path; with ``FA_BWD_ROUTE_ENV`` also for causal D=128
+    attention without targets or with a scalar attention scale. Other supported
+    shapes use the general backward.
     ``space="full"`` uses the complete forward autotune space, while
     ``space="smoke"`` uses one representative configuration for correctness.
     """
@@ -2398,8 +2409,15 @@ def hstu_attn(
         raise ValueError(f"hstu_attn does not provide space={space!r}")
     global _SPACE
     _SPACE = space
-    use_fa_schedule = (num_targets is not None and attn_scale is None and max_attn_len == 0 and contextual_seq_len == 0
-                       and q.shape[-1] == 128 and v.shape[-1] == 128)
+    if _fa_bwd_route_enabled():
+        # Without targets, N <= 128 is a single FA-schedule KV block: the general backward's one launch is as fast as
+        # the FA schedule's three (dQ scratch zeroing, backward, dQ conversion).
+        use_fa_schedule = ((attn_scale is None or attn_scale.ndim == 0) and max_attn_len == 0
+                           and contextual_seq_len == 0 and q.shape[-1] == 128 and v.shape[-1] == 128
+                           and (num_targets is not None or max_seq_len > 128))
+    else:
+        use_fa_schedule = (num_targets is not None and attn_scale is None and max_attn_len == 0
+                           and contextual_seq_len == 0 and q.shape[-1] == 128 and v.shape[-1] == 128)
     bwd_variant = DEFAULT_BWD_VARIANT if use_fa_schedule else "default"
     return tlx_gfx950_hstu_mha(
         max_seq_len=max_seq_len,
