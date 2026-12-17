@@ -4987,6 +4987,49 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                 banded = sparse_q >= 128
                 self.assertEqual((32 if banded else 0, 0.0), (first["MFMA_NONKDIM"], first["LAZY_RESCALE_THRESHOLD"]))
                 self.assertFalse(first["SCORE_MOD_IS_IDENTITY"])
+                self.assertTrue(all(c["PIPELINED"] for c in choices))
+
+    def test_flex_forward_short_sequence_choices(self):
+        """One or two KV blocks keep the previous loop and choices."""
+        from triton.language.extra.tlx.inductor import flex_attention_templates
+
+        stock = self._forward_config()
+        stock.block_m, stock.block_n = 64, 32
+        cases = (
+            (128, [(128, 64, 4, False), (64, 32, 2, False), (128, 128, 4, False)]),
+            (256, [(128, 64, 4, False), (64, 32, 2, False), (128, 128, 4, False)]),
+            (512, [(128, 64, 4, True), (128, 64, 4, True), (64, 32, 2, True), (128, 128, 4, True)]),
+        )
+        for kv_len, expected in cases:
+            with self.subTest(kv_len=kv_len):
+                inputs = self._forward_inputs()
+                inputs[1] = self._Node([2, 8, kv_len, 128])
+                choices = []
+                with (
+                        config.patch({"triton.tlx_mode": "force"}),
+                        mock.patch.object(flex_attention_templates, "current_target",
+                                          return_value=mock.Mock(key="gfx950", is_gfx1250=False)),
+                        mock.patch.object(flex_attention_templates, "_use_amd_flex_template", return_value=True),
+                        mock.patch.object(flex_attention_templates, "gfx950_flex_attention_template", self._Template()),
+                        mock.patch.object(flex_attention_templates, "_flex_fwd_base_configs",
+                                          side_effect=lambda configs: configs),
+                ):
+                    flex_attention_templates.append_tlx_flex(
+                        choices,
+                        [stock, self._forward_config()],
+                        inputs,
+                        [object(), object()],
+                        object(),
+                        {},
+                        128,
+                        128,
+                    )
+                self.assertEqual(expected,
+                                 [(c["BLOCK_M"], c["BLOCK_N"], c["num_warps"], c["PIPELINED"]) for c in choices])
+                previous = [c for c in choices if not c["PIPELINED"]]
+                self.assertTrue(all(c["MFMA_NONKDIM"] == 0 for c in previous))
+                if previous:
+                    self.assertEqual((0, 32), (previous[0]["waves_per_eu"], previous[0]["matrix_instr_nonkdim"]))
 
     def test_flex_forward_stock_tiles_and_wide_head(self):
         """Stock-derived tiles follow the offline one with max_autotune on or off."""
