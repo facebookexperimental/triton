@@ -36,6 +36,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierInsertion.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Value.h"
 
@@ -620,6 +621,31 @@ void ConvertTritonGPUToLLVM::runOnOperation() {
   mlir::LowerToLLVMOptions option(context);
   option.overrideIndexBitwidth(32);
   TritonGPUToLLVMTypeConverter typeConverter(context, option, targetInfo);
+
+  if (triton::tools::isNpotAllowed()) {
+    auto hasNpotType = [](Type type) {
+      ArrayRef<int64_t> shape;
+      if (auto tensor = dyn_cast<RankedTensorType>(type))
+        shape = tensor.getShape();
+      else if (auto memDesc = dyn_cast<triton::gpu::MemDescType>(type)) {
+        auto layout =
+            dyn_cast<triton::gpu::LayoutEncodingTrait>(memDesc.getEncoding());
+        // A rank-one layout can count barriers, not tile elements.
+        if (!layout || layout.getRank() < 2)
+          return false;
+        shape = triton::gpu::dropPipeliningDim(memDesc.getShape(), layout);
+      }
+      return llvm::any_of(
+          shape, [](int64_t d) { return d > 0 && !llvm::isPowerOf2_64(d); });
+    };
+    WalkResult npot = mod.walk([&](Operation *op) {
+      return llvm::any_of(op->getResultTypes(), hasNpotType)
+                 ? WalkResult::interrupt()
+                 : WalkResult::advance();
+    });
+    if (npot.wasInterrupted())
+      mod->setAttr("ttg.has_npot_shape", BoolAttr::get(context, true));
+  }
 
   if (failed(validateWarpPredicates(mod)) ||
       failed(lowerFunctions(mod, typeConverter, targetInfo))) {
