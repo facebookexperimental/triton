@@ -630,8 +630,12 @@ def improvement_annotation(jump):
     draft["title"] = f"{jump['op']} {jump['direction']} throughput {gain} across {scope}"
     detail = (f"TLX geometric mean rose from {jump['geomean_before']:.2f} to {jump['geomean_after']:.2f} TFLOP/s, "
               f"{gain} across {scope} since {day(jump['previous_date']).isoformat()}.")
-    pr = next((c["pr"] for c in jump["candidates"] if type(c["pr"]) is int), None)
-    if pr is not None:
+    if jump["dropped_keys"]:
+        detail += f" The new run lacks valid measurements for {len(jump['dropped_keys'])} of the {jump['valid_before']} previous inputs."
+    if jump["environment_changes"]:
+        detail += " " + dashboard.environment_note(jump["environment_changes"])
+    pr = jump["candidates"][0]["pr"] if jump["candidates"] else None
+    if type(pr) is int:
         draft["pr"] = pr
         draft["detail"] = f"{detail} PR #{pr} is an unconfirmed candidate."
     else:
@@ -650,6 +654,9 @@ def detect_improvements(nights, date=None):
         if not previous or regime(previous) != regime(night):
             continue
         before, after = measured_cohorts(previous), measured_cohorts(night)
+        env_before = {**environment(previous), "triton": previous.get("triton")}
+        env_after = {**environment(night), "triton": night.get("triton")}
+        changes = dashboard.env_changes(env_before, env_after)
         found = None
         for op, direction in sorted(before.keys() & after.keys()):
             a, b = before[op, direction], after[op, direction]
@@ -678,6 +685,12 @@ def detect_improvements(nights, date=None):
                 "previous_sha": previous["sha"],
                 "range": f"{previous['sha']}..{night['sha']}",
                 "candidates": dashboard.suspects(found, op, platform, signature=None),
+                "environment_before": env_before,
+                "environment_after": env_after,
+                "environment_changes": changes,
+                "valid_before": len(a),
+                "valid_after": len(b),
+                "dropped_keys": sorted(a.keys() - b.keys()),
                 "compared": len(keys),
                 "geomean_before": statistics.geometric_mean(a[k]["tlx_tflops"] for k in keys),
                 "geomean_after": statistics.geometric_mean(b[k]["tlx_tflops"] for k in keys),

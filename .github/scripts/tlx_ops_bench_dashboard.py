@@ -72,7 +72,7 @@ BENCH_SCRIPT = {
     "mm": "bench_mm.py", "addmm": "bench_addmm.py", "flash_attn": "bench_flash_attn.py", "flash_attn_mxfp8":
     "bench_flash_attn_mxfp8.py", "hstu_attn_dev": "bench_hstu_attn.py", "hstu_cross_attn": "bench_hstu_cross_attn.py",
     "kimi_delta_attention": "bench_kda.py", "kda_paged_prefill": "bench_kda_prefill.py", "kda_recurrent_decode":
-    "bench_kda_decode.py"
+    "bench_kda_decode.py", "norm_fwd": "bench_norm.py"
 }
 #: Per-platform fields the page shows in its version panel, taken from the latest night.
 PLATFORM_FIELDS = ("gpu", "driver", "torch", "runtime", "triton", "governed", "timing", "version", "sha", "ci")
@@ -94,7 +94,8 @@ ARCH_TAGS = ("sm80", "sm90", "sm100", "sm107", "gfx942", "gfx950", "gfx1250")
 KERNEL_DIR = {
     "mm": "mm", "addmm": "addmm", "bmm": "bmm", "flash_attn": "flash_attn", "flash_attn_mxfp8": "flash_attn_mxfp8",
     "hstu_attn_dev": "hstu_attn", "hstu_cross_attn": "hstu_cross_attn", "kimi_delta_attention": "kda",
-    "kda_paged_prefill": "kda", "kda_recurrent_decode": "kda"
+    "kda_paged_prefill": "kda", "kda_recurrent_decode": "kda", "grouped_gemm_mxfp8": "grouped_gemm_mxfp", "norm_fwd":
+    "norm"
 }
 DISPATCH = ("third_party/tlx/ops/__init__.py", "third_party/tlx/ops/_catalog.py",
             "third_party/tlx/ops/kernels/__init__.py", "third_party/tlx/language/tlx/hw/target.py")
@@ -648,7 +649,8 @@ def numa(night):
 def env_changes(a, b):
     """What differs between two nights' environments, as {field, from, to}."""
     changes = [{"field": label, "from": a.get(f), "to": b.get(f)}
-               for f, label in (("gpu", "GPU"), ("driver", "driver"), ("torch", "torch"), ("runtime", "runtime"))
+               for f, label in (("gpu", "GPU"), ("driver", "driver"), ("torch", "torch"), ("runtime", "runtime"),
+                                ("triton", "Triton"))
                if a.get(f) != b.get(f)]
     governed = [[g for g in n.get("governed") or [] if not g.startswith("NUMA")] for n in (a, b)]
     if governed[0] != governed[1]:
@@ -661,6 +663,11 @@ def env_changes(a, b):
     if a.get("timing") != b.get("timing"):
         changes.append({"field": "timing", "from": json.dumps(a.get("timing")), "to": json.dumps(b.get("timing"))})
     return changes
+
+
+def environment_note(changes):
+    differences = [f"{c['field']} from {c['from'] or 'not recorded'} to {c['to'] or 'not recorded'}" for c in changes]
+    return "Environment changed: " + "; ".join(differences) + "."
 
 
 def llvm_pin(sha, name, *, full=False):
@@ -1227,9 +1234,13 @@ def report(args):
         with open(args.improvements) as fh:
             jumps = json.load(fh)
         if jumps:
+            lines += ["#### Overnight throughput gains", ""]
+            # All rows in this report compare the same two platform nights.
+            if jumps[0]["environment_changes"]:
+                lines += [environment_note(jumps[0]["environment_changes"]), ""]
             lines += [
-                "#### Overnight throughput gains", "", "| Op | Gain | Common inputs | Commits | Top candidate |",
-                "| --- | ---: | ---: | --- | --- |"
+                "| Op | Gain | Common inputs | Dropped inputs | Commits | Top candidate |",
+                "| --- | ---: | ---: | ---: | --- | --- |"
             ]
         for jump in jumps:
             a, b = jump["previous_sha"], jump["sha"]
@@ -1241,7 +1252,7 @@ def report(args):
                         if top["pr"] else f"[`{top['sha']}`](https://github.com/{REPO}/commit/{top['sha']})")
                 candidate = f"{link} {_cell(top['title'])}"
             lines.append(f"| {jump['op']} / {jump['direction']} | {jump['ratio'] - 1:+.2%} | {jump['compared']} | "
-                         f"{compare} | {candidate} |")
+                         f"{len(jump['dropped_keys'])} | {compare} | {candidate} |")
     print("\n".join(lines))
 
 
