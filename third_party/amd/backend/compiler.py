@@ -524,6 +524,13 @@ class HIPOptions:
     # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
 
+    # Experimental: annotate conditional loads with rocdl.balance_waits. On supported targets,
+    # LLVM can pad the opposite arm to keep partial waits exact on both paths.
+    # Off by default; enable per kernel with
+    # `kernel[grid](..., counter_padding=True)` (or `triton.Config(..., counter_padding=True)`), or
+    # process-wide with TRITON_HIP_COUNTER_PADDING=1.
+    counter_padding: bool = False
+
     def __post_init__(self):
         if self.wgp_cu_mode not in ("wgp", "cu"):
             raise ValueError("wgp_cu_mode must be 'wgp' or 'cu'")
@@ -636,6 +643,8 @@ class HIPBackend(BaseBackend):
             # explicit per-config value takes precedence so autotuning can
             # select the scheduler independently for each kernel variant.
             args["enable_sched_group_barrier_scheduler"] = knobs.amd.enable_ttgir_schedule
+        if knobs.amd.counter_padding is not None:
+            args["counter_padding"] = knobs.amd.counter_padding
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() if k in opts and opts[k] is not None})
         args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args.get("enable_fp_fusion"))
         return HIPOptions(**args)
@@ -1020,6 +1029,7 @@ class HIPBackend(BaseBackend):
             __HIP_FTZ,
             options.enable_tree_reduction,
             options.wgp_cu_mode == "cu",
+            options.counter_padding,
         )
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
