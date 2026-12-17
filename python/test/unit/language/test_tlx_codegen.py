@@ -9143,14 +9143,10 @@ def test_attention_backward_occ1_war_drain_assembly(shape, packed_dq):
         ((8, 64, 8, 8192), False): ((8, 24), ),
         ((8, 64, 8, 8192), True): ((8, 8), ),
     }[(shape, packed_dq)]
-    expected_drains = {
-        ((16, 16, 16, 16384), False): (16, (14, 15)),
-        ((16, 16, 16, 16384), True): (16, (15, )),
-        ((8, 64, 8, 8192), False): (16, (14, 15)),
-        ((8, 64, 8, 8192), True): (16, (15, )),
-    }[(shape, packed_dq)]
-    assert drains[0] == expected_drains[0]
-    assert drains[1] in expected_drains[1]
+    # The ordered-XDL and same-pipe bounds replace some full drains with
+    # partial waits. The late-load schedule can vary by one full drain.
+    assert drains[0] == 14, drains
+    assert drains[1] in (10, 11), drains
 
 
 @pytest.mark.parametrize("shape,packed_dq,occ1", [
