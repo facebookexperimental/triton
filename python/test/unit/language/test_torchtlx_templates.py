@@ -5045,6 +5045,37 @@ class TestFlexAttentionChoiceRegistration(TestCase):
                                                           {**off, f"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_{name}": "1"}):
                 self.assertEqual((name, ), Details().tlx_flex_nonbitwise)
 
+    def test_flex_forward_extra_tiles_flag(self):
+        """TLX_OPS_NONBITWISE_TORCHTLX_FLEX_EXTRA_TILES adds the 256x64 8-warp and 64x64 MFMA16 tiles."""
+        from triton.language.extra.tlx.inductor import flex_attention_templates
+
+        stock = self._forward_config()
+        stock.block_m, stock.block_n = 32, 32
+        cases = (
+            ("0", 128, [(128, 64, 4, 2), (128, 64, 4, 0)]),
+            ("0", 256, [(128, 64, 4, 2), (128, 64, 4, 0)]),
+            ("1", 128, [(128, 64, 4, 2), (128, 64, 4, 0), (64, 64, 4, 2)]),
+            ("1", 256, [(128, 64, 4, 2), (128, 64, 4, 0), (256, 64, 8, 2), (256, 64, 8, 0), (64, 64, 4, 2)]),
+        )
+        for flag, sparse_q, expected in cases:
+            with self.subTest(flag=flag, sparse_q=sparse_q):
+                choices = []
+                with (
+                        mock.patch.dict(os.environ, {"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_EXTRA_TILES": flag}),
+                        config.patch({"triton.tlx_mode": "force"}),
+                        mock.patch.object(flex_attention_templates, "current_target",
+                                          return_value=mock.Mock(key="gfx950", is_gfx1250=False)),
+                        mock.patch.object(flex_attention_templates, "_use_amd_flex_template", return_value=True),
+                        mock.patch.object(flex_attention_templates, "gfx950_flex_attention_template", self._Template()),
+                        mock.patch.object(flex_attention_templates, "_flex_fwd_base_configs", return_value=[]),
+                ):
+                    flex_attention_templates.append_tlx_flex(choices, [stock], self._forward_inputs(),
+                                                             [object(), object()], object(), {}, sparse_q, 128)
+                self.assertEqual(expected,
+                                 [(c["BLOCK_M"], c["BLOCK_N"], c["num_warps"], c["waves_per_eu"]) for c in choices])
+                self.assertEqual([32, 32] + [32, 32][:2 * (sparse_q == 256 and flag == "1")] + [16] * (flag == "1"),
+                                 [c["MFMA_NONKDIM"] for c in choices])
+
     def test_flex_forward_short_sequence_choices(self):
         """One or two KV blocks keep the previous loop and choices."""
         from triton.language.extra.tlx.inductor import flex_attention_templates

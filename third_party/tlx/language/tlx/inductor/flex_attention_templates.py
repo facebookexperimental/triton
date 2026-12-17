@@ -406,7 +406,7 @@ def _append_tlx_flex_amd_backward(
 
 # Default-off gfx950 forward changes whose numerics differ from the default
 # choices; enabling one needs code-owner approval.
-_NONBITWISE_FLAGS = ("FAST_SOFTMAX", )
+_NONBITWISE_FLAGS = ("FAST_SOFTMAX", "EXTRA_TILES")
 
 
 def _nonbitwise(change):
@@ -543,6 +543,15 @@ def _append_tlx_flex_amd(
         # Two waves per SIMD keep one wave's softmax under the other's MFMAs.
         for waves_per_eu in (2, 0):
             append(block_m, block_n, num_warps=4, waves_per_eu=waves_per_eu, matrix_instr_nonkdim=nonkdim, kpack=1)
+        if block_m == 128 and block_n == 64 and _nonbitwise("EXTRA_TILES"):
+            if fit(256, sparse_q) == 256:
+                # Sparse query blocks of 256+ rows (no block mask: one block
+                # spans the sequence) allow 8-wave tiles that share each K/V
+                # copy between two waves per SIMD.
+                for waves_per_eu in (2, 0):
+                    append(256, 64, num_warps=8, waves_per_eu=waves_per_eu, matrix_instr_nonkdim=32, kpack=1)
+            # Short sequences: twice the workgroups.
+            append(64, 64, num_warps=4, waves_per_eu=2, matrix_instr_nonkdim=16, kpack=1)
     for conf in _flex_fwd_base_configs(configs):
         if (fit(conf.block_m, sparse_q) == conf.block_m
                 and fit(conf.block_n, sparse_kv) == conf.block_n):
