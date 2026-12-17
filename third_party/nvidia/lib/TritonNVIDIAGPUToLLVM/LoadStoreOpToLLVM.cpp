@@ -185,6 +185,8 @@ StringRef getL1EvictionPriority(CachePolicy cachePolicy) {
       return ttng::stringifyCacheEvictionPriority(l1);
     return {};
   }
+  if (cachePolicy.modifier != triton::CacheModifier::NONE)
+    return {};
   if (cachePolicy.legacy == triton::EvictionPolicy::EVICT_FIRST)
     return "evict_first";
   if (cachePolicy.legacy == triton::EvictionPolicy::EVICT_LAST)

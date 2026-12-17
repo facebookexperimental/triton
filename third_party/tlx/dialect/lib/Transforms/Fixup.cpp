@@ -1219,51 +1219,17 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
         if (enc) {
           for (Value v : op->getResults())
             changed |= retypeWithEncoding(v, enc);
-          // Upstream #11759 lets a broadcast result carry a concrete layout
-          // that differs from a pinned sibling (e.g. a blocked broadcast
-          // chain feeding an op pinned to no_verify<mfma>). Retyping such a
-          // sibling to the placeholder would lie about its physical data
-          // distribution and forge a wrapper boundary the TTIR->TTGIR
-          // converter cannot materialize. When the physical layouts coincide
-          // (a wrapper-only difference, matching #11759's projection-equality
-          // rule) the retype is free and stays; otherwise bridge the use with
-          // an opaque ttg.require_layout, which survives conversion and is
-          // resolved later (stripped by tlx-resolve-placeholder-layouts, then
-          // lowered to a real convert_layout).
-          Attribute innerEnc = getEffectiveEncoding(enc);
+          // Bridge concrete operands at the use. View inference restores the
+          // producer's encoding if we replace it with the consumer's pin.
           bool isSelect = isa<arith::SelectOp>(op);
           for (auto en : llvm::enumerate(op->getOperands())) {
             Value operand = en.value();
-            // arith.select's condition (operand 0) must carry the encoding too,
-            // but its producer may be un-retypeable (e.g. a tt.call mask), so
-            // force a require_layout bridge for it.
-            bool isSelectCond = isSelect && en.index() == 0;
-            if (auto operandTy =
-                    dyn_cast<RankedTensorType>(operand.getType())) {
-              Attribute operandEnc = operandTy.getEncoding();
-              if (operandEnc && !isPlaceholderEncoding(operandEnc)) {
-                Attribute operandInner = getEffectiveEncoding(operandEnc);
-                bool samePhysical =
-                    innerEnc && operandInner &&
-                    isa_and_nonnull<ttg::DistributedEncodingTrait>(
-                        operandInner) &&
-                    isa_and_nonnull<ttg::DistributedEncodingTrait>(innerEnc) &&
-                    haveSamePhysicalLayout(
-                        operandTy.cloneWithEncoding(operandInner),
-                        operandTy.cloneWithEncoding(innerEnc));
-                if (!samePhysical) {
-                  OpBuilder b(op);
-                  auto bridgeTy = RankedTensorType::get(
-                      operandTy.getShape(), operandTy.getElementType(), enc);
-                  Value bridge = ttg::RequireLayoutOp::create(
-                      b, op->getLoc(), bridgeTy, operand);
-                  op->setOperand(en.index(), bridge);
-                  changed = true;
-                  continue;
-                }
-              }
-            }
-            bridgeOrRetype(operand, enc, op, en.index(), isSelectCond);
+            auto ty = dyn_cast<RankedTensorType>(operand.getType());
+            if (ty)
+              bridgeOrRetype(operand, enc, op, en.index(),
+                             (isSelect && en.index() == 0) ||
+                                 (ty.getEncoding() &&
+                                  !isPlaceholderEncoding(ty.getEncoding())));
           }
           return;
         }
