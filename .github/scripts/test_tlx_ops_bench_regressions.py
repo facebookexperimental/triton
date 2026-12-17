@@ -24,6 +24,82 @@ def history():
     return [night("20261101"), night("20261102"), night("20261103")]
 
 
+def test_improvement_reports_the_step_once_on_common_inputs_without_a_reference_gate():
+    values = {"a": 144, "b": 120, "c": 100, "new": 1}
+    before, after, steady = nights_of([{"a": 100, "b": 100, "c": 100, "removed": 500}, values, values])
+    before["ops"]["mm"]["cases"][0]["status"] = "noisy"
+    after["ops"]["mm"]["cases"][0].update(status="pip", ref_tflops=1000)
+    jump, = regressions.detect_improvements([before, after, steady])
+    assert (jump["platform"], jump["op"], jump["direction"]) == ("mi350", "mm", "fwd")
+    assert (jump["previous_date"], jump["date"]) == (before["date"], after["date"])
+    assert (jump["previous_sha"], jump["sha"]) == (before["sha"], after["sha"])
+    assert jump["range"] == f"{before['sha']}..{after['sha']}"
+    assert jump["compared"] == 3
+    assert jump["geomean_before"] == pytest.approx(100)
+    assert jump["geomean_after"] == pytest.approx(120)
+    assert jump["ratio"] == pytest.approx(1.2)
+    assert [(r["key"], r["before"], r["after"]) for r in jump["top_cases"]] == [("a", 100, 144), ("b", 100, 120)]
+    draft = jump["annotation"]
+    assert draft["date"] == after["date"] and draft.get("pr") is None
+    assert "needs attribution" in draft["detail"].lower()
+    assert "20.00%" in draft["title"] and "3 common" in draft["detail"]
+
+
+def test_improvement_includes_ten_percent_but_not_an_arithmetic_mean_above_ten_percent():
+    # With two unchanged inputs, the third must reach 1.10 cubed.
+    before = dict.fromkeys("abc", 100)
+    assert len(regressions.detect_improvements(nights_of([before, {**before, "a": 133.1}]))) == 1
+    assert regressions.detect_improvements(nights_of([before, {**before, "a": 133}])) == []
+
+
+def test_improvements_stay_out_of_regression_filing(tmp_path, monkeypatch):
+    for n in [night("20261101"), night("20261102", 110)]:
+        (tmp_path / f"{n['date']}.mi350.json").write_text(json.dumps(n))
+    alerts, gains = tmp_path / "regressions.json", tmp_path / "improvements.json"
+    monkeypatch.setattr("sys.argv", [
+        "detector",
+        str(tmp_path), "--platform", "mi350", "--date", "20261102", "--out",
+        str(alerts), "--improvements-out",
+        str(gains), "--file-issues"
+    ])
+    monkeypatch.setattr(regressions, "file_issues", lambda *args: pytest.fail("A gain must not file an issue"))
+    regressions.main()
+    assert json.loads(alerts.read_text()) == []
+    jump, = json.loads(gains.read_text())
+    assert jump["ratio"] == pytest.approx(1.1)
+
+
+@pytest.mark.parametrize("after", [
+    night("20261102", 120, mode="wallclock"),
+    night("20261102", 120, keys=("a", "b", "new")),
+    night("20261102", 120, direction="fwd"),
+    night("20261102", 120, platform="h100"),
+    night("20261103", 120),
+])
+def test_improvement_requires_three_matching_cases_on_consecutive_comparable_nights(after):
+    assert regressions.detect_improvements([night("20261101"), after]) == []
+
+
+def test_improvement_ranks_the_platform_kernel_first_and_marks_the_pr_as_a_candidate(monkeypatch):
+    nights = nights_of([dict.fromkeys("abc", 100), dict.fromkeys("abc", 115)])
+    for n in nights:
+        n["ops"]["mm_mxfp"] = n["ops"].pop("mm")
+    found = [
+        {"sha": "docs", "title": "Docs", "pr": 1, "files": ["README.md"]},
+        {"sha": "compiler", "title": "Compiler", "pr": 2, "files": ["lib/Analysis/Alias.cpp"]},
+        {"sha": "other", "title": "Other GPU", "pr": 3, "files": ["third_party/tlx/ops/kernels/mm_mxfp/sm100.py"]},
+        {
+            "sha": "kernel", "title": "Repack scales", "pr": 4, "files":
+            ["third_party/tlx/ops/kernels/mm_mxfp/gfx950.py"]
+        },
+    ]
+    monkeypatch.setattr("tlx_ops_bench_dashboard.commits", lambda a, b: found)
+    jump, = regressions.detect_improvements(nights)
+    assert [c["sha"] for c in jump["candidates"]] == ["kernel", "compiler"]
+    assert jump["annotation"]["pr"] == 4
+    assert "candidate" in jump["annotation"]["detail"].lower()
+
+
 def test_shadow_replay_tracks_cases_not_titles_and_keeps_all_observations():
     alert, = regressions.detect_all(history() + [night("20261104", 40, keys=("a", "b"))])
     a, b = sorted(alert["cases"], key=lambda c: c["key"])

@@ -89,7 +89,7 @@ PLATFORM_TARGET = {
     "b200": ("sm100", "third_party/nvidia/"), "h100": ("sm90", "third_party/nvidia/"), "mi350":
     ("gfx950", "third_party/amd/")
 }
-ARCH_TAGS = ("sm90", "sm100", "gfx942", "gfx950")
+ARCH_TAGS = ("sm80", "sm90", "sm100", "sm107", "gfx942", "gfx950", "gfx1250")
 #: Each op's kernel directory under third_party/tlx/ops/kernels/.
 KERNEL_DIR = {
     "mm": "mm", "addmm": "addmm", "bmm": "bmm", "flash_attn": "flash_attn", "flash_attn_mxfp8": "flash_attn_mxfp8",
@@ -598,8 +598,8 @@ def file_rank(path, op, platform):
     name = path.rsplit("/", 1)[-1]
     kernel = re.match(r"third_party/tlx/ops/kernels/([^/]+)/", path)
     if kernel:
-        if kernel.group(1) != KERNEL_DIR.get(op) or any(a in name and a != arch
-                                                        for a in ARCH_TAGS) and arch not in name:
+        if kernel.group(1) != KERNEL_DIR.get(op, op) or any(a in name and a != arch
+                                                            for a in ARCH_TAGS) and arch not in name:
             return None
         return 2 if "shape" in name else 1
     if path == "third_party/tlx/ops/kernels/_shape_suites.py":
@@ -607,8 +607,8 @@ def file_rank(path, op, platform):
     if path in DISPATCH:
         return 3
     if path.startswith("python/test/tlx_benchmark/"):
-        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (BENCH_SCRIPT.get(op),
-                                                                                     "conftest.py")
+        script = BENCH_SCRIPT.get(op, f"bench_{op}.py")
+        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (script, "conftest.py")
         return 4 if harness else None
     if path.startswith(("third_party/nvidia/", "third_party/amd/")):
         return 5 if path.startswith(backend) else None
@@ -1223,6 +1223,25 @@ def report(args):
         lines.append("")
     if not bad and not alerts:
         lines += ["No case below the perf floor or in error, and no regressions.", ""]
+    if args.improvements and os.path.exists(args.improvements):
+        with open(args.improvements) as fh:
+            jumps = json.load(fh)
+        if jumps:
+            lines += [
+                "#### Overnight throughput gains", "", "| Op | Gain | Common inputs | Commits | Top candidate |",
+                "| --- | ---: | ---: | --- | --- |"
+            ]
+        for jump in jumps:
+            a, b = jump["previous_sha"], jump["sha"]
+            compare = f"[`{a[:9]}..{b[:9]}`](https://github.com/{REPO}/compare/{a}...{b})"
+            candidate = "Needs attribution"
+            if jump["candidates"]:
+                top = jump["candidates"][0]
+                link = (f"[#{top['pr']}](https://github.com/{REPO}/pull/{top['pr']})"
+                        if top["pr"] else f"[`{top['sha']}`](https://github.com/{REPO}/commit/{top['sha']})")
+                candidate = f"{link} {_cell(top['title'])}"
+            lines.append(f"| {jump['op']} / {jump['direction']} | {jump['ratio'] - 1:+.2%} | {jump['compared']} | "
+                         f"{compare} | {candidate} |")
     print("\n".join(lines))
 
 
@@ -1271,6 +1290,7 @@ def main():
     rep = sub.add_parser("report")
     rep.add_argument("summary")
     rep.add_argument("--regressions", help="the regression detector's output for this night")
+    rep.add_argument("--improvements", help="overnight throughput gains and candidate commits")
     r = sub.add_parser("render")
     r.add_argument("outdir")
     r.add_argument("--from", dest="source", help="read summaries from this directory instead of the release")

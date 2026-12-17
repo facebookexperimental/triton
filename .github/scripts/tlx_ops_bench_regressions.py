@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Detect measured nightly throughput regressions; --file-issues enables GitHub writes."""
+"""Report nightly throughput changes. Only regressions can file GitHub issues."""
 import argparse
 import collections
 import datetime as dt
@@ -11,8 +11,8 @@ import re
 import statistics
 from urllib.parse import urlencode
 
+import tlx_ops_bench_dashboard as dashboard
 from failure_issues import gh
-from tlx_ops_bench_dashboard import read_summaries
 
 BASELINE_SAMPLES = 3
 MAX_AGE_DAYS = 14
@@ -20,6 +20,7 @@ CASE_RATIO = 0.70
 NOISY_CASE_RATIO = 0.50
 COHORT_RATIO = 0.90
 MIN_COHORT_CASES = 3
+IMPROVEMENT_RATIO = 1.10
 BEST_RATIO = 0.85
 RECOVERY_RATIO = 0.90
 GATE_SAMPLES = 10
@@ -613,6 +614,83 @@ def detect_all(nights):
     return sorted(merged.values(), key=lambda a: (a["date"], a["op"], a["direction"]))
 
 
+def measured_cohorts(night):
+    cohorts = collections.defaultdict(dict)
+    for op, result in night["ops"].items():
+        for case in result["cases"]:
+            if valid(case):
+                cohorts[op, case["direction"]][case["key"]] = case
+    return cohorts
+
+
+def improvement_annotation(jump):
+    draft = {k: jump[k] for k in ("date", "platform", "op", "direction")}
+    gain = f"{jump['ratio'] - 1:+.2%}"
+    scope = f"{jump['compared']} common inputs"
+    draft["title"] = f"{jump['op']} {jump['direction']} throughput {gain} across {scope}"
+    detail = (f"TLX geometric mean rose from {jump['geomean_before']:.2f} to {jump['geomean_after']:.2f} TFLOP/s, "
+              f"{gain} across {scope} since {day(jump['previous_date']).isoformat()}.")
+    pr = next((c["pr"] for c in jump["candidates"] if type(c["pr"]) is int), None)
+    if pr is not None:
+        draft["pr"] = pr
+        draft["detail"] = f"{detail} PR #{pr} is an unconfirmed candidate."
+    else:
+        draft["detail"] = f"{detail} Needs attribution."
+    return draft
+
+
+def detect_improvements(nights, date=None):
+    """Compare the same inputs on consecutive calendar nights. Only look up commits for reported gains."""
+    by_day = {(n["platform"], day(n["date"])): n for n in nights}
+    jumps = []
+    for (platform, today), night in sorted(by_day.items()):
+        if date is not None and night["date"] != date:
+            continue
+        previous = by_day.get((platform, today - dt.timedelta(days=1)))
+        if not previous or regime(previous) != regime(night):
+            continue
+        before, after = measured_cohorts(previous), measured_cohorts(night)
+        found = None
+        for op, direction in sorted(before.keys() & after.keys()):
+            a, b = before[op, direction], after[op, direction]
+            keys = sorted(a.keys() & b.keys())
+            if len(keys) < MIN_COHORT_CASES:
+                continue
+            ratios = {k: b[k]["tlx_tflops"] / a[k]["tlx_tflops"] for k in keys}
+            ratio = statistics.geometric_mean(ratios.values())
+            # An exact 10% gain can round one float below 1.10, as with ratios 1.331, 1 and 1.
+            if ratio < math.nextafter(IMPROVEMENT_RATIO, 0):
+                continue
+            if found is None:
+                found = dashboard.commits(previous["sha"], night["sha"]) or []
+            top = sorted((k for k in keys if ratios[k] > 1), key=ratios.get, reverse=True)[:5]
+            top_cases = [{
+                "key": k, "params": b[k]["params"], "dtype": b[k]["dtype"], "before": a[k]["tlx_tflops"], "after":
+                b[k]["tlx_tflops"], "ratio": ratios[k], "status_before": a[k]["status"], "status_after": b[k]["status"]
+            } for k in top]
+            jump = {
+                "platform": platform,
+                "op": op,
+                "direction": direction,
+                "date": night["date"],
+                "sha": night["sha"],
+                "previous_date": previous["date"],
+                "previous_sha": previous["sha"],
+                "range": f"{previous['sha']}..{night['sha']}",
+                "candidates": dashboard.suspects(found, op, platform, signature=None),
+                "compared": len(keys),
+                "geomean_before": statistics.geometric_mean(a[k]["tlx_tflops"] for k in keys),
+                "geomean_after": statistics.geometric_mean(b[k]["tlx_tflops"] for k in keys),
+                "ratio": ratio,
+                "status_before": collections.Counter(a[k]["status"] for k in keys),
+                "status_after": collections.Counter(b[k]["status"] for k in keys),
+                "top_cases": top_cases,
+            }
+            jump["annotation"] = improvement_annotation(jump)
+            jumps.append(jump)
+    return jumps
+
+
 def issue_title(alert):
     return f"[perf-regression] {alert['platform']} / {alert['op']} / {alert['direction']}"
 
@@ -801,6 +879,7 @@ def main():
     parser.add_argument("--platform")
     parser.add_argument("--date")
     parser.add_argument("--out")
+    parser.add_argument("--improvements-out", help="write overnight gains and draft annotations for review")
     parser.add_argument("--steps-out", help="optional path to write shadow plateau-step candidates")
     parser.add_argument("--file-issues", action="store_true")
     parser.add_argument("--queue-bisects", action="store_true")
@@ -814,7 +893,7 @@ def main():
         return
     if not (args.platform and args.date and args.out):
         parser.error("--platform, --date and --out are required for detection")
-    nights = read_summaries(args.directory).get(args.platform, [])
+    nights = dashboard.read_summaries(args.directory).get(args.platform, [])
     if not any(n["date"] == args.date for n in nights):
         raise SystemExit(f"Missing current summary: {args.date}.{args.platform}.json")
     alerts = [a for a in detect_all(nights) if a["date"] == args.date]
@@ -822,6 +901,9 @@ def main():
         print("Historical dispatch; no current alerts.")
         alerts = []
     Path(args.out).write_text(json.dumps(alerts, indent=2))
+    if args.improvements_out:
+        jumps = detect_improvements(nights, args.date)
+        Path(args.improvements_out).write_text(json.dumps(jumps, indent=2))
     if args.steps_out:
         Path(args.steps_out).write_text(
             json.dumps([s for s in detect_steps(nights) if s["date"] == args.date], indent=2))
