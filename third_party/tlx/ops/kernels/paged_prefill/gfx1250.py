@@ -313,9 +313,11 @@ def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, unif
     if bm > 128:
         return bm, 4, 1, True
     if bm == 128:
-        # Native FP8 packs favor two-wave window tiles for 16Q/2KV. Linear
-        # FP8 caches retain the larger tile to amortize their LDS conversions.
+        # One wave converts each K/V page once for all 64 rows. Keep a
+        # second resident wave for shorter prompts with a partial window.
         if windowed and fp8_shuffled and kv_heads == 2:
+            if kv_length - query_length >= window or query_length >= 16384:
+                return 64, 1, 1, True
             return 64, 2, 2, True
         return 128, 4, 2, windowed or (kv_heads >= 16 and kv_length <= 2048)
     return 64, 2, 2, False

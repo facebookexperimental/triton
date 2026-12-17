@@ -22,15 +22,20 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-# Layout values include every field in the compilation cache key.
-WMMA_TWO = tl.constexpr(tlx.amd_wmma_layout([[1, 0]], instr_shape=(16, 16, 32)))
-WMMA_FOUR = tl.constexpr(tlx.amd_wmma_layout([[2, 0], [4, 0]], [[0, 1], [1, 0]], instr_shape=(16, 16, 32)))
+
+@triton.constexpr_function
+def _wmma_layout(warps):
+    # Construct the layout at compile time. A global layout can memoize a
+    # process-specific hash that changes the JIT cache key across workers.
+    if warps == 4:
+        return tlx.amd_wmma_layout([[2, 0], [4, 0]], [[0, 1], [1, 0]], instr_shape=(16, 16, 32))
+    return tlx.amd_wmma_layout([[1, 0]] if warps == 2 else [], instr_shape=(16, 16, 32))
 
 
 @triton.jit
 def _dot(a, b, c, *, EXPLICIT: tl.constexpr = True):
     if EXPLICIT:
-        layout: tl.constexpr = WMMA_TWO if tlx.num_warps() == 2 else WMMA_FOUR
+        layout: tl.constexpr = _wmma_layout(tlx.num_warps())
         aa = tlx.require_layout(a, tlx.dot_operand_layout(0, layout, k_width=8))
         bb = tlx.require_layout(b, tlx.dot_operand_layout(1, layout, k_width=8))
         cc = tlx.require_layout(c, layout)
@@ -79,7 +84,7 @@ def _mask_v(v, key_start, SK, *, EXPLICIT: tl.constexpr = True):
     # An inferred tail-mask layout can propagate back to V loads and add
     # LDS conversions. Keep four-wave masking in the dot-operand layout.
     if EXPLICIT and tlx.num_warps() == 4:
-        layout: tl.constexpr = tlx.dot_operand_layout(1, WMMA_FOUR, k_width=8)
+        layout: tl.constexpr = tlx.dot_operand_layout(1, _wmma_layout(4), k_width=8)
         idx = tlx.require_layout(tl.arange(0, 64), tlx.slice_layout(layout, 1))
         v = tlx.require_layout(v, layout)
     else:
@@ -238,6 +243,12 @@ def _view_k(kb, slot, SHUFFLED: tl.constexpr):
         view = tlx.local_trans(view, [1, 0, 2])
         view = tlx.local_reshape(view, [64, 64])
         return tlx.local_load(tlx.local_trans(view)).to(tl.bfloat16)
+    elif kb.type.element_ty == tl.float8e4nv:
+        # In linear K each lane reads eight adjacent head elements. Transpose
+        # in registers so the LDS load stays vectorized through conversion.
+        layout: tl.constexpr = tlx.layout(shape=((16, 2, tlx.num_warps()), (8, 4, 4)),
+                                          stride=((64, 8, 0), (1, 16, 1024)))
+        return tlx.local_load(tlx.local_view(kb, slot), layout=layout).trans().to(tl.bfloat16)
     else:
         return tlx.local_load(tlx.local_trans(tlx.local_view(kb, slot))).to(tl.bfloat16)
 
@@ -254,11 +265,17 @@ def _view_v(vb, slot, SHUFFLED: tl.constexpr, *, EXPLICIT: tl.constexpr = True):
         view = tlx.local_reshape(tlx.local_view(vb, slot), [64 // X, 64, X])
         view = tlx.local_trans(view, [0, 2, 1])
         v = tlx.local_load(tlx.local_reshape(view, [64, 64]))
+    elif vb.type.element_ty == tl.float8e4nv:
+        # V needs eight successive keys per lane. The transposed LDS load
+        # (ds_load_tr8_b64) gathers them directly into the WMMA operand.
+        layout: tl.constexpr = tlx.layout(shape=((16, 2, tlx.num_warps()), (8, 4, 4)),
+                                          stride=((1, 512, 0), (64, 1024, 16)))
+        v = tlx.local_load(tlx.local_view(vb, slot), layout=layout)
     else:
         v = tlx.local_load(tlx.local_view(vb, slot))
     v = v.to(tl.bfloat16)
     if EXPLICIT and tlx.num_warps() == 4:
-        v = tlx.require_layout(v, tlx.dot_operand_layout(1, WMMA_FOUR, k_width=8))
+        v = tlx.require_layout(v, tlx.dot_operand_layout(1, _wmma_layout(4), k_width=8))
     return v
 
 
@@ -809,8 +826,8 @@ def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128
                   staged=False, k_descale=None, v_descale=None):
     kh = q.shape[1] // 8
     warps = (4 if bm >= 256 else 2) if warps is None else warps
-    if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
-        raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
+    if warps not in (1, 2, 4) or bm < (128 if warps == 4 else 32):
+        raise ValueError("Packed WMMA needs at least 32 rows for one or two waves, or 128 rows for four waves")
     return packed_prefill_kernel[(triton.cdiv(max_q * 8, bm), kh,
                                   used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0], tables.stride(0), kh,
                                                    window, bm, shuffled, staged, k_descale, v_descale,

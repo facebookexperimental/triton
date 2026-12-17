@@ -7994,7 +7994,7 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
                          [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
                           for m in (64, 128, 256, 512)
                           for w in (0, 2048)
-                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
+                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64"), (64, 1, 1, 2048, True, "i32")] +
                          # The 32-row waves that serving selects for windows and short contexts.
                          [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
@@ -8003,9 +8003,8 @@ def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled,
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
     fp8 = kv_dtype == "fp8e4nv"
-    # Serving stages wide tiles, 128-row/two-wave tiles, and native FP8's
-    # 64-row/two-wave window tiles.
-    staged = block_m >= 256 or (waves == 2 and (block_m == 128 or (fp8 and shuffled and window != 0)))
+    # Stage the output for the single-wave FP8 window tile and wide tiles.
+    staged = warps == 1 or block_m >= 256 or (waves == 2 and (block_m == 128 or (fp8 and shuffled and window != 0)))
     constants = {
         "KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD": fp8,
         "V_PER_HEAD": False
@@ -8030,8 +8029,11 @@ def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled,
     assert "v_wmma" in amdgcn
     assert compiled.metadata.shared <= 320 * 1024
     assert ("tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn) == staged
-    if waves == 2:
-        # Two resident waves per SIMD must not be bought with spills.
+    if fp8:
+        # Both cache layouts should load FP8 packs, including on replay.
+        assert "ds_load_u8" not in amdgcn
+    if waves == 2 or warps == 1:
+        # Keep both the two-resident-wave and single-wave window tiles spill-free.
         assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
 
 

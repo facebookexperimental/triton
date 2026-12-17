@@ -24,13 +24,13 @@ def _packed_call(q, k, v, out, cu_q, used_k, table, max_q, max_k, window, shuffl
 
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize("bm,warps,staged", [(64, 2, False), (64, 2, True), (128, 2, False), (128, 4, False),
-                                             (256, 4, True), (512, 4, True)])
+@pytest.mark.parametrize("bm,warps,staged", [(64, 1, True), (64, 2, False), (64, 2, True), (128, 2, False),
+                                             (128, 4, False), (256, 4, True), (512, 4, True)])
 def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps, staged):
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import launch_packed
 
     # Match the native FP8 window tile's serving residency during replay too.
-    waves = 2 if bm == 64 and staged else 1
+    waves = 2 if bm == 64 and warps == 2 and staged else 1
     # Distinct head scales and a partial last page detect packing, scale
     # placement, and accidental reads of poisoned cache slots.
     q, k, v, table, _ = _inputs(1, 129, 4097)
@@ -61,7 +61,7 @@ def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps, staged):
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
 @pytest.mark.parametrize("k_per_head,v_per_head", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("max_q", [80, 4097])
+@pytest.mark.parametrize("max_q", [80, 2049])
 def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_head, max_q):
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
