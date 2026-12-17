@@ -2,8 +2,9 @@
 import pytest
 import torch
 import triton
-from triton.tlx.ops import (paged_attention_decode_fp8, paged_attention_decode_fp8_workspace, InvalidInput,
-                            UnsupportedOp, UnsupportedBackward, Space, BitwiseInvarianceSpec)
+from triton.tlx.ops import (paged_attention_decode, paged_attention_decode_workspace, paged_attention_decode_fp8,
+                            paged_attention_decode_fp8_workspace, InvalidInput, UnsupportedOp, UnsupportedBackward,
+                            Space, BitwiseInvarianceSpec)
 
 
 def _gfx1250_available():
@@ -168,6 +169,73 @@ def test_fp8_kv_decode_validation():
     with pytest.raises(ValueError, match='sliding windows'):
         paged_attention_decode_fp8(q, kp, vp, contexts, table, ks, vs, max_context_len=max_len, q_scale=qs,
                                    causal=False, sliding_window=16)
+
+
+@pytest.mark.skipif(not _gfx1250_available(), reason='Requires gfx1250')
+@pytest.mark.parametrize('batch', [1, 8, 64])
+@pytest.mark.parametrize('qlen', [7, 8])
+@pytest.mark.parametrize('causal,window', [(True, 0), (False, 0), (True, 2048)])
+def test_fp8_kv_decode_sbd_graph_replay(batch, qlen, causal, window):
+    # Exercise automatic SBD plans through the shared API at a graph's large
+    # capacity, with short/ragged live contexts and invalid unused table slots.
+    pattern = [0, 1, 63, 67, 512, 513, 2055, 2057]
+    if batch == 8 and window == 0:
+        # Cross the short-context budget boundary in one captured graph.
+        pattern = [0, 63, 1024, 8192, 32767, 32768, 32769, 65537]
+    lengths = [pattern[i % len(pattern)] for i in range(batch)]
+    lengths[-1] = max(pattern)
+    bound = 131072
+    q, kp, vp, contexts, table, ks, vs, _, _, k, v = _make_test_inputs(lengths, query_length=qlen,
+                                                                       max_context_len=bound)
+    plan = dict(max_context_len=bound, query_length=qlen, sliding_window=window)
+    workspace = paged_attention_decode_workspace(q, kp, vp, table, **plan)
+    out = torch.empty_like(q)
+
+    def call():
+        return paged_attention_decode(q, kp, vp, contexts, table, k_descale=ks, v_descale=vs, out=out,
+                                      workspace=workspace, causal=causal, **plan)
+
+    call()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        call()
+    for active in (lengths, [0] * batch, [min(n, 257) for n in lengths], lengths):
+        contexts.copy_(torch.tensor(active, device=q.device, dtype=contexts.dtype))
+        out.fill_(float('nan'))
+        for buffer in workspace or ():
+            buffer.fill_(float('nan'))
+        graph.replay()
+        expected = _reference(q, k, v, table, active, ks, vs, None, qlen, causal, window)
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out.float(), expected, atol=0.0005, rtol=0.01)
+
+
+@pytest.mark.skipif(not _gfx1250_available(), reason='Requires gfx1250')
+@pytest.mark.parametrize('batch', [8, 64])
+@pytest.mark.parametrize('qlen', [7, 8])
+def test_fp8_kv_decode_sbd_partial_cancellation(batch, qlen):
+    # Uniform attention leaves a residual of one across opposite-sign pages.
+    # Its survival tests FP32 partials and active-count agreement in the merge.
+    q, kp, _, lengths, table, ks, vs, _, _, _, v = _make_test_inputs([512] * batch, query_length=qlen,
+                                                                     max_context_len=131072)
+    q.zero_()
+    kp.zero_()
+    vs = torch.tensor([1., 8.], device=q.device)
+    vf = torch.zeros(v.shape, device=q.device)
+    first, second = table[:, 0].long(), table[:, 1].long()
+    vf[first, :, :63, 0] = 256.
+    vf[first, :, 63, 0] = 1.
+    vf[second, :, :63, 0] = -256.
+    vp = vf.to(v.dtype).reshape(v.shape[0], 2, 4, 16, 64).permute(0, 1, 2, 4, 3).contiguous()
+    plan = dict(max_context_len=131072, query_length=qlen)
+    workspace = paged_attention_decode_workspace(q, kp, vp, table, **plan)
+    for buffer in workspace or ():
+        buffer.fill_(float('nan'))
+    actual = paged_attention_decode(q, kp, vp, lengths, table, k_descale=ks, v_descale=vs, workspace=workspace, **plan)
+    expected = torch.zeros_like(q, dtype=torch.float32)
+    visible = torch.arange(513 - qlen, 513, device=q.device).repeat(batch)
+    expected[:, :, 0] = vs.repeat_interleave(8)[None, :] / visible[:, None]
+    torch.testing.assert_close(actual.float(), expected, atol=5e-4, rtol=.01)
 
 
 @pytest.mark.skipif(not _gfx1250_available(), reason='Requires gfx1250')
