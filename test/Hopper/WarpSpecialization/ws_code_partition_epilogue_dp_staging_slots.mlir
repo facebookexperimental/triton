@@ -22,6 +22,12 @@
 // slot 0 / slot 1 of the full and empty barrier arrays. Before the fix every
 // one of these indices was slot 0.
 
+// Check that the generated barriers inherit the suffixes of the two m_ij
+// buffers in IR order, not in the order of the channels' heap addresses.
+// CHECK-LABEL: tt.func public @_attn_fwd(
+// CHECK: %m_ij_0 = ttg.local_alloc {ttg.ws_generated_barrier}
+// CHECK: %m_ij_1 = ttg.local_alloc {ttg.ws_generated_barrier}
+
 // CHECK-LABEL: partition1(
 // DP0: wait full[0], TMA-store staging slot 0, release empty[0].
 // CHECK: ttg.memdesc_index %[[FULL:arg[0-9]+]][%c0_i32{{[_0-9]*}}]
