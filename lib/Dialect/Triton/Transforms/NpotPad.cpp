@@ -480,6 +480,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       if (isa<RankedTensorType>(v.getType()) && isConsumerDetermined(v))
         consumerDetermined.insert(v);
   });
+  auto warpsFor = [&](Block *block) {
+    // The pass option still controls the default region and non-specialized
+    // code; only explicit worker partitions override it.
+    for (; block; block = block->getParentOp()->getBlock())
+      if (isa<gpu::WarpSpecializePartitionsOp>(block->getParentOp()))
+        return *gpu::maybeLookupNumWarps(block);
+    return numWarps;
+  };
   // Adds v's total in-dim size (registers x lanes x warps) under its
   // mixed-radix and Blocked layouts to sum; false if v cannot take a
   // mixed-radix layout.
@@ -503,15 +511,16 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     // the encoding: it takes no part in the cost comparison.
     if (type.getEncoding())
       return hasFixedLegalEncoding(type);
+    int warps = warpsFor(v.getParentBlock());
     FailureOr<gpu::LinearEncodingAttr> exact = gpu::getMixedRadixEncoding(
-        ctx, type.getShape(), numWarps, threadsPerWarp, numCTAs);
+        ctx, type.getShape(), warps, threadsPerWarp, numCTAs);
     if (failed(exact))
       return false;
     if (consumerDetermined.contains(v))
       return true;
     ArrayRef<int64_t> pow2 = padded(type).getShape();
-    auto pad = gpu::getDefaultBlockedEncoding(ctx, pow2, numWarps,
-                                              threadsPerWarp, numCTAs);
+    auto pad = gpu::getDefaultBlockedEncoding(ctx, pow2, warps, threadsPerWarp,
+                                              numCTAs);
     sum.first += exact->getLinearLayout().getTotalInDimSize();
     sum.second += pad.toLinearLayout(pow2).getTotalInDimSize();
     return true;
@@ -533,13 +542,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       axisInfo.emplace(mod);
     const AxisInfo &info = *axisInfo->getAxisInfo(ptr);
     auto order = getOrderFromContiguity(info.getContiguity());
-    int64_t threads = int64_t(numWarps) * threadsPerWarp;
+    int warps = warpsFor(op->getBlock());
+    int64_t threads = int64_t(warps) * threadsPerWarp;
     unsigned pow2Vector = getAxisInfoVector(info, type, padded(type).getShape(),
                                             order[0], threads);
     unsigned vector =
         getAxisInfoVector(info, type, type.getShape(), order[0], threads);
     unsigned exactVector = gpu::getMixedRadixVector(
-        ctx, type.getShape(), vector, order, numWarps, threadsPerWarp,
+        ctx, type.getShape(), vector, order, warps, threadsPerWarp,
         npotStoreTakesPredicatedVector(op));
     return std::make_pair(
         llvm::divideCeil(type.getNumElements(), exactVector),
@@ -552,6 +562,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     auto dot = dyn_cast<DotOpInterface>(op);
     if (!dot)
       return std::nullopt;
+    int warps = warpsFor(op->getBlock());
     SmallVector<NpotDotOperandAccess, 2> operands;
     for (Value operand : {dot.getA(), dot.getB()}) {
       // A dot on shared-memory operands has no tensor cost model
@@ -593,9 +604,9 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       access.vector =
           getAxisInfoVector(info, load.getPtr().getType(),
                             cast<RankedTensorType>(load.getType()).getShape(),
-                            order[0], int64_t(numWarps) * threadsPerWarp);
+                            order[0], int64_t(warps) * threadsPerWarp);
     }
-    return getNpotDotSlowReason(op, operands, numWarps, threadsPerWarp, nonKDim,
+    return getNpotDotSlowReason(op, operands, warps, threadsPerWarp, nonKDim,
                                 target);
   };
   // A mixed-radix op's NPOT dim may be on any operand, e.g. a dot's B.
@@ -612,10 +623,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
         break;
       type = nullptr;
     }
-    FailureOr<gpu::LinearEncodingAttr> exact = failure();
-    if (type && !type.getEncoding())
-      exact = gpu::getMixedRadixEncoding(ctx, type.getShape(), numWarps,
-                                         threadsPerWarp, numCTAs);
+    if (!type || type.getEncoding())
+      return std::nullopt;
+    int warps = warpsFor(op->getBlock());
+    FailureOr<gpu::LinearEncodingAttr> exact = gpu::getMixedRadixEncoding(
+        ctx, type.getShape(), warps, threadsPerWarp, numCTAs);
     if (failed(exact))
       return std::nullopt;
     if (isa<DescriptorOpInterface>(op))
@@ -625,7 +637,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       return mixedRadix.getMixedRadixUnsupportedReason(
           exact->getLinearLayout());
     return getNpotDotUnsupportedReason(op, exact->getLinearLayout(), target,
-                                       numWarps, nonKDim);
+                                       warps, nonKDim);
   };
   // A dot or a descriptor remarks its target reason; else a padded connected
   // component remarks the first reason it pads, once.

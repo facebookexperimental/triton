@@ -132,6 +132,35 @@ tt.func @dot_k96_n_major(%pa: !tt.ptr<bf16>, %pb: !tt.ptr<bf16> {tt.divisibility
 
 // -----
 
+// At two worker warps, the same dot loses its 128-bit LDS writes and pads.
+// CHECK-LABEL: @ws_dot_k96_n_major
+// CHECK: tt.dot {{.*}} : tensor<64x128xbf16> * tensor<128x64xbf16> ->
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @ws_dot_k96_n_major(%pa: !tt.ptr<bf16>, %pb: !tt.ptr<bf16>) {
+    ttg.warp_specialize(%pa, %pb)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%pia: !tt.ptr<bf16>, %pib: !tt.ptr<bf16>) num_warps(2) {
+      %sa = tt.splat %pia : !tt.ptr<bf16> -> tensor<64x96x!tt.ptr<bf16>>
+      %a = tt.load %sa : tensor<64x96x!tt.ptr<bf16>>
+      %n = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+      %n2 = tt.expand_dims %n {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+      %nb = tt.broadcast %n2 : tensor<1x64xi32> -> tensor<96x64xi32>
+      %sb = tt.splat %pib : !tt.ptr<bf16> -> tensor<96x64x!tt.ptr<bf16>>
+      %pn = tt.addptr %sb, %nb {tt.divisibility = dense<16> : tensor<2xi32>} : tensor<96x64x!tt.ptr<bf16>>, tensor<96x64xi32>
+      %b = tt.load %pn : tensor<96x64x!tt.ptr<bf16>>
+      %c = arith.constant dense<0.0> : tensor<64x64xf32>
+      // expected-remark @+1 {{NPOT dot pads: N-major B is transposed to LDS in 32-bit K runs, padded in ds_write_b128}}
+      %d = tt.dot %a, %b, %c : tensor<64x96xbf16> * tensor<96x64xbf16> -> tensor<64x64xf32>
+      ttg.warp_return
+    } : (!tt.ptr<bf16>, !tt.ptr<bf16>) -> ()
+    tt.return
+  }
+}
+
+// -----
+
 // N=80's power-of-two part 16 holds one 16-wide warp, so the others go on M
 // and N's odd part is a register repeat; that spans less than padded.
 // CHECK-LABEL: @dot_n80
