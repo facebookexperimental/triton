@@ -47,6 +47,7 @@ on:
       - '.github/scripts/test_meta_llvm_bump.py'
       - '.github/workflows/ci-health.yml'
       - '.github/workflows/gpu-tests.yml'
+      - '.github/workflows/gpu-tests-cancel-on-close.yml'
       - '.github/workflows/gpu-tests-nightly.yml'
       - '.github/workflows/nightly-tlx-ops-bench.yml'
       - '.github/workflows/tritonbench.yml'

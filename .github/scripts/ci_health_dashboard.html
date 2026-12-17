@@ -177,7 +177,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <p class="note">Yellow: our jobs waited while fewer of our jobs ran than the pool size. The job data does not show why.</p>
 <p class="note">The number after each date is the pool size that day. B200 has had 8 runners since the evening of Oct 26 (Pacific); before that, the number is the most jobs ever seen at once. H100, MI350 and MI300 limits are not visible to us, so theirs is the most jobs seen at once in the window. Every branch and trigger counts, since they share the runners, so this card does not change with the branch filter. Only this repository's jobs count: other repositories share some runner pools.</p></div>
 <div class="card"><h3>GPU hours by trigger</h3><div id="u-trig"></div>
-<p class="note">PR runs carry most of the load. Cancelled runs (superseded PR pushes) count here, and are broken out in the outcome chart below.</p></div>
+<p class="note">PR runs carry most of the load. Cancelled runs (superseded PR pushes and closed PRs) count here, and are broken out in the outcome chart below.</p></div>
 <div class="card"><h3>GPU hours and runs per day, by run outcome</h3>
 <div class="legend"><span><i class="sw" style="background:var(--good)"></i>passed</span><span><i class="sw" style="background:var(--critical)"></i>test failure</span><span><i class="sw" style="background:var(--warning)"></i>build failure</span><span><i class="sw" style="background:var(--serious)"></i>setup failure</span><span><i class="sw" style="background:var(--neutral)"></i>cancelled</span></div>
 <h3 class="muted" style="margin-top:10px">GPU hours</h3><svg class="bars" id="o-hours" viewBox="0 0 720 190"></svg>

@@ -36,6 +36,13 @@ variables, so the variable does not stop the platform there. To stop it in every
 run, also add it to `PAUSED_PLATFORMS` in `scripts/gpu_test_selection.py`. B200
 is paused both ways while its runner is offline (#5032).
 
+Closing a PR cancels its GPU tests run.
+`workflows/gpu-tests-cancel-on-close.yml` runs when a PR closes and joins the
+PR's concurrency group (`gpu-tests-<number>`), which cancels that run. Main's
+push runs test a landed change again, and a dropped change needs no result. The
+workflow uses `pull_request_target`, so it also runs for a PR that conflicts with
+its base. It checks out nothing and has no token permissions.
+
 ## Checks and nightly reporting
 
 Use **GPU tests** as the aggregate required check: it fails when any job in the
