@@ -5,6 +5,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import pytest
 
+import tlx_ops_bench_dashboard as dashboard
 import tlx_ops_bench_regressions as regressions
 from tlx_ops_bench_regressions_shadow import replay
 
@@ -22,6 +23,134 @@ def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd"
 
 def history():
     return [night("20261101"), night("20261102"), night("20261103")]
+
+
+def test_improvement_reports_the_step_once_on_common_inputs_without_a_reference_gate():
+    values = {"a": 144, "b": 120, "c": 100, "new": 1}
+    before, after, steady = nights_of([{"a": 100, "b": 100, "c": 100, "removed": 500}, values, values])
+    before["ops"]["mm"]["cases"][0]["status"] = "noisy"
+    after["ops"]["mm"]["cases"][0].update(status="pip", ref_tflops=1000)
+    jump, = regressions.detect_improvements([before, after, steady])
+    assert (jump["platform"], jump["op"], jump["direction"]) == ("mi350", "mm", "fwd")
+    assert (jump["previous_date"], jump["date"]) == (before["date"], after["date"])
+    assert (jump["previous_sha"], jump["sha"]) == (before["sha"], after["sha"])
+    assert jump["range"] == f"{before['sha']}..{after['sha']}"
+    assert jump["compared"] == 3
+    assert jump["geomean_before"] == pytest.approx(100)
+    assert jump["geomean_after"] == pytest.approx(120)
+    assert jump["ratio"] == pytest.approx(1.2)
+    assert [(r["key"], r["before"], r["after"]) for r in jump["top_cases"]] == [("a", 100, 144), ("b", 100, 120)]
+    draft = jump["annotation"]
+    assert draft["date"] == after["date"] and draft.get("pr") is None
+    assert "needs attribution" in draft["detail"].lower()
+    assert "20.00%" in draft["title"] and "3 common" in draft["detail"]
+
+
+def test_improvement_includes_ten_percent_but_not_an_arithmetic_mean_above_ten_percent():
+    # With two unchanged inputs, the third must reach 1.10 cubed.
+    before = dict.fromkeys("abc", 100)
+    assert len(regressions.detect_improvements(nights_of([before, {**before, "a": 133.1}]))) == 1
+    assert regressions.detect_improvements(nights_of([before, {**before, "a": 133}])) == []
+
+
+def test_improvements_stay_out_of_regression_filing(tmp_path, monkeypatch):
+    for n in [night("20261101"), night("20261102", 110)]:
+        (tmp_path / f"{n['date']}.mi350.json").write_text(json.dumps(n))
+    alerts, gains = tmp_path / "regressions.json", tmp_path / "improvements.json"
+    monkeypatch.setattr("sys.argv", [
+        "detector",
+        str(tmp_path), "--platform", "mi350", "--date", "20261102", "--out",
+        str(alerts), "--improvements-out",
+        str(gains), "--file-issues"
+    ])
+    monkeypatch.setattr(regressions, "file_issues", lambda *args: pytest.fail("A gain must not file an issue"))
+    regressions.main()
+    assert json.loads(alerts.read_text()) == []
+    jump, = json.loads(gains.read_text())
+    assert jump["ratio"] == pytest.approx(1.1)
+
+
+@pytest.mark.parametrize("after", [
+    night("20261102", 120, mode="wallclock"),
+    night("20261102", 120, keys=("a", "b", "new")),
+    night("20261102", 120, direction="fwd"),
+    night("20261102", 120, platform="h100"),
+    night("20261103", 120),
+])
+def test_improvement_requires_three_matching_cases_on_consecutive_comparable_nights(after):
+    assert regressions.detect_improvements([night("20261101"), after]) == []
+
+
+def test_improvement_discloses_a_host_change_even_when_the_wheel_is_unchanged(tmp_path, monkeypatch, capsys):
+    before = night("20261215", governed=["NUMA node 1 (192 CPUs)"])
+    after = night("20261216", 115, governed=["NUMA node 1 (128 CPUs)"], sha=before["sha"], version="3.10.0+fb")
+    jump, = regressions.detect_improvements([before, after])
+    assert jump["environment_before"]["governed"] == before["governed"]
+    assert jump["environment_after"]["governed"] == after["governed"]
+    assert jump["candidates"] == []
+    summary, gains = tmp_path / "summary.json", tmp_path / "improvements.json"
+    summary.write_text(json.dumps(after))
+    gains.write_text(json.dumps([jump]))
+    monkeypatch.setattr("sys.argv", ["dashboard", "report", str(summary), "--improvements", str(gains)])
+    dashboard.main()
+    report = capsys.readouterr().out
+    assert "Overnight throughput gains" in report and "+15.00%" in report and "/compare/" in report
+    for text in [report, jump["annotation"]["detail"]]:
+        assert "Environment changed" in text and "NUMA" in text and "192 CPUs" in text and "128 CPUs" in text
+
+
+def test_improvement_reports_inputs_that_failed_on_the_faster_night():
+    before = night("20261101", keys="abcde")
+    after = night("20261102", 120, keys="abcde")
+    for case in after["ops"]["flash_attn_mxfp8"]["cases"][3:]:
+        case.update(status="error", tlx_tflops=None)
+    jump, = regressions.detect_improvements([before, after])
+    assert (jump["valid_before"], jump["valid_after"], jump["compared"]) == (5, 3, 3)
+    assert jump["dropped_keys"] == ["d", "e"]
+
+
+def test_improvement_does_not_substitute_a_lower_ranked_pr_for_the_top_commit(monkeypatch):
+    found = [
+        {"sha": "kernel", "title": "Tune", "pr": None, "files": ["third_party/tlx/ops/kernels/mm/gfx950.py"]},
+        {"sha": "compiler", "title": "Compiler", "pr": 2, "files": ["lib/Analysis/Alias.cpp"]},
+    ]
+    monkeypatch.setattr(dashboard, "commits", lambda a, b: found)
+    jump, = regressions.detect_improvements(nights_of([dict.fromkeys("abc", 100), dict.fromkeys("abc", 115)]))
+    assert [c["pr"] for c in jump["candidates"]] == [None, 2]
+    assert "pr" not in jump["annotation"] and "Needs attribution" in jump["annotation"]["detail"]
+
+
+@pytest.mark.parametrize("op,kernel", [("mm_mxfp", "mm_mxfp"), ("grouped_gemm_mxfp8", "grouped_gemm_mxfp")])
+def test_improvement_ranks_the_platform_kernel_first_and_marks_the_pr_as_a_candidate(monkeypatch, op, kernel):
+    nights = nights_of([dict.fromkeys("abc", 100), dict.fromkeys("abc", 115)])
+    for n in nights:
+        n["ops"][op] = n["ops"].pop("mm")
+    found = [
+        {"sha": "docs", "title": "Docs", "pr": 1, "files": ["README.md"]},
+        {"sha": "compiler", "title": "Compiler", "pr": 2, "files": ["lib/Analysis/Alias.cpp"]},
+        {"sha": "other", "title": "Other GPU", "pr": 3, "files": [f"third_party/tlx/ops/kernels/{kernel}/sm100.py"]},
+        {
+            "sha": "kernel", "title": "Repack scales", "pr": 4, "files":
+            [f"third_party/tlx/ops/kernels/{kernel}/gfx950.py"]
+        },
+    ]
+    monkeypatch.setattr("tlx_ops_bench_dashboard.commits", lambda a, b: found)
+    jump, = regressions.detect_improvements(nights)
+    assert [c["sha"] for c in jump["candidates"]] == ["kernel", "compiler"]
+    assert jump["annotation"]["pr"] == 4
+    assert "candidate" in jump["annotation"]["detail"].lower()
+
+
+def test_improvement_draft_for_the_norm_benchmark_passes_dashboard_validation(tmp_path, monkeypatch):
+    nights = series_nights({k: [100, 115] for k in "abc"})
+    found = [{"sha": "bench", "title": "Norm inputs", "pr": 5, "files": ["python/test/tlx_benchmark/bench_norm.py"]}]
+    monkeypatch.setattr(dashboard, "commits", lambda a, b: found)
+    jump, = regressions.detect_improvements(nights)
+    draft = jump["annotation"]
+    assert draft["op"] == "norm_fwd" and draft["pr"] == 5
+    monkeypatch.setattr(dashboard, "ANNOTATIONS", "drafts.json")
+    (tmp_path / "drafts.json").write_text(json.dumps([draft]))
+    assert dashboard.read_annotations(tmp_path) == [draft]
 
 
 def test_shadow_replay_tracks_cases_not_titles_and_keeps_all_observations():

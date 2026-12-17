@@ -181,6 +181,10 @@ jobs:
       actions: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Rank commits between wheel SHAs by the paths they changed.
+          fetch-depth: 0
+          filter: blob:none
       - uses: actions/download-artifact@v4
         with:
           name: tlx-ops-bench-${{ inputs.platform }}-${{ inputs.version }}
@@ -227,7 +231,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload tlx-ops-bench corpus/codegen-corpus.*.json --clobber
-      - name: Detect historical throughput regressions
+      - name: Detect throughput regressions and overnight gains
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -239,7 +243,7 @@ jobs:
           gh release download tlx-ops-bench --pattern "*.${PLATFORM}.json" --dir history
           if [[ "${PLATFORM}" == "h100" ]]; then
             python3 .github/scripts/tlx_ops_bench_regressions.py history \
-              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json --improvements-out improvements.json
             python3 .github/scripts/tlx_ops_bench_ledger.py ingest \
               --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --regressions regressions.json \
               --history history --out-specs verify-specs.json --remote
@@ -248,7 +252,7 @@ jobs:
               --out-filed filed.json --remote
           else
             python3 .github/scripts/tlx_ops_bench_regressions.py history \
-              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json --file-issues
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json --improvements-out improvements.json --file-issues
           fi
       - name: Write the run summary
         if: always()
@@ -256,7 +260,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           python3 .github/scripts/tlx_ops_bench_dashboard.py report "${VERSION##*.dev}.${{ inputs.platform }}.json" \
-            --regressions regressions.json >> "$GITHUB_STEP_SUMMARY"
+            --regressions regressions.json --improvements improvements.json >> "$GITHUB_STEP_SUMMARY"
       - name: Upload regression evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -264,6 +268,7 @@ jobs:
           name: tlx-ops-regressions-${{ inputs.platform }}-${{ inputs.version }}
           path: |
             regressions.json
+            improvements.json
             verify-specs.json
           if-no-files-found: ignore
       - name: Queue pre-filing verification batch (H100 pilot)
