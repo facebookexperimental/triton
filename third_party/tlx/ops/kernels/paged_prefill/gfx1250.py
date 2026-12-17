@@ -1,4 +1,4 @@
-"""BF16 paged causal GQA8 D64 prefill for gfx1250 TLX.
+"""BF16 paged causal GQA8 D64 prefill for gfx1250 TLX (head 128: ``gfx1250_d128``).
 
 Q is contiguous [B,S,8*KVH,64]; K/V are [physical_pages,64,KVH,64]. The
 int32 page table is [B,logical_pages] and must contain valid physical IDs.
@@ -248,10 +248,19 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
 
 
 def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.125, sliding_window=0, out,
-                            max_context_len, shuffled_kv_cache=False):
+                            max_context_len, shuffled_kv_cache=False, q_prescaled=False, kv_qparams=False):
     """Packed runtime-length entry for AITER-compatible serving calls."""
     from .gfx1250_wmma import launch_packed
 
+    if q.shape[2] == 128:
+        return _paged_attention_prefill_d128(q, k, v, cu_q, used_k, tables, max_q, sm_scale=sm_scale,
+                                             sliding_window=sliding_window, out=out, max_context_len=max_context_len,
+                                             shuffled_kv_cache=shuffled_kv_cache, q_prescaled=q_prescaled,
+                                             kv_qparams=kv_qparams)
+    if kv_qparams:
+        raise InvalidInput("gfx1250 prefill takes FP8 qparam pages only with head dimension 128")
+    if q_prescaled:
+        raise InvalidInput("gfx1250 head-64 prefill does not take a prescaled Q")
     if sm_scale != 0.125 or sliding_window not in (0, 2048):
         raise InvalidInput("gfx1250 prefill supports scale 1/sqrt(64) and window 0 or 2048")
     if max_q >= 2**31 or max_context_len >= 2**31:
@@ -326,6 +335,66 @@ def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, unif
     if bm == 128:
         return 128, 4, 2, windowed or (kv_heads >= 16 and kv_length <= 2048)
     return 64, 2, 2, False
+
+
+def _check_qparam_pages(q, k, v, tables):
+    # FP8 e4m3 views of qparam-tailed rows: K [pages, KH, 8, 64, 16] and V [pages, KH, 4, 128, 16] with the codes
+    # contiguous in each (page, KV head) row and 64 int32 qparams right after them.
+    kh = q.shape[1] // 8
+    fp8 = torch.float8_e4m3fn
+    if (k.dtype != fp8 or v.dtype != fp8 or k.shape != (k.shape[0], kh, 8, 64, 16)
+            or v.shape != (k.shape[0], kh, 4, 128, 16)):
+        raise InvalidInput("gfx1250 FP8 qparam pages expect float8_e4m3fn K [pages, KH, 8, 64, 16] and "
+                           "V [pages, KH, 4, 128, 16]")
+    for t in (k, v):
+        page_s, head_s = t.stride(0), t.stride(1)
+        if t.stride()[2:] != ((1024, 16, 1) if t is k else (2048, 16, 1)):
+            raise InvalidInput("gfx1250 FP8 qparam pages expect contiguous codes in each (page, KV head) row")
+        if t.data_ptr() % 16 or page_s % 16 or head_s % 16 or head_s < 64 * 128 + 256 or page_s < kh * head_s:
+            raise InvalidInput("gfx1250 FP8 qparam pages expect 16-byte aligned rows of codes and qparams")
+        end = t.storage_offset() + (t.shape[0] - 1) * page_s + (kh - 1) * head_s + 64 * 128 + 256
+        if end > t.untyped_storage().nbytes() or end >= 2**63:
+            raise InvalidInput("gfx1250 FP8 qparam pages: rows with their qparams exceed the K/V storage")
+    if tables.dtype != torch.int32 or tables.ndim != 2:
+        raise InvalidInput("gfx1250 prefill expects a 2-D int32 page table")
+
+
+def _paged_attention_prefill_d128(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale, sliding_window, out,
+                                  max_context_len, shuffled_kv_cache, q_prescaled, kv_qparams=False):
+    from .gfx1250_d128 import dequant_pages, launch
+
+    if not shuffled_kv_cache:
+        raise InvalidInput("gfx1250 head-128 prefill expects AITER's shuffled 5-D cache")
+    if max_q >= 2**31 or max_context_len >= 2**31:
+        raise InvalidInput("gfx1250 prefill lengths must fit int32")
+    if kv_qparams:
+        _check_qparam_pages(q, k, v, tables)
+        if any(torch._C._overlaps(out, t) for t in (k, v)):
+            raise InvalidInput("gfx1250 prefill output must not overlap any input")
+        if max_q == 0 or used_k.numel() == 0:
+            return out
+        if not all(t.is_contiguous() for t in (cu_q, used_k, tables)):
+            raise InvalidInput("gfx1250 prefill expects contiguous metadata")
+        if tables.shape[1] < triton.cdiv(max_context_len, 64):
+            raise InvalidInput("gfx1250 head-128 prefill expects a page table covering max_seqlen_k")
+        k, v, tables = dequant_pages(k, v, tables, used_k, cu_q, max_context_len, sliding_window)
+        max_context_len = tables.shape[1] * 64
+    if not all(t.is_contiguous() for t in (q, k, v, out, cu_q, used_k, tables)):
+        raise InvalidInput("gfx1250 prefill expects contiguous tensors")
+    if any(t.data_ptr() % 16 for t in (q, k, v, out)):
+        raise InvalidInput("gfx1250 prefill expects 16-byte-aligned Q/K/V/output bases")
+    if any(torch._C._overlaps(out, t) for t in (q, k, v, cu_q, used_k, tables)):
+        raise InvalidInput("gfx1250 prefill output must not overlap any input")
+    kh = q.shape[1] // 8
+    if (k.shape != (k.shape[0], kh, 16, 64, 8) or v.shape != (k.shape[0], kh, 8, 128, 8)
+            or tables.shape[1] < triton.cdiv(max_context_len, 64)):
+        raise InvalidInput("gfx1250 head-128 prefill expects page64 caches and a page table covering max_seqlen_k")
+    if max_q == 0 or used_k.numel() == 0:
+        return out
+    if not q_prescaled:
+        q = (q.float() * (sm_scale * 1.4426950408889634)).to(torch.bfloat16)
+    launch(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, max_context_len=max_context_len)
+    return out
 
 
 def _select_config(query_length, kv_length, window, *, batch=1, kv_heads=2):
