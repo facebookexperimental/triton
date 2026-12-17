@@ -9,6 +9,7 @@ forward-kernel experiments.
 """
 
 import math
+import os
 import warnings
 
 import torch
@@ -3349,8 +3350,21 @@ _attn_fwd_cluster_persistent_pipeline_autotuned = triton.autotune(
 )(_attn_fwd_cluster_persistent_pipeline)
 
 
-def _cluster_default_block_n(causal):
-    return 64
+# Default off. Set to 1 for 128-key blocks in the noncausal D64 forward: the
+# online softmax then rescales once per 128 keys, which changes the output (not
+# bitwise identical), so enabling it needs code-owner approval.
+_NONBITWISE_D64_BLOCK_N128_ENV = "TLX_OPS_NONBITWISE_FLASH_ATTN_D64_BLOCK_N128"
+
+
+def _d64_block_n128_enabled():
+    return os.environ.get(_NONBITWISE_D64_BLOCK_N128_ENV, "") == "1"
+
+
+def _cluster_default_block_n(causal, head_dim=128):
+    # D64 rows amortize the per-block softmax bookkeeping (row-max exchange,
+    # correction exponent, accumulator rescale, LDS ring handoff) over 128 keys;
+    # the K/V tile is the same 16 KiB as a D128 BN64 tile.
+    return 128 if head_dim == 64 and not causal and _d64_block_n128_enabled() else 64
 
 
 def _cluster_static_k_row_stride(q, k, causal, use_autotune, block_m, block_n, num_warps, waves_per_eu):
@@ -3390,6 +3404,8 @@ def _validate_cluster_inputs(q, k, v):
 def _validate_cluster_tiles(block_m, block_n):
     if block_m not in (128, 256):
         raise ValueError(f"cluster attention supports BLOCK_M 128 or 256, got {block_m}")
+    if block_n == 128 and _d64_block_n128_enabled():
+        return
     if block_n not in (32, 64):
         raise ValueError(f"cluster attention supports BLOCK_N 32 or 64, got {block_n}")
 
@@ -3430,7 +3446,7 @@ def flash_attn_cluster_pipeline(
     block_m = kw.pop("BLOCK_M", 128 if use_short_causal_defaults or use_short_ragged_defaults else 256)
     block_n = kw.pop(
         "BLOCK_N",
-        64 if use_short_causal_defaults and block_m == 128 else _cluster_default_block_n(causal),
+        64 if use_short_causal_defaults and block_m == 128 else _cluster_default_block_n(causal, D),
     )
     _validate_cluster_tiles(block_m, block_n)
     has_explicit_num_warps = "num_warps" in kw
