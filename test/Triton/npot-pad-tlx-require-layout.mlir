@@ -79,12 +79,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @mma_acc_in_padded(%pa: !tt.ptr<f16>, %pb: !tt.ptr<f16>, %po: !tt.ptr<f32>) {
     // expected-error @+1 {{'arith.constant' op with a legal encoded NPOT tensor in a padded component is unsupported}}
     %c = arith.constant dense<0.0> : tensor<64x104xf32, #mma2>
-    %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>>
-    %a = tt.load %sa : tensor<64x64x!tt.ptr<f16>>
-    %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x104x!tt.ptr<f16>>
-    %b = tt.load %sb : tensor<64x104x!tt.ptr<f16>>
-    // expected-remark @+1 {{NPOT wgmma N 104 is not yet supported: B's shared layout has no core-matrix form}}
-    %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x104xf16> -> tensor<64x104xf32, #mma2>
+    %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<64x40x!tt.ptr<f16>>
+    %a = tt.load %sa : tensor<64x40x!tt.ptr<f16>>
+    %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<40x104x!tt.ptr<f16>>
+    %b = tt.load %sb : tensor<40x104x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT dot is not yet supported on wgmma with K 40, whose power-of-two part 8 is less than k16}}
+    %d = tt.dot %a, %b, %c : tensor<64x40xf16> * tensor<40x104xf16> -> tensor<64x104xf32, #mma2>
     %r = tlx.release_layout %d : tensor<64x104xf32, #mma2> -> tensor<64x104xf32>
     %so = tt.splat %po : !tt.ptr<f32> -> tensor<64x104x!tt.ptr<f32>>
     tt.store %so, %r : tensor<64x104x!tt.ptr<f32>>

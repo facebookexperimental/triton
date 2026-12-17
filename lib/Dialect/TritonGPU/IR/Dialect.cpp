@@ -637,16 +637,28 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   if (nvmma) {
     unsigned bits = nvmma.getElementBitWidth();
     unsigned swizzle = nvmma.getSwizzlingByteWidth();
-    auto block = getTMABlockShape(cover, bits, swizzle, /*fp4Padded=*/false,
+    // Odd 16-byte panel counts need INTERLEAVE for a core-matrix layout.
+    // The TMA box check rejects these tiles after layout selection.
+    constexpr unsigned interleaveBits = 16 * 8;
+    bool interleave = swizzle == 0 && cols != cover[colDim] &&
+                      nvmma.getPadding() == NVMmaPadding::None &&
+                      interleaveBits % bits == 0 &&
+                      cols * bits % (2 * interleaveBits) == interleaveBits;
+    SmallVector<int64_t> panel(cover);
+    if (interleave)
+      panel[colDim] = interleaveBits / bits;
+    auto block = getTMABlockShape(panel, bits, swizzle, /*fp4Padded=*/false,
                                   nvmma.getTransposed(), /*packedSize=*/true,
                                   /*emitError=*/nullptr, TMAMode::Tiled);
-    auto coverLayout = nvmmaSharedToLinearLayout(cover, nvmma, TMAMode::Tiled,
+    auto coverLayout = nvmmaSharedToLinearLayout(panel, nvmma, TMAMode::Tiled,
                                                  /*disableSwizzle=*/false,
                                                  /*emitErrors=*/false);
     if (failed(block) || failed(coverLayout))
       return fail("the pow2 cover has no NVMMA layout");
     width = (*block)[colDim];
     ll = *coverLayout;
+    if (interleave)
+      ll *= LinearLayout::identity1D(cover[colDim] / width, kOffset, kCol);
     // Each panel of NPOT rows starts on a swizzle atom.
     if (!llvm::isPowerOf2_64(rows) && cols > width && rows % 8 != 0)
       return fail("NPOT rows across panels are not a multiple of 8");
