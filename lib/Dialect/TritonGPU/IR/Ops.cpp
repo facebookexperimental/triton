@@ -1,5 +1,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -1268,6 +1269,101 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
           targetName.getAsInteger(10, capability) || capability < 90)
         return emitOpError("reduction requires an NVIDIA SM90+ target");
     }
+  }
+  return success();
+}
+
+LogicalResult AsyncRemoteShmemCopyOp::verify() {
+  auto src = getSrc().getType();
+  int64_t copyBits =
+      product<int64_t>(src.getShape()) * src.getElementTypeBitWidth();
+  for (Value buffer : {getSrc(), getDst()}) {
+    auto type = cast<MemDescType>(buffer.getType());
+    if (copyBits >
+        product<int64_t>(type.getShape()) * type.getElementTypeBitWidth())
+      return emitOpError("bulk copy exceeds the destination size");
+    auto enc = dyn_cast_or_null<NVMMASharedEncodingAttr>(
+        triton::unwrapTlxWrappers(type.getEncoding()));
+    if (!enc)
+      continue;
+    auto shape = dropPipeliningDim(type.getShape(), enc);
+    auto alloc = dropPipeliningDim(type.getAllocShape(), enc);
+    auto physical = getAllocationShapePerCTA(enc, alloc);
+    auto tile = getShapePerCTA(enc, shape);
+    int64_t stages = product<int64_t>(type.getShape().drop_back(shape.size()));
+    if (copyBits >
+        product<int64_t>(tile) * stages * type.getElementTypeBitWidth())
+      return emitOpError("bulk copy exceeds the local CTA span");
+    int64_t stride = product<int64_t>(physical);
+    if (shape == alloc && llvm::equal(shape, physical))
+      continue;
+    int64_t span;
+    if (llvm::all_of(shape, llvm::isPowerOf2_64)) {
+      auto cover = llvm::map_to_vector(alloc, [](int64_t n) {
+        return static_cast<int64_t>(llvm::PowerOf2Ceil(n));
+      });
+      auto layout = nvmmaSharedToLinearLayout(cover, enc, TMAMode::Tiled,
+                                              /*disableSwizzle=*/false,
+                                              /*emitErrors=*/false);
+      if (failed(layout))
+        return emitOpError("invalid NVMMA allocation for a bulk copy");
+      auto offset = StringAttr::get(getContext(), "offset");
+      auto view = layout->pseudoinvert();
+      auto dims = llvm::to_vector(view.getInDimNames());
+      uint64_t origins = 0;
+      for (auto [dim, size, extent] : llvm::zip_equal(dims, shape, alloc)) {
+        for (int64_t start = size; start <= extent - size; start *= 2)
+          origins |= view.getBasis(dim, llvm::Log2_64(start), offset);
+        view = view.resizeInDim(dim, size);
+      }
+      span = view.contiguousElemsAlongOutputDim(offset);
+      // A nonzero slice origin must also start at the beginning of the span.
+      if (origins)
+        span = std::min<int64_t>(span, origins & -origins);
+    } else {
+      unsigned rank = shape.size(), col = enc.getTransposed() ? 0 : rank - 1;
+      int64_t width =
+          enc.getSwizzlingByteWidth()
+              ? 8 * enc.getSwizzlingByteWidth() / enc.getElementBitWidth()
+              : physical[col];
+      int64_t rows = 1;
+      for (unsigned i = 1; i < rank; ++i) {
+        unsigned d = (col + rank - i) % rank;
+        rows *= tile[d];
+        if (tile[d] < physical[d])
+          break;
+      }
+      bool zero = shape == alloc;
+      if (auto slice = buffer.getDefiningOp<MemDescDynamicSubsliceOp>())
+        zero = dropPipeliningDim(slice.getSrc().getType().getShape(), enc) ==
+                   alloc &&
+               llvm::all_of(slice.getOffsets(),
+                            [](Value v) { return matchPattern(v, m_Zero()); });
+      if (auto slice = buffer.getDefiningOp<MemDescSubsliceOp>())
+        zero =
+            dropPipeliningDim(slice.getSrc().getType().getShape(), enc) ==
+                alloc &&
+            llvm::all_of(slice.getOffsets(), [](int32_t n) { return n == 0; });
+      // A whole panel occupies consecutive rows. A partial panel ends in
+      // its first row unless the transfer has already finished.
+      span = std::min<int64_t>(enc.getVec(), tile[col] & -tile[col]);
+      if (!enc.isPaddedFp4() && !NVMMASharedEncodingAttr::isPackedFp6(enc) &&
+          (!enc.getTransposed() || rank == 2) &&
+          (!enc.getSwizzlingByteWidth() || zero ||
+           (tile[col] % width == 0 &&
+            tile[(col + rank - 1) % rank] % 8 == 0))) {
+        span = std::min(tile[col], width);
+        if (tile[col] >= width) {
+          span = rows * width;
+          if (rows == stride / physical[col])
+            span = rows * (tile[col] / width) * width + tile[col] % width;
+        }
+      }
+    }
+    if (span == stride)
+      span *= stages;
+    if (copyBits > span * type.getElementTypeBitWidth())
+      return emitOpError("requires a contiguous NVMMA shared-memory slice");
   }
   return success();
 }

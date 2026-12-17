@@ -627,3 +627,15 @@ tt.func @barrier_scopes() {
   ttg.barrier gpu global_read|global_write
   tt.return
 }
+
+// -----
+
+// CHECK: #[[$MFMA_TILES:.*]] = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1], instrShape = [32, 32, 8], isTransposed = false, tilesPerWarp = [2, 1]}>
+#mfma_tiles = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1], instrShape = [32, 32, 8], isTransposed = false, tilesPerWarp = [2, 1]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: mfma_tiles_per_warp
+  tt.func @mfma_tiles_per_warp(%arg0: tensor<64x32xf32, #mfma_tiles>) {
+    // CHECK-SAME: tensor<64x32xf32, #[[$MFMA_TILES]]>
+    tt.return
+  }
+}

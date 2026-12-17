@@ -163,52 +163,19 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 .ev-area { font-size: 11px; padding: 0 6px; border-radius: 3px; border: 1px solid var(--axis); color: var(--text-secondary); justify-self: start; }
 .ev-a-dispatch, .ev-a-harness { border-color: var(--warning); }
 .ev-a-kernel, .ev-a-shapes { border-color: var(--critical); color: var(--critical); }
-/* Episodes: one card per op·GPU·direction, holding the episodes that began on one night. */
-.ep-tiles { grid-template-columns: repeat(3, 1fr); }
-button.tile { display: block; width: 100%; text-align: left; cursor: pointer; }
-button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: inset 0 0 0 1px var(--series-1); }
-.ep-in input { font: inherit; color: var(--text-primary); background: var(--surface-1); border: 1px solid var(--axis);
-  border-radius: 6px; padding: 4px 8px; min-width: 180px; }
-.ep-sec { margin: 0 0 28px; }
-.ep-sec > h2 { font-size: 17px; }
-.ep-sec > p.sub { font-size: 12.5px; margin-bottom: 10px; }
-.ep-card { background: var(--surface-1); border: 1px solid var(--ring); border-radius: 8px; padding: 12px 14px; margin-bottom: 10px; }
-.ep-cardh { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
-.ep-cardh b { font-size: 14px; }
-.ep-ep { display: flex; gap: 14px; align-items: flex-start; border-top: 1px solid var(--grid); margin-top: 10px; padding-top: 10px; }
-.ep-card > .ep-ep:first-of-type { border-top: 0; margin-top: 0; padding-top: 0; }
-.ep-main { flex: 1; min-width: 0; }
-.ep-hd { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.ep-plot { width: 250px; flex: none; }
-.ep-plot .note { font-size: 11px; margin: 2px 0 0; }
-@media (max-width: 800px) { .ep-ep { flex-wrap: wrap; } .ep-plot { width: 100%; }
-  .ep-tiles { grid-template-columns: repeat(3, 1fr); gap: 6px; } .ep-tile { padding: 8px; }
-  .ep-tile .k { font-size: 11px; } .ep-tile .v { font-size: 22px; } }
-.ep-b { display: inline-flex; align-items: center; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 10px;
-  border: 1px solid transparent; white-space: nowrap; }
-.ep-b-reg { background: var(--critical); color: #fff; }
-.ep-b-lift { background: var(--good); color: #fff; }
-.ep-b-rec { background: var(--surface-1); color: var(--series-1); border-color: var(--series-1); }
-.ep-b-warn { background: var(--surface-1); color: var(--text-secondary); border-color: var(--warning); }
-.ep-b-unc { background: var(--surface-1); color: var(--text-secondary); border-color: var(--axis); border-style: dashed; }
-.ep-dim { color: var(--text-secondary); font-size: 12.5px; }
-.ep-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 8px 0 4px; }
-.ep-det summary { cursor: pointer; color: var(--series-1); font-size: 12.5px; margin-top: 8px; }
-.ep-det table { font-size: 12.5px; }
-.ep-det th, .ep-det td { padding: 3px 8px 3px 0; white-space: nowrap; }
-.ep-det td.ep-case { white-space: normal; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
-.ep-pager { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; font-size: 12.5px; color: var(--text-secondary); }
-.ep-pager button[disabled] { opacity: 0.45; cursor: default; }
-.ep-op-summary { display: flex; align-items: center; justify-content: space-between; gap: 14px; cursor: pointer; list-style: none; }
-.ep-op-summary::-webkit-details-marker { display: none; }
-.ep-op-summary > div:first-child { min-width: 0; }
-.ep-expand { color: var(--series-1); font-size: 12px; }
-.ep-expand::before { content: "▸ "; }
-.ep-card[open] > summary .ep-expand::before { content: "▾ "; }
-.ep-table-scroll { overflow-x: auto; }
-.ep-sort-button { border: 0; background: none; padding: 0; color: var(--text-secondary); font-weight: 600; }
-.ep-sort-button:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
-@media (max-width: 800px) { .ep-op-summary { flex-wrap: wrap; } }
+.annotation-event h2 { margin: 6px 0 8px; }
+.annotation-row, .annotation-links { display: flex; align-items: baseline; gap: 7px 10px; flex-wrap: wrap; }
+.annotation-meta { color: var(--text-secondary); font-size: 12px; }
+.annotation-badge { padding: 1px 8px; border: 1px solid var(--ring); border-radius: 999px; font-size: 12px; }
+.annotation-milestone { border-left: 2px solid var(--grid); padding: 6px 0 6px 10px; margin: 3px 0; }
+.annotation-milestone h3, .annotation-milestone p { margin: 4px 0; }
+.annotation-evidence { margin: 5px 0; overflow-wrap: anywhere; }
+.annotation-evidence summary { cursor: pointer; color: var(--series-1); }
+.annotation-evidence p { white-space: pre-wrap; }
+.trend-annotation.annotation-wide rect { stroke: var(--series-1); stroke-dasharray: 3 2; }
+.trend-annotation.annotation-wide text { fill: var(--series-1); }
+.annotation-boundary { stroke: var(--warning); }
+#events-search { font: inherit; color: inherit; background: var(--surface-1); border: 1px solid var(--axis); border-radius: 4px; padding: 4px 6px; }
 </style>
 </head>
 <body>
@@ -221,7 +188,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     <div class="tablist" role="tablist" aria-label="Performance views">
       <button id="tab-overview" type="button" role="tab" aria-selected="true" aria-controls="overview" tabindex="0">Overview</button>
       <button id="tab-trending" type="button" role="tab" aria-selected="false" aria-controls="trending" tabindex="-1">Trending</button>
-      <button id="tab-episodes" type="button" role="tab" aria-selected="false" aria-controls="episodes" tabindex="-1">Episodes</button>
+      <button id="tab-events" type="button" role="tab" aria-selected="false" aria-controls="events" tabindex="-1">Events</button>
     </div>
     <button id="theme" type="button">Toggle theme</button>
   </div>
@@ -266,7 +233,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       <span><i class="ev-g ev-bad ev-unc">▼3</i> unconfirmed · awaits next night</span>
       <span><i class="ev-g ev-env">◆</i> environment</span><span><i class="ev-g ev-suite">▦</i> suite changed</span>
       <span><svg width="22" height="6" style="display:inline;width:22px"><line x1="0" x2="22" y1="3" y2="3" stroke="var(--text-secondary)" stroke-width="2" stroke-dasharray="5 4"/></svg> step across a suite change</span>
-      <span id="annotation-legend" hidden><i class="ev-g ev-suite">PR</i> annotated change</span></div>
+      <span id="annotation-legend" hidden><i class="ev-g ev-suite">Event</i> upper row: all ops · lower row: one op · amber line: measurement boundary</span></div>
   </section>
 
   <section class="card" id="trend-annotation-details" tabindex="-1" hidden></section>
@@ -318,28 +285,20 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   </div>
   </section>
 
-  <section id="episodes" role="tabpanel" aria-labelledby="tab-episodes" tabindex="0" hidden>
-  <p class="sub">Sustained movements of a case against its own baseline, across every GPU and op.</p>
-  <div class="banner" id="ep-banner"></div>
-  <div id="ep-content">
-  <div class="row filterbar" role="group" aria-label="Episode filters">
-    <label class="ctl">Nights <select id="ep-range"><option value="7">Last 7</option><option value="14">Last 14</option>
-      <option value="30" selected>Last 30</option><option value="60">Last 60</option></select></label>
-    <label class="ctl">GPU <select id="ep-gpu"></select></label>
-    <label class="ctl">Op <select id="ep-op"></select></label>
-    <label class="ctl">Direction <select id="ep-dir"><option value="all">fwd + bwd</option><option value="fwd">fwd</option>
-      <option value="bwd">bwd</option></select></label>
-    <label class="ctl">Dtype <select id="ep-dtype"></select></label>
-    <label class="ctl">Sort <select id="ep-sort"><option value="date">onset date</option><option value="mag">magnitude</option>
-      <option value="dur">duration</option></select></label>
-    <label class="ctl ep-in">Search <input id="ep-q" type="search" placeholder="op, GPU, input"></label>
-    <span class="spacer"></span>
-    <button id="ep-clear" type="button">Clear</button>
-  </div>
-
-  <div class="tiles ep-tiles" id="ep-tiles"></div>
-  <div id="ep-sections"></div>
-  </div>
+  <section id="events" role="tabpanel" aria-labelledby="tab-events" tabindex="0" hidden>
+    <h2>Benchmark events</h2>
+    <p class="sub">Recorded changes and their evidence. Dates are benchmark nights.</p>
+    <div class="row filterbar" role="group" aria-label="Event filters">
+      <label class="ctl">Dates <select id="events-nights"><option value="">All dates</option>
+        <option value="30">Last 30 days</option><option value="60">Last 60 days</option></select></label>
+      <label class="ctl">Platform <select id="events-platform"></select></label>
+      <label class="ctl">Op <select id="events-op"></select></label>
+      <label class="ctl">Type <select id="events-kind"></select></label>
+      <label class="ctl">Search <input id="events-search" type="search" placeholder="PR, issue, op, or keyword"></label>
+      <button id="events-clear" type="button">Clear</button>
+    </div>
+    <p id="events-count" class="sub" aria-live="polite"></p>
+    <div id="annotation-events"></div>
   </section>
 </main>
 </div>
@@ -355,16 +314,19 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     const platforms = {};
     let date = null;
     for (const [name, p] of Object.entries((raw && raw.platforms) || {})) {
+      const ops = {...p.ops, ...p.historical_ops};
+      const active = Object.keys(p.ops);
       const describe = (op, i) => {
-        const [params, d, dt, key] = p.ops[op].cases[i];
+        const [params, d, dt, key] = ops[op].cases[i];
         return {p: params, l: Object.entries(params).map(([k, v]) => `${k}=${v}`).join(" "), d, dt, key};
       };
-      const history = p.nights.map((night) => ({date: night.date, ops: Object.fromEntries(Object.keys(p.ops).map((op) =>
+      const history = p.nights.map((night) => ({date: night.date, ops: Object.fromEntries(Object.keys(ops).map((op) =>
         [op, {cases: (night.ops[op] || []).flatMap((cell, i) => (cell
           ? [{...describe(op, i), s: STATUS_OF[cell[0]], x: cell[1], t: cell[2], r: cell[3], n: cell[4] || ""}] : []))}]))}));
       const last = history[history.length - 1];
-      platforms[name] = {...p, history, latest: Object.fromEntries(Object.entries(p.ops).map(([op, o]) =>
-        [op, {ref: o.ref, space: o.space, cold: o.cold, reason: o.reason, cases: last.ops[op].cases}]))};
+      platforms[name] = {...p, ops, active, history, latest: Object.fromEntries(Object.entries(ops).map(([op, o]) =>
+        [op, {ref: o.ref, space: o.space, cold: o.cold, reason: p.historical_ops?.[op] ? "Not in the latest suite" : o.reason,
+          cases: last.ops[op].cases}]))};
       if (!date || last.date > date) date = last.date;
     }
     return {platforms, date, repo: (raw && raw.repo) || "facebookexperimental/triton", tag: (raw && raw.tag) || "tlx-ops-bench",
@@ -384,10 +346,9 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     pip: {label: "PIP", icon: "▼", color: "var(--serious)"},
     error: {label: "ERROR", icon: "✕", color: "var(--critical)"},
   };
-  const state = {tab: "overview", platform: PLATFORMS.map(([k]) => k).find((k) => DATA.platforms[k]) || Object.keys(DATA.platforms)[0], op: "all", dir: "all", dtype: "all", inputs: {}, case: null, group: "op", range: 30, trendScroll: null, hidden: new Set(), statuses: new Set(Object.keys(STATUS)),
+  const state = {tab: "overview", platform: PLATFORMS.map(([k]) => k).find((k) => DATA.platforms[k]) || Object.keys(DATA.platforms)[0], op: "all", dir: "all", dtype: "all", inputs: {}, caseKeys: [], group: "op", range: 30, trendScroll: null, hidden: new Set(), statuses: new Set(Object.keys(STATUS)),
                  sort: {key: null, dir: 1}, sortSum: {key: null, dir: 1}, rows: 50, ev: null, casesSort: "r",
-                 ep: {range: 30, gpu: "all", op: "all", dir: "all", dtype: "all", q: "", sort: "date", sec: null,
-                      page: {reg: 1, lift: 1, rec: 1}, open: new Set(), det: {}, cards: {}}};
+                 eventFilter: {nights: "", platform: "", op: "", kind: ""}, annotationPrevious: null, focusNight: null};
   const $ = (id) => document.getElementById(id);
   const el = (tag, attrs = {}, text) => {
     const n = document.createElementNS(tag === "svg" || attrs.svg ? "http://www.w3.org/2000/svg" : "http://www.w3.org/1999/xhtml", tag);
@@ -405,10 +366,10 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
 
   const plat = () => DATA.platforms[state.platform];
   // Color follows the op, never its rank: fixed by the op's position among ops with a reference.
-  const speedupOps = () => Object.keys(plat().latest).filter((n) => plat().latest[n].ref);
+  const speedupOps = () => plat().active.filter((n) => plat().latest[n].ref);
   // Input filters only exist with one op selected: each op has its own parameters.
   const matches = (c) => (state.dir === "all" || c.d === state.dir) && (state.dtype === "all" || c.dt === state.dtype)
-    && (!state.case || c.key === state.case)
+    && (!state.caseKeys.length || state.caseKeys.includes(c.key))
     && (state.op === "all" || Object.entries(state.inputs).every(([k, v]) => c.p[k] === v));
   // Geomeans over the cases the direction and dtype filters keep; errored cases have no trustworthy timing.
   function aggOf(cases) {
@@ -422,24 +383,25 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
 
   // ---- group by: the trend, the latest-night bars and the summary table split the slice by one key.
   const OTHER = "other", MAX_GROUPS = 8;
-  const groupLabel = (g = state.group) => ({op: "op", none: "op", dir: "direction", dtype: "dtype"})[g] || g.slice(3);
+  const groupLabel = (g = state.group) => ({op: "op", none: "op", dir: "direction", dtype: "dtype", case: "input"})[g] || g.slice(3);
   const byValue = (a, b) => (isNaN(a) || isNaN(b) ? String(a).localeCompare(String(b)) : a - b);
-  const scopeOps = () => (state.op === "all" ? Object.keys(plat().latest) : [state.op]);
+  const scopeOps = () => (state.op === "all" ? plat().active : [state.op]);
   function groupOptions() {
     if (state.op === "all") return ["op", "dir", "dtype"];
     const cases = plat().latest[state.op].cases;
     const keys = [...new Set(cases.flatMap((c) => Object.keys(c.p)))].filter((k) => new Set(cases.map((c) => c.p[k])).size > 1);
-    return ["none", "dir", "dtype", ...keys.map((k) => `in.${k}`)];
+    return ["none", "dir", "dtype", ...(state.caseKeys.length > 1 ? ["case"] : []), ...keys.map((k) => `in.${k}`)];
   }
   function groupOf(c, op) {
     const g = state.group;
-    return g === "op" || g === "none" ? op : g === "dir" ? c.d : g === "dtype" ? c.dt : c.p[g.slice(3)];
+    return g === "op" || g === "none" ? op : g === "dir" ? c.d : g === "dtype" ? c.dt : g === "case" ? c.key : c.p[g.slice(3)];
   }
   // Groups in a fixed order (ops in catalog order, values sorted), from the unfiltered latest night, so a group keeps
   // its color while the filters change. Past MAX_GROUPS the smallest share one "other" series.
   function groupList(withoutRef = false) {
     const L = plat().latest;
-    if (state.group === "op" || state.group === "none") return state.op !== "all" ? [state.op] : withoutRef ? Object.keys(L) : speedupOps();
+    if (state.group === "op" || state.group === "none") return state.op !== "all" ? [state.op] : withoutRef ? plat().active : speedupOps();
+    if (state.group === "case") return state.caseKeys;
     const all = [...new Set(scopeOps().flatMap((op) => L[op].cases.map((c) => groupOf(c, op))))].filter((v) => v !== undefined).sort(byValue);
     if (all.length <= MAX_GROUPS) return all;
     const size = (v) => scopeOps().reduce((n, op) => n + L[op].cases.filter((c) => groupOf(c, op) === v).length, 0);
@@ -453,9 +415,9 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       return g === OTHER ? !groups.includes(v) : v === g;
     }));
   }
-  const groupName = (g) => (g === OTHER ? "other" : state.group.startsWith("in.") ? `${state.group.slice(3)}=${g}` : g);
+  const groupName = (g) => (g === OTHER ? "other" : state.group === "case" ? `Input ${state.caseKeys.indexOf(g) + 1}` : state.group.startsWith("in.") ? `${state.group.slice(3)}=${g}` : g);
   const colorOfGroup = (g, groups) => (g === OTHER ? "var(--muted)"
-    : state.group === "op" || state.group === "none" ? colorOf(g) : `var(--series-${groups.indexOf(g) + 1})`);
+    : state.group === "op" || state.group === "none" ? colorOf(g) : `var(--series-${groups.indexOf(g) % MAX_GROUPS + 1})`);
 
   function statusBadge(st) {
     const m = STATUS[st];
@@ -482,6 +444,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   }
 
   function controls() {
+    $("range").value = String(state.range);
     const ps = $("platform");
     ps.textContent = "";
     for (const [k, v] of PLATFORMS) {
@@ -491,7 +454,8 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     }
     ps.value = state.platform;
     // Filters carry across platform and op switches; drop only the ones the new view cannot apply.
-    if (state.op !== "all" && !plat().latest[state.op]) state.op = "all";
+    if (state.op !== "all" && !plat().latest[state.op]) { state.op = "all"; state.caseKeys = []; }
+    const selectedCases = state.caseKeys.length ? plat().ops[state.op]?.cases.filter((c) => state.caseKeys.includes(c[3])) || [] : [];
     const cases = state.op === "all" ? [] : plat().latest[state.op].cases;
     for (const [k, v] of Object.entries(state.inputs)) {
       const vals = new Set(cases.map((c) => c.p[k]));
@@ -503,14 +467,15 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     os.append(el("option", {value: "all"}, "All ops"));
     for (const [n, o] of Object.entries(plat().latest)) os.append(el("option", {value: n}, o.reason ? `${n} (no data)` : n));
     os.value = state.op;
-    const dts = [...new Set(scopeOps().flatMap((n) => plat().latest[n].cases.map((c) => c.dt)))].sort();
+    const dts = [...new Set([...scopeOps().flatMap((n) => plat().latest[n].cases.map((c) => c.dt)), ...selectedCases.map((c) => c[2])])].sort();
     if (state.dtype !== "all" && !dts.includes(state.dtype)) state.dtype = "all";
     const ds = $("dtype");
     ds.textContent = "";
     ds.append(el("option", {value: "all"}, "all"));
     for (const d of dts) ds.append(el("option", {value: d}, d));
     ds.value = state.dtype;
-    if (state.dir !== "all" && !scopeOps().some((n) => plat().latest[n].cases.some((c) => c.d === state.dir))) state.dir = "all";
+    if (state.dir !== "all" && !selectedCases.some((c) => c[1] === state.dir)
+      && !scopeOps().some((n) => plat().latest[n].cases.some((c) => c.d === state.dir))) state.dir = "all";
     $("dir").value = state.dir;
     const opts = groupOptions();
     if (!opts.includes(state.group)) state.group = opts[0];
@@ -522,7 +487,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
 
   function latestCases() {
     const L = plat().latest;
-    return (state.op === "all" ? Object.keys(L) : [state.op]).flatMap((n) => L[n].cases.filter(matches).map((c) => ({...c, op: n})));
+    return (state.op === "all" ? plat().active : [state.op]).flatMap((n) => L[n].cases.filter(matches).map((c) => ({...c, op: n})));
   }
 
   function inputBar() {
@@ -538,16 +503,21 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
       sel.append(el("option", {value: ""}, "all"));
       for (const v of values(k)) sel.append(el("option", {value: v}, v));
       sel.value = state.inputs[k] ?? "";
-      sel.onchange = () => { if (sel.value) state.inputs[k] = sel.value; else delete state.inputs[k]; state.case = null; state.rows = 50; render(); };
+      sel.onchange = () => { if (sel.value) state.inputs[k] = sel.value; else delete state.inputs[k]; state.caseKeys = []; state.rows = 50; render(); };
       lab.append(sel);
       bar.append(lab);
     }
     const fixed = keys.filter((k) => !varying.includes(k));
     if (fixed.length) bar.append(el("span", {class: "fixed"}, "fixed: " + fixed.map((k) => `${k}=${values(k)[0]}`).join(" ")));
-    if (state.case) bar.append(el("span", {class: "fixed"}, "case: " + state.case));
-    if (Object.keys(state.inputs).length || state.case) {
+    state.caseKeys.forEach((key, i) => {
+      const b = el("button", {type: "button", title: key, "aria-label": `Remove input ${i + 1}: ${selectedCaseName(key)}`},
+        `Input ${i + 1}: ${selectedCaseName(key)} ×`);
+      b.onclick = () => { state.caseKeys = state.caseKeys.filter((k) => k !== key); state.hidden.clear(); render(); };
+      bar.append(b);
+    });
+    if (Object.keys(state.inputs).length || state.caseKeys.length) {
       const b = el("button", {type: "button"}, "Clear");
-      b.onclick = () => { state.inputs = {}; state.case = null; render(); };
+      b.onclick = () => { state.inputs = {}; state.caseKeys = []; state.hidden.clear(); render(); };
       bar.append(el("span", {class: "spacer"}), b);
     }
     return bar;
@@ -630,7 +600,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     const by = state.group === "op" || state.group === "none" ? "" : `, by ${groupLabel()}`;
     $("trend-title").textContent = (byTflops ? `${state.op}: TLX TFLOP/s per night` : "Geomean speedup per night") + by;
     const unavailable = single && plat().latest[state.op].reason;
-    $("trend-sub").textContent = unavailable ? "No benchmark measurements were recorded."
+    $("trend-sub").textContent = unavailable ? "No measurements on this platform's latest benchmark night."
       : byTflops ? "These cases have no reference, so throughput is the number to track."
                 : "Solid line: parity with the reference. Dashed line: the 0.9× PIP floor.";
     const legend = $("trend-legend");
@@ -652,8 +622,11 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     // Past ~20 nights the plot widens instead of squeezing, at the same scale as W0: each night gets at least 44
     // viewBox units, or more when its event badges need it, so neighbouring nights' badges never overlap.
     $("annotation-legend").hidden = !annotations.size;
-    const W0 = 1040, NIGHT_W = Math.max(44, evWidest(H) + 12), Hh = 260;
-    const m = {l: 48, r: 150, t: annotations.size ? 34 : 12, b: 28};
+    const widest = Math.max(0, ...[...annotations.values()].flatMap((rows) => [rows.filter((a) => !a.op), rows.filter((a) => a.op)]
+      .map((group) => group.length === 1 ? annotationLabel(group[0]).length : group.length ? `${group.length} events`.length : 0)));
+    const W0 = 1040, NIGHT_W = Math.max(44, evWidest(H) + 12, widest * 7 + 20), Hh = 260;
+    const lanes = [...annotations.values()].some((rows) => rows.some((a) => a.op)) ? 2 : annotations.size ? 1 : 0;
+    const m = {l: 48, r: 150, t: 12 + lanes * 23, b: 28};
     const W = Math.max(W0, m.l + m.r + NIGHT_W * (H.length - 1));
     const vals = shown.flatMap((o) => H.map((n) => val(n, o))).filter((v) => v);
     let lo = Math.min(...vals), hi = Math.max(...vals);
@@ -752,13 +725,23 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     hit.addEventListener("pointerleave", hide); hit.addEventListener("blur", hide);
     hit.addEventListener("click", () => evOpenNight(H[cur].date, false));
     svg.setAttribute("viewBox", `0 0 ${W} ${evLane(svg, H, x, W, Hh, m, hit)}`);
-    for (const [i, rows] of annotations) trendAnnotation(svg, x(i), H[i].date, rows, Hh, m);
+    for (const [i, rows] of annotations) {
+      const boundary = rows.some((a) => a.baseline_break);
+      svg.append(s("line", {class: `trend-annotation-line${boundary ? " annotation-boundary" : ""}`, x1: x(i), x2: x(i),
+        y1: m.t, y2: Hh - m.b, stroke: "var(--series-7)", "stroke-dasharray": "4 3", "pointer-events": "none"}));
+      [rows.filter((a) => !a.op), rows.filter((a) => a.op)].forEach((lane, j) => {
+        if (lane.length) trendAnnotation(svg, x(i), H[i].date, lane, m, j);
+      });
+    }
     const scroll = el("div", {class: "scroll"});
     scroll.append(svg);
     box.prepend(scroll, yaxis);
     // Opens on the latest night; once the reader scrolls back, re-renders keep their place until they return to the end.
     // Applied again after layout, since the first render can run before the card has a width.
-    const place = () => { scroll.scrollLeft = state.trendScroll ?? scroll.scrollWidth; };
+    const focus = H.findIndex((n) => n.date === state.focusNight);
+    state.focusNight = null;
+    const place = () => { scroll.scrollLeft = focus < 0 ? state.trendScroll ?? scroll.scrollWidth
+      : x(focus) * svg.getBoundingClientRect().width / W - scroll.clientWidth / 2; };
     place(); requestAnimationFrame(place);
     scroll.addEventListener("scroll", () => {
       state.trendScroll = scroll.scrollLeft + scroll.clientWidth >= scroll.scrollWidth - 2 ? null : scroll.scrollLeft;
@@ -780,7 +763,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
                                 "stroke-width": 1.5, ...(dashed ? {"stroke-dasharray": "4 3"} : {})}));
     }
     for (const [i, rows] of annotations) {
-      const line = s("line", {x1: x(i), x2: x(i), y1: top, y2: bottom, stroke: "var(--series-7)", "stroke-dasharray": "3 2"});
+      const line = s("line", {x1: x(i), x2: x(i), y1: top, y2: bottom, stroke: rows.some((a) => a.baseline_break) ? "var(--warning)" : "var(--series-7)", "stroke-dasharray": "3 2"});
       line.append(el("title", {svg: 1}, `${fmtDate(nights[i].date)}: ${rows.map((a) => a.title).join("; ")}`));
       mini.append(line);
     }
@@ -1076,7 +1059,7 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
 
   function table() {
     const L = plat().latest;
-    const opNames = state.op === "all" ? Object.keys(L) : [state.op];
+    const opNames = state.op === "all" ? plat().active : [state.op];
     const slice = sliceName() ? ` · ${sliceName()}` : "";
 
     $("summary-title").textContent = `Latest night by ${groupLabel()}${slice}`;
@@ -1116,453 +1099,11 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     }
   }
 
-  // ---- episodes: sustained movements of a case against its own frozen baseline, across every GPU and op. Rows
-  // carry their own baseline, confirmation, recovery and last comparable measurement; night cells are read only
-  // for the mini plot and to tell a noisy latest measurement from a clean one.
-  const EP_POLICY = {threshold: 0.1, recovery: 0.05, confirmation: 2, ...((RAW && RAW.episode_policy) || {})};
-  const EP_SECTIONS = [["reg", "In regression"], ["lift", "Lifts"], ["rec", "Recovered episodes"]];
-  const EP_PCT = (v) => (v * 100).toFixed(0) + "%";
-  const EP_SECT_SUB = {
-    reg: "At least one affected input has not recovered. Missing data or a changed measurement context leaves it unresolved. Open episodes stay visible outside the history window.",
-    lift: "A sustained higher level. Pending candidates and lifts no longer measured are labeled separately.",
-    rec: "Every affected input recovered against its pre-regression baseline. Expand for individual recovery dates.",
-  };
-  const EP_CARDS = 8, EP_ROWS = [25, 50], EP_SORTS = ["date", "mag", "dur"];
-  const EP_CLEAN = {o: 1, p: 1};
-  const epIsClean = (c) => !!c && !!EP_CLEAN[c[0]] && Number.isFinite(c[2]) && c[2] > 0;
-  const epSet = (v) => v !== null && v !== undefined;
-  const epDate = (d) => (d ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}` : "–");
-  const epPct = (v) => (epSet(v) ? `${v >= 0 ? "+" : "−"}${Math.abs(v * 100).toFixed(1)}%` : "–");
-  const epPlatName = (k) => { const m = PLATFORMS.find(([p]) => p === k); return m ? m[1] : k.toUpperCase(); };
-  const epAny = () => Object.values(DATA.platforms).some((p) => Array.isArray(p.episodes));
-  function epCell(pd, op, ni, i) {
-    if (ni < 0 || !epSet(i)) return undefined;
-    const night = pd.nights[i], row = night && night.ops[op];
-    return row ? row[ni] : undefined;
-  }
-
-  // A recovery, a measurement that no longer compares, an unconfirmed onset, or a confirmed current measurement.
-  function epRowState(kind, r) {
-    if (r.context_changed) return ["warn", "unresolved · context changed"];
-    if (epSet(r.recovered)) return ["rec", `recovered ${epDate(r.recoveredDate)}`];
-    if (kind === "lift" && epSet(r.end)) return ["unc", `ended ${epDate(r.endDate)}`];
-    if (r.noisy) return ["warn", "latest measurement noisy"];
-    if (r.gone) return ["unc", "unavailable"];
-    if (r.stale) return ["unc", `stale · last ${epDate(r.lastDate)}`];
-    if (!epSet(r.confirmed)) return ["unc", "pending confirmation"];
-    if (kind === "lift") return r.ratio < 1 + EP_POLICY.threshold
-      ? ["unc", "latest below lift level · awaiting confirmation"] : ["lift", "above prior baseline"];
-    if (r.ratio >= 1 - EP_POLICY.recovery) return ["unc", "pending recovery confirmation"];
-    return ["reg", "still low"];
-  }
-
-  // One group per episode: the inputs that began moving on the exact same night.
-  function epBuild() {
-    const groups = [];
-    for (const [pk, pd] of Object.entries(DATA.platforms)) {
-      if (state.ep.gpu !== "all" && pk !== state.ep.gpu) continue;
-      const nights = pd.nights || [], eps = pd.episodes || [];
-      if (!nights.length || !eps.length) continue;
-      const lastIdx = nights.length - 1, from = Math.max(0, nights.length - state.ep.range);
-      const dateAt = (i) => (epSet(i) && nights[i] ? nights[i].date : null);
-      for (const e of eps) {
-        if (state.ep.op !== "all" && e.op !== state.ep.op) continue;
-        if (state.ep.dir !== "all" && e.direction !== state.ep.dir) continue;
-        const cat = (pd.episode_cases || {})[e.op] || [], rows = [];
-        for (const r of e.rows || []) {
-          const c = cat[r.case];
-          if (!c || (state.ep.dtype !== "all" && c[2] !== state.ep.dtype)) continue;
-          const ni = r.case;
-          const cell = epCell(pd, e.op, ni, lastIdx);
-          const label = Object.entries(c[0] || {}).map(([k, v]) => `${k}=${v}`).join(" ");
-          const row = {...r, ni, key: c[3], label, low: label.toLowerCase(), dtype: c[2],
-            baseDate: dateAt(r.base), lastDate: dateAt(r.last), recoveredDate: dateAt(r.recovered),
-            endDate: dateAt(r.end), stale: r.last < lastIdx, gone: !cell || cell[0] === "e", noisy: !!cell && cell[0] === "n",
-            ratio: r.baseline > 0 && r.value > 0 ? r.value / r.baseline : null,
-            ext: e.kind === "lift" ? r.peak : r.worst};
-          [row.cls, row.st] = epRowState(e.kind, row);
-          rows.push(row);
-        }
-        if (!rows.length) continue;
-        const open = rows.filter((r) => !epSet(r.recovered));
-        const recovered = e.kind === "regression" && !open.length;
-        // An open regression stays listed however old its onset; anything resolved is scoped to the window.
-        if (e.start < from && !(e.kind === "regression" && !recovered)) continue;
-        const closed = e.kind === "regression" ? recovered : rows.every((r) => epSet(r.end));
-        const endIdx = !closed ? lastIdx
-          : Math.max(...rows.map((r) => (e.kind === "regression" ? r.recovered : r.end)));
-        const mag = e.kind === "lift"
-          ? Math.max(0, ...rows.map((r) => (typeof r.peak === "number" ? r.peak : 1) - 1))
-          : Math.max(0, ...rows.map((r) => 1 - (typeof r.worst === "number" ? r.worst : 1)));
-        groups.push({key: `${pk}|${e.op}|${e.direction}|${e.kind}|${e.start}`, card: `${pk}|${e.op}|${e.direction}`,
-          platform: pk, op: e.op, dir: e.direction, kind: e.kind,
-          sect: e.kind === "lift" ? "lift" : recovered ? "rec" : "reg",
-          start: e.start, startDate: dateAt(e.start), endDate: closed ? dateAt(endIdx) : null, closed,
-          lastIdx, plotEnd: closed ? Math.max(...rows.map((r) => r.last)) : lastIdx, from, rows, mag,
-          dur: Math.max(0, endIdx - e.start), older: e.start < from,
-          nRec: rows.length - open.length, nCtx: open.filter((r) => r.context_changed).length,
-          nStale: open.filter((r) => !r.context_changed && !r.noisy && (r.stale || r.gone)).length,
-          nNoisy: open.filter((r) => !r.context_changed && r.noisy).length,
-          nPend: rows.filter((r) => !epSet(r.confirmed)).length,
-          current: rows.every((r) => r.last === lastIdx)});
-      }
-    }
-    return groups;
-  }
-
-  // The group list only changes with the window, direction and dtype; search, sort and paging reuse it.
-  let epCache = null;
-  function epAll() {
-    const k = `${state.ep.range}|${state.ep.gpu}|${state.ep.op}|${state.ep.dir}|${state.ep.dtype}`;
-    if (!epCache || epCache.k !== k) epCache = {k, groups: epBuild()};
-    return epCache.groups;
-  }
-  function epMatch(g, q) {
-    if (!q) return true;
-    if (`${g.op} ${g.platform} ${epPlatName(g.platform)} ${g.dir} ${g.kind} ${g.startDate}`.toLowerCase().includes(q)) return true;
-    return g.rows.some((r) => r.low.includes(q) || r.dtype.toLowerCase().includes(q));
-  }
-  const EP_ORDER = {date: (g) => g.startDate, mag: (g) => g.mag, dur: (g) => g.dur};
-  const epCmp = (a, b) => {
-    const f = EP_ORDER[state.ep.sort] || EP_ORDER.date, va = f(a), vb = f(b);
-    return (va < vb ? 1 : va > vb ? -1 : 0) || a.card.localeCompare(b.card) || b.start - a.start;
-  };
-
-  const epBadge = (cls, text) => el("span", {class: `ep-b ep-b-${cls}`}, text);
-  function epChips(g) {
-    const out = [], n = g.rows.length, plural = n === 1 ? "" : "s";
-    if (g.kind === "regression") {
-      if (g.sect === "rec") out.push(["rec", `all ${n} input${plural} recovered`]);
-      else {
-        out.push(["reg", `${n - g.nRec} of ${n} input${plural} not recovered`]);
-        if (g.nRec) out.push(["rec", `${g.nRec} recovered`]);
-      }
-    } else {
-      out.push(g.nPend ? ["unc", "lift candidate"] : ["lift", g.closed ? `ended ${epDate(g.endDate)}`
-        : g.current && g.rows.every((r) => r.ratio >= 1 + EP_POLICY.threshold) ? "above prior baseline through latest night" : "historical confirmed lift"]);
-      if (!g.closed && g.current && g.rows.some((r) => r.ratio < 1 + EP_POLICY.threshold))
-        out.push(["unc", "latest downturn · awaiting confirmation"]);
-    }
-    if (g.nCtx) out.push(["warn", `${g.nCtx} unresolved · context changed`]);
-    if (g.nStale) out.push(["unc", `${g.nStale} not measured on the latest night`]);
-    if (g.nNoisy) out.push(["warn", `${g.nNoisy} latest measurement noisy`]);
-    if (g.nPend) out.push(["unc", g.nPend === n ? `pending confirmation · needs ${EP_POLICY.confirmation} clean nights`
-      : `${g.nPend} pending confirmation`]);
-    return out;
-  }
-
-  // Mini plot: this group's own affected inputs, each divided by its own baseline, one geometric mean per night.
-  // A night where any of them has no clean measurement is a gap, never a carried-forward or substituted value.
-  function epPlot(g) {
-    const box = el("div", {class: "ep-plot"});
-    const pd = DATA.platforms[g.platform], vals = [];
-    const i0 = Math.max(Math.min(g.from, Math.max(0, g.start - 1)), ...g.rows.map((r) => r.base));
-    for (let i = i0; i <= g.plotEnd; i++) {
-      let sum = 0, n = 0, full = true;
-      for (const r of g.rows) {
-        const cell = epCell(pd, g.op, r.ni, i);
-        if (i > r.last || !epIsClean(cell) || !(r.baseline > 0)) { full = false; break; }
-        sum += Math.log(cell[2] / r.baseline); n++;
-      }
-      vals.push(full && n ? Math.exp(sum / n) : null);
-    }
-    const seen = vals.filter((v) => v !== null), n = g.rows.length;
-    const note = (t) => box.append(el("p", {class: "note"}, t));
-    if (!seen.length) {
-      note(`No night in this window measured all ${n} affected input${n === 1 ? "" : "s"} together.`);
-      return box;
-    }
-    const W = 250, Hh = 62, m = {l: 4, r: 4, t: 8, b: 12};
-    const band = g.kind === "lift" ? 1 + EP_POLICY.threshold : 1 - EP_POLICY.threshold;
-    let lo = Math.min(1, band, ...seen), hi = Math.max(1, band, ...seen);
-    const pad = (hi - lo) * 0.12 || 0.05;
-    lo -= pad; hi += pad;
-    const x = (i) => m.l + (W - m.l - m.r) * (vals.length === 1 ? 0.5 : i / (vals.length - 1));
-    const y = (v) => m.t + (Hh - m.t - m.b) * (hi - v) / (hi - lo);
-    const col = g.sect === "reg" ? "var(--critical)" : g.sect === "lift" ? "var(--good)" : "var(--series-1)";
-    const last = vals.reduce((k, v, i) => (v === null ? k : i), -1);
-    const svg = s("svg", {viewBox: `0 0 ${W} ${Hh}`, role: "img", "aria-label":
-      `${g.op} ${g.dir} on ${epPlatName(g.platform)}: throughput against baseline over ${seen.length} fully measured `
-      + `night(s) from ${epDate(vals.length ? (pd.nights[i0] || {}).date : null)}; latest ${epPct(seen[seen.length - 1] - 1)}`});
-    svg.append(s("line", {x1: m.l, x2: W - m.r, y1: y(1), y2: y(1), stroke: "var(--axis)", "stroke-width": 1, "stroke-dasharray": "4 3"}));
-    svg.append(s("line", {x1: m.l, x2: W - m.r, y1: y(band), y2: y(band), stroke: col, "stroke-width": 1,
-                          "stroke-dasharray": "3 3", opacity: 0.6}));
-    const ox = x(g.start - i0);
-    svg.append(s("line", {x1: ox, x2: ox, y1: m.t, y2: Hh - m.b, stroke: "var(--muted)", "stroke-width": 1,
-                          "stroke-dasharray": "2 2"}));
-    let run = [];
-    const flush = () => {
-      if (run.length > 1)
-        svg.append(s("polyline", {points: run.map(([i, v]) => `${x(i)},${y(v)}`).join(" "), fill: "none", stroke: col,
-                                  "stroke-width": 1.6, "stroke-linejoin": "round"}));
-      else if (run.length === 1) svg.append(s("circle", {cx: x(run[0][0]), cy: y(run[0][1]), r: 1.8, fill: col}));
-      run = [];
-    };
-    vals.forEach((v, i) => (v === null ? flush() : run.push([i, v])));
-    flush();
-    svg.append(s("circle", {cx: x(last), cy: y(vals[last]), r: 2.6, fill: col, stroke: "var(--surface-1)", "stroke-width": 1}));
-    const tick = (xx, anchor, text) => {
-      const t = el("text", {svg: 1, x: xx, y: Hh - 2, "text-anchor": anchor}, text);
-      t.setAttribute("style", "font-size:9px");
-      svg.append(t);
-    };
-    tick(m.l, "start", fmtDate((pd.nights[i0] || {}).date || ""));
-    if (vals.length > 1) tick(W - m.r, "end", fmtDate((pd.nights[g.plotEnd] || {}).date || ""));
-    box.append(svg);
-    note(`${seen.length} of ${vals.length} nights compare all ${n} input${n === 1 ? "" : "s"} · `
-      + `last joint point ${epDate(pd.nights[i0 + last].date)}: ${epPct(seen[seen.length - 1] - 1)}`);
-    return box;
-  }
-
-  // Inputs, only once the group is expanded: searchable, sortable, paged at 25 or 50 rows.
-  const EP_COLS = [["label", "input"], ["dtype", "dtype"], ["baseline", "baseline TF/s", 1], ["value", "last TF/s", 1],
-                   ["lastDate", "last measured"], ["ratio", "vs baseline", 1], ["ext", "worst / peak", 1], ["st", "status"]];
-  function epDetail(g, host) {
-    const d = (state.ep.det[g.key] ||= {q: "", sort: {key: "ext", dir: g.kind === "lift" ? -1 : 1}, rows: EP_ROWS[0], page: 1});
-    host.textContent = "";
-    const tools = el("div", {class: "ep-tools"});
-    const lab = el("label", {class: "ctl ep-in"}, "Filter ");
-    const q = el("input", {type: "search", placeholder: "input or dtype", "aria-label": "Filter inputs"});
-    q.value = d.q;
-    lab.append(q);
-    const rows = el("select", {"aria-label": "Rows per page"});
-    for (const n of EP_ROWS) rows.append(el("option", {value: n}, `${n} rows`));
-    rows.value = String(d.rows);
-    tools.append(lab, rows);
-    const body = el("div");
-    const draw = () => {
-      body.textContent = "";
-      const needle = d.q.trim().toLowerCase();
-      let list = needle ? g.rows.filter((r) => r.low.includes(needle) || r.dtype.toLowerCase().includes(needle)) : g.rows;
-      const {key, dir} = d.sort;
-      list = [...list].sort((a, b) => ((a[key] ?? -Infinity) > (b[key] ?? -Infinity) ? 1 : -1) * dir);
-      const page = epPager(list.length, d.rows, d.page, (p) => { d.page = p; draw(); },
-                           `input${list.length === 1 ? "" : "s"}`, `input-${g.key}`);
-      d.page = page.page;
-      const tb = el("table");
-      const hr = el("tr");
-      for (const [k, name, num] of EP_COLS) {
-        const th = el("th", num ? {class: "num"} : {});
-        th.setAttribute("aria-sort", key === k ? (dir > 0 ? "ascending" : "descending") : "none");
-        const button = el("button", {type: "button", class: "ep-sort-button"}, name + (key === k ? (dir > 0 ? " ▲" : " ▼") : ""));
-        button.onclick = () => {
-          const focused = document.activeElement === button;
-          d.sort = {key: k, dir: d.sort.key === k ? -d.sort.dir : 1}; d.page = 1; draw();
-          if (focused) body.querySelectorAll(".ep-sort-button")[EP_COLS.findIndex(([column]) => column === k)]?.focus();
-        };
-        th.append(button);
-        hr.append(th);
-      }
-      tb.append(hr);
-      for (const r of list.slice(page.from, page.from + d.rows)) {
-        const tr = el("tr");
-        tr.append(el("td", {class: "ep-case", title: r.key}, r.label), el("td", {}, r.dtype),
-                  el("td", {class: "num"}, fmtTf(r.baseline)), el("td", {class: "num"}, fmtTf(r.value)),
-                  el("td", {}, epDate(r.lastDate)));
-        const pct = el("td", {class: "num"}, epPct(epSet(r.ratio) ? r.ratio - 1 : null));
-        if (epSet(r.ratio)) pct.style.color = r.ratio >= 1 ? "var(--good-text)" : "var(--critical)";
-        const ext = el("td", {class: "num"}, epPct(typeof r.ext === "number" ? r.ext - 1 : null));
-        const st = el("td");
-        st.append(epBadge(r.cls, r.st));
-        tr.append(pct, ext, st);
-        tb.append(tr);
-      }
-      const scroll = el("div", {class: "ep-table-scroll"});
-      scroll.append(tb);
-      body.append(scroll);
-      if (!list.length) body.append(el("p", {class: "note"}, "No input matches this filter."));
-      body.append(page.bar);
-      body.append(el("p", {class: "note"},
-        "Each input's baseline is its own normal level, a median of up to three clean samples and then frozen, not "
-        + 'the throughput of any one night. "Last TF/s" is the last measurement that still compares with that '
-        + "baseline, which is not always the latest night."));
-    };
-    q.oninput = () => { d.q = q.value; d.page = 1; draw(); };
-    rows.onchange = () => { d.rows = Number(rows.value); d.page = 1; draw(); };
-    host.append(tools, body);
-    draw();
-  }
-
-  // Fixed pages for both cards and input rows, never a list that grows as it is clicked.
-  function epPager(total, per, page, go, unit, identity = unit) {
-    const pages = Math.max(1, Math.ceil(total / per));
-    page = Math.min(Math.max(1, page), pages);
-    const pagerId = `ep-page-${encodeURIComponent(identity)}`;
-    const bar = el("div", {class: "ep-pager", id: pagerId});
-    if (pages > 1) {
-      const btn = (text, to, off) => {
-        const b = el("button", {type: "button", "data-page-action": text}, text);
-        b.disabled = off;
-        b.onclick = () => {
-          const focused = document.activeElement === b;
-          go(to);
-          if (focused) {
-            const replacement = document.getElementById(pagerId);
-            if (replacement) (replacement.querySelector(`[data-page-action="${text}"]:not(:disabled)`) || replacement.querySelector("button:not(:disabled)"))?.focus();
-          }
-        };
-        return b;
-      };
-      bar.append(btn("Previous", page - 1, page === 1), el("span", {}, `Page ${page} of ${pages} · ${total} ${unit}`),
-                 btn("Next", page + 1, page === pages));
-    } else bar.append(el("span", {}, `${total} ${unit}`));
-    return {bar, page, from: (page - 1) * per};
-  }
-
-  function epGroupNode(g) {
-    const wrap = el("div", {class: "ep-ep"}), main = el("div", {class: "ep-main"}), hd = el("div", {class: "ep-hd"});
-    hd.append(epBadge(g.sect, g.sect === "rec" ? "recovered" : g.sect === "lift" ? "lift" : "in regression"),
-              el("b", {}, `onset ${epDate(g.startDate)}`));
-    if (g.older) hd.append(el("span", {class: "ep-dim"}, "onset before this window"));
-    hd.append(el("span", {class: "ep-dim"},
-      `${g.kind === "lift" ? "peak" : "worst"} ${epPct(g.kind === "lift" ? g.mag : -g.mag)} · `
-      + (g.dur ? `${g.dur} night${g.dur === 1 ? "" : "s"}${g.closed ? "" : " and counting"}` : "first night")));
-    if (g.closed && g.endDate) hd.append(el("span", {class: "ep-dim"}, `${g.kind === "regression" ? "recovered" : "ended"} ${epDate(g.endDate)}`));
-    main.append(hd);
-    const evidence = el("div", {class: "ep-hd"});
-    const night = DATA.platforms[g.platform].events[g.start];
-    if (night && night.compare) evidence.append(el("a", {href: night.compare, target: "_blank", rel: "noopener"}, "Commit comparison"));
-    for (const date of [...new Set([g.startDate, ...g.rows.map((r) => r.lastDate)])])
-      evidence.append(el("a", {href: `${REPO}/releases/download/${DATA.tag}/${date}.${g.platform}.json`, target: "_blank", rel: "noopener"}, `${epDate(date)} results`));
-    main.append(evidence);
-    const chips = el("div", {class: "ep-hd", style: "margin-top:4px"});
-    for (const [cls, text] of epChips(g)) chips.append(epBadge(cls, text));
-    main.append(chips);
-    const det = el("details");
-    det.className = "ep-det";
-    const body = el("div");
-    det.append(el("summary", {}, `Inputs (${g.rows.length})`), body);
-    det.open = state.ep.open.has(g.key);
-    if (det.open) epDetail(g, body);
-    det.addEventListener("toggle", () => {
-      if (det.open) { state.ep.open.add(g.key); if (!body.childNodes.length) epDetail(g, body); }
-      else { state.ep.open.delete(g.key); body.textContent = ""; }
-    });
-    main.append(det);
-    wrap.append(main, epPlot(g));
-    return wrap;
-  }
-
-  function epSectionNode(k, title, groups) {
-    const sec = el("section", {class: "ep-sec", id: `ep-sec-${k}`});
-    const h = el("div", {class: "ep-cardh"});
-    h.append(el("h2", {}, title), el("span", {class: "ep-dim"},
-      `${groups.length} episode${groups.length === 1 ? "" : "s"}`));
-    sec.append(h, el("p", {class: "sub"}, EP_SECT_SUB[k]));
-    if (!groups.length) {
-      sec.append(el("p", {class: "note"}, "Nothing here under these filters."));
-      return sec;
-    }
-    const cards = new Map();
-    for (const g of [...groups].sort(epCmp)) {
-      if (!cards.has(g.card)) cards.set(g.card, []);
-      cards.get(g.card).push(g);
-    }
-    const names = [...cards.keys()];
-    const page = epPager(names.length, EP_CARDS, state.ep.page[k], (p) => { state.ep.page[k] = p; render(); },
-                         `op group${names.length === 1 ? "" : "s"}`, `op-${k}`);
-    state.ep.page[k] = page.page;
-    state.ep.cards ||= {};
-    for (const name of names.slice(page.from, page.from + EP_CARDS)) {
-      const [pk, op, dir] = name.split("|"), gs = cards.get(name);
-      const st = state.ep.cards[`${k}|${name}`] ||= {open: false, page: 1};
-      const box = el("details", {class: "ep-card"}), summary = el("summary", {class: "ep-op-summary"});
-      const left = el("div"), head = el("div", {class: "ep-cardh"});
-      head.append(el("b", {}, op), el("span", {class: "ev-pill"}, epPlatName(pk)), el("span", {class: "ev-pill"}, dir),
-                  el("span", {class: "ep-dim"}, `${gs.length} episode${gs.length === 1 ? "" : "s"}`));
-      const affected = new Set(gs.flatMap((g) => g.rows.map((r) => r.case))).size;
-      const total = DATA.platforms[pk].episode_cases[op].filter((c) => c[1] === dir && (state.ep.dtype === "all" || c[2] === state.ep.dtype)).length;
-      left.append(head, el("div", {class: "ep-dim"}, `${affected} / ${total} catalogued inputs · shown onset ${epDate(gs[0].startDate)}`));
-      const badges = el("div", {class: "ep-hd"});
-      badges.append(epBadge(k, `${k === "lift" ? "peak input" : "worst input"} ${epPct(k === "lift" ? gs[0].mag : -gs[0].mag)}`));
-      for (const [cls, text] of epChips(gs[0])) badges.append(epBadge(cls, text));
-      left.append(badges, el("span", {class: "ep-expand"}, "Episodes"));
-      summary.append(left, epPlot(gs[0]));
-      const body = el("div", {class: "ep-op-body"});
-      const draw = () => {
-        body.textContent = "";
-        const paging = epPager(gs.length, EP_CARDS, st.page, (p) => { st.page = p; draw(); }, "episodes", `cohort-${k}-${name}`);
-        st.page = paging.page;
-        for (const g of gs.slice(paging.from, paging.from + EP_CARDS)) body.append(epGroupNode(g));
-        body.append(paging.bar);
-      };
-      box.append(summary, body);
-      box.open = st.open;
-      if (box.open) draw();
-      box.addEventListener("toggle", () => {
-        st.open = box.open;
-        if (box.open) { if (!body.childNodes.length) draw(); }
-        else body.textContent = "";
-      });
-      sec.append(box);
-    }
-    sec.append(page.bar);
-    return sec;
-  }
-
-  function epTiles(shown) {
-    const t = $("ep-tiles");
-    t.textContent = "";
-    for (const [k, title] of EP_SECTIONS) {
-      const gs = shown.filter((g) => g.sect === k);
-      const inputs = new Set(gs.flatMap((g) => g.rows.map((r) => `${g.platform}|${g.op}|${r.case}`))).size;
-      const b = el("button", {type: "button", class: "tile ep-tile", "aria-pressed": String(state.ep.sec === k)});
-      b.append(el("div", {class: "k"}, title), el("div", {class: "v"}, String(gs.length)),
-               el("div", {class: "k"}, `${inputs} input${inputs === 1 ? "" : "s"} · `
-                 + `${new Set(gs.map((g) => g.op)).size} op(s) · ${new Set(gs.map((g) => g.platform)).size} GPU(s)`));
-      b.onclick = () => { state.ep.sec = state.ep.sec === k ? null : k; render(); };
-      t.append(b);
-    }
-  }
-
-  function epControls() {
-    const ps = Object.keys(DATA.platforms);
-    const names = [...new Set(ps.flatMap((p) => Object.keys(DATA.platforms[p].episode_cases || {})))].sort();
-    for (const [id, value, options, label] of [["ep-gpu", state.ep.gpu, ps, "All GPUs"], ["ep-op", state.ep.op, names, "All ops"]]) {
-      const control = $(id);
-      control.textContent = "";
-      control.append(el("option", {value: "all"}, label));
-      for (const option of options) control.append(el("option", {value: option}, id === "ep-gpu" ? epPlatName(option) : option));
-      control.value = value;
-    }
-    const dts = [...new Set(Object.values(DATA.platforms).flatMap((p) => Object.values(p.episode_cases || {})
-      .flatMap((cs) => cs.map((c) => c[2]))))].sort();
-    if (state.ep.dtype !== "all" && !dts.includes(state.ep.dtype)) state.ep.dtype = "all";
-    const ds = $("ep-dtype");
-    ds.textContent = "";
-    ds.append(el("option", {value: "all"}, "all"));
-    for (const d of dts) ds.append(el("option", {value: d}, d));
-    ds.value = state.ep.dtype;
-    $("ep-range").value = String(state.ep.range);
-    $("ep-dir").value = state.ep.dir;
-    $("ep-sort").value = state.ep.sort;
-    const q = $("ep-q");
-    if (q.value !== state.ep.q) q.value = state.ep.q;  // never move the caret while the reader is typing
-  }
-
-  function episodes() {
-    const bn = $("ep-banner"), host = $("ep-sections");
-    bn.textContent = "";
-    $("ep-content").hidden = !epAny();
-    if (!epAny()) { bn.textContent = "This build carries no episode data."; return; }
-    epControls();
-    const q = state.ep.q.trim().toLowerCase();
-    const shown = epAll().filter((g) => epMatch(g, q));
-    bn.textContent = `Major change ≥${EP_PCT(EP_POLICY.threshold)}; recovery ≥${EP_PCT(1 - EP_POLICY.recovery)} of the pre-regression baseline. `
-      + `Both require ${EP_POLICY.confirmation} consecutive clean measurements. Missing or noisy data cannot confirm recovery. Only retained history is shown.`;
-    epTiles(shown);
-    host.textContent = "";
-    for (const [k, title] of EP_SECTIONS) {
-      if (state.ep.sec && state.ep.sec !== k) continue;
-      host.append(epSectionNode(k, title, shown.filter((g) => g.sect === k)));
-    }
-  }
-
   // The view lives in the URL hash, so a link reopens exactly what the sender saw.
-  const TABS = ["overview", "trending", "episodes"];
+  const TABS = ["overview", "trending", "events"];
   const params = new URLSearchParams(location.hash.slice(1));
-  if (params.has("tab")) state.tab = TABS.includes(params.get("tab")) ? params.get("tab") : "overview";
-  else if ([...params.keys()].some((k) => k.startsWith("ep."))) state.tab = "episodes";
+  if (params.has("tab")) state.tab = params.get("tab") === "episodes" ? "events" : TABS.includes(params.get("tab")) ? params.get("tab") : "overview";
+  else if ([...params.keys()].some((k) => k.startsWith("ep."))) state.tab = "events";
   else if (params.has("platform") || params.has("op") || params.has("ev")) state.tab = "trending";
   if (DATA.platforms[params.get("platform")]) state.platform = params.get("platform");
   if (state.platform && params.get("op") && DATA.platforms[state.platform].latest[params.get("op")]) state.op = params.get("op");
@@ -1570,19 +1111,10 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
   if (/^\d{8}$/.test(params.get("ev") || "")) state.ev = params.get("ev");
   if (["fwd", "bwd"].includes(params.get("dir"))) state.dir = params.get("dir");
   if (params.get("dtype")) state.dtype = params.get("dtype");
-  if (state.op !== "all") state.case = params.get("case");
+  if (state.op !== "all") state.caseKeys = [...new Set(params.getAll("case").filter(Boolean))];
   state.group = params.get("group") || (state.op === "all" ? "op" : "none");  // controls() falls back if not offered
   for (const [k, v] of params) if (k.startsWith("in.") && state.op !== "all") state.inputs[k.slice(3)] = v;  // controls() drops a dtype this platform lacks
   if (["light", "dark"].includes(params.get("theme"))) document.documentElement.dataset.theme = params.get("theme");
-  // Episodes reads its own ep.* parameters, each validated against what the page offers.
-  if (["7", "14", "30", "60"].includes(params.get("ep.nights"))) state.ep.range = Number(params.get("ep.nights"));
-  if (DATA.platforms[params.get("ep.gpu")]) state.ep.gpu = params.get("ep.gpu");
-  if (Object.values(DATA.platforms).some((p) => (p.episode_cases || {})[params.get("ep.op")])) state.ep.op = params.get("ep.op");
-  if (["fwd", "bwd"].includes(params.get("ep.dir"))) state.ep.dir = params.get("ep.dir");
-  if (params.get("ep.dtype")) state.ep.dtype = params.get("ep.dtype");  // epControls() drops a dtype with no episodes
-  if (params.get("ep.q")) state.ep.q = params.get("ep.q");
-  if (EP_SORTS.includes(params.get("ep.sort"))) state.ep.sort = params.get("ep.sort");
-  if (EP_SECTIONS.some(([k]) => k === params.get("ep.sec"))) state.ep.sec = params.get("ep.sec");
   $("range").value = String(state.range);
   const saveHash = () => {
     const p = new URLSearchParams();
@@ -1593,17 +1125,9 @@ button.tile[aria-pressed="true"] { border-color: var(--series-1); box-shadow: in
     if (state.ev) p.set("ev", state.ev);
     if (state.dir !== "all") p.set("dir", state.dir);
     if (state.dtype !== "all") p.set("dtype", state.dtype);
-    if (state.op !== "all" && state.case) p.set("case", state.case);
+    if (state.op !== "all") for (const key of state.caseKeys) p.append("case", key);
     if (state.group !== (state.op === "all" ? "op" : "none")) p.set("group", state.group);
     if (state.op !== "all") for (const [k, v] of Object.entries(state.inputs)) p.set(`in.${k}`, v);
-    if (state.ep.range !== 30) p.set("ep.nights", state.ep.range);
-    if (state.ep.gpu !== "all") p.set("ep.gpu", state.ep.gpu);
-    if (state.ep.op !== "all") p.set("ep.op", state.ep.op);
-    if (state.ep.dir !== "all") p.set("ep.dir", state.ep.dir);
-    if (state.ep.dtype !== "all") p.set("ep.dtype", state.ep.dtype);
-    if (state.ep.q.trim()) p.set("ep.q", state.ep.q.trim());
-    if (state.ep.sort !== "date") p.set("ep.sort", state.ep.sort);
-    if (state.ep.sec) p.set("ep.sec", state.ep.sec);
     if (document.documentElement.dataset.theme) p.set("theme", document.documentElement.dataset.theme);
     history.replaceState(null, "", p.toString() ? "#" + p : location.pathname);
   };
@@ -1756,7 +1280,7 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
   const evPr = (pr) => pr ? ` <a href="${REPO}/pull/${pr}" target="_blank" rel="noreferrer">#${pr}</a>` : "";
   const evSha = (sha) => `<a class="ev-mono" href="${REPO}/commit/${sha}" target="_blank" rel="noreferrer">${sha}</a>`;
   const evNight = (date) => (plat().events || []).find((n) => n.date === date);
-  const evOps = () => (state.op === "all" ? Object.keys(plat().latest) : [state.op]);
+  const evOps = () => (state.op === "all" ? plat().active : [state.op]);
   const evSuiteText = (s) => [s.added && `+${s.added}`, s.removed && `−${s.removed}`, s.broke && `${s.broke} now error`,
     s.fixed && `${s.fixed} now measured`].filter(Boolean).join(" ");
 
@@ -1780,22 +1304,183 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
   const evText = (g) => g.kind === "bad" ? "▼" + g.n : g.kind === "good" ? "▲" + g.n : g.kind === "env" ? "◆" : "▦";
   const evChip = (g) => `<i class="ev-g ev-${g.kind}${g.unconfirmed ? " ev-unc" : ""}">${evText(g)}</i>`;
 
-  function annotationsFor(date) {
-    return (DATA.annotations || []).filter((a) => a.date === date && a.platform === state.platform
-      && (state.op === "all" || a.op === state.op) && (state.dir === "all" || state.dir === a.direction));
+  const ANNOTATION_KINDS = {regression: "Regression", improvement: "Improvement", compiler: "Compiler change",
+    measurement: "Measurement change", environment: "Environment change", llvm: "LLVM pin", upstream: "Upstream bundle"};
+  const annotationKind = (a) => Object.hasOwn(ANNOTATION_KINDS, a.kind) ? ANNOTATION_KINDS[a.kind] : "Unclassified";
+  const annotationSource = (a) => a.source === "ci" ? "CI" : "Curated";
+  const boundaryWarning = "Measurements on either side of this boundary are not directly comparable.";
+  const positiveId = (n) => Number.isSafeInteger(n) && n > 0;
+  const annotationLabel = (a) => positiveId(a.pr) ? `#${a.pr}`
+    : (a.issues || []).some(positiveId) ? `#${a.issues.find(positiveId)}` : a.label || "Event";
+  const annotationDate = (a, platform) => a.date_by_platform?.[platform] || a.date;
+  const annotationPlatform = (a, platform) => (!a.platform || a.platform === platform)
+    && (a.source !== "ci" || Object.hasOwn(a.date_by_platform, platform));
+  const annotationPlatforms = (a) => Object.keys(DATA.platforms).filter((p) => annotationPlatform(a, p));
+  const annotationScope = (a) => `${a.op || "All ops"}${a.direction ? ` ${a.direction}` : ""}`
+    + (a.case_keys ? ` · ${a.case_keys.length} input${a.case_keys.length === 1 ? "" : "s"}` : "");
+  const dateText = (date) => date.replace(/^(....)(..)(..)$/, "$1-$2-$3");
+  const noteKey = (op, key, p = plat()) => p?.ops[op]?.cases.find((c) => c[3] === key);
+  const selectedCaseName = (key) => {
+    const c = noteKey(state.op, key);
+    return c ? Object.values(c[0]).join(" × ") + ` · ${c[2]}` : key;
+  };
+
+  function annotationLinks(a) {
+    const sources = el("span", {class: "annotation-links"});
+    if (positiveId(a.pr)) sources.append(el("a", {href: `${REPO}/pull/${a.pr}`}, `PR #${a.pr}`));
+    for (const n of (a.issues || []).filter(positiveId)) sources.append(el("a", {href: `${REPO}/issues/${n}`}, `Issue #${n}`));
+    if (/^[a-f0-9]{7,40}$/.test(a.commit || "")) sources.append(el("a", {href: `${REPO}/commit/${a.commit}`}, "Commit"));
+    return sources;
   }
 
-  function trendAnnotation(svg, x, date, rows, height, margin) {
-    const label = rows.length === 1 ? `#${rows[0].pr}` : rows.length > 9 ? "9+" : `${rows.length} PRs`;
+  function canOpenAnnotation(a, p) {
+    const platform = DATA.platforms[p];
+    const night = platform?.history.slice(-60).find((n) => n.date === annotationDate(a, p));
+    if (!night) return false;
+    if (!a.op) return true;
+    return night.ops[a.op]?.cases.some((c) => (!a.direction || a.direction === c.d) && (!a.case_keys || a.case_keys.includes(c.key)));
+  }
+
+  function openAnnotation(a, p) {
+    if (!canOpenAnnotation(a, p)) return;
+    const {platform, op, dir, dtype, inputs, caseKeys, group, range, ev, trendScroll} = state;
+    state.annotationPrevious = {platform, op, dir, dtype, inputs: {...inputs}, caseKeys: [...caseKeys], group, range, ev, trendScroll};
+    const date = annotationDate(a, p), H = DATA.platforms[p].history;
+    const need = H.length - H.findIndex((n) => n.date === date);
+    Object.assign(state, {tab: "trending", platform: p, op: a.op || "all", dir: a.direction || "all", dtype: "all",
+      inputs: {}, caseKeys: a.case_keys || [], group: a.case_keys?.length > 1 ? "case" : a.op ? "none" : "op",
+      range: Math.max(state.range, [7, 14, 30, 60].find((n) => n >= need)), ev: date, trendScroll: null, focusNight: date});
+    state.hidden.clear();
+    render();
+    $("trend-annotation-details").focus({preventScroll: true});
+  }
+
+  function annotationJump(a, candidates) {
+    const wrap = el("span", {class: "annotation-links"});
+    const ps = candidates.filter((p) => canOpenAnnotation(a, p));
+    if (!ps.length) return el("span", {class: "annotation-meta"}, "Not in the retained trend");
+    const button = el("button", {type: "button"}, a.role === "onset" ? "View onset" : a.role === "fix" ? "View fix" : "View in Trending");
+    if (ps.length > 1) {
+      const select = el("select", {"aria-label": "Platform to open in Trending"});
+      for (const p of ps) select.append(el("option", {value: p}, p.toUpperCase()));
+      if (ps.includes(state.platform)) select.value = state.platform;
+      button.onclick = () => openAnnotation(a, select.value);
+      wrap.append(select);
+    } else button.onclick = () => openAnnotation(a, ps[0]);
+    wrap.append(button);
+    return wrap;
+  }
+
+  function annotationEvidence(a, platform, op) {
+    const box = el("details", {class: "annotation-evidence"});
+    box.append(el("summary", {}, "Scope and evidence"));
+    if (a.detail) box.append(el("p", {}, a.detail));
+    if (a.case_keys) {
+      const list = el("ul");
+      for (const key of a.case_keys) list.append(el("li", {}, key));
+      box.append(list);
+    }
+    for (const note of a.op_notes || []) {
+      if (platform && note.platform !== platform || op !== "all" && note.op !== op) continue;
+      box.append(el("p", {}, `${note.platform.toUpperCase()} · ${annotationScope(note)}: ${note.detail}`), annotationLinks(note));
+    }
+    return box;
+  }
+
+  function eventsPage() {
+    const filter = state.eventFilter, root = $("annotation-events");
+    const select = (id, options, selected) => {
+      const box = $(id);
+      box.replaceChildren(...options.map(([value, label]) => el("option", {value}, label)));
+      box.value = selected;
+    };
+    const all = DATA.annotations;
+    select("events-platform", [["", "All platforms"], ...PLATFORMS.filter(([p]) => DATA.platforms[p])], filter.platform);
+    select("events-op", [["", "All ops"], ...[...new Set(all.flatMap((a) => a.op ? [a.op] : []))].sort().map((op) => [op, op])], filter.op);
+    select("events-kind", [["", "All types"], ...Object.entries(ANNOTATION_KINDS), ["other", "Unclassified"]], filter.kind);
+    const query = $("events-search").value.trim().toLowerCase().replace(/^#/, "");
+    const selectedPlatforms = (a) => annotationPlatforms(a).filter((p) => !filter.platform || p === filter.platform);
+    const dates = (a, selected = false) => {
+      const values = [...new Set((selected ? selectedPlatforms(a) : annotationPlatforms(a)).map((p) => annotationDate(a, p)))];
+      return values.length ? values : [a.date];
+    };
+    const cutoff = filter.nights && DATA.date ? new Date(`${dateText(DATA.date)}T00:00Z`) : null;
+    if (cutoff) cutoff.setUTCDate(cutoff.getUTCDate() - Number(filter.nights) + 1);
+    const first = cutoff?.toISOString().slice(0, 10).replace(/-/g, "");
+    const matchesEvent = (a) => (!filter.platform || annotationPlatform(a, filter.platform))
+      && (!filter.op || !a.op || a.op === filter.op)
+      && (!filter.kind || (Object.hasOwn(ANNOTATION_KINDS, a.kind) ? a.kind : "other") === filter.kind)
+      && (!first || dates(a, true).some((d) => d >= first))
+      && (!query || [a.title, a.detail, a.pr, ...(a.issues || []), a.op, a.platform, a.label, ...(a.case_keys || [])]
+        .some((v) => String(v ?? "").toLowerCase().includes(query)));
+    const groups = new Map();
+    for (const a of all) {
+      const key = a.regression_id ? `regression:${a.regression_id}` : a;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(a);
+    }
+    const cards = [...groups.values()].flatMap((rows) => {
+      const matches = rows.filter(matchesEvent);
+      return matches.length ? [{rows, latest: matches.flatMap((a) => dates(a, true)).sort().at(-1)}] : [];
+    }).sort((a, b) => b.latest.localeCompare(a.latest));
+    $("events-count").textContent = `${cards.length} recorded event${cards.length === 1 ? "" : "s"}`;
+    root.replaceChildren();
+    if (!cards.length) root.append(el("p", {class: "note"}, "No events match these filters."));
+    for (const {rows} of cards) {
+      rows.sort((a, b) => a.date.localeCompare(b.date));
+      const head = rows.find((a) => a.role === "onset") || rows[0];
+      const fixes = rows.filter((a) => a.role === "fix");
+      const card = el("article", {class: "card annotation-event"});
+      const source = el("span", {class: "annotation-badge"}, annotationSource(head));
+      const header = el("div", {class: "annotation-row"});
+      header.append(source, el("span", {class: "annotation-badge"}, annotationKind(head)));
+      if (head.role === "onset") {
+        const sameScope = fixes.filter((a) => a.platform === head.platform && a.op === head.op
+          && (!a.direction || a.direction === head.direction));
+        const covered = sameScope.some((a) => !a.case_keys) || head.case_keys?.every((key) => sameScope.some((a) => a.case_keys?.includes(key)));
+        header.append(el("span", {class: "annotation-meta"}, !fixes.length ? "No fix recorded"
+          : covered ? "Fix recorded for this scope" : "Fix recorded for a different or partial scope"));
+      }
+      card.append(header, el("h2", {}, head.title));
+      for (const a of rows) {
+        const milestone = el("div", {class: "annotation-milestone"});
+        const line = el("div", {class: "annotation-row"});
+        const ds = a.date_by_platform
+          ? dates(a).map((d) => `${annotationPlatforms(a).filter((p) => annotationDate(a, p) === d).map((p) => p.toUpperCase()).join(", ")}: ${dateText(d)}`).join(" · ")
+          : `${dateText(a.date)} · ${a.platform?.toUpperCase() || "All platforms"}`;
+        const role = a.role === "onset" ? "Regression onset" : a.role === "fix" ? "Fix" : "";
+        line.append(el("strong", {}, ds), el("span", {class: "annotation-meta"}, [role, annotationScope(a)].filter(Boolean).join(" · ")));
+        if (!matchesEvent(a)) line.append(el("span", {class: "annotation-badge"}, "Paired milestone"));
+        line.append(annotationLinks(a), annotationJump(a, selectedPlatforms(a).length ? selectedPlatforms(a) : annotationPlatforms(a)));
+        if (a.label && !positiveId(a.pr) && !(a.issues || []).some(positiveId)) line.append(el("span", {class: "annotation-badge"}, a.label));
+        milestone.append(line);
+        if (a !== head) milestone.append(el("h3", {}, a.title));
+        if (a.baseline_break) milestone.append(el("p", {class: "annotation-boundary-note"}, boundaryWarning));
+        if (a.summary && a.summary !== (a.baseline_break ? boundaryWarning : "")) milestone.append(el("p", {}, a.summary));
+        milestone.append(annotationEvidence(a, filter.platform, filter.op || "all"));
+        card.append(milestone);
+      }
+      root.append(card);
+    }
+  }
+
+  function annotationsFor(date) {
+    const night = plat().history.find((n) => n.date === date);
+    return DATA.annotations.filter((a) => annotationPlatform(a, state.platform) && annotationDate(a, state.platform) === date
+      && (!a.op || a.op === state.op) && (!a.direction || state.dir === "all" || a.direction === state.dir)
+      && (!a.case_keys || night?.ops[a.op]?.cases.some((c) => a.case_keys.includes(c.key) && matches(c))));
+  }
+
+  function trendAnnotation(svg, x, date, rows, margin, lane) {
+    const label = rows.length === 1 ? annotationLabel(rows[0]) : `${rows.length} events`;
     const title = `${fmtDate(date)}: ${rows.map((a) => a.title).join("; ")}`;
-    const cx = Math.max(x, margin.l + 21);
-    svg.append(s("line", {class: "trend-annotation-line", x1: x, x2: x, y1: 25, y2: height - margin.b,
-                          stroke: "var(--series-7)", "stroke-dasharray": "4 3", "pointer-events": "none"}));
-    const marker = s("g", {class: "trend-annotation", role: "button", tabindex: 0, "aria-label": title});
-    marker.append(el("title", {svg: 1}, title), s("rect", {x: cx - 20, y: 5, width: 40, height: 20, rx: 4}),
-                  el("text", {svg: 1, x: cx, y: 19, "text-anchor": "middle"}, label));
+    const cy = 5 + lane * 23, w = Math.max(42, label.length * 7 + 10), cx = Math.max(x, margin.l + w / 2 + 1);
+    const marker = s("g", {class: `trend-annotation${lane === 0 ? " annotation-wide" : ""}`, role: "button", tabindex: 0, "aria-label": title});
+    marker.append(el("title", {svg: 1}, title), s("rect", {x: cx - w / 2, y: cy, width: w, height: 20, rx: 4}),
+                  el("text", {svg: 1, x: cx, y: cy + 14, "text-anchor": "middle"}, label));
     const open = () => {
-      evOpenNight(date, false);
+      if (rows.length === 1 && canOpenAnnotation(rows[0], state.platform)) openAnnotation(rows[0], state.platform);
+      else evOpenNight(date, false);
       const box = $("trend-annotation-details");
       box.focus({preventScroll: true});
       box.scrollIntoView({block: "nearest"});
@@ -1809,16 +1494,29 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
     const box = $("trend-annotation-details");
     const inRange = plat().history.slice(-state.range).some((night) => night.date === state.ev);
     const rows = inRange ? annotationsFor(state.ev) : [];
-    box.hidden = !rows.length;
+    box.hidden = !rows.length && !state.annotationPrevious;
     box.replaceChildren();
     if (box.hidden) return;
-    box.append(el("h2", {}, `Annotated changes · ${fmtDate(state.ev)}`));
-    const link = (kind, n) => el("a", {href: `${REPO}/${kind}/${n}`}, `${kind === "pull" ? "PR" : "Issue"} #${n}`);
+    if (rows.length) box.append(el("h2", {}, `Annotated changes · ${dateText(state.ev)}`));
+    if (state.annotationPrevious) {
+      const restore = el("button", {type: "button"}, "Restore previous view");
+      restore.onclick = () => {
+        Object.assign(state, state.annotationPrevious, {annotationPrevious: null, focusNight: null});
+        state.hidden.clear();
+        render();
+        $("op").focus();
+      };
+      box.append(restore);
+    }
     for (const a of rows) {
-      const sources = el("p", {}, `${a.op} ${a.direction} · `);
-      sources.append(link("pull", a.pr));
-      for (const n of a.issues) sources.append(" · ", link("issues", n));
-      box.append(el("h3", {}, a.title), el("p", {}, a.detail), sources);
+      const header = el("div", {class: "annotation-row"});
+      header.append(el("span", {class: "annotation-badge"}, annotationSource(a)), el("span", {class: "annotation-meta"}, annotationScope(a)),
+        annotationLinks(a));
+      box.append(el("h3", {}, a.title), header);
+      if (a.baseline_break) box.append(el("p", {class: "annotation-boundary-note"}, boundaryWarning));
+      if (a.summary && (!a.baseline_break || a.summary !== boundaryWarning)) box.append(el("p", {}, a.summary));
+      box.append(annotationEvidence(a, state.platform, state.op));
+      if (rows.length > 1 && canOpenAnnotation(a, state.platform)) box.append(annotationJump(a, [state.platform]));
     }
   }
 
@@ -1973,7 +1671,7 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
       if (state.platform) {
         controls(); banner(); inputs(); tiles(); trend(); annotationDetails(); evCard(); dist(); cases(); table(); versions(); howto();
       } else $("banner").textContent = "No nightly results published yet.";
-    } else if (state.tab === "episodes") episodes();
+    } else if (state.tab === "events") eventsPage();
     saveHash();
   }
   for (const [i, name] of TABS.entries()) {
@@ -1989,14 +1687,14 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
       $(`tab-${state.tab}`).focus();
     };
   }
-  $("platform").onchange = (e) => { state.platform = e.target.value; state.case = null; state.trendScroll = null; state.hidden.clear(); render(); };
+  $("platform").onchange = (e) => { state.platform = e.target.value; state.caseKeys = []; state.trendScroll = null; state.hidden.clear(); render(); };
   $("range").onchange = (e) => { state.range = Number(e.target.value); state.trendScroll = null; render(); };
-  $("dir").onchange = (e) => { state.dir = e.target.value; state.case = null; state.rows = 50; render(); };
-  $("dtype").onchange = (e) => { state.dtype = e.target.value; state.case = null; state.rows = 50; render(); };
+  $("dir").onchange = (e) => { state.dir = e.target.value; state.caseKeys = []; state.rows = 50; render(); };
+  $("dtype").onchange = (e) => { state.dtype = e.target.value; state.caseKeys = []; state.rows = 50; render(); };
   $("group").onchange = (e) => { state.group = e.target.value; state.hidden.clear(); state.sortSum = {key: null, dir: 1}; render(); };
   $("op").onchange = (e) => {
     state.op = e.target.value;
-    state.case = null;
+    state.caseKeys = [];
     state.hidden.clear();
     state.rows = 50; state.sort = {key: null, dir: 1}; render(); };
   $("theme").onclick = () => {
@@ -2009,18 +1707,15 @@ python .github/scripts/tlx_ops_bench_dashboard.py render site --from rel   # pre
     if (state.tab === "trending" && state.platform) { trend(); dist(); cases(); }
   });
   $("cases-sort").onchange = (e) => { state.casesSort = e.target.value; cases(); };
-  // A changed window, direction or dtype rebuilds the groups, so paging and expansion reset.
-  const epReset = () => { state.ep.page = {reg: 1, lift: 1, rec: 1}; state.ep.open.clear(); state.ep.det = {}; state.ep.cards = {}; };
-  $("ep-gpu").onchange = (e) => { state.ep.gpu = e.target.value; epReset(); render(); };
-  $("ep-op").onchange = (e) => { state.ep.op = e.target.value; epReset(); render(); };
-  $("ep-range").onchange = (e) => { state.ep.range = Number(e.target.value); epReset(); render(); };
-  $("ep-dir").onchange = (e) => { state.ep.dir = e.target.value; epReset(); render(); };
-  $("ep-dtype").onchange = (e) => { state.ep.dtype = e.target.value; epReset(); render(); };
-  $("ep-sort").onchange = (e) => { state.ep.sort = e.target.value; state.ep.page = {reg: 1, lift: 1, rec: 1}; render(); };
-  $("ep-q").oninput = (e) => { state.ep.q = e.target.value; state.ep.page = {reg: 1, lift: 1, rec: 1}; render(); };
-  $("ep-clear").onclick = () => {
-    state.ep.range = 30; state.ep.gpu = "all"; state.ep.op = "all"; state.ep.dir = "all"; state.ep.dtype = "all"; state.ep.q = ""; state.ep.sort = "date";
-    state.ep.sec = null; epReset(); render();
+  for (const field of ["nights", "platform", "op", "kind"]) {
+    $(`events-${field}`).onchange = (e) => { state.eventFilter[field] = e.target.value; eventsPage(); };
+  }
+  $("events-search").oninput = eventsPage;
+  $("events-clear").onclick = () => {
+    $("events-nights").value = "";
+    $("events-search").value = "";
+    state.eventFilter = {nights: "", platform: "", op: "", kind: ""};
+    eventsPage();
   };
   for (const p of (RAW && RAW.overview) || []) {
     const item = el("li"), date = p.date;

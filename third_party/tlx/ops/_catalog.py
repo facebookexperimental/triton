@@ -240,6 +240,27 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset({"tma", "tmem"}),
     ),
     OpSpec(
+        op="mm_fp32",
+        arch="sm100",
+        variant="ws_bf16_planes",
+        impl="triton.tlx.ops.kernels.mm_fp32.sm100:mm_fp32",
+        dtypes=frozenset({"float32", "bfloat16"}),
+        # The kernel reads bf16 planes through TMA: each plane's inner extent and row stride must be 16-byte
+        # multiples and its base 16-byte aligned (FP32 operands are split into fresh, aligned planes).
+        accepts=lambda d: all(n % 8 == 0 and s % 8 == 0 and p % 16 == 0 for n, s, p in d["planes"]),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
+        op="addmm",
+        arch="sm80",
+        variant="persistent_cp_async",
+        impl="triton.tlx.ops.kernels.addmm.sm80:addmm",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+        # The (N,)-bias form on row-major operands; the implementation checks the tile limits on M, N and K.
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="addmm",
         arch="gfx942",
         variant="fused_gemm",

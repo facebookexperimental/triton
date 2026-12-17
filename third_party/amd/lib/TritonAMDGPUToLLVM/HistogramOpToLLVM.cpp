@@ -49,14 +49,14 @@ static SmallVector<Value> computeWarpLevelHistogram(
       mask = b.and_(
           mask, b.xor_(ballotBits[i + numBits - numBitsLaneId], updateMask));
     }
-    // save a ballot bit to capture the input mask
-    Value inputMaskBit = fullMask;
-    if (maskValues.size() > 0) {
-      inputMaskBit = targetInfo.ballot(rewriter, loc, int_ty(numThreadPerWarp),
-                                       maskValues[i]);
-    }
-    // mask out the values for which input mask is invalid
-    mask = b.and_(mask, inputMaskBit);
+    // Ballots above only see the low numBits bits, so a value outside
+    // [0, numBins) would alias an in-range bin; drop it (and negatives,
+    // since the compare is unsigned) and fold in any input mask.
+    Value valid = b.icmp_ult(value, b.i32_val(numBins));
+    if (maskValues.size() > 0)
+      valid = b.and_(valid, maskValues[i]);
+    mask = b.and_(mask, targetInfo.ballot(rewriter, loc,
+                                          int_ty(numThreadPerWarp), valid));
     // at this point, 'mask' tells you which elements are in a bin owned by this
     // thread.
     for (int k = 0; k < warpLevelHistogram.size(); k++) {

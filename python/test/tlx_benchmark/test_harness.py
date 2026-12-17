@@ -694,21 +694,118 @@ def test_required_benchmark_gpu_cannot_be_an_empty_success(monkeypatch):
 
 
 @pytest.mark.parametrize("mapped_index", [None, 6])
-def test_fallback_inventory_governs_only_its_pci_matched_gpu(monkeypatch, mapped_index):
+def test_fallback_inventory_governs_only_its_pci_matched_gpu(tmp_path, monkeypatch, mapped_index):
     from _harness import denoise
 
     calls = []
     bus = None if mapped_index is None else f"device,PCI Bus\ncard{mapped_index},0000:88:00.0"
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(tmp_path))
     monkeypatch.setattr(denoise, "_rocm", lambda args: bus)
     monkeypatch.setattr(denoise.Governor, "_sudo", lambda self, args: calls.append(args) or True)
     device = denoise.Device(denoise.AMD, 1, "MI350X", uuid="GPU-46c1d72dcdc11989", pci_bus="0000:88:00.0")
     with denoise.Governor(device) as governor:
         if mapped_index is None:
-            assert "management GPU mapping unavailable" in " ".join(governor.skipped)
+            assert "PCI sysfs path unavailable" in " ".join(governor.skipped)
     if mapped_index is None:
         assert calls == []
     else:
         assert [args[2] for args in calls] == [str(mapped_index)] * 4
+
+
+def _make_amd_sysfs_device(root, pci_bus, *, power_cap_uw=750_000_000, power_cap_max_uw=1_000_000_000):
+    pci = root / pci_bus
+    hwmon = pci / "hwmon" / "hwmon14"
+    hwmon.mkdir(parents=True)
+    (pci / "power_dpm_force_performance_level").write_text("auto\n")
+    (pci / "pp_od_clk_voltage").write_text("OD_SCLK:\n0: 500Mhz\n1: 2200Mhz\n")
+    (hwmon / "power1_cap").write_text(f"{power_cap_uw}\n")
+    (hwmon / "power1_cap_max").write_text(f"{power_cap_max_uw}\n")
+    (hwmon / "power1_cap_min").write_text("0\n")
+    (hwmon / "power1_cap_default").write_text(f"{power_cap_max_uw}\n")
+    return pci
+
+
+def test_amd_sysfs_governing_targets_only_pci_matched_device_and_restores(tmp_path, monkeypatch):
+    import subprocess
+
+    from _harness import denoise
+
+    _make_amd_sysfs_device(tmp_path, "0000:08:00.0")
+    selected_pci = _make_amd_sysfs_device(tmp_path, "0000:88:00.0", power_cap_uw=800_000_000,
+                                          power_cap_max_uw=1_000_000_000)
+    writes = []
+
+    def fake_run(cmd, *, input=None, **kwargs):
+        assert cmd[:3] == ["sudo", "-n", "tee"]
+        writes.append((cmd[3], input))
+        return subprocess.CompletedProcess(cmd, 0, stdout=input or "", stderr="")
+
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(tmp_path))
+    monkeypatch.setattr(denoise, "_rocm", lambda args: None)
+    monkeypatch.setattr(denoise.subprocess, "run", fake_run)
+
+    # MI355X requests 1400 W, which must clamp to this board's 1000 W power1_cap_max.
+    device = denoise.Device(denoise.AMD, 1, "MI355X", uuid="GPU-46c1d72dcdc11989", pci_bus="0000:88:00.0")
+    with denoise.Governor(device) as governor:
+        assert "perf determinism 2100 MHz" in governor.applied
+        assert "power cap 1000 W" in governor.applied
+        assert not any("perf determinism" in s or "power cap" in s for s in governor.skipped)
+
+    level = str(selected_pci / "power_dpm_force_performance_level")
+    od = str(selected_pci / "pp_od_clk_voltage")
+    cap = str(selected_pci / "hwmon" / "hwmon14" / "power1_cap")
+    assert all("0000:08:00.0" not in path for path, _ in writes)
+    assert writes == [
+        (level, "perf_determinism\n"),
+        (od, "s 1 2100\n"),
+        (od, "c\n"),
+        (cap, "1000000000\n"),
+        (cap, "800000000\n"),
+        (level, "auto\n"),
+    ]
+
+
+def test_amd_sysfs_governing_reports_truthful_skips_when_unwritable(tmp_path, monkeypatch):
+    import subprocess
+
+    from _harness import denoise
+
+    selected_pci = _make_amd_sysfs_device(tmp_path, "0000:88:00.0")
+    device = denoise.Device(denoise.AMD, 1, "MI350X", uuid="GPU-46c1d72dcdc11989", pci_bus="0000:88:00.0")
+    monkeypatch.setattr(denoise, "_PCI_DEVICES", str(tmp_path))
+    monkeypatch.setattr(denoise, "_rocm", lambda args: None)
+
+    ro_writes = []
+
+    def fail_readonly(cmd, *, input=None, **kwargs):
+        ro_writes.append((cmd[3], input))
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"tee: {cmd[3]}: Read-only file system\n")
+
+    monkeypatch.setattr(denoise.subprocess, "run", fail_readonly)
+    with denoise.Governor(device) as governor:
+        assert governor.applied == []
+        assert "perf determinism (sysfs is read-only)" in governor.skipped
+        assert "power cap (sysfs is read-only)" in governor.skipped
+    # Exit must not issue restore writes for settings that were never applied.
+    assert len(ro_writes) == 2
+
+    partial_writes = []
+
+    def fail_od_commit(cmd, *, input=None, **kwargs):
+        partial_writes.append((cmd[3], input))
+        if cmd[3].endswith("pp_od_clk_voltage"):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"tee: {cmd[3]}: Invalid argument\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout=input or "", stderr="")
+
+    monkeypatch.setattr(denoise.subprocess, "run", fail_od_commit)
+    with denoise.Governor(device) as governor:
+        assert "perf determinism 2100 MHz" not in governor.applied
+        assert any("perf determinism (sysfs write failed:" in s for s in governor.skipped)
+        assert "power cap 1000 W" in governor.applied
+    level = str(selected_pci / "power_dpm_force_performance_level")
+    # Failed clock programming must immediately roll back perf_determinism to auto.
+    assert (level, "perf_determinism\n") in partial_writes
+    assert (level, "auto\n") in partial_writes
 
 
 def test_sampler_join_does_not_shadow_thread_internals():

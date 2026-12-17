@@ -21,7 +21,17 @@
       for a local preview), for pages.yml to mount at /bench/. The page is
       tlx_ops_bench_dashboard.html with summaries and annotations.json from
       the 'tlx-ops-bench' release inlined. Local previews read annotations.json
-      from DIR when present.
+      from DIR when present. The page adds LLVM pin and upstream bundle events
+      from measured wheel commits. It does not write the curated catalog.
+
+      Curated rows require date (YYYYMMDD) and title. An omitted platform
+      or op means all platforms or all ops. Optional direction and nonempty
+      case_keys narrow an op. date_by_platform overrides the default date.
+      kind labels the event; regression_id and role (onset or fix) pair rows.
+      pr, issues, and label are optional. Use baseline_break for a known
+      measurement boundary. op_notes retain narrowly scoped evidence when
+      the parent event applies more widely.
+
       Date annotations by the first benchmark night that includes the
       change, not by the PR or issue date.
 """
@@ -511,6 +521,40 @@ def read_annotations(directory):
         raise SystemExit(f"Cannot read benchmark annotations from {path}: {exc}") from None
     if not isinstance(annotations, list):
         raise SystemExit(f"Invalid benchmark annotations in {path}: expected a JSON array")
+    valid_issue = lambda number: type(number) is int and 0 < number < 2**53
+    valid_date = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value)
+    for i, annotation in enumerate(annotations, 1):
+        error = f"Invalid benchmark annotation {i} in {path}"
+        if not isinstance(annotation, dict) or not valid_date(annotation.get("date")):
+            raise SystemExit(f"{error}: expected a benchmark date (YYYYMMDD)")
+        if not isinstance(annotation.get("title"), str) or not annotation["title"].strip():
+            raise SystemExit(f"{error}: expected a title")
+        if annotation.get("source") == "ci":
+            raise SystemExit(f"{error}: CI annotations are generated, not curated")
+        for field in ("platform", "op", "direction", "label"):
+            if field in annotation and (not isinstance(annotation[field], str) or not annotation[field].strip()):
+                raise SystemExit(f"{error}: {field} must be a nonempty string when specified")
+        dates = annotation.get("date_by_platform", {})
+        if not isinstance(dates, dict) or not all(valid_date(date) for date in dates.values()):
+            raise SystemExit(f"{error}: expected platform dates in YYYYMMDD format")
+        if "case_keys" in annotation:
+            keys = annotation["case_keys"]
+            if not annotation.get("op") or not isinstance(keys, list) or not keys or not all(
+                    isinstance(key, str) and key for key in keys):
+                raise SystemExit(f"{error}: case_keys requires an op and nonempty keys")
+        notes = annotation.get("op_notes", [])
+        if not isinstance(notes, list) or not all(
+                isinstance(note, dict) and all(
+                    isinstance(note.get(key), str) and note[key].strip()
+                    for key in ("platform", "op", "detail"))
+                for note in notes):
+            raise SystemExit(f"{error}: op_notes require platform, op, and detail")
+        for source in (annotation, *notes):
+            issues = source.get("issues", [])
+            if not isinstance(issues, list) or not all(valid_issue(n) for n in issues):
+                raise SystemExit(f"{error}: expected a list of positive issue numbers")
+            if source.get("pr") is not None and not valid_issue(source["pr"]):
+                raise SystemExit(f"{error}: expected a positive PR number")
     return annotations
 
 
@@ -619,20 +663,119 @@ def env_changes(a, b):
     return changes
 
 
-def llvm_pin(sha, name):
+def llvm_pin(sha, name, *, full=False):
     try:
         out = subprocess.run(["git", "show", f"{sha}:cmake/{name}-info.json"], capture_output=True, text=True,
                              check=True, cwd=REPO_ROOT).stdout
         info = json.loads(out)
-    except (subprocess.CalledProcessError, OSError, json.JSONDecodeError):
+        pin = info["llvm_hash"]
+        return f"{pin if full else pin[:8]}-{info['build_number']}"
+    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError):
         return None
-    return f"{info['llvm_hash'][:8]}-{info['build_number']}"
 
 
 def llvm_changes(a, b):
     """LLVM pins (cmake/*llvm-info.json) that differ between two nights' commits, as {field, from, to}."""
     pins = ((name, llvm_pin(a["sha"], name), llvm_pin(b["sha"], name)) for name in LLVM_PINS)
     return [{"field": f"{name} pin", "from": x or "none", "to": y or "none"} for name, x, y in pins if x != y]
+
+
+def wheel_commits(before, after):
+    if not all(re.fullmatch(r"[a-f0-9]{7,40}", sha) for sha in (before, after)):
+        return []
+    try:
+        subprocess.run(["git", "merge-base", "--is-ancestor", before, after], check=True, capture_output=True,
+                       cwd=REPO_ROOT)
+        out = subprocess.run(
+            ["git", "log", "--first-parent", "--format=%x00%H%x09%s%x1e%b%x1f", "--name-only", f"{before}..{after}"],
+            check=True, capture_output=True, text=True, cwd=REPO_ROOT).stdout
+    except (subprocess.CalledProcessError, OSError):
+        return []
+    rows = []
+    for chunk in out.split("\x00")[1:]:
+        header, files = chunk.split("\x1f", 1)
+        revision, body = header.split("\x1e", 1)
+        sha, subject = revision.split("\t", 1)
+        rows.append((sha, subject, body, set(files.split())))
+    return rows
+
+
+def ci_annotations(runs):
+    """Record toolchain changes between measured wheel revisions, without inferring a performance effect."""
+    result = {}
+    pin_cache = {}
+    tree_cache = {}
+    commit_cache = {}
+    manifests = {name: f"cmake/{name}-info.json" for name in LLVM_PINS}
+
+    def pin(sha, manifest):
+        k = sha, manifest
+        if k not in pin_cache:
+            pin_cache[k] = llvm_pin(sha, manifest, full=True)
+        return pin_cache[k]
+
+    def present(sha):
+        if sha not in tree_cache:
+            try:
+                out = subprocess.run(["git", "ls-tree", "--name-only", sha, "--", *manifests.values()], check=True,
+                                     capture_output=True, text=True, cwd=REPO_ROOT).stdout
+            except (subprocess.CalledProcessError, OSError):
+                out = ""
+            tree_cache[sha] = {name for name, path in manifests.items() if path in out.splitlines()}
+        return tree_cache[sha]
+
+    def pins(sha, platform):
+        names = present(sha)
+        core = "meta-llvm" if "meta-llvm" in names else "llvm"
+        out = [("Core LLVM", core, pin(sha, core))]
+        if platform == "mi350":
+            amd = "meta-amd-llvm" if core == "meta-llvm" else "amd-llvm"
+            out.append(("AMD codegen LLVM", amd, pin(sha, amd) if amd in names else None))
+        return out
+
+    def record(key, platform, date, **fields):
+        row = result.setdefault(key, {"source": "ci", "date": date, "date_by_platform": {}, **fields})
+        row["date"] = min(row["date"], date)
+        row["date_by_platform"].setdefault(platform, date)
+
+    for platform, nights in sorted(runs.items()):
+        measured = [
+            night for night in sorted(nights, key=lambda n: n["date"])
+            if any(c["status"] in MEASURED and c.get("tlx_tflops") for op in night["ops"].values() for c in op["cases"])
+        ]
+        for before, after in zip(measured, measured[1:]):
+            a, b = before.get("sha", ""), after.get("sha", "")
+            if a == b:
+                continue
+            if (a, b) not in commit_cache:
+                commit_cache[a, b] = wheel_commits(a, b)
+            changes = commit_cache[a, b]
+            if not changes:
+                continue
+            date = after["date"]
+            for sha, subject, body, _ in changes:
+                picked = re.search(r"^Picked \((\d+)\):$", body, re.MULTILINE)
+                if "[Cherry-pick][BUNDLE]" in subject and picked:
+                    pr = re.search(r"\(#(\d+)\)\s*$", subject)
+                    record(("upstream", sha), platform, date, kind="upstream", title="Upstream Triton bundle",
+                           label="BUNDLE", commit=sha, pr=int(pr.group(1)) if pr else None,
+                           detail=f"The measured wheel includes a bundle of {picked.group(1)} upstream changes.")
+            previous_pins, current_pins = pins(a, platform), pins(b, platform)
+            for (component, old_file, old_pin), (_, new_file, new_pin) in zip(previous_pins, current_pins):
+                if not old_pin or not new_pin or (old_file, old_pin) == (new_file, new_pin):
+                    continue
+                source = next(((sha, subject) for sha, subject, _, files in changes if manifests[new_file] in files
+                               and pin(sha, new_file) == new_pin and pin(f"{sha}^1", new_file) != new_pin), None)
+                if not source:
+                    continue
+                sha, subject = source
+                pr = re.search(r"\(#(\d+)\)\s*$", subject)
+                record(
+                    ("llvm", component, sha, old_pin, new_pin), platform, date, kind="llvm", label="LLVM",
+                    title=f"{component} pin changed", commit=sha, pr=int(pr.group(1)) if pr else None, detail=
+                    f"The repository pin at the measured wheel commits changed from {old_pin} ({old_file}) to {new_pin} ({new_file})."
+                )
+    return list(result.values())
 
 
 def latency_us(case):
@@ -1002,7 +1145,10 @@ def page_data(runs):
         meta = {k: latest.get(k) for k in PLATFORM_FIELDS}
         latest_ops = {name: ops[name] for name in latest["ops"]}
         platforms[platform] = {
-            **meta, "ops": latest_ops, "nights": encoded, "events": events(nights), "episode_cases": episode_cases,
+            **meta, "ops": latest_ops, "historical_ops":
+            {name: op
+             for name, op in ops.items()
+             if name not in latest_ops}, "nights": encoded, "events": events(nights), "episode_cases": episode_cases,
             "episodes": episodes(nights, catalog)
         }
     return {
@@ -1087,7 +1233,7 @@ def render(args):
     else:
         runs, annotations = load_summaries(with_annotations=True)
     payload = page_data(runs)
-    payload["annotations"] = annotations
+    payload["annotations"] = [*annotations, *ci_annotations(runs)]
     data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
     with open(TEMPLATE) as fh:
         page = fh.read()

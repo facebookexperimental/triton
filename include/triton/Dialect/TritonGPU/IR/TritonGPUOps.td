@@ -650,7 +650,7 @@ def TTG_AsyncRemoteShmemCopyOp : TTG_Op<"async_remote_shmem_copy"> {
   let arguments = (ins Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
       Arg<TTG_MemDescType, "", AsyncSharedWrite>:$dst, I32:$ctaRank,
       Arg<TTG_MemDescType, "", BarrierSharedWrite>:$barrier);
-  let hasVerifier = 0;
+  let hasVerifier = 1;
   let assemblyFormat = [{
     $src `,` `rank` $ctaRank `,` $dst `barrier` $barrier attr-dict `:` qualified(type($src)) `->` qualified(type($dst)) `barrier_ty` qualified(type($barrier))
   }];

@@ -6,6 +6,7 @@ add_triton_library(ProtonToProtonGPU
   LINK_LIBS PUBLIC
   TritonIR
   TritonGPUIR
+  TritonNvidiaGPUIR
   ProtonIR
   ProtonGPUIR
 )

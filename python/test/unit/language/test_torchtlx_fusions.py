@@ -7,6 +7,7 @@ Usage:
 """
 
 import os
+import re
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -1469,6 +1470,18 @@ class TestSm90WsGemmMultiOutputEpilogue(TestCase):
         super().setUp()
         torch._dynamo.reset()
 
+    def assert_ws_epilogue(self, code: str, ws: bool, fused: bool) -> None:
+        """On a WS shape, one WS GEMM kernel must TMA-store, and the epilogue must be fused into it or not."""
+        self.assertIn("tlx", code)
+        if not ws:
+            return
+        ws_kernels = re.findall(r"'kernel_name': '(\w+)'[^\n]*'TMA_EPILOGUE_STORE': 1", code)
+        self.assertEqual(len(ws_kernels), 1, code)
+        if fused:
+            self.assertNotIn("triton_poi_", code)
+        else:
+            self.assertIn("triton_poi_", code)
+
     @parametrize("m,k,n", [(16384, 128, 256), (4096, 4096, 1024)])
     def test_both_outputs_written(self, m, k, n):
         torch.manual_seed(0)
@@ -1479,6 +1492,56 @@ class TestSm90WsGemmMultiOutputEpilogue(TestCase):
             actual, (code, ) = run_and_get_code(torch.compile(_mm_gelu_bwd_two_outputs, fullgraph=True), *args)
         self.assertIn("tlx", code)
         for a, e in zip(actual, expected, strict=True):
+            torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
+
+    @parametrize("m,k,n,ws", [(1536, 1024, 7168, True), (1024, 512, 1024, False)])
+    def test_fused_bias_producer(self, m, k, n, ws):
+        """A row-gathered addmm bias fused into the TMA-store epilogue must be computed, not loaded."""
+
+        def fn(c, idx, a, b, d):
+            return torch.addmm(c[:, 64:][idx], a, b) + d
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        idx = torch.randperm(m, device=GPU_TYPE)
+        args = (torch.randn((m, n + 64), **bf16), idx, torch.randn((m, k), **bf16), torch.randn(
+            (k, n), **bf16) / k**0.5, torch.randn((m, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=True)
+        torch.testing.assert_close(actual, fn(*args), atol=2e-2, rtol=2e-2)
+
+    @parametrize("b,l,k,n,ws", [(1536, 112, 312, 64, True), (64, 128, 256, 128, False)])
+    def test_permuted_epilogue_layout(self, b, l, k, n, ws):
+        """An epilogue that stores the GEMM result transposed ([B*L, N] -> [B, N, L]) keeps its layout."""
+
+        def fn(a, w, d):
+            return (a @ w.t()).view(b, l, n).permute(0, 2, 1).contiguous() + d.view(b, l, n).permute(0, 2, 1)
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        args = (torch.randn((b * l, k), **bf16), torch.randn((n, k), **bf16) / k**0.5, torch.randn((b * l, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=False)
+        torch.testing.assert_close(actual, fn(*args), atol=2e-2, rtol=2e-2)
+
+    @parametrize("m,k,n,ws", [(1536, 512, 5376, True), (1024, 512, 1024, False)])
+    def test_independent_epilogue_keeps_gemm_output(self, m, k, n, ws):
+        """A node that shares the bias input but not the GEMM output must not drop the GEMM output."""
+
+        def fn(c, idx, a, b, d):
+            return torch.addmm(c[:, n:][idx], a, b), d + c[:, :n]
+
+        torch.manual_seed(0)
+        bf16 = {"device": GPU_TYPE, "dtype": torch.bfloat16}
+        idx = torch.randperm(m, device=GPU_TYPE)
+        args = (torch.randn((m, 2 * n), **bf16), idx, torch.randn((m, k), **bf16), torch.randn(
+            (k, n), **bf16) / k**0.5, torch.randn((m, n), **bf16))
+        with config.patch({"triton.tlx_mode": "force", "force_disable_caches": True}):
+            actual, (code, ) = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        self.assert_ws_epilogue(code, ws, fused=False)
+        for a, e in zip(actual, fn(*args), strict=True):
             torch.testing.assert_close(a, e, atol=2e-2, rtol=2e-2)
 
 
@@ -2188,6 +2251,114 @@ class TestStackedGelu(TestCase):
         self.assertEqual("\n".join(codes).count("libdevice.erf("), 1)
         self.assertEqual(len(seen), 1)
         self.assertEqual(missing, [])
+
+
+def _rel_l2(out: torch.Tensor, ref: torch.Tensor) -> float:
+    return ((out.double() - ref).norm() / ref.norm().clamp_min(1e-30)).item()
+
+
+@unittest.skipUnless(torch.cuda.is_available() and has_tlx(), "needs CUDA and TLX")
+@instantiate_parametrized_tests
+class TestBaddbmmToAddmm(TestCase):
+    """Batch-1 baddbmm (batched-linear modules) lowers to addmm under tlx_mode."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        import triton.language.extra.tlx.inductor.registry  # noqa: F401
+        torch._dynamo.reset()
+        from torch._dynamo.utils import counters
+        counters.clear()
+
+    @staticmethod
+    def _model(bias, x, w):
+        return torch.nn.functional.gelu(torch.baddbmm(bias.unsqueeze(1), x, w).float())
+
+    @parametrize("shape", ((1536, 1024, 896), (1536, 256, 2048), (1000, 512, 384)))
+    @parametrize("bias_kind", ("row", "full"))
+    def test_matches_fp64(self, shape, bias_kind):
+        from torch._dynamo.utils import counters
+        m, k, n = shape
+        torch.manual_seed(0)
+        x = torch.randn(1, m, k, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        w = (torch.randn(1, k, n, device=GPU_TYPE, dtype=torch.bfloat16) * k**-0.5).requires_grad_()
+        bias = torch.randn(1, n, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+        model = self._model
+        if bias_kind == "full":
+            bias = torch.randn(1, m, n, device=GPU_TYPE, dtype=torch.bfloat16, requires_grad=True)
+
+            def model(bias, x, w):
+                return torch.nn.functional.gelu(torch.baddbmm(bias, x, w).float())
+
+        go = torch.randn(1, m, n, device=GPU_TYPE)
+        with config.patch({"triton.tlx_mode": "allow"}):
+            out = torch.compile(model)(bias, x, w)
+        out.backward(go)
+        grads = [t.grad for t in (bias, x, w)]
+        ref_args = [t.detach().double().requires_grad_() for t in (bias, x, w)]
+        ref = model(*ref_args)
+        ref.backward(go.double())
+        self.assertLess(_rel_l2(out, ref), 1e-2)
+        for g, r in zip(grads, ref_args):
+            self.assertLess(_rel_l2(g, r.grad), 1e-2)
+        self.assertEqual(counters["inductor"]["tlx_baddbmm_to_addmm"], 1)
+
+    @parametrize("bias_kind", ("row", "full"))
+    def test_dynamic_m_rewrites_without_guards(self, bias_kind):
+        """A backed symbolic M rewrites without a guard: one compile serves two M values."""
+        from torch._dynamo.utils import counters
+        k, n = 256, 384
+
+        def model(bias, x, w):
+            return torch.baddbmm(bias, x, w)
+
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(model, backend=cnt, dynamic=True)
+        with config.patch({"triton.tlx_mode": "allow"}):
+            for m in (1536, 1000):
+                x = torch.randn(1, m, k, device=GPU_TYPE, dtype=torch.bfloat16)
+                w = torch.randn(1, k, n, device=GPU_TYPE, dtype=torch.bfloat16) * k**-0.5
+                bias = torch.randn(1, 1 if bias_kind == "row" else m, n, device=GPU_TYPE, dtype=torch.bfloat16)
+                torch.testing.assert_close(compiled(bias, x, w), model(bias, x, w), atol=5e-2, rtol=2e-2)
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["tlx_baddbmm_to_addmm"], 1)
+
+    def test_unbacked_m_full_bias(self):
+        """An unbacked M (u0 == 1 is undecidable) must not raise a data-dependent guard error."""
+        from torch._dynamo.utils import counters
+        m, k, n = 1536, 256, 384
+
+        def model(bias, x, w, rows):
+            r = rows.item()
+            torch._check(r >= 0)
+            torch._check(r <= x.shape[1])
+            return torch.baddbmm(bias[:, :r], x[:, :r], w)
+
+        x = torch.randn(1, m, k, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(1, k, n, device=GPU_TYPE, dtype=torch.bfloat16) * k**-0.5
+        bias = torch.randn(1, m, n, device=GPU_TYPE, dtype=torch.bfloat16)
+        rows = torch.tensor(m - 7)
+        with config.patch({"triton.tlx_mode": "allow"}), torch._dynamo.config.patch(capture_scalar_outputs=True):
+            out = torch.compile(model, fullgraph=True)(bias, x, w, rows)
+        torch.testing.assert_close(out, model(bias, x, w, rows), atol=5e-2, rtol=2e-2)
+        self.assertEqual(counters["inductor"]["tlx_baddbmm_to_addmm"], 1)
+
+    @parametrize("case", ("tlx_off", "batch3", "beta"))
+    def test_stays_stock(self, case):
+        from torch._dynamo.utils import counters
+        batch = 3 if case == "batch3" else 1
+        x = torch.randn(batch, 256, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(batch, 128, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        bias = torch.randn(batch, 1, 64, device=GPU_TYPE, dtype=torch.bfloat16)
+        beta = 0.5 if case == "beta" else 1
+
+        def model(bias, x, w):
+            return torch.baddbmm(bias, x, w, beta=beta)
+
+        mode = None if case == "tlx_off" else "allow"
+        with config.patch({"triton.tlx_mode": mode}):
+            out = torch.compile(model)(bias, x, w)
+        torch.testing.assert_close(out, model(bias, x, w), atol=5e-2, rtol=2e-2)
+        self.assertEqual(counters["inductor"]["tlx_baddbmm_to_addmm"], 0)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ from torch._inductor.kernel_inputs import KernelInputs, MMKernelInputs
 from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.scheduler import Scheduler
 from torch._inductor.select_algorithm import (
+    _StoreOutputCapture,
     AlgorithmSelectorCache,
     ExternKernelCaller,
     TritonTemplate,
@@ -67,6 +68,7 @@ from ..hw import resources
 from ..hw.resources import BLACKWELL_LIMITS, BlackwellWSGemmConfig, validate_config
 from ..hw.target import current_target, is_rocm
 from . import tlx_config
+from .baddbmm_to_addmm import register_baddbmm_to_addmm
 from .codegen import codegen_async_tma_store
 from .fusion import _is_tlx_choice
 from .passes.layernorm_bwd import register_layernorm_bwd
@@ -155,18 +157,19 @@ def _storage_span_elems(shape, stride):
     return 1 + sum((dim - 1) * step for dim, step in zip(shape, stride))
 
 
-def _guard_int32_spans(sizevars, spans, strides) -> bool:
-    """Admit only when every element span fits int32: static proof or recompile guard.
+def _guard_int32_spans(sizevars, spans, strides, *, elem_bytes: int = 1) -> bool:
+    """Admit only when every span fits int32: static proof or recompile guard.
 
-    The backend performs no verification of the explicit ``.to(tl.int32)``
-    truncations in the templates, so an unguarded hint-sized check admits
-    shapes whose true span wraps at runtime (P2561566366). This helper never
-    consults optimization hints.
+    Spans count elements. The backend performs no verification of the explicit
+    ``.to(tl.int32)`` truncations in the templates, so an unguarded hint-sized
+    check admits shapes whose true span wraps at runtime (P2561566366). AMD
+    buffer ops take a 32-bit *byte* offset, so templates that load through them
+    pass ``elem_bytes``. This helper never consults optimization hints.
     """
     int32_max = torch.iinfo(torch.int32).max
     if not sizevars.statically_known_true(sympy.And(*(sympy.Ge(step, 0) for step in strides))):
         return False
-    bound = sympy.And(*(sympy.Le(span, int32_max) for span in spans))
+    bound = sympy.And(*(sympy.Le(span * elem_bytes, int32_max) for span in spans))
     if sizevars.statically_known_true(bound):
         return True
     return bool(sizevars.guard_or_false(bound))
@@ -416,9 +419,11 @@ def _warppipe_tile_fits(
         use_async=use_async,
         elem_bytes=elem_bytes,
     )
-    margin = _AMD_LDS_SAFETY_MARGIN_BY_ARCH.get(current_target().key, 0)
-    if persistent and use_async:
-        margin += _AMD_LDS_PERSISTENT_OVERHEAD
+    margin = 0
+    if use_async:
+        margin = _AMD_LDS_SAFETY_MARGIN_BY_ARCH.get(current_target().key, 0)
+        if persistent:
+            margin += _AMD_LDS_PERSISTENT_OVERHEAD
     return resources.AMD_WARP_PIPE.validate(cfg, smem_margin=margin)
 
 
@@ -2018,12 +2023,14 @@ class _Gfx950InterWaveTemplateConfigHeuristic(_Gfx950TLXModeMixin, ROCmMMTemplat
             return
 
         # B's span is static, so only A's dynamic-M span can install a guard.
+        # A and B load through buffer_load_to_local: gate on bytes.
         a_span = _storage_span_elems((m, k_int), (stride_am, stride_ak))
         b_span = _storage_span_elems((k_int, n_int), (stride_bk, stride_bn))
         if a_span is None or b_span is None or not _guard_int32_spans(
                 sizevars,
             (a_span, b_span),
             (stride_am, stride_ak, stride_bk, stride_bn),
+                elem_bytes=itemsize,
         ):
             return
 
@@ -3079,7 +3086,7 @@ class Gfx950BMMWarpPipeConfigHeuristic(_Gfx950TLXModeMixin, ROCmMMTemplateConfig
         # path better. (NUM_BUFFERS is moot on the register path -- it allocates no LDS
         # multi-buffer; matters only if the async branch selects these on an aligned-K
         # shape, where LDS still fits gfx950's 160KB. resources.AMD_WARP_PIPE models
-        # both branches: AmdWarpPipeConfig(use_async=False) estimates 0 bytes.)
+        # both branches; the register path holds num_stages A/B tiles in LDS.)
         (256, 256, 32, 8, 8, 2),
         (128, 256, 32, 8, 8, 2),
         (256, 128, 32, 8, 8, 2),
@@ -3649,6 +3656,9 @@ def _tlx_ttk_init(self, *args, **kwargs):  # type: ignore[no-untyped-def]
     _orig_ttk_init(self, *args, **kwargs)
     self.async_tma_store = async_tma_store
     self._tlx_split_k = split_k
+    if split_k > 1 or meta.get("MANUAL_OUTPUT", False):
+        # These paths load the addmm bias from its buffer, so its producer must not fuse.
+        self.prefix_inputs_fusion_indices = ()
     self._tlx_predrain_prefetches = {}
     self._tlx_current_subgraph_name = None
 
@@ -4218,15 +4228,33 @@ def _tlx_compute_epilogue(  # type: ignore[no-untyped-def]
 
         self.template_out_shape = val_shape
         acc_dtype = (triton_type_to_torch(self.meta["ACC_TYPE"]) if "ACC_TYPE" in self.meta else torch.float32)
+        # Prefix-input producers fused into the epilogue (e.g. a gathered addmm bias)
+        # are generated here, as in store_output; their buffers are never written.
+        producer_groups = self.store_output_input_producer_groups
+        capture = _StoreOutputCapture(V.get_ops_handler(), OrderedSet(producer_groups))
+        for input_index in self.prefix_inputs_fusion_indices:
+            input_name = self.input_nodes[input_index].get_name()
+            group = producer_groups.get(input_name)
+            if not group:
+                continue
+            upcast = not all(node.can_codegen_without_upcasts() for node in group)
+            with config.patch("triton.codegen_upcast_to_fp32", upcast), V.set_ops_handler(capture):
+                for node in group:
+                    node.codegen(self.split_and_set_ranges(node.get_ranges()))
+            if input_name not in capture.captured_values:
+                raise AssertionError(f"failed to capture store-output input producer for {input_name}")
         epilogue_args = [V.kernel.cse.namedvar(val, dtype=acc_dtype, shape=val_shape)]
         for input_node in itertools.chain(
                 self.input_nodes[:self.prefix_args],
                 self.input_nodes[len(self.input_nodes) - self.suffix_args:],
         ):
             input_node.freeze_layout()
+            name = input_node.get_name()
+            value = (capture.captured_values[name]
+                     if name in producer_groups else input_node.make_loader()(index_symbols))
             epilogue_arg = V.kernel.cse.generate(
                 self.compute,
-                input_node.make_loader()(index_symbols),
+                value,
                 dtype=acc_dtype,
                 shape=input_node.get_size(),
             )
@@ -4927,3 +4955,5 @@ register_layernorm_bwd()
 
 # Stack GELU inputs, not outputs, in front of batch-linear bmms (post-grad pattern).
 register_stacked_gelu()
+
+register_baddbmm_to_addmm()

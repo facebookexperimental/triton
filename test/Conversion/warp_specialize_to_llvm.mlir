@@ -1625,3 +1625,83 @@ llvm.func @single_ws_no_end_realloc() attributes {allocation.offset = 0 : i32} {
 }
 
 }
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 12 : i32} {
+
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// The opaque zero TMEM base is rematerialized only into a partition that issues
+// tcgen05 MMAs; other partitions get a literal zero.
+// COMMON-LABEL: @remat_tmem_opaque_zero
+llvm.func @remat_tmem_opaque_zero() attributes {allocation.offset = 0 : i32} {
+  %z = llvm.inline_asm has_side_effects asm_dialect = att "{ .reg .b32 tz; mov.u32 tz, %nctaid.x; shr.u32 $0, tz, 31; }", "=r" : () -> i32
+  %c = llvm.mlir.constant(128 : i32) : i32
+  %a = llvm.add %z, %c : i32
+  %p = llvm.inttoptr %a : i32 to !llvm.ptr<6>
+  %c2 = llvm.mlir.constant(256 : i32) : i32
+  %a2 = llvm.add %z, %c2 : i32
+  %p2 = llvm.inttoptr %a2 : i32 to !llvm.ptr<6>
+  ttg.warp_specialize(%p, %p2) attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4, 8>}
+  default {
+    ttg.warp_yield
+  }
+  partition0(%arg0: !llvm.ptr<6>, %arg1: !llvm.ptr<6>) num_warps(4) {
+    // Both captures share one opaque zero, and their clones come after it.
+    // COMMON: [[Z:%.*]] = llvm.inline_asm has_side_effects {{.*}}%nctaid.x
+    // COMMON-NEXT: [[A2:%.*]] = llvm.add [[Z]],
+    // COMMON-NEXT: [[P2:%.*]] = llvm.inttoptr [[A2]]
+    // COMMON-NEXT: [[A:%.*]] = llvm.add [[Z]],
+    // COMMON-NEXT: [[P:%.*]] = llvm.inttoptr [[A]]
+    // COMMON-NEXT: llvm.inline_asm has_side_effects {{.*}}tcgen05.mma{{.*}} [[P]], [[P2]]
+    llvm.inline_asm has_side_effects asm_dialect = att "tcgen05.mma.cta_group::1.kind::f16 [$0], [$1], 0, 0, 0;", "r,r" %arg0, %arg1 : (!llvm.ptr<6>, !llvm.ptr<6>) -> ()
+    ttg.warp_return
+  }
+  partition1(%arg0: !llvm.ptr<6>, %arg1: !llvm.ptr<6>) num_warps(4) {
+    // COMMON-NOT: nctaid.x
+    // COMMON: [[Q2:%.*]] = llvm.inttoptr
+    // COMMON: [[Q:%.*]] = llvm.inttoptr
+    // COMMON-NEXT: "use"([[Q]], [[Q2]])
+    "use"(%arg0, %arg1) : (!llvm.ptr<6>, !llvm.ptr<6>) -> ()
+    ttg.warp_return
+  } : (!llvm.ptr<6>, !llvm.ptr<6>) -> ()
+  llvm.return
+}
+
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32, "ttg.tensor_memory_size" = 128 : i32} {
+
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// With tensor memory, direct-dispatch workers wait at their return until the
+// default warp group reaches its return, after the tensor memory teardown.
+// COMMON-LABEL: @direct_dispatch_tmem_teardown
+llvm.func @direct_dispatch_tmem_teardown() attributes {allocation.offset = 32 : i32} {
+  // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
+  // CHECK-NOT: llvm.switch
+  // CHECK: "partition0"
+  // CHECK-NEXT: llvm.br
+  // CHECK-NEXT: ^bb{{[0-9]+}}:
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: llvm.return
+  // CHECK: "teardown"
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: llvm.return
+  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "partition0"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  "teardown"() : () -> ()
+  llvm.return
+}
+
+}

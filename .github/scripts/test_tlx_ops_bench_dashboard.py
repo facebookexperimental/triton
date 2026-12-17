@@ -416,20 +416,155 @@ def test_episode_membership_is_not_truncated_or_hidden_by_partial_recovery():
     assert rows[-1]["recovered"] is None and rows[-1]["baseline"] == 100
 
 
-def test_episode_plot_does_not_use_measurements_from_a_later_context(tmp_path, monkeypatch):
-    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        pytest.skip("Chromium is needed to check episode plots")
-    monkeypatch.setattr(dash, "commits", lambda a, b: [])
+def test_annotation_catalog_rejects_a_note_without_scope(tmp_path):
+    annotation = {"date": "20261209", "title": "L2 flush", "op_notes": [{"op": "mm", "detail": "A scoped measurement"}]}
+    (tmp_path / "annotations.json").write_text(json.dumps([annotation]))
+    with pytest.raises(SystemExit, match="op_notes require platform, op, and detail"):
+        dash.read_annotations(tmp_path)
+
+
+def event_case(key, throughput=100):
+    return {
+        **timed(key, throughput), "direction": "fwd", "dtype": "bf16", "speedup": throughput / 100, "ref_tflops": 100,
+        "notes": []
+    }
+
+
+def write_event_night(directory, platform, date, sha, *cases):
+    night = bench_night(date, sha, *cases)
+    night.update(platform=platform, schema=2)
+    night["ops"]["mm"]["ref"] = "torch.matmul"
+    (directory / f"{date}.{platform}.json").write_text(json.dumps(night))
+
+
+def test_ci_events_follow_measured_wheels_not_empty_or_repeated_nights(tmp_path, monkeypatch):
+    repo = tmp_path / "git"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    git("init", "-q")
+    manifest = repo / "cmake" / "meta-llvm-info.json"
+    manifest.parent.mkdir()
+
+    def commit(pin, message):
+        manifest.write_text(json.dumps({"llvm_hash": pin * 40, "build_number": 1}))
+        git("add", "cmake")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--quiet", "-m", message)
+        return git("rev-parse", "HEAD")
+
+    before = commit("a", "Initial pin")
+    amd_manifest = manifest.with_name("meta-amd-llvm-info.json")
+    amd_manifest.write_text(json.dumps({"llvm_hash": "c" * 40, "build_number": 1}))
+    after = commit("b",
+                   "[triton][beta] [Cherry-pick][BUNDLE] Cherry-pick 4 upstream(#1 #2 #3 #4) (#123)\n\nPicked (4):")
+    monkeypatch.setattr(dash, "REPO_ROOT", repo)
     source = tmp_path / "summaries"
     source.mkdir()
-    for i, value in enumerate([100, 80, 80, 100, 100]):
-        case = {**timed("x", value), "direction": "fwd", "dtype": "bf16", "speedup": 1, "ref_tflops": 100, "notes": []}
-        night = bench_night(f"2026110{i + 1}", "a" * 40, case, driver="570" if i < 3 else "575")
-        night["schema"] = 2
-        (source / f"{night['date']}.b200.json").write_text(json.dumps(night))
+    for platform in ("h100", "mi350"):
+        write_event_night(source, platform, "20261208", before, event_case("x"))
+        write_event_night(source, platform, "20261209", after, *([event_case("x")] if platform == "h100" else []))
+        write_event_night(source, platform, "20261210", after, event_case("x"))
+    write_event_night(source, "b200", "20261208", "f" * 40, event_case("x"))
+    write_event_night(source, "b200", "20261209", after, event_case("x"))
+    output = tmp_path / "site"
+    dash.render(SimpleNamespace(source=str(source), outdir=str(output)))
+    payload = json.JSONDecoder().raw_decode((output / "index.html").read_text().split("const RAW = ", 1)[1])[0]
+    rows = payload["annotations"]
+    assert {row["kind"] for row in rows} == {"llvm", "upstream"}
+    assert len(rows) == 2
+    for row in rows:
+        assert row["source"] == "ci" and row["date"] == "20261209"
+        assert row["date_by_platform"] == {"h100": "20261209", "mi350": "20261210"}
+        assert row["commit"] == after and row["pr"] == 123
+
+
+@pytest.mark.parametrize("scenario", ["scopes", "pair", "historical"])
+def test_annotations_drive_the_existing_chart_scope_and_keep_event_evidence(tmp_path, scenario):
+    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
+    if not chrome:
+        pytest.skip("Chromium is needed to check annotation navigation")
+    source = tmp_path / "summaries"
+    source.mkdir()
+    for platform in ("h100", "mi350"):
+        for date in ("20261209", "20261210", "20261212"):
+            write_event_night(source, platform, date, "a" * 40, event_case("one"), event_case("two"),
+                              event_case("unrelated"))
+    if scenario == "historical":
+        night = bench_night("20261213", "a" * 40)
+        night.update(platform="mi350", schema=2, ops={})
+        (source / "20261213.mi350.json").write_text(json.dumps(night))
+    pair = {"kind": "regression", "regression_id": "test-mm", "op": "mm", "direction": "fwd", "platform": "mi350"}
+    rows = [
+        {
+            "date": "20261209", "date_by_platform": {"mi350": "20261210"}, "kind": "measurement", "pr": 5593,
+            "baseline_break": True, "title": "L2 read flush"
+        },
+        {
+            "date": "20261210", "platform": "mi350", "op": "mm", "direction": "fwd", "title": "Legacy op PR", "pr": 12,
+            "issues": []
+        },
+        {"date": "20261210", "platform": "mi350", "label": "ENV", "title": "Runner environment"},
+        {
+            **pair, "role": "onset", "date": "20261210", "title": "Measured onset", "issues": [50], "case_keys":
+            ["mm/sm100/one", "mm/sm100/two"]
+        },
+        {
+            **pair, "role": "fix", "date": "20261212", "title": "Only one input recovered", "pr": 31, "case_keys":
+            ["mm/sm100/two"]
+        },
+    ]
+    (source / "annotations.json").write_text(json.dumps(rows))
     site = tmp_path / "site"
     dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
+    script = r'''
+      const q = (s) => document.querySelector(s);
+      const all = (s) => [...document.querySelectorAll(s)];
+      const check = (ok, reason) => { if (!ok) throw Error(reason); };
+      const cases = () => new URLSearchParams(location.hash.slice(1)).getAll('case');
+      const hasMarker = (title) => all('.trend-annotation').some((n) => n.getAttribute('aria-label').includes(title));
+      const click = (s, label) => all(s).find((n) => n.textContent.includes(label)).click();
+    '''
+    if scenario == "scopes":
+        url = "#tab=trending&platform=mi350&ev=20261210"
+        script += r'''
+          check(hasMarker('L2 read flush') && !hasMarker('Legacy op PR'), 'all-op markers must be wide');
+          check(!!q('.annotation-boundary'), 'measurement boundary missing');
+          const op = q('#op'); op.value = 'mm'; op.dispatchEvent(new Event('change'));
+          check(hasMarker('Legacy op PR') && hasMarker('Measured onset'), 'single-op markers missing');
+          const boundaryX = q('.annotation-boundary').getAttribute('x1');
+          check(all('.trend-annotation-line').filter((n) => n.getAttribute('x1') === boundaryX).length === 1, 'same-night marker must not hide the measurement boundary');
+          check(!q('a[href*="/pull/undefined"]') && !!q('a[href$="/issues/50"]'), 'bad source link');
+          click('#trend-annotation-details button', 'View onset');
+          check(cases().join(',') === 'mm/sm100/one,mm/sm100/two', 'expected exactly two input keys');
+          check(all('#trend-legend button').length === 2, 'expected one line per selected input');
+          click('#trend-annotation-details button', 'Restore previous view');
+          check(cases().length === 0 && q('#op').value === 'mm', 'prior chart scope not restored');
+          const fixMarker = all('.trend-annotation').find((n) => n.getAttribute('aria-label').includes('Only one input recovered'));
+          fixMarker.dispatchEvent(new MouseEvent('click'));
+          check(cases().join(',') === 'mm/sm100/two', 'fix marker jumps to its exact case');
+        '''
+    else:
+        url = "#tab=events"
+        script += r'''
+          check(!!q('#tab-events') && !q('#events').hidden, 'Events tab missing');
+          const search = q('#events-search'); search.value = '#5593'; search.dispatchEvent(new Event('input'));
+          check(q('.annotation-boundary-note')?.textContent.includes('not directly comparable'), 'Events must explain the measurement boundary');
+          search.value = '#31'; search.dispatchEvent(new Event('input'));
+          check(all('.annotation-event').length === 1 && all('.annotation-milestone').length === 2, 'pair lost after filtering');
+          check(q('.annotation-event').textContent.includes('partial scope'), 'partial fix must not imply full recovery');
+          click('.annotation-event button', 'View fix');
+          check(q('#platform').value === 'mi350' && cases().join(',') === 'mm/sm100/two', 'fix must open only its own input');
+          check(q('#trend-annotation-details h2').textContent.includes('2026-12-12'), 'fix date lost');
+          q('#tab-events').click();
+          check(q('#events-search').value === '#31', 'Events filter not preserved');
+        '''
+    page = site / "index.html"
+    page.write_text(page.read_text().replace(
+        "</body>", "<script>try {\n" + script +
+        "document.body.dataset.test = 'passed';\n} catch (e) {document.body.dataset.test = e.message;}\n</script></body>"
+    ))
     result = subprocess.run([
         chrome,
         "--headless",
@@ -437,50 +572,11 @@ def test_episode_plot_does_not_use_measurements_from_a_later_context(tmp_path, m
         "--disable-gpu",
         "--disable-background-networking",
         f"--user-data-dir={tmp_path / 'chrome'}",
-        "--virtual-time-budget=1500",
         "--dump-dom",
-        (site / "index.html").as_uri() + "#tab=episodes",
+        page.as_uri() + url,
     ], capture_output=True, text=True, check=True, timeout=30)
-    assert "last joint point 2026-11-03: −20.0%" in result.stdout
-    assert re.search(r'<span class="ep-b ep-b-warn">[^<]*unresolved[^<]*</span>', result.stdout)
-    assert not re.search(r'(?:cx|cy|points)="[^"]*(?:NaN|Infinity)', result.stdout)
-
-
-@pytest.mark.parametrize("values,expected_text,lift_count", [
-    ([100, 120, 120, 80], "latest downturn · awaiting confirmation", 1),
-    ([100, 120, 120, 150, 150], "1 input · 1 op(s) · 1 GPU(s)", 2),
-])
-def test_lift_summaries_distinguish_current_measurements_and_unique_inputs(tmp_path, monkeypatch, values, expected_text,
-                                                                           lift_count):
-    chrome = os.environ.get("CHROME_BIN") or shutil.which("chromium") or shutil.which("google-chrome")
-    if not chrome:
-        pytest.skip("Chromium is needed to check episode summaries")
-    monkeypatch.setattr(dash, "commits", lambda a, b: [])
-    source = tmp_path / "summaries"
-    source.mkdir()
-    for i, value in enumerate(values):
-        case = {**timed("x", value), "direction": "fwd", "dtype": "bf16", "speedup": 1, "ref_tflops": 100, "notes": []}
-        night = bench_night(f"2026110{i + 1}", "a" * 40, case)
-        night["schema"] = 2
-        (source / f"{night['date']}.b200.json").write_text(json.dumps(night))
-    site = tmp_path / "site"
-    dash.render(SimpleNamespace(source=str(source), outdir=str(site)))
-    result = subprocess.run([
-        chrome,
-        "--headless",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--disable-background-networking",
-        f"--user-data-dir={tmp_path / 'chrome'}",
-        "--virtual-time-budget=1500",
-        "--dump-dom",
-        (site / "index.html").as_uri() + "#tab=episodes",
-    ], capture_output=True, text=True, check=True, timeout=30)
-    section = re.search(
-        r'<div class="tiles ep-tiles" id="ep-tiles">(.*?)<div id="ep-sections">(.*?)</section>\s*</div>', result.stdout,
-        re.S)
-    assert section is not None and expected_text in section.group(0)
-    assert f'<div class="k">Lifts</div><div class="v">{lift_count}</div>' in section.group(1)
+    match = re.search(r'<body[^>]*data-test="([^"]+)"', result.stdout)
+    assert match and match.group(1) == "passed", match.group(1) if match else result.stderr
 
 
 def test_historical_episode_inputs_remain_addressable_after_an_op_disappears(monkeypatch):
