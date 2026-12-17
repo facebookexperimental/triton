@@ -466,6 +466,9 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
                         Attribute layout, ArrayRef<int64_t> shape,
                         ArrayRef<int64_t> allocShape);
 
+// Whether size is a power of two or its pow2 cover reaches allocSize.
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize);
+
 // Returns why a mixed-radix access can't use the buffer, or std::nullopt. The
 // component overload is for Prefetch, which judges a slice before creating it.
 std::optional<std::string>
