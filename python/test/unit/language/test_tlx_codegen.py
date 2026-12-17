@@ -7156,6 +7156,40 @@ def test_amd_split_workgroup_barrier_requires_gfx1250(compile_fn):
         )
 
 
+@triton.jit
+def _fence_async_shared_kernel(X, Y, BLOCK: tl.constexpr, SCOPE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+    tlx.local_store(buf[0], tl.load(X + offsets))
+    tlx.fence(SCOPE)
+    tlx.workgroup_barrier()
+    tl.store(Y + offsets, tlx.local_load(buf[0]))
+
+
+def _compile_fence_async_shared(target, scope="async_shared"):
+    return compile_for_target(
+        _fence_async_shared_kernel,
+        signature={"X": "*fp32", "Y": "*fp32", "BLOCK": "constexpr", "SCOPE": "constexpr"},
+        constexprs={"BLOCK": 256, "SCOPE": scope},
+        target=target,
+    )
+
+
+@pytest.mark.parametrize("target", [GFX1250, GFX950], ids=["gfx1250", "gfx950"])
+def test_fence_async_shared_amd(target):
+    """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
+    compiled = _compile_fence_async_shared(target)
+    assert len(re.findall(r"amdg\.lds_write_drain\b", compiled.asm["ttgir"])) == 1
+    gfx1250 = target is GFX1250
+    assert compiled.asm["amdgcn"].count("ds_or_b32") == (1 if gfx1250 else 0)
+    assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+
+
+def test_fence_async_shared_cluster_amd_rejected():
+    with pytest.raises(CompilationError, match="fence scope 'async_shared_cluster' is not supported on AMD targets"):
+        _compile_fence_async_shared(GFX1250, "async_shared_cluster")
+
+
 def test_async_amd_desc_store_compiles_gfx1250(device):
     """async_amd_descriptor_store produces TDM store ops in TTGIR."""
     compiled = compile_for_gfx1250(

@@ -2171,25 +2171,6 @@ def amd_descriptor_prefetch_tensor(
 
 
 @tl.builtin
-def amd_lds_write_drain(buffer: tlx.buffered_tensor, _semantic=None) -> None:
-    """Make this wave's earlier writes to ``buffer`` visible to asynchronous copies (gfx1250).
-
-    On gfx1250, ``s_wait_dscnt 0`` and a workgroup barrier do not order DS
-    writes before a TDM store (or async store from LDS) that reads them; the
-    copy can read the previous contents. Call this in every wave after it
-    writes ``buffer`` and before the barrier that orders those writes with the
-    copy. Each lane ORs zero into one of the first (up to 32) dwords at
-    ``buffer``'s base address, then the wave waits for its LDS operations.
-    ``buffer`` must not be the destination of an asynchronous copy in flight.
-    Lowers to nothing on other AMD targets.
-    """
-    arch = _semantic.builder.options.arch
-    assert isinstance(arch, str) and arch.startswith("gfx"), (
-        f"amd_lds_write_drain is only available on AMD targets, got arch={arch}")
-    _semantic.builder.create_amd_lds_write_drain(buffer.handle)
-
-
-@tl.builtin
 def async_amd_descriptor_wait(
     pendings: tl.constexpr = 0,
     tokens: Optional[list[tlx.async_token]] = None,
@@ -2443,9 +2424,24 @@ def fence(scope: tl.constexpr, _semantic=None) -> None:
         scope="sys"                  → fence.acq_rel.sys
         scope="async_shared"         → fence.proxy.async.shared::cta
         scope="async_shared_cluster" → fence.proxy.async.shared::cluster
+
+    AMD supports "gpu" and "sys" as device- and system-scope fences,
+    respectively, but does not support "async_shared_cluster".
+
+    On AMD, "async_shared" orders a wave's shared-memory writes before TDM
+    stores: call it in every wave that wrote shared memory, before the barrier
+    that orders those writes with the TDM store. It is needed on gfx1250,
+    where the TDM store can otherwise read stale data, and lowers to nothing
+    on other AMD targets.
     """
     scope = tl._unwrap_if_constexpr(scope)
-    if scope in ("async_shared", "async_shared_cluster"):
+    arch = _semantic.builder.options.arch
+    is_amd = isinstance(arch, str) and arch.startswith("gfx")
+    if is_amd and scope == "async_shared":
+        _semantic.builder.create_amd_lds_write_drain()
+    elif is_amd and scope == "async_shared_cluster":
+        raise ValueError("fence scope 'async_shared_cluster' is not supported on AMD targets")
+    elif scope in ("async_shared", "async_shared_cluster"):
         _semantic.builder.create_fence_async_shared(scope == "async_shared_cluster")
     elif scope in ("gpu", "sys"):
         _semantic.builder.create_threadfence(scope)
