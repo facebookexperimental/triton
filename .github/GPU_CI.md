@@ -53,6 +53,8 @@ the old workflow's history. Compiler nightly reporting is unchanged.
 
 ## Wheel reuse
 
+`build.yml` uses manylinux_2_28 x86-64 userspace and its CPython 3.12 interpreter. Cached and prebuilt native inputs must also meet that ABI. Auditwheel checks and tags the resulting wheel for manylinux_2_28 before the import check, artifact upload or ready-wheel publication. The build-recipe hash changes the ready-wheel identity, and the native dependency caches use separate manylinux keys.
+
 `scripts/wheel_cache.py` stores a manifest under
 `s3://gha-artifacts/tritonci-artifacts/wheel-cache/v1/`, keyed by repository,
 resolved SHA, Python ABI, runner platform, and build recipe. A ready manifest
