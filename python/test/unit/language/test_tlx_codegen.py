@@ -8000,14 +8000,36 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
 @pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
 def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type, kv_dtype):
     """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
-    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
-
     fp8 = kv_dtype == "fp8e4nv"
     # Stage the output for the single-wave FP8 window tile and wide tiles.
     staged = warps == 1 or block_m >= 256 or (waves == 2 and (block_m == 128 or (fp8 and shuffled and window != 0)))
+    _compile_paged_prefill(block_m, warps, waves, staged, window, shuffled, length_type, kv_dtype, 2, fp8)
+
+
+@pytest.mark.parametrize("kv_heads", [2, 4])
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
+def test_gfx1250_paged_prefill_compiles_window_2047(kv_heads, shuffled, kv_dtype):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250 import _select_packed
+
+    # Small grids, full and partial windows, and contexts covered by the window.
+    bounds = [(17, 4097), (513, 4097), (3000, 4097), (513, 2047)]
+    configs = {
+        _select_packed(sq, sk, 2047, batch=8, kv_heads=kv_heads, fp8_shuffled=shuffled and kv_dtype == "fp8e4nv")
+        for sq, sk in bounds
+    }
+    for config in sorted(configs):
+        _compile_paged_prefill(*config, 2047, shuffled, "i64", kv_dtype, kv_heads, False)
+
+
+def _compile_paged_prefill(block_m, warps, waves, staged, window, shuffled, length_type, kv_dtype, kv_heads,
+                           k_per_head):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
+
+    fp8 = kv_dtype == "fp8e4nv"
     constants = {
-        "KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD": fp8,
-        "V_PER_HEAD": False
+        "KH": kv_heads, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD":
+        k_per_head, "V_PER_HEAD": False
     }
     if not fp8:
         constants.update(KScale=None, VScale=None)
@@ -8037,7 +8059,7 @@ def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled,
         assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
 
 
-@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("window", [0, 2047, 2048])
 @pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,waves,fixed", [
     (False, 65, 129, 32, 1, 2, 1, False),
     (False, 256, 2304, 64, 1, 4, 1, True),

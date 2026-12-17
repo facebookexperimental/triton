@@ -2,8 +2,8 @@
 
 Q is contiguous [B,S,8*KVH,64]; K/V are [physical_pages,64,KVH,64]. The
 int32 page table is [B,logical_pages] and must contain valid physical IDs.
-All sequences in a batch share Q/KV lengths. Window 2048 includes self;
-window 0 means global. Cached prefixes use bottom-right causal alignment.
+All sequences in a batch share Q/KV lengths. A window counts the current key.
+Window 0 means global. Cached prefixes use bottom-right causal alignment.
 """
 
 import torch
@@ -214,6 +214,12 @@ def _launch(
     )
 
 
+def _valid_window(window):
+    # The explicit path omits the lower-bound mask on the final two pages.
+    # Their earliest key is at most 127 positions behind the latest query.
+    return type(window) is int and (window == 0 or 128 <= window < 2**31)
+
+
 def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
     """Return BF16 causal attention; default configurations do not autotune.
 
@@ -236,7 +242,7 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
     if k.data_ptr() % 16 or v.data_ptr() % 16:
         raise InvalidInput("K/V bases must be 16-byte aligned for TDM")
     sk = q.shape[1] if kv_length is None else kv_length
-    if (type(sk) is not int or not q.shape[1] <= sk < 2**31 or type(window) is not int or window not in (0, 2048)
+    if (type(sk) is not int or not q.shape[1] <= sk < 2**31 or not _valid_window(window)
             or tables.shape[0] != q.shape[0] or tables.shape[1] < triton.cdiv(sk, 64)):
         raise InvalidInput("Invalid KV length, window or page table shape")
     if tables.dtype != torch.int32:
@@ -252,8 +258,8 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
     """Packed runtime-length entry for AITER-compatible serving calls."""
     from .gfx1250_wmma import launch_packed
 
-    if sm_scale != 0.125 or sliding_window not in (0, 2048):
-        raise InvalidInput("gfx1250 prefill supports scale 1/sqrt(64) and window 0 or 2048")
+    if sm_scale != 0.125 or not _valid_window(sliding_window):
+        raise InvalidInput("gfx1250 prefill requires scale 1/sqrt(64) and window 0 or 128 <= window < 2**31")
     if max_q >= 2**31 or max_context_len >= 2**31:
         raise InvalidInput("gfx1250 prefill lengths must fit int32")
     if not all(t.is_contiguous() for t in (q, k, v, out, cu_q, used_k, tables)):

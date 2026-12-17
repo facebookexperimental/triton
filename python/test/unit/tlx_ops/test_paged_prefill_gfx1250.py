@@ -136,6 +136,81 @@ def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_hea
         assert set(cache) == compiled
 
 
+@pytest.mark.parametrize("kv_heads", [2, 4])
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("max_q,max_k", [(17, 4097), (513, 4097), (3000, 4097), (513, 2047)])
+def test_paged_prefill_window_2047_graph(kv_heads, shuffled, fp8, max_q, max_k):
+    # Vary only the host bounds to exercise the selector's short, staged
+    # and full-context tiles. SGLang uses int64 lengths and scalar descales.
+    window = 2047
+    q, k, v, table, _ = _inputs(8, 17, max_k, kv_heads=kv_heads)
+    q = q.view(-1, 8 * kv_heads, 64)
+    q[..., 0] = 8
+    cu = torch.zeros(9, device=q.device, dtype=torch.int32)
+    used = torch.zeros(8, device=q.device, dtype=torch.int64)
+    ks = torch.tensor([0.125], device=q.device, dtype=torch.float32) if fp8 else None
+    vs = torch.tensor([0.25], device=q.device, dtype=torch.float32) if fp8 else None
+    kc = k.to(torch.float8_e4m3fn) if fp8 else k
+    vc = (v.float() / vs).to(torch.float8_e4m3fn) if fp8 else v
+    kp, vp = _pack_cache(kc, vc) if shuffled else (kc, vc)
+    out = torch.empty_like(q)
+    args = (q, kp, vp, out, cu, used, table, max_q, max_k, window, shuffled, ks, vs)
+    _packed_call(*args)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        _packed_call(*args)
+
+    for queries in ([1] * 8, [2, 7, 8, 9, 17, 16, 15, 17]):
+        # The last four sequences start their visible range at page offsets
+        # 0, 1, 62 and 63. Longer queries push the left edge into page two.
+        lengths = [2046, 2047, 2048, 2049
+                   ] + [sq + window - 1 + 128 + offset for sq, offset in zip(queries[4:], (0, 1, 62, 63))]
+        lengths = [min(sk, max_k) for sk in lengths]
+        used.copy_(torch.tensor(lengths, device=q.device, dtype=used.dtype))
+        cu[1:].copy_(torch.tensor(queries, device=q.device).cumsum(0))
+        table.copy_(table.roll(1, 0))
+        k.normal_()
+        for b, (sq, sk) in enumerate(zip(queries, lengths)):
+            # Poison every invisible K for singleton queries, including
+            # q - 2047. Give the first visible key a large, detectable weight.
+            first = max(0, sk - sq + 1 - window)
+            pages = table[b].long()
+            keys = k[pages].reshape(-1, kv_heads, 64)
+            keys[:first] = float("nan")
+            keys[sk:] = float("nan")
+            keys[first, :, 0] = 16
+            k[pages] = keys.view(-1, 64, kv_heads, 64)
+        if fp8:
+            kc.copy_(k.float() / ks)
+        if shuffled:
+            kp.copy_(_pack_cache(kc, vc)[0])
+        out.fill_(float("nan"))
+        graph.replay()
+        rk, rv = (kc.double() * ks, vc.double() * vs) if fp8 else (kc, vc)
+        start = 0
+        for b, (sq, sk) in enumerate(zip(queries, lengths)):
+            rows = slice(start, start + sq)
+            _check(q[rows][None], rk, rv, table[b:b + 1], sk, window, out[rows][None])
+            start += sq
+        assert torch.isnan(out[start:]).all()
+
+
+@pytest.mark.parametrize("window", [128, 129, 2047, 2049, 2**31 - 1])
+def test_paged_prefill_window_bounds(window):
+    q, k, v, table, _ = _inputs(1, 769, 2303)
+    out = paged_prefill(q, k, v, table, kv_length=2303, window=window)
+    _check(q, k, v, table, 2303, window, out)
+    cu = torch.tensor([0, 769], device=q.device, dtype=torch.int32)
+    used = torch.tensor([2303], device=q.device, dtype=torch.int64)
+    packed = _packed_call(q[0], k, v, torch.empty_like(q[0]), cu, used, table, 769, 2303, window, False)
+    _check(q, k, v, table, 2303, window, packed[None])
+    if window == 128:
+        for invalid in (127, 2**31):
+            with pytest.raises(InvalidInput, match="window"):
+                _packed_call(q[0], k, v, packed, cu, used, table, 769, 2303, invalid, False)
+
+
 @pytest.mark.parametrize("shuffled", [False, True])
 def test_paged_prefill_int32_context_boundary(shuffled):
     # Repeated physical pages make the logical int32 limit cheap to exercise:
@@ -713,7 +788,7 @@ def test_paged_prefill_rejects_invalid_inputs(bad):
     elif bad == "kv_bool":
         kwargs["kv_length"] = True
     elif bad == "window":
-        kwargs["window"] = 1024
+        kwargs["window"] = 127
     elif bad == "window_float":
         kwargs["window"] = 0.0
     elif bad == "k_alignment":

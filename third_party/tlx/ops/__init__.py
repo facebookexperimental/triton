@@ -276,8 +276,9 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0, space=None):
     Use ``paged_attention_prefill`` for runtime lengths and ragged serving batches.
 
     ``kv_length`` defaults to SQ, must fit int32, and may include a cached
-    prefix; causal alignment is bottom-right. ``window=0`` is global, and ``window=2048``
-    includes self plus the preceding 2047 tokens. Scale is fixed to 1/sqrt(64).
+    prefix with bottom-right causal alignment. ``window=0`` is global. Sliding
+    windows count the current key and require ``128 <= window < 2**31``.
+    Scale is fixed to 1/sqrt(64).
     Returns BF16 Q-shaped output; neither appends KV nor returns LSE.
 
     Only gfx1250 is supported. ``space=None`` or ``"heuristic"`` uses frozen
@@ -3284,7 +3285,8 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     The result is written into ``out``, which is returned.
 
     On gfx1250, the supported shape is BF16 Q/output, GQA8, head dimension 64,
-    page 64, scale 0.125, and window 0 or 2048. K/V can be BF16 or FP8
+    page 64, scale 0.125, and global attention or ``128 <= W < 2**31``.
+    For example, ``(2046, 0)`` includes 2047 keys. K/V can be BF16 or FP8
     (e4m3fn). FP8 requires float32 ``k_descale`` / ``v_descale``, each with
     one element or one per KV head (stored value * descale). It also accepts
     AITER's shuffled 5-D cache: K ``[blocks, kv_heads, D/X, page, X]`` and
