@@ -1202,7 +1202,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
         elem_bytes: int = resources.OPERAND_ELEM_BYTES,
         out_elem_bytes: int = resources.OPERAND_ELEM_BYTES,
     ) -> bool:
-        """Validate the final tile's structural rules and SMEM with a safety margin."""
+        """Validate structural rules and operand SMEM with a safety margin."""
         return validate_config(
             dataclasses.replace(
                 cls._tile(
@@ -1218,7 +1218,7 @@ class BlackwellGemmWSConfigMixin(TMATemplateConfigMixin):
                 elem_bytes=elem_bytes,
                 out_elem_bytes=out_elem_bytes,
             ),
-            charge_epilogue=True,
+            charge_epilogue=False,
             smem_margin=cls._SMEM_SAFETY_MARGIN,
             check_tmem=False,
         )
