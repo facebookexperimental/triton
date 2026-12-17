@@ -283,6 +283,17 @@ getNpotTMemScalesUnsupportedReason(int64_t mn, bool pow2K, bool oneCTA) {
   return std::nullopt;
 }
 
+std::optional<std::string> getNpotTMemNUnsupportedReason(unsigned blockM,
+                                                         unsigned blockN,
+                                                         int64_t n,
+                                                         bool twoCTAs) {
+  // A 64-row tile can fold N into the row address beyond one block or in
+  // paired mode. The chunk plan steps only the column address.
+  if (blockM == 64 && !llvm::isPowerOf2_64(n) && (twoCTAs || n > blockN))
+    return std::string("blockM=64 requires one unpaired TMEM block along N");
+  return std::nullopt;
+}
+
 FailureOr<MemDescType>
 getNpotTMemChunkType(MemDescType memTy,
                      std::function<InFlightDiagnostic()> emitError) {
@@ -296,13 +307,14 @@ getNpotTMemChunkType(MemDescType memTy,
   if (d == 0)
     reason = getNpotTMemScalesUnsupportedReason(
         shape[0], llvm::isPowerOf2_64(shape[1]), oneCTA);
-  // blockM=64 keeps NPOT N off: its unused TMEM columns per warp are unproven.
   else if (!llvm::isPowerOf2_64(shape[0]) ||
-           !(enc ? enc.getBlockM() == 128 &&
-                       enc.getCtaMode() == TensorMemoryCTAMode::DEFAULT &&
+           !(enc ? enc.getCtaMode() == TensorMemoryCTAMode::DEFAULT &&
                        enc.getCGALayout().getCTASplitNum()[1] == 1
                  : oneCTA))
     reason = "";
+  else if (enc)
+    reason = getNpotTMemNUnsupportedReason(enc.getBlockM(), enc.getBlockN(),
+                                           shape[1], enc.getTwoCTAs());
   if (reason) {
     if (emitError) {
       auto diag = emitError()

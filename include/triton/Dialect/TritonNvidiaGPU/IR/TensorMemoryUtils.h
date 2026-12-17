@@ -32,6 +32,12 @@ struct TMemLdStEncodingInfo {
   SmallVector<int32_t> npotPaddedRegs;
 };
 
+// Why NPOT N cannot use the column-only chunk plan, or nullopt.
+std::optional<std::string> getNpotTMemNUnsupportedReason(unsigned blockM,
+                                                         unsigned blockN,
+                                                         int64_t n,
+                                                         bool twoCTAs);
+
 // Why scales of an NPOT MN can't move as pow2 row chunks, or nullopt.
 std::optional<std::string>
 getNpotTMemScalesUnsupportedReason(int64_t mn, bool pow2K, bool oneCTA);

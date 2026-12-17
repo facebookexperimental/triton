@@ -1865,9 +1865,6 @@ std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
                        "memory or blockM=64");
   if (!llvm::isPowerOf2_64(ctaShape[0]))
     return std::string("NPOT MMAv5 M is not yet supported");
-  // The NPOT TMEM ld/st plan covers blockM=128 only.
-  if (blockM == 64 && !llvm::isPowerOf2_64(ctaShape[1]))
-    return std::string("NPOT MMAv5 N with blockM=64 is not yet supported");
   unsigned n = std::min<unsigned>(blockN, ctaShape[1]);
   if (auto reason = getTcgen05IllegalShapeReason(kind, aInTmem, bMNMajor,
                                                  twoCTAs, blockM, n))
@@ -1877,6 +1874,9 @@ std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
   if (ctaShape[1] % n != 0)
     return std::string("NPOT MMAv5 N that is not a multiple of the "
                        "instruction N is not yet supported");
+  if (auto reason = getNpotTMemNUnsupportedReason(blockM, llvm::PowerOf2Ceil(n),
+                                                  ctaShape[1], twoCTAs))
+    return "NPOT MMAv5 N is not yet supported: " + *reason;
   // An ISA-legal block-scaled N also needs the NPOT TMEM plan for B's scales.
   if (kind == Tcgen05Kind::BlockScaled && !llvm::isPowerOf2_64(ctaShape[1])) {
     if (auto reason = getNpotTMemScalesUnsupportedReason(
