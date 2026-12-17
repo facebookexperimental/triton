@@ -252,6 +252,16 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="addmm",
+        arch="sm80",
+        variant="persistent_cp_async",
+        impl="triton.tlx.ops.kernels.addmm.sm80:addmm",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+        # The (N,)-bias form on row-major operands; the implementation checks the tile limits on M, N and K.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="addmm",
         arch="gfx942",
         variant="fused_gemm",
         impl="triton.tlx.ops.kernels.addmm.gfx942:addmm",
