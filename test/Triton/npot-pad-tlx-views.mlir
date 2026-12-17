@@ -558,3 +558,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#tile = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @warp_capture_independent_tma
+  tt.func @warp_capture_independent_tma(%desc: !tt.tensordesc<64x192xf16>, %p: !tt.ptr<f32>) {
+    %i = arith.constant 0 : i32
+    %c = arith.constant dense<0.0> : tensor<96x128xf32>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<2x64x192xf16, #tile, #smem, mutable>
+    %bars = ttg.local_alloc : () -> !ttg.memdesc<3xi64, #bar, #smem, mutable>
+    %b = ttg.memdesc_index %bars[%i] : !ttg.memdesc<3xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    ttng.init_barrier %b, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+    // CHECK: ttg.warp_specialize(
+    // CHECK: partition0({{.*}}: tensor<128x128xf32>, {{.*}}: !ttg.memdesc<2x64x192xf16, {{.*}}: !ttg.memdesc<3xi64, {{.*}}: !tt.tensordesc<64x192xf16>)
+    ttg.warp_specialize(%c, %p, %buf, %bars, %desc)
+    default {
+      ttg.warp_yield
+    }
+    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.warp_specialize.partitions}}
+    partition0(%value: tensor<96x128xf32>, %ptr: !tt.ptr<f32>, %tiles: !ttg.memdesc<2x64x192xf16, #tile, #smem, mutable>, %barriers: !ttg.memdesc<3xi64, #bar, #smem, mutable>, %d: !tt.tensordesc<64x192xf16>) num_warps(4) {
+      %zero = arith.constant 0 : i32
+      %true = arith.constant true
+      %s = tt.splat %ptr : !tt.ptr<f32> -> tensor<96x128x!tt.ptr<f32>>
+      // CHECK: tt.store {{[^,]+}}, {{[^,]+}}, {{.*}} : tensor<128x128x!tt.ptr<f32>>
+      tt.store %s, %value : tensor<96x128x!tt.ptr<f32>>
+      %dst = ttg.memdesc_index %tiles[%zero] : !ttg.memdesc<2x64x192xf16, #tile, #smem, mutable> -> !ttg.memdesc<64x192xf16, #tile, #smem, mutable>
+      %mbar = ttg.memdesc_index %barriers[%zero] : !ttg.memdesc<3xi64, #bar, #smem, mutable> -> !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      ttng.barrier_expect %mbar, 24576, %true : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      // CHECK: ttng.async_tma_copy_global_to_local {{.*}} : !tt.tensordesc<64x192xf16>, {{.*}} -> !ttg.memdesc<64x192xf16,
+      ttng.async_tma_copy_global_to_local %d[%zero, %zero] %dst, %mbar, %true : !tt.tensordesc<64x192xf16>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<64x192xf16, #tile, #smem, mutable>
+      ttng.wait_barrier %mbar, %zero : !ttg.memdesc<1xi64, #bar, #smem, mutable>
+      ttg.warp_return
+    } : (tensor<96x128xf32>, !tt.ptr<f32>, !ttg.memdesc<2x64x192xf16, #tile, #smem, mutable>, !ttg.memdesc<3xi64, #bar, #smem, mutable>, !tt.tensordesc<64x192xf16>) -> ()
+    tt.return
+  }
+}
