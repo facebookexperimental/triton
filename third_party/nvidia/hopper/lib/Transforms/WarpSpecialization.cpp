@@ -1,4 +1,5 @@
 #include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
+#include "mlir/Analysis/SliceWalk.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
@@ -67,6 +68,131 @@ static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
     return WalkResult::advance();
   });
   return nestedUser;
+}
+
+static Operation *findForOrWhileScope(Operation *op) {
+  while (op && !isa<scf::ForOp, scf::WhileOp>(op))
+    op = op->getParentOp();
+  return op;
+}
+
+static Operation *requestedLoop(Operation *op) {
+  for (auto *loop = findForOrWhileScope(op); loop;
+       loop = findForOrWhileScope(loop->getParentOp()))
+    if (loop->hasAttr(triton::kWarpSpecializeAttrName) ||
+        triton::gpu::hasWarpSpecializeTag(loop))
+      return loop;
+  return nullptr;
+}
+
+static std::pair<bool, bool>
+classifyWgmmaStaging(triton::nvidia_gpu::WarpGroupDotOp dot, Operation *scope) {
+  namespace tt = triton;
+  namespace ttg = triton::gpu;
+  SmallVector<Value> pending;
+  // Only initialized staging is visible before shared-memory rewriting.
+  auto addInitializer = [&](Value memdesc) {
+    if (auto alloc = getMemDescRoot(memdesc).getDefiningOp<ttg::LocalAllocOp>();
+        alloc && alloc.getSrc())
+      pending.push_back(alloc.getSrc());
+  };
+  if (isa<ttg::MemDescType>(dot.getA().getType()))
+    addInitializer(dot.getA());
+  addInitializer(dot.getB());
+  DenseSet<Value> visited;
+  bool pointer = false;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (!scope->isAncestor(value.getParentBlock()->getParentOp()) ||
+        !visited.insert(value).second)
+      continue;
+    auto *def = value.getDefiningOp();
+    if (!def || isa<scf::IfOp, LoopLikeOpInterface>(def))
+      if (auto inputs = getControlFlowPredecessors(value))
+        llvm::append_range(pending, *inputs);
+    if (!def)
+      continue;
+    // A descriptor feeding this dot exempts known-good mixed QK staging.
+    if (isa<tt::DescriptorLoadOp, tt::DescriptorGatherOp>(def))
+      return {pointer, true};
+    pointer |= isa<tt::LoadOp>(def);
+    if (auto load = dyn_cast<ttg::LocalLoadOp>(def))
+      addInitializer(load.getSrc());
+    if (isa<ttg::ConvertLayoutOp, tt::BroadcastOp, tt::ExpandDimsOp, tt::JoinOp,
+            tt::SplitOp, tt::TransOp, tt::ReshapeOp>(def) ||
+        def->hasTrait<OpTrait::Elementwise>())
+      for (Value input : def->getOperands())
+        if (isa<RankedTensorType>(input.getType()))
+          pending.push_back(input);
+  }
+  return {pointer, false};
+}
+
+static bool reachesWgmma(Operation *scope, Value result, ValueRange roots) {
+  SmallVector<Value> pending(roots.begin(), roots.end());
+  DenseSet<Value> visited;
+  while (!pending.empty()) {
+    Value value = pending.pop_back_val();
+    if (!scope->isAncestor(value.getParentBlock()->getParentOp()) ||
+        !visited.insert(value).second)
+      continue;
+    if (value == result)
+      return true;
+    if (auto inputs = getControlFlowPredecessors(value))
+      llvm::append_range(pending, *inputs);
+    if (auto *def = value.getDefiningOp();
+        def && !isa<LoopLikeOpInterface>(def))
+      llvm::append_range(pending, def->getOperands());
+  }
+  return false;
+}
+
+/// Find the requested Hopper loop whose pointer-staged dot requires fallback.
+static std::pair<Operation *, StringRef>
+findPointerStagedWgmmaLoop(triton::FuncOp funcOp) {
+  DenseSet<Operation *> descriptorScopes;
+  SmallVector<triton::nvidia_gpu::WarpGroupDotOp> dots;
+  SmallVector<Operation *> pointerScopes;
+  funcOp.walk(
+      [&](triton::nvidia_gpu::WarpGroupDotOp dot) { dots.push_back(dot); });
+  for (auto dot : dots) {
+    auto *scope = requestedLoop(dot);
+    if (!scope)
+      continue;
+    auto [pointer, descriptor] = classifyWgmmaStaging(dot, scope);
+    if (descriptor)
+      descriptorScopes.insert(scope);
+    if (descriptor || !pointer)
+      continue;
+    SmallVector<Value> roots{dot.getA(), dot.getB()};
+    for (auto consumer : dots)
+      if (consumer != dot && scope->isProperAncestor(consumer))
+        llvm::append_range(roots, consumer->getOperands());
+    if (reachesWgmma(scope, dot.getResult(), roots))
+      return {scope, "a pointer-staged dot feeds a WGMMA operand"};
+    roots.clear();
+    auto seed = [&](Value value) {
+      while (auto cvt = value.getDefiningOp<triton::gpu::ConvertLayoutOp>())
+        value = cvt.getSrc();
+      if (auto *def = value.getDefiningOp();
+          def && !isa<triton::nvidia_gpu::WarpGroupDotOp>(def))
+        roots.push_back(value);
+    };
+    for (auto *loop = findForOrWhileScope(dot); loop && scope->isAncestor(loop);
+         loop = findForOrWhileScope(loop->getParentOp())) {
+      llvm::for_each(getLoopYieldedValues(cast<LoopLikeOpInterface>(loop)),
+                     seed);
+      if (auto whileOp = dyn_cast<scf::WhileOp>(loop))
+        llvm::for_each(whileOp.getConditionOp().getArgs(), seed);
+    }
+    if (reachesWgmma(scope, dot.getResult(), roots))
+      return {scope, "a loop carry depends on a pointer-staged dot"};
+    pointerScopes.push_back(scope);
+  }
+  for (auto *scope : pointerScopes)
+    if (!descriptorScopes.contains(scope))
+      return {scope, "the loop has no descriptor-fed WGMMA"};
+  return {};
 }
 
 static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
@@ -162,6 +288,15 @@ public:
     bool isBlackwell = capabilityIsBlackwell(capability);
     unsigned numWarpGroups =
         isBlackwell ? kNumWarpGroupsBlackwell : kNumWarpGroupsHopper;
+
+    if (capability / 10 == 9)
+      if (auto [loop, reason] = findPointerStagedWgmmaLoop(funcOp); loop) {
+        loop->emitWarning(
+            "Hopper AutoWS does not support pointer-loaded shared "
+            "WGMMA operands: ")
+            << reason;
+        return bailOut(funcOp);
+      }
 
     // A loop that asked for warp specialization but got no partitions
     // (PartitionSchedulingMeta skipped it) next to one that did: task-id
