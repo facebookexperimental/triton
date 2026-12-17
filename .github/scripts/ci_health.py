@@ -22,7 +22,7 @@ Stored run record, one JSON object per line in the month of created_at; a later
 line for the same id replaces an earlier one:
   {id, wf, event, status, conclusion, created_at, head_sha, title, url, branch, pr, author,
    followup_status?, followup_producer_run_id?, followup_producer_attempt?, pr_head_sha?,
-   select: {h100, b200, mi350, build, cpu?, fallback} | null (gpu-tests.yml only),
+   select: {h100, b200, mi350, mi300, build, cpu?, fallback} | null (gpu-tests.yml only),
    jobs: [{name, conclusion, created_at, started_at, completed_at, labels,
            steps: [{name, conclusion, started_at, completed_at,
                     failures?: [{id, msg}], slowest?: [{id, s}]}]}] | null until the run completes}
@@ -71,7 +71,7 @@ RATE_FLOOR = 200
 BACKFILL_DAYS = 30
 #: A run still pending after this many days is treated as stuck.
 STUCK_DAYS = 7
-#: Workflows collected. Since #3875, gpu-tests.yml calls mi350/b200/h100.yml as reusable workflows;
+#: Workflows collected. Since #3875, gpu-tests.yml calls mi350/mi300/b200/h100.yml as reusable workflows;
 #: gpu-tests-nightly.yml runs the slow suites (TritonBench) once a day.
 #: compiler.yml runs LIT on every PR too; only its push runs are collected.
 COLLECT = ("gpu-tests.yml", "gpu-tests-nightly.yml", rules.BENCH_WF, "nightly-fbtriton.yml", rules.LIT_WF,

@@ -231,7 +231,7 @@ def test_lit_cache_preserves_compiler_and_full_test_coverage():
 def test_fast_workflow_preserves_dashboard_and_gpu_usage_contract(tmp_path):
     workflow = ch.rules.FAST_WF
     workers = [job for job in workflow_test_jobs(workflow) if not job[0].startswith('full / ')]
-    assert len(workers) == 4
+    assert len(workers) == 5
     for name, label, steps in workers:
         platform = ch.rules.test_platform_of({"wf": workflow}, {"name": name})
         assert platform in ch.rules.TEST_PLATFORMS
@@ -285,7 +285,7 @@ def test_selector_output_remains_readable_by_dashboard(tmp_path):
     outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
     selected = ch.logs.parse_selection(proc.stdout)
     assert selected is not None, "Dashboard cannot parse the selector's real output"
-    for key in ("h100", "b200", "mi350", "build"):
+    for key in ("h100", "b200", "mi350", "mi300", "build"):
         assert selected[key] == (outputs[key] == "true")
     assert selected["fallback"] is False
 

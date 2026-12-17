@@ -2,7 +2,8 @@ name: Meta Triton GPU Tests
 #
 #   select ──► build ──┬─► h100       (h100.yml)
 #                      ├─► b200       (b200.yml)
-#                      └─► mi350      (mi350.yml)
+#                      ├─► mi350      (mi350.yml)
+#                      └─► mi300      (mi300.yml)
 #   all of the above ──► GPU tests  (fails if any job failed or was cancelled; on PRs, also hands the
 #                                    wheel to tlx-codegen-trace.yml, which starts after this run succeeds)
 #
@@ -14,7 +15,7 @@ name: Meta Triton GPU Tests
 # Changes only to docs, Markdown outside .github/, LIT tests (compiler.yml runs those) or agent instructions do not
 # start this workflow; every path the trigger skips is one the selector already skips on all platforms.
 # Each platform shows up as its own check. To stop one platform, for example while its runners are offline,
-# set the repository variable GPU_CI_SKIP_PLATFORMS (for example "b200" or "b200,mi350"); its check then shows
+# set the repository variable GPU_CI_SKIP_PLATFORMS (for example "b200" or "b200,mi350,mi300"); its check then shows
 # as skipped. Runs for fork PRs get no repository variables; PAUSED_PLATFORMS in scripts/gpu_test_selection.py
 # stops a platform in every run.
 
@@ -41,7 +42,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: 'Comma-separated platform list: h100,b200,mi350; blank keeps normal selection'
+        description: 'Comma-separated platform list: h100,b200,mi350,mi300; blank keeps normal selection'
         type: string
         required: false
         default: ''
@@ -67,9 +68,11 @@ jobs:
       h100: ${{ steps.select.outputs.h100 }}
       b200: ${{ steps.select.outputs.b200 }}
       mi350: ${{ steps.select.outputs.mi350 }}
+      mi300: ${{ steps.select.outputs.mi300 }}
       h100_plan: ${{ steps.select.outputs.h100_plan }}
       b200_plan: ${{ steps.select.outputs.b200_plan }}
       mi350_plan: ${{ steps.select.outputs.mi350_plan }}
+      mi300_plan: ${{ steps.select.outputs.mi300_plan }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -140,9 +143,24 @@ jobs:
       wheel_filename: ${{ needs.build.outputs.wheel_filename }}
       wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
 
+  mi300:
+    needs: [select, build]
+    if: needs.select.outputs.mi300 == 'true' && !contains(vars.GPU_CI_SKIP_PLATFORMS, 'mi300')
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    uses: ./.github/workflows/mi300.yml
+    with:
+      plan: ${{ needs.select.outputs.mi300_plan }}
+      ref: ${{ needs.select.outputs.sha }}
+      wheel_url: ${{ needs.build.outputs.wheel_url }}
+      wheel_filename: ${{ needs.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
+
   gpu-tests:
     name: GPU tests
-    needs: [select, build, h100, b200, mi350]
+    needs: [select, build, h100, b200, mi350, mi300]
     if: always() && github.repository_owner == 'facebookexperimental'
     runs-on: ubuntu-latest
     steps:
