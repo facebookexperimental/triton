@@ -154,3 +154,70 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // An NPOT prefix whose pow2 cover does not span the alloc is not
+  // addressable by the mixed-radix consumer and rejects in the verifier.
+  tt.func @npot_prefix_beyond_cover_subslice() {
+    %a = ttg.local_alloc : () -> !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
+    // expected-error @+1 {{We don't support splitting along the swizzling pattern}}
+    %v = ttg.memdesc_subslice %a [0, 0]
+        : !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
+        -> !ttg.memdesc<64x24xf16, #nvmma, #smem, mutable, 64x128>
+    tt.return
+  }
+}
+
+// -----
+
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // The NPOT-prefix exemption is only for a view at the start of its
+  // alloc: the same extent at a nonzero offset splits the pattern.
+  tt.func @npot_prefix_at_offset_subslice() {
+    %a = ttg.local_alloc : () -> !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
+    // expected-error @+1 {{We don't support splitting along the swizzling pattern}}
+    %v = ttg.memdesc_subslice %a [0, 8]
+        : !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
+        -> !ttg.memdesc<64x104xf16, #nvmma, #smem, mutable, 64x128>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [1, 0], [2, 0], [4, 0], [12, 0]]}, alignment = 16>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // A zero relative offset must not exempt a split of an offset view.
+  tt.func @nested_npot_prefix_at_offset(%arg: !ttg.memdesc<16x8xf16, #shared, #smem, mutable>) {
+    %outer = ttg.memdesc_subslice %arg [4, 0]
+        : !ttg.memdesc<16x8xf16, #shared, #smem, mutable>
+        -> !ttg.memdesc<12x8xf16, #shared, #smem, mutable, 16x8>
+    // expected-error @+1 {{We don't support splitting along the swizzling pattern}}
+    %inner = ttg.memdesc_subslice %outer [0, 0]
+        : !ttg.memdesc<12x8xf16, #shared, #smem, mutable, 16x8>
+        -> !ttg.memdesc<10x8xf16, #shared, #smem, mutable, 16x8>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 16, order = [0, 1]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A zero-offset power-of-two prefix must still respect the swizzle.
+  tt.func @pow2_prefix_splits_swizzle(%arg: !ttg.memdesc<8x16xf32, #shared, #smem, mutable>) {
+    // expected-error @+1 {{We don't support splitting along the swizzling pattern}}
+    %view = ttg.memdesc_subslice %arg [0, 0]
+        : !ttg.memdesc<8x16xf32, #shared, #smem, mutable>
+        -> !ttg.memdesc<8x4xf32, #shared, #smem, mutable, 8x16>
+    tt.return
+  }
+}
