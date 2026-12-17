@@ -622,6 +622,8 @@ getTMemLdStThreadAddresses(RankedTensorType regTy, MemDescType memTy,
   int32_t numMessageLanes = messageLayout->getInDimSize(kLane);
   if (numMessageLanes != (info->secondHalfOffset ? numLanes / 2 : numLanes))
     return failure();
+  // The two halves of an unpacked register occupy adjacent TMEM columns.
+  uint32_t colsPerReg = info->unpacked ? 2 : 1;
   SmallVector<SmallVector<uint32_t>> messageOffsetsByLane(numLanes);
   for (int32_t messageReg = 0; messageReg < messageLayout->getInDimSize(kReg);
        ++messageReg) {
@@ -630,10 +632,13 @@ getTMemLdStThreadAddresses(RankedTensorType regTy, MemDescType memTy,
           getRowCol(messageLayout->apply({{kReg, messageReg}, {kLane, lane}}));
       if (!row || !col)
         return failure();
-      messageOffsetsByLane[lane].push_back(encode(*row, *col));
-      if (info->secondHalfOffset)
-        messageOffsetsByLane[lane + numMessageLanes].push_back(
-            encode(*row, *col) + *info->secondHalfOffset);
+      uint32_t offset = encode(*row, *col);
+      for (uint32_t i = 0; i < colsPerReg; ++i) {
+        messageOffsetsByLane[lane].push_back(offset + i);
+        if (info->secondHalfOffset)
+          messageOffsetsByLane[lane + numMessageLanes].push_back(
+              offset + *info->secondHalfOffset + i);
+      }
     }
   }
 
