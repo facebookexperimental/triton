@@ -40,8 +40,9 @@ Closing a PR cancels its GPU tests run.
 `workflows/gpu-tests-cancel-on-close.yml` runs when a PR closes and joins the
 PR's concurrency group (`gpu-tests-<number>`), which cancels that run. Main's
 push runs test a landed change again, and a dropped change needs no result. The
-workflow uses `pull_request_target`, so it also runs for a PR that conflicts with
-its base. It checks out nothing and has no token permissions.
+workflow uses `pull_request`, because GitHub blocks `pull_request_target` in
+public repositories by default. GitHub does not start `pull_request` workflows
+for a PR with merge conflicts, so closing such a PR does not cancel its run.
 
 ## Checks and nightly reporting
 
