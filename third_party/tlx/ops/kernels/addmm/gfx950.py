@@ -819,6 +819,15 @@ def _launch(a, b, bias, out):
         dispatch = dispatch[0], dict(dispatch[1], prefetch_bias=True)
     if a.dtype == torch.float16 and shape == (3_072, 2_048, 6_640) and dispatch[0] == "wave_grid":
         dispatch = dispatch[0], dict(dispatch[1], store_cache=".cs", local_stages=2, fused_group_fragments=4)
+    if (a.dtype == torch.float16 and shape == (3_072, 2_048, 2_048) and dispatch[0] == "wave_grid"
+            and bias.stride(0) != 0):
+        dispatch = dispatch[0], dict(
+            dispatch[1],
+            store_cache=".cs",
+            fused_group_fragments=4,
+            num_xcds=8,
+            workgroup_mapping=8,
+        )
     return _mm._launch_dispatch(a, b, out, dispatch, bias=bias)
 
 
