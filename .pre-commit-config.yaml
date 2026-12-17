@@ -33,6 +33,8 @@ repos:
     hooks:
       - id: yapf
         args: ["-p", "-i"]
+        # Keep the vendored asm kernel generator as built.
+        exclude: ^benchmarks/tlx_ops_benchmark/gfx1250_d128_prefill_repro/asm_vendor/
 
   - repo: https://github.com/pre-commit/mirrors-clang-format
     rev: v19.1.6
