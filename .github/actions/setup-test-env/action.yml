@@ -191,14 +191,20 @@ runs:
         uv pip install ${PACKAGES}
         python - <<'PY'
         import os
+        from importlib import metadata
 
-        import torch
-
-        backend = f"hip {torch.version.hip}" if torch.version.hip else f"cuda {torch.version.cuda}"
-        print(f"torch -> {torch.__version__} ({backend})")
         if os.environ.get("VERIFY") == "true":
+            import torch
+
+            backend = f"hip {torch.version.hip}" if torch.version.hip else f"cuda {torch.version.cuda}"
+            print(f"torch -> {torch.__version__} ({backend})")
             assert torch.cuda.is_available(), "torch sees no GPU"
             print(f"device -> {torch.cuda.get_device_name(0)}")
+        else:
+            # On ROCm, importing torch can already touch the GPU, so a hung GPU
+            # would hold setup for its whole timeout. Report the installed
+            # version and leave the first GPU touch to the job's timed check.
+            print(f"torch -> {metadata.version('torch')} (not imported)")
         PY
     - name: Save uv cache
       # Best-effort: a failed save must not fail the job.

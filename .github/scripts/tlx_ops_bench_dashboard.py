@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish and render the tlx.ops nightly perf dashboard.
+"""Publish and render the tlx.ops benchmark dashboard.
 
   summarize DIR --platform P --version V --sha S --out FILE [--ci C --ci-run URL] [--run-id ID --run-attempt N]
       Condense one platform's python/test/tlx_benchmark artifacts into the
@@ -20,15 +20,20 @@
       Write OUTDIR/index.html from every summary on the release (or in DIR,
       for a local preview), for pages.yml to mount at /bench/. The page is
       tlx_ops_bench_dashboard.html with summaries and annotations.json from
-      the 'tlx-ops-bench' release inlined. Local previews read annotations.json
+      the 'tlx-ops-bench' release and monthly tlx-ops-push-<line>-YYYY-MM releases.
+      For each release branch and GPU, show the last valid push on each of the
+      latest 60 UTC dates with pushes. Local previews read annotations.json
       from DIR when present. The page adds LLVM pin and upstream bundle events
       from measured wheel commits. It does not write the curated catalog.
 
       Curated rows require date (YYYYMMDD) and title. An omitted platform
       or op means all platforms or all ops. Optional direction and nonempty
       case_keys narrow an op. date_by_platform overrides the default date.
-      kind labels the event; regression_id and role (onset or fix) pair rows.
-      pr, issues, and label are optional. Use baseline_break for a known
+      type is info (default), culprit (confirmed, with a PR), or recovery.
+      kind describes the subject, such as measurement or upstream. Group
+      related rows by regression_id. Legacy fix and boundary roles still work.
+      branch defaults to main. Use date_by_platform for the first affected runs.
+      pr, upstream_pr, issues, and label are optional. Use baseline_break for a known
       measurement boundary. op_notes retain narrowly scoped evidence when
       the parent event applies more widely.
 
@@ -38,6 +43,7 @@
 import argparse
 import ast
 import collections
+import datetime as dt
 import glob
 import hashlib
 import html
@@ -51,12 +57,14 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from urllib.parse import urlencode
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 TAG = "tlx-ops-bench"
 ARCHIVE_TAG = "tlx-ops-bench-archive"
 ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.json$")
+PUSH_ASSET = re.compile(r"push\.([1-9][0-9]*)\.([1-9][0-9]*)\.([a-z0-9]+)\.json")
 ARCHIVE_ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.run(\d+)\.attempt(\d+)\.json$")
 LEGACY_ARCHIVE_ASSET = re.compile(r"^(\d{8})\.([a-z0-9]+)\.legacy\.([0-9a-f]{12})\.json$")
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tlx_ops_bench_dashboard.html")
@@ -89,12 +97,13 @@ PLATFORM_TARGET = {
     "b200": ("sm100", "third_party/nvidia/"), "h100": ("sm90", "third_party/nvidia/"), "mi350":
     ("gfx950", "third_party/amd/")
 }
-ARCH_TAGS = ("sm90", "sm100", "gfx942", "gfx950")
+ARCH_TAG = re.compile(r"(?:sm|gfx)[0-9]+")
 #: Each op's kernel directory under third_party/tlx/ops/kernels/.
 KERNEL_DIR = {
     "mm": "mm", "addmm": "addmm", "bmm": "bmm", "flash_attn": "flash_attn", "flash_attn_mxfp8": "flash_attn_mxfp8",
     "hstu_attn_dev": "hstu_attn", "hstu_cross_attn": "hstu_cross_attn", "kimi_delta_attention": "kda",
-    "kda_paged_prefill": "kda", "kda_recurrent_decode": "kda"
+    "kda_paged_prefill": "kda", "kda_recurrent_decode": "kda", "norm_fwd": "norm", "rmsnorm_cat": "norm", "moe_routing":
+    "moe"
 }
 DISPATCH = ("third_party/tlx/ops/__init__.py", "third_party/tlx/ops/_catalog.py",
             "third_party/tlx/ops/kernels/__init__.py", "third_party/tlx/language/tlx/hw/target.py")
@@ -178,6 +187,8 @@ def summarize(args):
         "ci": {"tlx_test": args.ci, "run": args.ci_run} if args.ci else None,
         "ops": ops,
     }
+    if os.environ.get("TLX_CACHE_FLUSH"):
+        summary["cache_flush"] = os.environ["TLX_CACHE_FLUSH"]
     if getattr(args, "run_id", ""):
         summary["source"] = {"run_id": str(args.run_id), "run_attempt": str(getattr(args, "run_attempt", "") or "1")}
     with open(args.out, "w") as fh:
@@ -466,9 +477,85 @@ def read_summaries(directory):
         if ASSET.match(name):
             with open(os.path.join(directory, name)) as fh:
                 summary = json.load(fh)
-            if summary.get("schema") == 2:
+            if summary.get("schema") == 2 and summary.get("branch", "main") == "main":
                 runs[summary["platform"]].append(summary)
     return runs
+
+
+def _validate_run(summary):
+    """Check identifiers used in the dashboard's selectors, links and commit lookups."""
+    if summary["platform"] not in PLATFORM_TARGET or not re.fullmatch(r"[0-9a-f]{7,40}", summary["sha"]):
+        raise ValueError("invalid platform or commit")
+    if not re.fullmatch(r"[0-9]{8}", summary["date"]):
+        raise ValueError("expected YYYYMMDD")
+    dt.datetime.strptime(summary["date"], "%Y%m%d")
+    for op, result in summary["ops"].items():
+        if not re.fullmatch(r"[a-zA-Z0-9_]+", op) or any(c["direction"] not in ("fwd", "bwd") for c in result["cases"]):
+            raise ValueError("invalid operation or direction")
+
+
+def download_push_summaries(directory):
+    """Fetch the most recent published pushes without consuming the main release's asset budget."""
+    releases = sh("gh", "api", "--paginate", f"repos/{REPO}/releases?per_page=100", "--jq",
+                  '.[] | select(.tag_name | startswith("tlx-ops-push-")) | select(.assets | length > 0) | .tag_name')
+    for tag in sorted(releases.splitlines(), reverse=True):
+        if not re.fullmatch(r"tlx-ops-push-[0-9]+\.[0-9]+\.x-[0-9]{4}-[0-9]{2}", tag):
+            continue
+        sh("gh", "release", "download", tag, "--repo", REPO, "--pattern", "push.*.json", "--dir", directory)
+
+
+def read_push_summaries(directory):
+    """Keep the latest published attempt per GPU and run, including distinct pushes on the same day."""
+    latest = {}
+    for name in sorted(os.listdir(directory)):
+        match = PUSH_ASSET.fullmatch(name)
+        if not match:
+            continue
+        run_id, attempt, platform = match.groups()
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as fh:
+                summary = json.load(fh)
+            if (summary["schema"] != 2 or summary["platform"] != platform or type(summary["run_id"]) is not int
+                    or type(summary["run_attempt"]) is not int or summary["run_id"] != int(run_id)
+                    or summary["run_attempt"] != int(attempt)):
+                raise ValueError("schema or push identity does not match the asset")
+            _validate_run(summary)
+            for result in summary["ops"].values():
+                for case in result["cases"]:
+                    if not (isinstance(case["key"], str) and isinstance(case["dtype"], str)
+                            and isinstance(case["params"], dict) and isinstance(case["status"], str)
+                            and isinstance(case.get("notes", []), list)
+                            and all(isinstance(note, str) for note in case.get("notes", []))):
+                        raise ValueError("invalid benchmark case")
+            if not all(isinstance(field, str) for field in summary.get("governed") or []):
+                raise ValueError("invalid benchmark environment")
+            timing = summary.get("timing") or {}
+            if summary.get("cache_flush", "unknown") not in ("read", "write", "unknown"):
+                raise ValueError("invalid cache flush policy")
+            if not isinstance(timing.get("latency_mode"),
+                              (str, type(None))) or not isinstance(timing.get("replicates"), (int, type(None))):
+                raise ValueError("invalid benchmark timing")
+            if not any(c["status"] in MEASURED and _positive(c.get("tlx_tflops"))
+                       for result in summary["ops"].values()
+                       for c in result["cases"]):
+                raise ValueError("no measured cases")
+            branch = summary["branch"]
+            if not re.fullmatch(r"release/[0-9]+\.[0-9]+\.x", branch) or not summary["ci"]["run"]:
+                raise ValueError("expected a release branch and CI run")
+            stamp = dt.datetime.fromisoformat(summary["timestamp"].replace("Z", "+00:00"))
+            if stamp.utcoffset() != dt.timedelta(0) or stamp.strftime("%Y%m%d") != summary["date"]:
+                raise ValueError("expected a UTC timestamp matching the run date")
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            print(f"Ignoring invalid push summary {name}: {exc}", file=sys.stderr)
+            continue
+        key = platform, summary["run_id"]
+        if key not in latest or summary["run_attempt"] > latest[key][1]["run_attempt"]:
+            summary["timestamp"] = stamp.isoformat().replace("+00:00", "Z")
+            latest[key] = stamp, summary
+    pushes = {}
+    for _, summary in sorted(latest.values(), key=lambda pair: (pair[0], pair[1]["run_id"])):
+        pushes.setdefault(summary["branch"], {}).setdefault(summary["platform"], []).append(summary)
+    return pushes
 
 
 def read_archive(directory, *, all_attempts=False):
@@ -534,14 +621,20 @@ def read_annotations(directory):
         for field in ("platform", "op", "direction", "label"):
             if field in annotation and (not isinstance(annotation[field], str) or not annotation[field].strip()):
                 raise SystemExit(f"{error}: {field} must be a nonempty string when specified")
+        event_type = annotation.get("type", "info")
+        if event_type not in ("info", "culprit", "recovery"):
+            raise SystemExit(f"{error}: expected info, culprit or recovery")
+        if event_type == "culprit" and not any(valid_issue(annotation.get(k)) for k in ("pr", "upstream_pr")):
+            raise SystemExit(f"{error}: a confirmed culprit requires a PR")
+        if event_type != "info" and (annotation.get("baseline_break") or annotation.get("kind") == "measurement"
+                                     or annotation.get("role") == "boundary"):
+            raise SystemExit(f"{error}: measurement changes and unresolved boundaries are info events")
+        if not isinstance(annotation.get("branch", "main"), str) or not re.fullmatch(
+                r"main|release/[0-9]+\.[0-9]+\.x", annotation.get("branch", "main")):
+            raise SystemExit(f"{error}: invalid benchmark branch")
         dates = annotation.get("date_by_platform", {})
         if not isinstance(dates, dict) or not all(valid_date(date) for date in dates.values()):
             raise SystemExit(f"{error}: expected platform dates in YYYYMMDD format")
-        if "case_keys" in annotation:
-            keys = annotation["case_keys"]
-            if not annotation.get("op") or not isinstance(keys, list) or not keys or not all(
-                    isinstance(key, str) and key for key in keys):
-                raise SystemExit(f"{error}: case_keys requires an op and nonempty keys")
         notes = annotation.get("op_notes", [])
         if not isinstance(notes, list) or not all(
                 isinstance(note, dict) and all(
@@ -550,27 +643,46 @@ def read_annotations(directory):
                 for note in notes):
             raise SystemExit(f"{error}: op_notes require platform, op, and detail")
         for source in (annotation, *notes):
+            if "case_keys" in source:
+                keys = source["case_keys"]
+                if not source.get("op") or not isinstance(keys, list) or not keys or not all(
+                        isinstance(key, str) and key for key in keys):
+                    raise SystemExit(f"{error}: case_keys requires an op and nonempty keys")
             issues = source.get("issues", [])
             if not isinstance(issues, list) or not all(valid_issue(n) for n in issues):
                 raise SystemExit(f"{error}: expected a list of positive issue numbers")
-            if source.get("pr") is not None and not valid_issue(source["pr"]):
-                raise SystemExit(f"{error}: expected a positive PR number")
+            for field in ("pr", "upstream_pr"):
+                if source.get(field) is not None and not valid_issue(source[field]):
+                    raise SystemExit(f"{error}: expected a positive PR number")
     return annotations
 
 
-def load_summaries(*, with_annotations=False):
-    """Summaries and optional annotations from the release. Empty if there is no release yet."""
+@contextmanager
+def _summary_directory(source=None):
+    """Read all assets from one snapshot, whether local or downloaded."""
+    if source:
+        yield source
+        return
     with tempfile.TemporaryDirectory() as tmp:
         try:
             sh("gh", "release", "download", TAG, "--repo", REPO, "--pattern", "*.json", "--dir", tmp)
         except subprocess.CalledProcessError as exc:
             if "release not found" in exc.stderr:
                 print(f"no {TAG} release to render", file=sys.stderr)
-                return ({}, []) if with_annotations else {}
+                yield None
+                return
             # Any other failure, such as an HTTP 500 on one asset, fails the step so the last good page stays up.
             sys.exit(f"downloading the {TAG} release failed: {exc.stderr.strip()}")
-        runs = read_summaries(tmp)
-        return (runs, read_annotations(tmp)) if with_annotations else runs
+        yield tmp
+
+
+def load_summaries(*, with_annotations=False):
+    """Main summaries and optional annotations from the release. Empty if there is no release yet."""
+    with _summary_directory() as directory:
+        if not directory:
+            return ({}, []) if with_annotations else {}
+        runs = read_summaries(directory)
+        return (runs, read_annotations(directory)) if with_annotations else runs
 
 
 def commits(a, b):
@@ -596,10 +708,19 @@ def file_rank(path, op, platform):
     """How directly `path` bears on `op` on `platform` (1 = its kernel); None if it cannot affect it."""
     arch, backend = PLATFORM_TARGET.get(platform, ("", ""))
     name = path.rsplit("/", 1)[-1]
-    kernel = re.match(r"third_party/tlx/ops/kernels/([^/]+)/", path)
+    kernel = re.match(r"third_party/tlx/ops/kernels/(?:fused/)?([^/]+)/", path)
     if kernel:
-        if kernel.group(1) != KERNEL_DIR.get(op) or any(a in name and a != arch
-                                                        for a in ARCH_TAGS) and arch not in name:
+        targets = ARCH_TAG.findall(name)
+        if targets and arch not in targets:
+            return None
+        directory = kernel.group(1)
+        if directory == "mm" and name in {"sm90.py", "gfx950.py", "_sm100_core.py"} and op == "addmm":
+            return 1
+        if directory == "mm" and name == "gfx950.py" and op == "moe":
+            return 1
+        if directory != KERNEL_DIR.get(op, op):
+            return None
+        if directory == "moe" and name != "__init__.py" and ("routing" in name) != (op == "moe_routing"):
             return None
         return 2 if "shape" in name else 1
     if path == "third_party/tlx/ops/kernels/_shape_suites.py":
@@ -607,8 +728,8 @@ def file_rank(path, op, platform):
     if path in DISPATCH:
         return 3
     if path.startswith("python/test/tlx_benchmark/"):
-        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (BENCH_SCRIPT.get(op),
-                                                                                     "conftest.py")
+        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (BENCH_SCRIPT.get(
+            op, "bench_norm.py" if op == "norm_fwd" else f"bench_{op}.py"), "conftest.py", "test_ops_perf.py")
         return 4 if harness else None
     if path.startswith(("third_party/nvidia/", "third_party/amd/")):
         return 5 if path.startswith(backend) else None
@@ -620,25 +741,116 @@ def file_rank(path, op, platform):
     return None
 
 
-def suspects(found, op, platform, signature):
-    """Commits that could explain `op` moving, by their most relevant file; ties keep git order (newest first).
+def suspect_rank(files, op, platform):
+    kernels = [f for f in files if f.startswith("third_party/tlx/ops/kernels/")]
+    if kernels and not any(file_rank(f, op, platform) for f in kernels):
+        files = [f for f in files if f != "third_party/tlx/ops/_catalog.py"]
+    return min((rank for f in files if (rank := file_rank(f, op, platform))), default=None)
 
-    A host-side change (same µs lost at every size) ranks dispatch and harness
-    above kernels. A _catalog.py edit that only registers other ops' or
-    arches' kernels is not taken as dispatch.
-    """
+
+def suspects(found, op, platform, signature):
+    """Rank matching commits, promoting dispatch and harness changes for host signatures."""
     ranked = []
     for c in found:
-        files = c["files"]
-        kernels = [f for f in files if f.startswith("third_party/tlx/ops/kernels/")]
-        if kernels and not any(file_rank(f, op, platform) for f in kernels):
-            files = [f for f in files if f != "third_party/tlx/ops/_catalog.py"]
-        ranks = [r for r in (file_rank(f, op, platform) for f in files) if r]
-        if ranks:
-            best = min(ranks)
+        best = suspect_rank(c["files"], op, platform)
+        if best:
             key = best - 3.5 if signature == "host" and best in (3, 4) else best
             ranked.append((key, {"sha": c["sha"], "title": c["title"], "pr": c["pr"], "area": AREA[best]}))
     return [c for _, c in sorted(ranked, key=lambda kc: kc[0])]
+
+
+def upstream_bundle(subject, body):
+    """A bundle is one commit, even when it picks dozens of upstream changes."""
+    if "[Cherry-pick][BUNDLE]" in subject:
+        picked = re.search(r"^Picked \((\d+)\):$", body, re.MULTILINE)
+        if picked:
+            return int(picked[1])
+    return None
+
+
+def investigation_data(branches):
+    """One commit graph for arbitrary run pairs. Store paths as per-operation ranks, not repeated file lists."""
+    platforms = collections.defaultdict(set)
+    revisions = set()
+    for branch in branches.values():
+        for gpu, data in branch.items():
+            platforms[gpu].update(key.split()[0] for key in data["keys"])
+            revisions.update(r["sha"] for r in data["runs"])
+    if not revisions:
+        return {}
+
+    def git(*args, stdin=None):
+        return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, errors="replace",
+                              input=stdin, check=True).stdout
+
+    try:
+        names = sorted(revisions)
+        resolved = git("cat-file", "--batch-check=%(objectname) %(objecttype)", stdin="\n".join(names) + "\n")
+        tips = {name: line.split()[0] for name, line in zip(names, resolved.splitlines()) if line.endswith(" commit")}
+        if not tips:
+            return {}
+        unique = sorted(set(tips.values()))
+        base = git("merge-base", "--octopus", *unique).strip() if len(unique) > 1 else unique[0]
+        log = git("log", "--topo-order", "--format=%x00%H%x09%P%x09%s%x1e%b%x1f", "--name-only", "--no-renames",
+                  *unique, "^" + base, "--")
+    except (OSError, subprocess.CalledProcessError):
+        return {}
+    manifests = {f"cmake/{name}-info.json" for name in LLVM_PINS}
+    pin_cache = {}
+
+    def active_pins(sha):
+        if sha not in pin_cache:
+            try:
+                files = set(git("ls-tree", "--name-only", sha, "--", *sorted(manifests)).splitlines())
+            except (OSError, subprocess.CalledProcessError):
+                return {"llvm": None, "amd-llvm": None}
+            prefix = "meta-" if "cmake/meta-llvm-info.json" in files else ""
+            values = {}
+            for component in ("llvm", "amd-llvm"):
+                name = prefix + component
+                if f"cmake/{name}-info.json" in files:
+                    value = llvm_pin(sha, name, full=True)
+                    values[component] = (name, value) if value else None
+            pin_cache[sha] = values
+        return pin_cache[sha]
+
+    commits_by_sha = {}
+    for chunk in log.split("\x00")[1:]:
+        first, rest = chunk.split("\x1f", 1)
+        header, body = first.split("\x1e", 1)
+        sha, parents, title = header.split("\t", 2)
+        files = rest.strip().splitlines()
+        pr = re.search(r"\(#(\d+)\)\s*$", title)
+        ranks = {}
+        for gpu, ops in platforms.items():
+            for op in sorted(ops):
+                rank = suspect_rank(files, op, gpu.lower())
+                if rank:
+                    ranks[f"{gpu}/{op}"] = rank
+        commits_by_sha[sha] = {
+            "parents": parents.split(), "title": title[:pr.start()].strip() if pr else title, "pr":
+            int(pr[1]) if pr else None, "ranks": ranks
+        }
+        row = commits_by_sha[sha]
+        if picked := upstream_bundle(title, body):
+            row["bundle"] = picked
+        if row["parents"] and manifests.intersection(files):
+            old = active_pins(row["parents"][0])
+            new = active_pins(sha)
+            unknown = {k for pins in (old, new) for k, value in pins.items() if value is None}
+            if unknown:
+                row["unknownPins"] = sorted(unknown)
+            row["pinChanges"] = sorted(k for k in (old.keys() | new.keys()) - unknown if old.get(k) != new.get(k))
+    commits_by_sha[base] = {"parents": [], "ranks": {}}
+    pins = {}
+    for sha in unique:
+        try:
+            manifests = git("ls-tree", "--name-only", sha, "--",
+                            *[f"cmake/{name}-info.json" for name in LLVM_PINS]).splitlines()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        pins[sha] = {name: llvm_pin(sha, name) for name in LLVM_PINS if f"cmake/{name}-info.json" in manifests}
+    return {"tips": tips, "commits": commits_by_sha, "pins": pins, "areas": AREA}
 
 
 def numa(night):
@@ -754,12 +966,11 @@ def ci_annotations(runs):
                 continue
             date = after["date"]
             for sha, subject, body, _ in changes:
-                picked = re.search(r"^Picked \((\d+)\):$", body, re.MULTILINE)
-                if "[Cherry-pick][BUNDLE]" in subject and picked:
+                if picked := upstream_bundle(subject, body):
                     pr = re.search(r"\(#(\d+)\)\s*$", subject)
                     record(("upstream", sha), platform, date, kind="upstream", title="Upstream Triton bundle",
                            label="BUNDLE", commit=sha, pr=int(pr.group(1)) if pr else None,
-                           detail=f"The measured wheel includes a bundle of {picked.group(1)} upstream changes.")
+                           detail=f"The measured wheel includes a bundle of {picked} upstream changes.")
             previous_pins, current_pins = pins(a, platform), pins(b, platform)
             for (component, old_file, old_pin), (_, new_file, new_pin) in zip(previous_pins, current_pins):
                 if not old_pin or not new_pin or (old_file, old_pin) == (new_file, new_pin):
@@ -1103,6 +1314,180 @@ def overview_svg(platforms):
     return "\n".join(parts)
 
 
+def _input_name(op, raw, attrs):
+    """Use the benchmark's shape and distinguishing options for the input picker."""
+    norm = attrs.get("input", "").split(":")
+    causal = "causal" if attrs.get("causal") == "True" else "noncausal"
+    tags = []
+    if op == "norm_fwd" and len(norm) == 6:
+        variant, kind, shape, mode, quant, jagged = norm
+        attrs["Function"] = {"layer": "LayerNorm", "rms": "RMSNorm", "softmax": "Softmax"}.get(kind, kind)
+        attrs["Shape"] = shape.replace("x", " × ")
+        name = f"{attrs['Function']} {attrs['Shape']}"
+        tags = [
+            x.replace("_", " ")
+            for x in (variant, mode, quant, jagged)
+            if x not in ("plain", "softmax", "default", "q1", "j0")
+        ]
+    elif {"M", "N", "K"} <= attrs.keys():
+        name = " × ".join(attrs[k] for k in ("M", "N", "K"))
+        if "sf_layout" in attrs:
+            tags.append(attrs["sf_layout"])
+    elif op == "mla_window_attn" and "seqs" in attrs:
+        name = f"{raw.split('x')[0]} tokens · {attrs['seqs']} sequences"
+    elif {"N_CTX", "Z", "H", "HEAD_DIM", "causal"} <= attrs.keys():
+        name = f"B{attrs['Z']} H{attrs['H']} D{attrs['HEAD_DIM']} · {attrs['N_CTX']} tokens · {causal}"
+    elif {"SEQLEN", "B", "H", "HEAD_DIM"} <= attrs.keys():
+        name = f"B{attrs['B']} H{attrs['H']} D{attrs['HEAD_DIM']} · length {attrs['SEQLEN']}"
+        if "causal" in attrs:
+            tags.append(causal)
+    elif {"model", "act"} <= attrs.keys():
+        name = f"{attrs['model']} · {attrs['act']}"
+    else:
+        shape = re.match(r"\d+(?:x\d+)*(?=x|$)", raw)
+        name = shape[0].replace("x", " × ") if shape else raw
+        tags = [attrs[k] for k in ("boundary", "layout", "flags", "ragged") if attrs.get(k)]
+    return " · ".join([name, *tags, attrs["dtype"].upper()])
+
+
+def _case_catalog(series):
+    """Assign each input one index across all branches of this GPU, even if it disappeared on main."""
+    keys = {}
+    indices = collections.defaultdict(dict)
+    for summaries in series.values():
+        for summary in summaries:
+            for op, result in summary["ops"].items():
+                for case in result["cases"]:
+                    label = f"{op} {case['direction']}"
+                    index = indices[label]
+                    identity = case["dtype"], case["key"]
+                    if identity in index:
+                        continue
+                    j = index[identity] = str(len(index))
+                    meta = keys.setdefault(
+                        label,
+                        {"ref": result.get("ref") or "", "names": {}, "attrs": {}, "original": {}, "caseKeys": {}})
+                    raw = case["key"].removesuffix("/bwd").rsplit("/", 1)[-1]
+                    attrs = {k: str(v) for k, v in case["params"].items()}
+                    attrs["dtype"] = case["dtype"].lower()
+                    meta["names"][j] = _input_name(op, raw, attrs)
+                    meta["attrs"][j] = attrs
+                    meta["original"][j] = f"{raw} · {attrs['dtype']}"
+                    meta["caseKeys"][j] = case["key"]
+    for meta in keys.values():
+        counts = collections.Counter(meta["names"].values())
+        for j, name in meta["names"].items():
+            if counts[name] > 1:
+                attrs = meta["attrs"][j]
+                details = " · ".join(f"{k}={attrs[k]}" for k in ("strides", "bias", "WINDOW", "res") if k in attrs)
+                meta["names"][j] = name + " · " + (details or f"case {int(j) + 1}")
+    return keys, indices
+
+
+def _positive(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
+def cache_flush(summary):
+    if "cache_flush" in summary:
+        return summary["cache_flush"]
+    # Legacy main summaries predate the field. This commit switched both drivers to a read flush.
+    try:
+        result = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", "2d2b24e9400d22a3e0988e0d361233255fb9b550", summary["sha"]],
+            cwd=REPO_ROOT, capture_output=True)
+    except OSError:
+        return "unknown"
+    return {0: "read", 1: "write"}.get(result.returncode, "unknown")
+
+
+def _branch_runs(summaries, indices, *, main):
+    # The detector imports read_summaries from this module. Only rendering needs its timing and reliability rules.
+    import tlx_ops_bench_regressions as detector
+
+    def window_median(window, today):
+        if len(window) == detector.BASELINE_SAMPLES and (today - window[0][0]).days <= detector.MAX_AGE_DAYS:
+            return statistics.median(value for _, value in window)
+        return None
+
+    history = collections.defaultdict(lambda: collections.deque(maxlen=detector.BASELINE_SAMPLES))
+    peaks = {}
+    runs = []
+    for summary in summaries:
+        date = summary["date"]
+        today = detector.day(date)
+        flush = cache_flush(summary) if main else summary.get("cache_flush", "unknown")
+        source = summary.get("backfill") if not main else None
+        backfill = isinstance(source, dict)
+        mode = detector.regime(summary), flush, backfill, bool(backfill and source.get("ungoverned"))
+        ops, refs = {}, {}
+        for op, result in summary["ops"].items():
+            refs[op] = result.get("ref")
+            for case in result["cases"]:
+                label = f"{op} {case['direction']}"
+                j = indices[label][case["dtype"], case["key"]]
+                key = label, j, mode
+                past = history[key]
+                best = peaks.get(key)
+                recent = window_median(past, today)
+                status = STATUS_CODE.get(case["status"], "e")
+                throughput = _positive(case.get("tlx_tflops")) if status != "e" else None
+                speedup = _positive(case.get("speedup")) if throughput else None
+                ref = _positive(case.get("ref_tflops"))
+                noisy = not detector.reliable(case) if throughput else status == "n"
+                ops.setdefault(label, {})[j] = [throughput, speedup, int(noisy), status, ref, best, recent]
+                # A run can contribute to future baselines, never to its own. Keep peaks after the window expires.
+                if throughput and not noisy:
+                    past.append((today, throughput))
+                    median = window_median(past, today)
+                    if median is not None and (best is None or median > best):
+                        peaks[key] = median
+        run = {k: summary.get(k) for k in ("date", "sha", "timing", "torch", "runtime", "ci", "governed", "gpu")}
+        run.update(id=date if main else f"{summary['run_id']}.{summary['run_attempt']}",
+                   timestamp=today.isoformat() if main else summary["timestamp"], cache_flush=flush, env=numa(summary)
+                   or "NUMA unknown", driver=summary.get("driver") or "not recorded", ops=ops, refs=refs)
+        if not main:
+            # A bare Actions link opens the latest attempt, which may have produced no valid measurements.
+            url = f"https://github.com/{REPO}/actions/runs/{summary['run_id']}"
+            if run["ci"]["run"] == url:
+                run["ci"] = {**run["ci"], "run": f"{url}/attempts/{summary['run_attempt']}"}
+        if backfill:
+            # The push timestamp identifies the revision, not when the local GPU ran it.
+            run["backfill"] = {k: source.get(k) for k in ("measurement", "measured_at", "ungoverned")}
+        failed = {
+            op: result.get("reason") or "No measurement"
+            for op, result in summary["ops"].items()
+            if result.get("failed") and not result["cases"]
+        }
+        if failed:
+            run["failed"] = failed
+        runs.append(run)
+    return runs
+
+
+def branch_data(runs, pushes):
+    """Share case indices across branches but never mix their measurement histories."""
+    by_gpu = collections.defaultdict(dict)
+    for platform, nights in runs.items():
+        for night in nights:
+            _validate_run(night)
+        by_gpu[platform]["main"] = sorted(nights, key=lambda n: n["date"])
+    for branch, platforms in sorted(pushes.items()):
+        for platform, summaries in platforms.items():
+            # read_push_summaries orders valid runs by UTC timestamp, then numeric run ID.
+            # Keep one whole revision per date before limiting history or indexing cases.
+            daily = {summary["date"]: summary for summary in summaries}
+            by_gpu[platform][branch] = list(daily.values())[-60:]
+    branches = {"main": {}}
+    for platform, series in sorted(by_gpu.items()):
+        keys, indices = _case_catalog(series)
+        for branch, summaries in series.items():
+            branches.setdefault(branch, {})[platform.upper()] = {
+                "keys": keys, "runs": _branch_runs(summaries, indices, main=branch == "main")
+            }
+    return branches
+
+
 def page_data(runs):
     """The page's data, compacted: each case's description once per op, then per night only the numbers.
 
@@ -1227,14 +1612,22 @@ def report(args):
 
 
 def render(args):
-    if args.source:
-        runs = read_summaries(args.source)
-        annotations = read_annotations(args.source) if os.path.exists(os.path.join(args.source, ANNOTATIONS)) else []
-    else:
-        runs, annotations = load_summaries(with_annotations=True)
-    payload = page_data(runs)
-    payload["annotations"] = [*annotations, *ci_annotations(runs)]
-    data = json.dumps(payload, separators=(",", ":")).replace("</", "<\\/")
+    runs, pushes, annotations = {}, {}, []
+    with _summary_directory(args.source) as directory:
+        if directory:
+            runs = read_summaries(directory)
+            if not args.source:
+                download_push_summaries(directory)
+            pushes = read_push_summaries(directory)
+            if not args.source or os.path.exists(os.path.join(directory, ANNOTATIONS)):
+                annotations = read_annotations(directory)
+    # Keep page_data available to Python consumers without embedding a second copy of main's measurements.
+    payload = {
+        "repo": REPO, "tag": TAG, "branches": branch_data(runs, pushes), "overview": overview_data(runs), "annotations":
+        [*annotations, *ci_annotations(runs)]
+    }
+    payload["investigation"] = investigation_data(payload["branches"])
+    data = json.dumps(payload, separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
     with open(TEMPLATE) as fh:
         page = fh.read()
     if page.count("/*__DATA__*/null") != 1:
@@ -1245,7 +1638,8 @@ def render(args):
     out = os.path.join(args.outdir, "index.html")
     with open(out, "w") as fh:
         fh.write(page.replace("/*__DATA__*/null", data))
-    print(f"rendered {sum(len(n) for n in runs.values())} run(s), {len(data) // 1024} KB of data -> {out}")
+    count = sum(len(gpu["runs"]) for branch in payload["branches"].values() for gpu in branch.values())
+    print(f"rendered {count} run(s), {len(data) // 1024} KB of data -> {out}")
 
 
 def main():

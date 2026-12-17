@@ -2,7 +2,7 @@ name: Install torchao
 description: Install nightly torchao for NVIDIA or AMD and verify its MXFP8 quantization API.
 inputs:
   platform:
-    description: "h100 or b200 for CUDA 13.4; mi350 or amd for ROCm 7.2"
+    description: "h100 or b200 for CUDA 13.4; mi350, mi300 or amd for ROCm 7.2"
     required: true
   python:
     description: Python executable in the target environment; uv must be available
@@ -30,7 +30,7 @@ runs:
         set -eo pipefail
         case "${TORCHAO_PLATFORM}" in
           h100|b200) TORCHAO_INDEX=cu134 ;;
-          mi350|amd) TORCHAO_INDEX=rocm7.2 ;;
+          mi350|mi300|amd) TORCHAO_INDEX=rocm7.2 ;;
           *) echo "Unsupported torchao platform: ${TORCHAO_PLATFORM}" >&2; exit 1 ;;
         esac
         if [[ -n "${TORCHAO_SETUP_SCRIPT}" ]]; then
