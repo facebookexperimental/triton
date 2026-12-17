@@ -22,6 +22,7 @@ Input generation, FP8 quantization, cache packing and the independent
 CPU float64 correctness gate run outside timing. The measured call includes the public
 operator's attention and split merge. Useful KV TB/s counts unique active K/V
 bytes per call; warm-cache throughput is not measured physical HBM bandwidth.
+Useful TFLOP/s counts QK and PV work over visible query/key pairs.
 """
 import argparse
 import json
@@ -189,7 +190,18 @@ def main():
                     diagnostics = dict(partition_ctas=total, nonempty_partition_ctas=nonempty,
                                        empty_partition_ctas=total - nonempty)
             if config.get('split_chunk'):
-                diagnostics['active_splits_per_sequence'] = [n // tasks_per_seq for n in sequence_work]
+                if a.query_length == 1:
+                    active_counts = [n // tasks_per_seq for n in sequence_work]
+                else:
+                    # SBD has no packed work grid or single-token split budget.
+                    # Keep this analytical count aligned with _active_split_count.
+                    capacity = config['num_splits']
+                    short_capacity = config.get('short_splits', capacity)
+                    active_counts = [
+                        min(short_capacity if n < 32768 else capacity, max(1, triton.cdiv(n, config['split_chunk'])))
+                        for n in active_lengths
+                    ]
+                diagnostics['active_splits_per_sequence'] = active_counts
             measurements.append(
                 dict(
                     call=call, max_context_len=context_bound, requested_splits=splits, selected_config=config,
@@ -203,13 +215,21 @@ def main():
         order = measurements[round_id % len(measurements):] + measurements[:round_id % len(measurements)]
         for item in order:
             item['rounds_us'].append(triton.testing.do_bench_cudagraph(item['call'], rep=100) * 1000)
-    useful_bytes = 2 * sum(min(n, a.window or n) for n in active_lengths) * a.kv_heads * a.dim
+    useful_bytes = 2 * sum(min(n, a.window + a.query_length - 1) if a.window else n
+                           for n in active_lengths) * a.kv_heads * a.dim
+    visible_pairs = 0
+    for n in active_lengths:
+        for qi in range(a.query_length):
+            visible = n if a.noncausal else max(0, n - a.query_length + qi + 1)
+            visible_pairs += min(visible, a.window) if a.window else visible
+    useful_flops = 4 * a.heads * a.dim * visible_pairs
     for item in measurements:
         del item['call']
         item['warm_graph_us'] = statistics.median(item['rounds_us'])
         item['useful_kv_tb_per_s'] = useful_bytes / (item['warm_graph_us'] * 1e6)
+        item['useful_tflops'] = useful_flops / (item['warm_graph_us'] * 1e6)
     result = dict(op='paged_attention_decode_fp8', workload=vars(a), active_lengths=active_lengths,
-                  useful_kv_bytes=useful_bytes, allocated_kv_bytes=kp.numel() + vp.numel(),
+                  useful_kv_bytes=useful_bytes, useful_flops=useful_flops, allocated_kv_bytes=kp.numel() + vp.numel(),
                   block_table_shape=list(table.shape), results=measurements)
     # Preserve the original single-case JSON fields for benchmark consumers.
     if len(measurements) == 1:

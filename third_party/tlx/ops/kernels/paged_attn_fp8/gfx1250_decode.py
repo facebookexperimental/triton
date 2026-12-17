@@ -43,8 +43,11 @@ write output directly; ``_merge`` skips these requests and reads only active
 FP32 partials for the others. Prefix scans cover at most 64 requests, and a
 device reduction divides a parallelism budget among requests worth splitting.
 Small active merges use a compact reduction tile; large merges stay vectorized.
-Reserved workspace capacity still covers the configured bound. Explicit split overrides, windows and multi-query calls
-retain the fixed plan; single-request scheduling is unchanged.
+Reserved workspace capacity still covers the configured bound. Measured BF16-Q
+16Q/2KV, D64, page64 q7/q8 global plans also trim active partitions using device
+lengths; their chunk sizes preserve parallelism for sparse batches and reduce
+merge traffic for larger batches. Explicit split overrides, windows and other
+multi-query geometries retain fixed plans. The single-token policy is unchanged.
 
 All paths retain per-head scaling and produce BF16 output before projection;
 this is plain FP8, not E8M0 block-scaled MXFP8.
@@ -261,11 +264,20 @@ def _pair_window_value(q, K, V, BT, seq, bst, kvh, length, qk_scale, vs, D: tl.c
 
 
 @triton.jit
-def _active_split_count(length, capacity: tl.constexpr, chunk: tl.constexpr, budget=None):
+def _active_split_count(length, capacity: tl.constexpr, chunk: tl.constexpr, budget=None, QLEN: tl.constexpr = 1,
+                        SHORT_SPLITS: tl.constexpr = 0):
     # A device-side scalar per sequence, shared by attention and merge. Empty
     # requests retain one partition so they write a deterministic zero output.
     if chunk > 0:
-        count = tl.where(length <= 512, 1, tl.minimum(capacity, tl.cdiv(length, chunk)))
+        if QLEN == 1:
+            count = tl.where(length <= 512, 1, tl.minimum(capacity, tl.cdiv(length, chunk)))
+        else:
+            # SBD already groups several query rows per CTA. Keep enough page
+            # partitions for short sparse batches, including one for empties.
+            count = tl.minimum(capacity, tl.maximum(1, tl.cdiv(length, chunk)))
+            # The 32K boundary matches the host capacity policy below.
+            if SHORT_SPLITS > 0:
+                count = tl.minimum(count, tl.where(length < 32768, SHORT_SPLITS, capacity))
         if budget is not None:
             count = tl.minimum(count, budget)
         # Count is bounded by the small static split capacity, regardless of
@@ -334,6 +346,7 @@ def _matrix_decode(
     MAPPED_KV_HEAD=None,
     MAPPED_SPLIT=None,
     SPLIT_BUDGET=None,
+    SHORT_SPLITS: tl.constexpr = 0,
 ):
     task = tl.program_id(0) if MAPPED_TASK is None else MAPPED_TASK
     kvh = tl.program_id(1) if MAPPED_KV_HEAD is None else MAPPED_KV_HEAD
@@ -341,7 +354,7 @@ def _matrix_decode(
     seq = task // ROW_BLOCKS
     row_block = task % ROW_BLOCKS
     length = tl.load(LEN + seq)
-    active_splits = _active_split_count(length, SPLITS, SPLIT_CHUNK, SPLIT_BUDGET)
+    active_splits = _active_split_count(length, SPLITS, SPLIT_CHUNK, SPLIT_BUDGET, QLEN, SHORT_SPLITS)
     # This predicate is uniform across the logical block. Inactive partitions
     # skip Q/scales, descriptors, LDS setup and stores; merge uses the same count.
     if SPLIT_CHUNK == 0 or split < active_splits:
@@ -371,7 +384,18 @@ def _matrix_decode(
             begin = tl.maximum(0, min_pos + 1 - WINDOW)
         if TDM:
             begin = begin // PAGE_SIZE * PAGE_SIZE
-        span = tl.cdiv(tl.maximum(0, end - begin), active_splits * BN) * BN
+        if QLEN > 1 and SPLIT_CHUNK > 0:
+            tl.static_assert(WINDOW == 0 and SPLIT_CHUNK % BN == 0)
+            # If capacity is not filled, one chunk per active split covers the
+            # context. Otherwise divide by the static capacity. This avoids a
+            # dynamic division while keeping attention and merge counts equal.
+            span = tl.cdiv(tl.maximum(0, end - begin), SPLITS * BN) * BN
+            if SHORT_SPLITS > 0:
+                short_span = tl.cdiv(tl.maximum(0, end - begin), SHORT_SPLITS * BN) * BN
+                span = tl.where(length < 32768, short_span, span)
+            span = tl.maximum(SPLIT_CHUNK, span)
+        else:
+            span = tl.cdiv(tl.maximum(0, end - begin), active_splits * BN) * BN
         lo = begin + split * span
         hi = tl.minimum(lo + span, end)
         m = tl.full((BM, ), -float("inf"), tl.float32)
@@ -482,7 +506,7 @@ def _matrix_decode(
             m = next_m
         numerator_scale: tl.constexpr = 1.0 if PRECISE_PV else 1.0 / 32768.0
         value = acc * (vs * numerator_scale) / tl.maximum(l[:, None], 1.0e-20)
-        if SPLITS == 1 or (SPLIT_CHUNK > 0 and active_splits == 1):
+        if SPLITS == 1 or (QLEN == 1 and SPLIT_CHUNK > 0 and active_splits == 1):
             tl.store(OUT + (token[:, None] * HQ + head[:, None]) * D + d[None, :], value, row_valid[:, None])
         else:
             offset = ((token[:, None] * HQ + head[:, None]) * SPLITS + split) * D + d[None, :]
@@ -621,23 +645,26 @@ def _merge_values(PART, LSE, OUT, row, active_splits, D: tl.constexpr, SPLITS: t
 @triton.jit
 def _merge(PART, LSE, OUT, LEN, HQ: tl.constexpr, D: tl.constexpr, SPLITS: tl.constexpr, BS: tl.constexpr,
            BD: tl.constexpr, SPLIT_CHUNK: tl.constexpr = 0, BATCH: tl.constexpr = 0, SEQUENCES: tl.constexpr = 0,
-           HEAD_TASKS: tl.constexpr = 0, TARGET: tl.constexpr = 0):
+           HEAD_TASKS: tl.constexpr = 0, TARGET: tl.constexpr = 0, QLEN: tl.constexpr = 1,
+           SHORT_SPLITS: tl.constexpr = 0):
     row = tl.program_id(0)
     active_splits = SPLITS
     if SPLIT_CHUNK > 0:
-        seq = row // HQ
+        seq = row // (HQ * QLEN)
         length = tl.load(LEN + seq)
         active_splits = 1
-        if length > 512:
+        if QLEN > 1 or length > 512:
             if TARGET > 0:
                 ids = seq // SEQUENCES * SEQUENCES + tl.arange(0, SEQUENCES)
                 lengths = tl.load(LEN + ids, ids < BATCH, other=0)
                 budget = _split_budget(lengths, HEAD_TASKS, TARGET)
                 active_splits = _active_split_count(length, SPLITS, SPLIT_CHUNK, budget)
             else:
-                active_splits = _active_split_count(length, SPLITS, SPLIT_CHUNK)
-    # One-partition sequences were written directly by the attention kernel.
-    if SPLIT_CHUNK == 0 or active_splits > 1:
+                active_splits = _active_split_count(length, SPLITS, SPLIT_CHUNK, QLEN=QLEN, SHORT_SPLITS=SHORT_SPLITS)
+    # Single-token, one-partition sequences were written directly by attention.
+    # SBD always uses FP32 partials when capacity > 1: eliminating its direct
+    # output branch reduces register pressure in the attention loop.
+    if SPLIT_CHUNK == 0 or QLEN > 1 or active_splits > 1:
         if SPLIT_CHUNK > 0 and BS > 32:
             # Small active counts need a small reduction tile even when the
             # graph reserved hundreds of partitions. Keep large merges vectorized.
@@ -651,7 +678,7 @@ def _merge(PART, LSE, OUT, LEN, HQ: tl.constexpr, D: tl.constexpr, SPLITS: tl.co
 
 def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, window_size, sm_scale, num_splits,
            variant, out=None, workspace=None, block_n=64, block_m=16, num_warps=4, prefetch_pair=True, split_chunk=0,
-           partition_grid=0, sequence_group=0, split_target=0):
+           partition_grid=0, sequence_group=0, split_target=0, short_splits=0):
     """Launch the selected matrix/vector path or an eligible window fast path.
 
     The window branches below are specializations of matrix_tdm_flat, not
@@ -726,12 +753,14 @@ def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, wi
                 vload, q.dtype == torch.float8_e4m3fn, fp8_qk, prefetch_pair_enabled, split_chunk, partition_grid,
                 sequence_group, split_target, num_warps=num_warps, matrix_instr_nonkdim=16)
         else:
-            _matrix_decode[(tokens // query_length * rows, hkv, num_splits)](
-                q, k, v, ks, vs, q_scale if q_scale is not None else ks, table, lengths, mid, lse, out, *strides,
-                sm_scale, dim, heads, group, query_length, page_size, num_splits, block_m, block_n,
-                q.dtype == torch.float8_e4m3fn, causal, window_size, rows, fp8_qk,
-                variant == "matrix_precise", variant == "matrix_tdm_flat", k.shape[0], kload, vload, single_tile,
-                prefetch_pair_enabled, split_chunk, num_warps=num_warps, matrix_instr_nonkdim=16)
+            _matrix_decode[(tokens // query_length * rows, hkv,
+                            num_splits)](q, k, v, ks, vs, q_scale if q_scale is not None else ks, table, lengths, mid,
+                                         lse, out, *strides, sm_scale, dim, heads, group, query_length, page_size,
+                                         num_splits, block_m, block_n, q.dtype == torch.float8_e4m3fn, causal,
+                                         window_size, rows, fp8_qk, variant == "matrix_precise",
+                                         variant == "matrix_tdm_flat", k.shape[0], kload, vload, single_tile,
+                                         prefetch_pair_enabled, split_chunk, SHORT_SPLITS=short_splits,
+                                         num_warps=num_warps, matrix_instr_nonkdim=16)
     if num_splits > 1:
         # Dimension tiles spread sparse merges across more CUs. D64 needs
         # enough partitions to amortize the extra workgroup setup.
@@ -739,7 +768,7 @@ def decode(q, k, v, lengths, table, ks, vs, *, q_scale, query_length, causal, wi
                          (dim == 128 or dim == 64 and query_length == 1 and group > 1 and num_splits >= 128)) else dim
         _merge[(tokens * heads, triton.cdiv(dim, merge_d))](
             mid, lse, out, lengths, heads, dim, num_splits, triton.next_power_of_2(num_splits), merge_d, split_chunk,
-            tokens, sequence_group, hkv * triton.cdiv(group, 16), split_target,
+            tokens, sequence_group, hkv * triton.cdiv(group, 16), split_target, query_length, short_splits,
             num_warps=(1 if num_splits * merge_d <= 8192 else 4 if num_splits * merge_d <= 32768 else 8))
     return out
 
@@ -753,8 +782,9 @@ def _select_decode_config(q, key_cache, *, max_context_len, query_length=1, wind
     masked matrix loads. Window specializations are chosen in decode after
     this policy establishes a one-split matrix configuration. Shapes outside
     the measured families retain heuristic scheduling; model metadata is
-    never inferred. For automatic batched single-token packed decode, the bound
-    sets partition capacity while actual device lengths determine active work.
+    never inferred. For automatic batched single-token packed decode and
+    the tuned BF16-Q SBD family, the bound sets partition capacity while
+    actual device lengths determine active work.
     An explicit num_splits retains a fixed split plan.
     """
     tokens, heads, dim = q.shape
@@ -813,6 +843,38 @@ def _select_decode_config(q, key_cache, *, max_context_len, query_length=1, wind
     else:
         cfg = dict(variant="matrix", block_n=32, block_m=16, num_warps=4,
                    num_splits=min(128, triton.cdiv(effective, 128)))
+    # Measured BF16-Q/FP8-KV SBD family. Power-of-two batch buckets avoid
+    # changing the target for every serving batch size. Long contexts
+    # need more independent CTAs; windows need less scratch/merge traffic.
+    # Intermediate batches retain the original long-global plan: reserving
+    # more partitions regresses short requests in a large captured graph.
+    if (q.dtype == torch.bfloat16 and heads == 16 and kv_heads == 2 and dim == 64 and page_size == 64
+            and query_length in (7, 8) and max_context_len >= 8192 and window_size in (0, 2048)
+            and 8 * query_length <= tokens <= 128 * query_length and
+        (window_size or effective < 32768 or triton.next_power_of_2(tokens // query_length) == tokens // query_length)):
+        batch = tokens // query_length
+        if window_size:
+            target = 256 if batch <= 16 else 512 if batch <= 64 else 1024
+            cap = 32
+        else:
+            target = (1024 if batch <= 16 else 2048) if effective >= 32768 else (512 if batch <= 32 else 1024)
+            cap = 256 if effective >= 32768 else 128
+        splits = min(triton.cdiv(effective, page_size), cap, max(1, target // (2 * triton.next_power_of_2(batch))))
+        previous_splits = cfg["num_splits"]
+        if window_size and batch > 8:
+            # Keep the existing window plan where reducing parallelism loses.
+            splits = max(splits, previous_splits)
+        cfg["num_splits"] = splits
+        # Capture reserves capacity for the bound. Actual device lengths
+        # trim short requests; larger batches need fewer partitions per token.
+        # Unchanged capacities retain the lean fixed plan. A shorter live
+        # context uses the short-context budget even in a long captured graph.
+        if window_size == 0 and num_splits is None and splits > previous_splits:
+            cfg["split_chunk"] = 64 if batch <= 16 else 256 if batch <= 64 else 512
+            short_capacity = min(splits, 128,
+                                 max(1, (512 if batch <= 32 else 1024) // (2 * triton.next_power_of_2(batch))))
+            if short_capacity < splits:
+                cfg["short_splits"] = short_capacity
     # Tiny grouped D64 grids benefit from their existing page parallelism;
     # adapting the two-request control costs more than its small merge saves.
     tiny_grouped = dim == 64 and tokens * kv_heads * triton.cdiv(group, 16) <= 4
