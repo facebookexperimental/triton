@@ -457,31 +457,30 @@ def _random_operands(M, N, K):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
-@pytest.mark.parametrize("M,N,K,split_k", [
+@pytest.mark.parametrize("space,M,N,K,split_k", [
     # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
-    (4096, 4096, 384, 1),
-    (4096, 2048, 1280, 2),
-    (4096, 2048, 1664, 4),
+    ("heuristic", 4096, 4096, 384, 1),
+    ("heuristic", 4096, 2048, 1280, 2),
+    ("heuristic", 4096, 2048, 1664, 4),
     # Unfused split-K.
-    (4096, 2048, 2048, 8),
+    ("heuristic", 4096, 2048, 2048, 8),
     # Stream-K.
-    (2048, 4096, 8192, 1),
+    ("heuristic", 2048, 4096, 8192, 1),
     # 256x128 kernel: the main loop alone, an odd tail tile plus an extra one,
     # an extra tile under fused split-K, and unfused split-K.
-    (2048, 512, 6144, 1),
-    (256, 128, 896, 2),
-    (512, 384, 3200, 4),
-    (1024, 640, 4224, 8),
+    ("heuristic", 2048, 512, 6144, 1),
+    ("heuristic", 256, 128, 896, 2),
+    ("heuristic", 512, 384, 3200, 4),
+    ("heuristic", 1024, 640, 4224, 8),
     # Native kernel, with 128- and 64-deep K tiles.
-    (128, 256, 640, 4),
-    (192, 320, 704, 1),
+    ("heuristic", 128, 256, 640, 4),
+    ("heuristic", 192, 320, 704, 1),
+    # The full space selects native configs and requires K divisible by 128.
+    ("full", 128, 256, 640, 4),
 ])
-@pytest.mark.parametrize("space", ["heuristic", "full"])
 def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k, space):
-    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _interwave_block_n, mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
 
-    if space == "full" and (K % 128 or _interwave_block_n(M, N, K, split_k) is not None):
-        pytest.skip("space only selects the native kernel's config, and 'full' needs K % 128 == 0")
     a, sa, b, sb = _random_operands(M, N, K)
     natural = mm_mxfp6(a, sa, b, sb, space=space, split_k=split_k)
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
