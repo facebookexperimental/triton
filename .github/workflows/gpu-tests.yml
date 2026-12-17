@@ -50,7 +50,8 @@ on:
 permissions:
   contents: read
 
-# A new push to a PR cancels its older run; pushes to main and scheduled runs always finish.
+# A new push to a PR cancels its older run, and so does closing the PR (gpu-tests-cancel-on-close.yml joins this
+# group); pushes to main and scheduled runs always finish.
 concurrency:
   group: gpu-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}

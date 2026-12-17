@@ -236,9 +236,8 @@ def _test_jobs(run):
 
 
 def gpu_minutes(run):
-    """GPU runner time of a run's jobs that ran. A skipped job used no runner, and GitHub can give it a started_at
-    after its completed_at."""
-    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if j["conclusion"] != "skipped")
+    """GPU runner time of a run's jobs that held a runner."""
+    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if _ran(j))
 
 
 def step_result(job, step):
@@ -787,7 +786,8 @@ def _outcome_days(gpu_runs, days, outcome, minutes):
 
 
 def _ran(j):
-    """A GPU job that held a runner: it started and ran steps (a skipped job has none)."""
+    """A GPU job that held a runner: it started and ran steps. A skipped job has no steps. Neither does a job cancelled
+    while it waited for a runner, though GitHub sets that job's started_at to the time it was queued."""
     return j["conclusion"] != "skipped" and j.get("steps") and j.get("started_at") and j.get(
         "completed_at") and j["started_at"] < j["completed_at"]
 
@@ -944,7 +944,7 @@ def ops_view(runs, asof):
             gpu_runs, days, lambda r, g=g: gpu_outcome(r, g), lambda r, g=g: sum(
                 mins(j["started_at"], j["completed_at"])
                 for gg, j in _gpu_jobs(r)
-                if gg == g and j["conclusion"] != "skipped"))
+                if gg == g and _ran(j)))
         for g in GPUS
     }
 

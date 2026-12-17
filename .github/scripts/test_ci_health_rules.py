@@ -906,3 +906,15 @@ def test_occupancy_calls_waiting_capacity_bound_only_when_every_runner_is_busy()
     assert g["pool"][cell(10, 0)] == 2
     assert (g["wfull"][cell(10, 0)], g["wpart"][cell(10, 0)]) == (13, 0)
     assert (g["wfull"][cell(11, 0)], g["wpart"][cell(11, 0)]) == (0, 13)
+
+
+def test_a_job_cancelled_before_it_started_used_no_runner_time():
+    # A job cancelled while it waited for a runner never had one, though GitHub sets its started_at to the time it was
+    # queued. It adds no GPU hours, overall or per GPU, and the Runs charts leave out a run in which no GPU job started.
+    # Realistic break: counting the time it waited as runner time, which showed a day a pool was offline as hundreds of
+    # cancelled GPU hours.
+    never_ran = {**tlx(), "conclusion": "cancelled", "steps": [], "completed_at": "2026-10-12T05:00:00Z"}
+    stopped = {**tlx(), "conclusion": "cancelled"}
+    o = r.ops_view([push(0, never_ran, conclusion="cancelled"), push(1, stopped, conclusion="cancelled")], stamp(23))
+    for view in (o, o["by_gpu"]["B200"]):
+        assert (view["gpu_hours"][-1]["cancelled"], view["runs"][-1]["cancelled"]) == (0.2, 1)

@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -1326,3 +1327,31 @@ def test_only_pull_requests_stop_at_the_first_failure(monkeypatch, event, stops)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     run_selected_tests.main()
     assert ("--maxfail=1" in calls[0]) == stops
+
+
+def render(text, context):
+    """A workflow string with its ${{ }} expressions evaluated (github context names, literals, &&, ||)."""
+
+    def evaluate(expression):
+        expression = re.sub(r"\bgithub\.[\w.]+", lambda match: repr(context[match.group()]), expression)
+        expression = expression.replace("&&", " and ").replace("||", " or ")
+        return eval(expression, {"__builtins__": {}})
+
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate(match.group(1))), text, flags=re.S)
+
+
+def test_closing_a_pr_cancels_its_gpu_tests_run():
+    # A closed PR's run would keep its place in the GPU queues to test a change that has either landed, so main's runs
+    # test it, or been dropped. The close run joins the PR's concurrency group in gpu-tests.yml, which cancels that run.
+    # The close workflow's pull_request_target runs get the repository's secrets and token for any PR, forks included,
+    # so the workflow must stay unprivileged. Realistic breaks: the two groups drifting apart, or the close run gaining
+    # permissions or running PR code.
+    cancel = yaml.load((ROOT / ".github/workflows/gpu-tests-cancel-on-close.yml").read_text(), Loader=yaml.BaseLoader)
+    full = yaml.load((ROOT / ".github/workflows/gpu-tests.yml").read_text(), Loader=yaml.BaseLoader)
+    assert cancel["on"] == {"pull_request_target": {"types": ["closed"]}}
+    context = {"github.event.pull_request.number": "123", "github.run_id": "9"}
+    assert render(cancel["concurrency"]["group"], context) == render(full["concurrency"]["group"], context)
+    assert cancel["concurrency"]["cancel-in-progress"] == "true" and cancel["permissions"] == {}
+    assert all("permissions" not in job for job in cancel["jobs"].values())
+    steps = [step for job in cancel["jobs"].values() for step in job["steps"]]
+    assert all("uses" not in step and "${{" not in step["run"] for step in steps)

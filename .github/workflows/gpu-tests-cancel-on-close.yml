@@ -1,0 +1,27 @@
+name: Cancel GPU tests of a closed PR
+# Joining the PR's concurrency group in gpu-tests.yml cancels its GPU tests run. GitHub scopes concurrency groups to
+# the repository, not the workflow. Unlike pull_request, pull_request_target also runs for a PR that conflicts with
+# its base.
+# INVARIANT: a pull_request_target run gets the repository's secrets and token for any PR, forks included, so the job
+# must check out nothing, keep no token permissions, and use only the PR number.
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+concurrency:
+  group: gpu-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancel:
+    if: github.repository_owner == 'facebookexperimental'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          echo "PR ${PR_NUMBER} is closed; any GPU tests run still queued or running for it is cancelled."
