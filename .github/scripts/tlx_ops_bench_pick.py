@@ -11,7 +11,7 @@ import re
 import subprocess
 import urllib.parse
 
-PLATFORMS = ("b200", "h100", "mi350")
+PLATFORMS = ("b200", "h100", "mi350", "mi300")
 VERDICTS = ("success", "failure", "timed_out")
 REPO = os.environ.get("GH_REPO", "facebookexperimental/triton")
 

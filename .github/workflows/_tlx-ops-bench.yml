@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       platform:
-        description: "b200 | h100 | mi350; scopes artifact names and issue titles"
+        description: "b200 | h100 | mi350 | mi300; scopes artifact names and issue titles"
         required: true
         type: string
       runner:
@@ -83,13 +83,22 @@ jobs:
         uses: ./.ci/.github/actions/setup-test-env
         with:
           backend: ${{ contains(inputs.torch_index, 'rocm') && 'rocm' || 'cuda' }}
-          arch: ${{ inputs.platform == 'mi350' && 'gfx950' || '' }}
+          arch: ${{ inputs.platform == 'mi350' && 'gfx950' || inputs.platform == 'mi300' && 'gfx942' || '' }}
           torch: torch==${{ env.TORCH_VERSION }}
           torch-index-url: ${{ inputs.torch_index }}
           # torchao: flash_attn_mxfp8 quantizes its inputs with it.
           packages: numpy pytest pytest-timeout torchao
           # Keep the release torch on its bundled ROCm libraries.
           rocm-lib-path: ""
+          # On ROCm, Check AMD GPU below makes the first GPU call, with a timeout.
+          verify-gpu: ${{ !contains(inputs.torch_index, 'rocm') }}
+      - name: Check AMD GPU
+        id: gpu_health
+        # A hung GPU fails the job here within minutes, reported as runner
+        # health, instead of holding the runner for the job's 3 hours.
+        if: contains(inputs.torch_index, 'rocm')
+        timeout-minutes: 4
+        run: timeout 180 python -c 'import torch; torch.zeros(1, device="cuda"); torch.cuda.synchronize()'
       # Triton finds libcuda through the linker cache, which is stale on the
       # linux-gcp-h100 runners until refreshed; h100.yml and b200.yml do the same.
       - name: Refresh the linker cache
@@ -152,17 +161,19 @@ jobs:
           budget: ${{ runner.temp }}/tlx-ops-bench.xml=120
           crashed-test: ${{ steps.run_bench.outputs.running_test }}
           exit-code: ${{ steps.run_bench.outputs.exit_code }}
+          gpu-unhealthy: ${{ steps.gpu_health.outcome == 'failure' }}
       # Records the kernel specializations the suite compiles, for the CPU codegen trace on PRs
       # (tlx-codegen-trace.yml). Runs after the results are uploaded, so a failure here loses nothing.
+      # Only B200 and MI350 feed it: tlx-codegen-trace.yml traces every corpus on the release.
       - name: Record the codegen corpus
-        if: always() && inputs.platform != 'h100'
+        if: always() && contains(fromJSON('["b200", "mi350"]'), inputs.platform)
         continue-on-error: true
         timeout-minutes: 30
         run: |
           python .github/scripts/tlx_ops_bench_ir_dump.py --harness python/test/tlx_benchmark --out "${RUNNER_TEMP}/codegen-ir" \
             --corpus-out "${RUNNER_TEMP}/codegen-corpus.${{ inputs.platform == 'mi350' && 'gfx950' || 'sm100' }}.json"
       - name: Upload the codegen corpus
-        if: always() && inputs.platform != 'h100'
+        if: always() && contains(fromJSON('["b200", "mi350"]'), inputs.platform)
         uses: actions/upload-artifact@v4
         with:
           name: codegen-corpus-${{ inputs.platform }}-${{ inputs.version }}
@@ -216,14 +227,14 @@ jobs:
           python3 .github/scripts/tlx_ops_bench_dashboard.py archive "${SUMMARY}" \
             --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}"
       - name: Download the codegen corpus
-        if: inputs.platform != 'h100'
+        if: contains(fromJSON('["b200", "mi350"]'), inputs.platform)
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: codegen-corpus-${{ inputs.platform }}-${{ inputs.version }}
           path: corpus
       - name: Publish the codegen corpus
-        if: inputs.platform != 'h100' && hashFiles('corpus/codegen-corpus.*.json') != ''
+        if: contains(fromJSON('["b200", "mi350"]'), inputs.platform) && hashFiles('corpus/codegen-corpus.*.json') != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload tlx-ops-bench corpus/codegen-corpus.*.json --clobber

@@ -771,7 +771,11 @@ def select_device(spec: str = "auto") -> Device:
         if device is None:
             raise ValueError(f"--device {spec}: no such GPU (have {[d.index for d in devices]})")
     else:
-        device = min(devices, key=lambda d: d.memory_used_mib)
+        # Among AMD GPUs, prefer those with a tlx.ops arch and a ROCr UUID. An APU's integrated GPU
+        # (a Radeon gfx1036 beside the MI300X on one CI runner) is usually the least used, but the
+        # suite has no kernels for it and ROCr gives it no UUID to pin.
+        benchable = [d for d in devices if d.vendor != AMD or (d.uuid and d.arch in ARCH_BY_PART.values())]
+        device = min(benchable or devices, key=lambda d: d.memory_used_mib)
     if device.vendor == AMD and (device.uuid is None or device.arch is None):
         raise RuntimeError("AMD benchmark GPU identity is incomplete; cannot pin its ROCr UUID and architecture")
     return device

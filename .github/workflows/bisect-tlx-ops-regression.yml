@@ -15,7 +15,7 @@ on:
         description: Platform to bisect
         required: true
         type: choice
-        options: [b200, h100, mi350]
+        options: [b200, h100, mi350, mi300]
       state_run_id:
         description: Previous bisect round, empty for the first round
         required: false
@@ -221,7 +221,7 @@ jobs:
   measure:
     needs: [prepare, good-wheel, bad-wheel, candidate-wheel, ir-base-wheel, ir-head-wheel]
     if: always() && needs.prepare.outputs.ready == 'true' && needs.good-wheel.result == 'success' && needs.bad-wheel.result == 'success'
-    runs-on: ${{ fromJSON('{"b200":"nvidia-dgx-b200","h100":"linux-gcp-h100","mi350":"linux-fb-triton-mi350-1"}')[inputs.platform] }}
+    runs-on: ${{ fromJSON('{"b200":"nvidia-dgx-b200","h100":"linux-gcp-h100","mi350":"linux-fb-triton-mi350-1","mi300":"linux-fb-triton-mi300-1"}')[inputs.platform] }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -273,14 +273,14 @@ jobs:
           PY
       - uses: ./tooling/.github/actions/setup-test-env
         with:
-          backend: ${{ inputs.platform == 'mi350' && 'rocm' || 'cuda' }}
-          arch: ${{ inputs.platform == 'mi350' && 'gfx950' || '' }}
+          backend: ${{ startsWith(inputs.platform, 'mi') && 'rocm' || 'cuda' }}
+          arch: ${{ inputs.platform == 'mi350' && 'gfx950' || inputs.platform == 'mi300' && 'gfx942' || '' }}
           torch: torch==2.14.0
-          torch-index-url: ${{ inputs.platform == 'mi350' && 'https://download.pytorch.org/whl/rocm7.2' || 'https://download.pytorch.org/whl/cu130' }}
+          torch-index-url: ${{ startsWith(inputs.platform, 'mi') && 'https://download.pytorch.org/whl/rocm7.2' || 'https://download.pytorch.org/whl/cu130' }}
           packages: numpy pytest torchao
           rocm-lib-path: ''
       - name: Refresh CUDA linker cache
-        if: inputs.platform != 'mi350'
+        if: ${{ !startsWith(inputs.platform, 'mi') }}
         run: sudo ldconfig
       - name: Install good endpoint wheel
         uses: ./tooling/.github/actions/install-prebuilt-triton

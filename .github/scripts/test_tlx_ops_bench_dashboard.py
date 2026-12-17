@@ -70,6 +70,13 @@ def test_file_rank_covers_the_shared_kernel_files():
     assert dash.file_rank("third_party/tlx/ops/kernels/__init__.py", "mm", "b200") == 3
 
 
+def test_file_rank_maps_mi300_to_its_gfx942_kernels():
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/gfx942.py", "mm", "mi300") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/gfx950.py", "mm", "mi300") is None
+    assert dash.file_rank("third_party/amd/lib/foo.cpp", "mm", "mi300") == 5
+    assert dash.file_rank("third_party/nvidia/lib/foo.cpp", "mm", "mi300") is None
+
+
 def test_suspects_rank_by_area_and_a_host_signature_promotes_dispatch():
     found = [{"sha": "c1", "title": "compiler", "pr": 1, "files": ["lib/Analysis/Alias.cpp"]},
              {"sha": "c2", "title": "dispatch", "pr": 2, "files": ["third_party/tlx/ops/__init__.py"]},

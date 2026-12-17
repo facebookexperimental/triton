@@ -44,3 +44,4 @@ def test_scheduled_run_benches_a_night_without_summaries_at_any_hour(monkeypatch
         monkeypatch.setenv(name, value)
     tlx_ops_bench_pick.main()
     assert f"sha={sha}\n" in output.read_text()
+    assert "ci_h100=success\n" in output.read_text() and "ci_mi300=not run\n" in output.read_text()

@@ -305,7 +305,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 <script>
 (() => {
   const FLOOR = 0.9;
-  const PLATFORMS = [["b200", "B200"], ["h100", "H100"], ["mi350", "MI350"]];
+  const PLATFORMS = [["b200", "B200"], ["h100", "H100"], ["mi350", "MI350"], ["mi300", "MI300"]];
 
   const RAW = /*__DATA__*/null;
   const STATUS_OF = {o: "ok", n: "noisy", p: "pip", e: "error"};
@@ -1201,7 +1201,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospac
 
   function howto() {
     const p = plat();
-    const amd = state.platform === "mi350";
+    const amd = ["mi350", "mi300"].includes(state.platform);
     const op = state.op !== "all" ? state.op : Object.keys(p.latest)[0];
     const script = BENCH[op] || "bench_<op>.py";
     // Direction has a CLI flag; dtype does not, so the dtype filter only narrows what the page shows.

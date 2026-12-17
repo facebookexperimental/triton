@@ -720,6 +720,31 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
     assert LEASE_SECONDS > int(workflow("build")["jobs"]["build"]["timeout-minutes"]) * 60
 
 
+def test_every_nightly_bench_platform_is_known_to_the_pick_dashboard_and_bisect():
+    import tlx_ops_bench_dashboard
+    import tlx_ops_bench_pick
+
+    def workflow(name):
+        return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
+
+    nightly = workflow("nightly-tlx-ops-bench")
+    benched = {
+        job["with"]["platform"]
+        for job in nightly["jobs"].values()
+        if job.get("uses") == "./.github/workflows/_tlx-ops-bench.yml"
+    }
+    assert benched == set(tlx_ops_bench_pick.PLATFORMS)
+    assert benched <= set(nightly["jobs"]["prune"]["needs"])
+    assert all(nightly["jobs"]["resolve"]["outputs"][f"ci_{p}"] == f"${{{{ steps.pick.outputs.ci_{p} }}}}"
+               for p in benched)
+    assert benched == set(tlx_ops_bench_dashboard.PLATFORM_TARGET)
+    page = (ROOT / ".github/scripts/tlx_ops_bench_dashboard.html").read_text()
+    assert all(f'["{p}", "{p.upper()}"]' in page for p in benched)
+    bisect = workflow("bisect-tlx-ops-regression")
+    assert set(bisect["on"]["workflow_dispatch"]["inputs"]["platform"]["options"]) == benched
+    assert all(f'"{p}":' in bisect["jobs"]["measure"]["runs-on"] for p in benched)
+
+
 @pytest.mark.parametrize("changed", [
     "python/test/conftest.py",
     "python/test/unit/tlx_ops/mm_test_utils.py",

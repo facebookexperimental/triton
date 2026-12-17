@@ -875,6 +875,20 @@ def test_auto_selection_picks_the_least_used_gpu(monkeypatch):
         denoise_mod.select_device("9")
 
 
+def test_auto_selection_skips_an_amd_integrated_gpu(monkeypatch):
+    import _harness.denoise as denoise_mod
+    from _harness.denoise import AMD, Device
+
+    # The MI300 CI runner also shows ROCm a Radeon iGPU, which uses less VRAM than the MI300X.
+    fleet = [
+        Device(AMD, 0, "MI300X", "GPU-4f1ab5a3a5b3c7d2", memory_used_mib=444, gpu_arch="gfx942"),
+        Device(AMD, 1, "AMD GPU 1", None, memory_used_mib=40, gpu_arch="gfx1036"),
+    ]
+    monkeypatch.setattr(denoise_mod, "list_devices", lambda: fleet)
+    assert denoise_mod.select_device("auto").index == 0
+    assert denoise_mod.select_device("auto").arch == "gfx942"
+
+
 def test_governor_is_inert_without_a_device():
     from _harness.denoise import Governor
 

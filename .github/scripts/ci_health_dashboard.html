@@ -161,7 +161,7 @@ table.l1l2{table-layout:fixed}table.l1l2 th:first-child{width:90px}table.l1l2 tr
 <table class="l1l2">
 <tr><th></th><th>L1: correctness</th><th>L2: perf</th></tr>
 <tr><th>Test files</th><td><code>python/test/unit/tlx_ops/</code><br><code>python/test/unit/language/test_tlx_*</code></td><td><code>python/test/tlx_benchmark/bench_&lt;op&gt;.py</code>, run in CI through <code>test_ops_perf.py</code></td></tr>
-<tr><th>Runs</th><td>Every PR and push, on the GPUs its changes touch; every 6 hours on B200, H100, MI350 and MI300</td><td>Once a night, after the nightly release, on B200, H100 and MI350</td></tr>
+<tr><th>Runs</th><td>Every PR and push, on the GPUs its changes touch; every 6 hours on B200, H100, MI350 and MI300</td><td>Once a night, after the nightly release, on B200, H100, MI350 and MI300</td></tr>
 <tr><th>Notes</th><td>A PR that only changes kernels runs just the affected files. Up to 4 pytest workers share the GPU.</td><td>Each op has a 45-minute timeout. Results are on the <a href="../bench/">TLX ops bench dashboard</a>.</td></tr>
 </table></div>
 <div class="card"><h3>GPU hours per day, by what they ran</h3>
