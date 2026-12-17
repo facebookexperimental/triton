@@ -728,15 +728,21 @@ T, F = "repos/facebookexperimental/triton", "repos/facebookexperimental/llvm-pro
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
-def test_snapshot_pin_reads_pin_tip_change_proposal_and_history():
+@pytest.mark.parametrize(('target', 'fork_branch', 'scope', 'candidate_dir'), [
+    ('main', 'triton_beta', 'beta', ''),
+    ('release/3.8.x', 'triton_3.8.x', 'release-3.8.x', 'release-3.8.x/'),
+    ('release/3.9.x', 'triton_3.9.x', 'release-3.9.x', 'release-3.9.x/'),
+])
+def test_snapshot_pin_reads_pin_tip_change_proposal_and_history(target, fork_branch, scope, candidate_dir):
+    target_ref = target.replace('/', '%2F')
     get = fake_get({
-        f"{T}/contents/cmake/meta-llvm-info.json?ref=main":
+        f"{T}/contents/cmake/meta-llvm-info.json?ref={target_ref}":
         meta_file(B),
         f"{T}/contents/cmake/meta-llvm-info.json?ref={'2' * 40}":
         meta_file(B),
         f"{T}/contents/cmake/meta-llvm-info.json?ref={'1' * 40}":
         meta_file(A),
-        f"{F}/branches/triton_beta": {"commit": {"sha": C}},
+        f"{F}/branches/{fork_branch}": {"commit": {"sha": C}},
         f"{F}/compare/{B}...{C}": {
             "status":
             "ahead", "commits": [
@@ -744,7 +750,7 @@ def test_snapshot_pin_reads_pin_tip_change_proposal_and_history():
                 fork_commit("d" * 40, "[triton/beta] Backport VOPD fix (#18)")
             ]
         },
-        f"{T}/commits?sha=main&path=cmake/meta-llvm-info.json": [
+        f"{T}/commits?sha={target_ref}&path=cmake/meta-llvm-info.json": [
             {
                 "sha": "2" * 40, "commit": {
                     "message": "[Meta LLVM] core bundle candidate: aaaaaaaa to bbbbbbbb (#4300)", "committer":
@@ -759,14 +765,16 @@ def test_snapshot_pin_reads_pin_tip_change_proposal_and_history():
     })
     pulls = [{
         "number": n, "title": "candidate", "html_url": f"p{n}", "draft": True, "created_at": "2026-10-21T01:00:00Z",
-        "base": {"ref": "main"}, "head": {"ref": ref}
-    } for n, ref in ((5, f"scratch/llvm-canary/amd-{C[:8]}-1"), (6, f"scratch/llvm-canary/core-{C[:8]}-1"))]
+        "base": {"ref": target}, "head": {"ref": ref}
+    } for n, ref in ((5, f"scratch/llvm-canary/{candidate_dir}amd-{C[:8]}-1"),
+                     (6, f"scratch/llvm-canary/{candidate_dir}core-{C[:8]}-1"))]
     issues = [{
         "number": n, "title": "ready", "html_url": f"i{n}", "created_at": "2026-10-21T02:00:00Z", "body":
-        f"<!-- llvm-bundle-ready beta/{kind}/{C}/1 -->"
+        f"<!-- llvm-bundle-ready {scope}/{kind}/{C}/1 -->"
     } for n, kind in ((7, "amd"), (8, "core"))]
-    pin = ch.snapshot_pin(get, "main", "core", "cmake/meta-llvm-info.json", "triton_beta",
-                          [f"llvm-{C[:8]}-1.ready.json"], pulls, issues)
+    pin = ch.snapshot_pin(get, target, "core", "cmake/meta-llvm-info.json", fork_branch, [f"llvm-{C[:8]}-1.ready.json"],
+                          pulls, issues)
+    assert pin["automated"] is True
     assert pin["pinned"] == {"llvm_hash": B, "build": 1} and pin["tip"] == {"sha": C, "ready": True}
     assert pin["change"] == {
         "status": "ahead", "commits": [{"sha": "d" * 40, "title": "[triton/beta] Backport VOPD fix", "pr": 18}]

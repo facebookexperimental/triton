@@ -3574,8 +3574,9 @@ def test_d64_dispatch_validation_rejects_incomplete_dq_launch_plan():
     ("q_shape", "k_shape", "changes", "message"),
     [
         pytest.param(
-            (1, 25, 4096, 64),
-            (1, 25, 4096, 64),
+            # 288 paired programs keep this MHA shape off the fused causal route.
+            (1, 36, 4096, 64),
+            (1, 36, 4096, 64),
             {"dq_use_xcd": True},
             "dq_use_xcd",
             id="dq-xcd",
@@ -3636,7 +3637,7 @@ def test_d64_dispatch_validation_rejects_incompatible_selected_modes(q_shape, k_
             (2, 32, 16384, 64),
             (2, 32, 16384, 64),
             True,
-            "causal_scheduled_mha",
+            "causal_fused_n256",
             id="mha-square-16k-causal",
         ),
         pytest.param(
@@ -3697,7 +3698,7 @@ def test_d64_dispatch_contract_is_ci_discovered(q_shape, k_shape, causal, family
     )
 
     assert dispatch.family == family
-    assert dispatch.selected_causal is causal
+    assert dispatch.selected_causal is (family in amd_fa_bwd._D64_SELECTED_CAUSAL_FAMILIES)
     amd_fa_bwd._validate_d64_dispatch(q_shape, k_shape, causal, dispatch)
 
 
