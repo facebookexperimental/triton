@@ -26,10 +26,10 @@ def bisect_summary(prepared, state, measurements, repo):
     lines = ["# Throughput bisection", ""]
     results = state.get("results", [])
     for result in results:
-        lines.extend([
-            f"## Issue [{result['issue_number']}](https://github.com/{repo}/issues/{result['issue_number']})", "",
-            f"Result: **{result['status']}**.", "", f"Case: `{result['key']}`.", ""
-        ])
+        heading = (f"## Issue [{result['issue_number']}](https://github.com/{repo}/issues/{result['issue_number']})"
+                   if result.get("issue_number") else
+                   f"## Pre-filing verification: `{result.get('step_id') or result['key']}`")
+        lines.extend([heading, "", f"Result: **{result['status']}**.", "", f"Case: `{result['key']}`.", ""])
         if result.get("status") == "conclusive" and result.get("verified") and result.get("first_bad_sha"):
             sha = result["first_bad_sha"]
             lines.extend([f"First bad commit: [{sha}](https://github.com/{repo}/commit/{sha}).", ""])

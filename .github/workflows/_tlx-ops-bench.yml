@@ -231,12 +231,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ inputs.platform }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           DATE="${VERSION##*.dev}"
-          gh release download tlx-ops-bench --pattern '*.${{ inputs.platform }}.json' --dir history
-          python3 .github/scripts/tlx_ops_bench_regressions.py history \
-            --platform '${{ inputs.platform }}' --date "${DATE}" --out regressions.json --file-issues
+          gh release download tlx-ops-bench --pattern "*.${PLATFORM}.json" --dir history
+          if [[ "${PLATFORM}" == "h100" ]]; then
+            python3 .github/scripts/tlx_ops_bench_regressions.py history \
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json
+            python3 .github/scripts/tlx_ops_bench_ledger.py ingest \
+              --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --regressions regressions.json \
+              --history history --out-specs verify-specs.json --remote
+            python3 .github/scripts/tlx_ops_bench_ledger.py reconcile-file \
+              --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --run-url "${RUN_URL}" \
+              --out-filed filed.json --remote
+          else
+            python3 .github/scripts/tlx_ops_bench_regressions.py history \
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json --file-issues
+          fi
       - name: Write the run summary
         if: always()
         env:
@@ -249,9 +262,38 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tlx-ops-regressions-${{ inputs.platform }}-${{ inputs.version }}
-          path: regressions.json
+          path: |
+            regressions.json
+            verify-specs.json
           if-no-files-found: ignore
+      - name: Queue pre-filing verification batch (H100 pilot)
+        if: inputs.platform == 'h100'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, '.github/scripts')
+          from failure_issues import gh
+
+          specs = json.loads(Path('verify-specs.json').read_text()) if Path('verify-specs.json').exists() else []
+          if specs:
+              repo = os.environ['GITHUB_REPOSITORY']
+              inputs = {
+                  'source_run_id': str(os.environ['GITHUB_RUN_ID']),
+                  'artifact_name': f"tlx-ops-regressions-h100-{os.environ['VERSION']}",
+                  'platform': 'h100',
+              }
+              gh('POST', f'repos/{repo}/actions/workflows/bisect-tlx-ops-regression.yml/dispatches',
+                 {'ref': 'main', 'inputs': inputs})
+              print(f'Queued pre-filing verification batch for h100 ({len(specs)} step(s))')
+          PY
       - name: Queue performance bisect jobs
+        if: inputs.platform != 'h100'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
