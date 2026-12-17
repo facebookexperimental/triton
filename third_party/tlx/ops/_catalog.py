@@ -53,6 +53,7 @@ class OpSpec:
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
+    supports_kv_qparams: bool = False  # paged_attention_prefill: the impl takes kv_qparams= (FP8 qparam pages)
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -1123,7 +1124,8 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="tlx_wmma",
         impl="triton.tlx.ops.kernels.paged_prefill.gfx1250:paged_attention_prefill",
         dtypes=_BF16,
-        accepts=lambda d: d["HEAD_DIM"] == 64 and d["GROUP"] == 8,
+        accepts=lambda d: d["HEAD_DIM"] in (64, 128) and d["GROUP"] == 8,
+        supports_kv_qparams=True,
     ),
     OpSpec(
         op="paged_attention_decode_workspace",
