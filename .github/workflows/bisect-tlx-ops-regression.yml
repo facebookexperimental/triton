@@ -124,6 +124,7 @@ jobs:
               context = previous
           else:
               verify_path = evidence / 'verify-specs.json'
+              context['ledger_backed'] = verify_path.exists()
               if verify_path.exists():
                   specs = [
                       spec for spec in json.loads(verify_path.read_text())
@@ -472,7 +473,7 @@ jobs:
               if not s.get('verify_only') and s.get('issue_number') is not None
           }
           unacked = existing_bisect_issues - set(context.get('acked_bisects') or [])
-          if verify_results or unacked:
+          if context.get('ledger_backed') and (verify_results or unacked):
               ir_briefs = (
                   {(spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')): brief(ir)}
                   if ir else {}
