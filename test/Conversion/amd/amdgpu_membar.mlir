@@ -1328,7 +1328,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-NEXT: ttg.barrier local
     // CHECK-NEXT: amdg.async_tdm_copy_local_to_global
     ttg.local_store %value, %buf : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
-    amdg.lds_write_drain %buf : !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    amdg.lds_write_drain
     amdg.async_tdm_copy_local_to_global %c from %buf : !ttg.memdesc<64x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x64xf16, #shared>
     tt.return
   }

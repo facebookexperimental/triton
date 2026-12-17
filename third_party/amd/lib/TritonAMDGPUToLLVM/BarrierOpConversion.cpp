@@ -144,24 +144,25 @@ struct LdsWriteDrainOpConversion
       return success();
     }
     Location loc = op.getLoc();
+    auto mod = op->getParentOfType<ModuleOp>();
+    auto offsetAttr = mod->getAttrOfType<IntegerAttr>(
+        triton::amdgpu::kLdsWriteDrainOffsetAttrName);
+    auto globalSmem = mod.lookupSymbol<LLVM::GlobalOp>("global_smem");
+    if (!offsetAttr || !globalSmem)
+      return op.emitOpError("requires shared memory allocation to reserve "
+                            "the drain scratch area");
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
-        loc, adaptor.getBuffer(),
-        typeConverter->convertType(op.getBuffer().getType().getElementType()),
-        rewriter);
     // An LDS atomic completes only after the wave's queued DS writes, unlike
-    // s_wait_dscnt alone. Each lane ORs zero into its own dword at the start
-    // of the buffer: one conflict-free ds_or_b32 per wave, without changing
-    // EXEC or branching. The atomic is volatile so that no LLVM pass can fold
-    // or drop the idempotent OR.
-    auto bufferTy = op.getBuffer().getType();
-    int64_t bytes = product(bufferTy.getShape()) *
-                    bufferTy.getElementType().getIntOrFloatBitWidth() / 8;
-    int64_t dwords = std::clamp<int64_t>(
-        bytes / 4, 1, triton::gpu::lookupThreadsPerWarp(rewriter));
-    Value lane = b.urem(getLaneId(rewriter, loc), b.i32_val(dwords));
+    // s_wait_dscnt alone. Each lane ORs zero into its own scratch dword: one
+    // conflict-free ds_or_b32 per wave, without changing EXEC or branching.
+    // The scratch offset is absolute, so it is applied to global_smem rather
+    // than to the shared-memory base of a non-kernel function. The atomic is
+    // volatile so that no LLVM pass can fold or drop the idempotent OR.
+    Value base = LLVM::AddressOfOp::create(rewriter, loc, globalSmem);
+    Value scratch =
+        b.gep(base.getType(), i8_ty, base, b.i32_val(offsetAttr.getInt()));
     Value ptr =
-        b.gep(smemObj.getBase().getType(), i32_ty, smemObj.getBase(), lane);
+        b.gep(base.getType(), i32_ty, scratch, getLaneId(rewriter, loc));
     LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
                               b.i32_val(0), LLVM::AtomicOrdering::monotonic,
                               "workgroup", /*alignment=*/4,
