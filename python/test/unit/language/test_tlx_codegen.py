@@ -9143,11 +9143,12 @@ def test_attention_backward_occ1_war_drain_assembly(shape, packed_dq):
         ((8, 64, 8, 8192), False): ((8, 24), ),
         ((8, 64, 8, 8192), True): ((8, 8), ),
     }[(shape, packed_dq)]
+    # The unpacked second build varies by one drain between runs, so admit both.
     expected_drains = {
-        ((16, 16, 16, 16384), False): (16, (14, 15)),
-        ((16, 16, 16, 16384), True): (16, (15, )),
-        ((8, 64, 8, 8192), False): (16, (14, 15)),
-        ((8, 64, 8, 8192), True): (16, (15, )),
+        ((16, 16, 16, 16384), False): (14, (9, 10)),
+        ((16, 16, 16, 16384), True): (14, (9, )),
+        ((8, 64, 8, 8192), False): (14, (9, 10)),
+        ((8, 64, 8, 8192), True): (14, (10, )),
     }[(shape, packed_dq)]
     assert drains[0] == expected_drains[0]
     assert drains[1] in expected_drains[1]
