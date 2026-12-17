@@ -104,9 +104,15 @@ jobs:
         with:
           python-version: '3.11'
       - run: python3 -m pip install PyYAML
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
       - name: Create or reuse each draft PR, then its readiness issue
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           CANDIDATES: ${{ needs.select.outputs.candidates }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: python3 .github/scripts/meta_llvm_ready.py handoff
