@@ -524,7 +524,12 @@ def _pass(
             # At most two pages intersect the left window boundary, even
             # when a runtime prefix places the query tile across a page.
             # The prologue and peeled step covered both lower-edge pages.
-            if BM // GROUP <= 64:
+            if BM // GROUP <= 64 and k_scale is not None:
+                # Fuse the FP8 descale and fixed-reference subtraction in the
+                # fully visible interior. Online replay keeps rounded scores.
+                raw_scores = _dot(q, k, tl.zeros((BM, 64), tl.float32), EXPLICIT=EXPLICIT)
+                next_scores = tl.fma(raw_scores, k_scale * (0.125 * 1.4426950408889634), -maximum[:, None])
+            elif BM // GROUP <= 64:
                 next_scores = _qk(q, k, k_scale, EXPLICIT=EXPLICIT)
             else:
                 next_scores = _scores(q, k, rows, page + 1, first_q, last_q, SQ, SK, WINDOW, BM, SPLIT_MASK,
@@ -534,7 +539,8 @@ def _pass(
             if EXPLICIT:
                 denom = _dot(p, tl.full((64, 16), 1.0, q.dtype), denom, EXPLICIT=EXPLICIT)
             acc = _dot(p, v, acc, EXPLICIT=EXPLICIT)
-            p, denom = _finish(next_scores, denom, maximum, BM, q.dtype, EXPLICIT=EXPLICIT)
+            center = tl.full([BM], 0.0, tl.float32) if BM // GROUP <= 64 and k_scale is not None else maximum
+            p, denom = _finish(next_scores, denom, center, BM, q.dtype, EXPLICIT=EXPLICIT)
             k = _get_k(kb, slot, 2, SHUFFLED)
             _put_v_id(vd, vb, slot, phys2, PAGE_ROWS, EXPLICIT=EXPLICIT)
             phys2 = next_phys

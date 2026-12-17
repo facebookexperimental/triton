@@ -269,13 +269,14 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
         raise InvalidInput("gfx1250 prefill expects page64 caches and a page table covering max_seqlen_k")
     if max_q == 0 or used_k.numel() == 0:
         return out
-    bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
+    bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh,
+                                              fp8_shuffled=shuffled_kv_cache and k.dtype == torch.float8_e4m3fn)
     launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache,
                   warps=warps, waves=waves, staged=staged, k_descale=k_descale, v_descale=v_descale)
     return out
 
 
-def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False):
+def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False, fp8_shuffled=False):
     """Frozen (query rows x heads per CTA, waves, waves per SIMD, staged output) for the packed entry.
 
     Every wave reads complete K/V pages, so more rows per wave amortize that
@@ -312,6 +313,10 @@ def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, unif
     if bm > 128:
         return bm, 4, 1, True
     if bm == 128:
+        # Native FP8 packs favor two-wave window tiles for 16Q/2KV. Linear
+        # FP8 caches retain the larger tile to amortize their LDS conversions.
+        if windowed and fp8_shuffled and kv_heads == 2:
+            return 64, 2, 2, True
         return 128, 4, 2, windowed or (kv_heads >= 16 and kv_length <= 2048)
     return 64, 2, 2, False
 

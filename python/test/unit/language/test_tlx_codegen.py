@@ -8002,10 +8002,10 @@ def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled,
     """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
-    # Staged output, as serving selects it: wide tiles, and 128-row tiles at
-    # two waves per SIMD (windows, or many heads with window 0).
-    staged = block_m >= 256 or (waves == 2 and block_m == 128)
     fp8 = kv_dtype == "fp8e4nv"
+    # Serving stages wide tiles, 128-row/two-wave tiles, and native FP8's
+    # 64-row/two-wave window tiles.
+    staged = block_m >= 256 or (waves == 2 and (block_m == 128 or (fp8 and shuffled and window != 0)))
     constants = {
         "KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD": fp8,
         "V_PER_HEAD": False

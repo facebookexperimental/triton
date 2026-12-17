@@ -24,10 +24,13 @@ def _packed_call(q, k, v, out, cu_q, used_k, table, max_q, max_k, window, shuffl
 
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
-@pytest.mark.parametrize("bm,warps", [(64, 2), (128, 2), (128, 4), (256, 4), (512, 4)])
-def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps):
+@pytest.mark.parametrize("bm,warps,staged", [(64, 2, False), (64, 2, True), (128, 2, False), (128, 4, False),
+                                             (256, 4, True), (512, 4, True)])
+def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps, staged):
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import launch_packed
 
+    # Match the native FP8 window tile's serving residency during replay too.
+    waves = 2 if bm == 64 and staged else 1
     # Distinct head scales and a partial last page detect packing, scale
     # placement, and accidental reads of poisoned cache slots.
     q, k, v, table, _ = _inputs(1, 129, 4097)
@@ -40,7 +43,7 @@ def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps):
     used = torch.tensor([4097], device=q.device, dtype=torch.int64)
     out = torch.empty_like(q)
     launch_packed(q[0], kp, vp, table, out[0], cu, used, 129, bm=bm, warps=warps, window=window, shuffled=shuffled,
-                  staged=bm >= 256, k_descale=ks, v_descale=vs)
+                  waves=waves, staged=staged, k_descale=ks, v_descale=vs)
     _check(q, k.double() * ks[None, None, :, None], v.double() * vs[None, None, :, None], table, 4097, window, out)
     # Every tile replays, including a partially populated 512-row tile.
     # Stable normalization must still apply the V descale.
@@ -51,14 +54,15 @@ def test_paged_prefill_fp8_tiles(shuffled, window, bm, warps):
         kp.copy_(kk)
     out.fill_(float("nan"))
     launch_packed(q[0], kp, vp, table, out[0], cu, used, 129, bm=bm, warps=warps, window=window, shuffled=shuffled,
-                  staged=bm >= 256, k_descale=ks, v_descale=vs)
+                  waves=waves, staged=staged, k_descale=ks, v_descale=vs)
     _check(q, k.double() * ks[None, None, :, None], v.double() * vs[None, None, :, None], table, 4097, window, out)
 
 
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
 @pytest.mark.parametrize("k_per_head,v_per_head", [(False, False), (True, False), (False, True), (True, True)])
-def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_head):
+@pytest.mark.parametrize("max_q", [80, 4097])
+def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_head, max_q):
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
     torch.manual_seed(76)
@@ -76,7 +80,9 @@ def test_paged_prefill_fp8_runtime_graph(shuffled, window, k_per_head, v_per_hea
     out = torch.empty_like(q)
 
     def call():
-        return _packed_call(q, kp, vp, out, cu, used, table, 80, 4097, window, shuffled, ks, vs)
+        # A larger host bound also exercises serving's staged tiles while
+        # device lengths stay ragged and leave most launched CTAs empty.
+        return _packed_call(q, kp, vp, out, cu, used, table, max_q, 4097, window, shuffled, ks, vs)
 
     # Initialize before warmup; graph replay below changes scales and lengths
     # on the device without changing their addresses or compiling again.
