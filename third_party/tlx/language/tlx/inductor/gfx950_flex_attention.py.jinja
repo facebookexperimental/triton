@@ -21,7 +21,10 @@
 
     MATMUL_PRECISION = Q.dtype.element_ty
 
-    q_start = tl.program_id(0).to(INDEX_DTYPE)
+    # Launch the last query blocks first: under causal-style masks they carry
+    # the most KV blocks, so the long work starts early and the final wave of
+    # workgroups is short.
+    q_start = (tl.num_programs(0) - 1 - tl.program_id(0)).to(INDEX_DTYPE)
     off_zq = tl.program_id(1).to(INDEX_DTYPE)
     off_hq = tl.program_id(2).to(INDEX_DTYPE)
 
