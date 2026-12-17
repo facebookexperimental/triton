@@ -575,6 +575,11 @@ LogicalResult WarpGroupDotOp::verify() {
                                     instrN, retShapePerCTA[1]))
       return emitOpError("WGMMA B operand has an n")
              << instrN << " tile that starts inside a swizzle pattern";
+    unsigned instrK = nvmmaEnc.getInstrShape()[2];
+    if (!hasMmaSmemDescriptor(bTy, {instrK, instrN}))
+      return emitOpError("WGMMA B operand has no shared-memory descriptor "
+                         "for k")
+             << instrK << " x n" << instrN << " tiles";
   }
   // The lowering issues whole k atoms, so it holds accelerate-matmul's K rule.
   int64_t k = getA().getType().getShape().back();
