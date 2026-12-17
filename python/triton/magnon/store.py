@@ -165,21 +165,22 @@ def _ptxas_tag(ptxas_version: str) -> str:
     return re.sub(r"[^0-9A-Za-z._]", "", ptxas_version or "")[:32] or "unknown"
 
 
-def acf_cubin_path(ptx_sha: str, arch: str, ptxas_version: str) -> str:
+def acf_cubin_path(ptx_sha: str, arch: str, ptxas_version: str, *, variant: str = "") -> str:
     # Kept next to the ACF it was assembled from, in whichever layout that ACF uses.
-    return acf_path(ptx_sha, arch, ptxas_version) + ".cubin"
+    suffix = f".{variant}.cubin" if variant else ".cubin"
+    return acf_path(ptx_sha, arch, ptxas_version) + suffix
 
 
-def read_acf_cubin(ptx_sha: str, arch: str, ptxas_version: str) -> bytes | None:
-    p = acf_cubin_path(ptx_sha, arch, ptxas_version)
+def read_acf_cubin(ptx_sha: str, arch: str, ptxas_version: str, *, variant: str = "") -> bytes | None:
+    p = acf_cubin_path(ptx_sha, arch, ptxas_version, variant=variant)
     if not os.path.exists(p):
         return None
     with open(p, "rb") as f:
         return f.read()
 
 
-def write_acf_cubin(ptx_sha: str, arch: str, ptxas_version: str, data: bytes) -> str:
-    p = acf_cubin_path(ptx_sha, arch, ptxas_version)
+def write_acf_cubin(ptx_sha: str, arch: str, ptxas_version: str, data: bytes, *, variant: str = "") -> str:
+    p = acf_cubin_path(ptx_sha, arch, ptxas_version, variant=variant)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     tmp = f"{p}.tmp.{os.getpid()}"  # write+rename so a concurrent reader never sees a partial cubin
     with open(tmp, "wb") as f:
