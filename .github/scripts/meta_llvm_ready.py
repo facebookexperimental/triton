@@ -362,6 +362,14 @@ def ensure_candidate_pr(repo, candidate, platforms):
     return {'url': pull['html_url'], 'old': old['llvm_hash']}
 
 
+def _failure_detail(error):
+    # INVARIANT: keep the gh stderr text intact; callers match on its HTTP status.
+    if isinstance(error, subprocess.CalledProcessError):
+        call = error.cmd[2] if error.cmd and len(error.cmd) > 2 else 'gh api'
+        return f'{call}: {error.stderr}'
+    return str(error)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['publish', 'handoff'])
@@ -384,7 +392,7 @@ def main():
             except BundleNotReady:
                 raise
             except Exception as error:
-                detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                detail = _failure_detail(error)
                 print(f"{candidate['target']} {candidate['kind']} candidate PR failed: {detail}", flush=True)
                 failures.append(f"{candidate['target']} {candidate['kind']}")
                 pr = {'url': None}
@@ -393,7 +401,7 @@ def main():
         except BundleNotReady as error:
             print(error, flush=True)
         except Exception as error:
-            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+            detail = _failure_detail(error)
             print(f"{candidate['target']} {candidate['kind']} handoff failed: {detail}", flush=True)
             failures.append(f"{candidate['target']} {candidate['kind']}")
     if failures:
