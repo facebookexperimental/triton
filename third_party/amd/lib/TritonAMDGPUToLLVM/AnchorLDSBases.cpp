@@ -1,15 +1,11 @@
 #include "TritonAMDGPUToLLVM/Passes.h"
-#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/Operator.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/IR/Verifier.h"
-
-#define DEBUG_TYPE "tritonamdgpu-anchor-lds-bases"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
