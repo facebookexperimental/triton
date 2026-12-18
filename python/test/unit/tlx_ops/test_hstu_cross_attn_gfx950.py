@@ -1922,7 +1922,7 @@ def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant,
                 assert do.stride(0) == 0
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][256:768], torch.zeros_like(actual[0][256:768]), atol=0, rtol=0)
@@ -1981,7 +1981,7 @@ def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant,
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] is True
-            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][256:768], torch.zeros_like(actual[0][256:768]), atol=0, rtol=0)
@@ -2040,7 +2040,7 @@ def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, a
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] == (not ragged_q, not ragged_q)
-            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][q_lengths[0]:sum(q_lengths[:3])],
@@ -2091,7 +2091,7 @@ def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, al
                 assert do.stride(0) == 0
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][q_lengths[0]:sum(q_lengths[:3])],
@@ -2152,7 +2152,7 @@ def test_hstu_cross_attn_gfx950_packed_kv384_reuse(monkeypatch, ragged_q, ragged
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] == (not ragged_q, not ragged_q,
                                                  384 if not ragged_q and not ragged_k else 0)
-            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             if ragged_k:
