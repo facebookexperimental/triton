@@ -899,8 +899,7 @@ LogicalResult MemDescReinterpretOp::verify() {
     if (!isStorageAliasView)
       return emitError("cannot reinterpret partitioned shared layouts");
     // Each partition is a separate buffer, and the result takes the source's
-    // base of the same partition. The footprint check below is therefore per
-    // partition.
+    // base of the same partition.
     if (!srcPartitioned || !dstPartitioned ||
         srcPartitioned.getNumPartitions() != dstPartitioned.getNumPartitions())
       return emitError("source and result of a partitioned storage alias view "
@@ -992,7 +991,8 @@ LogicalResult MemDescReinterpretOp::verify() {
   unsigned srcElementBits = srcTy.getElementTypeBitWidth();
   unsigned dstElementBits = dstTy.getElementTypeBitWidth();
   // Pipeline dimensions outside the layout-ranked suffix represent separate
-  // copies of the physical allocation.
+  // copies of the physical allocation. For a partitioned layout, the strides
+  // are those of one partition.
   uint64_t srcStride = llvm::divideCeil(
       uint64_t(srcAllocation.getInDimSize(addressDim)) * srcElementBits,
       uint64_t(unitBits));
