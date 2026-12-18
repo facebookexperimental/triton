@@ -373,6 +373,22 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="mm_mxfp_launch",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_launch",
+        dtypes=frozenset({"float8_e4m3fn"}),
+        # Each explicit config checks the alignment its kernel needs.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="mm_mxfp_configs",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_configs",
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="mm_fp8",
         arch="gfx950",
         variant="rowwise_mfma",

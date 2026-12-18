@@ -124,18 +124,18 @@ from ._normalization import (
 )
 
 __all__ = [
-    "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm",
-    "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant",
-    "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
-    "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate",
-    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
-    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
-    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
-    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
-    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4",
-    "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
+    "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
+    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align",
+    "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm",
+    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
+    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
+    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
+    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
+    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
+    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
+    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
+    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill",
+    "moe_nvfp4", "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
@@ -544,6 +544,79 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     check_backward(spec, *tensors, out)
     _check_enforced("mm_mxfp", spec, invariance)
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name)
+
+
+# Inductor's analysis of the Triton kernels a triton_op launches knows only the core Triton ops. These are the reads
+# and writes, by operand index, of the AMD buffer ops the gfx950 mm_mxfp kernels use.
+_AMD_BUFFER_OP_ACCESSES = (
+    ("amdg.buffer_load", (0, ), None),
+    ("amdg.buffer_store", None, (1, )),
+    ("amdg.buffer_load_to_local", (1, ), None),
+    ("ttg.async_copy_global_to_local", (0, ), None),
+)
+
+
+def _register_amd_buffer_op_accesses(op, tensors):
+    try:
+        from torch._higher_order_ops.triton_kernel_wrap import register_kernel_access_op
+    except ImportError:
+        from torch._guards import detect_fake_mode
+
+        # Inductor never analyzes an eager call; a traced one would compile to a graph that misses the writes.
+        if detect_fake_mode(tensors) is not None:
+            raise UnsupportedOp(f"tlx.ops.{op} cannot be traced for torch.compile or export with this torch: it has no "
+                                "register_kernel_access_op, so Inductor would not see the kernels' writes") from None
+        return
+    for name, reads, writes in _AMD_BUFFER_OP_ACCESSES:
+        register_kernel_access_op(name, read_indexes=reads, write_indexes=writes)
+
+
+def mm_mxfp_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
+    """The launches of ``mm_mxfp`` with an explicit ``config``, as a tuple of ``(kernel, grid, args, kwargs)``.
+
+    For callers that must launch the Triton kernels themselves, e.g. a ``torch.library.triton_op`` that runs
+    ``wrap_triton(kernel)[grid](*args, **kwargs)`` for each launch, in order, so that AOTInductor compiles them into
+    the exported artifact. Same operands as ``mm_mxfp`` with natural scales; the result is written to the contiguous
+    BF16 ``(M, N)`` ``out``. ``config`` names an entry of :func:`mm_mxfp_configs`. A split-K config returns the GEMM
+    followed by its reduction, through a workspace this call allocates. The launches never branch on M, so they work
+    on fake tensors with a symbolic M. M must be a positive multiple of the config's ``row_multiple``, with ``M * K``,
+    ``2 * M * N``, ``split_k * M * N`` and, for split-K, ``4 * M * N`` below ``2**31``. A concrete M that breaks these
+    raises ``InvalidInput``; a symbolic M is bounded by them with ``torch._check``, which does not specialize it. Each
+    call registers the memory effects of the AMD buffer ops the kernels use (``amdg.buffer_load``,
+    ``amdg.buffer_store``, ``amdg.buffer_load_to_local`` and ``ttg.async_copy_global_to_local``) with
+    ``torch._higher_order_ops.triton_kernel_wrap.register_kernel_access_op``, so that Inductor sees the writes to
+    ``out``. With a torch that has no such function, a call on fake tensors, as when tracing for ``torch.compile`` or
+    export, raises ``UnsupportedOp``. gfx950 only.
+    """
+    import torch
+
+    tensors = (a, a_scale, b, b_scale, out)
+    if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects tensor inputs and out")
+    _register_amd_buffer_op_accesses("mm_mxfp_launch", tensors)
+    if a.ndim != 2 or b.ndim != 2:
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects rank-2 a and b; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    fn, spec = impl_for("mm_mxfp_launch", device=a.device)
+    check_inputs(spec, dtype=a.dtype)
+    check_backward(spec, *tensors)
+    return fn(a, a_scale, b, b_scale, out=out, config=config, sf_layout=sf_layout)
+
+
+def mm_mxfp_configs(m, n, k, *, device=None, around=None):
+    """Explicit configs for :func:`mm_mxfp_launch` on a natural-scale ``[m, k] x [n, k]`` problem.
+
+    Returns ``MmMxfpConfig(name, row_multiple)`` entries to time and pin. ``m`` is the row count the caller times
+    at; each config also runs any other M padded to its ``row_multiple``. Without ``around`` the entries vary the
+    kernel and its split-K; ``around=name`` returns that config, validated, followed by its neighbours in the
+    remaining tuning fields. gfx950 only.
+    """
+    import torch
+
+    fn, _ = impl_for("mm_mxfp_configs", device=device)
+    target = torch.device("cuda") if device is None else torch.device(device)
+    cu_count = torch.cuda.get_device_properties(target).multi_processor_count
+    return fn(m, n, k, cu_count=cu_count, around=around)
 
 
 def mm_fp8(a, a_scale, b, b_scale, *, out=None, space=None):

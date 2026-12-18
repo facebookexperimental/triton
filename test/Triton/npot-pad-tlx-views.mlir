@@ -558,3 +558,66 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A padded local_store into a subslice whose padded extent grows
+// (64x160 over a 64x256 allocation) rejects: the store has no mask
+// to keep it off the neighbour columns.
+#s15 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem15 = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @store_growing_subslice(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
+    %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<64x160x!tt.ptr<f16>>
+    %a = tt.load %sa : tensor<64x160x!tt.ptr<f16>>
+    %slot = ttg.local_alloc : () -> !ttg.memdesc<64x256xf16, #s15, #smem15, mutable>
+    %v = ttg.memdesc_subslice %slot [0, 0] : !ttg.memdesc<64x256xf16, #s15, #smem15, mutable> -> !ttg.memdesc<64x160xf16, #s15, #smem15, mutable, 64x256>
+    // expected-error @+1 {{'ttg.local_store' op on an NPOT tensor is unsupported}}
+    ttg.local_store %a, %v : tensor<64x160xf16> -> !ttg.memdesc<64x160xf16, #s15, #smem15, mutable, 64x256>
+    %sa2 = tt.splat %pa : !tt.ptr<f16> -> tensor<100x64x!tt.ptr<f16>>
+    %ta = tt.load %sa2 : tensor<100x64x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT shared allocation is not exact in its shared layout}}
+    %ma = ttg.local_alloc %ta : (tensor<100x64xf16>) -> !ttg.memdesc<100x64xf16, #s15, #smem15, mutable>
+    %va = ttg.local_load %ma : !ttg.memdesc<100x64xf16, #s15, #smem15, mutable> -> tensor<100x64xf16>
+    %e = tt.expand_dims %a {axis = 0 : i32} : tensor<64x160xf16> -> tensor<1x64x160xf16>
+    %bc = tt.broadcast %e : tensor<1x64x160xf16> -> tensor<100x64x160xf16>
+    %e2 = tt.expand_dims %va {axis = 2 : i32} : tensor<100x64xf16> -> tensor<100x64x1xf16>
+    %b2 = tt.broadcast %e2 : tensor<100x64x1xf16> -> tensor<100x64x160xf16>
+    %sum = arith.addf %bc, %b2 : tensor<100x64x160xf16>
+    %so = tt.splat %po : !tt.ptr<f16> -> tensor<100x64x160x!tt.ptr<f16>>
+    tt.store %so, %sum : tensor<100x64x160x!tt.ptr<f16>>
+    tt.return
+  }
+}
+
+// -----
+
+// cp.async into a destination view whose padded extent grows
+// (64x160 inside a 64x256 allocation) rejects: its masked lanes
+// zero-fill shared memory past the view's own extent.
+#s18 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem18 = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @cp_async_growing_dst(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
+    %slot = ttg.local_alloc : () -> !ttg.memdesc<64x256xf16, #s18, #smem18, mutable>
+    %dst = ttg.memdesc_subslice %slot [0, 0] : !ttg.memdesc<64x256xf16, #s18, #smem18, mutable> -> !ttg.memdesc<64x160xf16, #s18, #smem18, mutable, 64x256>
+    %sp = tt.splat %pa : !tt.ptr<f16> -> tensor<64x160x!tt.ptr<f16>>
+    %x = tt.load %sp : tensor<64x160x!tt.ptr<f16>>
+    %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<100x64x!tt.ptr<f16>>
+    %ta = tt.load %sa : tensor<100x64x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT shared allocation is not exact in its shared layout}}
+    %ma = ttg.local_alloc %ta : (tensor<100x64xf16>) -> !ttg.memdesc<100x64xf16, #s18, #smem18, mutable>
+    %va = ttg.local_load %ma : !ttg.memdesc<100x64xf16, #s18, #smem18, mutable> -> tensor<100x64xf16>
+    %e1 = tt.expand_dims %x {axis = 0 : i32} : tensor<64x160xf16> -> tensor<1x64x160xf16>
+    %b1 = tt.broadcast %e1 : tensor<1x64x160xf16> -> tensor<100x64x160xf16>
+    %e2 = tt.expand_dims %va {axis = 2 : i32} : tensor<100x64xf16> -> tensor<100x64x1xf16>
+    %b2 = tt.broadcast %e2 : tensor<100x64x1xf16> -> tensor<100x64x160xf16>
+    %sum = arith.addf %b1, %b2 : tensor<100x64x160xf16>
+    %so = tt.splat %po : !tt.ptr<f16> -> tensor<100x64x160x!tt.ptr<f16>>
+    tt.store %so, %sum : tensor<100x64x160x!tt.ptr<f16>>
+    // expected-error @+1 {{'ttg.async_copy_global_to_local' op on an NPOT tensor is unsupported}}
+    %tok = ttg.async_copy_global_to_local %sp, %dst : tensor<64x160x!tt.ptr<f16>> -> !ttg.memdesc<64x160xf16, #s18, #smem18, mutable, 64x256>
+    ttg.async_wait %tok {num = 0 : i32}
+    tt.return
+  }
+}

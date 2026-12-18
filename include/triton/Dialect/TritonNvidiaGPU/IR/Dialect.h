@@ -135,9 +135,8 @@ unsigned getTcgen05InstrK(unsigned bitwidth, unsigned blockM, int64_t k,
                           bool supports2xFp8, bool supportsK96 = false);
 
 // Why an NPOT per-CTA accumulator tile can't be issued as tcgen05 tiles of
-// blockM x min(blockN, N) x instruction K, or nullopt if it can. NPOT M, NPOT N
-// at blockM=64 and the block-scaled NPOT N that
-// getNpotTMemScalesUnsupportedReason rejects aren't lowered.
+// blockM x min(blockN, N) x instruction K, or nullopt if it can. NPOT M is
+// unsupported; NPOT N still needs a valid TMEM plan.
 std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
     Tcgen05Kind kind, bool aInTmem, bool bMNMajor, bool twoCTAs,
     unsigned blockM, unsigned blockN, ArrayRef<int64_t> ctaShape, int64_t k,
