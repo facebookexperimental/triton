@@ -46,7 +46,6 @@ from .._scheduling import wave_uniform_i32
 from .._tlx import barrier, glayout, next_pow2, regs_per_thread
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HEAD_DIM, K_ROW, KV_HEADS, Q_HEADS, QKVG, V_ROW
-from .qkvg import PROJ_WORDS
 
 HEAD = HEAD_DIM
 GROUP = tl.constexpr(8)  # q heads per KV head
@@ -83,21 +82,20 @@ def multi_splits(rows: int, window: int) -> int:
     return 128 if window == 0 else min(128, 16 * rows)
 
 
-def stages(bases: dict[str, int], splits: int, rows: int, own: bool, multi_req: bool = False) -> tuple[Stage, ...]:
+def stages(bases: dict[str, int], splits: int, rows: int, multi_req: bool = False) -> tuple[Stage, ...]:
     """Head, attn and merge of ``rows`` one-token requests, placed by ``bases``.
 
     ``multi_req``: the rows are individual requests, each with its own length, page-table
     row, KV slot and window; attn runs ``2 * splits`` tasks in all, ``splits`` per KV head shared out over the rows
     by their keys (:func:`_row_splits`); the attn and merge stages then take ``MULTI``."""
     head, attn, merge = placement(bases, ("head", "attn", "merge"))
-    proj = ("qkvg", ) if own else ()
     if multi_req and splits < rows:
         raise ValueError(f"{splits} splits a KV head cannot give each of {rows} rows one")
     attn_tasks = int(KV_HEADS) * splits if multi_req else rows * int(KV_HEADS) * splits
     return (
         Stage("head",
-              int(HEAD_TASKS) * rows, head, reads=proj),
-        Stage("attn", attn_tasks, attn, reads=proj, writes=("part", "lse", "pflag")),
+              int(HEAD_TASKS) * rows, head, reads=("qkvg", )),
+        Stage("attn", attn_tasks, attn, reads=("qkvg", ), writes=("part", "lse", "pflag")),
         Stage("merge",
               int(MERGE_TASKS) * rows, merge, reads=("part", "lse", "pflag", "gate"), writes=("z", )),
     )
@@ -206,10 +204,9 @@ def _norm_rope(lo, hi, gain, cos_sin, pos, j, ROPE: tl.constexpr):
 
 
 @triton.jit
-def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr, OWN: tl.constexpr,
-               KV_PAGE: tl.constexpr = PAGE):
+def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, ROPE: tl.constexpr, KV_PAGE: tl.constexpr = PAGE):
     """Head task ``task``: k head ``task % 2`` of row ``task // 2`` to the KV cache. The projection comes from the
-    launch's qkvg tasks (``OWN``), or from ``proj`` (int32 ``[rows, PROJ_WORDS]``).
+    launch's qkvg tasks.
 
     Args:
         seq_len: int32 ``[rows]``: ``L + 1`` for the row's token at position ``L``.
@@ -229,11 +226,7 @@ def head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj, ROPE: t
     slot_at = tl.load(slot + row).to(tl.int64) * KV_STRIDE + 2 * j
     k_at = tlx.require_layout(_pair_index(tl.arange(0, HEAD // 2)[:, None], e, GATE_ROW, K_ROW + g * HEAD), pl)
     v_at = tlx.require_layout(_pair_index(tl.arange(0, HEAD // 2)[:, None], e, GATE_ROW, V_ROW + g * HEAD), pl)
-    if OWN:
-        kw, vw = mb.poll_many(("qkvg", "qkvg"), (k_at, v_at), (regs_per_thread(pl), regs_per_thread(pl)))
-    else:
-        kw = tl.load(proj + row * PROJ_WORDS + k_at)
-        vw = tl.load(proj + row * PROJ_WORDS + v_at)
+    kw, vw = mb.poll_many(("qkvg", "qkvg"), (k_at, v_at), (regs_per_thread(pl), regs_per_thread(pl)))
     lo, hi = _pair_values(kw, e, 1)
     lo, hi = _norm_rope(lo, hi, 1.0, cos_sin, pos, j, ROPE)
     # The cache keeps the rotated k and the raw v, each rounded once. The stored values are pinned, so the stores
@@ -487,9 +480,8 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
 
 
 @triton.jit
-def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, proj, ROPE: tl.constexpr,
-               OWN: tl.constexpr, SPLITS: tl.constexpr, WINDOW: tl.constexpr, KV_PAGE: tl.constexpr = PAGE,
-               MULTI: tl.constexpr = False):
+def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin, ROPE: tl.constexpr,
+               SPLITS: tl.constexpr, WINDOW: tl.constexpr, KV_PAGE: tl.constexpr = PAGE, MULTI: tl.constexpr = False):
     """Attn task ``task`` = (request ``task // (2 SPLITS)``, KV head, split); with
     ``MULTI`` (a ``multi_req`` plan: one-token requests) (KV head, ``k``-th of its ``SPLITS`` tasks) = (row, head,
     split) by :func:`_multi_task`, the row's splits as many as its share.
@@ -565,20 +557,15 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     q_at = _pair_index(qp[:, :, None], eq, GATE_ROW, ((g * GROUP + q_head) * HEAD)[:, :, None])
     k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD) + k_rows[:, :, None]
     v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD) + k_rows[:, :, None]
-    if OWN:
-        got_q, got_k, got_v = mb.poll_many(
-            ("qkvg", "qkvg", "qkvg"),
-            (
-                tlx.require_layout(mb.row_offset(req) + q_at, q3),
-                tlx.require_layout(mb.row_offset(req) + k_at, k3),
-                tlx.require_layout(mb.row_offset(req) + v_at, k3),
-            ),
-            (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
-        )
-    else:
-        got_q = tl.load(proj + tlx.require_layout(req * PROJ_WORDS + q_at, q3))
-        got_k = tl.load(proj + tlx.require_layout(req * PROJ_WORDS + k_at, k3))
-        got_v = tl.load(proj + tlx.require_layout(req * PROJ_WORDS + v_at, k3))
+    got_q, got_k, got_v = mb.poll_many(
+        ("qkvg", "qkvg", "qkvg"),
+        (
+            tlx.require_layout(mb.row_offset(req) + q_at, q3),
+            tlx.require_layout(mb.row_offset(req) + k_at, k3),
+            tlx.require_layout(mb.row_offset(req) + v_at, k3),
+        ),
+        (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
+    )
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = tl.rsqrt(tl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
     q_lo = q_lo * inv_q * Q_GAIN

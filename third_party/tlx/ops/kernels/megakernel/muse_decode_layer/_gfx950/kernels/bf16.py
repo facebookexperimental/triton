@@ -184,26 +184,6 @@ def load_global_rows(x, row_stride, k0, KS: tl.constexpr, R: tl.constexpr):
     return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
 
 
-@triton.jit
-def load_local_word_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
-    """:func:`load_global_rows` of BF16 rows that producers published as plain words (``Mailbox.store_words`` /
-    ``raise_flag``) in region ``region``, values ``k0 .. k0 + KS - 1`` of rows ``0 .. R - 1``. Call it after the CTA
-    polled the producers' flags and met at a barrier."""
-    tl.static_assert(KS % 32 == 0)
-    KI: tl.constexpr = KS // 32
-    KP: tl.constexpr = next_pow2(KI)
-    RP: tl.constexpr = next_pow2(R)
-    p = tlx.require_layout(tl.arange(0, RP * KP * 16), _blocked_1d(RP * KP * 16, tlx.num_warps()))
-    row = tl.minimum(p // (KP * 16), R - 1)
-    at = p % (KP * 16)
-    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words).
-    got = mb.load_words(region, 2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1))
-    words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
-    tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
-    barrier()
-    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
-
-
 @triton.constexpr_function
 def _blocked_1d(numel, num_warps):
     """``BlockedLayout([1], [64], [num_warps], [0])`` over ``numel >= 64 * num_warps`` elements: thread ``t``

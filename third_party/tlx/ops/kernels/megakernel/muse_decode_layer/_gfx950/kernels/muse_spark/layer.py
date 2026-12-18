@@ -4,9 +4,7 @@ The kernel runs the stages in plan order (``layer_plan``: the task split and pla
 peer-region parity, one region layout for sliding and full layers, and the code warm stage first. The launcher
 compiles first (``warmup``) and passes the compiled binary's code range to the code warm stage.
 
-The BF16 experts (layers 0 and 61) are not covered: the launcher raises. A launch can also run the fused next-layer
-QKV projection (``qnext``: ``proj_out``, ``next_qkvg``), and a launch can read one (``proj_in``); the runner does
-not enable them yet.
+The BF16 experts (layers 0 and 61) are not covered: the launcher raises.
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ FULL_SPLITS = 128
 WINDOW = attention.WINDOW
 GRID = 256
 
-# Each stage's first CTA: BASES for one row, CHAINED_BASES for more, NEXT_BASES for a launch that also runs qnext.
+# Each stage's first CTA: BASES for one row, CHAINED_BASES for more.
 BASES = {
     "qkvg": 0,
     "gate": 0,
@@ -50,20 +48,15 @@ BASES = {
 # Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
 # (behind a comb task, an unpool poll would also wait for comb's cmb puts).
 CHAINED_BASES = {**BASES, "tail": 64, "router": 160, "pool": 224, "merge": 128, "exr": 0, "comb": 0, "unpool": 64}
-NEXT_BASES = {**CHAINED_BASES, "qnext": 192, "out": 96, "exr": 128}
-# WIDE / WIDE_NEXT_EXR: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
-# so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ..;
-# with qnext exr runs in 4 parts from CTA 0.
+# WIDE: past 8 rows the attention tail takes CTAs 64 .. 191 (8 tasks a row),
+# so the router and topk move to CTAs 192 .., the pool's two row groups to 208 .., xq to 160 .. and comb to 192 ...
 WIDE = {"router": 192, "topk": 192, "pool": 208, "xq": 160, "comb": 192}
-WIDE_NEXT_EXR = (0, 4)
 
 
-def _bases(rows: int, next_qkvg: bool, *names: str) -> dict[str, int]:
-    table = NEXT_BASES if next_qkvg else BASES if rows == 1 else CHAINED_BASES
+def _bases(rows: int, *names: str) -> dict[str, int]:
+    table = BASES if rows == 1 else CHAINED_BASES
     if rows > 8:
         table = {**table, **WIDE}
-        if next_qkvg:
-            table = {**table, "exr": WIDE_NEXT_EXR[0]}
     return {name: table[name] for name in names}
 
 
@@ -93,48 +86,38 @@ CODE_TASKS = 64
 # attn tasks; full: attn), so it does not delay qkvg and the gate on CTAs 0 .. 63.
 CODE_BASE = 192
 # The full layer's gate runs on CTAs 160 .. 31 (wrapping), off most of the CTAs that run qkvg: an attention task
-# waits for its CTA's earlier qkvg and gate tasks. Not with qnext: without qkvg the attention inputs are ready at
-# once, and every CTA holds an attention task.
+# waits for its CTA's earlier qkvg and gate tasks.
 GATE_BASE_FULL = 160
 
 
-def _exr_parts(rows: int, next_qkvg: bool) -> int:
-    """The exr tasks' parts: one at one row, past it two with qnext (four past 8 rows), else ``EXR_PARTS``."""
+def _exr_parts(rows: int) -> int:
+    """The exr tasks' parts: one at one row, else ``EXR_PARTS``."""
     if rows == 1:
         return 1
-    if next_qkvg:
-        return WIDE_NEXT_EXR[1] if rows > 8 else 2
     return int(moe_experts.EXR_PARTS)
 
 
-def layer_plan(full: bool, rows: int, own_qkvg: bool, next_qkvg: bool, bf16_experts: bool,
-               multi_req: bool = False) -> Plan:
-    """The plan of one layer's launch: ``rows`` one-token requests. ``own_qkvg``: the launch
-    computes its own projection (else it reads one, ``proj_in``); ``next_qkvg``: it also runs the next layer's
-    (qnext). ``multi_req``: the rows are one-token requests whose attn tasks are shared out over the
-    rows by their keys (``attention.stages(..., multi_req=True)``, :func:`attn_splits`)."""
+def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = False) -> Plan:
+    """The plan of one layer's launch: ``rows`` one-token requests. ``multi_req``: the rows are one-token requests
+    whose attn tasks are shared out over the rows by their keys (``attention.stages(..., multi_req=True)``,
+    :func:`attn_splits`)."""
     if not 1 <= rows <= MAX_ROWS:
         raise ValueError(f"a launch serves 1 to {MAX_ROWS} one-token requests, got {rows}")
-    if next_qkvg and rows == 1:
-        raise ValueError("qnext needs more than one row")
     if bf16_experts:
         raise NotImplementedError("the TLX layer covers MXFP4 experts")
     splits = attn_splits(full, rows, multi_req)
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
     regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions() + moe_route.regions() +
                moe_pool.regions() + moe_experts.regions() + moe_tail.regions())
-    nq = next_qkvg
-    qg = _bases(rows, nq, "qkvg", "gate")
-    if full and not nq:
+    qg = _bases(rows, "qkvg", "gate")
+    if full:
         qg["gate"] = GATE_BASE_FULL
-    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + qkvg.stages(qg, own_qkvg) +
-              attention.stages(_bases(rows, nq, "head", "attn", "merge"), splits, rows, own_qkvg, multi_req) +
-              attn_tail.stages(_bases(rows, nq, "oproj", "tail"), rows) +
-              moe_route.stages(_bases(rows, nq, "router", "topk"), rows) +
-              moe_pool.stages(_bases(rows, nq, "pool"), rows) + moe_experts.stages(
-                  _bases(rows, nq, "slt", "xq", "ex1", "exr", "ex2"), rows, _exr_parts(rows, next_qkvg), bf16_experts) +
-              moe_tail.stages(_bases(rows, nq, "comb", "unpool", "out"), rows, 8 if next_qkvg else 16, next_qkvg) +
-              (qkvg.next_stages(_bases(rows, nq, "qnext")) if next_qkvg else ()))
+    stages = ((Stage("code", CODE_TASKS, CODE_BASE), ) + qkvg.stages(qg) +
+              attention.stages(_bases(rows, "head", "attn", "merge"), splits, rows, multi_req) +
+              attn_tail.stages(_bases(rows, "oproj", "tail"), rows) +
+              moe_route.stages(_bases(rows, "router", "topk"), rows) + moe_pool.stages(_bases(rows, "pool"), rows) +
+              moe_experts.stages(_bases(rows, "slt", "xq", "ex1", "exr", "ex2"), rows, _exr_parts(rows), bf16_experts) +
+              moe_tail.stages(_bases(rows, "comb", "unpool", "out"), rows, 16))
     peers = attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS
     # CTA stages poll mailboxes owned by other CTAs. The 256-CTA grid assumes co-residency on
     # MI350X with one CTA per compute unit. Concurrent kernels can prevent progress by occupying CUs.
@@ -143,10 +126,10 @@ def layer_plan(full: bool, rows: int, own_qkvg: bool, next_qkvg: bool, bf16_expe
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])
 def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_col, tap_row, code_offset,
-                                code_quads, proj_in, proj_out, w_next, PLAN: tl.constexpr, RANK: tl.constexpr,
-                                SPLITS: tl.constexpr, WIN: tl.constexpr, ROPE: tl.constexpr, TAP: tl.constexpr,
-                                WHOLE_ROWS: tl.constexpr, BF16_EXPERTS: tl.constexpr,
-                                KV_PAGE: tl.constexpr = attention.PAGE, MULTI: tl.constexpr = False):
+                                code_quads, PLAN: tl.constexpr, RANK: tl.constexpr, SPLITS: tl.constexpr,
+                                WIN: tl.constexpr, ROPE: tl.constexpr, TAP: tl.constexpr, WHOLE_ROWS: tl.constexpr,
+                                BF16_EXPERTS: tl.constexpr, KV_PAGE: tl.constexpr = attention.PAGE,
+                                MULTI: tl.constexpr = False):
     """One decode step of one layer on rank ``RANK``: every stage of ``PLAN`` in plan order."""
     tl.static_assert(not BF16_EXPERTS, "the TLX layer covers the MXFP4 experts")
     peers = mailbox.load_peers(bases, RANK, layer & 1, WORLD)
@@ -159,22 +142,20 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
      pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
 
-    OWN: tl.constexpr = schedule.has_stage(PLAN, "qkvg")
-    if OWN:
-        task, active = schedule.stage_task(PLAN, "qkvg")
-        if active:
-            qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN)
+    task, active = schedule.stage_task(PLAN, "qkvg")
+    if active:
+        qkvg.qkvg_stage(mb, task, w_qkvg, a_in, HIDDEN)
     task, active = schedule.stage_task(PLAN, "gate")
     if active:
         qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
     task, active = schedule.stage_task(PLAN, "head")
     if active:
-        attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, proj_in, ROPE, OWN, KV_PAGE)
+        attention.head_stage(mb, task, seq_len, slot, k_cache, v_cache, cos_sin, ROPE, KV_PAGE)
     G: tl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
     for i in range(attn_rounds):
-        attention.attn_stage(mb, attn_task + i * G, seq_len, page_table, table_stride, k_cache, v_cache, cos_sin,
-                             proj_in, ROPE, OWN, SPLITS, WIN, KV_PAGE, MULTI)
+        attention.attn_stage(mb, attn_task + i * G, seq_len, page_table, table_stride, k_cache, v_cache, cos_sin, ROPE,
+                             SPLITS, WIN, KV_PAGE, MULTI)
     task, active = schedule.stage_task(PLAN, "merge")
     if active:
         attention.merge_stage(mb, task, SPLITS, seq_len, WIN, MULTI)
@@ -230,18 +211,14 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     if active:
         moe_tail.out_stage(mb, task, post_gain, beta2, in_gain, a_out, h_next, tap, tap_col, tap_row, RANK, TAP,
                            WHOLE_ROWS,
-                           schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN), schedule.has_stage(PLAN, "qnext"))
-    if schedule.has_stage(PLAN, "qnext"):
-        task, active = schedule.stage_task(PLAN, "qnext")
-        if active:
-            qkvg.qnext_stage(mb, task, w_next, proj_out, schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN))
+                           schedule.stage_tasks(PLAN, "out") // schedule.rows(PLAN))
 
 
-def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, proj_in, proj_out, next_qkvg, rank: int,
-                 full: bool, rows: int, whole_rows: bool, bf16_experts: bool, compile_only: bool,
-                 multi_req: bool | None = None, kv_page: int = 64, window: int = WINDOW):
+def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, rank: int, full: bool, rows: int,
+                 whole_rows: bool, bf16_experts: bool, compile_only: bool, multi_req: bool | None = None,
+                 kv_page: int = 64, window: int = WINDOW):
     """Compile layer ``layer``'s launch (``warmup``), then, unless ``compile_only``, launch it with the binary's code
-    range. ``proj_in``, ``proj_out`` and ``next_qkvg``: the fused next-layer QKV projection, ``None`` without it.
+    range.
 
     ``multi_req``: ``rows`` one-token requests (see :func:`layer_plan`; ``None``: the per-kind mode,
     :func:`served_multi_req`). ``kv_page``: tokens a KV page, 64 (BF16 cache) or 16 (SGLang's FP8 e4m3 serving
@@ -250,17 +227,14 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
         multi_req = served_multi_req(full, rows)
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
-    plan = layer_plan(full, rows, proj_in is None, proj_out is not None, bf16_experts, multi_req)
+    plan = layer_plan(full, rows, bf16_experts, multi_req)
     if tap is None:
         tap_args = (attn_ops[0], 0, 0)
     else:
         tap_args = (tap, tap_slot * tap.shape[2], tap.stride(0))
-    proj_args = (scratch.view(torch.int32) if proj_in is None else proj_in,
-                 scratch.view(torch.int32) if proj_out is None else proj_out,
-                 attn_ops[0] if next_qkvg is None else next_qkvg)
 
     def kernel_args(code):
-        return (scratch, step, layer, bases, attn_ops, moe_ops, *tap_args, *code, *proj_args, plan.key, rank,
+        return (scratch, step, layer, bases, attn_ops, moe_ops, *tap_args, *code, plan.key, rank,
                 attn_splits(full, rows, multi_req), 0 if full else window, not full, tap
                 is not None, whole_rows, bf16_experts, kv_page, multi_req)
 

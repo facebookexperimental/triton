@@ -10,7 +10,7 @@ Rank ``r`` owns pooled columns ``512 r ..`` of the expert outputs and hidden col
   ``[1024, 4096]``) of every whole combined row, rounded to BF16 (``p``), and ``y = p`` times the post-FFN gain. For
   each row a task puts ``p`` (two BF16 a word), ``alpha h'`` and four partial sums into every rank's ``ffn``, in one
   store per rank.
-* out, 16 tasks of 512 hidden columns per row (8 with the fused next-layer QKV projection): the post-FFN norm and
+* out, 16 tasks of 512 hidden columns per row: the post-FFN norm and
   the next layer's input norm from every rank's ``ffn`` sums, the residual gate ``h'' = beta y inv + alpha h'``, and
   the next attention input, BF16.
 
@@ -66,16 +66,15 @@ def regions() -> tuple[tuple[str, int], ...]:
         ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
         # BF16 pairs of p, FP32 alpha h' [column], then the FP32 sums: [rank][task][sum].
         ("ffn", int(SUMS_AT) + world * int(UNPOOL_TASKS) * int(SUMS)),
-        # BF16 words of the next attention input, and a flag per out task: the input of the fused next-layer QKV
-        # projection (qnext, not enabled by the runner yet).
+        # Unused: the input of the removed fused next-layer QKV projection, kept so that the mailbox layout (and so
+        # every compiled kernel) does not change.
         ("anx", int(HIDDEN) // 4),
         ("anxf", int(OUT_TASKS)),
     )
 
 
-def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool) -> tuple[Stage, ...]:
-    """Comb1, comb2, unpool and out of ``rows`` token rows, placed by ``bases``. ``out_per_row``: out tasks a row;
-    ``publish``: the out tasks also publish the row in ``anx`` / ``anxf`` for a fused next-layer QKV projection."""
+def stages(bases: dict[str, int], rows: int, out_per_row: int) -> tuple[Stage, ...]:
+    """Comb1, comb2, unpool and out of ``rows`` token rows, placed by ``bases``. ``out_per_row``: out tasks a row."""
     if out_per_row not in (8, 16):
         raise ValueError(f"out tasks a row: 8 or 16, got {out_per_row}")
     comb, unpool, out = placement(bases, ("comb", "unpool", "out"))
@@ -84,7 +83,7 @@ def stages(bases: dict[str, int], rows: int, out_per_row: int, publish: bool) ->
         Stage("comb1", c, comb, reads=("rr", "route"), writes=("ss3", )),
         Stage("comb2", c, comb, reads=("ss3", ), writes=("cmb", )),
         Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffn", )),
-        Stage("out", out_per_row * rows, out, reads=("ffn", ), writes=("anx", "anxf") if publish else ()),
+        Stage("out", out_per_row * rows, out, reads=("ffn", ), writes=()),
     )
 
 
@@ -344,7 +343,6 @@ def out_stage(
     TAP: tl.constexpr,
     WHOLE_ROWS: tl.constexpr,
     PER_ROW: tl.constexpr,
-    PUBLISH: tl.constexpr,
 ):
     """Out task ``task``: next attention input values ``(8192 / PER_ROW) (task % PER_ROW) ..`` of row ``task //
     PER_ROW`` to ``a_out`` (BF16 ``[rows, 8192]``), from every rank's ``ffn``.
@@ -356,7 +354,6 @@ def out_stage(
             ``[rows, 1024]``.
         tap, tap_col, tap_row: With ``TAP``, every task also stores its columns of ``bf16(h'')`` at ``tap + row *
             tap_row + tap_col``.
-        PUBLISH: Also publish the words in ``anx`` and raise ``anxf`` (the fused next-layer QKV projection).
     """
     row, task = schedule.row_task(task, PER_ROW)
     mb = mb.row(row)
@@ -380,10 +377,6 @@ def out_stage(
     h_lo = tl.fma(b_lo, y_lo * inv, ah_lo.to(tl.float32, bitcast=True))
     h_hi = tl.fma(b_hi, y_hi * inv, ah_hi.to(tl.float32, bitcast=True))
     word = _bf16_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
-    if PUBLISH:
-        # First: raise_flag waits for every earlier store of the wave.
-        mb.store_words("anx", i, word)
-        mb.raise_flag("anxf", task)
     tl.store(a_out.to(tl.pointer_type(tl.int32), bitcast=True) + i, word)
     if WHOLE_ROWS:
         at = h_next + row * HIDDEN + c

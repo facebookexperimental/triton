@@ -146,7 +146,7 @@ class Workspace(_runner.Runner):
         (selected_kv, ) = kv
         layer, mailbox = _runner._kernels()
         plans = "\n".join(
-            str(layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).key)
+            str(layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).key)
             for full in sorted({full
                                 for _, full in order})
             for rows in widths)

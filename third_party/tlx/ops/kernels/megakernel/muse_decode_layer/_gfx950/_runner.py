@@ -139,16 +139,16 @@ def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights,
     attn_ops, moe_ops = weights.kernel_args(h=h, a=a, seq_len=seq_len, slot=slots, page_table=page_table,
                                             table_stride=table_stride, k_cache=k_cache, v_cache=v_cache, h_out=h_out,
                                             a_out=a_out)
-    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, None, None, None,
-                              rank=rank, full=full, rows=rows, whole_rows=whole_rows, bf16_experts=False,
-                              compile_only=compile_only, kv_page=kv_page, window=window)
+    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, rank=rank, full=full,
+                              rows=rows, whole_rows=whole_rows, bf16_experts=False, compile_only=compile_only,
+                              kv_page=kv_page, window=window)
 
 
 def scratch_pairs(max_rows: int = MAX_ROWS) -> int:
     """Int64 mailbox entries for every launch of up to ``max_rows`` rows (both kinds of layer)."""
     layer, _ = _kernels()
     return max(
-        layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).scratch_pairs
+        layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
         for rows in range(1, max_rows + 1))
 
