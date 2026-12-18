@@ -268,10 +268,23 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
         raise InvalidInput("gfx1250 prefill expects page64 caches and a page table covering max_seqlen_k")
     if max_q == 0 or used_k.numel() == 0:
         return out
+    if _use_tuned(max_q, max_context_len, sliding_window):
+        from .gfx1250_wmma_tuned import launch_packed as launch_tuned
+
+        launch_tuned(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, max_context_len=max_context_len,
+                     shuffled=shuffled_kv_cache)
+        return out
     bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
     launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache,
                   warps=warps, waves=waves, staged=staged)
     return out
+
+
+def _use_tuned(max_q, max_context_len, window):
+    """Two packed kernels until they are unified: `gfx1250_wmma_tuned` measured faster on windows and on prompts under
+    16K rows, `gfx1250_wmma` (facebookexperimental/triton#5674) by about 2% on longer global prompts."""
+    windowed = bool(window) and max_context_len > window
+    return windowed or max_q < 16384
 
 
 def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False):
