@@ -25,6 +25,12 @@ def rows(plan):
 
 
 @triton.constexpr_function
+def chain(plan):
+    """Consecutive rows that are one request's tokens (``Plan.chain``)."""
+    return plan.plan.chain
+
+
+@triton.constexpr_function
 def row_pairs(plan):
     """Mailbox pairs between two rows' copies of a region."""
     return plan.plan.row_pairs

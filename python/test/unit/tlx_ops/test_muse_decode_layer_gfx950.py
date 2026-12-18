@@ -901,7 +901,7 @@ def _digest_worker(rank, world, port):
     odd = 5
     for fields, change in (
         ("maximum page-table width", dict(max_pages=300)),
-        ("decode widths, mailbox protocol", dict(shapes=(1, 2))),
+        ("launch shapes, mailbox protocol", dict(shapes=(1, 2))),
         ("KV format", dict(caches={1: bf16, 2: bf16})),
         ("layer order and kinds", dict(layers={1: sliding, 3: full}, caches={1: fp8, 3: fp8})),
     ):
@@ -921,7 +921,7 @@ def _digest_worker(rank, world, port):
 
 
 def test_protocol_digests_must_agree():
-    """Eight Gloo ranks on the CPU: identical inputs give one launch protocol (layer order and kinds, decode widths,
+    """Eight Gloo ranks on the CPU: identical inputs give one launch protocol (layer order and kinds, launch shapes,
     KV format, page-table width, window, poll retry limit, kernel source, mailbox plans); one rank that deviates in
     any of them makes every rank raise ``InvalidInput`` naming it, before anything compiles."""
     _spawn(_digest_worker, _WORLD, timeout_s=300)
