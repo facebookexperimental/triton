@@ -2,6 +2,10 @@ name: Meta Triton GPU Tests
 
 # release/3.8.x copy of main's GPU CI: one wheel from build.yml, tested on
 # H100, B200 and MI350 with 3.8's own suites.
+# Set GPU_CI_SKIP_PLATFORMS to a comma-separated list of offline platforms
+# (for example, b200). The selector skips them before allocating GPU runners.
+# Fork PRs cannot read that variable. PAUSED_PLATFORMS in the selector applies
+# to every run. To restore B200, remove it from both settings.
 on:
   push:
     # release/3.8.x also gets commits exported from fbsource that never had a PR. The Meta
@@ -42,6 +46,7 @@ jobs:
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
+          GPU_CI_SKIP_PLATFORMS: ${{ vars.GPU_CI_SKIP_PLATFORMS }}
         run: python3 .github/scripts/gpu_test_selection.py
 
   build:
