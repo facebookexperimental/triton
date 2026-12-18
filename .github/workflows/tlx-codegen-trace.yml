@@ -211,6 +211,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
+          version: "0.13.17"
       - name: Create venv
         run: |
           uv venv "${RUNNER_TEMP}/venv" --python 3.12
