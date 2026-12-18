@@ -10,7 +10,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 from torch._subclasses.fake_tensor import is_fake
 from triton.tlx.ops._catalog import InvalidInput
-from triton.tlx.ops.kernels.mm_mxfp._shapes import MODEL_LINEAR_SHAPES
+from triton.tlx.ops.kernels.mm_mxfp._shapes import MODEL_LINEAR_SHAPES, WUKONG_TILES
 
 _MODEL_LINEAR_SHAPES = frozenset(MODEL_LINEAR_SHAPES)
 
@@ -2355,6 +2355,20 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             "gfx950 MXFP8 GEMM requires data and output byte spans addressable with signed 32-bit offsets")
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    tile = WUKONG_TILES.get((m, n, k))
+    if tile and sf_layout in {"natural", "mfma_preshuffled"}:
+        _, bn, split_k = tile
+        aligned = all(_aligned(t, 16) for t in (a, b, out))
+        if sf_layout == "natural" and aligned:
+            a_scale, b_scale, pack = _mfma_scale_launch(a_scale.view(torch.uint8), b_scale.view(torch.uint8), bn)
+            pack.kernel[pack.grid](*pack.args, **pack.kwargs)
+            sf_layout = "mfma_preshuffled"
+        if sf_layout == "mfma_preshuffled" and b_scale.numel() == triton.cdiv(n, bn) * 256 * (k // 32):
+            if not aligned or not all(_aligned(t, 4) for t in (a_scale, b_scale)):
+                raise InvalidInput("Native MXFP8 tiles need 16-byte aligned data and 4-byte aligned scales")
+            for launch in _cadence_launches(a, a_scale, b, b_scale, out, bn, split_k, runtime_m=False):
+                launch.kernel[launch.grid](*launch.args, **launch.kwargs)
+            return out
     if sf_layout == "natural" and (m, n, k) in _BLOCKED_ROUTE_NATURAL_SHAPES:
         a_scale, b_scale = _pack_cublas_blocked_scale_pair(a_scale, b_scale)
         sf_layout = "cublas_blocked"
@@ -2590,8 +2604,8 @@ def _unused_pointer(a):
     return torch.empty(1, dtype=torch.float32, device=a.device)
 
 
-def _check_launch_operands(a, a_scale, b, b_scale, out):
-    """Checks the operands of a natural-scale launch without comparing a symbolic M."""
+def _check_launch_operands(a, a_scale, b, b_scale, out, sf_layout="natural"):
+    """Checks the operands of an explicit launch without specializing M."""
     m, k = a.shape
     n, b_k = b.shape
     if b_k != k:
@@ -2601,7 +2615,7 @@ def _check_launch_operands(a, a_scale, b, b_scale, out):
         raise InvalidInput(f"tlx.ops.mm_mxfp_launch expects E4M3 a and b; got {a.dtype} and {b.dtype}")
     if a_scale.dtype != torch.float8_e8m0fnu or b_scale.dtype != torch.float8_e8m0fnu:
         raise InvalidInput(f"tlx.ops.mm_mxfp_launch expects E8M0 scales; got {a_scale.dtype} and {b_scale.dtype}")
-    if tuple(a_scale.shape) != (m, k // 32) or tuple(b_scale.shape) != (n, k // 32):
+    if sf_layout == "natural" and (tuple(a_scale.shape) != (m, k // 32) or tuple(b_scale.shape) != (n, k // 32)):
         raise InvalidInput("tlx.ops.mm_mxfp_launch natural scales must have shapes "
                            f"a_scale={(m, k // 32)}, b_scale={(n, k // 32)}; got "
                            f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
@@ -2700,6 +2714,97 @@ def mm_mxfp_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
     reduce = KernelLaunch(_reduce_split_k_masked, (triton.cdiv(m, 32), n // block_n),
                           (workspace, out, m, n, split_k, 32, block_n), dict(SHAPE_M=0, num_warps=8))
     return (launch, reduce)
+
+
+@triton.jit
+def _pack_mfma_scales(A, B, PA, PB, a_elements, N: tl.constexpr, GROUPS: tl.constexpr, TILE_N: tl.constexpr,
+                      BLOCK: tl.constexpr):
+    start = tl.program_id(0) * BLOCK
+    is_a = start < a_elements
+    if is_a:
+        src, dst = A, PA
+    else:
+        src, dst = B, PB
+        start -= a_elements
+    i = start + tl.arange(0, BLOCK)
+    row = i // (64 * GROUPS) * 64 + i % 2 * 32 + i // 4 % 32
+    col = i // 256 % (GROUPS // 4) * 4 + i // 2 % 2 * 2 + i // 128 % 2
+    if TILE_N == 192:
+        valid = is_a | ((row % 128 < 96) & (row // 128 * 96 + row % 128 < N))
+        row = tl.where(is_a, row, row // 128 * 96 + row % 128)
+        value = tl.load(src + row * GROUPS + col, mask=valid, other=127)
+    else:
+        value = tl.load(src + row * GROUPS + col)
+    tl.store(dst + i, value)
+
+
+def _mfma_scale_launch(sa, sb, tile_n):
+    n, groups = sb.shape
+    pa = torch.empty_like(sa)
+    pb = torch.empty((triton.cdiv(n, tile_n) * 256, groups), dtype=sb.dtype, device=sb.device)
+    block = 1024 if groups % 8 == 0 else 512
+    return pa, pb, KernelLaunch(_pack_mfma_scales, ((pa.numel() + pb.numel()) // block, ),
+                                (sa, sb, pa, pb, sa.numel(), n, groups, tile_n, block), dict(num_warps=4))
+
+
+def _cadence_launches(a, sa, b, sb, out, tile_n, split_k, *, runtime_m):
+    m, k = a.shape
+    n = b.shape[0]
+    sa, sb = sa.view(torch.uint8), sb.view(torch.uint8)
+    target = _allocate_split_workspace(a, split_k, m, n) if split_k > 1 else out
+    options = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=32, enable_sched_group_barrier_scheduler=split_k == 1
+                   and n != 14336, sched_group_barrier_mfma_per_dwordx4=4, disable_unclustered_high_rp_reschedule=True,
+                   reverse_local_assignment=True, sink_insts_to_avoid_spills=True, mfma_vgpr_form=False)
+    if tile_n == 192:
+        columns = triton.cdiv(n, 192)
+        grid = (columns * split_k, m // 128) if runtime_m else (m // 128 * columns * split_k, )
+        gemm = KernelLaunch(
+            _gemm_native_cadence_128x192, grid, (a, b, sa, sb, target, 128 if runtime_m else m, n, k, 1),
+            dict(A_SHUFFLED=True, B_SHUFFLED=True, MODEL_XCD=split_k > 1, STREAMING_STORE=False, ROTATE=0,
+                 SPLIT_K=split_k, GRID_M=runtime_m, **options))
+    else:
+        gemm = KernelLaunch(
+            _gemm_native_256x256_split16, (m // 256 * (n // 256), ),
+            (a, b, sa, sb, out, _unused_pointer(a) if runtime_m else out, 256 if runtime_m else m, n, k, 256, 256, 2,
+             1),
+            dict(SCALES_SHUFFLED=True, BALANCED_G2L_CADENCE=True, FLY_CADENCE=True, STREAMING_STORE=n == 25088,
+                 GRID_M=runtime_m, XCD_SPLIT=False, **options))
+    if split_k == 1:
+        return (gemm, )
+    block_n = 128 if n % 128 == 0 else 64 if n % 64 == 0 else 32
+    grid = (m // 32, n // block_n)
+    args = (target, out, m, n, split_k, 32, block_n)
+    if runtime_m:
+        reduce = KernelLaunch(_reduce_split_k_masked, grid, args, dict(SHAPE_M=0, num_warps=8))
+    else:
+        reduce = KernelLaunch(_reduce_split_k, grid, args, dict(num_warps=8))
+    return gemm, reduce
+
+
+def wukong_mxfp8_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
+    """Return the gfx950 launch plan for a Wukong MXFP8 projection."""
+    if a.ndim != 2 or b.ndim != 2 or config not in ("cadence192:split_k=4", "cadence192:split_k=1", "cadence256"):
+        raise InvalidInput(f"Unsupported Wukong MXFP8 launch: {config!r}")
+    m, k = a.shape
+    n = b.shape[0]
+    tile_n = int(config.partition(":")[0].removeprefix("cadence"))
+    split_k = 4 if config == "cadence192:split_k=4" else 1
+    expected = (n, k) in {(25088, 5888), (14336, 5120)}
+    if tile_n == 192:
+        expected = (n, k) in {(10304, 11776), (10496, 11776)} if split_k == 4 else ((n, k) in {(43904, 4480),
+                                                                                               (44032, 4608)})
+
+    if not expected or sf_layout not in ("natural", ):
+        raise InvalidInput(f"Unsupported Wukong MXFP8 shape or scale layout: {n}, {k}, {config!r}, {sf_layout!r}")
+    _check_launch_operands(a, a_scale, b, b_scale, out, sf_layout)
+    row_multiple = 128 if tile_n == 192 else (384 if tile_n == 160 else 256)
+    if isinstance(m, int) and (m <= 0 or m % row_multiple or max(m * k, 2 * m * n, split_k * m * n) >= 2**31):
+        raise InvalidInput("Invalid padded row count for Wukong MXFP8")
+    if not all(_aligned(t, 16) for t in (a, b, out)):
+        raise InvalidInput("Wukong MXFP8 requires 16-byte alignment")
+
+    pa, pb, pack = _mfma_scale_launch(a_scale.view(torch.uint8), b_scale.view(torch.uint8), tile_n)
+    return (pack, *_cadence_launches(a, pa, b, pb, out, tile_n, split_k, runtime_m=True))
 
 
 # -----------------------------------------------------------------------------
@@ -4685,6 +4790,8 @@ def _n128x192_store_acc_128x192(value, C, pm, pn, mi: tl.constexpr, ni: tl.const
         value.to(tlx.dtype_of(C)),
         C,
         offsets,
+        mask=(tlx.require_layout(tl.broadcast_to(cols < N, [4, 32, 32]),
+                                 tlx.amd_mfma_layout(4, [32, 32, 64], False, [4, 1, 1])) if N % 192 else None),
         cache=".cs" if STREAMING_STORE else "",
     )
 
@@ -4693,12 +4800,30 @@ def _n128x192_store_acc_128x192(value, C, pm, pn, mi: tl.constexpr, ni: tl.const
 def _gemm_native_cadence_128x192(A, B, SA, SB, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
                                  GROUP_M: tl.constexpr, STREAMING_STORE: tl.constexpr = False,
                                  MODEL_XCD: tl.constexpr = True, A_SHUFFLED: tl.constexpr = False,
-                                 B_SHUFFLED: tl.constexpr = False, ROTATE: tl.constexpr = 0):
-    tl.static_assert(K % 128 == 0 and M % 128 == 0 and N % 192 == 0)
+                                 B_SHUFFLED: tl.constexpr = False, ROTATE: tl.constexpr = 0, SPLIT_K: tl.constexpr = 1,
+                                 GRID_M: tl.constexpr = False):
+    tl.static_assert(M % 128 == 0 and N % 32 == 0)
     gm: tl.constexpr = M // 128
-    gn: tl.constexpr = N // 192
+    gn: tl.constexpr = triton.cdiv(N, 192)
+    tl.static_assert(K % (128 * SPLIT_K) == 0)
+    PANELS: tl.constexpr = K // (128 * SPLIT_K)
     total: tl.constexpr = gm * gn
     pid = tl.program_id(0)
+    if GRID_M:
+        tl.static_assert(M == 128 and A_SHUFFLED)
+        row = tl.program_id(1) * 128
+        A += row * K
+        SA += row * (K // 32)
+        C += row * N
+    if SPLIT_K > 1:
+        split = pid // total
+        pid = pid % total
+        first_panel = split * PANELS
+        A = A + first_panel * 128
+        B = B + first_panel * 128
+        SA = SA + first_panel * (256 if A_SHUFFLED else 512)
+        SB = SB + first_panel * (256 if B_SHUFFLED else 512)
+        C = C + split * (tl.num_programs(1) * 128 if GRID_M else M) * N
     if MODEL_XCD:
         per_xcd: tl.constexpr = triton.cdiv(total, 8)
         tall_xcds: tl.constexpr = total % 8 or 8
@@ -4757,18 +4882,18 @@ def _gemm_native_cadence_128x192(A, B, SA, SB, C, M: tl.constexpr, N: tl.constex
     b1 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(B), 3, layout=b_shared)
     a_stages = tl.tuple([a0, a1])
     b_stages = tl.tuple([b0, b1])
-    piece: tl.constexpr = K // 128 if ROTATE > 0 else 0
-    rot = (pm * gn + pn) % ROTATE * (K // 128) // ROTATE if ROTATE > 0 else 0
+    piece: tl.constexpr = PANELS if ROTATE > 0 else 0
+    rot = (pm * gn + pn) % ROTATE * PANELS // ROTATE if ROTATE > 0 else 0
     _n128x192_publish_128x192(A, B, pm, pn, rot, a0, b0, M, N, K)
     scales_a, scales_b = _n128x192_packed_scales_128(SA, SB, pm, pn, rot, M, N, K, A_SHUFFLED, B_SHUFFLED)
-    if K // 128 > 1:
+    if PANELS > 1:
         _n128x192_publish_128x192(A, B, pm, pn, _rotated_panel(1, 0, rot, piece), a1, b1, M, N, K)
-    tlx.async_load_wait_group(1 if K // 128 > 1 else 0)
+    tlx.async_load_wait_group(1 if PANELS > 1 else 0)
     tlx.workgroup_barrier()
     operands_a = tl.tuple([_n128x192_read_a_128(a0, index % 2, index // 2, dot_a) for index in range(4)])
     operands_b = tl.tuple([_n256x192_fly_layout_read_b(b0, index % 3, index // 3, dot_b) for index in range(6)])
     acc = tl.tuple([tlx.zeros((4, 32, 32), tl.float32, layout=mma) for _ in range(6)])
-    loop_end: tl.constexpr = max(((K // 128 - 2) // 2) * 2, 0)
+    loop_end: tl.constexpr = max(((PANELS - 2) // 2) * 2, 0)
     if loop_end > 0:
         for stage in tl.static_range(2):
             acc, operands_a, operands_b, scales_a, scales_b = _n128x192_step_128x192(
@@ -4781,11 +4906,11 @@ def _gemm_native_cadence_128x192(A, B, SA, SB, C, M: tl.constexpr, N: tl.constex
                     A, B, SA, SB, pm, pn, panel + stage, a_stages[stage], b_stages[stage], a_stages[1 - stage],
                     b_stages[1 - stage], operands_a, operands_b, scales_a, scales_b, acc, mma, dot_a, dot_b, M, N, K,
                     True, True, A_SHUFFLED, B_SHUFFLED, rot, piece)
-    for panel in tl.static_range(loop_end, K // 128):
+    for panel in tl.static_range(loop_end, PANELS):
         acc, operands_a, operands_b, scales_a, scales_b = _n128x192_step_128x192(
             A, B, SA, SB, pm, pn, panel, a_stages[panel % 2], b_stages[panel % 2], a_stages[1 - panel % 2],
             b_stages[1 - panel % 2], operands_a, operands_b, scales_a, scales_b, acc, mma, dot_a, dot_b, M, N, K,
-            panel + 2 < K // 128, panel + 1 < K // 128, A_SHUFFLED, B_SHUFFLED, rot, piece)
+            panel + 2 < PANELS, panel + 1 < PANELS, A_SHUFFLED, B_SHUFFLED, rot, piece)
     acc = tlx.amd_mfma_commit(acc)
     for ni in tl.static_range(3):
         for mi in tl.static_range(2):
@@ -5208,26 +5333,31 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                                  BM: tl.constexpr, BN: tl.constexpr, WARPS_M: tl.constexpr, SPLIT_K: tl.constexpr,
                                  SCALES_SHUFFLED: tl.constexpr = False, BALANCED_G2L_CADENCE: tl.constexpr = False,
                                  STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False,
-                                 XCD_SPLIT: tl.constexpr = False):
+                                 GRID_M: tl.constexpr = False, XCD_SPLIT: tl.constexpr = False):
     tl.static_assert(BM == 256 and BN == 256 and WARPS_M == 2 and
                      (SPLIT_K == 1 or SPLIT_K == 2 or SPLIT_K == 4 or SPLIT_K == 8 or SPLIT_K == 12 or SPLIT_K == 16))
     tl.static_assert(K % (128 * SPLIT_K) == 0 and M % 256 == 0)
     piece_panels: tl.constexpr = K // (128 * SPLIT_K)
     tl.static_assert(piece_panels >= 2 and piece_panels % 2 == 0)
-    gm: tl.constexpr = triton.cdiv(M, 256)
     gn: tl.constexpr = triton.cdiv(N, 256)
-    total: tl.constexpr = gm * gn
+    if GRID_M:
+        gm = tl.num_programs(0) // gn
+        total = gm * gn
+    else:
+        gm: tl.constexpr = triton.cdiv(M, BM)
+        total: tl.constexpr = gm * gn
     raw_pid = tl.program_id(0)
     if XCD_SPLIT:
+        tl.static_assert(not GRID_M)
         split_id, pid = _xcd_split_tile(raw_pid, total, SPLIT_K)
     else:
-        split_id = raw_pid // total
-        pid = raw_pid % total
+        split_id = 0 if GRID_M else raw_pid // total
+        pid = raw_pid if GRID_M else raw_pid % total
     tl.assume((split_id >= 0) & (split_id < SPLIT_K))
     first_panel = split_id * piece_panels
     if not XCD_SPLIT:
-        per_xcd: tl.constexpr = triton.cdiv(total, 8)
-        tall_xcds: tl.constexpr = total % 8 or 8
+        per_xcd = (total + 7) // 8
+        tall_xcds = (total - 1) % 8 + 1
         xcd, local_pid = pid % 8, pid // 8
         pid = tl.where(xcd < tall_xcds, xcd * per_xcd + local_pid,
                        tall_xcds * per_xcd + (xcd - tall_xcds) * (per_xcd - 1) + local_pid)
@@ -5237,6 +5367,12 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
     pn = pid % (4 * gn) // group_m
     tl.assume((pm >= 0) & (pm < gm))
     tl.assume((pn >= 0) & (pn < gn))
+    if GRID_M:
+        tl.static_assert(M == 256 and SPLIT_K == 1 and SCALES_SHUFFLED)
+        A += pm * 256 * K
+        SA += pm * 256 * (K // 32)
+        C += pm * 256 * N
+        pm = 0
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [32, 32, 64], False, [4, 1, 1])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=16)
     dot_b: tl.constexpr = tlx.dot_operand_layout(1, mma, k_width=16)
