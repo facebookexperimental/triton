@@ -1187,6 +1187,14 @@ def test_flash_attn_mxfp8_gfx950_benchmark_supports_backward(monkeypatch):
     assert directions("gfx1250") == {"fwd"}
 
 
+def test_hstu_cross_attn_reference_accepts_the_benchmark_inputs():
+    import bench_hstu_cross_attn as bench
+
+    inspect.signature(bench._reference()).bind(max_seq_len=128, alpha=1.0, q=None, k=None, v=None, seq_offsets=None,
+                                               attn_scale=None, max_q_len=32, seq_offsets_q=None, num_softmax_heads=0,
+                                               num_targets=None, shared_kv=True, enable_tma=False)
+
+
 def test_hstu_cross_attn_benchmark_times_inference_shapes_forward_only(monkeypatch):
     import importlib
 
