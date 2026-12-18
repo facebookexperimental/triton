@@ -2,10 +2,15 @@
 #include "mlir/Analysis/DataFlow/SparseAnalysis.h"
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/LLVM.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/LinearLayout.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
@@ -179,17 +184,67 @@ void LayoutBackwardPropagation::visitWarpSpecRegionArgs(
   }
 }
 
-// A rank-changing memdesc_reinterpret whose result layout is user pinned
-// (local_reinterpret with an explicit layout) is an independent view of the
-// same bytes: its layout says nothing about the source's, and the source's
-// layout must not overwrite it.
-static bool isPinnedRankChangingView(Operation *op) {
-  auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
-  if (!reinterpret ||
-      !isa_and_nonnull<UserLayoutAttr>(reinterpret.getType().getEncoding()))
+// The order in which `layout` puts the bytes of a buffer of `type`: a linear
+// layout from a byte's offset to its row-major position. Fails for a padded
+// layout (padding is not linear), a layout of another rank, or a shape that is
+// not a power of two.
+static FailureOr<LinearLayout> getRowMajorByteOrder(ttg::MemDescType type,
+                                                    Attribute layout) {
+  ArrayRef<int64_t> shape = type.getShape();
+  unsigned bitWidth = type.getElementTypeBitWidth();
+  auto ranked = dyn_cast<ttg::LayoutEncodingTrait>(layout);
+  if (!isa<ttg::SharedEncodingTrait>(layout) || ttg::isPaddedEncoding(layout) ||
+      !ranked || ranked.getRank() != shape.size() ||
+      !llvm::all_of(shape, llvm::isPowerOf2_64) || bitWidth % 8 != 0)
+    return failure();
+  MLIRContext *ctx = layout.getContext();
+  LinearLayout elements =
+      reshapeLayout(ctx, ttg::toLinearLayout(shape, layout), {product(shape)});
+  return LinearLayout::identity1D(bitWidth / 8, StringAttr::get(ctx, "offset"),
+                                  *elements.getOutDimNames().begin()) *
+         elements;
+}
+
+// Whether `layout` is valid on a whole buffer of `type`'s shape and element
+// type. The type's verifier decides. Its message is dropped: here an invalid
+// layout is an answer, not an error.
+static bool isValidOnWholeBuffer(Attribute layout, ttg::MemDescType type) {
+  MLIRContext *ctx = layout.getContext();
+  ScopedDiagnosticHandler dropDiagnostics(ctx, [](Diagnostic &) {});
+  return succeeded(ttg::MemDescType::verify(
+      [&] { return emitError(UnknownLoc::get(ctx)); }, type.getShape(),
+      type.getElementType(), layout, type.getMemorySpace(),
+      type.getMutableMemory(), type.getShape()));
+}
+
+// Whether `layout` puts the bytes of `src` and of `dst`, a reinterpret of it,
+// in the same order, so that it means the same on both sides.
+static bool describesSameBytes(Attribute layout, ttg::MemDescType src,
+                               ttg::MemDescType dst) {
+  // A shared layout describes the whole allocation, but a reinterpret is never
+  // a subview: its layout starts again at the first byte of a subview source.
+  if (src.getRank() != dst.getRank() ||
+      src.getAllocShape().take_back(src.getRank()) != src.getShape())
     return false;
-  auto srcTy = cast<ttg::MemDescType>(reinterpret.getSrc().getType());
-  return srcTy.getRank() != reinterpret.getType().getRank();
+  if (src.getShape() == dst.getShape() &&
+      src.getElementTypeBitWidth() == dst.getElementTypeBitWidth())
+    return true;
+  if (!isValidOnWholeBuffer(layout, src) || !isValidOnWholeBuffer(layout, dst))
+    return false;
+  FailureOr<LinearLayout> srcBytes = getRowMajorByteOrder(src, layout);
+  FailureOr<LinearLayout> dstBytes = getRowMajorByteOrder(dst, layout);
+  return succeeded(srcBytes) && succeeded(dstBytes) && *srcBytes == *dstBytes;
+}
+
+bool isIndependentPinnedView(Operation *op) {
+  auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
+  if (!reinterpret)
+    return false;
+  auto pinned =
+      dyn_cast_or_null<UserLayoutAttr>(reinterpret.getType().getEncoding());
+  return pinned &&
+         !describesSameBytes(pinned.getLayout(), reinterpret.getSrc().getType(),
+                             reinterpret.getType());
 }
 
 static bool hasExplicitLayoutUserThroughAliases(Value root) {
@@ -231,7 +286,7 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
     ArrayRef<const LayoutEncodingLattice *> results) {
   LDBG("Visiting operation " << *op << "\n");
   if (isa<tlx::ReleaseLayoutOp, tlx::LocalAliasOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   if (isa<RegionBranchOpInterface, ttg::WarpSpecializePartitionsOp>(op))
@@ -663,7 +718,7 @@ LogicalResult LayoutForwardPropagation::visitOperation(
            ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
            ttg::MemDescTransOp, ttg::MemDescReshapeOp, ttng::TMEMSubSliceOp,
            ttg::LocalAllocOp, ttng::TMEMAllocOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   for (const auto [operandIdx, operandLattice] : llvm::enumerate(operands)) {
