@@ -1,13 +1,12 @@
 {
-  "based_on_oai_llvm_hash": "5f07f818b51b786b0a87b4e514882600ecba112f",
-  "llvm_hash": "eb62de6e1525487a1fe8dba08d126d04b8a01d74",
+  "llvm_hash": "c7aa556ea3878a7737f36aed354b772731459db5",
   "llvm_repository": "https://github.com/facebookexperimental/llvm-project",
   "build_number": 1,
-  "release_base_url": "https://github.com/facebookexperimental/llvm-project/releases/download/llvm-eb62de6e-1",
+  "release_base_url": "https://github.com/facebookexperimental/triton/releases/download/meta-llvm",
   "sha256sum": {
-    "almalinux-arm64": "af36c4ecae05bbf76e6f760bbf76b0941907f000ce2aab8704b5f35a48d7de4a",
-    "almalinux-x64": "03556d809956e1bcdab968e26be0d4b99144611d432659bcb9c6c37251da6647",
-    "ubuntu-arm64": "62fca2fa37f653495f245a915f0870855474e0096beca0167b9d9f6a939829ea",
-    "ubuntu-x64": "932d38f39ba3baea04dbc3bec77f45f7942775c9c3655d4e46dcfcd0c6708fd0"
+    "almalinux-arm64": "507c2a5661eca9c7409360a6e56da83f28b1d6ca1324b229833d7481f4e6da4c",
+    "almalinux-x64": "86311b9af934d814d8aa6ead188b103147b1c4452fd790bfdf9d65ad48ab333c",
+    "ubuntu-arm64": "1e61bc369f03b313221c17619347ee940e27556deeb8dfd65633e98bb9f9bb76",
+    "ubuntu-x64": "ab923c4ad2bb4e1c666ecd21fc2eb55b34031e0d85eddb8ad1f832251263092f"
   }
 }
