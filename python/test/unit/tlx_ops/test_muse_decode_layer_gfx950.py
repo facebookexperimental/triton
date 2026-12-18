@@ -1,6 +1,7 @@
 """``tlx.ops.muse_decode_monokernel`` on gfx950: one persistent launch per Muse Spark Open decode layer on TP8 (eight
-xGMI-connected GPUs). The plan and protocol checks run on the CPU (eight Gloo ranks), the mailbox stores on one gfx950
-GPU. The layer checks spawn eight ranks and compare every stage of a launch with an unfused PyTorch
+xGMI-connected GPUs), for decode steps and for verify steps of speculative decoding (``query_length=8``). The plan
+and protocol checks run on the CPU (eight Gloo ranks), the mailbox stores and the verify variants' compile on one
+gfx950 GPU. The layer checks spawn eight ranks and compare every stage of a launch with an unfused PyTorch
 reference computed from the kernel's own input to that stage, so that a difference upstream does not propagate."""
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ from triton._internal_testing import is_hip_cdna4
 from triton.tlx import ops
 from triton.tlx.ops import InvalidInput
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
-from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, peer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, packing, peer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox, plan
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels._tlx import linear_layout
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer, widths
@@ -548,20 +549,29 @@ class _Batch:
     k_cache: torch.Tensor  # this rank's two KV heads
     v_cache: torch.Tensor
     index: torch.dtype = torch.int32  # of the lengths and slots the op takes
+    q: int = 1  # rows a request: its last q tokens (``lengths`` is then each row's, ``seq_len`` each request's)
 
     def meta(self, k_cache=None, v_cache=None, seq_len=None):
         """The op's attention keywords for these rows (a step ``seq_len`` of later lengths writes their slots)."""
         seq_len = self.seq_len if seq_len is None else seq_len
-        slots = _slots(self.page_table, seq_len, _PAGES[self.k_cache.dtype])
+        slots = _slots(self.page_table, seq_len, _PAGES[self.k_cache.dtype], self.q)
         return dict(seq_lens=seq_len.to(self.index), cache_loc=slots.to(self.index), page_table=self.page_table,
                     k_cache=self.k_cache if k_cache is None else k_cache,
-                    v_cache=self.v_cache if v_cache is None else v_cache)
+                    v_cache=self.v_cache if v_cache is None else v_cache, query_length=self.q)
+
+    def positions(self):
+        """Each row's position (its own key's)."""
+        return torch.tensor(self.lengths, device=self.seq_len.device) - 1
+
+    def row_tables(self):
+        """Each row's page-table row (its request's)."""
+        return self.page_table.repeat_interleave(self.q, dim=0)
 
 
-def _slots(table, seq_len, page):
-    """Each request's cache slot of its new token."""
-    pos = seq_len.long() - 1
-    rows = torch.arange(len(seq_len), device=table.device)
+def _slots(table, seq_len, page, q=1):
+    """Each row's cache slot of its token: request ``r``'s rows hold its last ``q`` tokens."""
+    pos = (seq_len.long()[:, None] - q + torch.arange(q, device=table.device)).flatten()
+    rows = torch.arange(len(seq_len), device=table.device).repeat_interleave(q)
     return (table[rows, pos // page].long() * page + pos % page).to(torch.int32)
 
 
@@ -612,10 +622,11 @@ def _mark_window_edges(batch):
 # --- A launch's stages against the reference --------------------------------------------------------------------------
 
 
-def _snapshot(ws, step, layer_idx, full, rows):
-    """The stage outputs that the launch of ``layer_idx`` at ``step`` left in this rank's mailbox, and the regions
-    that do not carry that launch's tag. Peer regions alternate their copy by layer parity."""
-    p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows))
+def _snapshot(ws, step, layer_idx, full, rows, q=1):
+    """The stage outputs that the launch of ``layer_idx`` at ``step`` (``rows`` rows of requests of ``q`` tokens) left
+    in this rank's mailbox, and the regions that do not carry that launch's tag. Peer regions alternate their copy by
+    layer parity."""
+    p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows, q), chain=q)
     tag = plan.launch_tag(step, layer_idx)
     scratch = ws.scratch
     at = torch.arange(rows, device=scratch.device)[:, None] * p.row_pairs
@@ -660,7 +671,7 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
     rows = len(batch.lengths)
     slots = batch.slots.long()
     torch.cuda.synchronize()
-    got, stale = _snapshot(ws, int(ws.step.item()) - 1, layer_idx, full, rows)
+    got, stale = _snapshot(ws, int(ws.step.item()) - 1, layer_idx, full, rows, batch.q)
     failures = [f"stale mailbox tags in {stale}"] if stale else []
 
     def close(name, actual, expected, bound):
@@ -669,7 +680,7 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
             failures.append(f"{name} cosine {cos:.6f} < {bound}")
 
     ref_k, ref_v = (t.clone().view(batch.k_cache.dtype) for t in before)
-    z = _attention(weights, batch.a, batch.lengths, slots, batch.page_table, ref_k, ref_v, full=full, window=_WINDOW)
+    z = _attention(weights, batch.a, batch.lengths, slots, batch.row_tables(), ref_k, ref_v, full=full, window=_WINDOW)
     close("z", got["z"].view(rows, 16, 64), z.view(rows, 16, 64), z_cos)
     close("hp", got["hp"], _attention_residual(weights, got["z"], batch.h, rank=rank), 0.99995)
     usable = torch.tensor(int(bool(((got["ids"] >= 0) & (got["ids"] < _EXPERTS)).all())), dtype=torch.int32)
@@ -696,7 +707,7 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
     # kernel's projection (within one step: its FP32 norm and RoPE), and the V rows exactly.
     for name, mine, (exact_projection, size) in zip("KV", got["kv"], _kv_projection(weights, batch.a)):
         failures += [f"{name} projection: {f}" for f in _sum_failures(mine, exact_projection, size)]
-    positions = batch.seq_len.long() - 1
+    positions = batch.positions()
     want_k, want_v = _cache_reference(*got["kv"], weights["cos_sin"], positions, full=full, dtype=batch.k_cache.dtype)
     failures += [
         f"K cache: {f}"
@@ -722,7 +733,7 @@ def _run_case(ws, rank, cpu_group, full, batch, weights, packed, *, exact=False,
     Returns the failures and the eager launch's mailbox snapshot."""
     rows = len(batch.lengths)
     ws.prepare({layer_idx: packed}, caches={layer_idx: (batch.k_cache, batch.v_cache)},
-               max_pages=batch.page_table.shape[1], shapes=(rows, ))
+               max_pages=batch.page_table.shape[1], shapes=((rows, batch.q), ))
     h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
     before = tuple(t.view(torch.uint8).clone() for t in (batch.k_cache, batch.v_cache))
     slots = batch.slots.long()
@@ -808,27 +819,29 @@ class _Cell:
 
 
 def test_plans_are_valid_and_validated():
-    """Every plan of a width in ``WIDTHS`` (both layer kinds) runs on the 256-CTA grid on TP8, and its regions fit
-    the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at one offset past every plan's other regions;
-    the plan checks reject broken plans."""
+    """Every plan of a launch shape in ``SHAPES`` (a width in ``WIDTHS``, or a verify shape; both layer kinds) runs on
+    the 256-CTA grid on TP8, and its regions fit the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at
+    one offset past every plan's other regions; the plan checks reject broken plans."""
     assert layer.GRID == 256
     assert plan.LAYER_SLOTS == _runner.LAYER_SLOTS == mailbox.LAYER_SLOTS.value == 64
     assert _runner.WIDTHS == (1, 2, 4, 8, 16) and _runner.MAX_ROWS == 16
+    assert _runner.SHAPES == {(rows, 1) for rows in _runner.WIDTHS} | {(8, 8), (16, 8)}
     assert _runner.WINDOW == 2047
     total = _runner.scratch_pairs()
     tail_at = layer.layer_plan(False, 1, False).tail_at
     for full in (False, True):
-        for rows in _runner.WIDTHS:
-            p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows))
-            assert (p.grid, p.rows, p.world) == (layer.GRID, rows, _WORLD)
-            assert p.scratch_pairs <= total, (full, rows)
+        for rows, q in sorted(_runner.SHAPES):
+            p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows, q), chain=q,
+                                 kv_page=_PAGES[_runner.FP8])
+            assert (p.grid, p.rows, p.world, p.chain) == (layer.GRID, rows, _WORLD, q)
+            assert p.scratch_pairs <= total, (full, rows, q)
             for name, pairs in p.regions:
                 end = p.offset(name) + (p.peer_copy(name) if p.is_peer(name) else 0) + pairs
                 if not p.is_fixed(name):
                     end += (rows - 1) * p.row_pairs
-                assert end <= p.scratch_pairs, (full, rows, name)
-            assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, rows)
-            assert all(p.offset(name) >= tail_at for name in p.tail), (full, rows)
+                assert end <= p.scratch_pairs, (full, rows, q, name)
+            assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, rows, q)
+            assert all(p.offset(name) >= tail_at for name in p.tail), (full, rows, q)
     base = layer.layer_plan(True, 4, False, layer.served_multi_req(True, 4))
     first = base.stages[0]
     broken = [
@@ -846,6 +859,10 @@ def test_plans_are_valid_and_validated():
     for rows in (0, 3, _runner.MAX_ROWS + 1):
         with pytest.raises(ValueError):
             layer.layer_plan(False, rows, False)
+    for rows, q, kwargs in ((4, 8, {}), (24, 8, {}), (8, 4, {}), (8, 8, dict(kv_page=64)), (16, 8,
+                                                                                            dict(multi_req=True))):
+        with pytest.raises(ValueError, match="a verify launch takes"):
+            layer.layer_plan(True, rows, False, chain=q, **kwargs)
     with pytest.raises(NotImplementedError):
         layer.layer_plan(False, 1, True)
 
@@ -896,12 +913,21 @@ def _digest_worker(rank, world, port):
     assert all(c == configs[0] for c in configs)
     assert config["poll retry limit"] == _runner.retries_for(20.0) and config["sliding window"] == 2047
     assert config["mailbox protocol"][0] == 64
+    # Launch shapes in any spelling: an int T is (T, 1), in any order. Verify shapes add their plans to the mailbox
+    # protocol, and take FP8 caches in 16-token pages only.
+    assert ws._prepare_config(**dict(agreed, shapes=((4, 1), 2, (1, 1), 4))) == config
+    verify = ws._prepare_config(**dict(agreed, shapes=(1, 2, 4, (8, 8), (16, 8))))
+    assert verify["launch shapes"] == ((1, 1), (2, 1), (4, 1), (8, 8), (16, 8))
+    assert verify["mailbox protocol"] != config["mailbox protocol"]
+    with pytest.raises(InvalidInput, match="verify shapes"):
+        ws._prepare_config(**dict(agreed, caches={1: bf16, 2: bf16}, shapes=((8, 8), )))
     # One rank deviates: every rank raises, naming the rank and what differs, before any compile. (The mailbox
     # protocol digests the plans of every prepared width.)
     odd = 5
     for fields, change in (
         ("maximum page-table width", dict(max_pages=300)),
         ("launch shapes, mailbox protocol", dict(shapes=(1, 2))),
+        ("launch shapes, mailbox protocol", dict(shapes=(1, 2, 4, (8, 8)))),
         ("KV format", dict(caches={1: bf16, 2: bf16})),
         ("layer order and kinds", dict(layers={1: sliding, 3: full}, caches={1: fp8, 3: fp8})),
     ):
@@ -925,6 +951,89 @@ def test_protocol_digests_must_agree():
     KV format, page-table width, window, poll retry limit, kernel source, mailbox plans); one rank that deviates in
     any of them makes every rank raise ``InvalidInput`` naming it, before anything compiles."""
     _spawn(_digest_worker, _WORLD, timeout_s=300)
+
+
+# --- CPU: verify steps (query_length = 8) -----------------------------------------------------------------------------
+
+# Verify cells: each request's cached keys before its 8 rows (``seq_lens`` = cached + 8). At 2043 the window edge falls
+# inside the rows: rows 0-3 attend key 0, rows 4-7 start past it. Full layers split a request's keys 128 ways alone and
+# 64 ways with two requests; 40000 keys take many steps a split, 17 almost none.
+_VERIFY_CACHED = ((3000, ), (40000, ), (2043, ), (3000, 40000), (8184, 8184), (40000, 17), (2043, 3004))
+# Of those, only a request of 40000 keys takes 3 or more of aog_stage's 64-key steps a split on a full layer (5 alone,
+# 10 with another request), so only it reuses the 2-slot ring: a full layer's cells with such a request run on
+# flattened keys (_flatten_keys) with z within _LONG_Z_COS, as test_stages_match_an_unfused_reference's long cells do.
+_VERIFY_LONG = 40000
+
+
+def test_query_length_is_validated():
+    """``query_length`` is a positive host int: a device tensor, a bool, 0 and a float are rejected before the launch
+    looks at anything else. The gfx950 catalog entry takes 1 at every decode width and 8 at T = 8 and 16 only; sm100's
+    takes 1 only."""
+    from triton.tlx.ops._catalog import CATALOG, check_inputs
+
+    x = torch.zeros(8, _HIDDEN, dtype=torch.bfloat16)
+    meta = dict.fromkeys(("positions", "seq_lens", "cache_loc", "page_table", "k_cache", "v_cache", "cos_sin"))
+    for bad in (torch.tensor(8, device="meta"), True, 0, 8.0):
+        with pytest.raises(InvalidInput, match="query_length"):
+            ops.muse_decode_monokernel(x, None, None, None, 1, query_length=bad, **meta)
+    specs = {spec.arch: spec for spec in CATALOG if spec.op == "muse_decode_monokernel"}
+    dims = dict(dtype=torch.bfloat16, H=_HIDDEN)
+    for T, Q in [(T, 1) for T in _runner.WIDTHS] + [(T, widths.VERIFY_Q) for T in widths.VERIFY_WIDTHS]:
+        check_inputs(specs["gfx950"], T=T, Q=Q, world=_WORLD, **dims)
+    for T, Q in ((8, 3), (8, 4), (4, 8), (12, 8), (24, 8), (8, 16), (3, 1)):
+        with pytest.raises(InvalidInput, match="does not support"):
+            check_inputs(specs["gfx950"], T=T, Q=Q, world=_WORLD, **dims)
+    check_inputs(specs["sm100"], T=8, Q=1, world=4, **dims)
+    with pytest.raises(InvalidInput, match="does not support"):
+        check_inputs(specs["sm100"], T=8, Q=8, world=4, **dims)
+
+
+def test_verify_shapes_are_normalized():
+    """``prepare``'s launch shapes: an int ``T`` is the decode width ``(T, 1)``, and ints and pairs in any order give
+    one sorted tuple. An unsupported shape, or an entry that is not one, raises ``InvalidInput``."""
+    assert gfx950._launch_shapes((8, (8, 1))) == ((8, 1), )
+    mixed = gfx950._launch_shapes(((16, 8), 1, [8, 8], 16))
+    assert mixed == gfx950._launch_shapes((16, (8, 8), (16, 8), (1, 1))) == ((1, 1), (8, 8), (16, 1), (16, 8))
+    for bad in ((8, 4), (24, 8), (4, 8), (8, 16), (3, 1), 3, (8, True), (True, 1), (8, ), (8, 8, 1), "8", None):
+        with pytest.raises(InvalidInput, match="unsupported gfx950 Muse decode shapes"):
+            gfx950._launch_shapes((bad, ))
+
+
+def test_verify_row_lengths():
+    """A verify launch's row lengths (``_runner.row_lengths``, device ops only): row ``t`` of a request of ``n`` cached
+    keys counts ``n + 1 + t`` keys, its own included. At 2043 cached keys, rows 0-3 attend key 0 and rows 4-7 start
+    past it (the 2047-key window)."""
+    q = widths.VERIFY_Q
+    for cached in _VERIFY_CACHED:
+        got = _runner.row_lengths(torch.tensor([n + q for n in cached], dtype=torch.int32), q * len(cached), q)
+        assert got.dtype == torch.int32 and got.data_ptr() % 16 == 0
+        assert got.tolist() == [n + 1 + t for n in cached for t in range(q)], cached
+    first_key = _runner.row_lengths(torch.tensor([2043 + q]), q, q) - _WINDOW
+    assert first_key.clamp(min=0).tolist() == [0, 0, 0, 0, 1, 2, 3, 4]
+    # Decode rows (q = 1) are each a request: their lengths as given.
+    assert _runner.row_lengths(torch.tensor(_LENGTHS), len(_LENGTHS)).tolist() == list(_LENGTHS)
+
+
+def test_verify_plans_are_valid():
+    """The verify plans (q = 8) of both kinds at T = 8 and 16: a full layer's attention on CTAs 128..255 beside one
+    128-task gate stage at the qkvg stage's base; a sliding 1x8 launch takes the step's own tokens as a separate part
+    on CTAs 160..161, and its code warm runs 56 tasks from CTA 200. Every verify plan differs from the decode plan of
+    its width. (The region and tail checks of every launch shape are in ``test_plans_are_valid_and_validated``.)"""
+    q = widths.VERIFY_Q
+    assert widths.VERIFY_WIDTHS == (8, 16)
+    for full in (False, True):
+        for rows in widths.VERIFY_WIDTHS:
+            p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows, q), chain=q,
+                                 kv_page=_PAGES[_runner.FP8])
+            stages = {s.name: (s.tasks, s.base) for s in p.stages}
+            if full:
+                assert stages["attn"] == (128, 128), rows
+                assert stages["gate"] == (128, stages["qkvg"][1]) and "gate2" not in stages, rows
+            elif rows == 8:
+                assert stages["own8"] == (2, 160) and stages["code"] == (56, 200)
+            else:
+                assert "own8" not in stages
+            assert p.key != layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).key
 
 
 # The vectors that every rank needs whole: each rank passes its own slice, and the packed weights hold all of them.
@@ -1031,6 +1140,34 @@ def test_zero_sentinel_words_round_trip():
         assert encoded.tolist() == [~(sent if w == -1 else w) for w in _ZS_WORDS]
         _zs_decode[(1, )](decoded, encoded, num_warps=8)
     assert decoded.tolist() == [sent if w == -1 else w for w in _ZS_WORDS]
+
+
+class _GpuPeer:
+    """Stands in for the HIP IPC mailboxes of a compile, which reads only their dtypes."""
+
+    def __init__(self, device):
+        self.scratch = torch.zeros(1, dtype=torch.int64, device=device)
+        self.addresses = torch.zeros(_WORLD, dtype=torch.int64, device=device)
+
+
+@requires_gfx950
+def test_verify_variants_compile():
+    """Rank 0's verify variants (both layer kinds at ``(8, 8)`` and ``(16, 8)``, whole and part rows) compile on one
+    gfx950 GPU, fit 256 resident CTAs and use no scratch memory. A compile needs no peers, so a one-GPU run guards
+    the verify forms of the kernel."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    dense = {name: t.to(device) for name, t in _host_weights().items() if name not in ("w13", "s13", "w2", "s2")}
+    for name in ("pen_gain", "alpha1", "beta1", "pre_gain"):
+        dense[name] = dense[name].repeat(_WORLD)  # every rank's columns, as prepare_weights gathers them
+    packed = packing.LayerWeights.prepare(**dense, w13=None, s13=None, w2=None, s2=None, experts=())
+    runner = _runner.Runner(rank=0, device=device, peer=_GpuPeer(device))
+    runner.add_layer(1, packed, full=False)
+    runner.add_layer(2, packed, full=True)
+    for rows in widths.VERIFY_WIDTHS:
+        runner.precompile(rows, widths.VERIFY_Q)
+    assert runner._compiled == runner.variants(8, 8) | runner.variants(16, 8)
+    assert len(runner._compiled) == 6
+    assert _spilled_variants() == []
 
 
 # --- Eight GPUs: the op on TP8 ----------------------------------------------------------------------------------------
@@ -1385,3 +1522,290 @@ def test_rejects_bad_inputs():
     the workspace cannot be prepared again. The step around the rejected calls, and the step after them, give the bits
     of the first step."""
     _spawn(_rejects_worker, _WORLD, timeout_s=1200)
+
+
+# --- Eight GPUs: verify steps (query_length = 8) ----------------------------------------------------------------------
+
+_POISON = 448.0  # FP8 E4M3's largest value: a key or value that no row may attend
+_EDGE_V = 32.0
+# z of a request in a verify launch of two requests against the request launched alone, in BF16 steps at the head's
+# largest |z| (``_head_steps``). A full layer splits a request's keys 64 ways in a launch of two requests and 128 ways
+# alone; a sliding layer takes the step's own tokens as a separate part alone and in its last split with two requests.
+# Either way the same terms are summed in another order and P rounds to BF16 against another running maximum, before
+# z rounds once before and once after the head norm.
+_ALONE_Z_STEPS = 8
+
+
+def _verify_label(full, cached):
+    return f"{'full' if full else 'sliding'} {len(cached)}x8@{','.join(map(str, cached))}"
+
+
+def _head_steps(actual, expected):
+    """The largest ``|actual - expected|`` (``[rows, heads, 64]``) in BF16 steps at each head's largest ``|expected|``:
+    the scale of an FP32 sum's rounding, where a small value's own step would inflate it."""
+    scale = expected.double().abs().amax(dim=-1, keepdim=True)
+    return float(((actual.double() - expected.double()).abs() / _bf16_step(scale)).amax())
+
+
+def _make_verify_batch(device, rank, cached, seed):
+    """Requests of ``cached`` keys before their 8 rows (``seq_lens`` = cached + 8) in ``_make_batch``'s pages and
+    caches. Request r's rows are 8 r .. 8 r + 7, and ``lengths`` holds each row's key count, its own key included."""
+    q = widths.VERIFY_Q
+    batch = _make_batch(device, rank, [n + q for n in cached], seed)
+    h = torch.randn((q * len(cached), _HIDDEN), device=device, generator=_generator(device, seed + 1))
+    lengths = tuple(n + 1 + t for n in cached for t in range(q))
+    slots = _slots(batch.page_table, batch.seq_len, _PAGES[batch.k_cache.dtype], q)
+    return dataclasses.replace(batch, h=h, a=_rms(h, 1e-5).bfloat16(), lengths=lengths, slots=slots, q=q)
+
+
+def _poison_verify(batch, full):
+    """Every key that no row may attend holds K = V = 448: each request's pages past its cached keys (where its rows
+    go) and, on a sliding layer, the keys before its first row's window. The first and last cached keys that the
+    first row attends hold V = +-32. A row that reads a key it may not, or drops an edge key, is then far off."""
+    page, q = _PAGES[batch.k_cache.dtype], batch.q
+    k, v = batch.k_cache.view(torch.uint8), batch.v_cache.view(torch.uint8)
+    poison = torch.full((2, 64), _POISON, device=k.device).to(batch.k_cache.dtype).view(torch.uint8)
+    edge = (_EDGE_V * (torch.arange(2 * 64, device=k.device).remainder(2) * 2 - 1)).reshape(2, 64)
+    edge = edge.to(batch.k_cache.dtype).view(torch.uint8)
+    pages = -(-int(batch.seq_len.max()) // page)  # every request's own pages
+    for r, length in enumerate(batch.seq_len.tolist()):
+        first_row = length - q
+        lo = 0 if full else max(0, first_row - (_WINDOW - 1))
+        positions = torch.cat((torch.arange(lo), torch.arange(first_row, pages * page))).to(k.device)
+        stale = batch.page_table[r, positions // page].long() * page + positions % page
+        k[stale] = poison
+        v[stale] = poison
+        for e in (sorted({lo, first_row - 1}) if first_row > lo else ()):
+            v[int(batch.page_table[r, e // page]) * page + e % page] = edge
+
+
+def _verify_request(batch, r):
+    """Request ``r`` of a verify batch as a launch of its own: its rows, length, page-table row and slots, on the same
+    caches."""
+    rows = slice(r * batch.q, (r + 1) * batch.q)
+    return dataclasses.replace(batch, h=batch.h[rows].clone(), a=batch.a[rows].clone(), lengths=batch.lengths[rows],
+                               seq_len=batch.seq_len[r:r + 1].clone(), slots=batch.slots[rows].clone(),
+                               page_table=batch.page_table[r:r + 1].clone())
+
+
+def _launch_outputs(ws, cpu_group, full, batch, weights, packed, layer_idx=1):
+    """One eager launch of ``batch`` as the prepared workspace's one layer: its K / V rows (cache bytes), this rank's
+    z, hp, route ids and weights (its mailbox), and the new residual rows and next attention input; and the mailbox
+    regions that do not carry the launch's tag."""
+    h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
+    _advance(cpu_group)
+    ops.muse_decode_monokernel(batch.a, batch.h, packed, ws, layer_idx, positions=None, cos_sin=weights["cos_sin"],
+                               out=a_out, new_stream=h_out, **batch.meta())
+    torch.cuda.synchronize()
+    got, stale = _snapshot(ws, int(ws.step.item()) - 1, layer_idx, full, len(batch.lengths), batch.q)
+    slots = batch.slots.long()
+    k, v = (c.view(torch.uint8)[slots] for c in (batch.k_cache, batch.v_cache))
+    rows = len(batch.lengths)
+    return dict(k=k, v=v, z=got["z"].view(rows, 16, 64), hp=got["hp"], ids=got["ids"], weights=got["weights"], h=h_out,
+                a=a_out), stale
+
+
+def _verify_worker(rank, world, port, cells):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _layer_weights(device, rank, _SEED)
+    failures = []
+    for full in (False, True):
+        packed = ops.muse_decode_monokernel_weights(stored, full=full)
+        for cached in cells:
+            batch = _make_verify_batch(device, rank, cached, _SEED + len(cached))
+            long = full and _VERIFY_LONG in cached
+            if long:
+                _flatten_keys(batch)
+            _poison_verify(batch, full)
+            more, _ = _run_case(ws, rank, cpu_group, full, batch, weights, packed, z_cos=_LONG_Z_COS if long else 0.998)
+            failures += [f"{_verify_label(full, cached)}: {f}" for f in more]
+    failures += _spilled_variants()
+    _finish(ws, cpu_group, failures, "verify steps")
+
+
+@requires_tp8
+def test_verify_matches_an_unfused_reference():
+    """Verify steps (``query_length=8``) of every cell in ``_VERIFY_CACHED``, both layer kinds, FP8 caches in 16-key
+    pages: every stage against the unfused reference, whose row ``t`` attends its request's cached keys in its window
+    and the request's rows ``0 .. t``, with the bounds of ``test_stages_match_an_unfused_reference``: a full layer's
+    cells with a request of ``_VERIFY_LONG`` keys run on flattened keys with z within ``_LONG_Z_COS``, as that test's
+    long cells do. Keys that no row may attend hold K = V = 448, and the edges of the attended range V = +-32
+    (``_poison_verify``). Every rank's outputs are the same bits. A CUDA graph replay gives the eager bits, before and
+    after the inputs change in place. No variant uses scratch."""
+    _spawn(_verify_worker, _WORLD, _VERIFY_CACHED, timeout_s=3600)
+
+
+def _alone_worker(rank, world, port, cells):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _layer_weights(device, rank, _SEED)
+    q, failures = widths.VERIFY_Q, []
+    for full in (False, True):
+        packed = ops.muse_decode_monokernel_weights(stored, full=full)
+        for cached in cells:
+            label = _verify_label(full, cached)
+            batch = _make_verify_batch(device, rank, cached, _SEED + len(cached))
+            _poison_verify(batch, full)
+            ws.prepare({1: packed}, caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1],
+                       shapes=((q, q), (q * len(cached), q)))
+            start = tuple(t.clone() for t in (batch.k_cache, batch.v_cache))
+            both, stale = _launch_outputs(ws, cpu_group, full, batch, weights, packed)
+            failures += [f"{label}: stale mailbox tags in {stale}"] if stale else []
+            for r in range(len(cached)):
+                for t, t0 in zip((batch.k_cache, batch.v_cache), start):
+                    t.copy_(t0)
+                one, stale = _launch_outputs(ws, cpu_group, full, _verify_request(batch, r), weights, packed)
+                failures += [f"{label}, request {r} alone: stale mailbox tags in {stale}"] if stale else []
+                rows = slice(r * q, (r + 1) * q)
+                for name in ("k", "v"):
+                    if not torch.equal(both[name][rows], one[name]):
+                        failures.append(f"{label}, request {r}: its {name.upper()} rows differ from the request alone")
+                steps = _head_steps(both["z"][rows], one["z"])
+                if not steps <= _ALONE_Z_STEPS:
+                    failures.append(f"{label}, request {r}: z {steps:.3g} BF16 steps from the request alone (bound "
+                                    f"{_ALONE_Z_STEPS})")
+    _finish(ws, cpu_group, failures, "verify requests alone")
+
+
+@requires_tp8
+def test_verify_requests_match_each_request_alone():
+    """Each two-request cell of ``_VERIFY_CACHED`` (both layer kinds) against each request's own verify launch: the
+    request's K / V rows are the same bits, and its z is within ``_ALONE_Z_STEPS`` BF16 steps at each head's scale."""
+    _spawn(_alone_worker, _WORLD, tuple(c for c in _VERIFY_CACHED if len(c) == 2), timeout_s=3600)
+
+
+def _rows_worker(rank, world, port, cells):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _layer_weights(device, rank, _SEED)
+    q, failures = widths.VERIFY_Q, []
+    for full in (False, True):
+        packed = ops.muse_decode_monokernel_weights(stored, full=full)
+        for cached in cells:
+            label = _verify_label(full, cached)
+            batch = _make_verify_batch(device, rank, cached, _SEED)
+            _flatten_keys(batch)
+            _poison_verify(batch, full)
+            ws.prepare({1: packed}, caches={1: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1],
+                       shapes=(1, (q, q)))
+            verify, _ = _launch_outputs(ws, cpu_group, full, batch, weights, packed)
+            after = tuple(t.clone() for t in (batch.k_cache, batch.v_cache))
+            for t in range(q):
+                for c, c0 in zip((batch.k_cache, batch.v_cache), after):
+                    c.copy_(c0)
+                token = dataclasses.replace(batch, h=batch.h[t:t + 1].clone(), a=batch.a[t:t + 1].clone(),
+                                            lengths=batch.lengths[t:t + 1], seq_len=batch.seq_len - (q - 1 - t),
+                                            slots=batch.slots[t:t + 1].clone(), q=1)
+                one, stale = _launch_outputs(ws, cpu_group, full, token, weights, packed)
+                failures += [f"{label}, row {t}'s decode step: stale mailbox tags in {stale}"] if stale else []
+                for name, bound in (("z", 0.998), ("hp", 0.99995)):
+                    cos = _min_cos(verify[name][t:t + 1], one[name])
+                    if not cos >= bound:
+                        failures.append(f"{label}, row {t}: {name} cosine {cos:.6f} against its decode step (bound "
+                                        f"{bound})")
+    _finish(ws, cpu_group, failures, "verify rows against decode steps")
+
+
+@requires_tp8
+def test_verify_rows_match_decode_steps():
+    """Row ``t`` of a one-request verify launch (3000 cached keys, and 2043, where the window edge falls inside the
+    rows; both layer kinds) against a decode step (``query_length=1``) of the same token after rows ``0 .. t - 1`` are
+    in the cache, as the verify launch wrote them: z (cosine >= 0.998 a head) and hp (>= 0.99995). The cached keys are
+    flattened (``_flatten_keys``), so the step's own keys hold a large share of each row's softmax: a row that attends
+    a later row, or takes another position or length, is far off."""
+    _spawn(_rows_worker, _WORLD, ((3000, ), (2043, )), timeout_s=2400)
+
+
+def _mixed_steps(rank, world, port):
+    """This rank's workspace with a sliding layer 1 and a full layer 2, prepared for decode steps of 8 rows and verify
+    steps of 1 and 2 requests, and ``step(shape)``: one adapter step of that launch shape from its batch's residual
+    rows, returning the bits of the residual and the next attention input."""
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _layer_weights(device, rank, _SEED)
+    kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+    q = widths.VERIFY_Q
+    batches = {(8, 1): _make_batch(device, rank,
+                                   _LENGTHS[:8], _SEED), (q, q): _make_verify_batch(device, rank, (3000, ), _SEED),
+               (2 * q, q): _make_verify_batch(device, rank, (2043, 3004), _SEED)}
+    caches = {shape: {i: (b.k_cache.clone(), b.v_cache.clone()) for i in kinds} for shape, b in batches.items()}
+    ws.prepare(kinds, caches=caches[(q, q)], max_pages=max(b.page_table.shape[1] for b in batches.values()),
+               shapes=tuple(batches))
+    metas = {
+        shape: {i: dict(b.meta(*caches[shape][i]), cos_sin=weights["cos_sin"])
+                for i in kinds}
+        for shape, b in batches.items()
+    }
+    streams = {shape: torch.empty_like(b.h) for shape, b in batches.items()}
+
+    def step(shape):
+        streams[shape].copy_(batches[shape].h)
+        return [_bits(t) for t in _adapter_step(ws, kinds, streams[shape], batches[shape].a, metas[shape])]
+
+    return SimpleNamespace(cpu_group=cpu_group, ws=ws, kinds=kinds, batches=batches, metas=metas, streams=streams,
+                           step=step)
+
+
+def _mixed_worker(rank, world, port):
+    s = _mixed_steps(rank, world, port)
+    q = widths.VERIFY_Q
+    order = ((q, q), (8, 1), (2 * q, q), (8, 1))
+    ref, failures = {}, []
+    for shape in order:
+        bits = s.step(shape)
+        if shape not in ref:
+            ref[shape] = bits
+        elif not _same(bits, ref[shape]):
+            failures.append(f"first round: the second eager {shape} step gives other bits than the first")
+    for i in range(2):
+        for shape in order:
+            if not _same(s.step(shape), ref[shape]):
+                failures.append(f"eager round {i}: the {shape} step gives other bits after the other shapes")
+    graphs, outs = {}, {}
+    for shape in ((q, q), (2 * q, q)):
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            s.step(shape)
+        torch.cuda.current_stream().wait_stream(side)
+        graphs[shape] = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graphs[shape]):
+            outs[shape] = _adapter_step(s.ws, s.kinds, s.streams[shape], s.batches[shape].a, s.metas[shape],
+                                        check=False)
+    start = int(s.ws.step.item())
+    for i in range(4):
+        for shape in order:
+            if shape in graphs:
+                s.streams[shape].copy_(s.batches[shape].h)
+                outs[shape][1].zero_()
+                graphs[shape].replay()
+                torch.cuda.synchronize()
+                got = [_bits(t) for t in outs[shape]]
+            else:
+                got = s.step(shape)
+            if not _same(got, ref[shape]):
+                failures.append(f"round {i}: the {shape} step ({'replayed' if shape in graphs else 'eager'}) gives "
+                                "other bits than its first eager step")
+    if int(s.ws.step.item()) != start + 4 * len(order):
+        failures.append(f"the step counter moved from {start} to {int(s.ws.step.item())} in {4 * len(order)} steps")
+    del graphs
+    for start in (2**25 - 2, 2**31 - 2):
+        # Across the int32 wrap of step * 64 (the tag) and of the step counter itself.
+        s.ws.step.fill_(start)
+        for shape in order:
+            if not _same(s.step(shape), ref[shape]):
+                failures.append(f"the {shape} step after {start} gives other bits")
+        want = (start + len(order) + 2**31) % 2**32 - 2**31
+        if int(s.ws.step.item()) != want:
+            failures.append(
+                f"the counter is {int(s.ws.step.item())} after {len(order)} steps from {start}, want {want}")
+    _finish(s.ws, s.cpu_group, failures, "verify and decode steps")
+
+
+@requires_tp8
+def test_verify_graph_replay():
+    """Verify steps of 1 and 2 requests alternate with decode steps of 8 rows in one prepared workspace (a sliding and
+    a full layer, adapter hand-offs): every step gives the bits of its first eager step, whether it runs eagerly or as
+    a replayed CUDA graph, and also across the int32 wraps of the launch tag and of the step counter."""
+    _spawn(_mixed_worker, _WORLD, timeout_s=1800)
