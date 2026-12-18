@@ -64,9 +64,10 @@ FailureOr<Value> emitAliasView(OpBuilder &builder, Operation *errorOp,
   auto srcTy = cast<ttg::MemDescType>(base.getType());
   if (getNumPartitions(srcTy) != getNumPartitions(dstTy))
     return errorOp->emitError()
-           << "TLXRewriteLocalAlias cannot view an allocation with "
-           << getNumPartitions(srcTy) << " partition(s) as an alias with "
-           << getNumPartitions(dstTy) << " partition(s)";
+           << "TLXRewriteLocalAlias cannot alias buffers with different "
+              "partition counts ("
+           << getNumPartitions(srcTy) << " and " << getNumPartitions(dstTy)
+           << ")";
   if (isa<ttg::PartitionedSharedEncodingAttr>(srcTy.getEncoding()) &&
       (!ttg::isPaddedEncoding(srcTy.getEncoding()) ||
        !ttg::isPaddedEncoding(dstTy.getEncoding())))

@@ -158,7 +158,7 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.t
 
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @partitioned_alias_count_mismatch() {
-    // expected-error @+1 {{TLXRewriteLocalAlias cannot view an allocation with 1 partition(s) as an alias with 2 partition(s)}}
+    // expected-error @+1 {{TLXRewriteLocalAlias cannot alias buffers with different partition counts (1 and 2)}}
     %0 = ttg.local_alloc : () -> !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable>
     %1 = tlx.local_alias %0 : !ttg.memdesc<1x128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<1x128x16xf16, #padded, #smem, mutable>
     tt.return
