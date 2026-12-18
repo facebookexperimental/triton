@@ -9,12 +9,11 @@ import logging
 import torch
 
 from .experts import prepare, prepared_layout, slice_shapes
+from .kernels.muse_spark.widths import MAX_ROWS, WIDTHS
 from .packing import HIDDEN, OWNED, WORLD, LayerWeights
 
 logger = logging.getLogger(__name__)
 
-WIDTHS = (1, 2, 4, 8, 16)  # the rows a served step pads to; any rows up to MAX_ROWS also launch
-MAX_ROWS = 16
 PAGE_SIZE = 16
 # SGLang passes the model's 2048 span as 2047 to AITER decode, which includes the new key in that span.
 WINDOW = 2047
@@ -144,13 +143,13 @@ def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights,
                               kv_page=kv_page, window=window)
 
 
-def scratch_pairs(max_rows: int = MAX_ROWS) -> int:
-    """Int64 mailbox entries for every launch of up to ``max_rows`` rows (both kinds of layer)."""
+def scratch_pairs() -> int:
+    """Int64 mailbox entries for every launch: each width in ``WIDTHS``, both kinds of layer."""
     layer, _ = _kernels()
     return max(
         layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
-        for rows in range(1, max_rows + 1))
+        for rows in WIDTHS)
 
 
 def _capturing() -> bool:
@@ -226,7 +225,7 @@ class Runner:
     # ------------------------------------------------------------------ compiles
     def variants(self, rows: int) -> set:
         """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``."""
-        if not 1 <= rows <= MAX_ROWS:
+        if rows not in WIDTHS:
             return set()
         kinds = {entry.full for entry in self.layers.values()}
         return {(full, rows, whole) for full in kinds for whole in (True, False)}
@@ -353,8 +352,8 @@ class Runner:
         del positions
         if layer_idx not in self.layers:
             raise KeyError(f"layer {layer_idx} is not registered")
-        if not 1 <= rows <= MAX_ROWS:
-            raise ValueError(f"{rows} rows: a launch takes 1 to {MAX_ROWS} one-token requests")
+        if rows not in WIDTHS:
+            raise ValueError(f"{rows} rows: a launch takes one of {WIDTHS} one-token requests")
         entry = self.layers[layer_idx]
         if entry.weights.experts is None:
             raise RuntimeError(f"layer {layer_idx} has no expert slices (Runner.set_experts)")

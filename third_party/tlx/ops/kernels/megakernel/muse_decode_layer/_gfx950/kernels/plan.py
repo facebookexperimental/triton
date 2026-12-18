@@ -98,6 +98,11 @@ class Plan:
             start its next launch while another rank still reads this one,
             but it cannot get two launches ahead, because finishing the next
             launch needs every rank's part of it.
+        fixed: Regions laid out once, before row 0 of the others, not per
+            row: their words stay put whatever the plan's rows (the
+            zero-sentinel words of ``Mailbox.zs_put_peer_pinned``, which a
+            word left by another plan's region would fake). The caller sizes
+            one for every row a launch may serve; its indices include the row.
     """
 
     grid: int
@@ -107,21 +112,28 @@ class Plan:
     external: tuple[str, ...] = ()
     world: int = 1
     peers: tuple[str, ...] = ()
-    # __post_init__ derives these fields: the pairs of one row of every
-    # region, and the pair offset of each region in row 0.
+    fixed: tuple[str, ...] = ()
+    # __post_init__ derives these fields: the pairs of the fixed regions, the
+    # pairs of one row of every other region, and the pair offset of each
+    # region (in row 0).
+    fixed_pairs: int = field(init=False)
     row_pairs: int = field(init=False)
     _offsets: dict = field(init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
-        offsets, offset = {}, 0
-        for name, pairs in self.regions:
-            if name in offsets:
-                raise ValueError(f"duplicate mailbox region {name!r}")
-            offsets[name] = offset
-            copies = 2 if name in self.peers else 1
-            offset += copies * _aligned(pairs)
+        offsets, ends = {}, [0, 0]  # the fixed regions' end, a row's end
+        for fixed in (True, False):
+            for name, pairs in self.regions:
+                if (name in self.fixed) != fixed:
+                    continue
+                if name in offsets:
+                    raise ValueError(f"duplicate mailbox region {name!r}")
+                offsets[name] = ends[0] + ends[1] if not fixed else ends[0]
+                copies = 2 if name in self.peers else 1
+                ends[0 if fixed else 1] += copies * _aligned(pairs)
         object.__setattr__(self, "_offsets", offsets)
-        object.__setattr__(self, "row_pairs", offset)
+        object.__setattr__(self, "fixed_pairs", ends[0])
+        object.__setattr__(self, "row_pairs", ends[1])
         self._check()
 
     def _check(self) -> None:
@@ -129,9 +141,9 @@ class Plan:
             raise ValueError("a plan serves one row at least")
         if self.world < 1:
             raise ValueError("a plan runs on one rank at least")
-        unknown = [r for r in self.peers if r not in self._offsets]
+        unknown = [r for r in self.peers + self.fixed if r not in self._offsets]
         if unknown:
-            raise ValueError(f"unknown peer regions {unknown}")
+            raise ValueError(f"unknown peer or fixed regions {unknown}")
         if self.peers and self.world == 1:
             raise ValueError("peer regions need a plan of more than one rank")
         written = set(self.external)
@@ -173,6 +185,7 @@ class Plan:
             external=tuple(dict.fromkeys(external)),
             world=self.world,
             peers=self.peers,
+            fixed=self.fixed,
         )
 
     def stage(self, name: str) -> Stage:
@@ -193,6 +206,10 @@ class Plan:
         """Whether other ranks write ``region``."""
         return region in self.peers
 
+    def is_fixed(self, region: str) -> bool:
+        """Whether ``region`` is laid out once, not per row (a fixed region)."""
+        return region in self.fixed
+
     def peer_copy(self, region: str) -> int:
         """Pairs between the two copies of peer region ``region``."""
         assert region in self.peers, region
@@ -201,7 +218,7 @@ class Plan:
     @property
     def scratch_pairs(self) -> int:
         """Pairs of the scratch buffer this plan needs."""
-        return self.rows * self.row_pairs
+        return self.fixed_pairs + self.rows * self.row_pairs
 
     @property
     def key(self) -> PlanKey:
@@ -214,6 +231,7 @@ class Plan:
             "external": self.external,
             "world": self.world,
             "peers": self.peers,
+            "fixed": self.fixed,
         }
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 

@@ -3,10 +3,13 @@
 * router, 16 tasks of 16 experts (for each pair of rows past one row): each rank computes the logits' partial
   sums over its 1024 owned hidden columns, split into the ``alpha h`` term (``lg2``, ready before attention ends)
   and the ``beta b`` term (``lg``), and puts them into every rank. It sums ``b`` from the ranks' o_proj partials
-  (``red``) itself, so it does not wait for tail1.
+  (``red``, zero-sentinel words) itself, so it does not wait for tail1.
 * topk, one task per row: the logits from every rank's partial sums and the norm scales from ``ss1``, the
   sigmoid scores plus the bias, and the 8 best choices by an asm loop over the wave; it publishes the 8 expert ids
-  and their normalized weights in ``route``.
+  and their normalized weights in ``route``. Its waits on ``lg`` and ``ss1`` follow every read of its row's
+  ``red`` words on this rank (the router's and tail1's), so ``route`` marks them free.
+* rearm, one task per row (up to 8 rows), on otherwise idle CTAs: waits for its row's ``route`` and re-arms the
+  row's ``red`` words. Past 8 rows topk re-arms them itself.
 
 Notes:
   * topk polls ``lg`` and ``ss1`` in two asm calls: their index tensors have different shapes, and one
@@ -22,8 +25,11 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import schedule
+from .._tlx import barrier
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
+from .attn_tail import RED_ROW_WORDS
+from .widths import wide
 
 WORLD = tl.constexpr(8)
 HIDDEN = tl.constexpr(8192)
@@ -49,13 +55,39 @@ def regions():
 
 
 def stages(bases, rows):
-    router, topk = placement(bases, ("router", "topk"))
-    return (
-        Stage("router",
-              int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR))), router, reads=("red", ),
-              writes=("lg", "lg2")),
-        Stage("topk", rows, topk, reads=("lg", "lg2", "ss1"), writes=("route", )),
-    )
+    """Router and topk of ``rows`` token rows, and red's re-arm if ``bases`` places one."""
+    rearm = (Stage("rearm", rows, bases["rearm"], reads=("route", )), ) if "rearm" in bases else ()
+    router, topk = placement({k: v for k, v in bases.items() if k != "rearm"}, ("router", "topk"))
+    tasks = router_tasks(rows)
+    late = late_router_tasks(rows)
+    # Past 8 rows the router's tasks past ROUTER_FIRST_TASKS (rows 8 ..) would wrap onto CTAs 0 .., behind their oproj
+    # task, and load their weights only then. Their weights and lg2 term go out before oproj instead (routerpre, placed
+    # by layer_plan), while those CTAs wait for z; routerpost runs the red poll, b and lg after oproj.
+    post = (Stage("routerpost", late, ROUTER_SPLIT_BASE, reads=("red", ), writes=("lg", )), ) if late else ()
+    return (Stage("router", tasks - late, router, reads=("red", ), writes=("lg", "lg2")), ) + post + (Stage(
+        "topk", rows, topk, reads=("lg", "lg2", "ss1"), writes=("route", )), ) + rearm
+
+
+ROUTER_FIRST_TASKS = tl.constexpr(64)  # router tasks before the WIDE router (192 ..) wraps: rows 0-7
+ROUTER_SPLIT_BASE = 0  # routerpre / routerpost: CTAs 0 .., the wrapped tasks' CTAs (oproj's)
+# router_stage's PART for the two parts of a wrapped router task (0: the whole task).
+ROUTER_PRE = tl.constexpr(1)  # routerpre: the weights and the lg2 term
+ROUTER_POST = tl.constexpr(2)  # routerpost: red, b and lg
+
+
+def router_tasks(rows):
+    return int(ROUTER_TASKS) * (1 if rows == 1 else -(-rows // int(ROW_PAIR)))
+
+
+def late_router_tasks(rows):
+    """The router tasks that run as routerpre + routerpost (past 8 rows), else 0."""
+    return max(router_tasks(rows) - int(ROUTER_FIRST_TASKS), 0) if wide(rows) else 0
+
+
+def pre_stages(rows):
+    """The routerpre stage (placed before oproj by layer_plan), or ()."""
+    late = late_router_tasks(rows)
+    return (Stage("routerpre", late, ROUTER_SPLIT_BASE, writes=("lg2", )), ) if late else ()
 
 
 # ----------------------------------------------------------------------------------------- attn_tail helpers
@@ -117,11 +149,18 @@ def _owned_b(got, src, L: tl.constexpr, AX: tl.constexpr):
 
 
 @triton.jit
-def router_stage(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
+def router_stage(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr, PART: tl.constexpr = 0):
+    """``PART`` 0: the whole task; ``ROUTER_PRE`` (routerpre): the weights and the lg2 term; ``ROUTER_POST``
+    (routerpost): red, b and lg. The two parts run router task ``ROUTER_FIRST_TASKS + task``."""
     if schedule.rows(mb.plan) == 1:
         _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK)
+    elif PART == 0:
+        _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK, LG2=True, LG=True)
+    elif PART == ROUTER_PRE:
+        _router_rows(mb, ROUTER_FIRST_TASKS + task, w, pre_gain, h, alpha, beta, RANK, LG2=True, LG=False)
     else:
-        _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK)
+        tl.static_assert(PART == ROUTER_POST, "router_stage's PART: 0, ROUTER_PRE or ROUTER_POST")
+        _router_rows(mb, ROUTER_FIRST_TASKS + task, w, pre_gain, h, alpha, beta, RANK, LG2=False, LG=True)
 
 
 @triton.jit
@@ -144,7 +183,7 @@ def _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     # b of each column in the columns' own layout: every column polls its pair of red from the 8 ranks and takes
     # its half (the router sums b itself, without a hop through tail1).
     src = pin(tl.arange(0, WORLD), sliced(1, wl))[:, None]
-    got = mb.poll_pinned("red", pin(src * (OWNED // 2) + k[None, :] // 2, wl), wl)
+    got = mb.zs_poll_pinned("red", pin(src * (OWNED // 2) + k[None, :] // 2, wl), wl)
     lo, hi = _owned_b(got, src, wl, 0)
     v = tl.where(k % 2 == 0, lo, hi) * bg
     word = cvt(tl.sum(weights * v[None, :], axis=1).to(tl.int32, bitcast=True), PL)
@@ -153,7 +192,9 @@ def _router_row(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
 
 
 @triton.jit
-def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
+def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr, LG2: tl.constexpr, LG: tl.constexpr):
+    """Router task ``task`` past one row (a pair of rows): with ``LG2`` the ``alpha h`` term (``lg2``), with ``LG``
+    the ``beta b`` term (``lg``)."""
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = ROW_PAIR
     nw: tl.constexpr = tlx.num_warps()
@@ -170,24 +211,36 @@ def _router_rows(mb, task, w, pre_gain, h, alpha, beta, RANK: tl.constexpr):
     bg = _ld(beta, k, S) * gain
     at = pin(mb.row_offset(first + col) + RANK * EXPERTS + e[:, None], wl)
     put = pin((first + col < R) & (e[:, None] >= 0), wl)
-    lg2 = pin(tl.zeros([ROUTER_ROWS, RP], tl.float32), wl)
-    for r in tl.static_range(RP):
-        ahg = pin(ag * _ld(h, tl.minimum(first + r, R - 1) * OWNED + k, S), S)
-        lg2 = pin(
-            tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl),
-                     pin(tl.sum(pin(weights * ahg[None, :], wl), axis=1)[:, None], wl), lg2), wl)
     cl: tl.constexpr = blocked([1, 1], [32, 2], [nw, 1], [1, 0])
     at_c = pin(tlx.release_layout(at), cl)
     put_c = pin(tlx.release_layout(put), cl)
-    word2 = pin(tlx.release_layout(lg2.to(tl.int32, bitcast=True)), cl)
-    for p in tl.static_range(WORLD):
-        mb.put_peer("lg2", p, at_c, word2, mask=put_c)
+    if LG2:
+        lg2 = pin(tl.zeros([ROUTER_ROWS, RP], tl.float32), wl)
+        for r in tl.static_range(RP):
+            ahg = pin(ag * _ld(h, tl.minimum(first + r, R - 1) * OWNED + k, S), S)
+            lg2 = pin(
+                tl.where(pin(tl.broadcast_to(col == r, [ROUTER_ROWS, RP]), wl),
+                         pin(tl.sum(pin(weights * ahg[None, :], wl), axis=1)[:, None], wl), lg2), wl)
+        word2 = pin(tlx.release_layout(lg2.to(tl.int32, bitcast=True)), cl)
+        for p in tl.static_range(WORLD):
+            mb.put_peer("lg2", p, at_c, word2, mask=put_c)
+    if LG:
+        _router_rows_lg(mb, first, weights, bg, at_c, put_c, R, RP, RANK, wl, cl, S)
+
+
+@triton.jit
+def _router_rows_lg(mb, first, weights, bg, at_c, put_c, R: tl.constexpr, RP: tl.constexpr, RANK: tl.constexpr,
+                    wl: tl.constexpr, cl: tl.constexpr, S: tl.constexpr):
+    """The b term of ``_router_rows``: red's partials of the task's rows, b, the lg dot and its puts."""
+    nw: tl.constexpr = tlx.num_warps()
+    col = pin(pin(tl.arange(0, RP), sliced(0, wl))[None, :], wl)
     # Every row's b, summed here from the ranks' partials in red (one poll), through LDS into the column layout.
     bl: tl.constexpr = blocked([1, 1, 1], [1, 1, 64], [1, 1, nw], [2, 1, 0])
     br = pin(tl.arange(0, RP), sliced(1, sliced(2, bl)))[:, None, None]
     bs = pin(tl.arange(0, WORLD), sliced(0, sliced(2, bl)))[None, :, None]
     bj = pin(tl.arange(0, OWNED // 2), sliced(0, sliced(1, bl)))[None, None, :]
-    got = mb.poll_pinned("red", pin(mb.row_offset(first + br) + bs * (OWNED // 2) + bj, bl), bl)
+    # Padding rows past R read the last row (it is never written past R).
+    got = mb.zs_poll_pinned("red", pin(tl.minimum(first + br, R - 1) * RED_ROW_WORDS + bs * (OWNED // 2) + bj, bl), bl)
     lo, hi = _owned_b(got, bs, bl, 1)
     b_smem = tlx.local_view(tlx.local_alloc((RP * OWNED, ), tl.float32, 1), 0)
     tlx.local_store(b_smem, tl.reshape(tl.join(lo, hi), [RP * OWNED]))
@@ -310,6 +363,7 @@ def _reg0(x):
 
 @triton.jit
 def topk_stage(mb, task, bias):
+    launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
     mb = mb.row(task)
     nw: tl.constexpr = tlx.num_warps()
     ll: tl.constexpr = blocked([WORLD, 1], [1, 64], [1, nw], [0, 1])
@@ -365,3 +419,28 @@ def topk_stage(mb, task, bias):
     first = slot < TOP_K
     mb.put("route", slot, _reg0(ids), mask=first)
     mb.put("route", TOP_K + slot, _reg0(weight.to(tl.int32, bitcast=True)), mask=first)
+    if not schedule.has_stage(launch_mb.plan, "rearm"):
+        # Re-arm row task's red words: every wave has passed its lg / ss1 polls (the barrier), and those follow this
+        # rank's router and tail1 reads of them. No fence: the next store to them comes two launches later.
+        barrier()
+        _rearm_row(launch_mb, task)
+
+
+@triton.jit
+def _rearm_row(mb, row):
+    """Re-arm row ``row``'s red words (``mb``: the launch's mailbox), a wave's share each."""
+    nw: tl.constexpr = tlx.num_warps()
+    rl: tl.constexpr = blocked([RED_ROW_WORDS // (64 * nw)], [64], [nw], [0])
+    mb.zs_rearm_pinned("red", row * RED_ROW_WORDS + pin(tl.arange(0, RED_ROW_WORDS), rl), rl)
+
+
+@triton.jit
+def rearm_stage(mb, task):
+    """Rearm task ``task``: once row ``task``'s ``route`` is published (topk waited on every read of the row's red on
+    this rank), re-arm the row's red words. Every wave polls the route pairs itself, then stores its share: no
+    barrier."""
+    nw: tl.constexpr = tlx.num_warps()
+    ql: tl.constexpr = blocked([1], [64], [nw], [0])
+    q = pin(tl.arange(0, 2 * TOP_K), ql)
+    mb.row(task).poll_pinned("route", q, ql)
+    _rearm_row(mb, task)

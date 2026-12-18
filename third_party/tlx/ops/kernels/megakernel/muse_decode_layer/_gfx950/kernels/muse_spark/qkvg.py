@@ -18,7 +18,7 @@ import triton.experimental.gluon.language as gl  # layout specs only (glayout)
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
-from .. import bf16, schedule
+from .. import bf16, mailbox, schedule
 from .._tlx import glayout
 from ..plan import Stage, placement
 from .dims import GATE_ROW, HIDDEN, QKVG
@@ -89,21 +89,42 @@ def _put_rows(mb, region: tl.constexpr, out, at):
 
 
 @triton.jit
-def qkvg_stage(mb, task, w, a, a_stride):
-    """QKVG task ``task``: half ``task % 2`` of K of q | k | v rows ``16 (task // 2) ..`` of every token row.
-
-    Args:
-        w: The rank's fused weight, BF16 ``[2304, 8192]`` (``weights.bf16_tiles``).
-        a: The attention input, BF16 ``[rows, 8192]`` with row stride ``a_stride`` (the previous launch's output).
-    """
-    out, at = _block_stage(mb, task, w, a, a_stride, 0, GATE_ROW, "qkvg")
-    _put_rows(mb, "qkvg", out, at)
+def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
+                     WORLD: tl.constexpr, task):
+    """Qkvg task ``task`` (half ``task % 2`` of K of rows ``16 (task // 2) ..``) as a CTA's first task: its x and
+    weight loads go out first; the peers' bases and the launch tag load after x lands (scalar loads: their wait
+    would otherwise hold back the stream at entry). Returns the peers' deltas and the tag (``mailbox.load_peers``,
+    ``mailbox.launch_tag``) for the CTA's later tasks."""
+    R: tl.constexpr = schedule.rows(PLAN)
+    blk = task // KSPLIT
+    half = task % KSPLIT
+    KITS: tl.constexpr = HIDDEN // 32 // KSPLIT
+    tiles = bf16.load_weight_tiles(
+        w,
+        nb0=blk,
+        K=HIDDEN,
+        kit0=half * KITS,
+        KITS=KITS,
+        SPLIT=8,
+        NW=1,
+        GROUP=1,
+        GROUP_STRIDE=0,
+    )
+    x_smem = bf16.load_global_rows(a, a_stride, half * (HIDDEN // KSPLIT), HIDDEN // KSPLIT, R)
+    # After x's barrier: ahead of it, the scheduler hoists these scalar loads above the stream's first loads, and the
+    # descriptors' lgkmcnt(0) then waits for them.
+    deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
+    tag = mailbox.launch_tag(step, layer)
+    out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
+    mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1))
+    _put_rows(mb, "qkvg", out, half * GATE_ROW + blk * 16)
+    return deltas, tag
 
 
 @triton.jit
 def gate_stage(mb, task, w, a, a_stride):
     """Gate task ``task``: half ``task % 2`` of K of gate rows ``16 (task // 2) ..`` (rows ``1280 + 16 (task // 2)
-    ..`` of ``w``), as :func:`qkvg_stage`."""
+    ..`` of ``w``), as :func:`qkvg_stage_entry`."""
     out, at = _block_stage(mb, task, w, a, a_stride, QKV_BLOCKS, QKVG - GATE_ROW, "gate")
     _put_rows(mb, "gate", out, at)
 

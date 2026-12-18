@@ -1,0 +1,51 @@
+"""The widths a launch takes, and which form each stage takes at each width.
+
+A launch serves ``rows`` one-token requests, ``rows`` one of ``WIDTHS``: a served step pads to one of them. The
+fixed row regions hold ``MAX_ROWS`` rows, whatever the launch's width. A mode that depends only on the width and that
+more than one module must agree on (host and kernel code, or two stages) is one predicate here, and every user calls it
+(a ``constexpr_function`` called from host code returns the plain value). Forms that only one module uses (for example
+``moe_tail.unpool_halves`` and the placement tables in ``layer._bases``) stay in that module, and so do modes that
+depend on more than the width (for example ``layer.served_multi_req``, which also depends on the layer kind).
+
+===============================  =  =  =  =  ==
+form                             1  2  4  8  16
+===============================  =  =  =  =  ==
+:func:`ksplit`                   x  x
+:func:`slots_by_readiness`             x  x
+:func:`wide`                                 x
+:func:`partials_in_rz`              x  x  x  x
+===============================  =  =  =  =  ==
+"""
+
+import triton
+
+WIDTHS = (1, 2, 4, 8, 16)
+MAX_ROWS = 16
+
+
+@triton.constexpr_function
+def ksplit(rows):
+    """Whether ex1 splits K, and exr sums the parts, at ``rows`` rows: up to 2 rows (``moe_experts``)."""
+    return int(rows) <= 2
+
+
+@triton.constexpr_function
+def slots_by_readiness(rows):
+    """Whether ex2's lanes take their slots by readiness at ``rows`` rows: at 4 and 8 rows, where ex1 runs whole-K
+    items and the slot table is a ballot (``moe_experts``)."""
+    return 2 < int(rows) <= 8
+
+
+@triton.constexpr_function
+def wide(rows):
+    """Whether a launch of ``rows`` rows takes the wide forms: past 8 rows (more than 64 picks). The slot table of 128
+    picks is built by compares and ex2 gathers a lane's slots in two batches (``moe_experts``), merge runs as two
+    stages, and the attention tail, the router, topk, the pool, xq and comb take the ``WIDE`` placement (``layer``)."""
+    return int(rows) > 8
+
+
+@triton.constexpr_function
+def partials_in_rz(rows):
+    """Whether ex2 hands its route partials to comb as 4-byte zero-sentinel words (``rz``) instead of 8-byte tagged
+    pairs (``rr``): past one row."""
+    return int(rows) > 1
