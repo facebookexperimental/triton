@@ -16,6 +16,7 @@ form                             1  2  4  8  16
 :func:`wide`                                 x
 :func:`partials_in_rz`              x  x  x  x
 :func:`comb_in_cz`                  x  x  x  x
+:func:`row_owner_combine`                 x  x
 ===============================  =  =  =  =  ==
 """
 
@@ -60,3 +61,11 @@ def comb_in_cz(rows):
     any peer can: its xq tasks store the zeros before they raise xqf (every ex1 task polls every xqf flag, ex2 needs
     ex1's h1, and a comb task puts cz only after it polled its rows' rz from every rank's ex2)."""
     return int(rows) > 1
+
+
+@triton.constexpr_function
+def row_owner_combine(rows):
+    """Whether each row is combined on its owner rank at ``rows`` rows: at 8 and 16 rows rank ``row // (rows / 8)``
+    (the row's owner) combines all 4096 pooled columns of its rows (ex2 puts a row's partials to its owner; comb's
+    sums-of-squares exchange is local), instead of each rank combining its owned columns of every row."""
+    return int(rows) in (8, 16)

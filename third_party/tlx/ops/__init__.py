@@ -1856,7 +1856,8 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
     The stored MXFP4 experts ``w13``, ``s13``, ``w2``, ``s2`` are uint8 tensors of shapes
     (32, 8192, 2048), (32, 8192, 128), (32, 4096, 2048), and (32, 4096, 128). Each rank supplies
     32 consecutive experts in rank order. All ranks call this in the same order with the TP8 device
-    ``group`` to exchange intermediate-column slices. gfx950 uses fixed model constants."""
+    ``group`` to exchange intermediate-column slices and to gather ``pen_gain`` over all 4096 columns. gfx950 uses
+    fixed model constants."""
     import torch
 
     if device is None:

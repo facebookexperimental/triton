@@ -69,7 +69,7 @@ class LayerWeights:
 
         Matrices use logical [output, input] order. The router is FP32
         [experts, owned_hidden]. Distributed slices and effective normalization
-        gains are supplied by the caller.
+        gains are supplied by the caller; ``pen_gain`` holds all pooled columns.
         """
         return cls(
             qkvg=bf16_tiles(qkvg),

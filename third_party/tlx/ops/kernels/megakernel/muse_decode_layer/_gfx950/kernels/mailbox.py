@@ -1073,6 +1073,14 @@ class Mailbox:
         _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT)
 
     @triton.jit
+    def zs_put2_lanes_pinned(self, region: tl.constexpr, peers, index, lo, hi, LAYOUT: tl.constexpr, mask=None):
+        """:meth:`zs_put2_peer_pinned` with a peer a pair (``peers``, like ``index``; :meth:`Peers.translate_lanes`)."""
+        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put2_lanes_pinned needs a peer region")
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        ptrs = self.peers.translate_lanes(self.words(region) + index, peers).to(tl.pointer_type(tl.int64), bitcast=True)
+        _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT)
+
+    @triton.jit
     def zs_poll_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
         """Spin until the zero-sentinel words at word ``index`` of ``region`` (in ``LAYOUT``; a replicated layout
         polls a copy a thread) have all arrived, system scope; return them decoded. Re-arm them after every thread

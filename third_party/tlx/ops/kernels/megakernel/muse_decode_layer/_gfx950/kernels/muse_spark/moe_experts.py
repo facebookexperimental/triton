@@ -10,7 +10,8 @@
   slots apart), a column block and a K quarter a task, FP32 partial sums to ``p1``; and exr sums them, then SiLU
   and the quantization to ``h1``.
 * ex2, ``EX2_TASKS``: w2 products of every slot from one gather of ``h1``; BF16 outputs: at one row tagged pairs to the
-  column owner's ``rr``; past one row (``widths.partials_in_rz``) zero-sentinel words to the column owner's ``rz``.
+  column owner's ``rr``; past one row (``widths.partials_in_rz``) zero-sentinel ``rz`` words, to the column owner at 2
+  and 4 rows and to the row's owner at 8 and 16 rows (``widths.row_owner_combine``).
 
 Covers up to 16 rows and MXFP4 experts only. Up to 8 rows (``NP <= 64`` picks) the slot table is a ballot
 (:func:`_ballot_slots`) and ex2 runs every slot from one gather; past 8 rows (``widths.wide``) the slot table of 128
@@ -56,8 +57,8 @@ from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 from .. import mx, schedule
 from .._tlx import barrier, lanes, shared
 from ..glayouts import G, blocked, local_load, pin
-from .moe_tail import CZ_ROW_WORDS, RZ_ROW_WORDS
-from .widths import comb_in_cz, ksplit, partials_in_rz, slots_by_readiness, wide
+from .moe_tail import CZ_ROW_WORDS, RZ_ROW_WORDS, RZ_SLOT_WORDS
+from .widths import comb_in_cz, ksplit, partials_in_rz, row_owner_combine, slots_by_readiness, wide
 
 TOP_K = tl.constexpr(8)
 EXPERTS = tl.constexpr(256)
@@ -231,6 +232,9 @@ L_EP3 = tl.constexpr(G(_EP3))
 # slice drops _EP3's in-register dimension 2). The TLX layout verifier stops at its layout reconciliation iteration
 # limit when the rz puts pin the slice form, past one row. #6535 fixes this; this workaround can go when #6535 lands.
 L_EP2 = tl.constexpr(G(gl.BlockedLayout([1, 1], [16, 4], [1, NW], [0, 1])))
+# Rows combined on their owner: ex2's [M_DUP, BLOCK_N // 4] word pairs with rows 2 w, 2 w + 1 in wave w (32 lanes a
+# row), so a wave's (or a half-wave's) pairs go to one row owner.
+L_ROW_OWNER = tl.constexpr(G(gl.BlockedLayout([1, 1], [2, 32], [NW, 1], [1, 0])))
 
 
 @triton.constexpr_function
@@ -1556,6 +1560,15 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     return out
 
 
+@triton.constexpr_function
+def direct_row_owner_puts(rows):
+    """Whether ex2 puts its word pairs to the row owners straight from the MFMA accumulator's layout (``L_EP2``: a
+    wave holds all 16 rows), each lane to its row's owner (per-lane peers), instead of re-laying them out through LDS
+    (``L_ROW_OWNER``: two barriers a put site): at 16 rows, with :func:`row_owner_combine`. The same words to the
+    same addresses."""
+    return int(rows) == 16
+
+
 @triton.jit
 def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: tl.constexpr):
     """:func:`_ex2_compute` past one row, slot ``k``'s row picks from LDS (one load instead of R cross-lane
@@ -1575,14 +1588,56 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     even, odd = tl.split(pin(tl.reshape(word, [M_DUP, BLOCK_N // 4, 2]), L_EP3))
     # The slot's row picks loaded from LDS straight into [M_DUP, 1] of the store layout (a transposed
     # view), not loaded as a row and converted.
-    pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
-    mm2 = ar(M_DUP, _sl(1, L_EP2))[:, None]
-    p2 = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
-    at2 = (tl.minimum(mm2,
-                      schedule.rows(mb.plan) - 1) * RZ_ROW_WORDS + ((RANK * TOP_K + pick2) * OWNED_OUT + col) // 2 +
-           2 * p2)
-    mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
-    mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
+    if direct_row_owner_puts(schedule.rows(mb.plan)):
+        _ex2_put_row_owner_direct(mb, blk, even, odd, picks_smem, k, RANK)
+    elif row_owner_combine(schedule.rows(mb.plan)):
+        _ex2_put_row_owner(mb, blk, even, odd, picks_smem, k, RANK)
+    else:
+        pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
+        mm2 = ar(M_DUP, _sl(1, L_EP2))[:, None]
+        p2 = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
+        at2 = (tl.minimum(mm2,
+                          schedule.rows(mb.plan) - 1) * RZ_ROW_WORDS + ((RANK * TOP_K + pick2) * OWNED_OUT + col) // 2 +
+               2 * p2)
+        mask2 = pin(tl.broadcast_to((pick2 >= 0) & (p2 >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
+        mb.zs_put2_peer_pinned("rz", owner, pin(at2, L_EP2), pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask2)
+
+
+@triton.jit
+def _ex2_put_row_owner_direct(mb, blk, even, odd, picks_smem, k: tl.constexpr, RANK: tl.constexpr):
+    """:func:`_ex2_put_row_owner` without the re-layout: the pairs stay in L_EP2 (a wave's lanes hold all 16 rows), and
+    each lane puts its one dwordx2 to its own row's owner (``zs_put2_lanes_pinned``: per-lane peers). The same words at
+    the same ``rz`` addresses."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RPO: tl.constexpr = R // 8
+    pick = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
+    mm = ar(M_DUP, _sl(1, L_EP2))[:, None]
+    p = ar(BLOCK_N // 4, _sl(0, L_EP2))[None, :]
+    row = tl.minimum(mm, R - 1)
+    owner = pin(tl.broadcast_to(row // RPO, [M_DUP, BLOCK_N // 4]), L_EP2)
+    at = pin((row % RPO) * RZ_SLOT_WORDS + ((RANK * TOP_K + pick) * POOLED + blk * BLOCK_N) // 2 + 2 * p, L_EP2)
+    mask = pin(tl.broadcast_to((pick >= 0) & (p >= 0), [M_DUP, BLOCK_N // 4]), L_EP2)
+    mb.zs_put2_lanes_pinned("rz", owner, at, pin(even, L_EP2), pin(odd, L_EP2), L_EP2, mask=mask)
+
+
+@triton.jit
+def _ex2_put_row_owner(mb, blk, even, odd, picks_smem, k: tl.constexpr, RANK: tl.constexpr):
+    """Rows combined on their owner: put ex2's word pairs of slot ``k`` (``even`` / ``odd`` in L_EP2) to each row's
+    owner, rank ``row // (rows / 8)``, at ``rz`` [slot row % (rows / 8)][this rank][pick][pooled column pair]:
+    re-laid out to L_ROW_OWNER (an LDS round trip) so a wave's lanes share a row, then one dwordx2 a lane to the lane's
+    owner."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RPO: tl.constexpr = R // 8
+    ev = cvt(even, L_ROW_OWNER)
+    od = cvt(odd, L_ROW_OWNER)
+    pick = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_ROW_OWNER)
+    mm = ar(M_DUP, _sl(1, L_ROW_OWNER))[:, None]
+    p = ar(BLOCK_N // 4, _sl(0, L_ROW_OWNER))[None, :]
+    row = tl.minimum(mm, R - 1)
+    owner = pin(tl.broadcast_to(row // RPO, [M_DUP, BLOCK_N // 4]), L_ROW_OWNER)
+    at = pin((row % RPO) * RZ_SLOT_WORDS + ((RANK * TOP_K + pick) * POOLED + blk * BLOCK_N) // 2 + 2 * p, L_ROW_OWNER)
+    mask = pin(tl.broadcast_to((pick >= 0) & (p >= 0), [M_DUP, BLOCK_N // 4]), L_ROW_OWNER)
+    mb.zs_put2_lanes_pinned("rz", owner, at, ev, od, L_ROW_OWNER, mask=mask)
 
 
 @triton.jit

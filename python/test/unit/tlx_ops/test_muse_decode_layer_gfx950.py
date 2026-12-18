@@ -927,6 +927,29 @@ def test_protocol_digests_must_agree():
     _spawn(_digest_worker, _WORLD, timeout_s=300)
 
 
+# The vectors that every rank needs whole: each rank passes its own slice, and the packed weights hold all of them.
+_GATHERED = (("pen_gain", _POOL_OWNED), )
+
+
+def _gains_worker(rank, world, port):
+    _init_cpu(rank, world, port)
+    _runner.build_experts = lambda *tensors, **kwargs: ()
+    w = _host_weights()
+    for i, (name, n) in enumerate(_GATHERED):
+        # Each value is its global column (rank r owns columns r n ..), offset per vector.
+        w[name] = (rank * n + torch.arange(n) + 100000 * i).float()
+    packed = gfx950.prepare_weights(w, None, False, torch.device("cpu"), group=None).packed
+    for i, (name, n) in enumerate(_GATHERED):
+        assert torch.equal(getattr(packed, name), torch.arange(world * n).float() + 100000 * i), name
+    dist.destroy_process_group()
+
+
+def test_owned_gains_gather_in_rank_order():
+    """``pen_gain`` (512 columns a rank) on eight Gloo ranks: the packed weights hold every rank's slice in rank order,
+    the columns that a row's owner rank combines."""
+    _spawn(_gains_worker, _WORLD, timeout_s=300)
+
+
 # --- One GPU: mailbox stores -----------------------------------------------------------------------------------------
 
 # Each thread holds both elements, and all lanes and warps replicate them.

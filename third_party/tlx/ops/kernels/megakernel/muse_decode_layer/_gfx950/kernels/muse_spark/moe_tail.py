@@ -2,10 +2,12 @@
 
 Rank ``r`` owns pooled columns ``512 r ..`` of the expert outputs and hidden columns ``1024 r ..`` of the residual.
 
-* comb1, comb2, 8 tasks of 64 owned pooled columns per row (same CTAs): the rank-order sum of the 8 ranks' BF16 route
-  partials, rounded to BF16, times the post-expert gain; then each route's RMS norm over all 4096 columns (one
-  exchange of partial sums of squares per route), and the weighted sum of the 8 routes, rounded to BF16, put into
-  every rank's ``cmb`` at one row, and from 2 rows into every rank's ``cz`` as zero-sentinel words (``comb_in_cz``).
+* comb1, comb2, 8 tasks of 64 owned pooled columns per row (same CTAs); at 8 and 16 rows the row's owner rank
+  combines all 4096 pooled columns of its rows instead (``row_owner_combine``): the rank-order sum of the 8 ranks'
+  BF16 route partials, rounded to BF16, times the post-expert gain; then each route's RMS norm over all 4096 columns
+  (one exchange of partial sums of squares per route, local on the owner), and the weighted sum of the 8 routes,
+  rounded to BF16, put into every rank's ``cmb`` at one row, and from 2 rows into every rank's ``cz`` as zero-sentinel
+  words (``comb_in_cz``).
 * unpool, 64 tasks of 16 owned hidden columns (two row groups at 8 or 16 rows): the post-expert projection (BF16
   ``[1024, 4096]``) of every whole combined row, rounded to BF16 (``p``), and ``y = p`` times the post-FFN gain. For
   each row a task puts ``p`` (two BF16 a word) and four partial sums into every rank's ``ffz``, as zero-sentinel
@@ -39,7 +41,7 @@ from ..plan import Stage, placement
 from .attn_tail import OWNED, TAIL_COLS, TAIL_TASKS
 from .dims import HIDDEN, WORLD
 from .moe_pool import POOLED, pairs_layout
-from .widths import MAX_ROWS, comb_in_cz, partials_in_rz
+from .widths import MAX_ROWS, comb_in_cz, partials_in_rz, row_owner_combine
 
 
 @triton.constexpr_function
@@ -68,14 +70,19 @@ SUMS_AT = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN))  # where the sums start i
 # ``ffz`` is a fixed region (``Plan.fixed``): zero-sentinel words of every row a launch may serve, [row][p: BF16 pairs,
 # then FP32 alpha h' a column, then the FP32 sums]. p and alpha h' have one reader (an out task), which re-arms them.
 # alpha h' is put by tail2 (``ah_put``); unpool puts p and the sums only.
-# The sums have every out task of the row as readers: the launch's comb tasks of the row re-arm them instead, before
-# their cmb or cz puts (``_rearm_sums``), so no unpool put of the launch lands before; an out task polls them only after
-# its p words (whose unpool read the combined rows), so it never reads an earlier launch's sums.
+# The sums have every out task of the row as readers, so other tasks re-arm them: up to 4 rows the row's comb tasks,
+# before their cmb or cz puts (``_rearm_sums``); at 8 and 16 rows topk, before the row's route puts
+# (``rearm_row_sums``). Either way no unpool put of the launch lands before; an out task polls them only after its p
+# words (whose unpool read the combined rows), so it never reads an earlier launch's sums.
 FFZ_ROW_WORDS = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN) + int(SUMS_WORDS))
 # ``rz``: ex2's route partials (as ``rr``, [row][source rank][route][owned column pair]) in zero-sentinel words
 # of every row a launch may serve, past one row on the MXFP4 experts: half rr's bytes (no tag). One reader a word (the
 # comb task of its columns), which re-arms it after its cz puts; the next store to it comes two launches later.
 RZ_ROW_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
+# With the row-owner combine (``widths.row_owner_combine``), ``rz`` is [slot][source rank][route][pooled column pair],
+# a slot per row its owner combines (rows / 8 slots, rank ``row // (rows / 8)`` owns row ``row``): at most 2 slots, the
+# words of MAX_ROWS rows.
+RZ_SLOT_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(POOLED) // 2)
 # ``cz``: comb2's combined rows (as ``cmb``, BF16 pairs of the 4096 pooled columns) as zero-sentinel words of every row
 # a launch may serve (``widths.comb_in_cz``): half cmb's bytes. Every unpool task of a row group reads every word of
 # its rows, so no reader re-arms them: the owning rank's xq tasks do, in the launch that writes them
@@ -130,12 +137,22 @@ def _comb_layout(num_warps):
 
 @triton.jit
 def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
-    """Comb1 and comb2 task ``task``: owned pooled columns ``64 (task % 8) ..`` of row ``task // 8``.
+    """Comb1 and comb2 task ``task``: pooled columns ``512 RANK + 64 (task % 8) ..`` of row ``task // 8``; with the
+    row-owner combine (8 and 16 rows), pooled columns ``64 (task % 64) ..`` of row ``RANK rows / 8 + task // 64``.
 
     Args:
-        pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, owned columns.
+        pen_gain: FP32 ``bf16(w + 1)`` of the post-expert norm, all 4096 pooled columns.
     """
-    row, task = schedule.row_task(task, COMB_TASKS)
+    ROW_OWNER_COMBINE: tl.constexpr = row_owner_combine(schedule.rows(mb.plan))
+    if ROW_OWNER_COMBINE:
+        # This rank's rows: slot task // 64 of rows / 8, chunk task % 64 (pooled columns 64 chunk ..). The
+        # chunk is the column-owned path's rank * 8 + task, so ss3 and the sums keep their order (bit-exact).
+        RPO: tl.constexpr = schedule.rows(mb.plan) // WORLD
+        slot = task // (WORLD * COMB_TASKS)
+        task = task % (WORLD * COMB_TASKS)
+        row = RANK * RPO + slot
+    else:
+        row, task = schedule.row_task(task, COMB_TASKS)
     launch_mb = mb
     mb = mb.row(row)
     nw: tl.constexpr = tlx.num_warps()
@@ -148,11 +165,18 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     # The gains load before the poll: a load after a poll would start only when the poll returns.
     jj = pin(tl.arange(0, COMB_COLS // 2), sliced(0, L2))
     c = task * COMB_COLS + 2 * jj
+    if not ROW_OWNER_COMBINE:
+        c += RANK * OWNED_OUT  # pen_gain holds all pooled columns
     gain_lo = tl.load(pen_gain + c)
     gain_hi = tl.load(pen_gain + c + 1)
-    _rearm_sums(launch_mb, row, task)
+    if not ROW_OWNER_COMBINE:
+        # Where the row's owner combines it, topk re-arms the row's sums instead (moe_route.topk_stage): a rank no
+        # longer combines every row.
+        _rearm_sums(launch_mb, row, task)
     RZ: tl.constexpr = partials_in_rz(schedule.rows(mb.plan))
-    if RZ:
+    if ROW_OWNER_COMBINE:
+        got = launch_mb.zs_poll_pinned("rz", _rz_index_row_owner(slot, task, L3), L3)
+    elif RZ:
         # Zero-sentinel words (ex2's ``rz`` puts): the same words, no tag, re-armed after the cz puts.
         got = launch_mb.zs_poll_pinned("rz", _rz_index(row, task, L3), L3)
     else:
@@ -166,7 +190,8 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     for p in tl.static_range(WORLD):
         lo += tl.sum(tl.where(sel == p, lo_all, 0.0), axis=0)
         hi += tl.sum(tl.where(sel == p, hi_all, 0.0), axis=0)
-    # The re-arm's stores land before this task's puts (the poll waited on vmcnt too: no wait in practice).
+    # Up to 4 rows the sums' re-arm stores land before this task's puts; at 8 and 16 rows this task stores nothing
+    # before them (topk re-arms the sums; the rz re-arm follows the cz puts). Either way the poll waited on vmcnt too.
     asm_void("s_waitcnt vmcnt(0)")
     lo = lo.to(tl.bfloat16).to(tl.float32) * gain_lo[None, :]
     hi = hi.to(tl.bfloat16).to(tl.float32) * gain_hi[None, :]
@@ -174,8 +199,12 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     RL: tl.constexpr = sliced(1, L2)
     kk = pin(tl.arange(0, TOP_K), RL)
     word = pin(ssq, RL).to(tl.int32, bitcast=True)
-    for p in tl.static_range(WORLD):
-        mb.put_peer_pinned("ss3", p, (RANK * COMB_TASKS + task) * TOP_K + kk, word, RL)
+    if ROW_OWNER_COMBINE:
+        # The row's 64 chunks are all on this rank: ss3 is a local exchange between its comb CTAs.
+        mb.put_pinned("ss3", task * TOP_K + kk, word, RL)
+    else:
+        for p in tl.static_range(WORLD):
+            mb.put_peer_pinned("ss3", p, (RANK * COMB_TASKS + task) * TOP_K + kk, word, RL)
 
     tl_: tl.constexpr = blocked([1, 1], [8, 8], [nw, 1], [1, 0])
     rt = pin(tl.arange(0, WORLD * COMB_TASKS), sliced(1, tl_))[:, None]
@@ -193,19 +222,28 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     CL: tl.constexpr = sliced(0, L2)
     word = pin(bf16.pair_word(out_lo, out_hi), CL)
     COMB_IN_CZ: tl.constexpr = comb_in_cz(schedule.rows(mb.plan))
-    if COMB_IN_CZ:
-        # As above, the column-owned path's words.
-        cz_at = pin(row * CZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, CL)
+    if ROW_OWNER_COMBINE:
+        # Zero-sentinel words of the row (``cz``, as at every width past 1); their owner re-armed them (xq).
+        tl.static_assert(COMB_IN_CZ)
+        cz_at = pin(row * CZ_ROW_WORDS + (task * COMB_COLS) // 2 + jj, CL)
         for p in tl.static_range(WORLD):
             launch_mb.zs_put_peer_pinned("cz", p, cz_at, word, CL)
-    else:
-        for p in tl.static_range(WORLD):
-            mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
-    if partials_in_rz(schedule.rows(mb.plan)):
-        # Every wave's rz poll is behind the ssq reduction's barrier; this one keeps that explicit. The
-        # re-arm follows the cz puts, off the comb's path; the next store to these words comes two launches later.
         barrier()
-        launch_mb.zs_rearm_pinned("rz", _rz_index(row, task, L3), L3)
+        launch_mb.zs_rearm_pinned("rz", _rz_index_row_owner(slot, task, L3), L3)
+    else:
+        if COMB_IN_CZ:
+            # As above, the column-owned path's words.
+            cz_at = pin(row * CZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, CL)
+            for p in tl.static_range(WORLD):
+                launch_mb.zs_put_peer_pinned("cz", p, cz_at, word, CL)
+        else:
+            for p in tl.static_range(WORLD):
+                mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+        if partials_in_rz(schedule.rows(mb.plan)):
+            # Every wave's rz poll is behind the ssq reduction's barrier; this one keeps that explicit. The
+            # re-arm follows the cz puts, off the comb's path; the next store to these words comes two launches later.
+            barrier()
+            launch_mb.zs_rearm_pinned("rz", _rz_index(row, task, L3), L3)
 
 
 @triton.jit
@@ -215,6 +253,26 @@ def _rz_index(row, task, L3: tl.constexpr):
     k = pin(tl.arange(0, TOP_K), sliced(0, sliced(2, L3)))[None, :, None]
     j = pin(tl.arange(0, COMB_COLS // 2), sliced(0, sliced(1, L3)))[None, None, :]
     return pin(row * RZ_ROW_WORDS + ((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3)
+
+
+@triton.jit
+def _rz_index_row_owner(slot, chunk, L3: tl.constexpr):
+    """The ``rz`` word index of chunk ``chunk``'s words (pooled columns ``64 chunk ..``) of the owned row in slot
+    ``slot``, in comb's ``[source, route, pair]`` layout."""
+    src = pin(tl.arange(0, WORLD), sliced(1, sliced(2, L3)))[:, None, None]
+    k = pin(tl.arange(0, TOP_K), sliced(0, sliced(2, L3)))[None, :, None]
+    j = pin(tl.arange(0, COMB_COLS // 2), sliced(0, sliced(1, L3)))[None, None, :]
+    return pin(slot * RZ_SLOT_WORDS + ((src * TOP_K + k) * POOLED + chunk * COMB_COLS) // 2 + j, L3)
+
+
+@triton.jit
+def rearm_row_sums(launch_mb, row):
+    """Re-arm all of row ``row``'s sums in ``ffz`` (topk, before the row's route; ``_rearm_sums`` is comb's
+    share of them on the column-owned path)."""
+    nw: tl.constexpr = tlx.num_warps()
+    RL: tl.constexpr = blocked([SUMS_WORDS // (64 * nw)], [64], [nw], [0])
+    at = pin(row * FFZ_ROW_WORDS + SUMS_AT + tl.arange(0, SUMS_WORDS), RL)
+    launch_mb.zs_rearm_pinned("ffz", at, RL)
 
 
 @triton.jit
@@ -253,7 +311,8 @@ def _sums_layout(num_warps):
 @triton.jit
 def _ffn_norms(launch_mb, row):
     """The inverse RMS of the post-FFN norm and of the next layer's input norm of row ``row``, from every rank's
-    sums in ``ffz`` (zero-sentinel words; ``_rearm_sums`` re-arms them)."""
+    sums in ``ffz`` (zero-sentinel words; the comb re-arms them up to 4 rows (``_rearm_sums``), topk at 8 and 16 rows
+    (``rearm_row_sums``))."""
     sl: tl.constexpr = _sums_layout(tlx.num_warps())
     got = launch_mb.zs_poll_pinned("ffz", _ffn_sums_index(row), sl)
     return _ffn_scales(got)

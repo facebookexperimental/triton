@@ -18,6 +18,13 @@ class _Weights:
     full: bool
 
 
+def _all_columns(t, group):
+    """The TP group's slices of a vector, in rank order: rank ``r`` holds columns ``r * len(t) ..``."""
+    parts = [torch.empty_like(t) for _ in range(WORLD)]
+    dist.all_gather(parts, t, group=group)
+    return torch.cat(parts)
+
+
 def prepare_weights(weights, consts, full, device, *, group):
     """Pack unshuffled expert and dense tensors on the caller's device."""
     if consts:
@@ -52,6 +59,8 @@ def prepare_weights(weights, consts, full, device, *, group):
         if not valid_shape or t.dtype != dtype or t.device != device:
             raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights expects {name} {shape} {dtype} on {device}")
         fields[name] = t.contiguous()
+    # A row's owner rank combines all of the row's pooled columns, so every rank needs the whole post-expert norm.
+    fields["pen_gain"] = _all_columns(fields["pen_gain"], group)
     experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
     return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full))
 

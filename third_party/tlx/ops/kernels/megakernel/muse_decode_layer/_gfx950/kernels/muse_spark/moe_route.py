@@ -25,11 +25,12 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from .. import schedule
-from .._tlx import barrier
+from .._tlx import asm_void, barrier
 from ..glayouts import blocked, pin, sliced
 from ..plan import Stage, placement
 from .attn_tail import RED_ROW_WORDS
-from .widths import wide
+from .moe_tail import rearm_row_sums
+from .widths import row_owner_combine, wide
 
 WORLD = tl.constexpr(8)
 HIDDEN = tl.constexpr(8192)
@@ -364,6 +365,12 @@ def _reg0(x):
 @triton.jit
 def topk_stage(mb, task, bias):
     launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
+    ROW_OWNER_COMBINE: tl.constexpr = row_owner_combine(schedule.rows(mb.plan)) and schedule.has_stage(mb.plan, "comb1")
+    if ROW_OWNER_COMBINE:
+        # The row-owner combine: re-arm the row's ffz sums before its route. Every rank's sums puts of the row follow
+        # this rank's route (route -> ex2 -> rz -> owner comb -> cz -> unpool), so they land after the zeros. The
+        # stores overlap the polls below; one wait and a barrier before the route puts.
+        rearm_row_sums(launch_mb, task)
     mb = mb.row(task)
     nw: tl.constexpr = tlx.num_warps()
     ll: tl.constexpr = blocked([WORLD, 1], [1, 64], [1, nw], [0, 1])
@@ -417,6 +424,9 @@ def topk_stage(mb, task, bias):
     # put, so the put converts nothing.
     slot = _reg0(ew) // 4
     first = slot < TOP_K
+    if ROW_OWNER_COMBINE:
+        asm_void("s_waitcnt vmcnt(0)")
+        barrier()
     mb.put("route", slot, _reg0(ids), mask=first)
     mb.put("route", TOP_K + slot, _reg0(weight.to(tl.int32, bitcast=True)), mask=first)
     if not schedule.has_stage(launch_mb.plan, "rearm"):
