@@ -17,8 +17,8 @@ Verify steps (8 rows a request) add two forms:
 * A full layer runs its attention on CTAs 128 .. 255 (:func:`aog_stage`), of which CTAs 128 .. 159 also hold a qkvg
   task: ``AOG_SPLITS`` splits a task, each in its own warp group. A task's first KV copies go out before its q poll
   (:func:`aog_prologue`) and, up to 8 rows, before that qkvg task.
-* A sliding layer of 8 rows takes the step's own tokens as a separate part (:func:`own8_stage`), off the last split;
-  merge then weighs ``SPLITS + 1`` parts.
+* A sliding layer (8 or 16 rows) takes each request's own tokens as a separate part (:func:`own8_stage`), off its
+  last split; merge (and merge2 at 16 rows) then weighs ``SPLITS + 1`` parts.
 
 Multi-request plans (``stages(..., multi_req=True)``, the stages' ``MULTI``): the rows are one-token requests of
 their own lengths, page-table rows (``table_stride`` apart: SGLang's ``kv_indices`` on full layers, its
@@ -582,7 +582,8 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
         WINDOW: Attended positions of a sliding layer, 0 on a full layer.
         KV_PAGE: Tokens a cache page: 64, or 16 (SGLang's serving FP8 cache, see :func:`_to_cache`).
         MULTI: One-token requests with their tasks shared out by keys (see above).
-        OWN8: The launch's tokens are a part of their own (:func:`own8_stage`): no split attends them.
+        OWN8: The launch's tokens are a part of their own (:func:`own8_stage`): no split attends them. Required with
+            ``C > 1``.
     """
     C: tl.constexpr = schedule.chain(mb.plan)
     tl.static_assert(C <= 16, "the launch's keys of a request are one tile of 16")
@@ -590,6 +591,7 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     KT: tl.constexpr = 16  # the launch's keys of the request, padded to an MFMA tile
     NW: tl.constexpr = tlx.num_warps()
     tl.static_assert(WINDOW > 0 or QM == 16, "a full layer's verify attention runs in aog_stage")
+    tl.static_assert(C == 1 or OWN8, "a verify launch's own tokens are own8_stage's part")
     if MULTI:
         tl.static_assert(C == 1, "multi-request rows are one token a request")
         req, g, s, nsplit = _multi_task(seq_len, task, schedule.rows(mb.plan), SPLITS, WINDOW)
@@ -643,8 +645,6 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     if C == 1:
         # Repeat the current token's key and value across the padded tile.
         k_rows = tl.zeros((KT, 1), tl.int32)
-    else:
-        k_tok = tl.minimum(tl.arange(0, KT)[:, None], C - 1)  # the launch's keys, the last repeated across the tile
     if ROPE:
         # The RoPE rows load before the poll: a load after a poll would start only when the poll returns. Buffer
         # loads: the Coalesce pass would re-lay out a tt.load.
@@ -655,42 +655,41 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
             sq = tlx.buffer_load(cos_sin, tlx.require_layout(L0 * HEAD + HEAD // 2 + qp, ql_q))
             ck = tlx.buffer_load(cos_sin, tlx.require_layout(L0 * HEAD + k_rows + qp, ql_k))
             sk = tlx.buffer_load(cos_sin, tlx.require_layout(L0 * HEAD + HEAD // 2 + k_rows + qp, ql_k))
-        else:  # each row and key at its token's position
+        else:  # each row at its token's position
             cq = tlx.buffer_load(cos_sin, (L0 + q_tok) * HEAD + qp)
             sq = tlx.buffer_load(cos_sin, (L0 + q_tok) * HEAD + HEAD // 2 + qp)
-            ck = tlx.buffer_load(cos_sin, (L0 + k_tok) * HEAD + qp)
-            sk = tlx.buffer_load(cos_sin, (L0 + k_tok) * HEAD + HEAD // 2 + qp)
     q_at = _pair_index(qp[:, :, None], eq, GATE_ROW, ((g * GROUP + q_head) * HEAD)[:, :, None])
     if C == 1:
         k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD) + k_rows[:, :, None]
         v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD) + k_rows[:, :, None]
+        # Only the last split attends the launch's token (below), so only it polls and prepares its k and v.
+        if MULTI:
+            last_kv = s == nsplit - 1
+        else:
+            last_kv = (s == SPLITS - 1) & (not OWN8)  # with OWN8, own8_stage takes the launch's token
+        got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
+        got_v = got_k
+        k_row = mb.row_offset(req)
+        k_idx = tlx.require_layout(k_row + k_at, k3)
+        v_idx = tlx.require_layout(k_row + v_at, k3)
+        # q's row: the request's row.
+        if last_kv:
+            q_row = mb.row_offset(req)
+            got_q, got_k, got_v = mb.poll_many(
+                ("qkvg", "qkvg", "qkvg"),
+                (
+                    tlx.require_layout(q_row + q_at, q3),
+                    k_idx,
+                    v_idx,
+                ),
+                (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
+            )
+        else:
+            q_row = mb.row_offset(req)
+            (got_q, ) = mb.poll_many(("qkvg", ), (tlx.require_layout(q_row + q_at, q3), ), (regs_per_thread(q3), ))
     else:
-        k_at = _pair_index(qp[:, :, None], eq, GATE_ROW, K_ROW + g * HEAD)
-        v_at = _pair_index(qp[:, :, None], eq, GATE_ROW, V_ROW + g * HEAD)
-    # Only the last split attends the launch's tokens (below), so only it polls and prepares their k and v.
-    if MULTI:
-        last_kv = s == nsplit - 1
-    else:
-        last_kv = (s == SPLITS - 1) & (not OWN8)  # with OWN8, own8_stage takes the launch's tokens
-    got_k = tlx.require_layout(tl.zeros([KT, HEAD // 2, 4], tl.int32), k3)
-    got_v = got_k
-    k_row = mb.row_offset(req) if C == 1 else mb.row_offset(base + k_tok)[:, :, None]
-    k_idx = tlx.require_layout(k_row + k_at, k3)
-    v_idx = tlx.require_layout(k_row + v_at, k3)
-    # q's rows: the request's row (one token a request), else each MFMA row's token's row.
-    if last_kv:
-        q_row = mb.row_offset(req) if C == 1 else mb.row_offset(base + q_tok)[:, :, None]
-        got_q, got_k, got_v = mb.poll_many(
-            ("qkvg", "qkvg", "qkvg"),
-            (
-                tlx.require_layout(q_row + q_at, q3),
-                k_idx,
-                v_idx,
-            ),
-            (regs_per_thread(q3), regs_per_thread(k3), regs_per_thread(k3)),
-        )
-    else:
-        q_row = mb.row_offset(req) if C == 1 else mb.row_offset(base + q_tok)[:, :, None]
+        # q's rows: each MFMA row's token's row. No split polls the launch's k and v: they are own8_stage's part.
+        q_row = mb.row_offset(base + q_tok)[:, :, None]
         (got_q, ) = mb.poll_many(("qkvg", ), (tlx.require_layout(q_row + q_at, q3), ), (regs_per_thread(q3), ))
     q_lo, q_hi = _pair_values(got_q, eq, 2)
     inv_q = tl.rsqrt(tl.sum(q_lo * q_lo + q_hi * q_hi, axis=1) / HEAD + EPS)[:, None]
@@ -701,21 +700,22 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     q = tl.reshape(tl.join(q_lo, q_hi), [QM, HEAD])
     q = tl.where(tl.arange(0, QM)[:, None] < C * GROUP, q, 0.0)
     q = tlx.require_layout(q.to(tl.bfloat16), q_layout)
-    # The launch's k and v as the cache holds them: rounded once to its dtype (the last split's only).
+    # The launch's k and v as the cache holds them: rounded once to its dtype (the last split's only, at C == 1).
     cur_k = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
     cur_v = tlx.local_view(tlx.local_alloc((KT, HEAD), tl.bfloat16, 1), 0)
-    if last_kv:
-        k_lo, k_hi = _pair_values(got_k, eq, 2)
-        inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
-        k_lo = k_lo * inv_k * 1.0
-        k_hi = k_hi * inv_k * 1.0
-        if ROPE:
-            k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
-        v_lo, v_hi = _pair_values(got_v, eq, 2)
-        tlx.local_store(cur_k,
-                        _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
-        tlx.local_store(cur_v,
-                        _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
+    if C == 1:
+        if last_kv:
+            k_lo, k_hi = _pair_values(got_k, eq, 2)
+            inv_k = tl.rsqrt(tl.sum(k_lo * k_lo + k_hi * k_hi, axis=1) / HEAD + EPS)[:, None]
+            k_lo = k_lo * inv_k * 1.0
+            k_hi = k_hi * inv_k * 1.0
+            if ROPE:
+                k_lo, k_hi = tl.fma(k_lo, ck, -(k_hi * sk)), tl.fma(k_hi, ck, k_lo * sk)
+            v_lo, v_hi = _pair_values(got_v, eq, 2)
+            tlx.local_store(cur_k,
+                            _to_cache(tl.reshape(tl.join(k_lo, k_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
+            tlx.local_store(cur_v,
+                            _to_cache(tl.reshape(tl.join(v_lo, v_hi), [KT, HEAD]), kv_dtype, KV_PAGE).to(tl.bfloat16))
 
     # Row t's first attended key (a sliding layer's window).
     qi = tlx.require_layout(tl.arange(0, QM), tlx.slice_layout(qk, 1))
@@ -744,29 +744,24 @@ def attn_stage(mb, task, seq_len, table, table_stride, k_cache, v_cache, cos_sin
     else:
         m, l, acc = _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl, row_first, m, l, acc,
                                qk, pv, KV_PAGE)
-    # The launch's tokens: token u is the key at L0 + u; row t attends u <= t. Only the last split attends them: on
-    # the others every score of the step would be masked, so the step is the identity (alpha = 1, p = 0) and is
-    # skipped (a scalar branch).
+    # The launch's token (C == 1): the key at L0. Only the last split attends it: on the others every score of the
+    # step would be masked, so the step is the identity (alpha = 1, p = 0) and is skipped (a scalar branch).
     barrier()
-    u = tlx.require_layout(tl.arange(0, KT), tlx.slice_layout(qk, 0))
-    if MULTI:
-        last = s == nsplit - 1
-    else:
-        last = (s == SPLITS - 1) & (not OWN8)
-    if last:
-        if C == 1:
-            own = (u[None, :] == 0) & (qi[:, None] >= 0)
-        else:
-            own = (u[None, :] <= qi_tok[:, None]) & (u[None, :] < C)
+    if C == 1:
+        u = tlx.require_layout(tl.arange(0, KT), tlx.slice_layout(qk, 0))
         if MULTI:
-            m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=tlx.dot_operand_layout(1, qk,
-                                                                                                              8)),
-                                      tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout,
-                                      MULTI_P2)
+            last = s == nsplit - 1
         else:
-            m, l, acc = _softmax_step(q, tlx.local_load(tlx.local_trans(cur_k), layout=tlx.dot_operand_layout(1, qk,
-                                                                                                              8)),
-                                      tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv, p_layout)
+            last = (s == SPLITS - 1) & (not OWN8)
+        if last:
+            own = (u[None, :] == 0) & (qi[:, None] >= 0)
+            k_op = tlx.local_load(tlx.local_trans(cur_k), layout=tlx.dot_operand_layout(1, qk, 8))
+            if MULTI:
+                m, l, acc = _softmax_step(q, k_op, tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv,
+                                          p_layout, MULTI_P2)
+            else:
+                m, l, acc = _softmax_step(q, k_op, tlx.local_load(cur_v, layout=v_layout), own, m, l, acc, qk, pv,
+                                          p_layout)
     l_acc = tlx.require_layout(l, tlx.slice_layout(pv, 1))
     out = acc / tl.where(l_acc > 0, l_acc, 1.0)[:, None]
     lse = tl.where(l > 0, m + tl.log2(tl.where(l > 0, l, 1.0)), float("-inf"))
