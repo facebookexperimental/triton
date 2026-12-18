@@ -18,10 +18,10 @@ Across ranks (attn_tail): ``Peers``, ``load_peers``, ``put_peer``, ``store_words
 Zero-sentinel words (``zs_put_peer_pinned``, ``zs_poll_pinned``, ``zs_rearm_pinned``): a 4-byte word is its own
 ready flag, half a tagged pair's bytes. The producer stores the value complemented (:func:`zs_enc`: never 0), so a
 word that reads 0 has not arrived. Each word is re-armed (set to 0) in the launch that writes it: by its one reader,
-or, for the words with several readers (``red``, the ``ffz`` row sums), by other tasks of that launch ordered after
-every read or before every store (see each region's comment). A zero-sentinel region is a ``Plan.fixed`` region (its
-words never move with the plan's rows) and a peer region (two copies by launch parity), so the next store to a word
-comes two launches later: no fence.
+or, for the words with several readers (``red``, the ``ffz`` row sums, ``cz``), by other tasks of that launch
+ordered after every read or before every store (see each region's comment). A zero-sentinel region is a
+``Plan.fixed`` or ``Plan.tail`` region (its words never move with the plan's rows) and a peer region (two copies by
+launch parity), so the next store to a word comes two launches later: no fence.
 
 ``tl.inline_asm_elementwise`` needs one shape for all of its operands, so :func:`poll_many` polls each run of up to
 four consecutive tensors of one shape in one asm (one round trip), and tensors of different shapes in separate round
@@ -35,7 +35,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from . import schedule
-from ._tlx import aggregate, asm_void, barrier, lanes, linear_layout
+from ._tlx import aggregate, asm_void, barrier, lane_layout, lanes, linear_layout
 from .glayouts import as_linear, blocked, elems, pin
 from .plan import LAYER_SLOTS as _SLOTS
 
@@ -640,6 +640,112 @@ def _zs_poll_pinned(ptrs, LAYOUT: tl.constexpr):
     return pin(out[0], LAYOUT) ^ -1
 
 
+# A zero-sentinel poll of two groups of words, a thread's words in quads: one global_load_dwordx4 a quad.
+X4_POLL_V0 = 8  # first VGPR of the asm's words (v[8 : 8 + 2 P]); even, so every quad is an aligned 128-bit tuple
+
+
+@triton.constexpr_function
+def _zs_poll2off_x4_asm(P):
+    """Spin until none of a thread's ``2 P`` words is 0, its words as ``P // 4`` quads of 4 consecutive words
+    a group (group 1 at the same byte offsets from base 1): one ``global_load_dwordx4`` a quad, a lane re-loading only
+    its quads with a word still 0 (no CTA reduce, no barrier). Operands (pack = P): outputs words of group 0 ``$0..``,
+    of group 1 ``$P..`` (in VGPRs ``v[X4_POLL_V0 ..]``), acc / saved EXEC / quad mask ``$2P..$2P+2`` (=&s i64), retries
+    ``$3P`` (=&s i32); inputs offsets ``$4P..`` (v i32, a quad's first word's used), base 0 ``$5P``, base 1 ``$6P``
+    (s i64). Traps after ``MAX_RETRIES`` retries."""
+    P = int(P)
+    assert P % 4 == 0 and P >= 4
+    acc, save, qm, retries = f"${2 * P}", f"${2 * P + 1}", f"${2 * P + 2}", f"${3 * P}"
+    b0, b1 = f"${5 * P}", f"${6 * P}"
+    quads = []  # (tuple, words, offset, base)
+    for g, b in ((0, b0), (1, b1)):
+        for q in range(P // 4):
+            v = X4_POLL_V0 + g * P + 4 * q
+            quads.append((f"v[{v}:{v + 3}]", [f"v{v + k}" for k in range(4)], f"${4 * P + 4 * q}", b))
+    lines = [f"s_mov_b32 {retries}, 0"]
+    lines += [f"global_load_dwordx4 {t}, {o}, {b} sc0 sc1" for t, _, o, b in quads]
+    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
+    for _, ws, _, _ in quads:
+        for w in ws:
+            lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {acc}, {acc}, vcc"]
+    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
+    lines += [
+        f"s_add_u32 {retries}, {retries}, 1", f"s_cmp_gt_u32 {retries}, {MAX_RETRIES}", "s_cbranch_scc1 3f",
+        "s_sleep 1", f"s_mov_b64 {save}, exec"
+    ]
+    for t, ws, o, b in quads:
+        lines += [f"s_mov_b64 {qm}, 0"]
+        for w in ws:
+            lines += [f"v_cmp_eq_u32 vcc, 0, {w}", f"s_or_b64 {qm}, {qm}, vcc"]
+        lines += [
+            f"s_and_b64 exec, {save}, {qm}", f"global_load_dwordx4 {t}, {o}, {b} sc0 sc1", f"s_mov_b64 exec, {save}"
+        ]
+    lines += ["s_branch 1b", "3:", "s_trap 2", "2:"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _zs_poll2off_x4_constraints(P):
+    P = int(P)
+    outs = [f"=&{{v{X4_POLL_V0 + j}}}" for j in range(2 * P)] + ["=&s"] * P + ["=&s"] * P
+    ins = ["v"] * P + ["s"] * P + ["s"] * P
+    return ",".join(outs + ins) + ",~{vcc},~{scc}"
+
+
+@triton.jit
+def _zs_poll2off_x4_pinned(base0, base1, offs, LAYOUT: tl.constexpr):
+    """The words at byte offsets ``offs`` from ``base0`` and from ``base1`` (``LAYOUT``: quads of 4 consecutive
+    words a thread, 16-byte aligned) once none is 0, decoded (``~word``), as :func:`_zs_poll2off_x4_asm` polls."""
+    shape: tl.constexpr = offs.shape
+    P: tl.constexpr = elems(LAYOUT, shape)
+    z64 = tl.zeros(shape, tl.int64)
+    args = (pin(offs, LAYOUT), pin(base0 + z64, LAYOUT), pin(base1 + z64, LAYOUT))
+    out = tl.inline_asm_elementwise(_zs_poll2off_x4_asm(P), _zs_poll2off_x4_constraints(P), args,
+                                    dtype=(tl.int32, tl.int32, tl.int64, tl.int32), is_pure=False, pack=P)
+    return pin(out[0], LAYOUT) ^ -1, pin(out[1], LAYOUT) ^ -1
+
+
+@triton.constexpr_function
+def _zs_pre_poll_asm():
+    """Spin until the thread's word is not 0, on the lanes whose spin operand is non-zero only (EXEC is
+    narrowed to them; the others skip the loads and the waits), re-loading only the zero words. Operands: outputs
+    the word $0 (=&v i32), the saved EXEC $1 (=&s i64), retries $2 (=&s i32); inputs the pointer $3, spin $4.
+    Traps after ``MAX_RETRIES`` retries."""
+    return "\n".join([
+        "s_mov_b32 $2, 0",
+        "s_mov_b64 $1, exec",
+        "v_cmp_ne_u32 vcc, 0, $4",
+        "s_and_b64 exec, exec, vcc",
+        "s_cbranch_execz 2f",
+        "global_load_dword $0, $3, off sc0 sc1",
+        "1:",
+        "s_waitcnt vmcnt(0)",
+        "v_cmp_eq_u32 vcc, 0, $0",
+        "s_cmp_eq_u64 vcc, 0",
+        "s_cbranch_scc1 2f",
+        "s_add_u32 $2, $2, 1",
+        f"s_cmp_gt_u32 $2, {MAX_RETRIES}",
+        "s_cbranch_scc1 3f",
+        "s_sleep 1",
+        "s_mov_b64 exec, vcc",
+        "global_load_dword $0, $3, off sc0 sc1",
+        "s_branch 1b",
+        "3:",
+        "s_trap 2",
+        "2:",
+        "s_mov_b64 exec, $1",
+    ])
+
+
+@triton.jit
+def _zs_pre_poll(ptrs, spin, LAYOUT: tl.constexpr):
+    """Wave(s) with ``spin`` set spin on the zero-sentinel words at ``ptrs`` (one a thread, in ``LAYOUT``), then
+    the CTA meets at a barrier. A throttle only: the wide poll after it still checks every word."""
+    tl.inline_asm_elementwise(_zs_pre_poll_asm(), "=&v,=&s,=&s,v,v,~{vcc},~{scc}",
+                              [pin(ptrs, LAYOUT), pin(spin, LAYOUT)], dtype=(tl.int32, tl.int64, tl.int32),
+                              is_pure=False, pack=1)
+    barrier()
+
+
 @triton.constexpr_function
 def _bcast_reps(layout, shape, DIM):
     """The registers of a thread in ``layout`` (over ``shape``) whose element is first along every dimension but
@@ -984,6 +1090,25 @@ class Mailbox:
                                      _scope(self.plan, region), LAYOUT, DIM)
 
     @triton.jit
+    def zs_poll2_rows_x4(self, region: tl.constexpr, index, DELTA: tl.constexpr, LAYOUT: tl.constexpr):
+        """Words ``index`` and ``index + DELTA`` of zero-sentinel region ``region`` in one round trip, the second
+        tensor's addresses from a second uniform base. ``index`` holds quads of 4 consecutive words a thread
+        (``LAYOUT``), each quad one ``global_load_dwordx4``; a lane re-loads only its quads with a word still 0.
+        Returns the two tensors of words, decoded."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        base0 = (self.scratch + self._base(region)).to(tl.int64)
+        return _zs_poll2off_x4_pinned(base0, base0 + DELTA * 4, (index * 4).to(tl.int32), LAYOUT)
+
+    @triton.jit
+    def zs_pre_poll_spread(self, region: tl.constexpr, at, N: tl.constexpr):
+        """Wave 0 spins on up to 64 of the ``N`` words ``at ..`` of zero-sentinel region ``region``, spread evenly;
+        then a barrier."""
+        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        i = lanes()
+        LL: tl.constexpr = lane_layout(tlx.num_warps())
+        _zs_pre_poll(self.words(region) + at + tl.minimum((i % 64) * N // 64, N - 1), (i < 64).to(tl.int32), LL)
+
+    @triton.jit
     def zs_rearm_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
         """Re-arm (store 0 to) the zero-sentinel words at word ``index`` of ``region``, the first copy of each in
         ``LAYOUT``. No fence: the next store to them comes two launches later (``region`` is a peer region)."""
@@ -1082,9 +1207,3 @@ class Mailbox:
     def pre_poll(self, region: tl.constexpr, hints):
         """:func:`pre_poll` of ``region``'s ``hints``: system scope for a peer region."""
         _pre_poll(self.scratch + self._base(region) + hints, self.tag, _scope(self.plan, region))
-
-    @triton.jit
-    def pre_poll_spread(self, region: tl.constexpr, N: tl.constexpr):
-        """:meth:`pre_poll` on up to 64 of a region's first ``N`` pairs, spread evenly."""
-        i = lanes()
-        self.pre_poll(region, tl.minimum(i * N // 64, N - 1))

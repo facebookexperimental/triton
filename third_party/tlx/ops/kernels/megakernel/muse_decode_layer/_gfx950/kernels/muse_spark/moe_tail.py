@@ -5,7 +5,7 @@ Rank ``r`` owns pooled columns ``512 r ..`` of the expert outputs and hidden col
 * comb1, comb2, 8 tasks of 64 owned pooled columns per row (same CTAs): the rank-order sum of the 8 ranks' BF16 route
   partials, rounded to BF16, times the post-expert gain; then each route's RMS norm over all 4096 columns (one
   exchange of partial sums of squares per route), and the weighted sum of the 8 routes, rounded to BF16, put into
-  every rank's ``cmb``.
+  every rank's ``cmb`` at one row, and from 2 rows into every rank's ``cz`` as zero-sentinel words (``comb_in_cz``).
 * unpool, 64 tasks of 16 owned hidden columns (two row groups at 8 or 16 rows): the post-expert projection (BF16
   ``[1024, 4096]``) of every whole combined row, rounded to BF16 (``p``), and ``y = p`` times the post-FFN gain. For
   each row a task puts ``p`` (two BF16 a word) and four partial sums into every rank's ``ffz``, as zero-sentinel
@@ -39,7 +39,16 @@ from ..plan import Stage, placement
 from .attn_tail import OWNED, TAIL_COLS, TAIL_TASKS
 from .dims import HIDDEN, WORLD
 from .moe_pool import POOLED, pairs_layout
-from .widths import MAX_ROWS, partials_in_rz
+from .widths import MAX_ROWS, comb_in_cz, partials_in_rz
+
+
+@triton.constexpr_function
+def _early_terms(rows):
+    """Whether unpool computes the epilogue terms that need no combined row (alpha h' of the task's pairs and each row's
+    sum of their squares) right after the hp poll, before the cz poll: their layout conversions (LDS round trips,
+    barriers) then run in the wait for the rows instead of after the GEMV. From 2 rows."""
+    return int(rows) > 1
+
 
 # As muse_spark/moe_experts.py.
 TOP_K = tl.constexpr(8)
@@ -60,16 +69,23 @@ SUMS_AT = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN))  # where the sums start i
 # then FP32 alpha h' a column, then the FP32 sums]. p and alpha h' have one reader (an out task), which re-arms them.
 # alpha h' is put by tail2 (``ah_put``); unpool puts p and the sums only.
 # The sums have every out task of the row as readers: the launch's comb tasks of the row re-arm them instead, before
-# their cmb puts (``_rearm_sums``), so no unpool put of the launch lands before; an out task polls them only after
-# its p words (whose unpool read the cmb), so it never reads an earlier launch's sums.
+# their cmb or cz puts (``_rearm_sums``), so no unpool put of the launch lands before; an out task polls them only after
+# its p words (whose unpool read the combined rows), so it never reads an earlier launch's sums.
 FFZ_ROW_WORDS = tl.constexpr(int(HIDDEN) // 2 + int(HIDDEN) + int(SUMS_WORDS))
 # ``rz``: ex2's route partials (as ``rr``, [row][source rank][route][owned column pair]) in zero-sentinel words
 # of every row a launch may serve, past one row on the MXFP4 experts: half rr's bytes (no tag). One reader a word (the
-# comb task of its columns), which re-arms it after its cmb puts; the next store to it comes two launches later.
+# comb task of its columns), which re-arms it after its cz puts; the next store to it comes two launches later.
 RZ_ROW_WORDS = tl.constexpr(int(WORLD) * int(TOP_K) * int(OWNED_OUT) // 2)
+# ``cz``: comb2's combined rows (as ``cmb``, BF16 pairs of the 4096 pooled columns) as zero-sentinel words of every row
+# a launch may serve (``widths.comb_in_cz``): half cmb's bytes. Every unpool task of a row group reads every word of
+# its rows, so no reader re-arms them: the owning rank's xq tasks do, in the launch that writes them
+# (``widths.comb_in_cz``).
+CZ_ROW_WORDS = tl.constexpr(int(POOLED) // 2)
 FIXED = ("ffz", "rz")
+# cz is a tail region (``Plan.tail``): after every other region of every plan, so no other region moves.
+TAIL = ("cz", )
 
-PEERS = ("ss3", "cmb", "ffz", "rz")
+PEERS = ("ss3", "cmb", "ffz", "rz", "cz")
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -78,6 +94,7 @@ def regions() -> tuple[tuple[str, int], ...]:
             ("cmb", int(POOLED) // 2),  # BF16 pairs of the combined row
             ("ffz", MAX_ROWS * int(FFZ_ROW_WORDS) // 2),  # zero-sentinel words (see FIXED), 2 a pair
             ("rz", MAX_ROWS * int(RZ_ROW_WORDS) // 2),  # zero-sentinel words (see RZ_ROW_WORDS), 2 a pair
+            ("cz", MAX_ROWS * int(CZ_ROW_WORDS) // 2),  # zero-sentinel words (see TAIL), 2 a pair
             )
 
 
@@ -87,10 +104,15 @@ def stages(bases: dict[str, int], rows: int) -> tuple[Stage, ...]:
     c, u, o = int(COMB_TASKS) * rows, int(UNPOOL_TASKS) * unpool_halves(rows), int(OUT_TASKS) * rows
     return (
         Stage("comb1", c, comb, reads=(rz_or_rr(rows), "route"), writes=("ss3", )),
-        Stage("comb2", c, comb, reads=("ss3", ), writes=("cmb", )),
-        Stage("unpool", u, unpool, reads=("cmb", "hp"), writes=("ffz", )),
+        Stage("comb2", c, comb, reads=("ss3", ), writes=(cz_or_cmb(rows), )),
+        Stage("unpool", u, unpool, reads=(cz_or_cmb(rows), "hp"), writes=("ffz", )),
         Stage("out", o, out, reads=("ffz", ), writes=()),
     )
+
+
+def cz_or_cmb(rows: int) -> str:
+    """The region comb2 puts the combined rows in: ``cz`` where ``widths.comb_in_cz``, else ``cmb``."""
+    return "cz" if comb_in_cz(rows) else "cmb"
 
 
 def rz_or_rr(rows: int) -> str:
@@ -131,7 +153,7 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     _rearm_sums(launch_mb, row, task)
     RZ: tl.constexpr = partials_in_rz(schedule.rows(mb.plan))
     if RZ:
-        # Zero-sentinel words (ex2's ``rz`` puts): the same words, no tag, re-armed after the cmb puts.
+        # Zero-sentinel words (ex2's ``rz`` puts): the same words, no tag, re-armed after the cz puts.
         got = launch_mb.zs_poll_pinned("rz", _rz_index(row, task, L3), L3)
     else:
         got = mb.poll_pinned("rr", pin(((src * TOP_K + k) * OWNED_OUT + task * COMB_COLS) // 2 + j, L3), L3)
@@ -170,11 +192,18 @@ def comb_stages(mb, task, pen_gain, RANK: tl.constexpr):
     out_hi = tl.sum(hi * scale[:, None], axis=0)
     CL: tl.constexpr = sliced(0, L2)
     word = pin(bf16.pair_word(out_lo, out_hi), CL)
-    for p in tl.static_range(WORLD):
-        mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
+    COMB_IN_CZ: tl.constexpr = comb_in_cz(schedule.rows(mb.plan))
+    if COMB_IN_CZ:
+        # As above, the column-owned path's words.
+        cz_at = pin(row * CZ_ROW_WORDS + (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, CL)
+        for p in tl.static_range(WORLD):
+            launch_mb.zs_put_peer_pinned("cz", p, cz_at, word, CL)
+    else:
+        for p in tl.static_range(WORLD):
+            mb.put_peer_pinned("cmb", p, (RANK * OWNED_OUT + task * COMB_COLS) // 2 + jj, word, CL)
     if partials_in_rz(schedule.rows(mb.plan)):
         # Every wave's rz poll is behind the ssq reduction's barrier; this one keeps that explicit. The
-        # re-arm follows the cmb puts, off the comb's path; the next store to these words comes two launches later.
+        # re-arm follows the cz puts, off the comb's path; the next store to these words comes two launches later.
         barrier()
         launch_mb.zs_rearm_pinned("rz", _rz_index(row, task, L3), L3)
 
@@ -279,6 +308,7 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     """
     H: tl.constexpr = unpool_halves(schedule.rows(mb.plan))
     R: tl.constexpr = schedule.rows(mb.plan) // H
+    EARLY_TERMS: tl.constexpr = _early_terms(schedule.rows(mb.plan))
     nw: tl.constexpr = tlx.num_warps()
     # The task's row group: the mailbox view of its first row.
     launch_mb = mb
@@ -306,9 +336,9 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     b_hi = tl.load(beta + RANK * OWNED + c + 1)
     a_lo = tl.load(alpha + c)
     a_hi = tl.load(alpha + c + 1)
-    # Every row's h' of the task's pairs, in the epilogue's [row, pair] layout. Polled before cmb: h' landed long
-    # before, so the poll costs no round trip after cmb's; its vmcnt wait covers the weight tiles and parameters
-    # issued above, which the GEMV needs before cmb's rows anyway.
+    # Every row's h' of the task's pairs, in the epilogue's [row, pair] layout. Polled before the combined rows: h'
+    # landed long before, so the poll costs no round trip after theirs; its vmcnt wait covers the weight tiles and
+    # parameters issued above, which the GEMV needs before the combined rows anyway.
     RPP: tl.constexpr = next_pow2(R)
     L3: tl.constexpr = _unpool_layout(nw)
     P2: tl.constexpr = sliced(1, L3)
@@ -316,10 +346,24 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     hc = task * UNPOOL_COLS + 2 * pin(tl.arange(0, UNPOOL_COLS // 2), sliced(0, P2))
     hat = pin(mb.row_offset(hr) + hc[None, :], P2)
     hp_lo_w, hp_hi_w = mb.poll_group(("hp", "hp"), (hat, hat + 1), P2)
-    if R > 1:
-        # Past one row every wave of many CTAs polls several whole rows: one wave spins on hints first.
-        mb.row(R - 1).pre_poll_spread("cmb", POOLED // 2)
-    x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R)
+    if EARLY_TERMS:
+        # alpha h' and its row sums now, in the wait for cz (the same ops as the epilogue's, below; see _early_terms).
+        CPH: tl.constexpr = sliced(0, P2)
+        SHH: tl.constexpr = [RPP, UNPOOL_COLS // 2]
+        hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
+        hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
+        a2_lo = pin(convert(a_lo, CPH)[None, :], P2)
+        a2_hi = pin(convert(a_hi, CPH)[None, :], P2)
+        ah_lo = a2_lo * hp_lo
+        ah_hi = a2_hi * hp_hi
+        s_ah = pin(tl.broadcast_to(tl.sum(tl.fma(ah_lo, ah_lo, ah_hi * ah_hi), axis=1)[:, None], SHH), P2)
+    if comb_in_cz(schedule.rows(launch_mb.plan)):
+        # The rows as zero-sentinel words (``cz``): one wave spins on hints of the group's last row first (past
+        # one row every wave of many CTAs polls several whole rows), then every word is polled.
+        launch_mb.zs_pre_poll_spread("cz", (row0 + R - 1) * CZ_ROW_WORDS, POOLED // 2)
+        x_smem = bf16.load_rows_zs(launch_mb, "cz", row0 * CZ_ROW_WORDS, CZ_ROW_WORDS, POOLED, R)
+    else:
+        x_smem = bf16.load_rows(mb, "cmb", 0, POOLED, R)
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # [RP, 16]
     RP: tl.constexpr = out.shape[0]
     # split needs a pair's two values in one thread.
@@ -328,8 +372,9 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     # (alpha h')_hi of the 8 pairs; kind 3 holds the row's 4 sums. One put per peer serves every row.
     SH2: tl.constexpr = [RP, UNPOOL_COLS // 2]
     j2 = pin(tl.broadcast_to(pin(tl.arange(0, UNPOOL_COLS // 2), sliced(0, P2))[None, :], SH2), P2)
-    hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
-    hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
+    if not EARLY_TERMS:
+        hp_lo = hp_lo_w.to(tl.float32, bitcast=True)
+        hp_hi = hp_hi_w.to(tl.float32, bitcast=True)
     p_lo = convert(lo, P2).to(tl.bfloat16).to(tl.float32)
     p_hi = convert(hi, P2).to(tl.bfloat16).to(tl.float32)
     p_word = bf16.pair_word(p_lo, p_hi).to(tl.float32, bitcast=True)
@@ -338,18 +383,29 @@ def unpool_stages(mb, task, w, post_gain, alpha, beta, RANK: tl.constexpr):
     # unpinned, TLXFixup's layout reconciliation loops.
     y_lo = p_lo * pin(convert(post_lo, CP)[None, :], P2)
     y_hi = p_hi * pin(convert(post_hi, CP)[None, :], P2)
-    a2_lo = pin(convert(a_lo, CP)[None, :], P2)
-    a2_hi = pin(convert(a_hi, CP)[None, :], P2)
+    if not EARLY_TERMS:
+        a2_lo = pin(convert(a_lo, CP)[None, :], P2)
+        a2_hi = pin(convert(a_hi, CP)[None, :], P2)
     b2_lo = pin(convert(b_lo, CP)[None, :], P2)
     b2_hi = pin(convert(b_hi, CP)[None, :], P2)
-    ah_lo = a2_lo * hp_lo
-    ah_hi = a2_hi * hp_hi
+    if not EARLY_TERMS:
+        ah_lo = a2_lo * hp_lo
+        ah_hi = a2_hi * hp_hi
     by_lo = b2_lo * y_lo
     by_hi = b2_hi * y_hi
-    s_y = pin(tl.broadcast_to(tl.sum(y_lo * y_lo + y_hi * y_hi, axis=1)[:, None], SH2), P2)
-    s_by = pin(tl.broadcast_to(tl.sum(by_lo * by_lo + by_hi * by_hi, axis=1)[:, None], SH2), P2)
-    s_x = pin(tl.broadcast_to(tl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=1)[:, None], SH2), P2)
-    s_ah = pin(tl.broadcast_to(tl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=1)[:, None], SH2), P2)
+    if EARLY_TERMS:
+        # With the early terms every row sum (s_ah above, s_y, s_by, s_x) is written as explicit FMAs,
+        # fma(lo, lo', hi * hi'): only hi * hi' rounds before the add. Without them (one row) the sums are
+        # lo * lo' + hi * hi', which an unfused compile (the default) rounds as two products and a sum, so from 2 rows
+        # the sums can differ from that form in the last bit.
+        s_y = pin(tl.broadcast_to(tl.sum(tl.fma(y_lo, y_lo, y_hi * y_hi), axis=1)[:, None], SH2), P2)
+        s_by = pin(tl.broadcast_to(tl.sum(tl.fma(by_lo, by_lo, by_hi * by_hi), axis=1)[:, None], SH2), P2)
+        s_x = pin(tl.broadcast_to(tl.sum(tl.fma(ah_lo, by_lo, ah_hi * by_hi), axis=1)[:, None], SH2), P2)
+    else:
+        s_y = pin(tl.broadcast_to(tl.sum(y_lo * y_lo + y_hi * y_hi, axis=1)[:, None], SH2), P2)
+        s_by = pin(tl.broadcast_to(tl.sum(by_lo * by_lo + by_hi * by_hi, axis=1)[:, None], SH2), P2)
+        s_x = pin(tl.broadcast_to(tl.sum(ah_lo * by_lo + ah_hi * by_hi, axis=1)[:, None], SH2), P2)
+        s_ah = pin(tl.broadcast_to(tl.sum(ah_lo * ah_lo + ah_hi * ah_hi, axis=1)[:, None], SH2), P2)
     sr = tl.where(j2 == 0, s_y, tl.where(j2 == 1, s_by, tl.where(j2 == 2, s_x, s_ah)))
     SH3: tl.constexpr = [RP, 8, UNPOOL_COLS // 2]
     k = pin(tl.broadcast_to(pin(tl.arange(0, 8), sliced(0, sliced(2, L3)))[None, :, None], SH3), L3)
@@ -420,7 +476,7 @@ def out_stage(
     in_hi = tl.load(in_gain + c + 1)
     # This task's p and alpha h' words (``ffz``), in one round trip: [word, kind] with the 4 kinds (p, lo, hi, p
     # again) in each thread's registers. First: once they are this launch's, so are the row's sums words (their
-    # re-arm came before the cmb the unpool task read), so the sums' poll never reads an earlier launch's.
+    # re-arm came before the combined rows the unpool task read), so the sums' poll never reads an earlier launch's.
     QL: tl.constexpr = blocked([1, 4], [64, 1], [tlx.num_warps(), 1], [1, 0])
     qi = pin(task * WORDS + tl.arange(0, WORDS), sliced(1, QL))[:, None]
     qk = pin(tl.arange(0, 4), sliced(0, QL))[None, :]

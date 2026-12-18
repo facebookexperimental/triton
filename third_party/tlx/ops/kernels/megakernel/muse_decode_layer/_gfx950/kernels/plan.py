@@ -103,6 +103,11 @@ class Plan:
             zero-sentinel words of ``Mailbox.zs_put_peer_pinned``, which a
             word left by another plan's region would fake). The caller sizes
             one for every row a launch may serve; its indices include the row.
+        tail: Fixed regions laid out after every other region of every plan,
+            at pair ``tail_at`` (which the caller sets past the end of the
+            widest plan it builds): adding one moves no other region, so the
+            plans that do not use it keep their layout (and their code).
+        tail_at: Pair offset of the first tail region (aligned).
     """
 
     grid: int
@@ -113,27 +118,38 @@ class Plan:
     world: int = 1
     peers: tuple[str, ...] = ()
     fixed: tuple[str, ...] = ()
+    tail: tuple[str, ...] = ()
+    tail_at: int = 0
     # __post_init__ derives these fields: the pairs of the fixed regions, the
     # pairs of one row of every other region, and the pair offset of each
     # region (in row 0).
     fixed_pairs: int = field(init=False)
     row_pairs: int = field(init=False)
+    tail_pairs: int = field(init=False)
     _offsets: dict = field(init=False, compare=False, hash=False, repr=False)
 
     def __post_init__(self) -> None:
         offsets, ends = {}, [0, 0]  # the fixed regions' end, a row's end
         for fixed in (True, False):
             for name, pairs in self.regions:
-                if (name in self.fixed) != fixed:
+                if (name in self.fixed) != fixed or name in self.tail:
                     continue
                 if name in offsets:
                     raise ValueError(f"duplicate mailbox region {name!r}")
                 offsets[name] = ends[0] + ends[1] if not fixed else ends[0]
                 copies = 2 if name in self.peers else 1
                 ends[0 if fixed else 1] += copies * _aligned(pairs)
+        tail_end = 0
+        for name, pairs in self.regions:
+            if name in self.tail:
+                if name in offsets:
+                    raise ValueError(f"duplicate mailbox region {name!r}")
+                offsets[name] = self.tail_at + tail_end
+                tail_end += (2 if name in self.peers else 1) * _aligned(pairs)
         object.__setattr__(self, "_offsets", offsets)
         object.__setattr__(self, "fixed_pairs", ends[0])
         object.__setattr__(self, "row_pairs", ends[1])
+        object.__setattr__(self, "tail_pairs", tail_end)
         self._check()
 
     def _check(self) -> None:
@@ -141,9 +157,13 @@ class Plan:
             raise ValueError("a plan serves one row at least")
         if self.world < 1:
             raise ValueError("a plan runs on one rank at least")
-        unknown = [r for r in self.peers + self.fixed if r not in self._offsets]
+        unknown = [r for r in self.peers + self.fixed + self.tail if r not in self._offsets]
         if unknown:
             raise ValueError(f"unknown peer or fixed regions {unknown}")
+        if self.tail and (self.tail_at % REGION_ALIGN_PAIRS
+                          or self.tail_at < self.fixed_pairs + self.rows * self.row_pairs):
+            raise ValueError(f"tail regions at pair {self.tail_at}: unaligned or before the plan's end "
+                             f"{self.fixed_pairs + self.rows * self.row_pairs}")
         if self.peers and self.world == 1:
             raise ValueError("peer regions need a plan of more than one rank")
         written = set(self.external)
@@ -186,6 +206,8 @@ class Plan:
             world=self.world,
             peers=self.peers,
             fixed=self.fixed,
+            tail=self.tail,
+            tail_at=self.tail_at,
         )
 
     def stage(self, name: str) -> Stage:
@@ -207,8 +229,8 @@ class Plan:
         return region in self.peers
 
     def is_fixed(self, region: str) -> bool:
-        """Whether ``region`` is laid out once, not per row (a fixed region)."""
-        return region in self.fixed
+        """Whether ``region`` is laid out once, not per row (a fixed or a tail region)."""
+        return region in self.fixed or region in self.tail
 
     def peer_copy(self, region: str) -> int:
         """Pairs between the two copies of peer region ``region``."""
@@ -218,7 +240,8 @@ class Plan:
     @property
     def scratch_pairs(self) -> int:
         """Pairs of the scratch buffer this plan needs."""
-        return self.fixed_pairs + self.rows * self.row_pairs
+        end = self.fixed_pairs + self.rows * self.row_pairs
+        return max(end, self.tail_at + self.tail_pairs) if self.tail else end
 
     @property
     def key(self) -> PlanKey:
@@ -233,6 +256,8 @@ class Plan:
             "peers": self.peers,
             "fixed": self.fixed,
         }
+        if self.tail:
+            fields.update(tail=self.tail, tail_at=self.tail_at)
         return PlanKey(json.dumps(fields, separators=(",", ":")), self)
 
 

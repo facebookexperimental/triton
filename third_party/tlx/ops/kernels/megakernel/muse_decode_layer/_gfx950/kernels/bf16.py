@@ -207,6 +207,14 @@ def _poll_group_rows(RP, KP, num_warps):
     return group
 
 
+@triton.constexpr_function
+def _x4_poll_group(G, RP):
+    """The rows of one group of :func:`load_rows_zs`' 16-byte poll: half of a one-group round trip (``RP == G``, two
+    rows or more), so that its two halves take the poll's two bases; else ``G``."""
+    G, RP = int(G), int(RP)
+    return G // 2 if RP == G and RP >= 2 else G
+
+
 @triton.jit
 def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
     """Poll BF16 rows ``0 .. R - 1``, values ``k0 .. k0 + KS - 1`` of each, into LDS for :func:`gemv`, in one round
@@ -238,6 +246,33 @@ def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
         row = tl.minimum(g * G + p // (KP * 16), R - 1)
         more = mb.poll_pinned(region, row * stride + pair, LANES)
         _store_word_rows(words, tl.where(at < KS // 2, more, 0), g, G, RP, KP)
+    barrier()
+    return _bf16_rows_view(words, RP, KP)
+
+
+@triton.jit
+def load_rows_zs(mb, region: tl.constexpr, at0, ROW_WORDS: tl.constexpr, KS: tl.constexpr, R: tl.constexpr):
+    """:func:`load_rows` (``k0 = 0``) of rows whose producers put BF16 pairs as zero-sentinel words of fixed
+    region ``region`` (``mb``: the launch's mailbox): row ``r``'s word ``k / 2`` at ``at0 + r * ROW_WORDS + k / 2``.
+    Two groups of rows in one round trip, a 4-byte word a pair instead of a tagged pair."""
+    tl.static_assert(KS % 32 == 0)
+    KI: tl.constexpr = KS // 32
+    KP: tl.constexpr = next_pow2(KI)
+    RP: tl.constexpr = next_pow2(R)
+    G: tl.constexpr = _poll_group_rows(RP, KP, tlx.num_warps())
+    words = _word_rows_smem(RP, KP)
+    G4: tl.constexpr = _x4_poll_group(G, RP)
+    # Both groups in one round trip as 4 consecutive words a thread, one ``global_load_dwordx4`` past the caches
+    # (sc0 sc1) a quad, in one zero-sentinel spin: a lane re-loads only its quads with a word still 0 (no CTA
+    # reduce, no barrier; every word of a row exists: no clamp).
+    tl.static_assert(R == RP and RP // G4 == 2 and KS // 2 == KP * 16)
+    tl.static_assert(ROW_WORDS % 4 == 0)
+    L4: tl.constexpr = blocked([4], [64], [tlx.num_warps()], [0])
+    p4 = pin(tl.arange(0, G4 * KP * 16), L4)
+    i0 = pin(tl.multiple_of(at0, 4) + (p4 // (KP * 16)) * ROW_WORDS + p4 % (KP * 16), L4)
+    got, more = mb.zs_poll2_rows_x4(region, i0, G4 * ROW_WORDS, L4)
+    _store_word_rows(words, got, 0, G4, RP, KP)
+    _store_word_rows(words, more, 1, G4, RP, KP)
     barrier()
     return _bf16_rows_view(words, RP, KP)
 

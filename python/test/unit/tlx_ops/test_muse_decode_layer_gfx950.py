@@ -809,12 +809,14 @@ class _Cell:
 
 def test_plans_are_valid_and_validated():
     """Every plan of a width in ``WIDTHS`` (both layer kinds) runs on the 256-CTA grid on TP8, and its regions fit
-    the mailbox that ``_runner.scratch_pairs`` sizes; the plan checks reject broken plans."""
+    the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at one offset past every plan's other regions;
+    the plan checks reject broken plans."""
     assert layer.GRID == 256
     assert plan.LAYER_SLOTS == _runner.LAYER_SLOTS == mailbox.LAYER_SLOTS.value == 64
     assert _runner.WIDTHS == (1, 2, 4, 8, 16) and _runner.MAX_ROWS == 16
     assert _runner.WINDOW == 2047
     total = _runner.scratch_pairs()
+    tail_at = layer.layer_plan(False, 1, False).tail_at
     for full in (False, True):
         for rows in _runner.WIDTHS:
             p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows))
@@ -825,6 +827,8 @@ def test_plans_are_valid_and_validated():
                 if not p.is_fixed(name):
                     end += (rows - 1) * p.row_pairs
                 assert end <= p.scratch_pairs, (full, rows, name)
+            assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, rows)
+            assert all(p.offset(name) >= tail_at for name in p.tail), (full, rows)
     base = layer.layer_plan(True, 4, False, layer.served_multi_req(True, 4))
     first = base.stages[0]
     broken = [
@@ -834,6 +838,7 @@ def test_plans_are_valid_and_validated():
         dict(stages=base.stages + (first, )),
         dict(stages=(dataclasses.replace(first, base=base.grid), ) + base.stages[1:]),
         dict(peers=base.peers + ("nope", )),
+        dict(tail_at=0),
     ]
     for change in broken:
         with pytest.raises(ValueError):

@@ -9,6 +9,8 @@ The BF16 experts (layers 0 and 61) are not covered: the launcher raises.
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -49,12 +51,13 @@ BASES = {
 }
 # Past one row the head tasks (the launch's k and v to the KV cache) take the gate CTAs 0 ..: there they run after the
 # gate and before oproj, off the attention CTAs, whose merge task would otherwise wait behind them.
-# Up to 8 rows the comb tasks take CTAs 0 .. 63, so the 128 unpool tasks on CTAs 64 .. 191 follow ex2 tasks only
-# (behind a comb task, an unpool poll would also wait for comb's cmb puts). Out's tasks (128 at 8 rows) take CTAs
-# 192 .. 255, then comb's 0 .., never an unpool CTA: there an out task would first wait (vmcnt) for the unpool
-# task's 8 system-scope puts.
+# Past one row the comb tasks never take an unpool CTA (CTAs 0 .. 15 at 2 rows, 192 .. at 4 and 8 rows; see _bases), so
+# the unpool tasks on CTAs 64 .. (to 191 at 8 rows) follow ex2 tasks only (behind a comb task, an unpool poll would also
+# wait for comb's cz puts). Up to 8 rows out's tasks (128 at 8 rows) take CTAs 192 .. 255, then CTAs 0 .., never an
+# unpool CTA: there an out task would first wait (vmcnt) for the unpool task's 8 system-scope puts. At 16 rows its 256
+# tasks take every CTA.
 # At 8 rows xq's 32 tasks take CTAs 192 .. 223 (XQ_BASE_8_ROWS), not 240 .. 15. From 240 they would wrap onto CTAs
-# 0 .. 15, which also run the lone ex1 tile, ex2 lanes 0-1 and comb, so their late ex2 end would delay comb's rz poll.
+# 0 .. 15, which also run the lone ex1 tile and ex2 lanes 0-1, so their late ex2 end would delay comb's rz poll.
 # CTAs 192 .. 223 run few ex1 tiles below 46 distinct experts at 8 rows, and their router task (160 ..) ends before
 # the pool, which xq waits on. At 2 and 4 rows (16 tasks, no wrap) xq keeps 240.
 CHAINED_BASES = {
@@ -71,6 +74,12 @@ def _bases(rows: int, *names: str) -> dict[str, int]:
     table = BASES if rows == 1 else CHAINED_BASES
     if rows == 8:
         table = {**table, "xq": XQ_BASE_8_ROWS}
+    if widths.slots_by_readiness(rows):
+        # Where ex2's lanes take their slots by readiness (4 and 8 rows), comb1 / comb2 take CTAs 192 .. (ex2 lanes
+        # 6 .. 7), not 0 .. 63: CTAs 0 .. 63 are the lone ex2 lanes, the last to end ex2, and comb's first vector wait
+        # (its gain load) would first drain those CTAs' own rz peer puts (vmcnt counts stores) before its rz poll.
+        # The same tasks on other CTAs: exact.
+        table = {**table, "comb": 192}
     if widths.wide(rows):
         table = {**table, **WIDE}
     return {name: table[name] for name in names}
@@ -127,7 +136,7 @@ def _exr_parts(rows: int) -> int:
     return int(moe_experts.EXR_PARTS)
 
 
-def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = False) -> Plan:
+def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = False, _tail: bool = True) -> Plan:
     """The plan of one layer's launch: ``rows`` one-token requests. ``multi_req``: the rows are one-token requests
     whose attn tasks are shared out over the rows by their keys (``attention.stages(..., multi_req=True)``,
     :func:`attn_splits`)."""
@@ -160,8 +169,28 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
     peers = (attention.PEERS + attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS)
     # CTA stages poll mailboxes owned by other CTAs. The 256-CTA grid assumes co-residency on
     # MI350X with one CTA per compute unit. Concurrent kernels can prevent progress by occupying CUs.
-    return Plan(grid=GRID, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers,
-                fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED)
+    return Plan(
+        grid=GRID, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers,
+        fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED +
+        (() if _tail else moe_tail.TAIL),  # _tail_at's plans: the tail regions as fixed ones
+        tail=moe_tail.TAIL if _tail else (), tail_at=_tail_at() if moe_tail.TAIL and _tail else 0)
+
+
+# The tail regions start at a multiple of TAIL_ALIGN pairs (32 KiB). Any multiple of plan.REGION_ALIGN_PAIRS would
+# do; the coarse step keeps the offset, a constant in every kernel, unchanged when another region grows a little.
+TAIL_ALIGN = 4096
+
+
+@functools.cache
+def _tail_at() -> int:
+    """Pair offset of the tail regions (``Plan.tail``): past the end of every plan :func:`layer_plan` builds
+    without them (the regions depend on the rows and the layer kind only), aligned to ``TAIL_ALIGN``."""
+    end = 0
+    for rows in widths.WIDTHS:
+        for full in (False, True):
+            p = layer_plan(full, rows, False, served_multi_req(full, rows), _tail=False)
+            end = max(end, p.fixed_pairs + p.rows * p.row_pairs)
+    return -(-end // TAIL_ALIGN) * TAIL_ALIGN
 
 
 @triton.jit(do_not_specialize=["layer", "code_offset", "code_quads"])
