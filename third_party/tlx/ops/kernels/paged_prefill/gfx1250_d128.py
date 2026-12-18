@@ -142,10 +142,12 @@ def _step(j, b_cur, b_nxt, k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, n2, n3, q,
     # QK of tile j+1 and PV of tile j; the K_{j+2} LDS read follows PV-0 behind a scheduling barrier.
     n4 = _ids(trow, j + 4, hi)
     qk0 = _wmma(q, k0, seed)
-    p1 = tl.exp2(qk1_shifted)
-    qk1 = _wmma(q, k1, seed)
     va0, vb0, va1, vb1 = _ld_v4(vb, b_cur, 2)
     _tdm(kd, kb, b_nxt, n3, KH)
+    # Let the V reads overlap QK-0 without competing with the exponentials.
+    tlx.amd_sched_barrier(0)
+    p1 = tl.exp2(qk1_shifted)
+    qk1 = _wmma(q, k1, seed)
     Lsum = Lsum + tl.sum(p0 + p1, 1)
     p0b = p0.to(tl.bfloat16)
     p1b = p1.to(tl.bfloat16)
@@ -637,8 +639,9 @@ def dequant_pages(k, v, tables, used_k, cu_q, max_context_len, window):
 
 # --- launch -----------------------------------------------------------------------------------------------------------
 
-_COMPILE = dict(num_warps=4, enable_tree_reduction=True, llvm_fn_attrs="amdgpu-sched-strategy=coexec")
-_WINDOW_COMPILE = dict(_COMPILE, llvm_fn_attrs="amdgpu-sched-strategy=coexec,amdgpu-hazard-tuple-reassign=true")
+_COMMON = dict(num_warps=4, enable_tree_reduction=True)
+_COMPILE = dict(_COMMON, enable_wmma_queuing=True, llvm_fn_attrs="amdgpu-sched-strategy=coexec")
+_WINDOW_COMPILE = dict(_COMMON, llvm_fn_attrs="amdgpu-sched-strategy=coexec,amdgpu-hazard-tuple-reassign=true")
 
 
 def launch(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, max_context_len=0):
