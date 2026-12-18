@@ -12,7 +12,7 @@ Memory rules on gfx950 (the mailbox is uncached device memory, ``hipDeviceMalloc
 * :func:`pre_poll` lets one wave spin on one hint pair per producer before a wide poll (the livelock throttle).
 * Fail-stop: a poll traps (``s_trap 2``) after ``MAX_RETRIES`` retries (at least about 8 s).
 
-Across ranks (attn_tail): ``Peers``, ``load_peers``, ``put_peer``, ``store_words_peer``,
+Across ranks (attn_tail, moe_bf16): ``Peers``, ``load_peers``, ``put_peer``, ``store_words_peer``,
 ``raise_flag_peers`` and the system-scope (``sc0 sc1``) polls of peer regions.
 
 Zero-sentinel words (``zs_put_peer_pinned``, ``zs_poll_pinned``, ``zs_rearm_pinned``): a 4-byte word is its own
@@ -386,6 +386,82 @@ def _poll_group_pinned(ptrs, tag, spin, SCOPE: tl.constexpr, LAYOUT: tl.constexp
     for k in tl.static_range(G):
         pairs += (pin(out[k], LAYOUT), )
     return pairs
+
+
+# Two row groups of one region in one round trip, addressed from two uniform bases (SGPR pairs) and one 32-bit byte
+# offset a pair (``global_load_dwordx2 v, voff, s[base]``): the second group's pointers are not held in VGPRs, so the
+# asm needs P fewer 64-bit registers than a two-tensor ``_poll_asm`` (which spilled at 16 rows).
+@triton.constexpr_function
+def _poll2off_asm(P, SCOPE):
+    """Operands (pack = P): outputs pairs of group 0 ``$0..``, of group 1 ``$P..`` (=&v i64), tmp ``$2P`` (=&v i64),
+    acc / saved EXEC ``$3P``, ``$3P+1`` (=&s i64), retries ``$4P`` (=&s i32); inputs offsets ``$5P..`` (v i32), base 0
+    ``$6P`` (s i64), base 1 ``$7P`` (s i64), tag ``$8P`` (v i64), spin ``$9P`` (v i32). As :func:`_poll_asm`
+    otherwise (one vmcnt wait, re-load only the pairs whose tag differs, trap after MAX_RETRIES)."""
+    P = int(P)
+    assert P >= 2
+    p0 = [f"${j}" for j in range(P)]
+    p1 = [f"${P + j}" for j in range(P)]
+    tmp, acc, save, retries = f"${2 * P}", f"${3 * P}", f"${3 * P + 1}", f"${4 * P}"
+    off = [f"${5 * P + j}" for j in range(P)]
+    b0, b1, tag, spin = f"${6 * P}", f"${7 * P}", f"${8 * P}", f"${9 * P}"
+    cache = _POLL_CACHE[SCOPE]
+    pairs = [(p, o, b0) for p, o in zip(p0, off)] + [(p, o, b1) for p, o in zip(p1, off)]
+    lines = [
+        f"v_cmp_ne_u32 vcc, 0, {spin}",
+        "s_cmp_eq_u64 vcc, 0",
+        "s_cbranch_scc1 2f",
+        f"s_mov_b32 {retries}, 0",
+    ]
+    lines += [f"global_load_dwordx2 {p}, {o}, {b} {cache}" for p, o, b in pairs]
+    lines += ["1:", "s_waitcnt vmcnt(0)", f"s_mov_b64 {acc}, 0"]
+    for p, _, _ in pairs:
+        lines += [
+            f"v_lshrrev_b64 {tmp}, 32, {p}",
+            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
+            f"s_or_b64 {acc}, {acc}, vcc",
+        ]
+    lines += [f"s_cmp_eq_u64 {acc}, 0", "s_cbranch_scc1 2f"]
+    lines += [
+        f"s_add_u32 {retries}, {retries}, 1",
+        f"s_cmp_gt_u32 {retries}, {MAX_RETRIES}",
+        "s_cbranch_scc1 3f",
+        "s_sleep 1",
+        f"s_mov_b64 {save}, exec",
+    ]
+    for p, o, b in pairs:
+        lines += [
+            f"v_lshrrev_b64 {tmp}, 32, {p}",
+            f"v_cmp_ne_u64 vcc, {tag}, {tmp}",
+            f"s_and_b64 exec, {save}, vcc",
+            f"global_load_dwordx2 {p}, {o}, {b} {cache}",
+            f"s_mov_b64 exec, {save}",
+        ]
+    lines += ["s_branch 1b", "3:", "s_trap 2", "2:"]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _poll2off_constraints(P):
+    P = int(P)
+    outs = ["=&v"] * (2 * P) + ["=&v"] * P + ["=&s"] * P + ["=&s"] * P
+    ins = ["v"] * P + ["s"] * P + ["s"] * P + ["v"] * P + ["v"] * P
+    return ",".join(outs + ins) + ",~{vcc},~{scc}"
+
+
+@triton.jit
+def _poll2off_pinned(base0, base1, offs, tag, SCOPE: tl.constexpr, LAYOUT: tl.constexpr):
+    """The pairs at byte offsets ``offs`` (int32, pinned to ``LAYOUT``) from the uniform addresses ``base0`` and
+    ``base1`` (int64), in one round trip: two tensors of pairs."""
+    tl.static_assert(SCOPE == "agent" or SCOPE == "system", "scope: agent or system")
+    shape: tl.constexpr = offs.shape
+    P: tl.constexpr = elems(LAYOUT, shape)
+    tag64 = tag.to(tl.int64) & 0xFFFFFFFF
+    z64 = tl.zeros(shape, tl.int64)
+    args = (pin(offs, LAYOUT), pin(base0 + z64, LAYOUT), pin(base1 + z64, LAYOUT), pin(tag64 + z64, LAYOUT),
+            pin(1 + tl.zeros(shape, tl.int32), LAYOUT))
+    out = tl.inline_asm_elementwise(_poll2off_asm(P, SCOPE), _poll2off_constraints(P), args,
+                                    dtype=(tl.int64, tl.int64, tl.int64, tl.int64, tl.int32), is_pure=False, pack=P)
+    return pin(out[0], LAYOUT), pin(out[1], LAYOUT)
 
 
 @triton.jit
@@ -1031,13 +1107,13 @@ class Mailbox:
         _put(self.scratch + self._base(region) + index + i, tl.full(i.shape, 1, tl.int32), self.tag, i < N, "gpu")
 
     @triton.jit
-    def store_words_peer(self, region: tl.constexpr, peer, index, values):
+    def store_words_peer(self, region: tl.constexpr, peer, index, values, mask=None):
         """:meth:`store_words` into rank ``peer``'s copy of peer region ``region`` (``peer`` may be this rank),
         published with :meth:`raise_flag_peers`. The write-through stores cross the links to the peer's memory;
         ``vmcnt`` counts them until they land there."""
         tl.static_assert(schedule.is_peer(self.plan, region), "store_words_peer needs a peer region")
         base = self.peers.translate(self.words(region), peer)
-        tlx.buffer_store(values.to(tl.int32, bitcast=True), base, index, cache=".wt")
+        tlx.buffer_store(values.to(tl.int32, bitcast=True), base, index, mask=mask, cache=".wt")
 
     @triton.jit
     def raise_flag_peers(self, region: tl.constexpr, index):
@@ -1140,6 +1216,11 @@ class Mailbox:
         return tlx.buffer_load(self.words(region), index, cache=".cv")
 
     @triton.jit
+    def load_words_masked(self, region: tl.constexpr, index, mask):
+        """:meth:`load_words` of the words where ``mask`` holds (0 elsewhere, no load)."""
+        return tlx.buffer_load(self.words(region), index, mask=mask, other=0, cache=".cv")
+
+    @triton.jit
     def load_words_to_local(self, dest, region: tl.constexpr, index):
         """:meth:`load_words` straight into the LDS buffer ``dest`` (direct-to-LDS buffer loads past the caches,
         ``sc0 sc1``): no registers, no LDS store pass. ``index`` has ``dest``'s shape and an explicit layout whose
@@ -1183,6 +1264,15 @@ class Mailbox:
         regions mix peer and local ones (system scope for all, ``_scopes``) but whose index tensors have different
         layouts."""
         return _payload(_poll_n(self.scratch + self._base(region) + index, self.tag, 1, SCOPE, LAYOUT))
+
+    @triton.jit
+    def poll2_rows(self, region: tl.constexpr, index, DELTA: tl.constexpr, LAYOUT: tl.constexpr):
+        """Pairs ``index`` and ``index + DELTA`` of ``region`` (``LAYOUT``), in one round trip, with the second
+        tensor's addresses from a second uniform base (see :func:`_poll2off_asm`). Returns the two payloads."""
+        base0 = (self.scratch + self._base(region)).to(tl.int64)
+        base1 = base0 + DELTA * 8
+        a, b = _poll2off_pinned(base0, base1, (index * 8).to(tl.int32), self.tag, _scope(self.plan, region), LAYOUT)
+        return _payload(a), _payload(b)
 
     @triton.jit
     def poll_group(self, regions: tl.constexpr, indices, LAYOUT: tl.constexpr):
@@ -1232,3 +1322,9 @@ class Mailbox:
     def pre_poll(self, region: tl.constexpr, hints):
         """:func:`pre_poll` of ``region``'s ``hints``: system scope for a peer region."""
         _pre_poll(self.scratch + self._base(region) + hints, self.tag, _scope(self.plan, region))
+
+    @triton.jit
+    def pre_poll_spread(self, region: tl.constexpr, N: tl.constexpr):
+        """:meth:`pre_poll` on up to 64 of a region's first ``N`` pairs, spread evenly."""
+        i = lanes()
+        self.pre_poll(region, tl.minimum(i * N // 64, N - 1))

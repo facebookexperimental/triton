@@ -8,6 +8,7 @@ import logging
 
 import torch
 
+from . import bf16_experts
 from .experts import prepare, prepared_layout, slice_shapes
 from .kernels.muse_spark.widths import MAX_ROWS, WIDTHS, mirrors_residual
 from .packing import HIDDEN, OWNED, WORLD, LayerWeights
@@ -130,27 +131,29 @@ def _kernels():
 
 def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights, *, rank: int, full: bool, rows: int,
                 whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
-                kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False):
+                kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False, bf16_experts: bool = False):
     """One layer launch on the current stream: the operands as the kernel reads them (``Runner.launch`` derives
     them from per-request inputs). ``h`` is the FP32 residual: whole ``[rows, 8192]`` rows where the launch mirrors
     the residual (``widths.mirrors_residual``), else this rank's ``[rows, 1024]`` columns; ``a`` the BF16
-    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32)."""
+    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32). ``bf16_experts``:
+    ``weights.experts`` are BF16 column slices (``bf16_experts.build``)."""
     layer, _ = _kernels()
     cols = None if mirrors_residual(rows) else slice(rank * OWNED, (rank + 1) * OWNED)
     attn_ops, moe_ops = weights.kernel_args(h=h, a=a, seq_len=seq_len, slot=slots, page_table=page_table,
                                             table_stride=table_stride, k_cache=k_cache, v_cache=v_cache, h_out=h_out,
                                             a_out=a_out, cols=cols)
     return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, rank=rank, full=full,
-                              rows=rows, whole_rows=whole_rows, bf16_experts=False, compile_only=compile_only,
+                              rows=rows, whole_rows=whole_rows, bf16_experts=bf16_experts, compile_only=compile_only,
                               kv_page=kv_page, window=window)
 
 
 def scratch_pairs() -> int:
-    """Int64 mailbox entries for every launch: each width in ``WIDTHS``, both kinds of layer."""
+    """Int64 mailbox entries for every launch: each width in ``WIDTHS``, both attention kinds, both expert kinds."""
     layer, _ = _kernels()
     return max(
-        layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).scratch_pairs
+        layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
+        for bf16 in (False, True)
         for rows in WIDTHS)
 
 
@@ -162,6 +165,7 @@ def _capturing() -> bool:
 class _Layer:
     weights: LayerWeights
     full: bool
+    bf16: bool = False  # BF16 experts (``bf16_experts``), else MXFP4
 
 
 class Runner:
@@ -212,48 +216,58 @@ class Runner:
     def scratch(self) -> torch.Tensor:
         return self.peer.scratch
 
-    def add_layer(self, layer_idx: int, weights: LayerWeights, *, full: bool) -> None:
-        """Register (or replace) layer ``layer_idx``'s packed weights; ``full``: a full-attention layer."""
+    def add_layer(self, layer_idx: int, weights: LayerWeights, *, full: bool, bf16: bool = False) -> None:
+        """Register (or replace) layer ``layer_idx``'s packed weights; ``full``: a full-attention layer; ``bf16``: its
+        experts are BF16 column slices (``bf16_experts.build``), else MXFP4 (``build_experts``)."""
         if not 0 <= layer_idx < LAYER_SLOTS - 1:
             raise ValueError(f"layer index {layer_idx} outside the mailbox tags' {LAYER_SLOTS - 1} slots")
-        self.layers[layer_idx] = _Layer(weights, bool(full))
+        self.layers[layer_idx] = _Layer(weights, bool(full), bool(bf16))
 
     def set_experts(self, layer_idx: int, experts: tuple) -> None:
-        """Attach ``build_experts``'s slices to a registered layer."""
-        lay = prepared_layout(self.world)
+        """Attach ``build_experts``'s slices (``bf16_experts.build``'s on a BF16 expert layer) to a registered
+        layer."""
+        entry = self.layers[layer_idx]
+        lay = (bf16_experts.prepared_layout if entry.bf16 else prepared_layout)(self.world)
         for t, (name, (shape, stride)) in zip(experts, lay.items()):
             if tuple(t.shape) != shape or t.stride() != stride:
                 raise ValueError(f"layer {layer_idx} {name}: {tuple(t.shape)} {t.stride()}, want {shape} {stride}")
-        entry = self.layers[layer_idx]
         entry.weights = dataclasses.replace(entry.weights, experts=tuple(experts))
 
     # ------------------------------------------------------------------ compiles
+    def _layer_variants(self, layer_idx: int, rows: int) -> set:
+        """Layer ``layer_idx``'s launch variants at ``rows`` rows: ``(full, bf16, rows, whole rows)``. A launch that
+        mirrors the residual (``widths.mirrors_residual``) writes whole rows either way: one variant."""
+        entry = self.layers[layer_idx]
+        wholes = (True, ) if mirrors_residual(rows) else (True, False)
+        return {(entry.full, entry.bf16, rows, whole) for whole in wholes}
+
     def variants(self, rows: int) -> set:
-        """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``. A launch that mirrors the
-        residual (``widths.mirrors_residual``) writes whole rows either way: one variant a kind."""
+        """Launch variants a step of ``rows`` rows can run: ``(full, bf16, rows, whole rows)``."""
         if rows not in WIDTHS:
             return set()
-        kinds = {entry.full for entry in self.layers.values()}
-        wholes = (True, ) if mirrors_residual(rows) else (True, False)
-        return {(full, rows, whole) for full in kinds for whole in wholes}
+        return set().union(*(self._layer_variants(i, rows) for i in self.layers))
 
     def _compile(self, key: tuple, layer_idx: int | None = None, bound: bool = False) -> None:
-        full, rows, whole = key
+        full, bf16, rows, whole = key
         if layer_idx is None:
-            layer_idx = next(i for i, e in sorted(self.layers.items()) if e.full == full)
+            layer_idx = next(i for i in sorted(self.layers) if key in self._layer_variants(i, rows))
         w, dev = self.layers[layer_idx].weights, self.device
 
         def stand_in(dtype, stride=(1, )):
             return torch.zeros(64, dtype=dtype, device=dev).as_strided((1, ) * len(stride), stride)
 
-        experts = w.experts if bound and w.experts is not None else None
-        if experts is None:
+        # BF16 experts compile on the layer's slices when it has them: the w13 slices are exactly 2 GiB, and a storage
+        # over 2 GiB - 1 bytes changes the compile key on AMD (the buffer ops' reach).
+        experts = w.experts if (bound or bf16) and w.experts is not None else None
+        if experts is None and bf16:
+            experts = bf16_experts.stand_ins(self.world, dev)
+        elif experts is None:
             experts = tuple(stand_in(torch.uint8, stride) for _, stride in prepared_layout(self.world).values())
         k_cache, v_cache = self._caches.get(layer_idx) if bound and layer_idx in self._caches else (stand_in(
             self.kv[0]), stand_in(self.kv[0]))
         kernel = launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses,
                              dataclasses.replace(w, experts=experts), rank=self.rank, full=full, rows=rows,
-                             whole_rows=whole, h=stand_in(torch.float32), a=stand_in(torch.bfloat16),
+                             whole_rows=whole, bf16_experts=bf16, h=stand_in(torch.float32), a=stand_in(torch.bfloat16),
                              h_out=stand_in(torch.float32), a_out=stand_in(torch.bfloat16),
                              seq_len=stand_in(torch.int32), slots=stand_in(torch.int32),
                              page_table=stand_in(torch.int32), table_stride=TABLE_STRIDE, k_cache=k_cache,
@@ -293,8 +307,8 @@ class Runner:
         self._caches = dict(caches or {})
         before = self.jit_entries()
         for key in sorted(self._compiled):
-            for i, entry in sorted(self.layers.items()):
-                if entry.full == key[0]:
+            for i in sorted(self.layers):
+                if key in self._layer_variants(i, key[2]):
                     self._compile(key, i, bound=True)
         self._jit_entries = self.jit_entries()
         if self._jit_entries != before:
@@ -405,7 +419,7 @@ class Runner:
         launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, weights, rank=self.rank, full=entry.full,
                     rows=rows, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out, seq_len=seq_len,
                     slots=slots, page_table=table, table_stride=stride, k_cache=k_cache, v_cache=v_cache,
-                    kv_page=self.kv[1], window=self.window)
+                    kv_page=self.kv[1], window=self.window, bf16_experts=entry.bf16)
         return h_out, a_out
 
     def end_step(self) -> None:
