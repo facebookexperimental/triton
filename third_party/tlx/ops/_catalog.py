@@ -375,7 +375,7 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="scaled_mfma",
         impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp",
         invariant_vocab=_GEMM_DIMS,
-        dtypes=frozenset({"float8_e4m3fn"}),
+        dtypes=frozenset({"float8_e4m3fn", "float4_e2m1fn_x2", "uint8"}),
         # A generic load path handles unaligned base pointers. The fast LDS
         # path checks its descriptor span and pointer alignment at launch.
         requires=frozenset(),
