@@ -125,17 +125,18 @@ from ._normalization import (
 
 __all__ = [
     "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
-    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align",
-    "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm",
-    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
-    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
-    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
-    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
-    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
-    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
-    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
-    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill",
-    "moe_nvfp4", "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
+    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "grouped_mm", "grouped_mm_swiglu", "moe", "moe_routing",
+    "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce",
+    "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded", "moe_mxfp4_mids_all_gather",
+    "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm",
+    "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
+    "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
+    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
+    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
+    "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
+    "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
+    "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4", "mm_all_reduce_norm_residual_norm",
+    "mm_all_reduce_norm_residual_norm_workspace"
 ]
 __all__ += ["qk_norm_rope"]
 __all__ += [
@@ -836,6 +837,88 @@ def grouped_gemm(group_a, group_b, *, space=None):
     check_backward(spec, *group_a, *group_b)
     _check_enforced("grouped_gemm", spec, invariance)
     return fn(group_a, group_b)
+
+
+def _check_grouped_mm_operands(op, a, b, offs):
+    import torch
+
+    if not all(isinstance(t, torch.Tensor) for t in (a, b, offs)):
+        raise InvalidInput(f"tlx.ops.{op} expects tensors a, b and offs")
+    if a.ndim != 2 or b.ndim != 3 or offs.ndim != 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a [rows, K], b [groups, K, N] and offs [groups]; got "
+                           f"{tuple(a.shape)}, {tuple(b.shape)} and {tuple(offs.shape)}")
+    if a.shape[1] != b.shape[1] or offs.shape[0] != b.shape[0]:
+        raise InvalidInput(f"tlx.ops.{op} expects a [rows, K], b [groups, K, N] and offs [groups]; got "
+                           f"{tuple(a.shape)}, {tuple(b.shape)} and {tuple(offs.shape)}")
+    if offs.dtype != torch.int32:
+        raise InvalidInput(f"tlx.ops.{op} expects int32 offs; got {offs.dtype}")
+    if b.dtype != a.dtype:
+        raise InvalidInput(f"tlx.ops.{op} expects a and b in one dtype; got {a.dtype} and {b.dtype}")
+    if b.device != a.device or offs.device != a.device:
+        raise InvalidInput(f"tlx.ops.{op} expects all tensors on one device")
+    if not a.is_contiguous():
+        raise InvalidInput(f"tlx.ops.{op} expects a row-major contiguous a; got strides {a.stride()}")
+
+
+def grouped_mm(a, b, offs, *, space=None):
+    """M-grouped GEMM over row offsets: ``torch._grouped_mm(a, b, offs=offs)`` for 2-D ``a`` and 3-D ``b``. BF16.
+
+    Group ``g`` owns rows ``[offs[g - 1], offs[g])`` of ``a`` (``offs[-1]`` read as 0) and multiplies them by ``b[g]``:
+    ``out[rows of g] = a[rows of g] @ b[g]``. ``a`` is a contiguous ``[rows, K]``; ``b`` is ``[groups, K, N]``, either
+    contiguous or the transposed view of a contiguous ``[groups, N, K]`` (as ``w.transpose(-2, -1)`` gives a weight's
+    input gradient); ``offs`` is an int32 ``[groups]`` of non-decreasing group ends with ``offs[-1] <= rows``. Groups
+    may be empty and any size. Returns a new ``[rows, N]`` tensor; its rows from ``offs[-1]`` on are not written.
+
+    The sums run in FP32 over K in order and round once, as torch's grouped GEMM does: the output is bitwise
+    ``torch._grouped_mm``'s. Deterministic and batch invariant: a row's output depends only on that row and its group's
+    ``b``. Forward only. Supported on sm90: ``K`` a multiple of 64 and at least 128, ``N`` a multiple of 128, at most
+    1024 groups, and ``a`` and ``b`` starting on 16-byte boundaries (TMA reads them).
+    """
+    import torch
+
+    _check_grouped_mm_operands("grouped_mm", a, b, offs)
+    if not (b.is_contiguous() or b.transpose(-2, -1).is_contiguous()):
+        raise InvalidInput("tlx.ops.grouped_mm expects b contiguous or the transposed view of a contiguous tensor; "
+                           f"got strides {b.stride()}")
+    space_name, invariance = _normalize_space_arg("grouped_mm", space)
+    _check_single_config_space("grouped_mm", space_name)
+    fn, spec = impl_for("grouped_mm", device=a.device)
+    check_inputs(spec, dtype=a.dtype, G=b.shape[0], K=b.shape[1], N=b.shape[2], base_ptrs=(a.data_ptr(), b.data_ptr()))
+    check_backward(spec, a, b)
+    _check_enforced("grouped_mm", spec, invariance)
+    with torch.cuda.device(a.device):
+        return fn(a, b, offs.contiguous())
+
+
+def grouped_mm_swiglu(a, b, offs, *, space=None):
+    """``grouped_mm`` with a fused SwiGLU on its output. BF16. Returns ``(h, act)``.
+
+    ``h = grouped_mm(a, b, offs)`` is ``[rows, 2F]`` (bitwise ``torch._grouped_mm``'s), holding the up projection in
+    columns ``[0, F)`` and the gate in ``[F, 2F)``; ``act`` is ``[rows, F]``::
+
+        act = bf16(bf16(silu(gate)) * up),   silu(x) = x / (1 + exp(-x))
+
+    with ``up`` and ``gate`` the BF16 values of ``h`` and the math in FP32 with a correctly rounded division, which is
+    ``(F.silu(gate.float()).bfloat16().float() * up.float()).bfloat16()``. Both are computed in the GEMM's epilogue, so
+    ``act`` costs no second pass over ``h``. Rows from ``offs[-1]`` on are not written. Deterministic and batch
+    invariant. Forward only. ``a`` and ``offs`` are as for ``grouped_mm``; ``b`` is a contiguous ``[groups, K, 2F]``.
+    Supported on sm90: ``K`` a multiple of 64 and at least 128, ``F`` a multiple of 64, at most 1024 groups, ``a``
+    and ``b`` starting on 16-byte boundaries.
+    """
+    import torch
+
+    _check_grouped_mm_operands("grouped_mm_swiglu", a, b, offs)
+    if not b.is_contiguous() or b.shape[2] % 2:
+        raise InvalidInput("tlx.ops.grouped_mm_swiglu expects a contiguous b [groups, K, 2F]; got shape "
+                           f"{tuple(b.shape)}, strides {b.stride()}")
+    space_name, invariance = _normalize_space_arg("grouped_mm_swiglu", space)
+    _check_single_config_space("grouped_mm_swiglu", space_name)
+    fn, spec = impl_for("grouped_mm_swiglu", device=a.device)
+    check_inputs(spec, dtype=a.dtype, G=b.shape[0], K=b.shape[1], N=b.shape[2], base_ptrs=(a.data_ptr(), b.data_ptr()))
+    check_backward(spec, a, b)
+    _check_enforced("grouped_mm_swiglu", spec, invariance)
+    with torch.cuda.device(a.device):
+        return fn(a, b, offs.contiguous())
 
 
 def _grouped_gemm_mxfp8_dims(x, w, split_sizes):
