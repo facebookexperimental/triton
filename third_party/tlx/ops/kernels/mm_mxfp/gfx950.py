@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
+from torch._subclasses.fake_tensor import is_fake
 from triton.tlx.ops._catalog import InvalidInput
 from triton.tlx.ops.kernels.mm_mxfp._shapes import MODEL_LINEAR_SHAPES
 
@@ -2425,6 +2428,278 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
         SHAPE_M=m,
     )
     return out
+
+
+# -----------------------------------------------------------------------------
+# Explicit configs
+# -----------------------------------------------------------------------------
+#
+# `mm_mxfp_launch` returns the launches of one kernel configuration instead of
+# running the shape-keyed dispatch above. They never branch on M and pass
+# SHAPE_M=0, so the kernels read M at runtime and a torch.compile or export
+# trace keeps M symbolic. The caller pads M to the config's `row_multiple` and
+# pins a name it picked from `mm_mxfp_configs`, typically by timing them. A
+# name is the kernel followed by ":<field>=<value>" for each of the kernel's
+# fields, in _CONFIG_FIELDS order.
+
+
+class KernelLaunch(NamedTuple):
+    """``kernel[grid](*args, **kwargs)``; ``kernel`` is a plain ``triton.jit`` function."""
+    kernel: object
+    grid: tuple
+    args: tuple
+    kwargs: dict
+
+
+class MmMxfpConfig(NamedTuple):
+    name: str
+    row_multiple: int
+
+
+_CONFIG_FIELDS: dict[str, dict[str, int]] = {
+    "generic": {"group_m": 4, "pack": 0},
+    "m_masked": {"pack": 0},
+    "skinny": {"split_k": 1, "group_m": 4, "waves": 0},
+    "interwave": {"split_k": 1, "group_m": 4, "xcd": 0, "waves": 0},
+    "short_m": {"split_k": 1, "block_m": 64},
+}
+_CONFIG_ROW_MULTIPLE: dict[str, int] = {"generic": 128, "m_masked": 1, "skinny": 128, "interwave": 256, "short_m": 1}
+# Fields a refinement around a config varies, with the values it tries.
+_CONFIG_REFINEMENTS: dict[str, tuple[int, ...]] = {"group_m": (1, 4, 8), "waves": (0, 1), "xcd": (0, 1), "pack": (0, 1)}
+
+
+def _parse_config(name):
+    kernel, *fields = name.split(":")
+    if kernel not in _CONFIG_FIELDS:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch on gfx950 has no config kernel {kernel!r}; got config={name!r}")
+    params = dict(_CONFIG_FIELDS[kernel])
+    for field in fields:
+        key, sep, value = field.partition("=")
+        if key not in params or not sep or not value.isdecimal():
+            raise InvalidInput(f"tlx.ops.mm_mxfp_launch on gfx950 cannot parse field {field!r} of config={name!r}")
+        params[key] = int(value)
+    return kernel, params
+
+
+def _config(kernel, params):
+    name = ":".join([kernel, *(f"{key}={params[key]}" for key in _CONFIG_FIELDS[kernel])])
+    return MmMxfpConfig(name, _CONFIG_ROW_MULTIPLE[kernel])
+
+
+def _config_error(kernel, params, n, k):
+    """Why `kernel` with `params` cannot run [M, k] x [n, k], or None when it can."""
+    k_tiles = k // 128
+    split_k = params.get("split_k", 1)
+    if split_k < 1 or params.get("group_m", 1) < 1:
+        return "split_k and group_m must be positive"
+    if params.get("pack", 0) not in (0, 1) or params.get("xcd", 0) not in (0, 1):
+        return "pack and xcd must be 0 or 1"
+    if params.get("pack") and k % 256:
+        return "pack=1 needs K divisible by 256"
+    if kernel in ("generic", "skinny") and n % 128:
+        return "N must be divisible by 128"
+    if kernel == "interwave" and n % 256:
+        return "N must be divisible by 256"
+    if kernel in ("skinny", "interwave") and (k_tiles % split_k or k_tiles // split_k < 2):
+        return "split_k must divide K // 128 into slices of at least two tiles"
+    if kernel == "short_m":
+        if n % 32:
+            return "N must be divisible by 32"
+        if params["block_m"] not in (64, 96, 128):
+            return "block_m must be 64, 96 or 128"
+        if (split_k - 1) * triton.cdiv(k_tiles, split_k) >= k_tiles:
+            return "split_k must leave every K slice at least one tile"
+    return None
+
+
+def _split_candidates(k_tiles, tiles, cu_count, even):
+    """split_k=1 plus the splits nearest one wave of CTAs on `cu_count` CUs.
+
+    `even` splits divide K // 128 into slices of at least two tiles; the others
+    give every slice at least one tile.
+    """
+    if even:
+        splits = [s for s in range(2, k_tiles + 1) if k_tiles % s == 0 and k_tiles // s >= 2]
+    else:
+        splits = [s for s in range(2, k_tiles + 1) if (s - 1) * triton.cdiv(k_tiles, s) < k_tiles]
+    target = cu_count / max(tiles, 1)
+    below = [s for s in splits if s <= target]
+    above = [s for s in splits if s > target]
+    return sorted({1, *below[-2:], *above[:1]})
+
+
+def mm_mxfp_configs(m, n, k, *, cu_count, around=None):
+    """Explicit configs that can run a natural-scale [m, k] x [n, k] problem.
+
+    `m` is the row count the configs are timed at; each config also runs every
+    other M padded to its row_multiple. Without `around` the list varies the
+    kernel and its split. `around=name` returns that config, validated, followed
+    by its neighbours in the refinement fields.
+    """
+    if min(n, k) <= 0 or k % 128:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_configs needs positive N and K divisible by 128; got N={n}, K={k}")
+    if around is not None:
+        kernel, params = _parse_config(around)
+        error = _config_error(kernel, params, n, k)
+        if error is not None:
+            raise InvalidInput(f"tlx.ops.mm_mxfp_launch config {around!r} cannot run N={n}, K={k}: {error}")
+        found = [_config(kernel, params)]
+        for key, values in _CONFIG_REFINEMENTS.items():
+            if key not in params:
+                continue
+            for value in values:
+                neighbour = {**params, key: value}
+                if value != params[key] and _config_error(kernel, neighbour, n, k) is None:
+                    found.append(_config(kernel, neighbour))
+        return found
+    k_tiles = k // 128
+    found = []
+
+    def add(kernel, **params):
+        params = {**_CONFIG_FIELDS[kernel], **params}
+        if _config_error(kernel, params, n, k) is None:
+            found.append(_config(kernel, params))
+
+    add("generic")
+    add("m_masked")
+    for split_k in _split_candidates(k_tiles, triton.cdiv(m, 128) * (n // 128), cu_count, even=True):
+        add("skinny", split_k=split_k)
+    for split_k in _split_candidates(k_tiles, triton.cdiv(m, 256) * (n // 256), cu_count, even=True):
+        add("interwave", split_k=split_k)
+    for block_m in (64, 96, 128):
+        tiles = triton.cdiv(m, block_m) * triton.cdiv(n, 128)
+        for split_k in _split_candidates(k_tiles, tiles, cu_count, even=False):
+            add("short_m", split_k=split_k, block_m=block_m)
+    return found
+
+
+def _aligned(tensor, alignment):
+    """Whether ``tensor`` starts on an ``alignment``-byte boundary.
+
+    A traced tensor has no address, so its storage offset decides: Inductor
+    treats an input as aligned only when the traced input was.
+    """
+    if is_fake(tensor):
+        return tensor.storage_offset() * tensor.element_size() % alignment == 0
+    return tensor.data_ptr() % alignment == 0
+
+
+def _unused_pointer(a):
+    # A pointer argument the kernel never reads gets its own storage. Given one tensor
+    # twice, Inductor's shared-storage check analyzes the kernel without its constexprs.
+    return torch.empty(1, dtype=torch.float32, device=a.device)
+
+
+def _check_launch_operands(a, a_scale, b, b_scale, out):
+    """Checks the operands of a natural-scale launch without comparing a symbolic M."""
+    m, k = a.shape
+    n, b_k = b.shape
+    if b_k != k:
+        raise InvalidInput("tlx.ops.mm_mxfp_launch reduction dimensions must match; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch expects E4M3 a and b; got {a.dtype} and {b.dtype}")
+    if a_scale.dtype != torch.float8_e8m0fnu or b_scale.dtype != torch.float8_e8m0fnu:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch expects E8M0 scales; got {a_scale.dtype} and {b_scale.dtype}")
+    if tuple(a_scale.shape) != (m, k // 32) or tuple(b_scale.shape) != (n, k // 32):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch natural scales must have shapes "
+                           f"a_scale={(m, k // 32)}, b_scale={(n, k // 32)}; got "
+                           f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
+    if tuple(out.shape) != (m, n) or out.dtype != torch.bfloat16:
+        raise InvalidInput("tlx.ops.mm_mxfp_launch out must be BF16 [M, N]; "
+                           f"got shape={tuple(out.shape)}, dtype={out.dtype}")
+    tensors = (a, a_scale, b, b_scale, out)
+    if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects every tensor on one CUDA device; "
+                           f"got {[tensor.device for tensor in tensors]}")
+    if not all(tensor.is_contiguous() for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects contiguous tensors")
+    if not is_fake(out) and any(torch._C._overlaps(out, tensor) for tensor in tensors[:4]):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch out must not overlap any input")
+
+
+def mm_mxfp_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
+    """The launches of explicit `config` into `out`, as a tuple of `KernelLaunch`, to run in order."""
+    if sf_layout != "natural":
+        raise InvalidInput("tlx.ops.mm_mxfp_launch on gfx950 runs explicit configs on natural scales; "
+                           f"got sf_layout={sf_layout!r}")
+    _check_launch_operands(a, a_scale, b, b_scale, out)
+    kernel, params = _parse_config(config)
+    m, k = a.shape
+    n = b.shape[0]
+    if min(n, k) <= 0 or k % 128:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch needs positive N and K divisible by 128; got N={n}, K={k}")
+    error = _config_error(kernel, params, n, k)
+    if error is not None:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch config {config!r} cannot run N={n}, K={k}: {error}")
+    row_multiple = _CONFIG_ROW_MULTIPLE[kernel]
+    split_k = params.get("split_k", 1)
+    if n * k >= 2**31:
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch needs N * K below 2**31; got N={n}, K={k}")
+    # torch._check_with raises InvalidInput for a concrete M, and bounds a symbolic M without specializing it.
+    torch._check_with(InvalidInput, m > 0, lambda: f"tlx.ops.mm_mxfp_launch needs a positive M; got M={m}")
+    torch._check_with(
+        InvalidInput, m % row_multiple == 0, lambda: f"tlx.ops.mm_mxfp_launch config {config!r} needs M "
+        f"padded to a multiple of {row_multiple}; got M={m}")
+    torch._check_with(
+        InvalidInput, m <= (2**31 - 1) // max(k, 2 * n, split_k * n, 4 * n if split_k > 1 else 0),
+        lambda: "tlx.ops.mm_mxfp_launch needs M * K, 2 * M * N, split_k * M * N and, with split-K, 4 * M * N below "
+        f"2**31; got M={m}, N={n}, K={k}, split_k={split_k}")
+    if kernel == "interwave" and not all(_aligned(tensor, 16) for tensor in (a, a_scale, b, b_scale, out)):
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch config {config!r} needs 16-byte aligned tensors")
+    if params.get("pack") and not (_aligned(a_scale, 4) and _aligned(b_scale, 4)):
+        raise InvalidInput(f"tlx.ops.mm_mxfp_launch config {config!r} needs 4-byte aligned scales")
+    sa = a_scale.view(torch.uint8)
+    sb = b_scale.view(torch.uint8)
+    workspace = _allocate_split_workspace(a, split_k, m, n) if split_k > 1 else _unused_pointer(a)
+    # Every constexpr is passed, SHAPE_M=0 included: Inductor does not fill in a captured kernel's defaults.
+    if kernel == "generic":
+        launch = KernelLaunch(
+            _gemm_generic, (m // 128 * (n // 128), ),
+            (a, b, out, sa, sb, m, n, k, 128, 128, 128, params["group_m"], False, bool(params["pack"])),
+            dict(SHAPE_M=0, num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+                 disable_unclustered_high_rp_reschedule=True))
+    elif kernel == "m_masked":
+        launch = KernelLaunch(
+            _gemm_m_masked, (triton.cdiv(m, 128) * triton.cdiv(n, 128), ),
+            (a, b, out, sa, sb, m, n, k, False, bool(params["pack"])),
+            dict(SHAPE_M=0, num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+                 disable_unclustered_high_rp_reschedule=True))
+    elif kernel == "skinny":
+        launch = KernelLaunch(
+            _gemm_skinny, (m // 128 * (n // 128) * split_k, ),
+            (a, b, out, workspace, sa, sb, m, n, k, k // 128 // split_k, split_k, params["group_m"], False),
+            dict(UNEVEN_SPLIT=False, LOOP_UNROLL_FACTOR=1, SHAPE_M=0, num_warps=8, num_stages=1,
+                 matrix_instr_nonkdim=16, waves_per_eu=params["waves"], disable_unclustered_high_rp_reschedule=True,
+                 reverse_local_assignment=True, llvm_fn_attrs=(("amdgpu-sched-strategy", "max-ilp"), )))
+    elif kernel == "interwave":
+        mfma_schedule = k == 1024
+        launch = KernelLaunch(
+            _gemm_interwave, (m // 256 * (n // 256) * split_k, ),
+            (a, b, out, workspace, _unused_pointer(a), sa, sb, m, n, k // 128 // split_k, k, split_k, params["group_m"],
+             False, bool(params["xcd"])),
+            dict(K_MAJOR=False, UNEVEN_SPLIT=False, LLVM_MFMA_SCHED=mfma_schedule, LOOP_UNROLL_FACTOR=1,
+                 STREAMING_STORE=False, WINDOWED_K64=False, FUSED_SPLIT_REDUCE=False, SHAPE_M=0, num_warps=8,
+                 num_stages=1, matrix_instr_nonkdim=16, waves_per_eu=params["waves"],
+                 disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=k != 1024,
+                 enable_sched_group_barrier_scheduler=k == 6144, sched_group_barrier_mfma_per_dwordx4=4,
+                 schedule_hint="mfma-schedule" if mfma_schedule else "",
+                 llvm_cl_opts=(("amdgpu-use-amdgpu-trackers", "false"), ("greedy-compact-slot-indexes", "false"))))
+    else:
+        block_m = params["block_m"]
+        launch = KernelLaunch(
+            _gemm_native_short_m, (triton.cdiv(m, block_m) * triton.cdiv(n, 128) * split_k, ),
+            (a, b, sa, sb, out, workspace, m, n, k, split_k, block_m),
+            dict(SHAPE_M=0, SHUFFLED=False, CUBLAS_BLOCKED=False, SCALE_AHEAD=False, num_warps=4, num_stages=1,
+                 matrix_instr_nonkdim=32, enable_sched_group_barrier_scheduler=False,
+                 sched_group_barrier_mfma_per_dwordx4=4, disable_unclustered_high_rp_reschedule=False,
+                 reverse_local_assignment=True, sink_insts_to_avoid_spills=True, mfma_vgpr_form=False))
+    if split_k == 1:
+        return (launch, )
+    block_n = 128 if n % 128 == 0 else 64 if n % 64 == 0 else 32
+    reduce = KernelLaunch(_reduce_split_k_masked, (triton.cdiv(m, 32), n // block_n),
+                          (workspace, out, m, n, split_k, 32, block_n), dict(SHAPE_M=0, num_warps=8))
+    return (launch, reduce)
 
 
 # -----------------------------------------------------------------------------

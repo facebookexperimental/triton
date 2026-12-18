@@ -22,7 +22,7 @@ Stored run record, one JSON object per line in the month of created_at; a later
 line for the same id replaces an earlier one:
   {id, wf, event, status, conclusion, created_at, head_sha, title, url, branch, pr, author,
    followup_status?, followup_producer_run_id?, followup_producer_attempt?, pr_head_sha?,
-   select: {h100, b200, mi350, build, cpu?, fallback} | null (gpu-tests.yml only),
+   select: {h100, b200, mi350, mi300, build, cpu?, fallback} | null (gpu-tests.yml only),
    jobs: [{name, conclusion, created_at, started_at, completed_at, labels,
            steps: [{name, conclusion, started_at, completed_at,
                     failures?: [{id, msg}], slowest?: [{id, s}]}]}] | null until the run completes}
@@ -61,6 +61,7 @@ import ci_health_rules as rules
 import ci_health_sanitizer as sanitizer
 import meta_llvm_bump as mlb
 import tlx_ops_bench_dashboard as bench
+from meta_llvm_assets import BRANCHES as LLVM_BRANCHES, FORK
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "facebookexperimental/triton")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,21 +72,12 @@ RATE_FLOOR = 200
 BACKFILL_DAYS = 30
 #: A run still pending after this many days is treated as stuck.
 STUCK_DAYS = 7
-#: Workflows collected. Since #3875, gpu-tests.yml calls mi350/b200/h100.yml as reusable workflows;
+#: Workflows collected. Since #3875, gpu-tests.yml calls mi350/mi300/b200/h100.yml as reusable workflows;
 #: gpu-tests-nightly.yml runs the slow suites (TritonBench) once a day.
 #: compiler.yml runs LIT on every PR too; only its push runs are collected.
 COLLECT = ("gpu-tests.yml", "gpu-tests-nightly.yml", rules.BENCH_WF, "nightly-fbtriton.yml", rules.LIT_WF,
            rules.FAST_WF, sanitizer.WORKFLOW)
-FORK = "facebookexperimental/llvm-project"
-#: The LLVM pins of each tracked branch: (kind, manifest, fork branch). meta-llvm-branch-bundles.yml builds bundles
-#: and opens candidate PRs for main's pins only.
-PINS = {
-    "main": [("core", "cmake/meta-llvm-info.json", "triton_beta"),
-             ("amd", "cmake/meta-amd-llvm-info.json", "fbtriton-beta-amd-codegen")],
-    "release/3.8.x": [("core", "cmake/meta-llvm-info.json", "triton_3.8.x")],
-    "release/3.9.x": [("core", "cmake/meta-llvm-info.json", "triton_3.9.x"),
-                      ("amd", "cmake/meta-amd-llvm-info.json", "fbtriton-3.9-amd-codegen")],
-}
+LLVM_PIN_PATH = {"core": "cmake/meta-llvm-info.json", "amd": "cmake/meta-amd-llvm-info.json"}
 #: Pin changes listed per branch.
 PIN_HISTORY = 6
 
@@ -438,16 +430,16 @@ def snapshot_pin(get, target, kind, path, fork_branch, ready, pulls, issues):
     if pinned and pinned["llvm_hash"] != tip:
         status, commits = mlb.llvm_changes(get(f"repos/{FORK}/compare/{pinned['llvm_hash']}...{tip}"))
         change = {"status": status, "commits": [dict(zip(("title", "pr"), _pr_of(t)), sha=c) for c, t in commits]}
+    scope = mlb.candidate_line(target)
+    candidate_dir = '' if target == 'main' else f'{scope}/'
+    candidate_prefix = f"scratch/llvm-canary/{candidate_dir}{kind}-{tip[:8]}-"
     pr = next(({
         "number": p["number"], "title": p["title"], "url": p["html_url"], "draft": p["draft"], "created_at":
         p["created_at"]
-    }
-               for p in pulls
-               if p["base"]["ref"] == target and p["head"]["ref"].startswith(f"scratch/llvm-canary/{kind}-{tip[:8]}-")),
-              None)
+    } for p in pulls if p["base"]["ref"] == target and p["head"]["ref"].startswith(candidate_prefix)), None)
     issue = next(({"number": i["number"], "title": i["title"], "url": i["html_url"], "created_at": i["created_at"]}
                   for i in issues
-                  if f"<!-- llvm-bundle-ready beta/{kind}/{tip}/" in (i.get("body") or "")), None)
+                  if f"<!-- llvm-bundle-ready {scope}/{kind}/{tip}/" in (i.get("body") or "")), None)
     # The pin's changes: commits that touched the manifest and moved llvm_hash, each with the hash it replaced.
     touched = get(f"repos/{REPO}/commits?sha={_q(target)}&path={path}&per_page={PIN_HISTORY + 1}")
     metas = [_meta(get, c["sha"], path) for c in touched]
@@ -462,7 +454,7 @@ def snapshot_pin(get, target, kind, path, fork_branch, ready, pulls, issues):
             metas[i]["llvm_hash"], "build": metas[i]["build"], "prev_hash": before["llvm_hash"] if before else None
         })
     return {
-        "kind": kind, "path": path, "fork_branch": fork_branch, "automated": target == "main", "pinned": pinned, "tip":
+        "kind": kind, "path": path, "fork_branch": fork_branch, "automated": True, "pinned": pinned, "tip":
         {"sha": tip, "ready": any(n.startswith(f"{prefix}-{tip[:8]}-") for n in ready)}, "change": change, "pr": pr,
         "issue": issue, "history": history[:PIN_HISTORY]
     }
@@ -479,9 +471,13 @@ def snapshot_bumps(get, api):
     pulls = [p for page in api(f"repos/{REPO}/pulls?state=open&per_page=100") for p in page]
     issues = [i for page in api(f"repos/{REPO}/issues?labels=llvm-bundle-ready&state=open&per_page=100") for i in page]
     lines = {
-        t: {"pins": [snapshot_pin(get, t, *pin, ready, pulls, issues)
-                     for pin in pins]}
-        for t, pins in PINS.items()
+        t: {
+            "pins": [
+                snapshot_pin(get, t, kind, LLVM_PIN_PATH[kind], fork_branch, ready, pulls, issues)
+                for kind, fork_branch in branches.items()
+            ]
+        }
+        for t, branches in LLVM_BRANCHES.items()
     }
     return {"lines": lines}
 

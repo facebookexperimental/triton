@@ -140,17 +140,33 @@ tt.func @dot_f16_128x88(%p: !tt.ptr<f32>) {
 
 // -----
 
-// NPOT N at blockM=64 still pads.
 // CHECK-LABEL: @dot_f16_64x96
-// CHECK: tt.dot {{.*}} -> tensor<64x128xf32>
+// CHECK: tt.dot {{.*}} -> tensor<64x96xf32>
+// PIPE-LABEL: @dot_f16_64x96
+// PIPE: ttng.tc_gen5_mma {{.*}} !ttg.memdesc<64x96xf32,
+// PIPE: ttng.tmem_load {{.*}} !ttg.memdesc<64x96xf32,
 tt.func @dot_f16_64x96(%p: !tt.ptr<f32>) {
   %a = arith.constant dense<1.0> : tensor<64x64xf16>
   %b = arith.constant dense<1.0> : tensor<64x96xf16>
   %c = arith.constant dense<0.0> : tensor<64x96xf32>
-  // expected-remark @+1 {{NPOT MMAv5 N with blockM=64 is not yet supported}}
   %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x96xf16> -> tensor<64x96xf32>
   %s = tt.splat %p : !tt.ptr<f32> -> tensor<64x96x!tt.ptr<f32>>
   tt.store %s, %d : tensor<64x96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// PIPE-LABEL: @dot_f16_64x128
+// PIPE: ttng.tc_gen5_mma {{.*}} !ttg.memdesc<64x128xf32,
+// PIPE: ttng.tmem_load {{.*}} !ttg.memdesc<64x128xf32,
+tt.func @dot_f16_64x128(%p: !tt.ptr<f32>) {
+  %a = arith.constant dense<1.0> : tensor<64x64xf16>
+  %b = arith.constant dense<1.0> : tensor<64x128xf16>
+  %c = arith.constant dense<0.0> : tensor<64x128xf32>
+  %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x128xf16> -> tensor<64x128xf32>
+  %s = tt.splat %p : !tt.ptr<f32> -> tensor<64x128x!tt.ptr<f32>>
+  tt.store %s, %d : tensor<64x128x!tt.ptr<f32>>
   tt.return
 }
 

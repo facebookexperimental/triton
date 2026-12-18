@@ -376,10 +376,7 @@ class BlackwellWSGemmModel:
         Matches upstream ``estimate_smem`` for the operand and barrier terms.
 
         ``charge_epilogue`` controls the epilogue staging buffer. The TMA
-        epilogue store path needs it; the ``tl.store`` path does not. Callers
-        that validate before the store path is known (the candidate scorer, the
-        autotuning-pool prune) charge it unconditionally, which is the
-        conservative choice.
+        epilogue store path needs it; the ``tl.store`` path does not.
 
         ``split_k > 1`` adds the fp32 partials workspace, which is torchTLX
         specific -- upstream stages split-K partials in the output dtype.

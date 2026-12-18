@@ -164,7 +164,7 @@ SELECTION = re.compile(r"GPU selection for \S+: (\{.*\})")
 
 
 def parse_selection(log_text):
-    """What gpu_test_selection.py chose for a run: {h100, b200, mi350, build, cpu?, fallback}, or None if not found.
+    """What gpu_test_selection.py chose for a run: {h100, b200, mi350, mi300, build, cpu?, fallback}, or None if not found.
     fallback is True when the changed paths were unavailable and every suite ran."""
     found = None
     for line in log_text.splitlines():

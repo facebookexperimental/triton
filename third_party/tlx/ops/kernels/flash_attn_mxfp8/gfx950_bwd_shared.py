@@ -2125,9 +2125,9 @@ def _launch_backward_shared_square(q_fp8, k_fp8, q_scale, k_scale, v_bf16, do_bf
                 kv = _bwd_kv_owner_causal_partial_arena.run(q_fp8, v_bf16, lse, arena, dk, dv, n, sm_scale, ARENA_N=n,
                                                             D=128, BM=64, BN=64, LSE_SPLIT=lse_split, num_warps=2,
                                                             num_stages=1, enable_fp_fusion=not lse_split,
-                                                            matrix_instr_nonkdim=32, waves_per_eu=0,
-                                                            grid=(128, n // 64), warmup=False,
-                                                            llvm_fn_attrs=_ARENA_KV_FN_ATTRS)
+                                                            matrix_instr_nonkdim=32, waves_per_eu=0, grid=(128,
+                                                                                                           n // 64),
+                                                            warmup=False, llvm_fn_attrs=_ARENA_KV_FN_ATTRS)
                 query = _bwd_q_consume_arena.run(saved_k, arena, dq, n, sm_scale, ARENA_N=n, D=128, BM=128, BK=64,
                                                  CAUSAL=True, HEADS=128, QK_FORMAT=True, num_warps=4, num_stages=1,
                                                  matrix_instr_nonkdim=32, waves_per_eu=0, grid=(n // 128, 128),
@@ -2145,11 +2145,11 @@ def _launch_backward_shared_square(q_fp8, k_fp8, q_scale, k_scale, v_bf16, do_bf
             else:
                 prepare = _prepare_do_arena.run(do_bf16, out_bf16, arena, n, 128, 32, num_warps=2, num_stages=1,
                                                 grid=(n // 32, 128), warmup=False)
-                kv = _bwd_kv_owner_partial_arena.run(q_fp8, v_bf16, lse, arena, dk, dv, n, sm_scale, ARENA_N=n, D=128,
-                                                     BM=64, BN=64, LSE_SPLIT=lse_split, num_warps=2, num_stages=1,
-                                                     enable_fp_fusion=not lse_split, matrix_instr_nonkdim=32,
-                                                     waves_per_eu=0, grid=(128, n // 64), warmup=False,
-                                                     llvm_fn_attrs=(() if n == 2048 and lse_split else _ARENA_KV_FN_ATTRS))
+                kv = _bwd_kv_owner_partial_arena.run(
+                    q_fp8, v_bf16, lse, arena, dk, dv, n, sm_scale, ARENA_N=n, D=128, BM=64, BN=64, LSE_SPLIT=lse_split,
+                    num_warps=2, num_stages=1, enable_fp_fusion=not lse_split, matrix_instr_nonkdim=32, waves_per_eu=0,
+                    grid=(128, n // 64), warmup=False,
+                    llvm_fn_attrs=(() if n == 2048 and lse_split else _ARENA_KV_FN_ATTRS))
                 query_jit = _partial_arena_query_jit(n, lse_split, ordinary_inputs=ordinary_inputs)
                 query = query_jit.run(saved_k, arena, dq, n, sm_scale, ARENA_N=n, D=128, BM=128, BK=64, CAUSAL=False,
                                       HEADS=128, QK_FORMAT=True, num_warps=4, num_stages=1, matrix_instr_nonkdim=32,
@@ -2177,8 +2177,8 @@ def _launch_backward_shared_square(q_fp8, k_fp8, q_scale, k_scale, v_bf16, do_bf
                                          D=128, BM=64, BN=64, CAUSAL=causal, QK_FORMAT=qk_format, LSE_SPLIT=lse_split,
                                          num_warps=(4 if qk_format and causal and n == 1024 and lse_split else 2),
                                          enable_fp_fusion=not lse_split, num_stages=1, matrix_instr_nonkdim=32,
-                                         waves_per_eu=0, grid=(128, n // 64), warmup=False,
-                                         llvm_fn_attrs=_ARENA_KV_FN_ATTRS)
+                                         waves_per_eu=0, grid=(128,
+                                                               n // 64), warmup=False, llvm_fn_attrs=_ARENA_KV_FN_ATTRS)
             query = _bwd_q_consume_arena.run(saved_k, arena, dq, n, sm_scale, ARENA_N=n, D=128, BM=128, BK=64,
                                              CAUSAL=causal, HEADS=128, QK_FORMAT=qk_format, num_warps=4, num_stages=1,
                                              matrix_instr_nonkdim=32, waves_per_eu=0, grid=(n // 128, 128),

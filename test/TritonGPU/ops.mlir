@@ -228,6 +228,28 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 
 // -----
 
+#src = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, rank = 3}>
+#dst = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16, rank = 3}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The 32-element view is narrower than the 64-element swizzle atom.
+  // CHECK-LABEL: @memdesc_trans_nvmma_subslice
+  // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<32x1x64xbf16, {{.*}}, mutable, 128x1x64>
+  tt.func @memdesc_trans_nvmma_subslice(%arg: !ttg.memdesc<1x64x32xbf16, #src, #smem, mutable, 1x64x128>) {
+    %0 = ttg.memdesc_trans %arg {order = array<i32: 2, 0, 1>} : !ttg.memdesc<1x64x32xbf16, #src, #smem, mutable, 1x64x128> -> !ttg.memdesc<32x1x64xbf16, #dst, #smem, mutable, 128x1x64>
+    tt.return
+  }
+
+  // CHECK-LABEL: @memdesc_trans_nvmma_full_view
+  // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<128x1x64xbf16, {{.*}}, mutable>
+  tt.func @memdesc_trans_nvmma_full_view(%arg: !ttg.memdesc<1x64x128xbf16, #src, #smem, mutable>) {
+    %0 = ttg.memdesc_trans %arg {order = array<i32: 2, 0, 1>} : !ttg.memdesc<1x64x128xbf16, #src, #smem, mutable> -> !ttg.memdesc<128x1x64xbf16, #dst, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 #src = #ttg.generic_linear<{register = [[1, 0], [0, 1]], lane = [[2, 0], [4, 0], [8, 0], [0, 2], [0, 4]], warp = [[16, 8], [0, 8]], block = []}>
 #dst = #ttg.generic_linear<{register = [[1]], lane = [[2], [4], [8], [0], [0]], warp = [[16], [0]], block = []}>
 

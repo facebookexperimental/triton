@@ -6,7 +6,7 @@ module.exports = async ({github, context, jobName, platform}) => {
     run_id : context.runId,
   });
   const cutoff = new Date(current.created_at);
-  const gpu = [ "h100", "b200", "mi350" ].includes(platform);
+  const gpu = [ "h100", "b200", "mi350", "mi300" ].includes(platform);
   // Keep pre-migration history available until the new parent has green runs:
   // the per-GPU workflows', and gpu-tests.yml's for suites that moved to
   // gpu-tests-nightly.yml.

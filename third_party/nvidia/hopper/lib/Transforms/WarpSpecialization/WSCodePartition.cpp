@@ -1831,16 +1831,19 @@ DenseMap<Channel *, Value> createBuffer(const SmallVector<Channel *> &channels,
     }
   }
   // Deduplicate namelocs for allocs created from the same source expression.
-  SmallPtrSet<Operation *, 16> seenAllocs;
-  DenseMap<Location, SmallVector<Operation *>> locToAllocs;
+  // Number allocs in IR order so suffixes don't depend on Channel addresses.
+  SmallPtrSet<Operation *, 16> bufferAllocs;
   for (auto &[channel, buffer] : bufferMap) {
     if (auto *defOp = buffer.getDefiningOp()) {
-      if (isa<ttg::LocalAllocOp, ttng::TMEMAllocOp>(defOp) &&
-          seenAllocs.insert(defOp).second) {
-        locToAllocs[defOp->getLoc()].push_back(defOp);
-      }
+      if (isa<ttg::LocalAllocOp, ttng::TMEMAllocOp>(defOp))
+        bufferAllocs.insert(defOp);
     }
   }
+  llvm::MapVector<Location, SmallVector<Operation *>> locToAllocs;
+  funcOp->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (bufferAllocs.contains(op))
+      locToAllocs[op->getLoc()].push_back(op);
+  });
   auto *ctx = funcOp.getContext();
   for (auto &[loc, allocs] : locToAllocs) {
     if (allocs.size() > 1) {

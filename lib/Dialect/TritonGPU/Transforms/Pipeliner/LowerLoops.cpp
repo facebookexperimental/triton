@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/StrUtil.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -733,10 +734,12 @@ Operation *hoistBufferOutOfLoop(scf::ForOp forOp, Operation *op,
   return newStore;
 }
 
+using TmemRefills = DenseMap<Value, ttng::TMEMStoreOp>;
+
 void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
                              ttng::MMAv5OpInterface mma, int mmaSelfLatency,
-                             Value alloc, int phaseArgIdx,
-                             int barrierIdxArgIdx) {
+                             Value alloc, int phaseArgIdx, int barrierIdxArgIdx,
+                             const TmemRefills &tmemRefills) {
   auto isLoadToBePipelined = [&](Operation *op) {
     return schedule[mma].first > schedule[op].first;
   };
@@ -768,6 +771,10 @@ void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
       }
     }
   }
+
+  if (!tmemRefills.empty() && mma->getBlock() == forOp.getBody())
+    if (auto refill = tmemRefills.lookup(mma.getA()))
+      syncCandidates.insert(refill);
 
   // Find the first sync candidate that appears after the MMA
   // in the linearized schedule. This is either the first op to appear
@@ -1147,7 +1154,7 @@ scf::ForOp protectTwoCTAAccumulatorReuse(scf::ForOp forOp,
 }
 
 scf::ForOp lowerMMA(ttng::MMAv5OpInterface mma, scf::ForOp forOp,
-                    CoarseSchedule &schedule) {
+                    CoarseSchedule &schedule, const TmemRefills &tmemRefills) {
   if (isCompletionManagedByWarpSpecialization(mma))
     return forOp;
 
@@ -1214,7 +1221,7 @@ scf::ForOp lowerMMA(ttng::MMAv5OpInterface mma, scf::ForOp forOp,
       .append(newYieldOperands);
 
   createBarrierAndWaitOps(forOp, schedule, mma, mmaSelfLatency, alloc,
-                          phaseArgIdx, barrierIdxArgIdx);
+                          phaseArgIdx, barrierIdxArgIdx, tmemRefills);
 
   if (mma.getTwoCtas())
     forOp = protectTwoCTAAccumulatorReuse(forOp, schedule, mma, alloc,
@@ -1229,11 +1236,62 @@ scf::ForOp lowerMMA(ttng::MMAv5OpInterface mma, scf::ForOp forOp,
   return forOp;
 }
 
+// A shared refill is safe only if every reader can wait before it.
+TmemRefills hoistSharedTmemOperands(scf::ForOp forOp, CoarseSchedule &schedule,
+                                    ArrayRef<ttng::MMAv5OpInterface> mmas) {
+  llvm::SetVector<Value> allocs;
+  for (auto mma : mmas) {
+    auto alloc = mma.getA().getDefiningOp<ttng::TMEMAllocOp>();
+    if (alloc && alloc.getSrc() && !alloc.getToken() &&
+        alloc->getBlock() == forOp.getBody() && schedule.contains(alloc))
+      allocs.insert(alloc.getResult());
+  }
+
+  auto module = forOp->getParentOfType<ModuleOp>();
+  auto latency = TritonDialect::getLoaded(module)->getSelfLatencyAttrHelper();
+  auto canSyncWithRefill = [&](ttng::MMAv5OpInterface mma, Value alloc) {
+    auto acc = mma.getAccumulator().getDefiningOp<ttng::TMEMAllocOp>();
+    if (mma->getBlock() != forOp.getBody() || !schedule.contains(mma) ||
+        schedule[mma].first != schedule[alloc.getDefiningOp()].first ||
+        isCompletionManagedByWarpSpecialization(mma) ||
+        !latency.isAttrPresent(mma) || !latency.getAttr(mma).getInt() || !acc ||
+        !forOp.isDefinedOutsideOfLoop(acc))
+      return false;
+    ttng::MMAv5PipelineableOperandsHelper helper(
+        mma, forOp, [&](Operation *op) {
+          return schedule.contains(op) &&
+                 schedule[mma].first > schedule[op].first;
+        });
+    return helper.isOperandsStateDetermined;
+  };
+
+  TmemRefills refills;
+  for (Value alloc : allocs) {
+    // A view or escaping use keeps the per-reader lowering.
+    unsigned readers = 0;
+    bool supported = llvm::all_of(alloc.getUses(), [&](OpOperand &use) {
+      auto mma = dyn_cast<ttng::MMAv5OpInterface>(use.getOwner());
+      ++readers;
+      return mma && use.getOperandNumber() == 0 &&
+             canSyncWithRefill(mma, alloc);
+    });
+    if (!supported || readers < 2)
+      continue;
+    auto store = cast<ttng::TMEMStoreOp>(
+        hoistBufferOutOfLoop(forOp, alloc.getDefiningOp(), schedule));
+    refills[store.getDst()] = store;
+  }
+  return refills;
+}
+
 scf::ForOp lowerMMAs(scf::ForOp forOp, CoarseSchedule &schedule) {
   SmallVector<ttng::MMAv5OpInterface> mmas;
   forOp.walk([&](ttng::MMAv5OpInterface mma) { mmas.push_back(mma); });
+  TmemRefills tmemRefills;
+  if (mmas.size() > 1)
+    tmemRefills = hoistSharedTmemOperands(forOp, schedule, mmas);
   for (auto mma : mmas) {
-    forOp = lowerMMA(mma, forOp, schedule);
+    forOp = lowerMMA(mma, forOp, schedule, tmemRefills);
   }
   return forOp;
 }
