@@ -499,11 +499,16 @@ def _ring_keys(q, k_ring, v_ring, table, k_cache, v_cache, g, lo, hi, pages, cl:
         # Every wave is done with the slot the next copy refills (chunk i - 1's); then the pages of chunk i + 3 and
         # chunk i + 2's copies (at pages loaded before chunk i + 1's) go before this chunk's math.
         barrier()
-        pages3 = _load_pages(table, c0 + 3 * BN, hi, cl, KV_PAGE)
-        _issue_kv(k_ring, v_ring, (i + 2) % NBUF, pages, k_cache, v_cache, g, c0 + 2 * BN, hi, cl, KV_PAGE)
-        pages = pages3
-        # Chunk i's group is complete once at most two are outstanding.
-        tlx.async_load_wait_group(2)
+        # Chunk i + 2's copies only if the split has its keys (a one-chunk split has none: they would be clamped
+        # copies the wait below then holds the chunk's math for).
+        if c0 + 2 * BN < hi:
+            pages3 = _load_pages(table, c0 + 3 * BN, hi, cl, KV_PAGE)
+            _issue_kv(k_ring, v_ring, (i + 2) % NBUF, pages, k_cache, v_cache, g, c0 + 2 * BN, hi, cl, KV_PAGE)
+            pages = pages3
+            tlx.async_load_wait_group(2)
+        else:
+            pages = tlx.require_layout(pages, tlx.slice_layout(cl, 1))
+            tlx.async_load_wait_group(0)
         barrier()
         keys = tlx.local_load(tlx.local_trans(tlx.local_view(k_ring, i % NBUF)), layout=k_layout)
         values = tlx.local_load(tlx.local_view(v_ring, i % NBUF), layout=v_layout)

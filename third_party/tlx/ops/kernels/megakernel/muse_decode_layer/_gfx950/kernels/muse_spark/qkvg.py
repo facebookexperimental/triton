@@ -90,10 +90,12 @@ def _put_rows(mb, region: tl.constexpr, out, at):
 
 @triton.jit
 def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.constexpr, RANK: tl.constexpr,
-                     WORLD: tl.constexpr, task):
+                     WORLD: tl.constexpr, task, GATE: tl.constexpr = False, gate_active=False):
     """Qkvg task ``task`` (half ``task % 2`` of K of rows ``16 (task // 2) ..``) as a CTA's first task: its x and
     weight loads go out first; the peers' bases and the launch tag load after x lands (scalar loads: their wait
-    would otherwise hold back the stream at entry). Returns the peers' deltas and the tag (``mailbox.load_peers``,
+    would otherwise hold back the stream at entry). With ``GATE`` (the gate stage starts on the same CTAs, so the
+    CTA's gate task is ``task`` too), the gate task follows where ``gate_active``, on the x rows already in LDS
+    instead of loading them again. Returns the peers' deltas and the tag (``mailbox.load_peers``,
     ``mailbox.launch_tag``) for the CTA's later tasks."""
     R: tl.constexpr = schedule.rows(PLAN)
     blk = task // KSPLIT
@@ -118,6 +120,21 @@ def qkvg_stage_entry(scratch, step, layer, bases, w, a, a_stride, PLAN: tl.const
     out = bf16.gemv(x_smem, tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
     mb = mailbox.Mailbox(scratch, tag, PLAN, mailbox.Peers(deltas, RANK, layer & 1))
     _put_rows(mb, "qkvg", out, half * GATE_ROW + blk * 16)
+    if GATE:
+        if gate_active:
+            g_tiles = bf16.load_weight_tiles(
+                w,
+                nb0=QKV_BLOCKS + blk,
+                K=HIDDEN,
+                kit0=half * KITS,
+                KITS=KITS,
+                SPLIT=8,
+                NW=1,
+                GROUP=1,
+                GROUP_STRIDE=0,
+            )
+            g_out = bf16.gemv(x_smem, g_tiles, FIRST=0, ROWS=R)  # FP32 [RP, 16]
+            _put_rows(mb, "gate", g_out, half * (QKVG - GATE_ROW) + blk * 16)
     return deltas, tag
 
 

@@ -203,9 +203,24 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     tl.static_assert(not BF16_EXPERTS, "the TLX layer covers the MXFP4 experts")
     (w_qkvg, a_in, seq_len, slot, page_table, table_stride, k_cache, v_cache, cos_sin, w_o, h_in, alpha1, beta1,
      pre_gain) = attn_ops
+    # A CTA's first qkvg task loads the peers' bases itself, behind its first weight loads (qkvg_stage_entry). Where
+    # the gate stage starts on the same CTAs (the same task index and K half: sliding layers), the gate task follows
+    # at once and reuses the qkvg task's x rows in LDS (qkvg_stage_entry's GATE): the same values, weights and GEMV.
+    GATE_AFTER_QKV: tl.constexpr = schedule.has_stage(PLAN, "gate") and (schedule.stage_base(PLAN, "gate")
+                                                                         == schedule.stage_base(PLAN, "qkvg"))
+    if GATE_AFTER_QKV:
+        # False, as a tensor: the qkvg branch below sets a tensor (a CTA past the qkvg tasks runs its gate task later).
+        gate_done = tl.program_id(0) < 0
     task, active = schedule.stage_task(PLAN, "qkvg")
     if active:
-        deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD, task)
+        if GATE_AFTER_QKV:
+            _, gate_active = schedule.stage_task(PLAN, "gate")  # the CTA's gate task is task: the same base
+            deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
+                                                task, GATE=True, gate_active=gate_active)
+            gate_done = gate_active
+        else:
+            deltas, tag = qkvg.qkvg_stage_entry(scratch, step, layer, bases, w_qkvg, a_in, HIDDEN, PLAN, RANK, WORLD,
+                                                task)
     else:
         deltas = mailbox.load_peers(bases, RANK, layer & 1, WORLD).deltas
         tag = mailbox.launch_tag(step, layer)
@@ -216,9 +231,14 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         code_warm.code_warm_stage(task, schedule.stage_tasks(PLAN, "code"), scratch, code_offset, code_quads)
     (router_w, router_bias, w_pool, w13, w13s, s13_we, s13_se, s13_lin, s13_nb, w2, w2s, s2_we, s2_se, s2_lin, s2_nb,
      pre_exp_gain, pen_gain, w_post, post_gain, alpha2, beta2, in_gain, h_next, a_out) = moe_ops
-    task, active = schedule.stage_task(PLAN, "gate")
-    if active:
-        qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
+    if GATE_AFTER_QKV:
+        task, active = schedule.stage_task(PLAN, "gate")
+        if active & (gate_done == 0):
+            qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
+    else:
+        task, active = schedule.stage_task(PLAN, "gate")
+        if active:
+            qkvg.gate_stage(mb, task, w_qkvg, a_in, HIDDEN)
     G: tl.constexpr = schedule.grid(PLAN)
     attn_task, attn_rounds = schedule.stage_rounds(PLAN, "attn")
     for i in range(attn_rounds):

@@ -1123,6 +1123,14 @@ class Mailbox:
         return tlx.buffer_load(self.words(region), index, cache=".cv")
 
     @triton.jit
+    def load_words_to_local(self, dest, region: tl.constexpr, index):
+        """:meth:`load_words` straight into the LDS buffer ``dest`` (direct-to-LDS buffer loads past the caches,
+        ``sc0 sc1``): no registers, no LDS store pass. ``index`` has ``dest``'s shape and an explicit layout whose
+        lanes run along ``dest``'s rows. The caller commits and waits (``tlx.async_load_commit_group``,
+        ``tlx.async_load_wait_group``) and meets at a barrier before reading ``dest``."""
+        tlx.buffer_load_to_local(dest, self.words(region), index, cache_modifier=".cv")
+
+    @triton.jit
     def poll(self, region: tl.constexpr, index):
         """A poll of a peer region is system scope (``sc0 sc1``)."""
         return _payload(_poll_n(self.scratch + self._base(region) + index, self.tag, 1, _scope(self.plan, region)))

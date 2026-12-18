@@ -25,7 +25,7 @@ import triton.language.extra.tlx as tlx
 from . import mx
 from . import schedule
 from ._tlx import barrier, linear_layout, next_pow2, shared
-from .glayouts import blocked, pin
+from .glayouts import blocked, pin, sliced
 
 KITER = tl.constexpr(32)  # K values per MFMA
 
@@ -325,15 +325,21 @@ def load_word_rows(mb, region: tl.constexpr, flags: tl.constexpr, FLAGS: tl.cons
     # No load may issue before every wave's poll returned.
     barrier()
     G: tl.constexpr = _poll_group_rows(RP, KP, tlx.num_warps())
-    p = pin(tl.arange(0, G * KP * 16), LANES)
-    at = p % (KP * 16)
-    word = tl.minimum(at, KS // 2 - 1)
     stride: tl.constexpr = schedule.row_pairs(mb.plan)
     words = _word_rows_smem(RP, KP)
+    # A group's [G, KP * 16] words straight into its LDS rows (direct-to-LDS buffer loads: no VGPR copy and no
+    # ds_write pass; the same words in the same LDS places). Lanes along a row, so each wave's load writes 64
+    # consecutive words (256 bytes, inside one row: a row's padding follows its KP * 16 words). All groups issue
+    # back to back, then one wait.
+    tl.static_assert(KS // 2 == KP * 16)
+    OL: tl.constexpr = blocked([1, 1], [1, 64], [1, tlx.num_warps()], [1, 0])
+    col = pin(tl.arange(0, KP * 16), sliced(0, OL))[None, :]
     for g in tl.static_range(RP // G):
-        row = tl.minimum(g * G + p // (KP * 16), R - 1)
-        got = mb.load_words(region, 2 * row * stride + word)
-        _store_word_rows(words, tl.where(at < KS // 2, got, 0), g, G, RP, KP)
+        r = pin(tl.minimum(g * G + tl.arange(0, G), R - 1), sliced(1, OL))[:, None]
+        dest = words if G == RP else tlx.local_slice(words, [g * G, 0], [G, KP * 16])
+        mb.load_words_to_local(dest, region, pin(2 * r * stride + col, OL))
+    tlx.async_load_commit_group()
+    tlx.async_load_wait_group(0)
     barrier()
     return _bf16_rows_view(words, RP, KP)
 
