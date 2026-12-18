@@ -287,6 +287,58 @@ def _poll_dtypes(G, P):
                                     (tl.int64, tl.int64, tl.int32))
 
 
+# A flag poll on the scalar path. A vector poll's ``s_waitcnt vmcnt(0)`` also waits for every vector load
+# issued before it (vmcnt retires in issue order), e.g. ex1's first weights. Scalar loads count in lgkmcnt, so this
+# poll leaves those loads in flight. ``glc`` bypasses the scalar cache; the mailbox is uncached memory.
+@triton.constexpr_function
+def _sflags_asm(FPW, N):
+    """Each wave polls ``FPW`` of ``N`` contiguous flag pairs (from pair ``start``): wave w's ``(w FPW + k) mod N``.
+    Operands: outputs $0 .. $FPW-1 (tags), $FPW (byte offset), $FPW+1 (retries); inputs base, start, tag, tid."""
+    FPW, N = int(FPW), int(N)
+    t = [f"${k}" for k in range(FPW)]
+    off, ret = f"${FPW}", f"${FPW + 1}"
+    base, start, tag, tid = (f"${FPW + 2 + k}" for k in range(4))
+    lines = [
+        f"v_readfirstlane_b32 {off}, {tid}", f"s_lshr_b32 {off}, {off}, 6", f"s_mul_i32 {off}, {off}, {FPW}",
+        f"s_and_b32 {off}, {off}, {N - 1}", f"s_add_u32 {off}, {off}, {start}", f"s_lshl_b32 {off}, {off}, 3",
+        f"s_mov_b32 {ret}, 0", "1:"
+    ]
+    lines += [f"s_load_dword {t[k]}, {base}, {off} offset:{8 * k + 4} glc" for k in range(FPW)]
+    lines += ["s_waitcnt lgkmcnt(0)"]
+    for k in range(FPW):
+        lines += [f"s_cmp_lg_u32 {t[k]}, {tag}", "s_cbranch_scc1 4f"]
+    lines += [
+        "s_branch 2f", "4:", f"s_add_u32 {ret}, {ret}, 1", f"s_cmp_gt_u32 {ret}, {MAX_RETRIES}", "s_cbranch_scc1 3f",
+        "s_sleep 1", "s_branch 1b", "3:", "s_trap 2", "2:"
+    ]
+    return "\n".join(lines)
+
+
+@triton.constexpr_function
+def _sflags_constraints(FPW):
+    return ",".join(["=&s"] * (int(FPW) + 2) + ["s", "s", "s", "v"]) + ",~{scc}"
+
+
+@triton.constexpr_function
+def _sflags_fpw(N, NW):
+    N, NW = int(N), int(NW)
+    assert N & (N - 1) == 0, "N: a power of two"
+    return max(1, N // NW)
+
+
+@triton.jit
+def poll_flags_scalar(flags, start, N: tl.constexpr, tag):
+    """Spin until the ``N`` contiguous flag pairs ``start ..`` at ``flags`` (a uniform pair pointer) carry
+    ``tag``; each wave polls its share with scalar loads (no vector memory op, no ``vmcnt`` wait). The caller's barrier
+    then makes every wave's share the CTA's."""
+    FPW: tl.constexpr = _sflags_fpw(N, tlx.num_warps())
+    tid = lanes()
+    args = (flags.to(tl.int64) + tl.zeros(tid.shape, tl.int64), start + tl.zeros(tid.shape, tl.int32),
+            tag + tl.zeros(tid.shape, tl.int32), tid)
+    tl.inline_asm_elementwise(_sflags_asm(FPW, N), _sflags_constraints(FPW), args, dtype=(tl.int32, ) * (FPW + 2),
+                              is_pure=False, pack=1)
+
+
 @triton.constexpr_function
 def _pairs_per_thread(numel, num_warps):
     return max(1, numel // (64 * num_warps))
@@ -956,6 +1008,13 @@ class Mailbox:
         every thread polling the pairs its registers hold."""
         return _payload(
             _poll_n(self.scratch + self._base(region) + index, self.tag, 1, _scope(self.plan, region), LAYOUT))
+
+    @triton.jit
+    def poll_flags_scalar(self, region: tl.constexpr, start, N: tl.constexpr):
+        """:func:`poll_flags_scalar` of the ``N`` contiguous flag pairs ``start ..`` of local region ``region``
+        (agent-scope puts into this rank's uncached mailbox)."""
+        tl.static_assert(not schedule.is_peer(self.plan, region), "poll_flags_scalar is local")
+        poll_flags_scalar(self.scratch + self._base(region), start, N, self.tag)
 
     @triton.jit
     def poll_waves(self, region: tl.constexpr, index, spin):

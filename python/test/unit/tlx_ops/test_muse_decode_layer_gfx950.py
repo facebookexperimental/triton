@@ -1206,12 +1206,13 @@ def _expert_count_worker(rank, world, port, cases):
 
 # (width, distinct experts U of the launch), and the ex2 lanes' slots each one targets. Four rows pick 32 experts at
 # most. Up to 8 rows (one batch a lane):
-#   (4, 16): two slots a lane, in the plain order. (8, 20): the plain order, three slots on lanes 0-3, two on 4-7.
-#   (4, 32): four slots a lane. (8, 33), (8, 44): slots by readiness.
+#   (4, 16): every lane on the two-position path (two slots in the plain order). (8, 20): lanes 4-7 on it, lanes 0-3
+#   (three slots) on the full one. (4, 32): four slots a lane. (8, 33), (8, 44): slots by readiness.
 # 16 rows (a second batch of a lane's slots past 64 distinct experts; the short one, EX2_TAIL, for up to two slots):
-#   (16, 8): no second batch. (16, 65): one second-batch slot, on lane 7 (up to 72, the lanes are reversed): the short
-#   batch. (16, 72): one on every reversed lane: the short batch. (16, 80): two on every lane: the short batch.
-#   (16, 84): three on lanes 0-3 (the whole batch), two on lanes 4-7 (the short batch).
+#   (16, 8): no second batch. Up to 16 second-batch slots, the rebalance gives them to 8 - ceil((U - 64) / 4) lanes:
+#   (16, 65) one slot to one of seven (the one-slot gather); (16, 72) eight to six (the one-slot gather on four, the
+#   short batch on two); (16, 80) sixteen to four (the whole batch). (16, 84): 20 slots, no rebalance: the short batch
+#   on four lanes, the whole batch on four.
 #   (16, 96), (16, 97): the whole batch on every lane; ex1's 512 tail items in pairs (EX1_PAIR_MAX), 528 in the plain
 #   order.
 _EXPERT_COUNTS = ((4, 16), (4, 32), (8, 20), (8, 33), (8, 44), (16, 8), (16, 65), (16, 72), (16, 80), (16, 84),

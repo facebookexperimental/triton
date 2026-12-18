@@ -21,6 +21,23 @@ same values bit for bit:
 * ex1's first tile's second K quarter goes straight to an LDS stash (direct-to-LDS buffer loads) with the first
   quarter's register loads, before the A operand's poll, so two quarters of a CTA's w13 (not one) stream in between
   the union and the xq rows' arrival (:func:`ex1_first`).
+* h1 is slot-major: slot ``s``'s RP rows of H1_WORDS pairs are one contiguous block in row ``s // LANES``'s h1, at
+  ``(s % LANES) RP H1_WORDS`` (a scalar base, :func:`_h1s_base`), with a ready hint a slot and item in ``h1f``.
+  ex2's second-batch slots (past 64 distinct experts) go to the lanes in the reverse of EX1_PAIR_ORDER, so the lanes
+  whose CTAs run the paired tail tiles (and end ex1 last) get them last; a lane gathers them after a pre-poll of their
+  hints, only as many as it has.
+* ex1 takes its row picks from a packed slot table: the union's slot table is packed once before ex1's xq wait
+  (:func:`ex1_pack_union`, stored in LDS as ``[rows, picks]``), and ex1's epilogue takes an item's ``[M_DUP]`` row
+  picks from it as one vector in ``L_W8``'s rows (:func:`_packed_row_picks`, a lane-local reduction) instead of 16
+  scalar extractions a call and four calls a tile: no layout conversion in ex1's loop, and the scale bytes' puts use
+  ``L_W8`` too. ex2 reads a register copy of the packed table (:func:`ex2_packed_union`).
+* ex2's gathers store the A operand's scale bytes into LDS as bytes, through the buffer's uint8 view, not packed into
+  words first (two splits and two layout conversions).
+* ex2's second batch is rebalanced off the lanes of the paired tail tiles: at 65 .. 80 distinct experts U (up to 16
+  second-batch slots), it skips the lanes whose CTAs run ex1's tail tiles: pair positions in EX1_PAIR_ORDER below
+  K = ceil((U - 64) / 4), 8 (U - 64) CTAs, whose ex1 ends last. The other lanes, q = 7 - pair position < R = 8 - K,
+  take the U - 64 slots as receiver r = (q + R - 1) mod R (q 0, the latest-starting of them, last): position j is
+  slot 64 + r + R j. The first batch is unchanged.
 
 Layouts are pinned (``glayouts.G``): ``cvt(x, L)`` re-lays out ``x`` (``pin(tlx.release_layout(x), L)``) and
 ``ar(n, L)`` is an ``arange`` in ``L``. ``tl.inline_asm_elementwise`` needs one shape for all of its operands, so the
@@ -37,7 +54,7 @@ import triton.language.extra.tlx as tlx
 from triton.experimental.gluon.language.amd.cdna4 import get_mfma_scale_layout
 
 from .. import mx, schedule
-from .._tlx import barrier, shared
+from .._tlx import barrier, lanes, shared
 from ..glayouts import G, local_load, pin
 from .moe_tail import RZ_ROW_WORDS
 from .widths import ksplit, partials_in_rz, slots_by_readiness, wide
@@ -73,6 +90,7 @@ H1_BF16_WORDS = tl.constexpr(256)
 EX2_TASKS = tl.constexpr(256)  # LANES * NB2 // EX2_BLOCKS
 SLT_WORDS = tl.constexpr(128 + 128 * 16)
 XQ_GROUPS = tl.constexpr(8)  # xq row groups: one row a group up to 8 rows
+REBALANCE_MAX_SLOTS = tl.constexpr(16)  # up to 16 second-batch slots (the second-batch rebalance)
 # Paired tail tiles: past 8 rows, ex1 runs its tail items (>= EX1_HEAD_ITEMS: the second batch's slots) in full
 # two-item tiles on P = ceil(T / 2) CTAs (T tail items, up to EX1_PAIR_MAX), not a half-empty tile on each of T CTAs;
 # the CTAs ranked by EX1_PAIR_ORDER (nibble g: the position of CTA group g, 32 CTAs a group; in position order the
@@ -104,6 +122,16 @@ def regions(rows):
     ) + p1 + (
         ("h1", k * max(int(H1_WORDS), int(H1_BF16_WORDS))),
         ("rr", int(WORLD) * k * int(OWNED_OUT) // 2),
+    ) if not wide(rows) else (
+        ("slt", int(SLT_WORDS) // 2),
+        ("sltf", 1),
+        ("xq", int(KSPLIT) * int(XQ_QUARTER_WORDS) // 2),
+        ("xqf", int(KSPLIT) * int(XQ_GROUPS)),
+        # Slot-major h1: row q's h1 holds slots LANES q .. LANES q + 7, RP rows of H1_WORDS pairs each; h1f their
+        # items' hints.
+        ("h1", int(LANES) * (1 << (rows - 1).bit_length()) * int(H1_WORDS)),
+        ("h1f", int(LANES) * int(NB64)),
+        ("rr", int(WORLD) * k * int(OWNED_OUT) // 2),
     )
 
 
@@ -123,8 +151,10 @@ def stages(bases, rows, exr_parts, bf16_experts):
         slt, xq, ex1, ex2 = placement(bases, ("slt", "xq", "ex1", "ex2"))
         return (
             Stage("xq", xq_tasks(rows), xq, reads=("cg", ), writes=("xq", "xqf")),
-            Stage("ex1", int(EX1_TASKS), ex1, reads=("xq", "xqf", "route"), writes=("h1", )),
-            Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1"), writes=("rr", "rz")),
+            Stage("ex1", int(EX1_TASKS), ex1, reads=("xq", "xqf", "route"),
+                  writes=("h1", ) + (("h1f", ) if wide(rows) else ())),
+            Stage("ex2", int(EX2_TASKS), ex2, reads=("route", "h1") + (("h1f", ) if wide(rows) else ()),
+                  writes=("rr", "rz")),
         )
     if exr_parts not in (1, 2, int(EXR_PARTS)):
         raise ValueError(f"exr parts: 1, 2 or {int(EXR_PARTS)}, got {exr_parts}")
@@ -207,6 +237,28 @@ L_EP2 = tl.constexpr(G(gl.BlockedLayout([1, 1], [16, 4], [1, NW], [0, 1])))
 def _table_layout(RP):
     """``[pick, row]`` of the slot table: a pick's row picks in its lane's registers."""
     return _b([1, int(RP)], [64, 1], [NW, 1], [1, 0])
+
+
+@triton.constexpr_function
+def _packed_table_layout(RP):
+    """The packed slot table's layout ``[128 picks, RP rows]`` (:func:`ex1_pack_union`): 16 picks a thread x 8 lanes;
+    rows on lanes 8 .. 63 and the warps, as ``_sl(1, L_W8)`` holds ``M_DUP`` rows (its reduction over picks: in a
+    warp, already in that layout)."""
+    return _b([16, 1], [8, 8], [1, NW], [0, 1])
+
+
+@triton.constexpr_function
+def _packed_table_rows_layout(NP):
+    """The packed slot table as ``[16 rows, NP picks]``, as its LDS copy is loaded: L_W8 with 16 picks a thread (rows
+    on lanes 8 .. 63 and the warps)."""
+    return _b([1, int(NP) // 8], [8, 8], [NW, 1], [1, 0])
+
+
+@triton.constexpr_function
+def _s2_layout(packed):
+    """ex1's scale-byte puts' layout: ``L_W8``, as the words' picks, with row picks from the packed slot table
+    (``packed``), else ``L_S2``."""
+    return L_W8.value if packed else L_S2.value
 
 
 @triton.constexpr_function
@@ -489,6 +541,54 @@ def _row_picks(union, expert, R: tl.constexpr):
     return picks
 
 
+@triton.jit
+def ex1_pack_union(union):
+    """The union with its slot table packed for ex1's epilogue (past 8 rows): each entry ``(pick + 1) << 16 |
+    key`` (key: the pick's expert if it owns it, else 511, which matches no expert nor -1), in
+    :func:`_packed_table_layout`, stored once to LDS as ``[rows, picks]``."""
+    ids, owner, slot, count, table = union
+    NP: tl.constexpr = table.shape[0]
+    RP: tl.constexpr = table.shape[1]
+    tl.static_assert(NP == 128 and RP == M_DUP, "the packed slot table: 16 rows of 8 picks")
+    TW: tl.constexpr = _packed_table_layout(RP)
+    key = cvt(tl.where(owner > 0, ids, 511), _sl(1, TW))
+    w = pin(((cvt(table, TW) + 1) << 16) | pin(tl.broadcast_to(key[:, None], [NP, RP]), TW), TW)
+    # [rows, picks] in LDS, once; every wave's stores visible before ex1's first load
+    tsm = tlx.local_view(tlx.local_alloc((RP, NP), tl.int32, 1), 0)
+    tlx.local_store(tsm, cvt(tl.trans(w), _packed_table_rows_layout(NP)))
+    barrier()
+    return ids, owner, slot, count, tsm
+
+
+@triton.jit
+def _rows_t(union):
+    """The packed slot table ``[rows, picks]`` from LDS in :func:`_packed_table_rows_layout`."""
+    tsm = union[4]
+    return local_load(tsm, _packed_table_rows_layout(tsm.shape[1]))
+
+
+@triton.jit
+def ex2_packed_union(union):
+    """After ex1's tile loop: the packed slot table from LDS into registers (``_packed_table_rows_layout``), then one
+    CTA barrier; ex2 reads only this copy. So ex2 never reads the table's LDS, and no wave starts ex2's LDS writes (some
+    of which reuse ex1's A operand and weight ring) while another wave is still in ex1. The copy lives from ex1's end
+    into ex2's head only, not across ex1."""
+    wt = _rows_t(union)
+    barrier()
+    return union[0], union[1], union[2], union[3], wt
+
+
+@triton.jit
+def _packed_row_picks(wt, expert):
+    """Row ``r``'s pick of ``expert`` (-1: none) for every row ``r``, from :func:`_rows_t`'s packed slot table:
+    ``[M_DUP]`` in ``_sl(1, _packed_table_rows_layout)`` (``_sl(1, L_W8)``)."""
+    # wt is _rows_t's local_load, already in _packed_table_rows_layout, and these elementwise ops keep it: no pins. The
+    # TLX layout verifier stops at its layout reconciliation iteration limit when they re-pin it (at 16 rows). #6535
+    # fixes this; this workaround can go when #6535 lands.
+    hit = (wt & 0xFFFF) == expert
+    return tl.max(tl.where(hit, (wt >> 16) - 1, -1), axis=1)
+
+
 # ---------------------------------------------------------------------------------------------------- MFMA
 @triton.jit
 def _w_offset(w_expert_off, k_pack, n_col, n_phys):
@@ -721,8 +821,13 @@ def ex1_xq(mb):
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     NG: tl.constexpr = RP // xq_rows(R)
-    f = ar(KSPLIT * XQ_GROUPS, L_LANES)
-    mb.poll_pinned("xqf", (f // XQ_GROUPS) * XQ_GROUPS + tl.minimum(f % XQ_GROUPS, NG - 1), L_LANES)
+    if NG == XQ_GROUPS:
+        # The flags polled on the scalar path, so the poll does not wait for the first weight loads ex1 issued before
+        # it: a vector poll's vmcnt(0) would retire them first (vmcnt counts in issue order).
+        mb.poll_flags_scalar("xqf", 0, KSPLIT * XQ_GROUPS)  # every flag, contiguous (NG == XQ_GROUPS)
+    else:
+        f = ar(KSPLIT * XQ_GROUPS, L_LANES)
+        mb.poll_pinned("xqf", (f // XQ_GROUPS) * XQ_GROUPS + tl.minimum(f % XQ_GROUPS, NG - 1), L_LANES)
     tl.debug_barrier()
     PW: tl.constexpr = K_SLICE // 8  # packed words a quarter
     SW: tl.constexpr = K_SLICE // 128  # scale words a quarter
@@ -826,7 +931,7 @@ def _ex1_picks(union, expert, R: tl.constexpr, L: tl.constexpr):
 
 
 @triton.jit
-def _ex1_epilogue(mb, union, q, ea, ja, eb, jb):
+def _ex1_epilogue(mb, union, q, ea, ja, eb, jb, sa=None, sb=None):
     """The two items' K sums (the four quarters in order, from zero, as exr summed ex1's partials), SiLU(gate) * up
     and its MXFP4 quantization, put in ``h1`` of every row that picked the item's expert: its 4 words at
     ``4 block``, its scale byte at word ``INTER // 8 + block``."""
@@ -839,24 +944,69 @@ def _ex1_epilogue(mb, union, q, ea, ja, eb, jb):
     packed, scales = _quantize_tile(inter)
     WPI: tl.constexpr = ITEM_N // 16  # h1 words an item (32 FP4 values)
     words = cvt(_words(packed), L_W8)  # [M_DUP, 2 WPI]: item a's words, then item b's
-    LS: tl.constexpr = L_S2
-    ka = pin(_ex1_picks(union, ea, R, _sl(1, L_W8))[:, None], L_W8)
-    kb = pin(_ex1_picks(union, eb, R, _sl(1, L_W8))[:, None], L_W8)
+    LS: tl.constexpr = _s2_layout(wide(R))
+    if wide(R):
+        # The packed slot table from LDS (once an epilogue), each item's row picks a lane-local reduction in L_W8's
+        # rows: no layout conversion
+        wt = _rows_t(union)
+        m4 = ar(M_DUP, _sl(1, L_W8))
+        ka = pin(tl.where(m4 < R, cvt(_packed_row_picks(wt, ea), _sl(1, L_W8)), -1)[:, None], L_W8)
+        kb = pin(tl.where(m4 < R, cvt(_packed_row_picks(wt, eb), _sl(1, L_W8)), -1)[:, None], L_W8)
+        ka2 = ka
+        kb2 = kb
+    else:
+        ka = pin(_ex1_picks(union, ea, R, _sl(1, L_W8))[:, None], L_W8)
+        kb = pin(_ex1_picks(union, eb, R, _sl(1, L_W8))[:, None], L_W8)
     m = pin(ar(M_DUP, _sl(1, L_W8))[:, None], L_W8)
     c = pin(ar(2 * WPI, _sl(0, L_W8))[None, :], L_W8)
     hb = pin(c >= WPI, L_W8)
     k = pin(tl.where(hb, kb, ka), L_W8)
-    at = pin(k * H1_WORDS + tl.where(hb, jb * WPI + c - WPI, ja * WPI + c), L_W8)
-    mb.put("h1", pin(pin(mb.row_offset(m), L_W8) + at, L_W8), words, mask=pin(k >= 0, L_W8))
+    if wide(R):
+        # Slot-major h1: item a's (b's) words at its slot's block, row m, the same mask (the rows that picked it).
+        # The caller passes the items' slots (item // NB64).
+        ha = _h1s_base(mb, sa)
+        hbb = _h1s_base(mb, sb)
+        base = pin(tl.where(hb, hbb, ha), L_W8)
+        at = pin(base + m * H1_WORDS + tl.where(hb, jb * WPI + c - WPI, ja * WPI + c), L_W8)
+        mb.put("h1", at, words, mask=pin(k >= 0, L_W8))
+    else:
+        at = pin(k * H1_WORDS + tl.where(hb, jb * WPI + c - WPI, ja * WPI + c), L_W8)
+        mb.put("h1", pin(pin(mb.row_offset(m), L_W8) + at, L_W8), words, mask=pin(k >= 0, L_W8))
     sc = cvt(scales.to(tl.int32), LS)  # [M_DUP, 2]: item a's scale byte, item b's
-    ka2 = pin(_ex1_picks(union, ea, R, _sl(1, LS))[:, None], LS)
-    kb2 = pin(_ex1_picks(union, eb, R, _sl(1, LS))[:, None], LS)
+    if not wide(R):
+        ka2 = pin(_ex1_picks(union, ea, R, _sl(1, LS))[:, None], LS)
+        kb2 = pin(_ex1_picks(union, eb, R, _sl(1, LS))[:, None], LS)
     m2 = pin(ar(M_DUP, _sl(1, LS))[:, None], LS)
     c2 = pin(ar(2, _sl(0, LS))[None, :], LS)
     hb2 = pin(c2 > 0, LS)
     k2 = pin(tl.where(hb2, kb2, ka2), LS)
-    at2 = pin(k2 * H1_WORDS + INTER // 8 + tl.where(hb2, jb, ja), LS)
-    mb.put("h1", pin(pin(mb.row_offset(m2), LS) + at2, LS), sc, mask=pin(k2 >= 0, LS))
+    if wide(R):
+        base2 = pin(tl.where(hb2, _h1s_base(mb, sb), _h1s_base(mb, sa)), LS)
+        at2 = pin(base2 + m2 * H1_WORDS + INTER // 8 + tl.where(hb2, jb, ja), LS)
+        mb.put("h1", at2, sc, mask=pin(k2 >= 0, LS))
+        # The items' ready hints (after their data puts; a throttle only: ex2 still polls every pair): one pair
+        # an item, at h1f of its slot's row, (slot % LANES) NB64 + block; only second-batch slots (>= 64), the only
+        # ones ex2 pre-polls.
+        s2 = pin(tl.where(hb2, sb, sa), LS)
+        e2 = pin(tl.broadcast_to(tl.where(hb2, eb, ea), [M_DUP, 2]), LS)
+        hat = pin(
+            tl.broadcast_to(
+                mb.row_offset(tl.maximum(s2, 0) // LANES) + (tl.maximum(s2, 0) % LANES) * NB64 + tl.where(hb2, jb, ja),
+                [M_DUP, 2]), LS)
+        mb.put("h1f", hat, pin(tl.full([M_DUP, 2], 1, tl.int32), LS), mask=pin(
+            (m2 == 0) & (e2 >= 0) & (s2 >= EX2_GATHER * LANES), LS))
+    else:
+        at2 = pin(k2 * H1_WORDS + INTER // 8 + tl.where(hb2, jb, ja), LS)
+        mb.put("h1", pin(pin(mb.row_offset(m2), LS) + at2, LS), sc, mask=pin(k2 >= 0, LS))
+
+
+@triton.jit
+def _h1s_base(mb, s):
+    """Pair offset (from h1's row 0) of slot ``s``'s block in the slot-major h1: row ``s // LANES``'s h1,
+    ``(s % LANES) RP H1_WORDS`` in (a slot of -1: slot 0's, masked by its caller)."""
+    RP: tl.constexpr = _next_pow2(schedule.rows(mb.plan))
+    s0 = tl.maximum(s, 0)
+    return mb.row_offset(s0 // LANES) + (s0 % LANES) * (RP * H1_WORDS)
 
 
 # The stash copy's offsets: a thread's 16 K bytes of one column, lanes 4 K quads then 16 columns, warps along the
@@ -1004,6 +1154,16 @@ def _ex1_tile(union, g, items, task, rank, P):
 
 
 @triton.jit
+def _ex1_tile_slots(g, task, rank, P):
+    """The slots of :func:`_ex1_tile`'s two items (its ``ia``, ``ib`` over NB64), without the union (for the
+    slot-major h1)."""
+    tail = g >= EX1_HEAD_ITEMS
+    ia = tl.where(tail, g - task + rank, g)
+    ib = tl.where(tail, ia + P, g + EX1_TASKS)
+    return ia // NB64, ib // NB64
+
+
+@triton.jit
 def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride_slin, stride_snb):
     """Ex1 task ``task``: items ``task``, ``task + EX1_TASKS``, .. (:func:`_ex1_item`) two at a time in one
     ``BLOCK_N`` tile, each over the whole K in four quarters (the next quarter's weights issued before this one's
@@ -1073,7 +1233,7 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
                 nb, njb = _ex1_item(union, task + 3 * EX1_TASKS, items)
                 nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
                 q += (_mma_quarter(p_smem, s_smem, tiles, 3), )
-                _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
+                _ex1_epilogue(mb, union, q, ea, ja, eb, jb, task // NB64, (task + EX1_TASKS) // NB64)
                 ea, ja, eb, jb = na, nja, nb, njb
             g0 = task + 2 * EX1_TASKS
         # Paired tail tiles: a CTA runs its tail tile iff rank < P (its plain item task + 1024 may be past items), and
@@ -1093,7 +1253,8 @@ def ex1_stage(mb, task, a, union, first, w13, w13s, stride_we, stride_se, stride
                     na, nja, nb, njb = _ex1_tile(union, g + 2 * EX1_TASKS, items, task, rank, P)
                     nxt = _load_b2(w13, w13s, na, nja, nb, njb, stride_we, stride_se, stride_slin, stride_snb, 0, KT)
                 q += (_mma_quarter(p_smem, s_smem, tiles, k), )
-            _ex1_epilogue(mb, union, q, ea, ja, eb, jb)
+            sa, sb = _ex1_tile_slots(g, task, rank, P)
+            _ex1_epilogue(mb, union, q, ea, ja, eb, jb, sa, sb)
             ea, ja, eb, jb = na, nja, nb, njb
 
 
@@ -1120,8 +1281,9 @@ def ex1k_xq(mb, task):
     RP: tl.constexpr = _next_pow2(R)
     NG: tl.constexpr = RP // xq_rows(R)
     ks = task % KSPLIT
-    f = ar(XQ_GROUPS, L_LANES)
-    mb.poll_pinned("xqf", ks * XQ_GROUPS + tl.minimum(f, NG - 1), L_LANES)
+    # On the scalar path, as in :func:`ex1_xq`: the poll does not wait for the weight loads issued before it.
+    # The quarter's NG flags: wave w polls flag ks * XQ_GROUPS + w mod NG (``_sflags_asm``).
+    mb.poll_flags_scalar("xqf", ks * XQ_GROUPS, NG)
     tl.debug_barrier()
     PW: tl.constexpr = K_SLICE // 8
     SW: tl.constexpr = K_SLICE // 128
@@ -1266,7 +1428,7 @@ def ex2_issue(mb, task, active, expert, w2, w2s, stride_we, stride_se, stride_sl
 
 @triton.jit
 def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr, K0: tl.constexpr = 0,
-                     BY_READINESS: tl.constexpr = False):
+                     BY_READINESS: tl.constexpr = False, STEP=None):
     """The A operand of the lane's ``S`` slots: their ``h1`` rows polled and stored to LDS, ``M_DUP`` MFMA rows a
     slot. With ``KEEP_PICKS`` (past one row) it also returns the slots' row picks in LDS, ``int32 [S, 16]``: row ``k``
     slot ``lane + 8 (K0 + k)``, column ``r`` row ``r``'s pick of its expert or -1. ``K0``: the first slot is the
@@ -1274,6 +1436,8 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     ids, owner, slot, count, table = union
+    if wide(R):
+        table = (tl.trans(table) >> 16) - 1  # ex2_packed_union's register copy ([rows, picks]): its pick
     L3: tl.constexpr = _l3(RP)
     PLs: tl.constexpr = _sl(0, _sl(2, L3))
     NP: tl.constexpr = table.shape[0]
@@ -1286,12 +1450,13 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
         want = pin(tl.broadcast_to(_lane_slot(lane, K0 + j, count), SH), L3)
         want = pin(tl.where(want >= 0, want, _lane_slot(lane, 0, count)), L3)
     else:
-        want = pin(tl.broadcast_to(_p2(lane, K0 + j, K0), SH), L3)
+        want = pin(tl.broadcast_to(_p2(lane, K0 + j, K0, STEP), SH), L3)
         want = pin(tl.where(want < count, want, lane), L3)
-    own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
-    mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
+    # Owner and slot as one value, the slot of an owner pick, else -1 (``want`` >= 0 never matches it): one union
+    # layout conversion less, and the hit is one compare. The same picks.
+    meta = pin(tl.broadcast_to(cvt(tl.where(owner > 0, slot, -1), PLs)[None, :, None], SH), L3)
     t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
-    hit = pin((own > 0) & (mine == want), L3)
+    hit = pin(meta == want, L3)
     TP: tl.constexpr = _sl(1, L3)
     picks = pin(tl.max(pin(tl.where(hit, t3, -1), L3), axis=1), TP)  # [S, RP]
     if KEEP_PICKS:
@@ -1300,7 +1465,7 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
         if BY_READINESS:
             valid = pin(_lane_slot(lane, K0 + ks, count) >= 0, TP)
         else:
-            valid = pin(_p2(lane, K0 + ks, K0) < count, TP)
+            valid = pin(_p2(lane, K0 + ks, K0, STEP) < count, TP)
         tlx.local_store(tlx.local_slice(picks_smem, [0, 0], [S, RP]), pin(tl.where(valid, picks, -1), TP))
         # MFMA rows past the launch's rows: no pick, in power-of-two blocks [RP, 2 RP), [2 RP, 4 RP), ..
         for k in tl.static_range(4):
@@ -1326,25 +1491,45 @@ def _ex2_gather_lane(mb, union, lane, S: tl.constexpr, KEEP_PICKS: tl.constexpr,
     SH_S: tl.constexpr = [S, RP, NB64]
     v = pin(tl.broadcast_to(ar(INTER // 8, _sl(0, _sl(1, WL)))[None, None, :], SH_W), WL)
     b = pin(tl.broadcast_to(ar(NB64, _sl(0, _sl(1, SL)))[None, None, :], SH_S), SL)
-    row_w = pin(tl.broadcast_to(cvt(row, _sl(2, WL))[:, :, None], SH_W), WL)
-    pick_w = pin(tl.broadcast_to(cvt(pick, _sl(2, WL))[:, :, None], SH_W), WL)
-    routed_w = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, WL))[:, :, None], SH_W), WL) > 0
-    row_s = pin(tl.broadcast_to(cvt(row, _sl(2, SL))[:, :, None], SH_S), SL)
-    pick_s = pin(tl.broadcast_to(cvt(pick, _sl(2, SL))[:, :, None], SH_S), SL)
-    routed_s = pin(tl.broadcast_to(cvt(routed.to(tl.int32), _sl(2, SL))[:, :, None], SH_S), SL) > 0
-    got = mb.poll_pinned("h1", mb.row_offset(row_w) + pick_w * H1_WORDS + v, WL)
-    sc = mb.poll_pinned("h1", mb.row_offset(row_s) + pick_s * H1_WORDS + INTER // 8 + b, SL)
+    # Each position-row's poll offset (as below) and routed flag as one value, the offset of a routed row, else
+    # -offset - 1, into each of the two poll layouts: two layout conversions instead of six. The same offsets and
+    # masks.
+    if wide(R):
+        jj = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
+        sw = pin(_p2(lane, K0 + jj, K0, STEP), TP)
+        sw = pin(tl.where(sw < count, sw, lane), TP)
+        off = pin(_h1s_base(mb, sw) + row * H1_WORDS, TP)
+    else:
+        off = pin(mb.row_offset(row) + pick * H1_WORDS, TP)
+    enc = pin(tl.where(routed, off, -off - 1), TP)
+    enc_w = pin(tl.broadcast_to(cvt(enc, _sl(2, WL))[:, :, None], SH_W), WL)
+    enc_s = pin(tl.broadcast_to(cvt(enc, _sl(2, SL))[:, :, None], SH_S), SL)
+    routed_w = pin(enc_w >= 0, WL)
+    routed_s = pin(enc_s >= 0, SL)
+    if wide(R) and K0 > 0:
+        # As below: the second batch's hint pre-poll first
+        i = lanes()
+        hs = _p2(lane, K0 + tl.minimum(i // NB64, S - 1), K0, STEP)
+        hs = tl.where(hs < count, hs, lane + K0 * LANES)
+        mb.pre_poll("h1f", mb.row_offset(hs // LANES) + (hs % LANES) * NB64 + i % NB64)
+    got = mb.poll_pinned("h1", pin(tl.where(routed_w, enc_w, -enc_w - 1), WL) + v, WL)
+    sc = mb.poll_pinned("h1", pin(tl.where(routed_s, enc_s, -enc_s - 1), SL) + INTER // 8 + b, SL)
     got = pin(tl.where(routed_w, got, 0), WL)
     sc = pin(tl.where(routed_s, sc, 0), SL)
     got = pin(tl.broadcast_to(tl.expand_dims(got, 1), [S, D, RP, INTER // 8]), W4)
     sc = pin(tl.broadcast_to(tl.expand_dims(sc, 1), [S, D, RP, NB64]), S4)
-    # A scale byte a word (ex1's items): bytes 2 i, 2 i + 1 into a 16-bit pair, then pairs 2 i, 2 i + 1 into a word
-    b0, b1 = tl.split(pin(tl.reshape(sc, [MS, NB64 // 2, 2]), L_PAIRS3))
-    lo, hi = tl.split(pin(tl.reshape(cvt(b0 | (b1 << 8), L_ACC2), [MS, NB64 // 4, 2]), L_PAIRS3))
+    if not wide(schedule.rows(mb.plan)):
+        # A scale byte a word (ex1's items): bytes 2 i, 2 i + 1 into a 16-bit pair, then pairs 2 i, 2 i + 1 into a word
+        b0, b1 = tl.split(pin(tl.reshape(sc, [MS, NB64 // 2, 2]), L_PAIRS3))
+        lo, hi = tl.split(pin(tl.reshape(cvt(b0 | (b1 << 8), L_ACC2), [MS, NB64 // 4, 2]), L_PAIRS3))
     p_words, p_smem = _a_buffer(MS, INTER // 2)
     s_words, s_smem = _a_buffer(MS, INTER // 32)
     tlx.local_store(p_words, tl.reshape(got, [MS, INTER // 8]))
-    tlx.local_store(s_words, lo | (hi << 16))
+    if wide(schedule.rows(mb.plan)):
+        # The scale bytes (a byte a word, ex1's items) straight into the uint8 view: byte i of row m at (m, i)
+        tlx.local_store(s_smem, tl.reshape(sc, [MS, NB64]).to(tl.uint8))
+    else:
+        tlx.local_store(s_words, lo | (hi << 16))
     tl.debug_barrier()
     out = (p_smem, s_smem)
     if KEEP_PICKS:
@@ -1409,23 +1594,27 @@ def _ex2_compute(mb, task, loads, a, picks, RANK: tl.constexpr, ROW0: tl.constex
 
 
 @triton.jit
-def _p2(lane, k, K0: tl.constexpr):
+def _p2(lane, k, K0: tl.constexpr, STEP):
     """Slot of the lane's position ``k`` (``k >= K0``, the second batch's first position ``K0``): ``lane + 8 k``.
+    With the second-batch rebalance's ``STEP`` (past 8 rows): ``lane + 8 K0 + (k - K0) STEP``.
     """
-    return lane + k * LANES
+    if STEP is None:
+        return lane + k * LANES
+    else:
+        return lane + K0 * LANES + (k - K0) * STEP
 
 
 @triton.jit
 def _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-                    S: tl.constexpr, N: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first):
+                    S: tl.constexpr, N: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first, STEP=None):
     """The lane's second-batch slots ``S .. S + N - 1``: their first ``A`` slots' weights (``first``, issued in the
     first batch) before one gather of their intermediates, each later slot's ``A`` slots ahead of its product."""
     tiles = first
-    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, N, True, S, False)
+    p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, N, True, S, False, STEP)
     for k in tl.static_range(N):
-        i = _p2(lane, S + k, S)
+        i = _p2(lane, S + k, S, STEP)
         if k + A < N:
-            tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane, S + k + A, S)), w2, w2s, stride_we,
+            tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane, S + k + A, S, STEP)), w2, w2s, stride_we,
                                  stride_se, stride_slin, stride_snb), )
         if i < count:
             _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
@@ -1433,23 +1622,27 @@ def _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se,
 
 @triton.jit
 def _ex2_tail_batch(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first):
+                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, first, STEP=None):
     """:func:`ex2_finish`'s second batch past 8 rows: the lane's slots ``S .. 2S - 1``. A lane with at most
     ``EX2_TAIL`` of them (a launch just past 64 distinct experts) gathers only those, a short second batch, not S;
     else the whole batch. The products are the per-slot ones either way, so the values are the same bit for bit."""
     T: tl.constexpr = EX2_TAIL
     tl.static_assert(A <= T and T < S, "ex2's short tail: fewer slots than the batch, at least as many as ahead")
-    if count <= _p2(lane, S + T, S):
+    if wide(schedule.rows(mb.plan)) and count <= _p2(lane, S + 1, S, STEP):
+        # Slot-major h1, one second-batch slot: gather only it (its two tiles' weights already in flight).
+        _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, 1, A,
+                        RANK, first, STEP)
+    elif count <= _p2(lane, S + T, S, STEP):
         _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, T, A,
-                        RANK, first)
+                        RANK, first, STEP)
     else:
         _ex2_tail_slots(mb, task, union, lane, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, S, A,
-                        RANK, first)
+                        RANK, first, STEP)
 
 
 @triton.jit
 def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
-               RANK: tl.constexpr):
+               RANK: tl.constexpr, lone_prep=None):
     R: tl.constexpr = schedule.rows(mb.plan)
     RP: tl.constexpr = _next_pow2(R)
     S: tl.constexpr = _cmin(RP, EX2_GATHER)
@@ -1472,41 +1665,52 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
             tiles += (_ex2_loads(task, True, _slot_expert(union, lane + k * LANES), w2, w2s, stride_we, stride_se,
                                  stride_slin, stride_snb), )
     if BY_READINESS:
-        p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, 0, True)
+        # A lone lane (two positions by readiness) gathers from its picks and h1 offsets computed early (``lone_prep``,
+        # :func:`ex2_lone_prep`). Two ifs, the two-position lane's first: as one if / else the structurizer put the
+        # two-position code after the S-position code's first part, and the merge's pending S-position loads made its
+        # first VGPR writes wait vmcnt(0) (the w2 tiles in flight) before the h1 poll.
+        two = _lane_slot(lane, 2, count) < 0
+        if two:
+            _ex2_ready_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                            2, A, RANK, lone_prep)
+        if not two:
+            _ex2_ready_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                            S, A, RANK)
     elif R > 1:
         p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True)
     else:
         p_smem, s_smem = _ex2_gather_lane(mb, union, lane, S, False)
     if S < RP:
-        # Reversed second-batch lanes: past 64 distinct experts the second batch's slot j of lane l is the reversed
-        # lane's, 7 - l + 8 (S + j): the extra slots (64 + U mod 8 of them) go to the top lanes, off the low CTAs
-        # that hold ex1's lone items (items >= 1024 on CTAs < items - 1024). A permutation of the slots over the
-        # lanes; each slot's product is its own, so the values are the same bit for bit. Reversed only up to 72
-        # distinct experts (one extra slot a lane at most); past that, with two extra slots on some lanes, the
-        # reversal is slower.
-        lane2 = tl.where(count <= S * LANES + LANES, LANES - 1 - lane, lane)
+        # Slot-major h1: the second batch's position j of lane l is slot 64 + p + 8 j, p = 7 - (lane l's pair
+        # position in EX1_PAIR_ORDER): the groups on the paired tail tiles (whose ex1 ends last) get the overflow
+        # slots last. A permutation of the slots over the lanes, so the values are the same bit for bit.
+        lane2 = (LANES - 1) - ((EX1_PAIR_ORDER >> (4 * lane)) & 15)
+        step = None
+        if wide(R):
+            # The second-batch rebalance (the module docstring), up to 16 second-batch slots: the receivers
+            # q < R = 8 - ceil(m / 4) (m = U - 64 second-batch slots) take them as r = (q + R - 1) mod R, R a position;
+            # the lanes on the paired tail tiles none (a position past every slot).
+            m = count - S * LANES
+            on = (m > 0) & (m <= REBALANCE_MAX_SLOTS)
+            rn = tl.maximum(LANES - (m + 3) // 4, 1)
+            step = tl.where(on, rn, LANES)
+            lane2 = tl.where(on, tl.where(lane2 >= rn, 2 * S * LANES, (lane2 + rn - 1) % rn), lane2)
         if count > lane2 + S * LANES:
             # Past 64 distinct experts, a lane with second-batch slots: the first batch's last slot also issues
             # the second batch's second slot's weights, so that batch starts with two slots' weights in flight (A 2)
             # (:func:`_ex2_tail_batch`). The products are the per-slot ones, so the values are the same bit for bit.
             # (A new name: a runtime branch may not change the type of ``tiles``.)
             wb = _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s, stride_we,
-                                  stride_se, stride_slin, stride_snb, S, A, 2, RANK, lane2)
+                                  stride_se, stride_slin, stride_snb, S, A, 2, RANK, lane2, step)
             _ex2_tail_batch(mb, task, union, lane2, count, w2, w2s, stride_we, stride_se, stride_slin, stride_snb, S, 2,
-                            RANK, (wb[S], wb[S + 1]))
+                            RANK, (wb[S], wb[S + 1]), step)
         else:
             # No second-batch slot on this lane (every lane at 64 distinct experts or fewer): the first batch's last
             # slot issues one slot's weights ahead (B 1).
             _ex2_first_batch(mb, task, union, lane, count, tiles, (p_smem, s_smem), picks_smem, w2, w2s, stride_we,
                              stride_se, stride_slin, stride_snb, S, A, 1, RANK, lane2)
     elif BY_READINESS:
-        # The lane's positions by readiness (:func:`_lane_slot`); a position without a slot is skipped.
-        for k in tl.static_range(S):
-            if k + A < S:
-                tiles += (_ex2_loads(task, True, _slot_expert(union, _lane_slot(lane, k + A, count)), w2, w2s,
-                                     stride_we, stride_se, stride_slin, stride_snb), )
-            if _lane_slot(lane, k, count) >= 0:
-                _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
+        pass  # the lane ran above (_ex2_ready_lane)
     else:
         # 1 or 2 rows: every slot's weights were issued before the gather (A >= S), so nothing loads ahead here.
         tl.static_assert(A >= S)
@@ -1521,8 +1725,117 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
 
 
 @triton.jit
+def ex2_lone_prep(mb, union, task2):
+    """A lone lane's picks and h1 row offsets, computed early: at the union (before ex1's xq wait), for a lane with two
+    positions by readiness (a lone lane), :func:`_ex2_gather_lane`'s picks and h1 row offsets of the two positions
+    into LDS, so the picks and address math and their LDS round trips leave the path between ex1's end and the h1
+    poll. ``picks_smem`` ``int32 [2, M_DUP]`` (as the gather's), ``rp_smem`` ``int32 [2, RP]`` (the unmasked picks:
+    routed where >= 0) and ``off_smem`` ``int32 [2, RP]`` (``row_offset(row) + pick H1_WORDS`` of the row the gather
+    polls). Other lanes store nothing. The same picks and rows, so the same values."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = _next_pow2(R)
+    S: tl.constexpr = 2
+    picks_smem = tlx.local_view(tlx.local_alloc((S, M_DUP), tl.int32, 1), 0)
+    rp_smem = tlx.local_view(tlx.local_alloc((S, RP), tl.int32, 1), 0)
+    off_smem = tlx.local_view(tlx.local_alloc((S, RP), tl.int32, 1), 0)
+    lane = task2 // (NB2 // EX2_BLOCKS)
+    ids, owner, slot, count, table = union
+    if _lane_slot(lane, 2, count) < 0:
+        L3: tl.constexpr = _l3(RP)
+        PLs: tl.constexpr = _sl(0, _sl(2, L3))
+        NP: tl.constexpr = table.shape[0]
+        SH: tl.constexpr = [S, NP, RP]
+        j = ar(S, _sl(1, _sl(2, L3)))[:, None, None]
+        want = pin(tl.broadcast_to(_lane_slot(lane, j, count), SH), L3)
+        want = pin(tl.where(want >= 0, want, _lane_slot(lane, 0, count)), L3)
+        own = pin(tl.broadcast_to(cvt(owner, PLs)[None, :, None], SH), L3)
+        mine = pin(tl.broadcast_to(cvt(slot, PLs)[None, :, None], SH), L3)
+        t3 = pin(tl.broadcast_to(cvt(table, _sl(0, L3))[None, :, :], SH), L3)
+        hit = pin((own > 0) & (mine == want), L3)
+        TP: tl.constexpr = _sl(1, L3)
+        picks = pin(tl.max(pin(tl.where(hit, t3, -1), L3), axis=1), TP)  # [S, RP]
+        ks = pin(tl.broadcast_to(ar(S, _sl(1, TP))[:, None], [S, RP]), TP)
+        valid = pin(_lane_slot(lane, ks, count) >= 0, TP)
+        tlx.local_store(tlx.local_slice(picks_smem, [0, 0], [S, RP]), pin(tl.where(valid, picks, -1), TP))
+        for k in tl.static_range(4):
+            if (RP << k) < M_DUP:
+                tlx.local_store(tlx.local_slice(picks_smem, [0, RP << k], [S, RP << k]),
+                                pin(tl.full([S, RP << k], -1, tl.int32), L_PICKS_ROW))
+        r = pin(tl.broadcast_to(ar(RP, _sl(0, TP))[None, :], [S, RP]), TP)
+        routed = pin(picks >= 0, TP)
+        first = pin(tl.broadcast_to(tl.min(pin(tl.where(routed, r, RP), TP), axis=1)[:, None], [S, RP]), TP)
+        first_pick = pin(tl.broadcast_to(tl.max(pin(tl.where(r == first, picks, -1), TP), axis=1)[:, None], [S, RP]),
+                         TP)
+        row = pin(tl.where(routed, r, first), TP)
+        pick = pin(tl.where(routed, picks, first_pick), TP)
+        tlx.local_store(rp_smem, picks)
+        tlx.local_store(off_smem, pin(mb.row_offset(row) + pick * H1_WORDS, TP))
+    return picks_smem, rp_smem, off_smem
+
+
+@triton.jit
+def _ex2_gather_lone(mb, S: tl.constexpr, lone_prep):
+    """:func:`_ex2_gather_lane` (positions by readiness, ``S`` = 2) from :func:`ex2_lone_prep`'s offsets and picks: the
+    same h1 rows polled and stored to LDS the same way."""
+    R: tl.constexpr = schedule.rows(mb.plan)
+    RP: tl.constexpr = _next_pow2(R)
+    picks_smem, rp_smem, off_smem = lone_prep
+    MS: tl.constexpr = S * M_DUP
+    D: tl.constexpr = M_DUP // RP
+    W4: tl.constexpr = _b([1, D, 1, 1], [1, 1, 1, 64], [8, 1, 1, 1], [3, 2, 1, 0])
+    S4: tl.constexpr = _b([1, D, 1, 2], [1, 1, 16, 4], [8, 1, 1, 1], [3, 2, 1, 0])
+    WL: tl.constexpr = _sl(1, W4)
+    SL: tl.constexpr = _sl(1, S4)
+    SH_W: tl.constexpr = [S, RP, INTER // 8]
+    SH_S: tl.constexpr = [S, RP, NB64]
+    v = pin(tl.broadcast_to(ar(INTER // 8, _sl(0, _sl(1, WL)))[None, None, :], SH_W), WL)
+    b = pin(tl.broadcast_to(ar(NB64, _sl(0, _sl(1, SL)))[None, None, :], SH_S), SL)
+    off_w = pin(tl.broadcast_to(local_load(off_smem, _sl(2, WL))[:, :, None], SH_W), WL)
+    routed_w = pin(tl.broadcast_to(local_load(rp_smem, _sl(2, WL))[:, :, None], SH_W), WL) >= 0
+    off_s = pin(tl.broadcast_to(local_load(off_smem, _sl(2, SL))[:, :, None], SH_S), SL)
+    routed_s = pin(tl.broadcast_to(local_load(rp_smem, _sl(2, SL))[:, :, None], SH_S), SL) >= 0
+    got = mb.poll_pinned("h1", off_w + v, WL)
+    sc = mb.poll_pinned("h1", off_s + INTER // 8 + b, SL)
+    got = pin(tl.where(routed_w, got, 0), WL)
+    sc = pin(tl.where(routed_s, sc, 0), SL)
+    got = pin(tl.broadcast_to(tl.expand_dims(got, 1), [S, D, RP, INTER // 8]), W4)
+    sc = pin(tl.broadcast_to(tl.expand_dims(sc, 1), [S, D, RP, NB64]), S4)
+    # A scale byte a word (ex1's items): bytes 2 i, 2 i + 1 into a 16-bit pair, then pairs 2 i, 2 i + 1 into a word
+    b0, b1 = tl.split(pin(tl.reshape(sc, [MS, NB64 // 2, 2]), L_PAIRS3))
+    lo, hi = tl.split(pin(tl.reshape(cvt(b0 | (b1 << 8), L_ACC2), [MS, NB64 // 4, 2]), L_PAIRS3))
+    p_words, p_smem = _a_buffer(MS, INTER // 2)
+    s_words, s_smem = _a_buffer(MS, INTER // 32)
+    tlx.local_store(p_words, tl.reshape(got, [MS, INTER // 8]))
+    tlx.local_store(s_words, lo | (hi << 16))
+    tl.debug_barrier()
+    return p_smem, s_smem
+
+
+@triton.jit
+def _ex2_ready_lane(mb, task, union, lane, count, tiles, w2, w2s, stride_we, stride_se, stride_slin, stride_snb,
+                    S: tl.constexpr, A: tl.constexpr, RANK: tl.constexpr, lone_prep=None):
+    """:func:`ex2_finish`'s lane by readiness over its first ``S`` positions: the gather of ``S`` positions, then each
+    position's product (``A`` positions' weights ahead, ``tiles`` the first ``A``); a position without a slot is
+    skipped. Up to 8 rows a lane with at most two positions (a lone lane: slots 32 + 2 l and 33 + 2 l) runs ``S`` = 2:
+    it gathers, stores and loops over two positions instead of 8, with the same products and puts a slot. With
+    ``lone_prep`` the gather polls from :func:`ex2_lone_prep`'s picks and offsets."""
+    if lone_prep is None:
+        p_smem, s_smem, picks_smem = _ex2_gather_lane(mb, union, lane, S, True, 0, True)
+    else:
+        p_smem, s_smem = _ex2_gather_lone(mb, S, lone_prep)
+        picks_smem = lone_prep[0]
+    for k in tl.static_range(S):
+        if k + A < S:
+            tiles += (_ex2_loads(task, True, _slot_expert(union, _lane_slot(lane, k + A, count)), w2, w2s, stride_we,
+                                 stride_se, stride_slin, stride_snb), )
+        if _lane_slot(lane, k, count) >= 0:
+            _ex2_compute_picked(mb, task, tiles[k], (p_smem, s_smem), picks_smem, k, RANK)
+
+
+@triton.jit
 def _ex2_first_batch(mb, task, union, lane, count, tiles, a, picks_smem, w2, w2s, stride_we, stride_se, stride_slin,
-                     stride_snb, S: tl.constexpr, A: tl.constexpr, B: tl.constexpr, RANK: tl.constexpr, lane2):
+                     stride_snb, S: tl.constexpr, A: tl.constexpr, B: tl.constexpr, RANK: tl.constexpr, lane2,
+                     STEP=None):
     """Past 8 rows, :func:`ex2_finish`'s first batch: the lane's slots ``0 .. S - 1``, each slot's ``A`` slots ahead
     of its product; the last also issues the second batch's first ``B`` slots' weights (B 1: the second batch does
     not start cold; B 2: it starts with two slots' weights in flight). Returns the tiles, the second batch's at
@@ -1533,12 +1846,12 @@ def _ex2_first_batch(mb, task, union, lane, count, tiles, a, picks_smem, w2, w2s
             tiles += (_ex2_loads(task, True, _slot_expert(union, i + A * LANES), w2, w2s, stride_we, stride_se,
                                  stride_slin, stride_snb), )
         else:
-            tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane2, k + A, S)), w2, w2s, stride_we, stride_se,
-                                 stride_slin, stride_snb), )
+            tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane2, k + A, S, STEP)), w2, w2s, stride_we,
+                                 stride_se, stride_slin, stride_snb), )
         if k + 1 == S:
             for b in tl.static_range(1, B):
-                tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane2, k + A + b, S)), w2, w2s, stride_we,
-                                     stride_se, stride_slin, stride_snb), )
+                tiles += (_ex2_loads(task, True, _slot_expert(union, _p2(lane2, k + A + b, S, STEP)), w2, w2s,
+                                     stride_we, stride_se, stride_slin, stride_snb), )
         if i < count:
             _ex2_compute_picked(mb, task, tiles[k], a, picks_smem, k, RANK)
     return tiles

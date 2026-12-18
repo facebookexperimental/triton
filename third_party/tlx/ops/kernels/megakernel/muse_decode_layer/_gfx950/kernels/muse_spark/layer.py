@@ -278,17 +278,25 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
             # The lane's first slot is by readiness: its expert from the union (built here, before ex1).
             union = moe_experts.ex1_union(mb)
             e2 = moe_experts.ex2_first_ready_expert(union, task2)
+            lone_prep = moe_experts.ex2_lone_prep(mb, union, task2)  # the lone lanes' picks and h1 offsets
         else:
             e2 = moe_experts.ex2_first_expert(mb, task2)
             union = moe_experts.ex1_union(mb)
         first1 = moe_experts.ex1_first(task1, union, w13, w13s, s13_we, s13_se, s13_lin, s13_nb,
                                        widths.wide(schedule.rows(PLAN)))
+        if widths.wide(schedule.rows(PLAN)):
+            union = moe_experts.ex1_pack_union(union)  # the packed slot table, once, to LDS (ex1's and ex2's picks)
         a1 = moe_experts.ex1_xq(mb)
         if active1:
             moe_experts.ex1_stage(mb, task1, a1, union, first1, w13, w13s, s13_we, s13_se, s13_lin, s13_nb)
+        if widths.wide(schedule.rows(PLAN)):
+            union = moe_experts.ex2_packed_union(union)  # ex2's register copy of the table, then a barrier
     loads2 = moe_experts.ex2_issue(mb, task2, active2, e2, w2, w2s, s2_we, s2_se, s2_lin, s2_nb)
     if active2:
-        moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
+        if widths.slots_by_readiness(schedule.rows(PLAN)):
+            moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK, lone_prep)
+        else:
+            moe_experts.ex2_finish(mb, task2, loads2, e2, union, w2, w2s, s2_we, s2_se, s2_lin, s2_nb, RANK)
     task, active = schedule.stage_task(PLAN, "comb1")
     if active:
         moe_tail.comb_stages(mb, task, pen_gain, RANK)
