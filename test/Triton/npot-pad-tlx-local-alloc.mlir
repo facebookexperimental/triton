@@ -423,13 +423,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// A WS barrier array with an NPOT stage count, captured with a
-// descriptor that pads the capture, pads to pow2 with its slots.
+// A barrier array keeps its stage count when a separate capture is a descriptor.
 // CHECK-LABEL: @ws_barrier_array_3
-// CHECK: ttg.local_alloc : () -> !ttg.memdesc<4xi64
-// CHECK: ttg.memdesc_index {{.*}} : !ttg.memdesc<4xi64, {{.*}}> -> !ttg.memdesc<1xi64
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<3xi64
+// CHECK: ttg.memdesc_index {{.*}} : !ttg.memdesc<3xi64, {{.*}}> -> !ttg.memdesc<1xi64
 // CHECK: ttng.init_barrier
-// CHECK: partition0(%{{.*}}: !ttg.memdesc<4xi64
+// CHECK: partition0(%{{.*}}: !ttg.memdesc<3xi64
 #bar46 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem46 = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
@@ -442,7 +441,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     default {
       ttg.warp_yield
     }
-    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.warp_specialize.partitions}}
     partition0(%a: !ttg.memdesc<3xi64, #bar46, #smem46, mutable>, %d: !tt.tensordesc<128x32xbf16>) num_warps(4) {
       %c0i = arith.constant 0 : i32
       %bi = ttg.memdesc_index %a[%c0i] : !ttg.memdesc<3xi64, #bar46, #smem46, mutable> -> !ttg.memdesc<1xi64, #bar46, #smem46, mutable>
