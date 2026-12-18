@@ -167,6 +167,13 @@ class HIPOptions:
     sched_group_barrier_mfma_per_dwordx4: int = 4
     sched_group_barrier_required_region_count: int = 0
 
+    # Experimental: annotate conditional loads with rocdl.balance_waits. On supported targets,
+    # LLVM can pad the opposite arm to keep partial waits exact on both paths.
+    # Off by default; enable per kernel with
+    # `kernel[grid](..., counter_padding=True)` (or `triton.Config(..., counter_padding=True)`), or
+    # process-wide with TRITON_HIP_COUNTER_PADDING=1.
+    counter_padding: bool = False
+
     def __post_init__(self):
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
@@ -245,6 +252,8 @@ class HIPBackend(BaseBackend):
             # explicit per-config value takes precedence so autotuning can
             # select the scheduler independently for each kernel variant.
             args["enable_sched_group_barrier_scheduler"] = knobs.amd.enable_ttgir_schedule
+        if knobs.amd.counter_padding is not None:
+            args["counter_padding"] = knobs.amd.counter_padding
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() if k in opts and opts[k] is not None})
         return HIPOptions(**args)
 
@@ -563,6 +572,7 @@ class HIPBackend(BaseBackend):
             options.arch,
             __HIP_FTZ,
             options.enable_tree_reduction,
+            options.counter_padding,
         )
         amd.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch)
         passes.common.add_canonicalizer(pm)

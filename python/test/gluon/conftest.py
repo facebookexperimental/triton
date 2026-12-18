@@ -26,8 +26,8 @@
 
 import pytest
 
-# Whole files that require the newer Gluon frontend (pointer load/store distributed
-# layout inference). Skipped in full until the frontend is re-synced.
+# Files that rely on newer Gluon frontend behavior. Explicit exceptions below
+# cover kernels that compile with the pinned frontend.
 _VERSION_SKEW_FILES = {
     "test_core.py",
     "test_fpsan.py",
@@ -68,6 +68,10 @@ def pytest_collection_modifyitems(config, items):
     known = pytest.mark.skip(reason=_KNOWN_FAIL_REASON)
     for item in items:
         filename = item.path.name
+        # The async loads go straight to explicitly laid out shared memory.
+        name = getattr(item, "originalname", item.name)
+        if filename == "test_core.py" and name == "test_amd_counter_padding_masked_load":
+            continue
         if filename in _VERSION_SKEW_FILES:
             item.add_marker(skew)
             continue
