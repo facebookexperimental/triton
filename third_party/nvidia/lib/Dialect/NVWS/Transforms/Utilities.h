@@ -45,6 +45,7 @@ inline std::optional<int> findValuePosInRange(const Range &range,
   return {};
 }
 
+bool isTmemPow2AllocView(gpu::MemDescType type);
 gpu::MemDescType getArefViewBufferType(gpu::MemDescType arefBufType);
 gpu::MemDescType getArefMultiBufferedType(gpu::MemDescType arefBufType,
                                           int depth);

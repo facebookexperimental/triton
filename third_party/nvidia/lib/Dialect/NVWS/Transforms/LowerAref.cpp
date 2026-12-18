@@ -266,10 +266,13 @@ getSubViews(ArefValue arefVal, Value stage, Location loc, OpBuilder &rewriter,
       views.push_back(buffer);
     } else {
       auto shape = memDescType.getShape();
-      SmallVector<int64_t> tensorShape(shape.begin() + 1, shape.end());
-      auto memDescTypeNew = MemDescType::get(
-          tensorShape, memDescType.getElementType(), memDescType.getEncoding(),
-          memDescType.getMemorySpace(), true);
+      auto memDescTypeNew =
+          isTmemPow2AllocView(memDescType)
+              ? getArefViewBufferType(memDescType)
+              : MemDescType::get(shape.drop_front(),
+                                 memDescType.getElementType(),
+                                 memDescType.getEncoding(),
+                                 memDescType.getMemorySpace(), true);
       auto singleBuffer =
           MemDescIndexOp::create(rewriter, loc, memDescTypeNew, buffer, stage);
       assignStageCluster(singleBuffer, partitionWsTagIds, stageCluster,
