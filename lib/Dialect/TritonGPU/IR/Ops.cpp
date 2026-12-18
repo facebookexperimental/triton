@@ -629,6 +629,13 @@ OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   return {};
 }
 
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                        unsigned rank) {
+  if (isa<SharedEncodingTrait>(encoding))
+    return type.getAllocShape().take_back(rank);
+  return type.getShape();
+}
+
 LogicalResult
 MemDescTransOp::inferReturnTypes(MLIRContext *context,
                                  std::optional<Location> loc,
@@ -647,9 +654,7 @@ MemDescTransOp::inferReturnTypes(MLIRContext *context,
   if (argEncoding) {
     Dialect &dialect = argEncoding.getDialect();
     auto inferLayoutInterface = cast<DialectInferLayoutInterface>(&dialect);
-    auto layoutShape = shape;
-    if (isa<SharedLinearEncodingAttr>(argEncoding))
-      layoutShape = argTy.getAllocShape().take_back(order.size());
+    auto layoutShape = getMemDescLayoutShape(argTy, argEncoding, order.size());
     if (failed(inferLayoutInterface->inferTransOpEncoding(
             argEncoding, layoutShape, order, retEncoding, loc))) {
       return failure();
@@ -1676,6 +1681,13 @@ LogicalResult MemDescIndexOp::verify() {
 OpFoldResult MemDescSubsliceOp::fold(FoldAdaptor adaptor) {
   // Fold subslice(subslice(x, off1), off2) -> subslice(x, off1 + off2)
   if (auto srcSubslice = getSrc().getDefiningOp<MemDescSubsliceOp>()) {
+    // A composed offset can invalidate an NPOT slice even if both ops verify.
+    if (triton::tools::isNpotAllowed() &&
+        !llvm::all_of(
+            dropPipeliningDim(getType().getShape(), getType().getEncoding()),
+            llvm::isPowerOf2_64))
+      return {};
+
     auto srcOffsets = srcSubslice.getOffsets();
     auto currOffsets = getOffsets();
 
@@ -1802,6 +1814,13 @@ LogicalResult MemDescSubsliceOp::verify() {
     if (dim < prefixRank)
       continue;
     auto layoutDim = dim - prefixRank;
+    // A source that spans this dimension cannot already be offset in it.
+    if (triton::tools::isNpotAllowed() && offsets[dim] == 0 &&
+        srcTy.getDimSize(dim) == allocShape[layoutDim] &&
+        !llvm::isPowerOf2_64(dstTy.getDimSize(dim)) &&
+        npotExtentSpansAlloc(dstTy.getDimSize(dim), allocShape[layoutDim]))
+      continue;
+
     llvm::SmallVector<std::pair<mlir::StringAttr, int32_t>> namedOffsets;
     for (auto d : standardOutDimNames(ctx, layoutRank)) {
       namedOffsets.push_back({d, 0});
