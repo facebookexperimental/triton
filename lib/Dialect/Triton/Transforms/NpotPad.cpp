@@ -848,6 +848,7 @@ private:
   void storeThroughPointers(DescriptorStoreOp store, RankedTensorType orig);
 
   SmallVector<std::function<void()>> fixups;
+  SmallVector<LoadOp> paddedLoads;
   DenseMap<std::pair<Region *, Type>, Value> liveCache;
   AffineIndexer indexer;
 };
@@ -1290,6 +1291,7 @@ LogicalResult Padder::accept(Operation *op) {
   if (auto load = dyn_cast<LoadOp>(op)) {
     auto type = cast<RankedTensorType>(load.getPtr().getType());
     fixups.push_back([this, load, type] { andLive(load, type); });
+    paddedLoads.push_back(load);
     return success();
   }
   if (auto store = dyn_cast<StoreOp>(op)) {
@@ -1437,6 +1439,13 @@ void Padder::apply(ModuleOp mod, const ExactComponents &exact) {
   });
   for (auto &fixup : fixups)
     fixup();
+  // Dot operands take their required fill first. A zero default lets direct
+  // LDS loads use hardware out-of-bounds zero-fill instead of a branch.
+  for (LoadOp load : paddedLoads) {
+    Type elem = cast<RankedTensorType>(load.getType()).getElementType();
+    if (!load.getOther() && elem.isIntOrFloat())
+      foldFill(load.getResult(), Builder(mod.getContext()).getZeroAttr(elem));
+  }
 }
 
 } // namespace
