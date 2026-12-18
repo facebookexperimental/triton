@@ -264,7 +264,28 @@ private:
   void run() {
     getValuesAndSizes();
     resolveLiveness();
+    if (isSharedMemoryReuseDisabled())
+      makeEveryBufferLiveForWholeFunction();
     computeOffsets();
+  }
+
+  /// `ttg.disable_smem_reuse` trades shared memory for synchronization: when
+  /// two buffers share bytes, Membar must order the last access of one before
+  /// the first access of the other, which can add a barrier per loop
+  /// iteration.
+  bool isSharedMemoryReuseDisabled() const {
+    auto mod = operation->getParentOfType<ModuleOp>();
+    auto attr = mod ? mod->getAttrOfType<BoolAttr>(
+                          gpu::AttrDisableSharedMemoryReuseName)
+                    : BoolAttr();
+    return attr && attr.getValue();
+  }
+
+  /// Every buffer conflicts with every other, so no two share bytes.
+  void makeEveryBufferLiveForWholeFunction() {
+    for (auto &bufferIter : bufferRange)
+      bufferIter.second =
+          Interval<size_t>(0, std::numeric_limits<size_t>::max());
   }
 
   /// Initializes explicitly defined shared memory values for a given operation.

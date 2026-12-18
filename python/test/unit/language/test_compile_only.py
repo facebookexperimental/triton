@@ -854,3 +854,25 @@ def test_compile_only_use_slp_vectorizer_option(monkeypatch) -> None:
     knob = triton.compile(src, target=target).asm["llir"]
     assert option == knob
     assert option != default
+
+
+@triton.jit
+def two_row_sums_kernel(X, Out, N: tl.constexpr):
+    x = tl.load(X + tl.arange(0, N))
+    s = tl.sum(x * x, 0)
+    tl.store(Out, tl.sum(x * s, 0))
+
+
+def test_compile_only_disable_smem_reuse(fresh_triton_cache) -> None:
+    # The two cross-warp sums share one scratch area by default, so the second must wait for every warp to finish
+    # reading the first one's partials. With disable_smem_reuse they get separate bytes and that barrier goes away.
+    src = ASTSource(fn=two_row_sums_kernel, signature={"X": "*fp32", "Out": "*fp32", "N": "constexpr"},
+                    constexprs={"N": 4096})
+    barriers = lambda k: len(re.findall(r"^\s*(?:@!?%p\d+\s+)?(?:bar|barrier)\.sync", k.asm["ptx"], re.MULTILINE))
+    target = GPUTarget("cuda", 100, 32)
+    reuse = triton.compile(src, target=target, options={"num_warps": 32})
+    separate = triton.compile(src, target=target, options={"num_warps": 32, "disable_smem_reuse": True})
+    assert "ttg.disable_smem_reuse" not in reuse.asm["ttgir"]
+    assert "ttg.disable_smem_reuse = true" in separate.asm["ttgir"]
+    assert separate.metadata.shared > reuse.metadata.shared
+    assert barriers(separate) < barriers(reuse)
