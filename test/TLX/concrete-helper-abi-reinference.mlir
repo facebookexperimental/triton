@@ -75,6 +75,7 @@
   block = []
 }>
 #scale_slice = #ttg.slice<{dim = 3, parent = #tlx.no_verify_layout<#scale_physical>}>
+#pin = #tlx.no_verify_layout<#ttg.linear<{register = [[0, 1]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = []}>>
 
 module {
   tt.func private @scale_cast(%arg: tensor<2x32x2xi32, #scale_slice>) -> (tensor<64x2xi8>, tensor<64x2xi32>) {
@@ -87,5 +88,16 @@ module {
     %pin = tlx.require_layout %arg : tensor<2x32x2xi32> -> tensor<2x32x2xi32, #scale_slice>
     %byte, %wide = tt.call @scale_cast(%pin) : (tensor<2x32x2xi32, #scale_slice>) -> (tensor<64x2xi8>, tensor<64x2xi32>)
     tt.return
+  }
+
+  // CHECK-LABEL: @add_pinned_and_inferred
+  // CHECK: %[[VIEW:.*]] = tt.reshape %arg0
+  // CHECK: %[[PIN:.*]] = tlx.require_layout %[[VIEW]]
+  // CHECK: arith.addi {{.*}}, %[[PIN]]
+  tt.func @add_pinned_and_inferred(%a: tensor<2x32x2xi32, #scale_slice>, %b: tensor<64x2xi32, #pin>) -> tensor<64x2xi32> {
+    %concrete = tt.reshape %a : tensor<2x32x2xi32, #scale_slice> -> tensor<64x2xi32>
+    %pinned = tt.reshape %b : tensor<64x2xi32, #pin> -> tensor<64x2xi32>
+    %sum = arith.addi %pinned, %concrete : tensor<64x2xi32>
+    tt.return %sum : tensor<64x2xi32>
   }
 }

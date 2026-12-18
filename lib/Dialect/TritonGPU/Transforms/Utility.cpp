@@ -1574,8 +1574,11 @@ swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
   // All the LinearLayouts contained within LinearEncoidngAttr have order [0, 1,
   // 2, ...]
   auto repOrder = to_vector(llvm::seq<unsigned>(rank));
+  auto layout = ttg::toLinearLayout(type);
+  if (!layout.isRadix2())
+    return {};
   auto tile = ttg::nvidiaMmaTile(ctx, microtileShape, kWidth, order, repOrder);
-  if (!divideLeft(ttg::toLinearLayout(type), tile).has_value()) {
+  if (!divideLeft(layout, tile).has_value()) {
     return {};
   }
   return ttg::SwizzledSharedEncodingAttr::get(

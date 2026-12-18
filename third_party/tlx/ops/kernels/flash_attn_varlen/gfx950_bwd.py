@@ -6903,14 +6903,10 @@ def _prefix_ds_producer_body(Q, K, V, DO, Delta, KVGlobalStart, QStart, DQScratc
                             tl.broadcast_to(
                                 tl.where(n64_rows[:, None] < kv_valid_rows, 65535, 0).to(tl.uint16),
                                 (BLOCK_N // 4, BLOCK_M)), mma_nm, pin=False)
-                        ds_publish = tl.inline_asm_elementwise(
-                            "v_and_b32 $0, $1, $2;\n v_and_b32 $0, $0, $3;",
-                            constraints="=&v,v,v,v",
-                            args=[ds64_bf16, ds_q_mask, ds_kv_mask],
-                            dtype=tl.bfloat16,
-                            is_pure=True,
-                            pack=2,
-                        )
+                        # Plain integer ANDs let LLVM track MFMA hazards; opaque inline asm here
+                        # receives a worst-case 18-cycle wait after every MFMA.
+                        ds_publish = (ds64_bf16.to(tl.uint16, bitcast=True) & ds_q_mask & ds_kv_mask).to(
+                            tl.bfloat16, bitcast=True)
                         ds_local_q = tl.arange(0, BLOCK_M)
                         ds_offsets = n64_rows[:, None] * BLOCK_M + ds_local_q[None, :]
                         ds_offsets = tlx.require_layout(ds_offsets.to(tl.int32), mma_nm, pin=False)

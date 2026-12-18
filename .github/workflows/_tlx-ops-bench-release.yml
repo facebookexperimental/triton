@@ -1,0 +1,60 @@
+name: Daily TLX.ops release bench
+# One call per branch keeps the wheel outputs local to that branch.
+on:
+  workflow_call:
+    inputs:
+      branch:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      push_run_id:
+        required: true
+        type: string
+      timestamp:
+        required: true
+        type: string
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ inputs.sha }}
+      build_id: release-${{ inputs.push_run_id }}
+
+  benchmark:
+    name: release-${{ matrix.platform }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: b200
+            runner: nvidia-dgx-b200
+            torch_index: https://download.pytorch.org/whl/cu130
+          - platform: h100
+            runner: linux-gcp-h100
+            torch_index: https://download.pytorch.org/whl/cu130
+          - platform: mi350
+            runner: linux-fb-triton-mi350-1
+            torch_index: https://download.pytorch.org/whl/rocm7.2
+    uses: ./.github/workflows/_tlx-ops-bench.yml
+    with:
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      torch_index: ${{ matrix.torch_index }}
+      version: ${{ inputs.version }}
+      sha: ${{ inputs.sha }}
+      wheel_url: ${{ needs.build.outputs.wheel_url }}
+      wheel_filename: ${{ needs.build.outputs.wheel_filename }}
+      wheel_sha256: ${{ needs.build.outputs.wheel_sha256 }}
+      release_branch: ${{ inputs.branch }}
+      push_run_id: ${{ inputs.push_run_id }}
+      push_timestamp: ${{ inputs.timestamp }}

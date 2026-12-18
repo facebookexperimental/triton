@@ -284,3 +284,34 @@ def test_cli_round_trip_reaches_the_same_conclusion(tmp_path):
     rounds.main(["prepare", "--state", str(state_file), "--source", str(repo), "--out", str(prepared_file)])
     with pytest.raises(SystemExit):  # a round that measures commits cannot advance without measurements
         rounds.main(["advance", "--state", str(prepared_file), "--out", str(state_file)])
+
+
+def test_verify_only_skips_candidate_and_separates_reproduced_not_reproduced_and_inconclusive(tmp_path):
+    import tlx_ops_bench_bisect_summary as summary_mod
+
+    repo = tmp_path / "r"
+    shas = new_repo(repo, 9)
+    base_spec = {
+        **spec(shas[0], shas[8]), "issue_number": None, "step_id": "h100|mm|fwd|k|gpu_events,1|20261120", "attempt": 1,
+        "verify_only": True, "required_ratio": 0.92
+    }
+
+    prepared = rounds.prepare({"specs": [base_spec]}, repo)
+    assert prepared["needs_measurement"] is True
+    assert prepared["candidate_sha"] is None
+    assert prepared["commits"] == [shas[0], shas[8]]
+
+    # Expected -8%, observed -5% -> not_reproduced with measured ratio preserved.
+    not_repro = rounds.advance(prepared, {"good": ok(100), "bad": ok(95)})["results"][0]
+    assert not_repro["status"] == "not_reproduced" and not_repro["ratio"] == pytest.approx(0.95)
+
+    # Noisy endpoint -> inconclusive (distinct from not_reproduced).
+    noisy = rounds.advance(prepared, {"good": {"status": "noisy", "gpu_uuid": "GPU-1"}, "bad": ok(80)})["results"][0]
+    assert noisy["status"] == "inconclusive"
+
+    # Reproduced -> settles with verified=True and summary renders without an issue number.
+    state = rounds.advance(prepared, {"good": ok(100), "bad": ok(85)})
+    repro = state["results"][0]
+    assert repro["status"] == "reproduced" and repro["verified"] is True and repro["ratio"] == pytest.approx(0.85)
+    rendered = summary_mod.bisect_summary(prepared, state, {}, "o/r")
+    assert "Pre-filing verification" in rendered and "Issue [None]" not in rendered

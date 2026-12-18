@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import types
+from unittest import mock
 
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import flex_attention
@@ -21,6 +22,11 @@ from torch.nn.attention.flex_attention import flex_attention
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))
 REL_L2_TOL = 1e-2
+_LAUNCH = re.compile(r"^\s+(?:(extern_kernels\.\w+)\(|(\w+)\.run\()", re.M)
+
+
+class GateFailure(AssertionError):
+    pass
 
 
 def load_runtime(case) -> None:
@@ -137,7 +143,21 @@ def gate(case, label, output, reference) -> None:
     ok = error <= tol
     print(f"GATE {'PASS' if ok else 'FAIL'} {label}: rel_l2={error:.3e} tol={tol:.0e}")
     if not ok:
-        raise AssertionError(f"{label}: relative-L2 gate failed")
+        raise GateFailure(f"{label}: relative-L2 gate failed")
+
+
+@contextlib.contextmanager
+def report_engaged(variant, phase):
+    """Print the kernels each compiled graph launches, so a delta can be traced to a TLX kernel or not."""
+    from torch._inductor.graph import GraphLowering
+
+    codes = []
+    with mock.patch.object(GraphLowering, "save_output_code", codes.append):
+        yield
+    for index, code in enumerate(codes):
+        kernels = [extern or name for extern, name in _LAUNCH.findall(code.split("def call(", 1)[-1])]
+        tlx = sorted({name for name in kernels if "tlx" in name})
+        print(f"ENGAGED {variant} {phase} graph{index}: tlx=[{', '.join(tlx)}] launches=[{', '.join(kernels)}]")
 
 
 def compile_variant(case, inputs, variant):
@@ -244,7 +264,10 @@ def run_backward(case, args, inputs, grad_inputs, outputs) -> None:
         variant: (lambda out=out: gradients(out, inputs, grad_inputs, grad_outputs))
         for variant, out in outputs.items()
     }
-    grads = {variant: fn() for variant, fn in functions.items()}
+    grads = {}
+    for variant, fn in functions.items():
+        with report_engaged(variant, "backward"):
+            grads[variant] = fn()
     gate(case, "gradients candidate vs baseline", grads["candidate"], grads["baseline"])
     eager_grads = gradients(case.model(*inputs), inputs, grad_inputs, grad_outputs)
     for variant in grads:
@@ -265,11 +288,17 @@ def main() -> None:
     load_runtime(case)
     if args.select_idle_amd_device:
         select_idle_amd_device()
+    failures = []
     for shape in selected_shapes(case, args):
         for name, value in shape.items():
             setattr(args, name, value)
         case.configure(args)
-        run_case(case, args)
+        try:
+            run_case(case, args)
+        except GateFailure as error:
+            failures.append(f"{case.problem()}: {error}")
+    if failures:
+        sys.exit("gate failures:\n" + "\n".join(failures))
 
 
 if __name__ == "__main__":

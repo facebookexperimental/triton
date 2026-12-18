@@ -14,8 +14,6 @@ CANDIDATE_CODE_MARKERS = ("TorchTLX pre-drain epilogue prefetch: gemm_drain", )
 INTERLEAVE_VARIANTS = True
 _COMMON_CONFIG: dict[str, object] = {
     "force_disable_caches": True,
-    "max_autotune": True,
-    "max_autotune_gemm_backends": "TRITON",
     "enable_caching_generated_triton_templates": False,
     "triton.tlx_mode": "force",
 }

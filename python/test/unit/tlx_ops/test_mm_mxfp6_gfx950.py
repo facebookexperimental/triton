@@ -152,6 +152,71 @@ def test_mm_mxfp6_gfx950_split_k_random(M, N, K, split_k, space, a_format, b_for
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("K,split_k", [
+    (2176, 2),
+    (2944, 3),
+    (3712, 4),
+    (4352, 5),
+    (5248, 6),
+    (6016, 7),
+    (6272, 8),
+])
+def test_mm_mxfp6_gfx950_auto_split_k_random(monkeypatch, K, split_k):
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import AUTO_SPLIT_K_FLAG, _auto_split_k, _interwave_block_n, mm_mxfp6
+
+    monkeypatch.setenv(AUTO_SPLIT_K_FLAG, "1")
+    # Two 256x128 tiles cannot take Stream-K, so K alone selects every automatic
+    # split count; each K-tile count also leaves an uneven remainder.
+    M, N = 512, 128
+    assert _interwave_block_n(M, N, K, 1) == 128
+    cu_count = torch.cuda.get_device_properties("cuda").multi_processor_count
+    assert _auto_split_k(M // 256 * (N // 128), K // 128, cu_count) == split_k
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a_codes = torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator)
+    b_codes = torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator)
+    a, b = _pack_fp6_dense(a_codes), _pack_fp6_dense(b_codes)
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    reference_a = _decode_fp6(a_codes, 2, 1) * torch.exp2(sa.double() - 127).repeat_interleave(32, dim=1)
+    reference_b = _decode_fp6(b_codes, 3, 3) * torch.exp2(sb.double() - 127).repeat_interleave(32, dim=1)
+    reference = reference_a @ reference_b.T
+    sa, sb = sa.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+    result = mm_mxfp6(a, sa, b, sb, out=out, space="heuristic")
+    assert result is out
+    tolerance = 1e-1 + 1e-2 * reference.abs() + 2**-14 * (reference_a.abs() @ reference_b.abs().T)
+    error = (result.double() - reference).abs()
+    assert torch.all(error <= tolerance), f"maximum error/tolerance: {(error / tolerance).max().item()}"
+    assert torch.equal(mm_mxfp6(a, sa, b, sb, space="heuristic"), result)
+    mn_major = mm_mxfp6(a, sa.T.contiguous(), b, sb.T.contiguous(), sf_layout="mn_major", space="heuristic")
+    assert torch.equal(mn_major, result)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mm_mxfp6_gfx950_auto_split_k_needs_its_flag(monkeypatch, enabled):
+    """Automatic split-K sums fp32 partials, which changes the bits, so without its flag a split_k=1 call on an
+    underfilled 256x128 grid keeps its single K pass."""
+    from triton.tlx.ops.kernels.mm_mxfp6 import gfx950
+
+    if enabled:
+        monkeypatch.setenv(gfx950.AUTO_SPLIT_K_FLAG, "1")
+    else:
+        monkeypatch.delenv(gfx950.AUTO_SPLIT_K_FLAG, raising=False)
+    calls = []
+    auto_split_k = gfx950._auto_split_k
+    monkeypatch.setattr(gfx950, "_auto_split_k", lambda *args: calls.append(args) or auto_split_k(*args))
+    M, N, K = 512, 128, 4352
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = _pack_fp6_dense(torch.randint(0, 64, (M, K), dtype=torch.uint8, device="cuda", generator=generator))
+    b = _pack_fp6_dense(torch.randint(0, 64, (N, K), dtype=torch.uint8, device="cuda", generator=generator))
+    sa = torch.randint(124, 129, (M, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    sb = torch.randint(124, 129, (N, K // 32), dtype=torch.uint8, device="cuda", generator=generator)
+    gfx950.mm_mxfp6(a, sa.view(torch.float8_e8m0fnu), b, sb.view(torch.float8_e8m0fnu), space="heuristic")
+    assert bool(calls) is enabled
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 @pytest.mark.parametrize("M,N,K,grid", [
     # Uneven ranges: tiles split two or three ways at varying K offsets.
     (512, 768, 2048, 5),
@@ -392,31 +457,30 @@ def _random_operands(M, N, K):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
-@pytest.mark.parametrize("M,N,K,split_k", [
+@pytest.mark.parametrize("space,M,N,K,split_k", [
     # 256x256 kernel: one odd tail tile, then fused split-K with odd and uneven splits.
-    (4096, 4096, 384, 1),
-    (4096, 2048, 1280, 2),
-    (4096, 2048, 1664, 4),
+    ("heuristic", 4096, 4096, 384, 1),
+    ("heuristic", 4096, 2048, 1280, 2),
+    ("heuristic", 4096, 2048, 1664, 4),
     # Unfused split-K.
-    (4096, 2048, 2048, 8),
+    ("heuristic", 4096, 2048, 2048, 8),
     # Stream-K.
-    (2048, 4096, 8192, 1),
+    ("heuristic", 2048, 4096, 8192, 1),
     # 256x128 kernel: the main loop alone, an odd tail tile plus an extra one,
     # an extra tile under fused split-K, and unfused split-K.
-    (2048, 512, 6144, 1),
-    (256, 128, 896, 2),
-    (512, 384, 3200, 4),
-    (1024, 640, 4224, 8),
+    ("heuristic", 2048, 512, 6144, 1),
+    ("heuristic", 256, 128, 896, 2),
+    ("heuristic", 512, 384, 3200, 4),
+    ("heuristic", 1024, 640, 4224, 8),
     # Native kernel, with 128- and 64-deep K tiles.
-    (128, 256, 640, 4),
-    (192, 320, 704, 1),
+    ("heuristic", 128, 256, 640, 4),
+    ("heuristic", 192, 320, 704, 1),
+    # The full space selects native configs and requires K divisible by 128.
+    ("full", 128, 256, 640, 4),
 ])
-@pytest.mark.parametrize("space", ["heuristic", "full"])
 def test_mm_mxfp6_gfx950_mn_major_matches_natural(M, N, K, split_k, space):
-    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import _interwave_block_n, mm_mxfp6
+    from triton.tlx.ops.kernels.mm_mxfp6.gfx950 import mm_mxfp6
 
-    if space == "full" and (K % 128 or _interwave_block_n(M, N, K, split_k) is not None):
-        pytest.skip("space only selects the native kernel's config, and 'full' needs K % 128 == 0")
     a, sa, b, sb = _random_operands(M, N, K)
     natural = mm_mxfp6(a, sa, b, sb, space=space, split_k=split_k)
     out = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)

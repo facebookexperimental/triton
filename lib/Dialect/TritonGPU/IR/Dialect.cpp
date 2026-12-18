@@ -883,7 +883,7 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
 // Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
 // addressing requires: memdesc_subslice aligns static origins to the extent's
 // pow2 part, and each coordinate step up to the source size moves one bit.
-static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
   return llvm::isPowerOf2_64(size) ||
          llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
 }
@@ -3153,14 +3153,18 @@ Attribute PaddedSharedEncodingAttr::parse(AsmParser &parser, Type type) {
   // Assume it's the first variant if offset or block is defined
   if (attrList.contains("offset") || attrList.contains("block")) {
     std::vector<std::string> inDimNames = {"offset", "block"};
+    bool allowMetadata = triton::tools::isNpotAllowed();
     // Error out on additional attribute names
     for (const NamedAttribute &attr : attrList) {
-      if (!llvm::is_contained(inDimNames, attr.getName())) {
+      if (!llvm::is_contained(inDimNames, attr.getName()) &&
+          !(allowMetadata && (attr.getName() == "inputRadices" ||
+                              attr.getName() == "outDimSizes"))) {
         parser.emitError(parser.getCurrentLocation(), "Unexpected attribute ")
             << attr.getName() << " found";
       }
     }
-    maybeLL = parseLinearLayout(attrList, parser, inDimNames);
+    maybeLL = parseLinearLayout(attrList, parser, inDimNames,
+                                /*serializedRank=*/0, /*allowMetadata=*/true);
   } else {
     // Parse the second form
     SmallVector<unsigned> order;
@@ -3243,7 +3247,7 @@ void PaddedSharedEncodingAttr::print(AsmPrinter &printer) const {
                               .transposeOuts(to_vector(ll.getOutDimNames()));
   auto offsetLayout = ll.sublayout({kOffset}, to_vector(ll.getOutDimNames()));
 
-  if (hasEmptyBlock && offsetLayout == identity) {
+  if (hasEmptyBlock && ll.isRadix2() && offsetLayout == identity) {
     printer << "order = [" << ArrayRef(getOrder()) << "], shape = ["
             << ArrayRef(shape) << "]";
   } else {
@@ -3329,6 +3333,10 @@ LogicalResult PaddedSharedEncodingAttr::verify(
   }
 
   auto kBlock = StringAttr::get(ctx, "block");
+  if (triton::tools::isNpotAllowed() && !ll.isRadix2() &&
+      ll.getInDimSize(kBlock) > 1)
+    return emitError()
+           << "mixed-radix padded shared layouts require a single CTA";
   if (!ll.removeZeroBasesAlongDim(kBlock).isInjective())
     return emitError() << "Broadcasting across CTAs requires zero block bases.";
 

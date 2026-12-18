@@ -32,6 +32,9 @@ NOISE_Z = 5
 NOISE_MIN_LOSS = 0.03
 NOISE_MIN_SIGMA = 0.005
 STABLE_NIGHTS = 3
+STEP_PLATEAU_SAMPLES = 5
+STEP_CONFIRM_SAMPLES = 2
+STEP_PLATEAU_SWING = 1.05
 STEP_RECURRING_DAYS = 28
 STEP_RECURRING_MAX_TOL = 0.03
 STEP_RECURRING_GAP_FRACTION = 0.35
@@ -434,6 +437,144 @@ def noise_row(case, held, current, keep, key="value"):
     }
 
 
+def recurring_low_stats(prior, low_level, high_level, onset_day):
+    """Count prior low->high recoveries and the longest prior low streak within STEP_RECURRING_DAYS."""
+    gap = abs(math.log(low_level / high_level))
+    tol = min(math.log(1 + STEP_RECURRING_MAX_TOL), STEP_RECURRING_GAP_FRACTION * gap)
+    if tol <= 0:
+        return 0, 0
+    near = lambda x, y: abs(math.log(x / y)) <= tol
+    seen_low, returns, cur_run, max_run = False, 0, 0, 0
+    for item in prior:
+        if (onset_day - day(item["date"])).days > STEP_RECURRING_DAYS:
+            continue
+        is_low, is_high = near(item["value"], low_level), near(item["value"], high_level)
+        if is_low and not is_high:
+            seen_low = True
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+            if is_high and not is_low and seen_low:
+                returns += 1
+                seen_low = False
+    return returns, max_run
+
+
+def _recurring_returns(prior, low_level, high_level, onset_day):
+    return recurring_low_stats(prior, low_level, high_level, onset_day)[0]
+
+
+def detect_steps(nights):
+    """Identify independent downward throughput plateaus per case, including second steps after an unfixed drop."""
+    series = collections.defaultdict(list)
+    for night in sorted(nights, key=lambda n: n["date"]):
+        mode = regime(night)
+        env = environment(night)
+        for op, result in sorted(night["ops"].items()):
+            for case in result["cases"]:
+                if not valid(case):
+                    continue
+                series[(night["platform"], op, case["direction"], case["key"], mode)].append({
+                    "date":
+                    night["date"], "sha":
+                    night["sha"], "value":
+                    level(case), "case":
+                    case, "space":
+                    result.get("space"), "environment":
+                    env
+                })
+
+    steps = []
+    for (platform, op, direction, key, mode), points in sorted(series.items()):
+        initial_baseline = None
+        last_onset = None
+        step_index = 0
+        for i in range(STEP_PLATEAU_SAMPLES, len(points) - STEP_CONFIRM_SAMPLES + 1):
+            if last_onset is not None and i - STEP_PLATEAU_SAMPLES < last_onset:
+                continue
+            pre = points[i - STEP_PLATEAU_SAMPLES:i]
+            post = points[i:i + STEP_CONFIRM_SAMPLES]
+            onset_day = day(post[0]["date"])
+            if (onset_day - day(pre[0]["date"])).days > MAX_AGE_DAYS:
+                continue
+            if (day(post[-1]["date"]) - onset_day).days > MAX_AGE_DAYS:
+                continue
+            pre_vals = [p["value"] for p in pre]
+            post_vals = [p["value"] for p in post]
+            if max(pre_vals) > STEP_PLATEAU_SWING * min(pre_vals):
+                continue
+            if max(post_vals) > STEP_PLATEAU_SWING * min(post_vals):
+                continue
+            mid = statistics.median(pre_vals)
+            sigma = spread(pre_vals)
+            if sigma is None:
+                continue
+            threshold = max(NOISE_MIN_LOSS, NOISE_Z * sigma)
+            if not all(math.log(v / mid) < -threshold for v in post_vals):
+                continue
+            post_mid = statistics.median(post_vals)
+            returns = _recurring_returns(points[:i], post_mid, mid, onset_day)
+            classification = "recurring_low" if returns >= STEP_RECURRING_RETURNS else "candidate"
+            if initial_baseline is None:
+                initial_baseline = mid
+            step_index += 1
+            last_onset = i
+            good = next(p for p in reversed(pre) if p["value"] >= mid)
+            bad = post[-1]
+            steps.append({
+                "platform":
+                platform,
+                "op":
+                op,
+                "direction":
+                direction,
+                "key":
+                key,
+                "regime":
+                list(mode),
+                "step_index":
+                step_index,
+                "classification":
+                classification,
+                "recurring_returns":
+                returns,
+                "onset":
+                post[0]["date"],
+                "date":
+                bad["date"],
+                "sha":
+                bad["sha"],
+                "good_date":
+                good["date"],
+                "good_sha":
+                good["sha"],
+                "baseline_dates": [p["date"] for p in pre],
+                "baseline":
+                mid,
+                "initial_baseline":
+                initial_baseline,
+                "current":
+                post_mid,
+                "ratio":
+                post_mid / mid,
+                "total_ratio":
+                post_mid / initial_baseline,
+                "required_ratio":
+                math.exp(-threshold) * mid / good["value"],
+                "space":
+                bad["space"],
+                "episode":
+                episode(
+                    {
+                        "platform": platform, "op": op, "direction": direction, "date": bad["date"], "environment":
+                        {"timing": {"latency_mode": mode[0], "replicates": mode[1]}}
+                    }, {"key": key, "onset": post[0]["date"]}),
+            })
+    return sorted(steps, key=lambda s: (s["date"], s["op"], s["direction"], s["key"], s["step_index"]))
+
+
 def episode(alert, case):
     """Hidden marker entry shared by both detectors: platform, case, timing regime and loss onset."""
     mode, replicates = regime({"timing": alert["environment"].get("timing")})
@@ -660,6 +801,7 @@ def main():
     parser.add_argument("--platform")
     parser.add_argument("--date")
     parser.add_argument("--out")
+    parser.add_argument("--steps-out", help="optional path to write shadow plateau-step candidates")
     parser.add_argument("--file-issues", action="store_true")
     parser.add_argument("--queue-bisects", action="store_true")
     parser.add_argument("--artifact-name")
@@ -680,6 +822,9 @@ def main():
         print("Historical dispatch; no current alerts.")
         alerts = []
     Path(args.out).write_text(json.dumps(alerts, indent=2))
+    if args.steps_out:
+        Path(args.steps_out).write_text(
+            json.dumps([s for s in detect_steps(nights) if s["date"] == args.date], indent=2))
     print(f"{args.platform} {args.date}: {len(alerts)} regression cohort(s)")
     if args.file_issues and alerts:
         repo = os.environ["GITHUB_REPOSITORY"]

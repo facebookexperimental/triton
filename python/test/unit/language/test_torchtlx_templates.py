@@ -952,34 +952,44 @@ class TestTLXTemplates(TestCase):
         self.assertEqual((tma, tma_fp32), ([1], [0]))
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
-    def test_tlx_amd_mm_template_is_registered_once(self):
+    @parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
+    def test_tlx_amd_mm_template_is_registered_once(self, arch):
         from torch._inductor.kernel.mm import mm_template
         from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
 
         templates = [mm_template]
         kernel_inputs = _mm_kernel_inputs_stub()
-        with mock.patch.object(_tlx_mm, "is_rocm", return_value=True):
+        target = types.SimpleNamespace(
+            is_gfx942=arch == "gfx942",
+            is_gfx950=arch == "gfx950",
+            is_gfx1250=arch == "gfx1250",
+        )
+        with (
+                mock.patch.object(_tlx_mm, "is_rocm", return_value=True),
+                mock.patch.object(_tlx_mm, "current_target", return_value=target),
+        ):
             self.assertIs(_tlx_mm.append_tlx(templates, "mm", kernel_inputs), templates)
             self.assertIs(_tlx_mm.append_tlx(templates, "mm", kernel_inputs), templates)
 
-        expected = ([_tlx_mm.gfx942_mm_template.uid] if is_gfx942() else [
-            _tlx_mm.gfx950_mm_extern.uid,
-            _tlx_mm.gfx950_mm_streamk_extern.uid,
-            _tlx_mm.gfx950_mm_ragged_n_extern.uid,
-            _tlx_mm.gfx950_mm_m192n256_extern.uid,
-            _tlx_mm.gfx950_mm_hybrid_n160_extern.uid,
-            _tlx_mm.gfx950_mm_cached_b_template.uid,
-            _tlx_mm.gfx950_mm_interwave_template.uid,
-            _tlx_mm.gfx950_mm_lds_template.uid,
-            _tlx_mm.gfx950_mm_fragmented_register_template.uid,
-            _tlx_mm.gfx950_mm_fragmented_m_template.uid,
-            _tlx_mm.gfx950_mm_wave_grid_template.uid,
-            _tlx_mm.gfx950_mm_short_k_template.uid,
-            _tlx_mm.gfx950_mm_row_major_direct_template.uid,
-            _tlx_mm.gfx950_mm_local_split_u_template.uid,
-            _tlx_mm.gfx950_mm_register_template.uid,
-            _tlx_mm.gfx950_mm_persistent_template.uid,
-        ])
+        expected = ([_tlx_mm.gfx942_mm_template.uid]
+                    if arch == "gfx942" else [_tlx_mm.gfx1250_mm_tdm_template.uid] if arch == "gfx1250" else [
+                        _tlx_mm.gfx950_mm_extern.uid,
+                        _tlx_mm.gfx950_mm_streamk_extern.uid,
+                        _tlx_mm.gfx950_mm_ragged_n_extern.uid,
+                        _tlx_mm.gfx950_mm_m192n256_extern.uid,
+                        _tlx_mm.gfx950_mm_hybrid_n160_extern.uid,
+                        _tlx_mm.gfx950_mm_cached_b_template.uid,
+                        _tlx_mm.gfx950_mm_interwave_template.uid,
+                        _tlx_mm.gfx950_mm_lds_template.uid,
+                        _tlx_mm.gfx950_mm_fragmented_register_template.uid,
+                        _tlx_mm.gfx950_mm_fragmented_m_template.uid,
+                        _tlx_mm.gfx950_mm_wave_grid_template.uid,
+                        _tlx_mm.gfx950_mm_short_k_template.uid,
+                        _tlx_mm.gfx950_mm_row_major_direct_template.uid,
+                        _tlx_mm.gfx950_mm_local_split_u_template.uid,
+                        _tlx_mm.gfx950_mm_register_template.uid,
+                        _tlx_mm.gfx950_mm_persistent_template.uid,
+                    ])
         self.assertEqual(
             [template.uid for template in templates if template.uid in expected],
             expected,
