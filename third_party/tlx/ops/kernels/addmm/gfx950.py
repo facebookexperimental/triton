@@ -194,6 +194,10 @@ _SHALLOW_K797_MT192X128_PLAN.update(
     store_cache=".cs",
     prefetch_bias=True,
 )
+# K=607 rows are only 2 B aligned. Zero-pad K to 640 = 10 x K64 so the
+# padded GEMM has no K tail and can use the direct-to-LDS shallow-K plan.
+_SHALLOW_K607_PADDED_K = tl.constexpr(640)
+_SHALLOW_K607_PADDED_PLAN = _SHALLOW_K512_MT256_DIRECT_PLAN
 _SHALLOW_K607_PADDED_DISPATCH_OPTIONS = {
     "OUTPUT_PRECISION_BIAS": True,
     "STORE_CACHE": ".cs",
@@ -238,7 +242,7 @@ def _pack_shallow_k607_rows(
         eviction_policy="evict_first",
     )
     tl.store(
-        destination + rows[:, None] * 608 + cols0[None, :],
+        destination + rows[:, None] * _SHALLOW_K607_PADDED_K + cols0[None, :],
         values0,
         mask=row_mask,
     )
@@ -250,9 +254,9 @@ def _pack_shallow_k607_rows(
         eviction_policy="evict_first",
     )
     tl.store(
-        destination + rows[:, None] * 608 + cols1[None, :],
+        destination + rows[:, None] * _SHALLOW_K607_PADDED_K + cols1[None, :],
         values1,
-        mask=row_mask & (cols1[None, :] < 608),
+        mask=row_mask,
     )
 
 
@@ -620,8 +624,9 @@ def _shallow_k607_padded_dispatch(a, b):
 def _launch_shallow_k607_padded(a, b, bias, out):
     m, _ = a.shape
     n = b.shape[1]
-    a_padded = torch.empty((m, 608), device=a.device, dtype=a.dtype)
-    b_storage = torch.empty((n, 608), device=b.device, dtype=b.dtype)
+    padded_k = _SHALLOW_K607_PADDED_K.value
+    a_padded = torch.empty((m, padded_k), device=a.device, dtype=a.dtype)
+    b_storage = torch.empty((n, padded_k), device=b.device, dtype=b.dtype)
     b_padded = b_storage.T
     rows_per_program = 16
     a_programs = triton.cdiv(m, rows_per_program)
@@ -638,8 +643,13 @@ def _launch_shallow_k607_padded(a, b, bias, out):
         ROWS_PER_PROGRAM=rows_per_program,
         num_warps=4,
     )
-    dispatch = _shallow_k607_padded_dispatch(a_padded, b_padded)
-    return _mm._launch_dispatch(a_padded, b_padded, out, dispatch, bias=bias)
+    return _mm._wg_matmul(
+        a_padded,
+        b_padded,
+        bias=bias,
+        out=out,
+        _candidate_plan=_SHALLOW_K607_PADDED_PLAN,
+    )
 
 
 def _validate_operands(a, b, out):
