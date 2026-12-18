@@ -134,9 +134,12 @@ GATE_BASE_FULL = 160
 # attention CTAs 192 .. 193 (CTA 193 holds KV head 1's last split).
 VERIFY_CODE_TASKS = 56
 VERIFY_CODE_BASE = 200
-# A sliding verify launch takes the step's own tokens as a separate part (attention.own8_stage), 2 tasks a request on
-# CTAs idle at entry (at 8 rows CTAs 160 .. 161); merge then weighs SPLITS + 1 parts in OWN8_SLOTS_K slots.
-OWN8_BASE = {8: 160}
+# A sliding verify launch takes the step's own tokens as a separate part (attention.own8_stage), 2 tasks a request: at
+# 8 rows on CTAs 160 .. 161, idle at entry; at 16 rows on CTAs 226 .. 229, past attn's 64 tasks on CTAs 162 .. 225,
+# after their code-warm task (an own8 task waits for qkvg's rows anyway). merge (and merge2) then weigh SPLITS + 1
+# parts in OWN8_SLOTS_K slots, so a request's sliding attention is the same alone (8 rows) and with another request
+# (16 rows).
+OWN8_BASE = {8: 160, 16: 226}
 OWN8_SLOTS_K = tl.constexpr(32)
 # Past 8 rows, merge's tasks of each half of the rows (8 rows x MERGE_TASKS) on CTAs 128 .. 255.
 MERGE_HALF = 128
@@ -205,13 +208,13 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
         assert m.name == "merge" and m.base == MERGE_HALF and m.tasks == 2 * MERGE_HALF, m
         attn = attn[:-1] + (Stage("merge", MERGE_HALF, m.base, reads=m.reads,
                                   writes=m.writes), Stage("merge2", MERGE_HALF, m.base, reads=m.reads, writes=m.writes))
-    verify_1x8 = not full and chain == 8 and rows == 8
-    if verify_1x8:
-        # The step's own tokens as a separate part, right after attn (before merge).
+    if not full and chain == 8:
+        # The step's own tokens as a separate part, right after attn (before merge, or merge and merge2 at 16 rows).
         ai = [x.name for x in attn].index("attn") + 1
         a_reads = attn[ai - 1].reads
         attn = attn[:ai] + (Stage("own8", rows // chain * int(attention.KV_HEADS), OWN8_BASE[rows], reads=a_reads,
                                   writes=("part", "lse")), ) + attn[ai:]
+    verify_1x8 = not full and chain == 8 and rows == 8
     code = Stage("code", VERIFY_CODE_TASKS, VERIFY_CODE_BASE) if verify_1x8 else Stage("code", CODE_TASKS, CODE_BASE)
     stages = ((code, ) + front + attn + moe_route.pre_stages(rows) +
               attn_tail.stages(_bases(rows, "oproj", "tail"), rows) + moe_route.stages(_route_bases(rows), rows) +
@@ -374,7 +377,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     if schedule.has_stage(PLAN, "merge2"):
         task, active = schedule.stage_task(PLAN, "merge2")
         if active:
-            attention.merge_stage(mb, schedule.stage_tasks(PLAN, "merge") + task, SPLITS, seq_len, WIN, MULTI)
+            merged = schedule.stage_tasks(PLAN, "merge")  # merge2's tasks follow merge's
+            if OWN8:
+                attention.merge_stage(mb, merged + task, OWN8_SLOTS_K, seq_len, WIN, MULTI, SPLITS + 1)
+            else:
+                attention.merge_stage(mb, merged + task, SPLITS, seq_len, WIN, MULTI)
     if schedule.has_stage(PLAN, "routerpre"):
         # The wrapped router tasks' weights and lg2 term, while these CTAs wait for z (oproj's input).
         task, active = schedule.stage_task(PLAN, "routerpre")

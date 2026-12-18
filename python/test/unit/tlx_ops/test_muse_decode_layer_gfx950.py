@@ -1016,9 +1016,10 @@ def test_verify_row_lengths():
 
 def test_verify_plans_are_valid():
     """The verify plans (q = 8) of both kinds at T = 8 and 16: a full layer's attention on CTAs 128..255 beside one
-    128-task gate stage at the qkvg stage's base; a sliding 1x8 launch takes the step's own tokens as a separate part
-    on CTAs 160..161, and its code warm runs 56 tasks from CTA 200. Every verify plan differs from the decode plan of
-    its width. (The region and tail checks of every launch shape are in ``test_plans_are_valid_and_validated``.)"""
+    128-task gate stage at the qkvg stage's base; a sliding launch takes the step's own tokens as a separate part, 2
+    tasks a request (CTAs 160..161 at 1x8, 226..229 at 2x8), and a 1x8 launch's code warm runs 56 tasks from CTA 200.
+    Every verify plan differs from the decode plan of its width. (The region and tail checks of every launch shape are
+    in ``test_plans_are_valid_and_validated``.)"""
     q = widths.VERIFY_Q
     assert widths.VERIFY_WIDTHS == (8, 16)
     for full in (False, True):
@@ -1032,7 +1033,7 @@ def test_verify_plans_are_valid():
             elif rows == 8:
                 assert stages["own8"] == (2, 160) and stages["code"] == (56, 200)
             else:
-                assert "own8" not in stages
+                assert stages["own8"] == (4, 226)
             assert p.key != layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).key
 
 
@@ -1528,11 +1529,13 @@ def test_rejects_bad_inputs():
 
 _POISON = 448.0  # FP8 E4M3's largest value: a key or value that no row may attend
 _EDGE_V = 32.0
-# z of a request in a verify launch of two requests against the request launched alone, in BF16 steps at the head's
-# largest |z| (``_head_steps``). A full layer splits a request's keys 64 ways in a launch of two requests and 128 ways
-# alone; a sliding layer takes the step's own tokens as a separate part alone and in its last split with two requests.
-# Either way the same terms are summed in another order and P rounds to BF16 against another running maximum, before
-# z rounds once before and once after the head norm.
+# A full layer's z of a request in a verify launch of two requests against the request launched alone, in BF16 steps
+# at the head's largest |z| (``_head_steps``): the layer splits a request's keys 64 ways with two requests and 128 ways
+# alone, so the same terms are summed in another order and P rounds to BF16 against another running maximum, before z
+# rounds once before and once after the head norm. On a sliding layer every output of the request is the same bits
+# alone and batched: its attention takes the same parts at both widths (own8_stage), and every later stage computes a
+# row the same way at 8 and 16 rows. The router runs the same row form at both widths (only a launch of 1 row takes
+# another); the MoE stages' width-dependent forms change only where a row's work runs (its rank, CTA and MFMA row).
 _ALONE_Z_STEPS = 8
 
 
@@ -1661,17 +1664,24 @@ def _alone_worker(rank, world, port, cells):
                 for name in ("k", "v"):
                     if not torch.equal(both[name][rows], one[name]):
                         failures.append(f"{label}, request {r}: its {name.upper()} rows differ from the request alone")
-                steps = _head_steps(both["z"][rows], one["z"])
-                if not steps <= _ALONE_Z_STEPS:
-                    failures.append(f"{label}, request {r}: z {steps:.3g} BF16 steps from the request alone (bound "
-                                    f"{_ALONE_Z_STEPS})")
+                if full:
+                    steps = _head_steps(both["z"][rows], one["z"])
+                    if not steps <= _ALONE_Z_STEPS:
+                        failures.append(f"{label}, request {r}: z {steps:.3g} BF16 steps from the request alone (bound "
+                                        f"{_ALONE_Z_STEPS})")
+                else:
+                    for name in ("z", "hp", "ids", "weights", "h", "a"):
+                        if not torch.equal(_bits(both[name][rows]), _bits(one[name])):
+                            failures.append(f"{label}, request {r}: {name} differs from the request alone")
     _finish(ws, cpu_group, failures, "verify requests alone")
 
 
 @requires_tp8
 def test_verify_requests_match_each_request_alone():
     """Each two-request cell of ``_VERIFY_CACHED`` (both layer kinds) against each request's own verify launch: the
-    request's K / V rows are the same bits, and its z is within ``_ALONE_Z_STEPS`` BF16 steps at each head's scale."""
+    request's K / V rows are the same bits. On a full layer its z is within ``_ALONE_Z_STEPS`` BF16 steps at each
+    head's scale. On a sliding layer its z, hp, route ids and weights, residual rows and next attention input are the
+    same bits."""
     _spawn(_alone_worker, _WORLD, tuple(c for c in _VERIFY_CACHED if len(c) == 2), timeout_s=3600)
 
 
