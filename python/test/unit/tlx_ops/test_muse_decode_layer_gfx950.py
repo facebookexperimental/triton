@@ -3,10 +3,11 @@ xGMI-connected GPUs). The plan, protocol and packing checks run on the CPU (eigh
 mailbox stores and a compile of the BF16 expert layers on one gfx950 GPU. The layer checks spawn eight ranks and
 compare every stage of a launch with an unfused PyTorch reference computed from the kernel's own input to that stage,
 so that a difference upstream does not propagate. Layers 1 .. 60 hold MXFP4 experts, layers 0 and 61 BF16 experts
-(every rank holds 1/8 of every expert)."""
+(every rank holds 1/8 of every expert); the last layer can also compute the model's final norm."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import importlib
@@ -38,7 +39,7 @@ from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, bf16_experts, packing, peer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox, plan
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels._tlx import linear_layout
-from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer, widths
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer, moe_tail, widths
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles
 
 _WORLD = 8
@@ -180,6 +181,14 @@ def _finish(ws, cpu_group, failures, what):
     dist.destroy_process_group()
     bad = [f"rank {rank}: {failure}" for rank, report in enumerate(reports) for failure in report]
     assert not bad, f"{what}:\n" + "\n".join(bad[:60])
+
+
+def _rank_differences(cpu_group, outputs):
+    """The outputs (``{name: tensor}``, whole rows that every rank holds) whose bits differ from rank 0's."""
+    mine = {name: _bits(t).cpu() for name, t in outputs.items()}
+    every = [None] * _WORLD
+    dist.all_gather_object(every, mine, group=cpu_group)
+    return [f"{name} differs from rank 0's" for name in mine if not torch.equal(mine[name], every[0][name])]
 
 
 # --- Reference: the layer's equations, one stage at a time, on TP8 ----------------------------------------------------
@@ -882,7 +891,9 @@ class _Cell:
 def test_plans_are_valid_and_validated():
     """Every plan of a width in ``WIDTHS`` (both layer kinds, MXFP4 or BF16 experts) runs on the 256-CTA grid on TP8,
     and its regions fit the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at one offset past every
-    plan's other regions; the plan checks reject broken plans."""
+    plan's other regions; a BF16 expert plan holds the final norm's parts, a pair for each out task of every row a
+    launch may serve, as a tail region after cz (whose offset stays), and the out tasks run in one round. The plan
+    checks reject broken plans."""
     assert layer.GRID == 256
     assert plan.LAYER_SLOTS == _runner.LAYER_SLOTS == mailbox.LAYER_SLOTS.value == 64
     assert _runner.WIDTHS == (1, 2, 4, 8, 16) and _runner.MAX_ROWS == 16
@@ -901,6 +912,11 @@ def test_plans_are_valid_and_validated():
                 assert end <= p.scratch_pairs, (full, bf16, rows, name)
             assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, bf16, rows)
             assert all(p.offset(name) >= tail_at for name in p.tail), (full, bf16, rows)
+            out = next(stage for stage in p.stages if stage.name == "out")
+            assert out.tasks == int(moe_tail.OUT_TASKS) * rows <= p.grid, (full, bf16, rows)
+            assert p.tail == (("cz", "fnsum") if bf16 else ("cz", )) and p.offset("cz") == tail_at, (full, bf16, rows)
+            fnsum = _runner.MAX_ROWS * out.tasks // rows if bf16 else None  # a pair per out task of every row
+            assert dict(p.regions).get("fnsum") == fnsum, (full, bf16, rows)
     base = layer.layer_plan(True, 4, False, layer.served_multi_req(True, 4))
     first = base.stages[0]
     broken = [
@@ -981,8 +997,14 @@ def _digest_worker(rank, world, port):
         args = dict(agreed, **(change if rank == odd else {}))
         with pytest.raises(InvalidInput, match=f"TP rank {odd} differs from TP rank 0 in {fields}$"):
             ws.prepare(args.pop("layers"), **args)
+    args = dict(agreed, layers={1: sliding, 2: last}, pre_norm_bf16=rank == odd)
+    with pytest.raises(InvalidInput, match=f"TP rank {odd} differs from TP rank 0 in final norm in the last layer$"):
+        ws.prepare(args.pop("layers"), **args)
     args = dict(agreed, shapes=(3, ) if rank == odd else (1, 2, 4))
     with pytest.raises(InvalidInput, match=f"preparation failed\nTP rank {odd}: unsupported gfx950 Muse decode shapes"):
+        ws.prepare(args.pop("layers"), **args)
+    args = dict(agreed, pre_norm_bf16=rank == odd)  # with an MXFP4 last layer
+    with pytest.raises(InvalidInput, match=f"preparation failed\nTP rank {odd}: pre_norm_bf16 computes the final norm"):
         ws.prepare(args.pop("layers"), **args)
     # The poll retry limit (from timeout_s) is compiled into the kernel's waits: the ranks must agree on it too.
     ws = gfx950.Workspace(cpu, group=None, cpu_group=cpu_group, timeout_s=5.0 if rank == odd else 20.0)
@@ -996,8 +1018,8 @@ def _digest_worker(rank, world, port):
 def test_protocol_digests_must_agree():
     """Eight Gloo ranks on the CPU: identical inputs give one launch protocol (layer order and kinds, MXFP4 or BF16
     experts included, decode widths, KV format, page-table width, window, poll retry limit, kernel source, mailbox
-    plans); one rank that deviates in any of them makes every rank raise ``InvalidInput`` naming it, before anything
-    compiles."""
+    plans, the final norm in the last layer); one rank that deviates in any of them, or whose inputs ``prepare``
+    rejects, makes every rank raise ``InvalidInput`` naming it, before anything compiles."""
     _spawn(_digest_worker, _WORLD, timeout_s=300)
 
 
@@ -1111,6 +1133,98 @@ def test_bf16_weights_are_validated():
     _spawn(_bf16_weights_worker, _WORLD, timeout_s=300)
 
 
+def _pre_norm_worker(rank, world, port):
+    _init_cpu(rank, world, port)
+    peer.PeerScratch = _CpuPeer
+    _runner.build_experts = lambda *tensors, **kwargs: ()
+    torch.cuda.device = contextlib.nullcontext  # prepare's device context, on the CPU
+    cpu, cpu_group = torch.device("cpu"), dist.new_group(backend="gloo")
+    mxfp4 = gfx950.prepare_weights(_host_weights(), None, True, cpu, group=None)
+    sliding = dataclasses.replace(mxfp4, full=False)
+    first, last = (dataclasses.replace(mxfp4, full=full, bf16=True) for full in (False, True))
+    caches = tuple(torch.zeros(64, 2, 64, dtype=torch.uint8).view(torch.float8_e4m3fn) for _ in range(2))
+    ws = gfx950.Workspace(cpu, group=None, cpu_group=cpu_group, timeout_s=20.0)
+    # prepare without its compiles and mailbox binding, and launches recorded.
+    compiled, launched = [], []
+    ws.precompile, ws.bind = compiled.append, lambda **kwargs: None
+
+    def record(layer, stream, x, **kwargs):
+        launched.append((layer, kwargs["final_norm"]))
+        return kwargs["out"], kwargs["attn_out"]
+
+    ws.launch = record
+
+    def prepare(layers, pre_norm):
+        ws.prepare(layers, caches={i: caches for i in layers}, max_pages=1, shapes=(1, ), pre_norm_bf16=pre_norm)
+        assert compiled == [1]
+        compiled.clear()
+
+    # The last prepared layer must hold BF16 experts.
+    with pytest.raises(InvalidInput, match="TP rank 0: pre_norm_bf16 computes the final norm in the last prepared"):
+        prepare({0: first, 1: mxfp4}, True)
+    assert not compiled
+    x, stream = torch.zeros(1, _HIDDEN, dtype=torch.bfloat16), torch.zeros(1, _HIDDEN)
+    one = torch.ones(1, dtype=torch.int32)
+    meta = dict(seq=one, loc=one - 1, pt=one[None] - 1, cos_sin=torch.zeros(16, 64), k_cache=caches[0],
+                v_cache=caches[1])
+
+    def call(layer, *, keep=False, pre_norm=False, workspace=ws, weights=None):
+        weights = workspace._op_weights[layer] if weights is None else weights
+        gfx950.launch(x, stream, torch.empty_like(x), None if keep else torch.empty_like(stream), meta, weights,
+                      workspace, layer, keep_residual_cols=keep, pre_norm_bf16=pre_norm)
+
+    wrong = ("pre_norm_bf16 takes whole residual rows on the last layer of a gfx950 Muse decode workspace prepared "
+             "with pre_norm_bf16=True")
+    missing = "the last layer of a gfx950 Muse decode workspace prepared with pre_norm_bf16=True takes pre_norm_bf16"
+    columns = "the last gfx950 Muse decode layer must return whole residual rows"
+    # Prepared with the final norm in layer 61.
+    prepare({0: first, 1: mxfp4, 61: last}, True)
+    assert ws._layer_order == (0, 1, 61) and ws.final_norm_layer == 61 and not ws._prepare_failed
+    call(0, keep=True)
+    for kwargs in (dict(keep=True), {}):  # the residual's columns; whole rows on a layer before the last
+        with pytest.raises(InvalidInput, match=wrong):
+            call(1, pre_norm=True, **kwargs)
+    call(1, keep=True)
+    with pytest.raises(InvalidInput, match=missing):
+        call(61)
+    with pytest.raises(InvalidInput, match=columns):  # the residual's columns on the last layer
+        call(61, keep=True, pre_norm=True)
+    call(61, pre_norm=True)
+    # Prepared without it.
+    prepare({0: first, 1: mxfp4, 61: last}, False)
+    assert ws._layer_order == (0, 1, 61) and ws.final_norm_layer is None and not ws._prepare_failed
+    call(0, keep=True)
+    call(1, keep=True)
+    with pytest.raises(InvalidInput, match=wrong):
+        call(61, pre_norm=True)
+    call(61)
+    # MXFP4 layers only, without it.
+    prepare({1: sliding, 2: mxfp4}, False)
+    assert ws._layer_order == (1, 2) and ws.final_norm_layer is None and not ws._prepare_failed
+    call(1, keep=True)
+    with pytest.raises(InvalidInput, match=wrong):
+        call(2, pre_norm=True)
+    call(2)
+    # Not prepared: a single launch.
+    fresh = gfx950.Workspace(cpu, group=None, cpu_group=cpu_group, timeout_s=20.0)
+    with pytest.raises(InvalidInput, match=wrong):
+        call(61, pre_norm=True, workspace=fresh, weights=last)
+    assert launched == [(0, False), (1, False), (61, True), (0, False), (1, False), (61, False), (1, False), (2, False)]
+    dist.destroy_process_group(cpu_group)
+    dist.destroy_process_group()
+
+
+def test_pre_norm_bf16_needs_whole_rows_and_the_last_layer():
+    """Eight Gloo ranks on the CPU. ``prepare`` runs to completion, its compiles, mailbox binding and device context
+    stubbed out, for layers 0, 1 and 61 (BF16, MXFP4 and BF16 experts) with and without ``pre_norm_bf16`` and for
+    MXFP4 layers alone without it: it leaves the layer order, the final-norm layer and a workspace that launches. The
+    op's launch checks on the state it leaves: ``pre_norm_bf16`` raises ``InvalidInput`` with the residual's columns,
+    on a layer before the last, on a workspace prepared without it and on an unprepared one; on a workspace prepared
+    with it, the last layer needs it and whole rows. ``prepare`` with it raises when the last prepared layer holds
+    MXFP4 experts."""
+    _spawn(_pre_norm_worker, _WORLD, timeout_s=300)
+
+
 # --- One GPU: mailbox stores -----------------------------------------------------------------------------------------
 
 # Each thread holds both elements, and all lanes and warps replicate them.
@@ -1196,9 +1310,9 @@ def test_zero_sentinel_words_round_trip():
 @requires_gfx950
 def test_bf16_variants_compile():
     """Compile only, one GPU, rank 0: the one-row launches of a layer like the model's first (sliding, BF16 experts)
-    and of one like its last (full, BF16 experts), as the runner compiles them before the slices exist: on a w13
-    stand-in of their 2 GiB (a storage over 2 GiB - 1 bytes changes the compile key on AMD). Two kernels, neither of
-    which uses scratch."""
+    and of one like its last (full, BF16 experts, with the final norm), as the runner compiles them before the slices
+    exist: on a w13 stand-in of their 2 GiB (a storage over 2 GiB - 1 bytes changes the compile key on AMD). Two
+    kernels, neither of which uses scratch."""
     device = torch.device("cuda", 0)
     tiles = ("qkvg", "o", "pool", "post")  # BF16 tiles; the other dense operands are FP32
     with torch.cuda.device(device):
@@ -1213,6 +1327,7 @@ def test_bf16_variants_compile():
         runner = _runner.Runner(rank=0, device=device, peer=mailboxes)
         runner.add_layer(0, weights, full=False, bf16=True)
         runner.add_layer(61, weights, full=True, bf16=True)
+        runner.final_norm_layer = 61
         before = runner.jit_entries()
         runner.precompile(1)
         assert runner.jit_entries() - before == 2
@@ -1226,19 +1341,20 @@ def _workspace(device, cpu_group):
     return ops.muse_decode_monokernel_workspace(device, cpu_group=cpu_group)
 
 
-def _adapter_step(ws, weights, stream, x, metas, *, whole=(), check=True, replicated=None):
+def _adapter_step(ws, weights, stream, x, metas, *, whole=(), check=True, replicated=None, pre_norm=False):
     """One decode step over the prepared layers as SGLang's adapter makes it: the residual a call returns goes to the
     next call unchanged, ``new_stream`` is always the step's stream, an intermediate layer keeps its residual unless
-    listed in ``whole``, and the last layer hands whole rows back in ``stream``. ``check``: also check (with a
-    synchronization) that a call that keeps its residual leaves ``stream`` alone. ``replicated``: a list to append
-    ``(name, bits)`` to for each call's outputs that every rank holds whole: the next attention input, and the rows a
-    call keeps when they are whole rows."""
+    listed in ``whole``, and the last layer hands whole rows back in ``stream`` (``pre_norm``: with the model's final
+    norm). ``check``: also check (with a synchronization) that a call that keeps its residual leaves ``stream`` alone.
+    ``replicated``: a list to append ``(name, bits)`` to for each call's outputs that every rank holds whole: the next
+    attention input, and the rows a call keeps when they are whole rows."""
     owned, order = None, sorted(weights)
     for i in order:
         keep = i != order[-1] and i not in whole
         before = _bits(stream) if check and keep else None
+        final = pre_norm and i == order[-1]  # the model's final norm
         x, out = ops.muse_decode_monokernel(x, stream if owned is None else owned, weights[i], ws, i, positions=None,
-                                            new_stream=stream, keep_residual_cols=keep, **metas[i])
+                                            new_stream=stream, keep_residual_cols=keep, pre_norm_bf16=final, **metas[i])
         if before is not None:
             assert torch.equal(_bits(stream), before), f"layer {i} wrote new_stream while keeping its residual"
         assert keep or out is stream, f"layer {i} returned whole rows elsewhere than new_stream"
@@ -1251,15 +1367,16 @@ def _adapter_step(ws, weights, stream, x, metas, *, whole=(), check=True, replic
     return stream, x
 
 
-def _whole_rows_step(ws, weights, stream, x, metas):
+def _whole_rows_step(ws, weights, stream, x, metas, *, pre_norm=False):
     """One decode step that hands whole residual rows between the layers: the first in place, the others into new
-    buffers."""
+    buffers (``pre_norm``: the last layer with the model's final norm)."""
     order = sorted(weights)
     for i in order:
         new = stream if i == order[0] else torch.empty_like(stream)
         positions = metas[i]["seq_lens"].long() - 1
         x, out = ops.muse_decode_monokernel(x, stream, weights[i], ws, i, positions=positions, new_stream=new,
-                                            out=torch.empty_like(x), **metas[i])
+                                            out=torch.empty_like(x), pre_norm_bf16=pre_norm and i == order[-1],
+                                            **metas[i])
         assert out is new
         stream = out
     return stream, x
@@ -1343,7 +1460,7 @@ def test_bf16_layer_matches_an_unfused_reference():
 
 def _ends(device, rank):
     """A model's two ends around two MXFP4 layers, ``({0: BF16 experts, sliding; 1: MXFP4, full; 2: MXFP4, sliding;
-    61: BF16 experts, full}, cos_sin)``."""
+    61: BF16 experts, full}, cos_sin)``: the final norm goes in layer 61."""
     stored = _stored_weights(device, rank, _SEED)
     _, bf16 = _bf16_layer_weights(device, rank, _SEED + 1)
     first = ops.muse_decode_monokernel_weights(bf16, full=False)
@@ -1372,7 +1489,7 @@ def _chain_worker(rank, world, port, ends=False):
         batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width, spare=1, kv=kv)
         caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
         start = {i: tuple(t.clone() for t in pair) for i, pair in caches.items()}
-        ws.prepare(kinds, caches=caches, max_pages=batch.page_table.shape[1], shapes=(width, ))
+        ws.prepare(kinds, caches=caches, max_pages=batch.page_table.shape[1], shapes=(width, ), pre_norm_bf16=ends)
         # Two steps (the second one token later), with a layer of the caller's before each.
         steps = [{i: dict(batch.meta(*caches[i], seq_len=batch.seq_len + s), cos_sin=cos_sin)
                   for i in kinds}
@@ -1388,10 +1505,11 @@ def _chain_worker(rank, world, port, ends=False):
                 if name == "adapter":
                     # The second step also returns whole rows mid-step, as for a layer whose output is captured.
                     outputs = []
-                    stream, x = _adapter_step(ws, kinds, stream, x, metas, whole=(2, ) if s else (), replicated=outputs)
+                    stream, x = _adapter_step(ws, kinds, stream, x, metas, whole=(2, ) if s else (), replicated=outputs,
+                                              pre_norm=ends)
                     replicated += [(f"step {s}: {what}", bits) for what, bits in outputs]
                 else:
-                    stream, x = _whole_rows_step(ws, kinds, stream, x, metas)
+                    stream, x = _whole_rows_step(ws, kinds, stream, x, metas, pre_norm=ends)
                 x = _host_layer(stream, x)
             results[name] = [_bits(stream), _bits(x)] + [_bits(t) for pair in caches.values() for t in pair]
         if not all(torch.equal(a, b) for a, b in zip(*results.values())):
@@ -1414,9 +1532,58 @@ def test_residual_hand_off_chain():
 @requires_tp8_bf16
 def test_steps_run_both_ends():
     """As :func:`test_residual_hand_off_chain`, with the model's two ends: layers 0 (BF16 experts, sliding), 1 and 2
-    (MXFP4, full then sliding) and 61 (BF16 experts, full): at every width, with each cache, the adapter's hand-off
-    gives the bits of whole-row hand-offs."""
+    (MXFP4, full then sliding) and 61 (BF16 experts, full), the last one with the model's final norm
+    (``pre_norm_bf16``): at every width, with each cache, the adapter's hand-off gives the bits of whole-row
+    hand-offs."""
     _spawn(_chain_worker, _WORLD, True, timeout_s=1800)
+
+
+def _final_norm_worker(rank, world, port):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _bf16_layer_weights(device, rank, _SEED)
+    packed = ops.muse_decode_monokernel_weights(stored, full=True)
+    del stored
+    failures, shares = [], []
+    for kv, width in ((kv, width) for kv in (_runner.FP8, torch.bfloat16) for width in _runner.WIDTHS):
+        batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width, kv=kv)
+        cell, got = _Cell(True, batch.lengths, kv), {}
+        for pre_norm in (False, True):
+            # Layer 61 as the model's last layer, prepared without and with the final norm; the second launch writes
+            # the first one's K / V rows again.
+            ws.prepare({61: packed}, caches={61: (batch.k_cache, batch.v_cache)}, max_pages=batch.page_table.shape[1],
+                       shapes=(width, ), pre_norm_bf16=pre_norm)
+            h_out, a_out = torch.empty_like(batch.h), torch.empty_like(batch.a)
+            _advance(cpu_group)
+            ops.muse_decode_monokernel(batch.a, batch.h, packed, ws, 61, positions=None, cos_sin=weights["cos_sin"],
+                                       out=a_out, new_stream=h_out, pre_norm_bf16=pre_norm, **batch.meta())
+            torch.cuda.synchronize()
+            got[pre_norm] = h_out, a_out
+        h_out, a_out = got[True]
+        if not torch.equal(_bits(h_out), _bits(got[False][0])):
+            failures.append(f"{cell}: the final norm changes the residual")
+        # norm_residual_norm(..., pre_norm_bf16=True)'s final norm, in FP32.
+        q = h_out.bfloat16().float()
+        want = (q * torch.rsqrt((q * q).mean(dim=-1, keepdim=True) + 1e-5) * weights["in_gain"]).bfloat16()
+        steps = _steps(a_out.view(torch.int16), want.view(torch.int16))
+        if int(steps.amax()) > 1:
+            failures.append(f"{cell}: {int((steps > 1).sum())} values of the final norm exceed one BF16 step")
+        shares.append(f"{cell} {float((steps > 0).float().mean()):.3%}")
+        failures += [f"{cell}: {f}" for f in _rank_differences(cpu_group, dict(new_stream=h_out, out=a_out))]
+    if rank == 0:
+        print("final norm values one BF16 step from the reference:", ", ".join(shares), flush=True)
+    failures += _spilled_variants()
+    _finish(ws, cpu_group, failures, "final norm")
+
+
+@requires_tp8_bf16
+def test_final_norm_matches_the_bf16_rounded_norm():
+    """The last layer (BF16 experts, full) at every width with each cache, prepared and launched with
+    ``pre_norm_bf16``: ``out`` is the model's final norm of the BF16-rounded residual, within one BF16 step of
+    ``bf16(q * rsqrt(mean(q * q) + 1e-5) * in_gain)`` for ``q = bf16(new_stream)`` in FP32 (the share one step off is
+    printed); ``new_stream`` holds the bits of the launch without the final norm, and both are the same bits on every
+    rank."""
+    _spawn(_final_norm_worker, _WORLD, timeout_s=1800)
 
 
 def _unchanged_worker(rank, world, port):
@@ -1430,7 +1597,7 @@ def _unchanged_worker(rank, world, port):
         caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
         own = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in mxfp4}
         prepared = dict(max_pages=batch.page_table.shape[1], shapes=(width, ))
-        ws.prepare(kinds, caches=caches, **prepared)
+        ws.prepare(kinds, caches=caches, pre_norm_bf16=True, **prepared)
         alone.prepare(mxfp4, caches=own, **prepared)
         stream, x = batch.h.clone(), batch.a
         for s in (0, 1):  # two steps, the second one token later: layer 61's mailbox words precede layer 1's
@@ -1441,7 +1608,7 @@ def _unchanged_worker(rank, world, port):
                 seen[i] = (stream, x)
                 x, stream = ops.muse_decode_monokernel(x, stream, kinds[i], ws, i, positions=None,
                                                        new_stream=torch.empty_like(stream), out=torch.empty_like(x),
-                                                       **meta)
+                                                       pre_norm_bf16=i == 61, **meta)
                 seen[i] += (_bits(stream), _bits(x))
             # The MXFP4 layers alone, from layer 0's outputs.
             stream_1, x_1 = seen[1][:2]
@@ -1579,9 +1746,9 @@ def test_bf16_expert_count_fixtures():
 
 
 def _two_layer_steps(rank, world, port, ends=False):
-    """This rank's workspace with a sliding layer 1 and a full layer 2 (``ends``: the model's two ends, :func:`_ends`),
-    prepared for two-row steps, and ``step()``: one adapter step from the batch's residual rows, returning the bits of
-    the residual and the next attention input."""
+    """This rank's workspace with a sliding layer 1 and a full layer 2 (``ends``: the model's two ends, :func:`_ends`,
+    with the final norm), prepared for two-row steps, and ``step()``: one adapter step from the batch's residual rows,
+    returning the bits of the residual and the next attention input."""
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
     if ends:
@@ -1591,17 +1758,17 @@ def _two_layer_steps(rank, world, port, ends=False):
         kinds, cos_sin = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}, stored["cos_sin"]
     batch = _make_batch(device, rank, _LENGTHS[:2], _SEED)
     caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
-    prepared = dict(caches=caches, max_pages=batch.page_table.shape[1], shapes=(2, ))
+    prepared = dict(caches=caches, max_pages=batch.page_table.shape[1], shapes=(2, ), pre_norm_bf16=ends)
     ws.prepare(kinds, **prepared)
     metas = {i: dict(batch.meta(*caches[i]), cos_sin=cos_sin) for i in kinds}
     stream = torch.empty_like(batch.h)
 
     def step():
         stream.copy_(batch.h)
-        return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas)]
+        return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas, pre_norm=ends)]
 
     return SimpleNamespace(device=device, cpu_group=cpu_group, ws=ws, kinds=kinds, batch=batch, prepared=prepared,
-                           metas=metas, stream=stream, step=step)
+                           metas=metas, stream=stream, step=step, pre_norm=ends)
 
 
 def _same(got, want):
@@ -1618,7 +1785,7 @@ def _graph_worker(rank, world, port, ends=False):
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        stream, x = _adapter_step(s.ws, s.kinds, s.stream, s.batch.a, s.metas, check=False)
+        stream, x = _adapter_step(s.ws, s.kinds, s.stream, s.batch.a, s.metas, check=False, pre_norm=s.pre_norm)
     start = int(s.ws.step.item())
     rng = random.Random(rank)
     failures = []
@@ -1637,7 +1804,7 @@ def _graph_worker(rank, world, port, ends=False):
     _finish(s.ws, s.cpu_group, failures, "graph replays")
 
 
-# The model's two ends (BF16 expert layers 0 and 61) around the MXFP4 layers, as well.
+# The model's two ends (BF16 expert layers 0 and 61, the final norm) around the MXFP4 layers, as well.
 _ENDS = [False, pytest.param(True, marks=requires_tp8_bf16)]
 
 

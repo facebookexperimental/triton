@@ -115,12 +115,13 @@ class Workspace(_runner.Runner):
                 "tlx.ops.muse_decode_monokernel expects matching contiguous FP8 or BF16 KV tensors [slots, 2, 64]")
         return k.dtype, 16 if k.dtype == _runner.FP8 else 64
 
-    def prepare(self, layers, *, caches, max_pages, shapes):
-        """Collectively agree on the launch protocol, then prepare the actual KV tensors for graph capture."""
+    def prepare(self, layers, *, caches, max_pages, shapes, pre_norm_bf16=False):
+        """Collectively agree on the launch protocol, then prepare the actual KV tensors for graph capture.
+        ``pre_norm_bf16``: the last prepared layer (BF16 experts) computes the model's final norm in its launch."""
         if _runner._capturing():
             raise InvalidInput("prepare the Muse decode workspace before entering a graph capture")
         try:
-            config, error = self._prepare_config(layers, caches, max_pages, shapes), None
+            config, error = self._prepare_config(layers, caches, max_pages, shapes, pre_norm_bf16), None
         except (TypeError, ValueError) as exc:
             config, error = None, str(exc)
         reports = [None] * self.world
@@ -147,6 +148,7 @@ class Workspace(_runner.Runner):
                 self.layers.clear()
                 for idx, weights in layers.items():
                     self.add_layer(idx, weights.packed, full=weights.full, bf16=weights.bf16)
+                self.final_norm_layer = max(layers) if config["final norm in the last layer"] else None
                 for rows in config["decode widths"]:
                     self.precompile(rows)
                 self.bind(caches=caches, max_pages=max_pages)
@@ -160,7 +162,7 @@ class Workspace(_runner.Runner):
         self._layer_order = _layer_indices(config)
         self._prepare_failed = False
 
-    def _prepare_config(self, layers, caches, max_pages, shapes):
+    def _prepare_config(self, layers, caches, max_pages, shapes, pre_norm_bf16=False):
         if len(layers) == 0 or set(layers) != set(caches) or max_pages <= 0:
             raise InvalidInput("prepare expects a cache pair per layer and a positive maximum page count")
         if self._next_layer:
@@ -175,6 +177,9 @@ class Workspace(_runner.Runner):
             if (not isinstance(idx, int) or not 0 <= idx < _runner.LAYER_SLOTS - 1 or not isinstance(weights, _Weights)
                     or weights.packed.qkvg.device != self.device):
                 raise InvalidInput("prepare expects valid layer indices and gfx950 weights on the workspace device")
+        if pre_norm_bf16 and not layers[max(layers)].bf16:
+            raise InvalidInput("pre_norm_bf16 computes the final norm in the last prepared layer, which needs BF16 "
+                               "experts")
         widths = tuple(sorted(set(shapes)))
         order = tuple((idx, layers[idx].full, layers[idx].bf16) for idx in sorted(layers))
         (selected_kv, ) = kv
@@ -193,10 +198,11 @@ class Workspace(_runner.Runner):
             "poll retry limit": mailbox.MAX_RETRIES,
             "kernel source": layer.tlx_muse_spark_layer_gfx950.cache_key,
             "mailbox protocol": (_runner.LAYER_SLOTS, hashlib.sha256(plans.encode()).hexdigest()),
+            "final norm in the last layer": bool(pre_norm_bf16),
         }
 
 
-def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols):
+def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols, pre_norm_bf16=False):
     if not isinstance(workspace, Workspace) or workspace.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 workspace on x's device")
     if workspace._prepare_failed:
@@ -217,6 +223,14 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     finish_step = not order or workspace._next_layer == len(order) - 1
     if keep_residual_cols and finish_step:
         raise InvalidInput("the last gfx950 Muse decode layer must return whole residual rows")
+    # Prepare compiled the final-norm layer's whole-rows launch with the final norm only.
+    final_norm_layer = bool(order) and layer == workspace.final_norm_layer
+    if pre_norm_bf16 and not final_norm_layer:
+        raise InvalidInput("pre_norm_bf16 takes whole residual rows on the last layer of a gfx950 Muse decode "
+                           "workspace prepared with pre_norm_bf16=True")
+    if final_norm_layer and not pre_norm_bf16:
+        raise InvalidInput("the last layer of a gfx950 Muse decode workspace prepared with pre_norm_bf16=True takes "
+                           "pre_norm_bf16=True")
     whole_rows = not keep_residual_cols
     device = x.device
 
@@ -259,7 +273,7 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     residual, activation = workspace.launch(layer, stream, x, seq_lens=lengths, k_cache=meta["k_cache"],
                                             v_cache=meta["v_cache"], page_table=pages, write_slots=slots, rows=rows,
                                             whole_rows=whole_rows, out=new_stream, attn_out=out,
-                                            cos_sin=meta["cos_sin"])
+                                            cos_sin=meta["cos_sin"], final_norm=bool(pre_norm_bf16))
     if finish_step:
         workspace.end_step()
         workspace._next_layer = 0

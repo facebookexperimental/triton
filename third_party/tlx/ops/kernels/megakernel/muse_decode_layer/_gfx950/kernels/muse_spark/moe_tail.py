@@ -14,7 +14,8 @@ Rank ``r`` owns pooled columns ``512 r ..`` of the expert outputs and hidden col
   each row a task puts ``p`` (two BF16 a word) and four partial sums into every rank's ``ffz``, as zero-sentinel
   words, in one store per rank. tail2 puts ``alpha h'`` there (:func:`ah_put`).
 * out, 16 tasks of 512 hidden columns per row: the post-FFN norm and the next layer's input norm from every rank's
-  ``ffz`` sums, the residual gate ``h'' = beta y inv + alpha h'``, and the next attention input, BF16.
+  ``ffz`` sums, the residual gate ``h'' = beta y inv + alpha h'``, and the next attention input, BF16. In the model's
+  last layer, the final norm of the BF16-rounded ``h''`` instead (``out_stage``).
 
 Notes:
 
@@ -95,6 +96,13 @@ FIXED = ("ffz", "rz")
 TAIL = ("cz", )
 
 PEERS = ("ss3", "cmb", "ffz", "rz", "cz")
+# ``fnsum``: the final norm's parts (``out_stage``, ``WHOLE_ROWS == 2``), [row][out task] for every row a launch may
+# serve, a pair each. An out task can put and poll them after its rank's last part of the launch that the other ranks
+# wait for, when another rank may already run its next launch on another plan: so a tail region (``Plan.tail``), which
+# no region of another plan overlays. In every BF16 expert plan, after cz, so that the final norm runs on the plan of
+# the layer's other launches and cz keeps its offset; in no MXFP4 plan.
+FINAL_NORM_REGIONS = (("fnsum", MAX_ROWS * int(OUT_TASKS)), )
+FINAL_NORM_TAIL = ("fnsum", )
 
 
 def regions() -> tuple[tuple[str, int], ...]:
@@ -542,6 +550,8 @@ def out_stage(
             ``[rows, 1024]``.
         tap, tap_col, tap_row: With ``TAP``, every task also stores its columns of ``bf16(h'')`` at ``tap + row *
             tap_row + tap_col``.
+        WHOLE_ROWS: 0: the rank's owned columns of the residual; 1: whole rows; 2: whole rows, and ``a_out`` is the
+            model's final norm of the BF16-rounded residual (the last layer, a BF16 expert plan: ``fnsum``).
     """
     row, task = schedule.row_task(task, OUT_TASKS)
     launch_mb = mb
@@ -575,7 +585,25 @@ def out_stage(
     y_hi = (pw & -65536).to(tl.float32, bitcast=True) * post_hi
     h_lo = tl.fma(b_lo, y_lo * inv, ah_lo.to(tl.float32, bitcast=True))
     h_hi = tl.fma(b_hi, y_hi * inv, ah_hi.to(tl.float32, bitcast=True))
-    word = bf16.pair_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
+    if WHOLE_ROWS == 2:
+        # The model's final norm (the last layer): ``a_out`` is the norm of bf16(h''), not the inner layers' norm of
+        # the FP32 h''. Its sum of squares spans the row's 16 out tasks, one a CTA: each puts its part in the row's
+        # ``fnsum`` pair ``task``, then polls the row's 16 pairs and sums them in one order (every task the same). An
+        # exchange within the stage: out runs in one round (``schedule.stage_task``), so every task of the row is
+        # resident and puts its part before it polls. ``fnsum`` is a tail region: the launch's mailbox addresses it.
+        hb_lo = h_lo.to(tl.bfloat16).to(tl.float32)
+        hb_hi = h_hi.to(tl.bfloat16).to(tl.float32)
+        part = tl.sum(hb_lo * hb_lo + hb_hi * hb_hi, axis=0)
+        # The row's 16 pairs in every wave (a replicated layout: one put, and each wave sums them alone).
+        k = pin(tl.arange(0, OUT_TASKS), LANES)
+        first = row * OUT_TASKS  # the row's pairs
+        launch_mb.put_pinned("fnsum", k * 0 + first + task, pin(tl.full(k.shape, 0.0, tl.float32) + part, LANES), LANES,
+                             mask=k == 0)
+        got = launch_mb.poll_many_pinned(("fnsum", ), (first + k, ), LANES)[0]
+        inv_f = tl.rsqrt(tl.sum(got.to(tl.float32, bitcast=True), axis=0) / HIDDEN + PRE_EPS)
+        word = bf16.pair_word(hb_lo * inv_f * in_lo, hb_hi * inv_f * in_hi)
+    else:
+        word = bf16.pair_word(h_lo * inv2 * in_lo, h_hi * inv2 * in_hi)
     tl.store(a_out.to(tl.pointer_type(tl.int32), bitcast=True) + i, word)
     if WHOLE_ROWS:
         at = h_next + row * HIDDEN + c
