@@ -1,7 +1,8 @@
 """``tlx.ops.muse_decode_monokernel`` on gfx950: one persistent launch per Muse Spark Open decode layer on TP8 (eight
-xGMI-connected GPUs). The plan and protocol checks run on the CPU (eight Gloo ranks), the mailbox stores on one gfx950
-GPU. The layer checks spawn eight ranks and compare every stage of a launch with an unfused PyTorch
-reference computed from the kernel's own input to that stage, so that a difference upstream does not propagate."""
+xGMI-connected GPUs). The plan, protocol and packing checks run on the CPU (eight Gloo ranks, or eight threads), the
+mailbox stores on one gfx950 GPU. The layer checks spawn eight ranks and compare every stage of a launch with an
+unfused PyTorch reference computed from the kernel's own input to that stage, so that a difference upstream does not
+propagate."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import pathlib
 import random
 import socket
 import sys
+import threading
 import time
 import traceback
 from datetime import timedelta
@@ -32,10 +34,11 @@ from triton._internal_testing import is_hip_cdna4
 from triton.tlx import ops
 from triton.tlx.ops import InvalidInput
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
-from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, peer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, bf16_experts, peer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox, plan
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels._tlx import linear_layout
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer, widths
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.weights import bf16_tiles
 
 _WORLD = 8
 _HIDDEN, _OWNED, _POOLED, _POOL_OWNED = 8192, 1024, 4096, 512
@@ -949,6 +952,51 @@ def test_owned_gains_gather_in_rank_order():
     packed weights hold every rank's slice in rank order, as the launches that form the MoE input from whole residual
     rows and the row owners' combines read them."""
     _spawn(_gains_worker, _WORLD, timeout_s=300)
+
+
+def test_bf16_slices_match_whole_expert_rows():
+    """``bf16_experts.column_slices`` on eight threads that exchange in process, at reduced sizes (2 experts a rank,
+    256 intermediate values, K 64): each rank's slices are its rows of the BF16 tiles of every rank's whole experts, in
+    expert order, bit for bit."""
+    world, local, inter, k = _WORLD, 2, 256, 64
+    g = torch.Generator().manual_seed(_SEED)
+    experts = [(torch.randn(local, 2 * inter, k, generator=g).bfloat16(), torch.randn(local, inter, k,
+                                                                                      generator=g).bfloat16())
+               for _ in range(world)]
+    mail, barrier = {}, threading.Barrier(world, timeout=60)
+    results, errors = [None] * world, []
+
+    def run(rank):
+        calls = iter(range(2 * world))
+
+        def exchange(recv, send, dest, src):
+            # Every rank makes the same calls: call n's sends are all posted before any rank takes its receive.
+            call = next(calls)
+            mail[rank, dest, call] = send.clone()
+            barrier.wait()
+            recv.copy_(mail.pop((src, rank, call)))
+
+        try:
+            results[rank] = bf16_experts.column_slices(*experts[rank], rank=rank, world=world, exchange=exchange)
+        except Exception as exc:
+            errors.append(f"rank {rank}: {exc!r}")
+            barrier.abort()  # the other ranks stop waiting
+
+    threads = [threading.Thread(target=run, args=(rank, )) for rank in range(world)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    whole13, whole2 = (torch.cat([pair[i] for pair in experts]) for i in (0, 1))  # every expert, in expert order
+    s13, s2 = inter // world, whole2.shape[1] // world
+    for rank, (w13, w2) in enumerate(results):
+        # Per expert: the tiles of its gate rows s13 rank .., then of its up rows inter + s13 rank ..
+        want13 = torch.cat(
+            [bf16_tiles(e[j * inter + rank * s13:j * inter + (rank + 1) * s13]) for e in whole13 for j in (0, 1)])
+        want2 = torch.cat([bf16_tiles(e[rank * s2:(rank + 1) * s2]) for e in whole2])
+        assert torch.equal(w13.view(torch.int16), want13.view(torch.int16)), rank
+        assert torch.equal(w2.view(torch.int16), want2.view(torch.int16)), rank
 
 
 # --- One GPU: mailbox stores -----------------------------------------------------------------------------------------
