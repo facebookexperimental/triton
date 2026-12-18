@@ -146,7 +146,7 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
         raise NotImplementedError("the TLX layer covers MXFP4 experts")
     splits = attn_splits(full, rows, multi_req)
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
-    regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions() + moe_route.regions() +
+    regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions(rows) + moe_route.regions() +
                moe_pool.regions() + moe_experts.regions(rows) + moe_tail.regions())
     qg = _bases(rows, "qkvg", "gate")
     if full:
@@ -166,7 +166,8 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
               moe_pool.stages(_bases(rows, "pool"), rows) + moe_pool.warm_stages(_bases(rows, "pool"), rows) +
               moe_experts.stages(_bases(rows, *_expert_stages(rows)), rows, _exr_parts(rows), bf16_experts) +
               moe_tail.stages(_bases(rows, "comb", "unpool", "out"), rows))
-    peers = (attention.PEERS + attn_tail.PEERS + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS + moe_tail.PEERS)
+    peers = (attention.PEERS + attn_tail.peers(rows) + moe_route.PEERS + moe_pool.PEERS + moe_experts.PEERS +
+             moe_tail.PEERS)
     # CTA stages poll mailboxes owned by other CTAs. The 256-CTA grid assumes co-residency on
     # MI350X with one CTA per compute unit. Concurrent kernels can prevent progress by occupying CUs.
     return Plan(
@@ -203,6 +204,18 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
     tl.static_assert(not BF16_EXPERTS, "the TLX layer covers the MXFP4 experts")
     (w_qkvg, a_in, seq_len, slot, page_table, table_stride, k_cache, v_cache, cos_sin, w_o, h_in, alpha1, beta1,
      pre_gain) = attn_ops
+    if widths.mirrors_residual(schedule.rows(PLAN)):
+        # A mirrored residual (up to 8 rows): the residual rows are whole, and alpha1, beta1 and pre_gain hold all 8192
+        # columns (packing.py). The readers of the rank's columns (router, tail1) take views at those columns, tail2's
+        # formation the whole ones.
+        h_w = h_in
+        alpha1_w = alpha1
+        beta1_w = beta1
+        gain_w = pre_gain
+        h_in = h_in + RANK * attn_tail.OWNED
+        alpha1 = alpha1 + RANK * attn_tail.OWNED
+        beta1 = beta1 + RANK * attn_tail.OWNED
+        pre_gain = pre_gain + RANK * attn_tail.OWNED
     # A CTA's first qkvg task loads the peers' bases itself, behind its first weight loads (qkvg_stage_entry). Where
     # the gate stage starts on the same CTAs (the same task index and K half: sliding layers), the gate task follows
     # at once and reuses the qkvg task's x rows in LDS (qkvg_stage_entry's GATE): the same values, weights and GEMV.
@@ -267,7 +280,11 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
         attn_tail.oproj_stage(mb, task, w_o, RANK)
     task, active = schedule.stage_task(PLAN, "tail1")
     if active:
-        ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK)
+        if widths.mirrors_residual(schedule.rows(PLAN)):
+            ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK, h_w, alpha1_w,
+                                                 beta1_w, gain_w)
+        else:
+            ah_lo, ah_hi = attn_tail.tail_stages(mb, task, h_in, alpha1, beta1, pre_gain, alpha2, RANK)
         # Out's alpha2 h' words go into every rank's ffz now, with no wait (the CTA's next wait is ex1's slot table),
         # not in unpool's boundary put.
         moe_tail.ah_put(mb, task, ah_lo, ah_hi, RANK)
@@ -369,6 +386,9 @@ def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, 
     cache). ``window``: a sliding layer's attended keys, its own included (SGLang's ``sliding_window - 1``, 2047)."""
     if multi_req is None:
         multi_req = served_multi_req(full, rows)
+    # A mirrored residual (widths.mirrors_residual): every launch writes whole residual rows, and the next launch's
+    # tail2 forms u from them.
+    whole_rows = whole_rows or widths.mirrors_residual(rows)
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
     plan = layer_plan(full, rows, bf16_experts, multi_req)

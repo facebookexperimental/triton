@@ -69,7 +69,8 @@ class LayerWeights:
 
         Matrices use logical [output, input] order. The router is FP32
         [experts, owned_hidden]. Distributed slices and effective normalization
-        gains are supplied by the caller; ``pen_gain`` holds all pooled columns.
+        gains are supplied by the caller; ``pen_gain`` holds all pooled columns and
+        ``alpha1``, ``beta1`` and ``pre_gain`` all hidden columns.
         """
         return cls(
             qkvg=bf16_tiles(qkvg),
@@ -91,10 +92,14 @@ class LayerWeights:
             experts=prepare_experts(w13, s13, w2, s2) if experts is None else experts,
         )
 
-    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out,
-                    a_out):  # fmt: skip
-        """The launch's attention and MoE operand tuples."""
+    def kernel_args(self, *, h, a, seq_len, slot, page_table, table_stride, k_cache, v_cache, h_out, a_out,
+                    cols=None):  # fmt: skip
+        """The launch's attention and MoE operand tuples. ``cols``: the rank's columns of ``alpha1``, ``beta1``
+        and ``pre_gain`` for a launch on the rank's residual columns, or None for all of them (whole rows)."""
         w13, w13s, w2, w2s = self.experts
+        gates = (self.alpha1, self.beta1, self.pre_gain)
+        if cols is not None:
+            gates = tuple(t[cols] for t in gates)
         attn_ops = (
             self.qkvg,
             a,
@@ -107,9 +112,7 @@ class LayerWeights:
             self.cos_sin,
             self.o,
             h,
-            self.alpha1,
-            self.beta1,
-            self.pre_gain,
+            *gates,
         )  # fmt: skip
         moe_ops = (
             self.router,

@@ -928,7 +928,7 @@ def test_protocol_digests_must_agree():
 
 
 # The vectors that every rank needs whole: each rank passes its own slice, and the packed weights hold all of them.
-_GATHERED = (("pen_gain", _POOL_OWNED), )
+_GATHERED = (("alpha1", _OWNED), ("beta1", _OWNED), ("pre_gain", _OWNED), ("pen_gain", _POOL_OWNED))
 
 
 def _gains_worker(rank, world, port):
@@ -945,8 +945,9 @@ def _gains_worker(rank, world, port):
 
 
 def test_owned_gains_gather_in_rank_order():
-    """``pen_gain`` (512 columns a rank) on eight Gloo ranks: the packed weights hold every rank's slice in rank order,
-    the columns that a row's owner rank combines."""
+    """``alpha1``, ``beta1``, ``pre_gain`` (1024 columns a rank) and ``pen_gain`` (512) on eight Gloo ranks: the
+    packed weights hold every rank's slice in rank order, as the launches that form the MoE input from whole residual
+    rows and the row owners' combines read them."""
     _spawn(_gains_worker, _WORLD, timeout_s=300)
 
 
@@ -1360,6 +1361,7 @@ def _rejects_worker(rank, world, port):
         (dict(i=2), "expected layer 1, got 2"),
         (dict(packed=s.kinds[2]), "weights differ from the prepared layer"),
         (dict(k_cache=m["k_cache"].view(torch.uint8)), "FP8 or BF16 KV tensors"),
+        (dict(residual=stream[:, :_OWNED].contiguous()), "takes whole residual rows at width 2"),
     ):
         with pytest.raises(InvalidInput, match=match):
             call(**kwargs)
@@ -1378,7 +1380,8 @@ def _rejects_worker(rank, world, port):
 
 @requires_tp8
 def test_rejects_bad_inputs():
-    """Bad activations, residuals, outputs, layer order, weights and caches raise ``InvalidInput`` on every rank before
-    any launch; mid-step, the last layer must hand back whole residual rows and the workspace cannot be prepared again.
-    The step around the rejected calls, and the step after them, give the bits of the first step."""
+    """Bad activations, residuals (rank columns too, up to 8 rows), outputs, layer order, weights and caches raise
+    ``InvalidInput`` on every rank before any launch; mid-step, the last layer must hand back whole residual rows and
+    the workspace cannot be prepared again. The step around the rejected calls, and the step after them, give the bits
+    of the first step."""
     _spawn(_rejects_worker, _WORLD, timeout_s=1200)

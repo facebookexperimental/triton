@@ -17,6 +17,7 @@ form                             1  2  4  8  16
 :func:`partials_in_rz`              x  x  x  x
 :func:`comb_in_cz`                  x  x  x  x
 :func:`row_owner_combine`                 x  x
+:func:`mirrors_residual`         x  x  x  x
 ===============================  =  =  =  =  ==
 """
 
@@ -69,3 +70,10 @@ def row_owner_combine(rows):
     (the row's owner) combines all 4096 pooled columns of its rows (ex2 puts a row's partials to its owner; comb's
     sums-of-squares exchange is local), instead of each rank combining its owned columns of every row."""
     return int(rows) in (8, 16)
+
+
+@triton.constexpr_function
+def mirrors_residual(rows):
+    """Whether a launch of ``rows`` rows mirrors the residual on every rank: up to 8 rows (``attn_tail``). Past 8 rows
+    the mirror's formation costs more than the round it saves."""
+    return int(rows) <= 8

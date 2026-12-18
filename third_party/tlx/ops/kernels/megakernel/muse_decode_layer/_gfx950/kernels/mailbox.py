@@ -1022,6 +1022,15 @@ class Mailbox:
         _put(self.scratch + self._base(region) + index + i * 0, tl.full(i.shape, 1, tl.int32), self.tag, i == 0, "gpu")
 
     @triton.jit
+    def raise_flags(self, region: tl.constexpr, index, N: tl.constexpr):
+        """:meth:`raise_flag` of the ``N`` consecutive flag pairs ``index ..`` of ``region`` after one wait and one
+        barrier: thread ``i < N`` puts pair ``index + i``."""
+        asm_void("s_waitcnt vmcnt(0)")
+        barrier()
+        i = lanes()
+        _put(self.scratch + self._base(region) + index + i, tl.full(i.shape, 1, tl.int32), self.tag, i < N, "gpu")
+
+    @triton.jit
     def store_words_peer(self, region: tl.constexpr, peer, index, values):
         """:meth:`store_words` into rank ``peer``'s copy of peer region ``region`` (``peer`` may be this rank),
         published with :meth:`raise_flag_peers`. The write-through stores cross the links to the peer's memory;
