@@ -53,6 +53,11 @@ constexpr llvm::StringLiteral kFp6PackedAttrName = "amdg.fp6_packed";
 inline constexpr llvm::StringLiteral kAsyncCompletionScopeAttrName =
     "amdg.completion_scope";
 
+/// Module attribute: byte offset in `global_smem` of the scratch area that
+/// `amdg.lds_write_drain` ORs into on gfx1250.
+inline constexpr llvm::StringLiteral kLdsWriteDrainOffsetAttrName =
+    "amdg.lds_write_drain_offset";
+
 /// Returns the number of dwords for a TDM tensor descriptor based on rank.
 /// 2D tensors: group0 (4) + group1 (8) = 12 dwords
 /// 3D-5D tensors: group0 (4) + group1 (8) + group2 (4) + group3 (4) = 20 dwords

@@ -2173,4 +2173,26 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
   let assemblyFormat = "attr-dict";
 }
 
+//===----------------------------------------------------------------------===//
+// LdsWriteDrainOp
+//===----------------------------------------------------------------------===//
+
+def LdsWriteDrainOp : TT_AMDGPU_Op<"lds_write_drain"> {
+  let summary = "Make this wave's earlier LDS writes visible to async copies";
+  let description = [{
+    gfx1250 hardware workaround. A TDM store (or async store from LDS) can
+    read stale LDS contents even after the writing wave's `s_wait_dscnt 0`
+    and a workgroup barrier. This op makes the issuing wave's earlier
+    shared-memory writes visible to such copies: each lane ORs zero into its
+    own dword of a scratch area that shared-memory allocation reserves past
+    every buffer, then the wave waits for its LDS operations to complete.
+
+    Place it in every wave that wrote shared memory, after the writes and
+    before the barrier that orders them with the asynchronous copy. The
+    scratch area holds no data, so the op has no shared-memory effects for
+    barrier insertion. It lowers to nothing on other targets.
+  }];
+  let assemblyFormat = "attr-dict";
+}
+
 #endif

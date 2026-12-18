@@ -3409,5 +3409,4 @@ void TDMPrefetchOp::setPredicateOperand(Value pred) {
 Type TDMPrefetchOp::getPredicateOperandTypeLike() {
   return IntegerType::get(getContext(), 1);
 }
-
 } // namespace mlir::triton::amdgpu

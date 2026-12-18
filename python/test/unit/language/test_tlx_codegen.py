@@ -9399,3 +9399,42 @@ def test_attention_backward_causal_split_selection(shape, splits, packed_dq):
 
     config = select_config(shape[-1], *shape[:3], num_cus=192, packed_dq=packed_dq, causal=True)
     assert config == _attention_backward_causal_config(packed_dq, splits)
+
+
+@triton.jit
+def _fence_async_shared_kernel(X, Y, BLOCK: tl.constexpr, SCOPE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+    tlx.local_store(buf[0], tl.load(X + offsets))
+    tlx.fence(SCOPE)
+    tlx.workgroup_barrier()
+    tl.store(Y + offsets, tlx.local_load(buf[0]))
+
+
+def _compile_fence_async_shared(target, scope="async_shared"):
+    return compile_for_target(
+        _fence_async_shared_kernel,
+        signature={"X": "*fp32", "Y": "*fp32", "BLOCK": "constexpr", "SCOPE": "constexpr"},
+        constexprs={"BLOCK": 256, "SCOPE": scope},
+        target=target,
+    )
+
+
+@pytest.mark.parametrize("target", [GFX1250, GFX950], ids=["gfx1250", "gfx950"])
+def test_fence_async_shared_amd(target):
+    """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
+    compiled = _compile_fence_async_shared(target)
+    assert len(re.findall(r"amdg\.lds_write_drain\b", compiled.asm["ttgir"])) == 1
+    gfx1250 = target is GFX1250
+    assert compiled.asm["amdgcn"].count("ds_or_b32") == (1 if gfx1250 else 0)
+    assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+
+
+def test_fence_async_shared_cluster_amd_rejected():
+    with pytest.raises(CompilationError) as exc_info:
+        _compile_fence_async_shared(GFX1250, "async_shared_cluster")
+    error = exc_info.value
+    while error.__cause__ is not None:
+        error = error.__cause__
+    assert isinstance(error, ValueError)
+    assert "not supported on AMD" in str(error)
