@@ -124,6 +124,7 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
+          version: "0.13.17"
       - name: Create isolated TorchTLX environment
         run: |
           set -eux
