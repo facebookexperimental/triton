@@ -2173,4 +2173,21 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
   let assemblyFormat = "attr-dict";
 }
 
+//===----------------------------------------------------------------------===//
+// LdsWriteDrainOp
+//===----------------------------------------------------------------------===//
+
+def LdsWriteDrainOp : TT_AMDGPU_Op<"lds_write_drain"> {
+  let summary = "Make this wave's earlier LDS writes visible to async copies";
+  let description = [{
+    On gfx1250, make the issuing wave's earlier LDS writes visible to
+    asynchronous copies that read LDS. Execute this op in every wave that
+    wrote the buffer, before the barrier that orders those writes with the
+    copy. This op does not replace that barrier.
+
+    On other AMD targets, this op has no effect.
+  }];
+  let assemblyFormat = "attr-dict";
+}
+
 #endif

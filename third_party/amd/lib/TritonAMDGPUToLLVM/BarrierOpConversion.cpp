@@ -128,6 +128,53 @@ struct ReadBarrierPhaseOpConversion
   }
 };
 
+struct LdsWriteDrainOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::LdsWriteDrainOp> {
+  LdsWriteDrainOpConversion(LLVMTypeConverter &typeConverter,
+                            const mlir::triton::AMD::TargetInfo &targetInfo,
+                            PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::LdsWriteDrainOp op, OpAdaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (targetInfo.getISAFamily() != triton::amdgpu::ISAFamily::CDNA5) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+    Location loc = op.getLoc();
+    auto mod = op->getParentOfType<ModuleOp>();
+    auto offsetAttr = mod->getAttrOfType<IntegerAttr>(
+        triton::amdgpu::kLdsWriteDrainOffsetAttrName);
+    auto globalSmem = mod.lookupSymbol<LLVM::GlobalOp>("global_smem");
+    if (!offsetAttr || !globalSmem)
+      return op.emitOpError("requires shared memory allocation to reserve "
+                            "the drain scratch area");
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    // The scratch offset is relative to global_smem, not the callee's LDS base.
+    Value base = LLVM::AddressOfOp::create(rewriter, loc, globalSmem);
+    Value scratch =
+        b.gep(base.getType(), i8_ty, base, b.i32_val(offsetAttr.getInt()));
+    Value ptr =
+        b.gep(base.getType(), i32_ty, scratch, getLaneId(rewriter, loc));
+    // On gfx1250, s_wait_dscnt alone can leave TDM reading stale LDS data.
+    // Waiting for the atomic drains the wave's queued writes. Keep it
+    // volatile so the compiler cannot discard the OR with zero.
+    LLVM::AtomicRMWOp::create(rewriter, loc, LLVM::AtomicBinOp::_or, ptr,
+                              b.i32_val(0), LLVM::AtomicOrdering::monotonic,
+                              "workgroup", /*alignment=*/4,
+                              /*isVolatile=*/true);
+    triton::amdgpu::MemoryCounterWaitOp::create(rewriter, loc, nullptr, nullptr,
+                                                rewriter.getI32IntegerAttr(0));
+    rewriter.eraseOp(op);
+    return success();
+  }
+
+private:
+  const mlir::triton::AMD::TargetInfo &targetInfo;
+};
+
 } // namespace
 
 namespace mlir::triton::AMD {
@@ -139,5 +186,6 @@ void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
   patterns.add<InitBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ReadBarrierPhaseOpConversion>(typeConverter, benefit);
+  patterns.add<LdsWriteDrainOpConversion>(typeConverter, targetInfo, benefit);
 }
 } // namespace mlir::triton::AMD
