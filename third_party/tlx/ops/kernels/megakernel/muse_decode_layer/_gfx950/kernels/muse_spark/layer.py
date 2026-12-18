@@ -6,7 +6,8 @@ compiles first (``warmup``) and passes the compiled binary's code range to the c
 
 Layers 1 .. 60 run their MXFP4 experts (``moe_experts``), layers 0 and 61 their BF16 experts (``moe_bf16``); the stages
 before and after the experts are shared, with BF16 branches in topk, comb and unpool (no row-owner combine, partials in
-``rr``, the rows in ``cmb``).
+``rr``, the rows in ``cmb``). In the model's last layer, the whole-rows launch can also compute the model's final norm
+of the BF16-rounded residual (``whole_rows=2``, ``moe_tail.out_stage``).
 """
 
 from __future__ import annotations
@@ -153,7 +154,7 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
     # One region layout for both kinds of layer: attention's regions sized for the full layer's splits.
     regions = (qkvg.REGIONS + attention.regions(FULL_SPLITS) + attn_tail.regions(rows) + moe_route.regions() +
                moe_pool.regions() + (moe_bf16.regions(rows) if bf16_experts else moe_experts.regions(rows)) +
-               moe_tail.regions())
+               moe_tail.regions() + (moe_tail.FINAL_NORM_REGIONS if bf16_experts else ()))
     qg = _bases(rows, "qkvg", "gate")
     if full:
         qg["gate"] = GATE_BASE_FULL
@@ -177,11 +178,11 @@ def layer_plan(full: bool, rows: int, bf16_experts: bool, multi_req: bool = Fals
              moe_tail.PEERS + (moe_bf16.PEERS if bf16_experts else ()))
     # CTA stages poll mailboxes owned by other CTAs. The 256-CTA grid assumes co-residency on
     # MI350X with one CTA per compute unit. Concurrent kernels can prevent progress by occupying CUs.
-    return Plan(
-        grid=GRID, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers,
-        fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED +
-        (() if _tail else moe_tail.TAIL),  # _tail_at's plans: the tail regions as fixed ones
-        tail=moe_tail.TAIL if _tail else (), tail_at=_tail_at() if moe_tail.TAIL and _tail else 0)
+    tail = moe_tail.TAIL + (moe_tail.FINAL_NORM_TAIL if bf16_experts else ())
+    return Plan(grid=GRID, stages=stages, regions=regions, rows=rows, world=int(WORLD), peers=peers,
+                fixed=attention.FIXED + attn_tail.FIXED + moe_experts.FIXED + moe_tail.FIXED +
+                (() if _tail else tail),  # _tail_at's plans: the tail regions as fixed ones
+                tail=tail if _tail else (), tail_at=_tail_at() if tail and _tail else 0)
 
 
 # The tail regions start at a multiple of TAIL_ALIGN pairs (32 KiB). Any multiple of plan.REGION_ALIGN_PAIRS would
@@ -398,19 +399,23 @@ def tlx_muse_spark_layer_gfx950(scratch, step, layer, bases, attn_ops, moe_ops, 
 
 
 def launch_layer(scratch, step, layer, bases, attn_ops, moe_ops, tap, tap_slot, rank: int, full: bool, rows: int,
-                 whole_rows: bool, bf16_experts: bool, compile_only: bool, multi_req: bool | None = None,
+                 whole_rows: int, bf16_experts: bool, compile_only: bool, multi_req: bool | None = None,
                  kv_page: int = 64, window: int = WINDOW):
     """Compile layer ``layer``'s launch (``warmup``), then, unless ``compile_only``, launch it with the binary's code
     range.
 
+    ``whole_rows``: 0: the residual's owned columns out; 1: whole rows; 2: whole rows, and the next attention input is
+    the model's final norm of the BF16-rounded residual (the last layer, with BF16 experts: ``moe_tail.out_stage``).
     ``multi_req``: ``rows`` one-token requests (see :func:`layer_plan`; ``None``: the per-kind mode,
     :func:`served_multi_req`). ``kv_page``: tokens a KV page, 64 (BF16 cache) or 16 (SGLang's FP8 e4m3 serving
     cache). ``window``: a sliding layer's attended keys, its own included (SGLang's ``sliding_window - 1``, 2047)."""
     if multi_req is None:
         multi_req = served_multi_req(full, rows)
+    if int(whole_rows) not in (0, 1, 2) or (int(whole_rows) == 2 and not bf16_experts):
+        raise ValueError(f"whole_rows {whole_rows}: 0, 1, or 2 (the final norm) on a layer with BF16 experts")
     # A mirrored residual (widths.mirrors_residual): every launch writes whole residual rows, and the next launch's
     # tail2 forms u from them.
-    whole_rows = whole_rows or widths.mirrors_residual(rows)
+    whole_rows = int(whole_rows) or int(widths.mirrors_residual(rows))
     if kv_page not in (64, 16) or (kv_page == 16 and attn_ops[6].dtype != torch.float8_e4m3fn):
         raise ValueError("kv_page: 64, or 16 with an FP8 e4m3 cache")
     plan = layer_plan(full, rows, bf16_experts, multi_req)

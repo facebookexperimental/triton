@@ -130,13 +130,14 @@ def _kernels():
 
 
 def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights, *, rank: int, full: bool, rows: int,
-                whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
+                whole_rows: int, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
                 kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False, bf16_experts: bool = False):
     """One layer launch on the current stream: the operands as the kernel reads them (``Runner.launch`` derives
     them from per-request inputs). ``h`` is the FP32 residual: whole ``[rows, 8192]`` rows where the launch mirrors
     the residual (``widths.mirrors_residual``), else this rank's ``[rows, 1024]`` columns; ``a`` the BF16
-    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32). ``bf16_experts``:
-    ``weights.experts`` are BF16 column slices (``bf16_experts.build``)."""
+    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32). ``whole_rows``: 0, 1, or 2 for
+    whole rows and the model's final norm (``layer.launch_layer``); ``bf16_experts``: ``weights.experts`` are BF16
+    column slices (``bf16_experts.build``)."""
     layer, _ = _kernels()
     cols = None if mirrors_residual(rows) else slice(rank * OWNED, (rank + 1) * OWNED)
     attn_ops, moe_ops = weights.kernel_args(h=h, a=a, seq_len=seq_len, slot=slots, page_table=page_table,
@@ -211,6 +212,8 @@ class Runner:
         self._compiled: set = set()
         self._caches: dict = {}
         self._jit_entries = None
+        # The layer whose whole-rows launches compute the model's final norm (a BF16 expert layer), or None.
+        self.final_norm_layer: int | None = None
 
     @property
     def scratch(self) -> torch.Tensor:
@@ -235,10 +238,14 @@ class Runner:
 
     # ------------------------------------------------------------------ compiles
     def _layer_variants(self, layer_idx: int, rows: int) -> set:
-        """Layer ``layer_idx``'s launch variants at ``rows`` rows: ``(full, bf16, rows, whole rows)``. A launch that
-        mirrors the residual (``widths.mirrors_residual``) writes whole rows either way: one variant."""
+        """Layer ``layer_idx``'s launch variants at ``rows`` rows: ``(full, bf16, rows, whole rows)``, whole rows 0
+        or 1, or 2 only (the final norm) on the final-norm layer. A launch that mirrors the residual
+        (``widths.mirrors_residual``) writes whole rows either way: one variant."""
         entry = self.layers[layer_idx]
-        wholes = (True, ) if mirrors_residual(rows) else (True, False)
+        if layer_idx == self.final_norm_layer:
+            wholes = (2, )
+        else:
+            wholes = (True, ) if mirrors_residual(rows) else (True, False)
         return {(entry.full, entry.bf16, rows, whole) for whole in wholes}
 
     def variants(self, rows: int) -> set:
@@ -350,7 +357,7 @@ class Runner:
                k_cache: torch.Tensor, v_cache: torch.Tensor, page_table: torch.Tensor, write_slots: torch.Tensor,
                rows: int, positions: torch.Tensor | None = None, whole_rows: bool | None = None,
                out: torch.Tensor | None = None, cos_sin: torch.Tensor | None = None,
-               attn_out: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+               attn_out: torch.Tensor | None = None, final_norm: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Run layer ``layer_idx`` on ``rows`` one-token requests on the current stream.
 
         Args:
@@ -365,6 +372,8 @@ class Runner:
             whole_rows: write the residual's whole rows (default: unless layer ``layer_idx + 1`` is registered).
             out: where whole rows go (default: ``residual`` in place, when it holds whole rows).
             attn_out: where the next layer's attention input goes (default: a runner buffer, valid for two launches).
+            final_norm: return the model's final norm of the BF16-rounded residual instead of the next attention
+                input (whole rows, on ``final_norm_layer`` only).
 
         Returns ``(residual, next attention input)``: the residual is whole rows (with ``whole_rows=False`` up to 8
         rows, a runner buffer valid for two launches), or past 8 rows without ``whole_rows`` this rank's columns, to
@@ -383,6 +392,9 @@ class Runner:
         if residual.dtype != torch.float32 or residual.shape[0] != rows or residual.shape[1] not in (HIDDEN, OWNED):
             raise ValueError(f"residual {residual.dtype} {tuple(residual.shape)}: want FP32 [{rows}, 8192 or 1024]")
         whole = (layer_idx + 1 not in self.layers) if whole_rows is None else bool(whole_rows)
+        if final_norm and (not whole or layer_idx != self.final_norm_layer):
+            raise ValueError(f"layer {layer_idx}: the final norm takes whole rows on the final-norm layer "
+                             f"({self.final_norm_layer})")
         parity = layer_idx & 1
         if mirrors_residual(rows):
             # A mirrored residual: whole rows in and out, and every rank forms the MoE input of all columns from them.
@@ -417,9 +429,9 @@ class Runner:
         if cos_sin is not None and cos_sin is not weights.cos_sin:
             weights = dataclasses.replace(weights, cos_sin=cos_sin)
         launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, weights, rank=self.rank, full=entry.full,
-                    rows=rows, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out, seq_len=seq_len,
-                    slots=slots, page_table=table, table_stride=stride, k_cache=k_cache, v_cache=v_cache,
-                    kv_page=self.kv[1], window=self.window, bf16_experts=entry.bf16)
+                    rows=rows, whole_rows=2 if final_norm else whole, h=h, a=attn_input, h_out=h_out, a_out=a_out,
+                    seq_len=seq_len, slots=slots, page_table=table, table_stride=stride, k_cache=k_cache,
+                    v_cache=v_cache, kv_page=self.kv[1], window=self.window, bf16_experts=entry.bf16)
         return h_out, a_out
 
     def end_step(self) -> None:
