@@ -444,8 +444,12 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
         tiles = WUKONG_TILES.get((M, N, K))
         if tiles:
             tile_n = tiles[1]
-            rows_b = ((N + tile_n - 1) // tile_n) * 256
-            if a_scale.numel() == M * (K // 32) and b_scale.numel() == rows_b * (K // 32):
+            rows_a = M // 96 * 128 if tile_n == 160 else M
+            rows_b = ((N + tile_n - 1) // tile_n) * (192 if tile_n == 160 else 256)
+            sizes = a_scale.numel(), b_scale.numel()
+            if sizes == (rows_a * (K // 32), rows_b * (K // 32)):
+                return
+            if tile_n in (160, 224) and sizes == (M * (K // 32), N * (K // 32)):
                 return
         expected_a = ((M + 127) // 128) * 128 * (K // 32)
         expected_b = (2 * N * (K // 32) if M <= 128 and N % 32 == 0 and K % 128 == 0 else

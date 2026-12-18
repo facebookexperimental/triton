@@ -2363,7 +2363,10 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             a_scale, b_scale, pack = _mfma_scale_launch(a_scale.view(torch.uint8), b_scale.view(torch.uint8), bn)
             pack.kernel[pack.grid](*pack.args, **pack.kwargs)
             sf_layout = "mfma_preshuffled"
-        if sf_layout == "mfma_preshuffled" and b_scale.numel() == triton.cdiv(n, bn) * 256 * (k // 32):
+        if bn in (160, 224) and sf_layout == "mfma_preshuffled" and b_scale.numel() == n * (k // 32):
+            bn = 256
+        if sf_layout == "mfma_preshuffled" and b_scale.numel() == triton.cdiv(
+                n, bn) * (192 if bn == 160 else 256) * (k // 32):
             if not aligned or not all(_aligned(t, 4) for t in (a_scale, b_scale)):
                 raise InvalidInput("Native MXFP8 tiles need 16-byte aligned data and 4-byte aligned scales")
             for launch in _cadence_launches(a, a_scale, b, b_scale, out, bn, split_k, runtime_m=False):
@@ -2729,22 +2732,28 @@ def _pack_mfma_scales(A, B, PA, PB, a_elements, N: tl.constexpr, GROUPS: tl.cons
     i = start + tl.arange(0, BLOCK)
     row = i // (64 * GROUPS) * 64 + i % 2 * 32 + i // 4 % 32
     col = i // 256 % (GROUPS // 4) * 4 + i // 2 % 2 * 2 + i // 128 % 2
-    if TILE_N == 192:
-        valid = is_a | ((row % 128 < 96) & (row // 128 * 96 + row % 128 < N))
-        row = tl.where(is_a, row, row // 128 * 96 + row % 128)
-        value = tl.load(src + row * GROUPS + col, mask=valid, other=127)
-    else:
-        value = tl.load(src + row * GROUPS + col)
+    a_repeat: tl.constexpr = 3 if TILE_N == 160 else 4
+    b_repeat: tl.constexpr = 5 if TILE_N == 160 else (3 if TILE_N == 192 else (7 if TILE_N == 224 else 4))
+    block_rows = tl.where(is_a, a_repeat * 32, b_repeat * 32)
+    physical_rows = tl.where(is_a, (a_repeat + 1) // 2 * 64, (b_repeat + 1) // 2 * 64)
+    logical = row // physical_rows * block_rows + row % physical_rows
+    valid = (row % physical_rows < block_rows) & (is_a | (logical < N))
+    value = tl.load(src + logical * GROUPS + col, mask=valid, other=127)
     tl.store(dst + i, value)
+
+
+def _mfma_scale_rows(m, n, tile_n):
+    return (m // 96 * 128 if tile_n == 160 else m, triton.cdiv(n, tile_n) * (192 if tile_n == 160 else 256))
 
 
 def _mfma_scale_launch(sa, sb, tile_n):
     n, groups = sb.shape
-    pa = torch.empty_like(sa)
-    pb = torch.empty((triton.cdiv(n, tile_n) * 256, groups), dtype=sb.dtype, device=sb.device)
+    rows_a, rows_b = _mfma_scale_rows(sa.shape[0], n, tile_n)
+    pa = torch.empty((rows_a, groups), dtype=sa.dtype, device=sa.device)
+    pb = torch.empty((rows_b, groups), dtype=sb.dtype, device=sb.device)
     block = 1024 if groups % 8 == 0 else 512
     return pa, pb, KernelLaunch(_pack_mfma_scales, ((pa.numel() + pb.numel()) // block, ),
-                                (sa, sb, pa, pb, sa.numel(), n, groups, tile_n, block), dict(num_warps=4))
+                                (sa, sb, pa, pb, pa.numel(), n, groups, tile_n, block), dict(num_warps=4))
 
 
 def _cadence_launches(a, sa, b, sb, out, tile_n, split_k, *, runtime_m):
@@ -2753,8 +2762,9 @@ def _cadence_launches(a, sa, b, sb, out, tile_n, split_k, *, runtime_m):
     sa, sb = sa.view(torch.uint8), sb.view(torch.uint8)
     target = _allocate_split_workspace(a, split_k, m, n) if split_k > 1 else out
     options = dict(num_warps=4, num_stages=1, matrix_instr_nonkdim=32, enable_sched_group_barrier_scheduler=split_k == 1
-                   and n != 14336, sched_group_barrier_mfma_per_dwordx4=4, disable_unclustered_high_rp_reschedule=True,
-                   reverse_local_assignment=True, sink_insts_to_avoid_spills=True, mfma_vgpr_form=False)
+                   and n != 14336 and tile_n != 160, sched_group_barrier_mfma_per_dwordx4=4,
+                   disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
+                   sink_insts_to_avoid_spills=True, mfma_vgpr_form=False)
     if tile_n == 192:
         columns = triton.cdiv(n, 192)
         grid = (columns * split_k, m // 128) if runtime_m else (m // 128 * columns * split_k, )
@@ -2763,9 +2773,10 @@ def _cadence_launches(a, sa, b, sb, out, tile_n, split_k, *, runtime_m):
             dict(A_SHUFFLED=True, B_SHUFFLED=True, MODEL_XCD=split_k > 1, STREAMING_STORE=False, ROTATE=0,
                  SPLIT_K=split_k, GRID_M=runtime_m, **options))
     else:
+        bm = 384 if tile_n == 160 else 256
         gemm = KernelLaunch(
-            _gemm_native_256x256_split16, (m // 256 * (n // 256), ),
-            (a, b, sa, sb, out, _unused_pointer(a) if runtime_m else out, 256 if runtime_m else m, n, k, 256, 256, 2,
+            _gemm_native_256x256_split16, (m // bm * triton.cdiv(n, tile_n), ),
+            (a, b, sa, sb, out, _unused_pointer(a) if runtime_m else out, bm if runtime_m else m, n, k, bm, tile_n, 2,
              1),
             dict(SCALES_SHUFFLED=True, BALANCED_G2L_CADENCE=True, FLY_CADENCE=True, STREAMING_STORE=n == 25088,
                  GRID_M=runtime_m, XCD_SPLIT=False, **options))
@@ -2783,7 +2794,8 @@ def _cadence_launches(a, sa, b, sb, out, tile_n, split_k, *, runtime_m):
 
 def wukong_mxfp8_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
     """Return the gfx950 launch plan for a Wukong MXFP8 projection."""
-    if a.ndim != 2 or b.ndim != 2 or config not in ("cadence192:split_k=4", "cadence192:split_k=1", "cadence256"):
+    if a.ndim != 2 or b.ndim != 2 or config not in ("cadence192:split_k=4", "cadence192:split_k=1", "cadence160",
+                                                    "cadence224", "cadence256"):
         raise InvalidInput(f"Unsupported Wukong MXFP8 launch: {config!r}")
     m, k = a.shape
     n = b.shape[0]
@@ -2794,7 +2806,11 @@ def wukong_mxfp8_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natur
         expected = (n, k) in {(10304, 11776), (10496, 11776)} if split_k == 4 else ((n, k) in {(43904, 4480),
                                                                                                (44032, 4608)})
 
-    if not expected or sf_layout not in ("natural", ):
+    if config == "cadence160":
+        expected = n == 25088 and k == 5888
+    if config == "cadence224":
+        expected = n == 14336 and k == 5120
+    if not expected or sf_layout not in ("natural", "mfma_preshuffled"):
         raise InvalidInput(f"Unsupported Wukong MXFP8 shape or scale layout: {n}, {k}, {config!r}, {sf_layout!r}")
     _check_launch_operands(a, a_scale, b, b_scale, out, sf_layout)
     row_multiple = 128 if tile_n == 192 else (384 if tile_n == 160 else 256)
@@ -2803,6 +2819,15 @@ def wukong_mxfp8_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natur
     if not all(_aligned(t, 16) for t in (a, b, out)):
         raise InvalidInput("Wukong MXFP8 requires 16-byte alignment")
 
+    if sf_layout == "mfma_preshuffled":
+        rows_a, rows_b = _mfma_scale_rows(m, n, tile_n)
+        if not all(_aligned(t, 4) for t in (a_scale, b_scale)) or b_scale.numel() != rows_b * (k // 32):
+            raise InvalidInput("Invalid packed scales")
+        if isinstance(m, int) and a_scale.numel() != rows_a * (k // 32):
+            raise InvalidInput("Invalid packed scales")
+        if not isinstance(m, int):
+            torch._check(a_scale.numel() == rows_a * (k // 32))
+        return _cadence_launches(a, a_scale, b, b_scale, out, tile_n, split_k, runtime_m=True)
     pa, pb, pack = _mfma_scale_launch(a_scale.view(torch.uint8), b_scale.view(torch.uint8), tile_n)
     return (pack, *_cadence_launches(a, pa, b, pb, out, tile_n, split_k, runtime_m=True))
 
@@ -3299,7 +3324,7 @@ def _n256x192_packed_scale_a_pairs(source, block, panel, LIMIT: tl.constexpr, K:
 
 
 @triton.jit
-def _n256x192_packed_scale_a_shuffled(source, pm, panel, K: tl.constexpr):
+def _n256x192_packed_scale_a_shuffled(source, pm, panel, K: tl.constexpr, TILE_N: tl.constexpr = 256):
     scale_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (1, )),
         stride=((2, 4, 8, 16, 32, 1, 64, 128), (0, )),
@@ -3308,7 +3333,8 @@ def _n256x192_packed_scale_a_shuffled(source, pm, panel, K: tl.constexpr):
     row = tl.arange(0, 32)[None, :, None]
     group = tl.arange(0, 2)[None, None, :]
     lane = row + group * 32
-    base_group = (pm * 2 + wave // 2) * 2
+    words: tl.constexpr = (1 if TILE_N == 224 else 2)
+    base_group = (pm * 2 + wave // 2) * 2 if TILE_N == 256 else (pm * 4 + wave) * words
     row_stride: tl.constexpr = K // 128 * 64
     k_offset = panel * 64
     return tl.tuple([
@@ -3319,12 +3345,12 @@ def _n256x192_packed_scale_a_shuffled(source, pm, panel, K: tl.constexpr):
                 scale_layout,
             ),
             contiguity=1,
-        ) for scale_group in range(2)
+        ) for scale_group in range(words)
     ])
 
 
 @triton.jit
-def _n256x192_packed_scale_b_shuffled(source, pn, panel, K: tl.constexpr):
+def _n256x192_packed_scale_b_shuffled(source, pn, panel, K: tl.constexpr, TILE_N: tl.constexpr = 256):
     scale_layout: tl.constexpr = tlx.layout(
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (1, )),
         stride=((2, 4, 8, 16, 32, 1, 64, 128), (0, )),
@@ -3333,7 +3359,8 @@ def _n256x192_packed_scale_b_shuffled(source, pn, panel, K: tl.constexpr):
     row = tl.arange(0, 32)[None, :, None]
     group = tl.arange(0, 2)[None, None, :]
     lane = row + group * 32
-    base_group = (pn * 2 + wave % 2) * 2
+    words: tl.constexpr = (4 if TILE_N == 224 else (3 if TILE_N == 160 else 2))
+    base_group = (pn * 2 + wave % 2) * 2 if TILE_N == 256 else pn * words + wave * 0
     row_stride: tl.constexpr = K // 128 * 64
     k_offset = panel * 64
     return tl.tuple([
@@ -3344,7 +3371,7 @@ def _n256x192_packed_scale_b_shuffled(source, pn, panel, K: tl.constexpr):
                 scale_layout,
             ),
             contiguity=1,
-        ) for scale_group in range(2)
+        ) for scale_group in range(words)
     ])
 
 
@@ -5034,24 +5061,36 @@ def _n256x256_fly_layout_copy(source, row_base, panel, destination, ROWS: tl.con
 
 @triton.jit
 def _n256x256_fly_layout_publish(A, B, pm, pn, panel, a_stage, b_stage, M: tl.constexpr, N: tl.constexpr,
-                                 K: tl.constexpr):
-    _n256x256_fly_layout_copy(A, pm * 256, panel, a_stage[0], 256, M, K)
-    for plane in tl.static_range(4):
-        _n256x256_fly_layout_copy(B, pn * 256 + plane * 64, panel, b_stage[plane], 64, N, K)
+                                 K: tl.constexpr, TILE_N: tl.constexpr = 256):
+    if TILE_N != 256:
+        for chunk in tl.static_range((12 + 5) if TILE_N == 160 else (8 + 7)):
+            _n256x256_cadence_publish_chunk(A, B, pm, pn, panel, a_stage, b_stage, chunk, M, N, K, TILE_N)
+    else:
+        _n256x256_fly_layout_copy(A, pm * 256, panel, a_stage[0], 256, M, K)
+        for plane in tl.static_range(4):
+            _n256x256_fly_layout_copy(B, pn * 256 + plane * 64, panel, b_stage[plane], 64, N, K)
     tlx.async_load_commit_group()
 
 
 @triton.jit
-def _n256x256_fly_layout_read_a(a_stage, tile: tl.constexpr, half: tl.constexpr, dot_a: tl.constexpr):
-    wave_m = tlx.assume_uniform(tlx.thread_id(0) // 128)
-    panel = tlx.local_slice(a_stage[0], [0, wave_m * 128 + tile * 32, half * 64], [1, 32, 64])
+def _n256x256_fly_layout_read_a(a_stage, tile: tl.constexpr, half: tl.constexpr, dot_a: tl.constexpr,
+                                ROWS_PER_WAVE: tl.constexpr = 128):
+    wave_m = tlx.assume_uniform(tlx.thread_id(0) // (64 if ROWS_PER_WAVE != 128 else 128))
+    row = wave_m * ROWS_PER_WAVE + tile * 32
+    if ROWS_PER_WAVE == 96:
+        plane = tlx.local_view(a_stage, row // 64)
+        row = row % 64
+    else:
+        plane = a_stage[0]
+    panel = tlx.local_slice(plane, [0, row, half * 64], [1, 32, 64])
     return tlx.local_load(panel, layout=dot_a, relaxed=True)
 
 
 @triton.jit
-def _n256x256_fly_layout_read_b(b_stage, tile: tl.constexpr, half: tl.constexpr, dot_b: tl.constexpr):
+def _n256x256_fly_layout_read_b(b_stage, tile: tl.constexpr, half: tl.constexpr, dot_b: tl.constexpr,
+                                COLS_PER_WAVE: tl.constexpr = 128):
     wave_n = tlx.assume_uniform(tlx.thread_id(0) // 64 % 2)
-    first_row = wave_n * 128 + tile * 32
+    first_row = wave_n * COLS_PER_WAVE + tile * 32
     plane = tlx.local_view(b_stage, first_row // 64)
     plane = tlx.local_trans(plane, (0, 2, 1))
     panel = tlx.local_slice(plane, [0, half * 64, first_row % 64], [1, 64, 32])
@@ -5068,8 +5107,10 @@ def _n256x256_fly_layout_replace(values, index: tl.constexpr, value, _semantic=N
 
 @tl.core.builtin
 def _n256x256_fly_layout_dot_one(acc, a, b, sa, sb, half: tl.constexpr, mi: tl.constexpr, ni: tl.constexpr,
-                                 mma: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr, _semantic=None):
+                                 mma: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr,
+                                 N_REPEAT: tl.constexpr = 4, _semantic=None):
     half, mi, ni = (tl.core._unwrap_if_constexpr(value) for value in (half, mi, ni))
+    n_repeat = tl.core._unwrap_if_constexpr(N_REPEAT)
     values = list(acc)
     a = tlx.require_layout(a, dot_a, pin=False, _semantic=_semantic)
     b = tlx.require_layout(b, dot_b, pin=False, _semantic=_semantic)
@@ -5079,8 +5120,8 @@ def _n256x256_fly_layout_dot_one(acc, a, b, sa, sb, half: tl.constexpr, mi: tl.c
     )
     sa = tlx.require_layout(sa, scale_layout, pin=False, _semantic=_semantic)
     sb = tlx.require_layout(sb, scale_layout, pin=False, _semantic=_semantic)
-    c = tlx.require_layout(values[mi * 4 + ni], mma, pin=False, _semantic=_semantic)
-    values[mi * 4 + ni] = tlx.amd_scheduled_mfma_scaled(
+    c = tlx.require_layout(values[mi * n_repeat + ni], mma, pin=False, _semantic=_semantic)
+    values[mi * n_repeat + ni] = tlx.amd_scheduled_mfma_scaled(
         a,
         b,
         c,
@@ -5099,44 +5140,65 @@ def _n256x256_fly_layout_dot_one(acc, a, b, sa, sb, half: tl.constexpr, mi: tl.c
 
 @triton.jit
 def _n256x256_cadence_publish_chunk(A, B, pm, pn, panel, a_stage, b_stage, CHUNK: tl.constexpr, M: tl.constexpr,
-                                    N: tl.constexpr, K: tl.constexpr):
-    if CHUNK < 8:
+                                    N: tl.constexpr, K: tl.constexpr, TILE_N: tl.constexpr = 256):
+    a_chunks: tl.constexpr = 12 if TILE_N == 160 else 8
+    if TILE_N == 160 and CHUNK < 12:
+        destination = tlx.local_slice(a_stage[CHUNK // 2], [0, CHUNK % 2 * 32, 0], [1, 32, 128])
+        _n256x256_fly_layout_copy(A, pm * 384 + CHUNK * 32, panel, destination, 32, M, K)
+    elif CHUNK < a_chunks:
         destination = tlx.local_slice(a_stage[0], [0, CHUNK * 32, 0], [1, 32, 128])
         _n256x256_fly_layout_copy(A, pm * 256 + CHUNK * 32, panel, destination, 32, M, K)
     else:
-        column: tl.constexpr = CHUNK - 8
+        column: tl.constexpr = CHUNK - a_chunks
         destination = tlx.local_slice(b_stage[column // 2], [0, column % 2 * 32, 0], [1, 32, 128])
-        _n256x256_fly_layout_copy(B, pn * 256 + column * 32, panel, destination, 32, N, K)
+        _n256x256_fly_layout_copy(B, pn * TILE_N + column * 32, panel, destination, 32, N, K)
 
 
 @triton.jit
 def _n256x256_cadence_dot_at(acc, a, b, sa, sb, INDEX: tl.constexpr, mma: tl.constexpr, dot_a: tl.constexpr,
-                             dot_b: tl.constexpr):
-    half: tl.constexpr = INDEX // 16
-    ni: tl.constexpr = INDEX % 16 // 4
-    mi: tl.constexpr = INDEX % 4
-    return _n256x256_fly_layout_dot_one(acc, a[half * 4 + mi], b[half * 4 + ni], sa[mi // 2], sb[ni // 2], half, mi, ni,
-                                        mma, dot_a, dot_b)
+                             dot_b: tl.constexpr, TILE_N: tl.constexpr = 256):
+    mr: tl.constexpr = 3 if TILE_N == 160 else (2 if TILE_N == 224 else 4)
+    nr: tl.constexpr = 5 if TILE_N == 160 else (7 if TILE_N == 224 else 4)
+    half: tl.constexpr = INDEX // (mr * nr)
+    ni: tl.constexpr = INDEX % (mr * nr) // mr
+    mi: tl.constexpr = INDEX % mr
+    return _n256x256_fly_layout_dot_one(acc, a[half * mr + mi], b[half * nr + ni], sa[mi // 2], sb[ni // 2], half, mi,
+                                        ni, mma, dot_a, dot_b, nr)
 
 
 @triton.jit
-def _n256x256_cadence_read_at(a_stage, b_stage, a, b, INDEX: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr):
-    is_a: tl.constexpr = (False, True, True, True, True, False, False, False, False, False, False, True, True, True,
-                          True, False)[INDEX]
-    half: tl.constexpr = (0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1)[INDEX]
-    tile: tl.constexpr = (0, 0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 3)[INDEX]
-    if is_a:
-        a = _n256x256_fly_layout_replace(a, half * 4 + tile, _n256x256_fly_layout_read_a(a_stage, tile, half, dot_a))
+def _n256x256_cadence_read_at(a_stage, b_stage, a, b, INDEX: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr,
+                              TILE_N: tl.constexpr = 256):
+    if TILE_N != 256:
+        mr: tl.constexpr = 3 if TILE_N == 160 else 2
+        nr: tl.constexpr = 5 if TILE_N == 160 else 7
+        if INDEX < 2 * mr:
+            value = _n256x256_fly_layout_read_a(a_stage, INDEX % mr, INDEX // mr, dot_a, mr * 32)
+            a = _n256x256_fly_layout_replace(a, INDEX, value)
+        else:
+            index_b: tl.constexpr = INDEX - 2 * mr
+            value = _n256x256_fly_layout_read_b(b_stage, index_b % nr, index_b // nr, dot_b, 0)
+            b = _n256x256_fly_layout_replace(b, index_b, value)
+        return a, b
     else:
-        b = _n256x256_fly_layout_replace(b, half * 4 + tile, _n256x256_fly_layout_read_b(b_stage, tile, half, dot_b))
-    return a, b
+        is_a: tl.constexpr = (False, True, True, True, True, False, False, False, False, False, False, True, True, True,
+                              True, False)[INDEX]
+        half: tl.constexpr = (0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1)[INDEX]
+        tile: tl.constexpr = (0, 0, 1, 2, 3, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 3)[INDEX]
+        if is_a:
+            a = _n256x256_fly_layout_replace(a, half * 4 + tile,
+                                             _n256x256_fly_layout_read_a(a_stage, tile, half, dot_a))
+        else:
+            b = _n256x256_fly_layout_replace(b, half * 4 + tile,
+                                             _n256x256_fly_layout_read_b(b_stage, tile, half, dot_b))
+        return a, b
 
 
 @triton.jit
 def _n256x256_fly_cadence_compute(A, B, SA, SB, pm, pn, panel, a_current, b_current, a_next, b_next, a, b, sa, sb, acc,
                                   mma: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr, M: tl.constexpr,
                                   N: tl.constexpr, K: tl.constexpr, LOAD_FUTURE: tl.constexpr, LOAD_NEXT: tl.constexpr,
-                                  SCALES_SHUFFLED: tl.constexpr = False):
+                                  SCALES_SHUFFLED: tl.constexpr = False, TILE_N: tl.constexpr = 256):
     # Scale loads in MFMAs 0-3, then the WAR barrier, global-to-LDS chunks in MFMAs 4-23, the RAW wait, and two
     # operand tiles refilled after each of MFMAs 24-31.
     a_pairs = tl.tuple([])
@@ -5144,47 +5206,54 @@ def _n256x256_fly_cadence_compute(A, B, SA, SB, pm, pn, panel, a_current, b_curr
     next_sa = sa
     next_sb = sb
     for index in tl.static_range(4):
-        acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b)
+        acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b, TILE_N)
         if LOAD_NEXT and index == 0:
             tlx.amd_sched_barrier(0)
             if SCALES_SHUFFLED:
-                next_sa = _n256x192_packed_scale_a_shuffled(SA, pm, panel + 1, K)
+                next_sa = _n256x192_packed_scale_a_shuffled(SA, pm, panel + 1, K, TILE_N)
             else:
                 a_pairs = _n256x256_packed_scale_pairs(SA, pm * 256, panel + 1, True, M, K)
             tlx.amd_sched_barrier(0)
         elif LOAD_NEXT and index == 2:
             tlx.amd_sched_barrier(0)
             if SCALES_SHUFFLED:
-                next_sb = _n256x192_packed_scale_b_shuffled(SB, pn, panel + 1, K)
+                next_sb = _n256x192_packed_scale_b_shuffled(SB, pn, panel + 1, K, TILE_N)
             else:
                 b_pairs = _n256x256_packed_scale_pairs(SB, pn * 256, panel + 1, False, N, K)
             tlx.amd_sched_barrier(0)
     tlx.workgroup_barrier()
-    chunk_at: tl.constexpr = (0, 1, 2, 3, 4, 5, 6, 7, -1, 8, -1, 9, 10, -1, 11, 12, 13, -1, 14, 15)
-    for index in tl.static_range(4, 24):
-        acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b)
+    refill: tl.constexpr = 22 if TILE_N == 160 else (19 if TILE_N == 224 else 24)
+    count: tl.constexpr = 30 if TILE_N == 160 else (28 if TILE_N == 224 else 32)
+    last_chunk: tl.constexpr = 16 if TILE_N == 160 else (14 if TILE_N == 224 else 15)
+    chunk_at: tl.constexpr = ((0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1, 16) if TILE_N == 160 else
+                              ((0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) if TILE_N == 224 else
+                               (0, 1, 2, 3, 4, 5, 6, 7, -1, 8, -1, 9, 10, -1, 11, 12, 13, -1, 14, 15)))
+    for index in tl.static_range(4, refill):
+        acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b, TILE_N)
         if LOAD_FUTURE and chunk_at[index - 4] >= 0:
             tlx.amd_sched_barrier(0)
-            _n256x256_cadence_publish_chunk(A, B, pm, pn, panel + 2, a_current, b_current, chunk_at[index - 4], M, N, K)
-            if chunk_at[index - 4] == 15:
+            _n256x256_cadence_publish_chunk(A, B, pm, pn, panel + 2, a_current, b_current, chunk_at[index - 4], M, N, K,
+                                            TILE_N)
+            if chunk_at[index - 4] == last_chunk:
                 tlx.async_load_commit_group()
             tlx.amd_sched_barrier(0)
     next_a, next_b = a, b
     if LOAD_NEXT:
         tlx.async_load_wait_group(1 if LOAD_FUTURE else 0)
-        for index in tl.static_range(24, 32):
-            acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b)
+        for index in tl.static_range(refill, count):
+            acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b, TILE_N)
             tlx.amd_sched_barrier(0)
-            next_a, next_b = _n256x256_cadence_read_at(a_next, b_next, next_a, next_b, (index - 24) * 2, dot_a, dot_b)
-            next_a, next_b = _n256x256_cadence_read_at(a_next, b_next, next_a, next_b, (index - 24) * 2 + 1, dot_a,
-                                                       dot_b)
-            if index < 31:
+            next_a, next_b = _n256x256_cadence_read_at(a_next, b_next, next_a, next_b, (index - refill) * 2, dot_a,
+                                                       dot_b, TILE_N)
+            next_a, next_b = _n256x256_cadence_read_at(a_next, b_next, next_a, next_b, (index - refill) * 2 + 1, dot_a,
+                                                       dot_b, TILE_N)
+            if TILE_N != 256 or index < 31:
                 tlx.amd_sched_barrier(0)
         if not SCALES_SHUFFLED:
             next_sa, next_sb = _n256x256_packed_scale_finish(a_pairs, b_pairs)
     else:
-        for index in tl.static_range(24, 32):
-            acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b)
+        for index in tl.static_range(refill, count):
+            acc = _n256x256_cadence_dot_at(acc, a, b, sa, sb, index, mma, dot_a, dot_b, TILE_N)
         tlx.async_load_wait_group(0)
     return acc, next_a, next_b, next_sa, next_sb
 
@@ -5303,12 +5372,18 @@ def _n256x256_fly_layout_step(A, B, SA, SB, pm, pn, panel, a_current, b_current,
                               words_a, words_b, acc, mma: tl.constexpr, dot_a: tl.constexpr, dot_b: tl.constexpr,
                               M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, LOAD_FUTURE: tl.constexpr,
                               LOAD_NEXT: tl.constexpr, SCALES_SHUFFLED: tl.constexpr = False,
-                              BALANCED_G2L_CADENCE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False):
-    if not FLY_CADENCE:
-        tlx.workgroup_barrier()
-    return _n256x256_cadence_compute(A, B, SA, SB, pm, pn, panel, a_current, b_current, a_next, b_next, operands_a,
-                                     operands_b, words_a, words_b, acc, mma, dot_a, dot_b, M, N, K, LOAD_FUTURE,
-                                     LOAD_NEXT, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE)
+                              BALANCED_G2L_CADENCE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False,
+                              TILE_N: tl.constexpr = 256):
+    if TILE_N != 256:
+        return _n256x256_fly_cadence_compute(A, B, SA, SB, pm, pn, panel, a_current, b_current, a_next, b_next,
+                                             operands_a, operands_b, words_a, words_b, acc, mma, dot_a, dot_b, M, N, K,
+                                             LOAD_FUTURE, LOAD_NEXT, SCALES_SHUFFLED, TILE_N)
+    else:
+        if not FLY_CADENCE:
+            tlx.workgroup_barrier()
+        return _n256x256_cadence_compute(A, B, SA, SB, pm, pn, panel, a_current, b_current, a_next, b_next, operands_a,
+                                         operands_b, words_a, words_b, acc, mma, dot_a, dot_b, M, N, K, LOAD_FUTURE,
+                                         LOAD_NEXT, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE)
 
 
 @triton.jit
@@ -5334,12 +5409,15 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                                  SCALES_SHUFFLED: tl.constexpr = False, BALANCED_G2L_CADENCE: tl.constexpr = False,
                                  STREAMING_STORE: tl.constexpr = False, FLY_CADENCE: tl.constexpr = False,
                                  GRID_M: tl.constexpr = False, XCD_SPLIT: tl.constexpr = False):
-    tl.static_assert(BM == 256 and BN == 256 and WARPS_M == 2 and
-                     (SPLIT_K == 1 or SPLIT_K == 2 or SPLIT_K == 4 or SPLIT_K == 8 or SPLIT_K == 12 or SPLIT_K == 16))
-    tl.static_assert(K % (128 * SPLIT_K) == 0 and M % 256 == 0)
+    tl.static_assert(
+        ((BM == 256 and (BN == 224 or BN == 256)) or (BM == 384 and BN == 160)) and WARPS_M == 2
+        and (SPLIT_K == 1 or SPLIT_K == 2 or SPLIT_K == 4 or SPLIT_K == 8 or SPLIT_K == 12 or SPLIT_K == 16))
+    tl.static_assert(K % (128 * SPLIT_K) == 0 and M % BM == 0)
     piece_panels: tl.constexpr = K // (128 * SPLIT_K)
     tl.static_assert(piece_panels >= 2 and piece_panels % 2 == 0)
-    gn: tl.constexpr = triton.cdiv(N, 256)
+    gn: tl.constexpr = triton.cdiv(N, BN)
+    m_repeat: tl.constexpr = 3 if BN == 160 else (2 if BN == 224 else 4)
+    n_repeat: tl.constexpr = 5 if BN == 160 else (7 if BN == 224 else 4)
     if GRID_M:
         gm = tl.num_programs(0) // gn
         total = gm * gn
@@ -5348,7 +5426,7 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
         total: tl.constexpr = gm * gn
     raw_pid = tl.program_id(0)
     if XCD_SPLIT:
-        tl.static_assert(not GRID_M)
+        tl.static_assert(not GRID_M and BN == 256)
         split_id, pid = _xcd_split_tile(raw_pid, total, SPLIT_K)
     else:
         split_id = 0 if GRID_M else raw_pid // total
@@ -5368,10 +5446,10 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
     tl.assume((pm >= 0) & (pm < gm))
     tl.assume((pn >= 0) & (pn < gn))
     if GRID_M:
-        tl.static_assert(M == 256 and SPLIT_K == 1 and SCALES_SHUFFLED)
-        A += pm * 256 * K
-        SA += pm * 256 * (K // 32)
-        C += pm * 256 * N
+        tl.static_assert(M == BM and SPLIT_K == 1 and SCALES_SHUFFLED)
+        A += pm * BM * K
+        SA += pm * (512 if BN == 160 else BM) * (K // 32)
+        C += pm * BM * N
         pm = 0
     mma: tl.constexpr = tlx.amd_mfma_layout(4, [32, 32, 64], False, [4, 1, 1])
     dot_a: tl.constexpr = tlx.dot_operand_layout(0, mma, k_width=16)
@@ -5384,40 +5462,53 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
                                                                alignment=16)
     b_shared: tl.constexpr = tlx.shared_linear_layout_encoding([[0, pair[0], pair[1]] for pair in b_bases], [],
                                                                alignment=16)
-    a0 = tlx.local_alloc((1, 256, 128), tlx.dtype_of(A), 1, layout=a_shared)
-    b0 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(B), 4, layout=b_shared)
-    a1 = tlx.local_alloc((1, 256, 128), tlx.dtype_of(A), 1, layout=a_shared)
-    b1 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(B), 4, layout=b_shared)
+    a0 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(A), 6, layout=b_shared) if BN == 160 else tlx.local_alloc(
+        (1, 256, 128), tlx.dtype_of(A), 1, layout=a_shared)
+    b0 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(B), 3 if BN == 160 else 4, layout=b_shared)
+    a1 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(A), 6, layout=b_shared) if BN == 160 else tlx.local_alloc(
+        (1, 256, 128), tlx.dtype_of(A), 1, layout=a_shared)
+    b1 = tlx.local_alloc((1, 64, 128), tlx.dtype_of(B), 3 if BN == 160 else 4, layout=b_shared)
     a_stages = tl.tuple([a0, a1])
     b_stages = tl.tuple([b0, b1])
-    _n256x256_fly_layout_publish(A, B, pm, pn, first_panel, a0, b0, M, N, K)
-    words_a, words_b = _n256x256_packed_scale_initial(SA, SB, pm, pn, first_panel, M, N, K, SCALES_SHUFFLED)
+    _n256x256_fly_layout_publish(A, B, pm, pn, first_panel, a0, b0, M, N, K, BN)
+    if BN != 256:
+        tl.static_assert(SPLIT_K == 1 and SCALES_SHUFFLED)
+        words_a = _n256x192_packed_scale_a_shuffled(SA, pm, first_panel, K, BN)
+        words_b = _n256x192_packed_scale_b_shuffled(SB, pn, first_panel, K, BN)
+    else:
+        words_a, words_b = _n256x256_packed_scale_initial(SA, SB, pm, pn, first_panel, M, N, K, SCALES_SHUFFLED)
     tlx.async_load_wait_group(0)
     tlx.workgroup_barrier()
-    operands_a = tl.tuple([_n256x256_fly_layout_read_a(a0, index % 4, index // 4, dot_a) for index in range(8)])
-    operands_b = tl.tuple([_n256x256_fly_layout_read_b(b0, index % 4, index // 4, dot_b) for index in range(8)])
+    operands_a = tl.tuple([
+        _n256x256_fly_layout_read_a(a0, index % m_repeat, index // m_repeat, dot_a, m_repeat * 32)
+        for index in range(m_repeat * 2)
+    ])
+    operands_b = tl.tuple([
+        _n256x256_fly_layout_read_b(b0, index % n_repeat, index // n_repeat, dot_b, 0 if BN != 256 else 128)
+        for index in range(n_repeat * 2)
+    ])
     if piece_panels > 1:
-        _n256x256_fly_layout_publish(A, B, pm, pn, first_panel + 1, a1, b1, M, N, K)
-    acc = tl.tuple([tlx.zeros((4, 32, 32), tl.float32, layout=mma) for _ in range(16)])
+        _n256x256_fly_layout_publish(A, B, pm, pn, first_panel + 1, a1, b1, M, N, K, BN)
+    acc = tl.tuple([tlx.zeros((4, 32, 32), tl.float32, layout=mma) for _ in range(m_repeat * n_repeat)])
     loop_end: tl.constexpr = max(((piece_panels - 2) // 2) * 2, 0)
     if loop_end > 0:
         for stage in tl.static_range(2):
             acc, operands_a, operands_b, words_a, words_b = _n256x256_fly_layout_step(
                 A, B, SA, SB, pm, pn, first_panel + stage, a_stages[stage], b_stages[stage], a_stages[1 - stage],
                 b_stages[1 - stage], operands_a, operands_b, words_a, words_b, acc, mma, dot_a, dot_b, M, N, K, True,
-                True, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE)
+                True, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE, BN)
         for panel in tl.range(2, loop_end, 2, num_stages=1):
             for stage in tl.static_range(2):
                 acc, operands_a, operands_b, words_a, words_b = _n256x256_fly_layout_step(
                     A, B, SA, SB, pm, pn, first_panel + panel + stage, a_stages[stage], b_stages[stage],
                     a_stages[1 - stage], b_stages[1 - stage], operands_a, operands_b, words_a, words_b, acc, mma, dot_a,
-                    dot_b, M, N, K, True, True, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE)
+                    dot_b, M, N, K, True, True, SCALES_SHUFFLED, BALANCED_G2L_CADENCE, FLY_CADENCE, BN)
     for panel in tl.static_range(loop_end, piece_panels):
         acc, operands_a, operands_b, words_a, words_b = _n256x256_fly_layout_step(
             A, B, SA, SB, pm, pn, first_panel + panel, a_stages[panel % 2], b_stages[panel % 2],
             a_stages[1 - panel % 2], b_stages[1 - panel % 2], operands_a, operands_b, words_a, words_b, acc, mma, dot_a,
             dot_b, M, N, K, panel + 2 < piece_panels, panel + 1 < piece_panels, SCALES_SHUFFLED, BALANCED_G2L_CADENCE,
-            FLY_CADENCE)
+            FLY_CADENCE, BN)
     acc = tlx.amd_mfma_commit(acc)
     target = C if SPLIT_K == 1 else WORKSPACE + split_id * M * N
     wave = tl.arange(0, 4)[:, None, None]
@@ -5427,11 +5518,27 @@ def _gemm_native_256x256_split16(A, B, SA, SB, C, WORKSPACE, M: tl.constexpr, N:
         shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2)),
         stride=((4, 8, 16, 32, 64, 128, 1024, 2048), (1, 2, 256, 512)),
     )
-    for ni in tl.static_range(4):
-        for mi in tl.static_range(4):
-            rows = pm * 256 + wave // 2 * 128 + mi * 32 + rows32
-            cols = pn * 256 + wave % 2 * 128 + ni * 32 + cols32
-            value = tlx.require_layout(acc[mi * 4 + ni].to(tlx.dtype_of(target)), store_layout,
+    if BN == 160:
+        pair_layout: tl.constexpr = tlx.layout(shape=((2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2)),
+                                               stride=((8, 16, 32, 64, 128, 256, 2048, 4096), (1, 2, 4, 512, 1024)))
+        for mi in tl.static_range(3):
+            rows = pm * BM + wave * 96 + mi * 32 + rows32
+            for ni in tl.static_range(2):
+                cols = pn * BN + ni * 64 + tl.arange(0, 64)[None, None, :]
+                values = tl.cat(acc[mi * 5 + ni * 2].to(tl.bfloat16), acc[mi * 5 + ni * 2 + 1].to(tl.bfloat16), dim=2)
+                tlx.buffer_store(tlx.require_layout(values, pair_layout, late_address_compute=True), C,
+                                 tlx.require_layout(rows * N + cols, pair_layout, late_address_compute=True),
+                                 cache=".cs")
+            if pn < N // 160:
+                edge = tlx.require_layout(acc[mi * 5 + 4].to(tl.bfloat16), store_layout, late_address_compute=True)
+                offs = tlx.require_layout(rows * N + pn * BN + 128 + cols32, store_layout, late_address_compute=True)
+                tlx.buffer_store(edge, C, offs, cache=".cs")
+        return
+    for ni in tl.static_range(n_repeat):
+        for mi in tl.static_range(m_repeat):
+            rows = pm * 256 + (wave * 64 if BN == 224 else wave // 2 * 128) + mi * 32 + rows32
+            cols = pn * BN + (wave * 0 if BN == 224 else wave % 2 * 128) + ni * 32 + cols32
+            value = tlx.require_layout(acc[mi * n_repeat + ni].to(tlx.dtype_of(target)), store_layout,
                                        late_address_compute=True)
             offsets = tlx.require_layout(rows * N + cols, store_layout)
             mask = tlx.require_layout((rows < M) & (cols < N), store_layout)
