@@ -38,9 +38,8 @@ namespace mlir::triton {
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonAMDGPUToLLVMPass(StringRef gfxArch, bool ftz);
-std::unique_ptr<OperationPass<ModuleOp>>
-createConvertTritonAMDGPUToLLVMPass(StringRef gfxArch, bool ftz,
-                                    bool enableTreeReduction);
+std::unique_ptr<OperationPass<ModuleOp>> createConvertTritonAMDGPUToLLVMPass(
+    StringRef gfxArch, bool ftz, bool enableTreeReduction, bool counterPadding);
 std::unique_ptr<OperationPass<ModuleOp>>
 createFinalizeScheduledMfmaOperandsPass();
 std::unique_ptr<OperationPass<ModuleOp>>

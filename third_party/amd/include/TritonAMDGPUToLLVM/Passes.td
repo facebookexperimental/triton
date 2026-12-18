@@ -41,6 +41,9 @@ def ConvertTritonAMDGPUToLLVM
        Option<"enableTreeReduction", "enable-tree-reduction",
               "bool", /*default*/ "false",
               "use tree-shaped, vectorized in-thread reductions">,
+       Option<"counterPadding", "counter-padding",
+              "bool", /*default*/ "false",
+              "annotate conditional loads with rocdl.balance_waits">,
   ];
 }
 
