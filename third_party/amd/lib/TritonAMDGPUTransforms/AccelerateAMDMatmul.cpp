@@ -816,13 +816,6 @@ public:
         targetFeatures(targetFeatures) {}
   using TensorValue = TypedValue<RankedTensorType>;
 
-  LogicalResult matchAndRewrite(tt::DotScaledOp dotOp,
-                                PatternRewriter &rewriter) const override {
-    dotOp.emitRemark() << "Decomposing scaled dot operation into regular dot "
-                          "operation with explicit scaling.";
-    return ttg::DecomposeScaledBlocked::matchAndRewrite(dotOp, rewriter);
-  }
-
   RankedTensorType getScaledUpcastResultType(RankedTensorType vType,
                                              FloatType computeType,
                                              int32_t kDim, bool isFp4,
