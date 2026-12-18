@@ -332,8 +332,7 @@ def ensure_candidate_pr(repo, candidate, platforms):
     base = github_json(f'repos/{repo}/commits/{quote(target, safe="")}')['sha']
     old = read_manifest(repo, path, base)
     if old['llvm_hash'] == sha and old['build_number'] >= build:
-        print(f"{target} {kind} already selects bundle {sha[:8]} build {build}; no draft PR needed",
-              flush=True)
+        print(f"{target} {kind} already selects bundle {sha[:8]} build {build}; no draft PR needed", flush=True)
         return None
     # Branches created before proposals were keyed this way also end in the base commit.
     prefix = '' if target == 'main' else f'{candidate_line(target)}/'
