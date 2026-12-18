@@ -1447,9 +1447,12 @@ def _gemm_generic(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, BM: tl.c
 
 @triton.jit
 def _gemm_m_masked(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, CUBLAS_BLOCKED: tl.constexpr,
-                   PACK_SCALE_WORDS: tl.constexpr, SHAPE_M: tl.constexpr):
+                   PACK_SCALE_WORDS: tl.constexpr, SHAPE_M: tl.constexpr, FORMAT: tl.constexpr = "e4m3"):
     M = SHAPE_M if SHAPE_M else tl.cast(M, tl.int32)
     block: tl.constexpr = 128
+    pack: tl.constexpr = 2 if FORMAT == "e2m1" else 1
+    block_k_bytes: tl.constexpr = block // pack
+    row_bytes: tl.constexpr = K // pack
     grid_n: tl.constexpr = triton.cdiv(N, block)
     grid_m = tl.cdiv(M, block)
     pid = tl.program_id(0)
@@ -1459,11 +1462,11 @@ def _gemm_m_masked(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, CUBLAS_
     pn = pid % (4 * grid_n) // group_m
     rows = pm * block + tl.arange(0, block)
     cols = pn * block + tl.arange(0, block)
-    kk = tl.arange(0, block)
+    kk = tl.arange(0, block_k_bytes)
     row_mask = rows < M
     col_mask = cols < N
-    a_off = rows[:, None] * K + kk[None, :]
-    b_off = kk[:, None] + cols[None, :] * K
+    a_off = rows[:, None] * row_bytes + kk[None, :]
+    b_off = kk[:, None] + cols[None, :] * row_bytes
     if PACK_SCALE_WORDS:
         if CUBLAS_BLOCKED:
             sa_word_off = (rows // 128) * (K // 128) * 128 + (rows % 32) * 4 + rows % 128 // 32
@@ -1488,14 +1491,15 @@ def _gemm_m_masked(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, CUBLAS_
             sa_off = rows[:, None] * (K // 32) + groups[None, :]
             sb_off = cols[:, None] * (K // 32) + groups[None, :]
             scale_step: tl.constexpr = block // 32
+    zero: tl.constexpr = 0 if FORMAT == "e2m1" else 0.0
     acc = tl.zeros((block, block), tl.float32)
     for kt in tl.range(K // block, num_stages=1):
-        a = tlx.buffer_load(A + kt * block, a_off, mask=row_mask[:, None], other=0.0)
+        a = tlx.buffer_load(A + kt * block_k_bytes, a_off, mask=row_mask[:, None], other=zero)
         b = tlx.buffer_load(
-            B + kt * block,
+            B + kt * block_k_bytes,
             b_off,
             mask=col_mask[None, :],
-            other=0.0,
+            other=zero,
         )
         if PACK_SCALE_WORDS:
             sa = _unpack_e8m0_scale_word(
@@ -1505,7 +1509,7 @@ def _gemm_m_masked(A, B, C, SA, SB, M, N: tl.constexpr, K: tl.constexpr, CUBLAS_
         else:
             sa = tlx.buffer_load(SA + kt * scale_step, sa_off, mask=row_mask[:, None], other=127)
             sb = tlx.buffer_load(SB + kt * scale_step, sb_off, mask=col_mask[:, None], other=127)
-        acc = tlx.dot_scaled(a, sa, "e4m3", b, sb, "e4m3", acc)
+        acc = tlx.dot_scaled(a, sa, FORMAT, b, sb, FORMAT, acc)
     offsets = rows[:, None] * N + cols[None, :]
     tlx.buffer_store(
         acc.to(tl.bfloat16),
@@ -2342,19 +2346,22 @@ _BLOCKED_ROUTE_NATURAL_SHAPES = frozenset((2048, n, k) for n, k in (
 ))
 
 
-def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
+def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic", fp4=False):
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp on gfx950 does not provide space={space!r}")
-    m, k = a.shape
+    m, row_bytes = a.shape
     n = b.shape[0]
+    k = row_bytes * (2 if fp4 else 1)
     if min(m, n, k) <= 0 or k % 128:
         raise InvalidInput("tlx.ops.mm_mxfp on gfx950 requires positive M and N, with K divisible by 128; "
                            f"got M={m}, N={n}, K={k}")
-    if max(m * k, n * k, 2 * m * n) >= 2**31:
-        raise InvalidInput(
-            "gfx950 MXFP8 GEMM requires data and output byte spans addressable with signed 32-bit offsets")
+    if max(m * row_bytes, n * row_bytes, 2 * m * n) >= 2**31:
+        raise InvalidInput("gfx950 MX GEMM requires data and output byte spans addressable with signed 32-bit offsets")
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+    if fp4:
+        return _launch_masked(a.view(torch.uint8), a_scale, b.view(torch.uint8), b_scale, out, k, sf_layout,
+                              format="e2m1")
     tile = WUKONG_TILES.get((m, n, k))
     if tile and sf_layout in {"natural", "mfma_preshuffled"}:
         _, bn, split_k = tile
@@ -2427,6 +2434,11 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
             _reduce_split_k_masked[(triton.cdiv(m, 32), triton.cdiv(n, 128))](workspace, out, m, n, split_k, 32, 128,
                                                                               num_warps=8, SHAPE_M=m)
         return out
+    return _launch_masked(a, a_scale, b, b_scale, out, k, sf_layout)
+
+
+def _launch_masked(a, a_scale, b, b_scale, out, k, sf_layout, *, format="e4m3"):
+    m, n = out.shape
     _gemm_m_masked[(triton.cdiv(m, 128) * triton.cdiv(n, 128), )](
         a,
         b,
@@ -2443,6 +2455,7 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
         matrix_instr_nonkdim=16,
         disable_unclustered_high_rp_reschedule=True,
         SHAPE_M=m,
+        FORMAT=format,
     )
     return out
 
@@ -2680,7 +2693,7 @@ def mm_mxfp_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
         launch = KernelLaunch(
             _gemm_m_masked, (triton.cdiv(m, 128) * triton.cdiv(n, 128), ),
             (a, b, out, sa, sb, m, n, k, False, bool(params["pack"])),
-            dict(SHAPE_M=0, num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
+            dict(SHAPE_M=0, FORMAT="e4m3", num_warps=4, num_stages=1, matrix_instr_nonkdim=16,
                  disable_unclustered_high_rp_reschedule=True))
     elif kernel == "skinny":
         launch = KernelLaunch(
