@@ -650,6 +650,19 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="qk_norm_rope",
+        arch="sm100",
+        variant="token_blocks",
+        impl="triton.tlx.ops.kernels.fused.qk_norm_rope.sm100:qk_norm_rope",
+        dtypes=_BF16,
+        # A program holds (tokens, heads, D) tiles of a power-of-two number of heads that divides the head count
+        # (one head per tile in the backward).
+        # D above 128 is not tested.
+        accepts=lambda d: d["HQ"] > 0 and d["HK"] > 0 and d["D"] & (d["D"] - 1) == 0 and 16 <= d["D"] <= 128,
+        requires=frozenset(),
+        supports_backward=True,
+    ),
+    OpSpec(
         op="moe_router_topk_align",
         arch="gfx950",
         variant="three_launches",
