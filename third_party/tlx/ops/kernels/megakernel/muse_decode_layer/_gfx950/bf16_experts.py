@@ -46,6 +46,17 @@ def scale_stand_in(stride: tuple, device) -> torch.Tensor:
     return torch.zeros(64, dtype=torch.uint8, device=device).as_strided((1, ) * len(stride), stride)
 
 
+def stand_ins(world: int, device) -> tuple:
+    """Stand-ins of :func:`build`'s outputs for a compile without the slices, with their strides. On AMD a storage
+    over 2 GiB - 1 bytes changes the compile key (the buffer ops' reach), and the w13 slices are exactly 2 GiB: the
+    w13 stand-in has their size (allocated, never written); w2 (1 GiB) and the scales are one element."""
+    lay = prepared_layout(world)
+    (n13, k13), st13 = lay["w13"]
+    w13 = torch.empty(n13 * k13, dtype=torch.bfloat16, device=device).as_strided((1, 1), st13)
+    w2 = torch.zeros(64, dtype=torch.bfloat16, device=device).as_strided((1, 1), lay["w2"][1])
+    return w13, scale_stand_in(lay["s13"][1], device), w2, scale_stand_in(lay["s2"][1], device)
+
+
 def _tile_w13(dst: torch.Tensor, w13: torch.Tensor, dest: int, world: int) -> None:
     """Rank ``dest``'s slices of the experts ``w13`` ``[E, 2 R, K]`` (gate rows, then up rows), tiled into the flat
     ``dst``: per expert, the tiles of its gate rows ``R dest / world ..``, then of its up rows."""

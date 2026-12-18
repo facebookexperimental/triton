@@ -1,8 +1,9 @@
 """``tlx.ops.muse_decode_monokernel`` on gfx950: one persistent launch per Muse Spark Open decode layer on TP8 (eight
 xGMI-connected GPUs). The plan, protocol and packing checks run on the CPU (eight Gloo ranks, or eight threads), the
-mailbox stores on one gfx950 GPU. The layer checks spawn eight ranks and compare every stage of a launch with an
-unfused PyTorch reference computed from the kernel's own input to that stage, so that a difference upstream does not
-propagate."""
+mailbox stores and a compile of the BF16 expert layers on one gfx950 GPU. The layer checks spawn eight ranks and
+compare every stage of a launch with an unfused PyTorch reference computed from the kernel's own input to that stage,
+so that a difference upstream does not propagate. Layers 1 .. 60 hold MXFP4 experts, layers 0 and 61 BF16 experts
+(every rank holds 1/8 of every expert)."""
 
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ from triton._internal_testing import is_hip_cdna4
 from triton.tlx import ops
 from triton.tlx.ops import InvalidInput
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
-from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, bf16_experts, peer
+from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, bf16_experts, packing, peer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox, plan
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels._tlx import linear_layout
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels.muse_spark import layer, widths
@@ -61,28 +62,34 @@ _SPAWN_TIMEOUT_SECONDS = 1800
 _NO_GFX950 = "requires a gfx950 GPU (is_hip_cdna4)"
 
 
+def _least_free(count):
+    return min((torch.cuda.mem_get_info(i)[0] for i in range(count)), default=0)
+
+
 def _probe(queue):
     try:
         count = torch.cuda.device_count() if is_hip_cdna4() else 0
-        queue.put((count, peer.topology_issue() if count else _NO_GFX950, None))
+        queue.put((count, peer.topology_issue() if count else _NO_GFX950, _least_free(count), None))
     except Exception:
-        queue.put((0, None, traceback.format_exc()))
+        queue.put((0, None, 0, traceback.format_exc()))
 
 
 @functools.lru_cache(maxsize=None)
 def _hardware():
-    """``(gfx950 GPUs, why the tests that need them cannot run or None)``. They skip only without a gfx950 GPU, with
-    fewer than eight or with another ``peer.topology_issue()`` (the eight-rank tests); a probe that fails or does not
-    answer raises. A child process probes, so that this process keeps CUDA uninitialized for the forked ranks."""
+    """``(gfx950 GPUs, why the tests that need them cannot run or None, the least free memory of a GPU in bytes)``.
+    They skip only without a gfx950 GPU, with fewer than eight or with another ``peer.topology_issue()`` (the
+    eight-rank tests), or with less than ``_BF16_FREE_GIB`` free on a GPU (the eight-rank BF16 expert tests); a probe
+    that fails or does not answer raises. A child process probes, so that this process keeps CUDA uninitialized for
+    the forked ranks."""
     if torch.cuda.is_initialized():
         count = torch.cuda.device_count() if is_hip_cdna4() else 0
-        return count, (peer.topology_issue() if count else _NO_GFX950)
+        return count, (peer.topology_issue() if count else _NO_GFX950), _least_free(count)
     ctx = mp.get_context("fork")
     queue = ctx.Queue()
     probe = ctx.Process(target=_probe, args=(queue, ))
     probe.start()
     try:
-        count, issue, error = queue.get(timeout=120)
+        count, issue, free, error = queue.get(timeout=120)
     except Empty:
         raise RuntimeError("the GPU probe did not answer in 120 s") from None
     finally:
@@ -91,11 +98,17 @@ def _hardware():
             probe.kill()
     if error is not None:
         raise RuntimeError(f"the GPU probe failed:\n{error}")
-    return count, issue
+    return count, issue, free
 
 
 requires_gfx950 = pytest.mark.skipif(_hardware()[0] < 1, reason=str(_hardware()[1]))
 requires_tp8 = pytest.mark.skipif(_hardware()[1] is not None, reason=str(_hardware()[1]))
+# A rank of a BF16 expert layer holds its 32 stored experts (3 GiB) and its column slices of all 256 (3 GiB), with the
+# packing buffer and the reference's whole experts besides.
+_BF16_FREE_GIB = 12
+requires_tp8_bf16 = pytest.mark.skipif(
+    _hardware()[1] is not None or _hardware()[2] < _BF16_FREE_GIB * 2**30,
+    reason=str(_hardware()[1]) if _hardware()[1] is not None else f"needs {_BF16_FREE_GIB} GiB free on every GPU")
 
 
 def _bits(t):
@@ -368,6 +381,19 @@ def _expert_reference(weights, pooled, ids):
     return _rank_sum(_expert_paths(weights, x, ids)).bfloat16().float()
 
 
+def _bf16_expert_reference(weights, pooled, ids):
+    """The selected BF16 experts' outputs (``[rows, 8, 4096]``, whole experts) for the given pooled rows, with the
+    kernel's BF16 roundings: the expert input, the gate and up products, SiLU(gate) * up, and the outputs."""
+    x = (_rms(pooled.float(), 1e-5) * weights["pre_exp_gain"]).bfloat16().float()
+    out = torch.empty((*ids.shape, x.shape[-1]), device=x.device)
+    for expert in sorted(set(ids.flatten().tolist())):
+        w13, w2 = weights["expert"](expert)
+        rows, routes = (ids == expert).nonzero(as_tuple=True)
+        gate, up = (x[rows] @ w13.float().T).bfloat16().float().chunk(2, dim=-1)
+        out[rows, routes] = ((F.silu(gate) * up).bfloat16().float() @ w2.float().T).bfloat16().float()
+    return out
+
+
 def _ffn_tail(weights, h1, experts, route_weights):
     """The expert combine and the layer's boundary: the new residual rows and the next attention input."""
     gains = torch.cat(_rank_gather(weights["pen_gain"]))
@@ -494,9 +520,8 @@ def _rank_slice(experts, rank):
     return dict(w13=rows(experts["w13"]), s13=rows(experts["s13"]), w2=cols(experts["w2"]), s2=cols(experts["s2"]))
 
 
-def _layer_weights(device, rank, seed):
-    """``(logical, stored)``: this rank's weights as the reference reads them (its dense slices, its 512 intermediate
-    values of every expert) and as the op takes them (the same dense slices, its 32 stored experts)."""
+def _dense_weights(device, rank, seed):
+    """This rank's dense slices, gains and RoPE table, as both the reference and the op read them."""
     shard, shared = _generator(device, seed + rank + 1), _generator(device, seed)
 
     def normal(shape, scale, *, dtype=torch.float32, generator=shard):
@@ -511,7 +536,7 @@ def _layer_weights(device, rank, seed):
     position = torch.arange(_CONTEXT, device=device, dtype=torch.float32)
     inverse_frequency = 10000.0**(-torch.arange(32, device=device, dtype=torch.float32) / 32)
     angle = position[:, None] * inverse_frequency
-    dense = dict(
+    return dict(
         qkvg=matrix(2304, _HIDDEN),
         o=matrix(_HIDDEN, 1024),
         alpha1=gain(_OWNED, 0.7),
@@ -529,6 +554,12 @@ def _layer_weights(device, rank, seed):
         in_gain=gain(_HIDDEN, generator=shared),
         cos_sin=torch.cat((angle.cos(), angle.sin()), dim=-1),
     )
+
+
+def _layer_weights(device, rank, seed):
+    """``(logical, stored)``: this rank's weights as the reference reads them (its dense slices, its 512 intermediate
+    values of every expert) and as the op takes them (the same dense slices, its 32 stored experts)."""
+    dense = _dense_weights(device, rank, seed)
     slices, stored = {name: [] for name in ("w13", "s13", "w2", "s2")}, None
     for block in range(_WORLD):
         experts = _expert_block(device, seed, block)
@@ -538,6 +569,31 @@ def _layer_weights(device, rank, seed):
             stored = experts
         del experts
     return dict(dense, **{name: torch.cat(parts) for name, parts in slices.items()}), dict(dense, **stored)
+
+
+def _stored_weights(device, rank, seed):
+    """The op's tensors of :func:`_layer_weights` alone (no reference slices)."""
+    return dict(_dense_weights(device, rank, seed), **_expert_block(device, seed, rank))
+
+
+def _bf16_expert(device, seed, expert):
+    """Expert ``expert``'s BF16 ``w13`` (its 4096 gate rows, then its 4096 up rows) and ``w2``, RMS 1 / 64, the same
+    on every rank."""
+    g = _generator(device, seed * 1000 + 700 + expert)
+    w13 = (torch.randn(8192, 4096, device=device, generator=g) / 64).bfloat16()
+    return w13, (torch.randn(4096, 4096, device=device, generator=g) / 64).bfloat16()
+
+
+def _bf16_layer_weights(device, rank, seed):
+    """``(logical, stored)`` of a BF16 expert layer (Muse Spark Open's layers 0 and 61): the dense slices with, for the
+    reference, ``expert(e)`` (expert ``e`` whole, made on demand), and the op's dense slices with this rank's 32
+    stored experts (experts ``32 rank ..``)."""
+    dense = _dense_weights(device, rank, seed)
+    w13 = torch.empty(32, 8192, 4096, dtype=torch.bfloat16, device=device)
+    w2 = torch.empty(32, 4096, 4096, dtype=torch.bfloat16, device=device)
+    for local in range(32):
+        w13[local], w2[local] = _bf16_expert(device, seed, 32 * rank + local)
+    return dict(dense, expert=functools.partial(_bf16_expert, device, seed)), dict(dense, w13=w13, w2=w2)
 
 
 @dataclasses.dataclass
@@ -615,19 +671,22 @@ def _mark_window_edges(batch):
 # --- A launch's stages against the reference --------------------------------------------------------------------------
 
 
-def _snapshot(ws, step, layer_idx, full, rows):
+def _snapshot(ws, step, layer_idx, full, rows, bf16=False):
     """The stage outputs that the launch of ``layer_idx`` at ``step`` left in this rank's mailbox, and the regions
-    that do not carry that launch's tag. Peer regions alternate their copy by layer parity."""
-    p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows))
+    that do not carry that launch's tag. Peer regions alternate their copy by layer parity. ``bf16``: a layer with BF16
+    experts."""
+    p = layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows))
     tag = plan.launch_tag(step, layer_idx)
     scratch = ws.scratch
     at = torch.arange(rows, device=scratch.device)[:, None] * p.row_pairs
     stale = []
 
-    def read(region, pairs, dtype):
+    def read(region, pairs, dtype, written=None):
+        """``written``: the pairs that the launch writes (default: all of them)."""
         start = p.offset(region) + ((layer_idx & 1) * p.peer_copy(region) if p.is_peer(region) else 0)
         words = scratch[at + start + torch.arange(pairs, device=scratch.device)]
-        if not bool((((words >> 32) & 0xFFFFFFFF) == tag).all()):
+        fresh = ((words >> 32) & 0xFFFFFFFF) == tag
+        if not bool((fresh if written is None else fresh[written]).all()):
             stale.append(region)
         return words.view(torch.int32)[..., 0::2].contiguous().view(dtype)
 
@@ -645,7 +704,16 @@ def _snapshot(ws, step, layer_idx, full, rows):
         weights=route[:, _TOP_K:].contiguous().view(torch.float32),
         kv=tuple(x.reshape(rows, 2, 64) for x in kv.split(128, dim=-1)),
     )
-    if not widths.partials_in_rz(rows):
+    if bf16:
+        # Each (row, pick)'s expert outputs in this rank's 512 output columns, at every width: source slot e // 32 of
+        # ``rr`` holds expert e's (the launch writes no other slot).
+        row_at, picks = torch.arange(rows, device=scratch.device)[:, None], torch.arange(_TOP_K, device=scratch.device)
+        source = got["ids"].clamp(0, _EXPERTS - 1) // 32
+        written = torch.zeros(rows, _WORLD, _TOP_K, 256, dtype=torch.bool, device=scratch.device)
+        written[row_at, source, picks] = True
+        parts = read("rr", _WORLD * _TOP_K * 256, torch.bfloat16, written.view(rows, -1))
+        got["experts"] = parts.view(rows, _WORLD, _TOP_K, 512)[row_at, source, picks].float()
+    elif not widths.partials_in_rz(rows, bf16):
         # One row's expert partials of this rank's 512 output columns, from every source rank and pick (wider
         # launches combine them in another region).
         parts = read("rr", _WORLD * _TOP_K * 256, torch.bfloat16).view(rows, _WORLD, _TOP_K, 512)
@@ -663,8 +731,9 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
     bound."""
     rows = len(batch.lengths)
     slots = batch.slots.long()
+    bf16 = "expert" in weights
     torch.cuda.synchronize()
-    got, stale = _snapshot(ws, step, layer_idx, full, rows)
+    got, stale = _snapshot(ws, step, layer_idx, full, rows, bf16)
     failures = [f"stale mailbox tags in {stale}"] if stale else []
 
     def close(name, actual, expected, bound):
@@ -682,7 +751,7 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
         h1 = torch.cat(_rank_gather(got["hp"]), dim=-1)
         failures += _route_failures(got["ids"], got["weights"], *_route_reference(weights, h1, rank=rank), exact=exact)
         close("pooled", got["pooled"], _pool_reference(weights, h1, rank=rank), 0.9999)
-        experts = _expert_reference(weights, got["pooled"], got["ids"])
+        experts = (_bf16_expert_reference if bf16 else _expert_reference)(weights, got["pooled"], got["ids"])
         if "experts" in got:
             close("experts", got["experts"], experts[..., rank * 512:(rank + 1) * 512], 0.999)
             experts = torch.cat(_rank_gather(got["experts"]), dim=-1)
@@ -813,27 +882,27 @@ class _Cell:
 
 
 def test_plans_are_valid_and_validated():
-    """Every plan of a width in ``WIDTHS`` (both layer kinds) runs on the 256-CTA grid on TP8, and its regions fit
-    the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at one offset past every plan's other regions;
-    the plan checks reject broken plans."""
+    """Every plan of a width in ``WIDTHS`` (both layer kinds, MXFP4 or BF16 experts) runs on the 256-CTA grid on TP8,
+    and its regions fit the mailbox that ``_runner.scratch_pairs`` sizes, the tail regions at one offset past every
+    plan's other regions; the plan checks reject broken plans."""
     assert layer.GRID == 256
     assert plan.LAYER_SLOTS == _runner.LAYER_SLOTS == mailbox.LAYER_SLOTS.value == 64
     assert _runner.WIDTHS == (1, 2, 4, 8, 16) and _runner.MAX_ROWS == 16
     assert _runner.WINDOW == 2047
     total = _runner.scratch_pairs()
     tail_at = layer.layer_plan(False, 1, False).tail_at
-    for full in (False, True):
+    for full, bf16 in ((False, False), (True, False), (False, True), (True, True)):
         for rows in _runner.WIDTHS:
-            p = layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows))
+            p = layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows))
             assert (p.grid, p.rows, p.world) == (layer.GRID, rows, _WORLD)
-            assert p.scratch_pairs <= total, (full, rows)
+            assert p.scratch_pairs <= total, (full, bf16, rows)
             for name, pairs in p.regions:
                 end = p.offset(name) + (p.peer_copy(name) if p.is_peer(name) else 0) + pairs
                 if not p.is_fixed(name):
                     end += (rows - 1) * p.row_pairs
-                assert end <= p.scratch_pairs, (full, rows, name)
-            assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, rows)
-            assert all(p.offset(name) >= tail_at for name in p.tail), (full, rows)
+                assert end <= p.scratch_pairs, (full, bf16, rows, name)
+            assert p.tail and p.tail_at == tail_at >= p.fixed_pairs + rows * p.row_pairs, (full, bf16, rows)
+            assert all(p.offset(name) >= tail_at for name in p.tail), (full, bf16, rows)
     base = layer.layer_plan(True, 4, False, layer.served_multi_req(True, 4))
     first = base.stages[0]
     broken = [
@@ -851,8 +920,6 @@ def test_plans_are_valid_and_validated():
     for rows in (0, 3, _runner.MAX_ROWS + 1):
         with pytest.raises(ValueError):
             layer.layer_plan(False, rows, False)
-    with pytest.raises(NotImplementedError):
-        layer.layer_plan(False, 1, True)
 
 
 class _CpuPeer:
@@ -890,6 +957,7 @@ def _digest_worker(rank, world, port):
     cpu, cpu_group = torch.device("cpu"), dist.new_group(backend="gloo")
     sliding = gfx950.prepare_weights(_host_weights(), None, False, cpu, group=None)
     full = dataclasses.replace(sliding, full=True)
+    last = dataclasses.replace(full, bf16=True)  # a layer with BF16 experts, as the model's last one
     fp8 = tuple(torch.zeros(64, 2, 64, dtype=torch.uint8).view(torch.float8_e4m3fn) for _ in range(2))
     bf16 = tuple(torch.zeros(64, 2, 64, dtype=torch.bfloat16) for _ in range(2))
     ws = gfx950.Workspace(cpu, group=None, cpu_group=cpu_group, timeout_s=20.0)
@@ -901,14 +969,16 @@ def _digest_worker(rank, world, port):
     assert all(c == configs[0] for c in configs)
     assert config["poll retry limit"] == _runner.retries_for(20.0) and config["sliding window"] == 2047
     assert config["mailbox protocol"][0] == 64
+    assert gfx950._layer_indices(config) == (1, 2)  # as prepare reads the layer order from the agreed config
     # One rank deviates: every rank raises, naming the rank and what differs, before any compile. (The mailbox
-    # protocol digests the plans of every prepared width.)
+    # protocol digests the plans of every prepared width and kind of layer.)
     odd = 5
     for fields, change in (
         ("maximum page-table width", dict(max_pages=300)),
         ("decode widths, mailbox protocol", dict(shapes=(1, 2))),
         ("KV format", dict(caches={1: bf16, 2: bf16})),
         ("layer order and kinds", dict(layers={1: sliding, 3: full}, caches={1: fp8, 3: fp8})),
+        ("layer order and kinds, mailbox protocol", dict(layers={1: sliding, 2: last})),
     ):
         args = dict(agreed, **(change if rank == odd else {}))
         with pytest.raises(InvalidInput, match=f"TP rank {odd} differs from TP rank 0 in {fields}$"):
@@ -926,9 +996,10 @@ def _digest_worker(rank, world, port):
 
 
 def test_protocol_digests_must_agree():
-    """Eight Gloo ranks on the CPU: identical inputs give one launch protocol (layer order and kinds, decode widths,
-    KV format, page-table width, window, poll retry limit, kernel source, mailbox plans); one rank that deviates in
-    any of them makes every rank raise ``InvalidInput`` naming it, before anything compiles."""
+    """Eight Gloo ranks on the CPU: identical inputs give one launch protocol (layer order and kinds, MXFP4 or BF16
+    experts included, decode widths, KV format, page-table width, window, poll retry limit, kernel source, mailbox
+    plans); one rank that deviates in any of them makes every rank raise ``InvalidInput`` naming it, before anything
+    compiles."""
     _spawn(_digest_worker, _WORLD, timeout_s=300)
 
 
@@ -999,6 +1070,47 @@ def test_bf16_slices_match_whole_expert_rows():
         want2 = torch.cat([bf16_tiles(e[rank * s2:(rank + 1) * s2]) for e in whole2])
         assert torch.equal(w13.view(torch.int16), want13.view(torch.int16)), rank
         assert torch.equal(w2.view(torch.int16), want2.view(torch.int16)), rank
+
+
+def _bf16_weights_worker(rank, world, port):
+    _init_cpu(rank, world, port)
+    _runner.build_experts = lambda *tensors, **kwargs: ()
+    built = []
+    bf16_experts.build = lambda w13, w2, **kwargs: built.append((w13, w2, kwargs)) or ()
+    cpu, bf16 = torch.device("cpu"), torch.bfloat16
+    host = _host_weights()
+    mxfp4 = {name: host.pop(name) for name in ("w13", "s13", "w2", "s2")}
+    # A rank's 32 BF16 experts, never written (the packing is stubbed out).
+    w13, w2 = torch.empty(32, 8192, 4096, dtype=bf16), torch.empty(32, 4096, 4096, dtype=bf16)
+    expects = "tlx.ops.muse_decode_monokernel_weights expects {} ".format
+    for change, message in (
+        (dict(w13=torch.empty(32, 8192, 2048, dtype=bf16)), expects("w13")),  # the MXFP4 codes' shape
+        (dict(w2=mxfp4["w2"]), expects("w2")),  # BF16 w13 with MXFP4 w2 codes
+        (dict(s13=mxfp4["s13"]), "takes no s13 with BF16 experts"),
+        (dict(s2=mxfp4["s2"]), "takes no s2 with BF16 experts"),
+        (dict(w2=torch.empty(32, 4096, 4096, dtype=torch.float16)), expects("w2")),
+        (dict(w13=torch.empty(32, 8192, 4096, dtype=bf16, device="meta")), expects("w13")),
+    ):
+        with pytest.raises(InvalidInput, match=message):
+            gfx950.prepare_weights({**host, "w13": w13, "w2": w2, **change}, None, False, cpu, group=None)
+    # MXFP4 w13 codes with BF16 w2: the MXFP4 form, whose w2 holds codes.
+    with pytest.raises(InvalidInput, match=expects("w2")):
+        gfx950.prepare_weights({**host, **mxfp4, "w2": w2}, None, False, cpu, group=None)
+    assert not built
+    packed = gfx950.prepare_weights(dict(host, w13=w13, w2=w2), None, True, cpu, group=None)
+    assert packed.bf16 and packed.full
+    ((got13, got2, kwargs), ) = built
+    assert got13 is w13 and got2 is w2 and kwargs == dict(world=_WORLD, group=None)
+    assert not gfx950.prepare_weights(dict(host, **mxfp4), None, False, cpu, group=None).bf16
+    dist.destroy_process_group()
+
+
+def test_bf16_weights_are_validated():
+    """Eight Gloo ranks on the CPU (the TP8 group check comes first): BF16 ``w13`` selects BF16 experts, whose stored
+    tensors must be BF16 ``w13 [32, 8192, 4096]`` and ``w2 [32, 4096, 4096]`` on the device, without scales. A wrong
+    shape, dtype or device and a mix of the two forms raise ``InvalidInput`` naming the tensor; valid BF16 experts go
+    to ``bf16_experts.build`` on the TP8 group."""
+    _spawn(_bf16_weights_worker, _WORLD, timeout_s=300)
 
 
 # --- One GPU: mailbox stores -----------------------------------------------------------------------------------------
@@ -1083,6 +1195,32 @@ def test_zero_sentinel_words_round_trip():
     assert decoded.tolist() == [sent if w == -1 else w for w in _ZS_WORDS]
 
 
+@requires_gfx950
+def test_bf16_variants_compile():
+    """Compile only, one GPU, rank 0: the one-row launches of a layer like the model's first (sliding, BF16 experts)
+    and of one like its last (full, BF16 experts), as the runner compiles them before the slices exist: on a w13
+    stand-in of their 2 GiB (a storage over 2 GiB - 1 bytes changes the compile key on AMD). Two kernels, neither of
+    which uses scratch."""
+    device = torch.device("cuda", 0)
+    tiles = ("qkvg", "o", "pool", "post")  # BF16 tiles; the other dense operands are FP32
+    with torch.cuda.device(device):
+        dense = (field.name for field in dataclasses.fields(packing.LayerWeights) if field.name != "experts")
+        weights = packing.LayerWeights(
+            experts=None, **{
+                name: torch.zeros(1, dtype=torch.bfloat16 if name in tiles else torch.float32, device=device)
+                for name in dense
+            })
+        mailboxes = SimpleNamespace(scratch=torch.zeros(_runner.scratch_pairs(), dtype=torch.int64, device=device),
+                                    addresses=torch.zeros(_WORLD, dtype=torch.int64, device=device))
+        runner = _runner.Runner(rank=0, device=device, peer=mailboxes)
+        runner.add_layer(0, weights, full=False, bf16=True)
+        runner.add_layer(61, weights, full=True, bf16=True)
+        before = runner.jit_entries()
+        runner.precompile(1)
+        assert runner.jit_entries() - before == 2
+    assert not _spilled_variants()
+
+
 # --- Eight GPUs: the op on TP8 ----------------------------------------------------------------------------------------
 
 
@@ -1136,20 +1274,22 @@ def _host_layer(stream, x):
     return _rms(stream, 1e-5).bfloat16()
 
 
-def _stage_worker(rank, world, port, cells, tie):
+def _stage_worker(rank, world, port, cells, tie, bf16=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    failures = []
+    weights, stored = (_bf16_layer_weights if bf16 else _layer_weights)(device, rank, _SEED)
+    packed, failures = ops.muse_decode_monokernel_weights(stored, full=False), []
     for full in sorted({cell.full for cell in cells}):
-        packed = ops.muse_decode_monokernel_weights(stored, full=full)
+        packed = dataclasses.replace(packed, full=full)
+        # BF16 experts: as the model's first (sliding) and last (full) layers hold them.
+        layer_idx = (61 if full else 0) if bf16 else 1
         for cell in (cell for cell in cells if cell.full == full):
             batch = _make_batch(device, rank, cell.lengths, _SEED, kv=cell.kv, padded=cell.padded, index=cell.index)
             if not full:
                 _mark_window_edges(batch)
             if cell.long:
                 _flatten_keys(batch)
-            more, _ = _run_case(ws, rank, cpu_group, full, batch, weights, packed,
+            more, _ = _run_case(ws, rank, cpu_group, full, batch, weights, packed, layer_idx=layer_idx,
                                 z_cos=_LONG_Z_COS if cell.long else 0.998)
             failures += [f"{cell}: {f}" for f in more]
     if tie:
@@ -1177,34 +1317,67 @@ def test_stages_match_an_unfused_reference():
     it, the K rows within one step of the cache format (none in the tie cell) and the V rows exact; unwritten slots
     unchanged. Every rank's outputs are the same bits. A CUDA graph replay gives the eager bits, before and after the
     inputs change in place. No variant uses scratch."""
-    cells = [
-        _Cell(full, _LENGTHS[:width], kv)
-        for kv in (_runner.FP8, torch.bfloat16)
-        for full in (False, True)
-        for width in _runner.WIDTHS
-    ]
+    cells = _stage_cells()
     cells += [_Cell(True, lengths, kv, long=True) for kv in (_runner.FP8, torch.bfloat16) for lengths in _LONG_LENGTHS]
     cells += [_Cell(False, (80, 33, 65, 17), padded=False), _Cell(True, _LENGTHS[:8], index=torch.int64)]
     _spawn(_stage_worker, _WORLD, cells, True, timeout_s=3600)
 
 
-def _chain_worker(rank, world, port):
+def _stage_cells():
+    """Both layer kinds at every width (1, 2, 4, 8, 16) with each cache format."""
+    return [
+        _Cell(full, _LENGTHS[:width], kv)
+        for kv in (_runner.FP8, torch.bfloat16)
+        for full in (False, True)
+        for width in _runner.WIDTHS
+    ]
+
+
+@requires_tp8_bf16
+def test_bf16_layer_matches_an_unfused_reference():
+    """As :func:`test_stages_match_an_unfused_reference` on its cells of every width with each cache (the same bounds;
+    no long-context, unpadded-table, int64 or tie cells), with BF16 experts, as the model's layers 0 (sliding) and 61
+    (full) hold them: every rank holds 1/8 of every expert. The experts are checked at every width: each (row, pick)'s
+    outputs in a rank's 512 output columns, cosine >= 0.999 against whole experts with the kernel's BF16 roundings. No
+    variant uses scratch."""
+    _spawn(_stage_worker, _WORLD, _stage_cells(), False, True)
+
+
+def _ends(device, rank):
+    """A model's two ends around two MXFP4 layers, ``({0: BF16 experts, sliding; 1: MXFP4, full; 2: MXFP4, sliding;
+    61: BF16 experts, full}, cos_sin)``."""
+    stored = _stored_weights(device, rank, _SEED)
+    _, bf16 = _bf16_layer_weights(device, rank, _SEED + 1)
+    first = ops.muse_decode_monokernel_weights(bf16, full=False)
+    del bf16
+    kinds = {
+        0: first,
+        1: ops.muse_decode_monokernel_weights(stored, full=True),
+        2: ops.muse_decode_monokernel_weights(stored, full=False),
+        61: dataclasses.replace(first, full=True),
+    }
+    return kinds, stored["cos_sin"]
+
+
+def _chain_worker(rank, world, port, ends=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    sliding, full = (ops.muse_decode_monokernel_weights(stored, full=kind) for kind in (False, True))
-    kinds = {1: sliding, 2: full, 3: sliding}
+    if ends:
+        kinds, cos_sin = _ends(device, rank)
+    else:
+        weights, stored = _layer_weights(device, rank, _SEED)
+        sliding, full = (ops.muse_decode_monokernel_weights(stored, full=kind) for kind in (False, True))
+        kinds, cos_sin = {1: sliding, 2: full, 3: sliding}, weights["cos_sin"]
     failures = []
-    for width in _runner.WIDTHS:
-        batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width, spare=1)
+    kvs = (_runner.FP8, torch.bfloat16) if ends else (_runner.FP8, )  # the BF16 expert layers with both caches
+    for kv, width in ((kv, width) for kv in kvs for width in _runner.WIDTHS):
+        batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width, spare=1, kv=kv)
         caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
         start = {i: tuple(t.clone() for t in pair) for i, pair in caches.items()}
         ws.prepare(kinds, caches=caches, max_pages=batch.page_table.shape[1], shapes=(width, ))
         # Two steps (the second one token later), with a layer of the caller's before each.
-        steps = [{
-            i: dict(batch.meta(*caches[i], seq_len=batch.seq_len + s), cos_sin=weights["cos_sin"])
-            for i in kinds
-        }
+        steps = [{i: dict(batch.meta(*caches[i], seq_len=batch.seq_len + s), cos_sin=cos_sin)
+                  for i in kinds}
                  for s in (0, 1)]
         results, replicated = {}, []
         for name in ("adapter", "whole rows"):
@@ -1224,9 +1397,9 @@ def _chain_worker(rank, world, port):
                 x = _host_layer(stream, x)
             results[name] = [_bits(stream), _bits(x)] + [_bits(t) for pair in caches.values() for t in pair]
         if not all(torch.equal(a, b) for a, b in zip(*results.values())):
-            failures.append(f"d{width}: the adapter's hand-off gives other bits than whole rows")
+            failures.append(f"d{width}, {kv} cache: the adapter's hand-off gives other bits than whole rows")
         replicated += [("the residual rows", results["adapter"][0]), ("the attention input", results["adapter"][1])]
-        failures += [f"d{width}: {f}" for f in _replicated(replicated)]
+        failures += [f"d{width}, {kv} cache: {f}" for f in _replicated(replicated)]
     _finish(ws, cpu_group, failures, "residual hand-off")
 
 
@@ -1238,6 +1411,97 @@ def test_residual_hand_off_chain():
     rank holds the same bits of each call's attention output, of the rows a call keeps when they are whole rows, and
     of the steps' residual rows and attention input."""
     _spawn(_chain_worker, _WORLD, timeout_s=1200)
+
+
+@requires_tp8_bf16
+def test_steps_run_both_ends():
+    """As :func:`test_residual_hand_off_chain`, with the model's two ends: layers 0 (BF16 experts, sliding), 1 and 2
+    (MXFP4, full then sliding) and 61 (BF16 experts, full): at every width, with each cache, the adapter's hand-off
+    gives the bits of whole-row hand-offs."""
+    _spawn(_chain_worker, _WORLD, True, timeout_s=1800)
+
+
+def _unchanged_worker(rank, world, port):
+    device, cpu_group = _init(rank, world, port)
+    kinds, cos_sin = _ends(device, rank)
+    mxfp4 = {i: kinds[i] for i in (1, 2)}
+    ws, alone = _workspace(device, cpu_group), _workspace(device, cpu_group)  # alone: no BF16 expert layer
+    failures = []
+    for width in _runner.WIDTHS:
+        batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width, spare=1)
+        caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
+        own = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in mxfp4}
+        prepared = dict(max_pages=batch.page_table.shape[1], shapes=(width, ))
+        ws.prepare(kinds, caches=caches, **prepared)
+        alone.prepare(mxfp4, caches=own, **prepared)
+        stream, x = batch.h.clone(), batch.a
+        for s in (0, 1):  # two steps, the second one token later: layer 61's mailbox words precede layer 1's
+            seq_len = batch.seq_len + s
+            seen = {}
+            for i in sorted(kinds):
+                meta = dict(batch.meta(*caches[i], seq_len=seq_len), cos_sin=cos_sin)
+                seen[i] = (stream, x)
+                x, stream = ops.muse_decode_monokernel(x, stream, kinds[i], ws, i, positions=None,
+                                                       new_stream=torch.empty_like(stream), out=torch.empty_like(x),
+                                                       **meta)
+                seen[i] += (_bits(stream), _bits(x))
+            # The MXFP4 layers alone, from layer 0's outputs.
+            stream_1, x_1 = seen[1][:2]
+            for i in sorted(mxfp4):
+                meta = dict(batch.meta(*own[i], seq_len=seq_len), cos_sin=cos_sin)
+                x_1, stream_1 = ops.muse_decode_monokernel(x_1, stream_1, mxfp4[i], alone, i, positions=None,
+                                                           new_stream=torch.empty_like(stream_1),
+                                                           out=torch.empty_like(x_1), **meta)
+                if not _same([_bits(stream_1), _bits(x_1)], list(seen[i][2:])):
+                    failures.append(f"d{width} step {s}: layer {i} gives other bits than without BF16 expert layers")
+        for i in mxfp4:
+            if not _same([_bits(t) for t in caches[i]], [_bits(t) for t in own[i]]):
+                failures.append(f"d{width}: layer {i}'s K / V rows differ from those without BF16 expert layers")
+    alone.close()
+    _finish(ws, cpu_group, failures, "MXFP4 layers")
+
+
+@requires_tp8_bf16
+def test_mxfp4_layers_unchanged():
+    """At every width, two whole-row steps through the model's two ends (:func:`_ends`): MXFP4 layers 1 and 2 give
+    the bits (outputs and K / V rows) of a workspace without BF16 expert layers, on the same inputs."""
+    _spawn(_unchanged_worker, _WORLD, timeout_s=1800)
+
+
+# The most a rank's packing of a BF16 expert layer may allocate beyond what it keeps (3 GiB of slices, dense tiles).
+_BF16_PACKING_GIB = 0.6
+
+
+def _packing_memory_worker(rank, world, port):
+    device, cpu_group = _init(rank, world, port)
+    _, stored = _bf16_layer_weights(device, rank, _SEED)
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats(device)
+    base = torch.cuda.memory_allocated(device)
+    packed = ops.muse_decode_monokernel_weights(stored, full=False)
+    torch.cuda.synchronize()
+    kept = torch.cuda.memory_allocated(device) - base
+    temporary = torch.cuda.max_memory_allocated(device) - base - kept
+    slices = sum(t.numel() * t.element_size() for t in packed.packed.experts)
+    failures = []
+    if not 3 * 2**30 <= slices <= kept <= slices + 2**27:  # the slices and the dense tiles (68 MiB)
+        failures.append(f"the packed layer keeps {kept / 2**20:.0f} MiB, its expert slices {slices / 2**20:.0f} MiB")
+    if temporary > _BF16_PACKING_GIB * 2**30:
+        failures.append(f"the packing needs {temporary / 2**20:.0f} MiB beyond what it keeps")
+    if rank == 0:
+        report = f"keeps {kept / 2**20:.0f} MiB, a temporary of {temporary / 2**20:.0f} MiB (PyTorch allocations)"
+        print("BF16 expert layer packing on rank 0:", report, flush=True)
+    dist.destroy_process_group(cpu_group)
+    dist.destroy_process_group()
+    assert not failures, failures
+
+
+@requires_tp8_bf16
+def test_bf16_packing_memory():
+    """``muse_decode_monokernel_weights`` of a BF16 expert layer on TP8: a rank keeps its 3 GiB of column slices and
+    its dense tiles, and needs at most 0.6 GiB more while it packs (PyTorch's allocations: the exchange's NCCL buffers
+    are not counted)."""
+    _spawn(_packing_memory_worker, _WORLD, timeout_s=600)
 
 
 # --- A multi-layer chain, layer by layer, against the reference ------------------------------------------------------
@@ -1383,17 +1647,18 @@ def _expert_count_batch(device, rank, width, distinct):
     return batch, sets
 
 
-def _expert_count_worker(rank, world, port, cases):
+def _expert_count_worker(rank, world, port, cases, bf16=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
+    weights, stored = (_bf16_layer_weights if bf16 else _layer_weights)(device, rank, _SEED)
     override = _expert_override(device, rank)
     weights = dict(weights, **override)
     packed = ops.muse_decode_monokernel_weights(dict(stored, **override), full=False)
     failures = []
     for width, distinct in cases:
         batch, sets = _expert_count_batch(device, rank, width, distinct)
-        more, got = _run_case(ws, rank, cpu_group, False, batch, weights, packed, replay=False)
+        more, got = _run_case(ws, rank, cpu_group, False, batch, weights, packed, replay=False,
+                              layer_idx=0 if bf16 else 1)
         picked = [sorted(row) for row in got["ids"].tolist()]
         if picked != sets:
             more.append(f"picked {picked}, built {sets}")
@@ -1427,34 +1692,46 @@ def test_expert_count_fixtures():
     _spawn(_expert_count_worker, _WORLD, _EXPERT_COUNTS, timeout_s=1200)
 
 
-def _two_layer_steps(rank, world, port):
-    """This rank's workspace with a sliding layer 1 and a full layer 2, prepared for two-row steps, and ``step()``: one
-    adapter step from the batch's residual rows, returning the bits of the residual and the next attention input."""
+@requires_tp8_bf16
+def test_bf16_expert_count_fixtures():
+    """As :func:`test_expert_count_fixtures` with BF16 experts (a sliding layer, as the model's first), at 16 rows:
+    one set of 8 experts for all rows (the fewest union slots, each with every row: a slot's 32 dn tasks run a block
+    each) and 128 distinct experts (the most: every ug task runs 16 slots, every dn task 16 blocks)."""
+    _spawn(_expert_count_worker, _WORLD, ((16, 8), (16, 128)), True, timeout_s=1200)
+
+
+def _two_layer_steps(rank, world, port, ends=False):
+    """This rank's workspace with a sliding layer 1 and a full layer 2 (``ends``: the model's two ends, :func:`_ends`),
+    prepared for two-row steps, and ``step()``: one adapter step from the batch's residual rows, returning the bits of
+    the residual and the next attention input."""
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+    if ends:
+        kinds, cos_sin = _ends(device, rank)
+    else:
+        stored = _stored_weights(device, rank, _SEED)
+        kinds, cos_sin = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}, stored["cos_sin"]
     batch = _make_batch(device, rank, _LENGTHS[:2], _SEED)
     caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in kinds}
     prepared = dict(caches=caches, max_pages=batch.page_table.shape[1], shapes=(2, ))
     ws.prepare(kinds, **prepared)
-    metas = {i: dict(batch.meta(*caches[i]), cos_sin=weights["cos_sin"]) for i in kinds}
+    metas = {i: dict(batch.meta(*caches[i]), cos_sin=cos_sin) for i in kinds}
     stream = torch.empty_like(batch.h)
 
     def step():
         stream.copy_(batch.h)
         return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas)]
 
-    return SimpleNamespace(device=device, cpu_group=cpu_group, ws=ws, stored=stored, kinds=kinds, batch=batch,
-                           prepared=prepared, metas=metas, stream=stream, step=step)
+    return SimpleNamespace(device=device, cpu_group=cpu_group, ws=ws, kinds=kinds, batch=batch, prepared=prepared,
+                           metas=metas, stream=stream, step=step)
 
 
 def _same(got, want):
     return len(got) == len(want) and all(torch.equal(a, b) for a, b in zip(got, want))
 
 
-def _graph_worker(rank, world, port):
-    s = _two_layer_steps(rank, world, port)
+def _graph_worker(rank, world, port, ends=False):
+    s = _two_layer_steps(rank, world, port, ends)
     ref = s.step()
     side = torch.cuda.Stream()
     side.wait_stream(torch.cuda.current_stream())
@@ -1482,12 +1759,17 @@ def _graph_worker(rank, world, port):
     _finish(s.ws, s.cpu_group, failures, "graph replays")
 
 
+# The model's two ends (BF16 expert layers 0 and 61) around the MXFP4 layers, as well.
+_ENDS = [False, pytest.param(True, marks=requires_tp8_bf16)]
+
+
 @requires_tp8
-def test_graph_replays_need_no_host_state():
-    """A CUDA graph of one adapter step (a sliding and a full layer, two rows), replayed 24 times with jittered host
-    gaps on every rank: the step counter advances on the device, so every replay gives the eager bits and the counter
-    counts every step."""
-    _spawn(_graph_worker, _WORLD, timeout_s=1200)
+@pytest.mark.parametrize("ends", _ENDS)
+def test_graph_replays_need_no_host_state(ends):
+    """A CUDA graph of one adapter step (a sliding and a full layer, two rows; ``ends``: :func:`_ends`), replayed 24
+    times with jittered host gaps on every rank: the step counter advances on the device, so every replay gives the
+    eager bits and the counter counts every step."""
+    _spawn(_graph_worker, _WORLD, ends, timeout_s=1200)
 
 
 # Widths a replay sequence alternates in one workspace: every move between them changes which mailbox words a launch
@@ -1560,8 +1842,8 @@ def test_graph_replays_alternate_widths():
     _spawn(_width_graph_worker, _WORLD, timeout_s=1800)
 
 
-def _wrap_worker(rank, world, port):
-    s = _two_layer_steps(rank, world, port)
+def _wrap_worker(rank, world, port, ends=False):
+    s = _two_layer_steps(rank, world, port, ends)
     ref = s.step()
     failures = []
     for start in (2**25 - 2, 2**31 - 2):
@@ -1577,10 +1859,11 @@ def _wrap_worker(rank, world, port):
 
 
 @requires_tp8
-def test_launch_counter_wraps():
+@pytest.mark.parametrize("ends", _ENDS)
+def test_launch_counter_wraps(ends):
     """Steps across the int32 wrap of the launch tag (step * 64 + layer + 1) and of the step counter give the same bits
-    as the first step, and each step advances the counter by one."""
-    _spawn(_wrap_worker, _WORLD, timeout_s=1200)
+    as the first step, and each step advances the counter by one (``ends``: :func:`_ends`)."""
+    _spawn(_wrap_worker, _WORLD, ends, timeout_s=1200)
 
 
 def _rejects_worker(rank, world, port):

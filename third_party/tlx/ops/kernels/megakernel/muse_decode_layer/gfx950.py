@@ -7,15 +7,19 @@ import torch
 import torch.distributed as dist
 
 from ...._catalog import InvalidInput
-from ._gfx950 import _runner
+from ._gfx950 import _runner, bf16_experts
 from ._gfx950.packing import HIDDEN, OWNED, POOL_OWNED, POOLED, WORLD, LayerWeights
 from ._gfx950.peer import agree_on_errors
+
+# The stored MXFP4 experts a rank passes in: E2M1 codes and E8M0 scales, uint8.
+_MXFP4_EXPERTS = dict(w13=(32, 8192, 2048), s13=(32, 8192, 128), w2=(32, 4096, 2048), s2=(32, 4096, 128))
 
 
 @dataclasses.dataclass(frozen=True)
 class _Weights:
     packed: LayerWeights
     full: bool
+    bf16: bool = False  # BF16 experts (``bf16_experts``), else MXFP4
 
 
 def _all_columns(t, group):
@@ -26,7 +30,8 @@ def _all_columns(t, group):
 
 
 def prepare_weights(weights, consts, full, device, *, group):
-    """Pack unshuffled expert and dense tensors on the caller's device."""
+    """Pack unshuffled expert and dense tensors on the caller's device. The experts are MXFP4, or BF16 when ``w13``
+    is BF16 (then without scales)."""
     if consts:
         raise InvalidInput("tlx.ops.muse_decode_monokernel_weights has fixed model constants on gfx950")
     shapes = {
@@ -48,12 +53,19 @@ def prepare_weights(weights, consts, full, device, *, group):
     }
     if not dist.is_initialized() or dist.get_world_size(group) != WORLD or dist.get_rank(group) < 0:
         raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects a TP8 group for EP-local experts")
-    expert_shapes = dict(w13=(32, 8192, 2048), s13=(32, 8192, 128), w2=(32, 4096, 2048), s2=(32, 4096, 128))
+    bf16 = isinstance(weights.get("w13"), torch.Tensor) and weights["w13"].dtype == torch.bfloat16
+    if bf16:
+        expert_shapes, expert_dtype = bf16_experts.stored_shapes(), torch.bfloat16
+        for name in ("s13", "s2"):
+            if weights.get(name) is not None:
+                raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights takes no {name} with BF16 experts")
+    else:
+        expert_shapes, expert_dtype = _MXFP4_EXPERTS, torch.uint8
     fields = {}
     for name, shape in {**shapes, **expert_shapes, "cos_sin": (None, 64)}.items():
         t = weights.get(name)
-        dtype = (torch.uint8 if name in expert_shapes else torch.bfloat16 if name in ("qkvg", "o", "pool",
-                                                                                      "post") else torch.float32)
+        dtype = (expert_dtype if name in expert_shapes else torch.bfloat16 if name in ("qkvg", "o", "pool",
+                                                                                       "post") else torch.float32)
         valid_shape = isinstance(t, torch.Tensor) and (t.ndim == 2 and t.shape[0] > 0 and t.shape[1] == 64
                                                        if name == "cos_sin" else tuple(t.shape) == shape)
         if not valid_shape or t.dtype != dtype or t.device != device:
@@ -64,8 +76,18 @@ def prepare_weights(weights, consts, full, device, *, group):
     # whole attention residual gate and pre-FFN norm too.
     for name in ("pen_gain", "alpha1", "beta1", "pre_gain"):
         fields[name] = _all_columns(fields[name], group)
-    experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
-    return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full))
+    if bf16:
+        # Every rank holds 1/8 of every expert (column slices); the launch reads no scales, stand-ins take their place.
+        experts = bf16_experts.build(fields["w13"], fields["w2"], world=WORLD, group=group)
+        fields.update(s13=None, s2=None)
+    else:
+        experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
+    return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full), bf16)
+
+
+def _layer_indices(config):
+    """The prepared layers' indices in launch order, from the configuration that the ranks agreed on."""
+    return tuple(idx for idx, _, _ in config["layer order and kinds"])
 
 
 class Workspace(_runner.Runner):
@@ -124,7 +146,7 @@ class Workspace(_runner.Runner):
             with torch.cuda.device(self.device):
                 self.layers.clear()
                 for idx, weights in layers.items():
-                    self.add_layer(idx, weights.packed, full=weights.full)
+                    self.add_layer(idx, weights.packed, full=weights.full, bf16=weights.bf16)
                 for rows in config["decode widths"]:
                     self.precompile(rows)
                 self.bind(caches=caches, max_pages=max_pages)
@@ -135,7 +157,7 @@ class Workspace(_runner.Runner):
         if errors:
             raise InvalidInput("Muse decode workspace compilation failed\n" + "\n".join(errors))
         self._op_weights = dict(layers)
-        self._layer_order = tuple(idx for idx, _ in config["layer order and kinds"])
+        self._layer_order = _layer_indices(config)
         self._prepare_failed = False
 
     def _prepare_config(self, layers, caches, max_pages, shapes):
@@ -154,13 +176,13 @@ class Workspace(_runner.Runner):
                     or weights.packed.qkvg.device != self.device):
                 raise InvalidInput("prepare expects valid layer indices and gfx950 weights on the workspace device")
         widths = tuple(sorted(set(shapes)))
-        order = tuple((idx, layers[idx].full) for idx in sorted(layers))
+        order = tuple((idx, layers[idx].full, layers[idx].bf16) for idx in sorted(layers))
         (selected_kv, ) = kv
         layer, mailbox = _runner._kernels()
         plans = "\n".join(
-            str(layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).key)
-            for full in sorted({full
-                                for _, full in order})
+            str(layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows)).key)
+            for full, bf16 in sorted({(full, bf16)
+                                      for _, full, bf16 in order})
             for rows in widths)
         return {
             "layer order and kinds": order,
@@ -229,7 +251,7 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     if workspace._op_weights.get(layer) is not weights:
         if order:
             raise InvalidInput("the gfx950 Muse decode weights differ from the prepared layer")
-        workspace.add_layer(layer, weights.packed, full=weights.full)
+        workspace.add_layer(layer, weights.packed, full=weights.full, bf16=weights.bf16)
         workspace._op_weights[layer] = weights
     if rows > 1 and pages.stride(0) % 16:
         if workspace._tables is None or workspace._tables.shape[-1] < pages.shape[1]:

@@ -363,9 +363,10 @@ def _reg0(x):
 
 
 @triton.jit
-def topk_stage(mb, task, bias):
+def topk_stage(mb, task, bias, BF16_EXPERTS: tl.constexpr):
     launch_mb = mb  # red's words are addressed from the launch's mailbox (a fixed region)
-    ROW_OWNER_COMBINE: tl.constexpr = row_owner_combine(schedule.rows(mb.plan)) and schedule.has_stage(mb.plan, "comb1")
+    ROW_OWNER_COMBINE: tl.constexpr = row_owner_combine(schedule.rows(mb.plan), BF16_EXPERTS) and schedule.has_stage(
+        mb.plan, "comb1")
     if ROW_OWNER_COMBINE:
         # The row-owner combine: re-arm the row's ffz sums before its route. Every rank's sums puts of the row follow
         # this rank's route (route -> ex2 -> rz -> owner comb -> cz -> unpool), so they land after the zeros. The
