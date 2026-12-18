@@ -112,6 +112,7 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
+          version: "0.13.17"
       - name: Set up CPU environment
         run: |
           uv venv "${RUNNER_TEMP}/fast-venv" --python 3.12

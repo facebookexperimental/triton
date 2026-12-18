@@ -883,7 +883,7 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
 // Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
 // addressing requires: memdesc_subslice aligns static origins to the extent's
 // pow2 part, and each coordinate step up to the source size moves one bit.
-static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
   return llvm::isPowerOf2_64(size) ||
          llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
 }

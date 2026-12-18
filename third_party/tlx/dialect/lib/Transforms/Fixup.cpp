@@ -1070,7 +1070,9 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
   // constant's value attr, or a call result bound to the callee signature,
   // leaves the IR inconsistent once resolve strips the wrapper), nor can a
   // select condition's producer -- bridge those to the consumer with a
-  // require_layout convert; everything else is retyped directly. `user`/
+  // require_layout convert. Block arguments, values that already have a
+  // placeholder encoding, and uses for which the caller sets `forceBridge` are
+  // bridged the same way; everything else is retyped directly. `user`/
   // `operandIdx` identify the use to rewrite in the bridge case.
   auto bridgeOrRetype = [&](Value v, Attribute enc, Operation *user,
                             unsigned operandIdx, bool forceBridge = false) {
@@ -1084,7 +1086,13 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
     // site) inconsistent. Keep the ABI neutral and bridge only this use, just
     // as for call results and constants.
     bool isBlockArgument = isa<BlockArgument>(v);
-    if (forceBridge || isConst || isCall || isBlockArgument) {
+    // A value that already has a placeholder encoding keeps the spelling its
+    // producer gave it: a tt.dot result must match its accumulator, a view
+    // result is inferred from its source, and a tlx.require_layout result is
+    // what the user asked for. Retyping it is undone on the next iteration or
+    // overrides the user's request, so bridge only this use.
+    bool hasPlaceholder = isPlaceholderEncoding(t.getEncoding());
+    if (forceBridge || isConst || isCall || isBlockArgument || hasPlaceholder) {
       OpBuilder b(user);
       auto convTy =
           RankedTensorType::get(t.getShape(), t.getElementType(), enc);

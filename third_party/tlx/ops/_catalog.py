@@ -373,6 +373,22 @@ CATALOG: tuple[OpSpec, ...] = (
         requires=frozenset(),
     ),
     OpSpec(
+        op="mm_mxfp_launch",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_launch",
+        dtypes=frozenset({"float8_e4m3fn"}),
+        # Each explicit config checks the alignment its kernel needs.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="mm_mxfp_configs",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_configs",
+        requires=frozenset(),
+    ),
+    OpSpec(
         op="mm_fp8",
         arch="gfx950",
         variant="rowwise_mfma",
@@ -632,6 +648,19 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=_BF16,
         accepts=_qk_norm_rope_kv_cache_accepts,
         requires=frozenset(),
+    ),
+    OpSpec(
+        op="qk_norm_rope",
+        arch="sm100",
+        variant="token_blocks",
+        impl="triton.tlx.ops.kernels.fused.qk_norm_rope.sm100:qk_norm_rope",
+        dtypes=_BF16,
+        # A program holds (tokens, heads, D) tiles of a power-of-two number of heads that divides the head count
+        # (one head per tile in the backward).
+        # D above 128 is not tested.
+        accepts=lambda d: d["HQ"] > 0 and d["HK"] > 0 and d["D"] & (d["D"] - 1) == 0 and 16 <= d["D"] <= 128,
+        requires=frozenset(),
+        supports_backward=True,
     ),
     OpSpec(
         op="moe_router_topk_align",

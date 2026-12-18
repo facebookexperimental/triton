@@ -124,19 +124,20 @@ from ._normalization import (
 )
 
 __all__ = [
-    "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp6", "grouped_gemm",
-    "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant",
-    "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded",
-    "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate",
-    "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn",
-    "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch",
-    "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn",
-    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
-    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill",
-    "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp",
-    "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4",
-    "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
+    "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
+    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align",
+    "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm",
+    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
+    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
+    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
+    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
+    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
+    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
+    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
+    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill",
+    "moe_nvfp4", "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
 ]
+__all__ += ["qk_norm_rope"]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
     'layernorm', 'layernorm_add', 'layernorm_backward', 'layernorm_backward_from_x_norm', 'layernorm_mxfp4',
@@ -544,6 +545,79 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     check_backward(spec, *tensors, out)
     _check_enforced("mm_mxfp", spec, invariance)
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name)
+
+
+# Inductor's analysis of the Triton kernels a triton_op launches knows only the core Triton ops. These are the reads
+# and writes, by operand index, of the AMD buffer ops the gfx950 mm_mxfp kernels use.
+_AMD_BUFFER_OP_ACCESSES = (
+    ("amdg.buffer_load", (0, ), None),
+    ("amdg.buffer_store", None, (1, )),
+    ("amdg.buffer_load_to_local", (1, ), None),
+    ("ttg.async_copy_global_to_local", (0, ), None),
+)
+
+
+def _register_amd_buffer_op_accesses(op, tensors):
+    try:
+        from torch._higher_order_ops.triton_kernel_wrap import register_kernel_access_op
+    except ImportError:
+        from torch._guards import detect_fake_mode
+
+        # Inductor never analyzes an eager call; a traced one would compile to a graph that misses the writes.
+        if detect_fake_mode(tensors) is not None:
+            raise UnsupportedOp(f"tlx.ops.{op} cannot be traced for torch.compile or export with this torch: it has no "
+                                "register_kernel_access_op, so Inductor would not see the kernels' writes") from None
+        return
+    for name, reads, writes in _AMD_BUFFER_OP_ACCESSES:
+        register_kernel_access_op(name, read_indexes=reads, write_indexes=writes)
+
+
+def mm_mxfp_launch(a, a_scale, b, b_scale, *, out, config, sf_layout="natural"):
+    """The launches of ``mm_mxfp`` with an explicit ``config``, as a tuple of ``(kernel, grid, args, kwargs)``.
+
+    For callers that must launch the Triton kernels themselves, e.g. a ``torch.library.triton_op`` that runs
+    ``wrap_triton(kernel)[grid](*args, **kwargs)`` for each launch, in order, so that AOTInductor compiles them into
+    the exported artifact. Same operands as ``mm_mxfp`` with natural scales; the result is written to the contiguous
+    BF16 ``(M, N)`` ``out``. ``config`` names an entry of :func:`mm_mxfp_configs`. A split-K config returns the GEMM
+    followed by its reduction, through a workspace this call allocates. The launches never branch on M, so they work
+    on fake tensors with a symbolic M. M must be a positive multiple of the config's ``row_multiple``, with ``M * K``,
+    ``2 * M * N``, ``split_k * M * N`` and, for split-K, ``4 * M * N`` below ``2**31``. A concrete M that breaks these
+    raises ``InvalidInput``; a symbolic M is bounded by them with ``torch._check``, which does not specialize it. Each
+    call registers the memory effects of the AMD buffer ops the kernels use (``amdg.buffer_load``,
+    ``amdg.buffer_store``, ``amdg.buffer_load_to_local`` and ``ttg.async_copy_global_to_local``) with
+    ``torch._higher_order_ops.triton_kernel_wrap.register_kernel_access_op``, so that Inductor sees the writes to
+    ``out``. With a torch that has no such function, a call on fake tensors, as when tracing for ``torch.compile`` or
+    export, raises ``UnsupportedOp``. gfx950 only.
+    """
+    import torch
+
+    tensors = (a, a_scale, b, b_scale, out)
+    if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects tensor inputs and out")
+    _register_amd_buffer_op_accesses("mm_mxfp_launch", tensors)
+    if a.ndim != 2 or b.ndim != 2:
+        raise InvalidInput("tlx.ops.mm_mxfp_launch expects rank-2 a and b; "
+                           f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    fn, spec = impl_for("mm_mxfp_launch", device=a.device)
+    check_inputs(spec, dtype=a.dtype)
+    check_backward(spec, *tensors)
+    return fn(a, a_scale, b, b_scale, out=out, config=config, sf_layout=sf_layout)
+
+
+def mm_mxfp_configs(m, n, k, *, device=None, around=None):
+    """Explicit configs for :func:`mm_mxfp_launch` on a natural-scale ``[m, k] x [n, k]`` problem.
+
+    Returns ``MmMxfpConfig(name, row_multiple)`` entries to time and pin. ``m`` is the row count the caller times
+    at; each config also runs any other M padded to its ``row_multiple``. Without ``around`` the entries vary the
+    kernel and its split-K; ``around=name`` returns that config, validated, followed by its neighbours in the
+    remaining tuning fields. gfx950 only.
+    """
+    import torch
+
+    fn, _ = impl_for("mm_mxfp_configs", device=device)
+    target = torch.device("cuda") if device is None else torch.device(device)
+    cu_count = torch.cuda.get_device_properties(target).multi_processor_count
+    return fn(m, n, k, cu_count=cu_count, around=around)
 
 
 def mm_fp8(a, a_scale, b, b_scale, *, out=None, space=None):
@@ -2276,6 +2350,92 @@ def qk_norm_rope_kv_cache(q, k, v, k_cache, v_cache, slot_mapping, *, eps, q_sca
     with torch.cuda.device(q.device):
         return fn(q, k, v, k_cache, v_cache, slot_mapping, eps, q_scale, positions, cos_sin_cache, rope_bf16,
                   slot_remap, k_scale, v_scale, q_out_scale, q_out)
+
+
+def qk_norm_rope(qkv, *, num_q_heads, num_kv_heads, head_dim, eps, q_scale=1.0, positions=None, cos_sin_cache=None,
+                 gate=False, split_seq_len=None, fp64_rstd=False, space=None):
+    """Attention input preparation for training, from a fused projection: q/k head RMSNorm, the query scale and RoPE.
+    Differentiable.
+
+    ``qkv (T, (HQ + 2 * HK + G) * D)`` holds per token the ``HQ`` query heads, ``HK`` key heads, ``HK`` value heads
+    and, with ``gate``, ``G = HQ`` gate heads of ``D`` elements. For every head of q and k, in FP32:
+
+    - a weightless RMSNorm ``x * rstd`` with ``rstd = rsqrt(sum(x * x) / D + eps)``, rounded to BF16. The sum is FP32
+      in the order of a Triton row reduction with 8 elements per thread (``fp64_rstd=True``: the FP32 sum, then the
+      mean, ``rstd`` and ``x * rstd`` in FP64);
+    - q only: times ``q_scale``, rounded to BF16;
+    - with ``cos_sin_cache``: RoPE on the interleaved pairs ``(x[2i], x[2i + 1])``,
+      ``(fma(x0, c, -(x1 * s)), fma(x0, s, x1 * c))`` with ``c``/``s`` from row ``positions[t]`` of the FP32 table
+      ``cos_sin_cache (max_position, D)`` (``cos`` in the first ``D / 2`` columns), rounded to BF16 once.
+
+    These are the rounding points and reductions of the unfused chain of Triton RMSNorm, ``* q_scale`` and RoPE
+    kernels; built with the same Triton, the forward and backward reproduce that chain bit for bit.
+
+    Returns ``(q, k, v, g)``: ``q (T, HQ * D)``, ``k`` and ``v (T, HK * D)`` contiguous BF16, and ``g``, the gate
+    columns of ``qkv`` as a view (``None`` without ``gate``). With ``split_seq_len=S``, ``qkv`` holds sequences of ``S``
+    tokens and ``q`` is the pair of their halves ``(T / 2, HQ * D)``, the first ``S / 2`` tokens of every sequence and
+    the last ``S / 2``, the layout context-parallel attention takes. The backward returns the gradient of the whole
+    projection, gate columns included, in one launch.
+
+    ``qkv`` BF16 with unit column stride and any row stride; ``positions (T,)`` int32/int64 with values in
+    ``[0, max_position)`` (not checked: that would read them on the host); ``D`` a power of two in [16, 128]; ``S`` a
+    multiple of 64 that divides ``T``. Nothing is read on the host, so the call is graph-capturable; the results are
+    deterministic and a token's results do not depend on the batch. Only ``space="heuristic"`` is provided.
+
+    The unfused training kernels add the FP32 sum of squares into FP64 on GB200 and stay in FP32 on GB300: pass
+    ``fp64_rstd=True`` to reproduce them on GB200.
+
+    Under ``torch.compile`` the op is not registered as a custom op: the catalog lookup is a graph break and the op runs
+    eagerly there, with the same bits as in eager mode.
+    """
+    import torch
+
+    if not isinstance(qkv, torch.Tensor):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects a tensor qkv")
+    for name, value in (("num_q_heads", num_q_heads), ("num_kv_heads", num_kv_heads), ("head_dim", head_dim)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects a positive int {name}; got {value!r}")
+    HQ, HK, D = num_q_heads, num_kv_heads, head_dim
+    width = (HQ + 2 * HK + (HQ if gate else 0)) * D
+    if qkv.ndim != 2 or qkv.shape[1] != width or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1 or (
+            qkv.shape[0] > 1 and qkv.stride(0) < width):
+        raise InvalidInput(f"tlx.ops.qk_norm_rope expects qkv as a bfloat16 (T, {width}) tensor with unit column "
+                           f"stride and rows that do not overlap; got {tuple(qkv.shape)} {qkv.dtype}")
+    T = qkv.shape[0]
+    tensors = dict(qkv=qkv)
+    if (positions is None) != (cos_sin_cache is None):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects positions and cos_sin_cache together")
+    if positions is not None:
+        if (not isinstance(positions, torch.Tensor) or positions.shape != (T, )
+                or positions.dtype not in (torch.int32, torch.int64) or (T > 1 and positions.stride(0) != 1)):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects positions as a contiguous int32/int64 ({T},) tensor")
+        if (not isinstance(cos_sin_cache, torch.Tensor) or cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != D
+                or cos_sin_cache.dtype != torch.float32 or cos_sin_cache.stride(1) != 1):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects cos_sin_cache as an fp32 (max_position, {D}) tensor "
+                               "with unit column stride")
+        if cos_sin_cache.requires_grad:
+            raise InvalidInput("tlx.ops.qk_norm_rope does not differentiate cos_sin_cache")
+        tensors.update(positions=positions, cos_sin_cache=cos_sin_cache)
+    for name, value in (("eps", eps), ("q_scale", q_scale)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects a Python number for {name}; got {value!r}")
+    if split_seq_len is not None and (isinstance(split_seq_len, bool) or not isinstance(split_seq_len, int)
+                                      or split_seq_len <= 0 or split_seq_len % 64 or T % split_seq_len):
+        raise InvalidInput(f"tlx.ops.qk_norm_rope expects split_seq_len as a positive multiple of 64 that divides "
+                           f"the {T} tokens; got {split_seq_len!r}")
+    if any(t.device != qkv.device for t in tensors.values()):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects all tensors on one device")
+
+    space_name, invariance = _normalize_space_arg("qk_norm_rope", space)
+    _check_single_config_space("qk_norm_rope", space_name)
+    fn, spec = impl_for("qk_norm_rope", device=qkv.device)
+    check_inputs(spec, dtype=qkv.dtype, HQ=HQ, HK=HK, D=D)
+    check_backward(spec, *tensors.values())
+    _check_enforced("qk_norm_rope", spec, invariance)
+    with torch.cuda.device(qkv.device):
+        q, q_second, k, v, g = fn(qkv, HQ, HK, D, bool(gate), eps, q_scale, positions, cos_sin_cache, split_seq_len,
+                                  bool(fp64_rstd))
+    return (q, q_second) if split_seq_len is not None else q, k, v, g
 
 
 def rmsnorm_gate(x, gate, *, head_dim=64, eps=1e-6, out=None, space=None):
