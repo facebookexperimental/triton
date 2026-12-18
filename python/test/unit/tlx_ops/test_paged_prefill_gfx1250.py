@@ -746,6 +746,8 @@ def _d128_check(q, k, v, table, seqs, window, out, *, prescaled, rows_per_seq=No
 @pytest.mark.parametrize("seqs", [
     [(512, 0)],
     [(40, 0)],
+    # Exercise every steady-loop remainder with a single valid key on each final page.
+    [(1, 64 * pages) for pages in range(522, 530)],
     [(300, 0), (700, 0)],
     [(100, 3000)],
     [(1000, 0), (17, 2500), (0, 64)],
