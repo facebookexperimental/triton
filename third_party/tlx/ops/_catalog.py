@@ -252,6 +252,16 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="addmm",
+        arch="sm80",
+        variant="persistent_cp_async",
+        impl="triton.tlx.ops.kernels.addmm.sm80:addmm",
+        invariant_vocab=_GEMM_DIMS,
+        dtypes=_BF16,
+        # The (N,)-bias form on row-major operands; the implementation checks the tile limits on M, N and K.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="addmm",
         arch="gfx942",
         variant="fused_gemm",
         impl="triton.tlx.ops.kernels.addmm.gfx942:addmm",
@@ -360,6 +370,22 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=frozenset({"float8_e4m3fn"}),
         # A generic load path handles unaligned base pointers. The fast LDS
         # path checks its descriptor span and pointer alignment at launch.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="mm_mxfp_launch",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_launch",
+        dtypes=frozenset({"float8_e4m3fn"}),
+        # Each explicit config checks the alignment its kernel needs.
+        requires=frozenset(),
+    ),
+    OpSpec(
+        op="mm_mxfp_configs",
+        arch="gfx950",
+        variant="scaled_mfma",
+        impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp_configs",
         requires=frozenset(),
     ),
     OpSpec(

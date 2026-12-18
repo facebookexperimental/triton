@@ -7,6 +7,7 @@ import subprocess
 FORK = 'facebookexperimental/llvm-project'
 BRANCHES = {
     'main': {'core': 'triton_beta', 'amd': 'fbtriton-beta-amd-codegen'},
+    'release/3.8.x': {'core': 'triton_3.8.x'},
     'release/3.9.x': {'core': 'triton_3.9.x', 'amd': 'fbtriton-3.9-amd-codegen'},
 }
 BUILD_NUMBER = 1

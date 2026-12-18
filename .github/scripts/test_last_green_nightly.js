@@ -61,6 +61,31 @@ test('a failed sibling does not hide a successful GPU job', async () => {
   assert.equal(api.requests[0].status, 'completed');
 });
 
+test('an MI300 job is matched by its own result, not the whole run',
+     async () => {
+       const api = fixture(
+           {
+             99 : [
+               run(2, '2026-10-05T03:00:00Z'), run(1, '2026-10-05T00:00:00Z')
+             ]
+           },
+           {
+             2 : [
+               {name : 'mi300 / mi300-tlx-test', conclusion : 'failure'},
+               {name : 'mi350 / mi350-tlx-test', conclusion : 'success'},
+             ],
+             1 : [
+               {name : 'mi300 / mi300-tlx-test', conclusion : 'success'},
+               {name : 'mi350 / mi350-tlx-test', conclusion : 'failure'},
+             ],
+           });
+       assert.equal(
+           await findLastGreen(
+               {...api, jobName : 'mi300-tlx-test', platform : 'mi300'}),
+           'sha-1');
+       assert.equal(api.requests[0].status, 'completed');
+     });
+
 test(
     'skipped, missing, and failed jobs are not green; old workflow history works',
     async () => {

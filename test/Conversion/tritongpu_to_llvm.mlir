@@ -415,6 +415,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %value = tt.load %ptrs {cachePolicy = #modifier_l2_cache_policy} : tensor<128x!tt.ptr<f32>, #blocked0>
     tt.return
   }
+
+  // CHECK-LABEL: legacy_eviction_with_modifiers
+  tt.func @legacy_eviction_with_modifiers(%ptrs: tensor<128x!tt.ptr<f32>, #blocked0>) {
+    // CHECK: createpolicy.fractional.L2::evict_first.b64
+    // CHECK: ld.global.cg.L2::cache_hint.b32
+    %v = tt.load %ptrs {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_first>} : tensor<128x!tt.ptr<f32>, #blocked0>
+    // CHECK: st.global.cs.L2::cache_hint.b32
+    tt.store %ptrs, %v {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_first>} : tensor<128x!tt.ptr<f32>, #blocked0>
+    tt.return
+  }
 }
 
 // -----

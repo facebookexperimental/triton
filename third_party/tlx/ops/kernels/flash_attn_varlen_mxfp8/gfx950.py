@@ -63,17 +63,20 @@ _RANK_MAX_BATCH = 4096
 _LOG2E = 1.4426950408889634
 
 _LAUNCH_OPTIONS = {
-    "num_warps": 4,
-    "num_stages": 1,
+    "num_warps":
+    4,
+    "num_stages":
+    1,
     # VGPR-only register allocation, and no IEEE mode: max then needs no
     # canonicalizing v_max x, x of its operands.
     # The max-memory-clause scheduling strategy, with the group-barrier
     # scheduler spreading core._mfma_stage's LDS reads between its MFMAs: the
     # pair spills the least. Set explicitly: an unset option follows the
     # environment knob.
-    "llvm_fn_attrs": (("amdgpu-agpr-alloc", "0,0"), ("amdgpu-ieee", "false"),
-                      ("amdgpu-sched-strategy", "max-memory-clause")),
-    "enable_sched_group_barrier_scheduler": True,
+    "llvm_fn_attrs":
+    (("amdgpu-agpr-alloc", "0,0"), ("amdgpu-ieee", "false"), ("amdgpu-sched-strategy", "max-memory-clause")),
+    "enable_sched_group_barrier_scheduler":
+    True,
 }
 
 

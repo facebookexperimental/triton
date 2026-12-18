@@ -1641,3 +1641,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#mma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!slice = !ttg.memdesc<32x128xbf16, #mma, #ttg.shared_memory, mutable, 64x128>
+!tile = !ttg.memdesc<32x128xbf16, #mma, #ttg.shared_memory, mutable>
+!barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+tt.func @disjoint_remote_copy(%src: !slice, %rank: i32, %dst: !tile, %bar: !barrier) {
+  // expected-error @+1 {{requires a contiguous NVMMA shared-memory slice}}
+  ttg.async_remote_shmem_copy %src, rank %rank, %dst barrier %bar : !slice -> !tile barrier_ty !barrier
+  tt.return
+}

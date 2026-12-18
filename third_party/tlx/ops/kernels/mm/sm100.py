@@ -445,6 +445,26 @@ def get_cuda_autotune_config():
 
 
 @triton.constexpr_function
+def _drains_tmem(num_tmem_buffers, interleave_epilogue, block_m_split, block_n_tile, out_bytes):
+    """Whether the epilogue reads a whole MMA group into registers before releasing its TMEM. With a single TMEM
+    buffer the next tile's MMAs wait for that release; the converted group must fit in 128 registers per thread of the
+    4-warp epilogue."""
+    return num_tmem_buffers == 1 and not interleave_epilogue and block_m_split * block_n_tile * out_bytes <= 65536
+
+
+@triton.constexpr_function
+def _store_split(drains_tmem, block_m_split, slice_n, elem_bytes):
+    """Row blocks per epilogue TMA store. Once the epilogue releases TMEM early, the MMAs run back to back and a
+    16 KB store holds the TMA unit long enough to delay the producer's next loads behind it, so stores are split into
+    blocks of at most 4 KB (or 32 rows)."""
+    split = 1
+    if drains_tmem:
+        while block_m_split // split > 32 and block_m_split * slice_n * elem_bytes // split > 4096:
+            split *= 2
+    return split
+
+
+@triton.constexpr_function
 def _n_piece(n, i):
     """i-th power-of-two piece of a tile N, largest first (0 past the last).
 
@@ -490,10 +510,13 @@ def matmul_tma_set_block_size_hook(nargs):
         else:
             nargs[desc_name].block_shape = [per_cta, BLOCK_K]
     EPILOGUE_SUBTILE = nargs.get("EPILOGUE_SUBTILE", 1)
-    nargs["c_desc"].block_shape = [
-        BLOCK_M // NUM_MMA_GROUPS,
-        N0 // EPILOGUE_SUBTILE,
-    ]
+    slice_n = N0 // EPILOGUE_SUBTILE
+    num_tmem_buffers = nargs.get("NUM_TMEM_BUFFERS", 1)
+    interleave = nargs.get("INTERLEAVE_EPILOGUE", 0)
+    c_bytes = nargs["c_desc"].base.element_size()
+    c_split = _store_split(_drains_tmem(num_tmem_buffers, interleave, BLOCK_M_SPLIT, BLOCK_N, c_bytes), BLOCK_M_SPLIT,
+                           slice_n, c_bytes)
+    nargs["c_desc"].block_shape = [BLOCK_M_SPLIT // c_split, slice_n]
     SPLIT_K = nargs.get("SPLIT_K", 1)
     if SPLIT_K > 1:
         M = nargs["M"]
@@ -507,10 +530,10 @@ def matmul_tma_set_block_size_hook(nargs):
     else:
         nargs["workspace_desc"].base = nargs["c_desc"].base
         nargs["workspace_desc"].shape = list(nargs["c_desc"].base.shape)
-    nargs["workspace_desc"].block_shape = [
-        BLOCK_M // NUM_MMA_GROUPS,
-        N0 // EPILOGUE_SUBTILE,
-    ]
+    ws_bytes = nargs["workspace_desc"].base.element_size()
+    ws_split = _store_split(_drains_tmem(num_tmem_buffers, interleave, BLOCK_M_SPLIT, BLOCK_N, ws_bytes), BLOCK_M_SPLIT,
+                            slice_n, ws_bytes)
+    nargs["workspace_desc"].block_shape = [BLOCK_M_SPLIT // ws_split, slice_n]
 
 
 def preprocess_configs(configs, named_args, **kwargs):
@@ -736,9 +759,19 @@ def preprocess_configs(configs, named_args, **kwargs):
 
 
 @triton.jit
+def _tma_store(out_desc, c_smem, row, col, ROWS: tl.constexpr, SLICE: tl.constexpr, STORE_SPLIT: tl.constexpr,
+               C_EVICT: tl.constexpr = "evict_first"):
+    """TMA-store one staged slice as STORE_SPLIT row blocks (see _store_split); each block is its own bulk group."""
+    for r in tl.static_range(STORE_SPLIT):
+        tlx.async_descriptor_store(
+            out_desc, tlx.local_slice(c_smem, [r * (ROWS // STORE_SPLIT), 0], [ROWS // STORE_SPLIT, SLICE]),
+            [row + r * (ROWS // STORE_SPLIT), col], eviction_policy=C_EVICT)
+
+
+@triton.jit
 def _store_acc_slices(acc_tmem, tmem_empty_bar, out_desc, c_smem_buffers, row, col0, slot0, NUM_SLICES: tl.constexpr,
                       SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr, NUM_CTAS: tl.constexpr,
-                      C_EVICT: tl.constexpr = "evict_first"):
+                      STORE_SPLIT: tl.constexpr, C_EVICT: tl.constexpr = "evict_first"):
     """Store NUM_SLICES SLICE-wide column slices of an accumulator through the
     two alternating epilogue SMEM buffers; ``slot0`` keeps the alternation
     continuous with the slices stored before."""
@@ -749,9 +782,137 @@ def _store_acc_slices(acc_tmem, tmem_empty_bar, out_desc, c_smem_buffers, row, c
         else:
             tlx.barrier_arrive(tmem_empty_bar, 1)
         c_smem = c_smem_buffers[(slot0 + j) % 2]
-        tlx.async_descriptor_store_wait(1)
+        tlx.async_descriptor_store_wait(STORE_SPLIT)
         tlx.local_store(c_smem, result.to(tlx.dtype_of(out_desc)))
-        tlx.async_descriptor_store(out_desc, c_smem, [row, col0 + j * SLICE], eviction_policy=C_EVICT)
+        _tma_store(out_desc, c_smem, row, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+
+
+@triton.jit
+def _to_out_dtype(x, out_dtype: tl.constexpr):
+    """Convert an fp32 accumulator slice to the output dtype, two elements per instruction for 16-bit outputs.
+
+    The explicit packed conversion keeps converted values in 32-bit registers when they stay live across later code;
+    a plain cast can be split into one conversion and one 16-bit register per element there.
+    """
+    # TODO: Use x.to(out_dtype) here once codegen keeps long-lived fp16/bf16 pairs packed without spills.
+    if out_dtype == tl.bfloat16:
+        return tl.inline_asm_elementwise("cvt.rn.bf16x2.f32 $0, $2, $1;", "=r,r,r", [x], dtype=tl.bfloat16,
+                                         is_pure=True, pack=2)
+    elif out_dtype == tl.float16:
+        return tl.inline_asm_elementwise("cvt.rn.f16x2.f32 $0, $2, $1;", "=r,r,r", [x], dtype=tl.float16, is_pure=True,
+                                         pack=2)
+    else:
+        return x.to(out_dtype)
+
+
+@triton.jit
+def _load_acc_slices(acc_tmem, out_desc, NUM_SLICES: tl.constexpr, SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr):
+    """Load NUM_SLICES SLICE-wide column slices of an accumulator from TMEM,
+    converted to the output dtype, as a tuple of register tensors."""
+    slices = ()
+    for j in tl.static_range(NUM_SLICES):
+        slices += (_to_out_dtype(tlx.local_load(tlx.local_slice(acc_tmem, [0, j * SLICE], [BLOCK_M_SPLIT, SLICE])),
+                                 tlx.dtype_of(out_desc)), )
+    return slices
+
+
+@triton.jit
+def _store_slices(slices, out_desc, c_smem_buffers, row, col0, slot0, NUM_SLICES: tl.constexpr, SLICE: tl.constexpr,
+                  BLOCK_M_SPLIT: tl.constexpr, STORE_SPLIT: tl.constexpr, C_EVICT: tl.constexpr = "evict_first"):
+    """Store register slices through the two alternating epilogue SMEM buffers."""
+    for j in tl.static_range(NUM_SLICES):
+        c_smem = c_smem_buffers[(slot0 + j) % 2]
+        tlx.async_descriptor_store_wait(STORE_SPLIT)
+        tlx.local_store(c_smem, slices[j])
+        _tma_store(out_desc, c_smem, row, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+
+
+@triton.jit
+def _store_acc_slices_unpaced(acc_tmem, out_desc, c_smem_last, row, col0, slot0, NUM_SLICES: tl.constexpr,
+                              SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr, LOAD_ALL: tl.constexpr,
+                              STORE_SPLIT: tl.constexpr, C_EVICT: tl.constexpr = "evict_first"):
+    """Store NUM_SLICES column slices of an accumulator through their own staging buffers, without waiting for
+    earlier stores. Used for a CTA's last tile, whose TMEM needs no release. With ``LOAD_ALL`` every slice is read
+    before any is staged, so the TMEM loads overlap and one barrier covers all the stores."""
+    if LOAD_ALL:
+        slices = _load_acc_slices(acc_tmem, out_desc, NUM_SLICES, SLICE, BLOCK_M_SPLIT)
+        for j in tl.static_range(NUM_SLICES):
+            tlx.local_store(c_smem_last[slot0 + j], slices[j])
+        for j in tl.static_range(NUM_SLICES):
+            _tma_store(out_desc, c_smem_last[slot0 + j], row, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT,
+                       C_EVICT=C_EVICT)
+    else:
+        for j in tl.static_range(NUM_SLICES):
+            c_smem = c_smem_last[slot0 + j]
+            result = tlx.local_load(tlx.local_slice(acc_tmem, [0, j * SLICE], [BLOCK_M_SPLIT, SLICE]))
+            tlx.local_store(c_smem, result.to(tlx.dtype_of(out_desc)))
+            _tma_store(out_desc, c_smem, row, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+
+
+@triton.jit
+def _release_tmem(tmem_empty_bar, ARRIVALS: tl.constexpr, NUM_CTAS: tl.constexpr):
+    if NUM_CTAS == 2:
+        tlx.barrier_arrive(tmem_empty_bar, ARRIVALS, remote_cta_rank=0)
+    else:
+        tlx.barrier_arrive(tmem_empty_bar, ARRIVALS)
+
+
+@triton.jit
+def _store_remaining_two_groups(g0, g1, out_desc, c_smem_buffers, row_0, row_1, col0, SLICES: tl.constexpr,
+                                SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr, STORE_SPLIT: tl.constexpr,
+                                C_EVICT: tl.constexpr = "evict_first"):
+    """Store group 0's slices after the first two, then group 1's, through the two alternating store buffers."""
+    for j in tl.static_range(2, SLICES):
+        c_smem = c_smem_buffers[j % 2]
+        tlx.async_descriptor_store_wait(STORE_SPLIT)
+        tlx.local_store(c_smem, g0[j])
+        _tma_store(out_desc, c_smem, row_0, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+    for j in tl.static_range(SLICES):
+        c_smem = c_smem_buffers[(SLICES + j) % 2]
+        tlx.async_descriptor_store_wait(STORE_SPLIT)
+        tlx.local_store(c_smem, g1[j])
+        _tma_store(out_desc, c_smem, row_1, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+
+
+@triton.jit
+def _epilogue_two_groups_drained(tmem_buffers, tmem_full_bars, tmem_empty_bars, buf_idx_0, buf_idx_1, tmem_read_phase,
+                                 out_desc, c_smem_buffers, c_smem_last, is_last_tile, row_0, row_1, col0,
+                                 SLICES: tl.constexpr, SLICE: tl.constexpr, BLOCK_M_SPLIT: tl.constexpr,
+                                 NUM_CTAS: tl.constexpr, LAST_TILE_STAGING: tl.constexpr, STORE_SPLIT: tl.constexpr,
+                                 C_EVICT: tl.constexpr = "evict_first"):
+    """Epilogue for two MMA groups that releases both groups' TMEM before most stores.
+
+    Group 0 is read into registers and released, its first two slices are staged in the (idle) store buffers, and
+    group 1 is read and released before any store is issued, so the next tile's group 1 MMAs wait for one TMEM read
+    instead of a group's worth of stores. A CTA's last tile then stages the remaining slices in the idle A operand
+    buffers and issues every store at once.
+    """
+    tlx.barrier_wait(tmem_full_bars[buf_idx_0], tmem_read_phase)
+    g0 = _load_acc_slices(tmem_buffers[buf_idx_0], out_desc, SLICES, SLICE, BLOCK_M_SPLIT)
+    _release_tmem(tmem_empty_bars[buf_idx_0], SLICES, NUM_CTAS)
+    # The previous tile's epilogue waited for all of its stores, so both store buffers are free.
+    tlx.local_store(c_smem_buffers[0], g0[0])
+    tlx.local_store(c_smem_buffers[1], g0[1])
+    tlx.barrier_wait(tmem_full_bars[buf_idx_1], tmem_read_phase)
+    g1 = _load_acc_slices(tmem_buffers[buf_idx_1], out_desc, SLICES, SLICE, BLOCK_M_SPLIT)
+    _release_tmem(tmem_empty_bars[buf_idx_1], SLICES, NUM_CTAS)
+    _tma_store(out_desc, c_smem_buffers[0], row_0, col0, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+    _tma_store(out_desc, c_smem_buffers[1], row_0, col0 + SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT, C_EVICT=C_EVICT)
+    if LAST_TILE_STAGING and is_last_tile:
+        # Every MMA of the tile has completed, so all A buffers are free.
+        for j in tl.static_range(2, SLICES):
+            tlx.local_store(c_smem_last[j], g0[j])
+        for j in tl.static_range(SLICES):
+            tlx.local_store(c_smem_last[SLICES + j], g1[j])
+        for j in tl.static_range(2, SLICES):
+            _tma_store(out_desc, c_smem_last[j], row_0, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT,
+                       C_EVICT=C_EVICT)
+        for j in tl.static_range(SLICES):
+            _tma_store(out_desc, c_smem_last[SLICES + j], row_1, col0 + j * SLICE, BLOCK_M_SPLIT, SLICE, STORE_SPLIT,
+                       C_EVICT=C_EVICT)
+    else:
+        _store_remaining_two_groups(g0, g1, out_desc, c_smem_buffers, row_0, row_1, col0, SLICES, SLICE, BLOCK_M_SPLIT,
+                                    STORE_SPLIT, C_EVICT=C_EVICT)
 
 
 @triton.jit
@@ -781,6 +942,12 @@ def _process_tile_epilogue_inner(
     tmem_buffers_tail=None,
     N_TAIL2: tl.constexpr = 0,
     tmem_buffers_tail2=None,
+    DRAIN_TMEM: tl.constexpr = False,
+    is_last_tile=False,
+    c_smem_last=None,
+    TWO_GROUP_DRAIN: tl.constexpr = False,
+    LAST_TILE_STAGING: tl.constexpr = False,
+    STORE_SPLIT: tl.constexpr = 1,
     C_EVICT: tl.constexpr = "evict_first",
 ):
     """Process epilogue for a single tile.
@@ -827,12 +994,8 @@ def _process_tile_epilogue_inner(
         c = result.to(tlx.dtype_of(out_desc))
         c_smem = c_smem_buffers[0]
         tlx.local_store(c_smem, c)
-        tlx.async_descriptor_store(
-            out_desc,
-            c_smem,
-            [row_base + offs_am_0, offs_bn + 0 * slice_size],
-            eviction_policy=C_EVICT,
-        )
+        _tma_store(out_desc, c_smem, row_base + offs_am_0, offs_bn + 0 * slice_size, BLOCK_M_SPLIT, slice_size,
+                   STORE_SPLIT, C_EVICT=C_EVICT)
 
         # --- Wait for group 1, store group 1 slice 0 ---
         tlx.barrier_wait(tmem_full_bars[buf_idx_1], tmem_read_phase)
@@ -845,12 +1008,8 @@ def _process_tile_epilogue_inner(
         c = result.to(tlx.dtype_of(out_desc))
         c_smem = c_smem_buffers[1]
         tlx.local_store(c_smem, c)
-        tlx.async_descriptor_store(
-            out_desc,
-            c_smem,
-            [row_base + offs_am_1, offs_bn + 0 * slice_size],
-            eviction_policy=C_EVICT,
-        )
+        _tma_store(out_desc, c_smem, row_base + offs_am_1, offs_bn + 0 * slice_size, BLOCK_M_SPLIT, slice_size,
+                   STORE_SPLIT, C_EVICT=C_EVICT)
 
         # --- Slices 1-3: alternate group 0, group 1 ---
         for slice_id in tl.static_range(1, EPILOGUE_SUBTILE):
@@ -863,14 +1022,10 @@ def _process_tile_epilogue_inner(
                 tlx.barrier_arrive(tmem_empty_bars[buf_idx_0], 1)
             c = result.to(tlx.dtype_of(out_desc))
             c_smem = c_smem_buffers[0]
-            tlx.async_descriptor_store_wait(1)
+            tlx.async_descriptor_store_wait(STORE_SPLIT)
             tlx.local_store(c_smem, c)
-            tlx.async_descriptor_store(
-                out_desc,
-                c_smem,
-                [row_base + offs_am_0, offs_bn + slice_id * slice_size],
-                eviction_policy=C_EVICT,
-            )
+            _tma_store(out_desc, c_smem, row_base + offs_am_0, offs_bn + slice_id * slice_size, BLOCK_M_SPLIT,
+                       slice_size, STORE_SPLIT, C_EVICT=C_EVICT)
 
             # Group 1
             acc_sub = tlx.local_slice(acc_tmem_1, [0, slice_id * slice_size], [BLOCK_M_SPLIT, slice_size])
@@ -881,14 +1036,38 @@ def _process_tile_epilogue_inner(
                 tlx.barrier_arrive(tmem_empty_bars[buf_idx_1], 1)
             c = result.to(tlx.dtype_of(out_desc))
             c_smem = c_smem_buffers[1]
-            tlx.async_descriptor_store_wait(1)
+            tlx.async_descriptor_store_wait(STORE_SPLIT)
             tlx.local_store(c_smem, c)
-            tlx.async_descriptor_store(
-                out_desc,
-                c_smem,
-                [row_base + offs_am_1, offs_bn + slice_id * slice_size],
-                eviction_policy=C_EVICT,
-            )
+            _tma_store(out_desc, c_smem, row_base + offs_am_1, offs_bn + slice_id * slice_size, BLOCK_M_SPLIT,
+                       slice_size, STORE_SPLIT, C_EVICT=C_EVICT)
+    elif TWO_GROUP_DRAIN:
+        _epilogue_two_groups_drained(tmem_buffers, tmem_full_bars, tmem_empty_bars, cur_tmem_buf,
+                                     NUM_TMEM_BUFFERS + cur_tmem_buf, tmem_read_phase, out_desc, c_smem_buffers,
+                                     c_smem_last, is_last_tile, row_base + pid_m * BLOCK_SIZE_M,
+                                     row_base + pid_m * BLOCK_SIZE_M + BLOCK_M_SPLIT, offs_bn, EPILOGUE_SUBTILE,
+                                     slice_size, BLOCK_M_SPLIT, NUM_CTAS, LAST_TILE_STAGING, STORE_SPLIT,
+                                     C_EVICT=C_EVICT)
+    elif LAST_TILE_STAGING and is_last_tile:
+        # On the last tile no producer refills A. C slices pack into the A allocation: group g can overlap A groups
+        # 0..g, never a later group (each C group fits in one A group). Waiting for tmem_full[g] covers their MMAs.
+        for group_id in tl.static_range(NUM_MMA_GROUPS):
+            buf_idx = group_id * NUM_TMEM_BUFFERS + cur_tmem_buf
+            tlx.barrier_wait(tmem_full_bars[buf_idx], tmem_read_phase)
+            offs_am = pid_m * BLOCK_SIZE_M + group_id * BLOCK_M_SPLIT
+            _store_acc_slices_unpaced(tmem_buffers[buf_idx], out_desc, c_smem_last, row_base + offs_am, offs_bn,
+                                      group_id * SLICES_PER_GROUP, EPILOGUE_SUBTILE, slice_size, BLOCK_M_SPLIT,
+                                      DRAIN_TMEM, STORE_SPLIT, C_EVICT=C_EVICT)
+            if N_TAIL > 0:
+                _store_acc_slices_unpaced(tmem_buffers_tail[buf_idx], out_desc, c_smem_last, row_base + offs_am,
+                                          offs_bn + BLOCK_SIZE_N, group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE,
+                                          N_TAIL // slice_size, slice_size, BLOCK_M_SPLIT, DRAIN_TMEM, STORE_SPLIT,
+                                          C_EVICT=C_EVICT)
+            if N_TAIL2 > 0:
+                _store_acc_slices_unpaced(tmem_buffers_tail2[buf_idx], out_desc, c_smem_last, row_base + offs_am,
+                                          offs_bn + BLOCK_SIZE_N + N_TAIL,
+                                          group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE + N_TAIL // slice_size,
+                                          N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, DRAIN_TMEM, STORE_SPLIT,
+                                          C_EVICT=C_EVICT)
     else:
         for group_id in tl.static_range(NUM_MMA_GROUPS):
             # Wait for TMEM to be filled
@@ -899,37 +1078,62 @@ def _process_tile_epilogue_inner(
             # load the result from TMEM to registers
             acc_tmem = tmem_buffers[buf_idx]
             offs_am = pid_m * BLOCK_SIZE_M + group_id * BLOCK_M_SPLIT
-            for slice_id in tl.static_range(EPILOGUE_SUBTILE):
-                acc_tmem_subslice = tlx.local_slice(
-                    acc_tmem,
-                    [0, slice_id * slice_size],
-                    [BLOCK_M_SPLIT, slice_size],
-                )
-                result = tlx.local_load(acc_tmem_subslice)
+            if DRAIN_TMEM:
+                # Read the whole group, release its TMEM with one arrive, then
+                # store. Releasing per slice would hold TMEM until the last
+                # slice, which waits behind the earlier slices' store waits.
+                slices = _load_acc_slices(acc_tmem, out_desc, EPILOGUE_SUBTILE, slice_size, BLOCK_M_SPLIT)
+                if N_TAIL > 0:
+                    slices_tail = _load_acc_slices(tmem_buffers_tail[buf_idx], out_desc, N_TAIL // slice_size,
+                                                   slice_size, BLOCK_M_SPLIT)
+                if N_TAIL2 > 0:
+                    slices_tail2 = _load_acc_slices(tmem_buffers_tail2[buf_idx], out_desc, N_TAIL2 // slice_size,
+                                                    slice_size, BLOCK_M_SPLIT)
                 if NUM_CTAS == 2:
-                    tlx.barrier_arrive(tmem_empty_bars[buf_idx], 1, remote_cta_rank=0)
+                    tlx.barrier_arrive(tmem_empty_bars[buf_idx], SLICES_PER_GROUP, remote_cta_rank=0)
                 else:
-                    tlx.barrier_arrive(tmem_empty_bars[buf_idx], 1)
-                c = result.to(tlx.dtype_of(out_desc))
-                c_smem = c_smem_buffers[(group_id * SLICES_PER_GROUP + slice_id) % 2]
-                tlx.async_descriptor_store_wait(1)
-                tlx.local_store(c_smem, c)
-                tlx.async_descriptor_store(
-                    out_desc,
-                    c_smem,
-                    [row_base + offs_am, offs_bn + slice_id * slice_size],
-                    eviction_policy=C_EVICT,
-                )
-            if N_TAIL > 0:
-                _store_acc_slices(tmem_buffers_tail[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
-                                  row_base + offs_am, offs_bn + BLOCK_SIZE_N,
+                    tlx.barrier_arrive(tmem_empty_bars[buf_idx], SLICES_PER_GROUP)
+                _store_slices(slices, out_desc, c_smem_buffers, row_base + offs_am, offs_bn,
+                              group_id * SLICES_PER_GROUP, EPILOGUE_SUBTILE, slice_size, BLOCK_M_SPLIT, STORE_SPLIT,
+                              C_EVICT=C_EVICT)
+                if N_TAIL > 0:
+                    _store_slices(slices_tail, out_desc, c_smem_buffers, row_base + offs_am, offs_bn + BLOCK_SIZE_N,
                                   group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE, N_TAIL // slice_size, slice_size,
-                                  BLOCK_M_SPLIT, NUM_CTAS, C_EVICT)
-            if N_TAIL2 > 0:
-                _store_acc_slices(tmem_buffers_tail2[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
-                                  row_base + offs_am, offs_bn + BLOCK_SIZE_N + N_TAIL,
+                                  BLOCK_M_SPLIT, STORE_SPLIT, C_EVICT=C_EVICT)
+                if N_TAIL2 > 0:
+                    _store_slices(slices_tail2, out_desc, c_smem_buffers, row_base + offs_am,
+                                  offs_bn + BLOCK_SIZE_N + N_TAIL,
                                   group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE + N_TAIL // slice_size,
-                                  N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, NUM_CTAS, C_EVICT)
+                                  N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, STORE_SPLIT, C_EVICT=C_EVICT)
+            else:
+                for slice_id in tl.static_range(EPILOGUE_SUBTILE):
+                    acc_tmem_subslice = tlx.local_slice(
+                        acc_tmem,
+                        [0, slice_id * slice_size],
+                        [BLOCK_M_SPLIT, slice_size],
+                    )
+                    result = tlx.local_load(acc_tmem_subslice)
+                    if NUM_CTAS == 2:
+                        tlx.barrier_arrive(tmem_empty_bars[buf_idx], 1, remote_cta_rank=0)
+                    else:
+                        tlx.barrier_arrive(tmem_empty_bars[buf_idx], 1)
+                    c = result.to(tlx.dtype_of(out_desc))
+                    c_smem = c_smem_buffers[(group_id * SLICES_PER_GROUP + slice_id) % 2]
+                    tlx.async_descriptor_store_wait(STORE_SPLIT)
+                    tlx.local_store(c_smem, c)
+                    _tma_store(out_desc, c_smem, row_base + offs_am, offs_bn + slice_id * slice_size, BLOCK_M_SPLIT,
+                               slice_size, STORE_SPLIT, C_EVICT=C_EVICT)
+                if N_TAIL > 0:
+                    _store_acc_slices(tmem_buffers_tail[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
+                                      row_base + offs_am, offs_bn + BLOCK_SIZE_N,
+                                      group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE, N_TAIL // slice_size, slice_size,
+                                      BLOCK_M_SPLIT, NUM_CTAS, STORE_SPLIT, C_EVICT=C_EVICT)
+                if N_TAIL2 > 0:
+                    _store_acc_slices(tmem_buffers_tail2[buf_idx], tmem_empty_bars[buf_idx], out_desc, c_smem_buffers,
+                                      row_base + offs_am, offs_bn + BLOCK_SIZE_N + N_TAIL,
+                                      group_id * SLICES_PER_GROUP + EPILOGUE_SUBTILE + N_TAIL // slice_size,
+                                      N_TAIL2 // slice_size, slice_size, BLOCK_M_SPLIT, NUM_CTAS, STORE_SPLIT,
+                                      C_EVICT=C_EVICT)
 
     # Wait for all TMA stores to complete
     tlx.async_descriptor_store_wait(0)
@@ -1076,6 +1280,13 @@ def matmul_kernel_tma_ws_blackwell(
 
     # allocate NUM_SMEM_BUFFERS buffers
     BLOCK_M_SPLIT: tl.constexpr = BLOCK_SIZE_M // NUM_MMA_GROUPS
+    # With a single TMEM buffer the next tile's MMAs wait for the epilogue to release TMEM, so the epilogue reads a
+    # whole MMA group into registers before releasing it, when the converted group takes at most 128 registers per
+    # thread of the 4-warp epilogue.
+    OUT_BYTES: tl.constexpr = tlx.size_of(tlx.dtype_of(workspace_desc))
+    DRAIN_TMEM: tl.constexpr = _drains_tmem(NUM_TMEM_BUFFERS, INTERLEAVE_EPILOGUE, BLOCK_M_SPLIT, BLOCK_N_TILE,
+                                            OUT_BYTES)
+    STORE_SPLIT: tl.constexpr = _store_split(DRAIN_TMEM, BLOCK_M_SPLIT, slice_size, OUT_BYTES)
     if not A_ROW_MAJOR:
         buffers_A = tlx.local_alloc(
             (BLOCK_SIZE_K, BLOCK_M_SPLIT),
@@ -1141,6 +1352,28 @@ def matmul_kernel_tma_ws_blackwell(
         tlx.dtype_of(workspace_desc),
         NUM_EPILOGUE_SMEM_BUFFERS,
     )
+    # A CTA's last tile stages its output in the A operand buffers when one MMA group's output fits in that group's
+    # share of them (see _process_tile_epilogue_inner); the epilogue then learns the next tile before processing the
+    # current one.
+    IN_BYTES: tl.constexpr = tlx.size_of(tlx.dtype_of(a_desc))
+    LAST_TILE_STAGING: tl.constexpr = ((INTERLEAVE_EPILOGUE == 0)
+                                       and (BLOCK_N_TILE * OUT_BYTES <= NUM_SMEM_BUFFERS * BLOCK_SIZE_K * IN_BYTES))
+    if LAST_TILE_STAGING:
+        c_smem_last = tlx.local_alloc(
+            (BLOCK_M_SPLIT, slice_size),
+            tlx.dtype_of(workspace_desc),
+            NUM_MMA_GROUPS * (BLOCK_N_TILE // slice_size),
+            reuse=buffers_A,
+        )
+    else:
+        c_smem_last = None
+    # With E slices per group, staging the first two leaves 2 * (group_bytes * (E - 1) / E) live in registers.
+    # Cap that payload at 96 KiB (192 registers/thread across four warps), hence the 48 KiB limit on half of it.
+    # At 256x256 in bf16, E=4 fits and E=8 does not. Tiles with N tails (e.g. 160=128+32) drain group by group.
+    # Keep the last-tile gate: without that specialization ptxas has spilled on 256-wide tiles with few A stages.
+    TWO_GROUP_DRAIN: tl.constexpr = (DRAIN_TMEM and LAST_TILE_STAGING and NUM_MMA_GROUPS == 2 and N_TAIL == 0
+                                     and EPILOGUE_SUBTILE >= 2 and BLOCK_M_SPLIT * BLOCK_N_TILE * OUT_BYTES *
+                                     (EPILOGUE_SUBTILE - 1) // EPILOGUE_SUBTILE <= 49152)
 
     # CTA pairs are placed along M dim
     if NUM_CTAS == 2:
@@ -1148,8 +1381,7 @@ def matmul_kernel_tma_ws_blackwell(
     else:
         cluster_cta_rank = 0
 
-    # Setup above overlaps the previous kernel; its outputs (our A, B and C)
-    # are only touched past this point.
+    # Setup above can overlap the previous kernel; A, B and C are not accessed until after this wait.
     tl.extra.cuda.gdc_wait()
     tl.extra.cuda.gdc_launch_dependents()
     with tlx.async_tasks(
@@ -1187,6 +1419,13 @@ def matmul_kernel_tma_ws_blackwell(
                 # the current tile to cover the persistent-loop boundary.
                 tlx.clc_producer(clc_context, clc_phase_producer, multi_ctas=NUM_CTAS == 2)
                 clc_phase_producer ^= 1
+                if LAST_TILE_STAGING:
+                    # The response arrives long before this tile's accumulator.
+                    next_tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
+                    clc_phase_consumer ^= 1
+                    is_last_tile = next_tile_id == -1
+                else:
+                    is_last_tile = False
                 k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total, SPLIT_K)
                 if SPLIT_K == 1 or k_tile_end > k_tile_start:
                     cur_tmem_buf, tmem_read_phase = _core.get_bufidx_phase(tmem_accum_cnt, NUM_TMEM_BUFFERS)
@@ -1216,11 +1455,20 @@ def matmul_kernel_tma_ws_blackwell(
                         tmem_buffers_tail=tmem_buffers_tail,
                         N_TAIL2=N_TAIL2,
                         tmem_buffers_tail2=tmem_buffers_tail2,
+                        DRAIN_TMEM=DRAIN_TMEM,
+                        is_last_tile=is_last_tile,
+                        c_smem_last=c_smem_last,
+                        TWO_GROUP_DRAIN=TWO_GROUP_DRAIN,
+                        LAST_TILE_STAGING=LAST_TILE_STAGING,
+                        STORE_SPLIT=STORE_SPLIT,
                         C_EVICT="evict_last" if C_EVICT_LAST else "evict_first",
                     )
                     tmem_accum_cnt += 1
-                tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
-                clc_phase_consumer ^= 1
+                if LAST_TILE_STAGING:
+                    tile_id = next_tile_id
+                else:
+                    tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
+                    clc_phase_consumer ^= 1
 
         with tlx.async_task(num_warps=1, num_regs=24):  # MMA consumer
             (

@@ -73,3 +73,37 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// An N-major B of N 24 without a swizzle: 24 columns are three 16-byte core
+// matrices, and no descriptor tiles them into n24 instructions.
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 24, 16]}>
+#a = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @n24_unswizzled_n_major_b(%a: !ttg.memdesc<128x64xf16, #a, #smem>) {
+    %b = ttg.local_alloc : () -> !ttg.memdesc<64x24xf16, #b, #smem, mutable>
+    %c = arith.constant dense<0.0> : tensor<128x24xf32, #mma>
+    // expected-error @+1 {{WGMMA B operand has no shared-memory descriptor for k16 x n24 tiles}}
+    %d = ttng.warp_group_dot %a, %b, %c : !ttg.memdesc<128x64xf16, #a, #smem> * !ttg.memdesc<64x24xf16, #b, #smem, mutable> -> tensor<128x24xf32, #mma>
+    tt.return
+  }
+}
+
+// -----
+
+// Control: a K-major B of N 80 with the 128B swizzle has its descriptor.
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 80, 16]}>
+#a = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @n80_k_major_b(%a: !ttg.memdesc<64x64xf16, #a, #smem>) {
+    %b = ttg.local_alloc : () -> !ttg.memdesc<64x80xf16, #b, #smem, mutable>
+    %c = arith.constant dense<0.0> : tensor<64x80xf32, #mma>
+    %d = ttng.warp_group_dot %a, %b, %c : !ttg.memdesc<64x64xf16, #a, #smem> * !ttg.memdesc<64x80xf16, #b, #smem, mutable> -> tensor<64x80xf32, #mma>
+    tt.return
+  }
+}
