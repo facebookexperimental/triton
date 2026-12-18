@@ -123,6 +123,8 @@ from ._normalization import (
     softmax_fwd,
 )
 
+from .kernels.mm_mxfp._shapes import WUKONG_TILES
+
 __all__ = [
     "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
     "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "grouped_mm", "grouped_mm_swiglu", "moe", "moe_routing",
@@ -439,6 +441,12 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
     if sf_layout == "mfma_preshuffled":
+        tiles = WUKONG_TILES.get((M, N, K))
+        if tiles:
+            tile_n = tiles[1]
+            rows_b = ((N + tile_n - 1) // tile_n) * 256
+            if a_scale.numel() == M * (K // 32) and b_scale.numel() == rows_b * (K // 32):
+                return
         expected_a = ((M + 127) // 128) * 128 * (K // 32)
         expected_b = (2 * N * (K // 32) if M <= 128 and N % 32 == 0 and K % 128 == 0 else
                       ((N + 127) // 128) * 128 * (K // 32) if (M, N, K) in {
