@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_INT_32 = 2**31 - 1
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 1
+_AMD_CODEGEN_CACHE_VERSION = 2
 
 
 def get_amd_codegen_path() -> str:
@@ -510,6 +510,11 @@ class HIPOptions:
     # so kernels near the register limit can turn them off. No effect on other
     # targets.
     va_vdst_anti_hints: bool = True
+    # Compute each LDS address whose constant offset is 64 KiB or more (too large
+    # for the 16-bit DS immediate) once, outside loops, instead of with a VALU
+    # add at every access. TRITON_HIP_ANCHOR_LDS_BASES enables it for every
+    # kernel. Only tested on gfx1250.
+    anchor_lds_bases: bool = False
 
     # Cache-keyed, per-kernel schedule-group-barrier planning. Keep this name
     # distinct from the pre-existing TTGIR dot-decomposition scheduler.
@@ -543,6 +548,8 @@ class HIPOptions:
             raise ValueError("enable_wmma_queuing requires an AMD gfx1250 target")
         if type(self.va_vdst_anti_hints) is not bool:
             raise ValueError("va_vdst_anti_hints must be a bool")
+        if type(self.anchor_lds_bases) is not bool:
+            raise ValueError("anchor_lds_bases must be a bool")
 
         if self.ctas_per_cga is not None:
             dims = tuple(self.ctas_per_cga)
@@ -1177,6 +1184,9 @@ class HIPBackend(BaseBackend):
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-x")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
+
+        if options.anchor_lds_bases or knobs.amd.anchor_lds_bases:
+            amd.add_anchor_lds_bases_llvm_pass(kernel_fn)
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
         if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
