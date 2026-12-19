@@ -7,19 +7,31 @@ import torch
 import torch.distributed as dist
 
 from ...._catalog import InvalidInput
-from ._gfx950 import _runner
+from ._gfx950 import _runner, bf16_experts
 from ._gfx950.packing import HIDDEN, OWNED, POOL_OWNED, POOLED, WORLD, LayerWeights
 from ._gfx950.peer import agree_on_errors
+
+# The stored MXFP4 experts a rank passes in: E2M1 codes and E8M0 scales, uint8.
+_MXFP4_EXPERTS = dict(w13=(32, 8192, 2048), s13=(32, 8192, 128), w2=(32, 4096, 2048), s2=(32, 4096, 128))
 
 
 @dataclasses.dataclass(frozen=True)
 class _Weights:
     packed: LayerWeights
     full: bool
+    bf16: bool = False  # BF16 experts (``bf16_experts``), else MXFP4
+
+
+def _all_columns(t, group):
+    """The TP group's slices of a vector, in rank order: rank ``r`` holds columns ``r * len(t) ..``."""
+    parts = [torch.empty_like(t) for _ in range(WORLD)]
+    dist.all_gather(parts, t, group=group)
+    return torch.cat(parts)
 
 
 def prepare_weights(weights, consts, full, device, *, group):
-    """Pack unshuffled expert and dense tensors on the caller's device."""
+    """Pack unshuffled expert and dense tensors on the caller's device. The experts are MXFP4, or BF16 when ``w13``
+    is BF16 (then without scales)."""
     if consts:
         raise InvalidInput("tlx.ops.muse_decode_monokernel_weights has fixed model constants on gfx950")
     shapes = {
@@ -41,19 +53,41 @@ def prepare_weights(weights, consts, full, device, *, group):
     }
     if not dist.is_initialized() or dist.get_world_size(group) != WORLD or dist.get_rank(group) < 0:
         raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects a TP8 group for EP-local experts")
-    expert_shapes = dict(w13=(32, 8192, 2048), s13=(32, 8192, 128), w2=(32, 4096, 2048), s2=(32, 4096, 128))
+    bf16 = isinstance(weights.get("w13"), torch.Tensor) and weights["w13"].dtype == torch.bfloat16
+    if bf16:
+        expert_shapes, expert_dtype = bf16_experts.stored_shapes(), torch.bfloat16
+        for name in ("s13", "s2"):
+            if weights.get(name) is not None:
+                raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights takes no {name} with BF16 experts")
+    else:
+        expert_shapes, expert_dtype = _MXFP4_EXPERTS, torch.uint8
     fields = {}
     for name, shape in {**shapes, **expert_shapes, "cos_sin": (None, 64)}.items():
         t = weights.get(name)
-        dtype = (torch.uint8 if name in expert_shapes else torch.bfloat16 if name in ("qkvg", "o", "pool",
-                                                                                      "post") else torch.float32)
+        dtype = (expert_dtype if name in expert_shapes else torch.bfloat16 if name in ("qkvg", "o", "pool",
+                                                                                       "post") else torch.float32)
         valid_shape = isinstance(t, torch.Tensor) and (t.ndim == 2 and t.shape[0] > 0 and t.shape[1] == 64
                                                        if name == "cos_sin" else tuple(t.shape) == shape)
         if not valid_shape or t.dtype != dtype or t.device != device:
             raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights expects {name} {shape} {dtype} on {device}")
         fields[name] = t.contiguous()
-    experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
-    return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full))
+    # A row's owner rank combines all of the row's pooled columns, so every rank needs the whole post-expert norm.
+    # Up to 8 rows every rank forms the MoE input of all 8192 columns from whole residual rows, so it needs the
+    # whole attention residual gate and pre-FFN norm too.
+    for name in ("pen_gain", "alpha1", "beta1", "pre_gain"):
+        fields[name] = _all_columns(fields[name], group)
+    if bf16:
+        # Every rank holds 1/8 of every expert (column slices); the launch reads no scales, stand-ins take their place.
+        experts = bf16_experts.build(fields["w13"], fields["w2"], world=WORLD, group=group)
+        fields.update(s13=None, s2=None)
+    else:
+        experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
+    return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full), bf16)
+
+
+def _layer_indices(config):
+    """The prepared layers' indices in launch order, from the configuration that the ranks agreed on."""
+    return tuple(idx for idx, _, _ in config["layer order and kinds"])
 
 
 class Workspace(_runner.Runner):
@@ -81,12 +115,13 @@ class Workspace(_runner.Runner):
                 "tlx.ops.muse_decode_monokernel expects matching contiguous FP8 or BF16 KV tensors [slots, 2, 64]")
         return k.dtype, 16 if k.dtype == _runner.FP8 else 64
 
-    def prepare(self, layers, *, caches, max_pages, shapes):
-        """Collectively agree on the launch protocol, then prepare the actual KV tensors for graph capture."""
+    def prepare(self, layers, *, caches, max_pages, shapes, pre_norm_bf16=False):
+        """Collectively agree on the launch protocol, then prepare the actual KV tensors for graph capture.
+        ``pre_norm_bf16``: the last prepared layer (BF16 experts) computes the model's final norm in its launch."""
         if _runner._capturing():
             raise InvalidInput("prepare the Muse decode workspace before entering a graph capture")
         try:
-            config, error = self._prepare_config(layers, caches, max_pages, shapes), None
+            config, error = self._prepare_config(layers, caches, max_pages, shapes, pre_norm_bf16), None
         except (TypeError, ValueError) as exc:
             config, error = None, str(exc)
         reports = [None] * self.world
@@ -112,7 +147,8 @@ class Workspace(_runner.Runner):
             with torch.cuda.device(self.device):
                 self.layers.clear()
                 for idx, weights in layers.items():
-                    self.add_layer(idx, weights.packed, full=weights.full)
+                    self.add_layer(idx, weights.packed, full=weights.full, bf16=weights.bf16)
+                self.final_norm_layer = max(layers) if config["final norm in the last layer"] else None
                 for rows in config["decode widths"]:
                     self.precompile(rows)
                 self.bind(caches=caches, max_pages=max_pages)
@@ -123,10 +159,10 @@ class Workspace(_runner.Runner):
         if errors:
             raise InvalidInput("Muse decode workspace compilation failed\n" + "\n".join(errors))
         self._op_weights = dict(layers)
-        self._layer_order = tuple(idx for idx, _ in config["layer order and kinds"])
+        self._layer_order = _layer_indices(config)
         self._prepare_failed = False
 
-    def _prepare_config(self, layers, caches, max_pages, shapes):
+    def _prepare_config(self, layers, caches, max_pages, shapes, pre_norm_bf16=False):
         if len(layers) == 0 or set(layers) != set(caches) or max_pages <= 0:
             raise InvalidInput("prepare expects a cache pair per layer and a positive maximum page count")
         if self._next_layer:
@@ -141,14 +177,17 @@ class Workspace(_runner.Runner):
             if (not isinstance(idx, int) or not 0 <= idx < _runner.LAYER_SLOTS - 1 or not isinstance(weights, _Weights)
                     or weights.packed.qkvg.device != self.device):
                 raise InvalidInput("prepare expects valid layer indices and gfx950 weights on the workspace device")
+        if pre_norm_bf16 and not layers[max(layers)].bf16:
+            raise InvalidInput("pre_norm_bf16 computes the final norm in the last prepared layer, which needs BF16 "
+                               "experts")
         widths = tuple(sorted(set(shapes)))
-        order = tuple((idx, layers[idx].full) for idx in sorted(layers))
+        order = tuple((idx, layers[idx].full, layers[idx].bf16) for idx in sorted(layers))
         (selected_kv, ) = kv
         layer, mailbox = _runner._kernels()
         plans = "\n".join(
-            str(layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).key)
-            for full in sorted({full
-                                for _, full in order})
+            str(layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows)).key)
+            for full, bf16 in sorted({(full, bf16)
+                                      for _, full, bf16 in order})
             for rows in widths)
         return {
             "layer order and kinds": order,
@@ -159,10 +198,11 @@ class Workspace(_runner.Runner):
             "poll retry limit": mailbox.MAX_RETRIES,
             "kernel source": layer.tlx_muse_spark_layer_gfx950.cache_key,
             "mailbox protocol": (_runner.LAYER_SLOTS, hashlib.sha256(plans.encode()).hexdigest()),
+            "final norm in the last layer": bool(pre_norm_bf16),
         }
 
 
-def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols):
+def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_residual_cols, pre_norm_bf16=False):
     if not isinstance(workspace, Workspace) or workspace.device != x.device:
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects a gfx950 workspace on x's device")
     if workspace._prepare_failed:
@@ -183,6 +223,14 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     finish_step = not order or workspace._next_layer == len(order) - 1
     if keep_residual_cols and finish_step:
         raise InvalidInput("the last gfx950 Muse decode layer must return whole residual rows")
+    # Prepare compiled the final-norm layer's whole-rows launch with the final norm only.
+    final_norm_layer = bool(order) and layer == workspace.final_norm_layer
+    if pre_norm_bf16 and not final_norm_layer:
+        raise InvalidInput("pre_norm_bf16 takes whole residual rows on the last layer of a gfx950 Muse decode "
+                           "workspace prepared with pre_norm_bf16=True")
+    if final_norm_layer and not pre_norm_bf16:
+        raise InvalidInput("the last layer of a gfx950 Muse decode workspace prepared with pre_norm_bf16=True takes "
+                           "pre_norm_bf16=True")
     whole_rows = not keep_residual_cols
     device = x.device
 
@@ -204,6 +252,8 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
                          (None, None), contiguous=False) or not check(meta["cos_sin"], torch.float32, (None, 64))
             or len(lengths) < rows or len(slots) < rows or len(pages) < rows):
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects request lengths and page tables, and per-row slots")
+    if stream.shape[1] != HIDDEN and _runner.mirrors_residual(rows):
+        raise InvalidInput(f"tlx.ops.muse_decode_monokernel takes whole residual rows at width {rows}")
     kv = workspace._select_kv(meta["k_cache"], meta["v_cache"])
     if order and kv != workspace.kv:
         raise InvalidInput("gfx950 Muse decode KV format differs from the prepared workspace")
@@ -215,7 +265,7 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     if workspace._op_weights.get(layer) is not weights:
         if order:
             raise InvalidInput("the gfx950 Muse decode weights differ from the prepared layer")
-        workspace.add_layer(layer, weights.packed, full=weights.full)
+        workspace.add_layer(layer, weights.packed, full=weights.full, bf16=weights.bf16)
         workspace._op_weights[layer] = weights
     if rows > 1 and pages.stride(0) % 16:
         if workspace._tables is None or workspace._tables.shape[-1] < pages.shape[1]:
@@ -223,7 +273,7 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     residual, activation = workspace.launch(layer, stream, x, seq_lens=lengths, k_cache=meta["k_cache"],
                                             v_cache=meta["v_cache"], page_table=pages, write_slots=slots, rows=rows,
                                             whole_rows=whole_rows, out=new_stream, attn_out=out,
-                                            cos_sin=meta["cos_sin"])
+                                            cos_sin=meta["cos_sin"], final_norm=bool(pre_norm_bf16))
     if finish_step:
         workspace.end_step()
         workspace._next_layer = 0

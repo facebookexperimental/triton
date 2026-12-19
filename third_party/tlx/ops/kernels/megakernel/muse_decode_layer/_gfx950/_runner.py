@@ -8,13 +8,13 @@ import logging
 
 import torch
 
+from . import bf16_experts
 from .experts import prepare, prepared_layout, slice_shapes
+from .kernels.muse_spark.widths import MAX_ROWS, WIDTHS, mirrors_residual
 from .packing import HIDDEN, OWNED, WORLD, LayerWeights
 
 logger = logging.getLogger(__name__)
 
-WIDTHS = (1, 2, 4, 8, 16)  # the rows a served step pads to; any rows up to MAX_ROWS also launch
-MAX_ROWS = 16
 PAGE_SIZE = 16
 # SGLang passes the model's 2048 span as 2047 to AITER decode, which includes the new key in that span.
 WINDOW = 2047
@@ -130,27 +130,32 @@ def _kernels():
 
 
 def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights, *, rank: int, full: bool, rows: int,
-                whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
-                kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False):
+                whole_rows: int, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
+                kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False, bf16_experts: bool = False):
     """One layer launch on the current stream: the operands as the kernel reads them (``Runner.launch`` derives
-    them from per-request inputs). ``h`` is this rank's FP32 ``[rows, 1024]`` residual columns, ``a`` the BF16
-    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32)."""
+    them from per-request inputs). ``h`` is the FP32 residual: whole ``[rows, 8192]`` rows where the launch mirrors
+    the residual (``widths.mirrors_residual``), else this rank's ``[rows, 1024]`` columns; ``a`` the BF16
+    ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32). ``whole_rows``: 0, 1, or 2 for
+    whole rows and the model's final norm (``layer.launch_layer``); ``bf16_experts``: ``weights.experts`` are BF16
+    column slices (``bf16_experts.build``)."""
     layer, _ = _kernels()
+    cols = None if mirrors_residual(rows) else slice(rank * OWNED, (rank + 1) * OWNED)
     attn_ops, moe_ops = weights.kernel_args(h=h, a=a, seq_len=seq_len, slot=slots, page_table=page_table,
                                             table_stride=table_stride, k_cache=k_cache, v_cache=v_cache, h_out=h_out,
-                                            a_out=a_out)
-    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, None, None, None,
-                              rank=rank, full=full, rows=rows, whole_rows=whole_rows, bf16_experts=False,
-                              compile_only=compile_only, kv_page=kv_page, window=window)
+                                            a_out=a_out, cols=cols)
+    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, rank=rank, full=full,
+                              rows=rows, whole_rows=whole_rows, bf16_experts=bf16_experts, compile_only=compile_only,
+                              kv_page=kv_page, window=window)
 
 
-def scratch_pairs(max_rows: int = MAX_ROWS) -> int:
-    """Int64 mailbox entries for every launch of up to ``max_rows`` rows (both kinds of layer)."""
+def scratch_pairs() -> int:
+    """Int64 mailbox entries for every launch: each width in ``WIDTHS``, both attention kinds, both expert kinds."""
     layer, _ = _kernels()
     return max(
-        layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).scratch_pairs
+        layer.layer_plan(full, rows, bf16, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
-        for rows in range(1, max_rows + 1))
+        for bf16 in (False, True)
+        for rows in WIDTHS)
 
 
 def _capturing() -> bool:
@@ -161,6 +166,7 @@ def _capturing() -> bool:
 class _Layer:
     weights: LayerWeights
     full: bool
+    bf16: bool = False  # BF16 experts (``bf16_experts``), else MXFP4
 
 
 class Runner:
@@ -195,59 +201,80 @@ class Runner:
             peer = PeerScratch(scratch_pairs(), rank, cpu_group, self.device)
         self.peer = peer
         self.step = torch.zeros(1, dtype=torch.int32, device=self.device)
-        # Residual hand-off by layer parity: a launch's outputs never alias its inputs.
+        # Residual hand-off by layer parity: a launch's outputs never alias its inputs. Launches that mirror the
+        # residual (widths.mirrors_residual: up to 8 rows) hand off whole rows, wider ones the rank's columns.
         self._own = torch.zeros(2, MAX_ROWS, OWNED, dtype=torch.float32, device=self.device)
+        mirror_rows = max(w for w in WIDTHS if mirrors_residual(w))
+        self._mirror = torch.zeros(2, mirror_rows, HIDDEN, dtype=torch.float32, device=self.device)
         self._attn = torch.zeros(2, MAX_ROWS, HIDDEN, dtype=torch.bfloat16, device=self.device)
         self._tables = None  # [2, MAX_ROWS, pages]: several requests' tables at a fixed row stride
         self._memo: dict = {}  # this step's derived inputs, made at their first launch
         self._compiled: set = set()
         self._caches: dict = {}
         self._jit_entries = None
+        # The layer whose whole-rows launches compute the model's final norm (a BF16 expert layer), or None.
+        self.final_norm_layer: int | None = None
 
     @property
     def scratch(self) -> torch.Tensor:
         return self.peer.scratch
 
-    def add_layer(self, layer_idx: int, weights: LayerWeights, *, full: bool) -> None:
-        """Register (or replace) layer ``layer_idx``'s packed weights; ``full``: a full-attention layer."""
+    def add_layer(self, layer_idx: int, weights: LayerWeights, *, full: bool, bf16: bool = False) -> None:
+        """Register (or replace) layer ``layer_idx``'s packed weights; ``full``: a full-attention layer; ``bf16``: its
+        experts are BF16 column slices (``bf16_experts.build``), else MXFP4 (``build_experts``)."""
         if not 0 <= layer_idx < LAYER_SLOTS - 1:
             raise ValueError(f"layer index {layer_idx} outside the mailbox tags' {LAYER_SLOTS - 1} slots")
-        self.layers[layer_idx] = _Layer(weights, bool(full))
+        self.layers[layer_idx] = _Layer(weights, bool(full), bool(bf16))
 
     def set_experts(self, layer_idx: int, experts: tuple) -> None:
-        """Attach ``build_experts``'s slices to a registered layer."""
-        lay = prepared_layout(self.world)
+        """Attach ``build_experts``'s slices (``bf16_experts.build``'s on a BF16 expert layer) to a registered
+        layer."""
+        entry = self.layers[layer_idx]
+        lay = (bf16_experts.prepared_layout if entry.bf16 else prepared_layout)(self.world)
         for t, (name, (shape, stride)) in zip(experts, lay.items()):
             if tuple(t.shape) != shape or t.stride() != stride:
                 raise ValueError(f"layer {layer_idx} {name}: {tuple(t.shape)} {t.stride()}, want {shape} {stride}")
-        entry = self.layers[layer_idx]
         entry.weights = dataclasses.replace(entry.weights, experts=tuple(experts))
 
     # ------------------------------------------------------------------ compiles
+    def _layer_variants(self, layer_idx: int, rows: int) -> set:
+        """Layer ``layer_idx``'s launch variants at ``rows`` rows: ``(full, bf16, rows, whole rows)``, whole rows 0
+        or 1, or 2 only (the final norm) on the final-norm layer. A launch that mirrors the residual
+        (``widths.mirrors_residual``) writes whole rows either way: one variant."""
+        entry = self.layers[layer_idx]
+        if layer_idx == self.final_norm_layer:
+            wholes = (2, )
+        else:
+            wholes = (True, ) if mirrors_residual(rows) else (True, False)
+        return {(entry.full, entry.bf16, rows, whole) for whole in wholes}
+
     def variants(self, rows: int) -> set:
-        """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``."""
-        if not 1 <= rows <= MAX_ROWS:
+        """Launch variants a step of ``rows`` rows can run: ``(full, bf16, rows, whole rows)``."""
+        if rows not in WIDTHS:
             return set()
-        kinds = {entry.full for entry in self.layers.values()}
-        return {(full, rows, whole) for full in kinds for whole in (True, False)}
+        return set().union(*(self._layer_variants(i, rows) for i in self.layers))
 
     def _compile(self, key: tuple, layer_idx: int | None = None, bound: bool = False) -> None:
-        full, rows, whole = key
+        full, bf16, rows, whole = key
         if layer_idx is None:
-            layer_idx = next(i for i, e in sorted(self.layers.items()) if e.full == full)
+            layer_idx = next(i for i in sorted(self.layers) if key in self._layer_variants(i, rows))
         w, dev = self.layers[layer_idx].weights, self.device
 
         def stand_in(dtype, stride=(1, )):
             return torch.zeros(64, dtype=dtype, device=dev).as_strided((1, ) * len(stride), stride)
 
-        experts = w.experts if bound and w.experts is not None else None
-        if experts is None:
+        # BF16 experts compile on the layer's slices when it has them: the w13 slices are exactly 2 GiB, and a storage
+        # over 2 GiB - 1 bytes changes the compile key on AMD (the buffer ops' reach).
+        experts = w.experts if (bound or bf16) and w.experts is not None else None
+        if experts is None and bf16:
+            experts = bf16_experts.stand_ins(self.world, dev)
+        elif experts is None:
             experts = tuple(stand_in(torch.uint8, stride) for _, stride in prepared_layout(self.world).values())
         k_cache, v_cache = self._caches.get(layer_idx) if bound and layer_idx in self._caches else (stand_in(
             self.kv[0]), stand_in(self.kv[0]))
         kernel = launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses,
                              dataclasses.replace(w, experts=experts), rank=self.rank, full=full, rows=rows,
-                             whole_rows=whole, h=stand_in(torch.float32), a=stand_in(torch.bfloat16),
+                             whole_rows=whole, bf16_experts=bf16, h=stand_in(torch.float32), a=stand_in(torch.bfloat16),
                              h_out=stand_in(torch.float32), a_out=stand_in(torch.bfloat16),
                              seq_len=stand_in(torch.int32), slots=stand_in(torch.int32),
                              page_table=stand_in(torch.int32), table_stride=TABLE_STRIDE, k_cache=k_cache,
@@ -287,8 +314,8 @@ class Runner:
         self._caches = dict(caches or {})
         before = self.jit_entries()
         for key in sorted(self._compiled):
-            for i, entry in sorted(self.layers.items()):
-                if entry.full == key[0]:
+            for i in sorted(self.layers):
+                if key in self._layer_variants(i, key[2]):
                     self._compile(key, i, bound=True)
         self._jit_entries = self.jit_entries()
         if self._jit_entries != before:
@@ -330,12 +357,12 @@ class Runner:
                k_cache: torch.Tensor, v_cache: torch.Tensor, page_table: torch.Tensor, write_slots: torch.Tensor,
                rows: int, positions: torch.Tensor | None = None, whole_rows: bool | None = None,
                out: torch.Tensor | None = None, cos_sin: torch.Tensor | None = None,
-               attn_out: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+               attn_out: torch.Tensor | None = None, final_norm: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Run layer ``layer_idx`` on ``rows`` one-token requests on the current stream.
 
         Args:
             residual: FP32 ``[rows, 8192]`` whole rows, or ``[rows, 1024]`` this rank's columns as a previous
-                launch with ``whole_rows=False`` returned them.
+                launch with ``whole_rows=False`` returned them. Launches of up to 8 rows take whole rows only.
             attn_input: BF16 ``[rows, 8192]``, this layer's normalized attention input.
             seq_lens: each request's key count including the new token (int32 or int64 ``[requests]``).
             k_cache, v_cache: the layer's caches ``[slots, 2, 64]`` in ``kv``'s format.
@@ -345,16 +372,19 @@ class Runner:
             whole_rows: write the residual's whole rows (default: unless layer ``layer_idx + 1`` is registered).
             out: where whole rows go (default: ``residual`` in place, when it holds whole rows).
             attn_out: where the next layer's attention input goes (default: a runner buffer, valid for two launches).
+            final_norm: return the model's final norm of the BF16-rounded residual instead of the next attention
+                input (whole rows, on ``final_norm_layer`` only).
 
-        Returns ``(residual, next attention input)``: the residual is whole rows, or this rank's columns to pass
-        to the next launch. Per-step inputs derived from ``seq_lens``, ``page_table`` and ``write_slots`` are made
+        Returns ``(residual, next attention input)``: the residual is whole rows (with ``whole_rows=False`` up to 8
+        rows, a runner buffer valid for two launches), or past 8 rows without ``whole_rows`` this rank's columns, to
+        pass to the next launch. Per-step inputs derived from ``seq_lens``, ``page_table`` and ``write_slots`` are made
         once a step (keyed by the tensors) and reused by the step's other launches until ``end_step``.
         """
         del positions
         if layer_idx not in self.layers:
             raise KeyError(f"layer {layer_idx} is not registered")
-        if not 1 <= rows <= MAX_ROWS:
-            raise ValueError(f"{rows} rows: a launch takes 1 to {MAX_ROWS} one-token requests")
+        if rows not in WIDTHS:
+            raise ValueError(f"{rows} rows: a launch takes one of {WIDTHS} one-token requests")
         entry = self.layers[layer_idx]
         if entry.weights.experts is None:
             raise RuntimeError(f"layer {layer_idx} has no expert slices (Runner.set_experts)")
@@ -362,17 +392,33 @@ class Runner:
         if residual.dtype != torch.float32 or residual.shape[0] != rows or residual.shape[1] not in (HIDDEN, OWNED):
             raise ValueError(f"residual {residual.dtype} {tuple(residual.shape)}: want FP32 [{rows}, 8192 or 1024]")
         whole = (layer_idx + 1 not in self.layers) if whole_rows is None else bool(whole_rows)
+        if final_norm and (not whole or layer_idx != self.final_norm_layer):
+            raise ValueError(f"layer {layer_idx}: the final norm takes whole rows on the final-norm layer "
+                             f"({self.final_norm_layer})")
         parity = layer_idx & 1
-        if residual.shape[1] == OWNED and residual.is_contiguous():
+        if mirrors_residual(rows):
+            # A mirrored residual: whole rows in and out, and every rank forms the MoE input of all columns from them.
+            if residual.shape[1] != HIDDEN:
+                raise ValueError(f"residual {tuple(residual.shape)}: a launch of {rows} rows takes whole rows")
+            h_out = (out if out is not None else residual) if whole else self._mirror[parity, :rows]
+            if whole:
+                _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
             h = residual
+            if not residual.is_contiguous() or residual.data_ptr() == h_out.data_ptr():
+                # A copy of the rows in: the launch writes the residual in place.
+                h = self._mirror[parity ^ 1, :rows]
+                h.copy_(residual)
         else:
-            h = self._own[parity ^ 1, :rows]
-            h.copy_(residual[:, self.rank * OWNED:(self.rank + 1) * OWNED])
-        if whole:
-            h_out = out if out is not None else residual
-            _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
-        else:
-            h_out = self._own[parity, :rows]
+            if residual.shape[1] == OWNED and residual.is_contiguous():
+                h = residual
+            else:
+                h = self._own[parity ^ 1, :rows]
+                h.copy_(residual[:, self.rank * OWNED:(self.rank + 1) * OWNED])
+            if whole:
+                h_out = out if out is not None else residual
+                _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
+            else:
+                h_out = self._own[parity, :rows]
         a_out = self._attn[parity, :rows] if attn_out is None else attn_out
         if h_out.data_ptr() == h.data_ptr() or a_out.data_ptr() == attn_input.data_ptr():
             raise RuntimeError(f"layer {layer_idx}: outputs alias inputs (launch consecutive layers between hand-offs)")
@@ -383,9 +429,9 @@ class Runner:
         if cos_sin is not None and cos_sin is not weights.cos_sin:
             weights = dataclasses.replace(weights, cos_sin=cos_sin)
         launch_rows(self.scratch, self.step, layer_idx, self.peer.addresses, weights, rank=self.rank, full=entry.full,
-                    rows=rows, whole_rows=whole, h=h, a=attn_input, h_out=h_out, a_out=a_out, seq_len=seq_len,
-                    slots=slots, page_table=table, table_stride=stride, k_cache=k_cache, v_cache=v_cache,
-                    kv_page=self.kv[1], window=self.window)
+                    rows=rows, whole_rows=2 if final_norm else whole, h=h, a=attn_input, h_out=h_out, a_out=a_out,
+                    seq_len=seq_len, slots=slots, page_table=table, table_stride=stride, k_cache=k_cache,
+                    v_cache=v_cache, kv_page=self.kv[1], window=self.window, bf16_experts=entry.bf16)
         return h_out, a_out
 
     def end_step(self) -> None:
