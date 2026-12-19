@@ -1190,6 +1190,98 @@ def test_residual_hand_off_chain():
     _spawn(_chain_worker, _WORLD, timeout_s=1200)
 
 
+# --- A multi-layer chain against the reference's own chain ----------------------------------------------------------
+
+# The chain's layers: sliding, full, sliding (as SGLang interleaves them), each with its own weights.
+_CHAIN_KINDS = {1: False, 2: True, 3: False}
+_CHAIN_WIDTHS = (1, 8, 16)
+# Cosine bound of each layer's whole residual rows and next attention input against the reference's chain. The
+# kernel and the reference sum in different orders, so a few BF16 values differ in the last bit after the first
+# layer. Every later layer quantizes its expert input to MXFP4 (E2M1 with a power-of-two scale every 32 values): a
+# last-bit change of a value next to a rounding midpoint moves its code by one level, up to a third of the value
+# (4 to 6). Those flips, not the kernel's roundings, set the error after layer 1; it grows with each layer but stays
+# a small share of the rows' norm.
+_CHAIN_COS = 0.999
+
+
+def _reference_layer(weights, h, a, batch, k_cache, v_cache, *, full, rank):
+    """``(h_out, a_out, near_ties)``: one layer of the reference from its own previous layer's rows (no kernel value
+    enters), with the K / V rows written into ``k_cache`` / ``v_cache``. ``near_ties``: the rows whose 8th and 9th
+    biased scores are within ``_ROUTE_TOLERANCE`` of each other, where the kernel may pick the other expert."""
+    z = _attention(weights, a, batch.lengths, batch.slots.long(), batch.page_table, k_cache, v_cache, full=full,
+                   window=_WINDOW)
+    h1 = torch.cat(_rank_gather(_attention_residual(weights, z, h, rank=rank)), dim=-1)
+    ids, scores, biased = _route_reference(weights, h1, rank=rank)
+    edge = biased.topk(_TOP_K + 1, dim=-1).values
+    near_ties = ((edge[:, _TOP_K - 1] - edge[:, _TOP_K]).abs() <= _ROUTE_TOLERANCE * edge[:, _TOP_K - 1].abs())
+    selected = scores.gather(1, ids)
+    route_weights = selected / (selected.sum(dim=-1, keepdim=True) + 1e-15)
+    experts = _expert_reference(weights, _pool_reference(weights, h1, rank=rank), ids)
+    h_out, a_out = _ffn_tail(weights, h1, experts, route_weights)
+    return h_out, a_out, near_ties
+
+
+def _reference_chain_worker(rank, world, port):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    layers = {}
+    for i, full in _CHAIN_KINDS.items():
+        logical, stored = _layer_weights(device, rank, _SEED + 10 * i)
+        layers[i] = (logical, ops.muse_decode_monokernel_weights(stored, full=full))
+        del stored
+    failures, report = [], []
+    for width in _CHAIN_WIDTHS:
+        batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width)
+        caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in layers}
+        ref_caches = {i: tuple(t.clone() for t in pair) for i, pair in caches.items()}
+        ws.prepare({i: packed
+                    for i, (_, packed) in layers.items()}, caches=caches, max_pages=batch.page_table.shape[1],
+                   shapes=(width, ))
+        _advance(cpu_group)
+        stream, x = batch.h.clone(), batch.a.clone()
+        ref_h, ref_a = batch.h.clone(), batch.a.clone()
+        skipped = torch.zeros(width, dtype=torch.bool, device=device)
+        positions = batch.seq_len.long() - 1
+        for i, full in _CHAIN_KINDS.items():
+            logical, packed = layers[i]
+            new = torch.empty_like(stream)
+            x, stream = ops.muse_decode_monokernel(x, stream, packed, ws, i, positions=positions, new_stream=new,
+                                                   out=torch.empty_like(x), cos_sin=logical["cos_sin"],
+                                                   **batch.meta(*caches[i]))
+            ref_h, ref_a, ties = _reference_layer(logical, ref_h, ref_a, batch, *ref_caches[i], full=full, rank=rank)
+            torch.cuda.synchronize()
+            # A near tie on any rank's view of a row: the row's later layers may follow another expert.
+            skipped |= ties
+            keep = ~skipped
+            label = f"d{width} layer {i} ({'full' if full else 'sliding'})"
+            if not bool(keep.any()):
+                failures.append(f"{label}: every row has a near-tie route")
+                break
+            for name, got, want in (("h_out", stream, ref_h), ("a_out", x, ref_a)):
+                cos = _min_cos(got[keep], want[keep])
+                diff = float((got[keep].float() - want[keep].float()).abs().amax())
+                report.append(f"{label} {name}: min cosine {cos:.7f}, max |diff| {diff:.4g}")
+                if not cos >= _CHAIN_COS:
+                    failures.append(f"{label}: {name} cosine {cos:.7f} < {_CHAIN_COS}")
+            failures += [f"{label}: {f}" for f in _replicated((("h_out", _bits(stream)), ("a_out", _bits(x))))]
+        if int(skipped.sum()):
+            report.append(f"d{width}: {int(skipped.sum())} rows skipped after a near-tie route")
+    if rank == 0:
+        print("\n".join(report))
+    _finish(ws, cpu_group, failures, "chain against the reference")
+
+
+@requires_tp8
+def test_layer_chain_matches_the_reference_chain():
+    """Three layers (sliding, full, sliding; each its own weights) at widths 1, 8 and 16, whole rows handed from each
+    layer to the next, against the reference run as a chain of its own: each reference layer takes the previous
+    reference layer's rows, so an error in one layer reaches every later one, as in serving. After every layer, the
+    whole residual rows and the next attention input are within ``_CHAIN_COS`` (cosine, per row) of the reference's,
+    and every rank holds the same bits. A row whose route is a near tie (its 8th and 9th biased scores within
+    ``_ROUTE_TOLERANCE``) in some layer is left out from that layer on: the kernel may pick the other expert there."""
+    _spawn(_reference_chain_worker, _WORLD, timeout_s=1800)
+
+
 def _expert_override(device, rank):
     """The expert-count router: expert e scores the 32 hidden columns 32 e .. (no bias), so a row picks the 8 experts
     whose columns carry it."""
@@ -1318,6 +1410,76 @@ def test_graph_replays_need_no_host_state():
     gaps on every rank: the step counter advances on the device, so every replay gives the eager bits and the counter
     counts every step."""
     _spawn(_graph_worker, _WORLD, timeout_s=1200)
+
+
+# Widths a replay sequence alternates in one workspace: every move between them changes which mailbox words a launch
+# writes, so a word another width left behind would read as arrived if the re-arming missed it.
+_REPLAY_ORDER = (16, 1, 8, 2, 16, 4, 1, 16, 2, 8, 16)
+
+
+def _width_graph_worker(rank, world, port):
+    device, cpu_group = _init(rank, world, port)
+    ws = _workspace(device, cpu_group)
+    weights, stored = _layer_weights(device, rank, _SEED)
+    kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+    full = _make_batch(device, rank, _LENGTHS, _SEED)
+    caches = {i: (full.k_cache.clone(), full.v_cache.clone()) for i in kinds}
+    ws.prepare(kinds, caches=caches, max_pages=full.page_table.shape[1], shapes=sorted(set(_REPLAY_ORDER)))
+    steps = {}
+    for width in sorted(set(_REPLAY_ORDER)):
+        # The first ``width`` rows of one batch: every width writes its own rows' cache slots, so the widths' steps
+        # do not change each other's keys.
+        batch = dataclasses.replace(full, h=full.h[:width].clone(), a=full.a[:width].clone(),
+                                    lengths=full.lengths[:width], seq_len=full.seq_len[:width].clone(),
+                                    slots=full.slots[:width].clone(), page_table=full.page_table[:width].clone())
+        metas = {i: dict(batch.meta(*caches[i]), cos_sin=weights["cos_sin"]) for i in kinds}
+        stream = torch.empty_like(batch.h)
+
+        def eager(batch=batch, metas=metas, stream=stream):
+            stream.copy_(batch.h)
+            return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas)]
+
+        steps[width] = SimpleNamespace(batch=batch, metas=metas, stream=stream, ref=eager())
+    _advance(cpu_group)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for s in steps.values():
+            _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False)
+    torch.cuda.current_stream().wait_stream(side)
+    for s in steps.values():
+        s.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(s.graph):
+            s.out = _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False)
+    start = int(ws.step.item())
+    rng = random.Random(rank)
+    failures = []
+    for n, width in enumerate(_REPLAY_ORDER):
+        s = steps[width]
+        stream, x = s.out
+        s.stream.copy_(s.batch.h)
+        x.zero_()
+        # Rank skew: each rank starts its replay after its own host delay, up to 2 ms.
+        time.sleep(rng.random() * 0.002)
+        s.graph.replay()
+        torch.cuda.synchronize()
+        if not _same([_bits(stream), _bits(x)], s.ref):
+            failures.append(f"replay {n} (width {width}, after width {_REPLAY_ORDER[n - 1] if n else None}) gives "
+                            f"other bits than the eager step")
+    if int(ws.step.item()) != start + len(_REPLAY_ORDER):
+        failures.append(f"the step counter moved from {start} to {int(ws.step.item())} in {len(_REPLAY_ORDER)} replays")
+    for s in steps.values():
+        del s.graph
+    _finish(ws, cpu_group, failures, "graph replays across widths")
+
+
+@requires_tp8
+def test_graph_replays_alternate_widths():
+    """One workspace prepared for widths 1, 2, 4, 8 and 16 with a sliding and a full layer, a CUDA graph of one adapter
+    step at each width, replayed in an order that moves between narrow and wide launches (``_REPLAY_ORDER``), each
+    rank after its own random host delay: every replay gives the eager step's bits for its width, so no zero-sentinel
+    word that a launch of another width left behind reads as arrived, and the counter counts every step."""
+    _spawn(_width_graph_worker, _WORLD, timeout_s=1800)
 
 
 def _wrap_worker(rank, world, port):
