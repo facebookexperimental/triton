@@ -33,7 +33,32 @@ def _get_num_sms():
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
-def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
+# The SPLIT_K values of the full autotune space.
+_SPLIT_K_CHOICES = (1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 19, 24)
+
+
+def wave_fill_split_k(mn_tiles, k_tiles, num_sms, min_split):
+    """SPLIT_K >= min_split that best fills the last wave, keeping >= 4 K tiles per split.
+
+    A larger split must fill >3% more of its last wave than the current pick.
+    """
+    best, best_fill = min_split, 0.0
+    for sk in _SPLIT_K_CHOICES:
+        if sk < min_split:
+            continue
+        if k_tiles // sk < 4:
+            break
+        # An empty last split deadlocks the kernel.
+        if math.ceil(k_tiles / sk) * (sk - 1) >= k_tiles:
+            continue
+        ctas = mn_tiles * sk
+        fill = ctas / (math.ceil(ctas / num_sms) * num_sms)
+        if fill > best_fill * 1.03:
+            best, best_fill = sk, fill
+    return best
+
+
+def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None, modeled=False):
     """
     Select optimal GEMM config based on problem shape characteristics.
 
@@ -45,6 +70,8 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
     Args:
         M, N, K: GEMM dimensions (A is MxK, B is KxN, C is MxN)
         num_sms: Number of SMs on the GPU (default 148 for B200)
+        modeled: also take the modeled tiles and tail splits (`_modeled_config`) and the wider tall-M rule;
+            tlx.ops does, the torchTLX template (which has no TAIL_SPLIT) does not.
         invariance: resolved BitwiseInvarianceSpec; a fixed schedule disables
             the M/N-dependent split-K branches so the reduction stays uniform.
 
@@ -82,6 +109,48 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
     # Shape-characteristic config selection
     # ==========================================================================
 
+    # Modeled tiles (`_modeled_config`). Long K over at most a few waves: the best of all candidates, with the
+    # tiles past the last whole wave split along K (1024 x 5120 x 81920 on GB300: 0.87x -> 1.03x aten). Large
+    # outputs over K >= 1024: the 2-CTA 256x256 or 128x256 tile (81920 x 6144 x 1024: 0.98x -> 1.11x aten).
+    pair_tiles = math.ceil(M / 256) * 2 * math.ceil(N / 256)
+    # Small outputs need K >= 32K to amortize the split partials' reduction, and the large-output rule covers the
+    # measured K = 1024 and M = 1024 shapes (1152 x 12800 x 2048 regressed).
+    if (modeled and fixed is None and not is_tall_m and K >= 4096 and M > 128 and M * N > 65536
+            and (M * N >= 1 << 19 or K >= 1 << 15) and pair_tiles < _LONG_K_MAX_WAVES * num_sms):
+        return _modeled_config(M, N, K, num_sms)
+    if (modeled and fixed is None and K >= 1024 and M >= 1024 and N >= 1024 and (K <= 1024 or M <= 1024)
+            and pair_tiles >= num_sms):
+        return _modeled_config(M, N, K, num_sms, tiles=_MODELED_TILES[:2])
+    # 64 < M <= 96 over a huge K: 64x128 tiles with their K split to fill the GPU (96 x 624 x 262144 on GB300:
+    # 0.72x -> 0.98x aten with L2 flushed; 96 x 320 x 262144 unchanged). M <= 64 keeps the small-M rule below.
+    if modeled and fixed is None and 64 < M <= 96 and K >= 3 << 16:
+        tiles = math.ceil(M / 64) * math.ceil(N / 128)
+        return {
+            "BLOCK_SIZE_M": 64,
+            "BLOCK_SIZE_N": 128,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": select_group_size_m(M, N, 64),
+            "NUM_SMEM_BUFFERS": 8,
+            "NUM_TMEM_BUFFERS": 2,
+            "NUM_MMA_GROUPS": 1,
+            "EPILOGUE_SUBTILE": 2,
+            "NUM_CTAS": 1,
+            "SPLIT_K": 1,
+            "INTERLEAVE_EPILOGUE": 0,
+            "TAIL_SPLIT": pick_tail_split(tiles, math.ceil(K / 64), num_sms, unit_cost=_SMALL_OUTPUT_UNIT_COST_K_TILES),
+            "ctas_per_cga": None,
+            "pre_hook": matmul_tma_set_block_size_hook,
+        }
+
+    # Tall-M over K >= 1024 is compute-bound: the modeled tiles beat the fixed 2-CTA 256-row tiles below, whose
+    # coarse waves leave SMs idle (12800 x 1024 x 2304 on GB300: 0.76x -> 0.97x aten).
+    if modeled and fixed is None and is_tall_m and is_gpu_saturated and K >= 1024:
+        cfg = _modeled_config(M, N, K, num_sms)
+        if cfg["NUM_CTAS"] == 2 and cfg["BLOCK_SIZE_M"] == 256 and cfg["TAIL_SPLIT"] <= 1 and K > 2 * N:
+            # The fixed rule's 128-deep K steps for this tile (147456 x 256 x 1024: 5% faster than 64-deep).
+            cfg.update(BLOCK_SIZE_K=128, NUM_SMEM_BUFFERS=2)
+        return cfg
+
     # Characteristic 1: Tall-M shapes benefit from 2-CTA B-tile sharing
     # When M >> N, adjacent M-tiles can share B via 2-CTA clusters
     # Use arithmetic intensity to select tile shape, and K size to select BLOCK_K
@@ -89,6 +158,42 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
         arithmetic_intensity = K / max(min(M, N), 1)
         # For low arithmetic intensity (memory-bound), use narrower tiles with larger BLOCK_K
         if arithmetic_intensity <= 1.5:
+            if modeled:
+                # Short K: 256-wide N tiles cut the reads of A. Take them from N = 512 (262144 x 1360 x 192 on
+                # GB300: 0.85x -> 1.03x aten), and below when N pads with <= 25% waste, unless they span under 3
+                # waves and their coarser waves cost more than 128-wide tiles' (12800 x 1024 x 1152: 0.90x -> 0.82x).
+                waves = num_sms // 2 * 2
+                rows = _padded_num_pid_m(M, 256, 2)
+                wide_tiles = rows * math.ceil(N / 256)
+                wide_waves = _waves_cost(wide_tiles, 1, waves, 1) * 2 / _MODELED_TILES[0][9]
+                narrow_waves = _waves_cost(rows * math.ceil(N / 128), 1, waves, 1) / _MODELED_TILES[2][9]
+                # Over many rows and K <= 256 the A reads they save outweigh more padding (2617290 x 384 x 128: 20%
+                # faster; at K = 384 2-5% slower, and 83117 x 384 x 384 4% slower).
+                wide = (256 <= N and K <= 2048
+                        and (N >= 512 or math.ceil(N / 256) * 256 <= 1.25 * N or (rows >= 512 and K <= 256))
+                        and (wide_tiles >= 3 * waves or wide_waves <= narrow_waves))
+            else:
+                # Short K, N <= 768: 256-wide N tiles read A at most 3 times; take them when N pads with <= 25% waste.
+                wide = 256 <= N <= 768 and K <= 512 and math.ceil(N / 256) * 256 <= 1.25 * N
+            if wide:
+                return {
+                    "BLOCK_SIZE_M": 256,
+                    "BLOCK_SIZE_N": 256,
+                    "BLOCK_SIZE_K": 64,
+                    "GROUP_SIZE_M": select_group_size_m(M, N, 256, num_ctas=2),
+                    "NUM_SMEM_BUFFERS": 4,
+                    "NUM_TMEM_BUFFERS": 1,
+                    "NUM_MMA_GROUPS": 2,
+                    "EPILOGUE_SUBTILE": 4,
+                    "NUM_CTAS": 2,
+                    "SPLIT_K": 1,
+                    # Its single TMEM buffer exposes each tile's epilogue; up to K = 256, where the epilogue dominates,
+                    # interleaving it over the two MMA groups hides part (262144 x 624 x 96 on GB300: 4% faster; over
+                    # longer K it costs 2-5%).
+                    "INTERLEAVE_EPILOGUE": 1 if modeled and K <= 256 else 0,
+                    "ctas_per_cga": (2, 1, 1),
+                    "pre_hook": matmul_tma_set_block_size_hook,
+                }
             return {
                 "BLOCK_SIZE_M": 256,
                 "BLOCK_SIZE_N": 128,
@@ -136,10 +241,16 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
                     "EPILOGUE_SUBTILE": 4,
                     "NUM_CTAS": 2,
                     "SPLIT_K": 1,
-                    "INTERLEAVE_EPILOGUE": 1,
+                    # Interleaving pays only where the epilogue dominates (204800 x 256 x 512: 4% slower with it).
+                    "INTERLEAVE_EPILOGUE": 1 if not modeled or K <= 256 else 0,
                     "ctas_per_cga": (2, 1, 1),
                     "pre_hook": matmul_tma_set_block_size_hook,
                 }
+
+    # The other shapes over M > 128 take the modeled tiles too: they beat the split-K and 1-CTA 256x256 rules below
+    # (1152 x 2048 x 1024: 0.38x -> 1.00x aten on GB300). K <= 128 keeps the rules (1152 x 12800 x 32: 13% slower).
+    if modeled and fixed is None and M > 128 and N >= 128 and K > 128:
+        return _modeled_config(M, N, K, num_sms)
 
     split_k_fills_no_sms = False
 
@@ -149,12 +260,14 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
         mn_product = M * N
         is_large_output = mn_product >= 1_000_000  # ~1M elements in output
 
+        is_small_m = not is_large_output and M <= 96
         if is_large_output:
             block_m, block_n, block_k = 256, 128, 64
-            k_tiles = math.ceil(K / block_k)
+        elif is_small_m:
+            block_m, block_n, block_k = 64, 64, 128
         else:
             block_m, block_n, block_k = 128, 64, 128
-            k_tiles = math.ceil(K / block_k)
+        k_tiles = math.ceil(K / block_k)
 
         split_k = 1
         # Prefer lower Split-K values that still provide enough parallelism
@@ -162,6 +275,9 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
             if k_tiles >= sk and k_tiles // sk >= 4:
                 split_k = sk
                 break
+        if not is_large_output and split_k > 1:
+            # A small output leaves most SMs idle at SPLIT_K <= 8; split K until the CTAs fill the last wave.
+            split_k = wave_fill_split_k(math.ceil(M / block_m) * math.ceil(N / block_n), k_tiles, num_sms, split_k)
         # 256x128 tiles can fill the GPU where 256x256 tiles do not. Splitting K
         # then adds a pass over fp32 partials without occupying idle SMs.
         split_k_fills_no_sms = (split_k > 1 and is_large_output
@@ -185,19 +301,26 @@ def get_heuristic_config(M, N, K, num_sms=148, *, invariance=None):
                     "pre_hook": matmul_tma_set_block_size_hook,
                 }
             else:
-                # Smaller output: narrower tiles
+                # Smaller output: narrower tiles. tlx.ops splits K with a tail split instead, whose compact partials
+                # reduce faster (32 x 320 x 262144 on GB300: 47 us with 150 split-K CTAs, 37 us with 150 tail units).
+                tail_split = 0
+                if modeled:
+                    tail_split = pick_tail_split(
+                        math.ceil(M / block_m) * math.ceil(N / block_n), k_tiles, num_sms,
+                        unit_cost=_SMALL_OUTPUT_UNIT_COST_K_TILES)
                 return {
                     "BLOCK_SIZE_M": block_m,
                     "BLOCK_SIZE_N": block_n,
                     "BLOCK_SIZE_K": block_k,
                     "GROUP_SIZE_M": select_group_size_m(M, N, block_m),
-                    "NUM_SMEM_BUFFERS": 4,
+                    "NUM_SMEM_BUFFERS": 6 if is_small_m else 4,
                     "NUM_TMEM_BUFFERS": 3,
-                    "NUM_MMA_GROUPS": 2,
+                    "NUM_MMA_GROUPS": 1 if is_small_m else 2,
                     "EPILOGUE_SUBTILE": 1,
                     "NUM_CTAS": 1,
-                    "SPLIT_K": split_k,
-                    "INTERLEAVE_EPILOGUE": 1,
+                    "SPLIT_K": 1 if modeled else split_k,
+                    "INTERLEAVE_EPILOGUE": 0 if is_small_m else 1,
+                    "TAIL_SPLIT": tail_split,
                     "ctas_per_cga": None,
                     "pre_hook": matmul_tma_set_block_size_hook,
                 }
@@ -486,6 +609,274 @@ def _workspace_rows_per_split(M, BLOCK_SIZE_M, NUM_CTAS):
     return _padded_num_pid_m(M, BLOCK_SIZE_M, NUM_CTAS) * BLOCK_SIZE_M
 
 
+def _tail_plan(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, NUM_CTAS, num_sms):
+    """(full tiles, tail tiles) of a TAIL_SPLIT launch; mirrors `_tail_unit`.
+
+    The tiles that do not fill a whole wave of resident CTAs form the tail.
+    """
+    num_mn_tiles = _padded_num_pid_m(M, BLOCK_SIZE_M, NUM_CTAS) * triton.cdiv(N, BLOCK_SIZE_N)
+    num_tail = num_mn_tiles % (num_sms // NUM_CTAS * NUM_CTAS)
+    return num_mn_tiles - num_tail, num_tail
+
+
+# Per-unit cost of a tail split in K-tile times: the fp32 partial store, the pipeline refill and the reduction.
+_TAIL_UNIT_COST_K_TILES = 4
+# A small output (under 1M elements) over a huge K runs few rounds of short units, where each unit's pipeline fill,
+# exposed fp32 store and reduction share cost about 16 K tiles: fit to the GB300 winners of 192..1024 x
+# 256..1792 x 121856..308743 (1024 x 768 x 121856: 6 splits 0.98x aten, 19 splits 0.85x; 512 x 1536 x 308743:
+# 19 splits ahead of 6).
+_SMALL_OUTPUT_UNIT_COST_K_TILES = 16
+# A wave that keeps a fraction f of the SMs busy takes max(f, this) of a full wave: under the power cap the busy
+# SMs clock higher, but not enough to make a sparse wave cheap. Fit on GB300 to 1024 x N x K shapes, e.g. 40 tail
+# tiles of 152 (N = 6144, f = 0.26) cost about half a wave, and 80 (f = 0.53) cost their share. A lone partial wave
+# costs more (2304 x 1024 x 33792: 72 unsplit tiles of 152 run 15% slower than split K).
+_PARTIAL_WAVE_FLOOR = 0.5
+_LONE_WAVE_FLOOR = 0.6
+# A short kernel does not reach the power cap and streams its operands from HBM (tritonbench flushes L2), so idle
+# SMs cost closer to their share: 1024 x 3072 x 12288 (~60 us) runs 18% faster with its 96 lone tiles split 3 ways.
+_SHORT_KERNEL_FLOP = 2.25e11  # ~150 us at the power-capped GB300 rate
+_SHORT_PARTIAL_WAVE_FLOOR = 0.6
+_SHORT_LONE_WAVE_FLOOR = 0.85
+# The tail reduction runs after the GEMM (1024 x 3072 x 14336: 6.7 us, 512 x 256 x 204800: 3.9 us, partly hidden by
+# its PDL launch), which a short kernel cannot amortize. Charged at 3 us: 5 us also unsplit the 8-tile tail of 2304 x
+# 17408 x 2048 (3% slower). Modeled times are microseconds at these per-SM bf16 MMA rates (power-capped, and below
+# the cap).
+_TAIL_REDUCE_US = 3.0
+_SM_FLOPS = 10e12
+_SHORT_SM_FLOPS = 13e12
+
+
+def _waves_cost(num_mn_tiles, k_tiles, waves, split, short=False, unit_cost=_TAIL_UNIT_COST_K_TILES):
+    """Makespan in whole-K tile waves when the tiles past the last whole wave are split `split` ways along K."""
+    full, tail = divmod(num_mn_tiles, waves)
+    if tail == 0:
+        return full
+    if split == 1:
+        if short:
+            floor = _SHORT_PARTIAL_WAVE_FLOOR if full else _SHORT_LONE_WAVE_FLOOR
+        else:
+            floor = _PARTIAL_WAVE_FLOOR if full else _LONE_WAVE_FLOOR
+        return full + max(floor, tail / waves)
+    rounds = math.ceil(tail * split / waves)
+    return full + rounds * (math.ceil(k_tiles / split) + unit_cost) / k_tiles
+
+
+def pick_tail_split(num_mn_tiles, k_tiles, num_sms, num_ctas=1, max_split=64, short=False,
+                    unit_cost=_TAIL_UNIT_COST_K_TILES, split_cost=0.0):
+    """Splits per tail tile that minimize the makespan (`_waves_cost`, plus `split_cost` waves when split); 1 when
+    splitting does not pay."""
+    waves = num_sms // num_ctas * num_ctas
+    best = 1
+    best_cost = _waves_cost(num_mn_tiles, k_tiles, waves, 1, short, unit_cost)
+    for s in range(2, min(max_split, k_tiles // 4) + 1):
+        cost = _waves_cost(num_mn_tiles, k_tiles, waves, s, short, unit_cost) + split_cost
+        if cost < best_cost:
+            best, best_cost = s, cost
+    return best
+
+
+# (BLOCK_M, BLOCK_N, BLOCK_K, NUM_CTAS, SMEM buffers, SMEM buffers with a tail split, TMEM buffers, MMA groups, epilogue
+# subtile, relative MMA efficiency, its efficiency on small outputs, needs a whole wave, interleaved epilogue, most
+# rounds) of the modeled candidates. The efficiency is per output element against 2-CTA 128x256, measured on GB300 with
+# whole waves: 2-CTA 256x256 (two MMA groups, 1024 x 75264 x 6144 and the K = 1024 shapes of sm100_2) runs at 1.02-1.07x
+# of it, 2-CTA 128x128 (1024 x 6144 x 81920) at 0.92x, counted as 0.85x since it lost to 2-CTA 128x256 on 1024 x 6144 x
+# 6144 and 1024 x 1536 x 14336. On small outputs (under 512K elements, huge K) 2-CTA 128x128 keeps up better (0.93x):
+# 256 x 512 x 204800 runs 11% faster with it than with 2-CTA 128x256, while 384 x 2048 x 40358 runs 8% slower. 2-CTA
+# 256x256 needs a whole wave and, unsplit, a few: under a wave it trails 2-CTA 128x256 even when split (1024 x 5120 x
+# 81920: 0.96x vs 1.03x aten), and unsplit over 1.5 waves (1024 x 14336 x 3072: 0.93x vs 0.99x). 2-CTA 128x192 (0.93x:
+# 4608 x 33792 x 4096, 4096 x 17408 x 4608) fills one unsplit wave where 128x256 tiles leave it short (1024 x 3072 x
+# 12288: 4% faster than 128x256 split 3 ways with its reduction). The 1-CTA 128-row tiles do not pad M to a 256-row pair
+# (4608 x 33792 x 4096: 128x256 0.90x, 128x128 0.80x; 384 x 3328 x 47224 runs 20% faster on 1-CTA 128x256 than on 2-CTA
+# 128x256 padded to 512 rows). 1-CTA 256x256 never splits (SMEM buffers with a tail split 0) and, with a most-rounds
+# limit, takes at most that many rounds of tiles and an M that fills its rows: there it runs 3-6% ahead of 2-CTA 128x256
+# (256 x 73728 x 2048, 2304 x 16384 x 4096), while its single TMEM buffer exposes every round's epilogue (2304 x 33792 x
+# 2048, 8 rounds: 24% behind) and a half-empty row costs more than it counts (1152 x 12800 x 2048: 14% behind 1-CTA
+# 128x256).
+_MODELED_TILES = (
+    (256, 256, 64, 2, 4, 3, 1, 2, 4, 1.04, 1.04, True, 0, 0),
+    (128, 256, 64, 2, 5, 5, 2, 1, 8, 1.0, 1.0, False, 0, 0),
+    (256, 128, 64, 1, 4, 4, 2, 2, 4, 0.95, 0.95, False, 0, 0),
+    (128, 128, 64, 2, 8, 8, 2, 1, 4, 0.85, 0.93, False, 0, 0),
+    (128, 192, 64, 2, 6, 6, 2, 1, 4, 0.93, 0.93, False, 0, 0),
+    (128, 256, 64, 1, 4, 4, 2, 1, 8, 0.90, 0.90, False, 0, 0),
+    (128, 128, 64, 1, 6, 6, 2, 1, 4, 0.80, 0.93, False, 0, 0),
+    (256, 256, 64, 1, 3, 0, 1, 2, 4, 1.03, 1.03, False, 1, 4),
+)
+# Waves of 2-CTA 128x256 tiles up to which long-K shapes take a `_MODELED_TILES` config.
+_LONG_K_MAX_WAVES = 3
+
+
+def _modeled_config(M, N, K, num_sms, tiles=_MODELED_TILES):
+    """The candidate tile, and its tail split, with the least modeled time (`_waves_cost`)."""
+    best = None
+    short = 2 * M * N * K < _SHORT_KERNEL_FLOP
+    unit_cost = _SMALL_OUTPUT_UNIT_COST_K_TILES if M * N < 1 << 20 else _TAIL_UNIT_COST_K_TILES
+    small = M * N < 1 << 19
+    for candidate in tiles:
+        (bm, bn, bk, num_ctas, smem, smem_split, tmem, groups, subtile, efficiency, small_eff, whole_wave, interleave,
+         max_rounds) = candidate
+        if small:
+            efficiency = small_eff
+        num_tiles = _padded_num_pid_m(M, bm, num_ctas) * math.ceil(N / bn)
+        waves = num_sms // num_ctas * num_ctas
+        if whole_wave and num_tiles < waves:
+            continue
+        if max_rounds and (M % bm or num_tiles > max_rounds * waves):
+            continue
+        k_tiles = math.ceil(K / bk)
+        ktile_us = 2 * bm * bn * bk / (efficiency * (_SHORT_SM_FLOPS if short else _SM_FLOPS)) * 1e6
+        split = pick_tail_split(num_tiles, k_tiles, num_sms, num_ctas, short=short, unit_cost=unit_cost,
+                                split_cost=_TAIL_REDUCE_US / (k_tiles * ktile_us)) if smem_split else 1
+        if whole_wave and split == 1 and num_tiles * 2 < waves * 7:
+            continue
+        # All tiles in one unsplit wave: fewer tiles do not shorten it, so a 1-CTA 128-row tile gains nothing by not
+        # padding M and loses the B its 2-CTA twin shares, unless that twin needs a second wave (800 x 3584 x 294912:
+        # 8% behind 2-CTA 128x256; 1152 x 4096 x 2048: 1.37x ahead).
+        if (num_ctas == 1 and bm == 128 and split == 1 and num_tiles < waves
+                and _padded_num_pid_m(M, bm, 2) * math.ceil(N / bn) < num_sms // 2 * 2):
+            continue
+        waves_cost = _waves_cost(num_tiles, k_tiles, waves, split, short, unit_cost)
+        if max_rounds and num_tiles < waves:
+            # A lone wave of these tiles lasts about a whole tile time however few there are.
+            waves_cost = max(waves_cost, _SHORT_LONE_WAVE_FLOOR)
+        cost = waves_cost * k_tiles * ktile_us + (_TAIL_REDUCE_US if split > 1 else 0)
+        if best is None or cost < best[0]:
+            best = (cost, {
+                "BLOCK_SIZE_M": bm,
+                "BLOCK_SIZE_N": bn,
+                "BLOCK_SIZE_K": bk,
+                "GROUP_SIZE_M": select_group_size_m(M, N, bm, num_ctas=num_ctas),
+                "NUM_SMEM_BUFFERS": smem_split if split > 1 else smem,
+                "NUM_TMEM_BUFFERS": tmem,
+                "NUM_MMA_GROUPS": groups,
+                "EPILOGUE_SUBTILE": subtile,
+                "NUM_CTAS": num_ctas,
+                "SPLIT_K": 1,
+                "INTERLEAVE_EPILOGUE": interleave,
+                "TAIL_SPLIT": split,
+                "ctas_per_cga": (num_ctas, 1, 1) if num_ctas > 1 else None,
+                "pre_hook": matmul_tma_set_block_size_hook,
+            })
+    return best[1]
+
+
+def _tail_workspace(nargs, M, N, BLOCK_M, BLOCK_N, NUM_CTAS, tail_split):
+    """Compact fp32 workspace of a TAIL_SPLIT launch: one BLOCK_M x BLOCK_N slot per tail unit."""
+    _, num_tail = _tail_plan(M, N, BLOCK_M, BLOCK_N, NUM_CTAS, nargs["NUM_SMS"])
+    rows = max(num_tail * tail_split, 1) * BLOCK_M
+    return torch.empty((rows, BLOCK_N), device=nargs["c_desc"].base.device, dtype=torch.float32)
+
+
+@triton.jit
+def _smid():
+    return tl.inline_asm_elementwise("mov.u32 $0, %smid;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _die_probe_kernel(buf, lat_ptr, smid_ptr, NADDR: tl.constexpr, REPS: tl.constexpr, STRIDE: tl.constexpr):
+    # A dependent chain of atomics on each address, staggered so no two programs share one. Atomics resolve at the
+    # address's home L2, so a program sees short latency on the addresses homed on its own die.
+    pid = tl.program_id(0)
+    smem = tlx.local_alloc((128, 64), tl.bfloat16, 12)  # one program per SM
+    tlx.local_store(tlx.local_view(smem, 0), tl.full((128, 64), 0.0, tl.bfloat16))
+    tl.store(smid_ptr + pid, _smid())
+    for j in range(NADDR):
+        a = (pid + j) % NADDR
+        off = a.to(tl.int64) * STRIDE
+        v = tl.atomic_add(buf + off, 1)
+        t0 = tlx.clock64()
+        # Each address depends on the previous result (v >> 62 is 0), so the atomics run one after another and t1 is
+        # read only after all but the last have returned.
+        for _ in range(REPS):
+            v = tl.atomic_add(buf + off + (v >> 62), 1)
+        t1 = tlx.clock64()
+        tl.store(lat_ptr + pid * NADDR + a, (t1 - t0) // REPS)
+
+
+@triton.jit
+def _placement_probe_kernel(smid_ptr):
+    smem = tlx.local_alloc((128, 64), tl.bfloat16, 12)  # one program per SM, like the GEMM
+    tlx.local_store(tlx.local_view(smem, 0), tl.full((128, 64), 0.0, tl.bfloat16))
+    tl.store(smid_ptr + tl.program_id(0), _smid())
+
+
+@functools.lru_cache(maxsize=None)
+def _sm_dies(device_index):
+    """Die of each SM, indexed by %smid, on a two-die GPU, or None when the SMs do not split into two clear groups.
+
+    GB300 dies take irregular runs of SMs that differ per GPU, so they are measured, not assumed.
+    """
+    naddr, reps, stride = 64, 16, 1 << 14
+    device = torch.device("cuda", device_index)
+    n = torch.cuda.get_device_properties(device).multi_processor_count
+    buf = torch.zeros(naddr * stride, dtype=torch.int64, device=device)
+    lat = torch.zeros(n, naddr, dtype=torch.int64, device=device)
+    smid = torch.full((n, ), -1, dtype=torch.int32, device=device)
+    _die_probe_kernel[(n, )](buf, lat, smid, NADDR=naddr, REPS=reps, STRIDE=stride, num_warps=1)
+    lat = lat.float().cpu()
+    smid = smid.tolist()
+    if sorted(smid) != list(range(n)):
+        return None
+    # Split each address's latencies halfway between its fastest and slowest: the dies need not hold equal SM counts.
+    low = lat < (lat.min(dim=0, keepdim=True).values + lat.max(dim=0, keepdim=True).values) / 2
+    agree = (low == low[0:1]).float().mean(dim=1)
+    group = agree > 0.5
+    if not ((agree > 0.8) | (agree < 0.2)).all() or group.all():
+        return None
+    near = torch.where(low, lat, torch.nan).nanmean()
+    far = torch.where(low, torch.nan, lat).nanmean()
+    if far < 1.3 * near:
+        return None
+    dies = [0] * n
+    for pid, sm in enumerate(smid):
+        dies[sm] = int(group[pid])
+    return tuple(dies)
+
+
+@functools.lru_cache(maxsize=None)
+def _placement(device_index, grid, num_ctas):
+    """%smid of each program of a one-CTA-per-SM launch of `grid` programs in clusters of `num_ctas`."""
+    smid = torch.full((grid, ), -1, dtype=torch.int32, device=torch.device("cuda", device_index))
+    _placement_probe_kernel[(grid, )](smid, num_warps=4, ctas_per_cga=(num_ctas, 1, 1) if num_ctas > 1 else None)
+    return tuple(smid.tolist())
+
+
+_DIE_WORD_BITS = 62
+_DIE_BITS = {}
+
+
+def _tail_die_bits(M, N, cfg, num_sms, device):
+    """Die of each cluster of a TAIL_SPLIT launch whose units all run at once, as three ints, or None.
+
+    The clusters of one split share A and B, and run it fastest on one die (512 x 256 x 204800 on GB300: 66 us with
+    the units in order, 56 us with each split on one die). Cluster c's die is bit c % 62 of word c // 62; bit 62 of
+    every word is set so the words always pass as int64. `_die_slot` turns them into a unit order. A placement that
+    differs from the probed one costs only speed.
+    """
+    split = cfg.get("TAIL_SPLIT", 0)
+    num_ctas = cfg.get("NUM_CTAS", 1)
+    if split <= 1:
+        return None
+    num_full, num_tail = _tail_plan(M, N, cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"], num_ctas, num_sms)
+    units = num_tail * split
+    if num_full or units > num_sms // num_ctas * num_ctas:
+        return None
+    key = (device.index, units, num_ctas)
+    if key not in _DIE_BITS:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        dies = _sm_dies(device.index)
+        smid = _placement(device.index, units, num_ctas) if dies is not None else ()
+        if dies is None or sorted(smid) != sorted(set(smid)):
+            _DIE_BITS[key] = None
+        else:
+            words = [1 << _DIE_WORD_BITS] * 3
+            for c in range(units // num_ctas):
+                words[c // _DIE_WORD_BITS] |= dies[smid[c * num_ctas]] << (c % _DIE_WORD_BITS)
+            _DIE_BITS[key] = tuple(words)
+    return _DIE_BITS[key]
+
+
 def matmul_tma_set_block_size_hook(nargs):
     BLOCK_M = nargs["BLOCK_SIZE_M"]
     BLOCK_N = nargs["BLOCK_SIZE_N"]
@@ -518,7 +909,13 @@ def matmul_tma_set_block_size_hook(nargs):
                            slice_n, c_bytes)
     nargs["c_desc"].block_shape = [BLOCK_M_SPLIT // c_split, slice_n]
     SPLIT_K = nargs.get("SPLIT_K", 1)
-    if SPLIT_K > 1:
+    TAIL_SPLIT = nargs.get("TAIL_SPLIT", 0)
+    if TAIL_SPLIT > 1:
+        workspace = _tail_workspace(nargs, nargs["M"], nargs["N"], BLOCK_M, BLOCK_N, NUM_CTAS, TAIL_SPLIT)
+        nargs["workspace_desc"].base = workspace
+        nargs["workspace_desc"].shape = list(workspace.shape)
+        nargs["workspace_desc"].strides = list(workspace.stride())
+    elif SPLIT_K > 1:
         M = nargs["M"]
         N = nargs["N"]
         rows = SPLIT_K * _workspace_rows_per_split(M, BLOCK_M, NUM_CTAS)
@@ -527,9 +924,11 @@ def matmul_tma_set_block_size_hook(nargs):
         workspace = torch.empty((rows, N), device=nargs["c_desc"].base.device, dtype=torch.float32)
         nargs["workspace_desc"].base = workspace
         nargs["workspace_desc"].shape = list(workspace.shape)
+        nargs["workspace_desc"].strides = list(workspace.stride())
     else:
         nargs["workspace_desc"].base = nargs["c_desc"].base
         nargs["workspace_desc"].shape = list(nargs["c_desc"].base.shape)
+        nargs["workspace_desc"].strides = list(nargs["c_desc"].strides)
     ws_bytes = nargs["workspace_desc"].base.element_size()
     ws_split = _store_split(_drains_tmem(num_tmem_buffers, interleave, BLOCK_M_SPLIT, BLOCK_N, ws_bytes), BLOCK_M_SPLIT,
                             slice_n, ws_bytes)
@@ -632,7 +1031,7 @@ def preprocess_configs(configs, named_args, **kwargs):
         smem_a = BLOCK_M * BLOCK_K * 2 * NUM_SMEM_BUFFERS
         smem_b_size = BLOCK_N // NUM_CTAS
         smem_b = BLOCK_K * smem_b_size * 2 * NUM_SMEM_BUFFERS
-        epilogue_elem_bytes = 4 if SPLIT_K > 1 else 2
+        epilogue_elem_bytes = 4 if SPLIT_K > 1 or conf.kwargs.get("TAIL_SPLIT", 0) > 1 else 2
         num_epilogue_buffers = max(NUM_MMA_GROUPS, 2)
         block_m_split = BLOCK_M // NUM_MMA_GROUPS
         smem_epilog = (block_m_split * (N0 // EPILOGUE_SUBTILE) * epilogue_elem_bytes * num_epilogue_buffers)
@@ -949,12 +1348,15 @@ def _process_tile_epilogue_inner(
     LAST_TILE_STAGING: tl.constexpr = False,
     STORE_SPLIT: tl.constexpr = 1,
     C_EVICT: tl.constexpr = "evict_first",
+    TILE_LOCAL: tl.constexpr = False,
+    ws_slot=0,
 ):
     """Process epilogue for a single tile.
 
     ``BLOCK_SIZE_N`` is the main power-of-two N piece; the ``N_TAIL`` and
     ``N_TAIL2`` pieces are stored after it in slices of the same width through
-    the same descriptor and SMEM buffers.
+    the same descriptor and SMEM buffers. With ``TILE_LOCAL`` (and SPLIT_K > 1)
+    the tile goes to slot ``ws_slot`` of a compact workspace of whole tiles.
     """
     mn_tile_id = tile_id if SPLIT_K == 1 else tile_id % num_mn_tiles
     pid_m, pid_n = _core._compute_pid(mn_tile_id, num_pid_in_group, num_pid_m, GROUP_SIZE_M)
@@ -964,10 +1366,15 @@ def _process_tile_epilogue_inner(
     slice_size: tl.constexpr = BLOCK_SIZE_N // EPILOGUE_SUBTILE
     SLICES_PER_GROUP: tl.constexpr = (BLOCK_SIZE_N + N_TAIL + N_TAIL2) // slice_size
     if SPLIT_K > 1:
-        split_id = tile_id // num_mn_tiles
         out_desc = workspace_desc
-        # Tile-grid stride, not M; mirrors _workspace_rows_per_split.
-        row_base = split_id * num_pid_m * BLOCK_SIZE_M
+        if TILE_LOCAL:
+            # Rows below are row_base + pid_m * BLOCK_SIZE_M + group offset.
+            row_base = (ws_slot - pid_m) * BLOCK_SIZE_M
+            offs_bn = 0
+        else:
+            split_id = tile_id // num_mn_tiles
+            # Tile-grid stride, not M; mirrors _workspace_rows_per_split.
+            row_base = split_id * num_pid_m * BLOCK_SIZE_M
     else:
         out_desc = c_desc
         row_base = 0
@@ -1139,6 +1546,60 @@ def _process_tile_epilogue_inner(
     tlx.async_descriptor_store_wait(0)
 
 
+@triton.jit
+def _die_ones_below(d0, d1, d2, c):
+    """Clusters below cluster c on die 1, from `_tail_die_bits` words."""
+    WORD: tl.constexpr = _DIE_WORD_BITS
+    one = tl.full((), 1, tl.int64)
+    n0 = tl.minimum(tl.maximum(c, 0), WORD).to(tl.int64)
+    n1 = tl.minimum(tl.maximum(c - WORD, 0), WORD).to(tl.int64)
+    n2 = tl.minimum(tl.maximum(c - 2 * WORD, 0), WORD).to(tl.int64)
+    return (tl.extra.cuda.libdevice.popc(d0.to(tl.int64) & ((one << n0) - 1)) +
+            tl.extra.cuda.libdevice.popc(d1.to(tl.int64) & ((one << n1) - 1)) +
+            tl.extra.cuda.libdevice.popc(d2.to(tl.int64) & ((one << n2) - 1)))
+
+
+@triton.jit
+def _die_slot(u, num_tail, NUM_CTAS: tl.constexpr, TAIL_SPLIT: tl.constexpr, d0, d1, d2):
+    """Workspace slot of unit u when the clusters run splits in (die, cluster) order, so a split stays on one die."""
+    WORD: tl.constexpr = _DIE_WORD_BITS
+    c = u // NUM_CTAS
+    clusters = num_tail * TAIL_SPLIT // NUM_CTAS
+    pairs = num_tail // NUM_CTAS
+    word = tl.where(c < WORD, d0, tl.where(c < 2 * WORD, d1, d2)).to(tl.int64)
+    die = (word >> (c % WORD).to(tl.int64)) & 1
+    below = _die_ones_below(d0, d1, d2, c)
+    k = tl.where(die == 1, clusters - _die_ones_below(d0, d1, d2, clusters) + below, c - below)
+    s = k // pairs
+    return s * num_tail + (k - s * pairs) * NUM_CTAS + u % NUM_CTAS
+
+
+@triton.jit
+def _tail_unit(tile_id, num_mn_tiles, k_tiles_total, NUM_SMS: tl.constexpr, NUM_CTAS: tl.constexpr,
+               TAIL_SPLIT: tl.constexpr, DIE_MAP: tl.constexpr = False, d0=0, d1=0, d2=0):
+    """(MN tile, K-tile range, workspace slot) of a TAIL_SPLIT work unit; mirrors `_tail_plan`.
+
+    Units below num_full are whole tiles (slot -1). Unit num_full + s * num_tail + r is split s of tail tile
+    num_full + r, in workspace slot s * num_tail + r. Both counts are even with 2-CTA clusters, so a cluster's two
+    units are an M pair of one split. With DIE_MAP (only when num_full == 0) `_die_slot` reorders the units.
+    """
+    num_tail = num_mn_tiles % (NUM_SMS // NUM_CTAS * NUM_CTAS)
+    num_full = num_mn_tiles - num_tail
+    mn_tile = tile_id
+    k_start = 0
+    k_end = k_tiles_total
+    slot = -1
+    if tile_id >= num_full:
+        slot = tile_id - num_full
+        if DIE_MAP:
+            slot = _die_slot(slot, num_tail, NUM_CTAS, TAIL_SPLIT, d0, d1, d2)
+        split = slot // num_tail
+        mn_tile = num_full + slot - split * num_tail
+        k_start = split * k_tiles_total // TAIL_SPLIT
+        k_end = (split + 1) * k_tiles_total // TAIL_SPLIT
+    return mn_tile, k_start, k_end, slot
+
+
 TORCH_DTYPE_TO_TRITON = {
     torch.float16: tl.float16,
     torch.bfloat16: tl.bfloat16,
@@ -1176,6 +1637,90 @@ def _reduce_k_kernel(
     tl.store(c_ptr + base_offs, acc.to(OUTPUT_DTYPE), mask=mask)
 
 
+@triton.jit
+def _reduce_tail_kernel(
+    workspace_ptr,
+    c_ptr,
+    M,
+    N,
+    num_full,
+    num_tail,
+    num_pid_m,
+    num_pid_n,
+    GROUP_SIZE_M: tl.constexpr,
+    TILE_M: tl.constexpr,
+    TILE_N: tl.constexpr,
+    TAIL_SPLIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    OUTPUT_DTYPE: tl.constexpr,
+):
+    # Launched dependent on the GEMM: wait until all of its partials are written.
+    tl.extra.cuda.gdc_wait()
+    # Workspace slot s * num_tail + r holds split s of tail tile num_full + r.
+    blocks_m: tl.constexpr = TILE_M // BLOCK
+    r = tl.program_id(0) // blocks_m
+    offs_m = tl.program_id(0) % blocks_m * BLOCK + tl.arange(0, BLOCK)
+    offs_n = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    pid_m, pid_n = _core._compute_pid(num_full + r, GROUP_SIZE_M * num_pid_n, num_pid_m, GROUP_SIZE_M)
+    ws_offs = offs_m[:, None] * TILE_N + offs_n[None, :]
+    in_tile = offs_n[None, :] < TILE_N
+    acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+    for s in tl.static_range(TAIL_SPLIT):
+        acc += tl.load(workspace_ptr + (s * num_tail + r).to(tl.int64) * (TILE_M * TILE_N) + ws_offs, mask=in_tile,
+                       other=0.0)
+    rows = pid_m * TILE_M + offs_m
+    cols = pid_n * TILE_N + offs_n
+    mask = (rows[:, None] < M) & (cols[None, :] < N) & in_tile
+    tl.store(c_ptr + rows[:, None].to(tl.int64) * N + cols[None, :], acc.to(OUTPUT_DTYPE), mask=mask)
+
+
+def _reduce_partials(workspace, c, M, N, cfg, num_sms):
+    """Sum the fp32 split-K or tail-split partials of a finished GEMM launch into c."""
+    if cfg.get("TAIL_SPLIT", 0) > 1:
+        bm, bn, num_ctas = cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"], cfg.get("NUM_CTAS", 1)
+        num_full, num_tail = _tail_plan(M, N, bm, bn, num_ctas, num_sms)
+        if num_tail == 0:
+            return
+        # A few tail tiles need small blocks to occupy the GPU (8 tiles of 128x128: 2.3 us with 16x16, 4.9 us with
+        # 32x32 on GB300); many need fewer, larger ones (40 of 128x256: 6.5 us with 32x32, 7.7 us with 16x16).
+        block = 32 if num_tail * bm * bn >= 2 * num_sms * 32 * 32 else 16
+        _reduce_tail_kernel[(num_tail * (bm // block), triton.cdiv(bn, block))](
+            workspace,
+            c,
+            M,
+            N,
+            num_full,
+            num_tail,
+            _padded_num_pid_m(M, bm, num_ctas),
+            triton.cdiv(N, bn),
+            GROUP_SIZE_M=cfg["GROUP_SIZE_M"],
+            TILE_M=bm,
+            TILE_N=bn,
+            TAIL_SPLIT=cfg["TAIL_SPLIT"],
+            BLOCK=block,
+            OUTPUT_DTYPE=TORCH_DTYPE_TO_TRITON[c.dtype],
+            # Overlapping the launch helps when the units ran in one round; after several rounds it costs time.
+            launch_pdl=num_tail * cfg["TAIL_SPLIT"] <= num_sms // num_ctas * num_ctas,
+        )
+    elif cfg.get("SPLIT_K", 1) > 1:
+        split_k = cfg["SPLIT_K"]
+        # num_warps=4 is the default; passing it as a meta-kwarg forces the C
+        # dispatch proxy to fall back to the slow launch path (specialize.cc
+        # bails on non-param kwargs). Param kwargs below are merged in C and stay
+        # fast, so keep them but drop the redundant num_warps.
+        _reduce_k_kernel[(triton.cdiv(M, 32), triton.cdiv(N, 32))](
+            workspace,
+            c,
+            M,
+            N,
+            workspace.shape[0] // split_k,
+            SPLIT_K=split_k,
+            BLOCK_SIZE_M=32,
+            BLOCK_SIZE_N=32,
+            OUTPUT_DTYPE=TORCH_DTYPE_TO_TRITON[c.dtype],
+        )
+
+
 _l2_flush_buf = {}
 
 
@@ -1189,31 +1734,11 @@ def _flush_l2_cache(device):
 def reduce_post_hook(nargs, exception=None):
     if exception is not None:
         return
-    split_k = nargs.get("SPLIT_K", 1)
-    if split_k > 1:
-        M = nargs["M"]
-        N = nargs["N"]
-        workspace = nargs["workspace_desc"].base
-        c = nargs["c_desc"].base
-        reduce_grid = (triton.cdiv(M, 32), triton.cdiv(N, 32))
-        # num_warps=4 is the default; passing it as a meta-kwarg forces the C
-        # dispatch proxy to fall back to the slow launch path (specialize.cc
-        # bails on non-param kwargs). Param kwargs below are merged in C and stay
-        # fast, so keep them but drop the redundant num_warps.
-        _reduce_k_kernel[reduce_grid](
-            workspace,
-            c,
-            M,
-            N,
-            workspace.shape[0] // split_k,
-            SPLIT_K=split_k,
-            BLOCK_SIZE_M=32,
-            BLOCK_SIZE_N=32,
-            OUTPUT_DTYPE=TORCH_DTYPE_TO_TRITON[c.dtype],
-        )
+    _reduce_partials(nargs["workspace_desc"].base, nargs["c_desc"].base, nargs["M"], nargs["N"], nargs,
+                     nargs["NUM_SMS"])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["die_bits0", "die_bits1", "die_bits2"])
 def matmul_kernel_tma_ws_blackwell(
     a_desc,
     b_desc,
@@ -1239,9 +1764,17 @@ def matmul_kernel_tma_ws_blackwell(
     B_ROW_MAJOR: tl.constexpr = True,
     USE_WARP_BARRIER: tl.constexpr = False,
     C_EVICT_LAST: tl.constexpr = False,
+    TAIL_SPLIT: tl.constexpr = 0,
     b_tail_desc=None,
     b_tail2_desc=None,
+    DIE_MAP: tl.constexpr = False,
+    die_bits0=0,
+    die_bits1=0,
+    die_bits2=0,
 ):
+    # TAIL_SPLIT > 1 (with SPLIT_K == 1): the tiles past the last whole wave of resident CTAs are split along K
+    # into TAIL_SPLIT units each (`_tail_unit`), whose fp32 partials go to slots of the compact workspace_desc;
+    # `_reduce_tail_kernel` sums them into C. Every other tile stores to c_desc.
     # The tile's N, BLOCK_SIZE_N, need not be a power of two: it runs as up to
     # three power-of-two pieces (e.g. 208 = 128 + 64 + 16), each with its own
     # B and accumulator buffers and its own MMA per K step.
@@ -1287,6 +1820,10 @@ def matmul_kernel_tma_ws_blackwell(
     DRAIN_TMEM: tl.constexpr = _drains_tmem(NUM_TMEM_BUFFERS, INTERLEAVE_EPILOGUE, BLOCK_M_SPLIT, BLOCK_N_TILE,
                                             OUT_BYTES)
     STORE_SPLIT: tl.constexpr = _store_split(DRAIN_TMEM, BLOCK_M_SPLIT, slice_size, OUT_BYTES)
+    C_BYTES: tl.constexpr = tlx.size_of(tlx.dtype_of(c_desc))
+    DRAIN_TMEM_C: tl.constexpr = _drains_tmem(NUM_TMEM_BUFFERS, INTERLEAVE_EPILOGUE, BLOCK_M_SPLIT, BLOCK_N_TILE,
+                                              C_BYTES)
+    STORE_SPLIT_C: tl.constexpr = _store_split(DRAIN_TMEM_C, BLOCK_M_SPLIT, slice_size, C_BYTES)
     if not A_ROW_MAJOR:
         buffers_A = tlx.local_alloc(
             (BLOCK_SIZE_K, BLOCK_M_SPLIT),
@@ -1352,11 +1889,19 @@ def matmul_kernel_tma_ws_blackwell(
         tlx.dtype_of(workspace_desc),
         NUM_EPILOGUE_SMEM_BUFFERS,
     )
+    if TAIL_SPLIT > 1:
+        # Whole tiles stage C through the same bytes as the fp32 partials.
+        c_smem_c = tlx.local_alloc(
+            (BLOCK_M_SPLIT, slice_size),
+            tlx.dtype_of(c_desc),
+            NUM_EPILOGUE_SMEM_BUFFERS,
+            reuse=c_smem_buffers,
+        )
     # A CTA's last tile stages its output in the A operand buffers when one MMA group's output fits in that group's
     # share of them (see _process_tile_epilogue_inner); the epilogue then learns the next tile before processing the
     # current one.
     IN_BYTES: tl.constexpr = tlx.size_of(tlx.dtype_of(a_desc))
-    LAST_TILE_STAGING: tl.constexpr = ((INTERLEAVE_EPILOGUE == 0)
+    LAST_TILE_STAGING: tl.constexpr = ((INTERLEAVE_EPILOGUE == 0) and TAIL_SPLIT <= 1
                                        and (BLOCK_N_TILE * OUT_BYTES <= NUM_SMEM_BUFFERS * BLOCK_SIZE_K * IN_BYTES))
     if LAST_TILE_STAGING:
         c_smem_last = tlx.local_alloc(
@@ -1383,7 +1928,8 @@ def matmul_kernel_tma_ws_blackwell(
 
     # Setup above can overlap the previous kernel; A, B and C are not accessed until after this wait.
     tl.extra.cuda.gdc_wait()
-    tl.extra.cuda.gdc_launch_dependents()
+    if TAIL_SPLIT <= 1:
+        tl.extra.cuda.gdc_launch_dependents()
     with tlx.async_tasks(
             exclusive=True,
             mbarrier_try_wait_suspend_ns=50000,
@@ -1426,49 +1972,123 @@ def matmul_kernel_tma_ws_blackwell(
                     is_last_tile = next_tile_id == -1
                 else:
                     is_last_tile = False
-                k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total, SPLIT_K)
-                if SPLIT_K == 1 or k_tile_end > k_tile_start:
+                if TAIL_SPLIT > 1:
+                    mn_tile, _, _, ws_slot = _tail_unit(tile_id, num_mn_tiles, k_tiles_total, NUM_SMS, NUM_CTAS,
+                                                        TAIL_SPLIT, DIE_MAP, die_bits0, die_bits1, die_bits2)
                     cur_tmem_buf, tmem_read_phase = _core.get_bufidx_phase(tmem_accum_cnt, NUM_TMEM_BUFFERS)
-                    _process_tile_epilogue_inner(
-                        tile_id=tile_id,
-                        num_pid_in_group=num_pid_in_group,
-                        num_pid_m=num_pid_m,
-                        num_mn_tiles=num_mn_tiles,
-                        GROUP_SIZE_M=GROUP_SIZE_M,
-                        BLOCK_SIZE_M=BLOCK_SIZE_M,
-                        BLOCK_SIZE_N=BLOCK_N0,
-                        EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
-                        NUM_MMA_GROUPS=NUM_MMA_GROUPS,
-                        NUM_TMEM_BUFFERS=NUM_TMEM_BUFFERS,
-                        SPLIT_K=SPLIT_K,
-                        INTERLEAVE_EPILOGUE=INTERLEAVE_EPILOGUE,
-                        c_desc=c_desc,
-                        workspace_desc=workspace_desc,
-                        c_smem_buffers=c_smem_buffers,
-                        tmem_buffers=tmem_buffers,
-                        tmem_full_bars=tmem_full_bars,
-                        tmem_empty_bars=tmem_empty_bars,
-                        cur_tmem_buf=cur_tmem_buf,
-                        tmem_read_phase=tmem_read_phase,
-                        NUM_CTAS=NUM_CTAS,
-                        N_TAIL=N_TAIL,
-                        tmem_buffers_tail=tmem_buffers_tail,
-                        N_TAIL2=N_TAIL2,
-                        tmem_buffers_tail2=tmem_buffers_tail2,
-                        DRAIN_TMEM=DRAIN_TMEM,
-                        is_last_tile=is_last_tile,
-                        c_smem_last=c_smem_last,
-                        TWO_GROUP_DRAIN=TWO_GROUP_DRAIN,
-                        LAST_TILE_STAGING=LAST_TILE_STAGING,
-                        STORE_SPLIT=STORE_SPLIT,
-                        C_EVICT="evict_last" if C_EVICT_LAST else "evict_first",
-                    )
+                    if ws_slot >= 0:
+                        _process_tile_epilogue_inner(
+                            tile_id=mn_tile,
+                            num_pid_in_group=num_pid_in_group,
+                            num_pid_m=num_pid_m,
+                            num_mn_tiles=num_mn_tiles,
+                            GROUP_SIZE_M=GROUP_SIZE_M,
+                            BLOCK_SIZE_M=BLOCK_SIZE_M,
+                            BLOCK_SIZE_N=BLOCK_N0,
+                            EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
+                            NUM_MMA_GROUPS=NUM_MMA_GROUPS,
+                            NUM_TMEM_BUFFERS=NUM_TMEM_BUFFERS,
+                            SPLIT_K=2,
+                            INTERLEAVE_EPILOGUE=INTERLEAVE_EPILOGUE,
+                            c_desc=c_desc,
+                            workspace_desc=workspace_desc,
+                            c_smem_buffers=c_smem_buffers,
+                            tmem_buffers=tmem_buffers,
+                            tmem_full_bars=tmem_full_bars,
+                            tmem_empty_bars=tmem_empty_bars,
+                            cur_tmem_buf=cur_tmem_buf,
+                            tmem_read_phase=tmem_read_phase,
+                            NUM_CTAS=NUM_CTAS,
+                            N_TAIL=N_TAIL,
+                            tmem_buffers_tail=tmem_buffers_tail,
+                            N_TAIL2=N_TAIL2,
+                            tmem_buffers_tail2=tmem_buffers_tail2,
+                            DRAIN_TMEM=DRAIN_TMEM,
+                            STORE_SPLIT=STORE_SPLIT,
+                            TILE_LOCAL=True,
+                            ws_slot=ws_slot,
+                        )
+                    else:
+                        _process_tile_epilogue_inner(
+                            tile_id=mn_tile,
+                            num_pid_in_group=num_pid_in_group,
+                            num_pid_m=num_pid_m,
+                            num_mn_tiles=num_mn_tiles,
+                            GROUP_SIZE_M=GROUP_SIZE_M,
+                            BLOCK_SIZE_M=BLOCK_SIZE_M,
+                            BLOCK_SIZE_N=BLOCK_N0,
+                            EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
+                            NUM_MMA_GROUPS=NUM_MMA_GROUPS,
+                            NUM_TMEM_BUFFERS=NUM_TMEM_BUFFERS,
+                            SPLIT_K=1,
+                            INTERLEAVE_EPILOGUE=INTERLEAVE_EPILOGUE,
+                            c_desc=c_desc,
+                            workspace_desc=workspace_desc,
+                            c_smem_buffers=c_smem_c,
+                            tmem_buffers=tmem_buffers,
+                            tmem_full_bars=tmem_full_bars,
+                            tmem_empty_bars=tmem_empty_bars,
+                            cur_tmem_buf=cur_tmem_buf,
+                            tmem_read_phase=tmem_read_phase,
+                            NUM_CTAS=NUM_CTAS,
+                            N_TAIL=N_TAIL,
+                            tmem_buffers_tail=tmem_buffers_tail,
+                            N_TAIL2=N_TAIL2,
+                            tmem_buffers_tail2=tmem_buffers_tail2,
+                            DRAIN_TMEM=DRAIN_TMEM_C,
+                            STORE_SPLIT=STORE_SPLIT_C,
+                            C_EVICT="evict_last" if C_EVICT_LAST else "evict_first",
+                        )
                     tmem_accum_cnt += 1
+                else:
+                    k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total,
+                                                                           SPLIT_K)
+                    if SPLIT_K == 1 or k_tile_end > k_tile_start:
+                        cur_tmem_buf, tmem_read_phase = _core.get_bufidx_phase(tmem_accum_cnt, NUM_TMEM_BUFFERS)
+                        _process_tile_epilogue_inner(
+                            tile_id=tile_id,
+                            num_pid_in_group=num_pid_in_group,
+                            num_pid_m=num_pid_m,
+                            num_mn_tiles=num_mn_tiles,
+                            GROUP_SIZE_M=GROUP_SIZE_M,
+                            BLOCK_SIZE_M=BLOCK_SIZE_M,
+                            BLOCK_SIZE_N=BLOCK_N0,
+                            EPILOGUE_SUBTILE=EPILOGUE_SUBTILE,
+                            NUM_MMA_GROUPS=NUM_MMA_GROUPS,
+                            NUM_TMEM_BUFFERS=NUM_TMEM_BUFFERS,
+                            SPLIT_K=SPLIT_K,
+                            INTERLEAVE_EPILOGUE=INTERLEAVE_EPILOGUE,
+                            c_desc=c_desc,
+                            workspace_desc=workspace_desc,
+                            c_smem_buffers=c_smem_buffers,
+                            tmem_buffers=tmem_buffers,
+                            tmem_full_bars=tmem_full_bars,
+                            tmem_empty_bars=tmem_empty_bars,
+                            cur_tmem_buf=cur_tmem_buf,
+                            tmem_read_phase=tmem_read_phase,
+                            NUM_CTAS=NUM_CTAS,
+                            N_TAIL=N_TAIL,
+                            tmem_buffers_tail=tmem_buffers_tail,
+                            N_TAIL2=N_TAIL2,
+                            tmem_buffers_tail2=tmem_buffers_tail2,
+                            DRAIN_TMEM=DRAIN_TMEM,
+                            is_last_tile=is_last_tile,
+                            c_smem_last=c_smem_last,
+                            TWO_GROUP_DRAIN=TWO_GROUP_DRAIN,
+                            LAST_TILE_STAGING=LAST_TILE_STAGING,
+                            STORE_SPLIT=STORE_SPLIT,
+                            C_EVICT="evict_last" if C_EVICT_LAST else "evict_first",
+                        )
+                        tmem_accum_cnt += 1
                 if LAST_TILE_STAGING:
                     tile_id = next_tile_id
                 else:
                     tile_id = tlx.clc_consumer(clc_context, clc_phase_consumer, multi_ctas=NUM_CTAS == 2)
                     clc_phase_consumer ^= 1
+            if TAIL_SPLIT > 1:
+                # The tail reduction may launch only now. Launched earlier, its CTAs pile onto the first SMs to free
+                # up and the reduction runs on a few of them.
+                tl.extra.cuda.gdc_launch_dependents()
 
         with tlx.async_task(num_warps=1, num_regs=24):  # MMA consumer
             (
@@ -1497,7 +2117,12 @@ def matmul_kernel_tma_ws_blackwell(
             clc_phase_consumer = 0
 
             while tile_id != -1:
-                k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total, SPLIT_K)
+                if TAIL_SPLIT > 1:
+                    _, k_tile_start, k_tile_end, _ = _tail_unit(tile_id, num_mn_tiles, k_tiles_total, NUM_SMS, NUM_CTAS,
+                                                                TAIL_SPLIT, DIE_MAP, die_bits0, die_bits1, die_bits2)
+                else:
+                    k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total,
+                                                                           SPLIT_K)
 
                 # Skip tiles whose split has zero K-tiles
                 if SPLIT_K == 1 or k_tile_end > k_tile_start:
@@ -1572,12 +2197,19 @@ def matmul_kernel_tma_ws_blackwell(
             clc_phase_consumer = 0
 
             while tile_id != -1:
-                k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total, SPLIT_K)
+                if TAIL_SPLIT > 1:
+                    unit_tile, k_tile_start, k_tile_end, _ = _tail_unit(tile_id, num_mn_tiles, k_tiles_total, NUM_SMS,
+                                                                        NUM_CTAS, TAIL_SPLIT, DIE_MAP, die_bits0,
+                                                                        die_bits1, die_bits2)
+                else:
+                    unit_tile = tile_id
+                    k_tile_start, k_tile_end = _core._compute_k_tile_range(tile_id, num_mn_tiles, k_tiles_total,
+                                                                           SPLIT_K)
 
                 # Skip tiles whose split has zero K-tiles
                 if SPLIT_K == 1 or k_tile_end > k_tile_start:
                     smem_accum_cnt = _core._process_tile_producer_inner(
-                        tile_id=tile_id,
+                        tile_id=unit_tile,
                         num_pid_in_group=num_pid_in_group,
                         num_pid_m=num_pid_m,
                         num_mn_tiles=num_mn_tiles,
@@ -1664,7 +2296,7 @@ SMOKE_CONFIGS = _smoke_configs
 
 def heuristic_config(M, N, K, *, invariance=None):
     """The shape-picked config as a one-element space, or None if it declines."""
-    cfg = get_heuristic_config(M, N, K, _get_num_sms(), invariance=invariance)
+    cfg = get_heuristic_config(M, N, K, _get_num_sms(), invariance=invariance, modeled=True)
     if cfg is None:
         return None
     cfg = dict(cfg)
@@ -1691,8 +2323,32 @@ def _widen_on_empty(prune, full_space):
 
 
 def _eligible_configs(configs, fixed):
-    """Keep the single fixed SPLIT_K; the autotuner and its hooks are unchanged."""
-    return [c for c in configs if c.kwargs.get("SPLIT_K", 1) == fixed]
+    """Keep the single fixed SPLIT_K and no tail split; the autotuner and its hooks are unchanged."""
+    return [c for c in configs if c.kwargs.get("SPLIT_K", 1) == fixed and c.kwargs.get("TAIL_SPLIT", 0) <= 1]
+
+
+def _with_tail_splits(prune):
+    """Also offer each surviving saturated whole-K config with its tail split along K (`pick_tail_split`)."""
+
+    def pruned(configs, named_args, **kwargs):
+        out = prune(configs, named_args, **kwargs)
+        M, N, K = named_args["M"], named_args["N"], named_args["K"]
+        num_sms = _get_num_sms()
+        variants = []
+        for c in out:
+            kw = c.kwargs
+            if kw.get("SPLIT_K", 1) != 1 or kw.get("TAIL_SPLIT", 0) > 1:
+                continue
+            tiles = _padded_num_pid_m(M, kw["BLOCK_SIZE_M"], kw["NUM_CTAS"]) * triton.cdiv(N, kw["BLOCK_SIZE_N"])
+            if tiles < num_sms:
+                continue
+            split = pick_tail_split(tiles, triton.cdiv(K, kw["BLOCK_SIZE_K"]), num_sms, kw["NUM_CTAS"])
+            if split > 1:
+                variants.append(with_kwargs(c, TAIL_SPLIT=split))
+        # The fp32 staging may not fit; preprocess_configs drops those variants.
+        return out + (preprocess_configs(variants, named_args, **kwargs) if variants else [])
+
+    return pruned
 
 
 def _filtered_full_space(fixed):
@@ -1731,11 +2387,14 @@ def _tuned_for_fixed(space, shape, fixed):
             # A reduced space may hold no fixed-schedule candidate; widen now
             # rather than handing an empty space to the autotuner.
             configs = widen_space()
+    prune = _widen_on_empty(preprocess_configs, widen_space)
+    if fixed is None and space == "full":
+        prune = _with_tail_splits(prune)
     return refining_autotune(
         matmul_kernel_tma_ws_blackwell,
         configs,
         key=["M", "N", "K"],
-        prune_configs_by={"early_config_prune": _widen_on_empty(preprocess_configs, widen_space)},
+        prune_configs_by={"early_config_prune": prune},
         post_hook=reduce_post_hook,
         extra_finalists=_evict_last_variant,
     )
@@ -1774,9 +2433,9 @@ def mm(a, b, *, out=None, space="full", invariance=None, b_static=False):
 
     # A column-major operand's .T is a row-major view of the same memory, so the
     # descriptor flips and the MMA operand is recovered by a metadata-only
-    # transpose. No copy.
-    a_row_major = a.is_contiguous()
-    b_row_major = b.is_contiguous()
+    # transpose. No copy. A padded leading dimension is the descriptor's row stride.
+    a_row_major = a.is_contiguous() or a.stride(1) == 1
+    b_row_major = b.is_contiguous() or b.stride(1) == 1
 
     dummy_block = [1, 1]
     a_src = a if a_row_major else a.T
@@ -1791,12 +2450,20 @@ def mm(a, b, *, out=None, space="full", invariance=None, b_static=False):
     b_tail_desc = TensorDescriptor(b_src, b_src.shape, b_src.stride(), dummy_block)
     b_tail2_desc = TensorDescriptor(b_src, b_src.shape, b_src.stride(), dummy_block)
 
+    num_sms = _get_num_sms()
+
     def grid(META):
+        if META.get("TAIL_SPLIT", 0) > 1:
+            num_full, num_tail = _tail_plan(M, N, META["BLOCK_SIZE_M"], META["BLOCK_SIZE_N"], META["NUM_CTAS"], num_sms)
+            return (num_full + num_tail * META["TAIL_SPLIT"], )
         num_pid_m = _padded_num_pid_m(M, META["BLOCK_SIZE_M"], META["NUM_CTAS"])
         num_pid_n = triton.cdiv(N, META["BLOCK_SIZE_N"])
         return (num_pid_m * num_pid_n * META["SPLIT_K"], )
 
     kernel = _tuned(space, (M, N, K) if space == "heuristic" else None, invariance=invariance)
+    die_bits = None
+    if space == "heuristic" and len(kernel.configs) == 1:
+        die_bits = _tail_die_bits(M, N, kernel.configs[0].kwargs, num_sms, c.device)
     kernel[grid](
         a_desc,
         b_desc,
@@ -1809,23 +2476,14 @@ def mm(a, b, *, out=None, space="full", invariance=None, b_static=False):
         b_tail2_desc=b_tail2_desc,
         A_ROW_MAJOR=a_row_major,
         B_ROW_MAJOR=b_row_major,
-        NUM_SMS=_get_num_sms(),
+        NUM_SMS=num_sms,
         launch_pdl=True,
+        DIE_MAP=die_bits is not None,
+        die_bits0=die_bits[0] if die_bits else 0,
+        die_bits1=die_bits[1] if die_bits else 0,
+        die_bits2=die_bits[2] if die_bits else 0,
     )
 
     # post_hook only fires while benchmarking, so reduce here for the real launch.
-    split_k = kernel.best_config.kwargs.get("SPLIT_K", 1)
-    if split_k > 1:
-        reduce_grid = (triton.cdiv(M, 32), triton.cdiv(N, 32))
-        _reduce_k_kernel[reduce_grid](
-            workspace_desc.base,
-            c,
-            M,
-            N,
-            workspace_desc.base.shape[0] // split_k,
-            SPLIT_K=split_k,
-            BLOCK_SIZE_M=32,
-            BLOCK_SIZE_N=32,
-            OUTPUT_DTYPE=TORCH_DTYPE_TO_TRITON[a.dtype],
-        )
+    _reduce_partials(workspace_desc.base, c, M, N, kernel.best_config.kwargs, num_sms)
     return c
