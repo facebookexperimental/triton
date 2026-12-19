@@ -1074,6 +1074,16 @@ CATALOG: tuple[OpSpec, ...] = (
     ),
     OpSpec(
         op="hstu_attn_dev",
+        arch="sm80",
+        variant="cp_async_fa2",
+        impl="triton.tlx.ops.kernels.hstu_attn.sm80:hstu_attn",
+        invariant_vocab=_HSTU_DIMS,
+        dtypes=_BF16,
+        # Causal-only, forward-only; the implementation checks the rest.
+        accepts=lambda d: bool(d.get("causal", True)) and d.get("HEAD_DIM") in (64, 128),
+    ),
+    OpSpec(
+        op="hstu_attn_dev",
         arch="gfx950",
         variant="tlx",
         impl="triton.tlx.ops.kernels.hstu_attn.gfx950:hstu_attn",
