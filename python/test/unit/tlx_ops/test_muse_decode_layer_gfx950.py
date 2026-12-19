@@ -653,14 +653,15 @@ def _snapshot(ws, step, layer_idx, full, rows):
     return got, stale
 
 
-def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before, *, exact, z_cos=0.998):
-    """The failures of the last launch's stages, each against the reference fed with the kernel's own input to it.
+def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before, *, step, exact, z_cos=0.998):
+    """The failures of the stages of the launch of ``layer_idx`` at mailbox step ``step``, each against the reference
+    fed with the kernel's own input to it.
     ``exact``: the route ids in the reference's order and K with no step (the tie cell); ``z_cos``: z's cosine
     bound."""
     rows = len(batch.lengths)
     slots = batch.slots.long()
     torch.cuda.synchronize()
-    got, stale = _snapshot(ws, int(ws.step.item()) - 1, layer_idx, full, rows)
+    got, stale = _snapshot(ws, step, layer_idx, full, rows)
     failures = [f"stale mailbox tags in {stale}"] if stale else []
 
     def close(name, actual, expected, bound):
@@ -739,8 +740,9 @@ def _run_case(ws, rank, cpu_group, full, batch, weights, packed, *, exact=False,
     def eager(label):
         _advance(cpu_group)
         call()
-        failures, got = _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before, exact=exact,
-                                z_cos=z_cos)
+        # The layer is the step's only one, so the step ended with it.
+        failures, got = _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before,
+                                step=int(ws.step.item()) - 1, exact=exact, z_cos=z_cos)
         failures += _replicated((("h_out", _bits(h_out)), ("a_out", _bits(a_out))))
         return [f"{label}: {f}" for f in failures], got
 
@@ -1190,38 +1192,60 @@ def test_residual_hand_off_chain():
     _spawn(_chain_worker, _WORLD, timeout_s=1200)
 
 
-# --- A multi-layer chain against the reference's own chain ----------------------------------------------------------
+# --- A multi-layer chain, layer by layer, against the reference ------------------------------------------------------
 
 # The chain's layers: sliding, full, sliding (as SGLang interleaves them), each with its own weights.
 _CHAIN_KINDS = {1: False, 2: True, 3: False}
 _CHAIN_WIDTHS = (1, 8, 16)
-# Cosine bound of each layer's whole residual rows and next attention input against the reference's chain. The
-# kernel and the reference sum in different orders, so a few BF16 values differ in the last bit after the first
-# layer. Every later layer quantizes its expert input to MXFP4 (E2M1 with a power-of-two scale every 32 values): a
-# last-bit change of a value next to a rounding midpoint moves its code by one level, up to a third of the value
-# (4 to 6). Those flips, not the kernel's roundings, set the error after layer 1; it grows with each layer but stays
-# a small share of the rows' norm.
-_CHAIN_COS = 0.999
+# Bounds of the independent check: the reference layer computes every stage itself from the kernel's inputs to the
+# layer (its own z, hp, route, pooled rows and experts). The kernel and the reference sum in other orders, so their hp
+# differ slightly (min row cosine 0.99999 at widths 1 and 16). A row whose 8th and 9th biased scores are close can
+# then pick the other expert in the reference: one such row at width 16 had a relative gap of 2.6e-4 between them,
+# and swapping one of its 8 experts lowered its cosine to 0.94. A route that differs from the reference's only at
+# that boundary, within ``_CHAIN_ROUTE_GAP`` (about 4x that gap), leaves the row out of the cosine check; any other
+# difference fails. The other rows' whole residual rows and next attention input measured a min cosine of 0.9947 at
+# widths 1, 8 and 16 (the error starts in z, whose bound is 0.998 in the stage test); ``_CHAIN_COS`` leaves 2x that
+# error. A chain of reference layers is not a usable reference: with these random weights, the reference chain
+# started from inputs one BF16 step apart in 1 % of their values reaches a row cosine of 0.32 against itself by the
+# third layer, so per layer is how the kernel's error stays measurable.
+_CHAIN_ROUTE_GAP = 1e-3
+_CHAIN_COS = 0.99
 
 
 def _reference_layer(weights, h, a, batch, k_cache, v_cache, *, full, rank):
-    """``(h_out, a_out, near_ties)``: one layer of the reference from its own previous layer's rows (no kernel value
-    enters), with the K / V rows written into ``k_cache`` / ``v_cache``. ``near_ties``: the rows whose 8th and 9th
-    biased scores are within ``_ROUTE_TOLERANCE`` of each other, where the kernel may pick the other expert."""
+    """``(h_out, a_out, ids, biased)``: the reference layer from the residual rows ``h`` and attention input ``a``,
+    every stage computed by itself (no kernel value but the inputs enters), with the K / V rows written into
+    ``k_cache`` / ``v_cache``; and its route ids and every expert's biased score."""
     z = _attention(weights, a, batch.lengths, batch.slots.long(), batch.page_table, k_cache, v_cache, full=full,
                    window=_WINDOW)
     h1 = torch.cat(_rank_gather(_attention_residual(weights, z, h, rank=rank)), dim=-1)
     ids, scores, biased = _route_reference(weights, h1, rank=rank)
-    edge = biased.topk(_TOP_K + 1, dim=-1).values
-    near_ties = ((edge[:, _TOP_K - 1] - edge[:, _TOP_K]).abs() <= _ROUTE_TOLERANCE * edge[:, _TOP_K - 1].abs())
     selected = scores.gather(1, ids)
     route_weights = selected / (selected.sum(dim=-1, keepdim=True) + 1e-15)
     experts = _expert_reference(weights, _pool_reference(weights, h1, rank=rank), ids)
     h_out, a_out = _ffn_tail(weights, h1, experts, route_weights)
-    return h_out, a_out, near_ties
+    return h_out, a_out, ids, biased
 
 
-def _reference_chain_worker(rank, world, port):
+def _boundary_swaps(got_ids, ids, biased):
+    """The rows whose ids differ from the reference's (``(ids, biased)``) and the failures among them: an id may differ
+    only where its reference biased score is within ``_CHAIN_ROUTE_GAP`` (relative) of the reference's 8th."""
+    eighth = biased.topk(_TOP_K, dim=-1).values[:, -1]
+    swapped, failures = [], []
+    for row, (mine, theirs) in enumerate(zip(got_ids.tolist(), ids.tolist())):
+        differ = set(mine) ^ set(theirs)
+        if not differ:
+            continue
+        swapped.append(row)
+        edge = float(eighth[row])
+        far = [e for e in sorted(differ) if abs(float(biased[row, e]) - edge) > _CHAIN_ROUTE_GAP * abs(edge)]
+        if far:
+            failures.append(f"row {row}: route ids {sorted(mine)}, reference {sorted(theirs)}; experts {far} are not "
+                            f"within {_CHAIN_ROUTE_GAP} of the reference's 8th biased score")
+    return swapped, failures
+
+
+def _layer_chain_worker(rank, world, port):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
     layers = {}
@@ -1233,53 +1257,59 @@ def _reference_chain_worker(rank, world, port):
     for width in _CHAIN_WIDTHS:
         batch = _make_batch(device, rank, _LENGTHS[:width], _SEED + width)
         caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in layers}
-        ref_caches = {i: tuple(t.clone() for t in pair) for i, pair in caches.items()}
         ws.prepare({i: packed
                     for i, (_, packed) in layers.items()}, caches=caches, max_pages=batch.page_table.shape[1],
                    shapes=(width, ))
         _advance(cpu_group)
         stream, x = batch.h.clone(), batch.a.clone()
-        ref_h, ref_a = batch.h.clone(), batch.a.clone()
-        skipped = torch.zeros(width, dtype=torch.bool, device=device)
         positions = batch.seq_len.long() - 1
         for i, full in _CHAIN_KINDS.items():
             logical, packed = layers[i]
-            new = torch.empty_like(stream)
-            x, stream = ops.muse_decode_monokernel(x, stream, packed, ws, i, positions=positions, new_stream=new,
-                                                   out=torch.empty_like(x), cos_sin=logical["cos_sin"],
-                                                   **batch.meta(*caches[i]))
-            ref_h, ref_a, ties = _reference_layer(logical, ref_h, ref_a, batch, *ref_caches[i], full=full, rank=rank)
-            torch.cuda.synchronize()
-            # A near tie on any rank's view of a row: the row's later layers may follow another expert.
-            skipped |= ties
-            keep = ~skipped
             label = f"d{width} layer {i} ({'full' if full else 'sliding'})"
-            if not bool(keep.any()):
-                failures.append(f"{label}: every row has a near-tie route")
-                break
-            for name, got, want in (("h_out", stream, ref_h), ("a_out", x, ref_a)):
-                cos = _min_cos(got[keep], want[keep])
-                diff = float((got[keep].float() - want[keep].float()).abs().amax())
-                report.append(f"{label} {name}: min cosine {cos:.7f}, max |diff| {diff:.4g}")
-                if not cos >= _CHAIN_COS:
-                    failures.append(f"{label}: {name} cosine {cos:.7f} < {_CHAIN_COS}")
+            # The layer's inputs: the previous layer's whole rows and attention input (the batch's for the first).
+            inputs = dataclasses.replace(batch, h=stream, a=x, k_cache=caches[i][0], v_cache=caches[i][1])
+            # The mailbox step advances after a step's last layer, so the launch's tag is the step before it.
+            tag_step = int(ws.step.item())
+            before = tuple(t.view(torch.uint8).clone() for t in caches[i])
+            x, stream = ops.muse_decode_monokernel(x, stream, packed, ws, i, positions=positions,
+                                                   new_stream=torch.empty_like(stream), out=torch.empty_like(x),
+                                                   cos_sin=logical["cos_sin"], **batch.meta(*caches[i]))
+            # Every stage against the reference fed the kernel's own input to it, as in the stage test.
+            more, got = _verify(ws, rank, cpu_group, i, full, inputs, logical, stream, x, before, step=tag_step,
+                                exact=False)
+            failures += [f"{label}: {f}" for f in more]
             failures += [f"{label}: {f}" for f in _replicated((("h_out", _bits(stream)), ("a_out", _bits(x))))]
-        if int(skipped.sum()):
-            report.append(f"d{width}: {int(skipped.sum())} rows skipped after a near-tie route")
+            # The whole layer against the reference computing every stage itself from the same inputs.
+            ref_k, ref_v = (t.clone().view(caches[i][0].dtype) for t in before)
+            ref_h, ref_a, ids, biased = _reference_layer(logical, inputs.h, inputs.a, batch, ref_k, ref_v, full=full,
+                                                         rank=rank)
+            swapped, more = _boundary_swaps(got["ids"], ids, biased)
+            failures += [f"{label}: {f}" for f in more]
+            keep = torch.ones(width, dtype=torch.bool, device=device)
+            keep[swapped] = False
+            if not bool(keep.any()):
+                failures.append(f"{label}: every row picks another expert than the reference")
+                continue
+            for name, got_rows, want in (("h_out", stream, ref_h), ("a_out", x, ref_a)):
+                cos = _min_cos(got_rows[keep], want[keep])
+                report.append(f"{label} {name}: min cosine {cos:.7f} against the reference layer"
+                              f"{f' ({len(swapped)} rows with a boundary swap left out)' if swapped else ''}")
+                if not cos >= _CHAIN_COS:
+                    failures.append(f"{label}: {name} cosine {cos:.7f} < {_CHAIN_COS} against the reference layer")
+            _advance(cpu_group)
     if rank == 0:
         print("\n".join(report))
-    _finish(ws, cpu_group, failures, "chain against the reference")
+    _finish(ws, cpu_group, failures, "layer chain against the reference")
 
 
 @requires_tp8
-def test_layer_chain_matches_the_reference_chain():
+def test_layer_chain_matches_the_reference_layer_by_layer():
     """Three layers (sliding, full, sliding; each its own weights) at widths 1, 8 and 16, whole rows handed from each
-    layer to the next, against the reference run as a chain of its own: each reference layer takes the previous
-    reference layer's rows, so an error in one layer reaches every later one, as in serving. After every layer, the
-    whole residual rows and the next attention input are within ``_CHAIN_COS`` (cosine, per row) of the reference's,
-    and every rank holds the same bits. A row whose route is a near tie (its 8th and 9th biased scores within
-    ``_ROUTE_TOLERANCE``) in some layer is left out from that layer on: the kernel may pick the other expert there."""
-    _spawn(_reference_chain_worker, _WORLD, timeout_s=1800)
+    layer to the next. Each layer is checked against the reference fed that layer's inputs from the kernel: every
+    stage as in the stage test (``_verify``: the reference fed the kernel's own input to each stage), and the whole
+    layer against the reference computing every stage itself (``_CHAIN_COS``, with routes that may differ only at the
+    8th / 9th boundary within ``_CHAIN_ROUTE_GAP``). Every rank holds the same bits of each layer's outputs."""
+    _spawn(_layer_chain_worker, _WORLD, timeout_s=1800)
 
 
 def _expert_override(device, rank):
