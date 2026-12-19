@@ -404,15 +404,17 @@ def _bf16_expert_reference(weights, pooled, ids):
     return out
 
 
-def _ffn_tail(weights, h1, experts, route_weights):
-    """The expert combine and the layer's boundary: the new residual rows and the next attention input."""
+def _ffn_tail(weights, h1, experts, route_weights, final_norm=False):
+    """The expert combine and the layer's boundary: the new residual rows and the next attention input
+    (``final_norm``: the model's final norm, of the BF16-rounded residual)."""
     gains = torch.cat(_rank_gather(weights["pen_gain"]))
     scaled = (experts * gains).bfloat16().float()
     combined = (_rms(scaled, 1e-8) * route_weights[..., None]).sum(dim=1).bfloat16()
     p = torch.cat(_rank_gather((combined.float() @ weights["post"].float().T).bfloat16()), dim=-1).float()
     y = (p * weights["post_gain"]).bfloat16().float()
     h_out = _rms_gate(y, h1, torch.cat(_rank_gather(weights["alpha2"])), weights["beta2"])
-    return h_out, (_rms(h_out, 1e-5) * weights["in_gain"]).bfloat16()
+    q = h_out.bfloat16().float() if final_norm else h_out
+    return h_out, (_rms(q, 1e-5) * weights["in_gain"]).bfloat16()
 
 
 def _steps(actual, expected):
@@ -734,11 +736,13 @@ def _snapshot(ws, step, layer_idx, full, rows, bf16=False):
     return got, stale
 
 
-def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before, *, step, exact, z_cos=0.998):
+def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, before, *, step, exact, z_cos=0.998,
+            final_norm=False):
     """The failures of the stages of the launch of ``layer_idx`` at mailbox step ``step``, each against the reference
     fed with the kernel's own input to it.
     ``exact``: the route ids in the reference's order and K with no step (the tie cell); ``z_cos``: z's cosine
-    bound."""
+    bound; ``final_norm``: a launch with the model's final norm (``pre_norm_bf16``), each value of ``a_out`` within one
+    BF16 step of the final norm of the kernel's own ``h_out``."""
     rows = len(batch.lengths)
     slots = batch.slots.long()
     bf16 = "expert" in weights
@@ -765,11 +769,17 @@ def _verify(ws, rank, cpu_group, layer_idx, full, batch, weights, h_out, a_out, 
         if "experts" in got:
             close("experts", got["experts"], experts[..., rank * 512:(rank + 1) * 512], 0.999)
             experts = torch.cat(_rank_gather(got["experts"]), dim=-1)
-        tail_h, tail_a = _ffn_tail(weights, h1, experts, got["weights"])
+        tail_h, tail_a = _ffn_tail(weights, h1, experts, got["weights"], final_norm)
         close("tail_h", h_out, tail_h, 0.999)
         close("tail_a", a_out, tail_a, 0.999)
     else:
         failures.append("a route id outside the 256 experts")
+    if final_norm:
+        # As in the final-norm test: the cosine bounds above cannot see the norm's scale.
+        want = (_rms(h_out.bfloat16().float(), 1e-5) * weights["in_gain"]).bfloat16()
+        steps = _steps(a_out.view(torch.int16), want.view(torch.int16))
+        if int(steps.amax()) > 1:
+            failures.append(f"final norm: {int((steps > 1).sum())} values more than one BF16 step from the reference")
     # The K / V rows come from the kernel's own projection, which is checked by itself (``_sum_failures``). The kernel
     # rounds the FP32 sum of its two K halves, and near a midpoint that sum and the exact one round to different sides.
     # The head norm can make such a flip two steps of k: where a step of x times inv is m steps of k (1 < m < 2), it
@@ -1492,6 +1502,10 @@ def _ends(device, rank):
     return kinds, stored["cos_sin"]
 
 
+# The model's two ends (BF16 expert layers 0 and 61, the final norm) around the MXFP4 layers, as well.
+_ENDS = [False, pytest.param(True, marks=requires_tp8_bf16)]
+
+
 def _chain_worker(rank, world, port, ends=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
@@ -1691,6 +1705,9 @@ def test_bf16_packing_memory():
 
 # The chain's layers: sliding, full, sliding (as SGLang interleaves them), each with its own weights.
 _CHAIN_KINDS = {1: False, 2: True, 3: False}
+# With the model's two ends, as in :func:`_ends`: layers 0 (BF16 experts, sliding), 1 and 2 (MXFP4, full then sliding)
+# and 61 (layer 0's BF16 experts, full) with the model's final norm.
+_CHAIN_ENDS = {0: False, 1: True, 2: False, 61: True}
 _CHAIN_WIDTHS = (1, 8, 16)
 # Bounds of the independent check: the reference layer computes every stage itself from the kernel's inputs to the
 # layer (its own z, hp, route, pooled rows and experts). The kernel and the reference sum in other orders, so their hp
@@ -1700,25 +1717,28 @@ _CHAIN_WIDTHS = (1, 8, 16)
 # that boundary, within ``_CHAIN_ROUTE_GAP`` (about 4x that gap), leaves the row out of the cosine check; any other
 # difference fails. The other rows' whole residual rows and next attention input measured a min cosine of 0.9947 at
 # widths 1, 8 and 16 (the error starts in z, whose bound is 0.998 in the stage test); ``_CHAIN_COS`` leaves 2x that
-# error. A chain of reference layers is not a usable reference: with these random weights, the reference chain
+# error. With the model's two ends (``_CHAIN_ENDS``), the MXFP4 layers measured 0.9949 and the BF16 layers 0 and 61
+# 0.99997. A chain of reference layers is not a usable reference: with these random weights, the reference chain
 # started from inputs one BF16 step apart in 1 % of their values reaches a row cosine of 0.32 against itself by the
 # third layer, so per layer is how the kernel's error stays measurable.
 _CHAIN_ROUTE_GAP = 1e-3
 _CHAIN_COS = 0.99
 
 
-def _reference_layer(weights, h, a, batch, k_cache, v_cache, *, full, rank):
+def _reference_layer(weights, h, a, batch, k_cache, v_cache, *, full, rank, final_norm=False):
     """``(h_out, a_out, ids, biased)``: the reference layer from the residual rows ``h`` and attention input ``a``,
     every stage computed by itself (no kernel value but the inputs enters), with the K / V rows written into
-    ``k_cache`` / ``v_cache``; and its route ids and every expert's biased score."""
+    ``k_cache`` / ``v_cache``; and its route ids and every expert's biased score. A layer with BF16 experts uses
+    :func:`_bf16_expert_reference`; ``final_norm``: ``a_out`` is the model's final norm."""
     z = _attention(weights, a, batch.lengths, batch.slots.long(), batch.page_table, k_cache, v_cache, full=full,
                    window=_WINDOW)
     h1 = torch.cat(_rank_gather(_attention_residual(weights, z, h, rank=rank)), dim=-1)
     ids, scores, biased = _route_reference(weights, h1, rank=rank)
     selected = scores.gather(1, ids)
     route_weights = selected / (selected.sum(dim=-1, keepdim=True) + 1e-15)
-    experts = _expert_reference(weights, _pool_reference(weights, h1, rank=rank), ids)
-    h_out, a_out = _ffn_tail(weights, h1, experts, route_weights)
+    expert_reference = _bf16_expert_reference if "expert" in weights else _expert_reference
+    experts = expert_reference(weights, _pool_reference(weights, h1, rank=rank), ids)
+    h_out, a_out = _ffn_tail(weights, h1, experts, route_weights, final_norm)
     return h_out, a_out, ids, biased
 
 
@@ -1740,12 +1760,17 @@ def _boundary_swaps(got_ids, ids, biased):
     return swapped, failures
 
 
-def _layer_chain_worker(rank, world, port):
+def _layer_chain_worker(rank, world, port, ends=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
+    kinds = _CHAIN_ENDS if ends else _CHAIN_KINDS
     layers = {}
-    for i, full in _CHAIN_KINDS.items():
-        logical, stored = _layer_weights(device, rank, _SEED + 10 * i)
+    for i, full in kinds.items():
+        if i == 61:
+            logical, packed = layers[0]
+            layers[i] = (logical, dataclasses.replace(packed, full=full))
+            continue
+        logical, stored = (_bf16_layer_weights if i == 0 else _layer_weights)(device, rank, _SEED + 10 * i)
         layers[i] = (logical, ops.muse_decode_monokernel_weights(stored, full=full))
         del stored
     failures, report = [], []
@@ -1754,13 +1779,15 @@ def _layer_chain_worker(rank, world, port):
         caches = {i: (batch.k_cache.clone(), batch.v_cache.clone()) for i in layers}
         ws.prepare({i: packed
                     for i, (_, packed) in layers.items()}, caches=caches, max_pages=batch.page_table.shape[1],
-                   shapes=(width, ))
+                   shapes=(width, ), pre_norm_bf16=ends)
         _advance(cpu_group)
         stream, x = batch.h.clone(), batch.a.clone()
         positions = batch.seq_len.long() - 1
-        for i, full in _CHAIN_KINDS.items():
+        for i, full in kinds.items():
             logical, packed = layers[i]
-            label = f"d{width} layer {i} ({'full' if full else 'sliding'})"
+            final = ends and i == 61  # the model's final norm
+            kind = ("full" if full else "sliding") + (", BF16 experts" if "expert" in logical else "")
+            label = f"d{width} layer {i} ({kind})"
             # The layer's inputs: the previous layer's whole rows and attention input (the batch's for the first).
             inputs = dataclasses.replace(batch, h=stream, a=x, k_cache=caches[i][0], v_cache=caches[i][1])
             # The mailbox step advances after a step's last layer, so the launch's tag is the step before it.
@@ -1768,16 +1795,17 @@ def _layer_chain_worker(rank, world, port):
             before = tuple(t.view(torch.uint8).clone() for t in caches[i])
             x, stream = ops.muse_decode_monokernel(x, stream, packed, ws, i, positions=positions,
                                                    new_stream=torch.empty_like(stream), out=torch.empty_like(x),
-                                                   cos_sin=logical["cos_sin"], **batch.meta(*caches[i]))
+                                                   cos_sin=logical["cos_sin"], pre_norm_bf16=final,
+                                                   **batch.meta(*caches[i]))
             # Every stage against the reference fed the kernel's own input to it, as in the stage test.
             more, got = _verify(ws, rank, cpu_group, i, full, inputs, logical, stream, x, before, step=tag_step,
-                                exact=False)
+                                exact=False, final_norm=final)
             failures += [f"{label}: {f}" for f in more]
             failures += [f"{label}: {f}" for f in _replicated((("h_out", _bits(stream)), ("a_out", _bits(x))))]
             # The whole layer against the reference computing every stage itself from the same inputs.
             ref_k, ref_v = (t.clone().view(caches[i][0].dtype) for t in before)
             ref_h, ref_a, ids, biased = _reference_layer(logical, inputs.h, inputs.a, batch, ref_k, ref_v, full=full,
-                                                         rank=rank)
+                                                         rank=rank, final_norm=final)
             swapped, more = _boundary_swaps(got["ids"], ids, biased)
             failures += [f"{label}: {f}" for f in more]
             keep = torch.ones(width, dtype=torch.bool, device=device)
@@ -1798,13 +1826,17 @@ def _layer_chain_worker(rank, world, port):
 
 
 @requires_tp8
-def test_layer_chain_matches_the_reference_layer_by_layer():
+@pytest.mark.parametrize("ends", _ENDS)
+def test_layer_chain_matches_the_reference_layer_by_layer(ends):
     """Three layers (sliding, full, sliding; each its own weights) at widths 1, 8 and 16, whole rows handed from each
     layer to the next. Each layer is checked against the reference fed that layer's inputs from the kernel: every
     stage as in the stage test (``_verify``: the reference fed the kernel's own input to each stage), and the whole
     layer against the reference computing every stage itself (``_CHAIN_COS``, with routes that may differ only at the
-    8th / 9th boundary within ``_CHAIN_ROUTE_GAP``). Every rank holds the same bits of each layer's outputs."""
-    _spawn(_layer_chain_worker, _WORLD, timeout_s=1800)
+    8th / 9th boundary within ``_CHAIN_ROUTE_GAP``). Every rank holds the same bits of each layer's outputs.
+    ``ends``: four layers (``_CHAIN_ENDS``) instead: 0 (BF16 experts, sliding), 1 and 2 (MXFP4, full then sliding)
+    and 61 (layer 0's BF16 experts, full). The reference uses :func:`_bf16_expert_reference` for layers 0 and 61, and
+    layer 61's ``out`` is the model's final norm."""
+    _spawn(_layer_chain_worker, _WORLD, ends, timeout_s=1800)
 
 
 def _expert_override(device, rank):
@@ -1942,10 +1974,6 @@ def _graph_worker(rank, world, port, ends=False):
     _finish(s.ws, s.cpu_group, failures, "graph replays")
 
 
-# The model's two ends (BF16 expert layers 0 and 61, the final norm) around the MXFP4 layers, as well.
-_ENDS = [False, pytest.param(True, marks=requires_tp8_bf16)]
-
-
 @requires_tp8
 @pytest.mark.parametrize("ends", _ENDS)
 def test_graph_replays_need_no_host_state(ends):
@@ -1960,14 +1988,19 @@ def test_graph_replays_need_no_host_state(ends):
 _REPLAY_ORDER = (16, 1, 8, 2, 16, 4, 1, 16, 2, 8, 16)
 
 
-def _width_graph_worker(rank, world, port):
+def _width_graph_worker(rank, world, port, ends=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+    if ends:
+        kinds, cos_sin = _ends(device, rank)
+    else:
+        weights, stored = _layer_weights(device, rank, _SEED)
+        kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+        cos_sin = weights["cos_sin"]
     full = _make_batch(device, rank, _LENGTHS, _SEED)
     caches = {i: (full.k_cache.clone(), full.v_cache.clone()) for i in kinds}
-    ws.prepare(kinds, caches=caches, max_pages=full.page_table.shape[1], shapes=sorted(set(_REPLAY_ORDER)))
+    ws.prepare(kinds, caches=caches, max_pages=full.page_table.shape[1], shapes=sorted(set(_REPLAY_ORDER)),
+               pre_norm_bf16=ends)
     steps = {}
     for width in sorted(set(_REPLAY_ORDER)):
         # The first ``width`` rows of one batch: every width writes its own rows' cache slots, so the widths' steps
@@ -1975,12 +2008,12 @@ def _width_graph_worker(rank, world, port):
         batch = dataclasses.replace(full, h=full.h[:width].clone(), a=full.a[:width].clone(),
                                     lengths=full.lengths[:width], seq_len=full.seq_len[:width].clone(),
                                     slots=full.slots[:width].clone(), page_table=full.page_table[:width].clone())
-        metas = {i: dict(batch.meta(*caches[i]), cos_sin=weights["cos_sin"]) for i in kinds}
+        metas = {i: dict(batch.meta(*caches[i]), cos_sin=cos_sin) for i in kinds}
         stream = torch.empty_like(batch.h)
 
         def eager(batch=batch, metas=metas, stream=stream):
             stream.copy_(batch.h)
-            return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas)]
+            return [_bits(t) for t in _adapter_step(ws, kinds, stream, batch.a, metas, pre_norm=ends)]
 
         steps[width] = SimpleNamespace(batch=batch, metas=metas, stream=stream, ref=eager())
     _advance(cpu_group)
@@ -1988,12 +2021,12 @@ def _width_graph_worker(rank, world, port):
     side.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(side):
         for s in steps.values():
-            _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False)
+            _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False, pre_norm=ends)
     torch.cuda.current_stream().wait_stream(side)
     for s in steps.values():
         s.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(s.graph):
-            s.out = _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False)
+            s.out = _adapter_step(ws, kinds, s.stream, s.batch.a, s.metas, check=False, pre_norm=ends)
     start = int(ws.step.item())
     rng = random.Random(rank)
     failures = []
@@ -2017,12 +2050,14 @@ def _width_graph_worker(rank, world, port):
 
 
 @requires_tp8
-def test_graph_replays_alternate_widths():
-    """One workspace prepared for widths 1, 2, 4, 8 and 16 with a sliding and a full layer, a CUDA graph of one adapter
-    step at each width, replayed in an order that moves between narrow and wide launches (``_REPLAY_ORDER``), each
-    rank after its own random host delay: every replay gives the eager step's bits for its width, so no zero-sentinel
-    word that a launch of another width left behind reads as arrived, and the counter counts every step."""
-    _spawn(_width_graph_worker, _WORLD, timeout_s=1800)
+@pytest.mark.parametrize("ends", _ENDS)
+def test_graph_replays_alternate_widths(ends):
+    """One workspace prepared for widths 1, 2, 4, 8 and 16 with a sliding and a full layer (``ends``: the four layers
+    of :func:`_ends`, the last with the final norm), a CUDA graph of one adapter step at each width, replayed in an
+    order that moves between narrow and wide launches (``_REPLAY_ORDER``), each rank after its own random host delay:
+    every replay gives the eager step's bits for its width, so no zero-sentinel word that a launch of another width
+    left behind reads as arrived, and the counter counts every step."""
+    _spawn(_width_graph_worker, _WORLD, ends, timeout_s=1800)
 
 
 def _wrap_worker(rank, world, port, ends=False):
