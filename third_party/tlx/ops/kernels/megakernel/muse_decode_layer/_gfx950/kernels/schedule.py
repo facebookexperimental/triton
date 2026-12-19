@@ -55,6 +55,14 @@ def is_fixed(plan, name):
 
 
 @triton.constexpr_function
+def is_zero_sentinel(plan, name):
+    """Whether mailbox region ``name`` can hold zero-sentinel words: a fixed region (one word a value, not a row's
+    pairs) that is also a peer region. A peer region has two copies that launches alternate, so a word re-armed in
+    one launch is stored to again only two launches later; that spacing is what lets re-arming skip a fence."""
+    return plan.plan.is_fixed(name) and plan.plan.is_peer(name)
+
+
+@triton.constexpr_function
 def peer_copy(plan, name):
     """Pairs between the two copies of peer region ``name``."""
     return plan.plan.peer_copy(name)

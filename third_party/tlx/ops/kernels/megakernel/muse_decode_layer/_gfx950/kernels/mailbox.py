@@ -1059,7 +1059,7 @@ class Mailbox:
         this rank's copy of zero-sentinel region ``region``, system scope, with no wait (each word is its own flag).
         ``RUN4`` and ``UNIFORM`` as :func:`_zs_store_pinned` takes them. ``self`` is the launch's mailbox (not a
         :meth:`row` view): ``index`` includes the row."""
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         _zs_store_pinned(self.words(region) + index, zs_enc(words), mask, LAYOUT, RUN4, UNIFORM)
 
     @triton.jit
@@ -1067,8 +1067,7 @@ class Mailbox:
         """Store the 32-bit ``words`` (in ``LAYOUT``) as zero-sentinel words (:func:`zs_enc`) at word ``index`` of
         rank ``peer``'s copy of zero-sentinel region ``region``, system scope. ``self`` is the launch's mailbox (not
         a :meth:`row` view): ``index`` includes the row."""
-        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put_peer_pinned needs a peer region")
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         ptrs = self.peers.translate(self.words(region) + index, peer)
         _zs_store_pinned(ptrs, zs_enc(words), mask, LAYOUT)
 
@@ -1076,16 +1075,14 @@ class Mailbox:
     def zs_put2_peer_pinned(self, region: tl.constexpr, peer, index, lo, hi, LAYOUT: tl.constexpr, mask=None):
         """:meth:`zs_put_peer_pinned` of the word pairs ``(lo, hi)`` at words ``index`` and ``index + 1`` (``index``
         even), one ``dwordx2`` a pair: a wave's pairs are then whole runs, not two strided dword stores."""
-        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put2_peer_pinned needs a peer region")
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         ptrs = self.peers.translate(self.words(region) + index, peer).to(tl.pointer_type(tl.int64), bitcast=True)
         _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT)
 
     @triton.jit
     def zs_put2_lanes_pinned(self, region: tl.constexpr, peers, index, lo, hi, LAYOUT: tl.constexpr, mask=None):
         """:meth:`zs_put2_peer_pinned` with a peer a pair (``peers``, like ``index``; :meth:`Peers.translate_lanes`)."""
-        tl.static_assert(schedule.is_peer(self.plan, region), "zs_put2_lanes_pinned needs a peer region")
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         ptrs = self.peers.translate_lanes(self.words(region) + index, peers).to(tl.pointer_type(tl.int64), bitcast=True)
         _zs_put2_pinned(ptrs, lo, hi, mask, LAYOUT)
 
@@ -1094,7 +1091,7 @@ class Mailbox:
         """Spin until the zero-sentinel words at word ``index`` of ``region`` (in ``LAYOUT``; a replicated layout
         polls a copy a thread) have all arrived, system scope; return them decoded. Re-arm them after every thread
         that polls them has met at a barrier (:meth:`zs_rearm_pinned`)."""
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         return _zs_poll_pinned(self.words(region) + index, LAYOUT)
 
     @triton.jit
@@ -1112,7 +1109,7 @@ class Mailbox:
         tensor's addresses from a second uniform base. ``index`` holds quads of 4 consecutive words a thread
         (``LAYOUT``), each quad one ``global_load_dwordx4``; a lane re-loads only its quads with a word still 0.
         Returns the two tensors of words, decoded."""
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         base0 = (self.scratch + self._base(region)).to(tl.int64)
         return _zs_poll2off_x4_pinned(base0, base0 + DELTA * 4, (index * 4).to(tl.int32), LAYOUT)
 
@@ -1120,7 +1117,7 @@ class Mailbox:
     def zs_pre_poll_spread(self, region: tl.constexpr, at, N: tl.constexpr):
         """Wave 0 spins on up to 64 of the ``N`` words ``at ..`` of zero-sentinel region ``region``, spread evenly;
         then a barrier."""
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         i = lanes()
         LL: tl.constexpr = lane_layout(tlx.num_warps())
         _zs_pre_poll(self.words(region) + at + tl.minimum((i % 64) * N // 64, N - 1), (i < 64).to(tl.int32), LL)
@@ -1129,7 +1126,7 @@ class Mailbox:
     def zs_rearm_pinned(self, region: tl.constexpr, index, LAYOUT: tl.constexpr):
         """Re-arm (store 0 to) the zero-sentinel words at word ``index`` of ``region``, the first copy of each in
         ``LAYOUT``. No fence: the next store to them comes two launches later (``region`` is a peer region)."""
-        tl.static_assert(schedule.is_fixed(self.plan, region), "zero-sentinel words need a fixed region")
+        tl.static_assert(schedule.is_zero_sentinel(self.plan, region), "zero-sentinel words need a fixed peer region")
         _zs_store_pinned(self.words(region) + index, tl.zeros(index.shape, tl.int32), None, LAYOUT)
 
     @triton.jit
