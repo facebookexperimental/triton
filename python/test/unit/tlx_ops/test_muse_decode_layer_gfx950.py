@@ -34,7 +34,8 @@ import triton.language as tl
 
 from triton._internal_testing import is_hip_cdna4
 from triton.tlx import ops
-from triton.tlx.ops import InvalidInput
+from triton.tlx.ops import InvalidInput, UnsupportedOp
+from triton.tlx.ops._catalog import CATALOG
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer import gfx950
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950 import _runner, bf16_experts, packing, peer
 from triton.tlx.ops.kernels.megakernel.muse_decode_layer._gfx950.kernels import mailbox, plan
@@ -1225,6 +1226,21 @@ def test_pre_norm_bf16_needs_whole_rows_and_the_last_layer():
     with it, the last layer needs it and whole rows. ``prepare`` with it raises when the last prepared layer holds
     MXFP4 experts."""
     _spawn(_pre_norm_worker, _WORLD, timeout_s=300)
+
+
+def test_pre_norm_bf16_is_a_catalog_capability(monkeypatch):
+    """Of the op's catalog entries only gfx950's declares ``supports_pre_norm_bf16``. An entry without it rejects
+    ``pre_norm_bf16=True`` with ``UnsupportedOp`` before it launches anything (CPU only)."""
+    specs = {spec.arch: spec for spec in CATALOG if spec.op == "muse_decode_monokernel"}
+    assert {arch for arch, spec in specs.items() if spec.supports_pre_norm_bf16} == {"gfx950"}
+    without = dataclasses.replace(specs["gfx950"], supports_pre_norm_bf16=False)
+    monkeypatch.setattr(ops, "_muse_decode_monokernel_impl", lambda device:
+                        ((lambda *args, **kwargs: pytest.fail("launched")), without))
+    x = torch.zeros(1, _HIDDEN, dtype=torch.bfloat16)
+    unused = dict.fromkeys(("seq_lens", "cache_loc", "page_table", "k_cache", "v_cache", "cos_sin"))
+    with pytest.raises(UnsupportedOp, match="does not support pre_norm_bf16 on gfx950"):
+        ops.muse_decode_monokernel(x, x.float(), None, SimpleNamespace(world=_WORLD), 61, positions=None,
+                                   pre_norm_bf16=True, **unused)
 
 
 # --- One GPU: mailbox stores -----------------------------------------------------------------------------------------

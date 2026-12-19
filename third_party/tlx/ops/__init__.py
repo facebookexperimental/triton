@@ -2084,7 +2084,7 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     ``out`` the model's final norm of the BF16-rounded new residual: ``bf16(rmsnorm(bf16(new_stream)) * in_gain)``
     in FP32 with eps 1e-5, where that layer's ``in_gain`` holds the final norm's gain (``norm_residual_norm`` with
     ``pre_norm_bf16``). The sum of squares adds 16 partial sums in a fixed order. It needs whole residual rows.
-    sm100 does not support it.
+    sm100 does not support it (``UnsupportedOp``).
     """
     import torch
 
@@ -2093,6 +2093,8 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     fn, spec = _muse_decode_monokernel_impl(x.device)
     check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
     check_backward(spec, x, stream, out, new_stream)
+    if pre_norm_bf16 and not spec.supports_pre_norm_bf16:
+        raise UnsupportedOp(f"tlx.ops.muse_decode_monokernel does not support pre_norm_bf16 on {spec.arch}")
     out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
     if not keep_residual_cols and new_stream is None:
         new_stream = torch.empty(x.shape, dtype=torch.float32, device=x.device)
@@ -2104,9 +2106,6 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
                       keep_residual_cols=keep_residual_cols, pre_norm_bf16=pre_norm_bf16)
         if keep_residual_cols:
             raise InvalidInput("tlx.ops.muse_decode_monokernel on sm100 expects whole residual rows")
-        if pre_norm_bf16:
-            raise InvalidInput("tlx.ops.muse_decode_monokernel on sm100 does not compute the final norm "
-                               "(pre_norm_bf16)")
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)
     return out, new_stream
 
