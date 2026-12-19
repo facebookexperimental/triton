@@ -133,9 +133,9 @@ __all__ = [
     "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm",
     "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
     "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
-    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
-    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
-    "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
+    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_attn_dev_backward", "hstu_cross_attn",
+    "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward",
+    "flash_attn_varlen_backward", "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
     "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
     "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4", "mm_all_reduce_norm_residual_norm",
     "mm_all_reduce_norm_residual_norm_workspace"
@@ -3178,13 +3178,28 @@ def rmsnorm_cat(parts, weights, *, part_weights=None, eps=1e-5, space=None):
             raise InvalidInput(f"tlx.ops.rmsnorm_cat: {error}") from error
 
 
+def _hstu_full_attn_size_kwargs(op, spec, full_attn_size):
+    if not full_attn_size:
+        return {}
+    if not spec.supports_full_attn_size:
+        raise UnsupportedOp(f"tlx.ops.{op} does not support full_attn_size on {spec.arch}")
+    return dict(full_attn_size=full_attn_size)
+
+
 def hstu_attn_dev(q, k, v, seq_offsets, max_seq_len, attn_scale, alpha=None, causal=True, num_targets=None,
-                  max_attn_len=0, contextual_seq_len=0, *, space="full"):
+                  max_attn_len=0, contextual_seq_len=0, full_attn_size=0, *, space="full"):
     """HSTU ragged attention over `(total_tokens, H, HEAD_DIM)` fp16/bf16. Differentiable.
 
     Scores are SiLU-scaled rather than softmaxed, which is why this is its own
     op. `seq_offsets` is `(B + 1,)` prefix offsets; `alpha` defaults to
-    `1 / HEAD_DIM`.
+    `1 / HEAD_DIM`. `attn_scale` multiplies the activations; None means
+    `1 / max_seq_len`. In a sequence of `n` tokens, query `i` sees key `j` when
+    `j == i` or `p(j) < p(i)`, where `p(t) = min(t, n - num_targets[b])`: the
+    targets see the other tokens and themselves only. `max_attn_len > 0` also
+    requires `p(i) - p(j) <= max_attn_len`, except, when `full_attn_size > 0`,
+    for queries with `p(i) >= n - num_targets[b] - full_attn_size`;
+    `full_attn_size` has no effect without `max_attn_len`. Entries declare
+    `full_attn_size` support in the catalog.
 
     Causal-only: `causal=False` raises `InvalidInput`. The argument is kept so
     the intent is stated at the call site rather than assumed.
@@ -3194,9 +3209,36 @@ def hstu_attn_dev(q, k, v, seq_offsets, max_seq_len, attn_scale, alpha=None, cau
     check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], causal=causal)
     check_backward(spec, q, k, v)
     _check_enforced("hstu_attn_dev", spec, invariance)
+    extra = _hstu_full_attn_size_kwargs("hstu_attn_dev", spec, full_attn_size if max_attn_len else 0)
     return fn(q, k, v, seq_offsets, max_seq_len, alpha if alpha is not None else 1.0 / q.shape[-1], causal=causal,
               attn_scale=attn_scale, num_targets=num_targets, max_attn_len=max_attn_len,
-              contextual_seq_len=contextual_seq_len, space=space_name)
+              contextual_seq_len=contextual_seq_len, space=space_name, **extra)
+
+
+def hstu_attn_dev_backward(dout, q, k, v, seq_offsets, max_seq_len, attn_scale, alpha=None, causal=True,
+                           num_targets=None, max_attn_len=0, contextual_seq_len=0, full_attn_size=0, *, out=None,
+                           space=None):
+    """Return `(dq, dk, dv)` of `hstu_attn_dev` for the output gradient `dout`.
+
+    Takes `hstu_attn_dev`'s arguments, for callers that run the forward
+    themselves and keep only its inputs. `out=(dq, dk, dv)` writes the
+    gradients into the given tensors. Inputs may require gradients; this call
+    builds no autograd graph. Deterministic algorithms are unsupported.
+    """
+    import torch
+
+    if torch.are_deterministic_algorithms_enabled():
+        raise UnsupportedOp("hstu_attn_dev_backward does not provide deterministic gradients")
+    space_name, invariance = _normalize_space_arg("hstu_attn_dev_backward", space)
+    _check_single_config_space("hstu_attn_dev_backward", space_name)
+    fn, spec = impl_for("hstu_attn_dev_backward", device=q.device)
+    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], causal=causal)
+    _check_enforced("hstu_attn_dev_backward", spec, invariance)
+    extra = _hstu_full_attn_size_kwargs("hstu_attn_dev_backward", spec, full_attn_size if max_attn_len else 0)
+    with torch.no_grad():
+        return fn(dout, q, k, v, seq_offsets, max_seq_len, alpha if alpha is not None else 1.0 / q.shape[-1],
+                  causal=causal, attn_scale=attn_scale, num_targets=num_targets, max_attn_len=max_attn_len,
+                  contextual_seq_len=contextual_seq_len, out=out, **extra)
 
 
 _HSTU_CROSS_ATTN_IMPLS = {}

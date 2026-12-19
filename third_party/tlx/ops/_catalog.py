@@ -53,6 +53,7 @@ class OpSpec:
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
+    supports_full_attn_size: bool = False  # hstu_attn_dev(_backward): the impl takes full_attn_size=
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -1079,8 +1080,19 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.hstu_attn.sm80:hstu_attn",
         invariant_vocab=_HSTU_DIMS,
         dtypes=_BF16,
-        # Causal-only, forward-only; the implementation checks the rest.
+        # Causal-only; the implementation checks the rest (head dim 128 when a gradient is required).
         accepts=lambda d: bool(d.get("causal", True)) and d.get("HEAD_DIM") in (64, 128),
+        supports_backward=True,
+    ),
+    OpSpec(
+        op="hstu_attn_dev_backward",
+        arch="sm80",
+        variant="cp_async_kv_stationary",
+        impl="triton.tlx.ops.kernels.hstu_attn.sm80:hstu_attn_backward",
+        invariant_vocab=_HSTU_DIMS,
+        dtypes=_BF16,
+        accepts=lambda d: bool(d.get("causal", True)) and d.get("HEAD_DIM") == 128,
+        supports_full_attn_size=True,
     ),
     OpSpec(
         op="hstu_attn_dev",
