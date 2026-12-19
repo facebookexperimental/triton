@@ -123,6 +123,8 @@ from ._normalization import (
     softmax_fwd,
 )
 
+from .kernels.mm_mxfp._shapes import WUKONG_TILES
+
 __all__ = [
     "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
     "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "grouped_mm", "grouped_mm_swiglu", "moe", "moe_routing",
@@ -439,6 +441,16 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
     if sf_layout == "mfma_preshuffled":
+        tiles = WUKONG_TILES.get((M, N, K))
+        if tiles:
+            tile_n = tiles[1]
+            rows_a = M // 96 * 128 if tile_n == 160 else M
+            rows_b = ((N + tile_n - 1) // tile_n) * (192 if tile_n == 160 else 256)
+            sizes = a_scale.numel(), b_scale.numel()
+            if sizes == (rows_a * (K // 32), rows_b * (K // 32)):
+                return
+            if tile_n in (160, 224) and sizes == (M * (K // 32), N * (K // 32)):
+                return
         expected_a = ((M + 127) // 128) * 128 * (K // 32)
         expected_b = (2 * N * (K // 32) if M <= 128 and N % 32 == 0 and K % 128 == 0 else
                       ((N + 127) // 128) * 128 * (K // 32) if (M, N, K) in {
@@ -468,9 +480,11 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
 def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None, sf_layout="natural", space=None):
     """``a @ b.T`` over pre-quantized MX inputs, returning BF16 ``[M, N]``.
 
-    ``a_dtype`` and ``b_dtype`` name the MX element formats; every backend supports only ``"e4m3"`` today.
-    ``a`` is contiguous E4M3 ``[M, K]`` and ``b`` is contiguous E4M3 ``[N, K]``
-    (K-major, as for a linear weight); K must be a multiple of 128.
+    ``a_dtype`` and ``b_dtype`` must both be ``"e4m3"`` or, on gfx950, both ``"e2m1"``.
+    For E4M3, ``a`` and ``b`` have shapes ``[M, K]`` and ``[N, K]``. For E2M1, they have
+    shapes ``[M, K // 2]`` and ``[N, K // 2]`` with two values per byte (low nibble first),
+    stored as ``torch.uint8`` or ``torch.float4_e2m1fn_x2``. Both operands are contiguous
+    and K-major; logical K must be a multiple of 128.
     M and N may be ragged on gfx950; sm100 takes a ragged M (TMA zero-fills the rows past M and clips their
     stores) with a 128-aligned N, and gfx1250 requires 256-aligned M and N with K of at least 256.
     Each run of 32 values along K has one E8M0 scale. ``sf_layout="natural"``
@@ -481,7 +495,8 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     used by supported shape-selected FlyDSL configs: repeat-2 A / repeat-3 B
     for 128x192 tiles, repeat-4 A / repeat-3 B for 256x192 tiles, and repeat-2
     A / repeat-4 B for 128x256 tiles. Each 96-row B chunk in a 192-wide tile
-    occupies 128 physical rows. A supplied ``out`` is returned by identity.
+    occupies 128 physical rows. E2M1 supports only natural and cuBLAS-blocked
+    scales. A supplied ``out`` is returned by identity.
     Forward-only.
 
     ``space=None`` uses "full" on sm100 (autotuning) and "heuristic" on gfx950
@@ -491,8 +506,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     """
     import torch
 
-    if (a_dtype, b_dtype) != ("e4m3", "e4m3"):
-        raise UnsupportedOp("tlx.ops.mm_mxfp supports only a_dtype='e4m3' and b_dtype='e4m3'; "
+    fp4 = (a_dtype, b_dtype) == ("e2m1", "e2m1")
+    if not fp4 and (a_dtype, b_dtype) != ("e4m3", "e4m3"):
+        raise UnsupportedOp("tlx.ops.mm_mxfp requires matching a_dtype and b_dtype of 'e4m3' or 'e2m1'; "
                             f"got a_dtype={a_dtype!r}, b_dtype={b_dtype!r}")
     tensors = (a, a_scale, b, b_scale)
     if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
@@ -500,19 +516,30 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     if a.ndim != 2 or b.ndim != 2:
         raise InvalidInput("tlx.ops.mm_mxfp expects rank-2 a and b; "
                            f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
-    M, K = a.shape
+    M, packed_k = a.shape
     N, b_k = b.shape
-    if b_k != K:
+    if b_k != packed_k:
         raise InvalidInput("tlx.ops.mm_mxfp reduction dimensions must match; "
                            f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    K = packed_k * (2 if fp4 else 1)
     if min(M, N, K) <= 0 or K % 128:
         raise InvalidInput("tlx.ops.mm_mxfp requires positive M and N and K divisible by 128; "
                            f"got M={M}, N={N}, K={K}")
     key = _target(a.device).key if a.device.type == "cuda" else None
+    if fp4 and key != "gfx950":
+        raise UnsupportedOp("tlx.ops.mm_mxfp supports 'e2m1' only on gfx950")
     if (N % 128 and key != "gfx950") or (M % 128 and key not in ("gfx950", "sm100")):
         raise InvalidInput("tlx.ops.mm_mxfp requires N divisible by 128 outside gfx950, and M divisible by 128 "
                            f"outside gfx950 and sm100; got M={M}, N={N}")
-    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+    if fp4:
+        packed_dtypes = (torch.uint8, torch.float4_e2m1fn_x2)
+        if a.dtype not in packed_dtypes or b.dtype not in packed_dtypes:
+            raise InvalidInput("tlx.ops.mm_mxfp expects packed E2M1 a and b; "
+                               f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
+        if sf_layout not in ("natural", "cublas_blocked"):
+            raise InvalidInput("tlx.ops.mm_mxfp supports only natural or cublas_blocked scales for E2M1; "
+                               f"got sf_layout={sf_layout!r}")
+    elif a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise InvalidInput("tlx.ops.mm_mxfp expects E4M3 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
     valid_scale_dtypes = ((torch.uint8, torch.float8_e8m0fnu) if sf_layout == "mfma_preshuffled" else
@@ -545,6 +572,8 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     check_inputs(spec, dtype=a.dtype, base_ptrs=tuple(tensor.data_ptr() for tensor in tma_tensors))
     check_backward(spec, *tensors, out)
     _check_enforced("mm_mxfp", spec, invariance)
+    if fp4:
+        return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name, fp4=True)
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name)
 
 
