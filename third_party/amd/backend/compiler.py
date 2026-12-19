@@ -510,6 +510,11 @@ class HIPOptions:
     # so kernels near the register limit can turn them off. No effect on other
     # targets.
     va_vdst_anti_hints: bool = True
+    # Compute each LDS address whose constant offset is 64 KiB or more (too large
+    # for the 16-bit DS immediate) once, outside loops, instead of with a VALU
+    # add at every access. TRITON_HIP_ANCHOR_LDS_BASES enables it for every
+    # kernel. Only tested on gfx1250.
+    anchor_lds_bases: bool = False
 
     # Cache-keyed, per-kernel schedule-group-barrier planning. Keep this name
     # distinct from the pre-existing TTGIR dot-decomposition scheduler.
@@ -523,6 +528,13 @@ class HIPOptions:
 
     # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
+
+    # Experimental: annotate conditional loads with rocdl.balance_waits. On supported targets,
+    # LLVM can pad the opposite arm to keep partial waits exact on both paths.
+    # Off by default; enable per kernel with
+    # `kernel[grid](..., counter_padding=True)` (or `triton.Config(..., counter_padding=True)`), or
+    # process-wide with TRITON_HIP_COUNTER_PADDING=1.
+    counter_padding: bool = False
 
     def __post_init__(self):
         if self.wgp_cu_mode not in ("wgp", "cu"):
@@ -543,6 +555,8 @@ class HIPOptions:
             raise ValueError("enable_wmma_queuing requires an AMD gfx1250 target")
         if type(self.va_vdst_anti_hints) is not bool:
             raise ValueError("va_vdst_anti_hints must be a bool")
+        if type(self.anchor_lds_bases) is not bool:
+            raise ValueError("anchor_lds_bases must be a bool")
 
         if self.ctas_per_cga is not None:
             dims = tuple(self.ctas_per_cga)
@@ -636,6 +650,8 @@ class HIPBackend(BaseBackend):
             # explicit per-config value takes precedence so autotuning can
             # select the scheduler independently for each kernel variant.
             args["enable_sched_group_barrier_scheduler"] = knobs.amd.enable_ttgir_schedule
+        if knobs.amd.counter_padding is not None:
+            args["counter_padding"] = knobs.amd.counter_padding
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() if k in opts and opts[k] is not None})
         args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args.get("enable_fp_fusion"))
         return HIPOptions(**args)
@@ -1020,6 +1036,7 @@ class HIPBackend(BaseBackend):
             __HIP_FTZ,
             options.enable_tree_reduction,
             options.wgp_cu_mode == "cu",
+            options.counter_padding,
         )
         # Lower Proton segment values before warp specialization captures partition operands.
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
@@ -1177,6 +1194,9 @@ class HIPBackend(BaseBackend):
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-x")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-y")
             kernel_fn.remove_fn_attr("amdgpu-no-workgroup-id-z")
+
+        if options.anchor_lds_bases or knobs.amd.anchor_lds_bases:
+            amd.add_anchor_lds_bases_llvm_pass(kernel_fn)
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
         if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):

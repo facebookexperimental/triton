@@ -44,6 +44,7 @@ import argparse
 import ast
 import collections
 import datetime as dt
+import functools
 import glob
 import hashlib
 import html
@@ -104,6 +105,26 @@ KERNEL_DIR = {
     "hstu_attn_dev": "hstu_attn", "hstu_cross_attn": "hstu_cross_attn", "kimi_delta_attention": "kda",
     "kda_paged_prefill": "kda", "kda_recurrent_decode": "kda", "norm_fwd": "norm", "rmsnorm_cat": "norm", "moe_routing":
     "moe"
+}
+# Dispatch names the entry point, not the other kernels it calls.
+SHARED_KERNELS = {
+    ("addmm", "sm100"): {"mm/_sm100_core.py"},
+    ("addmm", "sm90"): {"mm/sm90.py", "mm/_sm90_core.py"},
+    ("addmm", "gfx950"): {"mm/gfx950.py"},
+    ("moe", "gfx950"): {"mm/gfx950.py"},
+    ("router_gemm", "sm100"): {"router_gemm/gfx950.py"},
+    ("hstu_cross_attn", "gfx950"): {"flash_attn/gfx950.py", "hstu_attn/_stubs.py", "hstu_attn/_util.py"},
+    ("flash_attn", "gfx950"): {"flash_attn_varlen/gfx950_bwd.py"},
+    ("flash_attn_varlen_mxfp8", "gfx950"): {"flash_attn_mxfp8/gfx950.py"},
+    ("grouped_gemm_mxfp8", "gfx950"): {"grouped_gemm/gfx950.py", "mm_mxfp/gfx950.py"},
+    ("tpmoe_mxfp4", "gfx950"): {"moe_mxfp/gfx950.py", "collectives/fused/moe_finalize_sharded/gfx950.py"},
+}
+SHAPE_OWNERS = {
+    "moe/_routing_shapes.py": "moe_routing",
+    "moe/_shapes.py": "moe",
+    "norm/_cat_shapes.py": "rmsnorm_cat",
+    "kda/_prefill_shapes.py": "kda_paged_prefill",
+    "kda/_decode_shapes.py": "kda_recurrent_decode",
 }
 DISPATCH = ("third_party/tlx/ops/__init__.py", "third_party/tlx/ops/_catalog.py",
             "third_party/tlx/ops/kernels/__init__.py", "third_party/tlx/language/tlx/hw/target.py")
@@ -704,23 +725,49 @@ def commits(a, b):
     return found
 
 
+@functools.lru_cache(None)
+def kernel_modules():
+    """Index the checkout's dispatch targets without importing kernel code on the CI runner."""
+    # norm_fwd is generated from module tables rather than a literal OpSpec.
+    paths = {("norm_fwd", arch): f"norm/{module}.py"
+             for arch, module in (("sm90", "sm100"), ("sm100", "sm100"), ("gfx950", "gfx950"))}
+    with open(os.path.join(REPO_ROOT, "third_party/tlx/ops/_catalog.py")) as fh:
+        tree = ast.parse(fh.read())
+    prefix = "triton.tlx.ops.kernels."
+    for call in ast.walk(tree):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id != "OpSpec":
+            continue
+        args = {k.arg: k.value.value for k in call.keywords if isinstance(k.value, ast.Constant)}
+        module = args.get("impl", "").split(":")[0]
+        if module.startswith(prefix) and "op" in args and "arch" in args:
+            paths[args["op"], args["arch"]] = module.removeprefix(prefix).replace(".", "/") + ".py"
+    return paths, set(paths.values())
+
+
 def file_rank(path, op, platform):
     """How directly `path` bears on `op` on `platform` (1 = its kernel); None if it cannot affect it."""
     arch, backend = PLATFORM_TARGET.get(platform, ("", ""))
     name = path.rsplit("/", 1)[-1]
-    kernel = re.match(r"third_party/tlx/ops/kernels/(?:fused/)?([^/]+)/", path)
+    kernel = re.match(r"third_party/tlx/ops/kernels/(.+)/[^/]+$", path)
     if kernel:
-        targets = ARCH_TAG.findall(name)
-        if targets and arch not in targets:
-            return None
+        targets, implementations = kernel_modules()
+        target = targets.get((op, arch))
         directory = kernel.group(1)
-        if directory == "mm" and name in {"sm90.py", "gfx950.py", "_sm100_core.py"} and op == "addmm":
+        relative = f"{directory}/{name}"
+        if relative == target or relative in SHARED_KERNELS.get((op, arch), ()):
             return 1
-        if directory == "mm" and name == "gfx950.py" and op == "moe":
-            return 1
-        if directory != KERNEL_DIR.get(op, op):
+        if target:
+            matches_dir = directory == target.rsplit("/", 1)[0]
+        else:
+            matches_dir = directory.removeprefix("fused/") == KERNEL_DIR.get(op, op)
+        if not matches_dir or relative in implementations:
+            return None
+        if relative in SHAPE_OWNERS and SHAPE_OWNERS[relative] != op:
             return None
         if directory == "moe" and name != "__init__.py" and ("routing" in name) != (op == "moe_routing"):
+            return None
+        arch_tags = ARCH_TAG.findall(name)
+        if arch_tags and arch not in arch_tags:
             return None
         return 2 if "shape" in name else 1
     if path == "third_party/tlx/ops/kernels/_shape_suites.py":
@@ -728,8 +775,10 @@ def file_rank(path, op, platform):
     if path in DISPATCH:
         return 3
     if path.startswith("python/test/tlx_benchmark/"):
-        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (BENCH_SCRIPT.get(
-            op, "bench_norm.py" if op == "norm_fwd" else f"bench_{op}.py"), "conftest.py", "test_ops_perf.py")
+        script = BENCH_SCRIPT.get(op, {"norm_fwd": "bench_norm.py", "paged_attention_decode":
+                                       "bench_paged_decode.py"}.get(op, f"bench_{op}.py"))
+        harness = path.startswith("python/test/tlx_benchmark/_harness/") or name in (script, "conftest.py",
+                                                                                     "test_ops_perf.py")
         return 4 if harness else None
     if path.startswith(("third_party/nvidia/", "third_party/amd/")):
         return 5 if path.startswith(backend) else None
@@ -872,6 +921,8 @@ def env_changes(a, b):
         changes.append({"field": "NUMA", "from": numa(a), "to": numa(b)})
     if a.get("timing") != b.get("timing"):
         changes.append({"field": "timing", "from": json.dumps(a.get("timing")), "to": json.dumps(b.get("timing"))})
+    if cache_flush(a) != cache_flush(b):
+        changes.append({"field": "L2 flush", "from": cache_flush(a), "to": cache_flush(b)})
     return changes
 
 
@@ -1013,6 +1064,43 @@ def signature(rows):
     return ("host" if spread(us) < spread([r["dt"] for r in rows]) else "kernel"), round(statistics.median(us), 2)
 
 
+MAX_AGE_DAYS = 14
+CV_NOTE = re.compile(r"\bCV\b.*\bover\b.*\blimit\b")
+
+
+def day(date):
+    return dt.datetime.strptime(date, "%Y%m%d").date()
+
+
+def valid(case):
+    value = case.get("tlx_tflops")
+    return case["status"] in MEASURED and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
+def reliable(case):
+    return valid(case) and case["status"] != "noisy" and not any(CV_NOTE.search(n) for n in case.get("notes", []))
+
+
+def regime(night):
+    timing = night.get("timing") or {}
+    return timing.get("latency_mode"), timing.get("replicates")
+
+
+def comparable(a, b, op):
+    return (a["platform"] == b["platform"] and regime(a) == regime(b) and cache_flush(a) == cache_flush(b)
+            and a["ops"].get(op, {}).get("space") == b["ops"].get(op, {}).get("space") and 0 <
+            (day(b["date"]) - day(a["date"])).days <= MAX_AGE_DAYS)
+
+
+def change_kind(ratio):
+    # A geometric mean at the threshold can round one float toward 1.
+    if ratio >= math.nextafter(1 + EVENT_THRESHOLD, 1):
+        return "lift"
+    if ratio <= math.nextafter(1 - EVENT_THRESHOLD, 1):
+        return "regression"
+    return None
+
+
 def events(nights):
     """Per night (oldest first): what changed since the night before, in the environment, the suite and perf.
 
@@ -1053,25 +1141,28 @@ def events(nights):
                 entry["suite"][op] = suite
             if not both:
                 entry["breaks"].append(op)
+            if not comparable(before, night, op):
+                continue
+            if nxt and not comparable(night, nights[i + 1], op):
+                nxt = None
             slower, faster = [], []
             for k in both:
                 x, y = a[k], b[k]
                 z = nxt.get(k) if nxt is not None else None
-                if not (timed(x) and timed(y)) or nxt is not None and not timed(z):
+                if not (reliable(x) and reliable(y)) or nxt is not None and not (z and reliable(z)):
                     continue
-                dt = y["tlx_tflops"] / x["tlx_tflops"] - 1
-                held = None if z is None else z["tlx_tflops"] / x["tlx_tflops"] - 1
+                ratio = y["tlx_tflops"] / x["tlx_tflops"]
+                kind = change_kind(ratio)
+                if not kind or z is not None and change_kind(z["tlx_tflops"] / x["tlx_tflops"]) != kind:
+                    continue
                 lx, ly = latency_us(x), latency_us(y)
                 row = {
                     "key": k.split("/", 2)[-1], "base": round(x["tlx_tflops"], 2), "now": round(y["tlx_tflops"], 2),
-                    "next": None if z is None else round(z["tlx_tflops"], 2), "dt": round(dt, 4), "us":
+                    "next": None if z is None else round(z["tlx_tflops"], 2), "dt": round(ratio - 1, 4), "us":
                     None if lx is None else round(lx, 1), "us_now": None if ly is None else round(ly, 1), "dus":
                     None if lx is None else round(ly - lx, 2)
                 }
-                if dt <= -EVENT_THRESHOLD and (held is None or held <= -EVENT_THRESHOLD):
-                    slower.append(row)
-                elif dt >= EVENT_THRESHOLD and (held is None or held >= EVENT_THRESHOLD):
-                    faster.append(row)
+                (slower if kind == "regression" else faster).append(row)
             if not (slower or faster):
                 continue
             slower.sort(key=lambda r: r["dt"])
@@ -1096,9 +1187,7 @@ def case_episodes(series, contexts):
     active = pending = lifted = recovery = context = None
 
     def clean_value(case):
-        value = case.get("tlx_tflops") if case else None
-        return value if case and case["status"] in ("ok", "pip") and isinstance(
-            value, (int, float)) and math.isfinite(value) and value > 0 else None
+        return case["tlx_tflops"] if case and reliable(case) else None
 
     def update(row, i, value):
         row.update(last=i, value=value, worst=min(row["worst"], value / row["baseline"]),
@@ -1165,8 +1254,7 @@ def case_episodes(series, contexts):
         if pending is not None:
             kind, start, old_base, base_index, first_value = pending
             ratio = value / old_base
-            held = ratio <= 1 - EVENT_THRESHOLD if kind == "regression" else ratio >= 1 + EVENT_THRESHOLD
-            if held:
+            if change_kind(ratio) == kind:
                 close_lift(start - 1)
                 row = begin(kind, start, old_base, base_index, first_value, i)
                 update(row, i, value)
@@ -1181,7 +1269,7 @@ def case_episodes(series, contexts):
                 continue
             pending = None
         ratio = value / baseline
-        kind = "regression" if ratio <= 1 - EVENT_THRESHOLD else "lift" if ratio >= 1 + EVENT_THRESHOLD else None
+        kind = change_kind(ratio)
         if kind:
             pending = (kind, i, baseline, healthy[-1][0], value)
         else:
@@ -1193,28 +1281,31 @@ def case_episodes(series, contexts):
     return records
 
 
-def episodes(nights, catalog):
-    contexts = [
-        json.dumps({k: n.get(k)
-                    for k in ("gpu", "driver", "torch", "runtime", "governed", "timing")}, sort_keys=True)
-        for n in nights
-    ]
+def episodes(nights, catalog=None):
+    contexts = {}
     streams = {}
     for i, night in enumerate(nights):
         for op, data in night["ops"].items():
             for case in data["cases"]:
-                key = (op, case["key"])
+                key = (op, case.get("direction", ""), case["key"])
                 if key not in streams:
                     streams[key] = [None] * len(nights)
                 streams[key][i] = case
     groups = {}
-    for (op, key), series in streams.items():
-        direction = next(c.get("direction", "") for c in series if c is not None)
-        for row in case_episodes(series, contexts):
+    for (op, direction, key), series in streams.items():
+        if op not in contexts:
+            contexts[op] = []
+            segment = 0
+            for i, n in enumerate(nights):
+                if i and not comparable(nights[i - 1], n, op):
+                    segment += 1
+                clocks = [g for g in n.get("governed") or [] if not g.startswith("NUMA")]
+                contexts[op].append((segment, clocks, n.get("gpu"), n.get("driver"), n.get("torch"), n.get("runtime")))
+        for row in case_episodes(series, contexts[op]):
             kind, start = row.pop("kind"), row.pop("start")
             group = groups.setdefault((op, direction, kind, start),
                                       {"op": op, "direction": direction, "kind": kind, "start": start, "rows": []})
-            group["rows"].append({"case": catalog[op][key], **row})
+            group["rows"].append({"case": catalog[op][key] if catalog is not None else key, **row})
     return sorted(groups.values(), key=lambda g: (g["start"], g["op"], g["direction"], g["kind"]))
 
 
@@ -1391,11 +1482,15 @@ def _positive(value):
 def cache_flush(summary):
     if "cache_flush" in summary:
         return summary["cache_flush"]
+    return _legacy_cache_flush(REPO_ROOT, summary["sha"])
+
+
+@functools.lru_cache(None)
+def _legacy_cache_flush(repo, sha):
     # Legacy main summaries predate the field. This commit switched both drivers to a read flush.
     try:
-        result = subprocess.run(
-            ["git", "merge-base", "--is-ancestor", "2d2b24e9400d22a3e0988e0d361233255fb9b550", summary["sha"]],
-            cwd=REPO_ROOT, capture_output=True)
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", "2d2b24e9400d22a3e0988e0d361233255fb9b550", sha],
+                                cwd=repo, capture_output=True)
     except OSError:
         return "unknown"
     return {0: "read", 1: "write"}.get(result.returncode, "unknown")

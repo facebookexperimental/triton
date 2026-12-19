@@ -101,6 +101,14 @@ def _paged_decode_gfx950_accepts(d):
             and _pow2(qlen) * max(16 // _pow2(qlen), _pow2(group)) <= 64)
 
 
+def _grouped_mm_sm90_accepts(d):
+    # 64-wide K chunks and 128- or 256-wide column tiles; the producer forms the groups' tile prefix sums in
+    # registers; TMA reads a and b, whose data must start on a 16-byte boundary. A single K chunk (K = 64) compiles to
+    # accumulator layout conversions whose scratch no longer fits beside the operand ring.
+    return (0 < d["G"] <= 1024 and d["K"] >= 128 and d["K"] % 64 == 0 and d["N"] > 0 and d["N"] % 128 == 0
+            and all(ptr % 16 == 0 for ptr in d["base_ptrs"]))
+
+
 def _paged_decode_packed_fp8_accepts(d):
     """Packed 5-D FP8 K/V (per-head or per-tensor scales), D 64/128, no output gate."""
     return (d.get("KV_NDIM") == 5 and bool(d.get("KV_FP8")) and d.get("HEAD_DIM") in (64, 128)
@@ -367,7 +375,7 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="scaled_mfma",
         impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp",
         invariant_vocab=_GEMM_DIMS,
-        dtypes=frozenset({"float8_e4m3fn"}),
+        dtypes=frozenset({"float8_e4m3fn", "float4_e2m1fn_x2", "uint8"}),
         # A generic load path handles unaligned base pointers. The fast LDS
         # path checks its descriptor span and pointer alignment at launch.
         requires=frozenset(),
@@ -1005,6 +1013,27 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.fused.linear_rowscale.sm90:linear_rowscale_launch",
         dtypes=_FP16,
         accepts=_linear_rowscale_accepts,
+        requires=frozenset({"tma"}),
+        supports_backward=False,
+    ),
+    OpSpec(
+        op="grouped_mm",
+        arch="sm90",
+        variant="tlx_ws_persistent",
+        impl="triton.tlx.ops.kernels.grouped_mm.sm90:grouped_mm",
+        dtypes=_BF16,
+        accepts=_grouped_mm_sm90_accepts,
+        requires=frozenset({"tma"}),
+        supports_backward=False,
+    ),
+    OpSpec(
+        op="grouped_mm_swiglu",
+        arch="sm90",
+        variant="tlx_ws_persistent",
+        impl="triton.tlx.ops.kernels.fused.grouped_mm_swiglu.sm90:grouped_mm_swiglu",
+        dtypes=_BF16,
+        # A tile holds 64 or 128 up columns and as many gate columns: N = 2F a multiple of 128 is F a multiple of 64.
+        accepts=_grouped_mm_sm90_accepts,
         requires=frozenset({"tma"}),
         supports_backward=False,
     ),

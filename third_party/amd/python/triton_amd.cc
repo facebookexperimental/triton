@@ -53,15 +53,16 @@
 
 namespace py = nanobind;
 
-// NOTE (sync-train merge of #11911): 4-arg overload uniting enableTreeReduction
-// with upstream cuMode. Declared locally because Passes.h (outside this
-// conflict's scope) only declares the 3-arg factory.
+// NOTE (sync-train merge of #11911): overload uniting enableTreeReduction
+// with upstream cuMode (and counterPadding). Declared locally because Passes.h
+// (outside this conflict's scope) only declares the 3-arg factory.
 // TODO: fold this declaration into Passes.h.
 namespace mlir {
 namespace triton {
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonAMDGPUToLLVMPass(::llvm::StringRef gfxArch, bool ftz,
-                                    bool enableTreeReduction, bool cuMode);
+                                    bool enableTreeReduction, bool cuMode,
+                                    bool counterPadding);
 } // namespace triton
 } // namespace mlir
 
@@ -78,11 +79,12 @@ llvm::Triple getAMDTargetTriple(const std::string &arch) {
 
 void init_triton_amd_passes_ttgpuir(py::module_ &m) {
   using namespace mlir::triton;
-  m.def("add_to_llvmir", [](mlir::PassManager &pm, const std::string &arch,
-                            bool ftz, bool enableTreeReduction, bool cuMode) {
-    pm.addPass(createConvertTritonAMDGPUToLLVMPass(
-        arch, ftz, enableTreeReduction, cuMode));
-  });
+  m.def("add_to_llvmir",
+        [](mlir::PassManager &pm, const std::string &arch, bool ftz,
+           bool enableTreeReduction, bool cuMode, bool counterPadding) {
+          pm.addPass(createConvertTritonAMDGPUToLLVMPass(
+              arch, ftz, enableTreeReduction, cuMode, counterPadding));
+        });
   ADD_PASS_OPTION_WRAPPER_1("add_membar", createTritonAMDGPUMembar,
                             const std::string &);
   m.def("add_builtin_func_to_llvmir",
@@ -647,6 +649,10 @@ void init_triton_amd(py::module_ &m) {
         [](llvm::Function *fn, const std::string &arch) -> bool {
           return mlir::triton::AMD::runMFMASchedulePass(*fn, arch);
         });
+
+  m.def("add_anchor_lds_bases_llvm_pass", [](llvm::Function *fn) -> bool {
+    return mlir::triton::AMD::runAnchorLDSBasesPass(*fn);
+  });
 
   auto hipBlas = m.def_submodule("hipblas");
   py::class_<HipblasLtInstance>(hipBlas, "HipblasLt")
