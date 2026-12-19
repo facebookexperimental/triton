@@ -663,6 +663,31 @@ tt.func public @memdesc_reinterpret_partitioned(%arg0: !ttg.memdesc<128x16xf16, 
 
 // -----
 
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [128, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#smem = #ttg.shared_memory
+tt.func public @memdesc_reinterpret_partitioned_alias_count(%arg0: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{source and result of a partitioned storage alias view must have the same number of partitions}}
+    %result = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf16, #padded, #smem, mutable>
+    tt.return
+}
+
+// -----
+
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#inner_padded_half = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [16, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#partitioned_half = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded_half}>
+#smem = #ttg.shared_memory
+tt.func public @memdesc_reinterpret_partitioned_alias_subview(%arg0: !ttg.memdesc<64x16xf16, #partitioned, #smem, mutable, 128x16>) {
+    // expected-error @+1 {{cannot reinterpret a partitioned source subview}}
+    %result = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<64x16xf16, #partitioned, #smem, mutable, 128x16> -> !ttg.memdesc<64x16xbf16, #partitioned_half, #smem, mutable>
+    tt.return
+}
+
+// -----
+
 #shared_a = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
 #shared_b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
