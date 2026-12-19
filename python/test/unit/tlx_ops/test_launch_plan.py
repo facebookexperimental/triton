@@ -7,6 +7,8 @@ would succeed.
 """
 
 import dataclasses
+import os
+import sys
 import unittest
 
 import torch
@@ -62,6 +64,22 @@ def _compile(launch):
 
 def _attention(batch=2, heads=4, seqlen=512, dim=128):
     return tuple(torch.empty((batch, heads, seqlen, dim), dtype=torch.bfloat16) for _ in range(3))
+
+
+def _tutorial():
+    # Tutorials ship as resources, not modules: find the directory beside the
+    # tlx package and import by bare name, as the exporter does.
+    import triton.language.extra.tlx as tlx_pkg
+
+    for base in getattr(tlx_pkg, "__path__", []):
+        candidate = os.path.join(base, "tutorials")
+        if os.path.isdir(candidate):
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+            break
+    import amd_grouped_gemm_gfx1250
+
+    return amd_grouped_gemm_gfx1250
 
 
 def _grouped():
@@ -207,6 +225,74 @@ class LaunchPlanTest(unittest.TestCase):
             "grouped_gemm": self.test_grouped_gemm_keeps_the_matrices(),
             "flash_attn": self.test_flash_attn_and_tutorial_launcher()[0],
             "flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches(),
+        }
+        for name, plan in plans.items():
+            for index, launch in enumerate(plan.launches):
+                with self.subTest(plan=name, launch=index):
+                    compiled = _compile(launch)
+                    self.assertEqual(compiled.metadata.target.arch, "gfx1250")
+                    self.assertIn("amdgpu_kernel", compiled.asm["llir"])
+
+
+class TutorialLaunchPlanTest(unittest.TestCase):
+    """The four registered tutorial variants, at their smaller registered shape."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tutorial = _tutorial()
+
+    def test_phase0_ragged(self):
+        group_a = [torch.empty((m, 512), dtype=torch.float16) for m in (127, 257)]
+        group_b = [torch.empty((512, 136), dtype=torch.float16) for _ in group_a]
+        plan = self.tutorial._grouped_gemm_phase0_launch_plan(group_a, group_b, target=TARGET)
+        (launch, ) = plan.launches
+        self.assertEqual([table.arg_index for table in launch.pointer_tables], [0, 1, 2])
+        self.assertEqual([tuple(buffer.tensor.shape) for buffer in launch.pointer_tables[2].buffers], [(127, 136),
+                                                                                                       (257, 136)])
+        self.assertEqual(plan.buffers[3].tensor.tolist(), [127, 136, 512, 257, 136, 512])
+        self.assertEqual(self.tutorial._grouped_gemm_phase0_launch_plan([], [], target=TARGET).launches, ())
+        return plan
+
+    def test_tdm_packed_and_cross_tile(self):
+        a_packed = torch.empty((384, 512), dtype=torch.float16)
+        b_t = torch.empty((2, 512, 512), dtype=torch.float16)
+        offsets = torch.tensor([0, 256, 384], dtype=torch.int32)
+        plans = {
+            "tdm_packed":
+            self.tutorial._grouped_gemm_tdm_launch_plan(a_packed, b_t, offsets, target=TARGET),
+            "tdm_cross_tile":
+            self.tutorial._grouped_gemm_tdm_launch_plan(a_packed, b_t, offsets, target=TARGET, c_staging_mode=1,
+                                                        cross_tile_prefetch=True),
+        }
+        for name, plan in plans.items():
+            with self.subTest(variant=name):
+                (launch, ) = plan.launches
+                self.assertEqual([buffer.name for buffer in plan.buffers],
+                                 ["a_packed", "b_t", "c_packed", "group_offsets"])
+                self.assertIs(launch.args[3], offsets)
+                self.assertEqual(tuple(plan.outputs.shape), (384, 512))
+        self.assertTrue(plans["tdm_cross_tile"].launches[0].kwargs["CROSS_TILE_PREFETCH"])
+        # Offsets a device kernel produced can't be planned, and a non-CPU
+        # offsets tensor is refused rather than read back.
+        with self.assertRaises(InvalidInput):
+            self.tutorial._grouped_gemm_tdm_launch_plan(a_packed, b_t, offsets.to("meta"), target=TARGET)
+        return plans
+
+    def test_tdm_list_ragged(self):
+        group_a = [torch.empty((m, 512), dtype=torch.float16) for m in (129, 257)]
+        group_b = [torch.empty((136, 512), dtype=torch.float16).T for _ in group_a]
+        plan = self.tutorial._grouped_gemm_tdm_list_launch_plan(group_a, group_b, target=TARGET)
+        (launch, ) = plan.launches
+        self.assertTrue(launch.kwargs["ALLOW_MN_TAILS"])
+        for table, matrices in zip(launch.pointer_tables, (group_a, group_b, plan.outputs)):
+            for buffer, matrix in zip(table.buffers, matrices):
+                self.assertIs(buffer.tensor, matrix)
+        return plan
+
+    def test_tutorial_plans_compile_for_gfx1250(self):
+        plans = {
+            "phase0_ragged": self.test_phase0_ragged(), "tdm_list_ragged": self.test_tdm_list_ragged(),
+            **self.test_tdm_packed_and_cross_tile()
         }
         for name, plan in plans.items():
             for index, launch in enumerate(plan.launches):
