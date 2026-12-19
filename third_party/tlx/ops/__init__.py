@@ -228,7 +228,8 @@ def _flash_attn_varlen_impl_for_device(device):
 
 
 def mm(a, b, *, out=None, space=None, b_static=False):
-    """`a @ b`, for `(M, K) @ (K, N)` fp16/bf16. Either operand may be column-major.
+    """`a @ b`, for `(M, K) @ (K, N)` fp16/bf16. Either operand may be column-major;
+    sm100 and sm107 also take either layout with a padded leading dimension.
 
     This op is currently forward-only.
 
@@ -264,12 +265,16 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     if spec.accepts is None:
         check_inputs(spec, dtype=a.dtype)
     else:
-        # Mirror the kernel's operand prep: a non-contiguous operand is fed to
-        # its descriptor transposed, so that is the stride TMA must find aligned.
-        a_src = a if a.is_contiguous() else a.T
-        b_src = b if b.is_contiguous() else b.T
+        # Mirror the kernel's operand prep: an operand without unit column
+        # stride is fed to its descriptor transposed, so that view must have
+        # unit inner stride, an aligned (possibly padded) row stride and an
+        # aligned base (a padded view may start mid-row).
+        a_src = a if a.is_contiguous() or a.stride(1) == 1 else a.T
+        b_src = b if b.is_contiguous() or b.stride(1) == 1 else b.T
+        base_ptrs = (a.data_ptr(), b.data_ptr()) + (() if out is None else (out.data_ptr(), ))
         check_inputs(spec, dtype=a.dtype, M=a.shape[0], N=b.shape[1], K=a.shape[1],
-                     row_strides=(a_src.stride(0), b_src.stride(0), b.shape[1]), elem_bytes=a.element_size())
+                     row_strides=(a_src.stride(0), b_src.stride(0), b.shape[1]),
+                     inner_strides=(a_src.stride(1), b_src.stride(1)), elem_bytes=a.element_size(), base_ptrs=base_ptrs)
     check_backward(spec, a, b)
     _check_enforced("mm", spec, invariance)
     if space_name is None:
