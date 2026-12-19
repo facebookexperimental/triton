@@ -18,6 +18,13 @@ class _Weights:
     full: bool
 
 
+def _all_columns(t, group):
+    """The TP group's slices of a vector, in rank order: rank ``r`` holds columns ``r * len(t) ..``."""
+    parts = [torch.empty_like(t) for _ in range(WORLD)]
+    dist.all_gather(parts, t, group=group)
+    return torch.cat(parts)
+
+
 def prepare_weights(weights, consts, full, device, *, group):
     """Pack unshuffled expert and dense tensors on the caller's device."""
     if consts:
@@ -52,6 +59,11 @@ def prepare_weights(weights, consts, full, device, *, group):
         if not valid_shape or t.dtype != dtype or t.device != device:
             raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights expects {name} {shape} {dtype} on {device}")
         fields[name] = t.contiguous()
+    # A row's owner rank combines all of the row's pooled columns, so every rank needs the whole post-expert norm.
+    # Up to 8 rows every rank forms the MoE input of all 8192 columns from whole residual rows, so it needs the
+    # whole attention residual gate and pre-FFN norm too.
+    for name in ("pen_gain", "alpha1", "beta1", "pre_gain"):
+        fields[name] = _all_columns(fields[name], group)
     experts = _runner.build_experts(*(fields[k] for k in ("w13", "s13", "w2", "s2")), group=group)
     return _Weights(LayerWeights.prepare(**fields, experts=experts), bool(full))
 
@@ -146,7 +158,7 @@ class Workspace(_runner.Runner):
         (selected_kv, ) = kv
         layer, mailbox = _runner._kernels()
         plans = "\n".join(
-            str(layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).key)
+            str(layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).key)
             for full in sorted({full
                                 for _, full in order})
             for rows in widths)
@@ -204,6 +216,8 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
                          (None, None), contiguous=False) or not check(meta["cos_sin"], torch.float32, (None, 64))
             or len(lengths) < rows or len(slots) < rows or len(pages) < rows):
         raise InvalidInput("tlx.ops.muse_decode_monokernel expects request lengths and page tables, and per-row slots")
+    if stream.shape[1] != HIDDEN and _runner.mirrors_residual(rows):
+        raise InvalidInput(f"tlx.ops.muse_decode_monokernel takes whole residual rows at width {rows}")
     kv = workspace._select_kv(meta["k_cache"], meta["v_cache"])
     if order and kv != workspace.kv:
         raise InvalidInput("gfx950 Muse decode KV format differs from the prepared workspace")

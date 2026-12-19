@@ -2012,7 +2012,8 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
     The stored MXFP4 experts ``w13``, ``s13``, ``w2``, ``s2`` are uint8 tensors of shapes
     (32, 8192, 2048), (32, 8192, 128), (32, 4096, 2048), and (32, 4096, 128). Each rank supplies
     32 consecutive experts in rank order. All ranks call this in the same order with the TP8 device
-    ``group`` to exchange intermediate-column slices. gfx950 uses fixed model constants."""
+    ``group`` to exchange intermediate-column slices and to gather ``alpha1``, ``beta1``, ``pre_gain`` over all
+    8192 columns and ``pen_gain`` over all 4096. gfx950 uses fixed model constants."""
     import torch
 
     if device is None:
@@ -2070,8 +2071,9 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     Sliding layers on gfx950 attend up to 2,047 keys including the current token, matching the reference SGLang
     AITER decode path. Sliding layers on sm100 attend up to 2,048 keys including the current token.
     gfx950 derives positions from the lengths. Set ``keep_residual_cols=True`` on intermediate prepared
-    layers to retain rank-local residual columns (T, 1024) in the workspace. This ignores ``new_stream``.
-    The default returns whole residual rows. gfx950 accepts an explicit ``new_stream=stream`` for whole
+    layers to retain the residual in the workspace for the next call: whole rows (T, 8192) for T up to 8, rank-local
+    residual columns (T, 1024) for T = 16. Pass the returned residual to the next call unchanged. This ignores
+    ``new_stream``. The default returns whole residual rows. gfx950 accepts an explicit ``new_stream=stream`` for whole
     rows because the launch stages the local input columns first. sm100 requires whole residual rows.
     """
     import torch
