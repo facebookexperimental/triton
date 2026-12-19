@@ -32,6 +32,23 @@ inline bool isSupportedDotConstraintEncoding(Attribute encoding) {
 FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
                                          Attribute resultLayout);
 
+/// True for a memdesc_reinterpret whose result carries a user-pinned layout L
+/// (#tlx.user_layout: from local_reinterpret(..., layout=L), or inherited from
+/// a pinned source) when L does not order the source's bytes as it orders the
+/// view's. That is the case when the rank differs, when the source is a subview
+/// (a shared layout describes the whole allocation), and, if the shape or the
+/// element width differs, when L is invalid on either side or orders their
+/// bytes differently. Padded and linear layouts carry their shape, so they
+/// never fit across a shape change. A swizzled layout counts the elements and
+/// rows of the shape it is on, so it fits only in special cases, such as an
+/// unswizzled layout.
+/// Such a view is independent of its source: layout propagation does not cross
+/// it in either direction, and requirements below it are not requirements on
+/// the source. The pin is trusted to describe the bytes the source holds, so
+/// pin the source too if its other readers could change its layout. Other
+/// reinterprets, unpinned ones included, propagate layouts as before.
+bool isIndependentPinnedView(Operation *op);
+
 //===----------------------------------------------------------------------===//
 // LayoutEncoding
 //===----------------------------------------------------------------------===//

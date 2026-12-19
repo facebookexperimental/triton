@@ -751,13 +751,9 @@ static LogicalResult verifySharedLayoutRequirements(triton::FuncOp funcOp,
                ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
                ttg::MemDescTransOp, ttg::MemDescReshapeOp>(view))
         break;
-      // A pinned rank-changing reinterpret is an independent view: the
-      // propagation does not push its users' layouts to the source.
-      auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(view);
-      if (reinterpret &&
-          isa<UserLayoutAttr>(reinterpret.getType().getEncoding()) &&
-          reinterpret.getType().getRank() !=
-              reinterpret.getSrc().getType().getRank())
+      // The propagation does not push requirements below an independent
+      // pinned view to its source, so they do not count here either.
+      if (isIndependentPinnedView(view))
         return;
       FailureOr<Attribute> sourceLayout = getViewSourceLayout(view, layout);
       if (failed(sourceLayout))
