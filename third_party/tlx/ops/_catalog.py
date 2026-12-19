@@ -79,6 +79,14 @@ def _linear_rowscale_accepts(d):
     return 0 < d["K"] <= 512 and d["K"] % 8 == 0 and d["N"] > 0 and d["N"] % 8 == 0
 
 
+def _tma_mm_accepts(d):
+    # Shared by sm100 and sm107. TMA needs nonzero 16-byte-aligned descriptor row strides, unit inner strides and
+    # 16-byte-aligned bases. Checked against the real strides, not M/N/K: a column-major operand is fed to its
+    # descriptor transposed, which moves the constraint to another dim.
+    return (all(s > 0 and s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"])
+            and all(s == 1 for s in d["inner_strides"]) and all(p % 16 == 0 for p in d["base_ptrs"]))
+
+
 def _qk_norm_rope_kv_cache_accepts(d):
     # Shared by gfx950 and sm100 so the op accepts the same shapes on both. A gfx950 program holds a token's q and k
     # heads: power-of-two tiles of at most 4096 elements each.
@@ -194,10 +202,7 @@ CATALOG: tuple[OpSpec, ...] = (
         invariant_vocab=_GEMM_DIMS,
         enforces_invariance=True,
         dtypes=_FP16,
-        # TMA needs 16-byte-aligned descriptor row strides. Checked against the
-        # real strides, not M/N/K: a column-major operand is fed to its
-        # descriptor transposed, which moves the constraint to another dim.
-        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        accepts=_tma_mm_accepts,
         requires=frozenset({"tma", "tmem"}),
         # The heuristic config trails the tuned space (up to ~4x on small shapes,
         # ~5% on 784x3272x147456), so default to the tuned configs; callers opt
@@ -212,7 +217,7 @@ CATALOG: tuple[OpSpec, ...] = (
         invariant_vocab=_GEMM_DIMS,
         enforces_invariance=True,
         dtypes=_FP16,
-        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        accepts=_tma_mm_accepts,
         requires=frozenset({"tma", "tmem"}),
         default_space="full",
     ),
