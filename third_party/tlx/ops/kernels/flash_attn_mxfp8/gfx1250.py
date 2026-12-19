@@ -43,6 +43,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
+
 _FP8 = torch.float8_e4m3fn
 _LOG2E = 1.4426950408889634
 _HEAD_DIM = 128
@@ -138,6 +140,15 @@ def quantize_mxfp8_qkv(q, k, v):
     ``[Z, H, N_CTX, HEAD_DIM // 32]``, each row holding its 32x32 blocks'.
     V's are ``[Z, H, N_CTX // 128, HEAD_DIM, 4]``: per 128-key tile, column
     ``d`` holds the scales of its four 32-key blocks."""
+    plan = _quantize_mxfp8_qkv_launch_plan(q, k, v)
+    _execute(plan)
+    return plan.outputs
+
+
+def _quantize_mxfp8_qkv_launch_plan(q, k, v, *, target=None):
+    """The quantizer launch. It reads no device at all, so the plan is the
+    allocations and the launch, in the order the live call makes them."""
+    _check_explicit_target(target, (q, k, v), arch="gfx1250")
     z, h, n, d = _check_shape(q)
     q_fp8 = torch.empty((z, h, n, d), device=q.device, dtype=_FP8)
     k_fp8 = torch.empty_like(q_fp8)
@@ -145,10 +156,15 @@ def quantize_mxfp8_qkv(q, k, v):
     q_scale = torch.empty((z, h, n, d // 32), device=q.device, dtype=torch.uint8)
     k_scale = torch.empty_like(q_scale)
     v_scale = torch.empty((z, h, n // 128, d, 4), device=q.device, dtype=torch.uint8)
-    _quantize_mxfp8_qkv_kernel[(n // 64, z * h, 3)](q, k, v, q_fp8, q_scale, k_fp8, k_scale, v_fp8, v_scale,
-                                                    *q.stride(), *k.stride(), *v.stride(), h, n, HEAD_DIM=d, BLOCK_N=64,
-                                                    num_warps=2)
-    return q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale
+    outputs = (q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale)
+    buffers = _buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("q_fp8", q_fp8, "out"), ("k_fp8", k_fp8, "out"),
+                       ("v_fp8", v_fp8, "out"), ("q_scale", q_scale, "out"), ("k_scale", k_scale, "out"),
+                       ("v_scale", v_scale, "out"))
+    launch = Launch(
+        kernel=_quantize_mxfp8_qkv_kernel, grid=(n // 64, z * h, 3),
+        args=(q, k, v, q_fp8, q_scale, k_fp8, k_scale, v_fp8, v_scale, *q.stride(), *k.stride(), *v.stride(), h, n),
+        kwargs=dict(HEAD_DIM=d, BLOCK_N=64, num_warps=2), buffers=buffers)
+    return LaunchPlan((launch, ), outputs, buffers)
 
 
 @triton.constexpr_function
@@ -1548,14 +1564,18 @@ def _grouped_tiles(zh, n_q, n_prog, n_xcd, cost, rounds_back):
     return tiles, load
 
 
-def _causal_sched(zh, n_q, n_prog, device):
+def _causal_sched(zh, n_q, n_prog, device, num_cus):
     # With few Q tiles per program the snake order leaves the programs
     # unequal: spread the tiles by cost, longest first, then even out the
     # busiest program by moves and swaps. Where it balances as well, group
     # heads instead (_grouped_tiles). Rows of (head << 8) | Q tile, Q tile 0
     # last, padded with -1 past each program's last, then the counts of Q
     # tiles and of those SPLIT's first loop runs.
-    key = (zh, n_q, n_prog, device)
+    # The CU count is in the key, not just the device: two explicit targets
+    # share the CPU, and counts that clamp to one n_prog can still give
+    # different XCD counts below. Live it changes nothing, since the device
+    # already determined the count.
+    key = (zh, n_q, n_prog, device, num_cus)
     if key in _SCHED:
         return _SCHED[key]
     cost = [2 * m + 2 + _TILE_SWITCH_STEPS for m in range(n_q)]
@@ -1565,7 +1585,7 @@ def _causal_sched(zh, n_q, n_prog, device):
     for p in tiles:
         p.sort(key=lambda t: -t[1])
     if n_q % 2 == 0 and n_q >= 16:
-        n_xcd = max(_num_cus(device) // _XCD_CUS, 1)
+        n_xcd = max(num_cus // _XCD_CUS, 1)
         for k in (1, 2, 3, 4):
             g_tiles, g_load = _grouped_tiles(zh, n_q, n_prog, n_xcd, cost, k)
             if max(g_load) <= max(load):
@@ -1582,87 +1602,65 @@ def _causal_sched(zh, n_q, n_prog, device):
     return _SCHED[key]
 
 
+def _quantized_launch_plan(q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale, causal, sm_scale, *, fast_exp=True,
+                           target=None):
+    """The attention launch over quantized Q/K/V.
+
+    An explicit target bypasses ``_NUM_CUS`` entirely rather than keying it:
+    that cache is keyed by device index, and every CPU tensor would land in
+    the same slot.
+    """
+    _check_explicit_target(target, (q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale), arch="gfx1250")
+    batch, heads, n_ctx, _ = q_fp8.shape
+    out = torch.empty(q_fp8.shape, device=q_fp8.device, dtype=torch.bfloat16)
+    n_m = n_ctx // _BLOCK_M
+    buffers = _buffers(("q_fp8", q_fp8, "in"), ("k_fp8", k_fp8, "in"), ("v_fp8", v_fp8, "in"),
+                       ("q_scale", q_scale, "in"), ("k_scale", k_scale, "in"), ("v_scale", v_scale, "in"),
+                       ("o", out, "out"))
+    common = (q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale, out)
+    if not causal and n_ctx % 512 == 0:
+        num_cus = target.num_cus if target is not None else _num_cus(q_fp8.device)
+        launch = Launch(
+            kernel=_mxfp8_fa_fwd_persistent, grid=(min(batch * heads * n_m, num_cus), ),
+            args=(*common, n_ctx, batch * heads, sm_scale * _LOG2E),
+            kwargs=dict(HEAD_DIM=_HEAD_DIM, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, FAST_EXP=fast_exp,
+                        ZERO_SCALE=sm_scale == 0, num_warps=8, waves_per_eu=2), buffers=buffers)
+        return LaunchPlan((launch, ), out, buffers)
+    if causal and sm_scale != 0:
+        num_cus = target.num_cus if target is not None else _num_cus(q_fp8.device)
+        n_prog = min(batch * heads * n_m, num_cus)
+        # Table entries hold the Q tile in 8 bits.
+        tab = n_m <= 256
+        sched, stride = _causal_sched(batch * heads, n_m, n_prog, q_fp8.device, num_cus) if tab else (out, 0)
+        if tab:
+            # A host-built index table, not pointers: a recording caller needs
+            # its contents, which is why the plan names it.
+            buffers = (*buffers, *_buffers(("sched", sched, "in")))
+        launch = Launch(
+            kernel=_mxfp8_fa_fwd_persistent_causal, grid=(n_prog, ),
+            args=(*common, n_ctx, batch * heads, sm_scale * _LOG2E),
+            kwargs=dict(HEAD_DIM=_HEAD_DIM, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, FAST_EXP=fast_exp, SPLIT=n_ctx
+                        >= _SPLIT_N, Sched=sched, STRIDE=stride, TAB=tab, num_warps=8, waves_per_eu=2), buffers=buffers)
+        return LaunchPlan((launch, ), out, buffers)
+    grid = (batch * heads, n_m) if causal else (n_m, batch * heads)
+    launch = Launch(
+        kernel=_mxfp8_fa_fwd_tdm, grid=grid, args=(*common, n_ctx, sm_scale * _LOG2E),
+        kwargs=dict(HEAD_DIM=_HEAD_DIM, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, CAUSAL=causal, FAST_EXP=fast_exp,
+                    ZERO_SCALE=sm_scale == 0, num_warps=8, waves_per_eu=2), buffers=buffers)
+    return LaunchPlan((launch, ), out, buffers)
+
+
 def _launch_quantized(q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale, causal, sm_scale, *, fast_exp=True):
     """Launch on the outputs of ``quantize_mxfp8_qkv``. ``fast_exp`` computes P
     with a linear-mantissa exp2 bit trick; ``fast_exp=False`` uses the
     hardware exp."""
-    batch, heads, n_ctx, _ = q_fp8.shape
-    out = torch.empty(q_fp8.shape, device=q_fp8.device, dtype=torch.bfloat16)
-    n_m = n_ctx // _BLOCK_M
-    if not causal and n_ctx % 512 == 0:
-        _mxfp8_fa_fwd_persistent[(min(batch * heads * n_m, _num_cus(q_fp8.device)), )](
-            q_fp8,
-            k_fp8,
-            v_fp8,
-            q_scale,
-            k_scale,
-            v_scale,
-            out,
-            n_ctx,
-            batch * heads,
-            sm_scale * _LOG2E,
-            HEAD_DIM=_HEAD_DIM,
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=_BLOCK_N,
-            FAST_EXP=fast_exp,
-            ZERO_SCALE=sm_scale == 0,
-            num_warps=8,
-            waves_per_eu=2,
-        )
-        return out
-    if causal and sm_scale != 0:
-        n_prog = min(batch * heads * n_m, _num_cus(q_fp8.device))
-        # Table entries hold the Q tile in 8 bits.
-        tab = n_m <= 256
-        sched, stride = _causal_sched(batch * heads, n_m, n_prog, q_fp8.device) if tab else (out, 0)
-        _mxfp8_fa_fwd_persistent_causal[(n_prog, )](
-            q_fp8,
-            k_fp8,
-            v_fp8,
-            q_scale,
-            k_scale,
-            v_scale,
-            out,
-            n_ctx,
-            batch * heads,
-            sm_scale * _LOG2E,
-            HEAD_DIM=_HEAD_DIM,
-            BLOCK_M=_BLOCK_M,
-            BLOCK_N=_BLOCK_N,
-            FAST_EXP=fast_exp,
-            SPLIT=n_ctx >= _SPLIT_N,
-            Sched=sched,
-            STRIDE=stride,
-            TAB=tab,
-            num_warps=8,
-            waves_per_eu=2,
-        )
-        return out
-    grid = (batch * heads, n_m) if causal else (n_m, batch * heads)
-    _mxfp8_fa_fwd_tdm[grid](
-        q_fp8,
-        k_fp8,
-        v_fp8,
-        q_scale,
-        k_scale,
-        v_scale,
-        out,
-        n_ctx,
-        sm_scale * _LOG2E,
-        HEAD_DIM=_HEAD_DIM,
-        BLOCK_M=_BLOCK_M,
-        BLOCK_N=_BLOCK_N,
-        CAUSAL=causal,
-        FAST_EXP=fast_exp,
-        ZERO_SCALE=sm_scale == 0,
-        num_warps=8,
-        waves_per_eu=2,
-    )
-    return out
+    plan = _quantized_launch_plan(q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale, causal, sm_scale, fast_exp=fast_exp)
+    _execute(plan)
+    return plan.outputs
 
 
-def flash_attn_mxfp8(q, k, v, causal=False, sm_scale=None, *, space="full", p_expcast=False):
-    """BF16 MXFP8 attention. ``space`` selects no separate gfx1250 config yet."""
+def _validate_flash_attn_mxfp8(q, k, v, sm_scale, space, p_expcast):
+    """Shared validation; returns the scale. ``space`` selects no config."""
     del space
     if p_expcast:
         raise ValueError("gfx1250 flash_attn_mxfp8 does not support p_expcast")
@@ -1675,4 +1673,32 @@ def flash_attn_mxfp8(q, k, v, causal=False, sm_scale=None, *, space="full", p_ex
                          f"got {tuple(q.shape)}")
     if k.shape != q.shape or v.shape != q.shape:
         raise ValueError("gfx1250 flash_attn_mxfp8 expects q, k and v of the same shape")
+    return sm_scale
+
+
+def _flash_attn_mxfp8_launch_plan(q, k, v, causal=False, sm_scale=None, *, space="full", p_expcast=False, target=None):
+    """Both launches: quantize, then attention over its six intermediates.
+
+    ``space="full"`` is deleted by the validation above, as it always was --
+    this op tunes nothing, so an explicit target has nothing to refuse. The
+    intermediates are arguments to both launches and named in each, because
+    a recording caller has to know the second launch reads the first one's
+    output rather than fresh bytes.
+    """
+    _check_explicit_target(target, (q, k, v), arch="gfx1250")
+    sm_scale = _validate_flash_attn_mxfp8(q, k, v, sm_scale, space, p_expcast)
+    quantize = _quantize_mxfp8_qkv_launch_plan(q, k, v, target=target)
+    attention = _quantized_launch_plan(*quantize.outputs, causal, sm_scale, target=target)
+    intermediates = tuple(buffer._replace(role="intermediate") for buffer in quantize.buffers[3:])
+    buffers = (*quantize.buffers[:3], *intermediates,
+               *(buffer for buffer in attention.buffers if buffer.name in ("o", "sched")))
+    return LaunchPlan((*quantize.launches, *attention.launches), attention.outputs, buffers)
+
+
+def flash_attn_mxfp8(q, k, v, causal=False, sm_scale=None, *, space="full", p_expcast=False):
+    """BF16 MXFP8 attention. ``space`` selects no separate gfx1250 config yet."""
+    sm_scale = _validate_flash_attn_mxfp8(q, k, v, sm_scale, space, p_expcast)
+    # Not one plan executed at the end: the quantizer launches before the
+    # attention plan allocates its output or queries the CU count, exactly as
+    # it did, so allocator and launch order don't move.
     return _launch_quantized(*quantize_mxfp8_qkv(q, k, v), causal, sm_scale)

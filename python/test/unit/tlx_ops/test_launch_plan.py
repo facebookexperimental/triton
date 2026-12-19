@@ -1,0 +1,216 @@
+"""Launch plans for an explicit gfx1250 target: no GPU, no fake device.
+
+The plans come from the public wrappers' own validation and dispatch, so these
+tests also pin that a compile-only caller can't accept inputs the live op
+would reject. Nothing here launches anything, and nothing claims a launch
+would succeed.
+"""
+
+import dataclasses
+import unittest
+
+import torch
+from triton.language.extra.tlx.hw.target import explicit_target, target_for_device
+from triton.tlx.ops import _catalog, InvalidInput, UnsupportedOp
+from triton.tlx.ops import (_flash_attn_launch_plan, _flash_attn_mxfp8_launch_plan, _grouped_gemm_launch_plan,
+                            _mm_mxfp_launch_plan)
+from triton.tlx.ops._catalog import impl_for
+from triton.tlx.ops.kernels.flash_attn.gfx1250 import _attn_fwd_tdm_pipelined_launch_plan
+from triton.tlx.ops.kernels.flash_attn_mxfp8 import gfx1250 as mxfp8
+
+# Test inputs, not a claim about a real part: parts and partitions report
+# different CU counts, which is why explicit_target makes the caller supply one.
+TARGET = explicit_target("gfx1250", num_cus=96, lds_bytes=320 * 1024)
+
+
+def _compile(launch):
+    """Compile one planned launch for gfx1250, through Triton's own binder.
+
+    Test-only: the production compile-only path lives with the exporters, and
+    TLX can't import it. This is the smallest version that still takes pointer
+    alignment, divisibility and constants from Triton rather than a table.
+    """
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource, compile as triton_compile, make_backend
+    from triton.language import target_info
+    from triton.runtime.jit import create_function_from_signature
+
+    jit_fn = launch.kernel
+    kwargs = dict(launch.kwargs)
+    kwargs.setdefault("debug", jit_fn.debug)
+    kwargs.setdefault("sanitize_overflow", False)
+    kwargs.setdefault("instrumentation_mode", "")
+    kwargs.setdefault("fpsan_homomorphic_casts", False)
+    target = GPUTarget("hip", "gfx1250", 32)
+    backend = make_backend(target)
+    binder = create_function_from_signature(jit_fn.signature, jit_fn.params, backend)
+    bound, specialization, options = binder(*launch.args, **kwargs)
+    options, signature, constexprs, attrs = jit_fn._pack_args(backend, kwargs, bound, specialization, options)
+    source = ASTSource(jit_fn, signature, constexprs, attrs)
+    previous = target_info.current_target
+
+    def current_target():
+        return target
+
+    current_target.__triton_builtin__ = True
+    target_info.current_target = current_target
+    try:
+        return triton_compile(source, target=target, options=options.__dict__)
+    finally:
+        target_info.current_target = previous
+
+
+def _attention(batch=2, heads=4, seqlen=512, dim=128):
+    return tuple(torch.empty((batch, heads, seqlen, dim), dtype=torch.bfloat16) for _ in range(3))
+
+
+def _grouped():
+    group_a = [torch.empty((m, 256), dtype=torch.float16) for m in (256, 512)]
+    group_b = [torch.empty((256, 256), dtype=torch.float16).T for _ in group_a]
+    return group_a, group_b
+
+
+class ExplicitTargetTest(unittest.TestCase):
+
+    def test_numbers_are_required_and_never_guessed(self):
+        self.assertEqual((TARGET.key, TARGET.num_cus, TARGET.lds_bytes), ("gfx1250", 96, 320 * 1024))
+        self.assertTrue(TARGET.explicit and TARGET.is_rocm)
+        self.assertFalse(TARGET.has_device)
+        with self.assertRaises(TypeError):
+            explicit_target("gfx1250", num_cus=96)
+        for kwargs in (dict(num_cus=0, lds_bytes=1), dict(num_cus=True, lds_bytes=1), dict(num_cus=96, lds_bytes=-1)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                explicit_target("gfx1250", **kwargs)
+
+    def test_nvidia_and_unknown_arches_are_refused(self):
+        for key in ("sm100", "gfx9999"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                explicit_target(key, num_cus=96, lds_bytes=320 * 1024)
+
+    def test_impl_for_checks_capabilities(self):
+        _, spec = impl_for("flash_attn", target=TARGET)
+        self.assertEqual(spec.arch, "gfx1250")
+        with self.assertRaises(ValueError):
+            impl_for("flash_attn", "gfx1250", target=TARGET)
+        key = ("flash_attn", "gfx1250")
+        _catalog._BY_KEY[key] = dataclasses.replace(spec, requires=frozenset({"tma"}))
+        try:
+            with self.assertRaises(UnsupportedOp):
+                impl_for("flash_attn", target=TARGET)
+        finally:
+            _catalog._BY_KEY[key] = spec
+
+
+class LaunchPlanTest(unittest.TestCase):
+
+    def test_mm_mxfp(self):
+        a = torch.empty((256, 256), dtype=torch.float8_e4m3fn)
+        b = torch.empty((256, 256), dtype=torch.float8_e4m3fn)
+        scales = [torch.empty((256, 8), dtype=torch.float8_e8m0fnu) for _ in range(2)]
+        plan = _mm_mxfp_launch_plan(a, scales[0], b, scales[1], target=TARGET)
+        (launch, ) = plan.launches
+        self.assertEqual(launch.grid, (1, ))
+        self.assertIs(plan.outputs, launch.args[2])
+        self.assertEqual([buffer.name for buffer in plan.buffers], ["a", "b", "c", "a_scale", "b_scale"])
+        # Packed scales, which is what the kernel reads.
+        self.assertEqual(tuple(launch.args[3].shape), (2, 1024))
+        # "full" tunes nothing for this op, and the CU count reaches the grid.
+        big = [
+            torch.empty(shape, dtype=dtype)
+            for shape, dtype in (((2048, 640), torch.float8_e4m3fn), ((2048, 20), torch.float8_e8m0fnu),
+                                 ((1024, 640), torch.float8_e4m3fn), ((1024, 20), torch.float8_e8m0fnu))
+        ]
+
+        def grid(num_cus):
+            target = explicit_target("gfx1250", num_cus=num_cus, lds_bytes=320 * 1024)
+            return _mm_mxfp_launch_plan(*big, target=target, space="full").launches[0].grid
+
+        self.assertEqual((grid(16), grid(96)), ((16, ), (32, )))
+        return plan
+
+    def test_grouped_gemm_keeps_the_matrices(self):
+        group_a, group_b = _grouped()
+        plan = _grouped_gemm_launch_plan(group_a, group_b, target=TARGET)
+        (launch, ) = plan.launches
+        self.assertEqual([table.arg_index for table in launch.pointer_tables], [0, 1, 2])
+        for table, matrices, role in zip(launch.pointer_tables, (group_a, group_b, plan.outputs), ("in", "in", "out")):
+            self.assertEqual(launch.args[table.arg_index].dtype, torch.int64)
+            self.assertEqual([buffer.role for buffer in table.buffers], [role] * 2)
+            for buffer, matrix in zip(table.buffers, matrices):
+                self.assertIs(buffer.tensor, matrix)
+        self.assertEqual([buffer.name for buffer in plan.buffers], [
+            "group_a_ptrs", "group_b_ptrs", "group_c_ptrs", "group_gemm_sizes", "g_lds", "a0", "a1", "b0", "b1", "c0",
+            "c1"
+        ])
+        self.assertEqual(plan.buffers[3].tensor.tolist(), [256, 256, 256, 512, 256, 256])
+        return plan
+
+    def test_flash_attn_and_tutorial_launcher(self):
+        q, k, v = _attention()
+        plan = _flash_attn_launch_plan(q, k, v, target=TARGET)
+        (launch, ) = plan.launches
+        self.assertIsInstance(launch.grid, tuple)
+        self.assertEqual(launch.grid[:2], (2, 4))
+        self.assertIs(plan.outputs, launch.args[3])
+        with self.assertRaises(InvalidInput):
+            _flash_attn_launch_plan(q, k, v, target=TARGET, space="full")
+        tutorial = _attn_fwd_tdm_pipelined_launch_plan(q, k, v, 128**-0.5, target=TARGET)
+        self.assertEqual(tutorial.outputs.dtype, torch.float32)
+        self.assertEqual(tutorial.launches[0].grid, launch.grid)
+        return plan, tutorial
+
+    def test_flash_attn_mxfp8_two_launches(self):
+        q, k, v = _attention(seqlen=1024)
+        plan = _flash_attn_mxfp8_launch_plan(q, k, v, target=TARGET, space="full")
+        quantize, attention = plan.launches
+        intermediates = [buffer for buffer in plan.buffers if buffer.role == "intermediate"]
+        self.assertEqual(len(intermediates), 6)
+        for buffer in intermediates:
+            self.assertTrue(any(buffer.tensor is arg for arg in quantize.args))
+            self.assertTrue(any(buffer.tensor is arg for arg in attention.args))
+        self.assertIs(plan.outputs, attention.args[6])
+        causal = _flash_attn_mxfp8_launch_plan(q, k, v, causal=True, target=TARGET)
+        self.assertIn("sched", [buffer.name for buffer in causal.buffers])
+        self.assertIs(causal.launches[1].kwargs["Sched"],
+                      next(buffer.tensor for buffer in causal.buffers if buffer.name == "sched"))
+        return plan
+
+    def test_causal_schedule_cache_separates_cu_counts(self):
+        # Both counts clamp to 16 programs, but they give different XCD counts,
+        # and every CPU tensor shares one device.
+        q, k, v = _attention(batch=1, heads=1, seqlen=4096)
+        plans = []
+        for num_cus in (32, 64):
+            target = explicit_target("gfx1250", num_cus=num_cus, lds_bytes=320 * 1024)
+            plans.append(_flash_attn_mxfp8_launch_plan(q, k, v, causal=True, target=target))
+        self.assertEqual({plan.launches[1].grid for plan in plans}, {(16, )})
+        self.assertTrue({32, 64} <= {key[-1] for key in mxfp8._SCHED})
+        self.assertIsNot(plans[0].launches[1].kwargs["Sched"], plans[1].launches[1].kwargs["Sched"])
+        self.assertEqual(mxfp8._NUM_CUS, {})
+
+    def test_refusals(self):
+        q, k, v = _attention()
+        meta = tuple(tensor.to("meta") for tensor in (q, k, v))
+        with self.assertRaises(InvalidInput):
+            _flash_attn_launch_plan(*meta, target=TARGET)
+        with self.assertRaises(InvalidInput):
+            _flash_attn_launch_plan(q, k, v, target=target_for_device("cpu"))
+        gfx950 = explicit_target("gfx950", num_cus=256, lds_bytes=160 * 1024)
+        with self.assertRaises(UnsupportedOp):
+            _flash_attn_launch_plan(q, k, v, target=gfx950)
+        with self.assertRaises(InvalidInput):
+            _attn_fwd_tdm_pipelined_launch_plan(q, k, v, 0.1, target=gfx950)
+
+    def test_plans_compile_for_gfx1250(self):
+        plans = {
+            "mm_mxfp": self.test_mm_mxfp(),
+            "grouped_gemm": self.test_grouped_gemm_keeps_the_matrices(),
+            "flash_attn": self.test_flash_attn_and_tutorial_launcher()[0],
+            "flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches(),
+        }
+        for name, plan in plans.items():
+            for index, launch in enumerate(plan.launches):
+                with self.subTest(plan=name, launch=index):
+                    compiled = _compile(launch)
+                    self.assertEqual(compiled.metadata.target.arch, "gfx1250")
+                    self.assertIn("amdgpu_kernel", compiled.asm["llir"])
