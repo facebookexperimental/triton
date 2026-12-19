@@ -9,12 +9,11 @@ import logging
 import torch
 
 from .experts import prepare, prepared_layout, slice_shapes
+from .kernels.muse_spark.widths import MAX_ROWS, WIDTHS, mirrors_residual
 from .packing import HIDDEN, OWNED, WORLD, LayerWeights
 
 logger = logging.getLogger(__name__)
 
-WIDTHS = (1, 2, 4, 8, 16)  # the rows a served step pads to; any rows up to MAX_ROWS also launch
-MAX_ROWS = 16
 PAGE_SIZE = 16
 # SGLang passes the model's 2048 span as 2047 to AITER decode, which includes the new key in that span.
 WINDOW = 2047
@@ -133,24 +132,26 @@ def launch_rows(scratch, step, layer_idx: int, addresses, weights: LayerWeights,
                 whole_rows: bool, h, a, h_out, a_out, seq_len, slots, page_table, table_stride: int, k_cache, v_cache,
                 kv_page: int = PAGE_SIZE, window: int = WINDOW, compile_only: bool = False):
     """One layer launch on the current stream: the operands as the kernel reads them (``Runner.launch`` derives
-    them from per-request inputs). ``h`` is this rank's FP32 ``[rows, 1024]`` residual columns, ``a`` the BF16
+    them from per-request inputs). ``h`` is the FP32 residual: whole ``[rows, 8192]`` rows where the launch mirrors
+    the residual (``widths.mirrors_residual``), else this rank's ``[rows, 1024]`` columns; ``a`` the BF16
     ``[rows, 8192]`` attention input; ``seq_len`` and ``slots`` are per row (int32)."""
     layer, _ = _kernels()
+    cols = None if mirrors_residual(rows) else slice(rank * OWNED, (rank + 1) * OWNED)
     attn_ops, moe_ops = weights.kernel_args(h=h, a=a, seq_len=seq_len, slot=slots, page_table=page_table,
                                             table_stride=table_stride, k_cache=k_cache, v_cache=v_cache, h_out=h_out,
-                                            a_out=a_out)
-    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, None, None, None,
-                              rank=rank, full=full, rows=rows, whole_rows=whole_rows, bf16_experts=False,
-                              compile_only=compile_only, kv_page=kv_page, window=window)
+                                            a_out=a_out, cols=cols)
+    return layer.launch_layer(scratch, step, layer_idx, addresses, attn_ops, moe_ops, None, None, rank=rank, full=full,
+                              rows=rows, whole_rows=whole_rows, bf16_experts=False, compile_only=compile_only,
+                              kv_page=kv_page, window=window)
 
 
-def scratch_pairs(max_rows: int = MAX_ROWS) -> int:
-    """Int64 mailbox entries for every launch of up to ``max_rows`` rows (both kinds of layer)."""
+def scratch_pairs() -> int:
+    """Int64 mailbox entries for every launch: each width in ``WIDTHS``, both kinds of layer."""
     layer, _ = _kernels()
     return max(
-        layer.layer_plan(full, rows, True, False, False, layer.served_multi_req(full, rows)).scratch_pairs
+        layer.layer_plan(full, rows, False, layer.served_multi_req(full, rows)).scratch_pairs
         for full in (False, True)
-        for rows in range(1, max_rows + 1))
+        for rows in WIDTHS)
 
 
 def _capturing() -> bool:
@@ -195,8 +196,11 @@ class Runner:
             peer = PeerScratch(scratch_pairs(), rank, cpu_group, self.device)
         self.peer = peer
         self.step = torch.zeros(1, dtype=torch.int32, device=self.device)
-        # Residual hand-off by layer parity: a launch's outputs never alias its inputs.
+        # Residual hand-off by layer parity: a launch's outputs never alias its inputs. Launches that mirror the
+        # residual (widths.mirrors_residual: up to 8 rows) hand off whole rows, wider ones the rank's columns.
         self._own = torch.zeros(2, MAX_ROWS, OWNED, dtype=torch.float32, device=self.device)
+        mirror_rows = max(w for w in WIDTHS if mirrors_residual(w))
+        self._mirror = torch.zeros(2, mirror_rows, HIDDEN, dtype=torch.float32, device=self.device)
         self._attn = torch.zeros(2, MAX_ROWS, HIDDEN, dtype=torch.bfloat16, device=self.device)
         self._tables = None  # [2, MAX_ROWS, pages]: several requests' tables at a fixed row stride
         self._memo: dict = {}  # this step's derived inputs, made at their first launch
@@ -225,11 +229,13 @@ class Runner:
 
     # ------------------------------------------------------------------ compiles
     def variants(self, rows: int) -> set:
-        """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``."""
-        if not 1 <= rows <= MAX_ROWS:
+        """Launch variants a step of ``rows`` rows can run: ``(full, rows, whole rows)``. A launch that mirrors the
+        residual (``widths.mirrors_residual``) writes whole rows either way: one variant a kind."""
+        if rows not in WIDTHS:
             return set()
         kinds = {entry.full for entry in self.layers.values()}
-        return {(full, rows, whole) for full in kinds for whole in (True, False)}
+        wholes = (True, ) if mirrors_residual(rows) else (True, False)
+        return {(full, rows, whole) for full in kinds for whole in wholes}
 
     def _compile(self, key: tuple, layer_idx: int | None = None, bound: bool = False) -> None:
         full, rows, whole = key
@@ -335,7 +341,7 @@ class Runner:
 
         Args:
             residual: FP32 ``[rows, 8192]`` whole rows, or ``[rows, 1024]`` this rank's columns as a previous
-                launch with ``whole_rows=False`` returned them.
+                launch with ``whole_rows=False`` returned them. Launches of up to 8 rows take whole rows only.
             attn_input: BF16 ``[rows, 8192]``, this layer's normalized attention input.
             seq_lens: each request's key count including the new token (int32 or int64 ``[requests]``).
             k_cache, v_cache: the layer's caches ``[slots, 2, 64]`` in ``kv``'s format.
@@ -346,15 +352,16 @@ class Runner:
             out: where whole rows go (default: ``residual`` in place, when it holds whole rows).
             attn_out: where the next layer's attention input goes (default: a runner buffer, valid for two launches).
 
-        Returns ``(residual, next attention input)``: the residual is whole rows, or this rank's columns to pass
-        to the next launch. Per-step inputs derived from ``seq_lens``, ``page_table`` and ``write_slots`` are made
+        Returns ``(residual, next attention input)``: the residual is whole rows (with ``whole_rows=False`` up to 8
+        rows, a runner buffer valid for two launches), or past 8 rows without ``whole_rows`` this rank's columns, to
+        pass to the next launch. Per-step inputs derived from ``seq_lens``, ``page_table`` and ``write_slots`` are made
         once a step (keyed by the tensors) and reused by the step's other launches until ``end_step``.
         """
         del positions
         if layer_idx not in self.layers:
             raise KeyError(f"layer {layer_idx} is not registered")
-        if not 1 <= rows <= MAX_ROWS:
-            raise ValueError(f"{rows} rows: a launch takes 1 to {MAX_ROWS} one-token requests")
+        if rows not in WIDTHS:
+            raise ValueError(f"{rows} rows: a launch takes one of {WIDTHS} one-token requests")
         entry = self.layers[layer_idx]
         if entry.weights.experts is None:
             raise RuntimeError(f"layer {layer_idx} has no expert slices (Runner.set_experts)")
@@ -363,16 +370,29 @@ class Runner:
             raise ValueError(f"residual {residual.dtype} {tuple(residual.shape)}: want FP32 [{rows}, 8192 or 1024]")
         whole = (layer_idx + 1 not in self.layers) if whole_rows is None else bool(whole_rows)
         parity = layer_idx & 1
-        if residual.shape[1] == OWNED and residual.is_contiguous():
+        if mirrors_residual(rows):
+            # A mirrored residual: whole rows in and out, and every rank forms the MoE input of all columns from them.
+            if residual.shape[1] != HIDDEN:
+                raise ValueError(f"residual {tuple(residual.shape)}: a launch of {rows} rows takes whole rows")
+            h_out = (out if out is not None else residual) if whole else self._mirror[parity, :rows]
+            if whole:
+                _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
             h = residual
+            if not residual.is_contiguous() or residual.data_ptr() == h_out.data_ptr():
+                # A copy of the rows in: the launch writes the residual in place.
+                h = self._mirror[parity ^ 1, :rows]
+                h.copy_(residual)
         else:
-            h = self._own[parity ^ 1, :rows]
-            h.copy_(residual[:, self.rank * OWNED:(self.rank + 1) * OWNED])
-        if whole:
-            h_out = out if out is not None else residual
-            _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
-        else:
-            h_out = self._own[parity, :rows]
+            if residual.shape[1] == OWNED and residual.is_contiguous():
+                h = residual
+            else:
+                h = self._own[parity ^ 1, :rows]
+                h.copy_(residual[:, self.rank * OWNED:(self.rank + 1) * OWNED])
+            if whole:
+                h_out = out if out is not None else residual
+                _check(h_out, "residual out", torch.float32, (rows, HIDDEN))
+            else:
+                h_out = self._own[parity, :rows]
         a_out = self._attn[parity, :rows] if attn_out is None else attn_out
         if h_out.data_ptr() == h.data_ptr() or a_out.data_ptr() == attn_input.data_ptr():
             raise RuntimeError(f"layer {layer_idx}: outputs alias inputs (launch consecutive layers between hand-offs)")

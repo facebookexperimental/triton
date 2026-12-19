@@ -25,7 +25,7 @@ import triton.language.extra.tlx as tlx
 from . import mx
 from . import schedule
 from ._tlx import barrier, linear_layout, next_pow2, shared
-from .glayouts import blocked, pin
+from .glayouts import blocked, pin, sliced
 
 KITER = tl.constexpr(32)  # K values per MFMA
 
@@ -184,26 +184,6 @@ def load_global_rows(x, row_stride, k0, KS: tl.constexpr, R: tl.constexpr):
     return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
 
 
-@triton.jit
-def load_local_word_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
-    """:func:`load_global_rows` of BF16 rows that producers published as plain words (``Mailbox.store_words`` /
-    ``raise_flag``) in region ``region``, values ``k0 .. k0 + KS - 1`` of rows ``0 .. R - 1``. Call it after the CTA
-    polled the producers' flags and met at a barrier."""
-    tl.static_assert(KS % 32 == 0)
-    KI: tl.constexpr = KS // 32
-    KP: tl.constexpr = next_pow2(KI)
-    RP: tl.constexpr = next_pow2(R)
-    p = tlx.require_layout(tl.arange(0, RP * KP * 16), _blocked_1d(RP * KP * 16, tlx.num_warps()))
-    row = tl.minimum(p // (KP * 16), R - 1)
-    at = p % (KP * 16)
-    # Row r's words start at word 2 row_offset(r) (Mailbox.store_words).
-    got = mb.load_words(region, 2 * mb.row_offset(row) + k0 // 2 + tl.minimum(at, KS // 2 - 1))
-    words = shared([RP, KP, 16], tl.int32, mx._padded_rows([RP, KP, 16], KP * 16, 8))
-    tlx.local_store(words, tl.reshape(tl.where(at < KS // 2, got, 0), [RP, KP, 16]))
-    barrier()
-    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
-
-
 @triton.constexpr_function
 def _blocked_1d(numel, num_warps):
     """``BlockedLayout([1], [64], [num_warps], [0])`` over ``numel >= 64 * num_warps`` elements: thread ``t``
@@ -225,6 +205,14 @@ def _poll_group_rows(RP, KP, num_warps):
     while group > 1 and group * KP * 16 > POLL_PAIRS * 64 * num_warps:
         group //= 2
     return group
+
+
+@triton.constexpr_function
+def _x4_poll_group(G, RP):
+    """The rows of one group of :func:`load_rows_zs`' 16-byte poll: half of a one-group round trip (``RP == G``, two
+    rows or more), so that its two halves take the poll's two bases; else ``G``."""
+    G, RP = int(G), int(RP)
+    return G // 2 if RP == G and RP >= 2 else G
 
 
 @triton.jit
@@ -250,7 +238,7 @@ def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
     stride: tl.constexpr = schedule.row_pairs(mb.plan)
     # Each row ends in 32 bytes of padding: rows that start on the same LDS bank conflict when the MFMA lanes of a
     # multi-row GEMV read them.
-    words = _activation_rows_smem(RP, KP)
+    words = _word_rows_smem(RP, KP)
     row = tl.minimum(p // (KP * 16), R - 1)
     got = mb.poll_pinned(region, row * stride + pair, LANES)
     _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
@@ -259,26 +247,59 @@ def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
         more = mb.poll_pinned(region, row * stride + pair, LANES)
         _store_word_rows(words, tl.where(at < KS // 2, more, 0), g, G, RP, KP)
     barrier()
-    return words
+    return _bf16_rows_view(words, RP, KP)
 
 
 @triton.jit
-def _activation_rows_smem(RP: tl.constexpr, KP: tl.constexpr):
-    """Allocate the padded BF16 rows in the shape used by the dot."""
-    # TLX layout propagation can carry the original encoding through a rank-changing LDS reinterpret.
-    return shared([RP, KP, 32], tl.bfloat16, mx._padded_rows([RP, KP, 32], KP * 32, 16))
+def load_rows_zs(mb, region: tl.constexpr, at0, ROW_WORDS: tl.constexpr, KS: tl.constexpr, R: tl.constexpr):
+    """:func:`load_rows` (``k0 = 0``) of rows whose producers put BF16 pairs as zero-sentinel words of fixed
+    region ``region`` (``mb``: the launch's mailbox): row ``r``'s word ``k / 2`` at ``at0 + r * ROW_WORDS + k / 2``.
+    Two groups of rows in one round trip, a 4-byte word a pair instead of a tagged pair."""
+    tl.static_assert(KS % 32 == 0)
+    KI: tl.constexpr = KS // 32
+    KP: tl.constexpr = next_pow2(KI)
+    RP: tl.constexpr = next_pow2(R)
+    G: tl.constexpr = _poll_group_rows(RP, KP, tlx.num_warps())
+    words = _word_rows_smem(RP, KP)
+    G4: tl.constexpr = _x4_poll_group(G, RP)
+    # Both groups in one round trip as 4 consecutive words a thread, one ``global_load_dwordx4`` past the caches
+    # (sc0 sc1) a quad, in one zero-sentinel spin: a lane re-loads only its quads with a word still 0 (no CTA
+    # reduce, no barrier; every word of a row exists: no clamp).
+    tl.static_assert(R == RP and RP // G4 == 2 and KS // 2 == KP * 16)
+    tl.static_assert(ROW_WORDS % 4 == 0)
+    L4: tl.constexpr = blocked([4], [64], [tlx.num_warps()], [0])
+    p4 = pin(tl.arange(0, G4 * KP * 16), L4)
+    i0 = pin(tl.multiple_of(at0, 4) + (p4 // (KP * 16)) * ROW_WORDS + p4 % (KP * 16), L4)
+    got, more = mb.zs_poll2_rows_x4(region, i0, G4 * ROW_WORDS, L4)
+    _store_word_rows(words, got, 0, G4, RP, KP)
+    _store_word_rows(words, more, 1, G4, RP, KP)
+    barrier()
+    return _bf16_rows_view(words, RP, KP)
+
+
+@triton.jit
+def _word_rows_smem(RP: tl.constexpr, KP: tl.constexpr):
+    """The LDS words of ``RP`` activation rows: ``KP * 16`` int32 words, then 8 words of padding, a row. Allocated
+    2-D (the bytes of a padded ``[RP, KP, 16]`` buffer): the BF16 view (:func:`_bf16_rows_view`) then changes
+    the rank, which TLX layout propagation treats as an independent view. A same-rank reinterpret of a buffer that
+    also has row-group subslices makes TlxPropagateLayout give one view the other's padded layout ("Mismatch in
+    expected shape for dimension 2")."""
+    return shared([RP, KP * 16], tl.int32, mx._padded_rows([RP, KP * 16], KP * 16, 8))
 
 
 @triton.jit
 def _store_word_rows(words, values, g: tl.constexpr, G: tl.constexpr, RP: tl.constexpr, KP: tl.constexpr):
-    """Store each mailbox word's two BF16 values into its padded row."""
-    lo = values.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-    hi = (values >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True)
-    tile = tl.reshape(tl.join(lo, hi), [G, KP, 32])
+    """Store row group ``g`` (``G`` rows, ``values`` ``[G * KP * 16]`` row-major) into :func:`_word_rows_smem`."""
     if G == RP:
-        tlx.local_store(words, tile)
+        tlx.local_store(words, tl.reshape(values, [RP, KP * 16]))
     else:
-        tlx.local_store(tlx.local_slice(words, [g * G, 0, 0], [G, KP, 32]), tile)
+        tlx.local_store(tlx.local_slice(words, [g * G, 0], [G, KP * 16]), tl.reshape(values, [G, KP * 16]))
+
+
+@triton.jit
+def _bf16_rows_view(words, RP: tl.constexpr, KP: tl.constexpr):
+    """``[RP, KP, 32]`` BF16 view of :func:`_word_rows_smem`, padded as :func:`load_global_rows`' rows."""
+    return tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=mx._padded_rows([RP, KP, 32], KP * 32, 16))
 
 
 @triton.jit
@@ -304,14 +325,27 @@ def load_word_rows(mb, region: tl.constexpr, flags: tl.constexpr, FLAGS: tl.cons
     # No load may issue before every wave's poll returned.
     barrier()
     G: tl.constexpr = _poll_group_rows(RP, KP, tlx.num_warps())
-    p = pin(tl.arange(0, G * KP * 16), LANES)
-    at = p % (KP * 16)
-    word = tl.minimum(at, KS // 2 - 1)
     stride: tl.constexpr = schedule.row_pairs(mb.plan)
-    words = _activation_rows_smem(RP, KP)
+    words = _word_rows_smem(RP, KP)
+    # A group's [G, KP * 16] words straight into its LDS rows (direct-to-LDS buffer loads: no VGPR copy and no
+    # ds_write pass; the same words in the same LDS places). Lanes along a row, so each wave's load writes 64
+    # consecutive words (256 bytes, inside one row: a row's padding follows its KP * 16 words). All groups issue
+    # back to back, then one wait.
+    tl.static_assert(KS // 2 == KP * 16)
+    OL: tl.constexpr = blocked([1, 1], [1, 64], [1, tlx.num_warps()], [1, 0])
+    col = pin(tl.arange(0, KP * 16), sliced(0, OL))[None, :]
     for g in tl.static_range(RP // G):
-        row = tl.minimum(g * G + p // (KP * 16), R - 1)
-        got = mb.load_words(region, 2 * row * stride + word)
-        _store_word_rows(words, tl.where(at < KS // 2, got, 0), g, G, RP, KP)
+        r = pin(tl.minimum(g * G + tl.arange(0, G), R - 1), sliced(1, OL))[:, None]
+        dest = words if G == RP else tlx.local_slice(words, [g * G, 0], [G, KP * 16])
+        mb.load_words_to_local(dest, region, pin(2 * r * stride + col, OL))
+    tlx.async_load_commit_group()
+    tlx.async_load_wait_group(0)
     barrier()
-    return words
+    return _bf16_rows_view(words, RP, KP)
+
+
+@triton.jit
+def pair_word(lo, hi):
+    """FP32 ``lo`` and ``hi``, each rounded to BF16, as one int32 word: ``lo`` in the low half."""
+    return (lo.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32)
+            & 0xFFFF) | (hi.to(tl.bfloat16).to(tl.int16, bitcast=True).to(tl.int32) << 16)
