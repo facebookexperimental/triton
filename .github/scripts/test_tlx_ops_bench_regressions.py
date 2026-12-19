@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 import tlx_ops_bench_regressions as regressions
+from tlx_ops_bench_changes import changes
 from tlx_ops_bench_regressions_shadow import replay
 
 
@@ -296,6 +297,64 @@ def nights_of(values, mode="gpu_events", start=1):
             {"latency_mode": mode, "replicates": 1}, "ops": {"mm": {"cases": cases}}
         })
     return out
+
+
+def test_opposite_changes_survive_a_flat_geomean_and_keep_their_original_baseline():
+    nights = nights_of([{"a": 100, "b": 100, "old": 500}, {"a": 125, "b": 80, "new": 1}, {"a": 120, "b": 82}])
+    first, = changes(nights, "20261002")
+    again, = changes(nights, "20261003")
+    assert first["date"] == again["date"] == "20261002"
+    assert again["cohort"]["ratio"] == pytest.approx(1)
+    assert again["dropped_keys"] == ["old"]
+    assert {draft["kind"]: draft["case_keys"]
+            for draft in again["annotation_drafts"]} == {"improvement": ["a"], "regression": ["b"]}
+    assert all("pr" not in draft for draft in again["annotation_drafts"])
+    assert {c["key"]: (c["change"], c["state"])
+            for c in again["cases"]} == {"a": ("lift", "held"), "b": ("regression", "held")}
+
+
+def test_nonfinite_references_do_not_drop_valid_tlx_changes():
+    nights = nights_of([{"a": 100, "b": 100}, {"a": 120, "b": 80}])
+    nights[0]["ops"]["mm"]["cases"][0]["ref_tflops"] = float("nan")
+    nights[1]["ops"]["mm"]["cases"][1]["ref_tflops"] = float("inf")
+    event, = json.loads(json.dumps(changes(nights, "20261002"), allow_nan=False))
+    assert {c["key"]: (c["change"], c["reference_before"], c["reference_after"])
+            for c in event["cases"]} == {"a": ("lift", None, 20), "b": ("regression", 20, None)}
+
+
+def test_a_missing_or_noisy_input_cannot_confirm_the_original_cohort():
+    nights = nights_of([{"a": 100, "b": 100}, {"a": 110, "b": 110}, {"a": 110}])
+    nights[-1]["ops"]["mm"]["cases"][0]["status"] = "noisy"
+    event, = changes(nights, "20261003")
+    assert event["cohort"]["state"] == "uncertain"
+    assert all(c["state"] == "uncertain" for c in event["cases"])
+
+
+@pytest.mark.parametrize("outlier", [80, 125])
+def test_a_return_to_baseline_after_one_outlier_does_not_get_a_draft(outlier):
+    nights = nights_of([{"a": v} for v in (100, 100, 100, outlier, 100, 100)])
+    event, = changes(nights, "20261006")
+    assert not event["annotation_drafts"]
+    assert regressions.detect_all(nights) == []
+
+
+def test_cache_flush_switch_cannot_start_or_confirm_a_change():
+    nights = nights_of([{"a": v} for v in (100, 120, 150)])
+    for night, flush in zip(nights, ("write", "write", "read")):
+        night["cache_flush"] = flush
+    event, = changes(nights, "20261003")
+    assert event["date"] == "20261002"
+    assert event["cohort"]["state"] == "uncertain"
+    assert not event["annotation_drafts"]
+
+
+def test_timing_and_search_space_boundaries_cannot_confirm_a_change():
+    nights = nights_of([{"a": v} for v in (100, 120, 150)])
+    nights[-1]["timing"]["replicates"] = 3
+    event, = changes(nights, "20261003")
+    assert event["cohort"]["state"] == "uncertain"
+    nights[0]["ops"]["mm"]["space"] = "full"
+    assert not changes(nights, "20261003")
 
 
 @pytest.mark.parametrize("prior_status,statuses,detectors", [
