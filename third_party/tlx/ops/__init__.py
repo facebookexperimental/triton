@@ -82,9 +82,11 @@ from ._catalog import (
     check_inputs,
     impl_for,
     invariant_vocab_for,
+    _launch_plan_impl,
     _target,
 )
 from ._invariance import BitwiseInvarianceSpec, Space, normalize_space
+from ._launch_plan import _check_explicit_target
 from ._normalization import (
     compute_norm_nvfp4_global_scale,
     layernorm,
@@ -123,20 +125,24 @@ from ._normalization import (
     softmax_fwd,
 )
 
+from .kernels.mm_mxfp._shapes import WUKONG_TILES
+
 __all__ = [
     "mm", "mm_bias_grad", "mm_fp32", "int4_embedding", "mm_fp8", "mm_mxfp", "mm_mxfp_configs", "mm_mxfp_launch",
-    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "moe", "moe_routing", "moe_finalize", "moe_router_topk_align",
-    "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce", "all_reduce_workspace", "all_reduce_norm_residual_norm",
-    "moe_finalize_sharded", "moe_mxfp4_mids_all_gather", "tpmoe_mxfp4", "tpmoe_mxfp4_workspace",
-    "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm", "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add",
-    "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8", "flash_attn_varlen", "flash_attn_varlen_mxfp8",
-    "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen", "rmsnorm_cat", "swiglu_ffn", "mla_window_attn",
-    "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention", "kda_paged_prefill", "kda_recurrent_decode",
-    "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward", "paged_attention_decode",
-    "paged_attention_prefill", "paged_attention_decode_workspace", "allocate_paged_kv_cache_5d", "reshape_and_cache_5d",
-    "UnsupportedOp", "UnsupportedBackward", "InvalidInput", "BitwiseInvarianceSpec", "Space", "paged_prefill",
-    "moe_nvfp4", "mm_all_reduce_norm_residual_norm", "mm_all_reduce_norm_residual_norm_workspace"
+    "mm_mxfp6", "grouped_gemm", "grouped_gemm_mxfp8", "grouped_mm", "grouped_mm_swiglu", "moe", "moe_routing",
+    "moe_finalize", "moe_router_topk_align", "moe_mxfp4_sort_quant", "norm_residual_norm", "all_reduce",
+    "all_reduce_workspace", "all_reduce_norm_residual_norm", "moe_finalize_sharded", "moe_mxfp4_mids_all_gather",
+    "tpmoe_mxfp4", "tpmoe_mxfp4_workspace", "tpmoe_mxfp4_prepare_weights", "rmsnorm_gate", "router_gemm",
+    "qk_norm_rope_kv_cache", "addmm", "addmm_mul_add", "addmm_mul_add_launch", "flash_attn", "flash_attn_mxfp8",
+    "flash_attn_varlen", "flash_attn_varlen_mxfp8", "linear_rowscale", "linear_rowscale_launch", "window_attn_varlen",
+    "rmsnorm_cat", "swiglu_ffn", "mla_window_attn", "hstu_attn_dev", "hstu_cross_attn", "kimi_delta_attention",
+    "kda_paged_prefill", "kda_recurrent_decode", "prepare_flash_attn_varlen_backward", "flash_attn_varlen_backward",
+    "paged_attention_decode", "paged_attention_prefill", "paged_attention_decode_workspace",
+    "allocate_paged_kv_cache_5d", "reshape_and_cache_5d", "UnsupportedOp", "UnsupportedBackward", "InvalidInput",
+    "BitwiseInvarianceSpec", "Space", "paged_prefill", "moe_nvfp4", "mm_all_reduce_norm_residual_norm",
+    "mm_all_reduce_norm_residual_norm_workspace"
 ]
+__all__ += ["qk_norm_rope"]
 __all__ += [
     'paged_attention_decode_fp8', 'paged_attention_decode_fp8_workspace', 'compute_norm_nvfp4_global_scale',
     'layernorm', 'layernorm_add', 'layernorm_backward', 'layernorm_backward_from_x_norm', 'layernorm_mxfp4',
@@ -197,6 +203,16 @@ def _check_single_config_space(op, space_name):
     """
     if space_name is not None and space_name != "heuristic":
         raise InvalidInput(f"tlx.ops.{op} does not provide space={space_name!r}")
+
+
+# Launch plans. Four gfx1250 ops can be planned for a target the caller named
+# (triton.language.extra.tlx.hw.target.explicit_target) instead of launched:
+# the private _<op>_launch_plan wrappers below run the public wrapper's own
+# validation and dispatch, then return the implementation's LaunchPlan. They
+# stay private, and the public wrappers keep their signatures, because a
+# public op that returned an unlaunched output would be a lie at the API level
+# and architecture never appears in caller code. An explicit target requires
+# CPU tensors; everything else validates exactly as the live call does.
 
 
 @functools.lru_cache(maxsize=None)
@@ -437,6 +453,16 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                                f"a_scale={tuple(a_scale.shape)}, b_scale={tuple(b_scale.shape)}")
         return
     if sf_layout == "mfma_preshuffled":
+        tiles = WUKONG_TILES.get((M, N, K))
+        if tiles:
+            tile_n = tiles[1]
+            rows_a = M // 96 * 128 if tile_n == 160 else M
+            rows_b = ((N + tile_n - 1) // tile_n) * (192 if tile_n == 160 else 256)
+            sizes = a_scale.numel(), b_scale.numel()
+            if sizes == (rows_a * (K // 32), rows_b * (K // 32)):
+                return
+            if tile_n in (160, 224) and sizes == (M * (K // 32), N * (K // 32)):
+                return
         expected_a = ((M + 127) // 128) * 128 * (K // 32)
         expected_b = (2 * N * (K // 32) if M <= 128 and N % 32 == 0 and K % 128 == 0 else
                       ((N + 127) // 128) * 128 * (K // 32) if (M, N, K) in {
@@ -463,34 +489,13 @@ def _check_mm_mxfp_scales(a_scale, b_scale, *, M, N, K, sf_layout):
                            f"got {a_scale.numel()} and {b_scale.numel()}")
 
 
-def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None, sf_layout="natural", space=None):
-    """``a @ b.T`` over pre-quantized MX inputs, returning BF16 ``[M, N]``.
-
-    ``a_dtype`` and ``b_dtype`` name the MX element formats; every backend supports only ``"e4m3"`` today.
-    ``a`` is contiguous E4M3 ``[M, K]`` and ``b`` is contiguous E4M3 ``[N, K]``
-    (K-major, as for a linear weight); K must be a multiple of 128.
-    M and N may be ragged on gfx950; sm100 takes a ragged M (TMA zero-fills the rows past M and clips their
-    stores) with a 128-aligned N, and gfx1250 requires 256-aligned M and N with K of at least 256.
-    Each run of 32 values along K has one E8M0 scale. ``sf_layout="natural"``
-    takes ``[M, K // 32]`` and ``[N, K // 32]`` scales; ``"cublas_blocked"``
-    takes the swizzled byte layout returned by torchao's
-    ``MXTensor.to_mx(..., is_swizzled_scales=True)`` and pads its final M atom
-    to 128 rows. ``"mfma_preshuffled"`` accepts the packed XDL32 scale layout
-    used by supported shape-selected FlyDSL configs: repeat-2 A / repeat-3 B
-    for 128x192 tiles, repeat-4 A / repeat-3 B for 256x192 tiles, and repeat-2
-    A / repeat-4 B for 128x256 tiles. Each 96-row B chunk in a 192-wide tile
-    occupies 128 physical rows. A supplied ``out`` is returned by identity.
-    Forward-only.
-
-    ``space=None`` uses "full" on sm100 (autotuning) and "heuristic" on gfx950
-    and gfx1250. "heuristic" launches one shape-picked config without
-    autotuning; gfx950 and gfx1250 provide only this space. A ``Space`` is also
-    accepted; its invariance request is validated but not enforced yet.
-    """
+def _mm_mxfp_dispatch(a, a_scale, b, b_scale, *, a_dtype, b_dtype, out, sf_layout, space, target=None):
+    """``mm_mxfp`` validation and dispatch, shared by the op and its launch plan."""
     import torch
 
-    if (a_dtype, b_dtype) != ("e4m3", "e4m3"):
-        raise UnsupportedOp("tlx.ops.mm_mxfp supports only a_dtype='e4m3' and b_dtype='e4m3'; "
+    fp4 = (a_dtype, b_dtype) == ("e2m1", "e2m1")
+    if not fp4 and (a_dtype, b_dtype) != ("e4m3", "e4m3"):
+        raise UnsupportedOp("tlx.ops.mm_mxfp requires matching a_dtype and b_dtype of 'e4m3' or 'e2m1'; "
                             f"got a_dtype={a_dtype!r}, b_dtype={b_dtype!r}")
     tensors = (a, a_scale, b, b_scale)
     if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
@@ -498,19 +503,30 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     if a.ndim != 2 or b.ndim != 2:
         raise InvalidInput("tlx.ops.mm_mxfp expects rank-2 a and b; "
                            f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
-    M, K = a.shape
+    M, packed_k = a.shape
     N, b_k = b.shape
-    if b_k != K:
+    if b_k != packed_k:
         raise InvalidInput("tlx.ops.mm_mxfp reduction dimensions must match; "
                            f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
+    K = packed_k * (2 if fp4 else 1)
     if min(M, N, K) <= 0 or K % 128:
         raise InvalidInput("tlx.ops.mm_mxfp requires positive M and N and K divisible by 128; "
                            f"got M={M}, N={N}, K={K}")
-    key = _target(a.device).key if a.device.type == "cuda" else None
+    key = target.key if target is not None else (_target(a.device).key if a.device.type == "cuda" else None)
+    if fp4 and key != "gfx950":
+        raise UnsupportedOp("tlx.ops.mm_mxfp supports 'e2m1' only on gfx950")
     if (N % 128 and key != "gfx950") or (M % 128 and key not in ("gfx950", "sm100")):
         raise InvalidInput("tlx.ops.mm_mxfp requires N divisible by 128 outside gfx950, and M divisible by 128 "
                            f"outside gfx950 and sm100; got M={M}, N={N}")
-    if a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
+    if fp4:
+        packed_dtypes = (torch.uint8, torch.float4_e2m1fn_x2)
+        if a.dtype not in packed_dtypes or b.dtype not in packed_dtypes:
+            raise InvalidInput("tlx.ops.mm_mxfp expects packed E2M1 a and b; "
+                               f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
+        if sf_layout not in ("natural", "cublas_blocked"):
+            raise InvalidInput("tlx.ops.mm_mxfp supports only natural or cublas_blocked scales for E2M1; "
+                               f"got sf_layout={sf_layout!r}")
+    elif a.dtype != torch.float8_e4m3fn or b.dtype != torch.float8_e4m3fn:
         raise InvalidInput("tlx.ops.mm_mxfp expects E4M3 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
     valid_scale_dtypes = ((torch.uint8, torch.float8_e8m0fnu) if sf_layout == "mfma_preshuffled" else
@@ -520,7 +536,9 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
                            f"got a_scale.dtype={a_scale.dtype}, b_scale.dtype={b_scale.dtype}")
     if not all(tensor.is_contiguous() for tensor in tensors):
         raise InvalidInput("tlx.ops.mm_mxfp expects all inputs to be contiguous")
-    if a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors[1:]):
+    if target is not None:
+        _check_explicit_target(target, tensors)
+    elif a.device.type != "cuda" or any(tensor.device != a.device for tensor in tensors[1:]):
         raise InvalidInput("tlx.ops.mm_mxfp expects all inputs on the same CUDA device; "
                            f"got {[tensor.device for tensor in tensors]}")
     _check_mm_mxfp_scales(a_scale, b_scale, M=M, N=N, K=K, sf_layout=sf_layout)
@@ -536,14 +554,57 @@ def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None,
     if space_name is not None and space_name not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp does not provide space={space_name!r}")
 
-    fn, spec = impl_for("mm_mxfp", device=a.device)
+    fn, spec = impl_for("mm_mxfp", device=a.device) if target is None else impl_for("mm_mxfp", target=target)
     if space_name is None:
         space_name = spec.default_space
     tma_tensors = tensors if out is None else (*tensors, out)
     check_inputs(spec, dtype=a.dtype, base_ptrs=tuple(tensor.data_ptr() for tensor in tma_tensors))
     check_backward(spec, *tensors, out)
     _check_enforced("mm_mxfp", spec, invariance)
+    return fn, spec, space_name, fp4
+
+
+def mm_mxfp(a, a_scale, b, b_scale, *, a_dtype="e4m3", b_dtype="e4m3", out=None, sf_layout="natural", space=None):
+    """``a @ b.T`` over pre-quantized MX inputs, returning BF16 ``[M, N]``.
+
+    ``a_dtype`` and ``b_dtype`` must both be ``"e4m3"`` or, on gfx950, both ``"e2m1"``.
+    For E4M3, ``a`` and ``b`` have shapes ``[M, K]`` and ``[N, K]``. For E2M1, they have
+    shapes ``[M, K // 2]`` and ``[N, K // 2]`` with two values per byte (low nibble first),
+    stored as ``torch.uint8`` or ``torch.float4_e2m1fn_x2``. Both operands are contiguous
+    and K-major; logical K must be a multiple of 128.
+    M and N may be ragged on gfx950; sm100 takes a ragged M (TMA zero-fills the rows past M and clips their
+    stores) with a 128-aligned N, and gfx1250 requires 256-aligned M and N with K of at least 256.
+    Each run of 32 values along K has one E8M0 scale. ``sf_layout="natural"``
+    takes ``[M, K // 32]`` and ``[N, K // 32]`` scales; ``"cublas_blocked"``
+    takes the swizzled byte layout returned by torchao's
+    ``MXTensor.to_mx(..., is_swizzled_scales=True)`` and pads its final M atom
+    to 128 rows. ``"mfma_preshuffled"`` accepts the packed XDL32 scale layout
+    used by supported shape-selected FlyDSL configs: repeat-2 A / repeat-3 B
+    for 128x192 tiles, repeat-4 A / repeat-3 B for 256x192 tiles, and repeat-2
+    A / repeat-4 B for 128x256 tiles. Each 96-row B chunk in a 192-wide tile
+    occupies 128 physical rows. E2M1 supports only natural and cuBLAS-blocked
+    scales. A supplied ``out`` is returned by identity.
+    Forward-only.
+
+    ``space=None`` uses "full" on sm100 (autotuning) and "heuristic" on gfx950
+    and gfx1250. "heuristic" launches one shape-picked config without
+    autotuning; gfx950 and gfx1250 provide only this space. A ``Space`` is also
+    accepted; its invariance request is validated but not enforced yet.
+    """
+    fn, _, space_name, fp4 = _mm_mxfp_dispatch(a, a_scale, b, b_scale, a_dtype=a_dtype, b_dtype=b_dtype, out=out,
+                                               sf_layout=sf_layout, space=space)
+    if fp4:
+        return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name, fp4=True)
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name)
+
+
+def _mm_mxfp_launch_plan(a, a_scale, b, b_scale, *, target, a_dtype="e4m3", b_dtype="e4m3", out=None,
+                         sf_layout="natural", space=None):
+    """The ``LaunchPlan`` for ``mm_mxfp`` on an explicit target; CPU tensors."""
+    _, spec, space_name, _ = _mm_mxfp_dispatch(a, a_scale, b, b_scale, a_dtype=a_dtype, b_dtype=b_dtype, out=out,
+                                               sf_layout=sf_layout, space=space, target=target)
+    return _launch_plan_impl(spec)(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space_name,
+                                   target=target)
 
 
 # Inductor's analysis of the Triton kernels a triton_op launches knows only the core Triton ops. These are the reads
@@ -770,15 +831,8 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     return fn(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space, a_format=a_format, b_format=b_format)
 
 
-def grouped_gemm(group_a, group_b, *, space=None):
-    """Run a ragged group of FP16 ``A[i] @ B[i]`` products.
-
-    ``A[i]`` must be rank-2 row-major. ``B[i]`` must be a rank-2 column-major
-    view with K contiguous. The operation is currently forward-only;
-    architecture-specific alignment restrictions may also apply.
-    ``space=`` takes no search space today; a ``Space`` is accepted only to
-    carry a ``BitwiseInvarianceSpec``, which is validated but not enforced yet.
-    """
+def _grouped_gemm_dispatch(group_a, group_b, *, space, target=None):
+    """``grouped_gemm`` validation and dispatch, shared by the op and its launch plan."""
     import torch
 
     if not isinstance(group_a, (list, tuple)) or not isinstance(group_b, (list, tuple)):
@@ -818,9 +872,10 @@ def grouped_gemm(group_a, group_b, *, space=None):
             raise InvalidInput("tlx.ops.grouped_gemm operands must share a dtype and device; "
                                f"tensor {index} is ({tensor.dtype}, {tensor.device}), expected ({dtype}, {device})")
 
+    _check_explicit_target(target, (*group_a, *group_b))
     space_name, invariance = _normalize_space_arg("grouped_gemm", space)
     _check_single_config_space("grouped_gemm", space_name)
-    fn, spec = impl_for("grouped_gemm", device=device)
+    fn, spec = impl_for("grouped_gemm", device=device) if target is None else impl_for("grouped_gemm", target=target)
     # TMA implementations describe A, the zero-copy B.T view, and C as
     # row-major tensors. Direct-load implementations ignore these facts.
     row_strides = tuple(stride for a, b in zip(group_a, group_b) for stride in (a.stride(0), b.stride(1), b.shape[1]))
@@ -834,7 +889,108 @@ def grouped_gemm(group_a, group_b, *, space=None):
     )
     check_backward(spec, *group_a, *group_b)
     _check_enforced("grouped_gemm", spec, invariance)
+    return fn, spec, group_a, group_b
+
+
+def grouped_gemm(group_a, group_b, *, space=None):
+    """Run a ragged group of FP16 ``A[i] @ B[i]`` products.
+
+    ``A[i]`` must be rank-2 row-major. ``B[i]`` must be a rank-2 column-major
+    view with K contiguous. The operation is currently forward-only;
+    architecture-specific alignment restrictions may also apply.
+    ``space=`` takes no search space today; a ``Space`` is accepted only to
+    carry a ``BitwiseInvarianceSpec``, which is validated but not enforced yet.
+    """
+    fn, _, group_a, group_b = _grouped_gemm_dispatch(group_a, group_b, space=space)
     return fn(group_a, group_b)
+
+
+def _grouped_gemm_launch_plan(group_a, group_b, *, target, space=None):
+    """The ``LaunchPlan`` for ``grouped_gemm`` on an explicit target; CPU tensors."""
+    _, spec, group_a, group_b = _grouped_gemm_dispatch(group_a, group_b, space=space, target=target)
+    return _launch_plan_impl(spec)(group_a, group_b, target=target)
+
+
+def _check_grouped_mm_operands(op, a, b, offs):
+    import torch
+
+    if not all(isinstance(t, torch.Tensor) for t in (a, b, offs)):
+        raise InvalidInput(f"tlx.ops.{op} expects tensors a, b and offs")
+    if a.ndim != 2 or b.ndim != 3 or offs.ndim != 1:
+        raise InvalidInput(f"tlx.ops.{op} expects a [rows, K], b [groups, K, N] and offs [groups]; got "
+                           f"{tuple(a.shape)}, {tuple(b.shape)} and {tuple(offs.shape)}")
+    if a.shape[1] != b.shape[1] or offs.shape[0] != b.shape[0]:
+        raise InvalidInput(f"tlx.ops.{op} expects a [rows, K], b [groups, K, N] and offs [groups]; got "
+                           f"{tuple(a.shape)}, {tuple(b.shape)} and {tuple(offs.shape)}")
+    if offs.dtype != torch.int32:
+        raise InvalidInput(f"tlx.ops.{op} expects int32 offs; got {offs.dtype}")
+    if b.dtype != a.dtype:
+        raise InvalidInput(f"tlx.ops.{op} expects a and b in one dtype; got {a.dtype} and {b.dtype}")
+    if b.device != a.device or offs.device != a.device:
+        raise InvalidInput(f"tlx.ops.{op} expects all tensors on one device")
+    if not a.is_contiguous():
+        raise InvalidInput(f"tlx.ops.{op} expects a row-major contiguous a; got strides {a.stride()}")
+
+
+def grouped_mm(a, b, offs, *, space=None):
+    """M-grouped GEMM over row offsets: ``torch._grouped_mm(a, b, offs=offs)`` for 2-D ``a`` and 3-D ``b``. BF16.
+
+    Group ``g`` owns rows ``[offs[g - 1], offs[g])`` of ``a`` (``offs[-1]`` read as 0) and multiplies them by ``b[g]``:
+    ``out[rows of g] = a[rows of g] @ b[g]``. ``a`` is a contiguous ``[rows, K]``; ``b`` is ``[groups, K, N]``, either
+    contiguous or the transposed view of a contiguous ``[groups, N, K]`` (as ``w.transpose(-2, -1)`` gives a weight's
+    input gradient); ``offs`` is an int32 ``[groups]`` of non-decreasing group ends with ``offs[-1] <= rows``. Groups
+    may be empty and any size. Returns a new ``[rows, N]`` tensor; its rows from ``offs[-1]`` on are not written.
+
+    The sums run in FP32 over K in order and round once, as torch's grouped GEMM does: the output is bitwise
+    ``torch._grouped_mm``'s. Deterministic and batch invariant: a row's output depends only on that row and its group's
+    ``b``. Forward only. Supported on sm90: ``K`` a multiple of 64 and at least 128, ``N`` a multiple of 128, at most
+    1024 groups, and ``a`` and ``b`` starting on 16-byte boundaries (TMA reads them).
+    """
+    import torch
+
+    _check_grouped_mm_operands("grouped_mm", a, b, offs)
+    if not (b.is_contiguous() or b.transpose(-2, -1).is_contiguous()):
+        raise InvalidInput("tlx.ops.grouped_mm expects b contiguous or the transposed view of a contiguous tensor; "
+                           f"got strides {b.stride()}")
+    space_name, invariance = _normalize_space_arg("grouped_mm", space)
+    _check_single_config_space("grouped_mm", space_name)
+    fn, spec = impl_for("grouped_mm", device=a.device)
+    check_inputs(spec, dtype=a.dtype, G=b.shape[0], K=b.shape[1], N=b.shape[2], base_ptrs=(a.data_ptr(), b.data_ptr()))
+    check_backward(spec, a, b)
+    _check_enforced("grouped_mm", spec, invariance)
+    with torch.cuda.device(a.device):
+        return fn(a, b, offs.contiguous())
+
+
+def grouped_mm_swiglu(a, b, offs, *, space=None):
+    """``grouped_mm`` with a fused SwiGLU on its output. BF16. Returns ``(h, act)``.
+
+    ``h = grouped_mm(a, b, offs)`` is ``[rows, 2F]`` (bitwise ``torch._grouped_mm``'s), holding the up projection in
+    columns ``[0, F)`` and the gate in ``[F, 2F)``; ``act`` is ``[rows, F]``::
+
+        act = bf16(bf16(silu(gate)) * up),   silu(x) = x / (1 + exp(-x))
+
+    with ``up`` and ``gate`` the BF16 values of ``h`` and the math in FP32 with a correctly rounded division, which is
+    ``(F.silu(gate.float()).bfloat16().float() * up.float()).bfloat16()``. Both are computed in the GEMM's epilogue, so
+    ``act`` costs no second pass over ``h``. Rows from ``offs[-1]`` on are not written. Deterministic and batch
+    invariant. Forward only. ``a`` and ``offs`` are as for ``grouped_mm``; ``b`` is a contiguous ``[groups, K, 2F]``.
+    Supported on sm90: ``K`` a multiple of 64 and at least 128, ``F`` a multiple of 64, at most 1024 groups, ``a``
+    and ``b`` starting on 16-byte boundaries.
+    """
+    import torch
+
+    _check_grouped_mm_operands("grouped_mm_swiglu", a, b, offs)
+    if not b.is_contiguous() or b.shape[2] % 2:
+        raise InvalidInput("tlx.ops.grouped_mm_swiglu expects a contiguous b [groups, K, 2F]; got shape "
+                           f"{tuple(b.shape)}, strides {b.stride()}")
+    space_name, invariance = _normalize_space_arg("grouped_mm_swiglu", space)
+    _check_single_config_space("grouped_mm_swiglu", space_name)
+    fn, spec = impl_for("grouped_mm_swiglu", device=a.device)
+    check_inputs(spec, dtype=a.dtype, G=b.shape[0], K=b.shape[1], N=b.shape[2], base_ptrs=(a.data_ptr(), b.data_ptr()))
+    check_backward(spec, a, b)
+    _check_enforced("grouped_mm_swiglu", spec, invariance)
+    with torch.cuda.device(a.device):
+        return fn(a, b, offs.contiguous())
 
 
 def _grouped_gemm_mxfp8_dims(x, w, split_sizes):
@@ -2351,6 +2507,92 @@ def qk_norm_rope_kv_cache(q, k, v, k_cache, v_cache, slot_mapping, *, eps, q_sca
                   slot_remap, k_scale, v_scale, q_out_scale, q_out)
 
 
+def qk_norm_rope(qkv, *, num_q_heads, num_kv_heads, head_dim, eps, q_scale=1.0, positions=None, cos_sin_cache=None,
+                 gate=False, split_seq_len=None, fp64_rstd=False, space=None):
+    """Attention input preparation for training, from a fused projection: q/k head RMSNorm, the query scale and RoPE.
+    Differentiable.
+
+    ``qkv (T, (HQ + 2 * HK + G) * D)`` holds per token the ``HQ`` query heads, ``HK`` key heads, ``HK`` value heads
+    and, with ``gate``, ``G = HQ`` gate heads of ``D`` elements. For every head of q and k, in FP32:
+
+    - a weightless RMSNorm ``x * rstd`` with ``rstd = rsqrt(sum(x * x) / D + eps)``, rounded to BF16. The sum is FP32
+      in the order of a Triton row reduction with 8 elements per thread (``fp64_rstd=True``: the FP32 sum, then the
+      mean, ``rstd`` and ``x * rstd`` in FP64);
+    - q only: times ``q_scale``, rounded to BF16;
+    - with ``cos_sin_cache``: RoPE on the interleaved pairs ``(x[2i], x[2i + 1])``,
+      ``(fma(x0, c, -(x1 * s)), fma(x0, s, x1 * c))`` with ``c``/``s`` from row ``positions[t]`` of the FP32 table
+      ``cos_sin_cache (max_position, D)`` (``cos`` in the first ``D / 2`` columns), rounded to BF16 once.
+
+    These are the rounding points and reductions of the unfused chain of Triton RMSNorm, ``* q_scale`` and RoPE
+    kernels; built with the same Triton, the forward and backward reproduce that chain bit for bit.
+
+    Returns ``(q, k, v, g)``: ``q (T, HQ * D)``, ``k`` and ``v (T, HK * D)`` contiguous BF16, and ``g``, the gate
+    columns of ``qkv`` as a view (``None`` without ``gate``). With ``split_seq_len=S``, ``qkv`` holds sequences of ``S``
+    tokens and ``q`` is the pair of their halves ``(T / 2, HQ * D)``, the first ``S / 2`` tokens of every sequence and
+    the last ``S / 2``, the layout context-parallel attention takes. The backward returns the gradient of the whole
+    projection, gate columns included, in one launch.
+
+    ``qkv`` BF16 with unit column stride and any row stride; ``positions (T,)`` int32/int64 with values in
+    ``[0, max_position)`` (not checked: that would read them on the host); ``D`` a power of two in [16, 128]; ``S`` a
+    multiple of 64 that divides ``T``. Nothing is read on the host, so the call is graph-capturable; the results are
+    deterministic and a token's results do not depend on the batch. Only ``space="heuristic"`` is provided.
+
+    The unfused training kernels add the FP32 sum of squares into FP64 on GB200 and stay in FP32 on GB300: pass
+    ``fp64_rstd=True`` to reproduce them on GB200.
+
+    Under ``torch.compile`` the op is not registered as a custom op: the catalog lookup is a graph break and the op runs
+    eagerly there, with the same bits as in eager mode.
+    """
+    import torch
+
+    if not isinstance(qkv, torch.Tensor):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects a tensor qkv")
+    for name, value in (("num_q_heads", num_q_heads), ("num_kv_heads", num_kv_heads), ("head_dim", head_dim)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects a positive int {name}; got {value!r}")
+    HQ, HK, D = num_q_heads, num_kv_heads, head_dim
+    width = (HQ + 2 * HK + (HQ if gate else 0)) * D
+    if qkv.ndim != 2 or qkv.shape[1] != width or qkv.dtype != torch.bfloat16 or qkv.stride(1) != 1 or (
+            qkv.shape[0] > 1 and qkv.stride(0) < width):
+        raise InvalidInput(f"tlx.ops.qk_norm_rope expects qkv as a bfloat16 (T, {width}) tensor with unit column "
+                           f"stride and rows that do not overlap; got {tuple(qkv.shape)} {qkv.dtype}")
+    T = qkv.shape[0]
+    tensors = dict(qkv=qkv)
+    if (positions is None) != (cos_sin_cache is None):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects positions and cos_sin_cache together")
+    if positions is not None:
+        if (not isinstance(positions, torch.Tensor) or positions.shape != (T, )
+                or positions.dtype not in (torch.int32, torch.int64) or (T > 1 and positions.stride(0) != 1)):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects positions as a contiguous int32/int64 ({T},) tensor")
+        if (not isinstance(cos_sin_cache, torch.Tensor) or cos_sin_cache.ndim != 2 or cos_sin_cache.shape[1] != D
+                or cos_sin_cache.dtype != torch.float32 or cos_sin_cache.stride(1) != 1):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects cos_sin_cache as an fp32 (max_position, {D}) tensor "
+                               "with unit column stride")
+        if cos_sin_cache.requires_grad:
+            raise InvalidInput("tlx.ops.qk_norm_rope does not differentiate cos_sin_cache")
+        tensors.update(positions=positions, cos_sin_cache=cos_sin_cache)
+    for name, value in (("eps", eps), ("q_scale", q_scale)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise InvalidInput(f"tlx.ops.qk_norm_rope expects a Python number for {name}; got {value!r}")
+    if split_seq_len is not None and (isinstance(split_seq_len, bool) or not isinstance(split_seq_len, int)
+                                      or split_seq_len <= 0 or split_seq_len % 64 or T % split_seq_len):
+        raise InvalidInput(f"tlx.ops.qk_norm_rope expects split_seq_len as a positive multiple of 64 that divides "
+                           f"the {T} tokens; got {split_seq_len!r}")
+    if any(t.device != qkv.device for t in tensors.values()):
+        raise InvalidInput("tlx.ops.qk_norm_rope expects all tensors on one device")
+
+    space_name, invariance = _normalize_space_arg("qk_norm_rope", space)
+    _check_single_config_space("qk_norm_rope", space_name)
+    fn, spec = impl_for("qk_norm_rope", device=qkv.device)
+    check_inputs(spec, dtype=qkv.dtype, HQ=HQ, HK=HK, D=D)
+    check_backward(spec, *tensors.values())
+    _check_enforced("qk_norm_rope", spec, invariance)
+    with torch.cuda.device(qkv.device):
+        q, q_second, k, v, g = fn(qkv, HQ, HK, D, bool(gate), eps, q_scale, positions, cos_sin_cache, split_seq_len,
+                                  bool(fp64_rstd))
+    return (q, q_second) if split_seq_len is not None else q, k, v, g
+
+
 def rmsnorm_gate(x, gate, *, head_dim=64, eps=1e-6, out=None, space=None):
     """Per-head RMSNorm without a weight, times a sigmoid gate. Forward only.
 
@@ -2457,20 +2699,13 @@ def addmm_mul_add_launch(bias, a, b, x0, res=None, *, out):
     return fn(bias, a, b, x0, res, out=out)
 
 
-def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
-    """Fused BHSD attention with architecture-specific dtype and shape support.
-
-    gfx1250 supports noncausal D128 FP16/BF16 inference, including cross attention.
-    sm80 supports D64/D128 FP16/BF16 inference, causal or not; noncausal calls may
-    use a KV length different from the query length.
-    On both, the default space is "heuristic"; "smoke" selects the same configuration.
-    sm90, sm100, and gfx950 support backward and retain the "full" default.
-    `sm_scale` defaults to `HEAD_DIM ** -0.5`.
-    """
+def _flash_attn_dispatch(q, k, v, *, space, target=None):
+    """``flash_attn`` validation and dispatch, shared by the op and its launch plan."""
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise InvalidInput("tlx.ops.flash_attn expects rank-4 Q/K/V tensors")
+    _check_explicit_target(target, (q, k, v))
     space_name, invariance = _normalize_space_arg("flash_attn", space)
-    fn, spec = impl_for("flash_attn", device=q.device)
+    fn, spec = impl_for("flash_attn", device=q.device) if target is None else impl_for("flash_attn", target=target)
     if space_name is None:
         space_name = spec.default_space
     if space_name not in ("full", "smoke", spec.default_space):
@@ -2482,12 +2717,32 @@ def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
         raise InvalidInput("sm100 mixed-width flash_attn requires matching B/H/S, dtype and device")
     check_backward(spec, q, k, v)
     _check_enforced("flash_attn", spec, invariance)
+    return fn, spec, space_name
+
+
+def flash_attn(q, k, v, causal=False, sm_scale=None, *, space=None):
+    """Fused BHSD attention with architecture-specific dtype and shape support.
+
+    gfx1250 supports noncausal D128 FP16/BF16 inference, including cross attention.
+    sm80 supports D64/D128 FP16/BF16 inference, causal or not; noncausal calls may
+    use a KV length different from the query length.
+    On both, the default space is "heuristic"; "smoke" selects the same configuration.
+    sm90, sm100, and gfx950 support backward and retain the "full" default.
+    `sm_scale` defaults to `HEAD_DIM ** -0.5`.
+    """
+    fn, _, space_name = _flash_attn_dispatch(q, k, v, space=space)
     # Triton's launcher uses the process' current device rather than deriving it
     # from pointer arguments. Keep compilation and launch on the input device;
     # the context manager restores the caller's current device afterwards.
     import torch
     with torch.cuda.device(q.device):
         return fn(q, k, v, causal, sm_scale, space=space_name)
+
+
+def _flash_attn_launch_plan(q, k, v, causal=False, sm_scale=None, *, target, space=None):
+    """The ``LaunchPlan`` for ``flash_attn`` on an explicit target; CPU tensors."""
+    _, spec, space_name = _flash_attn_dispatch(q, k, v, space=space, target=target)
+    return _launch_plan_impl(spec)(q, k, v, causal, sm_scale, space=space_name, target=target)
 
 
 def prepare_flash_attn_varlen_backward(cu_seqlens_q, cu_seqlens_k, *, space=None):
@@ -2579,6 +2834,31 @@ def flash_attn_varlen_backward(q, k, v, o, do, lse, plan, sm_scale=None, causal=
             raise InvalidInput(f"tlx.ops.flash_attn_varlen_backward: {error}") from error
 
 
+def _flash_attn_mxfp8_dispatch(q, k, v, *, space, target=None):
+    """``flash_attn_mxfp8`` validation and dispatch, shared by the op and its launch plan."""
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects rank-4 Q/K/V tensors")
+    if q.shape != k.shape or q.shape != v.shape:
+        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects Q/K/V to have identical shapes; "
+                           f"got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
+    if any(size == 0 for size in q.shape):
+        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects nonempty Q/K/V dimensions")
+    if q.dtype != k.dtype or q.dtype != v.dtype or q.device != k.device or q.device != v.device:
+        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects Q/K/V to have the same dtype and device")
+    if not q.is_contiguous() or not k.is_contiguous() or not v.is_contiguous():
+        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects contiguous Q/K/V tensors")
+    _check_explicit_target(target, (q, k, v))
+    space_name, invariance = _normalize_space_arg("flash_attn_mxfp8", space)
+    if space_name not in ("full", "smoke"):
+        raise InvalidInput(f"tlx.ops.flash_attn_mxfp8 does not provide space={space_name!r}")
+    fn, spec = (impl_for("flash_attn_mxfp8", device=q.device) if target is None else impl_for(
+        "flash_attn_mxfp8", target=target))
+    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], N_CTX=q.shape[-2])
+    check_backward(spec, q, k, v)
+    _check_enforced("flash_attn_mxfp8", spec, invariance)
+    return fn, spec, space_name
+
+
 def flash_attn_mxfp8(q, k, v, causal=False, sm_scale=None, *, space="full", p_expcast=False):
     """Differentiable MXFP8 attention over contiguous BF16 Q/K/V.
 
@@ -2599,27 +2879,16 @@ def flash_attn_mxfp8(q, k, v, causal=False, sm_scale=None, *, space="full", p_ex
     ``p_expcast=True`` (Blackwell only) encodes the forward probabilities with
     ExpCast-FP8 instead of exp2 (see kernels/flash_attn_mxfp8/sm100.py).
     """
-    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
-        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects rank-4 Q/K/V tensors")
-    if q.shape != k.shape or q.shape != v.shape:
-        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects Q/K/V to have identical shapes; "
-                           f"got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
-    if any(size == 0 for size in q.shape):
-        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects nonempty Q/K/V dimensions")
-    if q.dtype != k.dtype or q.dtype != v.dtype or q.device != k.device or q.device != v.device:
-        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects Q/K/V to have the same dtype and device")
-    if not q.is_contiguous() or not k.is_contiguous() or not v.is_contiguous():
-        raise InvalidInput("tlx.ops.flash_attn_mxfp8 expects contiguous Q/K/V tensors")
-    space_name, invariance = _normalize_space_arg("flash_attn_mxfp8", space)
-    if space_name not in ("full", "smoke"):
-        raise InvalidInput(f"tlx.ops.flash_attn_mxfp8 does not provide space={space_name!r}")
-    fn, spec = impl_for("flash_attn_mxfp8", device=q.device)
-    check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[-1], N_CTX=q.shape[-2])
-    check_backward(spec, q, k, v)
-    _check_enforced("flash_attn_mxfp8", spec, invariance)
+    fn, _, space_name = _flash_attn_mxfp8_dispatch(q, k, v, space=space)
     import torch
     with torch.cuda.device(q.device):
         return fn(q, k, v, causal, sm_scale, space=space_name, p_expcast=p_expcast)
+
+
+def _flash_attn_mxfp8_launch_plan(q, k, v, causal=False, sm_scale=None, *, target, space="full", p_expcast=False):
+    """The ``LaunchPlan`` for ``flash_attn_mxfp8`` on an explicit target; CPU tensors."""
+    _, spec, space_name = _flash_attn_mxfp8_dispatch(q, k, v, space=space, target=target)
+    return _launch_plan_impl(spec)(q, k, v, causal, sm_scale, space=space_name, p_expcast=p_expcast, target=target)
 
 
 def flash_attn_varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sm_scale=None, causal=False, *,

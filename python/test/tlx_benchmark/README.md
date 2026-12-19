@@ -13,13 +13,15 @@ python python/test/tlx_benchmark/bench_{op}.py
 
 `{op}` is one of `norm`, `mm`, `torchtlx_mm`, `torchtlx_addmm`, `torchtlx_bmm`, `paged_decode`,
 `flash_attn`, `flash_attn_mxfp8`, `flash_attn_varlen`, `flash_attn_varlen_mxfp8`, `window_attn_varlen`, `hstu_attn`, `hstu_cross_attn`,
-`kda`, `kda_prefill`, `kda_decode`, `mla_window_attn`, `swiglu_ffn`, `rmsnorm_cat`, `moe`, `moe_routing`, `moe_finalize`, `router_gemm`, `paged_prefill`,
+`kda`, `kda_prefill`, `kda_decode`, `mla_window_attn`, `swiglu_ffn`, `grouped_mm`, `rmsnorm_cat`, `moe`, `moe_routing`, `moe_finalize`, `router_gemm`, `paged_prefill`,
 or one of the fused operators or collectives below.
 
 Fused operators (`tlx/ops/kernels/fused/`) run steps that would otherwise be separate kernels in one launch:
-`addmm_mul_add` and `linear_rowscale` fuse an elementwise epilogue into a GEMM, `norm_residual_norm`
+`addmm_mul_add` and `linear_rowscale` fuse an elementwise epilogue into a GEMM, `grouped_mm_swiglu` fuses a
+SwiGLU into a grouped GEMM's epilogue, `norm_residual_norm`
 fuses the post-norm, gated residual add and pre-norm of a residual-stream boundary,
 `qk_norm_rope_kv_cache` fuses the q/k head norm, RoPE, FP8 quantization and paged KV cache write,
+`qk_norm_rope` fuses the q/k head norm, query scale and RoPE of training, forward and backward,
 `rmsnorm_gate` fuses a per-head RMSNorm with a sigmoid output gate, `moe_router_topk_align` fuses the router
 GEMM, sigmoid top-k and expert-aligned slot sort of an MoE layer, and `moe_mxfp4_sort_quant` fuses the expert-aligned
 slot sort, MXFP4 activation quantization and scale sort in front of an A4W4 MoE.
@@ -84,13 +86,14 @@ options:
 | `flash_attn_varlen_mxfp8` | none | reports absolute throughput | heuristic |
 | `window_attn_varlen` | `torch.ops.aten._flash_attention_forward` (FlashAttention-2) with the same window | speedup >= 0.9x | heuristic |
 | `hstu_attn` | `_reference.py::triton_hstu_mha` (production Triton) | speedup >= 0.9x | full |
-| `hstu_cross_attn` | `tutorials/hstu_cross_attn/triton_bw_cross_attention.py` (Triton) | speedup >= 0.9x | curated |
+| `hstu_cross_attn` | `_hstu_cross_attn_reference.py` (Triton) | speedup >= 0.9x | curated |
 | `kda` | none | absolute floor, currently unset -> reports only | full |
 | `kda_prefill` | none | absolute floor, currently unset -> reports only | heuristic |
 | `kda_decode` | none | absolute floor, currently unset -> reports only | heuristic |
 | `paged_prefill` | none | FP64 check; throughput reporting only | heuristic |
 | `mla_window_attn` | `torch.compile` of the module, attention as FlexAttention | speedup >= 0.9x | heuristic |
 | `swiglu_ffn` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
+| `grouped_mm` | `torch._grouped_mm` (matched bitwise) | speedup >= 0.9x | heuristic |
 | `rmsnorm_cat` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
 | `paged_decode` | none | full FP64 check; throughput and latency reporting | heuristic |
 | `moe` | none (FlyDSL's Muse MoE ships with aiter) | absolute floor, currently unset -> reports only | heuristic |
@@ -104,10 +107,12 @@ options:
 |----|-----------|------|---------------|
 | `addmm_mul_add` | `torch.addmm` + `torch.addcmul` | speedup >= 0.9x | heuristic |
 | `linear_rowscale` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
+| `grouped_mm_swiglu` | `torch._grouped_mm`, then `torch.compile` of the SwiGLU | speedup >= 0.9x | heuristic |
 | `norm_residual_norm` | `torch.compile` of the unfused module sequence | speedup >= 0.9x | heuristic |
 | `moe_router_topk_align` | `router_gemm` + `moe_routing` + the `moe` slot sort (separate launches) | speedup >= 0.9x | heuristic |
 | `moe_mxfp4_sort_quant` | `torch.compile` of the slot sort, MXFP4 row quantization and scale sort | speedup >= 0.9x | heuristic |
 | `qk_norm_rope_kv_cache` | `torch.compile` of the eager norm, RoPE and cache scatter | speedup >= 0.9x | heuristic |
+| `qk_norm_rope` | `torch.compile` of the eager norm, scale and RoPE (forward and backward) | speedup >= 0.9x | heuristic |
 | `rmsnorm_gate` | `torch.compile` of the eager expression | speedup >= 0.9x | heuristic |
 
 ### Collectives (`kernels/collectives/`)

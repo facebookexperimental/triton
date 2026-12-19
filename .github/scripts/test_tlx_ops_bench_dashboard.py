@@ -70,6 +70,21 @@ def test_file_rank_drops_other_ops_arches_and_backends():
     assert dash.file_rank("third_party/tlx/ops/kernels/fused/linear_rowscale/foo.py", "linear_rowscale", "h100") == 1
 
 
+def test_candidates_follow_dispatch_even_in_nested_or_shared_directories():
+    root = "third_party/tlx/ops/kernels/"
+    assert dash.file_rank(root + "fused/rmsnorm_gate/gfx950.py", "rmsnorm_gate", "mi350") == 1
+    assert dash.file_rank(root + "norm/sm100.py", "norm_fwd", "h100") == 1
+    assert dash.file_rank(root + "moe/routing_gfx950.py", "moe", "mi350") is None
+    assert dash.file_rank(root + "mm/gemm_sm1000.py", "mm", "b200") is None
+
+
+def test_file_rank_keeps_shared_harness_and_paged_decode_benchmark():
+    root = "python/test/tlx_benchmark/"
+    assert dash.file_rank(root + "test_ops_perf.py", "mm", "b200") == 4
+    assert dash.file_rank(root + "bench_paged_decode.py", "paged_attention_decode", "b200") == 4
+    assert dash.file_rank(root + "bench_paged_decode.py", "mm", "b200") is None
+
+
 def test_file_rank_covers_the_shared_kernel_files():
     assert dash.file_rank("third_party/tlx/ops/kernels/mm/sm90.py", "addmm", "h100") == 1
     assert dash.file_rank("third_party/tlx/ops/kernels/mm/_sm100_core.py", "addmm", "b200") == 1

@@ -10,11 +10,15 @@ from triton._internal_testing import is_hip_cdna4, swizzle_scale_to_5d
 pytestmark = pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950")
 
 
-def _inputs(m, n, k, *, sf_layout):
+def _inputs(m, n, k, *, sf_layout, fp4=False):
     generator = torch.Generator(device="cuda")
     generator.manual_seed(43)
-    a = torch.randint(-2, 3, (m, k), device="cuda", generator=generator).to(torch.float8_e4m3fn)
-    b = torch.randint(-2, 3, (n, k), device="cuda", generator=generator).to(torch.float8_e4m3fn)
+    if fp4:
+        a = torch.randint(0, 256, (m, k // 2), device="cuda", dtype=torch.uint8, generator=generator)
+        b = torch.randint(0, 256, (n, k // 2), device="cuda", dtype=torch.uint8, generator=generator)
+    else:
+        a = torch.randint(-2, 3, (m, k), device="cuda", generator=generator).to(torch.float8_e4m3fn)
+        b = torch.randint(-2, 3, (n, k), device="cuda", generator=generator).to(torch.float8_e4m3fn)
     a_scale_bytes = torch.randint(125, 128, (m, k // 32), device="cuda", dtype=torch.uint8, generator=generator)
     b_scale_bytes = torch.randint(125, 128, (n, k // 32), device="cuda", dtype=torch.uint8, generator=generator)
     if sf_layout == "cublas_blocked":
@@ -54,7 +58,7 @@ def test_mm_mxfp_gfx950_catalog_entry():
 
     specs = [spec for spec in CATALOG if (spec.op, spec.arch) == ("mm_mxfp", "gfx950")]
     assert len(specs) == 1
-    assert specs[0].dtypes == frozenset({"float8_e4m3fn"})
+    assert specs[0].dtypes == frozenset({"float8_e4m3fn", "float4_e2m1fn_x2", "uint8"})
     assert not specs[0].supports_backward
     assert has_impl("mm_mxfp", "gfx950")
     implementation, _ = impl_for("mm_mxfp", arch="gfx950")
@@ -71,6 +75,48 @@ def test_mm_mxfp_gfx950_public_numerics(shape, sf_layout):
     out = torch.empty((shape[0], shape[1]), dtype=torch.bfloat16, device="cuda")
     assert mm_mxfp(*inputs, out=out, sf_layout=sf_layout, space="heuristic") is out
     _check_sample(out, inputs, scale_bytes)
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 128), (128, 128, 384), (129, 257, 512)])
+@pytest.mark.parametrize("sf_layout", ["natural", "cublas_blocked"])
+def test_mm_mxfp_gfx950_e2m1_numerics(shape, sf_layout):
+    from triton.tlx.ops import mm_mxfp
+
+    (a, a_scale, b, b_scale), (a_bytes, b_bytes) = _inputs(*shape, sf_layout=sf_layout, fp4=True)
+    values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], device="cuda")
+
+    def dequantize(data, scale):
+        indices = torch.stack((data & 15, data >> 4), dim=-1).flatten(1).long()
+        return values[indices] * torch.exp2(scale.float() - 127).repeat_interleave(32, dim=1)
+
+    reference = (dequantize(a, a_bytes) @ dequantize(b, b_bytes).T).to(torch.bfloat16)
+    out = torch.empty(shape[:2], dtype=torch.bfloat16, device="cuda")
+    assert mm_mxfp(
+        a.view(torch.float4_e2m1fn_x2),
+        a_scale,
+        b,
+        b_scale,
+        a_dtype="e2m1",
+        b_dtype="e2m1",
+        out=out,
+        sf_layout=sf_layout,
+    ) is out
+    torch.testing.assert_close(out, reference, rtol=0, atol=0)
+
+
+def test_mm_mxfp_gfx950_e2m1_rejects_invalid_inputs():
+    from triton.tlx.ops import InvalidInput, mm_mxfp
+
+    (a, a_scale, b, b_scale), _ = _inputs(64, 128, 128, sf_layout="natural", fp4=True)
+    formats = dict(a_dtype="e2m1", b_dtype="e2m1")
+    with pytest.raises(InvalidInput, match="expects packed E2M1"):
+        mm_mxfp(a.view(torch.float8_e4m3fn), a_scale, b, b_scale, **formats)
+    with pytest.raises(InvalidInput, match="K divisible by 128"):
+        mm_mxfp(a[:, :32].contiguous(), a_scale, b[:, :32].contiguous(), b_scale, **formats)
+    with pytest.raises(InvalidInput, match="natural scales must have exact shapes"):
+        mm_mxfp(a, a_scale[:, :2].contiguous(), b, b_scale, **formats)
+    with pytest.raises(InvalidInput, match="natural or cublas_blocked scales for E2M1"):
+        mm_mxfp(a, a_scale, b, b_scale, sf_layout="mfma_preshuffled", **formats)
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 128), (65, 73, 128), (128, 129, 128), (129, 128, 128), (129, 257, 256),
@@ -566,3 +612,38 @@ def test_mm_mxfp_gfx950_launch_bounds_the_split_k_workspace(config, max_m):
     assert len(launch(max_m)) == 2
     with pytest.raises(InvalidInput, match=r"below 2\*\*31"):
         launch(16384)
+
+
+@pytest.mark.parametrize("m,n,k,config,repeat_a,repeat_b", [
+    (384, 25088, 5888, "cadence160", 3, 5),
+    (256, 14336, 5120, "cadence224", 2, 7),
+])
+def test_mm_mxfp_gfx950_launch_preshuffled(m, n, k, config, repeat_a, repeat_b):
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops.kernels.mm_mxfp.gfx950 import wukong_mxfp8_launch
+
+    def run(a, sa, b, sb, sf_layout="natural"):
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+        for launch in wukong_mxfp8_launch(a, sa, b, sb, out=out, config=config, sf_layout=sf_layout):
+            launch.kernel[launch.grid](*launch.args, **launch.kwargs)
+        return out
+
+    inputs, scale_bytes = _inputs(m, n, k, sf_layout="natural")
+    a, sa, b, sb = inputs
+
+    def pack(scale, repeat):
+        rows, groups = scale.shape
+        width = repeat * 32
+        padded = torch.nn.functional.pad(scale.view(torch.uint8), (0, 0, 0, -rows % width)).view(-1, width, groups)
+        padded = torch.nn.functional.pad(padded, (0, 0, 0, -width % 64))
+        return padded.view(-1, 2, 32, groups // 4, 2, 2).permute(0, 3, 5, 2, 4, 1).contiguous().view(scale.dtype)
+
+    pa, pb = pack(sa, repeat_a), pack(sb, repeat_b)
+    expected = run(*inputs)
+    actual = run(a, pa, b, pb, sf_layout="mfma_preshuffled")
+    assert torch.equal(actual, expected)
+    reference = _reference_slice(inputs, scale_bytes, slice(-128, None), slice(-128, None))
+    torch.testing.assert_close(actual[-128:, -128:].float(), reference, rtol=0.03, atol=0.5)
+    for bad_a, bad_b in [(pa[:-1], pb), (pa, pb[:-1])]:
+        with pytest.raises(InvalidInput, match="Invalid packed scales"):
+            run(a, bad_a, b, bad_b, sf_layout="mfma_preshuffled")

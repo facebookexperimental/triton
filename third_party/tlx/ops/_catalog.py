@@ -53,6 +53,7 @@ class OpSpec:
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
+    launch_plan_impl: Optional[str] = None  # "module:attr" returning a LaunchPlan, where one exists
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -99,6 +100,14 @@ def _paged_decode_gfx950_accepts(d):
         return False
     return (d["HEAD_DIM"] in (64, 128) and 1 <= qlen <= 8 and group >= 1
             and _pow2(qlen) * max(16 // _pow2(qlen), _pow2(group)) <= 64)
+
+
+def _grouped_mm_sm90_accepts(d):
+    # 64-wide K chunks and 128- or 256-wide column tiles; the producer forms the groups' tile prefix sums in
+    # registers; TMA reads a and b, whose data must start on a 16-byte boundary. A single K chunk (K = 64) compiles to
+    # accumulator layout conversions whose scratch no longer fits beside the operand ring.
+    return (0 < d["G"] <= 1024 and d["K"] >= 128 and d["K"] % 64 == 0 and d["N"] > 0 and d["N"] % 128 == 0
+            and all(ptr % 16 == 0 for ptr in d["base_ptrs"]))
 
 
 def _paged_decode_packed_fp8_accepts(d):
@@ -367,7 +376,7 @@ CATALOG: tuple[OpSpec, ...] = (
         variant="scaled_mfma",
         impl="triton.tlx.ops.kernels.mm_mxfp.gfx950:mm_mxfp",
         invariant_vocab=_GEMM_DIMS,
-        dtypes=frozenset({"float8_e4m3fn"}),
+        dtypes=frozenset({"float8_e4m3fn", "float4_e2m1fn_x2", "uint8"}),
         # A generic load path handles unaligned base pointers. The fast LDS
         # path checks its descriptor span and pointer alignment at launch.
         requires=frozenset(),
@@ -403,6 +412,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="persistent_tdm",
         impl="triton.tlx.ops.kernels.mm_mxfp.gfx1250:mm_mxfp",
+        launch_plan_impl="triton.tlx.ops.kernels.mm_mxfp.gfx1250:_mm_mxfp_launch_plan",
         invariant_vocab=_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         # TDM descriptors need 16-byte-aligned bases; row strides follow from
@@ -465,6 +475,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="persistent_tdm",
         impl="triton.tlx.ops.kernels.grouped_gemm.gfx1250:grouped_gemm",
+        launch_plan_impl="triton.tlx.ops.kernels.grouped_gemm.gfx1250:_grouped_gemm_launch_plan",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float16"}),
         # TDM descriptors need 16-byte-aligned bases; canonical row strides
@@ -648,6 +659,19 @@ CATALOG: tuple[OpSpec, ...] = (
         dtypes=_BF16,
         accepts=_qk_norm_rope_kv_cache_accepts,
         requires=frozenset(),
+    ),
+    OpSpec(
+        op="qk_norm_rope",
+        arch="sm100",
+        variant="token_blocks",
+        impl="triton.tlx.ops.kernels.fused.qk_norm_rope.sm100:qk_norm_rope",
+        dtypes=_BF16,
+        # A program holds (tokens, heads, D) tiles of a power-of-two number of heads that divides the head count
+        # (one head per tile in the backward).
+        # D above 128 is not tested.
+        accepts=lambda d: d["HQ"] > 0 and d["HK"] > 0 and d["D"] & (d["D"] - 1) == 0 and 16 <= d["D"] <= 128,
+        requires=frozenset(),
+        supports_backward=True,
     ),
     OpSpec(
         op="moe_router_topk_align",
@@ -838,6 +862,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="tdm_pipelined",
         impl="triton.tlx.ops.kernels.flash_attn.gfx1250:flash_attn",
+        launch_plan_impl="triton.tlx.ops.kernels.flash_attn.gfx1250:_flash_attn_launch_plan",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_FP16,
         accepts=lambda d: d.get("HEAD_DIM") == 128,
@@ -890,6 +915,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="wmma_tdm_mxfp8",
         impl="triton.tlx.ops.kernels.flash_attn_mxfp8.gfx1250:flash_attn_mxfp8",
+        launch_plan_impl="triton.tlx.ops.kernels.flash_attn_mxfp8.gfx1250:_flash_attn_mxfp8_launch_plan",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_BF16,
         accepts=lambda d: d.get("HEAD_DIM") == 128 and d.get("N_CTX", 0) % 256 == 0,
@@ -992,6 +1018,27 @@ CATALOG: tuple[OpSpec, ...] = (
         impl="triton.tlx.ops.kernels.fused.linear_rowscale.sm90:linear_rowscale_launch",
         dtypes=_FP16,
         accepts=_linear_rowscale_accepts,
+        requires=frozenset({"tma"}),
+        supports_backward=False,
+    ),
+    OpSpec(
+        op="grouped_mm",
+        arch="sm90",
+        variant="tlx_ws_persistent",
+        impl="triton.tlx.ops.kernels.grouped_mm.sm90:grouped_mm",
+        dtypes=_BF16,
+        accepts=_grouped_mm_sm90_accepts,
+        requires=frozenset({"tma"}),
+        supports_backward=False,
+    ),
+    OpSpec(
+        op="grouped_mm_swiglu",
+        arch="sm90",
+        variant="tlx_ws_persistent",
+        impl="triton.tlx.ops.kernels.fused.grouped_mm_swiglu.sm90:grouped_mm_swiglu",
+        dtypes=_BF16,
+        # A tile holds 64 or 128 up columns and as many gate columns: N = 2F a multiple of 128 is F a multiple of 64.
+        accepts=_grouped_mm_sm90_accepts,
         requires=frozenset({"tma"}),
         supports_backward=False,
     ),
@@ -1247,7 +1294,7 @@ def _impl_for_arch(op: str, arch: str) -> tuple[Callable[..., Any], OpSpec]:
     return _load(spec.impl), spec
 
 
-def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Callable[..., Any], OpSpec]:
+def impl_for(op: str, arch: Optional[str] = None, *, device=None, target=None) -> tuple[Callable[..., Any], OpSpec]:
     """The blessed callable for `op`, plus its spec.
 
     Raises rather than falling back: a silent fallback turns "TLX is not
@@ -1255,14 +1302,16 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
 
     Public op wrappers pass the input tensor's `device`, so dispatch follows
     the device that will execute the kernel rather than an ambient current
-    device. An explicit `arch` is retained for private catalog tests; it pins
-    the entry and skips the capability check.
+    device. A `target` the caller named goes through the same key lookup and
+    capability check, which is what makes it usable for a launch plan. An
+    explicit `arch` is retained for private catalog tests; it pins the entry
+    and skips the capability check.
     """
     op = _OP_ALIASES.get(op, op)
-    if arch is not None and device is not None:
-        raise ValueError("impl_for accepts either arch or device, not both")
+    if sum(value is not None for value in (arch, device, target)) > 1:
+        raise ValueError("impl_for accepts at most one of arch, device and target")
     if arch is None:
-        target = _target(device)
+        target = _target(device) if target is None else target
         if not target.key:
             available = ", ".join(_arches_for(op)) or "(nothing yet)"
             location = f" for device={device}" if device is not None else ""
@@ -1279,6 +1328,13 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
         return _load(spec.impl), spec
 
     return _impl_for_arch(op, arch)
+
+
+def _launch_plan_impl(spec: OpSpec) -> Callable[..., Any]:
+    """The spec's launch-plan function, or a refusal naming what is missing."""
+    if spec.launch_plan_impl is None:
+        raise UnsupportedOp(f"{spec} has no launch plan, so it can't be compiled for an explicit target")
+    return _load(spec.launch_plan_impl)
 
 
 def check_inputs(spec: OpSpec, dtype=None, **dims) -> None:

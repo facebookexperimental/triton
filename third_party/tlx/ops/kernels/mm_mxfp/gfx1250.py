@@ -45,6 +45,7 @@ from triton.language.extra.libdevice import fast_dividef, fast_tanhf
 from triton.tools.mxfp import MXFP4Tensor
 
 from ..._catalog import InvalidInput
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
 
 
 @triton.constexpr_function
@@ -4052,14 +4053,11 @@ def _schedule(m, n, k, num_cus):
     return cfg
 
 
-def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
-    """``tlx.ops.mm_mxfp`` on gfx1250: BF16 ``a @ b.T`` from E4M3 data and E8M0 scales.
-
-    The public wrapper has validated dtypes, layouts, scale sizes and ``out``.
-    gfx1250 additionally needs M and N divisible by 256, at least two 128-wide
-    K tiles, and natural or cuBLAS-blocked scales. There is one shape-picked
-    schedule, so ``"full"`` and ``"heuristic"`` launch the same kernel.
-    """
+def _mm_mxfp_launch_plan(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic", target=None):
+    """The one launch ``mm_mxfp`` makes. ``"full"`` names no autotune here --
+    one shape-picked schedule serves both spaces -- so an explicit target
+    accepts it too."""
+    _check_explicit_target(target, (a, a_scale, b, b_scale, out), arch="gfx1250")
     if space not in ("heuristic", "full"):
         raise InvalidInput(f"tlx.ops.mm_mxfp on gfx1250 does not provide space={space!r}")
     if sf_layout not in ("natural", "cublas_blocked"):
@@ -4074,17 +4072,41 @@ def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heu
     b_scale = _block128_scales(b_scale, n, k, sf_layout)
     if out is None:
         out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
-    cfg = _schedule(m, n, k, torch.cuda.get_device_properties(a.device).multi_processor_count)
+    cfg = _schedule(
+        m, n, k,
+        target.num_cus if target is not None else torch.cuda.get_device_properties(a.device).multi_processor_count)
+    # The scales in the plan are the packed ones the kernel reads, not the
+    # natural ones the caller supplied.
+    buffers = _buffers(("a", a, "in"), ("b", b, "in"), ("c", out, "out"), ("a_scale", a_scale, "in"),
+                       ("b_scale", b_scale, "in"))
+    launch = Launch(
+        kernel=mxgemm_tdm_persistent_kernel,
+        grid=(cfg["NUM_PROGRAMS"], ),
+        args=(a, b, out, a_scale, b_scale, m, n, k, a.stride(0), b.stride(0), out.stride(0), a_scale.stride(0),
+              b_scale.stride(0)),
+        kwargs=dict(DTYPE_B="e4m3", BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, BLOCK_K=_BLOCK_K, GROUP_SIZE_M=_GROUP_SIZE_M,
+                    NUM_BUFFERS=cfg["NUM_BUFFERS"], NUM_PROGRAMS=cfg["NUM_PROGRAMS"], CROSS_TILE_PREFETCH=True,
+                    XCD_REMAP_MODE=XCD_REMAP_MODES["chunked"], NUM_XCDS=8, XCD_CHUNK=2,
+                    CLUSTER_SIZE=cfg["CLUSTER_SIZE"], CLUSTER_MULTICAST=True,
+                    CLUSTER_BARRIER_INTERVAL=cfg["CLUSTER_BARRIER_INTERVAL"], CLUSTER_LAYOUT=cfg["CLUSTER_LAYOUT"],
+                    STATIC_SLOT_UNROLL=cfg["STATIC_SLOT_UNROLL"], OUTPUT_C_SLOTS=cfg["OUTPUT_C_SLOTS"],
+                    OVERLAP_PEEL=cfg["OVERLAP_PEEL"], MERGED_HANDOFF_BARRIER=cfg["MERGED_HANDOFF_BARRIER"],
+                    STATIC_CLUSTER_STEPS=cfg["STATIC_CLUSTER_STEPS"], num_warps=4, waves_per_eu=1,
+                    ctas_per_cga=(cfg["CLUSTER_SIZE"], 1, 1)),
+        buffers=buffers,
+    )
+    return LaunchPlan((launch, ), out, buffers)
+
+
+def mm_mxfp(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="heuristic"):
+    """``tlx.ops.mm_mxfp`` on gfx1250: BF16 ``a @ b.T`` from E4M3 data and E8M0 scales.
+
+    The public wrapper has validated dtypes, layouts, scale sizes and ``out``.
+    gfx1250 additionally needs M and N divisible by 256, at least two 128-wide
+    K tiles, and natural or cuBLAS-blocked scales. There is one shape-picked
+    schedule, so ``"full"`` and ``"heuristic"`` launch the same kernel.
+    """
+    plan = _mm_mxfp_launch_plan(a, a_scale, b, b_scale, out=out, sf_layout=sf_layout, space=space)
     with torch.cuda.device(a.device):
-        mxgemm_tdm_persistent_kernel[(cfg["NUM_PROGRAMS"], )](
-            a, b, out, a_scale, b_scale, m, n, k, a.stride(0), b.stride(0), out.stride(0), a_scale.stride(0),
-            b_scale.stride(0), DTYPE_B="e4m3", BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, BLOCK_K=_BLOCK_K,
-            GROUP_SIZE_M=_GROUP_SIZE_M, NUM_BUFFERS=cfg["NUM_BUFFERS"], NUM_PROGRAMS=cfg["NUM_PROGRAMS"],
-            CROSS_TILE_PREFETCH=True, XCD_REMAP_MODE=XCD_REMAP_MODES["chunked"], NUM_XCDS=8, XCD_CHUNK=2,
-            CLUSTER_SIZE=cfg["CLUSTER_SIZE"], CLUSTER_MULTICAST=True,
-            CLUSTER_BARRIER_INTERVAL=cfg["CLUSTER_BARRIER_INTERVAL"], CLUSTER_LAYOUT=cfg["CLUSTER_LAYOUT"],
-            STATIC_SLOT_UNROLL=cfg["STATIC_SLOT_UNROLL"], OUTPUT_C_SLOTS=cfg["OUTPUT_C_SLOTS"],
-            OVERLAP_PEEL=cfg["OVERLAP_PEEL"], MERGED_HANDOFF_BARRIER=cfg["MERGED_HANDOFF_BARRIER"],
-            STATIC_CLUSTER_STEPS=cfg["STATIC_CLUSTER_STEPS"], num_warps=4, waves_per_eu=1,
-            ctas_per_cga=(cfg["CLUSTER_SIZE"], 1, 1))
-    return out
+        _execute(plan)
+    return plan.outputs
