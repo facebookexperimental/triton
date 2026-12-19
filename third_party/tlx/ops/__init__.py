@@ -2077,6 +2077,11 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     its 8 rows (row t of request r is at position ``seq_lens[r] - 8 + t``), and ``cache_loc`` has one entry per row.
     Row t attends the request's cached keys in its window and the request's rows 0 .. t. Verify steps take FP8 E4M3
     caches in 16-token pages only. Every rank must pass the same ``query_length``. sm100 accepts 1 only.
+    Determinism of verify steps on gfx950: the same inputs give the same bits, eagerly or as a replayed CUDA graph. A
+    request's K / V rows are the same bits alone and batched with another request. On a sliding layer its residual rows
+    and next attention input are the same bits alone and batched too. On a full layer they are not: the layer splits a
+    request's keys 128 ways alone and 64 ways with two requests, so its attention sums in another order. A verify row is
+    close to the decode step (``query_length=1``) of its token, but not guaranteed to give the same bits.
     Sliding layers on gfx950 attend up to 2,047 keys including the current token, matching the reference SGLang
     AITER decode path. Sliding layers on sm100 attend up to 2,048 keys including the current token.
     gfx950 derives positions from the lengths. Set ``keep_residual_cols=True`` on intermediate prepared
