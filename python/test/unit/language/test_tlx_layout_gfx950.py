@@ -177,8 +177,8 @@ def test_shared_linear_raw_physical_stage_compiles_on_cdna4():
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_pinned_same_rank_reinterpret_of_sliced_buffer_on_cdna4():
-    """A pinned local_reinterpret that keeps the rank but changes the shape
-    (int32 [8, 4, 16] words read as bf16 [8, 4, 32]) is an independent view: the
+    """A pinned local_reinterpret of a buffer pinned to another layout (int32
+    [8, 4, 16] words read as bf16 [8, 4, 32]) is an independent view: the
     words' padded layout, required where they are written in row groups, does
     not reach the bf16 view or its transposed slice. The transposed view reads
     back the bits of the words."""

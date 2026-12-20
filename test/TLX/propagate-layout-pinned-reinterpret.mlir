@@ -1,5 +1,16 @@
 // RUN: triton-opt -split-input-file --tlx-propagate-layout %s | FileCheck %s
 
+// A pinned local_reinterpret (a #tlx.user_layout result) is independent when it
+// changes the rank, or when its source is pinned to a different
+// #tlx.user_layout: two explicit pins are two anchors, and layout propagation
+// does not cross the view in either direction. Every other reinterpret crosses
+// as before. Pins never seed propagation.
+//
+// Known limit: an unpinned view on a side of a two-pin view that no requirement
+// reaches keeps the layout the frontend gave it, even where propagation used to
+// carry a layout across the view. The tests below access each side of a two-pin
+// view through its pin, a requirement of it, or a view derived from it.
+
 // A rank-changing local_reinterpret with an explicit layout is an independent
 // view of the same bytes: the 3D TMA tile keeps its unswizzled NVMMA layout,
 // and the pinned 2D shared_linear view feeds the MMA unchanged.
@@ -45,12 +56,11 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-// A pinned local_reinterpret that keeps the rank but changes the shape (int32
-// [8, 4, 16] words read as bf16 [8, 4, 32]) with a padded layout is an
-// independent view too: a padded layout carries its shape, so the bf16 layout
-// is not valid on the words. The words' padded layout, required where they are
-// written in row groups, does not reach the bf16 view, and the view's transpose
-// keeps the layout derived from the pinned bf16 layout.
+// A pinned local_reinterpret of a buffer pinned to another layout (int32
+// [8, 4, 16] words read as bf16 [8, 4, 32]) is an independent view: each side
+// keeps its pin. The words' padded layout, required where they are written in
+// row groups, does not reach the bf16 view, and the view's transpose keeps the
+// layout derived from the pinned bf16 layout.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 4, 16], warpsPerCTA = [8, 1, 1], order = [2, 1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 2, 32], warpsPerCTA = [2, 4, 1], order = [2, 1, 0]}>
@@ -87,39 +97,86 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-// The other direction: the bf16 view's linear layout carries its shape, so a
-// requirement below the view does not reach the unpinned int32 source, and the
-// source keeps its own layout.
+// The other direction, with the same two pins (both order the bytes as 256-byte
+// rows followed by 32 bytes of padding): a requirement below the bf16 view
+// stays on the view's side. The words are written through their pin, and the
+// words' transpose keeps the layout derived from the pinned words layout.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 4, 16], warpsPerCTA = [8, 1, 1], order = [2, 1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 2, 32], warpsPerCTA = [8, 1, 1], order = [2, 1, 0]}>
-#words = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
-#bf16 = #ttg.shared_linear<{offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 1, 0], [0, 2, 0], [1, 0, 0], [2, 0, 0], [4, 0, 0]]}, alignment = 16>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 4, 16], warpsPerCTA = [1, 8, 1], order = [2, 1, 0]}>
+#words = #ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>
+#words_t = #ttg.padded_shared<[64:+8] {order = [2, 0, 1], shape = [4, 8, 16]}>
+#bf16 = #ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>
+#words_pin = #tlx.user_layout<#words>
 #bf16_pin = #tlx.user_layout<#bf16>
 #smem = #ttg.shared_memory
 module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
-  // CHECK-DAG: #[[$SWZ:.*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
-  // CHECK-DAG: #[[$LIN:.*]] = #ttg.shared_linear<{offset = {{\[\[}}0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 1, 0]
-  // CHECK-LABEL: @pinned_same_rank_view_requirement_stays_on_view
-  tt.func public @pinned_same_rank_view_requirement_stays_on_view(%w: tensor<8x4x16xi32, #blocked>) -> tensor<8x4x32xbf16, #blocked1> {
+  // CHECK-DAG: #[[$WORDS:.*]] = #ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>
+  // CHECK-DAG: #[[$WORDS_T:.*]] = #ttg.padded_shared<[64:+8] {order = [2, 0, 1], shape = [4, 8, 16]}>
+  // CHECK-DAG: #[[$BF16:.*]] = #ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>
+  // CHECK-LABEL: @two_pin_view_requirement_stays_on_view
+  tt.func public @two_pin_view_requirement_stays_on_view(%w: tensor<8x4x16xi32, #blocked>) -> (tensor<8x4x32xbf16, #blocked1>, tensor<4x8x16xi32, #blocked2>) {
     %c0_i32 = arith.constant 0 : i32
-    // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x8x4x16xi32, #[[$SWZ]], #smem, mutable>
-    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x8x4x16xi32, #words, #smem, mutable>
-    %words = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x8x4x16xi32, #words, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #words, #smem, mutable>
-    ttg.local_store %w, %words : tensor<8x4x16xi32, #blocked> -> !ttg.memdesc<8x4x16xi32, #words, #smem, mutable>
-    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<8x4x16xi32, #[[$SWZ]], #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #[[$LIN]], #smem, mutable>
-    %view = ttg.memdesc_reinterpret %words : !ttg.memdesc<8x4x16xi32, #words, #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #bf16_pin, #smem, mutable>
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable>
+    %words = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable>
+    // CHECK: ttg.local_store {{.*}} -> !ttg.memdesc<8x4x16xi32, #[[$WORDS]], #smem, mutable>
+    ttg.local_store %w, %words : tensor<8x4x16xi32, #blocked> -> !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable>
+    // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<4x8x16xi32, #[[$WORDS_T]], #smem, mutable>
+    %t = ttg.memdesc_trans %words {order = array<i32: 1, 0, 2>} : !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<4x8x16xi32, #words_t, #smem, mutable>
+    %y = ttg.local_load %t : !ttg.memdesc<4x8x16xi32, #words_t, #smem, mutable> -> tensor<4x8x16xi32, #blocked2>
+    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<8x4x16xi32, #[[$WORDS]], #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #[[$BF16]], #smem, mutable>
+    %view = ttg.memdesc_reinterpret %words : !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #bf16_pin, #smem, mutable>
     %req = tlx.require_layout %view : !ttg.memdesc<8x4x32xbf16, #bf16_pin, #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #bf16, #smem, mutable>
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<8x4x32xbf16, #[[$BF16]], #smem, mutable>
     %x = ttg.local_load %req : !ttg.memdesc<8x4x32xbf16, #bf16, #smem, mutable> -> tensor<8x4x32xbf16, #blocked1>
-    tt.return %x : tensor<8x4x32xbf16, #blocked1>
+    tt.return %x, %y : tensor<8x4x32xbf16, #blocked1>, tensor<4x8x16xi32, #blocked2>
   }
 }
 
 // -----
 
-// The boundary: a pinned view that keeps the shape and the element width (f16
-// read as bf16) still shares its layout with the source, so the unpinned source
-// takes the layout that the view's reader requires.
+// Two pins that order the same bytes differently (#swz on the bf16 buffer,
+// #oth on the f16 view) are independent anchors too, and each side reads and
+// writes with its own pin: the buffer's requirement stays on its side, and the
+// f16 view's transpose keeps the layout derived from the view's pin. Which
+// order is right is the kernel's choice.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#swz = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#oth = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+#oth_t = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [0, 1]}>
+#swz_pin = #tlx.user_layout<#swz>
+#oth_pin = #tlx.user_layout<#oth>
+#smem = #ttg.shared_memory
+module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: #[[$SWZ:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+  // CHECK-DAG: #[[$OTH:.*]] = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+  // CHECK-DAG: #[[$OTH_T:.*]] = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [0, 1]}>
+  // CHECK-LABEL: @two_pins_order_bytes_differently
+  tt.func public @two_pins_order_bytes_differently(%v: tensor<64x64xbf16, #blocked>) -> tensor<64x64xf16, #blocked1> {
+    %c0_i32 = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable>
+    %b = ttg.memdesc_index %a[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable>
+    %rb = tlx.require_layout %b : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz, #smem, mutable>
+    // CHECK: ttg.local_store {{.*}} -> !ttg.memdesc<64x64xbf16, #[[$SWZ]], #smem, mutable>
+    ttg.local_store %v, %rb : tensor<64x64xbf16, #blocked> -> !ttg.memdesc<64x64xbf16, #swz, #smem, mutable>
+    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<64x64xbf16, #[[$SWZ]], #smem, mutable> -> !ttg.memdesc<64x64xf16, #[[$OTH]], #smem, mutable>
+    %w = ttg.memdesc_reinterpret %b : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>
+    // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<64x64xf16, #[[$OTH_T]], #smem, mutable>
+    %t = ttg.memdesc_trans %w {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth_t, #smem, mutable>
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<64x64xf16, #[[$OTH_T]], #smem, mutable>
+    %x = ttg.local_load %t : !ttg.memdesc<64x64xf16, #oth_t, #smem, mutable> -> tensor<64x64xf16, #blocked1>
+    tt.return %x : tensor<64x64xf16, #blocked1>
+  }
+}
+
+// -----
+
+// A pinned view of an unpinned buffer is not independent: propagation crosses
+// it as on main, so the unpinned source takes the layout that the view's reader
+// requires.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
@@ -145,11 +202,8 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-// A pinned swizzled view that changes the shape but orders the source's bytes
-// the same way (bf16 [2, 64, 64] read as [4, 32, 64]: the same row length, and
-// the 8-row swizzle period divides both row counts) is the source in another
-// shape: the unpinned source takes the view's layout, as for a view that keeps
-// the shape.
+// It also crosses when the view changes the shape (bf16 [2, 64, 64] read as
+// [4, 32, 64]): the unpinned buffer takes the view's swizzled layout.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 8, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
 #dflt = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
@@ -158,8 +212,8 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 #smem = #ttg.shared_memory
 module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-DAG: #[[$SWZ:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [2, 1, 0]}>
-  // CHECK-LABEL: @pinned_view_with_same_byte_order
-  tt.func public @pinned_view_with_same_byte_order(%v: tensor<2x64x64xbf16, #blocked>) -> tensor<4x32x64xbf16, #blocked> {
+  // CHECK-LABEL: @pinned_view_of_unpinned_buffer_changes_shape
+  tt.func public @pinned_view_of_unpinned_buffer_changes_shape(%v: tensor<2x64x64xbf16, #blocked>) -> tensor<4x32x64xbf16, #blocked> {
     %c0_i32 = arith.constant 0 : i32
     // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xbf16, #[[$SWZ]], #smem, mutable>
     %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xbf16, #dflt, #smem, mutable>
@@ -176,8 +230,9 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 // -----
 
 // local_reinterpret without a layout keeps its source's encoding, so a reshape
-// of a pinned view (here a same-shape f16 -> bf16 view) inherits the pin and is
-// handled like the view above: the unpinned source takes the layout.
+// of a pinned view (here a same-shape f16 -> bf16 view) inherits the pin. It is
+// not independent: propagation crosses both views, and the unpinned source takes
+// the layout.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 8, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
 #dflt = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
@@ -204,11 +259,39 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-// A swizzled layout counts elements: int32 words [8, 64] with vec 4 and a bf16
-// view [8, 128] with vec 8 put the bytes in the same order, but the view's
-// attribute on the words would not. The view is independent: the words'
-// layout does not reach it, and its transpose keeps the layout derived from the
-// pinned bf16 layout.
+// A pinned view that repeats its source's pin (the same #swz on the bf16
+// [2, 64, 64] buffer and on its [4, 32, 64] view) is not independent either:
+// propagation crosses it, and the unpinned view below it takes the pin.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 8, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
+#dflt = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
+#swz = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [2, 1, 0]}>
+#swz_pin = #tlx.user_layout<#swz>
+#smem = #ttg.shared_memory
+module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: #[[$SWZ:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [2, 1, 0]}>
+  // CHECK-LABEL: @view_repeating_source_pin
+  tt.func public @view_repeating_source_pin(%v: tensor<2x64x64xbf16, #blocked>) -> tensor<4x32x64xbf16, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xbf16, #swz_pin, #smem, mutable>
+    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x2x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<2x64x64xbf16, #swz_pin, #smem, mutable>
+    %req = tlx.require_layout %buf : !ttg.memdesc<2x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<2x64x64xbf16, #swz, #smem, mutable>
+    ttg.local_store %v, %req : tensor<2x64x64xbf16, #blocked> -> !ttg.memdesc<2x64x64xbf16, #swz, #smem, mutable>
+    %view = ttg.memdesc_reinterpret %buf : !ttg.memdesc<2x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<4x32x64xbf16, #swz_pin, #smem, mutable>
+    %u = ttg.memdesc_reinterpret %view : !ttg.memdesc<4x32x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<4x32x64xbf16, #dflt, #smem, mutable>
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<4x32x64xbf16, #[[$SWZ]], #smem, mutable>
+    %x = ttg.local_load %u : !ttg.memdesc<4x32x64xbf16, #dflt, #smem, mutable> -> tensor<4x32x64xbf16, #blocked>
+    tt.return %x : tensor<4x32x64xbf16, #blocked>
+  }
+}
+
+// -----
+
+// Two pins that order the same bytes alike but are different attributes (a
+// swizzled layout counts elements: int32 words [8, 64] with vec 4 and a bf16
+// view [8, 128] with vec 8) are independent anchors: the words' layout does not
+// reach the view, and its transpose keeps the layout derived from the pinned
+// bf16 layout.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
@@ -237,112 +320,170 @@ module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = t
 
 // -----
 
-// NVMMA layouts take the same byte-order check. A 128-byte NVMMA view
-// [4, 32, 64] of an f16 [2, 64, 64] buffer has the same 128-byte rows, so the
-// unpinned buffer takes the layout. A [2, 32, 128] view has 256-byte rows,
-// which the layout splits into two 128-byte column blocks, so that view is
-// independent and the buffer keeps its layout.
+// A chain of two pinned views over an unpinned buffer: the f16 view pins the
+// buffer's bytes as #swz (a pinned view of an unpinned buffer, so propagation
+// crosses it, as before), and a bf16 view of it pins another layout, #linA (two
+// pins). The requirement of the f16 view's writer reaches the buffer, and the
+// requirement below the bf16 view stays on its side.
 
-#blocked = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 4, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
-#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 8], threadsPerWarp = [1, 2, 16], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
-#plain = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16, rank = 3}>
-#nv = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, rank = 3}>
-#nv_pin = #tlx.user_layout<#nv>
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#dflt = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#swz = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#linA = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [1, 8], [2, 16], [4, 32], [8, 0], [16, 0], [32, 0]]}, alignment = 16>
+#swz_pin = #tlx.user_layout<#swz>
+#linA_pin = #tlx.user_layout<#linA>
 #smem = #ttg.shared_memory
-module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-DAG: #[[$PLAIN:.*]] = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16, rank = 3}>
-  // CHECK-DAG: #[[$NV:.*]] = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, rank = 3}>
-  // CHECK-LABEL: @nvmma_view_with_same_byte_order
-  tt.func public @nvmma_view_with_same_byte_order(%v: tensor<2x64x64xf16, #blocked>) -> tensor<4x32x64xf16, #blocked> {
+module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: #[[$SWZ:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+  // CHECK-DAG: #[[$LINA:.*]] = #ttg.shared_linear<{offset = {{\[\[}}0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [1, 8]
+  // CHECK-LABEL: @chain_of_two_pinned_views
+  tt.func public @chain_of_two_pinned_views(%v: tensor<64x64xf16, #blocked>) -> tensor<64x64xbf16, #blocked> {
     %c0_i32 = arith.constant 0 : i32
-    // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xf16, #[[$NV]], #smem, mutable>
-    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xf16, #plain, #smem, mutable>
-    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x2x64x64xf16, #plain, #smem, mutable> -> !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable>
-    ttg.local_store %v, %buf : tensor<2x64x64xf16, #blocked> -> !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable>
-    %view = ttg.memdesc_reinterpret %buf : !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable> -> !ttg.memdesc<4x32x64xf16, #nv_pin, #smem, mutable>
-    %req = tlx.require_layout %view : !ttg.memdesc<4x32x64xf16, #nv_pin, #smem, mutable> -> !ttg.memdesc<4x32x64xf16, #nv, #smem, mutable>
-    %x = ttg.local_load %req : !ttg.memdesc<4x32x64xf16, #nv, #smem, mutable> -> tensor<4x32x64xf16, #blocked>
-    tt.return %x : tensor<4x32x64xf16, #blocked>
-  }
-  // CHECK-LABEL: @nvmma_view_with_other_row_length
-  tt.func public @nvmma_view_with_other_row_length(%v: tensor<2x64x64xf16, #blocked>) -> tensor<2x32x128xf16, #blocked1> {
-    %c0_i32 = arith.constant 0 : i32
-    // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xf16, #[[$PLAIN]], #smem, mutable>
-    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x2x64x64xf16, #plain, #smem, mutable>
-    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x2x64x64xf16, #plain, #smem, mutable> -> !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable>
-    ttg.local_store %v, %buf : tensor<2x64x64xf16, #blocked> -> !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable>
-    // CHECK: ttg.memdesc_reinterpret {{.*}} -> !ttg.memdesc<2x32x128xf16, #[[$NV]], #smem, mutable>
-    %view = ttg.memdesc_reinterpret %buf : !ttg.memdesc<2x64x64xf16, #plain, #smem, mutable> -> !ttg.memdesc<2x32x128xf16, #nv_pin, #smem, mutable>
-    %req = tlx.require_layout %view : !ttg.memdesc<2x32x128xf16, #nv_pin, #smem, mutable> -> !ttg.memdesc<2x32x128xf16, #nv, #smem, mutable>
-    %x = ttg.local_load %req : !ttg.memdesc<2x32x128xf16, #nv, #smem, mutable> -> tensor<2x32x128xf16, #blocked1>
-    tt.return %x : tensor<2x32x128xf16, #blocked1>
+    // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #[[$SWZ]], #smem, mutable>
+    %a = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #dflt, #smem, mutable>
+    %b = ttg.memdesc_index %a[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #dflt, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #dflt, #smem, mutable>
+    %v1 = ttg.memdesc_reinterpret %b : !ttg.memdesc<64x64xbf16, #dflt, #smem, mutable> -> !ttg.memdesc<64x64xf16, #swz_pin, #smem, mutable>
+    %r1 = tlx.require_layout %v1 : !ttg.memdesc<64x64xf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #swz, #smem, mutable>
+    // CHECK: ttg.local_store {{.*}} -> !ttg.memdesc<64x64xf16, #[[$SWZ]], #smem, mutable>
+    ttg.local_store %v, %r1 : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #swz, #smem, mutable>
+    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<64x64xf16, #[[$SWZ]], #smem, mutable> -> !ttg.memdesc<64x64xbf16, #[[$LINA]], #smem, mutable>
+    %v2 = ttg.memdesc_reinterpret %v1 : !ttg.memdesc<64x64xf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #linA_pin, #smem, mutable>
+    %r = tlx.require_layout %v2 : !ttg.memdesc<64x64xbf16, #linA_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #linA, #smem, mutable>
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<64x64xbf16, #[[$LINA]], #smem, mutable>
+    %x = ttg.local_load %r : !ttg.memdesc<64x64xbf16, #linA, #smem, mutable> -> tensor<64x64xbf16, #blocked>
+    tt.return %x : tensor<64x64xbf16, #blocked>
   }
 }
 
 // -----
 
-// A shared layout describes the whole allocation, and a reinterpret starts its
-// layout again at the first byte of a subview. So a pinned view of a slice is
-// independent even when it keeps the shape: the slice keeps its parent's
-// layout, and the view keeps its own.
+// The rule does not depend on where the pinned buffer comes from: here the
+// words are reached through tlx.local_alias (tlx.local_alloc(..., reuse=...)),
+// and the bf16 view is independent as above.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 4, 16], warpsPerCTA = [8, 1, 1], order = [2, 1, 0]}>
-#lin8 = #ttg.shared_linear<{offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 1, 0], [0, 2, 0], [1, 0, 0], [2, 0, 0], [4, 0, 0]]}, alignment = 16>
-#lin4 = #ttg.shared_linear<{offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 1, 0], [0, 2, 0], [1, 0, 0], [2, 0, 0]]}, alignment = 16>
-#lin8_pin = #tlx.user_layout<#lin8>
-#lin4_pin = #tlx.user_layout<#lin4>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 2, 32], warpsPerCTA = [2, 4, 1], order = [2, 1, 0]}>
+#words = #ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>
+#bf16 = #ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>
+#bf16_t = #ttg.padded_shared<[128:+16] {order = [2, 0, 1], shape = [4, 8, 32]}>
+#words_pin = #tlx.user_layout<#words>
+#bf16_pin = #tlx.user_layout<#bf16>
 #smem = #ttg.shared_memory
 module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
-  // CHECK-DAG: #[[$LIN8:.*]] = #ttg.shared_linear<{offset = {{\[\[}}0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 1, 0], [0, 2, 0], [1, 0, 0], [2, 0, 0], [4, 0, 0]]}
-  // CHECK-DAG: #[[$LIN4:.*]] = #ttg.shared_linear<{offset = {{\[\[}}0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 1, 0], [0, 2, 0], [1, 0, 0], [2, 0, 0]]}
-  // CHECK-LABEL: @pinned_same_shape_view_of_slice
-  tt.func public @pinned_same_shape_view_of_slice() -> tensor<2x4x16xf32, #blocked> {
+  // CHECK-DAG: #[[$WORDS:.*]] = #ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>
+  // CHECK-DAG: #[[$BF16:.*]] = #ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>
+  // CHECK-DAG: #[[$BF16_T:.*]] = #ttg.padded_shared<[128:+16] {order = [2, 0, 1], shape = [4, 8, 32]}>
+  // CHECK-LABEL: @pinned_view_of_local_alias
+  tt.func public @pinned_view_of_local_alias(%lo: tensor<4x4x16xi32, #blocked>, %hi: tensor<4x4x16xi32, #blocked>) -> tensor<4x8x32xbf16, #blocked1> {
     %c0_i32 = arith.constant 0 : i32
-    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x8x4x16xi32, #lin8_pin, #smem, mutable>
-    %words = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x8x4x16xi32, #lin8_pin, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #lin8_pin, #smem, mutable>
-    %rw = tlx.require_layout %words : !ttg.memdesc<8x4x16xi32, #lin8_pin, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #lin8, #smem, mutable>
-    // CHECK: ttg.memdesc_subslice {{.*}} -> !ttg.memdesc<4x4x16xi32, #[[$LIN8]], #smem, mutable, 8x4x16>
-    %half = ttg.memdesc_subslice %rw[4, 0, 0] : !ttg.memdesc<8x4x16xi32, #lin8, #smem, mutable> -> !ttg.memdesc<4x4x16xi32, #lin8, #smem, mutable, 8x4x16>
-    // CHECK: ttg.memdesc_reinterpret {{.*}} -> !ttg.memdesc<4x4x16xf32, #[[$LIN4]], #smem, mutable>
-    %view = ttg.memdesc_reinterpret %half : !ttg.memdesc<4x4x16xi32, #lin8, #smem, mutable, 8x4x16> -> !ttg.memdesc<4x4x16xf32, #lin4_pin, #smem, mutable>
-    %rv = tlx.require_layout %view : !ttg.memdesc<4x4x16xf32, #lin4_pin, #smem, mutable> -> !ttg.memdesc<4x4x16xf32, #lin4, #smem, mutable>
-    %q = ttg.memdesc_subslice %rv[0, 0, 0] : !ttg.memdesc<4x4x16xf32, #lin4, #smem, mutable> -> !ttg.memdesc<2x4x16xf32, #lin4, #smem, mutable, 4x4x16>
-    %x = ttg.local_load %q : !ttg.memdesc<2x4x16xf32, #lin4, #smem, mutable, 4x4x16> -> tensor<2x4x16xf32, #blocked>
-    tt.return %x : tensor<2x4x16xf32, #blocked>
+    %base = ttg.local_alloc : () -> !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable>
+    // CHECK: tlx.local_alias {{.*}} -> !ttg.memdesc<1x8x4x16xi32, #[[$WORDS]], #smem, mutable>
+    %alloc = tlx.local_alias %base : !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable>
+    %words = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable>
+    %req = tlx.require_layout %words : !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<8x4x16xi32, #words, #smem, mutable>
+    %rows0 = ttg.memdesc_subslice %req[0, 0, 0] : !ttg.memdesc<8x4x16xi32, #words, #smem, mutable> -> !ttg.memdesc<4x4x16xi32, #words, #smem, mutable, 8x4x16>
+    ttg.local_store %lo, %rows0 : tensor<4x4x16xi32, #blocked> -> !ttg.memdesc<4x4x16xi32, #words, #smem, mutable, 8x4x16>
+    %rows1 = ttg.memdesc_subslice %req[4, 0, 0] : !ttg.memdesc<8x4x16xi32, #words, #smem, mutable> -> !ttg.memdesc<4x4x16xi32, #words, #smem, mutable, 8x4x16>
+    ttg.local_store %hi, %rows1 : tensor<4x4x16xi32, #blocked> -> !ttg.memdesc<4x4x16xi32, #words, #smem, mutable, 8x4x16>
+    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<8x4x16xi32, #[[$WORDS]], #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #[[$BF16]], #smem, mutable>
+    %view = ttg.memdesc_reinterpret %words : !ttg.memdesc<8x4x16xi32, #words_pin, #smem, mutable> -> !ttg.memdesc<8x4x32xbf16, #bf16_pin, #smem, mutable>
+    // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<4x8x32xbf16, #[[$BF16_T]], #smem, mutable>
+    %t = ttg.memdesc_trans %view {order = array<i32: 1, 0, 2>} : !ttg.memdesc<8x4x32xbf16, #bf16_pin, #smem, mutable> -> !ttg.memdesc<4x8x32xbf16, #bf16_t, #smem, mutable>
+    %x = ttg.local_load %t : !ttg.memdesc<4x8x32xbf16, #bf16_t, #smem, mutable> -> tensor<4x8x32xbf16, #blocked1>
+    tt.return %x : tensor<4x8x32xbf16, #blocked1>
   }
 }
 
 // -----
 
-// An independent view does not constrain its source: the unpinned source takes
-// the layout its direct reader requires, and the pinned int32 view keeps its
-// linear layout. The pin is trusted to describe the bytes the source holds, so
-// a source whose other readers could change its layout must be pinned too.
+// A two-pin f16 view (#oth on a bf16 buffer pinned to #swz) captured by a
+// warp_specialize: the partitions read and write it through its pin, and their
+// requirement reaches the capture but stays on the view's side, so the
+// buffer's transpose keeps the layout derived from the buffer's pin.
 
-#blocked2 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
-#blocked3 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
-#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#swizzled2 = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 8, order = [1, 0]}>
-#lin = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0]]}, alignment = 16>
-#lin_pin = #tlx.user_layout<#lin>
-#smem2 = #ttg.shared_memory
-module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
-  // CHECK-DAG: #[[$SWZ2:.*]] = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 8, order = [1, 0]}>
-  // CHECK-DAG: #[[$LIN:.*]] = #ttg.shared_linear<{offset = {{\[\[}}0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0]
-  // CHECK-LABEL: @independent_view_beside_direct_reader
-  tt.func public @independent_view_beside_direct_reader(%v: tensor<64x64xbf16, #blocked2>) -> (tensor<64x64xbf16, #blocked2>, tensor<64x32xi32, #blocked3>) {
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#swz = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#swz_t = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [0, 1]}>
+#oth = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+#swz_pin = #tlx.user_layout<#swz>
+#oth_pin = #tlx.user_layout<#oth>
+#smem = #ttg.shared_memory
+module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: #[[$SWZ_T:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [0, 1]}>
+  // CHECK-DAG: #[[$OTH:.*]] = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+  // CHECK-LABEL: @two_pin_view_captured_by_warp_specialize
+  tt.func public @two_pin_view_captured_by_warp_specialize(%v: tensor<64x64xbf16, #blocked>) -> tensor<64x64xbf16, #blocked1> {
     %c0_i32 = arith.constant 0 : i32
-    // CHECK: ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #[[$SWZ2]], #smem, mutable>
-    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #shared2, #smem2, mutable>
-    %buf = ttg.memdesc_index %alloc[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #shared2, #smem2, mutable> -> !ttg.memdesc<64x64xbf16, #shared2, #smem2, mutable>
-    ttg.local_store %v, %buf : tensor<64x64xbf16, #blocked2> -> !ttg.memdesc<64x64xbf16, #shared2, #smem2, mutable>
-    %req2 = tlx.require_layout %buf : !ttg.memdesc<64x64xbf16, #shared2, #smem2, mutable> -> !ttg.memdesc<64x64xbf16, #swizzled2, #smem2, mutable>
-    %b = ttg.local_load %req2 : !ttg.memdesc<64x64xbf16, #swizzled2, #smem2, mutable> -> tensor<64x64xbf16, #blocked2>
-    // CHECK: ttg.memdesc_reinterpret {{.*}} : !ttg.memdesc<64x64xbf16, #[[$SWZ2]], #smem, mutable> -> !ttg.memdesc<64x32xi32, #[[$LIN]], #smem, mutable>
-    %view = ttg.memdesc_reinterpret %buf : !ttg.memdesc<64x64xbf16, #shared2, #smem2, mutable> -> !ttg.memdesc<64x32xi32, #lin_pin, #smem2, mutable>
-    %reqw = tlx.require_layout %view : !ttg.memdesc<64x32xi32, #lin_pin, #smem2, mutable> -> !ttg.memdesc<64x32xi32, #lin, #smem2, mutable>
-    %c = ttg.local_load %reqw : !ttg.memdesc<64x32xi32, #lin, #smem2, mutable> -> tensor<64x32xi32, #blocked3>
-    tt.return %b, %c : tensor<64x64xbf16, #blocked2>, tensor<64x32xi32, #blocked3>
+    %a = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable>
+    %b = ttg.memdesc_index %a[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable>
+    ttg.local_store %v, %b : tensor<64x64xbf16, #blocked> -> !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable>
+    // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<64x64xbf16, #[[$SWZ_T]], #smem, mutable>
+    %tb = ttg.memdesc_trans %b {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz_t, #smem, mutable>
+    %y = ttg.local_load %tb : !ttg.memdesc<64x64xbf16, #swz_t, #smem, mutable> -> tensor<64x64xbf16, #blocked1>
+    %w = ttg.memdesc_reinterpret %b : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>
+    ttg.warp_specialize(%w)
+    default {
+      ttg.warp_yield
+    }
+    // CHECK: partition0
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<64x64xf16, #[[$OTH]], #smem, mutable>
+    partition0(%arg0: !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>) num_warps(4) {
+      %r0 = tlx.require_layout %arg0 : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+      %x0 = ttg.local_load %r0 : !ttg.memdesc<64x64xf16, #oth, #smem, mutable> -> tensor<64x64xf16, #blocked>
+      ttg.local_store %x0, %r0 : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+      ttg.warp_return
+    }
+    // CHECK: partition1
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<64x64xf16, #[[$OTH]], #smem, mutable>
+    partition1(%arg1: !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>) num_warps(4) {
+      %r1 = tlx.require_layout %arg1 : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+      %x1 = ttg.local_load %r1 : !ttg.memdesc<64x64xf16, #oth, #smem, mutable> -> tensor<64x64xf16, #blocked>
+      ttg.local_store %x1, %r1 : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+      ttg.warp_return
+    } : (!ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>) -> ()
+    tt.return %y : tensor<64x64xbf16, #blocked1>
+  }
+}
+
+// -----
+
+// The same through an scf.if that yields the two-pin view: the requirement
+// below the scf.if stays on the view's side, and the buffer's transpose keeps
+// the layout derived from the buffer's pin.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#swz = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#swz_t = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [0, 1]}>
+#oth = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+#swz_pin = #tlx.user_layout<#swz>
+#oth_pin = #tlx.user_layout<#oth>
+#smem = #ttg.shared_memory
+module attributes {tlx.has_explicit_local_mem_access = true, tlx.has_tlx_ops = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: #[[$SWZ_T:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [0, 1]}>
+  // CHECK-DAG: #[[$OTH:.*]] = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+  // CHECK-LABEL: @two_pin_view_through_scf_if
+  tt.func public @two_pin_view_through_scf_if(%v: tensor<64x64xbf16, #blocked>, %c: i1) -> tensor<64x64xbf16, #blocked1> {
+    %c0_i32 = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable>
+    %b = ttg.memdesc_index %a[%c0_i32] : !ttg.memdesc<1x64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable>
+    ttg.local_store %v, %b : tensor<64x64xbf16, #blocked> -> !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable>
+    // CHECK: ttg.memdesc_trans {{.*}} -> !ttg.memdesc<64x64xbf16, #[[$SWZ_T]], #smem, mutable>
+    %tb = ttg.memdesc_trans %b {order = array<i32: 1, 0>} : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #swz_t, #smem, mutable>
+    %y = ttg.local_load %tb : !ttg.memdesc<64x64xbf16, #swz_t, #smem, mutable> -> tensor<64x64xbf16, #blocked1>
+    %w = ttg.memdesc_reinterpret %b : !ttg.memdesc<64x64xbf16, #swz_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>
+    %r = scf.if %c -> (!ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>) {
+      scf.yield %w : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>
+    } else {
+      scf.yield %w : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable>
+    }
+    %rr = tlx.require_layout %r : !ttg.memdesc<64x64xf16, #oth_pin, #smem, mutable> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+    // CHECK: scf.if
+    // CHECK: ttg.local_load {{.*}} : !ttg.memdesc<64x64xf16, #[[$OTH]], #smem, mutable>
+    %x = ttg.local_load %rr : !ttg.memdesc<64x64xf16, #oth, #smem, mutable> -> tensor<64x64xf16, #blocked>
+    ttg.local_store %x, %rr : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #oth, #smem, mutable>
+    tt.return %y : tensor<64x64xbf16, #blocked1>
   }
 }
 
