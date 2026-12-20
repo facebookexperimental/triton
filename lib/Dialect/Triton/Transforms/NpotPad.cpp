@@ -605,6 +605,13 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
           getAxisInfoVector(info, load.getPtr().getType(),
                             cast<RankedTensorType>(load.getType()).getShape(),
                             order[0], int64_t(warps) * threadsPerWarp);
+      if (access.asyncStages) {
+        // Coalesce's projected vector already accounts for base alignment.
+        access.asyncVector = access.vector;
+        if (Value mask = load.getMask())
+          access.asyncVector = std::min(
+              access.asyncVector, axisInfo->getMaskAlignment(mask, order[0]));
+      }
     }
     return getNpotDotSlowReason(op, operands, warps, threadsPerWarp, nonKDim,
                                 target);

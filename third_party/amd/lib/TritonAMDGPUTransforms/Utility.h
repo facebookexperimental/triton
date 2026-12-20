@@ -11,6 +11,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Debug.h"
 
+#include <optional>
+
 using namespace mlir;
 
 inline void dumpScheduleDebug(triton::CoarseSchedule &schedule,
@@ -74,10 +76,11 @@ triton::gpu::SharedEncodingTrait getDotOperandSharedEncoding(
     triton::gpu::DotOperandEncodingAttr dotOpEnc, bool canUseAsyncCopy);
 
 // Whether the pipeliner's direct-to-LDS copy of pointer tensor `srcTy` into
-// `sharedEnc` lowers.
+// `sharedEnc` lowers. `axisContig`, when supplied, caps the copy width.
 bool canLoadDirectToLdsInPipeline(RankedTensorType srcTy,
                                   triton::gpu::SharedEncodingTrait sharedEnc,
-                                  const triton::AMD::TargetInfo &targetInfo);
+                                  const triton::AMD::TargetInfo &targetInfo,
+                                  std::optional<unsigned> axisContig);
 
 // Returns the bank conflicts of a load or store between the register layout
 // `reg` and the padded shared layout `padded`.

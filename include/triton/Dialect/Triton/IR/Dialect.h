@@ -162,13 +162,14 @@ public:
                       function_ref<InFlightDiagnostic()> emitError) const = 0;
 };
 
-// The order and per-thread vector Coalesce gives an NPOT dot operand's load,
-// and the stages the target's pipeliner copies it to shared memory in (0 when
-// it is not copied async).
+// Coalesce's projected order and aligned vector for an NPOT dot operand load.
+// Async stages are zero for synchronous loads; the async vector also accounts
+// for mask alignment.
 struct NpotDotOperandAccess {
   SmallVector<unsigned> order;
   unsigned vector;
   unsigned asyncStages;
+  unsigned asyncVector = 1;
 };
 
 // Implemented by the dialect of a target's MMA ops. The pad pass and the

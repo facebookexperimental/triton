@@ -2199,16 +2199,18 @@ static std::optional<std::string> getNpotDirectToLdsSlowReason(
         access.order);
     if (failed(exact))
       continue;
-    unsigned vector = std::max(128u / bits, 1u);
+    auto exactTy = type.cloneWithEncoding(*exact);
+    unsigned vector = std::min<unsigned>(
+        access.asyncVector, ttg::getContigPerThread(exactTy)[access.order[0]]);
     std::optional<std::string> reason =
         LLVM::AMD::getNpotDirectToLdsUnsupportedReason(
-            targetInfo, exact->getLinearLayout(), bits,
-            sharedEnc(type.cloneWithEncoding(*exact)), shape, vector);
+            targetInfo, exact->getLinearLayout(), bits, sharedEnc(exactTy),
+            shape, vector);
     auto ptrType = cast<RankedTensorType>(load.getPtr().getType());
     auto padPtrType =
         RankedTensorType::get(padShape, ptrType.getElementType(), padded);
-    if (reason &&
-        canLoadDirectToLdsInPipeline(padPtrType, padShared, targetInfo))
+    if (reason && canLoadDirectToLdsInPipeline(padPtrType, padShared,
+                                               targetInfo, access.asyncVector))
       slow = llvm::formatv("NPOT dot pads: {0} loses direct-to-LDS loads: {1}",
                            opIdx ? "B" : "A", *reason)
                  .str();
