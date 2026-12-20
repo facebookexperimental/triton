@@ -29,9 +29,8 @@ def _all_columns(t, group):
     return torch.cat(parts)
 
 
-def prepare_weights(weights, consts, full, device, *, group):
-    """Pack unshuffled expert and dense tensors on the caller's device. The experts are MXFP4, or BF16 when ``w13``
-    is BF16 (then without scales)."""
+def _local_fields(weights, consts, device):
+    """This rank's tensors, validated and contiguous, and whether its experts are BF16 (no collective)."""
     if consts:
         raise InvalidInput("tlx.ops.muse_decode_monokernel_weights has fixed model constants on gfx950")
     shapes = {
@@ -51,8 +50,6 @@ def prepare_weights(weights, consts, full, device, *, group):
         "beta2": (HIDDEN, ),
         "in_gain": (HIDDEN, ),
     }
-    if not dist.is_initialized() or dist.get_world_size(group) != WORLD or dist.get_rank(group) < 0:
-        raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects a TP8 group for EP-local experts")
     bf16 = isinstance(weights.get("w13"), torch.Tensor) and weights["w13"].dtype == torch.bfloat16
     if bf16:
         expert_shapes, expert_dtype = bf16_experts.stored_shapes(), torch.bfloat16
@@ -71,6 +68,33 @@ def prepare_weights(weights, consts, full, device, *, group):
         if not valid_shape or t.dtype != dtype or t.device != device:
             raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights expects {name} {shape} {dtype} on {device}")
         fields[name] = t.contiguous()
+    return fields, bf16
+
+
+def prepare_weights(weights, consts, full, device, *, group):
+    """Pack unshuffled expert and dense tensors on the caller's device. The experts are MXFP4, or BF16 when ``w13``
+    is BF16 (then without scales), the same kind on every rank. Collective over the TP8 ``group``: before the packing
+    exchanges, the ranks agree on whether every rank's weights and consts pass their checks and on the kind of
+    experts. If the checks fail on any rank or the kinds differ, every rank raises ``InvalidInput``."""
+    if not dist.is_initialized() or dist.get_world_size(group) != WORLD or dist.get_rank(group) < 0:
+        raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects a TP8 group for EP-local experts")
+    error = None
+    try:
+        fields, bf16 = _local_fields(weights, consts, device)
+    except InvalidInput as exc:
+        bf16, error = False, exc
+    # Agree first: the packing collectives hang if one rank raises alone or ranks mix the BF16 and MXFP4 exchanges.
+    # reports holds each rank's [failed, BF16 experts] flags, in rank order.
+    reports = _all_columns(torch.tensor([error is not None, bf16], dtype=torch.int32, device=device), group).tolist()
+    failed, bf16_ranks = ([rank for rank, flag in enumerate(reports[i::2]) if flag] for i in (0, 1))
+    if error is not None:
+        raise error
+    if failed:
+        raise InvalidInput(f"tlx.ops.muse_decode_monokernel_weights rejected the weights of TP ranks {failed}")
+    if 0 < len(bf16_ranks) < WORLD:
+        mxfp4_ranks = [rank for rank in range(WORLD) if rank not in bf16_ranks]
+        raise InvalidInput("tlx.ops.muse_decode_monokernel_weights expects the same kind of experts on every TP rank, "
+                           f"got BF16 on TP ranks {bf16_ranks} and MXFP4 on TP ranks {mxfp4_ranks}")
     # A row's owner rank combines all of the row's pooled columns, so every rank needs the whole post-expert norm.
     # Up to 8 rows every rank forms the MoE input of all 8192 columns from whole residual rows, so it needs the
     # whole attention residual gate and pre-FFN norm too.

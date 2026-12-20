@@ -1146,6 +1146,42 @@ def test_bf16_weights_are_validated():
     _spawn(_bf16_weights_worker, _WORLD, timeout_s=300)
 
 
+def _agree_worker(rank, world, port):
+    _init_cpu(rank, world, port)
+    built = []  # the packing calls (stubbed out), by kind of experts
+    _runner.build_experts = lambda *tensors, **kwargs: built.append("MXFP4") or ()
+    bf16_experts.build = lambda w13, w2, **kwargs: built.append("BF16") or ()
+    cpu, bf16 = torch.device("cpu"), torch.bfloat16
+    host = _host_weights()
+    mxfp4 = {name: host.pop(name) for name in ("w13", "s13", "w2", "s2")}
+    # BF16 experts (never written) on rank 3, MXFP4 experts on the others.
+    experts = (dict(w13=torch.empty(32, 8192, 4096, dtype=bf16), w2=torch.empty(32, 4096, 4096, dtype=bf16))
+               if rank == 3 else mxfp4)
+    mixed = (r"expects the same kind of experts on every TP rank, got BF16 on TP ranks \[3\] and MXFP4 on TP ranks "
+             r"\[0, 1, 2, 4, 5, 6, 7\]$")
+    with pytest.raises(InvalidInput, match=mixed):
+        gfx950.prepare_weights({**host, **experts}, None, False, cpu, group=None)
+    # A w13 of the wrong shape (31 experts) on rank 5.
+    w13 = torch.empty(31, 8192, 2048, dtype=torch.uint8) if rank == 5 else mxfp4["w13"]
+    message = "tlx.ops.muse_decode_monokernel_weights expects w13 " if rank == 5 else r"weights of TP ranks \[5\]$"
+    with pytest.raises(InvalidInput, match=message):
+        gfx950.prepare_weights({**host, **mxfp4, "w13": w13}, None, False, cpu, group=None)
+    assert not built
+    # Every rank made the same collectives in both: a valid call after them still packs on every rank.
+    assert not gfx950.prepare_weights({**host, **mxfp4}, None, False, cpu, group=None).bf16
+    assert built == ["MXFP4"]
+    dist.destroy_process_group()
+
+
+def test_ranks_agree_on_the_experts_before_packing():
+    """Eight Gloo ranks on the CPU: before the packing collectives, the ranks agree in one collective on whether any
+    rank's inputs are invalid and on the kind of experts (BF16 and MXFP4 experts pack in different exchanges), so that
+    all ranks raise ``InvalidInput`` or none does. BF16 experts on rank 3 among MXFP4 experts raise on every rank,
+    naming the ranks of each kind; a ``w13`` of the wrong shape on rank 5 raises its own error there and one naming
+    TP rank 5 on the others. Neither packs, and a valid call after them packs on every rank."""
+    _spawn(_agree_worker, _WORLD, timeout_s=300)
+
+
 def _pre_norm_worker(rank, world, port):
     _init_cpu(rank, world, port)
     peer.PeerScratch = _CpuPeer
