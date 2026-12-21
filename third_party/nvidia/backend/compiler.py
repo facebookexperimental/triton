@@ -1058,6 +1058,18 @@ class CUDABackend(BaseBackend):
                                           knobs.nvidia.use_nvws_meta)
         if opt.clc and ws_pipeline in ("semaphores", "meta_nvws"):
             raise ValueError("clc=True is not supported with NVWS semaphores")
+        if ws_pipeline in ("semaphores", "meta_nvws") and nvidia.requests_warp_specialization(mod):
+            if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
+                raise ValueError("Clustered AutoWS is not supported with NVWS semaphores")
+            if ws_pipeline == "meta_nvws":
+                if opt.pingpongAutoWS:
+                    warnings.warn("pingpongAutoWS is ignored by NVWS-meta", stacklevel=2)
+                if opt.generate_subtiled_region or knobs.nvidia.generate_subtiled_region:
+                    warnings.warn("generate_subtiled_region is ignored by NVWS-meta", stacklevel=2)
+                if opt.tma_store_pipelining is True:
+                    warnings.warn("tma_store_pipelining is ignored by NVWS-meta", stacklevel=2)
+                if knobs.nvidia.ws_tile_prefetch_depth != 1:
+                    warnings.warn("ws_tile_prefetch_depth is ignored by NVWS-meta", stacklevel=2)
         use_meta_ws = ws_pipeline == "meta"
         use_nvws_meta = ws_pipeline == "meta_nvws"
         ran_meta_nvws = False
