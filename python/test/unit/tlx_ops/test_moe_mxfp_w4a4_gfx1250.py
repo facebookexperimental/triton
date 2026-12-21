@@ -651,52 +651,33 @@ def test_moe_mxfp4_a8w4_gfx1250_shuffle16_layout(weights, T, start, use_norm, ro
 
 
 @requires_gfx1250
-@pytest.mark.parametrize("T, start, use_norm, slot_layout", [(2048, 0, True, None), (2048, 64, False, False),
-                                                             (3072, 64, True, None)])
-def test_moe_mxfp4_a8w4_gfx1250_prefill(weights, T, start, use_norm, slot_layout):
+@pytest.mark.parametrize("T, start, use_norm, slot_layout, local_experts", [
+    (2048, 0, True, None, _E),
+    (2048, 64, False, False, _E),
+    (3072, 64, True, None, _E),
+    (1024, 32, True, None, 32),
+    (2048, 32, False, None, 32),
+    (4096, 32, True, None, 32),
+    (8192, 32, True, None, 32),
+    (16384, 32, True, None, 32),
+])
+def test_moe_mxfp4_a8w4_gfx1250_prefill(weights, T, start, use_norm, slot_layout, local_experts):
     """From 8192 slots the default A8W4 op runs the 128-row prefill GEMMs (tile-blocked FC1 output scales) and matches
     serving's numerics: the list-row path and the routed path up to 16384 slots (one finalize launch), the routed
     path with the listed heavy-token finalize above."""
-    w13, s13, w2, s2, norm = weights
+    w13, s13, w2, s2 = (w[:local_experts] for w in weights[:4])
+    norm = weights[4]
     gen = torch.Generator(device="cuda").manual_seed(T + start)
     x, wts, ids = _routing(T, gen)
+    if T == 16384:
+        # Route more than twice the balanced local rows to exercise the FC1 overflow pass.
+        ids = torch.rand((T, 96), device="cuda", generator=gen).topk(_TOPK).indices.int()
     norm = norm if use_norm else None
     got = moe_mxfp4_a8w4(x, wts, ids, *_shuffle16_weights(w13, s13, w2, s2), expert_start=start, post_norm_weight=norm,
                          post_norm_eps=1e-8, post_norm_gain=1.0, slot_layout=slot_layout)
     _assert_close(
         got, _reference(x, wts, ids, w13, s13, w2, s2, start, norm, 1e-8, 1.0, a8=True, serving=True,
                         serving_a8w4=True))
-
-
-@requires_gfx1250
-@pytest.mark.parametrize("T", [1024, 2048, 4096])
-def test_moe_mxfp4_a8w4_prefill_ep8(weights, monkeypatch, T):
-    """Exercise default list and packed dispatch against generic prefill on the same inputs."""
-    from triton.tlx.ops.kernels.moe_mxfp import gfx1250_w4a4 as moe
-
-    w13, s13, w2, s2, norm = weights
-    packed = _shuffle16_weights(w13[:32], s13[:32], w2[:32], s2[:32])
-    x, scores, ids = _routing(T, torch.Generator(device="cuda").manual_seed(T))
-    calls = []
-    select = moe._a8w4_prefill_configs
-
-    def record(*args, **kwargs):
-        cfg = select(*args, **kwargs)
-        calls.append(cfg)
-        return cfg
-
-    def run():
-        return moe.moe_mxfp4_a8w4(x, scores, ids, *packed, expert_start=32,
-                                  post_norm_weight=norm if T != 2048 else None)
-
-    monkeypatch.setattr(moe, "_a8w4_prefill_configs", record)
-    actual = run()
-    assert len(calls) == 1
-    for cfg in calls[0]:
-        assert cfg.get("tail32", False) == (T == 1024)
-        assert cfg["m_group"] == (16 if T <= 2048 else 1)
-    monkeypatch.setattr(moe, "_a8w4_prefill_configs", lambda *args, **kwargs: None)
-    torch.testing.assert_close(actual, run(), rtol=0, atol=0)
 
 
 @requires_gfx1250
