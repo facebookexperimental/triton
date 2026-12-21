@@ -1,3 +1,5 @@
+import os
+
 import torch
 
 from torch._inductor.kernel.flex.common import load_flex_template
@@ -402,6 +404,49 @@ def _append_tlx_flex_amd_backward(
         choices.extend(tlx_choices)
 
 
+# Default-off gfx950 forward changes whose numerics differ from the default
+# choices; enabling one needs code-owner approval.
+_NONBITWISE_FLAGS = ("FAST_SOFTMAX", )
+
+
+def _nonbitwise(change):
+    """Whether TLX_OPS_NONBITWISE_TORCHTLX_FLEX_<change>=1, read at call time."""
+    return os.environ.get(f"TLX_OPS_NONBITWISE_TORCHTLX_FLEX_{change}", "0") == "1"
+
+
+def _key_on_nonbitwise_flags(details_cls) -> None:
+    """Record the enabled flags on every new ``details_cls`` (a cache-key details class)."""
+    if getattr(details_cls, "_tlx_flex_nonbitwise", False):
+        return
+    original_init = details_cls.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        enabled = tuple(name for name in _NONBITWISE_FLAGS if _nonbitwise(name))
+        if enabled:
+            self.tlx_flex_nonbitwise = enabled
+
+    details_cls.__init__ = init
+    details_cls._tlx_flex_nonbitwise = True
+
+
+def register_flex_nonbitwise_cache_key() -> None:
+    """Key FX/AOTAutograd caches on the enabled flags; with all flags off the key is unchanged."""
+    from torch._inductor.codecache import FxGraphHashDetails
+
+    _key_on_nonbitwise_flags(FxGraphHashDetails)
+
+
+def _score_mod_is_identity(subgraphs) -> bool:
+    """Whether the forward score_mod returns its score input unchanged."""
+    from torch._inductor.ir import ComputedBuffer, InputBuffer
+
+    if not subgraphs or not isinstance(subgraphs[0], ComputedBuffer):
+        return False
+    data = subgraphs[0].data
+    return isinstance(data, InputBuffer) and data.get_name() == "score"
+
+
 def _static_kv_len(input_nodes):
     """The key sequence length when it is static, else None."""
     import sympy
@@ -445,8 +490,11 @@ def _append_tlx_flex_amd(
     # Tuned offline at bf16 D<=128; wider heads stay on stock until measured.
     if head_dim > 128:
         return
-    # The folded SM_SCALE and the lazy softmax frame change rounding: off here.
-    base["SCORE_MOD_IS_IDENTITY"] = False
+    # Lazy softmax frame, exp2 through one FMA, and (identity score_mod) SM_SCALE
+    # folded into that FMA: faster, but rounds differently from the exact softmax.
+    fast_softmax = _nonbitwise("FAST_SOFTMAX")
+    base["SCORE_MOD_IS_IDENTITY"] = fast_softmax and _score_mod_is_identity(subgraphs)
+    base["EXP2_FMA"] = fast_softmax
 
     def fit(tile, sparse_size):
         while tile >= 16 and (sparse_size < tile or sparse_size % tile):
@@ -462,7 +510,7 @@ def _append_tlx_flex_amd(
         if not pipelined or nonkdim not in (16, 32) or block_m != nonkdim * knobs["num_warps"]:
             nonkdim = 0
         opts["MFMA_NONKDIM"] = nonkdim
-        opts["LAZY_RESCALE_THRESHOLD"] = 0.0
+        opts["LAZY_RESCALE_THRESHOLD"] = 8.0 if nonkdim and fast_softmax else 0.0
         gfx950_flex_attention_template.maybe_append_choice(
             choices=choices,
             input_nodes=input_nodes,

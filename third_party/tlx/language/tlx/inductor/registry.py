@@ -4945,6 +4945,11 @@ install_reduction_epilogue()
 
 register_sdpa_to_flex()
 
+# Key the FX/AOTAutograd caches on any enabled non-bitwise gfx950 flex flag.
+from .flex_attention_templates import register_flex_nonbitwise_cache_key  # noqa: E402
+
+register_flex_nonbitwise_cache_key()
+
 # Lower eligible (K, 1) convolutions to GEMMs when tlx_config.conv1d_to_mm is on.
 from .conv1d_to_mm import register_conv1d_to_mm  # noqa: E402
 
