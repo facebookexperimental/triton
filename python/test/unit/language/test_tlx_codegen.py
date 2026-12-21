@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import torch
 from triton.compiler.compiler import ASTSource, compile as triton_compile
 from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 from triton.backends.amd import compiler as amd_compiler
 from triton.tlx.ops.kernels.flash_attn import gfx950 as _amd_fa_cluster_module
 from triton.tlx.ops.kernels.mm_mxfp import gfx950 as _amd_mm_mxfp
@@ -7189,6 +7190,9 @@ def test_fence_async_shared_amd(target):
         # The wave drains its LDS store before it reaches the barrier.
         fence = asm.index("ds_or_b32")
         assert asm.index("ds_store") < fence < asm.index("s_wait_dscnt", fence) < asm.index("s_barrier_signal -1")
+        # The out-of-resource report lists the scratch reservation.
+        error = OutOfResources(compiled.metadata.shared, 0, "shared memory", compiled.metadata.shared_memory_breakdown)
+        assert "reservation [fence_async_shared]: 128 bytes at offset 1024" in str(error)
 
 
 def test_fence_async_shared_cluster_amd_rejected():
