@@ -51,6 +51,24 @@ def _assert_clc_ws_ir(compiled):
     assert ttgir.count("ttng.clc_try_cancel ") == 1
 
 
+@pytest.mark.parametrize("use_meta_ws, use_semaphores, use_nvws_meta, expected", [
+    (False, False, False, "aref"),
+    (False, True, False, "semaphores"),
+    (True, False, False, "meta"),
+    (True, True, False, "meta"),
+    (False, False, True, "meta_nvws"),
+    (False, True, True, "meta_nvws"),
+    (True, False, True, "meta_nvws"),
+    (True, True, True, "meta_nvws"),
+])
+@pytest.mark.skipif(is_hip(), reason="checks NVIDIA compiler pipeline selection")
+@pytest.mark.disable_warmup(reason="checks compiler flags without compiling a kernel")
+def test_warp_specialize_pipeline_flag_precedence(use_meta_ws, use_semaphores, use_nvws_meta, expected):
+    from triton.backends.nvidia.compiler import _select_ws_pipeline
+
+    assert _select_ws_pipeline(100, use_meta_ws, use_semaphores, use_nvws_meta) == expected
+
+
 @pytest.mark.skipif(is_hip(), reason="warp specialization is not supported on hip devices")
 @pytest.mark.skipif(not is_hopper_or_blackwell(), reason="Requires Hopper or Blackwell")
 @pytest.mark.disable_warmup(reason="compiles an explicit IR fixture rather than a JIT launch")

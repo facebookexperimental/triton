@@ -244,6 +244,16 @@ def _max_shared_mem_for_capability(capability: int) -> int:
     return _SMEM_SIZES.get(capability, _SMEM_SIZES.get(capability // 10 * 10, 49152))
 
 
+def _select_ws_pipeline(capability: int, use_meta_ws: bool, use_semaphores: bool, use_nvws_meta: bool) -> str:
+    if capability >= 100 and use_nvws_meta:
+        return "meta_nvws"
+    if use_meta_ws:
+        return "meta"
+    if capability >= 100 and use_semaphores:
+        return "semaphores"
+    return "aref"
+
+
 def _check_reg_auto_ws_alignment(name: str, value: Optional[int]) -> None:
     if value is not None and value % 8 != 0:
         raise ValueError(f"{name} must be divisible by 8, got {value}")
@@ -1038,21 +1048,19 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def _make_ttgir(mod, metadata, opt, capability, use_meta_ws):
-        # Read by passes in place of TRITON_USE_META_WS.
-        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
         if opt.clc and capability < 100:
             raise ValueError("clc=True requires NVIDIA SM100+ (Blackwell); "
                              "use tl.clc_tile_scheduler() for the fbtriton CLC path")
         if opt.clc and use_meta_ws:
             raise ValueError("clc=True does not support Meta AutoWS; use tl.clc_tile_scheduler()")
 
-        # The Meta bridge takes precedence over native Meta, followed by the
-        # default-planner semaphore path. Both opt-ins are Blackwell-only.
-        use_nvws_meta = capability // 10 >= 10 and knobs.nvidia.use_nvws_meta
-        use_meta_ws = use_meta_ws and not use_nvws_meta
-        use_nvws_semaphores = use_nvws_meta or (capability // 10 >= 10 and
-                                               knobs.nvidia.use_nvws_semaphores and not use_meta_ws)
+        ws_pipeline = _select_ws_pipeline(capability, use_meta_ws, knobs.nvidia.use_nvws_semaphores,
+                                          knobs.nvidia.use_nvws_meta)
+        use_meta_ws = ws_pipeline == "meta"
+        use_nvws_meta = ws_pipeline == "meta_nvws"
         ran_meta_nvws = False
+        # Read by passes in place of TRITON_USE_META_WS.
+        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
 
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
@@ -1274,7 +1282,7 @@ class CUDABackend(BaseBackend):
                             smem_budget=_max_shared_mem_for_capability(capability),
                         )
                         ran_meta_nvws = True
-                    elif use_nvws_semaphores:
+                    elif ws_pipeline == "semaphores":
                         passes.ttgpuir.add_warp_specialize(pm, opt.num_stages, use_semaphores=True)
                     else:
                         passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
