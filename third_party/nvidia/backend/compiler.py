@@ -1056,6 +1056,8 @@ class CUDABackend(BaseBackend):
 
         ws_pipeline = _select_ws_pipeline(capability, use_meta_ws, knobs.nvidia.use_nvws_semaphores,
                                           knobs.nvidia.use_nvws_meta)
+        if opt.clc and ws_pipeline in ("semaphores", "meta_nvws"):
+            raise ValueError("clc=True is not supported with NVWS semaphores")
         use_meta_ws = ws_pipeline == "meta"
         use_nvws_meta = ws_pipeline == "meta_nvws"
         ran_meta_nvws = False
