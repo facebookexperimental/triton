@@ -707,6 +707,10 @@ def main():
         # Configuration or test enumeration failures must not produce an empty success.
         plan = test_plan(None, repo, filters, suites, narrow=False)
         selection_note = "Test selection could not be narrowed; full GPU coverage is retained."
+    # Gluon's AMD coverage runs on MI300. While MI300 is skipped or paused, MI350 runs the Gluon tests MI300 would
+    # have run, so AMD keeps Gluon coverage without running it twice once MI300 is back.
+    gluon = plan["gpu"].get("mi300", {}).get("gluon", {"files": [], "k": ""})
+    gluon = {**gluon, "files": list(gluon["files"])}
     platforms = manual_platforms(event_name, event)
     if platforms is not None:
         for platform, groups in plan["gpu"].items():
@@ -716,6 +720,11 @@ def main():
         selection_note = f"Manual platform list: {','.join(platforms)}. Other platforms are not covered by this run."
     skipped = [platform for platform in plan["gpu"] if platform in os.environ.get("GPU_CI_SKIP_PLATFORMS", "")]
     paused = [platform for platform in plan["gpu"] if platform in PAUSED_PLATFORMS and platform not in skipped]
+    off = set(skipped + paused)
+    gluon_on_mi350 = ("mi300" in off and bool(gluon["files"]) and "mi350" in plan["gpu"] and "mi350" not in off
+                      and (platforms is None or "mi350" in platforms))
+    if gluon_on_mi350:
+        plan["gpu"]["mi350"]["gluon"] = gluon
     for platform in skipped + paused:
         for suite in plan["gpu"][platform].values():
             suite["files"] = []
@@ -726,6 +735,8 @@ def main():
     if paused:
         notes.append(f"PAUSED_PLATFORMS in gpu_test_selection.py skips {','.join(paused)}; "
                      "this run does not cover them.")
+    if gluon_on_mi350:
+        notes.append("MI350 runs the Gluon tests while MI300 is skipped or paused.")
     for note in notes:
         selection_note = (selection_note + "\n\n" if selection_note else "") + note
         print(f"::warning::{note}")

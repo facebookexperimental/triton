@@ -875,6 +875,46 @@ def test_paused_platforms_stop_runs_without_repository_variables(tmp_path):
     assert "GPU_CI_SKIP_PLATFORMS skips" not in summary.read_text()
 
 
+@pytest.mark.parametrize("skip,paused,platforms,on_mi350", [
+    ("b200", ("b200", ), "", False),
+    ("b200,mi300", ("b200", ), "", True),
+    ("", ("b200", "mi300"), "", True),
+    ("b200,mi300,mi350", ("b200", ), "", False),
+    ("b200,mi300", ("b200", ), "h100,mi300", False),
+    ("b200,mi300", ("b200", ), "mi350", True),
+])
+def test_mi350_runs_gluon_only_while_mi300_is_skipped_or_paused(tmp_path, monkeypatch, skip, paused, platforms,
+                                                                on_mi350):
+    # Gluon's AMD coverage runs on MI300. While MI300 is skipped (the variable) or paused (in code, which also covers
+    # fork PRs), MI350 runs the same Gluon tests; otherwise MI350 runs none. Realistic breaks: losing AMD Gluon
+    # coverage during an MI300 outage, running Gluon on both once MI300 is back, or overriding a manual platform list.
+    import gpu_test_selection
+    event, output, summary = (tmp_path / name for name in ("event", "output", "summary"))
+    event.write_text(json.dumps({"inputs": {"platforms": platforms}}))
+    monkeypatch.setattr(gpu_test_selection, "PAUSED_PLATFORMS", paused)
+    monkeypatch.setattr(sys, "argv", ["gpu_test_selection.py"])
+    monkeypatch.chdir(ROOT)
+    for name, value in (("GITHUB_EVENT_NAME", "workflow_dispatch"), ("GITHUB_EVENT_PATH", str(event)),
+                        ("GITHUB_OUTPUT", str(output)), ("GITHUB_STEP_SUMMARY", str(summary)),
+                        ("GITHUB_REPOSITORY", "facebookexperimental/triton"), ("GPU_CI_SKIP_PLATFORMS", skip)):
+        monkeypatch.setenv(name, value)
+    gpu_test_selection.main()
+    selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert json.loads(selected["mi350_plan"])["gluon"]["files"] == (["python/test/gluon"] if on_mi350 else [])
+    mi300_runs = "mi300" not in skip and "mi300" not in paused and (not platforms or "mi300" in platforms)
+    assert json.loads(selected["mi300_plan"])["gluon"]["files"] == (["python/test/gluon"] if mi300_runs else [])
+    if on_mi350:
+        assert selected["mi350"] == "true"
+    assert ("MI350 runs the Gluon tests" in summary.read_text()) == on_mi350
+    # The selector's MI350 Gluon plan runs only if mi350.yml has a job that consumes it.
+    workflow = yaml.load((ROOT / ".github/workflows/mi350.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["mi350-gluon-test"]
+    assert "fromJSON(inputs.plan).gluon.files[0] != null" in job["if"]
+    run = next(step for step in job["steps"] if step.get("id") == "run_gluon")
+    assert run["with"]["suite"] == "${{ toJSON(fromJSON(inputs.plan).gluon) }}"
+    assert workflow["jobs"]["issues-mi350-gluon"]["with"]["job"] == "mi350-gluon-test"
+
+
 @pytest.mark.parametrize('skip', ['', 'b200', 'b200,mi350'])
 def test_nightly_tritonbench_skips_platforms_named_by_the_variable(skip):
     workflow = yaml.load((ROOT / '.github/workflows/tritonbench.yml').read_text(), Loader=yaml.BaseLoader)
@@ -978,7 +1018,10 @@ def test_fast_baseline_unions_touched_tests_outside_the_baseline(kernel, platfor
     file = f"python/test/unit/tlx_ops/test_flash_attn_mxfp8_{'gfx950' if platform == 'mi350' else 'sm100'}.py"
     assert all(target.split("::", 1)[0] != file for target in suites[platform])
     assert plan["baseline"] == suites[platform]
-    assert {group["file"] for group in plan["touched"]} == {file, "python/test/unit/tlx_ops/test_invariance_api.py"}
+    assert {group["file"]
+            for group in plan["touched"]} == {
+                file, "python/test/unit/tlx_ops/test_invariance_api.py", "python/test/unit/tlx_ops/test_launch_plan.py"
+            }
     _, mixed = fast_plan(["lib/Analysis/Allocation.cpp", kernel], ROOT, FILTERS, suites, True)
     assert mixed[platform]["touched"] == plan["touched"]
     assert all(mixed[key]["baseline"] == suites[key] for key in FILTERS)

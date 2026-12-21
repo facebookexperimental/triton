@@ -36,6 +36,11 @@ variables, so the variable does not stop the platform there. To stop it in every
 run, also add it to `PAUSED_PLATFORMS` in `scripts/gpu_test_selection.py`. B200
 is paused both ways while its runner is offline (#5032).
 
+Gluon's AMD coverage runs on MI300. While MI300 is skipped or paused (either
+way above), the selector gives MI300's Gluon tests to MI350 instead
+(`mi350-gluon-test`), and the run summary says so. When MI300 runs again, Gluon
+leaves MI350 by itself.
+
 Closing a PR cancels its GPU tests run.
 `workflows/gpu-tests-cancel-on-close.yml` runs when a PR closes and joins the
 PR's concurrency group (`gpu-tests-<number>`), which cancels that run. Main's
