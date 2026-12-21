@@ -2595,4 +2595,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %2 = arith.truncf %1 : tensor<128x128xf32, #blocked> to tensor<128x128xf16, #blocked>
     tt.return %2 : tensor<128x128xf16, #blocked>
   }
+
+  // CHECK-LABEL: @mma_wait_before_multibuffered_reset
+  // CHECK: %[[ACC:[^, ]+]], {{.*}} = ttng.tmem_alloc {{.*}}!ttg.memdesc<2x128x128xf32
+  // CHECK: scf.for
+  // CHECK: %[[MMA_VIEW:[^ ]+]] = ttg.memdesc_index %[[ACC]]{{\[}}%[[SLOT:[a-zA-Z0-9_]+]]{{\]}}
+  // CHECK: ttng.tc_gen5_mma {{.*}}, %[[MMA_VIEW]][]
+  // CHECK-NEXT: ttng.wait_barrier {{.*}}loop.stage = 0 : i32
+  // CHECK-NOT: ttng.tmem_load
+  // CHECK: %[[RESET_VIEW:[^ ]+]] = ttg.memdesc_index %[[ACC]]{{\[}}%[[SLOT]]{{\]}}
+  // CHECK-NEXT: {{.*}}ttng.tmem_store {{.*}}, %[[RESET_VIEW]][]
+  // CHECK: ttng.tmem_load
+  tt.func public @mma_wait_before_multibuffered_reset(%a: !ttg.memdesc<128x128xf16, #shared, #smem>, %b: !ttg.memdesc<128x128xf16, #shared, #smem>, %out: tensor<128x128x!tt.ptr<f32>, #blocked>, %n: i32, %accumulate: i1, %reset: i1) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %one = arith.constant dense<1.000000e+00> : tensor<128x128xf32, #blocked>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %acc, %init = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %last:2 = scf.for %i = %c0 to %n step %c1 iter_args(%tok = %init, %use_acc = %false) -> (!ttg.async.token, i1) : i32 {
+      %mma = ttng.tc_gen5_mma %a, %b, %acc[%tok], %use_acc, %true {loop.cluster = 0 : i32, loop.stage = 0 : i32, tt.self_latency = 1 : i32} : !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      %stored = ttng.tmem_store %one, %acc[%mma], %reset {loop.cluster = 0 : i32, loop.stage = 0 : i32} : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      %value, %loaded = ttng.tmem_load %acc[%stored] {loop.cluster = 0 : i32, loop.stage = 1 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+      tt.store %out, %value {loop.cluster = 0 : i32, loop.stage = 1 : i32} : tensor<128x128x!tt.ptr<f32>, #blocked>
+      scf.yield %loaded, %accumulate : !ttg.async.token, i1
+    } {tt.scheduled_max_stage = 1 : i32}
+    tt.return
+  }
 }

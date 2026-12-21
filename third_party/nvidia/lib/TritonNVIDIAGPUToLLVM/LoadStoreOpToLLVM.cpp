@@ -1246,6 +1246,11 @@ struct AsyncCopyGlobalToLocalOpConversion
           maxVec, ttg::getMixedRadixSharedRun(
                       srcLayout, *toOffset, resElemTy.getIntOrFloatBitWidth()));
     }
+    // Cap the copy width before checking the minimum: a runtime view origin
+    // can split a vector and leave fewer than four contiguous bytes.
+    uint64_t span = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    if (span & (llvm::PowerOf2Ceil(maxVec) - 1))
+      maxVec = 1u << llvm::countr_zero(span);
 
     int vecBytes = maxVec * resElemTy.getIntOrFloatBitWidth() / 8;
     if (vecBytes < 4) {

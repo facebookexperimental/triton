@@ -736,6 +736,32 @@ Operation *hoistBufferOutOfLoop(scf::ForOp forOp, Operation *op,
 
 using TmemRefills = DenseMap<Value, ttng::TMEMStoreOp>;
 
+bool isConstTrue(Value v) {
+  if (auto constOp = v.getDefiningOp<arith::ConstantOp>()) {
+    if (auto attr = dyn_cast<BoolAttr>(constOp.getValueAttr())) {
+      return attr.getValue();
+    }
+  }
+  return false;
+}
+
+// Two advances in one iteration would wrap a two-slot ring back to its
+// original slot, so only the first overwrite can advance the buffer index.
+bool hasPriorAdvance(Operation *op, scf::ForOp forOp,
+                     ArrayRef<Operation *> allocUsers,
+                     const DominanceInfo &domInfo) {
+  for (Operation *u : allocUsers) {
+    if (u == op || !forOp->isAncestor(u))
+      continue;
+    bool overwrites = isa<ttng::TMEMStoreOp>(u);
+    if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(u))
+      overwrites = !isConstTrue(mma.useAccumulator());
+    if (overwrites && domInfo.properlyDominates(u, op))
+      return true;
+  }
+  return false;
+}
+
 void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
                              ttng::MMAv5OpInterface mma, int mmaSelfLatency,
                              Value alloc, int phaseArgIdx, int barrierIdxArgIdx,
@@ -746,12 +772,16 @@ void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
   };
 
   llvm::SmallDenseSet<Operation *> syncCandidates;
+  DominanceInfo domInfo(forOp);
+  SmallVector<Operation *> allocUsers = llvm::to_vector(alloc.getUsers());
 
   for (auto user : alloc.getUsers()) {
     // A multibuffered reset switches to another buffer. A single-buffer reset
     // must wait for the outstanding MMA, just like a read of its result.
     if ((isa<ttng::TMEMLoadOp>(user) ||
-         (!multibufferAccumulator && isa<ttng::TMEMStoreOp>(user))) &&
+         (!multibufferAccumulator && isa<ttng::TMEMStoreOp>(user)) ||
+         (multibufferAccumulator && isa<ttng::TMEMStoreOp>(user) &&
+          hasPriorAdvance(user, forOp, allocUsers, domInfo))) &&
         user->getBlock() == mma->getBlock())
       syncCandidates.insert(user);
   }
@@ -912,35 +942,6 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
 
   SmallVector<Operation *> allocUsers =
       llvm::to_vector(alloc.getResult().getUsers());
-  auto isConstTrue = [](Value v) {
-    if (auto constOp = v.getDefiningOp<arith::ConstantOp>()) {
-      if (auto attr = dyn_cast<BoolAttr>(constOp.getValueAttr())) {
-        return attr.getValue();
-      }
-    }
-    return false;
-  };
-  // A multibuffered tile's buffer index admits at most one net advance per
-  // iteration: two advances freeze rotation (net +2 = 0 mod numStages) while
-  // the scheduled wait distances assume one step per iteration, so consumers
-  // would read wrong-iteration data. The first overwrite (in dominance
-  // order) spends the iteration's single advance; every later overwrite
-  // reuses its index. Basing this on dominance rather than use-list order
-  // keeps it independent of processing order (HoistTMEMAlloc-materialized
-  // stores are created after the MMAs they precede) and gives each
-  // conditional path its own single advance.
-  auto hasPriorAdvance = [&](Operation *op) {
-    for (Operation *u : allocUsers) {
-      if (u == op || !forOp->isAncestor(u))
-        continue;
-      bool overwrites = isa<ttng::TMEMStoreOp>(u);
-      if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(u))
-        overwrites = !isConstTrue(mma.useAccumulator());
-      if (overwrites && domInfo.properlyDominates(u, op))
-        return true;
-    }
-    return false;
-  };
   auto auxBuilder = OpBuilder(forOp);
   Value replTok = ub::PoisonOp::create(auxBuilder, forOp.getLoc(),
                                        builder.getType<AsyncTokenType>());
@@ -961,7 +962,7 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
         // the iteration's single advance was already spent.
         Value curBufIdx = getCurrBufIdx(store);
         Value newBufIdx = curBufIdx;
-        if (!hasPriorAdvance(store)) {
+        if (!hasPriorAdvance(store, forOp, allocUsers, domInfo)) {
           newBufIdx = createIncrementModulo(builder, forOp.getLoc(), curBufIdx,
                                             numStagesVal, zero, one);
           if (Value pred = store.getPred()) {
@@ -1010,7 +1011,7 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
       multibufferingIsValid |= !isConstTrue(mma.useAccumulator());
       Value curBufIdx = getCurrBufIdx(mma.getOperation());
       Value newBufIdx = curBufIdx;
-      if (!hasPriorAdvance(mma.getOperation())) {
+      if (!hasPriorAdvance(mma.getOperation(), forOp, allocUsers, domInfo)) {
         newBufIdx = createIncrementModulo(builder, forOp.getLoc(), curBufIdx,
                                           numStagesVal, zero, one);
         newBufIdx =

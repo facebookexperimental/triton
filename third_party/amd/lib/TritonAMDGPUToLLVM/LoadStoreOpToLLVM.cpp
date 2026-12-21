@@ -521,6 +521,12 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
                           MemDescType flatTy, Value llDst, Type resElemTy,
                           unsigned vec) const {
     auto loc = op->getLoc();
+    // Flattening loses the swizzle bits that a view origin can set.
+    auto originSpan = SharedMemoryObject::getMaskSpanOffsets(swizzledTy);
+    if (originSpan & (llvm::PowerOf2Ceil(vec) - 1))
+      return emitError(loc, "direct copy to or from LDS is not supported: the "
+                            "view origin can split a vector");
+
     TritonLLVMOpBuilder b(loc, rewriter);
 
     // Create regToShared layout for the swizzled and flat encoding
@@ -691,6 +697,11 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
         triton::gpu::toLinearLayoutIgnoringPadding(sharedTy);
     auto maskSpanAffineOffset =
         SharedMemoryObject::getMaskSpanOffsets(sharedTy);
+    // Reject a runtime view origin that can split a vector: the caller has
+    // already laid out the lanes for `vec`.
+    if (maskSpanAffineOffset & (llvm::PowerOf2Ceil(vec) - 1))
+      return emitError(loc, "direct copy to or from LDS is not supported: the "
+                            "view origin can split a vector");
 
     // A mixed-radix copy is one radix-2 copy per odd register value o,
     // starting at LDS element slabOffsets[o].
