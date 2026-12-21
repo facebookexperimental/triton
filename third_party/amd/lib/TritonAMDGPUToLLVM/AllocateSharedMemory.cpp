@@ -46,8 +46,7 @@ struct AllocateAMDGPUSharedMemory
   }
 
 private:
-  static void reserveFenceAsyncSharedScratch(ModuleOp mod,
-                                             size_t sharedBytes) {
+  static void reserveFenceAsyncSharedScratch(ModuleOp mod, size_t sharedBytes) {
     Operation *fence = nullptr;
     mod.walk([&](triton::amdgpu::FenceAsyncSharedOp op) {
       fence = op;
@@ -64,8 +63,7 @@ private:
     if (offset > sharedBytes)
       reservations.push_back(
           {"alignment", sharedBytes, offset - sharedBytes, fence});
-    reservations.push_back(
-        {"fence_async_shared", offset, scratchBytes, fence});
+    reservations.push_back({"fence_async_shared", offset, scratchBytes, fence});
     mod->setAttr(triton::amdgpu::kFenceAsyncSharedScratchOffsetAttrName,
                  builder.getI32IntegerAttr(offset));
     mod->setAttr("ttg.shared",
