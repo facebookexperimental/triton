@@ -5,6 +5,10 @@
 
 #include <memory>
 
+namespace llvm {
+class Function;
+} // namespace llvm
+
 namespace mlir {
 
 class ModuleOp;

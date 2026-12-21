@@ -1618,10 +1618,8 @@ void init_gluon_ir(py::module_ &m) {
            })
       .def("create_warp_pipeline_begin",
            [](GluonOpBuilder &self, const std::string &label) {
-             auto marker =
-                 self.create<ROCDL::SchedBarrier>(ROCDL::SchedGroupMask::none);
-             marker->setAttr("triton.warp_pipeline.stage_begin",
-                             StringAttr::get(self.getContext(), label));
+             ttag::createWarpPipelineBegin(self.getBuilder(), self.getLastLoc(),
+                                           label);
            })
       .def("create_warp_pipeline_border",
            [](GluonOpBuilder &self, const std::string &marker, int priority) {

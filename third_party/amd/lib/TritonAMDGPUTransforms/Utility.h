@@ -17,6 +17,7 @@ namespace mlir::triton::amdgpu {
 // Returns failure when the mask cannot be represented by a scheduling barrier.
 LogicalResult createSchedBarrier(OpBuilder &builder, Location loc,
                                  uint32_t mask);
+void createWarpPipelineBegin(OpBuilder &builder, Location loc, StringRef label);
 void createWarpPipelineBorder(OpBuilder &builder, Location loc,
                               StringRef marker, int priority);
 } // namespace mlir::triton::amdgpu
