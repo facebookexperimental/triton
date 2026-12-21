@@ -529,8 +529,7 @@ public:
     if (dstLL.isRadix2()) {
       if (std::optional<std::string> reason =
               triton::gpu::getRadix2AccessUnsupportedReason(srcTy)) {
-        // local_load falls back to the generic lowering, which reports this;
-        // the packed-transposed load has no other lowering.
+        // A generic local_load can add the origin; an LDS transpose cannot.
         if constexpr (isPackedTransposed)
           return op.emitError(*reason);
         return failure();

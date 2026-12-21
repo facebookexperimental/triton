@@ -66,13 +66,10 @@ LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
   assert(regLayout.getFreeVariableMasks().lookup(kReg) == 0 &&
          "expected register broadcasting to be removed by the caller");
   auto llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
-  if (!regLayout.isRadix2())
+  if (!regLayout.isRadix2() || getRadix2AccessUnsupportedReason(memDescTy))
     return lowerMixedRadixLocalStore(loc, regLayout, memDescTy, smemObj, inVals,
                                      llvmElemTy, rewriter, targetInfo,
                                      clusterCTARank, barrierPtr);
-  if (std::optional<std::string> reason =
-          getRadix2AccessUnsupportedReason(memDescTy))
-    return emitError(loc) << *reason;
   auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
   auto cvt = invertAndComposeStore(sharedLayout, regLayout);
   // Extra high register bits select CTA replicas, so repeat the source values.
@@ -211,16 +208,13 @@ public:
     auto regLayout =
         toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
     auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
-    if (!regLayout.isRadix2()) {
+    if (!regLayout.isRadix2() || getRadix2AccessUnsupportedReason(memDescTy)) {
       auto outVals = lowerMixedRadixLocalLoad(
           loc, regLayout, memDescTy, smemObj, llvmElemTy, rewriter, targetInfo);
       rewriter.replaceOp(op, packUniqueTensorElements(
                                  loc, typeConverter, outVals, rewriter, regTy));
       return success();
     }
-    if (std::optional<std::string> reason =
-            getRadix2AccessUnsupportedReason(memDescTy))
-      return op.emitError(*reason);
     auto kBlock = str_attr("block");
     auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
 

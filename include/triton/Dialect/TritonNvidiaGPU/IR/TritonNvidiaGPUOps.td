@@ -49,7 +49,8 @@ def TensorMemory : Resource<"::mlir::triton::nvidia_gpu::TensorMemory">;
 class TTNG_Op<string mnemonic, list<Trait> traits = []>
     : Op<TritonNvidiaGPU_Dialect, mnemonic,
          !listconcat(
-             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait])> {}
+             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait,
+                      VerifyMixedRadixSharedAccessesTrait])> {}
 
 def TTNG_PackedArithOperandElement
     : AnyTypeOf<[I8, F8E8M0FNU, F8E4M3FN, F8E5M2, F16, BF16, F32],
