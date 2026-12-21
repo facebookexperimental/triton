@@ -1029,6 +1029,7 @@ def test_focus_suite_can_union_other_suites():
         "triton.tlx.ops.kernels.flash_attn._shapes",
         "triton.tlx.ops.kernels.flash_attn_mxfp8._shapes",
         "triton.tlx.ops.kernels.flash_attn_varlen._shapes",
+        "triton.tlx.ops.kernels.flash_attn_varlen._backward_shapes",
         "triton.tlx.ops.kernels.grouped_mm._shapes",
         "triton.tlx.ops.kernels.hstu_attn._shapes",
         "triton.tlx.ops.kernels.hstu_cross_attn._shapes",
@@ -1096,6 +1097,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
             "sm90": ("sm90_all", ),
             "sm100": ("sm100_1", ),
         },
+        "triton.tlx.ops.kernels.flash_attn_varlen._backward_shapes": {"gfx950": ("gfx950_1", )},
         "triton.tlx.ops.kernels.grouped_mm._shapes": {"sm90": ("sm90_1", )},
         "triton.tlx.ops.kernels.hstu_attn._shapes": {
             "sm100": ("sm100_1", ),
@@ -1168,7 +1170,7 @@ def test_operator_focus_suite_names_and_host_defaults_are_stable():
     assert bmm.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_3")
 
     flash_attn = importlib.import_module("triton.tlx.ops.kernels.flash_attn._shapes").FOCUS
-    assert flash_attn.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2")
+    assert flash_attn.suite("gfx950_all").includes == ("gfx950_1", "gfx950_2", "gfx950_4")
 
     flash_attn_varlen = importlib.import_module("triton.tlx.ops.kernels.flash_attn_varlen._shapes").FOCUS
     assert flash_attn_varlen.suite("sm90_all").includes == ("sm90_1", "sm90_2", "sm90_3")
@@ -1189,6 +1191,43 @@ def test_flash_attn_mxfp8_gfx950_benchmark_supports_backward(monkeypatch):
     assert directions("gfx950") == {"fwd", "bwd"}
     assert directions("sm100") == {"fwd", "bwd"}
     assert directions("gfx1250") == {"fwd"}
+
+
+def test_flash_attn_gfx950_benchmark_times_backward_guards_backward_only(monkeypatch):
+    import importlib
+
+    bench = importlib.import_module("bench_flash_attn")
+    monkeypatch.setattr(bench.driver, "arch", lambda: "gfx950")
+    directions = {}
+    for case in bench.cases():
+        directions.setdefault(case.shape, set()).add(case.direction)
+
+    def shapes(suite):
+        return {tuple(shape[:5]) for shape in bench.SHAPE_SUITES.resolved_shapes(suite)}
+
+    assert shapes("gfx950_4") and all(directions[shape] == {"bwd"} for shape in shapes("gfx950_4"))
+    assert all(directions[shape] == {"fwd", "bwd"} for shape in shapes("gfx950_1"))
+    assert all(directions[shape] == {"fwd"} for shape in shapes("gfx950_2"))
+
+
+def test_flash_attn_varlen_backward_benchmark_cases_are_backward_only(monkeypatch):
+    import importlib
+
+    bench = importlib.import_module("bench_flash_attn_varlen_backward")
+    monkeypatch.setattr(bench.driver, "arch", lambda: "gfx950")
+
+    focus = bench.cases()
+    assert len(focus) == len(bench.SHAPE_SUITES.resolved_shapes("gfx950_1")) == 3
+    assert {case.direction for case in (*focus, *bench.cases(synthetic=True))} == {"bwd"}
+
+
+def test_flash_attn_varlen_backward_workloads_reproduce_their_totals():
+    from triton.tlx.ops.kernels.flash_attn_varlen._backward_shapes import CORRECTNESS_SHAPES, lengths
+
+    for shape in CORRECTNESS_SHAPES:
+        lens_q, lens_k = lengths(shape)  # raises when the rule misses the shape's totals or maxima
+        if shape.causal:
+            assert lens_q == lens_k, "causal attention needs identical Q and K/V offsets"
 
 
 def test_hstu_cross_attn_reference_accepts_the_benchmark_inputs():
@@ -1242,6 +1281,7 @@ BENCH_MODULES = (
     "bench_flash_attn",
     "bench_flash_attn_mxfp8",
     "bench_flash_attn_varlen",
+    "bench_flash_attn_varlen_backward",
     "bench_flash_attn_varlen_mxfp8",
     "bench_flash_attn_varlen_ragged",
     "bench_grouped_mm",

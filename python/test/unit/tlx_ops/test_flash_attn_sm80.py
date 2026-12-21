@@ -37,10 +37,12 @@ def _qkv(Z, H, N_Q, N_KV, HEAD_DIM, dtype):
 
 
 def _check(out, q, k, v, causal, scale):
-    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=causal, scale=scale)
     atol = 1e-2 if q.dtype == torch.float16 else 4e-2
     assert out.dtype == q.dtype and out.shape == q.shape
-    torch.testing.assert_close(out, ref, atol=atol, rtol=0)
+    for idx in range(q.shape[0]):
+        batch = slice(idx, idx + 1)
+        ref = torch.nn.functional.scaled_dot_product_attention(q[batch], k[batch], v[batch], is_causal=causal, scale=scale)
+        torch.testing.assert_close(out[batch], ref, atol=atol, rtol=0)
 
 
 @pytest.mark.parametrize("Z,H,N_CTX,HEAD_DIM,causal,dtype_name", FWD_SHAPES)
