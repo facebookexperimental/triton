@@ -3,10 +3,12 @@
 A launch serves ``rows`` one-token requests, ``rows`` one of ``WIDTHS``: a served step pads to one of them. The
 fixed row regions hold ``MAX_ROWS`` rows, whatever the launch's width. A mode that depends only on the width and that
 more than one module must agree on (host and kernel code, or two stages) is one predicate here, and every user calls it
-(a ``constexpr_function`` called from host code returns the plain value). Forms that only one module uses (for example
-``moe_tail._early_terms``, ``moe_tail.unpool_halves`` and the placement tables in ``layer._bases``) stay in that module,
-and so do modes that depend on more than the width (for example ``layer.served_multi_req``, which also depends on the
-layer kind).
+(a ``constexpr_function`` called from host code returns the plain value). A width form that a BF16 expert layer opts
+out of (:func:`partials_in_rz`, :func:`comb_in_cz` and :func:`row_owner_combine`) takes the expert kind
+(``bf16_experts``) as an argument, so its users still share one definition. Forms that only one module uses (for
+example ``moe_tail._early_terms``, ``moe_tail.unpool_halves`` and the placement tables in ``layer._bases``) stay in
+that module, and so do modes that depend on other layer properties (for example ``layer.served_multi_req``, which
+also depends on the layer kind).
 
 ===============================  =  =  =  =  ==
 form                             1  2  4  8  16
@@ -19,6 +21,10 @@ form                             1  2  4  8  16
 :func:`row_owner_combine`                 x  x
 :func:`mirrors_residual`         x  x  x  x
 ===============================  =  =  =  =  ==
+
+The table is for the MXFP4 expert layers. A BF16 expert layer (``bf16_experts``) runs no ex1 or ex2 (its expert
+stages are in ``moe_bf16``) and takes none of :func:`partials_in_rz`, :func:`comb_in_cz` and :func:`row_owner_combine`
+at any width.
 """
 
 import triton
@@ -49,27 +55,30 @@ def wide(rows):
 
 
 @triton.constexpr_function
-def partials_in_rz(rows):
+def partials_in_rz(rows, bf16_experts):
     """Whether ex2 hands its route partials to comb as 4-byte zero-sentinel words (``rz``) instead of 8-byte tagged
-    pairs (``rr``): past one row."""
-    return int(rows) > 1
+    pairs (``rr``): past one row, on the MXFP4 experts. The BF16 experts (``bf16_experts``) run no ex2: there each
+    rank's dn puts its owned columns into its own ``rr`` at every width (``moe_bf16``)."""
+    return int(rows) > 1 and not bool(bf16_experts)
 
 
 @triton.constexpr_function
-def comb_in_cz(rows):
+def comb_in_cz(rows, bf16_experts):
     """Whether comb2 hands the combined rows to unpool as 4-byte zero-sentinel words (``cz``) instead of 8-byte tagged
-    pairs (``cmb``): past one row. The rank that owns a cz copy re-arms it itself in the launch that writes it, before
-    any peer can: its xq tasks store the zeros before they raise xqf (every ex1 task polls every xqf flag, ex2 needs
-    ex1's h1, and a comb task puts cz only after it polled its rows' rz from every rank's ex2)."""
-    return int(rows) > 1
+    pairs (``cmb``): past one row, on the MXFP4 experts. The rank that owns a cz copy re-arms it itself in the launch
+    that writes it, before any peer can: its xq tasks store the zeros before they raise xqf (every ex1 task polls every
+    xqf flag, ex2 needs ex1's h1, and a comb task puts cz only after it polled its rows' rz from every rank's ex2). A
+    launch on the BF16 experts (``bf16_experts``) runs no xq task, so it hands the rows over in ``cmb``."""
+    return int(rows) > 1 and not bool(bf16_experts)
 
 
 @triton.constexpr_function
-def row_owner_combine(rows):
+def row_owner_combine(rows, bf16_experts):
     """Whether each row is combined on its owner rank at ``rows`` rows: at 8 and 16 rows rank ``row // (rows / 8)``
     (the row's owner) combines all 4096 pooled columns of its rows (ex2 puts a row's partials to its owner; comb's
-    sums-of-squares exchange is local), instead of each rank combining its owned columns of every row."""
-    return int(rows) in (8, 16)
+    sums-of-squares exchange is local), instead of each rank combining its owned columns of every row. Not on the BF16
+    experts (``bf16_experts``): there each rank's dn puts its owned columns into its own ``rr`` (``moe_bf16``)."""
+    return int(rows) in (8, 16) and not bool(bf16_experts)
 
 
 @triton.constexpr_function

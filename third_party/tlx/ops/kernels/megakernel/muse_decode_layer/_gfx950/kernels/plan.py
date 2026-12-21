@@ -32,6 +32,15 @@ only regions that an earlier stage writes. A CTA then never waits on a task
 that it, or a CTA still behind it, has not reached yet. The rule needs every
 CTA to be resident at once, so a launch must not exceed one CTA per CU.
 
+Launches follow each other without a barrier. Once a rank has put its last
+part of a launch that the other ranks wait for, another rank can end the
+launch and start its next one, which may run another plan (another width or
+kind of layer) whose per-row regions sit elsewhere, and its puts can land on
+this plan's per-row regions. From that point a rank reads and writes only
+fixed and tail regions (:class:`Plan`), which no region of another plan
+overlays: the fixed regions are the same in every plan, and the tail regions
+sit past every plan's other regions.
+
 A kernel takes its plan as the compile-time string :attr:`Plan.key` (the
 plan's canonical JSON), not as the object. Triton's compile hooks serialize
 every compile-time argument to JSON, and the full text keeps the compile

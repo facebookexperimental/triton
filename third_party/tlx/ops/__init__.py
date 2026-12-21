@@ -1965,17 +1965,19 @@ def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0,
     to exchange HIP IPC handles on the CPU. The workspace derives the page size from the cache dtype:
     16 for FP8 E4M3 and 64 for BF16.
 
-    Before graph capture on gfx950, call ``workspace.prepare(layers, caches=..., max_pages=..., shapes=...)``
-    outside capture on every rank. ``layers`` maps layer indices to prepared weights, ``caches`` maps the same
-    indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and ``shapes``
-    gives the decode widths to compile. Every rank must pass the same layer order, layer kinds, cache format,
-    maximum page-table width, and decode widths. The workspace checks agreement before compiling and reserves
-    aligned page-table staging for the actual KV specializations. Preparation also checks that each compiled
-    grid can fit on an otherwise idle device. Call the prepared layers in increasing index order on each rank.
-    The last layer advances the shared mailbox generation. A host validation failure leaves the cursor at the
-    attempted layer. Retry it only if all ranks can still launch that layer together. If a step is abandoned
-    after a launch, stop using that workspace and its captured graphs on every rank. A device wait that reaches
-    its retry limit traps and may require restarting the workers."""
+    Before graph capture on gfx950, call ``workspace.prepare(layers, caches=..., max_pages=..., shapes=...,
+    pre_norm_bf16=False)`` outside capture on every rank. ``layers`` maps layer indices to prepared weights, ``caches``
+    maps the same indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and
+    ``shapes`` gives the decode widths to compile. ``pre_norm_bf16=True`` compiles the last prepared layer with the
+    model's final norm (see ``muse_decode_monokernel``): that layer must have BF16 experts, and every call of it must
+    pass ``pre_norm_bf16=True``. Every rank must pass the same layer order, layer kinds (attention and experts), cache
+    format, maximum page-table width, decode widths and ``pre_norm_bf16``. The workspace checks agreement before
+    compiling and reserves aligned page-table staging for the actual KV specializations. Preparation also checks that
+    each compiled grid can fit on an otherwise idle device. Call the prepared layers in increasing index order on each
+    rank. The last layer advances the shared mailbox generation. A host validation failure leaves the cursor at the
+    attempted layer. Retry it only if all ranks can still launch that layer together. If a step is abandoned after a
+    launch, stop using that workspace and its captured graphs on every rank. A device wait that reaches its retry limit
+    traps and may require restarting the workers."""
     import torch
 
     device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
@@ -2015,10 +2017,13 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
     and gate coefficients: ``alpha1``, ``beta1``, ``pre_gain``, ``alpha2`` (1024,), ``pre_exp_gain`` (4096,),
     ``pen_gain`` (512,), ``post_gain``, ``beta2``, ``in_gain`` (8192,), and FP32 ``cos_sin`` (positions, 64).
     The stored MXFP4 experts ``w13``, ``s13``, ``w2``, ``s2`` are uint8 tensors of shapes
-    (32, 8192, 2048), (32, 8192, 128), (32, 4096, 2048), and (32, 4096, 128). Each rank supplies
-    32 consecutive experts in rank order. All ranks call this in the same order with the TP8 device
-    ``group`` to exchange intermediate-column slices and to gather ``alpha1``, ``beta1``, ``pre_gain`` over all
-    8192 columns and ``pen_gain`` over all 4096. gfx950 uses fixed model constants."""
+    (32, 8192, 2048), (32, 8192, 128), (32, 4096, 2048), and (32, 4096, 128). BF16 experts (Muse Spark Open's
+    first and last layers) are ``w13`` BF16 (32, 8192, 4096), each expert's 4096 gate rows then its 4096 up rows,
+    and ``w2`` BF16 (32, 4096, 4096), with no ``s13`` or ``s2``; the experts' kind follows ``w13``'s dtype. Each rank
+    supplies 32 consecutive experts in rank order. All ranks call this in the same order with the TP8 device
+    ``group`` to exchange intermediate-column slices (BF16 experts: each rank keeps its 512 intermediate columns
+    and its 512 output columns of every expert, 3 GiB a layer) and to gather ``alpha1``, ``beta1``, ``pre_gain``
+    over all 8192 columns and ``pen_gain`` over all 4096. gfx950 uses fixed model constants."""
     import torch
 
     if device is None:
@@ -2044,7 +2049,7 @@ def muse_decode_monokernel_weights(weights, *, full, consts=None, device=None, g
 
 
 def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, seq_lens, cache_loc, page_table, k_cache,
-                           v_cache, cos_sin, out=None, new_stream=None, keep_residual_cols=False):
+                           v_cache, cos_sin, out=None, new_stream=None, keep_residual_cols=False, pre_norm_bf16=False):
     """Run one Muse Spark Open decode layer with one persistent fused kernel launch per rank per call. Forward only.
 
     The gfx950 wrapper can also enqueue PyTorch operations for metadata staging and the mailbox generation.
@@ -2080,6 +2085,11 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     residual columns (T, 1024) for T = 16. Pass the returned residual to the next call unchanged. This ignores
     ``new_stream``. The default returns whole residual rows. gfx950 accepts an explicit ``new_stream=stream`` for whole
     rows because the launch stages the local input columns first. sm100 requires whole residual rows.
+    On gfx950, ``pre_norm_bf16=True`` on the last layer of a workspace prepared with ``pre_norm_bf16=True`` makes
+    ``out`` the model's final norm of the BF16-rounded new residual: ``bf16(rmsnorm(bf16(new_stream)) * in_gain)``
+    in FP32 with eps 1e-5, where that layer's ``in_gain`` holds the final norm's gain (``norm_residual_norm`` with
+    ``pre_norm_bf16``). The sum of squares adds 16 partial sums in a fixed order. It needs whole residual rows.
+    sm100 does not support it (``UnsupportedOp``).
     """
     import torch
 
@@ -2088,6 +2098,8 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     fn, spec = _muse_decode_monokernel_impl(x.device)
     check_inputs(spec, dtype=x.dtype, T=x.shape[0], H=x.shape[1], world=getattr(workspace, "world", None))
     check_backward(spec, x, stream, out, new_stream)
+    if pre_norm_bf16 and not spec.supports_pre_norm_bf16:
+        raise UnsupportedOp(f"tlx.ops.muse_decode_monokernel does not support pre_norm_bf16 on {spec.arch}")
     out = torch.empty_like(x, memory_format=torch.contiguous_format) if out is None else out
     if not keep_residual_cols and new_stream is None:
         new_stream = torch.empty(x.shape, dtype=torch.float32, device=x.device)
@@ -2096,7 +2108,7 @@ def muse_decode_monokernel(x, stream, weights, workspace, layer, *, positions, s
     with torch.cuda.device(x.device):
         if spec.arch == "gfx950":
             return fn(x, stream, out, new_stream, meta, weights, workspace, layer,
-                      keep_residual_cols=keep_residual_cols)
+                      keep_residual_cols=keep_residual_cols, pre_norm_bf16=pre_norm_bf16)
         if keep_residual_cols:
             raise InvalidInput("tlx.ops.muse_decode_monokernel on sm100 expects whole residual rows")
         fn(x, stream, out, new_stream, meta, weights, workspace, layer)

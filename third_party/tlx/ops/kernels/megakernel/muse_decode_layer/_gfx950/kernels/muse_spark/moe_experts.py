@@ -142,9 +142,9 @@ def xq_tasks(rows):
     return int(KSPLIT) * (rp // max(1, rp // int(XQ_GROUPS)))
 
 
-def stages(bases, rows, exr_parts, bf16_experts):
-    """slt, xq, ex1 and ex2, placed by ``bases`` (MXFP4 experts only); where ex1 splits K, exr between them
-    (``exr_parts`` tasks a lane and block)."""
+def stages(bases, rows, exr_parts):
+    """slt, xq, ex1 and ex2, placed by ``bases``; where ex1 splits K, exr between them (``exr_parts`` tasks a lane and
+    block)."""
     from ..plan import Stage, placement
     if not ksplit(rows):
         # Past 2 rows every ex1 CTA builds the union from route itself (:func:`ex1_union`), so there
@@ -701,7 +701,9 @@ def _quantize_tile(out):
 
 
 @triton.jit
-def _xq_quantize(got, ks, pre_gain):
+def xq_norm(got, ks, pre_gain):
+    """K quarter ``ks`` of the polled ``cg`` rows ``got`` (``[G, KSPLIT, K_SLICE / 2]`` BF16 pairs): the RMS norm
+    over the whole pooled row, times the pre-expert gain, FP32 ``(lo, hi)`` ``[G, K_SLICE / 2]`` in ``L_CG_GJ``."""
     G_: tl.constexpr = got.shape[0]
     q = ar(KSPLIT, L_CG_Q)[None, :, None]
     j = ar(K_SLICE // 2, L_CG_J)
@@ -721,6 +723,13 @@ def _xq_quantize(got, ks, pre_gain):
     ghi = pin(tl.broadcast_to(gain_hi[None, :], [G_, K_SLICE // 2]), L_CG_GJ)
     lo = pin(pin(pin(tl.sum(pin(tl.where(mine, lo, 0.0), L_CG), axis=1), L_CG_GJ) * inv, L_CG_GJ) * glo, L_CG_GJ)
     hi = pin(pin(pin(tl.sum(pin(tl.where(mine, hi, 0.0), L_CG), axis=1), L_CG_GJ) * inv, L_CG_GJ) * ghi, L_CG_GJ)
+    return lo, hi
+
+
+@triton.jit
+def _xq_quantize(got, ks, pre_gain):
+    G_: tl.constexpr = got.shape[0]
+    lo, hi = xq_norm(got, ks, pre_gain)
     x = tl.reshape(tl.join(lo, hi), [G_, K_SLICE]).to(tl.bfloat16)
     DL: tl.constexpr = _downcast_layout(G_, K_SLICE)
     packed, scales = _quantize_impl(cvt(x, DL).to(tl.float32))
@@ -751,7 +760,7 @@ def xq_stage(mb, task, pre_gain):
     q = ar(KSPLIT, L_CG_Q)[None, :, None]
     j = ar(K_SLICE // 2, L_CG_J)
     pair = q * (K_SLICE // 2) + j[None, None, :]
-    if comb_in_cz(R):
+    if comb_in_cz(R, bf16_experts=False):
         # Re-arm this rank's zero-sentinel cz words of the launch (pooled pairs 512 ks .. of the group's rows) while
         # waiting for cg: raise_flag's vmcnt wait lands them before xqf, so before any rz put (ex2 runs after ex1,
         # which polls every xqf flag), so before any comb task's cz put to this rank.
@@ -1590,7 +1599,7 @@ def _ex2_compute_picked(mb, task, loads, a, picks_smem, k: tl.constexpr, RANK: t
     # view), not loaded as a row and converted.
     if direct_row_owner_puts(schedule.rows(mb.plan)):
         _ex2_put_row_owner_direct(mb, blk, even, odd, picks_smem, k, RANK)
-    elif row_owner_combine(schedule.rows(mb.plan)):
+    elif row_owner_combine(schedule.rows(mb.plan), bf16_experts=False):
         _ex2_put_row_owner(mb, blk, even, odd, picks_smem, k, RANK)
     else:
         pick2 = local_load(tlx.local_trans(tlx.local_slice(picks_smem, [k, 0], [1, M_DUP]), (1, 0)), L_EP2)
@@ -1729,7 +1738,7 @@ def ex2_finish(mb, task, loads, expert, union, w2, w2s, stride_we, stride_se, st
     BY_READINESS: tl.constexpr = slots_by_readiness(R)
     # The ``R > 1`` tests below are ``widths.partials_in_rz``: past one row every form puts the partials as ``rz``
     # words, at one row as ``rr`` pairs.
-    tl.static_assert(partials_in_rz(R) == (R > 1))
+    tl.static_assert(partials_in_rz(R, bf16_experts=False) == (R > 1))
     tiles = (loads, )
     for k in tl.static_range(1, A):
         if BY_READINESS:

@@ -216,9 +216,9 @@ def _x4_poll_group(G, RP):
 
 
 @triton.jit
-def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
+def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr, ONE_POLL: tl.constexpr = False):
     """Poll BF16 rows ``0 .. R - 1``, values ``k0 .. k0 + KS - 1`` of each, into LDS for :func:`gemv`, in one round
-    trip per group of rows.
+    trip per group of rows (``ONE_POLL``: two groups in one).
 
     ``region`` holds each row as BF16 pairs; ``k0`` and ``KS`` are even.
 
@@ -240,12 +240,22 @@ def load_rows(mb, region: tl.constexpr, k0, KS: tl.constexpr, R: tl.constexpr):
     # multi-row GEMV read them.
     words = _word_rows_smem(RP, KP)
     row = tl.minimum(p // (KP * 16), R - 1)
-    got = mb.poll_pinned(region, row * stride + pair, LANES)
-    _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
-    for g in tl.static_range(1, RP // G):
-        row = tl.minimum(g * G + p // (KP * 16), R - 1)
-        more = mb.poll_pinned(region, row * stride + pair, LANES)
-        _store_word_rows(words, tl.where(at < KS // 2, more, 0), g, G, RP, KP)
+    if ONE_POLL and RP // G == 2:
+        # Both row groups in one poll asm: every load issues before the first wait (one round trip, not two; the
+        # same words). Group 1's rows are group 0's plus G (R == RP: no clamp), so its pairs are group 0's plus G
+        # rows; their addresses come from a second base (``Mailbox.poll2_rows``), not from G more 64-bit pointers a
+        # thread.
+        tl.static_assert(R == RP)
+        got, more = mb.poll2_rows(region, row * stride + pair, G * stride, LANES)
+        _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
+        _store_word_rows(words, tl.where(at < KS // 2, more, 0), 1, G, RP, KP)
+    else:
+        got = mb.poll_pinned(region, row * stride + pair, LANES)
+        _store_word_rows(words, tl.where(at < KS // 2, got, 0), 0, G, RP, KP)
+        for g in tl.static_range(1, RP // G):
+            row = tl.minimum(g * G + p // (KP * 16), R - 1)
+            more = mb.poll_pinned(region, row * stride + pair, LANES)
+            _store_word_rows(words, tl.where(at < KS // 2, more, 0), g, G, RP, KP)
     barrier()
     return _bf16_rows_view(words, RP, KP)
 
