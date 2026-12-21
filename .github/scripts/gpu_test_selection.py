@@ -19,7 +19,7 @@ BUMP_PREFIX = "scratch/meta-llvm-bump/"
 WORKFLOW = ".github/workflows/gpu-tests.yml"
 # Skipped in every run. Runs for fork PRs get no repository variables, so GPU_CI_SKIP_PLATFORMS cannot stop a
 # platform there.
-PAUSED_PLATFORMS = ("b200", )
+PAUSED_PLATFORMS = ("b200", "mi300")
 
 KERNEL_PREFIXES = ("third_party/tlx/tutorials/", "third_party/tlx/ops/")
 

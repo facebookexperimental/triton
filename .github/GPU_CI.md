@@ -34,7 +34,8 @@ platform's jobs then show as skipped, and new runs do not queue on its runners;
 cancel runs already queued. Runs for pull requests from forks get no repository
 variables, so the variable does not stop the platform there. To stop it in every
 run, also add it to `PAUSED_PLATFORMS` in `scripts/gpu_test_selection.py`. B200
-is paused both ways while its runner is offline (#5032).
+is paused both ways while its runner is offline (#5032). MI300 is paused here while its only runner
+hangs on ordinary test runs and waits for AMD to fix the host.
 
 Closing a PR cancels its GPU tests run.
 `workflows/gpu-tests-cancel-on-close.yml` runs when a PR closes and joins the
