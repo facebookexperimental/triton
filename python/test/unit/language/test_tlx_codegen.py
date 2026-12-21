@@ -7182,8 +7182,13 @@ def test_fence_async_shared_amd(target):
     compiled = _compile_fence_async_shared(target)
     assert len(re.findall(r"amdg\.fence_async_shared\b", compiled.asm["ttgir"])) == 1
     gfx1250 = target is GFX1250
-    assert compiled.asm["amdgcn"].count("ds_or_b32") == (1 if gfx1250 else 0)
+    asm = compiled.asm["amdgcn"]
+    assert asm.count("ds_or_b32") == (1 if gfx1250 else 0)
     assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+    if gfx1250:
+        # The wave drains its LDS store before it reaches the barrier.
+        fence = asm.index("ds_or_b32")
+        assert asm.index("ds_store") < fence < asm.index("s_wait_dscnt", fence) < asm.index("s_barrier_signal -1")
 
 
 def test_fence_async_shared_cluster_amd_rejected():
