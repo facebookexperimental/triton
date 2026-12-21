@@ -11,6 +11,7 @@
 #include "unittest/Util/ScopedAllowNpot.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Signals.h"
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <set>
 
