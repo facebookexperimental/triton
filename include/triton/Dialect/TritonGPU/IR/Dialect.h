@@ -436,6 +436,13 @@ ArrayRef<T> dropPipeliningDim(ArrayRef<T> shape, Attribute layout) {
 int64_t getAllocationElems(Attribute layout, ArrayRef<int64_t> shape,
                            ArrayRef<int64_t> allocShape = {});
 
+// Returns the bytes of shared memory per CTA that hold numElems elements, as
+// counted by getAllocationElems. This includes padding introduced by padded
+// shared layouts. For a partitioned layout, the result is the size of one
+// partition buffer.
+int64_t getAllocationBytes(Attribute layout, int64_t numElems,
+                           unsigned elementBitWidth);
+
 // Returns whether a shared allocation holds the footprint of its layout, which
 // is built on allocShape rounded up to pow2. A tile that
 // getNpotDenseSharedLayout accepts holds it exactly.

@@ -33,23 +33,26 @@ unsigned getNumPartitions(ttg::MemDescType ty) {
   return partitioned ? partitioned.getNumPartitions() : 1;
 }
 
-// Keep this calculation in sync with MemDescReinterpretOp::verify. The
-// physical allocation is described by the layout-ranked suffix; leading
-// dimensions represent repeated pipeline copies of that layout. For a
-// partitioned encoding the result is the storage of one partition.
+// Keep this calculation in sync with MemDescReinterpretOp::verify. Shared
+// memory includes the padding of a padded layout. For a partitioned encoding
+// the result is the storage of one partition.
 int64_t getMemDescStorageBits(ttg::MemDescType ty) {
+  if (isa<ttg::SharedMemorySpaceAttr>(ty.getMemorySpace())) {
+    int64_t numElems =
+        ttg::getAllocationElems(ty.getEncoding(), ty.getAllocShape());
+    return 8 * ttg::getAllocationBytes(ty.getEncoding(), numElems,
+                                       ty.getElementTypeBitWidth());
+  }
+  // The layout-ranked suffix describes the tensor-memory allocation; leading
+  // dimensions represent repeated pipeline copies of that layout.
   auto rank = cast<ttg::LayoutEncodingTrait>(ty.getEncoding()).getRank();
   auto shape = ty.getAllocShape().take_back(rank);
-  LinearLayout layout = ttg::isPaddedEncoding(ty.getEncoding())
-                            ? ttg::paddedLinearLayout(shape, ty.getEncoding())
-                            : ttg::toLinearLayout(shape, ty.getEncoding());
+  LinearLayout layout = ttg::toLinearLayout(shape, ty.getEncoding());
   int64_t numLayoutCopies = 1;
   for (int64_t dim : ty.getAllocShape().drop_back(rank))
     numLayoutCopies *= dim;
-  auto *ctx = ty.getContext();
-  bool isSharedMemory = isa<ttg::SharedMemorySpaceAttr>(ty.getMemorySpace());
-  auto dim = StringAttr::get(ctx, isSharedMemory ? "offset" : "col");
-  return numLayoutCopies * layout.getInDimSize(dim) *
+  auto col = StringAttr::get(ty.getContext(), "col");
+  return numLayoutCopies * layout.getInDimSize(col) *
          ty.getElementTypeBitWidth();
 }
 

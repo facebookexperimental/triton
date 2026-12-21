@@ -1002,12 +1002,27 @@ LogicalResult MemDescReinterpretOp::verify() {
   auto dstShape = dropPipeliningDim(dstTy.getShape(), dstEnc);
   int64_t srcStages = product(srcTy.getShape().drop_back(srcShape.size()));
   int64_t dstStages = product(dstTy.getShape().drop_back(dstShape.size()));
-  if (dstStride * dstStages > srcStride * srcStages)
+  auto getFootprint = [&](MemDescType ty, const LinearLayout &allocation,
+                          uint64_t stride, int64_t stages) -> uint64_t {
+    Attribute encoding = ty.getEncoding();
+    if (!isPaddedEncoding(encoding))
+      return stride * stages;
+    // The offset dimension addresses one partition.
+    int64_t numElems = stages * allocation.getInDimSize(addressDim);
+    if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
+      numElems *= partitioned.getNumPartitions();
+    return getAllocationBytes(encoding, numElems, ty.getElementTypeBitWidth());
+  };
+  uint64_t srcFootprint =
+      getFootprint(srcTy, srcAllocation, srcStride, srcStages);
+  uint64_t dstFootprint =
+      getFootprint(dstTy, dstAllocation, dstStride, dstStages);
+  if (dstFootprint > srcFootprint)
     return emitError() << "result "
                        << (srcIsTmem ? "tensor-memory column" : "shared-memory")
-                       << " footprint (" << dstStride * dstStages
+                       << " footprint (" << dstFootprint
                        << (srcIsTmem ? " columns" : " bytes")
-                       << ") exceeds the source view (" << srcStride * srcStages
+                       << ") exceeds the source view (" << srcFootprint
                        << (srcIsTmem ? " columns)" : " bytes)");
 
   // A complete layout tile, including a slice only along the pipeline

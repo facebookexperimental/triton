@@ -115,11 +115,12 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.th
 #padded_shared = #ttg.padded_shared<[128:+16] {offset = [[0, 1], [0, 2], [1, 0], [2, 0], [4, 0], [8, 0], [0, 4], [0, 8], [16, 0], [32, 0], [64, 0], [128, 0]], block = []}>
 #smem = #ttg.shared_memory
 
+// CHECK: #[[$PADDED_SPAN:.+]] = #ttg.padded_shared<[128:+16]
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: @padded_alias_chosen_by_physical_span
   tt.func @padded_alias_chosen_by_physical_span() {
     // CHECK: %[[BACKING:.*]] = ttg.local_alloc
-    // CHECK-SAME: !ttg.memdesc<1x256x16xbf16
+    // CHECK-SAME: !ttg.memdesc<1x256x16xbf16, #[[$PADDED_SPAN]],
     %0 = ttg.local_alloc : () -> !ttg.memdesc<1x256x16xbf16, #plain_shared, #smem, mutable>
     // CHECK-NOT: tlx.local_alias
     // CHECK: ttg.memdesc_reinterpret %[[BACKING]]
@@ -145,6 +146,31 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.t
     // CHECK-SAME: !ttg.memdesc<2x128x16xf16, [[ENC:#[^,]+]],
     // CHECK-SAME: -> !ttg.memdesc<2x128x16xbf16, [[ENC]],
     %1 = tlx.local_alias %0 : !ttg.memdesc<2x128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<2x128x16xbf16, #partitioned, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// An alias with a different partition layout and element width becomes a view
+// of the original allocation.
+#a_piece = #ttg.padded_shared<[256:+16] {order = [2, 1, 0], shape = [2, 64, 128]}>
+#a_partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 1, partitionLayout = #a_piece}>
+#c_piece = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [64, 128]}>
+#c_partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #c_piece}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @partitioned_alias_different_layouts
+  tt.func @partitioned_alias_different_layouts() {
+    // CHECK: %[[BACKING:.*]] = ttg.local_alloc : () -> !ttg.memdesc<4x2x128x128xi8, [[A_ENC:#[^,]+]],
+    // CHECK-NOT: ttg.local_alloc
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<4x2x128x128xi8, #a_partitioned, #smem, mutable>
+    // CHECK-NOT: tlx.local_alias
+    // CHECK: ttg.memdesc_reinterpret %[[BACKING]] {tlx.storage_alias_view}
+    // CHECK-SAME: !ttg.memdesc<4x2x128x128xi8, [[A_ENC]],
+    // CHECK-SAME: -> !ttg.memdesc<4x128x128xbf16,
+    %1 = tlx.local_alias %0 : !ttg.memdesc<4x2x128x128xi8, #a_partitioned, #smem, mutable> -> !ttg.memdesc<4x128x128xbf16, #c_partitioned, #smem, mutable>
     tt.return
   }
 }
