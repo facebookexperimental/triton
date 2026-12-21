@@ -332,7 +332,7 @@ def ensure_candidate_pr(repo, candidate, platforms):
     base = github_json(f'repos/{repo}/commits/{quote(target, safe="")}')['sha']
     old = read_manifest(repo, path, base)
     if old['llvm_hash'] == sha and old['build_number'] >= build:
-        print(f'{target} already selects this bundle', flush=True)
+        print(f"{target} {kind} already selects bundle {sha[:8]} build {build}; no draft PR needed", flush=True)
         return None
     # Branches created before proposals were keyed this way also end in the base commit.
     prefix = '' if target == 'main' else f'{candidate_line(target)}/'
@@ -362,6 +362,14 @@ def ensure_candidate_pr(repo, candidate, platforms):
     return {'url': pull['html_url'], 'old': old['llvm_hash']}
 
 
+def _failure_detail(error):
+    # INVARIANT: keep the gh stderr text intact; callers match on its HTTP status.
+    if isinstance(error, subprocess.CalledProcessError):
+        call = error.cmd[2] if error.cmd and len(error.cmd) > 2 else 'gh api'
+        return f'{call}: {error.stderr}'
+    return str(error)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('action', choices=['publish', 'handoff'])
@@ -384,7 +392,7 @@ def main():
             except BundleNotReady:
                 raise
             except Exception as error:
-                detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                detail = _failure_detail(error)
                 print(f"{candidate['target']} {candidate['kind']} candidate PR failed: {detail}", flush=True)
                 failures.append(f"{candidate['target']} {candidate['kind']}")
                 pr = {'url': None}
@@ -393,7 +401,7 @@ def main():
         except BundleNotReady as error:
             print(error, flush=True)
         except Exception as error:
-            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+            detail = _failure_detail(error)
             print(f"{candidate['target']} {candidate['kind']} handoff failed: {detail}", flush=True)
             failures.append(f"{candidate['target']} {candidate['kind']}")
     if failures:
