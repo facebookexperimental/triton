@@ -9,6 +9,7 @@ forward-kernel experiments.
 """
 
 import math
+import os
 import warnings
 
 import torch
@@ -3791,8 +3792,28 @@ def _attn_fwd_pingpong(
     _pp_store(Out, o_off, offs_mm, stride_om, stride_ok, acc0, acc1, acc2, acc3, l_i, mma)
 
 
+# The persistent ping-pong forward serves causal inference at N = 1024 (D128), where the cluster kernel's
+# per-tile start-up (about 10 us of a 128-row tile's time) is largest; noncausal stays on the cluster kernel,
+# whose steady-state loop is faster.
 # One persistent ping-pong workgroup per CU.
 _PP_NUM_CTAS = 256
+# Default off. Set to 1 to route causal N = 1024 inference to the ping-pong forward. Its 32-key P halves and
+# exact reciprocal give different output bits than the cluster kernel, so enabling it needs code-owner approval.
+_NONBITWISE_PINGPONG_ENV = "TLX_OPS_NONBITWISE_FLASH_ATTN_PINGPONG"
+
+
+def _pingpong_eligible(q, k, v, sm_scale, causal, kw, return_lse):
+    B, H, N, D = q.shape
+    if os.environ.get(_NONBITWISE_PINGPONG_ENV, "") != "1":
+        return False
+    if return_lse or kw or not causal or D != 128 or N != 1024 or q.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if not sm_scale > 0 or q.stride(3) != 1 or k.stride(3) != 1 or v.stride(3) != 1:
+        return False
+    units = N // 512 * H * B
+    if units % 8 != 0 or units < _PP_NUM_CTAS:
+        return False
+    return not any(_needs_i64_offsets((B, H, N, D), t.stride(), 256) for t in (q, k, v))
 
 
 def _flash_attn_pingpong(q, k, v, sm_scale, causal):
@@ -3816,6 +3837,8 @@ def flash_attn_cluster_pipeline(
     **kw,
 ):
     _validate_cluster_inputs(q, k, v)
+    if _pingpong_eligible(q, k, v, sm_scale, causal, kw, _return_lse):
+        return _flash_attn_pingpong(q, k, v, sm_scale, causal)
     B, H, N_CTX, D = q.shape
     use_short_causal_defaults = (causal and D == 128 and N_CTX <= 1024 and N_CTX % 128 == 0 and "BLOCK_M" not in kw
                                  and "BLOCK_N" not in kw and kw.get("num_warps", 4) == 4

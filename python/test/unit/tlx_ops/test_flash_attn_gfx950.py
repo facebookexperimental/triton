@@ -759,6 +759,22 @@ def test_flash_attn_gfx950_short_ragged_inference(context):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="requires a gfx950 GPU")
+def test_flash_attn_gfx950_pingpong_causal_inference(monkeypatch):
+    from triton.tlx.ops import flash_attn
+    from triton.tlx.ops.kernels.flash_attn import gfx950
+
+    torch.manual_seed(7)
+    q, k, v = (torch.randn(16, 16, 1024, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3))
+    monkeypatch.delenv("TLX_OPS_NONBITWISE_FLASH_ATTN_PINGPONG", raising=False)
+    assert not gfx950._pingpong_eligible(q, k, v, 128**-0.5, True, {}, False)
+    monkeypatch.setenv("TLX_OPS_NONBITWISE_FLASH_ATTN_PINGPONG", "1")
+    assert gfx950._pingpong_eligible(q, k, v, 128**-0.5, True, {}, False)
+    out = flash_attn(q, k, v, causal=True)
+    reference = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True)
+    torch.testing.assert_close(out.float(), reference, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="requires a gfx950 GPU")
 def test_flash_attn_gfx950_keeps_inference_only_shapes():
     from triton.tlx.ops import flash_attn
 
