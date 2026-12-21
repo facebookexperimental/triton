@@ -26,9 +26,10 @@ SmallVector<int, 2> DecomposeScaledBlocked::getTransposeOrder(int rank) {
 LogicalResult
 DecomposeScaledBlocked::matchAndRewrite(DotScaledOp scaledDotOp,
                                         PatternRewriter &rewriter) const {
-  if (isa_and_nonnull<MmaEncodingTrait>(
+  if (!isa_and_nonnull<BlockedEncodingAttr>(
           scaledDotOp.getResult().getType().getEncoding()))
-    return failure();
+    return rewriter.notifyMatchFailure(scaledDotOp,
+                                       "expected blocked result encoding");
 
   // Types
   auto computeType = getComputeType(scaledDotOp.getAElemType(),
