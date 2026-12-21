@@ -2174,10 +2174,10 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
 }
 
 //===----------------------------------------------------------------------===//
-// LdsWriteDrainOp
+// FenceAsyncSharedOp
 //===----------------------------------------------------------------------===//
 
-def LdsWriteDrainOp : TT_AMDGPU_Op<"lds_write_drain"> {
+def FenceAsyncSharedOp : TT_AMDGPU_Op<"fence_async_shared"> {
   let summary = "Make this wave's earlier LDS writes visible to async copies";
   let description = [{
     On gfx1250, make the issuing wave's earlier LDS writes visible to
@@ -2186,6 +2186,12 @@ def LdsWriteDrainOp : TT_AMDGPU_Op<"lds_write_drain"> {
     copy. This op does not replace that barrier.
 
     On other AMD targets, this op has no effect.
+
+    This op is the AMD counterpart of `ttng.fence_async_shared`, but it is
+    narrower. It orders only DS writes before asynchronous reads of LDS, such
+    as TDM stores. It does not order asynchronous writes to LDS, such as TDM
+    loads, with DS accesses, and it has no cluster scope. Membar and fence
+    insertion do not handle it as they handle `ttng.fence_async_shared`.
   }];
   let assemblyFormat = "attr-dict";
 }

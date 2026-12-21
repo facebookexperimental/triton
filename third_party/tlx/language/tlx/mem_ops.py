@@ -2432,13 +2432,14 @@ def fence(scope: tl.constexpr, _semantic=None) -> None:
     stores: call it in every wave that wrote shared memory, before the barrier
     that orders those writes with the TDM store. It is needed on gfx1250,
     where the TDM store can otherwise read stale data, and lowers to nothing
-    on other AMD targets.
+    on other AMD targets. Unlike the NVIDIA fence, it does not order TDM
+    loads with shared-memory accesses.
     """
     scope = tl._unwrap_if_constexpr(scope)
     arch = _semantic.builder.options.arch
     is_amd = isinstance(arch, str) and arch.startswith("gfx")
     if is_amd and scope == "async_shared":
-        _semantic.builder.create_amd_lds_write_drain()
+        _semantic.builder.create_amd_fence_async_shared()
     elif is_amd and scope == "async_shared_cluster":
         raise ValueError("fence scope 'async_shared_cluster' is not supported on AMD targets")
     elif scope in ("async_shared", "async_shared_cluster"):

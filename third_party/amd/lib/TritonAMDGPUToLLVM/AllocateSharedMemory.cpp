@@ -42,17 +42,18 @@ struct AllocateAMDGPUSharedMemory
 
     mlir::triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
     if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::CDNA5)
-      reserveLdsWriteDrainScratch(mod, allocation.getSharedMemorySize());
+      reserveFenceAsyncSharedScratch(mod, allocation.getSharedMemorySize());
   }
 
 private:
-  static void reserveLdsWriteDrainScratch(ModuleOp mod, size_t sharedBytes) {
-    Operation *drain = nullptr;
-    mod.walk([&](triton::amdgpu::LdsWriteDrainOp op) {
-      drain = op;
+  static void reserveFenceAsyncSharedScratch(ModuleOp mod,
+                                             size_t sharedBytes) {
+    Operation *fence = nullptr;
+    mod.walk([&](triton::amdgpu::FenceAsyncSharedOp op) {
+      fence = op;
       return WalkResult::interrupt();
     });
-    if (!drain)
+    if (!fence)
       return;
     Builder builder(mod.getContext());
     constexpr size_t bytesPerLane = 4;
@@ -62,9 +63,10 @@ private:
     SmallVector<SharedMemoryReservation> reservations;
     if (offset > sharedBytes)
       reservations.push_back(
-          {"alignment", sharedBytes, offset - sharedBytes, drain});
-    reservations.push_back({"lds_write_drain", offset, scratchBytes, drain});
-    mod->setAttr(triton::amdgpu::kLdsWriteDrainOffsetAttrName,
+          {"alignment", sharedBytes, offset - sharedBytes, fence});
+    reservations.push_back(
+        {"fence_async_shared", offset, scratchBytes, fence});
+    mod->setAttr(triton::amdgpu::kFenceAsyncSharedScratchOffsetAttrName,
                  builder.getI32IntegerAttr(offset));
     mod->setAttr("ttg.shared",
                  builder.getI32IntegerAttr(offset + scratchBytes));

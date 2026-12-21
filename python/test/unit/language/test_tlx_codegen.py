@@ -7180,7 +7180,7 @@ def _compile_fence_async_shared(target, scope="async_shared"):
 def test_fence_async_shared_amd(target):
     """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
     compiled = _compile_fence_async_shared(target)
-    assert len(re.findall(r"amdg\.lds_write_drain\b", compiled.asm["ttgir"])) == 1
+    assert len(re.findall(r"amdg\.fence_async_shared\b", compiled.asm["ttgir"])) == 1
     gfx1250 = target is GFX1250
     assert compiled.asm["amdgcn"].count("ds_or_b32") == (1 if gfx1250 else 0)
     assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)

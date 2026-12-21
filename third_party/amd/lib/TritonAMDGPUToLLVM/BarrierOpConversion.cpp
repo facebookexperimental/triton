@@ -128,16 +128,16 @@ struct ReadBarrierPhaseOpConversion
   }
 };
 
-struct LdsWriteDrainOpConversion
-    : public ConvertOpToLLVMPattern<triton::amdgpu::LdsWriteDrainOp> {
-  LdsWriteDrainOpConversion(LLVMTypeConverter &typeConverter,
-                            const mlir::triton::AMD::TargetInfo &targetInfo,
-                            PatternBenefit benefit)
+struct FenceAsyncSharedOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::FenceAsyncSharedOp> {
+  FenceAsyncSharedOpConversion(LLVMTypeConverter &typeConverter,
+                               const mlir::triton::AMD::TargetInfo &targetInfo,
+                               PatternBenefit benefit)
       : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
   }
 
   LogicalResult
-  matchAndRewrite(triton::amdgpu::LdsWriteDrainOp op, OpAdaptor,
+  matchAndRewrite(triton::amdgpu::FenceAsyncSharedOp op, OpAdaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (targetInfo.getISAFamily() != triton::amdgpu::ISAFamily::CDNA5) {
       rewriter.eraseOp(op);
@@ -146,11 +146,11 @@ struct LdsWriteDrainOpConversion
     Location loc = op.getLoc();
     auto mod = op->getParentOfType<ModuleOp>();
     auto offsetAttr = mod->getAttrOfType<IntegerAttr>(
-        triton::amdgpu::kLdsWriteDrainOffsetAttrName);
+        triton::amdgpu::kFenceAsyncSharedScratchOffsetAttrName);
     auto globalSmem = mod.lookupSymbol<LLVM::GlobalOp>("global_smem");
     if (!offsetAttr || !globalSmem)
       return op.emitOpError("requires shared memory allocation to reserve "
-                            "the drain scratch area");
+                            "the fence scratch area");
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     // The scratch offset is relative to global_smem, not the callee's LDS base.
     Value base = LLVM::AddressOfOp::create(rewriter, loc, globalSmem);
@@ -186,6 +186,7 @@ void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
   patterns.add<InitBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit);
   patterns.add<ReadBarrierPhaseOpConversion>(typeConverter, benefit);
-  patterns.add<LdsWriteDrainOpConversion>(typeConverter, targetInfo, benefit);
+  patterns.add<FenceAsyncSharedOpConversion>(typeConverter, targetInfo,
+                                             benefit);
 }
 } // namespace mlir::triton::AMD
