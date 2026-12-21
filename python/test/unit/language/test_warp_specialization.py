@@ -69,6 +69,19 @@ def test_warp_specialize_pipeline_flag_precedence(use_meta_ws, use_semaphores, u
     assert _select_ws_pipeline(100, use_meta_ws, use_semaphores, use_nvws_meta) == expected
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="NVWS-meta requires Blackwell")
+def test_warp_specialize_nvws_meta_reject_multi_cta(monkeypatch):
+
+    @triton.jit
+    def kernel(out, n):
+        for i in tl.range(n, warp_specialize=True):
+            tl.store(out + i, i)
+
+    monkeypatch.setenv("TRITON_NVWS_USE_META", "1")
+    with pytest.raises(ValueError, match="num_ctas > 1 is not supported with NVWS-meta AutoWS"):
+        kernel.warmup(torch.int32, 16, num_ctas=2, grid=(1, ))
+
+
 @pytest.mark.skipif(is_hip(), reason="warp specialization is not supported on hip devices")
 @pytest.mark.skipif(not is_hopper_or_blackwell(), reason="Requires Hopper or Blackwell")
 @pytest.mark.disable_warmup(reason="compiles an explicit IR fixture rather than a JIT launch")

@@ -9,7 +9,6 @@
 // RUN: triton-opt %t/observer.mlir -split-input-file -allow-unregistered-dialect --nvws-insert-semas=num-stages=2 --nvws-semaphore-optimize=num-stages=2 --nvws-assign-semaphore-stage-phase --nvws-lower-semaphore=num-stages=2 -cse | FileCheck %t/observer.mlir --check-prefix=LOWER
 // RUN: triton-opt %t/observer.mlir -split-input-file -allow-unregistered-dialect --nvws-insert-semas=num-stages=2 --nvws-semaphore-optimize=num-stages=2 --nvws-assign-semaphore-stage-phase --nvws-lower-semaphore=num-stages=2 --tritongpu-partition-loops | FileCheck %t/observer.mlir --check-prefix=PARTITION
 // RUN: triton-opt %t/insert_allocas.mlir -split-input-file -allow-unregistered-dialect --nvws-insert-allocas | FileCheck %t/insert_allocas.mlir --check-prefix=SMEM --implicit-check-not=nvws.semaphore.
-// RUN: env NVWS_USE_SSA_TMEM=1 triton-opt %t/insert_allocas.mlir -split-input-file -allow-unregistered-dialect --nvws-insert-allocas | FileCheck %t/insert_allocas.mlir --check-prefix=TMEM --implicit-check-not=nvws.semaphore.
 // RUN: triton-opt %t/insert_allocas_sourceful_tmem.mlir -allow-unregistered-dialect --nvws-insert-allocas | FileCheck %t/insert_allocas_sourceful_tmem.mlir
 // RUN: triton-opt %t/pack_epilogue_slices.mlir --nvws-pack-epilogue-slices | FileCheck %t/pack_epilogue_slices.mlir
 // RUN: triton-opt %t/order_buffer_groups.mlir --nvws-order-buffer-groups | FileCheck %t/order_buffer_groups.mlir
@@ -1415,17 +1414,15 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  // TMEM-LABEL: tt.func @rank1_fp_ssa_uses_tmem_alloca
-  // TMEM: [[TMEM_BUF:%.*]] = ttng.tmem_alloc : () -> !ttg.memdesc<128x1xf32
-  // TMEM: tt.expand_dims {{.*}} {axis = 1 : i32, loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>}
-  // TMEM: ttng.tmem_store {{.*}}, [[TMEM_BUF]],
-  // TMEM: [[TMEM_LOAD:%.*]], {{.*}} = ttng.tmem_load [[TMEM_BUF]]
-  // TMEM: [[TMEM_RESHAPED:%.*]] = tt.reshape [[TMEM_LOAD]] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>}
-  // TMEM: [[TMEM_VALUE:%.*]] = ttg.convert_layout [[TMEM_RESHAPED]]
-  // TMEM: "use"([[TMEM_VALUE]]) {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>}
-  tt.func @rank1_fp_ssa_uses_tmem_alloca(%lb: i32, %ub: i32, %step: i32) {
+  // SMEM-LABEL: tt.func @rank1_fp_ssa_uses_smem_alloca
+  tt.func @rank1_fp_ssa_uses_smem_alloca(%lb: i32, %ub: i32, %step: i32) {
+    // SMEM: [[BUF:%.*]] = ttg.local_alloc : () -> !ttg.memdesc<128xf32
     scf.for %i = %lb to %ub step %step : i32 {
+      // SMEM: [[VALUE:%.*]] = "producer"()
       %v = "producer"() {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>} : () -> tensor<128xf32, #blocked>
+      // SMEM: ttg.local_store [[VALUE]], [[BUF]] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>}
+      // SMEM: [[LOAD:%.*]] = ttg.local_load [[BUF]] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>}
+      // SMEM: "use"([[LOAD]])
       "use"(%v) {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : (tensor<128xf32, #blocked>) -> ()
       scf.yield
     } {tt.warp_specialize, ttg.partition = array<i32: 0, 1>, ttg.partition.stages = [0 : i32, 1 : i32], ttg.warp_specialize.tag = 0 : i32}

@@ -1062,6 +1062,8 @@ class CUDABackend(BaseBackend):
             if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
                 raise ValueError("Clustered AutoWS is not supported with NVWS semaphores")
             if ws_pipeline == "meta_nvws":
+                if opt.num_ctas > 1 and not mod.get_bool_attr("tlx.has_warp_spec_ops"):
+                    raise ValueError("num_ctas > 1 is not supported with NVWS-meta AutoWS")
                 if opt.pingpongAutoWS:
                     warnings.warn("pingpongAutoWS is ignored by NVWS-meta", stacklevel=2)
                 if opt.generate_subtiled_region or knobs.nvidia.generate_subtiled_region:
