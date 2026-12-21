@@ -53,6 +53,7 @@ class OpSpec:
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
+    launch_plan_impl: Optional[str] = None  # "module:attr" returning a LaunchPlan, where one exists
 
     def __str__(self) -> str:
         return f"{self.op}/{self.arch} ({self.variant})"
@@ -76,6 +77,14 @@ _ROW_DIMS = frozenset({"T", "D"})
 def _linear_rowscale_accepts(d):
     # TMA needs 16-byte rows (K, N multiples of 8); x and the weight ring share one CTA's shared memory.
     return 0 < d["K"] <= 512 and d["K"] % 8 == 0 and d["N"] > 0 and d["N"] % 8 == 0
+
+
+def _tma_mm_accepts(d):
+    # Shared by sm100 and sm107. TMA needs nonzero 16-byte-aligned descriptor row strides, unit inner strides and
+    # 16-byte-aligned bases. Checked against the real strides, not M/N/K: a column-major operand is fed to its
+    # descriptor transposed, which moves the constraint to another dim.
+    return (all(s > 0 and s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"])
+            and all(s == 1 for s in d["inner_strides"]) and all(p % 16 == 0 for p in d["base_ptrs"]))
 
 
 def _qk_norm_rope_kv_cache_accepts(d):
@@ -193,10 +202,7 @@ CATALOG: tuple[OpSpec, ...] = (
         invariant_vocab=_GEMM_DIMS,
         enforces_invariance=True,
         dtypes=_FP16,
-        # TMA needs 16-byte-aligned descriptor row strides. Checked against the
-        # real strides, not M/N/K: a column-major operand is fed to its
-        # descriptor transposed, which moves the constraint to another dim.
-        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        accepts=_tma_mm_accepts,
         requires=frozenset({"tma", "tmem"}),
         # The heuristic config trails the tuned space (up to ~4x on small shapes,
         # ~5% on 784x3272x147456), so default to the tuned configs; callers opt
@@ -211,7 +217,7 @@ CATALOG: tuple[OpSpec, ...] = (
         invariant_vocab=_GEMM_DIMS,
         enforces_invariance=True,
         dtypes=_FP16,
-        accepts=lambda d: all(s * d["elem_bytes"] % 16 == 0 for s in d["row_strides"]),
+        accepts=_tma_mm_accepts,
         requires=frozenset({"tma", "tmem"}),
         default_space="full",
     ),
@@ -411,6 +417,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="persistent_tdm",
         impl="triton.tlx.ops.kernels.mm_mxfp.gfx1250:mm_mxfp",
+        launch_plan_impl="triton.tlx.ops.kernels.mm_mxfp.gfx1250:_mm_mxfp_launch_plan",
         invariant_vocab=_GEMM_DIMS,
         dtypes=frozenset({"float8_e4m3fn"}),
         # TDM descriptors need 16-byte-aligned bases; row strides follow from
@@ -473,6 +480,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="persistent_tdm",
         impl="triton.tlx.ops.kernels.grouped_gemm.gfx1250:grouped_gemm",
+        launch_plan_impl="triton.tlx.ops.kernels.grouped_gemm.gfx1250:_grouped_gemm_launch_plan",
         invariant_vocab=_GROUPED_GEMM_DIMS,
         dtypes=frozenset({"float16"}),
         # TDM descriptors need 16-byte-aligned bases; canonical row strides
@@ -859,6 +867,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="tdm_pipelined",
         impl="triton.tlx.ops.kernels.flash_attn.gfx1250:flash_attn",
+        launch_plan_impl="triton.tlx.ops.kernels.flash_attn.gfx1250:_flash_attn_launch_plan",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_FP16,
         accepts=lambda d: d.get("HEAD_DIM") == 128,
@@ -911,6 +920,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="wmma_tdm_mxfp8",
         impl="triton.tlx.ops.kernels.flash_attn_mxfp8.gfx1250:flash_attn_mxfp8",
+        launch_plan_impl="triton.tlx.ops.kernels.flash_attn_mxfp8.gfx1250:_flash_attn_mxfp8_launch_plan",
         invariant_vocab=_ATTN_DIMS,
         dtypes=_BF16,
         accepts=lambda d: d.get("HEAD_DIM") == 128 and d.get("N_CTX", 0) % 256 == 0,
@@ -1071,6 +1081,16 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: bool(d.get("causal", True)),
         requires=frozenset({"tma", "tmem"}),
         supports_backward=True,
+    ),
+    OpSpec(
+        op="hstu_attn_dev",
+        arch="sm80",
+        variant="cp_async_fa2",
+        impl="triton.tlx.ops.kernels.hstu_attn.sm80:hstu_attn",
+        invariant_vocab=_HSTU_DIMS,
+        dtypes=_BF16,
+        # Causal-only, forward-only; the implementation checks the rest.
+        accepts=lambda d: bool(d.get("causal", True)) and d.get("HEAD_DIM") in (64, 128),
     ),
     OpSpec(
         op="hstu_attn_dev",
@@ -1289,7 +1309,7 @@ def _impl_for_arch(op: str, arch: str) -> tuple[Callable[..., Any], OpSpec]:
     return _load(spec.impl), spec
 
 
-def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Callable[..., Any], OpSpec]:
+def impl_for(op: str, arch: Optional[str] = None, *, device=None, target=None) -> tuple[Callable[..., Any], OpSpec]:
     """The blessed callable for `op`, plus its spec.
 
     Raises rather than falling back: a silent fallback turns "TLX is not
@@ -1297,14 +1317,16 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
 
     Public op wrappers pass the input tensor's `device`, so dispatch follows
     the device that will execute the kernel rather than an ambient current
-    device. An explicit `arch` is retained for private catalog tests; it pins
-    the entry and skips the capability check.
+    device. A `target` the caller named goes through the same key lookup and
+    capability check, which is what makes it usable for a launch plan. An
+    explicit `arch` is retained for private catalog tests; it pins the entry
+    and skips the capability check.
     """
     op = _OP_ALIASES.get(op, op)
-    if arch is not None and device is not None:
-        raise ValueError("impl_for accepts either arch or device, not both")
+    if sum(value is not None for value in (arch, device, target)) > 1:
+        raise ValueError("impl_for accepts at most one of arch, device and target")
     if arch is None:
-        target = _target(device)
+        target = _target(device) if target is None else target
         if not target.key:
             available = ", ".join(_arches_for(op)) or "(nothing yet)"
             location = f" for device={device}" if device is not None else ""
@@ -1321,6 +1343,13 @@ def impl_for(op: str, arch: Optional[str] = None, *, device=None) -> tuple[Calla
         return _load(spec.impl), spec
 
     return _impl_for_arch(op, arch)
+
+
+def _launch_plan_impl(spec: OpSpec) -> Callable[..., Any]:
+    """The spec's launch-plan function, or a refusal naming what is missing."""
+    if spec.launch_plan_impl is None:
+        raise UnsupportedOp(f"{spec} has no launch plan, so it can't be compiled for an explicit target")
+    return _load(spec.launch_plan_impl)
 
 
 def check_inputs(spec: OpSpec, dtype=None, **dims) -> None:
