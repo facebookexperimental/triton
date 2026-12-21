@@ -7032,6 +7032,74 @@ def test_paged_decode_kernels_compile_gfx1250(monkeypatch, packed, batch, query_
                 assert "warp_used_hints = array<i32: 3, 12>" in compiled.asm["ttgir"]
 
 
+@pytest.mark.parametrize("batch,query_length,context,window", [
+    (1, 1, 8192, 0),
+    (8, 1, 131072, 0),
+    (1, 7, 8192, 0),
+    (1, 8, 131072, 0),
+    (8, 8, 131072, 0),
+    (64, 7, 8192, 0),
+    (128, 8, 131072, 0),
+    (1, 8, 8192, 2048),
+    (64, 8, 8192, 2048),
+    (128, 7, 131072, 2048),
+])
+def test_fp8_paged_decode_kernels_compile_gfx1250(monkeypatch, batch, query_length, context, window):
+    import inspect
+    from triton.tlx.ops.kernels.paged_attn_fp8 import gfx1250_decode as decode
+
+    # Compile the actual host-selected partition and merge, without a GPU.
+    # Restore all JIT functions before compiling: some launch sites also serve
+    # as device helpers (notably _matrix_decode inside _batched_decode).
+    launches = []
+
+    class RecordLaunch:
+
+        def __init__(self, kernel):
+            self.kernel = kernel
+
+        def __getitem__(self, grid):
+            return lambda *args, **options: launches.append((self.kernel, args, options))
+
+    query = torch.empty((batch * query_length, 16, 64), dtype=torch.bfloat16)
+    key = torch.empty((1, 2, 4, 64, 16), dtype=torch.float8_e4m3fn)
+    value = torch.empty_like(key)
+    lengths = torch.empty((batch, ), dtype=torch.int32)
+    table = torch.empty((batch, triton.cdiv(context, 64)), dtype=torch.int32)
+    scales = torch.ones(2)
+    config = decode._select_decode_config(query, key, max_context_len=context, query_length=query_length,
+                                          window_size=window)
+    with monkeypatch.context() as patch:
+        for name in ("_matrix_decode", "_batched_decode", "_merge"):
+            patch.setattr(decode, name, RecordLaunch(getattr(decode, name)))
+        decode.decode(query, key, value, lengths, table, scales, scales, q_scale=None, query_length=query_length,
+                      causal=True, window_size=window, sm_scale=0.125, **config)
+    assert len(launches) == (2 if config["num_splits"] > 1 else 1)
+    pointer_types = {
+        torch.bfloat16: "*bf16", torch.float8_e4m3fn: "*fp8e4nv", torch.float32: "*fp32", torch.int32: "*i32"
+    }
+    for kernel, args, options in launches:
+        keyword_args = {name: value for name, value in options.items() if name in kernel.arg_names}
+        options = {name: value for name, value in options.items() if name not in kernel.arg_names}
+        arguments = inspect.signature(kernel.fn).bind(*args, **keyword_args)
+        arguments.apply_defaults()
+        signature, constants = {}, {}
+        for index, name in enumerate(kernel.arg_names):
+            value = arguments.arguments[name]
+            if index in kernel.constexprs or value is None:
+                signature[name] = "constexpr"
+                constants[name] = value
+            else:
+                signature[name] = (pointer_types[value.dtype] if isinstance(value, torch.Tensor) else
+                                   "fp32" if isinstance(value, float) else "i32")
+        compiled = triton_compile(ASTSource(kernel, signature, constants), target=GFX1250, options=options)
+        assert "s_endpgm" in compiled.asm["amdgcn"]
+        if kernel.__name__ != "_merge":
+            assert "v_wmma_" in compiled.asm["amdgcn"]
+            assert "v_cvt_scale_pk8" in compiled.asm["amdgcn"]
+            assert re.search(r"tensor_load_to_lds|tensor\.load\.to\.lds", compiled.asm["amdgcn"])
+
+
 @pytest.mark.parametrize("cache", ["", ".ca", ".cg", ".cs", ".cv"])
 def test_async_amd_desc_load_compiles_gfx1250(device, cache):
     """async_amd_descriptor_load should produce TDM ops in TTGIR."""
