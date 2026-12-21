@@ -632,7 +632,8 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     ``a`` is contiguous dense-packed ``[M, K]`` and ``b`` is contiguous
     dense-packed ``[N, K]`` (K-major, as for a linear weight), both uint8
     with groups of 16 codes per 12 bytes LSB-first and the K dim padded to
-    the unpacked width; M, N and K must be multiples of 128. The format
+    the unpacked width; K must be a multiple of 128. M and N may be ragged
+    on gfx950; sm100 requires multiples of 128. The format
     arguments ``a_format`` and ``b_format`` independently select "e2m3"
     or "e3m2", defaulting to E2M3 A x E3M2 B. They specialize the kernel
     as constexpr arguments. Each run of 32 values along K
@@ -664,9 +665,12 @@ def mm_mxfp6(a, a_scale, b, b_scale, *, out=None, sf_layout="natural", space="fu
     if b_k != K:
         raise InvalidInput("tlx.ops.mm_mxfp6 reduction dimensions must match; "
                            f"got a.shape={tuple(a.shape)}, b.shape={tuple(b.shape)}")
-    if min(M, N, K) <= 0 or M % 128 or N % 128 or K % 128:
-        raise InvalidInput("tlx.ops.mm_mxfp6 requires positive M, N and K divisible by 128; "
+    if min(M, N, K) <= 0 or K % 128:
+        raise InvalidInput("tlx.ops.mm_mxfp6 requires positive M and N and K divisible by 128; "
                            f"got M={M}, N={N}, K={K}")
+    if (M % 128 or N % 128) and (a.device.type != "cuda" or _target(a.device).key != "gfx950"):
+        raise InvalidInput("tlx.ops.mm_mxfp6 requires M and N divisible by 128 outside gfx950; "
+                           f"got M={M}, N={N}")
     if a.dtype != torch.uint8 or b.dtype != torch.uint8:
         raise InvalidInput("tlx.ops.mm_mxfp6 expects dense-packed uint8 a and b; "
                            f"got a.dtype={a.dtype}, b.dtype={b.dtype}")
