@@ -228,9 +228,10 @@ def _issue_b_stage(b_desc, bs_desc, b_buf, b_scale_buf, k_idx, pred, slot, BLOCK
 def _issue_stage(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_scale_buf, k_idx, pred, slot,
                  BLOCK_K_A: tl.constexpr, BLOCK_K_PACKED: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
                  NUM_BUFFERS: tl.constexpr, WEIGHT_CACHE: tl.constexpr, B_SHUFFLE16: tl.constexpr = False,
-                 SPLIT_TDM: tl.constexpr = False, BLOCKED_SCALES: tl.constexpr = False, BLOCK_M: tl.constexpr = 0):
+                 SPLIT_TDM: tl.constexpr = False, BLOCKED_SCALES: tl.constexpr = False, BLOCK_M: tl.constexpr = 0,
+                 PART: tl.constexpr = 0, SPLIT_A: tl.constexpr = False):
     if SPLIT_TDM:
-        # Each operand in its own TDM op, so all four waves issue (a fused pair puts both 32 KB tiles on waves 0-1).
+        # Keep B and its scales separate so all four waves issue weight loads.
         tl.static_assert(tlx.num_warps() == 4 and B_SHUFFLE16)
         CM: tl.constexpr = "" if WEIGHT_CACHE == "none" else WEIGHT_CACHE
         b_d = mxgemm_position_load_descriptor(b_desc, [0, k_idx * BLOCK_K_PACKED * 16], pred, True)
@@ -244,10 +245,17 @@ def _issue_stage(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_
         else:
             as_d = mxgemm_position_load_descriptor(as_desc, [0, k_idx * BLOCK_K_SCALE], pred, True)
             as_view = tlx.local_view(a_scale_buf, slot)
-        tlx.async_amd_descriptor_load(b_d, tlx.local_view(b_buf, slot), cache_modifier=CM)
-        tlx.async_amd_descriptor_load(bs_d, tlx.local_view(b_scale_buf, slot), cache_modifier=CM)
-        tlx.async_amd_descriptor_load(a_d, tlx.local_view(a_buf, slot))
-        tlx.async_amd_descriptor_load(as_d, as_view)
+        # PART 0 primes the full stage, 1 issues B, 2 issues A. A fused pair counts once per wave.
+        if PART != 2:
+            tlx.async_amd_descriptor_load(b_d, tlx.local_view(b_buf, slot), cache_modifier=CM)
+            tlx.async_amd_descriptor_load(bs_d, tlx.local_view(b_scale_buf, slot), cache_modifier=CM)
+        if PART != 1:
+            if SPLIT_A:
+                # Waves 0-1 load activations, waves 2-3 load their scales.
+                tlx.async_amd_descriptor_load_fused([(a_d, tlx.local_view(a_buf, slot), 3), (as_d, as_view, 12)])
+            else:
+                tlx.async_amd_descriptor_load(a_d, tlx.local_view(a_buf, slot))
+                tlx.async_amd_descriptor_load(as_d, as_view)
     elif WEIGHT_CACHE == "":
         tl.static_assert(not B_SHUFFLE16)
         mxgemm_issue_loads(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_scale_buf, k_idx, pred,
@@ -310,7 +318,9 @@ def _load_b_shuffle16_sub(b_buf, b_scale_buf, slot, ks, NSUB: tl.constexpr, BLOC
 def _mma_step(a_buf, a_scale_buf, b_buf, b_scale_buf, i, acc, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
               BLOCK_K: tl.constexpr, DIV_A: tl.constexpr, BLOCK_K_PACKED: tl.constexpr, BLOCK_K_SCALE: tl.constexpr,
               NUM_BUFFERS: tl.constexpr, DTYPE_A: tl.constexpr, TILES_PER_WARP: tl.constexpr, B_SHUFFLE16: tl.constexpr,
-              K_SUBTILES: tl.constexpr = 1):
+              K_SUBTILES: tl.constexpr = 1, ACTIVATIONS_FIRST: tl.constexpr = False,
+              STAGGER_PREFETCH: tl.constexpr = False, BLOCKED_A_SCALES: tl.constexpr = False, a_desc=None, b_desc=None,
+              as_desc=None, bs_desc=None):
     """acc += the K step in ring slot i % NUM_BUFFERS (TDM-loaded A and weights). With K_SUBTILES > 1 (shuffle16) the
     step runs as that many K subtiles in order, each read from LDS just before its dot (the WMMAs accumulate in the
     same order either way)."""
@@ -322,6 +332,13 @@ def _mma_step(a_buf, a_scale_buf, b_buf, b_scale_buf, i, acc, BLOCK_M: tl.conste
             b, scale_b = _load_b_shuffle16_sub(b_buf, b_scale_buf, i % NUM_BUFFERS, ks, K_SUBTILES, BLOCK_N,
                                                BLOCK_K_PACKED, BLOCK_K_SCALE)
             acc = tlx.dot_scaled(a, scale_a, DTYPE_A, b, scale_b, "e2m1", acc, tiles_per_warp=TILES_PER_WARP)
+            if STAGGER_PREFETCH and ks == 0:
+                # Issue the other operand between the two K subtiles.
+                tlx.amd_sched_barrier()
+                _issue_stage(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_scale_buf, i + 1, True,
+                             (i + 1) % 2, BLOCK_K, BLOCK_K_PACKED, BLOCK_K_SCALE, NUM_BUFFERS, "none", True, True,
+                             BLOCKED_A_SCALES, BLOCK_M, PART=1 if ACTIVATIONS_FIRST else 2, SPLIT_A=ACTIVATIONS_FIRST)
+                tlx.amd_sched_barrier()
         return acc
     a, scale_a = mxgemm_load_a_operand(a_buf, a_scale_buf, i, 0, 0, BLOCK_M, BLOCK_K, DIV_A, 32, BLOCK_K_SCALE, 0, 4,
                                        NUM_BUFFERS, 1, 1, False, True)
@@ -371,7 +388,8 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
                      WEIGHT_CACHE: tl.constexpr, B_SHUFFLE16: tl.constexpr = False, PEELED_DRAIN: tl.constexpr = False,
                      K_SUBTILES: tl.constexpr = 1, STORE_LDS: tl.constexpr = False, B_ROW_PAD: tl.constexpr = False,
                      ACC_EPILOGUE: tl.constexpr = False, SPLIT_TDM: tl.constexpr = False,
-                     BLOCKED_SCALES: tl.constexpr = False, m_tile=0):
+                     BLOCKED_SCALES: tl.constexpr = False, m_tile=0, ACTIVATIONS_FIRST: tl.constexpr = False,
+                     STAGGER_PREFETCH: tl.constexpr = False):
     """One (rows <= BLOCK_M) x BLOCK_N output tile of ``grouped_mxgemm_w4a4_small_kernel``: allocations, K loop and
     epilogue."""
     tl.static_assert(DTYPE_A == "e2m1" or DTYPE_A == "e4m3")
@@ -453,7 +471,7 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
         else:
             _issue_stage(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_scale_buf, p, True, p,
                          BLOCK_K_A, BLOCK_K_PACKED, BLOCK_K_SCALE, NUM_BUFFERS, WEIGHT_CACHE, B_SHUFFLE16, SPLIT_TDM,
-                         BLOCKED_A_SCALES, BLOCK_M)
+                         BLOCKED_A_SCALES, BLOCK_M, SPLIT_A=ACTIVATIONS_FIRST)
     if GATHER:
         # The weight stages go out first: they do not wait on the slot-table lookup that the A addresses need.
         for p in tl.static_range(NUM_BUFFERS - 1):
@@ -461,17 +479,23 @@ def _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_ta
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     PENDING: tl.constexpr = NUM_BUFFERS - 1
     PEEL: tl.constexpr = PEELED_DRAIN and not GATHER
+    if STAGGER_PREFETCH:
+        tl.static_assert(PEEL and NUM_BUFFERS == 2 and K_SUBTILES == 2 and K_ITERS >= 2)
     if PEEL:
+        FIRST: tl.constexpr = 2 if ACTIVATIONS_FIRST else 1
+        PENDING_FIRST: tl.constexpr = 1 if ACTIVATIONS_FIRST else 2
         # Main loop without predicated issues, then the last NUM_BUFFERS - 1 steps unrolled with decreasing waits.
         for i in tl.range(0, K_ITERS - PENDING):
             jl = i + PENDING
             _issue_stage(a_desc, b_desc, as_desc, bs_desc, a_buf, b_buf, a_scale_buf, b_scale_buf, jl, True,
                          jl % NUM_BUFFERS, BLOCK_K_A, BLOCK_K_PACKED, BLOCK_K_SCALE, NUM_BUFFERS, WEIGHT_CACHE,
-                         B_SHUFFLE16, SPLIT_TDM, BLOCKED_A_SCALES, BLOCK_M)
-            tlx.async_amd_descriptor_wait(PENDING * LOADS_IN_BATCH)
+                         B_SHUFFLE16, SPLIT_TDM, BLOCKED_A_SCALES, BLOCK_M, PART=FIRST if STAGGER_PREFETCH else 0,
+                         SPLIT_A=ACTIVATIONS_FIRST)
+            tlx.async_amd_descriptor_wait(PENDING_FIRST if STAGGER_PREFETCH else PENDING * LOADS_IN_BATCH)
             acc = _mma_step(a_buf, a_scale_buf, b_buf, b_scale_buf, i, acc, BLOCK_M, BLOCK_N, BLOCK_K, DIV_A,
                             BLOCK_K_PACKED, BLOCK_K_SCALE, NUM_BUFFERS, DTYPE_A, TILES_PER_WARP, B_SHUFFLE16,
-                            K_SUBTILES)
+                            K_SUBTILES, ACTIVATIONS_FIRST, STAGGER_PREFETCH, BLOCKED_A_SCALES, a_desc, b_desc, as_desc,
+                            bs_desc)
         for d in tl.static_range(PENDING):
             tlx.async_amd_descriptor_wait((PENDING - 1 - d) * LOADS_IN_BATCH)
             acc = _mma_step(a_buf, a_scale_buf, b_buf, b_scale_buf, K_ITERS - PENDING + d, acc, BLOCK_M, BLOCK_N,
@@ -590,7 +614,9 @@ def grouped_mxgemm_w4a4_small_kernel(
         B_SHUFFLE16: tl.constexpr = False, M_GROUP: tl.constexpr = 1, PEELED_DRAIN: tl.constexpr = False,
         EAGER_TILE_META: tl.constexpr = False, SCALAR_META: tl.constexpr = False, K_SUBTILES: tl.constexpr = 1,
         STORE_LDS: tl.constexpr = False, B_ROW_PAD: tl.constexpr = False, ACC_EPILOGUE: tl.constexpr = False,
-        SPLIT_TDM: tl.constexpr = False, BLOCKED_SCALES: tl.constexpr = False):
+        SPLIT_TDM: tl.constexpr = False, BLOCKED_SCALES: tl.constexpr = False, PERSISTENT: tl.constexpr = False,
+        first_m=0, TAIL32: tl.constexpr = False, ACTIVATIONS_FIRST: tl.constexpr = False,
+        STAGGER_PREFETCH: tl.constexpr = False):
     """C[rows, N] (BF16) = A[rows, K] (E2M1 or E4M3 by DTYPE_A, per-32 E8M0 scales) x B[expert]^T (E2M1) for the routed
     tile of this program in ``grouped_gemm_mxfp``'s device tile map (tile_count = [tiles, rows]); B and its scales
     preshuffled. With ``EPILOGUE="swiglu_mxfp4"`` or ``"swiglu_mxfp8"`` (B rows in ``permute_w13_for_swiglu_mxfp4``
@@ -615,6 +641,34 @@ def grouped_mxgemm_w4a4_small_kernel(
     tl.static_assert(N % BLOCK_N == 0 and K % BLOCK_K == 0 and K_ITERS >= NUM_BUFFERS)
     tl.static_assert(GROUPS > 0 or not (SLOT_DIV > 0 or SCATTER_OUT))
     pid = tl.program_id(0)
+    if PERSISTENT:
+        # Each workgroup visits disjoint tiles. The map changes on each graph replay.
+        tl.static_assert(GROUPS == 0 and M_GROUP == 1 and SCALAR_META and BLOCKED_SCALES)
+        count = _scalar_i64(tile_count).to(tl.int32)
+        n_tile = pid % TILES_N
+        for m_tile in tl.range(first_m + pid // TILES_N, count, tl.num_programs(0) // TILES_N, disable_licm=True):
+            total, meta0, meta1 = _scalar_tile_meta3(tile_count + 1, tile_meta0 + m_tile, tile_meta1 + m_tile)
+            if (total <= GM) & ((meta0 | meta1) >= 0):
+                row0 = (meta0 & 0xFFFFFFFF) + (meta1 >> 32) * BLOCK_M
+                rows = (meta0 >> 32) - (meta1 >> 32) * BLOCK_M
+                expert = meta1 & 0xFFFFFFFF
+                if MIXED_M and rows <= BLOCK_M // 2:
+                    _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert,
+                                     n_tile, stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale,
+                                     stride_be, stride_bse, N, K, BLOCK_M // 2, BLOCK_N, BLOCK_K, NUM_BUFFERS,
+                                     TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV, SCATTER_OUT, WEIGHT_CACHE,
+                                     B_SHUFFLE16, PEELED_DRAIN, K_SUBTILES, STORE_LDS, B_ROW_PAD, ACC_EPILOGUE,
+                                     SPLIT_TDM, BLOCKED_SCALES, m_tile, ACTIVATIONS_FIRST, STAGGER_PREFETCH)
+                else:
+                    _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert,
+                                     n_tile, stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale,
+                                     stride_be, stride_bse, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS,
+                                     TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV, SCATTER_OUT, WEIGHT_CACHE,
+                                     B_SHUFFLE16, PEELED_DRAIN, K_SUBTILES, STORE_LDS, B_ROW_PAD, ACC_EPILOGUE,
+                                     SPLIT_TDM, BLOCKED_SCALES, m_tile, ACTIVATIONS_FIRST, STAGGER_PREFETCH)
+                # Finish using the shared buffers before reusing them on the next tile.
+                tlx.workgroup_barrier()
+        return
     if M_GROUP > 1:
         # Contiguous-M swizzle (as DeepGEMM and FlyDSL): up to M_GROUP M tiles run back to back on each weight block.
         grid_m = tl.num_programs(0) // TILES_N
@@ -661,18 +715,24 @@ def grouped_mxgemm_w4a4_small_kernel(
         row0 = (meta0 & 0xFFFFFFFF) + (meta1 >> 32) * BLOCK_M
         rows = (meta0 >> 32) - (meta1 >> 32) * BLOCK_M
         expert = meta1 & 0xFFFFFFFF
-    if MIXED_M and rows <= BLOCK_M // 2:
+    if TAIL32 and rows <= 32:
+        _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert, n_tile,
+                         stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N,
+                         K, 32, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV, SCATTER_OUT,
+                         WEIGHT_CACHE, B_SHUFFLE16, PEELED_DRAIN, K_SUBTILES, STORE_LDS, B_ROW_PAD, ACC_EPILOGUE,
+                         SPLIT_TDM, BLOCKED_SCALES, m_tile, ACTIVATIONS_FIRST, STAGGER_PREFETCH)
+    elif MIXED_M and rows <= BLOCK_M // 2:
         _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert, n_tile,
                          stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N,
                          K, BLOCK_M // 2, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV,
                          SCATTER_OUT, WEIGHT_CACHE, B_SHUFFLE16, PEELED_DRAIN, K_SUBTILES, STORE_LDS, B_ROW_PAD,
-                         ACC_EPILOGUE, SPLIT_TDM, BLOCKED_SCALES, m_tile)
+                         ACC_EPILOGUE, SPLIT_TDM, BLOCKED_SCALES, m_tile, ACTIVATIONS_FIRST, STAGGER_PREFETCH)
     else:
         _small_tile_body(a_ptr, b_ptr, c_ptr, c_scale_ptr, a_scale, b_scale, slot_table, row0, rows, expert, n_tile,
                          stride_am, stride_cm, stride_c_scale, stride_scale, stride_b_scale, stride_be, stride_bse, N,
                          K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, TILES_PER_WARP, EPILOGUE, DTYPE_A, SLOT_DIV,
                          SCATTER_OUT, WEIGHT_CACHE, B_SHUFFLE16, PEELED_DRAIN, K_SUBTILES, STORE_LDS, B_ROW_PAD,
-                         ACC_EPILOGUE, SPLIT_TDM, BLOCKED_SCALES, m_tile)
+                         ACC_EPILOGUE, SPLIT_TDM, BLOCKED_SCALES, m_tile, ACTIVATIONS_FIRST, STAGGER_PREFETCH)
 
 
 class SlotTiles(NamedTuple):
@@ -691,7 +751,8 @@ class SlotTiles(NamedTuple):
 def _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, dtype_a, block_n, block_k, num_buffers,
                   num_warps, tiles_per_warp, mixed_m=False, weight_cache="", weight_layout="preshuffled", m_group=1,
                   peeled_drain=False, k_subtiles=1, waves_per_eu=0, store_lds=False, scalar_meta=False, b_row_pad=False,
-                  acc_epilogue=False, split_tdm=False, blocked_scales=False):
+                  acc_epilogue=False, split_tdm=False, blocked_scales=False, persistent_groups=0, direct_m=0,
+                  tail32=False, prefetch=None):
     gm = x.shape[0]
     groups, n, _ = w.shape
     k = x.shape[1] * (2 if dtype_a == "e2m1" else 1)
@@ -792,13 +853,42 @@ def _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, dt
         tiles_kw = dict(tiles_kw, SCALAR_META=True)
     if waves_per_eu:
         tiles_kw = dict(tiles_kw, waves_per_eu=waves_per_eu)
-    grouped_mxgemm_w4a4_small_kernel[(max_m_tiles * (n // block_n), )](
-        x, w, out, out if out_scale is None else out_scale, x_scale_u8, w_scale_u8, *meta, gm, x.stride(0),
-        out.stride(0), 0 if out_scale is None else out_scale.stride(0), x_scale_u8.stride(0), w_scale_u8.stride(1),
-        w.stride(0), w_scale_u8.stride(0), N=n, K=k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-        NUM_BUFFERS=num_buffers, TILES_PER_WARP=tiles_per_warp, EPILOGUE=epilogue, DTYPE_A=dtype_a, MIXED_M=mixed_m,
-        num_warps=num_warps, WEIGHT_CACHE=weight_cache, B_SHUFFLE16=shuffle16, M_GROUP=m_group,
-        PEELED_DRAIN=peeled_drain, **tiles_kw, **PIPELINED_COMPILE_OPTIONS)
+    grid = max_m_tiles * (n // block_n)
+    if direct_m < 0 or (direct_m and not persistent_groups):
+        raise ValueError("direct_m needs a persistent grid and must be nonnegative")
+    if persistent_groups:
+        if persistent_groups < 0 or persistent_groups % (n // block_n):
+            raise ValueError("persistent grid must contain complete rows of N tiles")
+        if not (m_group == 1 and tiles_kw.get("SCALAR_META") and blocked_scales):
+            raise ValueError("persistent mode requires blocked scales, scalar metadata and m_group=1")
+
+    if tail32:
+        if not (mixed_m and blocked_scales and not persistent_groups):
+            raise ValueError("tail32 requires direct mixed-M tiles with blocked scales")
+        tiles_kw["TAIL32"] = True
+    if prefetch is not None:
+        if prefetch not in ("weights", "activations"):
+            raise ValueError("prefetch must be 'weights' or 'activations'")
+        if not (blocked_scales and peeled_drain and k_subtiles == 2 and num_buffers == 2 and weight_cache == "none"):
+            raise ValueError("staggered prefetch requires double-buffered prefill with two K subtiles")
+        tiles_kw.update(ACTIVATIONS_FIRST=prefetch == "activations", STAGGER_PREFETCH=True)
+
+    def launch(size, **scheduler):
+        grouped_mxgemm_w4a4_small_kernel[(size, )](
+            x, w, out, out if out_scale is None else out_scale, x_scale_u8, w_scale_u8, *meta, gm, x.stride(0),
+            out.stride(0), 0 if out_scale is None else out_scale.stride(0), x_scale_u8.stride(0), w_scale_u8.stride(1),
+            w.stride(0), w_scale_u8.stride(0), N=n, K=k, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
+            NUM_BUFFERS=num_buffers, TILES_PER_WARP=tiles_per_warp, EPILOGUE=epilogue, DTYPE_A=dtype_a, MIXED_M=mixed_m,
+            num_warps=num_warps, WEIGHT_CACHE=weight_cache, B_SHUFFLE16=shuffle16, M_GROUP=m_group,
+            PEELED_DRAIN=peeled_drain, **tiles_kw, **scheduler, **PIPELINED_COMPILE_OPTIONS)
+
+    if persistent_groups:
+        if direct_m:
+            launch(min(max_m_tiles, direct_m) * (n // block_n))
+        if direct_m < max_m_tiles:
+            launch(min(grid, persistent_groups), PERSISTENT=True, first_m=direct_m)
+    else:
+        launch(grid)
     return out if epilogue == "store" else (out, out_scale)
 
 
@@ -827,7 +917,8 @@ def grouped_gemm_mxfp_a8w4_small(x, x_scale, w, w_scale, tile_map, out, block_n=
                                  num_warps=2, tiles_per_warp=(1, 1), out_scale=None, epilogue="store", mixed_m=False,
                                  weight_cache="", weight_layout="preshuffled", m_group=1, peeled_drain=False,
                                  k_subtiles=1, waves_per_eu=0, store_lds=False, scalar_meta=False, b_row_pad=False,
-                                 acc_epilogue=False, split_tdm=False, blocked_scales=False):
+                                 acc_epilogue=False, split_tdm=False, blocked_scales=False, persistent_groups=0,
+                                 direct_m=0, tail32=False, prefetch=None):
     """``grouped_gemm_mxfp_w4a4_small`` with MXFP8 activations: float8_e4m3fn ``x`` [GM, K] and E8M0 scales
     [GM, K/32]. ``epilogue="swiglu_mxfp8"`` writes float8_e4m3fn ``out`` [GM, N/2] and ``out_scale`` [GM, N/64].
     ``epilogue="swiglu_mxfp8_interleaved"`` does the same for gate/up-interleaved rows (gate j at row 2j, up j at
@@ -847,10 +938,15 @@ def grouped_gemm_mxfp_a8w4_small(x, x_scale, w, w_scale, tile_map, out, block_n=
     8-byte pieces, [tile][row length / 256][128 rows][8 B]: ``acc_epilogue`` writes ``out_scale`` that way (N a
     multiple of 512) and the store epilogue reads ``x_scale`` that way (K a multiple of 512); either holds
     (cdiv(GM, 128) + min(E, GM) - 1) * 128 rows.
-    ``waves_per_eu`` is the backend occupancy hint."""
+    ``waves_per_eu`` is the backend occupancy hint.
+    With tail32, a final tile with at most 32 rows uses a 32-row body. With prefetch set to weights or
+    activations, issue that operand first and the other after the first K subtile.
+    ``persistent_groups`` caps the number of workgroups for a grid-stride pass over the live M tiles. It must
+    be a multiple of N / block_n. ``direct_m`` optionally schedules a prefix of M tiles with the usual kernel,
+    with the persistent pass covering any overflow. Both launches read the same device-side tile count."""
     if x.dtype != torch.float8_e4m3fn:
         raise ValueError(f"grouped_gemm_mxfp_a8w4_small: x must be float8_e4m3fn; got {x.dtype}")
     return _launch_small(x, x_scale, w, w_scale, tile_map, out, out_scale, epilogue, "e4m3", block_n, block_k,
                          num_buffers, num_warps, tiles_per_warp, mixed_m, weight_cache, weight_layout, m_group,
                          peeled_drain, k_subtiles, waves_per_eu, store_lds, scalar_meta, b_row_pad, acc_epilogue,
-                         split_tdm, blocked_scales)
+                         split_tdm, blocked_scales, persistent_groups, direct_m, tail32, prefetch)

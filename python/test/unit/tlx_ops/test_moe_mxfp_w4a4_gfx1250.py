@@ -669,6 +669,37 @@ def test_moe_mxfp4_a8w4_gfx1250_prefill(weights, T, start, use_norm, slot_layout
 
 
 @requires_gfx1250
+@pytest.mark.parametrize("T", [1024, 2048, 4096])
+def test_moe_mxfp4_a8w4_prefill_ep8(weights, monkeypatch, T):
+    """Exercise default list and packed dispatch against generic prefill on the same inputs."""
+    from triton.tlx.ops.kernels.moe_mxfp import gfx1250_w4a4 as moe
+
+    w13, s13, w2, s2, norm = weights
+    packed = _shuffle16_weights(w13[:32], s13[:32], w2[:32], s2[:32])
+    x, scores, ids = _routing(T, torch.Generator(device="cuda").manual_seed(T))
+    calls = []
+    select = moe._a8w4_prefill_configs
+
+    def record(*args, **kwargs):
+        cfg = select(*args, **kwargs)
+        calls.append(cfg)
+        return cfg
+
+    def run():
+        return moe.moe_mxfp4_a8w4(x, scores, ids, *packed, expert_start=32,
+                                  post_norm_weight=norm if T != 2048 else None)
+
+    monkeypatch.setattr(moe, "_a8w4_prefill_configs", record)
+    actual = run()
+    assert len(calls) == 1
+    for cfg in calls[0]:
+        assert cfg.get("tail32", False) == (T == 1024)
+        assert cfg["m_group"] == (16 if T <= 2048 else 1)
+    monkeypatch.setattr(moe, "_a8w4_prefill_configs", lambda *args, **kwargs: None)
+    torch.testing.assert_close(actual, run(), rtol=0, atol=0)
+
+
+@requires_gfx1250
 def test_moe_mxfp4_a8w4_gfx1250_prefill_h_not_256(weights):
     """With H not a multiple of 256 (FC2's prefill tile), 8192 slots keep the small-tile configs."""
     w13, s13 = weights[:2]
