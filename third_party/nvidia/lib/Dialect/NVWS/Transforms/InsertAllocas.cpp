@@ -3,7 +3,6 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
-#include "mlir/IR/Dominance.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Transforms/Passes.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
@@ -97,15 +96,6 @@ RankedTensorType getTensorTypeFromScalar(OpBuilder &builder, Value scalar) {
   return RankedTensorType::get({1}, scalar.getType(), encoding);
 }
 
-struct CommunicationBuffer {
-  Value empty; // semaphore initially released (producer acquires)
-  Value full;  // semaphore initially not released (consumer acquires)
-  Value alloc; // underlying buffer allocation
-  bool hasStageDimension = false;
-
-  bool hasSemaphores() const { return empty && full; }
-};
-
 MemDescType withMutableMemory(MemDescType type, bool mutableMemory) {
   if (type.getMutableMemory() == mutableMemory)
     return type;
@@ -113,10 +103,6 @@ MemDescType withMutableMemory(MemDescType type, bool mutableMemory) {
                           type.getEncoding(), type.getMemorySpace(),
                           mutableMemory, type.getAllocShape());
 }
-
-struct InsertCommunicationOptions {
-  bool createSemaphores = true;
-};
 
 template <typename OpT> OpT setTagIfPresent(OpT op, std::optional<int> wsTag) {
   if (wsTag)
@@ -294,10 +280,9 @@ static Attribute getDescriptorStoreConsumerEncoding(
   return descriptorEncoding;
 }
 
-CommunicationBuffer createCommunicationBuffer(
+Value createCommunicationBuffer(
     OpBuilder &builder, ProducedValueInfo &producedValue,
-    const DenseMap<int, SmallVector<OpOperand *>> &usesPerPartition,
-    InsertCommunicationOptions options) {
+    const DenseMap<int, SmallVector<OpOperand *>> &usesPerPartition) {
   auto result = producedValue.result;
 
   auto getDescriptorBackedMemDescType =
@@ -344,30 +329,10 @@ CommunicationBuffer createCommunicationBuffer(
     llvm::report_fatal_error(msg.c_str());
   }
 
-  MemDescType allocBufType;
-  bool hasStageDimension = false;
-  if (options.createSemaphores) {
-    allocBufType = getMultiBufferedType(memDescType, 1);
-    hasStageDimension = true;
-  } else {
-    allocBufType = withMutableMemory(memDescType, true);
-  }
-  auto loc = result.getLoc();
-  auto alloc = triton::nvws::createAlloc(builder, loc, allocBufType, Value());
-
-  if (!options.createSemaphores)
-    return CommunicationBuffer{Value(), Value(), alloc->getResult(0),
-                               hasStageDimension};
-
-  auto baseTypes = TypeArrayAttr::get(builder.getContext(), {allocBufType});
-  auto semaTy = SemaphoreType::get(builder.getContext(), baseTypes);
-  auto empty =
-      SemaphoreCreateOp::create(builder, loc, semaTy, alloc->getResults(),
-                                getPhysicalStageMask(semaTy.getNumStages()));
-  auto full =
-      SemaphoreCreateOp::create(builder, loc, semaTy, alloc->getResults());
-  return CommunicationBuffer{empty, full, alloc->getResult(0),
-                             hasStageDimension};
+  auto allocBufType = withMutableMemory(memDescType, true);
+  auto alloc = triton::nvws::createAlloc(builder, result.getLoc(), allocBufType,
+                                         Value());
+  return alloc->getResult(0);
 }
 
 int getTxCount(Operation *descOp) {
@@ -433,31 +398,11 @@ StageCluster getStageClusterForProducer(Value producedValue) {
   }
 }
 
-Value createStage0BufferView(OpBuilder &builder, Location loc, Value alloc,
-                             bool mutableMemory, bool hasStageDimension,
-                             const SetVector<int> &partitions,
-                             StageCluster stageCluster,
-                             std::optional<int> wsTag) {
-  auto allocBufType = cast<MemDescType>(alloc.getType());
-  if (!hasStageDimension)
-    return alloc;
-
-  auto viewType = MemDescType::get(
-      allocBufType.getShape().drop_front(), allocBufType.getElementType(),
-      allocBufType.getEncoding(), allocBufType.getMemorySpace(), mutableMemory);
-  auto zero = createInto<arith::ConstantIntOp>(builder, loc, partitions,
-                                               stageCluster, wsTag, 0, 32);
-  return createInto<MemDescIndexOp>(builder, loc, partitions, stageCluster,
-                                    wsTag, viewType, alloc, zero)
-      .getResult();
-}
-
 SmallVector<Operation *>
-createSemaphoreProducer(OpBuilder &builder, CommunicationBuffer &sema,
+createSemaphoreProducer(OpBuilder &builder, Value dataBuf,
                         ProducedValueInfo producedValue,
                         std::optional<int> wsTag = std::nullopt) {
   auto loc = producedValue.result.getLoc();
-  auto allocBufType = cast<MemDescType>(sema.alloc.getType());
   Value result = producedValue.result;
   StageCluster stageCluster = getStageClusterForProducer(result);
 
@@ -465,35 +410,11 @@ createSemaphoreProducer(OpBuilder &builder, CommunicationBuffer &sema,
   SetVector<int> producerPartitions;
   producerPartitions.insert(producedValue.partitions.front());
 
-  Value token;
-  Value dataBuf;
-  if (sema.hasSemaphores()) {
-    Type dataBufType = getBufferViewType(allocBufType, /*mutable*/ true);
-    // Acquire empty semaphore.
-    auto acquire = createInto<SemaphoreAcquireOp>(
-        builder, loc, producerPartitions, stageCluster, wsTag, sema.empty,
-        builder.getType<AsyncTokenType>());
-    token = acquire.getToken();
-
-    // Get buffer view.
-    auto bufOp = createInto<SemaphoreBufferOp>(builder, loc, producerPartitions,
-                                               stageCluster, wsTag, sema.empty,
-                                               TypeRange{dataBufType}, token);
-    dataBuf = bufOp.getBuffers()[0];
-  } else {
-    dataBuf =
-        createStage0BufferView(builder, loc, sema.alloc,
-                               /*mutableMemory=*/true, sema.hasStageDimension,
-                               producerPartitions, stageCluster, wsTag);
-  }
-
-  auto producerKind = AsyncOp::NONE;
   SmallVector<Operation *> staleOps;
   if (auto opt = isDescLoadAndAlloc<LocalAllocOp>(result)) {
     auto [alloc, descOp] = *opt;
     createNVWSDescriptorLoadOp(builder, descOp, dataBuf, producerPartitions,
                                loc);
-    producerKind = AsyncOp::TMALoad;
     staleOps.push_back(alloc);
     staleOps.push_back(descOp);
   } else if (auto opt = isGlobalLoadAndAlloc<LocalAllocOp>(result)) {
@@ -513,7 +434,6 @@ createSemaphoreProducer(OpBuilder &builder, CommunicationBuffer &sema,
     if (auto descOp = result.getDefiningOp<triton::DescriptorOpInterface>()) {
       createNVWSDescriptorLoadOp(builder, descOp, dataBuf, producerPartitions,
                                  loc);
-      producerKind = AsyncOp::TMALoad;
       staleOps.push_back(descOp);
     } else {
       createInto<LocalStoreOp>(builder, loc, producerPartitions, stageCluster,
@@ -526,7 +446,6 @@ createSemaphoreProducer(OpBuilder &builder, CommunicationBuffer &sema,
                                     stageCluster, wsTag, tensorType, result);
     createInto<LocalStoreOp>(builder, loc, producerPartitions, stageCluster,
                              wsTag, splatOp, dataBuf);
-    producerKind = AsyncOp::NONE;
   } else {
     std::string msg =
         "createSemaphoreProducer: unsupported produced value type: " +
@@ -534,100 +453,16 @@ createSemaphoreProducer(OpBuilder &builder, CommunicationBuffer &sema,
     llvm::report_fatal_error(msg.c_str());
   }
 
-  if (sema.hasSemaphores()) {
-    // Cross-release: producer releases full semaphore.
-    auto rel = createInto<SemaphoreReleaseOp>(
-        builder, loc, producerPartitions, stageCluster, wsTag, sema.full, token,
-        builder.getArrayAttr(SmallVector<Attribute>{
-            AsyncOpAttr::get(builder.getContext(), producerKind)}));
-    rel.setArriveCountAttr(builder.getI32IntegerAttr(1));
-  }
-
   return staleOps;
 }
 
-SetVector<Operation *>
-getTransitiveConsumers(Operation *op,
-                       SetVector<int> const &consumerPartitions) {
-  SetVector<Operation *> opConsumers;
-  auto isMemDesc = [](auto res) { return isa<MemDescType>(res.getType()); };
-  for (auto &use : op->getUses()) {
-    if (llvm::count_if(use.getOwner()->getResults(), isMemDesc) > 0) {
-      // Recurse into consumers of memdesc ops, since the liveness of the
-      // produced value extends beyond such ops.
-      auto consumers =
-          getTransitiveConsumers(use.getOwner(), consumerPartitions);
-      opConsumers.insert(consumers.begin(), consumers.end());
-    } else {
-      if (getPartitionIds(&use) == consumerPartitions) {
-        opConsumers.insert(use.getOwner());
-        // If an op is defined before an inner loop and used inside, the loop
-        // itself should be considered as an additional consumer. This is
-        // necessary for persistent attention, where the load of Q is done
-        // before the inner loop.
-        opConsumers.insert(
-            op->getBlock()->findAncestorOpInBlock(*use.getOwner()));
-      }
-    }
-  }
-  return opConsumers;
-}
-
-SmallVector<Operation *>
-getTransitiveConsumers(const SetVector<Value> &results,
-                       SetVector<int> const &consumerPartitions) {
-  SetVector<Operation *> opSet;
-  for (auto result : results) {
-    if (isa<BlockArgument>(result)) {
-      for (auto &use : result.getUses()) {
-        if (getPartitionIds(&use) == consumerPartitions) {
-          opSet.insert(use.getOwner());
-        }
-      }
-    } else {
-      auto consumers =
-          getTransitiveConsumers(result.getDefiningOp(), consumerPartitions);
-      opSet.insert(consumers.begin(), consumers.end());
-    }
-  }
-  return SmallVector<Operation *>{opSet.begin(), opSet.end()};
-}
-
-SmallVector<Attribute> getConsumerAsyncOpKinds(ArrayRef<Operation *> consumers,
-                                               MLIRContext *ctx) {
-  SetVector<AsyncOp> kindSet;
-  for (auto consumer : consumers) {
-    if (isa<scf::ForOp>(consumer) && consumers.size() > 1) {
-      // In this case, a getExit is placed after the consumer loop. The
-      // corresponding async kind attributes should be determined from other
-      // consumer ops in the loop.
-      continue;
-    }
-    if (isa<WarpGroupDotOp>(consumer)) {
-      kindSet.insert(AsyncOp::WGMMA);
-    } else if (isa<MMAv5OpInterface>(consumer)) {
-      kindSet.insert(AsyncOp::TC5MMA);
-    } else {
-      kindSet.insert(AsyncOp::NONE);
-    }
-  }
-
-  SmallVector<Attribute> kindAttrs;
-  for (auto kind : kindSet) {
-    kindAttrs.push_back(AsyncOpAttr::get(ctx, kind));
-  }
-
-  return kindAttrs;
-}
-
-std::pair<StageCluster, StageCluster>
-getEnterAndExitStageClustersOfUses(const SetVector<Value> &producedResults,
-                                   std::function<bool(Operation *)> filterUse,
-                                   scf::ForOp forOp) {
+StageCluster getFirstUseStageCluster(const SetVector<Value> &producedResults,
+                                     std::function<bool(Operation *)> filterUse,
+                                     scf::ForOp forOp) {
   CoarseSchedule coarseSchedule;
   if (!forOp || failed(coarseSchedule.deSerialize(forOp)) ||
       producedResults.empty()) {
-    return std::make_pair(std::nullopt, std::nullopt);
+    return std::nullopt;
   }
 
   SmallVector<Operation *> ops;
@@ -643,7 +478,7 @@ getEnterAndExitStageClustersOfUses(const SetVector<Value> &producedResults,
       auto opnd = forOp.getYieldedValues()[blockArg.getArgNumber() - 1];
       auto op = opnd.getDefiningOp();
       auto stageCluster = getStageCluster(op);
-      return std::make_pair(stageCluster, stageCluster);
+      return stageCluster;
     }
     auto op = res.getDefiningOp();
     ops.push_back(op);
@@ -651,16 +486,12 @@ getEnterAndExitStageClustersOfUses(const SetVector<Value> &producedResults,
 
   auto firstOp =
       triton::getFirstUseOfPipelinedOp(ops, forOp, coarseSchedule, filterUse);
-  auto lastOp =
-      triton::getLastUseOfPipelinedOp(ops, forOp, coarseSchedule, filterUse);
-  if (!firstOp || !lastOp)
-    return std::make_pair(std::nullopt, std::nullopt);
-
-  return std::make_pair(getStageCluster(firstOp), getStageCluster(lastOp));
+  if (!firstOp)
+    return std::nullopt;
+  return getStageCluster(firstOp);
 }
 
-void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
-                             CommunicationBuffer &sema,
+void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop, Value dataBuf,
                              const SetVector<Value> &results,
                              int consumerPartition,
                              SmallVector<OpOperand *> &uses,
@@ -669,8 +500,6 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
   // The vector "results" contains either
   // 1. One of local_load(desc_load()) or desc_load()
   // 2. Both of them
-  // In the second case, we only need to emit one enter / exit since we know
-  // that the two results are used by consumers in the same partition.
   assert(results.size() == 1 || results.size() == 2);
   auto loc = results[0].getLoc();
 
@@ -689,10 +518,7 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
     }
   };
 
-  // Filter results to include only those defined inside the scheduled loop
-  // (if any). This is done because otherwise the result might not have its
-  // last use (in either direction) inside the scheduled loop and we will not be
-  // able to get `stageClusterEnter` and/or `stageClusterExit`.
+  // Only use results defined inside the scheduled loop to place the load.
   SetVector<Value> resultsInScheduledLoop;
   for (Value v : results) {
     if (Operation *defOp = v.getDefiningOp()) {
@@ -702,63 +528,20 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
     }
   }
 
-  auto [stageClusterEnter, stageClusterExit] =
-      getEnterAndExitStageClustersOfUses(resultsInScheduledLoop, filterUse,
-                                         scheduledLoop);
-
+  auto stageClusterEnter =
+      getFirstUseStageCluster(resultsInScheduledLoop, filterUse, scheduledLoop);
   SetVector<int> consumerPartitions;
   consumerPartitions.insert(consumerPartition);
-  if (!sema.hasSemaphores()) {
+  if (!stageClusterEnter) {
     for (OpOperand *use : uses) {
       if (getPartitionIds(use) != consumerPartitions)
         continue;
-      StageCluster useStageCluster = getStageCluster(use->getOwner());
-      if (!useStageCluster)
-        continue;
-      if (!stageClusterEnter)
-        stageClusterEnter = useStageCluster;
-      if (!stageClusterExit)
-        stageClusterExit = useStageCluster;
+      if (auto stageCluster = getStageCluster(use->getOwner())) {
+        stageClusterEnter = stageCluster;
+        break;
+      }
     }
   }
-  auto allocBufType = cast<MemDescType>(sema.alloc.getType());
-
-  Value token;
-  Value dataBuf;
-  if (sema.hasSemaphores()) {
-    Type bufferType = getBufferViewType(allocBufType, /*mutable*/ false);
-    // Acquire full semaphore.
-    auto acquire = createInto<SemaphoreAcquireOp>(
-        builder, loc, consumerPartitions, stageClusterEnter, wsTag, sema.full,
-        builder.getType<AsyncTokenType>());
-    token = acquire.getToken();
-
-    // Get buffer view.
-    auto bufOp = createInto<SemaphoreBufferOp>(
-        builder, loc, consumerPartitions, stageClusterEnter, wsTag, sema.full,
-        TypeRange{bufferType}, token);
-    dataBuf = bufOp.getBuffers()[0];
-  } else {
-    dataBuf =
-        createStage0BufferView(builder, loc, sema.alloc,
-                               /*mutableMemory=*/false, sema.hasStageDimension,
-                               consumerPartitions, stageClusterEnter, wsTag);
-  }
-
-  auto consumers = getTransitiveConsumers(results, consumerPartitions);
-  if (consumers.empty()) {
-    SetVector<Operation *> directConsumers;
-    for (OpOperand *use : uses) {
-      Operation *owner = use->getOwner();
-      Operation *ancestor = loop.getBody()->findAncestorOpInBlock(*owner);
-      directConsumers.insert(ancestor ? ancestor : owner);
-    }
-    consumers = SmallVector<Operation *>{directConsumers.begin(),
-                                         directConsumers.end()};
-  }
-  auto asyncKinds = getConsumerAsyncOpKinds(consumers, builder.getContext());
-
-  Operation *exitInsertPointAfter = nullptr;
 
   auto replaceUsesWithLocalLoad = [&](Value result, StageCluster stageCluster) {
     auto loadOp =
@@ -769,12 +552,6 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
       if (use->get() == result) {
         use->set(loadOp.getResult());
       }
-    }
-    if (dataBuf.hasOneUse()) {
-      // If there is only one consumer for dataBuf, it is the load created
-      // above, and we hit this code path, the empty barrier can be released
-      // after the reload sequence.
-      exitInsertPointAfter = loadOp;
     }
   };
 
@@ -798,7 +575,6 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
       for (auto use : uses) {
         use->set(scalar);
       }
-      exitInsertPointAfter = localLoadOp;
     } else {
       std::string msg =
           "createSemaphoreConsumer: unsupported produced value type: " +
@@ -806,22 +582,6 @@ void createSemaphoreConsumer(OpBuilder &builder, scf::ForOp loop,
       llvm::report_fatal_error(msg.c_str());
     }
   }
-
-  if (!sema.hasSemaphores())
-    return;
-
-  if (exitInsertPointAfter == nullptr) {
-    PostDominanceInfo dom(loop);
-    exitInsertPointAfter = findNearestCommonPostDominator(consumers, dom);
-  }
-
-  builder.setInsertionPointAfter(exitInsertPointAfter);
-
-  // Cross-release: consumer releases empty semaphore
-  auto rel = createInto<SemaphoreReleaseOp>(
-      builder, loc, consumerPartitions, stageClusterExit, wsTag, sema.empty,
-      token, builder.getArrayAttr(asyncKinds));
-  rel.setArriveCountAttr(builder.getI32IntegerAttr(1));
 }
 
 Operation *getEarliestUserInBlock(Block *block, ArrayRef<OpOperand *> uses) {
@@ -839,29 +599,29 @@ bool insertSemaphoresForUses(
     ProducedValueInfo producedValue,
     DenseMap<int, SetVector<Value>> &resultsPerPartition,
     DenseMap<int, SmallVector<OpOperand *>> &usesPerPartition,
-    InsertCommunicationOptions options,
     std::optional<int> wsTag = std::nullopt) {
   if (resultsPerPartition.empty()) {
     return false;
   }
 
-  CommunicationBuffer sema;
+  Value dataBuf;
   {
     OpBuilder::InsertionGuard g(builder);
     auto wsLoop = getOuterWSLoop(loop);
     builder.setInsertionPoint(wsLoop);
-    sema = createCommunicationBuffer(builder, producedValue, usesPerPartition,
-                                     options);
+    dataBuf =
+        createCommunicationBuffer(builder, producedValue, usesPerPartition);
   }
 
-  auto staleOps = createSemaphoreProducer(builder, sema, producedValue, wsTag);
+  auto staleOps =
+      createSemaphoreProducer(builder, dataBuf, producedValue, wsTag);
 
   for (auto [consumerPartition, results] : resultsPerPartition) {
     OpBuilder::InsertionGuard g(builder);
     auto earliestUser =
         getEarliestUserInBlock(block, usesPerPartition[consumerPartition]);
     builder.setInsertionPoint(earliestUser);
-    createSemaphoreConsumer(builder, loop, sema, results, consumerPartition,
+    createSemaphoreConsumer(builder, loop, dataBuf, results, consumerPartition,
                             usesPerPartition[consumerPartition], wsTag);
   }
 
@@ -873,8 +633,7 @@ bool insertSemaphoresForUses(
 }
 
 bool insertSemaphores(OpBuilder &builder, scf::ForOp loop, Block *block,
-                      ProducedValueInfo producedValue,
-                      InsertCommunicationOptions options) {
+                      ProducedValueInfo producedValue) {
   // Collect uses of local_alloc(desc_load()) or desc_load() results by each
   // partition
   DenseMap<int, SetVector<Value>> resultsPerPartition;
@@ -905,12 +664,10 @@ bool insertSemaphores(OpBuilder &builder, scf::ForOp loop, Block *block,
   }
 
   return insertSemaphoresForUses(builder, loop, block, producedValue,
-                                 resultsPerPartition, usesPerPartition,
-                                 options);
+                                 resultsPerPartition, usesPerPartition);
 }
 
-bool insertLoopResultSemaphores(OpBuilder &builder, scf::ForOp loop,
-                                InsertCommunicationOptions options) {
+bool insertLoopResultSemaphores(OpBuilder &builder, scf::ForOp loop) {
   auto wsTag = getWarpSpecializeTag(loop);
   auto partitionOutputs = getPartitionOutputs(loop);
   bool changed = false;
@@ -949,9 +706,9 @@ bool insertLoopResultSemaphores(OpBuilder &builder, scf::ForOp loop,
 
     OpBuilder::InsertionGuard g(builder);
     builder.setInsertionPointAfter(loop);
-    changed |= insertSemaphoresForUses(builder, loop, loop->getBlock(),
-                                       producedValue, resultsPerPartition,
-                                       usesPerPartition, options, wsTag);
+    changed |=
+        insertSemaphoresForUses(builder, loop, loop->getBlock(), producedValue,
+                                resultsPerPartition, usesPerPartition, wsTag);
   }
 
   return changed;
@@ -962,7 +719,7 @@ bool insertLoopResultSemaphores(OpBuilder &builder, scf::ForOp loop,
 class NVWSInsertAllocas
     : public triton::impl::NVWSInsertAllocasBase<NVWSInsertAllocas> {
 public:
-  void runOnFunction(triton::FuncOp func, InsertCommunicationOptions options) {
+  void runOnFunction(triton::FuncOp func) {
     SmallVector<scf::ForOp> loops;
     func.walk([&](scf::ForOp loop) {
       if (loop->hasAttr(triton::kWarpSpecializeAttrName) && hasPartition(loop))
@@ -996,8 +753,7 @@ public:
             ProducedValueInfo producedValue{producerPartition, arg};
             OpBuilder builder(forOp);
             builder.setInsertionPointToStart(forOp.getBody());
-            insertSemaphores(builder, loop, forOp.getBody(), producedValue,
-                             options);
+            insertSemaphores(builder, loop, forOp.getBody(), producedValue);
           }
         }
       });
@@ -1019,8 +775,7 @@ public:
         auto producedValues = getProducedValues(op, loop.getBody());
         for (auto producedValue : producedValues) {
           OpBuilder builder(op);
-          insertSemaphores(builder, loop, op->getBlock(), producedValue,
-                           options);
+          insertSemaphores(builder, loop, op->getBlock(), producedValue);
         }
       }
 
@@ -1038,22 +793,18 @@ public:
         for (auto producedValue : producedValues) {
           OpBuilder builder(op);
           builder.setInsertionPointAfter(op);
-          insertSemaphores(builder, loop, op->getBlock(), producedValue,
-                           options);
+          insertSemaphores(builder, loop, op->getBlock(), producedValue);
         }
         return WalkResult::advance();
       });
 
       OpBuilder builder(loop);
-      insertLoopResultSemaphores(builder, loop, options);
+      insertLoopResultSemaphores(builder, loop);
     }
   }
 
   void runOnOperation() override {
-    InsertCommunicationOptions options;
-    options.createSemaphores = false;
-    getOperation().walk(
-        [&](triton::FuncOp func) { runOnFunction(func, options); });
+    getOperation().walk([&](triton::FuncOp func) { runOnFunction(func); });
   }
 };
 
