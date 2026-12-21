@@ -1656,15 +1656,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
 
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
   // CHECK-LABEL: @regular_load_alloc_mma_operand
+  // META: [[B_SMEM:%.*]] = ttg.local_alloc {{.*}} : () -> !ttg.memdesc<2x64x128xf16,
   // CHECK: ttg.warp_specialize
+  // META-SAME: [[B_SMEM]],
+  // META: default {
+  // META: [[B:%.*]] = tt.load
+  // META: ttng.wait_barrier
+  // META: [[B_WRITE:%.*]] = ttg.memdesc_index [[B_SMEM]]{{\[}}
+  // META: ttg.local_store [[B]], [[B_WRITE]]
+  // META: ttng.arrive_barrier
   // CHECK-DAG: ttng.async_tma_copy_global_to_local
   // AUTO-DAG: [[B:%.*]] = tt.load
   // AUTO-DAG: [[B_SMEM:%.*]] = ttg.local_alloc [[B]]
   // AUTO-DAG: ttng.tc_gen5_mma {{%[^,]+}}, [[B_SMEM]],
-  // META-DAG: [[B:%.*]] = tt.load
-  // META-DAG: [[B_SMEM:%.*]] = ttg.local_alloc {
-  // META-DAG: ttg.local_store [[B]], [[B_SMEM]]
-  // META-DAG: ttng.tc_gen5_mma {{%[^,]+}}, [[B_SMEM]],
+  // META: partition1(
+  // META-SAME: [[B_ARG:%arg[0-9]+]]: !ttg.memdesc<2x64x128xf16,
+  // META: ttng.wait_barrier
+  // META: [[B_READ:%.*]] = ttg.memdesc_index [[B_ARG]]{{\[}}
+  // META: ttng.tc_gen5_mma {{%[^,]+}}, [[B_READ]],
   tt.func @regular_load_alloc_mma_operand(
       %a_desc: !tt.tensordesc<128x64xf16, #shared>,
       %b_ptr_init: tensor<64x128x!tt.ptr<f16>, #b_layout>,
