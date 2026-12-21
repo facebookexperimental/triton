@@ -41,7 +41,8 @@ def _check(out, q, k, v, causal, scale):
     assert out.dtype == q.dtype and out.shape == q.shape
     for idx in range(q.shape[0]):
         batch = slice(idx, idx + 1)
-        ref = torch.nn.functional.scaled_dot_product_attention(q[batch], k[batch], v[batch], is_causal=causal, scale=scale)
+        ref = torch.nn.functional.scaled_dot_product_attention(q[batch], k[batch], v[batch], is_causal=causal,
+                                                               scale=scale)
         torch.testing.assert_close(out[batch], ref, atol=atol, rtol=0)
 
 
