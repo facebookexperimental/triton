@@ -641,6 +641,9 @@ LogicalResult LoopPipelinerInternal::createKernel(
     Operation *def = retVal.value().getDefiningOp();
     auto defStage = stages.find(def);
     if (defStage == stages.end()) {
+      // A single-stage schedule has no epilogue version to map.
+      if (maxStage == 0)
+        continue;
       // Version 1 feeds the first last-stage epilogue ops; it must be the
       // kernel's carried value, which is the init value when the kernel loop
       // runs zero times (trip count <= maxStage).
