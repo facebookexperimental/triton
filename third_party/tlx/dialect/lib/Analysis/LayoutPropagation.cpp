@@ -23,16 +23,17 @@ namespace ttng = ::mlir::triton::nvidia_gpu;
 
 namespace mlir::triton::tlx {
 
-// Reuse the dialect's transpose inference so TLX propagation stays in sync
-// with verifier/type inference for padded, swizzled, and MMA shared layouts.
+// Reuse memdesc_trans's own inference so TLX propagation stays in sync with
+// the verifier, including subslices.
 static FailureOr<Attribute> inferTransEncoding(Attribute encoding,
-                                               ArrayRef<int64_t> shape,
+                                               ttg::MemDescType type,
                                                ArrayRef<int32_t> order,
                                                Location loc) {
   Dialect &dialect = encoding.getDialect();
   auto inferLayoutInterface =
       cast<::mlir::triton::DialectInferLayoutInterface>(&dialect);
   Attribute resultEncoding;
+  auto shape = ttg::getMemDescLayoutShape(type, encoding, order.size());
   if (failed(inferLayoutInterface->inferTransOpEncoding(encoding, shape, order,
                                                         resultEncoding, loc)))
     return failure();
@@ -66,7 +67,7 @@ FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
     // to the source memdesc via the inverse permutation.
     auto resultType = cast<ttg::MemDescType>(memDescTransOp.getType());
     auto inverseOrder = invertPermutation(memDescTransOp.getOrder());
-    return inferTransEncoding(resultLayout, resultType.getShape(), inverseOrder,
+    return inferTransEncoding(resultLayout, resultType, inverseOrder,
                               viewOp->getLoc());
   }
 
@@ -677,9 +678,9 @@ LogicalResult LayoutForwardPropagation::visitOperation(
         // meeting it into the transposed view; copying the attribute verbatim
         // leaves verifier-incompatible memdesc_trans result types.
         auto srcTy = cast<ttg::MemDescType>(transOp.getSrc().getType());
-        FailureOr<Attribute> inferred = inferTransEncoding(
-            operandLayoutEncoding.getLayoutEncoding(), srcTy.getShape(),
-            transOp.getOrder(), op->getLoc());
+        FailureOr<Attribute> inferred =
+            inferTransEncoding(operandLayoutEncoding.getLayoutEncoding(), srcTy,
+                               transOp.getOrder(), op->getLoc());
         if (failed(inferred))
           return failure();
         operandLayoutEncoding = LayoutEncoding(*inferred);

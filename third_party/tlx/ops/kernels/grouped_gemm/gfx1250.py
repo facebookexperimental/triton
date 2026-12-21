@@ -29,6 +29,8 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from ..._catalog import InvalidInput
+from ..._launch_plan import (_buffers, _check_explicit_target, _execute, _matrix_buffers, Launch, LaunchPlan,
+                             PointerTable)
 
 
 def _active_num_cus(device: torch.device) -> int:
@@ -1119,7 +1121,12 @@ def _grouped_gemm_interface_config(config, k):
     return cfg
 
 
-def _require_grouped_gemm_gfx1250(device):
+def _require_grouped_gemm_gfx1250(device, target=None):
+    if target is not None:
+        # No torch.version.hip either: a CPU torch build won't be a ROCm one.
+        if target.key != "gfx1250":
+            raise InvalidInput(f"the TDM grouped GEMM interface requires gfx1250; got {target.key}")
+        return
     if device.type != "cuda" or not torch.version.hip:
         raise InvalidInput("the TDM grouped GEMM interface requires an AMD gfx1250 device")
     arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
@@ -1156,7 +1163,7 @@ def _grouped_gemm_interface_launch_config(cfg, m_list, n, k, num_sms, *, auto_cl
     return cfg
 
 
-def _make_grouped_gemm_args(group_A, group_B, config=None):
+def _make_grouped_gemm_args(group_A, group_B, config=None, *, target=None):
     """gfx950-compatible setup: return five tables, G, cfg, and output list.
 
     A is canonical row-major FP16 [M_g, K], B canonical column-major FP16
@@ -1173,17 +1180,21 @@ def _make_grouped_gemm_args(group_A, group_B, config=None):
     cfg = _grouped_gemm_interface_config(config, k)
     if cfg["GROUP_SIZE_M"] * _cdiv_int(n, cfg["BLOCK_SIZE_N"]) >= 1 << 31:
         raise InvalidInput("GROUP_SIZE_M * number of N tiles must fit in int32")
-    _require_grouped_gemm_gfx1250(device)
-    cfg = _grouped_gemm_interface_launch_config(cfg, m_list, n, k,
-                                                cfg["NUM_SM"] if "NUM_SM" in cfg else _active_num_cus(device),
-                                                auto_cluster=config is None or "CLUSTER_SIZE" not in config)
+    _require_grouped_gemm_gfx1250(device, target)
+    cfg = _grouped_gemm_interface_launch_config(
+        cfg, m_list, n, k, cfg["NUM_SM"] if "NUM_SM" in cfg else
+        (target.num_cus if target is not None else _active_num_cus(device)), auto_cluster=config is None
+        or "CLUSTER_SIZE" not in config)
     a, b, c, sizes, lds, outputs, _, _, _ = make_grouped_gemm_tdm_list_args(group_A, group_B)
     # gfx950 emits flat size/stride tables. Views preserve the same allocation.
     return a, b, c, sizes.view(-1), lds.view(-1), len(m_list), cfg, outputs
 
 
-def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
-    """Launch prepared gfx950-style arguments without allocation or readback.
+def _grouped_gemm_launch(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg, *, target=None):
+    """The launch for prepared tables, or None when there are no tiles.
+
+    The matrices aren't known here, so the launch carries no pointer tables;
+    the caller that built the tables attaches them.
 
     Use the config returned by _make_grouped_gemm_args. Device table contents
     are trusted: any in-place updates must preserve common N/K, canonical
@@ -1217,15 +1228,17 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
         if table.device != device or table.dtype != dtype or tuple(
                 table.shape) not in shapes or not table.is_contiguous():
             raise InvalidInput(f"metadata table {index} must be contiguous {dtype}, shape in {shapes}, on {device}")
-    _require_grouped_gemm_gfx1250(device)
+    _require_grouped_gemm_gfx1250(device, target)
     if cfg["NUM_SM"] == 0:
-        return
+        return None
     specialize_groups = tuning["CROSS_TILE_PREFETCH"] and tuning["BLOCK_SIZE_M"] == tuning["BLOCK_SIZE_N"] == 256
-    with torch.cuda.device(device):
-        grouped_gemm_tdm_list_kernel[(cfg["NUM_SM"], )](
-            *tables, tl.constexpr(G) if specialize_groups else G, K=cfg["K"], NUM_PROGRAMS=cfg["NUM_SM"],
-            BLOCK_M=tuning["BLOCK_SIZE_M"], BLOCK_N=tuning["BLOCK_SIZE_N"], BLOCK_K=tuning["BLOCK_SIZE_K"],
-            GROUP_M=tuning["GROUP_SIZE_M"], NUM_BUFFERS=tuning["NUM_BUFFERS"],
+    return Launch(
+        kernel=grouped_gemm_tdm_list_kernel,
+        grid=(cfg["NUM_SM"], ),
+        args=(*tables, tl.constexpr(G) if specialize_groups else G),
+        kwargs=dict(
+            K=cfg["K"], NUM_PROGRAMS=cfg["NUM_SM"], BLOCK_M=tuning["BLOCK_SIZE_M"], BLOCK_N=tuning["BLOCK_SIZE_N"],
+            BLOCK_K=tuning["BLOCK_SIZE_K"], GROUP_M=tuning["GROUP_SIZE_M"], NUM_BUFFERS=tuning["NUM_BUFFERS"],
             L2_PREFETCH_DISTANCE=tuning["L2_PREFETCH_DISTANCE"], C_STAGING_MODE=tuning["C_STAGING_MODE"],
             CROSS_TILE_PREFETCH=tuning["CROSS_TILE_PREFETCH"], XCD_REMAP_MODE=tuning["XCD_REMAP_MODE"],
             NUM_XCDS=tuning["NUM_XCDS"], XCD_CHUNK=tuning["XCD_CHUNK"], CLUSTER_SIZE=tuning["CLUSTER_SIZE"],
@@ -1234,7 +1247,50 @@ def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
                                                                  tuning["NUM_BUFFERS"], tuning["C_STAGING_MODE"],
                                                                  tuning["CROSS_TILE_PREFETCH"]),
             num_warps=tuning["num_warps"], waves_per_eu=tuning["waves_per_eu"], ctas_per_cga=(tuning["CLUSTER_SIZE"], 1,
-                                                                                              1))
+                                                                                              1)),
+        buffers=_buffers(("group_a_ptrs", d_a_ptrs, "in"), ("group_b_ptrs", d_b_ptrs, "in"),
+                         ("group_c_ptrs", d_c_ptrs, "in"), ("group_gemm_sizes", d_g_sizes, "in"),
+                         ("g_lds", d_g_lds, "in")),
+    )
+
+
+def _perf_fn(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg):
+    """Launch prepared gfx950-style arguments without allocation or readback."""
+    launch = _grouped_gemm_launch(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_g_sizes, d_g_lds, G, cfg)
+    if launch is None:
+        return
+    with torch.cuda.device(d_a_ptrs.device):
+        _execute(LaunchPlan((launch, ), None))
+
+
+def _grouped_gemm_launch_plan(group_a, group_b, *, target=None):
+    """The one launch ``grouped_gemm`` makes, matrices and all.
+
+    The kernel's arguments are only tables: three int64 pointer tables plus
+    sizes and leading strides. The plan therefore identifies each pointer
+    table by argument index and carries the A, B and C buffers it points at,
+    in group order, so a recording caller describes the matrices and rebuilds
+    the tables on replay instead of copying addresses. Compiling from the CPU
+    tables is sound on its own, because the addresses are contents rather
+    than constants -- recording them wouldn't be.
+    """
+    config = None
+    _, _, k, _ = _validate_grouped_gemm_tdm_list_inputs(group_a, group_b)
+    _check_explicit_target(target, (*group_a, *group_b), arch="gfx1250")
+    if k % 128 == 0 and (k // 128) % 2:
+        # Cross-tile prefetch needs an even number of K blocks.
+        config = {"CROSS_TILE_PREFETCH": False}
+    *args, outputs = _make_grouped_gemm_args(group_a, group_b, config, target=target)
+    launch = _grouped_gemm_launch(*args, target=target)
+    matrices = (_matrix_buffers("a", group_a, "in"), _matrix_buffers("b", group_b,
+                                                                     "in"), _matrix_buffers("c", outputs, "out"))
+    tables = _buffers(("group_a_ptrs", args[0], "in"), ("group_b_ptrs", args[1], "in"), ("group_c_ptrs", args[2], "in"),
+                      ("group_gemm_sizes", args[3], "in"), ("g_lds", args[4], "in"))
+    buffers = (*tables, *(buffer for group in matrices for buffer in group))
+    if launch is None:
+        return LaunchPlan((), outputs, buffers)
+    launch = launch._replace(pointer_tables=tuple(PointerTable(index, group) for index, group in enumerate(matrices)))
+    return LaunchPlan((launch, ), outputs, buffers)
 
 
 def grouped_gemm(group_a, group_b):
@@ -1245,11 +1301,8 @@ def grouped_gemm(group_a, group_b):
     group. K with an odd number of 128-wide blocks runs without cross-tile
     prefetch.
     """
-    config = None
-    _, _, k, _ = _validate_grouped_gemm_tdm_list_inputs(group_a, group_b)
-    if k % 128 == 0 and (k // 128) % 2:
-        # Cross-tile prefetch needs an even number of K blocks.
-        config = {"CROSS_TILE_PREFETCH": False}
-    *args, outputs = _make_grouped_gemm_args(group_a, group_b, config)
-    _perf_fn(*args)
-    return outputs
+    plan = _grouped_gemm_launch_plan(group_a, group_b)
+    if plan.launches:
+        with torch.cuda.device(plan.launches[0].args[0].device):
+            _execute(plan)
+    return plan.outputs

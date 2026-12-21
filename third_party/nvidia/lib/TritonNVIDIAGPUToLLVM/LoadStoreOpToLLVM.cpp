@@ -185,6 +185,8 @@ StringRef getL1EvictionPriority(CachePolicy cachePolicy) {
       return ttng::stringifyCacheEvictionPriority(l1);
     return {};
   }
+  if (cachePolicy.modifier != triton::CacheModifier::NONE)
+    return {};
   if (cachePolicy.legacy == triton::EvictionPolicy::EVICT_FIRST)
     return "evict_first";
   if (cachePolicy.legacy == triton::EvictionPolicy::EVICT_LAST)
@@ -792,7 +794,8 @@ struct AtomicCASOpConversion
   matchAndRewrite(triton::AtomicCASOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     Value llPtr = adaptor.getPtr();
     Value llCmp = adaptor.getCmp();
     Value llVal = adaptor.getVal();
@@ -895,7 +898,8 @@ public:
   matchAndRewrite(triton::AtomicRMWOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     MLIRContext *ctx = rewriter.getContext();
 
@@ -1242,6 +1246,11 @@ struct AsyncCopyGlobalToLocalOpConversion
           maxVec, ttg::getMixedRadixSharedRun(
                       srcLayout, *toOffset, resElemTy.getIntOrFloatBitWidth()));
     }
+    // Cap the copy width before checking the minimum: a runtime view origin
+    // can split a vector and leave fewer than four contiguous bytes.
+    uint64_t span = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    if (span & (llvm::PowerOf2Ceil(maxVec) - 1))
+      maxVec = 1u << llvm::countr_zero(span);
 
     int vecBytes = maxVec * resElemTy.getIntOrFloatBitWidth() / 8;
     if (vecBytes < 4) {

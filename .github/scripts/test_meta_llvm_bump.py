@@ -504,19 +504,21 @@ def test_closed_candidate_is_not_recreated(monkeypatch):
     assert all('method' not in call for call in calls)
 
 
-@pytest.mark.parametrize(('kind', 'fork_branch', 'manifest'), [
-    ('core', 'triton_3.9.x', 'cmake/meta-llvm-info.json'),
-    ('amd', 'fbtriton-3.9-amd-codegen', 'cmake/meta-amd-llvm-info.json'),
+@pytest.mark.parametrize(('target', 'kind', 'fork_branch', 'manifest'), [
+    ('release/3.8.x', 'core', 'triton_3.8.x', 'cmake/meta-llvm-info.json'),
+    ('release/3.9.x', 'core', 'triton_3.9.x', 'cmake/meta-llvm-info.json'),
+    ('release/3.9.x', 'amd', 'fbtriton-3.9-amd-codegen', 'cmake/meta-amd-llvm-info.json'),
 ])
-def test_release_candidate_uses_its_own_llvm_and_triton_branches(monkeypatch, kind, fork_branch, manifest):
+def test_release_candidate_uses_its_own_llvm_and_triton_branches(monkeypatch, target, kind, fork_branch, manifest):
+    from urllib.parse import quote
+
     import meta_llvm_ready as ready
     import select_meta_llvm_builds as selector
 
-    target = 'release/3.9.x'
     release_head = 'b' * 40
     repo = ready.REPOSITORY
     assets, receipt, _ = _ready_fixture(kind)
-    branch = f'scratch/llvm-canary/release-3.9.x/{kind}-{NEW[:8]}-1'
+    branch = f'scratch/llvm-canary/{target.replace("/", "-")}/{kind}-{NEW[:8]}-1'
     writes = {}
 
     def api(path, method=None, payload=None, **kwargs):
@@ -526,9 +528,8 @@ def test_release_candidate_uses_its_own_llvm_and_triton_branches(monkeypatch, ki
         if path.endswith('/branches/' + fork_branch):
             return {'commit': _branch_tip()}
         if '/branches/' in path:
-            assert '/branches/' + selector.BRANCHES['main'][kind] in path
             return {'commit': {**_branch_tip(), 'sha': 'c' * 40}}
-        if path.endswith('/commits/release%2F3.9.x'):
+        if path.endswith('/commits/' + quote(target, safe='')):
             return {'sha': release_head}
         if '/compare/' in path:
             return {'status': 'ahead', 'commits': []}
@@ -549,8 +550,9 @@ def test_release_candidate_uses_its_own_llvm_and_triton_branches(monkeypatch, ki
     monkeypatch.setattr(ready, 'read_json_asset', lambda *args: receipt)
     monkeypatch.setattr(ready, 'release_assets', lambda *args: ({'id': 1}, assets))
     candidates = list(selector.branch_candidates(kind))
-    assert [(c['target'], c['llvm_sha']) for c in candidates] == [('main', 'c' * 40), (target, NEW)]
-    candidate = candidates[1]
+    [candidate] = [c for c in candidates if c['target'] == target]
+    assert candidate['llvm_sha'] == NEW
+    assert all(c['llvm_sha'] != NEW for c in candidates if c['target'] != target)
     assert ready.ensure_candidate_pr(repo, candidate, BRANCH_PLATFORMS)['url'].endswith('/pull/9')
     pr = writes[f'repos/{repo}/pulls']
     assert (pr['base'], pr['head'], pr['draft']) == (target, branch, True)

@@ -1363,6 +1363,10 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
     // 2^120 to correct the exponent bias (f32 bias 127 - E4M3 bias 7 = 120).
     Value absVal = b.and_(fp8Val, b.i8_val(0x7F));
     Value vi32 = b.shl(b.zext(i32_ty, absVal), b.i32_val(20));
+    // S.1111.111 is the only E4M3FN NaN (the format has no infinities). Give
+    // it f32 NaN bits, which the multiply below keeps.
+    Value isNan = b.icmp_eq(vi32, b.i32_val(0x7F << 20));
+    vi32 = b.select(isNan, b.i32_val(0x7FC00000), vi32);
     Value rawF32 = b.fmul(b.bitcast(vi32, f32_ty), b.f32_val(0x1p120f));
     Value signBit =
         b.shl(b.and_(b.zext(i32_ty, fp8Val), b.i32_val(0x80)), b.i32_val(24));
@@ -1583,6 +1587,14 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
     results.push_back(b.extract_element(elements, b.i32_val(1)));
   }
   return results;
+}
+
+void addBalanceWaitsAttr(Operation *memOp) {
+  // Set by name: only Meta LLVM 1e57b1cf and later declare this ROCDL
+  // attribute (and generate ROCDLDialect::BalanceWaitsAttrHelper). Those LLVMs
+  // lower it to an `amdgpu.balance_waits` cache hint; upstream LLVM and older
+  // Meta LLVMs accept it and drop it when translating to LLVM IR.
+  memOp->setAttr("rocdl.balance_waits", UnitAttr::get(memOp->getContext()));
 }
 
 } // namespace mlir::LLVM::AMD

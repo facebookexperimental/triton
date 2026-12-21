@@ -20,6 +20,7 @@ from torch._dynamo.testing import CompileCounterWithBackend
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import run_and_get_code
+from torch.testing._internal.common_cuda import tf32_enabled
 from torch.testing._internal.common_utils import (
     DeterministicGuard,
     instantiate_parametrized_tests,
@@ -435,6 +436,7 @@ class TestTorchTLXEpilogueFusion(TestCase):
         bias = torch.randn(n, device=GPU_TYPE, dtype=torch.bfloat16)
 
         with (
+                tf32_enabled(),
                 config.patch({
                     "triton.tlx_mode": "force",
                     "force_disable_caches": True,
@@ -443,8 +445,9 @@ class TestTorchTLXEpilogueFusion(TestCase):
                 tlx_config.patch(use_heuristic_config=False),
         ):
             actual, code = run_and_get_code(torch.compile(linear_bf16_out), x, weight, bias)
+            expected = linear_bf16_out(x, weight, bias)
 
-        torch.testing.assert_close(actual, linear_bf16_out(x, weight, bias), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
         self.assertIn("triton_tem_fused_tlx", "\n".join(code))
 
     @unittest.skipIf(

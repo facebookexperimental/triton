@@ -18,7 +18,7 @@ on:
         required: true
         type: string
       version:
-        description: "fbtriton nightly version; names the artifact"
+        description: "Triton version at sha, with a .devYYYYMMDD suffix for main nightlies"
         required: true
         type: string
       wheel_url:
@@ -47,6 +47,14 @@ on:
         required: false
         type: string
         default: ""
+      release_branch:
+        type: string
+      push_run_id:
+        description: "Create Release push run ID. Empty for main."
+        type: string
+      push_timestamp:
+        description: "Original push run creation time in UTC"
+        type: string
 
 permissions:
   contents: read
@@ -56,12 +64,15 @@ env:
 
 jobs:
   bench:
+    if: ${{ !contains(vars.GPU_CI_SKIP_PLATFORMS, inputs.platform) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
     permissions:
       id-token: write
       contents: read
     outputs:
+      results_id: ${{ steps.upload.outputs.artifact-id }}
+      flush: ${{ steps.run_bench.outputs.flush }}
       failures: ${{ steps.parse.outputs.failures }}
       recovery: ${{ steps.parse.outputs.recovery }}
     steps:
@@ -104,10 +115,21 @@ jobs:
       - name: Run tlx.ops perf suite
         id: run_bench
         timeout-minutes: 120
+        env:
+          PLATFORM: ${{ inputs.platform }}
         run: |
-          # The harness writes its JSON to a fixed path that outlives the job on
-          # a self-hosted runner.
-          rm -rf /tmp/tlx_benchmark
+          export TLX_BENCH_RESULTS
+          TLX_BENCH_RESULTS=$(mktemp -d "${RUNNER_TEMP}/tlx-ops.XXXXXXXX")
+          echo "results=$TLX_BENCH_RESULTS" >> "$GITHUB_OUTPUT"
+          driver=third_party/nvidia/backend/driver.py
+          if [[ "$PLATFORM" == mi350 ]]; then driver=third_party/amd/backend/driver.py; fi
+          flush=unknown
+          if grep -qF '_flush_l2(cache)' "$driver"; then
+            flush='read'
+          elif grep -qF 'cache.zero_()' "$driver"; then
+            flush='write'
+          fi
+          echo "flush=$flush" >> "$GITHUB_OUTPUT"
           rm -f "${RUNNER_TEMP}/tlx-ops-bench.xml"
           # TorchTLX benches need Meta's Inductor patches; the per-platform
           # *-torchtlx-test jobs already run them.
@@ -122,24 +144,28 @@ jobs:
           # bench and the signal.
           set +e
           PYTHONPATH=.ci/.github/scripts/pytest_plugins python -m pytest python/test/tlx_benchmark/test_ops_perf.py \
-            --import-mode=importlib -p running_test -p no:logging -k "not torchtlx" -v -s --timeout=2700 \
+            --import-mode=importlib -p running_test -p tlx_bench_results -p no:logging -k "not torchtlx" -v -s --timeout=2700 \
             --junitxml="${RUNNER_TEMP}/tlx-ops-bench.xml"
           status=$?
           echo "exit_code=${status}" >> "$GITHUB_OUTPUT"
           exit "${status}"
       - name: Upload results
-        if: always()
+        id: upload
+        if: always() && steps.run_bench.outputs.results != ''
         uses: actions/upload-artifact@v4
         with:
-          name: tlx-ops-bench-${{ inputs.platform }}-${{ inputs.version }}
+          name: >-
+            ${{ inputs.push_run_id != '' &&
+                format('tlx-ops-push-{0}-{1}-{2}', inputs.push_run_id, github.run_attempt, inputs.platform) ||
+                format('tlx-ops-bench-{0}-{1}', inputs.platform, inputs.version) }}
           path: |
-            /tmp/tlx_benchmark/*.json
+            ${{ steps.run_bench.outputs.results }}/*.json
             ${{ runner.temp }}/tlx-ops-bench.xml
-          if-no-files-found: ignore
+          if-no-files-found: ${{ inputs.push_run_id != '' && 'error' || 'ignore' }}
           retention-days: 90
       - name: Parse test failures
         id: parse
-        if: always()
+        if: always() && inputs.push_run_id == ''
         uses: ./.ci/.github/actions/parse-test-failures
         with:
           scripts: .ci/.github/scripts
@@ -155,25 +181,79 @@ jobs:
       # Records the kernel specializations the suite compiles, for the CPU codegen trace on PRs
       # (tlx-codegen-trace.yml). Runs after the results are uploaded, so a failure here loses nothing.
       - name: Record the codegen corpus
-        if: always() && inputs.platform != 'h100'
+        if: always() && inputs.push_run_id == '' && inputs.platform != 'h100'
         continue-on-error: true
         timeout-minutes: 30
         run: |
           python .github/scripts/tlx_ops_bench_ir_dump.py --harness python/test/tlx_benchmark --out "${RUNNER_TEMP}/codegen-ir" \
             --corpus-out "${RUNNER_TEMP}/codegen-corpus.${{ inputs.platform == 'mi350' && 'gfx950' || 'sm100' }}.json"
       - name: Upload the codegen corpus
-        if: always() && inputs.platform != 'h100'
+        if: always() && inputs.push_run_id == '' && inputs.platform != 'h100'
         uses: actions/upload-artifact@v4
         with:
           name: codegen-corpus-${{ inputs.platform }}-${{ inputs.version }}
           path: ${{ runner.temp }}/codegen-corpus.*.json
           if-no-files-found: ignore
 
+  # Use the default branch's summarizer. Only the benchmark job checks out
+  # the release code, and it never gets permission to publish.
+  publish-release:
+    needs: bench
+    if: >-
+      !cancelled() && inputs.push_run_id != '' && needs.bench.outputs.results_id != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      BRANCH: ${{ inputs.release_branch }}
+      TIMESTAMP: ${{ inputs.push_timestamp }}
+      PLATFORM: ${{ inputs.platform }}
+      PUSH_RUN_ID: ${{ inputs.push_run_id }}
+      ASSET: push.${{ inputs.push_run_id }}.${{ github.run_attempt }}.${{ inputs.platform }}.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.bench.outputs.results_id }}
+          path: raw
+      - name: Summarize the release push
+        env:
+          VERSION: ${{ inputs.version }}
+          SHA: ${{ inputs.sha }}
+          TLX_CACHE_FLUSH: ${{ needs.bench.outputs.flush }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          python3 .github/scripts/tlx_ops_bench_dashboard.py summarize raw \
+            --platform "$PLATFORM" --version "$VERSION" --sha "$SHA" --out summary.json \
+            --ci unknown --ci-run "$run_url"
+          # Branches share a benchmark run but each has a distinct push run.
+          jq -e 'select(.schema == 2 and any(.ops[].cases[]; .status != "error" and .tlx_tflops > 0)) | . + {
+            branch: env.BRANCH, timestamp: env.TIMESTAMP,
+            date: (env.TIMESTAMP | fromdateiso8601 | strftime("%Y%m%d")),
+            run_id: (env.PUSH_RUN_ID | tonumber), run_attempt: (env.GITHUB_RUN_ATTEMPT | tonumber)
+          }' summary.json > "$ASSET"
+      - name: Publish release-push history separately from the nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="tlx-ops-push-${BRANCH#release/}-${TIMESTAMP:0:7}"
+          gh release view "$tag" >/dev/null || \
+            gh release create "$tag" --prerelease --latest=false --title "TLX benchmarks: $BRANCH ${TIMESTAMP:0:7}" \
+              --notes "Daily benchmark summaries for $BRANCH on days with pushes." || gh release view "$tag" >/dev/null
+          gh release upload "$tag" "$ASSET"
+
   # Feeds the /bench/ dashboard that pages.yml renders from this release. Kept
   # off the GPU runner so it never holds a write token.
   publish:
     needs: bench
-    if: always() && (needs.bench.result == 'success' || needs.bench.result == 'failure')
+    if: >-
+      always() && inputs.push_run_id == '' && needs.bench.outputs.results_id != '' &&
+      (needs.bench.result == 'success' || needs.bench.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -189,6 +269,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          TLX_CACHE_FLUSH: ${{ needs.bench.outputs.flush }}
         run: |
           set -euo pipefail
           DATE=$(sed -nE 's/.*\.dev([0-9]{8}).*/\1/p' <<< "${VERSION}")
@@ -231,12 +312,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ inputs.platform }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           DATE="${VERSION##*.dev}"
-          gh release download tlx-ops-bench --pattern '*.${{ inputs.platform }}.json' --dir history
-          python3 .github/scripts/tlx_ops_bench_regressions.py history \
-            --platform '${{ inputs.platform }}' --date "${DATE}" --out regressions.json --file-issues
+          gh release download tlx-ops-bench --pattern "*.${PLATFORM}.json" --dir history
+          if [[ "${PLATFORM}" == "h100" ]]; then
+            python3 .github/scripts/tlx_ops_bench_regressions.py history \
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json
+            python3 .github/scripts/tlx_ops_bench_ledger.py ingest \
+              --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --regressions regressions.json \
+              --history history --out-specs verify-specs.json --remote
+            python3 .github/scripts/tlx_ops_bench_ledger.py reconcile-file \
+              --ledger "ledger.${PLATFORM}.json" --platform "${PLATFORM}" --run-url "${RUN_URL}" \
+              --out-filed filed.json --remote
+          else
+            python3 .github/scripts/tlx_ops_bench_regressions.py history \
+              --platform "${PLATFORM}" --date "${DATE}" --out regressions.json --file-issues
+          fi
       - name: Write the run summary
         if: always()
         env:
@@ -249,9 +343,38 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tlx-ops-regressions-${{ inputs.platform }}-${{ inputs.version }}
-          path: regressions.json
+          path: |
+            regressions.json
+            verify-specs.json
           if-no-files-found: ignore
+      - name: Queue pre-filing verification batch (H100 pilot)
+        if: inputs.platform == 'h100'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, '.github/scripts')
+          from failure_issues import gh
+
+          specs = json.loads(Path('verify-specs.json').read_text()) if Path('verify-specs.json').exists() else []
+          if specs:
+              repo = os.environ['GITHUB_REPOSITORY']
+              inputs = {
+                  'source_run_id': str(os.environ['GITHUB_RUN_ID']),
+                  'artifact_name': f"tlx-ops-regressions-h100-{os.environ['VERSION']}",
+                  'platform': 'h100',
+              }
+              gh('POST', f'repos/{repo}/actions/workflows/bisect-tlx-ops-regression.yml/dispatches',
+                 {'ref': 'main', 'inputs': inputs})
+              print(f'Queued pre-filing verification batch for h100 ({len(specs)} step(s))')
+          PY
       - name: Queue performance bisect jobs
+        if: inputs.platform != 'h100'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -259,9 +382,30 @@ jobs:
           python3 .github/scripts/tlx_ops_bench_regressions.py regressions.json --queue-bisects \
             --artifact-name "tlx-ops-regressions-${{ inputs.platform }}-${VERSION}"
 
+      # A failed attribution must not block regression filing or bisects.
+      - name: Report throughput changes
+        if: ${{ !cancelled() && hashFiles('history/*.json') != '' }}
+        continue-on-error: true
+        env:
+          VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          git fetch --no-tags --unshallow --filter=blob:none origin main || echo '::warning::Incomplete commit history'
+          python3 .github/scripts/tlx_ops_bench_changes.py history --platform "$PLATFORM" \
+            --date "${VERSION##*.dev}" --out changes.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload throughput changes
+        if: ${{ !cancelled() && hashFiles('changes.json') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlx-ops-changes-${{ inputs.platform }}-${{ inputs.version }}
+          path: changes.json
+
   report:
     needs: bench
-    if: always() && needs.bench.outputs.failures != '' && needs.bench.outputs.failures != '[]'
+    if: >-
+      always() && inputs.push_run_id == '' &&
+      needs.bench.outputs.failures != '' && needs.bench.outputs.failures != '[]'
     permissions:
       contents: read
       issues: write
@@ -289,7 +433,9 @@ jobs:
 
   reconcile:
     needs: bench
-    if: always() && (needs.bench.result == 'success' || needs.bench.result == 'failure')
+    if: >-
+      always() && inputs.push_run_id == '' &&
+      (needs.bench.result == 'success' || needs.bench.result == 'failure')
     permissions:
       contents: read
       issues: write
@@ -303,7 +449,9 @@ jobs:
 
   group:
     needs: [bench, report, reconcile]
-    if: always() && (needs.bench.result == 'success' || needs.bench.result == 'failure')
+    if: >-
+      always() && inputs.push_run_id == '' &&
+      (needs.bench.result == 'success' || needs.bench.result == 'failure')
     runs-on: ubuntu-latest
     concurrency:
       group: ci-parent-${{ inputs.sha }}

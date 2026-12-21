@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import math
 import os
@@ -59,13 +60,39 @@ def test_the_same_microseconds_lost_at_every_size_is_a_host_signature():
 def test_file_rank_drops_other_ops_arches_and_backends():
     assert dash.file_rank("third_party/tlx/ops/kernels/mm/gemm_sm100.py", "mm", "b200") == 1
     assert dash.file_rank("third_party/tlx/ops/kernels/mm/gemm_gfx950.py", "mm", "b200") is None
+    assert dash.file_rank("third_party/tlx/ops/kernels/flash_attn/gfx1250.py", "flash_attn", "h100") is None
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/sm80.py", "mm", "b200") is None
     assert dash.file_rank("third_party/tlx/ops/kernels/flash_attn/fwd.py", "mm", "b200") is None
     assert dash.file_rank("third_party/amd/lib/foo.cpp", "mm", "b200") is None
     assert dash.file_rank("third_party/nvidia/lib/foo.cpp", "mm", "b200") == 5
     assert dash.file_rank("lib/Analysis/Alias.cpp", "mm", "b200") == 6
+    assert dash.file_rank("third_party/tlx/ops/kernels/norm/sm90.py", "norm_fwd", "h100") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/fused/linear_rowscale/foo.py", "linear_rowscale", "h100") == 1
+
+
+def test_candidates_follow_dispatch_even_in_nested_or_shared_directories():
+    root = "third_party/tlx/ops/kernels/"
+    assert dash.file_rank(root + "fused/rmsnorm_gate/gfx950.py", "rmsnorm_gate", "mi350") == 1
+    assert dash.file_rank(root + "norm/sm100.py", "norm_fwd", "h100") == 1
+    assert dash.file_rank(root + "moe/routing_gfx950.py", "moe", "mi350") is None
+    assert dash.file_rank(root + "mm/gemm_sm1000.py", "mm", "b200") is None
+
+
+def test_file_rank_keeps_shared_harness_and_paged_decode_benchmark():
+    root = "python/test/tlx_benchmark/"
+    assert dash.file_rank(root + "test_ops_perf.py", "mm", "b200") == 4
+    assert dash.file_rank(root + "bench_paged_decode.py", "paged_attention_decode", "b200") == 4
+    assert dash.file_rank(root + "bench_paged_decode.py", "mm", "b200") is None
 
 
 def test_file_rank_covers_the_shared_kernel_files():
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/sm90.py", "addmm", "h100") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/_sm100_core.py", "addmm", "b200") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/gfx950.py", "moe", "mi350") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/mm/gfx950.py", "moe_routing", "mi350") is None
+    assert dash.file_rank("third_party/tlx/ops/kernels/moe/gfx950.py", "moe_routing", "mi350") is None
+    assert dash.file_rank("third_party/tlx/ops/kernels/moe/routing_gfx950.py", "moe_routing", "mi350") == 1
+    assert dash.file_rank("third_party/tlx/ops/kernels/moe/_routing_shapes.py", "moe", "mi350") is None
     assert dash.file_rank("third_party/tlx/ops/kernels/_shape_suites.py", "mm", "mi350") == 2
     assert dash.file_rank("third_party/tlx/ops/kernels/__init__.py", "mm", "b200") == 3
 
@@ -227,6 +254,8 @@ def test_render_includes_edited_annotations_without_changing_measurements(tmp_pa
     args = SimpleNamespace(source=str(source) if source_kind == "local" else None, outdir=str(output))
 
     def download(*command):
+        if command[1] == "api":
+            return ""
         target = command[command.index("--dir") + 1]
         for path in source.iterdir():
             shutil.copy(path, target)
@@ -296,16 +325,10 @@ def test_chart_units_follow_the_selected_measurements(tmp_path, input_value, gro
         "--dump-dom",
         url,
     ], capture_output=True, text=True, check=True, timeout=30)
-    trend = "Geomean speedup per night" if has_reference else "norm_fwd: TLX TFLOP/s per night"
-    if group == "dir":
-        trend += ", by direction"
-    chart = re.search(r'<svg[^>]*aria-label="' + re.escape(trend) + r'"[^>]*>(.*?)</svg>', result.stdout, re.S)
-    assert chart is not None
-    assert re.search(r'<circle[^>]*cx="[\d.]+"[^>]*cy="[\d.]+"', chart.group(1))
-    if not has_reference:
-        assert "0.820" in chart.group(1)
-    per_case = "TLX vs reference" if has_reference else "TLX"
-    assert f'aria-label="norm_fwd: {per_case} TFLOP/s per case, latest night"' in result.stdout
+    assert '<canvas id="plot2"' in result.stdout
+    scope = re.search(r'id="scope">([^<]+)', result.stdout)
+    assert scope and scope[1].endswith("×" if has_reference else "TFLOP/s")
+    assert ('<strong>1.50×</strong>' if has_reference else '<strong>0.820</strong>') in result.stdout
     assert not re.search(r'(?:cx|cy|points|x|y)="[^"]*(?:NaN|Infinity)', result.stdout)
 
 
@@ -464,6 +487,13 @@ def test_ci_events_follow_measured_wheels_not_empty_or_repeated_nights(tmp_path,
     output = tmp_path / "site"
     dash.render(SimpleNamespace(source=str(source), outdir=str(output)))
     payload = json.JSONDecoder().raw_decode((output / "index.html").read_text().split("const RAW = ", 1)[1])[0]
+    graph = payload["investigation"]
+    assert graph["tips"][after] == after
+    assert graph["commits"][after]["parents"] == [before]
+    assert graph["commits"][after]["pr"] == 123
+    assert graph["commits"][after]["bundle"] == 4
+    assert graph["commits"][after]["pinChanges"] == ["amd-llvm", "llvm"]
+    assert "f" * 40 not in graph["tips"]
     rows = payload["annotations"]
     assert {row["kind"] for row in rows} == {"llvm", "upstream"}
     assert len(rows) == 2
@@ -516,42 +546,43 @@ def test_annotations_drive_the_existing_chart_scope_and_keep_event_evidence(tmp_
       const all = (s) => [...document.querySelectorAll(s)];
       const check = (ok, reason) => { if (!ok) throw Error(reason); };
       const cases = () => new URLSearchParams(location.hash.slice(1)).getAll('case');
-      const hasMarker = (title) => all('.trend-annotation').some((n) => n.getAttribute('aria-label').includes(title));
-      const click = (s, label) => all(s).find((n) => n.textContent.includes(label)).click();
+      const marker = title => all('.groupButton').find(n => n.getAttribute('aria-label').includes(title));
+      function openEvent(title) {
+        marker(title).click();
+        const menu = q('#prMenu');
+        if (menu) all('#prMenu button').find(n => n.textContent.includes(title)).click();
+      }
     '''
+    url = "#tab=trending&platform=mi350&op=mm&dir=fwd&ev=20261210"
     if scenario == "scopes":
-        url = "#tab=trending&platform=mi350&ev=20261210"
         script += r'''
-          check(hasMarker('L2 read flush') && !hasMarker('Legacy op PR'), 'all-op markers must be wide');
-          check(!!q('.annotation-boundary'), 'measurement boundary missing');
-          const op = q('#op'); op.value = 'mm'; op.dispatchEvent(new Event('change'));
-          check(hasMarker('Legacy op PR') && hasMarker('Measured onset'), 'single-op markers missing');
-          const boundaryX = q('.annotation-boundary').getAttribute('x1');
-          check(all('.trend-annotation-line').filter((n) => n.getAttribute('x1') === boundaryX).length === 1, 'same-night marker must not hide the measurement boundary');
+          check(marker('L2 read flush') && marker('Legacy op PR'), 'overlapping annotations lost');
+          openEvent('L2 read flush');
+          check(q('#eventPanel').textContent.includes('not directly comparable'), 'missing measurement boundary');
+          const before = location.hash, canvas = q('#plot2'), rows = all('#listwrap tbody tr').length;
+          openEvent('Measured onset');
           check(!q('a[href*="/pull/undefined"]') && !!q('a[href$="/issues/50"]'), 'bad source link');
-          click('#trend-annotation-details button', 'View onset');
+          check(q('#eventPanel').offsetHeight && !q('#eventPanel .related').open, 'expand only the current event');
+          check(q('#plot2') === canvas && location.hash === before && all('#listwrap tbody tr').length === rows,
+                'reading an annotation changed the chart or filtered the table');
+          q('#applyEventFilter').click();
           check(cases().join(',') === 'mm/sm100/one,mm/sm100/two', 'expected exactly two input keys');
-          check(all('#trend-legend button').length === 2, 'expected one line per selected input');
-          click('#trend-annotation-details button', 'Restore previous view');
-          check(cases().length === 0 && q('#op').value === 'mm', 'prior chart scope not restored');
-          const fixMarker = all('.trend-annotation').find((n) => n.getAttribute('aria-label').includes('Only one input recovered'));
-          fixMarker.dispatchEvent(new MouseEvent('click'));
-          check(cases().join(',') === 'mm/sm100/two', 'fix marker jumps to its exact case');
+          check(all('#plotKeys .krow').length === 2, 'expected one line per selected input');
+          q('#eventPanel .eventHeading button').click();
+          check(location.hash === before && cases().length === 0, 'original view not restored');
         '''
     else:
-        url = "#tab=events"
         script += r'''
-          check(!!q('#tab-events') && !q('#events').hidden, 'Events tab missing');
-          const search = q('#events-search'); search.value = '#5593'; search.dispatchEvent(new Event('input'));
-          check(q('.annotation-boundary-note')?.textContent.includes('not directly comparable'), 'Events must explain the measurement boundary');
-          search.value = '#31'; search.dispatchEvent(new Event('input'));
-          check(all('.annotation-event').length === 1 && all('.annotation-milestone').length === 2, 'pair lost after filtering');
-          check(q('.annotation-event').textContent.includes('partial scope'), 'partial fix must not imply full recovery');
-          click('.annotation-event button', 'View fix');
-          check(q('#platform').value === 'mi350' && cases().join(',') === 'mm/sm100/two', 'fix must open only its own input');
-          check(q('#trend-annotation-details h2').textContent.includes('2026-12-12'), 'fix date lost');
-          q('#tab-events').click();
-          check(q('#events-search').value === '#31', 'Events filter not preserved');
+          openEvent('Measured onset');
+          check(q('#eventPanel').textContent.includes('partial'), 'partial fix must not imply full recovery');
+          const before = location.hash;
+          q('#eventPanel .related summary').click();
+          q('#eventPanel .related button').click();
+          check(location.hash === before && cases().length === 0, 'reading related events changed the selection');
+          check(q('#eventPanel a[href$="/pull/31"]'), 'missing fix PR');
+          q('#applyEventFilter').click();
+          check(cases().join(',') === 'mm/sm100/two', 'fix must filter its own input, including historical cases');
+          check(q('[aria-label="Inspect run"]').value.endsWith('20261212'), 'fix date lost');
         '''
     page = site / "index.html"
     page.write_text(page.read_text().replace(
@@ -794,3 +825,84 @@ def test_backfill_archives_legacy_summaries_without_fabricating_run_ids_and_unbl
     shards[q3_tag]["canonical.h100.2026-q3.json"] = json.dumps(canonical_q3).encode()
     dash.prune(SimpleNamespace(keep=1))
     assert deleted == [10]
+
+
+def test_push_runs_preserve_identity_and_do_not_enter_nightly_history(tmp_path, monkeypatch):
+    write_event_night(tmp_path, "h100", "20261209", "a" * 40, event_case("one"), event_case("two"))
+    branch = "release/15.12.x"
+
+    def write_push(run, attempt, timestamp, value, *, platform="h100", line=branch):
+        date = timestamp[:10].replace("-", "")
+        row = bench_night(date, f"{run:02x}" * 20, event_case("two", value), event_case("one", 70))
+        row.update(schema=2, platform=platform, branch=line, run_id=run, run_attempt=attempt, timestamp=timestamp,
+                   ci={"run": f"https://github.com/facebookexperimental/triton/actions/runs/{run}"})
+        (tmp_path / f"push.{run}.{attempt}.{platform}.json").write_text(json.dumps(row))
+        return row
+
+    # Timestamp wins over run ID. Tied timestamps use numeric IDs, not filename order.
+    write_push(12, 1, "2026-12-09T11:00:00Z", 15)
+    write_push(9, 1, "2026-12-09T12:00:00Z", 25)
+    write_push(13, 1, "2026-12-10T00:00:00Z", 30)
+    write_push(12, 1, "2026-12-09T11:00:00Z", 40, platform="b200")
+    write_push(14, 1, "2026-12-09T13:00:00Z", 50, line="release/15.11.x")
+    write_push(11, 2, "2026-12-09T12:00:00Z", 11)
+    row = write_push(11, 1, "2026-12-09T12:00:00Z", 10)
+    row["run_attempt"] = 3
+    row["ops"]["mm"]["cases"][0]["notes"] = None
+    (tmp_path / "push.11.3.h100.json").write_text(json.dumps(row))
+    row.update(run_attempt=4, ops={"mm": {"cases": []}})
+    (tmp_path / "push.11.4.h100.json").write_text(json.dumps(row))
+    main = dash.read_summaries(tmp_path)
+    assert len(main["h100"]) == 1
+    pushes = dash.read_push_summaries(tmp_path)
+    data = dash.branch_data(main, pushes)
+    assert [(r["run_id"], r["run_attempt"]) for r in pushes[branch]["h100"]] == [(12, 1), (9, 1), (11, 2), (13, 1)]
+    push = data[branch]["H100"]["runs"]
+    assert [(r["id"], r["sha"]) for r in push] == [("11.2", "0b" * 20), ("13.1", "0d" * 20)]
+    assert push[0]["ci"]["run"].endswith("/runs/11/attempts/2")
+    assert data[branch]["B200"]["runs"][0]["id"] == "12.1"
+    assert data["release/15.11.x"]["H100"]["runs"][0]["id"] == "14.1"
+    keys = data["main"]["H100"]["keys"]["mm fwd"]["caseKeys"]
+    index = next(i for i, key in keys.items() if key == "mm/sm100/two")
+    assert [r["ops"]["mm fwd"][index][0] for r in push] == [11, 30]
+
+    def download(*args):
+        if args[1] == "api":
+            return "tlx-ops-push-15.12.x-2026-12\n"
+        tag, target = args[3], args[args.index("--dir") + 1]
+        if tag == dash.TAG:
+            shutil.copy(tmp_path / "20261209.h100.json", target)
+            (tmp_path / "annotations.json").write_text("[]")
+            shutil.copy(tmp_path / "annotations.json", target)
+        else:
+            assert tag == "tlx-ops-push-15.12.x-2026-12"
+            for path in tmp_path.glob("push.*"):
+                shutil.copy(path, target)
+        return ""
+
+    monkeypatch.setattr(dash, "sh", download)
+    site = tmp_path / "site"
+    dash.render(SimpleNamespace(source=None, outdir=str(site)))
+    payload = json.JSONDecoder().raw_decode((site / "index.html").read_text().split("const RAW = ", 1)[1])[0]
+    assert payload["branches"] == data
+
+    # A busy day consumes one of the 60 dates, regardless of how many pushes it had.
+    for i in range(1, 60):
+        date = dt.date(2026, 12, 9) - dt.timedelta(days=i)
+        write_push(100 + i, 1, f"{date}T12:00:00Z", 100)
+    history = dash.branch_data(main, dash.read_push_summaries(tmp_path))[branch]["H100"]["runs"]
+    assert len(history) == 60 and history[0]["id"] == "158.1"
+
+
+def test_history_uses_only_prior_reliable_measurements_from_the_same_timing_regime():
+    nights = []
+    for i, value in enumerate([100, 99, 101, 160, 135, 250, 120, 80], 1):
+        case = event_case("one", value)
+        if value == 160:
+            case.update(status="pip", notes=["CV 6% over the 3% limit"])
+        night = bench_night(f"202612{i:02}", "a" * 40, case, timing={"replicates": 2 if value == 250 else 1})
+        night["cache_flush"] = "read" if value == 80 else "write"
+        nights.append(night)
+    runs = dash.branch_data({"b200": nights}, {})["main"]["B200"]["runs"]
+    guides = [r["ops"]["mm fwd"]["0"][5:] for r in runs]
+    assert guides == [[None, None]] * 3 + [[100, 100], [100, 100], [None, None], [101, 101], [None, None]]

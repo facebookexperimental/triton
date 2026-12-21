@@ -2535,11 +2535,6 @@ def _run_tma_mma_shared_inputs(warps, reps, ctas_per_cga, two_ctas, multicast, u
 def test_mma_shared_inputs(bitwidth, transpose_a, transpose_b, acc_dtype, warps, swizzling_a, swizzling_b, instr_m,
                            shape_m, shape_n, shape_k, ctas_per_cga, two_ctas):
     skip_if_unsupported_cluster_size(math.prod(ctas_per_cga))
-    # FIXME: Workaround for a bug in PTXAS when the shared layout is transposed and the swizzling is 0
-    # This is fixed in PTXAS 13.0.88. Remove once we upgrade
-    if bitwidth == 16 and ((transpose_a and swizzling_a == 0 and shape_m > 1) or
-                           (not transpose_b and swizzling_b == 0 and shape_n > 1)):
-        pytest.skip("Skipped due to a bug in PTXAS when the shared layout is transposed and the swizzling is 0")
     if ctas_per_cga[0] == 1 and two_ctas:
         pytest.skip("Need at least 2 CTAs for 2CTA mode")
 
@@ -2780,6 +2775,48 @@ def test_amd_direct_load_to_shared(use_buffer_load):
     else:
         assert re.search(r"global_load_lds", pgm.asm['amdgcn'], re.MULTILINE)
     assert 'vmcnt(0)' in pgm.asm['amdgcn']
+
+
+@pytest.mark.skipif(not (is_hip_cdna3() or is_hip_cdna4()), reason="Requires CDNA3 or CDNA4")
+@pytest.mark.parametrize("use_buffer_load", [False, True])
+@pytest.mark.parametrize("other", [0.0, 1.0])
+@pytest.mark.parametrize("counter_padding", [False, True])
+def test_amd_counter_padding_masked_load(use_buffer_load, other, counter_padding):
+
+    @gluon.jit
+    def kernel(inp, out, live, USE_BUFFER: ttgl.constexpr, OTHER: ttgl.constexpr):
+        blocked: ttgl.constexpr = ttgl.BlockedLayout([1], [64], [4], [0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, order=[0])
+        offsets = ttgl.arange(0, 256, layout=blocked)
+        first = ttgl.allocate_shared_memory(ttgl.float32, [256], shared)
+        second = ttgl.allocate_shared_memory(ttgl.float32, [256], shared)
+        cdna4_async_copy.global_load_to_shared(first, inp + offsets)
+        cdna4_async_copy.commit_group()
+        if USE_BUFFER:
+            cdna4_async_copy.buffer_load_to_shared(second, inp, offsets, mask=offsets < live, other=OTHER)
+        else:
+            cdna4_async_copy.global_load_to_shared(second, inp + offsets, mask=offsets < live, other=OTHER)
+        cdna4_async_copy.commit_group()
+        cdna4_async_copy.wait_group(1)
+        x = cdna4_async_copy.load_shared_relaxed(first, blocked)
+        cdna4_async_copy.wait_group(0)
+        y = cdna4_async_copy.load_shared_relaxed(second, blocked)
+        ttgl.store(out + offsets, x + y)
+
+    inp = torch.arange(256, dtype=torch.float32, device="cuda")
+    out = torch.empty_like(inp)
+    for live in (0, 192, 256):
+        pgm = kernel[(1, )](inp, out, live, use_buffer_load, other, counter_padding=counter_padding)
+        expected = inp + torch.where(torch.arange(256, device="cuda") < live, inp, other)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    has_hint = "amdgpu.balance_waits" in pgm.asm["llir"]
+    assert has_hint == (counter_padding and (not use_buffer_load or other != 0))
+    if has_hint:
+        assert "buffer_inv" in pgm.asm["amdgcn"]
+        assert "vmcnt(1)" in pgm.asm["amdgcn"]
+    else:
+        assert "buffer_inv" not in pgm.asm["amdgcn"]
 
 
 @pytest.mark.skipif(not (is_hip_rdna3() or is_hip_rdna4()), reason="Requires RDNA3 or RDNA4")

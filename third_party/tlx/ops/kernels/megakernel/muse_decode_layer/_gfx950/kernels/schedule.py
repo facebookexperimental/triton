@@ -49,6 +49,20 @@ def is_peer(plan, name):
 
 
 @triton.constexpr_function
+def is_fixed(plan, name):
+    """Whether mailbox region ``name`` is laid out once, not per row (``Plan.fixed``)."""
+    return plan.plan.is_fixed(name)
+
+
+@triton.constexpr_function
+def is_zero_sentinel(plan, name):
+    """Whether mailbox region ``name`` can hold zero-sentinel words: a fixed region (one word a value, not a row's
+    pairs) that is also a peer region. A peer region has two copies that launches alternate, so a word re-armed in
+    one launch is stored to again only two launches later; that spacing is what lets re-arming skip a fence."""
+    return plan.plan.is_fixed(name) and plan.plan.is_peer(name)
+
+
+@triton.constexpr_function
 def peer_copy(plan, name):
     """Pairs between the two copies of peer region ``name``."""
     return plan.plan.peer_copy(name)
@@ -68,6 +82,12 @@ def _stage_base(plan, name):
 @triton.constexpr_function
 def _stage_tasks(plan, name):
     return plan.plan.stage(name).tasks
+
+
+@triton.constexpr_function
+def stage_base(plan, name):
+    """The CTA that runs task 0 of stage ``name``."""
+    return _stage_base(plan, name)
 
 
 @triton.constexpr_function

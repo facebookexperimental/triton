@@ -1483,7 +1483,9 @@ class TestTLXFlashAttentionProviderMultiGfx950(unittest.TestCase):
     ("shape", "causal", "family"),
     [
         pytest.param((1, 16, 2, 4096, 4096, 64), False, "noncausal_fused_n256", id="fused-gqa8"),
-        pytest.param((1, 24, 24, 4096, 4096, 64), True, "causal_scheduled_mha", id="causal-mha"),
+        # 288 paired programs leave a nearly empty second wave, so this shape keeps the scheduled route.
+        pytest.param((1, 36, 36, 4096, 4096, 64), True, "causal_scheduled_mha", id="causal-mha"),
+        pytest.param((1, 16, 16, 8192, 8192, 64), True, "causal_fused_n256", id="causal-fused-paired-mha"),
         pytest.param((4, 48, 6, 1024, 1024, 64), True, "causal_scheduled_gqa8", id="causal-gqa8"),
         pytest.param(
             (4, 48, 6, 1024, 2048, 64),
@@ -1514,6 +1516,57 @@ def test_d64_selected_route_correctness_gfx950(shape, causal, family, monkeypatc
         relative_l2 = torch.linalg.vector_norm(result.float() - expected.float()) / torch.linalg.vector_norm(
             expected.float())
         assert relative_l2.item() < 5e-3, (name, relative_l2.item())
+
+
+@pytest.mark.parametrize(
+    ("shape", "cu_count", "eligible"),
+    [((1, 8, 8, 16384), 256, True),  # 256 paired programs: one full wave
+     ((1, 4, 4, 32768), 256, True), ((2, 8, 8, 16384), 256, True),  # two full waves
+     ((2, 32, 32, 16384), 256, True),  # eight full waves
+     ((1, 24, 24, 4096), 256, True),  # one partial wave
+     ((1, 8, 8, 4096), 256, True), ((3, 3, 3, 16384), 256, False),  # 288 programs: a 32-program second wave
+     ((1, 48, 48, 4096), 256, False),  # 384 programs: the second wave is half full
+     ((1, 8, 8, 16640), 256, False),  # S % 256 != 0
+     ((1, 16, 2, 8192), 256, False),  # GQA
+     ((1, 16, 16, 16384), 128, True),  # 512 programs: four full 128-CU waves
+     ((3, 3, 3, 16384), 128, False),  # 288 programs: a 32-program third wave
+     ],
+)
+def test_d64_fused_causal_eligibility_host(shape, cu_count, eligible):
+    batch, hq, hkv, seq = shape
+    q_shape, k_shape = (batch, hq, seq, 64), (batch, hkv, seq, 64)
+    kwargs = {"cu_count": cu_count, "sm_scale": 0.125}
+    assert amd_fa_bwd._is_d64_fused_causal_eligible(q_shape, k_shape, True, arch="gfx950", **kwargs) is eligible
+    assert not amd_fa_bwd._is_d64_fused_causal_eligible(q_shape, k_shape, False, arch="gfx950", **kwargs)
+    assert not amd_fa_bwd._is_d64_fused_causal_eligible(q_shape, k_shape, True, arch="gfx942", **kwargs)
+    for invalid_scale in (0.0, -0.125, float("nan")):
+        assert not amd_fa_bwd._is_d64_fused_causal_eligible(q_shape, k_shape, True, arch="gfx950", cu_count=cu_count,
+                                                            sm_scale=invalid_scale)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+@pytest.mark.parametrize("shape", [
+    pytest.param((1, 2, 2, 2048, 2048, 64), id="even-slabs"),
+    pytest.param((2, 3, 3, 2304, 2304, 64), id="odd-slabs-self-paired-middle"),
+    pytest.param((1, 1, 1, 256, 256, 64), id="single-slab"),
+])
+def test_d64_fused_causal_forced_correctness_gfx950(shape):
+    # Shapes outside the performance gate still exercise pairing, the self-paired middle slab and diagonal masking.
+    case = _make_d64_aten_case(shape, causal=True, seed=419)
+    dispatch = amd_fa_bwd._D64Dispatch("causal_fused_n256", owner_rows=32, key_rows=256, kv_splits=1)
+    q, k, v, out, do, lse, sm_scale, _causal = case.kernel_args
+    dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+    delta = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
+    amd_fa_bwd._run_bwd_d64(q, k, v, out, do, lse, delta, dq, dk, dv, sm_scale, True, dispatch)
+    torch.cuda.synchronize()
+    for name, result, expected in zip(("dq", "dk", "dv"), (dq, dk, dv), case.grads, strict=True):
+        assert torch.isfinite(result).all(), name
+        relative_l2 = torch.linalg.vector_norm(result.float() - expected.float()) / torch.linalg.vector_norm(
+            expected.float())
+        assert relative_l2.item() < 5e-3, (name, relative_l2.item())
+    device = torch.cuda.current_device()
+    for compiled in amd_fa_bwd._attn_bwd_d64_fused_n256_causal_kernel.device_caches[device][0].values():
+        _assert_scratch_free("_attn_bwd_d64_fused_n256_causal_kernel", compiled)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
@@ -1548,11 +1601,40 @@ def test_d64_causal_gqa8_codegen_is_scratch_free_gfx950(monkeypatch):
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+@pytest.mark.parametrize("n_ctx", [1024, 2048, 4096, 8192, 16384])
+def test_d128_causal_mha_main_kernel_is_scratch_free_gfx950(n_ctx):
+    # A spill in these kernels costs up to 1.5x (#4341 shapes on the AMD codegen LLVM).
+    batch, heads, head_dim = 16, 16, 128
+    q = torch.zeros((batch, heads, n_ctx, head_dim), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros_like(q)
+    o = torch.zeros_like(q)
+    do = torch.zeros_like(q)
+    lse = torch.zeros((batch, heads, n_ctx), device="cuda", dtype=torch.float32)
+    kernels = (amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_optimized_kernel,
+               amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_folded_kernel)
+    for kernel in kernels:
+        kernel.device_caches.clear()
+
+    fa_backward(q, k, v, o, do, lse, head_dim**-0.5, True)
+    torch.cuda.synchronize()
+
+    device = torch.cuda.current_device()
+    compiled_objects = [(kernel.fn.__name__, compiled)
+                        for kernel in kernels
+                        for compiled in kernel.device_caches[device][0].values()]
+    assert len(compiled_objects) == 1, [name for name, _ in compiled_objects]
+    for name, compiled in compiled_objects:
+        _assert_scratch_free(name, compiled)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
 @pytest.mark.parametrize("register_class", ("default", None, "vgpr", "agpr"), ids=("default", "none", "vgpr", "agpr"))
 @pytest.mark.parametrize(
     ("shape", "family", "default_class"),
     (
-        pytest.param((1, 8, 8, 16384, 16384, 64), "mha", None, id="mha"),
+        # 288 paired programs keep this shape on the scheduled route; 1x8x16K selects the fused causal kernel.
+        pytest.param((3, 3, 3, 16384, 16384, 64), "mha", None, id="mha"),
         pytest.param((1, 16, 2, 8192, 8192, 64), "gqa8", "agpr", id="gqa8"),
     ),
 )
@@ -3525,6 +3607,34 @@ def test_varlen_d128_fp32_dq_wave8_fallback_gfx950(monkeypatch, max_q, q_heads, 
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+@pytest.mark.parametrize("q_heads,kv_heads,producer", [
+    (12, 4, "_prefix_h12_ds_producer"),
+    (64, 8, "_prefix_h64_packed_ds_producer"),
+])
+def test_varlen_d128_prefix_ds_producer_has_no_mfma_hazard_stalls_gfx950(q_heads, kv_heads, producer):
+    # Opaque inline asm after a native MFMA receives a worst-case 18-cycle wait (s_nop 15; s_nop 3);
+    # in the dS loop that cost 8-10% (#3843). The two remaining waits are after the loop.
+    kernel = getattr(amd_fa_varlen_bwd, producer)
+    kernel.device_caches.clear()
+    lens_q, lens_kv = _make_seeded_extend_attention_lengths(19, 12331, 42)
+    cu_q = torch.tensor([0, *itertools.accumulate(lens_q)], device="cuda", dtype=torch.int32)
+    cu_kv = torch.tensor([0, *itertools.accumulate(lens_kv)], device="cuda", dtype=torch.int32)
+    q = torch.zeros((sum(lens_q), q_heads, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros((sum(lens_kv), kv_heads, 128), device="cuda", dtype=torch.bfloat16)
+    lse = torch.zeros((q_heads, sum(lens_q)), device="cuda", dtype=torch.float32)
+    plan = amd_fa_varlen_bwd.prepare_varlen_backward(cu_q, cu_kv)
+    amd_fa_varlen_bwd.fa_varlen_backward(q, k, torch.zeros_like(k), torch.zeros_like(q), torch.zeros_like(q), lse, plan,
+                                         128**-0.5, dq_atomic_fp32=True)
+    torch.cuda.synchronize()
+
+    compiled_objects = tuple(kernel.device_caches[torch.cuda.current_device()][0].values())
+    if not compiled_objects:
+        pytest.skip("the dS workspace allocation fell back under device memory pressure")
+    assert len(compiled_objects) == 1
+    assert compiled_objects[0].asm["amdgcn"].count("s_nop 15") <= 2
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
 def test_varlen_d128_causal_codegen_is_scratch_free_gfx950():
     kernel = amd_fa_varlen_bwd._varlen_bwd_interleaved_kernel
     kernel.device_caches.clear()
@@ -4046,8 +4156,7 @@ def test_dense_bwd_unmeasured_dispatch_is_unchanged(hq, hk, n, causal):
         pytest.param((16, 64, 8, 7936, 128), False, None, "original", 1, True, id="original-gqa-fallback"),
         pytest.param((16, 64, 8, 1024, 128), True, None, "folded", 1, True, id="folded-causal-gqa"),
         pytest.param((16, 16, 16, 1024, 128), True, None, "folded", 1, True, id="folded-causal-mha"),
-        pytest.param(
-            (16, 16, 16, 1024, 128), True, None, "optimized-forced", 1, True, id="forced-optimized-causal-mha"),
+        pytest.param((16, 16, 16, 1024, 128), True, None, "folded-owner", 1, True, id="forced-owner-causal-mha"),
         pytest.param((16, 16, 16, 2048, 128), True, None, "folded", 1, True, id="folded-causal-mha-2k"),
         pytest.param((16, 16, 16, 4096, 128), True, None, "optimized", 1, True, id="causal-mha-4k-fused-clear"),
         pytest.param((16, 16, 16, 16384, 128), True, None, "optimized", 1, True, id="causal-mha-16k-fused-clear"),
@@ -4077,13 +4186,13 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
     grad_out = torch.empty_like(q)
     lse = torch.empty(q.shape[:-1], device=q.device, dtype=torch.float32)
     dispatch = amd_fa_bwd._select_d128_interleaved_dispatch(q.shape, k.shape, causal, split_q=split_q)
-    if entry == "optimized-forced":
-        dispatch = replace(dispatch, main_entry=amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_optimized_kernel)
+    if entry == "folded-owner":
+        dispatch = replace(dispatch, owner_dq=True)
         monkeypatch.setattr(amd_fa_bwd, "_select_d128_interleaved_dispatch", lambda *args, **kwargs: dispatch)
     expected_entry = {
         "original": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_kernel,
         "optimized": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_optimized_kernel,
-        "optimized-forced": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_optimized_kernel,
+        "folded-owner": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_folded_kernel,
         "folded": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_folded_kernel,
         "bm32": amd_fa_bwd._attn_bwd_dkdv_dq_d128_gqa_bm32_kernel,
     }[entry]
@@ -4096,7 +4205,7 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
     main.assert_called_once()
     preprocess_args, preprocess_kwargs = preprocess.call_args
     preprocess_kwargs = dict(preprocess_kwargs)
-    owner_output = causal and entry == "folded" and shape == (16, 16, 16, 1024, 128)
+    owner_output = causal and entry == "folded-owner" and shape == (16, 16, 16, 1024, 128)
     inplace_output = causal and shape == (16, 16, 16, 16384, 128)
     assert (gradients[0] is main.call_args.args[6]) is (owner_output or inplace_output)
     dq_tail_acc = main.call_args.kwargs["dq_tail_acc"]
@@ -4112,7 +4221,8 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
         assert preprocess_kwargs.pop("dq_acc") is main.call_args.args[6]
     elif amd_fa_bwd._is_short_causal_mha(shape, causal, expected_split):
         assert preprocess_kwargs.pop("block_m") == 32
-        if entry == "folded" and shape == (16, 16, 16, 1024, 128):
+        if causal and entry.startswith("folded") and shape == (16, 16, 16, 1024, 128):
+            # Folded MHA1K owners store each row's first dQ tile, so preprocessing skips the zero fill.
             assert "dq_acc" not in preprocess_kwargs
         else:
             assert preprocess_kwargs.pop("dq_acc") is main.call_args.args[6]
@@ -4134,6 +4244,13 @@ def test_dense_bwd_lse_preprocess_matches_dispatch_host(shape, causal, split_q, 
         assert main_lse is lse
 
 
+def _force_owner_d128_dispatch(monkeypatch):
+    # Automatic dispatch never selects the owner-dQ route; tests reach it through a forced dispatch.
+    select = amd_fa_bwd._select_optimized_d128_interleaved_dispatch
+    monkeypatch.setattr(amd_fa_bwd, "_select_optimized_d128_interleaved_dispatch",
+                        lambda *args, **kwargs: replace(select(*args, **kwargs), owner_dq=True))
+
+
 @pytest.mark.parametrize("shape,programs", [
     ((16, 16, 16, 1024, 128), 256),
     ((16, 16, 16, 2048, 128), 512),
@@ -4152,6 +4269,8 @@ def test_dense_bwd_folded_grid_matches_stride_host(shape, programs, monkeypatch)
     monkeypatch.setattr(amd_fa_bwd, "_matrix_instr_nonkdim", lambda: 16)
     monkeypatch.setattr(amd_fa_bwd, "_attn_bwd_dkdv_dq_d128_gqa_folded_kernel", kernel)
     monkeypatch.setattr(amd_fa_bwd, "_attn_bwd_dq_native_optimized_convert_kernel", HostKernel())
+    if shape == (16, 16, 16, 1024, 128):
+        _force_owner_d128_dispatch(monkeypatch)
     batch, hq, hk, n_ctx, d = shape
     q = torch.empty((batch, hq, n_ctx, d), device="meta", dtype=torch.bfloat16)
     k = torch.empty((batch, hk, n_ctx, d), device=q.device, dtype=q.dtype)
@@ -4184,6 +4303,7 @@ def test_dense_bwd_owner_convert_output_alias_host(share_accumulator, monkeypatc
     monkeypatch.setattr(amd_fa_bwd, "_matrix_instr_nonkdim", lambda: 16)
     monkeypatch.setattr(amd_fa_bwd, "_attn_bwd_dkdv_dq_d128_gqa_folded_kernel", main)
     monkeypatch.setattr(amd_fa_bwd, "_attn_bwd_dq_native_optimized_convert_kernel", convert)
+    _force_owner_d128_dispatch(monkeypatch)
     q = torch.empty((16, 16, 1024, 128), device="meta", dtype=torch.bfloat16)
     accumulator = torch.empty_like(q)
     output = accumulator if share_accumulator else torch.empty_like(q)

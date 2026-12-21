@@ -1720,6 +1720,14 @@ SmallVector<Value> lowerLocalLdSt(
                                           /*offsetInBytes=*/true);
   }
 
+  // A tile origin can flip low address bits in a swizzled allocation.
+  // Keep each vector below the lowest bit the origin can change.
+  if (maskSpanAffineOffset) {
+    int alignment = maskSpanAffineOffset & -maskSpanAffineOffset;
+    maybeMaxVecElems =
+        std::min(maybeMaxVecElems.value_or(alignment), alignment);
+  }
+
   // Get shared memory bases from the SharedMemoryObject.
   // For non-partitioned tensors, this returns a single base.
   // For partitioned tensors, this returns all bases (one per partition).
@@ -1991,7 +1999,7 @@ static bool atomicResultHasOrderingBarrier(Operation *op) {
 }
 
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  RewriterBase &rewriter,
+                                  MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo) {
   // The region's entry/exit barriers already provide this ordering.
   if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
@@ -2008,6 +2016,11 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
   OpBuilder::InsertionGuard guard(rewriter);
   if (stages.beforeMemoryEffects) {
     rewriter.setInsertionPoint(op);
+    // Every warp releases its own writes; the barrier then orders them all
+    // before the atomic, whichever thread issues it.
+    if (triton::gpu::lookupNumWarps(op) > 1 ||
+        triton::gpu::lookupNumCTAs(op) > 1)
+      targetInfo.releaseBeforeAtomicBarrier(op->getLoc(), rewriter, memScope);
     emitBarrier();
   }
   if (stages.afterMemoryEffects) {

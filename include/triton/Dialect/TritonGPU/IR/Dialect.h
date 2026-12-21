@@ -413,9 +413,16 @@ SmallVector<int64_t> getAllocationShapePerCTA(Attribute layout,
                                               ArrayRef<int64_t> shape);
 SmallVector<int64_t> getAllocationShapePerCTA(Type type);
 
-// Returns the layout of an NPOT tile allocated without its pow2 cover: a padded
-// tile's own map, or the cover's when its leading offsets hold the tile (NPOT
-// rows across panels as digits). Else sets `reason`; the tile keeps its cover.
+// Returns the layout of a rank-2 NPOT tile allocated without its pow2 cover:
+// the cover's layout when it maps [0, product(tile)) onto the tile, or, for
+// NPOT rows across whole panels, the cover's panels at stride rows * width.
+// Swizzled and rotating panels span the contiguous dim's pow2 part; a padded
+// tile gives its linear component. Otherwise sets `reason` and fails, and the
+// tile keeps its cover.
+//
+// The rank-2 path requires a single CTA. A rank-1 tile uses the cover's
+// layout if its leading offsets hold the tile, or its own linear component
+// for a padded layout.
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason = nullptr);
@@ -465,6 +472,9 @@ LogicalResult
 verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
                         Attribute layout, ArrayRef<int64_t> shape,
                         ArrayRef<int64_t> allocShape);
+
+// Whether size is a power of two or its pow2 cover reaches allocSize.
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize);
 
 // Returns why a mixed-radix access can't use the buffer, or std::nullopt. The
 // component overload is for Prefetch, which judges a slice before creating it.
@@ -586,6 +596,10 @@ expandMatrixOrderWithBatch(llvm::ArrayRef<unsigned> o);
 // Return true if the two layouts represent the exact same mapping.
 bool areLayoutsEquivalent(ArrayRef<int64_t> shape, LayoutEncodingTrait lhs,
                           LayoutEncodingTrait rhs);
+
+// A shared encoding describes the allocation rather than the logical view.
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                        unsigned rank);
 
 // Return true if the innermost numElems are contiguous.
 bool isInnermostContiguous(MemDescType type, unsigned numElems);
