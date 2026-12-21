@@ -1110,14 +1110,20 @@ tt.func @reuse_argument(%lb: i32, %ub: i32, %step: i32) {
   tt.return
 }
 
-// Three cross-partition iter_args => three semaphore pairs
+// SMEM-LABEL: tt.func @multiplicity_branch(
 tt.func @multiplicity_branch(%lb: i32, %ub: i32, %step: i32) {
   %cst0 = arith.constant dense<0> : !ty
   %cst1 = arith.constant dense<1> : !ty
   %cst2 = arith.constant dense<2> : !ty
 
+  // SMEM: [[BUF_A:%.*]] = ttg.local_alloc
+  // SMEM: [[BUF_B:%.*]] = ttg.local_alloc
+  // SMEM: [[BUF_C:%.*]] = ttg.local_alloc
+  // SMEM: scf.for {{.*}} iter_args([[A:%.*]] = {{.*}}, [[B:%.*]] = {{.*}}, [[C:%.*]] = {{.*}})
   scf.for %i = %lb to %ub step %step iter_args(%a = %cst0, %b = %cst1, %c = %cst2) -> (!ty, !ty, !ty) : i32 {
-    // Producer puts for %c, %b, %a — all in partition 0
+    // SMEM-DAG: ttg.local_store [[A]], [[BUF_A]] {ttg.partition = array<i32: 0>}
+    // SMEM-DAG: ttg.local_store [[B]], [[BUF_B]] {ttg.partition = array<i32: 0>}
+    // SMEM-DAG: ttg.local_store [[C]], [[BUF_C]] {ttg.partition = array<i32: 0>}
     %0 = "op_a"() {ttg.partition = array<i32: 0>} : () -> !ty
 
     // Consumer for %a in partition 1
@@ -1134,13 +1140,20 @@ tt.func @multiplicity_branch(%lb: i32, %ub: i32, %step: i32) {
   tt.return
 }
 
+// SMEM-LABEL: tt.func @multiplicity_branch2(
 tt.func @multiplicity_branch2(%lb: i32, %ub: i32, %step: i32) {
   %cst0 = arith.constant dense<0> : !ty
   %cst1 = arith.constant dense<1> : !ty
   %cst2 = arith.constant dense<2> : !ty
 
+  // SMEM: [[BUF_A:%.*]] = ttg.local_alloc
+  // SMEM: [[BUF_B:%.*]] = ttg.local_alloc
+  // SMEM: [[BUF_C:%.*]] = ttg.local_alloc
+  // SMEM: scf.for {{.*}} iter_args([[A:%.*]] = {{.*}}, [[B:%.*]] = {{.*}}, [[C:%.*]] = {{.*}})
   scf.for %i = %lb to %ub step %step iter_args(%a = %cst0, %b = %cst1, %c = %cst2) -> (!ty, !ty, !ty) : i32 {
-    // Producer puts: %c from partition 2, %b from partition 1, %a from partition 0
+    // SMEM-DAG: ttg.local_store [[A]], [[BUF_A]] {ttg.partition = array<i32: 0>}
+    // SMEM-DAG: ttg.local_store [[B]], [[BUF_B]] {ttg.partition = array<i32: 1>}
+    // SMEM-DAG: ttg.local_store [[C]], [[BUF_C]] {ttg.partition = array<i32: 2>}
     %0 = "op_a"() {ttg.partition = array<i32: 0>} : () -> !ty
 
     // Consumer for %a in partition 1
@@ -1180,12 +1193,15 @@ tt.func @self_recursion_and_use(%lb: i32, %ub: i32, %step: i32) {
   tt.return
 }
 
+// SMEM-LABEL: tt.func @conditional_consumer
 tt.func @conditional_consumer(%lb: i32, %ub: i32, %step: i32) {
+  // SMEM: [[COND_BUF:%.*]] = ttg.local_alloc
   scf.for %i = %lb to %ub step %step : i32 {
+    // SMEM: [[VALUE:%.*]] = "producer"()
     %0 = "producer"() {ttg.partition = array<i32: 0>} : () -> !ty
-    // Producer: acquire EMPTY, buffer, store, release FULL
+    // SMEM: ttg.local_store [[VALUE]], [[COND_BUF]] {ttg.partition = array<i32: 0>}
     %cond = "rand"() {ttg.partition = array<i32: 1>} : () -> i1
-    // Consumer: acquire FULL, buffer, load, release EMPTY (before if)
+    // SMEM: scf.if
     %1 = scf.if %cond -> !ty {
       "something"() {ttg.partition = array<i32: 1>} : () -> ()
       scf.yield {ttg.partition = array<i32: 1>} %0 : !ty
