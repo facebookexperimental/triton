@@ -1,6 +1,7 @@
 """Paged BF16 GQA: independent FP64 reference, boundaries and recovery."""
 
 import math
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -746,6 +747,9 @@ def _d128_check(q, k, v, table, seqs, window, out, *, prescaled, rows_per_seq=No
 @pytest.mark.parametrize("seqs", [
     [(512, 0)],
     [(40, 0)],
+    # One valid key on each final page. Full query blocks keep padded rows from triggering replay,
+    # so every four-slot ring remainder is checked on the fast path as well.
+    [(1, 64 * pages) for pages in range(522, 526)] + [(32, 64 * pages - 31) for pages in range(522, 526)],
     [(300, 0), (700, 0)],
     [(100, 3000)],
     [(1000, 0), (17, 2500), (0, 64)],
@@ -776,12 +780,38 @@ def test_paged_prefill_d128_single_sequence_tail_split(seqs):
     _d128_call(q, kp, vp, out, cu, lengths, table, seqs, 0, prescaled=True)
     assert torch.isfinite(out).all()
     _d128_check(q, k, v, table, seqs, 0, out, prescaled=True, rows_per_seq=160)
-    # Batched with a second sequence (no tail split), each sequence's rows are unchanged.
+    # A second sequence disables the tail split. Check both sequences against the reference.
     seqs2 = seqs + [(64, 0)]
     q2, k2, v2, kp2, vp2, table2, cu2, lengths2 = _d128_inputs(seqs2)
     out2 = torch.full_like(q2, float("nan"))
     _d128_call(q2, kp2, vp2, out2, cu2, lengths2, table2, seqs2, 0, prescaled=True)
     _d128_check(q2, k2, v2, table2, seqs2, 0, out2, prescaled=True, rows_per_seq=160)
+
+
+def test_paged_prefill_d128_three_way_tail_split(monkeypatch):
+    from triton.tlx.ops.kernels.paged_prefill import gfx1250_d128 as d128
+
+    # Two KV heads per 32-query block. Leave one block in the last round (4128 queries on 256 CUs).
+    cus = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    blocks = triton.cdiv(cus, 2) + 1
+    seqs = [(32 * blocks, 32768)]
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    out = torch.full_like(q, float("nan"))
+    # The C dispatcher can bypass Python run wrappers on a cache hit.
+    monkeypatch.setattr(triton.knobs.runtime, "use_triton_dispatcher", False)
+    full = Mock(wraps=d128.full_kernel.run)
+    combine = Mock(wraps=d128.tail_combine_kernel.run)
+    monkeypatch.setattr(d128.full_kernel, "run", full)
+    monkeypatch.setattr(d128.tail_combine_kernel, "run", combine)
+    _d128_call(q, kp, vp, out, cu, lengths, table, seqs, 0, prescaled=True)
+    assert [call.kwargs["grid"] for call in full.call_args_list] == [(2, blocks - 1), (2, 1, 3)]
+    assert full.call_args.kwargs["NSPLIT"] == 3
+    assert full.call_args.kwargs["SLOTS"] == 4
+    combine.assert_called_once()
+    assert combine.call_args.kwargs["SPLITS"] == 3
+    assert torch.isfinite(out).all()
+    # The split covers the first 32 rows. Also check the last block from the unsplit launch.
+    _d128_check(q, k, v, table, seqs, 0, out, prescaled=True, rows_per_seq=32)
 
 
 @pytest.mark.parametrize("window", [0, 2047])
@@ -794,6 +824,19 @@ def test_paged_prefill_d128_large_logits_replay(window):
     _d128_call(q, kp, vp, out, cu, lengths, table, seqs, window, prescaled=True)
     assert torch.isfinite(out).all()
     _d128_check(q, k, v, table, seqs, window, out, prescaled=True, rows_per_seq=96)
+
+
+def test_paged_prefill_d128_four_slot_overflow_replay():
+    seqs = [(32, 32768)]
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    # Plant a score of 256 outside the first and peek pages. The fixed-center exp2 must overflow.
+    q.fill_(1)
+    page = table[0, 1]
+    k[page, 0] = 2
+    kp[page, :, :, 0, :] = 2
+    out = torch.full_like(q, float("nan"))
+    _d128_call(q, kp, vp, out, cu, lengths, table, seqs, 0, prescaled=True)
+    _d128_check(q, k, v, table, seqs, 0, out, prescaled=True)
 
 
 def _d128_qparam_pages(seqs, kv_heads=2, pitch_pad=48, seed=7):
@@ -850,6 +893,7 @@ def _d128_qparam_call(q, k8, v8, out, cu, lengths, table, seqs, window):
 @pytest.mark.parametrize("window", [0, 2047])
 @pytest.mark.parametrize("seqs", [
     [(40, 0)],
+    [(32, 32768)],
     [(300, 0), (700, 0)],
     [(100, 3000)],
     [(1000, 0), (17, 2500), (0, 64)],

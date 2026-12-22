@@ -7991,6 +7991,28 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
     assert amdgcn.count("tensor_store_from_lds") + amdgcn.count("tensor.store.from.lds") == 1
 
 
+def test_gfx1250_d128_prefill_tail_split_resources():
+    """Keep the four-slot split below the VGPR limit without spilling to scratch."""
+    from triton.tlx.ops.kernels.paged_prefill import gfx1250_d128
+
+    kernel = gfx1250_d128.full_kernel
+    signature = dict(Q="*bf16", K="*bf16", V="*bf16", Tables="*i32", Out="*bf16", CuQ="*i32", UsedK="*i64",
+                     NPAGES="i32", TABLE_STRIDE="i32", NBLK="i32", KH="constexpr", QOFF="i32", NSPLIT="constexpr",
+                     W="*fp32", LSE="*fp32", WS_ROWS="i32", SLOTS="constexpr")
+    constants = dict(KH=2, NSPLIT=gfx1250_d128.TAIL_SPLITS, SLOTS=4)
+    # Match the aligned, sub-2 GiB allocations in the tail-split test.
+    attrs = {(kernel.arg_names.index(name), ): [("tt.divisibility", 16), ("tt.pointer_range", 32)]
+             for name, dtype in signature.items()
+             if dtype.startswith("*")}
+    compiled = triton_compile(ASTSource(kernel, signature, constants, attrs=attrs),
+                              target=GPUTarget("hip", "gfx1250", 32), options=dict(waves_per_eu=1,
+                                                                                   **gfx1250_d128._COMPILE))
+    # Scalar registers can spill to VGPR lanes without using scratch.
+    amdgcn = compiled.asm["amdgcn"]
+    assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
+    assert re.search(r"^\s*\.private_segment_fixed_size:\s*0\s*$", amdgcn, re.MULTILINE)
+
+
 @pytest.mark.parametrize("block_m,warps,waves,window,shuffled,length_type",
                          [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
                           for m in (64, 128, 256, 512)

@@ -7,7 +7,7 @@ int32 ``cu_q`` offsets, int32/int64 KV lengths and an int32 page table.
 Two kernels, ported from optimized AITER Gluon head-128 kernels (``unified_attention_2d.py``):
 - ``full_kernel`` (global attention): 256-row tiles, one wave per SIMD. Fixed softmax center from the first tile and
   the last fully visible ("peek") tile; a cold exact pass replays the block when a row sum overflows. The steady loop
-  runs four stages per key tile (QK of key halves 0 and 1, PV of head halves 0 and 1), unrolled in pairs. For one
+  runs four stages per key tile (QK of key halves 0 and 1, PV of head halves 0 and 1), unrolled by two or four. For one
   sequence after a cached prefix of at least 32K keys whose grid leaves a partial last round, the lightest query
   blocks split their keys three ways (``tail_combine_kernel`` merges them).
 - ``window_kernel`` (sliding window): 128-row tiles, two waves per SIMD, a running maximum per tile with an
@@ -137,30 +137,46 @@ def _causal(s, tile, h: tl.constexpr, qpos):
 
 
 @triton.jit
-def _step(j, b_cur, b_nxt, k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, n2, n3, q, seed, kd, vd, kb, vb, trow, hi,
-          KH: tl.constexpr):
-    # QK of tile j+1 and PV of tile j; the K_{j+2} LDS read follows PV-0 behind a scheduling barrier.
-    n4 = _ids(trow, j + 4, hi)
+def _step(j, slot, k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, pages, q, seed, kd, vd, kb, vb, trow, hi,
+          KH: tl.constexpr, SLOTS: tl.constexpr):
+    # Compute QK(j+1) and PV(j). The four-slot ring pairs V(j) with K(j+2) in the same slot, so one
+    # wait covers both. With two slots we must wait separately before recycling the current V slot.
+    other = (slot + SLOTS - 1) % SLOTS
+    # The queued page IDs cover j+2..j+3 with two slots and j+3..j+5 with four.
+    page = _ids(trow, j + SLOTS + 2, hi)
     qk0 = _wmma(q, k0, seed)
+    va0, vb0, va1, vb1 = _ld_v4(vb, slot, SLOTS)
+    if SLOTS == 4:
+        _tdm(vd, vb, other, pages[0], KH)
+        _tdm(kd, kb, other, pages[2], KH)
+    else:
+        _tdm(kd, kb, other, pages[1], KH)
+    # Overlap the first conversion with QK-0 and the exponentials with QK-1.
+    p0b = p0.to(tl.bfloat16)
+    tlx.amd_sched_barrier(0)
     p1 = tl.exp2(qk1_shifted)
     qk1 = _wmma(q, k1, seed)
-    va0, vb0, va1, vb1 = _ld_v4(vb, b_cur, 2)
-    _tdm(kd, kb, b_nxt, n3, KH)
+    tlx.amd_sched_barrier(0)
     Lsum = Lsum + tl.sum(p0 + p1, 1)
-    p0b = p0.to(tl.bfloat16)
     p1b = p1.to(tl.bfloat16)
     acc0 = _pv(p0b, p1b, va0, vb0, acc0)
     tlx.amd_sched_barrier(0)
-    k0, k1 = _ld_k2(kb, b_cur, 2)
-    _tdm(vd, vb, b_cur, n2, KH)
+    if SLOTS == 4:
+        k0, k1 = _k_half(kb, slot, 0), _k_half(kb, slot, 1)
+        pages = (pages[1], pages[2], page)
+    else:
+        k0, k1 = _ld_k2(kb, slot, 2)
+        _tdm(vd, vb, slot, pages[0], KH)
+        pages = (pages[1], page)
     acc1 = _pv(p0b, p1b, va1, vb1, acc1)
     p0 = tl.exp2(qk0)
-    return k0, k1, qk1, p0, Lsum, acc0, acc1, n3, n4
+    return k0, k1, qk1, p0, Lsum, acc0, acc1, pages
 
 
 @triton.jit(do_not_specialize=["NPAGES", "TABLE_STRIDE", "NBLK", "QOFF", "WS_ROWS"])
 def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH: tl.constexpr, QOFF=0,
-                NSPLIT: tl.constexpr = 1, W=None, LSE=None, WS_ROWS=0):
+                NSPLIT: tl.constexpr = 1, W=None, LSE=None, WS_ROWS=0, SLOTS: tl.constexpr = 2):
+    tl.static_assert(SLOTS == 2 or SLOTS == 4)
     D: tl.constexpr = 128
     BM: tl.constexpr = 256
     TOK: tl.constexpr = BM // 8
@@ -172,11 +188,13 @@ def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH
     head = kv_head * 8
 
     qd = tl.make_tensor_descriptor(Q + q_start * KH * 8 * D + head * D, [SQ, 8 * D], [KH * 8 * D, 1], [TOK, 8 * D])
-    qb = tlx.local_alloc((TOK, 8 * D), tl.bfloat16, 1)
+    # Pin the padding of each 128-element Q row to keep register allocation stable across compiler layouts.
+    q_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([(128, 8)], [TOK, 8 * D], [1, 0])
+    qb = tlx.local_alloc((TOK, 8 * D), tl.bfloat16, 1, layout=q_layout)
     kd = tl.make_tensor_descriptor(K + kv_head * 64 * D, [NPAGES * KH * 16, 512], [512, 1], [16, 512])
     vd = tl.make_tensor_descriptor(V + kv_head * 64 * D, [NPAGES * KH * 16, 512], [512, 1], [16, 512])
-    kb = tlx.local_alloc((16, 512), tl.bfloat16, 2, layout=_lin())
-    vb = tlx.local_alloc((16, 512), tl.bfloat16, 2, layout=_lin())
+    kb = tlx.local_alloc((16, 512), tl.bfloat16, SLOTS, layout=_lin())
+    vb = tlx.local_alloc((16, 512), tl.bfloat16, SLOTS, layout=_lin())
     trow = Tables + batch.to(tl.int64) * TABLE_STRIDE
     # page reads past the sequence (prefetch, padding tiles) reread its last page
     hi = tl.minimum(TABLE_STRIDE - 1, tl.maximum(tl.cdiv(SK, 64) - 1, 0))
@@ -202,22 +220,24 @@ def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH
     tlx.async_amd_descriptor_wait(0)
     q = tlx.local_load(tlx.local_reshape(tlx.local_view(qb, 0), [BM, D]), relaxed=True)
 
-    # The peek tile (last fully visible) goes to K slot 1, the first tile to slot 0 right behind it.
+    # V(t) and K(t+2) share the slot index (t - t0) % SLOTS. Use the second K page's slot for the peek.
+    first: tl.constexpr = SLOTS - 2
+    second: tl.constexpr = SLOTS - 1
     peek = tl.maximum(safe - 1, t0)
     n0 = _ids(trow, t0, hi)
     n1 = _ids(trow, t0 + 1, hi)
     n2 = _ids(trow, t0 + 2, hi)
     n3 = _ids(trow, t0 + 3, hi)
     z = tl.zeros((BM, 32), tl.float32)
-    _tdm(kd, kb, 1, _ids(trow, peek, hi), KH)
-    _tdm(kd, kb, 0, n0, KH)
-    kp0, kp1 = _ld_k2(kb, 1, 1)
+    _tdm(kd, kb, second, _ids(trow, peek, hi), KH)
+    _tdm(kd, kb, first, n0, KH)
+    kp0, kp1 = _ld_k2(kb, second, 1)
     m_peek = tl.maximum(tl.max(_wmma(q, kp0, z), 1), tl.max(_wmma(q, kp1, z), 1))
     m_peek = tl.where(safe > t0, m_peek, -float("inf"))
 
-    _tdm(kd, kb, 1, n1, KH)
+    _tdm(kd, kb, second, n1, KH)
     _tdm(vd, vb, 0, n0, KH)
-    k0, k1 = _ld_k2(kb, 0, 2)
+    k0, k1 = _ld_k2(kb, first, 2)
     _tdm(kd, kb, 0, n2, KH)
     _tdm(vd, vb, 1, n1, KH)
     qk0 = _wmma(q, k0, z)
@@ -226,7 +246,16 @@ def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH
         qk0 = _causal(qk0, t0, 0, qpos)
         qk1 = _causal(qk1, t0, 1, qpos)
     M = tl.maximum(tl.maximum(tl.max(qk0, 1), tl.max(qk1, 1)), m_peek)
-    k0, k1 = _ld_k2(kb, 1, 3)
+    k0, k1 = _ld_k2(kb, second, 3)
+    if SLOTS == 4:
+        n4 = _ids(trow, t0 + 4, hi)
+        n5 = _ids(trow, t0 + 5, hi)
+        _tdm(kd, kb, 1, n3, KH)
+        _tdm(vd, vb, 2, n2, KH)
+        _tdm(kd, kb, first, n4, KH)
+        pages = (n3, n4, n5)
+    else:
+        pages = (n2, n3)
     qk1_shifted = qk1 - M[:, None]
     p0 = tl.exp2(qk0 - M[:, None])
     seed = z - M[:, None]
@@ -234,40 +263,42 @@ def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH
     acc0 = tl.zeros([BM, 64], tl.float32)
     acc1 = tl.zeros([BM, 64], tl.float32)
 
-    # Steady tiles [t0, tile_end - 3) carry no mask: pairs with constant buffer slots, then an odd tile.
+    # Unroll full groups with constant slot indices, then handle the remaining mask-free tiles.
     loop_hi = tile_end - 3
-    pair_hi = t0 + (loop_hi - t0) // 2 * 2
-    for j0 in range(t0, pair_hi, 2):
-        k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, n2, n3 = _step(j0, 0, 1, k0, k1, qk1_shifted, p0, Lsum, acc0, acc1,
-                                                                  n2, n3, q, seed, kd, vd, kb, vb, trow, hi, KH)
-        tlx.amd_sched_barrier(0)
-        k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, n2, n3 = _step(j0 + 1, 1, 0, k0, k1, qk1_shifted, p0, Lsum, acc0,
-                                                                  acc1, n2, n3, q, seed, kd, vd, kb, vb, trow, hi, KH)
-        tlx.amd_sched_barrier(0)
-    for j in range(pair_hi, loop_hi):
-        b_cur = (j - t0) % 2
-        k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, n2, n3 = _step(j, b_cur, 1 - b_cur, k0, k1, qk1_shifted, p0, Lsum,
-                                                                  acc0, acc1, n2, n3, q, seed, kd, vd, kb, vb, trow, hi,
-                                                                  KH)
+    group_hi = t0 + (loop_hi - t0) // SLOTS * SLOTS
+    for j0 in range(t0, group_hi, SLOTS):
+        for idx in tl.static_range(SLOTS):
+            k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, pages = _step(j0 + idx, idx, k0, k1, qk1_shifted, p0, Lsum, acc0,
+                                                                     acc1, pages, q, seed, kd, vd, kb, vb, trow, hi, KH,
+                                                                     SLOTS)
+            tlx.amd_sched_barrier(0)
+    for j in range(group_hi, loop_hi):
+        k0, k1, qk1_shifted, p0, Lsum, acc0, acc1, pages = _step(j, (j - t0) % SLOTS, k0, k1, qk1_shifted, p0, Lsum,
+                                                                 acc0, acc1, pages, q, seed, kd, vd, kb, vb, trow, hi,
+                                                                 KH, SLOTS)
 
     # Epilogue: tiles tile_end-3 (probabilities pending), tile_end-2 (K in registers) and tile_end-1.
     e2 = tile_end - 2
     e3 = tile_end - 1
-    b_cur = (tile_end - 3 - t0) % 2
-    b_nxt = 1 - b_cur
+    b_cur = (tile_end - 3 - t0) % SLOTS
+    b_nxt = (b_cur + 1) % SLOTS
+    b_end = (b_cur + 2) % SLOTS
     qk0 = _wmma(q, k0, seed)
     p1 = tl.exp2(qk1_shifted)
     if e2 >= safe:
         qk0 = _causal(qk0, e2, 0, qpos)
-    va0, vb0, va1, vb1 = _ld_v4(vb, b_cur, 2)
+    va0, vb0, va1, vb1 = _ld_v4(vb, b_cur, SLOTS)
     qk1 = _wmma(q, k1, seed)
     if e2 >= safe:
         qk1 = _causal(qk1, e2, 1, qpos)
     Lsum = Lsum + tl.sum(p0 + p1, 1)
     p0b = p0.to(tl.bfloat16)
     p1b = p1.to(tl.bfloat16)
-    _tdm(vd, vb, b_cur, n2, KH)
-    k0, k1 = _ld_k2(kb, b_cur, 2)
+    if SLOTS == 4:
+        k0, k1 = _k_half(kb, b_cur, 0), _k_half(kb, b_cur, 1)
+    else:
+        _tdm(vd, vb, b_cur, pages[0], KH)
+        k0, k1 = _ld_k2(kb, b_cur, 2)
     acc0 = _pv(p0b, p1b, va0, vb0, acc0)
     acc1 = _pv(p0b, p1b, va1, vb1, acc1)
     p0 = tl.exp2(qk0)
@@ -279,7 +310,7 @@ def full_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE, NBLK, KH
     p0b = p0.to(tl.bfloat16)
     p1b = p1.to(tl.bfloat16)
     acc0 = _pv(p0b, p1b, va0, vb0, acc0)
-    wa0, wb0, wa1, wb1 = _ld_v4(vb, b_cur, 0)
+    wa0, wb0, wa1, wb1 = _ld_v4(vb, b_end, 0)
     wa0, wb0, wa1, wb1 = _vmask4(wa0, wb0, wa1, wb1, e3, SK)
     acc1 = _pv(p0b, p1b, va1, vb1, acc1)
     p0 = tl.exp2(qk0)
@@ -637,8 +668,9 @@ def dequant_pages(k, v, tables, used_k, cu_q, max_context_len, window):
 
 # --- launch -----------------------------------------------------------------------------------------------------------
 
-_COMPILE = dict(num_warps=4, enable_tree_reduction=True, llvm_fn_attrs="amdgpu-sched-strategy=coexec")
-_WINDOW_COMPILE = dict(_COMPILE, llvm_fn_attrs="amdgpu-sched-strategy=coexec,amdgpu-hazard-tuple-reassign=true")
+_COMMON = dict(num_warps=4, enable_tree_reduction=True)
+_COMPILE = dict(_COMMON, enable_wmma_queuing=True, llvm_fn_attrs="amdgpu-sched-strategy=coexec")
+_WINDOW_COMPILE = dict(_COMMON, llvm_fn_attrs="amdgpu-sched-strategy=coexec,amdgpu-hazard-tuple-reassign=true")
 
 
 def launch(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, max_context_len=0):
@@ -656,7 +688,9 @@ def launch(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, max_context_l
     nblk = triton.cdiv(max_q, tok)
     items = nseq * nblk
     tail = 0
-    if nseq == 1 and max_context_len - max_q >= TAIL_MIN_PREFIX:
+    # Reuse the split threshold. The extra prefetches and larger loop only paid off on long prefixes.
+    long_prefix = max_context_len - max_q >= TAIL_MIN_PREFIX
+    if nseq == 1 and long_prefix:
         # One sequence after a long cached prefix: the lightest query blocks of a partial last round split their keys
         # three ways. Without such a prefix the two extra launches cost more than the idle slots.
         slots = torch.cuda.get_device_properties(q.device).multi_processor_count
@@ -664,13 +698,13 @@ def launch(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, max_context_l
             tail = min((kh * items % slots) // kh, items)
     if items > tail:
         full_kernel[(kh, items - tail)](q, k, v, tables, out, cu_q, used_k, k.shape[0], tables.stride(0), nblk, KH=kh,
-                                        QOFF=tail, waves_per_eu=1, **_COMPILE)
+                                        QOFF=tail, SLOTS=4 if long_prefix else 2, waves_per_eu=1, **_COMPILE)
     if tail:
         rows = max_q * q.shape[1]
         w_ws = torch.empty(TAIL_SPLITS * rows * D, device=q.device, dtype=torch.float32)
         l_ws = torch.empty(TAIL_SPLITS * rows, device=q.device, dtype=torch.float32)
         full_kernel[(kh, tail, TAIL_SPLITS)](q, k, v, tables, out, cu_q, used_k, k.shape[0], tables.stride(0), nblk,
-                                             KH=kh, QOFF=0, NSPLIT=TAIL_SPLITS, W=w_ws, LSE=l_ws, WS_ROWS=rows,
+                                             KH=kh, QOFF=0, NSPLIT=TAIL_SPLITS, SLOTS=4, W=w_ws, LSE=l_ws, WS_ROWS=rows,
                                              waves_per_eu=1, **_COMPILE)
         ncomb = tail * tok * q.shape[1]
         tail_combine_kernel[(triton.cdiv(ncomb, 64), )](w_ws, l_ws, out, rows, ncomb, SPLITS=TAIL_SPLITS, R=64,
