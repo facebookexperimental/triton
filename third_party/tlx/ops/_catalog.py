@@ -53,6 +53,7 @@ class OpSpec:
     enforces_invariance: bool = False  # the impl prunes schedules per the resolved spec
     supports_window: bool = False  # flash_attn_varlen: the impl takes max_seqlen_k= and window_size=
     supports_router_out: bool = False  # norm_residual_norm: the impl takes router_out=
+    supports_pre_norm_bf16: bool = False  # muse_decode_monokernel: the impl takes pre_norm_bf16= (the final norm)
     launch_plan_impl: Optional[str] = None  # "module:attr" returning a LaunchPlan, where one exists
 
     def __str__(self) -> str:
@@ -582,6 +583,7 @@ CATALOG: tuple[OpSpec, ...] = (
         # Decode steps (Q = 1) of T one-token requests, or verify steps of 1 or 2 requests of 8 tokens.
         accepts=lambda d: d["H"] == 8192 and d["world"] == 8 and (
             (d.get("Q", 1) == 1 and d["T"] in (1, 2, 4, 8, 16)) or (d.get("Q", 1) == 8 and d["T"] in (8, 16))),
+        supports_pre_norm_bf16=True,
     ),
     OpSpec(
         op="mm_all_reduce_norm_residual_norm",

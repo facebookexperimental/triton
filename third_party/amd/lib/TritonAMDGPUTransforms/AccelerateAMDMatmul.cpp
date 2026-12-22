@@ -2161,8 +2161,6 @@ static std::optional<std::string> getNpotDirectToLdsSlowReason(
   int64_t paddedBytes = 0;
   for (auto [opIdx, access] : llvm::enumerate(operands)) {
     Value operand = dot->getOperand(opIdx);
-    // A load behind a tt.trans goes to the local_alloc OptimizeDotOperands
-    // folds the tt.trans into, in a layout this doesn't build: not judged here.
     auto load = operand.getDefiningOp<tt::LoadOp>();
     if (!load)
       continue;

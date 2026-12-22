@@ -189,6 +189,12 @@ private:
       }
       if (npot.npotThreads.empty())
         return nullptr;
+      // Equal maps only prove same-thread ownership if no word is unknown.
+      for (const auto &view : footprint->regionInfo.views)
+        for (const auto &ctaAddresses : view.region.ctaAddresses)
+          for (uint32_t word : ctaAddresses.second)
+            if (!npot.npotThreads.contains(word - view.region.baseOffset))
+              return nullptr;
       it->second = std::make_unique<Info>(std::move(npot));
       return it->second.get();
     }

@@ -910,7 +910,9 @@ LogicalResult runOnFunction(triton::FuncOp funcOp) {
     for (Value operand : op->getOperands()) {
       auto type = dyn_cast<MemDescType>(operand.getType());
       if (type && isa<TensorMemoryEncodingAttr>(type.getEncoding()) &&
-          type.getShape().take_back(2) != type.getAllocShape().take_back(2)) {
+          type.getShape().take_back(2) != type.getAllocShape().take_back(2) &&
+          !(isTmemPow2AllocView(type) &&
+            operand.getDefiningOp<TMEMAllocOp>())) {
         op->emitError("TMEM subviews NYI in the pipeliner");
         return WalkResult::interrupt();
       }

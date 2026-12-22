@@ -12,7 +12,7 @@ One shot command with extreme simplicity
 python python/test/tlx_benchmark/bench_{op}.py
 
 `{op}` is one of `norm`, `mm`, `torchtlx_mm`, `torchtlx_addmm`, `torchtlx_bmm`, `paged_decode`,
-`flash_attn`, `flash_attn_mxfp8`, `flash_attn_varlen`, `flash_attn_varlen_mxfp8`, `window_attn_varlen`, `hstu_attn`, `hstu_cross_attn`,
+`flash_attn`, `flash_attn_mxfp8`, `flash_attn_varlen`, `flash_attn_varlen_backward`, `flash_attn_varlen_mxfp8`, `window_attn_varlen`, `hstu_attn`, `hstu_cross_attn`,
 `kda`, `kda_prefill`, `kda_decode`, `mla_window_attn`, `swiglu_ffn`, `grouped_mm`, `rmsnorm_cat`, `moe`, `moe_routing`, `moe_finalize`, `router_gemm`, `paged_prefill`,
 or one of the fused operators or collectives below.
 
@@ -83,6 +83,7 @@ options:
 | `flash_attn` | `F.scaled_dot_product_attention` | speedup >= 0.9x | full |
 | `flash_attn_mxfp8` | `F.scaled_dot_product_attention` | speedup >= 0.9x | full |
 | `flash_attn_varlen` | `F.scaled_dot_product_attention` on the padded batch, masked | speedup >= 0.9x | heuristic |
+| `flash_attn_varlen_backward` | none | reports absolute throughput | heuristic |
 | `flash_attn_varlen_mxfp8` | none | reports absolute throughput | heuristic |
 | `window_attn_varlen` | `torch.ops.aten._flash_attention_forward` (FlashAttention-2) with the same window | speedup >= 0.9x | heuristic |
 | `hstu_attn` | `_reference.py::triton_hstu_mha` (production Triton) | speedup >= 0.9x | full |
@@ -175,6 +176,13 @@ with a padding (and causal) mask -- what a torch-only caller runs -- so the
 reference also computes the padded positions. The op has one fixed launch
 config, so `--space` does not change it.
 
+`flash_attn_varlen_backward` times the explicit packed backward with FP32 dQ
+accumulation, the mode the TLX PyTorch provider uses, so all of its cases are
+`bwd`. Its gfx950 suite holds #3775 workloads the provider admits: the two
+batch-19 prefix GQA batches and one batch-768 MHA batch, with the lengths those
+routes were measured on. Plan preparation, O and the LSE stay outside the timed
+call. It has no reference provider.
+
 `linear_rowscale` races `torch.compile` of the eager expression, which Inductor
 lowers to cuBLAS `addmm` and one fused kernel that applies the row scale. One
 fixed launch config.
@@ -189,6 +197,9 @@ the forward's number would hide it. Both run by default and are reported as two
 tables, `[fwd]` then `[bwd]`, under one summary and one artifact -- two
 different amounts of work do not belong in one TFLOP/s column. `--fwd-only` /
 `--bwd-only` skip a half.
+On gfx950, `flash_attn`'s inference captures (`gfx950_2`, `gfx950_3`) time
+only the forward, and its backward regression suite (`gfx950_4`) only the
+backward.
 
 ## Metric report
 
