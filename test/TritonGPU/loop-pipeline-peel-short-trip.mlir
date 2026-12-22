@@ -59,3 +59,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %r : i1
   }
 }
+
+// -----
+
+// A warp-specialized partition may have only stage 0 left. Its loop-carried
+// flag is still yielded, but there is no first epilogue iteration.
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", ttg.use_meta_ws = false} {
+  // CHECK-LABEL: @single_stage_yield
+  tt.func @single_stage_yield(%p: !tt.ptr<i32>, %n: i32) -> i1 {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %false = arith.constant false
+    %true = arith.constant true
+    // CHECK: %[[RESULT:.*]] = scf.for {{.*}} iter_args(%[[FLAG:.*]] = %false)
+    %r = scf.for %iv = %c0 to %n step %c1 iter_args(%flag = %false) -> (i1) : i32 {
+      // CHECK: arith.select %[[FLAG]],
+      %y = arith.select %flag, %iv, %c0 {loop.cluster = 0 : i32, loop.stage = 0 : i32} : i32
+      tt.store %p, %y {loop.cluster = 0 : i32, loop.stage = 0 : i32} : !tt.ptr<i32>
+      // CHECK: scf.yield %true
+      scf.yield %true : i1
+    } {tt.num_stages = 3 : i32, tt.scheduled_max_stage = 0 : i32}
+    // CHECK: tt.return %[[RESULT]]
+    tt.return %r : i1
+  }
+}

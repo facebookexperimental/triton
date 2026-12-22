@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --allow-unregistered-dialect --nvws-hoist-tmem-store | FileCheck %s
+// RUN: triton-opt %s -split-input-file --allow-unregistered-dialect --nvws-hoist-tmem-store=use-semaphores=true | FileCheck %s --check-prefixes=CHECK,SEM
 // RUN: triton-opt %s -split-input-file --allow-unregistered-dialect --nvws-hoist-tmem-store --nvws-insert-tmem-aref --verify-diagnostics
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
@@ -93,6 +94,48 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+}
+
+// -----
+
+// Data partitioning can leave a trivial layout conversion before a reshape.
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [128, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#linear1 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#linear2 = #ttg.linear<{register = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [0, 1, 0], [128, 0, 0]], lane = [[1, 0, 0], [2, 0, 0], [4, 0, 0], [8, 0, 0], [16, 0, 0]], warp = [[32, 0, 0], [64, 0, 0]], block = []}>
+#lhs = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#rhs = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!lhs = !ttg.memdesc<128x64xf16, #lhs, #ttg.shared_memory>
+!rhs = !ttg.memdesc<64x128xf16, #rhs, #ttg.shared_memory>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!out = tensor<128x2x64x!tt.ptr<f32>, #linear2>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: @reshape_after_tmem_load
+  tt.func @reshape_after_tmem_load(%a: !lhs, %b: !rhs, %out: !out, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %false = arith.constant false
+    %true = arith.constant true
+    %zero = arith.constant dense<0.0> : tensor<128x128xf32, #linear1>
+    // SEM: scf.for
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      // A possibly empty inner loop keeps the allocation in the MMA partition.
+      // SEM: ttng.tmem_alloc {{.*}} {ttg.partition = array<i32: 2>}
+      %acc, %tok = ttng.tmem_alloc %zero {ttg.partition = array<i32: 1, 2>} : (tensor<128x128xf32, #linear1>) -> (!acc, !ttg.async.token)
+      %ub = arith.subi %i, %c1 {ttg.partition = array<i32: 0, 2>} : i32
+      %inner:2 = scf.for %k = %c0 to %ub step %c1 iter_args(%useD = %false, %t = %tok) -> (i1, !ttg.async.token) : i32 {
+        %next = ttng.tc_gen5_mma %a, %b, %acc[%t], %useD, %true {ttg.partition = array<i32: 2>} : !lhs, !rhs, !acc
+        scf.yield {ttg.partition = array<i32: 2>} %true, %next : i1, !ttg.async.token
+      } {ttg.partition = array<i32: 2>, ttg.partition.outputs = [array<i32: 2>, array<i32: 2>]}
+      // CHECK: [[VALUE:%.*]], {{%.*}} = ttng.tmem_load
+      %v, %done = ttng.tmem_load %acc[%inner#1] {ttg.partition = array<i32: 1>} : !acc -> tensor<128x128xf32, #linear1>
+      %cvt = ttg.convert_layout %v {ttg.partition = array<i32: 1>} : tensor<128x128xf32, #linear1> -> tensor<128x128xf32, #linear>
+      // CHECK: tt.reshape [[VALUE]] {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>}
+      %r = tt.reshape %cvt {loop.cluster = 2 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : tensor<128x128xf32, #linear> -> tensor<128x2x64xf32, #linear2>
+      tt.store %out, %r {ttg.partition = array<i32: 1>} : !out
+    } {tt.warp_specialize, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.stages = [0, 0, 0], ttg.warp_specialize.tag = 0 : i32}
+    tt.return
+  }
 }
 
 // -----

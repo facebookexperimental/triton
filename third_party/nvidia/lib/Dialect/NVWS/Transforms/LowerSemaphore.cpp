@@ -29,6 +29,7 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Support/LLVM.h"
@@ -650,6 +651,190 @@ LogicalResult verifyLoweringPreconditions(ModuleOp module) {
   return result;
 }
 
+// Finish the buffer reuse plan after semaphore users have been lowered.
+static constexpr StringLiteral kBufferIdAttrName = "buffer.id";
+static constexpr StringLiteral kBufferCopyAttrName = "buffer.copy";
+static constexpr StringLiteral kBufferOffsetAttrName = "buffer.offset";
+
+std::optional<int64_t> getIntegerAttr(Operation *op, StringRef name) {
+  if (auto attr = op->getAttrOfType<IntegerAttr>(name))
+    return attr.getInt();
+  return std::nullopt;
+}
+
+int64_t getIntegerAttrOr(Operation *op, StringRef name, int64_t defaultValue) {
+  return getIntegerAttr(op, name).value_or(defaultValue);
+}
+
+bool isEligibleBufferReuseAlloc(TMEMAllocOp allocOp) {
+  if (!getIntegerAttr(allocOp, kBufferIdAttrName))
+    return false;
+  if (allocOp.getSrc())
+    return false;
+  if (auto token = allocOp.getToken(); token && !token.use_empty())
+    return false;
+
+  auto type = allocOp.getResult().getType();
+  if (type.getRank() < 2)
+    return false;
+  if (!isa<TensorMemorySpaceAttr>(type.getMemorySpace()))
+    return false;
+  if (!isa<TensorMemoryEncodingAttr>(type.getEncoding()))
+    return false;
+
+  return true;
+}
+
+bool hasSameBufferReuseKey(TMEMAllocOp lhs, TMEMAllocOp rhs) {
+  return getIntegerAttr(lhs, kBufferIdAttrName) ==
+             getIntegerAttr(rhs, kBufferIdAttrName) &&
+         getIntegerAttrOr(lhs, kBufferCopyAttrName, -1) ==
+             getIntegerAttrOr(rhs, kBufferCopyAttrName, -1);
+}
+
+std::optional<TmemMemberSlice> getReuseView(TMEMAllocOp representative,
+                                            TMEMAllocOp duplicate) {
+  if (getIntegerAttrOr(representative, kBufferOffsetAttrName, 0) != 0)
+    return std::nullopt;
+
+  auto baseType = representative.getResult().getType();
+  auto duplicateType = duplicate.getResult().getType();
+  int64_t columnOffset = getIntegerAttrOr(duplicate, kBufferOffsetAttrName, 0);
+  TmemMemberSlice full{0, static_cast<int32_t>(baseType.getShape().back())};
+  if (columnOffset == 0 && baseType == duplicateType)
+    return full;
+
+  // Reinterpret only complete allocations with the same leading dimensions.
+  if (baseType.getShape().drop_back() != duplicateType.getShape().drop_back() ||
+      baseType.getShape() != baseType.getAllocShape() ||
+      duplicateType.getShape() != duplicateType.getAllocShape())
+    return std::nullopt;
+
+  auto baseWidth = baseType.getElementTypeBitWidth();
+  auto duplicateWidth = duplicateType.getElementTypeBitWidth();
+  if (baseWidth != duplicateWidth &&
+      (baseWidth != 2 * duplicateWidth || duplicateType.getShape().back() % 2))
+    return std::nullopt;
+
+  auto base = getTmemAllocSizes(baseType);
+  auto member = getTmemAllocSizes(duplicateType);
+  if (member.numRows > base.numRows || columnOffset < 0 ||
+      columnOffset > base.numCols - member.numCols)
+    return std::nullopt;
+
+  // Indexing the replacement must retain the backing's per-stage stride.
+  // The leading dimensions match, so equal total columns imply equal strides.
+  if (baseType.getRank() == 3 && baseType.getDimSize(0) > 1 &&
+      base.numCols != member.numCols)
+    return std::nullopt;
+
+  if (columnOffset == 0)
+    return full;
+  return getTmemMemberSlice(baseType, duplicateType, columnOffset,
+                            member.numCols);
+}
+
+Value createReuseView(OpBuilder &builder, TMEMAllocOp representative,
+                      TMEMAllocOp duplicate, TmemMemberSlice view) {
+  auto duplicateType = duplicate.getResult().getType();
+  Value source = representative.getResult();
+  if (source.getType() == duplicateType && view.offset == 0)
+    return source;
+
+  builder.setInsertionPoint(duplicate);
+  auto partitions = getPartitionWsTagIds(duplicate);
+  auto stageCluster = getStageCluster(duplicate);
+  if (view.offset != 0) {
+    auto subSlice = TMEMSubSliceOp::create(
+        builder, duplicate.getLoc(), source, view.offset, view.size,
+        representative.getResult().getType().getRank() - 1);
+    assignStageCluster(subSlice, partitions, stageCluster, builder);
+    source = subSlice;
+  }
+
+  // The duplicate's users depend on its exact encoding, including packing.
+  auto reinterpret = MemDescReinterpretOp::create(builder, duplicate.getLoc(),
+                                                  duplicateType, source);
+  assignStageCluster(reinterpret, partitions, stageCluster, builder);
+  return reinterpret.getResult();
+}
+
+void coalesceDuplicateTmemAllocsByBufferId(triton::FuncOp funcOp) {
+  SmallVector<TMEMAllocOp> allocs;
+  funcOp.walk([&](TMEMAllocOp allocOp) {
+    if (isEligibleBufferReuseAlloc(allocOp))
+      allocs.push_back(allocOp);
+  });
+
+  DominanceInfo domInfo(funcOp);
+  SmallVector<Operation *> processed;
+
+  for (TMEMAllocOp allocOp : allocs) {
+    if (llvm::is_contained(processed, allocOp.getOperation()))
+      continue;
+
+    SmallVector<TMEMAllocOp> group;
+    for (TMEMAllocOp candidate : allocs) {
+      if (llvm::is_contained(processed, candidate.getOperation()))
+        continue;
+      if (hasSameBufferReuseKey(allocOp, candidate))
+        group.push_back(candidate);
+    }
+    for (TMEMAllocOp groupAlloc : group)
+      processed.push_back(groupAlloc.getOperation());
+    if (group.size() < 2)
+      continue;
+
+    TMEMAllocOp representative;
+    for (TMEMAllocOp candidate : group) {
+      bool canRepresentGroup = true;
+      for (TMEMAllocOp duplicate : group) {
+        if (candidate == duplicate)
+          continue;
+        if (!domInfo.dominates(candidate.getOperation(),
+                               duplicate.getOperation()) ||
+            !getReuseView(candidate, duplicate)) {
+          canRepresentGroup = false;
+          break;
+        }
+      }
+      if (canRepresentGroup) {
+        representative = candidate;
+        break;
+      }
+    }
+    if (!representative) {
+      allocOp.emitRemark() << "Skipping TMEM coalescing for buffer.id "
+                           << *getIntegerAttr(allocOp, kBufferIdAttrName)
+                           << ": no compatible dominating allocation";
+      continue;
+    }
+
+    OpBuilder builder(funcOp.getContext());
+    for (TMEMAllocOp duplicate : group) {
+      if (duplicate == representative)
+        continue;
+      auto view = getReuseView(representative, duplicate);
+      assert(view && "representative compatibility changed");
+
+      Value replacement =
+          createReuseView(builder, representative, duplicate, *view);
+      duplicate.getResult().replaceAllUsesWith(replacement);
+      if (duplicate.getResult().use_empty() &&
+          (!duplicate.getToken() || duplicate.getToken().use_empty())) {
+        duplicate.erase();
+      }
+    }
+  }
+}
+
+void stripTmemBufferAttrs(triton::FuncOp funcOp) {
+  funcOp.walk([&](TMEMAllocOp allocOp) {
+    allocOp->removeAttr(kBufferIdAttrName);
+    allocOp->removeAttr(kBufferOffsetAttrName);
+    allocOp->removeAttr(kBufferCopyAttrName);
+  });
+}
 } // anonymous namespace
 
 class NVWSLowerSemaphore
@@ -686,7 +871,14 @@ public:
 
     // Poison tokens replace erased semaphore tokens. Keep them outside
     // partitioned regions for the downstream partitioning passes.
-    m.walk([&](triton::FuncOp funcOp) { hoistPoisonOps(funcOp); });
+    m.walk([&](triton::FuncOp funcOp) {
+      hoistPoisonOps(funcOp);
+      // InsertSemas already shares compatible TMEM backings. Fold remaining
+      // duplicates after lowering has used the original semaphore buffers
+      // to materialize stage-indexed views.
+      coalesceDuplicateTmemAllocsByBufferId(funcOp);
+      stripTmemBufferAttrs(funcOp);
+    });
   }
 };
 

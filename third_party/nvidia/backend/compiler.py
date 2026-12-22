@@ -244,6 +244,16 @@ def _max_shared_mem_for_capability(capability: int) -> int:
     return _SMEM_SIZES.get(capability, _SMEM_SIZES.get(capability // 10 * 10, 49152))
 
 
+def _select_ws_pipeline(capability: int, use_meta_ws: bool, use_semaphores: bool, use_nvws_meta: bool) -> str:
+    if capability >= 100 and use_nvws_meta:
+        return "meta_nvws"
+    if use_meta_ws:
+        return "meta"
+    if capability >= 100 and use_semaphores:
+        return "semaphores"
+    return "aref"
+
+
 def _check_reg_auto_ws_alignment(name: str, value: Optional[int]) -> None:
     if value is not None and value % 8 != 0:
         raise ValueError(f"{name} must be divisible by 8, got {value}")
@@ -1038,13 +1048,35 @@ class CUDABackend(BaseBackend):
 
     @staticmethod
     def _make_ttgir(mod, metadata, opt, capability, use_meta_ws):
-        # Read by passes in place of TRITON_USE_META_WS.
-        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
         if opt.clc and capability < 100:
             raise ValueError("clc=True requires NVIDIA SM100+ (Blackwell); "
                              "use tl.clc_tile_scheduler() for the fbtriton CLC path")
         if opt.clc and use_meta_ws:
             raise ValueError("clc=True does not support Meta AutoWS; use tl.clc_tile_scheduler()")
+
+        ws_pipeline = _select_ws_pipeline(capability, use_meta_ws, knobs.nvidia.use_nvws_semaphores,
+                                          knobs.nvidia.use_nvws_meta)
+        if opt.clc and ws_pipeline in ("semaphores", "meta_nvws"):
+            raise ValueError("clc=True is not supported with NVWS semaphores")
+        if ws_pipeline in ("semaphores", "meta_nvws") and nvidia.requests_warp_specialization(mod):
+            if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
+                raise ValueError("Clustered AutoWS is not supported with NVWS semaphores")
+            if ws_pipeline == "meta_nvws":
+                if opt.num_ctas > 1 and not mod.get_bool_attr("tlx.has_warp_spec_ops"):
+                    raise ValueError("num_ctas > 1 is not supported with NVWS-meta AutoWS")
+                if opt.pingpongAutoWS:
+                    warnings.warn("pingpongAutoWS is ignored by NVWS-meta", stacklevel=2)
+                if opt.generate_subtiled_region or knobs.nvidia.generate_subtiled_region:
+                    warnings.warn("generate_subtiled_region is ignored by NVWS-meta", stacklevel=2)
+                if opt.tma_store_pipelining is True:
+                    warnings.warn("tma_store_pipelining is ignored by NVWS-meta", stacklevel=2)
+                if knobs.nvidia.ws_tile_prefetch_depth != 1:
+                    warnings.warn("ws_tile_prefetch_depth is ignored by NVWS-meta", stacklevel=2)
+        use_meta_ws = ws_pipeline == "meta"
+        use_nvws_meta = ws_pipeline == "meta_nvws"
+        ran_meta_nvws = False
+        # Read by passes in place of TRITON_USE_META_WS.
+        mod.set_attr(nvidia.USE_META_WS_ATTR_NAME, ir.builder(mod.context).get_bool_attr(use_meta_ws))
 
         # Set maxnreg on all kernels, if it was provided.
         if opt.maxnreg is not None:
@@ -1229,8 +1261,9 @@ class CUDABackend(BaseBackend):
             uses_custom_schedule = (knobs.nvidia.use_llm_schedule or knobs.nvidia.use_modulo_schedule is not None
                                     or knobs.nvidia.use_list_schedule or knobs.nvidia.use_joint_schedule)
             if not uses_custom_schedule:
-                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
-                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
+                use_meta_schedule = use_meta_ws or use_nvws_meta
+                passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_schedule)
+                passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_schedule)
             # The elif chain above gives the llm/joint/modulo schedulers
             # priority over the list scheduler, so gate the WS skip on the arm
             # that actually RAN, not on the raw knob — with e.g. joint+list both
@@ -1254,7 +1287,21 @@ class CUDABackend(BaseBackend):
                 # clc=True can use upstream WS for a single CTA on SM100+.
                 # Meta AutoWS and physical clusters remain unsupported.
                 if opt.cluster_dims is None or max(opt.cluster_dims) < 2:
-                    passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
+                    if use_nvws_meta:
+                        nvidia.passes.hopper.add_tma_store_lowering(pm)
+                        nvidia.passes.hopper.add_sink_broadcast(pm)
+                        passes.ttgpuir.add_warp_specialize(
+                            pm,
+                            num_stages=opt.num_stages,
+                            use_semaphores=True,
+                            use_meta_partitioner=True,
+                            smem_budget=_max_shared_mem_for_capability(capability),
+                        )
+                        ran_meta_nvws = True
+                    elif ws_pipeline == "semaphores":
+                        passes.ttgpuir.add_warp_specialize(pm, opt.num_stages, use_semaphores=True)
+                    else:
+                        passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)
             else:
                 # use Meta's WS internally which supports both hopper and blackwell
                 nvidia.passes.hopper.add_tma_store_lowering(pm)
@@ -1284,7 +1331,7 @@ class CUDABackend(BaseBackend):
                 # separate epilogue-store partition.
                 if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
                     passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, use_meta_nvws=ran_meta_nvws)
             passes.ttgpuir.add_optimize_partition_warps(pm)
             if (opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and opt.allowDependentTwoCTA):
                 nvidia.passes.hopper.add_materialize_2cta_exchange(pm)
@@ -1331,7 +1378,7 @@ class CUDABackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         # Optimize the number of warps and registers after TMA lowering, so
         # that any local loads eliminated by TMA lowering do not inflate them.
-        if capability // 10 >= 9 and use_meta_ws:
+        if capability // 10 >= 9 and (use_meta_ws or ran_meta_nvws):
             passes.ttgpuir.add_optimize_partition_warps(pm)
         # Promote only after partition warps are final: the baked count is
         # derived from task sizes, which optimize-partition-warps shrinks.
