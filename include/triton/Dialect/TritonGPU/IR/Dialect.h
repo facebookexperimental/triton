@@ -457,9 +457,9 @@ bool hasPow2MemDescLayoutShape(Attribute layout, ArrayRef<int64_t> shape);
 // The component overload is for MemDescType::verify, before the type exists.
 bool isNpotPow2AllocView(MemDescType memDescTy);
 bool isNpotPow2AllocView(Attribute layout, ArrayRef<int64_t> shape);
-// Returns whether a shared memdesc passing hasPow2MemDescLayoutShape (its first
-// dim may be NPOT) views an allocation isNpotPow2AllocView flags, e.g. a
-// k-slice. The component overload judges a slice before it is created.
+// Returns whether a shared memdesc passing hasPow2MemDescLayoutShape views
+// an allocation that fails that test or needs mixed-radix addressing.
+// The component overload judges a slice before it is created.
 bool isPow2ViewOfNpotAlloc(MemDescType memDescTy);
 bool isPow2ViewOfNpotAlloc(Attribute layout, ArrayRef<int64_t> shape,
                            ArrayRef<int64_t> allocShape);
@@ -484,9 +484,8 @@ getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
                                      bool allowViews);
 std::optional<std::string>
 getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews);
-// Returns why radix-2 loads and stores (every memdesc extent a power of 2)
-// can't address it, or std::nullopt. MemDescType's verifier rejects it; so do
-// the local_load, local_store, ldmatrix, stmatrix and ds_read_tr lowerings.
+// Returns why an XOR-origin access cannot address a pow2-shaped view.
+// Local loads and stores of dense NVMMA views can add the origin instead.
 std::optional<std::string>
 getRadix2AccessUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
                                  ArrayRef<int64_t> allocShape);

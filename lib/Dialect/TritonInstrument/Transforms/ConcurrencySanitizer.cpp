@@ -697,7 +697,8 @@ Value getLocalLoadStoreRecipientCTAs(ImplicitLocOpBuilder &b,
                                      bool isStore = false) {
   // Layout-less tensors can appear in intermediate/test IR but cannot encode a
   // cross-CTA ownership mapping. Preserve the existing current-CTA behavior.
-  if (!regTy.getEncoding())
+  // The mixed-radix allocation's layout only names the issuing CTA.
+  if (!regTy.getEncoding() || ttg::getRadix2AccessUnsupportedReason(memDescTy))
     return currentCTAMask(b);
   return getLocalMemoryRecipientCTAs(
       b, getLocalLoadStoreConversion(memDescTy, regTy, isStore));
