@@ -163,6 +163,52 @@ class TestTLXReductionEpilogue(TestCase):
                                                       partial_columns="BLOCK_N")
         kernel.store_output.assert_not_called()
 
+    def test_non_row_partials_caller_falls_back_without_tlx_candidate(self):
+        from torch._inductor import ir, scheduler
+        from torch._inductor.codegen import cuda_combined_scheduling, triton
+        from triton.language.extra.tlx.inductor import reduction_epilogue
+
+        kernel_class = type(
+            "Kernel", (), {
+                name: mock.Mock(return_value="classic")
+                for name in ("codegen_template_body", "_compute_fusion_metadata", "render", "_emit_post_kernel_code",
+                             "call_kernel")
+            })
+        scheduling_classes = [type("Scheduling", (), {}) for _ in range(2)]
+        scheduler_class = type("Scheduler", (), {
+            "speedup_by_fusion": mock.Mock(),
+            "benchmark_codegened_module": mock.Mock(return_value=(1.0, "")),
+        })
+        plan = mock.Mock(raw_output="raw", final_output="final")
+
+        def run_codegen(choices):
+            buffer = mock.Mock(spec=ir.MultiTemplateBuffer)
+            buffer.choices = choices
+            buffer._render_caller = mock.Mock(_tlx_row_partials=False)
+            template_node = mock.Mock()
+            template_node.node = buffer
+            kernel = mock.Mock(must_keep_buffers=set())
+            result = kernel_class.codegen_template_body(kernel, None, template_node, [mock.Mock()], [], None, None,
+                                                        mock.Mock(return_value="rendered"))
+            return result, kernel
+
+        with contextlib.ExitStack() as stack:
+            for module, name, value in (
+                (cuda_combined_scheduling, "CUDACombinedScheduling", scheduling_classes[0]),
+                (triton, "TritonScheduling", scheduling_classes[1]),
+                (scheduler, "Scheduler", scheduler_class),
+                (reduction_epilogue, "TritonTemplateKernel", kernel_class),
+                (reduction_epilogue, "_INSTALLED", False),
+                (reduction_epilogue, "plan_reduction_epilogue", mock.Mock(return_value=plan)),
+            ):
+                stack.enter_context(mock.patch.object(module, name, value))
+            reduction_epilogue.install()
+            result, kernel = run_codegen([mock.Mock(_tlx_row_partials=False)])
+            self.assertEqual("classic", result)
+            self.assertIsNone(kernel._tlx_reduction_epilogue_plan)
+            with self.assertRaises(reduction_epilogue.RowPartialsUnsupported):
+                run_codegen([mock.Mock(_tlx_row_partials=False), mock.Mock(_tlx_row_partials=True)])
+
     def test_reduction_hooks_install_once_without_existing_fusion_hook(self):
         from torch._inductor import scheduler
         from torch._inductor.codegen import cuda_combined_scheduling, triton
