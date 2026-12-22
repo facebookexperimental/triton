@@ -120,3 +120,60 @@ tt.func @scale_linked_64x80(%px: !tt.ptr<f16>, %pw: !tt.ptr<f16>, %pa: !tt.ptr<b
   tt.store %so, %rh : tensor<64x80x!tt.ptr<f16>>
   tt.return
 }
+
+// -----
+
+// The second dot uses the first result as B. It needs 2x2, but
+// the second dot can keep its legal 4x1 split.
+// CHECK-LABEL: @chain_96x64_k128
+// CHECK: tt.dot {{.*}} -> tensor<96x64xf32, #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [2, 2]{{.*}}>
+// CHECK: tt.dot {{.*}} -> tensor<128x64xf32, #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1]{{.*}}>
+tt.func @chain_96x64_k128(%pq: !tt.ptr<f16>, %pk: !tt.ptr<f16>, %pv: !tt.ptr<f16>, %po: !tt.ptr<f32>) {
+  %sq = tt.splat %pq : !tt.ptr<f16> -> tensor<96x128x!tt.ptr<f16>>
+  %q = tt.load %sq : tensor<96x128x!tt.ptr<f16>>
+  %sk = tt.splat %pk : !tt.ptr<f16> -> tensor<128x64x!tt.ptr<f16>>
+  %k = tt.load %sk : tensor<128x64x!tt.ptr<f16>>
+  %sv = tt.splat %pv : !tt.ptr<f16> -> tensor<128x96x!tt.ptr<f16>>
+  %v = tt.load %sv : tensor<128x96x!tt.ptr<f16>>
+  %z = arith.constant dense<0.0> : tensor<96x64xf32>
+  %s = tt.dot %q, %k, %z : tensor<96x128xf16> * tensor<128x64xf16> -> tensor<96x64xf32>
+  %p = arith.truncf %s : tensor<96x64xf32> to tensor<96x64xf16>
+  %zo = arith.constant dense<0.0> : tensor<128x64xf32>
+  %o = tt.dot %v, %p, %zo : tensor<128x96xf16> * tensor<96x64xf16> -> tensor<128x64xf32>
+  %so = tt.splat %po : !tt.ptr<f32> -> tensor<128x64x!tt.ptr<f32>>
+  tt.store %so, %o : tensor<128x64x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// The IEEE peer shares the program ID but cannot issue mma.sync. Counting
+// its 8-column tile would exclude every legal split of the 96-row chain.
+// CHECK-LABEL: @common_split_ignores_fma
+// CHECK: tt.dot {{.*}} -> tensor<96x64xf32, #ttg.nvidia_mma<{{.*}}warpsPerCTA = [1, 4]
+// CHECK: tt.dot {{.*}} -> tensor<96x128xf32, #ttg.nvidia_mma<{{.*}}warpsPerCTA = [1, 4]
+tt.func @common_split_ignores_fma(%pq: !tt.ptr<f16>, %pi: !tt.ptr<f32>, %po: !tt.ptr<f16>, %pf: !tt.ptr<f32>) {
+  %pid = tt.get_program_id x : i32
+  %qbase = tt.addptr %pq, %pid : !tt.ptr<f16>, i32
+  %qptr = tt.splat %qbase : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
+  %q = tt.load %qptr : tensor<96x64x!tt.ptr<f16>>
+  %k = arith.constant dense<1.0> : tensor<64x64xf16>
+  %z = arith.constant dense<0.0> : tensor<96x64xf32>
+  %s = tt.dot %q, %k, %z : tensor<96x64xf16> * tensor<64x64xf16> -> tensor<96x64xf32>
+  %p = arith.truncf %s : tensor<96x64xf32> to tensor<96x64xf16>
+  %ibase = tt.addptr %pi, %pid : !tt.ptr<f32>, i32
+  %iptr = tt.splat %ibase : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>>
+  %i = tt.load %iptr : tensor<64x64x!tt.ptr<f32>>
+  %j = arith.constant dense<1.0> : tensor<64x24xf32>
+  %zf = arith.constant dense<0.0> : tensor<64x24xf32>
+  %f = tt.dot %i, %j, %zf, inputPrecision = ieee : tensor<64x64xf32> * tensor<64x24xf32> -> tensor<64x24xf32>
+  %fptr = tt.splat %pf : !tt.ptr<f32> -> tensor<64x24x!tt.ptr<f32>>
+  tt.store %fptr, %f : tensor<64x24x!tt.ptr<f32>>
+  %v = arith.constant dense<1.0> : tensor<64x128xf16>
+  %zo = arith.constant dense<0.0> : tensor<96x128xf32>
+  %o = tt.dot %p, %v, %zo : tensor<96x64xf16> * tensor<64x128xf16> -> tensor<96x128xf32>
+  %op = arith.truncf %o : tensor<96x128xf32> to tensor<96x128xf16>
+  %optr = tt.splat %po : !tt.ptr<f16> -> tensor<96x128x!tt.ptr<f16>>
+  tt.store %optr, %op : tensor<96x128x!tt.ptr<f16>>
+  tt.return
+}

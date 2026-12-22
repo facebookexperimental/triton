@@ -592,6 +592,83 @@ getMmaV2PlacementReason(DotOpInterface dot, ArrayRef<int64_t> shape,
   return std::nullopt;
 }
 
+static DotOpInterface getMmaV2Producer(DotOp dot, ArrayRef<Operation *> peers) {
+  DotOpInterface producer = dot;
+  for (Operation *peer : peers)
+    if (peer->getBlock() == producer->getBlock() &&
+        producer->isBeforeInBlock(peer))
+      producer = cast<DotOpInterface>(peer);
+  return producer;
+}
+
+static SmallVector<int64_t> getDotShapePerCTA(RankedTensorType type) {
+  return type.getEncoding() ? getShapePerCTA(type) : to_vector(type.getShape());
+}
+
+static std::optional<SmallVector<unsigned>>
+getMmaV2ChainWarps(DotOp dot, int computeCapability, int numWarps) {
+  if (!triton::tools::isNpotAllowed() || dot.getType().getRank() != 2)
+    return std::nullopt;
+  auto peers = getChainedDots(dot);
+  // Only the first rewrite chooses for the chain. Once a peer has issued,
+  // keep the existing picker's inheritance and per-dot legality checks.
+  if (peers.empty() || llvm::any_of(peers, [](Operation *peer) {
+        auto type = cast<RankedTensorType>(peer->getResult(0).getType());
+        return isa_and_nonnull<NvidiaMmaEncodingAttr>(type.getEncoding());
+      }))
+    return std::nullopt;
+  SmallVector<DotOp> chain{dot};
+  for (Operation *peer : peers) {
+    auto plain = dyn_cast<DotOp>(peer);
+    if (!plain || plain->getBlock() != dot->getBlock())
+      continue;
+    auto versions = getMMAVersionsSupported(computeCapability, plain);
+    auto version = llvm::find_if(
+        versions, [&](int v) { return supportMMA(plain, v, numWarps); });
+    if (version != versions.end() && *version == 2)
+      chain.push_back(plain);
+  }
+  if (!llvm::any_of(chain,
+                    [](DotOp d) { return bool(getMmaV2MixedOperandType(d)); }))
+    return std::nullopt;
+
+  DotOp last = dot;
+  for (DotOp member : chain)
+    if (last->isBeforeInBlock(member))
+      last = member;
+  auto shape = getDotShapePerCTA(last.getType());
+  auto preferred = warpsPerTileV2(last, shape, numWarps);
+  auto producer = getMmaV2Producer(dot, peers);
+  auto producerShape =
+      getDotShapePerCTA(cast<RankedTensorType>(producer.getD().getType()));
+  SmallVector<int64_t> paddedShape;
+  for (int64_t extent : producerShape)
+    paddedShape.push_back(llvm::PowerOf2Ceil(extent));
+  bool needsCommon = warpsPerTileV2(producer, producerShape, numWarps) !=
+                     warpsPerTileV2(producer, paddedShape, numWarps);
+  // If the padding policy already agrees, retain per-dot legalization.
+  if (!needsCommon)
+    return std::nullopt;
+
+  return pickMmaV2Warps(preferred, numWarps, [&](ArrayRef<unsigned> candidate) {
+    return llvm::all_of(chain, [&](DotOp member) {
+      Type minType = getMmaV2MixedOperandType(member);
+      if (!minType)
+        return true;
+      auto type = member.getType();
+      auto cga = type.getEncoding()
+                     ? getCGALayout(type.getEncoding())
+                     : CGAEncodingAttr::get1CTALayout(dot.getContext(), 2);
+      auto memberShape = getDotShapePerCTA(type);
+      auto instrShape = mmaVersionToInstrShape(
+          2, memberShape, member.getA().getType().getElementType(), numWarps);
+      return !getMmaV2PlacementReason(member, memberShape, candidate,
+                                      instrShape, cga, /*versionMinor=*/0,
+                                      minType);
+    });
+  });
+}
+
 // Common MMA encoding creation
 struct MMAEncodingResult {
   NvidiaMmaEncodingAttr mmaEnc;
@@ -641,8 +718,11 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
   auto warpsPerTile = getWarpsPerTile(dotOp, retShapePerCTA, versionMajor,
                                       numWarps, instrShape);
   if (auto dot = dyn_cast<DotOp>(dotOp.getOperation());
-      versionMajor == 2 && dot)
-    if (Type minType = getMmaV2MixedOperandType(dot)) {
+      versionMajor == 2 && dot) {
+    auto chainWarps = getMmaV2ChainWarps(dot, computeCapability, numWarps);
+    if (chainWarps) {
+      warpsPerTile = std::move(*chainWarps);
+    } else if (Type minType = getMmaV2MixedOperandType(dot)) {
       auto preferred = to_vector(warpsPerTile);
       warpsPerTile =
           pickMmaV2Warps(preferred, numWarps, [&](ArrayRef<unsigned> warps) {
@@ -651,6 +731,7 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
                                             minType);
           }).value_or(std::move(preferred));
     }
+  }
 
   auto mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(),
                                            versionMajor, versionMinor,
@@ -1647,7 +1728,8 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
 // Why BlockedToMMA can't issue `dot` exactly on mma.sync, or std::nullopt. Its
 // warps must sit on each dim's power-of-two part, and the ldmatrix lowering
 // must cut each NPOT operand into pow2 chunks.
-std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
+std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps,
+                                                     int computeCapability) {
   // An operand tile is 8 kWidths of K, with BlockedToMMA's kWidth.
   int64_t k = dot.getA().getType().getShape().back();
   int64_t atomK = 8 * std::max(32 / std::min(computeOrigBitWidth(dot.getA()),
@@ -1659,16 +1741,15 @@ std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
                          "{0}, whose power-of-two part {1} is less than k{2}",
                          k, kTwoPart, atomK)
         .str();
+  if (getMmaV2ChainWarps(dot, computeCapability, numWarps))
+    return std::nullopt;
   ArrayRef<int64_t> shape = dot.getType().getShape();
   auto instrShape = mmaVersionToInstrShape(
       2, shape, dot.getA().getType().getElementType(), numWarps);
   // The batched picker ignores peers; the rank-two picker can inherit a split.
-  DotOpInterface producer = dot;
-  if (shape.size() == 2)
-    for (Operation *op : getChainedDots(dot))
-      if (op->getBlock() == producer->getBlock() &&
-          producer->isBeforeInBlock(op))
-        producer = cast<DotOpInterface>(op);
+  DotOpInterface producer = shape.size() == 2
+                                ? getMmaV2Producer(dot, getChainedDots(dot))
+                                : DotOpInterface(dot);
   auto producerShape =
       to_vector(cast<RankedTensorType>(producer.getD().getType()).getShape());
   if (auto scaled = dyn_cast<DotScaledOp>(producer.getOperation());
@@ -1806,7 +1887,7 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
                 .str();
         }
       if (versions == SmallVector<int>{2} && supportMMA(dot, 2))
-        return getMmaV2UnsupportedReason(dot, numWarps);
+        return getMmaV2UnsupportedReason(dot, numWarps, computeCapability);
     }
     auto scaled = dyn_cast<DotScaledOp>(op);
     if (scaled && computeCapability >= 100 && computeCapability < 120)
