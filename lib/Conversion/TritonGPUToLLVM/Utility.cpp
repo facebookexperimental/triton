@@ -1720,6 +1720,14 @@ SmallVector<Value> lowerLocalLdSt(
                                           /*offsetInBytes=*/true);
   }
 
+  // A tile origin can flip low address bits in a swizzled allocation.
+  // Keep each vector below the lowest bit the origin can change.
+  if (maskSpanAffineOffset) {
+    int alignment = maskSpanAffineOffset & -maskSpanAffineOffset;
+    maybeMaxVecElems =
+        std::min(maybeMaxVecElems.value_or(alignment), alignment);
+  }
+
   // Get shared memory bases from the SharedMemoryObject.
   // For non-partitioned tensors, this returns a single base.
   // For partitioned tensors, this returns all bases (one per partition).

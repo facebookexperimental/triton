@@ -210,3 +210,47 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A runtime row of an 8x64 buffer swizzled in 4-element groups moves the row's
+// columns by 4 (row 1 starts at offset 64 ^ 4), so the 8-register runs are cut
+// to 4.
+#p = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 16]], lane = [[0, 8], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [1, 48]}>
+#s4 = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 2, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @swizzled_row_runs
+  tt.func @swizzled_row_runs(%p: !tt.ptr<f16>, %row: i32) {
+    %c0 = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !ttg.memdesc<8x64xf16, #s4, #smem, mutable>
+    %s = ttg.memdesc_dynamic_subslice %a[%row, %c0] : !ttg.memdesc<8x64xf16, #s4, #smem, mutable> -> !ttg.memdesc<1x48xf16, #s4, #smem, mutable, 8x64>
+    // CHECK-COUNT-6: llvm.load %{{.*}} : !llvm.ptr<3> -> vector<4xf16>
+    // CHECK-NOT: llvm.load {{.*}}ptr<3>
+    %v = ttg.local_load %s : !ttg.memdesc<1x48xf16, #s4, #smem, mutable, 8x64> -> tensor<1x48xf16, #p>
+    %q = tt.splat %p : !tt.ptr<f16> -> tensor<1x48x!tt.ptr<f16>, #p>
+    tt.store %q, %v : tensor<1x48x!tt.ptr<f16>, #p>
+    tt.return
+  }
+}
+
+// -----
+
+// Without the swizzle the runs keep 8 registers.
+#p = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 16]], lane = [[0, 8], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [1, 48]}>
+#s1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @plain_row_runs
+  tt.func @plain_row_runs(%p: !tt.ptr<f16>, %row: i32) {
+    %c0 = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !ttg.memdesc<8x64xf16, #s1, #smem, mutable>
+    %s = ttg.memdesc_dynamic_subslice %a[%row, %c0] : !ttg.memdesc<8x64xf16, #s1, #smem, mutable> -> !ttg.memdesc<1x48xf16, #s1, #smem, mutable, 8x64>
+    // CHECK-COUNT-3: llvm.load %{{.*}} : !llvm.ptr<3> -> vector<8xf16>
+    // CHECK-NOT: llvm.load {{.*}}ptr<3>
+    %v = ttg.local_load %s : !ttg.memdesc<1x48xf16, #s1, #smem, mutable, 8x64> -> tensor<1x48xf16, #p>
+    %q = tt.splat %p : !tt.ptr<f16> -> tensor<1x48x!tt.ptr<f16>, #p>
+    tt.store %q, %v : tensor<1x48x!tt.ptr<f16>, #p>
+    tt.return
+  }
+}
