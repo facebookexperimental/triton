@@ -768,9 +768,17 @@ FOCUS_SUITES = (
         includes=("gfx950_2", ),
     ),
     FocusSuite(
+        # OneFeed FFN down projection: BF16 x[M, 4096] times contiguous W[1024, 4096].T at 4B and 6B rows.
+        name="gfx942_3",
+        op="mm",
+        shapes=tuple(
+            MMShape(m, 1024, 4096, (4096, 1), (1, 4096), "bf16")
+            for m in (1024, 1120, 1280, 1680, 2400, 4200, 6300, 8400, 10240, 11250, 12288, 14336)),
+    ),
+    FocusSuite(
         name="gfx942_all",
         op="mm",
-        includes=("gfx942_1", "gfx942_2"),
+        includes=("gfx942_1", "gfx942_2", "gfx942_3"),
     ),
     FocusSuite(
         name="gfx950_all",
