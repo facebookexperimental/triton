@@ -67,6 +67,8 @@ def test_warp_specialize_pipeline_flag_precedence(use_meta_ws, use_semaphores, u
     from triton.backends.nvidia.compiler import _select_ws_pipeline
 
     assert _select_ws_pipeline(100, use_meta_ws, use_semaphores, use_nvws_meta) == expected
+    # SM90 ignores both semaphore flags.
+    assert _select_ws_pipeline(90, use_meta_ws, use_semaphores, use_nvws_meta) == ("meta" if use_meta_ws else "aref")
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="NVWS-meta requires Blackwell")
