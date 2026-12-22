@@ -828,8 +828,12 @@ void coalesceDuplicateTmemAllocsByBufferId(triton::FuncOp funcOp) {
         break;
       }
     }
-    if (!representative)
+    if (!representative) {
+      allocOp.emitRemark() << "Skipping TMEM coalescing for buffer.id "
+                           << *getIntegerAttr(allocOp, kBufferIdAttrName)
+                           << ": no compatible dominating allocation";
       continue;
+    }
 
     OpBuilder builder(funcOp.getContext());
     for (TMEMAllocOp duplicate : group) {
@@ -895,6 +899,9 @@ public:
     // partitioned regions for the downstream partitioning passes.
     m.walk([&](triton::FuncOp funcOp) {
       hoistPoisonOps(funcOp);
+      // InsertSemas already shares compatible TMEM backings. Fold remaining
+      // duplicates after lowering has used the original semaphore buffers
+      // to materialize stage-indexed views.
       coalesceDuplicateTmemAllocsByBufferId(funcOp);
       stripTmemBufferAttrs(funcOp);
     });
