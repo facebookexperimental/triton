@@ -4,6 +4,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include <algorithm>
 #include <cassert>
 
 namespace mlir::triton::nvidia_gpu {
@@ -32,6 +33,12 @@ public:
   }
 
   int getComputeCapability() const { return computeCapability; }
+
+  // CUDA C++ Programming Guide, "Memory Information per Compute Capability":
+  // a block has up to 64K 32-bit registers, with at most 255 per thread.
+  int getMaxRegistersPerThread(int threadsPerCTA) const {
+    return std::min(255, 64 * 1024 / threadsPerCTA);
+  }
 
   bool supportClusterOps() const {
     return computeCapability >= 90 && computeCapability / 10 != 12;

@@ -100,6 +100,8 @@ int getCopyVecBytes(RankedTensorType registerTy,
 
 bool canBeConvertedToAsyncLoad(
     triton::LoadOp loadOp, triton::ModuleAxisInfoAnalysis &axisInfoAnalysis);
+// The same for a load of `vec` elements per access through `ptrType`.
+bool canBeConvertedToAsyncLoad(Type ptrType, unsigned vec);
 
 // Whether every op that pipelining `load` through shared memory creates, an
 // async copy and a local_load, lowers its layout on its target.
