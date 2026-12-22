@@ -33,6 +33,10 @@ struct ScheduledMfmaLoweringState {
 
 void finalizeScheduledMfmaLowering(const ScheduledMfmaLoweringState &state);
 
+// Proven descriptor base alignment in bytes, keyed by the load that reads it.
+// Computed before conversion, which erases where descriptors came from.
+using MemDescBaseAlignments = DenseMap<Operation *, int64_t>;
+
 void populateConvertLayoutOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            const TargetInfo &targetInfo,
                                            RewritePatternSet &patterns,
@@ -42,7 +46,8 @@ void populateMemoryOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     const TargetInfo &targetInfo, PatternBenefit benefit,
     std::shared_ptr<mlir::triton::DistributedCoordinateGroups> coordinateGroups,
-    ScheduledMfmaLoweringState &scheduledMfmaState);
+    ScheduledMfmaLoweringState &scheduledMfmaState,
+    const MemDescBaseAlignments &memDescBaseAlignments);
 
 void populateDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  RewritePatternSet &patterns,
