@@ -17,6 +17,7 @@
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 
@@ -828,14 +829,54 @@ static void materializeDotUserTensorConstraints(ModuleOp m,
 // `local_alloc` (and any subview / loop-carrier chain) to the
 // descriptor-compatible encoding.
 
+// The dot-operand encoding behind TLX wrappers (no_verify / user_layout).
+static ttg::DotOperandEncodingAttr asDotOperandEncoding(Attribute enc) {
+  while (enc) {
+    if (auto dot = dyn_cast<ttg::DotOperandEncodingAttr>(enc))
+      return dot;
+    if (auto noVerify = dyn_cast<tlx::NoVerifyLayoutAttr>(enc))
+      enc = noVerify.getLayout();
+    else if (auto pinned = dyn_cast<ttg::PinnedEncodingTrait>(enc))
+      enc = pinned.getPinnedLayout();
+    else
+      break;
+  }
+  return {};
+}
+
+// Dot-operand encoding required of a `local_load` result: its own encoding,
+// or with `throughRequire` that of a tensor-level require_layout on the loaded
+// value.
+static ttg::DotOperandEncodingAttr getDotConsumerEncoding(ttg::LocalLoadOp load,
+                                                          bool throughRequire) {
+  auto resTy = dyn_cast<RankedTensorType>(load.getResult().getType());
+  if (!resTy)
+    return {};
+  if (!throughRequire)
+    return dyn_cast_or_null<ttg::DotOperandEncodingAttr>(resTy.getEncoding());
+  if (auto dotEnc = asDotOperandEncoding(resTy.getEncoding()))
+    return dotEnc;
+  for (Operation *user : load.getResult().getUsers()) {
+    if (!isa<ttg::RequireLayoutOp, tlx::RequireLayoutOp>(user))
+      continue;
+    if (auto userTy = dyn_cast<RankedTensorType>(user->getResult(0).getType()))
+      if (auto dotEnc = asDotOperandEncoding(userTy.getEncoding()))
+        return dotEnc;
+  }
+  return {};
+}
+
 namespace {
 
 struct DotConsumerInfo {
   int opIdx;
   unsigned kWidth;
   ttg::DotOperandEncodingAttr dotEnc;
+  // Memdesc read by the consumer `local_load`; null when consumers read
+  // different views.
+  Value view;
   bool operator==(const DotConsumerInfo &o) const {
-    return opIdx == o.opIdx && kWidth == o.kWidth;
+    return opIdx == o.opIdx && kWidth == o.kWidth && view == o.view;
   }
 };
 
@@ -883,9 +924,12 @@ public:
       return rhs;
     if (rhs.isUninitialized())
       return lhs;
-    if (lhs == rhs)
-      return lhs;
-    return getConflict();
+    if (lhs.info.opIdx != rhs.info.opIdx || lhs.info.kWidth != rhs.info.kWidth)
+      return getConflict();
+    DotConsumerState merged = lhs;
+    if (lhs.info.view != rhs.info.view)
+      merged.info.view = Value();
+    return merged;
   }
   static DotConsumerState join(const DotConsumerState &lhs,
                                const DotConsumerState &rhs) {
@@ -930,24 +974,25 @@ class DotConsumerBackward
     : public SparseBackwardDataFlowAnalysis<DotConsumerLattice> {
 public:
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DotConsumerBackward)
-  using SparseBackwardDataFlowAnalysis::SparseBackwardDataFlowAnalysis;
+  DotConsumerBackward(DataFlowSolver &solver,
+                      SymbolTableCollection &symbolTable, bool throughRequire)
+      : SparseBackwardDataFlowAnalysis(solver, symbolTable),
+        throughRequire(throughRequire) {}
 
   LogicalResult
   visitOperation(Operation *op, ArrayRef<DotConsumerLattice *> operands,
                  ArrayRef<const DotConsumerLattice *> results) override {
-    // Seed: a LocalLoadOp whose result tensor carries DotOperandEncoding
-    // imposes that encoding on its memdesc operand.
+    // Seed: a LocalLoadOp whose result must have a DotOperandEncoding
+    // (directly or through a tensor require_layout) imposes that encoding on
+    // its memdesc operand.
     if (auto load = dyn_cast<ttg::LocalLoadOp>(op)) {
-      if (auto resTy = dyn_cast<RankedTensorType>(load.getResult().getType())) {
-        if (auto dotEnc = dyn_cast_or_null<ttg::DotOperandEncodingAttr>(
-                resTy.getEncoding())) {
-          DotConsumerState seed(DotConsumerInfo{
-              static_cast<int>(dotEnc.getOpIdx()),
-              static_cast<unsigned>(dotEnc.getKWidth()), dotEnc});
-          if (!operands.empty()) {
-            ChangeResult changed = operands[0]->meet(seed);
-            propagateIfChanged(operands[0], changed);
-          }
+      if (auto dotEnc = getDotConsumerEncoding(load, throughRequire)) {
+        DotConsumerState seed(DotConsumerInfo{
+            static_cast<int>(dotEnc.getOpIdx()),
+            static_cast<unsigned>(dotEnc.getKWidth()), dotEnc, load.getSrc()});
+        if (!operands.empty()) {
+          ChangeResult changed = operands[0]->meet(seed);
+          propagateIfChanged(operands[0], changed);
         }
       }
       return success();
@@ -989,6 +1034,9 @@ public:
   void setToExitState(DotConsumerLattice *) override {}
   void visitNonControlFlowArguments(RegionSuccessor &,
                                     ArrayRef<BlockArgument>) override {}
+
+private:
+  bool throughRequire;
 };
 
 } // namespace
@@ -1008,6 +1056,30 @@ static std::optional<DotConsumerInfo> findDotConsumer(Value buffer,
   return state.getInfo();
 }
 
+// The consumer view when it is a row-major `memdesc_reshape` of `buf` that
+// splits each rank-2 buffer row into several rows (e.g. [16, 1024] ->
+// [128, 128]); null otherwise.
+static ttg::MemDescType getRowSplitView(Value view, Value buf) {
+  while (view)
+    if (auto require = view.getDefiningOp<tlx::RequireLayoutOp>())
+      view = require.getSrc();
+    else
+      break;
+  auto reshape = view ? view.getDefiningOp<ttg::MemDescReshapeOp>() : nullptr;
+  if (!reshape || findMemDescRoot(reshape.getSrc()) != findMemDescRoot(buf))
+    return {};
+  auto srcTy = cast<ttg::MemDescType>(reshape.getSrc().getType());
+  auto viewTy = cast<ttg::MemDescType>(reshape.getResult().getType());
+  auto bufTy = cast<ttg::MemDescType>(buf.getType());
+  if (srcTy.getShape() != bufTy.getShape() || bufTy.getRank() != 2 ||
+      viewTy.getRank() != 2)
+    return {};
+  int64_t bufRow = bufTy.getShape()[1], viewRow = viewTy.getShape()[1];
+  if (viewRow >= bufRow || bufRow % viewRow != 0)
+    return {};
+  return viewTy;
+}
+
 // Pick a descriptor-compatible encoding for `buf`. For TDM loads, prefer
 // the WMMA-tuned `composePaddedLayout` when the buffer feeds a `tt.dot`
 // (correct for both the TDM op and the local_load -> tt.dot lowering).
@@ -1025,7 +1097,7 @@ static std::optional<DotConsumerInfo> findDotConsumer(Value buffer,
 static Attribute chooseTDMBufEncoding(Operation *tdmOp, Value buf,
                                       ttg::MemDescType bufType,
                                       tt::TensorDescType descTy,
-                                      bool allowDotAware,
+                                      bool allowDotAware, bool tuneForView,
                                       DataFlowSolver &solver) {
   // The root determines whether the allocation is pinned, but the constraint
   // must use the operand's encoding: transpose/reshape views may have a
@@ -1079,10 +1151,27 @@ static Attribute chooseTDMBufEncoding(Operation *tdmOp, Value buf,
     if (auto info = findDotConsumer(buf, solver)) {
       auto targetFeatures = amdgpu::TargetFeatures::fromModuleOp(
           tdmOp->getParentOfType<ModuleOp>());
+      // Offsets are linear in both views of a row-major reshape, so padding
+      // tuned for the consumer's rows applies to the buffer unchanged.
+      ttg::MemDescType padTy = bufType;
+      if (auto viewTy =
+              tuneForView ? getRowSplitView(info->view, buf) : nullptr)
+        padTy = viewTy;
       encoding = composePaddedLayout(targetFeatures, info->dotEnc.getOpIdx(),
                                      info->dotEnc.getKWidth(),
-                                     cast<ttg::TensorOrMemDesc>(bufType), order,
+                                     cast<ttg::TensorOrMemDesc>(padTy), order,
                                      info->dotEnc, /*useAsyncCopy=*/false);
+      if (auto padded =
+              dyn_cast_or_null<ttg::PaddedSharedEncodingAttr>(encoding);
+          padded && padTy != bufType) {
+        SmallVector<std::pair<unsigned, unsigned>> intervalPads;
+        for (auto [interval, pad] :
+             llvm::zip(padded.getIntervals(), padded.getPaddings()))
+          intervalPads.push_back({interval, pad});
+        encoding = ttg::PaddedSharedEncodingAttr::get(
+            buf.getContext(), intervalPads, order, bufType.getShape(),
+            cgaLayout);
+      }
     }
   }
   if (!encoding && !allowDotAware && descTy.getSharedLayout())
@@ -1094,78 +1183,96 @@ static Attribute chooseTDMBufEncoding(Operation *tdmOp, Value buf,
   return encoding;
 }
 
-// Insert `tlx.require_layout` between `buf` and `tdmOp`'s memdesc operand,
-// rewriting it to a descriptor-compatible shared encoding. Idempotent: if
-// the buffer is already produced by a `require_layout`, leave it alone.
-// Returns failure after diagnosing an unsupported explicit TDM layout.
-template <typename TDMOp>
-static LogicalResult
-anchorTDMRequireLayout(TDMOp tdmOp, Value buf,
-                       MutableOperandRange operandToRewire, bool allowDotAware,
-                       OpBuilder &builder, DataFlowSolver &solver) {
-  if (buf.getDefiningOp<tlx::RequireLayoutOp>())
-    return success();
-  auto bufType = dyn_cast<ttg::MemDescType>(buf.getType());
-  if (!bufType)
-    return success();
-  auto descTy = cast<tt::TensorDescType>(tdmOp.getDesc().getType());
-
-  Attribute encoding =
-      chooseTDMBufEncoding(tdmOp, buf, bufType, descTy, allowDotAware, solver);
-  if (!encoding)
-    return failure();
-
-  builder.setInsertionPoint(tdmOp);
-  auto newType = ttg::MemDescType::get(
-      bufType.getShape(), bufType.getElementType(), encoding,
-      bufType.getMemorySpace(), bufType.getMutableMemory(),
-      bufType.getAllocShape());
-  auto requireOp =
-      tlx::RequireLayoutOp::create(builder, tdmOp.getLoc(), newType, buf);
-  operandToRewire.assign(requireOp.getResult());
-  return success();
+// The descriptor value that every `update_tensor_descriptor` of `desc`
+// starts from; TDM ops sharing it must agree on one shared encoding.
+static Value getDescriptorRoot(Value desc) {
+  while (auto update = desc.getDefiningOp<amdgpu::UpdateTensorDescriptorOp>())
+    desc = update.getDesc();
+  return desc;
 }
 
+namespace {
+// One TDM buffer operand awaiting a `tlx.require_layout`.
+struct TDMAnchor {
+  Operation *op;
+  OpOperand *operand;
+  Value desc;
+  bool allowDotAware;
+  Attribute encoding;
+};
+} // namespace
+
+// Insert a `tlx.require_layout` on every TDM op's buffer operand, rewriting it
+// to a descriptor-compatible shared encoding. Buffers already produced by a
+// `require_layout` are left alone. Buffers whose dot consumer reads a
+// row-splitting view take their encoding from `solver` with consumer-view
+// tuning; all others, and every TDM op of a descriptor whose encodings would
+// then disagree, use `legacySolver` without view tuning. Returns failure after
+// diagnosing an unsupported explicit TDM layout.
 static LogicalResult materializeTDMConstraints(ModuleOp m, OpBuilder &builder,
-                                               DataFlowSolver &solver) {
-  WalkResult walk = m.walk([&](Operation *op) -> WalkResult {
-    if (auto load = dyn_cast<amdgpu::AsyncTDMCopyGlobalToLocalOp>(op)) {
-      if (failed(anchorTDMRequireLayout(
-              load, load.getResult(), load.getResultMutable(),
-              /*allowDotAware=*/true, builder, solver)))
-        return WalkResult::interrupt();
-    } else if (auto fused =
-                   dyn_cast<amdgpu::AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
-      for (size_t i = 0; i < fused.getDescs().size(); ++i) {
-        Value dest = fused.getDests()[i];
-        if (dest.getDefiningOp<tlx::RequireLayoutOp>())
-          continue;
-        auto destType = dyn_cast<ttg::MemDescType>(dest.getType());
-        if (!destType)
-          continue;
-        auto descType = cast<tt::TensorDescType>(fused.getDescs()[i].getType());
-        Attribute encoding = chooseTDMBufEncoding(
-            fused, dest, destType, descType, /*allowDotAware=*/true, solver);
-        if (!encoding)
-          return WalkResult::interrupt();
-        builder.setInsertionPoint(fused);
-        auto requiredType = ttg::MemDescType::get(
-            destType.getShape(), destType.getElementType(), encoding,
-            destType.getMemorySpace(), destType.getMutableMemory(),
-            destType.getAllocShape());
-        auto required = tlx::RequireLayoutOp::create(builder, fused.getLoc(),
-                                                     requiredType, dest);
-        fused.getDestsMutable()[i].assign(required.getResult());
-      }
-    } else if (auto store = dyn_cast<amdgpu::AsyncTDMCopyLocalToGlobalOp>(op)) {
-      if (failed(anchorTDMRequireLayout(
-              store, store.getSrc(), store.getSrcMutable(),
-              /*allowDotAware=*/false, builder, solver)))
-        return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
+                                               DataFlowSolver &solver,
+                                               DataFlowSolver &legacySolver) {
+  SmallVector<TDMAnchor> anchors;
+  auto add = [&](Operation *op, OpOperand &operand, Value desc,
+                 bool allowDotAware) {
+    Value buf = operand.get();
+    if (!buf.getDefiningOp<tlx::RequireLayoutOp>() &&
+        isa<ttg::MemDescType>(buf.getType()))
+      anchors.push_back({op, &operand, desc, allowDotAware, {}});
+  };
+  m.walk([&](Operation *op) {
+    if (auto load = dyn_cast<amdgpu::AsyncTDMCopyGlobalToLocalOp>(op))
+      add(op, MutableOperandRange(load.getResultMutable())[0], load.getDesc(),
+          true);
+    else if (auto fused =
+                 dyn_cast<amdgpu::AsyncTDMFusedCopyGlobalToLocalOp>(op))
+      for (size_t i = 0; i < fused.getDescs().size(); ++i)
+        add(op, fused.getDestsMutable()[i], fused.getDescs()[i], true);
+    else if (auto store = dyn_cast<amdgpu::AsyncTDMCopyLocalToGlobalOp>(op))
+      add(op, MutableOperandRange(store.getSrcMutable())[0], store.getDesc(),
+          false);
   });
-  return walk.wasInterrupted() ? failure() : success();
+
+  auto choose = [&](TDMAnchor &anchor, bool tuned) {
+    Value buf = anchor.operand->get();
+    if (tuned) {
+      auto info = findDotConsumer(buf, solver);
+      tuned = info && getRowSplitView(info->view, buf);
+    }
+    anchor.encoding = chooseTDMBufEncoding(
+        anchor.op, buf, cast<ttg::MemDescType>(buf.getType()),
+        cast<tt::TensorDescType>(anchor.desc.getType()), anchor.allowDotAware,
+        /*tuneForView=*/tuned, tuned ? solver : legacySolver);
+    return anchor.encoding != nullptr;
+  };
+  llvm::MapVector<Value, SmallVector<TDMAnchor *>> byDescriptor;
+  for (TDMAnchor &anchor : anchors) {
+    if (!choose(anchor, /*tuned=*/true))
+      return failure();
+    byDescriptor[getDescriptorRoot(anchor.desc)].push_back(&anchor);
+  }
+  for (auto &[root, group] : byDescriptor) {
+    if (llvm::all_equal(llvm::map_range(
+            group, [](TDMAnchor *anchor) { return anchor->encoding; })))
+      continue;
+    for (TDMAnchor *anchor : group)
+      if (!choose(*anchor, /*tuned=*/false))
+        return failure();
+  }
+
+  for (TDMAnchor &anchor : anchors) {
+    Value buf = anchor.operand->get();
+    auto bufType = cast<ttg::MemDescType>(buf.getType());
+    builder.setInsertionPoint(anchor.op);
+    auto newType = ttg::MemDescType::get(
+        bufType.getShape(), bufType.getElementType(), anchor.encoding,
+        bufType.getMemorySpace(), bufType.getMutableMemory(),
+        bufType.getAllocShape());
+    auto requireOp = tlx::RequireLayoutOp::create(builder, anchor.op->getLoc(),
+                                                  newType, buf);
+    anchor.operand->set(requireOp.getResult());
+  }
+  return success();
 }
 
 } // namespace
@@ -1189,8 +1296,14 @@ LogicalResult insertRequireLayout(ModuleOp m) {
   // pick the WMMA-tuned padded encoding when a downstream `local_load`
   // requires it. Conflict-widens-to-default; the framework handles
   // scf.for iter-args, region branches, and warp_specialize captures.
-  solver.load<DotConsumerBackward>(symbolTable);
+  solver.load<DotConsumerBackward>(symbolTable, /*throughRequire=*/true);
   if (failed(solver.initializeAndRun(m)))
+    return failure();
+  DataFlowSolver legacySolver;
+  loadBaselineAnalyses(legacySolver);
+  legacySolver.load<DotConsumerBackward>(symbolTable,
+                                         /*throughRequire=*/false);
+  if (failed(legacySolver.initializeAndRun(m)))
     return failure();
 
   // Axis-info analysis: used to read the real global contiguity of
@@ -1271,7 +1384,7 @@ LogicalResult insertRequireLayout(ModuleOp m) {
   // Anchor `tlx.require_layout` on AMD TDM copy buffer operands so
   // tlx-propagate-layout rewrites the source `local_alloc` to a
   // descriptor-compatible encoding.
-  if (failed(materializeTDMConstraints(m, builder, solver)))
+  if (failed(materializeTDMConstraints(m, builder, solver, legacySolver)))
     return failure();
 
   return success();
