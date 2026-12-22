@@ -3263,6 +3263,66 @@ LogicalResult UpdateTensorDescriptorOp::verify() {
   return success();
 }
 
+// -- DecodeTensorDescriptorOp --
+LogicalResult DecodeTensorDescriptorOp::verify() {
+  auto descTy = getDesc().getType();
+  auto blockTy = descTy.getSignlessBlockType();
+  size_t rank = blockTy.getRank();
+  if (rank == 0 || rank > 5)
+    return emitOpError("expected descriptor rank between 1 and 5, got ")
+           << rank;
+  auto basePtrTy = cast<PointerType>(getBase().getType());
+  if (basePtrTy.getAddressSpace() != triton::PtrAddrSpace::Global)
+    return emitOpError("base pointer must be in global address space, got ")
+           << basePtrTy;
+  if (basePtrTy.getPointeeType() != blockTy.getElementType())
+    return emitOpError("base pointer element type ")
+           << basePtrTy.getPointeeType()
+           << " does not match descriptor element type "
+           << blockTy.getElementType();
+  if (getShape().size() != rank)
+    return emitOpError("expected ")
+           << rank << " shape results to match descriptor rank, got "
+           << getShape().size();
+  if (getStrides().size() != rank)
+    return emitOpError("expected ")
+           << rank << " stride results to match descriptor rank, got "
+           << getStrides().size();
+  return success();
+}
+
+namespace {
+struct FoldDecodeMakeTensorDescriptor
+    : public OpRewritePattern<DecodeTensorDescriptorOp> {
+  using OpRewritePattern<DecodeTensorDescriptorOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(DecodeTensorDescriptorOp op,
+                                PatternRewriter &rewriter) const override {
+    auto makeDesc = op.getDesc().getDefiningOp<triton::MakeTensorDescOp>();
+    if (!makeDesc)
+      return failure();
+    if (makeDesc.getBase().getType() != op.getBase().getType() ||
+        makeDesc.getShape().size() != op.getShape().size() ||
+        makeDesc.getStrides().size() != op.getStrides().size())
+      return failure();
+    SmallVector<Value> replacements;
+    replacements.reserve(1 + makeDesc.getShape().size() +
+                         makeDesc.getStrides().size());
+    replacements.push_back(makeDesc.getBase());
+    replacements.append(makeDesc.getShape().begin(), makeDesc.getShape().end());
+    replacements.append(makeDesc.getStrides().begin(),
+                        makeDesc.getStrides().end());
+    rewriter.replaceOp(op, replacements);
+    return success();
+  }
+};
+} // namespace
+
+void DecodeTensorDescriptorOp::getCanonicalizationPatterns(
+    RewritePatternSet &results, MLIRContext *context) {
+  results.add<FoldDecodeMakeTensorDescriptor>(context);
+}
+
 // -- InitBarrierOp --
 LogicalResult InitBarrierOp::verify() {
   if (getCount() < 1)

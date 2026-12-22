@@ -1948,3 +1948,69 @@ def test_tensor_descriptor_alignment_iisan_dynamic(device):
         env={"CUDA_LAUNCH_BLOCKING": "1", "TRITON_INSTRUMENTATION_MODE": ""},
     )
     assert without_iisan.exc is None, without_iisan.exc
+
+
+@pytest.mark.parametrize("dtype_str", ["float32", "bfloat16", "float16"])
+@pytest.mark.parametrize("desc_mode", ["device", "host"])
+def test_tensor_descriptor_reduce_oob_and_negative_offset(dtype_str, desc_mode, device, with_allocator):
+    dtype = getattr(torch, dtype_str)
+
+    @triton.jit
+    def device_kernel(out_ptr, M, N, stride_m, off_m, off_n, BM: tl.constexpr, BN: tl.constexpr):
+        desc = tl.make_tensor_descriptor(out_ptr, shape=[M, N], strides=[stride_m, 1], block_shape=[BM, BN])
+        val = tl.full([BM, BN], 1.0, dtype=out_ptr.dtype.element_ty)
+        desc.atomic_add([off_m, off_n], val)
+
+    @triton.jit
+    def host_kernel(desc, off_m, off_n, BM: tl.constexpr, BN: tl.constexpr):
+        val = tl.full([BM, BN], 1.0, dtype=desc.dtype)
+        desc.atomic_add([off_m, off_n], val)
+
+    M, N, BM, BN = 70, 96, 64, 64
+    buf = torch.zeros((M + 32, N), dtype=dtype, device=device)
+    out = buf[16:16 + M]
+    off_m, off_n = -16, 48
+    if desc_mode == "device":
+        device_kernel[(4, )](out, M, N, out.stride(0), off_m, off_n, BM=BM, BN=BN)
+    else:
+        desc = TensorDescriptor.from_tensor(out, block_shape=[BM, BN])
+        host_kernel[(4, )](desc, off_m, off_n, BM=BM, BN=BN)
+
+    expected = torch.zeros_like(out)
+    expected[0:off_m + BM, off_n:min(N, off_n + BN)] = 4.0
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(buf[:16], torch.zeros((16, N), dtype=dtype, device=device), rtol=0, atol=0)
+    torch.testing.assert_close(buf[16 + M:], torch.zeros((16, N), dtype=dtype, device=device), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype_str", ["float32", "bfloat16"])
+@pytest.mark.parametrize("desc_mode", ["device", "host"])
+def test_tensor_descriptor_reduce_in_loop_with_load(dtype_str, desc_mode, device, with_allocator):
+    dtype = getattr(torch, dtype_str)
+
+    @triton.jit
+    def device_kernel(a_ptr, c_ptr, M, N, stride_m, iters, BM: tl.constexpr, BN: tl.constexpr):
+        a_desc = tl.make_tensor_descriptor(a_ptr, shape=[M, N], strides=[stride_m, 1], block_shape=[BM, BN])
+        c_desc = tl.make_tensor_descriptor(c_ptr, shape=[M, N], strides=[stride_m, 1], block_shape=[BM, BN])
+        for i in tl.range(iters, num_stages=2):
+            tile = a_desc.load([i * BM, 0])
+            c_desc.atomic_add([i * BM, 0], tile)
+
+    @triton.jit
+    def host_kernel(a_desc, c_desc, iters, BM: tl.constexpr):
+        for i in tl.range(iters, num_stages=2):
+            tile = a_desc.load([i * BM, 0])
+            c_desc.atomic_add([i * BM, 0], tile)
+
+    M, N, BM, BN, iters = 128, 64, 64, 64, 2
+    a = torch.ones((M, N), dtype=dtype, device=device)
+    c = torch.full((M, N), 2.0, dtype=dtype, device=device)
+    if desc_mode == "device":
+        device_kernel[(2, )](a, c, M, N, a.stride(0), iters, BM=BM, BN=BN)
+    else:
+        a_desc = TensorDescriptor.from_tensor(a, block_shape=[BM, BN])
+        c_desc = TensorDescriptor.from_tensor(c, block_shape=[BM, BN])
+        host_kernel[(2, )](a_desc, c_desc, iters, BM=BM)
+
+    expected = torch.full((M, N), 4.0, dtype=dtype, device=device)
+    torch.testing.assert_close(c, expected, rtol=0, atol=0)

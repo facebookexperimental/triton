@@ -171,6 +171,32 @@ struct UpdateTensorDescriptorOpConversion
     return success();
   }
 };
+
+struct DecodeTensorDescriptorOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::DecodeTensorDescriptorOp> {
+  using ConvertOpToLLVMPattern<
+      triton::amdgpu::DecodeTensorDescriptorOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::DecodeTensorDescriptorOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    size_t rank = op.getDesc().getType().getShape().size();
+    SmallVector<Value> groups =
+        mlir::LLVM::AMD::unpackTDMDescriptor(rewriter, loc, adaptor.getDesc());
+    auto [basePtr, tensorShape, tensorStride] =
+        mlir::LLVM::AMD::decodeTDMDescriptorFull(rewriter, loc, groups, rank);
+
+    SmallVector<Value> replacements;
+    replacements.reserve(1 + 2 * rank);
+    replacements.push_back(basePtr);
+    replacements.append(tensorShape.begin(), tensorShape.end());
+    replacements.append(tensorStride.begin(), tensorStride.end());
+    rewriter.replaceOp(op, replacements);
+    return success();
+  }
+};
 } // namespace
 
 void mlir::triton::AMD::populateTensorPtrOpsToLLVMPatterns(
@@ -178,5 +204,6 @@ void mlir::triton::AMD::populateTensorPtrOpsToLLVMPatterns(
     PatternBenefit benefit) {
   patterns.add<MakeTensorDescOpConversion>(typeConverter, benefit);
   patterns.add<UpdateTensorDescriptorOpConversion>(typeConverter, benefit);
+  patterns.add<DecodeTensorDescriptorOpConversion>(typeConverter, benefit);
   return;
 }

@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-tensor-ops | FileCheck %s
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-tensor-ops --canonicalize | FileCheck %s --check-prefix=CANON
 
 // Gather i32: indices arrive with the NVIDIA-oriented slice encoding (#nv_slice)
 // from the shared TritonToTritonGPU pass. The pass re-layouts them to AMD's TDM
@@ -151,4 +152,125 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.descriptor_store %6[%2, %3], %13 : !tt.tensordesc<128x128xf16, #shared2>, tensor<128x128xf16, #blocked2>
     tt.return
   }
+}
+
+// -----
+
+// Descriptor reduce on gfx1250: TDM has no atomic reduce mode, so
+// ConvertToTensorOps lowers tt.descriptor_reduce to
+// amdg.decode_tensor_descriptor + bounds-checked pointer math + tt.atomic_rmw.
+
+#blocked_red = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_red = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [64, 64]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: @test_descriptor_reduce_f32_add
+// CHECK: amdg.decode_tensor_descriptor %{{.*}} : !tt.tensordesc<64x64xf32, #shared> -> !tt.ptr<f32>, (i32, i32), (i64, i64)
+// CHECK: arith.extsi %{{.*}} : i32 to i64
+// CHECK: arith.extui %{{.*}} : i32 to i64
+// CHECK: arith.cmpi sge
+// CHECK: arith.cmpi slt
+// CHECK: tt.addptr
+// CHECK: tt.atomic_rmw fadd, release, gpu, %{{.*}}, %{{.*}}, %{{.*}} : (tensor<64x64x!tt.ptr<f32>, #blocked>, tensor<64x64xf32, #blocked>, tensor<64x64xi1, #blocked>) -> tensor<64x64xf32, #blocked>
+// CHECK-NOT: tt.descriptor_reduce
+tt.func public @test_descriptor_reduce_f32_add(%desc: !tt.tensordesc<64x64xf32, #shared_red>,
+                                                %src: tensor<64x64xf32, #blocked_red>,
+                                                %off0: i32, %off1: i32) {
+  tt.descriptor_reduce add, %desc[%off0, %off1], %src : !tt.tensordesc<64x64xf32, #shared_red>, tensor<64x64xf32, #blocked_red>
+  tt.return
+}
+
+// CHECK-LABEL: @test_descriptor_reduce_i32_signed_unsigned_bitwise
+// CHECK: tt.atomic_rmw min, release, gpu
+// CHECK: tt.atomic_rmw max, release, gpu
+// CHECK: tt.atomic_rmw umin, release, gpu
+// CHECK: tt.atomic_rmw umax, release, gpu
+// CHECK: tt.atomic_rmw and, release, gpu
+// CHECK: tt.atomic_rmw or, release, gpu
+// CHECK: tt.atomic_rmw xor, release, gpu
+// CHECK-NOT: tt.descriptor_reduce
+tt.func public @test_descriptor_reduce_i32_signed_unsigned_bitwise(
+    %sdesc: !tt.tensordesc<64x64xsi32, #shared_red>,
+    %udesc: !tt.tensordesc<64x64xui32, #shared_red>,
+    %src: tensor<64x64xi32, #blocked_red>,
+    %off0: i32, %off1: i32) {
+  tt.descriptor_reduce min, %sdesc[%off0, %off1], %src : !tt.tensordesc<64x64xsi32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce max, %sdesc[%off0, %off1], %src : !tt.tensordesc<64x64xsi32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce min, %udesc[%off0, %off1], %src : !tt.tensordesc<64x64xui32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce max, %udesc[%off0, %off1], %src : !tt.tensordesc<64x64xui32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce and, %sdesc[%off0, %off1], %src : !tt.tensordesc<64x64xsi32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce or, %sdesc[%off0, %off1], %src : !tt.tensordesc<64x64xsi32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.descriptor_reduce xor, %sdesc[%off0, %off1], %src : !tt.tensordesc<64x64xsi32, #shared_red>, tensor<64x64xi32, #blocked_red>
+  tt.return
+}
+}
+
+// -----
+
+// 3D descriptor reduce with a unit outer dimension (1x64x32): verifies
+// SliceEncodingAttr peeling/unpeeling and no-op broadcast avoidance.
+
+#blocked_3d = #ttg.blocked<{sizePerThread = [1, 1, 4], threadsPerWarp = [1, 4, 8], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
+#shared_3d = #ttg.padded_shared<[32:+4] {order = [2, 1, 0], shape = [1, 64, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: @test_descriptor_reduce_3d_unit_dim
+// CHECK: amdg.decode_tensor_descriptor %{{.*}} : !tt.tensordesc<1x64x32xbf16, #shared> -> !tt.ptr<bf16>, (i32, i32, i32), (i64, i64, i64)
+// CHECK: tt.atomic_rmw fadd, release, gpu, %{{.*}}, %{{.*}}, %{{.*}} : (tensor<1x64x32x!tt.ptr<bf16>, #blocked>, tensor<1x64x32xbf16, #blocked>, tensor<1x64x32xi1, #blocked>) -> tensor<1x64x32xbf16, #blocked>
+// CHECK-NOT: tt.descriptor_reduce
+tt.func public @test_descriptor_reduce_3d_unit_dim(%desc: !tt.tensordesc<1x64x32xbf16, #shared_3d>,
+                                                   %src: tensor<1x64x32xbf16, #blocked_3d>,
+                                                   %o0: i32, %o1: i32, %o2: i32) {
+  tt.descriptor_reduce add, %desc[%o0, %o1, %o2], %src : !tt.tensordesc<1x64x32xbf16, #shared_3d>, tensor<1x64x32xbf16, #blocked_3d>
+  tt.return
+}
+}
+
+// -----
+
+// Device-side make_tensor_descriptor + descriptor_reduce: canonicalization
+// folds amdg.decode_tensor_descriptor(tt.make_tensor_descriptor) directly to
+// the original base pointer, shape, and strides.
+
+#blocked_dev = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_dev = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [64, 64]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: @test_descriptor_reduce_device_folds
+// CHECK: amdg.decode_tensor_descriptor
+// CHECK: tt.atomic_rmw fadd, release, gpu
+// CANON-LABEL: @test_descriptor_reduce_device_folds
+// CANON-NOT: tt.make_tensor_descriptor
+// CANON-NOT: amdg.decode_tensor_descriptor
+// CANON: tt.splat %arg0 : !tt.ptr<f32>
+// CANON: tt.atomic_rmw fadd, release, gpu
+tt.func public @test_descriptor_reduce_device_folds(%ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
+                                                    %M: i32, %N: i32,
+                                                    %src: tensor<64x64xf32, #blocked_dev>) {
+  %c0 = arith.constant 0 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %stride = arith.extsi %N : i32 to i64
+  %desc = tt.make_tensor_descriptor %ptr, [%M, %N], [%stride, %c1_i64] : !tt.ptr<f32>, !tt.tensordesc<64x64xf32, #shared_dev>
+  tt.descriptor_reduce add, %desc[%c0, %c0], %src : !tt.tensordesc<64x64xf32, #shared_dev>, tensor<64x64xf32, #blocked_dev>
+  tt.return
+}
+}
+
+// -----
+
+// 1D descriptor reduce: innermost stride == 1 elides MulIOp and no
+// SliceEncodingAttr/ExpandDimsOp/BroadcastOp is emitted.
+
+#blocked_1d = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared_1d = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: @test_descriptor_reduce_1d
+// CHECK: amdg.decode_tensor_descriptor %{{.*}} : !tt.tensordesc<128xf32, #shared> -> !tt.ptr<f32>, (i32), (i64)
+// CHECK-NOT: arith.muli
+// CHECK-NOT: tt.expand_dims
+// CHECK-NOT: tt.broadcast
+// CHECK: tt.atomic_rmw fadd, release, gpu, %{{.*}}, %{{.*}}, %{{.*}} : (tensor<128x!tt.ptr<f32>, #blocked>, tensor<128xf32, #blocked>, tensor<128xi1, #blocked>) -> tensor<128xf32, #blocked>
+tt.func public @test_descriptor_reduce_1d(%desc: !tt.tensordesc<128xf32, #shared_1d>,
+                                          %src: tensor<128xf32, #blocked_1d>,
+                                          %off0: i32) {
+  tt.descriptor_reduce add, %desc[%off0], %src : !tt.tensordesc<128xf32, #shared_1d>, tensor<128xf32, #blocked_1d>
+  tt.return
+}
 }

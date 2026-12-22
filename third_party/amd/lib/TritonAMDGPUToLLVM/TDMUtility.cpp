@@ -319,6 +319,9 @@ static Value clampTensorDimByOffset(TritonLLVMOpBuilder &b, Value cur,
 static SmallVector<Value> decodeTDMStrides(RewriterBase &rewriter, Location loc,
                                            ArrayRef<Value> groups,
                                            size_t numDims) {
+  assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D descriptors");
+  assert(groups.size() == (numDims <= 2 ? 2u : 4u) &&
+         "TDM descriptor must have 2 (1D-2D) or 4 (3D-5D) vector groups");
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value> tensorStride(numDims);
   // Combine a 32-bit low part and a 16-bit high part into a 48-bit i64.
@@ -499,6 +502,9 @@ void updateTensorDescriptor(RewriterBase &rewriter, Location loc,
 std::tuple<Value, SmallVector<Value>, SmallVector<Value>>
 decodeTDMDescriptorFull(RewriterBase &rewriter, Location loc,
                         ArrayRef<Value> groups, size_t numDims) {
+  assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D descriptors");
+  assert(groups.size() == (numDims <= 2 ? 2u : 4u) &&
+         "TDM descriptor must have 2 (1D-2D) or 4 (3D-5D) vector groups");
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Type globalPtrTy = ptr_ty(ctx, 1);

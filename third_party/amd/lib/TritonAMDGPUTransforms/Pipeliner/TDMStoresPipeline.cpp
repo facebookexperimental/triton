@@ -30,8 +30,12 @@ static SmallVector<TDMStore> getTDMStores(scf::ForOp forOp) {
   // level; those in nested regions (e.g. scf.if) are left to
   // ConvertToTensorOps.
   for (auto storeOp :
-       forOp.getBody()->getOps<tt::DescriptorStoreLikeOpInterface>())
+       forOp.getBody()->getOps<tt::DescriptorStoreLikeOpInterface>()) {
+    if (!isa<tt::DescriptorStoreOp, tt::DescriptorScatterOp>(
+            storeOp.getOperation()))
+      continue;
     stores.push_back({storeOp, storeOp.getDesc(), storeOp.getSrc()});
+  }
   return stores;
 }
 

@@ -1992,6 +1992,37 @@ def UpdateTensorDescriptorOp
   let hasVerifier = 1;
 }
 
+def DecodeTensorDescriptorOp
+    : TT_AMDGPU_Op<"decode_tensor_descriptor",
+                   [Pure, AttrSizedResultSegments]> {
+  let summary = "Decode a TDM tensor descriptor into its base pointer, shape, "
+                "and strides";
+
+  let description = [{
+    Unpacks a `!tt.tensordesc` value into its global base pointer, per-dimension
+    tensor shapes (`i32`), and per-dimension tensor strides (`i64`, innermost
+    stride 1). Used to lower tensor-descriptor ops that TDM hardware does not
+    support natively (such as `tt.descriptor_reduce`) onto regular pointer /
+    buffer atomic instructions without changing the host TDM descriptor ABI.
+
+    When `$desc` is defined by `tt.make_tensor_descriptor`, canonicalization
+    folds this op directly to the original base pointer, shape, and strides.
+  }];
+
+  let arguments = (ins TT_TensorDescType:$desc);
+
+  let results = (outs TT_Ptr:$base, Variadic<I32>:$shape,
+      Variadic<I64>:$strides);
+
+  let assemblyFormat = [{
+    $desc attr-dict `:` qualified(type($desc)) `->`
+    qualified(type($base)) `,` `(` type($shape) `)` `,` `(` type($strides) `)`
+  }];
+
+  let hasVerifier = 1;
+  let hasCanonicalizer = 1;
+}
+
 //===----------------------------------------------------------------------===//
 // AsyncWait
 //===----------------------------------------------------------------------===//

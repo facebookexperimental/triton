@@ -24,6 +24,12 @@ SmallVector<Value> unpackTDMDescriptor(RewriterBase &rewriter, Location loc,
 SmallVector<Value> scalarizeTDMDescriptor(RewriterBase &rewriter, Location loc,
                                           ArrayRef<Value> vectors);
 
+// Decode a TDM descriptor into its global base pointer (!llvm.ptr<1>),
+// per-dim shapes (i32), and per-dim strides (i64, innermost == 1).
+std::tuple<Value, SmallVector<Value>, SmallVector<Value>>
+decodeTDMDescriptorFull(RewriterBase &rewriter, Location loc,
+                        ArrayRef<Value> groups, size_t numDims);
+
 // Updates TDM descriptor fields in place.
 // Mirrors the parameter semantics of `amdg.update_tensor_descriptor`.
 //

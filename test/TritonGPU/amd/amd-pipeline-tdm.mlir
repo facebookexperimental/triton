@@ -750,3 +750,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 // LDS_PREFETCH: %[[NXT_SA:.+]] = ttg.local_load {{.*}} -> tensor<128x8xi8
 // LDS_PREFETCH: %[[NXT_SB:.+]] = ttg.local_load {{.*}} -> tensor<128x8xi8
 // LDS_PREFETCH: scf.yield {{.*}}, %[[NXT_A]], %[[NXT_B]], %[[NXT_SA]], %[[NXT_SB]]
+
+// -----
+
+// In-loop tt.descriptor_reduce must be skipped by TDMStoresPipeline instead of
+// aborting on cast<DescriptorScatterOp>, leaving it for ConvertToTensorOps.
+#blocked_loop_red = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_loop_red = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [64, 64]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tt.func public @tdm_pipeline_skips_in_loop_descriptor_reduce
+  // CHECK: scf.for
+  // CHECK: tt.descriptor_reduce add
+  // CHECK-NOT: amdg.async_tdm_scatter
+  // LDS_PREFETCH-LABEL: tt.func public @tdm_pipeline_skips_in_loop_descriptor_reduce
+  // LDS_PREFETCH: scf.for
+  // LDS_PREFETCH: tt.descriptor_reduce add
+  // LDS_PREFETCH-NOT: amdg.async_tdm_scatter
+  tt.func public @tdm_pipeline_skips_in_loop_descriptor_reduce(
+      %ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %M: i32 {tt.divisibility = 16 : i32},
+      %N: i32 {tt.divisibility = 16 : i32},
+      %iters: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %stride = arith.extsi %N : i32 to i64
+    %desc = tt.make_tensor_descriptor %ptr, [%M, %N], [%stride, %c1_i64] : !tt.ptr<f32>, !tt.tensordesc<64x64xf32, #shared_loop_red>
+    %val = arith.constant dense<1.000000e+00> : tensor<64x64xf32, #blocked_loop_red>
+    scf.for %iv = %c0 to %iters step %c1 : i32 {
+      tt.descriptor_reduce add, %desc[%iv, %c0], %val : !tt.tensordesc<64x64xf32, #shared_loop_red>, tensor<64x64xf32, #blocked_loop_red>
+    }
+    tt.return
+  }
+}

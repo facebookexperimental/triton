@@ -1031,6 +1031,56 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+// Lowering of amdg.decode_tensor_descriptor for host-provided 1D, 2D, 3D,
+// and 5D TDM descriptors into base global pointer, i32 shapes, and i64 strides.
+#shared_dec1d = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared_dec2d = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [64, 64]}>
+#shared_dec3d = #ttg.padded_shared<[32:+4] {order = [2, 1, 0], shape = [4, 64, 32]}>
+#shared_dec5d = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [4, 3, 2, 1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @decode_tensor_descriptor_1d
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+  // CHECK-DAG: %[[PTR:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<1>
+  // CHECK: llvm.insertvalue %[[ONE]], %{{.*}}[2]
+  // CHECK-NOT: amdg.decode_tensor_descriptor
+  tt.func public @decode_tensor_descriptor_1d(%desc: !tt.tensordesc<64xf32, #shared_dec1d>) -> (!tt.ptr<f32>, i32, i64) {
+    %base, %shape, %stride = amdg.decode_tensor_descriptor %desc : !tt.tensordesc<64xf32, #shared_dec1d> -> !tt.ptr<f32>, (i32), (i64)
+    tt.return %base, %shape, %stride : !tt.ptr<f32>, i32, i64
+  }
+
+  // CHECK-LABEL: @decode_tensor_descriptor_2d
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+  // CHECK-DAG: %[[PTR:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<1>
+  // CHECK: llvm.insertvalue %[[ONE]], %{{.*}}[4]
+  // CHECK-NOT: amdg.decode_tensor_descriptor
+  tt.func public @decode_tensor_descriptor_2d(%desc: !tt.tensordesc<64x64xf32, #shared_dec2d>) -> (!tt.ptr<f32>, i32, i32, i64, i64) {
+    %base, %shape:2, %strides:2 = amdg.decode_tensor_descriptor %desc : !tt.tensordesc<64x64xf32, #shared_dec2d> -> !tt.ptr<f32>, (i32, i32), (i64, i64)
+    tt.return %base, %shape#0, %shape#1, %strides#0, %strides#1 : !tt.ptr<f32>, i32, i32, i64, i64
+  }
+
+  // CHECK-LABEL: @decode_tensor_descriptor_3d
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+  // CHECK-DAG: %[[PTR:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<1>
+  // CHECK: llvm.insertvalue %[[ONE]], %{{.*}}[6]
+  // CHECK-NOT: amdg.decode_tensor_descriptor
+  tt.func public @decode_tensor_descriptor_3d(%desc: !tt.tensordesc<4x64x32xbf16, #shared_dec3d>) -> (!tt.ptr<bf16>, i32, i32, i32, i64, i64, i64) {
+    %base, %shape:3, %strides:3 = amdg.decode_tensor_descriptor %desc : !tt.tensordesc<4x64x32xbf16, #shared_dec3d> -> !tt.ptr<bf16>, (i32, i32, i32), (i64, i64, i64)
+    tt.return %base, %shape#0, %shape#1, %shape#2, %strides#0, %strides#1, %strides#2 : !tt.ptr<bf16>, i32, i32, i32, i64, i64, i64
+  }
+
+  // CHECK-LABEL: @decode_tensor_descriptor_5d
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i64) : i64
+  // CHECK-DAG: %[[PTR:.*]] = llvm.inttoptr %{{.*}} : i64 to !llvm.ptr<1>
+  // CHECK: llvm.insertvalue %[[ONE]], %{{.*}}[10]
+  // CHECK-NOT: amdg.decode_tensor_descriptor
+  tt.func public @decode_tensor_descriptor_5d(%desc: !tt.tensordesc<2x2x2x4x16xf32, #shared_dec5d>) -> (!tt.ptr<f32>, i32, i32, i32, i32, i32, i64, i64, i64, i64, i64) {
+    %base, %shape:5, %strides:5 = amdg.decode_tensor_descriptor %desc : !tt.tensordesc<2x2x2x4x16xf32, #shared_dec5d> -> !tt.ptr<f32>, (i32, i32, i32, i32, i32), (i64, i64, i64, i64, i64)
+    tt.return %base, %shape#0, %shape#1, %shape#2, %shape#3, %shape#4, %strides#0, %strides#1, %strides#2, %strides#3, %strides#4 : !tt.ptr<f32>, i32, i32, i32, i32, i32, i64, i64, i64, i64, i64
+  }
+}
+
+// -----
+
 // Gather and scatter address a row subview from its base, i.e. the allocation
 // base advanced by the subview offset.
 #blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
