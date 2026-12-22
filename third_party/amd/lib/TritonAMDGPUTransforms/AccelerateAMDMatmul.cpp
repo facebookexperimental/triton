@@ -1289,6 +1289,16 @@ public:
     assert(mDim == nDim);
 
     auto warpsPerTile = planWarps(dotOp, oldShape, numWarps, {mDim, nDim});
+    if (oldShape.size() == 2 && oldShape[1] < nDim) {
+      auto shapePerCTA =
+          ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
+      // Extra N warps repeat the same columns and replicate A.
+      while (warpsPerTile[1] > 1 &&
+             warpsPerTile[0] <= shapePerCTA[0] / (2 * mDim)) {
+        warpsPerTile[0] *= 2;
+        warpsPerTile[1] /= 2;
+      }
+    }
 
     // The pad pass asks before layouts exist, when the scale loads have no
     // order to vectorize against.

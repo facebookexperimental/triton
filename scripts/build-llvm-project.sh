@@ -1,16 +1,28 @@
 #!/usr/bin/env bash
+set -e
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+llvm_field() {
+    python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" < "$LLVM_INFO"
+}
+
+LLVM_INFO="$REPO_ROOT/cmake/meta-llvm-info.json"
+if [[ -f "$LLVM_INFO" ]]; then
+    LLVM_PROJECT_URL=${LLVM_PROJECT_URL:-$(llvm_field llvm_repository)}
+else
+    LLVM_INFO="$REPO_ROOT/cmake/llvm-info.json"
+    LLVM_PROJECT_URL=${LLVM_PROJECT_URL:-https://github.com/llvm/llvm-project}
+fi
 
 LLVM_TARGETS=${LLVM_TARGETS:-Native;NVPTX;AMDGPU}
 LLVM_PROJECTS=${LLVM_PROJECTS:-mlir;llvm;lld;clang}
 LLVM_DISTRIBUTION_COMPONENTS=${LLVM_DISTRIBUTION_COMPONENTS:-"llvm-headers;llvm-libraries;cmake-exports;mlir-headers;mlir-libraries;mlir-cmake-exports;lld-headers;lld-libraries;lld-cmake-exports;clang;clang-resource-headers;FileCheck;not;split-file;llc;opt;llvm-config;mlir-tblgen;mlir-translate"}
 LLVM_BUILD_TYPE=${LLVM_BUILD_TYPE:-RelWithDebInfo}
-LLVM_COMMIT_HASH=${LLVM_COMMIT_HASH:-$(sed -n 's/.*"llvm_hash"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' "$REPO_ROOT/cmake/llvm-info.json")}
+LLVM_COMMIT_HASH=${LLVM_COMMIT_HASH:-$(llvm_field llvm_hash)}
 LLVM_PROJECT_PATH=${LLVM_PROJECT_PATH:-"$REPO_ROOT/llvm-project"}
 LLVM_BUILD_PATH=${LLVM_BUILD_PATH:-"$LLVM_PROJECT_PATH/build"}
 LLVM_INSTALL_PATH=${LLVM_INSTALL_PATH:-"$LLVM_PROJECT_PATH/install"}
-LLVM_PROJECT_URL=${LLVM_PROJECT_URL:-"https://github.com/llvm/llvm-project"}
 
 # Build+link with clang+lld only when explicitly requested (the macOS toolchain
 # does not ship lld). Otherwise fall back to the default compiler and linker.
@@ -56,14 +68,18 @@ if [ -n "$LLVM_CLEAN" ] && [ -e "$LLVM_PROJECT_PATH" ]; then
     rm -rf "$LLVM_PROJECT_PATH"
 fi
 
-if [ ! -e "$LLVM_PROJECT_PATH" ]; then
+# The fetch below runs inside the checkout, not the caller's directory.
+if [[ "$LLVM_PROJECT_URL" != /* && -e "$LLVM_PROJECT_URL" ]]; then
+    LLVM_PROJECT_URL="$PWD/$LLVM_PROJECT_URL"
+fi
+if [[ ! -e "$LLVM_PROJECT_PATH/.git" ]]; then
     echo "Cloning from $LLVM_PROJECT_URL"
     git clone "$LLVM_PROJECT_URL" "$LLVM_PROJECT_PATH"
 fi
-echo "Resetting to $LLVM_COMMIT_HASH"
-git -C "$LLVM_PROJECT_PATH" fetch origin "$LLVM_COMMIT_HASH"
-git -C "$LLVM_PROJECT_PATH" reset --hard "$LLVM_COMMIT_HASH"
-echo "Configuring with ${CMAKE_ARGS[@]}"
+# An existing checkout may still have upstream LLVM as its origin.
+git -C "$LLVM_PROJECT_PATH" fetch "$LLVM_PROJECT_URL" "$LLVM_COMMIT_HASH"
+git -C "$LLVM_PROJECT_PATH" checkout --detach FETCH_HEAD
+echo "Configuring with ${CMAKE_ARGS[*]}"
 cmake "${CMAKE_ARGS[@]}"
 echo "Building LLVM"
 ninja -C "$LLVM_BUILD_PATH"

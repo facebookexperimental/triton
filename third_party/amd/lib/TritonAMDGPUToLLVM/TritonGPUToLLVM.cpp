@@ -10,10 +10,13 @@
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Dialect/AMDGPU/Utils/Chipset.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "third_party/amd/include/Analysis/AxisInfoExt.h"
@@ -28,6 +31,8 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+
+#include <numeric>
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTTRITONAMDGPUTOLLVM
@@ -229,6 +234,7 @@ public:
     addIllegalOp<triton::amdgpu::ScheduledMfmaOp>();
     addIllegalOp<triton::amdgpu::ScheduledMfmaScaledOp>();
     addIllegalOp<triton::amdgpu::MfmaCommitOp>();
+    addIllegalOp<triton::amdgpu::LocalLoadPackedTransposedOp>();
   }
 };
 
@@ -348,6 +354,326 @@ static bool isLocalLoadDerived(Value operand) {
   return visited.empty();
 }
 
+// Proven alignment, in bytes, of the base pointer or pointers behind a
+// shared-memory descriptor. A pad past the end of a view adds nothing to the
+// offsets a load forms, but a view that produced the descriptor may already
+// have folded that pad into its base, so the descriptor type alone cannot
+// say whether ignoring the pad is safe.
+//
+// The analysis mirrors how ViewOpToLLVM advances bases, padding included,
+// and gives up (alignment 1) on anything it does not model, such as external
+// callees and unrecognized producers. It iterates to a fixpoint because a
+// descriptor can travel around a loop: starting every value at the shared
+// memory alignment and only ever lowering it through joins and displacements
+// keeps two aligned descriptors swapped in a loop aligned, while one
+// misaligned initial value or backedge still poisons the cycle. Logical
+// subslice offsets stay out of the base, except where reinterpret folds one
+// in, and are checked through the backing allocation's span by the load.
+class MemDescBaseAlignmentAnalysis {
+public:
+  explicit MemDescBaseAlignmentAnalysis(ModuleOp mod) {
+    mod.walk([&](CallOpInterface call) {
+      if (Operation *callee = call.resolveCallable())
+        calls[callee].push_back(call);
+      else
+        hasIndirectCall = true;
+    });
+  }
+
+  int64_t getAlignment(Value value) {
+    if (auto cached = cache.find(value); cached != cache.end())
+      return cached->second;
+    (void)alignmentOf(value);
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      SmallVector<Value> values =
+          llvm::to_vector(llvm::make_first_range(cache));
+      for (Value current : values) {
+        int64_t alignment = computeAlignment(current);
+        if (alignment != cache[current]) {
+          cache[current] = alignment;
+          changed = true;
+        }
+      }
+      // Computing a value can discover descriptors behind it.
+      changed |= cache.size() != values.size();
+    }
+    return cache[value];
+  }
+
+private:
+  // `global_smem` gets 16-byte alignment in initSharedMemory.
+  static constexpr int64_t kSharedMemoryAlignment = 16;
+
+  int64_t alignmentOf(Value value) {
+    return cache.try_emplace(value, kSharedMemoryAlignment).first->second;
+  }
+
+  static std::optional<int64_t> getConstant(Value value) {
+    APInt constant;
+    if (matchPattern(value, m_ConstantInt(&constant)))
+      return constant.getSExtValue();
+    return std::nullopt;
+  }
+
+  // Every index a runtime value can take in [0, count), or the one constant
+  // value. Empty means the range is not worth proving.
+  static SmallVector<int64_t> getIndices(Value index, int64_t count) {
+    if (auto constant = getConstant(index))
+      return *constant >= 0 && *constant < count
+                 ? SmallVector<int64_t>{*constant}
+                 : SmallVector<int64_t>{};
+    if (count <= 0 || count > 4096)
+      return {};
+    return llvm::to_vector(llvm::seq<int64_t>(0, count));
+  }
+
+  int64_t joinAlignments(ArrayRef<Value> sources) {
+    if (sources.empty())
+      return 1;
+    int64_t alignment = alignmentOf(sources.front());
+    for (Value source : sources.drop_front())
+      alignment = std::gcd(alignment, alignmentOf(source));
+    return alignment;
+  }
+
+  // Advancing a base by any of `indices` stages, as the view lowering does.
+  static int64_t advanceAlignment(int64_t alignment, int64_t strideElems,
+                                  Attribute encoding,
+                                  triton::gpu::MemDescType type,
+                                  bool withPadding, ArrayRef<int64_t> indices) {
+    unsigned bitWidth = type.getElementTypeBitWidth();
+    if (indices.empty() || strideElems <= 0 || bitWidth % 8 != 0)
+      return 1;
+    auto shifts = withPadding ? getPaddedSharedShifts(encoding, bitWidth,
+                                                      /*offsetInBytes=*/false)
+                              : SmallVector<std::pair<unsigned, unsigned>>{};
+    for (int64_t index : indices) {
+      if (index < 0 ||
+          index > std::numeric_limits<uint32_t>::max() / strideElems)
+        return 1;
+      int64_t elems =
+          applyPadding(static_cast<uint32_t>(index * strideElems), shifts);
+      alignment = std::gcd(alignment, elems * (bitWidth / 8));
+    }
+    return alignment;
+  }
+
+  static int64_t getStageStride(Attribute encoding, ArrayRef<int64_t> shape) {
+    int64_t stride = triton::gpu::getAllocationElems(encoding, shape);
+    if (auto partitioned =
+            dyn_cast<triton::gpu::PartitionedSharedEncodingAttr>(encoding))
+      stride /= partitioned.getNumPartitions();
+    return stride;
+  }
+
+  SmallVector<Value> getRegionBranchSources(Operation *op, Value value) {
+    auto branch = dyn_cast_or_null<RegionBranchOpInterface>(op);
+    if (!branch)
+      return {};
+    RegionBranchSuccessorMapping mapping;
+    branch.getSuccessorOperandInputMapping(mapping);
+    SmallVector<Value> sources;
+    for (auto &[operand, inputs] : mapping)
+      if (llvm::is_contained(inputs, value))
+        sources.push_back(operand->get());
+    return sources;
+  }
+
+  int64_t computeBlockArgumentAlignment(BlockArgument argument,
+                                        triton::gpu::MemDescType type) {
+    Block *block = argument.getOwner();
+    if (block->isEntryBlock() &&
+        isa_and_nonnull<FunctionOpInterface>(block->getParentOp())) {
+      // A caller can pass an indexed buffer, so a called function's
+      // argument is only as aligned as every operand that reaches it. An
+      // uncalled function is an entry point, whose descriptor bases the
+      // encoding's alignment describes, but an indirect call anywhere in
+      // the module could still reach it with an operand we can't see.
+      if (hasIndirectCall)
+        return 1;
+      auto found = calls.find(block->getParentOp());
+      if (found != calls.end()) {
+        SmallVector<Value> sources;
+        for (CallOpInterface call : found->second) {
+          OperandRange operands = call.getArgOperands();
+          if (argument.getArgNumber() >= operands.size())
+            return 1;
+          sources.push_back(operands[argument.getArgNumber()]);
+        }
+        return joinAlignments(sources);
+      }
+      auto encoding =
+          dyn_cast<triton::gpu::SharedEncodingTrait>(type.getEncoding());
+      if (!encoding || encoding.getAlignment() <= 0)
+        return 1;
+      return std::gcd(kSharedMemoryAlignment, int64_t{encoding.getAlignment()});
+    }
+    if (!block->hasNoPredecessors()) {
+      SmallVector<Value> sources;
+      for (auto pred = block->pred_begin(), end = block->pred_end();
+           pred != end; ++pred) {
+        auto branch = dyn_cast<BranchOpInterface>((*pred)->getTerminator());
+        if (!branch)
+          return 1;
+        SuccessorOperands incoming =
+            branch.getSuccessorOperands(pred.getSuccessorIndex());
+        unsigned index = argument.getArgNumber();
+        if (index >= incoming.size() || incoming.isOperandProduced(index))
+          return 1;
+        sources.push_back(incoming[index]);
+      }
+      return joinAlignments(sources);
+    }
+    // Region entries cover loop and conditional arguments as well as
+    // warp-specialize captures. The fixpoint joins initial values with
+    // backedges, so a cycle keeps exactly the alignment its sources prove.
+    return joinAlignments(
+        getRegionBranchSources(block->getParentOp(), argument));
+  }
+
+  int64_t computeAlignment(Value value) {
+    auto type = dyn_cast<triton::gpu::MemDescType>(value.getType());
+    if (!type || !isa<triton::gpu::SharedEncodingTrait>(type.getEncoding()))
+      return 1;
+    if (auto argument = dyn_cast<BlockArgument>(value))
+      return computeBlockArgumentAlignment(argument, type);
+
+    Operation *def = value.getDefiningOp();
+    if (auto alloc = dyn_cast<triton::gpu::LocalAllocOp>(def)) {
+      SmallVector<int64_t> offsets = LLVM::getPartitionOffsets(alloc);
+      if (!offsets.empty()) {
+        int64_t alignment = kSharedMemoryAlignment;
+        for (int64_t offset : offsets)
+          alignment = std::gcd(alignment, offset);
+        if (auto stride = alloc->getAttrOfType<IntegerAttr>(
+                triton::gpu::AttrReplicaStrideName))
+          alignment = std::gcd(alignment, stride.getInt());
+        return alignment;
+      }
+      int32_t alignment = alloc.getAlignmentOrDefault();
+      return alignment > 0
+                 ? std::gcd(kSharedMemoryAlignment, int64_t{alignment})
+                 : 1;
+    }
+    if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def)) {
+      auto srcType = index.getSrc().getType();
+      SmallVector<int64_t> buffers =
+          getIndices(index.getIndex(), srcType.getShape().front());
+      return advanceAlignment(
+          alignmentOf(index.getSrc()),
+          getStageStride(type.getEncoding(), type.getAllocShape()),
+          type.getEncoding(), type, /*withPadding=*/true, buffers);
+    }
+    if (auto subslice = dyn_cast<triton::gpu::MemDescSubsliceOp>(def)) {
+      auto srcType = subslice.getSrc().getType();
+      Attribute encoding = srcType.getEncoding();
+      if (!isa<triton::gpu::SharedEncodingTrait>(encoding))
+        return 1;
+      ArrayRef<int32_t> offsets = subslice.getOffsets();
+      // Only a pipelining offset advances the bases, and that lowering does
+      // not apply padding to it.
+      if (triton::gpu::dropPipeliningDim(offsets, encoding).size() ==
+              offsets.size() ||
+          offsets.empty() || offsets.front() == 0)
+        return alignmentOf(subslice.getSrc());
+      return advanceAlignment(
+          alignmentOf(subslice.getSrc()),
+          getStageStride(encoding, triton::gpu::dropPipeliningDim(
+                                       srcType.getAllocShape(), encoding)),
+          encoding, srcType, /*withPadding=*/false, {offsets.front()});
+    }
+    if (auto subslice = dyn_cast<triton::gpu::MemDescDynamicSubsliceOp>(def)) {
+      auto srcType = subslice.getSrc().getType();
+      Attribute encoding = srcType.getEncoding();
+      if (!isa<triton::gpu::SharedEncodingTrait>(encoding))
+        return 1;
+      auto partitioned =
+          dyn_cast<triton::gpu::PartitionedSharedEncodingAttr>(encoding);
+      SmallVector<Value> offsets = llvm::to_vector(subslice.getOffsets());
+      // The lowering advances bases only for a partitioned pipelining
+      // offset; every other runtime offset stays in the affine offset.
+      if (!partitioned || partitioned.getNumPartitions() <= 1 ||
+          triton::gpu::dropPipeliningDim<Value>(offsets, encoding).size() ==
+              offsets.size() ||
+          offsets.empty())
+        return alignmentOf(subslice.getSrc());
+      SmallVector<int64_t> stages =
+          getIndices(offsets.front(),
+                     srcType.getShape().front() - type.getShape().front() + 1);
+      return advanceAlignment(
+          alignmentOf(subslice.getSrc()),
+          getStageStride(encoding, triton::gpu::dropPipeliningDim(
+                                       srcType.getAllocShape(), encoding)),
+          encoding, srcType, /*withPadding=*/true, stages);
+    }
+    if (isa<triton::gpu::MemDescTransOp, triton::gpu::MemDescReshapeOp>(def))
+      return alignmentOf(def->getOperand(0));
+    if (auto reinterpret = dyn_cast<triton::gpu::MemDescReinterpretOp>(def)) {
+      // Reinterpret folds the source's affine offset, unpadded, into the
+      // base. That offset only carries bits from the subview mask, so its
+      // lowest set bit bounds how far it can move an aligned base; a full
+      // tile has an empty mask and moves nothing.
+      auto srcType = reinterpret.getSrc().getType();
+      if (!isa<triton::gpu::SharedEncodingTrait>(srcType.getEncoding()))
+        return 1;
+      int64_t alignment = alignmentOf(reinterpret.getSrc());
+      uint64_t offsetMask =
+          LLVM::SharedMemoryObject::getMaskSpanOffsetsAndBlocks(srcType).first;
+      if (!offsetMask)
+        return alignment;
+      unsigned bitWidth = srcType.getElementTypeBitWidth();
+      if (bitWidth % 8 != 0)
+        return 1;
+      int64_t offsetAlignment =
+          (int64_t{1} << llvm::countr_zero(offsetMask)) * (bitWidth / 8);
+      return std::gcd(alignment, offsetAlignment);
+    }
+    if (auto select = dyn_cast<arith::SelectOp>(def))
+      return joinAlignments({select.getTrueValue(), select.getFalseValue()});
+    if (auto call = dyn_cast<CallOpInterface>(def)) {
+      // A defined callee's returns say where its descriptor result came
+      // from. Its arguments already join every caller, so an identity
+      // function stays conservative across call sites.
+      auto callee =
+          dyn_cast_or_null<FunctionOpInterface>(call.resolveCallable());
+      if (!callee || callee.getFunctionBody().empty())
+        return 1;
+      unsigned index = cast<OpResult>(value).getResultNumber();
+      SmallVector<Value> sources;
+      for (Block &block : callee.getFunctionBody()) {
+        Operation *terminator = block.getTerminator();
+        if (!terminator->hasTrait<OpTrait::ReturnLike>())
+          continue;
+        if (index >= terminator->getNumOperands())
+          return 1;
+        sources.push_back(terminator->getOperand(index));
+      }
+      return joinAlignments(sources);
+    }
+    if (auto predicate = dyn_cast<triton::gpu::WarpPredicateOp>(def)) {
+      unsigned index = cast<OpResult>(value).getResultNumber();
+      auto yield = dyn_cast<triton::gpu::PredicateYieldOp>(
+          predicate.getRegion().front().getTerminator());
+      if (!yield || index >= predicate.getInits().size() ||
+          index >= yield.getValues().size())
+        return 1;
+      return joinAlignments(
+          {predicate.getInits()[index], yield.getValues()[index]});
+    }
+    if (isa<RegionBranchOpInterface>(def))
+      return joinAlignments(getRegionBranchSources(def, value));
+    // The rest either hides the origin or is not a descriptor view this
+    // analysis models.
+    return 1;
+  }
+
+  DenseMap<Operation *, SmallVector<CallOpInterface>> calls;
+  bool hasIndirectCall = false;
+  DenseMap<Value, int64_t> cache;
+};
+
 struct ConvertTritonAMDGPUToLLVM
     : public triton::impl::ConvertTritonAMDGPUToLLVMBase<
           ConvertTritonAMDGPUToLLVM> {
@@ -414,6 +740,20 @@ struct ConvertTritonAMDGPUToLLVM
           op.getResidentOperand() == "none" && isLocalLoadDerived(op.getA()) &&
           isLocalLoadDerived(op.getB()))
         scheduledMfmaState.operandOrderEligibleOps.insert(op.getOperation());
+    });
+    MemDescBaseAlignmentAnalysis baseAlignmentAnalysis(mod);
+    AMD::MemDescBaseAlignments memDescBaseAlignments;
+    auto recordBaseAlignment = [&](Operation *op, Value src) {
+      if (triton::gpu::getPaddedEncoding(
+              cast<triton::gpu::MemDescType>(src.getType()).getEncoding()))
+        memDescBaseAlignments[op] = baseAlignmentAnalysis.getAlignment(src);
+    };
+    mod.walk([&](Operation *op) {
+      if (auto load = dyn_cast<triton::gpu::LocalLoadOp>(op))
+        recordBaseAlignment(op, load.getSrc());
+      else if (auto load =
+                   dyn_cast<triton::amdgpu::LocalLoadPackedTransposedOp>(op))
+        recordBaseAlignment(op, load.getSrc());
     });
 
     mlir::LowerToLLVMOptions option(context);
@@ -505,9 +845,9 @@ struct ConvertTritonAMDGPUToLLVM
                       commonBenefit);
 
     auto coordinateGroups = std::make_shared<DistributedCoordinateGroups>();
-    AMD::populateMemoryOpToLLVMPatterns(typeConverter, patterns, targetInfo,
-                                        AMDBenefit, coordinateGroups,
-                                        scheduledMfmaState);
+    AMD::populateMemoryOpToLLVMPatterns(
+        typeConverter, patterns, targetInfo, AMDBenefit, coordinateGroups,
+        scheduledMfmaState, memDescBaseAlignments);
     mlir::triton::populateMemoryOpToLLVMPatterns(
         typeConverter, targetInfo, patterns, axisInfoAnalysis, commonBenefit,
         std::move(coordinateGroups));
