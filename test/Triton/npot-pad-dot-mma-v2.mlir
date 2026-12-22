@@ -63,41 +63,35 @@ tt.func @dot_128x248(%pb: !tt.ptr<f16>) {
 
 // -----
 
-// Chained dots take the last dot's split: 96x64 puts all 4 warps on M, though
-// alone it would split 2x2 and fit.
+// The preferred 4x1 split is illegal, but 2x2 fits both 96x64 dots.
 // CHECK-LABEL: @chain_96x64
-// CHECK-COUNT-2: tt.dot {{.*}} -> tensor<128x64xf32>
+// CHECK-COUNT-2: tt.dot {{.*}} -> tensor<96x64xf32>
 tt.func @chain_96x64(%pq: !tt.ptr<f16>) {
   %sq = tt.splat %pq : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
   %q = tt.load %sq : tensor<96x64x!tt.ptr<f16>>
   %k = arith.constant dense<1.0> : tensor<64x64xf16>
   %z = arith.constant dense<0.0> : tensor<96x64xf32>
-  // expected-remark @+1 {{NPOT dot is not yet supported with 4 warps of 16 on dim 0, whose power-of-two part is 32}}
   %s = tt.dot %q, %k, %z : tensor<96x64xf16> * tensor<64x64xf16> -> tensor<96x64xf32>
   %p = arith.truncf %s : tensor<96x64xf32> to tensor<96x64xf16>
-  // expected-remark @+1 {{NPOT dot is not yet supported with 4 warps of 16 on dim 0, whose power-of-two part is 32}}
   %o = tt.dot %p, %k, %z : tensor<96x64xf16> * tensor<64x64xf16> -> tensor<96x64xf32>
   tt.return
 }
 
 // -----
 
-// A wider last dot puts the warps on N, so each holds all 96 rows; padded
-// keeps them on M.
+// Both dots can stay exact even though padding changes the preferred split.
 // CHECK-LABEL: @chain_96x128
-// CHECK: tt.dot {{.*}} -> tensor<128x64xf32>
-// CHECK: tt.dot {{.*}} -> tensor<128x128xf32>
+// CHECK: tt.dot {{.*}} -> tensor<96x64xf32>
+// CHECK: tt.dot {{.*}} -> tensor<96x128xf32>
 tt.func @chain_96x128(%pq: !tt.ptr<f16>) {
   %sq = tt.splat %pq : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
   %q = tt.load %sq : tensor<96x64x!tt.ptr<f16>>
   %k = arith.constant dense<1.0> : tensor<64x64xf16>
   %z = arith.constant dense<0.0> : tensor<96x64xf32>
-  // expected-remark @+1 {{NPOT dot is not yet supported on mma.sync with warps 1x4, where padded places them 4x1}}
   %s = tt.dot %q, %k, %z : tensor<96x64xf16> * tensor<64x64xf16> -> tensor<96x64xf32>
   %p = arith.truncf %s : tensor<96x64xf32> to tensor<96x64xf16>
   %v = arith.constant dense<1.0> : tensor<64x128xf16>
   %zo = arith.constant dense<0.0> : tensor<96x128xf32>
-  // expected-remark @+1 {{NPOT dot is not yet supported on mma.sync with warps 1x4, where padded places them 4x1}}
   %o = tt.dot %p, %v, %zo : tensor<96x64xf16> * tensor<64x128xf16> -> tensor<96x128xf32>
   tt.return
 }
@@ -144,5 +138,33 @@ tt.func @dot_fma(%pb: !tt.ptr<f32>) {
   %c = arith.constant dense<0.0> : tensor<128x96xf32>
   // expected-remark @+1 {{NPOT dot is not yet supported on cuda:80}}
   %d = tt.dot %a, %b, %c, inputPrecision = ieee : tensor<128x32xf32> * tensor<32x96xf32> -> tensor<128x96xf32>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @dot_16x16_k96
+// CHECK: tt.dot {{.*}} : tensor<16x128xf16> * tensor<128x16xf16>
+tt.func @dot_16x16_k96(%p: !tt.ptr<f16>) {
+  %ptr = tt.splat %p : !tt.ptr<f16> -> tensor<16x96x!tt.ptr<f16>>
+  %a = tt.load %ptr : tensor<16x96x!tt.ptr<f16>>
+  %b = arith.constant dense<1.0> : tensor<96x16xf16>
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 16 on dim 0, whose power-of-two part is 16}}
+  %d = tt.dot %a, %b, %zero : tensor<16x96xf16> * tensor<96x16xf16> -> tensor<16x16xf32>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @dot_1x48x48
+// CHECK: tt.dot {{.*}} -> tensor<1x64x64xf32>
+tt.func @dot_1x48x48(%p: !tt.ptr<f16>) {
+  %ptr = tt.splat %p : !tt.ptr<f16> -> tensor<1x48x64x!tt.ptr<f16>>
+  %a = tt.load %ptr : tensor<1x48x64x!tt.ptr<f16>>
+  %b = arith.constant dense<1.0> : tensor<1x64x48xf16>
+  %zero = arith.constant dense<0.0> : tensor<1x48x48xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 16 on dim 1, whose power-of-two part is 16}}
+  %d = tt.dot %a, %b, %zero : tensor<1x48x64xf16> * tensor<1x64x48xf16> -> tensor<1x48x48xf32>
   tt.return
 }
