@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Per-platform step ledger for pre-filing verification, deduplication and crash-safe issue filing."""
 import argparse
-import base64
 import copy
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote
 
 from failure_issues import gh
 from tlx_ops_bench_dashboard import REPO, read_summaries
@@ -26,7 +30,12 @@ from tlx_ops_bench_regressions import (
 )
 
 LEDGER_SCHEMA = 1
-LEDGER_BRANCH = "tlx-ops-bench-state"
+LEDGER_TAG = "tlx-ops-bench-state"
+KEEP_REVISIONS = 50
+MIN_PRUNE_AGE_MINUTES = 120
+MAX_PLATFORM_ASSETS = 200
+STALE_STARTER_MINUTES = 10
+ASSET_IO_TIMEOUT_SECONDS = 60
 DEFAULT_BUDGET = 6
 DEFAULT_MAX_RETRIES = 1
 DEFAULT_ESCALATION_NIGHTS = 5
@@ -34,8 +43,23 @@ DEFAULT_QUEUE_LEASE_HOURS = 30
 DEFAULT_CLAIM_LEASE_MINUTES = 15
 
 
+def _validate_platform(platform):
+    if not isinstance(platform, str) or not re.fullmatch(r"[a-z0-9_-]+", platform):
+        raise ValueError(f"Invalid platform name for release asset ledger: {platform!r}")
+    return platform
+
+
 def ledger_name(platform):
-    return f"ledger.{platform}.json"
+    return f"ledger.{_validate_platform(platform)}.json"
+
+
+def ledger_revision_name(platform, rev):
+    return f"ledger.{_validate_platform(platform)}.rev{rev:06d}.json"
+
+
+def _ledger_revision(name, platform):
+    m = re.fullmatch(rf"ledger\.{re.escape(_validate_platform(platform))}\.rev(\d+)\.json", name or "")
+    return int(m.group(1)) if m else None
 
 
 def empty_ledger(platform):
@@ -80,68 +104,247 @@ def _http_status(exc):
     return int(m.group(1)) if m else None
 
 
-def ensure_state_branch(repo, branch=LEDGER_BRANCH, api=gh):
-    """Ensure the dedicated orphan state branch exists for CAS-protected ledger updates."""
+def _download_release_asset(repo, asset_id, *, timeout=ASSET_IO_TIMEOUT_SECONDS):
+    return subprocess.run(
+        ["gh", "api", "-H", "Accept: application/octet-stream", f"repos/{repo}/releases/assets/{asset_id}"],
+        capture_output=True, text=True, encoding="utf-8", check=True, timeout=timeout).stdout
+
+
+def _upload_release_asset(upload_base, name, raw_text, *, timeout=ASSET_IO_TIMEOUT_SECONDS):
+    # Write to a temp file so gh api sends an explicit Content-Length header to uploads.github.com (no chunked stdin).
+    with tempfile.TemporaryDirectory() as tmp:
+        payload_path = Path(tmp) / name
+        payload_path.write_text(raw_text, encoding="utf-8")
+        out = subprocess.run([
+            "gh", "api", "-X", "POST", "-H", "Content-Type: application/json",
+            f"{upload_base}?name={quote(name, safe='.')}", "--input",
+            str(payload_path)
+        ], capture_output=True, text=True, encoding="utf-8", check=True, timeout=timeout).stdout
+    return json.loads(out) if out.strip() else {}
+
+
+def _upload_base(repo, release):
+    raw = release.get("upload_url") or ""
+    if raw:
+        return re.sub(r"\{.*$", "", raw)
+    return f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets"
+
+
+def ensure_state_release(repo, tag=LEDGER_TAG, api=gh, *, sleep=time.sleep):
+    """Ensure the state GitHub Release exists for immutable revisioned ledger assets."""
+    encoded_tag = quote(tag, safe="")
     try:
-        api("GET", f"repos/{repo}/git/ref/heads/{branch}")
-        return
+        return api("GET", f"repos/{repo}/releases/tags/{encoded_tag}")
     except Exception as exc:
         if _http_status(exc) != 404:
             raise
-    blob = api("POST", f"repos/{repo}/git/blobs", {"content": "", "encoding": "utf-8"})
-    tree = api("POST", f"repos/{repo}/git/trees",
-               {"tree": [{"path": ".gitkeep", "mode": "100644", "type": "blob", "sha": blob["sha"]}]})
-    commit = api("POST", f"repos/{repo}/git/commits",
-                 {"message": "Initialize tlx.ops benchmark state branch", "tree": tree["sha"], "parents": []})
     try:
-        api("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
-    except Exception as exc:
-        if _http_status(exc) != 422:
+        return api(
+            "POST", f"repos/{repo}/releases", {
+                "tag_name": tag,
+                "name": "tlx.ops benchmark step ledger",
+                "body": "Immutable per-revision tlx.ops nightly step ledgers.",
+                "prerelease": True,
+                "make_latest": "false",
+            })
+    except Exception as post_exc:
+        if _http_status(post_exc) != 422:
             raise
+        for retry in range(2):
+            try:
+                return api("GET", f"repos/{repo}/releases/tags/{encoded_tag}")
+            except Exception as get_exc:
+                if _http_status(get_exc) == 404:
+                    if retry == 0:
+                        sleep(1)
+                        continue
+                    raise post_exc from get_exc
+                raise
+        raise post_exc
 
 
-def fetch_remote_ledger(repo, platform, *, branch=LEDGER_BRANCH, api=gh):
-    """Fetch (ledger, blob_sha) from the state branch via Contents API, falling back to git/blobs above 1 MB."""
-    path = ledger_name(platform)
+def _platform_revisions(repo, release_id, platform, api=gh):
+    assets = api("GET", f"repos/{repo}/releases/{release_id}/assets?per_page=100", paginate=True)
+    revs = []
+    for asset in assets:
+        rev = _ledger_revision(asset.get("name"), platform)
+        if rev is not None:
+            revs.append((rev, asset))
+    revs.sort(key=lambda item: item[0])
+    return revs
+
+
+def _load_latest_revision(repo, release_id, platform, *, api=gh, download=None):
+    revs = _platform_revisions(repo, release_id, platform, api=api)
+    uploaded = [(rev, asset) for rev, asset in revs if asset.get("state", "uploaded") == "uploaded"]
+    if not uploaded:
+        return empty_ledger(platform), 0, revs
+    rev, latest = uploaded[-1]
+    raw = (download or _download_release_asset)(repo, latest["id"])
+    return _normalize_ledger(json.loads(raw), platform), rev, revs
+
+
+def fetch_remote_ledger(repo, platform, *, tag=LEDGER_TAG, api=gh, download=None):
+    """Fetch (ledger, rev) from the newest uploaded revision asset on the state release."""
+    _validate_platform(platform)
     try:
-        resp = api("GET", f"repos/{repo}/contents/{path}?ref={branch}")
+        release = api("GET", f"repos/{repo}/releases/tags/{quote(tag, safe='')}")
     except Exception as exc:
         if _http_status(exc) == 404:
-            return empty_ledger(platform), None
+            return empty_ledger(platform), 0
         raise
-    encoded = resp.get("content") or ""
-    if not encoded and resp.get("sha"):
-        blob = api("GET", f"repos/{repo}/git/blobs/{resp['sha']}")
-        encoded = blob.get("content") or ""
-    raw = base64.b64decode(encoded.encode("ascii")).decode("utf-8")
-    return _normalize_ledger(json.loads(raw), platform), resp["sha"]
-
-
-def update_remote_ledger(repo, platform, mutate, *, branch=LEDGER_BRANCH, api=gh, max_attempts=5, message=None):
-    """Atomically read, mutate and CAS-write ledger.<platform>.json with retry on 409/422 conflicts."""
-    ensure_state_branch(repo, branch=branch, api=api)
-    path = ledger_name(platform)
-    for attempt in range(max_attempts):
-        ledger, sha = fetch_remote_ledger(repo, platform, branch=branch, api=api)
-        result = mutate(ledger)
-        payload = {
-            "message":
-            message or f"Update {path}",
-            "branch":
-            branch,
-            "content":
-            base64.b64encode((json.dumps(ledger, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii"),
-        }
-        if sha is not None:
-            payload["sha"] = sha
+    for attempt in range(3):
         try:
-            api("PUT", f"repos/{repo}/contents/{path}", payload)
-            return ledger, result
+            ledger, rev, _ = _load_latest_revision(repo, release["id"], platform, api=api, download=download)
+            return ledger, rev
         except Exception as exc:
-            if _http_status(exc) in (409, 422) and attempt + 1 < max_attempts:
+            if _http_status(exc) == 404 and attempt < 2:
                 continue
             raise
-    raise RuntimeError(f"Exhausted {max_attempts} CAS attempts updating {path}")
+    raise RuntimeError(f"Failed to download latest revision for {ledger_name(platform)}")
+
+
+def _asset_age_at_least(asset, now_dt, minutes):
+    stamp = asset.get("updated_at") or asset.get("created_at")
+    if not stamp:
+        return False
+    try:
+        return (now_dt - _parse_iso(stamp)) >= datetime.timedelta(minutes=minutes)
+    except ValueError:
+        return False
+
+
+def _asset_created_at_least(asset, now_dt, minutes):
+    stamp = asset.get("created_at") or asset.get("updated_at")
+    if not stamp:
+        return False
+    try:
+        return (now_dt - _parse_iso(stamp)) >= datetime.timedelta(minutes=minutes)
+    except ValueError:
+        return False
+
+
+def _prune_old_revisions(repo, revs, keep_revisions, base_rev, new_rev, now_dt, *, api=gh,
+                         min_prune_age_minutes=MIN_PRUNE_AGE_MINUTES, max_platform_assets=MAX_PLATFORM_ASSETS):
+    uploaded_older = [(rev, asset)
+                      for rev, asset in revs
+                      if rev < new_rev and asset.get("state", "uploaded") == "uploaded"]
+    keep_older = max(keep_revisions - 1, 0)
+    beyond_window = uploaded_older[:-keep_older] if keep_older else uploaded_older
+    # Keep recent revisions for at least min_prune_age_minutes (> CI job timeout) so paused writers still hit 422.
+    # Enforce max_platform_assets as a hard ceiling so burst traffic stays far below GitHub's 1,000-asset release cap.
+    overflow = max(len(uploaded_older) + 1 - max_platform_assets, 0)
+    to_delete = []
+    for idx, item in enumerate(beyond_window):
+        if idx < overflow or _asset_created_at_least(item[1], now_dt, min_prune_age_minutes):
+            to_delete.append(item)
+    # Never delete partial assets at or above base_rev (may belong to a concurrent in-flight upload).
+    stale_incomplete = [(rev, asset)
+                        for rev, asset in revs
+                        if rev < base_rev and asset.get("state", "uploaded") != "uploaded"]
+    for _, asset in to_delete + stale_incomplete:
+        try:
+            api("DELETE", f"repos/{repo}/releases/assets/{asset['id']}")
+        except Exception as exc:
+            if _http_status(exc) != 404:
+                print(f"warning: failed to prune {asset.get('name')}: {exc}", file=sys.stderr)
+
+
+def _reconcile_ambiguous_upload(repo, release_id, platform, next_rev, expected_digest, api=gh):
+    """Check whether a timed-out or 5xx upload actually committed our exact bytes at next_rev."""
+    try:
+        revs = _platform_revisions(repo, release_id, platform, api=api)
+    except Exception:
+        return False
+    match = next((asset for rev, asset in revs if rev == next_rev), None)
+    return bool(match and match.get("state") == "uploaded" and match.get("digest") == expected_digest)
+
+
+def update_remote_ledger(repo, platform, mutate, *, tag=LEDGER_TAG, api=gh, download=None, upload=None, max_attempts=6,
+                         keep_revisions=KEEP_REVISIONS, min_prune_age_minutes=MIN_PRUNE_AGE_MINUTES, now=None,
+                         sleep=time.sleep):
+    """Atomically read, mutate and CAS-upload ledger.<platform>.revNNNNNN.json on the state release."""
+    _validate_platform(platform)
+    release = ensure_state_release(repo, tag=tag, api=api, sleep=sleep)
+    release_id = release["id"]
+    base_url = _upload_base(repo, release)
+    upload_fn = upload or _upload_release_asset
+    for attempt in range(max_attempts):
+        try:
+            ledger, base_rev, revs = _load_latest_revision(repo, release_id, platform, api=api, download=download)
+        except Exception as exc:
+            if _http_status(exc) == 404 and attempt + 1 < max_attempts:
+                continue
+            raise
+        next_rev = base_rev + 1
+        now_dt = _utc_now(now)
+        blocking = next(
+            (asset for rev, asset in revs if rev == next_rev and asset.get("state", "uploaded") != "uploaded"), None)
+        if blocking is not None:
+            if _asset_age_at_least(blocking, now_dt, STALE_STARTER_MINUTES):
+                # Re-check current asset state before deleting so a writer that just finished is never deleted.
+                try:
+                    current = api("GET", f"repos/{repo}/releases/assets/{blocking['id']}")
+                except Exception as exc:
+                    if _http_status(exc) == 404:
+                        current = None
+                    else:
+                        raise
+                if current is not None and current.get("state", "uploaded") == "uploaded":
+                    if attempt + 1 < max_attempts:
+                        continue
+                    raise RuntimeError(f"Exhausted {max_attempts} CAS attempts updating {ledger_name(platform)}")
+                if current is not None:
+                    try:
+                        api("DELETE", f"repos/{repo}/releases/assets/{blocking['id']}")
+                    except Exception as exc:
+                        if _http_status(exc) != 404:
+                            raise
+                # Reload once so we can immediately use the cleared slot even on the last attempt.
+                ledger, base_rev, revs = _load_latest_revision(repo, release_id, platform, api=api, download=download)
+                next_rev = base_rev + 1
+            elif attempt + 1 < max_attempts:
+                sleep(min(2**attempt, 16))
+                continue
+            else:
+                raise RuntimeError(
+                    f"Blocked by active incomplete upload for {ledger_revision_name(platform, next_rev)}")
+        result = mutate(ledger)
+        name = ledger_revision_name(platform, next_rev)
+        raw = json.dumps(ledger, indent=2, sort_keys=True) + "\n"
+        expected_digest = f"sha256:{hashlib.sha256(raw.encode('utf-8')).hexdigest()}"
+        committed = False
+        try:
+            uploaded = upload_fn(base_url, name, raw)
+        except subprocess.TimeoutExpired:
+            if _reconcile_ambiguous_upload(repo, release_id, platform, next_rev, expected_digest, api=api):
+                committed = True
+            else:
+                raise
+        except Exception as exc:
+            status = _http_status(exc)
+            if status in (409, 422) and attempt + 1 < max_attempts:
+                continue
+            if status is not None and 500 <= status < 600 and _reconcile_ambiguous_upload(
+                    repo, release_id, platform, next_rev, expected_digest, api=api):
+                committed = True
+            else:
+                raise
+        if not committed:
+            valid_upload = (isinstance(uploaded, dict) and uploaded.get("state") == "uploaded"
+                            and uploaded.get("name") == name and uploaded.get("id") is not None)
+            if not valid_upload:
+                if isinstance(uploaded,
+                              dict) and uploaded.get("id") is not None and uploaded.get("state") != "uploaded":
+                    try:
+                        api("DELETE", f"repos/{repo}/releases/assets/{uploaded['id']}")
+                    except Exception:
+                        pass
+                raise RuntimeError(f"Incomplete or invalid release asset upload for {name}: {uploaded!r}")
+        _prune_old_revisions(repo, revs, keep_revisions, base_rev, next_rev, now_dt, api=api,
+                             min_prune_age_minutes=min_prune_age_minutes)
+        return ledger, result
+    raise RuntimeError(f"Exhausted {max_attempts} CAS attempts updating {ledger_name(platform)}")
 
 
 def _utc_now(now=None):
@@ -650,7 +853,7 @@ def apply_verify_results(ledger, results, ir_briefs, repo, run_url, *, api=gh,
     return {"accepted": accepted, "filed": filed, "followups": followups}
 
 
-def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGER_BRANCH, api=gh,
+def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, tag=LEDGER_TAG, api=gh, download=None, upload=None,
                               escalation_nights=DEFAULT_ESCALATION_NIGHTS, now=None,
                               lease_hours=DEFAULT_QUEUE_LEASE_HOURS, results=(), ir_briefs=None,
                               existing_bisect_issues=(), batch_id=None):
@@ -665,9 +868,8 @@ def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGE
         _ack_followups(ledger, existing)
         return accepted, claimed_steps, claimed_groups
 
-    snapshot, (accepted, claimed,
-               claimed_groups) = update_remote_ledger(repo, platform, phase1, branch=branch, api=api,
-                                                      message=f"Claim {platform} filing batch ({owner_id})")
+    snapshot, (accepted, claimed, claimed_groups) = update_remote_ledger(repo, platform, phase1, tag=tag, api=api,
+                                                                         download=download, upload=upload, now=now_dt)
     if not claimed:
         return snapshot, {
             "accepted": accepted, "filed": [], "followups": _batch_followups(snapshot, batch_id, existing)
@@ -698,8 +900,8 @@ def remote_reconcile_and_file(repo, platform, run_url, *, owner_id, branch=LEDGE
 
     ledger, followups = update_remote_ledger(
         repo, platform, lambda l: _commit_filed_outcomes(l, outcomes, existing, owner_id=owner_id, claimed_groups=
-                                                         claimed_groups, batch_id=batch_id), branch=branch, api=api,
-        message=f"Commit {platform} filed issues ({owner_id})")
+                                                         claimed_groups, batch_id=batch_id), tag=tag, api=api,
+        download=download, upload=upload, now=now_dt)
     return ledger, {"accepted": accepted, "filed": filed, "followups": followups}
 
 
@@ -715,8 +917,9 @@ def main():
     ing.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
     ing.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES)
     ing.add_argument("--lease-hours", type=int, default=DEFAULT_QUEUE_LEASE_HOURS)
-    ing.add_argument("--remote", action="store_true", help="read/write ledger via CAS Contents API on state branch")
-    ing.add_argument("--branch", default=LEDGER_BRANCH)
+    ing.add_argument("--remote", action="store_true",
+                     help="read/write immutable revision assets on the state GitHub Release")
+    ing.add_argument("--tag", default=LEDGER_TAG)
     ing.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", REPO))
 
     rec = sub.add_parser("reconcile-file")
@@ -726,8 +929,9 @@ def main():
     rec.add_argument("--out-filed", required=True)
     rec.add_argument("--escalation-nights", type=int, default=DEFAULT_ESCALATION_NIGHTS)
     rec.add_argument("--lease-hours", type=int, default=DEFAULT_QUEUE_LEASE_HOURS)
-    rec.add_argument("--remote", action="store_true", help="read/write ledger via CAS Contents API on state branch")
-    rec.add_argument("--branch", default=LEDGER_BRANCH)
+    rec.add_argument("--remote", action="store_true",
+                     help="read/write immutable revision assets on the state GitHub Release")
+    rec.add_argument("--tag", default=LEDGER_TAG)
     rec.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", REPO))
 
     args = parser.parse_args()
@@ -740,8 +944,7 @@ def main():
             ledger, specs = update_remote_ledger(
                 args.repo, args.platform,
                 lambda l: ingest(l, alerts, budget=args.budget, max_retries=args.max_retries, existing_issues=existing,
-                                 nights=nights, lease_hours=args.lease_hours)[1], branch=args.branch,
-                message=f"Ingest {args.platform} nightly step ledger")
+                                 nights=nights, lease_hours=args.lease_hours)[1], tag=args.tag)
         else:
             ledger = load_ledger(args.ledger, args.platform)
             ledger, specs = ingest(ledger, alerts, budget=args.budget, max_retries=args.max_retries,
@@ -753,7 +956,7 @@ def main():
         if args.remote:
             owner_id = f"reconcile-{os.environ.get('GITHUB_RUN_ID', 'local')}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
             ledger, outcome = remote_reconcile_and_file(args.repo, args.platform, args.run_url, owner_id=owner_id,
-                                                        branch=args.branch, escalation_nights=args.escalation_nights,
+                                                        tag=args.tag, escalation_nights=args.escalation_nights,
                                                         lease_hours=args.lease_hours)
             filed = outcome["filed"]
         else:

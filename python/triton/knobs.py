@@ -742,7 +742,12 @@ class amd_knobs(base_knobs):
     use_async_copy: env_opt_bool = env_opt_bool("TRITON_HIP_USE_ASYNC_COPY")
     use_coexec_scheduler: env_opt_bool = env_opt_bool("TRITON_HIP_USE_COEXEC_SCHEDULER")
     use_expert_scheduling: env_opt_bool = env_opt_bool("TRITON_HIP_USE_EXPERT_SCHEDULING")
+    # Experimental: default for HIPOptions.counter_padding when a kernel does not set it.
+    counter_padding: env_opt_bool = env_opt_bool("TRITON_HIP_COUNTER_PADDING")
     enable_ttgir_schedule: env_bool = env_bool("TRITON_AMD_TTGIR_SCHEDULE")
+
+    # Enable the anchor_lds_bases HIP option for every kernel.
+    anchor_lds_bases: env_bool = env_bool("TRITON_HIP_ANCHOR_LDS_BASES")
 
     # Path to dump MIR files for debugging/analysis
     dump_mir: env_opt_str = env_opt_str("TRITON_DUMP_MIR")

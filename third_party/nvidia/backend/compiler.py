@@ -378,6 +378,10 @@ class CUDAOptions:
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
     sched4reg: bool = False
+    # tcgen05.mma shared-memory descriptors as the operand's base address plus
+    # one per-tile immediate (no address mask): with `less_reg_mma`, one
+    # 32-bit add per descriptor.
+    mma_desc_offset_add: bool = False
     # Deprecated: use disable_all_nv_fence_insertion. Kept with its meaning for kernels that already set it: skip the
     # FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that read shared
     # memory written through the generic proxy, and before TMA or bulk copies into shared memory accessed through the
@@ -1059,6 +1063,9 @@ class CUDABackend(BaseBackend):
                 "ttg.max_reg_auto_ws",
                 ir.builder(mod.context).get_int32_attr(opt.maxRegAutoWS),
             )
+
+        if opt.mma_desc_offset_add:
+            mod.set_attr("ttg.mma_desc_offset_add", ir.builder(mod.context).get_bool_attr(True))
 
         # Add early TMA store lowering attribute. Default value is True.
         if opt.early_tma_store_lowering or opt.early_tma_store_lowering is None:

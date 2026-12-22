@@ -10,8 +10,8 @@ using namespace mlir::triton::gpu;
 // Compute a histogram within a warp. This uses an algorithm by @apgoucher
 // that does the following:
 // Create a ballot for each bit of the bin index (there
-// are only log2(num_bins) of these) and then apply bitwise operations to get
-// the indicator functions for the bins owned by this particular thread, and
+// are only ceil(log2(num_bins)) of these) and then apply bitwise operations to
+// get the indicator functions for the bins owned by this particular thread, and
 // only popcount those.
 static SmallVector<Value> computeWarpLevelHistogram(
     Location loc, RankedTensorType srcType, SmallVector<Value> &srcValues,
@@ -19,15 +19,16 @@ static SmallVector<Value> computeWarpLevelHistogram(
     Value threadId, ConversionPatternRewriter &rewriter,
     const TargetInfoBase &targetInfo) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  assert(numBins % numThreadPerWarp == 0 &&
-         "numBins must be divisible by numThreadPerWarp");
+  int numBits = llvm::Log2_64_Ceil(numBins);
+  uint64_t paddedBins = uint64_t{1} << numBits;
+  assert(paddedBins % numThreadPerWarp == 0 &&
+         "padded bin count must be divisible by the warp size");
   Value zero = b.i32_val(0);
-  int numBits = llvm::Log2_64(numBins);
   int numBitsLaneId = llvm::Log2_64(numThreadPerWarp);
   unsigned numElementsPerThreads = getUniqueElemsPerThread(srcType);
-  // The histogram is distributed across threads, each thread owns `numBins /
+  // The histogram is distributed across threads, each thread owns `paddedBins /
   // numThreadPerWarp` bins.
-  SmallVector<Value> warpLevelHistogram(numBins / numThreadPerWarp, zero);
+  SmallVector<Value> warpLevelHistogram(paddedBins / numThreadPerWarp, zero);
   for (int i = 0; i < numElementsPerThreads; ++i) {
     Value value = srcValues[i];
     SmallVector<Value> ballotBits;
@@ -109,6 +110,12 @@ static SmallVector<Value> computeCrossWarpHistogram(
     Value warpLevelHistogramValue = warpLevelHistogram[i];
     Value offset = b.add(b.mul(laneId, b.i32_val(warpLevelHistogram.size())),
                          b.i32_val(i));
+    if (!llvm::isPowerOf2_32(numBins)) {
+      // Padded bins have zero counts, but their LDS offsets are out of bounds.
+      // Redirect their atomic adds to the last allocated bin.
+      Value live = b.icmp_ult(offset, b.i32_val(numBins));
+      offset = b.select(live, offset, b.i32_val(numBins - 1));
+    }
     Value sharedMemPtr =
         b.gep(baseSharedMemPtr.getType(), i32_ty, baseSharedMemPtr, offset);
     atomicAdd(sharedMemPtr, warpLevelHistogramValue, loc, rewriter);

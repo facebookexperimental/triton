@@ -2,7 +2,6 @@
 """Detect measured nightly throughput regressions; --file-issues enables GitHub writes."""
 import argparse
 import collections
-import datetime as dt
 import json
 import math
 import os
@@ -12,10 +11,9 @@ import statistics
 from urllib.parse import urlencode
 
 from failure_issues import gh
-from tlx_ops_bench_dashboard import read_summaries
+from tlx_ops_bench_dashboard import MAX_AGE_DAYS, day, read_summaries, regime, reliable, valid
 
 BASELINE_SAMPLES = 3
-MAX_AGE_DAYS = 14
 CASE_RATIO = 0.70
 NOISY_CASE_RATIO = 0.50
 COHORT_RATIO = 0.90
@@ -49,26 +47,6 @@ SIGNALS = {
     "Became noisy"
 }
 MARKER = re.compile(r"<!-- tlx-perf-episode: (\S+) -->")
-CV_NOTE = re.compile(r"\bCV\b.*\bover\b.*\blimit\b")
-
-
-def day(date):
-    return dt.datetime.strptime(date, "%Y%m%d").date()
-
-
-def valid(case):
-    value = case.get("tlx_tflops")
-    return case["status"] in ("ok", "pip", "noisy") and isinstance(value,
-                                                                   (int, float)) and math.isfinite(value) and value > 0
-
-
-def reliable(case):
-    return valid(case) and case["status"] != "noisy" and not any(CV_NOTE.search(n) for n in case.get("notes", []))
-
-
-def regime(night):
-    timing = night.get("timing") or {}
-    return timing.get("latency_mode"), timing.get("replicates")
 
 
 def comparison(case, history, night, trusted):

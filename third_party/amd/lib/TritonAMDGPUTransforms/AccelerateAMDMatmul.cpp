@@ -1288,6 +1288,16 @@ public:
     assert(mDim == nDim);
 
     auto warpsPerTile = planWarps(dotOp, oldShape, numWarps, {mDim, nDim});
+    if (oldShape.size() == 2 && oldShape[1] < nDim) {
+      auto shapePerCTA =
+          ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
+      // Extra N warps repeat the same columns and replicate A.
+      while (warpsPerTile[1] > 1 &&
+             warpsPerTile[0] <= shapePerCTA[0] / (2 * mDim)) {
+        warpsPerTile[0] *= 2;
+        warpsPerTile[1] /= 2;
+      }
+    }
 
     // The pad pass asks before layouts exist, when the scale loads have no
     // order to vectorize against.
@@ -2161,8 +2171,6 @@ static std::optional<std::string> getNpotDirectToLdsSlowReason(
   int64_t paddedBytes = 0;
   for (auto [opIdx, access] : llvm::enumerate(operands)) {
     Value operand = dot->getOperand(opIdx);
-    // A load behind a tt.trans goes to the local_alloc OptimizeDotOperands
-    // folds the tt.trans into, in a layout this doesn't build: not judged here.
     auto load = operand.getDefiningOp<tt::LoadOp>();
     if (!load)
       continue;

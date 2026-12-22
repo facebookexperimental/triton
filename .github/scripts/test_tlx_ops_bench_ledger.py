@@ -301,40 +301,46 @@ def test_cross_night_round_robin_cursor_serves_overflow_ops_first_next_night():
 
 
 def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representative_followup():
-    import base64
+    import hashlib
     import json
     import subprocess
 
-    remote = {"branch": False, "sha": None, "content": None, "conflict_once": True, "large_blob": False}
+    remote = {
+        "release": None,
+        "next_id": 1,
+        "assets": [],
+        "bodies": {},
+        "conflict_once": True,
+        "deleted": [],
+        "clock": "2026-11-21T01:00:00Z",
+    }
     gh_issues, posts = [], []
 
     def api(method, path, fields=None, paginate=False):
-        if method == "GET" and path.endswith("/git/ref/heads/tlx-ops-bench-state"):
-            if not remote["branch"]:
+        if method == "GET" and path.endswith("/releases/tags/tlx-ops-bench-state"):
+            if remote["release"] is None:
                 raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
-            return {"ref": "refs/heads/tlx-ops-bench-state"}
-        if method == "POST" and path.endswith(("/git/blobs", "/git/trees", "/git/commits")):
-            return {"sha": "1" * 40}
-        if method == "POST" and path.endswith("/git/refs"):
-            remote["branch"] = True
-            return {"ref": fields["ref"]}
-        if method == "GET" and "/contents/ledger.h100.json" in path:
-            if remote["content"] is None:
+            return dict(remote["release"])
+        if method == "POST" and path.endswith("/releases"):
+            remote["release"] = {
+                "id": 77,
+                "tag_name": fields["tag_name"],
+                "upload_url": "https://uploads.github.com/repos/o/r/releases/77/assets{?name,label}",
+            }
+            return dict(remote["release"])
+        if method == "GET" and "/releases/77/assets" in path:
+            return [dict(a) for a in remote["assets"]]
+        if method == "GET" and "/releases/assets/" in path:
+            aid = int(path.rsplit("/", 1)[-1])
+            found = next((a for a in remote["assets"] if a["id"] == aid), None)
+            if found is None:
                 raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
-            if remote["large_blob"]:
-                return {"sha": remote["sha"], "content": "", "encoding": "none"}
-            return {"sha": remote["sha"], "content": remote["content"]}
-        if method == "GET" and "/git/blobs/" in path:
-            return {"sha": remote["sha"], "content": remote["content"], "encoding": "base64"}
-        if method == "PUT" and "/contents/ledger.h100.json" in path:
-            if remote["sha"] is not None and fields.get("sha") != remote["sha"]:
-                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 409 Conflict")
-            if remote["conflict_once"] and remote["sha"] is not None:
-                remote["conflict_once"] = False
-                raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 409 Conflict")
-            remote["sha"] = f"sha-{len(posts)}-{len(fields['content'])}"
-            remote["content"] = fields["content"]
-            return {"content": {"sha": remote["sha"]}}
+            return dict(found)
+        if method == "DELETE" and "/releases/assets/" in path:
+            aid = int(path.rsplit("/", 1)[-1])
+            remote["assets"] = [a for a in remote["assets"] if a["id"] != aid]
+            remote["deleted"].append(aid)
+            return None
         if method == "GET" and "/issues?" in path:
             return list(gh_issues)
         if method == "GET" and "/commits/" in path:
@@ -349,16 +355,55 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
             return row
         raise AssertionError((method, path))
 
+    def download(repo, asset_id):
+        if asset_id not in remote["bodies"]:
+            raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 404 Not Found")
+        return remote["bodies"][asset_id]
+
+    def upload(upload_base, name, raw_text):
+        assert upload_base == "https://uploads.github.com/repos/o/r/releases/77/assets"
+        if any(a["name"] == name for a in remote["assets"]):
+            raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 422 Unprocessable Entity: already_exists")
+        if remote["conflict_once"] and any(a["name"].startswith("ledger.h100.") for a in remote["assets"]):
+            remote["conflict_once"] = False
+            raise subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 422 Unprocessable Entity: already_exists")
+        aid = remote["next_id"]
+        remote["next_id"] += 1
+        digest = f"sha256:{hashlib.sha256(raw_text.encode('utf-8')).hexdigest()}"
+        asset = {
+            "id": aid, "name": name, "state": "uploaded", "created_at": remote["clock"], "updated_at": remote["clock"],
+            "digest": digest
+        }
+        remote["assets"].append(asset)
+        remote["bodies"][aid] = raw_text
+        return asset
+
+    # Another platform's revision must never be read or pruned by h100 updates.
+    remote["assets"].append(
+        {"id": 999, "name": "ledger.b200.rev000001.json", "state": "uploaded", "created_at": "2026-11-01T00:00:00Z"})
+    remote["bodies"][999] = json.dumps(ledger_mod.empty_ledger("b200"))
+
     alert = _alert("20261121", "b" * 40, [_case("fa0"), _case("fa1"), _case("fa2")], op="flash_attn_varlen")
     _, specs = ledger_mod.update_remote_ledger(
-        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert], budget=6, now="2026-11-21T01:00:00Z")[1], api=api)
+        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert], budget=6, now="2026-11-21T01:00:00Z")[1], api=api,
+        download=download, upload=upload, now="2026-11-21T01:00:00Z", sleep=lambda _: None)
     assert len(specs) == 3
 
-    # Verify >1 MB Contents API fallback to git/blobs/{sha}.
-    remote["large_blob"] = True
-    fetched, _ = ledger_mod.fetch_remote_ledger("o/r", "h100", api=api)
-    assert len(fetched["steps"]) == 3
-    remote["large_blob"] = False
+    # Fresh incomplete starter at base_rev+1 must NOT be bypassed or deleted (protects concurrent in-flight writer).
+    remote["assets"].append(
+        {"id": 888, "name": "ledger.h100.rev000002.json", "state": "starter", "updated_at": "2026-11-21T01:59:00Z"})
+    fetched, fetched_rev = ledger_mod.fetch_remote_ledger("o/r", "h100", api=api, download=download)
+    assert fetched_rev == 1 and len(fetched["steps"]) == 3
+    slept = []
+    try:
+        ledger_mod.update_remote_ledger("o/r", "h100", lambda l: None, api=api, download=download, upload=upload,
+                                        max_attempts=3, now="2026-11-21T02:00:00Z", sleep=slept.append)
+        raise AssertionError("expected active starter upload to block bypass")
+    except RuntimeError:
+        pass
+    assert slept == [1, 2] and 888 not in remote["deleted"] and any(a["id"] == 888 for a in remote["assets"])
+    # Once the starter asset is stale (>10m), the next writer re-checks state, clears it at base_rev+1 and proceeds.
+    next(a for a in remote["assets"] if a["id"] == 888)["updated_at"] = "2026-11-21T01:00:00Z"
 
     results = [{
         "verify_only": True,
@@ -377,40 +422,104 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
     results.append({**results[0], "attempt": 99})
     ir_briefs = {("flash_attn_varlen", "fa0", "a" * 40, "b" * 40): "Endpoint IR comparison: 1 of 1 changed."}
 
+    remote["clock"] = "2026-11-21T02:00:00Z"
     _, outcome = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-1",
-                                                      batch_id="batch-A", api=api, results=results, ir_briefs=ir_briefs,
-                                                      now="2026-11-21T02:00:00Z")
+                                                      batch_id="batch-A", api=api, download=download, upload=upload,
+                                                      results=results, ir_briefs=ir_briefs, now="2026-11-21T02:00:00Z")
     assert len(posts) == 1
     assert len(outcome["followups"]) == 1 and outcome["followups"][0]["issue_number"] == 901
     assert "Only the representative case is bisected automatically" in posts[0]["body"]
     assert "Endpoint IR comparison: 1 of 1 changed." in posts[0]["body"]
+    assert 888 in remote["deleted"]
 
     # Another batch (batch-B) must NOT steal batch-A's unacked pending follow-up.
     _, other_batch = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/2", owner_id="run-B",
-                                                          batch_id="batch-B", api=api, results=[],
-                                                          existing_bisect_issues=(), now="2026-11-21T02:02:00Z")
+                                                          batch_id="batch-B", api=api, download=download, upload=upload,
+                                                          results=[], existing_bisect_issues=(),
+                                                          now="2026-11-21T02:02:00Z")
     assert other_batch["followups"] == []
 
     # Crash before saving artifact: rerun with empty existing_bisect_issues recovers the exact follow-up without
     # re-filing; once acked (existing_bisect_issues=[901]), pending_followups drains to {}.
     _, crash_recovery = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1",
                                                              owner_id="run-1-retry", batch_id="batch-A", api=api,
-                                                             results=results, ir_briefs=ir_briefs,
-                                                             existing_bisect_issues=(), now="2026-11-21T02:05:00Z")
+                                                             download=download, upload=upload, results=results,
+                                                             ir_briefs=ir_briefs, existing_bisect_issues=(),
+                                                             now="2026-11-21T02:05:00Z")
     assert crash_recovery["accepted"] == [] and len(posts) == 1
     assert len(crash_recovery["followups"]) == 1 and crash_recovery["followups"][0]["issue_number"] == 901
 
     _, acked = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/1", owner_id="run-2",
-                                                    batch_id="batch-A", api=api, results=results, ir_briefs=ir_briefs,
-                                                    existing_bisect_issues=[901], now="2026-11-21T02:10:00Z")
+                                                    batch_id="batch-A", api=api, download=download, upload=upload,
+                                                    results=results, ir_briefs=ir_briefs, existing_bisect_issues=[901],
+                                                    now="2026-11-21T02:10:00Z")
     assert acked == {"accepted": [], "filed": [], "followups": []} and len(posts) == 1
-    saved = json.loads(base64.b64decode(remote["content"]))
+    saved, _ = ledger_mod.fetch_remote_ledger("o/r", "h100", api=api, download=download)
     assert saved["pending_followups"] == {} and saved["acked_followups"] == [901] and saved["filing_claims"] == {}
 
+    # Age-floor pruning: recent revisions (<120m) stay as CAS conflict markers even above keep_revisions; once past
+    # 120m (2026-11-25), older h100 revisions are pruned down to keep_revisions while b200 stays untouched.
+    before_count = len([a for a in remote["assets"] if a["name"].startswith("ledger.h100.")])
+    ledger_mod.update_remote_ledger("o/r", "h100", lambda l: None, api=api, download=download, upload=upload,
+                                    keep_revisions=2, now="2026-11-21T02:15:00Z", sleep=lambda _: None)
+    assert len([a for a in remote["assets"] if a["name"].startswith("ledger.h100.")]) == before_count + 1
+
     # Crash between POST and phase-2 commit: a later reporter recovers via marker AND still emits the follow-up.
+    remote["clock"] = "2026-11-25T01:00:00Z"
     alert2 = _alert("20261125", "d" * 40, [_case("mm_rec", onset="20261125", good_sha="c" * 40)], op="mm")
     _, [sp_rec] = ledger_mod.update_remote_ledger(
-        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert2], budget=1, now="2026-11-25T01:00:00Z")[1], api=api)
+        "o/r", "h100", lambda l: ledger_mod.ingest(l, [alert2], budget=1, now="2026-11-25T01:00:00Z")[1], api=api,
+        download=download, upload=upload, keep_revisions=2, now="2026-11-25T01:00:00Z", sleep=lambda _: None)
+    h100_assets = [a for a in remote["assets"] if a["name"].startswith("ledger.h100.")]
+    assert len(h100_assets) == 2 and any(a["id"] == 999 for a in remote["assets"])
+
+    # Ambiguous upload timeout/5xx whose exact digest actually landed reconciles as success without double mutation.
+    calls = {"n": 0}
+
+    def timeout_after_commit(upload_base, name, raw_text):
+        upload(upload_base, name, raw_text)
+        raise subprocess.TimeoutExpired(["gh"], 60)
+
+    def bump(l):
+        calls["n"] += 1
+        l["dispatch_seq"] += 1
+
+    ledger_mod.update_remote_ledger("o/r", "h100", bump, api=api, download=download, upload=timeout_after_commit,
+                                    now="2026-11-25T01:05:00Z", sleep=lambda _: None)
+    assert calls["n"] == 1
+
+    # Empty or starter upload response is strictly rejected and cleans up its own partial asset ID.
+    def bad_starter_upload(upload_base, name, raw_text):
+        asset = {"id": 777, "name": name, "state": "starter"}
+        remote["assets"].append(asset)
+        return asset
+
+    try:
+        ledger_mod.update_remote_ledger("o/r", "h100", lambda l: None, api=api, download=download,
+                                        upload=bad_starter_upload, now="2026-11-25T01:10:00Z", sleep=lambda _: None)
+        raise AssertionError("expected incomplete upload response to raise")
+    except RuntimeError:
+        pass
+    assert 777 in remote["deleted"]
+
+    # Stale starter that transitions to uploaded right before pre-DELETE re-check must NOT be deleted.
+    _, cur_rev = ledger_mod.fetch_remote_ledger("o/r", "h100", api=api, download=download)
+    raced_id = 666
+    raced_name = ledger_mod.ledger_revision_name("h100", cur_rev + 1)
+    remote["assets"].append(
+        {"id": raced_id, "name": raced_name, "state": "starter", "updated_at": "2026-11-25T00:00:00Z"})
+    remote["bodies"][raced_id] = remote["bodies"][remote["assets"][-2]["id"]]
+    base_api = api
+
+    def racing_api(method, path, fields=None, paginate=False):
+        if method == "GET" and path.endswith(f"/releases/assets/{raced_id}"):
+            next(a for a in remote["assets"] if a["id"] == raced_id)["state"] = "uploaded"
+        return base_api(method, path, fields=fields, paginate=paginate)
+
+    ledger_mod.update_remote_ledger("o/r", "h100", lambda l: None, api=racing_api, download=download, upload=upload,
+                                    now="2026-11-25T01:15:00Z", sleep=lambda _: None)
+    assert raced_id not in remote["deleted"]
+
     gh_issues.append({
         "number": 950,
         "state": "open",
@@ -432,7 +541,7 @@ def test_update_remote_ledger_retries_cas_conflict_and_batches_single_representa
         "required_ratio": 0.92,
     }]
     _, recovered = ledger_mod.remote_reconcile_and_file("o/r", "h100", "https://example/run/3", owner_id="run-3",
-                                                        batch_id="batch-C", api=api, results=res_rec,
-                                                        now="2026-11-25T02:00:00Z")
+                                                        batch_id="batch-C", api=api, download=download, upload=upload,
+                                                        results=res_rec, now="2026-11-25T02:00:00Z")
     assert len(posts) == 1
     assert len(recovered["followups"]) == 1 and recovered["followups"][0]["issue_number"] == 950

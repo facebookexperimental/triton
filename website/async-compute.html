@@ -25,6 +25,7 @@
 <a href="global-memory.html">Global memory access</a>
 <a href="async-memory.html">Async memory access</a>
 <a href="async-compute.html" aria-current="page">Tensor core operations</a>
+<a class="sub" href="#cheaper-tcgen05-shared-memory-descriptors">Cheaper tcgen05 shared-memory descriptors</a>
 <a class="sub" href="#explicit-mfma-scheduling">Explicit MFMA scheduling</a>
 <a class="sub" href="#scaled-dot">Scaled dot</a>
 <a href="synchronization.html">Synchronization</a>
@@ -169,6 +170,10 @@
 <pre><code class="language-python">    acc = tlx.async_dot(a_smem, b_smem)
     acc = tlx.async_dot_wait(tl.constexpr(0), acc)
     tl.store(C_ptrs, acc)</code></pre>
+<h2 id="cheaper-tcgen05-shared-memory-descriptors">Cheaper tcgen05 shared-memory descriptors</h2>
+<p><strong>[sm100]</strong> Every <code>tcgen05.mma</code> whose operand is in shared memory needs a 64-bit descriptor for that operand. By default the compiler builds its low word as <code>(base + tile_offset) &amp; 0x7FFF</code> added to a constant, so each operand costs three instructions at each MMA issue. The CUDA compile option <code>mma_desc_offset_add=True</code> folds the constant into the tile offset and drops the mask. The low word then takes one 32-bit add of the operand's base address and an immediate, as CuTe / CUTLASS build it. The descriptor bits are identical: shared-memory addresses stay below 256 KB, so the address always fits its 14-bit field and the add cannot carry into the next field.</p>
+<pre><code class="language-python">kernel[grid](..., mma_desc_offset_add=True)</code></pre>
+<p>The benefit is fewer instructions on the MMA-issuing warp, which matters when that warp's issue rate bounds the kernel. It pays off most with <code>tlx.async_tasks(less_reg_mma=True)</code> (see <a href="warp-specialization.html">Warp Specialization</a>), which recomputes each descriptor at every MMA to keep register pressure down: with both on, each recomputation is a single add. Without <code>less_reg_mma</code>, LLVM can hoist the descriptors out of the loop, so the saving is smaller. Default False.</p>
 <h2 id="explicit-mfma-scheduling">Explicit MFMA scheduling</h2>
 <blockquote><p><code>amd_scheduled_mfma</code> and <code>amd_mfma_commit</code> support <strong>[gfx942, gfx950]</strong> native BF16/F16 MFMA layouts. The register-class constraint operations are AMD-only and currently verified on <strong>[gfx950]</strong>.</p></blockquote>
 <p>These are low-level backend-tuning controls. Prefer <code>tl.dot</code> unless a kernel needs explicit native accumulator chains, register-class constraints, or an MFMA completion boundary. Inspect the generated code and benchmark any use; the register allocator still chooses physical registers.</p>

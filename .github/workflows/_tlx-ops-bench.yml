@@ -382,6 +382,25 @@ jobs:
           python3 .github/scripts/tlx_ops_bench_regressions.py regressions.json --queue-bisects \
             --artifact-name "tlx-ops-regressions-${{ inputs.platform }}-${VERSION}"
 
+      # A failed attribution must not block regression filing or bisects.
+      - name: Report throughput changes
+        if: ${{ !cancelled() && hashFiles('history/*.json') != '' }}
+        continue-on-error: true
+        env:
+          VERSION: ${{ inputs.version }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          git fetch --no-tags --unshallow --filter=blob:none origin main || echo '::warning::Incomplete commit history'
+          python3 .github/scripts/tlx_ops_bench_changes.py history --platform "$PLATFORM" \
+            --date "${VERSION##*.dev}" --out changes.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload throughput changes
+        if: ${{ !cancelled() && hashFiles('changes.json') != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: tlx-ops-changes-${{ inputs.platform }}-${{ inputs.version }}
+          path: changes.json
+
   report:
     needs: bench
     if: >-

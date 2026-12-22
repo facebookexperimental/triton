@@ -14,6 +14,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from ..._catalog import InvalidInput
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
 
 RCP_LN2 = tl.constexpr(1.4426950408889634)
 
@@ -357,6 +358,37 @@ def _use_query_tiles_first(heads, seqlen_k, head_size):
     return head_size == 128 and seqlen_k >= 65536 and heads >= 32
 
 
+def _attn_fwd_tdm_pipelined_launch_plan(q, k, v, sm_scale, BLOCK_M=None, BLOCK_N=None, *, target=None):
+    """The one launch ``attn_fwd_tdm_pipelined`` makes, tiles included.
+
+    No query-length clamp here, unlike the ops heuristic: the tutorial
+    launcher feeds ``_select_tile_sizes`` directly, and the plan keeps that.
+    """
+    _check_explicit_target(target, (q, k, v), arch="gfx1250")
+    BATCH, NUM_Q_HEADS, SEQLEN_Q, HEAD_SZ = q.shape
+    SEQLEN_K = k.shape[2]
+    if BLOCK_M is None and BLOCK_N is None:
+        compute_units = (target.num_cus
+                         if target is not None else torch.cuda.get_device_properties(q.device).multi_processor_count)
+        BLOCK_M, BLOCK_N = _select_tile_sizes(BATCH, NUM_Q_HEADS, SEQLEN_Q, SEQLEN_K, HEAD_SZ, compute_units)
+    else:
+        BLOCK_M = 128 if BLOCK_M is None else BLOCK_M
+        BLOCK_N = 128 if BLOCK_N is None else BLOCK_N
+    use_fixed = HEAD_SZ == 128 and SEQLEN_K >= 512
+    o = torch.empty_like(q, dtype=torch.float32)
+    buffers = _buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("o", o, "out"))
+    launch = Launch(
+        kernel=attn_fwd_tdm_pipelined_kernel,
+        grid=(BATCH, NUM_Q_HEADS, (SEQLEN_Q + BLOCK_M - 1) // BLOCK_M),
+        args=(q, k, v, o, *q.stride(), *k.stride(), *v.stride(), *o.stride(), sm_scale, SEQLEN_Q, SEQLEN_K, BLOCK_M,
+              BLOCK_N, HEAD_SZ, use_fixed),
+        kwargs=dict(QUERY_TILES_FIRST=_use_query_tiles_first(NUM_Q_HEADS, SEQLEN_K, HEAD_SZ),
+                    num_warps=2 if HEAD_SZ == 128 and BLOCK_M == 32 else 4, waves_per_eu=1),
+        buffers=buffers,
+    )
+    return LaunchPlan((launch, ), o, buffers)
+
+
 def attn_fwd_tdm_pipelined(q, k, v, sm_scale, BLOCK_M=None, BLOCK_N=None):
     """Dense noncausal BHSD attention with BF16/FP16 inputs and FP32 output.
 
@@ -364,22 +396,9 @@ def attn_fwd_tdm_pipelined(q, k, v, sm_scale, BLOCK_M=None, BLOCK_N=None):
     The head dimension must be contiguous and sm_scale positive. Explicit
     tile overrides retain the original default of 128 for the other dimension.
     """
-    BATCH, NUM_Q_HEADS, SEQLEN_Q, HEAD_SZ = q.shape
-    SEQLEN_K = k.shape[2]
-    if BLOCK_M is None and BLOCK_N is None:
-        compute_units = torch.cuda.get_device_properties(q.device).multi_processor_count
-        BLOCK_M, BLOCK_N = _select_tile_sizes(BATCH, NUM_Q_HEADS, SEQLEN_Q, SEQLEN_K, HEAD_SZ, compute_units)
-    else:
-        BLOCK_M = 128 if BLOCK_M is None else BLOCK_M
-        BLOCK_N = 128 if BLOCK_N is None else BLOCK_N
-    use_fixed = HEAD_SZ == 128 and SEQLEN_K >= 512
-    o = torch.empty_like(q, dtype=torch.float32)
-    grid = (BATCH, NUM_Q_HEADS, (SEQLEN_Q + BLOCK_M - 1) // BLOCK_M)
-    attn_fwd_tdm_pipelined_kernel[grid](q, k, v, o, *q.stride(), *k.stride(), *v.stride(), *o.stride(), sm_scale,
-                                        SEQLEN_Q, SEQLEN_K, BLOCK_M, BLOCK_N, HEAD_SZ, use_fixed,
-                                        QUERY_TILES_FIRST=_use_query_tiles_first(NUM_Q_HEADS, SEQLEN_K, HEAD_SZ),
-                                        num_warps=2 if HEAD_SZ == 128 and BLOCK_M == 32 else 4, waves_per_eu=1)
-    return o
+    plan = _attn_fwd_tdm_pipelined_launch_plan(q, k, v, sm_scale, BLOCK_M, BLOCK_N)
+    _execute(plan)
+    return plan.outputs
 
 
 _CONFIGS = tuple(
@@ -410,14 +429,14 @@ def heuristic_config(batch, heads, seqlen_q, seqlen_k, compute_units):
     return next(config for config in _CONFIGS if (config.kwargs["BLOCK_M"], config.kwargs["BLOCK_N"]) == (m, n))
 
 
-def _validate_inputs(q, k, v, causal, sm_scale, space):
+def _validate_inputs(q, k, v, causal, sm_scale, space, target=None):
     if space not in ("heuristic", "full", "smoke"):
         raise InvalidInput(f"gfx1250 flash_attn does not provide space={space!r}")
     if causal:
         raise InvalidInput("gfx1250 flash_attn supports noncausal attention only")
     if any(t.ndim != 4 for t in (q, k, v)):
         raise InvalidInput("gfx1250 flash_attn expects rank-4 BHSD tensors")
-    if not q.is_cuda or any(t.device != q.device for t in (k, v)):
+    if target is None and (not q.is_cuda or any(t.device != q.device for t in (k, v))):
         raise InvalidInput("gfx1250 flash_attn expects Q/K/V on one GPU")
     if q.dtype not in (torch.float16, torch.bfloat16) or any(t.dtype != q.dtype for t in (k, v)):
         raise InvalidInput("gfx1250 flash_attn expects matching FP16 or BF16 dtypes")
@@ -431,13 +450,21 @@ def _validate_inputs(q, k, v, causal, sm_scale, space):
         raise InvalidInput("gfx1250 flash_attn requires a positive finite sm_scale")
 
 
-def flash_attn(q, k, v, causal=False, sm_scale=None, *, space="heuristic"):
-    """Dense noncausal D128 MHA; output has the input shape and dtype.
+def _flash_attn_launch_plan(q, k, v, causal=False, sm_scale=None, *, space="heuristic", target=None):
+    """The one launch ``flash_attn`` makes.
 
-    Both "heuristic" and "smoke" select one configuration without autotuning.
+    ``space="full"`` is a real autotune, so an explicit target refuses it:
+    choosing among candidates is a measurement, and no device here can make
+    it. Live, the plan carries the autotuner and its ``lambda meta:`` grid
+    unchanged, and the concrete grid an explicit target gets is that lambda
+    evaluated on the selected config.
     """
+    _check_explicit_target(target, (q, k, v), arch="gfx1250")
     sm_scale = q.shape[-1]**-0.5 if sm_scale is None and q.ndim == 4 else sm_scale
-    _validate_inputs(q, k, v, causal, sm_scale, space)
+    _validate_inputs(q, k, v, causal, sm_scale, space, target)
+    if target is not None and space == "full":
+        raise InvalidInput("gfx1250 flash_attn space='full' autotunes, so an explicit target can't plan it; "
+                           "use 'heuristic' or 'smoke', or resolve a saved selection first")
     batch, heads, sq, dim = q.shape
     sk = k.shape[2]
     output = torch.empty_like(q)
@@ -446,10 +473,25 @@ def flash_attn(q, k, v, causal=False, sm_scale=None, *, space="heuristic"):
                    NUM_HEADS=heads)
     kernel = _autotuned_attention
     if space != "full":
-        units = torch.cuda.get_device_properties(q.device).multi_processor_count
+        units = (target.num_cus
+                 if target is not None else torch.cuda.get_device_properties(q.device).multi_processor_count)
         selected = heuristic_config(batch, heads, sq, sk, units)
         options.update(selected.all_kwargs())
         kernel = attn_fwd_tdm_pipelined_kernel
-    kernel[grid](q, k, v, output, *q.stride(), *k.stride(), *v.stride(), *output.stride(), sm_scale, sq, sk,
-                 HEAD_SZ=dim, **options)
-    return output
+    if target is not None:
+        grid = grid(options)
+    buffers = _buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("o", output, "out"))
+    launch = Launch(kernel=kernel, grid=grid,
+                    args=(q, k, v, output, *q.stride(), *k.stride(), *v.stride(), *output.stride(), sm_scale, sq, sk),
+                    kwargs=dict(HEAD_SZ=dim, **options), buffers=buffers)
+    return LaunchPlan((launch, ), output, buffers)
+
+
+def flash_attn(q, k, v, causal=False, sm_scale=None, *, space="heuristic"):
+    """Dense noncausal D128 MHA; output has the input shape and dtype.
+
+    Both "heuristic" and "smoke" select one configuration without autotuning.
+    """
+    plan = _flash_attn_launch_plan(q, k, v, causal, sm_scale, space=space)
+    _execute(plan)
+    return plan.outputs

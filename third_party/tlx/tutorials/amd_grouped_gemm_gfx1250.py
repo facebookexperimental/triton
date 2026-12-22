@@ -21,6 +21,8 @@ import torch
 import triton
 import triton.language as tl
 from triton._internal_testing import is_hip_cdna5
+from triton.tlx.ops._launch_plan import (_buffers, _check_explicit_target, _execute, _matrix_buffers, Launch,
+                                         LaunchPlan, PointerTable)
 from triton.tlx.ops.kernels.grouped_gemm.gfx1250 import (
     XCD_REMAP_MODES,
     grouped_gemm_enable_wmma_queuing,
@@ -186,7 +188,7 @@ def grouped_gemm_phase0_kernel(
         last_problem_end += num_tiles
 
 
-def grouped_gemm_phase0(
+def _grouped_gemm_phase0_launch_plan(
     group_a: list[torch.Tensor],
     group_b: list[torch.Tensor],
     group_c: Optional[list[torch.Tensor]] = None,
@@ -195,18 +197,16 @@ def grouped_gemm_phase0(
     block_n: int = 64,
     block_k: int = 64,
     num_programs: Optional[int] = None,
-) -> list[torch.Tensor]:
-    """Compute a fully ragged group of FP16 row-major GEMMs.
-
-    ``group_a[i]`` has shape ``[M_i, K_i]`` and ``group_b[i]`` has shape
-    ``[K_i, N_i]``.  The returned ``group_c[i]`` has shape ``[M_i, N_i]``.
-    """
+    target=None,
+):
+    """The one launch ``grouped_gemm_phase0`` makes, pointer tables and all."""
+    _check_explicit_target(target, (*group_a, *group_b, *(group_c or ())), arch="gfx1250")
     group_size = len(group_a)
     assert len(group_b) == group_size
     if group_c is not None:
         assert len(group_c) == group_size
     if group_size == 0:
-        return []
+        return LaunchPlan((), [])
 
     device = group_a[0].device
     dtype = group_a[0].dtype
@@ -242,11 +242,13 @@ def grouped_gemm_phase0(
         out.append(c)
         total_tiles += triton.cdiv(m, block_m) * triton.cdiv(n, block_n)
 
+    matrices = (_matrix_buffers("a", group_a, "in"), _matrix_buffers("b", group_b,
+                                                                     "in"), _matrix_buffers("c", out, "out"))
     if total_tiles == 0:
-        return out
+        return LaunchPlan((), out, tuple(buffer for group in matrices for buffer in group))
 
     if num_programs is None:
-        num_programs = _active_num_cus(device)
+        num_programs = target.num_cus if target is not None else _active_num_cus(device)
     num_programs = max(1, min(int(num_programs), total_tiles))
 
     d_a_ptrs = torch.tensor(a_addrs, device=device, dtype=torch.int64)
@@ -255,21 +257,36 @@ def grouped_gemm_phase0(
     d_sizes = torch.tensor(sizes, device=device, dtype=torch.int32)
     d_lds = torch.tensor(lds, device=device, dtype=torch.int32)
 
-    grouped_gemm_phase0_kernel[(num_programs, )](
-        d_a_ptrs,
-        d_b_ptrs,
-        d_c_ptrs,
-        d_sizes,
-        d_lds,
-        group_size,
-        NUM_PROGRAMS=num_programs,
-        BLOCK_M=block_m,
-        BLOCK_N=block_n,
-        BLOCK_K=block_k,
-        num_warps=4,
-        matrix_instr_nonkdim=16,
-    )
-    return out
+    tables = _buffers(("group_a_ptrs", d_a_ptrs, "in"), ("group_b_ptrs", d_b_ptrs, "in"),
+                      ("group_c_ptrs", d_c_ptrs, "in"), ("group_gemm_sizes", d_sizes, "in"), ("group_lds", d_lds, "in"))
+    launch = Launch(
+        kernel=grouped_gemm_phase0_kernel, grid=(num_programs, ),
+        args=(d_a_ptrs, d_b_ptrs, d_c_ptrs, d_sizes, d_lds, group_size),
+        kwargs=dict(NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, num_warps=4,
+                    matrix_instr_nonkdim=16), buffers=tables,
+        pointer_tables=tuple(PointerTable(index, group) for index, group in enumerate(matrices)))
+    return LaunchPlan((launch, ), out, (*tables, *(buffer for group in matrices for buffer in group)))
+
+
+def grouped_gemm_phase0(
+    group_a: list[torch.Tensor],
+    group_b: list[torch.Tensor],
+    group_c: Optional[list[torch.Tensor]] = None,
+    *,
+    block_m: int = 64,
+    block_n: int = 64,
+    block_k: int = 64,
+    num_programs: Optional[int] = None,
+) -> list[torch.Tensor]:
+    """Compute a fully ragged group of FP16 row-major GEMMs.
+
+    ``group_a[i]`` has shape ``[M_i, K_i]`` and ``group_b[i]`` has shape
+    ``[K_i, N_i]``.  The returned ``group_c[i]`` has shape ``[M_i, N_i]``.
+    """
+    plan = _grouped_gemm_phase0_launch_plan(group_a, group_b, group_c, block_m=block_m, block_n=block_n,
+                                            block_k=block_k, num_programs=num_programs)
+    _execute(plan)
+    return plan.outputs
 
     # At kernel exit, rely on s_endpgm to drain the final async TDM
     # local-to-global store. Keep the explicit wait here as a marker in case
@@ -336,6 +353,167 @@ def grouped_gemm_tdm_kernel(
     )
 
 
+def _grouped_gemm_tdm_setup(
+    a_packed: torch.Tensor,
+    b_t: torch.Tensor,
+    group_offsets: torch.Tensor,
+    c_packed: Optional[torch.Tensor] = None,
+    *,
+    block_m: int = 128,
+    block_n: int = 128,
+    block_k: int = 128,
+    group_m: int = 4,
+    tdm_pipeline_depth: int = 2,
+    l2_prefetch_distance: int = 0,
+    num_programs: Optional[int] = None,
+    c_staging_mode: int = 0,
+    cross_tile_prefetch: bool = False,
+    auto_config: bool = False,
+    xcd_remap_mode: str = "none",
+    num_xcds: int = 8,
+    xcd_chunk: int = 2,
+    cluster_size: int = 1,
+    cluster_multicast: bool = True,
+    target=None,
+):
+    """The packed launch plus the group sizes the benchmark print needs.
+
+    The offsets are genuinely data-dependent here: reading them back decides
+    the group sizes, the tile count and therefore a constexpr. That works for
+    an explicit target only because the offsets are a CPU tensor, so the
+    contract is host-known, recorded offsets. Offsets a device kernel
+    produced can't be planned at all, and a non-CPU offsets tensor is refused
+    rather than read.
+    """
+    _check_explicit_target(target, (a_packed, b_t, group_offsets, c_packed), arch="gfx1250")
+    assert a_packed.dtype == torch.float16 and b_t.dtype == torch.float16
+    assert a_packed.device == b_t.device == group_offsets.device
+    assert a_packed.dim() == 2 and b_t.dim() == 3
+    assert a_packed.stride(1) == 1 and b_t.stride(2) == 1
+    assert group_offsets.dtype == torch.int32
+    assert xcd_remap_mode in XCD_REMAP_MODES
+    assert num_xcds >= 1 and xcd_chunk >= 1
+    if cluster_size not in (1, 2, 4, 16):
+        raise ValueError("cluster_size must be 1, 2, 4, or 16")
+
+    group_size, n, k = b_t.shape
+    total_m, a_k = a_packed.shape
+    assert a_k == k
+    assert group_offsets.numel() == group_size + 1
+
+    offsets_host = group_offsets.detach().cpu().tolist()
+    assert offsets_host[0] == 0 and offsets_host[-1] == total_m
+    m_list = [end - start for start, end in zip(offsets_host, offsets_host[1:])]
+
+    model_sms = (max(1, int(num_programs)) if num_programs is not None else
+                 (target.num_cus if target is not None else _active_num_cus(a_packed.device)))
+    if auto_config:
+        selected = _pick_grouped_gemm_config(m_list, n, k, model_sms)
+        block_m = int(selected["block_m"])
+        block_n = int(selected["block_n"])
+        block_k = int(selected["block_k"])
+        group_m = int(selected["group_m"])
+        tdm_pipeline_depth = int(selected["tdm_pipeline_depth"])
+        c_staging_mode = int(selected["c_staging_mode"])
+        cross_tile_prefetch = bool(selected["cross_tile_prefetch"])
+
+    assert block_k == 128, "first TDM schedule requires BLOCK_K=128"
+    assert tdm_pipeline_depth in (2, 3, 4), "tdm_pipeline_depth must be 2, 3, or 4"
+    assert c_staging_mode in (0, 1)
+    assert (not cross_tile_prefetch or c_staging_mode == 1
+            or (block_m == 256 and block_n == 256)), "alias-C cross-tile prefetch requires a 256x256 tile"
+    assert (not cross_tile_prefetch or tdm_pipeline_depth == 2), "cross_tile_prefetch currently requires depth 2"
+    assert n % block_n == 0 and k % block_k == 0
+    assert k // block_k >= tdm_pipeline_depth
+    assert (not cross_tile_prefetch or (k // block_k) % tdm_pipeline_depth
+            == 0), "cross_tile_prefetch requires an even number of K blocks so K0 maps back to ring slot 0"
+
+    total_tiles = 0
+    for i, m in enumerate(m_list):
+        assert m >= 0, "group_offsets must be monotonically increasing"
+        assert m % block_m == 0, f"group {i} M={m} must be divisible by block_m={block_m}"
+        total_tiles += (m // block_m) * (n // block_n)
+
+    if c_packed is None:
+        c_packed = torch.empty((total_m, n), device=a_packed.device, dtype=a_packed.dtype)
+    assert c_packed.device == a_packed.device and c_packed.dtype == a_packed.dtype
+    assert c_packed.shape == (total_m, n)
+    assert c_packed.stride(1) == 1
+
+    buffers = _buffers(("a_packed", a_packed, "in"), ("b_t", b_t, "in"), ("c_packed", c_packed, "out"),
+                       ("group_offsets", group_offsets, "in"))
+    if total_tiles == 0:
+        return LaunchPlan((), c_packed, buffers), m_list, n, k
+
+    if num_programs is None:
+        num_programs = target.num_cus if target is not None else _active_num_cus(a_packed.device)
+    num_programs = max(1, min(int(num_programs), total_tiles))
+
+    if cluster_size > 1:
+        validate_grouped_gemm_cluster_config(m_list, n, num_programs, block_m=block_m, block_n=block_n, block_k=block_k,
+                                             group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
+                                             l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
+                                             cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
+                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
+                                             cluster_size=cluster_size)
+
+    # The group count is known from B's shape. Specializing the square
+    # cross-tile schedule removes unused boundary-refill state for small groups.
+    kernel_group_size = (tl.constexpr(group_size)
+                         if cross_tile_prefetch and block_m == 256 and block_n == 256 else group_size)
+
+    launch = Launch(
+        kernel=grouped_gemm_tdm_kernel,
+        grid=(num_programs, ),
+        args=(a_packed, b_t, c_packed, group_offsets, kernel_group_size, n, a_packed.stride(0), b_t.stride(0),
+              b_t.stride(1), c_packed.stride(0)),
+        kwargs=dict(
+            K=k, NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=group_m,
+            NUM_BUFFERS=tdm_pipeline_depth, L2_PREFETCH_DISTANCE=l2_prefetch_distance, C_STAGING_MODE=c_staging_mode,
+            CROSS_TILE_PREFETCH=cross_tile_prefetch, XCD_REMAP_MODE=XCD_REMAP_MODES[xcd_remap_mode], NUM_XCDS=num_xcds,
+            XCD_CHUNK=xcd_chunk, CLUSTER_SIZE=cluster_size, CLUSTER_MULTICAST=cluster_multicast, num_warps=4,
+            waves_per_eu=1, enable_wmma_queuing=grouped_gemm_enable_wmma_queuing(block_m, block_n, tdm_pipeline_depth,
+                                                                                 c_staging_mode, cross_tile_prefetch),
+            ctas_per_cga=(cluster_size, 1, 1)),
+        buffers=buffers,
+    )
+    return LaunchPlan((launch, ), c_packed, buffers), m_list, n, k
+
+
+def _grouped_gemm_tdm_launch_plan(
+    a_packed: torch.Tensor,
+    b_t: torch.Tensor,
+    group_offsets: torch.Tensor,
+    c_packed: Optional[torch.Tensor] = None,
+    *,
+    block_m: int = 128,
+    block_n: int = 128,
+    block_k: int = 128,
+    group_m: int = 4,
+    tdm_pipeline_depth: int = 2,
+    l2_prefetch_distance: int = 0,
+    num_programs: Optional[int] = None,
+    c_staging_mode: int = 0,
+    cross_tile_prefetch: bool = False,
+    auto_config: bool = False,
+    xcd_remap_mode: str = "none",
+    num_xcds: int = 8,
+    xcd_chunk: int = 2,
+    cluster_size: int = 1,
+    cluster_multicast: bool = True,
+    target=None,
+):
+    """The one launch ``grouped_gemm_tdm`` makes; see the offsets contract above."""
+    plan, _, _, _ = _grouped_gemm_tdm_setup(a_packed, b_t, group_offsets, c_packed, block_m=block_m, block_n=block_n,
+                                            block_k=block_k, group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
+                                            l2_prefetch_distance=l2_prefetch_distance, num_programs=num_programs,
+                                            c_staging_mode=c_staging_mode, cross_tile_prefetch=cross_tile_prefetch,
+                                            auto_config=auto_config, xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds,
+                                            xcd_chunk=xcd_chunk, cluster_size=cluster_size,
+                                            cluster_multicast=cluster_multicast, target=target)
+    return plan
+
+
 def grouped_gemm_tdm(
     a_packed: torch.Tensor,
     b_t: torch.Tensor,
@@ -382,112 +560,17 @@ def grouped_gemm_tdm(
     ``cluster_multicast=False`` keeps the same cluster synchronization
     while each workgroup loads its own inputs.
     """
-    assert a_packed.dtype == torch.float16 and b_t.dtype == torch.float16
-    assert a_packed.device == b_t.device == group_offsets.device
-    assert a_packed.dim() == 2 and b_t.dim() == 3
-    assert a_packed.stride(1) == 1 and b_t.stride(2) == 1
-    assert group_offsets.dtype == torch.int32
-    assert xcd_remap_mode in XCD_REMAP_MODES
-    assert num_xcds >= 1 and xcd_chunk >= 1
-    if cluster_size not in (1, 2, 4, 16):
-        raise ValueError("cluster_size must be 1, 2, 4, or 16")
-
-    group_size, n, k = b_t.shape
-    total_m, a_k = a_packed.shape
-    assert a_k == k
-    assert group_offsets.numel() == group_size + 1
-
-    offsets_host = group_offsets.detach().cpu().tolist()
-    assert offsets_host[0] == 0 and offsets_host[-1] == total_m
-    m_list = [end - start for start, end in zip(offsets_host, offsets_host[1:])]
-
-    model_sms = max(1, int(num_programs)) if num_programs is not None else _active_num_cus(a_packed.device)
-    if auto_config:
-        selected = _pick_grouped_gemm_config(m_list, n, k, model_sms)
-        block_m = int(selected["block_m"])
-        block_n = int(selected["block_n"])
-        block_k = int(selected["block_k"])
-        group_m = int(selected["group_m"])
-        tdm_pipeline_depth = int(selected["tdm_pipeline_depth"])
-        c_staging_mode = int(selected["c_staging_mode"])
-        cross_tile_prefetch = bool(selected["cross_tile_prefetch"])
-
-    assert block_k == 128, "first TDM schedule requires BLOCK_K=128"
-    assert tdm_pipeline_depth in (2, 3, 4), "tdm_pipeline_depth must be 2, 3, or 4"
-    assert c_staging_mode in (0, 1)
-    assert (not cross_tile_prefetch or c_staging_mode == 1
-            or (block_m == 256 and block_n == 256)), "alias-C cross-tile prefetch requires a 256x256 tile"
-    assert (not cross_tile_prefetch or tdm_pipeline_depth == 2), "cross_tile_prefetch currently requires depth 2"
-    assert n % block_n == 0 and k % block_k == 0
-    assert k // block_k >= tdm_pipeline_depth
-    assert (not cross_tile_prefetch or (k // block_k) % tdm_pipeline_depth
-            == 0), "cross_tile_prefetch requires an even number of K blocks so K0 maps back to ring slot 0"
-
-    total_tiles = 0
-    for i, m in enumerate(m_list):
-        assert m >= 0, "group_offsets must be monotonically increasing"
-        assert m % block_m == 0, f"group {i} M={m} must be divisible by block_m={block_m}"
-        total_tiles += (m // block_m) * (n // block_n)
-
-    if c_packed is None:
-        c_packed = torch.empty((total_m, n), device=a_packed.device, dtype=a_packed.dtype)
-    assert c_packed.device == a_packed.device and c_packed.dtype == a_packed.dtype
-    assert c_packed.shape == (total_m, n)
-    assert c_packed.stride(1) == 1
-
-    if total_tiles == 0:
-        return c_packed
-
-    if num_programs is None:
-        num_programs = _active_num_cus(a_packed.device)
-    num_programs = max(1, min(int(num_programs), total_tiles))
-
-    if cluster_size > 1:
-        validate_grouped_gemm_cluster_config(m_list, n, num_programs, block_m=block_m, block_n=block_n, block_k=block_k,
-                                             group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
-                                             l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
-                                             cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
-                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
-                                             cluster_size=cluster_size)
-
-    # The group count is known from B's shape. Specializing the square
-    # cross-tile schedule removes unused boundary-refill state for small groups.
-    kernel_group_size = (tl.constexpr(group_size)
-                         if cross_tile_prefetch and block_m == 256 and block_n == 256 else group_size)
+    plan, m_list, n, k = _grouped_gemm_tdm_setup(
+        a_packed, b_t, group_offsets, c_packed, block_m=block_m, block_n=block_n, block_k=block_k, group_m=group_m,
+        tdm_pipeline_depth=tdm_pipeline_depth, l2_prefetch_distance=l2_prefetch_distance, num_programs=num_programs,
+        c_staging_mode=c_staging_mode, cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
+        xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk, cluster_size=cluster_size,
+        cluster_multicast=cluster_multicast)
+    if not plan.launches:
+        return plan.outputs
 
     def run_kernel():
-        return grouped_gemm_tdm_kernel[(num_programs, )](
-            a_packed,
-            b_t,
-            c_packed,
-            group_offsets,
-            kernel_group_size,
-            n,
-            a_packed.stride(0),
-            b_t.stride(0),
-            b_t.stride(1),
-            c_packed.stride(0),
-            K=k,
-            NUM_PROGRAMS=num_programs,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            GROUP_M=group_m,
-            NUM_BUFFERS=tdm_pipeline_depth,
-            L2_PREFETCH_DISTANCE=l2_prefetch_distance,
-            C_STAGING_MODE=c_staging_mode,
-            CROSS_TILE_PREFETCH=cross_tile_prefetch,
-            XCD_REMAP_MODE=XCD_REMAP_MODES[xcd_remap_mode],
-            NUM_XCDS=num_xcds,
-            XCD_CHUNK=xcd_chunk,
-            CLUSTER_SIZE=cluster_size,
-            CLUSTER_MULTICAST=cluster_multicast,
-            num_warps=4,
-            waves_per_eu=1,
-            enable_wmma_queuing=grouped_gemm_enable_wmma_queuing(block_m, block_n, tdm_pipeline_depth, c_staging_mode,
-                                                                 cross_tile_prefetch),
-            ctas_per_cga=(cluster_size, 1, 1),
-        )
+        _execute(plan)
 
     if benchmark == "graph":
         ms = triton.testing.do_bench_cudagraph(run_kernel, rep=benchmark_num_iters)
@@ -497,7 +580,103 @@ def grouped_gemm_tdm(
         print(f"execution time: {ms} ms, {_grouped_gemm_tflops(ms, m_list, n, k):.2f} TFLOPS")
     else:
         run_kernel()
-    return c_packed
+    return plan.outputs
+
+
+def _grouped_gemm_tdm_list_launch_plan(
+    group_a: list[torch.Tensor],
+    group_b: list[torch.Tensor],
+    group_c: Optional[list[torch.Tensor]] = None,
+    *,
+    block_m: int = 128,
+    block_n: int = 128,
+    block_k: int = 128,
+    group_m: int = 4,
+    tdm_pipeline_depth: int = 2,
+    l2_prefetch_distance: int = 0,
+    num_programs: Optional[int] = None,
+    c_staging_mode: int = 0,
+    cross_tile_prefetch: bool = False,
+    auto_config: bool = False,
+    xcd_remap_mode: str = "none",
+    num_xcds: int = 8,
+    xcd_chunk: int = 2,
+    cluster_size: int = 1,
+    cluster_multicast: bool = True,
+    target=None,
+):
+    """The one launch ``grouped_gemm_tdm_list`` makes, pointer tables and all."""
+    _check_explicit_target(target, (*group_a, *group_b, *(group_c or ())), arch="gfx1250")
+    args = make_grouped_gemm_tdm_list_args(group_a, group_b, group_c)
+    a_ptrs, b_ptrs, c_ptrs, group_sizes, group_lds, outputs, m_list, n, k = args
+    device = group_a[0].device
+    model_sms = (max(1, int(num_programs)) if num_programs is not None else
+                 (target.num_cus if target is not None else _active_num_cus(device)))
+    if auto_config:
+        selected = _pick_grouped_gemm_config(m_list, n, k, model_sms, allow_mn_tails=True)
+        block_m, block_n, block_k = (int(selected[key]) for key in ("block_m", "block_n", "block_k"))
+        group_m = int(selected["group_m"])
+        tdm_pipeline_depth = int(selected["tdm_pipeline_depth"])
+        c_staging_mode = int(selected["c_staging_mode"])
+        cross_tile_prefetch = bool(selected["cross_tile_prefetch"])
+
+    if block_m <= 0 or block_n <= 0 or block_k != 128 or group_m <= 0:
+        raise ValueError("TDM requires positive M/N tile sizes and group_m, and block_k=128")
+    if tdm_pipeline_depth not in (2, 3, 4) or c_staging_mode not in (0, 1):
+        raise ValueError("TDM requires pipeline depth 2/3/4 and c_staging_mode 0/1")
+    if k % block_k:
+        raise ValueError("TDM requires full K tiles: K must be divisible by block_k")
+    allow_mn_tails = bool(n % block_n or any(m % block_m for m in m_list))
+    if k // block_k < tdm_pipeline_depth:
+        raise ValueError("K must contain enough blocks to fill the TDM pipeline")
+    if cross_tile_prefetch:
+        if tdm_pipeline_depth != 2 or (k // block_k) % 2:
+            raise ValueError("cross-tile prefetch requires depth 2 and an even number of K blocks")
+        if c_staging_mode == 0 and (block_m, block_n) != (256, 256):
+            raise ValueError("alias-C cross-tile prefetch requires a 256x256 tile")
+    if xcd_remap_mode not in XCD_REMAP_MODES or num_xcds < 1 or xcd_chunk < 1:
+        raise ValueError("invalid XCD remapping configuration")
+    if cluster_size not in (1, 2, 4, 16):
+        raise ValueError("cluster_size must be 1, 2, 4, or 16")
+    if allow_mn_tails and cluster_size != 1:
+        raise ValueError("M/N tails require cluster_size=1")
+    total_tiles = sum(triton.cdiv(m, block_m) * triton.cdiv(n, block_n) for m in m_list)
+    matrices = (_matrix_buffers("a", group_a, "in"), _matrix_buffers("b", group_b,
+                                                                     "in"), _matrix_buffers("c", outputs, "out"))
+    tables = _buffers(("group_a_ptrs", a_ptrs, "in"), ("group_b_ptrs", b_ptrs, "in"), ("group_c_ptrs", c_ptrs, "in"),
+                      ("group_gemm_sizes", group_sizes, "in"), ("g_lds", group_lds, "in"))
+    buffers = (*tables, *(buffer for group in matrices for buffer in group))
+    if total_tiles == 0:
+        return LaunchPlan((), outputs, buffers)
+    num_programs = max(1, min(model_sms, total_tiles))
+    if cluster_size > 1:
+        validate_grouped_gemm_cluster_config(m_list, n, num_programs, block_m=block_m, block_n=block_n, block_k=block_k,
+                                             group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
+                                             l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
+                                             cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
+                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
+                                             cluster_size=cluster_size)
+    group_size = len(group_a)
+    kernel_group_size = (tl.constexpr(group_size)
+                         if cross_tile_prefetch and block_m == 256 and block_n == 256 else group_size)
+
+    launch = Launch(
+        kernel=grouped_gemm_tdm_list_kernel,
+        grid=(num_programs, ),
+        args=(a_ptrs, b_ptrs, c_ptrs, group_sizes, group_lds, kernel_group_size),
+        kwargs=dict(
+            K=k, NUM_PROGRAMS=num_programs, BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k, GROUP_M=group_m,
+            NUM_BUFFERS=tdm_pipeline_depth, L2_PREFETCH_DISTANCE=l2_prefetch_distance, C_STAGING_MODE=c_staging_mode,
+            CROSS_TILE_PREFETCH=cross_tile_prefetch, XCD_REMAP_MODE=XCD_REMAP_MODES[xcd_remap_mode], NUM_XCDS=num_xcds,
+            XCD_CHUNK=xcd_chunk, CLUSTER_SIZE=cluster_size, CLUSTER_MULTICAST=cluster_multicast,
+            ALLOW_MN_TAILS=allow_mn_tails, num_warps=4, waves_per_eu=1,
+            enable_wmma_queuing=grouped_gemm_enable_wmma_queuing(block_m, block_n, tdm_pipeline_depth, c_staging_mode,
+                                                                 cross_tile_prefetch), ctas_per_cga=(cluster_size, 1,
+                                                                                                     1)),
+        buffers=tables,
+        pointer_tables=tuple(PointerTable(index, group) for index, group in enumerate(matrices)),
+    )
+    return LaunchPlan((launch, ), outputs, buffers)
 
 
 def grouped_gemm_tdm_list(
@@ -535,85 +714,23 @@ def grouped_gemm_tdm_list(
     automatically use the full-tile specialization. Tile sizes are unchanged.
     Benchmarking measures the kernel launch after metadata and output setup.
     """
-    args = make_grouped_gemm_tdm_list_args(group_a, group_b, group_c)
-    a_ptrs, b_ptrs, c_ptrs, group_sizes, group_lds, outputs, m_list, n, k = args
-    device = group_a[0].device
-    model_sms = max(1, int(num_programs)) if num_programs is not None else _active_num_cus(device)
-    if auto_config:
-        selected = _pick_grouped_gemm_config(m_list, n, k, model_sms, allow_mn_tails=True)
-        block_m, block_n, block_k = (int(selected[key]) for key in ("block_m", "block_n", "block_k"))
-        group_m = int(selected["group_m"])
-        tdm_pipeline_depth = int(selected["tdm_pipeline_depth"])
-        c_staging_mode = int(selected["c_staging_mode"])
-        cross_tile_prefetch = bool(selected["cross_tile_prefetch"])
-
-    if block_m <= 0 or block_n <= 0 or block_k != 128 or group_m <= 0:
-        raise ValueError("TDM requires positive M/N tile sizes and group_m, and block_k=128")
-    if tdm_pipeline_depth not in (2, 3, 4) or c_staging_mode not in (0, 1):
-        raise ValueError("TDM requires pipeline depth 2/3/4 and c_staging_mode 0/1")
-    if k % block_k:
-        raise ValueError("TDM requires full K tiles: K must be divisible by block_k")
-    allow_mn_tails = bool(n % block_n or any(m % block_m for m in m_list))
-    if k // block_k < tdm_pipeline_depth:
-        raise ValueError("K must contain enough blocks to fill the TDM pipeline")
-    if cross_tile_prefetch:
-        if tdm_pipeline_depth != 2 or (k // block_k) % 2:
-            raise ValueError("cross-tile prefetch requires depth 2 and an even number of K blocks")
-        if c_staging_mode == 0 and (block_m, block_n) != (256, 256):
-            raise ValueError("alias-C cross-tile prefetch requires a 256x256 tile")
-    if xcd_remap_mode not in XCD_REMAP_MODES or num_xcds < 1 or xcd_chunk < 1:
-        raise ValueError("invalid XCD remapping configuration")
-    if cluster_size not in (1, 2, 4, 16):
-        raise ValueError("cluster_size must be 1, 2, 4, or 16")
-    if allow_mn_tails and cluster_size != 1:
-        raise ValueError("M/N tails require cluster_size=1")
-    total_tiles = sum(triton.cdiv(m, block_m) * triton.cdiv(n, block_n) for m in m_list)
-    if total_tiles == 0:
-        return outputs
-    num_programs = max(1, min(model_sms, total_tiles))
-    if cluster_size > 1:
-        validate_grouped_gemm_cluster_config(m_list, n, num_programs, block_m=block_m, block_n=block_n, block_k=block_k,
-                                             group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
-                                             l2_prefetch_distance=l2_prefetch_distance, c_staging_mode=c_staging_mode,
-                                             cross_tile_prefetch=cross_tile_prefetch, auto_config=auto_config,
-                                             xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds, xcd_chunk=xcd_chunk,
-                                             cluster_size=cluster_size)
-    group_size = len(group_a)
-    kernel_group_size = (tl.constexpr(group_size)
-                         if cross_tile_prefetch and block_m == 256 and block_n == 256 else group_size)
+    plan = _grouped_gemm_tdm_list_launch_plan(group_a, group_b, group_c, block_m=block_m, block_n=block_n,
+                                              block_k=block_k, group_m=group_m, tdm_pipeline_depth=tdm_pipeline_depth,
+                                              l2_prefetch_distance=l2_prefetch_distance, num_programs=num_programs,
+                                              c_staging_mode=c_staging_mode, cross_tile_prefetch=cross_tile_prefetch,
+                                              auto_config=auto_config, xcd_remap_mode=xcd_remap_mode, num_xcds=num_xcds,
+                                              xcd_chunk=xcd_chunk, cluster_size=cluster_size,
+                                              cluster_multicast=cluster_multicast)
+    if not plan.launches:
+        return plan.outputs
+    # Metadata only, for the benchmark print; the plan already validated it.
+    m_list = [a.shape[0] for a in group_a]
+    n, k = group_b[0].shape[1], group_a[0].shape[1]
 
     def run_kernel():
-        return grouped_gemm_tdm_list_kernel[(num_programs, )](
-            a_ptrs,
-            b_ptrs,
-            c_ptrs,
-            group_sizes,
-            group_lds,
-            kernel_group_size,
-            K=k,
-            NUM_PROGRAMS=num_programs,
-            BLOCK_M=block_m,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
-            GROUP_M=group_m,
-            NUM_BUFFERS=tdm_pipeline_depth,
-            L2_PREFETCH_DISTANCE=l2_prefetch_distance,
-            C_STAGING_MODE=c_staging_mode,
-            CROSS_TILE_PREFETCH=cross_tile_prefetch,
-            XCD_REMAP_MODE=XCD_REMAP_MODES[xcd_remap_mode],
-            NUM_XCDS=num_xcds,
-            XCD_CHUNK=xcd_chunk,
-            CLUSTER_SIZE=cluster_size,
-            CLUSTER_MULTICAST=cluster_multicast,
-            ALLOW_MN_TAILS=allow_mn_tails,
-            num_warps=4,
-            waves_per_eu=1,
-            enable_wmma_queuing=grouped_gemm_enable_wmma_queuing(block_m, block_n, tdm_pipeline_depth, c_staging_mode,
-                                                                 cross_tile_prefetch),
-            ctas_per_cga=(cluster_size, 1, 1),
-        )
+        _execute(plan)
 
-    with torch.cuda.device(device):
+    with torch.cuda.device(group_a[0].device):
         if benchmark == "graph":
             ms = triton.testing.do_bench_cudagraph(run_kernel, rep=benchmark_num_iters)
             print(f"execution time: {ms} ms, {_grouped_gemm_tflops(ms, m_list, n, k):.2f} TFLOPS")
@@ -622,7 +739,7 @@ def grouped_gemm_tdm_list(
             print(f"execution time: {ms} ms, {_grouped_gemm_tflops(ms, m_list, n, k):.2f} TFLOPS")
         else:
             run_kernel()
-    return outputs
+    return plan.outputs
 
 
 def _make_groups(shapes: list[tuple[int, int, int]], device: torch.device):

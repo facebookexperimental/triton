@@ -485,9 +485,11 @@ public:
   TransLocalLoadOpConversion(
       const LLVMTypeConverter &converter, const AMD::TargetInfo &targetInfo,
       PatternBenefit benefit,
-      std::shared_ptr<DistributedCoordinateGroups> coordinateGroups)
+      std::shared_ptr<DistributedCoordinateGroups> coordinateGroups,
+      const AMD::MemDescBaseAlignments &memDescBaseAlignments)
       : ConvertOpToLLVMPattern<OpTy>(converter, benefit),
-        targetInfo(targetInfo), coordinateGroups(std::move(coordinateGroups)) {}
+        targetInfo(targetInfo), coordinateGroups(std::move(coordinateGroups)),
+        memDescBaseAlignments(memDescBaseAlignments) {}
   using OpAdaptor = typename OpTy::Adaptor;
 
   LogicalResult
@@ -522,6 +524,10 @@ public:
 
     auto dstLL = triton::gpu::toLinearLayout(dstTy);
     LinearLayout sharedLL = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
+    // `sharedLL` describes the backing allocation (one partition of it, for a
+    // partitioned layout), not just this view. Every unpadded offset the load
+    // can form, subview offset included, is below this span.
+    int32_t allocOffsetSpan = sharedLL.getInDimSize(str_attr("offset"));
     // A mixed-radix read is one radix-2 read per odd register value o,
     // starting at LDS element slabOffsets[o].
     SmallVector<int32_t> slabOffsets = {0};
@@ -596,12 +602,35 @@ public:
       return failure();
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    bool paddingRejectsEveryInst = true;
     for (const auto &ldsParams : ldsParamsVec) {
-      if (triton::gpu::isPaddedEncoding(srcTy.getEncoding()) &&
-          triton::gpu::getMinInterval(srcTy.getEncoding()) <
-              ldsParams.instBitWidth / bitWidth) {
-        continue;
+      // Each lane reads instBitWidth contiguous bits, which must not straddle
+      // a padding and must stay aligned to instBitWidth: every padding amount
+      // that can reach an accessed address has to be a multiple of
+      // instBitWidth. A pad first inserted at or past the end of the backing
+      // allocation adds zero to the offsets formed here, but the view that
+      // produced this descriptor may already have folded it into the base:
+      // memdesc_index of a later buffer does exactly that. Ignore such a pad
+      // only when the analysis proved the incoming base aligned. Loads the
+      // analysis never saw, including ones conversion creates, get no proof.
+      if (auto padded = triton::gpu::getPaddedEncoding(srcTy.getEncoding())) {
+        auto found = memDescBaseAlignments.find(op.getOperation());
+        int64_t baseAlignment =
+            found == memDescBaseAlignments.end() ? 1 : found->second;
+        auto incompatible = [&](auto intervalAndPadding) {
+          auto [interval, padding] = intervalAndPadding;
+          if (interval >= ldsParams.instBitWidth / bitWidth &&
+              (padding * bitWidth) % ldsParams.instBitWidth == 0)
+            return false;
+          return interval < static_cast<unsigned>(allocOffsetSpan) ||
+                 baseAlignment % (ldsParams.instBitWidth / 8) != 0;
+        };
+        if (llvm::any_of(
+                llvm::zip_equal(padded.getIntervals(), padded.getPaddings()),
+                incompatible))
+          continue;
       }
+      paddingRejectsEveryInst = false;
 
       SmallVector<Value> values;
       LogicalResult result = success();
@@ -630,12 +659,21 @@ public:
       rewriter.replaceOp(op, value);
       return success();
     }
+    // local_load falls back to the generic lowering, but the packed load has
+    // no other lowering, so say why it can't use ds_read_tr.
+    if constexpr (isPackedTransposed) {
+      if (paddingRejectsEveryInst)
+        return op.emitError(
+            "padded shared layout can split or misalign a ds_read_tr chunk, "
+            "and amdg.local_load_packed_transposed has no fallback lowering");
+    }
     return failure();
   }
 
 private:
   const AMD::TargetInfo &targetInfo;
   std::shared_ptr<DistributedCoordinateGroups> coordinateGroups;
+  const AMD::MemDescBaseAlignments &memDescBaseAlignments;
 };
 
 struct LocalAtomicScatterRMWOpConversion
@@ -2680,15 +2718,18 @@ void mlir::triton::AMD::populateMemoryOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     const TargetInfo &targetInfo, PatternBenefit benefit,
     std::shared_ptr<DistributedCoordinateGroups> coordinateGroups,
-    ScheduledMfmaLoweringState &scheduledMfmaState) {
+    ScheduledMfmaLoweringState &scheduledMfmaState,
+    const MemDescBaseAlignments &memDescBaseAlignments) {
   PatternBenefit transBenefit = PatternBenefit(benefit.getBenefit() + 1);
   PatternBenefit barrierBenefit = PatternBenefit(benefit.getBenefit() + 1);
 
   patterns.add<TransLocalLoadOpConversion<triton::gpu::LocalLoadOp>>(
-      typeConverter, targetInfo, transBenefit, coordinateGroups);
+      typeConverter, targetInfo, transBenefit, coordinateGroups,
+      memDescBaseAlignments);
   patterns.add<
       TransLocalLoadOpConversion<triton::amdgpu::LocalLoadPackedTransposedOp>>(
-      typeConverter, targetInfo, benefit, coordinateGroups);
+      typeConverter, targetInfo, benefit, coordinateGroups,
+      memDescBaseAlignments);
   patterns.add<LocalAtomicScatterRMWOpConversion>(typeConverter, targetInfo,
                                                   benefit.getBenefit() + 1);
   patterns.add<RematerializedRangeOpConversion>(typeConverter, targetInfo,

@@ -3605,8 +3605,8 @@ void printBlock(Block &block, llvm::raw_ostream &os,
               next[name.size()] == '_' &&
               std::all_of(next.begin() + name.size() + 1, next.end(),
                           [](char c) { return std::isdigit(c); });
-          StringRef rest = next.drop_front(name.size());
-          bool dotExpansion = next.starts_with(name) &&
+          StringRef rest = next;
+          bool dotExpansion = rest.consume_front(name) &&
                               (rest.consume_front("_shape_") ||
                                rest.consume_front("_stride_")) &&
                               !rest.empty() &&
