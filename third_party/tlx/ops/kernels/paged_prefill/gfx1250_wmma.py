@@ -22,6 +22,8 @@ import triton
 import triton.language as tl
 import triton.language.extra.tlx as tlx
 
+from ..._launch_plan import _buffers, Launch
+
 # Layout values include every field in the compilation cache key.
 WMMA_TWO = tl.constexpr(tlx.amd_wmma_layout([[1, 0]], instr_shape=(16, 16, 32)))
 WMMA_FOUR = tl.constexpr(tlx.amd_wmma_layout([[2, 0], [4, 0]], [[0, 1], [1, 0]], instr_shape=(16, 16, 32)))
@@ -753,21 +755,37 @@ def packed_prefill_kernel(Q, K, V, Tables, Out, CuQ, UsedK, NPAGES, TABLE_STRIDE
                           True, True, False, False, FACTOR, chunk, q_start, True, SHUFFLED, STAGED=STAGED)
 
 
-def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None, waves=1,
-                  staged=False):
+def _issue(planned):
+    # _execute discards what a launch returns, and launch_packed callers
+    # compare the compiled binary they get back.
+    return planned.kernel[planned.grid](*planned.args, **planned.kwargs)
+
+
+def _packed_launch(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None, waves=1,
+                   staged=False):
     kh = q.shape[1] // 8
     warps = (4 if bm >= 256 else 2) if warps is None else warps
     if warps not in (2, 4) or bm < 32 * (warps // 2)**2:
         raise ValueError("The explicit WMMA layouts need 32 rows per two waves or 128 rows per four waves")
-    return packed_prefill_kernel[(triton.cdiv(max_q * 8,
-                                              bm), kh, used_k.numel())](q, k, v, tables, out, cu_q, used_k, k.shape[0],
-                                                                        tables.stride(0), kh, window, bm, shuffled,
-                                                                        staged, num_warps=warps, waves_per_eu=waves,
-                                                                        reverse_local_assignment=True,
-                                                                        llvm_fn_attrs="amdgpu-sched-strategy=coexec")
+    return Launch(
+        kernel=packed_prefill_kernel,
+        grid=(triton.cdiv(max_q * 8, bm), kh, used_k.numel()),
+        args=(q, k, v, tables, out, cu_q, used_k, k.shape[0], tables.stride(0), kh, window, bm, shuffled, staged),
+        kwargs=dict(num_warps=warps, waves_per_eu=waves, reverse_local_assignment=True,
+                    llvm_fn_attrs="amdgpu-sched-strategy=coexec"),
+        buffers=_buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("tables", tables, "in"), ("out", out, "out"),
+                         ("cu_q", cu_q, "in"), ("used_k", used_k, "in")),
+    )
 
 
-def launch(
+def launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, *, window=0, bm=128, shuffled=False, warps=None, waves=1,
+                  staged=False):
+    return _issue(
+        _packed_launch(q, k, v, tables, out, cu_q, used_k, max_q, window=window, bm=bm, shuffled=shuffled, warps=warps,
+                       waves=waves, staged=staged))
+
+
+def _explicit_launch(
     q,
     k,
     v,
@@ -797,30 +815,43 @@ def launch(
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.
     window = 0 if window and sk <= window else window
-    return paged_prefill_kernel[(triton.cdiv(sq * group, bm), q_heads // group, b)](
-        q,
-        k,
-        v,
-        tables,
-        out,
-        sq,
-        sk,
-        k.shape[0],
-        k.shape[2],
-        tables.stride(0),
-        window,
-        bm,
-        group,
-        pipe,
-        pad,
-        split_mask,
-        reverse,
-        fixed,
-        deep,
-        staged,
-        num_warps=warps,
-        waves_per_eu=waves,
-        reverse_local_assignment=reverse_local_assignment,
-        enable_wmma_queuing=enable_wmma_queuing,
-        llvm_fn_attrs=llvm_fn_attrs,
+    return Launch(
+        kernel=paged_prefill_kernel,
+        grid=(triton.cdiv(sq * group, bm), q_heads // group, b),
+        args=(q, k, v, tables, out, sq, sk, k.shape[0], k.shape[2], tables.stride(0), window, bm, group, pipe, pad,
+              split_mask, reverse, fixed, deep, staged),
+        kwargs=dict(num_warps=warps, waves_per_eu=waves, reverse_local_assignment=reverse_local_assignment,
+                    enable_wmma_queuing=enable_wmma_queuing, llvm_fn_attrs=llvm_fn_attrs),
+        buffers=_buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("tables", tables, "in"), ("out", out, "out")),
     )
+
+
+def launch(
+    q,
+    k,
+    v,
+    tables,
+    out,
+    *,
+    sk=None,
+    window=0,
+    bm=64,
+    group=1,
+    pipe=False,
+    pad=0,
+    split_mask=False,
+    reverse=False,
+    warps=4,
+    waves=1,
+    fixed=False,
+    deep=False,
+    reverse_local_assignment=False,
+    enable_wmma_queuing=False,
+    llvm_fn_attrs="",
+    staged=False,
+):
+    return _issue(
+        _explicit_launch(q, k, v, tables, out, sk=sk, window=window, bm=bm, group=group, pipe=pipe, pad=pad,
+                         split_mask=split_mask, reverse=reverse, warps=warps, waves=waves, fixed=fixed, deep=deep,
+                         reverse_local_assignment=reverse_local_assignment, enable_wmma_queuing=enable_wmma_queuing,
+                         llvm_fn_attrs=llvm_fn_attrs, staged=staged))
