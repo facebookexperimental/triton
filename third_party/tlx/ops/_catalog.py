@@ -616,6 +616,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="tdm_grouped",
         impl="triton.tlx.ops.kernels.moe.gfx1250:moe",
+        launch_plan_impl="triton.tlx.ops.kernels.moe.gfx1250:_moe_launch_plan",
         dtypes=_BF16,
         # Tiles have no K/N tail; BLOCK_K, 256-wide N tiles and the TDM ring shrink when they do not divide K, I or H.
         accepts=lambda d: all(d[dim] > 0 and d[dim] % 128 == 0 for dim in ("K", "I", "H")),
@@ -739,6 +740,7 @@ CATALOG: tuple[OpSpec, ...] = (
         arch="gfx1250",
         variant="bf16x3_tdm_split_k",
         impl="triton.tlx.ops.kernels.router_gemm.gfx1250:router_gemm",
+        launch_plan_impl="triton.tlx.ops.kernels.router_gemm.gfx1250:_router_gemm_launch_plan",
         dtypes=_BF16,
         accepts=lambda d: d["E"] > 0 and d["E"] % 16 == 0 and d["K"] > 0 and d["K"] % 1024 == 0,
         requires=frozenset(),

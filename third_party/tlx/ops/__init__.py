@@ -205,7 +205,8 @@ def _check_single_config_space(op, space_name):
         raise InvalidInput(f"tlx.ops.{op} does not provide space={space_name!r}")
 
 
-# Launch plans. Five gfx1250 ops can be planned for a target the caller named
+# Launch plans. Gfx1250 ops with a catalog launch_plan_impl can be planned
+# for a target the caller named
 # (triton.language.extra.tlx.hw.target.explicit_target) instead of launched:
 # the private _<op>_launch_plan wrappers below run the public wrapper's own
 # validation and dispatch, then return the implementation's LaunchPlan. They
@@ -1149,22 +1150,8 @@ _MOE_MAX_LOCAL_EXPERTS = 512
 _MOE_MAX_FINALIZE_TILE = 1 << 16
 
 
-def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=None, post_norm_eps=1e-6,
-        post_norm_gain=0.0, out=None, space=None):
-    """Routed SiLU-gated mixture of experts over precomputed top-k routing. Forward only, bf16.
-
-    For each token ``t`` returns ``sum_k topk_weights[t, k] * f(y_k)`` where, for local expert
-    ``e = topk_ids[t, k] - expert_start``, ``y_k = (silu(x[t] @ w13[e, :I].T) * (x[t] @ w13[e, I:].T)) @ w2[e].T``.
-    ``f`` is the identity, or with ``post_norm_weight`` an RMSNorm without affine of
-    ``bf16((post_norm_weight + post_norm_gain) * y_k)``. Routes whose id falls outside
-    ``[expert_start, expert_start + E)`` belong to other expert-parallel ranks and contribute zero.
-
-    Shapes: ``x (T, K)``, ``topk_weights``/``topk_ids (T, topk)``, ``w13 (E, 2I, K)``, ``w2 (E, H, I)``,
-    ``post_norm_weight (H,)``; returns or fills ``out (T, H)``. ``K``, ``I`` and ``H`` must be positive multiples
-    of 128, ``E <= 512`` and ``next_pow2(topk) * next_pow2(H) <= 2**16``. Ids are never read on the host, so
-    the call is graph-capturable.
-    Only ``space="heuristic"`` is provided.
-    """
+def _moe_dispatch(x, topk_weights, topk_ids, w13, w2, *, expert_start, post_norm_weight, out, space, target=None):
+    """``moe`` validation and dispatch, shared by the op and its launch plan."""
     import torch
 
     tensors = (x, topk_weights, topk_ids, w13, w2)
@@ -1209,15 +1196,48 @@ def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=
     if any(t.device != x.device for t in (*tensors, *extra)):
         raise InvalidInput("tlx.ops.moe expects all tensors on one device")
 
+    _check_explicit_target(target, (*tensors, *extra))
     space_name, invariance = _normalize_space_arg("moe", space)
     _check_single_config_space("moe", space_name)
-    fn, spec = impl_for("moe", device=x.device)
+    fn, spec = impl_for("moe", device=x.device) if target is None else impl_for("moe", target=target)
     check_inputs(spec, dtype=x.dtype, K=K, I=I, H=H)
     check_backward(spec, *tensors, *extra)
     _check_enforced("moe", spec, invariance)
+    return fn, spec
+
+
+def moe(x, topk_weights, topk_ids, w13, w2, *, expert_start=0, post_norm_weight=None, post_norm_eps=1e-6,
+        post_norm_gain=0.0, out=None, space=None):
+    """Routed SiLU-gated mixture of experts over precomputed top-k routing. Forward only, bf16.
+
+    For each token ``t`` returns ``sum_k topk_weights[t, k] * f(y_k)`` where, for local expert
+    ``e = topk_ids[t, k] - expert_start``, ``y_k = (silu(x[t] @ w13[e, :I].T) * (x[t] @ w13[e, I:].T)) @ w2[e].T``.
+    ``f`` is the identity, or with ``post_norm_weight`` an RMSNorm without affine of
+    ``bf16((post_norm_weight + post_norm_gain) * y_k)``. Routes whose id falls outside
+    ``[expert_start, expert_start + E)`` belong to other expert-parallel ranks and contribute zero.
+
+    Shapes: ``x (T, K)``, ``topk_weights``/``topk_ids (T, topk)``, ``w13 (E, 2I, K)``, ``w2 (E, H, I)``,
+    ``post_norm_weight (H,)``; returns or fills ``out (T, H)``. ``K``, ``I`` and ``H`` must be positive multiples
+    of 128, ``E <= 512`` and ``next_pow2(topk) * next_pow2(H) <= 2**16``. Ids are never read on the host, so
+    the call is graph-capturable.
+    Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    fn, _ = _moe_dispatch(x, topk_weights, topk_ids, w13, w2, expert_start=expert_start,
+                          post_norm_weight=post_norm_weight, out=out, space=space)
     with torch.cuda.device(x.device):
         return fn(x, topk_weights, topk_ids, w13, w2, expert_start, post_norm_weight, post_norm_eps, post_norm_gain,
                   out)
+
+
+def _moe_launch_plan(x, topk_weights, topk_ids, w13, w2, *, target, expert_start=0, post_norm_weight=None,
+                     post_norm_eps=1e-6, post_norm_gain=0.0, out=None, space=None):
+    """The ``LaunchPlan`` for ``moe`` on an explicit target; CPU tensors."""
+    _, spec = _moe_dispatch(x, topk_weights, topk_ids, w13, w2, expert_start=expert_start,
+                            post_norm_weight=post_norm_weight, out=out, space=space, target=target)
+    return _launch_plan_impl(spec)(x, topk_weights, topk_ids, w13, w2, expert_start, post_norm_weight, post_norm_eps,
+                                   post_norm_gain, out, target=target)
 
 
 def moe_nvfp4(*, topk_ids, hidden_states, hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights,
@@ -2242,18 +2262,8 @@ def mm_all_reduce_norm_residual_norm(x, weight, stream, workspace, *, post_weigh
                   timeout_s=timeout_s, trap=bool(trap), route=route)
 
 
-def router_gemm(x, weight, *, out=None, space=None):
-    """MoE router logits in fp32: ``x.float() @ weight.T`` for a bf16 ``x`` and an fp32 ``weight``. Forward only.
-
-    Every product is exact (each fp32 weight element is the exact sum of three bf16 values, multiplied by the bf16
-    ``x`` on bf16 matrix cores) and accumulated in fp32, so the logits match an fp32 GEMM on the upcast ``x`` up to
-    the order of the fp32 additions, which depends on the token count's bucket. Pass the bf16 hidden states, not
-    their fp32 upcast; the weight stays fp32 and may be updated in place.
-
-    Shapes: ``x (T, K)`` bf16 with unit column stride, ``weight (E, K)`` fp32 contiguous; returns or fills
-    ``out (T, E)`` fp32 contiguous. ``E`` must be a multiple of 16 and ``K`` a multiple of 1024.
-    Only ``space="heuristic"`` is provided.
-    """
+def _router_gemm_dispatch(x, weight, *, out, space, target=None):
+    """``router_gemm`` validation and dispatch, shared by the op and its launch plan."""
     import torch
 
     if not isinstance(x, torch.Tensor) or not isinstance(weight, torch.Tensor):
@@ -2279,14 +2289,39 @@ def router_gemm(x, weight, *, out=None, space=None):
     if any(t.device != x.device for t in tensors):
         raise InvalidInput("tlx.ops.router_gemm expects all tensors on one device")
 
+    _check_explicit_target(target, tensors)
     space_name, invariance = _normalize_space_arg("router_gemm", space)
     _check_single_config_space("router_gemm", space_name)
-    fn, spec = impl_for("router_gemm", device=x.device)
+    fn, spec = impl_for("router_gemm", device=x.device) if target is None else impl_for("router_gemm", target=target)
     check_inputs(spec, dtype=x.dtype, E=E, K=K)
     check_backward(spec, *tensors)
     _check_enforced("router_gemm", spec, invariance)
+    return fn, spec
+
+
+def router_gemm(x, weight, *, out=None, space=None):
+    """MoE router logits in fp32: ``x.float() @ weight.T`` for a bf16 ``x`` and an fp32 ``weight``. Forward only.
+
+    Every product is exact (each fp32 weight element is the exact sum of three bf16 values, multiplied by the bf16
+    ``x`` on bf16 matrix cores) and accumulated in fp32, so the logits match an fp32 GEMM on the upcast ``x`` up to
+    the order of the fp32 additions, which depends on the token count's bucket. Pass the bf16 hidden states, not
+    their fp32 upcast; the weight stays fp32 and may be updated in place.
+
+    Shapes: ``x (T, K)`` bf16 with unit column stride, ``weight (E, K)`` fp32 contiguous; returns or fills
+    ``out (T, E)`` fp32 contiguous. ``E`` must be a multiple of 16 and ``K`` a multiple of 1024.
+    Only ``space="heuristic"`` is provided.
+    """
+    import torch
+
+    fn, _ = _router_gemm_dispatch(x, weight, out=out, space=space)
     with torch.cuda.device(x.device):
         return fn(x, weight, out)
+
+
+def _router_gemm_launch_plan(x, weight, *, target, out=None, space=None):
+    """The ``LaunchPlan`` for ``router_gemm`` on an explicit target; CPU tensors."""
+    _, spec = _router_gemm_dispatch(x, weight, out=out, space=space, target=target)
+    return _launch_plan_impl(spec)(x, weight, out, target=target)
 
 
 def moe_router_topk_align(x, weight, correction_bias, topk=8, *, num_local_experts, local_expert_start=0, block_m,

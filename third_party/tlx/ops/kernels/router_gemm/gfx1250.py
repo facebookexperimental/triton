@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import tlx
 
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
 from . import gfx950 as _kernels
 
 GEMV_MAX_TOKENS = 9
@@ -162,101 +163,80 @@ def _tdm_tile_kernel(
     tl.store(P + out_rows[:, None] * N + offs_n[None, :], acc, mask=m_mask[:, None])
 
 
-def router_gemm(x, weight, out):
+def _tile_launch(x, weight, dest, dest_name, grid, config, k_per_split, row64, use_tdm):
+    """The split-K tile launch, TDM or pointer loads, writing ``dest``."""
+    T, K = x.shape
+    E = weight.shape[0]
+    block_m, block_n, block_k, _, num_warps, num_stages = config
+    args = (x, weight, dest, T, x.stride(0), E, K, k_per_split, block_m, block_n, block_k, row64)
+    if not use_tdm:
+        args = (*args, 0)
+    return Launch(
+        kernel=_tdm_tile_kernel if use_tdm else _kernels._mfma_kernel,
+        grid=grid,
+        args=args,
+        kwargs=dict(num_warps=num_warps, num_stages=num_stages),
+        buffers=_buffers(("x", x, "in"), ("weight", weight, "in"), (dest_name, dest, "out")),
+    )
+
+
+def _router_gemm_launch_plan(x, weight, out=None, *, target=None):
+    """The launches ``router_gemm`` makes: the GEMV, or the split-K tile
+    kernel and its partials reduce.
+
+    The config comes from the shapes alone, so no device query hides
+    here and an explicit target's CU count changes nothing. TDM versus
+    pointer loads still reads the tensors' alignment, exactly as the live
+    call does: a compile-only caller that hands over aligned CPU tensors
+    plans the TDM kernel its fresh device allocations would run, and a
+    misaligned view plans the fallback. No tokens launches nothing, and the
+    plan still carries the output it allocated.
+    """
+    _check_explicit_target(target, (x, weight, out), arch="gfx1250")
     T, K = x.shape
     E = weight.shape[0]
     if out is None:
         out = torch.empty(T, E, device=x.device, dtype=torch.float32)
+    buffers = _buffers(("x", x, "in"), ("weight", weight, "in"), ("out", out, "out"))
     if T == 0:
-        return out
+        return LaunchPlan((), out, buffers)
     row64 = (T - 1) * x.stride(0) + K >= _kernels.INT32_OFFSETS
     if T <= GEMV_MAX_TOKENS:
         block_n, block_k, num_warps = gemv_config(T, E, K)
-        _kernels._gemv_kernel[(E // block_n, T)](x, weight, out, x.stride(0), E, K, block_n, block_k, row64,
-                                                 num_warps=num_warps)
-        return out
+        launch = Launch(
+            kernel=_kernels._gemv_kernel,
+            grid=(E // block_n, T),
+            args=(x, weight, out, x.stride(0), E, K, block_n, block_k, row64),
+            kwargs=dict(num_warps=num_warps),
+            buffers=buffers,
+        )
+        return LaunchPlan((launch, ), out, buffers)
     # TDM descriptors require 16-byte-aligned bases and strides; fall back to
     # pointer loads (the gfx950 kernel) when that is not satisfied.
     use_tdm = (x.stride(1) == 1 and x.data_ptr() % 16 == 0 and x.stride(0) % 8 == 0 and weight.stride(1) == 1
                and weight.data_ptr() % 16 == 0 and weight.stride(0) % 4 == 0)
-    block_m, block_n, block_k, splits, num_warps, num_stages = mfma_config(T, E, K)
+    config = mfma_config(T, E, K)
+    block_m, block_n, _, splits, _, _ = config
     grid = (E // block_n, splits, triton.cdiv(T, block_m))
     if splits == 1:
-        if use_tdm:
-            _tdm_tile_kernel[grid](
-                x,
-                weight,
-                out,
-                T,
-                x.stride(0),
-                E,
-                K,
-                K,
-                block_m,
-                block_n,
-                block_k,
-                row64,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-        else:
-            _kernels._mfma_kernel[grid](
-                x,
-                weight,
-                out,
-                T,
-                x.stride(0),
-                E,
-                K,
-                K,
-                block_m,
-                block_n,
-                block_k,
-                row64,
-                0,
-                num_warps=num_warps,
-                num_stages=num_stages,
-            )
-        return out
+        return LaunchPlan((_tile_launch(x, weight, out, "out", grid, config, K, row64, use_tdm), ), out, buffers)
     partials = torch.empty(splits, T, E, device=x.device, dtype=torch.float32)
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
-    if use_tdm:
-        _tdm_tile_kernel[grid](
-            x,
-            weight,
-            partials,
-            T,
-            x.stride(0),
-            E,
-            K,
-            K // splits,
-            block_m,
-            block_n,
-            block_k,
-            row64,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-    else:
-        _kernels._mfma_kernel[grid](
-            x,
-            weight,
-            partials,
-            T,
-            x.stride(0),
-            E,
-            K,
-            K // splits,
-            block_m,
-            block_n,
-            block_k,
-            row64,
-            0,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+    tile = _tile_launch(x, weight, partials, "partials", grid, config, K // splits, row64, use_tdm)
     block = 1024
     row64 = row64 or splits * T * E >= _kernels.INT32_OFFSETS
-    _kernels._reduce_splits_kernel[(triton.cdiv(T * E, block), )](partials, out, T * E, splits, block, row64,
-                                                                  num_warps=4)
-    return out
+    reduce = Launch(
+        kernel=_kernels._reduce_splits_kernel,
+        grid=(triton.cdiv(T * E, block), ),
+        args=(partials, out, T * E, splits, block, row64),
+        kwargs=dict(num_warps=4),
+        buffers=_buffers(("partials", partials, "in"), ("out", out, "out")),
+    )
+    buffers = (*buffers[:2], *_buffers(("partials", partials, "intermediate")), buffers[2])
+    return LaunchPlan((tile, reduce), out, buffers)
+
+
+def router_gemm(x, weight, out):
+    plan = _router_gemm_launch_plan(x, weight, out)
+    _execute(plan)
+    return plan.outputs
