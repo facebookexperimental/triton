@@ -15,10 +15,12 @@ import torch
 from triton.language.extra.tlx.hw.target import explicit_target, target_for_device
 from triton.tlx.ops import _catalog, InvalidInput, UnsupportedOp
 from triton.tlx.ops import (_flash_attn_launch_plan, _flash_attn_mxfp8_launch_plan, _grouped_gemm_launch_plan,
-                            _mm_mxfp_launch_plan, _paged_attention_decode_launch_plan)
+                            _mm_mxfp_launch_plan, _moe_launch_plan, _paged_attention_decode_launch_plan,
+                            _router_gemm_launch_plan)
 from triton.tlx.ops._catalog import impl_for
 from triton.tlx.ops.kernels.flash_attn.gfx1250 import _attn_fwd_tdm_pipelined_launch_plan
 from triton.tlx.ops.kernels.flash_attn_mxfp8 import gfx1250 as mxfp8
+from triton.tlx.ops.kernels.moe.gfx1250 import _moe_launch_plan as _moe_kernel_plan, pick_config as _moe_pick_config
 
 # Test inputs, not a claim about a real part: parts and partitions report
 # different CU counts, which is why explicit_target makes the caller supply one.
@@ -110,6 +112,27 @@ def _paged_fp8(lengths, query_length=1, *, q_heads=16, kv_heads=2, dim=64, page=
     if fp8_query:
         scales["q_descale"] = torch.ones(q_heads)
     return (query, *caches, torch.tensor(lengths, dtype=torch.int32), table), scales
+
+
+def _moe(tokens=40, k=256, i=256, h=384, experts=8, topk=4, norm=True):
+    tensors = (
+        torch.empty((tokens, k), dtype=torch.bfloat16),
+        torch.full((tokens, topk), 1.0 / topk),
+        torch.zeros((tokens, topk), dtype=torch.int32),
+        torch.empty((experts, 2 * i, k), dtype=torch.bfloat16),
+        torch.empty((experts, h, i), dtype=torch.bfloat16),
+    )
+    return tensors, torch.empty(h, dtype=torch.bfloat16) if norm else None
+
+
+def _assert_declared(test, plan):
+    """Every direct tensor argument is declared once, and no tensor takes two slots."""
+    for launch in plan.launches:
+        test.assertIsInstance(launch.grid, tuple)
+        arguments = [value for value in (*launch.args, *launch.kwargs.values()) if isinstance(value, torch.Tensor)]
+        test.assertEqual(len({id(tensor) for tensor in arguments}), len(arguments))
+        test.assertEqual({id(tensor) for tensor in arguments}, {id(buffer.tensor) for buffer in launch.buffers})
+        test.assertEqual(len(launch.buffers), len(arguments))
 
 
 class ExplicitTargetTest(unittest.TestCase):
@@ -298,6 +321,83 @@ class LaunchPlanTest(unittest.TestCase):
         self.assertIn("q_scale", [buffer.name for buffer in unsplit.buffers])
         return batched, unsplit
 
+    def test_router_gemm(self):
+        gemv = _router_gemm_launch_plan(torch.empty((1, 1024), dtype=torch.bfloat16), torch.empty((128, 1024)),
+                                        target=TARGET)
+        (launch, ) = gemv.launches
+        self.assertEqual(launch.kernel.__name__, "_gemv_kernel")
+        self.assertIs(gemv.outputs, launch.args[2])
+
+        x, weight = torch.empty((33, 4096), dtype=torch.bfloat16), torch.empty((128, 4096))
+        plan = _router_gemm_launch_plan(x, weight, target=TARGET, space="heuristic")
+        self.assertEqual([launch.kernel.__name__ for launch in plan.launches],
+                         ["_tdm_tile_kernel", "_reduce_splits_kernel"])
+        self.assertEqual([(buffer.name, buffer.role) for buffer in plan.buffers], [("x", "in"), ("weight", "in"),
+                                                                                   ("partials", "intermediate"),
+                                                                                   ("out", "out")])
+        partials = plan.buffers[2].tensor
+        self.assertIs(partials, plan.launches[0].args[2])
+        self.assertIs(partials, plan.launches[1].args[0])
+        self.assertIs(plan.outputs, plan.launches[1].args[1])
+        _assert_declared(self, plan)
+
+        # A misaligned view takes the pointer-load fallback, as the live call does.
+        flat = torch.empty(x.numel() + 1, dtype=x.dtype)
+        fallback = _router_gemm_launch_plan(flat[1:].reshape(x.shape), weight, target=TARGET)
+        self.assertEqual(fallback.launches[0].kernel.__name__, "_mfma_kernel")
+        empty = _router_gemm_launch_plan(torch.empty((0, 4096), dtype=torch.bfloat16), weight, target=TARGET)
+        self.assertEqual(empty.launches, ())
+        self.assertEqual(tuple(empty.outputs.shape), (0, 128))
+        with self.assertRaises(InvalidInput):
+            _router_gemm_launch_plan(x, weight, target=TARGET, space="full")
+        return gemv, plan
+
+    def test_moe(self):
+        tensors, norm = _moe()
+        plan = _moe_launch_plan(*tensors, target=TARGET, expert_start=8, post_norm_weight=norm, space="heuristic")
+        self.assertEqual([launch.kernel.__name__ for launch in plan.launches], [
+            "_route_count_kernel", "_tile_map_kernel", "_place_rows_kernel", "_bf16_grouped_kernel",
+            "_bf16_grouped_kernel", "_finalize_kernel"
+        ])
+        _assert_declared(self, plan)
+        buffers = {buffer.name: buffer for buffer in plan.buffers}
+        self.assertEqual(
+            [name for name, buffer in buffers.items() if buffer.role == "intermediate"],
+            ["pos", "split_sizes", "group_base", "tile_meta0", "tile_meta1", "tile_count", "order", "xs", "inter", "y"])
+        # The routing metadata is device output: the plan carries the buffers
+        # as the launcher allocated them, counts zeroed and the rest empty.
+        self.assertEqual(buffers["split_sizes"].tensor.tolist(), [0] * 8)
+        self.assertIs(plan.outputs, plan.launches[-1].args[4])
+        self.assertIs(buffers["post_norm_weight"].tensor, norm)
+        # H > K here, so stage 2 gets its own output; at H <= K it reuses xs.
+        self.assertNotEqual(buffers["y"].tensor.data_ptr(), buffers["xs"].tensor.data_ptr())
+        tensors, _ = _moe(k=384, h=256, norm=False)
+        reused = _moe_launch_plan(*tensors, target=TARGET)
+        _assert_declared(self, reused)
+        buffers = {buffer.name: buffer for buffer in reused.buffers}
+        self.assertEqual(buffers["y"].tensor.data_ptr(), buffers["xs"].tensor.data_ptr())
+        # Without a post-norm the finalize's weight argument is a tensor the
+        # kernel never reads, not out a second time.
+        self.assertIsNot(reused.launches[-1].args[1], reused.outputs)
+        self.assertEqual(reused.launches[-1].args[1].numel(), 1)
+
+        # Stages with different BLOCK_M get a tile map each, named apart.
+        tensors, norm = _moe()
+        cfg = dict(_moe_pick_config(40), stage2=dict(BLOCK_M=32))
+        two_maps = _moe_kernel_plan(*tensors, 8, norm, cfg=cfg, target=TARGET)
+        self.assertEqual([launch.kernel.__name__ for launch in two_maps.launches].count("_tile_map_kernel"), 2)
+        self.assertIn("stage2_tile_meta0", [buffer.name for buffer in two_maps.buffers])
+        _assert_declared(self, two_maps)
+
+        tensors, norm = _moe(tokens=0)
+        empty = _moe_launch_plan(*tensors, target=TARGET, post_norm_weight=norm)
+        self.assertEqual(empty.launches, ())
+        self.assertEqual(tuple(empty.outputs.shape), (0, 384))
+        tensors, _ = _moe()
+        with self.assertRaises(InvalidInput):
+            _moe_launch_plan(*tensors, target=TARGET, space="full")
+        return plan
+
     def test_refusals(self):
         q, k, v = _attention()
         meta = tuple(tensor.to("meta") for tensor in (q, k, v))
@@ -310,6 +410,14 @@ class LaunchPlanTest(unittest.TestCase):
             _flash_attn_launch_plan(q, k, v, target=gfx950)
         with self.assertRaises(InvalidInput):
             _attn_fwd_tdm_pipelined_launch_plan(q, k, v, 0.1, target=gfx950)
+        # gfx950 has both MoE ops and neither launch plan, so the catalog
+        # refusal names what's missing rather than planning the other arch.
+        with self.assertRaises(UnsupportedOp):
+            _router_gemm_launch_plan(torch.empty((1, 1024), dtype=torch.bfloat16), torch.empty((128, 1024)),
+                                     target=gfx950)
+        tensors, _ = _moe()
+        with self.assertRaises(UnsupportedOp):
+            _moe_launch_plan(*tensors, target=gfx950)
 
     def _assert_plans_compile(self, plans):
         for name, plan in plans.items():
@@ -336,6 +444,23 @@ class LaunchPlanTest(unittest.TestCase):
             "flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches(),
         }
         self._assert_plans_compile(plans)
+
+    # Separate methods, not more rows above: a CPU compile per launch is the
+    # expensive part, and one method's timeout shouldn't cover six ops.
+    def test_router_gemm_plan_compiles_for_gfx1250(self):
+        for plan in self.test_router_gemm():
+            for index, launch in enumerate(plan.launches):
+                with self.subTest(kernel=launch.kernel.__name__, launch=index):
+                    compiled = _compile(launch)
+                    self.assertEqual(compiled.metadata.target.arch, "gfx1250")
+                    self.assertIn("amdgpu_kernel", compiled.asm["llir"])
+
+    def test_moe_plan_compiles_for_gfx1250(self):
+        for index, launch in enumerate(self.test_moe().launches):
+            with self.subTest(kernel=launch.kernel.__name__, launch=index):
+                compiled = _compile(launch)
+                self.assertEqual(compiled.metadata.target.arch, "gfx1250")
+                self.assertIn("amdgpu_kernel", compiled.asm["llir"])
 
 
 class TutorialLaunchPlanTest(unittest.TestCase):
