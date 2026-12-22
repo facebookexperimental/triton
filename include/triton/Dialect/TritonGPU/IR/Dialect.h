@@ -63,6 +63,9 @@ constexpr static char AttrClusterDimZ[] = "ttg.cluster-dim-z";
 constexpr static char AttrSingleWarpSpecializeName[] =
     "ttg.single-warp-specialize";
 
+// Minimum per-thread allocation accepted by setmaxnreg.
+constexpr int kMinWarpSpecializeRegisters = 24;
+
 // Find the contextual number of warps on which this operation is executed.
 int lookupNumWarps(Operation *op);
 int lookupNumWarps(Region *region);

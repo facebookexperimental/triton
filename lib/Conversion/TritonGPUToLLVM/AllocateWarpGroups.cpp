@@ -18,7 +18,7 @@ using namespace mlir;
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 
-constexpr int32_t kMinRegisters = 24;
+constexpr int32_t kMinRegisters = kMinWarpSpecializeRegisters;
 constexpr int32_t kMinRegistersForAssertOrPrint = 32;
 
 static bool regionUsesAssertOrPrint(Region &region) {
@@ -112,7 +112,7 @@ static void padToMaxWarpGroups(WarpSpecializeOp op, int numExtraWarpGroups) {
   // a real partition requesting >= 24 (the warp group's request is the max over
   // its members); when it does not, the illegal value reaches `setmaxregister`
   // and lowering fails the verifier.
-  constexpr int32_t kMinLegalRegisters = 24;
+  constexpr int32_t kMinLegalRegisters = kMinWarpSpecializeRegisters;
   if (auto reqRegs = op.getRequestedRegisters()) {
     SmallVector<int32_t> newReqRegs(*reqRegs);
     newReqRegs.append(paddingPartitionSizes.size(), kMinLegalRegisters);

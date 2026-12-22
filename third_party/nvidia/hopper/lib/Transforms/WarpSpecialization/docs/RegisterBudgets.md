@@ -125,8 +125,9 @@ multiple of 8. It emits nothing when the value does not change.
 - `getContextualMaxNReg` limits TMEM load/store message width (`tcgen05.ld` /
   `tcgen05.st`) to the smallest of these:
   - 256;
-  - the enclosing partition's `actualRegisters` (or `requestedRegisters`)
-    entry;
+  - the enclosing partition's `actualRegisters` (or `requestedRegisters`) entry,
+    using the allocator's minimum for an unresolved share when the operation has
+    a non-power-of-two tensor operand or result;
   - the module `ttg.maxnreg`.
 
   The lowering uses at most half of that limit for one message.
