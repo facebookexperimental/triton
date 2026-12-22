@@ -612,6 +612,7 @@ public:
     auto newOp = WarpSpecializeOp::create(rewriter, op.getLoc(), newResultTypes,
                                           op.getPartitionNumWarps(),
                                           op.getPartitionRegions().size());
+    newOp.setPartitionNumReplicasAttr(op.getPartitionNumReplicasAttr());
 
     // Update the operands and types.
     newOp->setOperands(adaptor.getOperands());
@@ -696,6 +697,8 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       TritonJoinOpPattern,
       TritonSplitOpPattern,
       GenericOpPattern<triton::ClampFOp>,
+      GenericOpPattern<triton::FpSanBarrierOp>,
+      GenericOpPattern<triton::FpSanHomomorphicCastOp>,
       GenericOpPattern<triton::PreciseSqrtOp>,
       GenericOpPattern<triton::PreciseDivFOp>,
       GenericOpPattern<triton::ApproxDivFOp>,

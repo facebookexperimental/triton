@@ -44,6 +44,48 @@ Value emitCtaMulticastMaskIfSupported(RewriterBase &rewriter, Location loc,
       rewriter, loc, ctaId, layout, targetInfo.getMaxMulticastMaskPopcount());
 }
 
+// Returns the shared memory base of a TDM access, i.e. the allocation base
+// advanced by the subview's offset. TDM lowerings pad the offsets they add to
+// this base, so the subview's offset is padded separately, which is exact
+// because the memdesc_subslice verifier keeps it bitwise disjoint from them.
+Value getTDMSharedMemoryBase(Location loc, RewriterBase &rewriter,
+                             const LLVM::SharedMemoryObject &smemObj,
+                             MemDescType memDescTy) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value offset = smemObj.getShmemOffset(loc, rewriter, memDescTy);
+  offset =
+      applyPadding(loc, rewriter, offset,
+                   getPaddedSharedShifts(memDescTy.getEncoding(),
+                                         memDescTy.getElementTypeBitWidth(),
+                                         /*offsetInBytes=*/false));
+  Value base = smemObj.getBase();
+  return b.gep(base.getType(), smemObj.getBaseElemType(), base, offset);
+}
+
+// Partitioned layouts take one base per partition; the TDM verifiers reject
+// subviews of them.
+SmallVector<Value>
+getTDMSharedMemoryBases(Location loc, RewriterBase &rewriter,
+                        const LLVM::SharedMemoryObject &smemObj,
+                        MemDescType memDescTy) {
+  if (isa<PartitionedSharedEncodingAttr>(memDescTy.getEncoding()))
+    return llvm::to_vector(smemObj.getBases());
+  return {getTDMSharedMemoryBase(loc, rewriter, smemObj, memDescTy)};
+}
+
+// TDM addresses shared memory through the layout of the whole allocation, with
+// one dimension per descriptor dimension. Restore leading unit dimensions for
+// rank-reducing accesses. The verifiers require pipeline buffers to be selected
+// before the transfer.
+triton::LinearLayout getTDMSharedLayout(MemDescType memDescTy, int rank) {
+  triton::LinearLayout layout = toLinearLayoutIgnoringPadding(memDescTy);
+  assert(layout.getNumOutDims() <= rank &&
+         "TDM verifiers reject allocations of higher rank than the descriptor");
+  SmallVector<int64_t> shape(rank - layout.getNumOutDims(), 1);
+  llvm::append_range(shape, layout.getOutDimSizes());
+  return triton::reshapeLayout(memDescTy.getContext(), layout, shape);
+}
+
 std::optional<const char *> getAMDGPUMemScopeStr(MemSyncScope scope) {
   switch (scope) {
   case MemSyncScope::GPU:
@@ -263,6 +305,48 @@ Value getResourceDescriptor(LLVM::AMD::BufferEmitter &bufferEmitter, Value base,
                                                 /*numRecords=*/Value());
 }
 
+// A contiguity requirement says that each group of `contiguity` consecutive
+// registers addresses contiguous elements. A kernel that chooses its register
+// layout can guarantee that for registers that are not neighbours in the
+// tensor (e.g. swizzled physical offsets in a linear layout); the TLX frontend
+// marks that provenance, because the encoding alone does not carry it -- the
+// compiler also chooses linear, slice, MFMA and dot-operand layouts. Every
+// unmarked layout must itself hold that many contiguous elements per thread
+// along its fastest dimension. Narrowing the requirement to the layout would
+// not be a safe fallback: if the layout does not establish the promised
+// register groups, a narrower group above one need not address contiguous
+// elements either.
+static LogicalResult checkContiguityRequirement(Operation *op,
+                                                unsigned contiguity,
+                                                Type tensorType) {
+  auto tensorTy = cast<RankedTensorType>(tensorType);
+  if (op->hasAttr("tlx.explicit_layout_contiguity") ||
+      !isa_and_nonnull<triton::gpu::DistributedEncodingTrait>(
+          tensorTy.getEncoding()))
+    return success();
+  auto order = triton::gpu::getOrder(tensorTy);
+  auto contigPerThread = triton::gpu::getContigPerThread(tensorTy);
+  assert(!order.empty() && order.front() < contigPerThread.size());
+  unsigned layoutContiguity = contigPerThread[order.front()];
+  if (contiguity <= layoutContiguity)
+    return success();
+  return op->emitOpError()
+         << "contiguity " << contiguity << " exceeds the layout's contiguity "
+         << layoutContiguity << " along its fastest dimension (layout "
+         << tensorTy.getEncoding() << "); reduce contiguity to "
+         << layoutContiguity
+         << " or pin a compatible layout with tlx.require_layout";
+}
+
+static FailureOr<unsigned> applyContiguityRequirement(Operation *op,
+                                                      unsigned vec,
+                                                      unsigned contiguity,
+                                                      Type tensorType) {
+  if (failed(checkContiguityRequirement(op, contiguity, tensorType)))
+    return failure();
+  return std::max(vec, contiguity);
+}
+
 struct LoadStoreConversionBase {
   explicit LoadStoreConversionBase(const AMD::TargetInfo &targetInfo,
                                    ModuleAxisInfoAnalysis &axisAnalysisPass)
@@ -436,6 +520,12 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
                           MemDescType flatTy, Value llDst, Type resElemTy,
                           unsigned vec) const {
     auto loc = op->getLoc();
+    // Flattening loses the swizzle bits that a view origin can set.
+    auto originSpan = SharedMemoryObject::getMaskSpanOffsets(swizzledTy);
+    if (originSpan & (llvm::PowerOf2Ceil(vec) - 1))
+      return emitError(loc, "direct copy to or from LDS is not supported: the "
+                            "view origin can split a vector");
+
     TritonLLVMOpBuilder b(loc, rewriter);
 
     // Create regToShared layout for the swizzled and flat encoding
@@ -606,6 +696,11 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
         triton::gpu::toLinearLayoutIgnoringPadding(sharedTy);
     auto maskSpanAffineOffset =
         SharedMemoryObject::getMaskSpanOffsets(sharedTy);
+    // Reject a runtime view origin that can split a vector: the caller has
+    // already laid out the lanes for `vec`.
+    if (maskSpanAffineOffset & (llvm::PowerOf2Ceil(vec) - 1))
+      return emitError(loc, "direct copy to or from LDS is not supported: the "
+                            "view origin can split a vector");
 
     // A mixed-radix copy is one radix-2 copy per odd register value o,
     // starting at LDS element slabOffsets[o].
@@ -874,8 +969,11 @@ struct BufferLoadOpConversion
     Type ptrType = getPointerTypeWithShape(ptr, offset);
     unsigned numElems = getTotalElemsPerThread(ptrType);
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // Get the offset
     SmallVector<Value> offsetElems =
@@ -1023,8 +1121,11 @@ struct BufferLoadToLocalOpConversion
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
     auto dstEnc = dstTy.getEncoding();
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     if (failed(checkCanLoadDirectToLDS(op, ptrType, dstEnc,
                                        dstTy.getAllocShape(), vec, vecInfo)))
@@ -1145,6 +1246,8 @@ struct BufferLoadToLocalOpConversion
         if (targetInfo.requiresAliasInfoForAsyncOps())
           AMD::addAsyncCopyAliasScope(bufferLoadToLds);
 
+        if (targetInfo.isCounterPaddingEnabled())
+          LLVM::AMD::addBalanceWaitsAttr(bufferLoadToLds);
         rewriter.setInsertionPointToStart(afterLoadBlock);
 
         // The `other` values are written for masked-out lanes, so this store
@@ -1197,7 +1300,8 @@ struct AsyncCopyGlobalToLocalOpConversion
               triton::getNpotAsyncCopyUnsupportedReason(op, *ll))
         return op.emitError(*reason);
     if (op.getIsVolatile())
-      return failure();
+      return op.emitError(
+          "volatile async copy to local is not supported on AMD targets");
     // Global loads to LDS encode their cache bits like buffer loads.
     auto aux = LLVM::AMD::getBufferLoadStoreCtrlBits(
         op, op.getCachePolicyAttr(), /*scope=*/std::nullopt, /*isLoad=*/true,
@@ -1232,8 +1336,11 @@ struct AsyncCopyGlobalToLocalOpConversion
       otherElems = unpackTensorElements(loc, adaptor.getOther(), rewriter,
                                         op.getOther().getType());
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, op.getContiguity(), srcTy);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     if (failed(checkCanLoadDirectToLDS(op, srcTy, dstEnc, dstTy.getAllocShape(),
                                        vec, vecInfo)))
@@ -1317,6 +1424,10 @@ struct AsyncCopyGlobalToLocalOpConversion
         emitAsyncLoad(rewriter, loc, targetInfo, vecBits, srcElem, shmemAddr,
                       *aux, multicastMask);
 
+        if (targetInfo.isCounterPaddingEnabled())
+          for (auto asyncLoad :
+               loadBlock->getOps<ROCDL::GlobalLoadAsyncLDSOp>())
+            LLVM::AMD::addBalanceWaitsAttr(asyncLoad);
         rewriter.setInsertionPointToStart(afterLoadBlock);
       }
 
@@ -1441,8 +1552,11 @@ struct AsyncCopyLocalToGlobalOpConversion
     auto dstElems = unpackTensorElements(loc, adaptor.getDst(), rewriter,
                                          op.getDst().getType());
 
-    // If the op has a contiguity hint use it to increase the vector size.
-    vec = std::max(vec, op.getContiguity());
+    FailureOr<unsigned> maybeVec = applyContiguityRequirement(
+        op, vec, op.getContiguity(), op.getDst().getType());
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // For padded encodings restrict vec by the min interval
     auto srcEnc = srcTy.getEncoding();
@@ -1531,34 +1645,6 @@ struct AsyncCopyLocalToGlobalOpConversion
   }
 };
 
-// TDM operates on base pointers, whereas a memdesc subslice keeps its logical
-// offsets separately. Materialize the view origin, including padding, for
-// every partition. The subslice contract requires tile-aligned origins:
-// MemDescSubsliceOp verifies static alignment; MemDescDynamicSubsliceOp
-// requires callers to guarantee runtime alignment and bounds (violations are
-// UB, with no runtime check). TDM's supported layouts preserve the disjoint
-// bits of the origin and intra-tile offsets. Thus padding can be applied
-// separately here and in TDMUtility: P(origin + tileOffset) = P(origin) +
-// P(tileOffset).
-static SmallVector<Value>
-getTDMSharedBases(Location loc, ConversionPatternRewriter &rewriter,
-                  const LLVM::SharedMemoryObject &smemObj,
-                  triton::gpu::MemDescType type) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto offset = smemObj.getShmemOffset(loc, rewriter, type);
-  if (isPaddedEncoding(type.getEncoding()))
-    offset = applyPadding(
-        loc, rewriter, offset,
-        getPaddedSharedShifts(type.getEncoding(),
-                              type.getElementType().getIntOrFloatBitWidth(),
-                              /*offsetInBytes=*/false));
-  SmallVector<Value> bases;
-  for (Value base : smemObj.getBases())
-    bases.push_back(
-        b.gep(base.getType(), smemObj.getBaseElemType(), base, offset));
-  return bases;
-}
-
 struct AsyncTDMCopyGlobalToLocalOpConversion
     : public ConvertOpToLLVMPattern<
           triton::amdgpu::AsyncTDMCopyGlobalToLocalOp>,
@@ -1581,14 +1667,12 @@ struct AsyncTDMCopyGlobalToLocalOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     auto tensorDescTy = op.getDesc().getType();
+    auto smemTy = op.getResult().getType();
     auto encoding = tensorDescTy.getSharedLayout();
     Type elementType =
         getTypeConverter()->convertType(tensorDescTy.getElementType());
-    // Use descBlockTy to query shared layout because TDM lowering logic expects
-    // the descriptor's dimensionality. For rank-reducing loads, destination
-    // shared memory may have fewer dimensions than the descriptor block type.
     triton::LinearLayout sharedLayout =
-        toLinearLayoutIgnoringPadding(tensorDescTy.getShape(), encoding);
+        getTDMSharedLayout(smemTy, tensorDescTy.getShape().size());
     // Extract padding information if present
     unsigned padInterval = 0;
     unsigned padAmount = 0;
@@ -1615,7 +1699,7 @@ struct AsyncTDMCopyGlobalToLocalOpConversion
         loc, adaptor.getResult(), elementType, rewriter);
     // Get all base pointers (multiple for partitioned encoding)
     SmallVector<Value> dstPtrs =
-        getTDMSharedBases(loc, rewriter, dstMemObj, op.getResult().getType());
+        getTDMSharedMemoryBases(loc, rewriter, dstMemObj, smemTy);
     // Positioning lives in the descriptor; the copy only does per-warp
     // distribution, so the user offset is zero.
     SmallVector<Value> offset(blockShape.size(), b.i32_val(0));
@@ -1680,13 +1764,13 @@ struct AsyncTDMFusedCopyGlobalToLocalOpConversion
     SmallVector<uint32_t, 4> memberHints;
     for (size_t i = 0; i < numMembers; ++i) {
       auto descTy = cast<triton::TensorDescType>(op.getDescs()[i].getType());
+      auto dstTy = cast<MemDescType>(op.getDests()[i].getType());
       Attribute encoding = descTy.getSharedLayout();
       auto &member = members[i];
 
       member.elementType =
           getTypeConverter()->convertType(descTy.getElementType());
-      member.sharedLayout =
-          toLinearLayoutIgnoringPadding(descTy.getShape(), encoding);
+      member.sharedLayout = getTDMSharedLayout(dstTy, descTy.getShape().size());
       if (auto padded = getPaddedEncoding(encoding)) {
         assert(padded.getIntervals().size() == 1 &&
                padded.getPaddings().size() == 1);
@@ -1723,9 +1807,7 @@ struct AsyncTDMFusedCopyGlobalToLocalOpConversion
 
       auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
           loc, adaptor.getDests()[i], member.elementType, rewriter);
-      member.dstPtrs = getTDMSharedBases(
-          loc, rewriter, dstMemObj,
-          cast<triton::gpu::MemDescType>(op.getDests()[i].getType()));
+      member.dstPtrs = getTDMSharedMemoryBases(loc, rewriter, dstMemObj, dstTy);
       memberHints.push_back(static_cast<uint32_t>(op.getWarpUsedHints()[i]));
     }
 
@@ -1771,11 +1853,11 @@ struct AsyncTDMCopyLocalToGlobalOpConversion
     assert((blockShape.size() <= 2 && desc.size() == 2) ||
            (blockShape.size() > 2 && desc.size() == 4));
 
-    auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
+    auto srcMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getSrc(), elementType, rewriter);
     // Get all base pointers (multiple for partitioned encoding)
     SmallVector<Value> srcPtrs =
-        getTDMSharedBases(loc, rewriter, dstMemObj, smemTy);
+        getTDMSharedMemoryBases(loc, rewriter, srcMemObj, smemTy);
     // Positioning lives in the descriptor; the copy only does per-warp
     // distribution, so the user offset is zero.
     SmallVector<Value> offset(blockShape.size(), b.i32_val(0));
@@ -1857,7 +1939,8 @@ struct AsyncTDMScatterOpConversion
 
     auto srcMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getSrc(), elementType, rewriter);
-    Value srcPtr = srcMemObj.getBase();
+    SmallVector<Value> srcPtrs =
+        getTDMSharedMemoryBases(loc, rewriter, srcMemObj, smemTy);
     int numWarps = triton::gpu::lookupNumWarps(op);
 
     Value barrierPtr = nullptr;
@@ -1881,8 +1964,7 @@ struct AsyncTDMScatterOpConversion
         cast<RankedTensorType>(op.getDstRowIndices().getType());
 
     // Extract padding information if present
-    auto paddedEnc =
-        llvm::dyn_cast<PaddedSharedEncodingAttr>(smemTy.getEncoding());
+    auto paddedEnc = getPaddedEncoding(smemTy.getEncoding());
     unsigned padInterval = 0;
     unsigned padAmount = 0;
     if (paddedEnc) {
@@ -1893,12 +1975,8 @@ struct AsyncTDMScatterOpConversion
     }
 
     // Create the CGA layout
-    triton::LinearLayout sharedLayout;
-    if (paddedEnc) {
-      sharedLayout = paddedEnc.getLinearComponent();
-    } else {
-      sharedLayout = triton::gpu::toLinearLayout(smemTy);
-    }
+    triton::LinearLayout sharedLayout =
+        triton::gpu::toLinearLayoutIgnoringPadding(smemTy);
     auto kBlock = rewriter.getStringAttr("block");
     auto cgaLayout = sharedLayout.sublayout(
         {kBlock}, to_vector(sharedLayout.getOutDimNames()));
@@ -1906,8 +1984,8 @@ struct AsyncTDMScatterOpConversion
 
     if (failed(mlir::LLVM::AMD::emitTDMGatherScatter(
             rewriter, loc, getTypeConverter(), desc, shapePerCTA, padInterval,
-            padAmount, srcPtr, /*multicastMask=*/{}, elementType, barrierPtr,
-            cgaLayout, ctaId, dstRowIndices,
+            padAmount, srcPtrs, /*multicastMask=*/{}, elementType, barrierPtr,
+            sharedLayout, cgaLayout, ctaId, dstRowIndices,
             /*isGather=*/false, numWarps, dstRowIndicesType, *auxBits)))
       return failure();
 
@@ -1939,8 +2017,7 @@ struct AsyncTDMGatherOpConversion
 
     auto tensorDescTy = op.getDesc().getType();
     auto smemTy = op.getDst().getType();
-    auto paddedEnc =
-        llvm::dyn_cast<PaddedSharedEncodingAttr>(smemTy.getEncoding());
+    auto paddedEnc = getPaddedEncoding(smemTy.getEncoding());
     Type elementType = getTypeConverter()->convertType(smemTy.getElementType());
 
     SmallVector<Value> desc =
@@ -1954,7 +2031,8 @@ struct AsyncTDMGatherOpConversion
 
     auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getDst(), elementType, rewriter);
-    Value dstPtr = dstMemObj.getBase();
+    SmallVector<Value> dstPtrs =
+        getTDMSharedMemoryBases(loc, rewriter, dstMemObj, smemTy);
     int numWarps = triton::gpu::lookupNumWarps(op);
 
     Value barrierPtr = nullptr;
@@ -1978,17 +2056,15 @@ struct AsyncTDMGatherOpConversion
         cast<RankedTensorType>(op.getSrcRowIndices().getType());
 
     // Create the CGA layout
-    triton::LinearLayout sharedLayout;
+    triton::LinearLayout sharedLayout =
+        triton::gpu::toLinearLayoutIgnoringPadding(smemTy);
     unsigned padInterval = 0;
     unsigned padAmount = 0;
     if (paddedEnc) {
       assert(paddedEnc.getIntervals().size() == 1 &&
              paddedEnc.getPaddings().size() == 1);
-      sharedLayout = paddedEnc.getLinearComponent();
       padInterval = paddedEnc.getIntervals()[0];
       padAmount = paddedEnc.getPaddings()[0];
-    } else {
-      sharedLayout = triton::gpu::toLinearLayout(smemTy);
     }
 
     auto kBlock = rewriter.getStringAttr("block");
@@ -2001,8 +2077,8 @@ struct AsyncTDMGatherOpConversion
 
     if (failed(mlir::LLVM::AMD::emitTDMGatherScatter(
             rewriter, loc, getTypeConverter(), desc, shapePerCTA, padInterval,
-            padAmount, dstPtr, multicastMask, elementType, barrierPtr,
-            cgaLayout, ctaId, srcRowIndices,
+            padAmount, dstPtrs, multicastMask, elementType, barrierPtr,
+            sharedLayout, cgaLayout, ctaId, srcRowIndices,
             /*isGather=*/true, numWarps, srcRowIndicesType, *auxBits)))
       return failure();
 
@@ -2120,7 +2196,8 @@ struct BufferAtomicRMWOpConversion
   matchAndRewrite(triton::amdgpu::BufferAtomicRMWOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op->getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
@@ -2150,7 +2227,11 @@ struct BufferAtomicRMWOpConversion
           op, "contiguity must divide the per-thread element count");
     // Preserve alignment proven before the buffer op reduced a tensor pointer
     // to a scalar resource descriptor plus tensor offsets.
-    vec = std::max(vec, contiguity);
+    FailureOr<unsigned> maybeVec =
+        applyContiguityRequirement(op, vec, contiguity, ptrType);
+    if (failed(maybeVec))
+      return failure();
+    vec = *maybeVec;
 
     // A buffer atomic emits one instruction for every `vec` elements, so a
     // mask must be uniform across that whole group. In particular, apply the
@@ -2260,7 +2341,8 @@ struct BufferAtomicCASOpConversion
   matchAndRewrite(triton::amdgpu::BufferAtomicCASOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op->getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
@@ -2380,7 +2462,7 @@ struct BufferAtomicLoadOpConversion
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto sem = op.getSem();
-    insertAtomicOrderingBarriers(op, sem, rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, sem, op.getScope(), rewriter, targetInfo);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
     Type resultTy = op.getType();
@@ -2446,7 +2528,8 @@ struct BufferAtomicStoreOpConversion
       return failure();
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
     Type valueTy = op.getValue().getType();
@@ -2629,7 +2712,8 @@ struct AtomicCASOpConversion
 
     // extract relevant info from Module
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     MLIRContext *ctx = rewriter.getContext();
     Value ptr = op.getPtr();
@@ -2728,7 +2812,8 @@ struct AtomicRMWOpConversion
           "scalar atomic RMW is not supported in multi-CTA kernels on AMD");
 
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     Type atomicElementType = getElementTypeOrSelf(op.getVal().getType());
@@ -3102,6 +3187,37 @@ private:
 } // namespace
 
 namespace mlir::triton::AMD {
+LogicalResult validateContiguityRequirements(ModuleOp mod) {
+  WalkResult result = mod.walk([](Operation *op) {
+    unsigned contiguity = 1;
+    Type tensorType;
+    if (auto load = dyn_cast<triton::amdgpu::BufferLoadOp>(op)) {
+      contiguity = load.getContiguity();
+      tensorType = load.getOffsets().getType();
+    } else if (auto load = dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op)) {
+      contiguity = load.getContiguity();
+      tensorType = load.getOffsets().getType();
+    } else if (auto atomic = dyn_cast<triton::amdgpu::BufferAtomicRMWOp>(op)) {
+      contiguity = atomic.getContiguity();
+      tensorType = atomic.getOffsets().getType();
+    } else if (auto copy =
+                   dyn_cast<triton::gpu::AsyncCopyGlobalToLocalOp>(op)) {
+      contiguity = copy.getContiguity();
+      tensorType = copy.getSrc().getType();
+    } else if (auto copy =
+                   dyn_cast<triton::amdgpu::AsyncCopyLocalToGlobalOp>(op)) {
+      contiguity = copy.getContiguity();
+      tensorType = copy.getDst().getType();
+    } else {
+      return WalkResult::advance();
+    }
+    return failed(checkContiguityRequirement(op, contiguity, tensorType))
+               ? WalkResult::interrupt()
+               : WalkResult::advance();
+  });
+  return failure(result.wasInterrupted());
+}
+
 void populateLoadStoreOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                        const TargetInfo &targetInfo,
                                        RewritePatternSet &patterns,

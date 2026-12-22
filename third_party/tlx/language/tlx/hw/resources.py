@@ -319,8 +319,10 @@ class BlackwellWSGemmConfig:
     num_mma_groups: int
     num_ctas: int
     epilogue_subtile: int
-    #: Bytes per element of the A/B operands and the epilogue staging buffer.
+    #: Bytes per element of the A/B operands.
     elem_bytes: int = OPERAND_ELEM_BYTES
+    #: Bytes per element of the epilogue staging buffer (the stored output).
+    out_elem_bytes: int = OPERAND_ELEM_BYTES
 
     @classmethod
     def from_dict(cls, config: dict[str, Any]) -> BlackwellWSGemmConfig:
@@ -374,17 +376,16 @@ class BlackwellWSGemmModel:
         Matches upstream ``estimate_smem`` for the operand and barrier terms.
 
         ``charge_epilogue`` controls the epilogue staging buffer. The TMA
-        epilogue store path needs it; the ``tl.store`` path does not. Callers
-        that validate before the store path is known (the candidate scorer, the
-        autotuning-pool prune) charge it unconditionally, which is the
-        conservative choice.
+        epilogue store path needs it; the ``tl.store`` path does not.
 
         ``split_k > 1`` adds the fp32 partials workspace, which is torchTLX
         specific -- upstream stages split-K partials in the output dtype.
         """
         smem_a = (tile.block_m * tile.block_k * tile.elem_bytes * tile.num_smem_buffers)
         smem_b = (tile.block_k * (tile.block_n // tile.num_ctas) * tile.elem_bytes * tile.num_smem_buffers)
-        smem_epilog = (tile.block_m * tile.slice_size * tile.elem_bytes if charge_epilogue else 0)
+        # The template double-buffers the staging tile even with one MMA group.
+        smem_epilog = (max(tile.num_mma_groups, 2) * tile.block_m_per_group * tile.slice_size *
+                       tile.out_elem_bytes if charge_epilogue else 0)
         # In 2-CTA mode each CTA allocates its own copy of the barriers.
         smem_barriers = (tile.num_smem_buffers * tile.num_mma_groups * MBARRIER_BYTES *
                          (2 if tile.num_ctas == 2 else 1))
@@ -447,9 +448,11 @@ class AmdWarpPipeConfig:
     block_n: int
     block_k: int
     num_buffers: int
-    #: False on the register path, which allocates no LDS at all.
+    #: False on the register path, which Triton's auto-pipeliner stages in LDS.
     use_async: bool = True
     elem_bytes: int = OPERAND_ELEM_BYTES
+    #: ``num_stages`` of the register path; the async path is hand-pipelined.
+    num_stages: int = 3
 
 
 class AmdWarpPipeModel:
@@ -491,10 +494,15 @@ class AmdWarpPipeModel:
 
     @staticmethod
     def estimate_smem(cfg: AmdWarpPipeConfig) -> int:
-        """Bytes of LDS the warp-pipe needs. Zero on the register path."""
-        if not cfg.use_async:
-            return 0
-        return ((cfg.block_m + cfg.block_n) * cfg.block_k * cfg.elem_bytes * cfg.num_buffers)
+        """Bytes of LDS the warp-pipe needs.
+
+        The register path allocates no ``local_alloc``, but the auto-pipeliner
+        keeps ``num_stages`` A/B tiles in LDS. On gfx950 the compiler reported
+        that figure plus 3-7 KB of scratch for every overflowing bmm tile
+        (e.g. 256x256x64: 199,648 B; 32x256x128: 227,296 B).
+        """
+        stages = cfg.num_buffers if cfg.use_async else cfg.num_stages
+        return (cfg.block_m + cfg.block_n) * cfg.block_k * cfg.elem_bytes * stages
 
     @staticmethod
     def estimate_tmem_columns(cfg: AmdWarpPipeConfig) -> int:

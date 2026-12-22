@@ -470,7 +470,8 @@ Value emitThreadPredicate(ThreadDomainAttr domain,
                           ConversionPatternRewriter &rewriter, Location loc,
                           const TargetInfoBase &targetInfo);
 
-// Thread-local memory operations already execute in their owner's branch.
+// Inside an owner's branch, only redundant CTAs need a predicate.
+// An empty value means all participating threads can execute the operation.
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo);
@@ -677,7 +678,16 @@ std::optional<int> getWarpGroupStartWarpId(Block *block);
 // the thread ID offset of that warpgroup.
 std::optional<int> getWarpGroupStartThreadId(Block *block);
 
-// Returns CTA level thread ID.
+// The number of replicas of the warp specialize partition containing `block`,
+// or 1 outside of a partition.
+int getWarpGroupNumReplicas(Block *block);
+
+// Returns the replica of the executing warp group in the warp specialize
+// partition containing the insertion point (0 if it is not replicated).
+Value getReplicaId(OpBuilder &rewriter, Location loc);
+
+// Returns CTA level thread ID. In a replicated warp specialize partition, the
+// thread ID within the replica.
 Value getThreadId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID, which is index of the thread within its warp.
@@ -791,6 +801,12 @@ LowerLdStCallback makeSharedLoadEmitter(const TargetInfoBase &targetInfo,
 using ScalarSharedStoreEmitter =
     std::function<void(RewriterBase &, Location, Value /*ptr*/, Value /*ctaId*/,
                        Value /*value*/, Value /*pred*/)>;
+
+// A view's logical offsets, added to each run's coordinates (empty for a whole
+// buffer). They must be multiples of the view's extent's pow2 part: static
+// subslices verify this, and runtime offsets are trusted, as for pow2 buffers.
+SmallVector<Value> getMixedRadixViewOrigin(const SharedMemoryObject &smemObj,
+                                           triton::gpu::MemDescType memDescTy);
 
 // Close cousin of lowerLdStMatrix in MemoryOpToLLVM.cpp
 // We might want to merge them at some point, but having to support
@@ -906,7 +922,7 @@ emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
 /// acquire/release semantics and any ordering already provided by result
 /// staging.
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  RewriterBase &rewriter,
+                                  MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
 void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
@@ -932,6 +948,14 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
 
 // Set the correct loop annotation on LLVM branch ops.
 void fixUpLoopAnnotation(ModuleOp mod);
+
+// Use storePred is supplied to skip selected producer lanes.
+SmallVector<Value> convertLayoutViaSharedMemory(
+    Location loc, ConversionPatternRewriter &rewriter,
+    const LinearLayout &srcLayout, const LinearLayout &dstLayout,
+    ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
+    Operation *sourceOp, const TargetInfoBase &targetInfo,
+    Value storePred = {});
 
 void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
                                const TargetInfoBase &targetInfo,

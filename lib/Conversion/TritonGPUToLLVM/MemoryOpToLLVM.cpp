@@ -70,6 +70,9 @@ LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
     return lowerMixedRadixLocalStore(loc, regLayout, memDescTy, smemObj, inVals,
                                      llvmElemTy, rewriter, targetInfo,
                                      clusterCTARank, barrierPtr);
+  if (std::optional<std::string> reason =
+          getRadix2AccessUnsupportedReason(memDescTy))
+    return emitError(loc) << *reason;
   auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
   auto cvt = invertAndComposeStore(sharedLayout, regLayout);
   // Extra high register bits select CTA replicas, so repeat the source values.
@@ -215,6 +218,9 @@ public:
                                  loc, typeConverter, outVals, rewriter, regTy));
       return success();
     }
+    if (std::optional<std::string> reason =
+            getRadix2AccessUnsupportedReason(memDescTy))
+      return op.emitError(*reason);
     auto kBlock = str_attr("block");
     auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
 
@@ -804,7 +810,7 @@ struct AtomicLoadOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     auto sem = op.getSem();
-    insertAtomicOrderingBarriers(op, sem, rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, sem, op.getScope(), rewriter, targetInfo);
 
     StringRef syncScope = targetInfo.getAtomicSyncScope(op.getScope());
     auto ptrElements =
@@ -862,7 +868,8 @@ struct AtomicStoreOpConversion
   matchAndRewrite(triton::AtomicStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), rewriter, targetInfo);
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
     StringRef syncScope = targetInfo.getAtomicSyncScope(op.getScope());
     auto ptrElements =
         unpackUniqueTensorElements(loc, adaptor.getPtr(), rewriter);

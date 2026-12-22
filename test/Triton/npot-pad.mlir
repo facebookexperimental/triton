@@ -527,3 +527,77 @@ tt.func @signature_memdesc_no_cost_pad(%m: !ttg.memdesc<96xf32, #sigsw1, #sigsme
   tt.store %p, %v : tensor<96x!tt.ptr<f32>>
   tt.return
 }
+
+// -----
+
+// CHECK-LABEL: @bound_excludes_pad
+// CHECK: %[[RANGE:.*]] = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+// CHECK: %[[MASK:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<128xi32>
+// CHECK-NOT: arith.andi
+// CHECK: %[[X:.*]] = tt.load %{{.*}}, %[[MASK]], %{{.*}} : tensor<128x!tt.ptr<f32>>
+// CHECK-NOT: arith.andi
+// CHECK: tt.store %{{.*}}, %[[X]], %[[MASK]] : tensor<128x!tt.ptr<f32>>
+tt.func @bound_excludes_pad(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %bound = arith.constant dense<64> : tensor<96xi32>
+  %m = arith.cmpi slt, %r, %bound : tensor<96xi32>
+  %sp = tt.splat %src : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %zero = arith.constant dense<0.0> : tensor<96xf32>
+  %x = tt.load %p, %m, %zero : tensor<96x!tt.ptr<f32>>
+  %dp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %q = tt.addptr %dp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  tt.store %q, %x, %m : tensor<96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @predicate_forms
+// CHECK: %[[SGT:.*]] = arith.cmpi sgt, %{{.*}}, %[[RANGE:[0-9a-zA-Z_]+]] : tensor<128xi32>
+// CHECK: %[[SLE:.*]] = arith.cmpi sle, %[[RANGE]]
+// CHECK: %[[UGT:.*]] = arith.cmpi ugt, %{{.*}}, %[[RANGE]]
+// CHECK: %[[ULT:.*]] = arith.cmpi ult, %[[RANGE]]
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[SGT]] : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[SLE]] : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[UGT]] : tensor<128x!tt.ptr<f32>>
+// CHECK: %[[KEPT:.*]] = arith.andi %[[ULT]], %{{.*}} : tensor<128xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[KEPT]] : tensor<128x!tt.ptr<f32>>
+tt.func @predicate_forms(%dst: !tt.ptr<f32>) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %c96 = arith.constant dense<96> : tensor<96xi32>
+  %c95 = arith.constant 95 : i32
+  %c95s = tt.splat %c95 : i32 -> tensor<96xi32>
+  %cmax = arith.constant dense<-1> : tensor<96xi32>
+  %sgt = arith.cmpi sgt, %c96, %r : tensor<96xi32>
+  %sle = arith.cmpi sle, %r, %c95s : tensor<96xi32>
+  %ugt = arith.cmpi ugt, %c96, %r : tensor<96xi32>
+  %ult = arith.cmpi ult, %r, %cmax : tensor<96xi32>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %v = arith.constant dense<1.0> : tensor<96xf32>
+  tt.store %p, %v, %sgt : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %sle : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %ugt : tensor<96x!tt.ptr<f32>>
+  tt.store %p, %v, %ult : tensor<96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @runtime_bound_keeps_live
+// CHECK: %[[MASK:.*]] = arith.andi %{{.*}}, %{{.*}} : tensor<128xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[MASK]] : tensor<128x!tt.ptr<f32>>
+tt.func @runtime_bound_keeps_live(%dst: !tt.ptr<f32>, %n: i32) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %bound = tt.splat %n : i32 -> tensor<96xi32>
+  %m = arith.cmpi slt, %r, %bound : tensor<96xi32>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+  %v = arith.constant dense<1.0> : tensor<96xf32>
+  tt.store %p, %v, %m : tensor<96x!tt.ptr<f32>>
+  tt.return
+}

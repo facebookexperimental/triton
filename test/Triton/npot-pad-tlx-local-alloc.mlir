@@ -172,30 +172,70 @@ tt.func @view_join_pow2_alloc(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
 }
 
 // -----
-// A dynamic subslice of a subslice of an exact alloc, whose load
-// joins a padded component: the view rejects at the pass instead
-// of emitting an invalid dynamic subslice.
+
+// Runtime slices keep logical offsets. Row alignment is unchanged, as is
+// alignment for a 16-column slice. The final cover aliases the whole source.
+// CHECK-LABEL: tt.func @runtime_subslice
+// CHECK-SAME: (%[[R:[^:]+]]: i32, %[[C:[^:]+]]: i32,
+// CHECK: %[[ZERO:.*]] = arith.constant 0 : i32
+// CHECK: %[[SRC:.*]] = ttg.memdesc_index {{.*}} -> !ttg.memdesc<8x64xf16,
+// CHECK: %[[ROW:.*]] = ttg.memdesc_dynamic_subslice %[[SRC]][%[[R]], %[[ZERO]]] {{.*}} -> !ttg.memdesc<1x64xf16, {{.*}}, mutable, 8x64>
+// CHECK: ttg.local_load %[[ROW]] {{.*}} -> tensor<1x64xf16>
+// CHECK: %[[COL:.*]] = ttg.memdesc_dynamic_subslice %[[SRC]][%[[ZERO]], %[[C]]] {{.*}} -> !ttg.memdesc<8x16xf16, {{.*}}, mutable, 8x64>
+// CHECK: ttg.local_load %[[COL]] {{.*}} -> tensor<8x16xf16>
+// CHECK-NOT: ttg.memdesc_dynamic_subslice
+// CHECK: ttg.local_load %[[SRC]] {{.*}} -> tensor<8x64xf16>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @runtime_subslice(%row: i32, %col: i32, %x: f16, %out: !tt.ptr<f16>) {
+    %zero = arith.constant 0 : i32
+    %cover = arith.constant 64 : i32
+    %tile = tt.splat %x : f16 -> tensor<8x48xf16>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<1x8x48xf16, #shared, #smem, mutable>
+    %src = ttg.memdesc_index %buf[%zero] : !ttg.memdesc<1x8x48xf16, #shared, #smem, mutable> -> !ttg.memdesc<8x48xf16, #shared, #smem, mutable>
+    ttg.local_store %tile, %src : tensor<8x48xf16> -> !ttg.memdesc<8x48xf16, #shared, #smem, mutable>
+    %r = ttg.memdesc_dynamic_subslice %src[%row, %zero] : !ttg.memdesc<8x48xf16, #shared, #smem, mutable> -> !ttg.memdesc<1x48xf16, #shared, #smem, mutable, 8x48>
+    %rv = ttg.local_load %r : !ttg.memdesc<1x48xf16, #shared, #smem, mutable, 8x48> -> tensor<1x48xf16>
+    %c = ttg.memdesc_dynamic_subslice %src[%zero, %col] : !ttg.memdesc<8x48xf16, #shared, #smem, mutable> -> !ttg.memdesc<8x16xf16, #shared, #smem, mutable, 8x48>
+    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.local_load}}
+    %cv = ttg.local_load %c : !ttg.memdesc<8x16xf16, #shared, #smem, mutable, 8x48> -> tensor<8x16xf16>
+    %prefixCol = arith.muli %col, %cover : i32
+    %prefix = ttg.memdesc_dynamic_subslice %src[%zero, %prefixCol] : !ttg.memdesc<8x48xf16, #shared, #smem, mutable> -> !ttg.memdesc<8x40xf16, #shared, #smem, mutable, 8x48>
+    %pv = ttg.local_load %prefix : !ttg.memdesc<8x40xf16, #shared, #smem, mutable, 8x48> -> tensor<8x40xf16>
+    %i = tt.make_range {start = 0 : i32, end = 48 : i32} : tensor<48xi32>
+    %ix = tt.expand_dims %i {axis = 0 : i32} : tensor<48xi32> -> tensor<1x48xi32>
+    %rp = tt.splat %out : !tt.ptr<f16> -> tensor<1x48x!tt.ptr<f16>>
+    %p = tt.addptr %rp, %ix : tensor<1x48x!tt.ptr<f16>>, tensor<1x48xi32>
+    tt.store %p, %rv : tensor<1x48x!tt.ptr<f16>>
+    tt.return
+  }
+}
+
+// -----
+// A dynamic column offset can be aligned to the logical tile but not its
+// padded cover. Reject before retyping the view.
 #smem = #ttg.shared_memory
 #unswz = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
 #swizzled128 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 tt.func @dyn_subslice_chain(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>, %off: i32) {
   %a = ttg.local_alloc : () -> !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128>
-  %s = ttg.memdesc_subslice %a [0, 0] : !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<64x64xf16, #unswz, #smem, mutable, 64x128>
-  // expected-error @+1 {{'ttg.memdesc_dynamic_subslice' op on an NPOT view of a padded source is unsupported}}
-  %v = ttg.memdesc_dynamic_subslice %s[%off, %off] : !ttg.memdesc<64x64xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<64x40xf16, #unswz, #smem, mutable, 64x128>
-  %x = ttg.local_load %v : !ttg.memdesc<64x40xf16, #unswz, #smem, mutable, 64x128> -> tensor<64x40xf16>
+  %s = ttg.memdesc_subslice %a [0, 0] : !ttg.memdesc<64x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<32x96xf16, #unswz, #smem, mutable, 64x128>
+  // expected-error @+1 {{offset on axis 1 is not aligned to the padded subslice extent 64}}
+  %v = ttg.memdesc_dynamic_subslice %s[%off, %off] : !ttg.memdesc<32x96xf16, #unswz, #smem, mutable, 64x128> -> !ttg.memdesc<32x40xf16, #unswz, #smem, mutable, 64x128>
+  %x = ttg.local_load %v : !ttg.memdesc<32x40xf16, #unswz, #smem, mutable, 64x128> -> tensor<32x40xf16>
   %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<25x40x!tt.ptr<f16>>
   %ta = tt.load %sa : tensor<25x40x!tt.ptr<f16>>
   // expected-remark @+1 {{NPOT shared allocation is not exact in its shared layout}}
   %ma = ttg.local_alloc %ta : (tensor<25x40xf16>) -> !ttg.memdesc<25x40xf16, #swizzled128, #smem, mutable>
   %va = ttg.local_load %ma : !ttg.memdesc<25x40xf16, #swizzled128, #smem, mutable> -> tensor<25x40xf16>
-  %e = tt.expand_dims %x {axis = 0 : i32} : tensor<64x40xf16> -> tensor<1x64x40xf16>
-  %b = tt.broadcast %e : tensor<1x64x40xf16> -> tensor<25x64x40xf16>
+  %e = tt.expand_dims %x {axis = 0 : i32} : tensor<32x40xf16> -> tensor<1x32x40xf16>
+  %b = tt.broadcast %e : tensor<1x32x40xf16> -> tensor<25x32x40xf16>
   %e2 = tt.expand_dims %va {axis = 1 : i32} : tensor<25x40xf16> -> tensor<25x1x40xf16>
-  %b2 = tt.broadcast %e2 : tensor<25x1x40xf16> -> tensor<25x64x40xf16>
-  %sum = arith.addf %b, %b2 : tensor<25x64x40xf16>
-  %so = tt.splat %po : !tt.ptr<f16> -> tensor<25x64x40x!tt.ptr<f16>>
-  tt.store %so, %sum : tensor<25x64x40x!tt.ptr<f16>>
+  %b2 = tt.broadcast %e2 : tensor<25x1x40xf16> -> tensor<25x32x40xf16>
+  %sum = arith.addf %b, %b2 : tensor<25x32x40xf16>
+  %so = tt.splat %po : !tt.ptr<f16> -> tensor<25x32x40x!tt.ptr<f16>>
+  tt.store %so, %sum : tensor<25x32x40x!tt.ptr<f16>>
   tt.return
 }
 

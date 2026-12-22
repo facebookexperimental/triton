@@ -1,4 +1,4 @@
-// RUN: triton-opt --split-input-file %s --verify-diagnostics
+// RUN: env -u TRITON_ALLOW_NPOT triton-opt --split-input-file %s --verify-diagnostics
 
 // expected-error @+1 {{requires "ttg.num-warps" to be a positive power of two}}
 module attributes {"ttg.num-warps" = 0 : i32} {}
@@ -789,6 +789,17 @@ tt.func @warp_specialize_mismatch_partition_count() {
 
 // -----
 
+tt.func @warp_specialize_no_partitions(%arg0: i32, %arg1: i64) -> i64 {
+  // expected-error @below {{'ttg.warp_specialize' op requires at least one worker partition}}
+  %0 = ttg.warp_specialize(%arg0)
+  default {
+    ttg.warp_yield %arg1 : i64
+  } : (i32) -> i64
+  tt.return %0 : i64
+}
+
+// -----
+
 tt.func @not_power_of_2() {
   // expected-error @below {{'ttg.warp_specialize' op partition #0 number of warps (3) must be a power of 2}}
   ttg.warp_specialize()
@@ -822,6 +833,9 @@ tt.func @bad_default_yields(%arg0: i32) {
   default {
     // expected-error @below {{'ttg.warp_yield' op has 0 operands but parent op expected 1}}
     ttg.warp_yield
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
   } : () -> i32
   tt.return
 }
@@ -833,6 +847,9 @@ tt.func @bad_default_yields(%arg0: i32, %arg1: i64) {
   default {
     // expected-error @below {{'ttg.warp_yield' op operand #0 has type 'i64' but parent op expected 'i32'}}
     ttg.warp_yield %arg1 : i64
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
   } : () -> i32
   tt.return
 }
@@ -919,8 +936,14 @@ tt.func @illegal_ws_nest() {
     ttg.warp_specialize()
     default {
       ttg.warp_yield
+    }
+    partition0() num_warps(1) {
+      ttg.warp_return
     } : () -> ()
     ttg.warp_yield
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
   } : () -> ()
   tt.return
 }
@@ -967,6 +990,73 @@ tt.func @partition_no_terminator() {
     %c1_i32 = arith.constant 1 : i32
   } : () -> ()
   tt.return
+}
+
+// -----
+
+tt.func @replica_count_mismatch() {
+  // expected-error @below {{has 1 partition replica counts but expected 2}}
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(2) {
+    ttg.warp_return
+  }
+  partition1() num_warps(1) {
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+
+// -----
+
+tt.func @replica_count_not_positive() {
+  // expected-error @below {{partition #0 replica count (0) must be positive}}
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 0>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(2) {
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+
+// -----
+
+#padded = #ttg.padded_shared<[256:+8] {order = [1, 0], shape = [16, 32]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #padded}>
+module attributes {"ttg.num-warps" = 4 : i32} {
+tt.func @partitioned_smem_in_replicated_partition() {
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    // expected-error @below {{is not supported in a replicated partition}}
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<64x32xf16, #partitioned, #ttg.shared_memory, mutable>
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32} {
+tt.func @global_scratch_in_replicated_partition() {
+  ttg.warp_specialize() attributes {partitionNumReplicas = array<i32: 2>}
+  default {
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    // expected-error @below {{is not supported in a replicated partition}}
+    %0 = ttg.global_scratch_alloc {alignment = 8 : i32, nbytes = 64 : i32} : !tt.ptr<i8>
+    ttg.warp_return
+  } : () -> ()
+  tt.return
+}
 }
 
 // -----
@@ -1525,4 +1615,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #slice>
     tt.return
   }
+}
+
+// -----
+
+#mma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!slice = !ttg.memdesc<32x128xbf16, #mma, #ttg.shared_memory, mutable, 64x128>
+!tile = !ttg.memdesc<32x128xbf16, #mma, #ttg.shared_memory, mutable>
+!barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+tt.func @disjoint_remote_copy(%src: !slice, %rank: i32, %dst: !tile, %bar: !barrier) {
+  // expected-error @+1 {{requires a contiguous NVMMA shared-memory slice}}
+  ttg.async_remote_shmem_copy %src, rank %rank, %dst barrier %bar : !slice -> !tile barrier_ty !barrier
+  tt.return
 }

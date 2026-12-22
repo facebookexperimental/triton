@@ -41,7 +41,14 @@ def bf16_tiles(weight: torch.Tensor) -> torch.Tensor:
     if weight.dtype != torch.bfloat16 or n % 16 or k % 32:
         raise ValueError(f"BF16 tiles need BF16 [N, K] with N % 16 == 0 and K % 32 == 0, "
                          f"got {weight.dtype} {tuple(weight.shape)}")
-    return (weight.reshape(n // 16, 16, k // 32, 4, 8).permute(0, 2, 3, 1, 4).contiguous().view(n, k))
+    return bf16_tile_view(weight).contiguous().view(n, k)
+
+
+def bf16_tile_view(weight: torch.Tensor) -> torch.Tensor:
+    """``weight [..., N, K]`` viewed in :func:`bf16_tiles` order, ``[..., N / 16, K / 32, 4, 16, 8]``: per 16-row
+    block and 32-value K chunk, lane ``g * 16 + n`` (``[g, n]``) holds row ``n``'s values ``8 g .. 8 g + 7``."""
+    n, k = weight.shape[-2:]
+    return weight.unflatten(-1, (k // 32, 4, 8)).unflatten(-4, (n // 16, 16)).movedim(-4, -2)
 
 
 def mxfp4_tiles(packed: torch.Tensor, k: int) -> torch.Tensor:

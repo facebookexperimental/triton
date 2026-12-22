@@ -36,22 +36,31 @@ bool isEligible(TCGen5MMAOp op) {
   if (aTy.getElementTypeBitWidth() != 16 || bTy.getElementTypeBitWidth() != 16)
     return false;
   int64_t k = aTy.getDimSize(1);
-  if (k % kInstK != 0)
+  // verifyNpotMMAv5Tile rejects an operand that is a pow2 view of an NPOT
+  // allocation, so ask that of each would-be K slice.
+  auto rejectsSlice = [](ttg::MemDescType ty, int dim) {
+    SmallVector<int64_t> shape(ty.getShape());
+    shape[dim] = kInstK;
+    return ttg::isPow2ViewOfNpotAlloc(ty.getEncoding(), shape,
+                                      ty.getAllocShape());
+  };
+  if (k % kInstK != 0 || rejectsSlice(aTy, 1) || rejectsSlice(bTy, 0))
     return false;
   // Collector reuse is per instruction, so each op must lower to a single
   // M x N instruction per K slice.
   auto tmemEnc = dyn_cast<TensorMemoryEncodingAttr>(dTy.getEncoding());
   if (!tmemEnc)
     return false;
+  // The A and B collectors need the full 128-row (per CTA) datapath. An M=64
+  // MMA uses half of it, at TMEM lane alignment 0 or 16 (PTX ISA, tcgen05 "Data
+  // Path Layout Organization", Layout F), and consecutive MMAs can write
+  // accumulators at different alignments (two M=64 accumulators share columns
+  // at lanes 0 and 16). A collector filled for one alignment is wrong for the
+  // other.
+  if (tmemEnc.getBlockM() != 128)
+    return false;
   SmallVector<int64_t> dPerCTA = ttg::getShapePerCTA(dTy);
   return dPerCTA[0] == tmemEnc.getBlockM() && dPerCTA[1] <= tmemEnc.getBlockN();
-}
-
-// The B collector needs the full 128-row (per CTA) datapath.
-bool isEligibleForB(TCGen5MMAOp op) {
-  return isEligible(op) &&
-         cast<TensorMemoryEncodingAttr>(op.getD().getType().getEncoding())
-                 .getBlockM() == 128;
 }
 
 bool sameIssue(TCGen5MMAOp a, TCGen5MMAOp b, SharedOperand shared) {
@@ -137,9 +146,6 @@ void reissue(MutableArrayRef<TCGen5MMAOp> group, SharedOperand shared) {
 // and the position where the scan stopped.
 std::pair<SmallVector<TCGen5MMAOp>, Block::iterator>
 scanGroup(Block &block, Block::iterator it, SharedOperand shared) {
-  auto eligible = [&](TCGen5MMAOp op) {
-    return shared == SharedOperand::A ? isEligible(op) : isEligibleForB(op);
-  };
   auto first = cast<TCGen5MMAOp>(&*it);
   SmallVector<TCGen5MMAOp> group{first};
   // Interleaving K slices of two MMAs into one accumulator would let a later
@@ -155,7 +161,7 @@ scanGroup(Block &block, Block::iterator it, SharedOperand shared) {
   for (; scan != block.end(); ++scan) {
     Operation *op = &*scan;
     if (auto mma = dyn_cast<TCGen5MMAOp>(op)) {
-      if (!eligible(mma) || !sameIssue(first, mma, shared) ||
+      if (!isEligible(mma) || !sameIssue(first, mma, shared) ||
           !writesNewAcc(mma))
         break;
       group.push_back(mma);
@@ -183,7 +189,7 @@ void processBlock(Block &block, bool reuseB) {
       continue;
     auto [group, scan] = scanGroup(block, it, SharedOperand::A);
     SharedOperand shared = SharedOperand::A;
-    if (group.size() == 1 && reuseB && isEligibleForB(first)) {
+    if (group.size() == 1 && reuseB) {
       std::tie(group, scan) = scanGroup(block, it, SharedOperand::B);
       shared = SharedOperand::B;
     }

@@ -650,7 +650,7 @@ def TTG_AsyncRemoteShmemCopyOp : TTG_Op<"async_remote_shmem_copy"> {
   let arguments = (ins Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
       Arg<TTG_MemDescType, "", AsyncSharedWrite>:$dst, I32:$ctaRank,
       Arg<TTG_MemDescType, "", BarrierSharedWrite>:$barrier);
-  let hasVerifier = 0;
+  let hasVerifier = 1;
   let assemblyFormat = [{
     $src `,` `rank` $ctaRank `,` $dst `barrier` $barrier attr-dict `:` qualified(type($src)) `->` qualified(type($dst)) `barrier_ty` qualified(type($barrier))
   }];
@@ -874,7 +874,7 @@ def TTG_WarpSpecializeOp
 
     The "default" region of the op represents the code executed by the currently
     executing warp group. This region is allowed to implicitly capture. The op
-    contains a number of "partition" regions that are isolated from above. They
+    contains one or more "partition" regions that are isolated from above. They
     must be isolated because these regions represent different layout domains,
     as the number of warps is different.
 
@@ -898,13 +898,22 @@ def TTG_WarpSpecializeOp
       ttg.warp_return
     } : (i32, i32) -> i32
     ```
+
+    `partitionNumReplicas`, when present, gives each partition a replica
+    count. A partition with R replicas is run by R warp groups of its
+    `num_warps` warps each, at consecutive warps from its start ID, all
+    executing the same region. The region is compiled for `num_warps` warps,
+    and each replica is a separate execution region: thread and warp IDs, warp
+    group barriers and shared memory used by ops in the region are per
+    replica. `ttg.replica_id` returns the index of the executing replica.
   }];
 
   let arguments = (ins DenseI32ArrayAttr:$partitionNumWarps,
       OptionalAttr<DenseI32ArrayAttr>:$warpGroupStartIds,
       OptionalAttr<DenseI32ArrayAttr>:$requestedRegisters,
       OptionalAttr<I32Attr>:$defaultRequestedRegisters,
-      OptionalAttr<DenseI32ArrayAttr>:$actualRegisters);
+      OptionalAttr<DenseI32ArrayAttr>:$actualRegisters,
+      OptionalAttr<DenseI32ArrayAttr>:$partitionNumReplicas);
   let results = (outs Variadic<AnyType>:$defaultPassthrough);
 
   let regions = (region MinSizedRegion<1>:$defaultRegion,
@@ -921,6 +930,12 @@ def TTG_WarpSpecializeOp
     uint64_t getCaptureAlign();
     // Get the total number of extra warps required.
     unsigned getTotalPartitionWarps();
+    // Get the number of replicas of a partition (1 unless replicated).
+    unsigned getPartitionReplicaCount(unsigned partitionIdx);
+    // Get the number of replicas over all partitions.
+    unsigned getTotalPartitionReplicas();
+    // Get the number of replicas of the partitions before `partitionIdx`.
+    unsigned getPartitionReplicaOffset(unsigned partitionIdx);
   }];
 
   let builders = [OpBuilder<(ins "TypeRange":$resultTypes,
@@ -1137,6 +1152,21 @@ def TTG_WarpIdOp : TTG_Op<"warp_id", [Pure]> {
   }];
 
   let arguments = (ins UnitAttr:$omitUniformHint);
+  let results = (outs I32:$result);
+
+  let assemblyFormat = "attr-dict";
+}
+
+def TTG_ReplicaIdOp : TTG_Op<"replica_id", [Pure]> {
+  let summary = "Return the replica index of a replicated partition";
+
+  let description = [{
+    Returns the index, in [0, R), of the warp group executing the enclosing
+    `ttg.warp_specialize` partition, which has R replicas. The result is
+    uniform within each replica. The op must be inside a partition by the
+    time it is lowered.
+  }];
+
   let results = (outs I32:$result);
 
   let assemblyFormat = "attr-dict";

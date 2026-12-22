@@ -732,9 +732,10 @@ ThreadSyncInfo getThreadSyncInfo(Operation *op) {
                 ? ThreadSyncKind::CompletionNeedsSync
                 : ThreadSyncKind::Completion};
   }
-  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(op)) {
-    // Init and inval use the same full-mask election, or thread zero before
-    // SM90.
+  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::TMEMCopyOp,
+          ttng::CLCTryCancelOp, ttng::FenceMBarrierInitReleaseClusterOp>(op)) {
+    // Each issuing CTA elects a lane in its partition's warp zero.
+    // Init and inval use thread zero before SM90.
     return {ThreadSyncKind::Ordinary, ThreadIssuer::Warp0Leader};
   }
   // A per-thread arrival converted to per-warp arrival keeps the warp-scope
@@ -983,11 +984,6 @@ ThreadIssuer getThreadIssuer(Operation *op) {
   return kind == ThreadIssuer::Unknown
              ? ThreadIssuer{}
              : ThreadIssuer{kind, op->getParentRegion()};
-}
-
-bool haveSameThreadSyncIssuer(Operation *lhs, Operation *rhs) {
-  auto issuer = getThreadIssuer(lhs);
-  return issuer.kind != ThreadIssuer::Unknown && issuer == getThreadIssuer(rhs);
 }
 
 } // namespace
@@ -1254,12 +1250,7 @@ Operation *MembarAnalysis::syncIfNeeded(Operation *op, const BlockInfo &effects,
                      bool afterIsRead, Allocation *allocation,
                      const AllocationSlice &beforeSlice,
                      const AllocationSlice &afterSlice) {
-    // Effects issued by the same thread are ordered with respect to each other.
-    // A fixed thread-zero issuer and an elected warp-zero leader may differ.
-    return (hasIssuedEffects(pending.threadSync) &&
-            hasIssuedEffects(effects.threadSync) &&
-            haveSameThreadSyncIssuer(before, after)) ||
-           isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
+    return isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
            (beforeSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
             afterSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
             isRemoteStoreFromSameThreads(before, after, beforeIsRead,
@@ -1414,9 +1405,17 @@ bool MembarAnalysis::hasThreadEffects(Operation *op) {
   });
 }
 
+CompletionSync MembarAnalysis::getCompletionSync(Operation *op) {
+  auto sync = getThreadSyncInfo(op);
+  if (sync.kind == ThreadSyncKind::CompletionNeedsSync)
+    return CompletionSync::All;
+  if (sync.kind == ThreadSyncKind::SharedCompletionNeedsSync)
+    return CompletionSync::Shared;
+  return CompletionSync::None;
+}
+
 BlockInfo MembarAnalysis::getThreadEffects(Operation *op) {
   BlockInfo effects;
-  auto sync = getThreadSyncInfo(op);
   if (carriesNoPayload(op)) {
     effects.threadSync.syncIssuers = IssuerSummary{getThreadIssuer(op)};
     if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
@@ -1424,10 +1423,7 @@ BlockInfo MembarAnalysis::getThreadEffects(Operation *op) {
     return effects;
   }
   effects.threadSync.effectIssuers = IssuerSummary{getThreadIssuer(op)};
-  if (sync.kind == ThreadSyncKind::CompletionNeedsSync)
-    effects.threadSync.completion = CompletionSync::All;
-  else if (sync.kind == ThreadSyncKind::SharedCompletionNeedsSync)
-    effects.threadSync.completion = CompletionSync::Shared;
+  effects.threadSync.completion = getCompletionSync(op);
   return effects;
 }
 

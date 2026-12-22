@@ -3,6 +3,7 @@
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Types.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
@@ -36,7 +37,9 @@ LogicalResult OpTrait::impl::verifyEquivalentMemDescType(Type typeA,
 
   auto layoutInterface =
       cast<triton::DialectInferLayoutInterface>(&encodingA.getDialect());
-  return layoutInterface->verifyLayoutsAreEqual(memdescA.getShape(), encodingA,
+  auto layoutShape =
+      getMemDescLayoutShape(memdescA, encodingA, memdescA.getRank());
+  return layoutInterface->verifyLayoutsAreEqual(layoutShape, encodingA,
                                                 encodingB, {});
 }
 

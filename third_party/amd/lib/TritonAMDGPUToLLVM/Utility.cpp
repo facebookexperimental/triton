@@ -29,7 +29,6 @@ namespace {
 
 enum class ShflKind : uint32_t {
   bfly = 0,
-  up = 1,
   idx = 2,
 };
 
@@ -121,12 +120,6 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     return b.bitcast(vec, val.getType());
   }
 
-  auto mod = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  Value threadId = getThreadId(rewriter, loc);
-
-  unsigned iWarpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
-  Value warpSize = b.i32_val(iWarpSize);
-  Value laneId = b.urem(threadId, warpSize);
   auto bpermute = [&](Value lane) {
     // Multiple lineId by 4. (More on permute instruction semantics:
     // https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/instinct-mi200-cdna2-instruction-set-architecture.pdf#page=180
@@ -154,7 +147,7 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     uint32_t mask = strideInt;
     if (mask == 0)
       return val;
-    assert(mask < iWarpSize &&
+    assert(mask < triton::gpu::lookupThreadsPerWarp(rewriter) &&
            "shuffle_xor expects a mask within the wave size");
 
     auto makeDppCtrl = [](DppCtrl base, uint32_t arg) {
@@ -216,14 +209,8 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
       }
       return result;
     } else {
-      return bpermute(b.xor_(laneId, b.i32_val(mask)));
+      return bpermute(b.xor_(getLaneId(rewriter, loc), b.i32_val(mask)));
     }
-  }
-  case ShflKind::up: {
-    Value mask = b.icmp_slt(laneId, i);
-    Value delta = b.sub(laneId, i);
-    Value index = b.select(mask, laneId, delta);
-    return bpermute(index);
   }
   case ShflKind::idx:
     return bpermute(i);
@@ -256,13 +243,6 @@ Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
                        ShflKind::bfly, b.i32_val(0x1f));
-}
-
-Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
-                ISAFamily isaFamily) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
-                       ShflKind::up, b.i32_val(0x0));
 }
 
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
@@ -1383,6 +1363,10 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
     // 2^120 to correct the exponent bias (f32 bias 127 - E4M3 bias 7 = 120).
     Value absVal = b.and_(fp8Val, b.i8_val(0x7F));
     Value vi32 = b.shl(b.zext(i32_ty, absVal), b.i32_val(20));
+    // S.1111.111 is the only E4M3FN NaN (the format has no infinities). Give
+    // it f32 NaN bits, which the multiply below keeps.
+    Value isNan = b.icmp_eq(vi32, b.i32_val(0x7F << 20));
+    vi32 = b.select(isNan, b.i32_val(0x7FC00000), vi32);
     Value rawF32 = b.fmul(b.bitcast(vi32, f32_ty), b.f32_val(0x1p120f));
     Value signBit =
         b.shl(b.and_(b.zext(i32_ty, fp8Val), b.i32_val(0x80)), b.i32_val(24));
@@ -1603,6 +1587,14 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
     results.push_back(b.extract_element(elements, b.i32_val(1)));
   }
   return results;
+}
+
+void addBalanceWaitsAttr(Operation *memOp) {
+  // Set by name: only Meta LLVM 1e57b1cf and later declare this ROCDL
+  // attribute (and generate ROCDLDialect::BalanceWaitsAttrHelper). Those LLVMs
+  // lower it to an `amdgpu.balance_waits` cache hint; upstream LLVM and older
+  // Meta LLVMs accept it and drop it when translating to LLVM IR.
+  memOp->setAttr("rocdl.balance_waits", UnitAttr::get(memOp->getContext()));
 }
 
 } // namespace mlir::LLVM::AMD

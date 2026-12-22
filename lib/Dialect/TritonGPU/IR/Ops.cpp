@@ -1,5 +1,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -11,6 +12,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
@@ -627,6 +629,13 @@ OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   return {};
 }
 
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                        unsigned rank) {
+  if (isa<SharedEncodingTrait>(encoding))
+    return type.getAllocShape().take_back(rank);
+  return type.getShape();
+}
+
 LogicalResult
 MemDescTransOp::inferReturnTypes(MLIRContext *context,
                                  std::optional<Location> loc,
@@ -645,9 +654,7 @@ MemDescTransOp::inferReturnTypes(MLIRContext *context,
   if (argEncoding) {
     Dialect &dialect = argEncoding.getDialect();
     auto inferLayoutInterface = cast<DialectInferLayoutInterface>(&dialect);
-    auto layoutShape = shape;
-    if (isa<SharedLinearEncodingAttr>(argEncoding))
-      layoutShape = argTy.getAllocShape().take_back(order.size());
+    auto layoutShape = getMemDescLayoutShape(argTy, argEncoding, order.size());
     if (failed(inferLayoutInterface->inferTransOpEncoding(
             argEncoding, layoutShape, order, retEncoding, loc))) {
       return failure();
@@ -1147,35 +1154,6 @@ static LogicalResult verifySharedMemoryRank(Operation *op,
   return success();
 }
 
-// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
-// addressing requires. memdesc_subslice holds static origins to a multiple of
-// the extent's pow2 part, and each coordinate step from the extent up to the
-// source size to one offset bit.
-static bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
-  return llvm::isPowerOf2_64(size) ||
-         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
-}
-
-// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
-// it must have no padding or partitions. A run is vetted only up to each
-// extent's pow2 cover, so the cover must reach the alloc extent.
-static std::optional<std::string>
-getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
-  Attribute enc = type.getEncoding();
-  auto shape = dropPipeliningDim(type.getShape(), enc);
-  auto allocShape = dropPipeliningDim(type.getAllocShape(), enc);
-  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(enc) ||
-      (shape != allocShape && !allowViews))
-    return std::string("NPOT mixed-radix access to a padded, partitioned or "
-                       "partial buffer is not yet supported");
-  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
-    if (!npotExtentSpansAlloc(size, allocSize))
-      return std::string(
-          "NPOT mixed-radix access to a view with an NPOT subslice "
-          "extent is not yet supported");
-  return std::nullopt;
-}
-
 LogicalResult LocalAllocOp::verify() {
   if (getSrc() &&
       NVMMASharedEncodingAttr::isPackedFp6(getType().getEncoding())) {
@@ -1296,6 +1274,101 @@ LogicalResult AsyncRemoteShmemStoreOp::verify() {
           targetName.getAsInteger(10, capability) || capability < 90)
         return emitOpError("reduction requires an NVIDIA SM90+ target");
     }
+  }
+  return success();
+}
+
+LogicalResult AsyncRemoteShmemCopyOp::verify() {
+  auto src = getSrc().getType();
+  int64_t copyBits =
+      product<int64_t>(src.getShape()) * src.getElementTypeBitWidth();
+  for (Value buffer : {getSrc(), getDst()}) {
+    auto type = cast<MemDescType>(buffer.getType());
+    if (copyBits >
+        product<int64_t>(type.getShape()) * type.getElementTypeBitWidth())
+      return emitOpError("bulk copy exceeds the destination size");
+    auto enc = dyn_cast_or_null<NVMMASharedEncodingAttr>(
+        triton::unwrapTlxWrappers(type.getEncoding()));
+    if (!enc)
+      continue;
+    auto shape = dropPipeliningDim(type.getShape(), enc);
+    auto alloc = dropPipeliningDim(type.getAllocShape(), enc);
+    auto physical = getAllocationShapePerCTA(enc, alloc);
+    auto tile = getShapePerCTA(enc, shape);
+    int64_t stages = product<int64_t>(type.getShape().drop_back(shape.size()));
+    if (copyBits >
+        product<int64_t>(tile) * stages * type.getElementTypeBitWidth())
+      return emitOpError("bulk copy exceeds the local CTA span");
+    int64_t stride = product<int64_t>(physical);
+    if (shape == alloc && llvm::equal(shape, physical))
+      continue;
+    int64_t span;
+    if (llvm::all_of(shape, llvm::isPowerOf2_64)) {
+      auto cover = llvm::map_to_vector(alloc, [](int64_t n) {
+        return static_cast<int64_t>(llvm::PowerOf2Ceil(n));
+      });
+      auto layout = nvmmaSharedToLinearLayout(cover, enc, TMAMode::Tiled,
+                                              /*disableSwizzle=*/false,
+                                              /*emitErrors=*/false);
+      if (failed(layout))
+        return emitOpError("invalid NVMMA allocation for a bulk copy");
+      auto offset = StringAttr::get(getContext(), "offset");
+      auto view = layout->pseudoinvert();
+      auto dims = llvm::to_vector(view.getInDimNames());
+      uint64_t origins = 0;
+      for (auto [dim, size, extent] : llvm::zip_equal(dims, shape, alloc)) {
+        for (int64_t start = size; start <= extent - size; start *= 2)
+          origins |= view.getBasis(dim, llvm::Log2_64(start), offset);
+        view = view.resizeInDim(dim, size);
+      }
+      span = view.contiguousElemsAlongOutputDim(offset);
+      // A nonzero slice origin must also start at the beginning of the span.
+      if (origins)
+        span = std::min<int64_t>(span, origins & -origins);
+    } else {
+      unsigned rank = shape.size(), col = enc.getTransposed() ? 0 : rank - 1;
+      int64_t width =
+          enc.getSwizzlingByteWidth()
+              ? 8 * enc.getSwizzlingByteWidth() / enc.getElementBitWidth()
+              : physical[col];
+      int64_t rows = 1;
+      for (unsigned i = 1; i < rank; ++i) {
+        unsigned d = (col + rank - i) % rank;
+        rows *= tile[d];
+        if (tile[d] < physical[d])
+          break;
+      }
+      bool zero = shape == alloc;
+      if (auto slice = buffer.getDefiningOp<MemDescDynamicSubsliceOp>())
+        zero = dropPipeliningDim(slice.getSrc().getType().getShape(), enc) ==
+                   alloc &&
+               llvm::all_of(slice.getOffsets(),
+                            [](Value v) { return matchPattern(v, m_Zero()); });
+      if (auto slice = buffer.getDefiningOp<MemDescSubsliceOp>())
+        zero =
+            dropPipeliningDim(slice.getSrc().getType().getShape(), enc) ==
+                alloc &&
+            llvm::all_of(slice.getOffsets(), [](int32_t n) { return n == 0; });
+      // A whole panel occupies consecutive rows. A partial panel ends in
+      // its first row unless the transfer has already finished.
+      span = std::min<int64_t>(enc.getVec(), tile[col] & -tile[col]);
+      if (!enc.isPaddedFp4() && !NVMMASharedEncodingAttr::isPackedFp6(enc) &&
+          (!enc.getTransposed() || rank == 2) &&
+          (!enc.getSwizzlingByteWidth() || zero ||
+           (tile[col] % width == 0 &&
+            tile[(col + rank - 1) % rank] % 8 == 0))) {
+        span = std::min(tile[col], width);
+        if (tile[col] >= width) {
+          span = rows * width;
+          if (rows == stride / physical[col])
+            span = rows * (tile[col] / width) * width + tile[col] % width;
+        }
+      }
+    }
+    if (span == stride)
+      span *= stages;
+    if (copyBits > span * type.getElementTypeBitWidth())
+      return emitOpError("requires a contiguous NVMMA shared-memory slice");
   }
   return success();
 }
@@ -1608,6 +1681,13 @@ LogicalResult MemDescIndexOp::verify() {
 OpFoldResult MemDescSubsliceOp::fold(FoldAdaptor adaptor) {
   // Fold subslice(subslice(x, off1), off2) -> subslice(x, off1 + off2)
   if (auto srcSubslice = getSrc().getDefiningOp<MemDescSubsliceOp>()) {
+    // A composed offset can invalidate an NPOT slice even if both ops verify.
+    if (triton::tools::isNpotAllowed() &&
+        !llvm::all_of(
+            dropPipeliningDim(getType().getShape(), getType().getEncoding()),
+            llvm::isPowerOf2_64))
+      return {};
+
     auto srcOffsets = srcSubslice.getOffsets();
     auto currOffsets = getOffsets();
 
@@ -1625,6 +1705,26 @@ OpFoldResult MemDescSubsliceOp::fold(FoldAdaptor adaptor) {
   }
 
   return {};
+}
+
+// Lowerings take a view's origin to be a multiple of each extent's pow2 part
+// (getMixedRadixViewOrigin; pow2 buffers XOR it in). A subslice checks only its
+// own offsets: of a view, that holds only if its pow2 parts divide the view's.
+static LogicalResult verifyMixedRadixViewOfView(Operation *op,
+                                                MemDescType srcTy,
+                                                MemDescType dstTy) {
+  Attribute enc = triton::unwrapTlxWrappers(srcTy.getEncoding());
+  if (!triton::tools::isNpotAllowed() || !isa<SharedEncodingTrait>(enc))
+    return success();
+  ArrayRef<int64_t> allocShape = dropPipeliningDim(srcTy.getAllocShape(), enc);
+  for (auto [src, dst, alloc] :
+       llvm::zip_equal(dropPipeliningDim(srcTy.getShape(), enc),
+                       dropPipeliningDim(dstTy.getShape(), enc), allocShape))
+    if (src != alloc && LinearLayout::twoPartOf(static_cast<int32_t>(dst)) >
+                            LinearLayout::twoPartOf(static_cast<int32_t>(src)))
+      return op->emitError("NPOT subslice of a mixed-radix view to an extent "
+                           "with a larger pow2 part is not yet supported");
+  return success();
 }
 
 LogicalResult MemDescSubsliceOp::verify() {
@@ -1654,6 +1754,8 @@ LogicalResult MemDescSubsliceOp::verify() {
   if (!isa<SharedEncodingTrait>(srcEnc) || !isa<SharedEncodingTrait>(dstEnc)) {
     return emitError("src and dst must both be of shared memory encoding");
   }
+  if (failed(verifyMixedRadixViewOfView(*this, srcTy, dstTy)))
+    return failure();
   auto layoutRank = dropPipeliningDim(getOffsets(), srcEnc).size();
   auto prefixRank = getOffsets().size() - layoutRank;
   if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc)) {
@@ -1712,6 +1814,13 @@ LogicalResult MemDescSubsliceOp::verify() {
     if (dim < prefixRank)
       continue;
     auto layoutDim = dim - prefixRank;
+    // A source that spans this dimension cannot already be offset in it.
+    if (triton::tools::isNpotAllowed() && offsets[dim] == 0 &&
+        srcTy.getDimSize(dim) == allocShape[layoutDim] &&
+        !llvm::isPowerOf2_64(dstTy.getDimSize(dim)) &&
+        npotExtentSpansAlloc(dstTy.getDimSize(dim), allocShape[layoutDim]))
+      continue;
+
     llvm::SmallVector<std::pair<mlir::StringAttr, int32_t>> namedOffsets;
     for (auto d : standardOutDimNames(ctx, layoutRank)) {
       namedOffsets.push_back({d, 0});
@@ -1762,7 +1871,7 @@ LogicalResult MemDescDynamicSubsliceOp::verify() {
   }
   if (!slicesAnyDimension)
     return emitError("dynamic subslice must narrow at least one dimension");
-  return success();
+  return verifyMixedRadixViewOfView(*this, srcTy, dstTy);
 }
 
 // -- WarpSpecializeOp --
@@ -1841,6 +1950,8 @@ LogicalResult WarpSpecializeOp::verify() {
                                << " partitions but `partitionNumWarps` has "
                                << getPartitionNumWarps().size() << " elements";
   }
+  if (getPartitionNumWarps().empty())
+    return emitOpError("requires at least one worker partition");
   for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps())) {
     if (llvm::isPowerOf2_32(numWarps))
       continue;
@@ -1852,6 +1963,36 @@ LogicalResult WarpSpecializeOp::verify() {
       return emitOpError("has ")
              << startIds->size() << " warp group start IDs but expected "
              << getPartitionNumWarps().size();
+    }
+  }
+  if (std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas()) {
+    if (replicas->size() != getPartitionNumWarps().size()) {
+      return emitOpError("has ")
+             << replicas->size() << " partition replica counts but expected "
+             << getPartitionNumWarps().size();
+    }
+    for (auto [i, numReplicas] : llvm::enumerate(*replicas)) {
+      if (numReplicas < 1)
+        return emitOpError("partition #")
+               << i << " replica count (" << numReplicas
+               << ") must be positive";
+      if (numReplicas == 1)
+        continue;
+      // Each replica needs its own copy of these allocations, which have no
+      // per-replica addressing.
+      Region *region = getPartitionRegions()[i];
+      WalkResult result = region->walk([&](Operation *op) {
+        auto alloc = dyn_cast<LocalAllocOp>(op);
+        bool partitionedSmem = alloc && isa<PartitionedSharedEncodingAttr>(
+                                            alloc.getType().getEncoding());
+        if (!partitionedSmem &&
+            !isa<GlobalScratchAllocOp, triton::nvidia_gpu::TMEMAllocOp>(op))
+          return WalkResult::advance();
+        op->emitOpError("is not supported in a replicated partition");
+        return WalkResult::interrupt();
+      });
+      if (result.wasInterrupted())
+        return failure();
     }
   }
 
@@ -1915,7 +2056,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps,
                              unsigned partitionNumRegions) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
   OpBuilder::InsertionGuard guard(builder);
   builder.createBlock(state.regions.back().get());
   WarpSpecializePartitionsOp::create(builder, state.location,
@@ -1926,7 +2067,7 @@ void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
 void WarpSpecializeOp::build(OpBuilder &builder, OperationState &state,
                              TypeRange resultTypes,
                              ArrayRef<int32_t> partitionNumWarps) {
-  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {});
+  build(builder, state, resultTypes, partitionNumWarps, {}, {}, {}, {}, {});
 }
 
 ParseResult WarpSpecializeOp::parse(OpAsmParser &p, OperationState &result) {
@@ -2281,8 +2422,26 @@ uint64_t WarpSpecializeOp::getCaptureAlign() {
 }
 
 unsigned WarpSpecializeOp::getTotalPartitionWarps() {
-  ArrayRef<int32_t> numWarps = getPartitionNumWarps();
-  return std::accumulate(numWarps.begin(), numWarps.end(), 0);
+  unsigned total = 0;
+  for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps()))
+    total += numWarps * getPartitionReplicaCount(i);
+  return total;
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaCount(unsigned partitionIdx) {
+  std::optional<ArrayRef<int32_t>> replicas = getPartitionNumReplicas();
+  return replicas ? (*replicas)[partitionIdx] : 1;
+}
+
+unsigned WarpSpecializeOp::getTotalPartitionReplicas() {
+  return getPartitionReplicaOffset(getPartitionNumWarps().size());
+}
+
+unsigned WarpSpecializeOp::getPartitionReplicaOffset(unsigned partitionIdx) {
+  unsigned offset = 0;
+  for (unsigned i = 0; i < partitionIdx; ++i)
+    offset += getPartitionReplicaCount(i);
+  return offset;
 }
 
 //===----------------------------------------------------------------------===//

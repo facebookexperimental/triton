@@ -26,7 +26,7 @@ import re
 import zoneinfo
 
 #: The reusable workflows gpu-tests.yml calls, one per GPU. Their step names define the test steps.
-GPU_WORKFLOWS = ("mi350.yml", "b200.yml", "h100.yml")
+GPU_WORKFLOWS = ("mi350.yml", "mi300.yml", "b200.yml", "h100.yml")
 #: The summary job of gpu-tests.yml: fails whenever any suite does, so it is ignored everywhere.
 SUMMARY_JOB = "GPU tests"
 
@@ -96,8 +96,10 @@ def gpu_job(j):
     return bool(j.get("labels")) and not any("ubuntu" in label for label in j["labels"])
 
 
-GPU_PREFIX = {"h100": "H100", "b200": "B200", "mi350": "MI350"}
-GPUS = ("H100", "B200", "MI350")
+GPU_PREFIX = {"h100": "H100", "b200": "B200", "mi350": "MI350", "mi300": "MI300"}
+GPUS = ("H100", "B200", "MI350", "MI300")
+#: Keys of select_view's per-run counts: a run tests from none to every one of GPUS.
+SELECT_COUNTS = tuple(str(n) for n in range(len(GPUS) + 1))
 TEST_PLATFORMS = (*GPUS, "CPU")
 CPU_JOB = "Compiler tests on CPU"
 #: Shared jobs of gpu-tests.yml that every GPU job needs: their failure is a build failure, not a setup failure.
@@ -234,9 +236,8 @@ def _test_jobs(run):
 
 
 def gpu_minutes(run):
-    """GPU runner time of a run's jobs that ran. A skipped job used no runner, and GitHub can give it a started_at
-    after its completed_at."""
-    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if j["conclusion"] != "skipped")
+    """GPU runner time of a run's jobs that held a runner."""
+    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if _ran(j))
 
 
 def step_result(job, step):
@@ -785,7 +786,8 @@ def _outcome_days(gpu_runs, days, outcome, minutes):
 
 
 def _ran(j):
-    """A GPU job that held a runner: it started and ran steps (a skipped job has none)."""
+    """A GPU job that held a runner: it started and ran steps. A skipped job has no steps. Neither does a job cancelled
+    while it waited for a runner, though GitHub sets that job's started_at to the time it was queued."""
     return j["conclusion"] != "skipped" and j.get("steps") and j.get("started_at") and j.get(
         "completed_at") and j["started_at"] < j["completed_at"]
 
@@ -942,7 +944,7 @@ def ops_view(runs, asof):
             gpu_runs, days, lambda r, g=g: gpu_outcome(r, g), lambda r, g=g: sum(
                 mins(j["started_at"], j["completed_at"])
                 for gg, j in _gpu_jobs(r)
-                if gg == g and j["conclusion"] != "skipped"))
+                if gg == g and _ran(j)))
         for g in GPUS
     }
 
@@ -972,7 +974,8 @@ def ops_view(runs, asof):
             "gpu_h_7d": gpu_h(week_ago, asof + "~"), "gpu_h_prev_7d": gpu_h(two_weeks,
                                                                             week_ago), "setup_n": len(setups), "runs_n":
             len(finished), "setup_rate": round(len(setups) / len(finished), 3) if finished else None, "setup_mi350":
-            sum(any(g == "MI350" and setup_step(j)
+            sum(any(g == "MI350" and setup_step(j) for g, j in _gpu_jobs(r)) for r in setups), "setup_mi300":
+            sum(any(g == "MI300" and setup_step(j)
                     for g, j in _gpu_jobs(r))
                 for r in setups), "queue_p50": queue["pr_p50"], "queue_p90": queue["pr_p90"], "pr_n": len(prs),
             "cancelled_pr": sum(r["conclusion"] == "cancelled" for r in prs), "cancelled_gpu_h":
@@ -1058,7 +1061,7 @@ def select_view(runs, asof):
         gpus = [g for g in GPUS if sel.get(g.lower())]
         e = by_day[r["created_at"][:10]].setdefault(
             event, {
-                "runs": 0, "gpus": dict.fromkeys("0123", 0), "build_skipped": 0, "fallback": 0, "per_gpu":
+                "runs": 0, "gpus": dict.fromkeys(SELECT_COUNTS, 0), "build_skipped": 0, "fallback": 0, "per_gpu":
                 dict.fromkeys(GPUS, 0)
             })
         e["runs"] += 1
