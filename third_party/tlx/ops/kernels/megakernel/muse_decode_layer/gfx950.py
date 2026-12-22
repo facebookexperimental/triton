@@ -139,6 +139,7 @@ class Workspace(_runner.Runner):
                          deadline_s=timeout_s)
         self._op_weights = {}
         self._layer_order = ()
+        self._prepared_shapes = ()
         self._next_layer = 0
         self._prepare_failed = False
 
@@ -196,6 +197,7 @@ class Workspace(_runner.Runner):
             raise InvalidInput("Muse decode workspace compilation failed\n" + "\n".join(errors))
         self._op_weights = dict(layers)
         self._layer_order = _layer_indices(config)
+        self._prepared_shapes = config["launch shapes"]
         self._prepare_failed = False
 
     def _prepare_config(self, layers, caches, max_pages, shapes, pre_norm_bf16=False):
@@ -260,6 +262,9 @@ def launch(x, stream, out, new_stream, meta, weights, workspace, layer, *, keep_
     order = workspace._layer_order
     if not order and _runner._capturing():
         raise InvalidInput("prepare the Muse decode workspace before entering a graph capture")
+    if order and (rows, q) not in workspace._prepared_shapes:
+        raise InvalidInput(f"gfx950 Muse decode launch shape ({rows}, {q}) is not one of the workspace's prepared "
+                           f"launch shapes {list(workspace._prepared_shapes)}")
     if order and layer != order[workspace._next_layer]:
         raise InvalidInput(f"gfx950 Muse decode expected layer {order[workspace._next_layer]}, got {layer}")
     finish_step = not order or workspace._next_layer == len(order) - 1

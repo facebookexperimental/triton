@@ -1970,9 +1970,9 @@ def muse_decode_monokernel_workspace(device=None, *, group=None, timeout_s=20.0,
     maps the same indices to real K/V tensor pairs, ``max_pages`` is the largest request page-table width, and
     ``shapes`` gives the launch shapes to compile: decode widths T, or ``(T, q)`` pairs for steps of requests of ``q``
     tokens (``(T, 1)`` is the decode width T; ``(8, 8)`` and ``(16, 8)`` are verify steps of 1 and 2 requests of 8
-    tokens). ``pre_norm_bf16=True`` compiles the last prepared layer with the model's final norm (see
-    ``muse_decode_monokernel``): that layer must have BF16 experts, and every call of it must pass
-    ``pre_norm_bf16=True``. Every rank must pass the same layer order, layer kinds (attention and experts), cache
+    tokens), the only shapes launched after prepare. ``pre_norm_bf16=True`` compiles the last prepared layer with the
+    model's final norm (see ``muse_decode_monokernel``): that layer must have BF16 experts, and every call of it must
+    pass ``pre_norm_bf16=True``. Every rank must pass the same layer order, layer kinds (attention and experts), cache
     format, maximum page-table width, launch shapes and ``pre_norm_bf16``. The workspace checks agreement before
     compiling and reserves aligned page-table staging for the actual KV specializations. Preparation also checks that
     each compiled grid can fit on an otherwise idle device. Call the prepared layers in increasing index order on each

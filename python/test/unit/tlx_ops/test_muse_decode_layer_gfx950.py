@@ -16,6 +16,7 @@ import math
 import os
 import pathlib
 import random
+import re
 import socket
 import sys
 import threading
@@ -1108,6 +1109,96 @@ def test_verify_shapes_are_normalized():
             gfx950._launch_shapes((bad, ))
 
 
+def _prepared_shapes_worker(rank, world, port):
+    _init_cpu(rank, world, port)
+    peer.PeerScratch = _CpuPeer
+    _runner.build_experts = lambda *tensors, **kwargs: ()
+    torch.cuda.device = contextlib.nullcontext  # prepare's device context, on the CPU
+    cpu, cpu_group = torch.device("cpu"), dist.new_group(backend="gloo")
+    full = gfx950.prepare_weights(_host_weights(), None, True, cpu, group=None)
+    layers = {1: dataclasses.replace(full, full=False), 2: full}
+    caches = tuple(torch.zeros(64, 2, 64, dtype=torch.uint8).view(torch.float8_e4m3fn) for _ in range(2))
+
+    def workspace(shapes=None):
+        """A workspace prepared for ``shapes`` (``None``: not prepared), without prepare's compiles and mailbox
+        binding, that records the ``(layer, rows, q)`` of its launches in ``ws.launched``."""
+        ws = gfx950.Workspace(cpu, group=None, cpu_group=cpu_group, timeout_s=20.0)
+        ws.launched = []
+
+        def record(layer, stream, x, **kwargs):
+            ws.launched.append((layer, kwargs["rows"], kwargs["query_length"]))
+            return kwargs["out"], kwargs["attn_out"]
+
+        ws.precompile, ws.bind, ws.launch = (lambda rows, q=1: None), (lambda **kwargs: None), record
+        if shapes is not None:
+            ws.prepare(layers, caches={i: caches for i in layers}, max_pages=1, shapes=shapes)
+        return ws
+
+    def call(ws, layer, rows, q):
+        """Launch ``layer`` on ``rows`` rows of ``q``-token requests."""
+        x, stream = torch.zeros(rows, _HIDDEN, dtype=torch.bfloat16), torch.zeros(rows, _HIDDEN)
+        lengths, pages = torch.full((rows, ), 64, dtype=torch.int32), torch.zeros(rows, 16, dtype=torch.int32)
+        meta = dict(seq=lengths, loc=torch.arange(rows), pt=pages, cos_sin=torch.zeros(16, 64), k_cache=caches[0],
+                    v_cache=caches[1])
+        gfx950.launch(x, stream, torch.empty_like(x), torch.empty_like(stream), meta, layers[layer], ws, layer,
+                      keep_residual_cols=False, query_length=q)
+
+    def rejects(ws, layer, prepared, *shapes):
+        """Each ``(rows, q)`` in ``shapes`` raises at ``layer``, naming the workspace's ``prepared`` launch shapes."""
+        for rows, q in shapes:
+            message = (f"gfx950 Muse decode launch shape ({rows}, {q}) is not one of the workspace's prepared launch "
+                       f"shapes {prepared}")
+            with pytest.raises(InvalidInput, match=f"^{re.escape(message)}$"):
+                call(ws, layer, rows, q)
+
+    # Each rejection below happens at the step's first layer, or after it, before the workspace launches or moves its
+    # layer cursor. Prepared for one verify request of 8 tokens: a step of two requests (16 rows) raises.
+    verify = workspace(shapes=((8, 8), ))
+    rejects(verify, 1, [(8, 8)], (16, 8))
+    assert verify._next_layer == 0 and verify.launched == []
+    call(verify, 1, 8, 8)
+    rejects(verify, 2, [(8, 8)], (16, 8))
+    assert verify._next_layer == 1 and verify.launched == [(1, 8, 8)]
+    call(verify, 2, 8, 8)
+    assert verify._next_layer == 0
+    # Prepared for decode steps of 8 rows: a verify launch of 8 rows raises, and so does a decode width it did not
+    # prepare.
+    decode = workspace(shapes=(8, ))
+    rejects(decode, 1, [(8, 1)], (8, 8), (1, 1), (16, 1))
+    assert decode._next_layer == 0 and decode.launched == []
+    call(decode, 1, 8, 1)
+    rejects(decode, 2, [(8, 1)], (8, 8), (1, 1), (16, 1))
+    assert decode._next_layer == 1 and decode.launched == [(1, 8, 1)]
+    call(decode, 2, 8, 1)
+    assert decode._next_layer == 0
+    # Prepared for (1, 1) and (8, 8): (8, 1) raises, though its rows and its q each appear in a prepared shape.
+    pair = workspace(shapes=(1, (8, 8)))
+    rejects(pair, 1, [(1, 1), (8, 8)], (8, 1))
+    assert pair._next_layer == 0 and pair.launched == []
+    # Prepared for (8, 1) and (8, 8): both launch.
+    both = workspace(shapes=(8, (8, 8)))
+    for q in (8, 1):
+        call(both, 1, 8, q)
+        call(both, 2, 8, q)
+    assert both._next_layer == 0 and both.launched == [(1, 8, 8), (2, 8, 8), (1, 8, 1), (2, 8, 1)]
+    # Not prepared: a launch of a supported shape runs as before.
+    eager = workspace()
+    call(eager, 2, 8, 8)
+    assert eager.launched == [(2, 8, 8)]
+    dist.destroy_process_group(cpu_group)
+    dist.destroy_process_group()
+
+
+def test_prepared_workspace_takes_only_its_launch_shapes():
+    """Eight Gloo ranks on the CPU, ``prepare``'s compiles and mailbox binding stubbed out. A prepared workspace
+    launches only the ``(rows, q)`` launch shapes it was prepared with. Any other supported shape raises
+    ``InvalidInput`` naming the prepared shapes, before it launches and without moving the layer cursor: a verify
+    step of another request count, a verify step on a workspace prepared for decode, a decode width it did not
+    prepare, and a shape whose rows and q each appear in a different prepared shape. A workspace prepared for
+    ``(8, 1)`` and ``(8, 8)`` launches both; an unprepared workspace launches a supported shape as before."""
+    _spawn(_prepared_shapes_worker, _WORLD, timeout_s=300)
+
+
 def test_verify_row_lengths():
     """A verify launch's row lengths (``_runner.row_lengths``, device ops only): row ``t`` of a request of ``n`` cached
     keys counts ``n + 1 + t`` keys, its own included. At 2043 cached keys, rows 0-3 attend key 0 and rows 4-7 start
@@ -1518,9 +1609,11 @@ class _GpuPeer:
 
 @requires_gfx950
 def test_verify_variants_compile():
-    """Rank 0's verify variants (both layer kinds at ``(8, 8)`` and ``(16, 8)``, whole and part rows) compile on one
-    gfx950 GPU, fit 256 resident CTAs and use no scratch memory. A compile needs no peers, so a one-GPU run guards
-    the verify forms of the kernel."""
+    """Rank 0's verify variants at ``(8, 8)`` and ``(16, 8)`` compile on one gfx950 GPU, fit 256 resident CTAs and use
+    no scratch memory: both layer kinds with MXFP4 experts (whole and part rows), and layers like the model's first
+    (sliding) and last (full, with the final norm) with BF16 experts, compiled before their slices exist as in
+    :func:`test_bf16_variants_compile`. A compile needs no peers, so a one-GPU run guards the verify forms of the
+    kernel."""
     device = torch.device("cuda", torch.cuda.current_device())
     dense = {name: t.to(device) for name, t in _host_weights().items() if name not in ("w13", "s13", "w2", "s2")}
     for name in ("pen_gain", "alpha1", "beta1", "pre_gain"):
@@ -1529,10 +1622,14 @@ def test_verify_variants_compile():
     runner = _runner.Runner(rank=0, device=device, peer=_GpuPeer(device))
     runner.add_layer(1, packed, full=False)
     runner.add_layer(2, packed, full=True)
+    runner.add_layer(0, dataclasses.replace(packed, experts=None), full=False, bf16=True)
+    runner.add_layer(61, dataclasses.replace(packed, experts=None), full=True, bf16=True)
+    runner.final_norm_layer = 61
     for rows in widths.VERIFY_WIDTHS:
         runner.precompile(rows, widths.VERIFY_Q)
     assert runner._compiled == runner.variants(8, 8) | runner.variants(16, 8)
-    assert len(runner._compiled) == 6
+    # Layers 1 and 2: 1 + 1 at 8 rows, 2 + 2 at 16. Layer 0: 1 + 2. Layer 61: one with the final norm at each shape.
+    assert len(runner._compiled) == 11
     assert _spilled_variants() == []
 
 
@@ -2385,23 +2482,26 @@ def _launch_outputs(ws, cpu_group, full, batch, weights, packed, layer_idx=1):
                 a=a_out), stale
 
 
-def _verify_worker(rank, world, port, cells):
+def _verify_worker(rank, world, port, cells, bf16=False):
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    failures = []
+    weights, stored = (_bf16_layer_weights if bf16 else _layer_weights)(device, rank, _SEED)
+    packed, failures = ops.muse_decode_monokernel_weights(stored, full=False), []
     for full in (False, True):
-        packed = ops.muse_decode_monokernel_weights(stored, full=full)
+        packed = dataclasses.replace(packed, full=full)
+        # BF16 experts: as the model's first (sliding) and last (full) layers hold them.
+        layer_idx = (61 if full else 0) if bf16 else 1
         for cached in cells:
             batch = _make_verify_batch(device, rank, cached, _SEED + len(cached))
             long = full and _VERIFY_LONG in cached
             if long:
                 _flatten_keys(batch)
             _poison_verify(batch, full)
-            more, _ = _run_case(ws, rank, cpu_group, full, batch, weights, packed, z_cos=_LONG_Z_COS if long else 0.998)
+            more, _ = _run_case(ws, rank, cpu_group, full, batch, weights, packed, layer_idx=layer_idx,
+                                z_cos=_LONG_Z_COS if long else 0.998)
             failures += [f"{_verify_label(full, cached)}: {f}" for f in more]
     failures += _spilled_variants()
-    _finish(ws, cpu_group, failures, "verify steps")
+    _finish(ws, cpu_group, failures, "BF16 verify steps" if bf16 else "verify steps")
 
 
 @requires_tp8
@@ -2414,6 +2514,14 @@ def test_verify_matches_an_unfused_reference():
     (``_poison_verify``). Every rank's outputs are the same bits. A CUDA graph replay gives the eager bits, before and
     after the inputs change in place. No variant uses scratch."""
     _spawn(_verify_worker, _WORLD, _VERIFY_CACHED, timeout_s=3600)
+
+
+@requires_tp8_bf16
+def test_bf16_verify_matches_an_unfused_reference():
+    """As :func:`test_verify_matches_an_unfused_reference` on its cells of one request (3000 cached keys) and of two
+    (2043 and 3004), with BF16 experts, as the model's layers 0 (sliding) and 61 (full) hold them: the experts of every
+    row and pick are checked as in :func:`test_bf16_layer_matches_an_unfused_reference`."""
+    _spawn(_verify_worker, _WORLD, ((3000, ), (2043, 3004)), True, timeout_s=3600)
 
 
 def _alone_worker(rank, world, port, cells):
@@ -2504,23 +2612,28 @@ def test_verify_rows_match_decode_steps():
     _spawn(_rows_worker, _WORLD, ((3000, ), (2043, )), timeout_s=2400)
 
 
-def _mixed_steps(rank, world, port):
-    """This rank's workspace with a sliding layer 1 and a full layer 2, prepared for decode steps of 8 rows and verify
-    steps of 1 and 2 requests, and ``step(shape)``: one adapter step of that launch shape from its batch's residual
-    rows, returning the bits of the residual and the next attention input."""
+def _mixed_steps(rank, world, port, ends=False):
+    """This rank's workspace with a sliding layer 1 and a full layer 2 (``ends``: the model's two ends, :func:`_ends`,
+    with the final norm), prepared for decode steps of 8 rows and verify steps of 1 and 2 requests, and
+    ``step(shape)``: one adapter step of that launch shape from its batch's residual rows, returning the bits of the
+    residual and the next attention input."""
     device, cpu_group = _init(rank, world, port)
     ws = _workspace(device, cpu_group)
-    weights, stored = _layer_weights(device, rank, _SEED)
-    kinds = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2) for i in (1, 2)}
+    if ends:
+        kinds, cos_sin = _ends(device, rank)
+    else:
+        weights, stored = _layer_weights(device, rank, _SEED)
+        kinds, cos_sin = {i: ops.muse_decode_monokernel_weights(stored, full=i == 2)
+                          for i in (1, 2)}, weights["cos_sin"]
     q = widths.VERIFY_Q
     batches = {(8, 1): _make_batch(device, rank,
                                    _LENGTHS[:8], _SEED), (q, q): _make_verify_batch(device, rank, (3000, ), _SEED),
                (2 * q, q): _make_verify_batch(device, rank, (2043, 3004), _SEED)}
     caches = {shape: {i: (b.k_cache.clone(), b.v_cache.clone()) for i in kinds} for shape, b in batches.items()}
     ws.prepare(kinds, caches=caches[(q, q)], max_pages=max(b.page_table.shape[1] for b in batches.values()),
-               shapes=tuple(batches))
+               shapes=tuple(batches), pre_norm_bf16=ends)
     metas = {
-        shape: {i: dict(b.meta(*caches[shape][i]), cos_sin=weights["cos_sin"])
+        shape: {i: dict(b.meta(*caches[shape][i]), cos_sin=cos_sin)
                 for i in kinds}
         for shape, b in batches.items()
     }
@@ -2528,14 +2641,16 @@ def _mixed_steps(rank, world, port):
 
     def step(shape):
         streams[shape].copy_(batches[shape].h)
-        return [_bits(t) for t in _adapter_step(ws, kinds, streams[shape], batches[shape].a, metas[shape])]
+        return [
+            _bits(t) for t in _adapter_step(ws, kinds, streams[shape], batches[shape].a, metas[shape], pre_norm=ends)
+        ]
 
     return SimpleNamespace(cpu_group=cpu_group, ws=ws, kinds=kinds, batches=batches, metas=metas, streams=streams,
-                           step=step)
+                           step=step, pre_norm=ends)
 
 
-def _mixed_worker(rank, world, port):
-    s = _mixed_steps(rank, world, port)
+def _mixed_worker(rank, world, port, ends=False):
+    s = _mixed_steps(rank, world, port, ends)
     q = widths.VERIFY_Q
     order = ((q, q), (8, 1), (2 * q, q), (8, 1))
     ref, failures = {}, []
@@ -2559,7 +2674,7 @@ def _mixed_worker(rank, world, port):
         graphs[shape] = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graphs[shape]):
             outs[shape] = _adapter_step(s.ws, s.kinds, s.streams[shape], s.batches[shape].a, s.metas[shape],
-                                        check=False)
+                                        check=False, pre_norm=s.pre_norm)
     start = int(s.ws.step.item())
     for i in range(4):
         for shape in order:
@@ -2591,8 +2706,10 @@ def _mixed_worker(rank, world, port):
 
 
 @requires_tp8
-def test_verify_graph_replay():
+@pytest.mark.parametrize("ends", _ENDS)
+def test_verify_graph_replay(ends):
     """Verify steps of 1 and 2 requests alternate with decode steps of 8 rows in one prepared workspace (a sliding and
-    a full layer, adapter hand-offs): every step gives the bits of its first eager step, whether it runs eagerly or as
-    a replayed CUDA graph, and also across the int32 wraps of the launch tag and of the step counter."""
-    _spawn(_mixed_worker, _WORLD, timeout_s=1800)
+    a full layer, adapter hand-offs; ``ends``: :func:`_ends`, whose BF16 expert layers 0 and 61 run the verify steps
+    too, 61 with the final norm): every step gives the bits of its first eager step, whether it runs eagerly or as a
+    replayed CUDA graph, and also across the int32 wraps of the launch tag and of the step counter."""
+    _spawn(_mixed_worker, _WORLD, ends, timeout_s=1800)
