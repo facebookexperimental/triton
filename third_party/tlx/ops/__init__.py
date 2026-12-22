@@ -286,6 +286,25 @@ def mm(a, b, *, out=None, space=None, b_static=False):
     return fn(a, b, out=out, space=space_name, invariance=invariance, **promise)
 
 
+def _paged_prefill_dispatch(q, k, v, tables, *, space, target=None):
+    """``paged_prefill`` validation and dispatch, shared by the op and its launch plan."""
+    import torch
+
+    if not all(isinstance(t, torch.Tensor) for t in (q, k, v, tables)):
+        raise InvalidInput("tlx.ops.paged_prefill expects tensor inputs")
+    _check_explicit_target(target, (q, k, v, tables))
+    if target is None and (not q.is_cuda or any(t.device != q.device for t in (k, v, tables))):
+        raise InvalidInput("tlx.ops.paged_prefill expects inputs on one GPU")
+    space_name, invariance = _normalize_space_arg("paged_prefill", space)
+    _check_single_config_space("paged_prefill", space_name)
+    fn, spec = (impl_for("paged_prefill", device=q.device) if target is None else impl_for(
+        "paged_prefill", target=target))
+    check_inputs(spec, dtype=q.dtype)
+    check_backward(spec, q, k, v)
+    _check_enforced("paged_prefill", spec, invariance)
+    return fn, spec
+
+
 def paged_prefill(q, k, v, tables, *, kv_length=None, window=0, space=None):
     """BF16 causal GQA prefill over 64-token KV pages, forward only.
 
@@ -310,18 +329,15 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0, space=None):
     """
     import torch
 
-    if not all(isinstance(t, torch.Tensor) for t in (q, k, v, tables)):
-        raise InvalidInput("tlx.ops.paged_prefill expects tensor inputs")
-    if not q.is_cuda or any(t.device != q.device for t in (k, v, tables)):
-        raise InvalidInput("tlx.ops.paged_prefill expects inputs on one GPU")
-    space_name, invariance = _normalize_space_arg("paged_prefill", space)
-    _check_single_config_space("paged_prefill", space_name)
-    fn, spec = impl_for("paged_prefill", device=q.device)
-    check_inputs(spec, dtype=q.dtype)
-    check_backward(spec, q, k, v)
-    _check_enforced("paged_prefill", spec, invariance)
+    fn, _ = _paged_prefill_dispatch(q, k, v, tables, space=space)
     with torch.cuda.device(q.device):
         return fn(q, k, v, tables, kv_length=kv_length, window=window)
+
+
+def _paged_prefill_launch_plan(q, k, v, tables, *, target, kv_length=None, window=0, space=None):
+    """The ``LaunchPlan`` for ``paged_prefill`` on an explicit target; CPU tensors."""
+    _, spec = _paged_prefill_dispatch(q, k, v, tables, space=space, target=target)
+    return _launch_plan_impl(spec)(q, k, v, tables, kv_length=kv_length, window=window, target=target)
 
 
 def int4_embedding(weights, weights_offsets, indices, offsets, D, *, out=None, space=None):
@@ -3706,49 +3722,11 @@ def _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_l
         raise InvalidInput(f"tlx.ops.paged_attention_decode: {error}") from error
 
 
-def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k, softmax_scale, causal,
-                            window_size, block_table, softcap, q_descale, k_descale, v_descale, q_scales=None,
-                            alibi_slopes=None, output_scale=None, qq_bias=None, sinks=None, shuffled_kv_cache=False,
-                            skip_reduce=False, *, space=None):
-    """Forward-only causal GQA prefill over a paged K/V cache; a drop-in for AITER's
-    ``aiter.ops.triton.attention.unified_attention`` with the same arguments.
-
-    ``q`` is packed ``(tokens, q_heads, head_dim)``; sequence ``b`` owns rows
-    ``cu_seqlens_q[b]:cu_seqlens_q[b + 1]``, which are the last of its
-    ``seqused_k[b]`` keys, so any earlier keys are a cached prefix. ``k`` and ``v``
-    are ``(blocks, page, kv_heads, head_dim)`` and ``block_table[b, p]`` is the
-    physical block of sequence ``b``'s page ``p``. ``window_size=(W - 1, 0)`` limits
-    each row to its last ``W`` keys, itself included; ``(-1, -1)`` disables it.
-    ``max_seqlen_q`` and ``max_seqlen_k`` bound every sequence's query rows and keys.
-    The result is written into ``out``, which is returned.
-
-    On gfx1250, the supported shape is BF16 GQA8, head dimension 64, page 64,
-    scale 0.125, and window 0 or 2048. It also accepts AITER's shuffled 5-D
-    cache: K ``[blocks, kv_heads, 8, 64, 8]`` and V
-    ``[blocks, kv_heads, 8, 64, 8]`` with dimension order
-    ``[block, head, D/8, token, D%8]`` and
-    ``[block, head, token/8, D, token%8]``, respectively. All tensors must be
-    contiguous; Q/K/V/output bases must be 16-byte aligned, and output must
-    not share storage with any input. Lengths are read from device metadata;
-    they and both host bounds must fit int32. Changing lengths or physical
-    cache capacity reuses the compiled kernel for the selected tile/layout.
-
-    Callers provide monotonic, nonnegative ``cu_seqlens_q`` offsets within Q's
-    token capacity, with each difference at most ``max_seqlen_q`` and no
-    greater than its ``seqused_k`` entry. Each KV length is nonnegative and
-    at most ``max_seqlen_k``. Referenced page IDs must be valid and logical
-    cache values finite; unused final-page slots are ignored. Metadata values
-    are not copied to the host for validation. Empty sequences are skipped;
-    output rows outside the packed offsets are left untouched.
-    On gfx1250, FP32 dot products and intermediate weighted-value sums must
-    remain finite, as for ``paged_prefill``.
-
-    Supported subset: causal, BF16/FP16 Q, no softcap, no Q scales or FP4,
-    no ALiBi, ``qq_bias`` or sinks, and ``skip_reduce=False``. On gfx950, the
-    linear cache accepts K/V of Q's dtype or FP8 (e4m3fn) K/V with one-element
-    float32 ``k_descale`` / ``v_descale`` (stored value * descale). gfx1250 has
-    the BF16 restrictions above. Unsupported options raise ``InvalidInput``.
-    """
+def _paged_attention_prefill_dispatch(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k, softmax_scale,
+                                      causal, window_size, block_table, softcap, q_descale, k_descale, v_descale,
+                                      q_scales=None, alibi_slopes=None, output_scale=None, qq_bias=None, sinks=None,
+                                      shuffled_kv_cache=False, skip_reduce=False, *, space, target=None):
+    """``paged_attention_prefill`` validation and dispatch, shared by the op and its launch plan."""
     import torch
     name = "tlx.ops.paged_attention_prefill"
     unsupported = {
@@ -3758,6 +3736,7 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     }
     if any(unsupported.values()):
         raise InvalidInput(f"{name} does not support {[key for key, bad in unsupported.items() if bad]}")
+    _check_explicit_target(target, (q, k, v, out, cu_seqlens_q, seqused_k, block_table))
     if q.ndim != 3 or k.ndim != (5 if shuffled_kv_cache else 4):
         layout = "5-D shuffled" if shuffled_kv_cache else "4-D (blocks, page, kv_heads, head_dim)"
         raise InvalidInput(f"{name} does not support these q/k/v shapes; "
@@ -3813,7 +3792,8 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
         raise InvalidInput(f"{name} expects window_size (W - 1, 0) or (-1, -1); got {window_size!r}")
     space_name, invariance = _normalize_space_arg("paged_attention_prefill", space)
     _check_single_config_space("paged_attention_prefill", space_name)
-    fn, spec = impl_for("paged_attention_prefill", device=q.device)
+    fn, spec = (impl_for("paged_attention_prefill", device=q.device) if target is None else impl_for(
+        "paged_attention_prefill", target=target))
     if kv_fp8 and spec.arch == "gfx1250":
         raise InvalidInput(f"{name} on gfx1250 requires BF16 Q/K/V")
     if shuffled_kv_cache and spec.arch != "gfx1250":
@@ -3821,6 +3801,60 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[2], GROUP=q.shape[1] // num_kv_heads)
     check_backward(spec, q, k, v, out, k_descale, v_descale)
     _check_enforced("paged_attention_prefill", spec, invariance)
+    return fn, spec
+
+
+def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k, softmax_scale, causal,
+                            window_size, block_table, softcap, q_descale, k_descale, v_descale, q_scales=None,
+                            alibi_slopes=None, output_scale=None, qq_bias=None, sinks=None, shuffled_kv_cache=False,
+                            skip_reduce=False, *, space=None):
+    """Forward-only causal GQA prefill over a paged K/V cache; a drop-in for AITER's
+    ``aiter.ops.triton.attention.unified_attention`` with the same arguments.
+
+    ``q`` is packed ``(tokens, q_heads, head_dim)``; sequence ``b`` owns rows
+    ``cu_seqlens_q[b]:cu_seqlens_q[b + 1]``, which are the last of its
+    ``seqused_k[b]`` keys, so any earlier keys are a cached prefix. ``k`` and ``v``
+    are ``(blocks, page, kv_heads, head_dim)`` and ``block_table[b, p]`` is the
+    physical block of sequence ``b``'s page ``p``. ``window_size=(W - 1, 0)`` limits
+    each row to its last ``W`` keys, itself included; ``(-1, -1)`` disables it.
+    ``max_seqlen_q`` and ``max_seqlen_k`` bound every sequence's query rows and keys.
+    The result is written into ``out``, which is returned.
+
+    On gfx1250, the supported shape is BF16 GQA8, head dimension 64, page 64,
+    scale 0.125, and window 0 or 2048. It also accepts AITER's shuffled 5-D
+    cache: K ``[blocks, kv_heads, 8, 64, 8]`` and V
+    ``[blocks, kv_heads, 8, 64, 8]`` with dimension order
+    ``[block, head, D/8, token, D%8]`` and
+    ``[block, head, token/8, D, token%8]``, respectively. All tensors must be
+    contiguous; Q/K/V/output bases must be 16-byte aligned, and output must
+    not share storage with any input. Lengths are read from device metadata;
+    they and both host bounds must fit int32. Changing lengths or physical
+    cache capacity reuses the compiled kernel for the selected tile/layout.
+
+    Callers provide monotonic, nonnegative ``cu_seqlens_q`` offsets within Q's
+    token capacity, with each difference at most ``max_seqlen_q`` and no
+    greater than its ``seqused_k`` entry. Each KV length is nonnegative and
+    at most ``max_seqlen_k``. Referenced page IDs must be valid and logical
+    cache values finite; unused final-page slots are ignored. Metadata values
+    are not copied to the host for validation. Empty sequences are skipped;
+    output rows outside the packed offsets are left untouched.
+    On gfx1250, FP32 dot products and intermediate weighted-value sums must
+    remain finite, as for ``paged_prefill``.
+
+    Supported subset: causal, BF16/FP16 Q, no softcap, no Q scales or FP4,
+    no ALiBi, ``qq_bias`` or sinks, and ``skip_reduce=False``. On gfx950, the
+    linear cache accepts K/V of Q's dtype or FP8 (e4m3fn) K/V with one-element
+    float32 ``k_descale`` / ``v_descale`` (stored value * descale). gfx1250 has
+    the BF16 restrictions above. Unsupported options raise ``InvalidInput``.
+    """
+    import torch
+
+    fn, spec = _paged_attention_prefill_dispatch(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k,
+                                                 softmax_scale, causal, window_size, block_table, softcap, q_descale,
+                                                 k_descale, v_descale, q_scales=q_scales, alibi_slopes=alibi_slopes,
+                                                 output_scale=output_scale, qq_bias=qq_bias, sinks=sinks,
+                                                 shuffled_kv_cache=shuffled_kv_cache, skip_reduce=skip_reduce,
+                                                 space=space)
     with torch.cuda.device(q.device):
         kwargs = ({"shuffled_kv_cache": shuffled_kv_cache}
                   if spec.arch == "gfx1250" else {"k_descale": k_descale, "v_descale": v_descale})
@@ -3828,6 +3862,26 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
         fn(q, k, v, cu_seqlens_q, lengths, block_table, max_seqlen_q, sm_scale=float(softmax_scale),
            sliding_window=int(window_size[0]) + 1, out=out, max_context_len=max_seqlen_k, **kwargs)
     return out
+
+
+def _paged_attention_prefill_launch_plan(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k,
+                                         softmax_scale, causal, window_size, block_table, softcap, q_descale, k_descale,
+                                         v_descale, q_scales=None, alibi_slopes=None, output_scale=None, qq_bias=None,
+                                         sinks=None, shuffled_kv_cache=False, skip_reduce=False, *, target, space=None):
+    """The ``LaunchPlan`` for ``paged_attention_prefill`` on an explicit target; CPU tensors.
+
+    Only the gfx1250 entry carries a plan, so another arch's spec is refused
+    by ``_launch_plan_impl`` before anything here assumes its signature.
+    """
+    _, spec = _paged_attention_prefill_dispatch(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k,
+                                                softmax_scale, causal, window_size, block_table, softcap, q_descale,
+                                                k_descale, v_descale, q_scales=q_scales, alibi_slopes=alibi_slopes,
+                                                output_scale=output_scale, qq_bias=qq_bias, sinks=sinks,
+                                                shuffled_kv_cache=shuffled_kv_cache, skip_reduce=skip_reduce,
+                                                space=space, target=target)
+    return _launch_plan_impl(spec)(q, k, v, cu_seqlens_q, seqused_k, block_table, max_seqlen_q,
+                                   sm_scale=float(softmax_scale), sliding_window=int(window_size[0]) + 1, out=out,
+                                   max_context_len=max_seqlen_k, shuffled_kv_cache=shuffled_kv_cache, target=target)
 
 
 def paged_attention_decode_workspace(query, key_cache, value_cache, block_tables, *, query_length=1, sliding_window=0,
