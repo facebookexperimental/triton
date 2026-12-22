@@ -692,95 +692,70 @@ bool hasSameBufferReuseKey(TMEMAllocOp lhs, TMEMAllocOp rhs) {
              getIntegerAttrOr(rhs, kBufferCopyAttrName, -1);
 }
 
-struct TmemReuseView {
-  int64_t offset = 0;
-  int64_t sliceSize = 0;
-};
-
-std::optional<TmemReuseView> getReuseView(TMEMAllocOp representative,
-                                          TMEMAllocOp duplicate) {
-  int64_t baseOffset =
-      getIntegerAttrOr(representative, kBufferOffsetAttrName, 0);
-  if (baseOffset != 0)
+std::optional<TmemMemberSlice> getReuseView(TMEMAllocOp representative,
+                                            TMEMAllocOp duplicate) {
+  if (getIntegerAttrOr(representative, kBufferOffsetAttrName, 0) != 0)
     return std::nullopt;
 
   auto baseType = representative.getResult().getType();
   auto duplicateType = duplicate.getResult().getType();
-  if (baseType.getRank() != duplicateType.getRank())
+  int64_t columnOffset = getIntegerAttrOr(duplicate, kBufferOffsetAttrName, 0);
+  TmemMemberSlice full{0, static_cast<int32_t>(baseType.getShape().back())};
+  if (columnOffset == 0 && baseType == duplicateType)
+    return full;
+
+  // Reinterpret only complete allocations with the same leading dimensions.
+  if (baseType.getShape().drop_back() != duplicateType.getShape().drop_back() ||
+      baseType.getShape() != baseType.getAllocShape() ||
+      duplicateType.getShape() != duplicateType.getAllocShape())
     return std::nullopt;
 
-  ArrayRef<int64_t> baseShape = baseType.getShape();
-  ArrayRef<int64_t> duplicateShape = duplicateType.getShape();
-  for (int i = 0, e = baseType.getRank() - 1; i < e; ++i)
-    if (baseShape[i] != duplicateShape[i])
-      return std::nullopt;
-
-  int64_t duplicateOffset =
-      getIntegerAttrOr(duplicate, kBufferOffsetAttrName, 0);
-  if (duplicateOffset < 0)
+  auto baseWidth = baseType.getElementTypeBitWidth();
+  auto duplicateWidth = duplicateType.getElementTypeBitWidth();
+  if (baseWidth != duplicateWidth &&
+      (baseWidth != 2 * duplicateWidth || duplicateType.getShape().back() % 2))
     return std::nullopt;
 
-  int64_t baseBlockN = baseShape.back();
-  int64_t duplicateBlockN = duplicateShape.back();
-  int64_t baseElemWidth = baseType.getElementTypeBitWidth();
-  int64_t duplicateElemWidth = duplicateType.getElementTypeBitWidth();
-
-  int64_t sliceSize = 0;
-  if (baseElemWidth == duplicateElemWidth) {
-    sliceSize = duplicateBlockN;
-  } else if (baseElemWidth == duplicateElemWidth * 2) {
-    if (duplicateBlockN % 2 != 0)
-      return std::nullopt;
-    // createReinterpretType uses an unpacked 16-bit view (colStride = 2).
-    // Each element still occupies a 32-bit TMEM column, so the source slice
-    // must own the full destination column footprint.
-    sliceSize = duplicateBlockN;
-  } else {
-    return std::nullopt;
-  }
-
-  if (sliceSize <= 0 || duplicateOffset + sliceSize > baseBlockN)
+  auto base = getTmemAllocSizes(baseType);
+  auto member = getTmemAllocSizes(duplicateType);
+  if (member.numRows > base.numRows || columnOffset < 0 ||
+      columnOffset > base.numCols - member.numCols)
     return std::nullopt;
 
-  return TmemReuseView{duplicateOffset, sliceSize};
-}
+  // Indexing the replacement must retain the backing's per-stage stride.
+  // The leading dimensions match, so equal total columns imply equal strides.
+  if (baseType.getRank() == 3 && baseType.getDimSize(0) > 1 &&
+      base.numCols != member.numCols)
+    return std::nullopt;
 
-MemDescType createReinterpretType(OpBuilder &builder, MemDescType type) {
-  int64_t elemBitWidth = type.getElementTypeBitWidth();
-  assert((elemBitWidth == 16 || elemBitWidth == 32) &&
-         "unsupported TMEM element bit width");
-
-  auto encoding = cast<TensorMemoryEncodingAttr>(type.getEncoding());
-  unsigned colStride = 32 / elemBitWidth;
-  auto outputEncoding = TensorMemoryEncodingAttr::get(
-      builder.getContext(), type.getShape()[type.getRank() - 2],
-      type.getShape().back(), colStride, encoding.getCGALayout(),
-      encoding.getTwoCTAs(), encoding.getCtaMode());
-  return MemDescType::get(type.getShape(), type.getElementType(),
-                          outputEncoding, type.getMemorySpace(),
-                          type.getMutableMemory(), type.getAllocShape());
+  if (columnOffset == 0)
+    return full;
+  return getTmemMemberSlice(baseType, duplicateType, columnOffset,
+                            member.numCols);
 }
 
 Value createReuseView(OpBuilder &builder, TMEMAllocOp representative,
-                      TMEMAllocOp duplicate, TmemReuseView view) {
+                      TMEMAllocOp duplicate, TmemMemberSlice view) {
   auto duplicateType = duplicate.getResult().getType();
-  if (representative.getResult().getType() == duplicateType &&
-      view.offset == 0) {
-    return representative.getResult();
-  }
+  Value source = representative.getResult();
+  if (source.getType() == duplicateType && view.offset == 0)
+    return source;
 
   builder.setInsertionPoint(duplicate);
-  auto representativeType = representative.getResult().getType();
-  auto subSlice = TMEMSubSliceOp::create(
-      builder, duplicate.getLoc(), representative.getResult(), view.offset,
-      view.sliceSize, representativeType.getRank() - 1);
-  auto reinterpretType = createReinterpretType(builder, duplicateType);
+  auto partitions = getPartitionWsTagIds(duplicate);
+  auto stageCluster = getStageCluster(duplicate);
+  if (view.offset != 0) {
+    auto subSlice = TMEMSubSliceOp::create(
+        builder, duplicate.getLoc(), source, view.offset, view.size,
+        representative.getResult().getType().getRank() - 1);
+    assignStageCluster(subSlice, partitions, stageCluster, builder);
+    source = subSlice;
+  }
+
+  // The duplicate's users depend on its exact encoding, including packing.
   auto reinterpret = MemDescReinterpretOp::create(builder, duplicate.getLoc(),
-                                                  reinterpretType, subSlice);
-  assignStageCluster(subSlice, getPartitionWsTagIds(duplicate),
-                     getStageCluster(duplicate), builder);
-  assignStageCluster(reinterpret, getPartitionWsTagIds(duplicate),
-                     getStageCluster(duplicate), builder);
+                                                  duplicateType, source);
+  assignStageCluster(reinterpret, partitions, stageCluster, builder);
   return reinterpret.getResult();
 }
 
@@ -839,8 +814,7 @@ void coalesceDuplicateTmemAllocsByBufferId(triton::FuncOp funcOp) {
     for (TMEMAllocOp duplicate : group) {
       if (duplicate == representative)
         continue;
-      std::optional<TmemReuseView> view =
-          getReuseView(representative, duplicate);
+      auto view = getReuseView(representative, duplicate);
       assert(view && "representative compatibility changed");
 
       Value replacement =

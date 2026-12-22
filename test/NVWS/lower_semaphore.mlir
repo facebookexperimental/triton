@@ -2006,23 +2006,40 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
 
 //--- coalesce-tmem.mlir
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #tmem_base = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
-#tmem_f16_view = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 2>
+#tmem_tile = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  // CHECK-DAG: #[[TMEM_F16_VIEW:[a-zA-Z0-9_]+]] = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 2>
+  // CHECK-DAG: #[[PACKED:[a-zA-Z0-9_]+]] = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+  // CHECK-DAG: #[[TILE:[a-zA-Z0-9_]+]] = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
   // CHECK: tt.func @coalesce_same_buffer_id_tmem_allocs
   tt.func @coalesce_same_buffer_id_tmem_allocs() {
     // CHECK: [[BASE:%.*]] = ttng.tmem_alloc : () -> !ttg.memdesc<1x128x128xf32,
     %base = ttng.tmem_alloc {buffer.copy = 1 : i32, buffer.id = 42 : i32, buffer.offset = 0 : i32} : () -> !ttg.memdesc<1x128x128xf32, #tmem_base, #ttng.tensor_memory, mutable>
-    // CHECK-NOT: ttng.tmem_alloc {{.*}}buffer.id = 42
-    // CHECK: [[SUB:%.*]] = ttng.tmem_subslice [[BASE]] {dim = 2 : i32, offset = 0 : i32}
-    // CHECK-SAME: -> !ttg.memdesc<1x128x128xf32,
-    // CHECK-NEXT: [[VIEW:%.*]] = ttg.memdesc_reinterpret [[SUB]]
-    // CHECK-SAME: -> !ttg.memdesc<1x128x128xf16, #[[TMEM_F16_VIEW]], #ttng.tensor_memory, mutable>
+    // CHECK-NEXT: [[VIEW:%.*]] = ttg.memdesc_reinterpret [[BASE]]
+    // CHECK-SAME: -> !ttg.memdesc<1x128x128xf16, #[[PACKED]], #ttng.tensor_memory, mutable>
     %alias = ttng.tmem_alloc {buffer.copy = 1 : i32, buffer.id = 42 : i32, buffer.offset = 0 : i32} : () -> !ttg.memdesc<1x128x128xf16, #tmem_base, #ttng.tensor_memory, mutable>
+    // CHECK-NOT: ttng.tmem_alloc
     "use_base"(%base) : (!ttg.memdesc<1x128x128xf32, #tmem_base, #ttng.tensor_memory, mutable>) -> ()
-    // CHECK: "use_alias"([[VIEW]]) : (!ttg.memdesc<1x128x128xf16, #[[TMEM_F16_VIEW]], #ttng.tensor_memory, mutable>) -> ()
+    // CHECK: "use_alias"([[VIEW]]) : (!ttg.memdesc<1x128x128xf16, #[[PACKED]], #ttng.tensor_memory, mutable>) -> ()
     "use_alias"(%alias) : (!ttg.memdesc<1x128x128xf16, #tmem_base, #ttng.tensor_memory, mutable>) -> ()
+    tt.return
+  }
+
+  // CHECK: tt.func @coalesce_packed_tmem_at_column_offset
+  tt.func @coalesce_packed_tmem_at_column_offset(%x: tensor<128x128xf16, #blocked>) {
+    %true = arith.constant true
+    // CHECK: [[BASE:%.*]] = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32,
+    %base = ttng.tmem_alloc {buffer.copy = 1 : i32, buffer.id = 43 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem_base, #ttng.tensor_memory, mutable>
+    "use_base"(%base) : (!ttg.memdesc<128x128xf32, #tmem_base, #ttng.tensor_memory, mutable>) -> ()
+    // The 128 packed f16 elements fit in columns [64, 128) of the f32 backing.
+    // CHECK: [[SUB:%.*]] = ttng.tmem_subslice [[BASE]] {offset = 64 : i32}
+    // CHECK-SAME: -> !ttg.memdesc<128x64xf32,
+    // CHECK-NEXT: [[VIEW:%.*]] = ttg.memdesc_reinterpret [[SUB]]
+    // CHECK-SAME: -> !ttg.memdesc<128x128xf16, #[[TILE]], #ttng.tensor_memory, mutable>
+    %alias = ttng.tmem_alloc {buffer.copy = 1 : i32, buffer.id = 43 : i32, buffer.offset = 64 : i32} : () -> !ttg.memdesc<128x128xf16, #tmem_tile, #ttng.tensor_memory, mutable>
+    // CHECK-NEXT: ttng.tmem_store %{{.*}}, [[VIEW]], %{{.*}} : {{.*}} -> !ttg.memdesc<128x128xf16, #[[TILE]], #ttng.tensor_memory, mutable>
+    ttng.tmem_store %x, %alias, %true : tensor<128x128xf16, #blocked> -> !ttg.memdesc<128x128xf16, #tmem_tile, #ttng.tensor_memory, mutable>
     tt.return
   }
 }
