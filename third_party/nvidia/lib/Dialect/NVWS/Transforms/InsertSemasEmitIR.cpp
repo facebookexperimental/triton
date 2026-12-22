@@ -1466,8 +1466,8 @@ static std::optional<int64_t> deferredHandoffDistance(
   auto offset = [](Value stage) -> int64_t {
     return stage ? stage.getDefiningOp<arith::ConstantIntOp>().value() : 0;
   };
-  assert((!source || source->getBlock() == acquire->getBlock()) &&
-         "expected a loop-local token");
+  if (source && source->getBlock() != acquire->getBlock())
+    return std::nullopt;
   SlotPair pair{offset(release.getStage()), offset(acquire.getStage()), 0};
   for (auto [node, fresh] : freshWriteAcquires) {
     if (!fresh)

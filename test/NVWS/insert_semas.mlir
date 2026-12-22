@@ -1269,6 +1269,37 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
+!tile = tensor<128x128xf32, #blocked>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!out = !ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable>
+
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // Two fresh writes per iteration advance through both TMEM buffers.
+  // The final read and the next iteration's first write never use the same buffer.
+  tt.func @reject_unresolvable_tmem_reuse_distance(%a: !tile, %b: !tile, %out0: !out, %out1: !out,
+                                                  %lb: i32, %ub: i32, %step: i32) {
+    %true = arith.constant true
+    %acc, %init = ttng.tmem_alloc {buffer.copy = 2 : i32, buffer.id = 4 : i32} : () -> (!acc, !ttg.async.token)
+    scf.for %i = %lb to %ub step %step iter_args(%token = %init) -> (!ttg.async.token) : i32 {
+      // expected-note @below {{next token ownership starts here}}
+      %w0 = ttng.tmem_store %a, %acc[%token], %true {loop.cluster = 0 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 0>} : !tile -> !acc
+      %v0, %r0 = ttng.tmem_load %acc[%w0] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !acc -> !tile
+      ttg.local_store %v0, %out0 {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !tile -> !out
+      %w1 = ttng.tmem_store %b, %acc[%r0], %true {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : !tile -> !acc
+      // expected-error @below {{nvws-insert-semas: cannot determine loop-carried dependency distance for a physical buffer slot}}
+      %v1, %r1 = ttng.tmem_load %acc[%w1] {loop.cluster = 0 : i32, loop.stage = 2 : i32, ttg.partition = array<i32: 1>} : !acc -> !tile
+      ttg.local_store %v1, %out1 {loop.cluster = 0 : i32, loop.stage = 2 : i32, ttg.partition = array<i32: 1>} : !tile -> !out
+      scf.yield {ttg.partition = array<i32: 1>} %r1 : !ttg.async.token
+    } {tt.warp_specialize, tt.scheduled_max_stage = 2 : i32, ttg.partition = array<i32: 0, 1>, ttg.partition.outputs = [array<i32: 1>], ttg.partition.stages = [0, 0], ttg.warp_specialize.tag = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 
 module attributes {"ttg.num-warps" = 4 : i32} {
