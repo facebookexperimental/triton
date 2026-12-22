@@ -230,8 +230,13 @@ public:
         isa_and_nonnull<triton::gpu::PinnedEncodingTrait>(
             ptrType.getEncoding()))
       return mlir::failure();
-    if (!isa<triton::gpu::BlockedEncodingAttr>(ptrType.getEncoding()) ||
-        !isa<triton::gpu::BlockedEncodingAttr>(valType.getEncoding()))
+    auto storeEncoding = ptrType.getEncoding();
+    bool mixedRadixStore =
+        isa<triton::gpu::LinearEncodingAttr>(storeEncoding) &&
+        !triton::gpu::isRadix2Encoding(storeEncoding);
+    if (!mixedRadixStore &&
+        (!isa<triton::gpu::BlockedEncodingAttr>(storeEncoding) ||
+         !isa<triton::gpu::BlockedEncodingAttr>(valType.getEncoding())))
       return mlir::failure();
 
     llvm::SmallVector<mlir::Operation *> chainedOps;
@@ -255,6 +260,9 @@ public:
     bool rematerializeCoordinates =
         cvtOp->hasAttr("tlx.rematerialize_coordinates");
 
+    if (mixedRadixStore && !isa<triton::gpu::AMDMfmaEncodingAttr>(
+                               cvtOp.getSrc().getType().getEncoding()))
+      return mlir::failure();
     if (!isProfitableBypassSource(cvtOp.getSrc().getType(), valType, stOp))
       return mlir::failure();
 
