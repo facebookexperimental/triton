@@ -1,19 +1,19 @@
 // RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad='num-warps=4' -verify-diagnostics | FileCheck %s
 
 #smem = #ttg.shared_memory
-#unswizzled = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
+#swz128n = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 
 // An explicit shared allocation keeps its exact dense shape where
 // the encoding's dense rule holds it; 104 is not a whole number of
-// pow2 panels, so even unswizzled it takes the cover here.
+// 128-byte swizzle panels, so it takes the cover here.
 // CHECK-LABEL: @local_alloc_104_exact
 tt.func @local_alloc_104_exact(%pa: !tt.ptr<f16>, %po: !tt.ptr<f16>) {
   // CHECK: ttg.local_alloc %{{.*}} : (tensor<128x128xf16>) -> !ttg.memdesc<128x128xf16, #{{.*}}, #{{.*}}, mutable>
   %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<128x104x!tt.ptr<f16>>
   %a = tt.load %sa : tensor<128x104x!tt.ptr<f16>>
   // expected-remark @+1 {{NPOT shared allocation is not exact in its shared layout}}
-  %m = ttg.local_alloc %a : (tensor<128x104xf16>) -> !ttg.memdesc<128x104xf16, #unswizzled, #smem, mutable>
-  %v = ttg.local_load %m : !ttg.memdesc<128x104xf16, #unswizzled, #smem, mutable> -> tensor<128x104xf16>
+  %m = ttg.local_alloc %a : (tensor<128x104xf16>) -> !ttg.memdesc<128x104xf16, #swz128n, #smem, mutable>
+  %v = ttg.local_load %m : !ttg.memdesc<128x104xf16, #swz128n, #smem, mutable> -> tensor<128x104xf16>
   %so = tt.splat %po : !tt.ptr<f16> -> tensor<128x104x!tt.ptr<f16>>
   tt.store %so, %v : tensor<128x104x!tt.ptr<f16>>
   tt.return

@@ -2340,10 +2340,9 @@ namespace {
 struct AmdNpotTargetLegality : public tt::NpotTargetLegality {
   using NpotTargetLegality::NpotTargetLegality;
   StringRef getTargetPrefix() const override { return "hip"; }
-  std::optional<std::string>
-  getDotUnsupportedReason(Operation *op, const tt::LinearLayout &,
-                          StringRef target, int numWarps,
-                          int nonKDim) const override {
+  std::optional<std::string> getDotUnsupportedReason(
+      Operation *op, const tt::LinearLayout &, StringRef target, int numWarps,
+      int nonKDim, int /*numStages*/, bool /*useAsyncCopy*/) const override {
     int mfmaVersion =
         getMfmaVersion(TargetFeatures(target.split(':').second).getISAFamily());
     if (!isa<tt::DotOp, tt::DotScaledOp>(op) || mfmaVersion == 0)

@@ -29,7 +29,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #b9 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem9 = #ttg.shared_memory
 #mma9 = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
-#swz9 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#swz9 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @copy_padded_component(%desc: !tt.tensordesc<64x192xf16>, %bar: !ttg.memdesc<1xi64, #b9, #smem9>, %pb: !tt.ptr<f16>) {
     %c0 = arith.constant 0 : i32
@@ -41,9 +41,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %v = ttg.local_load %tile : !ttg.memdesc<64x192xf16, #s9, #smem9, mutable> -> tensor<64x192xf16>
     %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<192x104x!tt.ptr<f16>>
     %bb = tt.load %sb : tensor<192x104x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on ttg.local_alloc}}
     %accbuf = ttg.local_alloc : () -> !ttg.memdesc<64x104xf32, #swz9, #smem9, mutable>
     %c = ttg.local_load %accbuf : !ttg.memdesc<64x104xf32, #swz9, #smem9, mutable> -> tensor<64x104xf32, #mma9>
-    // expected-remark @+1 {{NPOT wgmma N 104 is not yet supported: B's shared layout has no core-matrix form}}
     %d = tt.dot %v, %bb, %c : tensor<64x192xf16> * tensor<192x104xf16> -> tensor<64x104xf32, #mma9>
     tt.return
   }

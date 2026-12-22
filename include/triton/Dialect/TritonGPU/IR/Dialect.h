@@ -413,6 +413,10 @@ SmallVector<int64_t> getAllocationShapePerCTA(Attribute layout,
                                               ArrayRef<int64_t> shape);
 SmallVector<int64_t> getAllocationShapePerCTA(Type type);
 
+// Elements per 16-byte panel of an odd-panel INTERLEAVE tile, or zero.
+unsigned getNvmmaInterleavePanelWidth(NVMMASharedEncodingAttr layout,
+                                      int64_t cols);
+
 // Returns the layout of a rank-2 NPOT tile allocated without its pow2 cover:
 // the cover's layout when it maps [0, product(tile)) onto the tile, or, for
 // NPOT rows across whole panels, the cover's panels at stride rows * width.

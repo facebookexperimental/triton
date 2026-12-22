@@ -396,29 +396,24 @@ int mlir::triton::getCopyVecBytes(RankedTensorType registerTy,
   return vecElems * getIntOrFloatOrPtrBitWidth(registerTy.getElementType()) / 8;
 }
 
+bool mlir::triton::canBeConvertedToAsyncLoad(Type ptrType, unsigned vec) {
+  unsigned width = vec * tt::getPointeeBitWidth(ptrType);
+  // We do not pipeline all loads for the following reasons:
+  // 1. On nvidia GPUs, cp.async's cp-size can only be 4, 8, or 16.
+  // 2. It's likely that pipling small loads won't offer much performance
+  //    improvement and may even hurt performance by increasing register
+  //    pressure.
+  return width >= 32;
+}
+
 bool mlir::triton::canBeConvertedToAsyncLoad(
     tt::LoadOp loadOp, tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
   auto ptr = loadOp.getPtr();
   unsigned vec = axisInfoAnalysis.getContiguity(ptr);
   if (auto mask = loadOp.getMask())
     vec = std::min<unsigned>(vec, axisInfoAnalysis.getMaskAlignment(mask));
-
-  auto tensorTy = dyn_cast<RankedTensorType>(ptr.getType());
-  unsigned width = 0;
-  if (tensorTy) {
-    auto ty = cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
-    width = vec * getIntOrFloatOrPtrBitWidth(ty);
-  } else {
-    width = tt::getPointeeBitWidth(ptr.getType());
-  }
-
-  // We do not pipeline all loads for the following reasons:
-  // 1. On nvidia GPUs, cp.async's cp-size can only be 4, 8, or 16.
-  // 2. It's likely that pipling small loads won't offer much performance
-  //    improvement and may even hurt performance by increasing register
-  //    pressure.
-  LDBG("Load " << *loadOp << " has width " << width);
-  return width >= 32;
+  LDBG("Load " << *loadOp << " has vector " << vec);
+  return canBeConvertedToAsyncLoad(ptr.getType(), vec);
 }
 
 bool mlir::triton::canPipelineInSharedMemory(tt::LoadOp load) {

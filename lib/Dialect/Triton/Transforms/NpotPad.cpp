@@ -588,14 +588,8 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       auto load = src.getDefiningOp<LoadOp>();
       if (!load)
         continue;
-      if (auto forOp = load->getParentOfType<scf::ForOp>()) {
-        IntegerAttr stages =
-            TritonDialect::getLoaded(forOp)->getNumStagesAttrHelper().getAttr(
-                forOp);
-        int64_t loopStages = stages ? stages.getInt() : numStages;
-        if (useAsyncCopy && loopStages > 1)
-          access.asyncStages = loopStages;
-      }
+      access.asyncStages =
+          getNpotAsyncCopyStages(load, numStages, useAsyncCopy);
       const AxisInfo &info = *getAxisInfo(load.getPtr());
       SmallVector<unsigned> order =
           getOrderFromContiguity(info.getContiguity());
@@ -641,7 +635,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       return mixedRadix.getMixedRadixUnsupportedReason(
           exact->getLinearLayout());
     return getNpotDotUnsupportedReason(op, exact->getLinearLayout(), target,
-                                       warps, nonKDim);
+                                       warps, nonKDim, numStages, useAsyncCopy);
   };
   // A dot or a descriptor remarks its target reason; else a padded connected
   // component remarks the first reason it pads, once.
