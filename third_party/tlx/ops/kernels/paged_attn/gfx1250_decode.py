@@ -14,6 +14,7 @@ import triton.language as tl
 import triton.language.extra.tlx as tlx
 
 from ..._catalog import InvalidInput
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
 
 
 @triton.jit
@@ -664,7 +665,7 @@ def _runtime_caps(batch, qlen, capacity, window, heads, reserved):
     return tuple(reversed(result))
 
 
-def _plan(query, key_cache, value_cache, block_tables, query_length, sliding_window, max_context_len):
+def _plan(query, key_cache, value_cache, block_tables, query_length, sliding_window, max_context_len, target=None):
     tensors = (query, key_cache, value_cache, block_tables)
     if not all(isinstance(t, torch.Tensor) for t in tensors):
         raise InvalidInput("paged decode inputs must be tensors")
@@ -683,7 +684,8 @@ def _plan(query, key_cache, value_cache, block_tables, query_length, sliding_win
         raise InvalidInput("block_tables must have shape [batch, capacity_pages >= 1]")
     if any(t.dtype != torch.bfloat16 for t in tensors[:3]) or block_tables.dtype != torch.int32:
         raise InvalidInput("gfx1250 paged decode requires BF16 Q/K/V and int32 block_tables")
-    if not query.is_cuda or any(t.device != query.device or not t.is_contiguous() for t in tensors):
+    if (target is None and not query.is_cuda) or any(t.device != query.device or not t.is_contiguous()
+                                                     for t in tensors):
         raise InvalidInput("paged decode inputs must be contiguous and on one GPU")
     if key_cache.data_ptr() % 16 or value_cache.data_ptr() % 16:
         raise InvalidInput("paged decode cache pointers must be 16-byte aligned")
@@ -751,24 +753,37 @@ def _check_writes(out, workspace, query, batch, query_length, splits, inputs):
         storage.add(ptr)
 
 
-def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
-                           sliding_window, max_context_len, out, workspace, kv_layout="HND", *, k_descale=None,
-                           v_descale=None, q_descale=None, causal=True, num_splits=None, out_gate=None,
-                           out_norm_eps=1e-6):
+def _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, sm_scale,
+                                        query_length, sliding_window, max_context_len, out, workspace, kv_layout="HND",
+                                        *, k_descale=None, v_descale=None, q_descale=None, causal=True, num_splits=None,
+                                        out_gate=None, out_norm_eps=1e-6, target=None):
+    """The launches ``paged_attention_decode`` makes, BF16 or packed FP8.
+
+    Configuration comes from shapes alone in both branches -- neither queries
+    a device -- so an explicit target only has to require CPU tensors and
+    refuse another architecture. The BF16 plan allocates its split workspace through
+    ``_allocate_workspace``, the same function the workspace helper returns,
+    when the caller didn't supply one.
+    """
+    supplied = workspace if isinstance(workspace, (tuple, list)) else ()
+    _check_explicit_target(target,
+                           (query, key_cache, value_cache, context_lens, block_tables, out, k_descale, v_descale,
+                            q_descale, out_gate, *(tensor for tensor in supplied if isinstance(tensor, torch.Tensor))),
+                           arch="gfx1250")
     if key_cache.dtype == torch.float8_e4m3fn:
-        from ..paged_attn_fp8.gfx1250_decode import paged_attention_decode as fp8_decode
+        from ..paged_attn_fp8.gfx1250_decode import _paged_attention_decode_launch_plan as fp8_plan
 
         if out_gate is not None:
             raise InvalidInput("gfx1250 FP8 decode does not support an output gate")
-        return fp8_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
-                          sliding_window, max_context_len, out, workspace, kv_layout, k_descale=k_descale,
-                          v_descale=v_descale, q_descale=q_descale, causal=causal, num_splits=num_splits)
+        return fp8_plan(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
+                        sliding_window, max_context_len, out, workspace, kv_layout, k_descale=k_descale,
+                        v_descale=v_descale, q_descale=q_descale, causal=causal, num_splits=num_splits, target=target)
     if (kv_layout != "HND" or not causal or num_splits is not None or out_gate is not None
             or any(scale is not None for scale in (k_descale, v_descale, q_descale))):
         raise InvalidInput("gfx1250 BF16 decode requires causal HND attention, automatic splits and no descales or "
                            "output gate")
     batch, window, config = _plan(query, key_cache, value_cache, block_tables, query_length, sliding_window,
-                                  max_context_len)
+                                  max_context_len, target)
     if (context_lens.shape != (batch, ) or context_lens.dtype != torch.int32 or context_lens.device != query.device
             or not context_lens.is_contiguous()):
         raise InvalidInput("context_lens must be contiguous int32 [batch] on query's GPU")
@@ -825,16 +840,46 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
         waves = 0
     deep = (packed and query_length == 1 and batch * kv_heads <= 16 and window == 0 and splits > 1
             and table_width > 7 * splits and batch * kv_heads * splits <= 1024)
-    _partition[grid](query, key_cache, value_cache, block_tables, context_lens, partial, stats,
-                     out, query_length, block_tables.shape[1], splits, 64,
-                     max(16, triton.next_power_of_2(query_length * 8)), window, key_cache.ndim == 5, layout, sm_scale,
-                     key_cache.shape[0], registers, kv_heads, rotate, head_first, caps, live, hint, ring, deep, depth,
-                     ring_min, fixed, num_warps=warps, waves_per_eu=waves)
+    # The partition writes the output directly when it isn't split and the
+    # workspace otherwise; its output argument is never read either way. An
+    # unsplit plan passes None for the workspace, as the live launch always
+    # did, so there is no dead buffer to name.
+    inputs = _buffers(("query", query, "in"), ("key_cache", key_cache, "in"), ("value_cache", value_cache, "in"),
+                      ("block_tables", block_tables, "in"), ("context_lens", context_lens, "in"))
+    scratch = _buffers(("partial", partial, "intermediate"),
+                       ("stats", stats, "intermediate")) if workspace is not None else ()
+    partition_buffers = (*inputs, *(buffer._replace(role="out") for buffer in scratch), *_buffers(("out", out, "out")))
+    launches = [
+        Launch(
+            kernel=_partition, grid=grid,
+            args=(query, key_cache, value_cache, block_tables, context_lens, partial, stats, out, query_length,
+                  block_tables.shape[1], splits, 64, max(16, triton.next_power_of_2(query_length * 8)), window,
+                  key_cache.ndim == 5, layout, sm_scale, key_cache.shape[0], registers, kv_heads, rotate, head_first,
+                  caps, live, hint, ring, deep, depth, ring_min, fixed),
+            kwargs=dict(num_warps=warps, waves_per_eu=waves), buffers=partition_buffers)
+    ]
     if splits > 1:
         reduce_columns = 32 if query_length == 1 and splits <= 128 else 64
-        _reduce[(triton.cdiv(query_length * 8, reduce_rows), batch * kv_heads,
-                 64 // reduce_columns)](partial, stats, out,
-                                        context_lens, window, query_length, query_length * 8, splits,
-                                        triton.next_power_of_2(splits), reduce_rows, kv_heads, reduce_columns, caps,
-                                        live, num_warps=reduce_warps)
-    return out
+        launches.append(
+            Launch(
+                kernel=_reduce, grid=(triton.cdiv(query_length * 8,
+                                                  reduce_rows), batch * kv_heads, 64 // reduce_columns),
+                args=(partial, stats, out, context_lens, window, query_length, query_length * 8, splits,
+                      triton.next_power_of_2(splits), reduce_rows, kv_heads, reduce_columns, caps, live),
+                kwargs=dict(num_warps=reduce_warps), buffers=_buffers(("partial", partial, "in"),
+                                                                      ("stats", stats, "in"), ("out", out, "out"),
+                                                                      ("context_lens", context_lens, "in"))))
+    return LaunchPlan(tuple(launches), out, (*inputs, *scratch, *_buffers(("out", out, "out"))))
+
+
+def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, sm_scale, query_length,
+                           sliding_window, max_context_len, out, workspace, kv_layout="HND", *, k_descale=None,
+                           v_descale=None, q_descale=None, causal=True, num_splits=None, out_gate=None,
+                           out_norm_eps=1e-6):
+    plan = _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, sm_scale,
+                                               query_length, sliding_window, max_context_len, out, workspace, kv_layout,
+                                               k_descale=k_descale, v_descale=v_descale, q_descale=q_descale,
+                                               causal=causal, num_splits=num_splits, out_gate=out_gate,
+                                               out_norm_eps=out_norm_eps)
+    _execute(plan)
+    return plan.outputs

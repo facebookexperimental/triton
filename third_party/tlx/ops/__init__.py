@@ -205,7 +205,7 @@ def _check_single_config_space(op, space_name):
         raise InvalidInput(f"tlx.ops.{op} does not provide space={space_name!r}")
 
 
-# Launch plans. Four gfx1250 ops can be planned for a target the caller named
+# Launch plans. Five gfx1250 ops can be planned for a target the caller named
 # (triton.language.extra.tlx.hw.target.explicit_target) instead of launched:
 # the private _<op>_launch_plan wrappers below run the public wrapper's own
 # validation and dispatch, then return the implementation's LaunchPlan. They
@@ -3509,6 +3509,76 @@ def _decode_compute_dtype(query, out):
     return torch.bfloat16 if out is None else out.dtype
 
 
+def _paged_attention_decode_dispatch(query, key_cache, value_cache, context_lens, block_tables, *, sm_scale=None,
+                                     query_length=1, sliding_window=0, max_context_len=None, out=None, workspace=None,
+                                     kv_layout="HND", k_descale=None, v_descale=None, q_descale=None, out_gate=None,
+                                     out_norm_eps=1e-6, causal=True, num_splits=None, space=None, target=None):
+    """``paged_attention_decode`` validation and dispatch, shared by the op and its launch plan.
+
+    Returns the implementation, its spec and the exact arguments it takes,
+    because the normalization above (query length, scale, the output gate)
+    is part of what a plan has to agree with.
+    """
+    import torch
+    query_length = _normalize_paged_query_length("paged_attention_decode", query_length)
+    group = _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout)
+    name = "tlx.ops.paged_attention_decode"
+    kv_heads = query.shape[1] // group
+    per_head = _check_kv_descales(name, key_cache.dtype == torch.float8_e4m3fn, k_descale, v_descale, query.device,
+                                  kv_heads)
+    q_fp8 = query.dtype == torch.float8_e4m3fn
+    if q_fp8 != (q_descale is not None):
+        raise InvalidInput(f"{name} expects q_descale exactly when the query is float8_e4m3fn")
+    if q_fp8:
+        per_head = _check_descale(name, "q_descale", q_descale, query.shape[1], query.device) or per_head
+    if not isinstance(causal, bool) or (sliding_window and not causal):
+        raise InvalidInput(f"{name} expects a bool causal, and causal=True with a sliding window")
+    if num_splits is not None and (isinstance(num_splits, bool) or not isinstance(num_splits, int)
+                                   or not 1 <= num_splits <= 1024):
+        raise InvalidInput(f"{name} expects num_splits in [1, 1024]")
+    out_dtype = _decode_compute_dtype(query, out)
+    space_name, invariance = _normalize_space_arg("paged_attention_decode", space)
+    _check_single_config_space("paged_attention_decode", space_name)
+    if sm_scale is None:
+        sm_scale = query.shape[2]**-0.5
+    if not 0 < sm_scale < math.inf:
+        raise InvalidInput(f"tlx.ops.paged_attention_decode expects a positive finite sm_scale; got {sm_scale!r}")
+    _check_sliding_window("paged_attention_decode", sliding_window)
+    if out is not None and (out.shape != query.shape or out.dtype != out_dtype or out.device != query.device
+                            or out.dtype not in (torch.bfloat16, torch.float16)):
+        raise InvalidInput("tlx.ops.paged_attention_decode expects out to match query's shape, dtype and device "
+                           "(BF16/FP16 for an FP8 query)")
+    if out_gate is not None:
+        rows, q_heads, head_dim = query.shape
+        if (not isinstance(out_gate, torch.Tensor) or head_dim != 64 or out_dtype != torch.bfloat16
+                or out_gate.dtype != torch.bfloat16 or out_gate.shape != (rows, q_heads * 64) or out_gate.stride(1) != 1
+                or out_gate.device != query.device):
+            raise InvalidInput(f"{name} expects head_dim 64, a BF16 output and a BF16 out_gate of shape "
+                               f"({rows}, {q_heads * 64}) with a contiguous last dimension")
+        if not 0 < out_norm_eps < math.inf:
+            raise InvalidInput(f"{name} expects a positive finite out_norm_eps; got {out_norm_eps!r}")
+        if out is not None and torch._C._overlaps(out, out_gate):
+            raise InvalidInput(f"{name} out must not alias out_gate")
+    supplied = workspace if isinstance(workspace, (tuple, list)) else ()
+    _check_explicit_target(target,
+                           (query, key_cache, value_cache, context_lens, block_tables, out, k_descale, v_descale,
+                            q_descale, out_gate, *(tensor for tensor in supplied if isinstance(tensor, torch.Tensor))))
+    fn, spec = (impl_for("paged_attention_decode", device=query.device) if target is None else impl_for(
+        "paged_attention_decode", target=target))
+    check_inputs(
+        spec, dtype=out_dtype,
+        **_paged_decode_dims(query, key_cache, kv_layout, query_length, group, block_tables, per_head=per_head,
+                             causal=causal, num_splits=num_splits, out_gate=out_gate is not None))
+    check_backward(spec, query, key_cache, value_cache, out, out_gate, k_descale, v_descale, q_descale)
+    _check_enforced("paged_attention_decode", spec, invariance)
+    gate_kwargs = {} if out_gate is None else dict(out_gate=out_gate, out_norm_eps=float(out_norm_eps))
+    args = (query, key_cache, value_cache, context_lens, block_tables, float(sm_scale), int(query_length),
+            int(sliding_window), max_context_len, out, workspace, kv_layout)
+    kwargs = dict(k_descale=k_descale, v_descale=v_descale, q_descale=q_descale, causal=causal, num_splits=num_splits,
+                  **gate_kwargs)
+    return fn, spec, args, kwargs
+
+
 def paged_attention_decode(query, key_cache, value_cache, context_lens, block_tables, *, sm_scale=None, query_length=1,
                            sliding_window=0, max_context_len=None, out=None, workspace=None, kv_layout="HND",
                            k_descale=None, v_descale=None, q_descale=None, out_gate=None, out_norm_eps=1e-6,
@@ -3571,61 +3641,34 @@ def paged_attention_decode(query, key_cache, value_cache, context_lens, block_ta
     ``rmsnorm_gate(attention, out_gate, eps=out_norm_eps)`` of the BF16 attention output, bitwise, applied in the
     split-K reduce (the plan then has at least two splits; build the workspace with ``norm_gate=True``).
     """
+    fn, _, args, kwargs = _paged_attention_decode_dispatch(
+        query, key_cache, value_cache, context_lens, block_tables, sm_scale=sm_scale, query_length=query_length,
+        sliding_window=sliding_window, max_context_len=max_context_len, out=out, workspace=workspace,
+        kv_layout=kv_layout, k_descale=k_descale, v_descale=v_descale, q_descale=q_descale, out_gate=out_gate,
+        out_norm_eps=out_norm_eps, causal=causal, num_splits=num_splits, space=space)
     import torch
-    query_length = _normalize_paged_query_length("paged_attention_decode", query_length)
-    group = _check_paged_kv(query, key_cache, value_cache, context_lens, block_tables, query_length, kv_layout)
-    name = "tlx.ops.paged_attention_decode"
-    kv_heads = query.shape[1] // group
-    per_head = _check_kv_descales(name, key_cache.dtype == torch.float8_e4m3fn, k_descale, v_descale, query.device,
-                                  kv_heads)
-    q_fp8 = query.dtype == torch.float8_e4m3fn
-    if q_fp8 != (q_descale is not None):
-        raise InvalidInput(f"{name} expects q_descale exactly when the query is float8_e4m3fn")
-    if q_fp8:
-        per_head = _check_descale(name, "q_descale", q_descale, query.shape[1], query.device) or per_head
-    if not isinstance(causal, bool) or (sliding_window and not causal):
-        raise InvalidInput(f"{name} expects a bool causal, and causal=True with a sliding window")
-    if num_splits is not None and (isinstance(num_splits, bool) or not isinstance(num_splits, int)
-                                   or not 1 <= num_splits <= 1024):
-        raise InvalidInput(f"{name} expects num_splits in [1, 1024]")
-    out_dtype = _decode_compute_dtype(query, out)
-    space_name, invariance = _normalize_space_arg("paged_attention_decode", space)
-    _check_single_config_space("paged_attention_decode", space_name)
-    if sm_scale is None:
-        sm_scale = query.shape[2]**-0.5
-    if not 0 < sm_scale < math.inf:
-        raise InvalidInput(f"tlx.ops.paged_attention_decode expects a positive finite sm_scale; got {sm_scale!r}")
-    _check_sliding_window("paged_attention_decode", sliding_window)
-    if out is not None and (out.shape != query.shape or out.dtype != out_dtype or out.device != query.device
-                            or out.dtype not in (torch.bfloat16, torch.float16)):
-        raise InvalidInput("tlx.ops.paged_attention_decode expects out to match query's shape, dtype and device "
-                           "(BF16/FP16 for an FP8 query)")
-    if out_gate is not None:
-        rows, q_heads, head_dim = query.shape
-        if (not isinstance(out_gate, torch.Tensor) or head_dim != 64 or out_dtype != torch.bfloat16
-                or out_gate.dtype != torch.bfloat16 or out_gate.shape != (rows, q_heads * 64) or out_gate.stride(1) != 1
-                or out_gate.device != query.device):
-            raise InvalidInput(f"{name} expects head_dim 64, a BF16 output and a BF16 out_gate of shape "
-                               f"({rows}, {q_heads * 64}) with a contiguous last dimension")
-        if not 0 < out_norm_eps < math.inf:
-            raise InvalidInput(f"{name} expects a positive finite out_norm_eps; got {out_norm_eps!r}")
-        if out is not None and torch._C._overlaps(out, out_gate):
-            raise InvalidInput(f"{name} out must not alias out_gate")
-    fn, spec = impl_for("paged_attention_decode", device=query.device)
-    check_inputs(
-        spec, dtype=out_dtype,
-        **_paged_decode_dims(query, key_cache, kv_layout, query_length, group, block_tables, per_head=per_head,
-                             causal=causal, num_splits=num_splits, out_gate=out_gate is not None))
-    check_backward(spec, query, key_cache, value_cache, out, out_gate, k_descale, v_descale, q_descale)
-    _check_enforced("paged_attention_decode", spec, invariance)
-    gate_kwargs = {} if out_gate is None else dict(out_gate=out_gate, out_norm_eps=float(out_norm_eps))
     with torch.cuda.device(query.device):
         try:
-            return fn(query, key_cache, value_cache, context_lens, block_tables, float(sm_scale), int(query_length),
-                      int(sliding_window), max_context_len, out, workspace, kv_layout, k_descale=k_descale,
-                      v_descale=v_descale, q_descale=q_descale, causal=causal, num_splits=num_splits, **gate_kwargs)
+            return fn(*args, **kwargs)
         except ValueError as error:
-            raise InvalidInput(f"{name}: {error}") from error
+            raise InvalidInput(f"tlx.ops.paged_attention_decode: {error}") from error
+
+
+def _paged_attention_decode_launch_plan(query, key_cache, value_cache, context_lens, block_tables, *, sm_scale=None,
+                                        query_length=1, sliding_window=0, max_context_len=None, out=None,
+                                        workspace=None, kv_layout="HND", k_descale=None, v_descale=None, q_descale=None,
+                                        out_gate=None, out_norm_eps=1e-6, causal=True, num_splits=None, space=None,
+                                        target):
+    """The ``LaunchPlan`` for ``paged_attention_decode`` on an explicit target; CPU tensors."""
+    _, spec, args, kwargs = _paged_attention_decode_dispatch(
+        query, key_cache, value_cache, context_lens, block_tables, sm_scale=sm_scale, query_length=query_length,
+        sliding_window=sliding_window, max_context_len=max_context_len, out=out, workspace=workspace,
+        kv_layout=kv_layout, k_descale=k_descale, v_descale=v_descale, q_descale=q_descale, out_gate=out_gate,
+        out_norm_eps=out_norm_eps, causal=causal, num_splits=num_splits, space=space, target=target)
+    try:
+        return _launch_plan_impl(spec)(*args, target=target, **kwargs)
+    except ValueError as error:
+        raise InvalidInput(f"tlx.ops.paged_attention_decode: {error}") from error
 
 
 def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k, max_seqlen_k, softmax_scale, causal,
