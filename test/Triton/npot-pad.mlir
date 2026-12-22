@@ -10,7 +10,8 @@ tt.func @copy(%src: !tt.ptr<f32>, %dst: !tt.ptr<f32>) {
   %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
   %sp = tt.splat %src : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
   %p = tt.addptr %sp, %r : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
-  // CHECK: %[[X:.*]] = tt.load %{{.*}}, %[[LIVE]] : tensor<128x!tt.ptr<f32>>
+  // CHECK: %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<128xf32>
+  // CHECK: %[[X:.*]] = tt.load %{{[^, ]+}}, %[[LIVE]], %[[ZERO]] : tensor<128x!tt.ptr<f32>>
   %x = tt.load %p : tensor<96x!tt.ptr<f32>>
   // CHECK: %[[Y:.*]] = arith.addf %[[X]], %{{.*}} : tensor<128xf32>
   %one = arith.constant dense<1.0> : tensor<96xf32>
@@ -33,13 +34,14 @@ tt.func @user_mask(%ptr: !tt.ptr<f16>, %c: i1) {
   // CHECK: %[[CMP:.*]] = arith.cmpi slt, %[[RANGE]]
   // CHECK: %[[ROW:.*]] = tt.expand_dims %[[CMP]] {axis = 0 : i32} : tensor<64xi1> -> tensor<1x64xi1>
   // CHECK: %[[LIVE:.*]] = tt.broadcast %[[ROW]] : tensor<1x64xi1> -> tensor<4x64xi1>
+  // CHECK: %[[USER:.*]] = arith.constant dense<2.000000e+00> : tensor<4x64xf16>
   // CHECK: %[[MASK:.*]] = arith.andi %{{.*}}, %[[LIVE]] : tensor<4x64xi1>
-  // CHECK: tt.load %{{.*}}, %[[MASK]], %{{.*}} : tensor<4x64x!tt.ptr<f16>>
+  // CHECK: tt.load %{{[^, ]+}}, %[[MASK]], %[[USER]] : tensor<4x64x!tt.ptr<f16>>
   // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 1536 registers x lanes x warps, their pow2 layouts 1024}}
   %p = tt.splat %ptr : !tt.ptr<f16> -> tensor<4x48x!tt.ptr<f16>>
   %m = tt.splat %c : i1 -> tensor<4x48xi1>
-  %zero = arith.constant dense<0.0> : tensor<4x48xf16>
-  %x = tt.load %p, %m, %zero : tensor<4x48x!tt.ptr<f16>>
+  %other = arith.constant dense<2.0> : tensor<4x48xf16>
+  %x = tt.load %p, %m, %other : tensor<4x48x!tt.ptr<f16>>
   tt.return
 }
 
@@ -93,11 +95,29 @@ tt.func @reshape_lead(%x: !tt.ptr<f32>) {
 
 // -----
 
+// Packed FP4 loads are legal, but have no scalar zero attribute.
+// CHECK-LABEL: @copy_packed_fp4
+// CHECK: %[[PACKED_LIVE:.*]] = arith.cmpi slt
+// CHECK: tt.load %{{[^, ]+}}, %[[PACKED_LIVE]] : tensor<128x!tt.ptr<!tt.fp4e2m1x2>>
+tt.func @copy_packed_fp4(%src: !tt.ptr<!tt.fp4e2m1x2>, %dst: !tt.ptr<!tt.fp4e2m1x2>) {
+  // expected-remark @+1 {{NPOT tensors pad:}}
+  %r = tt.make_range {end = 96 : i32, start = 0 : i32} : tensor<96xi32>
+  %s = tt.splat %src : !tt.ptr<!tt.fp4e2m1x2> -> tensor<96x!tt.ptr<!tt.fp4e2m1x2>>
+  %p = tt.addptr %s, %r : tensor<96x!tt.ptr<!tt.fp4e2m1x2>>, tensor<96xi32>
+  %x = tt.load %p : tensor<96x!tt.ptr<!tt.fp4e2m1x2>>
+  %d = tt.splat %dst : !tt.ptr<!tt.fp4e2m1x2> -> tensor<96x!tt.ptr<!tt.fp4e2m1x2>>
+  %q = tt.addptr %d, %r : tensor<96x!tt.ptr<!tt.fp4e2m1x2>>, tensor<96xi32>
+  tt.store %q, %x : tensor<96x!tt.ptr<!tt.fp4e2m1x2>>
+  tt.return
+}
+
+// -----
+
 // A pow2 kernel is unchanged.
 // CHECK-LABEL: @pow2
 tt.func @pow2(%p: tensor<128x!tt.ptr<f32>>) {
   // CHECK-NOT: arith.cmpi
-  // CHECK: tt.load %{{.*}} : tensor<128x!tt.ptr<f32>>
+  // CHECK: tt.load %{{[^, ]+}} : tensor<128x!tt.ptr<f32>>
   %x = tt.load %p : tensor<128x!tt.ptr<f32>>
   tt.return
 }

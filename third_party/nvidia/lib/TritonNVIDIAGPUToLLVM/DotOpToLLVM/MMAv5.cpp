@@ -550,15 +550,14 @@ struct DotConversion {
   GetInstOperandsFn getInstOperands;
 };
 
-LogicalResult
-convertDotImpl(const LLVMTypeConverter &typeConverter,
-               ConversionPatternRewriter &rewriter, Location loc, Value a,
-               Value b, Value loadedA, Value loadedB, MemDescType dTensorTy,
-               Value loadedD, Value useDFlag, Value pred, ValueRange barriers,
-               ValueRange barrierPreds, bool twoCTAs, ValueRange commitDescs,
-               bool lessRegMMA, const ttng::TargetFeatures &targetFeatures,
-               const DotConversion &op, StringAttr collectorA = {},
-               StringAttr collectorB = {}) {
+LogicalResult convertDotImpl(
+    const LLVMTypeConverter &typeConverter, ConversionPatternRewriter &rewriter,
+    Location loc, Value a, Value b, Value loadedA, Value loadedB,
+    MemDescType dTensorTy, Value loadedD, Value useDFlag, Value pred,
+    ValueRange barriers, ValueRange barrierPreds, bool twoCTAs,
+    ValueRange commitDescs, bool lessRegMMA, bool descOffsetAdd,
+    const ttng::TargetFeatures &targetFeatures, const DotConversion &op,
+    StringAttr collectorA = {}, StringAttr collectorB = {}) {
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto dLoader = DotOpMmaV5TmemLoader::build(
       loc, rewriter, dTensorTy, loadedD, dTensorTy.getElementTypeBitWidth());
@@ -628,9 +627,11 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
                                     : op.kOffsets.size() - 1;
 
   // A reuse must pair exactly one shared-memory A slice per op. Requiring a
-  // single M repetition also excludes the B-collector path below.
-  if (collectorA && (numRepM != 1 || numRepN != 1 || numRepK != 1 || aInTmem))
-    return mlir::emitError(loc, "A-collector reuse requires a single MMA "
+  // single M repetition also excludes the B-collector path below. M=64 is
+  // excluded for the same reason as the automatic A reuse below.
+  if (collectorA && (numRepM != 1 || numRepN != 1 || numRepK != 1 || aInTmem ||
+                     mmaSizeM != 128))
+    return mlir::emitError(loc, "A-collector reuse requires a single M=128 MMA "
                                 "instruction with operand A in shared memory");
 
   CollectorAction explicitReuseA = CollectorAction::None;
@@ -678,9 +679,9 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
             loc, rewriter, aTensorTy, baseA,
             op.numBitsPerElementA == 6 && !isFp6a ? 8 : op.numBitsPerElementA));
   } else {
-    auto loader = DotOpMmaSmemLoader::build(loc, rewriter, aTensorTy, baseA,
-                                            aOperandShape, 0, 5, lessRegMMA,
-                                            isFp4a, std::nullopt, isFp6a);
+    auto loader = DotOpMmaSmemLoader::build(
+        loc, rewriter, aTensorTy, baseA, aOperandShape, 0, 5, lessRegMMA,
+        isFp4a, std::nullopt, isFp6a, descOffsetAdd);
     if (failed(loader)) {
       return mlir::emitError(loc, "failed to find valid tcgen05.mma layout for "
                                   "operand A in shared memory ")
@@ -694,9 +695,9 @@ convertDotImpl(const LLVMTypeConverter &typeConverter,
   auto isFp4b = op.numBitsPerElementB == 4;
   bool bFp6Padded = ttng::isFp6Padded(bTensorTy.getEncoding());
   auto isFp6b = op.numBitsPerElementB == 6 && !bFp6Padded && op.mmaSizeK == 64;
-  auto bLoader =
-      DotOpMmaSmemLoader::build(loc, rewriter, bTensorTy, baseB, bOperandShape,
-                                1, 5, lessRegMMA, isFp4b, std::nullopt, isFp6b);
+  auto bLoader = DotOpMmaSmemLoader::build(
+      loc, rewriter, bTensorTy, baseB, bOperandShape, 1, 5, lessRegMMA, isFp4b,
+      std::nullopt, isFp6b, descOffsetAdd);
   if (failed(bLoader)) {
     return mlir::emitError(loc, "failed to find valid tcgen05.mma layout for "
                                 "operand B in shared memory ")
@@ -865,7 +866,8 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
       typeConverter, rewriter, loc, op.getA(), op.getB(), adaptor.getA(),
       adaptor.getB(), dTensorTy, adaptor.getD(), adaptor.getUseD(),
       adaptor.getPred(), adaptor.getBarriers(), adaptor.getBarrierPreds(),
-      twoCTAs, commitDescs, hasLessRegMMA(op), targetFeatures, dot,
+      twoCTAs, commitDescs, hasLessRegMMA(op), hasMMADescOffsetAdd(op),
+      targetFeatures, dot,
       op->getAttrOfType<StringAttr>(ttng::kCollectorAAttrName),
       op->getAttrOfType<StringAttr>(ttng::kCollectorBAttrName));
 }
@@ -1089,11 +1091,12 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     return {instDescriptor, scaleA, scaleB};
   };
 
-  return convertDotImpl(
-      typeConverter, rewriter, loc, op.getA(), op.getB(), adaptor.getA(),
-      adaptor.getB(), dTensorTy, adaptor.getD(), adaptor.getUseD(),
-      adaptor.getPred(), adaptor.getBarriers(), adaptor.getBarrierPreds(),
-      twoCTAs, commitDescs, hasLessRegMMA(op), targetFeatures, dot);
+  return convertDotImpl(typeConverter, rewriter, loc, op.getA(), op.getB(),
+                        adaptor.getA(), adaptor.getB(), dTensorTy,
+                        adaptor.getD(), adaptor.getUseD(), adaptor.getPred(),
+                        adaptor.getBarriers(), adaptor.getBarrierPreds(),
+                        twoCTAs, commitDescs, hasLessRegMMA(op),
+                        hasMMADescOffsetAdd(op), targetFeatures, dot);
 }
 
 //===----------------------------------------------------------------------===//

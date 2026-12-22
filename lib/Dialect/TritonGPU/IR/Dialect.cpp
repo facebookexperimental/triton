@@ -1333,8 +1333,11 @@ int32_t getMixedRadixSharedRun(const LinearLayout &regLayout,
             regLayout.getBasisContribution(inDim, pos, outDim).binary);
       rest.push_back(offsetOf(binary));
     }
-  for (auto [i, size] : llvm::enumerate(regLayout.getOutDimSizes()))
-    for (int32_t bit = LinearLayout::twoPartOf(size); bit < size; bit *= 2) {
+  // A view origin is a multiple of each extent's pow2 part and can set any
+  // coordinate bit up to the allocation's extent, toOffset's input size.
+  for (auto [i, dim] : llvm::enumerate(regLayout.getOutDimNames()))
+    for (int32_t bit = LinearLayout::twoPartOf(regLayout.getOutDimSize(dim));
+         bit < toOffset.getInDimSize(dim); bit *= 2) {
       SmallVector<int32_t> coords(regLayout.getNumOutDims(), 0);
       coords[i] = bit;
       rest.push_back(offsetOf(coords));

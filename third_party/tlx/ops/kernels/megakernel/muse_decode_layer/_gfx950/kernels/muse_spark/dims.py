@@ -14,3 +14,6 @@ K_ROW = tl.constexpr(1024)
 V_ROW = tl.constexpr(1152)
 GATE_ROW = tl.constexpr(1280)
 QKVG = tl.constexpr(2304)
+# Experts a rank passes in (``muse_decode_monokernel_weights``: 32 consecutive experts of 256). On the BF16 experts,
+# ``rr`` keeps a source slot for each rank's group: expert ``e``'s outputs go to slot ``e // 32``.
+LOCAL_EXPERTS = tl.constexpr(32)

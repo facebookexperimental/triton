@@ -444,6 +444,66 @@ def test_autows_addmm_pointer_bias_single_k_tile(K):
 
 
 @triton.jit
+def matmul_kernel_pointer_a_dp_ws(
+    A,
+    B,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    NUM_SMS: tl.constexpr,
+):
+    """Persistent matmul with a pointer-loaded A, a TMA-loaded B and a TMA store, data-partitioned along M."""
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_tiles = tl.cdiv(M, BLOCK_SIZE_M) * num_pid_n
+    k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
+    b_desc = tl.make_tensor_descriptor(B, [N, K], [K, 1], [BLOCK_SIZE_N, BLOCK_SIZE_K])
+    c_desc = tl.make_tensor_descriptor(C, [M, N], [N, 1], [BLOCK_SIZE_M, BLOCK_SIZE_N])
+    for tile_id in tl.range(tl.program_id(0), num_tiles, NUM_SMS, flatten=False, warp_specialize=True,
+                            data_partition_factor=2, separate_epilogue_store=True):
+        pid_m = tile_id // num_pid_n
+        pid_n = tile_id % num_pid_n
+        rm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        for ki in range(k_tiles):
+            rk = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
+            a = tl.load(A + rm[:, None] * K + rk[None, :], mask=(rm < M)[:, None], other=0.0)
+            b = b_desc.load([pid_n * BLOCK_SIZE_N, ki * BLOCK_SIZE_K])
+            accumulator += tl.dot(a, b.T)
+        c_desc.store([pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], accumulator.to(tl.bfloat16))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_autows_matmul_pointer_a_dp_single_k_tile():
+    """The pointer-loaded A puts its loads and the accumulator loads in one
+    partition, so at num_stages=3 the pipeliner drains that loop with two
+    copies of the epilogue tmem_load of the single-buffered accumulator. CSE
+    must not merge them across the mbarrier wait between them; if it does, the
+    last tile of every CTA stores the previous tile's accumulator."""
+    with triton.knobs.nvidia.scope():
+        triton.knobs.nvidia.use_meta_ws = True
+        BLOCK_M, BLOCK_N, K = 256, 128, 64
+        NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
+        N = 1024
+        # More tiles than SMs, with a ragged last M tile.
+        M = (NUM_SMS // (N // BLOCK_N) + 4) * BLOCK_M + BLOCK_M // 4
+        torch.manual_seed(0)
+        A = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+        B = torch.randn(N, K, device="cuda", dtype=torch.bfloat16)
+        C = torch.full((M, N), float("nan"), device="cuda", dtype=torch.bfloat16)
+        triton.set_allocator(lambda size, align, stream: torch.empty(size, dtype=torch.int8, device="cuda"))
+        num_tiles = triton.cdiv(M, BLOCK_M) * (N // BLOCK_N)
+        kernel = matmul_kernel_pointer_a_dp_ws[(min(NUM_SMS, num_tiles), )](A, B, C, M, N, K, BLOCK_M, BLOCK_N, K,
+                                                                            NUM_SMS, num_warps=4, num_stages=3)
+        assert "ttg.warp_specialize" in kernel.asm["ttgir"], "Expected warp specialization in IR"
+        ref_out = (A.double() @ B.double().T).to(torch.bfloat16)
+        torch.testing.assert_close(C, ref_out, atol=1e-2, rtol=1e-2)
+
+
+@triton.jit
 def addmm_kernel_tma_bias_ws(
     bias_ptr,
     A,

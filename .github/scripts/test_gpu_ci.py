@@ -978,7 +978,12 @@ def test_fast_baseline_unions_touched_tests_outside_the_baseline(kernel, platfor
     file = f"python/test/unit/tlx_ops/test_flash_attn_mxfp8_{'gfx950' if platform == 'mi350' else 'sm100'}.py"
     assert all(target.split("::", 1)[0] != file for target in suites[platform])
     assert plan["baseline"] == suites[platform]
-    assert {group["file"] for group in plan["touched"]} == {file, "python/test/unit/tlx_ops/test_invariance_api.py"}
+    assert {group["file"]
+            for group in plan["touched"]} == {
+                file,
+                "python/test/unit/tlx_ops/test_invariance_api.py",
+                "python/test/unit/tlx_ops/test_launch_plan.py",
+            }
     _, mixed = fast_plan(["lib/Analysis/Allocation.cpp", kernel], ROOT, FILTERS, suites, True)
     assert mixed[platform]["touched"] == plan["touched"]
     assert all(mixed[key]["baseline"] == suites[key] for key in FILTERS)

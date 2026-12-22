@@ -10,6 +10,7 @@ add_triton_library(TritonAMDGPUTransforms
   DotDecomposeAndSchedule.cpp
   SchedGroupBarrierScheduler.cpp
   LowerBarrierOps.cpp
+  ExpandTDMReduce.cpp
   OptimizeBufferOpPtr.cpp
   OptimizeDescriptorEncoding.cpp
   OptimizeEpilogue.cpp

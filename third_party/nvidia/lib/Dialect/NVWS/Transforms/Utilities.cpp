@@ -73,15 +73,22 @@ int getArefDepth(MemDescType bufTy) {
              : shape[0];
 }
 
+bool isTmemPow2AllocView(MemDescType type) {
+  return isa<nvidia_gpu::TensorMemoryEncodingAttr>(type.getEncoding()) &&
+         gpu::isNpotPow2AllocView(type);
+}
+
 MemDescType getArefViewBufferType(MemDescType bufTy) {
   auto isScalesEnc =
       isa<nvidia_gpu::TensorMemoryScalesEncodingAttr>(bufTy.getEncoding());
   auto shape = bufTy.getShape();
+  auto allocShape = bufTy.getAllocShape();
+  if (isTmemPow2AllocView(bufTy))
+    allocShape = allocShape.drop_front();
   return gpu::MemDescType::get(isScalesEnc ? shape : shape.drop_front(),
                                bufTy.getElementType(), bufTy.getEncoding(),
                                bufTy.getMemorySpace(),
-                               /*mutableMemory*/ true,
-                               /*allocShape=*/bufTy.getAllocShape());
+                               /*mutableMemory*/ true, allocShape);
 }
 
 MemDescType getArefMultiBufferedType(MemDescType bufTy, int depth) {
@@ -89,6 +96,13 @@ MemDescType getArefMultiBufferedType(MemDescType bufTy, int depth) {
   SmallVector<int64_t> bufferShape(shape.begin(), shape.end());
   if (!isa<nvidia_gpu::TensorMemoryScalesEncodingAttr>(bufTy.getEncoding()))
     bufferShape.insert(bufferShape.begin(), depth);
+  if (isTmemPow2AllocView(bufTy)) {
+    auto allocShape = llvm::to_vector(bufTy.getAllocShape());
+    allocShape.insert(allocShape.begin(), depth);
+    return gpu::MemDescType::get(bufferShape, bufTy.getElementType(),
+                                 bufTy.getEncoding(), bufTy.getMemorySpace(),
+                                 /*mutableMemory*/ true, allocShape);
+  }
   return gpu::MemDescType::get(bufferShape, bufTy.getElementType(),
                                bufTy.getEncoding(), bufTy.getMemorySpace(),
                                /*mutableMemory*/ true);
