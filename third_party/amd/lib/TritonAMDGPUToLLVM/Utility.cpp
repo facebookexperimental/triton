@@ -1590,11 +1590,9 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
 }
 
 void addBalanceWaitsAttr(Operation *memOp) {
-  // Set by name: only Meta LLVM 1e57b1cf and later declare this ROCDL
-  // attribute (and generate ROCDLDialect::BalanceWaitsAttrHelper). Those LLVMs
-  // lower it to an `amdgpu.balance_waits` cache hint; upstream LLVM and older
-  // Meta LLVMs accept it and drop it when translating to LLVM IR.
-  memOp->setAttr("rocdl.balance_waits", UnitAttr::get(memOp->getContext()));
+  MLIRContext *ctx = memOp->getContext();
+  ROCDL::ROCDLDialect::BalanceWaitsAttrHelper(ctx).setAttr(memOp,
+                                                           UnitAttr::get(ctx));
 }
 
 } // namespace mlir::LLVM::AMD
