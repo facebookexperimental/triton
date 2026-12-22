@@ -12,6 +12,7 @@
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
@@ -813,20 +814,65 @@ struct AffineIndex {
 
 class AffineIndexer {
 public:
-  const std::optional<AffineIndex> &get(Value v) {
-    auto [it, inserted] = memo.try_emplace(v);
-    if (inserted)
-      it->second = compute(v);
-    return it->second;
+  std::optional<AffineIndex> get(Value v) {
+    if (auto it = memo.find(v); it != memo.end())
+      return it->second;
+    auto index = compute(v);
+    memo.try_emplace(v, index);
+    return index;
   }
 
 private:
-  static std::optional<AffineIndex> compute(Value v) {
+  std::optional<AffineIndex> compute(Value v) {
     auto type = dyn_cast<RankedTensorType>(v.getType());
     if (!type || !type.getElementType().isInteger())
       return std::nullopt;
     if (auto range = v.getDefiningOp<MakeRangeOp>())
       return AffineIndex{range.getStartAttr().getInt(), {1}};
+    if (auto expand = v.getDefiningOp<ExpandDimsOp>()) {
+      auto src = get(expand.getSrc());
+      if (src)
+        src->strides.insert(src->strides.begin() + expand.getAxis(), 0);
+      return src;
+    }
+    if (auto broadcast = v.getDefiningOp<BroadcastOp>()) {
+      auto src = get(broadcast.getSrc());
+      if (src)
+        for (auto [d, n] :
+             llvm::enumerate(broadcast.getSrc().getType().getShape()))
+          if (n == 1)
+            src->strides[d] = 0;
+      return src;
+    }
+    Operation *op = v.getDefiningOp();
+    if (isa_and_nonnull<arith::AddIOp, arith::MulIOp>(op)) {
+      auto lhs = get(op->getOperand(0));
+      auto rhs = get(op->getOperand(1));
+      if (!lhs || !rhs)
+        return std::nullopt;
+      bool mul = isa<arith::MulIOp>(op);
+      if (mul) {
+        auto uniform = [](const AffineIndex &idx) {
+          return llvm::all_of(idx.strides, [](int64_t s) { return s == 0; });
+        };
+        if (!uniform(*lhs))
+          std::swap(lhs, rhs);
+        if (!uniform(*lhs))
+          return std::nullopt;
+      }
+      auto combine = [&](int64_t a, int64_t b, int64_t &out) {
+        return mul ? llvm::MulOverflow(lhs->origin, b, out)
+                   : llvm::AddOverflow(a, b, out);
+      };
+      AffineIndex result{0, SmallVector<int64_t>(type.getRank(), 0)};
+      if (combine(lhs->origin, rhs->origin, result.origin))
+        return std::nullopt;
+      for (auto [a, b, out] :
+           llvm::zip(lhs->strides, rhs->strides, result.strides))
+        if (combine(a, b, out))
+          return std::nullopt;
+      return result;
+    }
     APInt value;
     if (!matchIntegerSplat(v, value) || !value.isSignedIntN(64))
       return std::nullopt;
@@ -893,13 +939,10 @@ Value Padder::live(Operation *user, RankedTensorType orig) {
   return mask;
 }
 
-// Whether the mask is false on every pad lane: a constant bound on a
+// Whether this comparison is false on every pad lane: a constant bound on a
 // non-negative, non-wrapping index.
-bool excludesPadLanes(Value mask, RankedTensorType orig,
+bool excludesPadLanes(arith::CmpIOp cmp, RankedTensorType orig,
                       AffineIndexer &indexer) {
-  auto cmp = mask.getDefiningOp<arith::CmpIOp>();
-  if (!cmp || !isNpot(orig.getShape()))
-    return false;
   using P = arith::CmpIPredicate;
   Value index = cmp.getLhs(), bound = cmp.getRhs();
   P pred = cmp.getPredicate();
@@ -947,6 +990,32 @@ bool excludesPadLanes(Value mask, RankedTensorType orig,
       return false;
   }
   return true;
+}
+
+bool excludesPadLanes(Value mask, RankedTensorType orig,
+                      AffineIndexer &indexer) {
+  if (!isNpot(orig.getShape()))
+    return false;
+  if (auto cmp = mask.getDefiningOp<arith::CmpIOp>())
+    return excludesPadLanes(cmp, orig, indexer);
+  if (!mask.getDefiningOp<arith::AndIOp>())
+    return false;
+
+  SmallVector<Value> pending{mask};
+  llvm::SmallDenseSet<Value, 8> seen;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    if (auto both = v.getDefiningOp<arith::AndIOp>()) {
+      pending.push_back(both.getRhs());
+      pending.push_back(both.getLhs());
+    } else if (auto cmp = v.getDefiningOp<arith::CmpIOp>()) {
+      if (excludesPadLanes(cmp, orig, indexer))
+        return true;
+    }
+  }
+  return false;
 }
 
 // Pad lanes never touch memory.
