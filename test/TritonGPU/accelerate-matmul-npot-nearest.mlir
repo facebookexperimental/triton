@@ -1,4 +1,4 @@
-// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s --triton-npot-pad=target=cuda:80 --convert-triton-to-tritongpu="target=cuda:80 num-warps=4" --tritongpu-accelerate-matmul --mlir-print-local-scope | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s --split-input-file --triton-npot-pad=target=cuda:80 --convert-triton-to-tritongpu="target=cuda:80 num-warps=4" --tritongpu-accelerate-matmul --mlir-print-local-scope | FileCheck %s
 // RUN: sed -n '/^tt.func @pow2_control/,/^}$/p' %s | env -u TRITON_ALLOW_NPOT triton-opt --convert-triton-to-tritongpu="target=cuda:80 num-warps=4" --tritongpu-accelerate-matmul --mlir-print-local-scope | FileCheck %s --check-prefix=OFF
 
 // The shared program id links two stored dots. The later 64x80 dot converts
@@ -62,4 +62,61 @@ tt.func @pow2_control(%a: tensor<32x32xf16>, %b: tensor<32x32xf16>) -> tensor<32
   %next = arith.truncf %first : tensor<32x32xf32> to tensor<32x32xf16>
   %second = tt.dot %next, %b, %zero : tensor<32x32xf16> * tensor<32x32xf16> -> tensor<32x32xf32>
   tt.return %second : tensor<32x32xf32>
+}
+
+// -----
+
+// The B-only dot's data and accumulator do not link it to %o.
+// CHECK-LABEL: @scaled_b_peer_64x80
+// CHECK: tt.dot {{.*}} -> tensor<64x128xf32, #ttg.nvidia_mma<{{.*}}warpsPerCTA = [1, 4]
+tt.func @scaled_b_peer_64x80(%q: tensor<64x64xbf16>, %k: tensor<64x32xf8E4M3FN>, %scale: tensor<32x2xi8>, %pv: !tt.ptr<f16>, %po: !tt.ptr<f32>) {
+  %sv = tt.splat %pv : !tt.ptr<f16> -> tensor<32x80x!tt.ptr<f16>>
+  %v = tt.load %sv : tensor<32x80x!tt.ptr<f16>>
+  %z = arith.constant dense<0.0> : tensor<64x32xf32>
+  %zo = arith.constant dense<0.0> : tensor<64x80xf32>
+  %s = tt.dot_scaled %q, %k scale %scale, %z lhs = bf16 rhs = e4m3 {fastMath = false} : tensor<64x64xbf16> * tensor<64x32xf8E4M3FN>, tensor<32x2xi8> -> tensor<64x32xf32>
+  %p = arith.truncf %s : tensor<64x32xf32> to tensor<64x32xf16>
+  %o = tt.dot %p, %v, %zo : tensor<64x32xf16> * tensor<32x80xf16> -> tensor<64x80xf32>
+  %so = tt.splat %po : !tt.ptr<f32> -> tensor<64x80x!tt.ptr<f32>>
+  tt.store %so, %o : tensor<64x80x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// The scale links the dots. The transposed 64x48 producer agrees with its
+// padded preference, so the 64x80 dot can stay exact.
+// CHECK-LABEL: @scale_linked_64x80
+// CHECK: tt.dot {{.*}} -> tensor<64x80xf32, #ttg.nvidia_mma<{{.*}}warpsPerCTA = [4, 1]
+// CHECK: tt.dot {{.*}} -> tensor<64x64xf32, #ttg.nvidia_mma<{{.*}}warpsPerCTA = [4, 1]
+tt.func @scale_linked_64x80(%px: !tt.ptr<f16>, %pw: !tt.ptr<f16>, %pa: !tt.ptr<bf16>, %pb: !tt.ptr<f8E4M3FN>, %ps: !tt.ptr<i8>, %pz: !tt.ptr<f32>) {
+  %sw = tt.splat %pw : !tt.ptr<f16> -> tensor<64x80x!tt.ptr<f16>>
+  %sa = tt.splat %pa : !tt.ptr<bf16> -> tensor<48x64x!tt.ptr<bf16>>
+  %sb = tt.splat %pb : !tt.ptr<f8E4M3FN> -> tensor<64x64x!tt.ptr<f8E4M3FN>>
+  %sz = tt.splat %pz : !tt.ptr<f32> -> tensor<48x64x!tt.ptr<f32>>
+  %c = arith.constant dense<0.0> : tensor<64x80xf32>
+  %zs = arith.constant dense<0.0> : tensor<48x64xf32>
+  %lb = arith.constant 0 : i32
+  %ub = arith.constant 4 : i32
+  %st = arith.constant 1 : i32
+  %r = scf.for %i = %lb to %ub step %st iter_args(%acc = %c) -> (tensor<64x80xf32>) : i32 {
+    %off = arith.muli %i, %ub : i32
+    %px1 = tt.addptr %px, %off : !tt.ptr<f16>, i32
+    %sx = tt.splat %px1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>>
+    %x = tt.load %sx : tensor<64x64x!tt.ptr<f16>>
+    %w = tt.load %sw : tensor<64x80x!tt.ptr<f16>>
+    %y = tt.dot %x, %w, %acc : tensor<64x64xf16> * tensor<64x80xf16> -> tensor<64x80xf32>
+    %a = tt.load %sa : tensor<48x64x!tt.ptr<bf16>>
+    %b = tt.load %sb : tensor<64x64x!tt.ptr<f8E4M3FN>>
+    %ps1 = tt.addptr %ps, %off : !tt.ptr<i8>, i32
+    %ss = tt.splat %ps1 : !tt.ptr<i8> -> tensor<64x2x!tt.ptr<i8>>
+    %bs = tt.load %ss : tensor<64x2x!tt.ptr<i8>>
+    %s = tt.dot_scaled %a, %b scale %bs, %zs lhs = bf16 rhs = e4m3 {fastMath = false} : tensor<48x64xbf16> * tensor<64x64xf8E4M3FN>, tensor<64x2xi8> -> tensor<48x64xf32>
+    tt.store %sz, %s : tensor<48x64x!tt.ptr<f32>>
+    scf.yield %y : tensor<64x80xf32>
+  } {tt.num_stages = 3 : i32}
+  %so = tt.splat %px : !tt.ptr<f16> -> tensor<64x80x!tt.ptr<f16>>
+  %rh = arith.truncf %r : tensor<64x80xf32> to tensor<64x80xf16>
+  tt.store %so, %rh : tensor<64x80x!tt.ptr<f16>>
+  tt.return
 }

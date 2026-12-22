@@ -97,20 +97,36 @@ static int getMMAVersionSafe(int computeCapability, DotOp op) {
   return 0;
 }
 
-// The other dots of the same rank that share a slice with `dotOp` in its
-// region.
+static bool hasOnlyBScale(DotScaledOp dot) {
+  return !dot.getAScale() && dot.getBScale();
+}
+
+// Same-rank peers in this region. A B-only dot joins through its scale
+// without opening a path through the transposed data or result.
 static SmallVector<Operation *> getChainedDots(DotOpInterface dotOp) {
   auto rank = cast<RankedTensorType>(dotOp.getD().getType()).getRank();
   auto filter = [&dotOp](Operation *op) {
+    auto scaled = dyn_cast<DotScaledOp>(op);
     return op->getParentRegion() == dotOp->getParentRegion() &&
-           !isa<TransOp>(op);
+           !isa<TransOp>(op) && !(scaled && hasOnlyBScale(scaled));
   };
-  SmallVector<Operation *> dots;
-  for (Operation *op : mlir::getSlice(dotOp, {filter}, {filter}))
+  SetVector<Operation *> dots;
+  auto addPeer = [&](Operation *op) {
     if (isa<DotOp, DotScaledOp>(op) && op != dotOp &&
         cast<RankedTensorType>(op->getResult(0).getType()).getRank() == rank)
-      dots.push_back(op);
-  return dots;
+      dots.insert(op);
+  };
+  for (Operation *op : mlir::getSlice(dotOp, {filter}, {filter})) {
+    addPeer(op);
+    // Only the B scale stays connected across the inserted transposes.
+    for (Value value : op->getResults())
+      for (Operation *user : value.getUsers())
+        if (auto scaled = dyn_cast<DotScaledOp>(user);
+            scaled && scaled->getBlock() == dotOp->getBlock() &&
+            hasOnlyBScale(scaled) && scaled.getBScale() == value)
+          addPeer(user);
+  }
+  return to_vector(dots);
 }
 
 static std::optional<SmallVector<unsigned>>
@@ -1654,10 +1670,13 @@ std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
           producer->isBeforeInBlock(op))
         producer = cast<DotOpInterface>(op);
   auto producerShape =
-      cast<RankedTensorType>(producer.getD().getType()).getShape();
+      to_vector(cast<RankedTensorType>(producer.getD().getType()).getShape());
+  if (auto scaled = dyn_cast<DotScaledOp>(producer.getOperation());
+      scaled && hasOnlyBScale(scaled))
+    std::swap(producerShape[0], producerShape[1]);
+  // The slice filter stops at a B-only producer, so use its own preferences
+  // for padding. The encoded split can differ: legalization tries all splits.
   auto preferred = warpsPerTileV2(producer, producerShape, numWarps);
-  // Compare the shape preferences before legalization, preserving the padding
-  // policy independently of which actual warp split is available.
   SmallVector<int64_t> padShape;
   for (int64_t s : producerShape)
     padShape.push_back(llvm::PowerOf2Ceil(s));
