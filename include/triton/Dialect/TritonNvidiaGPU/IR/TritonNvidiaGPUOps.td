@@ -1064,7 +1064,8 @@ def TTNG_AsyncTMACopyLocalToGlobalOp
 }
 
 def TTNG_AsyncTMAReduceOp
-    : TTNG_Op<"async_tma_reduce", [MemoryEffects<[MemRead<GlobalMemory>,
+    : TTNG_Op<"async_tma_reduce", [AtomicOpInterface,
+                                   MemoryEffects<[MemRead<GlobalMemory>,
                                                   MemWrite<GlobalMemory>]>,
                                    TMAStoreLikeOpInterface]> {
   let summary = "reduce result in gmem based on a TMA descriptor";
@@ -1109,6 +1110,10 @@ def TTNG_AsyncTMAReduceOp
     attr-dict `:` qualified(type($desc)) `,` qualified(type($src)) (`->` type($token)^)?
   }];
   let extraClassDeclaration = [{
+    ::mlir::Value getPtr() { return getDesc(); }
+    ::mlir::triton::MemSemantic getMemSemantic() {
+      return ::mlir::triton::MemSemantic::RELAXED;
+    }
     static bool isSupportedReduceKind(::mlir::triton::DescriptorReduceKind kind,
                                       ::mlir::Type elementType);
   }];

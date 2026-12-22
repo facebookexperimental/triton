@@ -406,8 +406,18 @@ chooseWmmaInstruction(tt::DotOp dot, int wmmaVersion,
         {fp8e5, fp8e5, f32},
     });
   }
-  if (wmmaVersion == 3)
-    candidates.push_back({f32, f32, f32});
+  if (wmmaVersion == 3) {
+    Type fp8e4nv = b.getType<Float8E4M3FNType>();
+    Type fp8e5 = b.getType<Float8E5M2Type>();
+    candidates.append({
+        {f32, f32, f32},
+        {f16, f16, f16},
+        {fp8e4nv, fp8e4nv, f16},
+        {fp8e4nv, fp8e5, f16},
+        {fp8e5, fp8e4nv, f16},
+        {fp8e5, fp8e5, f16},
+    });
+  }
 
   // Use simple costmodel to define optimal set of the dot operands.
   // Most expensive - accuracy loss conversions:
@@ -1051,6 +1061,8 @@ public:
                                                  dotAccTy, dotOp.getC());
       auto newDot =
           tt::DotOp::create(rewriter, dotOp.getLoc(), scaledA, scaledB, dotAcc);
+      if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+        newDot->setAttr("amdg.cd_regclass", cdRegClass);
       rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, dotOp.getType(),
                                                         newDot);
       return success();
@@ -1276,6 +1288,16 @@ public:
     assert(mDim == nDim);
 
     auto warpsPerTile = planWarps(dotOp, oldShape, numWarps, {mDim, nDim});
+    if (oldShape.size() == 2 && oldShape[1] < nDim) {
+      auto shapePerCTA =
+          ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
+      // Extra N warps repeat the same columns and replicate A.
+      while (warpsPerTile[1] > 1 &&
+             warpsPerTile[0] <= shapePerCTA[0] / (2 * mDim)) {
+        warpsPerTile[0] *= 2;
+        warpsPerTile[1] /= 2;
+      }
+    }
 
     // The pad pass asks before layouts exist, when the scale loads have no
     // order to vectorize against.
@@ -1429,6 +1451,8 @@ public:
     if (dotOp->hasAttr(triton::amdgpu::kFp6PackedAttrName))
       newDot->setAttr(triton::amdgpu::kFp6PackedAttrName,
                       rewriter.getUnitAttr());
+    if (Attribute cdRegClass = dotOp->getAttr("amdg.cd_regclass"))
+      newDot->setAttr("amdg.cd_regclass", cdRegClass);
 
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);

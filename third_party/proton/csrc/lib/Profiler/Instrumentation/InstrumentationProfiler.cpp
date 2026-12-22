@@ -123,7 +123,10 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
     throw makeInvalidArgument("Only warp granularity is supported for now");
   }
   config->totalUnits = functionMetadata.at(functionId).getNumWarps();
-  config->numBlocks = bufferSize / config->scratchMemSize;
+  // Uninstrumented kernels have no profile scratch (size 0); avoid dividing
+  // by it here and let exitInstrumentedOp skip parsing for them.
+  config->numBlocks =
+      config->scratchMemSize ? bufferSize / config->scratchMemSize : 0;
   config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
 
   // Check if the uidVec is valid
@@ -231,14 +234,22 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
   }
 
   const auto &functionName = functionNames[functionId];
-  enterOp(Scope(functionName));
-
   auto config = getParserConfig(functionId, size);
   auto circularLayoutConfig =
       std::dynamic_pointer_cast<CircularLayoutParserConfig>(config);
   if (!circularLayoutConfig) {
     throw makeLogicError("Only circular layout parser is supported for now");
   }
+
+  if (circularLayoutConfig->totalUnits == 0 ||
+      circularLayoutConfig->numBlocks == 0) {
+    // Nothing to parse for an uninstrumented kernel (no scopes recorded);
+    // also keeps the duration normalization below from dividing by zero.
+    // Return before enterOp so no op is left in progress for the next kernel.
+    return;
+  }
+
+  enterOp(Scope(functionName));
 
   int64_t timeShiftCost = 0;
   if (modeOptions.contains("optimizations")) {

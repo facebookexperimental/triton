@@ -45,6 +45,13 @@ inline bool hasLessRegMMA(Operation *op) {
   return mod && mod->hasAttr("tlx.less_reg_mma");
 }
 
+// `ttg.mma_desc_offset_add`, set by the NVIDIA backend for kernels compiled
+// with the `mma_desc_offset_add` option. See `DotOpMmaSmemLoader::smemLoad`.
+inline bool hasMMADescOffsetAdd(Operation *op) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  return mod && mod->hasAttr("ttg.mma_desc_offset_add");
+}
+
 // Abstract class to calculate the address of a shared or tensor memory slice.
 class DotOpMmaMemLoader {
 public:
@@ -63,16 +70,17 @@ public:
 
   DotOpMmaSmemLoader(MMASMEMDescriptor desc, Value baseSrcb128,
                      LinearLayout llInv, bool lessRegMMA, bool isFp6 = false,
-                     bool fp6Trans = false)
+                     bool fp6Trans = false, bool descOffsetAdd = false)
       : desc(desc), baseSrcb128(baseSrcb128), ll(std::move(llInv)),
-        lessRegMMA(lessRegMMA), isFp6(isFp6), fp6Trans(fp6Trans) {}
+        lessRegMMA(lessRegMMA), isFp6(isFp6), fp6Trans(fp6Trans),
+        descOffsetAdd(descOffsetAdd) {}
 
   static FailureOr<DotOpMmaSmemLoader>
   build(Location loc, RewriterBase &rewriter, gpu::MemDescType memTy,
         Value smemBase, ArrayRef<unsigned> instrShape, unsigned MNdim,
         int mmaVersion, bool lessRegMMA, bool isFp4 = false,
         std::optional<RankedTensorType> mmaTy = std::nullopt,
-        bool isFp6 = false) {
+        bool isFp6 = false, bool descOffsetAdd = false) {
     auto ctx = memTy.getContext();
     auto kOffset = str_attr("offset");
     // Keep the allocation layout so descriptor tiling can handle subviews.
@@ -90,7 +98,8 @@ public:
     // For fp6 the layout stays in packed bytes; the K extent and coordinates
     // are converted to bytes in the overload below.
     return build(loc, rewriter, ll.pseudoinvert(), bitwidth, smemBase,
-                 instrShape, MNdim, mmaVersion, lessRegMMA, mmaTy, isFp6);
+                 instrShape, MNdim, mmaVersion, lessRegMMA, mmaTy, isFp6,
+                 descOffsetAdd);
   }
 
   static FailureOr<DotOpMmaSmemLoader>
@@ -98,7 +107,7 @@ public:
         int bitwidth, Value smemBase, ArrayRef<unsigned> instrShape,
         unsigned MNdim, int mmaVersion, bool lessRegMMA,
         std::optional<RankedTensorType> mmaTy = std::nullopt,
-        bool isFp6 = false) {
+        bool isFp6 = false, bool descOffsetAdd = false) {
     // ll is a map from two dimensions (dim0, dim1) or (row, col) into offsets
     // and blocks
     auto ctx = rewriter.getContext();
@@ -194,8 +203,8 @@ public:
     if (failed(desc))
       return failure();
 
-    return DotOpMmaSmemLoader{*desc,      baseSrcb128, ll,
-                              lessRegMMA, isFp6,       fp6Trans};
+    return DotOpMmaSmemLoader{*desc, baseSrcb128, ll,           lessRegMMA,
+                              isFp6, fp6Trans,    descOffsetAdd};
   }
 
   FailureOr<Value> smemLoad(int a, int b, ConversionPatternRewriter &rewriter,
@@ -239,6 +248,22 @@ public:
       currDesc.leadDimensionBaseOffset = 0;
     }
     int32_t smemByteOffsetb128 = smemByteOffsetb8 >> 4;
+    uint64_t descBits = std::bit_cast<uint64_t>(currDesc);
+
+    // With `descOffsetAdd`, the descriptor's low word is (LBO << 16) |
+    // (address >> 4) plus static bits: one 32-bit add of the operand's base
+    // address and a per-tile immediate (those bits plus the tile offset) gives
+    // it. Shared::cta addresses are below 256 KB, so address >> 4 fits the
+    // 14-bit start-address field and the add cannot carry into LBO (the 0x7FFF
+    // mask is not needed). The base address is known only at run time; the
+    // per-tile offset must fit the field on its own.
+    int32_t addImm = smemByteOffsetb128;
+    if (descOffsetAdd) {
+      assert(smemByteOffsetb128 < (1 << 14) &&
+             "MMA operand tile offset exceeds the descriptor address field");
+      addImm = static_cast<int32_t>(uint32_t(descBits) +
+                                    uint32_t(smemByteOffsetb128));
+    }
 
     // Compute the base address at runtime to prevent LLVM from folding the
     // per-tile offset into a unique 64-bit constant. This produces a short
@@ -258,19 +283,23 @@ public:
       auto &addInstr = *ptxBuilder.create("add.s32");
       auto *addOut = ptxBuilder.newOperand("=r");
       auto *addLhs = ptxBuilder.newOperand(baseSrcb128, "r");
-      auto *addRhs = ptxBuilder.newOperand(tb.i32_val(smemByteOffsetb128), "r");
+      auto *addRhs = ptxBuilder.newOperand(tb.i32_val(addImm), "r");
       addInstr(addOut, addLhs, addRhs);
       fullAddrb128 =
           ptxBuilder.launch(rewriter, loc, i32_ty, /*hasSideEffect=*/true);
     } else {
-      fullAddrb128 = tb.add(baseSrcb128, tb.i32_val(smemByteOffsetb128));
+      fullAddrb128 = tb.add(baseSrcb128, tb.i32_val(addImm));
     }
-    Value addrMasked = tb.and_(fullAddrb128, tb.i32_val(0x7FFF));
     // Split the descriptor add into independent 32-bit low/high words so
     // no 64-bit carry chain is needed (upstream #11329): the descriptor bits
     // are static, so the high word folds to a constant.
-    uint64_t descBits = std::bit_cast<uint64_t>(currDesc);
-    Value low = tb.add(tb.i32_val(uint32_t(descBits)), addrMasked);
+    Value low;
+    if (descOffsetAdd) {
+      low = fullAddrb128;
+    } else {
+      Value addrMasked = tb.and_(fullAddrb128, tb.i32_val(0x7FFF));
+      low = tb.add(tb.i32_val(uint32_t(descBits)), addrMasked);
+    }
     Value high = tb.i32_val(descBits >> 32);
     Value descWords = packLLVector(loc, {low, high}, rewriter);
     Value result = tb.bitcast(descWords, i64_ty);
@@ -306,6 +335,7 @@ private:
   bool lessRegMMA = false;
   bool isFp6 = false;
   bool fp6Trans = false;
+  bool descOffsetAdd = false;
 
   // A dense NPOT layout's strides add rather than XOR, so each warpgroup's
   // offset is the sum of its warp bits' offsets. Core-matrix-aligned warpgroup

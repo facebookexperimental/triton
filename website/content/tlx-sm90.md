@@ -99,7 +99,7 @@ TMA gather/scatter, `stoch_round`, `warp_redux`, packed PTX).
 | Builtin | Purpose |
 |---|---|
 | `async_task` / `async_tasks` | Warp-specialized task regions and grouping |
-| `async_task_replica_id` | Replica id inside an async region |
+| `async_task_replica_id` | Replica id inside an async region (a runtime value in an `async_task(replicate=R, share_code=True)` task, whose replicas run one copy of its code) |
 | `warp_all` / `warp_any` | Lane votes |
 | `vote_ballot_sync` | Warp ballot bitmask |
 | `cluster_cta_rank` / `cluster_size_1d` | CTA rank / cluster size |

@@ -149,13 +149,17 @@ def normalize_state(raw):
 
 
 def result(state, spec, status, reason, **extra):
-    return {
+    out = {
         "status": status, "reason": reason, "issue_number": spec.get("issue_number"), "key": spec.get("key"), "op":
         spec.get("op"), "direction": spec.get("direction"), "platform": spec.get("platform"), "good_sha":
         spec.get("good_sha"), "bad_sha": spec.get("bad_sha"), "required_ratio": spec.get("required_ratio"), "space":
         spec.get("space"), "observations": dict(sorted(state["observations"].items())), "rounds":
         copy.deepcopy(state["log"]), **extra
     }
+    for key in ("step_id", "attempt", "verify_only"):
+        if key in spec:
+            out[key] = spec[key]
+    return out
 
 
 def prepare(raw_state, source):
@@ -188,19 +192,22 @@ def prepare(raw_state, source):
         return prepared
     good, bad = spec["good_sha"], spec["bad_sha"]
     commits = [good, bad]
-    if found["kind"] == "first_bad":
-        prepared["first_bad_sha"] = found["sha"]
-        prepared["first_bad_parents"] = git(source, "rev-list", "--parents", "-n", "1", found["sha"]).stdout.split()[1:]
-    else:
-        prepared["candidate_sha"] = found["sha"]
-        prepared["revisions_left"], prepared["steps_left"] = found["revisions_left"], found["steps_left"]
-        commits.append(found["sha"])
+    if not spec.get("verify_only"):
+        if found["kind"] == "first_bad":
+            prepared["first_bad_sha"] = found["sha"]
+            prepared["first_bad_parents"] = git(source, "rev-list", "--parents", "-n", "1",
+                                                found["sha"]).stdout.split()[1:]
+        else:
+            prepared["candidate_sha"] = found["sha"]
+            prepared["revisions_left"], prepared["steps_left"] = found["revisions_left"], found["steps_left"]
+            commits.append(found["sha"])
     prepared["commits"] = commits
     prepared["needs_measurement"] = True
     prepared["next_inputs"] = {
-        **{k: spec.get(k)
-           for k in ("issue_number", "op", "direction", "key", "platform", "space", "required_ratio")}, "good_sha":
-        good, "bad_sha": bad, "candidate_sha": prepared["candidate_sha"]
+        **{
+            k: spec.get(k)
+            for k in ("issue_number", "step_id", "attempt", "verify_only", "op", "direction", "key", "platform", "space", "required_ratio") if k in spec or k == "issue_number"
+        }, "good_sha": good, "bad_sha": bad, "candidate_sha": prepared["candidate_sha"]
     }
     return prepared
 
@@ -244,7 +251,19 @@ def advance(prepared, measurements):
     cutoff, reason = check_endpoints(good, bad, float(spec["required_ratio"]))
     evidence = {"endpoints": {"good": good, "bad": bad}, "cutoff": cutoff, "gpu_uuid": next(iter(gpus), None)}
     if reason:
-        return settle(state, result(state, spec, "inconclusive", reason, endpoints={"good": good, "bad": bad}))
+        status = "inconclusive"
+        extra = {"endpoints": {"good": good, "bad": bad}}
+        if spec.get("verify_only") and good.get("status") == bad.get("status") == "ok" and good["tflops"] > 0:
+            ratio = bad["tflops"] / good["tflops"]
+            if ratio > float(spec["required_ratio"]):
+                status = "not_reproduced"
+                extra.update(good_tflops=good["tflops"], bad_tflops=bad["tflops"], ratio=ratio)
+        return settle(state, result(state, spec, status, reason, **extra))
+    if spec.get("verify_only"):
+        return settle(
+            state,
+            result(state, spec, "reproduced", "Regression reproduced on one GPU.", good_tflops=good["tflops"],
+                   bad_tflops=bad["tflops"], ratio=bad["tflops"] / good["tflops"], verified=True, **evidence))
     state["verified"] = True
     entry = {
         "round": state["round"], "candidate": prepared.get("candidate_sha"), "code": None, "cutoff": cutoff,

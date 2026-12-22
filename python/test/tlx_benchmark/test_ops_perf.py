@@ -7,7 +7,11 @@ import pytest
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE))
 
-BENCH_MODULES = sorted(p.stem for p in _HERE.glob("bench_*.py"))
+# The full HSTU reference grid took 53 minutes on a cold MI350. Other ops keep the workflow timeout.
+BENCH_MODULES = [
+    pytest.param(name, marks=pytest.mark.timeout(4200)) if name == "bench_hstu_cross_attn" else name
+    for name in sorted(p.stem for p in _HERE.glob("bench_*.py"))
+]
 
 
 @pytest.mark.parametrize("module_name", BENCH_MODULES)

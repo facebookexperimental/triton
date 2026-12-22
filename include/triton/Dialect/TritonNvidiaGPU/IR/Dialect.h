@@ -135,9 +135,8 @@ unsigned getTcgen05InstrK(unsigned bitwidth, unsigned blockM, int64_t k,
                           bool supports2xFp8, bool supportsK96 = false);
 
 // Why an NPOT per-CTA accumulator tile can't be issued as tcgen05 tiles of
-// blockM x min(blockN, N) x instruction K, or nullopt if it can. NPOT M, NPOT N
-// at blockM=64 and the block-scaled NPOT N that
-// getNpotTMemScalesUnsupportedReason rejects aren't lowered.
+// blockM x min(blockN, N) x instruction K, or nullopt if it can. NPOT M is
+// unsupported; NPOT N still needs a valid TMEM plan.
 std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
     Tcgen05Kind kind, bool aInTmem, bool bMNMajor, bool twoCTAs,
     unsigned blockM, unsigned blockN, ArrayRef<int64_t> ctaShape, int64_t k,
@@ -209,6 +208,11 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
                            bool withWarp, int numWarpBases = 2);
 
 TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
+
+constexpr unsigned kMaxTMemBlockN = 512;
+
+// Check the relative TMEM rows of A and D across MMA tiles.
+bool areTMemRowsAligned(gpu::MemDescType lhs, gpu::MemDescType acc);
 
 uint32_t getTMemSubSliceOffset(gpu::MemDescType memDescType, int32_t offset,
                                int32_t dim);

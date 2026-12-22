@@ -14,3 +14,17 @@ module {
     tt.return
   }
 }
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 2, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module {
+  // A pow2 view of an NPOT allocation has the allocation's NPOT layout.
+  // OFF: alloc shape must have power-of-2 and non-zero dimensions; got 64, 96
+  tt.func @reinterpret_pow2_view_of_npot_alloc(%a: !ttg.memdesc<64x32xf16, #shared, #smem, mutable, 64x96>) {
+    // expected-error @+1 {{'ttg.memdesc_reinterpret' op NPOT memdesc pow2 alloc view on this consumer is not yet supported}}
+    %0 = ttg.memdesc_reinterpret %a : !ttg.memdesc<64x32xf16, #shared, #smem, mutable, 64x96> -> !ttg.memdesc<32x64xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}

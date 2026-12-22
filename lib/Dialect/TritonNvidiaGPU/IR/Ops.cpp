@@ -546,6 +546,15 @@ LogicalResult WarpGroupDotOp::verify() {
           getB().getType().getEncoding()))
     return emitOpError("WGMMA B operand must have NVMMA shared layout");
 
+  // As for tcgen05 (verifyNpotMMAv5Tile): the checks below judge the view, but
+  // a pow2 view of an NPOT allocation is described by the allocation's layout.
+  // A buffer NPOT only in dim 0 (80x128) relies on MemDescType's radix-2 check.
+  for (Value operand : {Value(getA()), Value(getB())})
+    if (auto ty = dyn_cast<MemDescType>(operand.getType());
+        ty && gpu::isPow2ViewOfNpotAlloc(ty))
+      return emitOpError("NPOT WGMMA operand that is a pow2 view of an NPOT "
+                         "allocation is not yet supported");
+
   auto numWarps = gpu::lookupNumWarps(getOperation());
   if (numWarps % 4)
     return emitOpError("WGMMA requires num_warps to be divisible by 4");
@@ -566,6 +575,11 @@ LogicalResult WarpGroupDotOp::verify() {
                                     instrN, retShapePerCTA[1]))
       return emitOpError("WGMMA B operand has an n")
              << instrN << " tile that starts inside a swizzle pattern";
+    unsigned instrK = nvmmaEnc.getInstrShape()[2];
+    if (!hasMmaSmemDescriptor(bTy, {instrK, instrN}))
+      return emitOpError("WGMMA B operand has no shared-memory descriptor "
+                         "for k")
+             << instrK << " x n" << instrN << " tiles";
   }
   // The lowering issues whole k atoms, so it holds accelerate-matmul's K rule.
   int64_t k = getA().getType().getShape().back();
@@ -1159,7 +1173,7 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
   }
   if (nvmma.getTransposed())
     return op->emitOpError("TMA descriptor layout must not be transposed");
-  auto splits = getCTASplitNum(nvmma);
+  auto splits = nvmma.getCGALayout().getCTASplitNum();
   // Gather/scatter get row positions from the x-offsets layout.
   unsigned firstDim = isa<AsyncTMAGatherOp, AsyncTMAScatterOp>(op) ? 1 : 0;
   for (unsigned dim = firstDim; dim < memDesc.getRank(); ++dim)
@@ -1182,6 +1196,9 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
 // those cuTensorMapEncodeTiled boxDim rules (cuda.h) hold by construction.
 std::optional<std::string> getNpotTMAUnsupportedReason(MemDescType ty,
                                                        TMAMode mode) {
+  // The box rules below judge the view, but its layout is the allocation's.
+  if (gpu::isPow2ViewOfNpotAlloc(ty))
+    return "NPOT TMA to a pow2 view of an NPOT allocation is not yet supported";
   SmallVector<int64_t> shape = getShapePerCTA(ty);
   if (llvm::all_of(shape, llvm::isPowerOf2_64))
     return std::nullopt;
@@ -1853,9 +1870,6 @@ std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
                        "memory or blockM=64");
   if (!llvm::isPowerOf2_64(ctaShape[0]))
     return std::string("NPOT MMAv5 M is not yet supported");
-  // The NPOT TMEM ld/st plan covers blockM=128 only.
-  if (blockM == 64 && !llvm::isPowerOf2_64(ctaShape[1]))
-    return std::string("NPOT MMAv5 N with blockM=64 is not yet supported");
   unsigned n = std::min<unsigned>(blockN, ctaShape[1]);
   if (auto reason = getTcgen05IllegalShapeReason(kind, aInTmem, bMNMajor,
                                                  twoCTAs, blockM, n))
@@ -1865,6 +1879,9 @@ std::optional<std::string> getNpotMMAv5TileUnsupportedReason(
   if (ctaShape[1] % n != 0)
     return std::string("NPOT MMAv5 N that is not a multiple of the "
                        "instruction N is not yet supported");
+  if (auto reason = getNpotTMemNUnsupportedReason(blockM, llvm::PowerOf2Ceil(n),
+                                                  ctaShape[1], twoCTAs))
+    return "NPOT MMAv5 N is not yet supported: " + *reason;
   // An ISA-legal block-scaled N also needs the NPOT TMEM plan for B's scales.
   if (kind == Tcgen05Kind::BlockScaled && !llvm::isPowerOf2_64(ctaShape[1])) {
     if (auto reason = getNpotTMemScalesUnsupportedReason(
@@ -1882,6 +1899,11 @@ static LogicalResult verifyNpotMMAv5Tile(Operation *op, Tcgen05Kind kind,
                                          MemDescType d, int64_t k,
                                          unsigned bitwidth,
                                          bool supportsK96 = false) {
+  // The tile checks judge the instruction, but a pow2 operand view of an NPOT
+  // allocation is described by the allocation's layout.
+  if (gpu::isPow2ViewOfNpotAlloc(a) || gpu::isPow2ViewOfNpotAlloc(b))
+    return op->emitOpError("NPOT MMAv5 operand that is a pow2 view of an NPOT "
+                           "allocation is not yet supported");
   auto dEnc = cast<TensorMemoryEncodingAttr>(d.getEncoding());
   auto ctaShape =
       getShapePerCTA(dEnc.getCGALayout().getCTASplitNum(), d.getShape());
@@ -2711,9 +2733,15 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
     return success(succeeded(
         computeTMemLdStEncodingInfo(type, memdesc, getContextualMaxNReg(op),
                                     [op] { return op->emitOpError(); })));
-
+  // TLX lets a task of 1 or 2 warps access a TMEM row slice held in the lanes
+  // of its own warps: the compatibility check reads only the warp bases the
+  // layout has and rejects rows outside those warps. Require at least 4 warps
+  // only for layouts that check rejects.
   if (isDistributedLayoutTMemCompatible(op, type, memdesc))
     return success();
+  if (gpu::lookupNumWarps(op) < 4)
+    return op->emitOpError(regName)
+           << " register layout must have at least 4 warps";
 
   // isDistributedLayoutTMemCompatible has a coverage gap for
   // getTmemLoadLayoutSplitLongM layouts. Fall back to checking if the current
@@ -3568,16 +3596,8 @@ SmallVector<uint16_t> getCTABroadcastMasks(bool twoCTAs, ValueRange descs) {
 
 TMAMulticastMaskEncoding getTMAMulticastMaskEncoding(int numCTAs,
                                                      uint16_t broadcastBits) {
-  // Compute the map that goes from cta_id to lead_cta_id (fixedBits)
-  // and the pattern that goes from cta_id to the multicast group (pattern).
-  int blockBits = llvm::Log2_32(numCTAs);
-  uint32_t fixedBits = (~broadcastBits) & (numCTAs - 1);
-  uint32_t pattern = 1;
-  for (int i = 0; i < blockBits; ++i) {
-    if ((fixedBits & (1u << i)) == 0)
-      pattern |= (pattern << (1u << i));
-  }
-  return {fixedBits, pattern};
+  uint32_t varyingBits = broadcastBits & (numCTAs - 1);
+  return {(numCTAs - 1u) ^ varyingBits, getGroupZeroMask(varyingBits)};
 }
 
 } // namespace nvidia_gpu

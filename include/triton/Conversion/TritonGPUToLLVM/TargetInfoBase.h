@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace mlir::triton {
 enum class ProgramIDDim : uint32_t;
@@ -49,6 +50,13 @@ public:
   virtual void storeRelaxed(RewriterBase &rewriter, Location loc, Value ptr,
                             Value value, Value pred,
                             MemSyncScope scope) const = 0;
+  // Release in every thread/warp before the CTA or cluster barrier that
+  // precedes a release atomic at `scope`; the atomic itself may run in a single
+  // thread after that barrier. Targets whose release by one thread does not
+  // cover global writes made earlier by other warps must release this thread's
+  // writes at `scope` here.
+  virtual void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
+                                          MemSyncScope scope) const {}
 
   // Emit a block/CTA level barrier that guarantees visibility for the
   // target address space
@@ -97,8 +105,13 @@ public:
 
   virtual Value shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                            int i) const = 0;
-  virtual Value shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                          int i) const = 0;
+  // Return the shuffled value and whether the source lane is in bounds.
+  virtual std::pair<Value, Value> shuffleUp(RewriterBase &rewriter,
+                                            Location loc, Value val,
+                                            int delta) const = 0;
+  virtual std::pair<Value, Value> shuffleDown(RewriterBase &rewriter,
+                                              Location loc, Value val,
+                                              int delta) const = 0;
   virtual Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                            int i) const = 0;
   virtual Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -175,6 +188,8 @@ public:
   virtual unsigned getReductionTreeArity(Operation *combinerOp) const {
     return 2;
   }
+  // Whether to use three interleaved register chains for a Boolean reduction.
+  virtual bool preferThreePredicateChains() const { return false; }
   virtual bool isCuda() const { return false; }
 
   // Returns the shared memory partition size in bytes. A value of 0 means

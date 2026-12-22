@@ -26,6 +26,16 @@ def _verify_buffer_ops(ptr, offsets, mask=None, other=None):
         assert mask is not None, "when other is set, mask must also be set"
 
 
+def _mark_explicit_layout_contiguity(handle, offsets, contiguity, builder):
+    # The author chose both this register layout and the contiguous register
+    # groups in it, which need not be neighbours in the tensor (for example,
+    # swizzled physical offsets). Compiler-chosen layouts get no marker and
+    # must establish the groups themselves at lowering.
+    if contiguity > 1 and builder.has_explicit_layout(offsets.handle):
+        handle.set_attr("tlx.explicit_layout_contiguity", builder.get_unit_attr())
+        handle.set_attr("tlx.preserve_layout", builder.get_unit_attr())
+
+
 @tl.builtin
 def assume_uniform(value, _semantic=None):
     """
@@ -74,9 +84,12 @@ def buffer_load(
         mask: Optional bool tensor for predicated loads.
         other: Optional tensor/scalar providing default values for masked elements.
         cache: Optional cache modifier string.
-        contiguity: Trusted positive power-of-two lower bound on contiguous
-            elements available for vectorization. It must divide the number
-            of elements owned by each thread.
+        contiguity: Trusted positive power-of-two width of each contiguous
+            per-thread register group. It must divide the number of elements
+            owned by each thread. A compiler-chosen layout must provide
+            the full width; compilation fails rather than narrowing
+            it if it cannot. Pin ``offsets`` with ``tlx.require_layout`` to
+            choose a different register layout explicitly.
     """
     _verify_buffer_ops(ptr, offsets, mask, other)
 
@@ -111,6 +124,7 @@ def buffer_load(
     )
     if contiguity > 1:
         handle.set_attr("tlx.preserve_layout", _semantic.builder.get_unit_attr())
+    _mark_explicit_layout_contiguity(handle, offsets, contiguity, _semantic.builder)
     return tl.tensor(handle, ret_ty)
 
 
@@ -194,10 +208,11 @@ def buffer_atomic_add(
     scalar resource descriptor. ``contiguity`` is a trusted per-thread
     adjacency width used to select packed atomics; values greater than one
     also anchor the selected layout so later optimization cannot invalidate
-    that promise. FP16 and BF16 atomics require width two, including a mask
-    that is uniform across each adjacent pair. ``scope="cluster"`` opts into
-    gfx1250 shader-engine scope: the caller must launch every workgroup
-    updating the same location in one cluster.
+    that promise. A compiler-chosen layout must provide the full width, or
+    compilation fails. FP16 and BF16 atomics require width two,
+    including a mask that is uniform across each adjacent pair.
+    ``scope="cluster"`` opts into gfx1250 shader-engine scope: the caller
+    must launch every workgroup updating the same location in one cluster.
     """
     _verify_buffer_ops(ptr, offsets, mask)
 
@@ -241,6 +256,7 @@ def buffer_atomic_add(
         # Keep layout optimization from retagging the operation after that
         # guarantee was established.
         handle.set_attr("tlx.preserve_layout", _semantic.builder.get_unit_attr())
+    _mark_explicit_layout_contiguity(handle, offsets, contiguity, _semantic.builder)
     return tl.tensor(handle, value.type)
 
 
@@ -280,10 +296,12 @@ def buffer_load_to_local(
         mask: Optional bool tensor for predicated loads.
         other: Optional tensor/scalar providing default values for masked elements.
         cache_modifier: Cache modifier string (default "").
-        contiguity: Trusted positive power-of-two lower bound on contiguous
-            elements available for vectorization, including mask uniformity.
-            It must divide the number of elements owned by each thread and be
-            legal for the destination shared-memory layout. Values greater
+        contiguity: Trusted positive power-of-two width of each contiguous
+            per-thread register group, including mask uniformity. It must
+            divide the number of elements owned by each thread and be legal
+            for the destination shared-memory layout. A compiler-chosen
+            layout must provide the full width; compilation fails
+            rather than narrowing it if it cannot. Values greater
             than one require ``dest`` to be the allocation itself or a direct
             ``local_view`` of a user-pinned padded shared-memory layout.
     """
@@ -311,6 +329,7 @@ def buffer_load_to_local(
 
     handle = _semantic.builder.create_buffer_load_to_local(dest.handle, ptr.handle, offsets.handle, mask_handle,
                                                            other_handle, cache_mod, contiguity)
+    _mark_explicit_layout_contiguity(handle, offsets, contiguity, _semantic.builder)
     return tlx.async_token(handle)
 
 

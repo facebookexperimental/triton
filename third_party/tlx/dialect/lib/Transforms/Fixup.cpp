@@ -1070,7 +1070,9 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
   // constant's value attr, or a call result bound to the callee signature,
   // leaves the IR inconsistent once resolve strips the wrapper), nor can a
   // select condition's producer -- bridge those to the consumer with a
-  // require_layout convert; everything else is retyped directly. `user`/
+  // require_layout convert. Block arguments, values that already have a
+  // placeholder encoding, and uses for which the caller sets `forceBridge` are
+  // bridged the same way; everything else is retyped directly. `user`/
   // `operandIdx` identify the use to rewrite in the bridge case.
   auto bridgeOrRetype = [&](Value v, Attribute enc, Operation *user,
                             unsigned operandIdx, bool forceBridge = false) {
@@ -1084,7 +1086,13 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
     // site) inconsistent. Keep the ABI neutral and bridge only this use, just
     // as for call results and constants.
     bool isBlockArgument = isa<BlockArgument>(v);
-    if (forceBridge || isConst || isCall || isBlockArgument) {
+    // A value that already has a placeholder encoding keeps the spelling its
+    // producer gave it: a tt.dot result must match its accumulator, a view
+    // result is inferred from its source, and a tlx.require_layout result is
+    // what the user asked for. Retyping it is undone on the next iteration or
+    // overrides the user's request, so bridge only this use.
+    bool hasPlaceholder = isPlaceholderEncoding(t.getEncoding());
+    if (forceBridge || isConst || isCall || isBlockArgument || hasPlaceholder) {
       OpBuilder b(user);
       auto convTy =
           RankedTensorType::get(t.getShape(), t.getElementType(), enc);
@@ -1219,51 +1227,17 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
         if (enc) {
           for (Value v : op->getResults())
             changed |= retypeWithEncoding(v, enc);
-          // Upstream #11759 lets a broadcast result carry a concrete layout
-          // that differs from a pinned sibling (e.g. a blocked broadcast
-          // chain feeding an op pinned to no_verify<mfma>). Retyping such a
-          // sibling to the placeholder would lie about its physical data
-          // distribution and forge a wrapper boundary the TTIR->TTGIR
-          // converter cannot materialize. When the physical layouts coincide
-          // (a wrapper-only difference, matching #11759's projection-equality
-          // rule) the retype is free and stays; otherwise bridge the use with
-          // an opaque ttg.require_layout, which survives conversion and is
-          // resolved later (stripped by tlx-resolve-placeholder-layouts, then
-          // lowered to a real convert_layout).
-          Attribute innerEnc = getEffectiveEncoding(enc);
+          // Bridge concrete operands at the use. View inference restores the
+          // producer's encoding if we replace it with the consumer's pin.
           bool isSelect = isa<arith::SelectOp>(op);
           for (auto en : llvm::enumerate(op->getOperands())) {
             Value operand = en.value();
-            // arith.select's condition (operand 0) must carry the encoding too,
-            // but its producer may be un-retypeable (e.g. a tt.call mask), so
-            // force a require_layout bridge for it.
-            bool isSelectCond = isSelect && en.index() == 0;
-            if (auto operandTy =
-                    dyn_cast<RankedTensorType>(operand.getType())) {
-              Attribute operandEnc = operandTy.getEncoding();
-              if (operandEnc && !isPlaceholderEncoding(operandEnc)) {
-                Attribute operandInner = getEffectiveEncoding(operandEnc);
-                bool samePhysical =
-                    innerEnc && operandInner &&
-                    isa_and_nonnull<ttg::DistributedEncodingTrait>(
-                        operandInner) &&
-                    isa_and_nonnull<ttg::DistributedEncodingTrait>(innerEnc) &&
-                    haveSamePhysicalLayout(
-                        operandTy.cloneWithEncoding(operandInner),
-                        operandTy.cloneWithEncoding(innerEnc));
-                if (!samePhysical) {
-                  OpBuilder b(op);
-                  auto bridgeTy = RankedTensorType::get(
-                      operandTy.getShape(), operandTy.getElementType(), enc);
-                  Value bridge = ttg::RequireLayoutOp::create(
-                      b, op->getLoc(), bridgeTy, operand);
-                  op->setOperand(en.index(), bridge);
-                  changed = true;
-                  continue;
-                }
-              }
-            }
-            bridgeOrRetype(operand, enc, op, en.index(), isSelectCond);
+            auto ty = dyn_cast<RankedTensorType>(operand.getType());
+            if (ty)
+              bridgeOrRetype(operand, enc, op, en.index(),
+                             (isSelect && en.index() == 0) ||
+                                 (ty.getEncoding() &&
+                                  !isPlaceholderEncoding(ty.getEncoding())));
           }
           return;
         }
@@ -1715,6 +1689,37 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
   return success();
 }
 
+// Record that a buffer op's contiguity requirement was promised against an
+// author-chosen register layout, whose contiguous registers need not be
+// neighbours in the tensor. The frontend marks accesses whose offsets already
+// carry that placeholder, but pinned offsets passed to a @triton.jit helper
+// only acquire one when this pass specializes the helper's encoding-free
+// signature (and re-infers arithmetic on the argument). Only a
+// #tlx.no_verify_layout placeholder counts: that TLX-owned wrapper is what a
+// user-selected layout carries through TTIR (tlx.require_layout, pinned or not,
+// and the explicit producers that materialize the same boundary). A concrete
+// TritonGPU encoding selected elsewhere in TTIR, an unencoded Triton tensor,
+// and a helper copy called with unpinned offsets (pinned call sites are
+// privatized above) all stay unmarked.
+static void markExplicitLayoutContiguity(ModuleOp mod) {
+  auto mark = [](Operation *op, Value offsets, int32_t contiguity) {
+    auto type = dyn_cast<RankedTensorType>(offsets.getType());
+    if (contiguity <= 1 || !type || !isPlaceholderEncoding(type.getEncoding()))
+      return;
+    Builder b(op->getContext());
+    op->setAttr("tlx.explicit_layout_contiguity", b.getUnitAttr());
+    op->setAttr("tlx.preserve_layout", b.getUnitAttr());
+  };
+  mod.walk([&](Operation *op) {
+    if (auto load = dyn_cast<triton::amdgpu::BufferLoadOp>(op))
+      mark(op, load.getOffsets(), load.getContiguity());
+    else if (auto load = dyn_cast<triton::amdgpu::BufferLoadToLocalOp>(op))
+      mark(op, load.getOffsets(), load.getContiguity());
+    else if (auto atomic = dyn_cast<triton::amdgpu::BufferAtomicRMWOp>(op))
+      mark(op, atomic.getOffsets(), atomic.getContiguity());
+  });
+}
+
 class TritonTLXFixupPass : public impl::TritonTLXFixupBase<TritonTLXFixupPass> {
   using impl::TritonTLXFixupBase<TritonTLXFixupPass>::TritonTLXFixupBase;
 
@@ -1942,6 +1947,7 @@ public:
       return signalPassFailure();
     if (failed(reconcileVerifierLayouts(mod)))
       return signalPassFailure();
+    markExplicitLayoutContiguity(mod);
   }
 };
 

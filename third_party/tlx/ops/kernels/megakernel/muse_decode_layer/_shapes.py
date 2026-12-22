@@ -4,7 +4,7 @@ import math
 from typing import NamedTuple
 
 from ..._shape_suites import FocusRegistry, FocusSuite
-from ._plan import DIMS
+from ._sm100.plan import DIMS
 
 
 class MuseDecodeLayerShape(NamedTuple):

@@ -575,14 +575,17 @@ def paged_attention_prefill(query, key_cache, value_cache, cu_seqlens_q, context
     num_q_heads, head_dim = query.shape[1], query.shape[2]
     page_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
     group = num_q_heads // num_kv_heads
+    batch = cu_seqlens_q.shape[0] - 1
     if rows is None:
-        # 256 MFMA rows per K/V tile: 32 query rows of a GQA-8 group.
+        # 256 MFMA rows per K/V tile (32 query rows of a GQA-8 group), or 128 when 256-row tiles would leave CUs
+        # idle: each tile walks its keys serially, so more tiles finish sooner.
         rows = max(1, 256 // group)
+        if batch * num_kv_heads * triton.cdiv(max_seqlen_q, rows) < _num_cus(query.device) and 128 // group >= 1:
+            rows = 128 // group
     if sm_scale is None:
         sm_scale = head_dim**-0.5
     if out is None:
         out = torch.empty_like(query)
-    batch = cu_seqlens_q.shape[0] - 1
     num_m_blocks = triton.cdiv(max_seqlen_q, rows)
     n_items = batch * num_kv_heads * num_m_blocks
     if n_items == 0:

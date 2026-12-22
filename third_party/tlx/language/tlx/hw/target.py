@@ -11,13 +11,15 @@ strings on NVIDIA (``sm90``, ``sm100``, ``sm107``) and gfx names on AMD
 target" means. Note the ordering hazard that module documents: ``gfx1250`` must
 be matched before any ``gfx12`` prefix rule, or an RDNA4 check swallows it.
 
-Two entry points, deliberately split by cost:
+Three entry points, deliberately split by cost:
 
 - :func:`is_rocm` only reads ``torch.version.hip``. It is safe at import time
   (heuristic registration needs it) and never initializes a CUDA context.
 - :func:`current_target` queries the device, cached and lazy. With no GPU
   visible it reports no arch at all, so a build host can never be mistaken for
   real hardware; see :data:`REFERENCE_ARCH`.
+- :func:`explicit_target` queries nothing: the caller names an AMD arch and
+  supplies its CU count and LDS, for compilation without that device.
 """
 
 from __future__ import annotations
@@ -87,6 +89,9 @@ class Target:
     smem_bytes: int
     #: TMEM columns; None on every arch without tensor memory.
     tmem_columns: int | None
+    #: True only for :func:`explicit_target`: the caller named this part, and
+    #: no device was queried -- or need exist -- to say so.
+    explicit: bool = False
 
     @property
     def lds_bytes(self) -> int:
@@ -110,8 +115,11 @@ class Target:
 
     @property
     def has_device(self) -> bool:
-        """Whether a real GPU was visible when this target was resolved."""
-        return self.spec is not None
+        """Whether a real GPU was visible when this target was resolved.
+
+        False for an explicit target, whose spec came from its caller.
+        """
+        return self.spec is not None and not self.explicit
 
     @property
     def key(self) -> str:
@@ -263,3 +271,40 @@ def current_target() -> Target:
     graph device should use :func:`target_for_device` instead.
     """
     return target_for_device(0)
+
+
+def explicit_target(key: str, *, num_cus: int, lds_bytes: int) -> Target:
+    """A target the caller named, for compilation without that device.
+
+    Both numbers are required and neither falls back to the arch table:
+    ``Gfx1250`` doesn't declare them, and a partition reports a CU count the
+    table can't know either way. The CU count reaches constexprs in the
+    persistent kernels, so guessing it would compile for a machine nobody
+    named. Where the numbers came from is the caller's to record; this type
+    carries what they are, not their provenance.
+
+    AMD only, for now. ``Sm100`` covers two compute-capability majors, and
+    inventing one is exactly the kind of guess this constructor exists to
+    avoid, so an NVIDIA key is refused until the caller can name a capability
+    too.
+    """
+    spec = ARCH_SPECS.get(key)
+    if spec is None:
+        raise ValueError(f"unrecognized arch {key!r}. torchTLX targets {sorted(ARCH_SPECS)}; "
+                         f"add a row to ARCH_SPECS to support it")
+    if spec.vendor != "amd":
+        raise ValueError(f"explicit_target doesn't support {key!r} yet: an NVIDIA target also needs a "
+                         f"compute capability, which the arch table can't supply")
+    for name, value in (("num_cus", num_cus), ("lds_bytes", lds_bytes)):
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"explicit_target needs a positive int {name}; got {value!r}")
+    return Target(
+        spec=spec,
+        is_rocm=True,
+        arch=key,
+        capability=None,
+        num_sms=num_cus,
+        smem_bytes=lds_bytes,
+        tmem_columns=None,
+        explicit=True,
+    )
