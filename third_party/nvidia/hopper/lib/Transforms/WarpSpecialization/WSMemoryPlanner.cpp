@@ -1966,13 +1966,16 @@ static bool isOrderedDescriptorReuseTarget(const WSBuffer &candidate,
     if (Operation *consumer = targetChannel->getDstOp())
       targetConsumers.push_back(consumer);
   }
+  // Every reader must precede the staging write, not just one of them.
+  bool sawConsumer = false;
   for (Operation *consumer : targetConsumers) {
     for (Operation *actualConsumer : getActualConsumers(consumer)) {
-      if (isDataDependent(actualConsumer, candidateProducer))
-        return true;
+      if (!isDataDependent(actualConsumer, candidateProducer))
+        return false;
+      sawConsumer = true;
     }
   }
-  return false;
+  return sawConsumer;
 }
 
 /// Find an allocated buffer that a non-innermost candidate can reuse.
@@ -3071,12 +3074,6 @@ static unsigned allocateSmemBuffers(
   }
 
   LDBG("Phase 4 complete: totalSmem=" << computeTotalSmem(wsBuffers));
-
-  // ── Phase 4.5: Iterative copy increase for fused eligible groups ────
-  increaseFusedEpilogueCopies(wsBuffers, channels, funcOp, numBuffers,
-                              smemBudget);
-
-  LDBG("Phase 4.5 complete: totalSmem=" << computeTotalSmem(wsBuffers));
 
   // ── Phase 5: Emit buffer.id and buffer.copy attributes ──────────────
   auto i32Type = IntegerType::get(funcOp.getContext(), 32);
