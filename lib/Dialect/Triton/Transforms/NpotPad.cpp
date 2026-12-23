@@ -12,6 +12,7 @@
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
@@ -191,7 +192,17 @@ static bool joinsPadded(Type type) {
 
 static bool joinsPadded(Value v) { return joinsPadded(v.getType()); }
 
+static gpu::WarpSpecializePartitionsOp getNpotPartitions(Operation *op) {
+  auto partitions = dyn_cast<gpu::WarpSpecializePartitionsOp>(op);
+  if (!partitions || !tools::isNpotAllowed())
+    return {};
+  return partitions;
+}
+
 SmallVector<Value> npotValues(Operation *op) {
+  // Captures forward independently; they do not share an op-wide layout.
+  if (getNpotPartitions(op))
+    return {};
   SmallVector<Value> values(op->getOperands());
   llvm::append_range(values, op->getResults());
   for (Region &region : op->getRegions())
@@ -416,6 +427,12 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     SmallVector<Value> values = npotValues(op);
     for (Value v : values)
       components.unionSets(values.front(), v);
+    if (auto partitions = getNpotPartitions(op))
+      for (Region &region : partitions.getPartitionRegions())
+        for (auto [capture, arg] : llvm::zip_equal(
+                 partitions.getExplicitCaptures(), region.getArguments()))
+          if (joinsPadded(capture))
+            components.unionSets(capture, arg);
     // A memdesc view and its source take one layout: the view's
     // padding pads the source alike, so they must not split
     // across components, whether either side touches NPOT or not.
@@ -682,6 +699,16 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       fixedLeaders.insert(components.getLeaderValue(values.front()));
   });
   mod.walk([&](Operation *op) {
+    if (auto partitions = getNpotPartitions(op)) {
+      // Tensor captures still lack a mixed-radix lowering; the other
+      // captures take their layout from their producers and users.
+      for (Value capture : partitions.getExplicitCaptures())
+        if (isa<RankedTensorType>(capture.getType()) && joinsPadded(capture))
+          pad(components.getLeaderValue(capture), op,
+              "NPOT mixed-radix layout is not yet supported on "
+              "ttg.warp_specialize.partitions");
+      return;
+    }
     SmallVector<Value> values = npotValues(op);
     if (values.empty())
       return;
@@ -1316,10 +1343,17 @@ LogicalResult Padder::accept(Operation *op) {
           "with an NPOT tensor or memdesc in its signature is unsupported");
     return success();
   }
-  SmallVector<Type> types(op->getOperandTypes());
-  llvm::append_range(types, op->getResultTypes());
-  for (Region &region : op->getRegions())
-    llvm::append_range(types, region.getArgumentTypes());
+  SmallVector<Type> types;
+  if (auto partitions = getNpotPartitions(op)) {
+    for (Value capture : partitions.getExplicitCaptures())
+      if (joinsPadded(capture) && !exact.contains(capture))
+        types.push_back(capture.getType());
+  } else {
+    llvm::append_range(types, op->getOperandTypes());
+    llvm::append_range(types, op->getResultTypes());
+    for (Region &region : op->getRegions())
+      llvm::append_range(types, region.getArgumentTypes());
+  }
   if (!llvm::any_of(types, [](Type type) { return joinsPadded(type); }))
     return success();
   // An encoded NPOT tensor cannot pad: apply() would keep the encoding
