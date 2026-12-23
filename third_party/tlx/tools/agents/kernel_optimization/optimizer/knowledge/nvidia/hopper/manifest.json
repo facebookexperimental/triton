@@ -27,6 +27,7 @@
     "hopper-grouped-gemm.md",
     "hopper-block-sparse-kloop.md",
     "hopper-output-pointer-increment.md",
-    "hopper-pointer-even-masking.md"
+    "hopper-pointer-even-masking.md",
+    "hopper-advanced-orchestration.md"
   ]
 }
