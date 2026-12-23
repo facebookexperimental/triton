@@ -1,4 +1,5 @@
-// RUN: triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s
+// RUN: triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s --check-prefixes=CHECK,NOMETAWS
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -tritongpu-promote-lhs-to-tmem | FileCheck --dump-input-context=50 %s --check-prefixes=CHECK,METAWS
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
@@ -306,11 +307,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %res_f16 : tensor<128x128xf16, #blocked1>
   }
   // A 256x256 fp32 accumulator fills all 512 TMEM columns, so A stays in SMEM.
+  // release/3.8.x: the check only runs under Meta autoWS.
   // CHECK-LABEL: @dont_promote_lhs_tmem_full
-  // CHECK: %[[A:.+]] = arith.truncf
-  // CHECK: %[[A_SH:.+]] = ttg.local_alloc %[[A]]
-  // CHECK-NOT: ttng.tmem_alloc %{{.+}} : (tensor<256x64xf16
-  // CHECK: ttng.tc_gen5_mma %[[A_SH]],
+  // METAWS: %[[A:.+]] = arith.truncf
+  // METAWS: %[[A_SH:.+]] = ttg.local_alloc %[[A]]
+  // METAWS-NOT: ttng.tmem_alloc %{{.+}} : (tensor<256x64xf16
+  // METAWS: ttng.tc_gen5_mma %[[A_SH]],
+  // NOMETAWS: ttng.tmem_alloc %{{.+}} : (tensor<256x64xf16
+  // NOMETAWS: ttng.tc_gen5_mma
   tt.func public @dont_promote_lhs_tmem_full(%A_ptr: tensor<256x64x!tt.ptr<f32>, #blocked2>, %B_sh: !ttg.memdesc<64x256xf16, #shared, #ttg.shared_memory, mutable>) {
     %true = arith.constant true
     %cst = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #blocked1>
