@@ -15,6 +15,7 @@ from typing import Any, TYPE_CHECKING
 
 from torch._inductor import config
 from torch._inductor.choices import InductorChoices
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.scheduler import BaseSchedulerNode, Scheduler, WhyNoFuse
 from torch._inductor.select_algorithm import ExternKernelChoice
 from torch.utils._ordered_set import OrderedSet
@@ -80,6 +81,36 @@ def _has_tlx_ws_gemm_candidate(
         if _is_tlx_ws_gemm_template(template_node):
             return True
     return False
+
+
+def _epilogue_moved_buffer(
+    node1: BaseSchedulerNode,
+    node2: BaseSchedulerNode,
+) -> str | None:
+    """A pointwise epilogue write whose index differs from its read of the group's output.
+
+    The TMA store writes each value at its GEMM tile position, so every epilogue
+    step must keep elements in place. A permute + contiguous (e.g. [B*L, N] ->
+    [B, N, L]) would land at the wrong offsets.
+    """
+    group = OrderedSet(node1.get_buffer_names())
+    for snode in node2.get_nodes():
+        # A reduction reads whole rows, so its index never matches a tile write. It can't
+        # reach the WS GEMM TMA store: WS templates lack tlx_row_partials and set no
+        # output_tile, so they drop out of any fused reduction epilogue, and the row-partial
+        # path (plan_reduction_epilogue) checks every tile read and the store index itself.
+        if snode.is_reduction():
+            group |= snode.get_buffer_names()
+            continue
+        writes = [d for d in snode.read_writes.writes if isinstance(d, MemoryDep)]
+        for read in snode.read_writes.reads:
+            if not isinstance(read, MemoryDep) or read.name not in group:
+                continue
+            for write in writes:
+                if (read.index, read.var_names, read.size) != (write.index, write.var_names, write.size):
+                    return write.name
+        group |= snode.get_buffer_names()
+    return None
 
 
 def _has_tlx_no_epilogue_fusion_candidate(
@@ -181,6 +212,10 @@ class TLXInductorChoices(InductorChoices):
         Applies in both "allow" and "force" modes: should_force_fusion only
         gates benchmark-time forcing, not this scheduler legality check.
         """
+        from .fusion import tma_epilogue_store_fusion_unsupported
+
+        if tma_epilogue_store_fusion_unsupported(node1, node2):
+            return False
         if not super().can_fuse_vertical(scheduler, node1, node2, shared_data_score):
             return False
         if config.triton.tlx_mode is None:
@@ -222,6 +257,40 @@ class TLXInductorChoices(InductorChoices):
                 "TLX WS GEMM epilogue stores one output, not %s",
                 live[node2],
             )
+            return False
+        moved = _epilogue_moved_buffer(node1, node2)
+        if moved is not None:
+            WhyNoFuse(node1, node2)(
+                "TLX WS GEMM epilogue writes %s in a different layout than the GEMM tile",
+                moved,
+            )
+            return False
+        return True
+
+    def can_fuse_horizontal(
+        self,
+        scheduler: Scheduler,
+        node1: BaseSchedulerNode,
+        node2: BaseSchedulerNode,
+        shared_data_score: int,
+    ) -> bool:
+        """Veto fusing an independent node into a TLX WS GEMM group.
+
+        The node does not read the GEMM output, so the group would have two
+        live writes, the GEMM output and the node's own, and the single TMA
+        store would drop one.
+
+        Like can_fuse_vertical, this is graph-level: the group is rejected
+        whenever a TLX WS GEMM candidate is present, even if an extern or
+        pointer-store choice would win and could keep both outputs. A missed
+        horizontal fusion here is deliberate, never wrong code.
+        """
+        if not super().can_fuse_horizontal(scheduler, node1, node2, shared_data_score):
+            return False
+        if config.triton.tlx_mode is None:
+            return True
+        if _has_tlx_ws_gemm_candidate(node1, node2):
+            WhyNoFuse(node1, node2)("TLX WS GEMM epilogue stores one output")
             return False
         return True
 
@@ -270,13 +339,6 @@ class TLXInductorChoices(InductorChoices):
         if rblock is not None and not features.has_strict_multirow_reduction():
             return V.graph.sizevars.statically_known_geq(rblock, features.reduction_numel)
         return True
-
-    @staticmethod
-    def persistent_only_by_tlx(features, cooperative_reduction: bool) -> bool:
-        """Persistent because of the gfx942 override, where Inductor alone would loop."""
-        return TLXInductorChoices._gfx942_persistent_override(
-            features, cooperative_reduction
-        ) and not InductorChoices.should_use_persistent_reduction(features, cooperative_reduction)
 
     @staticmethod
     def should_use_persistent_reduction(features, cooperative_reduction: bool) -> bool:

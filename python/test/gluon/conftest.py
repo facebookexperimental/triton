@@ -36,8 +36,17 @@ _VERSION_SKEW_FILES = {
     "test_lowerings.py",
     "test_consan.py",
 }
-# FP6 cases use buffer_load/store with explicit distributed layouts.
-_COMPATIBLE_CORE_TESTS = {"test_amd_mfma_scaled_fp6", "test_amd_mfma_scaled_fp6_packed", "test_fp6_tma_store_contiguous", "test_fp6_tma_mma_operand", "test_fp6_tma_store_noinline", "test_fp6_tma_store_reshaped_source_sm100", "test_fp6_host_descriptor_shape_only"}
+# These tests use explicit layouts and compile on the pinned frontend.
+_COMPATIBLE_CORE_TESTS = {
+    "test_amd_counter_padding_masked_load",
+    "test_amd_mfma_scaled_fp6",
+    "test_amd_mfma_scaled_fp6_packed",
+    "test_fp6_tma_store_contiguous",
+    "test_fp6_tma_mma_operand",
+    "test_fp6_tma_store_noinline",
+    "test_fp6_tma_store_reshaped_source_sm100",
+    "test_fp6_host_descriptor_shape_only",
+}
 collect_ignore = sorted(_VERSION_SKEW_FILES - {"test_core.py"})
 
 # Individual frontend/layout cases that don't pass on the pinned build:
@@ -70,10 +79,7 @@ def pytest_collection_modifyitems(config, items):
         if item.path.parent != Path(__file__).parent:
             continue
         filename = item.path.name
-        # FP6 cases use buffer_load/store with explicit distributed layouts, so they
-        # pass on the pinned frontend where pointer-layout tests cannot. Run them
-        # (still applying the known-fail check) instead of version-skew-skipping
-        # all of test_core.py.
+        # Keep the other skip rules for tests compatible with this frontend.
         if filename == "test_core.py" and getattr(item, "originalname", item.name) in _COMPATIBLE_CORE_TESTS:
             if any(sub in item.nodeid for sub in _KNOWN_FAIL_SUBSTRINGS):
                 item.add_marker(known)

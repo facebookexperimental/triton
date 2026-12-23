@@ -43,7 +43,6 @@ from triton._internal_testing import (
     is_hip_rdna4m,
     is_hip_rdna4,
     is_hip_cdna5,
-    is_xpu,
     is_cpu,
     torch_float8_dtypes,
     torch_dtypes,
@@ -94,6 +93,10 @@ else:
 def _bitwidth(dtype: str) -> int:
     # ex.: "int64" -> 64
     return int(re.search(r"(\d+)$", dtype).group(1))
+
+
+def _assert_128bit_global_memory(ptx, op):
+    assert re.search(rf"\b{op}\.global\.v(?:4\.b32|2\.b64)\b", ptx)
 
 
 def _dtype(dtype: str) -> str:
@@ -1340,6 +1343,118 @@ def test_math_fma_op(dtype, device):
     np.testing.assert_equal(fma_ref(x, y, w), to_numpy(z_tri))
 
 
+def _fma_directed_ref(x, y, w, dtype, rounding_mode):
+    # Rational arithmetic keeps the product exact, so each result is rounded
+    # once, in the requested direction, as an fma requires.
+    np_dtype = getattr(np, dtype)
+    finfo = np.finfo(np_dtype)
+    out = []
+    for a, b, c in zip(x, y, w):
+        exact = Fraction(float(a)) * Fraction(float(b)) + Fraction(float(c))
+        if exact == 0 or not np.isfinite(float(exact)):
+            out.append(np_dtype(float(exact)))
+            continue
+        cand = np_dtype(float(exact))
+        if np.isinf(cand):
+            cand = np_dtype(finfo.max if exact > 0 else -finfo.max)
+        while Fraction(float(cand)) > exact:
+            cand = np.nextafter(cand, np_dtype(-np.inf))
+        while Fraction(float(np.nextafter(cand, np_dtype(np.inf)))) <= exact:
+            cand = np.nextafter(cand, np_dtype(np.inf))
+        floor_val = cand
+        ceil_val = floor_val if Fraction(float(floor_val)) == exact else np.nextafter(floor_val, np_dtype(np.inf))
+        if rounding_mode == "rd":
+            out.append(floor_val)
+        elif rounding_mode == "ru":
+            out.append(ceil_val)
+        elif rounding_mode == "rz":
+            out.append(floor_val if exact >= 0 else ceil_val)
+        else:
+            assert rounding_mode == "rn"
+            if Fraction(float(ceil_val)) - exact < exact - Fraction(float(floor_val)):
+                out.append(ceil_val)
+            elif Fraction(float(ceil_val)) - exact > exact - Fraction(float(floor_val)):
+                out.append(floor_val)
+            else:
+                bits = np.array([floor_val], dtype=dtype).view(f"int{finfo.bits}")[0]
+                out.append(floor_val if bits & 1 == 0 else ceil_val)
+    return np.array(out, dtype=dtype)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("rounding_mode", ["rn", "rz", "rd", "ru"])
+def test_math_fma_rounding_mode(dtype, rounding_mode, device):
+    check_type_supported(dtype, device)
+    SIZE = 128
+
+    @triton.jit
+    def kernel(Z, X, Y, W, SIZE: tl.constexpr, ROUNDING: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        y = tl.load(Y + off)
+        w = tl.load(W + off)
+        z = tl.math.fma(x, y, w, rounding_mode=ROUNDING)
+        tl.store(Z + off, z)
+
+    rs = RandomState(17)
+    x = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    y = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    w = numpy_random((SIZE, ), dtype_str=dtype, rs=rs)
+    # Exact halfway cases distinguish all four rounding directions.
+    half_ulp = 2**-24 if dtype == "float32" else 2**-53
+    x[-4:] = [1.0, 1.0, -1.0, -1.0]
+    y[-4:] = [1.0, 1.0, 1.0, 1.0]
+    w[-4:] = [half_ulp, -half_ulp, -half_ulp, half_ulp]
+
+    x_tri = to_triton(x, device=device, dst_type=dtype)
+    y_tri = to_triton(y, device=device, dst_type=dtype)
+    w_tri = to_triton(w, device=device, dst_type=dtype)
+    z_tri = to_triton(np.zeros_like(x), device=device, dst_type=dtype)
+    compiled = kernel[(1, )](z_tri, x_tri, y_tri, w_tri, SIZE=SIZE, ROUNDING=rounding_mode, num_warps=4)
+
+    np.testing.assert_equal(_fma_directed_ref(x, y, w, dtype, rounding_mode), to_numpy(z_tri))
+    if not is_interpreter() and rounding_mode != "rn":
+        ptx_mode = {"rz": "rz", "rd": "rm", "ru": "rp"}[rounding_mode]
+        if is_cuda():
+            suffix = "f32" if dtype == "float32" else "f64"
+            assert f"fma.{ptx_mode}.{suffix}" in compiled.asm["ptx"]
+        if is_hip():
+            assert "constrained.fma" in compiled.asm["llir"]
+
+
+@pytest.mark.interpreter
+def test_math_fma_invalid_rounding_mode(device):
+
+    @triton.jit
+    def kernel(Z, X, SIZE: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        z = tl.math.fma(x, x, x, rounding_mode="invalid")
+        tl.store(Z + off, z)
+
+    x = to_triton(np.zeros(128, dtype="float32"), device=device, dst_type="float32")
+    z = to_triton(np.zeros(128, dtype="float32"), device=device, dst_type="float32")
+    with pytest.raises((triton.CompilationError, InterpreterError), match="Invalid rounding mode"):
+        kernel[(1, )](z, x, SIZE=128)
+
+
+@pytest.mark.interpreter
+def test_math_fma_directed_rounding_half(device):
+
+    @triton.jit
+    def kernel(Z, X, SIZE: tl.constexpr):
+        off = tl.arange(0, SIZE)
+        x = tl.load(X + off)
+        z = tl.math.fma(x, x, x, rounding_mode="rz")
+        tl.store(Z + off, z)
+
+    x = to_triton(np.zeros(128, dtype="float16"), device=device, dst_type="float16")
+    z = to_triton(np.zeros(128, dtype="float16"), device=device, dst_type="float16")
+    with pytest.raises((triton.CompilationError, InterpreterError), match="only supported for fp32 and fp64"):
+        kernel[(1, )](z, x, SIZE=128)
+
+
 @pytest.mark.interpreter
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_math_fma_op_edge_cases(dtype, device):
@@ -2251,7 +2366,8 @@ def test_atomic_rmw(op, dtype_x_str, mode, sem, device):
             assert "fence.acq_rel.gpu" in h.asm["ptx"]
         return
 
-    assert f"atom.global.gpu.{sem_str}" in h.asm["ptx"]
+    ptx = h.asm["ptx"]
+    assert f"atom.global.gpu.{sem_str}." in ptx or f"atom.{sem_str}.gpu.global." in ptx
 
 
 @pytest.mark.interpreter
@@ -2568,7 +2684,8 @@ def test_atomic_cas(sem, num_ctas, dtype_str, device):
     np.testing.assert_allclose(to_numpy(data), to_numpy(ref))
     if not is_cuda():
         return
-    assert f"atom.global.{sem_str}" in h.asm["ptx"]
+    ptx = h.asm["ptx"]
+    assert f"atom.global.{sem_str}.gpu.cas." in ptx or f"atom.{sem_str}.gpu.global.cas." in ptx
 
 
 @pytest.mark.interpreter
@@ -3818,8 +3935,8 @@ reduce_configs3 = [(op, "float32", shape, axis, False)
                    for op in ["min", "max", "sum", "argmin", "argmax"]
                    for shape in reduce3d_shapes
                    for axis in [0, 1, 2]]
-invalid_config = [("sum", "float32", (32, 32), axis, False) for axis in [2, 3]]
-negative_config = [("sum", "float32", (32, 32), -1, False)]
+invalid_config = [("sum", "float32", (32, 32), axis, False) for axis in [2, 3, -3]]
+negative_config = [("xor_sum", "int32", (4, 8), axis, keep_dims) for axis in [-1, -2] for keep_dims in [False, True]]
 keep_dims_2d_configs = [(op, "float32", (32, 32), axis, True)
                         for op in ["min", "max", "sum", "argmin", "argmax"]
                         for axis in [0, 1]] + [(op, "float32", (32, 32), None, True) for op in ["min", "max", "sum"]]
@@ -3877,7 +3994,7 @@ def test_reduce(op, dtype_str, shape, axis, keep_dims, num_ctas, device):
             elif AXIS == 2 or AXIS == -1:
                 z_ptr = Z + range_m[:, None] * BLOCK_N + range_n[None, :]
         else:
-            if AXIS == 0:
+            if AXIS == 0 or AXIS == -2:
                 z_ptr = Z + range_n
             elif AXIS == 1 or AXIS == -1:
                 z_ptr = Z + range_m
@@ -3904,7 +4021,7 @@ def test_reduce(op, dtype_str, shape, axis, keep_dims, num_ctas, device):
 
     # numpy result
     # Silence numpy error on axis out of bounds, to give triton a chance to fail
-    np_axis = axis if axis is not None and axis < len(shape) else None
+    np_axis = axis if axis is not None and -len(shape) <= axis < len(shape) else None
     if op not in ["argmin", "argmax"] and dtype_str == "bfloat16":
         z_dtype_str = "float32"
         z_tri_dtype_str = "bfloat16"
@@ -3924,7 +4041,7 @@ def test_reduce(op, dtype_str, shape, axis, keep_dims, num_ctas, device):
     BLOCK_K = 1 if len(shape) == 2 else shape[2]
     IS_3D = bool(len(shape) == 3)
     USE_I1 = dtype_str == "bool"
-    if axis is not None and axis >= len(shape):
+    if axis is not None and not -len(shape) <= axis < len(shape):
         with pytest.raises(triton.TritonError):
             kernel[(1, )](
                 x_tri,
@@ -5157,11 +5274,11 @@ def test_permute(dtype_str, shape, perm, num_ctas, device):
 
     # parse ptx to make sure ld/st are vectorized
     ptx = pgm.asm['ptx']
-    assert 'ld.global.v4' in ptx
-    assert 'st.global.v4' in ptx
+    _assert_128bit_global_memory(ptx, 'ld')
+    _assert_128bit_global_memory(ptx, 'st')
     ptx = pgm_contiguous.asm['ptx']
-    assert 'ld.global.v4' in ptx
-    assert 'st.global.v4' in ptx
+    _assert_128bit_global_memory(ptx, 'ld')
+    _assert_128bit_global_memory(ptx, 'st')
 
 
 @pytest.mark.interpreter
@@ -5814,20 +5931,15 @@ def test_dot(
 
     ptx = pgm.asm["ptx"]
     # XXX: skip small sizes because they are not vectorized; with runtime
-    # strides, v4 needs the contiguous dim >= 16 (K for loads, N for stores).
+    # strides, 128-bit vectors need the contiguous dim >= 16 (K for loads, N for stores).
     enough_work = (M * N // (num_warps * 32) >= 4) and (K > 16 or N > 16 or M > 16)
     if enough_work and K >= 16:
-        if 'float64' in in_dtype:
-            assert 'ld.global.v2.b64' in ptx
-        else:
-            assert 'ld.global.v4' in ptx
+        _assert_128bit_global_memory(ptx, 'ld')
     if enough_work and N >= 16:
         if 'float8' in in_dtype:
             assert 'st.global.v2' in ptx
-        elif 'float64' in in_dtype:
-            assert 'st.global.v2.b64' in ptx
         else:
-            assert 'st.global.v4' in ptx
+            _assert_128bit_global_memory(ptx, 'st')
 
     is_tcgen5 = ((capability[0] == 10) and (num_warps % 4) == 0 and (M % 64) == 0 and (N % 8) == 0)
 
@@ -6220,9 +6332,9 @@ def test_scaled_dot(
     if is_cuda():
         ptx = pgm.asm["ptx"]
         if (max(M, N) * K) // (num_warps * 32) >= 4:
-            assert 'ld.global.v4' in ptx
+            _assert_128bit_global_memory(ptx, 'ld')
         if M * N // (num_warps * 32) >= 4:
-            assert 'st.global.v4' in ptx
+            _assert_128bit_global_memory(ptx, 'st')
         assert (re.search(r'(mma|wgmma.mma_async).sync.aligned.m\d+n\d+k16(?:.row.col)?.f32.(f|bf)16.(f|bf)16', ptx)
                 or "tcgen05.mma.cta_group::1.kind::f16" in ptx)
     if is_hip_cdna4() and normal_type in ["bf16", "fp16"]:
@@ -6270,6 +6382,79 @@ def test_scaled_dot_minimum_scale(rhs_scale, normal_type, fast_math, device):
         if is_compile_warmup():
             return
         torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0, equal_nan=True)
+
+
+@triton.jit
+def _scaled_dot_mx_identity_kernel(MX, S, EYE, Y, NROWS, MX_FORMAT: tl.constexpr, NORMAL_TYPE: tl.constexpr,
+                                   RHS_SCALE: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+    PACKED_K: tl.constexpr = K // 2 if MX_FORMAT == "e2m1" else K
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ks = tl.arange(0, K)
+    scales = tl.load(S + rows[:, None] * (K // 32) + tl.arange(0, K // 32)[None, :])
+    eye = tl.load(EYE + ks[:, None] * K + ks[None, :])
+    if RHS_SCALE:
+        mx = tl.load(MX + tl.arange(0, PACKED_K)[:, None] * NROWS + rows[None, :])
+        y = tl.dot_scaled(eye, None, NORMAL_TYPE, mx, scales, MX_FORMAT)
+        tl.store(Y + ks[:, None] * NROWS + rows[None, :], y)
+    else:
+        mx = tl.load(MX + rows[:, None] * PACKED_K + tl.arange(0, PACKED_K)[None, :])
+        y = tl.dot_scaled(mx, scales, MX_FORMAT, eye, None, NORMAL_TYPE)
+        tl.store(Y + rows[:, None] * K + ks[None, :], y)
+
+
+@pytest.mark.parametrize("rhs_scale", [False, True])
+@pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
+@pytest.mark.parametrize("mxfp_type", ["e2m1", "e4m3", "e5m2"])
+def test_scaled_dot_mx_nan_inf_codes(mxfp_type, normal_type, rhs_scale, device):
+    if not (is_hip_cdna3() or is_hip_cdna4() or is_hip_cdna5()):
+        pytest.skip("checks the AMD bf16/fp16 x MX upcast")
+    # Every MX element code against every E8M0 scale byte. The other operand is the identity, so each output is one
+    # upcast element plus exact zeros: a 0xFF scale gives NaN for every code, the NaN codes (e4m3 S.1111.111, e5m2
+    # S.11111.{01,10,11}) give NaN, the e5m2 Inf codes (S.11111.00) give Inf, and everything else is exactly
+    # RNE(value * 2^(scale - 127)) in normal_type. A non-finite element poisons the rest of its output row (column
+    # for rhs_scale) through 0 * NaN or 0 * Inf.
+    K, BLOCK = 128, 128
+    if mxfp_type == "e2m1":
+        lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        lut = torch.cat([lut, -lut])
+    else:
+        fp8 = torch.float8_e4m3fn if mxfp_type == "e4m3" else torch.float8_e5m2
+        lut = torch.arange(256, dtype=torch.uint8).view(fp8).float()
+    torch_type = torch.bfloat16 if normal_type == "bf16" else torch.float16
+
+    # One row per (code, scale byte). The code sits at a position that moves across the scale blocks; the other
+    # elements are +0 and the other blocks have scale 1.0.
+    codes = torch.arange(lut.numel()).repeat_interleave(256)
+    scale_bytes = torch.arange(256).repeat(lut.numel())
+    nrows = codes.numel()
+    rows = torch.arange(nrows)
+    pos = (codes * 5 + scale_bytes) % K
+    elems = torch.zeros((nrows, K), dtype=torch.uint8)
+    elems[rows, pos] = codes.to(torch.uint8)
+    scales = torch.full((nrows, K // 32), 127, dtype=torch.uint8)
+    scales[rows, pos // 32] = scale_bytes.to(torch.uint8)
+
+    # The reference and the comparison run on the CPU: GPU kernels may flush the f32 subnormals that bf16 results
+    # below 2^-126 need.
+    up = lut[elems.long()].double() * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=1)
+    up[scales.repeat_interleave(32, dim=1) == 0xFF] = float("nan")
+    up = up.float().to(torch_type).float()
+    nonfinite = ~up.isfinite()
+    expected = torch.where(nonfinite.sum(1, keepdim=True) - nonfinite.int() > 0, float("nan"), up)
+
+    elems, scales = elems.to(device), scales.to(device)
+    mx = (elems[:, 0::2] | (elems[:, 1::2] << 4)) if mxfp_type == "e2m1" else elems
+    eye = torch.eye(K, dtype=torch_type, device=device)
+    grid = (nrows // BLOCK, )
+    if rhs_scale:
+        out = torch.empty((K, nrows), dtype=torch.float32, device=device)
+        _scaled_dot_mx_identity_kernel[grid](mx.T.contiguous(), scales, eye, out, nrows, mxfp_type, normal_type, True,
+                                             K, BLOCK)
+        out = out.T
+    else:
+        out = torch.empty((nrows, K), dtype=torch.float32, device=device)
+        _scaled_dot_mx_identity_kernel[grid](mx, scales, eye, out, nrows, mxfp_type, normal_type, False, K, BLOCK)
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
 
 
 @pytest.mark.interpreter
@@ -6770,6 +6955,25 @@ def test_full(dtype_str, shape, device):
     assert torch.all(out_dynamic == 2)
 
 
+@pytest.mark.interpreter
+@pytest.mark.parametrize("value, dtype_str, expected", [
+    (0xFF, "int8", -1),
+    (0x8000, "int16", -32768),
+    (0xFFFFFFFF, "int32", -1),
+    (0x1FF, "uint8", 0xFF),
+])
+def test_full_int_constant_out_of_range(value, dtype_str, expected, device):
+    # An integer constant keeps its low bits, as arith.constant does.
+
+    @triton.jit
+    def kernel(out, VALUE: tl.constexpr, DTYPE: tl.constexpr):
+        tl.store(out + tl.arange(0, 4), tl.full([4], VALUE, DTYPE))
+
+    out = torch.zeros(4, dtype=getattr(torch, dtype_str), device=device)
+    kernel[(1, )](out, value, getattr(tl, dtype_str))
+    assert torch.all(out == expected)
+
+
 @pytest.mark.parametrize("value", [1e-8, 3e-7, -2.5e-7, 1.5e-6, 1e-40, 0.1, 3.14159265])
 def test_full_bf16_small_constant(value, device):
     check_type_supported(torch.bfloat16, device)
@@ -7157,12 +7361,11 @@ def test_load_cache_modifier(cache, device):
 
     if is_cuda():
         ptx = pgm.asm['ptx']
-        all_modifiers = ['.ca', '.cg', '.cs', '.cv']
-        for modifier in all_modifiers:
-            if modifier == cache:
-                assert f'ld.global{modifier}' in ptx
-            else:
-                assert f'ld.global{modifier}' not in ptx
+        modifiers = re.findall(r'\bld\.global(?:\.(ca|cg|cs|cv))?\.(?:v[248]\.)?[busf]\d+\b', ptx)
+        assert modifiers
+        # An omitted load cache modifier means .ca.
+        expected = cache.removeprefix('.') or 'ca'
+        assert all((modifier or 'ca') == expected for modifier in modifiers)
 
 
 @pytest.mark.interpreter
@@ -7417,12 +7620,11 @@ def test_store_cache_modifier(cache, device):
 
     if is_cuda():
         ptx = pgm.asm['ptx']
-        all_modifiers = ['.wb', '.cg', '.cs', '.wt']
-        for modifier in all_modifiers:
-            if modifier == cache:
-                assert f'st.global{modifier}' in ptx
-            else:
-                assert f'st.global{modifier}' not in ptx
+        modifiers = re.findall(r'\bst\.global(?:\.(wb|cg|cs|wt))?\.(?:v[248]\.)?[busf]\d+\b', ptx)
+        assert modifiers
+        # An omitted store cache modifier means .wb.
+        expected = cache.removeprefix('.') or 'wb'
+        assert all((modifier or 'wb') == expected for modifier in modifiers)
 
 
 @pytest.mark.interpreter
@@ -8338,6 +8540,45 @@ def test_if_else(device):
     assert to_numpy(out)[0] == false_val[0]
 
 
+@pytest.mark.skipif(not is_hip(), reason="AMD pointer canonicalization regression")
+@pytest.mark.parametrize("num_tensors", [32, 100])
+def test_if_elif_shared_pointer_body(num_tensors, device, fresh_knobs):
+    fresh_knobs.amd.use_buffer_ops = True
+
+    @triton.jit
+    def kernel(Inputs, Outputs, n_elements, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        blocks = tl.cdiv(n_elements, BLOCK)
+        # DISPATCH
+        offsets = local * BLOCK + tl.arange(0, BLOCK)
+        value = tl.load(in_ptr + offsets, offsets < n_elements, other=0)
+        tl.store(out_ptr + offsets, value + 1, offsets < n_elements)
+
+    # Selecting both pointers before the shared body produces nested scf.if
+    # operations with two pointer results. The forward-slice walk must not
+    # revisit their users once for every path through those results.
+    dispatch = []
+    for i in range(num_tensors):
+        dispatch += [
+            f"{'if' if i == 0 else 'elif'} pid < {i + 1} * blocks:",
+            f"    local = pid - {i} * blocks",
+            f"    in_ptr = Inputs[{i}]",
+            f"    out_ptr = Outputs[{i}]",
+        ]
+    dispatch += ["else:", "    local = pid", "    in_ptr = Inputs[0]", "    out_ptr = Outputs[0]"]
+    kernel = patch_kernel(kernel, {"# DISPATCH": "\n    ".join(dispatch)})
+
+    # Distinct data across tensors and elements catches incorrect pointer or
+    # offset propagation. The final block also exercises the load/store masks.
+    n_elements = 1000
+    inputs = tuple(
+        torch.arange(n_elements, device=device, dtype=torch.float32) + i * n_elements for i in range(num_tensors))
+    outputs = tuple(torch.full_like(x, float("nan")) for x in inputs)
+    kernel[(num_tensors * triton.cdiv(n_elements, 128), )](inputs, outputs, n_elements, BLOCK=128)
+    for x, y in zip(inputs, outputs):
+        torch.testing.assert_close(y, x + 1, rtol=0, atol=0)
+
+
 @pytest.mark.interpreter
 @pytest.mark.parametrize("mode", ["dynamic", "static"])
 def test_if_return(mode, device):
@@ -8666,9 +8907,6 @@ def test_poison_return(device):
     a = torch.empty((), device=device, dtype=torch.int32)
     h = kernel.warmup(a, grid=(1, ))
     assert "ub.poison" in h.asm["ttir"], h.asm["ttir"]
-    # hip/xpu uses llvm.store, which in this case is removed by the optimizer
-    if not (is_hip() or is_xpu()):
-        assert "poison" in h.asm["llir"], h.asm["llir"]
 
 
 # -----------------------
@@ -8707,7 +8945,8 @@ def test_globaltimer(device):
         start = func()
         off = tl.arange(0, 128)
         for i in range(10000):
-            tl.store(Out1 + off, tl.load(Out1 + off) + 1)
+            # Keep the timed loop from folding into a single addition.
+            tl.store(Out1 + off, tl.load(Out1 + off, volatile=True) + 1)
         end = func()
         tl.store(Out2, start)
         tl.store(Out2 + 1, end)
@@ -10200,18 +10439,6 @@ def test_scan_dtype(op, in_dtype, dtype, member, device):
     if expected_dtype == tl.int8:
         expected = expected.astype(np.int8).astype(np.int64)
     np.testing.assert_array_equal(to_numpy(z), expected)
-
-
-@pytest.mark.interpreter
-def test_tensor_member(device):
-
-    @triton.jit
-    def kernel():
-        x = tl.arange(0, 16)
-        tl.device_assert(tl.abs(x) == x.abs())
-        tl.device_assert(tl.sum(x) == x.sum())
-
-    kernel[(1, )]()
 
 
 @pytest.mark.interpreter

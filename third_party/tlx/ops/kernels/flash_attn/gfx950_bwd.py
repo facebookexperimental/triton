@@ -1332,7 +1332,7 @@ def _attn_bwd_gqa_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
         n_m_blocks: tl.constexpr = N // BLOCK_M
         m_block = step % n_m_blocks
         query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -1400,7 +1400,7 @@ def _attn_bwd_gqa_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
     p = tl.math.exp2(scaled_scores)
     delta_full = tlx.require_layout(
         tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -3454,7 +3454,7 @@ def _attn_bwd_dkdv_dq_d128_exact_impl(
                 mma_nm,
                 pin=False,
             )
-            scores_t = score_acc * qk_scale_full - lse_full
+            scores_t = tl.fma(score_acc, qk_scale_full, -lse_full)
             valid = key_mask & (offs_m[None, :] < N)
             if IS_CAUSAL:
                 valid = valid & (offs_n[:, None] <= offs_m[None, :])
@@ -4268,6 +4268,9 @@ class _D128InterleavedDispatch:
     peel_causal: bool = False
     bf16_kv_partials: bool = False
     disable_unclustered_high_rp_reschedule: bool = False
+    # Causal MHA1K folded owners can initialize dQ and fuse its conversion. Automatic dispatch leaves this off:
+    # on the AMD codegen LLVM the fused owner kernel spills 29 VGPRs and runs 0.91x of plain dQ atomics.
+    owner_dq: bool = False
 
 
 def _select_original_d128_interleaved_dispatch(q_shape=None, k_shape=None, causal=False):
@@ -5204,7 +5207,7 @@ def fa_backward_is_deterministic(q, k, v, o, do, lse, sm_scale, causal):
     if _is_supported_d64_shape(tuple(q.shape), tuple(k.shape)):
         sm_scale = _validate_d64_sm_scale(sm_scale)
         dispatch = _select_d64_dispatch_for_device(q, k, v, o, do, lse, sm_scale, causal)
-        return dispatch.family != "noncausal_fused_n256"
+        return dispatch.family not in ("noncausal_fused_n256", "causal_fused_n256")
     gqa_signature = (
         q.shape[0],
         q.shape[1],
@@ -5220,13 +5223,19 @@ def _uses_fused_dq_preprocess(shape, causal):
 
 
 def _disables_mfma_anti_hints(shape, causal):
-    # WORKAROUND: LLVM's MFMA anti-hints (llvm/llvm-project#218075) make these causal MHA kernels spill VGPRs.
-    return causal and shape in ((16, 16, 16, 4096, 128), (16, 16, 16, 16384, 128))
+    # WORKAROUND: LLVM's MFMA anti-hints (llvm/llvm-project#218075) and compacted slot indexes
+    # (llvm/llvm-project#235806) make every causal MHA main kernel spill VGPRs on the AMD codegen LLVM.
+    return causal and shape in _MHA_SCORE_CACHE_SHAPES
+
+
+def _is_causal_mha1k_folded_dispatch(shape, causal, dispatch):
+    """The folded MHA1K kernel stores each row's first dQ tile, so its accumulator needs no zeroing."""
+    return (causal and shape == (16, 16, 16, 1024, 128) and dispatch.split_q == 1
+            and dispatch.main_entry is _attn_bwd_dkdv_dq_d128_gqa_folded_kernel)
 
 
 def _is_causal_mha1k_owner_dispatch(shape, causal, dispatch):
-    return (causal and shape == (16, 16, 16, 1024, 128) and dispatch.split_q == 1
-            and dispatch.main_entry is _attn_bwd_dkdv_dq_d128_gqa_folded_kernel)
+    return dispatch.owner_dq and _is_causal_mha1k_folded_dispatch(shape, causal, dispatch)
 
 
 def fa_backward(q, k, v, o, do, lse, sm_scale, causal, *, split_q=None):
@@ -5297,7 +5306,7 @@ def fa_backward(q, k, v, o, do, lse, sm_scale, causal, *, split_q=None):
         preprocess_kwargs = {"dq_acc": dq_acc, "block_m": 32} if short_mha else {}
         if _uses_fused_dq_preprocess(gqa_signature, causal):
             preprocess_kwargs = {"dq_acc": dq_acc, "block_m": 128}
-        if owner_dq:
+        if _is_causal_mha1k_folded_dispatch(gqa_signature, causal, dispatch):
             preprocess_kwargs = {"block_m": 32}
         if inplace_dq:
             preprocess_kwargs["dq_tail_acc"] = dq_tail_acc
@@ -5409,6 +5418,39 @@ def _is_d64_fused_n256_eligible(q_shape, k_shape, causal, *, arch, cu_count):
             and owner_ctas >= cu_count)
 
 
+def _is_d64_fused_causal_eligible(q_shape, k_shape, causal, *, arch, cu_count, sm_scale):
+    """Causal MHA owners pair key slab i with NT - 1 - i, so every program does equal work.
+
+    Equal programs make the grid's last wave the only imbalance (3x3x16K: 288 programs on 256 CUs runs 0.78x of
+    the scheduled route).
+    """
+    if not causal or not _is_supported_d64_shape(q_shape, k_shape):
+        return False
+    if arch is None or not arch.startswith("gfx950") or cu_count is None or cu_count < 2:
+        return False
+    # Like the scheduled route, leave invalid scales to the retained route's validation.
+    try:
+        scale = float(sm_scale)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if not math.isfinite(scale) or scale <= 0.0:
+        return False
+    batch, hq, sq, _d = q_shape
+    _k_batch, hkv, skv, _k_d = k_shape
+    if hq != hkv or sq != skv or sq % 256 != 0 or sq < 2048:
+        return False
+    return _d64_fills_device_waves(batch * hq * triton.cdiv(sq // 256, 2), cu_count)
+
+
+def _d64_fills_device_waves(programs, cu_count):
+    """Whether equal-work programs avoid a nearly empty trailing wave.
+
+    A second or later wave that is at most half full leaves most CUs idle for a whole program.
+    """
+    tail = programs % cu_count
+    return programs <= cu_count or tail == 0 or tail > cu_count // 2
+
+
 _D64_MHA_POSITIVE = 0
 _D64_GQA_SIGNED = 1
 _D64_LSE_NATURAL_LOG = 0
@@ -5463,9 +5505,11 @@ def _d64_q3_register_class(dispatch):
 
 
 _D64_NONCAUSAL_FAMILIES = frozenset({"noncausal_direct_n256", "noncausal_fused_n256"})
+_D64_FUSED_CAUSAL_FAMILIES = frozenset({"causal_fused_n256"})
 _D64_RETAINED_CAUSAL_FAMILIES = frozenset({"causal_m192", "causal_m256"})
 _D64_SELECTED_CAUSAL_FAMILIES = frozenset({"causal_scheduled_mha", "causal_scheduled_gqa8"})
-_D64_DISPATCH_FAMILIES = (_D64_NONCAUSAL_FAMILIES | _D64_RETAINED_CAUSAL_FAMILIES | _D64_SELECTED_CAUSAL_FAMILIES)
+_D64_DISPATCH_FAMILIES = (_D64_NONCAUSAL_FAMILIES | _D64_FUSED_CAUSAL_FAMILIES | _D64_RETAINED_CAUSAL_FAMILIES
+                          | _D64_SELECTED_CAUSAL_FAMILIES)
 
 _D64_DQ_KV_STAGES = 2
 
@@ -5545,7 +5589,20 @@ def _validate_d64_dispatch(q_shape, k_shape, causal, dispatch):
     if family in _D64_NONCAUSAL_FAMILIES:
         require_field("owner_rows", 32)
         require_field("key_rows", 256)
-        require_field("kv_splits", 8 if group_size == 8 else 1)
+        if family == "noncausal_fused_n256" and group_size == 8:
+            if dispatch.kv_splits not in (1, 8):
+                _invalid_d64_dispatch(dispatch, f"kv_splits must be 1 or 8, got {dispatch.kv_splits!r}")
+        else:
+            require_field("kv_splits", 8 if group_size == 8 else 1)
+        require_unselected_defaults()
+        return
+
+    if family in _D64_FUSED_CAUSAL_FAMILIES:
+        if not (group_size == 1 and sq == skv and sq % 256 == 0):
+            _invalid_d64_dispatch(dispatch, "fused causal requires square MHA with S % 256 == 0")
+        require_field("owner_rows", 32)
+        require_field("key_rows", 256)
+        require_field("kv_splits", 1)
         require_unselected_defaults()
         return
 
@@ -5944,7 +6001,7 @@ def _attn_bwd_diagonal_probabilities(
                                           pin=False)
             scale_full = tlx.require_layout(tl.full((group_rows, BLOCK_M), SM_SCALE * 1.4426950408889634, tl.float32),
                                             MMA_NM, pin=False)
-            scaled = score * scale_full - lse_full
+            scaled = tl.fma(score, scale_full, -lse_full)
             if not SKIP_FULL_GROUP_MASK or last_group <= group:
                 key_rows = pid_n * BLOCK_N + group * group_rows + tlx.rematerialized_range(
                     0, group_rows, 32, placement=step)
@@ -6082,7 +6139,7 @@ def _attn_bwd_opt_gqa_front(
                 MMA_NM,
                 pin=False,
             )
-            scaled_scores = scores * scale_full - lse_full
+            scaled_scores = tl.fma(scores, scale_full, -lse_full)
             n_m_blocks: tl.constexpr = N // BLOCK_M
             m_block = step % n_m_blocks
             query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -6146,7 +6203,7 @@ def _attn_bwd_opt_gqa_front(
                 MMA_NM,
                 pin=False,
             )
-            scaled_scores = scores * scale_full - lse_full
+            scaled_scores = tl.fma(scores, scale_full, -lse_full)
         p = tl.math.exp2(scaled_scores)
         delta_full = tlx.require_layout(
             tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -6234,7 +6291,11 @@ def _attn_bwd_opt_gqa_store_dq_native(
             offsets = tlx.require_layout(swizzled, MMA_MD, pin=True)
             value = tlx.require_layout(dq.to(tl.bfloat16), MMA_MD, pin=True)
             first_tile = owner_tile == 0
-            tlx.buffer_store(value, DQ_ACC, offsets, mask=first_tile, contiguity=2)
+            # Disable the store with an explicit out-of-bounds offset aligned to its 4-byte access. A masked buffer
+            # store lowers to the misaligned offset 0xFFFFFFFF, which backs up the memory pipeline and stalls the
+            # atomics that follow (+37k cycles in the MHA1K trace, 3.5% of the kernel).
+            store_offsets = tlx.require_layout(tl.where(first_tile, offsets, -2), MMA_MD, pin=True)
+            tlx.buffer_store(value, DQ_ACC, store_offsets, contiguity=2)
             tlx.buffer_atomic_add(DQ_ACC, offsets, value, mask=~first_tile, sem="relaxed", contiguity=2)
         else:
             tlx.buffer_atomic_add(
@@ -8591,7 +8652,7 @@ def _attn_bwd_gqa_bm32_front(
             MMA_NM,
             pin=False,
         )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
         n_m_blocks: tl.constexpr = N // BLOCK_M
         m_block = step % n_m_blocks
         query_fragment = m_block - pid_n * (BLOCK_N // BLOCK_M)
@@ -8670,7 +8731,7 @@ def _attn_bwd_gqa_bm32_front(
                 register_class="vgpr",
                 registers_per_group=NATIVE_FRONT_REGISTERS_PER_GROUP if NATIVE_FRONT else 16,
             )
-        scaled_scores = scores * scale_full - lse_full
+        scaled_scores = tl.fma(scores, scale_full, -lse_full)
     p = tl.math.exp2(scaled_scores)
     delta_full = tlx.require_layout(
         tl.broadcast_to(delta_values[None, :], (BLOCK_N, BLOCK_M)),
@@ -10360,7 +10421,7 @@ def _select_optimized_d128_interleaved_dispatch(shape=None, causal=False, split_
         causal and shape == (16, 16, 16, 16384, 128) and split_q == 1) else "0"
     regalloc["regclass_priority_trumps_globalness"] = os.environ.get(_D128_REGCLASS_PRIORITY_ENV,
                                                                      priority_default) == "1"
-    # The owner MHA1K route enables instruction sinking to avoid spills.
+    # The causal MHA1K route enables instruction sinking to avoid spills.
     # Other measured BM16 shapes disable instruction sinking.
     # Measured MHA and BM16 GQA8K/16K shapes disable reverse assignment.
     # Unmeasured BM32 GQA8K shapes also disable reverse assignment.
@@ -10453,10 +10514,8 @@ def _run_bwd_d128_gqa_optimized(
     if dispatch.disable_unclustered_high_rp_reschedule:
         main_kwargs["disable_unclustered_high_rp_reschedule"] = True
     if _disables_mfma_anti_hints((batch, hq, hk, n_ctx, head_dim), causal):
-        main_kwargs["llvm_cl_opts"] = (("amdgpu-anti-hints", "false"), )
-        if precise_mha16k:
-            # Remove once LLVM's compacted allocation is scratch-free here (llvm/llvm-project#235806).
-            main_kwargs["llvm_cl_opts"] += (("greedy-compact-slot-indexes", "false"), )
+        # Remove once LLVM allocates these kernels without scratch.
+        main_kwargs["llvm_cl_opts"] = (("amdgpu-anti-hints", "false"), ("greedy-compact-slot-indexes", "false"))
     dispatch.main_entry[grid](
         q,
         k,
@@ -10701,12 +10760,20 @@ def _select_d64_dispatch(
     group_size = _hq // hkv
     if not causal:
         fused = _is_d64_fused_n256_eligible(q_shape, k_shape, causal, arch=arch, cu_count=cu_count)
+        # Fused GQA8 owners loop over their query-head group when the grouped grid still fills at least one wave
+        # without a nearly empty tail (2x32/4x16K: 1.03x). Otherwise each query head writes dK/dV partials that a
+        # reduction sums: grouping 1x16/2x4K into 32 programs runs 0.15x.
+        grouped_programs = _batch * hkv * triton.cdiv(skv, 256)
+        grouped = (fused and group_size == 8 and grouped_programs >= cu_count
+                   and _d64_fills_device_waves(grouped_programs, cu_count))
         return _D64Dispatch(
             "noncausal_fused_n256" if fused else "noncausal_direct_n256",
             owner_rows=32,
             key_rows=256,
-            kv_splits=8 if group_size == 8 else 1,
+            kv_splits=8 if group_size == 8 and not grouped else 1,
         )
+    if _is_d64_fused_causal_eligible(q_shape, k_shape, causal, arch=arch, cu_count=cu_count, sm_scale=sm_scale):
+        return _D64Dispatch("causal_fused_n256", owner_rows=32, key_rows=256, kv_splits=1)
     if sq == skv and sq >= 16384 and sq % 256 == 0:
         retained = _D64Dispatch(
             "causal_m256",
@@ -10973,7 +11040,6 @@ def _attn_bwd_d64_fused_n256_update(
     v_nm,
     lse,
     delta,
-    dq_acc_base,
     offs_m,
     dk,
     dv,
@@ -11003,7 +11069,7 @@ def _attn_bwd_d64_fused_n256_update(
         mma_nm,
         pin=False,
     )
-    p = tlx.require_layout(tl.math.exp2(scores * scale_full - lse_full), mma_nm, pin=False)
+    p = tlx.require_layout(tl.math.exp2(tl.fma(scores, scale_full, -lse_full)), mma_nm, pin=False)
 
     # Score and dK/dV use compatible CDNA4 16x16x32 MFMA ownership. Preserve
     # that ownership instead of introducing a generic linear permutation.
@@ -11031,20 +11097,13 @@ def _attn_bwd_d64_fused_n256_update(
     offs_d = tl.arange(0, D)
     dq_offsets = offs_m[None, :] * D + offs_d[:, None]
     dq_offsets = tlx.require_layout(dq_offsets.to(tl.int32), mma_dm, pin=False)
-    tlx.buffer_atomic_add(
-        dq_acc_base,
-        dq_offsets,
-        dq,
-        sem="relaxed",
-        contiguity=1,
-    )
     dk = tlx.require_layout(dk, mma_nd, pin=False)
     dv = tlx.require_layout(dv, mma_nd, pin=False)
-    return dk, dv
+    return dk, dv, dq, dq_offsets
 
 
 @triton.jit
-def _attn_bwd_d64_fused_n256_kernel(
+def _attn_bwd_d64_fused_n256_causal_kernel(
     Q,
     K,
     V,
@@ -11067,8 +11126,13 @@ def _attn_bwd_d64_fused_n256_kernel(
     tl.static_assert(BLOCK_M == 32 and BLOCK_N == 256 and D == 64)
     tl.static_assert(SQ % 64 == 0 and SKV % 256 == 0)
     tl.static_assert(HQ % HKV == 0)
-    tl.static_assert((HQ // HKV == 1 and KV_SPLITS == 1) or (HQ // HKV == 8 and KV_SPLITS == 8))
-    pid_n = tl.program_id(0)
+    tl.static_assert(HQ == HKV and KV_SPLITS == 1 and SQ == SKV)
+    # Each program owns key slab pid_pair (most queries) and slab NT - 1 - pid_pair (fewest), so every
+    # program does the same causal work.
+    num_n_blocks: tl.constexpr = SKV // BLOCK_N
+    num_m_blocks: tl.constexpr = SQ // BLOCK_M
+    diag_blocks: tl.constexpr = BLOCK_N // BLOCK_M
+    pid_pair = tl.program_id(0)
     pid_hq = tl.program_id(1)
     pid_b = tl.program_id(2)
     group_size: tl.constexpr = HQ // HKV
@@ -11080,6 +11144,362 @@ def _attn_bwd_d64_fused_n256_kernel(
     kv_base = kv_head * SKV * D
     stats_base = q_head * SQ
     dq_acc_base = DQ_ACC + q_base
+
+    mma_nm: tl.constexpr = tlx.amd_mfma_layout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[4, 1],
+    )
+    mma_nd: tl.constexpr = tlx.amd_mfma_layout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[4, 1],
+    )
+    mma_dm: tl.constexpr = tlx.amd_mfma_layout(
+        version=4,
+        instr_shape=[16, 16, 32],
+        transposed=True,
+        warps_per_cta=[4, 1],
+    )
+    kv_async_layout: tl.constexpr = tlx.layout(
+        shape=(
+            (2, 2, 2, 2, 2, 2, 2, 2),
+            (2, 2, 2, 2, 2, 2),
+        ),
+        stride=(
+            (8, 16, 32, 64, 128, 256, 4096, 8192),
+            (1, 2, 4, 512, 1024, 2048),
+        ),
+    )
+    k_op0_nm: tl.constexpr = tlx.dot_operand_layout(0, mma_nm, k_width=8)
+    qt_op1_nm: tl.constexpr = tlx.dot_operand_layout(1, mma_nm, k_width=8)
+    v_op0_nm: tl.constexpr = tlx.dot_operand_layout(0, mma_nm, k_width=8)
+    do_t_op1_nm: tl.constexpr = tlx.dot_operand_layout(1, mma_nm, k_width=8)
+    p_op0_nd: tl.constexpr = tlx.dot_operand_layout(0, mma_nd, k_width=4)
+    do_op1_nd: tl.constexpr = tlx.dot_operand_layout(1, mma_nd, k_width=4)
+    ds_op0_nd: tl.constexpr = tlx.dot_operand_layout(0, mma_nd, k_width=4)
+    q_op1_nd: tl.constexpr = tlx.dot_operand_layout(1, mma_nd, k_width=4)
+    kt_op0_dm: tl.constexpr = tlx.dot_operand_layout(0, mma_dm, k_width=4)
+    ds_op1_dm: tl.constexpr = tlx.dot_operand_layout(1, mma_dm, k_width=4)
+
+    kv_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(
+        [(512, 32)],
+        [
+            [0, 1],
+            [0, 2],
+            [0, 4],
+            [0, 8],
+            [0, 16],
+            [0, 32],
+            [16, 0],
+            [32, 0],
+            [64, 0],
+            [128, 0],
+            [1, 0],
+            [2, 0],
+            [4, 0],
+            [8, 0],
+        ],
+        [BLOCK_N, D],
+    )
+    qdo_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_bases(
+        [(512, 32)],
+        [
+            [0, 1],
+            [0, 2],
+            [0, 4],
+            [0, 8],
+            [0, 16],
+            [0, 32],
+            [16, 0],
+            [1, 0],
+            [2, 0],
+            [4, 0],
+            [8, 0],
+        ],
+        [BLOCK_M, D],
+    )
+    k_buffer = tlx.local_alloc((BLOCK_N, D), tl.bfloat16, 1, layout=kv_layout)
+    v_buffer = tlx.local_alloc((BLOCK_N, D), tl.bfloat16, 1, layout=kv_layout)
+    q_ring = tlx.local_alloc((BLOCK_M, D), tl.bfloat16, 8, layout=qdo_layout, reuse=k_buffer)
+    do_ring = tlx.local_alloc((BLOCK_M, D), tl.bfloat16, 8, layout=qdo_layout, reuse=v_buffer)
+
+    for slab_i in tl.static_range(2):
+        if slab_i == 0:
+            pid_n = pid_pair
+        else:
+            pid_n = num_n_blocks - 1 - pid_pair
+        if slab_i == 0 or pid_n != pid_pair:
+            # The second slab reloads K/V into the shared buffers the Q/dO ring reused.
+            tl.debug_barrier()
+            offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_d = tl.arange(0, D)
+            key_ptrs = kv_base + offs_n[:, None] * D + offs_d[None, :]
+            key_mask = offs_n[:, None] < SKV
+            k_token = tlx.async_load(
+                K + key_ptrs,
+                tlx.local_view(k_buffer, 0),
+                mask=key_mask,
+                other=0.0,
+            )
+            v_token = tlx.async_load(
+                V + key_ptrs,
+                tlx.local_view(v_buffer, 0),
+                mask=key_mask,
+                other=0.0,
+            )
+            tlx.async_load_commit_group([k_token, v_token])
+            kv_wait = tlx.async_load_wait_group(0)
+            k_nm = tlx.local_load(tlx.local_view(k_buffer, 0), token=kv_wait, layout=k_op0_nm)
+            kt_dm = tlx.local_load(
+                tlx.local_trans(tlx.local_view(k_buffer, 0)),
+                token=kv_wait,
+                layout=kt_op0_dm,
+            )
+            v_nm = tlx.local_load(tlx.local_view(v_buffer, 0), token=kv_wait, layout=v_op0_nm)
+            tl.debug_barrier()
+
+            m_begin = (pid_n * BLOCK_N) // BLOCK_M
+            # Walk query blocks from the last back to the diagonal. Every program starts on the same block, which keeps
+            # Q/dO reuse in L2, and the masked diagonal blocks come last.
+            first_m = (num_m_blocks - 1) * BLOCK_M + tl.arange(0, BLOCK_M)
+            first_ptrs = q_base + first_m[:, None] * D + offs_d[None, :]
+            first_q_token = tlx.async_load(Q + first_ptrs, tlx.local_view(q_ring, 0))
+            first_do_token = tlx.async_load(DO + first_ptrs, tlx.local_view(do_ring, 0))
+            tlx.async_load_commit_group([first_q_token, first_do_token])
+
+            dk = tlx.zeros((BLOCK_N, D), tl.float32, layout=mma_nd)
+            dv = tlx.zeros((BLOCK_N, D), tl.float32, layout=mma_nd)
+            # The first block of each slab issues a zero tile in place of the deferred dQ atomics.
+            pending_dq = tlx.zeros((D, BLOCK_M), tl.float32, layout=mma_dm)
+            pending_offsets = tlx.require_layout(
+                (tl.arange(0, BLOCK_M)[None, :] * D + tl.arange(0, D)[:, None]).to(tl.int32), mma_dm, pin=False)
+            for m_iter in range(m_begin, num_m_blocks - diag_blocks):
+                dk, dv, pending_dq, pending_offsets = _attn_bwd_d64_fused_n256_causal_step(
+                    q_ring, do_ring, Q, DO, LSE, Delta, q_base, stats_base, offs_d, offs_n, k_nm, kt_dm, v_nm,
+                    dq_acc_base, dk, dv, pending_dq, pending_offsets, m_iter, m_begin, SM_SCALE, D, BLOCK_M, BLOCK_N,
+                    num_m_blocks, mma_nm, mma_nd, mma_dm, qt_op1_nm, do_t_op1_nm, q_op1_nd, do_op1_nd, p_op0_nd,
+                    ds_op0_nd, ds_op1_dm, False)
+            for m_iter in range(num_m_blocks - diag_blocks, num_m_blocks):
+                dk, dv, pending_dq, pending_offsets = _attn_bwd_d64_fused_n256_causal_step(
+                    q_ring, do_ring, Q, DO, LSE, Delta, q_base, stats_base, offs_d, offs_n, k_nm, kt_dm, v_nm,
+                    dq_acc_base, dk, dv, pending_dq, pending_offsets, m_iter, m_begin, SM_SCALE, D, BLOCK_M, BLOCK_N,
+                    num_m_blocks, mma_nm, mma_nd, mma_dm, qt_op1_nm, do_t_op1_nm, q_op1_nd, do_op1_nd, p_op0_nd,
+                    ds_op0_nd, ds_op1_dm, True)
+
+            tlx.buffer_atomic_add(dq_acc_base, pending_offsets, pending_dq, sem="relaxed", contiguity=1)
+            output_offsets = offs_n[:, None] * D + offs_d[None, :]
+            output_offsets = tlx.require_layout(output_offsets.to(tl.int32), kv_async_layout, pin=False)
+            dk_scale = tlx.require_layout(tl.full((BLOCK_N, D), SM_SCALE, tl.float32), mma_nd, pin=False)
+            dk_out = tlx.require_layout(
+                (dk * dk_scale).to(tl.bfloat16),
+                kv_async_layout,
+                pin=False,
+            )
+            dv_out = tlx.require_layout(
+                dv.to(tl.bfloat16),
+                kv_async_layout,
+                pin=False,
+            )
+            if KV_SPLITS == 1:
+                output_head = (pid_b * HKV + pid_hkv).to(tl.int64)
+            else:
+                output_head = ((pid_b * HKV + pid_hkv) * KV_SPLITS + pid_split).to(tl.int64)
+            output_base = output_head * SKV * D
+            tlx.buffer_store(dk_out, DK_OWNER + output_base, output_offsets)
+            tlx.buffer_store(dv_out, DV_OWNER + output_base, output_offsets)
+
+
+@triton.jit
+def _attn_bwd_d64_fused_n256_causal_update(
+    q_t,
+    do_t,
+    q_nd,
+    do_nd,
+    k_nm,
+    kt_dm,
+    v_nm,
+    lse,
+    delta,
+    offs_m,
+    offs_n,
+    MASKED: tl.constexpr,
+    dk,
+    dv,
+    SM_SCALE: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    mma_nm: tl.constexpr,
+    mma_nd: tl.constexpr,
+    mma_dm: tl.constexpr,
+    p_op0_nd: tl.constexpr,
+    ds_op0_nd: tl.constexpr,
+    ds_op1_dm: tl.constexpr,
+):
+    log2e: tl.constexpr = 1.4426950408889634
+    dk = tlx.require_layout(dk, mma_nd, pin=False)
+    dv = tlx.require_layout(dv, mma_nd, pin=False)
+    scores = tlx.zeros((BLOCK_N, BLOCK_M), tl.float32, layout=mma_nm)
+    scores = tl.dot(k_nm, q_t, acc=scores, out_dtype=tl.float32)
+    scale_full = tlx.require_layout(
+        tl.full((BLOCK_N, BLOCK_M), SM_SCALE * log2e, tl.float32),
+        mma_nm,
+        pin=False,
+    )
+    lse_full = tlx.require_layout(
+        tl.broadcast_to(lse[None, :] * log2e, (BLOCK_N, BLOCK_M)),
+        mma_nm,
+        pin=False,
+    )
+    p = tlx.require_layout(tl.math.exp2(tl.fma(scores, scale_full, -lse_full)), mma_nm, pin=False)
+    # Causal: query i attends keys j <= i.
+    visible = tlx.require_layout(offs_n[:, None] <= offs_m[None, :], mma_nm, pin=False)
+    if MASKED:
+        p = tl.where(visible, p, 0.0)
+
+    # Score and dK/dV use compatible CDNA4 16x16x32 MFMA ownership. Preserve
+    # that ownership instead of introducing a generic linear permutation.
+    p_nd = tlx.require_layout(p.to(tl.bfloat16), p_op0_nd, pin=False)
+    dv = tl.dot(p_nd, do_nd, acc=dv, out_dtype=tl.float32)
+
+    dp = tlx.zeros((BLOCK_N, BLOCK_M), tl.float32, layout=mma_nm)
+    dp = tl.dot(v_nm, do_t, acc=dp, out_dtype=tl.float32)
+    delta_full = tlx.require_layout(
+        tl.broadcast_to(delta[None, :], (BLOCK_N, BLOCK_M)),
+        mma_nm,
+        pin=False,
+    )
+    ds = p * (dp - delta_full)
+    ds_bf16 = ds.to(tl.bfloat16)
+
+    ds_nd = tlx.require_layout(ds_bf16, ds_op0_nd, pin=False)
+    dk = tl.dot(ds_nd, q_nd, acc=dk, out_dtype=tl.float32)
+
+    ds_dm = tlx.require_layout(ds_bf16, ds_op1_dm, pin=False)
+    dq = tlx.zeros((D, BLOCK_M), tl.float32, layout=mma_dm)
+    dq = tl.dot(kt_dm, ds_dm, acc=dq, out_dtype=tl.float32)
+    dq_scale = tlx.require_layout(tl.full((D, BLOCK_M), SM_SCALE, tl.float32), mma_dm, pin=False)
+    dq = dq * dq_scale
+    offs_d = tl.arange(0, D)
+    dq_offsets = offs_m[None, :] * D + offs_d[:, None]
+    dq_offsets = tlx.require_layout(dq_offsets.to(tl.int32), mma_dm, pin=False)
+    dk = tlx.require_layout(dk, mma_nd, pin=False)
+    dv = tlx.require_layout(dv, mma_nd, pin=False)
+    return dk, dv, dq, dq_offsets
+
+
+@triton.jit
+def _attn_bwd_d64_fused_n256_causal_step(q_ring, do_ring, Q, DO, LSE, Delta, q_base, stats_base, offs_d, offs_n, k_nm,
+                                         kt_dm, v_nm, dq_acc_base, dk, dv, pending_dq, pending_offsets, m_iter, m_begin,
+                                         SM_SCALE: tl.constexpr, D: tl.constexpr, BLOCK_M: tl.constexpr,
+                                         BLOCK_N: tl.constexpr, num_m_blocks: tl.constexpr, mma_nm: tl.constexpr,
+                                         mma_nd: tl.constexpr, mma_dm: tl.constexpr, qt_op1_nm: tl.constexpr,
+                                         do_t_op1_nm: tl.constexpr, q_op1_nd: tl.constexpr, do_op1_nd: tl.constexpr,
+                                         p_op0_nd: tl.constexpr, ds_op0_nd: tl.constexpr, ds_op1_dm: tl.constexpr,
+                                         MASKED: tl.constexpr):
+    m_block = num_m_blocks - 1 - (m_iter - m_begin)
+    # Same memory ordering as the noncausal fused loop: statistics before the prefetch, and the previous block's
+    # dQ atomics after this block's Q/dO wait.
+    offs_m = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+    lse = tl.load(LSE + stats_base + offs_m)
+    delta = tl.load(Delta + stats_base + offs_m)
+    current_slot = (m_iter - m_begin) % 2
+    next_slot = 1 - current_slot
+    if m_iter + 1 < num_m_blocks:
+        next_m = (m_block - 1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        next_ptrs = q_base + next_m[:, None] * D + offs_d[None, :]
+        next_q_token = tlx.async_load(Q + next_ptrs, tlx.local_view(q_ring, next_slot))
+        next_do_token = tlx.async_load(DO + next_ptrs, tlx.local_view(do_ring, next_slot))
+        tlx.async_load_commit_group([next_q_token, next_do_token])
+        qdo_wait = tlx.async_load_wait_group(1)
+    else:
+        qdo_wait = tlx.async_load_wait_group(0)
+
+    q_view = tlx.local_view(q_ring, current_slot)
+    do_view = tlx.local_view(do_ring, current_slot)
+    q_t = tlx.local_load(tlx.local_trans(q_view), token=qdo_wait, layout=qt_op1_nm)
+    do_t = tlx.local_load(tlx.local_trans(do_view), token=qdo_wait, layout=do_t_op1_nm)
+    q_nd = tlx.local_load(q_view, token=qdo_wait, layout=q_op1_nd)
+    do_nd = tlx.local_load(do_view, token=qdo_wait, layout=do_op1_nd)
+    tlx.buffer_atomic_add(dq_acc_base, pending_offsets, pending_dq, sem="relaxed", contiguity=1)
+    dk, dv, dq, dq_offsets = _attn_bwd_d64_fused_n256_causal_update(
+        q_t,
+        do_t,
+        q_nd,
+        do_nd,
+        k_nm,
+        kt_dm,
+        v_nm,
+        lse,
+        delta,
+        offs_m,
+        offs_n,
+        MASKED,
+        dk,
+        dv,
+        SM_SCALE,
+        D,
+        BLOCK_M,
+        BLOCK_N,
+        mma_nm,
+        mma_nd,
+        mma_dm,
+        p_op0_nd,
+        ds_op0_nd,
+        ds_op1_dm,
+    )
+    tl.debug_barrier()
+    return dk, dv, dq, dq_offsets
+
+
+@triton.jit
+def _attn_bwd_d64_fused_n256_kernel(
+    Q,
+    K,
+    V,
+    DO,
+    LSE,
+    Delta,
+    DQ_ACC,
+    DK_OWNER,
+    DV_OWNER,
+    SM_SCALE: tl.constexpr,
+    HQ: tl.constexpr,
+    HKV: tl.constexpr,
+    SQ: tl.constexpr,
+    SKV: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    KV_SPLITS: tl.constexpr,
+    GROUP_LOOP: tl.constexpr = False,
+):
+    tl.static_assert(BLOCK_M == 32 and BLOCK_N == 256 and D == 64)
+    tl.static_assert(SQ % 64 == 0 and SKV % 256 == 0)
+    tl.static_assert(HQ % HKV == 0)
+    tl.static_assert((HQ // HKV == 1 and KV_SPLITS == 1) or (HQ // HKV == 8 and KV_SPLITS == 8)
+                     or (GROUP_LOOP and KV_SPLITS == 1))
+    pid_n = tl.program_id(0)
+    pid_b = tl.program_id(2)
+    group_size: tl.constexpr = HQ // HKV
+    if GROUP_LOOP:
+        # One program owns a KV slab for its whole query-head group, so dK/dV accumulate in registers across the
+        # group instead of in per-head partials.
+        pid_hkv = tl.program_id(1)
+        first_hq = pid_hkv * group_size
+        heads_per_program: tl.constexpr = group_size
+        pid_split = 0
+    else:
+        pid_hq = tl.program_id(1)
+        pid_hkv = pid_hq // group_size
+        pid_split = pid_hq % group_size
+        first_hq = pid_hq
+        heads_per_program: tl.constexpr = 1
+    kv_head = (pid_b * HKV + pid_hkv).to(tl.int64)
+    kv_base = kv_head * SKV * D
 
     mma_nm: tl.constexpr = tlx.amd_mfma_layout(
         version=4,
@@ -11189,64 +11609,82 @@ def _attn_bwd_d64_fused_n256_kernel(
     v_nm = tlx.local_load(tlx.local_view(v_buffer, 0), token=kv_wait, layout=v_op0_nm)
     tl.debug_barrier()
 
-    first_m = tl.arange(0, BLOCK_M)
-    first_ptrs = q_base + first_m[:, None] * D + offs_d[None, :]
-    first_q_token = tlx.async_load(Q + first_ptrs, tlx.local_view(q_ring, 0))
-    first_do_token = tlx.async_load(DO + first_ptrs, tlx.local_view(do_ring, 0))
-    tlx.async_load_commit_group([first_q_token, first_do_token])
-
     dk = tlx.zeros((BLOCK_N, D), tl.float32, layout=mma_nd)
     dv = tlx.zeros((BLOCK_N, D), tl.float32, layout=mma_nd)
     num_m_blocks: tl.constexpr = SQ // BLOCK_M
-    for m_block in range(0, num_m_blocks):
-        current_slot = m_block % 2
-        next_slot = 1 - current_slot
-        if m_block + 1 < num_m_blocks:
-            next_m = (m_block + 1) * BLOCK_M + tl.arange(0, BLOCK_M)
-            next_ptrs = q_base + next_m[:, None] * D + offs_d[None, :]
-            next_q_token = tlx.async_load(Q + next_ptrs, tlx.local_view(q_ring, next_slot))
-            next_do_token = tlx.async_load(DO + next_ptrs, tlx.local_view(do_ring, next_slot))
-            tlx.async_load_commit_group([next_q_token, next_do_token])
-            qdo_wait = tlx.async_load_wait_group(1)
-        else:
-            qdo_wait = tlx.async_load_wait_group(0)
+    for head_i in range(heads_per_program):
+        q_head = (pid_b * HQ + first_hq + head_i).to(tl.int64)
+        q_base = q_head * SQ * D
+        stats_base = q_head * SQ
+        dq_acc_base = DQ_ACC + q_base
+        first_m = tl.arange(0, BLOCK_M)
+        first_ptrs = q_base + first_m[:, None] * D + offs_d[None, :]
+        first_q_token = tlx.async_load(Q + first_ptrs, tlx.local_view(q_ring, 0))
+        first_do_token = tlx.async_load(DO + first_ptrs, tlx.local_view(do_ring, 0))
+        tlx.async_load_commit_group([first_q_token, first_do_token])
 
-        q_view = tlx.local_view(q_ring, current_slot)
-        do_view = tlx.local_view(do_ring, current_slot)
-        q_t = tlx.local_load(tlx.local_trans(q_view), token=qdo_wait, layout=qt_op1_nm)
-        do_t = tlx.local_load(tlx.local_trans(do_view), token=qdo_wait, layout=do_t_op1_nm)
-        q_nd = tlx.local_load(q_view, token=qdo_wait, layout=q_op1_nd)
-        do_nd = tlx.local_load(do_view, token=qdo_wait, layout=do_op1_nd)
-        offs_m = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
-        lse = tl.load(LSE + stats_base + offs_m)
-        delta = tl.load(Delta + stats_base + offs_m)
-        dk, dv = _attn_bwd_d64_fused_n256_update(
-            q_t,
-            do_t,
-            q_nd,
-            do_nd,
-            k_nm,
-            kt_dm,
-            v_nm,
-            lse,
-            delta,
-            dq_acc_base,
-            offs_m,
-            dk,
-            dv,
-            SM_SCALE,
-            D,
-            BLOCK_M,
-            BLOCK_N,
-            mma_nm,
-            mma_nd,
-            mma_dm,
-            p_op0_nd,
-            ds_op0_nd,
-            ds_op1_dm,
-        )
+        # vmcnt waits retire in order, so the loop orders its memory operations to keep each wait narrow:
+        # - this block's statistics load before the next block's Q/dO prefetch, so waiting on them does not wait for
+        #   the prefetch;
+        # - each block's dQ atomics issue after the next block's Q/dO wait, so they retire during that block's MFMAs
+        #   instead of stalling the wait. The first iteration adds a zero tile.
+        pending_dq = tlx.zeros((D, BLOCK_M), tl.float32, layout=mma_dm)
+        pending_offsets = tlx.require_layout(
+            (tl.arange(0, BLOCK_M)[None, :] * D + tl.arange(0, D)[:, None]).to(tl.int32), mma_dm, pin=False)
+        for m_block in range(0, num_m_blocks):
+            offs_m = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+            lse = tl.load(LSE + stats_base + offs_m)
+            delta = tl.load(Delta + stats_base + offs_m)
+            current_slot = m_block % 2
+            next_slot = 1 - current_slot
+            if m_block + 1 < num_m_blocks:
+                next_m = (m_block + 1) * BLOCK_M + tl.arange(0, BLOCK_M)
+                next_ptrs = q_base + next_m[:, None] * D + offs_d[None, :]
+                next_q_token = tlx.async_load(Q + next_ptrs, tlx.local_view(q_ring, next_slot))
+                next_do_token = tlx.async_load(DO + next_ptrs, tlx.local_view(do_ring, next_slot))
+                tlx.async_load_commit_group([next_q_token, next_do_token])
+                qdo_wait = tlx.async_load_wait_group(1)
+            else:
+                qdo_wait = tlx.async_load_wait_group(0)
+
+            q_view = tlx.local_view(q_ring, current_slot)
+            do_view = tlx.local_view(do_ring, current_slot)
+            q_t = tlx.local_load(tlx.local_trans(q_view), token=qdo_wait, layout=qt_op1_nm)
+            do_t = tlx.local_load(tlx.local_trans(do_view), token=qdo_wait, layout=do_t_op1_nm)
+            q_nd = tlx.local_load(q_view, token=qdo_wait, layout=q_op1_nd)
+            do_nd = tlx.local_load(do_view, token=qdo_wait, layout=do_op1_nd)
+            tlx.buffer_atomic_add(dq_acc_base, pending_offsets, pending_dq, sem="relaxed", contiguity=1)
+            dk, dv, dq, dq_offsets = _attn_bwd_d64_fused_n256_update(
+                q_t,
+                do_t,
+                q_nd,
+                do_nd,
+                k_nm,
+                kt_dm,
+                v_nm,
+                lse,
+                delta,
+                offs_m,
+                dk,
+                dv,
+                SM_SCALE,
+                D,
+                BLOCK_M,
+                BLOCK_N,
+                mma_nm,
+                mma_nd,
+                mma_dm,
+                p_op0_nd,
+                ds_op0_nd,
+                ds_op1_dm,
+            )
+            pending_dq = dq
+            pending_offsets = dq_offsets
+            tl.debug_barrier()
+
+        tlx.buffer_atomic_add(dq_acc_base, pending_offsets, pending_dq, sem="relaxed", contiguity=1)
+        # The next head's first Q/dO tile reuses ring slot 0.
         tl.debug_barrier()
-
     output_offsets = offs_n[:, None] * D + offs_d[None, :]
     output_offsets = tlx.require_layout(output_offsets.to(tl.int32), kv_async_layout, pin=False)
     dk_scale = tlx.require_layout(tl.full((BLOCK_N, D), SM_SCALE, tl.float32), mma_nd, pin=False)
@@ -11261,7 +11699,7 @@ def _attn_bwd_d64_fused_n256_kernel(
         pin=False,
     )
     if KV_SPLITS == 1:
-        output_head = (pid_b * HKV + pid_hkv).to(tl.int64)
+        output_head = kv_head
     else:
         output_head = ((pid_b * HKV + pid_hkv) * KV_SPLITS + pid_split).to(tl.int64)
     output_base = output_head * SKV * D
@@ -15067,7 +15505,8 @@ def _allocate_bwd_d64_causal_gqa8_workspaces(q, k):
 
 
 def _allocate_bwd_d64_fused_workspaces(q, k, dispatch):
-    _require_d64_dispatch_variant(dispatch, "noncausal_fused_n256")
+    _require_d64_dispatch_variant(dispatch,
+                                  dispatch.family if dispatch.family == "causal_fused_n256" else "noncausal_fused_n256")
     dq_acc = torch.empty_like(q, dtype=torch.float32)
     if dispatch.kv_splits == 1:
         return dq_acc, None, None
@@ -15090,7 +15529,8 @@ def _launch_bwd_d64_fused_n256(
 ):
     batch, hq, sq, head_dim = q.shape
     _k_batch, hkv, skv, _k_head_dim = k.shape
-    _attn_bwd_d64_fused_n256_kernel[(triton.cdiv(skv, 256), hq, batch)](
+    grouped = hq != hkv and dispatch.kv_splits == 1
+    _attn_bwd_d64_fused_n256_kernel[(triton.cdiv(skv, 256), hkv if grouped else hq, batch)](
         q,
         k,
         v,
@@ -15109,11 +15549,42 @@ def _launch_bwd_d64_fused_n256(
         BLOCK_M=32,
         BLOCK_N=256,
         KV_SPLITS=dispatch.kv_splits,
+        GROUP_LOOP=grouped,
         num_warps=4,
         matrix_instr_nonkdim=_matrix_instr_nonkdim(),
         # PERF: gfx950 turns on the AMDGPU register-pressure trackers for every kernel. Here they make the
         # scheduler cut AGPR use at occupancy 1, where the lower pressure buys nothing, and cost 12%. Other
         # kernels keep the default: the D128 causal backward kernel spills without them.
+        llvm_cl_opts=(("amdgpu-use-amdgpu-trackers", "false"), ),
+    )
+
+
+def _launch_bwd_d64_fused_n256_causal(q, k, v, do, lse, delta, dq_acc, dk, dv, sm_scale, dispatch):
+    batch, hq, sq, head_dim = q.shape
+    _k_batch, hkv, skv, _k_head_dim = k.shape
+    _require_d64_dispatch_variant(dispatch, "causal_fused_n256", kv_splits=1)
+    _attn_bwd_d64_fused_n256_causal_kernel[(triton.cdiv(skv // 256, 2), hq, batch)](
+        q,
+        k,
+        v,
+        do,
+        lse,
+        delta,
+        dq_acc,
+        dk,
+        dv,
+        SM_SCALE=sm_scale,
+        HQ=hq,
+        HKV=hkv,
+        SQ=sq,
+        SKV=skv,
+        D=head_dim,
+        BLOCK_M=32,
+        BLOCK_N=256,
+        KV_SPLITS=1,
+        num_warps=4,
+        matrix_instr_nonkdim=_matrix_instr_nonkdim(),
+        # Matches the noncausal fused kernel: the trackers cut AGPR use at occupancy 1 for no gain.
         llvm_cl_opts=(("amdgpu-use-amdgpu-trackers", "false"), ),
     )
 
@@ -15264,6 +15735,12 @@ def _run_bwd_d64(q, k, v, o, do, lse, delta, dq, dk, dv, sm_scale, causal, dispa
             sm_scale,
             dispatch,
         )
+        return
+    if dispatch.family == "causal_fused_n256":
+        dq_acc, _dk_part, _dv_part = _allocate_bwd_d64_fused_workspaces(q, k, dispatch)
+        _run_bwd_preprocess(o, do, delta, dq_acc=dq_acc)
+        _launch_bwd_d64_fused_n256_causal(q, k, v, do, lse, delta, dq_acc, dk, dv, sm_scale, dispatch)
+        _launch_bwd_d64_fused_dq_convert(dq_acc, dq)
         return
     if dispatch.family == "noncausal_fused_n256":
         dq_acc, dk_part, dv_part = _allocate_bwd_d64_fused_workspaces(q, k, dispatch)

@@ -7,6 +7,19 @@
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #padding = #ttg.padded_shared<[512:+16] {order = [0, 1], shape = [128, 64]}>
 #padding_vec1 = #ttg.padded_shared<[1:+4] {order = [0, 1], shape = [128, 64]}>
+#padding_unaligned = #ttg.padded_shared<[64:+1] {order = [1, 0], shape = [64, 64]}>
+#padding_aligned = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [64, 64]}>
+#padding_partition = #ttg.padded_shared<[64:+1] {order = [1, 0], shape = [32, 64]}>
+#partitioned_padding_unaligned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #padding_partition}>
+#padding_second_unaligned = #ttg.padded_shared<[64:+4, 128:+1] {order = [1, 0], shape = [64, 64]}>
+#padding_in_backing_alloc = #ttg.padded_shared<[4096:+1] {order = [1, 0], shape = [128, 64]}>
+#padding_fp4_trailing = #ttg.padded_shared<[1024:+1] {order = [0, 1], shape = [16, 64]}>
+#padding_fp4_trailing_reordered = #ttg.padded_shared<[1024:+1] {order = [1, 0], shape = [16, 64]}>
+#padding_trailing = #ttg.padded_shared<[4096:+1] {order = [1, 0], shape = [64, 64]}>
+#padding_trailing_far = #ttg.padded_shared<[8192:+1] {order = [1, 0], shape = [64, 64]}>
+#padding_partition_trailing = #ttg.padded_shared<[2048:+1] {order = [1, 0], shape = [32, 64]}>
+#partitioned_padding_trailing = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #padding_partition_trailing}>
+#blocked_16x4 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 #smem = #ttg.shared_memory
 
 #linear_ds_tr_tile_out = #ttg.linear<{register = [[0, 1], [0, 2], [0, 8], [0, 4]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [32, 0], [16, 0]], warp = [[0, 0], [0, 0]], block = []}>
@@ -712,6 +725,213 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
     %ptr1 = tt.splat %arg2 : !tt.ptr<f16> -> tensor<128x64x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #mma16, kWidth = 8}>>
     tt.store %ptr1, %1 : tensor<128x64x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #mma16, kWidth = 8}>>
+    tt.return
+  }
+
+  // A padding of one fp16 element moves some padded row starts off the
+  // 8-byte alignment ds_read_b64_tr_b16 needs.
+  //  CHECK-LABEL: ds_transpose_padding_unaligned
+  tt.func @ds_transpose_padding_unaligned(%arg0: !ttg.memdesc<64x64xf16, #padding_unaligned, #smem, mutable>, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    %1 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #padding_unaligned, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr1 = tt.splat %arg2 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr1, %1 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  //  CHECK-LABEL: ds_transpose_padding_aligned
+  tt.func @ds_transpose_padding_aligned(%arg0: !ttg.memdesc<64x64xf16, #padding_aligned, #smem, mutable>, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-4: rocdl.ds.read.tr16.b64 %{{.*}} : <3> -> vector<4xf16>
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    %1 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #padding_aligned, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr1 = tt.splat %arg2 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr1, %1 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // CHECK-LABEL: ds_transpose_partitioned_padding_unaligned
+  tt.func @ds_transpose_partitioned_padding_unaligned(%arg0: !ttg.memdesc<64x64xf16, #partitioned_padding_unaligned, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %0 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #partitioned_padding_unaligned, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // The first pad keeps 8-byte alignment and the second doesn't.
+  // CHECK-LABEL: ds_transpose_second_padding_unaligned
+  tt.func @ds_transpose_second_padding_unaligned(%arg0: !ttg.memdesc<64x64xf16, #padding_second_unaligned, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %0 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #padding_second_unaligned, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // The pad sits past one view, but a subview offset in the 128x64 backing
+  // allocation can place this view after it.
+  // CHECK-LABEL: ds_transpose_padding_in_backing_alloc
+  tt.func @ds_transpose_padding_in_backing_alloc(%arg0: !ttg.memdesc<64x64xf16, #padding_in_backing_alloc, #smem, mutable, 128x64>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %0 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #padding_in_backing_alloc, #smem, mutable, 128x64> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // The pad is past one buffer, but memdesc_index folds it into the next
+  // buffer's base: (4096 + 1) fp16 elements is 8194 bytes, 2 mod 8.
+  // CHECK-LABEL: ds_transpose_indexed_trailing_padding
+  tt.func @ds_transpose_indexed_trailing_padding(%arg0: !ttg.memdesc<2x64x64xf16, #padding_trailing, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %c1 = arith.constant 1 : i32
+    %buffer = ttg.memdesc_index %arg0[%c1] : !ttg.memdesc<2x64x64xf16, #padding_trailing, #smem, mutable> -> !ttg.memdesc<64x64xf16, #padding_trailing, #smem, mutable>
+    %0 = ttg.local_load %buffer : !ttg.memdesc<64x64xf16, #padding_trailing, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // A dynamic index can select that same misaligned buffer.
+  // CHECK-LABEL: ds_transpose_dynamic_indexed_trailing_padding
+  tt.func @ds_transpose_dynamic_indexed_trailing_padding(%arg0: !ttg.memdesc<2x64x64xf16, #padding_trailing, #smem, mutable>, %index: i32, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %buffer = ttg.memdesc_index %arg0[%index] : !ttg.memdesc<2x64x64xf16, #padding_trailing, #smem, mutable> -> !ttg.memdesc<64x64xf16, #padding_trailing, #smem, mutable>
+    %0 = ttg.local_load %buffer : !ttg.memdesc<64x64xf16, #padding_trailing, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // The pad first appears before buffer 2, so buffer 1 keeps an aligned
+  // base and its transpose reads.
+  // CHECK-LABEL: ds_transpose_indexed_before_trailing_padding
+  tt.func @ds_transpose_indexed_before_trailing_padding(%arg0: !ttg.memdesc<3x64x64xf16, #padding_trailing_far, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-4: rocdl.ds.read.tr16.b64 %{{.*}} : <3> -> vector<4xf16>
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %c1 = arith.constant 1 : i32
+    %buffer = ttg.memdesc_index %arg0[%c1] : !ttg.memdesc<3x64x64xf16, #padding_trailing_far, #smem, mutable> -> !ttg.memdesc<64x64xf16, #padding_trailing_far, #smem, mutable>
+    %0 = ttg.local_load %buffer : !ttg.memdesc<64x64xf16, #padding_trailing_far, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // Buffer 2 starts one fp16 element past 8192 elements, so every transpose
+  // address would be 2 mod 8.
+  // CHECK-LABEL: ds_transpose_indexed_past_trailing_padding
+  tt.func @ds_transpose_indexed_past_trailing_padding(%arg0: !ttg.memdesc<3x64x64xf16, #padding_trailing_far, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %c2 = arith.constant 2 : i32
+    %buffer = ttg.memdesc_index %arg0[%c2] : !ttg.memdesc<3x64x64xf16, #padding_trailing_far, #smem, mutable> -> !ttg.memdesc<64x64xf16, #padding_trailing_far, #smem, mutable>
+    %0 = ttg.local_load %buffer : !ttg.memdesc<64x64xf16, #padding_trailing_far, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // Each partition holds 2048 elements, so the pad is past one buffer and
+  // the direct load keeps its transpose reads.
+  // CHECK-LABEL: ds_transpose_partitioned_trailing_padding
+  tt.func @ds_transpose_partitioned_trailing_padding(%arg0: !ttg.memdesc<64x64xf16, #partitioned_padding_trailing, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-4: rocdl.ds.read.tr16.b64 %{{.*}} : <3> -> vector<4xf16>
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %0 = ttg.local_load %arg0 : !ttg.memdesc<64x64xf16, #partitioned_padding_trailing, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // Indexing buffer 1 advances every partition base by 2049 elements.
+  // CHECK-LABEL: ds_transpose_partitioned_indexed_trailing_padding
+  tt.func @ds_transpose_partitioned_indexed_trailing_padding(%arg0: !ttg.memdesc<2x64x64xf16, #partitioned_padding_trailing, #smem, mutable>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK: llvm.return
+    %c1 = arith.constant 1 : i32
+    %buffer = ttg.memdesc_index %arg0[%c1] : !ttg.memdesc<2x64x64xf16, #partitioned_padding_trailing, #smem, mutable> -> !ttg.memdesc<64x64xf16, #partitioned_padding_trailing, #smem, mutable>
+    %0 = ttg.local_load %buffer : !ttg.memdesc<64x64xf16, #partitioned_padding_trailing, #smem, mutable> -> tensor<64x64xf16, #blocked_16x4>
+    %ptr = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.store %ptr, %0 : tensor<64x64x!tt.ptr<f16>, #blocked_16x4>
+    tt.return
+  }
+
+  // A holds exactly 1024 bytes, so its only pad is past the last element and
+  // the packed load keeps its transpose lowering.
+  // CHECK-LABEL: ds_transpose_fp4_trailing_padding
+  tt.func @ds_transpose_fp4_trailing_padding(%arg0: !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, %arg1: !ttg.memdesc<64x16xi8, #shared1, #smem, mutable>, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-NOT: amdg.local_load_packed_transposed
+    // CHECK-NOT: builtin.unrealized_conversion_cast
+    // CHECK-COUNT-4: rocdl.ds.read.tr4.b64 %{{.*}} : <3> -> vector<2xi32>
+    // CHECK-NOT: rocdl.ds.read.tr4.b64
+    // CHECK-NOT: amdg.local_load_packed_transposed
+    // CHECK-NOT: builtin.unrealized_conversion_cast
+    // CHECK: llvm.return
+    %1 = amdg.local_load_packed_transposed %arg0 : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable> -> tensor<32x32xi8, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    %2 = amdg.local_load_packed_transposed %arg1 : !ttg.memdesc<64x16xi8, #shared1, #smem, mutable> -> tensor<32x32xi8, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 16}>>
+    %ptr1 = tt.splat %arg2 : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    %ptr2 = tt.splat %arg2 : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 16}>>
+    tt.store %ptr1, %1 : tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.store %ptr2, %2 : tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 1, parent = #mma32, kWidth = 16}>>
+    tt.return
+  }
+
+  // A full-tile reinterpret folds a zero affine offset into an aligned
+  // base, so changing only the layout order keeps the packed lowering.
+  // CHECK-LABEL: ds_transpose_fp4_reinterpreted_trailing_padding
+  tt.func @ds_transpose_fp4_reinterpreted_trailing_padding(%arg0: !ttg.memdesc<16x64xi8, #padding_fp4_trailing_reordered, #smem, mutable>, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-2: rocdl.ds.read.tr4.b64 %{{.*}} : <3> -> vector<2xi32>
+    // CHECK-NOT: rocdl.ds.read.tr4.b64
+    // CHECK: llvm.return
+    %view = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<16x64xi8, #padding_fp4_trailing_reordered, #smem, mutable> -> !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>
+    %0 = amdg.local_load_packed_transposed %view : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable> -> tensor<32x32xi8, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    %ptr = tt.splat %arg1 : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.store %ptr, %0 : tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.return
+  }
+
+  tt.func private @identity_memdesc(%arg0: !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>) -> !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable> {
+    tt.return %arg0 : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>
+  }
+
+  // A descriptor returned by a noinline identity function is as aligned as
+  // the operand every caller passes in.
+  // CHECK-LABEL: ds_transpose_fp4_returned_trailing_padding
+  tt.func @ds_transpose_fp4_returned_trailing_padding(%arg0: !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-2: rocdl.ds.read.tr4.b64 %{{.*}} : <3> -> vector<2xi32>
+    // CHECK-NOT: rocdl.ds.read.tr4.b64
+    // CHECK: llvm.return
+    %view = tt.call @identity_memdesc(%arg0) : (!ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>) -> !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>
+    %0 = amdg.local_load_packed_transposed %view : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable> -> tensor<32x32xi8, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    %ptr = tt.splat %arg1 : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.store %ptr, %0 : tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.return
+  }
+
+  // Swapping two aligned descriptors in a loop keeps both aligned. The
+  // fixpoint has to join the initial values with the backedge instead of
+  // giving up on the cycle.
+  // CHECK-LABEL: ds_transpose_fp4_loop_swapped_trailing_padding
+  tt.func @ds_transpose_fp4_loop_swapped_trailing_padding(%arg0: !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, %arg1: !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, %arg2: !tt.ptr<i8> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    // CHECK-COUNT-2: rocdl.ds.read.tr4.b64 %{{.*}} : <3> -> vector<2xi32>
+    // CHECK-NOT: rocdl.ds.read.tr4.b64
+    // CHECK: llvm.return
+    %lb = arith.constant 0 : index
+    %ub = arith.constant 4 : index
+    %step = arith.constant 1 : index
+    %results:2 = scf.for %i = %lb to %ub step %step iter_args(%a = %arg0, %b = %arg1) -> (!ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>) {
+      scf.yield %b, %a : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>, !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable>
+    }
+    %0 = amdg.local_load_packed_transposed %results#0 : !ttg.memdesc<16x64xi8, #padding_fp4_trailing, #smem, mutable> -> tensor<32x32xi8, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    %ptr = tt.splat %arg2 : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
+    tt.store %ptr, %0 : tensor<32x32x!tt.ptr<i8>, #ttg.dot_op<{opIdx = 0, parent = #mma32, kWidth = 16}>>
     tt.return
   }
 

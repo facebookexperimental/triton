@@ -29,7 +29,6 @@ namespace {
 
 enum class ShflKind : uint32_t {
   bfly = 0,
-  up = 1,
   idx = 2,
 };
 
@@ -121,12 +120,6 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     return b.bitcast(vec, val.getType());
   }
 
-  auto mod = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  Value threadId = getThreadId(rewriter, loc);
-
-  unsigned iWarpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
-  Value warpSize = b.i32_val(iWarpSize);
-  Value laneId = b.urem(threadId, warpSize);
   auto bpermute = [&](Value lane) {
     // Multiple lineId by 4. (More on permute instruction semantics:
     // https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/instinct-mi200-cdna2-instruction-set-architecture.pdf#page=180
@@ -154,7 +147,7 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     uint32_t mask = strideInt;
     if (mask == 0)
       return val;
-    assert(mask < iWarpSize &&
+    assert(mask < triton::gpu::lookupThreadsPerWarp(rewriter) &&
            "shuffle_xor expects a mask within the wave size");
 
     auto makeDppCtrl = [](DppCtrl base, uint32_t arg) {
@@ -216,14 +209,8 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
       }
       return result;
     } else {
-      return bpermute(b.xor_(laneId, b.i32_val(mask)));
+      return bpermute(b.xor_(getLaneId(rewriter, loc), b.i32_val(mask)));
     }
-  }
-  case ShflKind::up: {
-    Value mask = b.icmp_slt(laneId, i);
-    Value delta = b.sub(laneId, i);
-    Value index = b.select(mask, laneId, delta);
-    return bpermute(index);
   }
   case ShflKind::idx:
     return bpermute(i);
@@ -256,13 +243,6 @@ Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
                        ShflKind::bfly, b.i32_val(0x1f));
-}
-
-Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
-                ISAFamily isaFamily) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
-                       ShflKind::up, b.i32_val(0x0));
 }
 
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
@@ -776,17 +756,29 @@ getBufferLoadStoreCtrlBits(Operation *op, Attribute cachePolicy,
                            std::optional<triton::MemSyncScope> scope,
                            bool isLoad,
                            const mlir::triton::AMD::TargetInfo &targetInfo) {
+  const bool isGfx9 = llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
+                                         targetInfo.getISAFamily());
+  const bool isGfx12 = llvm::is_contained({ISAFamily::RDNA4, ISAFamily::CDNA5},
+                                          targetInfo.getISAFamily());
+  const bool isCDNA5 = targetInfo.getISAFamily() == ISAFamily::CDNA5;
   int32_t aux = 0;
   if (auto gfx9Policy =
           dyn_cast_if_present<triton::amdgpu::CachePolicyGfx9Attr>(
               cachePolicy)) {
-    if (!llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                            targetInfo.getISAFamily()))
+    if (!isGfx9)
       return op->emitOpError(
           "the gfx9 cache policy is only supported on CDNA3 and CDNA4");
     const int ntBit = 0b10;
     if (gfx9Policy.getNontemporal())
       aux |= ntBit;
+  } else if (auto gfx12Policy =
+                 dyn_cast_if_present<triton::amdgpu::CachePolicyGfx12Attr>(
+                     cachePolicy)) {
+    if (!isGfx12)
+      return op->emitOpError(
+          "the gfx12 cache policy is only supported on RDNA4 and CDNA5");
+    // TH[2:0] holds the temporal hint, whose values match the enum's.
+    aux |= static_cast<int32_t>(gfx12Policy.getTemporal());
   } else {
     auto cm = getCacheModifier(cachePolicy);
     if (failed(cm))
@@ -798,30 +790,42 @@ getBufferLoadStoreCtrlBits(Operation *op, Attribute cachePolicy,
       evict = policyAttr.getEvictionPolicy();
     aux = getCtrlBitsForCacheModifierOnTarget(*cm, evict, isLoad, targetInfo);
   }
-  if (scope) {
+  if (!scope)
+    return aux;
+  if (isGfx9) {
     // gfx9 encodes the scope of a non-atomic access in SC[1:0]: none = wave,
     // SC0 = workgroup, SC1 = agent, SC0|SC1 = system.
-    if (!llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                            targetInfo.getISAFamily()))
-      return op->emitOpError(
-          "scope on buffer loads and stores is only supported on CDNA3 and "
-          "CDNA4");
     const int sc0Bit = 0b1, sc1Bit = 0b10000;
     switch (*scope) {
     case triton::MemSyncScope::CTA:
-      aux |= sc0Bit;
-      break;
+      return aux | sc0Bit;
     case triton::MemSyncScope::GPU:
-      aux |= sc1Bit;
-      break;
+      return aux | sc1Bit;
     case triton::MemSyncScope::SYSTEM:
-      aux |= sc0Bit | sc1Bit;
-      break;
-    default:
-      return op->emitOpError("unsupported scope on a buffer load or store");
+      return aux | sc0Bit | sc1Bit;
     }
+  } else if (isGfx12) {
+    // gfx12 encodes it in SCOPE[4:3]: CU, SE, device or system. As in LLVM's
+    // memory model, the CU scope, the default, covers a workgroup on CDNA5,
+    // where it runs on one WGP, and on RDNA4 in CU mode. In RDNA4's WGP mode,
+    // its waves can run on both CUs of a WGP, each with its own L0 cache, so
+    // it needs the SE scope.
+    const int scopeShift = 3;
+    const int scopeSE = 1 << scopeShift, scopeDev = 2 << scopeShift,
+              scopeSys = 3 << scopeShift;
+    switch (*scope) {
+    case triton::MemSyncScope::CTA:
+      return isCDNA5 || targetInfo.isCuMode() ? aux : aux | scopeSE;
+    case triton::MemSyncScope::GPU:
+      return aux | scopeDev;
+    case triton::MemSyncScope::SYSTEM:
+      return aux | scopeSys;
+    }
+  } else {
+    return op->emitOpError("scope on buffer loads and stores is only "
+                           "supported on CDNA3, CDNA4, CDNA5 and RDNA4");
   }
-  return aux;
+  return op->emitOpError("unsupported scope on a buffer load or store");
 }
 
 Type getPointerTypeWithShape(Value basePtr, Value offset) {
@@ -1127,7 +1131,7 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
   }
 
   // For padded encodings restrict vec by the min interval
-  auto paddedEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(dstEnc);
+  auto paddedEnc = triton::gpu::getPaddedEncoding(dstEnc);
   if (paddedEnc) {
     unsigned maxAllowedVecSize = paddedEnc.getMinInterval();
     // Without scattering support, padding can only be inserted at warp
@@ -1174,7 +1178,8 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
   // Compute the blocked -> shared linear layout to check preconditions
   LinearLayout sharedLayout;
   if (paddedEnc) {
-    sharedLayout = paddedEnc.getLinearComponent();
+    sharedLayout =
+        triton::gpu::toLinearLayoutIgnoringPadding(dstAllocShape, dstEnc);
   } else {
     sharedLayout = triton::gpu::toLinearLayout(dstAllocShape, dstEnc);
 
@@ -1358,6 +1363,10 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
     // 2^120 to correct the exponent bias (f32 bias 127 - E4M3 bias 7 = 120).
     Value absVal = b.and_(fp8Val, b.i8_val(0x7F));
     Value vi32 = b.shl(b.zext(i32_ty, absVal), b.i32_val(20));
+    // S.1111.111 is the only E4M3FN NaN (the format has no infinities). Give
+    // it f32 NaN bits, which the multiply below keeps.
+    Value isNan = b.icmp_eq(vi32, b.i32_val(0x7F << 20));
+    vi32 = b.select(isNan, b.i32_val(0x7FC00000), vi32);
     Value rawF32 = b.fmul(b.bitcast(vi32, f32_ty), b.f32_val(0x1p120f));
     Value signBit =
         b.shl(b.and_(b.zext(i32_ty, fp8Val), b.i32_val(0x80)), b.i32_val(24));
@@ -1578,6 +1587,12 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
     results.push_back(b.extract_element(elements, b.i32_val(1)));
   }
   return results;
+}
+
+void addBalanceWaitsAttr(Operation *memOp) {
+  MLIRContext *ctx = memOp->getContext();
+  ROCDL::ROCDLDialect::BalanceWaitsAttrHelper(ctx).setAttr(memOp,
+                                                           UnitAttr::get(ctx));
 }
 
 } // namespace mlir::LLVM::AMD

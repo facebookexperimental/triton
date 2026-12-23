@@ -35,14 +35,12 @@ using ::mlir::triton::gpu::getThreadOrder;
 using ::mlir::triton::gpu::getTotalElemsPerThread;
 
 namespace {
-struct ReduceOpConversion
-    : public ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp> {
+struct ReduceOpConversion : public ConvertOpToLLVMPattern<triton::ReduceOp> {
 public:
   ReduceOpConversion(LLVMTypeConverter &typeConverter,
                      const TargetInfoBase &targetInfo, PatternBenefit benefit,
                      bool enableTreeReduction)
-      : ConvertTritonGPUReduceScanToLLVMPattern<triton::ReduceOp>(typeConverter,
-                                                                  benefit),
+      : ConvertOpToLLVMPattern<triton::ReduceOp>(typeConverter, benefit),
         targetInfo(targetInfo), enableTreeReduction(enableTreeReduction) {}
 
   LogicalResult
@@ -65,6 +63,40 @@ public:
 private:
   const TargetInfoBase &targetInfo;
   bool enableTreeReduction;
+
+  // Return the pointee type of the shared memory pointer for operand i.
+  Type getElementType(triton::ReduceOp op, int i) const {
+    auto ty = op.getInputTypes()[i].getElementType();
+    return getTypeConverter()->convertType(ty);
+  }
+
+  // Helper to compute the smem bases in both reductions and scans
+  SmallVector<Value> getSmemBases(triton::ReduceOp op, unsigned elems,
+                                  ConversionPatternRewriter &rewriter,
+                                  const TargetInfoBase &targetInfo) const {
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    std::vector<unsigned> indices(op.getNumOperands());
+    std::iota(indices.begin(), indices.end(), 0);
+    std::sort(indices.begin(), indices.end(), [&](unsigned i, unsigned j) {
+      return getIntOrFloatOrPtrBitWidth(op.getElementTypes()[i]) >
+             getIntOrFloatOrPtrBitWidth(op.getElementTypes()[j]);
+    });
+    std::map<unsigned, Value> indexToBase;
+    auto basePtr =
+        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
+    indexToBase[indices[0]] = basePtr;
+    for (unsigned i = 1; i < op.getNumOperands(); ++i) {
+      indexToBase[indices[i]] =
+          b.gep(basePtr.getType(), getElementType(op, indices[i - 1]),
+                indexToBase[indices[i - 1]], b.i32_val(elems));
+    }
+    SmallVector<Value> smemBases(op.getNumOperands());
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      smemBases[i] = indexToBase[i];
+    }
+    return smemBases;
+  }
 
   bool isInnerTree(triton::ReduceOp op) const {
     auto attr = op.getReductionOrderingAttr();
@@ -803,6 +835,16 @@ private:
         arity == 1 && isa_and_nonnull<arith::AddFOp>(op.getSingleCombiner()) &&
         llvm::divideCeil(axisPack, linearChunkSize) > 2;
 
+    // Extra operations in the combiner region may have observable effects.
+    bool isPureBooleanCombiner =
+        isa_and_nonnull<arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                        arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp,
+                        arith::MaxUIOp>(combinerOp) &&
+        combinerOp->getResult(0).getType().isInteger(1) &&
+        llvm::hasSingleElement(combineRegion.front().without_terminator());
+    bool usePredicateChains =
+        isPureBooleanCombiner && targetInfo.preferThreePredicateChains();
+
     // Perform the in-thread reduction.
     unsigned numOperands = accs.size();
     SmallVector<SmallVector<Value>> reduced(numOperands);
@@ -813,7 +855,10 @@ private:
         SmallVector<Value> cur(numOperands);
         for (unsigned opIdx = 0; opIdx < numOperands; ++opIdx)
           cur[opIdx] = accs[opIdx][regBase + i];
-        vals.push_back(std::move(cur));
+        if (usePredicateChains && i >= 3)
+          accumulate(loc, rewriter, combineRegion, vals[i % 3], cur);
+        else
+          vals.push_back(std::move(cur));
       }
       SmallVector<Value> acc;
       if (chunkLinearFAdd) {

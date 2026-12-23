@@ -356,6 +356,8 @@ struct ScaledUpcastFp4OpPattern
           if (toFp16) {
             results.push_back(b.fptrunc(f16_ty, mulF32));
           } else {
+            // Truncation is exact: every e2m1 value times 2^k is representable
+            // in bf16, subnormals included.
             Value mulI16 = b.trunc(
                 i16_ty, b.lshr(b.bitcast(mulF32, i32_ty), b.i32_val(16)));
             results.push_back(b.bitcast(mulI16, bf16_ty));
@@ -393,10 +395,6 @@ struct ScaledUpcastFp8OpPattern
     auto scaleVals =
         unpackUniqueTensorElements(loc, adaptor.getScale(), rewriter);
 
-    // The op verifier guarantees whole register-consecutive groups.
-    assert(inputVals.size() %
-               (targetInfo.supportsCvtPkScalePk8Upcast() ? 8 : 4) ==
-           0);
     assert(inputVals.size() == scaleVals.size());
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -406,9 +404,17 @@ struct ScaledUpcastFp8OpPattern
     // Broadcast layouts can use FP8 Block32 (opSel=0). Otherwise use Block16
     // (opSel=8) and pack lane j^16's scale into byte 1.
     bool broadcast = isScaleLane16Broadcast(upcastOp.getScale().getType());
-    if (targetInfo.supportsCvtPkScalePk8Upcast() &&
-        (broadcast ||
-         targetInfo.supportsCvtPkScalePk8Block16())) { // b32 vs b16 needed
+    bool usePk8 = targetInfo.supportsCvtPkScalePk8Upcast() &&
+                  (broadcast || targetInfo.supportsCvtPkScalePk8Block16());
+    // The op verifier guarantees whole register-consecutive groups for
+    // hardware conversion paths.
+    if (usePk8)
+      assert(inputVals.size() % 8 == 0);
+    else if (targetInfo.supportsHwScaledUpcast() &&
+             !targetInfo.supportsCvtPkScalePk8())
+      assert(inputVals.size() % 4 == 0);
+
+    if (usePk8) {
       SmallVector<Value> crossScaleVals(scaleVals.size());
       auto getCrossScale = [&](int scaleIdx) -> Value {
         if (broadcast)
@@ -473,8 +479,13 @@ struct ScaledUpcastFp8OpPattern
         if (toFp16) {
           results.push_back(b.fptrunc(f16_ty, mulF32));
         } else {
-          Value mulI16 =
-              b.trunc(i16_ty, b.lshr(b.bitcast(mulF32, i32_ty), b.i32_val(16)));
+          // Round to nearest even. Only f32 subnormal products can have nonzero
+          // low 16 bits. All possible NaN results have zero low 16 bits, so
+          // rounding cannot turn a NaN into a number.
+          Value bits = b.bitcast(mulF32, i32_ty);
+          Value lsb = b.and_(b.lshr(bits, b.i32_val(16)), b.i32_val(1));
+          Value rounded = b.add(b.add(bits, b.i32_val(0x7FFF)), lsb);
+          Value mulI16 = b.trunc(i16_ty, b.lshr(rounded, b.i32_val(16)));
           results.push_back(b.bitcast(mulI16, bf16_ty));
         }
       }

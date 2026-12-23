@@ -13,8 +13,9 @@ void registerTargetInfo();
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
-  explicit TargetInfo(std::optional<StringRef> arch, bool cuMode = false)
-      : targetFeatures(arch), cuMode(cuMode) {}
+  explicit TargetInfo(std::optional<StringRef> arch, bool cuMode = false,
+                      bool counterPadding = false)
+      : targetFeatures(arch), cuMode(cuMode), counterPadding(counterPadding) {}
 
   StringRef getArch() const { return targetFeatures.getArch(); }
   StringRef getBaseArch() const { return targetFeatures.getBaseArch(); }
@@ -66,6 +67,8 @@ public:
 
   void barrier(Location loc, RewriterBase &rewriter,
                triton::gpu::AddrSpace targets) const override;
+  void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
+                                  MemSyncScope scope) const override;
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
@@ -91,8 +94,10 @@ public:
 
   Value shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
-  Value shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                  int i) const override;
+  std::pair<Value, Value> shuffleUp(RewriterBase &rewriter, Location loc,
+                                    Value val, int delta) const override;
+  std::pair<Value, Value> shuffleDown(RewriterBase &rewriter, Location loc,
+                                      Value val, int delta) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -166,6 +171,9 @@ public:
   // Whether this target uses asyncmark/wait_asyncmark intrinsics for
   // async memory ops synchronization instead of waitcnt-based intrinsics waits.
   bool useAsyncMarks() const { return targetFeatures.useAsyncMarks(); }
+
+  // LLVM decides whether the target can honor the rocdl.balance_waits hint.
+  bool isCounterPaddingEnabled() const { return counterPadding; }
 
   bool supportsMultiCTALaunch() const {
     return targetFeatures.supportsMultiCTALaunch();
@@ -253,6 +261,7 @@ private:
 
   amdgpu::TargetFeatures targetFeatures;
   bool cuMode;
+  bool counterPadding;
 };
 } // namespace mlir::triton::AMD
 

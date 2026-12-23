@@ -304,7 +304,7 @@ def test_each_tracked_branch_gets_its_own_tabs():
         run(21, [build_ok(), tlx("t1")], event="pull_request", pr=2, branch="b"),
     ]
     page = r.page_data(runs, stamp(23), {})["branches"]
-    assert set(page) == set(r.TRACKED_BRANCHES)
+    assert list(page) == ["main", rel]
     m, rv = page["main"]["main"], page[rel]["main"]
     # A bump branch's pushes count for its line in the other tabs, but are not pushes to the branch.
     assert m["gpus"]["B200"]["verdict"] == "passing" and [p["sha"][:2] for p in m["pushes"]] == ["01", "03"]
@@ -539,22 +539,35 @@ def test_nightly_release_and_perf_events():
     }]
 
 
+def test_release_ci_callback_cannot_hide_the_main_nightly():
+    nightly = run(5, [
+        job("main / build / build", step("Build wheel", "success")),
+        job("main / publish", step("Upload", "success")),
+        job("release/3.9.x / build / build", step("Build wheel", "failure")),
+    ], event="schedule", wf="nightly-fbtriton.yml", conclusion="failure")
+    callback = run(6, [job("release/3.9.x / publish", step("Upload", "success"))], event="workflow_run",
+                   wf="nightly-fbtriton.yml")
+    release = r.nightly_view([nightly, callback], stamp(23), {})["release"]
+    assert release["conclusion"] == release["build"] == release["publish"] == "success"
+    assert release["published_7"] == release["nights_7"] == 1
+
+
 def test_records_from_before_gpu_tests_are_ignored():
     old = run(2, [job("b200 / b200-tlx-test", step(CORE, "failure", ["t1"]))], wf="b200.yml")
     v = r.page_data([push(1, tlx()), old], stamp(23), {})["branches"]["main"]
     assert sum(d["test"] for d in v["ops"]["gpu_hours"]) == 0 and len(v["main"]["pushes"]) == 1
 
 
-def sel_run(h, event, h100=True, b200=True, mi350=True, build=True, fallback=False, select="success"):
+def sel_run(h, event, h100=True, b200=True, mi350=True, mi300=True, build=True, fallback=False, select="success"):
     x = run(h, [job("select", step("Select affected GPU platforms", select), label="ubuntu-latest")], event=event)
-    x["select"] = {"h100": h100, "b200": b200, "mi350": mi350, "build": build, "fallback": fallback}
+    x["select"] = {"h100": h100, "b200": b200, "mi350": mi350, "mi300": mi300, "build": build, "fallback": fallback}
     return x
 
 
 def test_smart_trigger_counts_selection_per_trigger():
     runs = [
         sel_run(1, "pull_request", b200=False, mi350=False),
-        sel_run(2, "pull_request", h100=False, b200=False, mi350=False, build=False),
+        sel_run(2, "pull_request", h100=False, b200=False, mi350=False, mi300=False, build=False),
         sel_run(3, "pull_request", fallback=True),
         sel_run(4, "push"),
         sel_run(5, "schedule", mi350=False),
@@ -562,9 +575,10 @@ def test_smart_trigger_counts_selection_per_trigger():
     sel = r.ops_view(runs, stamp(23))["select"]
     assert len(sel["days"]) == r.OPS_DAYS
     pr = sel["days"][-1]["triggers"]["pull_request"]
+    # The fallback run tests all four GPU types, one more than the counts once had room for.
     assert pr == {
-        "runs": 3, "gpus": {"0": 1, "1": 1, "2": 0, "3": 1}, "build_skipped": 1, "fallback": 1, "per_gpu":
-        {"H100": 2, "B200": 1, "MI350": 1}
+        "runs": 3, "gpus": {"0": 1, "1": 0, "2": 1, "3": 0, "4": 1}, "build_skipped": 1, "fallback": 1, "per_gpu":
+        {"H100": 2, "B200": 1, "MI350": 1, "MI300": 2}
     }
     assert [a["kind"] for a in sel["anomalies"]] == ["fallback", "partial"]
     assert sel["anomalies"][1]["event"] == "schedule"
@@ -640,6 +654,21 @@ def lit(h, *failing, build=False, conclusion=None, branch="main"):
     return run(h, [job("LIT Tests", s, conclusion=conclusion, label="ubuntu-latest")], wf="compiler.yml", branch=branch)
 
 
+def test_release_branches_appear_only_after_their_first_ci_push():
+    runs = [
+        lit(1, branch="release/3.10.x"),
+        push(2, tlx(), branch="release/3.9.x"),
+        run(3, [], event="workflow_dispatch", branch="release/3.11.x"),
+        run(4, [], event="pull_request", branch="topic") | {"base": "release/3.12.x"},
+        push(5, tlx(), branch="scratch/meta-llvm-bump/release-3.13.x"),
+        push(6, tlx(), branch="release/3.14.x-scratch"),
+    ]
+    page = r.page_data(runs, stamp(23), {})["branches"]
+    assert list(page) == ["main", "release/3.9.x", "release/3.10.x"]
+    assert page["release/3.9.x"]["main"]["gpus"]["B200"]["verdict"] == "passing"
+    assert page["release/3.10.x"]["lit"]["verdict"] == "passing"
+
+
 def test_lit_failure_is_new_then_known_with_its_first_push():
     v = r.lit_view([lit(1), lit(2, "a.mlir"), lit(3, "a.mlir", "b.mlir")], stamp(23))
     assert v["verdict"] == "new"
@@ -686,9 +715,9 @@ def test_each_gpu_of_a_push_in_progress_shows_its_own_jobs():
     skipped = push(2, tlx(gpu="h100"), never_ran, conclusion="cancelled")
     skipped["select"] = {"h100": True, "b200": False, "mi350": False, "build": True}
     v = main([stuck, skipped])
-    assert [p["cells"]
-            for p in v["pushes"]] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "CPU": "running"},
-                                      {"H100": "pass", "B200": "norunner", "MI350": "skip", "CPU": "na"}]
+    assert [p["cells"] for p in v["pushes"]
+            ] == [{"H100": "pass", "B200": "waiting", "MI350": "running", "MI300": "running", "CPU": "running"},
+                  {"H100": "pass", "B200": "norunner", "MI350": "skip", "MI300": "na", "CPU": "na"}]
 
 
 def test_a_gpu_job_that_never_got_a_runner_keeps_its_known_failures():
@@ -805,9 +834,8 @@ def test_unavailable_gpu_does_not_hide_other_gpus_or_report_queued_jobs_as_runni
 def test_page_data_shares_concurrency_across_branches():
     runs = [push(1, span("b200", 10, 0, 10, 30)), push(2, span("b200", 10, 0, 10, 30), branch="release/3.8.x")]
     d = r.page_data(runs, stamp(23), {})
-    for b in r.TRACKED_BRANCHES:
-        assert {x["day"]: x
-                for x in d["branches"][b]["ops"]["concurrency"]["hours"]}["2026-10-12 10:00"]["B200"]["peak"] == 2
+    for branch in d["branches"].values():
+        assert {x["day"]: x for x in branch["ops"]["concurrency"]["hours"]}["2026-10-12 10:00"]["B200"]["peak"] == 2
 
 
 def test_queue_has_hourly_medians():
@@ -878,3 +906,15 @@ def test_occupancy_calls_waiting_capacity_bound_only_when_every_runner_is_busy()
     assert g["pool"][cell(10, 0)] == 2
     assert (g["wfull"][cell(10, 0)], g["wpart"][cell(10, 0)]) == (13, 0)
     assert (g["wfull"][cell(11, 0)], g["wpart"][cell(11, 0)]) == (0, 13)
+
+
+def test_a_job_cancelled_before_it_started_used_no_runner_time():
+    # A job cancelled while it waited for a runner never had one, though GitHub sets its started_at to the time it was
+    # queued. It adds no GPU hours, overall or per GPU, and the Runs charts leave out a run in which no GPU job started.
+    # Realistic break: counting the time it waited as runner time, which showed a day a pool was offline as hundreds of
+    # cancelled GPU hours.
+    never_ran = {**tlx(), "conclusion": "cancelled", "steps": [], "completed_at": "2026-10-12T05:00:00Z"}
+    stopped = {**tlx(), "conclusion": "cancelled"}
+    o = r.ops_view([push(0, never_ran, conclusion="cancelled"), push(1, stopped, conclusion="cancelled")], stamp(23))
+    for view in (o, o["by_gpu"]["B200"]):
+        assert (view["gpu_hours"][-1]["cancelled"], view["runs"][-1]["cancelled"]) == (0.2, 1)

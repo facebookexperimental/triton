@@ -1,8 +1,10 @@
 // RUN: triton-opt %s -tritongpu-coalesce='max-vec-bits=128' | FileCheck %s
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#pinned = #tlx.no_verify_layout<#tlx.user_layout<#blocked>>
 
-// CHECK: #[[$WIDE:.*]] = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// CHECK-DAG: #[[$NARROW:.*]] = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// CHECK-DAG: #[[$WIDE:.*]] = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tt.func @tlx_release
   tt.func @tlx_release(
@@ -26,5 +28,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: %[[TTG_VALUE:.*]] = tt.load %[[TTG_WIDE_PTRS]] : tensor<512x!tt.ptr<i8>, #[[$WIDE]]>
     %value = tt.load %released : tensor<512x!tt.ptr<i8>, #blocked>
     tt.return %value : tensor<512xi8, #blocked>
+  }
+
+  // CHECK-LABEL: tt.func @pinned_load
+  tt.func @pinned_load(%ptrs: tensor<512x!tt.ptr<i8>, #pinned> {tt.contiguity = 16 : i32, tt.divisibility = 4 : i32}) -> tensor<512xi8, #pinned> {
+    // CHECK: tt.load {{.*}} : tensor<512x!tt.ptr<i8>, #[[$NARROW]]>
+    %v = tt.load %ptrs : tensor<512x!tt.ptr<i8>, #pinned>
+    tt.return %v : tensor<512xi8, #pinned>
   }
 }

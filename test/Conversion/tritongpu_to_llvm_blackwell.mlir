@@ -692,8 +692,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttng.tw
   // CHECK: %[[LEADER_WARP_PRED:.+]] = llvm.and %[[IS_LEADER]], %[[WARP_PRED]] : i1
   // CHECK: %[[ELECT:.+]] = nvvm.elect.sync -> i1
   // CHECK: %[[PRED:.+]] = llvm.and %[[LEADER_WARP_PRED]], %[[ELECT]] : i1
-  // CHECK: @$0 cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta.bulk_group
-  // CHECK-SAME: "b,l,r,r,r,r,r,r" %[[PRED]],
+  // CHECK: llvm.cond_br %[[PRED]]
+  // CHECK: nvvm.cp.async.bulk.tensor.global.shared.cta {{.*}} mode = tile_scatter4
   tt.func @tma_scatter_broadcast_two_ctas(%desc: !tt.tensordesc<1x128xbf16, #shared>, %x_offsets: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %y_offset: i32, %src: !ttg.memdesc<32x128xbf16, #shared, #ttg.shared_memory, mutable>) {
     ttng.async_tma_scatter %desc[%x_offsets, %y_offset] %src : !tt.tensordesc<1x128xbf16, #shared>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared, #ttg.shared_memory, mutable>
     tt.return
@@ -1866,7 +1866,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 
   // CHECK-LABEL: @tma_gather_remote_cta
   // CHECK: nvvm.mapa
-  // CHECK: cp.async.bulk.tensor.2d.tile::gather4.cta_group::2.shared::cluster.global
+  // CHECK: nvvm.cp.async.bulk.tensor.shared.cluster.global {{.*}} mode = tile_gather4 group = cta_2 : !llvm.ptr<7>
   tt.func @tma_gather_remote_cta(%desc: !tt.tensordesc<1x64xi32, #shared>, %parent: !ttg.memdesc<256x64xi32, #shared, #smem, mutable>, %bar: !ttg.memdesc<2xi64, #barrier, #smem>, %indices: tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, %y: i32, %pred: i1) {
     %view = ttg.memdesc_subslice %parent [128, 0] : !ttg.memdesc<256x64xi32, #shared, #smem, mutable> -> !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
     ttng.async_tma_gather %desc[%indices, %y] %view, %bar, %pred : !tt.tensordesc<1x64xi32, #shared>, tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, i32, !ttg.memdesc<2xi64, #barrier, #smem>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>, i1
@@ -1915,6 +1915,125 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
     tt.return
   }
 
+}
+
+// -----
+
+// `ttg.mma_desc_offset_add` (CUDA option `mma_desc_offset_add`) with
+// `tlx.less_reg_mma`: each SMEM operand descriptor's low word is one
+// side-effecting add.s32 of the operand's base address and a per-tile
+// immediate, packed with the constant high word. The 0x7FFF
+// address mask of the default lowering is gone. Each MMA still builds its own
+// descriptors (four add.s32 for two MMAs).
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
+#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, tlx.less_reg_mma, ttg.mma_desc_offset_add = true} {
+  // CHECK-LABEL: @two_mma_desc_offset_add_less_reg
+  // CHECK-NOT: 32767
+  // CHECK: %[[A:.*]] = llvm.inline_asm has_side_effects {{.*}}"add.s32 $0, $1, $2;", "=r,r,r"
+  // CHECK-NEXT: %[[AV:.*]] = llvm.insertelement %[[A]], %{{.*}} : vector<2xi32>
+  // CHECK-NEXT: %[[AW:.*]] = llvm.insertelement %{{.*}}, %[[AV]][%{{.*}} : i32] : vector<2xi32>
+  // CHECK-NEXT: %[[ADESC:.*]] = llvm.bitcast %[[AW]] : vector<2xi32> to i64
+  // CHECK-NEXT: %[[B:.*]] = llvm.inline_asm has_side_effects {{.*}}"add.s32 $0, $1, $2;", "=r,r,r"
+  // CHECK-NEXT: %[[BV:.*]] = llvm.insertelement %[[B]], %{{.*}} : vector<2xi32>
+  // CHECK-NEXT: %[[BW:.*]] = llvm.insertelement %{{.*}}, %[[BV]][%{{.*}} : i32] : vector<2xi32>
+  // CHECK-NEXT: %[[BDESC:.*]] = llvm.bitcast %[[BW]] : vector<2xi32> to i64
+  // CHECK-NEXT: tcgen05.mma.cta_group::1.kind::f16{{.*}} %{{.*}}, %[[ADESC]], %[[BDESC]],
+  // CHECK-NOT: 32767
+  // CHECK-COUNT-2: llvm.inline_asm has_side_effects {{.*}}"add.s32 $0, $1, $2;", "=r,r,r"
+  // CHECK-NOT: 32767
+  // CHECK: tcgen05.mma.cta_group::1.kind::f16
+  // CHECK-NOT: 32767
+  // CHECK: llvm.return
+  tt.func @two_mma_desc_offset_add_less_reg(%a: !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+                       %b: !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+                       %c: !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+                       %useAcc: i1,
+                       %pred: i1,
+                       %barrier: !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>,
+                       %barrierPred: i1) {
+    ttng.tc_gen5_mma %a, %b, %c, %useAcc, %pred, %barrier[%barrierPred] {is_async} :
+       !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+       !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+       !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+       !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+    ttng.tc_gen5_mma %a, %b, %c, %useAcc, %pred, %barrier[%barrierPred] {is_async} :
+       !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+       !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+       !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+       !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+    tt.return
+  }
+}
+
+// -----
+
+// `ttg.mma_desc_offset_add` without `tlx.less_reg_mma`: the low word is a plain
+// llvm.add of the base address and the immediate, with no mask and no add.s32.
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
+#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.mma_desc_offset_add = true} {
+  // CHECK-LABEL: @mma_desc_offset_add
+  // CHECK-NOT: {{add.s32|32767}}
+  // CHECK: %[[A:.*]] = llvm.add %{{.*}}, %{{.*}} : i32
+  // CHECK-NEXT: %[[AV:.*]] = llvm.insertelement %[[A]], %{{.*}} : vector<2xi32>
+  // CHECK-NEXT: %[[AW:.*]] = llvm.insertelement %{{.*}}, %[[AV]][%{{.*}} : i32] : vector<2xi32>
+  // CHECK-NEXT: %[[ADESC:.*]] = llvm.bitcast %[[AW]] : vector<2xi32> to i64
+  // CHECK-NEXT: %[[B:.*]] = llvm.add %{{.*}}, %{{.*}} : i32
+  // CHECK-NEXT: %[[BV:.*]] = llvm.insertelement %[[B]], %{{.*}} : vector<2xi32>
+  // CHECK-NEXT: %[[BW:.*]] = llvm.insertelement %{{.*}}, %[[BV]][%{{.*}} : i32] : vector<2xi32>
+  // CHECK-NEXT: %[[BDESC:.*]] = llvm.bitcast %[[BW]] : vector<2xi32> to i64
+  // CHECK-NEXT: tcgen05.mma.cta_group::1.kind::f16{{.*}} %{{.*}}, %[[ADESC]], %[[BDESC]],
+  // CHECK-NOT: {{add.s32|32767}}
+  // CHECK: llvm.return
+  tt.func @mma_desc_offset_add(%a: !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+                       %b: !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+                       %c: !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+                       %useAcc: i1,
+                       %pred: i1,
+                       %barrier: !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>,
+                       %barrierPred: i1) {
+    ttng.tc_gen5_mma %a, %b, %c, %useAcc, %pred, %barrier[%barrierPred] {is_async} :
+       !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+       !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+       !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+       !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+    tt.return
+  }
+}
+
+// -----
+
+// Without `ttg.mma_desc_offset_add`, the default lowering masks the address
+// with 0x7FFF before adding the descriptor's constant bits.
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
+#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
+  // CHECK-LABEL: @mma_desc_masked_default
+  // CHECK: %[[MASK:.*]] = llvm.mlir.constant(32767 : i32) : i32
+  // CHECK: %[[A:.*]] = llvm.add %{{.*}}, %{{.*}} : i32
+  // CHECK-NEXT: llvm.and %[[A]], %[[MASK]] : i32
+  // CHECK: tcgen05.mma.cta_group::1.kind::f16
+  tt.func @mma_desc_masked_default(%a: !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+                       %b: !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+                       %c: !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+                       %useAcc: i1,
+                       %pred: i1,
+                       %barrier: !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>,
+                       %barrierPred: i1) {
+    ttng.tc_gen5_mma %a, %b, %c, %useAcc, %pred, %barrier[%barrierPred] {is_async} :
+       !ttg.memdesc<64x16xf16, #shared, #ttg.shared_memory>,
+       !ttg.memdesc<16x64xf16, #shared1, #ttg.shared_memory>,
+       !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+       !ttg.memdesc<1xi64, #shared2, #ttg.shared_memory>
+    tt.return
+  }
 }
 
 // -----
