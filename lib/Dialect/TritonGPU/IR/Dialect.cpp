@@ -974,6 +974,18 @@ int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
   return elems;
 }
 
+int64_t getAllocationBytes(Attribute encoding, int64_t numElems,
+                           unsigned elementBitWidth) {
+  if (auto padded = getPaddedEncoding(encoding))
+    numElems = padded.getPaddedSize({numElems});
+  int64_t bytes = numElems * elementBitWidth / 8;
+  // Each partition buffer holds one piece per group.
+  if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
+    bytes =
+        bytes / partitioned.getNumLogicalPieces() * partitioned.getNumGroups();
+  return bytes;
+}
+
 bool holdsNpotPow2AllocShape(Attribute encoding, ArrayRef<int64_t> allocShape) {
   auto tile = dropPipeliningDim(allocShape, encoding);
   SmallVector<int64_t> pow2Shape(allocShape);
