@@ -1,6 +1,4 @@
 // RUN: env TRITON_USE_META_WS=1 triton-opt %s -tritongpu-pipeline | FileCheck %s
-// XFAIL: *
-// XFAIL reason: pipeliner: needs main's warp_group_dot predication
 
 // Regression guard for the pipeliner `warp_group_dot` predication dominance
 // error (bug #42 in .llms/rules/partition-scheduler-bugs.md): predicating a
