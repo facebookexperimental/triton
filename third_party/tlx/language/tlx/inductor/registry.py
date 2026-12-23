@@ -3500,6 +3500,7 @@ _TLX_AMD_BACKEND_OPTIONS = (
     "sink_insts_to_avoid_spills",
     "regclass_priority_trumps_globalness",
     "disable_unclustered_high_rp_reschedule",
+    "combine_ds_read_b64",
     "enable_wmma_queuing",
 )
 

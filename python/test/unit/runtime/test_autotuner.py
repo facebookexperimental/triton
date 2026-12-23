@@ -126,6 +126,8 @@ def test_config_backend_options():
     linear_config = triton.Config(kwargs={}, enable_tree_reduction=False)
     dependent_two_cta_config = triton.Config(kwargs={}, allowDependentTwoCTA=True)
     packed_i32_config = triton.Config(kwargs={}, enable_nvptx_v2i32=True)
+    split_ds_config = triton.Config(kwargs={}, combine_ds_read_b64=False)
+    combined_ds_config = triton.Config(kwargs={}, combine_ds_read_b64=True)
 
     assert "enable_tree_reduction" not in default_config.all_kwargs()
     assert "enable_nvptx_v2i32" not in default_config.all_kwargs()
@@ -134,12 +136,20 @@ def test_config_backend_options():
     assert "allowDependentTwoCTA" not in default_config.all_kwargs()
     assert dependent_two_cta_config.all_kwargs()["allowDependentTwoCTA"] is True
     assert packed_i32_config.all_kwargs()["enable_nvptx_v2i32"] is True
+    assert "combine_ds_read_b64" not in default_config.all_kwargs()
+    assert split_ds_config.all_kwargs()["combine_ds_read_b64"] is False
+    assert combined_ds_config.all_kwargs()["combine_ds_read_b64"] is True
+    # Configs that differ only in this option must not collapse in the autotuner.
+    assert len({default_config, split_ds_config, combined_ds_config}) == 3
 
     amd_backend = HIPBackend(GPUTarget("hip", "gfx942", 64))
     assert amd_backend.parse_options(default_config.all_kwargs()).enable_tree_reduction is False
     assert amd_backend.parse_options(packed_i32_config.all_kwargs()).enable_nvptx_v2i32 is True
     assert amd_backend.parse_options(tree_config.all_kwargs()).enable_tree_reduction is True
     assert amd_backend.parse_options(linear_config.all_kwargs()).enable_tree_reduction is False
+    assert amd_backend.parse_options(default_config.all_kwargs()).combine_ds_read_b64 is None
+    assert amd_backend.parse_options(split_ds_config.all_kwargs()).combine_ds_read_b64 is False
+    assert amd_backend.parse_options(combined_ds_config.all_kwargs()).combine_ds_read_b64 is True
 
     h100_backend = CUDABackend(GPUTarget("cuda", 90, 32))
     blackwell_backend = CUDABackend(GPUTarget("cuda", 100, 32))
@@ -150,6 +160,7 @@ def test_config_backend_options():
     assert blackwell_backend.parse_options(dependent_two_cta_config.all_kwargs()).allowDependentTwoCTA is True
     assert blackwell_backend.parse_options(default_config.all_kwargs()).enable_nvptx_v2i32 is False
     assert blackwell_backend.parse_options(packed_i32_config.all_kwargs()).enable_nvptx_v2i32 is True
+    assert blackwell_backend.parse_options(split_ds_config.all_kwargs()).combine_ds_read_b64 is False
 
 
 def test_c_cache_fallback_forwards_autotune_config_options():
