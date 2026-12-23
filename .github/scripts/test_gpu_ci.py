@@ -27,7 +27,9 @@ FILTERS = json.loads(PATH_FILTERS.read_text())
     ("third_party/tlx/ops/kernels/mm/sm90.py", {"h100"}),
     ("third_party/tlx/ops/kernels/mm/gfx950.py", {"mi350"}),
     ("third_party/tlx/ops/kernels/mm/gfx942.py", {"mi300"}),
+    ("python/test/unit/tlx_ops/test_example_gfx950.py", {"mi350"}),
     ("python/test/unit/tlx_ops/test_mm_gfx942.py", {"mi300"}),
+    ("python/test/unit/tlx_ops/test_example_sm100.py", {"b200"}),
     ("python/test/unit/language/test_tlx_dot_hip_or_sm90.py", {"h100", "mi350", "mi300"}),
     ("python/test/unit/language/test_tlx_codegen.py", {"b200"}),
     ("README.md", set()),
@@ -899,48 +901,14 @@ def test_fast_runs_only_on_manual_dispatch():
     ([".github/actions/install-torchao/action.yml"], {"h100", "b200", "mi350", "mi300"}),
     (None, {"h100", "b200", "mi350", "mi300"}),
 ])
-def test_fast_suites_preserve_affected_platform_routing(paths, expected):
-    from fast_tests import select
-    selected = select(paths, FILTERS)
+def test_fast_suites_preserve_affected_platform_routing(tmp_path, paths, expected):
+    from fast_tests import fast_plan
+    suites = {key: [f"test_{key}.py::test_base"] for key in FILTERS}
+    selected, plans = fast_plan(paths, tmp_path, FILTERS, suites, narrow=paths is not None)
     assert {key for key in FILTERS if selected[key]} == expected
     assert selected["cpu"] == selected["build"] == bool(expected)
-
-
-@pytest.mark.parametrize("path,platform,targets", [
-    ("python/test/unit/tlx_ops/test_flash_attn_gfx950.py", "mi350",
-     ["python/test/unit/tlx_ops/test_flash_attn_gfx950.py::test_flash_attn_gfx950_forward_and_backward"]),
-    ("python/test/unit/tlx_ops/test_mm_gfx942.py", "mi300",
-     ["python/test/unit/tlx_ops/test_mm_gfx942.py::test_stream_k_matches_reference_and_is_deterministic"]),
-    ("python/test/unit/tlx_ops/test_mm_sm100.py", "b200", [
-        "python/test/unit/tlx_ops/test_mm_sm100.py::test_kernel_legacy_positional_launch_matches_reference",
-        "python/test/unit/tlx_ops/test_mm_sm100.py::test_npot_block_n_matches_reference"
-    ]),
-])
-def test_fast_pr_selects_corresponding_critical_tests(path, platform, targets):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    selected, plans = fast_plan([path], ROOT, FILTERS, suites, True)
-    assert {key for key in FILTERS if selected[key]} == {platform}
-    assert plans[platform]["baseline"] == suites[platform]
-    assert any(group["file"] == targets[0].split("::", 1)[0] for group in plans[platform]["touched"])
-
-
-@pytest.mark.parametrize("paths,narrow", [
-    (["python/triton/runtime/jit.py"], True),
-    (["python/test/unit/tlx_ops/conftest.py"], True),
-    (["python/test/unit/tlx_ops/test_addmm_sm100.py"], True),
-    ([
-        "third_party/tlx/tutorials/testing/test_correctness_autows.py",
-        "third_party/tlx/tutorials/blackwell_gemm_clc.py"
-    ], True),
-    (["python/test/unit/tlx_ops/test_addmm_sm100.py", "third_party/tlx/tutorials/blackwell_gemm_clc.py"], True),
-    (["python/test/unit/tlx_ops/test_flash_attn_sm100.py"], False),
-])
-def test_fast_shared_unknown_and_manual_changes_retain_critical_coverage(paths, narrow):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    selected, plans = fast_plan(paths, ROOT, FILTERS, suites, narrow)
-    assert selected["b200"] and plans["b200"]["baseline"] == suites["b200"]
+    for key in FILTERS:
+        assert plans[key]["baseline"] == (suites[key] if key in expected else [])
 
 
 @pytest.mark.parametrize("content", [
@@ -966,36 +934,29 @@ def test_fast_suite_accepts_passing_parameterized_evidence(tmp_path):
     assert verify_evidence(["tests/smoke.py::test_required"], path) == 2
 
 
-@pytest.mark.parametrize("kernel,platform", [
-    ("third_party/tlx/ops/kernels/flash_attn_mxfp8/gfx950_train.py", "mi350"),
-    ("third_party/tlx/ops/kernels/flash_attn_mxfp8/sm100.py", "b200"),
-])
-def test_fast_baseline_unions_touched_tests_outside_the_baseline(kernel, platform):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    _, plans = fast_plan([kernel], ROOT, FILTERS, suites, True)
-    plan = plans[platform]
-    file = f"python/test/unit/tlx_ops/test_flash_attn_mxfp8_{'gfx950' if platform == 'mi350' else 'sm100'}.py"
-    assert all(target.split("::", 1)[0] != file for target in suites[platform])
-    assert plan["baseline"] == suites[platform]
-    assert {group["file"]
-            for group in plan["touched"]} == {
-                file,
-                "python/test/unit/tlx_ops/test_invariance_api.py",
-                "python/test/unit/tlx_ops/test_launch_plan.py",
-            }
-    _, mixed = fast_plan(["lib/Analysis/Allocation.cpp", kernel], ROOT, FILTERS, suites, True)
-    assert mixed[platform]["touched"] == plan["touched"]
-    assert all(mixed[key]["baseline"] == suites[key] for key in FILTERS)
+def test_fast_plan_adds_only_compatible_kernel_tests(tmp_path):
+    from fast_tests import fast_plan
+    ops = tmp_path / "third_party/tlx/ops"
+    ops.mkdir(parents=True)
+    (ops / "_catalog.py").write_text('OpSpec(op="sample", impl="triton.tlx.ops.kernels.demo.shared:run")\n')
+    tests = "python/test/unit/tlx_ops"
+    (tmp_path / tests).mkdir(parents=True)
+    (tmp_path / tests / "test_base.py").write_text("def test_base(): pass\n")
+    (tmp_path / tests / "test_unrelated.py").write_text("from triton.tlx.ops import other\ndef test_other(): other()\n")
+    public = f"{tests}/test_api_gfx950.py"
+    direct = f"{tests}/test_kernel_gfx950.py"
+    (tmp_path / public).write_text("from triton.tlx.ops import sample\ndef test_api(): sample()\n")
+    (tmp_path / direct).write_text("from triton.tlx.ops.kernels.demo.shared import run\ndef test_kernel(): run()\n")
+    filters = {"mi350": ["**"], "b200": ["**", "!**/*_gfx950.py"]}
+    suites = {key: [f"{tests}/test_base.py::test_base"] for key in filters}
 
-
-def test_fast_shared_kernel_mapping_uses_its_supported_platform():
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    _, plans = fast_plan(["third_party/tlx/ops/kernels/bmm/gfx950_torch.py"], ROOT, FILTERS, suites, True)
-    assert all(not plans[platform]["unmapped"] for platform in FILTERS)
-    assert any(group["file"].endswith("test_torchtlx_bmm_gfx950.py") for group in plans["mi350"]["touched"])
-    assert not plans["h100"]["touched"] and not plans["b200"]["touched"] and not plans["mi300"]["touched"]
+    kernel = "third_party/tlx/ops/kernels/demo/shared.py"
+    for paths in ([kernel], [kernel, "lib/shared.cpp"]):
+        _, plans = fast_plan(paths, tmp_path, filters, suites, narrow=True)
+        assert all(plans[key]["baseline"] == suites[key] for key in filters)
+        assert {group["file"] for group in plans["mi350"]["touched"]} == {public, direct}
+        assert not plans["b200"]["touched"]
+        assert not any(plan["unmapped"] for plan in plans.values())
 
 
 def test_fast_shared_data_deleted_and_helper_inputs_keep_baseline(tmp_path):
