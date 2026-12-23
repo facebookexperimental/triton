@@ -21,7 +21,8 @@ Phase 4: Propagate users               (load users, correction, reductions)
 Phase 5: Create computation partitions (per-MMA user scheduling + dpId assignment)
 Phase 6: Schedule post-loop ops        (schedulePostLoopOps — epilogue routing)
   ─── end of getInitialSchedule ───
-Post:    propagatePartitions + optimizeSchedule + splitDataPartitionedIfOps
+Post:    propagatePartitions + schedulePtrLoadOperandChains + optimizeSchedule
+         + splitDataPartitionedIfOps
 ```
 
 ## Supported Loop Forms
@@ -95,6 +96,7 @@ Epilogue store ops are independent of these knobs — they always go to
 |------|-------|------------|
 | Blackwell FA fwd | mergeEpilogue + separateEpilogueStore | correction, gemm, load, epilogue_store, comp×2 |
 | Blackwell FA bwd | mergeEpilogueToComputation (merge_epilogue=true) | reduction, gemm, load, computation |
+| Blackwell FA bwd, dependent 2-CTA | mergeEpilogueToComputation + relay | computation(default), reduction, gemm, load, relay |
 | Blackwell flex fwd | mergeEpilogue | correction, gemm, load, comp×2 |
 | Hopper FA fwd | mergeCorrection + mergeEpilogue | load, comp×2 |
 | Simple GEMM | separateEpilogueStore | gemm, load, epilogue, epilogue_store |
@@ -109,8 +111,21 @@ accumulate, the rsqrt/normalize chain). The whole path is gated to
 are unaffected. Mechanics:
 
 - **Trigger** (`OpCategorizer::hasComputeAnchorNoMMA`): `mmas.empty()` and the
-  loop nest contains any `triton::ReduceOp`. Drives `hasComputeAnchor` in
-  `createPartitionLayout`.
+  loop nest contains any `triton::ReduceOp`, except when the loop nest also
+  contains a register `tt.dot` (an MMA that `mmas` does not track, e.g.
+  mma.sync at BLOCK_M=32) **and** a separate "epilogue" partition will be
+  created (`createsEpiloguePartition`: an EpilogueStore op, no
+  `mergeEpilogue`, no `mergeEpilogueToComputation`). In that case the
+  reduction layout would put the dot in "reduction" but the K loop carrying its
+  accumulator in "epilogue", so the anchor is off and the kernel gets the plain
+  register-GEMM layout (dot, K loop and epilogue in "epilogue"). Without an
+  epilogue partition (merge flags set, or a pointer `tt.store` epilogue) the
+  "reduction" partition holds all of it and the anchor stays on. Drives
+  `hasComputeAnchor` in `createPartitionLayout`.
+- **Register dot + TMA reduce**: a TMA reduce creates the reduction partition
+  through `hasReduction` regardless of the anchor, so with a register `tt.dot`
+  and an epilogue partition `getInitialSchedule` returns no schedule and the
+  loop is not specialized (partition-scheduler bug #48).
 - **Reduction first → index 0**: the reduction branch fires for
   `hasReduction || hasComputeAnchor`, and because it runs before the
   load/epilogue_store branches it gets index 0 (the default 4-warp group), so
@@ -123,7 +138,8 @@ are unaffected. Mechanics:
   gated step anchors in-loop epilogue store ops — the TMA store **and** its
   `async_tma_store_token_wait` — to `epilogue_store` *before* Phase 4. The
   staging `local_alloc` stays in reduction, forming the reduction→store SMEM
-  channel.
+  channel. A TMA reduce's token wait (`isReduceTokenWait`) is not anchored: it
+  stays in the partition of its reduce.
 - **Scalar-offset fixup**: before serialization, a no-MMA gated fixpoint assigns
   each still-unannotated value-producing op (e.g. `offs = i * 64`) the union of
   its partitioned users' ids (`muli` feeding both load and store gets both).
@@ -166,6 +182,12 @@ categorizeDataPartitionOps()    ← skips already-categorized ops
 
 Correction runs before DataPartition so that correction ops (accumulator
 rescaling) are not stolen by the data partition categorizer.
+
+Categorized operations retain their deterministic discovery order separately
+from the pointer-keyed category lookup map. Scheduling phases process operations
+in that discovery order; iterating the lookup map directly would make shared
+producer ownership depend on pointer hash order when multiple anchor backward
+slices reach the same index or mask chain.
 
 ### Central dpId Assignment (`collectMMABackwardSlices`)
 
@@ -261,7 +283,8 @@ created gets index 0, which becomes the "default" warp group in
    Serves as default for bwd (TMA-atomic reduce) and for no-MMA in-register
    reduction kernels. `hasComputeAnchor` is true only when `mmas.empty()` and the
    loop contains a `tt.reduce` (`OpCategorizer::hasComputeAnchorNoMMA`), so it
-   never fires for MMA kernels. Created first → index 0.
+   never fires for MMA kernels; it is also off for a register `tt.dot` when an
+   epilogue partition will be created (see the trigger above). Created first → index 0.
 3. **Gemm** — only when MMAv5 ops exist (Blackwell). Hopper `warp_group_dot`
    is not MMAv5, so no gemm partition is created for Hopper.
 4. **Load** — always.
@@ -353,6 +376,30 @@ For each unscheduled inner-loop op with a tensor result:
 Scalar integer ops (loop counters) and `scf.yield` are excluded from this
 assignment since they are loop-control ops, not data-partition computation ops.
 
+### Epilogue inputs (non-MMA loads)
+
+A TMA load that never reaches an MMA (e.g. a fused epilogue's bias or
+gradient tile) is not routed to the default partition in Phase 4. Its users
+are deferred past Phase 5 and then join the partition that combines the input
+with an accumulator: a scheduled op in the load's forward slice that is also in
+an accumulator read's forward slice (`tmem_load`, or a `warp_group_dot`
+result). Epilogue stores in that intersection (`descriptor_store`,
+`async_tma_copy_local_to_global` and its token wait) don't count, since
+Phase 3 anchors them in the epilogue store partition. If the input meets no
+such op, or meets accumulators in more than one partition (data
+partitioning), its users take the default route.
+
+With no default partition (a persistent GEMM laid out as gemm, load and
+computation), nothing places these ops before `propagatePartitions`, which
+would give them to the load partition (their only def) and hand the
+accumulator to it through shared memory. An input that meets the unplaced ops
+of exactly one accumulator instead joins that accumulator's read and its
+forward slice in a computation partition, one per accumulator; the loop's
+`scf.yield` doesn't count as meeting it. On Hopper the accumulator is a
+`warp_group_dot` result inside the K loop, whose forward slice ends at the
+inner `scf.yield`, so outer-loop epilogue inputs never meet it and this path
+doesn't apply.
+
 ### Phase 6: `schedulePostLoopOps`
 
 Schedules post-loop operations (called at the end of `getInitialSchedule`,
@@ -360,6 +407,10 @@ before `propagatePartitions`):
 
 - **Epilogue store ops** → `epilogue_store` partition (when it exists), else
   follow the same routing as regular epilogue ops.
+- **TMA reduce token waits** (`isReduceTokenWait`) → the partition of the
+  reduce whose token they consume, not `epilogue_store`. A wait placed apart
+  from its reduce makes `doCodePartition` clone the reduce into the wait's
+  partition, so the value is reduced into global memory twice.
 - **Epilogue ops** (non-store) → routing depends on tuning knobs:
   - `mergeEpilogueToComputation`: → computation[dpId] directly
   - `mergeEpilogue`: → correction (if exists) → reduction → computation[dpId]
@@ -400,6 +451,25 @@ rematerialized in any partition and should not force partition assignment.
 Clusters with empty `defPartitions` (containing only scalar ops) are also
 skipped.
 
+After schedule optimization, a scalar closure expands every scalar producer to
+the union of its consumers' partitions. This includes scalar ops that already
+have an anchor partition, such as a jagged sequence-offset `tt.load` initially
+assigned to the load task. Code specialization then clones the scalar chain in
+each consuming task instead of attempting an unsupported cross-partition scalar
+channel. The closure runs to a fixpoint so pointer arithmetic feeding a scalar
+load inherits the same task set.
+
+A backstop immediately after the closure verifies the property the closure is
+supposed to establish: every scalar producer owns at least the partitions of
+all its consumers. A violation is reported as a compile error naming the
+producer, the partitions it owns, and the consuming partition, so a scalar edge
+that escapes the closure fails here instead of crashing channel creation or
+silently dropping the value in the consuming task. It sits next to the
+accumulator-chained MMA backstop and, like it, is unreachable while the phase
+above it is intact — it exists to keep a later re-partitioning phase from
+reintroducing a scalar channel undetected. Any lit test that runs the pass
+enforces it.
+
 Cluster assignment rules:
 
 1. **Multiple def or sink partitions**: The cluster sits between multiple
@@ -412,6 +482,27 @@ Cluster assignment rules:
 3. **Single def and single sink**: Assign to the sink partition (downstream
    consumer), or to the def partition if they're the same.
 
+### `schedulePtrLoadOperandChains`
+
+A pointer `tt.load` whose (converted) result reaches an MMAv5 A/B operand
+through a `tmem_alloc`/`local_alloc` with a source is not a TMA load, so no
+phase schedules it. Left alone, task-id propagation puts the load and the
+operand alloc in the MMA's partition: a same-partition buffer that the async
+MMA reads with no barrier before the next iteration's write, and no channel
+for the TMEM planner. `schedulePtrLoadOperandChains` runs right after
+`propagatePartitions` and moves such a chain (the loads, the register ops
+between them and the alloc, and the alloc; not the address computation) to
+the partition of a `tmem_load` of the MMA's accumulator, or to the default
+partition if there is none. It only fires when the chain is fed by pointer
+loads alone (no MMA, `tmem_load`, descriptor load or `local_load` in it), no
+chain op is already scheduled or used outside the chain, and the chain is
+not nested in a region. That keeps attention kernels, whose P operand comes
+from the QK MMA, untouched.
+
+This covers SMEM operands too (a pointer-loaded B through `local_alloc`):
+left in the MMA partition, the `local_store` into the next ring slot was not
+ordered after the async MMA that still reads it.
+
 ### `optimizeSchedule`
 
 Clones cheap ops into each partition that has users. This rematerializes
@@ -420,7 +511,11 @@ cross-partition channels.
 
 **Cloneable ops**:
 - `MemDescTransOp`: metadata-only reinterpretation of shared memory layout
-- `ConvertLayoutOp`, `BroadcastOp`, `ExpandDimsOp`: cheap element rearrangement
+- `ConvertLayoutOp`, `BroadcastOp`, `ExpandDimsOp`, `MakeRangeOp`, `SplatOp`:
+  cheap element rearrangement or index construction
+- integer/index `arith` operations: cheap index and mask construction. Floating
+  point tensor arithmetic remains excluded so reductions and activation work
+  are not duplicated into multiple partitions.
 
 **Not cloned**: `LocalAllocOp`. When a shared SMEM buffer (e.g., K/V in
 Flash Attention) is consumed by ops in multiple partitions, the correct
@@ -437,12 +532,15 @@ The cloning walks in reverse post-order so that an `ExpandDimsOp` feeding a
 `ExpandDimsOp` E feeds B, then E is also cloned into P in the same pass
 (because E's user — the cloned B — is now in P).
 
-**Operand chain cloning**: After cloning a `BroadcastOp`/`ExpandDimsOp`,
+**Operand chain cloning**: After cloning any cloneable root,
 `optimizeSchedule` walks backward through the clone's operand chain and
-also clones any `ConvertLayoutOp`, `BroadcastOp`, or `ExpandDimsOp` that
-feeds it from a different partition. This handles the case where upstream
-layout passes insert a `ConvertLayoutOp` between `ExpandDimsOp` and
-`BroadcastOp` (e.g., `expand_dims -> convert_layout -> broadcast`).
+also clones cloneable producers that feed it from a different partition. This
+handles both layout chains (for example,
+`expand_dims -> convert_layout -> broadcast`) and causal-mask index chains
+such as `make_range -> addi -> expand_dims -> broadcast`. Starting the walk
+from integer arithmetic users is necessary when the broadcast itself feeds an
+unassigned mask cluster; otherwise the full broadcasted index tensor becomes a
+cross-partition SMEM channel.
 
 When a `MemDescTransOp` clone references a `LocalAllocOp` from a different
 partition (e.g., `local_alloc -> memdesc_trans -> dot`), the backward walk
