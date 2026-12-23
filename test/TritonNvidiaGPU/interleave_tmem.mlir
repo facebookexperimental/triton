@@ -858,4 +858,30 @@ tt.func @tmem_load_not_past_second_release_of_its_buffer(
   ttg.local_store %t0, %smem_buf : tensor<128x64xf16, #linear64> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
   tt.return
 }
+
+// An op whose memdesc operands only partly resolve to buffer ids must count
+// as possibly touching a guarded buffer: the MMA reads %guarded through a
+// block argument, so the arrive releasing it stays after the MMA.
+// CHECK-LABEL: @arrive_not_raised_past_partly_resolved_access
+// CHECK: ttng.tc_gen5_mma
+// CHECK-NEXT: ttng.arrive_barrier
+// TARGETED-LABEL: @arrive_not_raised_past_partly_resolved_access
+// TARGETED: ttng.tc_gen5_mma
+// TARGETED-NEXT: ttng.arrive_barrier
+tt.func @arrive_not_raised_past_partly_resolved_access(
+    %guarded: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>,
+    %other: !ttg.memdesc<128x64xf16, #shared, #smem, mutable>,
+    %acc: !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+    %bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>) {
+  %true = arith.constant true
+  %a = ttg.local_alloc {buffer.id = 3 : i32} : () -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+  %t = ttng.tmem_alloc {buffer.id = 6 : i32} : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  %v = ttng.tmem_load %t : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #linear64>
+  %x = ttg.local_load %other : !ttg.memdesc<128x64xf16, #shared, #smem, mutable> -> tensor<128x64xf16, #blocked>
+  ttng.tc_gen5_mma %a, %guarded, %acc, %true, %true : !ttg.memdesc<128x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  ttng.arrive_barrier %bar, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2>, guardedBufferIds = array<i32: 5>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  "user"(%v, %x) : (tensor<128x64xf32, #linear64>, tensor<128x64xf16, #blocked>) -> ()
+  tt.return
+}
+
 }
