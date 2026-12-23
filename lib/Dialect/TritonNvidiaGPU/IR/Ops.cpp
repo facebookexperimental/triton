@@ -487,26 +487,6 @@ LogicalResult ClusterWaitOp::verify() {
   return success();
 }
 
-// -- TwoCTAPeerGatherOp --
-LogicalResult TwoCTAPeerGatherOp::verify() {
-  auto sourceType = dyn_cast<RankedTensorType>(getSrc().getType());
-  auto resultType = dyn_cast<RankedTensorType>(getResult().getType());
-  if (!sourceType || !resultType || sourceType.getRank() != 2 ||
-      resultType.getRank() != 2)
-    return emitOpError("requires rank-two source and result tensors");
-  if (getNumCTAs() != 2)
-    return emitOpError("currently supports exactly two CTAs");
-  if (getSplitDim() < 0 || getSplitDim() >= sourceType.getRank())
-    return emitOpError("split_dim must name a source dimension");
-  if (sourceType.getShape()[getSplitDim()] % getNumCTAs() != 0)
-    return emitOpError("split dimension must be evenly divisible by num_ctas");
-  if (sourceType.getElementType() != resultType.getElementType() ||
-      sourceType.getNumElements() != resultType.getNumElements())
-    return emitOpError(
-        "source and result must preserve element type and element count");
-  return success();
-}
-
 static LogicalResult verifyClusterIsMultiCTA(Operation *op) {
   int numCTAs = triton::gpu::lookupNumCTAs(op);
   if (numCTAs <= 1)
