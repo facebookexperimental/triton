@@ -8,6 +8,7 @@
     "hopper-warp-spec-geometry-retune.md",
     "hopper-warp-spec-consumer-patterns.md",
     "hopper-warp-spec-pipeline-overlap.md",
-    "hopper-software-pipelining-sync.md"
+    "hopper-software-pipelining-sync.md",
+    "hopper-device-tma.md"
   ]
 }
