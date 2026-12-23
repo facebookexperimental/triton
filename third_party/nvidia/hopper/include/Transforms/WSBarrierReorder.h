@@ -91,15 +91,20 @@ isDisjointFromGuardedBuffers(std::optional<int> bufferId,
 
 // Buffer ids touched by a memory op: planner ids stamped on the op itself
 // (alloc results) plus ids reachable from its memdesc operands through views
-// to their allocating ops. Empty when nothing resolves (unknown).
+// to their allocating ops. Empty (unknown) when any memdesc operand does not
+// resolve: that operand may be a guarded buffer.
 inline DenseSet<int> getBufferIdsForMemoryOp(Operation *op) {
   DenseSet<int> ids;
   if (auto idAttr = op->getAttrOfType<IntegerAttr>("buffer.id"))
     ids.insert((int)idAttr.getInt());
-  for (Value operand : op->getOperands())
-    if (isa<triton::gpu::MemDescType>(operand.getType()))
-      if (auto id = getBufferIdForValue(operand))
-        ids.insert(*id);
+  for (Value operand : op->getOperands()) {
+    if (!isa<triton::gpu::MemDescType>(operand.getType()))
+      continue;
+    auto id = getBufferIdForValue(operand);
+    if (!id)
+      return {};
+    ids.insert(*id);
+  }
   return ids;
 }
 
