@@ -63,8 +63,7 @@ def NVGPUTestWSMemoryPlanner : Pass<"nvgpu-test-ws-memory-planner", "mlir::Modul
 
   let description = "This pass computes a memory configuration for autoWS";
 
-  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
-                           "mlir::triton::nvws::NVWSDialect"];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
   let options = [
     Option<"numBuffers", "num-buffers",
            "int32_t", /*default*/"0",
@@ -197,8 +196,7 @@ def NVGPUTestWSBufferAllocation : Pass<"nvgpu-test-ws-buffer-allocation", "mlir:
 
   let description = "This pass creates buffers for each async task channel.";
 
-  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
-                           "mlir::triton::nvws::NVWSDialect"];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
 }
 
 def NVGPUTestWSHoistTMEMStore : Pass<"nvgpu-test-ws-hoist-tmem-store", "mlir::ModuleOp"> {
