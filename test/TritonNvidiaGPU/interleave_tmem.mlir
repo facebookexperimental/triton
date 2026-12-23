@@ -785,6 +785,52 @@ tt.func @wait_not_moved_past_duplicate_subtile_load(
   tt.return
 }
 
+// A tmem_load may sink past an arrive barrier whose guarded set provably
+// excludes the load's buffer, even with an overlapping channel graph and no
+// ordered-region metadata. The trailing wait pins the arrive in place so the
+// load (not the arrive) is what moves. Holds in both barrier-reorder modes:
+// disjointness is a proof about this pair, not normalization.
+// CHECK-LABEL: @tmem_load_sinks_past_disjoint_guarded_arrive
+// TARGETED-LABEL: @tmem_load_sinks_past_disjoint_guarded_arrive
+tt.func @tmem_load_sinks_past_disjoint_guarded_arrive(
+    %bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %bar2: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %phase: i32) {
+  %alloc = ttng.tmem_alloc {buffer.id = 6 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+  %s0 = ttng.tmem_subslice %alloc {offset = 0 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128>
+  // CHECK: ttng.arrive_barrier
+  // CHECK-NEXT: ttng.tmem_load
+  // CHECK-NEXT: ttng.wait_barrier
+  // With normalization disabled, waits never block sinking, so the load
+  // crosses the wait as well.
+  // TARGETED: ttng.arrive_barrier
+  // TARGETED-NEXT: ttng.wait_barrier
+  // TARGETED-NEXT: ttng.tmem_load
+  %v0 = ttng.tmem_load %s0 : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x64xf32, #linear64>
+  ttng.arrive_barrier %bar, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2>, guardedBufferIds = array<i32: 0>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.wait_barrier %bar2, %phase : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  "user"(%v0) : (tensor<128x64xf32, #linear64>) -> ()
+  tt.return
+}
+
+// ... but not past an arrive that guards its own buffer: the load carries
+// the arrive as its own and the pair stays put.
+// CHECK-LABEL: @tmem_load_blocked_by_guarded_arrive
+// TARGETED-LABEL: @tmem_load_blocked_by_guarded_arrive
+tt.func @tmem_load_blocked_by_guarded_arrive(
+    %bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>) {
+  %alloc = ttng.tmem_alloc {buffer.id = 6 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+  %s0 = ttng.tmem_subslice %alloc {offset = 0 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128>
+  // CHECK: ttng.tmem_load
+  // CHECK-NEXT: ttng.arrive_barrier
+  // TARGETED: ttng.tmem_load
+  // TARGETED-NEXT: ttng.arrive_barrier
+  %v0 = ttng.tmem_load %s0 : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x64xf32, #linear64>
+  ttng.arrive_barrier %bar, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2>, guardedBufferIds = array<i32: 6>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  "user"(%v0) : (tensor<128x64xf32, #linear64>) -> ()
+  tt.return
+}
+
 // A dynamic-persistent (CLC) epilogue: barrier reordering sinks the tile-id
 // broadcast's release arrive (guards buffer 7) below the accumulator wait, to
 // between the split TMEM loads and the accumulator release (guards buffer 8).
@@ -858,4 +904,30 @@ tt.func @tmem_load_not_past_second_release_of_its_buffer(
   ttg.local_store %t0, %smem_buf : tensor<128x64xf16, #linear64> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
   tt.return
 }
+
+// An op whose memdesc operands only partly resolve to buffer ids must count
+// as possibly touching a guarded buffer: the MMA reads %guarded through a
+// block argument, so the arrive releasing it stays after the MMA.
+// CHECK-LABEL: @arrive_not_raised_past_partly_resolved_access
+// CHECK: ttng.tc_gen5_mma
+// CHECK-NEXT: ttng.arrive_barrier
+// TARGETED-LABEL: @arrive_not_raised_past_partly_resolved_access
+// TARGETED: ttng.tc_gen5_mma
+// TARGETED-NEXT: ttng.arrive_barrier
+tt.func @arrive_not_raised_past_partly_resolved_access(
+    %guarded: !ttg.memdesc<64x64xf16, #shared, #smem, mutable>,
+    %other: !ttg.memdesc<128x64xf16, #shared, #smem, mutable>,
+    %acc: !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+    %bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>) {
+  %true = arith.constant true
+  %a = ttg.local_alloc {buffer.id = 3 : i32} : () -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+  %t = ttng.tmem_alloc {buffer.id = 6 : i32} : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  %v = ttng.tmem_load %t : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #linear64>
+  %x = ttg.local_load %other : !ttg.memdesc<128x64xf16, #shared, #smem, mutable> -> tensor<128x64xf16, #blocked>
+  ttng.tc_gen5_mma %a, %guarded, %acc, %true, %true : !ttg.memdesc<128x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  ttng.arrive_barrier %bar, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2>, guardedBufferIds = array<i32: 5>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  "user"(%v, %x) : (tensor<128x64xf32, #linear64>, tensor<128x64xf16, #blocked>) -> ()
+  tt.return
+}
+
 }
