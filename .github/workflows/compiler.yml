@@ -2,7 +2,7 @@ name: Compiler LIT Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/[0-9]+.[0-9]+.x']
     paths-ignore:
       # Agent instructions and skills do not affect compiler output.
       - '.agents/**'
@@ -28,7 +28,7 @@ on:
     - cron: '15 */6 * * *'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions: read-all
@@ -55,34 +55,12 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Get LLVM info
-        id: llvm-hash
-        run: |
-          # Parse cmake/llvm-info.json with sed (no jq/python dep), matching
-          # scripts/build-llvm-project.sh and the llvm-build.yml producer.
-          HASH=$(sed -n 's/.*"llvm_hash"[[:space:]]*:[[:space:]]*"\([0-9a-f]*\)".*/\1/p' cmake/llvm-info.json)
-          BUILD=$(sed -n 's/.*"build_number"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p' cmake/llvm-info.json)
-          echo "hash=$HASH" >> "$GITHUB_OUTPUT"
-          echo "short=${HASH:0:8}" >> "$GITHUB_OUTPUT"
-          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
-
+      # Let CMake resolve the same LLVM SDK as the wheel build.
       - name: Cache LLVM
-        id: cache-llvm
         uses: actions/cache@v4
         with:
-          path: llvm-install
-          key: llvm-ubuntu-x64-${{ steps.llvm-hash.outputs.short }}-${{ steps.llvm-hash.outputs.build }}
-
-      - name: Download LLVM
-        if: steps.cache-llvm.outputs.cache-hit != 'true'
-        run: |
-          # Artifact name must include the build number (get_llvm_package_info, setup.py:241).
-          DIR="llvm-${{ steps.llvm-hash.outputs.short }}-ubuntu-x64-${{ steps.llvm-hash.outputs.build }}"
-          TARBALL="${DIR}.tar.gz"
-          curl -fsSLO "https://oaitriton.blob.core.windows.net/public/llvm-builds/${TARBALL}"
-          tar xzf "${TARBALL}"
-          mv "${DIR}" llvm-install
-          rm "${TARBALL}"
+          path: ~/.triton/llvm
+          key: llvm-lit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmake/meta-llvm-info.json') || hashFiles('cmake/llvm-info.json') }}
 
       - name: Install ccache
         run: |
@@ -105,12 +83,8 @@ jobs:
           rm -f /tmp/lit.log
           ccache --zero-stats
           python3 -m pip install cmake ninja lit
-          LLVM="$GITHUB_WORKSPACE/llvm-install"
           cmake -G Ninja -B build \
             -DTRITON_CACHE_PATH="$HOME/.triton" \
-            -DLLVM_INCLUDE_DIRS="$LLVM/include" \
-            -DLLVM_LIBRARY_DIR="$LLVM/lib" \
-            -DLLVM_SYSPATH="$LLVM" \
             -DTRITON_CODEGEN_BACKENDS="nvidia;amd;cpu" \
             -DTRITON_BUILD_UT=OFF \
             -DLLVM_EXTERNAL_LIT="$(which lit)" \

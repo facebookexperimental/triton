@@ -686,8 +686,10 @@ def test_make_tensor_descriptor_matmul(num_stages, num_ctas, BLOCK_M, BLOCK_N, B
         return
 
     if torch.cuda.get_device_capability(0)[0] >= 9:
-        assert "tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned" in kernel.asm[
-            "ptx"]
+        # The three descriptors are created back to back and share one release fence.
+        ptx = kernel.asm["ptx"]
+        assert ptx.count("fence.proxy.tensormap::generic.release.gpu;") == 1
+        assert "tensormap.cp_fenceproxy" not in ptx
     if BLOCK_M >= 64 * num_ctas and BLOCK_N >= 64 and is_hopper():
         # TODO: The use of stmatrix for Blackwell is currently not supported.
         # Only a subset of TMEM and stmatrix layout pairs are compatible, for example 16x256bx2 and m8n8x4.
@@ -1344,9 +1346,6 @@ def mxfp8_mxfp4_matmul_tma(  #
 def test_mxfp8_mxfp4_matmul_tma(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, device):
     if BLOCK_N == 256 and BLOCK_K == 256:
         NUM_STAGES = min(NUM_STAGES, 2)
-
-    if BLOCK_K < K and is_cuda() and torch.cuda.get_device_capability(0)[0] != 10:
-        pytest.skip("Currently broken on hopper")
 
     a = torch.randint(20, 40, (M, K), dtype=torch.uint8).view(torch.float8_e5m2).to(device)
 

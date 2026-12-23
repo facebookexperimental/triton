@@ -167,3 +167,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %r : tensor<128x128xf32, #mma>
   }
 }
+
+// -----
+
+// A [256, 1] row statistic on the same wgmma layout holds 8 distinct values
+// per thread, more than the threshold, so the load still sinks with its
+// broadcast.
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 128, 16]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: @sink_load_with_eight_values
+  tt.func @sink_load_with_eight_values(%row_ptrs: tensor<256x1x!tt.ptr<f32>, #mma>,
+                                       %x: tensor<256x128xf32, #mma>)
+                                       -> tensor<256x128xf32, #mma> {
+    // CHECK: %[[SQ:.*]] = arith.mulf
+    // CHECK-NEXT: %[[ROW:.*]] = tt.load %{{.*}} : tensor<256x1x!tt.ptr<f32>, #mma>
+    // CHECK-NEXT: %[[BCAST:.*]] = tt.broadcast %[[ROW]]
+    // CHECK-NEXT: arith.mulf %[[SQ]], %[[BCAST]]
+    %row = tt.load %row_ptrs : tensor<256x1x!tt.ptr<f32>, #mma>
+    %bcast = tt.broadcast %row : tensor<256x1xf32, #mma> -> tensor<256x128xf32, #mma>
+    %sq = arith.mulf %x, %x : tensor<256x128xf32, #mma>
+    %r = arith.mulf %sq, %bcast : tensor<256x128xf32, #mma>
+    tt.return %r : tensor<256x128xf32, #mma>
+  }
+}

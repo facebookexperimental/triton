@@ -298,6 +298,21 @@ public:
   }
 };
 
+/// Both allocation paths must give an MMA the same row constraints.
+void addTMemRowConstraints(Operation *op, RowIdConstraints &rowIdConstraints) {
+  auto mmaOp = dyn_cast<MMAv5OpInterface>(op);
+  if (!mmaOp ||
+      !isa<TensorMemoryEncodingAttr>(mmaOp.getA().getType().getEncoding()))
+    return;
+  // 64-row allocations must occupy the same half of each warp.
+  // 128-row allocations always start at row 0.
+  if (getTmemAllocSizes(mmaOp.getA().getType()).numRows != 64)
+    return;
+  for (Operation *lhsAlloc : getAlloc(mmaOp.getA()))
+    for (Operation *accAlloc : getAlloc(mmaOp.getAccumulator()))
+      rowIdConstraints.joinOps(lhsAlloc, accAlloc);
+}
+
 static int
 allocateTMem(Operation *parentOp,
              DenseMap<triton::nvidia_gpu::TMEMAllocOp, int> &offsets) {
@@ -309,38 +324,7 @@ allocateTMem(Operation *parentOp,
     if (auto alloc = dyn_cast<triton::nvidia_gpu::TMEMAllocOp>(op)) {
       allocs.push_back(alloc);
     }
-    if (auto mmaOp = dyn_cast<MMAv5OpInterface>(op)) {
-      if (isa<TensorMemoryEncodingAttr>(mmaOp.getA().getType().getEncoding())) {
-        TMemAllocation allocSize = getTmemAllocSizes(mmaOp.getA().getType());
-        if (allocSize.numRows == 64) {
-          // HW restriction, the A alloc and accumulator needs to be in the same
-          // rows.
-          SmallVector<Operation *> lhsAllocs = getAlloc(mmaOp.getA());
-          SmallVector<Operation *> accAllocs = getAlloc(mmaOp.getAccumulator());
-          for (Operation *lhsAlloc : lhsAllocs)
-            for (Operation *accAlloc : accAllocs)
-              rowIdConstraints.joinOps(lhsAlloc, accAlloc);
-        } else {
-          // TODO: we need to handle cases where the format is blockM and we
-          // have multiple blocks.
-
-          // Special case: 2cta_m64 has operand A (AKA LHS) where allocSize is
-          // 128 for rows but blockM is 64. We allow this case.
-          auto aTmemEnc = cast<TensorMemoryEncodingAttr>(
-              mmaOp.getA().getType().getEncoding());
-          if (aTmemEnc.getCtaMode() != TensorMemoryCTAMode::TwoCTA_LHS) {
-            assert(
-                (cast<TensorMemoryEncodingAttr>(
-                     mmaOp.getA().getType().getEncoding())
-                         .getBlockM() != 64 &&
-                 cast<TensorMemoryEncodingAttr>(
-                     mmaOp.getAccumulator().getType().getEncoding())
-                         .getBlockM() != 64) &&
-                "interleaved layout with TMEM operand is not supported yet.");
-          }
-        }
-      }
-    }
+    addTMemRowConstraints(op, rowIdConstraints);
   });
   int totalMemorySize = 0;
   MemoryBitMap memoryMap;
@@ -410,30 +394,7 @@ int allocateTMemWithInterval(
     if (auto alloc = dyn_cast<triton::nvidia_gpu::TMEMAllocOp>(op)) {
       allocs.push_back(alloc);
     }
-    if (auto mmaOp = dyn_cast<MMAv5OpInterface>(op)) {
-      if (isa<TensorMemoryEncodingAttr>(mmaOp.getA().getType().getEncoding())) {
-        TMemAllocation allocSize = getTmemAllocSizes(mmaOp.getA().getType());
-        if (allocSize.numRows == 64) {
-          // HW restriction, the A alloc and accumulator needs to be in the same
-          // rows.
-          SmallVector<Operation *> lhsAllocs = getAlloc(mmaOp.getA());
-          SmallVector<Operation *> accAllocs = getAlloc(mmaOp.getAccumulator());
-          for (Operation *lhsAlloc : lhsAllocs)
-            for (Operation *accAlloc : accAllocs)
-              rowIdConstraints.joinOps(lhsAlloc, accAlloc);
-        } else {
-          // TODO: we need to handle cases where the format is blockM and we
-          // have multiple blocks.
-          assert((cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getA().getType().getEncoding())
-                          .getBlockM() != 64 &&
-                  cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getAccumulator().getType().getEncoding())
-                          .getBlockM() != 64) &&
-                 "interleaved layout with TMEM operand is not supported yet.");
-        }
-      }
-    }
+    addTMemRowConstraints(op, rowIdConstraints);
   }
   int totalMemorySize = 0;
   MemoryBitMap memoryMap;

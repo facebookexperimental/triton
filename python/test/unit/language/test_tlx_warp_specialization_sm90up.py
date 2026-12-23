@@ -541,6 +541,48 @@ def test_async_tasks_thread_safety(device):
             assert future.result() is True
 
 
+@triton.jit
+def _share_code_kernel(x_ptr, sum_ptr, y_ptr, R: tl.constexpr, BLOCK: tl.constexpr, NUM_WARPS: tl.constexpr):
+    """Replica r of each program sums its row of x r + 1 times (a cross-warp reduction through shared memory
+    and a partition barrier each time) and copies the row through a buffer allocated in the task."""
+    pid = tl.program_id(0)
+    with tlx.async_tasks():
+        with tlx.async_task("default"):
+            pass
+        with tlx.async_task(num_warps=NUM_WARPS, replicate=R, share_code=True):
+            rep = tlx.async_task_replica_id()
+            row = (pid * R + rep) * BLOCK
+            offs = tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + row + offs)
+            acc = 0.0
+            # The replicas run different trip counts, so a barrier shared between them would hang.
+            for i in range(rep + 1):
+                acc += tl.sum(x) * (i + 1)
+            tl.store(sum_ptr + pid * R + rep, acc)
+            buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+            tlx.local_store(buf[0], x + rep)
+            y = tlx.local_load(buf[0])
+            tl.store(y_ptr + row + tl.flip(offs, 0), tl.flip(y, 0))
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Need Hopper or newer")
+@pytest.mark.parametrize("num_task_warps", [1, 2, 4])
+def test_async_task_share_code(num_task_warps, device):
+    R, BLOCK, programs = 3, 256, 4
+    torch.manual_seed(0)
+    x = torch.randn(programs * R, BLOCK, device=device)
+    sums = torch.empty(programs * R, device=device)
+    y = torch.empty_like(x)
+    kernel = _share_code_kernel[(programs, )](x, sums, y, R, BLOCK, num_task_warps, num_warps=4)
+    # One partition region, run by all replicas.
+    ttgir = kernel.asm["ttgir"]
+    assert re.search(r"partitionNumReplicas = array<i32: 3>", ttgir), ttgir
+    assert "partition1" not in ttgir
+    reps = torch.arange(R, device=device).repeat(programs)
+    torch.testing.assert_close(sums, x.sum(1) * (reps + 1) * (reps + 2) / 2, rtol=1e-4, atol=1e-3)
+    torch.testing.assert_close(y, x + reps[:, None])
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Need Hopper or newer")
 def test_async_tasks_thread_exception_isolation(device):
     """Verify that a compilation exception in one thread doesn't affect others."""

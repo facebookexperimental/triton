@@ -5,17 +5,19 @@ down rows of its ``C = H / W`` output columns. One call takes the pooled rows ``
 routing, and returns this rank's ``C`` finalized columns. All CTAs are resident at once (two per CU with at most 256
 VGPRs each above T = 2, one per CU with up to 512 registers at T <= 2):
 
-1. every CTA builds the routing tables in LDS from ``topk_ids`` (the slots sorted by expert, each expert's range, the
-   order of the experts' units), and issues the weights of its first work unit;
-2. CTAs ``0 .. 8 T - 1`` quantize one 512-value chunk of ``x`` each to MXFP4 (``moe_mxfp._mxfp4_quant``);
+1. CTAs ``0 .. 8 T - 1`` quantize one 512-value chunk of ``x`` each to MXFP4 (``moe_mxfp._mxfp4_quant``);
+2. every CTA marks the active experts from ``topk_ids`` (no sort, ``_early``) and issues the weights of its first
+   work unit (a stage-1 unit of one of the first ``ceil(G / NT1)`` active experts by id, ``NT1`` stage-1 units per
+   expert; they lead every unit order), then builds the routing tables in LDS (the slots sorted by expert, each
+   expert's range, the order of the experts' units) while those weights stream in;
 3. the expert work is cut into units of 64 weight rows x K: a stage-1 unit (expert, 32 gate + 32 up rows) makes 32
    MXFP4 mid columns of the expert's rows (by the ``mids_quant`` rule) and pushes them to every rank; a stage-2 unit
    (expert, 64 output columns) reads the expert's gathered mids and writes BF16 slot rows. A unit covers up to
    ``ROW_CAP`` of its expert's rows in 16-row blocks that all use the unit's weights from registers; an expert with
    more rows gets a second set of units for the rest. Units are dealt round-robin over the CTAs, stage 1 first, and
-   within a stage the experts with more than 16 rows first (their units take longest). A CTA issues unit ``i + 1``'s
-   K-step ``s`` right after unit ``i``'s K-step ``s`` is consumed, across the stage-1 / stage-2 boundary; the CU's
-   other CTA computes while one waits;
+   within a stage the early experts (step 2) first, then the experts with more than 16 rows (their units take
+   longest). A CTA issues unit ``i + 1``'s K-step ``s`` right after unit ``i``'s K-step ``s`` is consumed, across the
+   stage-1 / stage-2 boundary; the CU's other CTA computes while one waits;
 4. token ``t`` is finalized by one CTA with ``moe_finalize_sharded``'s math and summation order (its row and word
    layouts), so the result is bit-identical to it: the per-slot partial sums of squares over the rank's columns are
    exchanged with the other ranks, then the slots are normalized and summed in slot order.
@@ -65,6 +67,7 @@ from triton.tlx.ops.kernels.moe_mxfp.gfx950 import (_mxfp4_quant, _pack_scales, 
 
 from triton.tlx.ops._catalog import InvalidInput, UnsupportedBackward, tpmoe_mxfp4_accepts
 
+from ..._hip_ipc import HipIpcWorkspace, _check
 from ...all_reduce import gfx950 as comm
 from ..moe_finalize_sharded.gfx950 import ACCUMULATE, _sum_sq, _weighted_add, next_tag, row_layout, sq, word_layout
 
@@ -105,17 +108,45 @@ def _or(a, b):
 
 
 @triton.jit
-def _routing(ids, tab, E: tl.constexpr, S_PAD: tl.constexpr, ORDER: tl.constexpr = False, COUNT: tl.constexpr = False):
+def _early(ids_v, act, j, NE, E: tl.constexpr):
+    """The active experts by ascending id, from the routing ids alone (no sort): marks them in LDS ``act`` [2 E]
+    ([0, E]: 1 if active; [E, 2 E): their exclusive rank by id). Returns the j-th active expert (-1 if none), the id of
+    the NE-th one (E if there are at most NE), and the number of active experts. The first NE active experts by id are
+    the "early" experts: their stage-1 unit sets come first in every unit order, so CTA ``pid < NT1 NE`` knows its
+    first unit (expert j = pid / NT1, column tile pid % NT1) before the routing tables are built."""
+    tl.static_assert(E < 512, "_early packs expert ids + 1 into 9-bit fields")
+    e = tl.arange(0, E)
+    tlx.local_store(tlx.local_slice(act, [0], [E]), tl.zeros((E, ), tl.int32))
+    tlx.workgroup_barrier()
+    tlx.local_scatter(act, tl.full(ids_v.shape, 1, tl.int32), tl.minimum(ids_v, E), 0)
+    tlx.workgroup_barrier()
+    a = (tlx.local_load(tlx.local_slice(act, [0], [E])) != 0).to(tl.int32)
+    r = tl.cumsum(a, 0) - a
+    tlx.local_store(tlx.local_slice(act, [E], [E]), r)
+    on = a != 0
+    v = tl.sum(tl.where(on & (r == j), e + 1, 0) | tl.where(on & (r == NE), (e + 1) << 9, 0) | (a << 18), 0)
+    tlx.workgroup_barrier()
+    e_j = tlx.assume_uniform((v & 511) - 1)
+    thr = (v >> 9) & 511
+    e_thr = tlx.assume_uniform(tl.where(thr == 0, E, thr - 1))
+    return e_j, e_thr, tlx.assume_uniform(v >> 18)
+
+
+@triton.jit
+def _routing(ids, tab, E: tl.constexpr, S_PAD: tl.constexpr, ORDER: tl.constexpr = False, COUNT: tl.constexpr = False,
+             act=None, e_thr=None, ne=None):
     """Routing tables in LDS (one int32 buffer ``tab``): the slots sorted by (expert, slot) at [0, S_PAD), each
-    active expert's first and past-the-end sorted position at [S_PAD + e] and [S_PAD + 2 E + e], and the order of the
-    experts' unit sets at [S_PAD + 4 E + j]: the active experts in ascending order, or with ``ORDER`` the experts with
-    more than 16 slots (more than one 16-row block per unit), then those with more than ``ROW_CAP`` (their rows
-    ``ROW_CAP`` ..), then the others, each in ascending order. With ``COUNT`` (needs ``ORDER`` and E a power of two)
-    the experts are sorted by descending row count (ties by ascending id) instead of ascending id, in the tables too;
-    the groups stay the same. Returns the number of active experts, the sizes of the first two groups (0 without
-    ``ORDER``), and 1 if an expert has more rows than its units cover (2 ``ROW_CAP`` with ``ORDER``, else ``ROW_CAP``;
-    distinct ids per token never exceed it). The ids are in ``[0, E]``, E marking padding, as ``_bad_ids`` leaves
-    them."""
+    active expert's first and past-the-end sorted position at [S_PAD + e] and [S_PAD + 2 E + e], and the order of
+    the experts' unit sets at [S_PAD + 4 E + j]: the active experts in ascending order, or with ``ORDER`` the early
+    experts of ``_early`` (``ne`` of them, the active ids below ``e_thr``, by id; ``act`` holds their ranks; none
+    without ``act``), then the other experts with more than 16 slots (more than one 16-row block per unit), then
+    those with more than ``ROW_CAP`` (their rows ``ROW_CAP`` ..), then the other non-early experts, each in
+    ascending order (without ``ORDER`` the order by id puts the early experts first anyway). With ``COUNT`` (needs
+    ``ORDER`` and E a power of two) the experts are sorted by descending row count (ties by ascending id) instead of
+    ascending id, in the tables too; the groups stay the same. Returns the number of active experts, where the
+    experts with more than ``ROW_CAP`` slots start in the order and their number (0 without ``ORDER``), and 1 if an
+    expert has more rows than its units cover (2 ``ROW_CAP`` with ``ORDER``, else ``ROW_CAP``; distinct ids per
+    token never exceed it). The ids are in ``[0, E]``, E marking padding, as ``_bad_ids`` leaves them."""
     s = tl.arange(0, S_PAD)
     if COUNT:
         valid = (ids >= 0) & (ids < E)
@@ -144,16 +175,24 @@ def _routing(ids, tab, E: tl.constexpr, S_PAD: tl.constexpr, ORDER: tl.constexpr
         # An expert's slots are contiguous in sorted order: it has more than n slots iff slot s + n is still its own.
         lng = first & (tl.gather(e_s, tl.minimum(s + 16, S_PAD - 1), 0) == e_s) & (s + 16 < S_PAD)
         hot = first & (tl.gather(e_s, tl.minimum(s + _ROW_CAP_C, S_PAD - 1), 0) == e_s) & (s + _ROW_CAP_C < S_PAD)
-        # The three counts in one scan and one sum (10 bits each: at most S_PAD <= 512).
-        packed = first.to(tl.int32) | (lng.to(tl.int32) << 10) | (hot.to(tl.int32) << 20)
+        # The early experts (``_early``) first, by id; then the others' groups. The three counts of the others in one
+        # scan and one sum (10 bits each: at most S_PAD <= 512).
+        if act is None:
+            early = first & False
+            ne = 0
+        else:
+            early = first & (e_s < e_thr)
+        packed = (first & ~early).to(tl.int32) | ((lng & ~early).to(tl.int32) << 10) | (hot.to(tl.int32) << 20)
         ranks = tl.cumsum(packed, 0) - packed
         tot = tl.sum(packed, 0)
-        n_act = tot & 1023
-        n_long = (tot >> 10) & 1023
+        n_act = ne + (tot & 1023)
+        n_long = ne + ((tot >> 10) & 1023)
         n_hot = tot >> 20
         r_all = ranks & 1023
         r_lng = (ranks >> 10) & 1023
-        pos = tl.where(lng, r_lng, n_long + n_hot + r_all - r_lng)
+        pos = tl.where(lng, ne + r_lng, n_long + n_hot + r_all - r_lng)
+        if act is not None:
+            pos = tl.where(early, tlx.local_gather(act, E + tl.minimum(e_s, E - 1), 0), pos)
         dump = S_PAD + 6 * E - 1
         tlx.local_scatter(tab, e_s, tl.where(first, S_PAD + 4 * E + pos, dump), 0)
         tlx.local_scatter(tab, e_s, tl.where(hot, S_PAD + 4 * E + n_long + (ranks >> 20), dump), 0)
@@ -342,13 +381,16 @@ def _b_offsets(K: tl.constexpr):
 
 
 @triton.jit
-def _load_unit(wb, sb, ps, has, b_off, bsp_off, K: tl.constexpr):
-    """Issue one unit's 64 x K weights (K / 256 steps) and its K / 512 packed scale pairs."""
+def _load_unit(wb, sb, ps, has, b_off, bsp_off, K: tl.constexpr, LO: tl.constexpr = 0, HI: tl.constexpr = 0):
+    """Issue one unit's 64 x K weights (K / 256 steps) and its K / 512 packed scale pairs; with HI > 0 only steps
+    LO .. HI - 1 (even bounds) and their scale pairs."""
+    lo: tl.constexpr = LO
+    hi: tl.constexpr = HI if HI > 0 else K // 256
     Bt = tl.tuple([])
-    for s in tl.static_range(K // 256):
+    for s in tl.static_range(lo, hi):
         Bt += tl.tuple([tlx.buffer_load(wb + s * 2048, b_off, mask=has, cache=".cg", contiguity=16)])
     BS = tl.tuple([])
-    for p in tl.static_range(K // 512):
+    for p in tl.static_range(lo // 2, hi // 2):
         BS += tl.tuple([tlx.buffer_load(sb + p * ps, bsp_off, mask=has, cache=".cg", contiguity=4)])
     return Bt, BS
 
@@ -945,18 +987,19 @@ def _bad_ids(ids_v, S, E: tl.constexpr, S_PAD: tl.constexpr):
 # T and the rank stay runtime values (no specialization on 1 or multiples of 16): every rank, and every token count
 # that selects the same variant (S_PAD, the unit order, CTAs per CU), runs one binary.
 @triton.jit(do_not_specialize=["T", "rank"])
-def _tp_experts_kernel(
-        X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_PTRS, WORD_PTRS, EPOCH, ERR, ERR_PTRS, T, rank, eps,
-        gain, E: tl.constexpr, K: tl.constexpr, I_R: tl.constexpr, C: tl.constexpr, TOP_K: tl.constexpr,
-        TOP_K_PAD: tl.constexpr, W: tl.constexpr, S_PAD: tl.constexpr, HAS_NORM_W: tl.constexpr,
-        MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr, TRAP: tl.constexpr, FAULT: tl.constexpr, TAB: tl.constexpr,
-        MIDS_FLYDSL: tl.constexpr, FP32_ACC: tl.constexpr, ROWS2D: tl.constexpr, A_AHEAD: tl.constexpr,
-        EPOCH_COPIES: tl.constexpr, EPOCHS: tl.constexpr, ORDER: tl.constexpr, XS=None, RS_PTRS=None, BR_PTRS=None,
-        UNP_W=None, BSTREAM=None, BOUT=None, BNEW=None, POST_W=None, PRE_W=None, ALPHA=None, BETA=None, post_eps=None,
-        pre_eps=None, TAIL: tl.constexpr = False, HO: tl.constexpr = 0, M_PAD: tl.constexpr = 16,
-        POST_INPUT_SCALE: tl.constexpr = True, HAS_POST_WEIGHT: tl.constexpr = False,
-        HAS_PRE_WEIGHT: tl.constexpr = False, GATE: tl.constexpr = False, GATE_PER_CHANNEL: tl.constexpr = False,
-        PRE_NORM_BF16: tl.constexpr = False, COUNT: tl.constexpr = False, OUT_VEC: tl.constexpr = 2):
+def _tp_experts_kernel(X, IDS, WTS, W13, S13, W2, S2, NORM_W, OUT, XQ, YS, MID_PTRS, WORD_PTRS, EPOCH, ERR, ERR_PTRS, T,
+                       rank, eps, gain, E: tl.constexpr, K: tl.constexpr, I_R: tl.constexpr, C: tl.constexpr,
+                       TOP_K: tl.constexpr, TOP_K_PAD: tl.constexpr, W: tl.constexpr, S_PAD: tl.constexpr,
+                       HAS_NORM_W: tl.constexpr, MAX_SPINS: tl.constexpr, TIMEOUT: tl.constexpr, TRAP: tl.constexpr,
+                       FAULT: tl.constexpr, TAB: tl.constexpr, MIDS_FLYDSL: tl.constexpr, FP32_ACC: tl.constexpr,
+                       ROWS2D: tl.constexpr, A_AHEAD: tl.constexpr, EPOCH_COPIES: tl.constexpr, EPOCHS: tl.constexpr,
+                       ORDER: tl.constexpr, XS=None, RS_PTRS=None, BR_PTRS=None, UNP_W=None, BSTREAM=None, BOUT=None,
+                       BNEW=None, POST_W=None, PRE_W=None, ALPHA=None, BETA=None, post_eps=None, pre_eps=None,
+                       TAIL: tl.constexpr = False, HO: tl.constexpr = 0, M_PAD: tl.constexpr = 16,
+                       POST_INPUT_SCALE: tl.constexpr = True, HAS_POST_WEIGHT: tl.constexpr = False,
+                       HAS_PRE_WEIGHT: tl.constexpr = False, GATE: tl.constexpr = False,
+                       GATE_PER_CHANNEL: tl.constexpr = False, PRE_NORM_BF16: tl.constexpr = False,
+                       COUNT: tl.constexpr = False, OUT_VEC: tl.constexpr = 2, EARLY_STEPS: tl.constexpr = 8):
     failed = comm.entry_failed(ERR, _NW_C)
     pid = tl.program_id(0)
     G = tl.num_programs(0)
@@ -981,20 +1024,8 @@ def _tp_experts_kernel(
     xv2 = tl.load(X + ((pid + G) // QCH) * K + ((pid + G) % QCH) * 512 + tl.arange(0, 512), mask=pid + G < T * QCH,
                   other=0.0)
 
-    # 2. Routing layout, and the first unit's weights.
-    ids = tlx.local_alloc((TAB * 1, ), tl.int32, 1)[0]
-    n_act, n_long, n_hot, over = _routing(ids_v, ids, E, S_PAD, ORDER, COUNT)
-    if (bad | over) != 0:
-        # Every CTA of every rank sees the same ids: all skip their waits and stores, and raise code 2 at the end.
-        failed = failed | 2
-    U = (n_act + n_hot) * (NT1 + NT2)
-    b_off, bsp_off = _b_offsets(K)
-    st0, e0, nn0, _rb0 = _decode(pid, n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD, ORDER)
-    wb, sb, ps = _unit_bases(st0, e0, nn0, W13, S13, W2, S2, K, I_R, C)
-    Bt, BS = _load_unit(wb, sb, ps, pid < U, b_off, bsp_off, K)
-    tlx.amd_sched_barrier(0)
-
-    # 3. Quantize chunks pid, pid + G, ... (512 values of row qt) into tagged words of XQ row qt.
+    # 2. Quantize chunks pid, pid + G, ... (512 values of row qt) into tagged words of XQ row qt, ahead of the
+    # weights (the stores do not queue behind them).
     for qi in range(pid, T * QCH, G):
         if qi == pid + G:
             xv = xv2
@@ -1008,6 +1039,40 @@ def _tp_experts_kernel(
         tl.store(xrow + (qc * 16 + wd // 4) * 5 + wd % 4, _word(tl.reshape(_pack4(q, 1, 64), (64, )), tag))
         gi = tl.arange(0, 16)
         tl.store(xrow + (qc * 16 + gi) * 5 + 4, _word(tl.reshape(qs, (16, )).to(tl.int32), tag))
+
+    # 3. The first unit's weights: an early expert's stage-1 unit (``_early``) is known before the routing tables.
+    act = tlx.local_alloc((2 * E, ), tl.int32, 1)[0]
+    NE = (G + NT1 - 1) // NT1
+    j0 = pid // NT1
+    e_j, e_thr, n_all = _early(ids_v, act, j0, NE, E)
+    ne = tl.minimum(NE, n_all)
+    b_off, bsp_off = _b_offsets(K)
+    wb, sb, ps = _unit_bases(0, tl.maximum(e_j, 0), pid % NT1, W13, S13, W2, S2, K, I_R, C)
+    # Its first EARLY_STEPS K-steps, then the routing tables while they stream in, then the rest: issued at once, the
+    # loads back-pressure the CTA for several us and the tables would come late.
+    tl.static_assert(EARLY_STEPS % 2 == 0 and 0 < EARLY_STEPS <= K // 256,
+                     "EARLY_STEPS must be an even number of K-steps in (0, K / 256]")
+    Bt, BS = _load_unit(wb, sb, ps, j0 < ne, b_off, bsp_off, K, 0, EARLY_STEPS)
+    tlx.amd_sched_barrier(0)
+
+    # Routing layout.
+    ids = tlx.local_alloc((TAB * 1, ), tl.int32, 1)[0]
+    n_act, n_long, n_hot, over = _routing(ids_v, ids, E, S_PAD, ORDER, COUNT, act, e_thr, ne)
+    if EARLY_STEPS < K // 256:
+        tlx.amd_sched_barrier(0)
+        Bt2, BS2 = _load_unit(wb, sb, ps, j0 < ne, b_off, bsp_off, K, EARLY_STEPS, K // 256)
+        Bt = Bt + Bt2
+        BS = BS + BS2
+    if (bad | over) != 0:
+        # Every CTA of every rank sees the same ids: all skip their waits and stores, and raise code 2 at the end.
+        failed = failed | 2
+    U = (n_act + n_hot) * (NT1 + NT2)
+    if j0 >= ne:
+        # Fewer active experts than early slots: this CTA's first unit (if any) comes from the tables.
+        st0, e0, nn0, _rb0 = _decode(pid, n_act, n_long, n_hot, ids, E, NT1, NT2, S_PAD, ORDER)
+        wb, sb, ps = _unit_bases(st0, e0, nn0, W13, S13, W2, S2, K, I_R, C)
+        Bt, BS = _load_unit(wb, sb, ps, pid < U, b_off, bsp_off, K)
+    tlx.amd_sched_barrier(0)
 
     # 4. Units.
     a_data = tlx.local_alloc((16, K // 2), tl.uint8, 1, layout=_a_tile_layout(K))[0]
@@ -1266,7 +1331,7 @@ def prepare_tp_w2(w2: torch.Tensor, w2_scale: torch.Tensor):
     return _shuffle_weights(w2.contiguous()), _pack_scales(w2_scale.contiguous())
 
 
-class TpExpertsWorkspace:
+class TpExpertsWorkspace(HipIpcWorkspace):
     """Buffers of ``tpmoe_mxfp4`` for one process group: uncached local rows (the quantized input and the
     slot rows), uncached peer-mapped receive buffers (the mids and the sums of squares, two halves each), the per-CTA
     call counters, an uncached peer-mapped error word (``err``, int32: 1 after a wait gave up, 2 after routing ids
@@ -1283,10 +1348,8 @@ class TpExpertsWorkspace:
         self.rank = dist.get_rank(self.group)
         self.K, self.C = K, C
         self.row_words = K // 8 + K // 32
-        self.device = torch.device("cuda", torch.cuda.current_device())
-        self._hip = comm._hip()
-        self._owned, self._opened, self._sizes = [], [], []
-        self.closed = False
+        super().__init__(torch.device("cuda", torch.cuda.current_device()), self.rank)
+        self._sizes = []
         try:
             self._setup(C, boundary_cols)
         except BaseException:
@@ -1308,7 +1371,7 @@ class TpExpertsWorkspace:
             self.ys = comm._device_bytes(ys, MAX_SLOTS * (C // 2) * 8, self.device).view(torch.int64)
             self.epoch = torch.zeros(grid_max, dtype=torch.int32, device=self.device)
             self.err = comm._device_bytes(errs, 4, self.device).view(torch.int32)
-            comm._check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
+            _check(self._hip.hipDeviceSynchronize(), "hipDeviceSynchronize")
             # The FFN-boundary tail (``boundary=``): finalized rows (local), the unpooler partials each tile owner
             # receives, and the reduced rows every rank receives; the peer buffers in two halves.
             self.boundary_cols = boundary_cols
@@ -1324,17 +1387,17 @@ class TpExpertsWorkspace:
                 self._sentinel = [(rs, rs_bytes), (br, br_bytes)]
                 peer += [rs, br]
             self._fill_sentinel()
-            local = tuple(self._ipc(p) for p in peer)
+            local = tuple(self._ipc_handle(p) for p in peer)
         except Exception as exc:
             error = exc
         handles = self._agree(local, error)
         try:
-            self.mid_ptrs = self._open(mids, [h[0] for h in handles])
-            self.word_ptrs = self._open(words, [h[1] for h in handles])
-            self.err_ptrs = self._open(errs, [h[2] for h in handles])
+            self.mid_ptrs = self._open_peers(mids, [h[0] for h in handles])
+            self.word_ptrs = self._open_peers(words, [h[1] for h in handles])
+            self.err_ptrs = self._open_peers(errs, [h[2] for h in handles])
             if boundary_cols:
-                self.rs_ptrs = self._open(peer[3], [h[3] for h in handles])
-                self.br_ptrs = self._open(peer[4], [h[4] for h in handles])
+                self.rs_ptrs = self._open_peers(peer[3], [h[3] for h in handles])
+                self.br_ptrs = self._open_peers(peer[4], [h[4] for h in handles])
             torch.cuda.synchronize(self.device)
         except Exception as exc:
             error = exc
@@ -1355,37 +1418,16 @@ class TpExpertsWorkspace:
 
     def _fill_sentinel(self):
         for ptr, nbytes in getattr(self, "_sentinel", []):
-            comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0xFF, ctypes.c_size_t(nbytes)), "hipMemset")
+            _check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0xFF, ctypes.c_size_t(nbytes)), "hipMemset")
 
     def _alloc(self, nbytes):
-        ptr = ctypes.c_void_p()
-        comm._check(
-            self._hip.hipExtMallocWithFlags(ctypes.byref(ptr), ctypes.c_size_t(nbytes),
-                                            ctypes.c_uint(comm._HIP_DEVICE_MALLOC_UNCACHED)), "hipExtMallocWithFlags")
-        self._owned.append(ptr.value)
-        self._sizes.append((ptr.value, nbytes))
-        comm._check(self._hip.hipMemset(ptr, 0, ctypes.c_size_t(nbytes)), "hipMemset")
-        return ptr.value
+        ptr = self._uncached_alloc(nbytes)
+        self._sizes.append((ptr, nbytes))
+        return ptr
 
-    def _ipc(self, ptr):
-        handle = comm._IpcHandle()
-        comm._check(self._hip.hipIpcGetMemHandle(ctypes.byref(handle), ctypes.c_void_p(ptr)), "hipIpcGetMemHandle")
-        return bytes(handle)
-
-    def _open(self, ptr, handles):
-        ptrs = []
-        for peer, raw in enumerate(handles):
-            if peer == self.rank:
-                ptrs.append(ptr)
-                continue
-            mapped = ctypes.c_void_p()
-            comm._check(
-                self._hip.hipIpcOpenMemHandle(ctypes.byref(mapped), comm._IpcHandle.from_buffer_copy(raw),
-                                              ctypes.c_uint(comm._HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS)),
-                "hipIpcOpenMemHandle")
-            self._opened.append(mapped.value)
-            ptrs.append(mapped.value)
-        return torch.tensor(ptrs, device=self.device, dtype=torch.int64)
+    @property
+    def closed(self):
+        return self._closed
 
     def reset(self):
         """After a timeout (``err`` set): clear every buffer, counter and the error word and refill the sentinels on
@@ -1398,7 +1440,7 @@ class TpExpertsWorkspace:
         torch.cuda.synchronize(self.device)
         dist.barrier(self.group)
         for ptr, nbytes in self._sizes:
-            comm._check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0, ctypes.c_size_t(nbytes)), "hipMemset")
+            _check(self._hip.hipMemset(ctypes.c_void_p(ptr), 0, ctypes.c_size_t(nbytes)), "hipMemset")
         self._fill_sentinel()
         self.epoch.zero_()
         self.err.zero_()
@@ -1416,12 +1458,8 @@ class TpExpertsWorkspace:
         self._free()
 
     def _free(self):
-        for ptr in self._opened:
-            self._hip.hipIpcCloseMemHandle(ctypes.c_void_p(ptr))
-        for ptr in self._owned:
-            self._hip.hipFree(ctypes.c_void_p(ptr))
-        self._opened, self._owned, self._sizes = [], [], []
-        self.closed = True
+        super()._free()
+        self._sizes = []
 
 
 _LDS_PER_CU = 160 * 1024

@@ -1799,6 +1799,33 @@ def test_pinned_buffer_load_layout_correctness_gfx950(device):
     torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
 
 
+@triton.jit
+def _buffer_load_contiguity_rows_kernel(src, dst, NROWS: tl.constexpr, K: tl.constexpr, KMAIN: tl.constexpr,
+                                        BK: tl.constexpr, ROWS: tl.constexpr, CONTIG: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    rmask = rows[:, None] < NROWS
+    for c0 in tl.static_range(0, KMAIN, BK):
+        cols = c0 + tl.arange(0, BK)
+        mask = rmask & (cols[None, :] < KMAIN)
+        v = tlx.buffer_load(src, rows[:, None] * K + cols[None, :], mask=mask, other=0.0, contiguity=CONTIG)
+        tl.store(dst + rows[:, None] * KMAIN + cols[None, :], v, mask=mask)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
+@pytest.mark.parametrize("k", [1894, 1920])
+@pytest.mark.parametrize("contiguity", [1, 2, 8])
+def test_buffer_load_contiguity_hint_rows_gfx950(device, k, contiguity):
+    # A row stride of 1894 fp16 only proves 4-byte alignment, so the layout is
+    # not chosen from the axis info alone; the hint must not group registers
+    # that the layout does not keep contiguous.
+    nrows, kmain = 64, k // 8 * 8
+    src = torch.randn((nrows, k), device=device, dtype=torch.float16)
+    dst = torch.zeros((nrows, kmain), device=device, dtype=torch.float16)
+    _buffer_load_contiguity_rows_kernel[(nrows // 8, )](src, dst, nrows, k, kmain, BK=512, ROWS=8, CONTIG=contiguity,
+                                                        num_warps=4)
+    torch.testing.assert_close(dst, src[:, :kmain], atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware")
 def test_async_load_correctness(device):
     """async_load produces correct results on gfx950 hardware."""

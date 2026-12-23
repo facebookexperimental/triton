@@ -365,10 +365,13 @@ SmallVector<unsigned> getOrder(SharedEncodingTrait layout,
     return linearEnc.getOrder();
   }
   if (auto sharedLayout = dyn_cast<NVMMASharedEncodingAttr>(layout)) {
-    if (shape.size() == 1) {
-      return {0};
+    auto order = getMatrixOrder(shape.size(), /*rowMajor=*/true);
+    if (sharedLayout.getTransposed()) {
+      // Move the first layout axis to the front, skipping pipeline stages.
+      auto end = order.begin() + sharedLayout.getRank();
+      std::rotate(order.begin(), end - 1, end);
     }
-    return getMatrixOrder(shape.size(), !sharedLayout.getTransposed());
+    return order;
   }
   if (auto sharedLayout = dyn_cast<AMDRotatingSharedEncodingAttr>(layout)) {
     return llvm::to_vector(sharedLayout.getOrder());
@@ -527,25 +530,11 @@ SmallVector<unsigned> getCTAsPerCGA(Attribute layout) {
   llvm_unreachable("Unimplemented usage of getCTAsPerCGA");
 }
 
-SmallVector<unsigned> getCTASplitNum(Attribute layout) {
-  // A generic linear encoding may not have a CGA layout
-  // as having a CGA layout implies being of the form cta_layout * cga_layout
+SmallVector<unsigned> getCTASplitNum(Attribute layout,
+                                     ArrayRef<int64_t> shape) {
   auto kBlock = StringAttr::get(layout.getContext(), "block");
-  if (auto linearEnc = dyn_cast<LinearEncodingTrait>(layout)) {
-    return linearEnc.basesPerDim(kBlock, /*skipBroadcast=*/true);
-  } else if (auto sharedLinearLayout =
-                 dyn_cast<SharedLinearEncodingAttr>(layout)) {
-    return sharedLinearLayout.basesPerDim(kBlock);
-  } else if (auto sliceLayout = dyn_cast<SliceEncodingAttr>(layout)) {
-    if (auto slicedLinear = getSlicedLinearEncoding(sliceLayout))
-      return slicedLinear.basesPerDim(kBlock, /*skipBroadcast=*/true);
-    return cast<LayoutEncodingTrait>(sliceLayout)
-        .getCGALayout()
-        .getCTASplitNum();
-  } else if (auto ttgLayout = dyn_cast<LayoutEncodingTrait>(layout)) {
-    return ttgLayout.getCGALayout().getCTASplitNum();
-  }
-  llvm_unreachable("Unimplemented usage of getCTASplitNum");
+  auto ll = toLinearLayoutIgnoringPadding(shape, layout);
+  return basesPerDimImpl(ll.getBases(), kBlock, ll.getNumOutDims());
 }
 
 SmallVector<int64_t> getShapePerCTA(ArrayRef<unsigned> CTASplitNum,
@@ -566,7 +555,7 @@ SmallVector<int64_t> getShapePerCTA(ArrayRef<unsigned> CTASplitNum,
 }
 
 SmallVector<int64_t> getShapePerCTA(Attribute layout, ArrayRef<int64_t> shape) {
-  return getShapePerCTA(getCTASplitNum(layout), shape);
+  return getShapePerCTA(getCGALayout(layout).getCTASplitNum(), shape);
 }
 
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
@@ -583,8 +572,8 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   auto padded = dyn_cast<PaddedSharedEncodingAttr>(layout);
   if (!nvmma && !swizzled && !rotating && !padded)
     return fail("not an NVMMA, swizzled, rotating or padded shared encoding");
-  if (tile.size() != 2 || getNumCTAs(layout) != 1)
-    return fail("not a single-CTA rank-2 tile");
+  if (tile.size() != 1 && (tile.size() != 2 || getNumCTAs(layout) != 1))
+    return fail("not a rank-1 or single-CTA rank-2 tile");
   if (nvmma && nvmma.getFp4Padded())
     return fail("padded FP4 tiles keep the pow2 cover");
   MLIRContext *ctx = layout.getContext();
@@ -605,6 +594,32 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
     if (stride != product(tile) &&
         stride % *llvm::max_element(padded.getIntervals()) != 0)
       return fail("an odd offset digit is not on a padding interval");
+    return ll;
+  }
+  if (tile.size() == 1) {
+    // A CTA split of the array leaves the offsets short of the cover.
+    SmallVector<int64_t> cover = {int64_t(llvm::PowerOf2Ceil(tile[0]))};
+    FailureOr<LinearLayout> ll = failure();
+    if (!nvmma)
+      ll = cast<SharedEncodingTrait>(layout).toLinearLayout(cover);
+    else if (nvmma.getSwizzlingByteWidth() == 0)
+      ll = nvmmaSharedToLinearLayout(cover, nvmma, TMAMode::Tiled,
+                                     /*disableSwizzle=*/false,
+                                     /*emitErrors=*/false);
+    if (failed(ll))
+      return fail("the pow2 cover has no rank-1 layout");
+    auto kDim = StringAttr::get(ctx, "dim0");
+    int64_t width = tile[0] & -tile[0];
+    int boxBits = llvm::Log2_64(width);
+    int offsetBits = boxBits + llvm::Log2_64(cover[0] / width);
+    bool dense = ll->getInDimSizeLog2(kOffset) == offsetBits;
+    for (int i = 0; dense && i < offsetBits; ++i) {
+      int64_t basis = ll->getBasis(kOffset, i, kDim);
+      dense = i < boxBits ? basis < width : basis == width << (i - boxBits);
+    }
+    if (!dense)
+      return fail("the pow2 layout does not hold the array in its leading "
+                  "offsets");
     return ll;
   }
   SmallVector<unsigned> order =
@@ -757,12 +772,38 @@ SmallVector<int64_t> getAllocationShapePerCTA(Type type) {
                                   tensorType.getShape());
 }
 
+// Declared CTA splits without building a linear layout. The free shape-aware
+// getCTASplitNum linearizes the layout and fatals on shapes with no valid
+// linearization, so a verifier guard running on unverified types must not
+// call it. Declared splits are also exactly what this guard needs: whether
+// the layout splits an extent across CTAs at all.
+static SmallVector<unsigned> getDeclaredCTASplitNum(Attribute layout) {
+  auto kBlock = StringAttr::get(layout.getContext(), "block");
+  if (auto linearEnc = dyn_cast<LinearEncodingTrait>(layout)) {
+    return linearEnc.basesPerDim(kBlock, /*skipBroadcast=*/true);
+  } else if (auto sharedLinearLayout =
+                 dyn_cast<SharedLinearEncodingAttr>(layout)) {
+    return sharedLinearLayout.basesPerDim(kBlock);
+  } else if (auto sliceLayout = dyn_cast<SliceEncodingAttr>(layout)) {
+    if (auto slicedLinear = getSlicedLinearEncoding(sliceLayout))
+      return slicedLinear.basesPerDim(kBlock, /*skipBroadcast=*/true);
+    return cast<LayoutEncodingTrait>(sliceLayout)
+        .getCGALayout()
+        .getCTASplitNum();
+  } else if (auto ttgLayout = dyn_cast<LayoutEncodingTrait>(layout)) {
+    return ttgLayout.getCGALayout().getCTASplitNum();
+  }
+  llvm_unreachable("Unimplemented usage of getDeclaredCTASplitNum");
+}
+
 // The layout of an NPOT extent is built on its pow2 alloc shape, so a CTA
 // split of that extent would not give each CTA getShapePerCTA rows. After
 // MemDescType::verify only a shared first dimension can be NPOT.
 static bool hasNpotSharedCtaSplit(Attribute layout,
                                   ArrayRef<int64_t> allocShape) {
-  SmallVector<unsigned> ctaSplit = getCTASplitNum(layout);
+  // Declared splits only: the shape-aware free function would fatal here on
+  // unverified layouts with no valid linearization (see above).
+  SmallVector<unsigned> ctaSplit = getDeclaredCTASplitNum(layout);
   return llvm::any_of(llvm::zip(ctaSplit, allocShape), [](auto splitAndExtent) {
     auto [split, extent] = splitAndExtent;
     return split > 1 && !llvm::isPowerOf2_64(extent);
@@ -773,10 +814,23 @@ bool isNpotPow2AllocView(MemDescType memDescTy) {
   return isNpotPow2AllocView(memDescTy.getEncoding(), memDescTy.getShape());
 }
 
+bool isPow2ViewOfNpotAlloc(Attribute layout, ArrayRef<int64_t> shape,
+                           ArrayRef<int64_t> allocShape) {
+  return isa<SharedEncodingTrait>(layout) &&
+         !isNpotPow2AllocView(layout, shape) &&
+         (isNpotPow2AllocView(layout, allocShape) ||
+          getRadix2AccessUnsupportedReason(layout, shape, allocShape));
+}
+
+bool isPow2ViewOfNpotAlloc(MemDescType memDescTy) {
+  return isPow2ViewOfNpotAlloc(memDescTy.getEncoding(), memDescTy.getShape(),
+                               memDescTy.getAllocShape());
+}
+
 LogicalResult verifyNpotPow2AllocViewOperands(Operation *op) {
   for (Value operand : op->getOperands())
     if (auto type = dyn_cast<MemDescType>(operand.getType());
-        type && isNpotPow2AllocView(type))
+        type && (isNpotPow2AllocView(type) || isPow2ViewOfNpotAlloc(type)))
       return op->emitOpError("NPOT memdesc pow2 alloc view on this "
                              "consumer is not yet supported");
   return success();
@@ -827,6 +881,67 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
   return success();
 }
 
+// Whether an NPOT extent's pow2 cover spans its alloc extent, as mixed-radix
+// addressing requires: memdesc_subslice aligns static origins to the extent's
+// pow2 part, and each coordinate step up to the source size moves one bit.
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize) {
+  return llvm::isPowerOf2_64(size) ||
+         llvm::PowerOf2Ceil(size) >= static_cast<uint64_t>(allocSize);
+}
+
+// Mixed-radix lowerings address runs through the buffer's pow2 alloc layout, so
+// it must have no padding or partitions. A run is vetted only up to each
+// extent's pow2 cover, so the cover must reach the alloc extent.
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                     ArrayRef<int64_t> allocShape,
+                                     bool allowViews) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (isa<PaddedSharedEncodingAttr, PartitionedSharedEncodingAttr>(layout))
+    return std::string("NPOT mixed-radix access to a padded or partitioned "
+                       "buffer is not yet supported");
+  if (shape != allocShape && !allowViews)
+    return std::string(
+        "NPOT mixed-radix access to a partial buffer view is not yet "
+        "supported");
+  for (auto [size, allocSize] : llvm::zip_equal(shape, allocShape))
+    if (!npotExtentSpansAlloc(size, allocSize))
+      return std::string(
+          "NPOT mixed-radix access to a view with an NPOT subslice "
+          "extent is not yet supported");
+  return std::nullopt;
+}
+
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
+  return getMixedRadixBufferUnsupportedReason(
+      type.getEncoding(), type.getShape(), type.getAllocShape(), allowViews);
+}
+
+// The radix-2 path (lowerLocalLdSt, lowerLdStMatrix) XORs in a view's origin.
+// Accesses to a mixed-radix allocation must add the logical origin instead.
+std::optional<std::string>
+getRadix2AccessUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                 ArrayRef<int64_t> allocShape) {
+  shape = dropPipeliningDim(shape, layout);
+  allocShape = dropPipeliningDim(allocShape, layout);
+  if (!triton::tools::isNpotAllowed() || shape == allocShape ||
+      !llvm::all_of(shape, llvm::isPowerOf2_64) ||
+      llvm::all_of(allocShape, llvm::isPowerOf2_64))
+    return std::nullopt;
+  FailureOr<LinearLayout> dense = getNpotDenseSharedLayout(layout, allocShape);
+  if (succeeded(dense) && !dense->isRadix2())
+    return std::string("NPOT radix-2 access to a view of a buffer with a "
+                       "mixed-radix layout is not yet supported");
+  return std::nullopt;
+}
+
+std::optional<std::string> getRadix2AccessUnsupportedReason(MemDescType type) {
+  return getRadix2AccessUnsupportedReason(type.getEncoding(), type.getShape(),
+                                          type.getAllocShape());
+}
+
 int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
                            ArrayRef<int64_t> allocShape) {
   assert(isa<SharedEncodingTrait>(encoding) &&
@@ -857,6 +972,18 @@ int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
   if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
     elems *= partitioned.getNumPartitions();
   return elems;
+}
+
+int64_t getAllocationBytes(Attribute encoding, int64_t numElems,
+                           unsigned elementBitWidth) {
+  if (auto padded = getPaddedEncoding(encoding))
+    numElems = padded.getPaddedSize({numElems});
+  int64_t bytes = numElems * elementBitWidth / 8;
+  // Each partition buffer holds one piece per group.
+  if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
+    bytes =
+        bytes / partitioned.getNumLogicalPieces() * partitioned.getNumGroups();
+  return bytes;
 }
 
 bool holdsNpotPow2AllocShape(Attribute encoding, ArrayRef<int64_t> allocShape) {
@@ -1206,8 +1333,11 @@ int32_t getMixedRadixSharedRun(const LinearLayout &regLayout,
             regLayout.getBasisContribution(inDim, pos, outDim).binary);
       rest.push_back(offsetOf(binary));
     }
-  for (auto [i, size] : llvm::enumerate(regLayout.getOutDimSizes()))
-    for (int32_t bit = LinearLayout::twoPartOf(size); bit < size; bit *= 2) {
+  // A view origin is a multiple of each extent's pow2 part and can set any
+  // coordinate bit up to the allocation's extent, toOffset's input size.
+  for (auto [i, dim] : llvm::enumerate(regLayout.getOutDimNames()))
+    for (int32_t bit = LinearLayout::twoPartOf(regLayout.getOutDimSize(dim));
+         bit < toOffset.getInDimSize(dim); bit *= 2) {
       SmallVector<int32_t> coords(regLayout.getNumOutDims(), 0);
       coords[i] = bit;
       rest.push_back(offsetOf(coords));
@@ -2446,6 +2576,10 @@ LogicalResult AMDMfmaEncodingAttr::verify(
   if (!(elementBitWidth == 32 || elementBitWidth == 64))
     return emitError() << "elementBitWidth must be 32 or 64";
 
+  if (!llvm::all_of(tilesPerWarp, llvm::isPowerOf2_32))
+    return emitError()
+           << "every element in tilesPerWarp must be a power of two";
+
   return success();
 }
 
@@ -3034,14 +3168,18 @@ Attribute PaddedSharedEncodingAttr::parse(AsmParser &parser, Type type) {
   // Assume it's the first variant if offset or block is defined
   if (attrList.contains("offset") || attrList.contains("block")) {
     std::vector<std::string> inDimNames = {"offset", "block"};
+    bool allowMetadata = triton::tools::isNpotAllowed();
     // Error out on additional attribute names
     for (const NamedAttribute &attr : attrList) {
-      if (!llvm::is_contained(inDimNames, attr.getName())) {
+      if (!llvm::is_contained(inDimNames, attr.getName()) &&
+          !(allowMetadata && (attr.getName() == "inputRadices" ||
+                              attr.getName() == "outDimSizes"))) {
         parser.emitError(parser.getCurrentLocation(), "Unexpected attribute ")
             << attr.getName() << " found";
       }
     }
-    maybeLL = parseLinearLayout(attrList, parser, inDimNames);
+    maybeLL = parseLinearLayout(attrList, parser, inDimNames,
+                                /*serializedRank=*/0, /*allowMetadata=*/true);
   } else {
     // Parse the second form
     SmallVector<unsigned> order;
@@ -3063,6 +3201,18 @@ Attribute PaddedSharedEncodingAttr::parse(AsmParser &parser, Type type) {
     if (order.size() != shape.size()) {
       parser.emitError(parser.getCurrentLocation(),
                        "Mismatch of shape and order ranks in padded layout");
+      return {};
+    }
+
+    // The identity below is only built on power-of-two extents (an NPOT tile
+    // takes the encoding of its pow2 alloc shape); reject before it asserts.
+    // Flag off keeps upstream's behaviour.
+    if (triton::tools::isNpotAllowed() &&
+        !llvm::all_of(shape, llvm::isPowerOf2_32)) {
+      parser.emitError(parser.getCurrentLocation(),
+                       "padded layout shape must be a power of two in every "
+                       "dimension; got [")
+          << ArrayRef(shape) << "]";
       return {};
     }
 
@@ -3112,7 +3262,7 @@ void PaddedSharedEncodingAttr::print(AsmPrinter &printer) const {
                               .transposeOuts(to_vector(ll.getOutDimNames()));
   auto offsetLayout = ll.sublayout({kOffset}, to_vector(ll.getOutDimNames()));
 
-  if (hasEmptyBlock && offsetLayout == identity) {
+  if (hasEmptyBlock && ll.isRadix2() && offsetLayout == identity) {
     printer << "order = [" << ArrayRef(getOrder()) << "], shape = ["
             << ArrayRef(shape) << "]";
   } else {
@@ -3196,6 +3346,14 @@ LogicalResult PaddedSharedEncodingAttr::verify(
       return emitError() << "Each offset basis must be 0 or a power of two.";
     }
   }
+
+  auto kBlock = StringAttr::get(ctx, "block");
+  if (triton::tools::isNpotAllowed() && !ll.isRadix2() &&
+      ll.getInDimSize(kBlock) > 1)
+    return emitError()
+           << "mixed-radix padded shared layouts require a single CTA";
+  if (!ll.removeZeroBasesAlongDim(kBlock).isInjective())
+    return emitError() << "Broadcasting across CTAs requires zero block bases.";
 
   return success();
 }
@@ -4524,17 +4682,11 @@ struct TritonGPUInferLayoutInterface
   LogicalResult
   inferReshapeOpEncoding(ArrayRef<int64_t> srcShape, Attribute srcEnc,
                          ArrayRef<int64_t> dstShape, Attribute &dstEnc,
-                         bool allowReorder,
                          std::optional<Location> loc) const override {
     if (product(srcShape) != product(dstShape)) {
       return emitOptionalError(loc, "numel of dst shape does not match "
                                     "numel of src shape");
     }
-    // If allowReorder is true, there are multiple valid encodings. Prefer the
-    // hint if it is set and valid.
-    if (allowReorder && dstEnc)
-      if (!isExpensiveView(srcShape, srcEnc, dstShape, dstEnc))
-        return success();
     auto result =
         inferReshapeOpLegacyEncoding(srcShape, srcEnc, dstShape, dstEnc);
     if (succeeded(result)) {
@@ -4837,6 +4989,12 @@ getExactNpotLayout(RankedTensorType type,
         llvm::all_of(shape, llvm::isPowerOf2_64) ||
         !distributed.hasMixedRadixLayout())
       return failure();
+    // An MMAv3 accumulator's warps form whole warpgroups along M,
+    // so a partial warpgroup there has no layout the producer makes.
+    if (auto mma = dyn_cast<NvidiaMmaEncodingAttr>(layout);
+        mma && mma.getVersionMajor() == 3 && mma.getWarpsPerCTA().size() == 2 &&
+        mma.getWarpsPerCTA()[0] % 4 != 0)
+      return failure();
     encoded = distributed.toLinearLayout(shape);
   }
   if (!encoded.hasNonPow2OutDim())
@@ -4972,6 +5130,14 @@ struct TritonGPUVerifyTensorLayoutInterface
       return makeErr() << "Encoding not compatible with LinearEncodingAttr "
                        << "(e.g., swizzled warp bases or non-injective layout) "
                        << "is not supported on " << op->getName() << ".";
+    }
+    // Only the AMD backend supports generic linear encodings.
+    if (isGenericLinearEncoding(layout)) {
+      auto target = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+          AttrTargetName);
+      if (target && !target.getValue().starts_with("hip:"))
+        return makeErr() << "Distributed layouts on non AMD targets should be "
+                         << "permutation matrices with zero columns.";
     }
     if (!hasExactNpotLayout(rankedTy) &&
         llvm::any_of(rankedTy.getShape(),
@@ -5474,10 +5640,10 @@ triton::gpu::getNpotLayoutUnsupportedReason(OperationName name,
 // Checks every exact mixed-radix value `op` uses or defines. A convert is
 // accepted iff its plan is supported.
 static LogicalResult verifyExactNpotLayouts(Operation *op) {
-  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
-    RankedTensorType srcTy = cvt.getSrc().getType(), dstTy = cvt.getType();
-    // Planning builds both layouts, and toLinearLayout can assert at an NPOT
-    // shape on anything but an exact mixed-radix layout.
+  // Planning builds both layouts, and toLinearLayout can assert at an NPOT
+  // shape on anything but an exact mixed-radix layout.
+  auto checkConversion = [&](RankedTensorType srcTy,
+                             RankedTensorType dstTy) -> LogicalResult {
     if ((hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
         (!hasExactNpotLayout(srcTy) || !hasExactNpotLayout(dstTy)))
       return op->emitError(
@@ -5486,6 +5652,25 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
     auto plan = getMixedRadixConversionPlan(srcTy, dstTy);
     if (plan && !plan->supported())
       return op->emitError(*plan->unsupportedReason);
+    return success();
+  };
+  if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
+    if (failed(checkConversion(cvt.getSrc().getType(), cvt.getType())))
+      return failure();
+  } else if (op->hasTrait<OpTrait::MixedRadixLayoutTrait>() &&
+             op->hasTrait<OpTrait::SameOperandsAndResultShape>() &&
+             op->getNumOperands() == 1 && op->getNumResults() == 1) {
+    // A layout anchor forwarding one tensor to another with only its
+    // layout changed is a conversion: same plan check.
+    auto srcTy = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto dstTy = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (srcTy && dstTy && srcTy.getShape() == dstTy.getShape() &&
+        srcTy.getElementType() == dstTy.getElementType() &&
+        srcTy.getEncoding() && dstTy.getEncoding() &&
+        srcTy.getEncoding() != dstTy.getEncoding() &&
+        (hasNpotShape(srcTy) || hasNpotShape(dstTy)) &&
+        failed(checkConversion(srcTy, dstTy)))
+      return failure();
   }
   SmallVector<Type> types(op->getOperandTypes());
   llvm::append_range(types, op->getResultTypes());
@@ -5493,6 +5678,16 @@ static LogicalResult verifyExactNpotLayouts(Operation *op) {
   for (Region &region : op->getRegions())
     if (!region.empty())
       llvm::append_range(types, region.front().getArgumentTypes());
+  // Only trivial tensor captures lower: they are rematerialized in each
+  // partition.
+  if (isa<WarpSpecializePartitionsOp>(op))
+    for (Type type : op->getOperandTypes())
+      if (auto tensorTy = dyn_cast<RankedTensorType>(type);
+          tensorTy && hasExactNpotLayout(tensorTy))
+        return op->emitError("NPOT tensor capture is not yet supported");
+  // This check stays: the tensor verifier runs before nested op
+  // verification, so it is the first rejection an NPOT tensor on
+  // an ordinary op meets.
   if (!isa<ConvertLayoutOp>(op))
     if (std::optional<std::string> reason =
             getNpotLayoutUnsupportedReason(op->getName(), types))
@@ -5672,6 +5867,16 @@ int triton::gpu::lookupNumWarps(Operation *op) {
                              Twine(AttrNumWarpsName) + " attribute");
   }
   return *numWarps;
+}
+
+int triton::gpu::lookupNumReplicas(Operation *op) {
+  for (; op && !isa<FunctionOpInterface>(op); op = op->getParentOp()) {
+    if (auto partitions =
+            dyn_cast_or_null<WarpSpecializePartitionsOp>(op->getParentOp()))
+      return partitions.getParentOp().getPartitionReplicaCount(
+          op->getParentRegion()->getRegionNumber());
+  }
+  return 1;
 }
 
 int triton::gpu::lookupNumWarps(Region *region) {

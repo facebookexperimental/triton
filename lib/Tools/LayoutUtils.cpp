@@ -479,6 +479,57 @@ static int64_t getPow2AllocSize(int64_t size) {
   return llvm::PowerOf2Ceil(size);
 }
 
+// Return the bits that are zero in `sharedLayout[kBlock]` and are not
+// zero in `regLayout[kBlock]
+static uint32_t getMissingCTAReplicaBits(const LinearLayout &regLayout,
+                                         const LinearLayout &sharedLayout) {
+  auto *ctx = sharedLayout.getInDimNames().begin()->getContext();
+  auto kBlock = StringAttr::get(ctx, "block");
+  SmallVector<size_t> shardBits, replicaBits;
+  for (auto [bit, basis] :
+       llvm::enumerate(sharedLayout.getBases().find(kBlock)->second)) {
+    if (llvm::all_of(basis, [](int32_t x) { return x == 0; }))
+      replicaBits.push_back(bit);
+    else
+      shardBits.push_back(bit);
+  }
+  if (replicaBits.empty())
+    return 0;
+
+  // Give shard bits priority when choosing source pivots, then keep only
+  // the free-mask bits corresponding to replicaBits.
+  auto order = llvm::to_vector(llvm::concat<size_t>(shardBits, replicaBits));
+  auto orderedSrc = ColumnAction(order, kBlock, order.size()).apply(regLayout);
+  uint32_t freeReplicas =
+      orderedSrc.getFreeVariableMasks().lookup(kBlock) >> shardBits.size();
+  uint32_t missingMask = 0;
+  for (auto [i, bit] : llvm::enumerate(replicaBits))
+    if (!(freeReplicas & (1u << i)))
+      missingMask |= 1u << bit;
+  return missingMask;
+}
+
+LinearLayout invertAndComposeStore(const LinearLayout &sharedLayout,
+                                   const LinearLayout &regLayout) {
+  auto *ctx = sharedLayout.getInDimNames().begin()->getContext();
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
+  if (cvt.isSurjective() || sharedLayout.getInDimSize(kBlock) == 1)
+    return cvt;
+
+  uint32_t missingMask = getMissingCTAReplicaBits(regLayout, sharedLayout);
+  if (!missingMask)
+    return cvt;
+  auto bases = cvt.getBases();
+  auto &registers = bases[StringAttr::get(ctx, "register")];
+  int blockIdx = cvt.getOutDimIndex(kBlock);
+  for (uint32_t bits = missingMask; bits; bits &= bits - 1) {
+    auto &basis = registers.emplace_back(cvt.getNumOutDims(), 0);
+    basis[blockIdx] = 1u << llvm::countr_zero(bits);
+  }
+  return LinearLayout(std::move(bases), cvt.getOutDims(), false);
+}
+
 LinearLayout ensureLayoutNotLargerThan(const LinearLayout &layout,
                                        ArrayRef<StringAttr> dimNames,
                                        ArrayRef<int64_t> shape,
@@ -511,36 +562,20 @@ LinearLayout ensureLayoutNotLargerThan(const LinearLayout &layout,
       continue;
     }
     assert(actualSize % desiredSize == 0);
-    // <inDimName, basisIdx, outValue>
-    std::vector<std::tuple<StringAttr, int, int>> sortedBases;
-    for (auto [inDimName, basis] : bases) {
+    int32_t mask = desiredSize - 1;
+    for (auto &[inDimName, basis] : bases) {
       for (size_t basisIdx = 0; basisIdx < basis.size(); basisIdx++) {
-        auto outValue = basis[basisIdx][outDim.index()];
-        if (outValue == 0) {
+        int32_t &outValue = basis[basisIdx][outDim.index()];
+        if (outValue < desiredSize) {
           continue;
         }
-        assert(llvm::isPowerOf2_32(outValue));
-        sortedBases.emplace_back(inDimName, basisIdx, outValue);
-      }
-    }
-    // From the largest basis to the smallest.
-    llvm::sort(sortedBases,
-               [](auto a, auto b) { return std::get<2>(a) > std::get<2>(b); });
-    for (size_t i = 0; i < sortedBases.size() && actualSize > desiredSize;) {
-      int outValue = std::get<2>(sortedBases[i]);
-      do {
-        auto inDimName = std::get<0>(sortedBases[i]);
-        auto basisIdx = std::get<1>(sortedBases[i++]);
-        if (!broadcastRegisters && inDimName == kRegister) {
+        if (!broadcastRegisters && inDimName == kRegister &&
+            (outValue & mask) == 0) {
           broadcastedDims.insert(basisIdx);
         } else {
-          bases[inDimName][basisIdx][outDim.index()] = 0;
+          outValue &= mask;
         }
-      } while (i < sortedBases.size() &&
-               std::get<2>(sortedBases[i]) == outValue);
-      // Duplicate bases encode the same output bit and halve actualSize only
-      // after every copy has been removed.
-      actualSize >>= 1;
+      }
     }
   }
   auto radices = layout.getInputRadices();
@@ -707,6 +742,15 @@ uint64_t getInputBasisMask(const LinearLayout &layout, StringAttr inDim,
       mask |= uint64_t{1} << indexedBasis.index();
   }
   return mask;
+}
+
+uint32_t getGroupZeroMask(unsigned varyingIdBits) {
+  assert(varyingIdBits < 32);
+  uint32_t pattern = 1;
+  for (unsigned stride = 1; stride <= varyingIdBits; stride <<= 1)
+    if (varyingIdBits & stride)
+      pattern |= pattern << stride;
+  return pattern;
 }
 
 IdentityFactor factorMaximalIdentityPrefix(const LinearLayout &layout,

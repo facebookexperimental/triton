@@ -123,15 +123,23 @@ jobs:
               assert all(previous[key] == value for key, value in context.items())
               context = previous
           else:
-              specs = []
-              for alert in json.loads((evidence / 'regressions.json').read_text()):
-                  number = alert.get('bisect_issue')
-                  if not number or alert['platform'] != context['platform']:
-                      continue
-                  number = int(number)
-                  issue = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/issues/{number}']))
-                  if issue['state'] == 'open':
-                      specs.append({'issue_number': number, **alert['bisect']})
+              verify_path = evidence / 'verify-specs.json'
+              context['ledger_backed'] = verify_path.exists()
+              if verify_path.exists():
+                  specs = [
+                      spec for spec in json.loads(verify_path.read_text())
+                      if spec.get('platform') == context['platform']
+                  ]
+              else:
+                  specs = []
+                  for alert in json.loads((evidence / 'regressions.json').read_text()):
+                      number = alert.get('bisect_issue')
+                      if not number or alert['platform'] != context['platform']:
+                          continue
+                      number = int(number)
+                      issue = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}/issues/{number}']))
+                      if issue['state'] == 'open':
+                          specs.append({'issue_number': number, **alert['bisect']})
               (evidence / 'state.json').write_text(json.dumps({'specs': specs}))
               context.update(started_at=time.time(), reported=0)
           state = json.loads((evidence / 'state.json').read_text())
@@ -384,7 +392,7 @@ jobs:
     if: always() && !cancelled() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: write
       issues: write
     steps:
@@ -441,10 +449,13 @@ jobs:
           import sys
           sys.path.insert(0, 'tooling/.github/scripts')
           from tlx_ops_bench_ir_diff import brief
+          from tlx_ops_bench_ledger import remote_reconcile_and_file, save_ledger
 
           repo = os.environ['GITHUB_REPOSITORY']
           run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
-          state = json.loads(pathlib.Path('evidence/state.json').read_text())
+          owner_id = f"verify-{os.environ['GITHUB_RUN_ID']}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
+          state_path = pathlib.Path('evidence/state.json')
+          state = json.loads(state_path.read_text())
           prepared = json.loads(pathlib.Path('evidence/prepared.json').read_text())
           spec = prepared.get('spec') or {}
           load = lambda p: json.loads(p.read_text()) if p.exists() else None
@@ -452,7 +463,37 @@ jobs:
           commit_ir = load(pathlib.Path('measurements/ir-commit-diff.json'))
           context_path = pathlib.Path('evidence/inputs.json')
           context = json.loads(context_path.read_text())
-          for result in state['results'][context['reported']:]:
+          ledger_file = pathlib.Path(f"evidence/ledger.{context['platform']}.json")
+          unreported = state['results'][context['reported']:]
+          verify_results = [r for r in unreported if r.get('verify_only')]
+          batch_id = str(context.get('source_run_id') or os.environ['GITHUB_RUN_ID'])
+          existing_bisect_issues = {
+              int(s['issue_number'])
+              for s in state.get('specs', [])
+              if not s.get('verify_only') and s.get('issue_number') is not None
+          }
+          unacked = existing_bisect_issues - set(context.get('acked_bisects') or [])
+          if context.get('ledger_backed') and (verify_results or unacked):
+              ir_briefs = (
+                  {(spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')): brief(ir)}
+                  if ir else {}
+              )
+              ledger, outcome = remote_reconcile_and_file(
+                  repo, context['platform'], run_url, owner_id=owner_id, batch_id=batch_id, results=verify_results,
+                  ir_briefs=ir_briefs, existing_bisect_issues=existing_bisect_issues,
+              )
+              save_ledger(ledger_file, ledger)
+              if existing_bisect_issues:
+                  context['acked_bisects'] = sorted(existing_bisect_issues)
+                  context_path.write_text(json.dumps(context))
+              if outcome['followups']:
+                  state['specs'].extend(outcome['followups'])
+                  state_path.write_text(json.dumps(state))
+          for result in unreported:
+              if result.get('verify_only'):
+                  context['reported'] += 1
+                  context_path.write_text(json.dumps(context))
+                  continue
               number = int(result['issue_number'])
               lines = [f"Performance bisection result: {result['status']}. [Run and evidence]({run_url}).",
                        f"Case: `{result['key']}`."]
@@ -462,7 +503,8 @@ jobs:
               if result.get('reason'):
                   lines.append(result['reason'])
               # The IR comparison is for this round's endpoints; attach it only to the result they belong to.
-              if ir and (result.get('good_sha'), result.get('bad_sha')) == (spec.get('good_sha'), spec.get('bad_sha')):
+              if ir and (result.get('op'), result.get('key'), result.get('good_sha'), result.get('bad_sha')) == (
+                      spec.get('op'), spec.get('key'), spec.get('good_sha'), spec.get('bad_sha')):
                   lines.append(brief(ir))
               if commit_ir and result.get('first_bad_sha') and result['first_bad_sha'] == prepared.get('first_bad_sha'):
                   lines.append(brief(commit_ir, label='First bad commit against its parent'))

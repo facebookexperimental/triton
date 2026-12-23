@@ -3,6 +3,7 @@ import contextlib
 import functools
 import inspect
 import re
+import types
 import unittest
 from unittest import mock
 
@@ -72,16 +73,17 @@ def is_gfx1250() -> bool:
     return current_target().is_gfx1250
 
 
-def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16):
+def _gfx1250_tdm_args(op_name, m, n, k, col_major_b, dtype=torch.float16, row_align=64):
     """mm/addmm operands for the gfx1250 TDM template.
 
-    TDM needs 128-byte aligned rows, so ragged K (and ragged N for row-major B)
-    are views into an allocation padded to 64 columns. The padding holds random
-    data, so a load that does not zero-fill the tail changes the result.
+    TDM needs 16-byte aligned rows, so ragged K (and ragged N for row-major B)
+    are views into an allocation padded to row_align columns: 64 (128-byte
+    rows) by default, 8 for 16-byte rows. The padding holds random data, so a
+    load that does not zero-fill the tail changes the result.
     """
 
     def padded(rows, cols):
-        return torch.randn((rows, -(-cols // 64) * 64), device=GPU_TYPE, dtype=dtype)[:, :cols]
+        return torch.randn((rows, -(-cols // row_align) * row_align), device=GPU_TYPE, dtype=dtype)[:, :cols]
 
     a = padded(m, k)
     b = padded(n, k).t() if col_major_b else padded(k, n)
@@ -160,6 +162,52 @@ class TestTLXReductionEpilogue(TestCase):
             reduction_epilogue.reduction_store_output(kernel, ("rows", "cols"), "value", "mask", partial_index="pid_n",
                                                       partial_columns="BLOCK_N")
         kernel.store_output.assert_not_called()
+
+    def test_non_row_partials_caller_falls_back_without_tlx_candidate(self):
+        from torch._inductor import ir, scheduler
+        from torch._inductor.codegen import cuda_combined_scheduling, triton
+        from triton.language.extra.tlx.inductor import reduction_epilogue
+
+        kernel_class = type(
+            "Kernel", (), {
+                name: mock.Mock(return_value="classic")
+                for name in ("codegen_template_body", "_compute_fusion_metadata", "render", "_emit_post_kernel_code",
+                             "call_kernel")
+            })
+        scheduling_classes = [type("Scheduling", (), {}) for _ in range(2)]
+        scheduler_class = type("Scheduler", (), {
+            "speedup_by_fusion": mock.Mock(),
+            "benchmark_codegened_module": mock.Mock(return_value=(1.0, "")),
+        })
+        plan = mock.Mock(raw_output="raw", final_output="final")
+
+        def run_codegen(choices):
+            buffer = mock.Mock(spec=ir.MultiTemplateBuffer)
+            buffer.choices = choices
+            buffer._render_caller = mock.Mock(_tlx_row_partials=False)
+            template_node = mock.Mock()
+            template_node.node = buffer
+            kernel = mock.Mock(must_keep_buffers=set())
+            result = kernel_class.codegen_template_body(kernel, None, template_node, [mock.Mock()], [], None, None,
+                                                        mock.Mock(return_value="rendered"))
+            return result, kernel
+
+        with contextlib.ExitStack() as stack:
+            for module, name, value in (
+                (cuda_combined_scheduling, "CUDACombinedScheduling", scheduling_classes[0]),
+                (triton, "TritonScheduling", scheduling_classes[1]),
+                (scheduler, "Scheduler", scheduler_class),
+                (reduction_epilogue, "TritonTemplateKernel", kernel_class),
+                (reduction_epilogue, "_INSTALLED", False),
+                (reduction_epilogue, "plan_reduction_epilogue", mock.Mock(return_value=plan)),
+            ):
+                stack.enter_context(mock.patch.object(module, name, value))
+            reduction_epilogue.install()
+            result, kernel = run_codegen([mock.Mock(_tlx_row_partials=False)])
+            self.assertEqual("classic", result)
+            self.assertIsNone(kernel._tlx_reduction_epilogue_plan)
+            with self.assertRaises(reduction_epilogue.RowPartialsUnsupported):
+                run_codegen([mock.Mock(_tlx_row_partials=False), mock.Mock(_tlx_row_partials=True)])
 
     def test_reduction_hooks_install_once_without_existing_fusion_hook(self):
         from torch._inductor import scheduler
@@ -679,18 +727,44 @@ class TestLocalBufferRetention(TestCase):
 @instantiate_parametrized_tests
 class TestTLXTemplates(TestCase):
 
+    @staticmethod
+    def _amd_target(arch=None):
+        return types.SimpleNamespace(**{f"is_{a}": a == arch for a in ("gfx942", "gfx950", "gfx1250")})
+
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_tlx_amd_arch_predicates(self):
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
 
-        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(
-                torch.cuda,
-                "get_device_properties",
-                return_value=mock.Mock(gcnArchName="gfx950:sramecc+:xnack-"),
-        ), mock.patch.object(_tlx_registry, "current_target") as target:
-            target.return_value.is_gfx942 = True
-            self.assertIs(_tlx_registry._is_gfx950(), True)
-            self.assertIs(_tlx_registry._is_gfx942(), True)
+        for arch, hip in (("gfx942", "6.0"), ("gfx950", "6.0"), (None, "6.0"), ("gfx950", None)):
+            with mock.patch.object(torch.version, "hip", hip), mock.patch.object(_tlx_registry, "current_target",
+                                                                                 return_value=self._amd_target(arch)):
+                self.assertIs(_tlx_registry._is_gfx942(), hip is not None and arch == "gfx942")
+                self.assertIs(_tlx_registry._is_gfx950(), hip is not None and arch == "gfx950")
+        with mock.patch.object(torch.version, "hip", "6.0"), mock.patch.object(_tlx_registry, "current_target",
+                                                                               return_value=types.SimpleNamespace()):
+            self.assertIs(_tlx_registry._is_gfx950(), False)
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_gfx950_only_templates_offered_only_on_gfx950(self):
+        from torch._inductor.kernel.bmm import bmm_template
+        from torch._inductor.kernel.mm import mm_template
+        from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
+
+        gfx950_only = {
+            "mm": {_tlx_mm.gfx950_mm_extern, _tlx_mm.gfx950_mm_persistent_template},
+            "addmm": {_tlx_mm.gfx950_addmm_warppipe_template, _tlx_mm.gfx950_addmm_interwave_template},
+            "bmm": {_tlx_mm.gfx950_bmm_warppipe_template, _tlx_mm.amd_bmm_shared_a_template},
+        }
+        for arch in ("gfx942", "gfx950", None):
+            for op_name, expected in gfx950_only.items():
+                stock = bmm_template if op_name == "bmm" else mm_template
+                with self.subTest(arch=arch, op=op_name), mock.patch.object(_tlx_mm, "current_target",
+                                                                            return_value=self._amd_target(arch)):
+                    offered = set(_tlx_mm._append_tlx_amd([stock], op_name))
+                    if arch == "gfx950":
+                        self.assertLessEqual(expected, offered)
+                    else:
+                        self.assertFalse(expected & offered)
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
     def test_blackwell_gemm_ws_grid_pads_m_tiles_to_cluster(self):
@@ -924,34 +998,44 @@ class TestTLXTemplates(TestCase):
         self.assertEqual((tma, tma_fp32), ([1], [0]))
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
-    def test_tlx_amd_mm_template_is_registered_once(self):
+    @parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
+    def test_tlx_amd_mm_template_is_registered_once(self, arch):
         from torch._inductor.kernel.mm import mm_template
         from triton.language.extra.tlx.inductor import mm_templates as _tlx_mm
 
         templates = [mm_template]
         kernel_inputs = _mm_kernel_inputs_stub()
-        with mock.patch.object(_tlx_mm, "is_rocm", return_value=True):
+        target = types.SimpleNamespace(
+            is_gfx942=arch == "gfx942",
+            is_gfx950=arch == "gfx950",
+            is_gfx1250=arch == "gfx1250",
+        )
+        with (
+                mock.patch.object(_tlx_mm, "is_rocm", return_value=True),
+                mock.patch.object(_tlx_mm, "current_target", return_value=target),
+        ):
             self.assertIs(_tlx_mm.append_tlx(templates, "mm", kernel_inputs), templates)
             self.assertIs(_tlx_mm.append_tlx(templates, "mm", kernel_inputs), templates)
 
-        expected = ([_tlx_mm.gfx942_mm_template.uid] if is_gfx942() else [
-            _tlx_mm.gfx950_mm_extern.uid,
-            _tlx_mm.gfx950_mm_streamk_extern.uid,
-            _tlx_mm.gfx950_mm_ragged_n_extern.uid,
-            _tlx_mm.gfx950_mm_m192n256_extern.uid,
-            _tlx_mm.gfx950_mm_hybrid_n160_extern.uid,
-            _tlx_mm.gfx950_mm_cached_b_template.uid,
-            _tlx_mm.gfx950_mm_interwave_template.uid,
-            _tlx_mm.gfx950_mm_lds_template.uid,
-            _tlx_mm.gfx950_mm_fragmented_register_template.uid,
-            _tlx_mm.gfx950_mm_fragmented_m_template.uid,
-            _tlx_mm.gfx950_mm_wave_grid_template.uid,
-            _tlx_mm.gfx950_mm_short_k_template.uid,
-            _tlx_mm.gfx950_mm_row_major_direct_template.uid,
-            _tlx_mm.gfx950_mm_local_split_u_template.uid,
-            _tlx_mm.gfx950_mm_register_template.uid,
-            _tlx_mm.gfx950_mm_persistent_template.uid,
-        ])
+        expected = ([_tlx_mm.gfx942_mm_template.uid]
+                    if arch == "gfx942" else [_tlx_mm.gfx1250_mm_tdm_template.uid] if arch == "gfx1250" else [
+                        _tlx_mm.gfx950_mm_extern.uid,
+                        _tlx_mm.gfx950_mm_streamk_extern.uid,
+                        _tlx_mm.gfx950_mm_ragged_n_extern.uid,
+                        _tlx_mm.gfx950_mm_m192n256_extern.uid,
+                        _tlx_mm.gfx950_mm_hybrid_n160_extern.uid,
+                        _tlx_mm.gfx950_mm_cached_b_template.uid,
+                        _tlx_mm.gfx950_mm_interwave_template.uid,
+                        _tlx_mm.gfx950_mm_lds_template.uid,
+                        _tlx_mm.gfx950_mm_fragmented_register_template.uid,
+                        _tlx_mm.gfx950_mm_fragmented_m_template.uid,
+                        _tlx_mm.gfx950_mm_wave_grid_template.uid,
+                        _tlx_mm.gfx950_mm_short_k_template.uid,
+                        _tlx_mm.gfx950_mm_row_major_direct_template.uid,
+                        _tlx_mm.gfx950_mm_local_split_u_template.uid,
+                        _tlx_mm.gfx950_mm_register_template.uid,
+                        _tlx_mm.gfx950_mm_persistent_template.uid,
+                    ])
         self.assertEqual(
             [template.uid for template in templates if template.uid in expected],
             expected,
@@ -1111,7 +1195,8 @@ class TestTLXTemplates(TestCase):
 
     @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
     @parametrize("col_major_b", (False, True))
-    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b) -> None:
+    @parametrize("row_align", (64, 8))
+    def test_tlx_gfx1250_tdm_every_config_handles_tails(self, col_major_b, row_align) -> None:
         # Autotune only proves the winner. Compile each config alone so a config
         # that reads past a tail cannot hide behind a faster correct one.
         from triton.language.extra.tlx.inductor import registry as _tlx_registry
@@ -1119,7 +1204,8 @@ class TestTLXTemplates(TestCase):
         heuristic = _tlx_registry.Gfx1250MMTDMTemplateConfigHeuristic
         get_configs = _tlx_registry._Gfx1250MMTDMTemplateConfigHeuristic._get_template_configs_impl
         torch.manual_seed(0)
-        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b)
+        # row_align=8: K=520 rows (1040 bytes) are 16- but not 128-byte aligned.
+        args = _gfx1250_tdm_args("mm", 1000, 1000, 520, col_major_b, row_align=row_align)
         expected = torch.mm(*args)
         idx = 0
         while True:
@@ -1164,6 +1250,48 @@ class TestTLXTemplates(TestCase):
         self.assertEqual(counters["stats"]["unique_graphs"], 1)
 
     @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    @parametrize("op_name", ("mm", "addmm"))
+    @parametrize(
+        "max_m, n, k, use_i64_offsets",
+        (
+            # Unbounded M: offsets into the [M, 1024] output may exceed int32.
+            (None, 1024, 512, True),
+            # M <= 2**21 keeps every [M, 1024] output offset within int32, but not
+            # every [M, 2048] A offset, which TDM addresses by int32 coordinates.
+            (2**21, 1024, 2048, False),
+        ),
+    )
+    def test_tlx_gfx1250_tdm_int64_index_dtype(self, op_name, max_m, n, k, use_i64_offsets) -> None:
+        # Without a 32-bit indexing guard on the dynamic M, Inductor gives the
+        # template INDEX_DTYPE = tl.int64, as AOTInductor does for a dynamic
+        # batch it cannot bound to int32.
+        fn = torch.mm if op_name == "mm" else torch.addmm
+        torch.manual_seed(0)
+        args = _gfx1250_tdm_args(op_name, 1000, n, k, col_major_b=True)
+        torch._dynamo.mark_dynamic(args[-2], 0, max=max_m)
+        with self._gfx1250_tdm_compile(), config.patch({"avoid_32bit_indexing_guards": True}):
+            actual, code = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+        code = "\n".join(code)
+        self.assertIn(f"tlx_gfx1250_{op_name}_tdm", code)
+        self.assertIn("INDEX_DTYPE : tl.constexpr = tl.int64", code)
+        self.assertIn(f"USE_I64_OFFSETS : tl.constexpr = {use_i64_offsets}", code)
+        torch.testing.assert_close(actual, fn(*args), atol=0.05, rtol=0.05)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
+    def test_tlx_gfx1250_tdm_int64_offsets_large_output(self) -> None:
+        # A 4 GiB [M, 2048] output: offsets from row 2**20 on exceed int32.
+        m, n, k = 2**20 + 64, 2048, 128
+        torch.manual_seed(0)
+        a, b = _gfx1250_tdm_args("mm", m, n, k, col_major_b=True)
+        with self._gfx1250_tdm_compile():
+            actual, code = run_and_get_code(torch.compile(torch.mm, fullgraph=True, dynamic=False), a, b)
+        code = "\n".join(code)
+        self.assertIn("tlx_gfx1250_mm_tdm", code)
+        self.assertIn("USE_I64_OFFSETS : tl.constexpr = True", code)
+        for rows in (slice(0, 256), slice(m - 256, m)):
+            torch.testing.assert_close(actual[rows], a[rows] @ b, atol=0.05, rtol=0.05)
+
+    @unittest.skipIf(not is_gfx1250(), "Need AMD MI450X (gfx1250)")
     def test_tlx_gfx1250_tdm_not_offered(self) -> None:
 
         def code_for(a, b):
@@ -1175,13 +1303,34 @@ class TestTLXTemplates(TestCase):
             return torch.randn(shape, device=GPU_TYPE, dtype=torch.float16)
 
         with self._gfx1250_tdm_compile(mode="allow"):
-            with self.subTest("contiguous K=1894: rows not 128-byte aligned"):
+            with self.subTest("contiguous K=1894: rows not 16-byte aligned"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 1894), randn(1024, 1894).t()))
             with self.subTest("K=100: below NUM_BUFFERS * BLOCK_K"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm",
                                  code_for(*_gfx1250_tdm_args("mm", 1024, 1024, 100, col_major_b=True)))
             with self.subTest("fp32"):
                 self.assertNotIn("tlx_gfx1250_mm_tdm", code_for(randn(1024, 512).float(), randn(512, 1024).float()))
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("strides,offset,accepted", (
+        ((1896, 1), 0, True),  # 3792-byte rows: 16- but not 128-byte aligned
+        ((1, 1896), 0, True),
+        ((1894, 1), 0, False),  # 3788-byte rows: not 16-byte aligned
+        ((1, 1894), 0, False),
+        ((1896, 1), 4, False),  # start 8 bytes past an aligned address
+        ((1896, 1), 8, True),
+    ))
+    def test_tlx_gfx1250_tdm_operand_alignment(self, strides, offset, accepted) -> None:
+        # The end-to-end not_offered test cannot catch a dropped alignment check: a
+        # misaligned TLX choice would just fail to compile or lose autotune.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        layout = ir.FixedLayout(torch.device(GPU_TYPE), torch.float16, [1024, 1024], strides, offset)
+        graph = mock.Mock(sizevars=SizeVarAllocator(), unaligned_buffers=set())
+        with V.set_graph_handler(graph):
+            self.assertEqual(_tlx_registry._gfx1250_tdm_operand_ok(ir.Buffer(name="a", layout=layout)), accepted)
+            graph.unaligned_buffers = {"a"}
+            self.assertFalse(_tlx_registry._gfx1250_tdm_operand_ok(ir.Buffer(name="a", layout=layout)))
 
     @unittest.skipIf(not is_gfx942(), "Need AMD MI300X (gfx942)")
     @parametrize("shape", ((440, 4096, 1093), (902, 4096, 1091), (440, 4096, 2048), (2020, 4096, 1091),
@@ -1497,6 +1646,68 @@ class TestTLXTemplates(TestCase):
         if mode == "force":
             self.assertIn("triton_tem_fused_tlx_mm", "\n".join(code))
 
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_tlx_matmul_ws_tma_staging_sized_by_output_dtype(self):
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic = _tlx_registry.BlackwellGemmWSConfigHeuristic
+        template_kwargs = {
+            "BLOCK_M": 128,
+            "BLOCK_N": 256,
+            "BLOCK_K": 64,
+            "NUM_SMEM_BUFFERS": 3,
+            "NUM_TMEM_BUFFERS": 2,
+            "NUM_MMA_GROUPS": 1,
+            "NUM_CTAS": 1,
+            "EPILOGUE_SUBTILE": 2,
+            "SPLIT_K": 1,
+        }
+        tma = [kw["TMA_EPILOGUE_STORE"] for kw in heuristic._yield_tma_variants(template_kwargs)]
+        tma_fp32 = [kw["TMA_EPILOGUE_STORE"] for kw in heuristic._yield_tma_variants(template_kwargs, out_elem_bytes=4)]
+        self.assertEqual((tma, tma_fp32), ([1], [0]))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("epilogue", ("plain", "smem_tight_1cta"))
+    def test_tlx_matmul_ws_tma_epilogue_stores_output_dtype(self, epilogue):
+        # bf16 GEMM + .float(): a widening cast is not fused into the TMA epilogue, which would skip the
+        # template's bf16 rounding; the bf16 TMA epilogue must still fit in SMEM and match eager.
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry
+
+        heuristic_config = {
+            "BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "NUM_SMEM_BUFFERS": 3,
+            "NUM_TMEM_BUFFERS": 2, "NUM_MMA_GROUPS": 1, "EPILOGUE_SUBTILE": 1, "NUM_CTAS": 1, "SPLIT_K": 1
+        }
+        if epilogue == "smem_tight_1cta":
+            heuristic_config.update(BLOCK_SIZE_N=256, EPILOGUE_SUBTILE=2)
+
+        a = torch.randn(2048, 1024, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(1024, 2048, device=GPU_TYPE, dtype=torch.bfloat16)
+
+        def mm_to_fp32(a, b):
+            return (a @ b).float()
+
+        with (
+                mock.patch.object(_tlx_registry, "get_heuristic_config",
+                                  lambda *args, **kwargs: dict(heuristic_config)),
+                tlx_config.patch(use_heuristic_config=True),
+                config.patch({
+                    "triton.tlx_mode": "force",
+                    "force_disable_caches": True,
+                    "enable_caching_generated_triton_templates": False,
+                }),
+        ):
+            actual, code = run_and_get_code(torch.compile(mm_to_fp32), a, b)
+
+        self.assertEqual(actual.dtype, torch.float32)
+        torch.testing.assert_close(actual, (a @ b).float(), atol=2e-5, rtol=2e-5)
+        generated = "\n".join(code)
+        self.assertIn("async_descriptor_store(desc_c", generated)
+        self.assertIn("triton_poi_", generated)
+
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
@@ -1606,6 +1817,47 @@ class TestTLXTemplates(TestCase):
 
         torch.testing.assert_close(actual, a @ b, atol=2e-2, rtol=2e-2)
         self.assertIn("extern_kernels.tlx_gfx950_mm", "\n".join(code))
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    @parametrize("benchmark_fusion", (False, True))
+    @parametrize("case", ("live_output", "two_outputs", "chain_output", "wider_dtype", "fp8_output"))
+    def test_tlx_matmul_ws_tma_epilogue_store(self, case: str, benchmark_fusion: bool):
+        """TMA_EPILOGUE_STORE stores only the fused result; other epilogues must not fuse."""
+        cases = {
+            "live_output": lambda o: (o * 2, o),
+            "two_outputs": lambda o: (o * 2, o * 3),
+            "chain_output": lambda o: (o * 2, o * 2 + 1),
+            "wider_dtype": lambda o: (o.float(), ),
+            "fp8_output": lambda o: (o.to(torch.float8_e4m3fn), ),
+        }
+
+        def fn(a, b):
+            return cases[case](torch.mm(a, b))
+
+        # The heuristic picks SPLIT_K=1 and TMA_EPILOGUE_STORE=1 for this shape.
+        M, K, N = 5139, 256, 512
+        a = torch.randn((M, K), dtype=torch.bfloat16, device=GPU_TYPE)
+        b = torch.randn((K, N), dtype=torch.bfloat16, device=GPU_TYPE)
+        with config.patch({
+                "triton.tlx_mode": "force",
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "TRITON",
+                "benchmark_epilogue_fusion": benchmark_fusion,
+                "force_disable_caches": True,
+                "enable_caching_generated_triton_templates": False,
+        }):
+            actual, code = run_and_get_code(torch.compile(fn), a, b)
+
+        self.assertIn("tlx.async_descriptor_store(desc_c", "\n".join(code))
+        expected = [e.to(x.dtype).float() for e, x in zip(cases[case](torch.mm(a.float(), b.float())), actual)]
+        # An unstored or mis-stored output is off by O(100); output rounding is
+        # <= 0.5 for bf16 and one e4m3 step (12.5%) for fp8.
+        rtol = 0.13 if case == "fp8_output" else 0.02
+        torch.testing.assert_close([x.float() for x in actual], expected, atol=0.5, rtol=rtol)
 
     @unittest.skipIf(
         not is_gfx950(),
@@ -2217,6 +2469,43 @@ class TestTLXTemplates(TestCase):
         c_expected = addmm(bias, a, b)
         torch.testing.assert_close(c_actual, c_expected, atol=2e-2, rtol=2e-2)
         self.assertIn("smem_a_top", "\n".join(code))
+
+    @unittest.skipIf(
+        not is_gfx950(),
+        "Need AMD MI350X (gfx950) for the TLX inter-wave mm template",
+    )
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_tlx_mm_interwave_skips_operand_over_2gib(self):
+        """A bf16 A over 2 GiB fits int32 elements but not 32-bit buffer byte offsets."""
+        from torch._inductor.select_algorithm import TritonTemplateCaller
+        from triton.language.extra.tlx.inductor import registry as _tlx_registry  # noqa: F401
+
+        M, K, N = 4202342, 256, 256
+        a = torch.randn(M, K, device=GPU_TYPE, dtype=torch.bfloat16)
+        b = torch.randn(N, K, device=GPU_TYPE, dtype=torch.bfloat16).t()
+
+        benchmarked = []
+        benchmark = TritonTemplateCaller.benchmark
+
+        def record_benchmark(choice, *args, out):
+            benchmarked.append(choice.name)
+            return benchmark(choice, *args, out=out)
+
+        with (
+                mock.patch.object(TritonTemplateCaller, "benchmark", record_benchmark),
+                config.patch({
+                    "triton.tlx_mode": "allow",
+                    "force_disable_caches": True,
+                    "enable_caching_generated_triton_templates": False,
+                }),
+        ):
+            actual = torch.compile(torch.mm)(a, b)
+
+        expected = a @ b
+        rel_l2 = (torch.linalg.vector_norm(
+            (actual - expected).float()) / torch.linalg.vector_norm(expected.float())).item()
+        self.assertLess(rel_l2, 1e-2)
+        self.assertFalse(any("interwave" in name for name in benchmarked), benchmarked)
 
     @unittest.skipIf(
         not is_gfx950(),
@@ -3432,6 +3721,34 @@ class TestHopperMMTemplate(TestCase):
         self.assertIn(_HOPPER_SMALL_K, "\n".join(code))
 
 
+class TestWaveGridTemplateForwarding(TestCase):
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_template_passes_every_required_kernel_constexpr(self):
+        """tlx.ops added COMPACT_K64_PREFETCH_BEFORE_PUBLISH and every wave-grid compile failed."""
+        from triton.language.extra.tlx.inductor.mm_templates import load_tlx_template
+        from triton.tlx.ops.kernels.mm import gfx950
+
+        call = load_tlx_template("gfx950_mm_wave_grid").split("_gfx950_regular_mi16_wave_grid(")[-1]
+        forwarded = set(re.findall(r"(\w+)=", call.split("\n    )")[0]))
+        params = inspect.signature(gfx950._wg_kernel_regular_mi16_wave_grid.fn).parameters.values()
+        required = {p.name for p in params if p.default is inspect.Parameter.empty and p.name.isupper()}
+        self.assertEqual(required - {"M", "N", "K"} - forwarded, set())
+
+
+class TestInt32SpanGuard(TestCase):
+
+    @unittest.skipIf(not has_tlx(), "TLX not available")
+    def test_buffer_op_spans_gate_on_bytes(self):
+        from triton.language.extra.tlx.inductor.registry import _guard_int32_spans
+
+        sizevars = SizeVarAllocator()
+        over_2gib, under_2gib = 4202342 * 256, 1319440 * 256
+        self.assertTrue(_guard_int32_spans(sizevars, (over_2gib, ), (256, 1)))
+        self.assertFalse(_guard_int32_spans(sizevars, (over_2gib, ), (256, 1), elem_bytes=2))
+        self.assertTrue(_guard_int32_spans(sizevars, (under_2gib, ), (256, 1), elem_bytes=2))
+
+
 class TestInterWaveTemplateCodegen(TestCase):
 
     @unittest.skipIf(not has_tlx(), "TLX not available")
@@ -4024,8 +4341,30 @@ class TestMaybeOverrideBestChoice(TestCase):
         # Autotune ranked TLX first; warm back-to-back timing shows hipBLASLt faster.
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
         extern_choice = self._make_choice("addmm", is_extern=True)
-        pick = self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
+        pick = self._unfused_pick({tlx_choice: 0.0350, extern_choice: 0.0371}, steady=(0.0350, 0.0293))
         self.assertIs(pick, extern_choice)
+
+    def test_unfused_autotune_near_tie_skips_retime(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 0.0367, extern_choice: 0.0371}
+        with mock.patch.object(registry, "_steady_state_ms") as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], extern_choice)
+        retime.assert_not_called()
+
+    def test_unfused_autotune_speedup_at_bar_still_retimes(self):
+        from triton.language.extra.tlx.inductor import registry
+
+        tlx_choice = self._make_choice("tlx_gfx942_addmm")
+        extern_choice = self._make_choice("addmm", is_extern=True)
+        node = mock.MagicMock()
+        node.choice_timings.return_value = {tlx_choice: 1.0, extern_choice: registry._GFX942_STEADY_MIN_SPEEDUP}
+        with mock.patch.object(registry, "_steady_state_ms", return_value=(1.0, 1.1)) as retime:
+            self.assertIs(registry._unfused_min_choice(node)[0], tlx_choice)
+        retime.assert_called_once()
 
     def test_unfused_steady_retime_keeps_tlx(self):
         tlx_choice = self._make_choice("tlx_gfx942_addmm")
@@ -4046,7 +4385,7 @@ class TestMaybeOverrideBestChoice(TestCase):
         extern_choice = self._make_choice("addmm", is_extern=True)
         counters.clear()
         for steady in ((0.0, 0.0293), (float("nan"), 0.0293), (0.0350, float("inf"))):
-            self.assertIs(self._unfused_pick({tlx_choice: 0.0367, extern_choice: 0.0371}, steady=steady), extern_choice)
+            self.assertIs(self._unfused_pick({tlx_choice: 0.0360, extern_choice: 0.0371}, steady=steady), extern_choice)
         self.assertEqual(counters["inductor"]["tlx_gfx942_steady_retime_failed"], 3)
         self.assertIs(self._unfused_pick({tlx_choice: 0.0, extern_choice: 0.0371}, steady=(0.0, 0.0293)), extern_choice)
 
@@ -5750,12 +6089,12 @@ class TestResourceModel(TestCase):
         from triton.language.extra.tlx.hw.resources import BLACKWELL_WS_GEMM
 
         tile = self._tile()
-        # A: 128*64*2*4, B: 64*128*2*4, epilog: 128*(128/2)*2, barriers: 4*1*8
-        expected = 65536 + 65536 + 16384 + 32
+        # A: 128*64*2*4, B: 64*128*2*4, epilog: max(1, 2)*128*(128/2)*2, barriers: 4*1*8
+        expected = 65536 + 65536 + 32768 + 32
         self.assertEqual(BLACKWELL_WS_GEMM.estimate_smem(tile, charge_epilogue=True), expected)
         self.assertEqual(
             BLACKWELL_WS_GEMM.estimate_smem(tile, charge_epilogue=False),
-            expected - 16384,
+            expected - 32768,
         )
 
     def test_blackwell_smem_two_cta_halves_b_and_doubles_barriers(self):
@@ -5861,14 +6200,20 @@ class TestResourceModel(TestCase):
                 f"({block_m}x{block_n}x{block_k}, NB{num_buffers})",
             )
 
-    def test_gfx950_warppipe_register_path_allocates_no_lds(self):
+    def test_gfx950_warppipe_register_path_charges_pipeliner_stages(self):
+        """gfx950 rejected these unaligned-K bmm tiles at 199,648 B and 227,296 B of LDS."""
         from triton.language.extra.tlx.hw.resources import (
             AMD_WARP_PIPE,
             AmdWarpPipeConfig,
+            DeviceLimits,
         )
 
-        cfg = AmdWarpPipeConfig(128, 256, 64, 3, use_async=False)
-        self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 0)
+        limits = DeviceLimits.for_arch("gfx950")
+        for tile, fits in (((256, 256, 64), False), ((32, 256, 128), False), ((128, 256, 64), True), ((256, 256, 32),
+                                                                                                      True)):
+            cfg = AmdWarpPipeConfig(*tile, 2, use_async=False)
+            self.assertEqual(AMD_WARP_PIPE.estimate_smem(cfg), 3 * (tile[0] + tile[1]) * tile[2] * 2)
+            self.assertEqual(AMD_WARP_PIPE.validate(cfg, limits=limits), fits, tile)
 
     def test_gfx950_warppipe_has_no_tensor_memory(self):
         from triton.language.extra.tlx.hw.resources import (

@@ -173,3 +173,17 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     tt.return
   }
 }
+
+// -----
+
+// A pow2 view of an NPOT allocation: the box rules would judge the view only.
+#shared0 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tma_load_pow2_view_of_64x192(%desc: !tt.tensordesc<64x64xf16, #nvmma>, %alloc: !ttg.memdesc<64x64xf16, #nvmma, #smem, mutable, 64x192>, %x: i32, %barrier: !ttg.memdesc<1xi64, #shared0, #smem>, %pred: i1) {
+    // expected-error @+1 {{NPOT TMA to a pow2 view of an NPOT allocation is not yet supported}}
+    ttng.async_tma_copy_global_to_local %desc[%x, %x] %alloc, %barrier, %pred : !tt.tensordesc<64x64xf16, #nvmma>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<64x64xf16, #nvmma, #smem, mutable, 64x192>
+    tt.return
+  }
+}

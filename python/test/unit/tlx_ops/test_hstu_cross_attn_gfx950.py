@@ -93,7 +93,7 @@ def _run(lengths_kv, lengths_q, heads, num_softmax_heads, dtype, *, heads_kv=Non
                               causal=causal, shared_kv=shared_kv, space=space)
     else:
         # The backward variant is not part of the public signature.
-        gfx950._SPACE = "smoke"
+        gfx950._util._SPACE = "smoke"
         out = gfx950.tlx_gfx950_cross_attn_mha_wrapper(max_seq_len=max_kv_len, alpha=alpha, q=q, k=k, v=v,
                                                        seq_offsets=seq_offsets, attn_scale=attn_scale,
                                                        max_q_len=max_q_len, seq_offsets_q=seq_offsets_q,
@@ -604,22 +604,23 @@ def test_hstu_cross_attn_curated_space_narrows_the_grid_per_head_dim():
     kernel = xa._tlx_gfx950_cross_attn_fwd
     assert len(kernel.curated.configs) == len(kernel.full.configs) == len(grid)
     # The backward space is small already, so its curated space is the full one.
-    assert xa._tlx_gfx950_cross_attn_bwd.curated is xa._tlx_gfx950_cross_attn_bwd.full
+    bwd = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")._tlx_gfx950_cross_attn_bwd
+    assert bwd.curated is bwd.full
 
 
 def test_hstu_cross_attn_space_selects_its_autotuner(monkeypatch):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     kernel = xa._tlx_gfx950_cross_attn_fwd
     for space, autotuner in (("curated", kernel.curated), ("full", kernel.full), ("smoke", kernel.smoke)):
-        monkeypatch.setattr(xa, "_SPACE", space)
+        monkeypatch.setattr(xa._util, "_SPACE", space)
         assert kernel.select() is autotuner
 
 
 def test_hstu_cross_attn_defaults_to_the_curated_space(monkeypatch):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     seen = []
-    monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_mha", lambda **kwargs: seen.append(xa._SPACE))
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_mha", lambda **kwargs: seen.append(xa._util._SPACE))
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0)
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0, space="full")
     assert seen == ["curated", "full"]
@@ -685,7 +686,7 @@ def test_hstu_cross_attn_lazy_softmax_rescale(nonkdim, alpha_sign, monkeypatch):
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_backward_tails(monkeypatch, variant, q_lengths, kv_lengths):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(0)
     device = "cuda"
     q_offsets = torch.tensor([0] + q_lengths, device=device, dtype=torch.int64).cumsum(0)
@@ -737,7 +738,7 @@ def test_hstu_cross_attn_gfx950_backward_tails(monkeypatch, variant, q_lengths, 
 @pytest.mark.parametrize("cap", [1, 128])
 def test_hstu_cross_attn_gfx950_backward_empty_kv(monkeypatch, variant, q_lengths, cap):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q = torch.randn(sum(q_lengths), 1, 128, device="cuda", dtype=torch.bfloat16)
     k = torch.empty(0, 1, 128, device="cuda", dtype=torch.bfloat16)
     stats = torch.full((sum(q_lengths), 1), float("nan"), device="cuda", dtype=torch.float32)
@@ -791,8 +792,9 @@ def test_hstu_cross_attn_gfx950_pipeline_rejects_truncation(monkeypatch, q_lengt
             return forbid_launch
 
     monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_fwd", forbid_launch)
-    monkeypatch.setattr(xa, "_attn_bwd_preprocess", ForbidLaunch())
-    monkeypatch.setattr(xa, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
+    xb = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    monkeypatch.setattr(xb, "_attn_bwd_preprocess", ForbidLaunch())
+    monkeypatch.setattr(xb, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
     kwargs = dict(max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=k, seq_offsets=offsets,
                   attn_scale=torch.tensor(1.0 / 128, device="cuda"), max_q_len=256, seq_offsets_q=q_offsets,
                   num_softmax_heads=1, num_targets=targets, causal=False, shared_kv=True, enable_tma=False,
@@ -836,8 +838,9 @@ def test_hstu_cross_attn_gfx950_backward_rejects_removed_variants(monkeypatch, q
             return forbid_launch
 
     monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_fwd", forbid_launch)
-    monkeypatch.setattr(xa, "_attn_bwd_preprocess", ForbidLaunch())
-    monkeypatch.setattr(xa, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
+    xb = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    monkeypatch.setattr(xb, "_attn_bwd_preprocess", ForbidLaunch())
+    monkeypatch.setattr(xb, "_tlx_gfx950_cross_attn_v3_ttgir_bwd", ForbidLaunch())
     kwargs = dict(max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=k, seq_offsets=kv_offsets,
                   attn_scale=torch.tensor(1.0 / 128,
                                           device="cuda"), max_q_len=256, seq_offsets_q=q_offsets, num_softmax_heads=1,
@@ -856,7 +859,7 @@ def test_hstu_cross_attn_gfx950_backward_rejects_removed_variants(monkeypatch, q
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_backward_query_dispatch(monkeypatch, variant):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(17)
     q_lengths = [255, 256, 257, 256, 33, 0]
     kv_lengths = [127, 128, 129, 255, 256, 257]
@@ -907,18 +910,69 @@ def test_hstu_cross_attn_gfx950_backward_query_dispatch(monkeypatch, variant):
         assert relative_error < 8e-3
 
 
-def _cross_attention_fp32_reference(q, k, v, q_lengths, kv_lengths):
+def _segment_fp32_attention(qs, ks, vs, scale=1.0 / 128):
+    """One segment of the FP32 reference, with per-head 2D matmuls.
+
+    Batched matmuls with a 1-sized query or key dimension trip a storage
+    use-count assert in torch's bmm (forward and backward), so the
+    reference uses per-head ``mm`` instead. The math is unchanged.
+    """
+    heads = []
+    for head in range(qs.shape[1]):
+        probabilities = torch.softmax((qs[:, head] @ ks[:, head].transpose(-1, -2)) * scale, dim=-1)
+        heads.append(probabilities @ vs[:, head])
+    return torch.stack(heads, dim=1)
+
+
+def _cross_attention_fp32_reference(q, k, v, q_lengths, kv_lengths, scale=1.0 / 128):
     outputs = []
     q_start = kv_start = 0
     for q_len, kv_len in zip(q_lengths, kv_lengths):
-        qs = q[q_start:q_start + q_len].transpose(0, 1)
-        ks = k[kv_start:kv_start + kv_len].transpose(0, 1)
-        vs = v[kv_start:kv_start + kv_len].transpose(0, 1)
-        probabilities = torch.softmax((qs @ ks.transpose(-1, -2)) / 128, dim=-1)
-        outputs.append((probabilities @ vs).transpose(0, 1))
+        qs = q[q_start:q_start + q_len]
+        ks = k[kv_start:kv_start + kv_len]
+        vs = v[kv_start:kv_start + kv_len]
+        if q_len == 0 or kv_len == 0:
+            # No keys to attend to (or no queries): the output is zero and so
+            # are its grads, so build the zero output without matmuls,
+            # keeping every leaf in the graph.
+            zero = (qs.sum() + ks.sum() + vs.sum()) * 0
+            outputs.append(zero + torch.zeros((q_len, qs.shape[1], qs.shape[2]), dtype=q.dtype, device=q.device))
+        else:
+            outputs.append(_segment_fp32_attention(qs, ks, vs, scale))
         q_start += q_len
         kv_start += kv_len
     return torch.cat(outputs)
+
+
+def _fp32_reference_grads(reference_leaves, q_lengths, kv_lengths, do, scale=1.0 / 128):
+    """Grads of the FP32 reference for one ``do``, segment by segment.
+
+    Each segment is graded with an owned copy of its ``do`` slice against
+    a fresh per-segment graph, which keeps the same FP32 math and grads
+    as backward through the concatenated reference.
+    """
+    q_ref = reference_leaves[0].detach().clone().requires_grad_(True)
+    k_ref = reference_leaves[1].detach().clone().requires_grad_(True)
+    if len(reference_leaves) == 2:
+        leaves = (q_ref, k_ref)
+        v_ref = k_ref
+    else:
+        v_ref = reference_leaves[2].detach().clone().requires_grad_(True)
+        leaves = (q_ref, k_ref, v_ref)
+    grads = [torch.zeros_like(leaf) for leaf in leaves]
+    q_start = kv_start = 0
+    for q_len, kv_len in zip(q_lengths, kv_lengths):
+        if q_len and kv_len:
+            qs = q_ref[q_start:q_start + q_len]
+            ks = k_ref[kv_start:kv_start + kv_len]
+            vs = v_ref[kv_start:kv_start + kv_len]
+            segment = _segment_fp32_attention(qs, ks, vs, scale)
+            segment_do = do[q_start:q_start + q_len].float().clone()
+            for index, grad in enumerate(torch.autograd.grad(segment, leaves, segment_do)):
+                grads[index] += grad
+        q_start += q_len
+        kv_start += kv_len
+    return tuple(grads)
 
 
 def _assert_cross_attention_fp32_close(actual, expected):
@@ -947,7 +1001,7 @@ def _assert_cross_attention_fp32_close(actual, expected):
 def test_hstu_cross_attn_gfx950_saved_tensor_layouts(monkeypatch, route, batch, heads, shared_kv, cap, offset_dtype):
     """Accept equivalent saved tensors with padded row and offset strides."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     torch.manual_seed(301)
     q_lengths = [0, 31, 33, 16] + [0] * (batch - 4)
     kv_lengths = [17, 0, 65, 128] + [0] * (batch - 4)
@@ -995,7 +1049,7 @@ def test_hstu_cross_attn_gfx950_saved_tensor_layouts(monkeypatch, route, batch, 
     for _ in range(2):
         do = 0.1 * torch.randn_like(out)
         actual = torch.autograd.grad(out, leaves, do, retain_graph=True)
-        expected = torch.autograd.grad(reference, reference_leaves, do.float(), retain_graph=True)
+        expected = _fp32_reference_grads(reference_leaves, q_lengths, kv_lengths, do)
         for got, want in zip(actual, expected):
             _assert_cross_attention_fp32_close(got, want)
     assert unpacked == {"q", "k", "v", "kv_offsets", "q_offsets", "m", "out", "targets"}
@@ -1210,7 +1264,7 @@ def test_hstu_cross_attn_gfx950_int32_offsets_widen_output_rows():
 def test_hstu_cross_attn_gfx950_fast_backward_reuse(monkeypatch, variant, heads, shared_kv, q_lengths, kv_lengths,
                                                     coarse):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.tensor([0] + kv_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     generic_control = heads == 2 and not shared_kv and len(q_lengths) == 5 and max(kv_lengths) == 2048
@@ -1253,7 +1307,7 @@ def test_hstu_cross_attn_gfx950_fast_backward_reuse(monkeypatch, variant, heads,
             out.backward(do, retain_graph=True)
             if generic_control:
                 baseline.backward(do, retain_graph=True)
-            expected_grads = torch.autograd.grad(reference, reference_leaves, do.float(), retain_graph=True)
+            expected_grads = _fp32_reference_grads(reference_leaves, q_lengths, kv_lengths, do)
             for index, (leaf, expected) in enumerate(zip(leaves, expected_grads)):
                 if not generic_control or index != 2:
                     _assert_cross_attention_fp32_close(leaf.grad, expected)
@@ -1291,7 +1345,7 @@ def test_hstu_cross_attn_gfx950_fast_backward_reuse(monkeypatch, variant, heads,
 def test_hstu_cross_attn_gfx950_fallback_noncontiguous_dout_reuse(monkeypatch, variant):
     """Normalize changed gradient strides before fallback preprocessing."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     batch, cap = 65, 128
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:batch]
     kv_lengths = ([1, 31, 32, 33, 63, 64, 127, 128] * 9)[:batch]
@@ -1326,7 +1380,7 @@ def test_hstu_cross_attn_gfx950_fallback_noncontiguous_dout_reuse(monkeypatch, v
             elif call:
                 assert do.stride(-1) == 2 and not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
 
@@ -1343,7 +1397,7 @@ def test_hstu_cross_attn_gfx950_coarse_boundary_preservation(monkeypatch, varian
     Require baseline agreement and no increase in that FP32 error.
     """
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [0, 31, 256, 255, 1]
     kv_lengths = [1, 0, 129, cap, 257]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1375,7 +1429,7 @@ def test_hstu_cross_attn_gfx950_coarse_boundary_preservation(monkeypatch, varian
                 leaf.grad = None
             out.backward(do, retain_graph=True)
             baseline.backward(do, retain_graph=True)
-            dq_ref, dkv_ref = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            dq_ref, dkv_ref = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do)
             _assert_cross_attention_fp32_close(q.grad, dq_ref)
             _assert_cross_attention_fp32_close(q_baseline.grad, dq_ref)
             _assert_cross_attention_fp32_close(k.grad, k_baseline.grad.float())
@@ -1402,7 +1456,7 @@ def test_hstu_cross_attn_gfx950_coarse_boundary_preservation(monkeypatch, varian
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_retained_backward_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [0, 31, 256, 255, 1] + [0] * 2043
     kv_lengths = [min(257, cap), 0, 1, cap, 129] + [0] * 2043
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1435,7 +1489,7 @@ def test_hstu_cross_attn_gfx950_retained_backward_reuse(monkeypatch, variant, ca
             do = (0.1 * torch.randn(out.shape[0], 1, 256, device="cuda", dtype=torch.bfloat16))[:, :, ::2]
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][:31], torch.zeros_like(actual[0][:31]), atol=0, rtol=0)
@@ -1465,7 +1519,7 @@ def test_hstu_cross_attn_gfx950_retained_backward_reuse(monkeypatch, variant, ca
 ])
 def test_hstu_cross_attn_gfx950_retained_backward_dispatch(monkeypatch, changes, expected):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     options = dict(batch=2048, cap=512, max_q=256, heads=1, shared=True, softmax_heads=1, dtype=torch.bfloat16,
                    offset_dtype=torch.int64, causal=False, variant=None)
     options.update(changes)
@@ -1498,7 +1552,7 @@ def test_hstu_cross_attn_gfx950_retained_backward_dispatch(monkeypatch, changes,
 ])
 def test_hstu_cross_attn_gfx950_compact_single_key_gradient(monkeypatch, heads, shared_kv, cap):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     small = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn._backward_small")
     q_lengths = [0, 31, 255, 256]
     kv_lengths = [1, 0, 1, 0]
@@ -1552,7 +1606,7 @@ def test_hstu_cross_attn_gfx950_compact_kv_partition_reuse(monkeypatch, variant)
     q_lengths = [31, 256, 255, 1]
     kv_lengths = [1023, 1024, 1025, 2047]
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.tensor([0] + kv_lengths, device="cuda", dtype=torch.int64).cumsum(0)
 
@@ -1579,7 +1633,7 @@ def test_hstu_cross_attn_gfx950_compact_kv_partition_reuse(monkeypatch, variant)
             for leaf in leaves:
                 leaf.grad = None
             out.backward(do, retain_graph=True)
-            expected_grads = torch.autograd.grad(reference, reference_leaves, do.float(), retain_graph=True)
+            expected_grads = _fp32_reference_grads(reference_leaves, q_lengths, kv_lengths, do)
             for leaf, expected in zip(leaves, expected_grads):
                 _assert_cross_attention_fp32_close(leaf.grad, expected)
 
@@ -1592,7 +1646,7 @@ def test_hstu_cross_attn_gfx950_compact_kv_partition_reuse(monkeypatch, variant)
 def test_hstu_cross_attn_gfx950_fallback_single_key_gradient(monkeypatch, variant, cap, alpha):
     """A one-key softmax has zero score derivatives for every query."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:65]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(66, device="cuda", dtype=torch.int64)
@@ -1628,7 +1682,7 @@ def test_hstu_cross_attn_gfx950_fallback_single_key_gradient(monkeypatch, varian
 def test_hstu_cross_attn_gfx950_coarse_single_key_gradient(monkeypatch, cap, alpha):
     """A one-key softmax has zero score derivatives for every query."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * 9)[:64]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(65, device="cuda", dtype=torch.int64)
@@ -1670,7 +1724,7 @@ def test_hstu_cross_attn_gfx950_coarse_single_key_gradient(monkeypatch, cap, alp
 def test_hstu_cross_attn_gfx950_small_single_key_gradient(monkeypatch, batch, cap, heads, shared_kv, alpha):
     """One-key owners produce zero score gradients and preserve value gradients."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = ([0, 1, 31, 32, 33, 127, 255, 256] * ((batch + 7) // 8))[:batch]
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
     kv_offsets = torch.arange(batch + 1, device="cuda", dtype=torch.int64)
@@ -1714,7 +1768,7 @@ def test_hstu_cross_attn_gfx950_small_single_key_gradient(monkeypatch, batch, ca
 def test_hstu_cross_attn_gfx950_retained_single_key_reuse(monkeypatch, variant, cap, alpha):
     """Keep one-key score gradients zero and reduce shared dKV in FP32."""
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     retained = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn._backward_retained")
     q_lengths = [0, 1, 31, 32, 33, 127, 255, 256] * 32
     kv_lengths = [1, 0, 1, 1, 1, 1, 0, 1] * 32
@@ -1774,7 +1828,7 @@ def test_hstu_cross_attn_gfx950_retained_single_key_finite_extremes(monkeypatch,
 
     # Check public cap256 dispatch with the same poisoned statistics.
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q.requires_grad_(True)
     k.requires_grad_(True)
     q_offsets = torch.cat((q_offsets, q_offsets[-1:].expand(252)))
@@ -1824,7 +1878,7 @@ def test_hstu_cross_attn_gfx950_coarse_single_key_finite_extreme(cap, value, alp
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [256] * 256
     kv_lengths = [min(257, cap), 0, 1, cap, 129] + [0] * 251
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1868,7 +1922,7 @@ def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant,
                 assert do.stride(0) == 0
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][256:768], torch.zeros_like(actual[0][256:768]), atol=0, rtol=0)
@@ -1882,7 +1936,7 @@ def test_hstu_cross_attn_gfx950_retained_fixed_query_reuse(monkeypatch, variant,
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant, cap, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     q_lengths = [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60
     q_offsets = torch.tensor([0] + q_lengths, device="cuda", dtype=torch.int64).cumsum(0)
@@ -1927,7 +1981,7 @@ def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant,
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] is True
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][256:768], torch.zeros_like(actual[0][256:768]), atol=0, rtol=0)
@@ -1940,7 +1994,7 @@ def test_hstu_cross_attn_gfx950_generic_packed_query_reuse(monkeypatch, variant,
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 384
     q_lengths = [0, 1, 31, 33, 65] + [256] * 60 if ragged_q else [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60
@@ -1986,7 +2040,7 @@ def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, a
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] == (not ragged_q, not ragged_q)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][q_lengths[0]:sum(q_lengths[:3])],
@@ -2000,7 +2054,7 @@ def test_hstu_cross_attn_gfx950_native_query_view_reuse(monkeypatch, ragged_q, a
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 1024
     q_lengths = [0, 1, 31, 33, 65, 127, 129, 255, 256] + [256] * 55
     kv_lengths = [1024, 0, 1, 1023, 513, 512, 257, 128, 65] + [0] * 55
@@ -2037,7 +2091,7 @@ def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, al
                 assert do.stride(0) == 0
             assert not do.is_contiguous()
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             torch.testing.assert_close(actual[0][q_lengths[0]:sum(q_lengths[:3])],
@@ -2051,7 +2105,7 @@ def test_hstu_cross_attn_gfx950_cached_delta_1024_reuse(monkeypatch, variant, al
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_packed_kv384_reuse(monkeypatch, ragged_q, ragged_k, alpha):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
-    monkeypatch.setattr(xa, "_SPACE", "smoke")
+    monkeypatch.setattr(xa._util, "_SPACE", "smoke")
     cap = 384
     q_lengths = [0, 1, 31, 33, 65] + [256] * 60 if ragged_q else [256] * 65
     kv_lengths = [cap, 0, 1, cap, 65] + [0] * 60 if ragged_k else [cap] * 65
@@ -2098,7 +2152,7 @@ def test_hstu_cross_attn_gfx950_packed_kv384_reuse(monkeypatch, ragged_q, ragged
             actual = torch.autograd.grad(out, (q, k), do, retain_graph=True)
             assert selected and selected[-1] == (not ragged_q, not ragged_q,
                                                  384 if not ragged_q and not ragged_k else 0)
-            expected = torch.autograd.grad(reference, (q_ref, k_ref), do.float(), retain_graph=True)
+            expected = _fp32_reference_grads((q_ref, k_ref), q_lengths, kv_lengths, do, scale=alpha)
             for got, want in zip(actual, expected):
                 _assert_cross_attention_fp32_close(got, want)
             if ragged_k:
@@ -2133,7 +2187,7 @@ def test_hstu_cross_attn_gfx950_backward_op_schema(monkeypatch, shared_kv, q_len
     """Keep eager, fake, and functionalized backward outputs consistent."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(313)
     inputs = _backward_op_inputs(shared_kv, q_length)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
@@ -2154,7 +2208,7 @@ def test_hstu_cross_attn_gfx950_backward_op_rejects_double_backward(monkeypatch)
     """Reject differentiation through the backward operator."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=True, q_length=3)
     inputs["q"].requires_grad_(True)
     dq, _, _ = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default(**inputs)
@@ -2195,7 +2249,7 @@ def test_hstu_cross_attn_gfx950_backward_op_negative_view(monkeypatch, shared_kv
     """Resolve negative views before kernels read physical tensor storage."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -2211,7 +2265,7 @@ def test_hstu_cross_attn_gfx950_backward_op_forward_ad_boundary(monkeypatch):
     """Keep forward AD dual tensors inside the standard operator boundary."""
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=True, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -2240,7 +2294,7 @@ def test_hstu_cross_attn_gfx950_backward_op_dispatch_mode(monkeypatch):
     from torch.utils._python_dispatch import TorchDispatchMode
     from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     inputs = _backward_op_inputs(shared_kv=False, q_length=3)
     op = torch.ops.tlx.hstu_cross_attn_gfx950_bwd.default
     expected = op(**inputs)
@@ -2275,7 +2329,7 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
 
     from triton.tlx import ops
     from triton.tlx.ops import _catalog, hstu_cross_attn
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950_bwd
 
     torch.manual_seed(307)
     q_lengths = [31, 33, 0, 64] + [0] * (batch - 4)
@@ -2300,7 +2354,7 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
     reference = _cross_attention_fp32_reference(q_ref, k_ref, v_ref, reference_q_lengths, reference_kv_lengths)
     pipeline_calls = []
     if route == "pipeline":
-        kernel = gfx950._tlx_gfx950_cross_attn_v3_ttgir_bwd
+        kernel = gfx950_bwd._tlx_gfx950_cross_attn_v3_ttgir_bwd
         run = kernel.run
 
         def observe(*args, **kwargs):
@@ -2354,9 +2408,9 @@ def test_hstu_cross_attn_gfx950_public_fullgraph_backward(monkeypatch, route, ba
 def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
     """Keep folded GQA on the generic backward route."""
     from triton.tlx.ops import hstu_cross_attn
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950, gfx950_bwd
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(311)
     batch = 2048
     q_lengths = [31, 33, 0, 128] + [0] * (batch - 4)
@@ -2370,7 +2424,7 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
     # Repeat the shared KV head for the independent two-head reference.
     expanded_k = k_ref.expand(-1, 2, -1)
     reference = _cross_attention_fp32_reference(q_ref, expanded_k, expanded_k, q_lengths[:4], kv_lengths[:4])
-    generic = gfx950._tlx_gfx950_cross_attn_bwd
+    generic = gfx950_bwd._tlx_gfx950_cross_attn_bwd
     calls = []
 
     class ObserveGenericBackward:
@@ -2384,7 +2438,7 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
 
             return observe
 
-    monkeypatch.setattr(gfx950, "_tlx_gfx950_cross_attn_bwd", ObserveGenericBackward())
+    monkeypatch.setattr(gfx950_bwd, "_tlx_gfx950_cross_attn_bwd", ObserveGenericBackward())
     out = hstu_cross_attn(q, k, k, kv_offsets, cap, torch.tensor(1.0 / cap, device="cuda"), alpha=1.0 / 128,
                           seq_offsets_q=q_offsets, max_q_len=128, num_softmax_heads=2,
                           num_targets=torch.tensor(q_lengths, device="cuda",
@@ -2406,9 +2460,9 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
 @pytest.mark.usefixtures("no_tf32")
 def test_hstu_cross_attn_gfx950_int32_explicit_fast_route(monkeypatch, route, batch, shared_kv):
     """Keep int32 offsets on the requested fast route inside the custom op."""
-    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950, gfx950_bwd
 
-    monkeypatch.setattr(gfx950, "_SPACE", "smoke")
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
     torch.manual_seed(309)
     q_lengths = [31, 33, 0, 64, 16][:batch]
     kv_lengths = [65, 0, 1, 128, 65][:batch]
@@ -2425,13 +2479,13 @@ def test_hstu_cross_attn_gfx950_int32_explicit_fast_route(monkeypatch, route, ba
     reference = _cross_attention_fp32_reference(q_ref, k_ref, v_ref, q_lengths, kv_lengths)
     calls = []
     helper_name = route + "_softmax_backward"
-    helper = getattr(gfx950, helper_name)
+    helper = getattr(gfx950_bwd, helper_name)
 
     def observe(*args, **kwargs):
         calls.append(True)
         return helper(*args, **kwargs)
 
-    monkeypatch.setattr(gfx950, helper_name, observe)
+    monkeypatch.setattr(gfx950_bwd, helper_name, observe)
     out = gfx950.tlx_gfx950_cross_attn_mha_wrapper(
         max_seq_len=128, alpha=1.0 / 128, q=q, k=k, v=v, seq_offsets=kv_offsets,
         attn_scale=torch.tensor(1.0 / 128, device="cuda"), max_q_len=256, seq_offsets_q=q_offsets, num_softmax_heads=2,
@@ -2443,7 +2497,7 @@ def test_hstu_cross_attn_gfx950_int32_explicit_fast_route(monkeypatch, route, ba
     for call in range(2):
         do = 0.1 * torch.randn_like(out)
         actual = torch.autograd.grad(out, leaves, do, retain_graph=True)
-        expected = torch.autograd.grad(reference, reference_leaves, do.float(), retain_graph=True)
+        expected = _fp32_reference_grads(reference_leaves, q_lengths, kv_lengths, do)
         assert len(calls) == call + 1
         for got, want in zip(actual, expected):
             _assert_cross_attention_fp32_close(got, want)

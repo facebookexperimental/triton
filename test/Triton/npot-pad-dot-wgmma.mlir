@@ -1,5 +1,6 @@
 // RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad=target=cuda:90 2>/dev/null | FileCheck %s
 // RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad="target=cuda:90 num-warps=8" -verify-diagnostics | FileCheck %s --check-prefix=W8
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad=target=cuda:90 -o /dev/null 2>&1 | FileCheck %s --check-prefix=W4
 
 // One warpgroup spans N, so wgmma's N may be NPOT.
 // CHECK-LABEL: @dot_64x192
@@ -302,5 +303,40 @@ tt.func @dot_128x104_trans_b_store(%pb: !tt.ptr<f16>, %pc: !tt.ptr<f16> {tt.divi
   %sc = tt.splat %pc : !tt.ptr<f16> -> tensor<128x104x!tt.ptr<f16>>
   %ptr = tt.addptr %sc, %off : tensor<128x104x!tt.ptr<f16>>, tensor<128x104xi32>
   tt.store %ptr, %h : tensor<128x104x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
+// M 96 is not a multiple of 64, so wgmma cannot take the dot.
+// CHECK-LABEL: @dot_96x64
+// CHECK: tt.dot {{.*}} -> tensor<128x64xf32>
+// W8-LABEL: @dot_96x64
+// W8: tt.dot {{.*}} -> tensor<128x64xf32>
+// W4: remark: NPOT dot is not yet supported on cuda:90: wgmma needs M a multiple of 64 and a multiple of 4 warps, got M 96 with 4 warps; exact mma.sync is not admitted on sm90
+tt.func @dot_96x64(%pa: !tt.ptr<bf16>) {
+  %sa = tt.splat %pa : !tt.ptr<bf16> -> tensor<96x64x!tt.ptr<bf16>>
+  %a = tt.load %sa : tensor<96x64x!tt.ptr<bf16>>
+  %b = arith.constant dense<1.0> : tensor<64x64xbf16>
+  %c = arith.constant dense<0.0> : tensor<96x64xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported on cuda:90: wgmma needs M a multiple of 64 and a multiple of 4 warps, got M 96 with 8 warps; exact mma.sync is not admitted on sm90}}
+  %d = tt.dot %a, %b, %c : tensor<96x64xbf16> * tensor<64x64xbf16> -> tensor<96x64xf32>
+  tt.return
+}
+
+// -----
+
+// Control: M 64 takes wgmma exactly at 4 warps.
+// CHECK-LABEL: @dot_64x96
+// CHECK: tt.dot {{.*}} -> tensor<64x96xf32>
+// W8-LABEL: @dot_64x96
+// W8: tt.dot {{.*}} -> tensor<64x128xf32>
+tt.func @dot_64x96(%pb: !tt.ptr<f16>) {
+  %a = arith.constant dense<1.0> : tensor<64x64xf16>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x96x!tt.ptr<f16>>
+  %b = tt.load %sb : tensor<64x96x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<64x96xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 32 on dim 1, whose power-of-two part is 32}}
+  %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x96xf16> -> tensor<64x96xf32>
   tt.return
 }

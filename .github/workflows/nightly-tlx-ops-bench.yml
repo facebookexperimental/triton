@@ -1,10 +1,7 @@
 name: Nightly TLX.ops Bench
-# Runs the tlx.ops perf suite (python/test/tlx_benchmark) on B200, H100 and
-# MI350 for a main commit picked from gpu-tests.yml's push runs
-# (tlx_ops_bench_pick.py). It installs the wheel build.yml makes for that
-# commit, usually the one its GPU tests ran on. The commit's TLX test results
-# are recorded with each platform's summary, not required to be green.
-# GPU_CI_SKIP_PLATFORMS (for example "b200") skips a platform here too.
+# The nightly picks main from GPU CI. On schedule it also benchmarks each
+# release branch's last push of the previous UTC day, if the branch had one.
+# GPU_CI_SKIP_PLATFORMS (for example "b200") applies to both.
 on:
   schedule:
     - cron: '0 14 * * *'
@@ -23,13 +20,61 @@ permissions:
   contents: read
 
 concurrency:
+  # Serialize main summary writes without letting a manual backfill evict a pending nightly.
   group: nightly-tlx-ops-bench
   cancel-in-progress: false
+  queue: max
 
 jobs:
+  # Release discovery must still run when main already has all its summaries.
+  discover-releases:
+    if: >-
+      github.event_name == 'schedule' && github.repository == 'facebookexperimental/triton' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      releases: ${{ steps.pick.outputs.releases }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pick yesterday's last push per release branch
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SKIP_PLATFORMS: ${{ vars.GPU_CI_SKIP_PLATFORMS }}
+        run: python3 .github/scripts/tlx_ops_bench_pick.py --releases
+
+  release:
+    name: Release ${{ matrix.branch }}
+    needs: discover-releases
+    if: needs.discover-releases.outputs.releases != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover-releases.outputs.releases) }}
+    # The shared workflow declares issue and action permissions for main-only jobs.
+    permissions:
+      id-token: write
+      contents: write
+      issues: write
+      actions: write
+    uses: ./.github/workflows/_tlx-ops-bench-release.yml
+    with:
+      branch: ${{ matrix.branch }}
+      sha: ${{ matrix.sha }}
+      version: ${{ matrix.version }}
+      push_run_id: ${{ matrix.push_run_id }}
+      timestamp: ${{ matrix.timestamp }}
+
   resolve:
     if: >-
-      github.repository_owner == 'facebookexperimental' &&
+      github.repository_owner == 'facebookexperimental' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
@@ -68,6 +113,7 @@ jobs:
     with:
       ref: ${{ needs.resolve.outputs.sha }}
 
+  # CI Health recognizes the bare platform names as main nightly results.
   b200:
     needs: [resolve, build]
     if: needs.resolve.outputs.version != '' && !contains(vars.GPU_CI_SKIP_PLATFORMS, 'b200')
@@ -139,6 +185,10 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - name: Backfill unarchived hot summaries before pruning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/tlx_ops_bench_dashboard.py backfill
       - name: Keep the last 60 nights on the tlx-ops-bench release
         env:
           GH_TOKEN: ${{ github.token }}
