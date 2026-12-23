@@ -239,6 +239,14 @@ def _check_reg_auto_ws_alignment(name: str, value: Optional[int]) -> None:
 
 @dataclass(frozen=True)
 class CUDAOptions:
+    sr_launch: tuple = ()
+    sr_grid: int = 0
+    sr_mode: str = ""
+    sr_ownership: str = "checked"
+    sr_overflow: str = "satfinite"
+    sr_entropy: str = "element"
+    sr_site: str = ""
+    sr_rounds: int = 10
     num_warps: int = 4
     num_ctas: int = 1
     num_stages: int = 3
@@ -370,6 +378,7 @@ class CUDABackend(BaseBackend):
 
         args = {"arch": knobs.runtime.override_arch or f"sm{self.target.arch}"}
         args.update({k: opts[k] for k in CUDAOptions.__dataclass_fields__.keys() if k in opts if opts[k] is not None})
+        args["sr_launch"] = tuple(tuple(item) for item in args.get("sr_launch", ()))
         capability = int(self._parse_arch(args["arch"]))
 
         if "enable_tree_reduction" not in args:
@@ -840,6 +849,8 @@ class CUDABackend(BaseBackend):
 
             warnings.warn(warning_msg, stacklevel=2)
 
+        if opt.sr_mode == "enabled":
+            mod.set_attr("tt.sr_grid", ir.builder(mod.context).get_int32_attr(opt.sr_grid))
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
@@ -860,6 +871,9 @@ class CUDABackend(BaseBackend):
         passes.ttir.add_combine(pm)
         passes.ttir.add_reorder_broadcast(pm)
         passes.common.add_cse(pm)
+        passes.ttir.add_materialize_stochastic_rounding(pm, opt.sr_mode, opt.sr_site, opt.sr_rounds, capability,
+                                                        get_ptx_version_from_options(opt, capability), opt.sr_ownership,
+                                                        opt.sr_entropy)
         passes.ttir.add_triton_licm(pm)
         passes.ttir.add_uplift_while_to_for(pm)
         passes.common.add_canonicalizer(pm)
@@ -924,6 +938,8 @@ class CUDABackend(BaseBackend):
         dump_enabled = pm.enable_debug()
         emuTF32 = capability // 10 >= 8
         passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", opt.num_warps, 32, opt.num_ctas)
+        nvidia.passes.hopper.add_form_multi_cta_collectives(pm, capability, use_meta_ws)
+        nvidia.passes.hopper.add_lower_cluster_reduce_to_ttgir(pm)
         # Check user-visible tt.dot 2-CTA legality before lowering rewrites
         # dot dependencies into TMEM alloc/load/store chains.
         if (capability // 10 >= 10 and opt.cluster_dims is not None and max(opt.cluster_dims) >= 2
@@ -1098,7 +1114,6 @@ class CUDABackend(BaseBackend):
             nvidia.passes.ttnvgpuir.add_tma_store_buffer_reuse(pm)
         smem_budget = _max_shared_mem_for_capability(capability)
         passes.ttgpuir.add_remove_layout_conversions(pm, 0)
-        nvidia.passes.hopper.add_multi_cta_reduction(pm)
         # TODO: Find the optimal place in the pipeline for this pass.
         nvidia.passes.ttnvgpuir.add_prune_unused_barriers(pm)
         if knobs.nvidia.enable_interleave_tmem:
