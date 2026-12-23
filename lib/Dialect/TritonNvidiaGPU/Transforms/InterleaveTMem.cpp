@@ -28,6 +28,241 @@ inline bool isWSBarrierReorderEnabled() {
 
 namespace {
 
+// SES (separate epilogue store) under a CLC persistent tile loop: the
+// epilogue's TMEM loads stay grouped ahead of the accumulator release, because
+// the per-subtile waits on the store partition's staging slots sit in the same
+// ordered region as that release and canAdvanceWSBarrier cannot order them.
+// The whole tile is then live in registers (2-CTA 128x256 addmm: 109 LDL / 103
+// STL in the epilogue). When it relieves real register pressure, the load
+// chain, with the release it carries, may sink past waits on TMA store-staging
+// buffers. TRITON_DISABLE_SES_CLC_SINK=1 turns this off.
+bool isSesClcSinkEnabled() {
+  return !triton::tools::getBoolEnv("TRITON_DISABLE_SES_CLC_SINK");
+}
+
+// The CLC persistent tile loop around `op`, if it has a separate epilogue
+// store partition.
+Operation *getSesClcTileLoop(Operation *op) {
+  for (Operation *p = op->getParentOp(); p; p = p->getParentOp()) {
+    if (!p->hasAttr("ttg.clc_persistent"))
+      continue;
+    auto ses = p->getAttrOfType<BoolAttr>("tt.separate_epilogue_store");
+    return ses && ses.getValue() ? p : nullptr;
+  }
+  return nullptr;
+}
+
+// Sinking the loads past the staging waits moves the accumulator release
+// behind the epilogue's stores. That only pays when (a) the MMA has another
+// accumulator buffer to fill in the meantime; otherwise the next tile's MMA
+// waits for the whole epilogue (1-CTA 256x256 DP2 ES8: 154 -> 182 us), and
+// (b) the buffer's loads, grouped ahead of the release, would not fit in
+// registers anyway.
+constexpr int64_t kSesClcSinkMinRegsPerThread = 128;
+
+bool sesClcSinkRelievesPressure(Value buffer, Operation *load) {
+  auto idx = getMemDescBufferIndex(buffer);
+  if (!idx)
+    return false;
+  auto arrayTy = cast<ttg::MemDescType>(idx.getSrc().getType());
+  ArrayRef<int64_t> shape = arrayTy.getShape();
+  if (shape.size() < 2 || shape.front() < 2)
+    return false;
+  int64_t elems = 1;
+  for (int64_t d : shape.drop_front())
+    elems *= d;
+  int64_t threads = 32 * ttg::lookupNumWarps(load);
+  int64_t bits = arrayTy.getElementType().getIntOrFloatBitWidth();
+  return threads > 0 &&
+         elems * bits / 32 / threads > kSesClcSinkMinRegsPerThread;
+}
+
+// Local copy: release/3.8.x keeps this file-local in TritonGPU Utility.cpp.
+Value resolveWarpSpecializeCapture(Value value) {
+  llvm::SmallDenseSet<Value> visited;
+  while (visited.insert(value).second) {
+    auto arg = dyn_cast<BlockArgument>(value);
+    if (!arg)
+      break;
+    auto partitions = dyn_cast<ttg::WarpSpecializePartitionsOp>(
+        arg.getOwner()->getParentOp());
+    if (!partitions)
+      break;
+    value = partitions.getExplicitCaptures()[arg.getArgNumber()];
+  }
+  return value;
+}
+
+// buffer.id of the allocation `v` views, looking through memdesc views and
+// warp_specialize captures; -1 when it has none.
+int64_t getAllocBufferId(Value v) {
+  Value root = getMemDescRoot(v);
+  Value resolved = resolveWarpSpecializeCapture(root);
+  if (resolved != root)
+    resolved = getMemDescRoot(resolved);
+  if (Operation *def = resolved.getDefiningOp())
+    if (auto id = def->getAttrOfType<IntegerAttr>("buffer.id"))
+      return id.getInt();
+  return -1;
+}
+
+std::optional<int32_t> getSingleAsyncTaskId(Operation *op) {
+  auto ids = op->getAttrOfType<DenseI32ArrayAttr>("async_task_id");
+  if (!ids || ids.size() != 1)
+    return std::nullopt;
+  return ids.asArrayRef().front();
+}
+
+bool isEpilogueStorePartition(Operation *op, int32_t task) {
+  auto ws = op->getParentOfType<ttg::WarpSpecializeOp>();
+  auto types =
+      ws ? ws->getAttrOfType<ArrayAttr>("ttg.partition.types") : nullptr;
+  if (!types || task < 0 || task >= static_cast<int32_t>(types.size()))
+    return false;
+  auto name = dyn_cast<StringAttr>(types[task]);
+  return name && name.getValue() == "epilogue_store";
+}
+
+// Facts about one function's buffers for the SES sink, computed once.
+struct SesClcSinkInfo {
+  // Store-staging buffers (buffer.tmaStaging = 1; 2 is reduce staging) that
+  // one partition writes and only the epilogue_store partition reads, by TMA
+  // store. That partition frees a slot after TMA-storing data the writer
+  // already wrote, so the writer's wait for a free slot never waits on a later
+  // MMA, and thus not on the release being sunk. Waits on other channels (e.g.
+  // a TMA-loaded bias produced by the load partition) can depend on MMA
+  // progress through the operand ring, so the sink does not pass them on this
+  // basis.
+  struct StoreStaging {
+    int32_t writerTask;
+    int32_t storeTask;
+  };
+  llvm::DenseMap<int32_t, StoreStaging> storeStaging;
+  // Per buffer, whether its only writes are TMA loads issued in the operand
+  // loads' tile iteration: directly in the CLC tile loop's body, after the K
+  // loop that TMA-loads the MMA operands, with no software-pipeline stage. A
+  // wait on such a buffer for tile i needs at most MMA(i), which needs only
+  // releases <= i-2 with two accumulator buffers, so the sunk release of tile
+  // i cannot block it. A tile-skewed producer could make it wait on MMA(i+2);
+  // loop.stage detects skew because the CLC tile loop is an scf.while, which
+  // the software pipeliner never expands.
+  llvm::DenseMap<int32_t, bool> producedInTileIteration;
+
+  explicit SesClcSinkInfo(Operation *func) {
+    llvm::SmallDenseSet<int64_t> operandIds;
+    func->walk([&](MMAv5OpInterface mma) {
+      operandIds.insert(getAllocBufferId(mma.getA()));
+      operandIds.insert(getAllocBufferId(mma.getB()));
+    });
+    auto isOperandKLoop = [&](Operation *op) {
+      auto loop = dyn_cast<scf::ForOp>(op);
+      return loop && loop.walk([&](AsyncTMACopyGlobalToLocalOp copy) {
+                           return operandIds.contains(
+                                      getAllocBufferId(copy.getResult()))
+                                      ? WalkResult::interrupt()
+                                      : WalkResult::advance();
+                         })
+                         .wasInterrupted();
+    };
+    auto inTileIteration = [&](Operation *op) {
+      auto copy = dyn_cast<AsyncTMACopyGlobalToLocalOp>(op);
+      Operation *parent = op->getParentOp();
+      if (!copy || copy->hasAttr("loop.stage") || !isa<scf::WhileOp>(parent) ||
+          !parent->hasAttr("ttg.clc_persistent"))
+        return false;
+      for (Operation *p = op->getPrevNode(); p; p = p->getPrevNode())
+        if (isOperandKLoop(p))
+          return true;
+      return false;
+    };
+
+    llvm::SmallDenseSet<int32_t> stagingIds;
+    func->walk([&](ttg::LocalAllocOp alloc) {
+      auto id = alloc->getAttrOfType<IntegerAttr>("buffer.id");
+      auto kind = alloc->getAttrOfType<IntegerAttr>("buffer.tmaStaging");
+      if (id && kind && kind.getInt() == 1)
+        stagingIds.insert(id.getInt());
+    });
+    struct StagingAccess {
+      llvm::SmallDenseSet<int32_t> writers, storers;
+      bool other = false;
+    };
+    llvm::DenseMap<int32_t, StagingAccess> stagingAccess;
+
+    func->walk([&](MemoryEffectOpInterface iface) {
+      Operation *op = iface.getOperation();
+      SmallVector<MemoryEffects::EffectInstance> effects;
+      iface.getEffects(effects);
+      for (auto &effect : effects) {
+        Value v = effect.getValue();
+        bool write = isa<MemoryEffects::Write>(effect.getEffect());
+        if (!v || !isa<ttg::MemDescType>(v.getType()) ||
+            !(write || isa<MemoryEffects::Read>(effect.getEffect())))
+          continue;
+        int64_t id = getAllocBufferId(v);
+        if (id < 0)
+          continue;
+        if (write) {
+          auto copy = dyn_cast<AsyncTMACopyGlobalToLocalOp>(op);
+          bool ok = copy && v == copy.getResult() && inTileIteration(op);
+          auto [it, inserted] = producedInTileIteration.try_emplace(id, ok);
+          if (!inserted)
+            it->second = it->second && ok;
+        }
+        if (!stagingIds.contains(id))
+          continue;
+        StagingAccess &access = stagingAccess[id];
+        std::optional<int32_t> task = getSingleAsyncTaskId(op);
+        if (task && !write && isa<AsyncTMACopyLocalToGlobalOp>(op) &&
+            isEpilogueStorePartition(op, *task))
+          access.storers.insert(*task);
+        else if (task && write && isa<ttg::LocalStoreOp>(op))
+          access.writers.insert(*task);
+        else
+          access.other = true;
+      }
+    });
+    for (auto &[id, access] : stagingAccess)
+      if (!access.other && access.writers.size() == 1 &&
+          access.storers.size() == 1 &&
+          *access.writers.begin() != *access.storers.begin())
+        storeStaging[id] = {*access.writers.begin(), *access.storers.begin()};
+  }
+
+  static bool allGuarded(std::optional<DictionaryAttr> constraints,
+                         function_ref<bool(int32_t)> pred) {
+    auto ws = getWSBarrierConstraints(constraints);
+    if (!ws)
+      return false;
+    auto guarded = ws.getAs<DenseI32ArrayAttr>("guardedBufferIds");
+    return guarded && !guarded.empty() &&
+           llvm::all_of(guarded.asArrayRef(), pred);
+  }
+
+  // `wait` is the staging writer waiting for the epilogue_store partition to
+  // free a slot.
+  bool isStoreStagingSlotWait(Operation *wait,
+                              std::optional<DictionaryAttr> c) const {
+    auto ws = getWSBarrierConstraints(c);
+    auto peer = ws ? ws.getAs<IntegerAttr>("dstTask") : nullptr;
+    std::optional<int32_t> task = getSingleAsyncTaskId(wait);
+    if (!peer || !task)
+      return false;
+    return allGuarded(c, [&](int32_t id) {
+      auto it = storeStaging.find(id);
+      return it != storeStaging.end() && it->second.writerTask == *task &&
+             it->second.storeTask == peer.getInt();
+    });
+  }
+
+  bool guardsOnlyTileIterationProducts(std::optional<DictionaryAttr> c) const {
+    return allGuarded(c, [&](int32_t id) {
+      auto it = producedInTileIteration.find(id);
+      return it != producedInTileIteration.end() && it->second;
+    });
+  }
+};
+
 // If we don't know the effects of the op, we add all possible effects.
 void addAllValuelessEffects(
     SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
@@ -362,7 +597,8 @@ bool haveDisjointGuardedBuffers(std::optional<DictionaryAttr> a,
 // barriers from independent channels.
 bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
                          Operation *next,
-                         std::optional<DictionaryAttr> opConstraints) {
+                         std::optional<DictionaryAttr> opConstraints,
+                         const SesClcSinkInfo *ses, bool &passedSesOnly) {
   bool dep = false;
   for (auto operand : getNestedOperands(next)) {
     if (llvm::any_of(useChain, [&](Operation *op) {
@@ -405,8 +641,41 @@ bool canSinkUseChainPast(Value buffer, ArrayRef<Operation *> useChain,
           hasWSBarrierConstraints(nextArrive.getConstraints()) &&
           haveDisjointGuardedBuffers(chainArrive.getConstraints(),
                                      nextArrive.getConstraints());
-      if (!arrivesCanSwap && !canAdvanceWSBarrier(opConstraints, next))
+      // SES staging sink (see SesClcSinkInfo). The load's own buffer is
+      // identified by the guarded set of the release arrive it carries
+      // (opConstraints): TMEM partition arguments carry no buffer.id.
+      std::optional<DictionaryAttr> nextConstraints;
+      if (auto wait = dyn_cast<WaitBarrierOp>(next))
+        nextConstraints = wait.getConstraints();
+      else if (auto arrive = dyn_cast<ArriveBarrierOp>(next))
+        nextConstraints = arrive.getConstraints();
+      bool sesScope = ses && opConstraints && nextConstraints &&
+                      isSesClcSinkEnabled() && getSesClcTileLoop(next) &&
+                      sesClcSinkRelievesPressure(buffer, useChain.front());
+      // In scope, the chain may pass a staging slot wait, or an arrive on a
+      // disjoint buffer: passing an arrive cannot deadlock, and the disjoint
+      // guarded sets rule out a data hazard.
+      bool sesPass =
+          sesScope && hasWSBarrierConstraints(nextConstraints) &&
+          haveDisjointGuardedBuffers(opConstraints, nextConstraints) &&
+          (!isa<WaitBarrierOp>(next) ||
+           ses->isStoreStagingSlotWait(next, nextConstraints));
+      bool stockPass =
+          arrivesCanSwap || canAdvanceWSBarrier(opConstraints, next);
+      if (!stockPass && !sesPass)
         return false;
+      // Once past a barrier only the SES rule admits, the chain reaches waits
+      // it never reached before; canAdvanceWSBarrier admits some of them by
+      // ordered region, so also require their producers to be in the operand
+      // loads' tile iteration.
+      if (passedSesOnly && !sesPass && isa<WaitBarrierOp>(next) &&
+          !ses->guardsOnlyTileIterationProducts(nextConstraints))
+        return false;
+      if (sesPass && !stockPass) {
+        LLVM_DEBUG(llvm::dbgs()
+                   << "[ses-clc-sink] sink past " << *next << "\n");
+        passedSesOnly = true;
+      }
     } else {
       // Legacy safe behavior: don't sink past barrier signals, since they may
       // guard the liverange of the buffer.
@@ -468,7 +737,8 @@ bool isChainInPlace(ArrayRef<Operation *> useChain, Operation *insertBefore) {
 // When opConstraints is provided, uses canAdvanceWSBarrier to decide whether
 // the op can sink past barriers from independent channels.
 bool sinkOps(Value buffer, SmallVectorImpl<Operation *> &useChain,
-             std::optional<DictionaryAttr> opConstraints) {
+             std::optional<DictionaryAttr> opConstraints,
+             const SesClcSinkInfo *ses, bool &passedSesOnly) {
   Operation *insertBefore = nullptr;
   Operation *next = useChain.back()->getNextNode();
   while (next && !next->hasTrait<OpTrait::IsTerminator>()) {
@@ -484,7 +754,8 @@ bool sinkOps(Value buffer, SmallVectorImpl<Operation *> &useChain,
     }
     insertBefore = next;
     bool dep = false;
-    if (!canSinkUseChainPast(buffer, useChain, next, opConstraints))
+    if (!canSinkUseChainPast(buffer, useChain, next, opConstraints, ses,
+                             passedSesOnly))
       dep = true;
     if (dep)
       break;
@@ -511,9 +782,10 @@ SmallVector<Operation *> getMovableUseChain(Operation *op) {
 
 // Try to sink a load and a collection of its users.
 bool trySinkOp(Operation *op, Value buffer,
-               std::optional<DictionaryAttr> opConstraints) {
+               std::optional<DictionaryAttr> opConstraints,
+               const SesClcSinkInfo *ses, bool &passedSesOnly) {
   SmallVector<Operation *> useChain = getMovableUseChain(op);
-  return sinkOps(buffer, useChain, opConstraints);
+  return sinkOps(buffer, useChain, opConstraints, ses, passedSesOnly);
 }
 
 bool isTMAStoreLike(Operation *op) {
@@ -573,7 +845,7 @@ DenseMap<Operation *, DictionaryAttr> buildTMemLoadConstraints(Block &block) {
   return memOpConstraints;
 }
 
-void processBlock(BlockInterleaveInfo &info) {
+void processBlock(BlockInterleaveInfo &info, const SesClcSinkInfo *ses) {
   Block &block = *info.block;
   bool reorderWSBarriers = isWSBarrierReorderEnabled();
 
@@ -608,7 +880,9 @@ void processBlock(BlockInterleaveInfo &info) {
     std::optional<DictionaryAttr> constraints =
         it != memOpConstraints.end() ? std::optional<DictionaryAttr>(it->second)
                                      : std::nullopt;
-    while (trySinkOp(op, buffer, constraints)) {
+    // Kept across calls: a later call starts from where the last one stopped.
+    bool passedSesOnly = false;
+    while (trySinkOp(op, buffer, constraints, ses, passedSesOnly)) {
     }
   };
   for (auto [op, buffer] : info.opsToSink)
@@ -650,8 +924,14 @@ struct TritonNvidiaGPUInterleaveTMemPass
         return;
       blocksToProcess.push_back(std::move(info));
     });
-    for (auto &info : blocksToProcess)
-      processBlock(info);
+    DenseMap<Operation *, std::unique_ptr<SesClcSinkInfo>> sesInfo;
+    for (auto &info : blocksToProcess) {
+      auto func = info.block->getParentOp()->getParentOfType<triton::FuncOp>();
+      std::unique_ptr<SesClcSinkInfo> &ses = sesInfo[func];
+      if (func && !ses)
+        ses = std::make_unique<SesClcSinkInfo>(func);
+      processBlock(info, ses.get());
+    }
   }
 };
 
