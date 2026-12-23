@@ -13,6 +13,7 @@
     "blackwell-accumulator-orchestration.md",
     "blackwell-tmem-storage-aliasing.md",
     "blackwell-tmem-epilogue-fusion.md",
-    "blackwell-persistent-tcgen05.md"
+    "blackwell-persistent-tcgen05.md",
+    "blackwell-warp-spec-gemm.md"
   ]
 }
