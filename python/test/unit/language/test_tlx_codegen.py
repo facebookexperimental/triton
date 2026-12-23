@@ -7995,21 +7995,50 @@ def test_gfx1250_mxgemm_tdm_split_compiles(DTYPE_B, TDM_SPLIT, BLOCK_M, BLOCK_K)
                          [(m, 4 if m >= 256 else 2, 1, w, s, "i32")
                           for m in (64, 128, 256, 512)
                           for w in (0, 2048)
-                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64")] +
+                          for s in (False, True)] + [(128, 2, 1, 2048, True, "i64"), (64, 1, 1, 2048, True, "i32")] +
                          # The 32-row waves that serving selects for windows and short contexts.
                          [(m, m // 32, 2, w, s, "i32") for m in (64, 128) for w in (0, 2048) for s in (False, True)])
-def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type):
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
+def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled, length_type, kv_dtype):
     """Exercise all packed tiles, wave shapes and cache layouts without a gfx1250 device."""
+    fp8 = kv_dtype == "fp8e4nv"
+    # Stage the output for the single-wave FP8 window tile and wide tiles.
+    staged = warps == 1 or block_m >= 256 or (waves == 2 and (block_m == 128 or (fp8 and shuffled and window != 0)))
+    _compile_paged_prefill(block_m, warps, waves, staged, window, shuffled, length_type, kv_dtype, 2, fp8)
+
+
+@pytest.mark.parametrize("kv_heads", [2, 4])
+@pytest.mark.parametrize("shuffled", [False, True])
+@pytest.mark.parametrize("kv_dtype", ["bf16", "fp8e4nv"])
+def test_gfx1250_paged_prefill_compiles_window_2047(kv_heads, shuffled, kv_dtype):
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250 import _select_packed
+
+    # Small grids, full and partial windows, and contexts covered by the window.
+    bounds = [(17, 4097), (513, 4097), (3000, 4097), (513, 2047)]
+    configs = {
+        _select_packed(sq, sk, 2047, batch=8, kv_heads=kv_heads, fp8_shuffled=shuffled and kv_dtype == "fp8e4nv")
+        for sq, sk in bounds
+    }
+    for config in sorted(configs):
+        _compile_paged_prefill(*config, 2047, shuffled, "i64", kv_dtype, kv_heads, False)
+
+
+def _compile_paged_prefill(block_m, warps, waves, staged, window, shuffled, length_type, kv_dtype, kv_heads,
+                           k_per_head):
     from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
 
-    # Staged output, as serving selects it: wide tiles, and 128-row tiles at
-    # two waves per SIMD (windows, or many heads with window 0).
-    staged = block_m >= 256 or (waves == 2 and block_m == 128)
-    constants = {"KH": 2, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged}
+    fp8 = kv_dtype == "fp8e4nv"
+    constants = {
+        "KH": kv_heads, "WINDOW": window, "BM": block_m, "SHUFFLED": shuffled, "STAGED": staged, "K_PER_HEAD":
+        k_per_head, "V_PER_HEAD": False
+    }
+    if not fp8:
+        constants.update(KScale=None, VScale=None)
     signature = {
-        "Q": "*bf16", "K": "*bf16", "V": "*bf16", "Tables": "*i32", "Out": "*bf16", "CuQ": "*i32", "UsedK":
-        f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32", **{name: "constexpr"
-                                                                      for name in constants}
+        "Q": "*bf16", "K": f"*{kv_dtype}", "V": f"*{kv_dtype}", "KScale": "*fp32", "VScale": "*fp32", "Tables": "*i32",
+        "Out": "*bf16", "CuQ": "*i32", "UsedK": f"*{length_type}", "NPAGES": "i32", "TABLE_STRIDE": "i32",
+        **{name: "constexpr"
+           for name in constants}
     }
     compiled = triton_compile(
         ASTSource(packed_prefill_kernel, signature, constants), target=GPUTarget("hip", "gfx1250", 32), options={
@@ -8023,12 +8052,15 @@ def test_gfx1250_paged_prefill_compiles(block_m, warps, waves, window, shuffled,
     assert "v_wmma" in amdgcn
     assert compiled.metadata.shared <= 320 * 1024
     assert ("tensor_store_from_lds" in amdgcn or "tensor.store.from.lds" in amdgcn) == staged
-    if waves == 2:
-        # Two resident waves per SIMD must not be bought with spills.
+    if fp8:
+        # Both cache layouts should load FP8 packs, including on replay.
+        assert "ds_load_u8" not in amdgcn
+    if waves == 2 or warps == 1:
+        # Keep both the two-resident-wave and single-wave window tiles spill-free.
         assert re.search(r"^\s*\.vgpr_spill_count:\s*0\s*$", amdgcn, re.MULTILINE)
 
 
-@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("window", [0, 2047, 2048])
 @pytest.mark.parametrize("fast,sq,sk,block_m,group,warps,waves,fixed", [
     (False, 65, 129, 32, 1, 2, 1, False),
     (False, 256, 2304, 64, 1, 4, 1, True),
