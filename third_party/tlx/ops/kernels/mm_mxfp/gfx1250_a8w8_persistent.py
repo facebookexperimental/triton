@@ -375,7 +375,7 @@ def mxgemm_a8w8_persistent_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M: tl.c
                                        [128 * stride_bn, 2 * stride_bn, tl.constexpr(1)], [2, 64, 256])
 
     operand_piece: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[256, 16]], [2, 64, 128],
-                                                                                     [2, 1, 0])
+                                                                                      [2, 1, 0])
     operand_layout: tl.constexpr = tlx.partitioned_shared_layout_encoding(2, 1, 1, operand_piece)
     scale_layout: tl.constexpr = tlx.padded_shared_layout_encoding.with_identity_for([[1024, 16]], [1, 1024], [1, 0])
     a_buf = tlx.local_alloc((2, 128, 128), tlx.dtype_of(a_ptr), RING, layout=operand_layout)
