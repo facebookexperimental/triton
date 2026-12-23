@@ -632,6 +632,7 @@ struct Transform2CTALoads
       } else if (auto reshape = dyn_cast<tt::ReshapeOp>(op)) {
         auto srcDim = mapSqueezeReshapeDim(
             reshape.getSrc().getType().getShape(), ty.getShape(), d);
+        // 3.8 still has allow_reorder, whose element order is not fixed.
         ok = !reshape.getAllowReorder() && srcDim &&
              visit(reshape.getSrc(), *srcDim);
       } else if (auto bcast = dyn_cast<tt::BroadcastOp>(op)) {
@@ -760,8 +761,7 @@ struct Transform2CTALoads
         newV = castTo(builder, loc, t, newTy);
       } else if (auto reshape = dyn_cast<tt::ReshapeOp>(op)) {
         Value r = tt::ReshapeOp::create(builder, loc, newTy.getShape(),
-                                        halfOf.lookup(reshape.getSrc()),
-                                        /*allowReorder=*/false);
+                                        halfOf.lookup(reshape.getSrc()));
         newV = castTo(builder, loc, r, newTy);
       } else if (auto bcast = dyn_cast<tt::BroadcastOp>(op)) {
         Value src = bcast.getSrc();
