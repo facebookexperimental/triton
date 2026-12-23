@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --nvgpu-2cta-transform-loads | FileCheck %s
+// RUN: triton-opt %s -split-input-file --nvgpu-2cta-transform-loads-legacy38 | FileCheck %s
 
 // Test: Transform B descriptor loads for 2-CTA mode.
 // When TCGen5MMAOp has two_ctas=true, the pass should:
