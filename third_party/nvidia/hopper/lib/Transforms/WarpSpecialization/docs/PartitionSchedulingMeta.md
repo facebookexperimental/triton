@@ -376,6 +376,19 @@ For each unscheduled inner-loop op with a tensor result:
 Scalar integer ops (loop counters) and `scf.yield` are excluded from this
 assignment since they are loop-control ops, not data-partition computation ops.
 
+### Epilogue inputs (non-MMA loads)
+
+A TMA load that never reaches an MMA (e.g. a fused epilogue's bias or
+gradient tile) is not routed to the default partition in Phase 4. Its users
+are deferred past Phase 5 and then join the partition that combines the input
+with an accumulator: a scheduled op in the load's forward slice that is also in
+an accumulator read's forward slice (`tmem_load`, or a `warp_group_dot`
+result). Epilogue stores in that intersection (`descriptor_store`,
+`async_tma_copy_local_to_global` and its token wait) don't count, since
+Phase 3 anchors them in the epilogue store partition. If the input meets no
+such op, or meets accumulators in more than one partition (data
+partitioning), its users take the default route.
+
 ### Phase 6: `schedulePostLoopOps`
 
 Schedules post-loop operations (called at the end of `getInitialSchedule`,
