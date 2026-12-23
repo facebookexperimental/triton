@@ -3,6 +3,7 @@
 #include "triton/Dialect/Triton/IR/OpInterfaces.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
@@ -114,6 +115,29 @@ bool dotSupportsAccInitFlag(Operation *op) {
     return true;
   }
   return false;
+}
+
+// Return true if the allocation's initial contents reach the MMA unchanged.
+// Any intervening write invalidates useD=false.
+bool accumulatorInitReachesMMA(triton::nvidia_gpu::MMAv5OpInterface mma) {
+  auto alloc =
+      mma.getAccumulator().getDefiningOp<triton::nvidia_gpu::TMEMAllocOp>();
+  if (!alloc)
+    return false;
+  Value token = mma.getAccDep();
+  Value allocToken = alloc.getToken();
+  if (!token || !allocToken)
+    return false;
+
+  while (token != allocToken) {
+    // TMEM loads advance the token without modifying the accumulator.
+    auto load = token.getDefiningOp<triton::nvidia_gpu::TMEMLoadOp>();
+    if (!load || token != load.getToken() ||
+        load.getSrc() != alloc.getResult() || !load.getDep())
+      return false;
+    token = load.getDep();
+  }
+  return true;
 }
 
 std::pair<Value, Operation *> getAccumulatorUseAndDef(Operation *op) {
@@ -394,6 +418,26 @@ public:
 
       scf::ForOp forOp = dyn_cast<scf::ForOp>(mmaOp->getParentOp());
       if (!forOp) {
+        // Outside a loop (e.g. a single-K-tile MMA in a CLC scf.while) only a
+        // constant-zero accumulator applies. release/3.8.x: only under Meta autoWS.
+        if (!isMetaWSEnabled(mmaOp))
+          continue;
+        auto [accUse, accDef] = getAccumulatorUseAndDef(mmaOp);
+        if (!accUse || !accDef || !isConstantZeroTensor(accUse))
+          continue;
+        if (auto tc05MmaOp =
+                dyn_cast<triton::nvidia_gpu::MMAv5OpInterface>(mmaOp);
+            tc05MmaOp && !accumulatorInitReachesMMA(tc05MmaOp))
+          continue;
+        if (auto useAccValue = getUseAccFlag(mmaOp)) {
+          auto useAcc = getBoolFromConstant(useAccValue);
+          if (!useAcc || *useAcc == false)
+            continue;
+        }
+        IRRewriter rewriter(mmaOp);
+        rewriter.setInsertionPoint(mmaOp);
+        setUseAccFlag(mmaOp, arith::ConstantOp::create(
+                                 rewriter, loc, rewriter.getBoolAttr(false)));
         continue;
       }
 
