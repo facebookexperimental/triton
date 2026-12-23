@@ -1,6 +1,4 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-test-ws-task-partition=num-warp-groups=3 | FileCheck %s
-// UNSUPPORTED: true
-// Fails on release/3.8.x; XFAILed on top of the stack.
 
 // CHECK-LABEL: @matmul_persistent_tma_ws_cooperative_kernel
 // CHECK: %[[#GA:]] = tt.descriptor_load {{.*}} {async_task_id = array<i32: 0>}
@@ -41,7 +39,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 
 // CHECK-LABEL: @load_with_cache_policy
-// CHECK: %[[#LOAD:]] = tt.load {{.*}} {async_task_id = array<i32: 0>, cachePolicy = #ttng.cache_policy<l1 = evict_last>}
+// CHECK: %[[#LOAD:]] = tt.load {{.*}} evictionPolicy = evict_last {async_task_id = array<i32: 0>}
 // CHECK: %[[#LOCAL:]] = ttg.local_alloc %[[#LOAD]]
 // CHECK: ttng.warp_group_dot %[[#LOCAL]], {{.*}} {async_task_id = array<i32: 1, 2>
   tt.func @load_with_cache_policy(%arg0: tensor<128x64x!tt.ptr<f16>, #blocked>, %arg1: !tt.tensordesc<64x256xf16>, %arg2: i32) {
@@ -49,7 +47,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c1_i32 = arith.constant 1 : i32
     %cst = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #mma>
     %0 = scf.for %arg3 = %c0_i32 to %arg2 step %c1_i32 iter_args(%arg4 = %cst) -> tensor<128x256xf32, #mma> : i32 {
-      %1 = tt.load %arg0 {cachePolicy = #ttng.cache_policy<l1 = evict_last>} : tensor<128x64x!tt.ptr<f16>, #blocked>
+      %1 = tt.load %arg0 evictionPolicy = evict_last : tensor<128x64x!tt.ptr<f16>, #blocked>
       %2 = ttg.local_alloc %1 : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
       %3 = tt.descriptor_load %arg1[%arg3, %arg3] : !tt.tensordesc<64x256xf16> -> tensor<64x256xf16, #blocked1>
       %4 = ttg.local_alloc %3 : (tensor<64x256xf16, #blocked1>) -> !ttg.memdesc<64x256xf16, #shared, #smem>
