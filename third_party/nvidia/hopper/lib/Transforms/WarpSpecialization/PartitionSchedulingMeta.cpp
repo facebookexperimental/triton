@@ -113,6 +113,8 @@ inline Operation *getAccumulatorBuffer(Operation *op) {
   return nullptr;
 }
 
+static bool isScalarOp(Operation *op);
+
 static void dropWarpSpec(LoopLikeOpInterface loop) {
   loop->removeAttr(triton::kWarpSpecializeAttrName);
   loop->removeAttr(kPartitionStagesAttrName);
@@ -2082,9 +2084,14 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   SmallVector<
       std::tuple<Operation *, LoopLikeOpInterface, SetVector<Operation *>>>
       nonMMALoads;
-  if (defaultPartition &&
+  bool scheduleLoadUsers =
+      defaultPartition &&
       (!layout.reductionPartition || defaultPartition != reductionPartition ||
-       mmas.empty())) {
+       mmas.empty());
+  // Without a default partition (e.g. a persistent GEMM laid out as gemm, load
+  // and computation) load users are left to propagatePartitions, but non-MMA
+  // loads are still recorded for the accumulator join below.
+  if (scheduleLoadUsers || (!defaultPartition && !mmas.empty())) {
     for (Operation *loadOrAlloc : loadsAndAllocs) {
       LoopLikeOpInterface parentLoop = getEnclosingSupportedLoop(loadOrAlloc);
       if (!parentLoop) {
@@ -2107,7 +2114,8 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
           continue;
         }
       }
-      scheduleUsers(parentLoop, schedule, defaultPartition, loadOrAlloc);
+      if (scheduleLoadUsers)
+        scheduleUsers(parentLoop, schedule, defaultPartition, loadOrAlloc);
     }
   }
 
@@ -2401,32 +2409,70 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   // input with an accumulator: a scheduled op in the load's slice that also
   // uses an accumulator read (tmem_load, or a WarpGroupDot result). If no such
   // op exists, or the input meets accumulators in more than one partition
-  // (data partitioning), the users keep the default route.
+  // (data partitioning), the users keep the default route. With no default
+  // partition, an input that meets the unplaced ops of exactly one
+  // accumulator joins that accumulator's ops in a computation partition.
   if (!nonMMALoads.empty()) {
+    // One forward slice per accumulator read; getForwardSlice drops its root,
+    // so add the read after it. A Hopper warp_group_dot sits in the K loop and
+    // its slice ends at the inner scf.yield, so outer-loop epilogue inputs
+    // never meet it there.
+    SmallVector<SetVector<Operation *>> accSlices;
     SetVector<Operation *> accSlice;
     mainLoop->walk([&](Operation *op) {
       if (isa<ttng::TMEMLoadOp, ttng::WarpGroupDotOp>(op)) {
-        // getForwardSlice drops its root, so add the read after it.
-        getForwardSlice(op, &accSlice);
-        accSlice.insert(op);
+        SetVector<Operation *> &readSlice = accSlices.emplace_back();
+        getForwardSlice(op, &readSlice);
+        readSlice.insert(op);
+        accSlice.insert(readSlice.begin(), readSlice.end());
       }
     });
+    DenseMap<unsigned, Partition *> unplacedAccPartitions;
     for (auto &[load, loop, slice] : nonMMALoads) {
       SetVector<Partition *> dests;
+      // Accumulators whose unplaced, non-scalar ops the input reaches. A
+      // terminator has no results, so isScalarOp alone would count the loop's
+      // yield, which every loop-carried value reaches.
+      SetVector<unsigned> unplacedAccs;
       for (Operation *op : slice) {
         // A TMA store of the combined value sits in the epilogue store
         // partition, which says nothing about where the combine runs.
         if (!accSlice.contains(op) || isEpilogueStoreOp(op))
           continue;
         auto ids = safeGetPartitionIds(op);
+        // Count only ops the join below can place (same block as the load).
+        if (ids.empty() && !isScalarOp(op) &&
+            !op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+            op->getParentRegion() == load->getParentRegion())
+          for (auto [i, readSlice] : llvm::enumerate(accSlices))
+            if (readSlice.contains(op))
+              unplacedAccs.insert(i);
         if (ids.size() != 1)
           continue;
         Partition *p = schedule.getPartition(ids.front());
         if (p && p != layout.loadPartition)
           dests.insert(p);
       }
+      // Left alone, propagatePartitions gives these users to the load partition
+      // (their only def), which forces an fp32 accumulator handoff (plus a
+      // transposed copy for column reductions) through SMEM every tile.
+      if (!defaultPartition && dests.empty() && unplacedAccs.size() == 1) {
+        unsigned acc = unplacedAccs.front();
+        Partition *&accPartition = unplacedAccPartitions[acc];
+        if (!accPartition) {
+          accPartition = schedule.addPartition(0);
+          accPartition->setType("computation");
+        }
+        for (Operation *op : accSlices[acc])
+          if (!op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+              op->getParentRegion() == load->getParentRegion())
+            tryScheduleOp(accPartition, op);
+        dests.insert(accPartition);
+      }
       if (dests.size() != 1) {
-        scheduleUsers(loop, schedule, defaultPartition, load);
+        // With no default partition, leave them to propagatePartitions.
+        if (defaultPartition)
+          scheduleUsers(loop, schedule, defaultPartition, load);
         continue;
       }
       for (Operation *op : slice)
