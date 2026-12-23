@@ -578,6 +578,12 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     if (!tmaStore || !isTMAStoreLikeOp(tmaStore) ||
         tmaStore->getBlock() != waitOp->getBlock())
       continue;
+    // Delaying a wait that also releases barriers could hold them past a
+    // later wait_barrier whose producer needs them.
+    if (!waitOp.getBarriers().empty() || !waitOp.getBarrierPreds().empty() ||
+        !waitOp.getNvwsTokens().empty() ||
+        !waitOp.getNvwsTokenIndices().empty())
+      continue;
 
     Value buffer = getTMAStoreSource(tmaStore);
     for (auto it = std::next(waitOp->getIterator()),
