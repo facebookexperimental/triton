@@ -747,6 +747,7 @@ class TestTLXTemplates(TestCase):
         self.assertTrue(yielded, "heuristic offered no single-steady-iteration config")
 
 
+
 class TestWarpPipeSplitKCodegen(TestCase):
     """Deterministic codegen check for the AMD warp-pipe split-K template.
 
