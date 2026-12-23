@@ -1754,6 +1754,22 @@ static LogicalResult verifyMixedRadixViewOfView(Operation *op,
   return success();
 }
 
+bool isNpotAllocPrefixDim(MemDescSubsliceOp op, unsigned dim) {
+  MemDescType srcTy = op.getSrc().getType();
+  ArrayRef<int32_t> offsets = op.getOffsets();
+  size_t prefixRank =
+      offsets.size() - dropPipeliningDim(offsets, srcTy.getEncoding()).size();
+  if (!triton::tools::isNpotAllowed() || dim < prefixRank)
+    return false;
+  int64_t allocSize = dropPipeliningDim(
+      srcTy.getAllocShape(),
+      triton::unwrapTlxWrappers(srcTy.getEncoding()))[dim - prefixRank];
+  int64_t srcSize = srcTy.getDimSize(dim), size = op.getType().getDimSize(dim);
+  // A source that spans this dimension cannot already be offset in it.
+  return offsets[dim] == 0 && size != srcSize && srcSize == allocSize &&
+         !llvm::isPowerOf2_64(size) && npotExtentSpansAlloc(size, allocSize);
+}
+
 LogicalResult MemDescSubsliceOp::verify() {
   auto srcTy = getSrc().getType();
   auto dstTy = getType();
@@ -1841,11 +1857,7 @@ LogicalResult MemDescSubsliceOp::verify() {
     if (dim < prefixRank)
       continue;
     auto layoutDim = dim - prefixRank;
-    // A source that spans this dimension cannot already be offset in it.
-    if (triton::tools::isNpotAllowed() && offsets[dim] == 0 &&
-        srcTy.getDimSize(dim) == allocShape[layoutDim] &&
-        !llvm::isPowerOf2_64(dstTy.getDimSize(dim)) &&
-        npotExtentSpansAlloc(dstTy.getDimSize(dim), allocShape[layoutDim]))
+    if (isNpotAllocPrefixDim(*this, dim))
       continue;
 
     llvm::SmallVector<std::pair<mlir::StringAttr, int32_t>> namedOffsets;
