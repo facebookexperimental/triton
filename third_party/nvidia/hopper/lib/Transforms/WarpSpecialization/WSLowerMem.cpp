@@ -407,7 +407,8 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     auto copyOp =
         builder.createWithAsyncTaskIds<ttng::AsyncTMACopyGlobalToLocalOp>(
             tmaLoad.getLoc(), tmaLoad.getDesc(), tmaLoad.getIndices(),
-            tmaBarrier, pipelineBuffer, pred);
+            tmaBarrier, pipelineBuffer, pred, /*multicast=*/false,
+            tmaLoad.getCache(), tmaLoad.getEvict());
     if (tmaLoad->hasAttr(ttng::AttrTwoCTALoadName))
       copyOp.setTwoCta(true);
     copy = copyOp;
