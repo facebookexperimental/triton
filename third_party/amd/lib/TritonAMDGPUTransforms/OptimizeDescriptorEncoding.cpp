@@ -94,19 +94,26 @@ getSharedEncIfAllUsersAreDotEncPadded(Value loadedValue,
       auto userResEnc = cast<ttg::TensorOrMemDesc>(userResType).getEncoding();
       if (auto dotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(userResEnc)) {
         // For async descriptor loads, enable padding.
-        tempAttr =
-            composePaddedLayout(targetFeatures, dotOpEnc.getOpIdx(),
-                                dotOpEnc.getKWidth(), srcTy, sharedOrder);
+        tempAttr = composePaddedLayout(targetFeatures, dotOpEnc.getOpIdx(),
+                                       srcTy, sharedOrder);
       } else if (auto llEnc = dyn_cast<ttg::LinearEncodingAttr>(userResEnc)) {
         // We use linear layout directly for scaled dot fp8 operands. For such
         // cases, we need to look further down the def-use chain to find the dot
-        // op for the mfma layout to deduce operand index and other information.
+        // op for the wmma layout to deduce operand index and other information.
+        // Scales stay excluded here, unlike in the pipeliner: a descriptor
+        // load goes through LDS whatever this returns, composePaddedLayout
+        // only knows operands 0 and 1, and a scale without a desired
+        // encoding takes the padded fallback.
         unsigned opIdx;
         unsigned vecSize;
+        bool transposed = false;
         if (auto dotEnc = getDotEncoding<ttg::AMDWmmaEncodingAttr>(
-                userResult, &opIdx, &vecSize)) {
-          tempAttr =
-              composePaddedLayout(targetFeatures, opIdx, vecSize, srcTy, order);
+                userResult, &opIdx, &vecSize, &transposed)) {
+          // A tt.trans between the load and the dot swaps which dimension of
+          // srcTy is K, so the operand is laid out like the other one.
+          tempAttr = composePaddedLayout(targetFeatures,
+                                         transposed ? 1 - opIdx : opIdx, srcTy,
+                                         sharedOrder);
         }
       }
     }

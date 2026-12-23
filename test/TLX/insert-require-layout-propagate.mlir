@@ -347,8 +347,9 @@ module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 
 #mma_8 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
 #shared_8 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #shared_8_trans = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
-// CHECK-DAG: #[[$PADDED_A_TRANS:.*]] = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [32, 128]}>
-// CHECK-DAG: #[[$PADDED_B_TRANS:.*]] = #ttg.padded_shared<[128:+16] {order = [1, 0], shape = [32, 128]}>
+// The [32, 128] B tile is K-contiguous: it reaches the dot through
+// memdesc_trans, so it is padded like A.
+// CHECK-DAG: #[[$PADDED_TRANS:.*]] = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [32, 128]}>
 #smem_8 = #ttg.shared_memory
 module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @tdm_transposed_b_subslice_trans_feed_dot
@@ -356,26 +357,26 @@ module attributes {tlx.has_explicit_local_mem_access = true, "ttg.num-ctas" = 1 
       -> tensor<32x32xf32, #mma_8> {
     %c0 = arith.constant 0 : i32
     %cst = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #mma_8>
-    // CHECK: %[[ALLOC_A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #[[$PADDED_A_TRANS]], #smem, mutable>
+    // CHECK: %[[ALLOC_A:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #[[$PADDED_TRANS]], #smem, mutable>
     %alloc_a = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #shared_8, #smem_8, mutable>
-    // CHECK: %[[ALLOC_B:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #[[$PADDED_B_TRANS]], #smem, mutable>
+    // CHECK: %[[ALLOC_B:.*]] = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #[[$PADDED_TRANS]], #smem, mutable>
     %alloc_b = ttg.local_alloc : () -> !ttg.memdesc<2x32x128xf16, #shared_8, #smem_8, mutable>
-    // CHECK: %[[BUF_A:.*]] = ttg.memdesc_index %[[ALLOC_A]][%{{.*}}] : !ttg.memdesc<2x32x128xf16, #[[$PADDED_A_TRANS]], #smem, mutable> -> !ttg.memdesc<32x128xf16, #[[$PADDED_A_TRANS]], #smem, mutable>
+    // CHECK: %[[BUF_A:.*]] = ttg.memdesc_index %[[ALLOC_A]][%{{.*}}] : !ttg.memdesc<2x32x128xf16, #[[$PADDED_TRANS]], #smem, mutable> -> !ttg.memdesc<32x128xf16, #[[$PADDED_TRANS]], #smem, mutable>
     %buf_a = ttg.memdesc_index %alloc_a[%c0] : !ttg.memdesc<2x32x128xf16, #shared_8, #smem_8, mutable> -> !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable>
-    // CHECK: %[[BUF_B:.*]] = ttg.memdesc_index %[[ALLOC_B]][%{{.*}}] : !ttg.memdesc<2x32x128xf16, #[[$PADDED_B_TRANS]], #smem, mutable> -> !ttg.memdesc<32x128xf16, #[[$PADDED_B_TRANS]], #smem, mutable>
+    // CHECK: %[[BUF_B:.*]] = ttg.memdesc_index %[[ALLOC_B]][%{{.*}}] : !ttg.memdesc<2x32x128xf16, #[[$PADDED_TRANS]], #smem, mutable> -> !ttg.memdesc<32x128xf16, #[[$PADDED_TRANS]], #smem, mutable>
     %buf_b = ttg.memdesc_index %alloc_b[%c0] : !ttg.memdesc<2x32x128xf16, #shared_8, #smem_8, mutable> -> !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable>
     %positioned_a = amdg.update_tensor_descriptor %desc_a add_offsets = [%m, %k] pred = %p : !tt.tensordesc<32x128xf16>
     %tok_a = amdg.async_tdm_copy_global_to_local %positioned_a into %buf_a : !tt.tensordesc<32x128xf16> -> !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable>
     // CHECK: amdg.async_tdm_copy_global_to_local %{{.*}} into %[[BUF_B]]
     %positioned_b = amdg.update_tensor_descriptor %desc_b add_offsets = [%n, %k] pred = %p : !tt.tensordesc<32x128xf16>
     %tok_b = amdg.async_tdm_copy_global_to_local %positioned_b into %buf_b : !tt.tensordesc<32x128xf16> -> !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable>
-    // CHECK: %[[SUB_A:.*]] = ttg.memdesc_subslice %[[BUF_A]][0, 64] : !ttg.memdesc<32x128xf16, #[[$PADDED_A_TRANS]], #smem, mutable> -> !ttg.memdesc<32x32xf16, #[[$PADDED_A_TRANS]], #smem, mutable, 32x128>
+    // CHECK: %[[SUB_A:.*]] = ttg.memdesc_subslice %[[BUF_A]][0, 64] : !ttg.memdesc<32x128xf16, #[[$PADDED_TRANS]], #smem, mutable> -> !ttg.memdesc<32x32xf16, #[[$PADDED_TRANS]], #smem, mutable, 32x128>
     %sub_a = ttg.memdesc_subslice %buf_a[0, 64] : !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable> -> !ttg.memdesc<32x32xf16, #shared_8, #smem_8, mutable, 32x128>
-    // CHECK: %[[SUB_B:.*]] = ttg.memdesc_subslice %[[BUF_B]][0, 64] : !ttg.memdesc<32x128xf16, #[[$PADDED_B_TRANS]], #smem, mutable> -> !ttg.memdesc<32x32xf16, #[[$PADDED_B_TRANS]], #smem, mutable, 32x128>
+    // CHECK: %[[SUB_B:.*]] = ttg.memdesc_subslice %[[BUF_B]][0, 64] : !ttg.memdesc<32x128xf16, #[[$PADDED_TRANS]], #smem, mutable> -> !ttg.memdesc<32x32xf16, #[[$PADDED_TRANS]], #smem, mutable, 32x128>
     %sub_b = ttg.memdesc_subslice %buf_b[0, 64] : !ttg.memdesc<32x128xf16, #shared_8, #smem_8, mutable> -> !ttg.memdesc<32x32xf16, #shared_8, #smem_8, mutable, 32x128>
-    // CHECK: %[[TRANS_B:.*]] = ttg.memdesc_trans %[[SUB_B]] {order = array<i32: 1, 0>} : !ttg.memdesc<32x32xf16, #[[$PADDED_B_TRANS]], #smem, mutable, 32x128> -> !ttg.memdesc<32x32xf16, #{{.*}}, #smem, mutable, 128x32>
+    // CHECK: %[[TRANS_B:.*]] = ttg.memdesc_trans %[[SUB_B]] {order = array<i32: 1, 0>} : !ttg.memdesc<32x32xf16, #[[$PADDED_TRANS]], #smem, mutable, 32x128> -> !ttg.memdesc<32x32xf16, #{{.*}}, #smem, mutable, 128x32>
     %trans_b = ttg.memdesc_trans %sub_b {order = array<i32: 1, 0>} : !ttg.memdesc<32x32xf16, #shared_8, #smem_8, mutable, 32x128> -> !ttg.memdesc<32x32xf16, #shared_8_trans, #smem_8, mutable, 128x32>
-    // CHECK: %[[A:.*]] = ttg.local_load %[[SUB_A]] : !ttg.memdesc<32x32xf16, #[[$PADDED_A_TRANS]], #smem, mutable, 32x128> -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
+    // CHECK: %[[A:.*]] = ttg.local_load %[[SUB_A]] : !ttg.memdesc<32x32xf16, #[[$PADDED_TRANS]], #smem, mutable, 32x128> -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
     %a = ttg.local_load %sub_a : !ttg.memdesc<32x32xf16, #shared_8, #smem_8, mutable, 32x128> -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma_8, kWidth = 8}>>
     // CHECK: %[[B:.*]] = ttg.local_load %[[TRANS_B]] : !ttg.memdesc<32x32xf16, #{{.*}}, #smem, mutable, 128x32> -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
     %b = ttg.local_load %trans_b : !ttg.memdesc<32x32xf16, #shared_8_trans, #smem_8, mutable, 128x32> -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 1, parent = #mma_8, kWidth = 8}>>

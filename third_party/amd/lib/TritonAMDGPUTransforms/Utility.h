@@ -36,8 +36,7 @@ int deduceMinCountOnDefChain(Value defValue, Operation *consumerOp,
 // instruction shape) and useAsyncCopy.
 triton::gpu::PaddedSharedEncodingAttr
 composePaddedLayout(const triton::amdgpu::TargetFeatures &targetFeatures,
-                    int opIdx, unsigned vecWidth,
-                    triton::gpu::TensorOrMemDesc srcTy,
+                    int opIdx, triton::gpu::TensorOrMemDesc srcTy,
                     ArrayRef<unsigned> sharedOrder,
                     triton::gpu::DotOperandEncodingAttr dotOpEnc = {},
                     bool useAsyncCopy = false);
@@ -106,10 +105,27 @@ getTDMGatherScatterIndexEncoding(Operation *op, RankedTensorType indicesType);
 Value createUpdateTDMDescriptorOp(OpBuilder &builder, Location loc, Value desc,
                                   ValueRange addOffsets, Value pred);
 
+// Whether a transpose order swaps the two minor dimensions and leaves any
+// batch dimensions alone.
+inline bool swapsMinorDims(ArrayRef<int32_t> order) {
+  int64_t rank = order.size();
+  return rank >= 2 && order[rank - 2] == rank - 1 &&
+         order[rank - 1] == rank - 2;
+}
+
 // Returns the given |inputValue|'s dot user result encoding and updates |opIdx|
 // and |vecSize| with which dot operand |inputValue| is fed into if possible.
+// By default only the two matrix operands qualify. The accumulator never
+// qualifies, since it has no dot-operand layout. A caller whose layout
+// composer handles scales itself sets |includeScales| and gets the raw
+// operand number for a tt.dot_scaled scale: the mandatory a, b and c operands
+// come first, so a scale is always numbered above 2, and which scale it is
+// depends on whether the other scale is present. If |transposed| is non-null,
+// it is flipped for every tt.trans on the way that swaps the two minor
+// dimensions, so the caller knows which dimension of |inputValue| is K.
 template <class T>
-T getDotEncoding(Value inputValue, unsigned *opIdx, unsigned *vecSize) {
+T getDotEncoding(Value inputValue, unsigned *opIdx, unsigned *vecSize,
+                 bool *transposed = nullptr, bool includeScales = false) {
   if (!llvm::hasSingleElement(inputValue.getUses()))
     return nullptr;
 
@@ -120,6 +136,14 @@ T getDotEncoding(Value inputValue, unsigned *opIdx, unsigned *vecSize) {
 
   if (auto dotOp = dyn_cast<triton::DotOpInterface>(user)) {
     OpOperand &use = *inputValue.getUses().begin();
+    // Operand 2 is the accumulator in both tt.dot and tt.dot_scaled, so a
+    // number above 1 does not on its own make a value a scale. Match the
+    // scale operands themselves.
+    auto scaled = dyn_cast<triton::DotScaledOp>(user);
+    bool isScale = scaled && (inputValue == scaled.getAScale() ||
+                              inputValue == scaled.getBScale());
+    if (use.getOperandNumber() > 1 && !(includeScales && isScale))
+      return nullptr;
     *opIdx = use.getOperandNumber();
     auto operandType = cast<RankedTensorType>(inputValue.getType());
     *vecSize =
@@ -127,7 +151,11 @@ T getDotEncoding(Value inputValue, unsigned *opIdx, unsigned *vecSize) {
     auto dotType = cast<RankedTensorType>(dotOp->getResult(0).getType());
     return dyn_cast<T>(dotType.getEncoding());
   }
-  return getDotEncoding<T>(user->getResult(0), opIdx, vecSize);
+  if (auto trans = dyn_cast<triton::TransOp>(user);
+      trans && transposed && swapsMinorDims(trans.getOrder()))
+    *transposed = !*transposed;
+  return getDotEncoding<T>(user->getResult(0), opIdx, vecSize, transposed,
+                           includeScales);
 }
 
 #endif // TRITON_THIRD_PARTY_AMD_LIB_TRITONAMDGPUTRANSFORMS_UTILITY_H_

@@ -115,3 +115,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// gfx1250 has 64 LDS banks: a 128x64 bf16 A operand read with 16-byte
+// ds_load_b128 needs perPhase 2, and an N-contiguous B operand read with
+// ds_load_tr16_b128 needs swizzling too.
+//       CHECK-DAG:   #[[$SHARED_A:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 2, maxPhase = 8, order = [1, 0]}>
+//       CHECK-DAG:   #[[$SHARED_B:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+//       CHECK-LABEL: wmma_v3_operands
+//       CHECK:   ttg.local_alloc %{{.*}} : (tensor<128x64xbf16, #{{.*}}>) -> !ttg.memdesc<128x64xbf16, #[[$SHARED_A]], #smem>
+//       CHECK:   ttg.local_alloc %{{.*}} : (tensor<64x128xbf16, #{{.*}}>) -> !ttg.memdesc<64x128xbf16, #[[$SHARED_B]], #smem>
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @wmma_v3_operands(%a: tensor<128x64xbf16, #blocked>, %b: tensor<64x128xbf16, #blocked>) -> (tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>, tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>) {
+    %0 = ttg.convert_layout %a : tensor<128x64xbf16, #blocked> -> tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
+    %1 = ttg.convert_layout %b : tensor<64x128xbf16, #blocked> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
+    tt.return %0, %1 : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>, tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
+  }
+}
+
+// -----
+
+// A row with fewer than eight 16-byte chunks holds each swizzle phase for
+// more rows, so the XOR period stays at eight rows. At N=32 that is the
+// difference between a 2-way and a conflict-free ds_load_tr16_b128.
+//       CHECK-DAG:   #[[$SHARED_B32:.*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+//       CHECK-LABEL: wmma_v3_narrow_transposed_operand
+//       CHECK:   ttg.local_alloc %{{.*}} : (tensor<64x32xbf16, #{{.*}}>) -> !ttg.memdesc<64x32xbf16, #[[$SHARED_B32]], #smem>
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @wmma_v3_narrow_transposed_operand(%b: tensor<64x32xbf16, #blocked>) -> tensor<64x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>> {
+    %0 = ttg.convert_layout %b : tensor<64x32xbf16, #blocked> -> tensor<64x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
+    tt.return %0 : tensor<64x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
+  }
+}

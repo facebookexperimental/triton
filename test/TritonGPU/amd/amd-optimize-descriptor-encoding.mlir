@@ -196,6 +196,31 @@ tt.func public @descriptor_load_dot_operand(%arg0: !tt.ptr<f16> {tt.divisibility
 }
 
 // -----
+// A K-major B tile ([N, K], K contiguous) that reaches the dot through tt.trans
+// is read without ds_load_tr, so it gets the non-transposed padding, as A does.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 16], [0, 32], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 8]], warp = [[16, 0], [0, 0]], block = []}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-DAG: #[[$PADDED_KMAJOR:.*]] = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 64]}>
+// CHECK-LABEL: @descriptor_load_transposed_dot_operand
+tt.func public @descriptor_load_transposed_dot_operand(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: i32, %arg2: i32, %arg3: i64) -> tensor<128x128xf32, #mma> {
+  // CHECK: tt.make_tensor_descriptor {{.*}} : !tt.ptr<bf16>, !tt.tensordesc<128x64xbf16, #[[$PADDED_KMAJOR]]>
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %0 = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%arg3, %c1_i64] : !tt.ptr<bf16>, !tt.tensordesc<128x64xbf16>
+  %1 = tt.descriptor_load %0[%c0_i32, %c0_i32] : !tt.tensordesc<128x64xbf16> -> tensor<128x64xbf16, #blocked>
+  %2 = ttg.convert_layout %1 : tensor<128x64xbf16, #blocked> -> tensor<128x64xbf16, #linear>
+  %3 = tt.trans %2 {order = array<i32: 1, 0>} : tensor<128x64xbf16, #linear> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
+  %a = arith.constant dense<0.000000e+00> : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
+  %acc = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>
+  %4 = tt.dot %a, %3, %acc : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>> * tensor<64x128xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>> -> tensor<128x128xf32, #mma>
+  tt.return %4 : tensor<128x128xf32, #mma>
+}
+}
+
+// -----
 // Test propagation of descriptor encoding through for and if (load in both then and else)
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.padded_shared<[32:+2] { order = [1, 0], shape = [64, 32] }>
@@ -364,4 +389,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %value = tt.descriptor_load %desc[%zero, %zero] : !tt.tensordesc<32x32x!tt.fp4e2m1x2> -> tensor<32x32x!tt.fp4e2m1x2, #blocked>
     tt.return %value : tensor<32x32x!tt.fp4e2m1x2, #blocked>
   }
+}
+
+// -----
+// ds_load_b64 serves the whole wave, so an f32 operand at kWidth 2 pads four
+// dwords rather than two.
+// CHECK-DAG: #[[$PADDED_F32:.*]] = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [128, 32]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 4]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: @descriptor_load_f32_dot_operand
+tt.func public @descriptor_load_f32_dot_operand(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: i32, %arg2: i32, %arg3: i64) -> tensor<128x128xf32, #mma> {
+  // CHECK: tt.make_tensor_descriptor {{.*}} : !tt.ptr<f32>, !tt.tensordesc<128x32xf32, #[[$PADDED_F32]]>
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %0 = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%arg3, %c1_i64] : !tt.ptr<f32>, !tt.tensordesc<128x32xf32>
+  %1 = tt.descriptor_load %0[%c0_i32, %c0_i32] : !tt.tensordesc<128x32xf32> -> tensor<128x32xf32, #blocked>
+  %2 = ttg.convert_layout %1 : tensor<128x32xf32, #blocked> -> tensor<128x32xf32, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+  %b = arith.constant dense<0.000000e+00> : tensor<32x128xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
+  %acc = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>
+  %3 = tt.dot %2, %b, %acc : tensor<128x32xf32, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>> * tensor<32x128xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<128x128xf32, #mma>
+  tt.return %3 : tensor<128x128xf32, #mma>
+}
 }
