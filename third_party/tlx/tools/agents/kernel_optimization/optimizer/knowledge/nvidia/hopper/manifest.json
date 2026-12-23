@@ -7,6 +7,7 @@
     "hopper-warp-spec-producer-consumer.md",
     "hopper-warp-spec-geometry-retune.md",
     "hopper-warp-spec-consumer-patterns.md",
-    "hopper-warp-spec-pipeline-overlap.md"
+    "hopper-warp-spec-pipeline-overlap.md",
+    "hopper-software-pipelining-sync.md"
   ]
 }
