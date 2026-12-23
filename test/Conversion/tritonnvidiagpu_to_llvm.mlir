@@ -45,6 +45,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.inttoptr
     // CHECK: @$0 mbarrier.inval.shared::cta.b64 [$1];
     ttng.inval_barrier %alloc : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // main's membar inserts this; it keeps the exit inval.
+    ttng.cluster_barrier
     tt.return
   }
 }
