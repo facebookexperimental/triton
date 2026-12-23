@@ -102,3 +102,8 @@
 
 // expected-error@+1 {{elementBitWidth must be 32 or 64}}
 #mfma = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1, 1], instrShape = [16, 16, 16], isTransposed = false, elementBitWidth = 16}>
+
+// -----
+
+// expected-error@+1 {{every element in tilesPerWarp must be a power of two}}
+#mfma = #ttg.amd_mfma<{version = 2, warpsPerCTA = [1, 1], instrShape = [32, 32, 8], isTransposed = false, tilesPerWarp = [3, 1]}>

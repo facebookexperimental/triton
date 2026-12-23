@@ -26,6 +26,7 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -100,6 +101,91 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
   return newStore;
 }
 
+// Whether issuing the store directly in the layout of `srcType` is worth
+// skipping the relayout into the coalesced layout of `dstType`, the type the
+// original store used.
+//
+// For an MMA source it always is: the relayout is a pure LDS round trip and
+// the MFMA/WMMA layouts store acceptably.
+//
+// For any other distributed source it is profitable when the store stays as
+// wide and as coalesced as it would be in the layout of `dstType`, without
+// needing more store instructions.
+static bool isProfitableBypassSource(RankedTensorType srcType,
+                                     RankedTensorType dstType,
+                                     triton::StoreOp store) {
+  Attribute srcEncoding = srcType.getEncoding();
+  Attribute dstEncoding = dstType.getEncoding();
+  if (!srcEncoding || !dstEncoding)
+    return false;
+
+  // If the source is MMA, it is always profitable. If not (FMA), we check
+  // several things like contiguity, number of stores, etc.
+  if (isa<triton::gpu::MmaEncodingTrait>(srcEncoding))
+    return true;
+
+  if (!isa<triton::gpu::DistributedEncodingTrait>(srcEncoding) ||
+      !isa<triton::gpu::DistributedEncodingTrait>(dstEncoding))
+    return false;
+
+  // A source replicated across more lanes, warps or registers than the
+  // destination (e.g. a slice layout from a reduction) holds more elements
+  // per thread, so it would need more store instructions even with the same
+  // contiguous run.
+  if (triton::gpu::getTotalElemsPerThread(srcType) >
+      triton::gpu::getTotalElemsPerThread(dstType))
+    return false;
+
+  // A differing fastest-varying dimension would make the store run in a
+  // different axis, so the contiguous runs are not comparable.
+  const unsigned contigDim = triton::gpu::getOrder(srcType)[0];
+  if (contigDim != triton::gpu::getOrder(dstType)[0])
+    return false;
+
+  // Since we are considering using the src layout, make sure that
+  // lanes in that layout write to consecutive addresses.
+  if (triton::gpu::getThreadOrder(srcType)[0] != contigDim)
+    return false;
+
+  // Preserve vector width, but also check lane spacing when both layouts
+  // distribute a contiguous row across a full wave on gfx950. Once each lane
+  // occupies its own 32-byte sector, a larger stride does not split another
+  // sector. Keep this check to the rank-one blocked layouts measured here.
+  Type elemType = dstType.getElementType();
+  if (!elemType.isIntOrFloat())
+    return false;
+
+  const unsigned elemBitWidth = elemType.getIntOrFloatBitWidth();
+  const unsigned maxElems = std::max(128u / elemBitWidth, 1u);
+  const unsigned srcContig =
+      triton::gpu::getContigPerThread(srcType)[contigDim];
+  const unsigned dstContig =
+      triton::gpu::getContigPerThread(dstType)[contigDim];
+  if (std::min(srcContig, maxElems) != std::min(dstContig, maxElems))
+    return false;
+
+  // Check sector packing for streaming stores. Cached stores keep the
+  // original decision: the extra LDS round trip can hurt small grids.
+  auto cachePolicy =
+      dyn_cast_or_null<triton::CachePolicyAttr>(store.getCachePolicyAttr());
+  if (cachePolicy &&
+      cachePolicy.getCacheModifier() == triton::CacheModifier::CS &&
+      srcType.getRank() == 1 &&
+      isa<triton::gpu::BlockedEncodingAttr>(srcEncoding) &&
+      isa<triton::gpu::BlockedEncodingAttr>(dstEncoding)) {
+    auto target = triton::amdgpu::TargetFeatures::fromModuleOp(
+        store->getParentOfType<ModuleOp>());
+    const unsigned sectorBits = target.getCoalescingSectorBytes() * 8;
+    const unsigned waveSize = target.getWarpSize();
+    if (std::min(srcContig * elemBitWidth, sectorBits) >
+            std::min(dstContig * elemBitWidth, sectorBits) &&
+        triton::gpu::getThreadsPerWarp(srcType)[0] == waveSize &&
+        triton::gpu::getThreadsPerWarp(dstType)[0] == waveSize)
+      return false;
+  }
+  return true;
+}
+
 // convert(val) : xmma -> blocked
 // elementWiseOp(val) : blocked
 // ...
@@ -115,7 +201,9 @@ usePermlaneSwapToOptimizeStore(PatternRewriter &rewriter, Value ptr, Value val,
 //
 // Store with xmma layout directly
 //
-// xmma layout is either MFMA or WMMA
+// xmma layout is either MFMA or WMMA, or another distributed layout (e.g. the
+// blocked layout of an FMA dot) when that keeps the store as wide as the
+// coalesced layout would.
 class BypassEpilogueSMEM : public mlir::OpRewritePattern<triton::StoreOp> {
 
 public:
@@ -167,8 +255,7 @@ public:
     bool rematerializeCoordinates =
         cvtOp->hasAttr("tlx.rematerialize_coordinates");
 
-    auto encoding = cvtOp.getSrc().getType().getEncoding();
-    if (!isa<triton::gpu::MmaEncodingTrait>(encoding))
+    if (!isProfitableBypassSource(cvtOp.getSrc().getType(), valType, stOp))
       return mlir::failure();
 
     if (!cvtOp.getResult().hasOneUse())

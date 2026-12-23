@@ -148,6 +148,11 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
       return emitError()
              << "shape must have power-of-2 and non-zero dimensions; got "
              << shape;
+    // A pow2 view of an NPOT shared allocation (e.g. a k-slice) is verified
+    // like an NPOT view.
+    else if (isa<SharedEncodingTrait>(encoding) &&
+             isNpotPow2AllocView(encoding, allocShape))
+      npotPow2AllocShape = allocShape;
     // A shared allocation with an NPOT tile is laid out on its pow2 alloc
     // shape, whose footprint verifyNpotPow2AllocView checks it holds.
     if (!(npotPow2AllocShape && isa<SharedEncodingTrait>(encoding)) &&
@@ -202,11 +207,15 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
     // Its layout is cut to the cover shape, which keeps whole digits only at
     // power-of-two extents.
     if (isa<SharedLinearEncodingAttr>(encoding) &&
-        !llvm::all_of(getNpotPow2AllocShape(dropPipeliningDim(allocShape, enc)),
-                      llvm::isPowerOf2_64))
+        !llvm::all_of(dropPipeliningDim(allocShape, enc), llvm::isPowerOf2_64))
       return emitError() << "shared linear encoding needs power-of-two layout "
                             "dimensions; got "
                          << allocShape;
+    // Local loads and stores can add the origin on a dense NVMMA allocation.
+    if (!isa<NVMMASharedEncodingAttr>(encoding))
+      if (std::optional<std::string> reason =
+              getRadix2AccessUnsupportedReason(encoding, shape, allocShape))
+        return emitError() << *reason;
   } else if (auto enc = dyn_cast<nvidia_gpu::TensorMemoryScalesEncodingAttr>(
                  encoding)) {
     if (memorySpace != nvidia_gpu::TensorMemorySpaceAttr::get(ctx)) {

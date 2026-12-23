@@ -157,6 +157,40 @@ def TT_ClampFOp
 // Math Ops
 //
 
+def TT_FpSanBarrierOp : TT_Op<"fpsan_barrier", [Elementwise,
+                                               SameOperandsAndResultType,
+                                               Pure]> {
+    let summary = "Mark an expression boundary for floating-point sanitization";
+    let description = [{
+        Apply a deterministic, non-homomorphic transformation to the input's
+        FPSan payload. This makes the placement of the boundary observable
+        without changing the input's shape, element type, or layout.
+
+        The frontend emits this operation only when FPSan is enabled. It is
+        neither a synchronization barrier nor a floating-point rounding mode.
+    }];
+    let arguments = (ins TT_FloatLike:$input);
+    let results = (outs TT_FloatLike:$result);
+    let assemblyFormat = "$input attr-dict `:` type($input)";
+}
+
+def TT_FpSanHomomorphicCastOp : TT_Op<"fpsan_homomorphic_cast", [Elementwise,
+                                      SameOperandsAndResultShape,
+                                      SameOperandsAndResultEncoding, Pure]> {
+    let summary = "Project an FPSan payload into a same-width or narrower ring";
+    let description = [{
+        Preserve the low bits of the input's FPSan payload in the destination
+        floating-point type. Unlike an ordinary FPSan downcast, this operation
+        preserves addition and multiplication. Widening is not supported.
+
+        The frontend emits this operation only when FPSan is enabled.
+    }];
+    let arguments = (ins TT_FloatLike:$input);
+    let results = (outs TT_FloatLike:$result);
+    let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+    let hasVerifier = 1;
+}
+
 def TT_PreciseSqrtOp
     : TT_Op<"precise_sqrt", [Elementwise, SameOperandsAndResultType, Pure]> {
   let summary = "Precise sqrt for floating point types";
@@ -245,7 +279,7 @@ def TT_AddPtrOp
 //
 def TT_LoadOp
     : TT_Op<"load",
-            [SameLoadStoreOperandsAndResultShape,
+            [FoldTruePredicate, SameLoadStoreOperandsAndResultShape,
              SameLoadStoreOperandsAndResultEncoding, AttrSizedOperandSegments,
              MixedRadixLayoutTrait,
              DeclareOpInterfaceMethods<PredicatedOpInterface>,
@@ -289,12 +323,12 @@ def TT_LoadOp
     }];
 
   let hasVerifier = 1;
-  let hasCanonicalizer = 1;
+  let hasCanonicalizeMethod = 1;
 }
 
 def TT_StoreOp
     : TT_Op<
-          "store", [SameLoadStoreOperandsShape, SameLoadStoreOperandsEncoding,
+          "store", [FoldTruePredicate, SameLoadStoreOperandsShape, SameLoadStoreOperandsEncoding,
                     MixedRadixLayoutTrait,
                     DeclareOpInterfaceMethods<PredicatedOpInterface>,
                     TypesMatchWith<"value type matches ptr type", "ptr",
@@ -327,7 +361,7 @@ def TT_StoreOp
     }];
 
   let hasVerifier = 1;
-  let hasCanonicalizer = 1;
+  let hasCanonicalizeMethod = 1;
 }
 
 def TT_SrStoreOp : TT_Op<"sr_store", [SameOperandsShape,
@@ -362,6 +396,7 @@ def TT_GridDependencyLaunchDependentsOp
 }
 
 def TT_AtomicLoadOp : TT_Op<"atomic_load", [
+  FoldTruePredicate,
   AtomicOpInterface,
   SameLoadStoreOperandsAndResultShape,
   SameLoadStoreOperandsAndResultEncoding,
@@ -395,6 +430,7 @@ def TT_AtomicLoadOp : TT_Op<"atomic_load", [
 }
 
 def TT_AtomicStoreOp : TT_Op<"atomic_store", [
+  FoldTruePredicate,
   AtomicOpInterface,
   SameLoadStoreOperandsShape,
   SameLoadStoreOperandsEncoding,
@@ -425,6 +461,7 @@ def TT_AtomicStoreOp : TT_Op<"atomic_store", [
 }
 
 def TT_AtomicPollOp : TT_Op<"atomic_poll", [
+  AtomicOpInterface,
   SameOperandsAndResultEncoding,
   TypesMatchWith<"ptr type matches expected type", "expected", "ptr",
                  "getPointerTypeSameShape($_self)">,
@@ -463,7 +500,7 @@ def TT_AtomicPollOp : TT_Op<"atomic_poll", [
 
 def TT_AtomicRMWOp
     : TT_Op<"atomic_rmw",
-            [AtomicOpInterface, SameOperandsAndResultShape,
+            [FoldTruePredicate, AtomicOpInterface, SameOperandsAndResultShape,
              SameOperandsAndResultEncoding,
              DeclareOpInterfaceMethods<PredicatedOpInterface>,
              DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
@@ -495,6 +532,8 @@ def TT_AtomicRMWOp
       $atomic_rmw_op `,` $sem `,` $scope `,` $ptr `,` $val (`,` $mask^)?  attr-dict `:`
       functional-type(operands, $result)
     }];
+
+    let hasVerifier = 1;
 }
 
 def TT_AtomicCASOp
@@ -583,26 +622,19 @@ def TT_ExpandDimsOp
 def TT_ReshapeOp : TT_Op<"reshape", [Pure, SameOperandsAndResultElementType,
                                      MixedRadixLayoutTrait,
                                      EfficientLayoutOpInterface]> {
-  let summary = "reinterpret a tensor to a different shape. It may change "
-                "elements order if the attribute is set.";
+  let summary = "reinterpret a tensor to a different shape.";
   let description = [{
         reinterpret a tensor to a different shape.
-
-        If allow_reorder is set the compiler is free to change the order of
-        elements to generate more efficient code.
 
         If efficient_layout is set, this is a hint that the destination layout should be kept for performance reason.
         The compiler is still free to change it for better performance.
     }];
-  let builders = [OpBuilder<(ins "ArrayRef<int64_t>":$shape, "Value":$src,
-      CArg<"bool", "false">:$allowReorder)>];
+  let builders = [OpBuilder<(ins "ArrayRef<int64_t>":$shape, "Value":$src)>];
 
-  let arguments = (ins TT_Tensor:$src, UnitAttr:$allow_reorder,
-      UnitAttr:$efficient_layout);
+  let arguments = (ins TT_Tensor:$src, UnitAttr:$efficient_layout);
   let results = (outs TT_Tensor:$result);
-  let assemblyFormat =
-      "$src (`allow_reorder` $allow_reorder^)? (`efficient_layout` "
-      "$efficient_layout^)? attr-dict `:` type($src) `->` type($result)";
+  let assemblyFormat = "$src (`efficient_layout` $efficient_layout^)? attr-dict "
+                       "`:` type($src) `->` type($result)";
   let hasCanonicalizeMethod = 1;
   let hasFolder = 1;
   let hasVerifier = 1;
@@ -861,6 +893,11 @@ def TT_ReduceOp
                        DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                            ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "Reduction using generic combination algorithm";
+  let description = [{
+    The combiner and its callees may contain memory-effect-free operations,
+    `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       OptionalAttr<StrAttr>:$reduction_ordering);
   let results = (outs Variadic<TT_Type>:$result);
@@ -871,8 +908,8 @@ def TT_ReduceOp
       llvm::SmallVector<RankedTensorType> getInputTypes();
       llvm::SmallVector<Type> getElementTypes();
 
-      // Returns the CombineOp iff this ReduceOp's region contains only
-      // one CombineOp other than the return, or nullptr if not applicable.
+      // Returns the binary op on the block arguments whose result is returned
+      // directly, or nullptr. The region may contain other operations.
       ::mlir::Operation *getSingleCombiner();
 
       // Returns true when a non-default reduction ordering is specified,
@@ -904,6 +941,11 @@ def TT_ScanOp
                      DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                          ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "Associative scan using generic combination algorithm";
+  let description = [{
+    The combiner and its callees may contain memory-effect-free operations,
+    `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
       BoolAttr:$reverse, OptionalAttr<StrAttr>:$reduction_ordering);
   let results = (outs Variadic<TT_Tensor>:$result);
@@ -940,6 +982,11 @@ def TT_MapElementwiseOp
                                 SameOperandsAndResultShape,
                                 RecursiveMemoryEffects]> {
   let summary = "Map a scalar subregion over a tensor";
+  let description = [{
+    The scalar function and its callees may contain memory-effect-free
+    operations, `llvm.intr.assume`, `tt.assert`, and `tt.print`.
+    These operations must lower without shared-memory scratch.
+  }];
   let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$pack);
   let results = (outs Variadic<TT_Tensor>:$result);
   let regions = (region AnyRegion:$scalarOp);
@@ -1008,6 +1055,7 @@ def TT_MakeRangeOp : TT_Op<"make_range", [Pure, MixedRadixLayoutTrait]> {
 
   let hasFolder = 1;
   let hasVerifier = 1;
+  let hasCanonicalizer = 1;
 }
 
 //
@@ -1043,7 +1091,7 @@ def TT_ElementwiseInlineAsmOp
 // Histogram Op
 //
 def TT_HistogramOp
-    : TT_Op<"histogram", [Pure,
+    : TT_Op<"histogram", [FoldTruePredicate, Pure,
                           TypesMatchWith<"mask type matches src type", "src",
                                          "mask", "getI1SameShape($_self)",
                                          "($_op.getOperands().size() <= 1) || "
@@ -1436,7 +1484,7 @@ def TT_DescriptorStoreOp
 
 def TT_DescriptorReduceOp
     : TT_Op<"descriptor_reduce",
-            [TT_DescriptorStoreLikeOpInterface,
+            [AtomicOpInterface, TT_DescriptorStoreLikeOpInterface,
              DeclareOpInterfaceMethods<MixedRadixLayoutOpInterface,
                                        ["getMixedRadixUnsupportedReason"]>]> {
   let summary = "performs a reducing store operation based on a descriptor";
@@ -1455,6 +1503,12 @@ def TT_DescriptorReduceOp
     attr-dict `:` qualified(type($desc)) `,` type($src)
   }];
   let hasVerifier = 1;
+  let extraClassDeclaration = [{
+    ::mlir::Value getPtr() { return getDesc(); }
+    ::mlir::triton::MemSemantic getMemSemantic() {
+      return ::mlir::triton::MemSemantic::RELAXED;
+    }
+  }];
 }
 
 def TT_DescriptorGatherOp

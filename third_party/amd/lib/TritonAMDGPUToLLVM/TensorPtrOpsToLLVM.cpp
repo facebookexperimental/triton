@@ -6,6 +6,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include <limits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -68,6 +69,23 @@ struct MakeTensorDescOpConversion
       return rewriter.notifyMatchFailure(
           op, "Descriptor has no shared memory layout assigned.");
     }
+    auto blockShape = tensorDescTy.getShape();
+    if (blockShape.empty() || blockShape.size() > 5)
+      return op.emitOpError("TDM supports 1D to 5D descriptors");
+    if (llvm::any_of(blockShape, [](int64_t size) {
+          return size <= 0 || size > std::numeric_limits<uint16_t>::max();
+        }))
+      return op.emitOpError(
+          "TDM block dimensions must be positive and at most 65535");
+    auto shared = dyn_cast<SharedEncodingTrait>(sharedEnc);
+    if (!shared ||
+        cast<LayoutEncodingTrait>(sharedEnc).getRank() != blockShape.size())
+      return op.emitOpError("TDM descriptor shared layout rank must match "
+                            "the descriptor rank");
+    unsigned bitWidth =
+        getIntOrFloatOrPtrBitWidth(tensorDescTy.getElementType());
+    if (bitWidth != 8 && bitWidth != 16 && bitWidth != 32 && bitWidth != 64)
+      return op.emitOpError("TDM requires 8-, 16-, 32-, or 64-bit elements");
     unsigned padInterval = 0;
     unsigned padAmount = 0;
     if (auto padEnc = getPaddedEncoding(sharedEnc)) {
@@ -76,11 +94,19 @@ struct MakeTensorDescOpConversion
             op, "NYI: Multiple interval-padding pairs in TDM.");
       padInterval = padEnc.getIntervals()[0];
       padAmount = padEnc.getPaddings()[0];
+      uint64_t intervalBits = uint64_t(padInterval) * bitWidth;
+      uint64_t paddingBits = uint64_t(padAmount) * bitWidth;
+      if (intervalBits % 32 || paddingBits % 32 || intervalBits / 32 < 2 ||
+          intervalBits / 32 > 256 || paddingBits / 32 < 1 ||
+          paddingBits / 32 > 128)
+        return op.emitOpError(
+            "TDM padding must use a dword-aligned interval "
+            "of 2 to 256 dwords and amount of 1 to 128 dwords");
     }
 
     Type elementType =
         getTypeConverter()->convertType(tensorDescTy.getElementType());
-    SmallVector<int64_t> blockShape = to_vector(tensorDescTy.getShape());
+
     auto shapePerCTA = triton::gpu::getShapePerCTA(sharedEnc, blockShape);
 
     if (failed(validateStridesAndSharedOrder(op, sharedEnc, shapePerCTA,
@@ -103,6 +129,33 @@ struct MakeTensorDescOpConversion
                                tensorDescTy);
 
     rewriter.replaceOp(op, desc);
+    return success();
+  }
+};
+
+struct ExtractTensorDescriptorFieldsOpConversion
+    : public ConvertOpToLLVMPattern<
+          triton::amdgpu::ExtractTensorDescriptorFieldsOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::ExtractTensorDescriptorFieldsOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    unsigned rank = op.getDesc().getType().getShape().size();
+    Value descriptor = adaptor.getDesc();
+    auto groups = LLVM::AMD::unpackTDMDescriptor(rewriter, loc, descriptor);
+    auto [base, bounds, strides] =
+        LLVM::AMD::decodeTDMDescriptorFull(rewriter, loc, groups, rank);
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    // The predicate is the first i32 in the packed descriptor.
+    Value predicate = b.extract_val(rewriter.getI32Type(), descriptor, 0);
+
+    SmallVector<Value> fields{base};
+    llvm::append_range(fields, bounds);
+    llvm::append_range(fields, strides);
+    fields.push_back(predicate);
+    rewriter.replaceOp(op, fields);
     return success();
   }
 };
@@ -152,5 +205,7 @@ void mlir::triton::AMD::populateTensorPtrOpsToLLVMPatterns(
     PatternBenefit benefit) {
   patterns.add<MakeTensorDescOpConversion>(typeConverter, benefit);
   patterns.add<UpdateTensorDescriptorOpConversion>(typeConverter, benefit);
+  patterns.add<ExtractTensorDescriptorFieldsOpConversion>(typeConverter,
+                                                          benefit);
   return;
 }

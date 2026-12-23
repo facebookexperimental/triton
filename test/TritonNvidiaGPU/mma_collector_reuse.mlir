@@ -5,6 +5,7 @@
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 #tmem_tail = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>
+#tmem_m64 = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
@@ -84,6 +85,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %true = arith.constant true
     ttng.tc_gen5_mma %a, %b, %d, %true, %true : !ttg.memdesc<128x64xbf16, #shared, #smem>, !ttg.memdesc<64x128xbf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tc_gen5_mma %a, %b, %d2, %true, %true : !ttg.memdesc<128x64xbf16, #shared, #smem>, !ttg.memdesc<64x128xbf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+
+  // M=64 MMAs that share A are left alone: an M=64 instruction that reuses A
+  // from the collector computes a wrong result.
+  // CHECK-LABEL: @shared_a_m64
+  // CHECK-NOT: collector_a
+  // CHECK: tt.return
+  tt.func public @shared_a_m64(
+    %a: !ttg.memdesc<64x64xbf16, #shared, #smem>,
+    %b: !ttg.memdesc<64x64xbf16, #shared, #smem>,
+    %b2: !ttg.memdesc<64x64xbf16, #shared, #smem>,
+    %d: !ttg.memdesc<64x64xf32, #tmem_m64, #ttng.tensor_memory, mutable>,
+    %d2: !ttg.memdesc<64x64xf32, #tmem_m64, #ttng.tensor_memory, mutable>) {
+    %true = arith.constant true
+    ttng.tc_gen5_mma %a, %b, %d, %true, %true {is_async} : !ttg.memdesc<64x64xbf16, #shared, #smem>, !ttg.memdesc<64x64xbf16, #shared, #smem>, !ttg.memdesc<64x64xf32, #tmem_m64, #ttng.tensor_memory, mutable>
+    ttng.tc_gen5_mma %a, %b2, %d2, %true, %true {is_async} : !ttg.memdesc<64x64xbf16, #shared, #smem>, !ttg.memdesc<64x64xbf16, #shared, #smem>, !ttg.memdesc<64x64xf32, #tmem_m64, #ttng.tensor_memory, mutable>
     tt.return
   }
 

@@ -56,6 +56,15 @@ def _disp_nop():
     pass
 
 
+@pytest.mark.skipif(not is_cuda(), reason="CUDA dispatcher limits")
+@pytest.mark.parametrize(("arg_type", "count"), [("i32", 127), ("nvTmaDesc", 17)])
+def test_dispatcher_wide_signature(arg_type, count):
+    from triton.backends.nvidia.triton_dispatcher_factory import make_triton_dispatcher
+
+    schema = {"args": [{"type": arg_type}] * count, "num_warps": 1, "num_ctas": 1, "shared_mem": 0}
+    assert callable(make_triton_dispatcher(schema, 0))
+
+
 def test_dispatcher_core_add_numerics():
     N = 4096
     x = torch.randn(N, device="cuda")
@@ -67,7 +76,8 @@ def test_dispatcher_core_add_numerics():
     torch.testing.assert_close(out, x + y)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA consan instrumentation")
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() < (9, 0),
+                    reason="Requires CUDA consan instrumentation (elect.sync needs sm90+)")
 def test_dispatcher_core_uses_default_profile_allocator(fresh_knobs):
     from triton.runtime import _allocation
 

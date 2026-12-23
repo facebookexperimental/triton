@@ -36,6 +36,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierInsertion.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Value.h"
 
@@ -576,15 +577,75 @@ static LogicalResult validateWarpPredicates(ModuleOp mod) {
   return failure(result.wasInterrupted());
 }
 
+// PTX requires mbarrier.inval before a barrier's shared memory is used for
+// another purpose (PTX ISA, "mbarrier.inval"). A kernel does not reuse its
+// shared memory after returning, so invalidating right before the return is
+// unnecessary; warp-specialized kernels otherwise end with one thread
+// invalidating every barrier serially. Kernels using programmatic dependent
+// launch keep their invals, since a dependent grid can start before they exit.
+static void eraseKernelExitMBarrierInvals(ModuleOp mod) {
+  bool usesGridDependency =
+      mod.walk([](Operation *op) {
+           return isa<triton::GridDependencyWaitOp,
+                      triton::GridDependencyLaunchDependentsOp>(op)
+                      ? WalkResult::interrupt()
+                      : WalkResult::advance();
+         })
+          .wasInterrupted();
+  if (usesGridDependency)
+    return;
+  mod.walk([](triton::ReturnOp ret) {
+    auto func = dyn_cast<triton::FuncOp>(ret->getParentOp());
+    if (!func || !triton::isKernel(func))
+      return;
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (isa<ttng::InvalBarrierOp>(op)) {
+        op->erase();
+      } else if (!(isPure(op) && op->getNumRegions() == 0) &&
+                 !isa<triton::gpu::LocalDeallocOp, ttng::TMAStoreWaitOp>(op)) {
+        break;
+      }
+      op = prev;
+    }
+  });
+}
+
 void ConvertTritonGPUToLLVM::runOnOperation() {
   MLIRContext *context = &getContext();
   ModuleOp mod = getOperation();
+  eraseKernelExitMBarrierInvals(mod);
   triton::encodeSharedMemoryBreakdown(mod);
   TargetInfo targetInfo(computeCapability, ptxVersion);
 
   mlir::LowerToLLVMOptions option(context);
   option.overrideIndexBitwidth(32);
   TritonGPUToLLVMTypeConverter typeConverter(context, option, targetInfo);
+
+  if (triton::tools::isNpotAllowed()) {
+    auto hasNpotType = [](Type type) {
+      ArrayRef<int64_t> shape;
+      if (auto tensor = dyn_cast<RankedTensorType>(type))
+        shape = tensor.getShape();
+      else if (auto memDesc = dyn_cast<triton::gpu::MemDescType>(type)) {
+        auto layout =
+            dyn_cast<triton::gpu::LayoutEncodingTrait>(memDesc.getEncoding());
+        // A rank-one layout can count barriers, not tile elements.
+        if (!layout || layout.getRank() < 2)
+          return false;
+        shape = triton::gpu::dropPipeliningDim(memDesc.getShape(), layout);
+      }
+      return llvm::any_of(
+          shape, [](int64_t d) { return d > 0 && !llvm::isPowerOf2_64(d); });
+    };
+    WalkResult npot = mod.walk([&](Operation *op) {
+      return llvm::any_of(op->getResultTypes(), hasNpotType)
+                 ? WalkResult::interrupt()
+                 : WalkResult::advance();
+    });
+    if (npot.wasInterrupted())
+      mod->setAttr("ttg.has_npot_shape", BoolAttr::get(context, true));
+  }
 
   if (failed(validateWarpPredicates(mod)) ||
       failed(lowerFunctions(mod, typeConverter, targetInfo))) {
@@ -633,8 +694,8 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
       typeConverter, targetInfo, patterns, benefit);
   mlir::triton::NVIDIA::populateTensorMemorySubviewOpToLLVMPattern(
       typeConverter, patterns, patternBenefitNvidiaTensorCoreSubviewPattern);
-  mlir::triton::NVIDIA::populateTMAToLLVMPatterns(typeConverter, targetInfo,
-                                                  patterns, benefit);
+  mlir::triton::NVIDIA::populateTMAToLLVMPatterns(
+      typeConverter, targetInfo, axisInfoAnalysis, patterns, benefit);
   populateDotOpToLLVMPatterns(typeConverter, patterns, computeCapability,
                               benefit);
   populateElementwiseOpToLLVMPatterns(typeConverter, patterns, axisInfoAnalysis,
