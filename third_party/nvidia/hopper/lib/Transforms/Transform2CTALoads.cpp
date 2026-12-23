@@ -306,7 +306,8 @@ struct Transform2CTALoads
         dyn_cast<ttng::TCGen5MMAOp>(*rhsAlloc.getResult().getUsers().begin());
     if (!lhsMMA || !rhsMMA || !lhsMMA.getTwoCtas() || !rhsMMA.getTwoCtas() ||
         lhsMMA.getB() != lhsAlloc.getResult() ||
-        rhsMMA.getB() != rhsAlloc.getResult())
+        rhsMMA.getB() != rhsAlloc.getResult() ||
+        lhsAlloc->getBlock() != rhsAlloc->getBlock())
       return failure();
 
     auto trans = split.getSrc().getDefiningOp<tt::TransOp>();
@@ -400,7 +401,9 @@ struct Transform2CTALoads
         descLoad.getCacheAttr(), descLoad.getEvictAttr());
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
 
-    builder.setInsertionPoint(lhsAlloc);
+    // Both subslices replace their allocs, so build them before the first one.
+    builder.setInsertionPoint(lhsAlloc->isBeforeInBlock(rhsAlloc) ? lhsAlloc
+                                                                  : rhsAlloc);
     auto fullMemDescEncoding =
         shrinkSwizzleForShape(lhsType.getEncoding(), newBlockShape);
     auto fullMemDescType = ttg::MemDescType::get(
