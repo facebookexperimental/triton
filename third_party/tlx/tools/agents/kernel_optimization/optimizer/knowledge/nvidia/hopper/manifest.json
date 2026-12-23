@@ -12,6 +12,7 @@
     "hopper-device-tma.md",
     "hopper-host-tma.md",
     "hopper-tma-descriptor-shapes.md",
-    "hopper-tma-boundary-handling.md"
+    "hopper-tma-boundary-handling.md",
+    "hopper-barrier-sharing.md"
   ]
 }
