@@ -918,4 +918,79 @@ tt.func @tmem_load_blocked_by_guarded_arrive(
   "user"(%v0) : (tensor<128x64xf32, #linear64>) -> ()
   tt.return
 }
+
+// A dynamic-persistent (CLC) epilogue: barrier reordering sinks the tile-id
+// broadcast's release arrive (guards buffer 7) below the accumulator wait, to
+// between the split TMEM loads and the accumulator release (guards buffer 8).
+// The loads' buffer id is unknown (memdesc_index), so they must keep the
+// accumulator release as their own arrive rather than take the broadcast
+// arrive's constraints; neither load may cross the release of its own buffer,
+// or the next tile's MMA could overwrite the accumulator before it is read.
+// CHECK-LABEL: @tmem_load_stays_before_own_release_past_other_arrive
+// CHECK: ttng.tmem_load
+// CHECK: ttng.tmem_load
+// CHECK: ttng.arrive_barrier {{.*}}guardedBufferIds = array<i32: 8>
+// CHECK-NOT: ttng.tmem_load
+// CHECK: tt.return
+// TARGETED-LABEL: @tmem_load_stays_before_own_release_past_other_arrive
+// TARGETED: ttng.arrive_barrier {{.*}}guardedBufferIds = array<i32: 8>
+// TARGETED-NOT: ttng.tmem_load
+// TARGETED: tt.return
+tt.func @tmem_load_stays_before_own_release_past_other_arrive(
+    %bcast_full: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %bcast_empty: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %acc_full: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %acc_empty: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %store_bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %smem_buf: !ttg.memdesc<128x64xf16, #shared, #smem, mutable>,
+    %idx: i32, %phase: i32) {
+  %alloc = ttng.tmem_alloc {buffer.id = 8 : i32} : () -> !ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+  %acc = ttg.memdesc_index %alloc[%idx] : !ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+  %s0 = ttng.tmem_subslice %acc {offset = 0 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128>
+  %s1 = ttng.tmem_subslice %acc {offset = 64 : i32} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128>
+  ttng.wait_barrier %bcast_full, %phase {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 7>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.arrive_barrier %bcast_empty, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 3 : i32, guardedBufferIds = array<i32: 7>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.wait_barrier %acc_full, %phase {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, direction = "forward", dstTask = 1 : i32, guardedBufferIds = array<i32: 8>, maxRegionId = 3 : i32, minRegionId = 3 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  %v0 = ttng.tmem_load %s0 : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x64xf32, #linear64>
+  %v1 = ttng.tmem_load %s1 : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable, 128x128> -> tensor<128x64xf32, #linear64>
+  ttng.arrive_barrier %acc_empty, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 1 : i32, guardedBufferIds = array<i32: 8>, maxRegionId = 6 : i32, minRegionId = 6 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.wait_barrier %store_bar, %phase {constraints = {WSBarrier = {channelGraph = array<i32: 1, 2, 3>, dstTask = 2 : i32, guardedBufferIds = array<i32: 0>, maxRegionId = 7 : i32, minRegionId = 7 : i32, parentId = 1 : i32}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  %t0 = arith.truncf %v0 : tensor<128x64xf32, #linear64> to tensor<128x64xf16, #linear64>
+  ttg.local_store %t0, %smem_buf : tensor<128x64xf16, #linear64> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+  %t1 = arith.truncf %v1 : tensor<128x64xf32, #linear64> to tensor<128x64xf16, #linear64>
+  ttg.local_store %t1, %smem_buf : tensor<128x64xf16, #linear64> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+  tt.return
+}
+
+
+// A load carrying its own release (guards buffer 8) must not swap past a second
+// arrive that also releases buffer 8, e.g. a buffer read by two consumers.
+// CHECK-LABEL: @tmem_load_not_past_second_release_of_its_buffer
+// CHECK: ttng.tmem_load
+// CHECK: ttng.arrive_barrier {{.*}}channelGraph = array<i32: 1, 3, 4>, guardedBufferIds = array<i32: 8>
+// CHECK-NOT: ttng.tmem_load
+// CHECK: tt.return
+// TARGETED-LABEL: @tmem_load_not_past_second_release_of_its_buffer
+// TARGETED: ttng.tmem_load
+// TARGETED: ttng.arrive_barrier {{.*}}channelGraph = array<i32: 1, 3, 4>, guardedBufferIds = array<i32: 8>
+// TARGETED-NOT: ttng.tmem_load
+// TARGETED: tt.return
+tt.func @tmem_load_not_past_second_release_of_its_buffer(
+    %acc: !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>,
+    %acc_full: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %rel0: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %rel1: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %store_bar: !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>,
+    %smem_buf: !ttg.memdesc<128x64xf16, #shared, #smem, mutable>,
+    %phase: i32) {
+  ttng.wait_barrier %acc_full, %phase : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  %v0 = ttng.tmem_load %acc : !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x64xf32, #linear64>
+  ttng.arrive_barrier %rel0, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 3>, guardedBufferIds = array<i32: 8>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.arrive_barrier %rel1, 1 {constraints = {WSBarrier = {channelGraph = array<i32: 1, 3, 4>, guardedBufferIds = array<i32: 8>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  ttng.wait_barrier %store_bar, %phase {constraints = {WSBarrier = {channelGraph = array<i32: 2>}}} : !ttg.memdesc<1xi64, #barrier_shared, #smem, mutable>
+  %t0 = arith.truncf %v0 : tensor<128x64xf32, #linear64> to tensor<128x64xf16, #linear64>
+  ttg.local_store %t0, %smem_buf : tensor<128x64xf16, #linear64> -> !ttg.memdesc<128x64xf16, #shared, #smem, mutable>
+  tt.return
+}
+
 }

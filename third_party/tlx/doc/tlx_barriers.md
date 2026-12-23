@@ -474,7 +474,7 @@ not decide when application data or later barrier phases are ready.
 | Internal synchronization of compiler-managed cross-CTA operations and scratch dependencies | Compiler | Supported lowering and dependency analysis arrange internal synchronization; this is not a guarantee for arbitrary user-written remote accesses. |
 | Expected-byte and application data-ready publication | User | Establish the required ordering before a remote sender can start or complete its transaction. |
 | Asynchronous completion and pipeline phases | User | Arrange the arrive/expect/wait protocol. `cluster_barrier()` alone is not an asynchronous completion wait. |
-| Remote shared-memory reuse or owner exit | User | Confirm remote use has completed before reuse or exit, using a cluster rendezvous or a completion/acknowledgment protocol as needed. |
+| Remote shared-memory reuse or owner exit | User | Confirm remote use has completed before reuse or exit, using a cluster rendezvous or a completion/acknowledgment protocol as needed. The compiler emits an exit rendezvous only before the TMEM dealloc of TLX paired-MMA (2-CTA) kernels; kernels without it (e.g. Hopper with multicast TMA or remote `barrier_arrive`) can otherwise have a CTA exit while its peer still arrives on its barriers, which faults as `unspecified launch failure` only when the CTAs drift apart (e.g. under concurrent NCCL traffic). |
 
 For example, after setting `barrier_expect_bytes()` on a receiving CTA, an
 application may still need `cluster_barrier()` to publish that readiness before

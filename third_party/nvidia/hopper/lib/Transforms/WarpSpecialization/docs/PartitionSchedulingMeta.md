@@ -21,7 +21,8 @@ Phase 4: Propagate users               (load users, correction, reductions)
 Phase 5: Create computation partitions (per-MMA user scheduling + dpId assignment)
 Phase 6: Schedule post-loop ops        (schedulePostLoopOps — epilogue routing)
   ─── end of getInitialSchedule ───
-Post:    propagatePartitions + optimizeSchedule + splitDataPartitionedIfOps
+Post:    propagatePartitions + schedulePtrLoadOperandChains + optimizeSchedule
+         + splitDataPartitionedIfOps
 ```
 
 ## Supported Loop Forms
@@ -469,6 +470,27 @@ Cluster assignment rules:
    the entire cluster to its def partition.
 3. **Single def and single sink**: Assign to the sink partition (downstream
    consumer), or to the def partition if they're the same.
+
+### `schedulePtrLoadOperandChains`
+
+A pointer `tt.load` whose (converted) result reaches an MMAv5 A/B operand
+through a `tmem_alloc`/`local_alloc` with a source is not a TMA load, so no
+phase schedules it. Left alone, task-id propagation puts the load and the
+operand alloc in the MMA's partition: a same-partition buffer that the async
+MMA reads with no barrier before the next iteration's write, and no channel
+for the TMEM planner. `schedulePtrLoadOperandChains` runs right after
+`propagatePartitions` and moves such a chain (the loads, the register ops
+between them and the alloc, and the alloc; not the address computation) to
+the partition of a `tmem_load` of the MMA's accumulator, or to the default
+partition if there is none. It only fires when the chain is fed by pointer
+loads alone (no MMA, `tmem_load`, descriptor load or `local_load` in it), no
+chain op is already scheduled or used outside the chain, and the chain is
+not nested in a region. That keeps attention kernels, whose P operand comes
+from the QK MMA, untouched.
+
+This covers SMEM operands too (a pointer-loaded B through `local_alloc`):
+left in the MMA partition, the `local_store` into the next ring slot was not
+ordered after the async MMA that still reads it.
 
 ### `optimizeSchedule`
 

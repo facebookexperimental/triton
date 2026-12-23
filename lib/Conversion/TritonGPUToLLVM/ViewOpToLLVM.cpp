@@ -636,15 +636,17 @@ struct MemDescReinterpretOpConversion
     Type srcElemTy = getTypeConverter()->convertType(srcTy.getElementType());
     Type dstElemTy = getTypeConverter()->convertType(dstTy.getElementType());
 
-    // PartitionedSharedEncoding is not yet supported for memdesc_reinterpret
-    if (isa<PartitionedSharedEncodingAttr>(srcTy.getEncoding())) {
-      return b.notifyMatchFailure(
-          op,
-          "PartitionedSharedEncoding not yet supported in memdesc_reinterpret");
-    }
-
     auto smemObj =
         getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(), srcElemTy, b);
+    // A partitioned source is not a subview and has as many partitions as the
+    // result, so every partition base carries over unchanged.
+    if (isa<PartitionedSharedEncodingAttr>(srcTy.getEncoding())) {
+      SharedMemoryObject newObj(smemObj.getBases(), dstElemTy, dstTy.getRank(),
+                                loc, b);
+      b.replaceOp(op, getStructFromSharedMemoryObject(loc, newObj, b));
+      return success();
+    }
+
     Value newBase = smemObj.getShmemAffineBase(loc, b, srcTy);
     SharedMemoryObject newObj(newBase, dstElemTy, dstTy.getRank(), loc, b);
     b.replaceOp(op, getStructFromSharedMemoryObject(loc, newObj, b));

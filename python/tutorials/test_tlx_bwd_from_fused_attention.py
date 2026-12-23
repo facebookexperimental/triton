@@ -61,7 +61,7 @@ tlx_tutorial_path = os.path.join(
 )
 fused_attn_mod = _import_from_file(
     "fused_attention_ws_device_tma",
-    os.path.join(tlx_tutorial_path, "fused_attention_ws_device_tma.py"),
+    os.path.join(_this_dir, "fused_attention_ws_device_tma.py"),
 )
 tlx_mod = _import_from_file(
     "blackwell_fa_ws_pipelined_persistent",

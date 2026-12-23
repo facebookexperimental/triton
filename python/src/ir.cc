@@ -605,11 +605,20 @@ void init_triton_ir(py::module_ &m) {
                definingOp->setAttr(name, attr);
              } else {
                auto arg = mlir::cast<BlockArgument>(self);
-               int id = arg.getArgNumber();
-               std::string attrName = name + "_arg" + std::to_string(id);
                Block *owner = arg.getOwner();
-               if (owner->isEntryBlock() &&
-                   !isa<FuncOp>(owner->getParentOp())) {
+               if (isa<FuncOp>(owner->getParentOp())) {
+                 // Arguments have no defining operation to carry the hint.
+                 // Place it at the block start so it also dominates uses
+                 // emitted before the hint, as for hints on operation results.
+                 OpBuilder builder(owner, owner->begin());
+                 auto annotate =
+                     AnnotateOp::create(builder, self.getLoc(), self);
+                 self.replaceAllUsesExcept(annotate.getResult(), annotate);
+                 self = annotate.getResult();
+                 annotate->setAttr(name, attr);
+               } else if (owner->isEntryBlock()) {
+                 int id = arg.getArgNumber();
+                 std::string attrName = name + "_arg" + std::to_string(id);
                  owner->getParentOp()->setAttr(attrName, attr);
                }
              }
@@ -1244,16 +1253,19 @@ void init_triton_ir(py::module_ &m) {
              return Value(self.create<arith::ConstantIntOp>(
                  self.getBuilder().getI64Type(), v));
            })
+      // fp16 and bf16 constants take a double so that the Python float is
+      // rounded once, to the target type, rather than through fp32 first.
       .def("get_bf16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
              auto type = self.getBuilder().getBF16Type();
              return self.create<arith::ConstantOp>(
                  self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
+             auto type = self.getBuilder().getF16Type();
              return self.create<arith::ConstantOp>(
-                 self.getBuilder().getF16FloatAttr(v));
+                 self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp32",
            [](TritonOpBuilder &self, float v) -> Value {
@@ -1548,7 +1560,7 @@ void init_triton_ir(py::module_ &m) {
                   RoundingModeAttr::get(self.getBuilder().getContext(),
                                         roundingMode.value()));
             else
-              return self.create<FpToFpOp>(dstType, src);
+              return self.create<FpToFpOp>(dstType, src, RoundingModeAttr{});
           },
           py::arg("src"), py::arg("dstType"), py::arg("roundingMode").none())
       // Conversions for standard LLVM builtin types
@@ -1575,7 +1587,8 @@ void init_triton_ir(py::module_ &m) {
       .def("create_fp_ext",
            [](TritonOpBuilder &self, Value &src, Type &dstType) -> Value {
              return self.create<arith::ExtFOp>(
-                 inheritTensorEncoding(src, dstType), src);
+                 inheritTensorEncoding(src, dstType), src,
+                 arith::FastMathFlagsAttr{});
            })
       .def("create_fp_trunc",
            [](TritonOpBuilder &self, Value &src, Type &dstType) -> Value {
@@ -1666,10 +1679,32 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return Value(self.create<arith::SubIOp>(lhs, rhs));
            })
-      .def("create_fma",
-           [](TritonOpBuilder &self, Value &a, Value &b, Value &c) -> Value {
-             return Value(self.create<math::FmaOp>(a, b, c));
-           })
+      .def(
+          "create_fma",
+          [](TritonOpBuilder &self, Value &a, Value &b, Value &c,
+             std::string roundingMode) -> Value {
+            if (roundingMode == "rn")
+              return Value(self.create<math::FmaOp>(a, b, c));
+            arith::RoundingMode mode;
+            if (roundingMode == "rz")
+              mode = arith::RoundingMode::toward_zero;
+            else if (roundingMode == "rd")
+              mode = arith::RoundingMode::downward;
+            else if (roundingMode == "ru")
+              mode = arith::RoundingMode::upward;
+            else
+              throw std::invalid_argument("Invalid fma rounding mode: " +
+                                          roundingMode);
+            auto roundingAttr = arith::RoundingModeAttr::get(
+                self.getBuilder().getContext(), mode);
+            auto fastMathAttr = arith::FastMathFlagsAttr::get(
+                self.getBuilder().getContext(), arith::FastMathFlags::none);
+            return Value(math::FmaOp::create(self.getBuilder(),
+                                             self.getLastLoc(), a.getType(), a,
+                                             b, c, fastMathAttr, roundingAttr));
+          },
+          py::arg("a"), py::arg("b"), py::arg("c"),
+          py::arg("roundingMode") = "rn")
       .def("create_shl",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return Value(self.create<arith::ShLIOp>(lhs, rhs));
@@ -1989,10 +2024,8 @@ void init_triton_ir(py::module_ &m) {
              self.create<ttng::TensormapFenceproxyAcquireOp>(desc_ptr);
            })
       .def("create_reshape",
-           [](TritonOpBuilder &self, Value &arg, std::vector<int64_t> &shape,
-              bool allowReorder) -> Value {
-             return self.create<ReshapeOp>(shape, arg, allowReorder);
-           })
+           [](TritonOpBuilder &self, Value &arg, std::vector<int64_t> &shape)
+               -> Value { return self.create<ReshapeOp>(shape, arg); })
       .def("create_expand_dims",
            [](TritonOpBuilder &self, Value &arg, int axis) -> Value {
              return self.create<ExpandDimsOp>(arg, axis);
@@ -2359,6 +2392,14 @@ void init_triton_ir(py::module_ &m) {
                marker->setAttr("triton.intra_wave_pipeline.pair",
                                IntegerAttr::get(i64Ty, pair));
              }
+           })
+      .def("create_fpsan_barrier",
+           [](TritonOpBuilder &self, Value &input) -> Value {
+             return self.create<FpSanBarrierOp>(input.getType(), input);
+           })
+      .def("create_fpsan_homomorphic_cast",
+           [](TritonOpBuilder &self, Value &input, Type &dstType) -> Value {
+             return self.create<FpSanHomomorphicCastOp>(dstType, input);
            })
       // Make a tensor descriptor
       .def("create_make_tensor_descriptor",

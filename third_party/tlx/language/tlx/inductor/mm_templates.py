@@ -409,6 +409,8 @@ def _append_tlx_amd(templates, op_name):
             if template.uid not in uids:
                 templates.append(template)
             return templates
+        if not current_target().is_gfx950:
+            return templates
         if op_name == "mm":
             for template in (
                     gfx950_mm_extern,
@@ -448,7 +450,8 @@ def _append_tlx_amd(templates, op_name):
         from torch._inductor.kernel.bmm import bmm_template
 
         uids = {getattr(t, "uid", None) for t in templates}
-        if bmm_template.uid in uids:
+        # Both AMD bmm heuristics configure only gfx950.
+        if bmm_template.uid in uids and current_target().is_gfx950:
             if gfx950_bmm_warppipe_template.uid not in uids:
                 templates.append(gfx950_bmm_warppipe_template)
             if amd_bmm_shared_a_template.uid not in uids:

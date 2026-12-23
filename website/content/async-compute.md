@@ -163,6 +163,16 @@
     tl.store(C_ptrs, acc)
     ```
 
+## Cheaper tcgen05 shared-memory descriptors
+
+**[sm100]** Every `tcgen05.mma` whose operand is in shared memory needs a 64-bit descriptor for that operand. By default the compiler builds its low word as `(base + tile_offset) & 0x7FFF` added to a constant, so each operand costs three instructions at each MMA issue. The CUDA compile option `mma_desc_offset_add=True` folds the constant into the tile offset and drops the mask. The low word then takes one 32-bit add of the operand's base address and an immediate, as CuTe / CUTLASS build it. The descriptor bits are identical: shared-memory addresses stay below 256 KB, so the address always fits its 14-bit field and the add cannot carry into the next field.
+
+```python
+kernel[grid](..., mma_desc_offset_add=True)
+```
+
+The benefit is fewer instructions on the MMA-issuing warp, which matters when that warp's issue rate bounds the kernel. It pays off most with `tlx.async_tasks(less_reg_mma=True)` (see [Warp Specialization](warp-specialization.html)), which recomputes each descriptor at every MMA to keep register pressure down: with both on, each recomputation is a single add. Without `less_reg_mma`, LLVM can hoist the descriptors out of the loop, so the saving is smaller. Default False.
+
 ## Explicit MFMA scheduling
 
 > `amd_scheduled_mfma` and `amd_mfma_commit` support **[gfx942, gfx950]**

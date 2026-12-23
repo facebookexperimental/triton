@@ -13,6 +13,7 @@
 #include "mlir/Transforms/Passes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include <algorithm>
@@ -234,6 +235,18 @@ public:
 
     OpBuilder builder(context);
     builder.setInsertionPointToStart(&func.getBody().front());
+    Operation *lastInit = nullptr;
+    bool seenClusterInit = false;
+    for (Operation &op : func.front()) {
+      if (op.getNumRegions() || isa<RecordOp, EventOp>(op))
+        break;
+      if (auto init = dyn_cast<nvidia_gpu::InitBarrierOp>(op)) {
+        lastInit = &op;
+        seenClusterInit |= static_cast<bool>(init.getBCluster());
+      }
+    }
+    if (seenClusterInit && lastInit)
+      builder.setInsertionPointAfter(lastInit);
 
     int numWarps = gpu::getTotalNumWarps(mod);
 

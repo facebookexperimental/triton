@@ -53,3 +53,40 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
     tt.return %required, %local : tensor<1024xf32, #blocked>, tensor<1024xf32, #blocked>
   }
 }
+
+// -----
+
+// A user-pinned pointer layout keeps each global access Coalesce handles in
+// that layout instead of a coalesced blocked layout plus conversions on both
+// sides.
+
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 64]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0], [0, 32]], block = []}>
+#user = #tlx.user_layout<#linear>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+// CHECK-DAG: #[[$LINEARP:.*]] = #ttg.linear<{register = {{\[}}[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 64]]
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 1 : i32} {
+  // CHECK-LABEL: @pinned_load_pointer
+  tt.func @pinned_load_pointer(%ptrs: tensor<128x128x!tt.ptr<f16>, #user>) -> tensor<128x128xf16, #user> {
+    // The load uses the pinned layout itself; the conversions only peel the
+    // pin wrapper.
+    // CHECK: tt.load %{{.*}} : tensor<128x128x!tt.ptr<f16>, #[[$LINEARP]]>
+    %x = tt.load %ptrs : tensor<128x128x!tt.ptr<f16>, #user>
+    tt.return %x : tensor<128x128xf16, #user>
+  }
+
+  // CHECK-LABEL: @pinned_atomic_pointer
+  tt.func @pinned_atomic_pointer(%ptrs: tensor<128x128x!tt.ptr<f16>, #user>, %v: tensor<128x128xf16, #user>) -> tensor<128x128xf16, #user> {
+    // CHECK: tt.atomic_rmw fadd, relaxed, gpu, %{{.*}}, %{{.*}} : (tensor<128x128x!tt.ptr<f16>, #[[$LINEARP]]>, tensor<128x128xf16, #[[$LINEARP]]>) -> tensor<128x128xf16, #[[$LINEARP]]>
+    %old = tt.atomic_rmw fadd, relaxed, gpu, %ptrs, %v : (tensor<128x128x!tt.ptr<f16>, #user>, tensor<128x128xf16, #user>) -> tensor<128x128xf16, #user>
+    tt.return %old : tensor<128x128xf16, #user>
+  }
+
+  // CHECK-LABEL: @pinned_async_copy_pointer
+  tt.func @pinned_async_copy_pointer(%ptrs: tensor<128x128x!tt.ptr<f16>, #user>, %buf: !ttg.memdesc<128x128xf16, #shared, #smem, mutable>) {
+    // CHECK: ttg.async_copy_global_to_local %{{.*}}, %{{.*}} : tensor<128x128x!tt.ptr<f16>, #[[$LINEARP]]> ->
+    %t = ttg.async_copy_global_to_local %ptrs, %buf : tensor<128x128x!tt.ptr<f16>, #user> -> <128x128xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}

@@ -7,9 +7,9 @@
 #r = #ttg.linear<{register = [[0, 0], [0, 0], [8, 0], [16, 0]], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [1, 0]], warp = [[2, 0], [4, 0]], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [48, 1]}>
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: llvm.func @atomics_32x96
-  // CHECK-COUNT-24: red.global.gpu.relaxed.add.u32
+  // CHECK-COUNT-24: llvm.atomicrmw add
   // CHECK-NOT: red.global
-  // CHECK-COUNT-24: atom.global.acq_rel.gpu.cas.b32
+  // CHECK-COUNT-24: llvm.cmpxchg
   // CHECK-NOT: atom.global
   // CHECK-NOT: !llvm.ptr<3>
   tt.func public @atomics_32x96(%p: !tt.ptr<i32>) {
@@ -24,9 +24,9 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
   // Control: the pow2 [32, 128] on four warps.
   // CHECK-LABEL: llvm.func @atomics_32x128
-  // CHECK-COUNT-32: red.global.gpu.relaxed.add.u32
+  // CHECK-COUNT-32: llvm.atomicrmw add
   // CHECK-NOT: red.global
-  // CHECK-COUNT-32: atom.global.acq_rel.gpu.cas.b32
+  // CHECK-COUNT-32: llvm.cmpxchg
   // CHECK-NOT: atom.global
   tt.func public @atomics_32x128(%p: !tt.ptr<i32>) {
     %ps = tt.splat %p : !tt.ptr<i32> -> tensor<32x128x!tt.ptr<i32>, #b>

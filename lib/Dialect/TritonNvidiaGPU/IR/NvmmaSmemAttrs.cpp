@@ -188,6 +188,14 @@ bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs, unsigned bitwidth,
   return true;
 }
 
+bool hasMmaSmemDescriptor(ttg::MemDescType memTy,
+                          ArrayRef<unsigned> instrShape) {
+  auto ll = ttg::toLinearLayoutIgnoringPadding(memTy).pseudoinvert();
+  unsigned bitwidth = getIntOrFloatOrPtrBitWidth(memTy.getElementType());
+  auto descLL = getNvmmaDescriptorLayout(ll, bitwidth, instrShape);
+  return descLL && getNvmmaSmemAttrs(*descLL, bitwidth).has_value();
+}
+
 unsigned getTcgen05InstrN(Tcgen05Kind kind, bool aInTmem,
                           std::optional<NvmmaSmemAttrs> bAttrs, bool twoCTAs,
                           unsigned blockM, unsigned maxN, int64_t n,

@@ -9,10 +9,12 @@ import importlib
 import json
 import os
 import pathlib
+import re
 import statistics
 import subprocess
 import sys
 import types
+from unittest import mock
 
 import torch.nn.functional as F
 from torch.nn.attention.flex_attention import flex_attention
@@ -20,6 +22,11 @@ from torch.nn.attention.flex_attention import flex_attention
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))
 REL_L2_TOL = 1e-2
+_LAUNCH = re.compile(r"^\s+(?:(extern_kernels\.\w+)\(|(\w+)\.run\()", re.M)
+
+
+class GateFailure(AssertionError):
+    pass
 
 
 def load_runtime(case) -> None:
@@ -136,7 +143,21 @@ def gate(case, label, output, reference) -> None:
     ok = error <= tol
     print(f"GATE {'PASS' if ok else 'FAIL'} {label}: rel_l2={error:.3e} tol={tol:.0e}")
     if not ok:
-        raise AssertionError(f"{label}: relative-L2 gate failed")
+        raise GateFailure(f"{label}: relative-L2 gate failed")
+
+
+@contextlib.contextmanager
+def report_engaged(variant, phase):
+    """Print the kernels each compiled graph launches, so a delta can be traced to a TLX kernel or not."""
+    from torch._inductor.graph import GraphLowering
+
+    codes = []
+    with mock.patch.object(GraphLowering, "save_output_code", codes.append):
+        yield
+    for index, code in enumerate(codes):
+        kernels = [extern or name for extern, name in _LAUNCH.findall(code.split("def call(", 1)[-1])]
+        tlx = sorted({name for name in kernels if "tlx" in name})
+        print(f"ENGAGED {variant} {phase} graph{index}: tlx=[{', '.join(tlx)}] launches=[{', '.join(kernels)}]")
 
 
 def compile_variant(case, inputs, variant):
@@ -151,9 +172,24 @@ def compile_variant(case, inputs, variant):
                                        original.__defaults__, original.__closure__)
             model.__kwdefaults__ = original.__kwdefaults__
         compiled = torch.compile(model, fullgraph=True, options=config)
-        output = compiled(*inputs)
+        from torch._inductor.utils import run_and_get_code
+
+        output, code = run_and_get_code(compiled, *inputs)
     torch.cuda.synchronize()
-    return compiled, output
+    return compiled, output, "\n".join(code)
+
+
+def report_engagement(case, code) -> None:
+    """Print what the candidate's forward graph shipped, so a 1.0x row shows whether TLX was offered."""
+    kernels = sorted(set(re.findall(r"def (triton_\w+)\(", code)))
+    extern = sorted(set(re.findall(r"extern_kernels\.(\w+)\(", code)))
+    tlx = bool(re.search(r"\btlx[._]\w", code))
+    print(f"ENGAGED forward tlx_code={'yes' if tlx else 'no'} kernels={','.join(kernels) or '-'} "
+          f"extern={','.join(extern) or '-'}")
+    markers = getattr(case, "CANDIDATE_CODE_MARKERS", ())
+    if markers:
+        missing = [marker for marker in markers if marker not in code]
+        print("MARKERS PASS" if not missing else f"MARKERS MISS {missing}")
 
 
 def gradients(output, inputs, grad_inputs, grad_outputs):
@@ -207,9 +243,10 @@ def run_case(case, args) -> None:
     for i in grad_inputs:
         inputs[i].requires_grad_(True)
     torch._dynamo.reset()
-    compiled, outputs = {}, {}
+    compiled, outputs, code = {}, {}, {}
     for variant in ("baseline", "candidate"):
-        compiled[variant], outputs[variant] = compile_variant(case, inputs, variant)
+        compiled[variant], outputs[variant], code[variant] = compile_variant(case, inputs, variant)
+    report_engagement(case, code["candidate"])
     gate(case, "forward candidate vs baseline", outputs["candidate"], outputs["baseline"])
     if grad_inputs:
         run_backward(case, args, inputs, grad_inputs, outputs)
@@ -227,7 +264,10 @@ def run_backward(case, args, inputs, grad_inputs, outputs) -> None:
         variant: (lambda out=out: gradients(out, inputs, grad_inputs, grad_outputs))
         for variant, out in outputs.items()
     }
-    grads = {variant: fn() for variant, fn in functions.items()}
+    grads = {}
+    for variant, fn in functions.items():
+        with report_engaged(variant, "backward"):
+            grads[variant] = fn()
     gate(case, "gradients candidate vs baseline", grads["candidate"], grads["baseline"])
     eager_grads = gradients(case.model(*inputs), inputs, grad_inputs, grad_outputs)
     for variant in grads:
@@ -248,11 +288,17 @@ def main() -> None:
     load_runtime(case)
     if args.select_idle_amd_device:
         select_idle_amd_device()
+    failures = []
     for shape in selected_shapes(case, args):
         for name, value in shape.items():
             setattr(args, name, value)
         case.configure(args)
-        run_case(case, args)
+        try:
+            run_case(case, args)
+        except GateFailure as error:
+            failures.append(f"{case.problem()}: {error}")
+    if failures:
+        sys.exit("gate failures:\n" + "\n".join(failures))
 
 
 if __name__ == "__main__":

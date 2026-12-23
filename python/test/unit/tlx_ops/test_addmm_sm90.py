@@ -19,7 +19,7 @@ def _pin_num_sms(monkeypatch):
 
 
 @pytest.mark.parametrize("m,n,k,a_strides,b_strides,bias_strides,dtype_name", CORRECTNESS_SHAPES)
-def test_addmm(m, n, k, a_strides, b_strides, bias_strides, dtype_name):
+def test_addmm(m, n, k, a_strides, b_strides, bias_strides, dtype_name, monkeypatch):
     from triton.tlx.ops import addmm as tlx_addmm
 
     dtype = {"fp16": torch.float16, "bf16": torch.bfloat16}[dtype_name]
@@ -28,12 +28,26 @@ def test_addmm(m, n, k, a_strides, b_strides, bias_strides, dtype_name):
     out = torch.empty((m, n), device="cuda", dtype=dtype)
     # One config per shape; the default "full" space would autotune each one.
     actual = tlx_addmm(bias, a, b, out=out, space="heuristic")
-    expected = torch.addmm(bias, a, b)
+    # Restore through cuBLAS's setter rather than pytest's attribute cleanup.
+    matmul = torch.backends.cuda.matmul
+    reduction_flag = f"allow_{dtype_name}_reduced_precision_reduction"
+    previous = getattr(matmul, reduction_flag)
+    split_k = getattr(matmul, f"{reduction_flag}_split_k", None)
+    try:
+        setattr(matmul, reduction_flag, False)
+        expected = torch.addmm(bias, a, b)
+    finally:
+        setattr(matmul, reduction_flag, previous if split_k is None else (previous, split_k))
 
     assert actual is out
-    torch.testing.assert_close(actual, expected, atol=0.05, rtol=0.05)
+    actual_flat = actual.view(-1)
+    expected_flat = expected.view(-1)
+    chunk_size = 1 << 24
+    for start in range(0, actual_flat.numel(), chunk_size):
+        torch.testing.assert_close(actual_flat[start:start + chunk_size], expected_flat[start:start + chunk_size],
+                                   atol=0.05, rtol=0.05)
 
-    del bias, a, b, out, actual, expected
+    del bias, a, b, out, actual, expected, actual_flat, expected_flat
     torch.cuda.empty_cache()
 
 
