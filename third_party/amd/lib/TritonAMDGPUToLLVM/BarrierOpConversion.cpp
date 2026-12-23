@@ -152,7 +152,6 @@ struct FenceAsyncSharedOpConversion
       return op.emitOpError("requires shared memory allocation to reserve "
                             "the fence scratch area");
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    // The scratch offset is relative to global_smem, not the callee's LDS base.
     Value base = LLVM::AddressOfOp::create(rewriter, loc, globalSmem);
     Value scratch =
         b.gep(base.getType(), i8_ty, base, b.i32_val(offsetAttr.getInt()));

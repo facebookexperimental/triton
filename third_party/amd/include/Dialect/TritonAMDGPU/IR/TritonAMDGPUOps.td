@@ -2228,10 +2228,10 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
 def FenceAsyncSharedOp : TT_AMDGPU_Op<"fence_async_shared"> {
   let summary = "Make this wave's earlier LDS writes visible to async copies";
   let description = [{
-    On gfx1250, make the issuing wave's earlier LDS writes visible to
-    asynchronous copies that read LDS. Execute this op in every wave that
-    wrote the buffer, before the barrier that orders those writes with the
-    copy. This op does not replace that barrier.
+    On gfx1250, makes the LDS writes that the executing wave issued before
+    this op visible to asynchronous copies that read LDS, such as TDM stores.
+    It does not synchronize waves, so a barrier is still required before the
+    TDM store.
 
     On other AMD targets, this op has no effect.
 
