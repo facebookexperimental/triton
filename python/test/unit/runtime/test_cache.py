@@ -83,7 +83,8 @@ assert Path(path).read_text(encoding="utf-8") == text
 
 
 @pytest.mark.parametrize("fail_first", [False, True])
-def test_concurrent_file_cache_miss(fresh_triton_cache, monkeypatch, fail_first):
+def test_concurrent_file_cache_miss(fresh_triton_cache, fresh_compilation_knobs, monkeypatch, fail_first):
+    fresh_compilation_knobs.compilation.always_compile = False
 
     @triton.jit
     def kernel(x):
