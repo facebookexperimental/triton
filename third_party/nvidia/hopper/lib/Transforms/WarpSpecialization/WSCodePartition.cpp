@@ -6546,6 +6546,16 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
             iterIdx = acqBuilder.createWithAsyncTaskIds<arith::DivUIOp>(
                 acqLoc, rel, forOp.getStep());
           }
+        } else if (auto whileOp =
+                       dyn_cast<scf::WhileOp>(outerLoop.getOperation())) {
+          // The counter steps by one but may start anywhere.
+          auto beforeArg = cast<BlockArgument>(
+              whileOp.getConditionOp()
+                  .getArgs()[cast<BlockArgument>(iterIdx).getArgNumber()]);
+          Value init = whileOp.getInits()[beforeArg.getArgNumber()];
+          if (!matchPattern(init, m_Zero()))
+            iterIdx = acqBuilder.createWithAsyncTaskIds<arith::SubIOp>(
+                acqLoc, iterIdx, init);
         }
         Value ivExt = iterIdx;
         if (!iterIdx.getType().isInteger(64))
