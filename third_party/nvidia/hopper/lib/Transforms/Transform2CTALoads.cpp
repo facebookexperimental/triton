@@ -397,7 +397,8 @@ struct Transform2CTALoads
     auto halfResultType =
         RankedTensorType::get(newBlockShape, elemType, newEncoding);
     auto newDescLoad = tt::DescriptorLoadOp::create(
-        builder, loc, halfResultType, newDesc, newIndices);
+        builder, loc, halfResultType, newDesc, newIndices,
+        descLoad.getCacheAttr(), descLoad.getEvictAttr());
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
 
     // Both subslices replace their allocs, so build them before the first one.
@@ -552,7 +553,8 @@ struct Transform2CTALoads
         RankedTensorType::get(newResultShape, elemType, newEncoding);
 
     auto newDescLoad = tt::DescriptorLoadOp::create(
-        builder, loc, halfResultType, newDesc, newIndices);
+        builder, loc, halfResultType, newDesc, newIndices,
+        descLoad.getCacheAttr(), descLoad.getEvictAttr());
     // Mark as a 2-CTA B-operand load so WS passes can identify it
     // without complex value tracing through pipeline buffers.
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
