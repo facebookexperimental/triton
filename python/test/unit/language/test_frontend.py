@@ -1,8 +1,11 @@
 import functools
 import triton
 import triton.language as tl
+import triton.language.extra.tlx as tlx
+from triton._C.libtriton import ir
 from triton._filecheck import filecheck_test, run_filecheck_test, run_parser
 from triton.compiler.errors import CompilationError
+from triton.runtime.jit import MockTensor
 import pytest
 from typing import NamedTuple
 
@@ -1120,3 +1123,50 @@ def test_dot_fp16_accumulator():
         tl.dot(a, b, c)
 
     run_parser(fp16_acc_kernel)
+
+
+def test_stochastic_rounding_generic_cast_requires_entropy():
+
+    @triton.jit
+    def kernel():
+        anchor(tl.full((), 1.5, tl.float32).to(tl.bfloat16, fp_downcast_rounding="rs"))
+
+    with pytest.raises(CompilationError, match="requires explicit random bits"):
+        run_parser(kernel)
+
+
+@pytest.mark.parametrize("backend", ["cpu", "tileir"])
+def test_stochastic_rounding_legacy_conversion_unsupported_backend(backend):
+
+    @triton.jit
+    def kernel(Input, Output):
+        index = tl.arange(0, 32)
+        value = tl.load(Input + index)
+        entropy = tl.full((32, ), 0x12345678, tl.uint32)
+        tl.store(Output + index, tlx.stoch_round(value, tl.bfloat16, entropy))
+
+    module = run_parser(kernel, args=(MockTensor(tl.float32), MockTensor(tl.bfloat16)))
+    with pytest.raises(RuntimeError, match="unsupported stochastic rounding target"):
+        module.validate_stochastic_rounding(backend)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_stochastic_rounding_amd_rejects_only_annotated_conversion(tmp_path, marked):
+    source = tmp_path / "sr.ttir"
+    marker = " {sr_ieee}" if marked else ""
+    source.write_text(f"""
+module {{
+  tt.func @sr(%value: tensor<32xf32>, %entropy: tensor<32xi32>) {{
+    %rounded = tt.fp_to_fp %value, rbits = %entropy : tensor<32xi32>, rounding = rs{marker} : tensor<32xf32> -> tensor<32xbf16>
+    tt.return
+  }}
+}}
+""")
+    context = ir.context()
+    ir.load_dialects(context)
+    module = ir.parse_mlir_module(str(source), context)
+    if marked:
+        with pytest.raises(RuntimeError, match="unsupported stochastic rounding target"):
+            module.validate_stochastic_rounding("hip")
+    else:
+        module.validate_stochastic_rounding("hip")
