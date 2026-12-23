@@ -2021,13 +2021,16 @@ static bool isOrderedDescriptorReuseTarget(const WSBuffer &candidate,
     if (Operation *consumer = targetChannel->getDstOp())
       targetConsumers.push_back(consumer);
   }
+  // Every reader must precede the staging write, not just one of them.
+  bool sawConsumer = false;
   for (Operation *consumer : targetConsumers) {
     for (Operation *actualConsumer : getActualConsumers(consumer)) {
-      if (isDataDependent(actualConsumer, candidateProducer))
-        return true;
+      if (!isDataDependent(actualConsumer, candidateProducer))
+        return false;
+      sawConsumer = true;
     }
   }
-  return false;
+  return sawConsumer;
 }
 
 /// Whether TMA store staging in a loop without an inner loop may alias
