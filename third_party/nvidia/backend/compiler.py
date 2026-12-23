@@ -377,6 +377,7 @@ class CUDAOptions:
     auto_tma_device: bool = False
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
+    combine_ds_read_b64: bool | None = None  # No-op placeholder (AMD-only)
     sched4reg: bool = False
     # tcgen05.mma shared-memory descriptors as the operand's base address plus
     # one per-tile immediate (no address mask): with `less_reg_mma`, one
