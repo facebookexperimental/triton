@@ -78,9 +78,23 @@ def _grouped_kmajor_scale_view(buf):
 
 
 @triton.jit
-def _grouped_load_scale(buf, layout: tl.constexpr, K_MAJOR: tl.constexpr):
+def _grouped_blocked_scale_view(buf):
+    # Flat [32, 16] copy of a cuBLAS-blocked atom: byte (r, c) sits at
+    # (r % 32) * 16 + (r // 32) * 4 + c, so one base address serves every read.
+    read_layout: tl.constexpr = tlx.shared_linear_layout_encoding(
+        offset_bases=[[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0]],
+        block_bases=[],
+        alignment=4,
+    )
+    return tlx.local_reinterpret(buf, tl.uint8, [128, 4], layout=read_layout)
+
+
+@triton.jit
+def _grouped_load_scale(buf, layout: tl.constexpr, K_MAJOR: tl.constexpr, BLOCKED_FLAT: tl.constexpr = False):
     if K_MAJOR:
         value = tlx.local_load(_grouped_kmajor_scale_view(buf), layout=layout, relaxed=True)
+    elif BLOCKED_FLAT:
+        value = tlx.local_load(_grouped_blocked_scale_view(buf), layout=layout, relaxed=True)
     else:
         value = tlx.local_load(buf, layout=layout, relaxed=True)
     return value
@@ -114,10 +128,17 @@ def _quad_tile(
     N_ALIGNED: tl.constexpr,
     opaque_zero,
     K_MAJOR: tl.constexpr,
+    BLOCKED_FLAT: tl.constexpr = False,
 ):
-    """One [256, 256] output tile as four 128x128 scaled-MFMA quadrants."""
+    """One [256, 256] output tile as four 128x128 scaled-MFMA quadrants.
+
+    K_MAJOR atoms are read with one ds_read_b32 per operand. BLOCKED_FLAT copies a
+    cuBLAS-blocked atom byte for byte into [32, 16] buffers and reads it through a
+    strided view; otherwise the copy reorders it into [128, 4] natural rows.
+    """
     HALF_M: tl.constexpr = BLOCK_SIZE_M // 2
     HALF_N: tl.constexpr = BLOCK_SIZE_N // 2
+    FLAT: tl.constexpr = BLOCKED_FLAT
     SC_STEP: tl.constexpr = 512  # one 128x4 scale atom per K-step
 
     # M is a multiple of 128, so each 128-row A half-tile is one whole
@@ -131,7 +152,7 @@ def _quad_tile(
     # tile-invariant lane offsets inside the tile. Hoisting them above the loop
     # would spill and force a scratch reload that drains prior output stores.
     tile_off = offs_r[:, None] * K + offs_k[None, :] + opaque_zero * 256
-    if K_MAJOR:
+    if K_MAJOR or BLOCKED_FLAT:
         sc_off = tlx.require_layout(
             tl.arange(0, 32)[:, None] * 16 + tl.arange(0, 16)[None, :] + opaque_zero * 256,
             _grouped_SCALE_FLAT_COPY_LAYOUT)
@@ -227,9 +248,9 @@ def _quad_tile(
 
         tlx.async_load_wait_group(6)
         b_left = tlx.local_load(tlx.local_trans(smem_b_left[0]), relaxed=True)
-        sb_l = _grouped_load_scale(smem_sb_left[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+        sb_l = _grouped_load_scale(smem_sb_left[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
         a_top = tlx.local_load(smem_a_top[0], relaxed=True)
-        sa_t = _grouped_load_scale(smem_sa_top[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+        sa_t = _grouped_load_scale(smem_sa_top[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         for k in tl.range(0, n_pipe - 2, 2, num_stages=1):
             # sub-iter 0 (buffer 0)
@@ -238,7 +259,7 @@ def _quad_tile(
                 acc_tl = tl.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_bot = tlx.local_load(smem_a_bot[0], relaxed=True)
-                sa_b = _grouped_load_scale(smem_sa_bot[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+                sa_b = _grouped_load_scale(smem_sa_bot[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_b_left[0], b_left_base, b_left_off + ka)
                 tlx.buffer_load_to_local(smem_sb_left[0], sb_left_base, sb_left_off + ks)
@@ -249,7 +270,7 @@ def _quad_tile(
                 acc_bl = tl.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_right = tlx.local_load(tlx.local_trans(smem_b_right[0]), relaxed=True)
-                sb_r = _grouped_load_scale(smem_sb_right[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+                sb_r = _grouped_load_scale(smem_sb_right[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_a_top[0], a_top_base, a_top_off + ka)
                 tlx.buffer_load_to_local(smem_sa_top[0], sa_top_base, sa_top_off + ks)
@@ -260,7 +281,7 @@ def _quad_tile(
                 acc_tr = tl.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_left = tlx.local_load(tlx.local_trans(smem_b_left[1]), relaxed=True)
-                sb_l = _grouped_load_scale(smem_sb_left[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+                sb_l = _grouped_load_scale(smem_sb_left[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_a_bot[0], a_bot_base, a_bot_off + ka)
                 tlx.buffer_load_to_local(smem_sa_bot[0], sa_bot_base, sa_bot_off + ks)
@@ -271,7 +292,7 @@ def _quad_tile(
                 acc_br = tl.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_top = tlx.local_load(smem_a_top[1], relaxed=True)
-                sa_t = _grouped_load_scale(smem_sa_top[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+                sa_t = _grouped_load_scale(smem_sa_top[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_b_right[0], b_right_base, b_right_off + ka)
                 tlx.buffer_load_to_local(smem_sb_right[0], sb_right_base, sb_right_off + ks)
@@ -283,7 +304,7 @@ def _quad_tile(
                 acc_tl = tl.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_bot = tlx.local_load(smem_a_bot[1], relaxed=True)
-                sa_b = _grouped_load_scale(smem_sa_bot[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+                sa_b = _grouped_load_scale(smem_sa_bot[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_b_left[1], b_left_base, b_left_off + (ka + kb1))
                 tlx.buffer_load_to_local(smem_sb_left[1], sb_left_base, sb_left_off + (ks + SC_STEP))
@@ -294,7 +315,7 @@ def _quad_tile(
                 acc_bl = tl.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_right = tlx.local_load(tlx.local_trans(smem_b_right[1]), relaxed=True)
-                sb_r = _grouped_load_scale(smem_sb_right[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+                sb_r = _grouped_load_scale(smem_sb_right[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_a_top[1], a_top_base, a_top_off + (ka + kb1))
                 tlx.buffer_load_to_local(smem_sa_top[1], sa_top_base, sa_top_off + (ks + SC_STEP))
@@ -305,7 +326,7 @@ def _quad_tile(
                 acc_tr = tl.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 b_left = tlx.local_load(tlx.local_trans(smem_b_left[0]), relaxed=True)
-                sb_l = _grouped_load_scale(smem_sb_left[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+                sb_l = _grouped_load_scale(smem_sb_left[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_a_bot[1], a_bot_base, a_bot_off + (ka + kb1))
                 tlx.buffer_load_to_local(smem_sa_bot[1], sa_bot_base, sa_bot_off + (ks + SC_STEP))
@@ -316,7 +337,7 @@ def _quad_tile(
                 acc_br = tl.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
             with tlx.warp_pipeline_stage("mem", priority=1):
                 a_top = tlx.local_load(smem_a_top[0], relaxed=True)
-                sa_t = _grouped_load_scale(smem_sa_top[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+                sa_t = _grouped_load_scale(smem_sa_top[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
                 tlx.amd_sched_barrier(0)  # keep ds_reads ahead of the global loads
                 tlx.buffer_load_to_local(smem_b_right[1], b_right_base, b_right_off + (ka + kb1))
                 tlx.buffer_load_to_local(smem_sb_right[1], sb_right_base, sb_right_off + (ks + SC_STEP))
@@ -328,32 +349,32 @@ def _quad_tile(
         acc_tl = tl.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
         tlx.async_load_wait_group(5)
         a_bot = tlx.local_load(smem_a_bot[0], relaxed=True)
-        sa_b = _grouped_load_scale(smem_sa_bot[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+        sa_b = _grouped_load_scale(smem_sa_bot[0], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_bl = tl.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
         tlx.async_load_wait_group(4)
         b_right = tlx.local_load(tlx.local_trans(smem_b_right[0]), relaxed=True)
-        sb_r = _grouped_load_scale(smem_sb_right[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+        sb_r = _grouped_load_scale(smem_sb_right[0], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_tr = tl.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
         tlx.async_load_wait_group(3)
         b_left = tlx.local_load(tlx.local_trans(smem_b_left[1]), relaxed=True)
-        sb_l = _grouped_load_scale(smem_sb_left[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+        sb_l = _grouped_load_scale(smem_sb_left[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_br = tl.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
         tlx.async_load_wait_group(2)
         a_top = tlx.local_load(smem_a_top[1], relaxed=True)
-        sa_t = _grouped_load_scale(smem_sa_top[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+        sa_t = _grouped_load_scale(smem_sa_top[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_tl = tl.dot_scaled(a_top, sa_t, "e4m3", b_left, sb_l, "e4m3", acc_tl)
         tlx.async_load_wait_group(1)
         a_bot = tlx.local_load(smem_a_bot[1], relaxed=True)
-        sa_b = _grouped_load_scale(smem_sa_bot[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR)
+        sa_b = _grouped_load_scale(smem_sa_bot[1], _grouped_SA_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_bl = tl.dot_scaled(a_bot, sa_b, "e4m3", b_left, sb_l, "e4m3", acc_bl)
         tlx.async_load_wait_group(0)
         b_right = tlx.local_load(tlx.local_trans(smem_b_right[1]), relaxed=True)
-        sb_r = _grouped_load_scale(smem_sb_right[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR)
+        sb_r = _grouped_load_scale(smem_sb_right[1], _grouped_SB_MFMA_LAYOUT, K_MAJOR, FLAT)
 
         acc_tr = tl.dot_scaled(a_top, sa_t, "e4m3", b_right, sb_r, "e4m3", acc_tr)
         acc_br = tl.dot_scaled(a_bot, sa_b, "e4m3", b_right, sb_r, "e4m3", acc_br)
@@ -366,8 +387,8 @@ def _quad_tile(
         a_bot_t = tl.load(a_bot_base + a_bot_off + kd)
         b_left_t = tl.trans(tl.load(b_left_base + b_left_off + kd))
         b_right_t = tl.trans(tl.load(b_right_base + b_right_off + kd))
-        if K_MAJOR:
-            sc_tail = _grouped_scale_offsets(tl.arange(0, HALF_M), 0, True)
+        if K_MAJOR or BLOCKED_FLAT:
+            sc_tail = _grouped_scale_offsets(tl.arange(0, HALF_M), 0, K_MAJOR)
             sa_t_t = tl.load(sa_top_base + sc_tail + kss)
             sa_b_t = tl.load(sa_bot_base + sc_tail + kss)
             sb_l_t = tl.load(sb_left_base + sc_tail + kss)
@@ -566,16 +587,11 @@ def _mxfp8_grouped_gemm_kernel(
         smem_a_bot = tlx.local_alloc((HALF_M, BLOCK_SIZE_K), dt_a, 2, layout=smem_layout)
         smem_b_left = tlx.local_alloc((HALF_N, BLOCK_SIZE_K), dt_a, 2, layout=smem_layout)
         smem_b_right = tlx.local_alloc((HALF_N, BLOCK_SIZE_K), dt_a, 2, layout=smem_layout)
-        if K_MAJOR:
-            smem_sa_top = tlx.local_alloc((32, 16), dt_s, 2)
-            smem_sa_bot = tlx.local_alloc((32, 16), dt_s, 2)
-            smem_sb_left = tlx.local_alloc((32, 16), dt_s, 2)
-            smem_sb_right = tlx.local_alloc((32, 16), dt_s, 2)
-        else:
-            smem_sa_top = tlx.local_alloc((HALF_M, BLOCK_SIZE_K // 32), dt_s, 2)
-            smem_sa_bot = tlx.local_alloc((HALF_M, BLOCK_SIZE_K // 32), dt_s, 2)
-            smem_sb_left = tlx.local_alloc((HALF_N, BLOCK_SIZE_K // 32), dt_s, 2)
-            smem_sb_right = tlx.local_alloc((HALF_N, BLOCK_SIZE_K // 32), dt_s, 2)
+        # Every scale source lands as one flat 512-byte atom per half-tile and K-step.
+        smem_sa_top = tlx.local_alloc((32, 16), dt_s, 2)
+        smem_sa_bot = tlx.local_alloc((32, 16), dt_s, 2)
+        smem_sb_left = tlx.local_alloc((32, 16), dt_s, 2)
+        smem_sb_right = tlx.local_alloc((32, 16), dt_s, 2)
 
     tile_idx = pid
     last_problem_end = tl.full((), 0, tl.int64)
@@ -631,6 +647,7 @@ def _mxfp8_grouped_gemm_kernel(
                     N_ALIGNED=N_ALIGNED,
                     opaque_zero=(tile_idx // 0x7FFFFFFFFFFFFFFF).to(tl.int32),
                     K_MAJOR=K_MAJOR,
+                    BLOCKED_FLAT=not K_MAJOR,
                 )
             else:
                 _generic_tile(
