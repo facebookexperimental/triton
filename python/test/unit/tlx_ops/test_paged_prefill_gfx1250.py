@@ -1,5 +1,7 @@
 """Paged BF16 GQA: independent FP64 reference, boundaries and recovery."""
 
+import math
+
 import pytest
 import torch
 import triton
@@ -670,3 +672,244 @@ def test_paged_prefill_uses_tensor_device():
         assert torch.cuda.current_device() == 0
     with torch.cuda.device(1):
         _check(q, k, v, table, 65, 0, out)
+
+
+LOG2E = 1.4426950408889634
+
+
+def _d128_inputs(seqs, kv_heads=2, nan_padding=True, q_capacity=0, seed=43):
+    """Packed head-128 inputs with AITER's shuffled page-64 cache; ``seqs`` holds (query rows, cached prefix)."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    tokens = sum(s for s, _ in seqs)
+    q = torch.randn((max(tokens, q_capacity), kv_heads * 8, 128), generator=gen, device="cuda").to(torch.bfloat16)
+    pages = [triton.cdiv(s + p, 64) for s, p in seqs]
+    blocks = sum(pages) + 3
+    k = torch.randn((blocks, 64, kv_heads, 128), generator=gen, device="cuda").to(torch.bfloat16)
+    v = torch.randn_like(k)
+    table = torch.zeros((len(seqs), max(pages)), dtype=torch.int32, device="cuda")
+    ids = torch.randperm(blocks, device="cuda", dtype=torch.int32)
+    used = 0
+    for b, ((s, p), n) in enumerate(zip(seqs, pages)):
+        table[b, :n] = ids[used:used + n]
+        used += n
+        if nan_padding and (s + p) % 64:
+            # Unused slots of the last page must not reach the output.
+            k[table[b, n - 1].long(), (s + p) % 64:] = float("nan")
+            v[table[b, n - 1].long(), (s + p) % 64:] = float("nan")
+    kp = k.reshape(blocks, 64, kv_heads, 16, 8).permute(0, 2, 3, 1, 4).contiguous()
+    vp = v.reshape(blocks, 8, 8, kv_heads, 128).permute(0, 3, 1, 4, 2).contiguous()
+    cu = torch.tensor([0] + [sum(s for s, _ in seqs[:i + 1]) for i in range(len(seqs))], dtype=torch.int32,
+                      device="cuda")
+    lengths = torch.tensor([s + p for s, p in seqs], dtype=torch.int64, device="cuda")
+    return q, k, v, kp, vp, table, cu, lengths
+
+
+def _d128_call(q, kp, vp, out, cu, lengths, table, seqs, window, *, prescaled):
+    max_q = max([s for s, _ in seqs], default=0)
+    max_k = table.shape[1] * 64
+    return paged_attention_prefill(q, kp, vp, out, cu, max_q, lengths, max_k, 128**-0.5, True,
+                                   (window - 1, 0) if window else (-1, -1), table, 0, None, None, None,
+                                   shuffled_kv_cache=True, q_prescaled=prescaled)
+
+
+def _d128_check(q, k, v, table, seqs, window, out, *, prescaled, rows_per_seq=None):
+    """FP64 reference for each sequence's rows (all, or ``rows_per_seq`` sampled at the edges)."""
+    start = 0
+    error_sq = torch.zeros((), device=q.device, dtype=torch.float64)
+    reference_sq = torch.zeros_like(error_sq)
+    for b, (s, p) in enumerate(seqs):
+        sk = s + p
+        kk = k[table[b].long()].reshape(-1, k.shape[2], 128)[:sk].double()
+        vv = v[table[b].long()].reshape(-1, k.shape[2], 128)[:sk].double()
+        rows = torch.arange(s, device=q.device)
+        if rows_per_seq is not None and s > 2 * rows_per_seq:
+            rows = torch.cat([rows[:rows_per_seq], rows[-rows_per_seq:]])
+        keys = torch.arange(sk, device=q.device)
+        for h in range(q.shape[1]):
+            for positions in rows.split(512):
+                qq = q[start + positions, h].double()
+                scores = qq @ kk[:, h // 8].T * (math.log(2.0) if prescaled else 128**-0.5)
+                end = positions[:, None] + p
+                mask = keys[None, :] <= end
+                if window:
+                    mask &= keys[None, :] > end - window
+                ref = scores.masked_fill(~mask, -float("inf")).softmax(-1) @ vv[:, h // 8]
+                actual = out[start + positions, h].double()
+                torch.testing.assert_close(actual, ref, atol=0.025, rtol=0.025)
+                error_sq += (actual - ref).square().sum()
+                reference_sq += ref.square().sum()
+        start += s
+    assert error_sq < 0.005**2 * reference_sq
+
+
+@pytest.mark.parametrize("window", [0, 2047])
+@pytest.mark.parametrize("seqs", [
+    [(512, 0)],
+    [(40, 0)],
+    [(300, 0), (700, 0)],
+    [(100, 3000)],
+    [(1000, 0), (17, 2500), (0, 64)],
+    [(1024, 4096)],
+    [(2049, 63), (65, 17)],
+])
+def test_paged_prefill_d128_matches_reference(window, seqs):
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs, q_capacity=sum(s for s, _ in seqs) + 7)
+    out = torch.full_like(q, float("nan"))
+    qs = (q.float() * (128**-0.5 * LOG2E)).to(torch.bfloat16)
+    _d128_call(qs, kp, vp, out, cu, lengths, table, seqs, window, prescaled=True)
+    tokens = int(cu[-1])
+    assert torch.isnan(out[tokens:]).all()
+    assert torch.isfinite(out[:tokens]).all()
+    _d128_check(qs, k, v, table, seqs, window, out, prescaled=True)
+    # Without q_prescaled, Q is scaled first: the same kernel input, so the same bits.
+    plain = torch.full_like(q, float("nan"))
+    _d128_call(q, kp, vp, plain, cu, lengths, table, seqs, window, prescaled=False)
+    assert torch.equal(plain[:tokens], out[:tokens])
+
+
+@pytest.mark.parametrize("seqs", [[(8192, 0)], [(4096, 32768)], [(2048, 40001)]])
+def test_paged_prefill_d128_single_sequence_tail_split(seqs):
+    """One sequence after a cached prefix of at least 32K keys: the lightest query blocks of a partial last round
+    split their keys three ways. A fresh prompt takes one launch."""
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    out = torch.full_like(q, float("nan"))
+    _d128_call(q, kp, vp, out, cu, lengths, table, seqs, 0, prescaled=True)
+    assert torch.isfinite(out).all()
+    _d128_check(q, k, v, table, seqs, 0, out, prescaled=True, rows_per_seq=160)
+    # Batched with a second sequence (no tail split), each sequence's rows are unchanged.
+    seqs2 = seqs + [(64, 0)]
+    q2, k2, v2, kp2, vp2, table2, cu2, lengths2 = _d128_inputs(seqs2)
+    out2 = torch.full_like(q2, float("nan"))
+    _d128_call(q2, kp2, vp2, out2, cu2, lengths2, table2, seqs2, 0, prescaled=True)
+    _d128_check(q2, k2, v2, table2, seqs2, 0, out2, prescaled=True, rows_per_seq=160)
+
+
+@pytest.mark.parametrize("window", [0, 2047])
+def test_paged_prefill_d128_large_logits_replay(window):
+    """Logits far above the fixed center overflow the row sum: the cold exact pass recomputes the block."""
+    seqs = [(1024, 2048)]
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    q = (q.float() * 30).to(torch.bfloat16)
+    out = torch.full_like(q, float("nan"))
+    _d128_call(q, kp, vp, out, cu, lengths, table, seqs, window, prescaled=True)
+    assert torch.isfinite(out).all()
+    _d128_check(q, k, v, table, seqs, window, out, prescaled=True, rows_per_seq=96)
+
+
+def _d128_qparam_pages(seqs, kv_heads=2, pitch_pad=48, seed=7):
+    """FP8 pages with per-token asymmetric qparams (codes, then 64 int32 fp16 scale | shift << 16, per (page, KV
+    head) row), their BF16 values bf16(fma(code, scale, shift)) as [blocks, 64, KH, 128], and the page table. Unused
+    slots of each last page hold NaN codes, and pages no sequence references are all NaN."""
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    pages = [triton.cdiv(s + p, 64) for s, p in seqs]
+    blocks = sum(pages) + 3
+    pitch = 64 * 128 + 256 + pitch_pad
+    nan8 = torch.tensor(0x7F, dtype=torch.uint8, device="cuda")
+    table = torch.zeros((len(seqs), max(pages)), dtype=torch.int32, device="cuda")
+    ids = torch.randperm(blocks, device="cuda", dtype=torch.int32)
+    used = 0
+    for b, n in enumerate(pages):
+        table[b, :n] = ids[used:used + n]
+        used += n
+    referenced = torch.zeros(blocks, dtype=torch.bool, device="cuda")
+    referenced[ids[:used].long()] = True
+    views, values = [], []
+    for kind in "kv":
+        codes = (torch.randn((blocks, kv_heads, 64, 128), generator=gen, device="cuda") * 64).clamp(-440, 440)
+        codes = codes.to(torch.float8_e4m3fn).view(torch.uint8)
+        codes[~referenced] = nan8
+        for b, ((s, p), n) in enumerate(zip(seqs, pages)):
+            if (s + p) % 64:
+                codes[table[b, n - 1].long(), :, (s + p) % 64:] = nan8
+        scale = (torch.rand((blocks, kv_heads, 64), generator=gen, device="cuda") * 0.02 + 0.005).to(torch.float16)
+        shift = (torch.randn((blocks, kv_heads, 64), generator=gen, device="cuda") * 0.05).to(torch.float16)
+        rows = torch.zeros((blocks, kv_heads, pitch), dtype=torch.uint8, device="cuda")
+        if kind == "k":
+            laid = codes.view(blocks, kv_heads, 64, 8, 16).permute(0, 1, 3, 2, 4)
+            shape, strides = (blocks, kv_heads, 8, 64, 16), (kv_heads * pitch, pitch, 1024, 16, 1)
+        else:
+            laid = codes.view(blocks, kv_heads, 4, 16, 128).permute(0, 1, 2, 4, 3)
+            shape, strides = (blocks, kv_heads, 4, 128, 16), (kv_heads * pitch, pitch, 2048, 16, 1)
+        rows[:, :, :64 * 128] = laid.reshape(blocks, kv_heads, -1)
+        qp = scale.view(torch.int16).to(torch.int32) & 0xFFFF | (shift.view(torch.int16).to(torch.int32) << 16)
+        rows[:, :, 64 * 128:64 * 128 + 256] = qp.contiguous().view(torch.uint8).view(blocks, kv_heads, 256)
+        views.append(rows.view(torch.float8_e4m3fn).as_strided(shape, strides))
+        # code * scale + shift is exact in FP64, so rounding it to FP32 is the FMA
+        val = codes.view(torch.float8_e4m3fn).double() * scale.double()[..., None] + shift.double()[..., None]
+        values.append(val.float().to(torch.bfloat16).permute(0, 2, 1, 3).contiguous())
+    return views[0], views[1], values[0], values[1], table
+
+
+def _d128_qparam_call(q, k8, v8, out, cu, lengths, table, seqs, window):
+    max_q = max([s for s, _ in seqs], default=0)
+    return paged_attention_prefill(q, k8, v8, out, cu, max_q, lengths, table.shape[1] * 64, 128**-0.5, True,
+                                   (window - 1, 0) if window else (-1, -1), table, 0, None, None, None,
+                                   shuffled_kv_cache=True, q_prescaled=True, kv_qparams=True)
+
+
+@pytest.mark.parametrize("window", [0, 2047])
+@pytest.mark.parametrize("seqs", [
+    [(40, 0)],
+    [(300, 0), (700, 0)],
+    [(100, 3000)],
+    [(1000, 0), (17, 2500), (0, 64)],
+    [(2049, 63), (65, 17)],
+])
+def test_paged_prefill_d128_fp8_qparams_matches_bf16(window, seqs):
+    """FP8 qparam pages give the BF16 kernel's bits on the dequantized values; neither the NaN codes in unused
+    slots nor unreferenced or out-of-window pages reach the output."""
+    tokens = sum(s for s, _ in seqs)
+    q, *_ = _d128_inputs(seqs, q_capacity=tokens + 7)
+    q = (q.float() * (128**-0.5 * LOG2E)).to(torch.bfloat16)
+    cu = torch.tensor([0] + [sum(s for s, _ in seqs[:i + 1]) for i in range(len(seqs))], dtype=torch.int32,
+                      device="cuda")
+    lengths = torch.tensor([s + p for s, p in seqs], dtype=torch.int64, device="cuda")
+    k8, v8, kd, vd, table = _d128_qparam_pages(seqs)
+    out = torch.full_like(q, float("nan"))
+    _d128_qparam_call(q, k8, v8, out, cu, lengths, table, seqs, window)
+    assert torch.isnan(out[tokens:]).all()
+    assert torch.isfinite(out[:tokens]).all()
+    _d128_check(q, kd, vd, table, seqs, window, out, prescaled=True)
+    blocks, kh = kd.shape[0], kd.shape[2]
+    kp = kd.reshape(blocks, 64, kh, 16, 8).permute(0, 2, 3, 1, 4).contiguous()
+    vp = vd.reshape(blocks, 8, 8, kh, 128).permute(0, 3, 1, 4, 2).contiguous()
+    ref = torch.full_like(q, float("nan"))
+    _d128_call(q, kp, vp, ref, cu, lengths, table, seqs, window, prescaled=True)
+    assert torch.equal(out[:tokens], ref[:tokens])
+
+
+def test_paged_prefill_d128_fp8_qparams_rejects_unsupported():
+    seqs = [(65, 0)]
+    q, _, _, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    k8, v8, *_ = _d128_qparam_pages(seqs)
+    out = torch.empty_like(q)
+    with pytest.raises(InvalidInput):  # BF16 pages
+        paged_attention_prefill(q, kp, vp, out, cu, 65, lengths, 128, 128**-0.5, True, (-1, -1), table, 0, None, None,
+                                None, shuffled_kv_cache=True, kv_qparams=True)
+    with pytest.raises(InvalidInput):  # linear cache
+        paged_attention_prefill(q, k8, v8, out, cu, 65, lengths, 128, 128**-0.5, True, (-1, -1), table, 0, None, None,
+                                None, kv_qparams=True)
+    with pytest.raises(InvalidInput):  # row pitch too short for the qparams
+        short = k8.as_strided(k8.shape, (k8.stride(0), 64 * 128, 1024, 16, 1))
+        paged_attention_prefill(q, short, v8, out, cu, 65, lengths, 128, 128**-0.5, True, (-1, -1), table, 0, None,
+                                None, None, shuffled_kv_cache=True, kv_qparams=True)
+    q64 = torch.randn((65, 16, 64), device="cuda").to(torch.bfloat16)
+    with pytest.raises(InvalidInput):  # head dimension 64
+        paged_attention_prefill(q64, k8, v8, torch.empty_like(q64), cu, 65, lengths, 128, 0.125, True, (-1, -1), table,
+                                0, None, None, None, shuffled_kv_cache=True, kv_qparams=True)
+
+
+def test_paged_prefill_d128_rejects_unsupported():
+    seqs = [(65, 0)]
+    q, k, v, kp, vp, table, cu, lengths = _d128_inputs(seqs)
+    out = torch.empty_like(q)
+    with pytest.raises(InvalidInput):  # head 128 takes only the shuffled cache
+        paged_attention_prefill(q, k, v, out, cu, 65, lengths, table.shape[1] * 64, 128**-0.5, True, (-1, -1), table, 0,
+                                None, None, None, q_prescaled=True)
+    q64, k64, v64, table64, _ = _inputs(1, 65, 65)
+    with pytest.raises(InvalidInput):  # q_prescaled is a head-128 option
+        _q = q64[0].contiguous()
+        paged_attention_prefill(_q, k64, v64, torch.empty_like(_q),
+                                torch.tensor([0, 65], dtype=torch.int32, device="cuda"), 65,
+                                torch.tensor([65], dtype=torch.int32, device="cuda"), 128, 0.125, True, (-1, -1),
+                                table64, 0, None, None, None, q_prescaled=True)
