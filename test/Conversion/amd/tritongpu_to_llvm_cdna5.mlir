@@ -143,6 +143,24 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
 
 // -----
 
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [4, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A partitioned storage alias view keeps each partition base.
+  // COMMON-LABEL: partitioned_shared_storage_alias_view
+  // COMMON: [[PART0:%.*]] = llvm.extractvalue {{.*}}[0]
+  // COMMON: [[PART1:%.*]] = llvm.extractvalue {{.*}}[1]
+  // COMMON: llvm.insertvalue [[PART0]], {{.*}}[0]
+  // COMMON: llvm.insertvalue [[PART1]], {{.*}}[1]
+  tt.func private @partitioned_shared_storage_alias_view(%arg0: !ttg.memdesc<16x16xf16, #partitioned, #smem, mutable>) -> !ttg.memdesc<16x16xbf16, #partitioned, #smem, mutable> {
+    %view = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<16x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<16x16xbf16, #partitioned, #smem, mutable>
+    tt.return %view : !ttg.memdesc<16x16xbf16, #partitioned, #smem, mutable>
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 1], order = [1, 0]}>
 #inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [4, 16]}>
 #partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
@@ -220,6 +238,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // COMMON-NOT: llvm.intr.fma({{.*}}) : (f32, f32, f32) -> f32
     // COMMON: llvm.intr.fma({{.*}}) : (vector<2xf32>, vector<2xf32>, vector<2xf32>) -> vector<2xf32>
     %0 = math.fma %arg0, %arg1, %arg2 : tensor<64xf32, #blocked>
+    tt.return %0 : tensor<64xf32, #blocked>
+  }
+
+  // COMMON-LABEL: @f32_fma_rz
+  tt.func @f32_fma_rz(%arg0: tensor<64xf32, #blocked>, %arg1: tensor<64xf32, #blocked>, %arg2: tensor<64xf32, #blocked>) -> tensor<64xf32, #blocked> {
+    // COMMON: llvm.call_intrinsic "llvm.amdgcn.s.setreg"
+    // COMMON: llvm.intr.experimental.constrained.fma {{.*}} towardzero ignore : vector<2xf32>
+    // COMMON: llvm.call_intrinsic "llvm.amdgcn.s.setreg"
+    %0 = math.fma %arg0, %arg1, %arg2 toward_zero : tensor<64xf32, #blocked>
     tt.return %0 : tensor<64xf32, #blocked>
   }
 

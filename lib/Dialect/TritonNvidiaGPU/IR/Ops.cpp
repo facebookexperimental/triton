@@ -548,7 +548,6 @@ LogicalResult WarpGroupDotOp::verify() {
 
   // As for tcgen05 (verifyNpotMMAv5Tile): the checks below judge the view, but
   // a pow2 view of an NPOT allocation is described by the allocation's layout.
-  // A buffer NPOT only in dim 0 (80x128) relies on MemDescType's radix-2 check.
   for (Value operand : {Value(getA()), Value(getB())})
     if (auto ty = dyn_cast<MemDescType>(operand.getType());
         ty && gpu::isPow2ViewOfNpotAlloc(ty))

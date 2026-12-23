@@ -818,7 +818,8 @@ bool isPow2ViewOfNpotAlloc(Attribute layout, ArrayRef<int64_t> shape,
                            ArrayRef<int64_t> allocShape) {
   return isa<SharedEncodingTrait>(layout) &&
          !isNpotPow2AllocView(layout, shape) &&
-         isNpotPow2AllocView(layout, allocShape);
+         (isNpotPow2AllocView(layout, allocShape) ||
+          getRadix2AccessUnsupportedReason(layout, shape, allocShape));
 }
 
 bool isPow2ViewOfNpotAlloc(MemDescType memDescTy) {
@@ -918,9 +919,8 @@ getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews) {
       type.getEncoding(), type.getShape(), type.getAllocShape(), allowViews);
 }
 
-// The radix-2 path (lowerLocalLdSt, lowerLdStMatrix) XORs a view's origin in,
-// which is exact on a radix-2 buffer (it over-rejects 16x64 of 80x192). Flag
-// off this returns nothing, so lowerings and MemDescType::verify stay upstream.
+// The radix-2 path (lowerLocalLdSt, lowerLdStMatrix) XORs in a view's origin.
+// Accesses to a mixed-radix allocation must add the logical origin instead.
 std::optional<std::string>
 getRadix2AccessUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
                                  ArrayRef<int64_t> allocShape) {
@@ -972,6 +972,18 @@ int64_t getAllocationElems(Attribute encoding, ArrayRef<int64_t> shape,
   if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
     elems *= partitioned.getNumPartitions();
   return elems;
+}
+
+int64_t getAllocationBytes(Attribute encoding, int64_t numElems,
+                           unsigned elementBitWidth) {
+  if (auto padded = getPaddedEncoding(encoding))
+    numElems = padded.getPaddedSize({numElems});
+  int64_t bytes = numElems * elementBitWidth / 8;
+  // Each partition buffer holds one piece per group.
+  if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
+    bytes =
+        bytes / partitioned.getNumLogicalPieces() * partitioned.getNumGroups();
+  return bytes;
 }
 
 bool holdsNpotPow2AllocShape(Attribute encoding, ArrayRef<int64_t> allocShape) {

@@ -25,22 +25,34 @@ namespace tlx {
 
 namespace {
 
-// Keep this calculation in sync with MemDescReinterpretOp::verify. The
-// physical allocation is described by the layout-ranked suffix; leading
-// dimensions represent repeated pipeline copies of that layout.
+// Number of shared-memory partitions that back a memdesc; 1 unless its
+// encoding is partitioned.
+unsigned getNumPartitions(ttg::MemDescType ty) {
+  auto partitioned =
+      dyn_cast<ttg::PartitionedSharedEncodingAttr>(ty.getEncoding());
+  return partitioned ? partitioned.getNumPartitions() : 1;
+}
+
+// Keep this calculation in sync with MemDescReinterpretOp::verify. Shared
+// memory includes the padding of a padded layout. For a partitioned encoding
+// the result is the storage of one partition.
 int64_t getMemDescStorageBits(ttg::MemDescType ty) {
+  if (isa<ttg::SharedMemorySpaceAttr>(ty.getMemorySpace())) {
+    int64_t numElems =
+        ttg::getAllocationElems(ty.getEncoding(), ty.getAllocShape());
+    return 8 * ttg::getAllocationBytes(ty.getEncoding(), numElems,
+                                       ty.getElementTypeBitWidth());
+  }
+  // The layout-ranked suffix describes the tensor-memory allocation; leading
+  // dimensions represent repeated pipeline copies of that layout.
   auto rank = cast<ttg::LayoutEncodingTrait>(ty.getEncoding()).getRank();
   auto shape = ty.getAllocShape().take_back(rank);
-  LinearLayout layout = isa<ttg::PaddedSharedEncodingAttr>(ty.getEncoding())
-                            ? ttg::paddedLinearLayout(shape, ty.getEncoding())
-                            : ttg::toLinearLayout(shape, ty.getEncoding());
+  LinearLayout layout = ttg::toLinearLayout(shape, ty.getEncoding());
   int64_t numLayoutCopies = 1;
   for (int64_t dim : ty.getAllocShape().drop_back(rank))
     numLayoutCopies *= dim;
-  auto *ctx = ty.getContext();
-  bool isSharedMemory = isa<ttg::SharedMemorySpaceAttr>(ty.getMemorySpace());
-  auto dim = StringAttr::get(ctx, isSharedMemory ? "offset" : "col");
-  return numLayoutCopies * layout.getInDimSize(dim) *
+  auto col = StringAttr::get(ty.getContext(), "col");
+  return numLayoutCopies * layout.getInDimSize(col) *
          ty.getElementTypeBitWidth();
 }
 
@@ -53,6 +65,17 @@ FailureOr<Value> emitAliasView(OpBuilder &builder, Operation *errorOp,
                                Location loc, Value base,
                                ttg::MemDescType dstTy) {
   auto srcTy = cast<ttg::MemDescType>(base.getType());
+  if (getNumPartitions(srcTy) != getNumPartitions(dstTy))
+    return errorOp->emitError()
+           << "TLXRewriteLocalAlias cannot alias buffers with different "
+              "partition counts ("
+           << getNumPartitions(srcTy) << " and " << getNumPartitions(dstTy)
+           << ")";
+  if (isa<ttg::PartitionedSharedEncodingAttr>(srcTy.getEncoding()) &&
+      (!ttg::isPaddedEncoding(srcTy.getEncoding()) ||
+       !ttg::isPaddedEncoding(dstTy.getEncoding())))
+    return errorOp->emitError() << "TLXRewriteLocalAlias can only alias a "
+                                   "partitioned layout whose pieces are padded";
   int64_t srcBits = getMemDescStorageBits(srcTy);
   int64_t dstBits = getMemDescStorageBits(dstTy);
 
@@ -60,8 +83,8 @@ FailureOr<Value> emitAliasView(OpBuilder &builder, Operation *errorOp,
     auto view = ttg::MemDescReinterpretOp::create(builder, loc, dstTy, base);
     // Explicit storage aliases may intentionally expose the same allocation
     // through a different padded address mapping.
-    if (isa<ttg::PaddedSharedEncodingAttr>(srcTy.getEncoding()) ||
-        isa<ttg::PaddedSharedEncodingAttr>(dstTy.getEncoding()))
+    if (ttg::isPaddedEncoding(srcTy.getEncoding()) ||
+        ttg::isPaddedEncoding(dstTy.getEncoding()))
       view->setAttr("tlx.storage_alias_view", builder.getUnitAttr());
     return view.getResult();
   }
