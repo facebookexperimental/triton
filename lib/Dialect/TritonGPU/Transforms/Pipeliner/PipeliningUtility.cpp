@@ -228,7 +228,27 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     dotOp->moveBefore(yield);
     auto elseB = ifOp.getElseBodyBuilder();
     scf::YieldOp::create(elseB, loc, dotOp->getOperand(2));
-    op->replaceAllUsesWith(ifOp->getResults());
+    // Redirect external uses to the scf.if result, but not the then-yield we
+    // just created, which must keep forwarding the dot's own result.
+    dotOp->getResult(0).replaceAllUsesExcept(ifOp->getResult(0), yield);
+    return ifOp;
+  }
+  // Dots (tt.dot, ttng.warp_group_dot, ...): predicate by executing
+  // conditionally and forwarding the accumulator input on the inactive path.
+  // Mirrors streamPredication in the AMD pipeline.
+  if (auto dotOp = dyn_cast<tt::DotOpInterface>(op)) {
+    rewriter.setInsertionPoint(op);
+    auto loc = dotOp->getLoc();
+    auto ifOp = scf::IfOp::create(rewriter, loc, dotOp->getResult(0).getType(),
+                                  pred, /*withElseRegion=*/true);
+    auto thenB = ifOp.getThenBodyBuilder();
+    auto yield = scf::YieldOp::create(thenB, loc, dotOp->getResult(0));
+    dotOp->moveBefore(yield);
+    auto elseB = ifOp.getElseBodyBuilder();
+    scf::YieldOp::create(elseB, loc, dotOp->getOperand(2));
+    // Redirect external uses to the scf.if result, but not the then-yield we
+    // just created, which must keep forwarding the dot's own result.
+    dotOp->getResult(0).replaceAllUsesExcept(ifOp->getResult(0), yield);
     return ifOp;
   }
   // Ops without a built-in pred operand: wrap in scf.if.
