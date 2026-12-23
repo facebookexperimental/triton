@@ -1,4 +1,3 @@
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include <triton/Dialect/TritonGPU/Transforms/DescriptorMemoryLayouts.h>
 #include <triton/Dialect/TritonNvidiaGPU/IR/Dialect.h>
 #include <triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h>
@@ -28,12 +27,6 @@ ttg::SharedEncodingTrait getEncodingFromDescriptor(Operation *op,
     return sharedEnc;
 
   return ttg::updateEncodingForShape(op, sharedEnc, tensorType);
-}
-
-int64_t getDescriptorLoadBytes(ttg::MemDescType memDescType) {
-  auto shapePerCTA = ttg::getShapePerCTA(memDescType);
-  return mlir::product(shapePerCTA) *
-         mlir::getIntOrFloatOrPtrBitWidth(memDescType.getElementType()) / 8;
 }
 
 Value sextI16ToI32Indices(Value indices, OpBuilder &builder, Location loc) {

@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync-legacy38 | FileCheck %s
+// RUN: triton-opt %s -split-input-file --nvgpu-insert-2cta-sync | FileCheck %s
 
 // Test that the pass inserts cross-CTA sync before 2-CTA MMA ops.
 
