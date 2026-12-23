@@ -2311,8 +2311,10 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
         if (!accSlice.contains(op) || isEpilogueStoreOp(op))
           continue;
         auto ids = safeGetPartitionIds(op);
+        // Count only ops the join below can place (same block as the load).
         if (ids.empty() && !isScalarOp(op) &&
-            !op->hasTrait<OpTrait::IsTerminator>())
+            !op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+            op->getParentRegion() == load->getParentRegion())
           for (auto [i, readSlice] : llvm::enumerate(accSlices))
             if (readSlice.contains(op))
               unplacedAccs.insert(i);
