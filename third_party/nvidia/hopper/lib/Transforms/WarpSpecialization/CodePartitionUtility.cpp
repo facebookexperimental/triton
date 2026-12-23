@@ -14,7 +14,6 @@
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 namespace ttng = ::mlir::triton::nvidia_gpu;
-namespace ttnvws = ::mlir::triton::nvws;
 namespace mlir {
 
 #define DEBUG_TYPE "nvgpu-ws-utility"
@@ -141,7 +140,7 @@ Operation *AllocChannel::getSrcOp() {
     Operation *user = skipIdxOp(usr);
     if (!user)
       continue;
-    if (isa<ttg::LocalStoreOp, ttnvws::DescriptorLoadOp>(user))
+    if (isa<ttg::LocalStoreOp>(user))
       return user;
     if (isa<ttng::AsyncTMACopyGlobalToLocalOp>(user))
       return user;
@@ -165,7 +164,7 @@ static void getAllConsumers(AllocChannel *ch,
     Operation *user = skipIdxOp(usr);
     if (!user)
       continue;
-    if (!isa<ttg::LocalStoreOp, ttnvws::DescriptorLoadOp>(user) &&
+    if (!isa<ttg::LocalStoreOp>(user) &&
         !isa<ttng::AsyncTMACopyGlobalToLocalOp>(user))
       consumers.push_back(user);
   }
@@ -1757,8 +1756,8 @@ static bool isKeyOp(Operation *op) {
     return true;
 
   // Load operations
-  if (isa<ttnvws::DescriptorLoadOp, tt::LoadOp, ttng::TMEMLoadOp,
-          ttg::LocalLoadOp>(op))
+  if (isa<tt::DescriptorLoadOp, tt::LoadOp, ttng::TMEMLoadOp, ttg::LocalLoadOp>(
+          op))
     return true;
 
   // Store operations
@@ -1863,10 +1862,9 @@ static std::string getKeyOpDescription(Operation *op) {
   }
 
   // For loads, show source and result
-  if (auto loadOp = dyn_cast<ttnvws::DescriptorLoadOp>(op)) {
-    // NVWS "result" is the destination memdesc operand, not an SSA result.
+  if (auto loadOp = dyn_cast<tt::DescriptorLoadOp>(op)) {
     ss << opName << " " << formatInput(loadOp.getDesc()) << " -> "
-       << formatInput(loadOp.getResult());
+       << formatOutput(loadOp.getResult());
     return result;
   }
   if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
@@ -2087,7 +2085,7 @@ static std::string getKeyOpLabel(Operation *op) {
     std::string aName = getValueDisplayName(mmaOp.getA());
     std::string bName = getValueDisplayName(mmaOp.getB());
     label += outputName + " = " + opName + "(" + aName + ", " + bName + ")";
-  } else if (isa<ttnvws::DescriptorLoadOp, tt::LoadOp, ttng::TMEMLoadOp,
+  } else if (isa<tt::DescriptorLoadOp, tt::LoadOp, ttng::TMEMLoadOp,
                  ttg::LocalLoadOp>(op)) {
     // Load: out = load(src)
     std::string inputs = getTensorInputs(op);
@@ -3482,7 +3480,7 @@ static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
         // Alloc associated with operand D can have multiple producers.
         assert(mmaOp.getAccumulator() != allocOp->getResult(0));
         consumers.push_back(user);
-      } else if (isa<ttg::LocalStoreOp, ttnvws::DescriptorLoadOp>(user)) {
+      } else if (isa<ttg::LocalStoreOp>(user)) {
         assert(producerOp == nullptr);
         producerOp = user;
       } else if (auto subtiled = dyn_cast<ttng::SubtiledRegionOp>(user)) {
@@ -3545,16 +3543,9 @@ static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
   SmallVector<int> consumerTaskIds;
   DenseSet<int> seenTaskIds;
   for (auto *consumer : consumers) {
-    SmallVector<Operation *> taskOwners = {consumer};
-    // A memdesc view can carry boundary task IDs that do not all consume the
-    // buffer. Descriptor channels synchronize with the terminal consumers.
-    if (isa<ttnvws::DescriptorLoadOp>(producerOp))
-      taskOwners = getActualConsumers(consumer);
-    for (Operation *taskOwner : taskOwners) {
-      for (int id : getAsyncTaskIds(taskOwner)) {
-        if (seenTaskIds.insert(id).second)
-          consumerTaskIds.push_back(id);
-      }
+    for (int id : getAsyncTaskIds(consumer)) {
+      if (seenTaskIds.insert(id).second)
+        consumerTaskIds.push_back(id);
     }
   }
 
@@ -3711,50 +3702,42 @@ Operation *getSameLevelOp(Operation *p, Operation *c) {
 };
 
 // When the consumer is a local_alloc loading from shared memory to registers,
-// look ahead for the actual consumers, usually dot ops, that can directly use
-// shared memory. Address-only memdesc views are not consumers: follow them to
-// their transitive users so the channel's release is placed after the last
-// operation that reads the buffer. The local_alloc will be removed later.
+// look ahead for the actual consumers, usually dot ops, that can directly
+// use shared memory. The local_alloc will be removed later.
 SmallVector<Operation *> getActualConsumers(Operation *consumerOp) {
-  // Keep this in sync with WSCodePartition.cpp's isMemDescView: every
-  // address-only memdesc view must be followed, or the release lands after the
-  // view instead of the real reader and the buffer is recycled early (a
-  // shared-buffer WAR race). tt::TransOp is the tensor-level analogue.
-  auto isView = [](Operation *op) {
-    return isa<tt::TransOp, ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
-               ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
-               ttg::MemDescReshapeOp>(op);
-  };
-  auto goThroughViews = [&](Operation *user) -> DenseSet<Operation *> {
+  // TransOp is not a real consumer. It caculates the shared memory
+  // address for the real consumer. Continue to find its transitive users
+  // recursively. Return all transitive users;
+  auto goThroughTrans = [&](Operation *user) -> DenseSet<Operation *> {
     DenseSet<Operation *> users;
     DenseSet<Operation *> visited;
-    SmallVector<Operation *> viewUsers;
-    viewUsers.push_back(user);
-    while (!viewUsers.empty()) {
-      auto viewUser = viewUsers.pop_back_val();
-      if (!visited.insert(viewUser).second)
-        continue;
-      if (isView(viewUser)) {
-        for (auto transitiveUser : viewUser->getUsers()) {
+    SmallVector<Operation *> transUsers;
+    transUsers.push_back(user);
+    while (!transUsers.empty()) {
+      auto transUser = transUsers.pop_back_val();
+      visited.insert(transUser);
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(transUser)) {
+        for (auto transitiveUser : transUser->getUsers()) {
           if (!visited.count(transitiveUser))
-            viewUsers.push_back(transitiveUser);
+            transUsers.push_back(transitiveUser);
         }
       } else {
-        users.insert(viewUser);
+        users.insert(transUser);
       }
     }
     return users;
   };
-  if (isView(consumerOp)) {
-    auto users = goThroughViews(consumerOp);
+  if (isa<ttg::MemDescTransOp>(consumerOp)) {
+    auto users = goThroughTrans(consumerOp);
     return SmallVector<Operation *>(users.begin(), users.end());
   }
   if (isa<ttg::LocalAllocOp>(consumerOp)) {
     DenseSet<Operation *> users;
     for (auto user : consumerOp->getUsers()) {
-      if (isView(user)) {
-        auto viewUsers = goThroughViews(user);
-        users.insert(viewUsers.begin(), viewUsers.end());
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(user)) {
+        auto transUsers = goThroughTrans(user);
+        for (auto *tUsr : transUsers)
+          users.insert(tUsr);
       } else {
         users.insert(user);
       }
