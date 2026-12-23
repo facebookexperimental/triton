@@ -234,18 +234,9 @@ public:
     // persistent kernels.
     removeRedundantTmemZeroStores(funcOp);
 
-    if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
-      signalPassFailure();
-      return;
-    }
-    dumpAfter(moduleOp, "doConvertDescriptorLoadsToNVWS");
-
     // Canonicalize the SMEM/TEM buffers.
     // Create buffers for register channels.
-    if (failed(doBufferAllocation(funcOp))) {
-      signalPassFailure();
-      return;
-    }
+    doBufferAllocation(funcOp);
     dumpAfter(moduleOp, "doBufferAllocation");
 
     doHoistLoopInvariantTMEMStore(funcOp);
