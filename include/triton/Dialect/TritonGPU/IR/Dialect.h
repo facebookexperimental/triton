@@ -483,6 +483,10 @@ verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
 // Whether size is a power of two or its pow2 cover reaches allocSize.
 bool npotExtentSpansAlloc(int64_t size, int64_t allocSize);
 
+// Whether memdesc_subslice `op` splits `dim` to an NPOT prefix of its
+// allocation, which its verifier admits across the swizzle pattern.
+bool isNpotAllocPrefixDim(MemDescSubsliceOp op, unsigned dim);
+
 // Returns why a mixed-radix access can't use the buffer, or std::nullopt. The
 // component overload is for Prefetch, which judges a slice before creating it.
 std::optional<std::string>

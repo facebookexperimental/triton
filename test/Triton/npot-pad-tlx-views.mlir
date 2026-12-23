@@ -660,3 +660,80 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A local_load of an NPOT prefix (16x96) of a pow2 swizzled allocation
+// (16x128) pads to the allocation's extent; the store masks the pad columns.
+#s20 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem20 = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @load_npot_prefix
+  tt.func @load_npot_prefix(%po: !tt.ptr<f16>) {
+    // CHECK: %[[COLS:.*]] = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    // CHECK: %[[N:.*]] = arith.constant dense<96> : tensor<128xi32>
+    // CHECK: %[[LIVE:.*]] = arith.cmpi slt, %[[COLS]], %[[N]] : tensor<128xi32>
+    // CHECK: %[[ROW:.*]] = tt.expand_dims %[[LIVE]] {axis = 0 : i32}
+    // CHECK: %[[MASK:.*]] = tt.broadcast %[[ROW]] : tensor<1x128xi1> -> tensor<16x128xi1>
+    %slot = ttg.local_alloc : () -> !ttg.memdesc<16x128xf16, #s20, #smem20, mutable>
+    // CHECK: %[[VIEW:.*]] = ttg.memdesc_subslice %{{.*}}[0, 0] : {{.*}} -> !ttg.memdesc<16x128xf16, #{{.*}}, #{{.*}}, mutable>{{$}}
+    %v = ttg.memdesc_subslice %slot [0, 0] : !ttg.memdesc<16x128xf16, #s20, #smem20, mutable> -> !ttg.memdesc<16x96xf16, #s20, #smem20, mutable, 16x128>
+    // CHECK: %[[LD:.*]] = ttg.local_load %[[VIEW]] : {{.*}} -> tensor<16x128xf16>
+    // expected-remark @+1 {{NPOT mixed-radix local_load of an allocation prefix is not yet supported}}
+    %x = ttg.local_load %v : !ttg.memdesc<16x96xf16, #s20, #smem20, mutable, 16x128> -> tensor<16x96xf16>
+    %p = tt.splat %po : !tt.ptr<f16> -> tensor<16x96x!tt.ptr<f16>>
+    // CHECK: tt.store %{{.*}}, %[[LD]], %[[MASK]] : tensor<16x128x!tt.ptr<f16>>
+    tt.store %p, %x : tensor<16x96x!tt.ptr<f16>>
+    tt.return
+  }
+}
+
+// -----
+
+// Control: a pow2 prefix (16x64) of the same allocation keeps its shape.
+#s21 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem21 = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @load_pow2_prefix
+  tt.func @load_pow2_prefix(%po: !tt.ptr<f16>) {
+    %slot = ttg.local_alloc : () -> !ttg.memdesc<16x128xf16, #s21, #smem21, mutable>
+    // CHECK: %[[VIEW:.*]] = ttg.memdesc_subslice %{{.*}}[0, 0] : {{.*}} -> !ttg.memdesc<16x64xf16, {{.*}}, 16x128>
+    %v = ttg.memdesc_subslice %slot [0, 0] : !ttg.memdesc<16x128xf16, #s21, #smem21, mutable> -> !ttg.memdesc<16x64xf16, #s21, #smem21, mutable, 16x128>
+    // CHECK: %[[LD:.*]] = ttg.local_load %[[VIEW]] : {{.*}} -> tensor<16x64xf16>
+    %x = ttg.local_load %v : !ttg.memdesc<16x64xf16, #s21, #smem21, mutable, 16x128> -> tensor<16x64xf16>
+    %p = tt.splat %po : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>>
+    // CHECK: tt.store %{{.*}}, %[[LD]] : tensor<16x64x!tt.ptr<f16>>
+    tt.store %p, %x : tensor<16x64x!tt.ptr<f16>>
+    tt.return
+  }
+}
+
+// -----
+
+// A local_load of a transposed NPOT prefix (96x16 of a 16x96 prefix of a
+// 16x128 allocation) pads to the transposed cover; the store masks pad rows.
+#s22 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#s22t = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem22 = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @load_npot_prefix_trans
+  tt.func @load_npot_prefix_trans(%po: !tt.ptr<f16>) {
+    // CHECK: %[[ROWS:.*]] = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+    // CHECK: %[[N:.*]] = arith.constant dense<96> : tensor<128xi32>
+    // CHECK: %[[LIVE:.*]] = arith.cmpi slt, %[[ROWS]], %[[N]] : tensor<128xi32>
+    // CHECK: %[[COL:.*]] = tt.expand_dims %[[LIVE]] {axis = 1 : i32}
+    // CHECK: %[[MASK:.*]] = tt.broadcast %[[COL]] : tensor<128x1xi1> -> tensor<128x16xi1>
+    %slot = ttg.local_alloc : () -> !ttg.memdesc<16x128xf16, #s22, #smem22, mutable>
+    // CHECK: %[[VIEW:.*]] = ttg.memdesc_subslice %{{.*}}[0, 0] : {{.*}} -> !ttg.memdesc<16x128xf16, #{{.*}}, #{{.*}}, mutable>{{$}}
+    %v = ttg.memdesc_subslice %slot [0, 0] : !ttg.memdesc<16x128xf16, #s22, #smem22, mutable> -> !ttg.memdesc<16x96xf16, #s22, #smem22, mutable, 16x128>
+    // CHECK: %[[T:.*]] = ttg.memdesc_trans %[[VIEW]] {{.*}} -> !ttg.memdesc<128x16xf16, #{{.*}}, #{{.*}}, mutable>{{$}}
+    %t = ttg.memdesc_trans %v {order = array<i32: 1, 0>} : !ttg.memdesc<16x96xf16, #s22, #smem22, mutable, 16x128> -> !ttg.memdesc<96x16xf16, #s22t, #smem22, mutable, 128x16>
+    // CHECK: %[[LD:.*]] = ttg.local_load %[[T]] : {{.*}} -> tensor<128x16xf16>
+    // expected-remark @+1 {{NPOT mixed-radix local_load of an allocation prefix is not yet supported}}
+    %x = ttg.local_load %t : !ttg.memdesc<96x16xf16, #s22t, #smem22, mutable, 128x16> -> tensor<96x16xf16>
+    %p = tt.splat %po : !tt.ptr<f16> -> tensor<96x16x!tt.ptr<f16>>
+    // CHECK: tt.store %{{.*}}, %[[LD]], %[[MASK]] : tensor<128x16x!tt.ptr<f16>>
+    tt.store %p, %x : tensor<96x16x!tt.ptr<f16>>
+    tt.return
+  }
+}

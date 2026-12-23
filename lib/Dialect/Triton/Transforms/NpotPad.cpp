@@ -698,6 +698,14 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
     if (!values.empty() && llvm::any_of(values, hasFixedLayout))
       fixedLeaders.insert(components.getLeaderValue(values.front()));
   });
+  DenseSet<Value> allocPrefixLeaders;
+  mod.walk([&](gpu::MemDescSubsliceOp slice) {
+    if (llvm::any_of(llvm::seq<unsigned>(slice.getType().getRank()),
+                     [&](unsigned dim) {
+                       return gpu::isNpotAllocPrefixDim(slice, dim);
+                     }))
+      allocPrefixLeaders.insert(components.getLeaderValue(slice.getResult()));
+  });
   mod.walk([&](Operation *op) {
     if (auto partitions = getNpotPartitions(op)) {
       // Tensor captures still lack a mixed-radix lowering; the other
@@ -747,6 +755,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
                        [](Type t) { return isa<TensorDescType>(t); }) ||
               llvm::any_of(op->getResultTypes(),
                            [](Type t) { return isa<TensorDescType>(t); }));
+    } else if (isa<gpu::LocalLoadOp>(op) &&
+               allocPrefixLeaders.contains(leader)) {
+      pad(leader, op,
+          "NPOT mixed-radix local_load of an allocation prefix is not yet "
+          "supported");
     } else if (std::optional<std::string> reason = rejects(op)) {
       if (isa<DotOpInterface, DescriptorOpInterface>(op)) {
         deferredRemarks.emplace_back(leader, op, *reason);
