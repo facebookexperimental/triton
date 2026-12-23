@@ -1172,7 +1172,8 @@ def _run_routed(x, topk_weights, ids, w13, w13_scale, w2, w2_scale, expert_start
     heavy = routed[3] if zeroed else None
     # Expert-sorted prefill can reuse the order buffer for absolute output rows.
     configs = _a8w4_prefill_configs(T, K, I, H, E, topk) if prefill else None
-    row_map = configs is not None
+    row_map = configs is not None or (prefill and E == 32 and K == I == H == 4096 and topk == 8
+                                      and 2048 < T < 16384)
     order = torch.empty(num_valid, dtype=torch.int32 if row_map else torch.int64, device=dev)
     xq = _alloc((num_valid, K) if a8 else (num_valid, K // 2), torch.float8_e4m3fn if a8 else torch.uint8, dev)
     xs = _alloc((num_valid, K // 32), torch.uint8, dev)
