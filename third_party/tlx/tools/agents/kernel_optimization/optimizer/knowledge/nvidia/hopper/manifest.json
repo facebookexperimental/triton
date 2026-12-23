@@ -15,6 +15,7 @@
     "hopper-tma-boundary-handling.md",
     "hopper-barrier-sharing.md",
     "hopper-multi-phase-pipeline.md",
-    "hopper-pipeline-else-prefetch.md"
+    "hopper-pipeline-else-prefetch.md",
+    "hopper-shared-memory-buffer.md"
   ]
 }
