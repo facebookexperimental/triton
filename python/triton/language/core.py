@@ -4063,6 +4063,8 @@ class AutoWSLoopOptions(base_value):
         default=None, metadata=_loop_attr("tt.smem_operand_ring_first", "bool_opt"))
     tile_prefetch_depth: int | constexpr | None = field(default=None,
                                                         metadata=_loop_attr("tt.tile_prefetch_depth", "int32"))
+    lhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.lhs_buffer_depth", "int32"))
+    rhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.rhs_buffer_depth", "int32"))
 
 
 @dataclass(eq=False)
@@ -4113,6 +4115,10 @@ class range(AutoWSLoopOptions):
         how many tile ids the owner partition may publish ahead of the other
         partitions, in [1, 64]. Overrides ``TRITON_WS_TILE_PREFETCH_DEPTH`` for
         this loop.
+    :param lhs_buffer_depth: Requested shared-memory buffering depth for the
+        left-hand operand of each dot in a warp-specialized loop.
+    :param rhs_buffer_depth: Requested shared-memory buffering depth for the
+        right-hand operand of each dot in a warp-specialized loop.
     :param disable_licm: Tells the compiler it shouldn't hoist loop invariant
         code outside the loop. This is often useful to avoid creating long liveranges
         within a loop.
