@@ -48,6 +48,28 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   return flags;
 }
 
+// Returns an MMAv5 accumulator user nested in a region of the MMA's scf.for
+// (e.g. a flattened loop's epilogue tmem_load in an scf.if), or null.
+// handleOperandD treats every non-direct-child user as coming after the loop.
+static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
+  namespace ttng = triton::nvidia_gpu;
+  Operation *nestedUser = nullptr;
+  funcOp.walk([&](ttng::MMAv5OpInterface mmaOp) {
+    auto allocOp = mmaOp.getAccumulator().getDefiningOp<ttng::TMEMAllocOp>();
+    auto forOp = mmaOp->getParentOfType<scf::ForOp>();
+    if (!allocOp || !forOp)
+      return WalkResult::advance();
+    for (Operation *user : allocOp.getResult().getUsers()) {
+      if (user->getParentOp() != forOp && forOp->isProperAncestor(user)) {
+        nestedUser = user;
+        return WalkResult::interrupt();
+      }
+    }
+    return WalkResult::advance();
+  });
+  return nestedUser;
+}
+
 // specializeRegion clones a scalar producer into every task that needs its
 // result, so a side-effecting one (e.g. a scalar atomic) would run once per
 // task.
@@ -230,6 +252,14 @@ public:
     if (hasUnsupportedElse) {
       LDBG("Warp specialization only supports else blocks contained in one "
            "task. Skipping.");
+      return bailOut(funcOp);
+    }
+
+    if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {
+      nestedUser->emitWarning(
+          "meta autoWS does not support an MMA accumulator used inside a "
+          "nested region of its loop (e.g. a flattened persistent loop); "
+          "compiling without warp specialization");
       return bailOut(funcOp);
     }
 
