@@ -11,6 +11,7 @@
     "blackwell-force-async-dot.md",
     "blackwell-same-warp-mma-barrier-elision.md",
     "blackwell-accumulator-orchestration.md",
-    "blackwell-tmem-storage-aliasing.md"
+    "blackwell-tmem-storage-aliasing.md",
+    "blackwell-tmem-epilogue-fusion.md"
   ]
 }
