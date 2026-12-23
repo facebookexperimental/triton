@@ -1,6 +1,7 @@
 #include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -44,6 +45,39 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   flags.enableDebugInfo();
   flags.printNameLocAsPrefix(true);
   return flags;
+}
+
+// specializeRegion clones a scalar producer into every task that needs its
+// result, so a side-effecting one (e.g. a scalar atomic) would run once per
+// task.
+static Operation *
+findSideEffectingScalarUsedAcrossTasks(triton::FuncOp funcOp) {
+  Operation *found = nullptr;
+  funcOp.walk([&](Operation *op) {
+    if (op->getNumRegions() != 0 || op->getNumResults() == 0)
+      return WalkResult::advance();
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    bool writes = effects ? effects.hasEffect<MemoryEffects::Write>()
+                          : !isMemoryEffectFree(op);
+    if (!writes)
+      return WalkResult::advance();
+    SmallVector<AsyncTaskId> ids = getAsyncTaskIds(op);
+    if (ids.empty())
+      return WalkResult::advance();
+    for (Value result : op->getResults()) {
+      Type type = result.getType();
+      if (!type.isIntOrIndexOrFloat() && !isa<triton::PointerType>(type))
+        continue;
+      for (Operation *user : result.getUsers())
+        for (AsyncTaskId id : getAsyncTaskIds(user))
+          if (!llvm::is_contained(ids, id)) {
+            found = op;
+            return WalkResult::interrupt();
+          }
+    }
+    return WalkResult::advance();
+  });
+  return found;
 }
 
 static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
@@ -160,6 +194,37 @@ public:
     }
     dumpAfter(moduleOp, "doTaskIdPropagate");
 
+    // Final eligibility gate, and the last one before the pipeline starts
+    // rewriting ops. `enabled` above only proves someone *asked* for warp
+    // specialization (a `tt.warp_specialize` loop marker). Whether there is
+    // anything to specialize is decided by the partitions, which
+    // PartitionSchedulingMeta assigns as `ttg.partition` and doTaskIdPropagate
+    // materializes as `async_task_id`. With none at all there is no partition
+    // to place anything in, so doCodePartition creates no channels,
+    // insertAsyncComm never calls optimizeTMALoads, and every subsequent step
+    // is a no-op.
+    //
+    // That is not merely wasted work. doConvertDescriptorLoadsToNVWS below
+    // rewrites every `tt.descriptor_load` into `nvws.descriptor_load`
+    // unconditionally, and optimizeTMALoads (during code partitioning) is the
+    // only thing that ever erases one -- there is no rollback path. Converting
+    // a function we are not going to specialize therefore strands the NVWS op
+    // in the IR, where it survives to LLVM translation and fails as
+    // "LLVM Translation failed for operation:
+    // builtin.unrealized_conversion_cast" on the backward casts feeding it.
+    //
+    // PartitionSchedulingMeta assigns no partitions when it finds no MMA to
+    // build producer/consumer roles around -- e.g. a GEMM whose `tt.dot` is an
+    // IEEE fp32 dot, which lowers to FMA rather than wgmma/tcgen5. Note this
+    // gate is deliberately phrased as "no partitions" and not "no MMA": the
+    // no-MMA reduction kernels (RMS norm / LayerNorm / softmax) DO get
+    // partitions from PSM's no-MMA path and must keep specializing.
+    if (getNestedAsyncTaskIds(funcOp).empty()) {
+      LDBG("Warp specialization found no partitions to specialize. "
+           "Skipping.");
+      return bailOut(funcOp);
+    }
+
     // Cross-partition run-once, loop-carried "claim the next tile" support for
     // dynamic-persistent kernels. Handles both the `tt.atomic_rmw` tile counter
     // and the CLC tile-scheduler fetch (`ttng.clc_read`) with the same idea:
@@ -176,6 +241,13 @@ public:
       return bailOut(funcOp);
     }
     dumpAfter(moduleOp, "doDynamicTileBroadcast");
+
+    if (Operation *op = findSideEffectingScalarUsedAcrossTasks(funcOp)) {
+      op->emitWarning("meta autoWS does not support a side-effecting scalar "
+                      "used by another partition; compiling without warp "
+                      "specialization");
+      return bailOut(funcOp);
+    }
 
     if (pingpongAutoWS) {
       doPingPongPrep(funcOp, numWarpGroups, capability, numStages);
