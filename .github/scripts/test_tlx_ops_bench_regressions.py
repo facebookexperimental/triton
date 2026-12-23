@@ -6,6 +6,8 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 
 import tlx_ops_bench_regressions as regressions
+from tlx_ops_bench_changes import changes
+from tlx_ops_bench_regressions_shadow import replay
 
 
 def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd", mode="gpu_events", **meta):
@@ -21,6 +23,30 @@ def night(date, value=100, *, status="ok", keys=("a", "b", "c"), direction="bwd"
 
 def history():
     return [night("20261101"), night("20261102"), night("20261103")]
+
+
+def test_shadow_replay_tracks_cases_not_titles_and_keeps_all_observations():
+    alert, = regressions.detect_all(history() + [night("20261104", 40, keys=("a", "b"))])
+    a, b = sorted(alert["cases"], key=lambda c: c["key"])
+    tracked = regressions.episode(alert, a)
+    deeper = {**a, "onset": "20261106", "baseline": 40, "current": 25}
+    later = {**alert, "date": "20261106", "cases": [{**a, "current": 38}, deeper, b]}
+    alerts = [alert, later]
+    marker = {"number": 10, "title": regressions.issue_title(alert), "body": f"<!-- tlx-perf-episode: {tracked} -->"}
+    unmarked = {"number": 11, "title": regressions.issue_title(alert), "body": None}
+
+    report = replay(alerts, [marker, unmarked])
+    assert replay(alerts, [{**marker, "title": "Renamed case A"}, unmarked]) == report
+    assert report["comparability"] == "not_evaluated"
+    assert report["issues_without_episode_markers"] == 1
+    rows = {row["episode"]: row for row in report["episodes"]}
+    assert {key: row["tracked_by"]
+            for key, row in rows.items()} == {
+                tracked: [10],
+                regressions.episode(alert, b): [],
+                regressions.episode(later, deeper): [],
+            }
+    assert [observation["case"]["current"] for observation in rows[tracked]["observations"]] == [40, 38]
 
 
 def test_severe_throughput_loss_crosses_empty_nights_without_using_the_reference():
@@ -162,8 +188,28 @@ def test_affected_case_rows_link_to_the_dashboard_filtered_to_that_case():
     links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
     assert len(links) == 1, row
     assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
-        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "in.N": "a",
-        "in.strides": "[[1,2048],[4096,1]]"
+        "tab": "trending", "platform": "mi350", "op": "flash_attn_mxfp8", "dir": "bwd", "dtype": "bf16", "case": "a",
+        "in.N": "a", "in.strides": "[[1,2048],[4096,1]]"
+    }
+
+
+@pytest.mark.parametrize("shape", ["64x256x8", "512x256x8", "16x256x8"])
+def test_affected_case_link_preserves_identity_when_input_params_are_shared(shape):
+    nights = history() + [night("20261104", 30)]
+    for n in nights:
+        cases = n["ops"].pop("flash_attn_mxfp8")["cases"]
+        n["ops"]["moe_routing"] = {"cases": cases}
+        for c, size in zip(cases, ["64x256x8", "512x256x8", "16x256x8"]):
+            c.update(key=f"moe_routing/gfx950/float32/{size}", dtype="fp32", direction="fwd", params={"topk": "8"})
+    alert = regressions.detect(nights)[0]
+    spec = regressions.bisect_spec(alert)
+    body = regressions.issue_body(alert, "o/r", "run", {spec["good_sha"]: "good", spec["bad_sha"]: "bad"})
+    row = next(line for line in body.splitlines() if f"case={shape}]" in line)
+    links = re.findall(r"\((https://facebookexperimental\.github\.io/triton/bench/#[^)]*)\)", row)
+    assert len(links) == 1
+    assert dict(parse_qsl(urlsplit(links[0]).fragment)) == {
+        "tab": "trending", "platform": "mi350", "op": "moe_routing", "dir": "fwd", "dtype": "fp32", "in.topk": "8",
+        "case": f"moe_routing/gfx950/float32/{shape}"
     }
 
 
@@ -251,6 +297,64 @@ def nights_of(values, mode="gpu_events", start=1):
             {"latency_mode": mode, "replicates": 1}, "ops": {"mm": {"cases": cases}}
         })
     return out
+
+
+def test_opposite_changes_survive_a_flat_geomean_and_keep_their_original_baseline():
+    nights = nights_of([{"a": 100, "b": 100, "old": 500}, {"a": 125, "b": 80, "new": 1}, {"a": 120, "b": 82}])
+    first, = changes(nights, "20261002")
+    again, = changes(nights, "20261003")
+    assert first["date"] == again["date"] == "20261002"
+    assert again["cohort"]["ratio"] == pytest.approx(1)
+    assert again["dropped_keys"] == ["old"]
+    assert {draft["kind"]: draft["case_keys"]
+            for draft in again["annotation_drafts"]} == {"improvement": ["a"], "regression": ["b"]}
+    assert all("pr" not in draft for draft in again["annotation_drafts"])
+    assert {c["key"]: (c["change"], c["state"])
+            for c in again["cases"]} == {"a": ("lift", "held"), "b": ("regression", "held")}
+
+
+def test_nonfinite_references_do_not_drop_valid_tlx_changes():
+    nights = nights_of([{"a": 100, "b": 100}, {"a": 120, "b": 80}])
+    nights[0]["ops"]["mm"]["cases"][0]["ref_tflops"] = float("nan")
+    nights[1]["ops"]["mm"]["cases"][1]["ref_tflops"] = float("inf")
+    event, = json.loads(json.dumps(changes(nights, "20261002"), allow_nan=False))
+    assert {c["key"]: (c["change"], c["reference_before"], c["reference_after"])
+            for c in event["cases"]} == {"a": ("lift", None, 20), "b": ("regression", 20, None)}
+
+
+def test_a_missing_or_noisy_input_cannot_confirm_the_original_cohort():
+    nights = nights_of([{"a": 100, "b": 100}, {"a": 110, "b": 110}, {"a": 110}])
+    nights[-1]["ops"]["mm"]["cases"][0]["status"] = "noisy"
+    event, = changes(nights, "20261003")
+    assert event["cohort"]["state"] == "uncertain"
+    assert all(c["state"] == "uncertain" for c in event["cases"])
+
+
+@pytest.mark.parametrize("outlier", [80, 125])
+def test_a_return_to_baseline_after_one_outlier_does_not_get_a_draft(outlier):
+    nights = nights_of([{"a": v} for v in (100, 100, 100, outlier, 100, 100)])
+    event, = changes(nights, "20261006")
+    assert not event["annotation_drafts"]
+    assert regressions.detect_all(nights) == []
+
+
+def test_cache_flush_switch_cannot_start_or_confirm_a_change():
+    nights = nights_of([{"a": v} for v in (100, 120, 150)])
+    for night, flush in zip(nights, ("write", "write", "read")):
+        night["cache_flush"] = flush
+    event, = changes(nights, "20261003")
+    assert event["date"] == "20261002"
+    assert event["cohort"]["state"] == "uncertain"
+    assert not event["annotation_drafts"]
+
+
+def test_timing_and_search_space_boundaries_cannot_confirm_a_change():
+    nights = nights_of([{"a": v} for v in (100, 120, 150)])
+    nights[-1]["timing"]["replicates"] = 3
+    event, = changes(nights, "20261003")
+    assert event["cohort"]["state"] == "uncertain"
+    nights[0]["ops"]["mm"]["space"] = "full"
+    assert not changes(nights, "20261003")
 
 
 @pytest.mark.parametrize("prior_status,statuses,detectors", [
@@ -348,3 +452,28 @@ def test_a_regression_that_makes_its_case_noisy_is_still_reported():
     statuses = ["ok"] * 8 + ["noisy", "noisy"]
     alerts = regressions.detect_all(series_nights({"a": values}, statuses))
     assert [(a["date"], a["detectors"]) for a in alerts] == [("20261010", ["noise-scaled", "unstable"])]
+
+
+def test_detect_steps_isolates_second_plateau_without_splitting_drift_or_recurring_bands():
+    stacked = [100] * 5 + [92] * 5 + [80, 80, 80]
+    outlier = [100] * 5 + [92] * 5 + [80, 92, 92]
+    drift = [100] * 5 + [98, 96, 94, 92, 90, 88, 86, 84]
+    steps = regressions.detect_steps(series_nights({"stacked": stacked, "outlier": outlier, "drift": drift}))
+    by_key = {k: [s for s in steps if s["key"] == k] for k in ("stacked", "outlier", "drift")}
+
+    assert len(by_key["stacked"]) == 2
+    first, second = by_key["stacked"]
+    assert first["baseline"] == 100 and first["current"] == 92 and first["classification"] == "candidate"
+    assert second["baseline"] == 92 and second["initial_baseline"] == 100 and second["current"] == 80
+    assert second["good_date"] in {"20261006", "20261007", "20261008", "20261009", "20261010"}
+    assert len(by_key["outlier"]) == 1
+    assert len(by_key["drift"]) == 1
+
+    recurring = [100, 100, 92, 92, 100, 100, 92, 92] + [100] * 5 + [92, 92]
+    rec_steps = regressions.detect_steps(series_nights({"bimodal": recurring}))
+    assert len(rec_steps) == 1 and rec_steps[0]["classification"] == "recurring_low"
+
+    # A 3.5% drop with mild -1.8% prior wobbles stays a candidate because tolerance scales below half the gap.
+    small_drop = [100, 98.2, 100, 98.2, 100] + [100] * 5 + [96.5, 96.5]
+    small_steps = regressions.detect_steps(series_nights({"small": small_drop}))
+    assert len(small_steps) == 1 and small_steps[0]["classification"] == "candidate"

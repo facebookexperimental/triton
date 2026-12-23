@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   correctness:
-    runs-on: ${{ fromJSON('{"h100":"linux-gcp-h100","b200":"nvidia-dgx-b200","mi350":"linux-fb-triton-mi350-1"}')[inputs.platform] }}
+    runs-on: ${{ fromJSON('{"h100":"linux-gcp-h100","b200":"nvidia-dgx-b200","mi350":"linux-fb-triton-mi350-1","mi300":"linux-fb-triton-mi300-1"}')[inputs.platform] }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -32,9 +32,9 @@ jobs:
       - name: Set up test environment
         uses: ./.github/actions/setup-test-env
         with:
-          venv: ${{ inputs.platform != 'mi350' && '/workspace/uv_venvs/meta-triton' || '' }}
-          backend: ${{ inputs.platform == 'mi350' && 'rocm' || 'cuda' }}
-          arch: gfx950
+          venv: ${{ inputs.platform != 'mi350' && inputs.platform != 'mi300' && '/workspace/uv_venvs/meta-triton' || '' }}
+          backend: ${{ (inputs.platform == 'mi350' || inputs.platform == 'mi300') && 'rocm' || 'cuda' }}
+          arch: ${{ inputs.platform == 'mi300' && 'gfx942' || 'gfx950' }}
           packages: numpy pytest pytest-xdist expecttest
       - name: Check GPU linker cache
         if: inputs.platform == 'h100'

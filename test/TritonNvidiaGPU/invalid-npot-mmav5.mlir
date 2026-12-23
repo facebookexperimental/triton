@@ -195,14 +195,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 #a = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
-#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  tt.func @m64_n96(%a: !ttg.memdesc<64x64xf16, #a, #ttg.shared_memory>,
-                   %b: !ttg.memdesc<64x96xf16, #b, #ttg.shared_memory, 64x128>,
-                   %c: !ttg.memdesc<64x96xf32, #tmem, #ttng.tensor_memory, mutable, 64x128>,
-                   %p: i1) {
-    // expected-error @+1 {{NPOT MMAv5 N with blockM=64 is not yet supported}}
-    ttng.tc_gen5_mma %a, %b, %c, %p, %p : !ttg.memdesc<64x64xf16, #a, #ttg.shared_memory>, !ttg.memdesc<64x96xf16, #b, #ttg.shared_memory, 64x128>, !ttg.memdesc<64x96xf32, #tmem, #ttng.tensor_memory, mutable, 64x128>
+  tt.func @m64_n192_multiple_blocks(%a: !ttg.memdesc<64x64xf16, #a, #ttg.shared_memory>,
+                                    %b: !ttg.memdesc<64x192xf16, #b, #ttg.shared_memory, 64x256>,
+                                    %c: !ttg.memdesc<64x192xf32, #tmem, #ttng.tensor_memory, mutable, 64x256>,
+                                    %p: i1) {
+    // expected-error @+1 {{NPOT MMAv5 N is not yet supported: blockM=64 requires one unpaired TMEM block along N}}
+    ttng.tc_gen5_mma %a, %b, %c, %p, %p : !ttg.memdesc<64x64xf16, #a, #ttg.shared_memory>, !ttg.memdesc<64x192xf16, #b, #ttg.shared_memory, 64x256>, !ttg.memdesc<64x192xf32, #tmem, #ttng.tensor_memory, mutable, 64x256>
     tt.return
   }
 }
@@ -234,6 +234,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @k96_sm100(%a: !ttg.memdesc<128x48xi8, #a, #ttg.shared_memory>, %b: !ttg.memdesc<48x128xi8, #b, #ttg.shared_memory>, %c: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, %s: !ttg.memdesc<128x6xf8E4M3FN, #scales, #ttng.tensor_memory, 128x8>, %p: i1) {
     // expected-error @+1 {{NPOT MMAv5 K=96 is unsupported: tcgen05.mma takes K in steps of 64}}
     ttng.tc_gen5_mma_scaled %a, %b, %c, %s, %s, %p, %p lhs = e2m1 rhs = e2m1 : !ttg.memdesc<128x48xi8, #a, #ttg.shared_memory>, !ttg.memdesc<48x128xi8, #b, #ttg.shared_memory>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<128x6xf8E4M3FN, #scales, #ttng.tensor_memory, 128x8>, !ttg.memdesc<128x6xf8E4M3FN, #scales, #ttng.tensor_memory, 128x8>
+    tt.return
+  }
+}
+
+// -----
+
+// A pow2 k-slice of an NPOT buffer as an operand: its descriptor would walk
+// the allocation's NPOT layout.
+#a = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @k_slice_of_npot_alloc(%a: !ttg.memdesc<128x16xf16, #a, #ttg.shared_memory, 128x80>,
+                                 %b: !ttg.memdesc<16x128xf16, #b, #ttg.shared_memory>,
+                                 %c: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+                                 %p: i1) {
+    // expected-error @+1 {{NPOT MMAv5 operand that is a pow2 view of an NPOT allocation is not yet supported}}
+    ttng.tc_gen5_mma %a, %b, %c, %p, %p : !ttg.memdesc<128x16xf16, #a, #ttg.shared_memory, 128x80>, !ttg.memdesc<16x128xf16, #b, #ttg.shared_memory>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     tt.return
   }
 }

@@ -82,7 +82,7 @@ _D128_CAUSAL_GQA_LONG_CONFIG = (
     False,
 )
 _D128_CAUSAL_FOLDED_CONFIG = (_D128_FOLDED_ENTRY, *_D128_OPTIMIZED_BM16_CONFIG[1:])
-# Each MHA1K owner produces logical dQ and enables instruction sinking.
+# Causal MHA1K uses folded KV tile pairs with plain dQ atomics and enables instruction sinking.
 _D128_CAUSAL_MHA1K_CONFIG = (
     _D128_FOLDED_ENTRY,
     16,
@@ -206,9 +206,9 @@ _PERFORMANCE_VALIDATED_VARLEN_SIGNATURES = {
 }
 
 
-def _d64_noncausal_config(kv_splits):
+def _d64_fused_config(family, kv_splits):
     return (
-        "noncausal_fused_n256",
+        family,
         32,
         256,
         kv_splits,
@@ -254,17 +254,10 @@ def _d64_causal_config(
     )
 
 
-_D64_NONCAUSAL_GQA8_CONFIG = _d64_noncausal_config(8)
-_D64_NONCAUSAL_MHA_CONFIG = _d64_noncausal_config(1)
-_D64_CAUSAL_MHA_M192_CONFIG = _d64_causal_config(
-    "causal_scheduled_mha",
-    192,
-    64,
-    0,
-    False,
-    22,
-    3,
-)
+_D64_NONCAUSAL_GQA8_CONFIG = _d64_fused_config("noncausal_fused_n256", 8)
+_D64_NONCAUSAL_MHA_CONFIG = _d64_fused_config("noncausal_fused_n256", 1)
+# Causal MHA pairs key slab i with NT - 1 - i in one fused kernel with FP32 dQ atomics.
+_D64_CAUSAL_MHA_FUSED_CONFIG = _d64_fused_config("causal_fused_n256", 1)
 _D64_CAUSAL_GQA8_M192_CONFIG = _d64_causal_config(
     "causal_scheduled_gqa8",
     192,
@@ -276,15 +269,6 @@ _D64_CAUSAL_GQA8_M192_CONFIG = _d64_causal_config(
     gqa_grid_mode="xcd",
     dkdv_lifetime="direct_d64",
     q3_register_class="agpr",
-)
-_D64_CAUSAL_MHA_M256_XCD_64_CONFIG = _d64_causal_config(
-    "causal_scheduled_mha",
-    256,
-    64,
-    0,
-    True,
-    64,
-    4,
 )
 _D64_CAUSAL_MHA_M256_XCD_65_CONFIG = _d64_causal_config(
     "causal_scheduled_mha",
@@ -302,15 +286,6 @@ _D64_CAUSAL_MHA_M256_LINEAR_64_CONFIG = _d64_causal_config(
     0,
     False,
     64,
-    4,
-)
-_D64_CAUSAL_MHA_M256_LINEAR_128_CONFIG = _d64_causal_config(
-    "causal_scheduled_mha",
-    256,
-    64,
-    0,
-    False,
-    128,
     4,
 )
 _D64_CAUSAL_GQA8_M256_16_CONFIG = _d64_causal_config(
@@ -344,21 +319,22 @@ _D64_CAUSAL_GQA8_M256_64_CONFIG = _d64_causal_config(
 _PERFORMANCE_VALIDATED_SIGNATURES = {
     ((1, 16, 4096, 64), (1, 2, 4096, 64), False): (_D64_ROUTE, _D64_NONCAUSAL_GQA8_CONFIG),
     ((1, 16, 4096, 64), (1, 16, 4096, 64), False): (_D64_ROUTE, _D64_NONCAUSAL_MHA_CONFIG),
-    ((1, 24, 4096, 64), (1, 24, 4096, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M192_CONFIG),
+    ((1, 24, 4096, 64), (1, 24, 4096, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_FUSED_CONFIG),
     ((4, 48, 1024, 64), (4, 6, 1024, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M192_CONFIG),
     ((2, 32, 16384, 64), (2, 32, 16384, 64), False): (_D64_ROUTE, _D64_NONCAUSAL_MHA_CONFIG),
-    ((2, 32, 16384, 64), (2, 4, 16384, 64), False): (_D64_ROUTE, _D64_NONCAUSAL_GQA8_CONFIG),
-    ((2, 32, 16384, 64), (2, 32, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_XCD_64_CONFIG),
+    # 512 grouped owners fill two 256-CU waves, so each owner loops over its eight query heads.
+    ((2, 32, 16384, 64), (2, 4, 16384, 64), False): (_D64_ROUTE, _D64_NONCAUSAL_MHA_CONFIG),
+    ((2, 32, 16384, 64), (2, 32, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_FUSED_CONFIG),
     ((2, 32, 16384, 64), (2, 4, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M256_64_CONFIG),
     ((4, 48, 4096, 64), (4, 6, 4096, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M256_16_CONFIG),
     ((4, 48, 4096, 64), (4, 6, 8192, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M256_16_CONFIG),
     ((4, 48, 4096, 64), (4, 6, 12288, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M256_16_CONFIG),
     ((4, 48, 4096, 64), (4, 6, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_GQA8_M256_16_CONFIG),
-    ((1, 8, 16384, 64), (1, 8, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_XCD_64_CONFIG),
+    ((1, 8, 16384, 64), (1, 8, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_FUSED_CONFIG),
     ((1, 8, 16640, 64), (1, 8, 16640, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_XCD_65_CONFIG),
-    ((1, 4, 32768, 64), (1, 4, 32768, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_LINEAR_128_CONFIG),
+    ((1, 4, 32768, 64), (1, 4, 32768, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_FUSED_CONFIG),
     ((3, 3, 16384, 64), (3, 3, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_LINEAR_64_CONFIG),
-    ((2, 8, 16384, 64), (2, 8, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_M256_XCD_64_CONFIG),
+    ((2, 8, 16384, 64), (2, 8, 16384, 64), True): (_D64_ROUTE, _D64_CAUSAL_MHA_FUSED_CONFIG),
     ((16, 27, 200, 128), (16, 27, 200, 128), False):
     (_D128_SHORT_ROUTE, frozenset({_D128_NONCAUSAL_SPLIT_CONFIG, _D128_EXACT_CONFIG})),
     ((16, 27, 200, 128), (16, 27, 200, 128), True):

@@ -140,17 +140,33 @@ tt.func @dot_f16_128x88(%p: !tt.ptr<f32>) {
 
 // -----
 
-// NPOT N at blockM=64 still pads.
 // CHECK-LABEL: @dot_f16_64x96
-// CHECK: tt.dot {{.*}} -> tensor<64x128xf32>
+// CHECK: tt.dot {{.*}} -> tensor<64x96xf32>
+// PIPE-LABEL: @dot_f16_64x96
+// PIPE: ttng.tc_gen5_mma {{.*}} !ttg.memdesc<64x96xf32,
+// PIPE: ttng.tmem_load {{.*}} !ttg.memdesc<64x96xf32,
 tt.func @dot_f16_64x96(%p: !tt.ptr<f32>) {
   %a = arith.constant dense<1.0> : tensor<64x64xf16>
   %b = arith.constant dense<1.0> : tensor<64x96xf16>
   %c = arith.constant dense<0.0> : tensor<64x96xf32>
-  // expected-remark @+1 {{NPOT MMAv5 N with blockM=64 is not yet supported}}
   %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x96xf16> -> tensor<64x96xf32>
   %s = tt.splat %p : !tt.ptr<f32> -> tensor<64x96x!tt.ptr<f32>>
   tt.store %s, %d : tensor<64x96x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// PIPE-LABEL: @dot_f16_64x128
+// PIPE: ttng.tc_gen5_mma {{.*}} !ttg.memdesc<64x128xf32,
+// PIPE: ttng.tmem_load {{.*}} !ttg.memdesc<64x128xf32,
+tt.func @dot_f16_64x128(%p: !tt.ptr<f32>) {
+  %a = arith.constant dense<1.0> : tensor<64x64xf16>
+  %b = arith.constant dense<1.0> : tensor<64x128xf16>
+  %c = arith.constant dense<0.0> : tensor<64x128xf32>
+  %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x128xf16> -> tensor<64x128xf32>
+  %s = tt.splat %p : !tt.ptr<f32> -> tensor<64x128x!tt.ptr<f32>>
+  tt.store %s, %d : tensor<64x128x!tt.ptr<f32>>
   tt.return
 }
 
@@ -250,7 +266,9 @@ tt.func @dot_scaled_nvfp4_k96(%pa: !tt.ptr<i8>, %ps: !tt.ptr<f8E4M3FN>, %pd: !tt
 
 // fp6 dot_scaled decomposes off tcgen05, so an NPOT K pads.
 // CHECK-LABEL: @dot_scaled_fp6_k96
-// CHECK: tt.dot_scaled {{.*}} : tensor<128x128xi8>, tensor<128x4xi8> * tensor<128x128xi8>, tensor<128x4xi8> -> tensor<128x128xf32>
+// CHECK: %[[ONE:.*]] = arith.constant dense<127> : tensor<128x4xi8>
+// CHECK: %[[SCALE:.*]] = tt.load %{{[^, ]+}}, %{{[^, ]+}}, %[[ONE]] : tensor<128x4x!tt.ptr<i8>>
+// CHECK: tt.dot_scaled %{{[^, ]+}} scale %[[SCALE]], %{{[^, ]+}} scale %[[SCALE]], {{.*}} : tensor<128x128xi8>, tensor<128x4xi8> * tensor<128x128xi8>, tensor<128x4xi8> -> tensor<128x128xf32>
 tt.func @dot_scaled_fp6_k96(%pa: !tt.ptr<i8>, %ps: !tt.ptr<i8>, %pd: !tt.ptr<f32>) {
   %sa = tt.splat %pa : !tt.ptr<i8> -> tensor<128x96x!tt.ptr<i8>>
   %a = tt.load %sa : tensor<128x96x!tt.ptr<i8>>

@@ -29,6 +29,9 @@ def CastFpOpInterface : OpInterface<"CastFpOpInterface"> {
 }
 
 def VerifyMemDescLayoutsTrait : NativeOpTrait<"VerifyMemDescLayoutsTrait">;
+def MixedRadixSharedAccessTrait : NativeOpTrait<"MixedRadixSharedAccessTrait">;
+def VerifyMixedRadixSharedAccessesTrait
+    : NativeOpTrait<"VerifyMixedRadixSharedAccessesTrait">;
 
 // A trait equivalent to InferTypeOpAdaptor, but that checks for structural
 // equivalence of the layouts of the result rather than just layout equality.

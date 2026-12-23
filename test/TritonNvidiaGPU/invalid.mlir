@@ -28,6 +28,11 @@ module {
 
 // -----
 
+// expected-error @below {{two-CTA tensor memory with blockM=64 requires blockN >= 2}}
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 1, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+
+// -----
+
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
   tt.func @tcgen05_unsupported_target() {
@@ -322,8 +327,17 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 !buffered_fp8 = !ttg.memdesc<128x128xf8E4M3FN, #buffered, #ttg.shared_memory>
 !scales = !ttg.memdesc<128x4xi8, #ttng.tensor_memory_scales_encoding<>, #ttng.tensor_memory>
 !d = !ttg.memdesc<128x128xf32, #d, #ttng.tensor_memory, mutable>
+!bar = !ttg.memdesc<1xi64, #buffered, #ttg.shared_memory, mutable>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_missing_barrier_predicate(%a: !shared, %b: !transposed, %d: !d, %p: i1, %bar: !bar) {
+    // expected-error @below {{expected one predicate per completion barrier}}
+    "ttng.tc_gen5_mma"(%a, %b, %d, %p, %p, %bar)
+        <{is_async, operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1, 1, 0>}>
+        : (!shared, !transposed, !d, i1, i1, !bar) -> ()
+    tt.return
+  }
+
   tt.func @mma_rejects_transposed_f32_lhs(%a: !transposed, %b: !transposed, %d: !d, %p: i1) {
     // expected-error @below {{transposed float32 shared-memory operands require unsupported 32-byte swizzle atomicity}}
     ttng.tc_gen5_mma %a, %b, %d, %p, %p : !transposed, !transposed, !d
@@ -399,6 +413,88 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @mma_requires_matching_accumulator_rows(%a: !a, %b: !b, %d: !d, %p: i1) {
     // expected-error @below {{accumulator layout does not match MMA instruction N = 16}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 256, colStride = 1>
+!a = !ttg.memdesc<64x32xbf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<32x512xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x512xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_n(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
+!a = !ttg.memdesc<64x64xbf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<64x128xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x128xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_k(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+!a = !ttg.memdesc<64x64xbf16, #tmem, #ttng.tensor_memory>
+!b = !ttg.memdesc<64x64xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_k_and_n(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // K and N advance independently even when the row bases are equal.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+!a = !ttg.memdesc<128x16xf16, #a, #ttng.tensor_memory, 128x32>
+!b = !ttg.memdesc<16x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<128x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_two_ctas_sliced_k(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // Row 64 selects K=16 in the allocation even though the slice hides it.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+!a = !ttg.memdesc<256x16xf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<16x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<256x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_two_ctas_mismatched_rows(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // Row 64 selects a different M in A and a different N in D.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
     ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
     tt.return
   }
@@ -547,6 +643,19 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   tt.func public @tmem_layout_cta_mismatch() {
     // expected-error @+1 {{Layout has 1 CTAs per CGA, but the context requires 2 CTAs per CGA.}}
     %0 = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [2, 1], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!mem = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-warps" = 2 : i32, ttg.target = "cuda:100"} {
+  tt.func @tmem_load_two_warps(%src: !mem) {
+    // expected-error @+1 {{result register layout must have at least 4 warps}}
+    %0 = ttng.tmem_load %src : !mem -> tensor<128x128xf32, #blocked>
     tt.return
   }
 }
@@ -2489,8 +2598,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #tmemv = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @verify_two_warps(%src: !ttg.memdesc<128x128xf32, #tmemv, #ttng.tensor_memory, mutable>) -> tensor<128x128xf32, #b2v> {
-    // expected-error @below {{'ttng.tmem_load' op result}}
-    // expected-note @below {{Got: }}
+    // expected-error @below {{result register layout must have at least 4 warps}}
     %loaded = ttng.tmem_load %src : !ttg.memdesc<128x128xf32, #tmemv, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #b2v>
     tt.return %loaded : tensor<128x128xf32, #b2v>
   }

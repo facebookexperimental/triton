@@ -1504,9 +1504,9 @@ def mm(a, b, *, out=None, space="full", invariance=None, b_static=False):
 
     # A column-major operand's .T is a row-major view of the same memory, so the
     # descriptor flips and the MMA operand is recovered by a metadata-only
-    # transpose. No copy.
-    a_row_major = a.is_contiguous()
-    b_row_major = b.is_contiguous()
+    # transpose. No copy. A padded leading dimension is the descriptor's row stride.
+    a_row_major = a.is_contiguous() or a.stride(1) == 1
+    b_row_major = b.is_contiguous() or b.stride(1) == 1
 
     dummy_block = [1, 1]
     a_src = a if a_row_major else a.T

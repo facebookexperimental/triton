@@ -583,6 +583,9 @@ protected:
   /// by getBarrierStages, before any memory effect or nested control flow.
   bool hasSyncPointBeforeMemoryEffect(Operation *operation);
 
+  /// Completion scope, refined by a backend before joining pending state.
+  virtual CompletionSync getCompletionSync(Operation *operation);
+
   /// Whether pending thread effects must rendezvous before upcoming demands.
   virtual bool requiresThreadSync(const BlockInfo &pending,
                                   const BlockInfo &effects);

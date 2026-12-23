@@ -52,7 +52,7 @@ def test_target_registry_resolves_vendor_architecture_bundle() -> None:
     assert expected_cuda_major("H100") == 9
 
     harness, cases, target = resolve_target_paths(
-        Path("amd_gemm_warp_pipeline.py"), None, None, None, "gfx950", "gemm"
+        Path("amd_gemm_warp_pipeline_gfx950.py"), None, None, None, "gfx950", "gemm"
     )
     assert harness.parts[-5:] == (
         "targets",

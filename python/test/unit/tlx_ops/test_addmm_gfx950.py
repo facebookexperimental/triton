@@ -79,7 +79,8 @@ def test_mm_family_fused_bias(expected_path, m, n, k, dtype, b_row_major):
     elif expected_path == "ragged_n":
         dispatch = expected_path, None
     else:
-        dispatch = mm_gfx950._dispatch_for(a, b)
+        # The plan family, also for shapes that mm routes to the four-wave kernel.
+        dispatch = mm_gfx950._base_dispatch_for(a, b)
         assert dispatch is not None and dispatch[0] == expected_path
 
     actual = torch.empty((m, n), device="cuda", dtype=dtype)
@@ -757,6 +758,78 @@ def test_addmm_matrix_bias_register_store_policy(monkeypatch, n, k, expected_sto
     monkeypatch.setattr(addmm_gfx950._mm, "_launch_dispatch", spy)
     assert addmm_gfx950._launch(a, b, bias, out) is out
     assert captured["dispatch"][1].get("STORE_CACHE") == expected_store_cache
+
+
+# (dtype, M, N, K, matrix bias): every _FOUR_WAVE_ROUTES entry, with each bias form that reaches it.
+_FOUR_WAVE_CASES = [(dtype, m, n, k, form) for dtype, m, n, k, forms in [
+    (torch.float16, 4096, 2048, 6144, ("vector", "row", "scalar")),
+    (torch.float16, 1024, 6144, 22272, ("vector", "row", "scalar")),
+    (torch.bfloat16, 2048, 9216, 2304, ("vector", "row", "scalar")),
+    (torch.float16, 3072, 5888, 44536, ("matrix", "column")),
+] for form in forms]
+
+
+@pytest.mark.parametrize("dtype,m,n,k,form", _FOUR_WAVE_CASES)
+def test_addmm_four_wave_routes_match_base_plan(monkeypatch, dtype, m, n, k, form):
+    """A route must not change addmm's bits: its output equals the plan it replaces."""
+    from triton.tlx.ops import addmm as tlx_addmm
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    assert {(dtype, m, n, k, form in ("matrix", "column"))
+            for dtype, m, n, k, form in _FOUR_WAVE_CASES} == addmm_gfx950._FOUR_WAVE_ROUTES
+    torch.manual_seed(m + n + k)
+    a = torch.randn((m, k), device="cuda", dtype=dtype)
+    b = torch.randn((n, k), device="cuda", dtype=dtype).T
+    shape = {"vector": (n, ), "row": (1, n), "scalar": (1, 1), "matrix": (m, n), "column": (m, 1)}[form]
+    bias = torch.randn(shape, device="cuda", dtype=dtype)
+    calls = []
+    launch = addmm_gfx950._mm._fw_launch
+    monkeypatch.setattr(addmm_gfx950._mm, "_fw_launch",
+                        lambda *args, **kwargs: calls.append(1) or launch(*args, **kwargs))
+    actual = tlx_addmm(bias, a, b)
+    assert calls == [1], "the shape did not reach the four-wave kernel"
+    reference = a.float() @ b.float() + bias.float()
+    tolerance = 5e-3 if dtype == torch.float16 else 2e-2
+    assert (actual.float() - reference).abs().max() <= tolerance * reference.abs().max()
+    monkeypatch.setattr(addmm_gfx950, "_FOUR_WAVE_ROUTES", frozenset())
+    assert torch.equal(actual, tlx_addmm(bias, a, b))
+    assert calls == [1]
+
+
+@pytest.mark.parametrize(
+    "layout", ["a_odd_pitch", "a_offset", "a_padded", "b_odd_pitch", "b_offset", "bias_padded", "matrix_bias"])
+def test_addmm_four_wave_unrouted_layouts_fall_back(monkeypatch, layout):
+    """Layouts mm's four-wave route does not take run the plan, correctly, instead of failing to compile."""
+    from triton.tlx.ops import addmm as tlx_addmm
+    from triton.tlx.ops.kernels.addmm import gfx950 as addmm_gfx950
+
+    m, n, k = 4096, 2048, 6144
+    torch.manual_seed(k)
+    a = torch.randn((m, k), device="cuda", dtype=torch.float16)
+    b = torch.randn((n, k), device="cuda", dtype=torch.float16).T
+    bias = torch.randn((n, ), device="cuda", dtype=torch.float16)
+    if layout == "a_odd_pitch":
+        a = torch.randn((m, k + 1), device="cuda", dtype=torch.float16)[:, :k]
+    elif layout == "a_offset":
+        a = torch.randn((m * k + 1, ), device="cuda", dtype=torch.float16)[1:].view(m, k)
+    elif layout == "a_padded":
+        a = torch.randn((m, k + 64), device="cuda", dtype=torch.float16)[:, :k]
+    elif layout == "b_odd_pitch":
+        b = torch.randn((n, k + 1), device="cuda", dtype=torch.float16)[:, :k].T
+    elif layout == "b_offset":
+        b = torch.randn((n * k + 1, ), device="cuda", dtype=torch.float16)[1:].view(n, k).T
+    elif layout == "bias_padded":
+        bias = torch.randn((2 * n, ), device="cuda", dtype=torch.float16)[::2]
+    elif layout == "matrix_bias":
+        bias = torch.randn((m, n), device="cuda", dtype=torch.float16)
+    calls = []
+    launch = addmm_gfx950._mm._fw_launch
+    monkeypatch.setattr(addmm_gfx950._mm, "_fw_launch",
+                        lambda *args, **kwargs: calls.append(1) or launch(*args, **kwargs))
+    actual = tlx_addmm(bias, a, b)
+    assert not calls, "an unrouted layout reached the four-wave kernel"
+    reference = a.float() @ b.float() + bias.float()
+    assert (actual.float() - reference).abs().max() <= 5e-3 * reference.abs().max()
 
 
 def test_addmm_k797_matrix_bias_prefetches_six_rows(monkeypatch):

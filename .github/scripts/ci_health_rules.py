@@ -26,12 +26,12 @@ import re
 import zoneinfo
 
 #: The reusable workflows gpu-tests.yml calls, one per GPU. Their step names define the test steps.
-GPU_WORKFLOWS = ("mi350.yml", "b200.yml", "h100.yml")
+GPU_WORKFLOWS = ("mi350.yml", "mi300.yml", "b200.yml", "h100.yml")
 #: The summary job of gpu-tests.yml: fails whenever any suite does, so it is ignored everywhere.
 SUMMARY_JOB = "GPU tests"
 
-#: Branches the page tracks. Every tab shows one of them at a time.
-TRACKED_BRANCHES = ("main", "release/3.8.x")
+#: Release branches appear after CI Health collects a GPU or LIT push run.
+RELEASE_BRANCH = re.compile(r"release/([0-9]+)\.([0-9]+)\.x")
 #: Meta LLVM bump branches: scratch/meta-llvm-bump/<target with "/" as "-">. Their runs count for their target.
 BUMP_PREFIX = "scratch/meta-llvm-bump/"
 
@@ -96,8 +96,10 @@ def gpu_job(j):
     return bool(j.get("labels")) and not any("ubuntu" in label for label in j["labels"])
 
 
-GPU_PREFIX = {"h100": "H100", "b200": "B200", "mi350": "MI350"}
-GPUS = ("H100", "B200", "MI350")
+GPU_PREFIX = {"h100": "H100", "b200": "B200", "mi350": "MI350", "mi300": "MI300"}
+GPUS = ("H100", "B200", "MI350", "MI300")
+#: Keys of select_view's per-run counts: a run tests from none to every one of GPUS.
+SELECT_COUNTS = tuple(str(n) for n in range(len(GPUS) + 1))
 TEST_PLATFORMS = (*GPUS, "CPU")
 CPU_JOB = "Compiler tests on CPU"
 #: Shared jobs of gpu-tests.yml that every GPU job needs: their failure is a build failure, not a setup failure.
@@ -234,9 +236,8 @@ def _test_jobs(run):
 
 
 def gpu_minutes(run):
-    """GPU runner time of a run's jobs that ran. A skipped job used no runner, and GitHub can give it a started_at
-    after its completed_at."""
-    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if j["conclusion"] != "skipped")
+    """GPU runner time of a run's jobs that held a runner."""
+    return sum(mins(j["started_at"], j["completed_at"]) for _, j in _gpu_jobs(run) if _ran(j))
 
 
 def step_result(job, step):
@@ -316,8 +317,9 @@ def tracked_branch(run):
         return run.get("base") or "main"
     branch = run.get("branch") or "main"
     if branch.startswith(BUMP_PREFIX):
-        line = branch[len(BUMP_PREFIX):]
-        return next((b for b in TRACKED_BRANCHES if b.replace("/", "-") == line), branch)
+        line = branch[len(BUMP_PREFIX):].replace("release-", "release/", 1)
+        if line == "main" or RELEASE_BRANCH.fullmatch(line):
+            return line
     return branch
 
 
@@ -664,23 +666,25 @@ def _attempt_order(run):
 
 
 def nightly_view(runs, asof, bench):
-    nights = sorted(
-        (r for r in runs
-         if r.get("wf") == "nightly-fbtriton.yml" and r.get("status") == "completed" and r["created_at"] <= asof),
-        key=lambda r: r["created_at"])
+    nights = sorted((r for r in runs if r.get("wf") == "nightly-fbtriton.yml" and r.get("event") != "workflow_run"
+                     and r.get("status") == "completed" and r["created_at"] <= asof), key=lambda r: r["created_at"])
     week_ago = iso(t(asof) - dt.timedelta(days=7))
 
     def job_result(run, name):
         for j in run.get("jobs") or []:
-            if j["name"] == name or j["name"].startswith(name + " / "):
+            job = j["name"].removeprefix("main / ")
+            if job == name or job.startswith(name + " / "):
                 return j["conclusion"]
         return None
 
     release = None
     if nights:
         n = nights[-1]
+        main_jobs = [j["conclusion"] for j in n.get("jobs") or [] if j["name"].startswith("main / ")]
+        conclusion = (next((s for s in ("failure", "cancelled", "timed_out")
+                            if s in main_jobs), "success") if main_jobs else n["conclusion"])
         release = {
-            "conclusion": n["conclusion"], "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
+            "conclusion": conclusion, "build": job_result(n, "build"), "publish": job_result(n, "publish"), "t":
             n["created_at"], "url": n.get("url"), "published_7":
             sum(job_result(r, "publish") == "success" for r in nights if r["created_at"] >= week_ago), "nights_7":
             sum(r["created_at"] >= week_ago for r in nights)
@@ -782,7 +786,8 @@ def _outcome_days(gpu_runs, days, outcome, minutes):
 
 
 def _ran(j):
-    """A GPU job that held a runner: it started and ran steps (a skipped job has none)."""
+    """A GPU job that held a runner: it started and ran steps. A skipped job has no steps. Neither does a job cancelled
+    while it waited for a runner, though GitHub sets that job's started_at to the time it was queued."""
     return j["conclusion"] != "skipped" and j.get("steps") and j.get("started_at") and j.get(
         "completed_at") and j["started_at"] < j["completed_at"]
 
@@ -939,7 +944,7 @@ def ops_view(runs, asof):
             gpu_runs, days, lambda r, g=g: gpu_outcome(r, g), lambda r, g=g: sum(
                 mins(j["started_at"], j["completed_at"])
                 for gg, j in _gpu_jobs(r)
-                if gg == g and j["conclusion"] != "skipped"))
+                if gg == g and _ran(j)))
         for g in GPUS
     }
 
@@ -969,7 +974,8 @@ def ops_view(runs, asof):
             "gpu_h_7d": gpu_h(week_ago, asof + "~"), "gpu_h_prev_7d": gpu_h(two_weeks,
                                                                             week_ago), "setup_n": len(setups), "runs_n":
             len(finished), "setup_rate": round(len(setups) / len(finished), 3) if finished else None, "setup_mi350":
-            sum(any(g == "MI350" and setup_step(j)
+            sum(any(g == "MI350" and setup_step(j) for g, j in _gpu_jobs(r)) for r in setups), "setup_mi300":
+            sum(any(g == "MI300" and setup_step(j)
                     for g, j in _gpu_jobs(r))
                 for r in setups), "queue_p50": queue["pr_p50"], "queue_p90": queue["pr_p90"], "pr_n": len(prs),
             "cancelled_pr": sum(r["conclusion"] == "cancelled" for r in prs), "cancelled_gpu_h":
@@ -1055,7 +1061,7 @@ def select_view(runs, asof):
         gpus = [g for g in GPUS if sel.get(g.lower())]
         e = by_day[r["created_at"][:10]].setdefault(
             event, {
-                "runs": 0, "gpus": dict.fromkeys("0123", 0), "build_skipped": 0, "fallback": 0, "per_gpu":
+                "runs": 0, "gpus": dict.fromkeys(SELECT_COUNTS, 0), "build_skipped": 0, "fallback": 0, "per_gpu":
                 dict.fromkeys(GPUS, 0)
             })
         e["runs"] += 1
@@ -1203,9 +1209,15 @@ def bump_view(line):
 def page_data(runs, asof, bench, bump=None):
     """The data.json the /ci/ page renders, computed from stored run records, bench perf events and the Meta LLVM
     pin snapshot."""
+    release_versions = {}
+    for run in runs:
+        if run["event"] == "push" and run.get("wf") in ("gpu-tests.yml", LIT_WF) and run["created_at"] <= asof:
+            branch = run.get("branch") or ""
+            if match := RELEASE_BRANCH.fullmatch(branch):
+                release_versions[branch] = tuple(map(int, match.groups()))
     branches = {}
     concurrency = concurrency_view(runs, asof)
-    for b in TRACKED_BRANCHES:
+    for b in ("main", *sorted(release_versions, key=release_versions.__getitem__)):
         rs = [r for r in runs if tracked_branch(r) == b]
         main = main_view(rs, asof, b)
         # The bench dashboard's perf events come from main's nightly bench.

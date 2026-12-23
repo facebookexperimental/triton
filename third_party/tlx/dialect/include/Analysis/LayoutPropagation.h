@@ -25,6 +25,21 @@ inline bool isSupportedDotConstraintEncoding(Attribute encoding) {
   return isa<::mlir::triton::gpu::DotOperandEncodingAttr>(encoding);
 }
 
+/// The layout that backward memdesc propagation requires of the source of the
+/// view `viewOp` (memdesc_index, subslice, reinterpret, trans, reshape) when
+/// the view itself must have `resultLayout`. Transpose and reshape remap the
+/// layout; every other view passes it through unchanged.
+FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
+                                         Attribute resultLayout);
+
+/// True for a memdesc_reinterpret whose result layout is pinned
+/// (#tlx.user_layout from local_reinterpret(..., layout=...)) when it changes
+/// the rank or its source is pinned to another layout. Two pins are two
+/// anchors: each side keeps its pin, and layout propagation does not cross the
+/// view in either direction. Every other reinterpret crosses, including one
+/// that inherits its source's pin (no layout=) and a pin=False view.
+bool isIndependentPinnedView(Operation *op);
+
 //===----------------------------------------------------------------------===//
 // LayoutEncoding
 //===----------------------------------------------------------------------===//

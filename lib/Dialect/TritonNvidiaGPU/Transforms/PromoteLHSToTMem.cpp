@@ -119,11 +119,9 @@ public:
     }
     auto srcType = cast<RankedTensorType>(src.getType());
     auto srcLayout = srcType.getEncoding();
-    auto accTMemEncoding = dyn_cast<TensorMemoryEncodingAttr>(
-        tcGen5MMAOp.getD().getType().getEncoding());
-    auto cgaLayout = triton::gpu::getCGALayout(srcLayout);
-    // TMem encoding for A operand is the same as for D (Acc), with colStride 1,
-    // i.e. densely packed in TMEM.
+    auto accType = tcGen5MMAOp.getD().getType();
+    auto accEnc = cast<TensorMemoryEncodingAttr>(accType.getEncoding());
+    auto cgaLayout = triton::gpu::getCGALayout(lhs.getType().getEncoding());
     unsigned elemBitWidth = lhs.getType().getElementTypeBitWidth();
     if (!llvm::is_contained({8, 16, 32}, elemBitWidth)) {
       return failure();
@@ -140,7 +138,7 @@ public:
           tcGen5MMAOp.getBType() == ScaleDotElemType::E2M1 &&
           mod->hasAttr(ttg::AttrTargetName) &&
           getTcgen05InstrK(
-              4, accTMemEncoding.getBlockM(), tcGen5MMAOp.getBlockK(), false,
+              4, accEnc.getBlockM(), tcGen5MMAOp.getBlockK(), false,
               TargetFeatures::fromModuleOp(mod).supportsK96Tcgen05MMA()) == 96)
         return failure();
     }
@@ -149,18 +147,30 @@ public:
     // accumulator.
     SmallVector<int64_t> lhsPow2AllocShape =
         ttg::getNpotPow2AllocShape(lhs.getType().getShape());
+    unsigned blockM = accEnc.getBlockM();
+    bool twoCTAs = accEnc.getTwoCTAs();
+    int64_t blockN = lhsPow2AllocShape[1];
+    // Each 64-row half computes a different part of N and needs all of K.
+    // TwoCTA_LHS already spends its full column layout on K and leaves
+    // row 64 at zero, so only the shared two-CTA path needs the doubling.
+    if (twoCTAs && blockM == 64 &&
+        accEnc.getCtaMode() == TensorMemoryCTAMode::DEFAULT)
+      blockN *= 2;
+    if (blockN > kMaxTMemBlockN)
+      return failure();
     auto aTMemEncoding = TensorMemoryEncodingAttr::get(
-        context, accTMemEncoding.getBlockM(), lhsPow2AllocShape[1], colStride,
-        cgaLayout, accTMemEncoding.getTwoCTAs(),
-        accTMemEncoding.getCtaMode() == TensorMemoryCTAMode::TwoCTA_RHS
+        context, blockM, blockN, colStride, cgaLayout, twoCTAs,
+        accEnc.getCtaMode() == TensorMemoryCTAMode::TwoCTA_RHS
             ? TensorMemoryCTAMode::TwoCTA_LHS
-            : accTMemEncoding.getCtaMode());
+            : accEnc.getCtaMode());
     Attribute tensorMemorySpace =
         triton::nvidia_gpu::TensorMemorySpaceAttr::get(context);
     ttg::MemDescType lhsMemDescType = ttg::MemDescType::get(
         lhs.getType().getShape(), lhs.getType().getElementType(), aTMemEncoding,
         tensorMemorySpace,
         /*mutableMemory=*/false, lhsPow2AllocShape);
+    if (!areTMemRowsAligned(lhsMemDescType, accType))
+      return failure();
     // The accumulator and the promoted A are both live at the MMA, so they
     // must fit in TMEM together (576 columns on sm_107, as the launch check).
     auto target = tcGen5MMAOp->template getParentOfType<ModuleOp>()

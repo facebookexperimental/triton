@@ -355,6 +355,13 @@ def test_heuristic_configs_have_a_sound_workspace(M, N, K):
         assert rows >= written, f"heuristic config for {M}x{N}x{K} on {num_sms} SMs has an aliasing workspace: {cfg}"
 
 
+def test_heuristic_without_modeled_tiles_has_no_tail_split():
+    """The torchTLX template takes the unmodeled heuristic and has no TAIL_SPLIT."""
+    for M, N, K, *_ in SM100_CORRECTNESS_SHAPES:
+        cfg = sm100.get_heuristic_config(M, N, K, 148)
+        assert cfg is None or cfg.get("TAIL_SPLIT", 0) <= 1
+
+
 @pytest.mark.parametrize(
     "M, N, K",
     [
@@ -518,6 +525,39 @@ def test_mm_rejects_unsupported_backward():
     assert not out.requires_grad
 
 
+def test_mm_rejects_operand_without_unit_stride():
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops import mm as tlx_mm
+
+    # Strides (2048, 8): both are 16-byte multiples, but neither dim is unit-stride.
+    a = torch.randn((256, 2048), device="cuda", dtype=torch.bfloat16)[:, ::8]
+    b = torch.randn((256, 128), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        tlx_mm(a, b)
+
+
+def test_mm_rejects_misaligned_base():
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops import mm as tlx_mm
+
+    # Row stride 4104 * 2 bytes is aligned, but the view starts 8 bytes into the buffer.
+    a = torch.randn((1024, 4104), device="cuda", dtype=torch.bfloat16)[:, 4:4100]
+    b = torch.randn((4096, 256), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        tlx_mm(a, b)
+
+
+def test_mm_rejects_broadcast_rows():
+    from triton.tlx.ops import InvalidInput
+    from triton.tlx.ops import mm as tlx_mm
+
+    # Strides (0, 1): unit inner stride, but every row aliases the first.
+    a = torch.randn((1, 4096), device="cuda", dtype=torch.bfloat16).expand(1024, 4096)
+    b = torch.randn((4096, 256), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(InvalidInput, match="does not support these inputs"):
+        tlx_mm(a, b)
+
+
 @contextlib.contextmanager
 def _pinned_explicit(cfg):
     """Force ``space="heuristic"`` to run exactly ``cfg``."""
@@ -537,6 +577,94 @@ def _pinned_explicit(cfg):
     finally:
         sm100.heuristic_config = original
         sm100._tuned.cache_clear()
+
+
+# Two MMA groups each drain 128 rows, in four 64-column slices.
+_SPLIT_STORE_CONFIG = {
+    "BLOCK_SIZE_M": 256,
+    "BLOCK_SIZE_N": 256,
+    "BLOCK_SIZE_K": 128,
+    "GROUP_SIZE_M": 4,
+    "NUM_SMEM_BUFFERS": 2,
+    "NUM_TMEM_BUFFERS": 1,
+    "NUM_MMA_GROUPS": 2,
+    "EPILOGUE_SUBTILE": 4,
+    "NUM_CTAS": 2,
+    "SPLIT_K": 1,
+    "INTERLEAVE_EPILOGUE": 0,
+    "USE_WARP_BARRIER": True,
+}
+
+
+@pytest.mark.parametrize("overrides, c_rows, workspace_rows", [
+    pytest.param({}, 32, 32, id="split-store"),
+    pytest.param({"INTERLEAVE_EPILOGUE": 1}, 128, 128, id="interleaved"),
+    pytest.param({"BLOCK_SIZE_M": 128, "NUM_MMA_GROUPS": 1, "NUM_TMEM_BUFFERS": 2}, 128, 128, id="double-tmem"),
+    pytest.param({"SPLIT_K": 2, "BLOCK_SIZE_K": 64}, 32, 128, id="fp32-partials"),
+])
+def test_epilogue_split_store_descriptor_boxes(overrides, c_rows, workspace_rows):
+    # A BF16 group fits the register budget; the same group of FP32 partials does not.
+    c = torch.empty((512, 256), device="meta", dtype=torch.bfloat16)
+    c_desc = SimpleNamespace(base=c, block_shape=[1, 1], strides=[256, 1])
+    workspace_desc = SimpleNamespace(base=c, block_shape=[1, 1], strides=[256, 1])
+    cfg = {**_SPLIT_STORE_CONFIG, **overrides}
+    sm100.matmul_tma_set_block_size_hook(
+        dict(cfg, M=512, N=256, a_desc=SimpleNamespace(), b_desc=SimpleNamespace(), c_desc=c_desc,
+             workspace_desc=workspace_desc))
+    assert c_desc.block_shape == [c_rows, 64]
+    assert workspace_desc.block_shape == [workspace_rows, 64]
+    if cfg["SPLIT_K"] == 1:
+        assert workspace_desc.base is c
+    else:
+        assert workspace_desc.base.dtype == torch.float32
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("M, N, K, overrides", [
+    # 128 cluster tiles on 74 B200 CTA pairs; both output edges cut through a store box.
+    pytest.param(4088, 4088, 512, {}, id="2cta"),
+    # 320 tiles on 148 SMs exercise both the regular drain and last-tile staging. At 128+32 columns per group,
+    # group 1's staged output starts inside group 0's two 128-column A buffers.
+    pytest.param(16376, 784, 256, {"BLOCK_SIZE_N": 160, "GROUP_SIZE_M": 1, "NUM_CTAS": 1, "USE_WARP_BARRIER": False},
+                 id="1cta-npot"),
+])
+def test_epilogue_split_store_multitile_matches_exact_reference(M, N, K, overrides, dtype):
+    cfg = {**_SPLIT_STORE_CONFIG, **overrides}
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randint(-2, 3, (M, K), device="cuda", generator=gen, dtype=torch.int8).to(dtype)
+    b = torch.randint(-2, 3, (K, N), device="cuda", generator=gen, dtype=torch.int8).to(dtype)
+    out = torch.full((M, N), float("nan"), device="cuda", dtype=dtype)
+    with _pinned_explicit(cfg):
+        tuner = sm100._tuned("heuristic", (M, N, K))
+        # Single-config autotune bypasses pruning. Check both eligibility and the actual launch.
+        assert sm100.preprocess_configs(tuner.configs, {"M": M, "N": N, "K": K}) == tuner.configs
+        sm100.mm(a, b, out=out, space="heuristic")
+        assert tuner.best_config.kwargs == cfg
+    # Small integer products and all their partial sums are exactly representable in FP32, regardless of order.
+    ref = (a.float() @ b.float()).to(dtype)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+def test_epilogue_split_store_bf16_no_spills(monkeypatch):
+    """The four-stage 2-CTA BF16 epilogue should keep its drained accumulators in registers."""
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("The spill budget is specific to SM100")
+    cfg = dict(_SPLIT_STORE_CONFIG, BLOCK_SIZE_K=64, GROUP_SIZE_M=8, NUM_SMEM_BUFFERS=4, USE_WARP_BARRIER=False)
+    x = torch.zeros((2176, 2176), device="cuda", dtype=torch.bfloat16)
+    spills = []
+    with _pinned_explicit(cfg):
+        tuner = sm100._tuned("heuristic", (2176, 2176, 2176))
+        run = tuner.run
+
+        def record(*args, **kwargs):
+            compiled = run(*args, **kwargs)
+            spills.append(compiled.n_spills)
+            return compiled
+
+        monkeypatch.setattr(tuner, "run", record)
+        sm100.mm(x, x, space="heuristic")
+        assert tuner.best_config.kwargs == cfg
+    assert spills == [0]
 
 
 # Each N is fit by the non-power-of-two BLOCK_SIZE_N with less padding than by
@@ -587,6 +715,74 @@ def test_npot_block_n_matches_reference(M, N, K, NUM_CTAS, BLOCK_N, EPILOGUE_SUB
     torch.testing.assert_close(out.float(), ref, atol=REL_PRECISION[torch.bfloat16] * ref.abs().max().item(), rtol=0)
 
 
+# Tile grids with a partial last wave on 148 and 152 SMs (or, last case, under one wave so every tile is split);
+# ragged K, M and N exercise the split boundaries and the reduction's edge masks.
+TAIL_SPLIT_CASES = [
+    # (M, N, K, BLOCK_M, BLOCK_N, NUM_CTAS, NUM_MMA_GROUPS, EPILOGUE_SUBTILE, TAIL_SPLIT, a_row_major)
+    pytest.param(2048, 1408, 4104, 128, 128, 1, 1, 2, 5, True, id="1cta"),
+    pytest.param(1024, 5120, 8200, 128, 256, 2, 1, 8, 7, True, id="2cta"),
+    pytest.param(1000, 5000, 8100, 128, 256, 2, 1, 8, 7, False, id="2cta-ragged-colmajor-a"),
+    pytest.param(6144, 1120, 2000, 256, 160, 1, 2, 4, 4, True, id="1cta-npot-2groups"),
+    pytest.param(512, 640, 6000, 128, 128, 1, 1, 2, 6, True, id="all-tail"),
+]
+
+
+@pytest.mark.parametrize(
+    "M, N, K, BLOCK_M, BLOCK_N, NUM_CTAS, NUM_MMA_GROUPS, EPILOGUE_SUBTILE, TAIL_SPLIT, a_row_major", TAIL_SPLIT_CASES)
+def test_tail_split_matches_reference(M, N, K, BLOCK_M, BLOCK_N, NUM_CTAS, NUM_MMA_GROUPS, EPILOGUE_SUBTILE, TAIL_SPLIT,
+                                      a_row_major):
+    """Splitting the last wave's tiles along K into fp32 partials still computes ``a @ b``."""
+    from triton.tlx.ops import mm as tlx_mm
+
+    cfg = {
+        "BLOCK_SIZE_M": BLOCK_M,
+        "BLOCK_SIZE_N": BLOCK_N,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "NUM_SMEM_BUFFERS": 3 if NUM_MMA_GROUPS == 2 else 4,
+        "NUM_TMEM_BUFFERS": 1 if NUM_MMA_GROUPS == 2 else 2,
+        "NUM_MMA_GROUPS": NUM_MMA_GROUPS,
+        "EPILOGUE_SUBTILE": EPILOGUE_SUBTILE,
+        "NUM_CTAS": NUM_CTAS,
+        "SPLIT_K": 1,
+        "INTERLEAVE_EPILOGUE": 0,
+        "USE_WARP_BARRIER": False,
+        "TAIL_SPLIT": TAIL_SPLIT,
+    }
+    gen = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, generator=gen)
+    b = torch.randn(K, N, device="cuda", dtype=torch.bfloat16, generator=gen)
+    if not a_row_major:
+        a = a.t().contiguous().t()
+    with _pinned_explicit(cfg):
+        out = tlx_mm(a, b, space="heuristic")
+        chosen = sm100._tuned("heuristic", (M, N, K)).best_config.kwargs
+        assert chosen["TAIL_SPLIT"] == TAIL_SPLIT, f"pin was defeated by config pruning; ran {chosen}"
+    _, num_tail = sm100._tail_plan(M, N, BLOCK_M, BLOCK_N, NUM_CTAS, sm100._get_num_sms())
+    assert num_tail > 0
+    ref = a.float() @ b.float()
+    torch.testing.assert_close(out.float(), ref, atol=REL_PRECISION[torch.bfloat16] * ref.abs().max().item(), rtol=0)
+
+
+def test_tail_split_plan_keeps_cluster_pairs():
+    # A 2-CTA cluster's two units must be an M pair of one tile split: both counts even.
+    for sms in (148, 152):
+        for M, N in ((1024, 5120), (1000, 5000), (4096, 3000)):
+            full, tail = sm100._tail_plan(M, N, 128, 256, 2, sms)
+            assert full % 2 == 0 and tail % 2 == 0 and full % sms == 0
+
+
+def test_pick_tail_split_skips_long_tails():
+    assert sm100.pick_tail_split(304, 1000, 152, 2) == 1  # whole waves: no tail
+    assert sm100.pick_tail_split(160, 1280, 152, 2) > 1  # 8 tail tiles
+    assert sm100.pick_tail_split(384, 508, 152, 2) == 1  # 80 tail tiles: more than 40% of a wave
+
+
+def test_fixed_schedules_exclude_tail_split():
+    cfg = triton.Config({"SPLIT_K": 1, "TAIL_SPLIT": 4})
+    assert sm100._eligible_configs([cfg], 1) == []
+
+
 def _npot_config(block_n, epilogue_subtile=4, num_ctas=1):
     return triton.Config({
         "BLOCK_SIZE_M": 128,
@@ -608,11 +804,11 @@ def _npot_config(block_n, epilogue_subtile=4, num_ctas=1):
 @pytest.mark.parametrize("b_row_major", [False, True])
 def test_kernel_positional_prefix_and_optional_tail_descriptors(block_n, tail_count, num_ctas, b_row_major):
     """Old positional launches and new keyword tails bind to the same pre-hook."""
-    c = SimpleNamespace(shape=(128, 784))
+    c = SimpleNamespace(shape=(128, 784), element_size=lambda: 2)
     a_desc = SimpleNamespace(block_shape=[1, 1])
     b_desc = SimpleNamespace(block_shape=[1, 1])
-    c_desc = SimpleNamespace(base=c, block_shape=[1, 1])
-    workspace_desc = SimpleNamespace(base=c, block_shape=[1, 1])
+    c_desc = SimpleNamespace(base=c, block_shape=[1, 1], strides=[784, 1])
+    workspace_desc = SimpleNamespace(base=c, block_shape=[1, 1], strides=[784, 1])
     tails = {name: SimpleNamespace(block_shape=[1, 1]) for name in ("b_tail_desc", "b_tail2_desc")[:tail_count]}
     cfg = _npot_config(block_n, epilogue_subtile=8, num_ctas=num_ctas)
     bound = inspect.signature(sm100.matmul_kernel_tma_ws_blackwell.fn).bind(a_desc, b_desc, c_desc, workspace_desc, 128,

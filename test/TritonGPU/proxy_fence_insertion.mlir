@@ -108,6 +108,48 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
           !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
     tt.return
   }
+
+  // A remote st.async is the same generic-proxy store into another CTA (or
+  // this one): reading the buffer before it needs no proxy fence.
+  // CHECK-LABEL: @remote_store_after_generic_read_needs_no_fence
+  tt.func @remote_store_after_generic_read_needs_no_fence(
+      %value: tensor<32x32xf32, #store_blocked>, %rank: i32) -> tensor<32x32xf32, #store_blocked> {
+    %dst = ttg.local_alloc {allocation.offset = 0 : i32}
+        : () -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+    %completion = ttg.local_alloc {allocation.offset = 4096 : i32}
+        : () -> !ttg.memdesc<1xi64, #store_barrier, #store_smem, mutable>
+    // CHECK: ttg.local_load
+    // CHECK-NOT: ttng.fence_async_shared
+    // CHECK: ttg.async_remote_shmem_store
+    %old = ttg.local_load %dst
+        : !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable> -> tensor<32x32xf32, #store_blocked>
+    ttg.async_remote_shmem_store %value, rank %rank, %dst barrier %completion
+        : tensor<32x32xf32, #store_blocked> -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+          barrier_ty !ttg.memdesc<1xi64, #store_barrier, #store_smem, mutable>
+    tt.return %old : tensor<32x32xf32, #store_blocked>
+  }
+
+  // Its destination read by TMA still needs the generic-to-async fence.
+  // CHECK-LABEL: @remote_store_before_tma_read_needs_fence
+  tt.func @remote_store_before_tma_read_needs_fence(
+      %value: tensor<32x32xf32, #store_blocked>, %rank: i32,
+      %desc: !tt.tensordesc<32x32xf32, #store_shared>) {
+    %c0 = arith.constant 0 : i32
+    %dst = ttg.local_alloc {allocation.offset = 0 : i32}
+        : () -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+    %completion = ttg.local_alloc {allocation.offset = 4096 : i32}
+        : () -> !ttg.memdesc<1xi64, #store_barrier, #store_smem, mutable>
+    // CHECK: ttg.async_remote_shmem_store
+    // CHECK-NEXT: ttng.fence_async_shared
+    // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttg.async_remote_shmem_store %value, rank %rank, %dst barrier %completion
+        : tensor<32x32xf32, #store_blocked> -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+          barrier_ty !ttg.memdesc<1xi64, #store_barrier, #store_smem, mutable>
+    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst
+        : !tt.tensordesc<32x32xf32, #store_shared>,
+          !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+    tt.return
+  }
 }
 
 // -----

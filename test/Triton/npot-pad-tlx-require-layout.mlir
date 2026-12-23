@@ -143,15 +143,104 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // Negative control: a memdesc require_layout onto a tile that is
 // not a legal shared tile (104 is not a multiple of vec * maxPhase)
-// rejects at the anchor.
+// pads its component, so the signature holding its source rejects.
 #nvmmaR = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
 #swzR = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 4, order = [1, 0]}>
 #smemR = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // expected-error @+1 {{'tt.func' op with an NPOT tensor or memdesc in its signature is unsupported}}
   tt.func @require_layout_memdesc_illegal(%buf: !ttg.memdesc<64x104xf32, #nvmmaR, #smemR, mutable>) {
-    // expected-remark @+2 {{NPOT mixed-radix layout is not yet supported on tlx.require_layout}}
-    // expected-error @+1 {{'tlx.require_layout' op on an NPOT pointer-to-tensor, descriptor, memory descriptor or encoded tensor is unsupported}}
+    // expected-remark @+1 {{NPOT mixed-radix layout is not yet supported on tlx.require_layout}}
     %r = tlx.require_layout %buf : !ttg.memdesc<64x104xf32, #nvmmaR, #smemR, mutable> -> !ttg.memdesc<64x104xf32, #swzR, #smemR, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// With one warp, the 96 elements fit exactly at three per thread.
+// CHECK-LABEL: @ws_partition_1warp_tensor
+// CHECK: tt.load {{.*}} : tensor<96x!tt.ptr<f32>>
+// CHECK: tt.store {{.*}} : tensor<96x!tt.ptr<f32>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ws_partition_1warp_tensor(%pa: !tt.ptr<f32>) {
+    ttg.warp_specialize(%pa)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%pi: !tt.ptr<f32>) num_warps(1) {
+      %s = tt.splat %pi : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+      %v = tt.load %s : tensor<96x!tt.ptr<f32>>
+      tt.store %s, %v : tensor<96x!tt.ptr<f32>>
+      ttg.warp_return
+    } : (!tt.ptr<f32>) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// Outside a worker partition, the four-warp pass option wins over the module.
+// CHECK-LABEL: @module_1warp_pass_4warp_tensor
+// CHECK: tt.load {{.*}} : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store {{.*}} : tensor<128x!tt.ptr<f32>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @module_1warp_pass_4warp_tensor(%pa: !tt.ptr<f32>) {
+    // expected-remark @+1 {{NPOT tensors pad: their mixed-radix layouts take 768 registers x lanes x warps, their pow2 layouts 256}}
+    %s = tt.splat %pa : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+    %v = tt.load %s : tensor<96x!tt.ptr<f32>>
+    tt.store %s, %v : tensor<96x!tt.ptr<f32>>
+    tt.return
+  }
+}
+
+// -----
+
+// At two warps the padded tile can vectorize, even in a nested block.
+// CHECK-LABEL: @ws_partition_vector
+// CHECK: tt.load {{.*}} : tensor<128x!tt.ptr<f32>>
+// CHECK: tt.store {{.*}} : tensor<128x!tt.ptr<f32>>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ws_partition_vector(%pa: !tt.ptr<f32>, %pred: i1) {
+    ttg.warp_specialize(%pa, %pred)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%pi: !tt.ptr<f32>, %p: i1) num_warps(2) {
+      scf.if %p {
+        %i = tt.make_range {start = 0 : i32, end = 96 : i32} : tensor<96xi32>
+        %s = tt.splat %pi : !tt.ptr<f32> -> tensor<96x!tt.ptr<f32>>
+        %ptr = tt.addptr %s, %i {tt.divisibility = 16 : i32} : tensor<96x!tt.ptr<f32>>, tensor<96xi32>
+        // expected-remark @+1 {{NPOT loads and stores pad: exact takes 192 vector accesses, padded 128}}
+        %v = tt.load %ptr : tensor<96x!tt.ptr<f32>>
+        tt.store %ptr, %v : tensor<96x!tt.ptr<f32>>
+      }
+      ttg.warp_return
+    } : (!tt.ptr<f32>, i1) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// WGMMA can take this exact N at four warps, but not in a one-warp worker.
+// CHECK-LABEL: @ws_partition_dot
+// CHECK: tt.dot {{.*}} -> tensor<64x128xf32>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ws_partition_dot(%pb: !tt.ptr<f16>) {
+    ttg.warp_specialize(%pb)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%pi: !tt.ptr<f16>) num_warps(1) {
+      %a = arith.constant dense<1.0> : tensor<64x64xf16>
+      %sb = tt.splat %pi : !tt.ptr<f16> -> tensor<64x96x!tt.ptr<f16>>
+      %b = tt.load %sb : tensor<64x96x!tt.ptr<f16>>
+      %c = arith.constant dense<0.0> : tensor<64x96xf32>
+      // expected-remark @+1 {{NPOT dot is not yet supported on cuda:90: wgmma needs M a multiple of 64 and a multiple of 4 warps, got M 64 with 1 warps}}
+      %d = tt.dot %a, %b, %c : tensor<64x64xf16> * tensor<64x96xf16> -> tensor<64x96xf32>
+      ttg.warp_return
+    } : (!tt.ptr<f16>) -> ()
     tt.return
   }
 }

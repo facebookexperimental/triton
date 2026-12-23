@@ -74,6 +74,14 @@ std::optional<int> maybeLookupNumWarps(Operation *op);
 // Try to find the contextual number of warps of this block.
 std::optional<int> maybeLookupNumWarps(Block *block);
 
+// The number of replicas of the `ttg.warp_specialize` partition containing
+// this operation, or 1 outside of a partition.
+int lookupNumReplicas(Operation *op);
+
+// On an op in a replicated partition whose shared memory buffer holds one copy
+// per replica: the bytes between the replicas' copies.
+constexpr static char AttrReplicaStrideName[] = "allocation.replica_stride";
+
 // FIXME: Make this API and that of maybeLookupNumWarps consistent!
 // Utility to find the number of threads per warp
 int lookupThreadsPerWarp(OpBuilder &rewriter);
@@ -385,7 +393,7 @@ inferDotScaleCGALayoutFromOperand(CGAEncodingAttr operandCGALayout, int opIdx);
 
 SmallVector<unsigned> getCTAsPerCGA(Attribute layout);
 
-SmallVector<unsigned> getCTASplitNum(Attribute layout);
+SmallVector<unsigned> getCTASplitNum(Attribute layout, ArrayRef<int64_t> shape);
 
 // Returns the "logical" shape per CTA.
 // When shape and CTASplitNum have different number of dimensions, we assume
@@ -411,6 +419,10 @@ SmallVector<int64_t> getAllocationShapePerCTA(Type type);
 // Swizzled and rotating panels span the contiguous dim's pow2 part; a padded
 // tile gives its linear component. Otherwise sets `reason` and fails, and the
 // tile keeps its cover.
+//
+// The rank-2 path requires a single CTA. A rank-1 tile uses the cover's
+// layout if its leading offsets hold the tile, or its own linear component
+// for a padded layout.
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason = nullptr);
@@ -431,6 +443,13 @@ ArrayRef<T> dropPipeliningDim(ArrayRef<T> shape, Attribute layout) {
 int64_t getAllocationElems(Attribute layout, ArrayRef<int64_t> shape,
                            ArrayRef<int64_t> allocShape = {});
 
+// Returns the bytes of shared memory per CTA that hold numElems elements, as
+// counted by getAllocationElems. This includes padding introduced by padded
+// shared layouts. For a partitioned layout, the result is the size of one
+// partition buffer.
+int64_t getAllocationBytes(Attribute layout, int64_t numElems,
+                           unsigned elementBitWidth);
+
 // Returns whether a shared allocation holds the footprint of its layout, which
 // is built on allocShape rounded up to pow2. A tile that
 // getNpotDenseSharedLayout accepts holds it exactly.
@@ -440,12 +459,19 @@ bool holdsNpotPow2AllocShape(Attribute layout, ArrayRef<int64_t> allocShape);
 // pipeline dimension and a shared buffer's first dimension is a power of 2.
 bool hasPow2MemDescLayoutShape(Attribute layout, ArrayRef<int64_t> shape);
 
-// Returns whether the memdesc (flag on) has a shape that MemDescType::verify's
-// power-of-two test would reject, i.e. a view inside its pow2 alloc shape.
+// Returns whether the memdesc (flag on) has a shape MemDescType::verify's pow2
+// test rejects, judging the view's shape only (see isPow2ViewOfNpotAlloc).
 // The component overload is for MemDescType::verify, before the type exists.
 bool isNpotPow2AllocView(MemDescType memDescTy);
 bool isNpotPow2AllocView(Attribute layout, ArrayRef<int64_t> shape);
-// Rejects an op that reads a pow2 alloc view through a memdesc operand.
+// Returns whether a shared memdesc passing hasPow2MemDescLayoutShape views
+// an allocation that fails that test or needs mixed-radix addressing.
+// The component overload judges a slice before it is created.
+bool isPow2ViewOfNpotAlloc(MemDescType memDescTy);
+bool isPow2ViewOfNpotAlloc(Attribute layout, ArrayRef<int64_t> shape,
+                           ArrayRef<int64_t> allocShape);
+// Rejects an op that reads an NPOT layout through a memdesc operand: an NPOT
+// view, or a pow2 view of an NPOT allocation.
 LogicalResult verifyNpotPow2AllocViewOperands(Operation *op);
 
 // Verifies a pow2 alloc view once MemDescType::verify accepts its allocation.
@@ -453,6 +479,24 @@ LogicalResult
 verifyNpotPow2AllocView(function_ref<InFlightDiagnostic()> emitError,
                         Attribute layout, ArrayRef<int64_t> shape,
                         ArrayRef<int64_t> allocShape);
+
+// Whether size is a power of two or its pow2 cover reaches allocSize.
+bool npotExtentSpansAlloc(int64_t size, int64_t allocSize);
+
+// Returns why a mixed-radix access can't use the buffer, or std::nullopt. The
+// component overload is for Prefetch, which judges a slice before creating it.
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                     ArrayRef<int64_t> allocShape,
+                                     bool allowViews);
+std::optional<std::string>
+getMixedRadixBufferUnsupportedReason(MemDescType type, bool allowViews);
+// Returns why an XOR-origin access cannot address a pow2-shaped view.
+// Local loads and stores of dense NVMMA views can add the origin instead.
+std::optional<std::string>
+getRadix2AccessUnsupportedReason(Attribute layout, ArrayRef<int64_t> shape,
+                                 ArrayRef<int64_t> allocShape);
+std::optional<std::string> getRadix2AccessUnsupportedReason(MemDescType type);
 
 unsigned getNumCTAs(Attribute layout);
 
@@ -558,6 +602,10 @@ expandMatrixOrderWithBatch(llvm::ArrayRef<unsigned> o);
 // Return true if the two layouts represent the exact same mapping.
 bool areLayoutsEquivalent(ArrayRef<int64_t> shape, LayoutEncodingTrait lhs,
                           LayoutEncodingTrait rhs);
+
+// A shared encoding describes the allocation rather than the logical view.
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                        unsigned rank);
 
 // Return true if the innermost numElems are contiguous.
 bool isInnermostContiguous(MemDescType type, unsigned numElems);

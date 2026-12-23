@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -19,19 +20,23 @@ FILTERS = json.loads(PATH_FILTERS.read_text())
 
 
 @pytest.mark.parametrize("path,expected", [
-    ("lib/Dialect/Triton/Transforms/Combine.cpp", {"h100", "b200", "mi350"}),
+    ("lib/Dialect/Triton/Transforms/Combine.cpp", {"h100", "b200", "mi350", "mi300"}),
     ("third_party/nvidia/backend/compiler.py", {"h100", "b200"}),
-    ("third_party/amd/backend/compiler.py", {"mi350"}),
+    ("third_party/amd/backend/compiler.py", {"mi350", "mi300"}),
     ("third_party/tlx/ops/kernels/mm/sm100.py", {"b200"}),
     ("third_party/tlx/ops/kernels/mm/sm90.py", {"h100"}),
     ("third_party/tlx/ops/kernels/mm/gfx950.py", {"mi350"}),
-    ("python/test/unit/language/test_tlx_dot_hip_or_sm90.py", {"h100", "mi350"}),
+    ("third_party/tlx/ops/kernels/mm/gfx942.py", {"mi300"}),
+    ("python/test/unit/tlx_ops/test_example_gfx950.py", {"mi350"}),
+    ("python/test/unit/tlx_ops/test_mm_gfx942.py", {"mi300"}),
+    ("python/test/unit/tlx_ops/test_example_sm100.py", {"b200"}),
+    ("python/test/unit/language/test_tlx_dot_hip_or_sm90.py", {"h100", "mi350", "mi300"}),
     ("python/test/unit/language/test_tlx_codegen.py", {"b200"}),
     ("README.md", set()),
     ("docs/index.rst", set()),
     ("test/Triton/ops.mlir", set()),
     (".agents/skills/example/script.py", set()),
-    (".github/workflows/build.yml", {"h100", "b200", "mi350"}),
+    (".github/workflows/build.yml", {"h100", "b200", "mi350", "mi300"}),
 ])
 def test_platform_paths(path, expected):
     selected = select_platforms([path], FILTERS)
@@ -561,6 +566,25 @@ def test_cache_identity_uses_workflow_tooling_for_old_source_refs(tmp_path, monk
     assert wheel_cache.build_identity()["recipe"] != before["recipe"]
 
 
+@pytest.mark.parametrize(("repository", "sha", "valid"), [
+    ("facebookexperimental/triton", "a" * 40, True),
+    ("", "a" * 40, False),
+    ("facebookexperimental/triton", "", False),
+    ("facebookexperimental/triton", "main", False),
+])
+def test_build_requires_pinned_tooling_revision(monkeypatch, repository, sha, valid):
+    workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
+    guard, checkout = workflow["jobs"]["build"]["steps"][:2]
+    assert guard["env"]["TOOLING_REPOSITORY"] == checkout["with"]["repository"]
+    assert guard["env"]["TOOLING_SHA"] == checkout["with"]["ref"]
+    monkeypatch.setenv("TOOLING_REPOSITORY", repository)
+    monkeypatch.setenv("TOOLING_SHA", sha)
+    result = subprocess.run(["bash", "-e", "-c", guard["run"]], text=True, capture_output=True)
+    assert (result.returncode == 0) == valid
+    if not valid:
+        assert "Build tooling requires job.workflow_repository and a full job.workflow_sha" in result.stdout
+
+
 def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     workflow = yaml.load((ROOT / ".github/workflows/build.yml").read_text(), Loader=yaml.BaseLoader)
     steps = {step["name"]: step for step in workflow["jobs"]["build"]["steps"]}
@@ -588,6 +612,16 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
         "commit", "-qm", "fixture")
     sha = git(source, "rev-parse", "HEAD")
+    recipe_files = {
+        name: "# callee recipe\n"
+        for name in (".github/scripts/wheel_cache.py", ".github/workflows/build.yml")
+    }
+    for name, content in recipe_files.items():
+        (source / name).write_text(content)
+    git(source, "add", ".github")
+    git(source, "-c", "user.name=CI test", "-c", "user.email=ci@example.invalid", "-c", "commit.gpgsign=false",
+        "commit", "-qm", "callee recipe")
+    recipe_sha = git(source, "rev-parse", "HEAD")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     runner_temp = tmp_path / "runner-temp"
@@ -602,17 +636,21 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
         if not (directory / ".git").exists():
             git(directory, "init", "-q")
             git(directory, "remote", "add", "origin", str(source))
-        git(directory, "fetch", "--depth=1", "origin", sha)
         if "sparse-checkout" in settings:
+            assert settings["repository"] == "${{ job.workflow_repository }}"
+            assert settings["ref"] == "${{ job.workflow_sha }}"
+            git(directory, "fetch", "--depth=1", "origin", recipe_sha)
             assert settings["sparse-checkout-cone-mode"] == "false"
             git(directory, "config", "core.sparseCheckout", "true")
             (directory / ".git/info/sparse-checkout").write_text(settings["sparse-checkout"])
+            git(directory, "checkout", "--force", recipe_sha)
         else:
+            git(directory, "fetch", "--depth=1", "origin", sha)
             # actions/checkout@v6 disables sparse checkout, then unsets this
             # extension. Reusing a non-cone checkout reactivates its old config.
             git(directory, "sparse-checkout", "disable")
             git(directory, "config", "--local", "--unset-all", "extensions.worktreeConfig")
-        git(directory, "checkout", "--force", sha)
+            git(directory, "checkout", "--force", sha)
 
     checkout(steps["Checkout build tooling"])
     subprocess.run(["bash", "-e", "-c", steps["Preserve build tooling outside the source checkout"]["run"]],
@@ -620,8 +658,9 @@ def test_build_source_checkout_after_sparse_tooling(tmp_path, monkeypatch):
     checkout(steps["Checkout"])
     for name, content in files.items():
         assert (workspace / name).read_text() == content
-    assert (runner_temp / "wheel-ci/scripts/wheel_cache.py").read_text() == files[".github/scripts/wheel_cache.py"]
-    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == files[".github/workflows/build.yml"]
+    assert (runner_temp /
+            "wheel-ci/scripts/wheel_cache.py").read_text() == recipe_files[".github/scripts/wheel_cache.py"]
+    assert (runner_temp / "wheel-ci/workflows/build.yml").read_text() == recipe_files[".github/workflows/build.yml"]
 
 
 def test_final_check_covers_every_job():
@@ -649,7 +688,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         return yaml.load((ROOT / ".github/workflows" / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
 
     parent = workflow("gpu-tests")
-    assert sum(job.get("uses") == "./.github/workflows/build.yml" for job in parent["jobs"].values()) == 1
+    assert parent["jobs"]["build"]["uses"] == "./.github/workflows/build.yml"
     for platform in FILTERS:
         caller = parent["jobs"][platform]
         assert caller["needs"] == ["select", "build"]
@@ -660,8 +699,15 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
         for job in child["jobs"].values():
             assert job.get("uses") != "./.github/workflows/build.yml"
             for step in job.get("steps", []):
-                if step.get("name") == "Checkout":
-                    assert step["with"]["ref"] == "${{ inputs.ref }}"
+                if step.get("uses", "").startswith("actions/checkout"):
+                    # Only the commit that triggered the run executes: the checkout pins
+                    # github.sha (never a ref from inputs, CodeQL cache poisoning), and the
+                    # step before it fails unless the wheel was built from that commit.
+                    assert step["with"]["ref"] == "${{ github.sha }}"
+                    steps = job["steps"]
+                    guard = steps[steps.index(step) - 1]
+                    assert guard["env"]["WHEEL_COMMIT"] == "${{ inputs.ref }}"
+                    assert '"${WHEEL_COMMIT}" != "${GITHUB_SHA}"' in guard["run"] and "exit 1" in guard["run"]
                 if step.get("name") == "Install Triton":
                     steps = job["steps"]
                     verify = steps[steps.index(step) - 1]
@@ -684,6 +730,7 @@ def test_workflows_share_one_build_and_pin_all_checkouts():
     "third_party/nvidia/backend/compiler.py",
     "third_party/amd/backend/driver.py",
     "third_party/tlx/ops/kernels/flash_attn/gfx950.py",
+    "third_party/tlx/ops/kernels/flash_attn/gfx942.py",
     "unknown.py",
 ])
 def test_execution_dependencies_keep_full_suites_on_the_gpu(changed):
@@ -691,7 +738,8 @@ def test_execution_dependencies_keep_full_suites_on_the_gpu(changed):
     suites = json.loads(SUITES.read_text())
     plan = plan_tests(["lib/Analysis/Allocation.cpp", changed], ROOT, FILTERS, suites)
     assert plan["gpu"]["b200"]["gluon"]["files"] == ["python/test/gluon"]
-    assert plan["gpu"]["mi350"]["gluon"]["files"] == ["python/test/gluon"]
+    assert plan["gpu"]["mi350"]["gluon"]["files"] == []
+    assert plan["gpu"]["mi300"]["gluon"]["files"] == ["python/test/gluon"]
     assert plan["gpu"]["b200"]["codegen"]["files"]
 
 
@@ -699,7 +747,7 @@ def test_fixture_only_changes_do_not_skip_tests():
     from gpu_test_selection import SUITES, test_plan as plan_tests
     plan = plan_tests(["python/test/conftest.py"], ROOT, FILTERS, json.loads(SUITES.read_text()))
     for platform in plan["gpu"].values():
-        assert platform["core"]["files"] and platform["correctness"]["files"]
+        assert platform["core"]["files"]
     assert plan["gpu"]["h100"]["runtime"]["files"]
 
 
@@ -713,7 +761,7 @@ def test_execution_preserves_the_selected_expression():
         command({"files": [], "k": ""}, 1, "results.xml")
 
 
-@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 6), (["README.md"], 0)])
+@pytest.mark.parametrize("paths,gpu_jobs", [(["lib/Analysis/Allocation.cpp"], 7), (["README.md"], 0)])
 def test_run_summary_explains_actual_placement(paths, gpu_jobs):
     from gpu_test_selection import SUITES, selection_summary, test_plan as plan_tests
     plan = plan_tests(paths, ROOT, FILTERS, json.loads(SUITES.read_text()))
@@ -773,7 +821,7 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
 
     full, trace, followup = (workflow(name) for name in ('gpu-tests', 'tlx-codegen-trace', '_fast-followup'))
     assert set(full['on']) == {'pull_request', 'push', 'schedule', 'workflow_dispatch'}
-    assert full['on']['push']['branches'] == ['main']
+    assert full['on']['push']['branches'] == ['main', 'release/[0-9]+.[0-9]+.x']
     assert trace['on']['workflow_run'] == {'workflows': [full['name']], 'types': ['completed']}
     # The run the trace follows must publish the manifest the trace looks for, without adding a PR check.
     manifest = [
@@ -794,13 +842,14 @@ def test_gpu_tests_run_on_the_change_and_feed_the_codegen_trace():
         assert workflow_condition(trace['jobs']['resolve']['if'], context) == (status == 'ok')
 
 
-@pytest.mark.parametrize('skip', ['', 'h100', 'b200', 'mi350', 'b200,mi350', 'h100, b200', 'h100,b200,mi350'])
+@pytest.mark.parametrize('skip',
+                         ['', 'h100', 'b200', 'mi350', 'mi300', 'b200,mi350', 'h100, b200', 'h100,b200,mi350,mi300'])
 def test_platform_skip_variable_stops_only_named_platforms(skip):
     # GPU_CI_SKIP_PLATFORMS stops the platforms it names and leaves every other selected platform running.
     # Realistic breaks: one shared condition, or a name check that matches another platform.
     full = yaml.load((ROOT / '.github/workflows/gpu-tests.yml').read_text(), Loader=yaml.BaseLoader)
     named = {item.strip() for item in skip.split(',') if item.strip()}
-    for platform in ('h100', 'b200', 'mi350'):
+    for platform in ('h100', 'b200', 'mi350', 'mi300'):
         context = {
             'needs.select.result': 'success', 'needs.build.result': 'success', f'needs.select.outputs.{platform}':
             'true', 'vars.GPU_CI_SKIP_PLATFORMS': skip
@@ -822,7 +871,7 @@ def test_paused_platforms_stop_runs_without_repository_variables(tmp_path):
     subprocess.run([sys.executable, str(ROOT / ".github/scripts/gpu_test_selection.py")], cwd=ROOT, env=env, check=True,
                    capture_output=True, text=True)
     selected = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    for platform in ("h100", "b200", "mi350"):
+    for platform in ("h100", "b200", "mi350", "mi300"):
         assert selected[platform] == ("false" if platform in PAUSED_PLATFORMS else "true")
     assert ("PAUSED_PLATFORMS in gpu_test_selection.py skips" in summary.read_text()) == bool(PAUSED_PLATFORMS)
     assert "GPU_CI_SKIP_PLATFORMS skips" not in summary.read_text()
@@ -845,55 +894,21 @@ def test_fast_runs_only_on_manual_dispatch():
     (["README.md"], set()),
     (["test/Conversion/reduce.mlir"], set()),
     (["third_party/tlx/ops/kernels/mm/sm100.py"], {"b200"}),
-    (["third_party/amd/backend/compiler.py"], {"mi350"}),
-    (["python/triton/runtime/jit.py"], {"h100", "b200", "mi350"}),
-    ([".github/fast-test-suites.json"], {"h100", "b200", "mi350"}),
-    ([".github/actions/setup-test-env/action.yml"], {"h100", "b200", "mi350"}),
-    ([".github/actions/install-torchao/action.yml"], {"h100", "b200", "mi350"}),
-    (None, {"h100", "b200", "mi350"}),
+    (["third_party/amd/backend/compiler.py"], {"mi350", "mi300"}),
+    (["python/triton/runtime/jit.py"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/fast-test-suites.json"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/actions/setup-test-env/action.yml"], {"h100", "b200", "mi350", "mi300"}),
+    ([".github/actions/install-torchao/action.yml"], {"h100", "b200", "mi350", "mi300"}),
+    (None, {"h100", "b200", "mi350", "mi300"}),
 ])
-def test_fast_suites_preserve_affected_platform_routing(paths, expected):
-    from fast_tests import select
-    selected = select(paths, FILTERS)
+def test_fast_suites_preserve_affected_platform_routing(tmp_path, paths, expected):
+    from fast_tests import fast_plan
+    suites = {key: [f"test_{key}.py::test_base"] for key in FILTERS}
+    selected, plans = fast_plan(paths, tmp_path, FILTERS, suites, narrow=paths is not None)
     assert {key for key in FILTERS if selected[key]} == expected
     assert selected["cpu"] == selected["build"] == bool(expected)
-
-
-@pytest.mark.parametrize("path,platform,targets", [
-    ("python/test/unit/tlx_ops/test_flash_attn_gfx950.py", "mi350",
-     ["python/test/unit/tlx_ops/test_flash_attn_gfx950.py::test_flash_attn_gfx950_forward_and_backward"]),
-    ("third_party/tlx/tutorials/blackwell_gemm_clc.py", "b200",
-     ["third_party/tlx/tutorials/testing/test_correctness.py::test_blackwell_gemm_clc"]),
-    ("python/test/unit/tlx_ops/test_mm_sm100.py", "b200", [
-        "python/test/unit/tlx_ops/test_mm_sm100.py::test_kernel_legacy_positional_launch_matches_reference",
-        "python/test/unit/tlx_ops/test_mm_sm100.py::test_npot_block_n_matches_reference"
-    ]),
-])
-def test_fast_pr_selects_corresponding_critical_tests(path, platform, targets):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    selected, plans = fast_plan([path], ROOT, FILTERS, suites, True)
-    assert {key for key in FILTERS if selected[key]} == {platform}
-    assert plans[platform]["baseline"] == suites[platform]
-    assert any(group["file"] == targets[0].split("::", 1)[0] for group in plans[platform]["touched"])
-
-
-@pytest.mark.parametrize("paths,narrow", [
-    (["python/triton/runtime/jit.py"], True),
-    (["python/test/unit/tlx_ops/conftest.py"], True),
-    (["python/test/unit/tlx_ops/test_addmm_sm100.py"], True),
-    ([
-        "third_party/tlx/tutorials/testing/test_correctness_autows.py",
-        "third_party/tlx/tutorials/blackwell_gemm_clc.py"
-    ], True),
-    (["python/test/unit/tlx_ops/test_addmm_sm100.py", "third_party/tlx/tutorials/blackwell_gemm_clc.py"], True),
-    (["python/test/unit/tlx_ops/test_flash_attn_sm100.py"], False),
-])
-def test_fast_shared_unknown_and_manual_changes_retain_critical_coverage(paths, narrow):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    selected, plans = fast_plan(paths, ROOT, FILTERS, suites, narrow)
-    assert selected["b200"] and plans["b200"]["baseline"] == suites["b200"]
+    for key in FILTERS:
+        assert plans[key]["baseline"] == (suites[key] if key in expected else [])
 
 
 @pytest.mark.parametrize("content", [
@@ -919,31 +934,29 @@ def test_fast_suite_accepts_passing_parameterized_evidence(tmp_path):
     assert verify_evidence(["tests/smoke.py::test_required"], path) == 2
 
 
-@pytest.mark.parametrize("kernel,platform", [
-    ("third_party/tlx/ops/kernels/flash_attn_mxfp8/gfx950_train.py", "mi350"),
-    ("third_party/tlx/ops/kernels/flash_attn_mxfp8/sm100.py", "b200"),
-])
-def test_fast_baseline_unions_touched_tests_outside_the_baseline(kernel, platform):
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    _, plans = fast_plan([kernel], ROOT, FILTERS, suites, True)
-    plan = plans[platform]
-    file = f"python/test/unit/tlx_ops/test_flash_attn_mxfp8_{'gfx950' if platform == 'mi350' else 'sm100'}.py"
-    assert all(target.split("::", 1)[0] != file for target in suites[platform])
-    assert plan["baseline"] == suites[platform]
-    assert {group["file"] for group in plan["touched"]} == {file, "python/test/unit/tlx_ops/test_invariance_api.py"}
-    _, mixed = fast_plan(["lib/Analysis/Allocation.cpp", kernel], ROOT, FILTERS, suites, True)
-    assert mixed[platform]["touched"] == plan["touched"]
-    assert all(mixed[key]["baseline"] == suites[key] for key in FILTERS)
+def test_fast_plan_adds_only_compatible_kernel_tests(tmp_path):
+    from fast_tests import fast_plan
+    ops = tmp_path / "third_party/tlx/ops"
+    ops.mkdir(parents=True)
+    (ops / "_catalog.py").write_text('OpSpec(op="sample", impl="triton.tlx.ops.kernels.demo.shared:run")\n')
+    tests = "python/test/unit/tlx_ops"
+    (tmp_path / tests).mkdir(parents=True)
+    (tmp_path / tests / "test_base.py").write_text("def test_base(): pass\n")
+    (tmp_path / tests / "test_unrelated.py").write_text("from triton.tlx.ops import other\ndef test_other(): other()\n")
+    public = f"{tests}/test_api_gfx950.py"
+    direct = f"{tests}/test_kernel_gfx950.py"
+    (tmp_path / public).write_text("from triton.tlx.ops import sample\ndef test_api(): sample()\n")
+    (tmp_path / direct).write_text("from triton.tlx.ops.kernels.demo.shared import run\ndef test_kernel(): run()\n")
+    filters = {"mi350": ["**"], "b200": ["**", "!**/*_gfx950.py"]}
+    suites = {key: [f"{tests}/test_base.py::test_base"] for key in filters}
 
-
-def test_fast_shared_kernel_mapping_uses_its_supported_platform():
-    from fast_tests import fast_plan, SUITES
-    suites = json.loads(SUITES.read_text())
-    _, plans = fast_plan(["third_party/tlx/ops/kernels/bmm/gfx950_torch.py"], ROOT, FILTERS, suites, True)
-    assert all(not plans[platform]["unmapped"] for platform in FILTERS)
-    assert any(group["file"].endswith("test_torchtlx_bmm_gfx950.py") for group in plans["mi350"]["touched"])
-    assert not plans["h100"]["touched"] and not plans["b200"]["touched"]
+    kernel = "third_party/tlx/ops/kernels/demo/shared.py"
+    for paths in ([kernel], [kernel, "lib/shared.cpp"]):
+        _, plans = fast_plan(paths, tmp_path, filters, suites, narrow=True)
+        assert all(plans[key]["baseline"] == suites[key] for key in filters)
+        assert {group["file"] for group in plans["mi350"]["touched"]} == {public, direct}
+        assert not plans["b200"]["touched"]
+        assert not any(plan["unmapped"] for plan in plans.values())
 
 
 def test_fast_shared_data_deleted_and_helper_inputs_keep_baseline(tmp_path):
@@ -1116,9 +1129,10 @@ def test_touched(value):
     import sys
     needs = {
         "select": {
-            "outputs":
-            {platform: "true" if platform == "b200" else "false"
-             for platform in ("h100", "b200", "mi350", "cpu")}
+            "outputs": {
+                platform: "true" if platform == "b200" else "false"
+                for platform in ("h100", "b200", "mi350", "mi300", "cpu")
+            }
         }
     }
     verified = subprocess.run(
@@ -1170,7 +1184,7 @@ def test_fast_collection_cannot_silently_remove_a_touched_function(tmp_path, tes
 
 
 @pytest.mark.parametrize("event_name,requested,expected", [
-    ("workflow_dispatch", "h100,mi350,cpu", ("h100", "mi350", "cpu")),
+    ("workflow_dispatch", "h100,mi350,mi300,cpu", ("h100", "mi350", "mi300", "cpu")),
     ("workflow_dispatch", " b200, b200 ", ("b200", )),
     ("workflow_dispatch", "cpu", ("cpu", )),
     ("workflow_dispatch", "", None),
@@ -1193,7 +1207,7 @@ def test_manual_platform_allowlist_rejects_invalid_names(requested):
 
 
 @pytest.mark.parametrize("script", ["fast_tests.py", "gpu_test_selection.py"])
-@pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu"])
+@pytest.mark.parametrize("requested", ["h100,mi350,cpu", "b200", "cpu", "mi300"])
 def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, requested):
     outputs = []
     for index, platforms in enumerate(("", requested)):
@@ -1215,7 +1229,8 @@ def test_manual_platform_allowlist_preserves_requested_work(tmp_path, script, re
             assert "Other platforms are not covered" in summary.read_text()
     normal, limited = outputs
     assert normal['b200'] == limited['b200'] == 'false'
-    workers = ("h100", "b200", "mi350", "cpu") if script == "fast_tests.py" else ("h100", "b200", "mi350")
+    workers = ("h100", "b200", "mi350", "mi300", "cpu") if script == "fast_tests.py" else ("h100", "b200", "mi350",
+                                                                                           "mi300")
     for platform in workers:
         plan = json.loads(limited[f"{platform}_plan"])
         if platform in requested.split(","):
@@ -1278,3 +1293,27 @@ def test_only_pull_requests_stop_at_the_first_failure(monkeypatch, event, stops)
     monkeypatch.setenv("GITHUB_EVENT_NAME", event)
     run_selected_tests.main()
     assert ("--maxfail=1" in calls[0]) == stops
+
+
+def render(text, context):
+    """A workflow string with its ${{ }} expressions evaluated (github context names, literals, &&, ||)."""
+
+    def evaluate(expression):
+        expression = re.sub(r"\bgithub\.[\w.]+", lambda match: repr(context[match.group()]), expression)
+        expression = expression.replace("&&", " and ").replace("||", " or ")
+        return eval(expression, {"__builtins__": {}})
+
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate(match.group(1))), text, flags=re.S)
+
+
+def test_closing_a_pr_cancels_its_gpu_tests_run():
+    # A closed PR's run would keep its place in the GPU queues to test a change that has either landed, so main's runs
+    # test it, or been dropped. The close run joins the PR's concurrency group in gpu-tests.yml, which cancels that run.
+    # Realistic breaks: the two groups drifting apart, the close run joining the group without cancelling, or a switch
+    # to pull_request_target, which GitHub does not start in this public repository.
+    cancel = yaml.load((ROOT / ".github/workflows/gpu-tests-cancel-on-close.yml").read_text(), Loader=yaml.BaseLoader)
+    full = yaml.load((ROOT / ".github/workflows/gpu-tests.yml").read_text(), Loader=yaml.BaseLoader)
+    assert cancel["on"] == {"pull_request": {"types": ["closed"]}}
+    context = {"github.event.pull_request.number": "123", "github.run_id": "9"}
+    assert render(cancel["concurrency"]["group"], context) == render(full["concurrency"]["group"], context)
+    assert cancel["concurrency"]["cancel-in-progress"] == "true"
