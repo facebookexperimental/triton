@@ -3411,6 +3411,21 @@ def test_amd_regalloc_codegen_options_are_cache_keyed():
     ]
 
 
+def test_amd_combine_ds_read_b64_is_cache_keyed_and_validated():
+    baseline = amd_compiler.HIPOptions(arch="gfx950")
+    split = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=False)
+    combined = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=True)
+
+    # Unset keeps the LLVM default and passes no flag at all.
+    assert baseline.combine_ds_read_b64 is None
+    assert amd_compiler._get_codegen_flags(baseline) == []
+    assert amd_compiler._get_codegen_flags(split) == ["amdgpu-combine-ds-read-b64=false"]
+    assert amd_compiler._get_codegen_flags(combined) == ["amdgpu-combine-ds-read-b64=true"]
+    assert len({baseline.hash(), split.hash(), combined.hash()}) == 3
+    with pytest.raises(ValueError, match="combine_ds_read_b64 must be a bool or None"):
+        amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=0)
+
+
 def test_amd_sched_group_barrier_options_are_cache_keyed_and_validated():
     baseline = amd_compiler.HIPOptions(arch="gfx950")
     tuned = amd_compiler.HIPOptions(
