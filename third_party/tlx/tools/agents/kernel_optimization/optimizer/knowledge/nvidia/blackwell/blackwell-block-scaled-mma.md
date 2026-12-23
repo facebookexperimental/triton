@@ -10,7 +10,7 @@ Triton-track unification: `fp8_gemm_scaling_recipes` owns the per-tensor/per-row
 
 ## Quantize Host-Side Into the Preshuffled Scale Layout
 
-Quantize each operand to fp8 with per-block E8M0 scales, then reshape scales to the TMA-preshuffled 5D layout `[batch, REP_outer, REP_HEAD, 2, 256]`:
+Quantize each operand per format — mxfp8 uses E8M0 scales per 32 elements; NVFP4 data is e2m1 with block-16 scales (typically E4M3FN) — then reshape scales to the TMA-preshuffled 5D layout `[batch, REP_outer, REP_HEAD, 2, 256]`:
 
 ```python
 B = (rows + 127) // 128
@@ -25,7 +25,7 @@ Build TMA descriptors for data and scales; size scale tiles in-kernel from `VEC_
 Allocate SMEM landing buffers `(1, REP, REP_HEAD, 2, 256)` uint8 plus TMEM staging `(rows, SCALE_BYTES // rows)` next to the fp32 TMEM accumulator, then replace the dequant-then-plain-MMA sequence:
 
 ```python
-A_FMT = tlx.get_fp8_format_name(tlx.dtype_of(a_ptr))   # "e4m3" | "e5m2" | "e2m1"
+A_FMT = tlx.get_fp8_format_name(tlx.dtype_of(a_ptr))   # "e4m3" | "e5m2" only; pass literal "e2m1" for FP4
 B_FMT = tlx.get_fp8_format_name(tlx.dtype_of(b_ptr))
 tlx.tmem_copy(a_scale_smem[buf], a_scale_tmem[0])      # (smem_src, tmem_dst)
 tlx.tmem_copy(b_scale_smem[buf], b_scale_tmem[0])
@@ -34,7 +34,7 @@ tlx.async_dot_scaled(a_fp8, b_fp8, acc,
                      use_acc=(k > 0), mBarriers=[dot_bar])
 ```
 
-Feed the fp8 bytes directly — delete the bf16 dequant tile and its SMEM store. B must be SMEM (A may be SMEM or TMEM); derive format strings from the pointer dtype, never hard-code them. MMA minimums: `M >= 64`, `K >= 16`, `N >= 32`. For the 2-SM variant pass `two_ctas=True` (see `blackwell-2cta-gemm.md`); staged scale buffers compete with the accumulator for TMEM columns — see `overlapping-tmem-accumulators.md` for column accounting, not repeated here.
+Feed the fp8 bytes directly — delete the bf16 dequant tile and its SMEM store. B must be SMEM (A may be SMEM or TMEM); derive format strings from the pointer dtype, never hard-code them. MMA minimums: `M == 128` (or `M == 64` with a 64-row accumulator under 2-CTA), `K >= 16`, `N` a multiple of 8 in [8, 256]. For the 2-SM variant pass `two_ctas=True` (see `blackwell-2cta-gemm.md`); staged scale buffers compete with the accumulator for TMEM columns — see `overlapping-tmem-accumulators.md` for column accounting, not repeated here.
 
 ## Avoid the Block-Scaled Failure Modes
 
@@ -46,4 +46,4 @@ Feed the fp8 bytes directly — delete the bf16 dequant tile and its SMEM store.
 
 ## Validate the Fold-In
 
-Verify the preshuffled layout arithmetic against the canonical mxfp8 tutorial for the exact tile shape before trusting numerics (mechanism transcribed, not GPU-validated at authoring). Check output at workload tolerance across tiles and K-tails, confirm the bf16 operand footprint is gone, and re-run NCU: the dequant ALU must vanish and tensor-pipe utilization must rise. Promotion requires a stable end-to-end win.
+Verify the preshuffled layout arithmetic against the canonical reference (`ops/kernels/mm_mxfp8/sm100.py`, the `_scale_5d` reshape) for the exact tile shape before trusting numerics (mechanism transcribed, not GPU-validated at authoring). Check output at workload tolerance across tiles and K-tails, confirm the bf16 operand footprint is gone, and re-run NCU: the dequant ALU must vanish and tensor-pipe utilization must rise. Promotion requires a stable end-to-end win.
