@@ -382,3 +382,17 @@ def test_grouped_gemm_mxfp8_gfx950_invalid_split_values_trap_in_subprocess(split
         assert "exited with code" in str(error)
         return
     assert result.exc is not None, f"expected a device trap; driver stderr:\n{result.driver_stderr_output}"
+
+
+@pytest.mark.parametrize("operand", [1, 3], ids=["x_scale", "w_scale"])
+def test_grouped_gemm_mxfp8_gfx950_rejects_strided_natural_scales(operand):
+    # The generic tile reads natural scales in place as adjacent bytes. A
+    # transposed scale with the right shape and numel must not reach it.
+    inputs, _ = _make_numerical_inputs((128, 128), n=256, k=256)
+    scale = inputs[operand]
+    shape = scale.shape
+    strided = torch.empty(shape[:-2] + (shape[-1], shape[-2]), dtype=scale.dtype, device=scale.device).transpose(-1, -2)
+    assert strided.shape == scale.shape and not strided.is_contiguous()
+    inputs = tuple(strided if index == operand else value for index, value in enumerate(inputs))
+    with pytest.raises(ValueError, match="must be contiguous"):
+        _call_backend(inputs, _GENERIC)
