@@ -121,8 +121,22 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
 
     if (Operation *bufferDef = buffer.getDefiningOp();
         bufferDef && bufferDef->getBlock() == load->getBlock() &&
-        load->isBeforeInBlock(bufferDef))
-      bufferDef->moveBefore(load);
+        load->isBeforeInBlock(bufferDef)) {
+      bool defMovable = llvm::all_of(bufferDef->getOperands(), [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        return !def || def->getBlock() != load->getBlock() ||
+               def->isBeforeInBlock(load);
+      });
+      // The destination's operands are computed after the load: issue the
+      // copy at the store rather than hoisting their chain.
+      if (defMovable)
+        bufferDef->moveBefore(load);
+      else if (soleStore && soleStore->getBlock() == load->getBlock())
+        builder.setInsertionPoint(soleStore);
+      else
+        return load.emitError(
+            "descriptor load destination is defined after the load");
+    }
 
     uint32_t txCount =
         ttng::getDescriptorLoadBytes(cast<ttg::MemDescType>(buffer.getType()));
