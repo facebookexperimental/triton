@@ -75,11 +75,14 @@ static Value createDsReadTr(Operation *op, RewriterBase &rewriter, Location loc,
   case ISAFamily::CDNA4: {
     Value dsReadTr;
     if (logicalBitWidth == 16)
-      dsReadTr = ROCDL::ds_read_tr16_b64::create(rewriter, loc, vTy, vecAddr);
+      dsReadTr = ROCDL::ds_read_tr16_b64::create(
+          rewriter, loc, vTy, vecAddr, ROCDL::ds_read_tr16_b64::Properties{});
     else if (logicalBitWidth == 8)
-      dsReadTr = ROCDL::ds_read_tr8_b64::create(rewriter, loc, vTyI32, vecAddr);
+      dsReadTr = ROCDL::ds_read_tr8_b64::create(
+          rewriter, loc, vTyI32, vecAddr, ROCDL::ds_read_tr8_b64::Properties{});
     else if (logicalBitWidth == 4)
-      dsReadTr = ROCDL::ds_read_tr4_b64::create(rewriter, loc, vTyI32, vecAddr);
+      dsReadTr = ROCDL::ds_read_tr4_b64::create(
+          rewriter, loc, vTyI32, vecAddr, ROCDL::ds_read_tr4_b64::Properties{});
     else
       return {};
     AMD::addLocalLoadNoAliasScope(
@@ -223,6 +226,115 @@ LogicalResult lowerDsReadTr(
   assert(addrToOffset.getInDimSizeLog2(kAddr) >= 3 &&
          addrToOffset.getInDimSizeLog2(kAddr) <= 6);
 
+  if (isPartitioned) {
+    // A transposing load reads one contiguous chunk per issuing lane and
+    // shuffles the elements across lanes, so the lane that provides an address
+    // is generally not the lane that receives the data. `fullTile` maps
+    // destination (register, lane) to source (contiguous offset, issuing lane),
+    // the latter named `addr`. Its inverse therefore tells which destination
+    // elements each issuing lane reads, and composing it with `partitionLayout`
+    // gives their partitions.
+    //
+    // Example: ds_load_tr8_b64 on CDNA5 (gfx1250), from the test
+    // `ds_transpose_partitioned_remaps_lane` in ds_transpose_cdna5.mlir.
+    //
+    //   fullTile:
+    //     - lane=1 -> (1, 0)
+    //       lane=2 -> (2, 0)
+    //       lane=4 -> (4, 0)
+    //       lane=8 -> (0, 4)
+    //       lane=16 -> (0, 16)
+    //     - register=1 -> (0, 1)
+    //       register=2 -> (0, 2)
+    //       register=4 -> (0, 8)
+    //     where out dims are: [offset (size 8), addr (size 32)]
+    //
+    // `addr` identifies the issuing lane, and `offset` counts the contiguous
+    // 8-bit elements it reads. The full inverse gives the destination lane,
+    // register, and warp in that order. The warp is zero within this tile:
+    //
+    //   fullTile.invert():
+    //     - offset=1 -> (1, 0, 0)
+    //       offset=2 -> (2, 0, 0)
+    //       offset=4 -> (4, 0, 0)
+    //     - addr=1 -> (0, 1, 0)
+    //       addr=2 -> (0, 2, 0)
+    //       addr=4 -> (8, 0, 0)
+    //       addr=8 -> (0, 4, 0)
+    //       addr=16 -> (16, 0, 0)
+    //     where out dims are:
+    //       [lane (size 32), register (size 8), warp (size 1)]
+    //
+    // For this test, partitionLayout chooses the partition from the
+    // destination-lane basis `lane=8`:
+    //
+    //     - register=1 -> (0)
+    //       ...
+    //       register=32 -> (0)
+    //     - lane=1 -> (0)
+    //       lane=2 -> (0)
+    //       lane=4 -> (0)
+    //       lane=8 -> (1)
+    //       lane=16 -> (0)
+    //     - warp=1 -> (0)
+    //       warp=2 -> (0)
+    //     where out dims are: [partition (size 2)]
+    //
+    // Querying this with the runtime issuing lane asks for the partition of the
+    // wrong destination lane. Composing the full inverse with partitionLayout
+    // expresses the partition in terms of the issuing lane and contiguous
+    // offset:
+    //
+    //   sourceToPartition = fullTile.invert().compose(partitionLayout):
+    //     - offset=1 -> (0)
+    //       offset=2 -> (0)
+    //       offset=4 -> (0)
+    //     - addr=1 -> (0)
+    //       addr=2 -> (0)
+    //       addr=4 -> (1)
+    //       addr=8 -> (0)
+    //       addr=16 -> (0)
+    //     where out dims are: [partition (size 2)]
+    //
+    // All offset bases contribute zero, so each issuing lane's entire
+    // contiguous read belongs to one partition. A nonzero offset contribution
+    // would require multiple partitions within that read, which this lowering
+    // must reject.
+    //
+    // Use the addr bases for runtime issuing-lane queries, preserving the
+    // original register and warp contributions.
+    // Destination basis `lane=8` is reached from source basis `addr=4`, so each
+    // issuing lane selects the LDS base expected by the destinations of its
+    // data. For example, issuing lane 4 supplies destination lanes 8-15, which
+    // require partition 1. Querying the original partitionLayout with lane=4
+    // gives 0.
+    //
+    // Partition selection can also depend on a destination-register bit.
+    // For ds_load_tr16_b128 on CDNA5, destination-register bit 0 corresponds
+    // to issuing-lane bit 0. If that register bit selects the partition,
+    // issuing-lane bit 0 selects the LDS base.
+    // The partition stays constant across each issuing lane's contiguous read.
+    //
+    // See ds_transpose_partitioned_register_varying in
+    // ds_transpose_cdna5.mlir.
+    //
+    // For packed fp4, `fullTile` is expressed in nibble coordinates, so this
+    // must run before the nibble basis is dropped below.
+    auto sourceToPartition = fullTile.invert().compose(partitionLayout);
+    if (!sourceToPartition.sublayoutIsZero({kOffset}, {kPartition}))
+      return failure();
+
+    // The partition is queried with the issuing lane, and with register
+    // indices that are multiples of `elemsPerInstr`. The register bits within
+    // one instruction are therefore never queried directly; they select the
+    // partition through the remapped lane bases.
+    auto partitionBases = partitionLayout.getBases();
+    partitionBases[kLane] = sourceToPartition.getBases().lookup(kAddr);
+    partitionLayout =
+        LinearLayout(std::move(partitionBases), partitionLayout.getOutDims(),
+                     /*requireSurjective=*/false);
+  }
+
   // ds_read_tr* shuffles data across lanes so the lane issuing the load
   // matches the kAddr decomposition of fullTile. Using addrToOffset's
   // kAddr bases as the kLane bases of this layout lets us use laneId
@@ -272,96 +384,8 @@ LogicalResult lowerDsReadTr(
       actionAdditiveStrides(reps, addrLayout, maskSpanAffineOffset,
                             /*maskSpanBlocks=*/0, elemsPerInstr);
   reps = permStrides.apply(reps);
-  if (isPartitioned) {
+  if (isPartitioned)
     partitionLayout = permStrides.apply(partitionLayout);
-
-    // One ds_read_tr* instruction produces `elemsPerInstr` consecutive
-    // physical values along kReg from a single LDS base pointer. We only
-    // select a partition once per instruction, so all of those register
-    // positions must map to the same partition. For a LinearLayout that holds
-    // iff the low log2(elemsPerInstr) register bases contribute 0 to
-    // kPartition. Bail out if not, so a generic lowering can take over.
-    for (unsigned pos = 0; pos < llvm::Log2_32(elemsPerInstr); ++pos) {
-      if (partitionLayout.getBasis(kReg, pos, kPartition) != 0)
-        return failure();
-    }
-
-    // partitionLayout's kLane is the destination lane which is the lane that
-    // owns the loaded data in the destination tensor. The laneId is the
-    // source lane issuing the load. For ds_read_tr* the hardware shuffles
-    // data across lanes, so the two differ: we need to remap.
-    //
-    // Example: ds_load_tr8_b64 on CDNA5, from the test
-    // `ds_transpose_partitioned_remaps_lane`.
-    //
-    //  fullTile:
-    //   - lane=1 -> (1, 0)
-    //     lane=2 -> (2, 0)
-    //     lane=4 -> (4, 0)
-    //     lane=8 -> (0, 4)
-    //     lane=16 -> (0, 16)
-    //   - register=1 -> (0, 1)
-    //     register=2 -> (0, 2)
-    //     register=4 -> (0, 8)
-    //   where out dims are: [offset (size 8), addr (size 32)]
-    //
-    // `addr` is the non-contiguous part of the source lane's access.
-    // `lane` in the inverse tile is the destination lane after the hardware
-    // transpose. `fullTile.invert().sublayout({kAddr}, {kLane})` gives:
-    //
-    //   - addr=1 -> (0)
-    //     addr=2 -> (0)
-    //     addr=4 -> (8)
-    //     addr=8 -> (0)
-    //     addr=16 -> (16)
-    //   where out dims are: [lane (size 32)]
-    //
-    // Then rename the input dimension from `addr` to `lane` so the map can
-    // compose with partitionLayout.
-    //
-    // For this test, partitionLayout would choose the partition from the
-    // destination-lane basis `lane=8`:
-    //
-    //   - register=1 -> (0)
-    //     ...
-    //     register=32 -> (0)
-    //   - lane=1 -> (0)
-    //     lane=2 -> (0)
-    //     lane=4 -> (0)
-    //     lane=8 -> (1)
-    //     lane=16 -> (0)
-    //   - warp=1 -> (0)
-    //     warp=2 -> (0)
-    //   where out dims are: [partition (size 2)]
-    //
-    // Querying this with the runtime source lane asks for the partition of
-    // the wrong lane. Composing with laneRemap rewrites the partition basis
-    // through the transpose:
-    //
-    //   - register=1 -> (0)
-    //     ...
-    //     register=32 -> (0)
-    //   - lane=1 -> (0)
-    //     lane=2 -> (0)
-    //     lane=4 -> (1)
-    //     lane=8 -> (0)
-    //     lane=16 -> (0)
-    //   - warp=1 -> (0)
-    //     warp=2 -> (0)
-    //   where out dims are: [partition (size 2)]
-    //
-    // Destination basis `lane=8` is reached from source basis `addr=4`, so
-    // each source lane selects the LDS base expected by its destination lane.
-
-    auto regIdentity = LinearLayout::identity1D(
-        partitionLayout.getInDimSize(kReg), kReg, kReg);
-    auto srcToDstLaneMap =
-        fullTile.invert().sublayout({kAddr}, {kLane}).renameInDim(kAddr, kLane);
-    auto warpIdentity = LinearLayout::identity1D(
-        partitionLayout.getInDimSize(kWarp), kWarp, kWarp);
-    auto laneRemap = regIdentity * srcToDstLaneMap * warpIdentity;
-    partitionLayout = laneRemap.compose(partitionLayout);
-  }
 
   // Perform computation in bytes, LLVM optimises this better
   auto i8Tile =
@@ -461,9 +485,11 @@ public:
   TransLocalLoadOpConversion(
       const LLVMTypeConverter &converter, const AMD::TargetInfo &targetInfo,
       PatternBenefit benefit,
-      std::shared_ptr<DistributedCoordinateGroups> coordinateGroups)
+      std::shared_ptr<DistributedCoordinateGroups> coordinateGroups,
+      const AMD::MemDescBaseAlignments &memDescBaseAlignments)
       : ConvertOpToLLVMPattern<OpTy>(converter, benefit),
-        targetInfo(targetInfo), coordinateGroups(std::move(coordinateGroups)) {}
+        targetInfo(targetInfo), coordinateGroups(std::move(coordinateGroups)),
+        memDescBaseAlignments(memDescBaseAlignments) {}
   using OpAdaptor = typename OpTy::Adaptor;
 
   LogicalResult
@@ -498,10 +524,23 @@ public:
 
     auto dstLL = triton::gpu::toLinearLayout(dstTy);
     LinearLayout sharedLL = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
+    // `sharedLL` describes the backing allocation (one partition of it, for a
+    // partitioned layout), not just this view. Every unpadded offset the load
+    // can form, subview offset included, is below this span.
+    int32_t allocOffsetSpan = sharedLL.getInDimSize(str_attr("offset"));
     // A mixed-radix read is one radix-2 read per odd register value o,
     // starting at LDS element slabOffsets[o].
     SmallVector<int32_t> slabOffsets = {0};
     std::optional<LinearLayout> slabCvt;
+    if (dstLL.isRadix2()) {
+      if (std::optional<std::string> reason =
+              triton::gpu::getRadix2AccessUnsupportedReason(srcTy)) {
+        // A generic local_load can add the origin; an LDS transpose cannot.
+        if constexpr (isPackedTransposed)
+          return op.emitError(*reason);
+        return failure();
+      }
+    }
     if (!dstLL.isRadix2()) {
       std::string reason;
       FailureOr<LinearLayout> cvt =
@@ -562,12 +601,35 @@ public:
       return failure();
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    bool paddingRejectsEveryInst = true;
     for (const auto &ldsParams : ldsParamsVec) {
-      if (triton::gpu::isPaddedEncoding(srcTy.getEncoding()) &&
-          triton::gpu::getMinInterval(srcTy.getEncoding()) <
-              ldsParams.instBitWidth / bitWidth) {
-        continue;
+      // Each lane reads instBitWidth contiguous bits, which must not straddle
+      // a padding and must stay aligned to instBitWidth: every padding amount
+      // that can reach an accessed address has to be a multiple of
+      // instBitWidth. A pad first inserted at or past the end of the backing
+      // allocation adds zero to the offsets formed here, but the view that
+      // produced this descriptor may already have folded it into the base:
+      // memdesc_index of a later buffer does exactly that. Ignore such a pad
+      // only when the analysis proved the incoming base aligned. Loads the
+      // analysis never saw, including ones conversion creates, get no proof.
+      if (auto padded = triton::gpu::getPaddedEncoding(srcTy.getEncoding())) {
+        auto found = memDescBaseAlignments.find(op.getOperation());
+        int64_t baseAlignment =
+            found == memDescBaseAlignments.end() ? 1 : found->second;
+        auto incompatible = [&](auto intervalAndPadding) {
+          auto [interval, padding] = intervalAndPadding;
+          if (interval >= ldsParams.instBitWidth / bitWidth &&
+              (padding * bitWidth) % ldsParams.instBitWidth == 0)
+            return false;
+          return interval < static_cast<unsigned>(allocOffsetSpan) ||
+                 baseAlignment % (ldsParams.instBitWidth / 8) != 0;
+        };
+        if (llvm::any_of(
+                llvm::zip_equal(padded.getIntervals(), padded.getPaddings()),
+                incompatible))
+          continue;
       }
+      paddingRejectsEveryInst = false;
 
       SmallVector<Value> values;
       LogicalResult result = success();
@@ -596,12 +658,21 @@ public:
       rewriter.replaceOp(op, value);
       return success();
     }
+    // local_load falls back to the generic lowering, but the packed load has
+    // no other lowering, so say why it can't use ds_read_tr.
+    if constexpr (isPackedTransposed) {
+      if (paddingRejectsEveryInst)
+        return op.emitError(
+            "padded shared layout can split or misalign a ds_read_tr chunk, "
+            "and amdg.local_load_packed_transposed has no fallback lowering");
+    }
     return failure();
   }
 
 private:
   const AMD::TargetInfo &targetInfo;
   std::shared_ptr<DistributedCoordinateGroups> coordinateGroups;
+  const AMD::MemDescBaseAlignments &memDescBaseAlignments;
 };
 
 struct LocalAtomicScatterRMWOpConversion
@@ -2646,15 +2717,18 @@ void mlir::triton::AMD::populateMemoryOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     const TargetInfo &targetInfo, PatternBenefit benefit,
     std::shared_ptr<DistributedCoordinateGroups> coordinateGroups,
-    ScheduledMfmaLoweringState &scheduledMfmaState) {
+    ScheduledMfmaLoweringState &scheduledMfmaState,
+    const MemDescBaseAlignments &memDescBaseAlignments) {
   PatternBenefit transBenefit = PatternBenefit(benefit.getBenefit() + 1);
   PatternBenefit barrierBenefit = PatternBenefit(benefit.getBenefit() + 1);
 
   patterns.add<TransLocalLoadOpConversion<triton::gpu::LocalLoadOp>>(
-      typeConverter, targetInfo, transBenefit, coordinateGroups);
+      typeConverter, targetInfo, transBenefit, coordinateGroups,
+      memDescBaseAlignments);
   patterns.add<
       TransLocalLoadOpConversion<triton::amdgpu::LocalLoadPackedTransposedOp>>(
-      typeConverter, targetInfo, benefit, coordinateGroups);
+      typeConverter, targetInfo, benefit, coordinateGroups,
+      memDescBaseAlignments);
   patterns.add<LocalAtomicScatterRMWOpConversion>(typeConverter, targetInfo,
                                                   benefit.getBenefit() + 1);
   patterns.add<RematerializedRangeOpConversion>(typeConverter, targetInfo,

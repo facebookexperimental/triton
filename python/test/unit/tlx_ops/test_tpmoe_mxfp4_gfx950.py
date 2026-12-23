@@ -23,7 +23,8 @@ from triton.tlx.ops import InvalidInput
 from triton.tlx.ops._catalog import CATALOG
 import triton.language.extra.tlx as tlx
 from triton.tlx.ops.kernels.collectives.all_reduce.gfx950 import clock
-from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950 import (ROW_CAP, _mids_quant, _peek, _respin, _routing)
+from triton.tlx.ops.kernels.collectives.fused.tpmoe_mxfp4.gfx950 import (ROW_CAP, _early, _mids_quant, _peek, _respin,
+                                                                         _routing)
 
 _SPAWN_TIMEOUT_SECONDS = 1800
 H = 4096
@@ -253,6 +254,77 @@ def test_routing_tables(T, order):
             want = act
             assert n_act.tolist() == [act.numel(), 0, 0, over]
         assert torch.equal(tab[S_PAD + 4 * E:S_PAD + 4 * E + want.numel()], want)
+
+
+@triton.jit
+def _early_routing_kernel(IDS, TAB_OUT, N_ACT, EJ, S, NE, E: tl.constexpr, S_PAD: tl.constexpr, TAB: tl.constexpr,
+                          ORDER: tl.constexpr, COUNT: tl.constexpr, NJ: tl.constexpr):
+    s = tl.arange(0, S_PAD)
+    ids = tl.load(IDS + s, mask=s < S, other=E)
+    ids = tl.where((ids < 0) | (ids >= E), E, ids)
+    act = tlx.local_alloc((2 * E, ), tl.int32, 1)[0]
+    for j in tl.static_range(NJ):
+        e_j, e_thr, n_all = _early(ids, act, j, NE, E)
+        tl.store(EJ + j, e_j)
+    ne = tl.minimum(NE, n_all)
+    tab = tlx.local_alloc((TAB, ), tl.int32, 1)[0]
+    n_act, n_long, n_hot, over = _routing(ids, tab, E, S_PAD, ORDER, COUNT, act, e_thr, ne)
+    tl.store(TAB_OUT + tl.arange(0, TAB), tlx.local_load(tab))
+    tl.store(N_ACT, n_act)
+    tl.store(N_ACT + 1, n_long)
+    tl.store(N_ACT + 2, n_hot)
+    tl.store(N_ACT + 3, n_all)
+
+
+@pytest.mark.skipif(_gpus() < 1, reason="Requires a gfx950 GPU")
+@pytest.mark.parametrize("T", [1, 3, 8, 9, 16, 24, 32, 64])
+@pytest.mark.parametrize("order", [False, True, "count"])
+def test_routing_order_with_early_experts(T, order):
+    """``_early`` returns the j-th active expert by id, and ``_routing`` with its marks puts the first ``NE`` active
+    experts by id first in the unit order, then (with ``order``) the other experts with more than 16 rows, every expert
+    with more than ``ROW_CAP`` rows again, then the other experts; with ``"count"`` the non-early groups are by
+    descending row count, ties by id. Uniform and concentrated routing, more and fewer active experts than ``NE``."""
+    E, NJ = 256, 4
+    S_PAD = max(triton.next_power_of_2(T * TOPK), 64)
+    TAB = triton.next_power_of_2(S_PAD + 6 * E)
+    g = torch.Generator().manual_seed(100 + T)
+    count = order == "count"
+    for pool in (E, 40, 12, 9):
+        for NE in (32, 16, 1, 300):
+            ids = torch.stack([torch.randperm(pool, generator=g)[:TOPK] for _ in range(T)]).to(torch.int32).flatten()
+            if pool < E:
+                ids = torch.randperm(E, generator=g)[:pool].to(torch.int32)[ids.long()]
+            launch = ids.clone()
+            if count:
+                launch[torch.randperm(T * TOPK, generator=g)[:max(1, T * TOPK // 8)]] = -1
+                ids = torch.where(launch < 0, E, launch)
+            tab = torch.empty(TAB, dtype=torch.int32, device="cuda")
+            out = torch.empty(4, dtype=torch.int32, device="cuda")
+            ej = torch.empty(NJ, dtype=torch.int32, device="cuda")
+            _early_routing_kernel[(1, )](launch.cuda(), tab, out, ej, T * TOPK, NE, E=E, S_PAD=S_PAD, TAB=TAB,
+                                         ORDER=bool(order), COUNT=count, NJ=NJ, num_warps=4)
+            tab, out, ej = tab.cpu(), out.tolist(), ej.tolist()
+            act, counts = torch.unique(ids[ids < E], return_counts=True)
+            n = act.numel()
+            ne = min(NE, n)
+            assert out[3] == n
+            assert ej == [int(act[j]) if j < n else -1 for j in range(NJ)], (ej, act[:NJ])
+            if order:
+                rest, rc = act[ne:], counts[ne:]
+                hot_a, hot_c = act, counts
+                if count:
+                    r = torch.argsort(-rc * E + rest, stable=True)
+                    rest, rc = rest[r], rc[r]
+                    r = torch.argsort(-hot_c * E + hot_a, stable=True)
+                    hot_a, hot_c = hot_a[r], hot_c[r]
+                lng, short, hot = rest[rc > 16], rest[rc <= 16], hot_a[hot_c > ROW_CAP]
+                want = torch.cat([act[:ne], lng, hot, short])
+                assert out[:3] == [n, ne + lng.numel(), hot.numel()], (out, n, ne)
+            else:
+                want = act
+                assert out[:3] == [n, 0, 0]
+            got = tab[S_PAD + 4 * E:S_PAD + 4 * E + want.numel()]
+            assert torch.equal(got, want.to(torch.int32)), (T, order, pool, NE)
 
 
 def _free_port():
@@ -598,7 +670,7 @@ def _setup_failure_worker(rank, world, port):
     try:
         # One rank fails in its allocations, then in its peer mappings: every rank raises at once (a rank that raised
         # alone would leave the others in the next collective until the process-group timeout).
-        for stage in ("_alloc", "_open"):
+        for stage in ("_alloc", "_open_peers"):
             real = getattr(tb.TpExpertsWorkspace, stage)
             if rank == 1:
 

@@ -505,6 +505,14 @@ def require_layout(
     treat it as fixed. With ``pin=False``, the requirement remains
     optimizer-flexible and may be propagated or materialized as a conversion.
 
+    Pinning a pointer tensor opts its global access out of coalescing: the
+    compiler issues the load, store, atomic, or async global-to-local copy in
+    the pinned layout even when that layout gives poor coalescing or
+    vectorization. The same applies when only the offsets in ``base + offsets``
+    are pinned, because layout reconciliation carries their pin through the
+    pointer addition; call ``tlx.release_layout`` on the offsets first when
+    the pin is only meant for index math.
+
     ``late_address_compute=True`` asks shared-memory-backed layout conversions
     to derive their addresses at this conversion. This is useful for a late
     epilogue conversion whose otherwise-cheap address expressions would remain
@@ -658,9 +666,18 @@ def dot_scaled(
     out_dtype=tl.float32,
     tiles_per_warp: tl.constexpr = None,
     fp6_packed: tl.constexpr = False,
+    register_class: tl.constexpr = None,
     _semantic=None,
 ):
-    """Call ``tl.dot_scaled`` with an optional AMD WMMA tile schedule."""
+    """Call ``tl.dot_scaled`` with an optional AMD WMMA tile schedule.
+
+    ``register_class`` (``None``, ``"agpr"`` or ``"vgpr"``) requests the
+    register file of the MFMA accumulator input and result, as in
+    :func:`amd_dot`; ``None`` leaves the choice to LLVM. It is AMD-only.
+    """
+    register_class = tl._unwrap_if_constexpr(register_class)
+    assert register_class in (None, "agpr",
+                              "vgpr"), f'register_class must be None, "agpr", or "vgpr", got {register_class!r}'
     result = tl.dot_scaled(
         lhs,
         lhs_scale,
@@ -690,6 +707,10 @@ def dot_scaled(
             "amdg.wmma_tiles_per_warp",
             _semantic.builder.make_i32_array_attr(tiles_per_warp),
         )
+    if register_class is not None:
+        assert _semantic.builder.options.backend_name == "hip", "register_class is only supported on AMD targets"
+        cd_regclass = {"agpr": "a", "vgpr": "v"}[register_class]
+        result.handle.set_attr("amdg.cd_regclass", _semantic.builder.get_string_attr(cd_regclass))
     return result
 
 

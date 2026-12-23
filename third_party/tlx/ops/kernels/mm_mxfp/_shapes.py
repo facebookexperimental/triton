@@ -2,6 +2,14 @@ from __future__ import annotations
 
 from .._shape_suites import FocusRegistry, FocusSuite
 
+WUKONG_TILES = {
+    (3072, 25088, 5888): (384, 160, 1),
+    (3072, 14336, 5120): (256, 224, 1),
+    (128, 44032, 4608): (128, 192, 1),
+    (128, 43904, 4480): (128, 192, 1),
+    (128, 10496, 11776): (128, 192, 4),
+}
+
 PRODUCTION_SHAPES: tuple[tuple[int, int, int], ...] = (
     (65536, 1024, 4096),
     (65536, 8192, 1024),

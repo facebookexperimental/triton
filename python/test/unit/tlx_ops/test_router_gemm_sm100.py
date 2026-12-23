@@ -142,6 +142,31 @@ def test_graph_capture_replays_with_new_inputs(T):
 
 
 @requires_sm100
+@pytest.mark.parametrize("T", [1025, 4096, 16384])
+def test_packed_workspace_replays_with_current_weights(T):
+    from triton.tlx.ops.kernels.router_gemm._sm100_packed import router_gemm_packed
+
+    x, weight = inputs(RouterGemmShape(T, 256, 8192))
+    _, _, _, splits, _, _ = impl.mfma_config(T, 256, 8192)
+    packed = torch.empty((3, 256, 8192), device=x.device, dtype=torch.bfloat16)
+    partials = torch.empty((splits, T, 256), device=x.device, dtype=torch.float32)
+    out = torch.empty((T, 256), device=x.device, dtype=torch.float32)
+    before = router_gemm(x, weight)
+    assert router_gemm_packed(x, weight, packed=packed, partials=partials, out=out) is out
+    assert torch.equal(out, before)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        router_gemm_packed(x, weight, packed=packed, partials=partials, out=out)
+    weight.mul_(0.5)
+    expected = router_gemm(x, weight)
+    assert not torch.equal(expected, before)
+    out.fill_(float("nan"))
+    graph.replay()
+    assert torch.equal(out, expected)
+
+
+@requires_sm100
 def test_torch_compile():
     x, weight = inputs(RouterGemmShape(33, 256, 8192))
     compiled = torch.compile(lambda a, b: router_gemm(a, b))

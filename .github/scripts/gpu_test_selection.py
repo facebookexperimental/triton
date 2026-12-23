@@ -348,6 +348,8 @@ def correctness_selection(
     changed_tests: set[str],
 ) -> tuple[str, str]:
     """Decide how to run test_correctness.py: ("all"|"skip"|"filtered", k_expr)."""
+    if not (repo / CORRECTNESS_REL).is_file():
+        return ("skip", "")
     if CORRECTNESS_REL in changed_tests or matchers.all_tutorials:
         return ("all", "")
     path = repo / CORRECTNESS_REL
@@ -610,13 +612,15 @@ def test_plan(paths, repo, filters, suites, narrow=True):
         if enabled:
             core = suite_files(repo, suites["platforms"][platform]["core"])
             plan["core"]["files"] = [p for p in core if p in affected] if kernel["kernel_only"] else core
-            if kernel["correctness_mode"] != "skip":
+            if kernel["correctness_mode"] != "skip" and (repo / CORRECTNESS_REL).is_file():
                 plan["correctness"] = {"files": [CORRECTNESS_REL], "k": kernel["correctness_k"]}
             group = "runtime" if platform == "h100" else "gluon"
-            files = suite_files(repo, suites["platforms"][platform][group])
-            # These groups historically run their full suite when any file is affected.
-            if not kernel["kernel_only"] or any(p.startswith(files[0].rstrip("/") + "/") for p in affected):
-                plan[group]["files"] = files
+            patterns = suites["platforms"][platform].get(group)
+            if patterns:
+                files = suite_files(repo, patterns)
+                # These groups historically run their full suite when any file is affected.
+                if not kernel["kernel_only"] or any(p.startswith(files[0].rstrip("/") + "/") for p in affected):
+                    plan[group]["files"] = files
             codegen = suites["platforms"][platform].get("codegen")
             if codegen and (not kernel["kernel_only"] or codegen[0] in affected):
                 plan["codegen"]["files"] = codegen
@@ -651,8 +655,8 @@ def manual_platforms(event_name, event):
     if not requested:
         return None
     platforms = tuple(dict.fromkeys(item.strip() for item in requested.split(",")))
-    if any(item not in ("h100", "b200", "mi350", "cpu") for item in platforms):
-        raise ValueError("platforms must be a comma-separated list of h100,b200,mi350,cpu")
+    if any(item not in ("h100", "b200", "mi350", "mi300", "cpu") for item in platforms):
+        raise ValueError("platforms must be a comma-separated list of h100,b200,mi350,mi300,cpu")
     return platforms
 
 

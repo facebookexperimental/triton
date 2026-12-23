@@ -42,6 +42,11 @@ std::optional<NvmmaSmemAttrs> getMmaOperandSmemAttrs(gpu::MemDescType memTy);
 bool isMmaBTilingLegal(const NvmmaSmemAttrs &attrs, unsigned bitwidth,
                        unsigned instrN, int64_t n);
 
+// Whether an MMA can read memTy through one shared-memory descriptor per
+// instrShape tile: the descriptor layout and attrs the lowering builds.
+bool hasMmaSmemDescriptor(gpu::MemDescType memTy,
+                          ArrayRef<unsigned> instrShape);
+
 // The N of each tcgen05.mma for a per-CTA N of n: min(maxN, n), or for an
 // unscaled NPOT n the largest N up to maxN that tiles n, that tcgen05 can
 // issue and that B, if its attrs are known, can be read in.

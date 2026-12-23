@@ -462,7 +462,17 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
                             Allocation * /*allocation*/,
                             const AllocationSlice &beforeSlice,
                             const AllocationSlice &afterSlice) {
+  // Init and inval execute synchronously on the same lane within a region.
+  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(before) &&
+      isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(after) &&
+      before->getParentRegion() == after->getParentRegion())
+    return true;
+
   auto completesTransactions = [](Operation *op) {
+    // A bulk copy (cp.async.bulk) completes its bytes on its mbarrier, like a
+    // TMA load.
+    if (auto copy = dyn_cast<gpu::AsyncCopyGlobalToLocalOp>(op))
+      return copy.getUseBulk();
     return isa<ttng::TMALoadLikeOpInterface, ttng::CLCTryCancelOp,
                ttng::AsyncSharedStoreOp>(op);
   };
@@ -479,9 +489,11 @@ bool NVIDIA::canSkipBarSync(Operation *before, Operation *after,
     auto signalsCompletion = [&](Operation *op) {
       if (auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op))
         return arrive.getNoIncrement();
+      // A remote store completes its bytes on the target CTA's mbarrier.
       return completesTransactions(op) ||
              isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp,
-                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface>(op);
+                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface,
+                 triton::gpu::AsyncRemoteShmemStoreOp>(op);
     };
     // Signaling completion via incrementing or decrementing
     // expect / arrive counters commutes with each other

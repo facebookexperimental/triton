@@ -176,6 +176,46 @@ def test_shared_linear_raw_physical_stage_compiles_on_cdna4():
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_pinned_same_rank_reinterpret_of_sliced_buffer_on_cdna4():
+    """A pinned local_reinterpret of a buffer pinned to another layout (int32
+    [8, 4, 16] words read as bf16 [8, 4, 32]) is an independent view: the
+    words' padded layout, required where they are written in row groups, does
+    not reach the bf16 view or its transposed slice. The transposed view reads
+    back the bits of the words."""
+    RP, KP, G = 8, 4, 4
+    words_layout = tlx.padded_shared_layout_encoding.with_identity_for([(KP * 16, 8)], [RP, KP, 16])
+    bf16_layout = tlx.padded_shared_layout_encoding.with_identity_for([(KP * 32, 16)], [RP, KP, 32])
+
+    @triton.jit
+    def kernel(X, Y, RP: tl.constexpr, KP: tl.constexpr, G: tl.constexpr, WORDS: tl.constexpr, BF16: tl.constexpr):
+        W: tl.constexpr = KP * 16
+        words = tlx.local_view(tlx.local_alloc([RP, KP, 16], tl.int32, 1, layout=WORDS), 0)
+        offs = tl.arange(0, G * W)
+        for g in tl.static_range(RP // G):
+            vals = tl.reshape(tl.load(X + g * G * W + offs), [G, KP, 16])
+            tlx.local_store(tlx.local_slice(words, [g * G, 0, 0], [G, KP, 16]), vals)
+        tl.debug_barrier()
+        view = tlx.local_reinterpret(words, tl.bfloat16, [RP, KP, 32], layout=BF16)
+        x = tlx.local_load(tlx.local_slice(tlx.local_trans(view, (1, 0, 2)), [0, 0, 0], [KP, RP, 32]))
+        o = (tl.arange(0, KP)[:, None, None] * (RP * 32) + tl.arange(0, RP)[None, :, None] * 32 +
+             tl.arange(0, 32)[None, None, :])
+        tl.store(Y + o, x)
+
+    x = torch.zeros((RP * KP * 16, ), device=DEVICE, dtype=torch.int32)
+    y = torch.zeros((KP * RP * 32, ), device=DEVICE, dtype=torch.bfloat16)
+    ttgir = kernel.warmup(x, y, RP, KP, G, words_layout, bf16_layout, grid=(1, ), num_warps=8).asm["ttgir"]
+    assert "#ttg.padded_shared<[64:+8] {order = [2, 1, 0], shape = [8, 4, 16]}>" in ttgir
+    assert "#ttg.padded_shared<[128:+16] {order = [2, 1, 0], shape = [8, 4, 32]}>" in ttgir
+    assert "#ttg.padded_shared<[128:+16] {order = [2, 0, 1], shape = [4, 8, 32]}>" in ttgir
+    _assert_no_layout_residue(ttgir)
+
+    x = torch.randint(-2**31, 2**31 - 1, (RP * KP * 16, ), device=DEVICE, dtype=torch.int32)
+    kernel[(1, )](x, y, RP, KP, G, words_layout, bf16_layout, num_warps=8)
+    expected = x.view(torch.int16).view(RP, KP, 32).permute(1, 0, 2)
+    torch.testing.assert_close(y.view(torch.int16).view(KP, RP, 32), expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
 def test_require_layout_pin_modes_on_cdna4():
     """pin=False keeps a soft requirement; pin=True creates a user anchor."""
     layout = tlx.layout(
@@ -608,6 +648,32 @@ def test_require_layout_pins_epilogue_store_amd():
     amdgcn = compiled.asm["amdgcn"]
     assert "buffer_store_dwordx4" in amdgcn
     assert "buffer_store_dwordx2" not in amdgcn
+
+
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_require_layout_pins_load_pointer_amd():
+    """Global accesses through a pointer tensor pinned via tlx.require_layout
+    are issued in the pinned layout (here the kWidth-8 A-operand ownership of a
+    32x32x16 MFMA) instead of a coalesced blocked layout plus a conversion
+    through LDS on each side."""
+
+    @triton.jit
+    def kernel(x_ptr, y_ptr, L: tl.constexpr):
+        offs = tl.arange(0, 256)[:, None] * 128 + tl.arange(0, 128)[None, :]
+        x = tl.load(tlx.require_layout(x_ptr + offs, L, pin=True))
+        tl.store(tlx.require_layout(y_ptr + offs, L, pin=True), x * 2)
+
+    L = tlx.layout(
+        shape=((2, 2, 2, 2, 2, 2, 2, 2, 2), (2, 2, 2, 2, 2, 2)),
+        stride=((128, 256, 512, 1024, 2048, 8, 4096, 8192, 16384), (1, 2, 4, 16, 32, 64)),
+    )
+    x = torch.randn((256, 128), device=DEVICE, dtype=torch.bfloat16)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, L, num_warps=8)
+    torch.testing.assert_close(y, x * 2, atol=0, rtol=0)
+    amdgcn = compiled.asm["amdgcn"]
+    assert "ds_write" not in amdgcn and "ds_read" not in amdgcn
+    assert re.search(r"(global|buffer)_load_dwordx4", amdgcn)
 
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")

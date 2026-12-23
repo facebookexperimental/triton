@@ -2,13 +2,40 @@
 
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Types.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/LogicalResult.h"
 
 using namespace mlir;
 using namespace mlir::triton::gpu;
+
+LogicalResult OpTrait::impl::verifyMixedRadixSharedAccesses(Operation *op) {
+  if (op->hasTrait<MixedRadixSharedAccessTrait>() ||
+      op->hasTrait<MemDescViewTrait>() || op->hasTrait<ReturnLike>() ||
+      isa<RegionBranchOpInterface, RegionBranchTerminatorOpInterface,
+          triton::nvidia_gpu::SubtiledRegionOp>(op))
+    return success();
+  // The remaining memdescs on these operations are dependency or CTA metadata.
+  Value barrier;
+  if (auto wait = dyn_cast<triton::nvidia_gpu::WaitBarrierOp>(op))
+    barrier = wait.getAlloc();
+  else if (auto commit = dyn_cast<triton::nvidia_gpu::TCGen5CommitOp>(op))
+    barrier = commit.getBarrier();
+  ValueRange addressed = barrier ? ValueRange(barrier) : op->getOperands();
+  for (Type type : addressed.getTypes()) {
+    auto memDesc = dyn_cast<MemDescType>(type);
+    if (!memDesc ||
+        !isa_and_nonnull<NVMMASharedEncodingAttr>(memDesc.getEncoding()))
+      continue;
+    if (auto reason = getRadix2AccessUnsupportedReason(memDesc))
+      return op->emitOpError(*reason);
+  }
+  return success();
+}
 
 LogicalResult OpTrait::impl::verifyEquivalentMemDescType(Type typeA,
                                                          Type typeB) {
@@ -36,7 +63,9 @@ LogicalResult OpTrait::impl::verifyEquivalentMemDescType(Type typeA,
 
   auto layoutInterface =
       cast<triton::DialectInferLayoutInterface>(&encodingA.getDialect());
-  return layoutInterface->verifyLayoutsAreEqual(memdescA.getShape(), encodingA,
+  auto layoutShape =
+      getMemDescLayoutShape(memdescA, encodingA, memdescA.getRank());
+  return layoutInterface->verifyLayoutsAreEqual(layoutShape, encodingA,
                                                 encodingB, {});
 }
 

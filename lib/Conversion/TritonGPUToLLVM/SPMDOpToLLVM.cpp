@@ -60,6 +60,33 @@ private:
   const TargetInfoBase &targetInfo;
 };
 
+struct ReplicaIdOpConversion
+    : public ConvertOpToLLVMPattern<triton::gpu::ReplicaIdOp> {
+  explicit ReplicaIdOpConversion(LLVMTypeConverter &typeConverter,
+                                 const TargetInfoBase &targetInfo,
+                                 PatternBenefit benefit = 1)
+      : ConvertOpToLLVMPattern<triton::gpu::ReplicaIdOp>(typeConverter,
+                                                         benefit),
+        targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(triton::gpu::ReplicaIdOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!getWarpGroupStartWarpId(op->getBlock()))
+      return op.emitOpError("must be inside a `ttg.warp_specialize` partition");
+    Value replica = getReplicaId(rewriter, op.getLoc());
+    // The replica is uniform across each warp; say so to the backend, as the
+    // warp ID does.
+    if (getWarpGroupNumReplicas(op->getBlock()) > 1)
+      replica = targetInfo.shuffleIdx(rewriter, op.getLoc(), replica, 0);
+    rewriter.replaceOp(op, replica);
+    return success();
+  }
+
+private:
+  const TargetInfoBase &targetInfo;
+};
+
 } // namespace
 
 void mlir::triton::populateSPMDOpToLLVMPattern(LLVMTypeConverter &typeConverter,
@@ -68,4 +95,5 @@ void mlir::triton::populateSPMDOpToLLVMPattern(LLVMTypeConverter &typeConverter,
                                                PatternBenefit benefit) {
   patterns.add<GetProgramIdOpConversion>(typeConverter, targetInfo, benefit);
   patterns.add<WarpVoteOpConversion>(typeConverter, targetInfo, benefit);
+  patterns.add<ReplicaIdOpConversion>(typeConverter, targetInfo, benefit);
 }

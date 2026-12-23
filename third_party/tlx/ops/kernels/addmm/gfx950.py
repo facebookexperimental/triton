@@ -680,8 +680,41 @@ def _launch_uncovered_shape(a, b, bias, out):
     return _mm._launch_register_plan(a, b, bias=bias, config=config, out=out)
 
 
+# (dtype, M, N, K, matrix bias) that take mm's four-wave route for the shape, bias included. Each is bitwise
+# identical to the plan it replaces (test_addmm_four_wave_routes_match_base_plan); the tile config, stride and
+# alignment checks are mm's (`_fw_dispatch`), so there is no second route table to drift from it.
+_FOUR_WAVE_ROUTES = frozenset({
+    (torch.float16, 4_096, 2_048, 6_144, False),
+    (torch.float16, 1_024, 6_144, 22_272, False),
+    (torch.bfloat16, 2_048, 9_216, 2_304, False),
+    (torch.float16, 3_072, 5_888, 44_536, True),
+})
+
+
+def _four_wave_dispatch(a, b, bias, out):
+    """mm's four-wave dispatch for a routed addmm shape, else None (the plans below run).
+
+    The bias has been expanded to (M, N); only the layouts the routes were measured and tested with are taken:
+    a vector or scalar bias (strides (0, 1) or (0, 0)), or a contiguous or column bias ((N, 1) or (1, 0)).
+    Unaligned, padded or transposed operands and outputs fail `_fw_dispatch` and fall back.
+    """
+    n = b.shape[1]
+    if bias.stride() in ((0, 1), (0, 0)):
+        matrix_bias = False
+    elif bias.stride() in ((n, 1), (1, 0)):
+        matrix_bias = True
+    else:
+        return None
+    if (a.dtype, a.shape[0], n, a.shape[1], matrix_bias) not in _FOUR_WAVE_ROUTES:
+        return None
+    return _mm._fw_dispatch(a, b, out)
+
+
 def _launch(a, b, bias, out):
     shape = (a.shape[0], b.shape[1], a.shape[1])
+    four_wave = _four_wave_dispatch(a, b, bias, out)
+    if four_wave is not None:
+        return _mm._launch_dispatch(a, b, out, four_wave, bias=bias)
     if (a.dtype == torch.float16 and shape in ((64_000, 256, 256), (2_252_800, 256, 256)) and a.stride() == (256, 1)
             and b.stride() == (1, 256) and bias.stride() == (0, 1)):
         return _launch_shallow_k256_mt256_bias(a, b, bias, out)
@@ -751,6 +784,9 @@ def _launch(a, b, bias, out):
             out=out,
         )
     dispatch = _mm._dispatch_for(a, b)
+    if dispatch is not None and dispatch[0] == "four_wave":
+        # The bias epilogues below were measured on mm's plans, not on its four-wave routes.
+        dispatch = _mm._base_dispatch_for(a, b)
     if dispatch is None:
         return _launch_uncovered_shape(a, b, bias, out)
     if ((a.dtype, *shape) in _REGISTER_OUTPUT_PRECISION_MATRIX_BIAS_SHAPES and dispatch[0] == "register"
@@ -814,6 +850,8 @@ def _launch(a, b, bias, out):
     if (dispatch[0] in ("wave_grid", "transposed_wave_grid") and bias.stride(0) == 0
             and dispatch[1].get("dot_mode", "persistent") != "transient"):
         dispatch = dispatch[0], dict(dispatch[1], prefetch_bias=True)
+    if a.dtype == torch.float16 and shape == (3_072, 2_048, 6_640) and dispatch[0] == "wave_grid":
+        dispatch = dispatch[0], dict(dispatch[1], store_cache=".cs", local_stages=2, fused_group_fragments=4)
     return _mm._launch_dispatch(a, b, out, dispatch, bias=bias)
 
 

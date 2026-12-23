@@ -117,13 +117,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// blockM=64 has no NPOT plan yet.
-#tl = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [64, 96]}>
+// Each 32-column chunk gives the two lane halves 16 columns each.
+#tl = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 16]], warp = [[16, 0], [32, 0]], block = [], inputRadices = {register = [2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [64, 96]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", ttg.tensor_memory_size = 128 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @ld_block_m64
+  // CHECK-COUNT-3: nvvm.tcgen05.ld {{.*}}shape = shape_16x32bx2 : vector<16xi32>
+  // CHECK-NOT: tcgen05.ld
+  // CHECK: tcgen05.st.sync.aligned.16x32bx2.x16.b32 [$1 + 0], 16,
+  // CHECK: tcgen05.st.sync.aligned.16x32bx2.x16.b32 [$1 + 32], 16,
+  // CHECK: tcgen05.st.sync.aligned.16x32bx2.x16.b32 [$1 + 64], 16,
+  // CHECK-NOT: tcgen05.st
+  // CHECK: llvm.return
   tt.func public @ld_block_m64(%c: !ttg.memdesc<64x96xf32, #tmem, #ttng.tensor_memory, mutable, 64x128>) {
-    // expected-error @+1 {{NPOT TMEM load/store is not yet supported for}}
+    %true = arith.constant true
     %v = ttng.tmem_load %c : !ttg.memdesc<64x96xf32, #tmem, #ttng.tensor_memory, mutable, 64x128> -> tensor<64x96xf32, #tl>
+    ttng.tmem_store %v, %c, %true : tensor<64x96xf32, #tl> -> !ttg.memdesc<64x96xf32, #tmem, #ttng.tensor_memory, mutable, 64x128>
+    tt.return
+  }
+}
+
+// -----
+
+// An N chunk can step only along columns, not into the paired CTA's rows.
+#tl = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [2, 2], block = []}, outDimSizes = [64, 96]}>
+#paired = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1, CGALayout = [], twoCTAs = true>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @ld_block_m64_paired(%c: !ttg.memdesc<64x96xf32, #paired, #ttng.tensor_memory, mutable, 64x128>) {
+    // expected-error @+1 {{blockM=64 requires one unpaired TMEM block along N}}
+    %v = ttng.tmem_load %c : !ttg.memdesc<64x96xf32, #paired, #ttng.tensor_memory, mutable, 64x128> -> tensor<64x96xf32, #tl>
     tt.return
   }
 }

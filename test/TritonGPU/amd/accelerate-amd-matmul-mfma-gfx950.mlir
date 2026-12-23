@@ -470,3 +470,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// The accumulator register-class request survives the rewrite to the scaled
+// MFMA dot.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-LABEL: mfma_dot_scaled_keeps_cd_regclass
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @mfma_dot_scaled_keeps_cd_regclass(
+      %arg0: tensor<128x64xi8, #blocked>,
+      %arg1: tensor<64x128xi8, #blocked1>,
+      %arg2: tensor<128x4xi8, #blocked2>,
+      %arg3: tensor<128x4xi8, #blocked2>,
+      %arg4: tensor<128x128x!tt.ptr<f32>, #blocked1>
+      ) {
+    // CHECK: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e2m1 {amdg.cd_regclass = "a"{{.*}}} : {{.*}} -> tensor<128x128xf32, #mma>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked1>
+    %1 = tt.dot_scaled %arg0 scale %arg2, %arg1 scale %arg3, %cst lhs = e2m1 rhs = e2m1 {amdg.cd_regclass = "a", fastMath = false} : tensor<128x64xi8, #blocked>, tensor<128x4xi8, #blocked2> * tensor<64x128xi8, #blocked1>, tensor<128x4xi8, #blocked2> -> tensor<128x128xf32, #blocked1>
+    tt.store %arg4, %1 : tensor<128x128x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}

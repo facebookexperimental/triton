@@ -2503,7 +2503,7 @@ def view(input, *shape, _semantic=None):
     """
     warn("view is deprecated, please use reshape.")
     shape = _shape_check_impl(_unwrap_iterable(shape))
-    return _semantic.reshape(input, shape, can_reorder=False)
+    return _semantic.reshape(input, shape)
 
 
 @_tensor_member_fn
@@ -2525,6 +2525,7 @@ def reshape(input, *shape, can_reorder=False, _semantic=None, _generator=None):
     :param input: The input tensor.
     :type input: Block
     :param shape: The new shape.
+    :param can_reorder: Ignored. Retained for backward compatibility.
 
     :code:`shape` can be passed as a tuple or as individual parameters: ::
 
@@ -2533,10 +2534,9 @@ def reshape(input, *shape, can_reorder=False, _semantic=None, _generator=None):
         reshape(x, 32, 32)
     """
     shape = _shape_check_impl(_unwrap_iterable(shape))
-    can_reorder = _unwrap_if_constexpr(can_reorder)
     if len(shape) == 0:
         return _unsplat(input, _semantic=_semantic, _generator=_generator)
-    return _semantic.reshape(input, shape, can_reorder)
+    return _semantic.reshape(input, shape)
 
 
 def _wrap_axis(axis, ndim):
@@ -2686,10 +2686,10 @@ def dot(
         batch_size = 1
         for i in builtins.range(rank - 2):
             batch_size *= c_shape[i]
-        input = _semantic.reshape(input, [batch_size] + a_shape[-2:], can_reorder=False)
-        other = _semantic.reshape(other, [batch_size] + b_shape[-2:], can_reorder=False)
+        input = _semantic.reshape(input, [batch_size] + a_shape[-2:])
+        other = _semantic.reshape(other, [batch_size] + b_shape[-2:])
         if acc is not None:
-            acc = _semantic.reshape(acc, [batch_size] + c_shape[-2:], can_reorder=False)
+            acc = _semantic.reshape(acc, [batch_size] + c_shape[-2:])
 
     res = _semantic.dot(
         input,
@@ -2704,7 +2704,7 @@ def dot(
     )
 
     if rank >= 4:
-        res = _semantic.reshape(res, c_shape, can_reorder=False)
+        res = _semantic.reshape(res, c_shape)
 
     assert list(res.shape) == c_shape, "output shape is unexpected"
     return res
@@ -3603,7 +3603,10 @@ def reduce(
     :type input: Tensor
     :param axis: the dimension along which the reduction should be done. If None, reduce all dimensions
     :type axis: int | None
-    :param combine_fn: a function to combine two groups of scalar tensors (must be marked with @triton.jit)
+    :param combine_fn: a function to combine two groups of scalar tensors (must be marked with @triton.jit).
+        The function and its callees must be pure, except for :code:`assume`,
+        :code:`device_assert`, and :code:`device_print`.
+        They must lower without shared-memory scratch.
     :type combine_fn: Callable
     :param keep_dims: if true, keep the reduced dimensions with length 1
     :type keep_dims: bool
@@ -3747,7 +3750,10 @@ def associative_scan(input, axis, combine_fn, reverse=False, reduction_ordering=
     :type input: Tensor
     :param axis: the dimension along which the reduction should be done
     :type axis: int
-    :param combine_fn: a function to combine two groups of scalar tensors (must be marked with @triton.jit)
+    :param combine_fn: a function to combine two groups of scalar tensors (must be marked with @triton.jit).
+        The function and its callees must be pure, except for :code:`assume`,
+        :code:`device_assert`, and :code:`device_print`.
+        They must lower without shared-memory scratch.
     :type combine_fn: Callable
     :param reverse: whether to apply the associative scan in the reverse direction along axis
     :type reverse: bool
@@ -3875,6 +3881,9 @@ def map_elementwise(
             return tl.map_elementwise(selu_scalar, x, alpha)
 
     :param scalar_fn: the function to map over.
+        The function and its callees must be pure, except for :code:`assume`,
+        :code:`device_assert`, and :code:`device_print`.
+        They must lower without shared-memory scratch.
     :param pack: the number of elements to be processed by one function call.
     :return: one tensor or a tuple of tensors, depending on the mapped function.
     """
@@ -4414,6 +4423,8 @@ class AutoWSLoopOptions(base_value):
     rhs_buffer_depth: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.rhs_buffer_depth", "int32"))
     smem_operand_ring_first: bool | constexpr | None = field(
         default=None, metadata=_loop_attr("tt.smem_operand_ring_first", "bool_opt"))
+    tile_prefetch_depth: int | constexpr | None = field(default=None,
+                                                        metadata=_loop_attr("tt.tile_prefetch_depth", "int32"))
 
 
 @dataclass(eq=False)
@@ -4457,6 +4468,11 @@ class range(AutoWSLoopOptions):
         left-hand operand of each dot in a warp-specialized loop.
     :param rhs_buffer_depth: Requested shared-memory buffering depth for the
         right-hand operand of each dot in a warp-specialized loop.
+    :param tile_prefetch_depth: ``tl.condition`` only (``tl.range`` rejects it).
+        For a dynamic persistent loop over a CLC scheduler or a tile counter,
+        how many tile ids the owner partition may publish ahead of the other
+        partitions, in [1, 64]. Overrides ``TRITON_WS_TILE_PREFETCH_DEPTH`` for
+        this loop.
     :param disable_licm: Tells the compiler it shouldn't hoist loop invariant
         code outside the loop. This is often useful to avoid creating long liveranges
         within a loop.

@@ -6,6 +6,7 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Pass/Pass.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "mlir/Transforms/DialectConversion.h"
 
 #include "cuda_tile/Dialect/CudaTile/IR/Attributes.h"
@@ -129,9 +130,28 @@ public:
             assert(operands.size() == 3 && "expect two operands for fma");
             bool isF32 = getElementTypeOrSelf(op.getResult().getType()).isF32();
             bool ftzModifier = (this->flushToZeroModifier && isF32);
-            return CudaTileOp::create(
-                builder, loc, type, operands[0], operands[1], operands[2],
-                cuda_tile::RoundingMode::NEAREST_EVEN, ftzModifier);
+            auto rounding = cuda_tile::RoundingMode::NEAREST_EVEN;
+            if (std::optional<arith::RoundingMode> mode =
+                    op.getRoundingmode()) {
+              switch (*mode) {
+              case arith::RoundingMode::to_nearest_even:
+                break;
+              case arith::RoundingMode::toward_zero:
+                rounding = cuda_tile::RoundingMode::ZERO;
+                break;
+              case arith::RoundingMode::downward:
+                rounding = cuda_tile::RoundingMode::NEGATIVE_INF;
+                break;
+              case arith::RoundingMode::upward:
+                rounding = cuda_tile::RoundingMode::POSITIVE_INF;
+                break;
+              default:
+                llvm_unreachable("unsupported fma rounding mode");
+              }
+            }
+            return CudaTileOp::create(builder, loc, type, operands[0],
+                                      operands[1], operands[2], rounding,
+                                      ftzModifier);
           } else if constexpr (std::is_same_v<TritonOp, arith::DivFOp>) {
             assert(operands.size() == 2 && "expect two operands for div");
             bool isF32 = getElementTypeOrSelf(op.getResult().getType()).isF32();

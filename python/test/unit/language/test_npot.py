@@ -1,9 +1,12 @@
-# NPOT (non-power-of-2) language tests, gated on TRITON_ALLOW_NPOT=1 (else they skip).
+# NPOT (non-power-of-2) language and assembly tests. Kernel executions require TRITON_ALLOW_NPOT=1.
 # The NPOT tensors connected through their ops (a connected component of the def-use graph) keep
 # their shape if their ops lower a mixed-radix layout, each memory access keeps padding's vector and
 # the connected component takes a smaller total in-dim size in sum; a TTIR pass pads every other NPOT tensor or fails.
 
 import re
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,7 +17,10 @@ from triton import knobs
 
 from triton._internal_testing import (is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna5, is_hip_rdna3,
                                       is_hip_rdna4, is_hip_rdna4m)
+from triton.backends.compiler import GPUTarget
+from triton.backends.nvidia import compiler as cuda_compiler
 from triton.compiler.errors import CompilationError
+from triton.magnon import consume, store
 
 
 def _allow_npot():
@@ -722,3 +728,110 @@ def test_npot_reduce_no_pad_value_exact():
     h = kernel[(1, )](x, out, num_warps=4)
     assert "tensor<32x96x" in h.asm["ttgir"]
     assert torch.equal(out, torch.zeros_like(out))
+
+
+def _ptxas_report(name, regs, spills=0):
+    return (f"ptxas info    : Function properties for {name}\n"
+            f"    0 bytes stack frame, {spills} bytes spill stores, 0 bytes spill loads\n"
+            f"ptxas info    : Used {regs} registers, 352 bytes cmem[0]\n")
+
+
+@pytest.fixture
+def mock_npot_ptxas(monkeypatch):
+    monkeypatch.setattr(cuda_compiler, "get_ptxas", lambda arch: SimpleNamespace(path="ptxas", version="13.3"))
+    monkeypatch.setenv("TRITON_DUMP_PTXAS_LOG", "0")
+    return cuda_compiler.CUDABackend(GPUTarget("cuda", 90, 32))
+
+
+@pytest.mark.parametrize("marked, ptx, options, regs, retry_result, kept", [
+    pytest.param(True, '.file 1 "a.maxnreg" /* .minnctapersm 2 */', None, 140, (160, 0), True, id="entry-only"),
+    pytest.param(True, "", None, 128, None, False, id="occupancy-gain"),
+    pytest.param(True, "", None, 255, None, False, id="at-cap"),
+    pytest.param(True, "", "--maxrregcount=200", 140, None, False, id="explicit-register-option"),
+    pytest.param(True, "\t.maxnreg\t200", None, 140, None, False, id="explicit-ptx-directive"),
+    pytest.param(True, "@%p setmaxnreg.dec.sync.aligned.u32 40;", None, 140, None, False, id="warp-specialized"),
+    pytest.param(True, "", None, 140, (140, 0), False, id="no-register-gain"),
+    pytest.param(True, "", None, 140, (160, 4), False, id="spilling-retry"),
+    pytest.param(True, "", None, None, None, False, id="no-entry-report"),
+    pytest.param(False, "", None, 140, None, False, id="unmarked-control"),
+])
+def test_npot_ptxas_register_retry(mock_npot_ptxas, monkeypatch, marked, ptx, options, regs, retry_result, kept):
+    calls = []
+
+    def assemble(argv, *, stderr, **kwargs):
+        calls.append(argv)
+        log = "ptxas info    : Compiling entry function 'kernel' for 'sm_90a'\n"
+        device_spills = 4 if len(calls) == 2 and retry_result == (160, 4) else 0
+        log += _ptxas_report("non_inlined_device_function", 64, device_spills)
+        if len(calls) == 2:
+            log += _ptxas_report("kernel", retry_result[0])
+        elif regs is not None:
+            log += _ptxas_report("kernel", regs)
+        Path(stderr.name).write_text(log)
+        Path(argv[-1]).write_bytes(b"baseline" if len(calls) == 1 else b"retry")
+
+    monkeypatch.setattr(cuda_compiler, "run_subprocess", assemble)
+    metadata = {"num_warps": 8}
+    if marked:
+        metadata["has_npot_shape"] = True
+    opt = mock_npot_ptxas.parse_options({"ptx_options": options})
+    cubin = mock_npot_ptxas.make_cubin(ptx, metadata, opt, 90)
+    assert len(calls) == (1 if retry_result is None else 2)
+    if retry_result is not None:
+        idx = calls[1].index("--minnctapersm")
+        assert calls[1][idx + 1] == "1"
+    assert cubin == (b"retry" if kept else b"baseline")
+    assert metadata.get("ptxas_relaxed_register_budget", False) == kept
+
+
+def test_npot_failed_ptxas_retry_keeps_baseline(mock_npot_ptxas, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(cuda_compiler.tempfile, "tempdir", str(tmp_path))
+    calls = []
+
+    def assemble(argv, *, stderr, **kwargs):
+        calls.append(argv)
+        if len(calls) == 2:
+            Path(stderr.name).write_text("ptxas fatal: mock retry failure\n")
+            raise subprocess.CalledProcessError(1, argv)
+        log = "ptxas info    : Compiling entry function 'kernel' for 'sm_90a'\n"
+        Path(stderr.name).write_text(log + _ptxas_report("kernel", 140))
+        Path(argv[-1]).write_bytes(b"baseline")
+
+    monkeypatch.setattr(cuda_compiler, "run_subprocess", assemble)
+    metadata = {"num_warps": 8, "has_npot_shape": True}
+    opt = mock_npot_ptxas.parse_options({})
+    ptx = ".visible .entry kernel() { ret; }"
+    assert mock_npot_ptxas.make_cubin(ptx, metadata, opt, 90) == b"baseline"
+    assert len(calls) == 2
+    assert not metadata.get("ptxas_relaxed_register_budget", False)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_npot_compile_iq_uses_plain_budget(mock_npot_ptxas, monkeypatch, tmp_path):
+    ptx = ".visible .entry kernel() { ret; }"
+    sha = store.ptx_sha256(ptx)
+    arch, version = "sm_90a", "13.3"
+    monkeypatch.setenv("COMPILE_IQ_STORE", str(tmp_path))
+    monkeypatch.setattr(store, "_remote_store", lambda: None)
+    monkeypatch.setattr(cuda_compiler, "_compile_iq_apply_enabled", lambda: True)
+    monkeypatch.setattr(consume, "acf_args_for", lambda *args: ["--apply-controls=tuned.acf"])
+    store.write_acf_cubin(sha, arch, version, b"default ACF cubin")
+    calls = []
+
+    def assemble(argv, **kwargs):
+        calls.append(argv)
+        Path(argv[-1]).write_bytes(b"relaxed ACF cubin")
+
+    monkeypatch.setattr(cuda_compiler, "run_subprocess", assemble)
+    ck = SimpleNamespace(asm={"ptx": ptx}, metadata=SimpleNamespace(enable_fp_fusion=True, ptx_options=None))
+    mock_npot_ptxas.apply_compile_iq_acf(ck)
+    assert ck._compile_iq_acf_cubin == b"default ACF cubin"
+    assert not calls
+    ck.metadata.ptxas_relaxed_register_budget = True
+    mock_npot_ptxas.apply_compile_iq_acf(ck)
+    assert ck._compile_iq_acf_cubin == b"relaxed ACF cubin"
+    idx = calls[0].index("--minnctapersm")
+    assert calls[0][idx + 1] == "1" and "--apply-controls=tuned.acf" in calls[0]
+    mock_npot_ptxas.apply_compile_iq_acf(ck)
+    assert len(calls) == 1
+    assert store.read_acf_cubin(sha, arch, version) == b"default ACF cubin"

@@ -43,6 +43,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/Support/Debug.h"
 
 #define DEBUG_TYPE "tritongpu-prefetch"
@@ -484,8 +485,9 @@ LogicalResult Prefetcher::initialize() {
     prefetchWidth =
         getPrefetchWidth(dotEncoding, aType.getElementType(), aKWidth);
 
-    // Skip prefetching if kSize is less than prefetchWidth
-    if (kSize < prefetchWidth)
+    // K is sliced in whole prefetchWidth steps with no remainder slice, so
+    // skip a K they don't tile (this includes kSize < prefetchWidth).
+    if (kSize % prefetchWidth != 0)
       continue;
     auto aVals = getPrefetchSrc(dot.getA());
     auto bVals = getPrefetchSrc(dot.getB());
@@ -494,6 +496,24 @@ LogicalResult Prefetcher::initialize() {
       Value aSmem = aVals.front();
       Value bSmem = bVals.front();
       if (isBroadcasted(aSmem) || isBroadcasted(bSmem))
+        continue;
+      // Keep a dot whole if its slices need mixed-radix addressing or do not
+      // fit the buffer's layout.
+      auto rejectsSlices = [&](Value smem, unsigned opIdx) {
+        auto type = cast<triton::gpu::MemDescType>(smem.getType());
+        Attribute enc = type.getEncoding();
+        ArrayRef<int64_t> allocShape = type.getAllocShape();
+        SmallVector<int64_t> shape(type.getShape());
+        shape[shape.size() - (opIdx == 0 ? 1 : 2)] = prefetchWidth;
+        return triton::tools::isNpotAllowed() &&
+               !llvm::all_of(triton::gpu::dropPipeliningDim(allocShape, enc),
+                             llvm::isPowerOf2_64) &&
+               (triton::gpu::getMixedRadixBufferUnsupportedReason(
+                    enc, shape, allocShape, /*allowViews=*/true) ||
+                triton::gpu::getRadix2AccessUnsupportedReason(enc, shape,
+                                                              allocShape));
+      };
+      if (rejectsSlices(aSmem, 0) || rejectsSlices(bSmem, 1))
         continue;
       dot2aVals[dot] = aVals;
       dot2bVals[dot] = bVals;

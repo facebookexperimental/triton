@@ -49,7 +49,8 @@ def TensorMemory : Resource<"::mlir::triton::nvidia_gpu::TensorMemory">;
 class TTNG_Op<string mnemonic, list<Trait> traits = []>
     : Op<TritonNvidiaGPU_Dialect, mnemonic,
          !listconcat(
-             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait])> {}
+             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait,
+                      VerifyMixedRadixSharedAccessesTrait])> {}
 
 def TTNG_PackedArithOperandElement
     : AnyTypeOf<[I8, F8E8M0FNU, F8E4M3FN, F8E5M2, F16, BF16, F32],
@@ -589,6 +590,9 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
 
 def TTNG_WaitBarrierOp
     : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
+                               MemoryEffects<[MemRead<TensorMemory>,
+                                              MemWrite<TensorMemory>]>,
+                               FoldTruePredicate,
                                DeclareOpInterfaceMethods<PredicatedOpInterface>,
                                DeclareOpInterfaceMethods<
                                    MBarrierOpInterface, ["getBarrier"]>]> {
@@ -638,7 +642,7 @@ def TTNG_WaitBarrierOp
 
 def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     DeclareOpInterfaceMethods<MBarrierOpInterface, ["getBarrier", "isPerWarp"]>,
-    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
+    FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "perform the arrive operation on an mbarrier";
   let description = [{
     The `ttng.arrive_barrier` operation performs the "arrive" operation on an
@@ -1061,7 +1065,8 @@ def TTNG_AsyncTMACopyLocalToGlobalOp
 }
 
 def TTNG_AsyncTMAReduceOp
-    : TTNG_Op<"async_tma_reduce", [MemoryEffects<[MemRead<GlobalMemory>,
+    : TTNG_Op<"async_tma_reduce", [AtomicOpInterface,
+                                   MemoryEffects<[MemRead<GlobalMemory>,
                                                   MemWrite<GlobalMemory>]>,
                                    TMAStoreLikeOpInterface]> {
   let summary = "reduce result in gmem based on a TMA descriptor";
@@ -1106,6 +1111,10 @@ def TTNG_AsyncTMAReduceOp
     attr-dict `:` qualified(type($desc)) `,` qualified(type($src)) (`->` type($token)^)?
   }];
   let extraClassDeclaration = [{
+    ::mlir::Value getPtr() { return getDesc(); }
+    ::mlir::triton::MemSemantic getMemSemantic() {
+      return ::mlir::triton::MemSemantic::RELAXED;
+    }
     static bool isSupportedReduceKind(::mlir::triton::DescriptorReduceKind kind,
                                       ::mlir::Type elementType);
   }];
@@ -1370,6 +1379,7 @@ def TTNG_TCGen5MMAScaledOp
 def TTNG_TCGen5CommitOp
     : TTNG_Op<
           "tc_gen5_commit", [AttrSizedOperandSegments,
+                             FoldTruePredicate,
                              DeclareOpInterfaceMethods<PredicatedOpInterface>,
                              DeclareOpInterfaceMethods<MBarrierOpInterface>]> {
   let summary =
@@ -1652,7 +1662,7 @@ def TTNG_TMEMShiftOp : TTNG_Op<"tmem_shift"> {
 }
 
 def TTNG_TMEMCopyOp : TTNG_Op<"tmem_copy", [
-    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
+    FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "Initiate an asynchronous copy operation from shared memory to "
                 "tensor memory.";
 

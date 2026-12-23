@@ -113,6 +113,19 @@ def min_dot_size(target: GPUTarget):
     return check_dot_compatibility
 
 
+def ptxas_reg_alloc_workaround(version: str, extra_options: list[str]) -> list[str]:
+    """`--regAllocOptLevel=2` for the ptxas releases that need it, unless the caller's ptxas options pick a level.
+
+    It works around a register-allocation bug in ptxas 13.0 and 13.1 that ptxas 13.2 fixes (#12682). On fixed
+    releases it only costs performance: on H100 the TLX varlen attention forward spills more and waits for its PV
+    wgmma before the softmax instead of after it, 5-6% slower.
+    """
+    if any(o.startswith("--regAllocOptLevel") for o in extra_options):
+        return []
+    major, minor = map(int, version.split(".")[:2])
+    return ["--regAllocOptLevel=2"] if major == 13 and minor < 2 else []
+
+
 def get_ptxas(arch: int) -> knobs.NvidiaTool:
     return knobs.nvidia.ptxas
 
@@ -243,6 +256,51 @@ def _warn_disable_nv_fence_insertion_deprecated():
         "as well, and fence the handoffs within a task by hand", DeprecationWarning, stacklevel=4)
 
 
+# Register file size, warp allocation granularity and per-thread cap on sm_70+.
+_REGS_PER_SM, _REG_ALLOC_UNIT, _MAX_REGS_PER_THREAD = 65536, 256, 255
+_MIN_CTA_ASSEMBLY = ("--minnctapersm", "1")
+_PTXAS_REG_OPTIONS = ("--maxrregcount", "-maxrregcount", "--minnctapersm", "-minnctapersm", "--maxntid", "-maxntid",
+                      "--device-function-maxrregcount", "-func-maxrregcount")
+_PTX_NON_CODE = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*[\s\S]*?\*/')
+_PTX_REG_OVERRIDE = re.compile(r'(?<![\w.$])(?:\.(?:maxnreg|minnctapersm|maxntid)(?![\w.$])|setmaxnreg\.(?:inc|dec)\.)')
+_PTXAS_SPILLS = re.compile(r"(\d+) bytes spill stores,\s*(\d+) bytes spill loads\b")
+
+
+def _ctas_per_sm_by_regs(regs: int, num_warps: int) -> int:
+    regs_per_warp = -(-regs * 32 // _REG_ALLOC_UNIT) * _REG_ALLOC_UNIT
+    return _REGS_PER_SM // (regs_per_warp * num_warps)
+
+
+def _max_regs_per_thread(num_warps: int) -> int:
+    regs_per_warp = _REGS_PER_SM // num_warps // _REG_ALLOC_UNIT * _REG_ALLOC_UNIT
+    return min(_MAX_REGS_PER_THREAD, regs_per_warp // 32)
+
+
+def _entry_register_usage(log: str) -> tuple[int, bool] | None:
+    entries = re.findall(r"(?m)^ptxas info\s*:\s*Compiling entry function '([^']+)'", log)
+    if len(entries) != 1:
+        return None
+    reports = re.split(r"(?m)^ptxas info\s*:\s*Function properties for ([^\r\n]+)\r?\n", log)
+    entry_reports = [report for name, report in zip(reports[1::2], reports[2::2]) if name.strip() == entries[0]]
+    if len(entry_reports) != 1:
+        return None
+    report = entry_reports[0]
+    registers = re.findall(r"(?m)^ptxas info\s*:\s*Used (\d+) registers\b", report)
+    if len(registers) != 1 or len(_PTXAS_SPILLS.findall(report)) != 1:
+        return None
+    has_spills = any(int(stores) or int(loads) for stores, loads in _PTXAS_SPILLS.findall(log))
+    return int(registers[0]), has_spills
+
+
+def _squeeze_bought_no_cta(ptx: str, ptx_options: str | None, regs: int, num_warps: int) -> bool:
+    if _PTX_REG_OVERRIDE.search(_PTX_NON_CODE.sub(" ", ptx)):
+        return False
+    if any(opt.partition("=")[0] in _PTXAS_REG_OPTIONS for opt in (ptx_options or "").split()):
+        return False
+    cap = _max_regs_per_thread(num_warps)
+    return 0 < regs < cap and _ctas_per_sm_by_regs(regs, num_warps) == _ctas_per_sm_by_regs(cap, num_warps)
+
+
 @dataclass(frozen=True)
 class CUDAOptions:
     sr_launch: tuple = ()
@@ -320,6 +378,10 @@ class CUDAOptions:
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
     sched4reg: bool = False
+    # tcgen05.mma shared-memory descriptors as the operand's base address plus
+    # one per-tile immediate (no address mask): with `less_reg_mma`, one
+    # 32-bit add per descriptor.
+    mma_desc_offset_add: bool = False
     # Deprecated: use disable_all_nv_fence_insertion. Kept with its meaning for kernels that already set it: skip the
     # FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that read shared
     # memory written through the generic proxy, and before TMA or bulk copies into shared memory accessed through the
@@ -1002,6 +1064,9 @@ class CUDABackend(BaseBackend):
                 ir.builder(mod.context).get_int32_attr(opt.maxRegAutoWS),
             )
 
+        if opt.mma_desc_offset_add:
+            mod.set_attr("ttg.mma_desc_offset_add", ir.builder(mod.context).get_bool_attr(True))
+
         # Add early TMA store lowering attribute. Default value is True.
         if opt.early_tma_store_lowering or opt.early_tma_store_lowering is None:
             mod.set_attr("ttg.early_tma_store_lowering", ir.builder(mod.context).get_bool_attr(True))
@@ -1518,6 +1583,8 @@ class CUDABackend(BaseBackend):
         if total_num_warps is not None:
             metadata["num_warps"] = total_num_warps
         metadata["shared"] = src.get_int_attr("ttg.shared")
+        if src.get_bool_attr("ttg.has_npot_shape"):
+            metadata["has_npot_shape"] = True
         metadata["tmem_size"] = src.get_int_attr("ttg.tensor_memory_size")
         metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size") or 0
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment") or 1
@@ -1573,9 +1640,34 @@ class CUDABackend(BaseBackend):
         # compile_iq: keep Triton's compile cache canonical -- make_cubin always assembles the plain
         # (no-ACF) cubin. A tuned ACF is applied in-memory at load time via apply_compile_iq_acf
         # (see core compiler.py _maybe_apply_compile_iq), never baked into the cached cubin.
-        return self._ptxas_compile(src, opt, capability)
+        check_budget = capability >= 70 and metadata.get("has_npot_shape", False)
+        cubin, log = self._ptxas_compile(src, opt, capability, capture_log=check_budget)
+        if not check_budget:
+            return cubin
+        usage = _entry_register_usage(log)
+        num_warps = metadata["num_warps"]
+        if usage is None or not _squeeze_bought_no_cta(src, opt.ptx_options, usage[0], num_warps):
+            return cubin
 
-    def _ptxas_compile(self, src, opt, capability, apply_controls=None):
+        try:
+            retry, log = self._ptxas_compile(src, opt, capability, capture_log=True, relax_register_budget=True,
+                                             speculative=True)
+        except PTXASError as error:
+            if knobs.nvidia.dump_ptxas_log:
+                print(f"ptxas NPOT retry: kept baseline (retry failed)\n{error}")
+            return cubin
+        retry_usage = _entry_register_usage(log)
+        kept_retry = (retry_usage is not None and usage[0] < retry_usage[0] <= _max_regs_per_thread(num_warps)
+                      and not retry_usage[1])
+        if knobs.nvidia.dump_ptxas_log:
+            print(f"ptxas NPOT retry: kept {'--minnctapersm 1' if kept_retry else 'baseline'}")
+        if kept_retry:
+            metadata["ptxas_relaxed_register_budget"] = True
+            return retry
+        return cubin
+
+    def _ptxas_compile(self, src, opt, capability, apply_controls=None, *, capture_log=False,
+                       relax_register_budget=False, speculative=False):
         ptxas_tool = get_ptxas(self.target.arch)
         ptxas = ptxas_tool.path
         with (
@@ -1615,13 +1707,17 @@ class CUDABackend(BaseBackend):
             # The regular compile must stay plain, or the launch-time A/B would compare ACF to ACF.
             ptx_extra_options += list(apply_controls or [])
 
+            reg_alloc = ptxas_reg_alloc_workaround(ptxas_tool.version, ptx_extra_options)
+
             ptxas_cmd = [
                 ptxas,
                 *debug_info,
                 *fmad,
                 "-v",
                 *disable_opt,
+                *reg_alloc,
                 *ptx_extra_options,
+                *(_MIN_CTA_ASSEMBLY if relax_register_budget else ()),
                 f"--gpu-name={arch}",
                 fsrc.name,
                 "-o",
@@ -1629,9 +1725,12 @@ class CUDABackend(BaseBackend):
             ]
             try:
                 run_subprocess(ptxas_cmd, check=True, close_fds=False, stderr=flog, env=knobs.nvidia.get_tool_env())
-                if knobs.nvidia.dump_ptxas_log:
+                log = ""
+                if capture_log or knobs.nvidia.dump_ptxas_log:
                     with open(flog.name) as log_file:
-                        print(log_file.read())
+                        log = log_file.read()
+                if knobs.nvidia.dump_ptxas_log:
+                    print(log)
 
                 if os.path.exists(fsrc.name):
                     os.remove(fsrc.name)
@@ -1643,6 +1742,12 @@ class CUDABackend(BaseBackend):
                 if os.path.exists(flog.name):
                     os.remove(flog.name)
 
+                if speculative and not knobs.nvidia.dump_ptxas_log:
+                    os.unlink(fsrc.name)
+                    if os.path.exists(fbin):
+                        os.unlink(fbin)
+                    raise PTXASError(log) from e
+
                 if e.returncode == 255:
                     error = "Internal Triton PTX codegen error"
                 elif e.returncode == 128 + signal.SIGSEGV:
@@ -1651,6 +1756,9 @@ class CUDABackend(BaseBackend):
                     error = f"`ptxas` failed with error code {e.returncode}"
 
                 error = f"{error}\n`ptxas` stderr:\n{log}\nRepro command: {' '.join(ptxas_cmd)}\n"
+                if speculative:
+                    # The caller reports this diagnostic together with the fallback decision.
+                    raise PTXASError(error) from e
 
                 print(f"""
 
@@ -1667,7 +1775,7 @@ please share the reproducer above with Triton project.
                 cubin = f.read()
             if os.path.exists(fbin):
                 os.remove(fbin)
-        return cubin
+        return cubin, log
 
     def apply_compile_iq_acf(self, ck):
         """compile_iq consumption (gated by TRITON_COMPILE_IQ_APPLY).
@@ -1693,15 +1801,19 @@ please share the reproducer above with Triton project.
             # the ptxas that produced it. Only the assembly is reused cross-process; the launch-time
             # plain-vs-ACF A/B still re-runs per process (the win decision stays in-memory). This never
             # touches Triton's compile cache (which stays plain) -- only the compile_iq ACF store.
-            cubin = store.read_acf_cubin(sha, arch, ver)
+            # The PTX hash is unchanged by a retry, but its A/B twin must use the same budget.
+            relax_register_budget = getattr(ck.metadata, "ptxas_relaxed_register_budget", False)
+            variant = "minnctapersm1" if relax_register_budget else ""
+            cubin = store.read_acf_cubin(sha, arch, ver, variant=variant)
             if cubin is None:
                 controls = acf_args_for(ptx, arch, ver)  # ACF-store hit + ptxas version gate
                 if not controls:
                     return
                 # opt fields used by _ptxas_compile (enable_fp_fusion, ptx_options) live on ck.metadata
                 # (it is built from {**options.__dict__}); capability matches make_cubin (self.target.arch).
-                cubin = self._ptxas_compile(ptx, ck.metadata, self.target.arch, apply_controls=controls)
-                store.write_acf_cubin(sha, arch, ver, cubin)  # persist assembly -> skip ptxas next time
+                cubin, _ = self._ptxas_compile(ptx, ck.metadata, self.target.arch, apply_controls=controls,
+                                               relax_register_budget=relax_register_budget)
+                store.write_acf_cubin(sha, arch, ver, cubin, variant=variant)
                 store.dlog("consume", f"assembled+cached ACF cubin {sha[:16]} {arch} ptxas={ver}")
             else:
                 store.dlog("consume", f"loaded ACF cubin from store {sha[:16]} {arch} ptxas={ver}")

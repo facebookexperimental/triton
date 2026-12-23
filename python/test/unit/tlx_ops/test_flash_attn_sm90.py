@@ -96,15 +96,22 @@ def test_flash_attn_bwd(Z, H, N_CTX, HEAD_DIM, causal, dtype_name):
     dtype = DTYPES[dtype_name]
     torch.manual_seed(0)
     q, k, v = _qkv(Z, H, N_CTX, HEAD_DIM, dtype, requires_grad=True)
-    rq, rk, rv = (tensor.detach().clone().requires_grad_() for tensor in (q, k, v))
     do = torch.randn_like(q)
 
-    flash_attn(q, k, v, causal=causal, space="smoke").backward(do)
-    _sdpa(rq, rk, rv, causal).backward(do)
+    # Batch items are independent. Compute the reference before allocating TLX gradients.
+    ref_grads = tuple(torch.empty_like(tensor) for tensor in (q, k, v))
+    for idx in range(Z):
+        batch = slice(idx, idx + 1)
+        inputs = tuple(tensor[batch].detach().requires_grad_() for tensor in (q, k, v))
+        grads = torch.autograd.grad(_sdpa(*inputs, causal=causal), inputs, do[batch])
+        for ref_grad, grad in zip(ref_grads, grads):
+            ref_grad[batch].copy_(grad)
 
-    for got, expected in ((q.grad, rq.grad), (k.grad, rk.grad), (v.grad, rv.grad)):
-        assert torch.isfinite(got).all()
-        torch.testing.assert_close(got, expected, atol=0.2, rtol=0.1)
+    flash_attn(q, k, v, causal=causal, space="smoke").backward(do)
+    for got, expected in zip((q.grad, k.grad, v.grad), ref_grads):
+        for got_batch, expected_batch in zip(got, expected):
+            assert torch.isfinite(got_batch).all()
+            torch.testing.assert_close(got_batch, expected_batch, atol=0.2, rtol=0.1)
 
 
 @pytest.mark.parametrize(
