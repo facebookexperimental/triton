@@ -2773,6 +2773,7 @@
                 difference("Driver", a.driver, b.driver);
                 difference("Runtime", a.runtime, b.runtime);
                 difference("PyTorch", a.torch, b.torch);
+                difference("Machine", a.machine, b.machine);
                 difference("NUMA", a.env, b.env);
                 if (
                     left === right &&
@@ -3330,7 +3331,7 @@
                 restoreState = null;
                 if (on) S.picked.add(id);
                 else S.picked.delete(id);
-                S.group = S.picked.size ? "input" : S.op === "*" ? "op" : "none";
+                if (S.group !== "machine") S.group = S.picked.size ? "input" : S.op === "*" ? "op" : "none";
                 S.hidden.clear();
                 redraw();
             }
@@ -3423,6 +3424,7 @@
                     ["op", "Operation"],
                     ["dir", "Direction"],
                     ["dtype", "Dtype"],
+                    ["machine", "Machine"],
                     ["input", "Individual inputs"],
                     ...dims.map((d) => ["@" + d, d]),
                 ];
@@ -3476,7 +3478,7 @@
                 restoreState = null;
                 S.picked = new Set(activeRows.map((c) => c.id));
                 S.hidden.clear();
-                S.group = "input";
+                if (S.group !== "machine") S.group = "input";
                 redraw();
             }
             function chooseRun(b, date) {
@@ -3491,21 +3493,27 @@
                 const first = visibleRuns.find((x) => x.rs.length);
                 return first ? [first.i, first.rs.at(-1)] : [S.branch, null];
             }
+            function seriesRuns(rs, machine) {
+                return machine ? rs.filter((r) => r.machine === machine) : rs;
+            }
             function buildSeries() {
                 const selected = catalog.filter((c) => !S.picked.size || S.picked.has(c.id)),
+                    byMachine = S.group === "machine",
                     groups = new Map();
-                for (const c of selected) {
+                // Machine belongs to a run, not an input. Every machine uses the same selection.
+                for (const c of byMachine ? [] : selected) {
                     const name = groupName(c);
                     if (!groups.has(name)) groups.set(name, []);
                     groups.get(name).push(c);
                 }
-                function seriesPoints(i, rs, cases) {
+                function seriesPoints(i, rs, cases, machine) {
                     const idx = S.metric === "t" ? 0 : 1,
                         history = new Map(),
                         shown = new Set(rs);
-                    const grouped = i === 0 && idx === 0 && cases.length > 1;
+                    // Precomputed single-input guides include other machines.
+                    const grouped = i === 0 && idx === 0 && (cases.length > 1 || byMachine);
                     const points = [];
-                    for (const r of grouped ? runs(0) : rs) {
+                    for (const r of seriesRuns(grouped ? runs(i) : rs, machine)) {
                         const values = [],
                             members = [];
                         for (const c of cases) {
@@ -3525,7 +3533,7 @@
                                 past = history.get(cohort) || { last: [], peak: null };
                             best = past.peak;
                             if (past.last.length === 3 && t - past.last[0].t <= 14) recent = past.median;
-                            past.last.push({ t, value });
+                            if (cases.length > 1 || !runCells(cases[0], r)[2]) past.last.push({ t, value });
                             if (past.last.length > 3) past.last.shift();
                             if (past.last.length === 3 && t - past.last[0].t <= 14) {
                                 past.median = past.last.map((x) => x.value).sort((a, b) => a - b)[1];
@@ -3545,15 +3553,17 @@
                 sharedDtype = types.size === 1 ? [...types][0] : "";
                 const result = [];
                 for (const { i, rs } of visibleRuns) {
-                    for (const [key, cases] of groups) {
+                    const lines = byMachine ? new Map(rs.slice().reverse().map((r) => [r.machine, selected])) : groups;
+                    for (const [key, cases] of lines) {
+                        const machine = byMachine ? key : null;
                         const label =
                             S.group === "input"
                                 ? (S.op === "*" ? opTitle(cases[0].k) + " · " : "") + inputText(cases[0])
                                 : key.replace(/^@/, "");
                         const name = i + "|" + key;
-                        const color = colorFor(i, key, groups.size, result.length);
-                        const points = seriesPoints(i, rs, cases);
-                        result.push({ name, label, color, i, cases, points });
+                        const color = colorFor(i, key, lines.size, result.length);
+                        const points = seriesPoints(i, rs, cases, machine);
+                        result.push({ name, label, color, i, cases, points, machine });
                     }
                 }
                 return result;
@@ -3583,7 +3593,7 @@
             function runDelta(t, compact = false) {
                 const { s, p, c, v } = t,
                     idx = S.metric === "t" ? 0 : 1,
-                    history = runs(s.i),
+                    history = seriesRuns(runs(s.i), s.machine),
                     members = c ? [c] : s.cases;
                 for (let i = history.indexOf(p.r) - 1; i >= 0; i--) {
                     const prior = history[i],
@@ -3950,7 +3960,9 @@
                     .filter(Boolean)
                     .join(" · ");
                 $("listcontext").innerHTML =
-                    `<span title="${esc(runInfo)}">${select("Inspect run", runOptions, b + "|" + r.id, "const [i,d]=this.value.split('|');chooseRun(+i,d)")}</span> · ${activeRows.length} shown${S.picked.size ? " · " + S.picked.size + " selected" : ""}`;
+                    `<span title="${esc(runInfo)}">${select("Inspect run", runOptions, b + "|" + r.id, "const [i,d]=this.value.split('|');chooseRun(+i,d)")}</span> · Machine ${esc(r.machine)} · ${activeRows.length} shown${S.picked.size ? " · " + S.picked.size + " selected" : ""}`;
+                if (S.group === "machine")
+                    $("listcontext").append(" · Table history includes all machines. Chart guides use only the selected line.");
                 const head = [
                     ["name", "Input / dtype"],
                     ["status", "Perf status"],
@@ -3984,7 +3996,7 @@
                                   Object.entries(c.attrs)
                                       .map(([k, v]) => k + "=" + v)
                                       .join(" · ");
-                              return `<tr data-id="${esc(c.id)}" onmouseenter="spotlight(graphData.findIndex(s=>s.i===${b}&&s.cases.some(c=>c.id===this.dataset.id)))" onmouseleave="spotlight(-1)" class="${S.picked.has(c.id) ? "selected" : ""}"><td><label title="${esc(title)}"><input type="checkbox" ${S.picked.has(c.id) ? "checked" : ""} onchange="toggleKey(catalog[${c.index}].id,this.checked)"><span>${S.op === "*" ? `<b>${esc(opTitle(c.k))}</b><br>` : ""}${
+                              return `<tr data-id="${esc(c.id)}" onmouseenter="spotlight(graphData.findIndex(s=>s.i===${b}&&(!s.machine||s.machine===selectedRun()[1].machine)&&s.cases.some(c=>c.id===this.dataset.id)))" onmouseleave="spotlight(-1)" class="${S.picked.has(c.id) ? "selected" : ""}"><td><label title="${esc(title)}"><input type="checkbox" ${S.picked.has(c.id) ? "checked" : ""} onchange="toggleKey(catalog[${c.index}].id,this.checked)"><span>${S.op === "*" ? `<b>${esc(opTitle(c.k))}</b><br>` : ""}${
                                   S.group === "input"
                                       ? graphData
                                             .filter((s) => s.cases[0].id === c.id && !S.hidden.has(s.name))
@@ -4444,7 +4456,7 @@
                     ? `${size} input${size === 1 ? "" : "s"}${compare ? " × 2 branches" : ""}`
                     : S.group === "none"
                       ? `Geomean of ${size} input${size === 1 ? "" : "s"}`
-                      : `${size} inputs grouped by ${S.group === "op" ? "operation" : S.group === "dir" ? "direction" : S.group.replace(/^@/, "")}`;
+                      : `${size} input${size === 1 ? "" : "s"} grouped by ${S.group === "op" ? "operation" : S.group === "dir" ? "direction" : S.group.replace(/^@/, "")}`;
                 const scope = [compare ? "" : branches[S.branch], sharedDtype, unit()].filter(Boolean).join(" · ");
                 $("scope").textContent = r?.backfill ? `DevGPU backfill · ${scope}` : scope;
                 if (r?.backfill) $("scope").title = runNote(r);
@@ -4730,7 +4742,7 @@
                 if (!draft.size) return;
                 $("inputDlg").close();
                 S.picked = new Set(draft);
-                S.group = "input";
+                if (S.group !== "machine") S.group = "input";
                 S.status = S.search = "";
                 eventId = restoreState = null;
                 S.hidden.clear();
@@ -4828,8 +4840,7 @@
                 const cases = t.c ? [t.c] : t.s.cases;
                 let b = t.p.r;
                 const idx = S.metric === "t" ? 0 : 1;
-                const prior = history
-                    .slice(0, history.indexOf(b))
+                const prior = seriesRuns(history.slice(0, history.indexOf(b)), t.s.machine)
                     .reverse()
                     .find((r) => cases.some((c) => runCells(c, r)?.[idx] > 0));
                 let [left, a] = extend ? selectedRun() : [branch, prior];
@@ -4847,7 +4858,7 @@
                         ? ""
                         : '<button class="dismiss" aria-label="Close investigation" onclick="closeInspection()">×</button>';
                 if (!a || !b) {
-                    box.innerHTML = `<div class="inspect"><div class="investigationBar">No earlier run on this branch. ${close}</div></div>`;
+                    box.innerHTML = `<div class="inspect"><div class="investigationBar">No earlier measurement for this series. ${close}</div></div>`;
                     return;
                 }
                 const scope = new Set(ids.map((id) => id.split("#")[0]));
@@ -4911,6 +4922,7 @@
                     const pins = graph?.pins?.[graph.tips?.[r.sha]] || {};
                     return {
                         GPU: r.gpu,
+                        Machine: r.machine,
                         Source: measurementSource(r),
                         Driver: r.driver,
                         PyTorch: r.torch,
