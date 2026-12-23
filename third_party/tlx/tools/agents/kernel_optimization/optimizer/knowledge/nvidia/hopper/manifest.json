@@ -25,6 +25,7 @@
     "hopper-online-softmax.md",
     "hopper-cluster-operand-sharing.md",
     "hopper-grouped-gemm.md",
-    "hopper-block-sparse-kloop.md"
+    "hopper-block-sparse-kloop.md",
+    "hopper-output-pointer-increment.md"
   ]
 }
