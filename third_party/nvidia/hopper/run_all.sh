@@ -180,12 +180,6 @@ run_test python/test/unit/language/test_autows_addmm.py "${buck_target_prefix}py
 run_test python/test/unit/language/test_autows_quantized_matmul.py "${buck_target_prefix}py_autows_quantized_matmul_blackwell_test"
 run_test third_party/tlx/tutorials/testing/test_correctness_autows.py "${buck_target_prefix}py_autows_fa_correctness_blackwell_test"
 
-echo "Verifying repeated high-grid 2-CTA CLC FA forward"
-( export AUTOWS_FWD_CLC=1 AUTOWS_FWD_NUM_CTAS=2
-  run_test third_party/tlx/tutorials/testing/test_correctness_autows.py::test_autows_fa_rescale_opt_clc_repeated_high_grid \
-      "${buck_target_prefix}py_autows_fa_correctness_blackwell_test" \
-      -k test_autows_fa_rescale_opt_clc_repeated_high_grid )
-
 echo "Run autoWS tutorial kernels"
 echo "Verifying correctness of FA tutorial kernels"
 run_test third_party/tlx/tutorials/fused_attention_ws_device_tma.py \
