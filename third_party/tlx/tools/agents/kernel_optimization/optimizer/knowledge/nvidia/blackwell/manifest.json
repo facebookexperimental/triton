@@ -19,6 +19,7 @@
     "blackwell-block-scaled-mma.md",
     "blackwell-grouped-gemm.md",
     "blackwell-2cta-gemm.md",
-    "blackwell-multi-cta-reduction.md"
+    "blackwell-multi-cta-reduction.md",
+    "blackwell-enable-clc.md"
   ]
 }
