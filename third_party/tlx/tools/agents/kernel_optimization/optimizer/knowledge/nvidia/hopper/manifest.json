@@ -23,6 +23,7 @@
     "hopper-gemm-tile-selection.md",
     "hopper-shared-memory-transpose.md",
     "hopper-online-softmax.md",
-    "hopper-cluster-operand-sharing.md"
+    "hopper-cluster-operand-sharing.md",
+    "hopper-grouped-gemm.md"
   ]
 }
