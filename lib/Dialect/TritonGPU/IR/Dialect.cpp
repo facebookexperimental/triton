@@ -4181,14 +4181,52 @@ struct TritonGPUInferLayoutInterface
     return success();
   }
 
+  // A linear layout carries its own shape, so expand_dims of it is the same
+  // layout with a size-1 dimension inserted at `axis`: every basis maps to
+  // coordinate 0 along the new dimension, and the registers do not move.
+  static LogicalResult
+  inferLinearExpandDimsEncoding(Attribute operandEncoding, unsigned axis,
+                                Attribute &resultEncoding,
+                                std::optional<Location> location) {
+    MLIRContext *ctx = operandEncoding.getContext();
+    const LinearLayout &ll =
+        isa<LinearEncodingAttr>(operandEncoding)
+            ? cast<LinearEncodingAttr>(operandEncoding).getLinearLayout()
+            : cast<GenericLinearEncodingAttr>(operandEncoding)
+                  .getLinearLayout();
+    unsigned rank = ll.getNumOutDims();
+    if (!ll.isRadix2() || axis > rank)
+      return emitOptionalError(
+          location, "cannot expand dims of this linear layout operand");
+    auto namedBases = ll.getBases();
+    for (auto &bases : llvm::make_second_range(namedBases))
+      for (auto &basis : bases)
+        basis.insert(basis.begin() + axis, 0);
+    auto oldNames = llvm::to_vector(ll.getOutDimNames());
+    auto newNames = standardOutDimNames(ctx, rank + 1);
+    SmallVector<std::pair<StringAttr, int32_t>> outDims;
+    for (unsigned d = 0, src = 0; d <= rank; ++d)
+      outDims.push_back(
+          {newNames[d], d == axis ? 1 : ll.getOutDimSize(oldNames[src++])});
+    LinearLayout expanded(std::move(namedBases), outDims,
+                          /*requireSurjective=*/ll.isSurjective());
+    resultEncoding = inferEncodingFromLinearLayout(ctx, std::move(expanded),
+                                                   operandEncoding);
+    return success();
+  }
+
   LogicalResult
   inferExpandDimsOpEncoding(Attribute operandEncoding, unsigned axis,
                             Attribute &resultEncoding,
                             std::optional<Location> location) const override {
     auto sliceEncoding = mlir::dyn_cast<SliceEncodingAttr>(operandEncoding);
-    if (!sliceEncoding)
+    if (!sliceEncoding) {
+      if (isa<LinearEncodingAttr, GenericLinearEncodingAttr>(operandEncoding))
+        return inferLinearExpandDimsEncoding(operandEncoding, axis,
+                                             resultEncoding, location);
       return emitOptionalError(
           location, "ExpandDimsOp operand encoding must be SliceEncodingAttr");
+    }
     if (sliceEncoding.getDim() != axis)
       return emitOptionalError(
           location, "Incompatible slice dimension for ExpandDimsOp operand");
