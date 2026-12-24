@@ -14,6 +14,7 @@
     "blackwell-tmem-storage-aliasing.md",
     "blackwell-tmem-epilogue-fusion.md",
     "blackwell-persistent-tcgen05.md",
-    "blackwell-warp-spec-gemm.md"
+    "blackwell-warp-spec-gemm.md",
+    "blackwell-warp-spec-attention.md"
   ]
 }
