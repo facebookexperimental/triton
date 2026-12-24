@@ -591,7 +591,7 @@ def test_hstu_cross_attn_rejects_invalid_inputs():
         hstu_cross_attn(q, q, q, offsets, 8, scale, space="heuristic")
 
 
-def test_hstu_cross_attn_curated_space_narrows_the_grid_per_head_dim():
+def test_hstu_cross_attn_curated_space_narrows_the_grid_per_head_dim(monkeypatch):
     xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
     grid = xa.get_fwd_triton_spec_configs()
     for head_dim in (64, 128):
@@ -603,9 +603,28 @@ def test_hstu_cross_attn_curated_space_narrows_the_grid_per_head_dim():
         assert xa._prune_fwd_to_curated(grid, {}, HEAD_DIM=head_dim) == grid
     kernel = xa._tlx_gfx950_cross_attn_fwd
     assert len(kernel.curated.configs) == len(kernel.full.configs) == len(grid)
-    # The backward space is small already, so its curated space is the full one.
-    bwd = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")._tlx_gfx950_cross_attn_bwd
-    assert bwd.curated is bwd.full
+    # The backward curated space prunes the split-ds_read variants at small query lengths; full stays unpruned.
+    # Go through the registered tuner, so a decorator that dropped the prune fails here too.
+    bwd_mod = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    bwd = bwd_mod._tlx_gfx950_cross_attn_bwd
+    assert bwd.curated is not bwd.full
+    # Autotuner.run fills nargs before pruning; the prune reads only max_q_len from the kwargs.
+    monkeypatch.setattr(bwd.curated, "nargs", {}, raising=False)
+    stock = {(m, n, w, None) for m in (32, 64) for n in (64, 128) for w in (1, 2, 3)}
+    split = {(m, 128, w, False) for m in (32, 64) for w in (1, 2, 3)}
+
+    def keys(configs):
+        return {(c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.kwargs["waves_per_eu"], c.combine_ds_read_b64)
+                for c in configs}
+
+    small = bwd.curated.prune_configs({"max_q_len": 64})
+    assert len(small) == 12 and keys(small) == stock
+    large = bwd.curated.prune_configs({"max_q_len": 128})
+    assert len(large) == 18 and keys(large) == stock | split
+    assert bwd.full.early_config_prune is None
+    assert len(bwd.full.configs) == 18 and keys(bwd.full.configs) == stock | split
+    smoke = bwd_mod._bwd_smoke_configs()
+    assert len(smoke) == 1 and keys(smoke) == {(32, 64, 1, None)}
 
 
 def test_hstu_cross_attn_space_selects_its_autotuner(monkeypatch):
@@ -624,6 +643,44 @@ def test_hstu_cross_attn_defaults_to_the_curated_space(monkeypatch):
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0)
     xa.hstu_cross_attn(None, None, None, None, None, 0, 0, None, 1.0, space="full")
     assert seen == ["curated", "full"]
+
+
+def test_hstu_cross_attn_backward_keeps_the_space_its_forward_requested(monkeypatch):
+    # Curated and full no longer share a backward tuner, so the module-global
+    # space a later forward leaves behind must not retune an earlier backward:
+    # a curated max_q_len=32 backward would lose its split-read prune.
+    xa = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950")
+    bwd_mod = importlib.import_module("triton.tlx.ops.kernels.hstu_cross_attn.gfx950_bwd")
+    monkeypatch.setattr(xa._util, "_SPACE", "curated")
+    # Isolate the space plumbing from kernel execution, as the route tests do.
+    monkeypatch.setattr(xa, "tlx_gfx950_cross_attn_fwd", lambda **kwargs:
+                        (torch.zeros_like(kwargs["q"]), torch.empty(0)))
+    seen = []
+
+    class _Recorder:
+
+        def __init__(self, space):
+            self.space = space
+
+        def __getitem__(self, grid):
+            return lambda **kwargs: seen.append((self.space, kwargs["max_q_len"]))
+
+    kernel = bwd_mod._tlx_gfx950_cross_attn_bwd
+    for space in ("curated", "full", "smoke"):
+        monkeypatch.setattr(kernel, space, _Recorder(space))
+
+    outputs = []
+    for space, max_q_len in (("curated", 32), ("full", 64), ("smoke", 32)):
+        q = torch.randn(max_q_len, 1, 128, requires_grad=True)
+        k = torch.randn(64, 1, 128, requires_grad=True)
+        v = torch.randn(64, 1, 128, requires_grad=True)
+        out = xa.hstu_cross_attn(q, k, v, torch.tensor([0, 64]), torch.tensor([0, max_q_len]), 64, max_q_len,
+                                 torch.tensor(0.1), 0.1, space=space)
+        outputs.append((out, q))
+    assert xa._util._SPACE == "smoke"
+    for out, q in outputs:
+        torch.autograd.grad(out, q, torch.ones_like(out))
+    assert seen == [("curated", 32), ("full", 64), ("smoke", 32)]
 
 
 @requires_gfx950
@@ -2429,8 +2486,14 @@ def test_hstu_cross_attn_gfx950_folded_gqa_default_backward(monkeypatch, cap):
 
     class ObserveGenericBackward:
 
+        def __init__(self, tuner=None):
+            self.tuner = generic if tuner is None else tuner
+
+        def select(self, space=None):
+            return ObserveGenericBackward(generic.select(space))
+
         def __getitem__(self, grid):
-            launch = generic[grid]
+            launch = self.tuner[grid]
 
             def observe(**kwargs):
                 calls.append((tuple(kwargs["Q"].shape), kwargs["G"], kwargs["num_softmax_heads"], kwargs["max_q_len"]))
