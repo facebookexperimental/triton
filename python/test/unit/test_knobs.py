@@ -309,6 +309,40 @@ def test_amd_llvm_options_concurrent():
     assert results == [expected[arch] for arch in archs]
 
 
+def test_amd_combine_ds_read_b64_codegen_concurrent():
+    from triton.backends.amd import compiler
+
+    compiler.llvm.init_targets()
+    source = (
+        'target triple = "amdgcn-amd-amdhsa"\n'
+        "define amdgpu_kernel void @two_b64(ptr addrspace(3) %p, ptr addrspace(1) %out) {\n"
+        "  %p1 = getelementptr inbounds i8, ptr addrspace(3) %p, i32 64\n"
+        "  %a = load <2 x float>, ptr addrspace(3) %p, align 8\n"
+        "  %b = load <2 x float>, ptr addrspace(3) %p1, align 8\n"
+        "  %s = fadd <2 x float> %a, %b\n"
+        "  store <2 x float> %s, ptr addrspace(1) %out\n"
+        "  ret void\n}\n")
+    backend = compiler.HIPBackend(GPUTarget("hip", "gfx950", 64))
+
+    def emit(value):
+        opts = {} if value is None else {"combine_ds_read_b64": value}
+        return backend.make_amdgcn(source, {}, backend.parse_options(opts))
+
+    # Unset passes no flag, so it matches the explicit LLVM default exactly.
+    expected = {value: emit(value) for value in (None, True, False)}
+    assert expected[None] == expected[True]
+    assert "ds_read2_b64" in expected[None]
+    assert "ds_read2_b64" not in expected[False]
+    assert expected[False].count("ds_read_b64") == 2
+
+    # The LLVM option is process-wide. Compilations that request different
+    # values must serialize instead of seeing each other's setting.
+    values = [(None, True, False)[index % 3] for index in range(24)]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(emit, values))
+    assert results == [expected[value] for value in values]
+
+
 def test_triton_home(fresh_knobs, monkeypatch):
     initial_home = fresh_knobs.cache.home_dir
     assert initial_home == os.path.expanduser("~/")

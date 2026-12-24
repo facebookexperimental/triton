@@ -792,6 +792,32 @@ class TestWarpPipeSplitKCodegen(TestCase):
         self.assertIn("store_output", nosplit)
 
 
+class TestAMDCompileMeta(TestCase):
+    """The template-config bridge forwards `combine_ds_read_b64` and nothing else."""
+
+    def test_combine_ds_read_b64_reaches_backend_options(self):
+        from triton.language.extra.tlx.inductor.registry import (
+            _update_tlx_amd_compile_meta, )
+
+        result = _update_tlx_amd_compile_meta(
+            {"backend_options": {"num_warps": 4}},
+            {
+                "BLOCK_M": 128,
+                "matrix_instr_nonkdim": 16,
+                "combine_ds_read_b64": False,
+            },
+        )
+        self.assertEqual(result["backend_options"], {
+            "num_warps": 4,
+            "combine_ds_read_b64": False,
+        })
+        # A template that doesn't set the option gets no backend option at all.
+        self.assertEqual(
+            _update_tlx_amd_compile_meta({}, {"BLOCK_M": 128}),
+            {},
+        )
+
+
 class TestWarpPipeLDSBudget(TestCase):
     """LDS-budget validation for the AMD warp-pipe tile pools.
 
