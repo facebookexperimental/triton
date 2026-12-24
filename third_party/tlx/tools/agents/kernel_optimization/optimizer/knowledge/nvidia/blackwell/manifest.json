@@ -6,6 +6,7 @@
     "persistent-clc-scheduling.md",
     "overlapping-tmem-accumulators.md",
     "blackwell-machine-limits.md",
-    "blackwell-tensor-memory-layout.md"
+    "blackwell-tensor-memory-layout.md",
+    "blackwell-tmem-accumulator-loop.md"
   ]
 }
