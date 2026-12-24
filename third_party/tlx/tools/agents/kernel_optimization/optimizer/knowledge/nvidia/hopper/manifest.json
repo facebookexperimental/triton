@@ -18,6 +18,7 @@
     "hopper-pipeline-else-prefetch.md",
     "hopper-shared-memory-buffer.md",
     "hopper-accumulator-orchestration.md",
-    "hopper-epilogue-subtile-split-store.md"
+    "hopper-epilogue-subtile-split-store.md",
+    "hopper-multi-stage-invariants.md"
   ]
 }
