@@ -19,6 +19,7 @@
     "hopper-shared-memory-buffer.md",
     "hopper-accumulator-orchestration.md",
     "hopper-epilogue-subtile-split-store.md",
-    "hopper-multi-stage-invariants.md"
+    "hopper-multi-stage-invariants.md",
+    "hopper-gemm-tile-selection.md"
   ]
 }
