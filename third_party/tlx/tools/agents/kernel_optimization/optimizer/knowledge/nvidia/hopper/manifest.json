@@ -10,6 +10,7 @@
     "hopper-warp-spec-pipeline-overlap.md",
     "hopper-software-pipelining-sync.md",
     "hopper-device-tma.md",
-    "hopper-host-tma.md"
+    "hopper-host-tma.md",
+    "hopper-tma-descriptor-shapes.md"
   ]
 }
