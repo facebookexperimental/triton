@@ -302,7 +302,9 @@ def maybe_register_custom_op(op_name, mutates_args):
 
 # "curated" autotunes over the kernel's curated config list for the call's
 # regime; "full" over the whole grid; "smoke" runs one config per kernel, for
-# correctness tests. Set by `gfx950.hstu_cross_attn` before each launch.
+# correctness tests. Set by `gfx950.hstu_cross_attn` before the forward launch;
+# the autograd function saves it there and passes it to the backward op, so an
+# interleaved forward in another space cannot retune an earlier backward.
 _SPACE: str = "curated"
 
 
@@ -314,8 +316,10 @@ class _SpaceAutotuner:
         self.smoke = smoke
         self.curated = curated if curated is not None else full
 
-    def select(self):
-        return {"curated": self.curated, "full": self.full, "smoke": self.smoke}[_SPACE]
+    def select(self, space=None):
+        # Direct kernel and backward-op calls have no saved space, so they keep
+        # following the module-global one their callers set.
+        return {"curated": self.curated, "full": self.full, "smoke": self.smoke}[_SPACE if space is None else space]
 
     def __getitem__(self, grid):
         return self.select()[grid]
