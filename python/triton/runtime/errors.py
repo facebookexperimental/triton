@@ -47,7 +47,7 @@ _BREAKDOWN_MAX_LISTED_ALLOCATIONS = 10
 _BREAKDOWN_MAX_LISTED_RESERVATIONS = 10
 _BREAKDOWN_MAX_FIELD_CHARS = 200
 _BREAKDOWN_ALLOCATION_KINDS = ("explicit", "scratch", "virtual")
-_BREAKDOWN_RESERVATION_KINDS = ("alignment", "cluster_barrier", "minimum", "profiling")
+_BREAKDOWN_RESERVATION_KINDS = ("alignment", "cluster_barrier", "fence_async_shared", "minimum", "profiling")
 
 
 def _check_breakdown_range(offset, size, bound):

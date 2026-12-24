@@ -1617,6 +1617,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: def amd_fence_async_shared(
+  // CHECK: tlx.fence("async_shared") #
+  tt.func public @amd_fence_async_shared() attributes {noinline = false} {
+    amdg.fence_async_shared
+    tt.return
+  }
+}
+
+// -----
+
 // Elementwise ops that already have an exact TLX spelling. The NaN-quieting
 // arith.maximumf/minimumf were missing alongside their maxnumf/minnumf peers.
 

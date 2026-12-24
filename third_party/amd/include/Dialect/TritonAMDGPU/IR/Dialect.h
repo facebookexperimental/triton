@@ -53,6 +53,11 @@ constexpr llvm::StringLiteral kFp6PackedAttrName = "amdg.fp6_packed";
 inline constexpr llvm::StringLiteral kAsyncCompletionScopeAttrName =
     "amdg.completion_scope";
 
+/// Module attribute: byte offset from `global_smem` of the LDS scratch area
+/// that `amdg.fence_async_shared` uses on gfx1250.
+inline constexpr llvm::StringLiteral kFenceAsyncSharedScratchOffsetAttrName =
+    "amdg.fence_async_shared_scratch_offset";
+
 /// Returns the number of dwords for a TDM tensor descriptor based on rank.
 /// 2D tensors: group0 (4) + group1 (8) = 12 dwords
 /// 3D-5D tensors: group0 (4) + group1 (8) + group2 (4) + group3 (4) = 20 dwords

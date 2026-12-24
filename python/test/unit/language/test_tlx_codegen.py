@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import torch
 from triton.compiler.compiler import ASTSource, compile as triton_compile
 from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 from triton.backends.amd import compiler as amd_compiler
 from triton.tlx.ops.kernels.flash_attn import gfx950 as _amd_fa_cluster_module
 from triton.tlx.ops.kernels.mm_mxfp import gfx950 as _amd_mm_mxfp
@@ -7170,6 +7171,48 @@ def test_amd_split_workgroup_barrier_requires_gfx1250(compile_fn):
             signature={"x_ptr": "*fp32", "y_ptr": "*fp32"},
             constexprs={"BAR": 0, "COUNT": 128},
         )
+
+
+@triton.jit
+def _fence_async_shared_kernel(X, Y, BLOCK: tl.constexpr, SCOPE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+    tlx.local_store(buf[0], tl.load(X + offsets))
+    tlx.fence(SCOPE)
+    tlx.workgroup_barrier()
+    tl.store(Y + offsets, tlx.local_load(buf[0]))
+
+
+def _compile_fence_async_shared(target, scope="async_shared"):
+    return compile_for_target(
+        _fence_async_shared_kernel,
+        signature={"X": "*fp32", "Y": "*fp32", "BLOCK": "constexpr", "SCOPE": "constexpr"},
+        constexprs={"BLOCK": 256, "SCOPE": scope},
+        target=target,
+    )
+
+
+@pytest.mark.parametrize("target", [GFX1250, GFX950], ids=["gfx1250", "gfx950"])
+def test_fence_async_shared_amd(target):
+    """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
+    compiled = _compile_fence_async_shared(target)
+    assert len(re.findall(r"amdg\.fence_async_shared\b", compiled.asm["ttgir"])) == 1
+    gfx1250 = target is GFX1250
+    asm = compiled.asm["amdgcn"]
+    assert asm.count("ds_or_b32") == (1 if gfx1250 else 0)
+    assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+    if gfx1250:
+        # The wave drains its LDS store before it reaches the barrier.
+        fence = asm.index("ds_or_b32")
+        assert asm.index("ds_store") < fence < asm.index("s_wait_dscnt", fence) < asm.index("s_barrier_signal -1")
+        # The out-of-resource report lists the scratch reservation.
+        error = OutOfResources(compiled.metadata.shared, 0, "shared memory", compiled.metadata.shared_memory_breakdown)
+        assert "reservation [fence_async_shared]: 128 bytes at offset 1024" in str(error)
+
+
+def test_fence_async_shared_cluster_amd_rejected():
+    with pytest.raises(CompilationError, match="fence scope 'async_shared_cluster' is not supported on AMD targets"):
+        _compile_fence_async_shared(GFX1250, "async_shared_cluster")
 
 
 def test_async_amd_desc_store_compiles_gfx1250(device):

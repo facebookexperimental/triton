@@ -183,7 +183,7 @@ def test_all_allocation_kinds_listed(kind):
     assert f"[{kind}]" in str(err)
 
 
-@pytest.mark.parametrize("kind", ["alignment", "cluster_barrier", "minimum", "profiling"])
+@pytest.mark.parametrize("kind", ["alignment", "cluster_barrier", "fence_async_shared", "minimum", "profiling"])
 def test_all_reservation_kinds_listed(kind):
     payload = _report(reservations=[_reservation(kind=kind)])
     assert f"reservation [{kind}]" in str(OutOfResources(1024, 512, "shared memory", payload))
