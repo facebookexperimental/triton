@@ -10,6 +10,7 @@
     "blackwell-tmem-accumulator-loop.md",
     "blackwell-force-async-dot.md",
     "blackwell-same-warp-mma-barrier-elision.md",
-    "blackwell-accumulator-orchestration.md"
+    "blackwell-accumulator-orchestration.md",
+    "blackwell-tmem-storage-aliasing.md"
   ]
 }
