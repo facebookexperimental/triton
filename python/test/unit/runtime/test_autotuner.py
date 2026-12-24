@@ -5,6 +5,7 @@ import triton.language as tl
 import pytest
 
 import pathlib
+import pickle
 import uuid
 from triton._internal_testing import is_cuda, is_hip_cdna2, is_rubin
 from triton.backends.amd.compiler import HIPBackend
@@ -24,18 +25,29 @@ def test_config_backend_options():
     tree_config = triton.Config(kwargs={}, enable_tree_reduction=True)
     linear_config = triton.Config(kwargs={}, enable_tree_reduction=False)
     packed_i32_config = triton.Config(kwargs={}, enable_nvptx_v2i32=True)
+    split_ds_config = triton.Config(kwargs={}, combine_ds_read_b64=False)
+    combined_ds_config = triton.Config(kwargs={}, combine_ds_read_b64=True)
 
     assert "enable_tree_reduction" not in default_config.all_kwargs()
     assert "enable_nvptx_v2i32" not in default_config.all_kwargs()
     assert tree_config.all_kwargs()["enable_tree_reduction"] is True
     assert linear_config.all_kwargs()["enable_tree_reduction"] is False
     assert packed_i32_config.all_kwargs()["enable_nvptx_v2i32"] is True
+    assert "combine_ds_read_b64" not in default_config.all_kwargs()
+    assert split_ds_config.all_kwargs()["combine_ds_read_b64"] is False
+    assert combined_ds_config.all_kwargs()["combine_ds_read_b64"] is True
+    # Configs that differ only in this option must not collapse in the autotuner.
+    assert len({default_config, split_ds_config, combined_ds_config}) == 3
+    assert pickle.loads(pickle.dumps(split_ds_config)).combine_ds_read_b64 is False
 
     amd_backend = HIPBackend(GPUTarget("hip", "gfx942", 64))
     assert amd_backend.parse_options(default_config.all_kwargs()).enable_tree_reduction is False
     assert amd_backend.parse_options(packed_i32_config.all_kwargs()).enable_nvptx_v2i32 is True
     assert amd_backend.parse_options(tree_config.all_kwargs()).enable_tree_reduction is True
     assert amd_backend.parse_options(linear_config.all_kwargs()).enable_tree_reduction is False
+    assert amd_backend.parse_options(default_config.all_kwargs()).combine_ds_read_b64 is None
+    assert amd_backend.parse_options(split_ds_config.all_kwargs()).combine_ds_read_b64 is False
+    assert amd_backend.parse_options(combined_ds_config.all_kwargs()).combine_ds_read_b64 is True
 
     h100_backend = CUDABackend(GPUTarget("cuda", 90, 32))
     blackwell_backend = CUDABackend(GPUTarget("cuda", 100, 32))
@@ -45,6 +57,24 @@ def test_config_backend_options():
     assert blackwell_backend.parse_options(tree_config.all_kwargs()).enable_tree_reduction is True
     assert blackwell_backend.parse_options(default_config.all_kwargs()).enable_nvptx_v2i32 is False
     assert blackwell_backend.parse_options(packed_i32_config.all_kwargs()).enable_nvptx_v2i32 is True
+    assert blackwell_backend.parse_options(split_ds_config.all_kwargs()).combine_ds_read_b64 is False
+
+
+def test_amd_combine_ds_read_b64_is_cache_keyed_and_validated():
+    from triton.backends.amd import compiler as amd_compiler
+
+    baseline = amd_compiler.HIPOptions(arch="gfx950")
+    split = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=False)
+    combined = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=True)
+
+    # Unset keeps the LLVM default and passes no flag at all.
+    assert baseline.combine_ds_read_b64 is None
+    assert amd_compiler._get_codegen_flags(baseline) == []
+    assert amd_compiler._get_codegen_flags(split) == ["amdgpu-combine-ds-read-b64=false"]
+    assert amd_compiler._get_codegen_flags(combined) == ["amdgpu-combine-ds-read-b64=true"]
+    assert len({baseline.hash(), split.hash(), combined.hash()}) == 3
+    with pytest.raises(ValueError, match="combine_ds_read_b64 must be a bool or None"):
+        amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=0)
 
 
 def test_c_cache_fallback_forwards_autotune_config_options():

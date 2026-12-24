@@ -1088,6 +1088,12 @@ class Config:
     :ivar enable_nvptx_v2i32: opt in to NVPTX v2i32 register legalization. Off by default;
         the packed form costs an unpack/repack per use and no integer op is legal on it.
     :type enable_nvptx_v2i32: bool | None
+    :ivar combine_ds_read_b64: on AMD, let LLVM combine pairs of ds_read_b64 into
+        ds_read2_b64/ds_read2st64_b64. If unset, use the LLVM default (combine).
+        False often wins on gfx950, where the combined form costs about twice as
+        much as the two reads it replaces without a bank conflict, but it can raise
+        register use, so it is worth autotuning per config. No-op elsewhere.
+    :type combine_ds_read_b64: bool | None
     :ivar num_cpu_threads: number of threads to use for CPU backend kernels. 0 (default) means unset.
     :type num_cpu_threads: int
     """
@@ -1123,6 +1129,7 @@ class Config:
         enable_tree_reduction=None,
         enable_nvptx_v2i32=None,
         num_cpu_threads=0,
+        combine_ds_read_b64=None,
     ):
         self.kwargs = kwargs
         # Required by torch dynamo HOP: triton_kernel_wrap passes num_cpu_threads unconditionally.
@@ -1149,6 +1156,7 @@ class Config:
         self.auto_tma = auto_tma
         self.enable_tree_reduction = enable_tree_reduction
         self.enable_nvptx_v2i32 = enable_nvptx_v2i32
+        self.combine_ds_read_b64 = combine_ds_read_b64
 
     def __setstate__(self, state):
         self.kwargs = state.get("kwargs", {})
@@ -1171,6 +1179,7 @@ class Config:
         self.enable_tree_reduction = state.get("enable_tree_reduction", None)
         self.enable_nvptx_v2i32 = state.get("enable_nvptx_v2i32", None)
         self.num_cpu_threads = state.get("num_cpu_threads", 0)
+        self.combine_ds_read_b64 = state.get("combine_ds_read_b64", None)
 
     def all_kwargs(self):
         return {
@@ -1195,6 +1204,7 @@ class Config:
                     ("auto_tma", self.auto_tma),
                     ("enable_tree_reduction", self.enable_tree_reduction),
                     ("enable_nvptx_v2i32", self.enable_nvptx_v2i32),
+                    ("combine_ds_read_b64", self.combine_ds_read_b64),
                     # Omit when 0: unknown to GPU options and rejected by _pack_args.
                     ("num_cpu_threads", self.num_cpu_threads or None),
                 ) if v is not None
@@ -1221,6 +1231,7 @@ class Config:
         res.append(f"auto_tma: {self.auto_tma}")
         res.append(f"enable_tree_reduction: {self.enable_tree_reduction}")
         res.append(f"enable_nvptx_v2i32: {self.enable_nvptx_v2i32}")
+        res.append(f"combine_ds_read_b64: {self.combine_ds_read_b64}")
         if self.num_cpu_threads:
             res.append(f"num_cpu_threads: {self.num_cpu_threads}")
         return ", ".join(res)

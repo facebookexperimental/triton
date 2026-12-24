@@ -1788,8 +1788,40 @@ from torch._inductor.codegen.triton import (
     TensorDescriptorOptions,
 )
 from .codegen import codegen_async_tma_store
+from torch._inductor.runtime.triton_heuristics import CachingAutotuner
 from torch._inductor.select_algorithm import TritonTemplate, TritonTemplateKernel
 from torch._inductor.virtualized import V
+
+# TritonTemplate renders every config kwarg as a source-level constexpr, so
+# `combine_ds_read_b64` set by a template heuristic does not appear in the
+# runtime Config.kwargs that Inductor's generic backend-option extraction
+# sees. Copy it from Inductor's preserved template config into the dedicated
+# backend_options dictionary. Only this option moves through the bridge:
+# forwarding the other AMD template kwargs would change codegen for the
+# existing templates.
+def _update_tlx_amd_compile_meta(compile_meta, config_args):
+    if "combine_ds_read_b64" in config_args:
+        backend_options = dict(compile_meta.get("backend_options", {}))
+        backend_options["combine_ds_read_b64"] = config_args["combine_ds_read_b64"]
+        compile_meta["backend_options"] = backend_options
+    return compile_meta
+
+
+# `_create_compile_meta` doesn't exist on every torch this tree loads
+# against, so install the wrapper only where the base method exists.
+_orig_create_compile_meta = getattr(CachingAutotuner, "_create_compile_meta", None)
+
+if _orig_create_compile_meta is not None and not hasattr(
+    CachingAutotuner, "_tlx_amd_backend_options"
+):
+
+    def _tlx_create_compile_meta(self, cfg):  # type: ignore[no-untyped-def]
+        compile_meta = _orig_create_compile_meta(self, cfg)
+        config_args = self.inductor_meta.get("config_args", {})
+        return _update_tlx_amd_compile_meta(compile_meta, config_args)
+
+    CachingAutotuner._create_compile_meta = _tlx_create_compile_meta
+    CachingAutotuner._tlx_amd_backend_options = True
 
 # -- generate: inject split-K workspace_arg via the standard mechanism ------
 # The workspace_arg must flow through generate() so the autotuning benchmark

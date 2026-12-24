@@ -105,6 +105,8 @@ def _get_codegen_flags(options):
         flags.append("greedy-regclass-priority-trumps-globalness")
     if options.disable_unclustered_high_rp_reschedule:
         flags.append("amdgpu-disable-unclustered-high-rp-reschedule")
+    if options.combine_ds_read_b64 is not None:
+        flags.append(f"amdgpu-combine-ds-read-b64={str(options.combine_ds_read_b64).lower()}")
     return flags
 
 
@@ -174,6 +176,18 @@ class HIPOptions:
     # process-wide with TRITON_HIP_COUNTER_PADDING=1.
     counter_padding: bool = False
 
+    # Whether LLVM may combine pairs of `ds_read_b64` into `ds_read2_b64` /
+    # `ds_read2st64_b64` (`-amdgpu-combine-ds-read-b64`). None keeps the LLVM
+    # default. The pass does not model LDS costs: on gfx950 the combined form
+    # takes about twice as long as the two reads it replaces when neither conflicts,
+    # so False often wins there, while combining can still reduce register use
+    # or avoid a bank conflict. b32 pairs and single 16-byte loads are
+    # unaffected either way. Cache-keyed and settable per autotune config
+    # (`triton.Config(..., combine_ds_read_b64=False)`) or per launch, so a
+    # shape's configs can disagree; compilations with different values
+    # serialize in the code generator instead of sharing the option.
+    combine_ds_read_b64: bool | None = None
+
     def __post_init__(self):
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
@@ -192,6 +206,8 @@ class HIPOptions:
             raise ValueError("sched_group_barrier_mfma_per_dwordx4 must be positive")
         if self.sched_group_barrier_required_region_count < 0:
             raise ValueError("sched_group_barrier_required_region_count must be non-negative")
+        if self.combine_ds_read_b64 is not None and type(self.combine_ds_read_b64) is not bool:
+            raise ValueError("combine_ds_read_b64 must be a bool or None")
 
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
