@@ -301,6 +301,7 @@ class CUDAOptions:
     auto_tma_device: bool = False
     enable_tree_reduction: bool = False
     enable_nvptx_v2i32: bool = False
+    combine_ds_read_b64: bool | None = None  # No-op placeholder (AMD-only)
     sched4reg: bool = False
     # Skip the FenceInsertion pass, which adds a fence.proxy.async before MMAs and TMA stores or reductions that
     # read shared memory written through the generic proxy. The kernel is then responsible for those fences. The
