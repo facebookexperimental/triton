@@ -1790,6 +1790,7 @@ def _tlx_gfx950_cross_attn_bwd_fake(
     bwd_variant: Optional[str] = None,
     OUT: Optional[torch.Tensor] = None,
     backward_route: Optional[str] = None,
+    space: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(q),
@@ -1819,7 +1820,10 @@ class _TlxGfx950CrossAttentionFunction(torch.autograd.Function):
         num_targets: Optional[torch.Tensor] = None,
         causal: bool = False,
         bwd_variant: Optional[str] = None,
+        space: Optional[str] = None,
     ):
+        # Callers that set the module-global space themselves pass no space.
+        ctx.space = _util._SPACE if space is None else space
         _validate_backward_variant(bwd_variant, truncate_method)
         q = switch_to_contiguous_if_needed(q)
         k = switch_to_contiguous_if_needed(k)
@@ -1962,6 +1966,7 @@ class _TlxGfx950CrossAttentionFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         ]:
         saved_tensors = ctx.saved_tensors
         q, k, v, seq_offsets, attn_scale, seq_offsets_q = saved_tensors[:6]
@@ -2032,6 +2037,7 @@ class _TlxGfx950CrossAttentionFunction(torch.autograd.Function):
             ctx.bwd_variant,
             out,
             backward_route,
+            ctx.space,
         )
         dq = dq.view(ctx.total_seq_len_q, ctx.H, -1)
         return (
@@ -2040,6 +2046,7 @@ class _TlxGfx950CrossAttentionFunction(torch.autograd.Function):
             dq,
             dk,
             dv if not ctx.shared_kv else None,
+            None,
             None,
             None,
             None,
@@ -2075,6 +2082,7 @@ def tlx_gfx950_cross_attn_mha(
     actual_max_seq_len: int = 0,
     truncate_method: str = "none",
     bwd_variant: Optional[str] = None,
+    space: Optional[str] = None,
 ) -> torch.Tensor:
     # Self-attention-style usage: q and kv are the same sequence. The Triton source
     # resolves this in its backward op, so it has to be resolved here instead.
@@ -2105,6 +2113,7 @@ def tlx_gfx950_cross_attn_mha(
         num_targets,
         causal,
         bwd_variant,
+        space,
     )
 
 
@@ -2219,4 +2228,5 @@ def hstu_cross_attn(
         num_targets=num_targets,
         causal=causal,
         shared_kv=shared_kv,
+        space=space,
     )

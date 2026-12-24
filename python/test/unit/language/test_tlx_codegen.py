@@ -9457,3 +9457,34 @@ def test_attention_backward_causal_split_selection(shape, splits, packed_dq):
 
     config = select_config(shape[-1], *shape[:3], num_cus=192, packed_dq=packed_dq, causal=True)
     assert config == _attention_backward_causal_config(packed_dq, splits)
+
+
+@triton.jit
+def _amd_hip_utils_kernel(Time, Id):
+    offsets = tl.arange(0, 64)
+    start = tl.extra.hip.memrealtime()
+    tl.store(Time + offsets, start)
+    tl.store(Time + 64 + offsets, tl.extra.hip.memrealtime())
+    tl.store(Id + offsets, tl.extra.hip.smid())
+
+
+@pytest.mark.parametrize("target,time_intrinsic,time_insn,hwreg", [
+    (GFX942, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GFX950, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GPUTarget("hip", "gfx1100", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GPUTarget("hip", "gfx1200", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GFX1250, "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+])
+def test_amd_hip_utils_use_intrinsics(target, time_intrinsic, time_insn, hwreg):
+    compiled = compile_for_target(_amd_hip_utils_kernel, signature={"Time": "*i64", "Id": "*i32"}, constexprs={},
+                                  target=target)
+    llir = compiled.asm["llir"]
+    # Both impure timer reads survive; neither helper uses inline assembly.
+    assert sum(f"call i64 @{time_intrinsic}(" in line for line in llir.splitlines()) == 2
+    assert f"@llvm.amdgcn.s.getreg(i32 {hwreg})" in llir
+    assert "asm " not in llir
+    amdgcn = compiled.asm["amdgcn"]
+    assert amdgcn.count(time_insn) == 2
+    assert "s_getreg_b32" in amdgcn
+    # LLVM inserts the counter wait the old inline asm spelled out.
+    assert "s_waitcnt" in amdgcn or "s_wait_kmcnt" in amdgcn

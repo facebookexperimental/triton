@@ -3919,6 +3919,16 @@ def tlx_gfx950_ragged_attention_bwd(
             KV_PARALLEL=kv_parallel,
             HAS_SORT_BY_LENGTH_INDICES=sort_by_length_indices is not None,
             ENABLE_BUFFER_OPS_ASSUMES=enable_buffer_ops_assumes,
+            # Split ds_read2_b64 pairs, except for the ordinary-dot long-sequence
+            # family _prune_bw_configs narrows to the single four-wave
+            # BLOCK_M=64/BLOCK_N=64 config (not KV-parallel, no native dQ,
+            # autotune N >= 4096): splitting wins for the KV-parallel,
+            # native-MFMA and eight-wave schedules and doesn't help there, and a
+            # launch choice avoids doubling a config list that retunes in
+            # every process. None keeps the LLVM default (combine). The
+            # FA-schedule kernel above is a different kernel and is untouched.
+            combine_ds_read_b64=None if
+            (not kv_parallel and native_mfma_dq_warps == 0 and autotune_max_seq_len(N) >= 4096) else False,
         )
     if native_dq_acc:
         convert_block_m = 128

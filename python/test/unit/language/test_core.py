@@ -6207,7 +6207,8 @@ def test_scaled_dot(
                 num_warps=num_warps,
             )
             if not is_compile_warmup():
-                assert v_upcast.isfinite().all()
+                # Only a NaN scale (0xFF) makes its 32-element block non-finite.
+                assert (v_upcast.isfinite() == (scale != 0xFF).repeat_interleave(32, dim=-1)).all()
             if transposed:
                 v_upcast = v_upcast.mT
             return v_upcast
@@ -6273,6 +6274,13 @@ def test_scaled_dot(
         scale_x = None
     else:
         scale_y = None
+    # On AMD, the bf16/fp16 decomposition relies on the scaled upcast itself to
+    # turn the E8M0 NaN scale (0xFF) into NaN, so poison two scale blocks.
+    nan_scale = is_hip() and normal_type in ("bf16", "fp16")
+    if nan_scale:
+        mx_scale = scale_y if rhs_scale else scale_x
+        mx_scale[1, 0] = 0xFF
+        mx_scale[-1, -1] = 0xFF
 
     def make_finite(x, dtype):
         # e5m2 has too many non-finite values when sampled uniformly (1 / 32) and
@@ -6326,7 +6334,7 @@ def test_scaled_dot(
         large_tolerance = True
     atol = 2e-4 if large_tolerance else 1e-5
     rtol = 2e-2 if large_tolerance else 1e-2
-    torch.testing.assert_close(z, z_ref, atol=atol, rtol=rtol)
+    torch.testing.assert_close(z, z_ref, atol=atol, rtol=rtol, equal_nan=nan_scale)
 
     # make sure ld/st are vectorized
     if is_cuda():

@@ -1099,9 +1099,11 @@ def _launch_stream_k(a, a_scale, b, b_scale, out, a_format, b_format, grid, grou
     # partial slot. _stream_k_grid guarantees min_iters >= _STREAM_K_MIN_ITERS.
     min_iters = tiles * kt // 2 // grid * 2
     workspace = torch.empty((triton.cdiv(kt, min_iters) + 1, M, N), device=a.device, dtype=torch.float32)
+    # Split ds_read2_b64 into its two reads: the combined form costs more
+    # than the pair here, and splitting clears this kernel's VGPR spills.
     _gemm_mxfp6_interwave_sk[(grid, )](a, b, out, workspace, _split_locks(a.device, tiles), a_scale.view(torch.uint8),
                                        b_scale.view(torch.uint8), M, N, K, grid, group_m, a_format, b_format, mn_major,
-                                       num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+                                       num_warps=8, num_stages=1, matrix_instr_nonkdim=16, combine_ds_read_b64=False,
                                        disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
                                        llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
 
@@ -1148,7 +1150,9 @@ def _launch_interwave(a, a_scale, b, b_scale, out, split_k, a_format, b_format, 
     args = (a, b, out, workspace, locks, a_scale.view(torch.uint8), b_scale.view(torch.uint8), M, N, K,
             K // 128 // split_k, split_k, fused, group_m, a_format, b_format, mn_major)
     kernel = _gemm_mxfp6_interwave if block_n == 256 else _gemm_mxfp6_interwave_n128
-    kernel[(tiles * split_k, )](*args, num_warps=8, num_stages=1, matrix_instr_nonkdim=16,
+    # Split ds_read2_b64 into its two reads; the combined form costs more
+    # than the pair it replaces in the interwave kernels.
+    kernel[(tiles * split_k, )](*args, num_warps=8, num_stages=1, matrix_instr_nonkdim=16, combine_ds_read_b64=False,
                                 disable_unclustered_high_rp_reschedule=True, reverse_local_assignment=True,
                                 llvm_fn_attrs=(("amdgpu-agpr-alloc", "0,0"), ))
     if split_k > 1 and not fused:

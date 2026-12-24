@@ -7,6 +7,27 @@
     "hopper-warp-spec-producer-consumer.md",
     "hopper-warp-spec-geometry-retune.md",
     "hopper-warp-spec-consumer-patterns.md",
-    "hopper-warp-spec-pipeline-overlap.md"
+    "hopper-warp-spec-pipeline-overlap.md",
+    "hopper-software-pipelining-sync.md",
+    "hopper-device-tma.md",
+    "hopper-host-tma.md",
+    "hopper-tma-descriptor-shapes.md",
+    "hopper-tma-boundary-handling.md",
+    "hopper-barrier-sharing.md",
+    "hopper-multi-phase-pipeline.md",
+    "hopper-pipeline-else-prefetch.md",
+    "hopper-shared-memory-buffer.md",
+    "hopper-accumulator-orchestration.md",
+    "hopper-epilogue-subtile-split-store.md",
+    "hopper-multi-stage-invariants.md",
+    "hopper-gemm-tile-selection.md",
+    "hopper-shared-memory-transpose.md",
+    "hopper-online-softmax.md",
+    "hopper-cluster-operand-sharing.md",
+    "hopper-grouped-gemm.md",
+    "hopper-block-sparse-kloop.md",
+    "hopper-output-pointer-increment.md",
+    "hopper-pointer-even-masking.md",
+    "hopper-advanced-orchestration.md"
   ]
 }

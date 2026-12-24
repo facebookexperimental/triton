@@ -4,6 +4,22 @@
   "architectures": ["blackwell", "sm100", "sm_100", "b200", "b200a", "gb200", "gb300"],
   "documents": [
     "persistent-clc-scheduling.md",
-    "overlapping-tmem-accumulators.md"
+    "overlapping-tmem-accumulators.md",
+    "blackwell-machine-limits.md",
+    "blackwell-tensor-memory-layout.md",
+    "blackwell-tmem-accumulator-loop.md",
+    "blackwell-force-async-dot.md",
+    "blackwell-same-warp-mma-barrier-elision.md",
+    "blackwell-accumulator-orchestration.md",
+    "blackwell-tmem-storage-aliasing.md",
+    "blackwell-tmem-epilogue-fusion.md",
+    "blackwell-persistent-tcgen05.md",
+    "blackwell-warp-spec-gemm.md",
+    "blackwell-warp-spec-attention.md",
+    "blackwell-block-scaled-mma.md",
+    "blackwell-grouped-gemm.md",
+    "blackwell-2cta-gemm.md",
+    "blackwell-multi-cta-reduction.md",
+    "blackwell-enable-clc.md"
   ]
 }
