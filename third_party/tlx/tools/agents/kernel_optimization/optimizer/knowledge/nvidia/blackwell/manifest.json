@@ -4,6 +4,7 @@
   "architectures": ["blackwell", "sm100", "sm_100", "b200", "b200a", "gb200", "gb300"],
   "documents": [
     "persistent-clc-scheduling.md",
-    "overlapping-tmem-accumulators.md"
+    "overlapping-tmem-accumulators.md",
+    "blackwell-machine-limits.md"
   ]
 }
