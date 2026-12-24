@@ -7,6 +7,7 @@
     "overlapping-tmem-accumulators.md",
     "blackwell-machine-limits.md",
     "blackwell-tensor-memory-layout.md",
-    "blackwell-tmem-accumulator-loop.md"
+    "blackwell-tmem-accumulator-loop.md",
+    "blackwell-force-async-dot.md"
   ]
 }
