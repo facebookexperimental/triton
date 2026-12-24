@@ -16,6 +16,7 @@
     "blackwell-persistent-tcgen05.md",
     "blackwell-warp-spec-gemm.md",
     "blackwell-warp-spec-attention.md",
-    "blackwell-block-scaled-mma.md"
+    "blackwell-block-scaled-mma.md",
+    "blackwell-grouped-gemm.md"
   ]
 }
