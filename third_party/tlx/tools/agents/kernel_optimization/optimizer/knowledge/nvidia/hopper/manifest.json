@@ -13,6 +13,7 @@
     "hopper-host-tma.md",
     "hopper-tma-descriptor-shapes.md",
     "hopper-tma-boundary-handling.md",
-    "hopper-barrier-sharing.md"
+    "hopper-barrier-sharing.md",
+    "hopper-multi-phase-pipeline.md"
   ]
 }
