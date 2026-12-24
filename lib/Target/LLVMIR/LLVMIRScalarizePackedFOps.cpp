@@ -311,8 +311,7 @@ static bool scalarizePackedI16Trunc(Instruction &I) {
     return false;
   auto *DstTy = dyn_cast<FixedVectorType>(Trunc->getType());
   auto *SrcTy = dyn_cast<FixedVectorType>(Trunc->getOperand(0)->getType());
-  if (!DstTy || !SrcTy ||
-      DstTy->getNumElements() != SrcTy->getNumElements() ||
+  if (!DstTy || !SrcTy || DstTy->getNumElements() != SrcTy->getNumElements() ||
       !DstTy->getElementType()->isIntegerTy() ||
       !SrcTy->getElementType()->isIntegerTy() ||
       (DstTy->getScalarSizeInBits() != 8 &&
@@ -320,8 +319,9 @@ static bool scalarizePackedI16Trunc(Instruction &I) {
       SrcTy->getScalarSizeInBits() <= DstTy->getScalarSizeInBits())
     return false;
   auto *Src = dyn_cast<Instruction>(Trunc->getOperand(0));
-  if (!Src || (Src->getOpcode() != Instruction::Add &&
-               Src->getOpcode() != Instruction::Sub) ||
+  if (!Src ||
+      (Src->getOpcode() != Instruction::Add &&
+       Src->getOpcode() != Instruction::Sub) ||
       (!isa<Constant>(Src->getOperand(0)) &&
        !isa<Constant>(Src->getOperand(1))))
     return false;
@@ -329,8 +329,8 @@ static bool scalarizePackedI16Trunc(Instruction &I) {
   IRBuilder<NoFolder> Builder(Trunc);
   Value *Result = PoisonValue::get(DstTy);
   for (unsigned Lane = 0, E = DstTy->getNumElements(); Lane < E; ++Lane) {
-    Value *Part = Builder.CreateTrunc(
-        extractLane(Builder, Src, Lane), DstTy->getElementType());
+    Value *Part = Builder.CreateTrunc(extractLane(Builder, Src, Lane),
+                                      DstTy->getElementType());
     if (auto *NewI = dyn_cast<Instruction>(Part))
       NewI->copyMetadata(*Trunc);
     Result = Builder.CreateInsertElement(Result, Part, Builder.getInt64(Lane));
