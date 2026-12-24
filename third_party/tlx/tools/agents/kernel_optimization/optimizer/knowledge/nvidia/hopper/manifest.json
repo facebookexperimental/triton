@@ -24,6 +24,7 @@
     "hopper-shared-memory-transpose.md",
     "hopper-online-softmax.md",
     "hopper-cluster-operand-sharing.md",
-    "hopper-grouped-gemm.md"
+    "hopper-grouped-gemm.md",
+    "hopper-block-sparse-kloop.md"
   ]
 }
