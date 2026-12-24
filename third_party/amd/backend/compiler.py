@@ -401,7 +401,7 @@ _MATRIX_INTRINSIC_RE = re.compile(r"@llvm\.amdgcn\.(?:mfma|smfmac|wmma)\.")
 
 def get_amdgpu_codegen_features(arch, llvm_ir, disable_packed_fp32_ops=False):
     features = []
-    if disable_packed_fp32_ops and arch == "gfx950" and _MATRIX_INTRINSIC_RE.search(llvm_ir):
+    if disable_packed_fp32_ops and arch in ("gfx942", "gfx950") and _MATRIX_INTRINSIC_RE.search(llvm_ir):
         features.append("-packed-fp32-ops")
     return ",".join(feature for feature in features if feature)
 

@@ -8,7 +8,7 @@ Compiles small Gluon kernels for CDNA5 and checks that:
 Compiles attn_fwd.ttir and checks that:
   - LLVM IR contains <2 x float> fmul/fsub/fadd (from packed conversion + VectorCombine)
   - CDNA5 ASM contains v_pk_fma_f32
-  - gfx950 can suppress packed f32 arithmetic per kernel
+  - gfx942 and gfx950 can suppress packed f32 arithmetic per kernel
 """
 
 import re
@@ -160,7 +160,8 @@ def test_gfx950_matrix_intrinsic_packed_f32_option(intrinsic):
 
     assert amd_compiler.get_amdgpu_codegen_features("gfx950", llvm_ir) == ""
     assert amd_compiler.get_amdgpu_codegen_features("gfx950", llvm_ir, True) == "-packed-fp32-ops"
-    assert amd_compiler.get_amdgpu_codegen_features("gfx942", llvm_ir, True) == ""
+    assert amd_compiler.get_amdgpu_codegen_features("gfx942", llvm_ir) == ""
+    assert amd_compiler.get_amdgpu_codegen_features("gfx942", llvm_ir, True) == "-packed-fp32-ops"
     assert amd_compiler.get_amdgpu_codegen_features("gfx1100", llvm_ir, True) == ""
     assert amd_compiler.get_amdgpu_codegen_features("gfx950", "fadd float %a, %b", True) == ""
 
