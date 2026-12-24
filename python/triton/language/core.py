@@ -4126,6 +4126,8 @@ class AutoWSLoopOptions(base_value):
     smem_budget: int | constexpr | None = field(default=None, metadata=_loop_attr("tt.smem_budget", "int32"))
     smem_circular_reuse: bool | constexpr | None = field(default=None,
                                                          metadata=_loop_attr("tt.smem_circular_reuse", "bool_opt"))
+    smem_operand_ring_first: bool | constexpr | None = field(
+        default=None, metadata=_loop_attr("tt.smem_operand_ring_first", "bool_opt"))
 
 
 @dataclass(eq=False)
