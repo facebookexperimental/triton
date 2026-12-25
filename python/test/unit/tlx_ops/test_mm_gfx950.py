@@ -5233,3 +5233,31 @@ def test_mm_four_wave_routes_match_base_plan(key, monkeypatch):
     monkeypatch.setattr(_gfx950, "_FW_ROUTES", {})
     assert _gfx950._dispatch_for(a, b)[0] != "four_wave"
     assert torch.equal(routed, tlx_ops.mm(a, b))
+
+
+@pytest.mark.parametrize("k", [3072, 9216])
+@pytest.mark.parametrize("m,split_m", [(4176, None), (16384, None), (16464, 16384), (16640, None)])
+def test_mm_bf16_lds_grid_boundary(m, k, split_m, monkeypatch):
+    torch.manual_seed(m + k)
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16)
+    b = torch.randn((3072, k), device="cuda", dtype=torch.bfloat16).T
+    out = torch.empty((m, 3072), device="cuda", dtype=torch.bfloat16)
+    launches = []
+    launch = _gfx950._launch_row_split
+
+    def record(a, b, out, plan, bias=None):
+        launches.append(plan[0])
+        return launch(a, b, out, plan, bias=bias)
+
+    monkeypatch.setattr(_gfx950, "_launch_row_split", record)
+    result = tlx_ops.mm(a, b, out=out)
+    assert result is out
+    assert launches == ([] if split_m is None else [split_m])
+    _assert_range_result(result, a @ b)
+    if split_m is not None:
+        launches.clear()
+        space = Space("heuristic", invariance=BitwiseInvarianceSpec.dims("M"))
+        tlx_ops.mm(a, b, out=out, space=space)
+        assert not launches
+        assert _gfx950._bf16_lds_row_split(a, b, out.T) is None
+        assert _gfx950._bf16_lds_row_split(a, b.contiguous(), out) is None

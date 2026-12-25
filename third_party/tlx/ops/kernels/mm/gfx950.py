@@ -26029,6 +26029,30 @@ def _bf16_k8192_prefill_row_split(m, n):
     return None
 
 
+def _bf16_lds_row_split(a, b, out):
+    """Peel a partial M stripe when its 12 CTAs would cross a CU round."""
+    m, k = a.shape
+    n = b.shape[1]
+    if (n != 3072 or k not in (3072, 9216) or a.dtype != torch.bfloat16 or m % 16 or not m % 256
+            or not a.is_contiguous() or b.stride() != (1, k) or not out.is_contiguous()):
+        return None
+    head = m // 256 * 256
+    columns = n // 256
+    groups = head // 256 * columns
+    # A 256x256 LDS workgroup consumes 132 KiB, allowing one group per CU.
+    if triton.cdiv(groups, NUM_CU) == triton.cdiv(groups + columns, NUM_CU):
+        return None
+    # Bound promotion to the measured grids. Keep unaligned views on their
+    # original route, including output views with an odd storage offset.
+    if head not in (5376, 16384) or any(t.data_ptr() % 16 for t in (a, b, out)):
+        return None
+    bulk = _dispatch_for(a[:head], b)
+    tail = _dispatch_for(a[head:], b)
+    if bulk is None or tail is None:
+        return None
+    return head, bulk, tail
+
+
 def _launch_row_split(a, b, out, plan, bias=None):
     split_m, head, tail = plan
     _launch_dispatch(a[:split_m], b, out[:split_m], head, bias=None if bias is None else bias[:split_m])
@@ -27883,6 +27907,10 @@ def mm(a, b, *, out=None, space="heuristic", invariance=None, b_static=False):
             _validated=True,
         )
     if path == "lds":
+        if space == "heuristic" and fixed is None and plan == (256, 256, 1):
+            split = _bf16_lds_row_split(a, b, out)
+            if split is not None:
+                return _launch_row_split(a, b, out, split)
         block_m, block_n, split_k = plan
         return _launch_lds(
             a,
