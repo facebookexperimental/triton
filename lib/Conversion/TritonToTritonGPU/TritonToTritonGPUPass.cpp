@@ -289,6 +289,23 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
           getContext(), origShape, getRetSizePerThread(), retOrder, numWarps,
           threadsPerWarp, numCTAs);
     };
+    auto replaceDot = [&](RankedTensorType resultType, Value a, Value b,
+                          Value c) {
+      auto dot = triton::DotOp::create(rewriter, op.getLoc(), resultType, a, b,
+                                       c, adaptor.getInputPrecision(),
+                                       adaptor.getMaxNumImpreciseAcc(),
+                                       op.getTwoCtas());
+      addNamedAttrs(dot, adaptor.getAttributes());
+      Value result = dot.getResult();
+      // TLX can carry an explicit result encoding into this pass. Already
+      // legal users still require that type even when the dot is rewritten
+      // with a different internal layout. Bridge it explicitly instead of
+      // leaving an unresolved source materialization behind.
+      if (origType.getEncoding() && origType != resultType)
+        result = triton::gpu::ConvertLayoutOp::create(rewriter, op.getLoc(),
+                                                      origType, result);
+      rewriter.replaceOp(op, result);
+    };
     // A dot with an operand layout the blocked layout cannot cover keeps the
     // converter's operand layouts: only an MMA has them, and accelerate-matmul
     // picks it. A power-of-two result (only K is uncovered) still takes the
@@ -319,11 +336,7 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
       }
       Value c = triton::gpu::ConvertLayoutOp::create(rewriter, op.getLoc(),
                                                      resTy, adaptor.getC());
-      addNamedAttrs(rewriter.replaceOpWithNewOp<triton::DotOp>(
-                        op, resTy, adaptor.getA(), adaptor.getB(), c,
-                        adaptor.getInputPrecision(),
-                        adaptor.getMaxNumImpreciseAcc(), op.getTwoCtas()),
-                    adaptor.getAttributes());
+      replaceDot(resTy, adaptor.getA(), adaptor.getB(), c);
       return success();
     }
     Attribute dEncoding = getDotResultEncoding();
@@ -356,10 +369,7 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     }
     c = triton::gpu::ConvertLayoutOp::create(rewriter, c.getLoc(), retType, c);
 
-    addNamedAttrs(rewriter.replaceOpWithNewOp<triton::DotOp>(
-                      op, retType, a, b, c, adaptor.getInputPrecision(),
-                      adaptor.getMaxNumImpreciseAcc(), op.getTwoCtas()),
-                  adaptor.getAttributes());
+    replaceDot(retType, a, b, c);
     return success();
   }
 };

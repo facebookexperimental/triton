@@ -3356,6 +3356,36 @@ def _require_amd_wmma_layout_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _pinned_wmma_accumulator_kernel(a_ptr, b_ptr, out_ptr, MODE: tl.constexpr):
+    rows = tl.arange(0, 64)
+    cols = tl.arange(0, 64)
+    ks = tl.arange(0, 32)
+    a = tl.load(a_ptr + rows[:, None] * 32 + ks[None, :])
+    b = tl.load(b_ptr + ks[:, None] * 64 + cols[None, :])
+    acc = tl.full((64, 64), 0, tl.float32)
+    if MODE == "accumulator":
+        acc = tlx.require_amd_wmma_layout(acc, warp_bases=((0, 1), (1, 0)), reg_bases=(), instr_shape=(16, 16, 32))
+    if MODE == "chained":
+        acc = tlx.require_amd_wmma_layout(tl.dot(a, b, acc), warp_bases=((0, 1), (1, 0)), reg_bases=(),
+                                          instr_shape=(16, 16, 32))
+    if MODE == "loop":
+        for _ in range(2):
+            acc = tlx.require_amd_wmma_layout(tl.dot(a, b, acc), warp_bases=((0, 1), (1, 0)), reg_bases=(),
+                                              instr_shape=(16, 16, 32))
+    else:
+        acc = tl.dot(a, b, acc)
+    if MODE == "split":
+        lo, hi = tl.split(tl.reshape(acc, (2, 32, 64)).permute(1, 2, 0))
+        lo = tlx.require_amd_wmma_layout(lo, warp_bases=((0, 1), (1, 0)), reg_bases=(), instr_shape=(16, 16, 32))
+        hi = tlx.require_amd_wmma_layout(hi, warp_bases=((0, 1), (1, 0)), reg_bases=(), instr_shape=(16, 16, 32))
+        acc = tl.reshape(tl.join(lo, hi).permute(2, 0, 1), (64, 64))
+        acc = tl.dot(a, b, acc)
+    if MODE == "result":
+        acc = tlx.require_amd_wmma_layout(acc, warp_bases=((0, 1), (1, 0)), reg_bases=(), instr_shape=(16, 16, 32))
+    tl.store(out_ptr + rows[:, None] * 64 + cols[None, :], acc)
+
+
+@triton.jit
 def _amd_sched_barrier_kernel(x_ptr, y_ptr, BLOCK: tl.constexpr):
     offsets = tl.arange(0, BLOCK)
     values = tl.load(x_ptr + offsets)
@@ -5852,6 +5882,21 @@ def test_require_amd_wmma_layout_compiles_gfx1250():
         constexprs={"BLOCK": 256},
     )
     assert "#ttg.amd_wmma" in compiled.asm["ttgir"]
+
+
+@pytest.mark.parametrize("mode", ["none", "accumulator", "chained", "loop", "split", "result"])
+def test_pinned_wmma_accumulator_compiles_gfx1250(mode):
+    compiled = compile_for_gfx1250(
+        _pinned_wmma_accumulator_kernel,
+        signature={"a_ptr": "*bf16", "b_ptr": "*bf16", "out_ptr": "*fp32"},
+        constexprs={"MODE": mode},
+    )
+    ttgir = compiled.asm["ttgir"]
+    assert "#ttg.amd_wmma" in ttgir
+    assert "unrealized_conversion_cast" not in ttgir
+    assert "#tlx.no_verify_layout" not in ttgir
+    assert "#tlx.user_layout" not in ttgir
+    assert "v_wmma" in compiled.asm["amdgcn"]
 
 
 def test_mxgemm_tdm_pipelined_compiles_gfx1250(device):
