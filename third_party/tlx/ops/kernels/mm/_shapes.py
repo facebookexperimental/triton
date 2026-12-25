@@ -43,6 +43,24 @@ SYNTHETIC: tuple[MMShape, ...] = (
 )
 
 FOCUS_SUITES = (
+    FocusSuite(
+        # FLUX.2-dev BF16 projections at batch 1, 1280x720, TP1/SP1.
+        name="gfx1250_1",
+        op="mm",
+        shapes=tuple(
+            MMShape(m, n, k, (k, 1), (1, k), "bf16") for m, n, k in (
+                (4112, 55296, 6144),
+                (4112, 6144, 24576),
+                (3600, 36864, 6144),
+                (3600, 6144, 6144),
+                (3600, 6144, 18432),
+                (512, 36864, 6144),
+                (512, 6144, 18432),
+                (512, 6144, 6144),
+                (512, 6144, 15360),
+                (3600, 128, 6144),
+            )),
+    ),
     FocusSuite(name="sm90_all", op="mm", includes=("sm90_baseline", "sm90_1")),
     FocusSuite(
         name="sm90_baseline",
@@ -780,6 +798,7 @@ FOCUS_SUITES = (
 )
 
 DEFAULT_SUITES = {
+    "gfx1250": ("gfx1250_1", ),
     "sm90": ("sm90_baseline", "sm90_1"),
     "sm100": ("sm100_1", ),
     "gfx950": ("gfx950_all", ),
