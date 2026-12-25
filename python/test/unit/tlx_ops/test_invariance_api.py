@@ -1,7 +1,7 @@
-"""GPU-free API tests for `BitwiseInvarianceSpec`/`Space` and wrapper validation.
+"""GPU-free TLX ops checks for invariance, wrapper validation and JIT globals.
 
-Validation runs before dispatch, so these tests use bare tensor stand-ins and
-need no device. Enforcement coverage lives in the per-arch suites.
+API validation runs before dispatch, so those tests use bare tensor stand-ins.
+Enforcement coverage lives in the per-architecture suites.
 """
 
 import dataclasses
@@ -18,6 +18,64 @@ from triton.tlx.ops._catalog import any_enforces_invariance, invariant_vocab_for
 from triton.tlx.ops._invariance import gemm_fixed_split_k, normalize_space
 
 GEMM_VOCAB = frozenset({"M", "N", "K"})
+
+
+def test_tlx_ops_jit_reads_only_portable_globals():
+    from dis import get_instructions
+    from importlib import import_module
+    from pkgutil import walk_packages
+    from types import CodeType, ModuleType
+
+    import triton.language as tl
+    from triton._utils import is_namedtuple
+    from triton.compiler.code_generator import CodeGenerator
+    from triton.runtime import Autotuner, Heuristics
+    from triton.runtime.jit import JITCallable, JITFunction
+    from triton.tlx.ops import kernels
+    from triton.tlx.ops._catalog import CATALOG
+    from triton.tlx.ops.kernels.hstu_cross_attn._util import _SpaceAutotuner
+
+    def jit_functions(value):
+        if isinstance(value, _SpaceAutotuner):
+            value = value.full
+        while isinstance(value, (Autotuner, Heuristics)):
+            value = value.fn
+        if isinstance(value, JITFunction):
+            yield value
+        elif isinstance(value, type) and getattr(value, "__triton_aggregate__", False):
+            yield from (m for m in value.hash_attrs if isinstance(m, JITFunction))
+
+    def global_reads(code):
+        yield from (instr.argval for instr in get_instructions(code) if instr.opname == "LOAD_GLOBAL")
+        for nested in code.co_consts:
+            if isinstance(nested, CodeType):
+                yield from global_reads(nested)
+
+    def allowed(name, value):
+        return (value is None or name in CodeGenerator.builtin_namespace
+                or isinstance(value, (ModuleType, JITCallable, tl.constexpr, tl.dtype))
+                or getattr(value, "__triton_builtin__", False) or getattr(value, "__triton_aggregate__", False)
+                or getattr(value, "__module__", "").startswith(
+                    ("triton.language", "triton.experimental.gluon.language")) or is_namedtuple(value))
+
+    modules = set()
+    bad = set()
+    prefix = kernels.__name__ + "."
+    for info in walk_packages(kernels.__path__, prefix):
+        if info.name.rsplit(".", 1)[-1].startswith("bench"):
+            continue
+        module = import_module(info.name)
+        modules.add(info.name)
+        for fn in (fn for value in vars(module).values() for fn in jit_functions(value) if fn.__module__ == info.name):
+            # used_global_vals also includes ordinary Python reads in constexpr functions.
+            scope = fn.get_capture_scope()
+            code = fn.fn.__code__
+            for name in set(global_reads(code)).union(code.co_freevars):
+                if name in scope and not allowed(name, scope[name]):
+                    bad.add(f"{info.name}.{fn.__qualname__}: {name}")
+    expected_modules = {spec.impl.partition(":")[0] for spec in CATALOG if spec.impl.startswith(prefix)}
+    assert expected_modules <= modules, f"Missing TLX ops modules: {sorted(expected_modules - modules)}"
+    assert not bad, "JIT reads require portable globals:\n" + "\n".join(sorted(bad))
 
 
 def test_dims_canonicalizes_to_uppercase():
