@@ -812,7 +812,7 @@ def _placement(device_index, grid, num_ctas):
     return tuple(smid.tolist())
 
 
-_DIE_WORD_BITS = 62
+_DIE_WORD_BITS = tl.constexpr(62)
 _DIE_BITS = {}
 
 
@@ -841,9 +841,10 @@ def _tail_die_bits(M, N, cfg, num_sms, device):
         if dies is None or sorted(smid) != sorted(set(smid)):
             _DIE_BITS[key] = None
         else:
-            words = [1 << _DIE_WORD_BITS] * 3
+            word_bits = _DIE_WORD_BITS.value
+            words = [1 << word_bits] * 3
             for c in range(units // num_ctas):
-                words[c // _DIE_WORD_BITS] |= dies[smid[c * num_ctas]] << (c % _DIE_WORD_BITS)
+                words[c // word_bits] |= dies[smid[c * num_ctas]] << (c % word_bits)
             _DIE_BITS[key] = tuple(words)
     return _DIE_BITS[key]
 

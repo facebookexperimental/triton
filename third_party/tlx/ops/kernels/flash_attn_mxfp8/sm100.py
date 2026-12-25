@@ -1964,9 +1964,9 @@ class _TmemScalesLayout(tlx.tensor_memory_scales_layout_encoding):
 
 
 # TMEM scale layout of the full-N B scales of a two-CTA M64 scaled MMA.
-_TWO_CTA_RHS_SCALES = _TmemScalesLayout(ctaMode=tlx.TMemCTAMode.TwoCTA_RHS)
+_TWO_CTA_RHS_SCALES = tl.constexpr(_TmemScalesLayout(ctaMode=tlx.TMemCTAMode.TwoCTA_RHS))
 
-_DEFAULT_SCALES = _TmemScalesLayout()
+_DEFAULT_SCALES = tl.constexpr(_TmemScalesLayout())
 
 
 @triton.jit
