@@ -5,7 +5,8 @@
       Condense one platform's python/test/tlx_benchmark artifacts into the
       public summary uploaded to the 'tlx-ops-bench' release. Raw artifacts
       carry the runner's hostname, GPU UUID and process list, so only
-      benchmark fields are copied.
+      benchmark fields are copied. A stable digest of the benchmark host
+      lets readers group nights without publishing the hostname or GPU UUID.
   archive SUMMARY [--run-id ID --run-attempt N] [--no-canonical]
       Upload an immutable copy of SUMMARY to 'tlx-ops-bench-archive' keyed by
       date, platform, run id and attempt, and update that platform's canonical
@@ -191,9 +192,12 @@ def summarize(args):
     gpu = env.get("gpu") or {}
     torch_version = env.get("torch") or ""
     rocm = re.search(r"\+rocm([\d.]+)", torch_version)
+    # One benchmark job runs all ops on the same host. The publisher runs elsewhere.
+    host = env.get("host")
     summary = {
         "schema": 2,
         "platform": args.platform,
+        "machine": hashlib.sha256(f"tlx-ops-bench:{host}".encode()).hexdigest()[:12] if host else "unknown",
         "version": args.version,
         "sha": args.sha,
         "date": date.group(1) if date else None,
@@ -499,6 +503,7 @@ def read_summaries(directory):
             with open(os.path.join(directory, name)) as fh:
                 summary = json.load(fh)
             if summary.get("schema") == 2 and summary.get("branch", "main") == "main":
+                summary.setdefault("machine", "unknown")
                 runs[summary["platform"]].append(summary)
     return runs
 
@@ -601,6 +606,7 @@ def read_archive(directory, *, all_attempts=False):
         with open(os.path.join(directory, name), encoding="utf-8") as fh:
             summary = json.load(fh)
         if summary.get("schema") == 2:
+            summary.setdefault("machine", "unknown")
             by_platform[platform][date].append((run_id, attempt, name, summary))
     if all_attempts:
         return {
@@ -1539,6 +1545,7 @@ def _branch_runs(summaries, indices, *, main):
                         peaks[key] = median
         run = {k: summary.get(k) for k in ("date", "sha", "timing", "torch", "runtime", "ci", "governed", "gpu")}
         run.update(id=date if main else f"{summary['run_id']}.{summary['run_attempt']}",
+                   machine=summary.get("machine", "unknown"),
                    timestamp=today.isoformat() if main else summary["timestamp"], cache_flush=flush, env=numa(summary)
                    or "NUMA unknown", driver=summary.get("driver") or "not recorded", ops=ops, refs=refs)
         if not main:
@@ -1621,7 +1628,7 @@ def page_data(runs):
                         cell.append("; ".join(c["notes"]))
                     row[catalog[name][c["key"]]] = [round(v, 4) if isinstance(v, float) else v for v in cell]
                 runs_by_op[name] = row
-            encoded.append({"date": night["date"], "ops": runs_by_op})
+            encoded.append({"date": night["date"], "machine": night.get("machine", "unknown"), "ops": runs_by_op})
         meta = {k: latest.get(k) for k in PLATFORM_FIELDS}
         latest_ops = {name: ops[name] for name in latest["ops"]}
         platforms[platform] = {
