@@ -3783,12 +3783,35 @@ SwizzledSharedEncodingAttr AMDWmmaEncodingAttr::composeSharedLayoutForOperand(
     CGAEncodingAttr cgaLayout, int operandIdx, ArrayRef<int64_t> operandShape,
     ArrayRef<unsigned> sharedOrder, unsigned kWidth, unsigned elemBitWidth,
     bool needTrans) const {
+  // A tt.dot_scaled scale, whose raw operand number the pipeliner passes
+  // through, has no dot-operand layout to swizzle for. It still belongs in
+  // LDS, unswizzled in the order it was loaded in, as on MFMA. Operand 2 is
+  // the accumulator and never reaches here.
+  assert(operandIdx != 2 && "the accumulator has no shared dot layout");
+  if (operandIdx > 2)
+    return SwizzledSharedEncodingAttr::get(getContext(), 1, 1, 1, sharedOrder,
+                                           cgaLayout);
+
   int kDimIndex = operandIdx == 0 ? 1 : 0;
+  if (needTrans)
+    kDimIndex = 1 - kDimIndex;
   bool isKContig = sharedOrder[0] == kDimIndex;
+  bool isGFX1250 = getVersion() == 3;
+  int innerDimLength = operandShape[sharedOrder[0]];
 
   if (!isKContig) {
-    // Do not swizzle. In this case accesses will go in different banks even
-    // without swizzling.
+    // gfx1250 reads sub-32-bit operands here with ds_load_tr, whose lanes
+    // read chunks of different rows in one cycle. Unswizzled, those
+    // rows share banks. Keep the XOR period at eight rows: a row with fewer
+    // than eight chunks holds each phase for correspondingly more rows.
+    if (isGFX1250 && elemBitWidth <= 16) {
+      int vectorSize = 128 / elemBitWidth;
+      int maxPhase = std::min(innerDimLength / vectorSize, 8);
+      if (maxPhase > 1)
+        return SwizzledSharedEncodingAttr::get(
+            getContext(), vectorSize, std::max(1, 8 / maxPhase), maxPhase,
+            sharedOrder, cgaLayout);
+    }
     return SwizzledSharedEncodingAttr::get(getContext(), 1, 1, 1, sharedOrder,
                                            cgaLayout);
   }
@@ -3796,11 +3819,15 @@ SwizzledSharedEncodingAttr AMDWmmaEncodingAttr::composeSharedLayoutForOperand(
   // max vectorization size for ds_load is 128 bits
   int vectorSize = std::min(kWidth * elemBitWidth, 128u) / elemBitWidth;
 
-  const int numBanks = 32;
+  // gfx1250 has 64 banks. A ds_load_b128 serves 16 lanes per cycle, so 16
+  // rows of 16 bytes must cover all 64 banks. Narrower loads serve the whole
+  // wave at once, which places 16 rows on 32 banks' worth of addresses, as
+  // with 32 banks.
+  const int numBanks =
+      (isGFX1250 && vectorSize * elemBitWidth == 128) ? 64 : 32;
   const int bankBitWidth = 32;
 
   // Number of inner dimension rows per one pattern repeat
-  int innerDimLength = operandShape[sharedOrder[0]];
   int elemsPerOneBanksRow = (numBanks * bankBitWidth) / elemBitWidth;
 
   int perPhase = std::max(1, elemsPerOneBanksRow / innerDimLength);

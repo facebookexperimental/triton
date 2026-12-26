@@ -1202,3 +1202,123 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 
 // End of negative tests for padding on gfx950
+
+// -----
+
+// WMMA scales pipeline through LDS like MFMA scales do. Dropping them here
+// leaves each scale in registers for a per-iteration convert_layout through
+// LDS scratch, and laying the K-contiguous A scale out by its thread order
+// instead turns its wide store and local_load into byte accesses.
+// COMMON-DAG: #[[$SCALE_K:.*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+// COMMON-LABEL: tt.func public @wmma_dot_scaled_k_contiguous_scales
+// COMMON: ttg.local_alloc : () -> !ttg.memdesc<{{.}}x128x16xi8, #[[$SCALE_K]], #smem, mutable>
+// COMMON: ttg.local_alloc : () -> !ttg.memdesc<{{.}}x64x16xi8, #[[$SCALE_K]], #smem, mutable>
+// COMMON: scf.for
+// COMMON-COUNT-4: ttg.local_load
+// COMMON: tt.dot_scaled
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [16, 2], warpsPerCTA = [1, 4], order = [0, 1]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[0, 0], [16, 0]], block = []}>
+#linear1 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = []}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @wmma_dot_scaled_k_contiguous_scales(%n: i32, %a: tensor<128x256x!tt.ptr<i8>, #blocked>, %b: tensor<256x64x!tt.ptr<i8>, #blocked1>, %a_scale: tensor<128x16x!tt.ptr<i8>, #blocked2>, %b_scale: tensor<64x16x!tt.ptr<i8>, #blocked3>) -> tensor<128x64xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %acc = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #mma>
+    %0 = scf.for %i = %c0 to %n step %c1 iter_args(%acc_i = %acc) -> (tensor<128x64xf32, #mma>) : i32 {
+      %a_v = tt.load %a : tensor<128x256x!tt.ptr<i8>, #blocked>
+      %b_v = tt.load %b : tensor<256x64x!tt.ptr<i8>, #blocked1>
+      %a_s = tt.load %a_scale : tensor<128x16x!tt.ptr<i8>, #blocked2>
+      %b_s = tt.load %b_scale : tensor<64x16x!tt.ptr<i8>, #blocked3>
+      %a_c = ttg.convert_layout %a_v : tensor<128x256xi8, #blocked> -> tensor<128x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+      %b_c = ttg.convert_layout %b_v : tensor<256x64xi8, #blocked1> -> tensor<256x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>
+      %a_sc = ttg.convert_layout %a_s : tensor<128x16xi8, #blocked2> -> tensor<128x16xi8, #linear>
+      %b_sc = ttg.convert_layout %b_s : tensor<64x16xi8, #blocked3> -> tensor<64x16xi8, #linear1>
+      %d = tt.dot_scaled %a_c scale %a_sc, %b_c scale %b_sc, %acc_i lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>, tensor<128x16xi8, #linear> * tensor<256x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>, tensor<64x16xi8, #linear1> -> tensor<128x64xf32, #mma>
+      scf.yield %d : tensor<128x64xf32, #mma>
+    }
+    tt.return %0 : tensor<128x64xf32, #mma>
+  }
+}
+
+// -----
+
+// Scales loaded with the non-K dimension contiguous keep that order instead.
+// COMMON-DAG: #[[$SCALE_MN:.*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+// COMMON-LABEL: tt.func public @wmma_dot_scaled_mn_contiguous_scales
+// COMMON: ttg.local_alloc : () -> !ttg.memdesc<{{.}}x128x16xi8, #[[$SCALE_MN]], #smem, mutable>
+// COMMON: ttg.local_alloc : () -> !ttg.memdesc<{{.}}x64x16xi8, #[[$SCALE_MN]], #smem, mutable>
+// COMMON: scf.for
+// COMMON-COUNT-4: ttg.local_load
+// COMMON: tt.dot_scaled
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [16, 2], warpsPerCTA = [1, 4], order = [0, 1]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [0, 1]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [2, 16], warpsPerCTA = [1, 4], order = [0, 1]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[0, 0], [16, 0]], block = []}>
+#linear1 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = []}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @wmma_dot_scaled_mn_contiguous_scales(%n: i32, %a: tensor<128x256x!tt.ptr<i8>, #blocked>, %b: tensor<256x64x!tt.ptr<i8>, #blocked1>, %a_scale: tensor<128x16x!tt.ptr<i8>, #blocked2>, %b_scale: tensor<64x16x!tt.ptr<i8>, #blocked3>) -> tensor<128x64xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %acc = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #mma>
+    %0 = scf.for %i = %c0 to %n step %c1 iter_args(%acc_i = %acc) -> (tensor<128x64xf32, #mma>) : i32 {
+      %a_v = tt.load %a : tensor<128x256x!tt.ptr<i8>, #blocked>
+      %b_v = tt.load %b : tensor<256x64x!tt.ptr<i8>, #blocked1>
+      %a_s = tt.load %a_scale : tensor<128x16x!tt.ptr<i8>, #blocked2>
+      %b_s = tt.load %b_scale : tensor<64x16x!tt.ptr<i8>, #blocked3>
+      %a_c = ttg.convert_layout %a_v : tensor<128x256xi8, #blocked> -> tensor<128x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+      %b_c = ttg.convert_layout %b_v : tensor<256x64xi8, #blocked1> -> tensor<256x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>
+      %a_sc = ttg.convert_layout %a_s : tensor<128x16xi8, #blocked2> -> tensor<128x16xi8, #linear>
+      %b_sc = ttg.convert_layout %b_s : tensor<64x16xi8, #blocked3> -> tensor<64x16xi8, #linear1>
+      %d = tt.dot_scaled %a_c scale %a_sc, %b_c scale %b_sc, %acc_i lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x256xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>, tensor<128x16xi8, #linear> * tensor<256x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>, tensor<64x16xi8, #linear1> -> tensor<128x64xf32, #mma>
+      scf.yield %d : tensor<128x64xf32, #mma>
+    }
+    tt.return %0 : tensor<128x64xf32, #mma>
+  }
+}
+
+// -----
+
+// A narrow scale can leave a thread holding no two K elements, so its
+// register order starts at M. The layout still follows the order the load was
+// coalesced for.
+// COMMON-DAG: #[[$SCALE_NARROW:.*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+// COMMON-LABEL: tt.func public @wmma_dot_scaled_narrow_scales
+// COMMON-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<{{.}}x128x4xi8, #[[$SCALE_NARROW]], #smem, mutable>
+// COMMON: scf.for
+// COMMON-COUNT-4: ttg.local_load
+// COMMON: tt.dot_scaled
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [16, 0], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0]], warp = [[0, 0], [0, 0]], block = []}>
+#linear1 = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @wmma_dot_scaled_narrow_scales(%n: i32, %a: tensor<128x64x!tt.ptr<i8>, #blocked>, %b: tensor<64x128x!tt.ptr<i8>, #blocked1>, %a_scale: tensor<128x4x!tt.ptr<i8>, #blocked2>, %b_scale: tensor<128x4x!tt.ptr<i8>, #blocked2>) -> tensor<128x128xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %acc = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>
+    %0 = scf.for %i = %c0 to %n step %c1 iter_args(%acc_i = %acc) -> (tensor<128x128xf32, #mma>) : i32 {
+      %a_v = tt.load %a : tensor<128x64x!tt.ptr<i8>, #blocked>
+      %b_v = tt.load %b : tensor<64x128x!tt.ptr<i8>, #blocked1>
+      %a_s = tt.load %a_scale : tensor<128x4x!tt.ptr<i8>, #blocked2>
+      %b_s = tt.load %b_scale : tensor<128x4x!tt.ptr<i8>, #blocked2>
+      %a_c = ttg.convert_layout %a_v : tensor<128x64xi8, #blocked> -> tensor<128x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>
+      %b_c = ttg.convert_layout %b_v : tensor<64x128xi8, #blocked1> -> tensor<64x128xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>
+      %a_sc = ttg.convert_layout %a_s : tensor<128x4xi8, #blocked2> -> tensor<128x4xi8, #linear>
+      %b_sc = ttg.convert_layout %b_s : tensor<128x4xi8, #blocked2> -> tensor<128x4xi8, #linear1>
+      %d = tt.dot_scaled %a_c scale %a_sc, %b_c scale %b_sc, %acc_i lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>>, tensor<128x4xi8, #linear> * tensor<64x128xi8, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>>, tensor<128x4xi8, #linear1> -> tensor<128x128xf32, #mma>
+      scf.yield %d : tensor<128x128xf32, #mma>
+    }
+    tt.return %0 : tensor<128x128xf32, #mma>
+  }
+}

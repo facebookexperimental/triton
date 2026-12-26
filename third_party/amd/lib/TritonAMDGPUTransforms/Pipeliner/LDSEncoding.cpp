@@ -135,8 +135,14 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
         // op for the mfma layout to deduce operand index and other information.
         unsigned opIdx;
         unsigned vecSize;
+        bool transposed = false;
+        // Both composers pipeline scales through LDS unswizzled, so they
+        // need the scales' raw operand numbers. Returning no encoding here
+        // would instead leave a scale in registers, to be re-layouted
+        // through LDS scratch on every iteration.
         if (auto mfmaEnc = getDotEncoding<ttg::AMDMfmaEncodingAttr>(
-                userResult, &opIdx, &vecSize)) {
+                userResult, &opIdx, &vecSize, /*transposed=*/nullptr,
+                /*includeScales=*/true)) {
           LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
           tempAttr = mfmaEnc.composeSharedLayoutForOperand(
               cgaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
@@ -145,11 +151,28 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
                << tempAttr);
           sharedEncs.push_back(tempAttr);
         } else if (auto dotEnc = getDotEncoding<ttg::AMDWmmaEncodingAttr>(
-                       userResult, &opIdx, &vecSize)) {
+                       userResult, &opIdx, &vecSize, &transposed,
+                       /*includeScales=*/true)) {
           LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
+          // getLoadSharedOrder follows the thread order when a thread holds
+          // one element along it, which puts a K-contiguous A scale whose
+          // lanes are spread over M into LDS M-contiguous. A scale keeps the
+          // order its load was coalesced for, so its store and its
+          // local_load stay wide. The blocked layout carries that order
+          // directly; the register order of a narrow scale need not match
+          // it, because a thread may hold no two K elements at all.
+          auto sharedOrder = order;
+          if (opIdx > 2) {
+            if (auto blocked =
+                    dyn_cast<ttg::BlockedEncodingAttr>(srcTy.getEncoding()))
+              sharedOrder = llvm::to_vector(blocked.getOrder());
+            else
+              sharedOrder = ttg::getOrder(srcTy);
+          }
           tempAttr = dotEnc.composeSharedLayoutForOperand(
-              cgaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
-              /*needTrans=*/false);
+              cgaLayout, opIdx, srcTy.getShape(), sharedOrder, vecSize,
+              bitWidth,
+              /*needTrans=*/transposed);
           LDBG("Deduced shared encoding candidate from wmma layout: "
                << tempAttr);
           sharedEncs.push_back(tempAttr);

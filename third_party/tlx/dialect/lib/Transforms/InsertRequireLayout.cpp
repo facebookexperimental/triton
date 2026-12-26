@@ -329,7 +329,7 @@ static Attribute computeSharedEncFromDotEnc(ttg::DotOperandEncodingAttr dotEnc,
               type.getMemorySpace(), type.getMutableMemory(), allocShape);
         }
         if (auto padded = composePaddedLayout(
-                targetFeatures, dotEnc.getOpIdx(), dotEnc.getKWidth(),
+                targetFeatures, dotEnc.getOpIdx(),
                 cast<ttg::TensorOrMemDesc>(composeType), paddedOrder, dotEnc,
                 /*useAsyncCopy=*/true)) {
           // `composePaddedLayout` returns the bank-conflict-avoiding padded
@@ -396,7 +396,7 @@ static Attribute computeSharedEncFromDotEnc(ttg::DotOperandEncodingAttr dotEnc,
                 allocShape, type.getElementType(), type.getEncoding(),
                 type.getMemorySpace(), type.getMutableMemory(), allocShape);
             auto paddedFull = composePaddedLayout(
-                targetFeatures, dotEnc.getOpIdx(), dotEnc.getKWidth(),
+                targetFeatures, dotEnc.getOpIdx(),
                 cast<ttg::TensorOrMemDesc>(fullType), paddedOrder, dotEnc,
                 /*useAsyncCopy=*/true);
             // The sliced view was paddable, so the (larger) allocation shape
@@ -831,6 +831,8 @@ static void materializeDotUserTensorConstraints(ModuleOp m,
 namespace {
 
 struct DotConsumerInfo {
+  // Relative to the value the lattice is attached to, so crossing a
+  // memdesc_trans flips it. dotEnc always describes the dot's own operand.
   int opIdx;
   unsigned kWidth;
   ttg::DotOperandEncodingAttr dotEnc;
@@ -963,11 +965,20 @@ public:
             ttg::MemDescTransOp, ttg::MemDescReshapeOp, tlx::RequireLayoutOp>(
             op)) {
       for (const auto resultLattice : results) {
+        DotConsumerState state = resultLattice->getValue();
+        // Seen through a transpose of the two minor dims, the source's K
+        // dimension is the other one: the source is laid out like the other
+        // operand.
+        if (auto trans = dyn_cast<ttg::MemDescTransOp>(op);
+            trans && state.isRequired() && swapsMinorDims(trans.getOrder())) {
+          DotConsumerInfo info = state.getInfo();
+          info.opIdx = 1 - info.opIdx;
+          state = DotConsumerState(info);
+        }
         for (auto [i, operandLattice] : llvm::enumerate(operands)) {
           if (!isa<ttg::MemDescType>(op->getOpOperand(i).get().getType()))
             continue;
-          ChangeResult changed =
-              operandLattice->meet(resultLattice->getValue());
+          ChangeResult changed = operandLattice->meet(state);
           propagateIfChanged(operandLattice, changed);
         }
       }
@@ -1079,8 +1090,7 @@ static Attribute chooseTDMBufEncoding(Operation *tdmOp, Value buf,
     if (auto info = findDotConsumer(buf, solver)) {
       auto targetFeatures = amdgpu::TargetFeatures::fromModuleOp(
           tdmOp->getParentOfType<ModuleOp>());
-      encoding = composePaddedLayout(targetFeatures, info->dotEnc.getOpIdx(),
-                                     info->dotEnc.getKWidth(),
+      encoding = composePaddedLayout(targetFeatures, info->opIdx,
                                      cast<ttg::TensorOrMemDesc>(bufType), order,
                                      info->dotEnc, /*useAsyncCopy=*/false);
     }
