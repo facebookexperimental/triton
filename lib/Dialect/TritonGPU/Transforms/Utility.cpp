@@ -282,7 +282,7 @@ static bool hasDotOperandLayoutUser(Operation *op) {
 unsigned getNumElementsPerThread(Operation *op, SmallVector<unsigned> order,
                                  ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                  ArrayRef<int64_t> shapePerCTA,
-                                 unsigned maxVecBits) {
+                                 unsigned maxVecBits, bool allowUnalignedLoad) {
   Value val = getMemAccessPtr(op);
   auto ty = cast<RankedTensorType>(val.getType());
   AxisInfo &valInfo = *axisInfoAnalysis.getAxisInfo(val);
@@ -302,7 +302,8 @@ unsigned getNumElementsPerThread(Operation *op, SmallVector<unsigned> order,
   // prove the elements contiguous, and the normal logical-extent and width
   // caps remain. A mask additionally limits the width to groups with one
   // shared predicate.
-  if (canUseUnalignedVectorizedLoad(op) && !hasDotOperandLayoutUser(op)) {
+  if (allowUnalignedLoad && canUseUnalignedVectorizedLoad(op) &&
+      !hasDotOperandLayoutUser(op)) {
     unsigned unalignedAlignment = maxContig;
     if (auto load = dyn_cast<triton::LoadOp>(op); load && load.getMask())
       unalignedAlignment =

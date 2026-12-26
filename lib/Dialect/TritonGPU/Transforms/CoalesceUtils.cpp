@@ -221,11 +221,11 @@ BlockedEncodingAttr CoalescedEncodingAnalysis::getEncoding(
 }
 
 // Whether another op with the same shape and contiguity order in op's slice
-// can use unaligned vectorized loads. This preserves the pre-refactor
-// memAccessesSameOrder predicate exactly for masked and volatile loads: the
-// cached per-key summary cannot exclude the queried op itself, so recompute
-// the original getSlice walk for this narrow query class instead of
-// approximating it.
+// is a load that the unaligned vector capability makes wider than its aligned
+// width. Related ops whose width is aligned may still widen a masked or
+// volatile load, as on targets without the capability. The cached per-key
+// summary cannot exclude the queried op itself, so recompute the getSlice walk
+// for this narrow query class instead of approximating it.
 bool CoalescedEncodingAnalysis::hasRelatedUnalignedVectorizedLoad(
     Operation *op, const SmallVector<unsigned> &order,
     RankedTensorType refTensorType) {
@@ -244,7 +244,13 @@ bool CoalescedEncodingAnalysis::hasRelatedUnalignedVectorizedLoad(
       continue;
     auto currOrder = getOrderFromContiguity(
         axisInfoAnalysis.getAxisInfo(val)->getContiguity());
-    if (order == currOrder && canUseUnalignedVectorizedLoad(use))
+    if (order != currOrder || !canUseUnalignedVectorizedLoad(use))
+      continue;
+    auto shapePerCTA = getShapePerCTA(cast<RankedTensorType>(val.getType()));
+    if (getNumElementsPerThread(use, order, axisInfoAnalysis, shapePerCTA,
+                                maxVecBits) >
+        getNumElementsPerThread(use, order, axisInfoAnalysis, shapePerCTA,
+                                maxVecBits, /*allowUnalignedLoad=*/false))
       return true;
   }
   return false;
