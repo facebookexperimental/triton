@@ -64,6 +64,15 @@ namespace mlir::triton::nvidia_gpu {
 // ranks. Shared by formation and verification so convergence rules stay equal.
 bool mayDependOnClusterRank(Value value, int axis);
 
+// Physical ranges of a linear bulk copy, derived from the canonical layout.
+// Source ranges are packed by increasing CTA id, omitting broadcast bits.
+struct BulkCopyLayout {
+  unsigned bytesPerCTA;
+  unsigned splitMask;
+  unsigned broadcastMask;
+};
+BulkCopyLayout getBulkCopyLayout(gpu::MemDescType type);
+
 struct PackedArithTypeInfo {
   llvm::StringLiteral suffix;
   unsigned lanes, registerBits;

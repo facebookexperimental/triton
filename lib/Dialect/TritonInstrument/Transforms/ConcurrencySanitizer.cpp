@@ -1,4 +1,5 @@
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
@@ -120,6 +121,11 @@ bool isTensorCoreOp(Operation *op) {
              ttng::TMEMShiftOp>(op);
 }
 
+bool isEarlyARelease(Operation *op) {
+  auto commit = dyn_cast<ttng::TCGen5CommitOp>(op);
+  return commit && commit.getEarlyARelease();
+}
+
 std::optional<int> maybeGetPartitionIdx(Operation *op) {
   Operation *parent = op->getParentOp();
   if (!parent)
@@ -142,7 +148,8 @@ int getCurrentThread(Operation *op, const ConSanTargetHooks &hooks,
   if (isTensorCoreOp(op)) {
     assert(threadLayout.hasTCThreads() &&
            "TC thread class must exist when instrumenting a tensor-core op");
-    thread += threadLayout.tcThreadOffset;
+    thread += isEarlyARelease(op) ? threadLayout.tcAReadThreadOffset
+                                  : threadLayout.tcThreadOffset;
     return thread;
   }
   if (hooks.isCLCOp(op)) {
@@ -165,7 +172,7 @@ int getBaseThread(int thread, const AuxDataMap::ThreadLayout &threadLayout) {
   return thread % threadLayout.numBaseThreads;
 }
 
-// Peer threads are the equivalent threads in the TMA, TC, CLC,
+// Peer threads are the equivalent threads in the TMA, TC, TC A-read, CLC,
 // AsyncCopyMbarrierArrive and normal thread classes. If a thread is a base
 // thread, return the mask with the peers, otherwise return the mask with the
 // thread itself.
@@ -177,6 +184,8 @@ uint64_t getThreadPeersMask(int thread,
       mask |= 1ULL << (thread + threadLayout.tmaThreadOffset);
     if (threadLayout.hasTCThreads())
       mask |= 1ULL << (thread + threadLayout.tcThreadOffset);
+    if (threadLayout.hasTCAReadThreads())
+      mask |= 1ULL << (thread + threadLayout.tcAReadThreadOffset);
     if (threadLayout.hasCLCThreads())
       mask |= 1ULL << (thread + threadLayout.clcThreadOffset);
     if (threadLayout.hasAsyncCopyMbarrierArriveThreads())
@@ -486,7 +495,8 @@ Value allCTAsMask(ImplicitLocOpBuilder &b) {
 uint16_t getBlockBroadcastMask(Value alloc) {
   auto allocTy = cast<ttg::MemDescType>(alloc.getType());
   auto kBlock = StringAttr::get(alloc.getContext(), "block");
-  return toLinearLayout(allocTy).getFreeVariableMasks().lookup(kBlock);
+  return toLinearLayoutIgnoringPadding(allocTy).getFreeVariableMasks().lookup(
+      kBlock);
 }
 
 Value createCTABitset(ImplicitLocOpBuilder &b, uint32_t pattern,
@@ -784,6 +794,12 @@ Value getMemEffectCTAs(ImplicitLocOpBuilder &b, Operation *op) {
     }
     return getLocalMemoryRecipientCTAs(b, messageToShared, broadcastMask);
   }
+  if (auto bulk = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+    if (bulk.getMulticast())
+      return getRecipientCTAsForBroadcastMasks(
+          b, {getBlockBroadcastMask(bulk.getResult())});
+    return currentCTAMask(b);
+  }
   if (isa<ttng::CLCTryCancelOp>(op))
     return allCTAsMask(b);
   if (isa<ttng::MMAv5OpInterface, ttng::TMEMCopyOp, ttng::TMEMShiftOp>(op))
@@ -864,6 +880,12 @@ Value getBarrierRecipientCTAs(ImplicitLocOpBuilder &b, Operation *op) {
                                               gatherOp.getBarrier());
     return getLeaderCTA(b, gatherOp.getBarrier());
   }
+  if (auto bulkOp = dyn_cast<ttng::AsyncBulkCopyGlobalToLocalOp>(op)) {
+    if (bulkOp.getMulticast())
+      return getMulticastBarrierRecipientCTAs(b, bulkOp.getResult(),
+                                              bulkOp.getBarrier());
+    return getLeaderCTA(b, bulkOp.getBarrier());
+  }
   if (isa<ttng::CLCTryCancelOp>(op))
     return allCTAsMask(b);
 
@@ -912,12 +934,44 @@ public:
     b.setInsertionPointToStart(&entryPoint.getBody().front());
     if (failed(instrumentMemoryOperations(b, funcBuilder)))
       return failure();
+    markSingleCTALocks();
     auxData.createStartupClusterBarrier(hooks);
     initializeAllocations();
     return success();
   }
 
 private:
+  void markSingleCTALocks() {
+    if (ttg::lookupNumCTAs(module) != 1)
+      return;
+
+    // The shadow lock is allocated per program. With one CTA, each captured
+    // pointer still refers to that CTA's lock. Worker partitions can contend
+    // with each other, while async engines never acquire the shadow lock.
+    auto markLock = [&](auto lock) {
+      Operation *op = lock.getOperation();
+      // Warp groups join at the end of warp_specialize. In the entry function
+      // only the default group runs outside those regions. A private helper
+      // may still run on a worker. Preserve the explicit initialization store
+      // whenever a subsequent worker can acquire the lock.
+      bool defaultGroupOnly = op->getParentOfType<tt::FuncOp>() == entryPoint &&
+                              !op->getParentOfType<ttg::WarpSpecializeOp>() &&
+                              op != auxData.lockInitialization;
+      if (auxData.threadLayout.numBaseThreads == 1 || defaultGroupOnly)
+        lock.setUncontended(true);
+      else
+        lock.setCtaLocal(true);
+    };
+    for (const auto &entry : auxData.lock.values) {
+      for (Operation *user : entry.second.value.getUsers()) {
+        if (auto acquire = dyn_cast<tti::ExperimentalLockAcquireOp>(user))
+          markLock(acquire);
+        else if (auto release = dyn_cast<tti::ExperimentalLockReleaseOp>(user))
+          markLock(release);
+      }
+    }
+  }
+
   bool isCTALocalScratch(Operation *op) const {
     if (!op->hasAttr("allocation.size"))
       return true;
@@ -1509,6 +1563,9 @@ private:
     };
 
     for (const auto &effect : opInfo->operandEffects) {
+      int effectThread = thread;
+      if (effect.isTensorCoreARead && auxData.threadLayout.hasTCAReadThreads())
+        effectThread = baseThread + auxData.threadLayout.tcAReadThreadOffset;
       const auto *buf = std::get_if<Value>(&effect.buffer);
       bool isSharedMemory =
           !buf || isa<ttg::SharedMemorySpaceAttr>(
@@ -1541,10 +1598,12 @@ private:
         MemType memType = materialized.memType;
         bool invalidatedBarrier = false;
         auto verifyWrite = [&] {
-          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType, thread,
-                         effect.operandName, readCTAs, opInfo->commitKind);
-          addReadChecks(b, funcBuilder, op, bufferMask, pred, memType, thread,
-                        effect.operandName, effectCTAs, opInfo->commitKind);
+          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
+                         effectThread, effect.operandName, readCTAs,
+                         opInfo->commitKind);
+          addReadChecks(b, funcBuilder, op, bufferMask, pred, memType,
+                        effectThread, effect.operandName, effectCTAs,
+                        opInfo->commitKind);
         };
 
         if (materialized.barrierCTAs) {
@@ -1573,13 +1632,14 @@ private:
         if (effect.rw == RW::Read) {
           // For op that is reading, we only need to check if anything else
           // is writing to the same buffer.
-          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType, thread,
-                         effect.operandName, effectCTAs, opInfo->commitKind);
+          addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
+                         effectThread, effect.operandName, effectCTAs,
+                         opInfo->commitKind);
           if (opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier) {
             funcBuilder.createSetReadVisibilityCall(
-                b, bufferMask, thread,
-                getThreadPeersMask(thread, auxData.threadLayout), pred, memType,
-                op, effectCTAs, materialized.bufferIndex);
+                b, bufferMask, effectThread,
+                getThreadPeersMask(effectThread, auxData.threadLayout), pred,
+                memType, op, effectCTAs, materialized.bufferIndex);
           }
         } else {
           materializedWrites.push_back(materialized);
@@ -1640,9 +1700,18 @@ private:
         // If the op has barriers, we treat it as a commit emitted for each
         // barrier.
         for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
+          // Early A release does not establish TMEM completion.
+          if (isEarlyARelease(op) && memType == MemType::TENSOR_MEM)
+            continue;
           funcBuilder.createTrackVisibleAccessesCall(
               b, barrier, thread, combinedPred, memType, op, recipientCTAs);
         }
+        // Full completion also covers separately tracked A reads.
+        if (isTensorCoreOp(op) && !isEarlyARelease(op) &&
+            auxData.threadLayout.hasTCAReadThreads())
+          funcBuilder.createTrackVisibleAccessesCall(
+              b, barrier, baseThread + auxData.threadLayout.tcAReadThreadOffset,
+              combinedPred, MemType::SHARED_MEM, op, recipientCTAs);
         funcBuilder.createTrackProxyAccessesCall(
             b, barrier, baseThread, combinedPred, op, recipientCTAs);
       } else if (barrierInfo.trackingMode ==

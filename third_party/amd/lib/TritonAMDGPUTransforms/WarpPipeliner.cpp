@@ -1,4 +1,5 @@
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "Utility.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -29,6 +30,12 @@ namespace mlir {
 #define GEN_PASS_DEF_TRITONAMDGPUWARPPIPELINE
 #include "TritonAMDGPUTransforms/Passes.h.inc"
 
+static constexpr llvm::StringLiteral kBorderAttr =
+    "triton.warp_pipeline.border";
+static constexpr llvm::StringLiteral kPriorityAttr =
+    "triton.warp_pipeline.priority";
+static constexpr llvm::StringLiteral kAllowMemoryReorderAttr =
+    "triton.warp_pipeline.allow_memory_reorder";
 static constexpr llvm::StringLiteral kOwnerBeginAttr =
     "triton.warp_pipeline.owner_begin";
 static constexpr llvm::StringLiteral kOwnerEndAttr =
@@ -40,6 +47,31 @@ static constexpr llvm::StringLiteral kStageBeginAttr =
 static constexpr llvm::StringLiteral kFlatStageAttr =
     "triton.warp_pipeline.flat";
 
+LogicalResult triton::amdgpu::createSchedBarrier(OpBuilder &builder,
+                                                 Location loc, uint32_t mask) {
+  auto schedMask = ROCDL::symbolizeSchedGroupMask(mask);
+  if (!schedMask)
+    return failure();
+  ROCDL::SchedBarrier::create(builder, loc, *schedMask);
+  return success();
+}
+
+void triton::amdgpu::createWarpPipelineBegin(OpBuilder &builder, Location loc,
+                                             StringRef label) {
+  auto marker =
+      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none);
+  marker->setAttr(kStageBeginAttr, builder.getStringAttr(label));
+}
+
+void triton::amdgpu::createWarpPipelineBorder(OpBuilder &builder, Location loc,
+                                              StringRef marker, int priority) {
+  auto border =
+      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none);
+  border->setAttr(kBorderAttr, builder.getStringAttr(marker));
+  if (priority > -1)
+    border->setAttr(kPriorityAttr, builder.getI32IntegerAttr(priority));
+}
+
 // Ops that may appear between pipeline stages but never inside one.  Pre-
 // existing memory-fence/wait ops at cluster boundaries are tolerated so that
 // prefetch patterns continue to work; encountering one mid-cluster is treated
@@ -50,9 +82,7 @@ static bool canSitBetweenStages(Operation *op) {
 }
 
 // True if `op` carries the cluster-end marker emitted by the frontend.
-static bool isPipelineBorder(Operation *op) {
-  return op->hasAttr("triton.warp_pipeline.border");
-}
+static bool isPipelineBorder(Operation *op) { return op->hasAttr(kBorderAttr); }
 
 static std::optional<int64_t> getOwnerMarkerId(Operation *op,
                                                StringRef attrName) {
@@ -92,14 +122,11 @@ struct BorderMarker {
 // Read the per-stage policy from a border marker op. Priority defaults to -1
 // when the marker doesn't carry the optional priority attribute.
 static BorderMarker readBorderMarker(Operation *op) {
-  StringAttr clusterStr =
-      op->getAttrOfType<StringAttr>("triton.warp_pipeline.border");
+  StringAttr clusterStr = op->getAttrOfType<StringAttr>(kBorderAttr);
   int priority = -1;
-  if (auto intAttr =
-          op->getAttrOfType<IntegerAttr>("triton.warp_pipeline.priority"))
+  if (auto intAttr = op->getAttrOfType<IntegerAttr>(kPriorityAttr))
     priority = intAttr.getInt();
-  return {clusterStr, priority,
-          op->hasAttr("triton.warp_pipeline.allow_memory_reorder")};
+  return {clusterStr, priority, op->hasAttr(kAllowMemoryReorderAttr)};
 }
 
 // If `cluster` is empty, materialize a dummy SchedBarrier so the cluster is
@@ -193,11 +220,10 @@ static void createClusterOp(OpBuilder &b, Location loc,
   if (isFlat)
     exec->setAttr(kFlatStageAttr, b.getUnitAttr());
   if (marker.priority > -1) {
-    exec->setAttr("triton.warp_pipeline.priority",
-                  b.getI32IntegerAttr(marker.priority));
+    exec->setAttr(kPriorityAttr, b.getI32IntegerAttr(marker.priority));
   }
   if (marker.allowMemoryReorder)
-    exec->setAttr("triton.warp_pipeline.allow_memory_reorder", b.getUnitAttr());
+    exec->setAttr(kAllowMemoryReorderAttr, b.getUnitAttr());
 
   LLVM_DEBUG(llvm::dbgs() << "[warp-pipeline] created stage with " << ops.size()
                           << " ops and " << yieldedTypes.size() << " yields\n");
@@ -222,8 +248,8 @@ static LogicalResult collectStages(Operation *begin, Operation *end,
             "nested warp_pipeline_stage regions are not supported");
       active = op;
     } else if (isPipelineBorder(op)) {
-      if (!active || active->getAttr(kStageBeginAttr) !=
-                         op->getAttr("triton.warp_pipeline.border"))
+      if (!active ||
+          active->getAttr(kStageBeginAttr) != op->getAttr(kBorderAttr))
         return op->emitError("unmatched warp_pipeline_stage end marker");
       stages.push_back({active, op});
       active = nullptr;

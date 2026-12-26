@@ -461,22 +461,22 @@ void createGen5MMA(ConversionPatternRewriter &rewriter, Location loc,
 }
 
 void createMMACommit(ConversionPatternRewriter &rewriter, Location loc,
-                     Value barrier, Value pred, bool twoCTAs,
-                     ValueRange descs) {
+                     Value barrier, Value pred, bool twoCTAs, ValueRange descs,
+                     bool earlyARelease = false) {
   PTXBuilder ptxBuilder;
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value mask;
   if (!descs.empty()) {
     for (uint16_t broadcastBits : ttng::getCTABroadcastMasks(twoCTAs, descs)) {
       Value descMask =
-          LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter, broadcastBits);
+          LLVM::NVIDIA::createMulticastMask(loc, rewriter, broadcastBits);
       mask = mask ? b.or_(descMask, mask) : descMask;
     }
   } else if (twoCTAs) {
     // Beta encodes Blackwell 2-CTA paired MMA via the ttng.two-ctas attribute
     // while the tensors keep a 1-CTA CGA layout, so lookupNumCTAs() == 1 here.
     // Routing the completion-barrier mask through
-    // createTMAMulticastMask()/getTMAMulticastMaskEncoding() therefore does not
+    // createMulticastMask()/getTMAMulticastMaskEncoding() therefore does not
     // expand the cluster group and collapses the multicast to the issuing CTA
     // (0b01), leaving the peer CTA's mbarrier unsignalled -> cluster deadlock.
     // Build the both-CTA mask (0b11, shifted to the CTA pair) directly from the
@@ -494,7 +494,10 @@ void createMMACommit(ConversionPatternRewriter &rewriter, Location loc,
   ptxOperands.push_back(barrierOperand);
   std::string opcode =
       "@$0 tcgen05.commit.cta_group::" + std::to_string(twoCTAs ? 2 : 1) +
-      ".mbarrier::arrive::one.shared::cluster";
+      ".mbarrier::arrive::one";
+  if (earlyARelease)
+    opcode += ".sync_restrict::shared::read::mma::a";
+  opcode += ".shared::cluster";
   if (mask)
     opcode += ".multicast::cluster";
   opcode += ".b64 [$1]";
@@ -1153,11 +1156,16 @@ private:
 
 struct TCGen5CommitOpConversion
     : public ConvertOpToLLVMPattern<ttng::TCGen5CommitOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  TCGen5CommitOpConversion(LLVMTypeConverter &converter, PatternBenefit benefit,
+                           const ttng::TargetFeatures &targetFeatures)
+      : ConvertOpToLLVMPattern(converter, benefit),
+        targetFeatures(targetFeatures) {}
 
   LogicalResult
   matchAndRewrite(ttng::TCGen5CommitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op.getEarlyARelease() && !targetFeatures.supportsEarlyARelease())
+      return op.emitOpError("Early A release requires Rubin");
     Location loc = op.getLoc();
     TritonLLVMOpBuilder b(loc, rewriter);
 
@@ -1175,10 +1183,13 @@ struct TCGen5CommitOpConversion
     }
 
     createMMACommit(rewriter, op.getLoc(), smemObj.getBase(), pred, twoCTAs,
-                    op.getDescs());
+                    op.getDescs(), op.getEarlyARelease());
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  ttng::TargetFeatures targetFeatures;
 };
 
 } // namespace
@@ -1196,7 +1207,8 @@ void populateTCGen5MMAOpToLLVMPattern(LLVMTypeConverter &typeConverter,
   patterns.add<TCGen5MMAScaledOpConversion>(typeConverter, benefit,
                                             targetInfo.getTargetFeatures(),
                                             targetInfo.getPtxVersion());
-  patterns.add<TCGen5CommitOpConversion>(typeConverter, benefit);
+  patterns.add<TCGen5CommitOpConversion>(typeConverter, benefit,
+                                         targetInfo.getTargetFeatures());
 }
 
 } // namespace NVIDIA

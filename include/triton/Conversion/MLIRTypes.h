@@ -1,8 +1,9 @@
 #ifndef TRITON_CONVERSION_MLIR_TYPES_H
 #define TRITON_CONVERSION_MLIR_TYPES_H
 
+#include "mlir/IR/BuiltinTypes.h"
+// The vendored TritonToTritonCPU TypeConverter still gets its base class here.
 #include "mlir/Transforms/DialectConversion.h"
-#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
 // This file redefines some common MLIR types for easy usage.
 namespace mlir {

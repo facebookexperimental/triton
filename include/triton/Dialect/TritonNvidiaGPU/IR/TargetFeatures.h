@@ -82,6 +82,7 @@ public:
   bool supportsUE5M3Tcgen05MMA() const { return computeCapability == 107; }
   bool supportsReuseB() const { return computeCapability == 107; }
   bool supportsMbarMulticast() const { return computeCapability == 107; }
+  bool supportsEarlyARelease() const { return computeCapability == 107; }
 
 private:
   static constexpr char kTargetPrefix[] = "cuda:";

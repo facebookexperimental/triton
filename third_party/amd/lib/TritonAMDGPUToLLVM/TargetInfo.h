@@ -8,8 +8,13 @@
 #include <optional>
 #include <string>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::AMD {
 void registerTargetInfo();
+void registerROCDLDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
