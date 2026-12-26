@@ -155,6 +155,52 @@ def test_subtest_counts_do_not_override_contradictory_target_results(tmp_path):
         assert api.writes == []
 
 
+def test_collection_reports_group_the_same_cause_but_keep_each_module(tmp_path):
+    suite = ET.Element("testsuite")
+    for module, cause in [("test_a", "ImportError: missing GLIBC_2.43"), ("test_b", "ImportError: missing GLIBC_2.43"),
+                          ("test_c", "ImportError: missing symbol")]:
+        tc = ET.SubElement(suite, "testcase", classname="", name=module)
+        error = ET.SubElement(tc, "error", message="collection failure")
+        error.text = f"ImportError while importing test module '{module}.py'.\nE   {cause}"
+    for module in ("test_e", "test_f"):
+        tc = ET.SubElement(suite, "testcase", classname="", name=module)
+        ET.SubElement(tc, "error", message="collection failure")
+    tc = ET.SubElement(suite, "testcase", classname="test_d", name="test_one[0]")
+    ET.SubElement(tc, "failure", message="AssertionError")
+    path = tmp_path / "result.xml"
+    ET.ElementTree(suite).write(path)
+    failures, _ = junit.collect_failures([path])
+    items = junit.build_items(failures, "W", "j")
+    assert len(items) == 4
+    common, other, unknown, ordinary = items
+    assert unknown["raw_failure_ids"] == "test_e\ntest_f"
+    assert common["raw_failure_ids"] == "test_a\ntest_b"
+    assert "ImportError: missing GLIBC_2.43" in common["summary"]
+    assert common["issue_title"] != other["issue_title"]
+    assert common["issue_title"] == junit.build_items(failures[1:2], "W", "j")[0]["issue_title"]
+    assert ordinary["issue_title"] == PREFIX + "test_d::test_one"
+
+
+def test_collection_recovery_requires_a_pass_in_each_affected_module(tmp_path):
+    module = "tests.test_driver"
+    other = "tests.test_cache"
+    legacy = dict(issue(7, title=PREFIX + module),
+                  body=body([module], norm=module).replace("AssertionError: assert 1 == 0", "collection failure"))
+    group = "pytest-collection:ImportError-1234"
+    grouped = dict(issue(8, title=PREFIX + group), body=body([module, other], norm=group))
+    unrelated = dict(issue(9, title=PREFIX + other), body=body([other], norm=other))
+    api = FakeApi([legacy, grouped, unrelated])
+    passed = [module + ".TestDriver::test_init[1]", other + "::test_read"]
+    wrong = [module + "_utils::test_init", other + "::test_read"]
+    assert reconcile(api, passed=wrong) == []
+    assert reconcile(api, passed=passed, complete=False) == []
+    assert reconcile(api, passed=passed, failures=[{"issue_title": PREFIX + group, "raw_failure_ids": module}]) == []
+    path = xml(tmp_path, [(passed[0], "passed"), (passed[1], "skipped")])
+    assert fi.reconcile(api, REPO, PREFIX, LABELS, "[]", RUN + "150", 150, parsed_recovery([path])) == [7]
+    assert reconcile(api, passed=passed, run_id=151) == [8]
+    assert api.issues[9]["state"] == "open"
+
+
 def test_every_previously_failing_parameter_must_pass(tmp_path):
     both = dict(issue(7), body=body(ids=("t::test_a[one]", "t::test_a[two]")))
     for second, expected in (("skipped", []), ("passed", [7])):
