@@ -162,13 +162,22 @@ handled by the ordinary same-task reuse machinery and must NOT be collapsed
 For a data-partitioned epilogue (`tt.data_partition_factor > 1`) with
 `early_tma_store_lowering`, every partition's TMA-store staging buffer targets the
 **same** descriptor. `WSMemoryPlanner.cpp` `fuseEpilogueWSBuffers` therefore keys
-the TMA-staging fusion on `(descriptor, originalLoad)` — `originalLoad` traces the
-`local_store` source back to the originating `ttng.tmem_load` / accumulator. When
+the TMA-staging fusion on `(descriptor, originalLoad, producerBlock)` —
+`originalLoad` traces the `local_store` source back to the originating
+`ttng.tmem_load` / accumulator. When
 that trace is unavailable for a Hopper register accumulator, the key uses the
 producer task instead. Thus two data partitions get **distinct** `buffer.id`s
 instead of sharing one physical buffer + barrier (which aliases concurrent
-partitions → corruption + deadlock), while same-task subtiles still fuse. This
-mirrors the non-staging `loadGroups` discriminator.
+partitions → corruption + deadlock), while same-task subtiles still fuse. The
+producer block also keeps sibling-loop staging rings distinct: a multi-buffered
+ring uses a loop-local accumulation counter and cannot span basic blocks. This
+mirrors the non-staging `loadGroups` discriminator and the A1 reuse-group
+invariant.
+
+When staging reuses an inner-loop or loop-spanning buffer, the planner restricts
+the target to a descriptor-loaded operand, the pattern protected by the
+persistent cross-tile WAR token. Arbitrary loop scratch is excluded; for
+example, dV staging cannot alias dS while later dK/dQ MMAs still read dS.
 
 ## What Reuse Groups Affect
 
@@ -337,14 +346,15 @@ state.
   a dedicated single-buffered **cross-partition** reuse token (not the host
   operand's own barrier, whose consumer warp count differs and would trip
   `WSLowerToken`'s `consumerWarps == nWarps`): the load task `producer_acquire`s
-  it at the top of the outer loop with a loop-carried phase (from the induction
-  variable), and the staging task `consumer_release`s it at the bottom after the
-  staging stores drain. (An earlier degenerate version emitted a constant
+  it at the top of the outer loop with a loop-carried phase (from the normalized
+  induction variable for `scf.for`, or the AutoWS `+1` accumulation counter for
+  a CLC `scf.while`), and the staging task `consumer_release`s it at the bottom
+  after the staging stores drain. (An earlier degenerate version emitted a constant
   `bufferIdx=0`/`phase=0` acquire on the host token that `WSLowerToken` elided to
   a no-op — harmless on the single-tile path, a cross-tile SMEM race on the
   persistent path. Bug #9 / D109859261; see
   [TMAStoreWaitPipeline.md](TMAStoreWaitPipeline.md) and
-  `.llms/rules/partition-scheduler-bugs.md` #9, lit test
+  `.llms/rules/partition-scheduler-bugs.md` #9/#28, lit test
   `ws_code_partition_bwd_persist_staging_war.mlir`.)
 
 - **TMEM channels**: Inserts a `sliceAndReinterpretMDTMEM` op at the
@@ -376,8 +386,8 @@ about the ordering of `producer_acquire` across the two channels.
 
 | Mechanism | Condition | Insertion Point |
 |-----------|-----------|-----------------|
-| `ProducerAcquireOp` (token-based) | `consumerBarriers` empty | Before `headProducer` (or `producerAcquireForChannelLoop`) |
-| `WaitBarrierOp` (gen5 inline) | `consumerBarriers` populated | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
+| `ProducerAcquireOp` (token-based) | Consumer task absent from `consumerBarriers` | Before `headProducer` (or `producerAcquireForChannelLoop`) |
+| `WaitBarrierOp` (gen5 inline) | Consumer task present in `consumerBarriers` | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
 
 The variable `producerAcquireForChannelLoop` already handles the case of
 **forward/backward channel loops** (same alloc, same block, cycle through
