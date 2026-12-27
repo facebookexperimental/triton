@@ -23,7 +23,18 @@ class StoreOp;
 class FuncOp;
 namespace gpu {
 class SwizzledSharedEncodingAttr;
-}
+
+// Prove that two partition-local loop nests execute the same iterations.
+// Both arrays are ordered innermost first. Compare from the outside in so
+// corresponding induction variables can stand in for one another in inner
+// bounds, including triangular nests; resolve warp-specialize captures.
+bool haveEquivalentWarpSpecializeLoopNests(ArrayRef<scf::ForOp> lhs,
+                                           ArrayRef<scf::ForOp> rhs);
+
+// Whether AccelerateMatmul lowers `op` (a tt.dot or tt.dot_scaled) to a tcgen05
+// MMA, i.e. gives it a TMEM accumulator, on a cuda:100-119 target.
+bool lowersToTcgen05MMA(Operation *op, int computeCapability);
+} // namespace gpu
 } // namespace triton
 
 // Return a tuple of two or three entries representing the shape of the

@@ -140,4 +140,4 @@ module attributes {"ttg.cluster-dim-x" = 1 : i32, "ttg.cluster-dim-y" = 1 : i32,
 // The TMA-filled buffers (4 and 5) are read with local_load inside the
 // subtiled region, so each of their releases asks ProxyFenceInsertion for a
 // proxy fence.
-// FENCE-COUNT-4: ttng.arrive_barrier {{.*}}ttng.fence_generic_reads
+// FENCE-COUNT-4: ttng.arrive_barrier {{.*}}guardedBufferIds = array<i32: {{4|5}}>{{.*}}ttng.fence_generic_reads

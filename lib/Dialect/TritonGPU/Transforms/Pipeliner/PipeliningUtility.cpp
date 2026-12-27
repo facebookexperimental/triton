@@ -10,6 +10,7 @@
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Dialect/Triton/IR/OpInterfaces.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -180,7 +181,9 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     return op;
   if (isa<LLVM::AssumeOp, ttng::FenceAsyncSharedOp>(op))
     return op;
-  if (isa<ttg::AsyncCommitGroupOp, ttg::AsyncWaitOp>(op))
+  // Waits only retire already-issued async work, so running one in a
+  // predicated-off iteration is harmless.
+  if (isa<ttg::AsyncCommitGroupOp, ttg::AsyncWaitOp, ttng::TMAStoreWaitOp>(op))
     return op;
   if (op->hasTrait<OpTrait::LocalLoadTrait>())
     return op;
@@ -213,6 +216,24 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
                     predicatedOp.getPredicateOperand(), pred);
     predicatedOp.setPredicateOperand(mask);
     return op;
+  }
+  // Dots (tt.dot, ttng.warp_group_dot, ...): predicate by executing
+  // conditionally and forwarding the accumulator input on the inactive path.
+  // Mirrors streamPredication in the AMD pipeline.
+  if (auto dotOp = dyn_cast<tt::DotOpInterface>(op)) {
+    rewriter.setInsertionPoint(op);
+    auto loc = dotOp->getLoc();
+    auto ifOp = scf::IfOp::create(rewriter, loc, dotOp->getResult(0).getType(),
+                                  pred, /*withElseRegion=*/true);
+    auto thenB = ifOp.getThenBodyBuilder();
+    auto yield = scf::YieldOp::create(thenB, loc, dotOp->getResult(0));
+    dotOp->moveBefore(yield);
+    auto elseB = ifOp.getElseBodyBuilder();
+    scf::YieldOp::create(elseB, loc, dotOp->getOperand(2));
+    // Redirect external uses to the scf.if result, but not the then-yield we
+    // just created, which must keep forwarding the dot's own result.
+    dotOp->getResult(0).replaceAllUsesExcept(ifOp->getResult(0), yield);
+    return ifOp;
   }
   // Ops without a built-in pred operand: wrap in scf.if.
   //
@@ -429,6 +450,42 @@ Value mlir::triton::createBarrierAlloc(Operation *op, int numBarriers,
   }
   ttg::LocalDeallocOp::create(rewriter, barrierAlloc);
   return barrierAlloc;
+}
+
+void mlir::triton::moveBarrierInitsToEntryBlock(Value barrierAlloc,
+                                                Operation *&insertAfter) {
+  Operation *allocOp = barrierAlloc.getDefiningOp();
+  auto func = allocOp->getParentOfType<FunctionOpInterface>();
+  Block *entry = &func.getFunctionBody().front();
+  if (allocOp->getBlock() == entry)
+    return;
+  assert(allocOp->getNumOperands() == 0 && "expected an uninitialized alloc");
+  SmallVector<Operation *> ops{allocOp};
+  for (Operation *user : barrierAlloc.getUsers()) {
+    // An init on the alloc itself would stay behind in the later block.
+    assert(!isa<ttng::InitBarrierOp>(user) &&
+           "expected inits on memdesc_index views");
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view || llvm::none_of(view->getUsers(), [](Operation *u) {
+          return isa<ttng::InitBarrierOp>(u);
+        }))
+      continue;
+    Operation *idx = view.getIndex().getDefiningOp();
+    assert(idx && idx->getNumOperands() == 0 &&
+           "expected a constant view index");
+    ops.push_back(idx);
+    ops.push_back(view);
+    for (Operation *u : view->getUsers())
+      if (isa<ttng::InitBarrierOp>(u))
+        ops.push_back(u);
+  }
+  for (Operation *op : ops) {
+    if (insertAfter)
+      op->moveAfter(insertAfter);
+    else
+      op->moveBefore(entry, entry->begin());
+    insertAfter = op;
+  }
 }
 
 Value mlir::triton::createAlloc(Operation *insertBefore, RankedTensorType ty,
@@ -861,6 +918,35 @@ void triton::removePipeliningAttributes(ModuleOp moduleOp) {
     op->removeAttr(mlir::triton::kLoopClusterAttrName);
     op->removeAttr(mlir::triton::kScheduledMaxStageAttrName);
   });
+}
+
+bool triton::isLoopTripCountKnownPositive(scf::ForOp loop,
+                                          DominanceInfo &domInfo) {
+  // Crudely match llvm.assume(ub > lb) or llvm.assume(lb < ub), the form
+  // tl.assume(hi > lo) lowers to. The assume must reference the loop's own
+  // bound SSA values and must dominate the loop.
+  auto isDominatingAssume = [&](Operation *op) {
+    return isa<LLVM::AssumeOp>(op) && domInfo.properlyDominates(op, loop);
+  };
+  for (Operation *user : loop.getUpperBound().getUsers()) {
+    auto cmp = dyn_cast<arith::CmpIOp>(user);
+    if (!cmp)
+      continue;
+    if (llvm::none_of(cmp->getUsers(), isDominatingAssume))
+      continue;
+    bool unsignedCmp = loop.getUnsignedCmp();
+    if (cmp.getPredicate() == (unsignedCmp ? arith::CmpIPredicate::ugt
+                                           : arith::CmpIPredicate::sgt) &&
+        cmp.getLhs() == loop.getUpperBound() &&
+        cmp.getRhs() == loop.getLowerBound())
+      return true;
+    if (cmp.getPredicate() == (unsignedCmp ? arith::CmpIPredicate::ult
+                                           : arith::CmpIPredicate::slt) &&
+        cmp.getLhs() == loop.getLowerBound() &&
+        cmp.getRhs() == loop.getUpperBound())
+      return true;
+  }
+  return false;
 }
 
 // Meta AutoWS warp-specialization predicates.
