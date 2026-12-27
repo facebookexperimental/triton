@@ -105,6 +105,8 @@ def _get_codegen_flags(options):
         flags.append("greedy-regclass-priority-trumps-globalness")
     if options.disable_unclustered_high_rp_reschedule:
         flags.append("amdgpu-disable-unclustered-high-rp-reschedule")
+    if options.combine_ds_read_b64 is not None:
+        flags.append(f"amdgpu-combine-ds-read-b64={str(options.combine_ds_read_b64).lower()}")
     return flags
 
 
@@ -167,6 +169,25 @@ class HIPOptions:
     sched_group_barrier_mfma_per_dwordx4: int = 4
     sched_group_barrier_required_region_count: int = 0
 
+    # Experimental: annotate conditional loads with rocdl.balance_waits. On supported targets,
+    # LLVM can pad the opposite arm to keep partial waits exact on both paths.
+    # Off by default; enable per kernel with
+    # `kernel[grid](..., counter_padding=True)` (or `triton.Config(..., counter_padding=True)`), or
+    # process-wide with TRITON_HIP_COUNTER_PADDING=1.
+    counter_padding: bool = False
+
+    # Whether LLVM may combine pairs of `ds_read_b64` into `ds_read2_b64` /
+    # `ds_read2st64_b64` (`-amdgpu-combine-ds-read-b64`). None keeps the LLVM
+    # default. The pass does not model LDS costs: on gfx950 the combined form
+    # takes about twice as long as the two reads it replaces when neither conflicts,
+    # so False often wins there, while combining can still reduce register use
+    # or avoid a bank conflict. b32 pairs and single 16-byte loads are
+    # unaffected either way. Cache-keyed and settable per autotune config
+    # (`triton.Config(..., combine_ds_read_b64=False)`) or per launch, so a
+    # shape's configs can disagree; compilations with different values
+    # serialize in the code generator instead of sharing the option.
+    combine_ds_read_b64: bool | None = None
+
     def __post_init__(self):
         gfx_major = int(self.arch[3:-2])  # Drop "gfx" prefix and minor/patch number
         warp_size = 32 if gfx_major >= 10 else 64
@@ -185,6 +206,8 @@ class HIPOptions:
             raise ValueError("sched_group_barrier_mfma_per_dwordx4 must be positive")
         if self.sched_group_barrier_required_region_count < 0:
             raise ValueError("sched_group_barrier_required_region_count must be non-negative")
+        if self.combine_ds_read_b64 is not None and type(self.combine_ds_read_b64) is not bool:
+            raise ValueError("combine_ds_read_b64 must be a bool or None")
 
         default_libdir = Path(__file__).parent / "lib"
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
@@ -245,6 +268,8 @@ class HIPBackend(BaseBackend):
             # explicit per-config value takes precedence so autotuning can
             # select the scheduler independently for each kernel variant.
             args["enable_sched_group_barrier_scheduler"] = knobs.amd.enable_ttgir_schedule
+        if knobs.amd.counter_padding is not None:
+            args["counter_padding"] = knobs.amd.counter_padding
         args.update({k: opts[k] for k in HIPOptions.__dataclass_fields__.keys() if k in opts and opts[k] is not None})
         return HIPOptions(**args)
 
@@ -563,6 +588,7 @@ class HIPBackend(BaseBackend):
             options.arch,
             __HIP_FTZ,
             options.enable_tree_reduction,
+            options.counter_padding,
         )
         amd.passes.ttgpuir.add_warp_specialize_to_llvm(pm, options.arch)
         passes.common.add_canonicalizer(pm)
