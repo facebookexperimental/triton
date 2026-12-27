@@ -538,18 +538,22 @@ def addmm_kernel_tma_bias_ws(
         c_desc.store([pid_m * BLOCK_SIZE_M, pid_n * BLOCK_SIZE_N], (accumulator + bias.to(tl.float32)).to(tl.bfloat16))
 
 
+@pytest.mark.parametrize("meta_ws", [True, False])
 @pytest.mark.parametrize("BLOCK_N", [128, 32])
 @pytest.mark.parametrize("K", [64, 128])
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-def test_autows_addmm_tma_bias_single_k_tile(K, BLOCK_N):
+def test_autows_addmm_tma_bias_single_k_tile(K, BLOCK_N, meta_ws):
     """With a single K tile the bias is folded into the MMA: the epilogue
     partition stores the TMA-loaded bias into the TMEM accumulator and the
     MMA accumulates onto it. The MMA must wait for that store, or the output
     tile is just the bias. A 32-wide bf16 bias tile is 64 bytes, so its TMA
     landing buffer must also stay single-buffered (TMA needs 128-byte aligned
-    destinations)."""
-    with triton.knobs.nvidia.scope():
-        triton.knobs.nvidia.use_meta_ws = True
+    destinations), under meta autoWS and under upstream WS (nvws-lower-aref)."""
+    # The kernel cache keys do not include the meta-WS knob.
+    addmm_kernel_tma_bias_ws.device_caches.clear()
+    with triton.knobs.nvidia.scope(), triton.knobs.compilation.scope():
+        triton.knobs.nvidia.use_meta_ws = meta_ws
+        triton.knobs.compilation.always_compile = True
         BLOCK_M, BLOCK_K = 128, 64
         NUM_SMS = torch.cuda.get_device_properties("cuda").multi_processor_count
         M, N = 5588, 256
