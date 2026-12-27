@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --nvgpu-warp-specialization="num-stages=3 capability=90" | FileCheck %s
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -split-input-file --nvgpu-warp-specialization="num-stages=3 capability=90" | FileCheck %s
 
 // Tests that warp specialization bails out before doConvertDescriptorLoadsToNVWS
 // when PartitionSchedulingMeta assigned no partitions.
