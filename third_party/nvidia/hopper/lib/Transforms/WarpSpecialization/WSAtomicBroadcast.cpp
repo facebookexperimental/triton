@@ -535,21 +535,6 @@ untagPreLoopAtomics(triton::FuncOp funcOp,
   return success();
 }
 
-// Runs before any rewrite: a bad depth must fail the compile, not take the
-// graceful WS bail-out with a broadcast already installed.
-LogicalResult verifyTilePrefetchDepths(triton::FuncOp funcOp) {
-  WalkResult result = funcOp.walk([](Operation *op) {
-    auto attr = op->getAttrOfType<IntegerAttr>("tt.tile_prefetch_depth");
-    if (attr && (attr.getInt() < 1 || attr.getInt() > 64)) {
-      op->emitError("tt.tile_prefetch_depth must be in [1, 64], got ")
-          << attr.getInt();
-      return WalkResult::interrupt();
-    }
-    return WalkResult::advance();
-  });
-  return failure(result.wasInterrupted());
-}
-
 // Entry point: handle every cross-partition, run-once, loop-carried "claim the
 // next tile" producer in a dynamic-persistent kernel. Two kinds share the exact
 // same run-once + SMEM-broadcast idea and are handled together here:
@@ -569,17 +554,6 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
   if (failed(untagPreLoopAtomics(funcOp, outsideHandled)))
     return failure();
 
-  // A persistent while's own `tt.tile_prefetch_depth` (`tl.condition(...,
-  // tile_prefetch_depth=)`) overrides the global option for that loop.
-  auto loopTilePrefetchDepth = [&](scf::WhileOp whileOp) {
-    if (auto attr =
-            whileOp->getAttrOfType<IntegerAttr>("tt.tile_prefetch_depth")) {
-      assert(attr.getInt() >= 1 && attr.getInt() <= 64 &&
-             "checked by verifyTilePrefetchDepths");
-      return (int)attr.getInt();
-    }
-    return tilePrefetchDepth;
-  };
   // Atomic global tile counter.
   SmallVector<tt::AtomicRMWOp> atomics;
   funcOp.walk([&](tt::AtomicRMWOp op) {
@@ -595,8 +569,8 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this atomic shape. Skipping.");
       return failure();
     case AtomicWSCase::Transform:
-      if (failed(transformAtomic(funcOp, atomicOp, whileOp,
-                                 loopTilePrefetchDepth(whileOp)))) {
+      if (failed(
+              transformAtomic(funcOp, atomicOp, whileOp, tilePrefetchDepth))) {
         LDBG("atomic broadcast transform failed; skipping WS.");
         return failure();
       }
@@ -616,8 +590,7 @@ LogicalResult doDynamicTileBroadcast(triton::FuncOp funcOp,
       LDBG("Warp specialization does not support this CLC fetch. Skipping.");
       return failure();
     case CLCWSCase::Transform:
-      if (failed(transformCLC(funcOp, readOp, whileOp,
-                              loopTilePrefetchDepth(whileOp)))) {
+      if (failed(transformCLC(funcOp, readOp, whileOp, tilePrefetchDepth))) {
         LDBG("CLC broadcast transform failed; skipping WS.");
         return failure();
       }
@@ -645,8 +618,7 @@ public:
 
   void runOnOperation() override {
     getOperation()->walk([&](triton::FuncOp funcOp) {
-      if (failed(verifyTilePrefetchDepths(funcOp)) ||
-          failed(doDynamicTileBroadcast(funcOp, tilePrefetchDepth)))
+      if (failed(doDynamicTileBroadcast(funcOp, tilePrefetchDepth)))
         signalPassFailure();
     });
   }
