@@ -1328,6 +1328,8 @@ _UNIFIED_OUTER_AUTOWS_CONFIGS = [
                  id="dynamic-dp2-generated-separate-subtile-2"),
     pytest.param(tl.DynamicPersistent1DScheduler, 128, 128, 1, 1, 1, False, False, 2, False,
                  id="dynamic-broadcast-depth-2"),
+    pytest.param(tl.ClcTileScheduler, 128, 128, 1, 1, 1, False, False, 4, True, id="clc-broadcast-depth-4"),
+    pytest.param(tl.ClcTileScheduler, 128, 128, 4, 1, 1, False, True, 4, True, id="clc-separate-subtile-4-depth-4"),
     pytest.param(tl.ClcTileScheduler, 128, 128, 1, 1, 1, False, False, 1, True, id="clc-subtile-1"),
     pytest.param(tl.ClcTileScheduler, 128, 128, 2, 1, 1, False, False, 1, True, id="clc-subtile-2"),
     pytest.param(tl.ClcTileScheduler, 128, 128, 4, 1, 1, False, False, 1, True, id="clc-subtile-4"),
