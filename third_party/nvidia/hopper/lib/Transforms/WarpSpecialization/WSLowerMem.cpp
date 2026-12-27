@@ -258,10 +258,26 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
                    .getResult();
     }
 
+    bool copyAtStore = false;
     if (Operation *bufferDef = buffer.getDefiningOp();
         bufferDef && bufferDef->getBlock() == load->getBlock() &&
-        load->isBeforeInBlock(bufferDef))
-      bufferDef->moveBefore(load);
+        load->isBeforeInBlock(bufferDef)) {
+      bool defMovable = llvm::all_of(bufferDef->getOperands(), [&](Value v) {
+        Operation *def = v.getDefiningOp();
+        return !def || def->getBlock() != load->getBlock() ||
+               def->isBeforeInBlock(load);
+      });
+      // Its operands come after the load: copy at the store instead.
+      if (defMovable) {
+        bufferDef->moveBefore(load);
+      } else if (soleStore && soleStore->getBlock() == load->getBlock()) {
+        builder.setInsertionPoint(soleStore);
+        copyAtStore = true;
+      } else {
+        return load.emitError(
+            "descriptor load destination is defined after the load");
+      }
+    }
 
     int64_t txCount =
         ttng::getDescriptorLoadBytes(cast<ttg::MemDescType>(buffer.getType()));
@@ -269,6 +285,10 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
         load.getLoc(), load.getDesc(), load.getIndices(), txCount, buffer,
         load.getCachePolicyAttr());
     nvwsLoad->setAttrs(load->getAttrs());
+    if (copyAtStore)
+      for (StringRef name : {tt::kLoopStageAttrName, tt::kLoopClusterAttrName})
+        if (Attribute attr = soleStore->getAttr(name))
+          nvwsLoad->setAttr(name, attr);
 
     if (soleStore) {
       soleStore.erase();
