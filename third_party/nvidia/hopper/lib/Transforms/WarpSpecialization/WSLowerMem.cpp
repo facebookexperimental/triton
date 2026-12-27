@@ -71,6 +71,9 @@ static bool isValidTMADestEncoding(Attribute bufferEnc, Attribute descEnc) {
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   SmallVector<tt::DescriptorLoadOp> loads;
   funcOp.walk([&](tt::DescriptorLoadOp load) { loads.push_back(load); });
+  // [3.8-only] No partitions: nothing consumes NVWS loads; keep tt loads.
+  if (getNestedAsyncTaskIds(funcOp).empty())
+    return success();
   DenseSet<Operation *> keptLoads;
   bool singleTask = getNestedAsyncTaskIds(funcOp).size() == 1;
 
