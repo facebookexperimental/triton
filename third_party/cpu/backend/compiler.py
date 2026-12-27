@@ -52,8 +52,7 @@ class CPUOptions:
     enable_tree_reduction: bool = False
     max_num_imprecise_acc_default: int = 0
     enable_fast_math: bool = True
-    # NOTE: For now, don't use libsleef to avoid any library not found issues.
-    vec_lib: Optional[str] = None
+    vec_lib: Optional[str] = "libsleef"
     # TODO: Try to enable it.
     sanitize_overflow: bool = False
     instrumentation_mode: str = ""
