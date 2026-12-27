@@ -6,10 +6,8 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
-#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include "llvm/Support/JSON.h"
 #include <list>
 #include <unordered_set>
 
@@ -3757,50 +3755,42 @@ Operation *getSameLevelOp(Operation *p, Operation *c) {
 };
 
 // When the consumer is a local_alloc loading from shared memory to registers,
-// look ahead for the actual consumers, usually dot ops, that can directly use
-// shared memory. Address-only memdesc views are not consumers: follow them to
-// their transitive users so the channel's release is placed after the last
-// operation that reads the buffer. The local_alloc will be removed later.
+// look ahead for the actual consumers, usually dot ops, that can directly
+// use shared memory. The local_alloc will be removed later.
 SmallVector<Operation *> getActualConsumers(Operation *consumerOp) {
-  // Keep this in sync with WSCodePartition.cpp's isMemDescView: every
-  // address-only memdesc view must be followed, or the release lands after the
-  // view instead of the real reader and the buffer is recycled early (a
-  // shared-buffer WAR race). tt::TransOp is the tensor-level analogue.
-  auto isView = [](Operation *op) {
-    return isa<tt::TransOp, ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
-               ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
-               ttg::MemDescReshapeOp>(op);
-  };
-  auto goThroughViews = [&](Operation *user) -> DenseSet<Operation *> {
+  // TransOp is not a real consumer. It caculates the shared memory
+  // address for the real consumer. Continue to find its transitive users
+  // recursively. Return all transitive users;
+  auto goThroughTrans = [&](Operation *user) -> DenseSet<Operation *> {
     DenseSet<Operation *> users;
     DenseSet<Operation *> visited;
-    SmallVector<Operation *> viewUsers;
-    viewUsers.push_back(user);
-    while (!viewUsers.empty()) {
-      auto viewUser = viewUsers.pop_back_val();
-      if (!visited.insert(viewUser).second)
-        continue;
-      if (isView(viewUser)) {
-        for (auto transitiveUser : viewUser->getUsers()) {
+    SmallVector<Operation *> transUsers;
+    transUsers.push_back(user);
+    while (!transUsers.empty()) {
+      auto transUser = transUsers.pop_back_val();
+      visited.insert(transUser);
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(transUser)) {
+        for (auto transitiveUser : transUser->getUsers()) {
           if (!visited.count(transitiveUser))
-            viewUsers.push_back(transitiveUser);
+            transUsers.push_back(transitiveUser);
         }
       } else {
-        users.insert(viewUser);
+        users.insert(transUser);
       }
     }
     return users;
   };
-  if (isView(consumerOp)) {
-    auto users = goThroughViews(consumerOp);
+  if (isa<ttg::MemDescTransOp>(consumerOp)) {
+    auto users = goThroughTrans(consumerOp);
     return SmallVector<Operation *>(users.begin(), users.end());
   }
   if (isa<ttg::LocalAllocOp>(consumerOp)) {
     DenseSet<Operation *> users;
     for (auto user : consumerOp->getUsers()) {
-      if (isView(user)) {
-        auto viewUsers = goThroughViews(user);
-        users.insert(viewUsers.begin(), viewUsers.end());
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(user)) {
+        auto transUsers = goThroughTrans(user);
+        for (auto *tUsr : transUsers)
+          users.insert(tUsr);
       } else {
         users.insert(user);
       }
