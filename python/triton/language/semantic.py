@@ -801,7 +801,7 @@ class TritonSemantic(Generic[TensorTy]):
         if rounding_mode == "rtz":
             return ir.ROUNDING_MODE.RTZ
         if rounding_mode == "rs":
-            return ir.ROUNDING_MODE.RS
+            raise ValueError("Stochastic rounding requires explicit random bits; use tlx.stoch_round or tl.sr_store.")
         raise ValueError(f"Invalid rounding mode: {rounding_mode}. Supported rounding modes are 'rtne' and 'rtz'.")
 
     def bitcast(self, input: TensorTy, dst_ty: tl.dtype) -> TensorTy:
@@ -1878,8 +1878,8 @@ class TritonSemantic(Generic[TensorTy]):
             res_ty = scalar_ty
         return self.tensor(x, res_ty)
 
-    def reduction(self, inputs: Sequence[TensorTy], axis: int, region_builder_fn,
-                  reduction_ordering=None) -> Tuple[TensorTy, ...]:
+    def reduction(self, inputs: Sequence[TensorTy], axis: int, region_builder_fn, reduction_ordering=None,
+                  multi_cta: bool = False) -> Tuple[TensorTy, ...]:
         if axis is None:
             inputs = tuple(self.reshape(t, [t.numel.value], can_reorder=True) for t in inputs)
             axis = 0
@@ -1893,6 +1893,8 @@ class TritonSemantic(Generic[TensorTy]):
         reduce_op = self.builder.create_reduce(
             [t.handle for t in inputs], axis,
             reduction_ordering=reduction_ordering.name if reduction_ordering is not None else "")
+        if multi_cta:
+            reduce_op.set_attr("tt.multi_cta", self.builder.get_unit_attr())
         region_builder_fn(reduce_op)
         assert reduce_op.verify()
 
