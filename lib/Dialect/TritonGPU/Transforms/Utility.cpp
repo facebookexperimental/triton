@@ -30,6 +30,75 @@ namespace mlir {
 
 using namespace triton;
 
+namespace {
+// Walk a value back through ttg.warp_specialize explicit captures.
+Value resolveWarpSpecializeCapture(Value value) {
+  llvm::SmallDenseSet<Value> visited;
+  while (visited.insert(value).second) {
+    auto arg = dyn_cast<BlockArgument>(value);
+    if (!arg)
+      break;
+    auto partitions = dyn_cast<ttg::WarpSpecializePartitionsOp>(
+        arg.getOwner()->getParentOp());
+    if (!partitions)
+      break;
+    value = partitions.getExplicitCaptures()[arg.getArgNumber()];
+  }
+  return value;
+}
+
+bool sameWarpSpecializeLoopBound(Value lhs, Value rhs,
+                                 const DenseMap<Value, Value> &inductionVars,
+                                 unsigned depth = 0) {
+  lhs = resolveWarpSpecializeCapture(lhs);
+  rhs = resolveWarpSpecializeCapture(rhs);
+  if (lhs == rhs)
+    return true;
+  if (auto it = inductionVars.find(lhs); it != inductionVars.end())
+    return it->second == rhs;
+  if (lhs.getType() != rhs.getType() || depth > 8)
+    return false;
+
+  Operation *lhsDef = lhs.getDefiningOp();
+  Operation *rhsDef = rhs.getDefiningOp();
+  if (!lhsDef || !rhsDef || lhsDef->getNumRegions() ||
+      rhsDef->getNumRegions() || !isMemoryEffectFree(lhsDef) ||
+      !isMemoryEffectFree(rhsDef) ||
+      cast<OpResult>(lhs).getResultNumber() !=
+          cast<OpResult>(rhs).getResultNumber())
+    return false;
+  return OperationEquivalence::isEquivalentTo(
+      lhsDef, rhsDef,
+      [&](Value lhsOperand, Value rhsOperand) {
+        return success(sameWarpSpecializeLoopBound(lhsOperand, rhsOperand,
+                                                   inductionVars, depth + 1));
+      },
+      /*markEquivalent=*/nullptr, OperationEquivalence::IgnoreLocations);
+}
+} // namespace
+
+bool triton::gpu::haveEquivalentWarpSpecializeLoopNests(
+    ArrayRef<scf::ForOp> lhs, ArrayRef<scf::ForOp> rhs) {
+  if (lhs.size() != rhs.size())
+    return false;
+
+  DenseMap<Value, Value> inductionVars;
+  for (auto [lhsRef, rhsRef] :
+       llvm::zip(llvm::reverse(lhs), llvm::reverse(rhs))) {
+    scf::ForOp lhsLoop = lhsRef;
+    scf::ForOp rhsLoop = rhsRef;
+    if (!sameWarpSpecializeLoopBound(lhsLoop.getLowerBound(),
+                                     rhsLoop.getLowerBound(), inductionVars) ||
+        !sameWarpSpecializeLoopBound(lhsLoop.getUpperBound(),
+                                     rhsLoop.getUpperBound(), inductionVars) ||
+        !sameWarpSpecializeLoopBound(lhsLoop.getStep(), rhsLoop.getStep(),
+                                     inductionVars))
+      return false;
+    inductionVars[lhsLoop.getInductionVar()] = rhsLoop.getInductionVar();
+  }
+  return true;
+}
+
 bool containsPinnedEncoding(Attribute encoding) {
   if (!encoding)
     return false;

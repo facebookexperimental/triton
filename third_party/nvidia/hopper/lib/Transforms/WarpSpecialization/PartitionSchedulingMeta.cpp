@@ -113,6 +113,8 @@ inline Operation *getAccumulatorBuffer(Operation *op) {
   return nullptr;
 }
 
+static bool isScalarOp(Operation *op);
+
 static void dropWarpSpec(LoopLikeOpInterface loop) {
   loop->removeAttr(triton::kWarpSpecializeAttrName);
   loop->removeAttr(kPartitionStagesAttrName);
@@ -147,6 +149,7 @@ enum class OpCategory {
   MemDescView,   // Memory descriptor views
   EpilogueStore, // Descriptor stores
   TMAReduction,  // TMA reduction operations
+  Relay,         // One-warp 2-CTA DSMEM completion relay
   DataPartition, // Ops exclusive to one MMA's slice
   Correction,    // Cross-iteration MMA users
   Default        // Everything else
@@ -168,6 +171,8 @@ static llvm::StringRef toString(OpCategory category) {
     return "EpilogueStore";
   case OpCategory::TMAReduction:
     return "TMAReduction";
+  case OpCategory::Relay:
+    return "Relay";
   case OpCategory::Correction:
     return "Correction";
   case OpCategory::DataPartition:
@@ -342,6 +347,7 @@ struct PartitionLayout {
   Partition *loadPartition = nullptr;
   Partition *epiloguePartition = nullptr;
   Partition *epilogueStorePartition = nullptr;
+  Partition *relayPartition = nullptr;
   Partition *defaultPartition = nullptr; // computed alias
   SmallVector<Partition *, 2> computationPartitions;
 
@@ -402,9 +408,12 @@ class OpCategorizer {
 public:
   OpCategorizer(LoopLikeOpInterface mainLoop, ArrayRef<Operation *> mmaOps)
       : mainLoop(mainLoop), mmas(mmaOps.begin(), mmaOps.end()) {
-    // Collect all loops (nested + main)
-    for (auto nestedLoop : getLoopBodyBlock(mainLoop)->getOps<scf::ForOp>())
-      loops.push_back(cast<LoopLikeOpInterface>(nestedLoop.getOperation()));
+    // Keep the same nearest-loop traversal used by getInitialSchedule so
+    // collective control flow does not hide an immediately nested loop.
+    getLoopBodyRegion(mainLoop).walk([&](scf::ForOp nestedLoop) {
+      if (getEnclosingSupportedLoop(nestedLoop) == mainLoop)
+        loops.push_back(cast<LoopLikeOpInterface>(nestedLoop.getOperation()));
+    });
     loops.push_back(mainLoop);
   }
 
@@ -415,6 +424,7 @@ public:
     categorizeMMAs();
     categorizeEpilogueStores();
     categorizeTMAReductions();
+    categorizeRelays();
     categorizeCorrectionOps(); // Before DataPartition to prevent stealing
     categorizeDataPartitionOps();
   }
@@ -442,18 +452,56 @@ public:
         mmas, [](Operation *op) { return isa<ttng::MMAv5OpInterface>(op); });
   }
 
+  /// True when the WS loop nest contains a register tt.dot (e.g. mma.sync at
+  /// BLOCK_M=32) and no MMA that `mmas` tracks (MMAv5 / WarpGroupDot).
+  bool hasUntrackedRegisterDot() const {
+    if (!mmas.empty())
+      return false;
+    // Copy the lightweight op handle: walk() is non-const but this method is.
+    LoopLikeOpInterface loop = mainLoop;
+    return loop->walk([](triton::DotOp) { return WalkResult::interrupt(); })
+        .wasInterrupted();
+  }
+
   /// True when the WS loop has no MMA but contains an in-register reduction
   /// (tt.reduce). This anchors the no-MMA reduction-kernel path (RMS norm,
   /// LayerNorm, softmax-only) where there is neither an MMA nor a TMA-atomic
   /// reduce to drive a compute partition. Any triton::ReduceOp
   /// (tl.sum/max/min/argmax/...) counts; the walk covers nested loops.
-  bool hasComputeAnchorNoMMA() const {
+  ///
+  /// A register tt.dot is an MMA that `mmas` does not track. When a separate
+  /// epilogue partition will be created (`createsEpiloguePartition`), the
+  /// reduction layout would put the dot in "reduction" but the K loop carrying
+  /// its accumulator in "epilogue", so the anchor is off and the kernel gets
+  /// the plain register-GEMM layout. Without an epilogue partition the
+  /// reduction partition holds the dot, its K loop and the epilogue together,
+  /// which is coherent, so the anchor stays on.
+  bool hasComputeAnchorNoMMA(bool createsEpiloguePartition) const {
     if (!mmas.empty())
+      return false;
+    if (createsEpiloguePartition && hasUntrackedRegisterDot())
       return false;
     // Copy the lightweight op handle: walk() is non-const but this method is.
     LoopLikeOpInterface loop = mainLoop;
     return loop->walk([](triton::ReduceOp) { return WalkResult::interrupt(); })
         .wasInterrupted();
+  }
+
+  /// True when a tmem_load after the main loop reads a TMEM value it produced.
+  bool hasPostLoopTMemRead() const {
+    // Copy the lightweight op handle: getOperation() is non-const.
+    LoopLikeOpInterface loop = mainLoop;
+    Operation *loopOp = loop.getOperation();
+    for (Operation *op = loopOp->getNextNode(); op; op = op->getNextNode()) {
+      WalkResult found = op->walk([&](ttng::TMEMLoadOp load) {
+        Value dep = load.getDep();
+        return dep && dep.getDefiningOp() == loopOp ? WalkResult::interrupt()
+                                                    : WalkResult::advance();
+      });
+      if (found.wasInterrupted())
+        return true;
+    }
+    return false;
   }
 
   /// Get the shared ops (ops appearing in multiple MMA backward slices).
@@ -478,10 +526,11 @@ public:
 
     // Group ops by category in deterministic order
     constexpr OpCategory categoryOrder[] = {
-        OpCategory::MMA,           OpCategory::Load,
-        OpCategory::MemDescView,   OpCategory::EpilogueStore,
-        OpCategory::TMAReduction,  OpCategory::Correction,
-        OpCategory::DataPartition, OpCategory::Default};
+        OpCategory::MMA,          OpCategory::Load,
+        OpCategory::MemDescView,  OpCategory::EpilogueStore,
+        OpCategory::TMAReduction, OpCategory::Correction,
+        OpCategory::Relay,        OpCategory::DataPartition,
+        OpCategory::Default};
 
     for (OpCategory cat : categoryOrder) {
       SmallVector<const CategorizedOp *> ops;
@@ -511,7 +560,12 @@ private:
 
     SmallVector<Operation *> loopMmas;
     for (auto mmaOp : mmas) {
-      if (mmaOp->getParentOp() == innermostLoop.getOperation())
+      // Collective control flow, such as a per-tile bounds guard, does not
+      // introduce a new scheduling scope.  Select MMAs by their nearest
+      // enclosing loop so MMAs nested in an scf.if still participate in the
+      // enclosing loop's data partitioning, while MMAs in a nested loop do
+      // not.
+      if (getEnclosingSupportedLoop(mmaOp) == innermostLoop)
         loopMmas.push_back(mmaOp);
     }
 
@@ -950,6 +1004,12 @@ private:
     }
   }
 
+  void categorizeRelays() {
+    getLoopBodyRegion(mainLoop).walk([&](ttng::TwoCTAPeerRelayOp relay) {
+      addCategorizedOp(relay, OpCategory::Relay);
+    });
+  }
+
   void addCategorizedOp(Operation *op, OpCategory cat,
                         unsigned dataPartitionId = 0,
                         Operation *parentMMA = nullptr) {
@@ -975,6 +1035,25 @@ private:
   unsigned dataPartitionFactor = 1;
 };
 
+/// True when createPartitionLayout will create a separate (non-store)
+/// "epilogue" partition for this loop.
+static bool createsEpiloguePartition(const OpCategorizer &categorizer,
+                                     const SchedulingOptions &options) {
+  if (options.mergeEpilogue || options.mergeEpilogueToComputation)
+    return false;
+  bool hasEpilogue =
+      !categorizer.getOpsInCategory(OpCategory::EpilogueStore).empty();
+  // A post-loop TMEM read with nothing else to take it needs an epilogue
+  // partition; left unscheduled it lands in the gemm task. No compute-anchor
+  // check is needed: hasComputeAnchorNoMMA() is false whenever hasMMAv5().
+  bool hasPostLoopTMemEpilogue =
+      !hasEpilogue &&
+      categorizer.getOpsInCategory(OpCategory::Correction).empty() &&
+      categorizer.getOpsInCategory(OpCategory::TMAReduction).empty() &&
+      categorizer.hasMMAv5() && categorizer.hasPostLoopTMemRead();
+  return hasEpilogue || hasPostLoopTMemEpilogue;
+}
+
 /// Create partitions based on the categorizer results and scheduling options.
 /// This replaces the old template system (UnifiedFATemplate, GEMMTemplate,
 /// selectTemplate).
@@ -990,12 +1069,14 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
       !categorizer.getOpsInCategory(OpCategory::TMAReduction).empty();
   bool hasEpilogue =
       !categorizer.getOpsInCategory(OpCategory::EpilogueStore).empty();
+  bool hasRelay = !categorizer.getOpsInCategory(OpCategory::Relay).empty();
   bool hasMMAv5 = categorizer.hasMMAv5();
   // No-MMA reduction kernels (RMS norm / LayerNorm / softmax-only): no MMA and
   // no TMA-atomic reduce, but an in-register tt.reduce. These need a reduction
   // (default) partition to hold the tensor compute. Gated to the no-MMA case so
   // MMA kernels are unaffected.
-  bool hasComputeAnchor = categorizer.hasComputeAnchorNoMMA();
+  bool hasComputeAnchor = categorizer.hasComputeAnchorNoMMA(
+      createsEpiloguePartition(categorizer, options));
 
   LLVM_DEBUG(llvm::dbgs() << "[partition-layout] dpFactor=" << dpFactor
                           << ", hasCorrection=" << hasCorrection
@@ -1025,8 +1106,7 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
   }
 
   // Epilogue partition: for non-store epilogue ops when not merging.
-  if (hasEpilogue && !options.mergeEpilogue &&
-      !options.mergeEpilogueToComputation) {
+  if (createsEpiloguePartition(categorizer, options)) {
     layout.epiloguePartition = schedule.addPartition(0);
     layout.epiloguePartition->setType("epilogue");
   }
@@ -1037,6 +1117,11 @@ static PartitionLayout createPartitionLayout(PartitionSet &schedule,
   if (options.separateEpilogueStore && hasEpilogue && !deferLoadPartition) {
     layout.epilogueStorePartition = schedule.addPartition(0);
     layout.epilogueStorePartition->setType("epilogue_store");
+  }
+
+  if (hasRelay) {
+    layout.relayPartition = schedule.addPartition(0);
+    layout.relayPartition->setType("relay");
   }
 
   // Load partition: created last so it gets the highest partition index,
@@ -1224,6 +1309,135 @@ static Partition *scheduleUsers(LoopLikeOpInterface loop,
   return partition;
 }
 
+// Collect the register chain that computes the source of `alloc`, a
+// tmem_alloc/local_alloc in `body` that holds an MMAv5 operand, when that
+// chain is fed only by pointer tt.loads: the loads, the ops between them and
+// the alloc, then the alloc itself. Address operands of the loads and values
+// defined outside `body` are not followed. Fails (returns false) if the chain
+// reaches an MMA, a tmem_load, a descriptor load or a local_load (the operand
+// is then derived from data that is already pipelined, e.g. attention's P), an
+// already-scheduled op, or an op with regions (e.g. an scf.if yielding the
+// loaded value); and if a chain op has a user outside the chain, so scheduling
+// it cannot move a value someone else uses.
+static bool collectPtrLoadOperandChain(Block *body, Operation *alloc,
+                                       SmallVectorImpl<Operation *> &chain) {
+  SetVector<Operation *> ops;
+  bool sawPtrLoad = false;
+  SmallVector<Value> worklist{alloc->getOperand(0)};
+  while (!worklist.empty()) {
+    Operation *def = worklist.pop_back_val().getDefiningOp();
+    if (!def || def->getBlock() != body)
+      continue;
+    if (ops.contains(def))
+      continue;
+    if (hasPartition(def) || def->getNumRegions() != 0 || isMMAOp(def) ||
+        isa<ttng::TMEMLoadOp, DescriptorLoadOp, DescriptorGatherOp,
+            LocalLoadOp>(def))
+      return false;
+    ops.insert(def);
+    if (isa<LoadOp>(def)) {
+      sawPtrLoad = true;
+      continue;
+    }
+    for (Value operand : def->getOperands())
+      worklist.push_back(operand);
+  }
+  if (!sawPtrLoad)
+    return false;
+  for (Operation *op : ops) {
+    for (Operation *user : op->getUsers()) {
+      Operation *ancestor = body->findAncestorOpInBlock(*user);
+      if (ancestor != alloc && !ops.contains(ancestor))
+        return false;
+    }
+  }
+  chain.assign(ops.begin(), ops.end());
+  chain.push_back(alloc);
+  return true;
+}
+
+// The partition of a tmem_load of `mma`'s accumulator that is not the MMA's own
+// partition, or null. Only views of the accumulator itself are followed: the
+// walk does not go up through a memdesc_index, so a sibling slot of the same
+// allocation (another MMA's accumulator) is never consulted.
+static Partition *getAccumulatorConsumerPartition(ttng::MMAv5OpInterface mma,
+                                                  PartitionSet &schedule) {
+  SetVector<int> mmaIds = safeGetPartitionIds(mma);
+  SmallVector<Value> worklist{mma.getAccumulator()};
+  while (Operation *def = worklist.back().getDefiningOp()) {
+    if (!isa<MemDescReinterpretOp, MemDescTransOp>(def))
+      break;
+    worklist.back() = def->getOperand(0);
+  }
+  DenseSet<Value> seen;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!seen.insert(v).second)
+      continue;
+    for (Operation *user : v.getUsers()) {
+      if (isa<MemDescIndexOp, MemDescReinterpretOp, MemDescTransOp>(user)) {
+        worklist.push_back(user->getResult(0));
+        continue;
+      }
+      if (!isa<ttng::TMEMLoadOp>(user))
+        continue;
+      SetVector<int> ids = safeGetPartitionIds(user);
+      if (ids.size() == 1 && !mmaIds.contains(ids.front()) &&
+          ids.front() >= 0 &&
+          static_cast<unsigned>(ids.front()) < schedule.getNumPartitions())
+        return schedule.getPartition(ids.front());
+    }
+  }
+  return nullptr;
+}
+
+// A pointer tt.load that feeds an MMAv5 A/B operand through a tmem_alloc or
+// local_alloc of its (converted) result is not a TMA producer, so no phase
+// schedules it, and task-id propagation would put the load, its conversion and
+// the operand alloc in the MMA's partition. The async MMA would then read a
+// same-partition buffer that the next iteration rewrites with nothing ordering
+// the write after the read, and the TMEM planner finds no channel for it.
+// Schedule such a chain with the partition that consumes the MMA's
+// accumulator (falling back to the default partition), so the operand reaches
+// the MMA through a channel.
+static void schedulePtrLoadOperandChains(LoopLikeOpInterface mainLoop,
+                                         PartitionSet &schedule,
+                                         Partition *defaultPartition) {
+  SmallVector<ttng::MMAv5OpInterface> mmas;
+  mainLoop->walk([&](ttng::MMAv5OpInterface mma) { mmas.push_back(mma); });
+  for (ttng::MMAv5OpInterface mma : mmas) {
+    Block *body = mma->getBlock();
+    if (!isa<LoopLikeOpInterface>(body->getParentOp()))
+      continue;
+    SetVector<int> mmaIds = safeGetPartitionIds(mma);
+    if (mmaIds.size() != 1)
+      continue;
+    Partition *target = getAccumulatorConsumerPartition(mma, schedule);
+    if (!target && defaultPartition &&
+        !mmaIds.contains(defaultPartition->getIndex()))
+      target = defaultPartition;
+    if (!target)
+      continue;
+    for (Value operand : {mma.getA(), mma.getB()}) {
+      Operation *alloc = operand.getDefiningOp();
+      while (isa_and_nonnull<MemDescTransOp, MemDescReshapeOp,
+                             MemDescReinterpretOp>(alloc))
+        alloc = alloc->getOperand(0).getDefiningOp();
+      if (!alloc || alloc->getBlock() != body || hasPartition(alloc))
+        continue;
+      bool regToMem =
+          (isa<ttng::TMEMAllocOp>(alloc) &&
+           cast<ttng::TMEMAllocOp>(alloc).getSrc()) ||
+          (isa<LocalAllocOp>(alloc) && cast<LocalAllocOp>(alloc).getSrc());
+      SmallVector<Operation *> chain;
+      if (!regToMem || !collectPtrLoadOperandChain(body, alloc, chain))
+        continue;
+      for (Operation *chainOp : chain)
+        tryScheduleOp(target, chainOp);
+    }
+  }
+}
+
 // Schedule post-loop operations (operations outside and after the loop) into
 // the appropriate partition. Epilogue store ops and their transitive users
 // (e.g., TMAStoreTokenWaitOp) go to the epilogue partition, except that a TMA
@@ -1306,11 +1520,12 @@ schedulePostLoopOps(LoopLikeOpInterface loop, PartitionSet &schedule,
 
   SmallVector<OpOperand *> uses;
   // For persistent kernels, seed from nested inner loop results.
-  for (auto &op : *getLoopBodyBlock(loop))
-    if (auto innerLoop = dyn_cast<scf::ForOp>(op))
+  getLoopBodyRegion(loop).walk([&](scf::ForOp innerLoop) {
+    if (getEnclosingSupportedLoop(innerLoop) == loop)
       for (OpResult result : innerLoop.getResults())
         for (OpOperand &use : result.getUses())
           uses.push_back(&use);
+  });
   for (OpResult result : loop->getResults())
     for (OpOperand &use : result.getUses())
       uses.push_back(&use);
@@ -1414,16 +1629,21 @@ preScheduleDpOps(SmallVector<CategorizedOp> &dpOps,
 static std::optional<ScheduleResult>
 getInitialSchedule(LoopLikeOpInterface mainLoop,
                    const SchedulingOptions &schedOpts) {
-  // Check for an existing schedule.
-  if (FailureOr<PartitionSet> scheduleOr = PartitionSet::fromLoop(mainLoop);
-      succeeded(scheduleOr))
-    // Deserialized schedule: layout/options unknown, use defaults.
-    return ScheduleResult{std::move(*scheduleOr),
-                          PartitionLayout{},
-                          schedOpts,
-                          DenseMap<Operation *, unsigned>(),
-                          DenseMap<unsigned, Partition *>(),
-                          /*createComputePartitions=*/true};
+  // A bare tt.warp_specialize marks a request for PSM to create a schedule;
+  // only stages + tag identify an already serialized schedule. Do not call
+  // fromLoop (and its strict verifier) on the expected unpartitioned input IR.
+  if (mainLoop->hasAttr(kPartitionStagesAttrName) &&
+      mainLoop->hasAttr(kWarpSpecializeTagAttrName)) {
+    if (FailureOr<PartitionSet> scheduleOr = PartitionSet::fromLoop(mainLoop);
+        succeeded(scheduleOr))
+      // Deserialized schedule: layout/options unknown, use defaults.
+      return ScheduleResult{std::move(*scheduleOr),
+                            PartitionLayout{},
+                            schedOpts,
+                            DenseMap<Operation *, unsigned>(),
+                            DenseMap<unsigned, Partition *>(),
+                            /*createComputePartitions=*/true};
+  }
 
   // Modulo path is authoritative for partitioning. If the loop was modulo-
   // scheduled (carries tt.modulo_ii) but fromLoop() above found no honorable
@@ -1439,10 +1659,15 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
     return std::nullopt;
   }
 
-  // Collect all loops (nested + main)
+  // Collect loops immediately nested in the main scheduling scope, including
+  // loops wrapped in collective control flow such as a per-tile bounds guard.
+  // Use nearest-loop ownership so loops nested in another loop are still
+  // handled only by that loop's schedule.
   SmallVector<LoopLikeOpInterface> loops;
-  for (scf::ForOp nestedLoop : getLoopBodyBlock(mainLoop)->getOps<scf::ForOp>())
-    loops.push_back(cast<LoopLikeOpInterface>(nestedLoop.getOperation()));
+  getLoopBodyRegion(mainLoop).walk([&](scf::ForOp nestedLoop) {
+    if (getEnclosingSupportedLoop(nestedLoop) == mainLoop)
+      loops.push_back(cast<LoopLikeOpInterface>(nestedLoop.getOperation()));
+  });
   loops.push_back(mainLoop);
 
   // Collect all MMAs
@@ -1483,6 +1708,28 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   SchedulingOptions localSchedOpts = schedOpts;
   if (useHopperDpSchedule)
     localSchedOpts.mergeEpilogueToComputation = true;
+
+  // A TMA reduce creates the reduction partition by itself (`hasReduction`),
+  // so with a register tt.dot and a separate epilogue partition the dot and
+  // its K loop land in "reduction" while the epilogue reading the accumulator
+  // lands in "epilogue", and code partitioning has no channel for that loop
+  // result. Leave such a loop unspecialized. Without an epilogue partition
+  // (merge_epilogue / merge_epilogue_to_computation, or a pointer tt.store
+  // epilogue) "reduction" holds all of it and the loop still specializes.
+  //
+  // Returning nullopt leaves the loop without partitions. That is only a clean
+  // bail-out while this is the function's only WS loop: the no-partition gate
+  // in WarpSpecialization.cpp (partition-scheduler bug #22) checks the whole
+  // function, so it does not fire when another WS loop in the same function
+  // did get partitions.
+  bool createsEpilogue = createsEpiloguePartition(categorizer, localSchedOpts);
+  if (!categorizer.getOpsInCategory(OpCategory::TMAReduction).empty() &&
+      createsEpilogue && categorizer.hasUntrackedRegisterDot()) {
+    LLVM_DEBUG(llvm::dbgs() << "[tritongpu-partition-scheduling] register "
+                               "tt.dot with a TMA reduce and an epilogue "
+                               "partition: not specializing\n");
+    return std::nullopt;
+  }
 
   //===--------------------------------------------------------------------===//
   // Phase 2: Create partition layout using tuning knobs
@@ -1580,6 +1827,9 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   Partition *epiloguePartition = layout.epiloguePartition;
   Partition *correctionPartition = layout.correctionPartition;
   Partition *reductionPartition = layout.reductionPartition;
+
+  for (const auto &catOp : categorizer.getOpsInCategory(OpCategory::Relay))
+    tryScheduleOp(layout.relayPartition, catOp.op);
 
   // For backward compatibility: use default as fallback
   if (!correctionPartition)
@@ -1831,16 +2081,41 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
   // Exception: no-MMA reduction kernels (mmas.empty()) have no Phase 5 to fall
   // back on, so the load-user walk is exactly how the reduction (default)
   // partition gets its tensor compute — run it even when default==reduction.
-  if (defaultPartition &&
+  SmallVector<
+      std::tuple<Operation *, LoopLikeOpInterface, SetVector<Operation *>>>
+      nonMMALoads;
+  bool scheduleLoadUsers =
+      defaultPartition &&
       (!layout.reductionPartition || defaultPartition != reductionPartition ||
-       mmas.empty())) {
+       mmas.empty());
+  // Without a default partition (e.g. a persistent GEMM laid out as gemm, load
+  // and computation) load users are left to propagatePartitions, but non-MMA
+  // loads are still recorded for the accumulator join below.
+  if (scheduleLoadUsers || (!defaultPartition && !mmas.empty())) {
     for (Operation *loadOrAlloc : loadsAndAllocs) {
       LoopLikeOpInterface parentLoop = getEnclosingSupportedLoop(loadOrAlloc);
       if (!parentLoop) {
         // Skip pre-loop ops that don't have a parent loop
         continue;
       }
-      scheduleUsers(parentLoop, schedule, defaultPartition, loadOrAlloc);
+      // A load that never reaches an MMA (e.g. a per-tile epilogue input) may
+      // be combined with the accumulator. Defer its users until after Phase 5
+      // so they can stay with the accumulator instead of forcing an
+      // accumulator handoff into the default partition. tmem_copy has no
+      // results, so a scale load feeding a scaled MMA through it counts as
+      // reaching the MMA.
+      if (!mmas.empty()) {
+        SetVector<Operation *> slice;
+        getForwardSlice(loadOrAlloc, &slice);
+        if (llvm::none_of(slice, [](Operation *op) {
+              return isMMAOp(op) || isa<ttng::TMEMCopyOp>(op);
+            })) {
+          nonMMALoads.push_back({loadOrAlloc, parentLoop, std::move(slice)});
+          continue;
+        }
+      }
+      if (scheduleLoadUsers)
+        scheduleUsers(parentLoop, schedule, defaultPartition, loadOrAlloc);
     }
   }
 
@@ -2130,13 +2405,113 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
     }
   }
 
+  // Users of the deferred non-MMA loads join the partition that combines the
+  // input with an accumulator: a scheduled op in the load's slice that also
+  // uses an accumulator read (tmem_load, or a WarpGroupDot result). If no such
+  // op exists, or the input meets accumulators in more than one partition
+  // (data partitioning), the users keep the default route. With no default
+  // partition, an input that meets the unplaced ops of exactly one
+  // accumulator joins that accumulator's ops in a computation partition.
+  if (!nonMMALoads.empty()) {
+    // One forward slice per accumulator read; getForwardSlice drops its root,
+    // so add the read after it. A Hopper warp_group_dot sits in the K loop and
+    // its slice ends at the inner scf.yield, so outer-loop epilogue inputs
+    // never meet it there.
+    SmallVector<SetVector<Operation *>> accSlices;
+    SetVector<Operation *> accSlice;
+    mainLoop->walk([&](Operation *op) {
+      if (isa<ttng::TMEMLoadOp, ttng::WarpGroupDotOp>(op)) {
+        SetVector<Operation *> &readSlice = accSlices.emplace_back();
+        getForwardSlice(op, &readSlice);
+        readSlice.insert(op);
+        accSlice.insert(readSlice.begin(), readSlice.end());
+      }
+    });
+    DenseMap<unsigned, Partition *> unplacedAccPartitions;
+    for (auto &[load, loop, slice] : nonMMALoads) {
+      SetVector<Partition *> dests;
+      // Accumulators whose unplaced, non-scalar ops the input reaches. A
+      // terminator has no results, so isScalarOp alone would count the loop's
+      // yield, which every loop-carried value reaches.
+      SetVector<unsigned> unplacedAccs;
+      for (Operation *op : slice) {
+        // A TMA store of the combined value sits in the epilogue store
+        // partition, which says nothing about where the combine runs.
+        if (!accSlice.contains(op) || isEpilogueStoreOp(op))
+          continue;
+        auto ids = safeGetPartitionIds(op);
+        // Count only ops the join below can place (same block as the load).
+        if (ids.empty() && !isScalarOp(op) &&
+            !op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+            op->getParentRegion() == load->getParentRegion())
+          for (auto [i, readSlice] : llvm::enumerate(accSlices))
+            if (readSlice.contains(op))
+              unplacedAccs.insert(i);
+        if (ids.size() != 1)
+          continue;
+        Partition *p = schedule.getPartition(ids.front());
+        if (p && p != layout.loadPartition)
+          dests.insert(p);
+      }
+      // Left alone, propagatePartitions gives these users to the load partition
+      // (their only def), which forces an fp32 accumulator handoff (plus a
+      // transposed copy for column reductions) through SMEM every tile.
+      if (!defaultPartition && dests.empty() && unplacedAccs.size() == 1) {
+        unsigned acc = unplacedAccs.front();
+        Partition *&accPartition = unplacedAccPartitions[acc];
+        if (!accPartition) {
+          accPartition = schedule.addPartition(0);
+          accPartition->setType("computation");
+        }
+        for (Operation *op : accSlices[acc])
+          if (!op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+              op->getParentRegion() == load->getParentRegion())
+            tryScheduleOp(accPartition, op);
+        dests.insert(accPartition);
+      }
+      if (dests.size() != 1) {
+        // With no default partition, leave them to propagatePartitions.
+        if (defaultPartition)
+          scheduleUsers(loop, schedule, defaultPartition, load);
+        continue;
+      }
+      for (Operation *op : slice)
+        if (!op->hasTrait<OpTrait::IsTerminator>() && loop->isAncestor(op) &&
+            op->getParentRegion() == load->getParentRegion())
+          tryScheduleOp(dests.front(), op);
+    }
+  }
+
   currentPhase = "post-loop";
   // Pre-schedule post-loop ops before propagatePartitions claims them.
   schedulePostLoopOps(mainLoop, schedule, layout, localSchedOpts,
                       categorizer.getOpToDpIdMap(), dpIdToPartition);
 
-  // Update defaultPartition after computation partitions are created.
-  layout.defaultPartition = layout.getDefaultPartition();
+  // Match the explicit TLX backward layout for dependent 2-CTA attention.
+  // The eight-warp base group owns computation/epilogue, while the TMEM/TMA
+  // reduction is a specialized four-warp group. Selecting computation as the
+  // default here lets memory planning see the final role placement; changing a
+  // four-warp computation partition to eight warps after planning introduces a
+  // full-tile relayout buffer and can exceed the Blackwell SMEM limit.
+  ModuleOp module = mainLoop->getParentOfType<ModuleOp>();
+  bool preferComputationDefault =
+      module && module->hasAttr(ttng::AttrTwoCTAsName) &&
+      layout.relayPartition && layout.reductionPartition &&
+      dataPartitionFactor == 1 && localSchedOpts.mergeEpilogueToComputation &&
+      sharedComputePartition;
+  if (preferComputationDefault) {
+    layout.makeDefaultPartition(schedule, sharedComputePartition, mainLoop);
+    // Match TLX's specialized task order as well: reduction, GEMM, load,
+    // relay. Besides making IR comparison direct, this keeps warp-group and
+    // requested-register arrays role-aligned in downstream passes.
+    schedule.swapPartitions(1, layout.reductionPartition->getIndex(), mainLoop);
+    schedule.swapPartitions(2, layout.gemmPartition->getIndex(), mainLoop);
+  }
+
+  // Update the fallback default after computation partitions are created.
+  // makeDefaultPartition already set the deliberate 2-CTA default above.
+  if (!preferComputationDefault)
+    layout.defaultPartition = layout.getDefaultPartition();
 
   // Scan partitions for one that requires 4 warps (TMEM or WarpGroupDot
   // ops) and promote it to index 0 so it becomes the default warp group.
@@ -2176,7 +2551,7 @@ getInitialSchedule(LoopLikeOpInterface mainLoop,
                         categorizer.getOpToDpIdMap(),
                         std::move(dpIdToPartition),
                         createComputePartitions,
-                        categorizer.hasComputeAnchorNoMMA()};
+                        categorizer.hasComputeAnchorNoMMA(createsEpilogue)};
 }
 
 namespace {
@@ -3000,6 +3375,10 @@ void PartitionSchedulingMeta::runOnOperation() {
       propagatePartitions(loop, schedule, result->createComputePartitions,
                           result->layout.defaultPartition);
       fixupScalarPartitions();
+      // Runs after propagation so the accumulator's tmem_load has its
+      // partition even when no default partition exists (merge_epilogue).
+      schedulePtrLoadOperandChains(loop, schedule,
+                                   result->layout.defaultPartition);
 
       // A store whose operands are not reachable from any partition (e.g. an
       // epilogue store of a pointer-loaded value that does not depend on the
@@ -3278,6 +3657,13 @@ void PartitionSchedulingMeta::runOnOperation() {
 
       if (estimatedTotal > kMaxWarps) {
         LDBG("Warp budget exceeded. Skipping warp specialization.");
+        loop->emitWarning()
+            << "skipping warp specialization: the partition schedule needs an "
+               "estimated "
+            << estimatedTotal << " warps (" << numPartitions
+            << " partitions, default partition " << defaultNumWarps
+            << " warps), above the limit of " << kMaxWarps
+            << "; the kernel is compiled without warp specialization";
         removeWarpSpecMetadata(funcOp);
         return;
       }

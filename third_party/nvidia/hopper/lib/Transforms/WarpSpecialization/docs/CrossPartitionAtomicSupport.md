@@ -32,8 +32,14 @@ tile, and the producer/consumer barriers never match → **runtime deadlock**.
 > every partition, so — exactly like the atomic counter — the pass runs the fetch
 > once in the owner (producer) partition and broadcasts the decoded results
 > through SMEM (the `is_valid` i1 is widened to i32 for the SMEM round-trip). The
-> owner-local CLC completion mbarrier is materialized separately, after AutoWS, by
-> the `clc-materialize` pass (see `docs/design/triton-clc-tile-scheduler.md`).
+> CLC response and completion mbarriers are materialized separately, after
+> AutoWS, by the `clc-materialize` pass (see
+> `docs/design/triton-clc-tile-scheduler.md`). For clustered launches this state
+> is hoisted before the enclosing specialization and threaded through every
+> isolated worker region as an explicit capture. The backend's function-entry
+> barrier-init publication rendezvous then makes the shared/cluster state
+> visible to every CTA without executing a cluster rendezvous from only one
+> worker partition.
 > `doDynamicTileBroadcast` is the single merged entry that processes both
 > `tt.atomic_rmw` and `ttng.clc_read`.
 
@@ -134,8 +140,10 @@ count and each consumer's load count stay balanced across the loop exit
 regardless of `depth` — the multi-buffer only adds bounded run-ahead
 backpressure, never an unconsumed slot.
 
-Only the atomic tile-counter path multi-buffers on `depth`; the CLC fetch
-broadcast (`transformCLC`) is single-stage.
+The CLC fetch broadcast (`transformCLC`) multi-buffers on `depth` the same
+way. It packs the valid flag and up to two coordinates into one i64 slot; with
+three coordinates each value keeps its own slot, and each slot gets `depth`
+copies.
 
 ## Tests
 
