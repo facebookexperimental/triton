@@ -11,7 +11,7 @@
 // CHECK: arith.mulf {{.*}}ttg.partition = array<i32: [[ACC]]>
 // CHECK: arith.addf {{.*}}ttg.partition = array<i32: [[ACC]]>
 // CHECK: tt.store {{.*}}ttg.partition = array<i32: [[ACC]]>
-// CHECK: scf.yield %
+// CHECK: scf.yield %{{[^{]*}}{{$}}
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 4], threadsPerWarp = [1, 1, 32], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
