@@ -9,6 +9,8 @@ import urllib.request
 PATH_FILTERS = Path(__file__).resolve().parents[1] / "gpu-test-paths.json"
 BUMP_PREFIX = "scratch/meta-llvm-bump/"
 WORKFLOW = ".github/workflows/gpu-tests.yml"
+# Fork PRs cannot read repository variables. Pause these platforms in every run.
+PAUSED_PLATFORMS = ("b200", )
 
 
 def matches(path, pattern):
@@ -108,6 +110,12 @@ def main():
         print(f"::warning::Cannot determine changed paths; running all GPU suites: {exc}")
         paths = None
     selected = dict.fromkeys(filters, True) if paths is None else select_platforms(paths, filters)
+    skip_platforms = {name.strip().lower() for name in os.environ.get("GPU_CI_SKIP_PLATFORMS", "").split(",")}
+    for platform, enabled in selected.items():
+        if enabled and (platform in skip_platforms or platform in PAUSED_PLATFORMS):
+            source = "GPU_CI_SKIP_PLATFORMS" if platform in skip_platforms else "PAUSED_PLATFORMS"
+            print(f"::warning::{source} skips {platform}; this run does not cover it.")
+            selected[platform] = False
     selected["build"] = any(selected.values())
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     print(f"GPU selection for {sha}: {selected}")
