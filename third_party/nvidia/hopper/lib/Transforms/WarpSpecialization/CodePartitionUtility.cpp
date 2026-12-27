@@ -6,10 +6,8 @@
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
-#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include "llvm/Support/JSON.h"
 #include <list>
 #include <unordered_set>
 
@@ -1060,8 +1058,12 @@ static bool tmemReuseGroupOverlaps(ReuseGroup *group) {
     auto *allocOp = ch->getAllocOp();
     if (!allocOp)
       return false;
-    auto [lo, hi] = getTmemColumnRange(allocOp);
-    ranges.push_back({lo, hi});
+    auto memDescType = cast<ttg::MemDescType>(allocOp->getResult(0).getType());
+    int64_t numCols = ttng::getTmemAllocSizes(memDescType).numCols;
+    int64_t off = 0;
+    if (auto a = allocOp->getAttrOfType<IntegerAttr>("buffer.offset"))
+      off = a.getInt();
+    ranges.push_back({off, off + numCols});
   }
   for (unsigned i = 0; i < ranges.size(); ++i)
     for (unsigned j = i + 1; j < ranges.size(); ++j)
@@ -1321,38 +1323,6 @@ bool needExplicitReuseWait(Channel *earlyChannel, Channel *lateChannel) {
        << earlyChannel->srcName << ") and lateChannel " << lateChannel->uniqID
        << " (" << lateChannel->srcName << ")");
   return true;
-}
-
-int64_t getTmemBufferOffset(Operation *allocOp) {
-  assert(allocOp && "TMEM column queries require an allocation");
-  if (auto attr = allocOp->getAttrOfType<IntegerAttr>("buffer.offset"))
-    return attr.getInt();
-  return 0;
-}
-
-std::pair<int64_t, int64_t> getTmemColumnRange(Operation *allocOp) {
-  assert(allocOp && "TMEM column queries require an allocation");
-  auto memDescType = cast<ttg::MemDescType>(allocOp->getResult(0).getType());
-  int64_t offset = getTmemBufferOffset(allocOp);
-  int64_t numCols = ttng::getTmemAllocSizes(memDescType).numCols;
-  return {offset, offset + numCols};
-}
-
-std::pair<int64_t, int64_t> getTmemColumnRange(Channel *channel) {
-  assert(channel && "TMEM column queries require a channel");
-  Operation *allocOp = channel->getAllocOp();
-  assert(allocOp && "TMEM reuse channel must have an allocation");
-  return getTmemColumnRange(allocOp);
-}
-
-bool tmemColumnRangesOverlap(std::pair<int64_t, int64_t> rangeA,
-                             std::pair<int64_t, int64_t> rangeB) {
-  return rangeA.first < rangeB.second && rangeB.first < rangeA.second;
-}
-
-bool tmemColumnRangesOverlap(Operation *allocA, Operation *allocB) {
-  return tmemColumnRangesOverlap(getTmemColumnRange(allocA),
-                                 getTmemColumnRange(allocB));
 }
 
 bool isWholeAllocationOverwriteReuseOwner(Channel *ownerCh) {
@@ -3047,36 +3017,11 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     if (user->hasAttr("tmem.end"))
       user->removeAttr("tmem.end");
   }
-  // The loop whose body holds the MMA: normally the K loop, but when a single
-  // K iteration folds away, the persistent tile loop, which for CLC is the
-  // warp-specialized scf.while.
-  Operation *loopOp = nullptr;
-  Block *loopBody = nullptr;
-  for (Operation *p = mmaOp->getParentOp(); p && !loopOp;
-       p = p->getParentOp()) {
-    if (auto f = dyn_cast<scf::ForOp>(p)) {
-      loopOp = f;
-      loopBody = f.getBody();
-    } else if (auto w = dyn_cast<scf::WhileOp>(p);
-               w && w->hasAttr(tt::kWarpSpecializeAttrName)) {
-      loopOp = w;
-      loopBody = w.getAfterBody();
-    }
+  auto forOp = mmaOp->getParentOfType<scf::ForOp>();
+  if (!forOp) {
+    return mmaOp->emitError(
+        "handleOperandD: MMA operation is not inside a scf.for loop");
   }
-  if (!loopOp) {
-    return mmaOp->emitError("handleOperandD: MMA operation is not inside a "
-                            "scf.for or scf.while loop");
-  }
-  // scf.while after-region arguments come from scf.condition, not the inits,
-  // so only scf.for iter args are traced to their init value.
-  auto traceToInit = [&](Value v) -> Value {
-    auto forOp = dyn_cast<scf::ForOp>(loopOp);
-    auto ba = dyn_cast<BlockArgument>(v);
-    if (!forOp || !ba || ba.getOwner() != loopBody || ba.getArgNumber() == 0)
-      return v;
-    // Block arg 0 is the induction variable, so iter args start at index 1.
-    return forOp.getInitArgs()[ba.getArgNumber() - 1];
-  };
   // Track multiple producers when channels are skipped (same task IDs).
   // All producers in the vector must share the exact same task IDs.
   SmallVector<Operation *> currentProds;
@@ -3098,7 +3043,9 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     Value uf = mma.useAccumulator();
     if (!uf)
       return false;
-    uf = traceToInit(uf);
+    if (auto ba = dyn_cast<BlockArgument>(uf))
+      if (ba.getOwner() == forOp.getBody() && ba.getArgNumber() > 0)
+        uf = forOp.getInitArgs()[ba.getArgNumber() - 1];
     if (auto c = uf.getDefiningOp<arith::ConstantOp>()) {
       if (auto b = dyn_cast<BoolAttr>(c.getValue()))
         return !b.getValue();
@@ -3121,7 +3068,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
   bool hasBodyChannelLoop = [&]() {
     Operation *firstInBodyLoad = nullptr;
     Operation *firstInBodyStoreOrMma = nullptr;
-    for (Operation &op : loopBody->without_terminator()) {
+    for (Operation &op : forOp.getBody()->without_terminator()) {
       if (!users.count(&op))
         continue;
       if (isa<ttng::TMEMLoadOp>(&op)) {
@@ -3148,7 +3095,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     for (auto user : tmemAllocOp.getResult().getUsers()) {
       if (auto storeOp = dyn_cast<ttng::TMEMStoreOp>(user)) {
         // Check if this store is outside the loop (not nested under forOp)
-        if (!loopOp->isProperAncestor(storeOp)) {
+        if (!forOp->isProperAncestor(storeOp)) {
           currentProds.clear();
           currentProds.push_back(storeOp);
           handledUsers.insert(storeOp);
@@ -3163,7 +3110,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     // gates the gen5's first iteration.
     for (auto user : tmemAllocOp.getResult().getUsers()) {
       if (auto storeOp = dyn_cast<ttng::TMEMStoreOp>(user)) {
-        if (!loopOp->isProperAncestor(storeOp))
+        if (!forOp->isProperAncestor(storeOp))
           handledUsers.insert(storeOp);
       }
     }
@@ -3174,7 +3121,7 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
     });
   }
 
-  for (Operation &op : loopBody->without_terminator()) {
+  for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!users.count(&op))
       continue;
     handledUsers.insert(&op);
@@ -3198,7 +3145,16 @@ handleOperandD(ttng::TMEMAllocOp tmemAllocOp, ttng::MMAv5OpInterface mmaOp,
             // If useAccFlag is a block argument of the loop, trace it back
             // to its init value. Even if useAccFlag may be true, we don't
             // need a producer if useAcc = False for the first iteration.
-            useAccFlag = traceToInit(useAccFlag);
+            if (auto blockArg = dyn_cast<BlockArgument>(useAccFlag)) {
+              if (blockArg.getOwner() == forOp.getBody()) {
+                // Block arg 0 is the induction variable, so iter args start
+                // at index 1.
+                unsigned argNum = blockArg.getArgNumber();
+                if (argNum > 0) {
+                  useAccFlag = forOp.getInitArgs()[argNum - 1];
+                }
+              }
+            }
             if (auto constOp = useAccFlag.getDefiningOp<arith::ConstantOp>()) {
               if (auto boolAttr = dyn_cast<BoolAttr>(constOp.getValue())) {
                 useAccIsFalse = !boolAttr.getValue();
@@ -3525,24 +3481,6 @@ static void getSubtiledChannelEndpoints(Operation *allocOp,
   }
 }
 
-FailureOr<AsyncTaskId>
-selectCrossPartitionProducerTask(ArrayRef<AsyncTaskId> producerTaskIds,
-                                 ArrayRef<AsyncTaskId> consumerTaskIds) {
-  DenseSet<AsyncTaskId> consumerTaskIdSet(consumerTaskIds.begin(),
-                                          consumerTaskIds.end());
-  AsyncTaskId producerTaskId = -1;
-  for (AsyncTaskId id : producerTaskIds) {
-    if (consumerTaskIdSet.contains(id))
-      continue;
-    if (producerTaskId != -1)
-      return failure();
-    producerTaskId = id;
-  }
-  // Still -1 here means every producer is also a consumer, so no
-  // cross-partition channel is needed.
-  return producerTaskId;
-}
-
 static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
                                SmallVector<std::unique_ptr<Channel>> &channels,
                                bool includeSameTaskSmemChannels) {
@@ -3710,16 +3648,15 @@ static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
 
   AsyncTaskId producerTaskId = -1;
   if (producerTaskIds.size() > 1) {
-    FailureOr<AsyncTaskId> selected =
-        selectCrossPartitionProducerTask(producerTaskIds, consumerTaskIds);
-    // hasMultipleCrossPartitionProducers rejects warp specialization before
-    // the pipeline starts rewriting, for the cases it can predict. Anything
-    // that still reaches here cannot be bailed out of anymore, and keeping an
-    // arbitrary producer miscompiles, so fail loudly in every build type.
-    if (failed(selected))
-      llvm::report_fatal_error(
-          "Multiple cross-partition producers encountered");
-    producerTaskId = *selected;
+    DenseSet<int> consumerTaskIdSet(consumerTaskIds.begin(),
+                                    consumerTaskIds.end());
+    for (auto id : producerTaskIds) {
+      if (!consumerTaskIdSet.contains(id)) {
+        assert(producerTaskId == -1 &&
+               "Multiple cross-partition producers encountered");
+        producerTaskId = id;
+      }
+    }
     if (producerTaskId == -1)
       return;
   } else {
@@ -3855,50 +3792,42 @@ Operation *getSameLevelOp(Operation *p, Operation *c) {
 };
 
 // When the consumer is a local_alloc loading from shared memory to registers,
-// look ahead for the actual consumers, usually dot ops, that can directly use
-// shared memory. Address-only memdesc views are not consumers: follow them to
-// their transitive users so the channel's release is placed after the last
-// operation that reads the buffer. The local_alloc will be removed later.
+// look ahead for the actual consumers, usually dot ops, that can directly
+// use shared memory. The local_alloc will be removed later.
 SmallVector<Operation *> getActualConsumers(Operation *consumerOp) {
-  // Keep this in sync with WSCodePartition.cpp's isMemDescView: every
-  // address-only memdesc view must be followed, or the release lands after the
-  // view instead of the real reader and the buffer is recycled early (a
-  // shared-buffer WAR race). tt::TransOp is the tensor-level analogue.
-  auto isView = [](Operation *op) {
-    return isa<tt::TransOp, ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
-               ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
-               ttg::MemDescReshapeOp>(op);
-  };
-  auto goThroughViews = [&](Operation *user) -> DenseSet<Operation *> {
+  // TransOp is not a real consumer. It caculates the shared memory
+  // address for the real consumer. Continue to find its transitive users
+  // recursively. Return all transitive users;
+  auto goThroughTrans = [&](Operation *user) -> DenseSet<Operation *> {
     DenseSet<Operation *> users;
     DenseSet<Operation *> visited;
-    SmallVector<Operation *> viewUsers;
-    viewUsers.push_back(user);
-    while (!viewUsers.empty()) {
-      auto viewUser = viewUsers.pop_back_val();
-      if (!visited.insert(viewUser).second)
-        continue;
-      if (isView(viewUser)) {
-        for (auto transitiveUser : viewUser->getUsers()) {
+    SmallVector<Operation *> transUsers;
+    transUsers.push_back(user);
+    while (!transUsers.empty()) {
+      auto transUser = transUsers.pop_back_val();
+      visited.insert(transUser);
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(transUser)) {
+        for (auto transitiveUser : transUser->getUsers()) {
           if (!visited.count(transitiveUser))
-            viewUsers.push_back(transitiveUser);
+            transUsers.push_back(transitiveUser);
         }
       } else {
-        users.insert(viewUser);
+        users.insert(transUser);
       }
     }
     return users;
   };
-  if (isView(consumerOp)) {
-    auto users = goThroughViews(consumerOp);
+  if (isa<ttg::MemDescTransOp>(consumerOp)) {
+    auto users = goThroughTrans(consumerOp);
     return SmallVector<Operation *>(users.begin(), users.end());
   }
   if (isa<ttg::LocalAllocOp>(consumerOp)) {
     DenseSet<Operation *> users;
     for (auto user : consumerOp->getUsers()) {
-      if (isView(user)) {
-        auto viewUsers = goThroughViews(user);
-        users.insert(viewUsers.begin(), viewUsers.end());
+      if (isa<tt::TransOp, ttg::MemDescTransOp>(user)) {
+        auto transUsers = goThroughTrans(user);
+        for (auto *tUsr : transUsers)
+          users.insert(tUsr);
       } else {
         users.insert(user);
       }
