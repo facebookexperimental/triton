@@ -532,14 +532,17 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     // barrier, then let the follower wait on it. A cluster barrier is not
     // valid here: only this warp-specialized consumer partition executes the
     // handoff, while cluster barriers require participation from every warp.
-    Operation *relay[] = {
-        builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-            loc, /*bCluster=*/false),
-        builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-            loc, peerBarrier, /*count=*/1, waitPred),
-        builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
-            loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
-            consumerWaitConstraints)};
+    // Relay from one partition only: the follower's barrier takes one arrival.
+    builder.setAsynTaskIdsFromArray({getAsyncTaskIds(headConsumer).front()});
+    Operation *fence = builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
+        loc, /*bCluster=*/false);
+    Operation *arrive = builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
+        loc, peerBarrier, /*count=*/1, waitPred);
+    builder.setAsyncTaskIdsFromOp(headConsumer);
+    Operation *relay[] = {fence, arrive,
+                          builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
+                              loc, consBarrier, phase, followerWaitPred,
+                              /*deps=*/ValueRange{}, consumerWaitConstraints)};
     if (mmaOnlyRelay)
       for (Operation *op : relay)
         op->setAttr(ttng::AttrTwoCTARelayName,
@@ -550,15 +553,11 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
         loc, consBarrier, phase, waitPred,
         /*deps=*/ValueRange{}, consumerWaitConstraints);
-    if (twoCTA) {
-      builder.createWithAsyncTaskIds<ttng::FenceAsyncSharedOp>(
-          loc, /*bCluster=*/false);
-      builder.createWithAsyncTaskIds<ttng::ArriveBarrierOp>(
-          loc, peerBarrier, /*count=*/1, waitPred);
+    // The head consumer's relay above completes the follower's barrier.
+    if (twoCTA)
       builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
           loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
           consumerWaitConstraints);
-    }
   }
 
   for (auto tmaLoad : tmaLoads)
