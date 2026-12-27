@@ -162,13 +162,22 @@ handled by the ordinary same-task reuse machinery and must NOT be collapsed
 For a data-partitioned epilogue (`tt.data_partition_factor > 1`) with
 `early_tma_store_lowering`, every partition's TMA-store staging buffer targets the
 **same** descriptor. `WSMemoryPlanner.cpp` `fuseEpilogueWSBuffers` therefore keys
-the TMA-staging fusion on `(descriptor, originalLoad)` — `originalLoad` traces the
-`local_store` source back to the originating `ttng.tmem_load` / accumulator. When
+the TMA-staging fusion on `(descriptor, originalLoad, producerBlock)` —
+`originalLoad` traces the `local_store` source back to the originating
+`ttng.tmem_load` / accumulator. When
 that trace is unavailable for a Hopper register accumulator, the key uses the
 producer task instead. Thus two data partitions get **distinct** `buffer.id`s
 instead of sharing one physical buffer + barrier (which aliases concurrent
-partitions → corruption + deadlock), while same-task subtiles still fuse. This
-mirrors the non-staging `loadGroups` discriminator.
+partitions → corruption + deadlock), while same-task subtiles still fuse. The
+producer block also keeps sibling-loop staging rings distinct: a multi-buffered
+ring uses a loop-local accumulation counter and cannot span basic blocks. This
+mirrors the non-staging `loadGroups` discriminator and the A1 reuse-group
+invariant.
+
+When staging reuses an inner-loop or loop-spanning buffer, the planner restricts
+the target to a descriptor-loaded operand, the pattern protected by the
+persistent cross-tile WAR token. Arbitrary loop scratch is excluded; for
+example, dV staging cannot alias dS while later dK/dQ MMAs still read dS.
 
 ## What Reuse Groups Affect
 
@@ -377,8 +386,8 @@ about the ordering of `producer_acquire` across the two channels.
 
 | Mechanism | Condition | Insertion Point |
 |-----------|-----------|-----------------|
-| `ProducerAcquireOp` (token-based) | `consumerBarriers` empty | Before `headProducer` (or `producerAcquireForChannelLoop`) |
-| `WaitBarrierOp` (gen5 inline) | `consumerBarriers` populated | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
+| `ProducerAcquireOp` (token-based) | Consumer task absent from `consumerBarriers` | Before `headProducer` (or `producerAcquireForChannelLoop`) |
+| `WaitBarrierOp` (gen5 inline) | Consumer task present in `consumerBarriers` | Before the producer, via `desyncMMAv5Op(..., asProducerAcquire=true)` |
 
 The variable `producerAcquireForChannelLoop` already handles the case of
 **forward/backward channel loops** (same alloc, same block, cycle through
