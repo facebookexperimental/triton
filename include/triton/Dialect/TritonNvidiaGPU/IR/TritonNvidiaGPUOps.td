@@ -126,6 +126,35 @@ def TTNG_ClusterArriveOp : TTNG_Op<"cluster_arrive", []> {
   let hasVerifier = 1;
 }
 
+def TTNG_TwoCTAPeerGatherOp
+    : TTNG_Op<
+          "two_cta_peer_gather", [MemoryEffects<[MemRead<SharedMemory>,
+                                                 MemWrite<SharedMemory>]>]> {
+  let summary = "Abstract peer gather for a dependent 2-CTA MMA operand";
+
+  let description = [{
+    Represents the cross-CTA exchange needed to reconstruct a complete logical
+    tensor from two CTA-owned slices. This is an explicit operation, rather
+    than hidden transformation state, because its producer-consumer edge and
+    result lifetime must be visible to partition scheduling, channel creation,
+    and memory planning before the concrete DSMEM protocol can be selected.
+    A later pass materializes local/remote stores and synchronization.
+
+    `src` and `result` are rank-two tensors with the same element count and
+    element type. The result may have a different shape to represent the
+    physical layout consumed by the dependent MMA.
+  }];
+
+  let arguments = (ins TT_Tensor:$src, I32Attr:$splitDim, I32Attr:$numCTAs);
+  let results = (outs TT_Tensor:$result);
+
+  let assemblyFormat = [{
+    $src `split_dim` `=` $splitDim `num_ctas` `=` $numCTAs attr-dict
+    `:` type($src) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
 def TTNG_ClusterWaitOp : TTNG_Op<"cluster_wait", []> {
   let assemblyFormat = "attr-dict";
   let hasVerifier = 1;
