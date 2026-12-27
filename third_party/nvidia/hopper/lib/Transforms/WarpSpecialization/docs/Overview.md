@@ -57,7 +57,10 @@ Before `PartitionSchedulingMeta`, the Meta WS backend runs
 `nvgpu-sink-broadcast` to move `tt.broadcast` producer chains next to their
 elementwise users. This keeps broadcasts and their value materialization, such
 as a descriptor load followed by an extend, associated with their use after
-other operands, such as TMEM loads, have been prepared.
+other operands, such as TMEM loads, have been prepared. A pointer `tt.load`
+whose result holds at most four distinct values per thread (for example a
+`[BLOCK_M, 1]` per-row statistic) is left in place, so it is issued before the
+accumulator wait; only the cast/broadcast chain above it moves.
 
 After physical AutoWS lowering, `triton-nvidia-interleave-tmem` chooses TMEM
 load locations for latency and register liveness. The immediately following
