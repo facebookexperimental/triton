@@ -340,16 +340,33 @@ def NVGPUPartitionSchedulingMeta
               "partition">];
 }
 
-def NVGPUMultiCTAReduction : Pass<"nvgpu-multi-cta-reduction", "mlir::ModuleOp"> {
-  let summary = "Multi-CTA reduction for NVIDIA GPU";
+def NVGPUFormMultiCTACollectives
+    : Pass<"nvgpu-form-multi-cta-collectives", "mlir::ModuleOp"> {
+  let summary = "Form beta physical-cluster reductions";
   let description = [{
-    Detects scf.for loops with tt.multi_cta attribute and partitions loop
-    iterations across CTAs in a cluster. Post-loop tt.reduce ops are
-    transformed into cross-CTA reduction using DSM.
+    Rewrites supported tt.reduce operations carrying tt.multi_cta into an
+    internal ttng.cluster_reduce without changing loops or stores.
   }];
-  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+  let options = [Option<"computeCapability", "compute-capability", "int32_t",
+                        "0", "NVIDIA compute capability">,
+                 Option<
+                     "autoWarpSpecialization", "auto-warp-specialization",
+                     "bool", "false",
+                     "whether Meta automatic warp specialization is enabled">];
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"];
+}
+
+def NVGPULowerClusterReduceToTTGIR
+    : Pass<"nvgpu-lower-cluster-reduce-to-ttgir", "mlir::ModuleOp"> {
+  let summary = "Lower cluster reductions to DSMEM TTGIR primitives";
+  let dependentDialects = ["mlir::arith::ArithDialect", "mlir::scf::SCFDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
+                           "mlir::triton::nvgpu::NVGPUDialect"];
 }
 
 def NVGPUInsert2CTASync : Pass<"nvgpu-insert-2cta-sync", "mlir::ModuleOp"> {
@@ -456,8 +473,10 @@ def NVGPU2CTATransformLoads
                            "mlir::triton::nvgpu::NVGPUDialect"];
 }
 
-// release/3.8.x 2-CTA passes, run by compiler.py when TRITON_USE_META_WS is unset.
-def NVGPUInsert2CTASyncLegacy38 : Pass<"nvgpu-insert-2cta-sync-legacy38", "mlir::ModuleOp"> {
+// release/3.8.x 2-CTA passes, run by compiler.py when TRITON_USE_META_WS is
+// unset.
+def NVGPUInsert2CTASyncLegacy38
+    : Pass<"nvgpu-insert-2cta-sync-legacy38", "mlir::ModuleOp"> {
   let summary = "Insert cross-CTA synchronization for 2-CTA MMA operations";
 
   let description = [{
@@ -479,14 +498,13 @@ def NVGPUInsert2CTASyncLegacy38 : Pass<"nvgpu-insert-2cta-sync-legacy38", "mlir:
     lapping a single barrier's phase bit.
   }];
 
-  let dependentDialects = [
-    "mlir::triton::gpu::TritonGPUDialect",
-    "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
-    "mlir::triton::nvgpu::NVGPUDialect"
-  ];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
+                           "mlir::triton::nvgpu::NVGPUDialect"];
 }
 
-def NVGPU2CTATransformLoadsLegacy38 : Pass<"nvgpu-2cta-transform-loads-legacy38", "mlir::ModuleOp"> {
+def NVGPU2CTATransformLoadsLegacy38
+    : Pass<"nvgpu-2cta-transform-loads-legacy38", "mlir::ModuleOp"> {
   let summary = "Transform B matrix loads for 2-CTA MMA operations";
 
   let description = [{
@@ -505,11 +523,9 @@ def NVGPU2CTATransformLoadsLegacy38 : Pass<"nvgpu-2cta-transform-loads-legacy38"
     and before insert_2cta_sync.
   }];
 
-  let dependentDialects = [
-    "mlir::triton::gpu::TritonGPUDialect",
-    "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
-    "mlir::triton::nvgpu::NVGPUDialect"
-  ];
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
+                           "mlir::triton::nvgpu::NVGPUDialect"];
 }
 
 #endif // NV_TRANSFORMS_PASSES
