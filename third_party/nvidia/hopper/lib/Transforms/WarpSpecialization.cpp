@@ -8,7 +8,6 @@
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/CodePartitionUtility.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/WarpSpecializationPipeline.h"
-#include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
@@ -239,7 +238,7 @@ public:
     dumpAfter(moduleOp, "doTaskIdPropagate");
 
     // Final eligibility gate, and the last one before the pipeline starts
-    // rewriting ops. The gate above only proves someone *asked* for warp
+    // rewriting ops. `enabled` above only proves someone *asked* for warp
     // specialization (a `tt.warp_specialize` loop marker). Whether there is
     // anything to specialize is decided by the partitions, which
     // PartitionSchedulingMeta assigns as `ttg.partition` and doTaskIdPropagate
@@ -263,17 +262,11 @@ public:
     // gate is deliberately phrased as "no partitions" and not "no MMA": the
     // no-MMA reduction kernels (RMS norm / LayerNorm / softmax) DO get
     // partitions from PSM's no-MMA path and must keep specializing.
-    if (getNestedAsyncTaskIds(funcOp).empty()) {
+    // [3.8-only] Without META_WS, a function with no partitions keeps the stock 3.8 path.
+    if (getNestedAsyncTaskIds(funcOp).empty() &&
+        triton::isMetaWSEnabled(funcOp)) {
       LDBG("Warp specialization found no partitions to specialize. "
            "Skipping.");
-      return bailOut(funcOp);
-    }
-
-    // A register-staged MMA operand is written and read asynchronously by the
-    // MMA's own partition with no barrier between them.
-    if (hasRegisterStagedMMAOperand(funcOp)) {
-      LDBG("Warp specialization does not support register-staged MMA "
-           "operands. Skipping.");
       return bailOut(funcOp);
     }
 
@@ -305,16 +298,6 @@ public:
           "meta autoWS does not support an MMA accumulator used inside a "
           "nested region of its loop (e.g. a flattened persistent loop); "
           "compiling without warp specialization");
-      return bailOut(funcOp);
-    }
-
-    if (Value src = findTensorChannelWithMixedConsumerTasks(funcOp)) {
-      emitWarning(
-          src.getLoc(),
-          "meta autoWS does not support a register value used by consumers "
-          "in different partitions (e.g. a bias folded into both "
-          "data-partition halves' accumulator init); compiling without warp "
-          "specialization");
       return bailOut(funcOp);
     }
 
@@ -358,16 +341,6 @@ public:
     // persistent kernels.
     removeRedundantTmemZeroStores(funcOp);
 
-    // createAllocChannel (inside doCodePartition) cannot represent a buffer
-    // written by more than one partition for a consumer in another one. By
-    // then the descriptor-load rewrite below has already happened and there is
-    // no way back, so detect it here, while bailing out is still clean.
-    if (hasMultipleCrossPartitionProducers(funcOp)) {
-      LDBG("Warp specialization found a buffer with multiple cross-partition "
-           "producers. Skipping.");
-      return bailOut(funcOp);
-    }
-
     if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
       signalPassFailure();
       return;
@@ -404,10 +377,7 @@ public:
       dumpAfter(moduleOp, "doValidateTMAStoreAnnotations");
     }
 
-    if (failed(doCodePartition(funcOp, numStages))) {
-      signalPassFailure();
-      return;
-    }
+    doCodePartition(funcOp, numStages);
     dumpAfter(moduleOp, "doCodePartition");
 
     if (pingpongAutoWS) {
