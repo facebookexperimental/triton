@@ -140,8 +140,10 @@ count and each consumer's load count stay balanced across the loop exit
 regardless of `depth` — the multi-buffer only adds bounded run-ahead
 backpressure, never an unconsumed slot.
 
-Only the atomic tile-counter path multi-buffers on `depth`; the CLC fetch
-broadcast (`transformCLC`) is single-stage.
+The CLC fetch broadcast (`transformCLC`) multi-buffers on `depth` the same
+way. It packs the valid flag and up to two coordinates into one i64 slot; with
+three coordinates each value keeps its own slot, and each slot gets `depth`
+copies.
 
 ## Tests
 
