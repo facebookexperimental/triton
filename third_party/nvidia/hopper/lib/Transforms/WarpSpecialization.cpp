@@ -1,6 +1,7 @@
 #include "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionAttrs.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
@@ -67,6 +68,52 @@ static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
     return WalkResult::advance();
   });
   return nestedUser;
+}
+
+// Code partitioning clones a scalar producer into each consuming task.
+static Operation *
+findSideEffectingScalarUsedAcrossTasks(triton::FuncOp funcOp) {
+  Operation *found = nullptr;
+  funcOp.walk([&](Operation *op) {
+    if (op->getNumRegions() != 0)
+      return WalkResult::advance();
+    auto effects = dyn_cast<MemoryEffectOpInterface>(op);
+    bool writes = effects ? effects.hasEffect<MemoryEffects::Write>()
+                          : !isMemoryEffectFree(op);
+    SmallVector<Value> worklist;
+    for (Value result : op->getResults()) {
+      Type type = result.getType();
+      if (type.isIntOrIndexOrFloat() || isa<triton::PointerType>(type))
+        worklist.push_back(result);
+    }
+    SmallVector<AsyncTaskId> ids = getAsyncTaskIds(op);
+    if (!writes || worklist.empty() || ids.empty())
+      return WalkResult::advance();
+    if (ids.size() > 1) {
+      found = op;
+      return WalkResult::interrupt();
+    }
+    DenseSet<Value> seen(worklist.begin(), worklist.end());
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      for (Operation *user : value.getUsers()) {
+        for (AsyncTaskId id : getAsyncTaskIds(user))
+          if (!llvm::is_contained(ids, id)) {
+            found = op;
+            return WalkResult::interrupt();
+          }
+        SmallVector<Value> next(user->getResults());
+        if (isa<scf::YieldOp>(user))
+          next.append(user->getParentOp()->result_begin(),
+                      user->getParentOp()->result_end());
+        for (Value v : next)
+          if (seen.insert(v).second)
+            worklist.push_back(v);
+      }
+    }
+    return WalkResult::advance();
+  });
+  return found;
 }
 
 static LogicalResult cleanupWarpSpecializedLoops(Operation *op) {
@@ -302,6 +349,13 @@ public:
       return bailOut(funcOp);
     }
     dumpAfter(moduleOp, "doDynamicTileBroadcast");
+
+    if (Operation *op = findSideEffectingScalarUsedAcrossTasks(funcOp)) {
+      op->emitWarning("meta autoWS does not support a side-effecting scalar "
+                      "used by another partition; compiling without warp "
+                      "specialization");
+      return bailOut(funcOp);
+    }
 
     if (pingpongAutoWS) {
       doPingPongPrep(funcOp, numWarpGroups, capability, numStages);
