@@ -26,6 +26,14 @@ from .runtime._allocation import set_allocator
 from . import language
 from . import testing
 from . import tools
+from .runtime.stochastic_rounding import (
+    SRStoreSpec,
+    StochasticRoundingSpec,
+    StochasticRoundingState,
+    set_stochastic_rounding_provider,
+    stochastic_rounding,
+    triton_stochastic_rounding,
+)
 
 must_use_result = language.core.must_use_result
 aggregate = language.core._aggregate
@@ -53,6 +61,12 @@ __all__ = [
     "reinterpret",
     "runtime",
     "set_allocator",
+    "SRStoreSpec",
+    "StochasticRoundingSpec",
+    "StochasticRoundingState",
+    "set_stochastic_rounding_provider",
+    "stochastic_rounding",
+    "triton_stochastic_rounding",
     "TensorWrapper",
     "TritonError",
     "testing",

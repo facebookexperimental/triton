@@ -8,7 +8,6 @@
 #include "nvidia/hopper/include/Transforms/Passes.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/CodePartitionUtility.h"
 #include "nvidia/hopper/lib/Transforms/WarpSpecialization/WarpSpecializationPipeline.h"
-#include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Partition.h"
@@ -263,17 +262,11 @@ public:
     // gate is deliberately phrased as "no partitions" and not "no MMA": the
     // no-MMA reduction kernels (RMS norm / LayerNorm / softmax) DO get
     // partitions from PSM's no-MMA path and must keep specializing.
-    if (getNestedAsyncTaskIds(funcOp).empty()) {
+    // [3.8-only] Without META_WS, a function with no partitions keeps the stock 3.8 path.
+    if (getNestedAsyncTaskIds(funcOp).empty() &&
+        triton::isMetaWSEnabled(funcOp)) {
       LDBG("Warp specialization found no partitions to specialize. "
            "Skipping.");
-      return bailOut(funcOp);
-    }
-
-    // A register-staged MMA operand is written and read asynchronously by the
-    // MMA's own partition with no barrier between them.
-    if (hasRegisterStagedMMAOperand(funcOp)) {
-      LDBG("Warp specialization does not support register-staged MMA "
-           "operands. Skipping.");
       return bailOut(funcOp);
     }
 
