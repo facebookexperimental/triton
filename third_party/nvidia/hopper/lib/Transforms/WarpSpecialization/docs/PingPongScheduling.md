@@ -3,8 +3,8 @@
 Ping-pong scheduling enforces mutual exclusion around "expensive" GPU
 operations across warp partitions. When two consumer partitions both execute
 expensive ops on shared hardware resources (tensor cores on Hopper, SFU on
-Blackwell), they alternate execution via mbarrier synchronization rather than
-competing simultaneously.
+Blackwell), they alternate execution via named barrier synchronization rather
+than competing simultaneously.
 
 ## Pipeline Integration
 
@@ -37,17 +37,15 @@ Expensive ops are further classified as:
   asm): memory-effect-free, so the boundary extends forward to the next op
   with memory effects.
 
-## Barrier Allocation
+## Named Barrier Allocation
 
-Each ping-pong region allocates a two-element mbarrier group in shared memory.
-Both barriers are initialized with one arrival credit, threaded into the two
-warp-specialization partitions, invalidated, and deallocated after the
-specialized region. Wait phases are derived from the normalized, linearized
-iteration count of the enclosing loops.
+Named barriers use indices **7 through 15** (indices 0-6 are reserved for
+producer-consumer mbarriers and warp group sync). Each ping-pong region
+consumes **two** barrier indices — one for "ping" and one for "pong".
 
-The disabled-by-default mbarrier-to-named-barrier pass may later promote the
-whole pair when two compiler IDs are available. If promotion is disabled or
-the pool is exhausted, PingPong remains correct using the original mbarriers.
+Maximum concurrent ping-pong regions: **(15 - 7 + 1) / 2 = 4** (pairs
+`{7,8}`, `{9,10}`, `{11,12}`, `{13,14}`). If barriers are exhausted, the
+region is silently skipped.
 
 ## `doPingPongPrep` Algorithm
 
@@ -91,8 +89,8 @@ After code partitioning, walk `WarpSpecializeOp` regions and insert barriers.
 
 ### Step 1: Discover Regions
 
-Scan partition regions for ops with `pingpong_id` attributes. Allocate and
-initialize an mbarrier pair for each region.
+Scan partition regions for ops with `pingpong_id` attributes. Allocate a barrier
+pair for each region.
 
 ### Step 2: Compute Boundaries
 
@@ -135,7 +133,5 @@ pump — it allows the pong partition's first `wait(pongBarrier)` to proceed
 immediately, since pong goes first by definition. Without this, pong would
 deadlock on the first iteration.
 
-The concrete ops inserted are `ArriveBarrierOp` and `WaitBarrierOp`. Each
-arrival is a leader arrival with count one. When promotion is enabled, the pair
-is rewritten atomically to `NamedBarrierArriveOp` and `NamedBarrierWaitOp`, with
-the participant count derived from both partitions.
+The concrete ops inserted are `NamedBarrierArriveOp` and `NamedBarrierWaitOp`,
+with the thread count set to `(numWarps_ping + numWarps_pong) * 32`.
