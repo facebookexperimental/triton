@@ -81,6 +81,33 @@ themselves. They wait for a TMA store to finish reading SMEM, but do not carry
 WS barrier semantics unless they include attached barrier operands. Barrier-
 bearing token waits still block movement like other arrive-like operations.
 
+## SES Staging Waits Under CLC
+
+With `separate_epilogue_store`, the epilogue's waits on the store partition's
+staging slots share the accumulator release's ordered region, so
+`canAdvanceWSBarrier` keeps every subtile load grouped ahead of the release and
+the whole tile stays live in registers. Under a CLC tile loop that has
+`tt.separate_epilogue_store`, a load chain carrying its release may also pass:
+
+- a staging slot wait, when every buffer it guards is store staging
+  (`buffer.tmaStaging = 1`) that only the waiting partition writes and only the
+  `epilogue_store` partition, the wait's `dstTask`, reads by TMA store. That
+  partition frees a slot after TMA-storing data the writer already wrote, so
+  the wait never depends on a later MMA and cannot be blocked by the delayed
+  release.
+- an arrive on a disjoint buffer.
+
+After such a pass, a wait on another channel that the ordered-region rule
+admits is passed only if its buffers are written only by TMA loads issued
+directly in the CLC tile loop, after the operand K loop, with no `loop.stage`.
+A wait for tile i then needs at most MMA(i), which needs only releases up to
+i-2 with two accumulator buffers.
+
+The rule applies only where it relieves register pressure: the accumulator
+needs a second TMEM buffer (with one, the next tile's MMA would wait for the
+whole epilogue), and one buffer must take more than 128 registers per thread.
+`TRITON_DISABLE_SES_CLC_SINK=1` turns it off.
+
 ## No Rollback
 
 The pass applies its transformation unconditionally. It does not snapshot the
@@ -105,8 +132,9 @@ trade against it.
 
 After this pass restores each wait beside its guarded load,
 `triton-nvidia-unify-ws-barrier-locations` may raise a related AutoWS wait to a
-common location when only load preparation, casts, and broadcast work separate
-the waits. See
+common location and then order the TMEM operand before a streamable SMEM
+broadcast operand. The operand ordering lives in the later pass so it cannot be
+undone by this pass's greedy load sinking. See
 [WS Barrier Location Unification](WSBarrierLocationUnification.md).
 
 An earlier revision of this document declared that reshaping barriers for
@@ -116,15 +144,12 @@ from its producer. The observation stands: on a block where both apply, the two
 objectives really can want different placements. What has changed is that there
 is now a basis for deciding between them.
 
-Running the unification pass second does not by itself resolve anything — it
-just means the codegen objective always wins where it applies. The resolution
-is that "where it applies" is now narrow. Unification requires a broadcast
-whose result is register-heavy, because that is the only case where the
-register relief it buys outweighs the MMA-latency overlap it gives up. On the
-`addmm` epilogue that motivated it, that trade removed a 23 KB spill, which is
-a larger effect than the scheduling distance this pass gives up on the same
-block. Where the broadcast is small, unification declines and this pass's
-placement stands.
+Running the unification pass second does not make the codegen trade free, so
+its eligibility is narrow. It requires a broadcast whose result is
+register-heavy, because that is the only case where the register relief it buys
+outweighs the MMA-latency overlap it gives up. On the `addmm` epilogue that
+motivated it, that trade removed a 23 KB spill. Where the broadcast is small,
+unification declines and this pass's placement stands.
 
 So the conflict is decided in favor of codegen only on measured evidence, and
 only for the shape of block where that evidence applies. If a case turns up
@@ -140,6 +165,10 @@ include:
 - split-load cases where each load reaches its own consumer independently
 - loads whose sinking is blocked by aliasing or barrier constraints, which must
   stay put
+
+The SES staging-wait sink is covered by `interleave_tmem_ses_clc.mlir`,
+`interleave_tmem_ses_clc_multislot.mlir` and `interleave_tmem_ses_clc_negative.mlir`,
+all on real pre-pass IR from Inductor's Blackwell persistent TMA template.
 
 After changing the C++ implementation, rebuild before testing:
 

@@ -636,3 +636,41 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     tt.return
   }
 }
+
+// -----
+
+// A 32 x bf16 TMA slot is 64 bytes: multi-buffering it would put every other
+// stage off TMA's 128-byte alignment, so that aref stays single-buffered. The
+// 64 x bf16 (128-byte) aref is multi-buffered as usual.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16, rank = 1}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // CHECK-LABEL: @misaligned_1d_tma_slot
+  // CHECK-DAG: ttg.local_alloc : () -> !ttg.memdesc<1x32xbf16
+  // CHECK-DAG: ttg.local_alloc : () -> !ttg.memdesc<3x64xbf16
+  tt.func @misaligned_1d_tma_slot(%d32: !tt.tensordesc<32xbf16, #shared>, %d64: !tt.tensordesc<64xbf16, #shared>, %n: i32) {
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<1x32xbf16, #shared, #smem, mutable>
+    %1 = nvws.aref.create %0 : <[!ttg.memdesc<1x32xbf16, #shared, #smem, mutable>]>
+    %2 = ttg.local_alloc : () -> !ttg.memdesc<1x64xbf16, #shared, #smem, mutable>
+    %3 = nvws.aref.create %2 : <[!ttg.memdesc<1x64xbf16, #shared, #smem, mutable>]>
+    scf.for %i = %c0_i32 to %n step %c1_i32  : i32 {
+      %b32, %t32 = nvws.aref.put.enter %1 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : <[!ttg.memdesc<1x32xbf16, #shared, #smem, mutable>]> -> !ttg.memdesc<32xbf16, #shared, #smem, mutable>, !ttg.async.token
+      nvws.descriptor_load %d32[%i] 64 %b32 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : !tt.tensordesc<32xbf16, #shared>, i32, !ttg.memdesc<32xbf16, #shared, #smem, mutable>
+      nvws.aref.put.exit %1, %t32 [#nvws.async_op<tma_load>] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : <[!ttg.memdesc<1x32xbf16, #shared, #smem, mutable>]>, !ttg.async.token
+      %b64, %t64 = nvws.aref.put.enter %3 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : <[!ttg.memdesc<1x64xbf16, #shared, #smem, mutable>]> -> !ttg.memdesc<64xbf16, #shared, #smem, mutable>, !ttg.async.token
+      nvws.descriptor_load %d64[%i] 128 %b64 {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : !tt.tensordesc<64xbf16, #shared>, i32, !ttg.memdesc<64xbf16, #shared, #smem, mutable>
+      nvws.aref.put.exit %3, %t64 [#nvws.async_op<tma_load>] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 1>} : <[!ttg.memdesc<1x64xbf16, #shared, #smem, mutable>]>, !ttg.async.token
+      %g32, %u32 = nvws.aref.get.enter %1 {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!ttg.memdesc<1x32xbf16, #shared, #smem, mutable>]> -> !ttg.memdesc<32xbf16, #shared, #smem>, !ttg.async.token
+      %v32 = ttg.local_load %g32 {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : !ttg.memdesc<32xbf16, #shared, #smem> -> tensor<32xbf16, #blocked>
+      nvws.aref.get.exit %1, %u32 [#nvws.async_op<none>] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!ttg.memdesc<1x32xbf16, #shared, #smem, mutable>]>, !ttg.async.token
+      %g64, %u64 = nvws.aref.get.enter %3 {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!ttg.memdesc<1x64xbf16, #shared, #smem, mutable>]> -> !ttg.memdesc<64xbf16, #shared, #smem>, !ttg.async.token
+      %v64 = ttg.local_load %g64 {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : !ttg.memdesc<64xbf16, #shared, #smem> -> tensor<64xbf16, #blocked>
+      nvws.aref.get.exit %3, %u64 [#nvws.async_op<none>] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : <[!ttg.memdesc<1x64xbf16, #shared, #smem, mutable>]>, !ttg.async.token
+      "use"(%v32, %v64) {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 0>} : (tensor<32xbf16, #blocked>, tensor<64xbf16, #blocked>) -> ()
+    } {tt.num_stages = 2 : i32, tt.scheduled_max_stage = 1 : i32, tt.warp_specialize, ttg.partition.stages = [0 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1>}
+    tt.return
+  }
+}
