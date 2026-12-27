@@ -1106,7 +1106,7 @@ class CUDABackend(BaseBackend):
             if not use_meta_ws:
                 passes.ttgpuir.add_assign_latencies(pm, opt.num_stages, use_meta_ws)
                 passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, ptx_version)
         elif capability // 10 >= 10:
             # FPSan emulates floating-point MMA with integer arithmetic. Flattened
             # persistent loops and warp specialization can cause excessive spills.
@@ -1212,7 +1212,7 @@ class CUDABackend(BaseBackend):
                 # separate epilogue-store partition.
                 if opt.cluster_dims is not None and max(opt.cluster_dims) >= 2:
                     passes.ttgpuir.add_schedule_loops(pm, opt.num_stages, use_meta_ws)
-            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled)
+            passes.ttgpuir.add_pipeline(pm, opt.num_stages, dump_enabled, ptx_version)
             passes.ttgpuir.add_optimize_partition_warps(pm)
             if (opt.cluster_dims is not None and max(opt.cluster_dims) >= 2 and opt.allowDependentTwoCTA):
                 nvidia.passes.hopper.add_materialize_2cta_exchange(pm)
