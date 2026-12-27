@@ -219,7 +219,9 @@ public:
     // gate is deliberately phrased as "no partitions" and not "no MMA": the
     // no-MMA reduction kernels (RMS norm / LayerNorm / softmax) DO get
     // partitions from PSM's no-MMA path and must keep specializing.
-    if (getNestedAsyncTaskIds(funcOp).empty()) {
+    // [3.8-only] Without META_WS, a function with no partitions keeps the stock 3.8 path.
+    if (getNestedAsyncTaskIds(funcOp).empty() &&
+        triton::isMetaWSEnabled(funcOp)) {
       LDBG("Warp specialization found no partitions to specialize. "
            "Skipping.");
       return bailOut(funcOp);
@@ -265,9 +267,18 @@ public:
     // persistent kernels.
     removeRedundantTmemZeroStores(funcOp);
 
+    if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
+      signalPassFailure();
+      return;
+    }
+    dumpAfter(moduleOp, "doConvertDescriptorLoadsToNVWS");
+
     // Canonicalize the SMEM/TEM buffers.
     // Create buffers for register channels.
-    doBufferAllocation(funcOp);
+    if (failed(doBufferAllocation(funcOp))) {
+      signalPassFailure();
+      return;
+    }
     dumpAfter(moduleOp, "doBufferAllocation");
 
     doHoistLoopInvariantTMEMStore(funcOp);

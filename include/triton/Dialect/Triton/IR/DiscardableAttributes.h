@@ -12,6 +12,12 @@ inline constexpr StringLiteral kDisallowAccMultiBufferAttrName =
 inline constexpr StringLiteral kWarpSpecializeAttrName = "tt.warp_specialize";
 inline constexpr StringLiteral kScheduledMaxStageAttrName =
     "tt.scheduled_max_stage";
+inline constexpr StringLiteral kDataPartitionFactorAttrName =
+    "tt.data_partition_factor";
+inline constexpr StringLiteral kLhsBufferDepthAttrName = "tt.lhs_buffer_depth";
+inline constexpr StringLiteral kRhsBufferDepthAttrName = "tt.rhs_buffer_depth";
+inline constexpr StringLiteral kRequestedBufferDepthAttrName =
+    "tt.requested_buffer_depth";
 
 enum class AutoWSLoopAttrPropagation {
   NotForwarded,
