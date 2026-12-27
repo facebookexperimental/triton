@@ -11,7 +11,9 @@
 namespace mlir::triton::AMD {
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
-  explicit TargetInfo(std::optional<StringRef> arch) : targetFeatures(arch) {}
+  explicit TargetInfo(std::optional<StringRef> arch,
+                      bool counterPadding = false)
+      : targetFeatures(arch), counterPadding(counterPadding) {}
 
   llvm::AMDGPU::IsaVersion getIsaVersion() const;
 
@@ -125,6 +127,9 @@ public:
   // async memory ops synchronization instead of waitcnt-based intrinsics waits.
   bool useAsyncMarks() const;
 
+  // LLVM decides whether the target can honor the rocdl.balance_waits hint.
+  bool isCounterPaddingEnabled() const { return counterPadding; }
+
   bool supportsMultiCTALaunch() const;
   bool supportsTDM() const;
   bool supportsClusterLoadBitWidth(int biwWidth) const;
@@ -185,6 +190,7 @@ private:
                   bool useStdErr) const;
 
   amdgpu::TargetFeatures targetFeatures;
+  bool counterPadding;
 };
 } // namespace mlir::triton::AMD
 
