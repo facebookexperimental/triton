@@ -525,7 +525,8 @@ struct Transform2CTALoads
                                      newIndices, descLoad.getCachePolicyAttr());
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
 
-    builder.setInsertionPoint(lhsAlloc);
+    // The split dominates both leaf allocs and the MMAs that read them.
+    builder.setInsertionPointAfter(split);
     auto fullMemDescEncoding =
         shrinkSwizzleForShape(lhsType.getEncoding(), newBlockShape);
     auto fullMemDescType = ttg::MemDescType::get(
