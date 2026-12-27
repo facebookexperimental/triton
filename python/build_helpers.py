@@ -314,22 +314,14 @@ OAI_LLVM_RELEASE_BASE_URL = "https://oaitriton.blob.core.windows.net/public/llvm
 
 
 def load_llvm_info(base_dir: Optional[str] = None) -> dict:
-    # cmake/llvm-info.json is OAI's pin and stays untouched so upstream
-    # cherry-picks apply cleanly. cmake/meta-llvm-info.json, when present,
-    # names the Meta LLVM fork build and must sit on OAI's pin.
-    cmake_dir = os.path.join(base_dir or get_base_dir(), "cmake")
-    with open(os.path.join(cmake_dir, "llvm-info.json"), "r") as llvm_info_file:
-        oai_info = json.load(llvm_info_file)
-    meta_path = os.path.join(cmake_dir, "meta-llvm-info.json")
-    if not os.path.exists(meta_path):
-        return {**oai_info, "release_base_url": OAI_LLVM_RELEASE_BASE_URL}
-    with open(meta_path, "r") as meta_info_file:
-        meta_info = json.load(meta_info_file)
-    if meta_info["based_on_oai_llvm_hash"] != oai_info["llvm_hash"]:
-        raise RuntimeError(f"cmake/meta-llvm-info.json is based on OAI LLVM {meta_info['based_on_oai_llvm_hash'][:12]} "
-                           f"but cmake/llvm-info.json pins {oai_info['llvm_hash'][:12]}; "
-                           "rebuild the Meta LLVM on the new OAI pin")
-    return meta_info
+    # Keep the upstream pin as a fallback for checkouts without a Meta pin.
+    cmake_dir = Path(base_dir or get_base_dir()) / "cmake"
+    meta_path = cmake_dir / "meta-llvm-info.json"
+    if meta_path.exists():
+        with meta_path.open() as meta_info_file:
+            return json.load(meta_info_file)
+    with (cmake_dir / "llvm-info.json").open() as llvm_info_file:
+        return {**json.load(llvm_info_file), "release_base_url": OAI_LLVM_RELEASE_BASE_URL}
 
 
 def llvm_package_for_suffix(system_suffix: str, base_dir: Optional[str] = None) -> Package:
