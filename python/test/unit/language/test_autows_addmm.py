@@ -805,8 +805,8 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
     k_tiles=1 hangs without the fix, with M constexpr or runtime (as in
     Inductor's dynamic-batch addmm); k_tiles=2 keeps a K loop and is a
     no-regression control. Runs in a subprocess so a hang fails the test
-    instead of stalling the suite. With k_tiles=1 the producer partition drops
-    the stages it does not use and stays pipelined (checked by its remark)."""
+    instead of stalling the suite. With k_tiles=1, check that the producer's
+    tile loop actually pipelined, regardless of whether it needed stage pruning."""
     import os
     import subprocess
     import sys
@@ -821,6 +821,8 @@ def test_autows_addmm_2cta_tma_bias_few_k_tiles(k_tiles, runtime_m):
         pytest.fail(f"2-CTA addmm with k_tiles={k_tiles} runtime_m={runtime_m} hung (no result in 300 s)")
     assert proc.returncode == 0 and "OK" in proc.stdout, (f"rc={proc.returncode}\n--- stdout ---\n{proc.stdout}\n"
                                                           f"--- stderr ---\n{proc.stderr}")
-    # With one K tile the producer partition drops its empty stages and stays pipelined.
-    assert ("removed unused stages of warp-specialized partition loop" in proc.stderr) == (k_tiles == 1), proc.stderr
+    if k_tiles == 1:
+        assert "pipelined warp-specialized load partition tile loop" in proc.stderr, proc.stderr
+    else:
+        assert "removed unused stages of warp-specialized partition loop" not in proc.stderr, proc.stderr
     assert "not pipelining warp-specialized partition loop" not in proc.stderr, proc.stderr

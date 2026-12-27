@@ -20,6 +20,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/Sys/Dump.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 //===----------------------------------------------------------------------===//
 // This file will create a schedule that will be handed over to the pipeline
@@ -180,6 +181,7 @@ static void expandLoops(ModuleOp moduleOp) {
   // carries its own valid post-WS schedule, so filtering there drops the
   // epilogue / epilogue_store loops and miscompiles the kernel.
   for (scf::ForOp forOp : loops) {
+    bool isLoadPartitionTileLoop = false;
     if (metaWS && triton::gpu::isPhysicalCluster(forOp) &&
         forOp->getParentOfType<triton::gpu::WarpSpecializeOp>()) {
       std::optional<StringRef> partitionType =
@@ -189,9 +191,12 @@ static void expandLoops(ModuleOp moduleOp) {
       if (*partitionType == "gemm") {
         if (!containsMMA(forOp))
           continue;
-      } else if (*partitionType != "load") {
+      } else if (*partitionType == "load") {
         // Load-worker loops carry their own software-pipeline schedule and
         // must be expanded to materialize the TMA prologue.
+        isLoadPartitionTileLoop = !forOp->getParentOfType<scf::ForOp>() &&
+                                  !forOp->getParentOfType<scf::WhileOp>();
+      } else {
         continue;
       }
     }
@@ -260,6 +265,12 @@ static void expandLoops(ModuleOp moduleOp) {
       continue;
     }
     forOp = *newForOp;
+    if (isLoadPartitionTileLoop &&
+        llvm::any_of(finalSchedule, [&](const auto &entry) {
+          return entry.second != finalSchedule.front().second;
+        })) {
+      forOp.emitRemark("pipelined warp-specialized load partition tile loop");
+    }
     if (customEpiloguePeeling) {
       mlir::triton::peelLoopEpilogue(forOp, processPeeledEpilogueOp);
     }
