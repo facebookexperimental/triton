@@ -45,6 +45,7 @@ runs:
       uses: astral-sh/setup-uv@v6
       with:
         enable-cache: false
+        version: "0.13.17"
     - name: Ensure C compiler
       # Triton JIT-compiles its driver shim at runtime, so every GPU test job
       # needs a system C compiler. The runner image normally provides one;
