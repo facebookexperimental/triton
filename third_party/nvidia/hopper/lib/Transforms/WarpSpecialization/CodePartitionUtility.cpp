@@ -1408,46 +1408,16 @@ bool verifyReuseGroupCrossPartition(ReuseGroup *group) {
   return !orderReuseGroupChain(group).empty();
 }
 
-// Returns the (possibly reuse-group staggered) accumulation count for `ch` at
-// `op`: `accumCnt` for the representative channel (or when there is no reuse
-// group), or `accumCnt + theIdx` for a channel at position `theIdx` within its
-// reuse group. This is the raw count from which bufferIdx (% numBuffers) and
-// phase (/ numBuffers & 1) are derived.
-//
-// Note: subtiled-region reuse members no longer flow through here for their
-// staging-buffer slot -- that index (and the shared barrier's bufferIdx/phase)
-// is computed inside the tile body from the op's builtin tileIdx (see
-// insertAsyncComm in WSCodePartition.cpp and docs/SubtileOperator.md).
-static Value
-getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
-                     const DenseSet<Operation *> &regionsWithChannels,
-                     ReuseConfig *config, int reuseGroupIdx, Channel *ch) {
-  Value accumCnt =
-      getAccumCount(builder, op, regionsWithChannels, config, reuseGroupIdx);
-  if (reuseGroupIdx < 0)
-    return accumCnt;
-  // op is a user of the channel. accumCnt is the corresponding argument of the
-  // parentForOp.
-  // Go through chList in the parentForOp, assume ch is directly in parentForOp.
-  // FIXME: handle the case where ch is inside in IfOp.
+// Position of `ch`'s consumer group within `group`, walking the body of the
+// enclosing control region: `theIdx` indexes the body ops that are dstOps of
+// the group's channels, with `targetOccurrence` disambiguating several channels
+// that share one dstOp but belong to different consumer groups.
+static int getReuseGroupPositionInRegion(ReuseGroup *group,
+                                         Operation *parentRegion, Channel *ch) {
   SmallVector<Operation *> chList;
-  // The enclosing loop holding the reuse-group channels can be an scf.for or,
-  // for a static persistent while-loop kernel, an scf.while (the channels live
-  // directly in the while's after region). Using getParentOfType<scf::ForOp>()
-  // alone would be null for the while case and crash getReuseChannels.
-  Operation *parentLoop = op->getParentOfType<scf::ForOp>();
-  if (!parentLoop)
-    parentLoop = op->getParentOfType<scf::WhileOp>();
-  getReuseChannels(config->getGroup(reuseGroupIdx), parentLoop, chList);
+  getReuseChannels(group, parentRegion, chList);
   assert(chList.size() >= 1);
 
-  // When multiple channels in the reuse group share the same getDstOp() but
-  // belong to different consumer groups (different consumer task IDs or
-  // different full consumer sets), getReuseChannels pushes one chList entry
-  // per channel. We must find the correct entry by counting how many
-  // *distinct consumer groups* with the same getDstOp() appear before ch's
-  // consumer group in the reuse group's channel list.
-  auto *group = config->getGroup(reuseGroupIdx);
   int targetOccurrence = 0;
   SmallVector<Channel *> seenGroups;
   for (auto *grpCh : group->channels) {
@@ -1469,17 +1439,79 @@ getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
     }
   }
 
-  int vecIdx = 0, theIdx = -1, matchNum = 0;
+  int vecIdx = 0, matchNum = 0;
   for (auto *tCh : chList) {
     if (tCh == ch->getDstOp()) {
-      if (matchNum == targetOccurrence) {
-        theIdx = vecIdx;
-        break;
-      }
+      if (matchNum == targetOccurrence)
+        return vecIdx;
       matchNum++;
     }
     ++vecIdx;
   }
+  return -1;
+}
+
+// Same position, for an `op` with no enclosing control region at all (the
+// epilogue of a non-persistent kernel). getReuseChannels needs a region body to
+// walk and there is none, but `group->channels` is in the same program order
+// that walk would have produced, so the member's position is still well
+// defined. The members must occupy distinct slots even with no iteration to
+// count: they share one circular buffer and one barrier array, so collapsing
+// them onto slot 0 makes the second member arrive on a barrier nobody waits on
+// and the full/empty parity never recovers.
+static int getReuseGroupPositionNoRegion(ReuseGroup *group, Channel *ch) {
+  int pos = 0;
+  SmallVector<Channel *> seenGroups;
+  for (auto *grpCh : group->channels) {
+    if (sameConsumerGroup(grpCh, ch))
+      return pos;
+    bool alreadySeen = false;
+    for (auto *seen : seenGroups) {
+      if (sameConsumerGroup(seen, grpCh)) {
+        alreadySeen = true;
+        break;
+      }
+    }
+    if (!alreadySeen) {
+      seenGroups.push_back(grpCh);
+      ++pos;
+    }
+  }
+  return -1;
+}
+
+// Returns the (possibly reuse-group staggered) accumulation count for `ch` at
+// `op`: `accumCnt` for the representative channel (or when there is no reuse
+// group), or `accumCnt + theIdx` for a channel at position `theIdx` within its
+// reuse group. This is the raw count from which bufferIdx (% numBuffers) and
+// phase (/ numBuffers & 1) are derived.
+//
+// Note: subtiled-region reuse members no longer flow through here for their
+// staging-buffer slot -- that index (and the shared barrier's bufferIdx/phase)
+// is computed inside the tile body from the op's builtin tileIdx (see
+// insertAsyncComm in WSCodePartition.cpp and docs/SubtileOperator.md).
+static Value
+getStaggeredAccumCnt(OpBuilderWithAsyncTaskIds &builder, Operation *op,
+                     const DenseSet<Operation *> &regionsWithChannels,
+                     ReuseConfig *config, int reuseGroupIdx, Channel *ch) {
+  Value accumCnt =
+      getAccumCount(builder, op, regionsWithChannels, config, reuseGroupIdx);
+  if (reuseGroupIdx < 0)
+    return accumCnt;
+  // op is a user of the channel. accumCnt is the corresponding argument of the
+  // enclosing control region. Order reuse members in the nearest control
+  // region so channels directly inside a collective IfOp are not collapsed to
+  // the IfOp entry in an enclosing loop's channel list. An op with no enclosing
+  // region at all (the epilogue of a non-persistent kernel) has no body to
+  // walk, so its position comes from the group's channel order instead.
+  auto *group = config->getGroup(reuseGroupIdx);
+  Operation *parentRegion = op->getParentOp();
+  while (parentRegion &&
+         !isa<scf::ForOp, scf::IfOp, scf::WhileOp>(parentRegion))
+    parentRegion = parentRegion->getParentOp();
+  int theIdx = parentRegion
+                   ? getReuseGroupPositionInRegion(group, parentRegion, ch)
+                   : getReuseGroupPositionNoRegion(group, ch);
   assert(theIdx >= 0);
   // Early-TMA *same-partition* staging buffers (buffer.tmaStaging > 0 AND the
   // channel producer and consumer are in the same warp task): the
@@ -3687,10 +3719,15 @@ static void createAllocChannel(Operation *allocOp, mlir::DominanceInfo &dom,
           producerTaskId, consumerTaskIds, allocOp, channels.size()));
       channels.back()->srcName = getOutermostNameFromLoc(allocOp->getLoc());
       auto *post = static_cast<AllocChannel *>(channels.back().get());
-      // Cache the resolved producer op so getSrcOp() survives a sibling
-      // subtiled-region channel's lowering. Skip the direct alloc-with-src case
-      // (producerOp == allocOp), where getSrcOp() intentionally returns null.
-      if (producerOp != allocOp)
+      // Fix the regression introduced by 401386fae8: cache only
+      // subtiled-region producers, whose template store survives sibling
+      // channel lowering. Ordinary TMA producers are replaced and erased by
+      // optimizeTMALoads, so caching them would leave a dangling pointer;
+      // getSrcOp() must rediscover their replacement from alloc users.
+      bool isSubtiledProducer =
+          producerOp && (isa<ttng::SubtiledRegionOp>(producerOp) ||
+                         producerOp->getParentOfType<ttng::SubtiledRegionOp>());
+      if (producerOp != allocOp && isSubtiledProducer)
         post->cachedSrcOp = producerOp;
     }
   }
