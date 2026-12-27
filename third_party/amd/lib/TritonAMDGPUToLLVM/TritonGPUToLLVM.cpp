@@ -355,10 +355,11 @@ struct ConvertTritonAMDGPUToLLVM
   }
 
   ConvertTritonAMDGPUToLLVM(StringRef gfxArch, bool ftz,
-                            bool enableTreeReduction) {
+                            bool enableTreeReduction, bool counterPadding) {
     this->gfxArch = gfxArch.str();
     this->ftz = ftz;
     this->enableTreeReduction = enableTreeReduction;
+    this->counterPadding = counterPadding;
   }
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -374,7 +375,8 @@ struct ConvertTritonAMDGPUToLLVM
     if (failed(validateFinalWarpPredicateLayouts(mod)))
       return signalPassFailure();
 
-    AMD::TargetInfo targetInfo(this->gfxArch.getValue());
+    AMD::TargetInfo targetInfo(this->gfxArch.getValue(),
+                               this->counterPadding.getValue());
     if (targetInfo.getISAFamily() == triton::amdgpu::ISAFamily::Unknown) {
       mod.emitError("unsupported target: '") << this->gfxArch.getValue() << "'";
       return signalPassFailure();
@@ -632,9 +634,10 @@ createConvertTritonAMDGPUToLLVMPass(StringRef gfxArch, bool ftz) {
 
 std::unique_ptr<OperationPass<ModuleOp>>
 createConvertTritonAMDGPUToLLVMPass(StringRef gfxArch, bool ftz,
-                                    bool enableTreeReduction) {
-  return std::make_unique<ConvertTritonAMDGPUToLLVM>(gfxArch, ftz,
-                                                     enableTreeReduction);
+                                    bool enableTreeReduction,
+                                    bool counterPadding) {
+  return std::make_unique<ConvertTritonAMDGPUToLLVM>(
+      gfxArch, ftz, enableTreeReduction, counterPadding);
 }
 
 std::unique_ptr<OperationPass<ModuleOp>>

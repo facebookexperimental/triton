@@ -35,6 +35,15 @@ namespace ttnvws = ::mlir::triton::nvws;
 namespace nvgpu = ::mlir::triton::nvgpu;
 namespace mlir {
 
+// A load whose register users all run in its own task needs no channel buffer.
+static bool isConsumedOnlyInOwnTask(tt::DescriptorLoadOp load) {
+  SmallVector<AsyncTaskId> ids = getAsyncTaskIds(load);
+  return ids.size() == 1 &&
+         llvm::all_of(load->getUsers(), [&](Operation *user) {
+           return getAsyncTaskIds(user) == ids;
+         });
+}
+
 #define DEBUG_TYPE "nvgpu-ws-lower-mem"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
 #define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
@@ -64,6 +73,11 @@ static bool isValidTMADestEncoding(Attribute bufferEnc, Attribute descEnc) {
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   SmallVector<tt::DescriptorLoadOp> loads;
   funcOp.walk([&](tt::DescriptorLoadOp load) { loads.push_back(load); });
+  // [3.8-only] No partitions: nothing will consume NVWS loads, so keep tt loads.
+  if (getNestedAsyncTaskIds(funcOp).empty())
+    return success();
+  DenseSet<Operation *> keptLoads;
+  bool singleTask = getNestedAsyncTaskIds(funcOp).size() == 1;
 
   for (tt::DescriptorLoadOp load : loads) {
     auto tensorType = dyn_cast<RankedTensorType>(load.getType());
@@ -79,6 +93,10 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
       soleStore = dyn_cast<ttg::LocalStoreOp>(*load->getUsers().begin());
     if (load->hasOneUse())
       soleAlloc = dyn_cast<ttg::LocalAllocOp>(*load->getUsers().begin());
+    // A store in a nested region may be conditional or use a view defined
+    // there; keep it and load into a fresh buffer instead.
+    if (soleStore && soleStore->getBlock() != load->getBlock())
+      soleStore = nullptr;
 
     // Only reuse the consumer's buffer when the TMA copy can actually target
     // it; otherwise fall through to the register-consumed path below, which
@@ -93,6 +111,15 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
 
     OpBuilderWithAsyncTaskIds builder(load);
     builder.setInsertionPoint(load);
+    // With one task there is no channel to feed, and converting a
+    // register-consumed load would give code partitioning a same-task channel
+    // in a loop that carries no accumCnt.
+    if (singleTask && !soleStore && !soleAlloc &&
+        isConsumedOnlyInOwnTask(load)) {
+      keptLoads.insert(load);
+      continue;
+    }
+
     Value buffer;
     if (soleStore) {
       buffer = soleStore.getDst();
@@ -172,6 +199,8 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
 
   bool hasUnconvertedLoad = false;
   funcOp.walk([&](tt::DescriptorLoadOp load) {
+    if (keptLoads.contains(load))
+      return;
     load.emitError("descriptor load was not converted for AutoWS");
     hasUnconvertedLoad = true;
   });
