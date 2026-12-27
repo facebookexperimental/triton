@@ -1,6 +1,7 @@
 #ifndef NV_DIALECT_HOPPER_TRANSFORMS_CODEPARTITIONUTILITY_H_
 #define NV_DIALECT_HOPPER_TRANSFORMS_CODEPARTITIONUTILITY_H_
 
+#include "mlir/Interfaces/LoopLikeInterface.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -130,16 +131,11 @@ public:
 
   Operation *allocOp;
 
-  // Producer op (ttg.local_store / async_tma_copy / the in-body template store
-  // of a ttng.subtiled_region), resolved and cached in createAllocChannel at
-  // channel-creation time, before any buffer rewriting. getSrcOp() returns this
-  // when set. Caching is required for subtiled-region producers: when a
-  // *sibling* channel that shares the same template store is lowered,
-  // insertAsyncComm rewires the in-body store and removes the shared per-tile
-  // buffer position, so a later alloc-walk in getSrcOp() would find nothing and
-  // return null (SIGSEGV at the getSrcOp()->getBlock() deref). The template op
-  // itself survives, so the cached pointer stays valid. Null for direct
-  // alloc-with-src producers.
+  // In-body template producer for a ttng.subtiled_region, resolved and cached
+  // at channel-creation time. When a sibling channel sharing the template is
+  // lowered, an alloc-user walk can no longer find it, but the template op
+  // itself survives. Ordinary producers must not be cached: TMA lowering may
+  // erase them, and getSrcOp() must instead discover their live replacement.
   Operation *cachedSrcOp = nullptr;
 
   // For a collapsed both-endpoints-subtiled channel, the per-tile staging
@@ -235,6 +231,28 @@ constexpr static char kWarpSpecializeGeneratedBarrierAttrName[] =
 bool enclosing(scf::IfOp ifOp, Operation *op);
 bool enclosing(scf::ForOp forOp, Operation *op);
 bool enclosing(scf::WhileOp whileOp, Operation *op);
+
+// --- Persistent outer-loop helpers (scf.for / scf.while unified) ------------
+//
+// AutoWS accepts either an `scf.for` or a CLC-style `scf.while` as the
+// persistent outer-tile loop. `LoopLikeOpInterface` unions the two forms; the
+// helpers below cover the pieces that interface does not model -- which region
+// is the specialized body, and where a while's iteration counter lives.
+
+// Innermost enclosing persistent loop of \p op: the enclosing `scf.for` when
+// there is one, otherwise the enclosing `scf.while`. Null when neither exists.
+LoopLikeOpInterface getParentPersistentLoop(Operation *op);
+
+// The block AutoWS specializes for \p loop: the body of an `scf.for`, the
+// after-region body of an `scf.while`. Null for any other loop-like op.
+Block *getPersistentLoopBody(LoopLikeOpInterface loop);
+
+// The after-region argument of \p whileOp that advances once per iteration,
+// i.e. the AutoWS accumulation counter whose mapped `scf.yield` recurrence is
+// `arg + 1`. `scf.condition` may forward only a subset of the before
+// arguments, so each after argument is mapped through it before the yielded
+// value is inspected. Null when no such counter exists.
+Value getWhileIterationCounter(scf::WhileOp whileOp);
 
 /// Returns true if \p tmemAlloc has a MMAv5OpInterface user inside \p forOp
 /// whose acc_dep token is a loop iter_arg of \p forOp and whose output
