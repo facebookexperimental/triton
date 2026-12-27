@@ -5,6 +5,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
+#include "nvidia/hopper/include/Transforms/WSBarrierReorder.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
@@ -320,6 +321,15 @@ static bool memDescMayAlias(Value lhs, Value rhs) {
   return !(isKnownMemDescBase(lhsBase) && isKnownMemDescBase(rhsBase));
 }
 
+static std::optional<int> getRootBufferId(Value buffer) {
+  auto alloc = mlir::getMemDescRoot(buffer).getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc)
+    return std::nullopt;
+  if (auto id = alloc->getAttrOfType<IntegerAttr>("buffer.id"))
+    return static_cast<int>(id.getInt());
+  return std::nullopt;
+}
+
 static bool mayWriteOrFreeMemDesc(Operation *op, Value buffer) {
   auto effectsOp = dyn_cast<MemoryEffectOpInterface>(op);
   if (!effectsOp)
@@ -564,6 +574,11 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
     if (!tmaStore || !isTMAStoreLikeOp(tmaStore) ||
         tmaStore->getBlock() != waitOp->getBlock())
       continue;
+    // Delaying it could hold a barrier release past a later wait_barrier.
+    if (!waitOp.getBarriers().empty() || !waitOp.getBarrierPreds().empty() ||
+        !waitOp.getNvwsTokens().empty() ||
+        !waitOp.getNvwsTokenIndices().empty())
+      continue;
 
     Value buffer = getTMAStoreSource(tmaStore);
     for (auto it = std::next(waitOp->getIterator()),
@@ -575,6 +590,11 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
           continue;
         if (isTMAStoreLikeOp(&*it) || mayWriteOrFreeMemDesc(&*it, buffer))
           break;
+        // Never move the drain below a release that may cover its buffer.
+        if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(&*it))
+          if (!ttng::isDisjointFromGuardedBuffers(getRootBufferId(buffer),
+                                                  arrive.getConstraints()))
+            break;
         continue;
       }
 
