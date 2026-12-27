@@ -313,15 +313,14 @@ def test_amd_combine_ds_read_b64_codegen_concurrent():
     from triton.backends.amd import compiler
 
     compiler.llvm.init_targets()
-    source = (
-        'target triple = "amdgcn-amd-amdhsa"\n'
-        "define amdgpu_kernel void @two_b64(ptr addrspace(3) %p, ptr addrspace(1) %out) {\n"
-        "  %p1 = getelementptr inbounds i8, ptr addrspace(3) %p, i32 64\n"
-        "  %a = load <2 x float>, ptr addrspace(3) %p, align 8\n"
-        "  %b = load <2 x float>, ptr addrspace(3) %p1, align 8\n"
-        "  %s = fadd <2 x float> %a, %b\n"
-        "  store <2 x float> %s, ptr addrspace(1) %out\n"
-        "  ret void\n}\n")
+    source = ('target triple = "amdgcn-amd-amdhsa"\n'
+              "define amdgpu_kernel void @two_b64(ptr addrspace(3) %p, ptr addrspace(1) %out) {\n"
+              "  %p1 = getelementptr inbounds i8, ptr addrspace(3) %p, i32 64\n"
+              "  %a = load <2 x float>, ptr addrspace(3) %p, align 8\n"
+              "  %b = load <2 x float>, ptr addrspace(3) %p1, align 8\n"
+              "  %s = fadd <2 x float> %a, %b\n"
+              "  store <2 x float> %s, ptr addrspace(1) %out\n"
+              "  ret void\n}\n")
     backend = compiler.HIPBackend(GPUTarget("hip", "gfx950", 64))
 
     def emit(value):
