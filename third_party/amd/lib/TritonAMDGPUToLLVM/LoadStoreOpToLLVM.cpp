@@ -883,6 +883,8 @@ struct BufferLoadToLocalOpConversion
         if (targetInfo.requiresAliasInfoForAsyncOps())
           AMD::addAsyncCopyAliasScope(bufferLoadToLds);
 
+        if (targetInfo.isCounterPaddingEnabled())
+          LLVM::AMD::addBalanceWaitsAttr(bufferLoadToLds);
         rewriter.setInsertionPointToStart(afterLoadBlock);
 
         if (hasOther) {
@@ -1034,6 +1036,10 @@ struct AsyncCopyGlobalToLocalOpConversion
         emitAsyncLoad(rewriter, loc, targetInfo, vecBits, srcElem, shmemAddr,
                       op.getCache(), multicastMask);
 
+        if (targetInfo.isCounterPaddingEnabled())
+          for (auto asyncLoad :
+               loadBlock->getOps<ROCDL::GlobalLoadAsyncLDSOp>())
+            LLVM::AMD::addBalanceWaitsAttr(asyncLoad);
         rewriter.setInsertionPointToStart(afterLoadBlock);
       }
 
