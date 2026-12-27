@@ -195,7 +195,7 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   // DCE would also erase intentionally dead consumers in test/debug IR.
   SmallVector<tt::DescriptorLoadOp> loads;
   funcOp.walk([&](tt::DescriptorLoadOp load) { loads.push_back(load); });
-  // [3.8-only] No partitions: nothing will consume NVWS loads, so keep tt loads.
+  // [3.8-only] No partitions: nothing consumes NVWS loads; keep tt loads.
   if (getNestedAsyncTaskIds(funcOp).empty())
     return success();
   DenseSet<Operation *> keptLoads;
