@@ -131,6 +131,26 @@ def TTNG_ClusterWaitOp : TTNG_Op<"cluster_wait", []> {
   let hasVerifier = 1;
 }
 
+def TTNG_ClusterReduceOp
+    : TTNG_Op<"cluster_reduce", [SingleBlock, IsolatedFromAbove,
+                                 MemoryEffects<[MemRead<SharedMemory>,
+                                                MemWrite<SharedMemory>]>]> {
+  let summary = "Reduce a CTA-local state across a physical CTA cluster";
+  let arguments = (ins Variadic<TT_Type>:$partials, I32Attr:$cluster_axis,
+      I32Attr:$group_size);
+  let results = (outs Variadic<TT_Type>:$results);
+  let regions = (region SizedRegion<1>:$combine_op);
+  let hasVerifier = 1;
+  let hasRegionVerifier = 1;
+}
+
+def TTNG_ClusterReduceReturnOp
+    : TTNG_Op<"cluster_reduce.return", [HasParent<"ClusterReduceOp">, Pure,
+                                        Terminator, ReturnLike]> {
+  let arguments = (ins Variadic<AnyType>:$results);
+  let assemblyFormat = "$results attr-dict `:` type($results)";
+}
+
 def TTNG_ClusterSize1DOp : TTNG_Op<"cluster_size_1d", [Pure]> {
   let summary = "Returns the number of CTAs in a cluster across all dimensions";
   let description = [{
