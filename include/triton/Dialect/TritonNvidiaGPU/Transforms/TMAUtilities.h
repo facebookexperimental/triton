@@ -20,6 +20,9 @@ triton::gpu::SharedEncodingTrait
 getEncodingFromDescriptor(Operation *op, RankedTensorType tensorType,
                           Value desc);
 
+// Bytes one TMA load writes per CTA (no FP6 padding on release/3.8.x).
+int64_t getDescriptorLoadBytes(triton::gpu::MemDescType memDescType);
+
 bool hasCGABroadcast(gpu::MemDescType memDescType);
 
 Value sextI16ToI32Indices(Value indices, OpBuilder &builder, Location loc);
