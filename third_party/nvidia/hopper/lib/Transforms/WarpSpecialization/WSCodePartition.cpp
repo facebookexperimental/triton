@@ -3694,24 +3694,9 @@ void insertAsyncComm(
                 funcOp.getContext(), masterChannel->relation.first,
                 WSBarrierAttr::kDirectionForward)
                 .build(funcOp.getContext());
-        // Move the completion barrier to the last MMA of a fused producer
-        // range. Only the fused-MMA shape this was designed for qualifies:
-        // both endpoints must be MMAv5 ops of this master channel, so they
-        // commit on the same *commChannel.producerBarrier, and they must sit
-        // in one block so "last in the range" is a well-defined position.
-        Operation *completionMmaOverride = nullptr;
-        if (addCompletionBarrier && tailProducer != headProducer &&
-            isa<ttng::MMAv5OpInterface>(headProducer) &&
-            isa<ttng::MMAv5OpInterface>(tailProducer)) {
-          assert(tailProducer->getBlock() == headProducer->getBlock() &&
-                 "fused MMA completion override expects both producers in one "
-                 "block");
-          completionMmaOverride = tailProducer;
-        }
         desyncMMAv5Op(builder, mmaOp, *commChannel.producerBarrier, bufferIdx,
                       phase, headConsumer, false, addCompletionBarrier,
-                      waitConstraints, /*releaseOnLastIterOnly=*/false,
-                      completionMmaOverride);
+                      waitConstraints);
       }
     }
     // Channel can have multiple consumers.
@@ -4933,15 +4918,7 @@ static void mergeDuplicateLocalAllocs(triton::FuncOp &funcOp) {
 // allocation) prevents the autoWS compiler from creating a
 // cross-partition channel for it.
 void removeRedundantTmemZeroStores(triton::FuncOp funcOp) {
-  DominanceInfo dominance(funcOp);
   auto isConstZeroTensor = [](Value v) -> bool {
-    // Hoisting can materialize an accumulator initializer in the default
-    // partition by converting the zero splat to the TMEM store's register
-    // layout.  Later cleanup can leave a chain of such conversions.  Every
-    // one of them preserves zero and must not hide it from this redundancy
-    // check, so walk the whole chain.
-    while (auto convert = v.getDefiningOp<ttg::ConvertLayoutOp>())
-      v = convert.getSrc();
     auto constOp = v.getDefiningOp<arith::ConstantOp>();
     if (!constOp)
       return false;
@@ -5031,20 +5008,9 @@ void removeRedundantTmemZeroStores(triton::FuncOp funcOp) {
           zeroStoreOp->getParentOfType<scf::ForOp>();
       if (!zeroStoreParentLoop)
         zeroStoreParentLoop = zeroStoreOp->getParentOfType<scf::WhileOp>();
-      bool commonOuterLoop =
-          zeroStoreParentLoop &&
+      if (zeroStoreParentLoop &&
           (zeroStoreParentLoop == mmaParentLoop.getOperation() ||
-           zeroStoreParentLoop->isProperAncestor(mmaParentLoop));
-      // The loop is known to run at least once from a tl.assume(hi > lo) on its
-      // bounds. Unlike a loop annotation, that binds to the loop's own bound
-      // SSA values, so it cannot be forwarded onto an inner loop nobody
-      // asserted.
-      bool knownNonEmpty =
-          triton::isLoopTripCountKnownPositive(mmaParentLoop, dominance);
-      bool dominatesKnownNonEmptyLoop =
-          knownNonEmpty &&
-          dominance.properlyDominates(zeroStoreOp, mmaParentLoop);
-      if (commonOuterLoop || dominatesKnownNonEmptyLoop) {
+           zeroStoreParentLoop->isProperAncestor(mmaParentLoop))) {
         LLVM_DEBUG({
           LDBG("Removing redundant TMEM zero-store for operand D: "
                << "MMA useAccumulator=false already handles zeroing");
@@ -5603,7 +5569,6 @@ void doCodePartition(triton::FuncOp funcOp, unsigned numBuffers) {
       mergedChannels.insert(ch);
     }
   }
-
   orderedChannels.erase(
       llvm::remove_if(orderedChannels,
                       [&](Channel *ch) { return mergedChannels.count(ch); }),
