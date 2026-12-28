@@ -23,16 +23,17 @@ namespace ttng = ::mlir::triton::nvidia_gpu;
 
 namespace mlir::triton::tlx {
 
-// Reuse the dialect's transpose inference so TLX propagation stays in sync
-// with verifier/type inference for padded, swizzled, and MMA shared layouts.
+// Reuse memdesc_trans's own inference so TLX propagation stays in sync with
+// the verifier, including subslices.
 static FailureOr<Attribute> inferTransEncoding(Attribute encoding,
-                                               ArrayRef<int64_t> shape,
+                                               ttg::MemDescType type,
                                                ArrayRef<int32_t> order,
                                                Location loc) {
   Dialect &dialect = encoding.getDialect();
   auto inferLayoutInterface =
       cast<::mlir::triton::DialectInferLayoutInterface>(&dialect);
   Attribute resultEncoding;
+  auto shape = ttg::getMemDescLayoutShape(type, encoding, order.size());
   if (failed(inferLayoutInterface->inferTransOpEncoding(encoding, shape, order,
                                                         resultEncoding, loc)))
     return failure();
@@ -136,11 +137,34 @@ void LayoutBackwardPropagation::visitWarpSpecRegionArgs(
   }
 }
 
+// A memdesc_reinterpret whose result layout is user pinned
+// (local_reinterpret with an explicit layout) is an independent view of the
+// same bytes when it changes rank, or when a shared-memory view changes
+// element bitwidth: NVMMA encodings bake in both, so its layout says
+// nothing about the source's, and the source's layout must not overwrite
+// the view or anything derived from it.
+static bool isPinnedIndependentView(Operation *op) {
+  auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
+  if (!reinterpret ||
+      !isa_and_nonnull<UserLayoutAttr>(reinterpret.getType().getEncoding()))
+    return false;
+  auto srcTy = cast<ttg::MemDescType>(reinterpret.getSrc().getType());
+  auto dstTy = reinterpret.getType();
+  if (srcTy.getRank() != dstTy.getRank())
+    return true;
+  return isa<ttg::SharedMemorySpaceAttr>(srcTy.getMemorySpace()) &&
+         srcTy.getElementType().isIntOrFloat() &&
+         dstTy.getElementType().isIntOrFloat() &&
+         srcTy.getElementType().getIntOrFloatBitWidth() !=
+             dstTy.getElementType().getIntOrFloatBitWidth();
+}
+
 LogicalResult LayoutBackwardPropagation::visitOperation(
     Operation *op, ArrayRef<LayoutEncodingLattice *> operands,
     ArrayRef<const LayoutEncodingLattice *> results) {
   LDBG("Visiting operation " << *op << "\n");
-  if (isa<tlx::ReleaseLayoutOp, tlx::LocalAliasOp>(op))
+  if (isa<tlx::ReleaseLayoutOp, tlx::LocalAliasOp>(op) ||
+      isPinnedIndependentView(op))
     return success();
 
   if (isa<RegionBranchOpInterface, ttg::WarpSpecializePartitionsOp>(op))
@@ -151,8 +175,16 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
   if (auto memDescTransOp = dyn_cast<ttg::MemDescTransOp>(op)) {
     auto resultLattice = results[0];
     LayoutEncoding resultLayoutEncoding = resultLattice->getValue();
-    if (!resultLayoutEncoding.isUninitialized()) {
-      Attribute resultEnc = resultLattice->getValue().getLayoutEncoding();
+    if (resultLayoutEncoding.isUnknown()) {
+      // Conflicting requirements widened the transposed view to unknown,
+      // whose encoding is null. Poison the source the same way so neither
+      // side gets retagged into a verifier-incompatible pair.
+      ChangeResult changed = operands[0]->meet(resultLayoutEncoding);
+      propagateIfChanged(operands[0], changed);
+      visitWarpSpecRegionArgs(op, memDescTransOp.getSrc(),
+                              resultLayoutEncoding);
+    } else if (!resultLayoutEncoding.isUninitialized()) {
+      Attribute resultEnc = resultLayoutEncoding.getLayoutEncoding();
       SmallVector<unsigned, 4> newOrder;
       llvm::transform(memDescTransOp.getOrder(), std::back_inserter(newOrder),
                       [](int32_t x) { return static_cast<unsigned>(x); });
@@ -172,7 +204,7 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
         auto resultType = cast<ttg::MemDescType>(memDescTransOp.getType());
         auto inverseOrder = invertPermutation(memDescTransOp.getOrder());
         FailureOr<Attribute> inferred = inferTransEncoding(
-            resultEnc, resultType.getShape(), inverseOrder, op->getLoc());
+            resultEnc, resultType, inverseOrder, op->getLoc());
         if (failed(inferred))
           return failure();
         srcEncoding = *inferred;
@@ -602,7 +634,8 @@ LogicalResult LayoutForwardPropagation::visitOperation(
   if (!isa<ttg::MemDescIndexOp, ttg::MemDescReinterpretOp,
            ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
            ttg::MemDescTransOp, ttg::MemDescReshapeOp, ttng::TMEMSubSliceOp,
-           ttg::LocalAllocOp, ttng::TMEMAllocOp>(op))
+           ttg::LocalAllocOp, ttng::TMEMAllocOp>(op) ||
+      isPinnedIndependentView(op))
     return success();
 
   for (const auto [operandIdx, operandLattice] : llvm::enumerate(operands)) {
@@ -617,9 +650,9 @@ LogicalResult LayoutForwardPropagation::visitOperation(
         // meeting it into the transposed view; copying the attribute verbatim
         // leaves verifier-incompatible memdesc_trans result types.
         auto srcTy = cast<ttg::MemDescType>(transOp.getSrc().getType());
-        FailureOr<Attribute> inferred = inferTransEncoding(
-            operandLayoutEncoding.getLayoutEncoding(), srcTy.getShape(),
-            transOp.getOrder(), op->getLoc());
+        FailureOr<Attribute> inferred =
+            inferTransEncoding(operandLayoutEncoding.getLayoutEncoding(), srcTy,
+                               transOp.getOrder(), op->getLoc());
         if (failed(inferred))
           return failure();
         operandLayoutEncoding = LayoutEncoding(*inferred);
