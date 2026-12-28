@@ -242,6 +242,26 @@ def test_require_layout_pin_modes_on_cdna4():
     assert "#tlx.user_layout" in hard.asm["ttir"]
 
 
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Need gfx950 (CDNA4)")
+def test_expand_dims_of_pinned_linear_layout():
+    """expand_dims of a value pinned to a plain (non-slice) linear layout."""
+    tile = tlx.layout(shape=((64, 8), (8, )), stride=((8, 512), (1, )))
+    replicated = tlx.layout(shape=((64, 8), (8, )), stride=((0, 0), (1, )))
+
+    @triton.jit
+    def kernel(X, Y, N: tl.constexpr, TILE: tl.constexpr, REPLICATED: tl.constexpr):
+        offsets = tlx.require_layout(tl.arange(0, 8)[:, None] * (N // 8) + tl.arange(0, N // 8)[None, :], TILE)
+        x = tl.load(X + offsets)
+        rows = tlx.require_layout(tl.sum(x * x, axis=1), REPLICATED)
+        tl.store(Y + offsets, x * tlx.release_layout(rows[:, None]))
+
+    x = torch.randn(4096, device=DEVICE, dtype=torch.float32)
+    y = torch.empty_like(x)
+    kernel[(1, )](x, y, 4096, tile, replicated, num_warps=8)
+    xr = x.view(8, 512)
+    torch.testing.assert_close(y.view(8, 512), xr * (xr * xr).sum(1, keepdim=True))
+
+
 @triton.jit
 def _wave_local_scratch_reuse_kernel(X, Y, valid_rows, iterations):
     # Flat offsets are row * 128 + col. The low six thread bits are lanes;

@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
@@ -129,9 +130,9 @@ FromCTALowering getFromCTALowering(Location loc,
   pred = b.and_(pred, b.icmp_eq(sourceCTA, b.i32_val(0)));
 
   if (supportsMBarrierMulticast)
-    return {pred, barrierPtr,
-            LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter, broadcastMask,
-                                                 ctaId)};
+    return {
+        pred, barrierPtr,
+        LLVM::NVIDIA::createMulticastMask(loc, rewriter, broadcastMask, ctaId)};
 
   Value peerOffset = b.i32_val(0);
   unsigned srcBit = 0;
@@ -686,7 +687,7 @@ struct ArriveBarrierOpConversion
         emitArrive(barrierPtr, fromCTAMulticastMask);
       } else if (op.isMulticast() && targetInfo->supportsMbarrierMulticast()) {
         int physicalNumCTAs = triton::gpu::lookupPhysicalNumCTAs(op);
-        Value mask = LLVM::NVIDIA::createTMAMulticastMask(
+        Value mask = LLVM::NVIDIA::createMulticastMask(
             loc, rewriter, static_cast<uint16_t>(op.getMulticastCTA()), Value(),
             physicalNumCTAs);
         emitArrive(barrierPtr, mask);

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+from contextlib import ExitStack
 import json
 import logging
 import os
@@ -19,6 +20,7 @@ from ..backends.compiler import BaseBackend, GPUTarget, Language
 from ..magnon.flags import apply_enabled as _compile_iq_apply_enabled, collect_enabled as _compile_iq_collect_enabled
 from ..runtime.autotuner import OutOfResources
 from ..runtime.cache import (
+    FileCacheManager,
     get_cache_key,
     get_cache_manager,
     get_dump_manager,
@@ -289,6 +291,11 @@ def _replace_ptx_line_info(ptx_text: str, ptx_file_path: str) -> str:
 
 
 def compile(src, target=None, options=None, _env_vars=None):
+    with ExitStack() as build_stack:
+        return _compile(src, target, options, _env_vars, build_stack)
+
+
+def _compile(src, target, options, _env_vars, build_stack):
     compilation_listener = knobs.compilation.listener
     if compilation_listener:
         timer = CompileTimer()
@@ -358,7 +365,15 @@ def compile(src, target=None, options=None, _env_vars=None):
     metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
     metadata_path = metadata_group.get(metadata_filename)
     always_compile = knobs.compilation.always_compile
+    if (metadata_path is None and not always_compile and type(fn_cache_manager) is FileCacheManager
+            and not enable_override and not enable_ir_dump and knobs.runtime.add_stages_inspection_hook is None):
+        # Concurrent JIT callers can miss the same group before its owner has
+        # published it. Recheck the exact group once the builder releases it.
+        build_stack.enter_context(fn_cache_manager._lock_compile(metadata_filename))
+        metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
+        metadata_path = metadata_group.get(metadata_filename)
     if not always_compile and metadata_path is not None:
+        build_stack.close()
         # cache hit!
         res = _maybe_apply_compile_iq(CompiledKernel(src, metadata_group, hash))
         if compilation_listener:
@@ -471,6 +486,7 @@ def compile(src, target=None, options=None, _env_vars=None):
         launcher_src_filename = f"{file_name}.launcher_src"
         metadata_group[launcher_src_filename] = fn_cache_manager.put(launcher_src, launcher_src_filename, binary=False)
     fn_cache_manager.put_group(metadata_filename, metadata_group)
+    build_stack.close()
 
     # notify any listener
     if compilation_listener:
