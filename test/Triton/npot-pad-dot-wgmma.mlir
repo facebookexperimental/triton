@@ -52,6 +52,32 @@ tt.func @dot_128x136_padded_registers_exceed_budget(%pb: !tt.ptr<f16>) {
 
 // -----
 
+// The K loop copies exact B asynchronously, but its addresses, one per
+// access, still exceed the 4-warp budget, so the vector accesses pad.
+// CHECK-LABEL: @dot_128x240_k16_exact_addresses_exceed_budget
+// CHECK: tt.dot {{.*}} -> tensor<128x256xf32>
+// W4: :[[@LINE+13]]:{{[0-9]+}}: remark: NPOT loads and stores pad: exact takes 1920 vector accesses, padded 512
+tt.func @dot_128x240_k16_exact_addresses_exceed_budget(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %nk: i32) {
+  %a = arith.constant dense<1.0> : tensor<128x16xf16>
+  %n = tt.make_range {end = 240 : i32, start = 0 : i32} : tensor<240xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<240xi32> -> tensor<1x240xi32>
+  %off = tt.broadcast %n1 : tensor<1x240xi32> -> tensor<16x240xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<16x240x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<16x240x!tt.ptr<f16>>, tensor<16x240xi32>
+  %c = arith.constant dense<0.0> : tensor<128x240xf32>
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %r = scf.for %k = %c0 to %nk step %c1 iter_args(%acc = %c) -> (tensor<128x240xf32>) : i32 {
+    // expected-remark @+1 {{NPOT loads and stores pad: exact takes 3840 vector accesses, padded 512}}
+    %b = tt.load %ptr : tensor<16x240x!tt.ptr<f16>>
+    %d = tt.dot %a, %b, %acc : tensor<128x16xf16> * tensor<16x240xf16> -> tensor<128x240xf32>
+    scf.yield %d : tensor<128x240xf32>
+  }
+  tt.return
+}
+
+// -----
+
 // The 8-wide-vector control: staged, padded B fits the budget.
 // CHECK-LABEL: @dot_64x152_k32_padded_vector_fits
 // CHECK: tt.dot {{.*}} -> tensor<64x256xf32>
@@ -73,10 +99,9 @@ tt.func @dot_64x152_k32_padded_vector_fits(%pb: !tt.ptr<f16> {tt.divisibility = 
 // -----
 
 // A mask of constancy 1 along N makes padded B's loads scalar, and their
-// staging exceeds the budget, so only the vector accesses pad it.
+// staging exceeds the budget.
 // CHECK-LABEL: @dot_64x152_k32_padded_scalar_staging_exceeds_budget
-// CHECK: tt.dot {{.*}} -> tensor<64x256xf32>
-// W4: remark: NPOT loads and stores pad: exact takes 2432 vector accesses, padded 1024
+// CHECK: tt.dot {{.*}} -> tensor<64x152xf32>
 tt.func @dot_64x152_k32_padded_scalar_staging_exceeds_budget(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %bound: i32) {
   %a = arith.constant dense<1.0> : tensor<64x32xf16>
   %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
@@ -136,6 +161,30 @@ tt.func @dot_64x152_k128_padded_staging_exceeds_budget(%pb: !tt.ptr<f16> {tt.div
   %c = arith.constant dense<0.0> : tensor<64x152xf32>
   // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 8 on dim 1, whose power-of-two part is 8}}
   %d = tt.dot %a, %b, %c : tensor<64x128xf16> * tensor<128x152xf16> -> tensor<64x152xf32>
+  tt.return
+}
+
+// -----
+
+// Only padding the 128x152 dot exceeds the budget, but the 256x152 dot on
+// the same B exceeds it exact too, so the vector accesses pad.
+// CHECK-LABEL: @dot_128x152_with_256x152_exact_exceeds_budget
+// CHECK-COUNT-2: tt.dot {{.*}}x256xf32>
+// W4: remark: NPOT loads and stores pad: exact takes 2432 vector accesses, padded 512
+tt.func @dot_128x152_with_256x152_exact_exceeds_budget(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+  %a = arith.constant dense<1.0> : tensor<128x16xf16>
+  %a2 = arith.constant dense<1.0> : tensor<256x16xf16>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %off = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<16x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<16x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<16x152x!tt.ptr<f16>>, tensor<16x152xi32>
+  %b = tt.load %ptr : tensor<16x152x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<128x152xf32>
+  %c2 = arith.constant dense<0.0> : tensor<256x152xf32>
+  // expected-remark @+1 {{NPOT WGMMA INTERLEAVE B pads because the padded tile fits the register budget}}
+  %d = tt.dot %a, %b, %c : tensor<128x16xf16> * tensor<16x152xf16> -> tensor<128x152xf32>
+  %d2 = tt.dot %a2, %b, %c2 : tensor<256x16xf16> * tensor<16x152xf16> -> tensor<256x152xf32>
   tt.return
 }
 

@@ -447,6 +447,16 @@ getNpotDotSlowReason(Operation *dot, ArrayRef<NpotDotOperandAccess> operands,
   return std::nullopt;
 }
 
+bool npotDotExceedsRegisterBudget(Operation *dot, bool padded, int numWarps,
+                                  int numStages, bool useAsyncCopy,
+                                  ModuleAxisInfoAnalysis &axisInfo,
+                                  StringRef target) {
+  if (auto *legality = lookupNpotTargetLegality(dot->getContext(), target))
+    return legality->dotExceedsRegisterBudget(dot, padded, numWarps, numStages,
+                                              useAsyncCopy, axisInfo, target);
+  return false;
+}
+
 StringRef getModuleTarget(Operation *op) {
   auto mod = op->getParentOfType<ModuleOp>();
   auto target = mod ? mod->getAttrOfType<StringAttr>("ttg.target") : nullptr;

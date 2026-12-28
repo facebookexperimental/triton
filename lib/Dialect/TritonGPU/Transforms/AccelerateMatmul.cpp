@@ -18,6 +18,7 @@
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/Transforms/CoalesceUtils.h"
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
 #include "triton/Dialect/TritonGPU/Transforms/DescriptorMemoryLayouts.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -615,13 +616,17 @@ static SmallVector<int64_t> getDotShapePerCTA(RankedTensorType type) {
 // wgmma reads A and B from shared memory, so a thread holds the accumulator,
 // one 64-bit address per global access of A and B, and the loaded elements of
 // an operand whose load is not an async copy, in the layout Coalesce gives it.
-static bool fitsMmaV3Registers(DotOp dot, int numWarps, int computeCapability,
-                               int numStages, bool useAsyncCopy,
+static bool fitsMmaV3Registers(DotOp dot, bool padded, int numWarps,
+                               int computeCapability, int numStages,
+                               bool useAsyncCopy,
                                ModuleAxisInfoAnalysis &axisInfo) {
   int threadsPerWarp =
       TritonGPUDialect::getThreadsPerWarp(dot->getParentOfType<ModuleOp>());
   int threads = numWarps * threadsPerWarp;
-  SmallVector<int64_t> shape = getNpotPow2AllocShape(dot.getType().getShape());
+  auto tile = [&](ArrayRef<int64_t> shape) {
+    return padded ? getNpotPow2AllocShape(shape) : to_vector(shape);
+  };
+  SmallVector<int64_t> shape = tile(dot.getType().getShape());
   int64_t bits = product(shape) * dot.getType().getElementTypeBitWidth();
   for (Value operand : {dot.getA(), dot.getB()}) {
     if (auto trans = operand.getDefiningOp<TransOp>())
@@ -633,10 +638,19 @@ static bool fitsMmaV3Registers(DotOp dot, int numWarps, int computeCapability,
     if (!info)
       continue;
     SmallVector<unsigned> order = getOrderFromContiguity(info->getContiguity());
-    SmallVector<int64_t> loadShape = getNpotPow2AllocShape(type.getShape());
+    SmallVector<int64_t> loadShape = tile(type.getShape());
     int64_t elements = llvm::divideCeil(product(loadShape), threads);
     unsigned vector =
         getAxisInfoVector(*info, type, loadShape, order[0], threads);
+    FailureOr<LinearEncodingAttr> mixedRadix = failure();
+    if (!padded)
+      mixedRadix = buildCoalescedMixedRadixEncoding(axisInfo, load, numWarps,
+                                                    threadsPerWarp);
+    if (succeeded(mixedRadix)) {
+      elements = mixedRadix->getLinearLayout().getInDimSize(
+          StringAttr::get(dot.getContext(), "register"));
+      vector = std::min(vector, mixedRadix->getContigPerThread()[order[0]]);
+    }
     if (Value mask = load.getMask())
       vector = std::min(vector, axisInfo.getMaskAlignment(mask, order[0]));
     bool async = getNpotAsyncCopyStages(load, numStages, useAsyncCopy) &&
@@ -1841,8 +1855,8 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps,
       !isa_and_nonnull<DescriptorLoadLikeOpInterface>(
           dot.getB().getDefiningOp())) {
     ModuleAxisInfoAnalysis axisInfo(dot->getParentOfType<ModuleOp>());
-    if (fitsMmaV3Registers(dot, numWarps, computeCapability, numStages,
-                           useAsyncCopy, axisInfo))
+    if (fitsMmaV3Registers(dot, /*padded=*/true, numWarps, computeCapability,
+                           numStages, useAsyncCopy, axisInfo))
       return "NPOT WGMMA INTERLEAVE B pads because the padded tile fits the "
              "register budget";
   }
@@ -2020,6 +2034,21 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
       return getTcgen05ScaledUnsupportedReason(scaled, computeCapability,
                                                numWarps);
     return ("NPOT dot is not yet supported on " + target).str();
+  }
+  // Only wgmma has a register model here.
+  bool dotExceedsRegisterBudget(Operation *op, bool padded, int numWarps,
+                                int numStages, bool useAsyncCopy,
+                                ModuleAxisInfoAnalysis &axisInfo,
+                                StringRef target) const override {
+    auto dot = dyn_cast<DotOp>(op);
+    int computeCapability = 0;
+    target.split(':').second.getAsInteger(10, computeCapability);
+    return dot &&
+           getMMAVersionsSupported(computeCapability, dot) ==
+               SmallVector<int>{3, 2} &&
+           supportMMA(dot, 3, numWarps) &&
+           !fitsMmaV3Registers(dot, padded, numWarps, computeCapability,
+                               numStages, useAsyncCopy, axisInfo);
   }
   std::optional<std::string>
   getAsyncCopyUnsupportedReason(Operation *, const LinearLayout &,

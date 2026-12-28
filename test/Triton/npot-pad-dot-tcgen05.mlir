@@ -223,6 +223,32 @@ tt.func @dot_f16_48x96(%pd: !tt.ptr<f32>) {
 
 // -----
 
+// tcgen05 accumulates in tensor memory, so the vector accesses pad a dot whose
+// wgmma padded accumulator would exceed the register budget.
+// CHECK-LABEL: @dot_f16_128x152_load_vector_accesses
+// CHECK: tt.dot {{.*}} -> tensor<128x256xf32>
+tt.func @dot_f16_128x152_load_vector_accesses(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+  %a = arith.constant dense<1.0> : tensor<128x16xf16>
+  %k = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  %k1 = tt.expand_dims %k {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %stride = arith.constant dense<152> : tensor<16x1xi32>
+  %row = arith.muli %k1, %stride : tensor<16x1xi32>
+  %rowb = tt.broadcast %row : tensor<16x1xi32> -> tensor<16x152xi32>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %nb = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<16x152xi32>
+  %off = arith.addi %rowb, %nb : tensor<16x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<16x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<16x152x!tt.ptr<f16>>, tensor<16x152xi32>
+  // expected-remark @+1 {{NPOT loads and stores pad: exact takes 2432 vector accesses, padded 512}}
+  %b = tt.load %ptr : tensor<16x152x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<128x152xf32>
+  %d = tt.dot %a, %b, %c : tensor<128x16xf16> * tensor<16x152xf16> -> tensor<128x152xf32>
+  tt.return
+}
+
+// -----
+
 // CHECK-LABEL: @dot_f16_k24
 // CHECK: tt.dot {{.*}} : tensor<128x32xf16> * tensor<32x128xf16> -> tensor<128x128xf32>
 tt.func @dot_f16_k24(%pa: !tt.ptr<f16>, %pd: !tt.ptr<f32>) {
