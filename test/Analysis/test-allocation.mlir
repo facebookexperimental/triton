@@ -350,6 +350,880 @@ tt.func @scratch() {
   tt.return
 }
 
+// A copy that no wait retires is still writing its slot: scratch after it
+// must not reuse the buffer.
+// expected-remark @below {{async_copy_not_retired}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_not_retired(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A wait that leaves one group outstanding does not retire the copy.
+// expected-remark @below {{async_copy_partial_wait}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_partial_wait(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %wait = ttg.async_wait {num = 1 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// After `async_wait {num = 0}` the buffer is free again.
+// expected-remark @below {{async_copy_retired}}
+// expected-remark @below {{size = 1024}}
+tt.func @async_copy_retired(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %wait = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A loop's last refill is retired by the wait after the loop, not by the wait
+// at the top of the loop body.
+// expected-remark @below {{async_copy_loop_refill}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_loop_refill(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>, %cond : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  scf.for %iv = %lb to %ub step %step {
+    %w = ttg.async_wait {num = 0 : i32}
+    %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %group = ttg.async_commit_group tokens %copy
+  }
+  // A wait that may not run does not retire it either.
+  scf.if %cond {
+    %w = ttg.async_wait {num = 0 : i32}
+  }
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %wait = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Final allocation sees CFG after SCF lowering: a wait in the loop's exit
+// block retires the copies made in its body.
+// expected-remark @below {{async_copy_cfg_loop}}
+// expected-remark @below {{size = 1024}}
+tt.func @async_copy_cfg_loop(%A : !tt.ptr<f16>, %n : i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  cf.br ^loop(%c0 : i32)
+^loop(%i : i32):
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %next = arith.addi %i, %c1 : i32
+  %again = arith.cmpi slt, %next, %n : i32
+  cf.cond_br %again, ^loop(%next : i32), ^exit
+^exit:
+  %wait = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A wait on only one of two paths out of the copy does not retire it.
+// expected-remark @below {{async_copy_cfg_one_path}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_cfg_one_path(%A : !tt.ptr<f16>, %cond : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  cf.cond_br %cond, ^wait, ^join
+^wait:
+  %w = ttg.async_wait {num = 0 : i32}
+  cf.br ^join
+^join:
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A wait that leaves N groups outstanding retires a copy whose group is
+// followed by at least N committed groups.
+// expected-remark @below {{async_copy_counted_wait}}
+// expected-remark @below {{size = 1024}}
+tt.func @async_copy_counted_wait(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %empty = ttg.async_commit_group
+  %wait = ttg.async_wait {num = 1 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A wait does not cover a copy whose group is committed after it.
+// expected-remark @below {{async_copy_committed_after_wait}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_committed_after_wait(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %wait = ttg.async_wait {num = 0 : i32}
+  %group = ttg.async_commit_group tokens %copy
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Naming the copy's token doesn't commit it. Lowering ignores the token, and
+// a group wait covers committed groups only.
+// expected-remark @below {{async_copy_wait_names_token}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_wait_names_token(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %wait = ttg.async_wait %copy {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A copy issued under a branch and committed after the join is retired by a
+// later wait.
+// expected-remark @below {{async_copy_cfg_commit_after_join}}
+// expected-remark @below {{size = 1024}}
+tt.func @async_copy_cfg_commit_after_join(%A : !tt.ptr<f16>, %cond : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  cf.cond_br %cond, ^copy, ^join
+^copy:
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  cf.br ^join
+^join:
+  %group = ttg.async_commit_group
+  %wait = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Identical-block merging in the inliner puts the shared wait block before
+// scratch that runs before it on one path, so the wait's operation ID can't
+// end the interval. The scratch after the wait may reuse the buffer.
+// expected-remark @below {{async_copy_merged_wait_block}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_merged_wait_block(%A : !tt.ptr<f16>, %cond : i1, %cond2 : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  cf.cond_br %cond, ^wait, ^branch
+^wait:
+  %w = ttg.async_wait {num = 0 : i32}
+  cf.br ^done
+^branch:
+  cf.cond_br %cond2, ^wait, ^scratch
+^scratch:
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  cf.br ^wait
+^done:
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Scratch at the top of a loop body runs again after the copy at the end of
+// the body, even though its ID is below the allocation's.
+// expected-remark @below {{async_copy_loop_scratch_before_alloc}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_loop_scratch_before_alloc(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  scf.for %iv = %lb to %ub step %step {
+    // expected-remark @below {{scratch offset = 1024, size = 128}}
+    %b = "tt.reduce" (%cst0) ({
+    ^bb0(%arg0: f16, %arg1: f16):
+      %add = arith.addf %arg0, %arg1 : f16
+      tt.reduce.return %add : f16
+    }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+    // expected-remark @below {{offset = 0, size = 1024}}
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %group = ttg.async_commit_group tokens %copy
+  }
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A commit on only one path to the join leaves the copy uncommitted on the
+// other, so the draining wait doesn't retire it.
+// expected-remark @below {{async_copy_commit_on_one_path}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_commit_on_one_path(%A : !tt.ptr<f16>, %cond : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  cf.cond_br %cond, ^commit, ^join
+^commit:
+  %group = ttg.async_commit_group tokens %copy
+  cf.br ^join
+^join:
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A token wait in another block retires the copy through its group count,
+// because every path from the copy commits it first.
+// expected-remark @below {{async_copy_cross_block_token_wait}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_cross_block_token_wait(%A : !tt.ptr<f16>, %cond : i1) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  cf.cond_br %cond, ^left, ^join
+^left:
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  cf.br ^join
+^join:
+  %w = ttg.async_wait %group {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// The commit is inside a CFG cycle: the scratch above it in the body is
+// covered, and the wait at the exit still retires the copy.
+// expected-remark @below {{async_copy_commit_in_cycle}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_commit_in_cycle(%A : !tt.ptr<f16>, %n : i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  cf.br ^loop(%c0 : i32)
+^loop(%i : i32):
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %group = ttg.async_commit_group
+  %next = arith.addi %i, %c1 : i32
+  %again = arith.cmpi slt, %next, %n : i32
+  cf.cond_br %again, ^loop(%next : i32), ^exit
+^exit:
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Two copies into one ring: the counted wait retires only the first, so the
+// second copy keeps the buffer until the draining wait.
+// expected-remark @below {{async_copy_twice_late_retirement}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_twice_late_retirement(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy1 = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %g1 = ttg.async_commit_group tokens %copy1
+  %copy2 = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %g2 = ttg.async_commit_group tokens %copy2
+  %w1 = ttg.async_wait {num = 1 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w0 = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// AMD buffer loads are the default form of this copy on CDNA3/CDNA4, and
+// they complete through the same commit groups.
+// expected-remark @below {{async_copy_buffer_load_to_local}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_buffer_load_to_local(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %offsets = arith.constant dense<0> : tensor<16x16xi32, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = amdg.buffer_load_to_local %A[%offsets] into %slot : !tt.ptr<f16>[tensor<16x16xi32, #AL>] -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// CDNA5 replaces the group wait with an instruction count and keeps the
+// group count as an attribute. One committed group doesn't satisfy a wait
+// that allows one to remain; a second commit does.
+// expected-remark @below {{async_copy_amdg_counted_wait}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_amdg_counted_wait(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %w1 = amdg.async_wait {"ttg.num_commit_groups" = 1 : i32, num_inst = 2 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %empty = ttg.async_commit_group
+  %w2 = amdg.async_wait {"ttg.num_commit_groups" = 1 : i32, num_inst = 2 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// An instruction-counted wait down to zero retires an uncommitted copy.
+// expected-remark @below {{async_copy_amdg_num_inst_zero}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_amdg_num_inst_zero(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = amdg.async_wait {num_inst = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A CDNA5 token wait takes its instruction count from its token. Waiting
+// on a group closed before the copy leaves the copy outstanding, whatever
+// the preserved group count says.
+// expected-remark @below {{async_copy_amdg_wait_on_old_group}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_amdg_wait_on_old_group(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %old = ttg.async_commit_group
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %w = amdg.async_wait %old {"ttg.num_commit_groups" = 0 : i32, num_inst = 2 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A CDNA5 wait on the copy's own group retires it while the newer copy in
+// the other buffer stays outstanding.
+// expected-remark @below {{async_copy_amdg_token_wait}}
+// expected-remark @below {{size = 2048}}
+tt.func @async_copy_amdg_token_wait(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // expected-remark @below {{offset = 1024, size = 1024}}
+  %other_alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %other = ttg.memdesc_index %other_alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %copy2 = ttg.async_copy_global_to_local %a_ptr, %other : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group2 = ttg.async_commit_group tokens %copy2
+  %w = amdg.async_wait %group {"ttg.num_commit_groups" = 0 : i32, num_inst = 2 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Copies in noinline callees reach the caller through a summary, whether
+// the destination belongs to the caller or to the callee.
+// expected-remark @below {{async_copy_into}}
+// expected-remark @below {{size = 0}}
+tt.func private @async_copy_into(%A : !tt.ptr<f16>, %slot : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) attributes {noinline} {
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  tt.return
+}
+// expected-remark @below {{async_copy_into_uncommitted}}
+// expected-remark @below {{size = 0}}
+tt.func private @async_copy_into_uncommitted(%A : !tt.ptr<f16>, %slot : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) attributes {noinline} {
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.return
+}
+// expected-remark @below {{async_copy_callee_local}}
+// expected-remark @below {{size = 1024}}
+tt.func private @async_copy_callee_local(%A : !tt.ptr<f16>) attributes {noinline} {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  tt.return
+}
+// expected-remark @below {{async_copy_and_wait}}
+// expected-remark @below {{size = 0}}
+tt.func private @async_copy_and_wait(%A : !tt.ptr<f16>, %slot : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) attributes {noinline} {
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  %w = ttg.async_wait {num = 0 : i32}
+  tt.return
+}
+// expected-remark @below {{async_copy_into_forward}}
+// expected-remark @below {{size = 0}}
+tt.func private @async_copy_into_forward(%A : !tt.ptr<f16>, %slot : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) attributes {noinline} {
+  tt.call @async_copy_into(%A, %slot) : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  tt.return
+}
+
+// The helper commits a copy into the caller's slot and doesn't wait, so
+// the caller's scratch stays out until the caller waits.
+// expected-remark @below {{async_copy_call_caller_buffer}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_call_caller_buffer(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.call @async_copy_into(%A, %slot) : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// The helper doesn't commit its copy, so the caller's first draining wait
+// can't retire it. Committing in the caller and waiting again does.
+// expected-remark @below {{async_copy_call_uncommitted}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_call_uncommitted(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.call @async_copy_into_uncommitted(%A, %slot) : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %g = ttg.async_commit_group
+  %w2 = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A callee-local allocation lives in the call's virtual buffer, which has
+// to stay allocated past the call until a wait retires the copy.
+// expected-remark @below {{async_copy_call_local_buffer}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_call_local_buffer(%A : !tt.ptr<f16>) {
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  // expected-remark @below {{virtual offset = 0, size = 1024}}
+  tt.call @async_copy_callee_local(%A) : (!tt.ptr<f16>) -> ()
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A helper that waits for its own copy leaves nothing outstanding.
+// expected-remark @below {{async_copy_call_retired_in_callee}}
+// expected-remark @below {{size = 1024}}
+tt.func @async_copy_call_retired_in_callee(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.call @async_copy_and_wait(%A, %slot) : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// The summary follows calls, so a forwarding helper doesn't hide the copy.
+// expected-remark @below {{async_copy_call_transitive}}
+// expected-remark @below {{size = 1152}}
+tt.func @async_copy_call_transitive(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  tt.call @async_copy_into_forward(%A, %slot) : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// Only the default warps run the wait after a warp_specialize, so it
+// doesn't retire a copy a worker partition issued.
+// expected-remark @below {{async_copy_worker_partition}}
+// expected-remark @below {{scratch offset = 1152, size = 4}}
+// expected-remark @below {{size = 1156}}
+tt.func @async_copy_worker_partition(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  // expected-remark @below {{scratch offset = 1024, size = 24}}
+  ttg.warp_specialize(%A, %slot)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%pA: !tt.ptr<f16>, %pslot: !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) num_warps(4) {
+    %p_ptr = tt.splat %pA : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+    %copy = ttg.async_copy_global_to_local %p_ptr, %pslot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %group = ttg.async_commit_group tokens %copy
+    ttg.warp_return
+  } : (!tt.ptr<f16>, !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>) -> ()
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A copy in the default region is different: the same warps continue past
+// the operation, and their wait retires it.
+// expected-remark @below {{async_copy_default_region}}
+// expected-remark @below {{scratch offset = 1152, size = 1}}
+// expected-remark @below {{size = 1153}}
+tt.func @async_copy_default_region(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  ttg.warp_specialize()
+  default {
+    %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+    %group = ttg.async_commit_group tokens %copy
+    ttg.warp_yield
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
+  } : () -> ()
+  // expected-remark @below {{scratch offset = 1024, size = 128}}
+  %b = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  %w = ttg.async_wait {num = 0 : i32}
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
+// A partition runs beside the default region, so its scratch may execute
+// before the default region's wait and can't reuse the destination.
+// expected-remark @below {{async_copy_concurrent_partition_scratch}}
+// expected-remark @below {{scratch offset = 1152, size = 4}}
+// expected-remark @below {{size = 1156}}
+tt.func @async_copy_concurrent_partition_scratch(%A : !tt.ptr<f16>) {
+  %c1 = arith.constant 1 : i32
+  %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+  %a_ptr = tt.splat %A : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #AL>
+  // expected-remark @below {{offset = 0, size = 1024}}
+  %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %slot = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %copy = ttg.async_copy_global_to_local %a_ptr, %slot : tensor<16x16x!tt.ptr<f16>, #AL> -> !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  ttg.warp_specialize()
+  default {
+    %w = ttg.async_wait {num = 0 : i32}
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    %pcst = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #AL>
+    // expected-remark @below {{scratch offset = 1024, size = 128}}
+    %b = "tt.reduce" (%pcst) ({
+    ^bb0(%arg0: f16, %arg1: f16):
+      %add = arith.addf %arg0, %arg1 : f16
+      tt.reduce.return %add : f16
+    }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+    ttg.warp_return
+  } : () -> ()
+  // expected-remark @below {{scratch offset = 0, size = 128}}
+  %c = "tt.reduce" (%cst0) ({
+  ^bb0(%arg0: f16, %arg1: f16):
+    %add = arith.addf %arg0, %arg1 : f16
+    tt.reduce.return %add : f16
+  }) {axis = 0 : i32} : (tensor<16x16xf16, #AL>) -> tensor<16xf16, #sliceAd0>
+  tt.return
+}
+
 // expected-remark @below {{trans}}
 // expected-remark @below {{size = 1024}}
 tt.func @trans(%A : !tt.ptr<f16>) {
