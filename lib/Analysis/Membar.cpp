@@ -833,6 +833,14 @@ bool storesEachAddressFromOneThread(RankedTensorType srcTy) {
       .isInjective();
 }
 
+bool isKernelOrWarpSpecializedRegion(Region *region) {
+  Operation *parent = region->getParentOp();
+  if (auto func = dyn_cast<FunctionOpInterface>(parent))
+    return triton::isKernel(func);
+  return isa<triton::gpu::WarpSpecializeOp,
+             triton::gpu::WarpSpecializePartitionsOp>(parent);
+}
+
 // Whether `before` and `after` are two executions of one register-to-shared
 // store into a view that is fixed for the whole kernel or warp-specialized
 // region. When the stored layout gives each element to one thread, every
@@ -855,11 +863,7 @@ bool isRepeatedLocalStore(Operation *before, Operation *after,
   if (!def || def->getParentRegion() != region ||
       def->getBlock() != &region->front())
     return false;
-  Operation *parent = region->getParentOp();
-  if (auto func = dyn_cast<FunctionOpInterface>(parent))
-    return triton::isKernel(func);
-  return isa<triton::gpu::WarpSpecializeOp,
-             triton::gpu::WarpSpecializePartitionsOp>(parent);
+  return isKernelOrWarpSpecializedRegion(region);
 }
 
 // Whether `view` is computed once, in the entry block of a kernel or
@@ -873,11 +877,7 @@ bool isViewFixedForRegionOf(Value view, Operation *user) {
   if (def->getBlock() != &region->front() ||
       !region->isAncestor(user->getParentRegion()))
     return false;
-  Operation *parent = region->getParentOp();
-  if (auto func = dyn_cast<FunctionOpInterface>(parent))
-    return triton::isKernel(func);
-  return isa<triton::gpu::WarpSpecializeOp,
-             triton::gpu::WarpSpecializePartitionsOp>(parent);
+  return isKernelOrWarpSpecializedRegion(region);
 }
 
 // Whether `after` is a remote store (st.async) of the value that a local or
@@ -914,6 +914,260 @@ bool isRemoteStoreFromSameThreads(Operation *before, Operation *after,
   return dst == remote.getDst() && src == remote.getSrc() &&
          isViewFixedForRegionOf(dst, before) &&
          isViewFixedForRegionOf(dst, after);
+}
+
+// The opt-in same-thread read-modify-write elision is off unless a kernel
+// asks for it by name. The rules above only see a view computed in an entry
+// block, so a store under a stage index or at a fixed dynamic offset keeps
+// its barriers even when one thread owns every address it touches. The
+// predicates below are deliberately narrower than "same view, same layout",
+// because the pending operation can come from another iteration of a loop.
+//
+// Two executions only avoid a rendezvous when every address they can both
+// touch belongs to the same thread in both. A view that merely keeps its SSA
+// identity does not give that: a dynamic subslice whose base advances by half
+// a tile overlaps its previous execution with the elements shifted onto
+// other threads. isStableView therefore admits a view only when its address
+// is fixed for the region, apart from a stage index, where two executions
+// either pick the same stage or pick stages that do not overlap at all.
+
+bool isScalarFixedForRegion(Value value, Region *region, int depth = 0) {
+  if (depth > 16)
+    return false;
+  if (auto arg = dyn_cast<BlockArgument>(value)) {
+    Region *owner = arg.getOwner()->getParent();
+    if (arg.getOwner() != &owner->front())
+      return false; // A loop-carried value, not a region argument.
+    if (owner == region &&
+        isa<triton::gpu::WarpSpecializePartitionsOp>(owner->getParentOp()))
+      return true;
+    // A kernel argument, seen from the kernel or its default region.
+    auto func = dyn_cast<FunctionOpInterface>(owner->getParentOp());
+    return func && triton::isKernel(func) && owner->isAncestor(region);
+  }
+  Operation *def = value.getDefiningOp();
+  if (!def)
+    return false;
+  if (def->hasTrait<OpTrait::ConstantLike>())
+    return true;
+  Region *defRegion = def->getParentRegion();
+  if (def->getBlock() == &defRegion->front() && defRegion->isAncestor(region) &&
+      isKernelOrWarpSpecializedRegion(defRegion))
+    return true;
+  if (isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::AndIOp,
+          arith::OrIOp, arith::XOrIOp, arith::ShLIOp, arith::ShRUIOp,
+          arith::ShRSIOp, arith::DivSIOp, arith::DivUIOp, arith::RemSIOp,
+          arith::RemUIOp, arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
+          arith::IndexCastOp>(def))
+    return llvm::all_of(def->getOperands(), [&](Value operand) {
+      return isScalarFixedForRegion(operand, region, depth + 1);
+    });
+  return false;
+}
+
+// Whether a varying memdesc_index picks whole stages of its source. The
+// lowering advances the base by one stage's allocation elements, so with
+// the shapes below an in-bounds index either repeats a stage or lands in a
+// stage that shares no bytes with it. Padded encodings are left out, since
+// their stage stride is not the stage size, and so are partitioned ones and
+// the 1D form that keeps its rank.
+bool isStageIndex(triton::gpu::MemDescIndexOp index) {
+  auto parentTy = index.getSrc().getType();
+  auto stageTy = index.getType();
+  auto encoding = parentTy.getEncoding();
+  auto layout = dyn_cast<triton::gpu::LayoutEncodingTrait>(encoding);
+  if (!layout || isa<triton::gpu::PartitionedSharedEncodingAttr>(encoding) ||
+      triton::gpu::isPaddedEncoding(encoding) ||
+      !isa<triton::gpu::SharedMemorySpaceAttr>(parentTy.getMemorySpace()) ||
+      parentTy.getRank() != stageTy.getRank() + 1 ||
+      layout.getRank() != stageTy.getRank() ||
+      parentTy.getShape().front() <= 0 ||
+      parentTy.getShape() != parentTy.getAllocShape() ||
+      stageTy.getShape() != stageTy.getAllocShape() ||
+      parentTy.getShape().drop_front() != stageTy.getShape() ||
+      encoding != stageTy.getEncoding())
+    return false;
+  int64_t parentElems =
+      triton::gpu::getAllocationElems(encoding, parentTy.getAllocShape());
+  int64_t stageElems =
+      triton::gpu::getAllocationElems(encoding, stageTy.getAllocShape());
+  return stageElems > 0 &&
+         parentElems == stageElems * parentTy.getShape().front();
+}
+
+bool isStableView(Value view, Region *region, int depth = 0) {
+  if (depth > 16)
+    return false;
+  auto ty = dyn_cast<triton::gpu::MemDescType>(view.getType());
+  if (!ty || !isa<triton::gpu::SharedMemorySpaceAttr>(ty.getMemorySpace()))
+    return false;
+  if (auto arg = dyn_cast<BlockArgument>(view))
+    // A partition capture. Launching the partitions and returning from one
+    // both synchronize, so the capture only has to hold still for this
+    // execution of the partition.
+    return arg.getOwner() == &region->front() &&
+           isa<triton::gpu::WarpSpecializePartitionsOp>(region->getParentOp());
+  Operation *def = view.getDefiningOp();
+  if (!def)
+    return false;
+  auto stableSrc = [&](Value src) {
+    return isStableView(src, region, depth + 1);
+  };
+  if (auto alloc = dyn_cast<triton::gpu::LocalAllocOp>(def))
+    return alloc.isSharedMemoryAlloc();
+  if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def))
+    return stableSrc(index.getSrc()) &&
+           (isScalarFixedForRegion(index.getIndex(), region) ||
+            isStageIndex(index));
+  if (auto subslice = dyn_cast<triton::gpu::MemDescSubsliceOp>(def))
+    return stableSrc(subslice.getSrc());
+  if (auto subslice = dyn_cast<triton::gpu::MemDescDynamicSubsliceOp>(def))
+    return stableSrc(subslice.getSrc()) &&
+           llvm::all_of(subslice.getOffsets(), [&](Value offset) {
+             return isScalarFixedForRegion(offset, region);
+           });
+  if (auto reinterpret = dyn_cast<triton::gpu::MemDescReinterpretOp>(def))
+    return !isa<triton::gpu::PartitionedSharedEncodingAttr>(
+               reinterpret.getSrc().getType().getEncoding()) &&
+           stableSrc(reinterpret.getSrc());
+  if (auto trans = dyn_cast<triton::gpu::MemDescTransOp>(def))
+    return stableSrc(trans.getSrc());
+  return false;
+}
+
+std::pair<Value, int64_t> decomposeAffineOffset(Value value) {
+  int64_t addend = 0;
+  Value cur = value;
+  for (int i = 0; i < 8; ++i) {
+    APInt constant;
+    if (matchPattern(cur, m_ConstantInt(&constant)))
+      return {Value(), addend + constant.getSExtValue()};
+    Value base;
+    int64_t delta = 0;
+    if (auto add = cur.getDefiningOp<arith::AddIOp>()) {
+      if (matchPattern(add.getRhs(), m_ConstantInt(&constant))) {
+        base = add.getLhs();
+        delta = constant.getSExtValue();
+      } else if (matchPattern(add.getLhs(), m_ConstantInt(&constant))) {
+        base = add.getRhs();
+        delta = constant.getSExtValue();
+      }
+    } else if (auto sub = cur.getDefiningOp<arith::SubIOp>()) {
+      if (matchPattern(sub.getRhs(), m_ConstantInt(&constant))) {
+        base = sub.getLhs();
+        delta = -constant.getSExtValue();
+      }
+    }
+    if (!base)
+      break;
+    addend += delta;
+    cur = base;
+  }
+  return {cur, addend};
+}
+
+Value getDataView(Operation *op) {
+  if (auto load = dyn_cast<triton::gpu::LocalLoadOp>(op))
+    return load.getSrc();
+  if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(op))
+    return store.getDst();
+  if (auto remote = dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(op))
+    return remote.getDst();
+  return Value();
+}
+
+// Two dynamic subslices of one stable source, separated in some dimension.
+// Every offset has to be fixed for the region, not just the separated one:
+// separating two SSA subslices at one base says nothing about the next
+// iteration, where a base that advanced by half a tile puts the first
+// subslice over half of what the second one just wrote. With the offsets
+// fixed and the source stable, two executions either share a stage, where
+// the constant separation applies, or they do not share bytes at all.
+bool areDisjointDynamicSubslices(Operation *before, Operation *after) {
+  Value view1 = getDataView(before), view2 = getDataView(after);
+  if (!view1 || !view2 || view1 == view2)
+    return false;
+  auto sub1 = view1.getDefiningOp<triton::gpu::MemDescDynamicSubsliceOp>();
+  auto sub2 = view2.getDefiningOp<triton::gpu::MemDescDynamicSubsliceOp>();
+  Region *region = after->getParentRegion();
+  if (!sub1 || !sub2 || sub1.getSrc() != sub2.getSrc() ||
+      !isKernelOrWarpSpecializedRegion(region) ||
+      !isStableView(sub1.getSrc(), region))
+    return false;
+  auto offsets1 = sub1.getOffsets(), offsets2 = sub2.getOffsets();
+  auto shape1 = sub1.getType().getShape(), shape2 = sub2.getType().getShape();
+  if (offsets1.size() != offsets2.size() || offsets1.size() != shape1.size() ||
+      offsets1.size() != shape2.size())
+    return false;
+  for (Value offset : llvm::concat<Value>(offsets1, offsets2))
+    if (!isScalarFixedForRegion(offset, region))
+      return false;
+  for (size_t dim = 0; dim < offsets1.size(); ++dim) {
+    auto [base1, c1] = decomposeAffineOffset(offsets1[dim]);
+    auto [base2, c2] = decomposeAffineOffset(offsets2[dim]);
+    if (base1 == base2 && (c1 + shape1[dim] <= c2 || c2 + shape2[dim] <= c1))
+      return true;
+  }
+  return false;
+}
+
+// A load and a store of one stable view in one layout, where each element
+// belongs to one thread. A remote store qualifies only as the write after a
+// load: the owner thread loaded its own elements before issuing st.async,
+// and the pending remote store stays in the analysis, so a later read still
+// gets its barrier. A load after a remote store never qualifies, because
+// st.async may not have landed in this CTA yet and no same-thread argument
+// completes it; that read needs the mbarrier wait the kernel already owes
+// it, which this analysis does not model.
+bool isSameThreadRMW(Operation *before, Operation *after, bool beforeIsRead,
+                     bool afterIsRead) {
+  Region *region = after->getParentRegion();
+  if (!isKernelOrWarpSpecializedRegion(region))
+    return false;
+  triton::gpu::LocalLoadOp load;
+  Value view;
+  RankedTensorType storeTy;
+  if (beforeIsRead && !afterIsRead) {
+    load = dyn_cast<triton::gpu::LocalLoadOp>(before);
+    if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(after)) {
+      view = store.getDst();
+      storeTy = store.getSrc().getType();
+    } else if (auto remote =
+                   dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(after);
+               remote &&
+               remote.getStoreReduce() == triton::DescriptorReduceKind::NONE) {
+      view = remote.getDst();
+      storeTy = remote.getSrc().getType();
+    }
+  } else if (!beforeIsRead && afterIsRead) {
+    load = dyn_cast<triton::gpu::LocalLoadOp>(after);
+    if (auto store = dyn_cast<triton::gpu::LocalStoreOp>(before)) {
+      view = store.getDst();
+      storeTy = store.getSrc().getType();
+    }
+  }
+  if (load && !load.getToken() && view && load.getSrc() == view &&
+      load.getResult().getType() == storeTy &&
+      storesEachAddressFromOneThread(storeTy) && isStableView(view, region))
+    return true;
+  // The consumer's local store sits under a stage index, so the entry-block
+  // rules above cannot see it. With one thread per element the owner
+  // that issues st.async is the thread that wrote it, in this iteration or
+  // an earlier one that touched the same stage.
+  auto store = dyn_cast<triton::gpu::LocalStoreOp>(before);
+  if (beforeIsRead || afterIsRead || !store ||
+      !storesEachAddressFromOneThread(store.getSrc().getType()) ||
+      !isStableView(store.getDst(), region))
+    return false;
+  if (auto remote = dyn_cast<triton::gpu::AsyncRemoteShmemStoreOp>(after);
+      remote && remote.getStoreReduce() == triton::DescriptorReduceKind::NONE)
+    return store.getDst() == remote.getDst() &&
+           store.getSrc() == remote.getSrc();
+  // The store a loop carried around its back edge, which the entry-block
+  // rules above also cannot see under a stage index.
+  auto later = dyn_cast<triton::gpu::LocalStoreOp>(after);
+  return later && store.getDst() == later.getDst() &&
+         store.getSrc().getType() == later.getSrc().getType();
 }
 
 bool hasIssuedEffects(const BlockInfo::ThreadSyncState &sync) {
@@ -1250,11 +1504,20 @@ Operation *MembarAnalysis::syncIfNeeded(Operation *op, const BlockInfo &effects,
                      bool afterIsRead, Allocation *allocation,
                      const AllocationSlice &beforeSlice,
                      const AllocationSlice &afterSlice) {
+    // The same-thread rules sit here, with the other slice hazards, rather
+    // than in the backend filter: the SharedKind guard keeps a remote
+    // store's mbarrier write from riding on its data view, and a cluster
+    // barrier is never the rendezvous they prove unneeded. Thread sync is
+    // checked separately below, so a pending wait or completion still
+    // synchronizes a pair these rules would otherwise clear.
     return isRepeatedLocalStore(before, after, beforeIsRead, afterIsRead) ||
            (beforeSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
             afterSlice.sharedKind != triton::gpu::SharedKind::Barrier &&
-            isRemoteStoreFromSameThreads(before, after, beforeIsRead,
-                                         afterIsRead)) ||
+            (isRemoteStoreFromSameThreads(before, after, beforeIsRead,
+                                          afterIsRead) ||
+             (skipSameThreadRMW && !cluster &&
+              (isSameThreadRMW(before, after, beforeIsRead, afterIsRead) ||
+               areDisjointDynamicSubslices(before, after))))) ||
            (filter && filter(before, after, beforeIsRead, afterIsRead,
                              allocation, beforeSlice, afterSlice));
   };
