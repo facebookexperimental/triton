@@ -18,7 +18,10 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "triton/Tools/PluginUtils.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -584,6 +587,16 @@ void init_triton_tlx_ir(py::module_ &m) {
                     "intervals/paddings size mismatch");
              assert(order.size() == shape.size() &&
                     "order/shape rank mismatch");
+             // The identity is built on power-of-two extents only.
+             if (!llvm::all_of(shape, llvm::isPowerOf2_64)) {
+               std::string msg;
+               llvm::raw_string_ostream os(msg);
+               os << "make_padded_shared_encoding_attr: padded layout shape "
+                     "must be a power of two in every dimension; got [";
+               llvm::interleaveComma(shape, os);
+               os << "]";
+               throw std::runtime_error(msg);
+             }
              auto context = self.getBuilder().getContext();
              llvm::SmallVector<std::pair<unsigned, unsigned>> intervalPads;
              intervalPads.reserve(intervals.size());
