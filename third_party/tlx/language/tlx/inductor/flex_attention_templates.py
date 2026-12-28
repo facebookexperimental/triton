@@ -185,6 +185,31 @@ def append_tlx_flex_backward(
     return choices
 
 
+def _flex_tma_unaligned(node) -> bool:
+    from torch._inductor.ir import NonOwningLayout, ReinterpretView, StorageBox, TensorBox, is_unaligned
+
+    if is_unaligned(node):
+        return True
+    # is_unaligned doesn't follow a buffer that aliases a view, e.g. a cat input.
+    while isinstance(node, (TensorBox, StorageBox, ReinterpretView)):
+        node = node.data
+    layout = node.maybe_get_layout()
+    return isinstance(layout, NonOwningLayout) and _flex_tma_unaligned(layout.view)
+
+
+def _flex_tma_compatible(*nodes) -> bool:
+    """Whether the flex TMA descriptors can read nodes. They take a view's offset as
+    the base and hard-code a unit last stride, which ``can_use_tma`` doesn't require.
+    Offsets must be statically aligned; dynamic strides are guarded so a misaligned
+    one doesn't reuse the graph."""
+    from torch._inductor.utils import can_use_tma
+    from torch._inductor.virtualized import V
+
+    sizevars = V.graph.sizevars
+    return all(sizevars.statically_known_equals(node.get_stride()[-1], 1) and not _flex_tma_unaligned(node)
+               for node in nodes) and can_use_tma(*nodes, add_guards=True)
+
+
 def _blackwell_flex_fwd_eligible(query, key, value) -> bool:
     """Forward calls the Blackwell template covers.
 
@@ -192,14 +217,13 @@ def _blackwell_flex_fwd_eligible(query, key, value) -> bool:
     loads through TMA, so it needs the alignment stock flex checks with
     ``can_use_tma`` before choosing TMA.
     """
-    from torch._inductor.utils import can_use_tma
 
     if not current_target().is_blackwell:
         return False
     dtype = query.get_dtype()
     if dtype not in (torch.bfloat16, torch.float16) or key.get_dtype() != dtype or value.get_dtype() != dtype:
         return False
-    return can_use_tma(query, key, value)
+    return _flex_tma_compatible(query, key, value)
 
 
 def _flex_fwd_base_configs(configs):
@@ -561,7 +585,6 @@ def sm90_flex_bwd_eligible(
     """
     import sympy
     from torch._inductor import config
-    from torch._inductor.utils import can_use_tma
     from torch._inductor.virtualized import V
 
     if config.triton.tlx_mode is None or not current_target().is_hopper:
@@ -591,7 +614,7 @@ def sm90_flex_bwd_eligible(
         sizevars.statically_known_equals(t.get_stride()[0], heads * t.get_stride()[1]) for t in tensors
     ):
         return False
-    return can_use_tma(*tensors)
+    return _flex_tma_compatible(*tensors)
 
 
 def _append_sm90_flex_backward(choices, input_nodes, subgraphs, layout, original_kernel_options, mutated_inputs):
