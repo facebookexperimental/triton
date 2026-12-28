@@ -1361,10 +1361,10 @@ def _longest_first(cu_seqlens_k, batch, tokens_k, max_seqlen_k):
     return order
 
 
-def _forward(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sm_scale, left, right):
+def _forward(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, sm_scale, left, right, out=None):
     tokens, heads, head_dim = q.shape
     batch = cu_seqlens_q.numel() - 1
-    out = torch.empty_like(q)
+    out = torch.empty_like(q) if out is None else out
     lse = torch.empty((heads, tokens), device=q.device, dtype=torch.float32)
     if tokens == 0 or batch == 0:
         return out, lse
