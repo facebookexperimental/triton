@@ -663,6 +663,43 @@ tt.func public @memdesc_reinterpret_partitioned(%arg0: !ttg.memdesc<128x16xf16, 
 
 // -----
 
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [128, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#smem = #ttg.shared_memory
+tt.func public @memdesc_reinterpret_partitioned_alias_count(%arg0: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{source and result of a partitioned storage alias view must have the same number of partitions}}
+    %result = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf16, #padded, #smem, mutable>
+    tt.return
+}
+
+// -----
+
+#inner_padded = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [32, 16]}>
+#inner_padded_half = #ttg.padded_shared<[128:+4] {order = [1, 0], shape = [16, 16]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded}>
+#partitioned_half = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_padded_half}>
+#smem = #ttg.shared_memory
+tt.func public @memdesc_reinterpret_partitioned_alias_subview(%arg0: !ttg.memdesc<64x16xf16, #partitioned, #smem, mutable, 128x16>) {
+    // expected-error @+1 {{cannot reinterpret a partitioned source subview}}
+    %result = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<64x16xf16, #partitioned, #smem, mutable, 128x16> -> !ttg.memdesc<64x16xbf16, #partitioned_half, #smem, mutable>
+    tt.return
+}
+
+// -----
+
+// Both views hold 4096 bytes of elements; the result has more padding.
+#padded_src = #ttg.padded_shared<[256:+16] {order = [1, 0], shape = [64, 64]}>
+#padded_dst = #ttg.padded_shared<[128:+16] {order = [1, 0], shape = [64, 32]}>
+#smem = #ttg.shared_memory
+tt.func public @memdesc_reinterpret_alias_padding_footprint(%arg0: !ttg.memdesc<64x64xi8, #padded_src, #smem, mutable>) {
+    // expected-error @+1 {{result shared-memory footprint (4576 bytes) exceeds the source view (4336 bytes)}}
+    %result = ttg.memdesc_reinterpret %arg0 {tlx.storage_alias_view} : !ttg.memdesc<64x64xi8, #padded_src, #smem, mutable> -> !ttg.memdesc<64x32xbf16, #padded_dst, #smem, mutable>
+    tt.return
+}
+
+// -----
+
 #shared_a = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
 #shared_b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory

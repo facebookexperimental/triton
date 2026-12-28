@@ -661,3 +661,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// expand_dims of a linear layout inserts a size-1 dimension with zero bases.
+#rows = #ttg.linear<{register = [[1], [2], [4]], lane = [[0], [0], [0], [0], [0], [0]], warp = [[0], [0], [0]], block = []}>
+#rows2d = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0]], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
+#cols2d = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4]], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @expand_dims_linear
+  // CHECK: tt.expand_dims %{{.*}} {axis = 1 : i32} : tensor<8xf32, #{{.*}}> -> tensor<8x1xf32, #[[ROWS:.*]]>
+  // CHECK: tt.expand_dims %{{.*}} {axis = 0 : i32} : tensor<8xf32, #{{.*}}> -> tensor<1x8xf32, #[[COLS:.*]]>
+  tt.func @expand_dims_linear(%arg0: tensor<8xf32, #rows>) -> (tensor<8x1xf32, #rows2d>, tensor<1x8xf32, #cols2d>) {
+    %0 = tt.expand_dims %arg0 {axis = 1 : i32} : tensor<8xf32, #rows> -> tensor<8x1xf32, #rows2d>
+    %1 = tt.expand_dims %arg0 {axis = 0 : i32} : tensor<8xf32, #rows> -> tensor<1x8xf32, #cols2d>
+    tt.return %0, %1 : tensor<8x1xf32, #rows2d>, tensor<1x8xf32, #cols2d>
+  }
+}

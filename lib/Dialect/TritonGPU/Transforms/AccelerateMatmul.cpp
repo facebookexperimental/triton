@@ -113,6 +113,23 @@ static SmallVector<Operation *> getChainedDots(DotOpInterface dotOp) {
   return dots;
 }
 
+static std::optional<SmallVector<unsigned>>
+pickMmaV2Warps(SmallVector<unsigned> preferred, int numWarps,
+               function_ref<bool(ArrayRef<unsigned>)> legal) {
+  if (legal(preferred))
+    return preferred;
+  if (preferred.size() != 2)
+    return std::nullopt;
+  // Preserve the preferred split, then visit equal-distance M splits first.
+  int logWarps = llvm::Log2_32(numWarps);
+  int logM = llvm::Log2_32(preferred[0]);
+  for (int distance = 1; distance <= logWarps; ++distance)
+    for (int m : {logM + distance, logM - distance})
+      if (m >= 0 && m <= logWarps && legal({1u << m, unsigned(numWarps) >> m}))
+        return SmallVector<unsigned>{1u << m, unsigned(numWarps) >> m};
+  return std::nullopt;
+}
+
 SmallVector<unsigned> warpsPerTileV2(DotOpInterface dotOp,
                                      const ArrayRef<int64_t> shape,
                                      int numWarps) {
@@ -520,6 +537,45 @@ static LogicalResult checkMMAv5InputPrecision(DotOp dotOp) {
 
 namespace {
 
+Type getMmaV2MixedOperandType(DotOp dot) {
+  auto aTy = dot.getA().getType();
+  if (!hasNpotShape(aTy) && !hasNpotShape(dot.getB().getType()))
+    return {};
+  int64_t k =
+      aTy.getEncoding() ? getShapePerCTA(aTy).back() : aTy.getShape().back();
+  int bits = std::max<int64_t>(std::min(computeOrigBitWidth(dot.getA()),
+                                        computeOrigBitWidth(dot.getB())),
+                               128 / k);
+  return IntegerType::get(dot.getContext(), bits);
+}
+
+std::optional<std::string>
+getMmaV2PlacementReason(DotOpInterface dot, ArrayRef<int64_t> shape,
+                        ArrayRef<unsigned> warps, ArrayRef<unsigned> instrShape,
+                        CGAEncodingAttr cga, int versionMinor, Type minType) {
+  if (auto reason = getWarpPlacementUnsupportedReason(shape, warps, instrShape))
+    return reason;
+  auto *ctx = dot.getContext();
+  auto mma =
+      NvidiaMmaEncodingAttr::get(ctx, 2, versionMinor, warps, cga, instrShape);
+  for (auto [opIdx, operand] :
+       llvm::enumerate(SmallVector<Value, 2>{dot.getA(), dot.getB()})) {
+    if (!hasNpotShape(cast<RankedTensorType>(operand.getType())))
+      continue;
+    auto enc = DotOperandEncodingAttr::get(ctx, opIdx, mma, minType);
+    LinearLayout layout =
+        toLinearLayout(
+            cast<RankedTensorType>(operand.getType()).cloneWithEncoding(enc))
+            .removeZeroBasesAlongDim(StringAttr::get(ctx, "register"));
+    if (!layout.isRadix2() && !nvidia_gpu::getPow2Chunks(layout))
+      return llvm::formatv("NPOT mma.sync operand {0} is not yet supported: "
+                           "its layout has no power-of-two chunks",
+                           opIdx)
+          .str();
+  }
+  return std::nullopt;
+}
+
 // Common MMA encoding creation
 struct MMAEncodingResult {
   NvidiaMmaEncodingAttr mmaEnc;
@@ -568,6 +624,17 @@ static MMAEncodingResult createMMAEncodingForDot(DotOpInterface dotOp,
   }
   auto warpsPerTile = getWarpsPerTile(dotOp, retShapePerCTA, versionMajor,
                                       numWarps, instrShape);
+  if (auto dot = dyn_cast<DotOp>(dotOp.getOperation());
+      versionMajor == 2 && dot)
+    if (Type minType = getMmaV2MixedOperandType(dot)) {
+      auto preferred = to_vector(warpsPerTile);
+      warpsPerTile =
+          pickMmaV2Warps(preferred, numWarps, [&](ArrayRef<unsigned> warps) {
+            return !getMmaV2PlacementReason(dot, retShapePerCTA, warps,
+                                            instrShape, cgaLayout, versionMinor,
+                                            minType);
+          }).value_or(std::move(preferred));
+    }
 
   auto mmaEnc = NvidiaMmaEncodingAttr::get(oldRetType.getContext(),
                                            versionMajor, versionMinor,
@@ -1579,50 +1646,40 @@ std::optional<std::string> getMmaV2UnsupportedReason(DotOp dot, int numWarps) {
   ArrayRef<int64_t> shape = dot.getType().getShape();
   auto instrShape = mmaVersionToInstrShape(
       2, shape, dot.getA().getType().getElementType(), numWarps);
-  // accelerate-matmul converts a chain's last dot first, from its own shape,
-  // and the other dots copy its warps.
+  // The batched picker ignores peers; the rank-two picker can inherit a split.
   DotOpInterface producer = dot;
-  for (Operation *op : getChainedDots(dot))
-    if (op->getBlock() == producer->getBlock() && producer->isBeforeInBlock(op))
-      producer = cast<DotOpInterface>(op);
-  SmallVector<unsigned> warps = warpsPerTileV2(
-      producer, cast<RankedTensorType>(producer.getD().getType()).getShape(),
-      numWarps);
-  // Keep padded's warp placement: warps moved off an NPOT dim leave its odd
-  // part in every warp (all of B per warp, whole-tile epilogue scratch).
+  if (shape.size() == 2)
+    for (Operation *op : getChainedDots(dot))
+      if (op->getBlock() == producer->getBlock() &&
+          producer->isBeforeInBlock(op))
+        producer = cast<DotOpInterface>(op);
+  auto producerShape =
+      cast<RankedTensorType>(producer.getD().getType()).getShape();
+  auto preferred = warpsPerTileV2(producer, producerShape, numWarps);
+  // Compare the shape preferences before legalization, preserving the padding
+  // policy independently of which actual warp split is available.
   SmallVector<int64_t> padShape;
-  for (int64_t s : cast<RankedTensorType>(producer.getD().getType()).getShape())
+  for (int64_t s : producerShape)
     padShape.push_back(llvm::PowerOf2Ceil(s));
   SmallVector<unsigned> padWarps = warpsPerTileV2(producer, padShape, numWarps);
-  if (warps != padWarps)
+  if (preferred != padWarps)
     return llvm::formatv("NPOT dot is not yet supported on mma.sync with warps "
                          "{0}x{1}, where padded places them {2}x{3}",
-                         warps[0], warps.back(), padWarps[0], padWarps.back())
+                         preferred[0], preferred.back(), padWarps[0],
+                         padWarps.back())
         .str();
-  if (auto reason = getWarpPlacementUnsupportedReason(shape, warps, instrShape))
-    return reason;
-  // The operand encodings BlockedToMMA builds.
-  MLIRContext *ctx = dot.getContext();
-  auto mma = NvidiaMmaEncodingAttr::get(
-      ctx, 2, 0, warps, CGAEncodingAttr::get1CTALayout(ctx, shape.size()),
-      instrShape);
-  Type minType =
-      IntegerType::get(ctx, std::min(computeOrigBitWidth(dot.getA()),
-                                     computeOrigBitWidth(dot.getB())));
-  for (auto [opIdx, operand] :
-       llvm::enumerate(dot->getOperands().take_front(2))) {
-    auto enc = DotOperandEncodingAttr::get(ctx, opIdx, mma, minType);
-    LinearLayout layout =
-        toLinearLayout(
-            cast<RankedTensorType>(operand.getType()).cloneWithEncoding(enc))
-            .removeZeroBasesAlongDim(StringAttr::get(ctx, "register"));
-    if (!layout.isRadix2() && !nvidia_gpu::getPow2Chunks(layout))
-      return llvm::formatv("NPOT mma.sync operand {0} is not yet supported: "
-                           "its layout has no power-of-two chunks",
-                           opIdx)
-          .str();
-  }
-  return std::nullopt;
+  auto cga = CGAEncodingAttr::get1CTALayout(dot.getContext(), shape.size());
+  Type minType = getMmaV2MixedOperandType(dot);
+  std::optional<std::string> firstFailure;
+  auto legalWarps = pickMmaV2Warps(
+      std::move(preferred), numWarps, [&](ArrayRef<unsigned> candidate) {
+        auto reason = getMmaV2PlacementReason(dot, shape, candidate, instrShape,
+                                              cga, 0, minType);
+        if (!firstFailure)
+          firstFailure = reason;
+        return !reason;
+      });
+  return legalWarps ? std::nullopt : firstFailure;
 }
 
 // Asks the TCGen5MMAOp verifier's rule about the tiles BlockedToMMAv5 issues,

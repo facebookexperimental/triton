@@ -211,11 +211,11 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
       return emitError() << "shared linear encoding needs power-of-two layout "
                             "dimensions; got "
                          << allocShape;
-    // Radix-2 loads and stores XOR a view's origin in whichever dims are NPOT,
-    // so a view of a first-dim-NPOT buffer is judged too, not only k-slices.
-    if (std::optional<std::string> reason =
-            getRadix2AccessUnsupportedReason(encoding, shape, allocShape))
-      return emitError() << *reason;
+    // Local loads and stores can add the origin on a dense NVMMA allocation.
+    if (!isa<NVMMASharedEncodingAttr>(encoding))
+      if (std::optional<std::string> reason =
+              getRadix2AccessUnsupportedReason(encoding, shape, allocShape))
+        return emitError() << *reason;
   } else if (auto enc = dyn_cast<nvidia_gpu::TensorMemoryScalesEncodingAttr>(
                  encoding)) {
     if (memorySpace != nvidia_gpu::TensorMemorySpaceAttr::get(ctx)) {

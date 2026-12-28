@@ -497,9 +497,8 @@ LogicalResult Prefetcher::initialize() {
       Value bSmem = bVals.front();
       if (isBroadcasted(aSmem) || isBroadcasted(bSmem))
         continue;
-      // A dot whose k-slices getMixedRadixBufferUnsupportedReason or
-      // getRadix2AccessUnsupportedReason rejects can't load them, so it stays
-      // whole (e.g. B rows of an NVMMA 80x128 buffer).
+      // Keep a dot whole if its slices need mixed-radix addressing or do not
+      // fit the buffer's layout.
       auto rejectsSlices = [&](Value smem, unsigned opIdx) {
         auto type = cast<triton::gpu::MemDescType>(smem.getType());
         Attribute enc = type.getEncoding();

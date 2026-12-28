@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_INT_32 = 2**31 - 1
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 3
+_AMD_CODEGEN_CACHE_VERSION = 4
 
 
 def get_amd_codegen_path() -> str:
@@ -401,7 +401,7 @@ _MATRIX_INTRINSIC_RE = re.compile(r"@llvm\.amdgcn\.(?:mfma|smfmac|wmma)\.")
 
 def get_amdgpu_codegen_features(arch, llvm_ir, disable_packed_fp32_ops=False):
     features = []
-    if disable_packed_fp32_ops and arch == "gfx950" and _MATRIX_INTRINSIC_RE.search(llvm_ir):
+    if disable_packed_fp32_ops and arch in ("gfx942", "gfx950") and _MATRIX_INTRINSIC_RE.search(llvm_ir):
         features.append("-packed-fp32-ops")
     return ",".join(feature for feature in features if feature)
 
@@ -430,6 +430,8 @@ def _get_codegen_flags(options):
         flags.append("amdgpu-disable-unclustered-high-rp-reschedule")
     if options.mfma_vgpr_form is not None:
         flags.append(f"amdgpu-mfma-vgpr-form={str(options.mfma_vgpr_form).lower()}")
+    if options.combine_ds_read_b64 is not None:
+        flags.append(f"amdgpu-combine-ds-read-b64={str(options.combine_ds_read_b64).lower()}")
     return flags
 
 
@@ -500,6 +502,17 @@ class HIPOptions:
     sink_insts_to_avoid_spills: bool = False
     regclass_priority_trumps_globalness: bool = False
     mfma_vgpr_form: bool | None = None
+    # Whether LLVM may combine pairs of `ds_read_b64` into `ds_read2_b64` /
+    # `ds_read2st64_b64` (`-amdgpu-combine-ds-read-b64`). None keeps the LLVM
+    # default. The pass does not model LDS costs: on gfx950 the combined form
+    # takes about twice as long as the two reads it replaces when neither conflicts,
+    # so False often wins there, while combining can still reduce register use
+    # or avoid a bank conflict. b32 pairs and single 16-byte loads are
+    # unaffected either way. Cache-keyed and settable per autotune config
+    # (`triton.Config(..., combine_ds_read_b64=False)`) or per launch, so a
+    # shape's configs can disagree; compilations with different values
+    # serialize in the code generator instead of sharing the option.
+    combine_ds_read_b64: bool | None = None
     # Keep the pre-RA scheduler from replacing a pressure-sensitive schedule
     # with the generic unclustered high-RP strategy. This is cache-keyed and
     # per kernel so unrelated kernels retain the default pressure policy.
@@ -551,6 +564,8 @@ class HIPOptions:
             raise ValueError("enable_wmma_queuing must be a bool")
         if self.mfma_vgpr_form is not None and type(self.mfma_vgpr_form) is not bool:
             raise ValueError("mfma_vgpr_form must be a bool or None")
+        if self.combine_ds_read_b64 is not None and type(self.combine_ds_read_b64) is not bool:
+            raise ValueError("combine_ds_read_b64 must be a bool or None")
         if self.enable_wmma_queuing and self.arch != "gfx1250":
             raise ValueError("enable_wmma_queuing requires an AMD gfx1250 target")
         if type(self.va_vdst_anti_hints) is not bool:

@@ -274,6 +274,10 @@ private:
       return;
     auto allocType = alloc.getType();
     auto alignment = alloc.getAlignmentOrDefault();
+    int64_t numElems = gpu::getAllocationElems(allocType.getEncoding(),
+                                               allocType.getAllocShape());
+    int64_t bytes = gpu::getAllocationBytes(allocType.getEncoding(), numElems,
+                                            allocType.getElementTypeBitWidth());
 
     // Handle PartitionedSharedEncodingAttr: create one buffer per partition,
     // where each buffer contains all groups for that partition concatenated.
@@ -285,39 +289,15 @@ private:
       // partition.
       assert(gpu::lookupNumReplicas(op) == 1 &&
              "partitioned shared memory in a replicated partition");
-      unsigned numPartitions = partitionedEnc.getNumPartitions();
-      unsigned numGroups = partitionedEnc.getNumGroups();
-      unsigned numLogicalPieces = partitionedEnc.getNumLogicalPieces();
-
-      // Calculate size per logical piece
-      int64_t totalNumElems = gpu::getAllocationElems(
-          allocType.getEncoding(), allocType.getAllocShape());
-      if (auto padded = gpu::getPaddedEncoding(allocType.getEncoding()))
-        totalNumElems = padded.getPaddedSize({totalNumElems});
-
-      int64_t totalBytes =
-          totalNumElems *
-          getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
-      int64_t pieceSize = totalBytes / numLogicalPieces;
-
-      // Each partition buffer contains all groups concatenated
-      int64_t partitionBufferSize = pieceSize * numGroups;
 
       // Create buffers for each partition. All partition buffers are neighbors
       // (must be placed in different physical shared memory partitions).
-      allocation->addPartitionBuffers(alloc, numPartitions, partitionBufferSize,
-                                      alignment);
+      allocation->addPartitionBuffers(alloc, partitionedEnc.getNumPartitions(),
+                                      bytes, alignment);
       return;
     }
 
     // Standard (non-partitioned) buffer allocation
-    int64_t numElems = gpu::getAllocationElems(allocType.getEncoding(),
-                                               allocType.getAllocShape());
-    if (auto padded = gpu::getPaddedEncoding(allocType.getEncoding()))
-      numElems = padded.getPaddedSize({numElems});
-    int64_t bytes =
-        numElems * getIntOrFloatOrPtrBitWidth(allocType.getElementType()) / 8;
-
     allocation->addBuffer<BufferT::BufferKind::Explicit>(
         alloc, getReplicatedSize(op, bytes, alignment), alignment);
   }

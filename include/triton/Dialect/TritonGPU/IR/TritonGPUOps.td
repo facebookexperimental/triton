@@ -28,7 +28,8 @@ def GlobalMemory : Resource<"::mlir::triton::GlobalMemory">;
 class TTG_Op<string mnemonic, list<Trait> traits = []>
     : Op<TritonGPU_Dialect, mnemonic,
          !listconcat(
-             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait])> {}
+             traits, [VerifyTensorLayoutsTrait, VerifyMemDescLayoutsTrait,
+                      VerifyMixedRadixSharedAccessesTrait])> {}
 
 def TTG_InlineAsmOp : TTG_Op<"inline_asm", [
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
@@ -538,7 +539,8 @@ def TTG_MemDescReinterpretOp
 }
 
 def TTG_LocalLoadOp
-    : TTG_Op<"local_load", [LocalLoadTrait, MixedRadixLayoutTrait]> {
+    : TTG_Op<"local_load", [LocalLoadTrait, MixedRadixLayoutTrait,
+                            MixedRadixSharedAccessTrait]> {
   let summary = "Load a buffer from local memory into a distributed tensor";
 
   let description = [{
@@ -560,7 +562,9 @@ def TTG_LocalLoadOp
   let hasVerifier = 1;
 }
 
-def TTG_LocalStoreOp : TTG_Op<"local_store", [MixedRadixLayoutTrait]> {
+def TTG_LocalStoreOp
+    : TTG_Op<"local_store",
+             [MixedRadixLayoutTrait, MixedRadixSharedAccessTrait]> {
   let summary = "Store a distributed tensor into a buffer in local memory";
 
   let description = [{

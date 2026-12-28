@@ -893,9 +893,20 @@ LogicalResult MemDescReinterpretOp::verify() {
            dropPipeliningDim(ty.getAllocShape(), encoding);
   };
   bool isStorageAliasView = (*this)->hasAttr("tlx.storage_alias_view");
-  if (!isStorageAliasView && (isa<PartitionedSharedEncodingAttr>(srcEnc) ||
-                              isa<PartitionedSharedEncodingAttr>(dstEnc)))
-    return emitError("cannot reinterpret partitioned shared layouts");
+  auto srcPartitioned = dyn_cast<PartitionedSharedEncodingAttr>(srcEnc);
+  auto dstPartitioned = dyn_cast<PartitionedSharedEncodingAttr>(dstEnc);
+  if (srcPartitioned || dstPartitioned) {
+    if (!isStorageAliasView)
+      return emitError("cannot reinterpret partitioned shared layouts");
+    // Each partition is a separate buffer, and the result takes the source's
+    // base of the same partition.
+    if (!srcPartitioned || !dstPartitioned ||
+        srcPartitioned.getNumPartitions() != dstPartitioned.getNumPartitions())
+      return emitError("source and result of a partitioned storage alias view "
+                       "must have the same number of partitions");
+    if (isLayoutSubview(srcTy))
+      return emitError("cannot reinterpret a partitioned source subview");
+  }
 
   if (!isStorageAliasView &&
       isPaddedEncoding(srcEnc) != isPaddedEncoding(dstEnc))
@@ -980,7 +991,8 @@ LogicalResult MemDescReinterpretOp::verify() {
   unsigned srcElementBits = srcTy.getElementTypeBitWidth();
   unsigned dstElementBits = dstTy.getElementTypeBitWidth();
   // Pipeline dimensions outside the layout-ranked suffix represent separate
-  // copies of the physical allocation.
+  // copies of the physical allocation. For a partitioned layout, the strides
+  // are those of one partition.
   uint64_t srcStride = llvm::divideCeil(
       uint64_t(srcAllocation.getInDimSize(addressDim)) * srcElementBits,
       uint64_t(unitBits));
@@ -990,12 +1002,27 @@ LogicalResult MemDescReinterpretOp::verify() {
   auto dstShape = dropPipeliningDim(dstTy.getShape(), dstEnc);
   int64_t srcStages = product(srcTy.getShape().drop_back(srcShape.size()));
   int64_t dstStages = product(dstTy.getShape().drop_back(dstShape.size()));
-  if (dstStride * dstStages > srcStride * srcStages)
+  auto getFootprint = [&](MemDescType ty, const LinearLayout &allocation,
+                          uint64_t stride, int64_t stages) -> uint64_t {
+    Attribute encoding = ty.getEncoding();
+    if (!isPaddedEncoding(encoding))
+      return stride * stages;
+    // The offset dimension addresses one partition.
+    int64_t numElems = stages * allocation.getInDimSize(addressDim);
+    if (auto partitioned = dyn_cast<PartitionedSharedEncodingAttr>(encoding))
+      numElems *= partitioned.getNumPartitions();
+    return getAllocationBytes(encoding, numElems, ty.getElementTypeBitWidth());
+  };
+  uint64_t srcFootprint =
+      getFootprint(srcTy, srcAllocation, srcStride, srcStages);
+  uint64_t dstFootprint =
+      getFootprint(dstTy, dstAllocation, dstStride, dstStages);
+  if (dstFootprint > srcFootprint)
     return emitError() << "result "
                        << (srcIsTmem ? "tensor-memory column" : "shared-memory")
-                       << " footprint (" << dstStride * dstStages
+                       << " footprint (" << dstFootprint
                        << (srcIsTmem ? " columns" : " bytes")
-                       << ") exceeds the source view (" << srcStride * srcStages
+                       << ") exceeds the source view (" << srcFootprint
                        << (srcIsTmem ? " columns)" : " bytes)");
 
   // A complete layout tile, including a slice only along the pipeline

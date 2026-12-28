@@ -52,3 +52,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     tt.return
   }
 }
+
+// -----
+
+// ConSan needs only the issuing CTA, not a radix-2 map of the exact tile.
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 8}>
+#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [0, 1]}>
+#smem = #ttg.shared_memory
+// CHECK-LABEL: @mixed_radix_slice
+// CHECK: ttg.local_store
+// CHECK: ttg.local_load
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 24576 : i32, ttg.target = "cuda:100", ttg.tensor_memory_size = 0 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  tt.func public @mixed_radix_slice(%p: !tt.ptr<i8>) {
+    %alloc = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64x384xi8, #shared, #smem, mutable>
+    %slice = ttg.memdesc_subslice %alloc[0, 256] : !ttg.memdesc<64x384xi8, #shared, #smem, mutable> -> !ttg.memdesc<64x128xi8, #shared, #smem, mutable, 64x384>
+    %ptr = tt.splat %p : !tt.ptr<i8> -> tensor<64x128x!tt.ptr<i8>, #blocked>
+    %input = tt.load %ptr : tensor<64x128x!tt.ptr<i8>, #blocked>
+    ttg.local_store %input, %slice : tensor<64x128xi8, #blocked> -> !ttg.memdesc<64x128xi8, #shared, #smem, mutable, 64x384>
+    %out = ttg.local_load %slice : !ttg.memdesc<64x128xi8, #shared, #smem, mutable, 64x384> -> tensor<64x128xi8, #blocked>
+    tt.store %ptr, %out : tensor<64x128x!tt.ptr<i8>, #blocked>
+    tt.return
+  }
+}

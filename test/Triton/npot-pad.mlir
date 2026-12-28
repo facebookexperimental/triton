@@ -621,3 +621,113 @@ tt.func @runtime_bound_keeps_live(%dst: !tt.ptr<f32>, %n: i32) {
   tt.store %p, %v, %m : tensor<96x!tt.ptr<f32>>
   tt.return
 }
+
+// -----
+
+// CHECK-LABEL: @rows_bound_excludes_pad
+// CHECK: %[[OFF:.*]] = arith.addi {{.*}} : tensor<4x64xi32>
+// CHECK: %[[IN:.*]] = arith.cmpi slt, %[[OFF]], %{{.*}} : tensor<4x64xi32>
+// CHECK: %[[COND:.*]] = tt.splat %arg1 : i1 -> tensor<4x64xi1>
+// CHECK: %[[USER:.*]] = arith.andi %[[COND]], %[[IN]] : tensor<4x64xi1>
+// CHECK-NOT: arith.andi
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[USER]] : tensor<4x64x!tt.ptr<f32>>
+tt.func @rows_bound_excludes_pad(%dst: !tt.ptr<f32>, %c: i1) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %rows = tt.make_range {end = 3 : i32, start = 0 : i32} : tensor<3xi32>
+  %cols = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %r2 = tt.expand_dims %rows {axis = 1 : i32} : tensor<3xi32> -> tensor<3x1xi32>
+  %c2 = tt.expand_dims %cols {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+  %scale = tt.make_range {end = 65 : i32, start = 64 : i32} : tensor<1xi32>
+  %scale2 = tt.expand_dims %scale {axis = 1 : i32} : tensor<1xi32> -> tensor<1x1xi32>
+  %stride = tt.broadcast %scale2 : tensor<1x1xi32> -> tensor<3x1xi32>
+  %rs = arith.muli %r2, %stride : tensor<3x1xi32>
+  %rb = tt.broadcast %rs : tensor<3x1xi32> -> tensor<3x64xi32>
+  %cb = tt.broadcast %c2 : tensor<1x64xi32> -> tensor<3x64xi32>
+  %off = arith.addi %rb, %cb : tensor<3x64xi32>
+  %bound = arith.constant dense<192> : tensor<3x64xi32>
+  %in = arith.cmpi slt, %off, %bound : tensor<3x64xi32>
+  %run = tt.splat %c : i1 -> tensor<3x64xi1>
+  %m = arith.andi %run, %in : tensor<3x64xi1>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<3x64x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %off : tensor<3x64x!tt.ptr<f32>>, tensor<3x64xi32>
+  %v = arith.constant dense<1.0> : tensor<3x64xf32>
+  tt.store %p, %v, %m : tensor<3x64x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// Padded columns alias the next row, so the linear bound is not sufficient.
+// CHECK-LABEL: @bound_aliases_pad
+// CHECK: %[[OFF:.*]] = arith.addi {{.*}} : tensor<4x64xi32>
+// CHECK: %[[USER:.*]] = arith.cmpi slt, %[[OFF]], %{{.*}} : tensor<4x64xi32>
+// CHECK: %[[MASK:.*]] = arith.andi %[[USER]], %{{.*}} : tensor<4x64xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[MASK]] : tensor<4x64x!tt.ptr<f32>>
+tt.func @bound_aliases_pad(%dst: !tt.ptr<f32>) {
+  // expected-remark @+2 {{NPOT tensors pad}}
+  %rows = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+  %cols = tt.make_range {end = 48 : i32, start = 0 : i32} : tensor<48xi32>
+  %r2 = tt.expand_dims %rows {axis = 1 : i32} : tensor<4xi32> -> tensor<4x1xi32>
+  %c2 = tt.expand_dims %cols {axis = 0 : i32} : tensor<48xi32> -> tensor<1x48xi32>
+  %stride = arith.constant dense<48> : tensor<4x1xi32>
+  %rs = arith.muli %r2, %stride : tensor<4x1xi32>
+  %rb = tt.broadcast %rs : tensor<4x1xi32> -> tensor<4x48xi32>
+  %cb = tt.broadcast %c2 : tensor<1x48xi32> -> tensor<4x48xi32>
+  %off = arith.addi %rb, %cb : tensor<4x48xi32>
+  %bound = arith.constant dense<191> : tensor<4x48xi32>
+  %m = arith.cmpi slt, %off, %bound : tensor<4x48xi32>
+  %sp = tt.splat %dst : !tt.ptr<f32> -> tensor<4x48x!tt.ptr<f32>>
+  %p = tt.addptr %sp, %off : tensor<4x48x!tt.ptr<f32>>, tensor<4x48xi32>
+  %v = arith.constant dense<1.0> : tensor<4x48xf32>
+  tt.store %p, %v, %m : tensor<4x48x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+// An unproved index cannot justify dropping the live mask.
+// CHECK-LABEL: @unproven_index_keeps_live
+// CHECK: tt.splat %arg1 : i32 -> tensor<4xi32>
+// CHECK: %[[NONLINEAR:.*]] = arith.cmpi slt, {{.*}} : tensor<4xi32>
+// CHECK: %[[MUL_OV:.*]] = arith.cmpi slt, {{.*}} : tensor<4xi32>
+// CHECK: %[[ADD_OV:.*]] = arith.cmpi slt, {{.*}} : tensor<4xi32>
+// CHECK: %[[DYNAMIC:.*]] = arith.cmpi slt, {{.*}} : tensor<4xi32>
+// CHECK: %[[M0:.*]] = arith.andi %[[NONLINEAR]], %{{.*}} : tensor<4xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[M0]] : tensor<4x!tt.ptr<f32>>
+// CHECK: %[[M1:.*]] = arith.andi %[[MUL_OV]], %{{.*}} : tensor<4xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[M1]] : tensor<4x!tt.ptr<f32>>
+// CHECK: %[[M2:.*]] = arith.andi %[[ADD_OV]], %{{.*}} : tensor<4xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[M2]] : tensor<4x!tt.ptr<f32>>
+// CHECK: %[[M3:.*]] = arith.andi %[[DYNAMIC]], %{{.*}} : tensor<4xi1>
+// CHECK: tt.store %{{.*}}, %{{.*}}, %[[M3]] : tensor<4x!tt.ptr<f32>>
+tt.func @unproven_index_keeps_live(%dst: !tt.ptr<f32>, %offset: i32) {
+  // expected-remark @+1 {{NPOT tensors pad}}
+  %r = tt.make_range {end = 3 : i32, start = 0 : i32} : tensor<3xi32>
+  %s = tt.make_range {end = 4 : i32, start = 1 : i32} : tensor<3xi32>
+  %square = arith.muli %s, %s : tensor<3xi32>
+  %scale = arith.constant dense<1073741824> : tensor<3xi32>
+  %p30 = arith.muli %r, %scale : tensor<3xi32>
+  %p60 = arith.muli %p30, %scale : tensor<3xi32>
+  %p90 = arith.muli %p60, %scale : tensor<3xi32>
+  %p61 = arith.addi %p60, %p60 : tensor<3xi32>
+  %p62 = arith.addi %p61, %p61 : tensor<3xi32>
+  %p63 = arith.addi %p62, %p62 : tensor<3xi32>
+  %p64 = arith.addi %p63, %p63 : tensor<3xi32>
+  %mul = arith.addi %p90, %r : tensor<3xi32>
+  %add = arith.addi %p64, %r : tensor<3xi32>
+  %base = tt.splat %offset : i32 -> tensor<3xi32>
+  %dynamic = arith.addi %r, %base : tensor<3xi32>
+  %bound = arith.constant dense<3> : tensor<3xi32>
+  %m0 = arith.cmpi slt, %square, %bound : tensor<3xi32>
+  %m1 = arith.cmpi slt, %mul, %bound : tensor<3xi32>
+  %m2 = arith.cmpi slt, %add, %bound : tensor<3xi32>
+  %m3 = arith.cmpi slt, %dynamic, %bound : tensor<3xi32>
+  %ptr = tt.splat %dst : !tt.ptr<f32> -> tensor<3x!tt.ptr<f32>>
+  %p = tt.addptr %ptr, %r : tensor<3x!tt.ptr<f32>>, tensor<3xi32>
+  %v = arith.constant dense<1.0> : tensor<3xf32>
+  tt.store %p, %v, %m0 : tensor<3x!tt.ptr<f32>>
+  tt.store %p, %v, %m1 : tensor<3x!tt.ptr<f32>>
+  tt.store %p, %v, %m2 : tensor<3x!tt.ptr<f32>>
+  tt.store %p, %v, %m3 : tensor<3x!tt.ptr<f32>>
+  tt.return
+}

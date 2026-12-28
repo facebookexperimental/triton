@@ -13,6 +13,7 @@ namespace OpTrait {
 namespace impl {
 LogicalResult verifyEquivalentMemDescType(Type typeA, Type typeB);
 LogicalResult verifyMemDescLayouts(Operation *op);
+LogicalResult verifyMixedRadixSharedAccesses(Operation *op);
 } // namespace impl
 
 // Trait applied to all Triton GPU MLIR ops.  Checks that the layouts of
@@ -31,6 +32,21 @@ class MemDescViewTrait
     : public mlir::OpTrait::TraitBase<ConcreteType, MemDescViewTrait> {
   // Optional: Add methods or verification logic here
 };
+
+template <typename ConcreteType>
+class VerifyMixedRadixSharedAccessesTrait
+    : public TraitBase<ConcreteType, VerifyMixedRadixSharedAccessesTrait> {
+public:
+  static LogicalResult verifyTrait(Operation *op) {
+    return impl::verifyMixedRadixSharedAccesses(op);
+  }
+};
+
+// The operation maps shared-memory coordinates through the allocation layout.
+template <typename ConcreteType>
+class MixedRadixSharedAccessTrait
+    : public mlir::OpTrait::TraitBase<ConcreteType,
+                                      MixedRadixSharedAccessTrait> {};
 
 template <typename ConcreteType>
 class LocalLoadTrait

@@ -179,17 +179,17 @@ void LayoutBackwardPropagation::visitWarpSpecRegionArgs(
   }
 }
 
-// A rank-changing memdesc_reinterpret whose result layout is user pinned
-// (local_reinterpret with an explicit layout) is an independent view of the
-// same bytes: its layout says nothing about the source's, and the source's
-// layout must not overwrite it.
-static bool isPinnedRankChangingView(Operation *op) {
+bool isIndependentPinnedView(Operation *op) {
   auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
-  if (!reinterpret ||
-      !isa_and_nonnull<UserLayoutAttr>(reinterpret.getType().getEncoding()))
+  if (!reinterpret)
     return false;
-  auto srcTy = cast<ttg::MemDescType>(reinterpret.getSrc().getType());
-  return srcTy.getRank() != reinterpret.getType().getRank();
+  Attribute pin = reinterpret.getType().getEncoding();
+  if (!isa_and_nonnull<UserLayoutAttr>(pin))
+    return false;
+  Attribute srcPin = reinterpret.getSrc().getType().getEncoding();
+  return reinterpret.getSrc().getType().getRank() !=
+             reinterpret.getType().getRank() ||
+         (isa_and_nonnull<UserLayoutAttr>(srcPin) && srcPin != pin);
 }
 
 static bool hasExplicitLayoutUserThroughAliases(Value root) {
@@ -231,7 +231,7 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
     ArrayRef<const LayoutEncodingLattice *> results) {
   LDBG("Visiting operation " << *op << "\n");
   if (isa<tlx::ReleaseLayoutOp, tlx::LocalAliasOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   if (isa<RegionBranchOpInterface, ttg::WarpSpecializePartitionsOp>(op))
@@ -663,7 +663,7 @@ LogicalResult LayoutForwardPropagation::visitOperation(
            ttg::MemDescSubsliceOp, ttg::MemDescDynamicSubsliceOp,
            ttg::MemDescTransOp, ttg::MemDescReshapeOp, ttng::TMEMSubSliceOp,
            ttg::LocalAllocOp, ttng::TMEMAllocOp>(op) ||
-      isPinnedRankChangingView(op))
+      isIndependentPinnedView(op))
     return success();
 
   for (const auto [operandIdx, operandLattice] : llvm::enumerate(operands)) {

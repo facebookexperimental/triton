@@ -29,9 +29,9 @@ Warp specialization requires a persistent kernel: a single 1D grid with `for til
 
 ## Size The Consumer Register Budget
 
-Choose how to size registers from the compiler version first. Triton 3.8 and older cannot set the default partition's budget explicitly, so the consumer budget there comes from the table below. On anything newer (Beta), never leave the default partition on leftover registers: set `num_regs=` explicitly on every partition, the default included, and calculate the values directly as described after the table.
+Probe whether the installed TLX supports a default-task budget first, as Calculate Partition Warps And Registers describes; the version string doesn't separate the builds. Where the probe fails, the default can't take an explicit budget, so the consumer budget comes from the table below. Where it succeeds, never leave the default partition on leftover registers: set `num_regs=` explicitly on every partition, the default included, and calculate the values directly as described after the table.
 
-Pick the consumer `num_regs=` value from this table (Hopper warp-spec FA / GEMM, Triton 3.8 and older):
+Pick the consumer `num_regs=` value from this table (Hopper warp-spec FA / GEMM, no default-task support):
 
 | Family | Single consumer (`replicate=1`) | Pingpong consumer (`replicate=2`) |
 |---|---|---|
@@ -50,9 +50,9 @@ per_thread_regs ~= (BLOCK_M_SPLIT * HEAD_DIM * acc_regs) / (consumer_num_warps *
 
 where `BLOCK_M_SPLIT = BLOCK_M / replicate`, `acc_regs` is 1 for fp32 (0.5 for fp16/bf16), and per-thread softmax overhead is ~16/24/40 regs for HEAD_DIM 64/128/256. If this lower bound exceeds the table default, the default under-budgets the consumer — raise it and audit for exotic accumulator dtype or softmax overhead. If the bound sits below the default, the default stands (it is a cap, not a prediction).
 
-Skip silently when the consumer `tlx.async_task` already carries an explicit `num_regs=` value; re-emitting a default over it is a no-op at best and an override at worst. Use the canonical keyword `num_regs=N` (`registers=N` is accepted as a compatibility alias).
+Don't overwrite an explicit consumer `num_regs=` that already matches the plan — re-emitting a table value over it is a no-op at best and an override at worst — but don't skip the rest of the check either. Non-default tasks are all-or-none, and an omitted default still needs a value wherever the probe succeeds. Use the canonical keyword `num_regs=N` (`registers=N` is accepted as a compatibility alias).
 
-On Beta (newer than Triton 3.8), skip the table and calculate every partition's `num_regs=` directly:
+Where the probe succeeds, don't use the table as the plan; calculate every partition's `num_regs=` directly:
 
 1. Start from full utilization of the register budget: give each explicit partition its calculated requirement, then assign the default partition the remainder of the per-CTA budget instead of accepting whatever is left over implicitly. State the arithmetic in the candidate so the split is auditable.
 2. Check the result in NCU before accepting it: read register spills and achieved occupancy together with the kernel's desired usage. If the kernel spills, trade registers back from the partition with slack; if it does not spill and occupancy leaves SMs idle, consider whether the freed budget lets an additional kernel run concurrently, and only keep the split when that concurrency is real.
@@ -79,11 +79,52 @@ Duplicate the default role with `replicate=N` on the default task: codegen keeps
 
 ## Account For Empty Partitions
 
-Total warps must be a multiple of 4. Task `num_warps` sum across the default and every explicit partition: the 4+1 split above totals 5, so 3 empty warps pad the CTA to 8 — allocated but unused, each still costing 24 registers.
+Total warps must be a multiple of 4. Task `num_warps` sum across the default and every explicit partition: the 4+1 split above totals 5, so 3 empty warps pad the CTA to 8 — allocated but unused, and requesting 24 registers each when the non-default tasks request registers.
 
 Since the empty warps and their registers are paid for anyway, experiment with assigning the spare warps real work: an additional warp group doing redundant work (e.g., recompute over reload) can save SMEM or bandwidth at no extra warp cost.
 
 Budget total allocated warps against 16 as a guideline (no hard warp-specialize cap is enforced in the TLX compiler; Hopper CTAs allow far more) — count the default, explicit partitions, and empty padding against it.
+
+## Calculate Partition Warps And Registers
+
+These formulas describe the backend's allocation (`AllocateWarpGroups`) when some task requests registers; if no task sets `num_regs=`, the compiler emits no `setmaxnreg` at all. Whether the default task accepts an explicit `num_regs=` is a capability of the installed TLX, so check it with a small compile probe rather than trusting the version string — default-task support landed while Beta still reported 3.8.0. When the probe passes, run the arithmetic below to derive each partition's value and write every value explicitly, the default included (see Size The Consumer Register Budget). When it doesn't, the same arithmetic predicts the implicit split the kernel will run with.
+
+Expand replicas before counting anything, and take the maximum across regions:
+
+```
+# 1. Warps, per async_tasks region
+explicit(region) = sum(num_warps * replicate for non-default tasks)
+                 + (default_replicate - 1) * config_num_warps
+explicit = max over regions          # the module pads every region to the largest
+total    = config_num_warps + ceil(explicit / 4) * 4
+empty(region) = total - config_num_warps - explicit(region)
+```
+
+A 4-warp default replicated twice plus a 1-warp producer has `explicit = 5` and launches 12 warps, not 8, and several `async_tasks` regions share that one total instead of adding up. Treat 16 total warps as a budgeting guideline, not a cap: nothing in the compiler rejects a larger total, it just pads to whole warpgroups.
+
+```
+# 2. Launch budget: maxnreg defaults to None in triton.Config
+maxnreg = the Config/launch override if set, else floor8(65536 / (total * 32))
+pool    = maxnreg * total * 32
+```
+
+The fallback is 256 at 8 warps, 168 at 12, and 128 only at 16, so never budget an 8- or 12-warp kernel against 128. Rounding down to 8 also shrinks the pool below the 65,536-register file — 64,512 at 12 warps — and `pool` is the bound the requests have to fit. On current Beta, a fully explicit split with no override instead derives the launch `maxnreg` from the requested total, clamped to that fallback, so checking the requests against `pool` is still the check that matters.
+
+```
+# 3. Registers: warpgroups take their largest request, the rest share what's left
+group_regs  = max request among the partitions in each 4-warp group
+remaining   = pool - sum(group_regs * threads_g for groups with a request)
+                   - (default_regs * default_threads if the default sets num_regs=)
+shared_regs = floor8(remaining / sharing_threads)
+```
+
+Sharing threads are the default's when it omits `num_regs=`, plus any warpgroup without a request. TLX rejects mixing `num_regs=` across non-default tasks (all or none), so an unbudgeted group arises only when just an unreplicated default sets it — in that case the producer and the padding warps share the remainder and don't drop to 24. Padding partitions request 24 whenever the non-default tasks request registers, and the warpgroup max then decides what their group actually gets.
+
+The common implicit case is the reverse: the non-default tasks set `num_regs=` and the default takes the remainder, `floor8((maxnreg * total_threads - sum(group_regs * threads_g)) / default_threads)`. The tutorial layout shows why the general form matters. With the producer in a 4-warp default and consumers at `replicate=2, num_regs=232`, 12 warps launch with `maxnreg = 168` and the default runs with 40 registers inside its region. Don't substitute `maxnreg + (maxnreg - 24) * worker_warps / default_warps`: that's only the transient value the default reaches at kernel entry if every worker warpgroup surrenders to 24, and it gives 256 (capped) for that same layout.
+
+Placement follows from that, not from a rule that the default must be the consumer. The default absorbs the remainder only when it has no `num_regs=`, which is why putting the producer there and giving the consumers an explicit 232 is valid and fast; once every count is explicit, the placement is a free choice. Decide requests from NCU evidence — cut where the profiler shows registers can be avoided, and where spills are unavoidable put them where they cost least (off the critical path; a spilling producer hurts less than a spilling WGMMA consumer).
+
+Two bounds decide whether any of this takes effect: the fixed requests must fit `pool`, and `shared_regs` must reach 24 (32 when the sharing default has assert or print). A 240/240/32 split at 12 warps adds up to exactly 65,536 and still misses the 64,512 pool. Triton 3.8 drops register optimization silently in both cases, emitting no `setmaxnreg` at all; current Beta reports an error instead. Explicit requests aren't rounded for you either — the frontend rejects a `num_regs=` that isn't a multiple of 8, and only inferred, minimum, and shared values get rounded in the backend — so step any change by 8. Lowering `maxnreg` to trade registers for occupancy is a non-persistent move: a statically persistent kernel already owns its SMs for the launch lifetime, so do not make that trade for one without a broader context (what else runs on the device, and whether concurrent kernels are even expected).
 
 ## Check The SMEM Precondition Before Rewriting
 
@@ -133,9 +174,12 @@ Producer and consumer advance identical counters. Resetting phase per tile deadl
 - Sharp regression at bit-exact output on a compute-saturated baseline: the gate misjudged — revert.
 - Undersized default: autotune `num_warps` below 4 starves a WGMMA default — raise `num_warps` to at least one warpgroup.
 - Copying the default body into explicit warp-group tasks to replicate it: duplicated work and lost `async_task_replica_id()` semantics — use `replicate=N` on the default task instead.
-- Sub-multiple-of-4 warp total: the shortfall is allocated as empty warps at 24 registers each — size up deliberately or assign the spares redundant work.
-- Over 16 total warps: above the cap — shrink the autotune `num_warps` or an explicit partition.
+- Sub-multiple-of-4 warp total: the shortfall is allocated as empty warps — size up deliberately or assign the spares redundant work.
+- Over 16 total warps: not a cap, but recount with replicas expanded before accepting it — a replicated default is the usual surprise.
+- Producer sharing the remainder: when only the default sets `num_regs=`, the producer and padding don't drop to 24 — set `num_regs=` on every task instead.
+- Over-reserved pool: requests above `floor8(65536 / total_threads) * total_threads`, or a shared remainder below 24, skip register optimization silently on 3.8 — shrink a request.
+- Non-multiple-of-8 `num_regs=`: rejected outright, not rounded up — step all register counts by 8.
 
 ## Validate The Rewrite
 
-Verify correctness at the kernel's standard dtype tolerance across shapes, boundary tiles, and repeated launches. Re-run NCU: the long-scoreboard share must fall, the tensor pipe must rise, and `Stall_Barrier` must not balloon. Promotion requires a stable end-to-end win; fitting the budget is necessary but not sufficient.
+Verify correctness at the kernel's standard dtype tolerance across shapes, boundary tiles, and repeated launches. Re-run NCU: the long-scoreboard share must fall, the tensor pipe must rise, and `Stall_Barrier` must not balloon. Check the PTX for `setmaxnreg` before trusting any register split, since 3.8 drops the whole optimization without a diagnostic when the pool bounds miss. Promotion requires a stable end-to-end win; fitting the budget is necessary but not sufficient.
