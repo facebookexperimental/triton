@@ -65,7 +65,8 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     %mask = arith.cmpi slt, %bc, %kb : tensor<64x104xi32>
     %sp = tt.splat %pa : !tt.ptr<f16> -> tensor<64x104x!tt.ptr<f16>>
     %tok = ttg.async_copy_global_to_local %sp, %tile mask %mask other %cst0 : tensor<64x104x!tt.ptr<f16>> -> !ttg.memdesc<64x104xf16, #nvmma_b2, #smem_b2, mutable>
-    ttg.async_wait %tok {num = 0 : i32}
+    %group = ttg.async_commit_group tokens %tok
+    ttg.async_wait %group {num = 0 : i32}
     %a = ttg.local_load %tile : !ttg.memdesc<64x104xf16, #nvmma_b2, #smem_b2, mutable> -> tensor<64x104xf16>
     %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<104x128x!tt.ptr<f16>>
     %b = tt.load %sb : tensor<104x128x!tt.ptr<f16>>
