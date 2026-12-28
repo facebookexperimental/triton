@@ -4531,7 +4531,7 @@ def _group_owner_rolling_fp32_chunk_s3(
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     # Each owner's dK scale must round to FP32 before any owner-fold addition.
     # This opaque register identity also leaves dV's original FP32 value intact.
-    current_part = tl.inline_asm_elementwise("", "=v,0", [current_part], dtype=tl.float32, is_pure=False, pack=1)
+    current_part = tlx.amd_register_class_anchor(current_part, register_class="vgpr")
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     local_n = tlx.rematerialized_range(0, 128, 300 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
     local_d = tlx.rematerialized_range(0, 64, 310 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
@@ -5231,7 +5231,7 @@ def _group_owner_rolling_fp32_chunk_s4(
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     # Each owner's dK scale must round to FP32 before any owner-fold addition.
     # This opaque register identity also leaves dV's original FP32 value intact.
-    current_part = tl.inline_asm_elementwise("", "=v,0", [current_part], dtype=tl.float32, is_pure=False, pack=1)
+    current_part = tlx.amd_register_class_anchor(current_part, register_class="vgpr")
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     local_n = tlx.rematerialized_range(0, 128, 300 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
     local_d = tlx.rematerialized_range(0, 64, 310 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
@@ -6254,6 +6254,12 @@ def fa_varlen_backward(q, k, v, o, do, lse, plan, sm_scale, causal=False, dq_ato
                 num_stages=1,
                 matrix_instr_nonkdim=16,
                 llvm_fn_attrs=core_llvm_attrs,
+                # Split ds_read2_b64 pairs only for generic noncausal MHA above
+                # the cached-stats boundary: splitting measured faster there,
+                # while the cached-stats specialization is where the loss
+                # lives and the GQA and causal specializations of this kernel
+                # didn't change codegen at all. None keeps the LLVM default.
+                combine_ds_read_b64=False if (group_size == 1 and not causal and not cache_mha_stats) else None,
             )
     reduction_splits = query_splits if chunked_prefix_fp32_case else kv_splits
     if reduction_splits > 1 and not rolling_fp32_case:

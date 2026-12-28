@@ -70,7 +70,7 @@ def _qk_mfma(q, kt):
 def _lanes(N: tl.constexpr):
     """`tl.arange(0, N)` that LLVM can neither hoist out of a loop nor merge with another segment's copy: either
     keeps the lane offsets (and every address derived from them) live, and spilled, across the pipeline."""
-    x = tl.inline_asm_elementwise("; lanes $0", "=v,0", [tl.arange(0, N)], dtype=tl.int32, is_pure=False, pack=1)
+    x = tlx.amd_register_class_anchor(tl.arange(0, N), register_class="vgpr")
     return tl.max_contiguous(tl.multiple_of(x, N), N)
 
 

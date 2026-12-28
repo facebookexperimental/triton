@@ -25,6 +25,7 @@ from types import SimpleNamespace
 import torch
 from triton.compiler.compiler import ASTSource, compile as triton_compile
 from triton.compiler.errors import CompilationError
+from triton.runtime.errors import OutOfResources
 from triton.backends.amd import compiler as amd_compiler
 from triton.tlx.ops.kernels.flash_attn import gfx950 as _amd_fa_cluster_module
 from triton.tlx.ops.kernels.mm_mxfp import gfx950 as _amd_mm_mxfp
@@ -3409,6 +3410,21 @@ def test_amd_regalloc_codegen_options_are_cache_keyed():
         "greedy-regclass-priority-trumps-globalness",
         "amdgpu-disable-unclustered-high-rp-reschedule",
     ]
+
+
+def test_amd_combine_ds_read_b64_is_cache_keyed_and_validated():
+    baseline = amd_compiler.HIPOptions(arch="gfx950")
+    split = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=False)
+    combined = amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=True)
+
+    # Unset keeps the LLVM default and passes no flag at all.
+    assert baseline.combine_ds_read_b64 is None
+    assert amd_compiler._get_codegen_flags(baseline) == []
+    assert amd_compiler._get_codegen_flags(split) == ["amdgpu-combine-ds-read-b64=false"]
+    assert amd_compiler._get_codegen_flags(combined) == ["amdgpu-combine-ds-read-b64=true"]
+    assert len({baseline.hash(), split.hash(), combined.hash()}) == 3
+    with pytest.raises(ValueError, match="combine_ds_read_b64 must be a bool or None"):
+        amd_compiler.HIPOptions(arch="gfx950", combine_ds_read_b64=0)
 
 
 def test_amd_sched_group_barrier_options_are_cache_keyed_and_validated():
@@ -7157,6 +7173,48 @@ def test_amd_split_workgroup_barrier_requires_gfx1250(compile_fn):
         )
 
 
+@triton.jit
+def _fence_async_shared_kernel(X, Y, BLOCK: tl.constexpr, SCOPE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    buf = tlx.local_alloc((BLOCK, ), tl.float32, 1)
+    tlx.local_store(buf[0], tl.load(X + offsets))
+    tlx.fence(SCOPE)
+    tlx.workgroup_barrier()
+    tl.store(Y + offsets, tlx.local_load(buf[0]))
+
+
+def _compile_fence_async_shared(target, scope="async_shared"):
+    return compile_for_target(
+        _fence_async_shared_kernel,
+        signature={"X": "*fp32", "Y": "*fp32", "BLOCK": "constexpr", "SCOPE": "constexpr"},
+        constexprs={"BLOCK": 256, "SCOPE": scope},
+        target=target,
+    )
+
+
+@pytest.mark.parametrize("target", [GFX1250, GFX950], ids=["gfx1250", "gfx950"])
+def test_fence_async_shared_amd(target):
+    """On gfx1250 the fence ORs into a scratch area past the 1 KiB buffer; elsewhere it lowers to nothing."""
+    compiled = _compile_fence_async_shared(target)
+    assert len(re.findall(r"amdg\.fence_async_shared\b", compiled.asm["ttgir"])) == 1
+    gfx1250 = target is GFX1250
+    asm = compiled.asm["amdgcn"]
+    assert asm.count("ds_or_b32") == (1 if gfx1250 else 0)
+    assert compiled.metadata.shared == 1024 + (4 * 32 if gfx1250 else 0)
+    if gfx1250:
+        # The wave drains its LDS store before it reaches the barrier.
+        fence = asm.index("ds_or_b32")
+        assert asm.index("ds_store") < fence < asm.index("s_wait_dscnt", fence) < asm.index("s_barrier_signal -1")
+        # The out-of-resource report lists the scratch reservation.
+        error = OutOfResources(compiled.metadata.shared, 0, "shared memory", compiled.metadata.shared_memory_breakdown)
+        assert "reservation [fence_async_shared]: 128 bytes at offset 1024" in str(error)
+
+
+def test_fence_async_shared_cluster_amd_rejected():
+    with pytest.raises(CompilationError, match="fence scope 'async_shared_cluster' is not supported on AMD targets"):
+        _compile_fence_async_shared(GFX1250, "async_shared_cluster")
+
+
 def test_async_amd_desc_store_compiles_gfx1250(device):
     """async_amd_descriptor_store produces TDM store ops in TTGIR."""
     compiled = compile_for_gfx1250(
@@ -9052,15 +9110,15 @@ def test_attention_backward_occ1_assembly(shape, q_splits, packed_dq):
     assert int(re.search(r"\.vgpr_count:\s*(\d+)", assembly)[1]) <= 1024
     # TODO(T298388915): restore spill-free codegen for the admitted sizes below.
     expected_private = {
-        ((1, 8, 2, 512), 3, False): 16,
+        ((1, 8, 2, 512), 3, False): 12,
         ((1, 8, 2, 4096), 1, False): 12,
         ((1, 8, 2, 8192), 1, False): 12,
-        ((1, 4, 4, 512), 2, False): 16,
-        ((1, 4, 4, 512), 3, False): 16,
-        ((1, 4, 4, 512), 4, False): 16,
-        ((1, 64, 8, 512), 2, False): 16,
-        ((1, 64, 8, 512), 3, False): 16,
-        ((1, 64, 8, 512), 4, False): 16,
+        ((1, 4, 4, 512), 2, False): 12,
+        ((1, 4, 4, 512), 3, False): 12,
+        ((1, 4, 4, 512), 4, False): 12,
+        ((1, 64, 8, 512), 2, False): 12,
+        ((1, 64, 8, 512), 3, False): 12,
+        ((1, 64, 8, 512), 4, False): 12,
     }.get((shape, q_splits, packed_dq), 0)
     assert int(re.search(r"\.private_segment_fixed_size:\s*(\d+)", assembly)[1]) == expected_private
     assert kernel.metadata.shared == (215536 if config.occ1_pad_k else 211456)
@@ -9399,3 +9457,34 @@ def test_attention_backward_causal_split_selection(shape, splits, packed_dq):
 
     config = select_config(shape[-1], *shape[:3], num_cus=192, packed_dq=packed_dq, causal=True)
     assert config == _attention_backward_causal_config(packed_dq, splits)
+
+
+@triton.jit
+def _amd_hip_utils_kernel(Time, Id):
+    offsets = tl.arange(0, 64)
+    start = tl.extra.hip.memrealtime()
+    tl.store(Time + offsets, start)
+    tl.store(Time + 64 + offsets, tl.extra.hip.memrealtime())
+    tl.store(Id + offsets, tl.extra.hip.smid())
+
+
+@pytest.mark.parametrize("target,time_intrinsic,time_insn,hwreg", [
+    (GFX942, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GFX950, "llvm.amdgcn.s.memrealtime", "s_memrealtime", 4 | (8 << 6) | (7 << 11)),
+    (GPUTarget("hip", "gfx1100", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GPUTarget("hip", "gfx1200", 32), "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+    (GFX1250, "llvm.amdgcn.s.sendmsg.rtn.i64", "s_sendmsg_rtn_b64", 23 | (10 << 6) | (3 << 11)),
+])
+def test_amd_hip_utils_use_intrinsics(target, time_intrinsic, time_insn, hwreg):
+    compiled = compile_for_target(_amd_hip_utils_kernel, signature={"Time": "*i64", "Id": "*i32"}, constexprs={},
+                                  target=target)
+    llir = compiled.asm["llir"]
+    # Both impure timer reads survive; neither helper uses inline assembly.
+    assert sum(f"call i64 @{time_intrinsic}(" in line for line in llir.splitlines()) == 2
+    assert f"@llvm.amdgcn.s.getreg(i32 {hwreg})" in llir
+    assert "asm " not in llir
+    amdgcn = compiled.asm["amdgcn"]
+    assert amdgcn.count(time_insn) == 2
+    assert "s_getreg_b32" in amdgcn
+    # LLVM inserts the counter wait the old inline asm spelled out.
+    assert "s_waitcnt" in amdgcn or "s_wait_kmcnt" in amdgcn

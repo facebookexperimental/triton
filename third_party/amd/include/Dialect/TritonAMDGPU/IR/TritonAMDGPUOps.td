@@ -400,7 +400,7 @@ def BufferLoadOp
 def BufferLoadToLocalOp
     : TT_AMDGPU_Op<
           "buffer_load_to_local",
-          [FoldTruePredicate, GlobalToLocalCopyTrait, AttrSizedOperandSegments, BufferOpInterface,
+          [FoldTruePredicate, GlobalToLocalCopyTrait, CommitGroupCopyToLocalTrait, AttrSizedOperandSegments, BufferOpInterface,
            DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"dest element type matches the element type of ptr", "dest", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
@@ -2217,6 +2217,29 @@ def WorkgroupBarrierWaitOp : TT_AMDGPU_Op<"workgroup_barrier_wait"> {
     Second half of a split workgroup barrier: waits until every thread of
     the workgroup has executed its `amdg.workgroup_barrier_signal`. See
     `amdg.workgroup_barrier_signal` for the pairing convention.
+  }];
+  let assemblyFormat = "attr-dict";
+}
+
+//===----------------------------------------------------------------------===//
+// FenceAsyncSharedOp
+//===----------------------------------------------------------------------===//
+
+def FenceAsyncSharedOp : TT_AMDGPU_Op<"fence_async_shared"> {
+  let summary = "Make this wave's earlier LDS writes visible to async copies";
+  let description = [{
+    On gfx1250, makes the LDS writes that the executing wave issued before
+    this op visible to asynchronous copies that read LDS, such as TDM stores.
+    It does not synchronize waves, so a barrier is still required before the
+    TDM store.
+
+    On other AMD targets, this op has no effect.
+
+    This op is the AMD counterpart of `ttng.fence_async_shared`, but it is
+    narrower. It orders only DS writes before asynchronous reads of LDS, such
+    as TDM stores. It does not order asynchronous writes to LDS, such as TDM
+    loads, with DS accesses, and it has no cluster scope. Membar and fence
+    insertion do not handle it as they handle `ttng.fence_async_shared`.
   }];
   let assemblyFormat = "attr-dict";
 }
