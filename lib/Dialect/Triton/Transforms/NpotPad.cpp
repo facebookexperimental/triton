@@ -589,14 +589,8 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       auto load = src.getDefiningOp<LoadOp>();
       if (!load)
         continue;
-      if (auto forOp = load->getParentOfType<scf::ForOp>()) {
-        IntegerAttr stages =
-            TritonDialect::getLoaded(forOp)->getNumStagesAttrHelper().getAttr(
-                forOp);
-        int64_t loopStages = stages ? stages.getInt() : numStages;
-        if (useAsyncCopy && loopStages > 1)
-          access.asyncStages = loopStages;
-      }
+      access.asyncStages =
+          getNpotAsyncCopyStages(load, numStages, useAsyncCopy);
       const AxisInfo &info = *getAxisInfo(load.getPtr());
       SmallVector<unsigned> order =
           getOrderFromContiguity(info.getContiguity());
@@ -642,7 +636,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
       return mixedRadix.getMixedRadixUnsupportedReason(
           exact->getLinearLayout());
     return getNpotDotUnsupportedReason(op, exact->getLinearLayout(), target,
-                                       warps, nonKDim);
+                                       warps, nonKDim, numStages, useAsyncCopy);
   };
   // A dot or a descriptor remarks its target reason; else a padded connected
   // component remarks the first reason it pads, once.
@@ -668,6 +662,7 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
   llvm::MapVector<Value, Accesses> accesses;
   DenseMap<Value, Operation *> firstOps;
   DenseSet<Value> seen, remarked, unpaddable;
+  DenseMap<Value, SmallVector<Operation *>> dots;
   // A tensor in a non-linear encoding legal at its shape has its
   // layout fixed by its producer, so its component takes no chosen
   // pad; a producer-rejected shape still pads through rejects().
@@ -726,8 +721,11 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
         remarked.insert(leader);
       }
       pad(leader, op, *reason);
-    } else if (std::optional<std::string> reason = slowDot(op)) {
-      slowReasons.try_emplace(leader, op, *reason);
+    } else {
+      if (std::optional<std::string> reason = slowDot(op))
+        slowReasons.try_emplace(leader, op, *reason);
+      if (isa<DotOpInterface>(op))
+        dots[leader].push_back(op);
     }
     if (std::optional<std::pair<int64_t, int64_t>> n = vectorAccesses(op)) {
       Accesses &sum = accesses.try_emplace(leader, Accesses{op}).first->second;
@@ -744,8 +742,24 @@ ExactComponents::ExactComponents(ModuleOp mod, int numWarps, int threadsPerWarp,
                 "NPOT mixed-radix layout is not yet supported for {0}",
                 v.getType()));
   });
+  // Padding that spills where exact does not costs more than the vector
+  // accesses it saves; exact must not spill in any dot of the component.
+  auto onlyPaddedSpills = [&](Value leader) {
+    bool paddedSpills = false;
+    for (Operation *dot : dots.lookup(leader)) {
+      auto spills = [&](bool padded) {
+        return npotDotExceedsRegisterBudget(
+            dot, padded, warpsFor(dot->getBlock()), numStages, useAsyncCopy,
+            *axisInfo, target);
+      };
+      if (spills(/*padded=*/false))
+        return false;
+      paddedSpills |= spills(/*padded=*/true);
+    }
+    return paddedSpills;
+  };
   for (auto &[leader, sum] : accesses)
-    if (sum.exact > sum.pow2)
+    if (sum.exact > sum.pow2 && !onlyPaddedSpills(leader))
       slowReasons.try_emplace(
           leader, sum.first,
           llvm::formatv("NPOT loads and stores pad: exact takes {0} vector "

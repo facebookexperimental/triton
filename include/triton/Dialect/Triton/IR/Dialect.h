@@ -171,6 +171,13 @@ struct NpotDotOperandAccess {
   unsigned asyncStages;
 };
 
+// The stages the pipeliner copies `load` to shared memory in: its loop's
+// tt.num_stages, else `numStages`. It copies only loads in multi-stage loops,
+// and only when `useAsyncCopy`; else 0.
+unsigned getNpotAsyncCopyStages(LoadOp load, int numStages, bool useAsyncCopy);
+
+class ModuleAxisInfoAnalysis;
+
 // Implemented by the dialect of a target's MMA ops. The pad pass and the
 // target's lowering ask the one whose prefix matches ttg.target.
 class NpotTargetLegality : public DialectInterface::Base<NpotTargetLegality> {
@@ -186,8 +193,8 @@ public:
   // if none.
   virtual std::optional<std::string>
   getDotUnsupportedReason(Operation *dot, const LinearLayout &layout,
-                          StringRef target, int numWarps,
-                          int nonKDim) const = 0;
+                          StringRef target, int numWarps, int nonKDim,
+                          int numStages, bool useAsyncCopy) const = 0;
 
   // Why an exact `dot` is slower than padded on `target` when its A and B are
   // accessed as `operands` say, or std::nullopt. `nonKDim` is as above.
@@ -196,6 +203,16 @@ public:
                    int numWarps, int threadsPerWarp, int nonKDim,
                    StringRef target) const {
     return std::nullopt;
+  }
+
+  // Whether `dot`'s pow2 tile if `padded`, else its exact tile, exceeds the
+  // target's register budget with `numWarps` warps; false without a model.
+  virtual bool dotExceedsRegisterBudget(Operation *dot, bool padded,
+                                        int numWarps, int numStages,
+                                        bool useAsyncCopy,
+                                        ModuleAxisInfoAnalysis &axisInfo,
+                                        StringRef target) const {
+    return false;
   }
 
   // Why a global-to-shared async `copy` of mixed-radix `layout` can't lower on
@@ -218,13 +235,21 @@ StringRef getModuleTarget(Operation *op);
 // or std::nullopt; without one the dot isn't supported.
 std::optional<std::string>
 getNpotDotUnsupportedReason(Operation *dot, const LinearLayout &layout,
-                            StringRef target, int numWarps, int nonKDim);
+                            StringRef target, int numWarps, int nonKDim,
+                            int numStages, bool useAsyncCopy);
 
 // The same for the target's cost of an exact `dot` (see getDotSlowReason).
 std::optional<std::string>
 getNpotDotSlowReason(Operation *dot, ArrayRef<NpotDotOperandAccess> operands,
                      int numWarps, int threadsPerWarp, int nonKDim,
                      StringRef target);
+
+// The same for whether `dot` exceeds the register budget (see
+// dotExceedsRegisterBudget); false without an MMA target.
+bool npotDotExceedsRegisterBudget(Operation *dot, bool padded, int numWarps,
+                                  int numStages, bool useAsyncCopy,
+                                  ModuleAxisInfoAnalysis &axisInfo,
+                                  StringRef target);
 
 // The same for a global-to-shared async `copy` of mixed-radix `layout`.
 std::optional<std::string>

@@ -35,6 +35,12 @@ private:
   unsigned sectorBytes;
   DenseMap<Operation *, unsigned> elementsPerThread;
 };
+
+// The mixed-radix layout Coalesce gives NPOT global access `op`.
+FailureOr<LinearEncodingAttr>
+buildCoalescedMixedRadixEncoding(ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                 Operation *op, int numWarps,
+                                 int threadsPerWarp, unsigned maxVecBits = 128);
 } // namespace mlir::triton::gpu
 
 #endif // TRITON_DIALECT_TRITONGPU_TRANSFORMS_COALESCINGUTILS_H_

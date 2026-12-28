@@ -82,7 +82,7 @@ static void pickDescriptorLoadStoreLayout(
 // The vector AxisInfo proves for this access, kept only as wide as adds no
 // registers to the layout the pad pass accepted unless a store predicates off
 // the duplicates (its vector check calls the same helpers).
-static FailureOr<LinearEncodingAttr>
+FailureOr<LinearEncodingAttr>
 buildCoalescedMixedRadixEncoding(ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                  Operation *op, int numWarps,
                                  int threadsPerWarp, unsigned maxVecBits) {
