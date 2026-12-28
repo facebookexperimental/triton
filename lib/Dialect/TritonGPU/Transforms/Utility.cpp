@@ -1586,6 +1586,30 @@ swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
       getIntOrFloatOrPtrBitWidth(type.getElementType()), false);
 }
 
+// swizzleDotOperandLike only matches radix-2 layouts. A mixed-radix value that
+// reaches a dot operand through a transpose takes that operand's swizzle, as
+// SwizzleShmemConvert does, unless the allocator would pad that swizzle.
+static ttg::SwizzledSharedEncodingAttr
+swizzleTransposedDotOperand(Value cvt, ttg::TensorOrMemDesc srcTy,
+                            ttg::CGAEncodingAttr cgaLayout) {
+  if (!cvt.hasOneUse())
+    return {};
+  auto trans = dyn_cast<tt::TransOp>(*cvt.getUsers().begin());
+  if (!trans || trans.getOrder() != ArrayRef<int32_t>{1, 0})
+    return {};
+  auto dot =
+      dyn_cast<ttg::DotOperandEncodingAttr>(trans.getType().getEncoding());
+  if (!dot || ttg::isRadix2Encoding(
+                  cast<RankedTensorType>(cvt.getType()).getEncoding()))
+    return {};
+  auto enc = ttg::SwizzledSharedEncodingAttr::get(
+      cvt.getContext(), dot, srcTy.getShape(), getOrderForMemory(srcTy),
+      cgaLayout, srcTy.getElementTypeBitWidth(), /*needTrans=*/true);
+  if (failed(ttg::getNpotDenseSharedLayout(enc, srcTy.getShape())))
+    return {};
+  return enc;
+}
+
 // If all the transitive uses of the given value have are used by a convert to
 // the same dot operand encoding, return the shared encoding that needs to be
 // used to be compatible with users' layouts. If there are incompatible shared
@@ -1631,6 +1655,9 @@ getSharedEncIfAllUsersAreDotEnc(Value val, bool &incompatible) {
       } else {
         // Try to see if the layout is like an mma microtile
         tempAttr = swizzleDotOperandLike(dstTy, CGALayout);
+        if (!tempAttr)
+          tempAttr =
+              swizzleTransposedDotOperand(user->getResult(0), srcTy, CGALayout);
       }
       if (!tempAttr)
         return std::nullopt;

@@ -302,3 +302,76 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
     tt.return
   }
 }
+
+// -----
+
+// A mixed-radix tile that reaches an MMAv2 operand through tt.trans is staged
+// with that operand's swizzle when its width's pow2 part holds vec * maxPhase.
+// CHECK: #[[$STAGE:shared[0-9]*]] = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+// CHECK-LABEL: @mixed_radix_trans_dot_swizzled
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<{{[0-9]+}}x16x192xf16, #[[$STAGE]]
+#ld = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 16], [0, 32], [0, 64]], lane = [[0, 8], [1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [16, 192]}>
+#kt = #ttg.linear<{register = [[0, 1], [0, 8], [0, 16], [0, 32], [0, 64], [8, 0]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 2, 3, 2], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [16, 192]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mixed_radix_trans_dot_swizzled(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %acc0: tensor<16x16xf32, #mma>, %n: i32) -> tensor<16x16xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = arith.constant dense<1.000000e+00> : tensor<16x192xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+    %rows = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #ld}>>
+    %row = tt.expand_dims %rows {axis = 1 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #ld}>> -> tensor<16x1xi32, #ld>
+    %stride = arith.constant dense<192> : tensor<16x1xi32, #ld>
+    %row_off = arith.muli %row, %stride : tensor<16x1xi32, #ld>
+    %row_2d = tt.broadcast %row_off : tensor<16x1xi32, #ld> -> tensor<16x192xi32, #ld>
+    %cols = tt.make_range {end = 192 : i32, start = 0 : i32} : tensor<192xi32, #ttg.slice<{dim = 0, parent = #ld}>>
+    %col = tt.expand_dims %cols {axis = 0 : i32} : tensor<192xi32, #ttg.slice<{dim = 0, parent = #ld}>> -> tensor<1x192xi32, #ld>
+    %col_2d = tt.broadcast %col : tensor<1x192xi32, #ld> -> tensor<16x192xi32, #ld>
+    %off = arith.addi %row_2d, %col_2d : tensor<16x192xi32, #ld>
+    %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x192x!tt.ptr<f16>, #ld>
+    %ptr = tt.addptr %base, %off : tensor<16x192x!tt.ptr<f16>, #ld>, tensor<16x192xi32, #ld>
+    %acc = scf.for %i = %c0 to %n step %c1 iter_args(%acc_i = %acc0) -> (tensor<16x16xf32, #mma>) : i32 {
+      %k = tt.load %ptr : tensor<16x192x!tt.ptr<f16>, #ld>
+      %k_cvt = ttg.convert_layout %k : tensor<16x192xf16, #ld> -> tensor<16x192xf16, #kt>
+      %k_t = tt.trans %k_cvt {order = array<i32: 1, 0>} : tensor<16x192xf16, #kt> -> tensor<192x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
+      %acc_n = tt.dot %a, %k_t, %acc_i : tensor<16x192xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>> * tensor<192x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<16x16xf32, #mma>
+      scf.yield %acc_n : tensor<16x16xf32, #mma>
+    } {tt.num_stages = 3 : i32}
+    tt.return %acc : tensor<16x16xf32, #mma>
+  }
+}
+
+// -----
+
+// At width 48 that swizzle would make the allocator pad each stage to 64.
+// CHECK: #[[$STAGE:shared[0-9]*]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+// CHECK-LABEL: @mixed_radix_trans_dot_padded_swizzle
+// CHECK: ttg.local_alloc : () -> !ttg.memdesc<{{[0-9]+}}x16x48xf16, #[[$STAGE]]
+#ld = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 16]], lane = [[0, 8], [1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 2, 3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [16, 48]}>
+#kt = #ttg.linear<{register = [[0, 1], [0, 8], [0, 16], [8, 0]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [], block = [], inputRadices = {register = [2, 2, 3, 2], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [16, 48]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @mixed_radix_trans_dot_padded_swizzle(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %acc0: tensor<16x16xf32, #mma>, %n: i32) -> tensor<16x16xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = arith.constant dense<1.000000e+00> : tensor<16x48xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+    %rows = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #ld}>>
+    %row = tt.expand_dims %rows {axis = 1 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #ld}>> -> tensor<16x1xi32, #ld>
+    %stride = arith.constant dense<48> : tensor<16x1xi32, #ld>
+    %row_off = arith.muli %row, %stride : tensor<16x1xi32, #ld>
+    %row_2d = tt.broadcast %row_off : tensor<16x1xi32, #ld> -> tensor<16x48xi32, #ld>
+    %cols = tt.make_range {end = 48 : i32, start = 0 : i32} : tensor<48xi32, #ttg.slice<{dim = 0, parent = #ld}>>
+    %col = tt.expand_dims %cols {axis = 0 : i32} : tensor<48xi32, #ttg.slice<{dim = 0, parent = #ld}>> -> tensor<1x48xi32, #ld>
+    %col_2d = tt.broadcast %col : tensor<1x48xi32, #ld> -> tensor<16x48xi32, #ld>
+    %off = arith.addi %row_2d, %col_2d : tensor<16x48xi32, #ld>
+    %base = tt.splat %p : !tt.ptr<f16> -> tensor<16x48x!tt.ptr<f16>, #ld>
+    %ptr = tt.addptr %base, %off : tensor<16x48x!tt.ptr<f16>, #ld>, tensor<16x48xi32, #ld>
+    %acc = scf.for %i = %c0 to %n step %c1 iter_args(%acc_i = %acc0) -> (tensor<16x16xf32, #mma>) : i32 {
+      %k = tt.load %ptr : tensor<16x48x!tt.ptr<f16>, #ld>
+      %k_cvt = ttg.convert_layout %k : tensor<16x48xf16, #ld> -> tensor<16x48xf16, #kt>
+      %k_t = tt.trans %k_cvt {order = array<i32: 1, 0>} : tensor<16x48xf16, #kt> -> tensor<48x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
+      %acc_n = tt.dot %a, %k_t, %acc_i : tensor<16x48xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>> * tensor<48x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<16x16xf32, #mma>
+      scf.yield %acc_n : tensor<16x16xf32, #mma>
+    } {tt.num_stages = 3 : i32}
+    tt.return %acc : tensor<16x16xf32, #mma>
+  }
+}
