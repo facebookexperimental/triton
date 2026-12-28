@@ -637,7 +637,8 @@ static std::optional<int> dotCanBeProperlyAsync(ttng::WarpGroupDotOp dotOp,
 // `wait 0` appears.
 static void insertAsyncWarpGroupDotWaitInLoop(
     scf::ForOp forOp,
-    const llvm::MapVector<Operation *, int /*iterArgIdx*/> &properlyAsyncDots) {
+    const llvm::MapVector<Operation *, int /*iterArgIdx*/> &properlyAsyncDots,
+    int32_t ptxVersion) {
   if (properlyAsyncDots.empty())
     return;
 
@@ -699,11 +700,19 @@ static void insertAsyncWarpGroupDotWaitInLoop(
     if (!rsDotNeedsWait(asyncDot, forOp))
       continue;
 
+    // A partial wait isn't enough before PTX 9.3 (CUDA 13.3): ptxas
+    // copy-propagates away the protective `mov.b32` copies Triton places
+    // after `wgmma.wait_group N>0`, so the next iteration's conversions can
+    // overwrite physical A registers a pending wgmma may still read. NVIDIA
+    // fixed the race in 13.3 ("Fixed Data Race in WGMMA A/B Register Copy
+    // Propagation",
+    // https://docs.nvidia.com/cuda/archive/13.3.0/cuda-toolkit-release-notes/index.html)
+    // and gives `wait_group 0` as the workaround for older toolkits.
     OpBuilder builder(asyncDot);
     builder.setInsertionPointAfter(asyncDot);
     auto newWait = ttng::WarpGroupDotWaitOp::create(
         builder, asyncDot->getLoc(), ArrayRef<Value>{},
-        properlyAsyncDots.size() - 1);
+        ptxVersion < 93 ? 0 : properlyAsyncDots.size() - 1);
     SmallVector<Value> waitOperands = {asyncDot->getResult(0)};
     threadValuesThroughWait(newWait, waitOperands);
   }
@@ -719,7 +728,7 @@ static void insertAsyncWarpGroupDotWaitInLoop(
   IRRewriter builder(forOp.getContext());
   auto lastAsyncDot = properlyAsyncDots.back().first;
   // If the last dot is an RS dot, we don't need to insert a wait
-  // as we have already inserted a wait(properlyAsyncDots.size() - 1)
+  // as we have already inserted a wait after it above
   if (rsDotNeedsWait(lastAsyncDot, forOp)) {
     return;
   }
@@ -743,7 +752,7 @@ static void insertAsyncWarpGroupDotWaitInLoop(
 // We assume we have space for each dot to be pipelined to depth 2, i.e. each
 // dot op in the loop can have at most 2 warp_group_dot ops in flight at once.
 // (Each warp_group_dot op usually corresponds to a series of wgmma.async ops.)
-void triton::asyncLaunchDots(scf::ForOp forOp) {
+void triton::asyncLaunchDots(scf::ForOp forOp, int32_t ptxVersion) {
   LDBG("Original loop:\n" << *forOp);
 
   // First, change every MMAv3 ttng.warp_group_dot {isAsync=false}
@@ -793,7 +802,7 @@ void triton::asyncLaunchDots(scf::ForOp forOp) {
   // iteration's set of asynchronous dots (and their corresponding async copies
   // from global to shmem) can't start until the first iteration's set has
   // completed.
-  insertAsyncWarpGroupDotWaitInLoop(forOp, properlyAsyncDots);
+  insertAsyncWarpGroupDotWaitInLoop(forOp, properlyAsyncDots, ptxVersion);
 
   // Finally, insert a wait after the loop, waiting for dots from the final
   // iteration of the loop.

@@ -128,30 +128,53 @@ def _bwd_pre_hook_redq(nargs):
 
 
 def _get_bw_redq_configs() -> List[triton.Config]:
+    # Split ds_read2_b64 pairs (combine_ds_read_b64=False) help the larger
+    # training keys and hurt the small-query ones with the same winning tile,
+    # so neither an unconditional launch kwarg nor stock alone is right.
+    # _prune_bw_redq_configs keeps the small-query keys on stock and lets the
+    # tuner choose above them. None keeps the LLVM default (combine). Only
+    # the BLOCK_N=128 families carry split variants: they hold every winner
+    # measured on the training shapes, and splitting the BLOCK_N=64 configs,
+    # which the tuner never picked, split or not, would only add compile and
+    # benchmark work to a kernel that retunes in every process because of
+    # its pre_hook.
     configs = []
     for M in [32, 64]:
         for N in [64, 128]:
             for waves_per_eu in [1, 2, 3]:
-                configs.append(
-                    triton.Config(
-                        {
-                            "BLOCK_M": M,
-                            "BLOCK_N": N,
-                            "matrix_instr_nonkdim": 16,
-                            "waves_per_eu": waves_per_eu,
-                        },
-                        num_stages=1,
-                        num_warps=4,
-                        pre_hook=_bwd_pre_hook_redq,
-                    ))
+                for combine_ds_read_b64 in (None, False) if N == 128 else (None, ):
+                    configs.append(
+                        triton.Config(
+                            {
+                                "BLOCK_M": M,
+                                "BLOCK_N": N,
+                                "matrix_instr_nonkdim": 16,
+                                "waves_per_eu": waves_per_eu,
+                            },
+                            num_stages=1,
+                            num_warps=4,
+                            pre_hook=_bwd_pre_hook_redq,
+                            combine_ds_read_b64=combine_ds_read_b64,
+                        ))
     return configs
 
 
 def _bwd_smoke_configs() -> List[triton.Config]:
     return [
-        c for c in _get_bw_redq_configs()
-        if c.kwargs["BLOCK_M"] == 32 and c.kwargs["BLOCK_N"] == 64 and c.kwargs["waves_per_eu"] == 1
+        c for c in _get_bw_redq_configs() if c.kwargs["BLOCK_M"] == 32 and c.kwargs["BLOCK_N"] == 64
+        and c.kwargs["waves_per_eu"] == 1 and c.combine_ds_read_b64 is None
     ]
+
+
+def _prune_bw_redq_configs(configs, named_args, **kwargs):
+    # The tuner cannot be trusted with the split variants at small query
+    # lengths: its benchmark loop ranks split candidates that lose in
+    # steady state above the stock winner there, in both directions of
+    # tile, so curated space keeps only stock configs when the autotune
+    # key's max_q_len is at most 64. Full space stays unpruned.
+    if kwargs["max_q_len"] <= 64:
+        return [c for c in configs if c.combine_ds_read_b64 is None]
+    return configs
 
 
 @triton.jit
@@ -427,6 +450,7 @@ def _tlx_gfx950_cross_attn_bwd_inner(  # noqa C901
 @_space_autotune(
     configs=_get_bw_redq_configs(),
     smoke_configs=_bwd_smoke_configs(),
+    curated_prune=_prune_bw_redq_configs,
     key=[
         "AUTOTUNE_Z",
         "H",
@@ -973,8 +997,10 @@ def _tlx_gfx950_cross_attn_bwd_impl(  # noqa C901
     bwd_variant: Optional[str] = None,
     OUT: Optional[torch.Tensor] = None,
     backward_route: Optional[str] = None,
+    space: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not enable_tma, "TMA is CUDA-only and not supported on gfx950"
+    torch._assert(space in (None, "curated", "full", "smoke"), "Unsupported HSTU cross-attention autotune space")
     _validate_backward_variant(bwd_variant, truncate_method)
     if max_q_len is None:
         max_q_len = max_seq_len
@@ -1287,7 +1313,7 @@ def _tlx_gfx950_cross_attn_bwd_impl(  # noqa C901
         grid = lambda meta: (Z * H_kv, )  # noqa E731
     else:
         grid = lambda meta: (Z * H, 1)  # noqa E731
-    _tlx_gfx950_cross_attn_bwd[grid](
+    _tlx_gfx950_cross_attn_bwd.select(space)[grid](
         Q=q,
         K=k,
         V=v,

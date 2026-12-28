@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "mlir/Analysis/Liveness.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/Alias.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -473,6 +474,592 @@ private:
     processScratchMemory(allocation->opVirtual);
   }
 
+  //===--------------------------------------------------------------------===//
+  // Asynchronous copies into shared memory
+  //
+  // A per-thread copy keeps writing its destination until the threads that
+  // issued it run a wait that retires it. Operation IDs come from a post-order
+  // walk, so they don't follow execution: block merging can place a wait
+  // before scratch that runs first on one path, and a loop body runs its
+  // first operations again after a copy at its end. The destination interval
+  // therefore can't end at a wait's ID. Instead, this analysis collects every
+  // operation that can execute while a copy may still be outstanding, and the
+  // buffer interval grows to cover all of their IDs. A scratch or virtual
+  // buffer has a point interval at its operation, and an explicit buffer's
+  // interval contains each use of the allocation and its aliases, so covering
+  // those operation IDs makes every buffer used at such an operation
+  // interfere with the destination.
+  //
+  // The walk follows the issuing threads. Its state at an operation is the
+  // fewest commit groups closed since the copy on any path that reaches the
+  // operation with the copy outstanding, so a wait kills the copy only when
+  // it retires it on every such path. Branches that may be taken by only some
+  // threads, such as a warp predicate, fit the same model: the path that
+  // skips the branch keeps its own, smaller state at the join.
+  //===--------------------------------------------------------------------===//
+
+  struct AsyncCopyState {
+    int commits = 0;
+    // No wait the current threads can run will retire the copy. This holds
+    // once a copy leaks out of a worker partition, because only the default
+    // warps continue past `ttg.warp_specialize`, and for copies a summary
+    // can't describe any better.
+    bool unretirable = false;
+  };
+
+  struct AsyncFunctionSummary {
+    DenseMap<unsigned, AsyncCopyState> arguments;
+    std::optional<AsyncCopyState> local;
+  };
+
+  struct AsyncFunctionInfo {
+    Operation *operation = nullptr;
+    Allocation *allocation = nullptr;
+    SmallVector<Operation *> operations;
+    DenseMap<Operation *, size_t> ids;
+  };
+
+  struct AsyncCopyResult {
+    Interval<size_t> range{0, 0};
+    // The state of a copy that may still be outstanding when the function
+    // returns, if there is one.
+    std::optional<AsyncCopyState> atReturn;
+  };
+
+  DenseMap<Operation *, std::unique_ptr<AsyncFunctionInfo>> asyncInfos;
+  DenseMap<FunctionOpInterface, AsyncFunctionSummary> asyncSummaries;
+  DenseSet<FunctionOpInterface> asyncSummariesInProgress;
+
+  AsyncFunctionInfo &getAsyncFunctionInfo(Operation *func) {
+    auto &info = asyncInfos[func];
+    if (info)
+      return *info;
+    info = std::make_unique<AsyncFunctionInfo>();
+    info->operation = func;
+    if (func == operation) {
+      info->allocation = allocation;
+    } else if (auto funcOp = dyn_cast<FunctionOpInterface>(func)) {
+      // Allocation runs callees first, so their alias information is ready.
+      auto it = funcAllocMap->find(funcOp);
+      if (it != funcAllocMap->end())
+        info->allocation = &it->second;
+    }
+    func->walk<WalkOrder::PostOrder>([&](Operation *op) {
+      info->ids[op] = info->operations.size();
+      info->operations.push_back(op);
+    });
+    return *info;
+  }
+
+  // The shared-memory destination of a copy tracked by commit groups. The
+  // result is empty for any other operation, and holds a null value for a
+  // copy whose destination this analysis can't pick out. Bulk copies complete
+  // on an mbarrier queue instead, and TMA and TDM copies have their own
+  // queues, so none of them carries the trait in a mode accepted here.
+  static std::optional<Value> getAsyncCopyDestination(Operation *op) {
+    if (!op->hasTrait<OpTrait::CommitGroupCopyToLocalTrait>())
+      return std::nullopt;
+    Value destination;
+    if (auto copy = dyn_cast<gpu::AsyncCopyGlobalToLocalOp>(op)) {
+      if (copy.getUseBulk())
+        return std::nullopt;
+      destination = copy.getResult();
+    } else {
+      for (Value operand : op->getOperands()) {
+        auto type = dyn_cast<gpu::MemDescType>(operand.getType());
+        if (!type || !isa<gpu::SharedMemorySpaceAttr>(type.getMemorySpace()))
+          continue;
+        if (destination)
+          return Value();
+        destination = operand;
+      }
+    }
+    if (!destination)
+      return Value();
+    auto type = dyn_cast<gpu::MemDescType>(destination.getType());
+    if (!type || !isa<gpu::SharedMemorySpaceAttr>(type.getMemorySpace()))
+      return std::nullopt;
+    return destination;
+  }
+
+  // Whether `op` retires the copy issued at `origin`, given that at least
+  // `commits` groups have been closed since the copy on every path here.
+  // Naming a token doesn't close a group: NVIDIA and asyncmark lowering
+  // ignore the tokens of `ttg.async_wait`, so only its group count matters,
+  // and an uncommitted copy survives even `{num = 0}`.
+  static bool asyncWaitRetires(Operation *op, Operation *origin, int commits) {
+    if (auto wait = dyn_cast<gpu::AsyncWaitOp>(op))
+      return commits > std::max<int64_t>(wait.getNum(), 0);
+    if (!op->hasTrait<OpTrait::MemWaitOpTrait>())
+      return false;
+    auto numInst = op->getAttrOfType<IntegerAttr>("num_inst");
+    if (!numInst)
+      return false;
+    // A backend wait counts outstanding copy instructions, so zero retires
+    // uncommitted copies too.
+    if (numInst.getInt() == 0)
+      return true;
+    if (op->getNumOperands() != 0) {
+      // The instruction count came from the tokens, not from the preserved
+      // group count: a wait on an old group can say zero groups while newer
+      // copies stay outstanding. UpdateAsyncWaitCount counts only the
+      // instructions issued after a token's producer, taking the minimum
+      // over tokens and paths, so a wait that names this copy, or a commit
+      // that names it, leaves none of the copy outstanding. Other tokens say
+      // nothing about it.
+      return llvm::any_of(op->getOperands(), [&](Value token) {
+        Operation *producer = token.getDefiningOp();
+        if (producer == origin)
+          return true;
+        auto commit = dyn_cast_or_null<gpu::AsyncCommitGroupOp>(producer);
+        return commit &&
+               llvm::any_of(commit.getInputTokens(), [&](Value input) {
+                 return input.getDefiningOp() == origin;
+               });
+      });
+    }
+    // A tokenless wait kept its commit-group count. Its instruction count is
+    // the minimum, over paths, of the instructions in the last groups it
+    // allows to remain, so the hardware waits at least as long as the group
+    // count promises.
+    auto groups = op->getAttrOfType<IntegerAttr>("ttg.num_commit_groups");
+    return groups && commits > std::max<int64_t>(groups.getInt(), 0);
+  }
+
+  enum class AsyncWalk { IssuingThreads, Outstanding };
+
+  // Follow one operation's execution. The issuing-threads walk enters only
+  // the default region of a `ttg.warp_specialize` and stops at a worker
+  // partition's return; the outstanding walk takes over from there, because
+  // the copy keeps writing while the default warps run on, and no wait they
+  // can run retires it.
+  SmallVector<Operation *> getAsyncSuccessors(AsyncFunctionInfo &info,
+                                              Operation *op, AsyncWalk walk,
+                                              SmallVector<char> &alsoReached,
+                                              bool &leakedFromWorker) {
+    SmallVector<Operation *> successors;
+    auto add = [&](Operation *next) {
+      if (next)
+        successors.push_back(next);
+    };
+    auto firstIn = [](Region &region) -> Operation * {
+      if (region.empty() || region.front().empty())
+        return nullptr;
+      return &region.front().front();
+    };
+    auto markRegion = [&](Region &region) {
+      region.walk([&](Operation *inner) {
+        auto it = info.ids.find(inner);
+        if (it != info.ids.end())
+          alsoReached[it->second] = true;
+      });
+    };
+    auto markSubtree = [&](Operation *root) {
+      root->walk([&](Operation *inner) {
+        auto it = info.ids.find(inner);
+        if (it != info.ids.end())
+          alsoReached[it->second] = true;
+      });
+    };
+    auto addRegionSuccessors = [&](ArrayRef<RegionSuccessor> regions,
+                                   Operation *parent) {
+      for (RegionSuccessor successor : regions) {
+        if (Region *region = successor.getSuccessor())
+          add(firstIn(*region));
+        else
+          add(parent->getNextNode());
+      }
+    };
+
+    if (op->hasTrait<OpTrait::IsTerminator>()) {
+      if (op->getNumSuccessors() != 0) {
+        for (Block *block : op->getSuccessors())
+          if (!block->empty())
+            add(&block->front());
+        return successors;
+      }
+      Operation *parent = op->getParentOp();
+      if (!parent || parent == info.operation)
+        return successors;
+      if (isa<gpu::WarpYieldOp>(op)) {
+        add(parent->getNextNode());
+        return successors;
+      }
+      if (isa<gpu::WarpReturnOp>(op)) {
+        // `parent` is the partitions holder; the warp_specialize is above it.
+        Operation *ws = parent->getParentOp();
+        if (walk == AsyncWalk::Outstanding)
+          add(ws ? ws->getNextNode() : nullptr);
+        else
+          leakedFromWorker = true;
+        return successors;
+      }
+      if (isa<gpu::MaskReturnOp, gpu::PredicateYieldOp, gpu::ThreadYieldOp>(
+              op)) {
+        add(parent->getNextNode());
+        return successors;
+      }
+      if (auto branch = dyn_cast<RegionBranchOpInterface>(parent);
+          branch && isa<RegionBranchTerminatorOpInterface>(op) &&
+          !isa<gpu::WarpSpecializeOp>(parent)) {
+        SmallVector<RegionSuccessor> regions;
+        branch.getSuccessorRegions(
+            RegionBranchPoint(cast<RegionBranchTerminatorOpInterface>(op)),
+            regions);
+        addRegionSuccessors(regions, parent);
+        return successors;
+      }
+      // A subtiled region runs once per tile. Any other terminator this
+      // analysis doesn't know may also repeat its region, so take both
+      // edges; the exit state keeps the smaller commit count either way.
+      add(firstIn(*op->getParentRegion()));
+      add(parent->getNextNode());
+      return successors;
+    }
+
+    if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
+      if (walk == AsyncWalk::Outstanding) {
+        markSubtree(op);
+        add(op->getNextNode());
+        return successors;
+      }
+      // The partitions run beside the default region, so any of their
+      // operations may execute before a wait in the default region. Their
+      // commits and waits belong to other threads, so the walk marks them
+      // reached without following them.
+      for (Region *partition : ws.getPartitionRegions())
+        markRegion(*partition);
+      add(firstIn(ws.getDefaultRegion()));
+      return successors;
+    }
+    if (auto branch = dyn_cast<RegionBranchOpInterface>(op)) {
+      SmallVector<RegionSuccessor> regions;
+      branch.getSuccessorRegions(RegionBranchPoint::parent(), regions);
+      addRegionSuccessors(regions, op);
+      return successors;
+    }
+    if (isa<gpu::MaskOp, gpu::WarpPredicateOp>(op)) {
+      add(firstIn(op->getRegion(0)));
+      add(op->getNextNode());
+      return successors;
+    }
+    if (isa<ttng::SubtiledRegionOp>(op)) {
+      add(firstIn(op->getRegion(0)));
+      return successors;
+    }
+    if (op->getNumRegions() != 0) {
+      // Combiners, and any region operation not modeled above, run to
+      // completion before the next operation. The walk covers everything
+      // inside and credits no commit or wait it may contain.
+      markSubtree(op);
+    }
+    add(op->getNextNode());
+    return successors;
+  }
+
+  // Every operation that can execute while a copy issued at `origin` may be
+  // outstanding, as a range of operation IDs, plus its state at the return.
+  AsyncCopyResult analyzeAsyncCopy(AsyncFunctionInfo &info, Operation *origin,
+                                   AsyncCopyState initial) {
+    size_t count = info.operations.size();
+    SmallVector<char> alsoReached(count, false);
+    SmallVector<char> covered(count, false);
+
+    // Regions that run beside the copy's own region need no path: barriers
+    // at the entry and exit of a `ttg.warp_specialize` don't order a copy in
+    // one region against operations in another, so all of them may execute
+    // while the copy is outstanding, even when a wait retires it in its own
+    // region.
+    SmallVector<Region *> enclosing;
+    for (Operation *op = origin; op->getParentRegion(); op = op->getParentOp())
+      enclosing.push_back(op->getParentRegion());
+    for (Region *region : enclosing) {
+      auto ws = dyn_cast_or_null<gpu::WarpSpecializeOp>(region->getParentOp());
+      if (!ws)
+        continue;
+      bool inDefault = llvm::is_contained(enclosing, &ws.getDefaultRegion());
+      if (!inDefault)
+        ws.getDefaultRegion().walk([&](Operation *inner) {
+          alsoReached[info.ids.lookup(inner)] = true;
+        });
+      for (Region *partition : ws.getPartitionRegions()) {
+        if (llvm::is_contained(enclosing, partition))
+          continue;
+        partition->walk([&](Operation *inner) {
+          alsoReached[info.ids.lookup(inner)] = true;
+        });
+      }
+    }
+
+    auto run = [&](Operation *start, int commits, AsyncWalk walk,
+                   SmallVector<int> &state, bool &leakedFromWorker) {
+      SmallVector<Operation *> worklist;
+      auto relax = [&](Operation *op, int value) {
+        size_t id = info.ids.lookup(op);
+        if (value < state[id]) {
+          state[id] = value;
+          worklist.push_back(op);
+        }
+      };
+      state[info.ids.lookup(start)] =
+          std::min(state[info.ids.lookup(start)], commits);
+      worklist.push_back(start);
+      while (!worklist.empty()) {
+        Operation *op = worklist.pop_back_val();
+        int here = state[info.ids.lookup(op)];
+        int next = here;
+        if (walk == AsyncWalk::IssuingThreads) {
+          // A wait that retires the copy owns no buffer, so leaving it out
+          // keeps the interval from stretching to a wait that block
+          // merging or a loop placed far from the operations it covers.
+          if (op != origin && asyncWaitRetires(op, origin, here))
+            continue;
+          if (isa<gpu::AsyncCommitGroupOp>(op))
+            next = here + 1;
+        }
+        covered[info.ids.lookup(op)] = true;
+        for (Operation *successor :
+             getAsyncSuccessors(info, op, walk, alsoReached, leakedFromWorker))
+          relax(successor, next);
+      }
+    };
+
+    constexpr int kUnreached = std::numeric_limits<int>::max();
+    SmallVector<int> state(count, kUnreached);
+    bool leakedFromWorker = false;
+    if (initial.unretirable) {
+      run(origin, initial.commits, AsyncWalk::Outstanding, state,
+          leakedFromWorker);
+    } else {
+      run(origin, initial.commits, AsyncWalk::IssuingThreads, state,
+          leakedFromWorker);
+      if (leakedFromWorker) {
+        // The second walk only adds operations and lowers states, so the
+        // covered set is the union of the copy's own partition and
+        // everything the default warps can reach afterwards.
+        SmallVector<int> before = state;
+        for (auto [id, op] : llvm::enumerate(info.operations)) {
+          if (before[id] == kUnreached || !isa<gpu::WarpReturnOp>(op))
+            continue;
+          bool unused = false;
+          run(op, before[id], AsyncWalk::Outstanding, state, unused);
+        }
+      }
+    }
+
+    AsyncCopyResult result;
+    size_t first = count, last = 0;
+    for (auto [id, op] : llvm::enumerate(info.operations)) {
+      if (covered[id] || alsoReached[id]) {
+        first = std::min(first, id);
+        last = std::max(last, id + 1);
+      }
+      if (state[id] == kUnreached || !op->hasTrait<OpTrait::IsTerminator>() ||
+          op->getNumSuccessors() != 0 || op->getParentOp() != info.operation)
+        continue;
+      mergeAsyncState(
+          result.atReturn,
+          AsyncCopyState{state[id], initial.unretirable || leakedFromWorker});
+    }
+    if (leakedFromWorker && !result.atReturn)
+      result.atReturn = AsyncCopyState{0, true};
+    result.range = Interval(first, last);
+    return result;
+  }
+
+  static void mergeAsyncState(std::optional<AsyncCopyState> &into,
+                              AsyncCopyState state) {
+    if (!into || state.unretirable) {
+      into = state;
+      if (state.unretirable)
+        into->commits = 0;
+    } else if (!into->unretirable) {
+      into->commits = std::min(into->commits, state.commits);
+    }
+  }
+
+  static SmallVector<unsigned>
+  getSharedMemoryArguments(FunctionOpInterface func) {
+    SmallVector<unsigned> arguments;
+    for (auto [index, type] : llvm::enumerate(func.getArgumentTypes())) {
+      auto memdesc = dyn_cast<gpu::MemDescType>(type);
+      if (memdesc && isa<gpu::SharedMemorySpaceAttr>(memdesc.getMemorySpace()))
+        arguments.push_back(index);
+    }
+    return arguments;
+  }
+
+  // Which of a function's own buffers and shared-memory arguments `value`
+  // may name. An empty answer means the alias analysis couldn't say, and the
+  // callers below treat that as naming anything.
+  std::pair<SmallVector<BufferT *>, SmallVector<unsigned>>
+  classifyAsyncDestination(AsyncFunctionInfo &info, Value value) {
+    SmallVector<BufferT *> buffers;
+    SmallVector<unsigned> arguments;
+    if (!info.allocation || !value)
+      return {buffers, arguments};
+    auto add = [&](BufferT *buffer) {
+      if (!llvm::is_contained(buffers, buffer))
+        buffers.push_back(buffer);
+    };
+    for (BufferT *buffer : info.allocation->valueBuffer.lookup(value))
+      add(buffer);
+    for (BufferT *buffer : info.allocation->aliasBuffer.lookup(value))
+      add(buffer);
+    llvm::append_range(arguments,
+                       info.allocation->getAliasedArgumentIndices(value));
+    return {buffers, arguments};
+  }
+
+  void recordAsyncReturn(AsyncFunctionInfo &info, FunctionOpInterface func,
+                         Value destination, bool local,
+                         const AsyncCopyResult &result,
+                         AsyncFunctionSummary &summary) {
+    if (!result.atReturn)
+      return;
+    if (local) {
+      mergeAsyncState(summary.local, *result.atReturn);
+      return;
+    }
+    auto [buffers, arguments] = classifyAsyncDestination(info, destination);
+    if (buffers.empty() && arguments.empty()) {
+      mergeAsyncState(summary.local, *result.atReturn);
+      arguments = getSharedMemoryArguments(func);
+    } else if (!buffers.empty()) {
+      mergeAsyncState(summary.local, *result.atReturn);
+    }
+    for (unsigned argument : arguments) {
+      std::optional<AsyncCopyState> state;
+      auto it = summary.arguments.find(argument);
+      if (it != summary.arguments.end())
+        state = it->second;
+      mergeAsyncState(state, *result.atReturn);
+      summary.arguments[argument] = *state;
+    }
+  }
+
+  // The copies a call may leave outstanding, by shared-memory argument and
+  // for memory the callee owns. A caller-owned destination isn't a user of
+  // anything in the callee, and extending a callee-local allocation doesn't
+  // extend the caller's virtual buffer, so both cases need this summary.
+  // The state is the fewest groups closed since the copy over the paths that
+  // return with it outstanding, which is all a later wait can rely on.
+  AsyncFunctionSummary getAsyncFunctionSummary(FunctionOpInterface func) {
+    auto found = asyncSummaries.find(func);
+    if (found != asyncSummaries.end())
+      return found->second;
+    AsyncFunctionSummary summary;
+    Region *body = func.getCallableRegion();
+    if (!body || body->empty() ||
+        !asyncSummariesInProgress.insert(func).second) {
+      // An external function, or a call cycle the call graph shouldn't have
+      // allowed: assume a copy into anything it was handed.
+      for (unsigned argument : getSharedMemoryArguments(func))
+        summary.arguments[argument] = AsyncCopyState{0, true};
+      if (body && !body->empty())
+        summary.local = AsyncCopyState{0, true};
+      return summary;
+    }
+    AsyncFunctionInfo &info = getAsyncFunctionInfo(func);
+    for (Operation *op : info.operations) {
+      if (auto destination = getAsyncCopyDestination(op)) {
+        recordAsyncReturn(info, func, *destination, /*local=*/false,
+                          analyzeAsyncCopy(info, op, AsyncCopyState{}),
+                          summary);
+        continue;
+      }
+      auto call = dyn_cast<CallOpInterface>(op);
+      if (!call)
+        continue;
+      auto callee =
+          dyn_cast_or_null<FunctionOpInterface>(call.resolveCallable());
+      if (!callee) {
+        for (Value operand : call.getArgOperands()) {
+          auto type = dyn_cast<gpu::MemDescType>(operand.getType());
+          if (type && isa<gpu::SharedMemorySpaceAttr>(type.getMemorySpace()))
+            recordAsyncReturn(
+                info, func, operand, /*local=*/false,
+                analyzeAsyncCopy(info, op, AsyncCopyState{0, true}), summary);
+        }
+        continue;
+      }
+      AsyncFunctionSummary nested = getAsyncFunctionSummary(callee);
+      if (nested.local)
+        recordAsyncReturn(info, func, {}, /*local=*/true,
+                          analyzeAsyncCopy(info, op, *nested.local), summary);
+      for (auto [argument, state] : nested.arguments) {
+        if (argument >= call.getArgOperands().size())
+          continue;
+        recordAsyncReturn(info, func, call.getArgOperands()[argument],
+                          /*local=*/false, analyzeAsyncCopy(info, op, state),
+                          summary);
+      }
+    }
+    asyncSummariesInProgress.erase(func);
+    asyncSummaries[func] = summary;
+    return summary;
+  }
+
+  void extendBufferForAsyncCopy(BufferT *buffer, Interval<size_t> range) {
+    auto it = bufferRange.find(buffer);
+    if (it == bufferRange.end())
+      return;
+    it->second = Interval(std::min(it->second.start(), range.start()),
+                          std::max(it->second.end(), range.end()));
+  }
+
+  void resolveAsyncCopyLiveness() {
+    AsyncFunctionInfo &info = getAsyncFunctionInfo(operation);
+    for (Operation *op : info.operations) {
+      // A copy in this function, and each copy a call may leave outstanding,
+      // start at that operation with the state the summary can promise.
+      SmallVector<std::pair<Value, AsyncCopyState>> destinations;
+      std::optional<AsyncCopyState> local;
+      if (auto destination = getAsyncCopyDestination(op)) {
+        destinations.push_back({*destination, AsyncCopyState{}});
+      } else if (auto call = dyn_cast<CallOpInterface>(op)) {
+        auto callee =
+            dyn_cast_or_null<FunctionOpInterface>(call.resolveCallable());
+        if (!callee) {
+          // Nothing is known about an unresolved call, so anything handed
+          // to it may still be written when it returns.
+          for (Value operand : call.getArgOperands()) {
+            auto type = dyn_cast<gpu::MemDescType>(operand.getType());
+            if (type && isa<gpu::SharedMemorySpaceAttr>(type.getMemorySpace()))
+              destinations.push_back({operand, AsyncCopyState{0, true}});
+          }
+        } else {
+          AsyncFunctionSummary summary = getAsyncFunctionSummary(callee);
+          local = summary.local;
+          for (auto [argument, state] : summary.arguments)
+            if (argument < call.getArgOperands().size())
+              destinations.push_back({call.getArgOperands()[argument], state});
+        }
+      }
+      if (local) {
+        if (BufferT *virtualBuffer = allocation->opVirtual.lookup(op))
+          extendBufferForAsyncCopy(virtualBuffer,
+                                   analyzeAsyncCopy(info, op, *local).range);
+      }
+      for (auto [destination, state] : destinations) {
+        Interval<size_t> range = analyzeAsyncCopy(info, op, state).range;
+        auto [buffers, arguments] = classifyAsyncDestination(info, destination);
+        if (buffers.empty() && arguments.empty()) {
+          // The destination could be any buffer here, so keep them all.
+          for (auto &[value, explicitBuffers] : allocation->valueBuffer)
+            buffers.append(explicitBuffers);
+          for (auto &[call, virtualBuffer] : allocation->opVirtual)
+            buffers.push_back(virtualBuffer);
+        }
+        // An argument belongs to the caller, whose summary of this function
+        // carries the copy across the call. Scratch here lives inside this
+        // function's virtual buffer, which doesn't overlap the argument.
+        for (BufferT *buffer : buffers)
+          extendBufferForAsyncCopy(buffer, range);
+      }
+    }
+  }
+
   /// Resolves liveness of all values involved under the root operation.
   void resolveLiveness() {
     // Assign an ID to each operation using post-order traversal.
@@ -568,6 +1155,7 @@ private:
     resolveExplicitBufferLiveness(getValueLivenessRange);
     resolveAliasBufferLiveness(getValueLivenessRange);
     resolveScratchBufferLiveness(operationId);
+    resolveAsyncCopyLiveness();
   }
 
   void dumpBuffers() const {

@@ -24,8 +24,7 @@
 #ifndef TRITON_THIRD_PARTY_AMD_INCLUDE_DIALECT_TRITONAMDGPU_IR_DIALECT_H_
 #define TRITON_THIRD_PARTY_AMD_INCLUDE_DIALECT_TRITONAMDGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/PatternMatch.h"
@@ -52,6 +51,11 @@ constexpr llvm::StringLiteral kFp6PackedAttrName = "amdg.fp6_packed";
 /// that accesses are warp-local.
 inline constexpr llvm::StringLiteral kAsyncCompletionScopeAttrName =
     "amdg.completion_scope";
+
+/// Module attribute: byte offset from `global_smem` of the LDS scratch area
+/// that `amdg.fence_async_shared` uses on gfx1250.
+inline constexpr llvm::StringLiteral kFenceAsyncSharedScratchOffsetAttrName =
+    "amdg.fence_async_shared_scratch_offset";
 
 /// Returns the number of dwords for a TDM tensor descriptor based on rank.
 /// 2D tensors: group0 (4) + group1 (8) = 12 dwords
