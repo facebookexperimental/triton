@@ -3644,6 +3644,9 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     ``max_seqlen_q`` and ``max_seqlen_k`` bound every sequence's query rows and keys.
     The result is written into ``out``, which is returned.
 
+    On sm100, BF16/FP16 Q/K/V with head dimension 64 or 128, any GQA group and
+    any page size are supported.
+
     On gfx1250, the supported shape is BF16 GQA8, head dimension 64, page 64,
     scale 0.125, and window 0 or 2048. It also accepts AITER's shuffled 5-D
     cache: K ``[blocks, kv_heads, 8, 64, 8]`` and V
@@ -3736,8 +3739,8 @@ def paged_attention_prefill(q, k, v, out, cu_seqlens_q, max_seqlen_q, seqused_k,
     space_name, invariance = _normalize_space_arg("paged_attention_prefill", space)
     _check_single_config_space("paged_attention_prefill", space_name)
     fn, spec = impl_for("paged_attention_prefill", device=q.device)
-    if kv_fp8 and spec.arch == "gfx1250":
-        raise InvalidInput(f"{name} on gfx1250 requires BF16 Q/K/V")
+    if kv_fp8 and spec.arch in ("gfx1250", "sm100"):
+        raise InvalidInput(f"{name} on {spec.arch} requires K/V of Q's dtype")
     if shuffled_kv_cache and spec.arch != "gfx1250":
         raise InvalidInput(f"{name} shuffled_kv_cache is supported only on gfx1250")
     check_inputs(spec, dtype=q.dtype, HEAD_DIM=q.shape[2], GROUP=q.shape[1] // num_kv_heads)

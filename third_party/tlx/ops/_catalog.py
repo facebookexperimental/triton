@@ -1206,6 +1206,15 @@ CATALOG: tuple[OpSpec, ...] = (
         accepts=lambda d: d["HEAD_DIM"] == 64 and d["GROUP"] == 8,
     ),
     OpSpec(
+        op="paged_attention_prefill",
+        arch="sm100",
+        variant="gather_jfa_ws",
+        impl="triton.tlx.ops.kernels.paged_attn.sm100_prefill:paged_attention_prefill",
+        dtypes=_FP16,
+        accepts=lambda d: d["HEAD_DIM"] in (64, 128),
+        requires=frozenset({"tma", "tmem"}),
+    ),
+    OpSpec(
         op="paged_attention_decode_workspace",
         arch="gfx950",
         variant="split_k_mfma",
