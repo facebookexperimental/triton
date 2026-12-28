@@ -1043,6 +1043,51 @@ def _assert_cross_attention_fp32_close(actual, expected):
         assert difference.abs().max() / expected.abs().max() < 5e-3
 
 
+@requires_gfx950
+@pytest.mark.usefixtures("no_tf32")
+def test_hstu_cross_attn_gfx950_each_redq_config(monkeypatch):
+    from triton.tlx.ops import hstu_cross_attn
+    from triton.tlx.ops.kernels.hstu_cross_attn import gfx950, gfx950_bwd
+
+    torch.manual_seed(3117)
+    q_lengths = [0, 33, 65, 128]
+    kv_lengths = [63, 129, 4095, 4096]
+    inputs = _inference_inputs(kv_lengths, q_lengths, heads=1)
+    leaves = tuple(inputs[key].requires_grad_() for key in ("q", "k", "v"))
+    # Share one forward and its saved statistics across the entire backward space.
+    monkeypatch.setattr(gfx950._util, "_SPACE", "smoke")
+    out = hstu_cross_attn(**inputs, space="smoke")
+    do = 0.1 * torch.randn_like(out)
+    expected = _fp32_reference_grads(tuple(t.float() for t in leaves), q_lengths, kv_lengths, do, scale=inputs["alpha"])
+
+    monkeypatch.setattr(gfx950._util, "_SPACE", "full")
+    kernel = gfx950_bwd._tlx_gfx950_cross_attn_bwd
+    tuner = kernel.full
+    run = tuner.fn.run
+    launches = []
+
+    def observe(*args, **kwargs):
+        launches.append({key: kwargs[key] for key in config.all_kwargs()})
+        return run(*args, **kwargs)
+
+    _observe_kernel_run(monkeypatch, tuner.fn, observe)
+    assert len(tuner.configs) > 1
+    for config in tuner.configs:
+        # A fresh singleton keeps the zeroing hook without reusing or updating a cached winner.
+        monkeypatch.setattr(kernel, "full", triton.autotune(configs=[config], key=[])(tuner.fn))
+        for _ in range(2):
+            launches.clear()
+            grads = torch.autograd.grad(out, leaves, do, retain_graph=True)
+            assert launches == [config.all_kwargs()]
+            for name, got, want in zip(("dq", "dk", "dv"), grads, expected):
+                try:
+                    _assert_cross_attention_fp32_close(got, want)
+                    if name != "dq":
+                        assert torch.count_nonzero(got[:kv_lengths[0]]) == 0
+                except AssertionError as error:
+                    raise AssertionError(f"{name} failed for {config.all_kwargs()}") from error
+
+
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires gfx950 hardware (CDNA4)")
 @pytest.mark.parametrize("route,batch,heads,shared_kv,cap,offset_dtype", [
     ("compact", 4, 2, True, 128, torch.int32),
