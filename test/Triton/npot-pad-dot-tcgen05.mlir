@@ -123,15 +123,15 @@ tt.func @loop_f16_n96(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %pd: !tt.p
 
 // -----
 
-// B's 176-byte N-major rows take swizzle 0, which no tcgen05 descriptor
-// matches; N=96 above is the control.
+// B's 176-byte N-major rows take swizzle 0: 11 16-byte core-matrix panels.
 // CHECK-LABEL: @dot_f16_128x88
-// CHECK: tt.dot {{.*}} -> tensor<128x128xf32>
+// CHECK: tt.dot {{.*}} -> tensor<128x88xf32>
+// TC-LABEL: @dot_f16_128x88
+// TC: ttng.tc_gen5_mma {{.*}} !ttg.memdesc<64x88xf16, {{.*}} !ttg.memdesc<128x88xf32,
 tt.func @dot_f16_128x88(%p: !tt.ptr<f32>) {
   %a = arith.constant dense<1.0> : tensor<128x64xf16>
   %b = arith.constant dense<1.0> : tensor<64x88xf16>
   %c = arith.constant dense<0.0> : tensor<128x88xf32>
-  // expected-remark @+1 {{NPOT MMAv5 N 88 is not yet supported: B's shared layout has no core-matrix form}}
   %d = tt.dot %a, %b, %c : tensor<128x64xf16> * tensor<64x88xf16> -> tensor<128x88xf32>
   %s = tt.splat %p : !tt.ptr<f32> -> tensor<128x88x!tt.ptr<f32>>
   tt.store %s, %d : tensor<128x88x!tt.ptr<f32>>

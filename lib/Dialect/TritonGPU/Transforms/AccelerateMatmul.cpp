@@ -21,6 +21,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/DecomposeScaledBlocked.h"
 #include "triton/Dialect/TritonGPU/Transforms/DescriptorMemoryLayouts.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
@@ -260,16 +261,21 @@ getSharedMemoryMMAOperand(Value v, mlir::PatternRewriter &rewriter, int opIdx,
   return LocalAllocOp::create(rewriter, arg.getLoc(), newType, arg);
 }
 
-static std::optional<nvidia_gpu::NvmmaSmemAttrs>
-getMmaV3BSmemAttrs(RankedTensorType bTy, ArrayRef<unsigned> order,
-                   CGAEncodingAttr cga) {
+static MemDescType getMmaV3BMemType(RankedTensorType bTy,
+                                    ArrayRef<unsigned> order,
+                                    CGAEncodingAttr cga) {
   MLIRContext *ctx = bTy.getContext();
   auto enc = NVMMASharedEncodingAttr::get(ctx, bTy.getShape(), order, cga,
                                           bTy.getElementType(),
                                           /*fp4Padded=*/false);
-  auto memTy = MemDescType::get(bTy.getShape(), bTy.getElementType(), enc,
-                                SharedMemorySpaceAttr::get(ctx));
-  return nvidia_gpu::getMmaOperandSmemAttrs(memTy);
+  return MemDescType::get(bTy.getShape(), bTy.getElementType(), enc,
+                          SharedMemorySpaceAttr::get(ctx));
+}
+
+static std::optional<nvidia_gpu::NvmmaSmemAttrs>
+getMmaV3BSmemAttrs(RankedTensorType bTy, ArrayRef<unsigned> order,
+                   CGAEncodingAttr cga) {
+  return nvidia_gpu::getMmaOperandSmemAttrs(getMmaV3BMemType(bTy, order, cga));
 }
 
 // An NPOT N takes the largest n whose tiles of B the descriptor can address.
@@ -604,6 +610,46 @@ static DotOpInterface getMmaV2Producer(DotOp dot, ArrayRef<Operation *> peers) {
 
 static SmallVector<int64_t> getDotShapePerCTA(RankedTensorType type) {
   return type.getEncoding() ? getShapePerCTA(type) : to_vector(type.getShape());
+}
+
+// wgmma reads A and B from shared memory, so a thread holds the accumulator,
+// one 64-bit address per global access of A and B, and the loaded elements of
+// an operand whose load is not an async copy, in the layout Coalesce gives it.
+static bool fitsMmaV3Registers(DotOp dot, int numWarps, int computeCapability,
+                               int numStages, bool useAsyncCopy,
+                               ModuleAxisInfoAnalysis &axisInfo) {
+  int threadsPerWarp =
+      TritonGPUDialect::getThreadsPerWarp(dot->getParentOfType<ModuleOp>());
+  int threads = numWarps * threadsPerWarp;
+  SmallVector<int64_t> shape = getNpotPow2AllocShape(dot.getType().getShape());
+  int64_t bits = product(shape) * dot.getType().getElementTypeBitWidth();
+  for (Value operand : {dot.getA(), dot.getB()}) {
+    if (auto trans = operand.getDefiningOp<TransOp>())
+      operand = trans.getSrc();
+    auto load = operand.getDefiningOp<LoadOp>();
+    auto type =
+        load ? dyn_cast<RankedTensorType>(load.getPtr().getType()) : nullptr;
+    AxisInfo *info = type ? axisInfo.getAxisInfo(load.getPtr()) : nullptr;
+    if (!info)
+      continue;
+    SmallVector<unsigned> order = getOrderFromContiguity(info->getContiguity());
+    SmallVector<int64_t> loadShape = getNpotPow2AllocShape(type.getShape());
+    int64_t elements = llvm::divideCeil(product(loadShape), threads);
+    unsigned vector =
+        getAxisInfoVector(*info, type, loadShape, order[0], threads);
+    if (Value mask = load.getMask())
+      vector = std::min(vector, axisInfo.getMaskAlignment(mask, order[0]));
+    bool async = getNpotAsyncCopyStages(load, numStages, useAsyncCopy) &&
+                 canBeConvertedToAsyncLoad(type, vector);
+    bits += int64_t(threads) * 64 * llvm::divideCeil(elements, vector);
+    if (!async)
+      bits += int64_t(threads) * elements * getPointeeBitWidth(type);
+  }
+  // Use the hardware limit: a lower contextual cap would admit tiles
+  // outside the measured padded-spill set.
+  int hardwareBudget = nvidia_gpu::TargetFeatures(computeCapability)
+                           .getMaxRegistersPerThread(threads);
+  return bits <= int64_t(hardwareBudget) * 32 * threads;
 }
 
 static bool fitsMmaV2Registers(DotOp dot, ArrayRef<unsigned> warps,
@@ -1745,14 +1791,18 @@ unsigned getNpotDotBFastDim(DotOp dot) {
 // Why BlockedToMMA can't issue `dot` exactly on wgmma, or std::nullopt. Its
 // warps must sit on each dim's power-of-two part, as the mixed-radix layout
 // puts them; then exact issues no more atoms per warp than padded.
-std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
+std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps,
+                                                   int computeCapability,
+                                                   int numStages,
+                                                   bool useAsyncCopy) {
   ArrayRef<int64_t> shape = dot.getType().getShape();
   RankedTensorType bTy = dot.getB().getType();
   Type elemTy = dot.getA().getType().getElementType();
   unsigned fast = getNpotDotBFastDim(dot);
-  std::optional<nvidia_gpu::NvmmaSmemAttrs> attrs = getMmaV3BSmemAttrs(
+  auto bMem = getMmaV3BMemType(
       bTy, {fast, 1 - fast},
       CGAEncodingAttr::get1CTALayout(dot.getContext(), bTy.getRank()));
+  auto attrs = nvidia_gpu::getMmaOperandSmemAttrs(bMem);
   auto instrShape = getMmaV3InstrShape(shape, elemTy, bTy, attrs, numWarps);
   int64_t k = dot.getA().getType().getShape().back();
   if (!isMmaV3NpotKLegal(k, instrShape[2]))
@@ -1784,6 +1834,18 @@ std::optional<std::string> getMmaUnsupportedReason(DotOp dot, int numWarps) {
                          "of B starts inside a swizzle pattern",
                          shape[1], instrShape[1])
         .str();
+  // Descriptor loads are checked against the TMA box layout separately.
+  if (shape.size() == 2 && fast == 1 &&
+      getNvmmaInterleavePanelWidth(
+          cast<NVMMASharedEncodingAttr>(bMem.getEncoding()), shape[1]) &&
+      !isa_and_nonnull<DescriptorLoadLikeOpInterface>(
+          dot.getB().getDefiningOp())) {
+    ModuleAxisInfoAnalysis axisInfo(dot->getParentOfType<ModuleOp>());
+    if (fitsMmaV3Registers(dot, numWarps, computeCapability, numStages,
+                           useAsyncCopy, axisInfo))
+      return "NPOT WGMMA INTERLEAVE B pads because the padded tile fits the "
+             "register budget";
+  }
   return std::nullopt;
 }
 
@@ -1912,7 +1974,8 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
   StringRef getTargetPrefix() const override { return "cuda"; }
   std::optional<std::string>
   getDotUnsupportedReason(Operation *op, const LinearLayout &, StringRef target,
-                          int numWarps, int) const override {
+                          int numWarps, int, int numStages,
+                          bool useAsyncCopy) const override {
     // Exact only where BlockedToMMA picks wgmma or mma.sync alone; f64 takes
     // FMA on some targets.
     auto dot = dyn_cast<DotOp>(op);
@@ -1923,7 +1986,8 @@ struct NvidiaNpotTargetLegality : public NpotTargetLegality {
       SmallVector<int> versions =
           getMMAVersionsSupported(computeCapability, dot);
       if (versions == SmallVector<int>{3, 2} && supportMMA(dot, 3, numWarps))
-        return getMmaUnsupportedReason(dot, numWarps);
+        return getMmaUnsupportedReason(dot, numWarps, computeCapability,
+                                       numStages, useAsyncCopy);
       if (versions == SmallVector<int>{3, 2} && !supportMMA(dot, 3, numWarps)) {
         ArrayRef<int64_t> shape = dot.getType().getShape();
         if (shape.size() == 2 && (numWarps % 4 != 0 || shape[0] % 64 != 0))

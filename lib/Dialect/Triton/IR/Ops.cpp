@@ -417,12 +417,23 @@ static const NpotTargetLegality *lookupNpotTargetLegality(MLIRContext *ctx,
   return nullptr;
 }
 
+unsigned getNpotAsyncCopyStages(LoadOp load, int numStages, bool useAsyncCopy) {
+  auto forOp = load->getParentOfType<scf::ForOp>();
+  if (!forOp || !useAsyncCopy)
+    return 0;
+  IntegerAttr stages =
+      TritonDialect::getLoaded(forOp)->getNumStagesAttrHelper().getAttr(forOp);
+  int64_t loopStages = stages ? stages.getInt() : numStages;
+  return loopStages > 1 ? loopStages : 0;
+}
+
 std::optional<std::string>
 getNpotDotUnsupportedReason(Operation *dot, const LinearLayout &layout,
-                            StringRef target, int numWarps, int nonKDim) {
+                            StringRef target, int numWarps, int nonKDim,
+                            int numStages, bool useAsyncCopy) {
   if (auto *legality = lookupNpotTargetLegality(dot->getContext(), target))
     return legality->getDotUnsupportedReason(dot, layout, target, numWarps,
-                                             nonKDim);
+                                             nonKDim, numStages, useAsyncCopy);
   return std::string("NPOT dot is not yet supported without an MMA target");
 }
 

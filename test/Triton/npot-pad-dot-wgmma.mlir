@@ -1,6 +1,6 @@
-// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad=target=cuda:90 2>/dev/null | FileCheck %s
-// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad="target=cuda:90 num-warps=8" -verify-diagnostics | FileCheck %s --check-prefix=W8
-// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad=target=cuda:90 -o /dev/null 2>&1 | FileCheck %s --check-prefix=W4
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad="target=cuda:90 num-stages=3 use-async-copy=true" 2>/dev/null | FileCheck %s
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad="target=cuda:90 num-warps=8 num-stages=3 use-async-copy=true" -verify-diagnostics | FileCheck %s --check-prefix=W8
+// RUN: env TRITON_ALLOW_NPOT=1 triton-opt %s -split-input-file -triton-npot-pad="target=cuda:90 num-stages=3 use-async-copy=true" -o /dev/null 2>&1 | FileCheck %s --check-prefix=W4
 
 // One warpgroup spans N, so wgmma's N may be NPOT.
 // CHECK-LABEL: @dot_64x192
@@ -35,15 +35,123 @@ tt.func @dot_192x128(%pa: !tt.ptr<f16>) {
 
 // -----
 
-// B's 48-byte N-major rows take swizzle 0, which no wgmma descriptor matches.
-// CHECK-LABEL: @dot_128x24
+// The 4-warp padded twin exceeds the budget; the 8-warp twin fits.
+// CHECK-LABEL: @dot_128x136_padded_registers_exceed_budget
+// CHECK: tt.dot {{.*}} -> tensor<128x136xf32>
+// W8-LABEL: @dot_128x136_padded_registers_exceed_budget
+// W8: tt.dot {{.*}} -> tensor<128x256xf32>
+tt.func @dot_128x136_padded_registers_exceed_budget(%pb: !tt.ptr<f16>) {
+  %a = arith.constant dense<1.0> : tensor<128x16xf16>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<16x136x!tt.ptr<f16>>
+  %b = tt.load %sb : tensor<16x136x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<128x136xf32>
+  // expected-remark @+1 {{NPOT WGMMA INTERLEAVE B pads because the padded tile fits the register budget}}
+  %d = tt.dot %a, %b, %c : tensor<128x16xf16> * tensor<16x136xf16> -> tensor<128x136xf32>
+  tt.return
+}
+
+// -----
+
+// The 8-wide-vector control: staged, padded B fits the budget.
+// CHECK-LABEL: @dot_64x152_k32_padded_vector_fits
+// CHECK: tt.dot {{.*}} -> tensor<64x256xf32>
+// W4: :[[@LINE+11]]:8: remark: NPOT WGMMA INTERLEAVE B pads because the padded tile fits the register budget
+tt.func @dot_64x152_k32_padded_vector_fits(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+  %a = arith.constant dense<1.0> : tensor<64x32xf16>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %off = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<32x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<32x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<32x152x!tt.ptr<f16>>, tensor<32x152xi32>
+  %b = tt.load %ptr : tensor<32x152x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<64x152xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 8 on dim 1, whose power-of-two part is 8}}
+  %d = tt.dot %a, %b, %c : tensor<64x32xf16> * tensor<32x152xf16> -> tensor<64x152xf32>
+  tt.return
+}
+
+// -----
+
+// A mask of constancy 1 along N makes padded B's loads scalar, and their
+// staging exceeds the budget, so only the vector accesses pad it.
+// CHECK-LABEL: @dot_64x152_k32_padded_scalar_staging_exceeds_budget
+// CHECK: tt.dot {{.*}} -> tensor<64x256xf32>
+// W4: remark: NPOT loads and stores pad: exact takes 2432 vector accesses, padded 1024
+tt.func @dot_64x152_k32_padded_scalar_staging_exceeds_budget(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %bound: i32) {
+  %a = arith.constant dense<1.0> : tensor<64x32xf16>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %off = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<32x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<32x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<32x152x!tt.ptr<f16>>, tensor<32x152xi32>
+  %bounds = tt.splat %bound : i32 -> tensor<32x152xi32>
+  %mask = arith.cmpi slt, %off, %bounds : tensor<32x152xi32>
+  %b = tt.load %ptr, %mask : tensor<32x152x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<64x152xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 8 on dim 1, whose power-of-two part is 8}}
+  %d = tt.dot %a, %b, %c : tensor<64x32xf16> * tensor<32x152xf16> -> tensor<64x152xf32>
+  tt.return
+}
+
+// -----
+
+// The K loop copies padded B asynchronously, so it stages nothing and the
+// padded tile fits.
+// CHECK-LABEL: @dot_64x152_k128_padded_async_fits
+// CHECK: tt.dot {{.*}} -> tensor<64x256xf32>
+// W4: :[[@LINE+14]]:10: remark: NPOT WGMMA INTERLEAVE B pads because the padded tile fits the register budget
+tt.func @dot_64x152_k128_padded_async_fits(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %nk: i32) {
+  %a = arith.constant dense<1.0> : tensor<64x128xf16>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %off = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<128x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<128x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<128x152x!tt.ptr<f16>>, tensor<128x152xi32>
+  %c = arith.constant dense<0.0> : tensor<64x152xf32>
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %r = scf.for %k = %c0 to %nk step %c1 iter_args(%acc = %c) -> (tensor<64x152xf32>) : i32 {
+    %b = tt.load %ptr : tensor<128x152x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 8 on dim 1, whose power-of-two part is 8}}
+    %d = tt.dot %a, %b, %acc : tensor<64x128xf16> * tensor<128x152xf16> -> tensor<64x152xf32>
+    scf.yield %d : tensor<64x152xf32>
+  }
+  tt.return
+}
+
+// -----
+
+// Outside a loop B is not copied asynchronously, so padded B stages its
+// loads, which exceed the budget.
+// CHECK-LABEL: @dot_64x152_k128_padded_staging_exceeds_budget
+// CHECK: tt.dot {{.*}} -> tensor<64x152xf32>
+tt.func @dot_64x152_k128_padded_staging_exceeds_budget(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+  %a = arith.constant dense<1.0> : tensor<64x128xf16>
+  %n = tt.make_range {end = 152 : i32, start = 0 : i32} : tensor<152xi32>
+  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<152xi32> -> tensor<1x152xi32>
+  %off = tt.broadcast %n1 : tensor<1x152xi32> -> tensor<128x152xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<128x152x!tt.ptr<f16>>
+  %ptr = tt.addptr %sb, %off : tensor<128x152x!tt.ptr<f16>>, tensor<128x152xi32>
+  %b = tt.load %ptr : tensor<128x152x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<64x152xf32>
+  // expected-remark @+1 {{NPOT dot is not yet supported with 2 warps of 8 on dim 1, whose power-of-two part is 8}}
+  %d = tt.dot %a, %b, %c : tensor<64x128xf16> * tensor<128x152xf16> -> tensor<64x152xf32>
+  tt.return
+}
+
+// -----
+
+// A TMA box lands B's rows at a 48-byte pitch, not as 16-byte panels.
+// CHECK-LABEL: @dot_128x24_desc
 // CHECK: tt.dot {{.*}} -> tensor<128x32xf32>
-tt.func @dot_128x24(%pb: !tt.ptr<f16>) {
+tt.func @dot_128x24_desc(%pb: !tt.ptr<f16>, %n: i32, %k: i32, %s: i64) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i64
   %a = arith.constant dense<1.0> : tensor<128x64xf16>
-  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x24x!tt.ptr<f16>>
-  %b = tt.load %sb : tensor<64x24x!tt.ptr<f16>>
+  %db = tt.make_tensor_descriptor %pb, [%k, %n], [%s, %c1] : !tt.ptr<f16>, !tt.tensordesc<64x24xf16>
+  // expected-remark @+1 {{NPOT TMA box pitch differs from its shared layout}}
+  %b = tt.descriptor_load %db[%c0, %c0] : !tt.tensordesc<64x24xf16> -> tensor<64x24xf16>
   %c = arith.constant dense<0.0> : tensor<128x24xf32>
-  // expected-remark @+1 {{NPOT wgmma N 24 is not yet supported: B's shared layout has no core-matrix form}}
   %d = tt.dot %a, %b, %c : tensor<128x64xf16> * tensor<64x24xf16> -> tensor<128x24xf32>
   tt.return
 }
@@ -227,33 +335,6 @@ tt.func @dot_128x104_trans_b(%pb: !tt.ptr<f16>, %n: i32, %k: i32, %s: i64) {
   %bt = tt.descriptor_load %db[%c0, %c0] : !tt.tensordesc<104x64xf16> -> tensor<104x64xf16>
   %b = tt.trans %bt {order = array<i32: 1, 0>} : tensor<104x64xf16> -> tensor<64x104xf16>
   %c = arith.constant dense<0.0> : tensor<128x104xf32>
-  %d = tt.dot %a, %b, %c : tensor<128x64xf16> * tensor<64x104xf16> -> tensor<128x104xf32>
-  tt.return
-}
-
-// -----
-
-// Control: the same B loaded N-contiguous has 208-byte rows, swizzle 0.
-// CHECK-LABEL: @dot_128x104_load
-// CHECK: tt.dot {{.*}} -> tensor<128x128xf32>
-// W8-LABEL: @dot_128x104_load
-// W8: tt.dot {{.*}} -> tensor<128x128xf32>
-tt.func @dot_128x104_load(%pb: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
-  %a = arith.constant dense<1.0> : tensor<128x64xf16>
-  %k = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
-  %k1 = tt.expand_dims %k {axis = 1 : i32} : tensor<64xi32> -> tensor<64x1xi32>
-  %stride = arith.constant dense<104> : tensor<64x1xi32>
-  %row = arith.muli %k1, %stride : tensor<64x1xi32>
-  %rowb = tt.broadcast %row : tensor<64x1xi32> -> tensor<64x104xi32>
-  %n = tt.make_range {end = 104 : i32, start = 0 : i32} : tensor<104xi32>
-  %n1 = tt.expand_dims %n {axis = 0 : i32} : tensor<104xi32> -> tensor<1x104xi32>
-  %nb = tt.broadcast %n1 : tensor<1x104xi32> -> tensor<64x104xi32>
-  %off = arith.addi %rowb, %nb : tensor<64x104xi32>
-  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x104x!tt.ptr<f16>>
-  %ptr = tt.addptr %sb, %off : tensor<64x104x!tt.ptr<f16>>, tensor<64x104xi32>
-  %b = tt.load %ptr : tensor<64x104x!tt.ptr<f16>>
-  %c = arith.constant dense<0.0> : tensor<128x104xf32>
-  // expected-remark @+1 {{NPOT wgmma N 104 is not yet supported: B's shared layout has no core-matrix form}}
   %d = tt.dot %a, %b, %c : tensor<128x64xf16> * tensor<64x104xf16> -> tensor<128x104xf32>
   tt.return
 }

@@ -81,3 +81,48 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Swizzle-0 N-major B is 16-byte panels (wgmma INTERLEAVE): LBO 8 x 16B
+// steps 8 rows of K, SBO 16 x 16B steps one 16-row panel along N.
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 24, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @wgmma_128x24_sw0
+  // CHECK-DAG: %[[SBO:.+]] = llvm.mlir.constant(16 : i32) : i32
+  // CHECK-DAG: %[[LBO:.+]] = llvm.mlir.constant(524288 : i32) : i32
+  // CHECK: %[[LO:.+]] = llvm.add %{{.+}}, %[[LBO]] : i32
+  // CHECK: %[[D:.+]] = llvm.insertelement %[[LO]]
+  // CHECK: llvm.insertelement %[[SBO]], %[[D]]
+  // CHECK: nvg.wgmma %{{.*}} n = 24 : i32
+  tt.func @wgmma_128x24_sw0(%a: !ttg.memdesc<128x16xf16, #shared, #smem>, %b: !ttg.memdesc<16x24xf16, #shared1, #smem>) {
+    %c = arith.constant dense<0.0> : tensor<128x24xf32, #mma>
+    %d = ttng.warp_group_dot %a, %b, %c : !ttg.memdesc<128x16xf16, #shared, #smem> * !ttg.memdesc<16x24xf16, #shared1, #smem> -> tensor<128x24xf32, #mma>
+    tt.return
+  }
+}
+
+// -----
+
+// Control: pow2 N 8 is one panel, so its SBO is 0.
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @wgmma_128x8_sw0
+  // CHECK-DAG: %[[ZERO:.+]] = llvm.mlir.constant(0 : i32) : i32
+  // CHECK-DAG: %[[LBO:.+]] = llvm.mlir.constant(524288 : i32) : i32
+  // CHECK: %[[LO:.+]] = llvm.add %{{.+}}, %[[LBO]] : i32
+  // CHECK: %[[D:.+]] = llvm.insertelement %[[LO]]
+  // CHECK: llvm.insertelement %[[ZERO]], %[[D]]
+  // CHECK: nvg.wgmma %{{.*}} n = 8 : i32
+  tt.func @wgmma_128x8_sw0(%a: !ttg.memdesc<128x16xf16, #shared, #smem>, %b: !ttg.memdesc<16x8xf16, #shared1, #smem>) {
+    %c = arith.constant dense<0.0> : tensor<128x8xf32, #mma>
+    %d = ttng.warp_group_dot %a, %b, %c : !ttg.memdesc<128x16xf16, #shared, #smem> * !ttg.memdesc<16x8xf16, #shared1, #smem> -> tensor<128x8xf32, #mma>
+    tt.return
+  }
+}

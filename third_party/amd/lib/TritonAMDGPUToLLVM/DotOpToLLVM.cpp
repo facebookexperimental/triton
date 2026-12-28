@@ -105,7 +105,8 @@ struct ScaledDotOpConversion
               triton::getNpotDotUnsupportedReason(
                   op, *ll, triton::getModuleTarget(op),
                   triton::gpu::lookupNumWarps(op),
-                  mfma ? mfma.getInstrShape()[0] : 0))
+                  mfma ? mfma.getInstrShape()[0] : 0, /*numStages=*/1,
+                  /*useAsyncCopy=*/false))
         return op.emitError(*reason);
     auto dType = op.getD().getType();
     auto dEncoding = dType.getEncoding();

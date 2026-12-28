@@ -558,6 +558,18 @@ SmallVector<int64_t> getShapePerCTA(Attribute layout, ArrayRef<int64_t> shape) {
   return getShapePerCTA(getCGALayout(layout).getCTASplitNum(), shape);
 }
 
+unsigned getNvmmaInterleavePanelWidth(NVMMASharedEncodingAttr layout,
+                                      int64_t cols) {
+  constexpr unsigned interleaveBits = 16 * 8;
+  unsigned bits = layout.getElementBitWidth();
+  if (layout.getSwizzlingByteWidth() != 0 ||
+      layout.getPadding() != NVMmaPadding::None || llvm::isPowerOf2_64(cols) ||
+      interleaveBits % bits ||
+      cols * bits % (2 * interleaveBits) != interleaveBits)
+    return 0;
+  return interleaveBits / bits;
+}
+
 FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
                                                  ArrayRef<int64_t> tile,
                                                  std::string *reason) {
@@ -637,16 +649,22 @@ FailureOr<LinearLayout> getNpotDenseSharedLayout(Attribute layout,
   if (nvmma) {
     unsigned bits = nvmma.getElementBitWidth();
     unsigned swizzle = nvmma.getSwizzlingByteWidth();
-    auto block = getTMABlockShape(cover, bits, swizzle, /*fp4Padded=*/false,
+    unsigned interleaveWidth = getNvmmaInterleavePanelWidth(nvmma, cols);
+    SmallVector<int64_t> panel(cover);
+    if (interleaveWidth)
+      panel[colDim] = interleaveWidth;
+    auto block = getTMABlockShape(panel, bits, swizzle, /*fp4Padded=*/false,
                                   nvmma.getTransposed(), /*packedSize=*/true,
                                   /*emitError=*/nullptr, TMAMode::Tiled);
-    auto coverLayout = nvmmaSharedToLinearLayout(cover, nvmma, TMAMode::Tiled,
+    auto coverLayout = nvmmaSharedToLinearLayout(panel, nvmma, TMAMode::Tiled,
                                                  /*disableSwizzle=*/false,
                                                  /*emitErrors=*/false);
     if (failed(block) || failed(coverLayout))
       return fail("the pow2 cover has no NVMMA layout");
     width = (*block)[colDim];
     ll = *coverLayout;
+    if (interleaveWidth)
+      ll *= LinearLayout::identity1D(cover[colDim] / width, kOffset, kCol);
     // Each panel of NPOT rows starts on a swizzle atom.
     if (!llvm::isPowerOf2_64(rows) && cols > width && rows % 8 != 0)
       return fail("NPOT rows across panels are not a multiple of 8");
