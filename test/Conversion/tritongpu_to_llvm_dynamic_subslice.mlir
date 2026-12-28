@@ -106,3 +106,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// The hint allows eight f16, but the shared_linear element swizzle splits
+// the shared runs to one element, below cp.async's minimum.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#shared = #ttg.shared_linear<{offset = [[1, 0], [0, 1], [0, 2], [0, 4], [2, 0], [4, 0], [8, 0], [16, 0]], block = []}, alignment = 16>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  tt.func @async_copy_shared_linear_element_swizzle(%src: tensor<32x8x!tt.ptr<f16>, #blocked>, %dst: !ttg.memdesc<32x8xf16, #shared, #smem, mutable>) {
+    // expected-error @below {{cp.async does not support transfers smaller than 4 bytes; calculated this as 2 bytes}}
+    %t = ttg.async_copy_global_to_local %src, %dst {contiguity = 8 : i32} : tensor<32x8x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<32x8xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
