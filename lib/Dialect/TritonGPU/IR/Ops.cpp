@@ -596,6 +596,13 @@ OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   return {};
 }
 
+ArrayRef<int64_t> getMemDescLayoutShape(MemDescType type, Attribute encoding,
+                                        unsigned rank) {
+  if (isa<SharedEncodingTrait>(encoding))
+    return type.getAllocShape().take_back(rank);
+  return type.getShape();
+}
+
 LogicalResult
 MemDescTransOp::inferReturnTypes(MLIRContext *context,
                                  std::optional<Location> loc,
@@ -614,8 +621,9 @@ MemDescTransOp::inferReturnTypes(MLIRContext *context,
   if (argEncoding) {
     Dialect &dialect = argEncoding.getDialect();
     auto inferLayoutInterface = cast<DialectInferLayoutInterface>(&dialect);
+    auto layoutShape = getMemDescLayoutShape(argTy, argEncoding, order.size());
     if (failed(inferLayoutInterface->inferTransOpEncoding(
-            argEncoding, shape, order, retEncoding, loc))) {
+            argEncoding, layoutShape, order, retEncoding, loc))) {
       return failure();
     }
   }
