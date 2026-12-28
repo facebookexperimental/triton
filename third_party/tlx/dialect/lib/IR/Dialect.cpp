@@ -109,7 +109,8 @@ struct TLXInferLayoutInterface : public triton::DialectInferLayoutInterface {
   // defers verification until resolve-placeholder-layouts.
   template <typename InferFn>
   LogicalResult inferSliceLike(Attribute operandEncoding,
-                               Attribute &resultEncoding, InferFn infer) const {
+                               Attribute &resultEncoding, InferFn infer,
+                               bool isExpandDims = false) const {
     // Strip #tlx.no_verify_layout at *every* nesting level (top, under a
     // user_layout wrapper, or inside a ttg encoding's parent), keeping
     // user_layout / concrete encodings intact. This yields the "anchor" the
@@ -132,6 +133,13 @@ struct TLXInferLayoutInterface : public triton::DialectInferLayoutInterface {
     Attribute inferOperand = anchor;
     Attribute effectiveAnchor = unwrapTlxLayoutWrappers(anchor);
     if (isa<triton::gpu::SliceEncodingAttr>(effectiveAnchor))
+      inferOperand = effectiveAnchor;
+    // A hard pin on a rank-reduced value may also be a plain linear layout
+    // (e.g. a replicated 1-D layout); expand_dims inserts the unit dimension
+    // into it directly, so pass the effective layout as well.
+    if (isExpandDims &&
+        isa<triton::gpu::LinearEncodingAttr,
+            triton::gpu::GenericLinearEncodingAttr>(effectiveAnchor))
       inferOperand = effectiveAnchor;
     Attribute result;
     if (failed(infer(delegate, inferOperand, result)))
@@ -180,7 +188,8 @@ struct TLXInferLayoutInterface : public triton::DialectInferLayoutInterface {
         [&](const triton::DialectInferLayoutInterface *delegate, Attribute enc,
             Attribute &result) {
           return delegate->inferExpandDimsOpEncoding(enc, axis, result, loc);
-        });
+        },
+        /*isExpandDims=*/true);
   }
 
   // Upstream #11759 relaxed broadcast layouts: the result may differ from the

@@ -46,6 +46,7 @@ from triton.tools.mxfp import MXFP4Tensor
 
 from ..._catalog import InvalidInput
 from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
+from .gfx1250_a8w8_persistent import mxgemm_a8w8_persistent_kernel
 
 
 @triton.constexpr_function
@@ -1141,8 +1142,13 @@ def _mxgemm_c_slot_wait(PENDINGS: tl.constexpr):
 
 @triton.jit
 def _mxgemm_c_tdm_store(desc, view, offsets, CLAMP: tl.constexpr = False):
+    # gfx1250: a TDM store can read LDS before this wave's fill writes reach
+    # it, even after s_wait_dscnt 0 and the fill barrier, and write the slot's
+    # previous contents to C. Every wave drains its writes before the barrier
+    # that orders them with the store.
     # CLAMP counts the descriptor's bounds from its base, so a grouped tile's
     # row limit holds for every chunk; otherwise they start at each chunk.
+    tlx.fence("async_shared")
     tlx.async_amd_descriptor_store(desc, view, offsets, clamp_bounds=CLAMP)
 
 
@@ -3383,6 +3389,7 @@ def mxgemm_tdm_pipelined_kernel(
                             c10.to(tlx.dtype_of(c_ptr)))
             tlx.local_store(tlx.local_slice(c_view, [SUBTILE_M, SUBTILE_N], [SUBTILE_M, SUBTILE_N]),
                             c11.to(tlx.dtype_of(c_ptr)))
+            tlx.fence("async_shared")
             tlx.async_amd_descriptor_store(c_desc, c_view, [c_off_m, c_off_n], clamp_bounds=True)
             tlx.async_amd_descriptor_wait(0)
     elif SCHEDULE == "sliceNK":
@@ -3589,13 +3596,70 @@ def _validate_tiles_per_warp(tiles_per_warp):
     return tiles_per_warp
 
 
-_OUT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
+_OUT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
 # Compile options for every mxgemm_tdm_pipelined_kernel launch. gfx1250's
 # va_vdst anti-hints raise VGPR pressure; with BK256 FP8 B tiles they push the
 # kernel past the register file and into scratch spills.
 # WORKAROUND: LLVM's MFMA anti-hints (llvm/llvm-project#218075) put scratch accesses in the steady K loop.
 PIPELINED_COMPILE_OPTIONS = {"va_vdst_anti_hints": False, "llvm_cl_opts": (("amdgpu-anti-hints", "false"), )}
+
+
+def _use_a8w8_specialized_kernel(
+    *,
+    M,
+    N,
+    K,
+    num_programs,
+    block_m,
+    block_n,
+    block_k,
+    transpose_b,
+    num_buffers,
+    dtype_a,
+    dtype_b,
+    scale_preshuffle,
+    with_a_scale,
+    schedule,
+    l2_prefetch_distance,
+    tdm_fusion,
+    tdm_split,
+    group_size_m,
+    persistent,
+    cross_tile_prefetch,
+    xcd_remap,
+    num_xcds,
+    xcd_chunk,
+    cluster_size,
+    cluster_multicast,
+    cluster_barrier_interval,
+    cluster_layout,
+    split_cluster_barrier,
+    early_c_stores,
+    static_slot_unroll,
+    output_c_slots,
+    overlap_peel,
+    merged_handoff_barrier,
+    static_cluster_steps,
+    scale_layout,
+    out_dtype,
+    tiles_per_warp,
+    enable_wmma_queuing,
+    a_row_pairs,
+    b_row_pairs,
+):
+    """Whether this launch matches the fixed production A8W8 schedule."""
+    interval = 32 if K // 128 >= 64 else 16
+    return (persistent and block_m == 256 and block_n == 256 and block_k == 128 and transpose_b and num_buffers == 4
+            and dtype_a == "e4m3" and dtype_b == "e4m3" and scale_preshuffle and with_a_scale and schedule == "sliceMNK"
+            and l2_prefetch_distance == -1 and tdm_fusion == "partial" and not tdm_split and group_size_m == 8
+            and cross_tile_prefetch and xcd_remap == "chunked" and num_xcds == 8 and xcd_chunk == 2
+            and cluster_size == 16 and cluster_multicast and cluster_barrier_interval == interval
+            and cluster_layout == "4x4" and not split_cluster_barrier and not early_c_stores and static_slot_unroll
+            and output_c_slots == 2 and overlap_peel and merged_handoff_barrier and static_cluster_steps
+            and scale_layout == "wave256" and out_dtype in ("fp16", "bf16") and tiles_per_warp == (2, 2)
+            and enable_wmma_queuing and a_row_pairs and b_row_pairs and M % 256 == 0 and N % 256 == 0 and K % 128 == 0
+            and K // 128 > 4 and num_programs % 16 == 0 and (M // 256) * (N // 256) % num_programs == 0)
 
 
 def mxgemm_tdm_pipelined(
@@ -3647,11 +3711,12 @@ def mxgemm_tdm_pipelined(
     ENABLE_WMMA_QUEUING: bool = False,
     A_ROW_PAIRS: bool = False,
     B_ROW_PAIRS: bool = False,
+    A8W8_SPECIALIZED: bool | None = None,
 ) -> torch.Tensor:
     """Run MXFP GEMM, optionally with the persistent sliceMNK kernel.
 
-    ``OUT_DTYPE`` selects the C element type, ``"fp32"`` (default) or
-    ``"fp16"``. Accumulation stays FP32; FP16 output converts in registers.
+    ``OUT_DTYPE`` selects the C element type, ``"fp32"`` (default), ``"fp16"``
+    or ``"bf16"``. Accumulation stays FP32; 16-bit output converts in registers.
 
     ``BENCHMARK`` selects ``"eager"`` or ``"graph"`` timing, or accepts a
     callback receiving the allocation-free launch function.
@@ -3718,6 +3783,13 @@ def mxgemm_tdm_pipelined(
     :func:`pack_row_pairs`: each pair of rows keeps its two 128-byte K steps
     together, so one TDM piece moves 256 contiguous bytes. The persistent
     kernel with FP8 operands and BK128 supports them.
+
+    ``A8W8_SPECIALIZED`` selects the fixed production A8W8 kernel when
+    ``True``, keeps the generic kernel when ``False``, and automatically
+    selects the specialized kernel when ``None`` and every fixed choice
+    matches. Unsupported forced-specialized configurations raise an error.
+    Timed runs print ``kernel: a8w8_specialized``, ``generic_persistent``, or
+    ``generic_pipelined`` before the execution time.
     """
     TILES_PER_WARP = _validate_tiles_per_warp(TILES_PER_WARP)
     if M is None:
@@ -3794,12 +3866,36 @@ def mxgemm_tdm_pipelined(
                               group_m=GROUP_SIZE_M, xcd_remap=XCD_REMAP, num_xcds=NUM_XCDS, xcd_chunk=XCD_CHUNK,
                               cluster_size=CLUSTER_SIZE, cluster_barrier_interval=CLUSTER_BARRIER_INTERVAL,
                               cluster_layout=CLUSTER_LAYOUT, cluster_multicast=CLUSTER_MULTICAST)
+    if A8W8_SPECIALIZED is not None and type(A8W8_SPECIALIZED) is not bool:
+        raise ValueError("A8W8_SPECIALIZED must be True, False, or None")
+    specialized_supported = _use_a8w8_specialized_kernel(
+        M=M, N=N, K=K, num_programs=NUM_PROGRAMS, block_m=BLOCK_M, block_n=BLOCK_N, block_k=BLOCK_K,
+        transpose_b=TRANSPOSE_B, num_buffers=NUM_BUFFERS, dtype_a=DTYPE_A, dtype_b=DTYPE_B,
+        scale_preshuffle=SCALE_PRESHUFFLE, with_a_scale=WITH_A_SCALE, schedule=SCHEDULE,
+        l2_prefetch_distance=L2_PREFETCH_DISTANCE, tdm_fusion=TDM_FUSION, tdm_split=TDM_SPLIT,
+        group_size_m=GROUP_SIZE_M, persistent=PERSISTENT, cross_tile_prefetch=CROSS_TILE_PREFETCH, xcd_remap=XCD_REMAP,
+        num_xcds=NUM_XCDS, xcd_chunk=XCD_CHUNK, cluster_size=CLUSTER_SIZE, cluster_multicast=CLUSTER_MULTICAST,
+        cluster_barrier_interval=CLUSTER_BARRIER_INTERVAL, cluster_layout=CLUSTER_LAYOUT,
+        split_cluster_barrier=SPLIT_CLUSTER_BARRIER, early_c_stores=EARLY_C_STORES,
+        static_slot_unroll=STATIC_SLOT_UNROLL, output_c_slots=OUTPUT_C_SLOTS, overlap_peel=OVERLAP_PEEL,
+        merged_handoff_barrier=MERGED_HANDOFF_BARRIER, static_cluster_steps=STATIC_CLUSTER_STEPS,
+        scale_layout=SCALE_LAYOUT, out_dtype=OUT_DTYPE, tiles_per_warp=TILES_PER_WARP,
+        enable_wmma_queuing=ENABLE_WMMA_QUEUING, a_row_pairs=A_ROW_PAIRS, b_row_pairs=B_ROW_PAIRS)
+    if A8W8_SPECIALIZED and not specialized_supported:
+        raise ValueError("A8W8_SPECIALIZED=True requires the fixed row-paired A8W8 persistent configuration")
+    use_a8w8_specialized = A8W8_SPECIALIZED is not False and specialized_supported
     c = torch.empty((M, N), device=a.device, dtype=_OUT_DTYPES[OUT_DTYPE])
     stride_bk, stride_bn = (b.stride(0), b.stride(1)) if not TRANSPOSE_B else (b.stride(1), b.stride(0))
     a_scale_arg = a_scale if WITH_A_SCALE else b_scale
     grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), )
 
     def run_kernel():
+        if use_a8w8_specialized:
+            return mxgemm_a8w8_persistent_kernel[(NUM_PROGRAMS, )](a, b, c, a_scale_arg, b_scale, M, N, K, a.stride(0),
+                                                                   b.stride(0), c.stride(0), a_scale_arg.stride(0),
+                                                                   b_scale.stride(0), NUM_PROGRAMS=NUM_PROGRAMS,
+                                                                   num_warps=4, waves_per_eu=1, ctas_per_cga=(16, 1, 1),
+                                                                   enable_wmma_queuing=True, anchor_lds_bases=True)
         if PERSISTENT:
             return mxgemm_tdm_persistent_kernel[(NUM_PROGRAMS, )](
                 a, b, c, a_scale_arg, b_scale, M, N, K, a.stride(0), b.stride(0), c.stride(0), a_scale_arg.stride(0),
@@ -3871,6 +3967,9 @@ def mxgemm_tdm_pipelined(
             batch = lambda: triton.testing.do_bench(run_kernel, warmup=30, rep=BENCHMARK_NUM_ITERS)  # noqa: E731
         ms, batches = _mxfp_timed_batches(batch, BENCHMARK_WARMUP_SECONDS, BENCHMARK_DURATION_SECONDS)
         detail = f" (median of {batches} batches after {BENCHMARK_WARMUP_SECONDS:g} s warmup)" if batches > 1 else ""
+        kernel = ("a8w8_specialized"
+                  if use_a8w8_specialized else "generic_persistent" if PERSISTENT else "generic_pipelined")
+        print(f"kernel: {kernel}")
         print(f"execution time: {ms} ms, {_mxfp_gemm_tflops(ms, M, N, K):.2f} TFLOPS{detail}")
     else:
         run_kernel()
@@ -3896,7 +3995,7 @@ _PERSISTENT_CONFIG_KEYS = ("PERSISTENT", "NUM_PROGRAMS", "CROSS_TILE_PREFETCH", 
                            "CLUSTER_SIZE", "CLUSTER_MULTICAST", "CLUSTER_BARRIER_INTERVAL", "CLUSTER_LAYOUT",
                            "SPLIT_CLUSTER_BARRIER", "EARLY_C_STORES", "STATIC_SLOT_UNROLL", "OUTPUT_C_SLOTS",
                            "OVERLAP_PEEL", "MERGED_HANDOFF_BARRIER", "STATIC_CLUSTER_STEPS", "SCALE_LAYOUT",
-                           "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS")
+                           "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS", "A8W8_SPECIALIZED")
 
 
 def matmul(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor, config=None) -> torch.Tensor:
@@ -3909,8 +4008,10 @@ def matmul(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: tor
     options (``NUM_PROGRAMS``, ``CROSS_TILE_PREFETCH``, ``XCD_REMAP``, cluster
     options, ``STATIC_SLOT_UNROLL``, ``OUTPUT_C_SLOTS``, ``OVERLAP_PEEL``,
     ``MERGED_HANDOFF_BARRIER``, ``STATIC_CLUSTER_STEPS``, ``SCALE_LAYOUT``,
-    ``ENABLE_WMMA_QUEUING``, ``A_ROW_PAIRS``, ``B_ROW_PAIRS``) are described in :func:`mxgemm_tdm_pipelined`. ``OUT_DTYPE`` selects FP32 or
-    FP16 output.
+    ``ENABLE_WMMA_QUEUING``, ``A_ROW_PAIRS``, ``B_ROW_PAIRS``,
+    ``A8W8_SPECIALIZED``) are described in
+    :func:`mxgemm_tdm_pipelined`. ``OUT_DTYPE`` selects FP32, FP16 or BF16
+    output.
     """
     cfg = dict(_DEFAULT_CONFIG)
     if config is not None:
@@ -3931,7 +4032,7 @@ def matmul(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: tor
             raise ValueError("persistent MXFP requires four warps, one wave per SIMD, and SCALE_BLOCK=32")
     persistent_only = ("CLUSTER_LAYOUT", "SPLIT_CLUSTER_BARRIER", "EARLY_C_STORES", "STATIC_SLOT_UNROLL",
                        "OUTPUT_C_SLOTS", "OVERLAP_PEEL", "MERGED_HANDOFF_BARRIER", "STATIC_CLUSTER_STEPS",
-                       "SCALE_LAYOUT", "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS")
+                       "SCALE_LAYOUT", "ENABLE_WMMA_QUEUING", "A_ROW_PAIRS", "B_ROW_PAIRS", "A8W8_SPECIALIZED")
     if (cfg.get("PERSISTENT", False) or cfg.get("OUT_DTYPE", "fp32") != "fp32"
             or any(key in cfg for key in persistent_only)):
         return mxgemm_tdm_pipelined(a, b, a_scale, b_scale, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],
