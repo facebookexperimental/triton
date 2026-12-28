@@ -4745,6 +4745,60 @@ HEURISTIC_CODEGEN_CASES = [
 ]
 
 
+@unittest.skipIf(not (torch.cuda.is_available() and is_blackwell()), "Need Blackwell")
+@unittest.skipIf(not flex_choices_hook_available(), "Needs the flex-attention choices hook")
+class TestBlackwellFlexAttentionTMAGuard(TestCase):
+
+    def test_dynamic_row_stride_misaligned(self):
+        """The Blackwell flex template always loads q, k and v through TMA. A graph
+        compiled for a 16-byte-aligned dynamic row stride must not be reused for a
+        misaligned one."""
+        from torch.nn.attention.flex_attention import flex_attention
+
+        B, H, S, D = 2, 4, 256, 64
+
+        def fn(qb, kb, vb):
+            return flex_attention(qb[..., :D], kb[..., :D], vb[..., :D])
+
+        compiled = torch.compile(fn)
+        with config.patch({"triton.tlx_mode": "allow"}):
+            for width in (128, 136, 129):
+                args = [torch.randn(B, H, S, width, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+                for t in args:
+                    torch._dynamo.mark_dynamic(t, 3)
+                expected = flex_attention(*(a[..., :D] for a in args))
+                torch.testing.assert_close(compiled(*args), expected, atol=2e-2, rtol=2e-2)
+
+    def test_column_major_query(self):
+        """The descriptors hard-code a unit last stride, so a query whose unit stride
+        is on the sequence dim must not take the template."""
+        from torch.nn.attention.flex_attention import flex_attention
+
+        B, H, S, D = 2, 4, 256, 64
+        q = torch.randn(B, H, D, S, device="cuda", dtype=torch.bfloat16).transpose(-2, -1)
+        k, v = (torch.randn(B, H, S, D, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+        with config.patch({"triton.tlx_mode": "allow"}):
+            actual = torch.compile(flex_attention)(q, k, v)
+        torch.testing.assert_close(actual, flex_attention(q, k, v), atol=2e-2, rtol=2e-2)
+
+    def test_query_in_cat(self):
+        """A query also written into a cat buffer aliases it at a 2-byte offset,
+        which the descriptor base can't take."""
+        from torch.nn.attention.flex_attention import flex_attention
+
+        B, H, S, D = 2, 4, 256, 64
+        x, v = (torch.randn(B, H, S, D, device="cuda", dtype=torch.bfloat16) for _ in range(2))
+        pads = [torch.randn(B, H, S, w, device="cuda", dtype=torch.bfloat16) for w in (1, 7)]
+
+        def fn(x, v, pad_l, pad_r):
+            q = x * 2
+            return flex_attention(q, torch.cat([pad_l, q, pad_r], -1)[..., 8:], v)
+
+        with config.patch({"triton.tlx_mode": "allow"}):
+            actual = torch.compile(fn)(x, v, *pads)
+        torch.testing.assert_close(actual, fn(x, v, *pads), atol=2e-2, rtol=2e-2)
+
+
 @unittest.skipIf(not is_gfx950(), "Need AMD MI350X (gfx950)")
 class TestFlexAttentionChoiceRegistration(TestCase):
     """Registration contracts for the gfx950 FlexAttention choices hooks."""
@@ -5551,7 +5605,7 @@ class TestBlackwellFlexAttentionChoices(TestCase):
                 mock.patch.object(flex_attention_templates, "blackwell_flex_attention_template",
                                   registration._Template()),
                 mock.patch.object(flex_attention_templates, "current_target", return_value=target),
-                mock.patch("torch._inductor.utils.can_use_tma", return_value=tma),
+                mock.patch.object(flex_attention_templates, "_flex_tma_compatible", return_value=tma),
                 mock.patch.object(flex_attention_templates, "_flex_fwd_base_configs",
                                   side_effect=lambda configs: configs),
         ):
