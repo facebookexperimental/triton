@@ -79,22 +79,19 @@ tt.func @chain_96x64(%pq: !tt.ptr<f16>) {
 
 // -----
 
-// A wider last dot puts the warps on N, so each holds all 96 rows; padded
-// keeps them on M.
+// Both dots can stay exact even though padding changes the preferred split.
 // CHECK-LABEL: @chain_96x128
-// CHECK: tt.dot {{.*}} -> tensor<128x64xf32>
-// CHECK: tt.dot {{.*}} -> tensor<128x128xf32>
+// CHECK: tt.dot {{.*}} -> tensor<96x64xf32>
+// CHECK: tt.dot {{.*}} -> tensor<96x128xf32>
 tt.func @chain_96x128(%pq: !tt.ptr<f16>) {
   %sq = tt.splat %pq : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
   %q = tt.load %sq : tensor<96x64x!tt.ptr<f16>>
   %k = arith.constant dense<1.0> : tensor<64x64xf16>
   %z = arith.constant dense<0.0> : tensor<96x64xf32>
-  // expected-remark @+1 {{NPOT dot is not yet supported on mma.sync with warps 1x4, where padded places them 4x1}}
   %s = tt.dot %q, %k, %z : tensor<96x64xf16> * tensor<64x64xf16> -> tensor<96x64xf32>
   %p = arith.truncf %s : tensor<96x64xf32> to tensor<96x64xf16>
   %v = arith.constant dense<1.0> : tensor<64x128xf16>
   %zo = arith.constant dense<0.0> : tensor<96x128xf32>
-  // expected-remark @+1 {{NPOT dot is not yet supported on mma.sync with warps 1x4, where padded places them 4x1}}
   %o = tt.dot %p, %v, %zo : tensor<96x64xf16> * tensor<64x128xf16> -> tensor<96x128xf32>
   tt.return
 }
