@@ -4531,7 +4531,7 @@ def _group_owner_rolling_fp32_chunk_s3(
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     # Each owner's dK scale must round to FP32 before any owner-fold addition.
     # This opaque register identity also leaves dV's original FP32 value intact.
-    current_part = tl.inline_asm_elementwise("", "=v,0", [current_part], dtype=tl.float32, is_pure=False, pack=1)
+    current_part = tlx.amd_register_class_anchor(current_part, register_class="vgpr")
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     local_n = tlx.rematerialized_range(0, 128, 300 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
     local_d = tlx.rematerialized_range(0, 64, 310 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
@@ -5231,7 +5231,7 @@ def _group_owner_rolling_fp32_chunk_s4(
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     # Each owner's dK scale must round to FP32 before any owner-fold addition.
     # This opaque register identity also leaves dV's original FP32 value intact.
-    current_part = tl.inline_asm_elementwise("", "=v,0", [current_part], dtype=tl.float32, is_pure=False, pack=1)
+    current_part = tlx.amd_register_class_anchor(current_part, register_class="vgpr")
     current_part = tlx.require_layout(current_part, CHUNK_LAYOUT, pin=False)
     local_n = tlx.rematerialized_range(0, 128, 300 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
     local_d = tlx.rematerialized_range(0, 64, 310 + 100 * GRAD_ID + 2 * ROW_HALF + COL_HALF, placement=READY_OWNER)
