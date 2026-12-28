@@ -90,7 +90,8 @@ struct TritonNvidiaGPUMembar
     }
     ttng::prepareMBarrierArrivals(mod, *regions, computeCapability);
 
-    ModuleMembarAnalysis membarPass(allocation, NVIDIA::canSkipBarSync);
+    ModuleMembarAnalysis membarPass(allocation, NVIDIA::canSkipBarSync, {},
+                                    membarSkipSameThreadRMW);
     membarPass.runAnalysis<MembarAnalysis>(*regions);
   }
 

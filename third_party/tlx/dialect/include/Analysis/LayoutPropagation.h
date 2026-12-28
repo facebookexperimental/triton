@@ -34,10 +34,9 @@ FailureOr<Attribute> getViewSourceLayout(Operation *viewOp,
 
 /// True for a memdesc_reinterpret whose result layout is pinned
 /// (#tlx.user_layout from local_reinterpret(..., layout=...)) when it changes
-/// the rank or its source is pinned to another layout. Two pins are two
-/// anchors: each side keeps its pin, and layout propagation does not cross the
-/// view in either direction. Every other reinterpret crosses, including one
-/// that inherits its source's pin (no layout=) and a pin=False view.
+/// rank, changes shared-memory element bitwidth, or has a different source
+/// pin. Layout propagation does not cross an independent view in either
+/// direction. Other reinterprets, including unpinned views, still propagate.
 bool isIndependentPinnedView(Operation *op);
 
 //===----------------------------------------------------------------------===//

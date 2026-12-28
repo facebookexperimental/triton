@@ -392,6 +392,9 @@ class CUDAOptions:
     # FenceInsertion and the post-allocation ProxyFenceInsertion, which fences such hazards within one partition. The
     # kernel is then responsible for every such fence.
     disable_all_nv_fence_insertion: bool = False
+    # Membar skips a CTA barrier only where it can prove one thread owns every address a shared-memory load and
+    # store can both touch, including across loop iterations. Off unless a kernel asks for it by name.
+    membar_skip_same_thread_rmw: bool = False
     disable_lsr: bool = False
 
     def __post_init__(self):
@@ -1473,7 +1476,7 @@ class CUDABackend(BaseBackend):
         if not options.disable_all_nv_fence_insertion:
             nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
         nvidia.passes.hopper.add_tma_store_token_wait_lowering(pm)
-        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
+        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version, options.membar_skip_same_thread_rmw)
         nvidia.passes.ttnvgpuir.add_tmem_barrier_insertion(pm)
         nvidia.passes.ttnvgpuir.add_optimize_mbarrier_arrivals(pm, is_enabled(options, "consan"))
         if is_enabled(options, "consan"):

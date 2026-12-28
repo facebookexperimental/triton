@@ -16,6 +16,9 @@ def TritonNvidiaGPUMembar : Pass<"triton-nvidia-gpu-membar", "mlir::ModuleOp"> {
         Option<"ptxVersion", "ptx-version",
                "int32_t", /*default*/"80",
                "PTX version">,
+        Option<"membarSkipSameThreadRMW", "membar-skip-same-thread-rmw",
+               "bool", /*default*/"false",
+               "skip Membar barriers for proven same-thread shared-memory read-modify-writes">,
     ];
 }
 

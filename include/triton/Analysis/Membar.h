@@ -17,6 +17,7 @@
 #include <optional>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 namespace mlir {
@@ -542,11 +543,13 @@ public:
                  MembarScratchSync scratchSync,
                  triton::BufferRegionAnalysis &regions,
                  MembarSliceFilterFn sliceFilter = nullptr,
-                 AccessMode accessMode = AccessMode::AllSharedAccesses)
+                 AccessMode accessMode = AccessMode::AllSharedAccesses,
+                 bool skipSameThreadRMW = false)
       : allocation(allocation), filter(std::move(filter)), regions(regions),
         divergence(allocation.getOperation()),
         scratchSync(std::move(scratchSync)),
         sliceFilter(std::move(sliceFilter)), accessMode(accessMode),
+        skipSameThreadRMW(skipSameThreadRMW),
         bufferIndexAnalysis(
             cast<FunctionOpInterface>(allocation.getOperation())) {}
 
@@ -616,6 +619,9 @@ private:
 
   MembarSliceFilterFn sliceFilter;
   AccessMode accessMode;
+  // Opt-in per kernel from the NVIDIA backend. The cluster, TMEM and AMD
+  // analyses never receive it, so it stays off for them.
+  bool skipSameThreadRMW;
   BufferIndexAnalysis bufferIndexAnalysis;
   DenseMap<Value, bool> regionLocalAllocations;
   /// What an operation that a divergent branch may skip needs synchronized.
@@ -633,9 +639,11 @@ class ModuleMembarAnalysis {
 public:
   ModuleMembarAnalysis(ModuleAllocation &moduleAllocation,
                        MembarFilterFn filter = nullptr,
-                       MembarScratchSync scratchSync = {})
+                       MembarScratchSync scratchSync = {},
+                       bool skipSameThreadRMW = false)
       : moduleAllocation(moduleAllocation), filter(std::move(filter)),
-        scratchSync(std::move(scratchSync)) {}
+        scratchSync(std::move(scratchSync)),
+        skipSameThreadRMW(skipSameThreadRMW) {}
 
   void run();
 
@@ -656,7 +664,18 @@ public:
     AnalysisT::runModule(
         moduleAllocation.getModuleOp(), [&](FunctionOpInterface function) {
           auto &allocation = *moduleAllocation.getFuncData(function);
-          return AnalysisT(allocation, filter, scratchSync, regions);
+          if constexpr (std::is_same_v<AnalysisT, MembarAnalysis>) {
+            return AnalysisT(allocation, filter, scratchSync, regions, nullptr,
+                             MembarAnalysis::AccessMode::AllSharedAccesses,
+                             skipSameThreadRMW);
+          } else {
+            // The elision is a CTA-barrier decision for one NVIDIA kernel.
+            // Cluster and TMEM insertion, and the AMD analysis, keep their
+            // own synchronization and must not inherit it.
+            assert(!skipSameThreadRMW &&
+                   "same-thread RMW elision is for the plain Membar analysis");
+            return AnalysisT(allocation, filter, scratchSync, regions);
+          }
         });
   }
 
@@ -664,6 +683,7 @@ private:
   ModuleAllocation &moduleAllocation;
   MembarFilterFn filter;
   MembarScratchSync scratchSync;
+  bool skipSameThreadRMW;
 };
 
 } // namespace mlir

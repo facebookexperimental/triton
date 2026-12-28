@@ -20,10 +20,18 @@ struct TestMembarPass
 
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TestMembarPass);
 
+  TestMembarPass() = default;
+  TestMembarPass(const TestMembarPass &other) : PassWrapper(other) {}
+
   StringRef getArgument() const final { return "test-print-membar"; }
   StringRef getDescription() const final {
     return "print the result of the allocation pass";
   }
+
+  Pass::Option<bool> skipSameThreadRMW{
+      *this, "membar-skip-same-thread-rmw",
+      llvm::cl::desc("enable the opt-in same-thread RMW elision"),
+      llvm::cl::init(false)};
 
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<triton::nvidia_gpu::TritonNvidiaGPUDialect>();
@@ -55,7 +63,8 @@ struct TestMembarPass
             allocation, computeCapability)))
       return signalPassFailure();
     ModuleMembarAnalysis membarPass(allocation,
-                                    mlir::triton::NVIDIA::canSkipBarSync);
+                                    mlir::triton::NVIDIA::canSkipBarSync, {},
+                                    skipSameThreadRMW);
     membarPass.runAnalysis<MembarAnalysis>(*regions);
   }
 };
