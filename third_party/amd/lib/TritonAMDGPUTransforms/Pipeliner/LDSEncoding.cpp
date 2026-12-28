@@ -37,6 +37,15 @@ hasEnoughCTABytesForDirectToLds(tt::LoadOp loadOp,
   return ctaTileBits >= 32 * targetInfo.getWarpSize();
 }
 
+static unsigned
+getDirectToLdsContiguity(tt::LoadOp loadOp,
+                         tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  unsigned contig = axisInfoAnalysis.getContiguity(loadOp.getPtr());
+  if (auto mask = loadOp.getMask())
+    contig = std::min(contig, axisInfoAnalysis.getMaskAlignment(mask));
+  return contig;
+}
+
 bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
                                ttg::SharedEncodingTrait sharedEnc,
                                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -65,10 +74,15 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
       !hasEnoughCTABytesForDirectToLds(loadOp, targetInfo))
     return false;
 
-  if (sharedEnc && hasDirectToLdsPath)
-    return canLoadDirectToLdsInPipeline(
-        cast<RankedTensorType>(loadOp.getPtr().getType()), sharedEnc,
-        targetInfo);
+  if (sharedEnc && hasDirectToLdsPath) {
+    auto srcTy = cast<RankedTensorType>(loadOp.getPtr().getType());
+    // Keep radix-2 admission layout-only after the existing 32-bit precheck.
+    std::optional<unsigned> axisContig;
+    if (!ttg::isRadix2Encoding(srcTy.getEncoding()))
+      axisContig = getDirectToLdsContiguity(loadOp, axisInfoAnalysis);
+    return canLoadDirectToLdsInPipeline(srcTy, sharedEnc, targetInfo,
+                                        axisContig);
+  }
 
   return true;
 }

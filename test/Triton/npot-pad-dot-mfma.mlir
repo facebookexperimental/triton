@@ -240,6 +240,63 @@ tt.func @dot_m96_loop(%pa: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %pb: !tt.p
 
 // -----
 
+// A two-element mask run is too narrow for the exact tile's eight-element
+// LDS run, but the padded tile can use 32-bit direct-to-LDS loads.
+// CHECK-LABEL: @dot_m96_masked_pairs
+// CHECK: tt.dot {{.*}} : tensor<128x64xf16> * tensor<64x128xf16> ->
+tt.func @dot_m96_masked_pairs(%pa: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %pb: !tt.ptr<f16>, %n: i32, %limit: i32 {tt.divisibility = 2 : i32}) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %k = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %k2 = tt.expand_dims %k {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+  %kb = tt.broadcast %k2 : tensor<1x64xi32> -> tensor<96x64xi32>
+  %lim = tt.splat %limit : i32 -> tensor<96x64xi32>
+  %mask = arith.cmpi slt, %kb, %lim : tensor<96x64xi32>
+  %zero = arith.constant dense<0.0> : tensor<96x64xf16>
+  %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
+  %pk = tt.addptr %sa, %kb : tensor<96x64x!tt.ptr<f16>>, tensor<96x64xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<96x128xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %c) -> (tensor<96x128xf32>) : i32 {
+    %a = tt.load %pk, %mask, %zero : tensor<96x64x!tt.ptr<f16>>
+    %b = tt.load %sb : tensor<64x128x!tt.ptr<f16>>
+    // expected-remark @+1 {{NPOT dot pads: A loses direct-to-LDS loads: its loads are narrower than its 8-element LDS run}}
+    %d = tt.dot %a, %b, %acc : tensor<96x64xf16> * tensor<64x128xf16> -> tensor<96x128xf32>
+    scf.yield %d : tensor<96x128xf32>
+  }
+  tt.return
+}
+
+// -----
+
+// An arbitrary K boundary cannot prove that two adjacent f16 elements have
+// the same mask, so padding does not recover async copies even on an aligned base.
+// CHECK-LABEL: @dot_m96_masked
+// CHECK: tt.dot {{.*}} : tensor<96x64xf16> * tensor<64x128xf16> ->
+tt.func @dot_m96_masked(%pa: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %pb: !tt.ptr<f16>, %n: i32, %limit: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %k = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %k2 = tt.expand_dims %k {axis = 0 : i32} : tensor<64xi32> -> tensor<1x64xi32>
+  %kb = tt.broadcast %k2 : tensor<1x64xi32> -> tensor<96x64xi32>
+  %lim = tt.splat %limit : i32 -> tensor<96x64xi32>
+  %mask = arith.cmpi slt, %kb, %lim : tensor<96x64xi32>
+  %zero = arith.constant dense<0.0> : tensor<96x64xf16>
+  %sa = tt.splat %pa : !tt.ptr<f16> -> tensor<96x64x!tt.ptr<f16>>
+  %pk = tt.addptr %sa, %kb : tensor<96x64x!tt.ptr<f16>>, tensor<96x64xi32>
+  %sb = tt.splat %pb : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+  %c = arith.constant dense<0.0> : tensor<96x128xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %c) -> (tensor<96x128xf32>) : i32 {
+    %a = tt.load %pk, %mask, %zero : tensor<96x64x!tt.ptr<f16>>
+    %b = tt.load %sb : tensor<64x128x!tt.ptr<f16>>
+    %d = tt.dot %a, %b, %acc : tensor<96x64xf16> * tensor<64x128xf16> -> tensor<96x128xf32>
+    scf.yield %d : tensor<96x128xf32>
+  }
+  tt.return
+}
+
+// -----
+
 // A one-stage loop's loads are not copied to LDS async.
 // CHECK-LABEL: @dot_m96_one_stage
 // CHECK: tt.dot {{.*}} : tensor<96x64xf16> * tensor<64x128xf16> ->

@@ -653,7 +653,8 @@ ttg::SharedEncodingTrait getDotOperandSharedEncoding(
 
 bool canLoadDirectToLdsInPipeline(RankedTensorType srcTy,
                                   ttg::SharedEncodingTrait sharedEnc,
-                                  const tt::AMD::TargetInfo &targetInfo) {
+                                  const tt::AMD::TargetInfo &targetInfo,
+                                  std::optional<unsigned> axisContig) {
   // Compute the final vecSize we can use for the combination of
   // sourceEncoding and sharedEncoding. We can only use AsyncCopy if the
   // target supports the requested or a smaller vecSize because we cannot
@@ -664,6 +665,7 @@ bool canLoadDirectToLdsInPipeline(RankedTensorType srcTy,
   if (!regLayout.isRadix2()) {
     unsigned elemBitWidth = tt::getPointeeBitWidth(srcTy);
     unsigned vecSize = std::max(128u / elemBitWidth, 1u);
+    vecSize = std::min(vecSize, axisContig.value_or(vecSize));
     return !LLVM::AMD::getNpotDirectToLdsUnsupportedReason(
         targetInfo, regLayout, elemBitWidth, sharedEnc, srcShape, vecSize);
   }
@@ -678,6 +680,7 @@ bool canLoadDirectToLdsInPipeline(RankedTensorType srcTy,
 
   unsigned elemBitWidth = tt::getPointeeBitWidth(srcTy);
   unsigned vecSize = regToSharedLayout.getNumConsecutiveInOut();
+  vecSize = std::min(vecSize, axisContig.value_or(vecSize));
   if (paddedEnc)
     vecSize = std::min(vecSize, paddedEnc.getMinInterval());
 
