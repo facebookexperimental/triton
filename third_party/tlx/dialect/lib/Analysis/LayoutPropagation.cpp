@@ -183,13 +183,20 @@ bool isIndependentPinnedView(Operation *op) {
   auto reinterpret = dyn_cast<ttg::MemDescReinterpretOp>(op);
   if (!reinterpret)
     return false;
-  Attribute pin = reinterpret.getType().getEncoding();
+  auto srcTy = cast<ttg::MemDescType>(reinterpret.getSrc().getType());
+  auto dstTy = reinterpret.getType();
+  Attribute pin = dstTy.getEncoding();
   if (!isa_and_nonnull<UserLayoutAttr>(pin))
     return false;
-  Attribute srcPin = reinterpret.getSrc().getType().getEncoding();
-  return reinterpret.getSrc().getType().getRank() !=
-             reinterpret.getType().getRank() ||
-         (isa_and_nonnull<UserLayoutAttr>(srcPin) && srcPin != pin);
+  Attribute srcPin = srcTy.getEncoding();
+  if (srcTy.getRank() != dstTy.getRank() ||
+      (isa_and_nonnull<UserLayoutAttr>(srcPin) && srcPin != pin))
+    return true;
+  return isa<ttg::SharedMemorySpaceAttr>(srcTy.getMemorySpace()) &&
+         srcTy.getElementType().isIntOrFloat() &&
+         dstTy.getElementType().isIntOrFloat() &&
+         srcTy.getElementType().getIntOrFloatBitWidth() !=
+             dstTy.getElementType().getIntOrFloatBitWidth();
 }
 
 static bool hasExplicitLayoutUserThroughAliases(Value root) {
@@ -241,7 +248,15 @@ LogicalResult LayoutBackwardPropagation::visitOperation(
   // them; see getViewSourceLayout.
   if (isa<ttg::MemDescTransOp>(op)) {
     LayoutEncoding resultLayoutEncoding = results[0]->getValue();
-    if (!resultLayoutEncoding.isUninitialized()) {
+    if (resultLayoutEncoding.isUnknown()) {
+      // Conflicting requirements widened the transposed view to unknown,
+      // whose encoding is null, so getViewSourceLayout has nothing concrete
+      // to remap. Poison the source the same way so neither side gets
+      // retagged into a verifier-incompatible pair.
+      ChangeResult changed = operands[0]->meet(resultLayoutEncoding);
+      propagateIfChanged(operands[0], changed);
+      visitWarpSpecRegionArgs(op, op->getOperand(0), resultLayoutEncoding);
+    } else if (!resultLayoutEncoding.isUninitialized()) {
       FailureOr<Attribute> srcEncoding =
           getViewSourceLayout(op, resultLayoutEncoding.getLayoutEncoding());
       if (failed(srcEncoding))
