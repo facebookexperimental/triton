@@ -272,11 +272,13 @@ static LogicalResult insertCrossCTAMBarrierInitSyncForFunction(
 
 class ClusterBarrierAnalysis : public MembarAnalysis {
 public:
-  ClusterBarrierAnalysis(Allocation &allocation, MembarFilterFn filter,
-                         MembarScratchSync scratchSync,
-                         BufferRegionAnalysis &regions)
+  ClusterBarrierAnalysis(
+      Allocation &allocation, MembarFilterFn filter,
+      MembarScratchSync scratchSync, BufferRegionAnalysis &regions,
+      MembarSynchronousAsyncCopyFn synchronousAsyncCopy = nullptr)
       : MembarAnalysis(allocation, std::move(filter), std::move(scratchSync),
-                       regions, isPreAllocAliasSliceFilter,
+                       regions, std::move(synchronousAsyncCopy),
+                       isPreAllocAliasSliceFilter,
                        AccessMode::AllocatorAliasesOnly) {}
 
 private:

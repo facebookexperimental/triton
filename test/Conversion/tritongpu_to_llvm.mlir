@@ -1114,6 +1114,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
 #shared1D = #ttg.swizzled_shared<{vec = 2, perPhase = 1, maxPhase = 8, order = [0]}>
 #smem = #ttg.shared_memory
 #async_l2_policy = #ttng.cache_policy<l1 = evict_last, l2_primary = evict_last, l2_secondary = evict_unchanged, l2_fraction = 8.200000e-01 : f32, l2_prefetch_size = 256 : i32>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: async_cp_contiguity_hint
   tt.func @async_cp_contiguity_hint(%v: tensor<256x!tt.ptr<f16>, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
@@ -1132,8 +1133,523 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %0 = ttg.async_copy_global_to_local %v, %smem {cachePolicy = #async_l2_policy, contiguity = 4 : i32} : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
     tt.return
   }
+
+  // A run narrower than four bytes is copied synchronously.
+
+  // The mask only gates each global load. The redundant-thread predicate
+  // gates the load and is the store's whole predicate, so masked-off
+  // elements still receive zero.
+  // CHECK-LABEL: async_cp_two_byte_runs
+  tt.func @async_cp_two_byte_runs(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK-NOT: cp.async
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_two_byte_other
+  tt.func @async_cp_two_byte_other(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %other: tensor<256xf16, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK-NOT: cp.async
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[O0:%.*]] = llvm.extractvalue %arg2[0]
+    // CHECK: [[O1:%.*]] = llvm.extractvalue %arg2[1]
+    // CHECK: [[O2:%.*]] = llvm.extractvalue %arg2[2]
+    // CHECK: [[O3:%.*]] = llvm.extractvalue %arg2[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: llvm.insertelement [[O0]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB0:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB0]], {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O1]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB1:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB1]], {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O2]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB2:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB2]], {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O3]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB3:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB3]], {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask other %other : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // Negative zero isn't the hardware copy's zero fill.
+  // CHECK-LABEL: async_cp_two_byte_negative_zero_other
+  tt.func @async_cp_two_byte_negative_zero_other(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[NZ:%.*]] = llvm.mlir.constant(-0.000000e+00 : f16) : f16
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: llvm.insertelement [[NZ]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB0:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB0]], {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[NZ]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB1:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB1]], {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[NZ]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB2:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB2]], {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[NZ]], {{.*}} : vector<1xf16>
+    // CHECK: [[OB3:%.*]] = llvm.bitcast {{%.*}} : vector<1xf16> to i16
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB3]], {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %other = arith.constant dense<-0.000000e+00> : tensor<256xf16, #blocked>
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask other %other : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // Redundant threads issue neither side of an unmasked one-byte copy.
+  // CHECK-LABEL: async_cp_one_byte_redundant
+  tt.func @async_cp_one_byte_redundant(%v: tensor<256x!tt.ptr<i8>, #blocked>, %smem: !ttg.memdesc<256xi8, #shared1D, #smem, mutable>) {
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b8 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b8 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b8 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b8 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem : tensor<256x!tt.ptr<i8>, #blocked> -> !ttg.memdesc<256xi8, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // A two-byte i8 run packs both elements of other.
+  // CHECK-LABEL: async_cp_two_byte_i8_other
+  tt.func @async_cp_two_byte_i8_other(%v: tensor<256x!tt.ptr<i8>, #blocked>, %valid: i1, %other: tensor<256xi8, #blocked>, %smem: !ttg.memdesc<256xi8, #shared1D, #smem, mutable>) {
+    // CHECK: [[O0:%.*]] = llvm.extractvalue %arg2[0]
+    // CHECK: [[O1:%.*]] = llvm.extractvalue %arg2[1]
+    // CHECK: [[O2:%.*]] = llvm.extractvalue %arg2[2]
+    // CHECK: [[O3:%.*]] = llvm.extractvalue %arg2[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: llvm.insertelement [[O0]], {{.*}} : vector<2xi8>
+    // CHECK: llvm.insertelement [[O1]], {{.*}} : vector<2xi8>
+    // CHECK: [[OB0:%.*]] = llvm.bitcast {{%.*}} : vector<2xi8> to i16
+    // CHECK: [[LP0:%.*]] = llvm.and %arg1, [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB0]], {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$3 st.shared.v2.b8 [ $0 + 0 ], { $1, $2 };", "r,h,h,b" {{%.*}}, {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O2]], {{.*}} : vector<2xi8>
+    // CHECK: llvm.insertelement [[O3]], {{.*}} : vector<2xi8>
+    // CHECK: [[OB1:%.*]] = llvm.bitcast {{%.*}} : vector<2xi8> to i16
+    // CHECK: [[LP1:%.*]] = llvm.and %arg1, [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB1]], {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$3 st.shared.v2.b8 [ $0 + 0 ], { $1, $2 };", "r,h,h,b" {{%.*}}, {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %mask = tt.splat %valid : i1 -> tensor<256xi1, #blocked>
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask other %other {contiguity = 2 : i32} : tensor<256x!tt.ptr<i8>, #blocked> -> !ttg.memdesc<256xi8, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_one_byte_fp8_other
+  tt.func @async_cp_one_byte_fp8_other(%v: tensor<256x!tt.ptr<f8E4M3FN>, #blocked>, %mask: tensor<256xi1, #blocked>, %other: tensor<256xf8E4M3FN, #blocked>, %smem: !ttg.memdesc<256xf8E4M3FN, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[O0:%.*]] = llvm.extractvalue %arg2[0]
+    // CHECK: [[O1:%.*]] = llvm.extractvalue %arg2[1]
+    // CHECK: [[O2:%.*]] = llvm.extractvalue %arg2[2]
+    // CHECK: [[O3:%.*]] = llvm.extractvalue %arg2[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: llvm.insertelement [[O0]], {{.*}} : vector<1xi8>
+    // CHECK: [[OB0:%.*]] = llvm.bitcast {{%.*}} : vector<1xi8> to i8
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b8 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB0]], {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O1]], {{.*}} : vector<1xi8>
+    // CHECK: [[OB1:%.*]] = llvm.bitcast {{%.*}} : vector<1xi8> to i8
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b8 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB1]], {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O2]], {{.*}} : vector<1xi8>
+    // CHECK: [[OB2:%.*]] = llvm.bitcast {{%.*}} : vector<1xi8> to i8
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b8 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB2]], {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: llvm.insertelement [[O3]], {{.*}} : vector<1xi8>
+    // CHECK: [[OB3:%.*]] = llvm.bitcast {{%.*}} : vector<1xi8> to i8
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b8 $0, [ $2 + 0 ];", "=c,c,l,b" [[OB3]], {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b8 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask other %other : tensor<256x!tt.ptr<f8E4M3FN>, #blocked> -> !ttg.memdesc<256xf8E4M3FN, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // PTX forbids a cache operation on a volatile load, so volatile wins.
+  // CHECK-LABEL: async_cp_two_byte_volatile
+  tt.func @async_cp_two_byte_volatile(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.volatile.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.volatile.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.volatile.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.volatile.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>, isVolatile = true} : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_two_byte_cg
+  tt.func @async_cp_two_byte_cg(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.cg.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.cg.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.cg.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.cg.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_two_byte_legacy_eviction
+  tt.func @async_cp_two_byte_legacy_eviction(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[POLICY:%.*]] = llvm.inline_asm {{.*}} "mov.u64 $0, 0x0;\0A\09createpolicy.fractional.L2::evict_first.b64 $0, 1.0;", "=l"
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_first.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_first.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_first.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_first.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: createpolicy
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask {cachePolicy = #tt.cache_policy<cache_modifier = none, eviction_policy = evict_first>} : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // A detailed policy reaches ld.global on every PTX version here; only
+  // cp.async has the older-ptxas fractional-policy gate.
+  // CHECK-LABEL: async_cp_two_byte_detailed_cache_policy
+  tt.func @async_cp_two_byte_detailed_cache_policy(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[POLICY:%.*]] = llvm.inline_asm {{.*}} "mov.u64 $0, 0x0;\0A\09createpolicy.fractional.L2::evict_last.b64 $0, {{0\.8.*}};", "=l"
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_last.L2::256B.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_last.L2::256B.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_last.L2::256B.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$3 ld.global.L1::evict_last.L2::256B.L2::cache_hint.b16 $0, [ $1 + 0 ], $2;", "=c,l,l,b" {{%.*}}, [[POLICY]], [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK-NOT: createpolicy
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask {cachePolicy = #async_l2_policy} : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_two_byte_wait_group
+  tt.func @async_cp_two_byte_wait_group(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>, %smem: !ttg.memdesc<256xf16, #shared1D, #smem, mutable>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: nvvm.cp.async.commit.group
+    // CHECK: nvvm.cp.async.wait.group 0
+    // CHECK-NOT: nvvm.cp.async.shared.global
+    // CHECK: llvm.return
+    %0 = ttg.async_copy_global_to_local %v, %smem mask %mask : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    %1 = ttg.async_commit_group tokens %0
+    %2 = ttg.async_wait %1 {num = 0 : i32}
+    tt.return
+  }
+
+  // Membar rendezvouses the region before the arrival, because
+  // cp.async.mbarrier.arrive doesn't order the plain stores.
+  // CHECK-LABEL: async_cp_two_byte_mbarrier
+  tt.func @async_cp_two_byte_mbarrier(%v: tensor<256x!tt.ptr<f16>, #blocked>, %mask: tensor<256xi1, #blocked>) {
+    // CHECK: [[M0:%.*]] = llvm.extractvalue %arg1[0]
+    // CHECK: [[M1:%.*]] = llvm.extractvalue %arg1[1]
+    // CHECK: [[M2:%.*]] = llvm.extractvalue %arg1[2]
+    // CHECK: [[M3:%.*]] = llvm.extractvalue %arg1[3]
+    // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+    // CHECK: [[LP0:%.*]] = llvm.and [[M0]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP0]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP1:%.*]] = llvm.and [[M1]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP1]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP2:%.*]] = llvm.and [[M2]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP2]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: [[LP3:%.*]] = llvm.and [[M3]], [[PRED]] : i1
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[LP3]] :
+    // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+    // CHECK: nvvm.barrier
+    // CHECK: nvvm.cp.async.mbarrier.arrive {{.*}} noinc = true
+    // CHECK-NOT: nvvm.cp.async.shared.global
+    // CHECK: llvm.return
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    ttng.init_barrier %bar, 128 : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    ttg.barrier local
+    %0 = ttg.async_copy_global_to_local %v, %buf mask %mask : tensor<256x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<256xf16, #shared1D, #smem, mutable>
+    ttng.async_copy_mbarrier_arrive %bar {noIncrement} : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    %c0 = arith.constant 0 : i32
+    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    tt.return
+  }
+
 }
 
+
+// -----
+
+// The hint allows eight contiguous f16, but the shared_linear element
+// swizzle splits the shared runs to one element. The emitter decides from
+// that actual run, not the hint.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#shared = #ttg.shared_linear<{offset = [[1, 0], [0, 1], [0, 2], [0, 4], [2, 0], [4, 0], [8, 0], [16, 0]], block = []}, alignment = 16>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: async_cp_shared_linear_element_swizzle
+  tt.func @async_cp_shared_linear_element_swizzle(%src: tensor<32x8x!tt.ptr<f16>, #blocked>, %dst: !ttg.memdesc<32x8xf16, #shared, #smem, mutable>) {
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %t = ttg.async_copy_global_to_local %src, %dst {contiguity = 8 : i32} : tensor<32x8x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<32x8xf16, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // Membar sees the same actual run, so it rendezvouses before the arrival
+  // even though the hint alone looks wide.
+  // CHECK-LABEL: async_cp_shared_linear_mbarrier
+  tt.func @async_cp_shared_linear_mbarrier(%src: tensor<32x8x!tt.ptr<f16>, #blocked>) {
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09ld.global.b16 $0, [ $1 + 0 ];", "=c,l" {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: nvvm.barrier
+    // CHECK: nvvm.cp.async.mbarrier.arrive {{.*}} noinc = true
+    // CHECK-NOT: nvvm.cp.async.shared.global
+    // CHECK: llvm.return
+    %dst = ttg.local_alloc : () -> !ttg.memdesc<32x8xf16, #shared, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    ttng.init_barrier %bar, 32 : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    ttg.barrier local
+    %t = ttg.async_copy_global_to_local %src, %dst {contiguity = 8 : i32} : tensor<32x8x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<32x8xf16, #shared, #smem, mutable>
+    ttng.async_copy_mbarrier_arrive %bar {noIncrement} : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// A masked producer copy and the consumer's local_load sit in different
+// warp-specialized partitions. Membar puts a region rendezvous between the
+// plain stores and cp.async.mbarrier.arrive; the wide control needs none,
+// because the arrival already orders its hardware copy.
+#prod = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#cons = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 5 : i32} {
+  // CHECK-LABEL: async_cp_two_byte_warp_specialized_mbarrier
+  tt.func @async_cp_two_byte_warp_specialized_mbarrier(%src: !tt.ptr<f16>, %n: i32, %out: !tt.ptr<f16>) {
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, {{%.*}} :
+    // CHECK: {{llvm\.store|st\.shared\.b16}}
+    // CHECK: nvvm.barrier
+    // CHECK: nvvm.cp.async.mbarrier.arrive {{.*}} noinc = true
+    // CHECK-NOT: nvvm.cp.async.shared.global
+    // CHECK: llvm.return
+    %c0 = arith.constant 0 : i32
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<256xf16, #shared, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %bar, 32 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttg.barrier local
+    ttg.warp_specialize(%src, %n, %buf, %bar)
+    default {
+      ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      %v = ttg.local_load %buf : !ttg.memdesc<256xf16, #shared, #smem, mutable> -> tensor<256xf16, #cons>
+      %ptrs = tt.splat %out : !tt.ptr<f16> -> tensor<256x!tt.ptr<f16>, #cons>
+      tt.store %ptrs, %v : tensor<256x!tt.ptr<f16>, #cons>
+      ttg.warp_yield
+    }
+    partition0(%p: !tt.ptr<f16>, %limit: i32, %b: !ttg.memdesc<256xf16, #shared, #smem, mutable>, %mb: !ttg.memdesc<1xi64, #shared, #smem, mutable>) num_warps(1) {
+      %r = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32, #prod>
+      %splat = tt.splat %p : !tt.ptr<f16> -> tensor<256x!tt.ptr<f16>, #prod>
+      %s = tt.addptr %splat, %r : tensor<256x!tt.ptr<f16>, #prod>, tensor<256xi32, #prod>
+      %lim = tt.splat %limit : i32 -> tensor<256xi32, #prod>
+      %m = arith.cmpi slt, %r, %lim : tensor<256xi32, #prod>
+      %t = ttg.async_copy_global_to_local %s, %b mask %m : tensor<256x!tt.ptr<f16>, #prod> -> !ttg.memdesc<256xf16, #shared, #smem, mutable>
+      ttng.async_copy_mbarrier_arrive %mb {noIncrement} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      ttg.warp_return
+    } : (!tt.ptr<f16>, i32, !ttg.memdesc<256xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>) -> ()
+    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: async_cp_wide_warp_specialized_mbarrier
+  tt.func @async_cp_wide_warp_specialized_mbarrier(%src: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    // CHECK: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
+    // CHECK-NOT: nvvm.barrier
+    // CHECK: nvvm.cp.async.mbarrier.arrive {{.*}} noinc = true
+    // CHECK: llvm.return
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<256xf16, #shared, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %bar, 32 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttg.barrier local
+    ttg.warp_specialize(%src, %buf, %bar)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%p: !tt.ptr<f16>, %b: !ttg.memdesc<256xf16, #shared, #smem, mutable>, %mb: !ttg.memdesc<1xi64, #shared, #smem, mutable>) num_warps(1) {
+      %r = tt.make_range {start = 0 : i32, end = 256 : i32} : tensor<256xi32, #prod>
+      %splat = tt.splat %p : !tt.ptr<f16> -> tensor<256x!tt.ptr<f16>, #prod>
+      %s = tt.addptr %splat, %r : tensor<256x!tt.ptr<f16>, #prod>, tensor<256xi32, #prod>
+      %t = ttg.async_copy_global_to_local %s, %b : tensor<256x!tt.ptr<f16>, #prod> -> !ttg.memdesc<256xf16, #shared, #smem, mutable>
+      ttng.async_copy_mbarrier_arrive %mb {noIncrement} : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+      ttg.warp_return
+    } : (!tt.ptr<f16>, !ttg.memdesc<256xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>) -> ()
+    tt.return
+  }
+}
 
 // -----
 

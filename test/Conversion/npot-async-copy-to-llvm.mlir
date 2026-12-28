@@ -114,3 +114,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Each mixed-radix register is its own run, so a masked f16 copy moves
+// synchronously and masked-off elements receive other.
+#p96 = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [], block = [], inputRadices = {register = [3], lane = [2, 2, 2, 2, 2], warp = [], block = []}, outDimSizes = [96]}>
+#s1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @mixed_radix_two_byte_other
+  tt.func @mixed_radix_two_byte_other(%p: !tt.ptr<f16>, %valid: i1, %fill: f16) {
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" {{%.*}}, %arg0, %arg1 :
+    // CHECK: llvm.store {{%.*}}, {{%.*}} <alignment = 2> : vector<1xi16>, !llvm.ptr<3>
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" {{%.*}}, %arg0, %arg1 :
+    // CHECK: llvm.store {{%.*}}, {{%.*}} <alignment = 2> : vector<1xi16>, !llvm.ptr<3>
+    // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, $1;\0A\09@$3 ld.global.b16 $0, [ $2 + 0 ];", "=c,c,l,b" {{%.*}}, %arg0, %arg1 :
+    // CHECK: llvm.store {{%.*}}, {{%.*}} <alignment = 2> : vector<1xi16>, !llvm.ptr<3>
+    // CHECK-NOT: cp.async
+    // CHECK: llvm.return
+    %a = tt.splat %p : !tt.ptr<f16> -> tensor<96x!tt.ptr<f16>, #p96>
+    %m = tt.splat %valid : i1 -> tensor<96xi1, #p96>
+    %other = tt.splat %fill : f16 -> tensor<96xf16, #p96>
+    %d = ttg.local_alloc : () -> !ttg.memdesc<96xf16, #s1, #smem, mutable>
+    // expected-remark @below {{cp.async needs 4-byte transfers; copying 2-byte runs synchronously}}
+    %t = ttg.async_copy_global_to_local %a, %d mask %m other %other : tensor<96x!tt.ptr<f16>, #p96> -> <96xf16, #s1, #smem, mutable>
+    tt.return
+  }
+}

@@ -91,17 +91,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
-// A swizzle in single elements would leave a 2-byte copy, below cp.async's
-// minimum.
+// A swizzle in single elements leaves a 2-byte copy, below cp.async's
+// minimum, so each element is copied synchronously.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 8, order = [1, 0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: @async_copy_element_swizzle
+  // CHECK-NOT: cp.async
+  // CHECK: [[PRED:%.*]] = llvm.icmp "eq" {{.*}} : i32
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "mov.u16 $0, 0x0;\0A\09@$2 ld.global.b16 $0, [ $1 + 0 ];", "=c,l,b" {{%.*}}, [[PRED]] :
+  // CHECK: llvm.inline_asm {{.*}} "@$2 st.shared.b16 [ $0 + 0 ], $1;", "r,h,b" {{%.*}}, {{%.*}}, [[PRED]] :
+  // CHECK-NOT: cp.async
+  // CHECK: llvm.return
   tt.func @async_copy_element_swizzle(%src: tensor<1x8x!tt.ptr<f16>, #blocked>, %row: i32) {
     %c0 = arith.constant 0 : i32
     %buf = ttg.local_alloc : () -> !ttg.memdesc<8x8xf16, #shared, #smem, mutable>
     %view = ttg.memdesc_dynamic_subslice %buf[%row, %c0] : !ttg.memdesc<8x8xf16, #shared, #smem, mutable> -> !ttg.memdesc<1x8xf16, #shared, #smem, mutable, 8x8>
-    // expected-error @below {{cp.async does not support transfers smaller than 4 bytes; calculated this as 2 bytes}}
+    // expected-remark @below {{cp.async needs 4-byte transfers; copying 2-byte runs synchronously}}
     %t = ttg.async_copy_global_to_local %src, %view {contiguity = 8 : i32} : tensor<1x8x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<1x8xf16, #shared, #smem, mutable, 8x8>
     tt.return
   }

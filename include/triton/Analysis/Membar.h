@@ -31,6 +31,11 @@ using MembarFilterFn = std::function<bool(
     Operation *, Operation *, bool /*lhsIsRead*/, bool /*rhsIsRead*/,
     Allocation *, const AllocationSlice &, const AllocationSlice &)>;
 
+/// Whether the backend lowers an async copy with plain synchronous shared
+/// stores because the hardware copy cannot move its runs. Such stores are
+/// not published by an async-copy mbarrier arrival.
+using MembarSynchronousAsyncCopyFn = std::function<bool(Operation *)>;
+
 /// Slice-level filter to allow backends to ignore specific aliasing cases.
 using MembarSliceFilterFn =
     std::function<bool(const AllocationSlice &, const AllocationSlice &,
@@ -222,6 +227,8 @@ struct BlockInfo {
     // no payload, so a later publication only needs them finished.
     IssuerSummary syncIssuers;
     bool peerWaitNeedsSync = false;
+    // A synchronous async copy's plain shared stores are still pending.
+    bool synchronousAsyncCopy = false;
 
     bool operator==(const ThreadSyncState &) const = default;
   } threadSync;
@@ -232,6 +239,8 @@ struct BlockInfo {
     // Only publication demands contribute to this issuer summary.
     IssuerSummary publicationIssuers;
     bool mayNotifyPeer = false;
+    // An async-copy mbarrier arrival orders only hardware async copies.
+    bool asyncCopyMBarrierArrive = false;
     // Some demand can take effect before every thread of its region reaches
     // it.
     bool mayIssueAhead = false;
@@ -541,9 +550,11 @@ public:
   MembarAnalysis(Allocation &allocation, MembarFilterFn filter,
                  MembarScratchSync scratchSync,
                  triton::BufferRegionAnalysis &regions,
+                 MembarSynchronousAsyncCopyFn synchronousAsyncCopy = nullptr,
                  MembarSliceFilterFn sliceFilter = nullptr,
                  AccessMode accessMode = AccessMode::AllSharedAccesses)
-      : allocation(allocation), filter(std::move(filter)), regions(regions),
+      : allocation(allocation), filter(std::move(filter)),
+        synchronousAsyncCopy(std::move(synchronousAsyncCopy)), regions(regions),
         divergence(allocation.getOperation()),
         scratchSync(std::move(scratchSync)),
         sliceFilter(std::move(sliceFilter)), accessMode(accessMode),
@@ -592,6 +603,7 @@ protected:
 
   Allocation &allocation;
   MembarFilterFn filter;
+  MembarSynchronousAsyncCopyFn synchronousAsyncCopy;
   triton::BufferRegionAnalysis &regions;
   DivergentControlFlow divergence;
 
@@ -631,11 +643,13 @@ private:
 /// Function summaries retain entry-prefix and pending exit states for calls.
 class ModuleMembarAnalysis {
 public:
-  ModuleMembarAnalysis(ModuleAllocation &moduleAllocation,
-                       MembarFilterFn filter = nullptr,
-                       MembarScratchSync scratchSync = {})
+  ModuleMembarAnalysis(
+      ModuleAllocation &moduleAllocation, MembarFilterFn filter = nullptr,
+      MembarScratchSync scratchSync = {},
+      MembarSynchronousAsyncCopyFn synchronousAsyncCopy = nullptr)
       : moduleAllocation(moduleAllocation), filter(std::move(filter)),
-        scratchSync(std::move(scratchSync)) {}
+        scratchSync(std::move(scratchSync)),
+        synchronousAsyncCopy(std::move(synchronousAsyncCopy)) {}
 
   void run();
 
@@ -656,7 +670,8 @@ public:
     AnalysisT::runModule(
         moduleAllocation.getModuleOp(), [&](FunctionOpInterface function) {
           auto &allocation = *moduleAllocation.getFuncData(function);
-          return AnalysisT(allocation, filter, scratchSync, regions);
+          return AnalysisT(allocation, filter, scratchSync, regions,
+                           synchronousAsyncCopy);
         });
   }
 
@@ -664,6 +679,7 @@ private:
   ModuleAllocation &moduleAllocation;
   MembarFilterFn filter;
   MembarScratchSync scratchSync;
+  MembarSynchronousAsyncCopyFn synchronousAsyncCopy;
 };
 
 } // namespace mlir

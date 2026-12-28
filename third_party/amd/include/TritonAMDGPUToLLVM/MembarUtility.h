@@ -48,9 +48,10 @@ class AMDMembarAnalysis : public MembarAnalysis {
 public:
   AMDMembarAnalysis(Allocation &allocation, MembarFilterFn filter,
                     MembarScratchSync scratchSync,
-                    triton::BufferRegionAnalysis &regions)
+                    triton::BufferRegionAnalysis &regions,
+                    MembarSynchronousAsyncCopyFn synchronousAsyncCopy = nullptr)
       : MembarAnalysis(allocation, std::move(filter), std::move(scratchSync),
-                       regions) {}
+                       regions, std::move(synchronousAsyncCopy)) {}
 
 protected:
   triton::BarrierStages getBarrierStages(Operation *op) override;

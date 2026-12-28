@@ -10,6 +10,11 @@ namespace triton {
 
 namespace NVIDIA {
 
+// Whether a non-bulk async copy's actual shared-memory runs are narrower
+// than cp.async, so lowering uses synchronous loads and plain shared stores.
+bool asyncCopyLowersSynchronously(Operation *op,
+                                  ModuleAxisInfoAnalysis &axisInfoAnalysis);
+
 void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                      RewritePatternSet &patterns,
                                      PatternBenefit benefit,

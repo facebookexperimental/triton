@@ -782,6 +782,12 @@ bool requiresThreadSyncFor(const BlockInfo::ThreadSyncState &sync,
     return true;
   if (sync.effectIssuers.empty())
     return false;
+  // cp.async.mbarrier.arrive is ordered with prior hardware copies, but not
+  // with a synchronous copy's plain shared stores. Rendezvous the region
+  // before the arrival so those stores are performed before any thread can
+  // signal a peer.
+  if (sync.synchronousAsyncCopy && demands.asyncCopyMBarrierArrive)
+    return true;
   return sync.completion == CompletionSync::All ||
          (sync.completion == CompletionSync::Shared &&
           (hasSharedAccesses || demands.hasDemandBeyondGlobalReads)) ||
@@ -1191,12 +1197,14 @@ void BlockInfo::joinThreadState(const BlockInfo &other) {
   threadSync.completion = std::max(threadSync.completion, sync.completion);
   threadSync.syncIssuers.join(sync.syncIssuers);
   threadSync.peerWaitNeedsSync |= sync.peerWaitNeedsSync;
+  threadSync.synchronousAsyncCopy |= sync.synchronousAsyncCopy;
   const auto &demands = other.threadDemands;
   threadDemands.hasDemand |= demands.hasDemand;
   threadDemands.hasDemandBeyondGlobalReads |=
       demands.hasDemandBeyondGlobalReads;
   threadDemands.publicationIssuers.join(demands.publicationIssuers);
   threadDemands.mayNotifyPeer |= demands.mayNotifyPeer;
+  threadDemands.asyncCopyMBarrierArrive |= demands.asyncCopyMBarrierArrive;
   threadDemands.mayIssueAhead |= demands.mayIssueAhead;
 }
 
@@ -1424,12 +1432,16 @@ BlockInfo MembarAnalysis::getThreadEffects(Operation *op) {
   }
   effects.threadSync.effectIssuers = IssuerSummary{getThreadIssuer(op)};
   effects.threadSync.completion = getCompletionSync(op);
+  effects.threadSync.synchronousAsyncCopy =
+      synchronousAsyncCopy && synchronousAsyncCopy(op);
   return effects;
 }
 
 void MembarAnalysis::addThreadDemand(BlockInfo &effects, Operation *op) {
   effects.threadDemands.hasDemand = true;
   effects.threadDemands.mayNotifyPeer = mayNotifyPeer(op);
+  effects.threadDemands.asyncCopyMBarrierArrive =
+      isa<ttng::AsyncCopyMbarrierArriveOp>(op);
   effects.threadDemands.mayIssueAhead = !waitsForWholeRegion(op);
   effects.threadDemands.hasDemandBeyondGlobalReads = !hasOnlyGlobalReads(op);
   if (getThreadSyncInfo(op).requiresBefore())

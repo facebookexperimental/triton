@@ -1083,6 +1083,100 @@ public:
   }
 };
 
+// The vector width a non-bulk async copy asks its shared-memory lowering
+// for, before that lowering splits runs for the shared layout.
+struct AsyncCopyVectorization {
+  LinearLayout srcLayout;
+  unsigned maxVec;
+  // Set for a mixed-radix source, whose runs are exactly maxVec long.
+  std::optional<LinearLayout> mixedRadixToOffset;
+};
+
+std::optional<AsyncCopyVectorization>
+getAsyncCopyVectorization(ttg::AsyncCopyGlobalToLocalOp op,
+                          ModuleAxisInfoAnalysis &axisInfo,
+                          unsigned elemBitWidth) {
+  if (op.getUseBulk())
+    return std::nullopt;
+  auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
+  if (!srcTy)
+    return std::nullopt;
+  auto dstTy = op.getResult().getType();
+  MLIRContext *ctx = op.getContext();
+  auto srcLayout = ttg::toLinearLayout(srcTy);
+  srcLayout = srcLayout.removeZeroBasesAlongDim(str_attr("register"));
+
+  // We can load N elements at a time if:
+  //  1. Every group of N source pointers are contiguous.  For example, if
+  //     N=2, then the pointers should be [x, x+1, y, y+1, ...].
+  //  2. The mask (if present) has "alignment" N, meaning that each group of N
+  //     mask bits are the same.  For example if N=2, the mask must be
+  //     [x, x, y, y, ...].
+  unsigned maxVec = axisInfo.getContiguity(op.getSrc());
+  if (op.getMask())
+    maxVec = std::min(maxVec, axisInfo.getMaskAlignment(op.getMask()));
+  // If the op has a contiguity hint use it to increase the vector size.
+  maxVec = std::max(maxVec, op.getContiguity());
+  // The maximum vector size is 128 bits on NVIDIA GPUs.
+  maxVec = std::min(maxVec, 128 / elemBitWidth);
+  // A mixed-radix layout's odd digits add rather than XOR, so it doesn't
+  // compose with the shared layout: copy each run that is contiguous there.
+  std::optional<LinearLayout> toOffset;
+  if (!srcLayout.isRadix2()) {
+    toOffset = ttg::toLinearLayout(dstTy).pseudoinvert();
+    maxVec = std::min<unsigned>(
+        maxVec,
+        ttg::getMixedRadixSharedRun(srcLayout, *toOffset, elemBitWidth));
+  }
+  // A runtime view origin can split a vector and leave fewer contiguous
+  // elements than the source alone allows.
+  uint64_t span = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+  if (span & (llvm::PowerOf2Ceil(maxVec) - 1))
+    maxVec = 1u << llvm::countr_zero(span);
+  return AsyncCopyVectorization{std::move(srcLayout), maxVec,
+                                std::move(toOffset)};
+}
+
+} // namespace
+
+namespace mlir::triton::NVIDIA {
+
+bool asyncCopyLowersSynchronously(Operation *operation,
+                                  ModuleAxisInfoAnalysis &axisInfo) {
+  auto op = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(operation);
+  if (!op)
+    return false;
+  unsigned elemBitWidth =
+      getIntOrFloatOrPtrBitWidth(op.getResult().getType().getElementType());
+  if (elemBitWidth >= 32)
+    return false;
+  // Leave an unsupported mixed-radix copy to the lowering's diagnostic.
+  if (FailureOr<LinearLayout> ll = ttg::getExactNpotOperandLayout(op);
+      succeeded(ll) && triton::getNpotAsyncCopyUnsupportedReason(op, *ll))
+    return false;
+  std::optional<AsyncCopyVectorization> vec =
+      getAsyncCopyVectorization(op, axisInfo, elemBitWidth);
+  if (!vec)
+    return false;
+  unsigned runElems = vec->maxVec;
+  MLIRContext *ctx = op.getContext();
+  if (!vec->mixedRadixToOffset) {
+    // lowerLdSt strips the partition dimension before it chooses the
+    // vectorisation the shared layout actually allows.
+    LinearLayout cvt = vec->srcLayout.invertAndCompose(
+        ttg::toLinearLayout(op.getResult().getType()));
+    SmallVector<StringAttr> outDims = to_vector(cvt.getOutDimNames());
+    llvm::erase(outDims, str_attr("partition"));
+    cvt = cvt.sublayout(to_vector(cvt.getInDimNames()), outDims);
+    runElems = largestVectorisation(ctx, cvt, elemBitWidth, vec->maxVec).first;
+  }
+  return runElems * elemBitWidth < 32;
+}
+
+} // namespace mlir::triton::NVIDIA
+
+namespace {
+
 struct AsyncCopyGlobalToLocalOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::AsyncCopyGlobalToLocalOp>,
       public LoadStoreConversionBase {
@@ -1175,10 +1269,6 @@ struct AsyncCopyGlobalToLocalOpConversion
     }
 
     // === Existing per-thread cp.async path ===
-    Value mask = op.getMask();
-    Value other = op.getOther();
-    auto funcOp = op->getParentOfType<FunctionOpInterface>();
-
     auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
     auto dstTy = op.getResult().getType();
     auto resElemTy = getTypeConverter()->convertType(dstTy.getElementType());
@@ -1198,67 +1288,39 @@ struct AsyncCopyGlobalToLocalOpConversion
       assert(srcElems.size() == maskElems.size());
     }
 
-    // We assume other = 0, see XXX(Keren) below
-    // %other
-    // SmallVector<Value> otherElems;
-    // if (llOther) {
-    //   otherElems = unpackTensorElements(loc, llOther, rewriter);
-    //   assert(srcElems.size() == otherElems.size());
-    // }
+    // The hardware copy assumes other = 0, see XXX(Keren) below. A
+    // synchronous run starts from the register value, so it keeps any other.
+    SmallVector<Value> otherElems;
+    if (llOther) {
+      otherElems = unpackUniqueTensorElements(loc, llOther, rewriter);
+      assert(srcElems.size() == otherElems.size());
+    }
 
-    // zip(src, mask)
+    // Zip each element so layout permutations move its operands together.
     SmallVector<Value> vals;
     auto ptrTy = srcElems[0].getType();
-    auto structTy =
-        LLVM::LLVMStructType::getLiteral(ctx, ArrayRef<Type>{ptrTy, i1_ty});
+    SmallVector<Type> structFields{ptrTy, i1_ty};
+    if (llOther)
+      structFields.push_back(resElemTy);
+    auto structTy = LLVM::LLVMStructType::getLiteral(ctx, structFields);
     for (int i = 0; i < srcElems.size(); i++) {
       Value packedArr = LLVM::UndefOp::create(rewriter, loc, structTy);
       packedArr = b.insert_val(packedArr, srcElems[i], 0);
       auto maskElem = llMask ? maskElems[i] : b.false_val();
       packedArr = b.insert_val(packedArr, maskElem, 1);
+      if (llOther)
+        packedArr = b.insert_val(packedArr, otherElems[i], 2);
       vals.push_back(packedArr);
     }
 
-    // Remove broadcasted registers
-    auto srcLayout = ttg::toLinearLayout(srcTy);
-    srcLayout = srcLayout.removeZeroBasesAlongDim(str_attr("register"));
-
-    // We can load N elements at a time if:
-    //  1. Every group of N source pointers are contiguous.  For example, if
-    //     N=2, then the pointers should be [x, x+1, y, y+1, ...].
-    //  2. The mask (if present) has "alignment" N, meaning that each group of N
-    //     mask bits are the same.  For example if N=2, the mask must be
-    //     [x, x, y, y, ...].
-    unsigned maxVec = getContiguity(op.getSrc());
-    if (mask) {
-      maxVec = std::min(maxVec, getMaskAlignment(mask));
-    }
-    // If the op has a contiguity hint use it to increase the vector size.
-    maxVec = std::max(maxVec, op.getContiguity());
-    // The maximum vector size is 128 bits on NVIDIA GPUs.
-    maxVec = std::min(maxVec, 128 / resElemTy.getIntOrFloatBitWidth());
-    // A mixed-radix layout's odd digits add rather than XOR, so it doesn't
-    // compose with the shared layout: copy each run that is contiguous there.
-    std::optional<LinearLayout> toOffset;
-    if (!srcLayout.isRadix2()) {
-      toOffset = ttg::toLinearLayout(dstTy).pseudoinvert();
-      maxVec = std::min<unsigned>(
-          maxVec, ttg::getMixedRadixSharedRun(
-                      srcLayout, *toOffset, resElemTy.getIntOrFloatBitWidth()));
-    }
-    // Cap the copy width before checking the minimum: a runtime view origin
-    // can split a vector and leave fewer than four contiguous bytes.
-    uint64_t span = SharedMemoryObject::getMaskSpanOffsets(dstTy);
-    if (span & (llvm::PowerOf2Ceil(maxVec) - 1))
-      maxVec = 1u << llvm::countr_zero(span);
-
-    int vecBytes = maxVec * resElemTy.getIntOrFloatBitWidth() / 8;
-    if (vecBytes < 4) {
-      return emitError(loc, "cp.async does not support transfers smaller than "
-                            "4 bytes; calculated this as ")
-             << vecBytes << " bytes";
-    }
-    assert(vecBytes == 16 || vecBytes == 8 || vecBytes == 4);
+    std::optional<AsyncCopyVectorization> vectorization =
+        getAsyncCopyVectorization(op, axisAnalysisPass,
+                                  resElemTy.getIntOrFloatBitWidth());
+    assert(vectorization && "non-bulk async copy has a tensor source");
+    LinearLayout srcLayout = std::move(vectorization->srcLayout);
+    unsigned maxVec = vectorization->maxVec;
+    std::optional<LinearLayout> toOffset =
+        std::move(vectorization->mixedRadixToOffset);
 
     auto freeVarMasks = getFreeVariableMasks(srcTy);
     // NOTE(@peterbell10): We load redundant data on different CTAs, so the data
@@ -1287,6 +1349,7 @@ struct AsyncCopyGlobalToLocalOpConversion
     // integer source byte count.
     bool useIntrinsic =
         !llMask && !l2PolicyReg && !l2PrefetchSize && !threadPred;
+    ConversionPatternRewriter &conversionRewriter = rewriter;
 
     auto emitCpAsync = [&b, threadPred, ptrTy, l2PolicyReg, l2PrefetchSize,
                         useIntrinsic, cacheModifier = cachePolicy->modifier,
@@ -1359,6 +1422,116 @@ struct AsyncCopyGlobalToLocalOpConversion
       return {};
     };
 
+    // cp.async copies 4, 8 or 16 bytes. The shared layout can split the
+    // width above further, so decide from each run the lowering hands us.
+    // A narrower run is copied with a synchronous load and a plain
+    // shared-memory store; Membar rendezvouses the region before an
+    // async-copy mbarrier arrival, which doesn't order plain stores.
+    std::optional<Value> syncL2PolicyReg;
+    std::optional<unsigned> remarkedSyncBytes;
+    bool copyFailed = false;
+    auto emitSyncCopy = [&](RewriterBase &rewriter, Location loc,
+                            ArrayRef<Value> vals, Value shmemAddr, int startIdx,
+                            VectorType vecTy,
+                            Value ctaId) -> SmallVector<Value> {
+      assert(!ctaId && "cp.async does not support cross-cta loads");
+      unsigned nBits = vecTy.getNumElements() *
+                       vecTy.getElementType().getIntOrFloatBitWidth();
+      assert(nBits == 8 || nBits == 16);
+      if (remarkedSyncBytes != nBits / 8) {
+        remarkedSyncBytes = nBits / 8;
+        op->emitRemark() << "cp.async needs 4-byte transfers; copying "
+                         << nBits / 8 << "-byte runs synchronously";
+      }
+      auto structElem = vals[startIdx];
+      auto srcElem = b.extract_val(ptrTy, structElem, 0);
+      auto maskElem = b.extract_val(i1_ty, structElem, 1);
+
+      PTXBuilder ptxBuilder;
+      auto *dstOperand = ptxBuilder.newOperand("=c", /*init=*/!llOther);
+      if (llOther) {
+        SmallVector<Value> runOther;
+        for (int i = 0; i < vecTy.getNumElements(); ++i)
+          runOther.push_back(b.extract_val(resElemTy, vals[startIdx + i], 2));
+        Value otherBits =
+            b.bitcast(packLLVector(loc, runOther, rewriter), int_ty(nBits));
+        // PTX doesn't support mov.u8, so both widths move as u16.
+        auto &mov = ptxBuilder.create("mov")->o("u16");
+        mov(dstOperand, ptxBuilder.newOperand(otherBits, "c"));
+      }
+      auto *srcOperand = ptxBuilder.newAddrOperand(srcElem, "l");
+      bool isVolatile = op.getIsVolatile();
+      // The cp.async fractional-policy gate doesn't apply to ld.global,
+      // which LoadOpConversion already emits with a cache hint. Create the
+      // register on the first synchronous run so wide copies don't gain it.
+      // PTX forbids cache operations and hints on a volatile load.
+      if (!isVolatile && !syncL2PolicyReg) {
+        FailureOr<Value> l2Policy = createCachePolicy(
+            *cachePolicy, conversionRewriter, loc, computeCapability, op);
+        if (failed(l2Policy)) {
+          copyFailed = true;
+          syncL2PolicyReg = Value();
+        } else {
+          syncL2PolicyReg = *l2Policy;
+        }
+      }
+      Value policyReg = syncL2PolicyReg.value_or(Value());
+      StringRef l1Policy = getL1EvictionPriority(*cachePolicy);
+      auto &ld =
+          ptxBuilder.create("ld")
+              ->o("volatile", isVolatile)
+              .global()
+              .o("ca",
+                 !isVolatile && cachePolicy->modifier == CacheModifier::CA)
+              .o("cg",
+                 !isVolatile && cachePolicy->modifier == CacheModifier::CG)
+              .o("cs",
+                 !isVolatile && cachePolicy->modifier == CacheModifier::CS)
+              .o("cv",
+                 !isVolatile && cachePolicy->modifier == CacheModifier::CV)
+              .o("L1::evict_normal", !isVolatile && l1Policy == "evict_normal")
+              .o("L1::evict_unchanged",
+                 !isVolatile && l1Policy == "evict_unchanged")
+              .o("L1::evict_first", !isVolatile && l1Policy == "evict_first")
+              .o("L1::evict_last", !isVolatile && l1Policy == "evict_last")
+              .o("L1::no_allocate", !isVolatile && l1Policy == "no_allocate")
+              .o("L2::64B", l2PrefetchSize == 64)
+              .o("L2::128B", l2PrefetchSize == 128)
+              .o("L2::256B", l2PrefetchSize == 256)
+              .o("L2::cache_hint", policyReg != Value())
+              .b(nBits);
+      Value loadPred =
+          maybeAnd(rewriter, loc, llMask ? maskElem : Value(), threadPred);
+      if (policyReg)
+        ld(dstOperand, srcOperand, ptxBuilder.newOperand(policyReg, "l"))
+            .maybePredicate(loadPred, "b");
+      else
+        ld(dstOperand, srcOperand).maybePredicate(loadPred, "b");
+      Value loaded = ptxBuilder.launch(rewriter, loc, int_ty(nBits));
+      // Only redundant threads skip the store: a masked-off element still
+      // receives other, or zero when the copy has no other.
+      targetInfo.storeDShared(rewriter, loc, shmemAddr, /*ctaId=*/Value(),
+                              b.bitcast(loaded, vecTy),
+                              threadPred ? threadPred : b.true_val());
+      return {};
+    };
+    auto emitCopy = [&](RewriterBase &rewriter, Location loc,
+                        ArrayRef<Value> vals, Value shmemAddr, int startIdx,
+                        VectorType vecTy, Value ctaId) -> SmallVector<Value> {
+      unsigned nBits = vecTy.getNumElements() *
+                       vecTy.getElementType().getIntOrFloatBitWidth();
+      if (nBits == 8 || nBits == 16)
+        return emitSyncCopy(rewriter, loc, vals, shmemAddr, startIdx, vecTy,
+                            ctaId);
+      if (nBits == 32 || nBits == 64 || nBits == 128)
+        return emitCpAsync(rewriter, loc, vals, shmemAddr, startIdx, vecTy,
+                           ctaId);
+      op.emitError("async copy run of ")
+          << nBits << " bits has no synchronous or cp.async form";
+      copyFailed = true;
+      return {};
+    };
+
     // %dst
     auto smemObj =
         getSharedMemoryObjectFromStruct(loc, llDst, resElemTy, rewriter);
@@ -1367,10 +1540,12 @@ struct AsyncCopyGlobalToLocalOpConversion
       ttg::forEachMixedRadixSharedRun(
           loc, rewriter, srcLayout, *toOffset, maxVec, /*origin=*/{},
           [&](int32_t reg, Value offset, auto) {
-            emitCpAsync(rewriter, loc, vals,
-                        b.gep(smemPtrTy, resElemTy, smemObj.getBase(), offset),
-                        reg, vec_ty(resElemTy, maxVec), Value());
+            emitCopy(rewriter, loc, vals,
+                     b.gep(smemPtrTy, resElemTy, smemObj.getBase(), offset),
+                     reg, vec_ty(resElemTy, maxVec), Value());
           });
+      if (copyFailed)
+        return failure();
       rewriter.replaceOp(op, b.i32_val(0));
       return success();
     }
@@ -1387,7 +1562,9 @@ struct AsyncCopyGlobalToLocalOpConversion
     lowerLdSt(loc, ctx, cvt, vals, resElemTy, smemBases,
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
               /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
-              warpId, rewriter, targetInfo, maxVec, emitCpAsync);
+              warpId, rewriter, targetInfo, maxVec, emitCopy);
+    if (copyFailed)
+      return failure();
 
     // Drop the result token.
     Value zero = LLVM::ConstantOp::create(rewriter, op.getLoc(),

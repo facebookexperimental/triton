@@ -8,6 +8,7 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "tlx/dialect/include/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Membar.h"
 #include "triton/Analysis/Utility.h"
@@ -90,7 +91,25 @@ struct TritonNvidiaGPUMembar
     }
     ttng::prepareMBarrierArrivals(mod, *regions, computeCapability);
 
-    ModuleMembarAnalysis membarPass(allocation, NVIDIA::canSkipBarSync);
+    // Only an async-copy mbarrier arrival needs to know which copies the
+    // lowering will move synchronously, and exact run widths need axis
+    // info. Wide copies keep their existing synchronization exactly.
+    llvm::DenseSet<Operation *> synchronousCopies;
+    if (mod.walk([](ttng::AsyncCopyMbarrierArriveOp) {
+             return WalkResult::interrupt();
+           })
+            .wasInterrupted()) {
+      ModuleAxisInfoAnalysis axisInfo(mod);
+      mod.walk([&](triton::gpu::AsyncCopyGlobalToLocalOp copy) {
+        if (NVIDIA::asyncCopyLowersSynchronously(copy, axisInfo))
+          synchronousCopies.insert(copy);
+      });
+    }
+    ModuleMembarAnalysis membarPass(allocation, NVIDIA::canSkipBarSync,
+                                    MembarScratchSync{},
+                                    [&synchronousCopies](Operation *op) {
+                                      return synchronousCopies.contains(op);
+                                    });
     membarPass.runAnalysis<MembarAnalysis>(*regions);
   }
 
