@@ -20,6 +20,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 namespace mlir {
 namespace triton {
@@ -40,20 +41,65 @@ static bool willIncreaseRegisterPressure(Operation *op) {
   return false;
 }
 
-// Return true if it has side effects that are either unknown or writes.
-static bool hasWriteSideEffect(Operation *op) {
-  auto effects = getEffectsRecursively(op);
-  if (!effects)
-    return false;
-  return llvm::any_of(*effects, [](MemoryEffects::EffectInstance effect) {
-    return !isa<MemoryEffects::Read, MemoryEffects::Allocate,
-                MemoryEffects::Free>(effect.getEffect());
+// Ops that only group or complete asynchronous work this execution region
+// issued itself. None of them signals another region. Work that may write
+// blocks through the write on its own issue op when that op is in the crossed
+// interval, a load legally placed before a completion wasn't reading earlier
+// work's result, and read-only asynchronous work changes nothing. A token
+// wait that arrives on a barrier is a release, not a plain completion.
+static bool completesOwnAsyncWork(Operation *op) {
+  if (auto wait = dyn_cast<nvidia_gpu::TMAStoreTokenWaitOp>(op))
+    return wait.getBarriers().empty() && wait.getNvwsTokens().empty();
+  return op->hasTrait<OpTrait::MemWaitOpTrait>() ||
+         isa<AsyncCommitGroupOp, nvidia_gpu::WarpGroupDotWaitOp,
+             nvidia_gpu::TMEMWaitOp>(op);
+}
+
+// Return true if this pass must not move a memory access across `op`.
+//
+// The walk visits regions op by op. Asking `getEffectsRecursively` about a
+// whole region instead loses every real write in it as soon as one nested op
+// has unknown effects, and waits are exactly the ops a refill loop contains.
+//
+// A declared write blocks, and so does a free: using a buffer after its
+// deallocation is undefined, and an allocation moved in front of a dealloc
+// can't reuse the freed slot. An allocation on its own makes a fresh buffer
+// and changes no existing memory, so it doesn't block; where an initializer
+// is exposed in the effects it appears as a separate write.
+//
+// Unknown effects block too, apart from the completions above, and those
+// still block a store moving earlier. Synchronization that names no memory
+// falls in this bucket: named barriers, cluster arrive/wait/barrier, CTA
+// barriers and fences, alongside calls and region-bearing ops without
+// recursive effects. A named or cluster release can hand a buffer to a
+// concurrently running partition or peer CTA whose writes aren't in the
+// scanned region at all, so naming no memory doesn't make it harmless. Ops
+// that do declare effects are trusted, which is the usual MLIR contract;
+// mbarrier arrives and waits, for instance, declare a barrier write.
+static bool hasBlockingSideEffect(Operation *op, bool completionsBlock) {
+  if (op->hasTrait<OpTrait::HasRecursiveMemoryEffects>())
+    return llvm::any_of(op->getRegions(), [&](Region &region) {
+      return llvm::any_of(region, [&](Block &block) {
+        return llvm::any_of(block, [&](Operation &nested) {
+          return hasBlockingSideEffect(&nested, completionsBlock);
+        });
+      });
+    });
+  auto iface = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!iface)
+    return completionsBlock || !completesOwnAsyncWork(op);
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  iface.getEffects(effects);
+  return llvm::any_of(effects, [](MemoryEffects::EffectInstance effect) {
+    return !isa<MemoryEffects::Read, MemoryEffects::Allocate>(
+        effect.getEffect());
   });
 }
 
-// Return true if there is a write side effect on any path between start and end
-// ops. This assumes start dominates end.
-static bool crossWriteSideEffectingOp(Operation *start, Operation *end) {
+// Return true if there is a blocking side effect on any path between start
+// and end ops. This assumes start dominates end.
+static bool crossesBlockingOp(Operation *start, Operation *end,
+                              bool completionsBlock) {
   auto ancestor = start->getBlock()->findAncestorOpInBlock(*end);
   // Couldn't find an ancestor in the same block, conservatively assume true.
   if (!ancestor)
@@ -62,7 +108,7 @@ static bool crossWriteSideEffectingOp(Operation *start, Operation *end) {
   while (nextOp) {
     if (nextOp == end)
       return false;
-    if (hasWriteSideEffect(nextOp))
+    if (hasBlockingSideEffect(nextOp, completionsBlock))
       return true;
     if (nextOp == ancestor)
       return false;
@@ -70,6 +116,21 @@ static bool crossWriteSideEffectingOp(Operation *start, Operation *end) {
   }
   assert(false && "op doesn't dominate other");
   return true;
+}
+
+// Moved next to `user`, a load of mutable shared memory reads every write
+// between its old position and `user`: those before the enclosing op of
+// `user`, and, for a loop, the writes of every earlier iteration. The scan
+// stays in the load's own region, so a release to a concurrent partition or
+// peer CTA has to block the move on its own.
+static bool sinkingCrossesWrite(Operation *op, Operation *user) {
+  auto load = dyn_cast<triton::gpu::LocalLoadOp>(op);
+  if (!load || !load.getSrc().getType().getMutableMemory())
+    return false;
+  Operation *ancestor = op->getBlock()->findAncestorOpInBlock(*user);
+  return !ancestor ||
+         crossesBlockingOp(op, ancestor, /*completionsBlock=*/false) ||
+         hasBlockingSideEffect(ancestor, /*completionsBlock=*/false);
 }
 
 class TritonGPUReorderInstructionsPass
@@ -119,6 +180,8 @@ public:
       if (user_begin->getParentOfType<scf::ForOp>() ==
           op->getParentOfType<scf::ForOp>())
         return;
+      if (sinkingCrossesWrite(op, *user_begin))
+        return;
       opToMove.insert({op, *user_begin});
     });
     for (auto &kv : opToMove)
@@ -135,7 +198,7 @@ public:
       if (isa<arith::ConstantOp, triton::SplatOp>(argOp))
         return;
       // Keep the store after waits that complete earlier asynchronous reads.
-      if (crossWriteSideEffectingOp(argOp, op))
+      if (crossesBlockingOp(argOp, op, /*completionsBlock=*/true))
         return;
       moveAfter(op, argOp);
     });
@@ -170,7 +233,7 @@ public:
       // after the conversion to OpIdx=0.
       if (!dom.dominates(op.getOperation(), AOp.getOperation()))
         return;
-      if (crossWriteSideEffectingOp(op, AOp))
+      if (crossesBlockingOp(op, AOp, /*completionsBlock=*/false))
         return;
       moveAfter(op, AOp);
     });
