@@ -1252,7 +1252,23 @@ struct AsyncCopyGlobalToLocalOpConversion
     if (span & (llvm::PowerOf2Ceil(maxVec) - 1))
       maxVec = 1u << llvm::countr_zero(span);
 
-    int vecBytes = maxVec * resElemTy.getIntOrFloatBitWidth() / 8;
+    // Check the run that will be emitted, not the requested width: the
+    // shared layout can split that width further in lowerLdSt. Mixed-radix
+    // runs are exactly maxVec long.
+    std::optional<LinearLayout> cvt;
+    unsigned runElems = maxVec;
+    if (!toOffset) {
+      cvt = srcLayout.invertAndCompose(ttg::toLinearLayout(dstTy));
+      // lowerLdSt strips the partition dimension before vectorising.
+      SmallVector<StringAttr> outDims = to_vector(cvt->getOutDimNames());
+      llvm::erase(outDims, str_attr("partition"));
+      LinearLayout vecCvt =
+          cvt->sublayout(to_vector(cvt->getInDimNames()), outDims);
+      runElems = largestVectorisation(ctx, vecCvt,
+                                      resElemTy.getIntOrFloatBitWidth(), maxVec)
+                     .first;
+    }
+    int vecBytes = runElems * resElemTy.getIntOrFloatBitWidth() / 8;
     if (vecBytes < 4) {
       return emitError(loc, "cp.async does not support transfers smaller than "
                             "4 bytes; calculated this as ")
@@ -1374,9 +1390,7 @@ struct AsyncCopyGlobalToLocalOpConversion
       rewriter.replaceOp(op, b.i32_val(0));
       return success();
     }
-    auto smemLayout = ttg::toLinearLayout(dstTy);
-    auto cvt = srcLayout.invertAndCompose(smemLayout);
-    if (!cvt.isTrivialOver({str_attr("block")})) {
+    if (!cvt->isTrivialOver({str_attr("block")})) {
       return emitError(loc,
                        "cp.async does not support non-trivial block dimension");
     }
@@ -1384,7 +1398,7 @@ struct AsyncCopyGlobalToLocalOpConversion
     auto maskSpanAffineOffset = SharedMemoryObject::getMaskSpanOffsets(dstTy);
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     SmallVector<Value> smemBases = {smemObj.getBase()};
-    lowerLdSt(loc, ctx, cvt, vals, resElemTy, smemBases,
+    lowerLdSt(loc, ctx, *cvt, vals, resElemTy, smemBases,
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
               /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
               warpId, rewriter, targetInfo, maxVec, emitCpAsync);
