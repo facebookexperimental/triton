@@ -67,6 +67,16 @@ class GlobalToLocalCopyTrait
   // Optional: Add methods or verification logic here
 };
 
+// A per-thread asynchronous copy into shared memory whose completion is
+// tracked by `ttg.async_commit_group` and the backend's async-copy wait,
+// rather than by an mbarrier or a bulk-copy queue. The shared-memory
+// destination is the operation's only shared-memory descriptor operand,
+// apart from copies that also name a completion barrier for another mode.
+template <typename ConcreteType>
+class CommitGroupCopyToLocalTrait
+    : public mlir::OpTrait::TraitBase<ConcreteType,
+                                      CommitGroupCopyToLocalTrait> {};
+
 } // namespace OpTrait
 } // namespace mlir
 

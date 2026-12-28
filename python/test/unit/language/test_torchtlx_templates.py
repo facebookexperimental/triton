@@ -1532,6 +1532,7 @@ class TestTLXTemplates(TestCase):
             "matrix_instr_nonkdim": 16,
             "enable_sched_group_barrier_scheduler": True,
             "sched_group_barrier_mfma_per_dwordx4": 2,
+            "combine_ds_read_b64": False,
             "inductor_32bit_pointer_range": (
                 "arg_A",
                 "arg_B",
@@ -1546,6 +1547,7 @@ class TestTLXTemplates(TestCase):
                 "matrix_instr_nonkdim": 16,
                 "enable_sched_group_barrier_scheduler": True,
                 "sched_group_barrier_mfma_per_dwordx4": 2,
+                "combine_ds_read_b64": False,
             })
         self.assertEqual(
             result["configs"][0],

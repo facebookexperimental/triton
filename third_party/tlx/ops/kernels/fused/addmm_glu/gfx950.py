@@ -45,13 +45,15 @@ BASELINE_BEST_CONFIG = {
 }
 
 # Autotuning winning configurations for the async-epilogue kernel (K=256, K=512, K=1024)
+# The shared K=256/K=512 config splits ds_read2_b64 pairs; the K=1024 config
+# omits the key, so the launcher leaves it on the LLVM default.
 ASYNC_BEST_CONFIG = {
     256:
     dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=32, GROUP_SIZE_M=4, XCD_CHUNK=4, NUM_BUFFERS=4, num_warps=8,
-         matrix_instr_nonkdim=16, waves_per_eu=0),
+         matrix_instr_nonkdim=16, waves_per_eu=0, combine_ds_read_b64=False),
     512:
     dict(BLOCK_SIZE_M=64, BLOCK_SIZE_N=128, BLOCK_SIZE_K=32, GROUP_SIZE_M=4, XCD_CHUNK=4, NUM_BUFFERS=4, num_warps=8,
-         matrix_instr_nonkdim=16, waves_per_eu=0),
+         matrix_instr_nonkdim=16, waves_per_eu=0, combine_ds_read_b64=False),
     1024:
     dict(BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, GROUP_SIZE_M=4, XCD_CHUNK=4, NUM_BUFFERS=3, num_warps=8,
          matrix_instr_nonkdim=16, waves_per_eu=0),
@@ -561,6 +563,7 @@ def run_kernel_optimized_async(a, b, bias, y, out, cfg):
         num_stages=1,
         matrix_instr_nonkdim=cfg.get("matrix_instr_nonkdim", 0),
         waves_per_eu=cfg.get("waves_per_eu", 0),
+        combine_ds_read_b64=cfg.get("combine_ds_read_b64"),
     )
 
 

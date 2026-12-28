@@ -225,7 +225,7 @@ def TTG_AsyncCommitGroupOp : TTG_Op<"async_commit_group"> {
 def TTG_AsyncCopyGlobalToLocalOp
     : TTG_Op<"async_copy_global_to_local",
              [FoldTruePredicate, GlobalToLocalCopyTrait,
-              AttrSizedOperandSegments,
+              CommitGroupCopyToLocalTrait, AttrSizedOperandSegments,
               DeclareOpInterfaceMethods<PredicatedOpInterface>,
               MixedRadixLayoutTrait,
               OptionalTypesMatchWith<"infer mask type from src type", "src",
