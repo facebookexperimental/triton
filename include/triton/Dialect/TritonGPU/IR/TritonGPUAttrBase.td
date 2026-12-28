@@ -16,6 +16,7 @@ def MemDescViewTrait : NativeOpTrait<"MemDescViewTrait">;
 def LocalLoadTrait : NativeOpTrait<"LocalLoadTrait">;
 def MemWaitOpTrait : NativeOpTrait<"MemWaitOpTrait">;
 def GlobalToLocalCopyTrait : NativeOpTrait<"GlobalToLocalCopyTrait">;
+def CommitGroupCopyToLocalTrait : NativeOpTrait<"CommitGroupCopyToLocalTrait">;
 
 // Common parameter helpers.
 def LinearLayoutParam : AttrOrTypeParameter<"LinearLayout",

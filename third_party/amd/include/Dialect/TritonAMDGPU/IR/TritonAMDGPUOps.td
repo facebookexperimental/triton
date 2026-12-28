@@ -400,7 +400,7 @@ def BufferLoadOp
 def BufferLoadToLocalOp
     : TT_AMDGPU_Op<
           "buffer_load_to_local",
-          [FoldTruePredicate, GlobalToLocalCopyTrait, AttrSizedOperandSegments, BufferOpInterface,
+          [FoldTruePredicate, GlobalToLocalCopyTrait, CommitGroupCopyToLocalTrait, AttrSizedOperandSegments, BufferOpInterface,
            DeclareOpInterfaceMethods<PredicatedOpInterface>,
            MixedRadixLayoutTrait,
            TypesMatchWith<"dest element type matches the element type of ptr", "dest", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
