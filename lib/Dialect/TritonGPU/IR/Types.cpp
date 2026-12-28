@@ -312,6 +312,16 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
                            << ", got: " << ll.getOutDimSize(outDims[d]);
       }
     }
+    // A fixed padded layout cannot be resized to an implicit pow2 cover.
+    if (triton::tools::isNpotAllowed() &&
+        !llvm::all_of(expectedShape, llvm::isPowerOf2_64)) {
+      auto physicalShape = getAllocationShapePerCTA(enc, expectedShape);
+      auto layoutShape = getShapePerCTA(enc, expectedShape);
+      if (physicalShape != layoutShape)
+        return emitError() << "padded shared layout does not match the per-CTA "
+                              "allocation shape; expected "
+                           << physicalShape << ", got " << layoutShape;
+    }
   } else if (auto enc = dyn_cast<NVMMASharedEncodingAttr>(encoding)) {
     SmallVector<int64_t> shapePerCTA(getShapePerCTA(enc, allocShape));
     SmallVector<int64_t> blockShape(
