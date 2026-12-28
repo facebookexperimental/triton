@@ -1296,14 +1296,34 @@ def test_only_pull_requests_stop_at_the_first_failure(monkeypatch, event, stops)
 
 
 def render(text, context):
-    """A workflow string with its ${{ }} expressions evaluated (github context names, literals, &&, ||)."""
+    """A workflow string with its ${{ }} expressions evaluated (github and inputs contexts, literals, &&, ||)."""
 
     def evaluate(expression):
-        expression = re.sub(r"\bgithub\.[\w.]+", lambda match: repr(context[match.group()]), expression)
+        expression = re.sub(r"\b(?:github|inputs)\.[\w.]+", lambda match: repr(context[match.group()]), expression)
         expression = expression.replace("&&", " and ").replace("||", " or ")
         return eval(expression, {"__builtins__": {}})
 
     return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(evaluate(match.group(1))), text, flags=re.S)
+
+
+@pytest.mark.parametrize("platform", ["h100", "mi350"])
+def test_prefiling_verifies_the_platforms_own_artifact(tmp_path, platform):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/_tlx-ops-bench.yml").read_text())
+    steps = workflow["jobs"]["publish"]["steps"]
+    upload = next(s for s in steps if s.get("name") == "Upload regression evidence")
+    queue = next(s for s in steps if s.get("name", "").startswith("Queue pre-filing verification"))
+    context = {"inputs.platform": platform, "inputs.version": "3.8.0.dev20261223", "github.token": ""}
+    env = {key: render(value, context) for key, value in queue["env"].items()}
+    env.update(GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="42", PYTHONPATH=str(ROOT / ".github/scripts"),
+               PATH=f"{tmp_path}:{os.environ['PATH']}")
+    (tmp_path / "verify-specs.json").write_text(json.dumps([{"platform": platform}]))
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\ncat > dispatch.json\n")
+    gh.chmod(0o755)
+    subprocess.run(["bash", "-e", "-c", queue["run"]], cwd=tmp_path, env=env, check=True)
+    inputs = json.loads((tmp_path / "dispatch.json").read_text())["inputs"]
+    assert inputs["artifact_name"] == render(upload["with"]["name"], context)
+    assert inputs["platform"] == platform
 
 
 def test_closing_a_pr_cancels_its_gpu_tests_run():
