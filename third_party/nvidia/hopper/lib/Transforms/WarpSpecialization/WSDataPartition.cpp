@@ -2323,6 +2323,79 @@ static std::optional<Attribute> getEffectiveSplatAttr(Value v) {
   return std::nullopt;
 }
 
+struct MemoryUse {
+  SideEffects::Resource *resource;
+  bool write;
+  Value base; // The allocation or kernel argument accessed, null if unknown.
+};
+using MemoryUses = SmallVector<MemoryUse>;
+
+static Value getMemoryBase(Value value) {
+  while (value) {
+    if (auto arg = dyn_cast<BlockArgument>(value))
+      return isa<triton::FuncOp>(arg.getOwner()->getParentOp()) ? value
+                                                                : Value();
+    Operation *def = value.getDefiningOp();
+    if (isa<LocalAllocOp, ttng::TMEMAllocOp>(def))
+      return def->getResult(0);
+    // Apart from allocations, an op that yields a memdesc is a view of its
+    // first operand.
+    if (!isa<MemDescType>(value.getType()) &&
+        !isa<MakeTensorDescOp, SplatOp, AddPtrOp, BroadcastOp, ReshapeOp,
+             ExpandDimsOp, TransOp, ConvertLayoutOp>(def))
+      return {};
+    value = def->getNumOperands() ? def->getOperand(0) : Value();
+  }
+  return {};
+}
+
+// Effects on memory other ops can see. Filling a buffer the op itself
+// allocates (ttg.local_alloc %src) is not one: its users carry an SSA edge.
+static MemoryUses getMemoryUses(Operation *op) {
+  // Awaits a CLC token, which already orders it; it reads no kernel memory.
+  if (isa<ttng::CLCReadOp>(op))
+    return {};
+  std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
+      getEffectsRecursively(op);
+  if (!effects)
+    return {{SideEffects::DefaultResource::get(), true, Value()}};
+  // An atomic can guard any memory, so nothing may pass it.
+  bool atomic = isa<AtomicRMWOp, AtomicCASOp>(op);
+  MemoryUses uses;
+  for (const MemoryEffects::EffectInstance &effect : *effects) {
+    if (effect.getValue() && effect.getValue().getDefiningOp() == op)
+      continue;
+    if (isa<MemoryEffects::Allocate>(effect.getEffect()))
+      continue;
+    uses.push_back({effect.getResource(),
+                    !isa<MemoryEffects::Read>(effect.getEffect()),
+                    atomic ? Value() : getMemoryBase(effect.getValue())});
+  }
+  return uses;
+}
+
+// The default resource stands for memory we know nothing about. Different
+// allocations never overlap. Different kernel arguments are assumed not to, so
+// a load may pass a store, but two stores keep their order: the second may be a
+// flag that publishes the first.
+static bool mayConflict(const MemoryUses &a, const MemoryUses &b) {
+  auto *any = SideEffects::DefaultResource::get();
+  for (const MemoryUse &x : a) {
+    for (const MemoryUse &y : b) {
+      if (!x.write && !y.write)
+        continue;
+      if (x.resource != y.resource && x.resource != any && y.resource != any)
+        continue;
+      bool distinct = x.base && y.base && x.base != y.base;
+      bool publishes =
+          x.write && y.write && distinct && isa<BlockArgument>(x.base);
+      if (!distinct || publishes)
+        return true;
+    }
+  }
+  return false;
+}
+
 /// Reorder load ops within each basic block so that loads are sorted by the
 /// position of their earliest use in the same block. This ensures that after
 /// data partitioning, loads are placed closer to their first consumer.
@@ -2372,6 +2445,19 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
       return a.second < b.second;
     });
 
+    // True if moving `load` before `target` would take it past an op that may
+    // write the memory it reads.
+    auto crossesConflict = [](Operation *load, Operation *target) {
+      bool up = target && target->isBeforeInBlock(load);
+      Operation *first = up ? target : load->getNextNode();
+      Operation *last = up ? load : target;
+      MemoryUses loadUses = getMemoryUses(load);
+      for (Operation *op = first; op && op != last; op = op->getNextNode())
+        if (mayConflict(loadUses, getMemoryUses(op)))
+          return true;
+      return false;
+    };
+
     // Reorder loads in sorted order. Each load is placed after the previous
     // sorted load, but never before any of its own operands (to preserve SSA
     // dominance).
@@ -2393,81 +2479,10 @@ static void reorderLoadsToFirstUse(triton::FuncOp &funcOp) {
         }
       }
 
-      if (canMove && curLoad != target)
+      if (canMove && curLoad != target && !crossesConflict(curLoad, target))
         curLoad->moveBefore(target);
     }
   });
-}
-
-struct MemoryUse {
-  SideEffects::Resource *resource;
-  bool write;
-  Value base; // The allocation or kernel argument accessed, null if unknown.
-};
-using MemoryUses = SmallVector<MemoryUse>;
-
-static Value getMemoryBase(Value value) {
-  while (value) {
-    if (auto arg = dyn_cast<BlockArgument>(value))
-      return isa<triton::FuncOp>(arg.getOwner()->getParentOp()) ? value
-                                                                : Value();
-    Operation *def = value.getDefiningOp();
-    if (isa<LocalAllocOp, ttng::TMEMAllocOp>(def))
-      return def->getResult(0);
-    // Apart from allocations, an op that yields a memdesc is a view of its
-    // first operand.
-    if (!isa<MemDescType>(value.getType()) &&
-        !isa<MakeTensorDescOp, SplatOp, AddPtrOp, BroadcastOp, ReshapeOp,
-             ExpandDimsOp, TransOp, ConvertLayoutOp>(def))
-      return {};
-    value = def->getNumOperands() ? def->getOperand(0) : Value();
-  }
-  return {};
-}
-
-// Effects on memory other ops can see. Filling a buffer the op itself
-// allocates (ttg.local_alloc %src) is not one: its users carry an SSA edge.
-static MemoryUses getMemoryUses(Operation *op) {
-  // Awaits a CLC token, which already orders it; it reads no kernel memory.
-  if (isa<ttng::CLCReadOp>(op))
-    return {};
-  std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
-      getEffectsRecursively(op);
-  if (!effects)
-    return {{SideEffects::DefaultResource::get(), true, Value()}};
-  MemoryUses uses;
-  for (const MemoryEffects::EffectInstance &effect : *effects) {
-    if (effect.getValue() && effect.getValue().getDefiningOp() == op)
-      continue;
-    if (isa<MemoryEffects::Allocate>(effect.getEffect()))
-      continue;
-    uses.push_back({effect.getResource(),
-                    !isa<MemoryEffects::Read>(effect.getEffect()),
-                    getMemoryBase(effect.getValue())});
-  }
-  return uses;
-}
-
-// The default resource stands for memory we know nothing about. Different
-// allocations never overlap. Different kernel arguments are assumed not to, so
-// a load may pass a store, but two stores keep their order: the second may be a
-// flag that publishes the first.
-static bool mayConflict(const MemoryUses &a, const MemoryUses &b) {
-  auto *any = SideEffects::DefaultResource::get();
-  for (const MemoryUse &x : a) {
-    for (const MemoryUse &y : b) {
-      if (!x.write && !y.write)
-        continue;
-      if (x.resource != y.resource && x.resource != any && y.resource != any)
-        continue;
-      bool distinct = x.base && y.base && x.base != y.base;
-      bool publishes =
-          x.write && y.write && distinct && isa<BlockArgument>(x.base);
-      if (!distinct || publishes)
-        return true;
-    }
-  }
-  return false;
 }
 
 // Recursive slicing inserts each clone beside its source operation.  With two
