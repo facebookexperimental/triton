@@ -14,6 +14,7 @@ Supplying total_padded and precomputed metadata avoids device synchronization.
 """
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -223,8 +224,20 @@ def norm_backward_from_normalized(x_hat, weight, dout, rstd, *, norm='layer', ha
     return _dispatch('norm_backward_from_normalized', **locals())
 
 
+@functools.lru_cache(maxsize=16)
+def _softmax_for(device, dtype):
+    fn, spec = impl_for('softmax', device=device)
+    check_inputs(spec, dtype=dtype)
+    return fn, spec
+
+
 def softmax(x, *, space=None):
     """Return row softmax with first-order autograd."""
+    if (type(x) in (torch.Tensor, torch.nn.Parameter) and x.is_cuda and x.ndim == 2 and space in (None, 'heuristic')
+            and not torch.compiler.is_compiling()):
+        fn, spec = _softmax_for(x.device, x.dtype)
+        check_backward(spec, x)
+        return fn(x)
     return _dispatch('softmax', **locals())
 
 
