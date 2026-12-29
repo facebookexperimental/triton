@@ -1,4 +1,7 @@
-// RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering | FileCheck %s
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -split-input-file --triton-nvidia-tma-lowering | FileCheck %s
+// release/3.8.x: without Meta autoWS every create keeps its own release fence.
+// RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering | FileCheck %s --check-prefix=NOMETAWS
+// NOMETAWS-NOT: ttng.{{defer|batched}}_release
 #nvmma_128 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
