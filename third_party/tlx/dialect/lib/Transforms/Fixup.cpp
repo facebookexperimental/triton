@@ -3,6 +3,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/SymbolTable.h"
 #include "mlir/Interfaces/InferTypeOpInterface.h"
@@ -165,6 +166,41 @@ static bool retypeWithEncoding(Value v, Attribute enc) {
   }
   v.setType(newTy);
   return true;
+}
+
+// Inference here is a trial: a mismatch only means this handler cannot repair
+// the op, and the module verifier will report anything still inconsistent.
+// Don't let the trial's own diagnostic fail the pass.
+template <typename Fn>
+static auto trialInference(MLIRContext *ctx, Fn &&fn) -> decltype(fn()) {
+  ScopedDiagnosticHandler handler(ctx, [](Diagnostic &) { return success(); });
+  return fn();
+}
+
+// Whether stamping one result of `op` can contradict the op itself. A result
+// inferred from still-unencoded operands (tt.reduce, tt.dot, tt.gather) or
+// coupled to a sibling (tt.split) has no repair in the fixpoint below, and
+// tt.join and ttg.local_gather verify their results against their operands
+// without declaring an inference interface. The ops the fixpoint does repair
+// are the exceptions:
+// encoding-uniform and same-encoding ops propagate the encoding to their
+// operands, expand_dims and trans reflect it through the view, and carried
+// values each have an independent domain. Everything else with one tensor
+// result (tl.arange, local_load, broadcast, reshape, ...) either chooses its
+// layout freely or defers placeholder verification, so it can take the stamp.
+static bool producerResultIsInferredOrCoupled(Operation *op) {
+  if (!op || isEncodingUniformArithOp(op) ||
+      hasSameOperandsAndResultEncodingTrait(op) ||
+      isa<::mlir::triton::ExpandDimsOp, ::mlir::triton::TransOp, scf::ForOp,
+          scf::WhileOp, scf::IfOp, ttg::WarpPredicateOp>(op))
+    return false;
+  if (isa<::mlir::triton::JoinOp, ttg::LocalGatherOp>(op) ||
+      dyn_cast<InferTypeOpInterface>(op) ||
+      op->getName().getStringRef() == "builtin.unrealized_conversion_cast")
+    return true;
+  return llvm::count_if(op->getResults(), [](Value v) {
+           return isa<RankedTensorType>(v.getType());
+         }) > 1;
 }
 
 // Give one call site a private copy of a shared @triton.jit helper before its
@@ -1013,30 +1049,59 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
         !isPlaceholderEncoding(type.getEncoding()))
       concreteLayoutAnchors.insert(op.getResult());
   });
+  // Placeholders this fixpoint stamped on an unencoded producer to satisfy
+  // one consumer, plus values derived only from those stamps. They are not
+  // user pins: the value itself was never pinned, so a later consumer that
+  // wants a different layout bridges its own use instead of conflicting with
+  // the first consumer's choice. Keeping the stamp (rather than bridging
+  // every shared value) is what lets a producer such as tl.arange adopt the
+  // pin in place, with no layout conversion, even when another use reads it.
+  llvm::DenseSet<Value> provisionalLayouts;
+  auto retypeTracked = [&](Value v, Attribute enc, bool provisional) {
+    bool retyped = retypeWithEncoding(v, enc);
+    if (provisional && isPlaceholderEncoding(enc))
+      provisionalLayouts.insert(v);
+    else
+      provisionalLayouts.erase(v);
+    return retyped;
+  };
   // Find a placeholder encoding among a set of linked values (values an op
-  // requires to share one encoding). If two of them carry *different* pinned
-  // placeholders, that is a user error (two conflicting tlx.local_load(layout=)
-  // pins meeting on one op) -- report it instead of silently retagging one.
-  auto findPlaceholder = [&](ArrayRef<Value> vs, Operation *op) -> Attribute {
+  // requires to share one encoding). A real pin wins over a provisional
+  // stamp. If two of them carry *different* pinned placeholders, that is a
+  // user error (two conflicting tlx.local_load(layout=) pins meeting on one
+  // op) -- report it instead of silently retagging one.
+  auto findPlaceholder = [&](ArrayRef<Value> vs, Operation *op,
+                             bool *provisional = nullptr) -> Attribute {
     Attribute enc;
     RankedTensorType selectedType;
-    for (Value v : vs)
-      if (auto t = dyn_cast<RankedTensorType>(v.getType()))
-        if (isPlaceholderEncoding(t.getEncoding())) {
-          if (enc && enc != t.getEncoding() &&
-              !haveSamePhysicalLayout(selectedType, t)) {
-            op->emitError(
-                "conflicting user-pinned layouts meet on this operation; "
-                "insert tlx.release_layout to reconcile them before "
-                "combining");
-            conflict = true;
-            return enc;
-          }
-          if (!enc) {
-            enc = t.getEncoding();
-            selectedType = t;
-          }
+    bool selectedProvisional = false;
+    for (bool wantProvisional : {false, true}) {
+      for (Value v : vs) {
+        if (provisionalLayouts.contains(v) != wantProvisional)
+          continue;
+        auto t = dyn_cast<RankedTensorType>(v.getType());
+        if (!t || !isPlaceholderEncoding(t.getEncoding()))
+          continue;
+        if (!wantProvisional && enc && enc != t.getEncoding() &&
+            !haveSamePhysicalLayout(selectedType, t)) {
+          op->emitError(
+              "conflicting user-pinned layouts meet on this operation; "
+              "insert tlx.release_layout to reconcile them before "
+              "combining");
+          conflict = true;
+          return enc;
         }
+        if (!enc) {
+          enc = t.getEncoding();
+          selectedType = t;
+          selectedProvisional = wantProvisional;
+        }
+      }
+      if (enc)
+        break;
+    }
+    if (provisional)
+      *provisional = selectedProvisional;
     return enc;
   };
 
@@ -1070,10 +1135,14 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
   // constant's value attr, or a call result bound to the callee signature,
   // leaves the IR inconsistent once resolve strips the wrapper), nor can a
   // select condition's producer -- bridge those to the consumer with a
-  // require_layout convert. Block arguments, values that already have a
-  // placeholder encoding, and uses for which the caller sets `forceBridge` are
-  // bridged the same way; everything else is retyped directly. `user`/
-  // `operandIdx` identify the use to rewrite in the bridge case.
+  // require_layout convert. Block arguments, values that already have an
+  // encoding, results the producer infers or couples to a sibling, and uses
+  // for which the caller sets `forceBridge` are bridged the same way. Only an
+  // unencoded value whose producer the fixpoint can repair, or which chooses
+  // its layout freely, is retyped directly, and that stamp stays provisional
+  // so another use wanting a different layout bridges instead of
+  // conflicting. `user`/`operandIdx` identify the use to rewrite in the
+  // bridge case.
   auto bridgeOrRetype = [&](Value v, Attribute enc, Operation *user,
                             unsigned operandIdx, bool forceBridge = false) {
     auto t = dyn_cast<RankedTensorType>(v.getType());
@@ -1086,13 +1155,18 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
     // site) inconsistent. Keep the ABI neutral and bridge only this use, just
     // as for call results and constants.
     bool isBlockArgument = isa<BlockArgument>(v);
-    // A value that already has a placeholder encoding keeps the spelling its
-    // producer gave it: a tt.dot result must match its accumulator, a view
-    // result is inferred from its source, and a tlx.require_layout result is
-    // what the user asked for. Retyping it is undone on the next iteration or
-    // overrides the user's request, so bridge only this use.
-    bool hasPlaceholder = isPlaceholderEncoding(t.getEncoding());
-    if (forceBridge || isConst || isCall || isBlockArgument || hasPlaceholder) {
+    // A value that already has an encoding keeps the spelling its producer
+    // gave it: a tt.dot result must match its accumulator, a view result is
+    // inferred from its source, and a tlx.require_layout result is what the
+    // user asked for. Retyping it is undone on the next iteration or
+    // overrides the user's request, so bridge only this use. The same goes
+    // for an unencoded result that inference or a sibling result has already
+    // spoken for, even though no encoding shows it yet.
+    bool hasEncoding = t.getEncoding() != nullptr;
+    bool inferredOrCoupled =
+        producerResultIsInferredOrCoupled(v.getDefiningOp());
+    if (forceBridge || isConst || isCall || isBlockArgument || hasEncoding ||
+        inferredOrCoupled) {
       OpBuilder b(user);
       auto convTy =
           RankedTensorType::get(t.getShape(), t.getElementType(), enc);
@@ -1101,7 +1175,7 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
       changed = true;
       return;
     }
-    changed |= retypeWithEncoding(v, enc);
+    changed |= retypeTracked(v, enc, /*provisional=*/true);
   };
   while (changed) {
     changed = false;
@@ -1223,10 +1297,11 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
       if (isEncodingUniformArithOp(op)) {
         SmallVector<Value> linked(op->getOperands());
         linked.append(op->getResults().begin(), op->getResults().end());
-        Attribute enc = findPlaceholder(linked, op);
+        bool provisional = false;
+        Attribute enc = findPlaceholder(linked, op, &provisional);
         if (enc) {
           for (Value v : op->getResults())
-            changed |= retypeWithEncoding(v, enc);
+            changed |= retypeTracked(v, enc, provisional);
           // Bridge concrete operands at the use. View inference restores the
           // producer's encoding if we replace it with the consumer's pin.
           bool isSelect = isa<arith::SelectOp>(op);
@@ -1275,11 +1350,12 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           for (Value result : op->getResults())
             if (isa<RankedTensorType>(result.getType()))
               linked.push_back(result);
-        Attribute enc = findPlaceholder(linked, op);
+        bool provisional = false;
+        Attribute enc = findPlaceholder(linked, op, &provisional);
         if (enc) {
           if (sameOperandsAndResults)
             for (Value result : op->getResults())
-              changed |= retypeWithEncoding(result, enc);
+              changed |= retypeTracked(result, enc, provisional);
           for (auto indexed : llvm::enumerate(op->getOperands()))
             if (isa<RankedTensorType>(indexed.value().getType()))
               bridgeOrRetype(indexed.value(), enc, op, indexed.index(),
@@ -1299,8 +1375,9 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           Value iterArg = forOp.getRegionIterArg(i);
           Value yieldV = yield.getOperand(i);
           Value resV = forOp.getResult(i);
-          Attribute enc =
-              findPlaceholder({initV, iterArg, yieldV, resV}, forOp);
+          bool provisional = false;
+          Attribute enc = findPlaceholder({initV, iterArg, yieldV, resV}, forOp,
+                                          &provisional);
           if (!enc)
             continue;
           // init is an external operand and the yield operand is loop-body
@@ -1308,9 +1385,9 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           // result, so bridge those; the iter-arg and result are the loop's own
           // SSA values and are retyped in place.
           bridgeOrRetype(initV, enc, forOp, forOp.getNumControlOperands() + i);
-          changed |= retypeWithEncoding(iterArg, enc);
+          changed |= retypeTracked(iterArg, enc, provisional);
           bridgeOrRetype(yieldV, enc, yield, i);
-          changed |= retypeWithEncoding(resV, enc);
+          changed |= retypeTracked(resV, enc, provisional);
         }
         return;
       }
@@ -1338,24 +1415,27 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           Value init = whileOp.getInits()[i];
           Value beforeArg = whileOp.getBeforeArguments()[i];
           Value yielded = yield.getOperand(i);
-          Attribute enc = findPlaceholder({init, beforeArg, yielded}, whileOp);
+          bool provisional = false;
+          Attribute enc = findPlaceholder({init, beforeArg, yielded}, whileOp,
+                                          &provisional);
           if (!enc)
             continue;
           bridgeOrRetype(init, enc, whileOp, i);
-          changed |= retypeWithEncoding(beforeArg, enc);
+          changed |= retypeTracked(beforeArg, enc, provisional);
           bridgeOrRetype(yielded, enc, yield, i);
         }
         for (unsigned i = 0; i < numAfter; ++i) {
           Value forwarded = condition.getArgs()[i];
           Value afterArg = whileOp.getAfterArguments()[i];
           Value result = whileOp.getResult(i);
-          Attribute enc =
-              findPlaceholder({forwarded, afterArg, result}, whileOp);
+          bool provisional = false;
+          Attribute enc = findPlaceholder({forwarded, afterArg, result},
+                                          whileOp, &provisional);
           if (!enc)
             continue;
           bridgeOrRetype(forwarded, enc, condition, i + 1);
-          changed |= retypeWithEncoding(afterArg, enc);
-          changed |= retypeWithEncoding(result, enc);
+          changed |= retypeTracked(afterArg, enc, provisional);
+          changed |= retypeTracked(result, enc, provisional);
         }
         return;
       }
@@ -1370,13 +1450,14 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           SmallVector<Value> linked{ifOp.getResult(i), thenY.getOperand(i)};
           if (elseY)
             linked.push_back(elseY.getOperand(i));
-          Attribute enc = findPlaceholder(linked, ifOp);
+          bool provisional = false;
+          Attribute enc = findPlaceholder(linked, ifOp, &provisional);
           if (!enc)
             continue;
           // The if result is the op's own SSA value (retype in place); the
           // branch yields are produced values that may be arith.constant /
           // tt.call results, so bridge them.
-          changed |= retypeWithEncoding(ifOp.getResult(i), enc);
+          changed |= retypeTracked(ifOp.getResult(i), enc, provisional);
           bridgeOrRetype(thenY.getOperand(i), enc, thenY, i);
           if (elseY)
             bridgeOrRetype(elseY.getOperand(i), enc, elseY, i);
@@ -1395,9 +1476,11 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           Attribute inferredSrcEnc;
           auto *layout = cast<::mlir::triton::DialectInferLayoutInterface>(
               &resultEnc.getDialect());
-          if (succeeded(layout->inferTransOpEncoding(
-                  resultEnc, resultType.getShape(), inverseOrder,
-                  inferredSrcEnc, trans.getLoc()))) {
+          if (succeeded(trialInference(op->getContext(), [&] {
+                return layout->inferTransOpEncoding(
+                    resultEnc, resultType.getShape(), inverseOrder,
+                    inferredSrcEnc, trans.getLoc());
+              }))) {
             // Inverse inference can linearize an existing MFMA encoding. Keep
             // physically equivalent ownership to avoid oscillating with an
             // encoding-uniform producer such as arith.truncf.
@@ -1411,18 +1494,54 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
                     srcTy.cloneWithEncoding(srcPhysical),
                     srcTy.cloneWithEncoding(inferredPhysical)))
               return;
-            changed |= retypeWithEncoding(trans.getSrc(), inferredSrcEnc);
+            // The frontend can stamp the result pin onto a splat constant
+            // source. A constant has no operands to contradict, and
+            // retyping rebuilds its splat, so correct it in place rather
+            // than leaving a conversion of a constant behind.
+            if (auto cst = trans.getSrc().getDefiningOp<arith::ConstantOp>();
+                cst && isa<DenseElementsAttr>(cst.getValue()) &&
+                cast<DenseElementsAttr>(cst.getValue()).isSplat())
+              changed |= retypeTracked(trans.getSrc(), inferredSrcEnc,
+                                       /*provisional=*/true);
+            else
+              bridgeOrRetype(trans.getSrc(), inferredSrcEnc, trans, 0);
             return;
           }
         }
         if (srcEnc && (!resultEnc || isPlaceholderEncoding(resultEnc))) {
+          bool provisional = provisionalLayouts.contains(trans.getSrc());
+          if (provisional && resultEnc)
+            return;
           auto *layout = cast<::mlir::triton::DialectInferLayoutInterface>(
               &srcEnc.getDialect());
-          if (succeeded(layout->inferTransOpEncoding(
-                  srcEnc, srcTy.getShape(), trans.getOrder(), resultEnc,
-                  trans.getLoc())))
-            changed |= retypeWithEncoding(trans.getResult(), resultEnc);
+          if (succeeded(trialInference(op->getContext(), [&] {
+                return layout->inferTransOpEncoding(srcEnc, srcTy.getShape(),
+                                                    trans.getOrder(), resultEnc,
+                                                    trans.getLoc());
+              })))
+            changed |= retypeTracked(trans.getResult(), resultEnc, provisional);
           return;
+        }
+      }
+      // A placeholder result on expand_dims fixes its operand's layout: the
+      // slice of that layout along the inserted axis. Without this, retyping
+      // the result alone (e.g. from an elementwise use of a pinned tensor)
+      // leaves expand_dims failing its inferred-type check. Run it even when
+      // the operand already has an encoding: a shared value stamped for one
+      // axis or pin bridges this use to the slice it actually needs.
+      if (auto expand = dyn_cast<::mlir::triton::ExpandDimsOp>(op)) {
+        Attribute resultEnc = expand.getType().getEncoding();
+        if (isPlaceholderEncoding(resultEnc)) {
+          Attribute srcEnc;
+          auto *layout = cast<::mlir::triton::DialectInferLayoutInterface>(
+              &resultEnc.getDialect());
+          if (succeeded(trialInference(op->getContext(), [&] {
+                return layout->inferReduceOpEncoding(
+                    resultEnc, expand.getAxis(), srcEnc, expand.getLoc());
+              }))) {
+            bridgeOrRetype(expand.getSrc(), srcEnc, expand, 0);
+            return;
+          }
         }
       }
       // ttg.warp_predicate has the same carried-value contract as scf.if:
@@ -1443,11 +1562,13 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           Value init = predicateOp.getInits()[i];
           Value result = predicateOp.getResult(i);
           Value yielded = yield.getValues()[i];
-          Attribute enc = findPlaceholder({init, result, yielded}, predicateOp);
+          bool provisional = false;
+          Attribute enc = findPlaceholder({init, result, yielded}, predicateOp,
+                                          &provisional);
           if (!enc)
             continue;
           bridgeOrRetype(init, enc, predicateOp, i + 1);
-          changed |= retypeWithEncoding(result, enc);
+          changed |= retypeTracked(result, enc, provisional);
           bridgeOrRetype(yielded, enc, yield, i);
         }
         return;
@@ -1460,15 +1581,21 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
       // explicit destination layout remains authoritative.
       Attribute operandEnc;
       Attribute placeholderOperandEnc;
+      Value placeholderOperand;
       for (Value operand : op->getOperands())
         if (auto type = dyn_cast<RankedTensorType>(operand.getType())) {
           if (!operandEnc && type.getEncoding())
             operandEnc = type.getEncoding();
-          if (isPlaceholderEncoding(type.getEncoding())) {
+          if (isPlaceholderEncoding(type.getEncoding()) &&
+              (!placeholderOperand ||
+               (provisionalLayouts.contains(placeholderOperand) &&
+                !provisionalLayouts.contains(operand)))) {
             placeholderOperandEnc = type.getEncoding();
-            break;
+            placeholderOperand = operand;
           }
         }
+      bool inferenceProvisional =
+          placeholderOperand && provisionalLayouts.contains(placeholderOperand);
       bool hasEncodingFreeResult = llvm::any_of(op->getResults(), [](Value v) {
         auto type = dyn_cast<RankedTensorType>(v.getType());
         return type && !type.getEncoding();
@@ -1480,16 +1607,34 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
       if (inferenceEnc && !isa<::mlir::triton::CallOp>(op)) {
         if (auto iface = dyn_cast<InferTypeOpInterface>(op)) {
           SmallVector<Type> inferred;
-          if (succeeded(iface.inferReturnTypes(
-                  op->getContext(), op->getLoc(), op->getOperands(),
-                  op->getAttrDictionary(), op->getPropertiesStorage(),
-                  op->getRegions(), inferred)) &&
+          if (succeeded(trialInference(op->getContext(),
+                                       [&] {
+                                         return iface.inferReturnTypes(
+                                             op->getContext(), op->getLoc(),
+                                             op->getOperands(),
+                                             op->getAttrDictionary(),
+                                             op->getPropertiesStorage(),
+                                             op->getRegions(), inferred);
+                                       })) &&
               inferred.size() == op->getNumResults()) {
-            for (unsigned i = 0; i < inferred.size(); ++i)
-              if (op->getResult(i).getType() != inferred[i]) {
-                op->getResult(i).setType(inferred[i]);
+            for (unsigned i = 0; i < inferred.size(); ++i) {
+              Value result = op->getResult(i);
+              auto resultTy = dyn_cast<RankedTensorType>(result.getType());
+              // A stamp made for another consumer doesn't outrank a layout
+              // this result already has.
+              if (inferenceProvisional && resultTy && resultTy.getEncoding())
+                continue;
+              if (result.getType() != inferred[i]) {
+                result.setType(inferred[i]);
                 changed = true;
               }
+              auto inferredTy = dyn_cast<RankedTensorType>(inferred[i]);
+              if (inferenceProvisional && inferredTy &&
+                  isPlaceholderEncoding(inferredTy.getEncoding()))
+                provisionalLayouts.insert(result);
+              else
+                provisionalLayouts.erase(result);
+            }
           }
           return;
         }
@@ -1497,19 +1642,24 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
           auto srcTy = reshape.getSrc().getType();
           auto dstTy = reshape.getType();
           Attribute dstEnc = dstTy.getEncoding();
+          if (inferenceProvisional && dstEnc)
+            return;
           auto *layout = cast<::mlir::triton::DialectInferLayoutInterface>(
               &inferenceEnc.getDialect());
-          if (succeeded(layout->inferReshapeOpEncoding(
-                  srcTy.getShape(), inferenceEnc, dstTy.getShape(), dstEnc,
-                  reshape.getLoc())))
-            changed |= retypeWithEncoding(reshape.getResult(), dstEnc);
+          if (succeeded(trialInference(op->getContext(), [&] {
+                return layout->inferReshapeOpEncoding(
+                    srcTy.getShape(), inferenceEnc, dstTy.getShape(), dstEnc,
+                    reshape.getLoc());
+              })))
+            changed |= retypeTracked(reshape.getResult(), dstEnc,
+                                     inferenceProvisional);
           return;
         }
         if (auto join = dyn_cast<::mlir::triton::JoinOp>(op)) {
           Attribute srcEnc = inferenceEnc;
           if (placeholderOperandEnc) {
             SmallVector<Value> linked{join.getLhs(), join.getRhs()};
-            srcEnc = findPlaceholder(linked, op);
+            srcEnc = findPlaceholder(linked, op, &inferenceProvisional);
             if (!srcEnc)
               return;
             bridgeOrRetype(join.getLhs(), srcEnc, op, 0);
@@ -1522,13 +1672,18 @@ static LogicalResult reconcileVerifierLayouts(ModuleOp mod) {
               return;
             srcEnc = lhsTy.getEncoding();
           }
+          if (inferenceProvisional && join.getType().getEncoding())
+            return;
           auto srcTy = join.getLhs().getType();
           Attribute dstEnc;
           auto *layout = cast<::mlir::triton::DialectInferLayoutInterface>(
               &srcEnc.getDialect());
-          if (succeeded(layout->inferDefaultJoinOpEncoding(
-                  srcEnc, dstEnc, srcTy.getShape(), join.getLoc())))
-            changed |= retypeWithEncoding(join.getResult(), dstEnc);
+          if (succeeded(trialInference(op->getContext(), [&] {
+                return layout->inferDefaultJoinOpEncoding(
+                    srcEnc, dstEnc, srcTy.getShape(), join.getLoc());
+              })))
+            changed |=
+                retypeTracked(join.getResult(), dstEnc, inferenceProvisional);
           return;
         }
       }
