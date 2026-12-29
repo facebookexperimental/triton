@@ -1,4 +1,6 @@
-// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s
+// RUN: env TRITON_USE_META_WS=1 triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s
+// release/3.8.x: without Meta autoWS the original cost model decides.
+// RUN: triton-opt %s -split-input-file -tritongpu-remove-layout-conversions | FileCheck %s --check-prefix=NOMETAWS
 
 // The first GEMM epilogue of remove-layout-conversions-tmem-epilogue.mlir, but
 // before AccelerateMatmul: the accumulator is still a tt.dot result on an sm100
@@ -12,6 +14,10 @@
 #blocked5 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [0, 1]}>
 #blocked9 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // NOMETAWS-LABEL: @dot_epilogue_before_accelerate_matmul
+  // NOMETAWS: arith.select
+  // NOMETAWS-NEXT: %[[TILE:.*]] = ttg.convert_layout {{.*}} : tensor<64x128xf32, {{.*}} -> tensor<64x128xf32,
+  // NOMETAWS-NEXT: "tt.reduce"(%[[TILE]])
   // CHECK-LABEL: @dot_epilogue_before_accelerate_matmul
   // CHECK: tt.dot {{.*}} -> tensor<64x128xf32, #[[DOT:blocked[0-9]*]]>
   // CHECK-NOT: ttg.convert_layout {{.*}} : tensor<64x128xf32, #[[DOT]]> ->
