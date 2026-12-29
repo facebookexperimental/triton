@@ -15,6 +15,7 @@ def NVGPUWarpSpecialization
 
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::TritonDialect",
+                           "mlir::triton::nvgpu::NVGPUDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
                            "mlir::triton::nvws::NVWSDialect"];
   let options =
