@@ -126,31 +126,8 @@ struct BLoadTrace {
   ttg::LocalAllocOp localAlloc;
   ttg::MemDescTransOp memDescTrans;
   tt::TransOp trans;
-  arith::TruncFOp trunc;
   unsigned splitDim = 1;
 };
-
-// Descriptor loads may drop leading unit block dimensions from their tensor
-// result.  BMM uses this to keep one rank-3 [B, K, N] descriptor while feeding
-// the rank-2 [K, N] tile expected by dot.  Map the MMA/result dimension back
-// to the descriptor dimension, accepting only this unambiguous prefix-unit
-// form.
-static FailureOr<unsigned> mapResultDimToDescriptor(tt::TensorDescType descType,
-                                                    RankedTensorType resultType,
-                                                    unsigned resultDim) {
-  auto blockShape = descType.getBlockType().getShape();
-  auto resultShape = resultType.getShape();
-  if (resultDim >= resultShape.size() || blockShape.size() < resultShape.size())
-    return failure();
-
-  unsigned rankDelta = blockShape.size() - resultShape.size();
-  if (!llvm::all_of(blockShape.take_front(rankDelta),
-                    [](int64_t dim) { return dim == 1; }))
-    return failure();
-  if (!llvm::equal(blockShape.drop_front(rankDelta), resultShape))
-    return failure();
-  return rankDelta + resultDim;
-}
 
 // Trace B operand from MMA back through LocalAllocOp and cheap layout/view ops
 // to find the DescriptorLoadOp. When B is transposed, either before allocation
@@ -178,16 +155,6 @@ static FailureOr<BLoadTrace> traceToDescriptorLoad(Value bMemDesc) {
   while (auto cvt = tensor.getDefiningOp<ttg::ConvertLayoutOp>())
     tensor = cvt.getSrc();
 
-  // Keep an explicit rounding of B, but redo it after the per-CTA split so
-  // each CTA converts only its N half.
-  arith::TruncFOp trunc;
-  if (auto truncOp = tensor.getDefiningOp<arith::TruncFOp>()) {
-    trunc = truncOp;
-    tensor = trunc.getIn();
-    while (auto cvt = tensor.getDefiningOp<ttg::ConvertLayoutOp>())
-      tensor = cvt.getSrc();
-  }
-
   tt::TransOp trans;
   if (auto transOp = tensor.getDefiningOp<tt::TransOp>()) {
     trans = transOp;
@@ -205,7 +172,7 @@ static FailureOr<BLoadTrace> traceToDescriptorLoad(Value bMemDesc) {
   if (!descLoad)
     return failure();
 
-  return BLoadTrace{descLoad, localAlloc, memDescTrans, trans, trunc, splitDim};
+  return BLoadTrace{descLoad, localAlloc, memDescTrans, trans, splitDim};
 }
 
 struct Transform2CTALoads
@@ -221,7 +188,7 @@ struct Transform2CTALoads
   void runOnOperation() override {
     ModuleOp moduleOp = getOperation();
 
-    if (!ttg::isPhysicalCluster(moduleOp))
+    if (!ttng::is2CTA(moduleOp))
       return;
 
     // TLX kernels manage their own 2-CTA load splitting and synchronization.
@@ -308,11 +275,10 @@ struct Transform2CTALoads
     }
 
     // A 2-CTA TMA load is issued by both CTAs as one hardware CTA-group
-    // transaction. Mark every descriptor load producing a rank-2 MMA tile in
-    // the cooperative kernel, including rank-3 descriptors with a leading
-    // unit block dimension and A operands (K/V) that are not visited by B
-    // splitting. Rank-1 metadata loads remain ordinary per-CTA loads, matching
-    // TLX's raw M/D bulk-copy path.
+    // transaction. Mark every rank-2 descriptor load in the cooperative
+    // kernel, including A operands (K/V) that are not visited by B splitting.
+    // Rank-1 metadata loads remain ordinary per-CTA loads, matching TLX's raw
+    // M/D bulk-copy path.
     //
     // Cooperative marking is a performance choice, not a correctness
     // requirement: leaving a load unmarked keeps the pre-existing per-CTA
@@ -454,8 +420,7 @@ struct Transform2CTALoads
     auto halfResultType =
         RankedTensorType::get(newBlockShape, elemType, newEncoding);
     auto newDescLoad = tt::DescriptorLoadOp::create(
-        builder, loc, halfResultType, newDesc, newIndices,
-        descLoad.getCacheAttr(), descLoad.getEvictAttr());
+        builder, loc, halfResultType, newDesc, newIndices);
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
 
     // Both subslices replace their allocs, so build them before the first one.
@@ -515,7 +480,6 @@ struct Transform2CTALoads
     auto localAlloc = trace->localAlloc;
     auto memDescTrans = trace->memDescTrans;
     auto trans = trace->trans;
-    auto trunc = trace->trunc;
     unsigned splitDim = trace->splitDim;
 
     // Use the descriptor's original type. Host-side TMA descriptor arguments
@@ -525,20 +489,12 @@ struct Transform2CTALoads
     assert(descType && "expected descriptor load type to be captured before "
                        "2-CTA load transformation");
     auto blockShape = descType.getBlockType().getShape();
-    auto origResultType =
-        cast<RankedTensorType>(descLoad.getResult().getType());
-    auto descriptorSplitDim =
-        mapResultDimToDescriptor(descType, origResultType, splitDim);
-    if (failed(descriptorSplitDim)) {
-      LDBG("descriptor/result ranks do not have a supported unit-prefix "
-           "relationship");
-      return failure();
-    }
+    assert(blockShape.size() == 2 && "Expected 2D block shape");
     SmallVector<int64_t> newBlockShape(blockShape.begin(), blockShape.end());
-    int64_t blockN = blockShape[*descriptorSplitDim];
+    int64_t blockN = blockShape[splitDim];
     assert(blockN % 2 == 0 && "BLOCK_N must be even for 2-CTA B splitting");
     int64_t halfN = blockN / 2;
-    newBlockShape[*descriptorSplitDim] = halfN;
+    newBlockShape[splitDim] = halfN;
 
     if (halfN < 16) {
       LDBG("halfN=" << halfN << " too small, skipping");
@@ -570,13 +526,6 @@ struct Transform2CTALoads
       // and creates the CuTensorMap with the correct half-width box_dim.
       // This follows the same pattern as Data Partitioning (WSDataPartition).
       auto descVal = descLoad.getDesc();
-      // Retyping a shared host descriptor would also change its other loads.
-      if (trunc && !descVal.hasOneUse()) {
-        mma->emitError(
-            "2-CTA truncated B requires an unshared host descriptor");
-        signalPassFailure();
-        return failure();
-      }
       descVal.setType(newDescType);
       newDesc = descVal;
       // Update the function signature to match.
@@ -603,23 +552,21 @@ struct Transform2CTALoads
 
     // New N-dimension index = original + CTA offset.
     SmallVector<Value> newIndices(descLoad.getIndices());
-    newIndices[*descriptorSplitDim] = arith::AddIOp::create(
-        builder, loc, newIndices[*descriptorSplitDim], offset);
+    newIndices[splitDim] =
+        arith::AddIOp::create(builder, loc, newIndices[splitDim], offset);
 
     // --- Step 3: Create new DescriptorLoadOp with half-width result ---
+    auto origResultType =
+        cast<RankedTensorType>(descLoad.getResult().getType());
     auto origEncoding =
         cast<ttg::BlockedEncodingAttr>(origResultType.getEncoding());
-    SmallVector<int64_t> newResultShape(origResultType.getShape().begin(),
-                                        origResultType.getShape().end());
-    newResultShape[splitDim] = halfN;
     auto newEncoding =
-        getCompatibleEncoding(origEncoding, newResultShape, splitDim, ctx);
+        getCompatibleEncoding(origEncoding, newBlockShape, splitDim, ctx);
     auto halfResultType =
-        RankedTensorType::get(newResultShape, elemType, newEncoding);
+        RankedTensorType::get(newBlockShape, elemType, newEncoding);
 
     auto newDescLoad = tt::DescriptorLoadOp::create(
-        builder, loc, halfResultType, newDesc, newIndices,
-        descLoad.getCacheAttr(), descLoad.getEvictAttr());
+        builder, loc, halfResultType, newDesc, newIndices);
     // Mark as a 2-CTA B-operand load so WS passes can identify it
     // without complex value tracing through pipeline buffers.
     newDescLoad->setAttr("two_cta_b", builder.getUnitAttr());
@@ -633,27 +580,14 @@ struct Transform2CTALoads
       allocSrc = tt::TransOp::create(builder, trans.getLoc(), allocSrc,
                                      trans.getOrder());
     }
-    if (trunc) {
-      builder.setInsertionPoint(localAlloc);
-      auto srcType = cast<RankedTensorType>(allocSrc.getType());
-      auto oldResultType = cast<RankedTensorType>(trunc.getOut().getType());
-      auto truncType = RankedTensorType::get(srcType.getShape(),
-                                             oldResultType.getElementType(),
-                                             srcType.getEncoding());
-      auto newTrunc = arith::TruncFOp::create(
-          builder, trunc.getLoc(), truncType, allocSrc,
-          trunc.getRoundingmodeAttr(), trunc.getFastmathAttr());
-      allocSrc = newTrunc;
-    }
 
     auto origMemDescType = cast<ttg::MemDescType>(localAlloc.getType());
     auto allocSrcType = cast<RankedTensorType>(allocSrc.getType());
     auto newMemDescEncoding = shrinkSwizzleForShape(
         origMemDescType.getEncoding(), allocSrcType.getShape());
     auto newMemDescType = ttg::MemDescType::get(
-        allocSrcType.getShape(), allocSrcType.getElementType(),
-        newMemDescEncoding, origMemDescType.getMemorySpace(),
-        origMemDescType.getMutableMemory());
+        allocSrcType.getShape(), elemType, newMemDescEncoding,
+        origMemDescType.getMemorySpace(), origMemDescType.getMutableMemory());
 
     builder.setInsertionPoint(localAlloc);
     auto newLocalAlloc = ttg::LocalAllocOp::create(builder, localAlloc.getLoc(),
@@ -679,10 +613,7 @@ struct Transform2CTALoads
       localAlloc.erase();
     }
 
-    // Erase downstream first: a dead truncation would keep the old chain alive.
-    if (trunc && trunc.getResult().use_empty())
-      trunc.erase();
-
+    // Clean up old transpose if no other users.
     if (trans && trans.getResult().use_empty())
       trans.erase();
 
