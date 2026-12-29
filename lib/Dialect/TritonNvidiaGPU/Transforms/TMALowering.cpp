@@ -10,6 +10,7 @@
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
@@ -333,7 +334,9 @@ public:
         context);
     if (applyPatternsGreedily(m, std::move(patterns)).failed())
       signalPassFailure();
-    batchTensormapReleases(m);
+    // release/3.8.x: only under Meta autoWS.
+    if (isMetaWSEnabled(m))
+      batchTensormapReleases(m);
   }
 };
 
