@@ -48,28 +48,6 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   return flags;
 }
 
-// Returns an MMAv5 accumulator user nested in a region of the MMA's scf.for
-// (e.g. a flattened loop's epilogue tmem_load in an scf.if), or null.
-// handleOperandD treats every non-direct-child user as coming after the loop.
-static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
-  namespace ttng = triton::nvidia_gpu;
-  Operation *nestedUser = nullptr;
-  funcOp.walk([&](ttng::MMAv5OpInterface mmaOp) {
-    auto allocOp = mmaOp.getAccumulator().getDefiningOp<ttng::TMEMAllocOp>();
-    auto forOp = mmaOp->getParentOfType<scf::ForOp>();
-    if (!allocOp || !forOp)
-      return WalkResult::advance();
-    for (Operation *user : allocOp.getResult().getUsers()) {
-      if (user->getParentOp() != forOp && forOp->isProperAncestor(user)) {
-        nestedUser = user;
-        return WalkResult::interrupt();
-      }
-    }
-    return WalkResult::advance();
-  });
-  return nestedUser;
-}
-
 // specializeRegion clones a scalar producer into every task that needs its
 // result, so a side-effecting one (e.g. a scalar atomic) would run once per
 // task.
@@ -181,6 +159,8 @@ public:
   void runOnFuncOp(triton::FuncOp funcOp) {
     if (!triton::isMetaWarpSpecializedFunc(funcOp))
       return;
+    if (failed(verifyTilePrefetchDepths(funcOp)))
+      return signalPassFailure();
 
     int numWarps = mlir::triton::gpu::lookupNumWarps(funcOp);
     if (numWarps < 4) {
@@ -195,43 +175,6 @@ public:
     unsigned numWarpGroups =
         isBlackwell ? kNumWarpGroupsBlackwell : kNumWarpGroupsHopper;
 
-    // A loop that asked for warp specialization but got no partitions
-    // (PartitionSchedulingMeta skipped it) next to one that did: task-id
-    // propagation would give the skipped loop every task, so code partitioning
-    // would clone it into every partition and each side effect in it (a TMA
-    // reduce, an atomic) would run once per partition. Its ops cannot be safely
-    // placed in one partition either, since nothing orders them after the
-    // other partitions' writes. Leave the whole function unspecialized. This
-    // must run before doTaskIdPropagate, which tags the skipped loop.
-    auto hasPartitionTag = [](Operation *root) {
-      return root
-          ->walk([](Operation *op) {
-            if (op->getAttrOfType<DenseI32ArrayAttr>(kAsyncTaskIdAttrName) ||
-                op->getAttrOfType<DenseI32ArrayAttr>(
-                    triton::gpu::kPartitionAttrName))
-              return WalkResult::interrupt();
-            return WalkResult::advance();
-          })
-          .wasInterrupted();
-    };
-    if (hasPartitionTag(funcOp)) {
-      bool hasUnpartitionedWSLoop = false;
-      funcOp->walk([&](Operation *op) {
-        if (isa<scf::ForOp, scf::WhileOp>(op) &&
-            op->hasAttr(mlir::triton::kWarpSpecializeAttrName) &&
-            !hasPartitionTag(op)) {
-          hasUnpartitionedWSLoop = true;
-          return WalkResult::interrupt();
-        }
-        return WalkResult::advance();
-      });
-      if (hasUnpartitionedWSLoop) {
-        LDBG("A warp-specialize loop has no partitions while another loop in "
-             "the function does. Skipping.");
-        return bailOut(funcOp);
-      }
-    }
-
     if (failed(doTaskIdPropagate(funcOp))) {
       signalPassFailure();
       return;
@@ -239,7 +182,7 @@ public:
     dumpAfter(moduleOp, "doTaskIdPropagate");
 
     // Final eligibility gate, and the last one before the pipeline starts
-    // rewriting ops. The gate above only proves someone *asked* for warp
+    // rewriting ops. `enabled` above only proves someone *asked* for warp
     // specialization (a `tt.warp_specialize` loop marker). Whether there is
     // anything to specialize is decided by the partitions, which
     // PartitionSchedulingMeta assigns as `ttg.partition` and doTaskIdPropagate
@@ -271,14 +214,6 @@ public:
       return bailOut(funcOp);
     }
 
-    // A register-staged MMA operand is written and read asynchronously by the
-    // MMA's own partition with no barrier between them.
-    if (hasRegisterStagedMMAOperand(funcOp)) {
-      LDBG("Warp specialization does not support register-staged MMA "
-           "operands. Skipping.");
-      return bailOut(funcOp);
-    }
-
     // Code partitioning cannot yet place communication channels in both sides
     // of an IfOp. An IfOp whose complete then/else region belongs to one task
     // does not need such a channel, however, and specialization already knows
@@ -299,24 +234,6 @@ public:
     if (hasUnsupportedElse) {
       LDBG("Warp specialization only supports else blocks contained in one "
            "task. Skipping.");
-      return bailOut(funcOp);
-    }
-
-    if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {
-      nestedUser->emitWarning(
-          "meta autoWS does not support an MMA accumulator used inside a "
-          "nested region of its loop (e.g. a flattened persistent loop); "
-          "compiling without warp specialization");
-      return bailOut(funcOp);
-    }
-
-    if (Value src = findTensorChannelWithMixedConsumerTasks(funcOp)) {
-      emitWarning(
-          src.getLoc(),
-          "meta autoWS does not support a register value used by consumers "
-          "in different partitions (e.g. a bias folded into both "
-          "data-partition halves' accumulator init); compiling without warp "
-          "specialization");
       return bailOut(funcOp);
     }
 
@@ -359,16 +276,6 @@ public:
     // partition (zeroing) and the computation partition (reading) in
     // persistent kernels.
     removeRedundantTmemZeroStores(funcOp);
-
-    // createAllocChannel (inside doCodePartition) cannot represent a buffer
-    // written by more than one partition for a consumer in another one. By
-    // then the descriptor-load rewrite below has already happened and there is
-    // no way back, so detect it here, while bailing out is still clean.
-    if (hasMultipleCrossPartitionProducers(funcOp)) {
-      LDBG("Warp specialization found a buffer with multiple cross-partition "
-           "producers. Skipping.");
-      return bailOut(funcOp);
-    }
 
     if (failed(doConvertDescriptorLoadsToNVWS(funcOp))) {
       signalPassFailure();
