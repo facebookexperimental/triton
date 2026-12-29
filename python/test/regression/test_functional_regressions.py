@@ -340,3 +340,34 @@ def test_permutation_ptxas_bug(device):
     )
     ref = torch.matmul(X.float(), W.float()).to(dtype)
     torch.testing.assert_close(Out.to(torch.float32), ref.to(torch.float32), rtol=0.25, atol=0.0625)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _l2norm_bwd_kernel(y, rstd, dy, dx, T, D: tl.constexpr, BT: tl.constexpr):
+    i_t = tl.program_id(0).to(tl.int64)
+    o_t = i_t * BT + tl.arange(0, BT)
+    o_d = tl.arange(0, D)
+    m_t = o_t < T
+    m_x = m_t[:, None] & (o_d[None, :] < D)
+    b_y = tl.load(y + o_t[:, None] * D + o_d[None, :], mask=m_x, other=0.0).to(tl.float32)
+    b_rstd = tl.load(rstd + o_t, mask=m_t, other=0.0).to(tl.float32)
+    b_dy = tl.load(dy + o_t[:, None] * D + o_d[None, :], mask=m_x, other=0.0).to(tl.float32)
+    b_dx = b_dy * b_rstd[:, None] - tl.sum(b_dy * b_y, 1)[:, None] * b_y * b_rstd[:, None]
+    tl.store(dx + o_t[:, None] * D + o_d[None, :], b_dx, mask=m_x)
+
+
+@pytest.mark.parametrize("num_warps", [2, 4])
+def test_l2norm_bwd_squeezed_spilling(num_warps, device):
+    # On H100, ptxas squeezes this kernel to 32 registers and it spills; at the default register-allocation level
+    # three rows of every block came out wrong.
+    torch.manual_seed(0)
+    T, D, BT = 1000, 512, 32
+    x = torch.randn(T, D, device=device)
+    rstd = torch.rsqrt((x * x).sum(-1) + 1e-6)
+    y = x * rstd[:, None]
+    dy = torch.randn_like(y)
+    dx = torch.empty_like(y)
+    _l2norm_bwd_kernel[(triton.cdiv(T, BT), )](y, rstd, dy, dx, T, D=D, BT=BT, num_warps=num_warps, num_stages=3)
+    yd, rd, dyd = y.double(), rstd.double(), dy.double()
+    ref = dyd * rd[:, None] - (dyd * yd).sum(-1, keepdim=True) * yd * rd[:, None]
+    torch.testing.assert_close(dx.double(), ref, atol=1e-6, rtol=1e-5)
