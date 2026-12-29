@@ -24,6 +24,7 @@
 #include "MMAHelpers.h"
 #include "Utility.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Support/LLVM.h"
 
 using namespace mlir;
@@ -205,7 +206,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
                                typeConverter, rewriter, loc);
   auto dShapePerCTA = getShapePerCTA(dTensorTy);
   auto instrMNK = mmaEncoding.getInstrShape();
-  auto accSize = 2 * (instrMNK[1] / 4);
+  auto logicalAccSize = 2 * (instrMNK[1] / 4);
   unsigned M = 4 * instrMNK[0];
   unsigned N = instrMNK[1];
   unsigned K = instrMNK[2];
@@ -219,6 +220,64 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   int numRepM = ceil<unsigned>(dShapePerCTA[0], mmaSizeM);
   int numRepN = ceil<unsigned>(dShapePerCTA[1], mmaSizeN);
   int numRepK = ceil<unsigned>(aTensorTy.getShape()[1], mmaSizeK);
+  unsigned physicalN = N;
+  if (Attribute attr = op->getAttr("tlx.wgmma_valid_n")) {
+    auto validN = dyn_cast<IntegerAttr>(attr);
+    if (!validN)
+      return op->emitOpError("'tlx.wgmma_valid_n' must be an integer");
+    uint64_t width = validN.getValue().getLimitedValue();
+    if (validN.getValue().isNegative() || width == 0 || width >= N ||
+        width % 8 != 0)
+      return op->emitOpError("'tlx.wgmma_valid_n' must be a positive multiple "
+                             "of 8 smaller than the logical instruction N");
+    Type aElt = aTensorTy.getElementType();
+    const bool aInRegisters =
+        isa<RankedTensorType>(a.getType()) &&
+        isa<DotOperandEncodingAttr>(aTensorTy.getEncoding());
+    if ((!aInShared && !aInRegisters) ||
+        !isa<SharedEncodingTrait>(bTensorTy.getEncoding()) ||
+        !(aElt.isF16() || aElt.isBF16()) ||
+        aElt != bTensorTy.getElementType() ||
+        !dTensorTy.getElementType().isF32())
+      return op->emitOpError(
+          "'tlx.wgmma_valid_n' requires shared or register A, "
+          "shared B, matching f16 or bf16 types, and "
+          "f32 accumulation");
+    if (M != 64 || K != 16 || aTensorTy.getShape()[1] <= 0 ||
+        aTensorTy.getShape()[1] % 16 != 0)
+      return op->emitOpError("'tlx.wgmma_valid_n' requires m64k16 instructions "
+                             "and a positive reduction size divisible by 16");
+    if (triton::gpu::getNumCTAs(mmaEncoding) != 1 ||
+        triton::gpu::getNumCTAs(aTensorTy.getEncoding()) != 1 ||
+        triton::gpu::getNumCTAs(bTensorTy.getEncoding()) != 1)
+      return op->emitOpError("'tlx.wgmma_valid_n' requires one logical CTA");
+    if (N > 256 || mmaSizeN != N || dShapePerCTA[1] != N ||
+        bTensorTy.getShape()[1] != N)
+      return op->emitOpError("'tlx.wgmma_valid_n' requires a single N "
+                             "instruction tile with B and D at logical N");
+    physicalN = static_cast<unsigned>(width);
+  }
+  if (Attribute attr = op->getAttr("tlx.wgmma_valid_k")) {
+    auto validK = dyn_cast<IntegerAttr>(attr);
+    if (!validK)
+      return op->emitOpError("'tlx.wgmma_valid_k' must be an integer");
+    Type aElt = aTensorTy.getElementType();
+    if (K != 16 || !aInShared ||
+        !isa<SharedEncodingTrait>(bTensorTy.getEncoding()) ||
+        !(aElt.isF16() || aElt.isBF16()) || aElt != bTensorTy.getElementType())
+      return op->emitOpError("'tlx.wgmma_valid_k' requires k16 instructions "
+                             "with matching shared f16 or bf16 operands");
+    int64_t logicalK = aTensorTy.getShape()[1];
+    uint64_t width = validK.getValue().getLimitedValue();
+    if (logicalK <= 0 || logicalK % K != 0 ||
+        bTensorTy.getShape()[0] != logicalK || validK.getValue().isNegative() ||
+        width == 0 || width >= static_cast<uint64_t>(logicalK) ||
+        width % K != 0)
+      return op->emitOpError("'tlx.wgmma_valid_k' must be a positive multiple "
+                             "of 16 smaller than the aligned logical K");
+    numRepK = static_cast<int>(width / K);
+  }
+  unsigned physicalAccSize = 2 * (physicalN / 4);
   DotOpMmaSmemLoader aLoader;
   SmallVector<Value> structA;
   bool transA = false;
@@ -264,8 +323,8 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   for (int m = 0; m < numRepM; ++m) {
     for (int n = 0; n < numRepN; ++n) {
       llvm::SmallVector<Value> mmaOut =
-          loadReg(rewriter, loc, fc, (m * numRepN + n) * accSize, accSize,
-                  startSequence);
+          loadReg(rewriter, loc, fc, (m * numRepN + n) * logicalAccSize,
+                  physicalAccSize, startSequence);
       llvm::SmallVector<Type> elemTypes;
       for (Value accEl : mmaOut)
         elemTypes.push_back(accEl.getType());
@@ -337,7 +396,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
             (numLowPrecisionAcc >= maxNumImpreciseAcc || k == numRepK - 1);
         Value mmaAcc = needsPartialAccumulator ? partialAcc : d;
         mmaAcc = triton::nvgpu::WGMMAOp::create(
-            rewriter, loc, accTy, a, b, useC, mmaAcc, M, N, K, eltTypeC,
+            rewriter, loc, accTy, a, b, useC, mmaAcc, M, physicalN, K, eltTypeC,
             eltTypeA, eltTypeB, layoutA, layoutB);
         useC = tb.i1_val(1);
         if (needsPartialAccumulator)
@@ -362,6 +421,20 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
 
   if (sync)
     mmaResults = emitWait(rewriter, loc, mmaResults, 0);
+
+  if (physicalN != N) {
+    // The FP32 accumulator registers are ordered in groups of four for
+    // successive eight-column blocks. Keep the physical register prefix and
+    // restore the logical type with zero-valued padding in each M tile.
+    SmallVector<Value> paddedResults;
+    Value zero = tb.f32_val(0.0f);
+    for (int m = 0; m < numRepM; ++m) {
+      auto begin = mmaResults.begin() + m * physicalAccSize;
+      paddedResults.append(begin, begin + physicalAccSize);
+      paddedResults.append(logicalAccSize - physicalAccSize, zero);
+    }
+    mmaResults = std::move(paddedResults);
+  }
 
   SmallVector<Value> results =
       unpackAccumulator(rewriter, loc, mmaResults, dTensorTy);

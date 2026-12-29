@@ -370,6 +370,8 @@ std::vector<ttng::WarpGroupDotOp> splitRSDot(ttng::WarpGroupDotOp dotOp) {
     auto dot = ttng::WarpGroupDotOp::create(
         builder, loc, dotOp.getType(), lhss[i], rhss[i], C, useC,
         dotOp.getInputPrecision(), numImpreciseAcc, dotOp.getIsAsync());
+    if (auto width = dotOp->getAttr("tlx.wgmma_valid_n"))
+      dot->setAttr("tlx.wgmma_valid_n", width);
     dots.push_back(dot);
     C = dot.getResult();
     useC = {};

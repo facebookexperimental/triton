@@ -330,6 +330,7 @@ void init_triton_nvidia(py::module &&m) {
     return mlir::triton::moduleRequestsMetaWarpSpecialization(mod);
   });
   m.attr("USE_META_WS_ATTR_NAME") = mlir::triton::kUseMetaWSAttrName.str();
+  m.attr("supports_tlx_sm90_dot_widths") = py::bool_(true);
 
   // load dialects
   m.def("load_dialects", [](mlir::MLIRContext &context) {

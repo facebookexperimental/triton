@@ -5,6 +5,30 @@ from .utility import cuda_parse_arch
 
 
 @tl.builtin
+def dot(lhs, rhs, acc=None, *, valid_n: tl.constexpr, _semantic=None):
+    """Synchronous Hopper dot with a narrower hardware output width.
+
+    The operands and accumulator retain their logical shapes. Columns at or
+    above `valid_n` are zero in the FP32 result.
+    """
+    options = _semantic.builder.options
+    assert options.backend_name == "cuda" and cuda_parse_arch(options.arch) == 90, "tlx.dot requires SM90"
+    assert len(lhs.shape) == 2 and len(rhs.shape) == 2, "tlx.dot requires rank-2 operands"
+    m, k = (tl._unwrap_if_constexpr(dim) for dim in lhs.shape)
+    n = tl._unwrap_if_constexpr(rhs.shape[1])
+    width = tl._unwrap_if_constexpr(valid_n)
+    assert type(width) is int and 0 < width < n and width % 8 == 0, (
+        "valid_n must be a positive constexpr multiple of 8 smaller than logical N")
+    assert lhs.dtype == rhs.dtype and lhs.dtype in (tl.float16, tl.bfloat16), (
+        "tlx.dot requires matching FP16 or BF16 operands")
+    assert m % 64 == 0 and k % 16 == 0 and options.num_ctas == 1, (
+        "tlx.dot requires M divisible by 64, K divisible by 16 and a single logical CTA")
+    value = tl.dot(lhs, rhs, acc, out_dtype=tl.float32, _semantic=_semantic)
+    value.handle.set_attr("tlx.wgmma_valid_n", _semantic.builder.get_int32_attr(width))
+    return value
+
+
+@tl.builtin
 def extract_slice(source, shape, offsets, _semantic=None):
     """Extract an aligned register slice without cross-thread movement.
 
@@ -416,6 +440,9 @@ def async_dot(
     force_async: bool = False,
     input_precision=None,
     out_dtype=tl.float32,
+    *,
+    valid_n: tl.constexpr | None = None,
+    valid_k: tl.constexpr | None = None,
     _semantic=None,
 ) -> tl.tensor:
     """
@@ -438,7 +465,23 @@ def async_dot(
         D is the output tile in registers
 
     input_precision can be one of: tf32, tf32x3, ieee.
+
+    On SM90, ``valid_n`` can narrow the hardware WGMMA while retaining the
+    padded shared operand and result shapes. Columns at or above ``valid_n``
+    are zero, including when an accumulator is supplied.
+    A may be held in shared memory or registers. B must be in shared memory.
+
+    On SM90, ``valid_k`` restricts the reduction to the given prefix of K.
+    It requires matching FP16 or BF16 shared operands and an aligned logical K.
+    The shared operand shapes and pitches are preserved.
     """
+
+    valid_n = tl._unwrap_if_constexpr(valid_n)
+    valid_k = tl._unwrap_if_constexpr(valid_k)
+    if valid_n is not None or valid_k is not None:
+        width_arg = "valid_n" if valid_n is not None else "valid_k"
+        assert (_semantic.builder.options.backend_name == "cuda"
+                and cuda_parse_arch(_semantic.builder.options.arch) == 90), f"{width_arg} requires SM90"
 
     # Perform dot_precheck shared by tl.dot
     (A, B, acc_handle, input_precision, max_num_imprecise_acc,
@@ -448,6 +491,27 @@ def async_dot(
     version = 5 if cuda_compute_capability >= 100 else 3
 
     M, K, N = A.shape[0], A.shape[1], B.shape[1]
+    if valid_n is not None:
+        assert type(valid_n) is int and 0 < valid_n < N and valid_n % 8 == 0, (
+            "valid_n must be a positive constexpr multiple of 8 smaller than the logical N")
+        valid_a = isinstance(A, tl.tensor) or (
+            isinstance(A, tlx.buffered_tensor) and A.type.storage == tlx.storage_kind.smem)
+        valid_b = isinstance(B, tlx.buffered_tensor) and B.type.storage == tlx.storage_kind.smem
+        assert (valid_a and valid_b and A.dtype in (tl.float16, tl.bfloat16)
+                and A.dtype == B.dtype and ret_ty.scalar == tl.float32), (
+                    "valid_n requires shared or register A, shared B, "
+                    "matching FP16 or BF16 operands, and an FP32 accumulator")
+        assert K % 16 == 0, "valid_n requires K to be a multiple of 16"
+        assert _semantic.builder.options.num_ctas == 1 and not two_ctas, "valid_n requires a single logical CTA"
+
+    if valid_k is not None:
+        assert type(valid_k) is int and 0 < valid_k < K and valid_k % 16 == 0 and K % 16 == 0, (
+            "valid_k must be a positive constexpr multiple of 16 smaller than the aligned logical K")
+        assert (isinstance(A, tlx.buffered_tensor) and A.type.storage == tlx.storage_kind.smem
+                and isinstance(B, tlx.buffered_tensor) and B.type.storage == tlx.storage_kind.smem
+                and A.dtype in (tl.float16, tl.bfloat16) and A.dtype == B.dtype), (
+                    "valid_k requires matching shared FP16 or BF16 operands")
+
     # K is only lower-bounded: the lowering splits the K blocks across instructions,
     # so there is no maximum to enforce here.
     assert K >= 16, "K must be at least 16"
@@ -502,6 +566,10 @@ def async_dot(
             A_handle = require_dot_operand_layout(A, 0, mma_layout, _semantic.builder)
         output = _semantic.builder.create_warp_group_dot(A_handle, B_handle, acc, input_precision,
                                                          max_num_imprecise_acc, True)
+        if valid_n is not None:
+            output.set_attr("tlx.wgmma_valid_n", _semantic.builder.get_int32_attr(valid_n))
+        if valid_k is not None:
+            output.set_attr("tlx.wgmma_valid_k", _semantic.builder.get_int32_attr(valid_k))
         # Keep the result flexible without creating a strict user boundary.
         output = _semantic.builder.create_release_layout(output, relaxed=True)
         return tl.tensor(output, ret_ty)
@@ -676,16 +744,26 @@ def async_dot_scaled(
 @tl.builtin
 def async_dot_wait(
     pendings: tl.constexpr,
-    inp: tl.tensor,
+    inp,
     _semantic=None,
-) -> tl.tensor:
+):
     """
     Wait for completion of prior asynchronous dot operations.
     Each input must be the tensors corresponding to the async dot ops that we're
-    waiting on.
+    waiting on. A tuple of inputs is waited on together and returns a tuple; it
+    may include the shared-memory operands the dots read, which stay live until
+    the wait.
     """
     pendings = tl._unwrap_if_constexpr(pendings)
-    return tl.tensor(_semantic.builder.create_warp_group_dot_wait([inp.handle], pendings)[0], inp.type)
+    inputs = list(inp.values) if isinstance(inp, tl.tuple) else [inp]
+    handles = _semantic.builder.create_warp_group_dot_wait([x.handle for x in inputs], pendings)
+    outputs = []
+    for x, handle in zip(inputs, handles):
+        if isinstance(x, tlx.buffered_tensor):
+            outputs.append(tlx.buffered_tensor(handle, x.dtype, x.shape, x.type.num, x.type.storage, x.type.layout))
+        else:
+            outputs.append(tl.tensor(handle, x.type))
+    return tl.tuple(outputs) if isinstance(inp, tl.tuple) else outputs[0]
 
 
 @tl.builtin
