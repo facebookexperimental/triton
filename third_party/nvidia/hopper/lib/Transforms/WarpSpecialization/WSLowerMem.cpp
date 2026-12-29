@@ -296,18 +296,18 @@ static TwoCTAPairRank buildTwoCTAPairRank(OpBuilderWithAsyncTaskIds &builder,
   return rank;
 }
 
-Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
-                            SmallVector<ttnvws::DescriptorLoadOp> &tmaLoads,
-                            Value barrierAlloc, Value bufferIdx,
-                            Value bufferIdxExtract, Value phase,
-                            Operation *headProducer, Operation *headConsumer,
-                            Operation *headConsumerSameLevel,
-                            ArrayRef<int> additionalConsumerTaskIds,
-                            DictionaryAttr consumerWaitConstraints) {
+LogicalResult optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
+                               SmallVector<ttnvws::DescriptorLoadOp> &tmaLoads,
+                               Value barrierAlloc, Value bufferIdx,
+                               Value bufferIdxExtract, Value phase,
+                               Operation *headProducer, Operation *headConsumer,
+                               Operation *headConsumerSameLevel,
+                               ArrayRef<int> additionalConsumerTaskIds,
+                               DictionaryAttr consumerWaitConstraints) {
   // Callers group at least one load behind each fused barrier. Make the
   // precondition explicit instead of dereferencing front() blind below.
   if (tmaLoads.empty())
-    return nullptr;
+    return success();
 
   auto loc = barrierAlloc.getLoc();
 
@@ -321,9 +321,8 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
   if (!llvm::all_of(tmaLoads, [twoCTA](ttnvws::DescriptorLoadOp load) {
         return load->hasAttr(ttng::AttrTwoCTALoadName) == twoCTA;
       })) {
-    tmaLoads.front().emitError(
+    return tmaLoads.front().emitError(
         "TMA barrier fusion cannot mix cooperative and per-CTA loads");
-    return nullptr;
   }
   for (auto tmaLoad : tmaLoads) {
     bool cooperative = tmaLoad->hasAttr(ttng::AttrTwoCTALoadName);
@@ -352,7 +351,6 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
       loc, prodBarrier, sizeInBytes, expectPred);
 
   // Convert all the producers to async_tma_copy_global_to_local
-  Operation *copy = nullptr;
   for (auto tmaLoad : tmaLoads) {
     builder.setInsertionPoint(tmaLoad);
     builder.setAsyncTaskIdsFromOp(tmaLoad);
@@ -365,7 +363,6 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
             tmaBarrier, pipelineBuffer, pred);
     if (tmaLoad->hasAttr(ttng::AttrTwoCTALoadName))
       copyOp.setTwoCta(true);
-    copy = copyOp;
   }
 
   // Create a wait_barrier before the first consumer.
@@ -431,7 +428,7 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
   for (auto tmaLoad : tmaLoads)
     tmaLoad.erase();
   builder.clearLoopScheduleInfo();
-  return copy;
+  return success();
 }
 
 } // namespace mlir
