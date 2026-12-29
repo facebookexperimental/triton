@@ -69,7 +69,8 @@ def test_packed_rule_keeps_longest_sequence_parallel(query, keys, batch, kv_head
 @pytest.mark.parametrize("shuffled", [False, True])
 @pytest.mark.parametrize("window", [0, 2048])
 def test_paged_prefill_packed_runtime_graph(shuffled, window):
-    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import packed_prefill_kernel
+    # These lengths take the tuned packed kernel.
+    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma_tuned import packed_prefill_kernel
 
     torch.manual_seed(41)
     q = torch.randn((2048, 16, 64), device="cuda", dtype=torch.bfloat16)
@@ -140,9 +141,12 @@ def test_paged_prefill_packed_runtime_graph(shuffled, window):
         assert set(cache) == compiled
 
 
+@pytest.mark.parametrize("module", ["gfx1250_wmma", "gfx1250_wmma_tuned"])
 @pytest.mark.parametrize("shuffled", [False, True])
-def test_paged_prefill_runtime_capacity_reuses_binary(shuffled):
-    from triton.tlx.ops.kernels.paged_prefill.gfx1250_wmma import launch_packed
+def test_paged_prefill_runtime_capacity_reuses_binary(shuffled, module):
+    import importlib
+
+    launch_packed = importlib.import_module(f"triton.tlx.ops.kernels.paged_prefill.{module}").launch_packed
 
     binaries = []
     for sq, sk, capacity in ((769, 4097, 81), (1031, 8192, 145), (513, 2048, 49)):
@@ -415,6 +419,40 @@ def test_paged_prefill_packed_recovery_keeps_rows_distinct(shuffled, sq, sk, win
         out.fill_(float("nan"))
         _packed_call(q[0], kp, vp, out[0], cu, used, table, sq, sk, window, shuffled)
         _check(q, k, v, table, sk, window, out)
+
+
+@pytest.mark.parametrize("extreme", [False, True])
+@pytest.mark.parametrize("sq,sk", [(16384, 16384), (16384, 49183)])
+def test_paged_prefill_packed_long_prompt_tiles(extreme, sq, sk):
+    """Long global prompts, with and without a cached prefix, including their replay."""
+    q, k, v, table, _ = _inputs(1, sq, sk)
+    if extreme:
+        q.fill_(1)
+        k.fill_(16)
+        if sk % 64:
+            k[table[:, -1].long(), sk % 64:] = float("nan")
+    kp, vp = _pack_cache(k, v)
+    cu = torch.tensor([0, sq], device=q.device, dtype=torch.int32)
+    used = torch.tensor([sk], device=q.device, dtype=torch.int32)
+    out = torch.full_like(q, float("nan"))
+    _packed_call(q[0], kp, vp, out[0], cu, used, table, sq, sk, 0, True)
+    _check(q, k, v, table, sk, 0, out, full=False)
+
+
+@pytest.mark.parametrize("tuned", [False, True])
+@pytest.mark.parametrize("sq,sk,window", [(769, 2817, 0), (2049, 6146, 2048), (16384, 16384, 0), (4097, 20480, 2048)])
+def test_paged_prefill_packed_both_kernels(monkeypatch, tuned, sq, sk, window):
+    """Both packed kernels stay correct on every regime, whichever one the entry picks."""
+    from triton.tlx.ops.kernels.paged_prefill import gfx1250
+
+    monkeypatch.setattr(gfx1250, "_use_tuned", lambda *args: tuned)
+    q, k, v, table, _ = _inputs(1, sq, sk)
+    kp, vp = _pack_cache(k, v)
+    cu = torch.tensor([0, sq], device=q.device, dtype=torch.int32)
+    used = torch.tensor([sk], device=q.device, dtype=torch.int32)
+    out = torch.full_like(q, float("nan"))
+    _packed_call(q[0], kp, vp, out[0], cu, used, table, sq, sk, window, True)
+    _check(q, k, v, table, sk, window, out, full=False)
 
 
 def _inputs(batch, sq, sk, q_offset=0, kv_heads=2):
