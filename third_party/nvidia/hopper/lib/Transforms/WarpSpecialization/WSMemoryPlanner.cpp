@@ -133,15 +133,11 @@ protected:
   /// @param ctrlOp The control operation (typically a scf::ForOp)
   /// @return Interval from first instruction to the control op
   Interval<size_t> getIntervalForCtrlOp(Operation *ctrlOp) {
-    Block *body = nullptr;
-    if (auto forOp = dyn_cast<scf::ForOp>(ctrlOp))
-      body = forOp.getBody();
-    else if (auto whileOp = dyn_cast<scf::WhileOp>(ctrlOp))
-      body = whileOp.getAfterBody();
-    if (!body) {
+    auto forOp = dyn_cast<scf::ForOp>(ctrlOp);
+    if (!forOp) {
       return Interval<size_t>(0, 0);
     }
-    for (Operation &op : body->without_terminator()) {
+    for (Operation &op : forOp.getBody()->without_terminator()) {
       return Interval(operationId[&op], operationId[ctrlOp]);
     }
     return Interval(operationId[ctrlOp], operationId[ctrlOp]);
@@ -505,11 +501,15 @@ private:
     if (!alloc || !alloc.isSharedMemoryAlloc())
       return;
     auto allocType = alloc.getType();
-    int64_t numElems =
-        ttg::getAllocationElems(allocType.getEncoding(), allocType.getShape(),
-                                allocType.getAllocShape());
-    if (auto padded = ttg::getPaddedEncoding(allocType.getEncoding()))
-      numElems = padded.getPaddedSize({numElems});
+    int64_t numElems = 0;
+    if (auto paddedEnc =
+            dyn_cast<ttg::PaddedSharedEncodingAttr>(allocType.getEncoding())) {
+      SmallVector<int64_t> unpaddedShape = ttg::getShapePerCTA(allocType);
+      numElems = paddedEnc.getPaddedSize(unpaddedShape);
+    } else {
+      auto shapePerCTA = ttg::getAllocationShapePerCTA(allocType);
+      numElems = product<int64_t>(shapePerCTA);
+    }
     int64_t bytes = numElems * allocType.getElementTypeBitWidth() / 8;
 
     auto alignment = alloc.getAlignmentOrDefault();
@@ -1475,10 +1475,15 @@ static bool isSmemLiveAcrossInnerLoop(Operation *alloc,
 /// Compute the byte size for a local_alloc op.
 static unsigned getSmemAllocSizeBytes(ttg::LocalAllocOp alloc) {
   auto allocType = alloc.getType();
-  int64_t numElems = ttg::getAllocationElems(
-      allocType.getEncoding(), allocType.getShape(), allocType.getAllocShape());
-  if (auto padded = ttg::getPaddedEncoding(allocType.getEncoding()))
-    numElems = padded.getPaddedSize({numElems});
+  int64_t numElems = 0;
+  if (auto paddedEnc =
+          dyn_cast<ttg::PaddedSharedEncodingAttr>(allocType.getEncoding())) {
+    SmallVector<int64_t> unpaddedShape = ttg::getShapePerCTA(allocType);
+    numElems = paddedEnc.getPaddedSize(unpaddedShape);
+  } else {
+    auto shapePerCTA = ttg::getAllocationShapePerCTA(allocType);
+    numElems = product<int64_t>(shapePerCTA);
+  }
   return static_cast<unsigned>(numElems * allocType.getElementTypeBitWidth() /
                                8);
 }
@@ -1634,17 +1639,6 @@ static unsigned getStagingCopiesCap() {
   return n < 1 ? 0u : static_cast<unsigned>(n);
 }
 
-// Optional copy target for TMA-reduce staging. Unlike the general
-// staging cap, this may exceed the loop pipeline depth: the output reduction
-// ring is drained by TMA store waits independently of the GEMM pipeline.
-static unsigned getTmaReduceStagingCopies() {
-  auto v = triton::tools::getStrEnv("TRITON_WS_TMA_REDUCE_STAGING_COPIES");
-  if (v.empty())
-    return 0;
-  int n = std::atoi(v.c_str());
-  return n < 1 ? 0u : static_cast<unsigned>(n);
-}
-
 static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
                                         SmallVector<Channel *> &channels,
                                         triton::FuncOp funcOp,
@@ -1654,9 +1648,6 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
   // Staging-depth search axis: cap the bump target (K|S/budget still enforced).
   if (unsigned cap = getStagingCopiesCap())
     numBuffers = std::min(numBuffers, cap);
-  unsigned tmaReduceNumBuffers = numBuffers;
-  if (unsigned copies = getTmaReduceStagingCopies())
-    tmaReduceNumBuffers = copies;
   // Eligible priority tiers, in the order Phase 3.7 should try to bump them.
   static const WSBufferPriority kPhase45Order[] = {
       WSBufferPriority::P3_InnerTMAStaging, // dq \u2014 highest payoff per slot
@@ -1738,7 +1729,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
               << "the correctness floor requires " << requiredCopies;
           return;
         }
-        LDBG("Phase 3.7:   bufferId="
+        LDBG("Phase 4.5:   bufferId="
              << bufferId
              << " kept at one copy for 2CTA ordinary output staging");
         continue;
@@ -1776,8 +1767,6 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
       unsigned currentCopies = wsBuffers[indices[0]].numCopies;
       unsigned firstSize = wsBuffers[indices[0]].sizeBytes;
       unsigned firstTmaStaging = wsBuffers[indices[0]].tmaStaging;
-      unsigned targetNumBuffers =
-          firstTmaStaging == 2 ? tmaReduceNumBuffers : numBuffers;
 
       // Defensive K | S cap for same-partition (wait_group-drained) TMA
       // staging. Such staging rotates S = indices.size() subtiles through K =
@@ -1820,13 +1809,13 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
            << " groupSize=" << indices.size() << " perAllocSize=" << firstSize
            << " tmaStaging=" << firstTmaStaging << " currentCopies="
            << currentCopies << " anyCrossStage=" << anyCrossStage
-           << " \u2014 will try bumping to numBuffers=" << targetNumBuffers);
+           << " \u2014 will try bumping to numBuffers=" << numBuffers);
 
-      if (currentCopies >= targetNumBuffers) {
-        LDBG("Phase 3.7:   bufferId="
-             << bufferId << " currentCopies=" << currentCopies
-             << " already >= numBuffers=" << targetNumBuffers
-             << " \u2014 no room to bump");
+      if (currentCopies >= numBuffers) {
+        LDBG("Phase 3.7:   bufferId=" << bufferId
+                                      << " currentCopies=" << currentCopies
+                                      << " already >= numBuffers=" << numBuffers
+                                      << " \u2014 no room to bump");
         continue;
       }
 
@@ -1841,7 +1830,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
              << " — wait_group rotation may be unsafe");
 
       unsigned tryCopies = currentCopies + 1;
-      while (tryCopies <= targetNumBuffers) {
+      while (tryCopies <= numBuffers) {
         if (!reusedGroupFitsHosts(tryCopies)) {
           LDBG("Phase 3.7:     bufferId="
                << bufferId << " copies=" << tryCopies
@@ -2735,32 +2724,6 @@ static bool isFedByDescriptorLoad(Value stored) {
   });
 }
 
-static std::optional<unsigned>
-getRequestedDescriptorBufferDepth(ttg::LocalAllocOp alloc) {
-  SmallVector<Value> worklist = {alloc.getResult()};
-  DenseSet<Value> visited;
-  std::optional<unsigned> requestedDepth;
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    if (!visited.insert(value).second)
-      continue;
-    for (Operation *user : value.getUsers()) {
-      if (auto load = dyn_cast<ttnvws::DescriptorLoadOp>(user)) {
-        auto depth =
-            load->getAttrOfType<IntegerAttr>(tt::kRequestedBufferDepthAttrName);
-        if (depth)
-          requestedDepth = static_cast<unsigned>(depth.getInt());
-        continue;
-      }
-      if (user->hasTrait<OpTrait::MemDescViewTrait>())
-        for (Value result : user->getResults())
-          if (isa<ttg::MemDescType>(result.getType()))
-            worklist.push_back(result);
-    }
-  }
-  return requestedDepth;
-}
-
 static unsigned allocateSmemBuffers(
     triton::FuncOp funcOp, SmallVector<Channel *> &channels,
     unsigned numBuffers, unsigned smemBudget, bool smemCircularReuse,
@@ -2809,12 +2772,6 @@ static unsigned allocateSmemBuffers(
       buf.minCopies = copies.getInt();
       buf.isPinned = true;
       LDBG("Phase 1: WSBuffer pinned by atomic-broadcast depth: numCopies="
-           << buf.numCopies);
-    } else if (auto depth = getRequestedDescriptorBufferDepth(alloc)) {
-      buf.numCopies = *depth;
-      buf.minCopies = *depth;
-      buf.isPinned = true;
-      LDBG("Phase 1: WSBuffer pinned by operand depth: numCopies="
            << buf.numCopies);
     }
 
@@ -3958,22 +3915,6 @@ public:
       if (auto theForOp = dyn_cast<scf::ForOp>(subOp))
         if (isInnermostLoop(theForOp))
           innermostLoops.push_back(subOp);
-      // A warp-specialized CLC tile loop whose single-tile K loop folded away
-      // is the innermost loop the TMEM allocs live in.
-      if (auto whileOp = dyn_cast<scf::WhileOp>(subOp)) {
-        Block *body = whileOp.getAfterBody();
-        bool holdsMMA = llvm::any_of(body->getOperations(), [](Operation &op) {
-          return isa<ttng::MMAv5OpInterface>(op);
-        });
-        bool hasNestedLoop = false;
-        whileOp.getAfter().walk([&](Operation *op) {
-          if (isa<scf::ForOp, scf::WhileOp>(op))
-            hasNestedLoop = true;
-        });
-        if (whileOp->hasAttr(tt::kWarpSpecializeAttrName) && holdsMMA &&
-            !hasNestedLoop)
-          innermostLoops.push_back(subOp);
-      }
     });
     DenseSet<Operation *> handledAllocs;
     unsigned ctrlIdx = 0;
