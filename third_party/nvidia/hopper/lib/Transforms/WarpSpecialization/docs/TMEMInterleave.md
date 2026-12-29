@@ -81,6 +81,33 @@ themselves. They wait for a TMA store to finish reading SMEM, but do not carry
 WS barrier semantics unless they include attached barrier operands. Barrier-
 bearing token waits still block movement like other arrive-like operations.
 
+## SES Staging Waits Under CLC
+
+With `separate_epilogue_store`, the epilogue's waits on the store partition's
+staging slots share the accumulator release's ordered region, so
+`canAdvanceWSBarrier` keeps every subtile load grouped ahead of the release and
+the whole tile stays live in registers. Under a CLC tile loop that has
+`tt.separate_epilogue_store`, a load chain carrying its release may also pass:
+
+- a staging slot wait, when every buffer it guards is store staging
+  (`buffer.tmaStaging = 1`) that only the waiting partition writes and only the
+  `epilogue_store` partition, the wait's `dstTask`, reads by TMA store. That
+  partition frees a slot after TMA-storing data the writer already wrote, so
+  the wait never depends on a later MMA and cannot be blocked by the delayed
+  release.
+- an arrive on a disjoint buffer.
+
+After such a pass, a wait on another channel that the ordered-region rule
+admits is passed only if its buffers are written only by TMA loads issued
+directly in the CLC tile loop, after the operand K loop, with no `loop.stage`.
+A wait for tile i then needs at most MMA(i), which needs only releases up to
+i-2 with two accumulator buffers.
+
+The rule applies only where it relieves register pressure: the accumulator
+needs a second TMEM buffer (with one, the next tile's MMA would wait for the
+whole epilogue), and one buffer must take more than 128 registers per thread.
+`TRITON_DISABLE_SES_CLC_SINK=1` turns it off.
+
 ## No Rollback
 
 The pass applies its transformation unconditionally. It does not snapshot the
@@ -138,6 +165,10 @@ include:
 - split-load cases where each load reaches its own consumer independently
 - loads whose sinking is blocked by aliasing or barrier constraints, which must
   stay put
+
+The SES staging-wait sink is covered by `interleave_tmem_ses_clc.mlir`,
+`interleave_tmem_ses_clc_multislot.mlir` and `interleave_tmem_ses_clc_negative.mlir`,
+all on real pre-pass IR from Inductor's Blackwell persistent TMA template.
 
 After changing the C++ implementation, rebuild before testing:
 
