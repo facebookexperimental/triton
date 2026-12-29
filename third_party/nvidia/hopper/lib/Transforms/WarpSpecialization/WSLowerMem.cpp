@@ -78,6 +78,11 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   bool singleTask = getNestedAsyncTaskIds(funcOp).size() == 1;
 
   for (tt::DescriptorLoadOp load : loads) {
+    if (load.getResult().use_empty()) {
+      load.erase();
+      continue;
+    }
+
     auto tensorType = dyn_cast<RankedTensorType>(load.getType());
     if (!tensorType)
       return load.emitError("expected a ranked tensor descriptor load result");
