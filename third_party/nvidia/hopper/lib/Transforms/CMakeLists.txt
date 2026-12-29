@@ -15,7 +15,6 @@ add_triton_library(TritonGPUModuloCore
   LINK_LIBS PUBLIC
   TritonIR
   TritonGPUIR
-  TritonNvidiaGPUIR
   MLIRTransformUtils
 )
 
@@ -73,5 +72,4 @@ add_triton_library(NVHopperTransforms
   MLIRTransformUtils
   TritonGPUModuloCore
   TritonNVIDIAGPUToLLVM
-  TritonInstrumentIR
 )

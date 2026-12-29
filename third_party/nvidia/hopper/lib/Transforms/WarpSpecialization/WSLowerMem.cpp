@@ -14,6 +14,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "nvidia/include/Dialect/NVGPU/IR/Dialect.h"
 #include "nvidia/include/Dialect/NVWS/IR/Dialect.h"
 #include "triton/Analysis/Utility.h"
@@ -24,9 +25,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/Sys/GetEnv.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include <list>
-#include <optional>
 #include <unordered_set>
 
 namespace tt = mlir::triton;
@@ -71,128 +70,7 @@ static bool isValidTMADestEncoding(Attribute bufferEnc, Attribute descEnc) {
          descNvmma.getFp4Padded() == nvmma.getFp4Padded();
 }
 
-static bool isScheduleRematerialization(Operation *op) {
-  return isa<ttg::ConvertLayoutOp, tt::BroadcastOp, tt::ExpandDimsOp>(op);
-}
-
-static void eraseDeadScheduleRematerializations(Value value) {
-  SmallVector<Operation *> worklist(value.getUsers());
-  SmallVector<Operation *> candidates;
-  llvm::SmallPtrSet<Operation *, 8> visited;
-  while (!worklist.empty()) {
-    Operation *op = worklist.pop_back_val();
-    if (!isScheduleRematerialization(op))
-      continue;
-    if (!visited.insert(op).second)
-      continue;
-    candidates.push_back(op);
-    for (Value result : op->getResults())
-      llvm::append_range(worklist, result.getUsers());
-  }
-
-  bool changed = true;
-  while (changed) {
-    changed = false;
-    for (Operation *&op : llvm::reverse(candidates)) {
-      if (op && op->use_empty()) {
-        op->erase();
-        op = nullptr;
-        changed = true;
-      }
-    }
-  }
-}
-
-// Encoding to give a consumer buffer the TMA engine will write directly, or
-// nullopt when the load must not be fused into it. A buffer that already is a
-// legal TMA destination is kept as-is. One that is not may still be reusable:
-// a block-scale alloc carries a #ttg.shared_linear encoding that describes the
-// same layout as the descriptor's NVMMA one, so adopting the descriptor's
-// spelling keeps the direct TMA write and moves no data. Only when the layouts
-// genuinely differ does the load need its own landing buffer.
-static std::optional<Attribute>
-getTMAWritableEncoding(tt::DescriptorLoadOp load, RankedTensorType tensorType,
-                       ttg::MemDescType allocType, Attribute descEnc) {
-  Attribute allocEncoding = allocType.getEncoding();
-  if (isValidTMADestEncoding(allocEncoding, descEnc))
-    return allocEncoding;
-
-  // Same encoding the unfused path below would allocate.
-  Attribute loweredEnc =
-      ttng::getEncodingFromDescriptor(load, tensorType, load.getDesc());
-  auto loweredLayout = dyn_cast_or_null<ttg::LayoutEncodingTrait>(loweredEnc);
-  auto allocLayout = dyn_cast_or_null<ttg::LayoutEncodingTrait>(allocEncoding);
-  if (loweredLayout && allocLayout &&
-      ttg::areLayoutsEquivalent(allocType.getShape(), loweredLayout,
-                                allocLayout))
-    return loweredEnc;
-
-  return std::nullopt;
-}
-
-// Scope: MMAv5 operands whose shared-memory copy is written by the MMA's own
-// partition from a descriptor load or gather.
-//  - An alloc with no async task is outside the warp-specialized loop: it is
-//    written once before the partitions start, so it cannot race.
-//  - Pointer-load (tt.load) sources are not checked. A persistent MMAv5 GEMM
-//    with pointer-load operands currently fails in code partitioning
-//    (handleOperandD asserts) before it could race; revisit this check once
-//    that compiles.
-//  - Hopper warp_group_dot is not affected: WGMMAPipeline keeps a dot
-//    synchronous (warp_group_dot_wait 0) unless its shared operands are
-//    multi-buffered or loop-invariant, so a register-staged operand is never
-//    overwritten while a wgmma still reads it.
-bool hasRegisterStagedMMAOperand(triton::FuncOp funcOp) {
-  bool found = false;
-  funcOp.walk([&](ttng::MMAv5OpInterface mma) {
-    SmallVector<AsyncTaskId> mmaTasks = getAsyncTaskIds(mma);
-    for (Value operand : {mma.getA(), mma.getB()}) {
-      while (auto trans = operand.getDefiningOp<ttg::MemDescTransOp>())
-        operand = trans.getSrc();
-      auto alloc = operand.getDefiningOp<ttg::LocalAllocOp>();
-      if (!alloc || !alloc.getSrc())
-        continue;
-      if (!llvm::any_of(getAsyncTaskIds(alloc), [&](AsyncTaskId id) {
-            return llvm::is_contained(mmaTasks, id);
-          }))
-        continue;
-      Value src = alloc.getSrc();
-      while (auto cvt = src.getDefiningOp<ttg::ConvertLayoutOp>())
-        src = cvt.getSrc();
-      // A gather is never lowered to a TMA copy into its alloc, so the alloc
-      // is always filled from registers.
-      if (src.getDefiningOp<tt::DescriptorGatherOp>()) {
-        found = true;
-        return WalkResult::interrupt();
-      }
-      auto load = src.getDefiningOp<tt::DescriptorLoadOp>();
-      if (!load)
-        continue;
-      // Mirror doConvertDescriptorLoadsToNVWS: the TMA copy lands in the alloc
-      // only when the alloc is the load's sole user and a legal destination.
-      auto tensorType = dyn_cast<RankedTensorType>(load.getType());
-      Attribute descEnc =
-          cast<tt::TensorDescType>(load.getDesc().getType()).getSharedLayout();
-      bool fused = tensorType && load->hasOneUse() &&
-                   *load->user_begin() == alloc.getOperation() &&
-                   getTMAWritableEncoding(
-                       load, tensorType,
-                       cast<ttg::MemDescType>(alloc.getType()), descEnc);
-      if (!fused) {
-        found = true;
-        return WalkResult::interrupt();
-      }
-    }
-    return WalkResult::advance();
-  });
-  return found;
-}
-
 LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
-  // Schedule rematerialization can leave dead per-task clones attached to a
-  // descriptor load. Remove only dead layout-rematerialization chains before
-  // deriving the replacement local_load's consumer task IDs; whole-function
-  // DCE would also erase intentionally dead consumers in test/debug IR.
   SmallVector<tt::DescriptorLoadOp> loads;
   funcOp.walk([&](tt::DescriptorLoadOp load) { loads.push_back(load); });
   // [3.8-only] No partitions: nothing consumes NVWS loads; keep tt loads.
@@ -202,7 +80,6 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
   bool singleTask = getNestedAsyncTaskIds(funcOp).size() == 1;
 
   for (tt::DescriptorLoadOp load : loads) {
-    eraseDeadScheduleRematerializations(load.getResult());
     if (load.getResult().use_empty()) {
       load.erase();
       continue;
@@ -211,6 +88,7 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
     auto tensorType = dyn_cast<RankedTensorType>(load.getType());
     if (!tensorType)
       return load.emitError("expected a ranked tensor descriptor load result");
+
     Attribute descEnc =
         cast<tt::TensorDescType>(load.getDesc().getType()).getSharedLayout();
 
@@ -232,19 +110,9 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
     if (soleStore && !isValidTMADestEncoding(
                          soleStore.getDst().getType().getEncoding(), descEnc))
       soleStore = nullptr;
-    Attribute fusedEncoding;
-    if (soleAlloc) {
-      if (auto encoding = getTMAWritableEncoding(
-              load, tensorType, cast<ttg::MemDescType>(soleAlloc.getType()),
-              descEnc)) {
-        fusedEncoding = *encoding;
-      } else {
-        // Don't fuse. Clearing `soleAlloc` does double duty: the load falls
-        // through to its own TMA-compatible buffer below, and the alloc stays
-        // off the erase list since we no longer consume it.
-        soleAlloc = nullptr;
-      }
-    }
+    if (soleAlloc &&
+        !isValidTMADestEncoding(soleAlloc.getType().getEncoding(), descEnc))
+      soleAlloc = nullptr;
 
     OpBuilderWithAsyncTaskIds builder(load);
     builder.setInsertionPoint(load);
@@ -263,7 +131,7 @@ LogicalResult doConvertDescriptorLoadsToNVWS(triton::FuncOp funcOp) {
     } else if (soleAlloc) {
       auto oldType = cast<ttg::MemDescType>(soleAlloc.getType());
       auto bufferType = ttg::MemDescType::get(
-          oldType.getShape(), oldType.getElementType(), fusedEncoding,
+          oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
           oldType.getMemorySpace(), /*mutableMemory=*/true);
       auto newAlloc = builder.createWithAsyncTaskIds<ttg::LocalAllocOp>(
           soleAlloc.getLoc(), bufferType);
@@ -465,7 +333,8 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
                             Operation *headProducer, Operation *headConsumer,
                             Operation *headConsumerSameLevel,
                             ArrayRef<int> additionalConsumerTaskIds,
-                            DictionaryAttr consumerWaitConstraints) {
+                            DictionaryAttr consumerWaitConstraints,
+                            bool twoCTADirectWait) {
   // Callers group at least one load behind each fused barrier. Make the
   // precondition explicit instead of dereferencing front() blind below.
   if (tmaLoads.empty())
@@ -524,8 +393,7 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     auto copyOp =
         builder.createWithAsyncTaskIds<ttng::AsyncTMACopyGlobalToLocalOp>(
             tmaLoad.getLoc(), tmaLoad.getDesc(), tmaLoad.getIndices(),
-            tmaBarrier, pipelineBuffer, pred, /*multicast=*/false,
-            tmaLoad.getCache(), tmaLoad.getEvict());
+            tmaBarrier, pipelineBuffer, pred);
     if (tmaLoad->hasAttr(ttng::AttrTwoCTALoadName))
       copyOp.setTwoCta(true);
     copy = copyOp;
@@ -548,6 +416,7 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
       loc, builder.getI32Type(), phase);
   Value waitPred =
       builder.createWithAsyncTaskIds<arith::ConstantIntOp>(loc, 1, 1);
+  bool directTwoCTAWait = twoCTA && twoCTADirectWait;
   Value followerWaitPred;
   Value peerBarrier;
   // The leader's barrier already counts both CTAs' bytes, so when the leader's
@@ -559,9 +428,11 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
     TwoCTAPairRank rank = buildTwoCTAPairRank(builder, loc);
     waitPred = builder.createWithAsyncTaskIds<arith::CmpIOp>(
         loc, arith::CmpIPredicate::eq, rank.rankInPair, rank.zero);
-    followerWaitPred = builder.createWithAsyncTaskIds<arith::CmpIOp>(
-        loc, arith::CmpIPredicate::ne, rank.rankInPair, rank.zero);
-    peerBarrier = mapBarrierTo2CTAPeer(builder, loc, consBarrier, rank.ctaId);
+    if (!directTwoCTAWait) {
+      followerWaitPred = builder.createWithAsyncTaskIds<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::ne, rank.rankInPair, rank.zero);
+      peerBarrier = mapBarrierTo2CTAPeer(builder, loc, consBarrier, rank.ctaId);
+    }
   }
 
   // Create one WaitBarrierOp per consumer task ID.
@@ -569,7 +440,7 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
   builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
       loc, consBarrier, phase, waitPred, /*deps=*/ValueRange{},
       consumerWaitConstraints);
-  if (twoCTA) {
+  if (twoCTA && !directTwoCTAWait) {
     // The hardware CTA-group TMA transaction completes the leader's local
     // mbarrier. Relay that completion to the follower's corresponding local
     // barrier, then let the follower wait on it. A cluster barrier is not
@@ -595,7 +466,7 @@ Operation *optimizeTMALoads(OpBuilderWithAsyncTaskIds &builder,
         /*deps=*/ValueRange{}, consumerWaitConstraints);
     // The head consumer's relay completes the follower's barrier (one arrival
     // per phase) for every consumer; a second relay would advance it twice.
-    if (twoCTA)
+    if (twoCTA && !directTwoCTAWait)
       builder.createWithAsyncTaskIds<ttng::WaitBarrierOp>(
           loc, consBarrier, phase, followerWaitPred, /*deps=*/ValueRange{},
           consumerWaitConstraints);
