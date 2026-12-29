@@ -125,13 +125,6 @@ after these operand correctness floors. Ordinary single-group MMA operands and
 TMA-fed metadata used only by elementwise computation remain discretionary, so
 FA-backward dQ/dK/dV staging stays prioritized over their extra copies.
 
-`TRITON_WS_TMA_REDUCE_STAGING_COPIES=K` independently sets the copy target for
-TMA-reduce staging. It may exceed `num_stages`, because the output
-reduction ring is drained by TMA store waits and can overlap stores without
-increasing the operand/GEMM pipeline depth. The normal SMEM-budget and `K | S`
-safety checks still apply. Other output staging remains bounded by
-`num_stages`.
-
 Groups whose members all reuse another allocation (`isAllocated=false`) are
 bumped only when every Phase 3.6 host has enough physical capacity for the
 enlarged ring (`stagingSize × copies ≤ hostSize × hostCopies`). Their apparent
@@ -371,6 +364,15 @@ pipeliner. Barrier-free wraparound token waits are therefore materialized as
 queue-wide `wait_group(K-1)` operations before the next iteration's staging
 writers, followed by one `wait_group(0)` drain after the loop. Ordinary
 software-pipelined loops retain their loop-carried token schedule.
+
+An outermost loop that reaches the pass with a single-stage schedule (the
+epilogue partition's persistent tile loop) gets the same materialization for
+rings with K > 1, using `wait_group(min(K-1, n))` (n as below), rather than
+being promoted to two stages. Promotion would make the 1-CTA pipeliner peel
+the first tile and add loop-carried token waits that repeat the writer's
+queue-wide wait; 2-CTA epilogue loops are not expanded at all. One-slot rings
+(K == 1) stay schedule-only: materializing them measured slower on store-bound
+2-CTA GEMMs.
 
 When a planned-count wait (K > 1) moves to a later iteration of an ordinary
 pipelined loop, it sits a stage after the staging writer, so the pipeliner's
