@@ -1734,7 +1734,7 @@ static void increaseFusedEpilogueCopies(SmallVector<WSBuffer> &wsBuffers,
               << "the correctness floor requires " << requiredCopies;
           return;
         }
-        LDBG("Phase 4.5:   bufferId="
+        LDBG("Phase 3.7:   bufferId="
              << bufferId
              << " kept at one copy for 2CTA ordinary output staging");
         continue;
