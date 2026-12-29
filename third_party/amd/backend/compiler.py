@@ -19,7 +19,7 @@ from pathlib import Path
 MAX_INT_32 = 2**31 - 1
 
 # Bump for local AMD LLVM changes that affect generated kernels.
-_AMD_CODEGEN_CACHE_VERSION = 4
+_AMD_CODEGEN_CACHE_VERSION = 5
 
 
 def get_amd_codegen_path() -> str:
