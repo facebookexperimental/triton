@@ -302,6 +302,17 @@ static bool sameMemDescValue(Value lhs, Value rhs) {
   return true;
 }
 
+static Value findMemDescBase(Value value) {
+  while (Operation *def = value.getDefiningOp()) {
+    if (!isa<ttg::MemDescIndexOp, ttg::MemDescSubsliceOp,
+             ttg::MemDescReinterpretOp, ttg::MemDescTransOp,
+             ttg::MemDescReshapeOp>(def))
+      break;
+    value = def->getOperand(0);
+  }
+  return value;
+}
+
 // Only a distinct local allocation proves two memory descriptors cannot
 // overlap. A block argument does not: two memdesc arguments of the same
 // function, or two loop iter args, may both be views of one allocation.
@@ -313,8 +324,8 @@ static bool isKnownMemDescBase(Value value) {
 }
 
 static bool memDescMayAlias(Value lhs, Value rhs) {
-  Value lhsBase = mlir::getMemDescRoot(lhs);
-  Value rhsBase = mlir::getMemDescRoot(rhs);
+  Value lhsBase = findMemDescBase(lhs);
+  Value rhsBase = findMemDescBase(rhs);
   if (lhsBase == rhsBase)
     return true;
   return !(isKnownMemDescBase(lhsBase) && isKnownMemDescBase(rhsBase));
@@ -351,7 +362,7 @@ findLocalStoreWritingBuffer(scf::ForOp forOp, Value buffer, Operation *before,
     if (&op == beforeInBody)
       break;
     auto localStore = dyn_cast<ttg::LocalStoreOp>(&op);
-    if (!localStore || !schedule.contains(&op))
+    if (!localStore || !schedule.count(&op))
       continue;
     if (!memDescMayAlias(localStore.getDst(), buffer))
       continue;
@@ -484,7 +495,7 @@ findScheduledWaitBarrierBetween(Operation *producer, Operation *insertionTarget,
       Operation *candidate = &*revIt;
       if (candidate == stopOp)
         return nullptr;
-      if (isa<ttng::WaitBarrierOp>(candidate) && schedule.contains(candidate))
+      if (isa<ttng::WaitBarrierOp>(candidate) && schedule.count(candidate))
         return candidate;
     }
     return nullptr;
@@ -503,7 +514,7 @@ findScheduledWaitBarrierBetween(Operation *producer, Operation *insertionTarget,
     Operation *candidate = &*revIt;
     if (isTMAStoreLikeOp(candidate))
       return nullptr;
-    if (isa<ttng::WaitBarrierOp>(candidate) && schedule.contains(candidate))
+    if (isa<ttng::WaitBarrierOp>(candidate) && schedule.count(candidate))
       return candidate;
   }
 
@@ -692,7 +703,7 @@ void doTMAStoreWaitReorder(triton::FuncOp funcOp) {
         continue;
 
       // The defining op must be in the schedule for the LinearizedIterator.
-      if (!schedule.contains(tmaStore))
+      if (!schedule.count(tmaStore))
         continue;
 
       // Walk the linearized schedule from the TMA store, counting K
