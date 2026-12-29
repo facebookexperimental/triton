@@ -70,7 +70,49 @@ static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
   return nestedUser;
 }
 
-// Code partitioning clones a scalar producer into each consuming task.
+// True if a task outside `ids` needs the scalar `value`. Specialization clones
+// scalars into such tasks; tensors cross through a buffer instead.
+static bool isScalarNeededOutsideTasks(Value value, ArrayRef<AsyncTaskId> ids) {
+  SmallVector<Value> worklist;
+  DenseSet<Value> seen;
+  auto push = [&](Value v) {
+    Type type = v.getType();
+    if ((type.isIntOrIndexOrFloat() || isa<triton::PointerType>(type)) &&
+        seen.insert(v).second)
+      worklist.push_back(v);
+  };
+  push(value);
+  while (!worklist.empty()) {
+    for (OpOperand &use : worklist.pop_back_val().getUses()) {
+      Operation *user = use.getOwner();
+      // scf.for slots are pruned per task, so follow only the matching one.
+      auto forOp = dyn_cast<scf::ForOp>(
+          isa<scf::YieldOp>(user) ? user->getParentOp() : user);
+      if (forOp) {
+        OpOperand *init = &use;
+        if (user != forOp)
+          init = &forOp.getInitArgsMutable()[use.getOperandNumber()];
+        if (init->getOperandNumber() >= forOp.getNumControlOperands()) {
+          push(forOp.getTiedLoopRegionIterArg(init));
+          push(forOp.getTiedLoopResult(init));
+          continue;
+        }
+      }
+      // Every task that clones an scf.while or scf.if keeps what it carries.
+      if (isa<scf::YieldOp, scf::ConditionOp>(user))
+        user = user->getParentOp();
+      if (llvm::any_of(getAsyncTaskIds(user), [&](AsyncTaskId id) {
+            return !llvm::is_contained(ids, id);
+          }))
+        return true;
+      for (Value result : user->getResults())
+        push(result);
+    }
+  }
+  return false;
+}
+
+// Returns a side-effecting op that would be cloned into several tasks, or null.
 static Operation *
 findSideEffectingScalarUsedAcrossTasks(triton::FuncOp funcOp) {
   Operation *found = nullptr;
@@ -80,36 +122,17 @@ findSideEffectingScalarUsedAcrossTasks(triton::FuncOp funcOp) {
     auto effects = dyn_cast<MemoryEffectOpInterface>(op);
     bool writes = effects ? effects.hasEffect<MemoryEffects::Write>()
                           : !isMemoryEffectFree(op);
-    SmallVector<Value> worklist;
-    for (Value result : op->getResults()) {
-      Type type = result.getType();
-      if (type.isIntOrIndexOrFloat() || isa<triton::PointerType>(type))
-        worklist.push_back(result);
-    }
+    bool hasScalarResult = llvm::any_of(op->getResultTypes(), [](Type type) {
+      return type.isIntOrIndexOrFloat() || isa<triton::PointerType>(type);
+    });
     SmallVector<AsyncTaskId> ids = getAsyncTaskIds(op);
-    if (!writes || worklist.empty() || ids.empty())
+    if (!writes || !hasScalarResult || ids.empty())
       return WalkResult::advance();
-    if (ids.size() > 1) {
+    if (ids.size() > 1 || llvm::any_of(op->getResults(), [&](Value result) {
+          return isScalarNeededOutsideTasks(result, ids);
+        })) {
       found = op;
       return WalkResult::interrupt();
-    }
-    DenseSet<Value> seen(worklist.begin(), worklist.end());
-    while (!worklist.empty()) {
-      Value value = worklist.pop_back_val();
-      for (Operation *user : value.getUsers()) {
-        for (AsyncTaskId id : getAsyncTaskIds(user))
-          if (!llvm::is_contained(ids, id)) {
-            found = op;
-            return WalkResult::interrupt();
-          }
-        SmallVector<Value> next(user->getResults());
-        if (isa<scf::YieldOp>(user))
-          next.append(user->getParentOp()->result_begin(),
-                      user->getParentOp()->result_end());
-        for (Value v : next)
-          if (seen.insert(v).second)
-            worklist.push_back(v);
-      }
     }
     return WalkResult::advance();
   });
