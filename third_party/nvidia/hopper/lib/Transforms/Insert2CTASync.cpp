@@ -484,6 +484,8 @@ insertSyncBeforeMMA(ttng::MMAv5OpInterface mma, Value barrierAlloc,
       builder, loc, remoteBarType, barrierView, leaderRank);
 
   // Both CTAs arrive on leader's barrier (count=1 each, total=2).
+  if (mma->hasAttr(ttng::AttrTwoCTARegisterBName))
+    ttng::FenceAsyncSharedOp::create(builder, loc, /*bCluster=*/true);
   ttng::ArriveBarrierOp::create(builder, loc, remoteBar, /*count=*/1u);
 
   // Only leader CTA waits: pred = (ctaRank % 2 == 0).
