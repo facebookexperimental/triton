@@ -88,6 +88,7 @@ from .mma_ops import (
     async_dot,
     async_dot_scaled,
     async_dot_wait,
+    dot,
     dot_scaled,
     extract_slice,
     rematerialized_range,
