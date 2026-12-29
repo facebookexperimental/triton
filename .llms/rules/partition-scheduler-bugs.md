@@ -426,6 +426,12 @@
 - **E2E**: the fp32-A / TMA-B persistent GEMM (M=2048 N=1024 K=5248) runs at rel. err 7.0e-6 to 9.4e-6 for `num_stages` 2/3, `BLOCK_K` 64/128, dp 1/2, B pointer-loaded with a TMA store, and `merge_epilogue`, `merge_epilogue_to_computation` and `separate_epilogue_store`; the unfixed build asserts on all of them.
 - **Not covered**: with no TMA at all (B pointer-loaded and a pointer `tl.store` epilogue) PSM builds only `["gemm", "load"]` and puts the MMA and its accumulator `tmem_load` in one task, so there is no other partition to route to and `handleOperandD` still hits `"Unexpected Producer Found"`. A chain nested in an `scf.if` in the loop body is also left alone, and so is a chain the narrowing declines (e.g. the loaded value is also used outside the chain). Such chains behave as before this fix: a TMEM operand still asserts in the planner, and an SMEM ring still has no barrier. Hopper `warp_group_dot` is not covered either. Only MMAv5 ops are walked, so a pointer-loaded wgmma operand keeps its old partitioning; this is untested.
 
+### 57. CLC claim assigned to one partition is cloned into every partition → GPU hang (2026-12-29, fixed by bailing out)
+- **Symptom**: a data-partitioned CLC persistent GEMM with a single K tile and a non-zero constant accumulator init hangs at 100% utilization.
+- **Root cause**: with the K loop folded away, the `scf.while` tile loop is the innermost loop, so PSM's "assign remaining unscheduled inner-loop ops" sweep tags `clc_try_cancel_async`/`clc_read` with a computation partition. `classifyCLC` passed a single-partition fetch through, code partitioning cloned it into every partition, and each clone claimed its own tile.
+- **Fix**: `classifyCLC` rejects such a fetch, so the kernel compiles without warp specialization. Keeping it specialized needs the PSM sweep to skip the fetch.
+- **Tests**: `ws_clc_broadcast_reject_single_partition.mlir`; `test_autows_clc_single_k_tile.py`, whose `dp=2`, `init=1.0` cases hang without the fix.
+
 ## Debugging Workflow
 - `t.dump` captures IR after each WarpSpec pass (doTaskIdPropagate → doBufferAllocation → doMemoryPlanner → doCodePartition → ...)
 - IR after PartitionSchedulingMeta uses `ttg.partition = array<i32: N>` attributes (not `async_task_id`)
