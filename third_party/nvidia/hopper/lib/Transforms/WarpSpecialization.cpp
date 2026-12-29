@@ -77,26 +77,41 @@ static Operation *
 findSideEffectingScalarUsedAcrossTasks(triton::FuncOp funcOp) {
   Operation *found = nullptr;
   funcOp.walk([&](Operation *op) {
-    if (op->getNumRegions() != 0 || op->getNumResults() == 0)
+    if (op->getNumRegions() != 0)
       return WalkResult::advance();
     auto effects = dyn_cast<MemoryEffectOpInterface>(op);
     bool writes = effects ? effects.hasEffect<MemoryEffects::Write>()
                           : !isMemoryEffectFree(op);
-    if (!writes)
-      return WalkResult::advance();
-    SmallVector<AsyncTaskId> ids = getAsyncTaskIds(op);
-    if (ids.empty())
-      return WalkResult::advance();
+    SmallVector<Value> worklist;
     for (Value result : op->getResults()) {
       Type type = result.getType();
-      if (!type.isIntOrIndexOrFloat() && !isa<triton::PointerType>(type))
-        continue;
-      for (Operation *user : result.getUsers())
+      if (type.isIntOrIndexOrFloat() || isa<triton::PointerType>(type))
+        worklist.push_back(result);
+    }
+    SmallVector<AsyncTaskId> ids = getAsyncTaskIds(op);
+    if (!writes || worklist.empty() || ids.empty())
+      return WalkResult::advance();
+    if (ids.size() > 1) {
+      found = op;
+      return WalkResult::interrupt();
+    }
+    DenseSet<Value> seen(worklist.begin(), worklist.end());
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      for (Operation *user : value.getUsers()) {
         for (AsyncTaskId id : getAsyncTaskIds(user))
           if (!llvm::is_contained(ids, id)) {
             found = op;
             return WalkResult::interrupt();
           }
+        SmallVector<Value> next(user->getResults());
+        if (isa<scf::YieldOp>(user))
+          next.append(user->getParentOp()->result_begin(),
+                      user->getParentOp()->result_end());
+        for (Value v : next)
+          if (seen.insert(v).second)
+            worklist.push_back(v);
+      }
     }
     return WalkResult::advance();
   });
