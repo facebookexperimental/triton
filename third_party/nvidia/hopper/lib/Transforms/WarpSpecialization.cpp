@@ -181,6 +181,8 @@ public:
   void runOnFuncOp(triton::FuncOp funcOp) {
     if (!triton::isMetaWarpSpecializedFunc(funcOp))
       return;
+    if (failed(verifyTilePrefetchDepths(funcOp)))
+      return signalPassFailure();
 
     int numWarps = mlir::triton::gpu::lookupNumWarps(funcOp);
     if (numWarps < 4) {
@@ -396,7 +398,10 @@ public:
       dumpAfter(moduleOp, "doValidateTMAStoreAnnotations");
     }
 
-    doCodePartition(funcOp, numStages);
+    if (failed(doCodePartition(funcOp, numStages))) {
+      signalPassFailure();
+      return;
+    }
     dumpAfter(moduleOp, "doCodePartition");
 
     if (pingpongAutoWS) {
