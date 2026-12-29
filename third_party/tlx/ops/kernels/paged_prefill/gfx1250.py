@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from ..._catalog import InvalidInput
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan
 from .gfx1250_wmma import _pass
 
 
@@ -127,7 +128,7 @@ def paged_prefill_kernel(
             )
 
 
-def _launch(
+def _uniform_launch(
     q,
     k,
     v,
@@ -154,7 +155,7 @@ def _launch(
 ):
     # TDM requires aligned Q; unaligned contiguous views retain the general path.
     if fast and q.data_ptr() % 16 == 0:
-        from .gfx1250_wmma import launch as fast_launch
+        from .gfx1250_wmma import _explicit_launch as fast_launch
 
         return fast_launch(
             q,
@@ -186,42 +187,31 @@ def _launch(
     sk = sq if sk is None else sk
     # A window covering the full KV length is exactly global causal attention.
     window = 0 if window and sk <= window else window
-    return paged_prefill_kernel[(triton.cdiv(sq * group, bm), q_heads // group, b)](
-        q,
-        k,
-        v,
-        tables,
-        out,
-        sq,
-        sk,
-        k.shape[0],
-        k.shape[2],
-        tables.stride(0),
-        window,
-        bm,
-        group,
-        pipe,
-        pad,
-        split_mask,
-        reverse,
-        fixed,
-        deep,
-        num_warps=warps,
-        waves_per_eu=waves,
-        reverse_local_assignment=reverse_local_assignment,
-        enable_wmma_queuing=enable_wmma_queuing,
-        llvm_fn_attrs=llvm_fn_attrs,
+    return Launch(
+        kernel=paged_prefill_kernel,
+        grid=(triton.cdiv(sq * group, bm), q_heads // group, b),
+        args=(q, k, v, tables, out, sq, sk, k.shape[0], k.shape[2], tables.stride(0), window, bm, group, pipe, pad,
+              split_mask, reverse, fixed, deep),
+        kwargs=dict(num_warps=warps, waves_per_eu=waves, reverse_local_assignment=reverse_local_assignment,
+                    enable_wmma_queuing=enable_wmma_queuing, llvm_fn_attrs=llvm_fn_attrs),
+        buffers=_buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("tables", tables, "in"), ("out", out, "out")),
     )
 
 
-def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
-    """Return BF16 causal attention; default configurations do not autotune.
+def _paged_prefill_launch_plan(q, k, v, tables, *, kv_length=None, window=0, target=None):
+    """The one launch ``paged_prefill`` makes.
 
-    This is a uniform-length prefill API. It does not append to the KV cache.
-    Callers provide valid page IDs and cache contents, including current tokens.
+    Nothing here queries a device: ``_select_config`` is a pure function of
+    the lengths, window, batch and head count (its occupancy floors are
+    constants, not a CU count read from the part), so an explicit target
+    selects exactly the config the live call would. Q's alignment still
+    chooses between the explicit WMMA kernel and the inferred-layout one,
+    and the plan reads it off the tensor it was handed rather than assuming
+    the fresh allocation a caller usually passes.
     """
     if not all(isinstance(t, torch.Tensor) for t in (q, k, v, tables)):
         raise InvalidInput("Expected tensor inputs")
+    _check_explicit_target(target, (q, k, v, tables), arch="gfx1250")
     if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
         raise InvalidInput("Q/K/V must be BF16")
     if (q.ndim != 4 or k.ndim != 4 or q.shape[3] != 64 or k.shape[1] != 64 or k.shape[3] != 64 or k.shape[2] < 1
@@ -229,7 +219,7 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
         raise InvalidInput("Expected Q [B,S,8*KVH,64] and K/V [pages,64,KVH,64] (GQA8)")
     if not all(t.is_contiguous() for t in (q, k, v, tables)):
         raise InvalidInput("Expected contiguous tensors")
-    if any(t.device != q.device for t in (k, v, tables)) or not q.is_cuda:
+    if target is None and (any(t.device != q.device for t in (k, v, tables)) or not q.is_cuda):
         raise InvalidInput("Inputs must share one GPU")
     if min(q.shape) <= 0 or k.shape[0] <= 0 or tables.ndim != 2:
         raise InvalidInput("Expected nonempty tensors and a rank-2 page table")
@@ -243,14 +233,34 @@ def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
         raise InvalidInput("Page table must be int32")
     config = _select_config(q.shape[1], sk, window, batch=q.shape[0], kv_heads=k.shape[2])
     out = torch.empty_like(q)
-    _launch(q, k, v, tables, out, sk=sk, window=window, **config)
-    return out
+    launch = _uniform_launch(q, k, v, tables, out, sk=sk, window=window, **config)
+    return LaunchPlan((launch, ), out, launch.buffers)
 
 
-def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.125, sliding_window=0, out,
-                            max_context_len, shuffled_kv_cache=False):
-    """Packed runtime-length entry for AITER-compatible serving calls."""
-    from .gfx1250_wmma import launch_packed
+def paged_prefill(q, k, v, tables, *, kv_length=None, window=0):
+    """Return BF16 causal attention; default configurations do not autotune.
+
+    This is a uniform-length prefill API. It does not append to the KV cache.
+    Callers provide valid page IDs and cache contents, including current tokens.
+    """
+    plan = _paged_prefill_launch_plan(q, k, v, tables, kv_length=kv_length, window=window)
+    _execute(plan)
+    return plan.outputs
+
+
+def _paged_attention_prefill_launch_plan(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.125, sliding_window=0, out,
+                                         max_context_len, shuffled_kv_cache=False, target=None):
+    """The one launch ``paged_attention_prefill`` makes, or none.
+
+    The lengths stay on the device in the live call, and the plan doesn't
+    need them either: ``_select_packed`` and the grid read only the host
+    bounds (``max_q``, ``max_context_len``), the batch and the head count,
+    so nothing is copied back and nothing about a ragged batch is guessed.
+    A call with no query rows launches nothing, which the plan says plainly
+    while still carrying every buffer.
+    """
+    from .gfx1250_wmma import _packed_launch
+    _check_explicit_target(target, (q, k, v, out, cu_q, used_k, tables), arch="gfx1250")
 
     if sm_scale != 0.125 or sliding_window not in (0, 2048):
         raise InvalidInput("gfx1250 prefill supports scale 1/sqrt(64) and window 0 or 2048")
@@ -266,12 +276,24 @@ def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.
     expected = (k.shape[0], kh, 8, 64, 8) if shuffled_kv_cache else (k.shape[0], 64, kh, 64)
     if k.shape != expected or v.shape != expected or tables.shape[1] < triton.cdiv(max_context_len, 64):
         raise InvalidInput("gfx1250 prefill expects page64 caches and a page table covering max_seqlen_k")
+    buffers = _buffers(("q", q, "in"), ("k", k, "in"), ("v", v, "in"), ("tables", tables, "in"), ("out", out, "out"),
+                       ("cu_q", cu_q, "in"), ("used_k", used_k, "in"))
     if max_q == 0 or used_k.numel() == 0:
-        return out
+        return LaunchPlan((), out, buffers)
     bm, warps, waves, staged = _select_packed(max_q, max_context_len, sliding_window, batch=used_k.numel(), kv_heads=kh)
-    launch_packed(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm, shuffled=shuffled_kv_cache,
-                  warps=warps, waves=waves, staged=staged)
-    return out
+    launch = _packed_launch(q, k, v, tables, out, cu_q, used_k, max_q, window=sliding_window, bm=bm,
+                            shuffled=shuffled_kv_cache, warps=warps, waves=waves, staged=staged)
+    return LaunchPlan((launch, ), out, buffers)
+
+
+def paged_attention_prefill(q, k, v, cu_q, used_k, tables, max_q, *, sm_scale=0.125, sliding_window=0, out,
+                            max_context_len, shuffled_kv_cache=False):
+    """Packed runtime-length entry for AITER-compatible serving calls."""
+    plan = _paged_attention_prefill_launch_plan(q, k, v, cu_q, used_k, tables, max_q, sm_scale=sm_scale,
+                                                sliding_window=sliding_window, out=out, max_context_len=max_context_len,
+                                                shuffled_kv_cache=shuffled_kv_cache)
+    _execute(plan)
+    return plan.outputs
 
 
 def _select_packed(query_length, kv_length, window, *, batch=1, kv_heads=2, uniform=False):

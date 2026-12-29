@@ -7,6 +7,7 @@ would succeed.
 """
 
 import dataclasses
+import itertools
 import os
 import sys
 import unittest
@@ -16,11 +17,13 @@ from triton.language.extra.tlx.hw.target import explicit_target, target_for_devi
 from triton.tlx.ops import _catalog, InvalidInput, UnsupportedOp
 from triton.tlx.ops import (_flash_attn_launch_plan, _flash_attn_mxfp8_launch_plan, _grouped_gemm_launch_plan,
                             _mm_mxfp_launch_plan, _moe_launch_plan, _paged_attention_decode_launch_plan,
-                            _router_gemm_launch_plan)
+                            _paged_attention_prefill_launch_plan, _paged_prefill_launch_plan, _router_gemm_launch_plan)
 from triton.tlx.ops._catalog import impl_for
 from triton.tlx.ops.kernels.flash_attn.gfx1250 import _attn_fwd_tdm_pipelined_launch_plan
 from triton.tlx.ops.kernels.flash_attn_mxfp8 import gfx1250 as mxfp8
 from triton.tlx.ops.kernels.moe.gfx1250 import _moe_launch_plan as _moe_kernel_plan, pick_config as _moe_pick_config
+
+from triton.tlx.ops.kernels.paged_prefill import gfx1250 as paged, gfx1250_wmma as paged_wmma
 
 # Test inputs, not a claim about a real part: parts and partitions report
 # different CU counts, which is why explicit_target makes the caller supply one.
@@ -133,6 +136,33 @@ def _assert_declared(test, plan):
         test.assertEqual(len({id(tensor) for tensor in arguments}), len(arguments))
         test.assertEqual({id(tensor) for tensor in arguments}, {id(buffer.tensor) for buffer in launch.buffers})
         test.assertEqual(len(launch.buffers), len(arguments))
+
+
+def _paged_cache(batch, context, kv_heads=2, shuffled=False):
+    pages = (context + 63) // 64
+    pool = batch * pages + 3
+    cache = [torch.zeros((pool, 64, kv_heads, 64), dtype=torch.bfloat16) for _ in range(2)]
+    if shuffled:
+        k, v = cache
+        cache = [
+            k.reshape(pool, 64, kv_heads, 8, 8).permute(0, 2, 3, 1, 4).contiguous(),
+            v.reshape(pool, 8, 8, kv_heads, 64).permute(0, 3, 1, 4, 2).contiguous()
+        ]
+    table = torch.arange(batch * pages, dtype=torch.int32).reshape(batch, pages)
+    return *cache, table
+
+
+def _packed_prefill(q_lens=(0, 8, 65, 513, 769), ctx_lens=(0, 4097, 129, 1025, 2817), kv_heads=2, window=0,
+                    shuffled=False, used_dtype=torch.int32):
+    """The packed-prefill arguments in the public wrapper's order."""
+    q = torch.zeros((sum(q_lens), kv_heads * 8, 64), dtype=torch.bfloat16)
+    k, v, table = _paged_cache(len(q_lens), max(ctx_lens, default=0), kv_heads, shuffled)
+    cu = torch.tensor([0, *itertools.accumulate(q_lens)], dtype=torch.int32)
+    used = torch.tensor(ctx_lens, dtype=used_dtype)
+    out = torch.empty_like(q)
+    return (q, k, v, out, cu, max(q_lens, default=0), used, max(ctx_lens,
+                                                                default=0), 0.125, True, (window - 1, 0) if window else
+            (-1, -1), table, 0, None, None, None)
 
 
 class ExplicitTargetTest(unittest.TestCase):
@@ -398,6 +428,85 @@ class LaunchPlanTest(unittest.TestCase):
             _moe_launch_plan(*tensors, target=TARGET, space="full")
         return plan
 
+    def test_paged_prefill_plans_both_uniform_kernels(self):
+        # A short prompt takes the inferred-layout kernel; a full 512-row
+        # prompt takes the explicit WMMA one, from the same selector.
+        q = torch.zeros((1, 65, 16, 64), dtype=torch.bfloat16)
+        k, v, table = _paged_cache(1, 129)
+        inferred = _paged_prefill_launch_plan(q, k, v, table, target=TARGET, kv_length=129)
+        (launch, ) = inferred.launches
+        self.assertIs(launch.kernel, paged.paged_prefill_kernel)
+        self.assertEqual(launch.grid, (3, 16, 1))
+        self.assertEqual([buffer.name for buffer in inferred.buffers], ["q", "k", "v", "tables", "out"])
+        self.assertEqual([buffer.role for buffer in inferred.buffers], ["in"] * 4 + ["out"])
+        self.assertIs(inferred.outputs, launch.args[4])
+        self.assertEqual(tuple(inferred.outputs.shape), tuple(q.shape))
+
+        q = torch.zeros((1, 512, 16, 64), dtype=torch.bfloat16)
+        k, v, table = _paged_cache(1, 512)
+        explicit = _paged_prefill_launch_plan(q, k, v, table, target=TARGET)
+        (launch, ) = explicit.launches
+        self.assertIs(launch.kernel, paged_wmma.paged_prefill_kernel)
+        self.assertEqual(launch.grid, (64, 2, 1))
+        bound = dict(zip(launch.kernel.arg_names, launch.args))
+        self.assertEqual((bound["BM"], bound["GROUP"], bound["STAGED"]), (64, 8, False))
+        # Alignment is read off the tensor: an unaligned contiguous Q keeps
+        # the general path, exactly as it would live.
+        storage = torch.zeros(q.numel() + 1, dtype=q.dtype)
+        unaligned = _paged_prefill_launch_plan(storage[1:].view_as(q), k, v, table, target=TARGET)
+        self.assertIs(unaligned.launches[0].kernel, paged.paged_prefill_kernel)
+        # A windowed cached prefix shares the packed entry's wave shapes.
+        q = torch.zeros((2, 769, 32, 64), dtype=torch.bfloat16)
+        k, v, table = _paged_cache(2, 2817, kv_heads=4)
+        windowed = _paged_prefill_launch_plan(q, k, v, table, target=TARGET, kv_length=2817, window=2048)
+        (launch, ) = windowed.launches
+        bound = dict(zip(launch.kernel.arg_names, launch.args))
+        self.assertEqual((bound["WINDOW"], bound["BM"], bound["STAGED"], launch.kwargs["waves_per_eu"]),
+                         (2048, 128, True, 2))
+        with self.assertRaises(InvalidInput):
+            _paged_prefill_launch_plan(q, k, v, table, target=TARGET, space="full")
+        with self.assertRaises(InvalidInput):
+            _paged_prefill_launch_plan(q, k, v, table, target=TARGET, kv_length=100)
+        return inferred, explicit
+
+    def test_paged_attention_prefill_ragged_and_empty(self):
+        # The runtime-graph lengths from the gfx1250 tests, empty sequence
+        # included; the plan needs only the host bounds they imply.
+        args = _packed_prefill()
+        plan = _paged_attention_prefill_launch_plan(*args, target=TARGET)
+        (launch, ) = plan.launches
+        self.assertIs(launch.kernel, paged_wmma.packed_prefill_kernel)
+        self.assertEqual(launch.grid, (49, 2, 5))
+        self.assertEqual([buffer.name for buffer in plan.buffers], ["q", "k", "v", "tables", "out", "cu_q", "used_k"])
+        self.assertEqual([buffer.name for buffer in launch.buffers], [buffer.name for buffer in plan.buffers])
+        self.assertIs(plan.outputs, args[3])
+        bound = dict(zip(launch.kernel.arg_names, launch.args))
+        self.assertEqual((bound["BM"], bound["SHUFFLED"], bound["STAGED"]), (128, False, False))
+        self.assertEqual(bound["UsedK"].tolist(), [0, 4097, 129, 1025, 2817])
+        # The shuffled windowed cache stages its output.
+        shuffled = _paged_attention_prefill_launch_plan(*_packed_prefill(window=2048, shuffled=True), target=TARGET,
+                                                        shuffled_kv_cache=True)
+        bound = dict(zip(shuffled.launches[0].kernel.arg_names, shuffled.launches[0].args))
+        self.assertEqual((bound["WINDOW"], bound["SHUFFLED"], bound["STAGED"]), (2048, True, True))
+        # No query rows: no launch, but every buffer is still carried.
+        q = torch.empty((0, 16, 64), dtype=torch.bfloat16)
+        k = torch.empty((0, 64, 2, 64), dtype=torch.bfloat16)
+        empty = _paged_attention_prefill_launch_plan(q, k, torch.empty_like(k), torch.empty_like(q),
+                                                     torch.zeros(3, dtype=torch.int32), 0,
+                                                     torch.zeros(2, dtype=torch.int32), 0, 0.125, True, (-1, -1),
+                                                     torch.empty((2, 0), dtype=torch.int32), 0, None, None, None,
+                                                     target=TARGET)
+        self.assertEqual(empty.launches, ())
+        self.assertEqual(len(empty.buffers), 7)
+        # The public validation still runs: an output aliasing Q is refused,
+        # and the gfx950 entry simply has no plan.
+        with self.assertRaises(InvalidInput):
+            _paged_attention_prefill_launch_plan(args[0], args[1], args[2], args[0], *args[4:], target=TARGET)
+        gfx950 = explicit_target("gfx950", num_cus=256, lds_bytes=160 * 1024)
+        with self.assertRaises(UnsupportedOp):
+            _paged_attention_prefill_launch_plan(*args, target=gfx950)
+        return plan
+
     def test_refusals(self):
         q, k, v = _attention()
         meta = tuple(tensor.to("meta") for tensor in (q, k, v))
@@ -418,6 +527,12 @@ class LaunchPlanTest(unittest.TestCase):
         tensors, _ = _moe()
         with self.assertRaises(UnsupportedOp):
             _moe_launch_plan(*tensors, target=gfx950)
+        paged_q = torch.zeros((1, 65, 16, 64), dtype=torch.bfloat16)
+        paged_args = (paged_q, *_paged_cache(1, 129))
+        with self.assertRaises(InvalidInput):
+            _paged_prefill_launch_plan(*[t.to("meta") for t in paged_args], target=TARGET, kv_length=129)
+        with self.assertRaises(UnsupportedOp):
+            _paged_prefill_launch_plan(*paged_args, target=gfx950, kv_length=129)
 
     def _assert_plans_compile(self, plans):
         for name, plan in plans.items():
@@ -436,17 +551,8 @@ class LaunchPlanTest(unittest.TestCase):
         batched, unsplit = self.test_paged_attention_decode_packed_fp8()
         self._assert_plans_compile({"batched": batched, "unsplit": unsplit})
 
-    def test_plans_compile_for_gfx1250(self):
-        plans = {
-            "mm_mxfp": self.test_mm_mxfp(),
-            "grouped_gemm": self.test_grouped_gemm_keeps_the_matrices(),
-            "flash_attn": self.test_flash_attn_and_tutorial_launcher()[0],
-            "flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches(),
-        }
-        self._assert_plans_compile(plans)
-
     # Separate methods, not more rows above: a CPU compile per launch is the
-    # expensive part, and one method's timeout shouldn't cover six ops.
+    # expensive part, and one method's timeout shouldn't cover every op.
     def test_router_gemm_plan_compiles_for_gfx1250(self):
         for plan in self.test_router_gemm():
             for index, launch in enumerate(plan.launches):
@@ -461,6 +567,31 @@ class LaunchPlanTest(unittest.TestCase):
                 compiled = _compile(launch)
                 self.assertEqual(compiled.metadata.target.arch, "gfx1250")
                 self.assertIn("amdgpu_kernel", compiled.asm["llir"])
+
+    # One method per op here too: together these four compiles sit close
+    # enough to the timeout that running beside the newer compile tests
+    # pushes the shared method over it.
+    def test_mm_mxfp_plan_compiles_for_gfx1250(self):
+        self._assert_plans_compile({"mm_mxfp": self.test_mm_mxfp()})
+
+    def test_grouped_gemm_plan_compiles_for_gfx1250(self):
+        self._assert_plans_compile({"grouped_gemm": self.test_grouped_gemm_keeps_the_matrices()})
+
+    def test_flash_attn_plan_compiles_for_gfx1250(self):
+        self._assert_plans_compile({"flash_attn": self.test_flash_attn_and_tutorial_launcher()[0]})
+
+    def test_flash_attn_mxfp8_plan_compiles_for_gfx1250(self):
+        self._assert_plans_compile({"flash_attn_mxfp8": self.test_flash_attn_mxfp8_two_launches()})
+
+    def test_paged_plans_compile_for_gfx1250(self):
+        # Their own test: compiling every plan in one case runs into the
+        # per-test timeout in a dev build.
+        inferred, explicit = self.test_paged_prefill_plans_both_uniform_kernels()
+        self._assert_plans_compile({
+            "paged_prefill_inferred": inferred,
+            "paged_prefill": explicit,
+            "paged_attention_prefill": self.test_paged_attention_prefill_ragged_and_empty(),
+        })
 
 
 class TutorialLaunchPlanTest(unittest.TestCase):
