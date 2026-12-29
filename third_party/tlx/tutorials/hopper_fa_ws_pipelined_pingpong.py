@@ -868,11 +868,18 @@ def _attn_bwd_tlx(
             dk *= sm_scale
             tlx.async_descriptor_store_wait(0)
             if FP32_DQ:
-                # Direct BF16 epilogue store avoids FP32/BF16 SMEM dtype mismatch with zero extra SMEM.
+                # A direct store in the dK/dV dtype avoids reusing the FP32 dQ SMEM buffer with the
+                # dK/dV TMA descriptors, with no extra SMEM. Tiles are full (N_CTX % BLOCK_N == 0).
                 offs_n_ep = (global_start_n + cid_start_n + tl.arange(0, CID_BLOCK_N)).to(tl.int64)
                 offs_d_ep = tl.arange(0, HEAD_DIM).to(tl.int64)
-                tl.store(DK_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :], dk.to(tl.bfloat16))
-                tl.store(DV_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :], dv.to(tl.bfloat16))
+                tl.store(
+                    DK_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :],
+                    dk.to(DK_ptr.dtype.element_ty),
+                )
+                tl.store(
+                    DV_ptr + offs_n_ep[:, None] * HEAD_DIM + offs_d_ep[None, :],
+                    dv.to(DV_ptr.dtype.element_ty),
+                )
             else:
                 dkv_store_buf: tl.constexpr = cid * NUM_BUFFERS_DQ_STORE
                 tlx.local_store(dq_store_smem[dkv_store_buf], dk.to(tlx.dtype_of(desc_dk)))
