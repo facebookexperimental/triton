@@ -38,6 +38,8 @@ from triton.runtime.jit import constexpr_function
 
 from triton.tlx.ops.kernels.moe_mxfp.gfx950_a16w4 import _check_inputs, _word_strided
 
+from ..._launch_plan import _buffers, _execute, Launch, LaunchPlan
+
 _LOG2E = tl.constexpr(1.4426950408889634)
 _BLOCK_N = 128
 _NUM_WARPS = 4
@@ -379,17 +381,33 @@ def pick_config(T):
     return dict(BLOCK_M=64, BLOCK_K=128, NUM_BUFFERS=3, HALF_TAIL=True, stage2=dict(BLOCK_M=128, BLOCK_K=64))
 
 
-def _tile_map(split_sizes, rows_max, block_m):
+def _tile_map_launch(split_sizes, rows_max, block_m, prefix=""):
+    """The tile map and the launch that fills it, so a caller building a
+    launch plan (``moe.gfx1250``) runs the same code the live path runs.
+    ``prefix`` keeps a second map's buffer names apart from the first."""
     groups = split_sizes.numel()
     max_tiles = triton.cdiv(rows_max, block_m) + groups
     meta0 = torch.empty(max_tiles, dtype=torch.int64, device=split_sizes.device)
     meta1 = torch.empty_like(meta0)
     count = torch.empty(2, dtype=torch.int64, device=split_sizes.device)
     group_base = torch.empty(groups, dtype=torch.int32, device=split_sizes.device)
-    _tile_map_kernel[(groups, )](split_sizes, group_base, meta0, meta1, count, NUM_GROUPS=groups,
-                                 GROUP_BLOCK=triton.next_power_of_2(groups), BLOCK_M=block_m,
-                                 MAX_TILES_PER_GROUP=triton.next_power_of_2(triton.cdiv(rows_max, block_m)))
-    return meta0, meta1, count, max_tiles, group_base
+    launch = Launch(
+        kernel=_tile_map_kernel,
+        grid=(groups, ),
+        args=(split_sizes, group_base, meta0, meta1, count),
+        kwargs=dict(NUM_GROUPS=groups, GROUP_BLOCK=triton.next_power_of_2(groups), BLOCK_M=block_m,
+                    MAX_TILES_PER_GROUP=triton.next_power_of_2(triton.cdiv(rows_max, block_m))),
+        buffers=_buffers(("split_sizes", split_sizes, "in"), (prefix + "group_base", group_base, "out"),
+                         (prefix + "tile_meta0", meta0, "out"), (prefix + "tile_meta1", meta1, "out"),
+                         (prefix + "tile_count", count, "out")),
+    )
+    return (meta0, meta1, count, max_tiles, group_base), launch
+
+
+def _tile_map(split_sizes, rows_max, block_m):
+    tmap, launch = _tile_map_launch(split_sizes, rows_max, block_m)
+    _execute(LaunchPlan((launch, ), None))
+    return tmap
 
 
 def _launch(a, w, w_scale, out, store_rows, tmap, n_out, k, fuse_silu_mul, cfg):
@@ -403,15 +421,25 @@ def _launch(a, w, w_scale, out, store_rows, tmap, n_out, k, fuse_silu_mul, cfg):
                                                                                      False), num_warps=_NUM_WARPS)
 
 
-def _place_rows(x, xs, order, ids, pos, group_base, expert_start):
-    """Copy each local slot's token row of ``x`` to its expert-grouped row of ``xs`` and record the slot in ``order``."""
+def _place_rows_launch(x, xs, order, ids, pos, group_base, expert_start):
+    """The row-placement launch; its ``x`` is the tensor the kernel reads, which
+    is a contiguous copy when the caller's rows aren't unit-stride."""
     num_valid, K = xs.shape
     xg = x if x.stride(1) == 1 else x.contiguous()
     block_r = 32
-    _place_rows_kernel[(triton.cdiv(num_valid,
-                                    block_r), )](xg, xs, order, ids, pos, group_base, num_valid, expert_start,
-                                                 xg.stride(0), K=K, TOP_K=ids.shape[1], BLOCK_R=block_r,
-                                                 BLOCK_K=min(triton.next_power_of_2(K), 512), num_warps=8)
+    return Launch(
+        kernel=_place_rows_kernel,
+        grid=(triton.cdiv(num_valid, block_r), ),
+        args=(xg, xs, order, ids, pos, group_base, num_valid, expert_start, xg.stride(0)),
+        kwargs=dict(K=K, TOP_K=ids.shape[1], BLOCK_R=block_r, BLOCK_K=min(triton.next_power_of_2(K), 512), num_warps=8),
+        buffers=_buffers(("x", xg, "in"), ("xs", xs, "out"), ("order", order, "out"), ("topk_ids", ids, "in"),
+                         ("pos", pos, "in"), ("group_base", group_base, "in")),
+    )
+
+
+def _place_rows(x, xs, order, ids, pos, group_base, expert_start):
+    """Copy each local slot's token row of ``x`` to its expert-grouped row of ``xs`` and record the slot in ``order``."""
+    _execute(LaunchPlan((_place_rows_launch(x, xs, order, ids, pos, group_base, expert_start), ), None))
 
 
 def _check_post_norm(op, post_norm_weight, H, device):
@@ -421,15 +449,33 @@ def _check_post_norm(op, post_norm_weight, H, device):
         raise ValueError(f"{op}: post_norm_weight must be a floating-point tensor of shape ({H},) on {device}")
 
 
-def _finalize(y, topk_weights, ids, out, expert_start, num_local, post_norm_weight, post_norm_eps, post_norm_gain):
-    """out[t] = sum over token t's local slots of routing weight * post_norm(y[slot]), y being [T * topk, H]."""
+def _finalize_launch(y, topk_weights, ids, out, expert_start, num_local, post_norm_weight, post_norm_eps,
+                     post_norm_gain):
+    """The finalize launch. The tensors in it are the ones the kernel reads:
+    the routing weights as fp32 and a contiguous post-norm weight, copies
+    where the caller's weren't. Without a post-norm the weight argument is a
+    one-element tensor the kernel never reads, rather than ``out`` a second
+    time, so the launch gives every tensor one role."""
     T, topk = ids.shape
     H = out.shape[1]
     has_norm = post_norm_weight is not None
-    _finalize_kernel[(T, )](y, post_norm_weight.contiguous() if has_norm else out,
-                            topk_weights.to(torch.float32).contiguous(), ids, out, H, expert_start, num_local,
-                            float(post_norm_eps), float(post_norm_gain), TOP_K=topk, HAS_NORM=has_norm,
-                            BLOCK_H=triton.next_power_of_2(H), num_warps=8)
+    weight = (post_norm_weight.contiguous() if has_norm else torch.zeros(1, dtype=out.dtype, device=out.device))
+    scores = topk_weights.to(torch.float32).contiguous()
+    return Launch(
+        kernel=_finalize_kernel,
+        grid=(T, ),
+        args=(y, weight, scores, ids, out, H, expert_start, num_local, float(post_norm_eps), float(post_norm_gain)),
+        kwargs=dict(TOP_K=topk, HAS_NORM=has_norm, BLOCK_H=triton.next_power_of_2(H), num_warps=8),
+        buffers=_buffers(("y", y, "in"), ("post_norm_weight", weight, "in"), ("topk_weights", scores, "in"),
+                         ("topk_ids", ids, "in"), ("out", out, "out")),
+    )
+
+
+def _finalize(y, topk_weights, ids, out, expert_start, num_local, post_norm_weight, post_norm_eps, post_norm_gain):
+    """out[t] = sum over token t's local slots of routing weight * post_norm(y[slot]), y being [T * topk, H]."""
+    _execute(
+        LaunchPlan((_finalize_launch(y, topk_weights, ids, out, expert_start, num_local, post_norm_weight,
+                                     post_norm_eps, post_norm_gain), ), None))
 
 
 def moe_mxfp4_a16w4(x, topk_weights, topk_ids, w13, w13_scale, w2, w2_scale, expert_start=0, post_norm_weight=None,

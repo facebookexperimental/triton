@@ -46,9 +46,10 @@ def _muse_spark_open_tp4(tokens: int) -> MoeShape:
 
 # Decode, and the short tail chunk of a chunked prefill.
 GFX1250_1 = FocusSuite(name="gfx1250_1", op="moe", shapes=tuple(_muse_spark_open_tp4(t) for t in (4, 40)))
-# Prefill chunks, one per tile tier of gfx1250.pick_config.
+# Prefill chunks spanning every remaining tile tier of gfx1250.pick_config; 512 is the
+# BLOCK_M=32 tier, which no other shape here reaches.
 GFX1250_2 = FocusSuite(name="gfx1250_2", op="moe",
-                       shapes=tuple(_muse_spark_open_tp4(t) for t in (1024, 2048, 4096, 8192)))
+                       shapes=tuple(_muse_spark_open_tp4(t) for t in (512, 1024, 2048, 4096, 8192)))
 GFX1250_ALL = FocusSuite(name="gfx1250_all", op="moe", includes=("gfx1250_1", "gfx1250_2"))
 
 FOCUS_SUITES = (GFX950_1, GFX950_2, GFX950_ALL, GFX1250_1, GFX1250_2, GFX1250_ALL)

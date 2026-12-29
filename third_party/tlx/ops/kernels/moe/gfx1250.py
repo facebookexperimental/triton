@@ -31,11 +31,13 @@ import triton.language.extra.tlx as tlx
 
 from triton.tlx.ops.kernels.moe_mxfp.gfx1250 import (
     _check_post_norm,
-    _finalize,
-    _place_rows,
+    _finalize_launch,
+    _place_rows_launch,
     _route_count_kernel,
-    _tile_map,
+    _tile_map_launch,
 )
+
+from ..._launch_plan import _buffers, _check_explicit_target, _execute, Launch, LaunchPlan, PlanBuffer
 
 _NUM_WARPS = 4
 _SUBTILE_K = 32
@@ -257,16 +259,28 @@ def _fit(cfg, k, n):
     return dict(cfg, BLOCK_K=bk, BLOCK_N=bn, NUM_BUFFERS=max(1, min(cfg["NUM_BUFFERS"], k // bk)))
 
 
-def _launch(a, w, out, store_rows, tmap, n_out, k, fuse_silu_mul, cfg):
+def _grouped_launch(a, w, out, order, tmap, n_out, k, fuse_silu_mul, cfg, *, names, prefix="", store_rows=False):
+    """One grouped expert GEMM launch over a tile map.
+
+    ``order`` is the store-rows argument in both stages. Stage 1 doesn't read
+    it (``STORE_ROWS`` is false), and passing the routing order rather than
+    the tile count a second time gives every tensor in the launch one role.
+    """
     meta0, meta1, count, max_tiles = tmap[:4]
     grid = (max_tiles * (n_out // cfg["BLOCK_N"]), )
     extra = {"waves_per_eu": cfg["waves_per_eu"]} if cfg.get("waves_per_eu", 0) else {}
-    _bf16_grouped_kernel[grid](a, w, out, store_rows if store_rows is not None else count, meta0, meta1, count, n_out,
-                               w.stride(0), K=k, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
-                               NUM_BUFFERS=cfg["NUM_BUFFERS"], FUSE_SILU_MUL=fuse_silu_mul, STORE_ROWS=store_rows
-                               is not None, HALF_TAIL=cfg.get("HALF_TAIL",
-                                                              False), QUARTER_TAIL=cfg.get("QUARTER_TAIL", False),
-                               SUB=_SUBTILE_K, num_warps=_NUM_WARPS, enable_wmma_queuing=True, **extra)
+    return Launch(
+        kernel=_bf16_grouped_kernel,
+        grid=grid,
+        args=(a, w, out, order, meta0, meta1, count, n_out, w.stride(0)),
+        kwargs=dict(K=k, BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
+                    NUM_BUFFERS=cfg["NUM_BUFFERS"], FUSE_SILU_MUL=fuse_silu_mul, STORE_ROWS=store_rows,
+                    HALF_TAIL=cfg.get("HALF_TAIL", False), QUARTER_TAIL=cfg.get("QUARTER_TAIL", False), SUB=_SUBTILE_K,
+                    num_warps=_NUM_WARPS, enable_wmma_queuing=True, **extra),
+        buffers=_buffers((names[0], a, "in"), (names[1], w, "in"), (names[2], out, "out"), ("order", order, "in"),
+                         (prefix + "tile_meta0", meta0, "in"), (prefix + "tile_meta1", meta1, "in"),
+                         (prefix + "tile_count", count, "in")),
+    )
 
 
 def _check_inputs(x, topk_weights, topk_ids, w13, w2):
@@ -286,11 +300,26 @@ def _check_inputs(x, topk_weights, topk_ids, w13, w2):
             raise ValueError(f"moe: {name} is TDM-loaded; its base and expert stride must be multiples of 16 bytes")
 
 
-def moe(x, topk_weights, topk_ids, w13, w2, expert_start=0, post_norm_weight=None, post_norm_eps=1e-6,
-        post_norm_gain=0.0, out=None, cfg=None):
-    """BF16 x [T, K] through the local experts [expert_start, expert_start + E) with BF16 w13 [E, 2I, K] and w2
-    [E, H, I]. Returns BF16 [T, H]: the routing-weighted sum of the (optionally post-normed) local expert outputs;
-    slots routed elsewhere contribute nothing. ``cfg`` overrides ``pick_config``."""
+def _moe_launch_plan(x, topk_weights, topk_ids, w13, w2, expert_start=0, post_norm_weight=None, post_norm_eps=1e-6,
+                     post_norm_gain=0.0, out=None, cfg=None, *, target=None):
+    """The launches ``moe`` makes, in order: route count, tile map, row
+    placement, the two grouped expert GEMMs (with a second tile map when the
+    stages' ``BLOCK_M`` differ), and the finalize.
+
+    Routing never reads device values on the host, which is also what makes
+    the call plannable: every grid and tile comes from the shapes, the tile
+    maps are sized for every slot being local, and ``pick_config`` reads the
+    token count alone, so an explicit target's CU count changes nothing.
+    The routing metadata itself -- counts, positions, tile maps, row order --
+    is device output, so a plan carries those buffers as the launcher
+    allocated them (the counts zeroed, the rest empty) and a caller recording
+    standalone kernels has to supply a valid routing layout for them. The
+    inputs in the plan are the tensors the kernels read, which are copies where the caller's weren't contiguous or fp32. ``y`` reuses the
+    dead ``xs`` storage when ``H <= K``, and the plan names both views,
+    because each launch sees one of them. No tokens launches nothing, and
+    the plan still carries the output it allocated.
+    """
+    _check_explicit_target(target, (x, topk_weights, topk_ids, w13, w2, post_norm_weight, out), arch="gfx1250")
     _check_inputs(x, topk_weights, topk_ids, w13, w2)
     T, K = x.shape
     E, two_i, _ = w13.shape
@@ -303,7 +332,11 @@ def moe(x, topk_weights, topk_ids, w13, w2, expert_start=0, post_norm_weight=Non
     if out is None:
         out = torch.empty((T, H), dtype=torch.bfloat16, device=dev)
     if T == 0:
-        return out
+        buffers = _buffers(("x", x, "in"), ("topk_weights", topk_weights, "in"), ("topk_ids", topk_ids, "in"),
+                           ("w13", w13, "in"), ("w2", w2, "in"))
+        if post_norm_weight is not None:
+            buffers = (*buffers, *_buffers(("post_norm_weight", post_norm_weight, "in")))
+        return LaunchPlan((), out, (*buffers, *_buffers(("out", out, "out"))))
     cfg = cfg or pick_config(T)
     cfg2 = _fit(dict(cfg, **cfg.get("stage2", {})), I, H)
     cfg = _fit(cfg, K, I)
@@ -315,21 +348,66 @@ def moe(x, topk_weights, topk_ids, w13, w2, expert_start=0, post_norm_weight=Non
         if size // c["BLOCK_K"] < c["NUM_BUFFERS"]:
             raise ValueError(f"moe: {dim}={size} is shorter than the TDM ring ({c['NUM_BUFFERS']} x {c['BLOCK_K']})")
 
+    launches = []
     ids = topk_ids.contiguous()
     pos = torch.empty(num_valid, dtype=torch.int32, device=dev)
     split_sizes = torch.zeros(E, dtype=torch.int32, device=dev)
     block = 1024
-    _route_count_kernel[(triton.cdiv(num_valid, block), )](ids, pos, split_sizes, num_valid, expert_start, E=E,
-                                                           BLOCK=block, num_warps=4)
-    tmap = _tile_map(split_sizes, num_valid, cfg["BLOCK_M"])
+    # split_sizes is zeroed here and atomically accumulated by the kernel, so
+    # this launch produces it rather than reading a caller's counts.
+    launches.append(
+        Launch(
+            kernel=_route_count_kernel,
+            grid=(triton.cdiv(num_valid, block), ),
+            args=(ids, pos, split_sizes, num_valid, expert_start),
+            kwargs=dict(E=E, BLOCK=block, num_warps=4),
+            buffers=_buffers(("topk_ids", ids, "in"), ("pos", pos, "out"), ("split_sizes", split_sizes, "out")),
+        ))
+    tmap, launch = _tile_map_launch(split_sizes, num_valid, cfg["BLOCK_M"])
+    launches.append(launch)
+    intermediates = [
+        buffer._replace(role="intermediate")
+        for buffer in _buffers(("pos", pos, "out"), ("split_sizes", split_sizes, "out"))
+    ]
+    intermediates.extend(buffer._replace(role="intermediate") for buffer in launch.buffers[1:])
     order = torch.empty(num_valid, dtype=torch.int64, device=dev)
     xs = _alloc((num_valid, K), torch.bfloat16, dev)
-    _place_rows(x, xs, order, ids, pos, tmap[4], expert_start)
+    place = _place_rows_launch(x, xs, order, ids, pos, tmap[4], expert_start)
+    launches.append(place)
     inter = _alloc((num_valid, I), torch.bfloat16, dev)
-    _launch(xs, w13, inter, None, tmap, I, K, True, cfg)
+    launches.append(_grouped_launch(xs, w13, inter, order, tmap, I, K, True, cfg, names=("xs", "w13", "inter")))
     # xs is dead after stage 1.
     y = xs.view(-1)[:num_valid * H].view(num_valid, H) if H <= K else _alloc((num_valid, H), torch.bfloat16, dev)
-    tmap2 = tmap if cfg2["BLOCK_M"] == cfg["BLOCK_M"] else _tile_map(split_sizes, num_valid, cfg2["BLOCK_M"])
-    _launch(inter, w2, y, order, tmap2, H, I, False, cfg2)
-    _finalize(y, topk_weights, ids, out, expert_start, E, post_norm_weight, post_norm_eps, post_norm_gain)
-    return out
+    intermediates.extend(
+        PlanBuffer(name, tensor, "intermediate")
+        for name, tensor in (("order", order), ("xs", xs), ("inter", inter), ("y", y)))
+    prefix2 = ""
+    tmap2 = tmap
+    if cfg2["BLOCK_M"] != cfg["BLOCK_M"]:
+        prefix2 = "stage2_"
+        tmap2, launch = _tile_map_launch(split_sizes, num_valid, cfg2["BLOCK_M"], prefix2)
+        launches.append(launch)
+        intermediates.extend(buffer._replace(role="intermediate") for buffer in launch.buffers[1:])
+    launches.append(
+        _grouped_launch(inter, w2, y, order, tmap2, H, I, False, cfg2, names=("inter", "w2", "y"), prefix=prefix2,
+                        store_rows=True))
+    finalize = _finalize_launch(y, topk_weights, ids, out, expert_start, E, post_norm_weight, post_norm_eps,
+                                post_norm_gain)
+    launches.append(finalize)
+    inputs = _buffers(("x", place.args[0], "in"), ("topk_weights", finalize.args[2], "in"), ("topk_ids", ids, "in"),
+                      ("w13", w13, "in"), ("w2", w2, "in"))
+    norm_role = "in" if post_norm_weight is not None else "intermediate"
+    buffers = (*inputs, PlanBuffer("post_norm_weight", finalize.args[1], norm_role), *intermediates, *_buffers(
+        ("out", out, "out")))
+    return LaunchPlan(tuple(launches), out, buffers)
+
+
+def moe(x, topk_weights, topk_ids, w13, w2, expert_start=0, post_norm_weight=None, post_norm_eps=1e-6,
+        post_norm_gain=0.0, out=None, cfg=None):
+    """BF16 x [T, K] through the local experts [expert_start, expert_start + E) with BF16 w13 [E, 2I, K] and w2
+    [E, H, I]. Returns BF16 [T, H]: the routing-weighted sum of the (optionally post-normed) local expert outputs;
+    slots routed elsewhere contribute nothing. ``cfg`` overrides ``pick_config``."""
+    plan = _moe_launch_plan(x, topk_weights, topk_ids, w13, w2, expert_start, post_norm_weight, post_norm_eps,
+                            post_norm_gain, out, cfg)
+    _execute(plan)
+    return plan.outputs
