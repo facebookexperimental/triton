@@ -455,14 +455,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // registers; the data-partition mechanics are identical for tc_gen5_mma.)
   // DATAPART-LABEL: @while_clc_data_partition
   // DATAPART: scf.while
-  // The CLC advance (loop-carried valid producer, task 0) is left intact. It
-  // carries no partition id, so it now precedes the per-partition chains.
-  // DATAPART: ttng.clc_advance
   // The two consumer warp groups each get an M/2 = 64 slice of the accumulator,
   // each slice's load emitted with its own dot.
   // DATAPART: tt.load {{.*}} : tensor<64x64x!tt.ptr<f16>
   // DATAPART: ttng.warp_group_dot {{.*}} -> tensor<64x256xf32
   // DATAPART: tt.load {{.*}} : tensor<64x64x!tt.ptr<f16>
+  // The CLC advance (task 0) has side effects, so it stays after the loads.
+  // DATAPART: ttng.clc_advance
   // DATAPART: ttng.warp_group_dot {{.*}} -> tensor<64x256xf32
   tt.func public @while_clc_data_partition(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %out: !tt.ptr<f32>) {
     %true = arith.constant {async_task_id = array<i32: 0, 1, 2>} true
