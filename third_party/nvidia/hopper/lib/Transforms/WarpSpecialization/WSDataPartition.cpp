@@ -189,9 +189,6 @@ struct DataPartitionScheme {
   // Function arguments (TensorDescType) that need their block type sliced.
   // Maps argument index -> partition dimension (in descriptor space).
   DenseMap<unsigned, unsigned> funcArgPartitionDims;
-  // Reductions over the partitioned dim with tensor results. Each partition
-  // reduces its own slice, and the partial results are combined after slicing.
-  SetVector<Operation *> crossPartitionReduces;
 
   // op with noOpPartitionDim will be duplicated instead of partitioned.
   // Use -2 to avoid conflict with Empty/Tombstone value.
@@ -209,8 +206,6 @@ struct DataPartitionScheme {
       rematerializedOps.insert(op);
     for (auto op : other.opsToSkip)
       opsToSkip.insert(op);
-    for (auto op : other.crossPartitionReduces)
-      crossPartitionReduces.insert(op);
     for (auto &[argIndex, dim] : other.funcArgPartitionDims) {
       auto it = funcArgPartitionDims.find(argIndex);
       assert((it == funcArgPartitionDims.end() || it->second == dim) &&
@@ -583,93 +578,12 @@ static bool shapedResultsCanRepresentDim(Operation *op, unsigned dim) {
   return true;
 }
 
-// Whether the partial results of reduceOp over each partition's slice can be
-// combined with its combiner applied elementwise.
-static bool canCombineAcrossPartitions(ReduceOp reduceOp) {
-  if (reduceOp.hasDefinedOrdering()) {
-    reduceOp.emitRemark("skipping data partitioning: combining per-partition "
-                        "results of a reduction over the partitioned dim "
-                        "would change its reduction_ordering");
-    return false;
-  }
-  for (Operation &op : reduceOp.getCombineOp().front().without_terminator()) {
-    if (op.getNumRegions() != 0 || !op.hasTrait<OpTrait::Elementwise>()) {
-      reduceOp.emitRemark("skipping data partitioning: cannot combine "
-                          "per-partition results of a reduction over the "
-                          "partitioned dim with a non-elementwise combiner");
-      return false;
-    }
-  }
-  return true;
-}
-
 static bool getBackwardSliceToPartition(Value v,
                                         DataPartitionScheme &partitionScheme,
-                                        unsigned currentDim,
-                                        bool partitionDependentScalar = false) {
+                                        unsigned currentDim) {
   assert(partitionScheme.isValidPartitionDim(currentDim) && "invalid dim");
-  bool isScalar = getShape(v).empty() && !isa<AsyncTokenType>(v.getType());
-  if (partitionDependentScalar && isScalar) {
-    Operation *op = v.getDefiningOp();
-    if (!op) {
-      // A scalar with no defining op is a block argument. A function argument
-      // is uniform across partitions, so sharing it is correct and sliceOp
-      // leaves it alone. Any other region argument (a loop iter-arg, or an
-      // scf.if / scf.while carried value) may hold a partition-dependent value
-      // this walk cannot see, and sliceOp would slice its whole parent region
-      // even though the walk never registered it. Reject the trial instead of
-      // letting the analysis and the rewrite disagree.
-      auto blockArg = cast<BlockArgument>(v);
-      return isa<triton::FuncOp>(blockArg.getOwner()->getParentOp());
-    }
-    if (!partitionScheme.ops.insert(op)) {
-      if (!isControlFlowOp(op) &&
-          partitionScheme.opPartitionDims[op] != currentDim)
-        return false;
-      return true;
-    }
-    partitionScheme.opPartitionDims[op] = currentDim;
-    if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
-      if (reduceOp.getAxis() != currentDim)
-        return false;
-      // currentDim is the axis being reduced, so it already indexes the
-      // operands' own logical shape and needs no remapping here. Producers
-      // that do move the partition dim (ExpandDimsOp, TransOp, ReshapeOp) are
-      // remapped by the shaped walk below, which the operands enter because
-      // they are tensors rather than scalars.
-      for (Value operand : reduceOp.getOperands()) {
-        assert(getShape(operand).size() > currentDim &&
-               "reduce operand must carry the partitioned dim");
-        if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim))
-          return false;
-      }
-      return true;
-    }
-    if (!op->hasTrait<OpTrait::Elementwise>() && !isa<arith::ConstantOp>(op))
-      return false;
-    for (Value operand : op->getOperands()) {
-      bool operandIsScalar =
-          getShape(operand).empty() && !isa<AsyncTokenType>(operand.getType());
-      if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim,
-                                       operandIsScalar))
-        return false;
-    }
-    return true;
-  }
   if (!needToSlice(v, currentDim, partitionScheme.numPartitions))
     return true;
-  if (auto reduceOp = v.getDefiningOp<ReduceOp>()) {
-    // A reduce's partition dim is recorded in its operands' shape.
-    unsigned operandDim =
-        currentDim + (reduceOp.getAxis() <= currentDim ? 1 : 0);
-    if (!partitionScheme.ops.insert(reduceOp))
-      return partitionScheme.opPartitionDims[reduceOp] == operandDim;
-    partitionScheme.opPartitionDims[reduceOp] = operandDim;
-    for (Value operand : reduceOp.getOperands())
-      if (!getBackwardSliceToPartition(operand, partitionScheme, operandDim))
-        return false;
-    return true;
-  }
   if (auto op = v.getDefiningOp()) {
     // Check dim compatibility
     if (!partitionScheme.ops.insert(op)) {
@@ -764,11 +678,6 @@ static bool getBackwardSliceToPartition(Value v,
         partitionScheme.opPartitionDims[storeOp] = currentDim;
         if (!getBackwardSliceToPartition(storeOp.getSrc(), partitionScheme,
                                          currentDim))
-          return false;
-        if (!storeOp.getPred().getDefiningOp<arith::ConstantOp>() &&
-            !getBackwardSliceToPartition(storeOp.getPred(), partitionScheme,
-                                         currentDim,
-                                         /*partitionDependentScalar=*/true))
           return false;
       }
     } else if (op->hasTrait<OpTrait::Elementwise>() ||
@@ -980,38 +889,7 @@ static bool getForwardSliceToPartition(Value v,
       currentDim = *dstDim;
     }
 
-    // A reduce records the partition dim of its operands; its results lose
-    // the reduced axis.
-    auto reduceOp = dyn_cast<ReduceOp>(depOp);
-    bool reduceDropsDimBefore =
-        reduceOp && currentDim != DataPartitionScheme::noOpPartitionDim &&
-        reduceOp.getAxis() < currentDim;
-    if (reduceOp && currentDim != DataPartitionScheme::noOpPartitionDim) {
-      if (reduceOp.getAxis() == currentDim &&
-          !getShape(reduceOp->getResult(0)).empty()) {
-        // Users see the combined result, so the walk stops here.
-        if (!canCombineAcrossPartitions(reduceOp)) {
-          partitionScheme.skipPartitioning = true;
-          return false;
-        }
-        if (!partitionScheme.ops.insert(depOp)) {
-          if (partitionScheme.opPartitionDims[depOp] != currentDim)
-            return false;
-          continue;
-        }
-        partitionScheme.opPartitionDims[depOp] = currentDim;
-        partitionScheme.crossPartitionReduces.insert(depOp);
-        // Sibling operands (e.g. the indices of an argmax) are sliced too.
-        for (Value operand : reduceOp.getOperands())
-          if (!getBackwardSliceToPartition(operand, partitionScheme,
-                                           currentDim))
-            return false;
-        continue;
-      }
-    }
-
-    if (!shapedResultsCanRepresentDim(
-            depOp, currentDim - (reduceDropsDimBefore ? 1 : 0)))
+    if (!shapedResultsCanRepresentDim(depOp, currentDim))
       return false;
 
     // Check dim compatibility
@@ -1094,9 +972,9 @@ static bool getForwardSliceToPartition(Value v,
       }
     }
 
-    unsigned resultDim = currentDim - (reduceDropsDimBefore ? 1 : 0);
     for (Value result : depOp->getResults())
-      if (!getForwardSliceToPartition(result, partitionScheme, resultDim, seen))
+      if (!getForwardSliceToPartition(result, partitionScheme, currentDim,
+                                      seen))
         return false;
 
     if (auto yieldOp = dyn_cast<scf::YieldOp>(depOp)) {
@@ -1142,79 +1020,12 @@ static bool getForwardSliceToPartition(Value v,
 
 // Compute a closure of all ops originated from
 // or being dependent on by the root op.
-static bool getForwardClosureToPartition(Value root,
-                                         DataPartitionScheme &partitionScheme,
-                                         unsigned currentDim);
-
-// A descriptor load reached backward from the dot can have other register
-// users, e.g. a row reduction over the same A tile. Leaving them unsliced
-// makes the rewrite keep a full-size load of a descriptor whose block type it
-// has already sliced, which fails verification. Pull those users into the
-// closure. When that is impossible for a function-argument descriptor, which
-// the rewrite slices, skip data partitioning instead.
-static bool closeOverDescriptorLoadUsers(DataPartitionScheme &partitionScheme) {
-  for (bool changed = true; changed;) {
-    changed = false;
-    SmallVector<Operation *> loads;
-    for (Operation *op : partitionScheme.ops)
-      if (isa<DescriptorLoadOp>(op))
-        loads.push_back(op);
-    for (Operation *load : loads) {
-      unsigned dim = partitionScheme.opPartitionDims[load];
-      if (dim == DataPartitionScheme::noOpPartitionDim)
-        continue;
-      Value result = load->getResult(0);
-      if (llvm::all_of(result.getUsers(), [&](Operation *user) {
-            return partitionScheme.ops.contains(user);
-          }))
-        continue;
-      DataPartitionScheme trial = partitionScheme;
-      bool closed = getForwardClosureToPartition(result, trial, dim) &&
-                    trial.partitionIsCompatible();
-      if (trial.skipPartitioning) {
-        partitionScheme.skipPartitioning = true;
-        return true;
-      }
-      if (!closed) {
-        auto desc =
-            dyn_cast<BlockArgument>(cast<DescriptorLoadOp>(load).getDesc());
-        if (desc && isa<triton::FuncOp>(desc.getOwner()->getParentOp())) {
-          load->emitWarning()
-              << "skipping data partitioning because a register user of this "
-                 "descriptor load cannot be partitioned with it";
-          partitionScheme.skipPartitioning = true;
-          return true;
-        }
-        // Any other descriptor comes from an in-kernel op such as
-        // make_tensor_descriptor or reinterpret_tensor_descriptor. sliceOp
-        // clones that op with a sliced block type for the partitioned loads
-        // and leaves the original in place. The load that stays outside the
-        // closure keeps the full-size original descriptor, so its block type
-        // still matches its result and verification passes. Only a function
-        // argument is retyped in place, which is why it alone has to bail out.
-        continue;
-      }
-      partitionScheme = trial;
-      changed = true;
-    }
-  }
-  return true;
-}
-
 static bool getSliceToPartition(Value root,
                                 DataPartitionScheme &partitionScheme,
                                 unsigned currentDim) {
   if (!getBackwardSliceToPartition(root, partitionScheme, currentDim)) {
     return false;
   }
-  if (!getForwardClosureToPartition(root, partitionScheme, currentDim))
-    return false;
-  return closeOverDescriptorLoadUsers(partitionScheme);
-}
-
-static bool getForwardClosureToPartition(Value root,
-                                         DataPartitionScheme &partitionScheme,
-                                         unsigned currentDim) {
   DataPartitionScheme forwardPartitionScheme = partitionScheme;
   DenseSet<Value> seen;
   bool forwardSuccess = getForwardSliceToPartition(root, forwardPartitionScheme,
@@ -1243,11 +1054,6 @@ static bool getForwardClosureToPartition(Value root,
     } else if (auto tmemStoreOp = dyn_cast<nvidia_gpu::TMEMStoreOp>(op)) {
       if (!getBackwardSliceToPartition(tmemStoreOp.getSrc(), partitionScheme,
                                        currentDim))
-        return false;
-      if (!tmemStoreOp.getPred().getDefiningOp<arith::ConstantOp>() &&
-          !getBackwardSliceToPartition(tmemStoreOp.getPred(), partitionScheme,
-                                       currentDim,
-                                       /*partitionDependentScalar=*/true))
         return false;
     } else if (op->hasTrait<OpTrait::Elementwise>() ||
                isa<StoreOp, AtomicRMWOp, MapElementwiseOp>(op)) {
@@ -1359,21 +1165,9 @@ static bool computePartitionScheme(triton::FuncOp &funcOp,
       partitionSize.push_back(sliceSizeN);
     }
 
-    // A tile too small to slice (e.g. BLOCK_M=64, BLOCK_N=128 at factor 2)
-    // keeps factor 1, like the TMEM blockM bail in partitionIsCompatible.
     if (partitionDim.empty()) {
-      op->emitRemark() << "skipping data partitioning: a " << shapePerCTA[0]
-                       << "x" << shapePerCTA[1]
-                       << " accumulator is too small to split "
-                       << partitionScheme.numPartitions << " ways";
-      // The reset is intentional: skipPartitioning prevents all slicing, so
-      // nothing collected so far (e.g. funcArgPartitionDims or
-      // crossPartitionReduces) is used and only numPartitions is kept.
-      unsigned numPartitions = partitionScheme.numPartitions;
-      partitionScheme = DataPartitionScheme();
-      partitionScheme.numPartitions = numPartitions;
-      partitionScheme.skipPartitioning = true;
-      return true;
+      LDBG("Partition not available: " << sliceSizeM << " " << sliceSizeN);
+      return false;
     }
 
     bool success = false;
@@ -1551,8 +1345,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
 
   OpBuilderWithAsyncTaskIds builder(op->getContext());
   builder.setAsynTaskIdsFromArray(sliceTaskIds);
-  auto cloneAndSetResultType = [&](Operation *op,
-                                   bool preserveResultTypes = false) {
+  auto cloneAndSetResultType = [&](Operation *op) {
     builder.setInsertionPoint(op);
     auto newOp = builder.clone(*op, mappings);
     setAsyncTaskIds(newOp, sliceTaskIds);
@@ -1567,9 +1360,7 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     reverseMappings.map(newOp, op);
     // set result shape for all results
     for (auto [v, newV] : llvm::zip(op->getResults(), newOp->getResults())) {
-      bool needRetype = !preserveResultTypes;
-      if (getShape(v).empty() && !isa<AsyncTokenType>(v.getType()))
-        needRetype = false;
+      bool needRetype = true;
       if (dim == DataPartitionScheme::noOpPartitionDim) {
         // Just duplicate the op for noOpPartitionDim
         needRetype = false;
@@ -1701,9 +1492,6 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
             partitionScheme);
     sliceOp(tmemStOp.getDep(), offset, mappings, reverseMappings,
             partitionScheme);
-    if (!tmemStOp.getPred().getDefiningOp<arith::ConstantOp>())
-      sliceOp(tmemStOp.getPred(), offset, mappings, reverseMappings,
-              partitionScheme);
 
     // Slice retype the source operand with a tmem compatible layout.
     auto dstTy = mappings.lookupOrNull(tmemStOp.getDst()).getType();
@@ -1825,12 +1613,6 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     } else
       newOp = cloneAndSetResultType(op);
   } else if (auto constOp = dyn_cast<arith::ConstantOp>(op)) {
-    if (!isa<ShapedType>(constOp.getType())) {
-      newOp = cloneAndSetResultType(op, /*preserveResultTypes=*/true);
-      // Do not drop original task id as constant folding may lose one constant.
-      setAsyncTaskIds(newOp, getAsyncTaskIds(op));
-      return newOp;
-    }
     builder.setInsertionPoint(op);
     auto valAttr = cast<DenseElementsAttr>(constOp.getValueAttr());
     auto valType = cast<ShapedType>(valAttr.getType());
@@ -1872,51 +1654,32 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
   } else if (isa<DescriptorLoadOp, DescriptorStoreOp>(op)) {
     SmallVector<int64_t> shape;
     Value coordVal;
-    unsigned coordOperandIdx;
     if (auto loadOp = dyn_cast<DescriptorLoadOp>(op)) {
       sliceOp(loadOp.getDesc(), offset, mappings, reverseMappings,
               partitionScheme);
-      // dim indexes the load result; a rank-reducing descriptor drops unit
-      // block dims, so map it back to the descriptor's coordinate dim.
-      auto descShape = getShape(loadOp.getDesc());
+      coordVal = loadOp.getIndices()[dim];
       shape = getShape(loadOp.getResult());
-      unsigned coordDim =
-          remappedSqueezedDim(descShape, shape, dim, /*unsqueeze=*/true);
-      coordVal = loadOp.getIndices()[coordDim];
-      coordOperandIdx = loadOp.getIndicesMutable()[coordDim].getOperandNumber();
     } else if (auto storeOp = dyn_cast<DescriptorStoreOp>(op)) {
       sliceOp(storeOp.getDesc(), offset, mappings, reverseMappings,
               partitionScheme);
-      // Unlike loads, stores need no rank remapping: nothing produces a
-      // rank-reducing descriptor_store. The frontend requires the stored value
-      // to have the descriptor block shape, and only loads get the unit dims
-      // folded away (RankedReduceDescriptorLoads in Combine.cpp), so dim is
-      // also the descriptor coordinate dim here.
-      assert(getShape(storeOp.getDesc()).size() ==
-                 getShape(storeOp.getSrc()).size() &&
-             "rank-reducing descriptor_store is not supported");
       coordVal = storeOp.getIndices()[dim];
-      coordOperandIdx = storeOp.getIndicesMutable()[dim].getOperandNumber();
       shape = getShape(storeOp.getSrc());
+    }
+    auto newCoordVal = coordVal;
+    if (offset) {
+      if (auto *defOp = coordVal.getDefiningOp())
+        builder.setInsertionPointAfter(defOp);
+      else
+        builder.setInsertionPoint(op);
+      Value offsetVal = builder.createWithAsyncTaskIds<arith::ConstantIntOp>(
+          op->getLoc(), offset * shape[dim] / numOfPartitions, 32);
+      newCoordVal = builder.createWithAsyncTaskIds<arith::AddIOp>(
+          op->getLoc(), coordVal, offsetVal);
+      mappings.map(coordVal, newCoordVal);
+      reverseMappings.map(newCoordVal, coordVal);
     }
 
     newOp = cloneAndSetResultType(op);
-    if (offset) {
-      // Shift only this op's operand: mapping coordVal would leak the offset
-      // into later clones that use the same scalar and into a shared index.
-      // Start from the clone's operand, i.e. this partition's copy of the
-      // coordinate when the scalar itself was sliced, not the original op.
-      Value baseCoordVal = newOp->getOperand(coordOperandIdx);
-      if (auto *defOp = baseCoordVal.getDefiningOp())
-        builder.setInsertionPointAfter(defOp);
-      else
-        builder.setInsertionPoint(newOp);
-      Value offsetVal = builder.createWithAsyncTaskIds<arith::ConstantIntOp>(
-          op->getLoc(), offset * shape[dim] / numOfPartitions, 32);
-      Value newCoordVal = builder.createWithAsyncTaskIds<arith::AddIOp>(
-          op->getLoc(), baseCoordVal, offsetVal);
-      newOp->setOperand(coordOperandIdx, newCoordVal);
-    }
     if (isa<DescriptorLoadOp>(op)) {
       // map load result
       auto v = op->getResult(0);
@@ -2317,19 +2080,11 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
     }
     newOp = op;
   } else if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
+    assert(reduceOp.getAxis() != dim &&
+           "reduce should not happen on the partitioned dimension");
     for (Value operand : op->getOperands())
       sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
-    // A reduction over the partitioned dimension becomes one independent
-    // reduction per data partition. Its operands are sliced, but the reduced
-    // dimension no longer exists in its results, so those result types must
-    // remain unchanged. This is used by FA forward to form one scalar,
-    // warp-uniform accumulator-rescale predicate per M partition.
-    bool reducesPartitionedDim = reduceOp.getAxis() == dim;
-    // The results lose the reduced axis, so a later partition dim shifts down.
-    if (dim != DataPartitionScheme::noOpPartitionDim &&
-        reduceOp.getAxis() < dim)
-      --dim;
-    newOp = cloneAndSetResultType(op, reducesPartitionedDim);
+    newOp = cloneAndSetResultType(op);
     // recursively set async task ids for child ops
     newOp->walk(
         [&](Operation *childOp) { setAsyncTaskIds(childOp, sliceTaskIds); });
@@ -2376,42 +2131,6 @@ static Operation *sliceOp(Value v, int offset, IRMapping &mappings,
     }
     return sliceOp(bbAargOwner, offset, mappings, reverseMappings,
                    partitionScheme);
-  }
-}
-
-// Replace each reduction over the partitioned dim with its combiner applied
-// elementwise to the per-partition partial results.
-static void combineCrossPartitionReduces(
-    llvm::MapVector<Operation *, SmallVector<Operation *>> &partials) {
-  for (auto &[op, slices] : partials) {
-    auto reduceOp = cast<ReduceOp>(op);
-    Block &combiner = reduceOp.getCombineOp().front();
-    unsigned numResults = reduceOp.getNumResults();
-    OpBuilderWithAsyncTaskIds builder(op->getContext());
-    builder.setAsynTaskIdsFromArray(getAsyncTaskIds(op));
-    builder.setInsertionPoint(op);
-    // With more than two partitions this folds left, combine(combine(p0, p1),
-    // p2), ..., which relies on the combiner being associative. An unordered
-    // reduction already assumes that (its own lowering reassociates freely),
-    // and canCombineAcrossPartitions only lets through unordered reductions
-    // with an elementwise combiner.
-    SmallVector<Value> acc(slices.front()->getResults());
-    for (Operation *slice : ArrayRef(slices).drop_front()) {
-      IRMapping mapping;
-      for (unsigned i = 0; i < numResults; ++i) {
-        mapping.map(combiner.getArgument(i), acc[i]);
-        mapping.map(combiner.getArgument(numResults + i), slice->getResult(i));
-      }
-      auto tensorType = cast<RankedTensorType>(acc.front().getType());
-      for (Operation &combineOp : combiner.without_terminator()) {
-        Operation *newOp = builder.clone(combineOp, mapping);
-        for (Value result : newOp->getResults())
-          result.setType(tensorType.clone(result.getType()));
-      }
-      for (unsigned i = 0; i < numResults; ++i)
-        acc[i] = mapping.lookup(combiner.getTerminator()->getOperand(i));
-    }
-    op->replaceAllUsesWith(acc);
   }
 }
 
@@ -2760,18 +2479,6 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
   if (partitionScheme.ops.empty())
     return true;
 
-  // Users of a cross-partition reduce must read the combined result, so none
-  // of them can be sliced.
-  for (Operation *op : partitionScheme.crossPartitionReduces) {
-    for (Operation *user : op->getUsers()) {
-      if (partitionScheme.ops.contains(user)) {
-        op->emitRemark("skipping data partitioning: a reduction over the "
-                       "partitioned dim feeds a partitioned op");
-        return true;
-      }
-    }
-  }
-
   // Bail out if a TensorDescType func arg is used as a ForOp init arg.
   // This case requires extra handling to update ForOp iter arg types
   // consistently, deferred to a follow-up.
@@ -2803,7 +2510,6 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
   });
 
   // Slice the ops.
-  llvm::MapVector<Operation *, SmallVector<Operation *>> reducePartials;
   for (int i = 0; i < partitionScheme.numPartitions; i++) {
     IRMapping mappings, reverseMappings;
     LDBG("partitioning op for task " << i + 1 << ":\n");
@@ -2812,8 +2518,6 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
       auto op = partitionScheme.ops[j];
       sliceOp(op, i, mappings, reverseMappings, partitionScheme);
     }
-    for (Operation *op : partitionScheme.crossPartitionReduces)
-      reducePartials[op].push_back(mappings.lookup(op));
 
     // clean up
     LLVM_DEBUG({
@@ -2830,8 +2534,6 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
       op->erase();
     }
   }
-
-  combineCrossPartitionReduces(reducePartials);
 
   LLVM_DEBUG({
     LDBG("prior to final cleanup:");
@@ -2926,7 +2628,8 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
           }
         }
 
-        auto reshapeOp = ReshapeOp::create(builder, loc, reshapedShape, src);
+        auto reshapeOp = ReshapeOp::create(builder, loc, reshapedShape, src,
+                                           /*allowReorder=*/false);
 
         // Build trans order: move dim (the size-2 position) to last.
         int rank = reshapedShape.size();
@@ -3020,8 +2723,7 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
               arith::AddIOp::create(builder, loc, indices[dim], offset);
         }
         auto slicedLoad = DescriptorLoadOp::create(
-            builder, loc, slicedResultType, descLoadOp.getDesc(), indices,
-            descLoadOp.getCacheAttr(), descLoadOp.getEvictAttr());
+            builder, loc, slicedResultType, descLoadOp.getDesc(), indices);
         slicedLoads.push_back(slicedLoad.getResult());
       }
 
@@ -3047,7 +2749,8 @@ bool doDataPartition(triton::FuncOp &funcOp, unsigned numConsumerGroups) {
       // reshape: merge the partition dim back.
       // e.g. tensor<2x128x128> → tensor<256x128>
       auto reshapeOp =
-          ReshapeOp::create(builder, loc, resultShape, transOp.getResult());
+          ReshapeOp::create(builder, loc, resultShape, transOp.getResult(),
+                            /*allowReorder=*/false);
 
       // TODO: Patch with open PR?
       // The reshape may produce a different encoding (e.g. #linear) than
