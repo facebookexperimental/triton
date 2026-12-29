@@ -21,6 +21,11 @@ add_triton_library(TritonGPUModuloCore
 add_triton_library(NVHopperTransforms
   FormMultiCTACollectives.cpp
   LowerClusterReduceToTTGIR.cpp
+  Analyze2CTADependencies.cpp
+  Plan2CTAExchange.cpp
+  Materialize2CTAExchange.cpp
+  Legacy38/Insert2CTASync.cpp
+  Legacy38/Transform2CTALoads.cpp
   WarpSpecialization.cpp
   WarpSpecialization/CodePartitionUtility.cpp
   WarpSpecialization/WSAtomicBroadcast.cpp
@@ -66,4 +71,5 @@ add_triton_library(NVHopperTransforms
   TritonGPUIR
   MLIRTransformUtils
   TritonGPUModuloCore
+  TritonNVIDIAGPUToLLVM
 )
