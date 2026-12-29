@@ -2528,8 +2528,9 @@ static bool channelSharesSync(const CommChannel &comm,
 // Guarded buffer ids for endpoints created for `channels`: each channel's own
 // buffer id, plus the ids of any channels sharing a token or barrier alloc
 // with them. Channels sharing a barrier interact through its phase protocol,
-// so an endpoint on the shared barrier guards all of them. Channels whose id
-// cannot be resolved are skipped (unknown); the stamped set stays sound.
+// so an endpoint on the shared barrier guards all of them. Consumers read the
+// set as complete, so a channel without an id (doCodePartition asserts there is
+// none) makes the whole set empty, i.e. unknown.
 static SmallVector<int>
 getGuardedBufferIds(ArrayRef<Channel *> channels,
                     const DenseMap<Channel *, CommChannel> &tokenMap,
@@ -2545,19 +2546,19 @@ getGuardedBufferIds(ArrayRef<Channel *> channels,
   auto addChannel = [&](Channel *ch) {
     auto it = bufferMap.find(ch);
     if (it == bufferMap.end())
-      return;
-    if (auto id = getGuardedBufferId(it->second))
-      if (seen.insert(*id).second)
-        ids.push_back(*id);
+      return false;
+    std::optional<int> id = getGuardedBufferId(it->second);
+    if (id && seen.insert(*id).second)
+      ids.push_back(*id);
+    return id.has_value();
   };
-  for (Channel *ch : channels)
-    addChannel(ch);
-  if (!syncValues.empty()) {
-    for (auto &kv : tokenMap) {
-      if (channelSharesSync(kv.second, syncValues))
-        addChannel(kv.first);
-    }
-  }
+  bool complete = llvm::all_of(channels, addChannel);
+  if (!syncValues.empty())
+    for (auto &kv : tokenMap)
+      if (channelSharesSync(kv.second, syncValues) && !addChannel(kv.first))
+        complete = false;
+  if (!complete)
+    ids.clear();
   return ids;
 }
 
