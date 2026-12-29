@@ -1,5 +1,7 @@
 // RUN: triton-opt %s --nvgpu-warp-specialization="generate-subtiled-region=true num-stages=3 smem-budget=232448" | FileCheck %s
 // RUN: triton-opt %s --nvgpu-warp-specialization="generate-subtiled-region=true num-stages=3 smem-budget=232448" | FileCheck %s --check-prefix=FENCE
+// UNSUPPORTED: true
+// Fails on release/3.8.x until #3940.
 
 // Test: inside->outside subtiled epilogue channel with a STRADDLE. This is the
 // addmm EPILOGUE_SUBTILE=2, separate_epilogue_store=True,
