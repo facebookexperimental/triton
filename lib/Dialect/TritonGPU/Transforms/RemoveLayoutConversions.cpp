@@ -1828,7 +1828,10 @@ void LayoutPropagation::resolveConflicts() {
   // The first run of this pass comes before AccelerateMatmul, so a kernel whose
   // dot will become a tcgen05 MMA has no tmem_load yet. The layouts chosen
   // there persist, so such a kernel uses the epilogue cost model too.
-  DenseSet<Value> tmemChains = getTmemAccumulatorChains(funcOp.getOperation());
+  // release/3.8.x: only under Meta autoWS.
+  DenseSet<Value> tmemChains;
+  if (isMetaWSEnabled(funcOp))
+    tmemChains = getTmemAccumulatorChains(funcOp.getOperation());
   tmemKernel = !tmemChains.empty();
   // In those kernels, resolve conflicts in program order (a loop-carried value
   // at its loop), so a value is decided after the operands that feed it. The
