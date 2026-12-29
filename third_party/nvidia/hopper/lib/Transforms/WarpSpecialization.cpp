@@ -48,28 +48,6 @@ static OpPrintingFlags getOpPrintingFlagsWithLoc() {
   return flags;
 }
 
-// Returns an MMAv5 accumulator user nested in a region of the MMA's scf.for
-// (e.g. a flattened loop's epilogue tmem_load in an scf.if), or null.
-// handleOperandD treats every non-direct-child user as coming after the loop.
-static Operation *findNestedOperandDUser(triton::FuncOp funcOp) {
-  namespace ttng = triton::nvidia_gpu;
-  Operation *nestedUser = nullptr;
-  funcOp.walk([&](ttng::MMAv5OpInterface mmaOp) {
-    auto allocOp = mmaOp.getAccumulator().getDefiningOp<ttng::TMEMAllocOp>();
-    auto forOp = mmaOp->getParentOfType<scf::ForOp>();
-    if (!allocOp || !forOp)
-      return WalkResult::advance();
-    for (Operation *user : allocOp.getResult().getUsers()) {
-      if (user->getParentOp() != forOp && forOp->isProperAncestor(user)) {
-        nestedUser = user;
-        return WalkResult::interrupt();
-      }
-    }
-    return WalkResult::advance();
-  });
-  return nestedUser;
-}
-
 // specializeRegion clones a scalar producer into every task that needs its
 // result, so a side-effecting one (e.g. a scalar atomic) would run once per
 // task.
@@ -181,6 +159,8 @@ public:
   void runOnFuncOp(triton::FuncOp funcOp) {
     if (!triton::isMetaWarpSpecializedFunc(funcOp))
       return;
+    if (failed(verifyTilePrefetchDepths(funcOp)))
+      return signalPassFailure();
 
     int numWarps = mlir::triton::gpu::lookupNumWarps(funcOp);
     if (numWarps < 4) {
@@ -194,43 +174,6 @@ public:
     bool isBlackwell = capabilityIsBlackwell(capability);
     unsigned numWarpGroups =
         isBlackwell ? kNumWarpGroupsBlackwell : kNumWarpGroupsHopper;
-
-    // A loop that asked for warp specialization but got no partitions
-    // (PartitionSchedulingMeta skipped it) next to one that did: task-id
-    // propagation would give the skipped loop every task, so code partitioning
-    // would clone it into every partition and each side effect in it (a TMA
-    // reduce, an atomic) would run once per partition. Its ops cannot be safely
-    // placed in one partition either, since nothing orders them after the
-    // other partitions' writes. Leave the whole function unspecialized. This
-    // must run before doTaskIdPropagate, which tags the skipped loop.
-    auto hasPartitionTag = [](Operation *root) {
-      return root
-          ->walk([](Operation *op) {
-            if (op->getAttrOfType<DenseI32ArrayAttr>(kAsyncTaskIdAttrName) ||
-                op->getAttrOfType<DenseI32ArrayAttr>(
-                    triton::gpu::kPartitionAttrName))
-              return WalkResult::interrupt();
-            return WalkResult::advance();
-          })
-          .wasInterrupted();
-    };
-    if (hasPartitionTag(funcOp)) {
-      bool hasUnpartitionedWSLoop = false;
-      funcOp->walk([&](Operation *op) {
-        if (isa<scf::ForOp, scf::WhileOp>(op) &&
-            op->hasAttr(mlir::triton::kWarpSpecializeAttrName) &&
-            !hasPartitionTag(op)) {
-          hasUnpartitionedWSLoop = true;
-          return WalkResult::interrupt();
-        }
-        return WalkResult::advance();
-      });
-      if (hasUnpartitionedWSLoop) {
-        LDBG("A warp-specialize loop has no partitions while another loop in "
-             "the function does. Skipping.");
-        return bailOut(funcOp);
-      }
-    }
 
     if (failed(doTaskIdPropagate(funcOp))) {
       signalPassFailure();
@@ -291,14 +234,6 @@ public:
     if (hasUnsupportedElse) {
       LDBG("Warp specialization only supports else blocks contained in one "
            "task. Skipping.");
-      return bailOut(funcOp);
-    }
-
-    if (Operation *nestedUser = findNestedOperandDUser(funcOp)) {
-      nestedUser->emitWarning(
-          "meta autoWS does not support an MMA accumulator used inside a "
-          "nested region of its loop (e.g. a flattened persistent loop); "
-          "compiling without warp specialization");
       return bailOut(funcOp);
     }
 
@@ -378,7 +313,10 @@ public:
       dumpAfter(moduleOp, "doValidateTMAStoreAnnotations");
     }
 
-    doCodePartition(funcOp, numStages);
+    if (failed(doCodePartition(funcOp, numStages))) {
+      signalPassFailure();
+      return;
+    }
     dumpAfter(moduleOp, "doCodePartition");
 
     if (pingpongAutoWS) {
