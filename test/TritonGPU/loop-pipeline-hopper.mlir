@@ -1,5 +1,6 @@
-// RUN: triton-opt %s -split-input-file -tritongpu-assign-latencies -tritongpu-schedule-loops -tritongpu-pipeline -canonicalize | FileCheck --dump-input-context=50 %s
-// RUN: triton-opt %s -split-input-file -tritongpu-assign-latencies -tritongpu-schedule-loops -tritongpu-pipeline | FileCheck %s --check-prefix=CHECK-NOCANON
+// RUN: triton-opt %s -split-input-file -tritongpu-assign-latencies -tritongpu-schedule-loops -tritongpu-pipeline=ptx-version=93 -canonicalize | FileCheck --dump-input-context=50 %s
+// RUN: triton-opt %s -split-input-file -tritongpu-assign-latencies -tritongpu-schedule-loops -tritongpu-pipeline=ptx-version=93 | FileCheck %s --check-prefix=CHECK-NOCANON
+// RUN: triton-opt %s -split-input-file -tritongpu-assign-latencies -tritongpu-schedule-loops -tritongpu-pipeline=ptx-version=92 -canonicalize | FileCheck %s --check-prefix=DRAIN
 
 // 4 warps
 // matmul: 128x32 @ 32x128 -> 128x128
@@ -187,6 +188,11 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // CHECK:   ttg.async_copy_global_to_local
     // CHECK:   ttg.async_commit_group
     // CHECK:   scf.if
+    // Shared-memory operands keep the partial wait on old ptxas.
+    // DRAIN-LABEL: @dot_acc_cond_modified
+    // DRAIN: scf.for
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 1 : i32}
     // CHECK:     ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
     // CHECK:     arith.mulf
     // CHECK:     scf.yield
@@ -264,6 +270,10 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // CHECK:   %[[DOT2:.+]] = ttng.warp_group_dot{{.*}} %[[TRANS]]
     // CHECK:   ttng.warp_group_dot_wait %[[DOT1]], %[[DOT2]], %[[ALLOC1]], %[[ALLOC2]], %[[TRANS]] {pendings = 2 : i32}
     // CHECK:   scf.yield
+    // The register A here is defined outside the loop, so nothing rewrites it.
+    // DRAIN-LABEL: @two_accumulator_escape
+    // DRAIN: scf.for
+    // DRAIN:   ttng.warp_group_dot_wait {{.*}} {pendings = 2 : i32}
     // CHECK: %{{.*}}:2 = ttng.warp_group_dot_wait %[[R]]#{{.+}}, %[[R]]#{{.+}} {pendings = 0 : i32} : tensor<128x16xf32, #{{.*}}>, tensor<128x64xf32, #{{.*}}>
     %17:3 = scf.for %arg3 = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%arg4 = %cst_3, %arg5 = %16, %arg6 = %cst_2) -> (tensor<128x64xf32, #mma>, tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<128x16xf32, #mma1>)  : i32 {
       %21 = ttng.warp_group_dot %19, %20, %arg6 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
@@ -816,6 +826,13 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // CHECK:   ttg.async_copy_global_to_local
     // CHECK:   ttg.async_commit_group
     // CHECK:   scf.yield
+    // DRAIN-LABEL: @dot_lhs_registers
+    // DRAIN: scf.for
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+    // DRAIN:   scf.yield
     %17:3 = scf.for %arg3 = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%arg4 = %cst_2, %arg5 = %8, %arg6 = %16) -> (tensor<128x16xf32, #mma>, tensor<128x64x!tt.ptr<f16>, #blocked1>,
         tensor<64x16x!tt.ptr<f16>, #blocked>)  : i32 {
       %a_block = tt.load %arg5 : tensor<128x64x!tt.ptr<f16>, #blocked1>
@@ -883,6 +900,14 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // CHECK:   } else {
     // CHECK-NOT: ttng.warp_group_dot_wait
     // CHECK:   scf.yield
+    // DRAIN-LABEL: @dot_lhs_in_reg_with_epilogue
+    // DRAIN: scf.for
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+    // DRAIN:   scf.if
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
     %17:3 = scf.for %arg3 = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%arg4 = %cst_2, %arg5 = %8, %arg6 = %16) -> (tensor<128x16xf32, #mma>, tensor<128x64x!tt.ptr<f16>, #blocked1>,
         tensor<64x16x!tt.ptr<f16>, #blocked>)  : i32 {
       %a_block = tt.load %arg5 : tensor<128x64x!tt.ptr<f16>, #blocked1>
@@ -973,6 +998,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     // CHECK:   ttg.async_copy_global_to_local
     // CHECK:   ttg.async_commit_group
     // CHECK:   scf.yield
+    // DRAIN-LABEL: @dot_lhs_swizzling
+    // DRAIN: scf.for
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+    // DRAIN:   ttng.warp_group_dot %
+    // DRAIN-NEXT: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
     %18:4 = scf.for %arg3 = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%arg4 = %cst_2, %arg5 = %11, %arg6 = %5, %arg7 = %17) -> (tensor<128x256xf32, #linear>, tensor<128x128x!tt.ptr<bf16>, #blocked1>, tensor<256x64x!tt.ptr<i8>, #blocked>, tensor<8x128x!tt.ptr<i8>, #blocked2>)  : i32 {
       %21 = tt.load %arg5 : tensor<128x128x!tt.ptr<bf16>, #blocked1>
       %22 = tt.load %arg6 : tensor<256x64x!tt.ptr<i8>, #blocked>
